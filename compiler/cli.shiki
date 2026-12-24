@@ -6,6 +6,7 @@ import core_js
 import core_opt
 import wasmgc
 import compute_prelude
+import wasm_code
 import component
 import sourcemap
 import testing
@@ -251,10 +252,11 @@ fn stage2_syntax(source: String) -> Bool {
 // identifier tokens so a comment or string in the compiler itself cannot
 // request a handoff. Native Core lowers `generator fn` (ADR 0351) and the
 // synchronization primitives (ADR 0352) itself: only `Simd` and the stream of
-// an async generator have no Core type.
-fn host_requirement(pkg: Package, native: Bool) -> Option[resolve.Problem] {
-  let generators = pkg.host_syntax && !native
-  let streams = pkg.host_syntax && native
+// an async generator have no Core type. `coroutines` says that the target
+// lowers `generator fn`, as Wasm does too (ADR 0367).
+fn host_requirement(pkg: Package, native: Bool, coroutines: Bool) -> Option[resolve.Problem] {
+  let generators = pkg.host_syntax && !coroutines
+  let streams = pkg.host_syntax && coroutines
   let mut used: Map[String, resolve.Loc] = Map.new()
   let mut declared: Set[String] = Set.new()
   let names = if native { ["Simd"] } else { ["Simd", "Watch", "Broadcast", "BroadcastReceiver", "BroadcastRecv", "Channel", "affine"] }
@@ -340,8 +342,8 @@ async fn refused(d: resolve.Problem, pkg: Package, entry: String, json: Bool) ->
 
 // Host-only packages still need declaration binding and interpolation
 // before the frozen parser can lower stream cursors and sync operations.
-async fn extended_host(pkg: Package) -> Bool effects { Async, FileSystem } {
-  let d = match host_requirement(pkg, false) {
+async fn extended_host(pkg: Package, coroutines: Bool) -> Bool effects { Async, FileSystem } {
+  let d = match host_requirement(pkg, false, coroutines) {
     Some(d) => d,
     None => return false,
   }
@@ -852,7 +854,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let graph = await packages.open(path, locked)?
       await gather(graph.entry, Map.new(), graph.roots, None, "", false, false, true)?
     }
-    if targets == "native" && (await extended_host(package)) {
+    if targets == "native" && (await extended_host(package, false)) {
       return Ok(())
     }
     if action == "test" {
@@ -1118,7 +1120,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           result = component.generate(c, layout)
         }
       }
-      hex = match result { Ok(bytes) => wasmgc.hex(bytes), Err(d) => return Err(await refused(d, pkg, entry, json)) }
+      hex = match result { Ok(bytes) => wasm_code.hex(bytes), Err(d) => return Err(await refused(d, pkg, entry, json)) }
     }
     if wit != "" {
       return await service("\0wit", ["publish", json.to_string(), out, hex])
@@ -1137,12 +1139,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return await rejected(native_problem("--release requires an executable"), pkg, pipeline, out, emit, json)
   }
   if native {
-    if let Some(d) = host_requirement(pkg, true) {
+    if let Some(d) = host_requirement(pkg, true, true) {
       let _ = await translate_host(pkg.sources)?
       return await rejected(d, pkg, pipeline, out, emit, json)
     }
   }
-  if !native && !device && !bootstrap && (await extended_host(pkg)) {
+  if !native && !device && !bootstrap && (await extended_host(pkg, wasi || backend == "wasm-gc")) {
     return Ok(())
   }
   let mut trace_files = if trace { pkg.trace_files } else { [] }
@@ -1204,7 +1206,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       },
       Err(d) => return Err(sourcemap.diagnostic(d, pkg.files, entry, json)),
     }
-    return await service("\0artifact", [backend, "", wasmgc.hex(bytes), "", policy, json.to_string(), ""])
+    return await service("\0artifact", [backend, "", wasm_code.hex(bytes), "", policy, json.to_string(), ""])
   }
   if action == "prove" {
     return await service("\0prove", prove.request(pkg.sources, pkg.files, entry, timeout, json, pattern)?)
@@ -1358,7 +1360,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           return Err(sourcemap.diagnostic(d, pkg.files, entry, json))
         },
       }
-      data = wasmgc.hex(bytes)
+      data = wasm_code.hex(bytes)
     }
     if key != "" && cached == "" && !data.contains("\0") {
       let marker = if wasi && translated { "host\0" } else { "" }
@@ -1426,7 +1428,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           return Err(sourcemap.diagnostic(d, files, entry, json))
         },
       }
-      return await service("\0webgpu", [backend, out, wasmgc.hex(bytes), host, json.to_string(), pipeline])
+      return await service("\0webgpu", [backend, out, wasm_code.hex(bytes), host, json.to_string(), pipeline])
     }
     let program = if native { authored_spans(program, pkg.sources) } else { program }
     let program = if backend == "gpu" { core_opt.gpu(program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })? } else { program }

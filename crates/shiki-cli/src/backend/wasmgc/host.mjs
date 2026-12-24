@@ -129,6 +129,8 @@ export function createHost(options = {}) {
   let pending = false;
   let trapReport = null;
   let computed = null;
+  const saved = [];
+  const faults = new Map();
   let bytes = [];
   let output = "";
   const marks = [];
@@ -380,6 +382,13 @@ export function createHost(options = {}) {
       return captured();
     },
     trap(id, a, b, length) {
+      // The trap of a task stays with the task until its parent fails with it
+      // (compiler/wasm_tasks.shiki). `a` is the number of a stored trap.
+      if (id === -2) { saved.push([pending, trapReport, computed]); [pending, trapReport, computed] = [false, null, null]; return; }
+      if (id === -3) { [pending, trapReport, computed] = saved.pop(); return; }
+      if (id === -4) { faults.set(a, [pending, trapReport, computed]); return; }
+      if (id === -5) { if (!pending && faults.has(a)) [pending, trapReport, computed] = faults.get(a); return; }
+      if (id === -6) { faults.delete(a); return; }
       // Cleanups must not print the rest of an interrupted value.
       output = "";
       marks.length = 0;

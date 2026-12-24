@@ -269,6 +269,7 @@ fn fold(defs: Ops, op: Op) -> Option[Literal] {
 fn const_fold(f: Function) -> Function {
   let mut defs = definitions(f)
   let mut blocks: Array[Block] = []
+  let mut decided = false
   for b in f.blocks {
     let mut instructions: Array[Instruction] = []
     for i in b.instructions {
@@ -284,7 +285,10 @@ fn const_fold(f: Function) -> Function {
     let t = b.terminator.unwrap()
     let mut kind = t.kind
     if let Exit.Branch(v, a, no) = kind {
-      if let Some(Op.Literal(Literal.Bool(yes))) = defs.get(v) { kind = Exit.Jump(if yes { a } else { no }) }
+      if let Some(Op.Literal(Literal.Bool(yes))) = defs.get(v) {
+        kind = Exit.Jump(if yes { a } else { no })
+        decided = true
+      }
     }
     blocks = blocks.push(Block { instructions, terminator: Some(ir.Terminator { kind, ..t }), ..b })
   }

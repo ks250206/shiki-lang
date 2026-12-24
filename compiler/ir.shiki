@@ -373,7 +373,7 @@ pub fn behavior(op: Op) -> Behavior {
       if name.starts_with("component.") {
         return Behavior.Trap
       }
-      if name == "trap.text" || scientific(name).is_some() {
+      if name == "trap.text" || iterator(name).is_some() || scientific(name).is_some() {
         return Behavior.Effect
       }
       match intrinsic(name) {
@@ -382,6 +382,23 @@ pub fn behavior(op: Op) -> Behavior {
       }
     },
     _ => Behavior.Total,
+  }
+}
+
+// ADR 0367. The open traversals of a target with `Language.closing`, by
+// handles that wasm_iters.shiki explains. Private to that target, like the
+// component intrinsics below. "Next" is the pull function of an iterator.
+pub fn iterator(name: String) -> Option[(Array[String], String)] {
+  match name {
+    "iter.open" => Some(([], "Int")),
+    "iter.begin" => Some(([], "Int")),
+    "iter.enter" => Some((["Int"], "Unit")),
+    "iter.leave" => Some((["Int"], "Unit")),
+    "iter.suspend" => Some((["Int", "Next"], "Unit")),
+    "iter.resume" => Some((["Int"], "Int")),
+    "iter.last" => Some((["Int"], "Int")),
+    "iter.drop" => Some((["Int"], "Unit")),
+    _ => None,
   }
 }
 

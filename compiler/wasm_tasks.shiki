@@ -1,0 +1,713 @@
+module wasm_tasks
+
+// ADR 0351, ADR 0352 and ADR 0367. The task executor of a Wasm module: one
+// thread, GC structs, no reference counts and no finalizers. It gives the
+// abstract operations `shapes.TASK_OPERATIONS` the meaning that
+// crates/shiki-host-providers/src/exec.rs gives them on Native, whose names
+// the functions below keep.
+//
+// A task is a poll closure and the frame it returned last, both erased to
+// `structref`, plus one adapter for each type of frame (`step`). A frame that
+// returns pending has registered the task with a timer, a channel or a group
+// of children. `turn` runs one ready task. When none is ready, `idle` advances
+// to the next event.
+//
+// `idle` is the only place that waits. Time is logical (ADR 0289): it moves
+// to the earliest timer. A target that can block (#649) waits there for its
+// pollables or the timer, whichever is first, and calls `ready`. An operation
+// of #647 parks with `park` and is woken by `notify`, like a channel.
+
+import wasm_code.{Val, uleb, sleb, le64, enc_val, enc_vals, func_type, i32c, i64c, call, call_ref, lset, ltee, raw_get, gget, gset, br, br_if, gc, read, struct_new, array_get, array_set, array_new_default, array_copy, BLOCK, LOOP, IF, IF_I32, ELSE, END, UNREACHABLE, RETURN, DROP, THROW0, AS_NON_NULL, ARRAY_LEN, I32_EQZ, I32_EQ, I32_NE, I32_LT_U, I32_GE_U, I32_ADD, I32_SUB, I32_AND, I32_OR, I64_EQ, I64_GE_U, I64_LT_S, I64_GT_S, I64_ADD, I32_WRAP, flat}
+
+// The fields of a task. The group of a task is the children it spawned last:
+// `INDEX`, `HEAD`, `LAUNCHED`, `WINNER` and `FAILED` count from `BASE`.
+pub const POLL: Int = 0
+pub const STATE: Int = 1
+const STEP: Int = 2
+const PARENT: Int = 3
+const INDEX: Int = 4
+const STATUS: Int = 5
+const STARTED: Int = 6
+const CANCELLED: Int = 7
+// Links of the ready queue and of the timers.
+const NEXT: Int = 8
+const LATER: Int = 9
+// When its timer fires, and when its sleep ends, or -1.
+const AT: Int = 10
+const UNTIL: Int = 11
+const KIDS: Int = 12
+pub const COUNT: Int = 13
+const BASE: Int = 14
+const PHASE: Int = 15
+const KIND: Int = 16
+const LAUNCHED: Int = 17
+const LIVE: Int = 18
+// The first unfinished child: its output streams, later output waits.
+const HEAD: Int = 19
+const WINNER: Int = 20
+const STOPPED: Int = 21
+const WIDTH: Int = 22
+const FAILED: Int = 23
+const ERROR: Int = 24
+const DEADLINE: Int = 25
+// Output held back until the task leads its group.
+const FIRST: Int = 26
+const LAST: Int = 27
+// The channel it waits for, and whether the deadlock detector resumed it.
+const WAITS: Int = 28
+const DEAD: Int = 29
+// A group of its children was started, and has ended.
+const WAITING: Int = 30
+const SETTLED: Int = 31
+const DEPTH: Int = 32
+// What it trapped with: on WASI a `fault`, and in the JavaScript host the
+// number of one, or 0. Only a parent that fails with it reports it.
+const FAULT: Int = 33
+
+const HELD: Int = 0
+const READY: Int = 1
+const PARKED: Int = 2
+const RUNNING: Int = 3
+// It waits for its group inside a synchronous call.
+const BLOCKED: Int = 4
+const DONE: Int = 5
+
+const COLLECTING: Int = 0
+const STARTED_PHASE: Int = 1
+const SETTLED_PHASE: Int = 2
+
+// `lower.SELECT`, `lower.TIMEOUT` and `lower.BATCH`.
+const SELECT: Int = 1
+const TIMEOUT: Int = 2
+const BATCH: Int = 3
+
+// Texts of `Task.error` by number.
+pub const TEXTS: Array[String] = [
+  "", "timeout", "negative timeout", "deadlock: every task is waiting on a channel or lock", "negative duration",
+  "duration exceeds 10 seconds; raise timeout_ms in the policy", "channel closed", "expected a capacity of 1..1024"
+]
+const TIMED_OUT: Int = 1
+const NEGATIVE_TIMEOUT: Int = 2
+const DEADLOCK: Int = 3
+const NEGATIVE_DURATION: Int = 4
+const LONG_DURATION: Int = 5
+const CLOSED: Int = 6
+const CAPACITY: Int = 7
+
+// Requests to the `trap` import of the JavaScript host. A poll starts without
+// a recorded trap (BEGIN) and leaves the one from before it (END). Between
+// them STORE keeps the trap of the poll under a number. REPORT makes it the
+// recorded trap unless there is one already, and FORGET drops it.
+pub const BEGIN_TRAP: Int = -2
+pub const END_TRAP: Int = -3
+pub const STORE_TRAP: Int = -4
+pub const REPORT_TRAP: Int = -5
+pub const FORGET_TRAP: Int = -6
+// The same record of a WASI module: the word at 124 says that there is one,
+// these words are its site and values, and global 0 is its text.
+const TRAPPED: Int = 124
+const SITE: Int = 20
+const VALUES: Array[Int] = [40, 48, 56]
+
+// The globals from `Host.globals`.
+const CURRENT: Int = 0
+const QUEUE: Int = 1
+const QUEUE_END: Int = 2
+const TIMERS: Int = 3
+const NOW: Int = 4
+const PROBLEM: Int = 5
+pub const NUMBER: Int = 6
+pub const PAYLOAD: Int = 7
+// The last number given to a fault.
+const FAULTS: Int = 8
+pub const GLOBALS: Int = 9
+
+// The fields of a channel and of one of its waiters.
+const ITEMS: Int = 0
+const START: Int = 1
+pub const LENGTH: Int = 2
+pub const OPEN: Int = 3
+const WAITERS: Int = 4
+const LINK: Int = 1
+
+// What the module around the executor supplies: function indices of the host
+// protocol, the GC string type, the first type, global and helper.
+pub struct Host {
+  pub wasi: Bool,
+  pub frame: Int,
+  pub trap: Int,
+  pub print: Int,
+  pub take: Int,
+  pub string: Int,
+  pub types: Int,
+  pub globals: Int,
+  pub helpers: Int,
+  pub data: Int,
+}
+
+pub struct Function { pub name: String, pub params: Array[Val], pub results: Array[Val], pub locals: Array[(Int, Val)], pub code: Array[Int] }
+
+pub fn task(h: Host) -> Int { h.types }
+fn kids(h: Host) -> Int { h.types + 1 }
+fn chunk(h: Host) -> Int { h.types + 2 }
+pub fn step(h: Host) -> Int { h.types + 3 }
+pub fn channel(h: Host) -> Int { h.types + 4 }
+fn slots(h: Host) -> Int { h.types + 5 }
+fn waiter(h: Host) -> Int { h.types + 6 }
+fn fault(h: Host) -> Int { h.types + 7 }
+pub const TYPES: Int = 8
+
+fn mutable(v: Val) -> Array[Int] { enc_val(v).push(1) }
+
+// The recursive group of the types above.
+pub fn types(h: Host) -> Array[Int] {
+  let some = Val.Ref(true, task(h))
+  let mut fields: Array[Array[Int]] = []
+  for k in 0..=FAULT {
+    let v = if k == POLL || k == STATE { Val.AnyStruct } else if k == STEP { Val.Ref(true, step(h)) } else if [PARENT, NEXT, LATER].contains(k) { some } else if k == FAULT && h.wasi { Val.Ref(true, fault(h)) } else if [AT, UNTIL, DEADLINE, FAULT].contains(k) { Val.I64 } else if k == KIDS { Val.Ref(true, kids(h)) } else if k == FIRST || k == LAST { Val.Ref(true, chunk(h)) } else if k == WAITS { Val.Ref(true, channel(h)) } else { Val.I32 }
+    fields = fields.push(mutable(v))
+  }
+  let i = mutable(Val.I32)
+  flat([
+    [0x4e], uleb(TYPES),
+    [0x5f], uleb(fields.len()), flat(fields),
+    [0x5e], mutable(some),
+    [0x5f, 2], enc_val(Val.Ref(false, h.string)), [0], mutable(Val.Ref(true, chunk(h))),
+    func_type([Val.Ref(false, task(h)), Val.I64], [Val.I32]),
+    [0x5f, 5], mutable(Val.Ref(true, slots(h))), i, i, i, mutable(Val.Ref(true, waiter(h))),
+    [0x5e], mutable(Val.AnyStruct),
+    [0x5f, 2], enc_val(some), [0], mutable(Val.Ref(true, waiter(h))),
+    [0x5f, 5], mutable(Val.I32), mutable(Val.I64), mutable(Val.I64), mutable(Val.I64), mutable(Val.Ref(true, h.string)),
+  ])
+}
+
+pub fn globals(h: Host) -> Array[Int] {
+  let nil = fn(i: Int) { flat([enc_val(Val.Ref(true, i)), [1, 0xd0], sleb(i), END]) }
+  let link = nil(task(h))
+  let int = flat([[0x7e, 1], i64c(0), END])
+  flat([link, link, link, link, int, [0x7f, 1], i32c(0), END, int, [0x6b, 1, 0xd0, 0x6b], END, int])
+}
+
+// ---- instructions ----------------------------------------------------------
+
+pub const IS_NULL: Array[Int] = [0xd1]
+const REF_EQ: Array[Int] = [0xd3]
+const I32_MUL: Array[Int] = [0x6c]
+const I32_REM_U: Array[Int] = [0x70]
+const I64_EXTEND_S: Array[Int] = [0xac]
+
+pub fn nil(i: Int) -> Array[Int] { [0xd0].concat(sleb(i)) }
+pub fn store(t: Int, k: Int) -> Array[Int] { gc(5).concat(uleb(t)).concat(uleb(k)) }
+pub fn new_default(t: Int) -> Array[Int] { gc(1).concat(uleb(t)) }
+pub fn when(cond: Array[Int], yes: Array[Int]) -> Array[Int] { flat([cond, IF, yes, END]) }
+fn choose(cond: Array[Int], yes: Array[Int], no: Array[Int]) -> Array[Int] { flat([cond, IF, yes, ELSE, no, END]) }
+// The body runs while `cond` holds. A branch out of it leaves one more label.
+pub fn while_(cond: Array[Int], body: Array[Int]) -> Array[Int] { flat([BLOCK, LOOP, cond, I32_EQZ, br_if(1), body, br(0), END, END]) }
+pub fn zero(cond: Array[Int]) -> Array[Int] { cond.concat(I32_EQZ) }
+fn equal(value: Array[Int], n: Int) -> Array[Int] { flat([value, i32c(n), I32_EQ]) }
+pub fn empty(value: Array[Int]) -> Array[Int] { value.concat(IS_NULL) }
+fn plus(value: Array[Int], n: Int) -> Array[Int] { flat([value, i32c(n), I32_ADD]) }
+
+fn field(h: Host, t: Array[Int], k: Int) -> Array[Int] { t.concat(read(task(h), k)) }
+fn set(h: Host, t: Array[Int], k: Int, v: Array[Int]) -> Array[Int] { flat([t, v, store(task(h), k)]) }
+fn mark(h: Host, t: Array[Int], k: Int, n: Int) -> Array[Int] { set(h, t, k, i32c(n)) }
+pub fn global(h: Host, k: Int) -> Array[Int] { gget(h.globals + k) }
+pub fn assign(h: Host, k: Int, v: Array[Int]) -> Array[Int] { v.concat(gset(h.globals + k)) }
+fn child(h: Host, t: Array[Int], i: Array[Int]) -> Array[Int] {
+  flat([field(h, t, KIDS), field(h, t, BASE), i, I32_ADD, array_get(kids(h))])
+}
+fn size(h: Host, t: Array[Int]) -> Array[Int] { flat([field(h, t, COUNT), field(h, t, BASE), I32_SUB]) }
+
+pub fn index(h: Host, name: String) -> Int {
+  for (i, known) in NAMES.iter().enumerate() {
+    if known == name {
+      return h.helpers + i
+    }
+  }
+  -1
+}
+
+fn run(h: Host, name: String, args: Array[Array[Int]]) -> Array[Int] { flat(args).concat(call(index(h, name))) }
+fn on(h: Host, name: String, t: Array[Int]) -> Array[Int] { run(h, name, [t, AS_NON_NULL]) }
+
+// ---- the functions ---------------------------------------------------------
+
+// In the order of `functions`.
+const NAMES: Array[String] = [
+  "fresh", "current", "clear", "spawn", "each", "ready", "disarm", "precedes", "arm", "unregister", "start", "launch",
+  "stop", "cancel", "finish", "complete", "advance", "sink", "write", "show", "run", "suspended", "fire",
+  "idle", "wake", "turn", "outcome", "wait", "block", "sleep", "state", "error", "before", "after",
+  "park", "notify", "channel", "send", "recv", "close"
+]
+
+pub fn functions(h: Host) -> Array[Function] {
+  let a = raw_get(0)
+  let b = raw_get(1)
+  let c = raw_get(2)
+  let d = raw_get(3)
+  let some = Val.Ref(true, task(h))
+  let one = Val.Ref(false, task(h))
+  let i = Val.I32
+  let int = Val.I64
+  let null_task = nil(task(h))
+  let me = flat([call(index(h, "current"))])
+  let now = global(h, NOW)
+  let ended = fn(t: Array[Int]) { equal(field(h, t, PHASE), SETTLED_PHASE) }
+  // A time that would not fit is the end of time.
+  let later = fn(ms: Array[Int]) {
+    let sum = flat([now, ms, I64_ADD])
+    flat([sum, i64c(9223372036854775807), sum, i64c(0), I64_LT_S, I32_EQZ, [0x1b]])
+  }
+  let request = fn(id: Int, x: Array[Int]) { flat([i32c(id), x, i64c(0), i64c(0), call(h.trap)]) }
+  let forget = fn(t: Array[Int]) { if h.wasi { [] } else { request(FORGET_TRAP, field(h, t, FAULT)) } }
+  let mut report: Array[Int] = []
+  if h.wasi {
+    let of = fn(k: Int) { field(h, b, FAULT).concat(read(fault(h), k)) }
+    report = flat([i32c(TRAPPED), i32c(1), [0x36, 2, 0], i32c(SITE), of(0), [0x36, 2, 0], of(4), gset(0)])
+    for (k, address) in VALUES.iter().enumerate() { report = report.concat(flat([i32c(address), of(k + 1), [0x37, 3, 0]])) }
+    report = when(flat([i32c(TRAPPED), [0x28, 2, 0], I32_EQZ]), report)
+  } else {
+    report = request(REPORT_TRAP, field(h, b, FAULT))
+  }
+  let mut out: Array[Function] = []
+  let define = fn(params: Array[Val], results: Array[Val], locals: Array[(Int, Val)], ops: Array[Array[Int]]) {
+    Function { name: "", params, results, locals, code: flat(ops).concat(END) }
+  }
+
+  // fresh: a task that was never started.
+  out = out.push(define([], [one], [(1, some)], [
+    new_default(task(h)), lset(0),
+    set(h, a, AT, i64c(-1)), set(h, a, UNTIL, i64c(-1)), mark(h, a, FAILED, -1), a, AS_NON_NULL,
+  ]))
+
+  // current: the running task. Outside every task it is the root.
+  out = out.push(define([], [one], [(1, some)], [
+    when(empty(global(h, CURRENT)), flat([run(h, "fresh", []), lset(0), mark(h, a, STATUS, RUNNING), assign(h, CURRENT, a)])),
+    global(h, CURRENT), AS_NON_NULL,
+  ]))
+
+  // clear: drop the children of the last group with their results.
+  out = out.push(define([one], [], [], [
+    when(flat([field(h, a, FAILED), i32c(0), [0x4e]]), flat([forget(child(h, a, field(h, a, FAILED))), mark(h, a, FAILED, -1)])),
+    set(h, a, KIDS, nil(kids(h))), mark(h, a, COUNT, 0), mark(h, a, BASE, 0), mark(h, a, WAITING, 0), mark(h, a, SETTLED, 0),
+  ]))
+
+  // spawn(poll, frame, step): add a held child to the current task.
+  let grown = flat([field(h, d, COUNT), i32c(2), I32_MUL, i32c(4), I32_ADD, array_new_default(kids(h)), lset(5)])
+  out = out.push(define([Val.AnyStruct, Val.AnyStruct, Val.Ref(true, step(h))], [], [(2, some), (1, Val.Ref(true, kids(h)))], [
+    me, lset(3),
+    when(field(h, d, SETTLED), on(h, "clear", d)),
+    when(empty(field(h, d, KIDS)), flat([grown, set(h, d, KIDS, raw_get(5))])),
+    when(flat([field(h, d, COUNT), field(h, d, KIDS), ARRAY_LEN, I32_EQ]), flat([
+      grown, raw_get(5), i32c(0), field(h, d, KIDS), i32c(0), field(h, d, COUNT), array_copy(kids(h)), set(h, d, KIDS, raw_get(5)),
+    ])),
+    run(h, "fresh", []), lset(4),
+    set(h, raw_get(4), POLL, a), set(h, raw_get(4), STATE, b), set(h, raw_get(4), STEP, c), set(h, raw_get(4), PARENT, d),
+    set(h, raw_get(4), INDEX, size(h, d)), set(h, raw_get(4), DEPTH, plus(field(h, d, DEPTH), 1)),
+    field(h, d, KIDS), field(h, d, COUNT), raw_get(4), array_set(kids(h)),
+    set(h, d, COUNT, plus(field(h, d, COUNT), 1)),
+  ]))
+
+  // each(poll, frame, step, count): children that start from one frame.
+  out = out.push(define([Val.AnyStruct, Val.AnyStruct, Val.Ref(true, step(h)), int], [], [], [
+    while_(flat([d, i64c(0), I64_GT_S]), flat([run(h, "spawn", [a, b, c]), d, i64c(-1), I64_ADD, lset(3)])),
+  ]))
+
+  // ready: append to the queue, no longer waiting for anything.
+  out = out.push(define([one], [], [], [
+    on(h, "unregister", a), on(h, "disarm", a), mark(h, a, STATUS, READY), set(h, a, NEXT, null_task),
+    choose(empty(global(h, QUEUE)), assign(h, QUEUE, a), set(h, global(h, QUEUE_END), NEXT, a)),
+    assign(h, QUEUE_END, a),
+  ]))
+
+  // disarm: take the task out of the timers.
+  out = out.push(define([one], [], [(2, some)], [
+    when(flat([field(h, a, AT), i64c(0), I64_LT_S]), RETURN),
+    set(h, a, AT, i64c(-1)),
+    global(h, TIMERS), lset(1),
+    BLOCK, LOOP, empty(b), br_if(1),
+    when(flat([b, a, REF_EQ]), flat([
+      choose(empty(c), assign(h, TIMERS, field(h, b, LATER)), set(h, c, LATER, field(h, b, LATER))),
+      set(h, a, LATER, null_task), RETURN,
+    ])),
+    b, lset(2), field(h, b, LATER), lset(1), br(0), END, END,
+  ]))
+
+  // precedes(a, b): whether `a` stands before `b` in the tree of tasks, where
+  // a parent comes before its children and they are in argument order.
+  let up = fn(k: Int) { flat([field(h, raw_get(k), PARENT), lset(k)]) }
+  out = out.push(define([some, some], [i], [], [
+    while_(flat([field(h, b, DEPTH), field(h, a, DEPTH), I32_LT_U]), up(0)),
+    when(flat([a, b, REF_EQ]), flat([i32c(0), RETURN])),
+    while_(flat([field(h, a, DEPTH), field(h, b, DEPTH), I32_LT_U]), up(1)),
+    when(flat([a, b, REF_EQ]), flat([i32c(1), RETURN])),
+    while_(zero(flat([field(h, a, PARENT), field(h, b, PARENT), REF_EQ])), up(0).concat(up(1))),
+    field(h, a, INDEX), field(h, b, INDEX), I32_LT_U,
+  ]))
+
+  // arm(task, at): timers of the same time fire in the order of the tree, so
+  // that `select` prefers the first argument (ADR 0289).
+  let sooner = flat([field(h, c, AT), b, I64_LT_S, field(h, c, AT), b, I64_EQ, c, a, call(index(h, "precedes")), I32_AND, I32_OR])
+  out = out.push(define([one, int], [], [(2, some)], [
+    set(h, a, AT, b), global(h, TIMERS), lset(2),
+    BLOCK, LOOP, empty(c), br_if(1), zero(sooner), br_if(1),
+    c, lset(3), field(h, c, LATER), lset(2), br(0), END, END,
+    set(h, a, LATER, c),
+    choose(empty(d), assign(h, TIMERS, a), set(h, d, LATER, a)),
+  ]))
+
+  // unregister: leave the waiters of a channel.
+  let waiting = Val.Ref(true, waiter(h))
+  let line = flat([field(h, a, WAITS)])
+  out = out.push(define([one], [], [(2, waiting)], [
+    when(empty(line), RETURN),
+    line, read(channel(h), WAITERS), lset(1),
+    BLOCK, LOOP, empty(b), br_if(1),
+    when(flat([b, read(waiter(h), 0), a, REF_EQ]), flat([
+      choose(empty(c), flat([line, b, read(waiter(h), LINK), store(channel(h), WAITERS)]), flat([c, b, read(waiter(h), LINK), store(waiter(h), LINK)])),
+      br(2),
+    ])),
+    b, lset(2), b, read(waiter(h), LINK), lset(1), br(0), END, END,
+    set(h, a, WAITS, nil(channel(h))),
+  ]))
+
+  // start: begin the group that the task waits for.
+  out = out.push(define([one], [], [], [
+    mark(h, a, PHASE, STARTED_PHASE),
+    when(zero(size(h, a)), on(h, "finish", a).concat(RETURN)),
+    when(equal(field(h, a, KIND), TIMEOUT), flat([
+      when(flat([field(h, a, DEADLINE), i64c(1), I64_LT_S]), flat([
+        mark(h, a, ERROR, TIMED_OUT),
+        when(flat([field(h, a, DEADLINE), i64c(0), I64_LT_S]), mark(h, a, ERROR, NEGATIVE_TIMEOUT)),
+        on(h, "stop", a), RETURN,
+      ])),
+      set(h, a, DEADLINE, later(field(h, a, DEADLINE))),
+      a, field(h, a, DEADLINE), call(index(h, "arm")),
+    ])),
+    on(h, "launch", a),
+  ]))
+
+  // launch: the next WIDTH children. A later batch waits for this one.
+  out = out.push(define([one], [], [(2, i)], [
+    field(h, a, LAUNCHED), lset(1),
+    plus(b, 0), field(h, a, WIDTH), I32_ADD, lset(2),
+    when(flat([c, size(h, a), I32_LT_U, I32_EQZ]), size(h, a).concat(lset(2))),
+    set(h, a, LIVE, flat([field(h, a, LIVE), c, I32_ADD, b, I32_SUB])), set(h, a, LAUNCHED, c),
+    while_(flat([b, c, I32_LT_U]), flat([on(h, "ready", child(h, a, b)), plus(b, 1), lset(1)])),
+  ]))
+
+  // stop: children that never started are dropped, the others are cancelled
+  // in argument order. The group ends when the last of them has unwound.
+  out = out.push(define([one], [], [(2, i)], [
+    when(ended(a), RETURN),
+    mark(h, a, STOPPED, 1), field(h, a, LAUNCHED), lset(1), set(h, a, LAUNCHED, size(h, a)), on(h, "disarm", a),
+    b, lset(2),
+    while_(flat([c, size(h, a), I32_LT_U]), flat([mark(h, child(h, a, c), STATUS, DONE), plus(c, 1), lset(2)])),
+    i32c(0), lset(2),
+    while_(flat([c, b, I32_LT_U]), flat([on(h, "cancel", child(h, a, c)), plus(c, 1), lset(2)])),
+    on(h, "advance", a),
+    when(flat([field(h, a, LIVE), I32_EQZ, zero(ended(a)), I32_AND]), on(h, "finish", a)),
+  ]))
+
+  // cancel: a waiting task is polled once more, with the request. A parent
+  // stops its own group first and unwinds after its children.
+  out = out.push(define([one], [], [], [
+    when(flat([field(h, a, CANCELLED), equal(field(h, a, STATUS), DONE), I32_OR]), RETURN),
+    mark(h, a, CANCELLED, 1),
+    when(equal(field(h, a, STATUS), BLOCKED), on(h, "stop", a).concat(RETURN)),
+    when(equal(field(h, a, STATUS), PARKED), choose(flat([field(h, a, WAITING), zero(ended(a)), I32_AND]), on(h, "stop", a), on(h, "ready", a))),
+  ]))
+
+  // finish: the last child has ended.
+  out = out.push(define([one], [], [], [
+    on(h, "disarm", a), mark(h, a, PHASE, SETTLED_PHASE),
+    when(equal(field(h, a, STATUS), PARKED), on(h, "ready", a)),
+  ]))
+
+  // complete(task, failed): the parent keeps the fault of the first failed
+  // child in argument order.
+  let p = c
+  out = out.push(define([one, i], [], [(1, some)], [
+    mark(h, a, STATUS, DONE), on(h, "clear", a), field(h, a, PARENT), lset(2),
+    set(h, p, LIVE, plus(field(h, p, LIVE), -1)),
+    when(b, choose(flat([field(h, p, FAILED), field(h, a, INDEX), I32_LT_U]), forget(a), flat([
+      when(flat([field(h, p, FAILED), i32c(0), [0x4e]]), forget(child(h, p, field(h, p, FAILED)))), set(h, p, FAILED, field(h, a, INDEX)),
+    ]))),
+    when(zero(field(h, p, STOPPED)), choose(b, mark(h, p, STOPPED, 1),
+      choose(equal(field(h, p, KIND), SELECT), set(h, p, WINNER, field(h, a, INDEX)).concat(mark(h, p, STOPPED, 1)),
+        when(flat([equal(field(h, p, KIND), TIMEOUT), now, field(h, p, DEADLINE), I64_LT_S, I32_EQZ, I32_AND]), mark(h, p, ERROR, TIMED_OUT))))),
+    on(h, "advance", p),
+    when(field(h, p, STOPPED), on(h, "stop", p).concat(RETURN)),
+    when(zero(field(h, p, LIVE)), choose(flat([field(h, p, LAUNCHED), size(h, p), I32_LT_U]), on(h, "launch", p), on(h, "finish", p))),
+  ]))
+
+  // advance: the output of a child that now leads its group is due.
+  let leader = child(h, a, field(h, a, HEAD))
+  out = out.push(define([one], [], [(1, Val.Ref(true, chunk(h)))], [
+    LOOP,
+    when(flat([field(h, a, HEAD), size(h, a), I32_LT_U, I32_EQZ]), RETURN),
+    when(flat([equal(field(h, leader, STATUS), DONE), I32_EQZ]), RETURN),
+    set(h, a, HEAD, plus(field(h, a, HEAD), 1)),
+    when(flat([field(h, a, HEAD), size(h, a), I32_LT_U]), flat([
+      field(h, leader, FIRST), lset(1), set(h, leader, FIRST, nil(chunk(h))), set(h, leader, LAST, nil(chunk(h))),
+      while_(zero(empty(b)), flat([a, b, read(chunk(h), 0), call(index(h, "write")), b, read(chunk(h), 1), lset(1)])),
+    ])),
+    br(0), END,
+  ]))
+
+  // sink: the ancestor that holds back the output of a task, or null when it
+  // leads every group above it.
+  out = out.push(define([one], [some], [(1, some)], [
+    a, lset(1),
+    BLOCK, LOOP, field(h, b, PARENT), IS_NULL, br_if(1),
+    when(flat([field(h, field(h, b, PARENT), HEAD), field(h, b, INDEX), I32_NE]), b.concat(RETURN)),
+    field(h, b, PARENT), lset(1), br(0), END, END, null_task,
+  ]))
+
+  // write(task, text)
+  let text = Val.Ref(false, h.string)
+  let last = raw_get(3)
+  out = out.push(define([one, text], [], [(1, some), (1, Val.Ref(true, chunk(h)))], [
+    a, call(index(h, "sink")), lset(2),
+    when(empty(c), flat([b, call(index(h, "show")), RETURN])),
+    b, nil(chunk(h)), struct_new(chunk(h)), lset(3),
+    choose(empty(field(h, c, LAST)), set(h, c, FIRST, last), flat([field(h, c, LAST), last, store(chunk(h), 1)])),
+    set(h, c, LAST, last),
+  ]))
+
+  // show: a finished piece of standard output.
+  out = out.push(define([text], [], [(1, i)], [
+    while_(flat([b, a, ARRAY_LEN, I32_LT_U]), flat([
+      i32c(0), i32c(3), a, b, gc(0x0d), uleb(h.string), [0xad], call(h.print), plus(b, 1), lset(1),
+    ])),
+    i32c(0), i32c(5), i64c(0), call(h.print),
+  ]))
+
+  // run: poll a ready task once. A cancelled task runs its cleanups. What
+  // they trap with is not reported, like on Native. Any other trap stays with
+  // its task until the parent fails with it: a loser hides no later trap.
+  let failed = raw_get(3)
+  let tag = raw_get(4)
+  let asked = raw_get(11)
+  let mut save: Array[Int] = []
+  let mut restore: Array[Int] = []
+  let mut keep: Array[Int] = []
+  if h.wasi {
+    for (k, address) in [SITE, TRAPPED].iter().enumerate() {
+      save = save.concat(flat([i32c(address), [0x28, 2, 0], lset(5 + k)]))
+      restore = restore.concat(flat([i32c(address), raw_get(5 + k), [0x36, 2, 0]]))
+    }
+    for (k, address) in VALUES.iter().enumerate() {
+      save = save.concat(flat([i32c(address), [0x29, 3, 0], lset(7 + k)]))
+      restore = restore.concat(flat([i32c(address), raw_get(7 + k), [0x37, 3, 0]]))
+    }
+    save = save.concat(flat([gget(0), lset(10), i32c(TRAPPED), i32c(0), [0x36, 2, 0]]))
+    restore = restore.concat(flat([raw_get(10), gset(0)]))
+    let mut words = flat([i32c(SITE), [0x28, 2, 0]])
+    for address in VALUES { words = words.concat(flat([i32c(address), [0x29, 3, 0]])) }
+    keep = set(h, a, FAULT, flat([words, gget(0), struct_new(fault(h))]))
+  } else {
+    save = request(BEGIN_TRAP, i64c(0))
+    restore = request(END_TRAP, i64c(0))
+    keep = flat([assign(h, FAULTS, flat([global(h, FAULTS), i64c(1), I64_ADD])), set(h, a, FAULT, global(h, FAULTS)), request(STORE_TRAP, field(h, a, FAULT))])
+  }
+  let first = flat([field(h, a, STARTED), IF_I32, i32c(0), ELSE, field(h, a, INDEX), END, I64_EXTEND_S])
+  out = out.push(define([one], [], [(1, some), (3, i), (2, i), (3, int), (1, Val.Ref(true, h.string)), (1, i)], [
+    global(h, CURRENT), lset(1), assign(h, CURRENT, a), mark(h, a, STATUS, RUNNING), field(h, a, CANCELLED), lset(11), save,
+    when(asked, on(h, "clear", a)),
+    i32c(-2), call(h.frame), lset(2), i32c(1), lset(3),
+    // A trap of the poll function continues after the block.
+    BLOCK, [0x1f, 0x40, 1, 0, 0, 0],
+    a, asked, [0x04, 0x7e], i64c(-1), ELSE, first, END, mark(h, a, STARTED, 1), field(h, a, STEP), call_ref(step(h)), lset(4), i32c(0), lset(3),
+    END, END,
+    i32c(-3), c, I32_SUB, call(h.frame), DROP,
+    assign(h, CURRENT, b), mark(h, a, DEAD, 0),
+    when(flat([failed, field(h, a, CANCELLED), I32_EQZ, I32_AND]), keep), restore,
+    when(flat([asked, failed, I32_OR, tag, i32c(2), I32_LT_U, I32_OR]), flat([
+      on(h, "unregister", a), a, failed, field(h, a, CANCELLED), I32_EQZ, I32_AND, call(index(h, "complete")), RETURN,
+    ])),
+    on(h, "suspended", a),
+  ]))
+
+  // suspended: the frame of the task returned pending.
+  out = out.push(define([one], [], [], [
+    mark(h, a, STATUS, PARKED),
+    when(field(h, a, WAITING), choose(field(h, a, CANCELLED), on(h, "stop", a), on(h, "start", a)).concat(RETURN)),
+    when(flat([field(h, a, CANCELLED), I32_EQZ, field(h, a, UNTIL), i64c(0), I64_LT_S, I32_EQZ, I32_AND]), flat([a, field(h, a, UNTIL), call(index(h, "arm")), RETURN])),
+    when(flat([empty(field(h, a, WAITS)), field(h, a, CANCELLED), I32_OR]), on(h, "ready", a)),
+  ]))
+
+  // fire: every timer that is due.
+  let timer = global(h, TIMERS)
+  out = out.push(define([], [], [(1, some)], [
+    LOOP,
+    when(empty(timer), RETURN),
+    when(flat([field(h, timer, AT), now, I64_GT_S]), RETURN),
+    timer, lset(0), on(h, "disarm", a),
+    choose(flat([field(h, a, WAITING), equal(field(h, a, PHASE), STARTED_PHASE), I32_AND]), mark(h, a, ERROR, TIMED_OUT).concat(on(h, "stop", a)),
+      when(equal(field(h, a, STATUS), PARKED), on(h, "ready", a))),
+    br(0), END,
+  ]))
+
+  // idle: nothing can run now. Only here may a target block (#649).
+  out = out.push(define([], [], [(1, some)], [
+    when(zero(empty(timer)), flat([assign(h, NOW, field(h, timer, AT)), call(index(h, "fire")), RETURN])),
+    // Without a timer no waiting task can continue: a deadlock.
+    me, lset(0),
+    while_(zero(empty(field(h, a, PARENT))), field(h, a, PARENT).concat(lset(0))),
+    on(h, "wake", a),
+    when(empty(global(h, QUEUE)), UNREACHABLE),
+  ]))
+
+  // wake: resume every task below `task` that waits for a channel.
+  out = out.push(define([one], [], [(1, i)], [
+    when(flat([equal(field(h, a, STATUS), PARKED), zero(empty(field(h, a, WAITS))), I32_AND]), mark(h, a, DEAD, 1).concat(on(h, "ready", a))),
+    while_(flat([b, size(h, a), I32_LT_U]), flat([on(h, "wake", child(h, a, b)), plus(b, 1), lset(1)])),
+  ]))
+
+  // turn: run one ready task, or wait for one.
+  out = out.push(define([], [], [(1, some)], [
+    call(index(h, "fire")),
+    when(empty(global(h, QUEUE)), call(index(h, "idle")).concat(RETURN)),
+    global(h, QUEUE), lset(0), assign(h, QUEUE, field(h, a, NEXT)), set(h, a, NEXT, null_task),
+    on(h, "run", a),
+  ]))
+
+  // outcome: consume the group. The first failed child in argument order
+  // fails its parent with its fault. A trap that already unwinds the parent
+  // came first and stays.
+  out = out.push(define([one], [int], [(1, some)], [
+    mark(h, a, WAITING, 0), mark(h, a, SETTLED, 1), mark(h, a, PHASE, COLLECTING),
+    when(flat([field(h, a, FAILED), i32c(0), [0x4e]]), flat([child(h, a, field(h, a, FAILED)), lset(1), report, on(h, "clear", a), THROW0])),
+    when(field(h, a, ERROR), flat([assign(h, PROBLEM, field(h, a, ERROR)), on(h, "clear", a), i64c(-1), RETURN])),
+    field(h, a, WINNER), I64_EXTEND_S,
+  ]))
+
+  // wait(kind, x) -> status: `x` is a time limit or a number of children.
+  let limit = flat([b, i64c(1), I64_LT_S, b, i64c(1000000), I64_GT_S, I32_OR, IF_I32, i32c(1000000000), ELSE, b, I32_WRAP, END])
+  let configure = flat([
+    set(h, c, KIND, a.concat(I32_WRAP)), set(h, c, DEADLINE, b), set(h, c, WIDTH, limit),
+    mark(h, c, PHASE, COLLECTING), mark(h, c, LAUNCHED, 0), mark(h, c, LIVE, 0), mark(h, c, HEAD, 0), mark(h, c, WINNER, 0),
+    mark(h, c, STOPPED, 0), mark(h, c, FAILED, -1), mark(h, c, ERROR, 0), mark(h, c, WAITING, 1),
+  ])
+  let batch = flat([a, i64c(BATCH), [0x51]])
+  out = out.push(define([int, int], [int], [(1, some)], [
+    me, lset(2),
+    when(field(h, c, WAITING), flat([
+      on(h, "outcome", c), lset(0),
+      // A finished batch keeps its results. The next child starts another.
+      when(equal(field(h, c, KIND), BATCH), set(h, c, BASE, field(h, c, COUNT)).concat(mark(h, c, SETTLED, 0))),
+      a, RETURN,
+    ])),
+    // The group before this one, which stays when `Task.all` has no items.
+    when(field(h, c, SETTLED), on(h, "clear", c)),
+    when(flat([batch, size(h, c), b, I32_WRAP, I32_LT_U, I32_AND]), i64c(0).concat(RETURN)),
+    when(zero(size(h, c)), i64c(0).concat(RETURN)),
+    configure, i64c(-2),
+  ]))
+
+  // block(kind, x) -> status: a synchronous call runs its group to the end on
+  // this stack, together with every other task that is ready meanwhile.
+  out = out.push(define([int, int], [int], [(1, some)], [
+    me, lset(2),
+    when(field(h, c, SETTLED), on(h, "clear", c)),
+    when(zero(size(h, c)), i64c(0).concat(RETURN)),
+    configure, mark(h, c, STATUS, BLOCKED),
+    choose(field(h, c, CANCELLED), on(h, "stop", c), on(h, "start", c)),
+    while_(zero(ended(c)), call(index(h, "turn"))),
+    mark(h, c, STATUS, RUNNING),
+    on(h, "outcome", c), lset(0),
+    // The group was cancelled together with this task, which unwinds now.
+    when(field(h, c, CANCELLED), THROW0),
+    a,
+  ]))
+
+  // sleep(ms) -> status
+  let fail = fn(e: Int) { flat([assign(h, PROBLEM, i32c(e)), i64c(-1), RETURN]) }
+  out = out.push(define([int], [int], [(1, some)], [
+    me, lset(1),
+    when(flat([field(h, b, UNTIL), i64c(0), I64_LT_S]), flat([
+      when(flat([a, i64c(0), I64_LT_S]), fail(NEGATIVE_DURATION)),
+      when(flat([a, i64c(10000), I64_GT_S]), fail(LONG_DURATION)),
+      set(h, b, UNTIL, later(a)),
+    ])),
+    when(flat([now, field(h, b, UNTIL), I64_LT_S]), i64c(-2).concat(RETURN)),
+    set(h, b, UNTIL, i64c(-1)), i64c(0),
+  ]))
+
+  // state(index): the finished frame of a child.
+  out = out.push(define([i], [Val.AnyStruct], [], [me, read(task(h), KIDS), a, array_get(kids(h)), read(task(h), STATE)]))
+
+  // error: the text of the last failure.
+  let mut texts: Array[Int] = []
+  for k in 1..<TEXTS.len() {
+    texts = texts.concat(when(equal(global(h, PROBLEM), k), flat([i32c(0), i32c(TEXTS[k].byte_len()), gc(0x09), uleb(h.string), uleb(h.data + k - 1), RETURN])))
+  }
+  out = out.push(define([], [text], [], [texts, UNREACHABLE]))
+
+  // before and after: standard output of a task that does not lead its group
+  // is captured between them.
+  let held = flat([me, call(index(h, "sink")), IS_NULL, I32_EQZ])
+  out = out.push(define([], [], [], [when(held, flat([i32c(0), i32c(9), i64c(0), call(h.print)]))]))
+  out = out.push(define([i], [], [], [
+    when(zero(held), flat([a, i32c(5), i64c(0), call(h.print), RETURN])),
+    when(a, flat([i32c(0), i32c(3), i64c(10), call(h.print)])),
+    me, call(h.take), call(index(h, "write")),
+  ]))
+
+  // park(channel) -> 1 when the task may wait. A root task, and one that the
+  // deadlock detector resumed, may not.
+  let q = Val.Ref(false, channel(h))
+  out = out.push(define([q], [i], [(1, some), (2, waiting)], [
+    me, lset(1),
+    when(flat([empty(field(h, b, PARENT)), field(h, b, DEAD), I32_OR]), flat([mark(h, b, DEAD, 0), assign(h, PROBLEM, i32c(DEADLOCK)), i32c(0), RETURN])),
+    set(h, b, WAITS, a),
+    b, nil(waiter(h)), struct_new(waiter(h)), lset(3),
+    a, read(channel(h), WAITERS), lset(2),
+    choose(empty(c), flat([a, d, store(channel(h), WAITERS)]), flat([
+      while_(zero(empty(c.concat(read(waiter(h), LINK)))), flat([c, read(waiter(h), LINK), lset(2)])), c, d, store(waiter(h), LINK),
+    ])),
+    i32c(1),
+  ]))
+
+  // notify: every waiter tries its operation again, in the order it came.
+  out = out.push(define([q], [], [(1, waiting)], [
+    a, read(channel(h), WAITERS), lset(1), a, nil(waiter(h)), store(channel(h), WAITERS),
+    while_(zero(empty(b)), flat([on(h, "ready", b.concat(read(waiter(h), 0))), b, read(waiter(h), LINK), lset(1)])),
+  ]))
+
+  // channel(capacity) -> status, with the channel as the payload.
+  out = out.push(define([int], [int], [], [
+    when(flat([a, i64c(1), I64_LT_S, a, i64c(1024), I64_GT_S, I32_OR]), fail(CAPACITY)),
+    assign(h, PAYLOAD, flat([a, I32_WRAP, array_new_default(slots(h)), i32c(0), i32c(0), i32c(1), nil(waiter(h)), struct_new(channel(h))])), i64c(0),
+  ]))
+
+  let of = fn(k: Int) { a.concat(read(channel(h), k)) }
+  let open = of(OPEN)
+  let place = fn(at: Array[Int]) { flat([of(ITEMS), at, of(ITEMS), ARRAY_LEN, I32_REM_U]) }
+  let blocked = fn(e: Array[Int]) { flat([a, call(index(h, "park")), [0x04, 0x7e], i64c(-2), ELSE, i64c(-1), END, RETURN]).concat(e) }
+  // send(channel, value, wait) -> 1 sent, 0 full, -2 blocked, -1 error
+  out = out.push(define([q, Val.AnyStruct, i], [int], [], [
+    when(zero(open), fail(CLOSED)),
+    when(flat([of(LENGTH), of(ITEMS), ARRAY_LEN, I32_EQ]), flat([when(c, blocked([])), i64c(0), RETURN])),
+    place(flat([of(START), of(LENGTH), I32_ADD])), b, array_set(slots(h)),
+    a, plus(of(LENGTH), 1), store(channel(h), LENGTH), a, call(index(h, "notify")), i64c(1),
+  ]))
+
+  // recv(channel, wait) -> 1 with the payload, 0 when closed or empty
+  out = out.push(define([q, i], [int], [], [
+    when(of(LENGTH), flat([
+      assign(h, PAYLOAD, flat([of(ITEMS), of(START), array_get(slots(h))])),
+      of(ITEMS), of(START), [0xd0, 0x6b], array_set(slots(h)),
+      a, plus(of(START), 1), of(ITEMS), ARRAY_LEN, I32_REM_U, store(channel(h), START),
+      a, plus(of(LENGTH), -1), store(channel(h), LENGTH), a, call(index(h, "notify")), i64c(1), RETURN,
+    ])),
+    when(flat([open, b, I32_AND]), blocked([])),
+    when(flat([open, b, I32_OR, I32_EQZ]), fail(CLOSED)),
+    i64c(0),
+  ]))
+
+  // close: receivers still get what was sent before.
+  out = out.push(define([q], [int], [], [a, i32c(0), store(channel(h), OPEN), a, call(index(h, "notify")), i64c(0)]))
+  out
+}

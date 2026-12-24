@@ -245,6 +245,9 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
       }
     }
     if found && label != "Console" { continue }
+    // `Task.sleep` needs no clock of the target, so without one this label
+    // grants nothing and every other use of the clock is still refused.
+    if label == "Clock" && table.language.tasks { continue }
     if label == "Console" {
       for i in 0..<3 { ops = ops.insert(i) }
     } else if let Some(index) = table.operations.get(label) {

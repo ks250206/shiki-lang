@@ -14,7 +14,9 @@ import resolve
 import types
 import types.{Ty}
 import wasmgc
-import wasmgc.{Val, Extra, flat, raw_get, lset, ltee, i32c, i64c, call, read, cast, struct_new, array_get, array_get_u, array_set, array_new_default, uleb}
+import wasmgc.{Extra}
+import wasm_code
+import wasm_code.{Val, flat, raw_get, lset, ltee, i32c, i64c, call, read, cast, struct_new, array_get, array_get_u, array_set, array_new_default, uleb}
 
 fn reject(message: String) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, message)
@@ -681,7 +683,7 @@ fn address(base: Array[Int], offset: Int) -> Array[Int] {
 }
 
 fn helper(x: Extra, params: Array[Val], results: Array[Val], locals: Array[(Int, Val)], code: Array[Int]) -> (Extra, Int) {
-  let (next, sig) = wasmgc.add_type(x, wasmgc.func_type(params, results))
+  let (next, sig) = wasmgc.add_type(x, wasm_code.func_type(params, results))
   wasmgc.add_helper(next, sig, locals, code)
 }
 
@@ -770,16 +772,16 @@ fn own_alloc(shared: Int) -> Array[Int] {
 // private globals after those of the program, so no store in linear memory
 // can forge them.
 fn pending(c: Context, id: Array[Int], ptr: Array[Int]) -> Array[Int] {
-  flat([id, wasmgc.gset(c.pending), ptr, wasmgc.gset(c.pending + 1)])
+  flat([id, wasm_code.gset(c.pending), ptr, wasm_code.gset(c.pending + 1)])
 }
 
 // Post-return ends the lifetime of one result. Another export or pointer is
 // refused before anything changes.
 fn linked_post(global: Int) -> Array[Int] {
   flat([word(STATE), i32c(RETURNED), [0x47], FAIL,
-    raw_get(1), wasmgc.gget(global), [0x47], FAIL,
-    raw_get(0), wasmgc.gget(global + 1), [0x47], FAIL,
-    i32c(0), wasmgc.gset(global), i32c(0), wasmgc.gset(global + 1),
+    raw_get(1), wasm_code.gget(global), [0x47], FAIL,
+    raw_get(0), wasm_code.gget(global + 1), [0x47], FAIL,
+    i32c(0), wasm_code.gset(global), i32c(0), wasm_code.gset(global + 1),
     set_cursor(true, i32c(wasmgc.ARENA)), set_word(STATE, i32c(IDLE)), END])
 }
 
@@ -955,7 +957,7 @@ fn sequence(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) 
   let array = raw_get(5)
   let addr = raw_get(0)
   let value = raw_get(1)
-  let mut locals = [(if lift { 4 } else { 3 }, Val.I32), (1, wasmgc.nullable(wasmgc.value_of(c.table, if lift { n.ty } else { items })))]
+  let mut locals = [(if lift { 4 } else { 3 }, Val.I32), (1, wasm_code.nullable(wasmgc.value_of(c.table, if lift { n.ty } else { items })))]
   if lift && !collection { locals = [(4, Val.I32), (1, Val.Ref(true, index))] }
   let bytes = flat([count, i32c(stride), [0x6c]])
   let mut code: Array[Int] = []
@@ -1009,7 +1011,7 @@ fn sequence(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) 
 fn bits(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
   let key = match n.ty { ir.Ty.Adt(_, args) => args[0], _ => n.ty }
   if lift {
-    let set = wasmgc.nullable(wasmgc.value_of(c.table, n.ty))
+    let set = wasm_code.nullable(wasmgc.value_of(c.table, n.ty))
     let count = match key {
       ir.Ty.Adt(id, _) => match c.program.adts[id].shape { ir.Shape.Enum(vs) => vs.len(), _ => 0 },
       _ => 0,
@@ -1027,7 +1029,7 @@ fn bits(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
     raw_get(3), raw_get(4), LENGTH, [0x4f, 0x0d, 1],
     raw_get(2), i32c(1), raw_get(4), raw_get(3), array_get(index), read(wasmgc.index_of(c.table, key), 0), [0x74, 0x72], lset(2),
     address(raw_get(3), 1), lset(3), [0x0c, 0, 11, 11], raw_get(0), raw_get(2), scalar_store(n), END])
-  ([(2, Val.I32), (1, wasmgc.nullable(wasmgc.value_of(c.table, items)))], code)
+  ([(2, Val.I32), (1, wasm_code.nullable(wasmgc.value_of(c.table, items)))], code)
 }
 
 fn conversion(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]) {
@@ -1041,7 +1043,7 @@ fn conversion(c: Context, n: Node, lift: Bool) -> (Array[(Int, Val)], Array[Int]
     let mut locals: Array[(Int, Val)] = []
     if lift && !n.methods.is_empty() {
       let result = c.program.functions[n.methods[0]].signature.result
-      locals = [(1, wasmgc.nullable(wasmgc.value_of(c.table, result)))]
+      locals = [(1, wasm_code.nullable(wasmgc.value_of(c.table, result)))]
     }
     return (locals, aggregate(c, n, lift))
   }
@@ -1270,7 +1272,7 @@ fn truthy(nodes: Array[Node], imports: Array[Crossing]) -> Array[Bool] {
 }
 
 fn export_bytes(name: String, index: Int) -> Array[Int] {
-  wasmgc.name(name).push(0).concat(uleb(index))
+  wasm_code.name(name).push(0).concat(uleb(index))
 }
 
 // The native WIT importer uses Wasmi, which has no Wasm GC. Straight-line
@@ -1300,7 +1302,7 @@ fn text_body(f: ir.Function) -> Option[Array[Int]] {
     next += 2
     match inst.op {
       ir.Op.Text(s) if s.byte_len() <= 256 => {
-        let bytes = wasmgc.bytes(s)
+        let bytes = wasm_code.bytes(s)
         code = code.concat(flat([i32c(bytes.len()), lset(local + 1), alloc(0, 1, raw_get(local + 1)), lset(local)]))
         for (i, byte) in bytes.iter().enumerate() {
           code = code.concat(flat([raw_get(local), i32c(byte), [0x3a, 0], uleb(i)]))
@@ -1331,20 +1333,20 @@ fn text_library(program: ir.Program, exports: Array[Crossing]) -> Option[Array[I
     bodies = bodies.concat(text_body(program.functions[f.function])?)
   }
   let i = Val.I32
-  let mut signatures = flat([wasmgc.func_type([i, i, i, i], [i]), wasmgc.func_type([i], []), wasmgc.func_type([i], [i])])
+  let mut signatures = flat([wasm_code.func_type([i, i, i, i], [i]), wasm_code.func_type([i], []), wasm_code.func_type([i], [i])])
   let mut funcs = [0, 1, 2]
-  let mut names = wasmgc.name("memory").concat([2, 0]).concat(export_bytes("cabi_realloc", 0))
+  let mut names = wasm_code.name("memory").concat([2, 0]).concat(export_bytes("cabi_realloc", 0))
   for (j, f) in exports.iter().enumerate() {
-    signatures = signatures.concat(wasmgc.func_type(f.slots, f.results))
+    signatures = signatures.concat(wasm_code.func_type(f.slots, f.results))
     funcs = funcs.concat(uleb(3 + j))
     names = names.concat(export_bytes(f.name, 3 + j)).concat(export_bytes("cabi_post_" + f.name, 1))
   }
   let code = flat([wasmgc.body_bytes([(2, Val.I64), (1, i)], realloc()),
     wasmgc.body_bytes([], RESET.concat(END)), wasmgc.body_bytes([(2, i)], wasmgc.wasi_utf8()), bodies])
   let count = exports.len() + 3
-  Some(flat([[0, 0x61, 0x73, 0x6d, 1, 0, 0, 0], wasmgc.section(1, wasmgc.vector(count, signatures)),
-    wasmgc.section(3, wasmgc.vector(count, funcs)), wasmgc.section(5, [1, 0, 1]),
-    wasmgc.section(7, wasmgc.vector(2 + 2 * exports.len(), names)), wasmgc.section(10, wasmgc.vector(count, code))]))
+  Some(flat([[0, 0x61, 0x73, 0x6d, 1, 0, 0, 0], wasm_code.section(1, wasm_code.vector(count, signatures)),
+    wasm_code.section(3, wasm_code.vector(count, funcs)), wasm_code.section(5, [1, 0, 1]),
+    wasm_code.section(7, wasm_code.vector(2 + 2 * exports.len(), names)), wasm_code.section(10, wasm_code.vector(count, code))]))
 }
 
 pub fn generate(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.Problem] {
@@ -1417,11 +1419,11 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
     }
     c = Context { lift: c.lift.push(lift), lower: c.lower.push(lower), taken: c.taken.push(taken), ..c }
   }
-  let mut names = wasmgc.name("memory").concat([2, 0]).concat(export_bytes("cabi_realloc", entry))
+  let mut names = wasm_code.name("memory").concat([2, 0]).concat(export_bytes("cabi_realloc", entry))
   let mut count = 2
   for (k, f) in exports.iter().enumerate() {
     let result = wasmgc.value_of(obj.t, plan.nodes[f.result].ty)
-    let (next, index) = helper(x, f.slots, f.results, [(1, i), (1, wasmgc.nullable(result))], wrapper(c, f, k + 1, wasmgc.fresh(x)))
+    let (next, index) = helper(x, f.slots, f.results, [(1, i), (1, wasm_code.nullable(result))], wrapper(c, f, k + 1, wasmgc.fresh(x)))
     x = next
     names = names.concat(export_bytes(f.name, index))
     count += 1
@@ -1442,5 +1444,5 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
       if f.function == i { bodies = bodies.push(import_body(c, f, k)) }
     }
   }
-  Ok(wasmgc.assemble(obj, x, [], [], 0, wasmgc.vector(count, names), bodies))
+  Ok(wasmgc.assemble(obj, x, [], [], 0, wasm_code.vector(count, names), bodies))
 }

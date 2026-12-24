@@ -1179,6 +1179,17 @@ fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[In
     let params = if args.is_empty() { [t] } else { args.iter().map(fn(_) { t }).collect() }
     return args_against(c, b, position, args, params, r).concat(match t { ir.Ty.Array(_) => [], _ => shape(r, "array", t) })
   }
+  if let Some((kinds, out)) = ir.iterator(name) {
+    let mut params: Array[ir.Ty] = []
+    for k in kinds { params = params.push(kind_ty(k, peek(c, args.get(1).unwrap_or(-1)).unwrap_or(ir.Ty.Unit))) }
+    if kinds.contains("Next") {
+      match params[1] {
+        ir.Ty.Function([], _, _) => (),
+        _ => return uses(c, b, position, args).concat(shape(args.get(1), "pull function", params[1])),
+      }
+    }
+    return args_against(c, b, position, args, params, r).concat(same(r, kind_ty(out, ir.Ty.Unit), t))
+  }
   let (kinds, out_kind, _) = match ir.intrinsic(name) {
     Some(k) => k,
     None => return uses(c, b, position, args),

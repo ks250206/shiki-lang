@@ -1,0 +1,38 @@
+// Losing, expired and cancelled tasks run each cleanup once, innermost first.
+async fn leaf(name: String, ms: Int) -> Int effects { Async, Clock, Console } {
+  defer { println(name + " defer 1") }
+  errdefer { println(name + " errdefer") }
+  defer { println(name + " defer 2") }
+  await Task.sleep(ms)
+  println(name + " end")
+  ms
+}
+
+async fn branch(name: String, ms: Int) -> Int effects { Async, Clock, Console } {
+  defer { println(name + " branch") }
+  let r = await Task.zip(leaf(name + ".a", ms), leaf(name + ".b", ms * 2))
+  r.0 + r.1
+}
+
+async fn receive(ch: Channel[Int]) -> Int effects { Async, Console } {
+  defer { println("receiver") }
+  match await Channel.recv(ch) { Ok(Some(x)) => x, _ => -1 }
+}
+
+async fn wait(ch: Channel[Int]) -> Result[Int, String] effects { Async, Clock, Console } {
+  await Task.timeout(30, receive(ch))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  println(await Task.select(branch("lost", 400), leaf("won", 20)))
+  println(await Task.timeout(30, branch("late", 400)))
+  println(await Task.timeout(400, leaf("kept", 10)))
+  println(await Task.timeout(400, Task.timeout(30, leaf("twice", 900))))
+  let ch = await Channel.new[Int](1)?
+  println(await wait(ch))
+  await Channel.send(ch, 7)?
+  println(await wait(ch))
+  await Channel.close(ch)?
+  println(await Channel.recv(ch))
+  Ok(())
+}

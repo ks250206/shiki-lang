@@ -16,7 +16,7 @@ Wasm が 1 を使うために `native_user` を立てると、2 と 3 も有効�
 `compiler/features.shiki` の機能別の選択に置き換え、Wasm の値と資源の所有権を定める。
 
 本 ADR の変更は整理だけで、下の「WASI の操作の表」の 2 点を除き、生成結果を変えない。
-**#637 の時点では、Wasm でどの機能も有効にしない。** その後に有効にした機能は「機能の選択」の表に記す。
+その後の Issue が Wasm の機能を順に有効にする。#638 は `coroutines`、`closing`、`tasks` を有効にした（下の「Wasm の実行器と generator」）。有効にした機能は「機能の選択」の表に記す。
 Runtime ABI 3、Slot ABI 3、Computational Provider ABI 1、Host Provider ABI 2、Core の wire 形式、
 Stage 0 の凍結ファイルは変更しない。
 
@@ -26,14 +26,14 @@ Stage 0 の凍結ファイルは変更しない。
 
 | レコード | 内容 | 選べる出力先 |
 | --- | --- | --- |
-| `Language` | 結果が普通の Core になる言語機能。16 個（#637 の 15 個と、#639 の `console_handlers`） | すべて |
-| `Native` | `c_calls`、`slot_assertions`、`executor_entry`、`numbers` | Native だけ |
+| `Language` | 結果が普通の Core になる言語機能。17 個（#637 の 15 個、`closing`、#639 の `console_handlers`） | すべて |
+| `Native` | `c_calls`、`slot_assertions`、`numbers` | Native だけ |
 | `Host` | `services`、`streams` | Native だけ |
 
 | 構成 | 使う経路 | 内容 |
 | --- | --- | --- |
-| `features.native()` | `--target native --pipeline core` | `console_handlers` を除く全部 |
-| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `cells`（#640、下の「`Cell` の表現」）、`effect_rows` と `console_handlers`（#639） |
+| `features.native()` | `--target native --pipeline core` | `closing` と `console_handlers` を除く全部 |
+| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `coroutines`、`closing`、`tasks`、`cells`（#640）、`effect_rows` と `console_handlers`（#639） |
 | `features.none()` | JS、`component`、ブラウザ、コンパイラ自身（`compiler-bootstrap`） | なし |
 | `features.portable(language)` | 上の `wasm()` と検証用の段 | `Language` だけ。`Native` と `Host` は常に偽 |
 
@@ -54,6 +54,7 @@ Core には参照カウント、`Header`、`Slot`、`Descriptor` がない。Nat
 | フラグ | 有効にする処理 | 旧参照箇所 | 切り替える Issue |
 | --- | --- | --- | --- |
 | `coroutines` | async 関数、generator、async クロージャーのフレーム化と `await` | `lower.suspends_in` 1273、`await_task` 4239、`await_direct` 4270、`raw_expr` 5267・5289、`instances` 6055、`mono.row` 169 | [#638](https://github.com/ks250206/shiki-lang/issues/638) |
+| `closing` | `yield` をまたぐ `defer` と `errdefer`。途中で捨てた反復子のフレームを `iter.` の組み込み操作で閉じる | なし（#638 で追加） | #638。Native は参照カウントでフレームを解放するため、引き続き拒否する |
 | `tasks` | `Task`、`Channel`、`std.sync` を `shapes.TASK_OPERATIONS` の抽象操作へ変換 | `lower.task_name` 4207、操作の登録（下記） | [#647](https://github.com/ks250206/shiki-lang/issues/647)。`Task` の結合・期限・選択は #638 が先に使う |
 | `effect_rows` | trait オブジェクトのメソッドの効果、プレリュードのコールバックの効果 | `lower.declaration` 2136、`hir.configured_with` 141 | [#639](https://github.com/ks250206/shiki-lang/issues/639) |
 | `console_handlers` | `Console.capture` と `Console.handle` を抽象操作 `$console.capture`・`$console.handle` へ変換（[ADR 0280](0280-effect-handler-suspension-cleanup-and-stack-switching.md)）。Native の後段は未対応で、選ばない | #639 で追加（旧参照なし） | #639 |
@@ -75,8 +76,10 @@ Core には参照カウント、`Header`、`Slot`、`Descriptor` がない。Nat
 | --- | --- | --- | --- |
 | `native.c_calls` | `extern "C"` を `$c.` の操作として登録し、`Unsafe` で許す | `lower.await_direct` 4307、`instances` 6030、`shapes.row` 127 | 使わない |
 | `native.slot_assertions` | 失敗した `assert` が被演算子を Slot から描画する Core の形 | `lower.lower_assert` 656、`assertion` 701、`statement` 1260 | 使わない。診断は #641 が検証する |
-| `native.executor_entry` | `main` のフレームをホストプロバイダーの実行器で始める | `lower.function` 5941 | 使わない。入口の駆動は #638 が決める |
 | `native.numbers` | 64 ビット未満の整数を `Int` で、`U64` をプレリュードのレコードで、`F16`・`BF16` を `F64` で運ぶ | `lower.carried_width` 904、`is_u64` 911、`default_value` 2589、`invoke` 2795・2798、`u64_word` 3114、`range_case` 3144、`decision` 3385、`raw_expr` 5285・5286・5287・5348・5362・5368・5392・5787・5788・5789・5791・5792・5795、`shapes.lower` 176・178・179・180、`shapes.collect` 382（`U64` の予約）、`hir.configured_with` 223 | 使わない。すべての固定幅と `F16`・`BF16` を Wasm の運び方で表す（#643） |
+
+以前の `native.executor_entry`（`main` のフレームを実行器で始める）は、#638 で `Language.tasks` に統合した。
+`Task.run` を持つ出力先はどれも同じ入口を使うため、Native だけの機能ではない。
 
 ### 3. ホスト操作
 
@@ -137,8 +140,8 @@ WASI の async プログラムは `bootstrap` と `wasi` の両方を立てる�
 有効にする側の注意が 3 つある。
 
 - `tasks` は `coroutines` を前提とする。中断する操作はフレームの中でしか待てない。
-- `Task.sleep` は効果 `Clock` を伴うが、`Clock` の操作は `host.services` か WASI の表が登録する。どちらもない `wasm-gc` で許す方法は #638 と #647 が決める。
-- `coroutines` を `features.wasm()` で真にするだけでは、async の `main` は切り替わらない。`wasmgc.generate_checked`（`wasmgc` 3311〜3320）は、`wasm-gc` の async の `main` を必ず `async_legacy.specialize` に送り、WASI では共通の lowering が失敗したときに送る。#638 はこの分岐も置き換える。
+- `Task.sleep` は効果 `Clock` を伴うが、`Clock` の操作は `host.services` か WASI の表が登録する。どちらもない `wasm-gc` では、`shapes.row` が `tasks` の間だけラベル `Clock` を操作のない効果として受け入れる（#638）。
+- `wasmgc.generate_checked` と `testing.wasi_bench` は `async_legacy.specialize` を呼ばない（#638）。Wasm の async はすべて共通の lowering を通る。`async_legacy.shiki` を使うのは `cli.shiki` の JIT の経路だけである。
 
 ## Wasm の値と資源の所有権
 
@@ -212,6 +215,63 @@ Wasm では値の共有を実行時に判定できないため、Wasm の emitte
 4. **閉じ忘れを隠さない。** ファイナライザーで回収しない。プログラムの終了時にホストが回収する資源は、言語の後始末として数えない。
 5. **中断中の資源はフレームが持つ。** フレームを破棄するときは、再開ではなく取消の poll を行い、登録済みの後始末を実行してからフレームを捨てる（ADR 0351、ADR 0352 と同じ規則）。
 
+## Wasm の実行器と generator（#638）
+
+フレームは ADR 0351 の列挙型のまま、emitter が Wasm GC の `struct` にする。参照カウントも Wasm 専用の
+変換もない。`compiler/wasm_tasks.shiki` が実行器、`compiler/wasm_iters.shiki` が反復の後始末を、
+モジュールの中の関数として生成する。どちらも使わないプログラムには何も加えない。
+
+### 実行器
+
+`shapes.TASK_OPERATIONS` のうち `Task.*` と `Channel.*` を、`crates/shiki-host-providers/src/exec.rs` と同じ
+意味で実装する。違いは次のとおり。
+
+- **スレッドは 1 本。** 実行可能なタスクを 1 つずつ poll する。
+- **時刻は論理時刻。** 実行できるタスクがなくなると、`idle` が最も早い期限まで時計を進める（[ADR 0289](0289-async-await-and-channel-state-machines.md)）。3 つの出力先で同じ結果になる。同じ時刻の期限は、親を子より先に、兄弟を引数の順に起こす。そのため `select` で同時に終わった枝は、先の引数が勝つ。加算が 64 ビットを超える時刻は最後の時刻 `2^63 - 1` に丸め、負の値へ折り返さない。
+- **トラップはタスクが持つ。** poll はトラップの記録が空の状態で始まり、終わると元の記録に戻る。失敗したタスクは位置と文を自分で持ち、`outcome` で親が再送出するときに初めて報告の対象になる。選択に負けた枝や期限切れの枝の中で起きた失敗は、枝と一緒に捨てられ、後の無関係なトラップの報告に影響しない。取り消したタスクの後始末のトラップは取消を置き換えない（ADR 0352）。
+- **子の標準出力は引数の順に中継する**（ADR 0352）。
+
+後続の Issue は次の 2 か所に接続する。
+
+| 関数 | 役割 | 接続する Issue |
+| --- | --- | --- |
+| `idle` | 待つ唯一の場所。ブロックできる出力先は、時計を進める代わりに pollable か期限の早い方を待ち、`ready` を呼ぶ | #649 |
+| `park`、`notify` | タスクを待機の列に入れ、起こす。`Channel` が使う | #647（`Watch`、`Broadcast`、`Mutex`、`Semaphore`、`Atomic`、`Channel.select`） |
+
+未対応の操作は、操作の名前を付けた SHK-B001 で拒否する。
+
+同期関数の中の `Task.run` は、同じスタックの上で他のタスクも進める。下のスタックで待つタスクは、上の呼び出しが
+終わるまで再開できない。上の呼び出しがそのタスクを待つと、Native ならスレッドを足して進むところで
+deadlock と診断する。
+
+### 途中で捨てた generator
+
+反復子は値で、捨てても何も実行されない。後始末のある generator が 1 つでもあるプログラムでは、反復子を
+消費する箇所（`for` と、反復子を受け取って反復子でない値を返すメソッド）が*走査*を開き、終わるときに閉じる。
+
+1. 走査の中で始まった generator は、そこに*カーソル*を登録する。
+2. `yield` は、続きを取り出すクロージャをカーソルに預ける。
+3. 走査を閉じると、中断中のカーソルを登録と逆の順に 1 度ずつ再開する。再開した本体は、続きの代わりに登録済みの `defer` を逆順に実行する。途中で捨てることは失敗ではないので、`errdefer` は実行しない。
+
+走査を閉じる処理は `defer` と同じスタックに積む。したがって、`break`、`return`、外側のループへの `continue`、
+トラップ、取消のどれでも、他の後始末との順序は変わらない。`chain`、`flat_map`、`flatten`、`cycle`、`rev` は、
+使い終えた部分を次の部分より先に閉じる。ある後始末がトラップしても残りを実行し、最初の失敗を保つ。
+巻き戻しのブロックは、後始末が読む値がすべて同じ経路だけで共有する。`if` の両方の腕にある走査は、ハンドルが
+違うので別のブロックを使う。
+
+`crates/shiki-interpreter/src/cursor.rs` と同じ順序である。generator は純粋なので、順序を観測できるのは
+後始末がトラップするときだけである。
+
+### 完了したフレームの再開
+
+`Done` と `Gone` の再 poll は SHK-R012 で、本体も後始末も実行しない。実行器は poll のたびに前のフレームを
+新しいフレームに置き換え、完了後は結果だけを持つ。カーソルも、再開した時点で預かったクロージャを手放す。
+このため、利用者のプログラムから古いフレームを再開する方法はない。
+
+`crates/shiki-cli/tests/selfhost_wasm_async.rs` が、3 つの出力先とインタプリタの標準出力、終了状態、
+トラップの位置と文の全体を比べ、後始末の順序を記録する。Stage 2 だけでビルドした `.wasm` を Wasmtime と
+Node で直接実行し、Rust のバックエンドへの引き渡しを失敗とする。
+
 ## 検証
 
 `main.shiki` の開発用の段 `lower --features NAME,…` と `emit-wasmgc --features NAME,…` は、選んだ
@@ -232,11 +292,10 @@ Wasm では値の共有を実行時に判定できないため、Wasm の emitte
 
 - `extern "C"` の関数と、コンパイラと同じ宣言の `shiki_emit_v1` は、`Language` を全部選んでも `wasm-gc` と WASI の両方で拒否する。
 - `Io.*` の stream も同じく拒否する。
-- `assert` と `main` は、`Language` を全部選んでも `native.slot_assertions` と `native.executor_entry` の形にならない。
+- `assert` は、`Language` を全部選んでも `native.slot_assertions` の形にならない。
 - WASI のレコードのフィールドの行が、操作の最終の番号と一致する。`cells` を選んだ `State` と、機能を選ばない `Clock` で確かめる。
 
-今の `wasm-gc` の emitter では、16 個の例のうち 15 個がそのまま動く。
-`tasks` は async の `main` の入口と実行器（#638、#647）が残っている。例は各機能の代表であり、機能の全体が
+今の `wasm-gc` の emitter では、16 個の例のすべてがそのまま動く。例は各機能の代表であり、機能の全体が
 動くことを示すものではない。たとえば `U64.to_string` の `int.unsigned_text` には対応する生成がない。
 
 `crates/shiki-cli/tests/selfhost_wasm_cells.rs` は、`Cell` の同一性、書き込みの途中の失敗、`defer` と `errdefer` の順序、
