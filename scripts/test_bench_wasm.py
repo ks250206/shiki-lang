@@ -558,7 +558,7 @@ class Rules(unittest.TestCase):
     def test_budget_schema(self):
         good = json.loads(bench.BUDGETS.read_text(encoding="utf-8"))
         self.assertEqual(bench.budget_problems(good), [])
-        hello, tasks = ("cases", "hello", "wasm"), ("cases", "async_tasks")
+        hello, http = ("cases", "hello", "wasm"), ("cases", "http")
         changes = [
             (("schemaVersion",), 2), (("schemaVersion",), True), (("schemaVersion",), "1"),
             (("tolerance",), {}), (("tolerance", "bytes"), -1), (("tolerance", "bytes"), 1e3),
@@ -574,10 +574,10 @@ class Rules(unittest.TestCase):
             ((*hello, "core", "events"), ["stage2:adapter_attached"]), ((*hello, "core", "events"), "stage2:output"),
             ((*hello, "auto", "artifact"), "bundled_runner"), ((*hello, "rejection"), {}),
             ((*hello, "core", "rejections"), [{}]), ((*hello, "core", "rejections"), None),
-            ((*tasks, "wasm", "core"), good["cases"]["async_tasks"]["wasm"]["auto"]),
-            ((*tasks, "wasm", "auto", "exit"), 1), ((*tasks, "wasip2", "core", "code"), None),
-            ((*tasks, "wasip2", "core", "rejections"), []), ((*tasks, "wasip2", "issue"), "638"),
-            ((*tasks, "wasm-gc", "knownOutput"), ""), ((*tasks, "wasm-gc", "knownOutput"), False),
+            ((*http, "wasm", "core"), good["cases"]["http"]["wasm"]["auto"]),
+            ((*http, "wasm", "auto", "exit"), 0), ((*http, "wasm", "core", "code"), None),
+            ((*http, "wasm", "core", "rejections"), []), ((*http, "wasm", "issue"), "638"),
+            ((*http, "wasm-gc", "knownOutput"), ""), ((*http, "wasm-gc", "knownOutput"), False),
         ]
         for path, value in changes:
             bad = copy.deepcopy(good)
@@ -588,27 +588,27 @@ class Rules(unittest.TestCase):
             with self.subTest(".".join(path), value=value):
                 self.assertTrue(bench.budget_problems(bad))
         # The same change in both pipelines, so that only its own rule can object.
-        first, last = (0, "is not in async_direct.shiki"), (1, "host_rejected")
+        first, last = (0, "is not in http.shiki"), (1, "host_rejected")
         for (i, message), fields in (
-                (first, dict(span="343-347")), (first, dict(span=dict(file="async_direct.shiki", startByte=343))),
-                (first, dict(span=dict(file="other.shiki", startByte=343, endByte=347))),
-                (first, dict(span=dict(file="async_direct.shiki", startByte="343", endByte=347))),
-                (first, dict(span=dict(file="async_direct.shiki", startByte=347, endByte=343))),
-                ((0, "is incomplete"), dict(line="12")), ((0, "is incomplete"), dict(column=0)),
+                (first, dict(span="10-14")), (first, dict(span=dict(file="http.shiki", startByte=10))),
+                (first, dict(span=dict(file="other.shiki", startByte=10, endByte=14))),
+                (first, dict(span=dict(file="http.shiki", startByte="10", endByte=14))),
+                (first, dict(span=dict(file="http.shiki", startByte=14, endByte=10))),
+                ((0, "is incomplete"), dict(line="10")), ((0, "is incomplete"), dict(column=0)),
                 ((0, "is not a rejection"), dict(line=None)), ((0, "is not a rejection"), dict(typo=1)),
                 ((0, "phase is 'unknown'"), dict(phase="unknown")), ((0, "without a code"), dict(code="B001")),
                 (last, dict(feature=" ")), (last, dict(feature=["x"])), (last, dict(code=None)),
                 (last, dict(phase="bundle"))):
             bad = copy.deepcopy(good)
             for pipeline in bench.PIPELINES:
-                bad["cases"]["async_direct"]["wasm-gc"][pipeline]["rejections"][i].update(fields)
+                bad["cases"]["http"]["wasm-gc"][pipeline]["rejections"][i].update(fields)
             with self.subTest(rejection=i, fields=fields):
                 self.assertIn(message, "\n".join(bench.budget_problems(bad)))
         for case, target, events in (
                 ("hello", "wasm", ["host:output"]), ("hello", "wasm", ["linker:output"]),
                 ("hello", "wasip2", ["host:adapter_attached", "stage2:output"]),
-                ("async_direct", "wasm-gc", ["host:stage2_rejected", "stage2:handoff", "host:host_rejected"]),
-                ("async_direct", "wasm-gc", ["stage2:stage2_rejected", "stage2:handoff", "stage2:host_rejected"])):
+                ("http", "wasm-gc", ["host:stage2_rejected", "stage2:handoff", "host:host_rejected"]),
+                ("http", "wasm-gc", ["stage2:stage2_rejected", "stage2:handoff", "stage2:host_rejected"])):
             bad = copy.deepcopy(good)
             for pipeline in bench.PIPELINES:
                 bad["cases"][case][target][pipeline]["events"] = events
@@ -888,12 +888,11 @@ if args[0] == "build" and target == "wasip2":
 if args[0] == "build":
     code = real(args)
     if code == 1: os.abort()
-    if target == "wasm": out.unlink(); sys.exit(1)
+    if target == "wasip2" and asked == "auto": out.unlink(); sys.exit(1)
     sys.exit(code)"""))
         for target in ("wasm-gc", "wasm"):
             self.assertIn("core: build exited -6, its route record means 1", " ".join(rows[target]["problems"]))
-        self.assertIn("auto: build exited 1, its route record means 0", " ".join(rows["wasm"]["problems"]))
-        self.assertEqual(rows["wasip2"]["status"], "verified")
+        self.assertIn("auto: build exited 1, its route record means 0", " ".join(rows["wasip2"]["problems"]))
 
     def test_real_refusal_with_a_new_host_reason_fails(self):
         rows = self.check("http", self.wrapper("""

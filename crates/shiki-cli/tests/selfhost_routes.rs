@@ -767,7 +767,8 @@ fn environment_and_flag_select_the_same_route() {
 }
 
 // Simd belongs to the host, which falls back to the bundled runner on WASI.
-const HANDOFF: &str = "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n";
+const HANDOFF: &str =
+    "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n";
 
 // Async generators belong to the host and fail both WasmGC generators.
 const ASYNC_HANDOFF: &str = "async generator fn count() -> AsyncStream[Int] effects { Async } {\n  yield 1\n}\nasync fn main() effects { Async, Console } {\n  let s = count()\n  println(await s.next())\n}\n";
