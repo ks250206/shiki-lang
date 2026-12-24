@@ -671,6 +671,23 @@ fn main() effects { Console } {
 }`,
     output: `true`,
     runnable: true,
+  }, {
+    title: '文字列の幅を測る',
+    titleEn: 'Measure a label',
+    code: `import std.plot
+import std.plot.export as output
+import std.color
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let ink = color.rgba(0.0, 0.0, 0.0, 1.0)?
+  let label = plot.Span { text: "Time (s)", size: 10.0, bold: false, italic: false, rise: 0.0, ink }
+  let size = output.measure_text([label], output.default_fonts()?)?
+  println(size.width.to_fixed(2).unwrap_or(""))
+  println(size.height().to_fixed(2).unwrap_or(""))
+  Ok(())
+}`,
+    output: `36.66\n11.17`,
+    runnable: true,
   }],
   special: [{
     title: '誤差関数の逆関数',

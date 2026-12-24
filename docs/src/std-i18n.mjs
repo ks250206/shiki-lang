@@ -91,7 +91,7 @@ export const MODULE_DESCRIPTIONS_EN = {
   stats: 'Descriptive statistics, continuous/discrete distribution traits, parametric & nonparametric hypothesis tests, KDE, bootstrap CIs, and MCMC (MH / HMC).',
   sparse: 'CSR/COO and banded matrices, RCM/AMD reorderings, sparse direct Cholesky/LU, Jacobi/IC preconditioners, and CG/BiCGSTAB iterative solvers.',
   pde: '2D/3D cell-centered grids, boundary conditions, Laplacians, Poisson solvers, matrix-free stencils, upwind advection, and explicit nonlinear time stepping.',
-  'plot.export': 'Encode a Scene as SVG, PDF, EPS, PNG, TIFF, JPEG or BMP bytes. Raster output supports 72–2400 dpi and up to 24 million pixels. The default Plate Sans font covers uppercase and lowercase Greek but not ⁻ ∥ ⟨ ⟩.',
+  'plot.export': 'Encode a Scene as SVG, PDF, EPS, PNG, TIFF, JPEG or BMP bytes. Raster output supports 72–2400 dpi and up to 24 million pixels. measure_text returns the exact width, ascent and descent of text. load_fonts and encode_with add sans, serif, mono and fallback fonts. The default Plate Sans font covers Greek and scientific symbols such as ⁻ and ∇, but not ∥ ⟨ ⟩ or CJK.',
   plot: 'Arrange paths, text, bitmaps and clips in a Scene with up to 12 panels. Page dimensions use mm and drawing coordinates use points.',
   process: 'Run policy-allowlisted external commands and capture stdout on exit status 0.',
   random: 'Reproducible seeded RNG (`Rng`) with uniform, normal, Bernoulli, exponential, Poisson, weighted sampling, and shuffling (non-cryptographic).',

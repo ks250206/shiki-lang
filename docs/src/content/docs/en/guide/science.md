@@ -127,9 +127,56 @@ Column k of `vectors` is the eigenvector of `values[k]`, and the columns are ort
 
 `eigvalsh` and `eigvalsh_complex` skip the eigenvectors. Matrices may have up to 65,536 elements (256 × 256). Non-square input, non-finite entries and matrices that are not symmetric or Hermitian return `Err`. Opposite entries may differ by 10⁻¹⁰ of the largest entry in their two rows and columns, in which case their mean is used. See [ADR 0380](https://github.com/ks250206/shiki-lang/blob/main/specification/0380-symmetric-and-hermitian-eigensolvers.md) for the algorithm.
 
+## Measuring text in plots
+
+`measure_text` in [`std.plot.export`](../../reference/std/plot.export/) returns the width of a text and the distances from its baseline to the top (ascent) and bottom (descent), all in points. It uses the same positions as PDF, EPS and raster output, so margins and legends can match the drawn text.
+
+```shiki
+import std.plot
+import std.plot.export as ex
+
+fn sizes(label: plot.Text) -> Result[Unit, String] effects { Console } {
+  let fonts = ex.default_fonts()?
+  let size = ex.measure_text(label.spans, fonts)?
+  println((size.width, size.ascent, size.descent))
+  match ex.label_bounds(label.styled(), fonts)? {
+    Some(box) => println((box.x, box.y, box.w, box.h)),
+    None => println("blank"),
+  }
+  Ok(())
+}
+```
+
+- `width` is the sum of the glyph advances. `ascent` and `descent` come from the font and include raised and lowered spans. They do not depend on the letters. `size.height()` adds the two.
+- `label_bounds` returns the area that is actually drawn, in page coordinates, after rotation and `anchor`. Use it to check whether labels overlap. It is `None` for blank text.
+- Loading fonts takes much longer than measuring. Reuse the result of `default_fonts()`. `measure_text_default(spans)` is a shortcut for a single measurement.
+
+## Choosing fonts for exported plots
+
+`load_fonts` takes TrueType fonts for three families, sans, serif and mono, and for fallback. Each family can have regular, bold, italic and bold italic faces.
+
+```shiki
+import std.plot
+import std.plot.export as ex
+import std.bytes
+
+fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  let serif = ex.FontFamily { regular: times[0], bold: Some(times[1]), italic: Some(times[2]), bold_italic: Some(times[3]) }
+  let fonts = ex.load_fonts(ex.FontSet { serif: Some(serif), fallback: [ex.FontFamily { regular: cjk, .. }], .. })?
+  ex.encode_with(page, ex.Pdf, 600, fonts)
+}
+```
+
+- The name in `font-family` selects the family. `Times` and `STIX` are serif, `Courier` and `monospace` are mono, and `Arial` and unknown names are sans. Without `sans`, Plate Sans is used. Without `serif` or `mono`, that text is set in sans.
+- If there is no italic font, the upright face of the same weight is slanted.
+- Characters missing from the requested family are looked up in the `fallback` fonts in order, then in sans. If none has the character, the export returns `glyph not in the supplied fonts: …`.
+- To mix families in one label, use `plot.Styled(plot.StyledText { … })` and set `font` on each `StyledSpan`. `parse_svg` also reads `font-family`, `font-weight` and `font-style` from a `tspan`.
+- Fonts must be static `.ttf` files of at most 16 MiB. `.ttc`, CFF `.otf` and variable fonts are not supported. PDF embeds only the fonts it uses, but without subsetting, so a CJK font makes the file large.
+- SVG only names the families and uses the viewer's fonts.
+
 ## Characters available in exported plots
 
-[`std.plot.export`](../../reference/std/plot.export/) uses Plate Sans for PDF, EPS and raster output. It is a subset of Liberation Sans 2.1.5 with these characters in regular and bold.
+[`std.plot.export`](../../reference/std/plot.export/) uses Plate Sans for PDF, EPS and raster output unless you supply fonts. It is a subset of Liberation Sans 2.1.5 with these characters in regular and bold.
 
 | Group | Characters |
 | --- | --- |
@@ -137,10 +184,10 @@ Column k of `vectors` is the eigenvector of `values[k]`, and the columns are ort
 | Uppercase Greek | `Α Β Γ Δ Ε Ζ Η Θ Ι Κ Λ Μ Ν Ξ Ο Π Ρ Σ Τ Υ Φ Χ Ψ Ω` |
 | Lowercase Greek | `α β γ δ ε ζ η θ ι κ λ μ ν ξ ο π ρ σ τ υ φ χ ψ ω` |
 | Latin | `Å Ï Ö Ü ß à á ä æ è é ö ø ü` |
-| Superscripts and subscripts | `¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹ º ₀ ₁ ₂ ₃ ₄ ₅ ₆ ₇ ₈ ₉ ₓ ᵧ` |
-| Symbols | `° ± × ÷ · µ – — ’ ′ ″ ← → ↔ ∂ ∑ − √ ∞ ∫ ≈ ≠ ≤ ≥` |
+| Superscripts and subscripts | `⁺ ⁻ ¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹ ⁿ º ₊ ₋ ₀ ₁ ₂ ₃ ₄ ₅ ₆ ₇ ₈ ₉ ₓ ᵧ` |
+| Symbols | `° ± × ÷ · ∙ µ ħ ℓ Ω – — ’ ′ ″ • … † ‡ § ‰ ½ ← → ↑ ↓ ↔ ⇔ ∂ ∇ ∆ ∏ ∑ − √ ∞ ∩ ∫ ≈ ≠ ≡ ≤ ≥ ‖` |
 
-Any other character returns the error `glyph not in Plate Sans: …`. Liberation Sans itself has no `⁻` (U+207B), `∥` (U+2225), `⟨` (U+27E8) or `⟩` (U+27E9). Write negative exponents as `cm^{−1}`. For the other three, pass a TrueType font that has them to `with_fonts`. SVG uses the viewer's fonts and has no such limit.
+Any other character returns the error `glyph not in Plate Sans: …`. `Å` works as U+00C5 and as U+212B. Write negative exponents as `cm⁻¹` or `cm^{−1}`. `∥` (U+2225), `⟨` (U+27E8), `⟩` (U+27E9) and CJK characters are missing. Supply a TrueType font that has them as `fallback`. SVG uses the viewer's fonts and has no such limit.
 
 ## Scientific Standard Library Highlights
 

@@ -591,3 +591,12 @@ fn plate_sans_exports_uppercase_greek_698() {
     let native = repo_fixture("plot-scene/greek.shiki", &["--target", "native"]);
     assert_eq!(interpreted, native);
 }
+
+#[test]
+fn plot_fonts_metrics_styles_and_fallback_710() {
+    let interpreted = repo_fixture("plot-scene/fonts.shiki", INTERPRETER);
+    assert!(interpreted.ends_with("ok\n"));
+    // The same route as the Greek fixture above.
+    let native = repo_fixture("plot-scene/fonts.shiki", &["--target", "native"]);
+    assert_eq!(interpreted, native);
+}

@@ -7,6 +7,12 @@ import std.plot.export.flate
 
 fn n(x: F64) -> String { x.to_fixed(4).unwrap_or("0") }
 fn hex(i: Int) -> String { bytes.hex([i / 256, i % 256]).unwrap_or("0000") }
+/// UTF-16BE for a ToUnicode map.
+fn utf16(code: Int) -> String {
+  if code < 65536 { hex(code) } else { hex(55296 + (code - 65536) / 1024) + hex(56320 + (code - 65536) % 1024) }
+}
+/// Font resource names. /R and /B are the first two faces.
+fn resource(k: Int) -> String { match k { 0 => "R", 1 => "B", _ => "F" + k.to_string() } }
 fn ascii(x: String) -> bytes.Bytes { bytes.ByteBuf.new().extend_utf8(x).to_bytes() }
 fn rgb(c: color.Rgba, a: F64) -> String { n(1.0 - a * (1.0 - c.r)) + " " + n(1.0 - a * (1.0 - c.g)) + " " + n(1.0 - a * (1.0 - c.b)) }
 fn draw(shape: s.Shape, eps: Bool) -> String {
@@ -46,20 +52,21 @@ fn eps_tile(t: s.RasterTile) -> Result[String, String] {
 /// white. Text uses the same outlines as the bitmap renderer.
 pub fn eps(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, String] {
   s.validate_scene(page)?
-  if faces.len() != 2 {
-    return Err("expected two font weights")
-  }
   let box = n(page.width_pt()) + " " + n(page.height_pt())
   let mut ops = ["%!PS-Adobe-3.0 EPSF-3.0", "%%BoundingBox: 0 0 " + page.width_pt().ceil().to_int().unwrap_or(0).to_string() + " " + page.height_pt().ceil().to_int().unwrap_or(0).to_string(), "%%HiResBoundingBox: 0 0 " + box, "%%LanguageLevel: 2\n%%EndComments", "save 15 dict begin", "/m {moveto} bind def /l {lineto} bind def /h {closepath} bind def", "/f {fill} bind def /S {stroke} bind def /w {setlinewidth} bind def /d {setdash} bind def", "0 " + n(page.height_pt()) + " translate 1 -1 scale 1 setlinecap 1 setlinejoin newpath"]
+  let glyphs = fn(t: s.StyledText) -> Result[Array[String], String] {
+    let mut out: Array[String] = []
+    for run in fonts.layout(t, faces)?.runs {
+      for glyph in fonts.outline(run) { out = out.push(draw(glyph, true)) }
+    }
+    Ok(out)
+  }
   for mark in page.marks {
     match mark {
       s.Bitmap(t) => { ops = ops.push(eps_tile(t)?) },
       s.Draw(shape) => { ops = ops.push(draw(shape, true)) },
-      s.Label(run) => {
-        for line in fonts.position(run, faces)? {
-          for glyph in fonts.outline(line) { ops = ops.push(draw(glyph, true)) }
-        }
-      },
+      s.Label(t) => { ops = ops.concat(glyphs(t.styled())?) },
+      s.Styled(t) => { ops = ops.concat(glyphs(t)?) },
       s.Clip(r) => {
         ops = ops.push("gsave " + n(r.x) + " " + n(r.y) + " " + n(r.w) + " " + n(r.h) + " rectclip")
       },
@@ -73,19 +80,18 @@ pub fn eps(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, Strin
 fn stream(data: bytes.Bytes, props: String) -> bytes.Bytes {
   ascii("<< /Length " + data.len().to_string() + " " + props + " >>\nstream\n").concat(data).concat(ascii("\nendstream"))
 }
-fn font_objects(face: fonts.Face, base: Int) -> Result[Array[bytes.Bytes], String] {
+fn font_objects(face: fonts.Face, base: Int, suffix: String) -> Result[Array[bytes.Bytes], String] {
   let mut widths: Array[String] = []
   let mut glyphs: Array[fonts.Glyph] = []
   for g in face.glyphs.sort_by_key(fn(g: fonts.Glyph) { g.id }) {
     if glyphs.is_empty() || glyphs[glyphs.len() - 1].id != g.id { glyphs = glyphs.push(g) }
   }
-  let suffix = if base == 5 { "R" } else { "B" }
   let mut cmap = ["/CIDInit /ProcSet findresource begin 12 dict begin begincmap", "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def", "/CMapName /Plate-UCS-" + suffix + " def /CMapType 2 def", "1 begincodespacerange <0000> <FFFF> endcodespacerange"]
   for i in 0..<glyphs.len() {
     let g = glyphs[i]
     widths = widths.push(g.id.to_string() + " [" + n(g.width * 1000.0) + "]")
     if i % 96 == 0 { cmap = cmap.push((glyphs.len() - i).min(96).to_string() + " beginbfchar") }
-    cmap = cmap.push("<" + hex(g.id) + "> <" + hex(g.code) + ">")
+    cmap = cmap.push("<" + hex(g.id) + "> <" + utf16(g.code) + ">")
     if i % 96 == 95 || i + 1 == glyphs.len() { cmap = cmap.push("endbfchar") }
   }
   cmap = cmap.push("endcmap CMapName currentdict /CMap defineresource pop end end")
@@ -93,24 +99,31 @@ fn font_objects(face: fonts.Face, base: Int) -> Result[Array[bytes.Bytes], Strin
   let name = "/" + face.name
   let font = ascii("<< /Type /Font /Subtype /Type0 /BaseFont " + name + " /Encoding /Identity-H /DescendantFonts [" + ref(1) + "] /ToUnicode " + ref(2) + " >>")
   let cid = ascii("<< /Type /Font /Subtype /CIDFontType2 /BaseFont " + name + " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /CIDToGIDMap /Identity /W [" + widths.join(" ") + "] /FontDescriptor " + ref(3) + " >>")
-  let desc = ascii("<< /Type /FontDescriptor /FontName " + name + " /Flags 32 /FontBBox [" + face.bounds + "] /ItalicAngle 0 /Ascent " + n(face.ascent) + " /Descent " + n(face.descent) + " /CapHeight " + n(face.ascent) + " /StemV 90 /FontFile2 " + ref(4) + " >>")
+  let desc = ascii("<< /Type /FontDescriptor /FontName " + name + " /Flags " + face.flags.to_string() + " /FontBBox [" + face.bounds + "] /ItalicAngle " + (if face.angle == 0.0 { "0" } else { n(face.angle) }) + " /Ascent " + n(face.ascent) + " /Descent " + n(face.descent) + " /CapHeight " + n(face.ascent) + " /StemV 90 /FontFile2 " + ref(4) + " >>")
   Ok([font, cid, stream(ascii(cmap.join("\n")), ""), desc, stream(face.packed, "/Filter /FlateDecode /Length1 " + face.length.to_string())])
 }
 fn show(run: fonts.Run) -> String {
   let m = run.transform
-  let slant = if run.italic { 0.2 } else { 0.0 }
+  let slant = if run.slant { 0.2 } else { 0.0 }
   let tm = [m.a, m.b, -m.c + slant * m.a, -m.d + slant * m.b, m.x, m.y].iter().map(n).collect().join(" ")
   let ids = run.glyphs.iter().map(fn(g: fonts.Glyph) { hex(g.id) }).collect().join("")
-  let face = if run.bold { "/B" } else { "/R" }
-  rgb(run.ink, 1.0) + " rg BT " + face + " " + n(run.size) + " Tf " + tm + " Tm <" + ids + "> Tj ET"
+  rgb(run.ink, 1.0) + " rg BT /" + resource(run.face) + " " + n(run.size) + " Tf " + tm + " Tm <" + ids + "> Tj ET"
 }
 /// PDF 1.4 with embedded CID TrueType fonts, Unicode maps, transparency and
 /// point coordinates. Xref offsets count bytes including binary streams.
 pub fn pdf(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, String] {
   s.validate_scene(page)?
-  if faces.len() != 2 {
-    return Err("expected two font weights")
+  // Objects 1 to 4 are the document and its page. Each embedded face takes
+  // five more, and the images follow.
+  let mut programs: Array[bytes.Bytes] = []
+  let mut names: Array[String] = []
+  for k in 0..<faces.len() {
+    if faces[k].length == 0 { continue }
+    let base = 5 + programs.len()
+    names = names.push("/" + resource(k) + " " + base.to_string() + " 0 R")
+    programs = programs.concat(font_objects(faces[k], base, resource(k))?)
   }
+  let image_base = 5 + programs.len()
   let mut ops = ["1 0 0 -1 0 " + n(page.height_pt()) + " cm 1 J 1 j"]
   let mut states: Array[String] = []
   let mut alphas: Array[Int] = []
@@ -121,15 +134,16 @@ pub fn pdf(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, Strin
     match mark {
       s.Draw(item) => { commands = commands.push((item.ink.a, draw(item, false))) },
       s.Label(t) => {
-        for run in fonts.position(t, faces)? {
-          commands = commands.push((run.ink.a, show(run)))
-        }
+        for run in fonts.layout(t.styled(), faces)?.runs { commands = commands.push((run.ink.a, show(run))) }
+      },
+      s.Styled(t) => {
+        for run in fonts.layout(t, faces)?.runs { commands = commands.push((run.ink.a, show(run))) }
       },
       s.Clip(r) => { ops = ops.push("q " + n(r.x) + " " + n(r.y) + " " + n(r.w) + " " + n(r.h) + " re W n") },
       s.EndClip => { ops = ops.push("Q") },
       s.Bitmap(t) => {
         let key = "/Im" + images.len().to_string()
-        resources = resources.push(key + " " + (15 + images.len()).to_string() + " 0 R")
+        resources = resources.push(key + " " + (image_base + images.len()).to_string() + " 0 R")
         let props = "/Type /XObject /Subtype /Image /Width " + t.image.width.to_string() + " /Height " + t.image.height.to_string() + " /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /FlateDecode"
         images = images.push(stream(flate.encode(t.image.data, 0)?, props))
         ops = ops.push("q " + n(t.w) + " 0 0 " + n(-t.h) + " " + n(t.x) + " " + n(t.y + t.h) + " cm " + key + " Do Q")
@@ -150,8 +164,8 @@ pub fn pdf(page: s.Scene, faces: Array[fonts.Face]) -> Result[bytes.Bytes, Strin
     }
   }
   let content = flate.encode(ascii(ops.join("\n")), 0)?
-  let mut objects = [ascii("<< /Type /Catalog /Pages 2 0 R >>"), ascii("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"), ascii("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + n(page.width_pt()) + " " + n(page.height_pt()) + "] /Resources << /Font << /R 5 0 R /B 10 0 R >> /XObject << " + resources.join(" ") + " >> /ExtGState << " + states.join(" ") + " >> >> /Contents 4 0 R >>"), stream(content, "/Filter /FlateDecode")]
-  objects = objects.concat(font_objects(faces[0], 5)?).concat(font_objects(faces[1], 10)?).concat(images)
+  let mut objects = [ascii("<< /Type /Catalog /Pages 2 0 R >>"), ascii("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"), ascii("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + n(page.width_pt()) + " " + n(page.height_pt()) + "] /Resources << /Font << " + names.join(" ") + " >> /XObject << " + resources.join(" ") + " >> /ExtGState << " + states.join(" ") + " >> >> /Contents 4 0 R >>"), stream(content, "/Filter /FlateDecode")]
+  objects = objects.concat(programs).concat(images)
   let size = (objects.len() + 1).to_string()
   let mut out = ascii("%PDF-1.4\n%").to_buf().extend_array([226, 227, 207, 211, 10])?
   let mut table = ["xref", "0 " + size, "0000000000 65535 f "]

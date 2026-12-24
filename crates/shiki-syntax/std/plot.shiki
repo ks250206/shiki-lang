@@ -572,9 +572,20 @@ pub struct Rect { pub x: F64, pub y: F64, pub w: F64, pub h: F64 }
 pub struct Shape { pub contours: Array[Array[Point]], pub ink: Rgba, pub width: F64, pub dash: Array[F64] }
 pub struct Span { pub text: String, pub size: F64, pub bold: Bool, pub italic: Bool, pub rise: F64, pub ink: Rgba }
 pub struct Text { pub transform: Matrix, pub font: String, pub anchor: String, pub spans: Array[Span] }
+/// A span with its own CSS font-family list. An empty font uses the label's.
+pub struct StyledSpan { pub span: Span, pub font: String }
+/// A label whose spans may use different font families.
+pub struct StyledText { pub transform: Matrix, pub font: String, pub anchor: String, pub spans: Array[StyledSpan] }
 pub struct RasterTile { pub x: F64, pub y: F64, pub w: F64, pub h: F64, pub image: image.Image }
-pub enum Mark { Draw(Shape), Label(Text), Bitmap(RasterTile), Clip(Rect), EndClip }
+pub enum Mark { Draw(Shape), Label(Text), Bitmap(RasterTile), Clip(Rect), EndClip, Styled(StyledText) }
 pub struct Scene { pub width_mm: F64, pub height_mm: F64, pub title: String, pub marks: Array[Mark] }
+
+impl Text {
+  /// The same label in the form that takes a font family per span.
+  pub fn styled(self: Self) -> StyledText {
+    StyledText { transform: self.transform, font: self.font, anchor: self.anchor, spans: self.spans.iter().map(fn(span: Span) { StyledSpan { span, font: "" } }).collect() }
+  }
+}
 
 impl Scene {
   pub fn width_pt(self: Self) -> F64 { self.width_mm * 72.0 / 25.4 }
@@ -584,6 +595,23 @@ impl Scene {
 
 fn safe_rect(r: Rect) -> Bool {
   r.x.abs() <= 1e7 && r.y.abs() <= 1e7 && r.w > 0.0 && r.w <= 1e7 && r.h > 0.0 && r.h <= 1e7
+}
+
+/// Check the numbers of a label. Scene export and text measurement share it.
+pub fn validate_text(t: StyledText) -> Result[Unit, String] {
+  let m = t.transform
+  for v in [m.x, m.y, m.a, m.b, m.c, m.d] {
+    if !(v.abs() <= 1e7) {
+      return Err("invalid text transform")
+    }
+  }
+  for item in t.spans {
+    let r = item.span
+    if !(r.size > 0.0 && r.size <= 3402.0 && r.rise.abs() <= 3402.0) {
+      return Err("invalid text size or rise")
+    }
+  }
+  Ok(())
 }
 
 /// Validate public primitives even for hand-built scenes.
@@ -631,19 +659,8 @@ pub fn validate_scene(page: Scene) -> Result[Unit, String] {
           }
         }
       },
-      Label(t) => {
-        let m = t.transform
-        for v in [m.x, m.y, m.a, m.b, m.c, m.d] {
-          if !(v.abs() <= 1e7) {
-            return Err("invalid text transform")
-          }
-        }
-        for r in t.spans {
-          if !(r.size > 0.0 && r.size <= 3402.0 && r.rise.abs() <= 3402.0) {
-            return Err("invalid text size or rise")
-          }
-        }
-      },
+      Label(t) => { validate_text(t.styled())? },
+      Styled(t) => { validate_text(t)? },
     }
   }
   if clipped {
@@ -791,15 +808,17 @@ fn path_svg(s: Shape) -> String {
   "<path d='" + d.join("") + "' " + paint + " opacity='" + coord(s.ink.a) + "'/>"
 }
 
-fn text_svg(t: Text) -> String {
+fn text_svg(t: StyledText) -> String {
   let m = t.transform
   let matrix = [m.a, m.b, m.c, m.d, m.x, m.y].iter().map(coord).collect().join(" ")
   let mut out = "<text transform='matrix(" + matrix + ")' text-anchor='" + xml_escape(t.anchor) + "' font-family='" + xml_escape(t.font) + "'>"
-  for r in t.spans {
+  for item in t.spans {
+    let r = item.span
+    let family = if item.font == "" || item.font == t.font { "" } else { " font-family='" + xml_escape(item.font) + "'" }
     let weight = if r.bold { " font-weight='bold'" } else { "" }
     let italic = if r.italic { " font-style='italic'" } else { "" }
     let rise = if r.rise == 0.0 { "" } else { " baseline-shift='" + coord(r.rise) + "'" }
-    out += "<tspan fill='" + r.ink.to_rgb().to_hex() + "' opacity='" + coord(r.ink.a) + "' font-size='" + coord(r.size) + "'" + weight + italic + rise + ">" + xml_escape(r.text) + "</tspan>"
+    out += "<tspan fill='" + r.ink.to_rgb().to_hex() + "' opacity='" + coord(r.ink.a) + "' font-size='" + coord(r.size) + "'" + family + weight + italic + rise + ">" + xml_escape(r.text) + "</tspan>"
   }
   out + "</text>"
 }
@@ -811,7 +830,8 @@ pub fn scene_svg(page: Scene) -> Result[String, String] {
   for i in 0..<page.marks.len() {
     let item = match page.marks[i] {
       Draw(s) => path_svg(s),
-      Label(t) => text_svg(t),
+      Label(t) => text_svg(t.styled()),
+      Styled(t) => text_svg(t),
       Clip(r) => {
         let key = "clip" + i.to_string()
         "<clipPath id='" + key + "'><rect x='" + coord(r.x) + "' y='" + coord(r.y) + "' width='" + coord(r.w) + "' height='" + coord(r.h) + "'/></clipPath><g clip-path='url(#" + key + ")'>"

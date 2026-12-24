@@ -5,7 +5,7 @@ import std.image
 import std.color
 import std.color.{Rgba}
 import std.plot
-import std.plot.{Point, Matrix, Mark, Shape, Scene, Text, Span, RasterTile}
+import std.plot.{Point, Matrix, Mark, Shape, Scene, Text, Span, StyledSpan, StyledText, RasterTile}
 
 struct Paint {
   matrix: Matrix, font: String, fill: String, stroke: String, alpha: F64, fa: F64, sa: F64, width: F64, dash: Array[F64], size: F64, weight: Bool, italic: Bool, anchor: String, dy: F64
@@ -71,9 +71,9 @@ fn paint(el: xml.Element, parent: Paint) -> Result[Paint, String] {
       "opacity" => { style.alpha = parent.alpha * number(v)? },
       "stroke-width" => { style.width = number(v)? },
       "stroke-dasharray" => { style.dash = if v == "none" { [] } else { numbers(v)? } },
-      "font-weight" => { style.weight = v == "bold" || v == "700" },
+      "font-weight" => { style.weight = v == "bold" || v == "bolder" || v.to_f64().unwrap_or(0.0) >= 600.0 },
       "font-family" => { style.font = v },
-      "font-style" => { style.italic = v == "italic" },
+      "font-style" => { style.italic = v == "italic" || v.starts_with("oblique") },
       "font-size" => { style.size = if v.ends_with("%") { parent.size * number(v.replace("%", ""))? / 100.0 } else { number(v)? } },
       "text-anchor" => { style.anchor = v },
       "baseline-shift" => { style.dy = if v == "super" { -parent.size * 0.36 } else if v == "sub" { parent.size * 0.22 } else { -number(v)? } },
@@ -128,7 +128,9 @@ fn parse_path(m: Matrix, raw: String, limit: Int) -> Result[Array[Array[Point]],
     // A half arc adds eleven samples plus its endpoint. Closing a path
     // repeats the first point. Charge them before growing the contour.
     remaining -= if cmd == "A" { 12 } else { 1 }
-    if remaining < 0 { return Err("SVG point limit exceeded") }
+    if remaining < 0 {
+      return Err("SVG point limit exceeded")
+    }
     if cmd == "Z" || cmd == "z" {
       if path.is_empty() {
         return Err("close without point")
@@ -237,7 +239,9 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
             let at = center.shift(-0.34 * a * (1.0 - t), -0.42 * b * (1.0 - t))
             let ring = oval(at, a * t, b * t)
             remaining -= ring.len()
-            if remaining < 0 { return Err("SVG point limit exceeded") }
+            if remaining < 0 {
+              return Err("SVG point limit exceeded")
+            }
             result = result.push(plot.Draw(Shape { contours: [ring], ink: ink, width: 0.0, dash: [] }))
           }
         }
@@ -261,7 +265,9 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
     _ => return Err("unsupported SVG element " + el.name),
   }
   for path in contours { remaining -= copies * path.len() }
-  if remaining < 0 { return Err("SVG point limit exceeded") }
+  if remaining < 0 {
+    return Err("SVG point limit exceeded")
+  }
   if fill {
     result = result.push(plot.Draw(Shape { contours: contours, ink: color_value(style.fill, style.alpha * style.fa)?, width: 0.0, dash: [] }))
   }
@@ -270,8 +276,33 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
   }
   Ok((result, remaining))
 }
-fn text_mark(el: xml.Element, style: Paint) -> Result[Mark, String] {
+// Imported journal axes spell inverse units with Unicode exponents. Set them
+// as raised digits, so their signs and digits share one baseline.
+fn units(span: Span) -> Array[Span] {
+  if !span.text.contains("⁻") {
+    return [span]
+  }
   let mut spans: Array[Span] = []
+  let chars = span.text.chars().collect()
+  let mut plain = ""
+  let mut i = 0
+  while i < chars.len() {
+    if chars[i] == '⁻' && i + 1 < chars.len() && (chars[i + 1] == '¹' || chars[i + 1] == '²') {
+      if !plain.is_empty() { spans = spans.push(Span { text: plain, ..span }) }
+      plain = ""
+      let power = if chars[i + 1] == '¹' { "−1" } else { "−2" }
+      spans = spans.push(Span { text: power, size: span.size * 0.72, rise: span.rise + span.size * 0.36, ..span })
+      i += 2
+    } else {
+      plain += chars[i].to_string()
+      i += 1
+    }
+  }
+  if !plain.is_empty() { spans = spans.push(Span { text: plain, ..span }) }
+  spans
+}
+fn text_mark(el: xml.Element, style: Paint) -> Result[Mark, String] {
+  let mut spans: Array[StyledSpan] = []
   let transform = style.matrix.shift(num(el, "x", 0.0)?, num(el, "y", 0.0)?)
   for child in el.children {
     let (s, value) = match child {
@@ -285,30 +316,14 @@ fn text_mark(el: xml.Element, style: Paint) -> Result[Mark, String] {
     }
     if s.fill == "none" { continue }
     let span = Span { text: value, size: s.size, bold: s.weight, italic: s.italic, ink: color_value(s.fill, s.fa * s.alpha)?, rise: -s.dy }
-    // Plate Sans lacks U+207B. Imported journal axes spell inverse units
-    // with Unicode exponents. Keep their signs and digits on one baseline.
-    if !value.contains("⁻") {
-      spans = spans.push(span)
-      continue
-    }
-    let chars = value.chars().collect()
-    let mut plain = ""
-    let mut i = 0
-    while i < chars.len() {
-      if chars[i] == '⁻' && i + 1 < chars.len() && (chars[i + 1] == '¹' || chars[i + 1] == '²') {
-        if !plain.is_empty() { spans = spans.push(Span { text: plain, ..span }) }
-        plain = ""
-        let power = if chars[i + 1] == '¹' { "−1" } else { "−2" }
-        spans = spans.push(Span { text: power, size: span.size * 0.72, rise: span.rise + span.size * 0.36, ..span })
-        i += 2
-      } else {
-        plain += chars[i].to_string()
-        i += 1
-      }
-    }
-    if !plain.is_empty() { spans = spans.push(Span { text: plain, ..span }) }
+    let font = if s.font == style.font { "" } else { s.font }
+    for part in units(span) { spans = spans.push(StyledSpan { span: part, font }) }
   }
-  Ok(plot.Label(Text { transform, font: style.font, anchor: style.anchor, spans }))
+  // Labels in one family keep the plain mark.
+  if spans.iter().all(fn(x: StyledSpan) { x.font == "" }) {
+    return Ok(plot.Label(Text { transform, font: style.font, anchor: style.anchor, spans: spans.iter().map(fn(x: StyledSpan) { x.span }).collect() }))
+  }
+  Ok(plot.Styled(StyledText { transform, font: style.font, anchor: style.anchor, spans }))
 }
 
 /// Optional bounded physical-size SVG subset. No scripts, CSS or remote resources.
@@ -373,7 +388,9 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
       }
       let block = xml.parse(parts.join(""))?
       if block.name == "text" {
-        if marks.len() >= max_marks { return Err("SVG mark limit exceeded") }
+        if marks.len() >= max_marks {
+          return Err("SVG mark limit exceeded")
+        }
         marks = marks.push(text_mark(block, paint(block, parent.1)?)?)
       }
       continue
@@ -427,7 +444,9 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
       stops = stops.push((t, color_value(el.attr("stop-color").unwrap_or(""), 1.0)?))
     } else {
       let (batch, left) = shape(el, style, w, h, gradients, remaining)?
-      if marks.len() + batch.len() > max_marks { return Err("SVG mark limit exceeded") }
+      if marks.len() + batch.len() > max_marks {
+        return Err("SVG mark limit exceeded")
+      }
       remaining = left
       for mark in batch { marks = marks.push(mark) }
     }

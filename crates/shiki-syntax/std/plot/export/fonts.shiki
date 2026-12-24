@@ -2,14 +2,17 @@ module std.plot.export.fonts
 import std.bytes
 import std.compress
 import std.plot
-import std.plot.{Matrix, Point, Shape, Text}
+import std.plot.{Matrix, Point, Shape, StyledText}
 import std.color.{Rgba}
 import std.plot.export.regular
 import std.plot.export.bold
 
 // Font-specific glyph ids and outlines never enter the public display list.
 pub struct Glyph { pub code: Int, pub id: Int, pub width: F64, pub contours: String }
-pub struct Run { pub transform: Matrix, pub size: F64, pub bold: Bool, pub italic: Bool, pub glyphs: Array[Glyph], pub ink: Rgba }
+/// Glyphs of one face. `slant` marks synthetic italics of an upright face.
+pub struct Run { pub transform: Matrix, pub size: F64, pub face: Int, pub slant: Bool, pub glyphs: Array[Glyph], pub ink: Rgba }
+/// Runs with their total advance. The anchor is already applied to the runs.
+pub struct Line { pub runs: Array[Run], pub width: F64 }
 pub fn alphabet(strong: Bool) -> Result[Array[Glyph], String] {
   let packed = if strong { bold.glyphs() } else { regular.glyphs() }
   let data = compress.unzlib_bytes_limit(bytes.from_base64_bytes(packed)?, 1048576)?.to_utf8()?
@@ -20,17 +23,17 @@ pub fn alphabet(strong: Bool) -> Result[Array[Glyph], String] {
   }
   Ok(result)
 }
-fn lookup(face: Array[Glyph], code: Int) -> Result[Glyph, String] {
+fn lookup(face: Array[Glyph], code: Int) -> Option[Glyph] {
   let mut lo = 0
   let mut hi = face.len()
   while lo < hi {
     let i = (lo + hi) / 2
     if face[i].code == code {
-      return Ok(face[i])
+      return Some(face[i])
     }
     if face[i].code < code { lo = i + 1 } else { hi = i }
   }
-  Err("glyph not in Plate Sans: " + code.to_char().unwrap_or('?').to_string())
+  None
 }
 pub fn outline(run: Run) -> Array[Shape] {
   let mut result: Array[Shape] = []
@@ -45,7 +48,7 @@ pub fn outline(run: Run) -> Array[Shape] {
         for i in 0..<(v.len() / 2) {
           let y = v[2 * i + 1].to_f64().unwrap_or(0.0) * k
           let u = x + v[2 * i].to_f64().unwrap_or(0.0) * k
-          points = points.push(run.transform.apply(if run.italic { u + 0.2 * y } else { u }, -y))
+          points = points.push(run.transform.apply(if run.slant { u + 0.2 * y } else { u }, -y))
         }
         paths = paths.push(points.push(points[0]))
       }
@@ -55,40 +58,127 @@ pub fn outline(run: Run) -> Array[Shape] {
   }
   result
 }
-pub struct Face { pub name: String, pub packed: bytes.Bytes, pub length: Int, pub glyphs: Array[Glyph], pub bounds: String, pub ascent: F64, pub descent: F64 }
+/// `family` is sans, serif, mono or fallback with an index. A face without
+/// glyphs has length 0 and is not embedded. `flags` and `angle` go to the PDF.
+pub struct Face {
+  pub name: String, pub packed: bytes.Bytes, pub length: Int, pub glyphs: Array[Glyph], pub bounds: String, pub ascent: F64, pub descent: F64,
+  pub family: String = "sans", pub bold: Bool = false, pub italic: Bool = false, pub flags: Int = 32, pub angle: F64 = 0.0,
+}
 pub fn bundled(strong: Bool) -> Result[Face, String] {
   let data = bytes.from_base64_bytes(if strong { bold.font() } else { regular.font() })?
-  Ok(Face { name: if strong { "PlateSans-Bold" } else { "PlateSans-Regular" }, packed: data, length: compress.unzlib_bytes(data)?.len(), glyphs: alphabet(strong)?, bounds: "-550 -310 1400 1050", ascent: 905.0, descent: -212.0 })
+  Ok(Face { name: if strong { "PlateSans-Bold" } else { "PlateSans-Regular" }, packed: data, length: compress.unzlib_bytes(data)?.len(), glyphs: alphabet(strong)?, bounds: "-550 -310 1400 1050", ascent: 905.0, descent: -212.0, bold: strong, .. })
 }
 
 pub fn defaults() -> Result[Array[Face], String] { Ok([bundled(false)?, bundled(true)?]) }
 
+/// Labels of a page in drawing order.
+pub fn labels(page: plot.Scene) -> Array[StyledText] {
+  let mut out: Array[StyledText] = []
+  for mark in page.marks {
+    if let plot.Label(t) = mark { out = out.push(t.styled()) }
+    if let plot.Styled(t) = mark { out = out.push(t) }
+  }
+  out
+}
+
 pub fn characters(page: plot.Scene, bold: Bool) -> String {
   let mut values: Array[String] = []
-  for mark in page.marks {
-    if let plot.Label(t) = mark {
-      for span in t.spans {
-        if span.bold == bold { values = values.push(span.text) }
-      }
+  for t in labels(page) {
+    for item in t.spans {
+      if item.span.bold == bold { values = values.push(item.span.text) }
     }
   }
   values.join("")
 }
 
-pub fn position(t: Text, faces: Array[Face]) -> Result[Array[Run], String] {
+/// Map a CSS font-family list to sans, serif or mono. The first name with a
+/// known word decides. A list without one is sans.
+pub fn family(css: String) -> String {
+  let mono = ["mono", "monospace", "courier", "consolas", "menlo", "monaco", "typewriter"]
+  let sans = ["sans", "arial", "helvetica", "verdana", "calibri", "dejavusans"]
+  let serif = ["serif", "times", "timesnewroman", "stix", "stixgeneral", "stixtwotext", "georgia", "cambria", "garamond", "palatino", "roman"]
+  for item in css.to_lower().split(",") {
+    let words = item.replace("'", " ").replace("\"", " ").replace("-", " ").split_whitespace()
+    for (kind, names) in [("mono", mono), ("sans", sans), ("serif", serif)] {
+      for word in words { if names.contains(word) {
+        return kind
+      }
+      }
+    }
+  }
+  "sans"
+}
+
+/// Faces to try for each character of a span, best first. A family that was
+/// not supplied is replaced by sans. Then come the fallback families, then
+/// sans. Within a family a missing style gives up its slant before its weight.
+pub fn candidates(faces: Array[Face], css: String, bold: Bool, italic: Bool) -> Array[Int] {
+  let wanted = family(css)
+  let first = if faces.iter().any(fn(f: Face) { f.family == wanted }) { wanted } else { "sans" }
+  let mut families = [first]
+  for f in faces {
+    if f.family.starts_with("fallback") && !families.contains(f.family) { families = families.push(f.family) }
+  }
+  if first != "sans" { families = families.push("sans") }
+  let mut styles = [(bold, italic)]
+  if italic { styles = styles.push((bold, false)) }
+  if bold && italic { styles = styles.push((false, true)) }
+  if bold { styles = styles.push((false, false)) }
+  let mut out: Array[Int] = []
+  for name in families {
+    for style in styles {
+      for k in 0..<faces.len() {
+        if faces[k].family == name && faces[k].bold == style.0 && faces[k].italic == style.1 { out = out.push(k) }
+      }
+    }
+  }
+  out
+}
+
+fn missing(faces: Array[Face], code: Int) -> String {
+  let plate = faces.iter().all(fn(f: Face) { f.name.ends_with("PlateSans-Regular") || f.name.ends_with("PlateSans-Bold") })
+  "glyph not in " + (if plate { "Plate Sans" } else { "the supplied fonts" }) + ": " + code.to_char().unwrap_or('?').to_string()
+}
+
+/// Place a label. Every backend and the text metrics use these positions.
+pub fn layout(t: StyledText, faces: Array[Face]) -> Result[Line, String] {
   let mut runs: Array[Run] = []
   let mut width = 0.0
-  for span in t.spans {
-    let face = faces[if span.bold { 1 } else { 0 }]
-    let at = t.transform.shift(width, -span.rise)
+  for item in t.spans {
+    let span = item.span
+    let order = candidates(faces, if item.font == "" { t.font } else { item.font }, span.bold, span.italic)
+    if order.is_empty() {
+      return Err("no sans font face")
+    }
+    let mut current = order[0]
+    let mut at = t.transform.shift(width, -span.rise)
     let mut glyphs: Array[Glyph] = []
+    let run = fn(transform: Matrix, face: Int, glyphs: Array[Glyph]) -> Run {
+      Run { transform, size: span.size, face, slant: span.italic && !faces[face].italic, glyphs, ink: span.ink }
+    }
     for ch in span.text.chars() {
-      let glyph = lookup(face.glyphs, ch.to_int())?
+      let code = ch.to_int()
+      let mut k = current
+      let mut found: Option[Glyph] = None
+      for i in order {
+        found = lookup(faces[i].glyphs, code)
+        if found.is_some() {
+          k = i
+          break
+        }
+      }
+      let glyph = match found { Some(g) => g, None => return Err(missing(faces, code)) }
+      if k != current {
+        if !glyphs.is_empty() { runs = runs.push(run(at, current, glyphs)) }
+        glyphs = []
+        current = k
+        at = t.transform.shift(width, -span.rise)
+      }
       glyphs = glyphs.push(glyph)
       width += glyph.width * span.size
     }
-    runs = runs.push(Run { transform: at, size: span.size, bold: span.bold, italic: span.italic, glyphs, ink: span.ink })
+    runs = runs.push(run(at, current, glyphs))
   }
   let dx = match t.anchor { "middle" => -0.5 * width, "end" => -width, _ => 0.0 }
-  Ok(runs.iter().map(fn(r: Run) { Run { transform: r.transform.shift(dx, 0.0), size: r.size, glyphs: r.glyphs, italic: r.italic, bold: r.bold, ink: r.ink } }).collect())
+  Ok(Line { runs: runs.iter().map(fn(r: Run) { Run { transform: r.transform.shift(dx, 0.0), ..r } }).collect(), width })
 }

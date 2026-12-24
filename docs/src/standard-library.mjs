@@ -109,7 +109,7 @@ const descriptions = {
   stats: ['numerics', '平均・分散・分位点、連続・離散確率分布の共通トレイト、t 検定・カイ二乗検定・分散分析・ノンパラメトリック検定・KS 検定、多重比較補正、KDE、ブートストラップ信頼区間、MCMC（Metropolis–Hastings・HMC）、相関と単回帰。'],
   sparse: ['pde', 'CSR・COO、帯行列、RCM・最小次数による並び替えと疎直接 Cholesky・LU 分解、ヤコビと不完全コレスキー前処理、CG と BiCGSTAB による反復解法。'],
   pde: ['pde', '2 次元・3 次元のセル中心格子、境界条件、ラプラシアン、時間発展とポアソン方程式の反復・疎直接解法、行列を組み立てないステンシル、風上差分の移流と非線形問題の陽的な時間発展。'],
-  'plot.export': ['plot', 'Scene から SVG、PDF、EPS、PNG、TIFF、JPEG、BMP を Bytes に出力します。ラスター画像は 72〜2400 dpi、最大 2400 万画素です。既定の書体 Plate Sans はギリシャ文字の大文字と小文字を含みます。⁻ ∥ ⟨ ⟩ はありません。'],
+  'plot.export': ['plot', 'Scene から SVG、PDF、EPS、PNG、TIFF、JPEG、BMP を Bytes に出力します。ラスター画像は 72〜2400 dpi、最大 2400 万画素です。measure_text で文字列の幅・ascent・descent を実測し、load_fonts と encode_with で Sans・Serif・Mono・代替書体を使えます。既定の書体 Plate Sans はギリシャ文字と ⁻ や ∇ などの科学記号を含みます。∥ ⟨ ⟩ と日本語はありません。'],
   plot: ['plot', 'Scene にパス、テキスト、画像とクリップを配置します。用紙は mm、描画座標は pt で指定し、最大 12 パネルを組み合わせます。'],
   process: ['async', '許可されたコマンドを実行し、終了コードが 0 のとき標準出力を返します。spawns と従来の processes に対応します。'],
   random: ['crypto', 'シードを固定して再現できる一様分布、正規分布、ベルヌーイ分布、指数分布、ポアソン分布、重み付き抽出、非復元抽出とシャッフル。状態を受け渡す生成器 Rng も使えます。暗号用の乱数には使えません。'],

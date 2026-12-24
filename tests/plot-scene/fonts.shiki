@@ -1,0 +1,246 @@
+// Issue #710, ADR 0387. Text metrics, font families, true italics, fallback.
+import std.plot as p
+import std.plot.export as ex
+import std.plot.export.fonts
+import std.plot.export.vector
+import std.bytes
+import std.color
+import std.compress
+
+fn word(b: bytes.Bytes, at: Int) -> Int { b.at(at) * 256 + b.at(at + 1) }
+fn table(b: bytes.Bytes, tag: String) -> Int {
+  let mut at = 12
+  while b.slice(at, at + 4).unwrap().to_utf8().unwrap() != tag { at += 16 }
+  word(b, at + 8) * 65536 + word(b, at + 10)
+}
+
+// Plate Sans as a distinguishable font. Every glyph advances by `advance`
+// units of 2048 and the PostScript name ends in `tag`, two letters.
+fn variant(plate: bytes.Bytes, advance: Int, tag: String) -> bytes.Bytes {
+  let mut out = plate.to_buf()
+  let metrics = table(plate, "hmtx")
+  for i in 0..<word(plate, table(plate, "hhea") + 34) {
+    out = out.set(metrics + 4 * i, advance / 256).unwrap().set(metrics + 4 * i + 1, advance % 256).unwrap()
+  }
+  let names = table(plate, "name")
+  for i in 0..<word(plate, names + 2) {
+    let at = names + 6 + 12 * i
+    if word(plate, at + 6) != 6 { continue }
+    let end = names + word(plate, names + 4) + word(plate, at + 10) + word(plate, at + 8)
+    let letters = tag.chars().collect()
+    let step = if word(plate, at) == 1 { 1 } else { 2 }
+    out = out.set(end - 1, letters[1].to_int()).unwrap().set(end - 1 - step, letters[0].to_int()).unwrap()
+  }
+  out.to_bytes()
+}
+
+// Move the last mapped character to `code`, so the font covers it.
+fn cover(font: bytes.Bytes, code: Int) -> bytes.Bytes {
+  let cmap = table(font, "cmap")
+  let mut out = font.to_buf()
+  for i in 0..<word(font, cmap + 2) {
+    let map = cmap + word(font, cmap + 4 + 8 * i + 4) * 65536 + word(font, cmap + 4 + 8 * i + 6)
+    if word(font, map) != 4 { continue }
+    let n = word(font, map + 6)
+    let last = map + 14 + n - 4
+    let delta = (word(font, last + 2 + 2 * n) + word(font, last) + 65536 - code) % 65536
+    for (at, value) in [(last, code), (last + 2 + n, code), (last + 2 + 2 * n, delta)] {
+      out = out.set(at, value / 256).unwrap().set(at + 1, value % 256).unwrap()
+    }
+  }
+  out.to_bytes()
+}
+
+fn black() -> color.Rgba { color.rgba(0.0, 0.0, 0.0, 1.0).unwrap() }
+fn span(text: String, bold: Bool, italic: Bool) -> p.Span {
+  p.Span { text, size: 10.0, bold, italic, rise: 0.0, ink: black() }
+}
+fn label(x: F64, y: F64, anchor: String, spans: Array[(p.Span, String)]) -> p.StyledText {
+  p.StyledText { transform: p.translate(x, y), font: "Arial, sans-serif", anchor, spans: spans.iter().map(fn(s: (p.Span, String)) { p.StyledSpan { span: s.0, font: s.1 } }).collect() }
+}
+fn page(texts: Array[p.StyledText]) -> p.Scene {
+  p.Scene { width_mm: 50.8, height_mm: 25.4, title: "Fonts", marks: texts.iter().map(fn(t: p.StyledText) { p.Styled(t) }).collect() }
+}
+fn near(a: F64, b: F64) -> Bool { (a - b).abs() < 1e-9 }
+
+fn check_metrics(plate: ex.Fonts) -> Result[Unit, String] {
+  // H, e, l, l, o advance by 1479, 1139, 455, 455 and 1139 units.
+  let hello = ex.measure_text([span("Hello", false, false)], plate)?
+  assert near(hello.width, 46670.0 / 2048.0)
+  assert near(hello.ascent, 9.05) && near(hello.descent, 2.12) && near(hello.height(), 11.17)
+  assert ex.measure_text_default([span("Hello", false, false)])? == hello
+  // Synthetic italics keep the advance. Bold has its own.
+  assert ex.measure_text([span("Hello", false, true)], plate)? == hello
+  assert ex.measure_text([span("Hello", true, false)], plate)?.width > hello.width + 1.0
+  let raised = p.Span { size: 7.2, rise: 3.6, ..span("2", false, false) }
+  let lowered = p.Span { size: 7.2, rise: -2.2, ..span("2", false, false) }
+  let mixed = ex.measure_text([span("Hello", false, false), raised, lowered], plate)?
+  assert near(mixed.width, hello.width + 2.0 * 7.2 * 1139.0 / 2048.0)
+  assert near(mixed.ascent, 3.6 + 0.905 * 7.2) && near(mixed.descent, 2.2 + 0.212 * 7.2)
+  assert ex.measure_text([], plate)? == ex.TextMetrics { width: 0.0, ascent: 0.0, descent: 0.0 }
+  assert ex.measure_text([span("", true, false)], plate)?.height() == 0.0
+  assert ex.measure_text([span("⟨", false, false)], plate) == Err("glyph not in Plate Sans: ⟨")
+  assert ex.measure_text([p.Span { size: -1.0, ..raised }], plate) == Err("invalid text size or rise")
+  assert ex.label_bounds(label(1.0, 1.0, "end", [(span("  ", false, false), "")]), plate)? == None
+  Ok(())
+}
+
+fn check_symbols(plate: ex.Fonts) -> Result[Unit, String] {
+  for ch in "⁻⁺₋₊∇\u{212b}±×·°µÅ≤≥≈∞∂→∆ħℓ∏∩≡‖αβγδεζηθικλμνξοπρστυφχψω".chars() {
+    for bold in [false, true] {
+      let box = ex.label_bounds(label(0.0, 0.0, "start", [(span(ch.to_string(), bold, false), "")]), plate)?.ok_or("no ink")?
+      assert box.w > 0.4 && box.h > 0.4
+    }
+  }
+  // The raised minus sits with the raised digits, the lowered one below.
+  let raised = ex.label_bounds(label(0.0, 0.0, "start", [(span("⁻", false, false), "")]), plate)?.unwrap()
+  let lowered = ex.label_bounds(label(0.0, 0.0, "start", [(span("₋", false, false), "")]), plate)?.unwrap()
+  assert raised.y < -4.0 && lowered.y > -3.0
+  Ok(())
+}
+
+// Corners of all points in EPS drawing commands.
+fn eps_bounds(eps: String) -> (F64, F64, F64, F64) {
+  let mut out = (1e9, 1e9, -1e9, -1e9)
+  for row in eps.split("\n") {
+    if !row.ends_with(" m") && !row.ends_with(" l") { continue }
+    let v = row.split(" ")
+    let x = v[0].to_f64().unwrap()
+    let y = v[1].to_f64().unwrap()
+    out = (out.0.min(x), out.1.min(y), out.2.max(x), out.3.max(y))
+  }
+  out
+}
+
+// The measured box, the EPS outlines and the painted pixels must agree.
+fn check_backends(text: p.StyledText, fonts: ex.Fonts) -> Result[Unit, String] {
+  let box = ex.label_bounds(text, fonts)?.ok_or("no ink")?
+  let eps = eps_bounds(ex.encode_with(page([text]), ex.Eps, 72, fonts)?.to_utf8()?)
+  for (a, b) in [(eps.0, box.x), (eps.1, box.y), (eps.2, box.x + box.w), (eps.3, box.y + box.h)] {
+    assert (a - b).abs() < 1e-3
+  }
+  let im = ex.rasterize_with(page([text]), 144, fonts)?
+  let mut left = im.width
+  let mut top = im.height
+  let mut right = 0
+  let mut bottom = 0
+  for y in 0..<im.height {
+    for x in 0..<im.width {
+      if im.data.at((y * im.width + x) * 3) < 250 {
+        left = left.min(x)
+        right = right.max(x + 1)
+        top = top.min(y)
+        bottom = bottom.max(y + 1)
+      }
+    }
+  }
+  for (pixel, pt) in [(left, box.x), (top, box.y), (right, box.x + box.w), (bottom, box.y + box.h)] {
+    assert (pixel.to_f64() - 2.0 * pt).abs() < 1.6
+  }
+  Ok(())
+}
+
+fn has(data: bytes.Bytes, text: String) -> Bool {
+  bytes.index_of(data.to_array(), bytes.utf8(text).unwrap()).is_some()
+}
+
+fn run() -> Result[Array[String], String] {
+  assert fonts.family("Arial, Helvetica, Liberation Sans, sans-serif") == "sans"
+  assert fonts.family("'Times New Roman', Arial") == "serif" && fonts.family("STIX Two Text") == "serif"
+  assert fonts.family("Unknown, DejaVu Sans Mono") == "mono" && fonts.family("Unknown") == "sans"
+  let plate = ex.default_fonts()?
+  check_metrics(plate)?
+  check_symbols(plate)?
+
+  let sans = compress.unzlib_bytes(fonts.bundled(false)?.packed)?
+  let bold = compress.unzlib_bytes(fonts.bundled(true)?.packed)?
+  // One em is 2048 units, so 10 pt text advances by a tenth of these in pt.
+  let kanji = cover(variant(sans, 2048, "KJ"), 26412)
+  let set = ex.load_fonts(ex.FontSet {
+    sans: Some(ex.FontFamily { regular: sans, bold: Some(bold), .. }),
+    serif: Some(ex.FontFamily { regular: variant(sans, 512, "Sr"), bold: Some(variant(bold, 768, "Sb")), italic: Some(variant(sans, 1024, "Si")), bold_italic: Some(variant(bold, 1280, "Sj")) }),
+    mono: Some(ex.FontFamily { regular: variant(sans, 1536, "Mr"), .. }),
+    fallback: [ex.FontFamily { regular: kanji, .. }],
+  })?
+  let width = fn(text: String, bold: Bool, italic: Bool, font: String) -> F64 {
+    ex.measure_label(label(5.0, 5.0, "middle", [(span(text, bold, italic), font)]), set).unwrap().width
+  }
+  // The advance shows which face was used.
+  assert near(width("ab", false, false, "Times"), 5.0) && near(width("ab", true, false, "Times"), 7.5)
+  assert near(width("ab", false, true, "Times"), 10.0) && near(width("ab", true, true, "Times"), 12.5)
+  assert near(width("ab", false, false, "Courier New"), 15.0) && near(width("ab", true, true, "Courier New"), 15.0)
+  // 本 is only in the fallback face, whatever family and style ask for it.
+  for font in ["", "serif", "monospace"] {
+    for style in [(false, false), (true, false), (true, true)] {
+      assert near(width("本", style.0, style.1, font), 10.0)
+    }
+  }
+  assert near(width("a本a", false, false, "serif"), 15.0)
+  assert ex.measure_text([span("⟨", false, false)], set) == Err("glyph not in the supplied fonts: ⟨")
+
+  // Slant is synthetic only where no italic face exists.
+  let shift = fn(font: String) -> F64 {
+    let at = fn(italic: Bool) { ex.label_bounds(label(0.0, 0.0, "start", [(span("l", false, italic), font)]), set).unwrap().unwrap() }
+    at(true).w - at(false).w
+  }
+  assert shift("serif").abs() < 1e-9 && shift("monospace") > 1.0 && shift("") > 1.0
+
+  let rich = label(72.0, 40.0, "middle", [(span("Eg", false, false), ""), (span("x本", true, true), "serif"), (p.Span { size: 7.2, rise: 3.6, ..span("⁻2", false, true) }, "monospace")])
+  check_backends(rich, set)?
+  check_backends(p.StyledText { transform: p.Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0, x: 60.0, y: 60.0 }, anchor: "start", ..rich }, set)?
+  let pdf = ex.encode_with(page([rich]), ex.Pdf, 72, set)?
+  // Regular, serif bold italic, mono and fallback. The other faces are unused.
+  for name in ["PlateSans-Regular", "PlateSans-BoSj", "PlateSans-RegulMr", "PlateSans-RegulKJ"] {
+    assert has(pdf, "/FontName /" + name + " ")
+  }
+  assert !has(pdf, "RegulSr") && !has(pdf, "RegulSi") && !has(pdf, "/B ")
+  assert has(pdf, "/Flags 98 ") && has(pdf, "/Flags 33 ") && has(pdf, "<672c>")
+
+  // SVG import keeps families per span and accepts numeric weights.
+  let svg = page([rich]).to_svg()?
+  assert svg.contains("font-size='10.000' font-family='serif' font-weight='bold' font-style='italic'>x本")
+  let source = "<svg width='25.4mm' height='25.4mm' viewBox='0 0 72 72'><g font-family='Arial'><text x='9' y='9'>a<tspan font-family='Times' font-style='oblique' font-weight='600'>b</tspan></text><text x='9' y='30' font-family='Courier'>c</text></g></svg>"
+  let scene = ex.parse_svg(source)?
+  match scene.marks[0] {
+    p.Styled(t) => {
+      assert t.font == "Arial" && t.spans[0].font == "" && t.spans[1].font == "Times"
+      assert t.spans[1].span.bold && t.spans[1].span.italic
+      assert near(ex.measure_label(t, set)?.width, 12.0 * (1139.0 + 1280.0) / 2048.0)
+    },
+    _ => return Err("expected a styled label"),
+  }
+  match scene.marks[1] { p.Label(t) => {
+    assert t.font == "Courier"
+  }, _ => return Err("expected a plain label")
+  }
+
+  // Two faces through the old and the new entry point give the same bytes.
+  let plain = page([]).marks.push(p.text(p.translate(9.0, 20.0), "Times", 9.0, "start", "Li^{+} *{x}", false, black())).push(p.text(p.translate(9.0, 40.0), "Arial", 9.0, "start", "β_{2}", true, black()))
+  let old = p.Scene { marks: plain, ..page([]) }
+  let two = ex.load_fonts(ex.FontSet { sans: Some(ex.FontFamily { regular: sans, bold: Some(bold), .. }), .. })?
+  for kind in [ex.Pdf, ex.Eps, ex.Png] {
+    assert ex.with_fonts(old, kind, 72, sans, bold)? == ex.encode_with(old, kind, 72, two)?
+    if kind != ex.Svg {
+      assert ex.encode(old, kind, 72)? == ex.encode_with(old, kind, 72, plate)?
+    }
+  }
+  // This bold face lost ≥, its last character. Regular supplies it.
+  let gap = page([label(9.0, 20.0, "start", [(span("a≥", true, false), "")])])
+  assert ex.with_fonts(gap, ex.Eps, 72, sans, cover(bold, 26412))?.len() > 0
+  assert ex.with_fonts(gap, ex.Eps, 72, sans, variant(bold, 768, "Sb"))?.len() > 0
+  let none = page([label(9.0, 20.0, "start", [(span("⟨", true, false), "")])])
+  assert ex.with_fonts(none, ex.Pdf, 72, sans, cover(bold, 26412)) == Err("glyph not in Plate Sans: ⟨")
+  assert ex.encode_with(old, ex.Svg, 72, two)? == ex.encode(old, ex.Svg, 72)?
+  assert vector.eps(old, fonts.defaults()?)? == ex.eps(old)?
+  assert ex.load_fonts(ex.FontSet { mono: Some(ex.FontFamily { regular: sans.slice(0, 200)?, .. }), .. }).is_err()
+
+  let mut out: Array[String] = []
+  for kind in [ex.Pdf, ex.Eps, ex.Png] { out = out.push(bytes.hex_bytes(ex.encode_with(page([rich]), kind, 72, set)?)?) }
+  Ok(out.push(ex.measure_label(rich, set)?.width.to_string()))
+}
+
+fn main() effects { Console } {
+  // Every target must print the same bytes.
+  for row in run().unwrap() { println(row) }
+  println("ok")
+}

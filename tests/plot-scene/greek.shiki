@@ -54,7 +54,7 @@ fn check() -> Result[Unit, String] {
     assert ex.png(scene, 72)?.slice(1, 4)?.to_utf8()? == "PNG"
   }
   // Liberation Sans has no outline for these. The error names the character.
-  for ch in ["⁻", "∥", "⟨", "⟩"] {
+  for ch in ["∥", "⟨", "⟩"] {
     let scene = page(ch)?
     for kind in [ex.Pdf, ex.Eps, ex.Png] {
       assert ex.encode(scene, kind, 72) == Err("glyph not in Plate Sans: " + ch)

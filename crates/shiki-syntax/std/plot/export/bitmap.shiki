@@ -51,9 +51,6 @@ fn segments(shape: s.Shape) -> Result[Array[Segment], String] {
 /// scanline with fractional end pixels and four vertical samples per row.
 pub fn rasterize(page: s.Scene, dpi: Int, faces: Array[fonts.Face]) -> Result[image.Image, String] {
   s.validate_scene(page)?
-  if faces.len() != 2 {
-    return Err("expected two font weights")
-  }
   let scale = dpi.to_f64() / 72.0
   let w = floor(page.width_mm * dpi.to_f64() / 25.4 + 0.5)
   let h = floor(page.height_mm * dpi.to_f64() / 25.4 + 0.5)
@@ -64,11 +61,15 @@ pub fn rasterize(page: s.Scene, dpi: Int, faces: Array[fonts.Face]) -> Result[im
   // updating an Array[Int] view may widen it on a copy-on-write backend.
   let mut marks: Array[s.Mark] = []
   for mark in page.marks {
-    if let s.Label(t) = mark {
-      for run in fonts.position(t, faces)? {
-        for shape in fonts.outline(run) { marks = marks.push(s.Draw(shape)) }
-      }
-    } else { marks = marks.push(mark) }
+    let label = match mark { s.Label(t) => Some(t.styled()), s.Styled(t) => Some(t), _ => None }
+    match label {
+      Some(t) => {
+        for run in fonts.layout(t, faces)?.runs {
+          for shape in fonts.outline(run) { marks = marks.push(s.Draw(shape)) }
+        }
+      },
+      None => { marks = marks.push(mark) },
+    }
   }
   let rows = (1048576 / (3 * w)).max(1)
   let mut data = bytes.ByteBuf.with_capacity(w * h * 3)
@@ -92,6 +93,7 @@ fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Resu
     let shapes = match mark {
       s.Draw(shape) => [shape],
       s.Label(_) => return Err("expected outlined glyphs"),
+      s.Styled(_) => return Err("expected outlined glyphs"),
       s.Clip(r) => {
         left = floor(r.x * scale + 0.5).max(0).min(w)
         top = floor(r.y * scale + 0.5).max(start).min(end)

@@ -136,9 +136,56 @@ SVG は外部ツール不要です。PDF、EPS、PNG、TIFF は Inkscape 1.x、T
 
 `plot.publication` の JSON は最大 32 MiB です（`shiki plot` の入力も同じ）。物理寸法を保持するためブラウザでは静止画として表示します。Playground は Wasm で動作します。JavaScript トランスパイラは図の JSON エンコードに未対応です。単体のネイティブ・WASI 出力には必要な実行系を同梱できます。
 
+### 文字列の大きさを測る
+
+[`std.plot.export`](../../reference/std/plot.export/) の `measure_text` は、文字列の幅と、ベースラインから上端（ascent）・下端（descent）までの距離を pt で返します。PDF・EPS・ラスター画像と同じ配置計算を使うので、余白や凡例の位置を実際の描画に合わせられます。
+
+```shiki
+import std.plot
+import std.plot.export as ex
+
+fn sizes(label: plot.Text) -> Result[Unit, String] effects { Console } {
+  let fonts = ex.default_fonts()?
+  let size = ex.measure_text(label.spans, fonts)?
+  println((size.width, size.ascent, size.descent))
+  match ex.label_bounds(label.styled(), fonts)? {
+    Some(box) => println((box.x, box.y, box.w, box.h)),
+    None => println("blank"),
+  }
+  Ok(())
+}
+```
+
+- `width` はグリフの送り幅の合計です。`ascent` と `descent` は書体の値に上付き・下付きのずれを加えたもので、文字の形には左右されません。`size.height()` は両者の合計です。
+- `label_bounds` は、回転や `anchor` を適用した後に実際に描かれる範囲を用紙の座標で返します。ラベルどうしの重なりはこちらで調べます。空白だけなら `None` です。
+- 書体の読み込みは計測よりずっと重い処理です。`default_fonts()` の結果を使い回してください。一度だけ測るなら `measure_text_default(spans)` も使えます。
+
+### 書体を指定する
+
+`load_fonts` に TrueType フォントを渡すと、Sans・Serif・Mono の 3 系統と代替書体を埋め込めます。それぞれに標準・太字・斜体・太字斜体を指定できます。
+
+```shiki
+import std.plot
+import std.plot.export as ex
+import std.bytes
+
+fn journal(page: plot.Scene, times: Array[bytes.Bytes], cjk: bytes.Bytes) -> Result[bytes.Bytes, String] {
+  let serif = ex.FontFamily { regular: times[0], bold: Some(times[1]), italic: Some(times[2]), bold_italic: Some(times[3]) }
+  let fonts = ex.load_fonts(ex.FontSet { serif: Some(serif), fallback: [ex.FontFamily { regular: cjk, .. }], .. })?
+  ex.encode_with(page, ex.Pdf, 600, fonts)
+}
+```
+
+- 系統は `font-family` の名前で決まります。`Times` や `STIX` は Serif、`Courier` や `monospace` は Mono、`Arial` や不明な名前は Sans です。`sans` を省くと Plate Sans、`serif` や `mono` を省くと Sans で描きます。
+- 斜体のフォントがなければ、同じ太さの立体を傾けて描きます。
+- 指定した系統にない文字は、`fallback` の書体を先頭から順に探し、最後に Sans を探します。どこにもなければ `glyph not in the supplied fonts: …` のエラーです。
+- 1 つのラベルの中で系統を変えるには、`plot.Styled(plot.StyledText { … })` の各 `StyledSpan` に `font` を指定します。`parse_svg` も `tspan` の `font-family`・`font-weight`・`font-style` を読み取ります。
+- 使えるのは 16 MiB 以下の静的な `.ttf` です。`.ttc`、CFF の `.otf`、バリアブルフォントは使えません。PDF には使った書体だけをサブセット化せずに埋め込むため、日本語フォントを使うとファイルが大きくなります。
+- SVG は書体の名前だけを出力し、表示側のフォントを使います。
+
 ### Scene の書き出しに使える文字
 
-[`std.plot.export`](../../reference/std/plot.export/) は、PDF・EPS・ラスター画像に Plate Sans を使います。Plate Sans は Liberation Sans 2.1.5 のサブセットで、標準体と太字に次の文字があります。
+[`std.plot.export`](../../reference/std/plot.export/) は、書体を指定しなければ PDF・EPS・ラスター画像に Plate Sans を使います。Plate Sans は Liberation Sans 2.1.5 のサブセットで、標準体と太字に次の文字があります。
 
 | 種類 | 文字 |
 | --- | --- |
@@ -146,7 +193,7 @@ SVG は外部ツール不要です。PDF、EPS、PNG、TIFF は Inkscape 1.x、T
 | ギリシャ文字の大文字 | `Α Β Γ Δ Ε Ζ Η Θ Ι Κ Λ Μ Ν Ξ Ο Π Ρ Σ Τ Υ Φ Χ Ψ Ω` |
 | ギリシャ文字の小文字 | `α β γ δ ε ζ η θ ι κ λ μ ν ξ ο π ρ σ τ υ φ χ ψ ω` |
 | ラテン文字 | `Å Ï Ö Ü ß à á ä æ è é ö ø ü` |
-| 上付き・下付き | `¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹ º ₀ ₁ ₂ ₃ ₄ ₅ ₆ ₇ ₈ ₉ ₓ ᵧ` |
-| 記号 | `° ± × ÷ · µ – — ’ ′ ″ ← → ↔ ∂ ∑ − √ ∞ ∫ ≈ ≠ ≤ ≥` |
+| 上付き・下付き | `⁺ ⁻ ¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹ ⁿ º ₊ ₋ ₀ ₁ ₂ ₃ ₄ ₅ ₆ ₇ ₈ ₉ ₓ ᵧ` |
+| 記号 | `° ± × ÷ · ∙ µ ħ ℓ Ω – — ’ ′ ″ • … † ‡ § ‰ ½ ← → ↑ ↓ ↔ ⇔ ∂ ∇ ∆ ∏ ∑ − √ ∞ ∩ ∫ ≈ ≠ ≡ ≤ ≥ ‖` |
 
-表にない文字は `glyph not in Plate Sans: …` のエラーになります。`⁻`（U+207B）、`∥`（U+2225）、`⟨`（U+27E8）、`⟩`（U+27E9）は元の Liberation Sans にもありません。負の指数は `cm^{−1}` のように書きます。残りの記号が必要なら、その文字を持つ TrueType フォントを `with_fonts` に渡してください。SVG は表示側の書体を使うので、この制限を受けません。
+表にない文字は `glyph not in Plate Sans: …` のエラーになります。`Å` は U+00C5 と U+212B のどちらでも書けます。負の指数は `cm⁻¹` でも `cm^{−1}` でも書けます。`∥`（U+2225）、`⟨`（U+27E8）、`⟩`（U+27E9）と日本語はありません。必要なら、その文字を持つ TrueType フォントを `fallback` に指定してください。SVG は表示側の書体を使うので、この制限を受けません。

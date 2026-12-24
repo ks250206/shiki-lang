@@ -262,10 +262,13 @@ fn paths(t: Tables, gid: Int, depth: Int, budget: Int) -> Result[(Array[Array[s.
   }
   Ok((out, remaining))
 }
-/// Load a trusted embeddable static TrueType face. Read only the outlines
-/// needed by these text spans. PDF embeds the complete original font program.
-pub fn load(data: bytes.Bytes, text: String) -> Result[fonts.Face, String] {
-  if text.byte_len() > 8388608 || data.len() > 16777216 || long(data, 0)? != 65536 {
+/// A checked font program whose glyphs are read on demand.
+pub struct Program {
+  pub data: bytes.Bytes, name: String, em: F64, metrics: Int, hmtx: bytes.Bytes, tables: Tables, count: Int, cmap: bytes.Bytes, bounds: String, ascent: F64, descent: F64, angle: F64,
+}
+/// Check a trusted embeddable static TrueType program.
+pub fn open(data: bytes.Bytes) -> Result[Program, String] {
+  if data.len() > 16777216 || long(data, 0)? != 65536 {
     return Err("expected a static TrueType font (.ttf)")
   }
   if table(data, "fvar").is_ok() {
@@ -286,39 +289,130 @@ pub fn load(data: bytes.Bytes, text: String) -> Result[fonts.Face, String] {
     return Err("missing horizontal metrics")
   }
   let hmtx = table(data, "hmtx")?
-  let t = Tables { loca: table(data, "loca")?, data: table(data, "glyf")?, wide: word(head, 50)? == 1 }
-  let num_glyphs = word(table(data, "maxp")?, 4)?
+  let tables = Tables { loca: table(data, "loca")?, data: table(data, "glyf")?, wide: word(head, 50)? == 1 }
+  let count = word(table(data, "maxp")?, 4)?
   let cmap = mapping(table(data, "cmap")?)?
+  let mut bbox: Array[String] = []
+  for i in 0..<4 { bbox = bbox.push((signed(word(head, 36 + 2 * i)?).to_f64() * 1000.0 / em).round().to_int().unwrap_or(0).to_string()) }
+  // The post table only supplies the slant angle, a 16.16 fixed point number.
+  let angle = match table(data, "post") {
+    Ok(post) => {
+      let raw = long(post, 4)?
+      (if raw >= 2147483648 { raw - 4294967296 } else { raw }).to_f64() / 65536.0
+    },
+    Err(_) => 0.0,
+  }
+  Ok(Program { data, name: postscript(table(data, "name")?)?, em, metrics, hmtx, tables, count, cmap, bounds: bbox.join(" "), ascent: signed(word(hhea, 4)?).to_f64() * 1000.0 / em, descent: signed(word(hhea, 6)?).to_f64() * 1000.0 / em, angle })
+}
+
+/// Read glyphs in code point order. Characters without a glyph are left out.
+/// Text metrics skip the outlines.
+fn glyphs(p: Program, codes: Array[Int], outlines: Bool) -> Result[Array[fonts.Glyph], String] {
+  let mut out: Array[fonts.Glyph] = []
+  for cp in codes.sort_by_key(fn(x: Int) { x }) {
+    let gid = glyph_id(p.cmap, cp)?
+    if gid >= p.count {
+      return Err("invalid glyph id")
+    }
+    if gid == 0 { continue }
+    let mut contours: Array[String] = []
+    if outlines {
+      for path in paths(p.tables, gid, 0, 256)?.0 {
+        contours = contours.push(path.iter().map(fn(q: s.Point) { (2048.0 * q.x / p.em).round().to_int().unwrap_or(0).to_string() + " " + (2048.0 * q.y / p.em).round().to_int().unwrap_or(0).to_string() }).collect().join(" "))
+      }
+    }
+    let advance = word(p.hmtx, 4 * gid.min(p.metrics - 1))?.to_f64() / p.em
+    out = out.push(fonts.Glyph { code: cp, id: gid, width: advance, contours: contours.join(";") })
+  }
+  Ok(out)
+}
+
+/// A face without glyphs or font data. `select` fills it.
+fn outline_face(p: Program) -> fonts.Face {
+  fonts.Face { name: p.name, packed: bytes.Bytes.empty(), length: 0, glyphs: [], bounds: p.bounds, ascent: p.ascent, descent: p.descent, .. }
+}
+
+fn unique(text: String, limit: Int) -> Result[Array[Int], String] {
   let mut codes: Array[Int] = []
   for ch in text.chars() {
     let cp = ch.to_int()
     if !codes.contains(cp) {
       codes = codes.push(cp)
-      if codes.len() > 2048 {
+      if codes.len() > limit {
         return Err("too many unique characters")
       }
     }
   }
-  let mut glyphs: Array[fonts.Glyph] = []
-  for cp in codes.sort_by_key(fn(x: Int) { x }) {
-    if cp > 65535 {
-      return Err("supplementary plane glyphs unsupported")
-    }
-    let gid = glyph_id(cmap, cp)?
-    if gid >= num_glyphs {
-      return Err("invalid glyph id")
-    }
-    if gid == 0 { continue }
-    let mut contours: Array[String] = []
-    for path in paths(t, gid, 0, 256)?.0 {
-      contours = contours.push(path.iter().map(fn(p: s.Point) { (2048.0 * p.x / em).round().to_int().unwrap_or(0).to_string() + " " + (2048.0 * p.y / em).round().to_int().unwrap_or(0).to_string() }).collect().join(" "))
-    }
-    let advance = word(hmtx, 4 * gid.min(metrics - 1))?.to_f64() / em
-    glyphs = glyphs.push(fonts.Glyph { code: cp, id: gid, width: advance, contours: contours.join(";") })
+  Ok(codes)
+}
+
+/// Load a trusted embeddable static TrueType face. Read only the outlines
+/// needed by these text spans. PDF embeds the complete original font program.
+pub fn load(data: bytes.Bytes, text: String) -> Result[fonts.Face, String] {
+  if text.byte_len() > 8388608 {
+    return Err("text exceeds 8 MiB")
   }
-  let mut bbox: Array[String] = []
-  for i in 0..<4 { bbox = bbox.push((signed(word(head, 36 + 2 * i)?).to_f64() * 1000.0 / em).round().to_int().unwrap_or(0).to_string()) }
-  Ok(fonts.Face { name: postscript(table(data, "name")?)?, packed: compress.zlib_bytes(data)?, length: data.len(), glyphs: glyphs, bounds: bbox.join(" "), ascent: signed(word(hhea, 4)?).to_f64() * 1000.0 / em, descent: signed(word(hhea, 6)?).to_f64() * 1000.0 / em })
+  let p = open(data)?
+  let found = glyphs(p, unique(text, 2048)?, true)?
+  Ok(fonts.Face { packed: compress.zlib_bytes(data)?, length: data.len(), glyphs: found, ..outline_face(p) })
+}
+
+/// One face of a font set. Without a program it is bundled Plate Sans, whose
+/// face carries the whole alphabet.
+pub struct Source { pub face: fonts.Face, pub program: Option[Program] }
+pub fn bundled(strong: Bool) -> Result[Source, String] { Ok(Source { face: fonts.bundled(strong)?, program: None }) }
+pub fn custom(data: bytes.Bytes, family: String, bold: Bool, italic: Bool) -> Result[Source, String] {
+  let p = open(data)?
+  // FontDescriptor flags: 1 fixed pitch, 2 serif, 32 nonsymbolic, 64 italic.
+  let flags = 32 + (if italic { 64 } else { 0 }) + match family { "mono" => 1, "serif" => 2, _ => 0 }
+  Ok(Source { program: Some(p), face: fonts.Face { family, bold, italic, flags, angle: if italic { p.angle } else { 0.0 }, ..outline_face(p) } })
+}
+
+fn covers(source: Source, code: Int) -> Result[Bool, String] {
+  match source.program {
+    Some(p) => Ok(glyph_id(p.cmap, code)? != 0),
+    None => Ok(source.face.glyphs.iter().any(fn(g: fonts.Glyph) { g.code == code })),
+  }
+}
+
+/// Pick a face for every character and load only the glyphs it is used for.
+/// All faces keep their index, so `fonts.layout` makes the same choice again.
+/// `embed` also prepares the font programs for PDF.
+pub fn select(sources: Array[Source], texts: Array[s.StyledText], outlines: Bool, embed: Bool) -> Result[Array[fonts.Face], String] {
+  let templates = sources.iter().map(fn(x: Source) { x.face }).collect()
+  let mut codes: Array[Array[Int]] = sources.iter().map(fn(_x: Source) -> Array[Int] { [] }).collect()
+  for t in texts {
+    for item in t.spans {
+      let order = fonts.candidates(templates, if item.font == "" { t.font } else { item.font }, item.span.bold, item.span.italic)
+      for cp in unique(item.span.text, 65536)? {
+        for k in order {
+          if codes[k].contains(cp) { break }
+          if covers(sources[k], cp)? {
+            codes[k] = codes[k].push(cp)
+            if codes[k].len() > 2048 {
+              return Err("too many unique characters")
+            }
+            break
+          }
+        }
+      }
+    }
+  }
+  let mut faces: Array[fonts.Face] = []
+  for k in 0..<sources.len() {
+    let face = sources[k].face
+    faces = faces.push(match sources[k].program {
+      Some(p) => {
+        let found = glyphs(p, codes[k], outlines)?
+        let used = embed && !found.is_empty()
+        fonts.Face { glyphs: found, packed: if used { compress.zlib_bytes(p.data)? } else { face.packed }, length: if used { p.data.len() } else { 0 }, ..face }
+      },
+      None => if !embed { face } else if codes[k].is_empty() { fonts.Face { glyphs: [], length: 0, ..face } } else {
+        subset(face.bold, codes[k].iter().map(fn(c: Int) { c.to_char().unwrap_or('?').to_string() }).collect().join(""))?
+      },
+    })
+  }
+  Ok(faces)
 }
 
 // CIDToGIDMap is Identity. Preserve glyph indices by assigning zero-length
@@ -442,5 +536,5 @@ pub fn subset(bold: Bool, text: String) -> Result[fonts.Face, String] {
   let raw = directory.extend(body.to_bytes()).to_bytes()
   let delta = (2981146554 + 4294967296 - checksum(raw)) % 4294967296
   let program = raw.slice(0, adjustment)?.concat(bytes.u32_to_be_bytes(delta)?).concat(raw.slice(adjustment + 4, raw.len())?)
-  Ok(fonts.Face { name, packed: compress.zlib_bytes(program)?, length: program.len(), glyphs, bounds: face.bounds, ascent: face.ascent, descent: face.descent })
+  Ok(fonts.Face { name, packed: compress.zlib_bytes(program)?, length: program.len(), glyphs, ..face })
 }
