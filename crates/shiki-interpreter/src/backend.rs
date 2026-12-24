@@ -792,7 +792,7 @@ fn runtime_source(modules: &Modules) -> String {
         );
     }
     if !modules.standard.is_empty() {
-        out.push_str("pub mod standard { mod common {\n");
+        out.push_str("pub mod standard { const PLAYGROUND: bool = false; mod common {\n");
         out.push_str(include_str!("standard/common.rs"));
         out.push_str("} use common::*;\n");
         if modules.files {
