@@ -437,6 +437,11 @@ static int gone(pid_t pid) {
     for (int i = 0; i < 5000 && !kill(pid, 0); ++i) shiki_job_pause(1);
     return kill(pid, 0) && errno == ESRCH;
 }
+// A guard that has left by itself. On Linux it is a child, so it stays a zombie.
+static int left(pid_t guard) {
+    for (int i = 0; i < 5000 && !job_look(guard); ++i) shiki_job_pause(1);
+    return job_look(guard) == 1 || gone(guard);
+}
 static Job *script(const char *text, int64_t timeout_ms) {
     char sh[] = "/bin/sh", c[] = "-c", *argv[] = {sh, c, host_copy(text, strlen(text)), NULL}, *envp[] = {NULL};
     int code = 0;
@@ -465,27 +470,43 @@ static void job_signals(void) {
     assert(job_state(job) == JOB_EXPIRED);
     shiki_job_free(job);
     // Someone else reaped the child, so its id is free. The rest of the group
-    // stands for a foreign process that now has it.
-    job = script("sleep 30 & exit 0", 60000);
-    pid_t group = job->pid, guard = job->guard;
-    assert(waitpid(group, NULL, 0) == group && !kill(-group, 0));
-    assert(job_state(job) == JOB_SIGNALED);
-    shiki_job_free(job);
-    assert(gone(guard));
-    shiki_job_pause(50);
-    assert(!kill(-group, 0));
-    kill(-group, SIGKILL);
+    // stands for a foreign process that now has it. The guard signals it
+    // neither at the deadline nor later, whether the child is reaped long
+    // before the deadline, before it or after it.
+    for (int i = 0; i < 3; ++i) {
+        job = script("sleep 30 & exit 0", i ? 500 : 60000);
+        pid_t group = job->pid, guard = job->guard;
+        if (i == 2) shiki_job_pause(900);
+        assert(waitpid(group, NULL, 0) == group);
+        if (i == 1) shiki_job_pause(900);
+        assert(left(guard)); // before anyone asks for the state
+        shiki_job_pause(50);
+        assert(!kill(-group, 0) && job_state(job) == JOB_SIGNALED);
+        shiki_job_free(job);
+        assert(gone(guard));
+        shiki_job_pause(50);
+        assert(!kill(-group, 0));
+        kill(-group, SIGKILL);
+    }
     // An ignored SIGCHLD would reap every child at once.
     signal(SIGCHLD, SIG_IGN);
     job = script("exit 4", 60000);
     assert(job_state(job) == JOB_EXITED && job->code == 4);
     shiki_job_free(job);
 }
-// Kill the whole group of a parent at any moment of a start. Every process
-// but the guard holds the pipe, so its end shows that no child is left.
+// Every process but the guard holds the pipe, so its end shows that no child
+// is left.
+static void childless(int life[2]) {
+    char byte;
+    struct pollfd p = {.fd = life[0], .events = POLLIN};
+    close(life[1]);
+    assert(poll(&p, 1, 10000) == 1 && read(life[0], &byte, 1) == 0);
+    close(life[0]);
+}
 static void job_orphans(void) {
-    for (int i = 0; i < 60; ++i) {
-        int life[2];
+    int life[2], alive[2], note[2];
+    // Kill a parent, alone or with its group, at any moment of a start.
+    for (int i = 0; i < 120; ++i) {
         assert(!pipe(life));
         pid_t parent = fork();
         assert(parent >= 0);
@@ -494,14 +515,50 @@ static void job_orphans(void) {
             for (;;) script("sleep 30", 60000);
         }
         setpgid(parent, parent);
-        close(life[1]);
-        struct timespec t = {0, (long)i * 150000};
+        struct timespec t = {0, (long)(i / 2) * 150000};
         nanosleep(&t, NULL);
-        assert(!kill(-parent, SIGKILL) && waitpid(parent, NULL, 0) == parent);
-        struct pollfd p = {.fd = life[0], .events = POLLIN};
-        assert(poll(&p, 1, 10000) == 1 && read(life[0], &t, 1) == 0);
-        close(life[0]);
+        assert(!kill(i & 1 ? parent : -parent, SIGKILL) && waitpid(parent, NULL, 0) == parent);
+        childless(life);
     }
+    // The parent dies right after the fork, long before the child tells its
+    // id. The guard still waits for it.
+    assert(!pipe(life));
+    pid_t parent = fork();
+    assert(parent >= 0);
+    if (!parent) {
+        JobReady ready;
+        pid_t self = getpid();
+        if (job_pipe(alive) || job_pipe(note)) _exit(1);
+        pid_t guard = fork();
+        if (!guard) job_guard(alive[0], note[1], self, job_now() + 60000, 1024);
+        close(alive[0]);
+        close(note[1]);
+        if (read(note[0], &ready, sizeof ready) != (ssize_t)sizeof ready || ready.code) _exit(2);
+        if (fork()) _exit(0);
+        signal(SIGPIPE, SIG_IGN);
+        close(note[0]);
+        sleep(2); // much longer than the guard waits between two looks
+        self = getpid();
+        // Stay when nobody listens, so the test sees it.
+        if (setpgid(0, 0) || write(alive[1], &self, sizeof self) < 0) sleep(15);
+        sleep(15);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(parent, &status, 0) == parent && !status);
+    childless(life);
+    // It also ends what an ended child has left, if the parent dies before
+    // it looks.
+    assert(!pipe(life));
+    assert((parent = fork()) >= 0);
+    if (!parent) {
+        Job *job = script("sleep 30 & exit 0", 60000);
+        while (!job_look(job->pid)) shiki_job_pause(1);
+        shiki_job_pause(300);
+        _exit(0);
+    }
+    assert(waitpid(parent, &status, 0) == parent && !status);
+    childless(life);
 }
 static void job_rollback(void) {
     int root = open("jobs", O_RDONLY | O_DIRECTORY), fd;

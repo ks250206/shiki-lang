@@ -33,6 +33,70 @@ println(await Wit.apply(1))"#;
             .starts_with("Ok(\"ok\\n\")\nErr(\"permission denied")
     );
 }
+/// ADR 0376: an embedder builds its policy without `Policy::load`, and the
+/// rules for `starts` hold all the same.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn starts_are_checked_without_a_policy_file() {
+    let valid = json!({"argv": ["/bin/sh", "-c", "exit 3"], "env": {"A": "b"}, "cwd": "/"});
+    for (key, value, reason) in [
+        ("argv", json!([]), "absolute path of a program"),
+        ("argv", json!(["./tool"]), "absolute path of a program"),
+        ("argv", json!(["tool"]), "absolute path of a program"),
+        (
+            "argv",
+            json!([{"within": "/bin"}]),
+            "absolute path of a program",
+        ),
+        ("argv", json!(["/bin/sh\0"]), "NUL"),
+        ("argv", json!(["/bin/sh", "a\0b"]), "NUL"),
+        ("cwd", json!("."), "cwd must be an absolute path"),
+        ("cwd", json!("runs"), "cwd must be an absolute path"),
+        ("cwd", json!("/\0"), "NUL"),
+        ("env", json!({"A": "\0"}), "NUL"),
+        ("env", json!({"A\0": ""}), "NUL"),
+    ] {
+        let mut grant = valid.clone();
+        grant[key] = value;
+        let policy = json!({"starts": [grant]});
+        let text = policy.to_string();
+        let error = serde_json::from_value::<Policy>(policy).err().expect(&text);
+        assert!(error.to_string().contains(reason), "{text}: {error}");
+        let error = serde_json::from_str::<Policy>(&text).err().expect(&text);
+        assert!(error.to_string().contains(reason), "{text}: {error}");
+    }
+    let source = |program: &str, cwd: &str| {
+        format!(
+            r#"import std.process as process
+async fn exit_code() -> Result[Int, String] effects {{ Async, FileSystem, Process }} {{
+  let job = process.command("{program}").with_args(["-c", "exit 3"]).with_env("A", "b").with_cwd("{cwd}")
+  let child = await process.start(job, process.discard())?
+  await child.wait()
+}}
+async fn main() effects {{ Async, Console, FileSystem, Process }} {{ println(await exit_code()) }}"#
+        )
+    };
+    let policy: Policy = serde_json::from_value(json!({"starts": [valid]})).unwrap();
+    for (program, cwd, expected) in [
+        ("/bin/sh", "/", "Ok(3)\n"),
+        ("./tool", "/", "Err(\"permission denied: Process.start\")\n"),
+        (
+            "/bin/sh",
+            ".",
+            "Err(\"permission denied: Process.start\")\n",
+        ),
+    ] {
+        let program_text = source(program, cwd);
+        let loaded = shiki_syntax::load(&program_text, |_, _| {
+            Err(std::io::ErrorKind::NotFound.into())
+        })
+        .unwrap();
+        let checked = check(&loaded).unwrap();
+        let mut out = vec![];
+        checked.run_with(&mut out, &policy).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected, "{program} {cwd}");
+    }
+}
 #[test]
 fn timeouts_do_not_leave_children_running() {
     let t = Instant::now();

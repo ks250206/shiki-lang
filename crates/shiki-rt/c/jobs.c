@@ -106,10 +106,15 @@ static void job_end_group(pid_t group) {
 }
 
 // The guard is a process of its own that outlives a parent killed by any
-// signal. It kills the group of the child when the parent is gone or the
-// deadline has passed. The parent dismisses it before it reaps the child, so
-// the group id cannot belong to anyone else. It runs only async-signal-safe
-// calls, because other threads may have held locks at the fork.
+// signal. It kills the group of the child when the parent is gone, or when the
+// child still runs at the deadline. The parent dismisses it before it reaps
+// the child. Other code in the parent may reap an ended child at any time and
+// free its id, so the deadline alone never makes the guard signal one. It runs
+// only async-signal-safe calls, because other threads may have held locks at
+// the fork.
+//
+// A forked child always announces itself, however late. Until then only the
+// end of the pipe lets the guard go, not the death of the parent.
 //
 // It reads process ids: first the child's, which comes before exec, and on
 // macOS 0 when it is dismissed. Then only the end of the pipe follows. Its
@@ -120,7 +125,7 @@ static int job_note(const void *data, size_t n) { return write(1, data, n) == (s
 static void job_guard(int alive, int note, pid_t parent, int64_t deadline, int limit) {
     sigset_t all;
     pid_t child = 0;
-    int watch = -1, gone = 0;
+    int watch = -1, ended = 0;
     JobReady ready = {0, 0};
     const char expired = NOTE_DEADLINE;
     sigfillset(&all);
@@ -151,14 +156,11 @@ static void job_guard(int alive, int note, pid_t parent, int64_t deadline, int l
     ready.guard = getpid();
     if (!job_note(&ready, sizeof ready)) _exit(1);
     for (;;) {
-        int64_t left = deadline - job_now();
-        if (child && left <= 0) {
-            // Before the kill, because the parent dismisses the guard after it.
-            if (!gone && !job_ended(watch)) (void)job_note(&expired, 1);
-            break;
-        }
-        struct pollfd p = {.fd = 0, .events = POLLIN};
-        if (poll(&p, 1, left > 0 && left < 500 ? (int)left : 500) > 0) {
+        // An ended child is looked at more often, until someone reaps it.
+        int64_t left = deadline - job_now(), most = ended ? 100 : 500;
+        struct pollfd p[2] = {{.fd = 0, .events = POLLIN}, {.fd = ended ? -1 : watch, .events = POLLIN}};
+        poll(p, 2, (int)(left > 0 && left < most ? left : most));
+        if (p[0].revents) {
             pid_t id;
             ssize_t n = read(0, &id, sizeof id);
             if (!n) break;
@@ -171,14 +173,27 @@ static void job_guard(int alive, int note, pid_t parent, int64_t deadline, int l
 #endif
             child = id;
             watch = job_watch(child);
-            gone = watch < 0 && errno == ESRCH;
+            ended = watch < 0 && errno == ESRCH;
         }
+        if (!child) continue;
+        // A zombie still has its id. Without one the child was reaped, either
+        // by the system because the parent is gone, which is asked second, or
+        // by other code. Then the id may name a foreign group at any time.
+        int lost = kill(child, 0) && errno == ESRCH;
         // Another child that was forked at the same time may hold the pipe.
 #ifdef __APPLE__
-        else if (job_ended(above)) break;
+        if (job_ended(above)) break;
 #else
-        else if (getppid() != parent) break;
+        if (getppid() != parent) break;
 #endif
+        if (lost) _exit(0);
+        ended = ended || job_ended(watch);
+        if (job_now() < deadline) continue;
+        // The parent ends what an ended child has left behind.
+        if (ended) _exit(0);
+        // Before the kill, because the parent dismisses the guard after it.
+        (void)job_note(&expired, 1);
+        break;
     }
     if (child) job_end_group(child);
     _exit(0);
@@ -286,6 +301,8 @@ SHIKI_JOBS_API Job *shiki_job_start(char *const argv[], char *const envp[], int 
     if (!code) code = job_pipe(note);
     if (!code && (guard = fork()) < 0) code = errno;
     if (!code && !guard) job_guard(alive[0], note[1], parent, deadline, limit);
+    // Only the guard keeps the read end, so nobody can write to a lost one.
+    if (alive[0] >= 0) close(alive[0]);
     if (note[1] >= 0) close(note[1]);
     if (!code) {
         // Without a guard in its own group there is no child to lose.
@@ -309,10 +326,15 @@ SHIKI_JOBS_API Job *shiki_job_start(char *const argv[], char *const envp[], int 
         sigset_t none;
         pid_t self = getpid();
         memset(&act, 0, sizeof act);
-        act.sa_handler = SIG_DFL;
         sigemptyset(&none);
-        // The guard knows the group before the program runs. A parent that
-        // dies in between leaves the end of the pipe behind this message.
+        close(note[0]);
+        close(status[0]);
+        // The guard knows the group before the program runs. It waits for this
+        // message even when the parent dies in between. Without a guard the
+        // write fails, and so does the start.
+        act.sa_handler = SIG_IGN;
+        (void)sigaction(SIGPIPE, &act, NULL);
+        act.sa_handler = SIG_DFL;
         if (setpgid(0, 0) || write(alive[1], &self, sizeof self) != (ssize_t)sizeof self ||
             sigaction(SIGPIPE, &act, NULL) || sigprocmask(SIG_SETMASK, &none, NULL) ||
             dup2(fds[0], 0) < 0 || dup2(fds[1], 1) < 0 || dup2(fds[2], 2) < 0 ||
@@ -336,7 +358,6 @@ SHIKI_JOBS_API Job *shiki_job_start(char *const argv[], char *const envp[], int 
         if (pid > 0) job_reap(pid, &ended);
     }
     if (status[0] >= 0) close(status[0]);
-    if (alive[0] >= 0) close(alive[0]);
     if (null >= 0) close(null);
     for (int i = 0; i < 4; ++i) if (fds[i] >= 0) close(fds[i]);
     if (code) {

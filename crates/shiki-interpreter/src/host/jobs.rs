@@ -93,7 +93,10 @@ pub(super) struct Grant(Fields);
 
 impl<'de> Deserialize<'de> for Grant {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        object(d).map(Self)
+        // Here and not in `open`, which only a policy file goes through.
+        let fields: Fields = object(d)?;
+        fields.check().map_err(serde::de::Error::custom)?;
+        Ok(Self(fields))
     }
 }
 
@@ -111,28 +114,36 @@ struct Fields {
     timeout_ms: Option<super::Bound<1, DEADLINE>>,
 }
 
-impl Grant {
-    pub(super) fn open(&mut self, base: &Path) -> std::result::Result<(), String> {
-        let grant = &mut self.0;
+impl Fields {
+    /// The rules for the values that are fixed.
+    fn check(&self) -> std::result::Result<(), &'static str> {
         // The program itself is one absolute path.
-        if !matches!(grant.argv.first(), Some(Item::Exact(path)) if path.starts_with('/')) {
-            return Err("starts: argv must begin with the absolute path of a program".into());
+        if !matches!(self.argv.first(), Some(Item::Exact(path)) if path.starts_with('/')) {
+            return Err("starts: argv must begin with the absolute path of a program");
         }
-        if matches!(&grant.cwd, Item::Exact(cwd) if !cwd.is_empty() && !cwd.starts_with('/')) {
-            return Err("starts: cwd must be an absolute path".into());
+        if matches!(&self.cwd, Item::Exact(cwd) if !cwd.is_empty() && !cwd.starts_with('/')) {
+            return Err("starts: cwd must be an absolute path");
         }
-        let exact = grant
+        let exact = self
             .argv
             .iter()
-            .chain([&grant.cwd])
+            .chain([&self.cwd])
             .filter_map(|item| match item {
                 Item::Exact(text) => Some(text),
                 Item::Scoped(_) => None,
             });
-        let env = grant.env.iter().flat_map(|(key, value)| [key, value]);
+        let env = self.env.iter().flat_map(|(key, value)| [key, value]);
         if exact.chain(env).any(|text| text.contains('\0')) {
-            return Err("starts: a value contains NUL".into());
+            return Err("starts: a value contains NUL");
         }
+        Ok(())
+    }
+}
+
+impl Grant {
+    /// Open the directories, relative to the policy file.
+    pub(super) fn open(&mut self, base: &Path) -> std::result::Result<(), String> {
+        let grant = &mut self.0;
         let scopes = grant
             .argv
             .iter_mut()

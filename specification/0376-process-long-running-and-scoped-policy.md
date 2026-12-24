@@ -68,7 +68,10 @@ existing policy file permits no start, and a `starts` entry permits neither
 of their own. An unknown field, a wrong type, `null`, an array in place of an
 object, a relative path of an executable or `cwd`, a value out of range or a
 directory that does not exist makes the policy invalid before `main` runs. The
-interpreter and native programs reject the same files.
+interpreter and native programs reject the same files. A Rust program that
+embeds the interpreter and deserializes a `Policy` itself gets the same
+errors, except for the directories: only `Policy::load` opens them, and
+without it every use of `within` fails.
 
 The upper bound is explicit because a grant without an end cannot be told
 from a forgotten one. Seven days cover a long simulation on one machine.
@@ -129,14 +132,31 @@ holds one end of a pipe from the parent:
    file and socket of the program and reports that it is ready. Without that
    report no child is forked and the start fails.
 2. The child becomes the leader of a new process group and tells the guard
-   its ID before it executes the program.
-3. The guard waits for the end of the pipe or the deadline and then kills the
-   group. It also looks twice a second whether the parent is gone.
+   its ID before it executes the program. If the guard is gone, this fails and
+   so does the start.
+3. The guard kills the group when the parent is gone, or at the deadline if the
+   child still runs. The end of the pipe shows that the parent is gone. The
+   guard also looks twice a second, because a process that was forked at the
+   same time may still hold the pipe.
 4. The parent observes the end of the child with `waitid` and `WNOWAIT`. The
    zombie keeps the group ID reserved while the parent ends the rest of the
    group and the guard. Only then does it reap the child.
 
 The deadline therefore also holds while the parent is stopped or busy.
+
+A parent can die between the fork of the child and step 2. The guard therefore
+does not leave on the death of the parent while it knows no child. It waits for
+the ID, and then kills the group at once, or for the end of the pipe, which
+means that no child will come.
+
+An ended child is a zombie until it is reaped. Then its ID is free, and other
+code in the parent may do that at any time. The guard learns of the end from
+`pidfd_open` or `kqueue` and from then on signals nothing at the deadline. What
+the child left in its group ends when the parent next looks, releases the
+handle or exits normally. Until the deadline the guard also checks every 100
+milliseconds that the ID still exists. If it does not and the parent is alive,
+other code has reaped the child, and the guard leaves. If the parent dies
+first, the guard still ends what the child left behind.
 
 macOS signals a process group member by member from a list. A slow
 `kill -9 -PGID` can still reach a guard that has moved away and reported, and
@@ -191,6 +211,15 @@ ABIs and the compiler unchanged.
   space does.
 * Linux before 5.3 has no `pidfd_open`. A child that kills itself with
   `SIGKILL` and is first looked at after the deadline then counts as expired.
+  The guard there signals the group of a zombie at the deadline, but not one
+  whose ID is gone.
+* No system call compares a process and signals its group in one step. A child
+  that ends and is reaped by other code between the last check of the guard and
+  its signal could in theory have passed on its ID. The gap is a few system
+  calls at the deadline and at most 100 milliseconds when the parent dies, or
+  500 without `pidfd_open`.
+* When a child has ended, its parent has not looked since, and the parent is
+  killed after the deadline, processes that the child left in its group stay.
 * Between the comparison of a file and its removal after a failed start there
   is a moment in which another task could still replace it.
 * A `wait` occupies one worker of the native task executor, as
@@ -214,5 +243,9 @@ of its `wait`. After each run the
 tests look for the process IDs of the child and of a process that it started.
 [host_ops.c](../crates/shiki-rt/tests/host_ops.c) covers the same operations
 under the sanitizers. It also kills the group of a parent at many moments of
-a start, takes a child away before the runtime reaps it and replaces an
-output file before the rollback.
+a start, and the parent alone, also right after the fork and two seconds before
+the child tells its ID. It takes a child away long before the deadline, just
+before it and after it, and checks that its group is not signalled. It replaces
+an output file before the rollback.
+[async.rs](../crates/shiki-interpreter/tests/async.rs) checks policies that do
+not come from a file.
