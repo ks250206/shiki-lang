@@ -34,21 +34,23 @@ fn available() -> bool {
     found
 }
 
-/// Stage 2 of this source tree, built once for the test process.
+/// Stage 2 of this source tree, built once for the test process. nextest runs
+/// each test in its own process, so each one needs its own directory.
 fn stage2() -> &'static Path {
-    static STAGE: OnceLock<PathBuf> = OnceLock::new();
-    STAGE.get_or_init(|| {
-        // A static is never dropped, so the directory lies under `target`.
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wasm_compute");
-        fs::create_dir_all(&dir).unwrap();
-        let stage = dir.join("stage/app.exe");
-        let seed = dir.join("seed.exe");
-        if std::env::var_os("SHIKI_TEST_STAGE2").is_none() {
-            stage1::build(&seed);
-        }
-        capture::stage2_or_capture(&seed, &stage);
-        stage
-    })
+    static STAGE: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &STAGE
+        .get_or_init(|| {
+            // A static is never dropped, so the directory lies under `target`.
+            let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+            let stage = dir.path().join("stage/app.exe");
+            let seed = dir.path().join("seed.exe");
+            if std::env::var_os("SHIKI_TEST_STAGE2").is_none() {
+                stage1::build(&seed);
+            }
+            capture::stage2_or_capture(&seed, &stage);
+            (dir, stage)
+        })
+        .1
 }
 
 fn command(source: &Path, target: &str) -> Command {
