@@ -46,6 +46,7 @@ import cli
 import hir
 import lexer
 import origin
+import origins
 import link
 import verify
 import ast
@@ -65,12 +66,17 @@ import component
 import testing
 import resolve
 
+// The files whose `dbg!` shows values.
+fn traced(args: Array[String], files: Array[(String, String)]) -> Array[(String, String)] {
+  if args.last() == Some("--no-dbg") { [] } else { files }
+}
+
 fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: Array[(String, String)], fault: String) -> Result[Array[Int], resolve.Problem] {
   if args[1] == "--package" {
     if args.get(2) == Some("--gc") {
-      return wasmgc.generate(sources, "", fault)
+      return wasmgc.generate_mode(sources, false, wasmgc.Written { files: [], trace_files: traced(args, files), origins: origins.none() }, "", false, fault)
     }
-    return wasmgc.generate_wasi(sources, files, files, "", fault)
+    return wasmgc.generate_wasi(sources, files, traced(args, files), "", fault)
   }
   testing.wasi_bench(check.check_package(sources)?, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "", fault)
 }
@@ -216,7 +222,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     if args.get(2) == Some("--core") {
       // Without a prelude, only the errors of the modules themselves show.
       let lib = ("<prelude>", if prelude == "" { "" } else { prelude + "\n" + lower.FORMAT_PRELUDE })
-      match core_opt.faulty(lower.native_user(sources.push(lib), []), fault == "main-result") {
+      match core_opt.faulty(lower.native_user(sources.push(lib), traced(args, files)), fault == "main-result") {
         Ok(program) => print(core_bin.request(program, files.push(lib), false)),
         Err(d) => return await refuse(d),
       }

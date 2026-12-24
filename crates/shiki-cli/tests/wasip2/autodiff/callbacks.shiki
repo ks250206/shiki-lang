@@ -1,0 +1,41 @@
+// Which closures can reach a derivative. Others of the same function type may
+// capture and do what no derivative supports.
+trait Shape { fn area(self: Self) -> F64 }
+struct Square { side: F64 }
+impl Shape for Square { fn area(self: Self) -> F64 { self.side * self.side } }
+struct Step { name: String, run: fn(F64) -> F64 }
+
+fn slope(f: fn(F64) -> F64, x: F64) -> F64 { x.grad(f).unwrap() }
+fn apply(f: fn(F64) -> F64, x: F64) -> F64 { f(x) }
+fn choose(flag: Bool, a: fn(F64) -> F64, b: fn(F64) -> F64) -> fn(F64) -> F64 { if flag { a } else { b } }
+fn after(f: fn(F64) -> F64, g: fn(F64) -> F64) -> fn(F64) -> F64 { fn(x: F64) { g(f(x)) } }
+
+fn main() effects { Console } {
+  let shape: dyn Shape = Square { side: 3.0 }
+  let scale = fn(x: F64) { x * shape.area() }
+  let cube = fn(x: F64) { x * x * x }
+  println((slope(cube, 2.0), apply(scale, 2.0), apply(cube, 2.0)))
+  assert slope(cube, 2.0) == 12.0
+  assert apply(scale, 2.0) == 18.0
+  assert apply(cube, 2.0) == 8.0
+  // Only a derivative runs this one, whose plain body Wasm cannot build.
+  let loss = fn(x: F64) { Tensor[F64, 2]([x, x * 2.0]).tanh().sum() }
+  println(slope(loss, 0.0))
+  assert slope(loss, 0.0) == 3.0
+  // Through a result, a captured value, a field and an array.
+  let twice = fn(x: F64) { x * 2.0 }
+  assert slope(choose(true, cube, twice), 2.0) == 12.0
+  assert slope(choose(false, cube, twice), 2.0) == 2.0
+  assert slope(after(twice, cube), 1.0) == 24.0
+  let step = Step { name: "cube", run: cube }
+  let run = step.run
+  println((step.name, slope(step.run, 3.0)))
+  assert slope(step.run, 3.0) == 27.0
+  let mut total = 0.0
+  for f in [cube, twice, fn(x: F64) { x + run(x) }] { total += slope(f, 1.0) }
+  println(total)
+  assert total == 9.0
+  let inner = fn(x: F64) { slope(cube, x) + apply(twice, x) }
+  println(slope(inner, 2.0))
+  assert slope(inner, 2.0) == 14.0
+}

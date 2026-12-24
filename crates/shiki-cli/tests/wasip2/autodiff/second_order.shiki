@@ -1,0 +1,66 @@
+// Second order: hvp, second_derivative and derivatives inside derivatives.
+fn near(a: F64, b: F64) -> Bool { (a - b).abs() <= 0.0000001 * (1.0 + b.abs()) }
+
+fn gives(got: Result[F64, String], want: F64) effects { Console } {
+  println(got)
+  assert near(got.unwrap(), want)
+}
+
+fn cubic(v: Array[F64]) -> F64 { v[0] * v[0] * v[1] + v[1].sin() * v[0].exp() }
+
+fn main() effects { Console } {
+  let square = fn(x: Array[F64]) { x[0] * x[0] * x[1] + x[1] * x[1] }
+  assert [2.0, 3.0].hvp(square, [1.0, 0.0]).unwrap() == [6.0, 4.0]
+  assert [2.0, 3.0].hvp(square, [0.0, 1.0]).unwrap() == [4.0, 2.0]
+  gives(1.0.hvp(fn(x: F64) { x * x * x }, 2.0), 12.0)
+  assert (2.0, 5.0).hvp(fn(p: (F64, F64)) { p.0 * p.0 * p.1 }, (1.0, -1.0)).unwrap() == (6.0, 4.0)
+  let short = [2.0, 3.0].hvp(cubic, [1.0])
+  let infinite = [2.0, 3.0].hvp(cubic, [1.0, 1.0 / 0.0])
+  println((short, infinite))
+  assert short.is_err() && infinite.is_err()
+  // hvp against central differences of the gradient.
+  let p = [0.75, 1.25]
+  let v = [2.0, -3.0]
+  let h = 0.000001
+  let hv = p.hvp(cubic, v).unwrap()
+  let hi = [p[0] + h * v[0], p[1] + h * v[1]].grad(cubic).unwrap()
+  let lo = [p[0] - h * v[0], p[1] - h * v[1]].grad(cubic).unwrap()
+  for i in 0..<2 {
+    assert near(hv[i], (hi[i] - lo[i]) / (2.0 * h))
+  }
+  // The same product as a derivative of a derivative.
+  let twice = p.grad(fn(x: Array[F64]) {
+    let g = x.grad(cubic).unwrap_or([])
+    g[0] * v[0] + g[1] * v[1]
+  }).unwrap()
+  println((hv, twice))
+  for i in 0..<2 {
+    assert near(twice[i], hv[i])
+  }
+  let f = fn(x: F64) { x.sin().exp() / x.sqrt() + x * x * x }
+  for x in [0.25, 0.75, 1.5] {
+    gives(x.grad(fn(y: F64) { y.grad(f).unwrap_or(0.0) }), x.second_derivative(f).unwrap())
+  }
+  // An inner input is another variable than the outer value it came from.
+  gives(3.0.grad(fn(x: F64) { x.grad(fn(y: F64) { x * y }).unwrap_or(0.0) }), 1.0)
+  gives(3.0.grad(fn(x: F64) {
+    let a = x * x
+    let b = a.grad(fn(y: F64) { y * y * x }).unwrap_or(0.0)
+    let c = a.grad(fn(y: F64) { y * y * x.stop_gradient() }).unwrap_or(0.0)
+    b + c
+  }), 90.0)
+  gives(2.0.grad(fn(x: F64) {
+    let pair = x.value_and_grad(fn(y: F64) { y * y * x }).unwrap_or((0.0, 0.0))
+    pair.0 + pair.1
+  }), 20.0)
+  gives(3.0.second_derivative(fn(x: F64) { x * x.stop_gradient() }), 0.0)
+  gives(0.0.second_derivative(fn(x: F64) { x.pow(2.0) }), 2.0)
+  let kink = 0.0.second_derivative(fn(x: F64) { x.abs() })
+  // Two levels are the limit, as in the interpreter.
+  let third = 2.0.grad(fn(x: F64) {
+    x.grad(fn(y: F64) { y.grad(fn(z: F64) { z }).unwrap_or(0.0) }).unwrap_or(0.0)
+  })
+  println((kink, third))
+  assert kink.is_err() && third.is_err()
+  gives(1.0.grad(fn(x: F64) { x * x }), 2.0)
+}

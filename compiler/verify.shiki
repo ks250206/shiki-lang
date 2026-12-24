@@ -1163,6 +1163,10 @@ fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[In
     let params = if op == "neg" || op == "~" { [carrier] } else { [carrier, carrier] }
     return args_against(c, b, position, args, params, r).concat(same(r, carrier, t))
   }
+  // Of the Wasm targets only, like the fixed integers above (ADR 0370).
+  if name == "ad.stop_gradient" {
+    return args_against(c, b, position, args, [ir.Ty.F64], r).concat(same(r, ir.Ty.F64, t))
+  }
   if let Some(n) = ir.scientific(name) {
     let mut out = uses(c, b, position, args).concat(arity(r, n, args.len()))
     if !out.is_empty() {

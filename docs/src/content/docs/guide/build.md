@@ -406,4 +406,6 @@ shiki run scalar.shiki --target wasm-gc --pipeline core
 shiki run examples/units.shiki --target wasm-gc
 ```
 
+[自動微分](../autodiff/)（`grad`・`value_and_grad`・`hvp`・`second_derivative`）は `wasm-gc`・`wasm`・`wasip2` で直接生成します。微分する関数の中では `F64` と `F32`・`F64` のテンソルを使えますが、`solve`・`least_squares` と F16・BF16 のテンソルはビルド時に `SHK-B001` になります。微分の外で使えるテンソルの演算は、出力先の対応に従います（[ADR 0370](https://github.com/ks250206/shiki-lang/blob/main/specification/0370-wasm-automatic-differentiation.md)）。
+
 対応が必要なのは `main` から到達するコードだけです。文字列がホスト境界を越える場合は既定で `wasm:js-string` 組み込み（非対応環境では自動 JS ポリフィル）を使い、`SHIKI_WASMGC_JS_STRING=off` で `wasm:js-string` なしの純粋 UTF-8 バイト橋渡しにも切り替えられます。`shiki:host.math`・`shiki:json`・`shiki:regex`・`shiki:crypto`・`shiki:formats` は実際に到達した機能だけをインポートし、ホスト側で機能単位の権限を拒否した場合は実行前に `SHK-B002` で停止します。なお `wasm-gc` の `Regex` は高速経路でホスト JS の `RegExp` を使うバックトラック実行であり、信頼できないパターンに対して Rust `regex` のような線形時間最悪計算量保証は共有しません。型付きの `Json`・`Csv`・`Toml`・`Yaml` コーデックは型ごとに生成され、`Toml` と `Yaml` だけが文法の処理に `shiki:formats` を使います（[ADR 0371](https://github.com/ks250206/shiki-lang/blob/main/specification/0371-wasm-static-codecs.md)）。OS I/O などの未対応機能は `auto`・`core` とも実行前に `SHK-B001` で拒否します。`legacy` 経路はありません。WASI 版と WasmGC 版はともに既定の拡張子が `.wasm` なので、両方を保存するときは出力名を分けてください。

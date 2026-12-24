@@ -1,0 +1,1118 @@
+module ad_runtime
+
+// The tape of automatic differentiation on the Wasm targets (ADR 0370), as
+// Shiki source. `ad.shiki` compiles it only into programs that differentiate,
+// and it changes the meaning of two things in it:
+//
+// - `xs[i] = v` writes the array in place instead of copying it. Every written
+//   array is a buffer that this file allocated and that no user value shares.
+// - `ad_floats(n)` and its siblings allocate `n` zeros. Their bodies are unused.
+//
+// The rules and the messages are those of `autodiff.rs`. An `AdTape` lives in
+// an ordinary garbage collected object which its caller passes as an argument.
+// Operations name each other by index, so nothing refers back to the tape.
+pub const SOURCE: String = r"""
+// A number and the index of the input or operation that gave it, or -1 for a
+// constant.
+pub struct AdScalar { value: F64, node: Int }
+
+// `nodes` is empty for a constant tensor.
+pub struct AdTensor { data: Array[F64], nodes: Array[Int] }
+
+// Each operation holds the one before it.
+pub enum AdOp {
+  AdEnd,
+  // Operands a and b with their partials, then a rule and its three numbers.
+  // They give the change of both partials along a direction, see `ad_turn`.
+  AdStep(AdOp, Int, F64, Int, F64, Int, F64, F64, F64),
+  // The product of an m by k and a k by n matrix.
+  AdProduct(AdOp, AdTensor, AdTensor, Int, Int, Int),
+  // An elementwise or row operation: kind, operands, result, row width.
+  AdLayer(AdOp, Int, AdTensor, AdTensor, Array[F64], Int),
+  // A discrete Fourier transform of interleaved numbers: the nodes of its
+  // input, whether it is the inverse, and the plain transform.
+  AdSpectrum(AdOp, Array[Int], Bool, fn(Array[F64], Bool) -> Array[F64]),
+  // An inner derivative: its tape, the nodes of its input, its result and
+  // whether it also returned the value.
+  AdNested(AdOp, AdTape, Array[Int], Int, Bool),
+}
+
+// counts: values recorded, operations recorded, error code, numbers saved.
+// order: 0 when a derivative of this one can be taken, 1 when it cannot.
+pub struct AdTape {
+  live: Bool,
+  order: Int,
+  inputs: Int,
+  counts: Array[Int],
+  head: Array[AdOp],
+  values: Array[F64],
+  nodes: Array[Int],
+  direction: Array[F64],
+  gradient: Array[F64],
+  narrow: Array[Bool],
+}
+
+// Adjoints. An index that is not `seen` is unreachable, unlike a zero.
+pub struct AdLanes { value: Array[F64], seen: Array[Bool] }
+
+pub enum AdLeaf {
+  AdNone,
+  AdOne(AdLeaf, AdScalar),
+  AdMany(AdLeaf, Array[AdScalar]),
+  AdDense(AdLeaf, AdTensor, Bool),
+}
+pub struct AdLeaves { last: Array[AdLeaf], count: Array[Int] }
+pub struct AdSource { values: Array[F64], first: Int, at: Array[Int] }
+
+fn ad_floats(n: Int) -> Array[F64] { [] }
+fn ad_ints(n: Int) -> Array[Int] { [] }
+fn ad_bools(n: Int) -> Array[Bool] { [] }
+fn ad_scalars(n: Int) -> Array[AdScalar] { [] }
+fn ad_ops(n: Int) -> Array[AdOp] { [] }
+
+fn ad_const(x: F64) -> AdScalar { AdScalar { value: x, node: -1 } }
+
+pub fn ad_message(code: Int) -> String {
+  if code == 1 { return "non-finite value or derivative" }
+  if code == 2 { return "differentiation is limited to second order" }
+  if code == 3 { return "gradient tape limit exceeded" }
+  if code == 4 { return "unsupported operation on a differentiated F64; use stop_gradient() to detach" }
+  if code == 5 { return "undefined or non-finite local derivative" }
+  if code == 6 { return "gradient input exceeds 65536 elements" }
+  "direction length mismatch"
+}
+
+// ---- recording ---------------------------------------------------------------
+
+fn ad_reject(t: AdTape, code: Int) {
+  let mut c = t.counts
+  if t.live && c[2] == 0 { c[2] = code }
+}
+
+fn ad_record(t: AdTape, y: F64, a: Int, pa: F64, b: Int, pb: F64, rule: Int, aa: F64, ab: F64, bb: F64) -> AdScalar {
+  let mut c = t.counts
+  if !y.is_finite() { ad_reject(t, 1) }
+  if c[0] >= 262144 { ad_reject(t, 3) }
+  if c[2] != 0 { return ad_const(y) }
+  let node = t.inputs + c[0]
+  let mut h = t.head
+  h[0] = AdOp.AdStep(h[0], a, pa, b, pb, rule, aa, ab, bb)
+  c[0] = c[0] + 1
+  c[1] = c[1] + 1
+  AdScalar { value: y, node: node }
+}
+
+fn ad_unary(t: AdTape, y: F64, x: AdScalar, p: F64, pp: F64) -> AdScalar {
+  if x.node < 0 { return ad_const(y) }
+  ad_record(t, y, x.node, p, -1, 0.0, 0, pp, 0.0, 0.0)
+}
+// `rule` and its number in place of a second partial that could underflow.
+fn ad_ruled(t: AdTape, y: F64, x: AdScalar, p: F64, rule: Int, z: F64) -> AdScalar {
+  if x.node < 0 { return ad_const(y) }
+  ad_record(t, y, x.node, p, -1, 0.0, rule, z, 0.0, 0.0)
+}
+
+fn ad_binary(t: AdTape, y: F64, a: AdScalar, b: AdScalar, pa: F64, pb: F64, aa: F64, ab: F64, bb: F64) -> AdScalar {
+  let ta = a.node >= 0
+  let tb = b.node >= 0
+  if !ta && !tb { return ad_const(y) }
+  ad_record(t, y, a.node, if ta { pa } else { 0.0 }, b.node, if tb { pb } else { 0.0 }, 0, if ta { aa } else { 0.0 }, if ta && tb { ab } else { 0.0 }, if tb { bb } else { 0.0 })
+}
+
+pub fn ad_add(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar { ad_binary(t, a.value + b.value, a, b, 1.0, 1.0, 0.0, 0.0, 0.0) }
+pub fn ad_sub(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar { ad_binary(t, a.value - b.value, a, b, 1.0, -1.0, 0.0, 0.0, 0.0) }
+pub fn ad_mul(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar { ad_binary(t, a.value * b.value, a, b, b.value, a.value, 0.0, 1.0, 0.0) }
+pub fn ad_div(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar {
+  let y = a.value / b.value
+  if a.node < 0 && b.node < 0 { return ad_const(y) }
+  ad_record(t, y, a.node, if a.node < 0 { 0.0 } else { 1.0 / b.value }, b.node, if b.node < 0 { 0.0 } else { -y / b.value }, 1, b.value, 0.0, 0.0)
+}
+pub fn ad_neg(x: AdScalar, t: AdTape) -> AdScalar { ad_unary(t, -x.value, x, -1.0, 0.0) }
+
+pub fn ad_abs(x: AdScalar, t: AdTape) -> AdScalar {
+  let v = x.value
+  ad_unary(t, v.abs(), x, if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 / 0.0 }, 0.0)
+}
+pub fn ad_sqrt(x: AdScalar, t: AdTape) -> AdScalar {
+  let y = x.value.sqrt()
+  ad_ruled(t, y, x, 0.5 / y, 2, y)
+}
+pub fn ad_exp(x: AdScalar, t: AdTape) -> AdScalar {
+  let y = x.value.exp()
+  ad_unary(t, y, x, y, y)
+}
+pub fn ad_ln(x: AdScalar, t: AdTape) -> AdScalar { ad_ruled(t, x.value.ln(), x, 1.0 / x.value, 3, x.value) }
+pub fn ad_sin(x: AdScalar, t: AdTape) -> AdScalar {
+  let y = x.value.sin()
+  if x.node < 0 { return ad_const(y) }
+  ad_unary(t, y, x, x.value.cos(), -y)
+}
+pub fn ad_cos(x: AdScalar, t: AdTape) -> AdScalar {
+  let y = x.value.cos()
+  if x.node < 0 { return ad_const(y) }
+  ad_unary(t, y, x, -x.value.sin(), -y)
+}
+pub fn ad_tan(x: AdScalar, t: AdTape) -> AdScalar {
+  let y = x.value.tan()
+  let p = 1.0 + y * y
+  ad_unary(t, y, x, p, 2.0 * y * p)
+}
+fn ad_asin_value(x: F64) -> F64 { x.atan2(((1.0 - x) * (1.0 + x)).sqrt()) }
+fn ad_acos_value(x: F64) -> F64 { ((1.0 - x) * (1.0 + x)).sqrt().atan2(x) }
+fn ad_atan_value(x: F64) -> F64 { x.atan2(1.0) }
+pub fn ad_asin(x: AdScalar, t: AdTape) -> AdScalar {
+  let v = x.value
+  let p = 1.0 / (1.0 - v * v).sqrt()
+  ad_unary(t, ad_asin_value(v), x, p, v * p * p * p)
+}
+pub fn ad_acos(x: AdScalar, t: AdTape) -> AdScalar {
+  let v = x.value
+  let p = -1.0 / (1.0 - v * v).sqrt()
+  ad_unary(t, ad_acos_value(v), x, p, v * p * p * p)
+}
+pub fn ad_atan(x: AdScalar, t: AdTape) -> AdScalar {
+  let v = x.value
+  let p = 1.0 / (1.0 + v * v)
+  ad_unary(t, ad_atan_value(v), x, p, -2.0 * v * p * p)
+}
+
+// The Taylor series of sinh(x) / x and cosh(x) for |x| <= 1.
+fn ad_even(x: F64, first: Int) -> F64 {
+  let mut sum = 1.0
+  let mut k = 20
+  while k > 0 {
+    let n = (k + first).to_f64()
+    sum = 1.0 + sum * (x * x / (n * (n - 1.0)))
+    k = k - 2
+  }
+  sum
+}
+fn ad_sinh_value(x: F64) -> F64 {
+  if x.abs() < 1.0 { return x * ad_even(x, 1) }
+  if x.abs() > 709.0 {
+    let half = (x.abs() * 0.5).exp()
+    return if x > 0.0 { half * 0.5 * half } else { -(half * 0.5 * half) }
+  }
+  let e = x.exp()
+  (e - 1.0 / e) * 0.5
+}
+fn ad_cosh_value(x: F64) -> F64 {
+  if x.abs() < 1.0 { return ad_even(x, 0) }
+  if x.abs() > 709.0 {
+    let half = (x.abs() * 0.5).exp()
+    return half * 0.5 * half
+  }
+  let e = x.exp()
+  (e + 1.0 / e) * 0.5
+}
+fn ad_tanh_value(x: F64) -> F64 {
+  if x.abs() < 0.5 { return x * ad_even(x, 1) / ad_even(x, 0) }
+  let y = 1.0 - 2.0 / (1.0 + (2.0 * x.abs()).exp())
+  if x < 0.0 { -y } else { y }
+}
+// 1 - tanh(x)^2 rounds to zero too early for a large |x|.
+fn ad_tanh_slope(x: F64) -> F64 {
+  let e = (-2.0 * x.abs()).exp()
+  4.0 * e / ((1.0 + e) * (1.0 + e))
+}
+pub fn ad_sinh(x: AdScalar, t: AdTape) -> AdScalar {
+  let y = ad_sinh_value(x.value)
+  ad_unary(t, y, x, ad_cosh_value(x.value), y)
+}
+pub fn ad_cosh(x: AdScalar, t: AdTape) -> AdScalar {
+  let y = ad_cosh_value(x.value)
+  ad_unary(t, y, x, ad_sinh_value(x.value), y)
+}
+pub fn ad_tanh(x: AdScalar, t: AdTape) -> AdScalar {
+  let y = ad_tanh_value(x.value)
+  let p = ad_tanh_slope(x.value)
+  ad_unary(t, y, x, p, -2.0 * y * p)
+}
+
+// An exact power of the base has an exact logarithm.
+fn ad_log_value(x: F64, base: F64, scale: F64) -> F64 {
+  let y = x.ln() / scale
+  let n = y.round()
+  if n.abs() < 400.0 && ad_power(base, n.abs()) == (if n < 0.0 { 1.0 / x } else { x }) { n } else { y }
+}
+fn ad_power(x: F64, n: F64) -> F64 {
+  let mut y = 1.0
+  let mut k = n
+  while k > 0.0 {
+    y = y * x
+    k = k - 1.0
+  }
+  y
+}
+fn ad_log2_value(x: F64) -> F64 { ad_log_value(x, 2.0, 0.6931471805599453) }
+fn ad_log10_value(x: F64) -> F64 { ad_log_value(x, 10.0, 2.302585092994046) }
+fn ad_log(t: AdTape, x: AdScalar, y: F64, scale: F64) -> AdScalar { ad_ruled(t, y, x, 1.0 / (x.value * scale), 3, x.value) }
+pub fn ad_log2(x: AdScalar, t: AdTape) -> AdScalar { ad_log(t, x, ad_log2_value(x.value), 0.6931471805599453) }
+pub fn ad_log10(x: AdScalar, t: AdTape) -> AdScalar { ad_log(t, x, ad_log10_value(x.value), 2.302585092994046) }
+
+fn ad_powi_value(x: F64, n: Int) -> F64 {
+  let mut base = if n < 0 { 1.0 / x } else { x }
+  let mut y = 1.0
+  let mut k = n
+  while k != 0 {
+    if k % 2 != 0 { y = y * base }
+    k = k / 2
+    if k != 0 { base = base * base }
+  }
+  y
+}
+// The exponent is never differentiated. n - 2 need not fit in an Int.
+pub fn ad_powi(x: AdScalar, n: Int, t: AdTape) -> AdScalar {
+  let v = x.value
+  let y = ad_powi_value(v, n)
+  if x.node < 0 || n == 0 { return ad_const(y) }
+  let k = n.to_f64()
+  if n < 0 {
+    let p = k * y / v
+    return ad_unary(t, y, x, p, (k - 1.0) * p / v)
+  }
+  if n == 1 { return ad_unary(t, y, x, 1.0, 0.0) }
+  ad_unary(t, y, x, k * ad_powi_value(v, n - 1), k * (k - 1.0) * ad_powi_value(v, n - 2))
+}
+pub fn ad_pow(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar {
+  let x = a.value
+  let k = b.value
+  let y = x.pow(k)
+  let ta = a.node >= 0
+  let tb = b.node >= 0
+  if !ta && !tb || !tb && k == 0.0 { return ad_const(y) }
+  if !tb && k == 1.0 { return a }
+  let lna = if tb { x.ln() } else { 0.0 }
+  let pa = if ta { k * x.pow(k - 1.0) } else { 0.0 }
+  let aa = if ta && t.order > 0 { k * (k - 1.0) * x.pow(k - 2.0) } else { 0.0 }
+  let ab = if ta && tb { x.pow(k - 1.0) * (1.0 + k * lna) } else { 0.0 }
+  ad_binary(t, y, a, b, pa, y * lna, aa, ab, y * lna * lna)
+}
+pub fn ad_atan2(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar {
+  let scale = a.value.abs().max(b.value.abs())
+  let x = a.value / scale
+  let z = b.value / scale
+  let r = x * x + z * z
+  let pa = z / r / scale
+  let pb = -x / r / scale
+  ad_binary(t, a.value.atan2(b.value), a, b, pa, pb, 2.0 * pa * pb, (x * x - z * z) / (r * r) / scale / scale, -2.0 * pa * pb)
+}
+fn ad_hypot_value(a: F64, b: F64) -> F64 {
+  // An infinite side decides even against NaN, which `max` would drop.
+  let s = a.abs().max(b.abs())
+  if s == 1.0 / 0.0 { return s }
+  if a.is_nan() || b.is_nan() { return 0.0 / 0.0 }
+  if s == 0.0 { return 0.0 }
+  s * ((a / s) * (a / s) + (b / s) * (b / s)).sqrt()
+}
+pub fn ad_hypot(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar {
+  let y = ad_hypot_value(a.value, b.value)
+  let pa = a.value / y
+  let pb = b.value / y
+  ad_binary(t, y, a, b, pa, pb, pb * pb / y, -pa * pb / y, pa * pa / y)
+}
+// A selection is the chosen operand, so the gradient passes unchanged.
+pub fn ad_min(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar { if a.value.is_nan() || b.value < a.value { b } else { a } }
+pub fn ad_max(a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar { if a.value.is_nan() || b.value > a.value { b } else { a } }
+
+pub fn ad_stop(x: AdScalar) -> AdScalar { ad_const(x.value) }
+pub fn ad_drop(x: AdScalar, strict: Bool, t: AdTape) -> F64 {
+  if strict && x.node >= 0 { ad_reject(t, 4) }
+  x.value
+}
+pub fn ad_drop_many(xs: Array[AdScalar], strict: Bool, t: AdTape) -> Array[F64] {
+  let mut out = ad_floats(xs.len())
+  for i in 0..<xs.len() { out[i] = ad_drop(xs[i], strict, t) }
+  out
+}
+pub fn ad_drop_dense(x: AdTensor, strict: Bool, t: AdTape) -> Array[F64] {
+  if strict && x.nodes.len() > 0 { ad_reject(t, 4) }
+  x.data
+}
+pub fn ad_lift_many(xs: Array[F64]) -> Array[AdScalar] {
+  let mut out = ad_scalars(xs.len())
+  for i in 0..<xs.len() { out[i] = ad_const(xs[i]) }
+  out
+}
+
+// ---- tensors -------------------------------------------------------------------
+
+fn ad_node(x: AdTensor, i: Int) -> Int { if x.nodes.len() == 0 { -1 } else { x.nodes[i] } }
+fn ad_at(x: AdTensor, i: Int) -> AdScalar { AdScalar { value: x.data[i], node: ad_node(x, i) } }
+fn ad_round(x: F64, narrow: Bool) -> F64 { if narrow { x.to_f32().to_f64() } else { x } }
+
+fn ad_check(xs: Array[F64], t: AdTape) {
+  for i in 0..<xs.len() {
+    if !xs[i].is_finite() {
+      ad_reject(t, 1)
+      return
+    }
+  }
+}
+
+// The tensor of these elements, rounded to its element type.
+fn ad_stack(xs: Array[AdScalar], narrow: Bool, t: AdTape) -> AdTensor {
+  let mut data = ad_floats(xs.len())
+  let mut tracked = false
+  for i in 0..<xs.len() {
+    data[i] = ad_round(xs[i].value, narrow)
+    if xs[i].node >= 0 { tracked = true }
+  }
+  if !tracked { return AdTensor { data: data, nodes: [] } }
+  let mut nodes = ad_ints(xs.len())
+  for i in 0..<xs.len() { nodes[i] = xs[i].node }
+  ad_check(data, t)
+  AdTensor { data: data, nodes: nodes }
+}
+pub fn ad_values(xs: Array[AdScalar]) -> Array[F64] {
+  let mut out = ad_floats(xs.len())
+  for i in 0..<xs.len() { out[i] = xs[i].value }
+  out
+}
+pub fn ad_dense(xs: Array[AdScalar], narrow: Bool, t: AdTape) -> AdTensor { ad_stack(xs, narrow, t) }
+pub fn ad_filled(n: Int, x: AdScalar, narrow: Bool, t: AdTape) -> AdTensor {
+  let mut xs = ad_scalars(n)
+  for i in 0..<n { xs[i] = x }
+  ad_stack(xs, narrow, t)
+}
+pub fn ad_elements(x: AdTensor) -> Array[AdScalar] {
+  let mut out = ad_scalars(x.data.len())
+  for i in 0..<x.data.len() { out[i] = ad_at(x, i) }
+  out
+}
+pub fn ad_item(x: AdTensor) -> AdScalar { ad_at(x, 0) }
+pub fn ad_map(x: AdTensor, f: fn(AdScalar, AdTape) -> AdScalar, narrow: Bool, t: AdTape) -> AdTensor {
+  let mut out = ad_scalars(x.data.len())
+  for i in 0..<x.data.len() { out[i] = f(ad_at(x, i), t) }
+  ad_stack(out, narrow, t)
+}
+pub fn ad_transpose(x: AdTensor, m: Int, n: Int) -> AdTensor {
+  let tracked = x.nodes.len() > 0
+  let mut data = ad_floats(m * n)
+  let mut nodes = ad_ints(if tracked { m * n } else { 0 })
+  for i in 0..<m {
+    for j in 0..<n {
+      data[j * m + i] = x.data[i * n + j]
+      if tracked { nodes[j * m + i] = x.nodes[i * n + j] }
+    }
+  }
+  AdTensor { data: data, nodes: nodes }
+}
+fn ad_two(kind: Int, a: AdScalar, b: AdScalar, t: AdTape) -> AdScalar {
+  if kind == 0 { ad_add(a, b, t) } else if kind == 1 { ad_sub(a, b, t) } else if kind == 2 { ad_mul(a, b, t) } else { ad_div(a, b, t) }
+}
+// One operation per element: a scalar operand, a broadcast row or a negation.
+pub fn ad_scale(kind: Int, a: AdTensor, k: AdScalar, narrow: Bool, t: AdTape) -> AdTensor {
+  let mut out = ad_scalars(a.data.len())
+  for i in 0..<a.data.len() { out[i] = ad_two(kind, ad_at(a, i), k, t) }
+  ad_stack(out, narrow, t)
+}
+pub fn ad_add_bias(a: AdTensor, b: AdTensor, narrow: Bool, t: AdTape) -> AdTensor {
+  let mut out = ad_scalars(a.data.len())
+  for i in 0..<a.data.len() { out[i] = ad_add(ad_at(a, i), ad_at(b, i % b.data.len()), t) }
+  ad_stack(out, narrow, t)
+}
+pub fn ad_negate(a: AdTensor, t: AdTape) -> AdTensor {
+  let mut out = ad_scalars(a.data.len())
+  for i in 0..<a.data.len() { out[i] = ad_neg(ad_at(a, i), t) }
+  ad_stack(out, false, t)
+}
+
+// Consecutive nodes for the results of one operation, or none after an error.
+fn ad_reserve(t: AdTape, count: Int, saved: Int) -> Array[Int] {
+  let mut c = t.counts
+  if c[0] + count > 262144 || c[3] + saved > 1048576 { ad_reject(t, 3) }
+  if c[2] != 0 { return [] }
+  let mut nodes = ad_ints(count)
+  for i in 0..<count { nodes[i] = t.inputs + c[0] + i }
+  c[0] = c[0] + count
+  c[1] = c[1] + 1
+  c[3] = c[3] + saved
+  nodes
+}
+
+fn ad_product_value(a: Array[F64], b: Array[F64], m: Int, k: Int, n: Int) -> Array[F64] {
+  let mut out = ad_floats(m * n)
+  for i in 0..<m {
+    for l in 0..<k {
+      let x = a[i * k + l]
+      for j in 0..<n { out[i * n + j] = out[i * n + j] + x * b[l * n + j] }
+    }
+  }
+  out
+}
+pub fn ad_matmul(a: AdTensor, b: AdTensor, m: Int, k: Int, n: Int, narrow: Bool, t: AdTape) -> AdTensor {
+  let mut out = ad_product_value(a.data, b.data, m, k, n)
+  if narrow { for i in 0..<out.len() { out[i] = ad_round(out[i], true) } }
+  if a.nodes.len() == 0 && b.nodes.len() == 0 { return AdTensor { data: out, nodes: [] } }
+  let nodes = ad_reserve(t, m * n, a.data.len() + b.data.len())
+  if nodes.len() > 0 {
+    let mut h = t.head
+    h[0] = AdOp.AdProduct(h[0], a, b, m, k, n)
+  }
+  ad_check(out, t)
+  AdTensor { data: out, nodes: nodes }
+}
+
+// Kinds: 0 add, 1 sub, 2 mul, 3 div, 4 relu, 5 tanh, 6 exp, 7 log, 8 sqrt,
+// 9 sum, 10 mean, 11 max, 12 softmax. From 9 on they work on rows.
+fn ad_row_max(a: Array[F64], from: Int, w: Int) -> F64 {
+  let mut best = -1.0 / 0.0
+  for j in from..<(from + w) { if a[j] >= best { best = a[j] } }
+  best
+}
+fn ad_layer_value(kind: Int, a: Array[F64], b: Array[F64], w: Int) -> Array[F64] {
+  let n = a.len()
+  if kind < 9 {
+    let mut out = ad_floats(n)
+    for i in 0..<n {
+      let x = a[i]
+      out[i] = if kind == 0 { x + b[i] } else if kind == 1 { x - b[i] } else if kind == 2 { x * b[i] } else if kind == 3 { x / b[i] } else if kind == 4 { if x <= 0.0 { 0.0 } else { x } } else if kind == 5 { ad_tanh_value(x) } else if kind == 6 { x.exp() } else if kind == 7 { x.ln() } else { x.sqrt() }
+    }
+    return out
+  }
+  let mut out = ad_floats(if kind == 12 { n } else { n / w })
+  for row in 0..<(n / w) {
+    let from = row * w
+    if kind == 11 {
+      out[row] = ad_row_max(a, from, w)
+    } else if kind == 12 {
+      let top = ad_row_max(a, from, w)
+      let mut sum = 0.0
+      for j in from..<(from + w) {
+        out[j] = (a[j] - top).exp()
+        sum = sum + out[j]
+      }
+      for j in from..<(from + w) { out[j] = out[j] / sum }
+    } else {
+      // The identity of addition is -0.0: the sum of [-0.0] keeps its sign.
+      let mut sum = -0.0
+      for j in from..<(from + w) { sum = sum + a[j] }
+      out[row] = if kind == 10 { sum / w.to_f64() } else { sum }
+    }
+  }
+  out
+}
+fn ad_layer(kind: Int, a: AdTensor, b: AdTensor, w: Int, narrow: Bool, t: AdTape) -> AdTensor {
+  let mut out = ad_layer_value(kind, a.data, b.data, w)
+  let tracked = a.nodes.len() > 0 || b.nodes.len() > 0
+  if tracked { ad_check(out, t) }
+  let nodes = if tracked { ad_reserve(t, out.len(), a.data.len() + b.data.len() + out.len()) } else { [] }
+  if nodes.len() > 0 {
+    let mut h = t.head
+    h[0] = AdOp.AdLayer(h[0], kind, a, b, out, w)
+  }
+  if !narrow { return AdTensor { data: out, nodes: nodes } }
+  // The tape keeps the unrounded result.
+  let mut data = ad_floats(out.len())
+  for i in 0..<out.len() { data[i] = ad_round(out[i], true) }
+  if tracked { ad_check(data, t) }
+  AdTensor { data: data, nodes: nodes }
+}
+pub fn ad_zip(kind: Int, a: AdTensor, b: AdTensor, narrow: Bool, t: AdTape) -> AdTensor { ad_layer(kind, a, b, 1, narrow, t) }
+pub fn ad_each(kind: Int, a: AdTensor, w: Int, narrow: Bool, t: AdTape) -> AdTensor { ad_layer(kind, a, AdTensor { data: [], nodes: [] }, w, narrow, t) }
+
+// The transform is linear, so one operation holds for every input, zeros too.
+pub fn ad_spectrum(xs: Array[AdScalar], inverse: Bool, transform: fn(Array[F64], Bool) -> Array[F64], t: AdTape) -> Array[AdScalar] {
+  let values = transform(ad_values(xs), inverse)
+  let mut nodes = ad_ints(xs.len())
+  let mut tracked = false
+  for i in 0..<xs.len() {
+    nodes[i] = xs[i].node
+    if xs[i].node >= 0 { tracked = true }
+  }
+  let ids = if tracked { ad_reserve(t, values.len(), 0) } else { [] }
+  if ids.len() > 0 {
+    let mut h = t.head
+    h[0] = AdOp.AdSpectrum(h[0], nodes, inverse, transform)
+  }
+  let mut out = ad_scalars(values.len())
+  for i in 0..<values.len() { out[i] = AdScalar { value: values[i], node: if ids.len() > 0 { ids[i] } else { -1 } } }
+  out
+}
+
+// ---- replaying a direction -----------------------------------------------------
+
+fn ad_tangent(d: Array[F64], x: AdTensor, i: Int) -> F64 {
+  let node = ad_node(x, i)
+  if node < 0 { 0.0 } else { d[node] }
+}
+fn ad_tangents(d: Array[F64], x: AdTensor) -> Array[F64] {
+  let mut out = ad_floats(x.data.len())
+  for i in 0..<out.len() { out[i] = ad_tangent(d, x, i) }
+  out
+}
+
+// The slope of a result in one operand. `m` is the weight of kind 11.
+fn ad_slope(kind: Int, right: Bool, x: F64, y: F64, z: F64, m: F64, w: Int) -> F64 {
+  if kind == 1 && right { return -1.0 }
+  if kind == 2 { return if right { x } else { y } }
+  if kind == 3 { return if right { -z / y } else { 1.0 / y } }
+  if kind == 4 { return if x > 0.0 { 1.0 } else { 0.0 } }
+  if kind == 5 { return ad_tanh_slope(x) }
+  if kind == 6 { return z }
+  if kind == 7 { return 1.0 / x }
+  if kind == 8 { return 0.5 / z }
+  if kind == 10 { return 1.0 / w.to_f64() }
+  if kind == 11 { return m }
+  1.0
+}
+fn ad_slopes(kind: Int, right: Bool, a: AdTensor, b: AdTensor, out: Array[F64], w: Int) -> Array[F64] {
+  let n = a.data.len()
+  let mut p = ad_floats(n)
+  let mut row = 0
+  while kind == 11 && row * w < n {
+    let top = ad_row_max(a.data, row * w, w)
+    let mut count = 0
+    for j in (row * w)..<(row * w + w) { if a.data[j] == top { count = count + 1 } }
+    for j in (row * w)..<(row * w + w) { if a.data[j] == top { p[j] = 1.0 / count.to_f64() } }
+    row = row + 1
+  }
+  for i in 0..<n {
+    let y = if kind < 4 { b.data[i] } else { 0.0 }
+    let z = if kind < 9 { out[i] } else { 0.0 }
+    p[i] = ad_slope(kind, right, a.data[i], y, z, p[i], w)
+  }
+  p
+}
+// p * (g - sum(p * g)) for each row.
+fn ad_softmax_pull(p: Array[F64], g: Array[F64], w: Int) -> Array[F64] {
+  let mut out = ad_floats(p.len())
+  for row in 0..<(p.len() / w) {
+    let mut dot = 0.0
+    for j in (row * w)..<(row * w + w) { dot = dot + p[j] * g[j] }
+    for j in (row * w)..<(row * w + w) { out[j] = p[j] * (g[j] - dot) }
+  }
+  out
+}
+fn ad_layer_term(kind: Int, right: Bool, a: AdTensor, b: AdTensor, out: Array[F64], w: Int, d: Array[F64], into: Array[F64]) {
+  let x = if right { b } else { a }
+  if x.nodes.len() == 0 { return }
+  let p = ad_slopes(kind, right, a, b, out, w)
+  let mut sum = into
+  for i in 0..<x.nodes.len() {
+    // A constant entry, or one that was not selected, has no edge.
+    if x.nodes[i] >= 0 && !((kind == 4 || kind == 11) && p[i] == 0.0) {
+      let at = if kind < 9 { i } else { i / w }
+      sum[at] = sum[at] + p[i] * d[x.nodes[i]]
+    }
+  }
+}
+
+// The tangent of every recorded value. `d` holds those of the inputs.
+fn ad_replay(t: AdTape, d: Array[F64]) -> Int {
+  let count = t.counts[1]
+  let mut ops = ad_ops(count)
+  let mut op = t.head[0]
+  for i in 0..<count {
+    ops[count - 1 - i] = op
+    op = match op {
+      AdOp.AdEnd => op,
+      AdOp.AdStep(prev, _, _, _, _, _, _, _, _) => prev,
+      AdOp.AdProduct(prev, _, _, _, _, _) => prev,
+      AdOp.AdLayer(prev, _, _, _, _, _) => prev,
+      AdOp.AdSpectrum(prev, _, _, _) => prev,
+      AdOp.AdNested(prev, _, _, _, _) => prev,
+    }
+  }
+  let mut tangent = d
+  let mut at = t.inputs
+  for i in 0..<count {
+    match ops[i] {
+      AdOp.AdEnd => {},
+      AdOp.AdStep(_, a, pa, b, pb, _, _, _, _) => {
+        tangent[at] = (if a < 0 { 0.0 } else { d[a] * pa }) + (if b < 0 { 0.0 } else { d[b] * pb })
+        at = at + 1
+      },
+      AdOp.AdProduct(_, a, b, m, k, n) => {
+        let left = ad_product_value(ad_tangents(d, a), b.data, m, k, n)
+        let right = ad_product_value(a.data, ad_tangents(d, b), m, k, n)
+        for j in 0..<(m * n) { tangent[at + j] = left[j] + right[j] }
+        at = at + m * n
+      },
+      AdOp.AdLayer(_, kind, a, b, out, w) => {
+        let mut dy = ad_floats(out.len())
+        if kind == 12 {
+          dy = ad_softmax_pull(out, ad_tangents(d, a), w)
+        } else {
+          ad_layer_term(kind, false, a, b, out, w, d, dy)
+          ad_layer_term(kind, true, a, b, out, w, d, dy)
+        }
+        for j in 0..<out.len() { tangent[at + j] = dy[j] }
+        at = at + out.len()
+      },
+      AdOp.AdSpectrum(_, nodes, inverse, transform) => {
+        let mut dx = ad_floats(nodes.len())
+        for j in 0..<nodes.len() { if nodes[j] >= 0 { dx[j] = d[nodes[j]] } }
+        let dy = transform(dx, inverse)
+        for j in 0..<dy.len() { tangent[at + j] = dy[j] }
+        at = at + dy.len()
+      },
+      AdOp.AdNested(_, _, _, _, _) => return 2,
+    }
+  }
+  0
+}
+
+// ---- the reverse pass ----------------------------------------------------------
+
+fn ad_lanes(n: Int) -> AdLanes { AdLanes { value: ad_floats(n), seen: ad_bools(n) } }
+
+fn ad_accumulate(l: AdLanes, i: Int, delta: F64) -> Int {
+  if i < 0 { return 0 }
+  let mut value = l.value
+  let mut seen = l.seen
+  value[i] = value[i] + delta
+  seen[i] = true
+  if value[i].is_finite() { 0 } else { 1 }
+}
+fn ad_any(l: AdLanes, from: Int, count: Int, step: Int) -> Bool {
+  for i in 0..<count { if l.seen[from + i * step] { return true } }
+  false
+}
+
+// The change p dx + q dy of a slope along the direction. A replayed inner
+// derivative has inactive inputs, where a singular second partial contributes
+// zero.
+fn ad_change(p: F64, dx: F64, q: F64, dy: F64, strict: Bool) -> F64 {
+  (if strict || dx != 0.0 { p * dx } else { 0.0 }) + (if strict || dy != 0.0 { q * dy } else { 0.0 })
+}
+
+// The change of the slope `p` in the left or right operand of a step, along
+// the direction (u, v) that moves the result by dy. A quotient, a root and a
+// logarithm divide the direction step by step: their second partials alone can
+// underflow or overflow although the product is an ordinary number.
+fn ad_turn(rule: Int, right: Bool, p: F64, u: F64, v: F64, dy: F64, aa: F64, ab: F64, bb: F64, strict: Bool) -> F64 {
+  if rule == 0 { return if right { ad_change(ab, u, bb, v, strict) } else { ad_change(aa, u, ab, v, strict) } }
+  if !strict && u == 0.0 && v == 0.0 { return 0.0 }
+  // y = a / b, with b in aa.
+  if rule == 1 { return if right { -(dy + p * v) / aa } else { -(v / aa) / aa } }
+  // y = sqrt(a), with y in aa.
+  if rule == 2 { return -p * (dy / aa) }
+  // y = ln(a) in any base, with a in aa.
+  -dy / aa
+}
+
+fn ad_step_back(g: AdLanes, h: AdLanes, end: Int, node: Int, p: F64, change: F64, second: Bool) -> Int {
+  if node < 0 { return 0 }
+  if !p.is_finite() { return 5 }
+  let dy = g.value[end]
+  if second {
+    let e = ad_accumulate(h, node, h.value[end] * p + dy * change)
+    if e != 0 { return e }
+  }
+  ad_accumulate(g, node, dy * p)
+}
+
+// For C = A B, dA = dC B' and dB = A' dC. Rows and columns that nothing
+// reaches are skipped, so a singular entry there stays unrelated.
+fn ad_product_back(to: AdLanes, g: AdLanes, end: Int, a: AdTensor, b: AdTensor, left: Array[F64], right: Array[F64], m: Int, k: Int, n: Int) -> Int {
+  let mut rows = ad_bools(m)
+  let mut cols = ad_bools(n)
+  for i in 0..<m { rows[i] = ad_any(g, end + i * n, n, 1) }
+  for j in 0..<n { cols[j] = ad_any(g, end + j, m, n) }
+  if a.nodes.len() > 0 {
+    for i in 0..<m {
+      if rows[i] {
+        for l in 0..<k {
+          let mut sum = 0.0
+          for j in 0..<n { if cols[j] { sum = sum + g.value[end + i * n + j] * right[l * n + j] } }
+          let e = ad_accumulate(to, a.nodes[i * k + l], sum)
+          if e != 0 { return e }
+        }
+      }
+    }
+  }
+  if b.nodes.len() > 0 {
+    for j in 0..<n {
+      if cols[j] {
+        for l in 0..<k {
+          let mut sum = 0.0
+          for i in 0..<m { if rows[i] { sum = sum + left[i * k + l] * g.value[end + i * n + j] } }
+          let e = ad_accumulate(to, b.nodes[l * n + j], sum)
+          if e != 0 { return e }
+        }
+      }
+    }
+  }
+  0
+}
+
+fn ad_slope_change(kind: Int, right: Bool, da: F64, db: F64, dy: F64, p: F64, y: F64, z: F64) -> F64 {
+  if kind == 2 { return if right { da } else { db } }
+  if kind == 3 {
+    let v = p * db
+    return -(if right { dy + v } else { v }) / y
+  }
+  if kind == 5 { return z * dy * -2.0 }
+  if kind == 6 { return dy }
+  if kind == 7 { return -(p * dy) }
+  p * -(dy / z)
+}
+
+// The adjoints `g` of the results from `end` on, pulled back into `to`. With
+// tangents `d` of all values, only the part from the change of the slopes.
+fn ad_layer_back(to: AdLanes, g: AdLanes, end: Int, kind: Int, a: AdTensor, b: AdTensor, out: Array[F64], w: Int, d: Array[F64]) -> Int {
+  if !ad_any(g, end, out.len(), 1) { return 0 }
+  let change = d.len() > 0
+  if kind == 12 {
+    let mut seed = ad_floats(out.len())
+    for i in 0..<out.len() { seed[i] = g.value[end + i] }
+    let mut dx = ad_floats(0)
+    if change {
+      dx = ad_floats(out.len())
+      for row in 0..<(out.len() / w) {
+        let from = row * w
+        let mut dot = 0.0
+        let mut ddot = 0.0
+        for j in from..<(from + w) {
+          dot = dot + out[j] * seed[j]
+          ddot = ddot + d[end + j] * seed[j]
+        }
+        for j in from..<(from + w) { dx[j] = d[end + j] * seed[j] - d[end + j] * dot - out[j] * ddot }
+      }
+    } else {
+      dx = ad_softmax_pull(out, seed, w)
+    }
+    for row in 0..<(out.len() / w) {
+      if ad_any(g, end + row * w, w, 1) {
+        for i in (row * w)..<(row * w + w) {
+          let e = ad_accumulate(to, a.nodes[i], dx[i])
+          if e != 0 { return e }
+        }
+      }
+    }
+    return 0
+  }
+  // The slopes of add, sub, relu, sum, mean and max are locally constant.
+  if change && (kind < 2 || kind == 4 || kind > 8) { return 0 }
+  for side in 0..<2 {
+    let right = side == 1
+    let x = if right { b } else { a }
+    if x.nodes.len() > 0 {
+      let slopes = ad_slopes(kind, right, a, b, out, w)
+      for i in 0..<x.nodes.len() {
+        let at = end + (if kind < 9 { i } else { i / w })
+        let p = if change { ad_slope_change(kind, right, ad_tangent(d, a, i), if kind < 4 { ad_tangent(d, b, i) } else { 0.0 }, d[end + i], slopes[i], if kind < 4 { b.data[i] } else { 0.0 }, out[i]) } else { slopes[i] }
+        if g.seen[at] && x.nodes[i] >= 0 && !((kind == 4 || kind == 11) && p == 0.0) {
+          if !p.is_finite() { return 5 }
+          let e = ad_accumulate(to, x.nodes[i], p * g.value[at])
+          if e != 0 { return e }
+        }
+      }
+    }
+  }
+  0
+}
+
+// The adjoint of the transform is n times its inverse, and that of the inverse
+// is the transform divided by n.
+fn ad_spectrum_back(g: AdLanes, end: Int, nodes: Array[Int], inverse: Bool, transform: fn(Array[F64], Bool) -> Array[F64]) -> Int {
+  let count = nodes.len()
+  if !ad_any(g, end, count, 1) { return 0 }
+  let mut seed = ad_floats(count)
+  for i in 0..<count { seed[i] = g.value[end + i] }
+  let back = transform(seed, !inverse)
+  let n = (count / 2).to_f64()
+  for i in 0..<count {
+    let e = ad_accumulate(g, nodes[i], if inverse { back[i] / n } else { back[i] * n })
+    if e != 0 { return e }
+  }
+  0
+}
+
+// The adjoints of an inner gradient are the direction of a Hessian-vector
+// product. A captured value has no direction but can receive mixed partials.
+fn ad_nested_back(g: AdLanes, end: Int, child: AdTape, base: Array[Int], root: Int, value: Bool) -> Int {
+  let n = base.len()
+  if root < 0 || !ad_any(g, end, if value { n + 1 } else { n }, 1) { return 0 }
+  let total = child.inputs + child.counts[0]
+  let mut d = ad_floats(total)
+  for i in 0..<n { d[end + i] = g.value[end + i] }
+  let e = ad_replay(child, d)
+  if e != 0 { return e }
+  let inner = ad_lanes(total)
+  let pull = ad_lanes(total)
+  let e = ad_backward(child, root, inner, pull, d, if value { g.value[end + n] } else { 0.0 }, false)
+  if e != 0 { return e }
+  for i in 0..<child.inputs {
+    if pull.seen[i] {
+      let e = ad_accumulate(g, if i < end { i } else { base[i - end] }, pull.value[i])
+      if e != 0 { return e }
+    }
+  }
+  0
+}
+
+// Adjoints of `root` into `g`, and their derivative along `d` into `h` unless
+// `d` is empty. Gives the error code or 0.
+fn ad_backward(t: AdTape, root: Int, g: AdLanes, h: AdLanes, d: Array[F64], seed: F64, strict: Bool) -> Int {
+  let second = d.len() > 0
+  let mut end = t.inputs + t.counts[0]
+  let mut op = t.head[0]
+  let mut e = ad_accumulate(g, root, 1.0)
+  if second { e = ad_accumulate(h, root, seed) }
+  while e == 0 {
+    match op {
+      AdOp.AdEnd => return 0,
+      AdOp.AdStep(prev, a, pa, b, pb, rule, aa, ab, bb) => {
+        end = end - 1
+        if g.seen[end] {
+          let da = if second && a >= 0 { d[a] } else { 0.0 }
+          let db = if second && b >= 0 { d[b] } else { 0.0 }
+          let dy = if second { d[end] } else { 0.0 }
+          e = ad_step_back(g, h, end, a, pa, if second { ad_turn(rule, false, pa, da, db, dy, aa, ab, bb, strict) } else { 0.0 }, second)
+          if e == 0 { e = ad_step_back(g, h, end, b, pb, if second { ad_turn(rule, true, pb, da, db, dy, aa, ab, bb, strict) } else { 0.0 }, second) }
+        }
+        op = prev
+      },
+      AdOp.AdProduct(prev, a, b, m, k, n) => {
+        end = end - m * n
+        if second {
+          e = ad_product_back(h, h, end, a, b, a.data, b.data, m, k, n)
+          if e == 0 { e = ad_product_back(h, g, end, a, b, ad_tangents(d, a), ad_tangents(d, b), m, k, n) }
+        }
+        if e == 0 { e = ad_product_back(g, g, end, a, b, a.data, b.data, m, k, n) }
+        op = prev
+      },
+      AdOp.AdLayer(prev, kind, a, b, out, w) => {
+        end = end - out.len()
+        if second {
+          e = ad_layer_back(h, h, end, kind, a, b, out, w, [])
+          if e == 0 { e = ad_layer_back(h, g, end, kind, a, b, out, w, d) }
+        }
+        if e == 0 { e = ad_layer_back(g, g, end, kind, a, b, out, w, []) }
+        op = prev
+      },
+      AdOp.AdSpectrum(prev, nodes, inverse, transform) => {
+        end = end - nodes.len()
+        if second { e = ad_spectrum_back(h, end, nodes, inverse, transform) }
+        if e == 0 { e = ad_spectrum_back(g, end, nodes, inverse, transform) }
+        op = prev
+      },
+      AdOp.AdNested(prev, child, base, inner, value) => {
+        end = end - base.len() - (if value { 1 } else { 0 })
+        e = if second { 2 } else { ad_nested_back(g, end, child, base, inner, value) }
+        op = prev
+      },
+    }
+  }
+  e
+}
+
+// ---- one derivative ------------------------------------------------------------
+
+pub fn ad_leaves() -> AdLeaves {
+  let mut last: Array[AdLeaf] = [AdLeaf.AdNone]
+  AdLeaves { last: last, count: ad_ints(1) }
+}
+fn ad_leaf(s: AdLeaves, next: AdLeaf, n: Int) {
+  let mut last = s.last
+  let mut count = s.count
+  last[0] = next
+  count[0] = count[0] + n
+}
+pub fn ad_leaf_one(x: AdScalar, s: AdLeaves) -> AdScalar {
+  ad_leaf(s, AdLeaf.AdOne(s.last[0], x), 1)
+  x
+}
+pub fn ad_leaf_many(xs: Array[AdScalar], s: AdLeaves) -> Array[AdScalar] {
+  ad_leaf(s, AdLeaf.AdMany(s.last[0], xs), xs.len())
+  xs
+}
+pub fn ad_leaf_dense(x: AdTensor, narrow: Bool, s: AdLeaves) -> AdTensor {
+  ad_leaf(s, AdLeaf.AdDense(s.last[0], x, narrow), x.data.len())
+  x
+}
+pub fn ad_take(x: AdScalar, s: AdSource) -> AdScalar {
+  let mut at = s.at
+  let i = at[0]
+  at[0] = i + 1
+  AdScalar { value: s.values[i], node: if s.first < 0 { -1 } else { s.first + i } }
+}
+pub fn ad_take_many(xs: Array[AdScalar], s: AdSource) -> Array[AdScalar] {
+  let mut out = ad_scalars(xs.len())
+  for i in 0..<xs.len() { out[i] = ad_take(xs[i], s) }
+  out
+}
+pub fn ad_take_dense(x: AdTensor, narrow: Bool, s: AdSource) -> AdTensor {
+  let n = x.data.len()
+  let mut data = ad_floats(n)
+  let mut nodes = ad_ints(if s.first < 0 { 0 } else { n })
+  for i in 0..<n {
+    let v = ad_take(ad_const(0.0), s)
+    data[i] = ad_round(v.value, narrow)
+    if s.first >= 0 { nodes[i] = v.node }
+  }
+  AdTensor { data: data, nodes: nodes }
+}
+
+// Outside every derivative. All values are constants, so nothing is recorded.
+pub fn ad_root() -> AdTape {
+  AdTape { live: false, order: 0, inputs: 0, counts: ad_ints(4), head: [AdOp.AdEnd], values: [], nodes: [], direction: [], gradient: [], narrow: [] }
+}
+
+fn ad_leaf_length(l: AdLeaf) -> Int {
+  match l {
+    AdLeaf.AdNone => -1,
+    AdLeaf.AdOne(_, _) => 1,
+    AdLeaf.AdMany(_, xs) => xs.len(),
+    AdLeaf.AdDense(_, x, _) => x.data.len(),
+  }
+}
+fn ad_leaf_before(l: AdLeaf) -> AdLeaf {
+  match l {
+    AdLeaf.AdNone => l,
+    AdLeaf.AdOne(prev, _) => prev,
+    AdLeaf.AdMany(prev, _) => prev,
+    AdLeaf.AdDense(prev, _, _) => prev,
+  }
+}
+fn ad_same_leaves(x: AdLeaves, y: AdLeaves) -> Bool {
+  let mut a = x.last[0]
+  let mut b = y.last[0]
+  loop {
+    let n = ad_leaf_length(a)
+    if n != ad_leaf_length(b) { return false }
+    if n < 0 { return true }
+    a = ad_leaf_before(a)
+    b = ad_leaf_before(b)
+  }
+}
+// Fill the values and, unless empty, the nodes and element types.
+fn ad_flatten(s: AdLeaves, into: Array[F64], nodes: Array[Int], narrow: Array[Bool]) {
+  let mut values = into
+  let mut ids = nodes
+  let mut rounds = narrow
+  let mut end = s.count[0]
+  let mut leaf = s.last[0]
+  while end > 0 || ad_leaf_length(leaf) == 0 {
+    let n = ad_leaf_length(leaf)
+    end = end - n
+    for i in 0..<n {
+      let x = match leaf {
+        AdLeaf.AdNone => ad_const(0.0),
+        AdLeaf.AdOne(_, x) => x,
+        AdLeaf.AdMany(_, xs) => xs[i],
+        AdLeaf.AdDense(_, x, _) => ad_at(x, i),
+      }
+      values[end + i] = x.value
+      if ids.len() > 0 {
+        ids[end + i] = x.node
+        rounds[end + i] = match leaf {
+          AdLeaf.AdDense(_, _, round) => round,
+          _ => false,
+        }
+      }
+    }
+    leaf = ad_leaf_before(leaf)
+  }
+}
+
+fn ad_fail(t: AdTape, parent: AdTape, code: Int) {
+  let mut c = t.counts
+  c[2] = code
+  // unwrap_or in an outer callback must not turn this into a constant.
+  ad_reject(parent, code)
+}
+
+// Second order: v is the direction of a Hessian-vector product.
+pub fn ad_start(x: AdLeaves, v: AdLeaves, second: Bool, parent: AdTape) -> AdTape {
+  let n = x.count[0]
+  let offset = if parent.live { parent.inputs + parent.counts[0] } else { 0 }
+  let ok = n <= 65536 && !(parent.live && (second || parent.order > 0))
+  let size = if ok { n } else { 0 }
+  let t = AdTape {
+    live: true,
+    order: if parent.live || second { 1 } else { 0 },
+    inputs: offset + size,
+    counts: ad_ints(4),
+    head: [AdOp.AdEnd],
+    values: ad_floats(size),
+    nodes: ad_ints(size),
+    direction: ad_floats(if second { size } else { 0 }),
+    gradient: ad_floats(size),
+    narrow: ad_bools(size),
+  }
+  if parent.live && (second || parent.order > 0) {
+    ad_fail(t, parent, 2)
+  } else if !ok {
+    ad_fail(t, parent, 6)
+  } else {
+    ad_flatten(x, t.values, t.nodes, t.narrow)
+    ad_check(t.values, t)
+    if second && t.counts[2] == 0 {
+      if ad_same_leaves(x, v) {
+        ad_flatten(v, t.direction, [], [])
+        ad_check(t.direction, t)
+      } else {
+        ad_reject(t, 7)
+      }
+    }
+    if t.counts[2] != 0 { ad_fail(t, parent, t.counts[2]) }
+  }
+  t
+}
+pub fn ad_good(t: AdTape) -> Bool { t.counts[2] == 0 }
+pub fn ad_failure(t: AdTape) -> String { ad_message(t.counts[2]) }
+pub fn ad_point(t: AdTape) -> AdSource {
+  AdSource { values: t.values, first: t.inputs - t.values.len(), at: ad_ints(1) }
+}
+
+// The reverse pass after the callback returned y. An inner derivative becomes
+// one operation of its parent, which keeps its tape for the outer pass.
+pub fn ad_finish(t: AdTape, y: AdScalar, value: Bool, parent: AdTape) -> Bool {
+  let n = t.values.len()
+  let offset = t.inputs - n
+  if !y.value.is_finite() {
+    ad_fail(t, parent, 1)
+    return false
+  }
+  if t.counts[2] != 0 {
+    ad_fail(t, parent, t.counts[2])
+    return false
+  }
+  let second = t.direction.len() > 0
+  if y.node >= 0 {
+    let total = t.inputs + t.counts[0]
+    let g = ad_lanes(total)
+    let h = ad_lanes(if second { total } else { 0 })
+    let mut d = ad_floats(if second { total } else { 0 })
+    let mut e = 0
+    if second {
+      for i in 0..<n { d[offset + i] = t.direction[i] }
+      e = ad_replay(t, d)
+    }
+    if e == 0 { e = ad_backward(t, y.node, g, h, d, 0.0, true) }
+    if e != 0 {
+      ad_fail(t, parent, e)
+      return false
+    }
+    let mut out = t.gradient
+    for i in 0..<n {
+      out[i] = if second { h.value[offset + i] } else { g.value[offset + i] }
+      if t.narrow[i] && !ad_round(out[i], true).is_finite() {
+        ad_fail(t, parent, 1)
+        return false
+      }
+    }
+  }
+  let count = if value { n + 1 } else { n }
+  if parent.live && count > 0 {
+    let nodes = ad_reserve(parent, count, t.counts[3] + t.inputs + t.counts[0])
+    if nodes.len() == 0 {
+      ad_fail(t, parent, parent.counts[2])
+      return false
+    }
+    let mut h = parent.head
+    h[0] = AdOp.AdNested(h[0], t, t.nodes, y.node, value)
+  }
+  true
+}
+pub fn ad_result(t: AdTape, parent: AdTape) -> AdSource {
+  AdSource { values: t.gradient, first: if parent.live { t.inputs - t.values.len() } else { -1 }, at: ad_ints(1) }
+}
+pub fn ad_result_value(y: AdScalar, t: AdTape, parent: AdTape) -> AdScalar {
+  AdScalar { value: y.value, node: if parent.live { t.inputs } else { -1 } }
+}
+"""

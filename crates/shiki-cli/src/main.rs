@@ -2997,7 +2997,8 @@ fn execute(
                         )
                 )
             });
-        let numeric = has_numeric_imports() || packed_lanes;
+        let numeric =
+            has_numeric_imports() || packed_lanes || backend::differentiates(&diagnostics.original);
         // Another emitter would only hide a compiler bug in this one.
         let bug = |d: &Diagnostic| d.code == shiki_interpreter::ir::INTERNAL;
         let bytes = if packed_lanes
@@ -3444,12 +3445,18 @@ fn execute(
         // The bundled runner has no files or environment (ADR 0358). Without
         // it, a wasip1 program takes the package route of wasip2, at once if
         // it has imports and otherwise if it needs the prelude.
+        // Derivatives always take the emitter for closed packages, as wasip2 does.
         #[cfg(not(target_family = "wasm"))]
         let direct = target.unwrap_or("wasm") == "wasm"
             && !pipeline::use_runner()
             && (pipeline::native_core() || checked.check_runner(true, cmd == "build").is_err());
         #[cfg(not(target_family = "wasm"))]
-        let result = match compile(target == Some("wasip2") || direct && sources.len() > 1) {
+        let result = match compile(
+            target == Some("wasip2")
+                || direct && sources.len() > 1
+                || matches!(target, Some("wasm") | None)
+                    && backend::differentiates(&diagnostics.original),
+        ) {
             Err(d)
                 if direct
                     && sources.len() == 1

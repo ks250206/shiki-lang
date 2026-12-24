@@ -1,0 +1,11 @@
+// `dbg!` has no effect in the type of a callback. It shows the plain value once
+// and passes the number on with its derivative.
+fn main() effects { Console } {
+  let slope = 3.0.grad(fn(x: F64) { let y = dbg!(x * x); y * x }).unwrap()
+  assert slope == 27.0
+  let curve = 3.0.second_derivative(fn(x: F64) { dbg!(x * 2.0) * x }).unwrap()
+  assert curve == 4.0
+  let outer = 2.0.grad(fn(x: F64) { x.grad(fn(y: F64) { dbg!(y * x) * y }).unwrap() }).unwrap()
+  assert outer == 8.0
+  println((slope, curve, outer))
+}

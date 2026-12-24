@@ -12,6 +12,7 @@ module wasmgc
 // are reported at the instruction span.
 
 import ir
+import ad
 import core_opt
 import async_sm
 import dump
@@ -150,6 +151,10 @@ pub struct Table {
   pub variants: Map[String, Int],
   pub closures: Map[String, Int],
   pub vtables: Map[String, (Int, Array[Int])],
+  // Function types whose values can be differentiated, with the type of the
+  // tracked copy, and the signature of the function that makes it (ADR 0370).
+  pub lifts: Map[String, ir.Ty],
+  pub lift_types: Map[String, Int],
 }
 
 fn index(t: Table, ty: ir.Ty) -> Option[Int] {
@@ -204,7 +209,7 @@ fn append(t: Table, s: SubType) -> (Table, Int) {
 // Array lengths, slice boundaries and all source indices count pairs.
 fn pair(p: ir.Program, t: ir.Ty) -> Bool {
   match t {
-    ir.Ty.Adt(id, _) => p.adts[id].item.name == "@Complex",
+    ir.Ty.Adt(id, args) => p.adts[id].item.name == "@Complex" && args == [ir.Ty.F64],
     _ => false,
   }
 }
@@ -305,7 +310,14 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
       let (t3, result) = intern(p, t, r, span)?
       let (t4, sig) = append(t3, subtype(Composite.CFunc(params, [result])))
       t = Table { closures: t4.closures.insert(key(ty), sig), ..t4 }
-      record([reference(sig), env])
+      if let Some(copy) = t.lifts.get(key(ty)) {
+        let (t5, made) = intern(p, t, copy, span)?
+        let (t6, lift) = append(t5, subtype(Composite.CFunc([env], [made])))
+        t = Table { lift_types: t6.lift_types.insert(key(ty), lift), ..t6 }
+        record([reference(sig), env, reference(lift)])
+      } else {
+        record([reference(sig), env])
+      }
     },
     ir.Ty.Dyn(id, _) => {
       let mut methods: Array[Val] = []
@@ -401,8 +413,8 @@ fn uses_byte_views(p: ir.Program) -> Bool {
   false
 }
 
-pub fn build(p: ir.Program) -> Result[Table, Unsupported] {
-  let mut t = Table { byte_views: uses_byte_views(p), indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new() }
+pub fn build(p: ir.Program, lifts: Map[String, ir.Ty]) -> Result[Table, Unsupported] {
+  let mut t = Table { lifts, lift_types: Map.new(), byte_views: uses_byte_views(p), indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new() }
   for f in p.functions {
     let sig = f.signature
     for a in sig.params {
@@ -510,6 +522,8 @@ pub struct Extra {
   // The task executor of a program that uses one.
   pub tasks: Option[wasm_tasks.Host],
   pub iters: Option[wasm_iters.Host],
+  // The functions that make tracked copies, by `ad.lifter_key`.
+  pub lifters: Map[String, Int],
 }
 
 pub fn add_type(x: Extra, entry: Array[Int]) -> (Extra, Int) {
@@ -806,9 +820,10 @@ fn edge(start: Body, e: ir.Edge, depth: Int) -> Body {
   put(b, [i32c(e.target), lset(b.pc), br(depth + extra)])
 }
 
-fn has_depth(t: ir.Ty) -> Bool {
+// A tracked number counts as the number it stands for (ADR 0370).
+fn has_depth(p: ir.Program, t: ir.Ty) -> Bool {
   match t {
-    ir.Ty.Adt(_, _) => true,
+    ir.Ty.Adt(id, _) => !p.adts[id].item.name.starts_with(ad.MODULE),
     ir.Ty.Array(_) => true,
     ir.Ty.Slice(_) => true,
     _ => false,
@@ -826,6 +841,12 @@ fn in_prelude(b: Body) -> Bool {
     None => false,
   }
 }
+
+fn in_derivative(b: Body) -> Bool { b.p.modules[b.f.signature.module_id].name == ad.MODULE }
+
+// The runtime of derivatives neither recurses without the bound of its tape
+// nor traps, so its calls push no frame.
+fn quiet(p: ir.Program, f: ir.Function) -> Bool { f.signature.item.name.starts_with(ad.MODULE + "::ad_") }
 
 fn check_depth(b: Body, span: ir.Span) -> Body {
   put(trap(put(b, [i32c(if b.x.wasi { 10000 } else { VALUE_DEPTH_LIMIT }), I32_GT_U, IF]), span, "SHK-R005", "value depth limit exceeded"), [END])
@@ -860,7 +881,7 @@ fn depth_fn(start: Body, t: ir.Ty) -> (Body, Int) {
     },
     ir.Ty.Array(e) => {
       ops = ops.concat(flat([DROP, i32c(1), lset(1)]))
-      if has_depth(e) && !pair(b.p, e) {
+      if has_depth(b.p, e) && !pair(b.p, e) {
         ops = ops.concat(flat([BLOCK, LOOP, raw_get(2), raw_get(0), ARRAY_LEN, I32_GE_U, br_if(1), raw_get(0), raw_get(2), array_get(i), AS_NON_NULL]))
         let (b2, inner) = depth_fn(b, e)
         b = b2
@@ -914,7 +935,7 @@ fn aggregate(start: Body, xs: Array[Int], span: ir.Span, t: Int, mode: Int) -> B
   let mut b = put(start, [i32c(0), lset(max)])
   for (i, x) in xs.iter().enumerate() {
     let ty = local_ty(b, x)
-    if has_depth(ty) && (mode == -1 || mode == -3 && i >= 3) || mode == i {
+    if has_depth(b.p, ty) && (mode == -1 || mode == -3 && i >= 3) || mode == i {
       let (b2, depth) = depth_fn(b, ty)
       b = put(get(b2, x), [call(depth), ltee(b2.pc + 6)])
       b = lget(b, max)
@@ -1544,7 +1565,8 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = put(get(b, x), [read(idx(b, x), 0), i32c(k), I32_EQ])
     },
     ir.Op.Environment(_, xs) => {
-      if !xs.is_empty() {
+      // The copy of a captured function value is not one of the program's.
+      if !xs.is_empty() && !in_derivative(b) {
         // Per-entry Core environment and capture budgets. Empty
         // environments are free.
         b = Body { x: Extra { captures: true, ..b.x }, ..b }
@@ -1565,7 +1587,17 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     ir.Op.Closure(id, env) => {
       let sig = b.t.closures.get(key(ty)).unwrap_or(-1)
       b = adapter(b, id, idx(b, env), sig, false)
-      b = put(get(b, env), [struct_new(index_of(b.t, ty))])
+      b = get(b, env)
+      if let Some(lift) = b.t.lift_types.get(key(ty)) {
+        // Other closures of the type never become a callback.
+        let code = match b.x.lifters.get(ad.lifter_key(id, ty)) {
+          Some(lifter) => flat([raw_get(0), cast(idx(b, env)), return_call(b.x.fn_base + lifter), END]),
+          None => flat([UNREACHABLE, END]),
+        }
+        let (x, helper) = add_helper(b.x, lift, [], code)
+        b = put(Body { x: Extra { declared: x.declared.push(helper), ..x }, ..b }, [ref_func(helper)])
+      }
+      b = put(b, [struct_new(index_of(b.t, ty))])
     },
     ir.Op.MakeDyn(x, methods) => {
       let (x1, boxed) = add_type(b.x, enc_composite(record([value_of(b.t, local_ty(b, x))])))
@@ -1606,7 +1638,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
           b = get(b, args[1])
           return Ok(put(get(b, args[0]), [I32_WRAP, gc(0x06), uleb(array)]))
         }
-        if b.p.functions[id].signature.item.name.starts_with(COMPUTE) {
+        if b.p.functions[id].signature.item.name.starts_with(COMPUTE) || quiet(b.p, b.p.functions[id]) {
           for a in args { b = get(b, a) }
           return Ok(put(b, [call(b.x.fn_base + id)]))
         }
@@ -1739,6 +1771,23 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       if ir.iterator(name).is_some() {
         return iter_op(b, name, xs, span)
       }
+      // ADR 0370. `ad.set` gets only buffers that the runtime allocated.
+      match name {
+        "ad.stop_gradient" => return Ok(get(b, xs[0])),
+        "ad.buffer" => return Ok(put(lane_count(put(get(b, xs[0]), [I32_WRAP]), ty), [array_new_default(index_of(b.t, ty))])),
+        "ad.set" => {
+          let t = index_of(b.t, ty)
+          b = get(b, xs[0])
+          if byte_view(b.t, t) { b = put(b, [cast(t)]) }
+          return Ok(get(write_item(put(get(b, xs[1]), [I32_WRAP]), ty, xs[2]), xs[0]))
+        },
+        "ad.lift" => {
+          let t = idx(b, xs[0])
+          b = put(get(b, xs[0]), [read(t, 1)])
+          return Ok(put(get(b, xs[0]), [read(t, 2), call_ref(b.t.lift_types.get(key(local_ty(b, xs[0]))).unwrap())]))
+        },
+        _ => {},
+      }
       // As in basics.rs: a NaN yields the other operand and a tie, such as
       // two signed zeros, the receiver. Raw Wasm min/max do neither.
       if name == "f64.min" || name == "f64.max" {
@@ -1751,6 +1800,16 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       }
       if let Some((width, op)) = ir.component_integer(name) {
         return Ok(fixed_helper(b, name, xs, ty, width, op, span))
+      }
+      if name == "f64.rem" {
+        let mut id = b.x.named.get(name).unwrap_or(-1)
+        if id < 0 {
+          let (x, sig) = add_type(b.x, func_type([Val.F64, Val.F64], [Val.F64]))
+          let (next, index) = add_helper(x, sig, [(2, Val.F64)], float_remainder())
+          id = index
+          b = Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }
+        }
+        return Ok(put(get(get(b, xs[0]), xs[1]), [call(id)]))
       }
       if b.x.library {
         if name == "int.shl" || name == "int.shr" {
@@ -1787,7 +1846,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       }
       if name == "value.nests" {
         let t = local_ty(b, xs[0])
-        if !has_depth(t) {
+        if !has_depth(b.p, t) {
           return Ok(put(b, [i32c(1)]))
         }
         let (ready, depth) = depth_fn(b, t)
@@ -1868,18 +1927,22 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         for x in xs { b = get(b, x) }
         return Ok(put(b, [call(helper)]))
       }
-      if name == "f64.round" {
-        // Compare the exact fractional part so the predecessor of 0.5 stays zero.
-        let x = raw_get(0)
-        let n = raw_get(1)
-        let code = flat([x, [0x9d], lset(1), x, n, [0xa1, 0x99], fp(0.5), [0x66], [4, 0x7c], n, fp(1.0), x, [0xa6, 0xa0], ELSE, n, END, END])
-        let (ready, id) = tensor_helper(b, name, [Val.F64], [Val.F64], [(1, Val.F64)], code)
+      if name == "f64.tanh" {
+        let (ready, id) = tensor_math(b, "tanh")
         return Ok(put(get(ready, xs[0]), [call(id)]))
       }
-      // The kernels of tensor.map are ports of the same functions.
-      if let Some(kernel) = match name { "f64.exp" => Some("exp"), "f64.ln" => Some("log"), "f64.tanh" => Some("tanh"), _ => None } {
-        let (ready, id) = tensor_math(b, kernel)
-        return Ok(put(get(ready, xs[0]), [call(id)]))
+      if ["f64.round", "f64.atan2", "f64.sin", "f64.cos", "f64.tan", "f64.exp", "f64.ln", "f64.pow"].contains(name) {
+        let mut id = b.x.named.get(name).unwrap_or(-1)
+        if id < 0 {
+          let (ready, reduce) = if name == "f64.sin" || name == "f64.cos" || name == "f64.tan" { angle_helper(b.x) } else { (b.x, 0) }
+          let (x, sig) = add_type(ready, func_type([Val.F64, Val.F64], [Val.F64]))
+          let (next, index) = add_helper(x, sig, [(4, Val.F64)], series(name, reduce).concat(END))
+          id = index
+          b = Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }
+        }
+        for arg in xs { b = get(b, arg) }
+        if xs.len() == 1 { b = put(b, [double(0)]) }
+        return Ok(put(b, [call(id)]))
       }
       b = match plain_intrinsic(name) {
         Some((operands, code)) => {
@@ -2927,9 +2990,9 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
     ir.Op.Update(x, i, v) => {
       b = bounds(b, x, i, None, span)
       // Only these sealed prelude kernels own all their written buffers.
-      // complex_radix begins with a copy, the other three allocate fresh
+      // complex_radix begins with a copy, the others allocate fresh
       // scratch space. Never elide a copy in a user function or view.
-      if in_prelude(b) && d.ty == ir.Ty.Array(ir.Ty.F64) && ["<prelude>::complex_radix", "<prelude>::complex_transform", "<prelude>::complex_real_fft", "<prelude>::complex_f32_fft"].contains(b.f.signature.item.name) {
+      if in_prelude(b) && d.ty == ir.Ty.Array(ir.Ty.F64) && ["<prelude>::complex_radix", "<prelude>::complex_spectrum", "<prelude>::complex_transform", "<prelude>::complex_real_fft", "<prelude>::complex_f32_fft"].contains(b.f.signature.item.name) {
         b = write_item(put(get(get(b, x), i), [I32_WRAP]), d.ty, v)
         return get(b, x)
       }
@@ -2956,7 +3019,7 @@ fn sequence(start: Body, o: ir.Op, d: ir.Definition) -> Body {
   let checked = match o {
     ir.Op.Index(_, _) => false,
     _ => match d.ty {
-      ir.Ty.Array(e) => has_depth(e) && !in_prelude(b),
+      ir.Ty.Array(e) => has_depth(b.p, e) && !in_prelude(b),
       _ => false,
     },
   }
@@ -3957,6 +4020,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   }
   let table = sink >= 0 && in_compute(b)
   if table { b = put(b, [gget(sink), [0xd1, 0x45], IF, gget(sink), AS_NON_NULL, RETURN, END]) } else if sink >= 0 { b = put(b, [raw_get(0), gset(sink)]) }
+  let internal = in_compute(b) || quiet(p, f)
   // Check depth at the real callee, including indirect dispatch. The frame
   // must also fit the rest of the engine stack, which would otherwise end
   // the guest without a diagnostic or a cleanup.
@@ -3972,19 +4036,19 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   }
   let stop = b.out
   b = Body { out: entered, ..b }
-  // The compute runtime calls only itself, never the program. It takes no
-  // frame, so a trap inside it reports the call that entered it.
-  if !in_compute(b) {
+  // The compute and AD runtimes call only themselves, never the program. They
+  // take no frame, so a trap inside them reports the call that entered them.
+  if !internal {
     b = put(b, [i32c(-2), call(runtime_index(b.x, FRAME)), ltee(pc + 1), i32c(CALL_DEPTH_LIMIT), I32_GE_U, exhausted(b.x, frame), I32_OR, IF, stop, END, gget(left), i32c(frame), I32_SUB, if unwinds { ltee(pc + 8) } else { [] }, gset(left)])
   }
   // A self tail call keeps the engine frame and counts a logical one (ADR 0281).
   let mut tails: Array[Option[Array[Int]]] = []
   for block in f.blocks {
-    tails = tails.push(if unwinds || lifted(f) || in_compute(b) { None } else { self_tail(f, me, block) })
+    tails = tails.push(if unwinds || lifted(f) || internal { None } else { self_tail(f, me, block) })
   }
   // The WasmGC host records the site of each `tail_jump` for the backtrace.
   // A WASI guest reports no callers, so a local can count the iterations.
-  let looping = !in_compute(b) && (tails.iter().any(fn(t: Option[Array[Int]]) { t.is_some() }) || !b.x.wasi && f.blocks.iter().any(tail_loop))
+  let looping = !internal && (tails.iter().any(fn(t: Option[Array[Int]]) { t.is_some() }) || !b.x.wasi && f.blocks.iter().any(tail_loop))
   // A `br_table` dispatch loop jumps directly to each basic block.
   let n = f.blocks.len()
   b = put(b, [LOOP])
@@ -4312,9 +4376,8 @@ pub struct Object {
 }
 
 pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, linked: Array[Import]) -> Result[Object, Unsupported] {
-  let p = link_compute(source, wasi || library)?
   let mut main = if library { 0 } else { -1 }
-  for (i, f) in p.functions.iter().enumerate() {
+  for (i, f) in source.functions.iter().enumerate() {
     let n = f.signature.item.name
     if main < 0 && (n == "main" || n == "@::main") {
       main = i
@@ -4322,18 +4385,23 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   }
   let proxy = wasi && main < 0
   if proxy {
-    for (i, f) in p.functions.iter().enumerate() {
+    for (i, f) in source.functions.iter().enumerate() {
       if ["handle", "@::handle"].contains(f.signature.item.name) { main = i }
     }
   }
   if main < 0 {
     return Err(unsupported(ir.Span { file: 0, start: 0, end: 0 }, "missing main"))
   }
-  let entry = p.functions[main].signature
+  let entry = source.functions[main].signature
   if !library && !proxy && !entry.params.is_empty() {
     return Err(unsupported(entry.item.span, "main parameters"))
   }
-  let initial = build(p)?
+  // Transform automatic differentiation before linking compute math kernels so
+  // derivatives see analytical intrinsics (f64.sin, etc.) rather than bit-level
+  // ports, then link compute kernels for both user and AD-generated code.
+  let derivatives = ad.transform(source, if library { [] } else { [main] }).map_err(fn(e: ad.Failure) { unsupported(e.span, e.feature) })?
+  let p = link_compute(derivatives.program, wasi || library)?
+  let initial = build(p, derivatives.lifts)?
   let consoles = performs(p, fn(op: ir.Operation) { op.item.name.starts_with("$console.") })
   let handles = consoles || performs(p, fn(op: ir.Operation) { op.signature.is_some() })
   let t = if wasi || consoles { intern(p, initial, ir.Ty.String, entry.item.span)?.0 } else { initial }
@@ -4405,7 +4473,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   }
   let runtime_count = if library { PRINT + 1 } else if wasi { DECIMAL + 1 } else { 0 }
   let fn_base = symbols.len() + runtime_count
-  let mut x = Extra { library, wasi, imports: symbols, runtime: if library || wasi { symbols.len() } else { 0 }, diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None }
+  let mut x = Extra { library, wasi, imports: symbols, runtime: if library || wasi { symbols.len() } else { 0 }, diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -5359,6 +5427,163 @@ fn wasi_start(start: Extra, files: Array[(String, String)], string: Int, fallbac
 }
 
 fn fp(v: F64) -> Array[Int] { double(ir.unsigned(v.to_bits().to_string()).unwrap()) }
+
+// The first 1216 bits of 1 / pi.
+const INVERSE_PI: Array[Int] = [
+  5871781006564002452, -138578146393166112, 7904181063698728992, -60603062567443792, -2624975034553800336,
+  226472410124699918, 9155525084211106719, 8377006445469475394, 8416726409370648352, -7149205899709932294,
+  5639122210317440029, -8071492869556089849, -605865242265307505, -5288563623321041701, -6367210593183599338,
+  -5002411339680646979, -7024598388609300107, 3890458997777936004, 3098925296816862677,
+]
+
+// Subtract the nearest multiple of pi from a finite argument of at least 2^20.
+// The results are the rest and the parity of that multiple. With x = m 2^e,
+// the bits of 2^e / pi above the parity only add multiples of 2 pi, and the
+// next 191 bits leave more than 64 good ones even for the double next to a
+// multiple of pi. So the product of m with a window of 192 bits is enough.
+fn angle_helper(start: Extra) -> (Extra, Int) {
+  if let Some(id) = start.named.get("angle") {
+    return (start, id)
+  }
+  let AND: Array[Int] = [0x83]
+  let OR: Array[Int] = [0x84]
+  let XOR: Array[Int] = [0x85]
+  let SHR_S: Array[Int] = [0x87]
+  let low = i64c(4294967295)
+  let mut table: Array[Int] = []
+  for (k, word) in INVERSE_PI.iter().enumerate() { table = table.concat(flat([raw_get(0), i32c(k), I32_EQ, IF, i64c(word), RETURN, END])) }
+  let (x1, lookup) = add_type(start, func_type([Val.I32], [Val.I64]))
+  let (x2, word) = add_helper(x1, lookup, [], flat([table, i64c(0), END]))
+  let (x3, sig) = add_type(x2, func_type([Val.F64], [Val.F64, Val.F64]))
+  // The two halves of m, a carry for each, the result, the current and the
+  // last part of the window, a product and the sign.
+  let (ml, mh, carry_l, carry_h) = (raw_get(1), raw_get(2), raw_get(3), raw_get(4))
+  let (lo, hi, part, last, t, sign) = (raw_get(5), raw_get(6), raw_get(7), raw_get(8), raw_get(9), raw_get(10))
+  // The last bit of the current part, counted after the binary point of
+  // 1 / pi, and its distance from the end of a word of the table.
+  let (bit, shift) = (raw_get(11), raw_get(12))
+  let bits = flat([raw_get(0), I64_REINTERPRET])
+  let index = flat([bit, i32c(1), I32_SUB, i32c(6), [0x75]])
+  let mut code = flat([
+    bits, i64c(4503599627370495), AND, i64c(4503599627370496), OR, ltee(1), i64c(32), I64_SHR_U, lset(2), ml, low, AND, lset(1),
+    bits, i64c(52), I64_SHR_U, I32_WRAP, i32c(1075 - 191), I32_SUB, lset(11),
+  ])
+  for _ in 0..<6 {
+    code = code.concat(flat([
+      i32c(63), bit, i32c(1), I32_SUB, i32c(63), I32_AND, I32_SUB, lset(12),
+      index, call(word), shift, I64_EXTEND_U, I64_SHR_U,
+      index, i32c(1), I32_SUB, call(word), i64c(1), I64_SHL, i32c(63), shift, I32_SUB, I64_EXTEND_U, I64_SHL, OR, low, AND, lset(7),
+      ml, part, I64_MUL, carry_l, I64_ADD, ltee(9), i64c(32), I64_SHR_U, lset(3),
+      mh, last, I64_MUL, carry_h, I64_ADD, t, low, AND, I64_ADD, ltee(9), i64c(32), I64_SHR_U, lset(4), part, lset(8),
+      lo, i64c(32), I64_SHR_U, hi, i64c(32), I64_SHL, OR, lset(5),
+      hi, i64c(32), I64_SHR_U, t, i64c(32), I64_SHL, OR, lset(6),
+      bit, i32c(32), I32_SUB, lset(11),
+    ]))
+  }
+  // The top bit is the parity of the multiple below. Read the rest as signed,
+  // which moves to the nearest multiple, and keep the first 64 bits of it.
+  code = code.concat(flat([
+    hi, i64c(63), I64_SHR_U, lset(9),
+    hi, i64c(1), I64_SHL, lo, i64c(63), I64_SHR_U, OR, lset(6), lo, i64c(1), I64_SHL, lset(5),
+    hi, i64c(63), SHR_S, lset(10),
+    lo, sign, XOR, sign, I64_SUB, lset(5), hi, sign, XOR, sign, i64c(1), AND, lo, I64_EQZ, I64_EXTEND_U, AND, I64_ADD, ltee(6),
+    [0x79], lset(7),
+    hi, part, I64_SHL, lo, i64c(1), I64_SHR_U, i64c(63), part, I64_SUB, I64_SHR_U, OR, [0xba],
+    i64c(959), part, I64_SUB, i64c(52), I64_SHL, [0xbf], [0xa2], fp(3.141592653589793), [0xa2],
+    sign, i64c(1), OR, [0xb9], [0xa2],
+    t, sign, i64c(1), AND, XOR, [0xb9], END,
+  ]))
+  let (next, id) = add_helper(x3, sig, [(10, Val.I64), (2, Val.I32)], code)
+  (Extra { named: next.named.insert("angle", id), ..next }, id)
+}
+
+// Local 0 is the argument, 1 the second argument, 2..5 scratch.
+// Reduce to a small interval before evaluating each series. `reduce` is the
+// function of `angle_helper` for sin, cos and tan.
+fn series(name: String, reduce: Int) -> Array[Int] {
+  let x = raw_get(0)
+  let y = raw_get(1)
+  let n = raw_get(2)
+  let z = raw_get(3)
+  let add = [0xa0]
+  let sub = [0xa1]
+  let mul = [0xa2]
+  let div = [0xa3]
+  let one = fp(1.0)
+  let pi = fp(3.141592653589793)
+  let half = fp(1.5707963267948966)
+  let ln2 = fp(0.6931471805599453)
+  let nan = double(9221120237041090560)
+  let inf = double(9218868437227405312)
+  let mut out: Array[Int] = []
+  let zero = fp(0.0)
+  if name == "f64.round" {
+    // Compare the exact fractional part so the predecessor of 0.5 stays zero.
+    return flat([x, [0x9d], lset(2), x, n, sub, [0x99], fp(0.5), [0x66], [4, 0x7c], n, one, x, [0xa6], add, ELSE, n, END])
+  }
+  if name == "f64.pow" {
+    out = flat([x, one, [0x61], y, zero, [0x61], I32_OR, IF, one, RETURN, END, x, x, [0x62], y, y, [0x62], I32_OR, IF, nan, RETURN, END])
+    out = out.concat(flat([y, [0x99], inf, [0x61], IF, x, [0x99], one, [0x61], IF, one, RETURN, END, inf, zero, x, [0x99], one, [0x64], y, zero, [0x64], I32_EQ, [0x1b], RETURN, END]))
+    // Exponentiation by squaring preserves signed zeros and infinities.
+    // Above 2^53 all representable integers are even.
+    let odd = flat([n, fp(0.5), mul, [0x9d], fp(2.0), mul, n, [0x62]])
+    let square = flat([y, [0x99], lset(2), one, lset(3), LOOP, odd, IF, z, x, mul, lset(3), END, x, x, mul, lset(0), n, fp(0.5), mul, [0x9d], ltee(2), zero, [0x64], br_if(0), END])
+    // The reciprocal of the power is the more accurate one. When the power
+    // overflows, invert the base first: the result can be a small number.
+    let base = raw_get(4)
+    let inverse = flat([y, zero, [0x63], IF, z, [0x99], inf, [0x62], base, [0x99], inf, [0x61], I32_OR, IF, one, z, div, RETURN, END, one, base, div, lset(0), square, END])
+    out = out.concat(flat([y, [0x9d], y, [0x61], IF, x, lset(4), square, inverse, z, RETURN, END]))
+    out = out.concat(flat([x, zero, [0x61], x, [0x99], inf, [0x61], I32_OR, IF, inf, zero, x, zero, [0x62], y, zero, [0x64], I32_EQ, [0x1b], RETURN, END]))
+  }
+  if name == "f64.ln" || name == "f64.pow" {
+    out = out.concat(flat([x, fp(0.0), [0x63], IF, nan, RETURN, END, x, fp(0.0), [0x61], [4, 0x7c], inf, [0x9a], ELSE, x, inf, [0x61], [4, 0x7c], inf, ELSE]))
+    // Balance the mantissa around one, then use ln(x) = 2 atanh((x-1)/(x+1)).
+    out = out.concat(flat([BLOCK, LOOP, x, fp(1.4142135623730951), [0x64], IF, x, fp(0.5), mul, lset(0), n, one, add, lset(2), br(1), END, x, fp(0.7071067811865476), [0x63], IF, x, fp(2.0), mul, lset(0), n, one, sub, lset(2), br(1), END, END, END, x, one, sub, x, one, add, div, ltee(0), x, mul, lset(3), fp(0.0)]))
+    for k in 0..<13 {
+      out = out.concat(flat([z, mul, one, fp((25 - k * 2).to_f64()), div, add]))
+    }
+    out = out.concat(flat([x, mul, fp(2.0), mul, n, ln2, mul, add, END, END]))
+    if name == "f64.ln" {
+      return out
+    }
+    out = out.concat(flat([y, mul, lset(0)]))
+  }
+  if name == "f64.exp" || name == "f64.pow" {
+    out = out.concat(flat([x, fp(710.0), [0x64], IF, inf, RETURN, END, x, fp(-746.0), [0x63], IF, fp(0.0), RETURN, END, x, ln2, div, [0x9e], lset(2), x, n, fp(0.6931471803691238), mul, sub, n, fp(0.00000000019082149292705877), mul, sub, lset(0), one]))
+    for j in 0..<16 { out = out.concat(flat([x, mul, fp((16 - j).to_f64()), div, one, add])) }
+    return out.concat(flat([lset(3), LOOP, n, fp(0.0), [0x64], IF, z, fp(2.0), mul, lset(3), n, one, sub, lset(2), br(1), END, n, fp(0.0), [0x63], IF, z, fp(0.5), mul, lset(3), n, one, add, lset(2), br(1), END, END, z]))
+  }
+  if name == "f64.atan2" {
+    // Two half-angle reductions keep the alternating series below tan(pi/16).
+    // The receiver x is the vertical coordinate, y the horizontal one.
+    let negative = flat([y, I64_REINTERPRET, i64c(0), I64_LT_S])
+    out = flat([x, x, [0x62], y, y, [0x62], I32_OR, IF, nan, RETURN, END, x, [0x99], inf, [0x61], IF, y, [0x99], inf, [0x61], IF, fp(2.356194490192345), fp(0.7853981633974483), negative, [0x1b], x, [0xa6], RETURN, END, half, x, [0xa6], RETURN, END])
+    out = out.concat(flat([x, zero, [0x61], y, [0x99], inf, [0x61], I32_OR, IF, pi, zero, negative, [0x1b], x, [0xa6], RETURN, END, y, zero, [0x61], IF, half, x, [0xa6], RETURN, END]))
+    out = out.concat(flat([x, [0x99], y, [0x99, 0x64], [4, 0x7c], one, lset(2), y, x, div, ELSE, x, y, div, END, [0x99], lset(3)]))
+    for _ in 0..<2 { out = out.concat(flat([z, one, z, z, mul, add, [0x9f], one, add, div, lset(3)])) }
+    out = out.concat(fp(0.0))
+    for k in 0..<15 { out = out.concat(flat([z, mul, z, mul, [0x9a], one, fp((29 - k * 2).to_f64()), div, add])) }
+    return out.concat(flat([z, mul, fp(4.0), mul, lset(3), n, one, [0x61], IF, half, z, sub, lset(3), END, y, fp(0.0), [0x63], IF, pi, z, sub, lset(3), END, z, x, [0xa6]]))
+  }
+  // n times the first part of pi is exact below 2^20.
+  let near = flat([x, pi, div, [0x9e], lset(2), x, n, fp(3.1415926534682512), mul, sub, n, fp(0.00000000012154201013012384), mul, sub, lset(0)])
+  let far = flat([x, [0x99], call(reduce), lset(2), one, x, [0xa6], mul, lset(0)])
+  out = flat([x, [0x99], fp(3294198.0), [0x66], x, [0x99], inf, [0x63], I32_AND, IF, far, ELSE, near, END, x, x, mul, [0x9a], lset(3)])
+  for odd in [1, 0] {
+    out = out.concat(one)
+    for j in 0..<12 {
+      let k = 24 - 2 * j + odd
+      out = out.concat(flat([z, mul, fp((k * (k - 1)).to_f64()), div, one, add]))
+    }
+    if odd == 1 { out = out.concat(x).concat(mul) }
+    out = out.concat(lset(4 + odd))
+  }
+  if name == "f64.tan" {
+    return out.concat(flat([raw_get(5), raw_get(4), div]))
+  }
+  let v = raw_get(if name == "f64.sin" { 5 } else { 4 })
+  out.concat(flat([v, [0x9a], v, n, [0xfc, 2], i32c(1), I32_AND, [0x1b]]))
+}
 
 // Provider memory is private memory 1 after in-process linking.
 // Exchange consumes the input. Copy status and data into a GC array before release.
