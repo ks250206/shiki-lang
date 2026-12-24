@@ -697,46 +697,11 @@ fn main() effects { Console } {
 
 type Job<'a> = Box<dyn Fn(&Path) + Send + Sync + 'a>;
 
-pub fn compare(dir: &Path, seed: &Path) {
-    let stage = std::env::var_os("SHIKI_TEST_STAGE2").map_or_else(|| seed.into(), PathBuf::from);
-    let stage = stage.as_path();
-    let mut jobs: Vec<Job> = vec![
-        Box::new(|dir| diagnostics(dir, stage)),
-        Box::new(|dir| helpers(dir, stage)),
-    ];
-    let mut agrees = |source: String, stdout, trap, targets: &'static [&str]| {
-        jobs.push(Box::new(move |dir| {
-            agree(dir, stage, &source, stdout, trap, targets);
-        }));
-    };
-    let every = &["interpreter", "js", "wasm-gc"];
-    agrees(CONTAINERS.into(), CONTAINERS_OUT, "", every);
-    agrees(MAPS.into(), MAPS_OUT, "", every);
-    for (source, stdout, trap) in ORDER {
-        agrees((*source).into(), stdout, trap, every);
-    }
-    // `defer` in wasm-gc needs exception references from the engine, and
-    // handlers and `await` need the host.
-    let host = &["interpreter", "js"];
-    for (source, stdout, trap) in FAILURES {
-        agrees(format!("{TYPES}{source}"), stdout, trap, host);
-    }
-    for (source, stdout) in [(HANDLER, HANDLER_OUT), (ASYNC, ASYNC_OUT)] {
-        agrees(format!("{TYPES}{source}"), stdout, "", host);
-    }
-    jobs.push(Box::new(|dir| {
-        write(dir, CALLBACK);
-        for target in ["interpreter", "js", "native"] {
-            let out = shiki(dir, stage)
-                .args(["run", "moves.shiki", "--target", target])
-                .output()
-                .unwrap();
-            check(&out, CALLBACK_OUT, "", target);
-        }
-    }));
-    for body in LINEAR {
-        jobs.push(Box::new(|dir| linear(dir, stage, body)));
-    }
+fn resolve_stage(seed: &Path) -> PathBuf {
+    std::env::var_os("SHIKI_TEST_STAGE2").map_or_else(|| seed.into(), PathBuf::from)
+}
+
+fn run_jobs(dir: &Path, jobs: Vec<Job<'_>>) {
     // The programs are independent, and most of the time is in the C compiler.
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -753,4 +718,92 @@ pub fn compare(dir: &Path, seed: &Path) {
             });
         }
     });
+}
+
+pub fn compare_core_and_diagnostics(dir: &Path, seed: &Path) {
+    let stage = resolve_stage(seed);
+    let stage = stage.as_path();
+    let every: &'static [&str] = &["interpreter", "js", "wasm-gc"];
+    let jobs: Vec<Job> = vec![
+        Box::new(|dir| diagnostics(dir, stage)),
+        Box::new(|dir| helpers(dir, stage)),
+        Box::new(|dir| agree(dir, stage, CONTAINERS, CONTAINERS_OUT, "", every)),
+        Box::new(|dir| agree(dir, stage, MAPS, MAPS_OUT, "", every)),
+        Box::new(|dir| {
+            write(dir, CALLBACK);
+            for target in ["interpreter", "js", "native"] {
+                let out = shiki(dir, stage)
+                    .args(["run", "moves.shiki", "--target", target])
+                    .output()
+                    .unwrap();
+                check(&out, CALLBACK_OUT, "", target);
+            }
+        }),
+    ];
+    run_jobs(dir, jobs);
+}
+
+pub fn compare_order(dir: &Path, seed: &Path) {
+    let stage = resolve_stage(seed);
+    let stage = stage.as_path();
+    let every: &'static [&str] = &["interpreter", "js", "wasm-gc"];
+    let jobs: Vec<Job> = ORDER
+        .iter()
+        .map(|&(source, stdout, trap)| {
+            Box::new(move |dir: &Path| agree(dir, stage, source, stdout, trap, every)) as Job
+        })
+        .collect();
+    run_jobs(dir, jobs);
+}
+
+pub fn compare_failures(dir: &Path, seed: &Path) {
+    let stage = resolve_stage(seed);
+    let stage = stage.as_path();
+    // `defer` in wasm-gc needs exception references from the engine, and
+    // handlers and `await` need the host.
+    let host: &'static [&str] = &["interpreter", "js"];
+    let jobs: Vec<Job> = FAILURES
+        .iter()
+        .map(|&(source, stdout, trap)| {
+            let full = format!("{TYPES}{source}");
+            Box::new(move |dir: &Path| agree(dir, stage, &full, stdout, trap, host)) as Job
+        })
+        .collect();
+    run_jobs(dir, jobs);
+}
+
+pub fn compare_handlers_and_async(dir: &Path, seed: &Path) {
+    let stage = resolve_stage(seed);
+    let stage = stage.as_path();
+    let host: &'static [&str] = &["interpreter", "js"];
+    let jobs: Vec<Job> = [(HANDLER, HANDLER_OUT), (ASYNC, ASYNC_OUT)]
+        .into_iter()
+        .map(|(source, stdout)| {
+            let full = format!("{TYPES}{source}");
+            Box::new(move |dir: &Path| agree(dir, stage, &full, stdout, "", host)) as Job
+        })
+        .collect();
+    run_jobs(dir, jobs);
+}
+
+pub fn compare_linear_first_half(dir: &Path, seed: &Path) {
+    let stage = resolve_stage(seed);
+    let stage = stage.as_path();
+    let mid = LINEAR.len() / 2;
+    let jobs: Vec<Job> = LINEAR[..mid]
+        .iter()
+        .map(|&body| Box::new(move |dir: &Path| linear(dir, stage, body)) as Job)
+        .collect();
+    run_jobs(dir, jobs);
+}
+
+pub fn compare_linear_second_half(dir: &Path, seed: &Path) {
+    let stage = resolve_stage(seed);
+    let stage = stage.as_path();
+    let mid = LINEAR.len() / 2;
+    let jobs: Vec<Job> = LINEAR[mid..]
+        .iter()
+        .map(|&body| Box::new(move |dir: &Path| linear(dir, stage, body)) as Job)
+        .collect();
+    run_jobs(dir, jobs);
 }
