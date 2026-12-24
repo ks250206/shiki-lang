@@ -282,6 +282,10 @@ name = "selfhost_codecs"
 path = "tests/selfhost_codecs.rs"
 
 [[test]]
+name = "selfhost_hdf5"
+path = "tests/selfhost_hdf5.rs"
+
+[[test]]
 name = "selfhost_interpolation"
 path = "tests/selfhost_interpolation.rs"
 

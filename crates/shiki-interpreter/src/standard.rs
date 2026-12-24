@@ -14,6 +14,7 @@ mod eis;
 mod evolution;
 pub(crate) mod exact;
 mod formats;
+mod hdf5;
 mod inference;
 mod netcdf;
 mod onnx;
@@ -451,6 +452,25 @@ fn sciformat_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     let attr = || tup(vec![Str, Str, floats(), Str]);
     let tag = tup(vec![Int, Int, floats(), Str]);
     let dim = || tup(vec![Str, Int, Bool]);
+    // (path, node, type, shape, limits, layout, chunk, filters, attributes,
+    // detail), where an attribute is (name, type, shape, numbers, integers,
+    // texts, detail).
+    let node = || {
+        let ints = || arr(Int);
+        let value = tup(vec![Str, Str, ints(), floats(), ints(), arr(Str), Str]);
+        tup(vec![
+            Str,
+            Str,
+            Str,
+            ints(),
+            ints(),
+            Str,
+            ints(),
+            arr(Str),
+            arr(value),
+            Str,
+        ])
+    };
     Some(match name {
         "SciFormat.tiff_decode" | "SciFormat.tiff_decode_raw" => (
             vec![bytes(), Int],
@@ -565,6 +585,11 @@ fn sciformat_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
                 arr(tup(vec![Str, arr(Int), arr(attr()), Str, floats(), Str])),
             ],
             bytes(),
+        ),
+        "SciFormat.hdf5_inspect" => (vec![bytes()], tup(vec![Int, arr(node())])),
+        "SciFormat.hdf5_decode" => (
+            vec![bytes(), Str],
+            tup(vec![node(), floats(), arr(Int), arr(Str)]),
         ),
         "SciFormat.unpack" => (vec![bytes(), Str], floats()),
         "SciFormat.unpack_int" => (vec![bytes(), Str], arr(Int)),

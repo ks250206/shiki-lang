@@ -1435,6 +1435,20 @@ async fn main() -> Result[Unit, String] effects { Async, Process, Console } {
   ],
   hdf5: [
     {
+      title: 'HDF5 の一覧とデータセットの読み込み（ファイルの許可が必要）',
+      code: `import std.hdf5
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let file = await hdf5.inspect_file("run.h5")?
+  println(file.dataset_paths())
+  let x = await hdf5.read_dataset("run.h5", "/run/positions")?
+  println((x.shape, x.values.len()))
+  Ok(())
+}`,
+      output: null,
+      runnable: false,
+    },
+    {
       title: 'HDF5 信号データの読み込み（CLI 実行）',
       code: `import std.hdf5
 

@@ -663,6 +663,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.geometry | 2 次元・3 次元の凸包、回転行列、四元数、剛体変換 |
 | std.data | DataFrame、Arrow、Parquet、HDF5 |
 | std.tiff, std.parquet, std.netcdf, std.zarr | 多ページ TIFF、Parquet（std.data と std.columnar に接続）、NetCDF classic、Zarr v2/v3 の純粋な読み書き（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
+| std.hdf5 | HDF5 のグループ・属性・数値と文字列のデータセットを Python なしで読む（[ADR 0379](specification/0379-hdf5-pure-rust-reader.md)）。等間隔の信号の書き込みは h5py を使う（[ADR 0054](specification/0054-timeseries.md)） |
 | std.msgpack, std.protobuf | MessagePack、Protocol Buffers のワイヤー形式と `.proto` スキーマ（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
 | std.geo | 緯度経度、Geohash、GeoJSON、WGS 84・GRS80 楕円体と EPSG 地図投影（[ADR 0100](specification/0100-scientific-and-binary-formats.md)） |
 | std.proof | 論理、定理、証明 tactic、契約 |
@@ -1032,11 +1033,12 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | --- | --- |
 | [ADR 0359](specification/0359-practical-syntax-and-stdlib-additions.md) | 実用で不足する小さな構文と標準 API |
 
-### 標準 API とホスト機能の拡張（#682）の設計記録
+### 原子シミュレーションの基盤（#682）の設計記録
 
 | ADR | 項目 |
 | --- | --- |
 | [ADR 0374](specification/0374-optimize-stateful-step.md) | `std.optimize` の段階実行と効果のある目的関数 |
+| [ADR 0379](specification/0379-hdf5-pure-rust-reader.md) | Python なしの HDF5 読み込み |
 
 ## 15. 保留事項
 

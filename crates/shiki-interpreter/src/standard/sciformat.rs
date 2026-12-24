@@ -1,9 +1,9 @@
 //! Bounded scientific and binary container codecs (ADR 0100): TIFF, Parquet,
-//! NetCDF classic and the typed sample packing used by Zarr chunks. Every
+//! NetCDF classic, HDF5 (ADR 0379) and the typed sample packing used by Zarr chunks. Every
 //! decoder validates offsets, counts and decompressed sizes against fixed
 //! limits before it allocates, and returns plain tuples that the pure
-//! `std.tiff`, `std.parquet`, `std.netcdf` and `std.zarr` modules wrap in
-//! typed records. Only the Rust standard library and `flate2` are used.
+//! `std.tiff`, `std.parquet`, `std.netcdf`, `std.hdf5` and `std.zarr` modules
+//! wrap in typed records. Only the Rust standard library and `flate2` are used.
 use super::{BYTE_LIMIT, Data, bytes, result, string, text};
 use crate::array::{Buffer, Kind};
 use crate::value::Value as V;
@@ -41,6 +41,10 @@ fn run(name: &str, a: &[V]) -> Data<V> {
             super::parquet::encode(&a[0], text(&a[1]), a[2].truth(), &a[3])
         }
         "SciFormat.netcdf_decode" => super::netcdf::decode(&bytes(&a[0])?),
+        "SciFormat.hdf5_inspect" => super::hdf5::inspect(&super::common::byte_view(&a[0])?),
+        "SciFormat.hdf5_decode" => {
+            super::hdf5::decode(&super::common::byte_view(&a[0])?, text(&a[1]))
+        }
         "SciFormat.netcdf_encode" => super::netcdf::encode(a[0].integer(), &a[1], &a[2], &a[3]),
         "SciFormat.unpack" => {
             let ty = Dtype::parse(text(&a[1]))?;
@@ -183,9 +187,14 @@ pub(crate) fn strings(v: &V) -> Data<Vec<String>> {
 // ------------------------------------------------------------ compression
 
 pub(crate) fn inflate(data: &[u8], kind: Codec, limit: usize) -> Data<Vec<u8>> {
+    inflate_to(data, kind, limit.min(DECODED_LIMIT))
+}
+
+/// `inflate` for a caller that bounds `limit` itself, since a checksum may
+/// follow the elements.
+pub(crate) fn inflate_to(data: &[u8], kind: Codec, limit: usize) -> Data<Vec<u8>> {
     use flate2::read::{GzDecoder, ZlibDecoder};
     use std::io::Read;
-    let limit = limit.min(DECODED_LIMIT);
     let mut out = Vec::new();
     let read = match kind {
         Codec::Zlib => ZlibDecoder::new(data)

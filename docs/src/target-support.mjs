@@ -126,7 +126,7 @@ function sciFormatModule(feat = 'compress, files', extra = {}) {
   return {
     interpreter: full('完全対応（メモリ内デコード/エンコード・ファイル入出力は --policy 要）', 'Full support (in-memory codecs; file I/O requires --policy)'),
     native: full(`完全対応（ファイル入出力は --policy・同梱: ${feat}）`, `Full support (file I/O needs --policy; bundled: ${feat})`),
-    wasm: partial(`一部対応（メモリ内デコード/エンコードのみ・ファイル I/O は非対応）`, `Partial (in-memory codecs only; host file I/O unavailable in WASI)`),
+    wasm: partial('一部対応（WASI P1 はメモリ内デコード/エンコードのみ。P1 のファイル I/O は --policy で使えるが、これらのコーデックと同じプログラムでは使えない）', 'Partial (WASI P1: in-memory codecs only. P1 file I/O works with --policy, but not in one program with these codecs)'),
     wasm_gc: WASM_GC_NO,
     js: no('未対応（SciFormat 組み込みは JS ターゲット未実装）', 'Unsupported (SciFormat builtins are not lowered to JS)'),
     playground: partial('一部対応（メモリ内デコード/エンコードのみ・ホスト FS なし）', 'Partial (in-memory codecs only; no host filesystem)'),
@@ -408,8 +408,10 @@ const MODULE_OVERRIDES = {
   columnar: cliOnlyModule('Parquet / Arrow / DuckDB 連携 (--policy files/spawns)', 'Parquet / Arrow / DuckDB bridge (--policy files/spawns)', {
     browser: NO_CARGO_LIB('compress, files'),
   }),
-  hdf5: cliOnlyModule('HDF5 読み書き (--policy files/spawns)', 'HDF5 read/write (--policy files/spawns)', {
-    browser: NO_CARGO_LIB('calendar, files'),
+  // Reading is a SciFormat codec. Only the h5py Bridge starts a process.
+  hdf5: sciFormatModule('compress, calendar, files', {
+    interpreter: full('完全対応（読み込みは Python 不要・ファイル入力は --policy。Bridge の書き込みは Python と spawns の許可が必要）', 'Full support (reading needs no Python; file input requires --policy; Bridge writes need Python and a spawns grant)'),
+    native: partial('一部対応（読み込みは完全対応・ファイル入力は --policy。Bridge は Linux・macOS のみ・同梱: compress, calendar, files）', 'Partial (reading is fully supported; file input needs --policy; the Bridge needs Linux or macOS; bundled: compress, calendar, files)'),
   }),
 
   // ---- Industrial protocols (pure codecs + mocks vs live TCP/Serial) ----

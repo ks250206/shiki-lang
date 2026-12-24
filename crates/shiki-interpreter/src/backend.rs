@@ -815,10 +815,11 @@ fn runtime_source(modules: &Modules) -> String {
         if modules.standard.contains("sciformat") {
             writeln!(
                 out,
-                "mod tiff {{\n{}\n}}\nmod parquet {{\n{}\n}}\nmod netcdf {{\n{}\n}}",
+                "mod tiff {{\n{}\n}}\nmod parquet {{\n{}\n}}\nmod netcdf {{\n{}\n}}\nmod hdf5 {{\n{}\n}}",
                 include_str!("standard/tiff.rs"),
                 include_str!("standard/parquet.rs"),
-                include_str!("standard/netcdf.rs")
+                include_str!("standard/netcdf.rs"),
+                include_str!("standard/hdf5.rs")
             )
             .unwrap();
         }
