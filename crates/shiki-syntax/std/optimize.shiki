@@ -807,10 +807,22 @@ fn vec_norm_free(a: Array[F64], active: Array[Bool]) -> F64 {
   vec_dot_free(a, a, active).sqrt()
 }
 
-fn check_box_inputs(x0: Array[F64], lower: Array[F64], upper: Array[F64]) -> Result[Unit, String] {
+// L-BFGS-B stores vectors only, so its limit is the size of a saved state:
+// at most 8 + 2 * 64 + 119 vectors, which must fit in an array of 2^24.
+const LBFGSB_MAX_DIM: Int = 65536
+// Seen points kept for the next iterations: 4096 numbers, but 10 to 512 points.
+fn lbfgsb_keep(n: Int) -> Int {
+  if n > 409 { 10 } else if n < 8 { 512 } else { 4096 / n }
+}
+// Points that one line search adds: it tries at most 54 steps along each of
+// its two directions and then replaces the best point.
+const LBFGSB_SEARCH_SEEN: Int = 109
+const CONSTRAINED_MAX_DIM: Int = 4096
+
+fn check_box_inputs(x0: Array[F64], lower: Array[F64], upper: Array[F64], limit: Int) -> Result[Unit, String] {
   let n = x0.len()
-  if n == 0 || n > 4096 {
-    return Err("optimization dimension must be in 1..=4096")
+  if n == 0 || n > limit {
+    return Err("optimization dimension must be in 1..=" + limit.to_string())
   }
   if lower.len() != n || upper.len() != n {
     return Err("bounds must match initial point dimension")
@@ -825,6 +837,94 @@ fn check_box_inputs(x0: Array[F64], lower: Array[F64], upper: Array[F64]) -> Res
   Ok(())
 }
 
+// Identify binding (active) box constraints at x (Bertsekas active-set margin).
+fn lbfgsb_active(x: Array[F64], g: Array[F64], lower: Array[F64], upper: Array[F64], pg: F64) -> Array[Bool] {
+  let mut active: Array[Bool] = []
+  for i in 0..<x.len() {
+    let eps_b = (1e-12 * (1.0 + x[i].abs())).min(pg)
+    let fixed = lower[i] == upper[i]
+    let at_lo = x[i] <= lower[i] + eps_b && g[i] > 0.0
+    let at_hi = x[i] >= upper[i] - eps_b && g[i] < 0.0
+    active = active.push(fixed || at_lo || at_hi)
+  }
+  active
+}
+
+// Two-loop L-BFGS recursion restricted to the free variables. The flag tells
+// whether the direction uses the history instead of projected steepest descent.
+fn lbfgsb_direction(
+  g: Array[F64],
+  active: Array[Bool],
+  s_hist: Array[Array[F64]],
+  y_hist: Array[Array[F64]],
+) -> (Array[F64], Bool) {
+  let n = g.len()
+  let m = s_hist.len()
+  let mut q: Array[F64] = []
+  for i in 0..<n {
+    q = q.push(if active[i] { 0.0 } else { g[i] })
+  }
+  let mut rhos: Array[F64] = []
+  let mut alphas: Array[F64] = []
+  for _ in 0..<m {
+    rhos = rhos.push(0.0)
+    alphas = alphas.push(0.0)
+  }
+  let mut gamma = 1.0
+  let mut has_gamma = false
+  let mut k = m - 1
+  while k >= 0 {
+    let sk = s_hist[k]
+    let yk = y_hist[k]
+    let sy = vec_dot_free(sk, yk, active)
+    let sn = vec_norm_free(sk, active)
+    let yn = vec_norm_free(yk, active)
+    if sy > 1e-14 * sn * yn && yn > 0.0 {
+      let rho = 1.0 / sy
+      rhos[k] = rho
+      let a = rho * vec_dot_free(sk, q, active)
+      alphas[k] = a
+      for i in 0..<n {
+        if !active[i] { q[i] -= a * yk[i] }
+      }
+      if !has_gamma {
+        gamma = (sy / (yn * yn)).clamp(1e-12, 1e12)
+        has_gamma = true
+      }
+    }
+    k -= 1
+  }
+  let mut r: Array[F64] = []
+  for i in 0..<n {
+    r = r.push(if active[i] { 0.0 } else { gamma * q[i] })
+  }
+  for j in 0..<m {
+    let rho = rhos[j]
+    if rho > 0.0 {
+      let sj = s_hist[j]
+      let yj = y_hist[j]
+      let b = rho * vec_dot_free(yj, r, active)
+      let coeff = alphas[j] - b
+      for i in 0..<n {
+        if !active[i] { r[i] += sj[i] * coeff }
+      }
+    }
+  }
+
+  let mut d: Array[F64] = []
+  for i in 0..<n {
+    d = d.push(if active[i] { 0.0 } else { -r[i] })
+  }
+  let mut used_lbfgs = m > 0
+  if vec_dot(g, d) >= 0.0 {
+    used_lbfgs = false
+    for i in 0..<n {
+      d[i] = if active[i] { 0.0 } else { -g[i] }
+    }
+  }
+  (d, used_lbfgs)
+}
+
 // Core Bertsekas-projected two-loop L-BFGS-B solver.
 // Returns (x, fx, pg_inf, iterations, converged).
 fn lbfgsb_core(
@@ -837,7 +937,7 @@ fn lbfgsb_core(
   max_iter: Int,
   history: Int,
 ) -> Result[(Array[F64], F64, F64, Int, Bool), String] {
-  check_box_inputs(x0, lower, upper)?
+  check_box_inputs(x0, lower, upper, LBFGSB_MAX_DIM)?
   let n = x0.len()
   let mut x = project_box(x0, lower, upper)
   let (fx0, g0) = eval_vg(x)?
@@ -862,80 +962,10 @@ fn lbfgsb_core(
     }
     used = iter
 
-    // Identify binding (active) box constraints at x (Bertsekas active-set margin).
-    let mut active: Array[Bool] = []
-    for i in 0..<n {
-      let eps_b = (1e-12 * (1.0 + x[i].abs())).min(pg)
-      let fixed = lower[i] == upper[i]
-      let at_lo = x[i] <= lower[i] + eps_b && g[i] > 0.0
-      let at_hi = x[i] >= upper[i] - eps_b && g[i] < 0.0
-      active = active.push(fixed || at_lo || at_hi)
-    }
-
-    // Two-loop L-BFGS recursion restricted to the free variables.
-    let m = s_hist.len()
-    let mut q: Array[F64] = []
-    for i in 0..<n {
-      q = q.push(if active[i] { 0.0 } else { g[i] })
-    }
-    let mut rhos: Array[F64] = []
-    let mut alphas: Array[F64] = []
-    for _ in 0..<m {
-      rhos = rhos.push(0.0)
-      alphas = alphas.push(0.0)
-    }
-    let mut gamma = 1.0
-    let mut has_gamma = false
-    let mut k = m - 1
-    while k >= 0 {
-      let sk = s_hist[k]
-      let yk = y_hist[k]
-      let sy = vec_dot_free(sk, yk, active)
-      let sn = vec_norm_free(sk, active)
-      let yn = vec_norm_free(yk, active)
-      if sy > 1e-14 * sn * yn && yn > 0.0 {
-        let rho = 1.0 / sy
-        rhos[k] = rho
-        let a = rho * vec_dot_free(sk, q, active)
-        alphas[k] = a
-        for i in 0..<n {
-          if !active[i] { q[i] -= a * yk[i] }
-        }
-        if !has_gamma {
-          gamma = (sy / (yn * yn)).clamp(1e-12, 1e12)
-          has_gamma = true
-        }
-      }
-      k -= 1
-    }
-    let mut r: Array[F64] = []
-    for i in 0..<n {
-      r = r.push(if active[i] { 0.0 } else { gamma * q[i] })
-    }
-    for j in 0..<m {
-      let rho = rhos[j]
-      if rho > 0.0 {
-        let sj = s_hist[j]
-        let yj = y_hist[j]
-        let b = rho * vec_dot_free(yj, r, active)
-        let coeff = alphas[j] - b
-        for i in 0..<n {
-          if !active[i] { r[i] += sj[i] * coeff }
-        }
-      }
-    }
-
-    let mut d: Array[F64] = []
-    for i in 0..<n {
-      d = d.push(if active[i] { 0.0 } else { -r[i] })
-    }
-    let mut used_lbfgs = m > 0
-    if vec_dot(g, d) >= 0.0 {
-      used_lbfgs = false
-      for i in 0..<n {
-        d[i] = if active[i] { 0.0 } else { -g[i] }
-      }
-    }
+    let active = lbfgsb_active(x, g, lower, upper, pg)
+    let (d0, quasi) = lbfgsb_direction(g, active, s_hist, y_hist)
+    let mut d = d0
+    let mut used_lbfgs = quasi
 
     // Projected Armijo backtracking line search along x(alpha) = proj(x + alpha * d).
     let mut accepted = false
@@ -1178,6 +1208,618 @@ pub fn lbfgsb_with_grad(
   OptResult.try_from(x, fx, iters)
 }
 
+// --- Step-by-step L-BFGS-B (ADR 0374) ---
+//
+// The solver asks for one evaluation at a time and never calls the objective
+// itself, so the caller may print, wait, retry or save between evaluations.
+// Iterates equal those of `lbfgsb_with_grad` bit for bit.
+
+/// The last accepted point of an L-BFGS-B run. No point accepted earlier has
+/// a lower value. `grad_norm` is `max_i |proj(x_i - g_i) - x_i|`, `evaluations` counts
+/// the values given to `lbfgsb_advance`, and `stop_reason` is `None` only when
+/// the run converged.
+pub struct LbfgsbOutcome {
+  pub x: Array[F64],
+  pub value: F64,
+  pub grad_norm: F64,
+  pub iterations: Int,
+  pub evaluations: Int,
+  pub stop_reason: Option[String],
+}
+
+impl LbfgsbOutcome {
+  pub fn converged(self: Self) -> Bool { self.stop_reason.is_none() }
+}
+
+// What the pending evaluation is for.
+const LBFGSB_INITIAL: Int = 0
+const LBFGSB_SEARCH: Int = 1
+const LBFGSB_EXPAND: Int = 2
+const LBFGSB_BISECT: Int = 3
+
+const LBFGSB_SEARCH_TRIES: Int = 60
+const LBFGSB_EXPAND_TRIES: Int = 16
+const LBFGSB_BISECT_TRIES: Int = 12
+// The most evaluations in one iteration: 54 steps along each direction, then
+// the expansion and the bisection.
+const LBFGSB_SEARCH_EVALS: Int = 136
+
+// The largest finite F64, so that a saved state has finite numbers only.
+const LBFGSB_FAILED: F64 = 1.7976931348623157e308
+
+/// A paused L-BFGS-B run that waits for the value and gradient at `point()`.
+/// It is an ordinary value: advancing it leaves the original usable.
+pub struct LbfgsbState {
+  lower: Array[F64],
+  upper: Array[F64],
+  tol: F64,
+  max_iter: Int,
+  history: Int,
+  phase: Int,
+  iteration: Int,
+  evaluations: Int,
+  // The point where the current line search starts, and its direction.
+  x: Array[F64],
+  value: F64,
+  grad: Array[F64],
+  direction: Array[F64],
+  quasi: Bool,
+  s_hist: Array[Array[F64]],
+  y_hist: Array[Array[F64]],
+  // The pending evaluation. `low` and `high` bracket it after the first step.
+  trial: Array[F64],
+  clipped: Bool,
+  step: F64,
+  tries: Int,
+  low: F64,
+  high: F64,
+  // The best point accepted so far; equal to `x` until a trial is accepted.
+  best_x: Array[F64],
+  best_value: F64,
+  best_grad: Array[F64],
+  // Evaluated points that cannot be accepted now, with their values
+  // (LBFGSB_FAILED for a failed evaluation), so that they are not asked for
+  // again.
+  seen: Array[Array[F64]],
+  seen_values: Array[F64],
+}
+
+/// A saved `LbfgsbState`. All numbers are finite, so any data format that
+/// keeps `Int` and `F64` exactly, such as JSON, can store it. Infinite bounds
+/// are flags in `counts`.
+pub struct LbfgsbSnapshot {
+  pub counts: Array[Int],
+  pub numbers: Array[F64],
+}
+
+pub enum LbfgsbStep {
+  /// Evaluate the objective and its gradient here, then advance the state.
+  Evaluate(Array[F64], LbfgsbState),
+  Converged(LbfgsbOutcome),
+  /// Ended early, with the last accepted point and the reason.
+  Stopped(LbfgsbOutcome, String),
+}
+
+/// Prepare a run. Nothing is evaluated; the first point to evaluate is
+/// `state.point()`, which is `x0` moved into the box.
+pub fn lbfgsb_start(
+  x0: Array[F64],
+  lower: Array[F64],
+  upper: Array[F64],
+  opts: LbfgsbOptions,
+) -> Result[LbfgsbState, String] {
+  check_box_inputs(x0, lower, upper, LBFGSB_MAX_DIM)?
+  if !opts.tol.is_finite() {
+    return Err("tol must be finite")
+  }
+  let x = project_box(x0, lower, upper)
+  let zeros = Array.filled(x.len(), 0.0)
+  Ok(LbfgsbState {
+    lower,
+    upper,
+    tol: opts.tol,
+    max_iter: opts.max_iter,
+    history: opts.history,
+    phase: LBFGSB_INITIAL,
+    iteration: 0,
+    evaluations: 0,
+    x,
+    value: 0.0,
+    grad: zeros,
+    direction: zeros,
+    quasi: false,
+    s_hist: [],
+    y_hist: [],
+    trial: x,
+    clipped: false,
+    step: 1.0,
+    tries: 0,
+    low: 0.0,
+    high: 0.0,
+    best_x: x,
+    best_value: 0.0,
+    best_grad: zeros,
+    seen: [],
+    seen_values: [],
+  })
+}
+
+/// Give the value and gradient at `state.point()` and get the next step.
+///
+/// A non-finite value rejects the point and shortens the step; its gradient is
+/// not read, so `[]` will do. `Err` means that the call cannot be used: the
+/// gradient has the wrong length, or the initial point is not finite.
+pub fn lbfgsb_advance(state: LbfgsbState, value: F64, grad: Array[F64]) -> Result[LbfgsbStep, String] {
+  let finite = value.is_finite()
+  if finite && grad.len() != state.x.len() {
+    return Err("gradient dimension mismatch")
+  }
+  let mut usable = finite
+  if finite {
+    for g in grad { if !g.is_finite() { usable = false } }
+  }
+  let s = LbfgsbState { evaluations: state.evaluations + 1, ..state }
+  if s.phase == LBFGSB_INITIAL {
+    if !finite {
+      return Err("non-finite objective at the initial point")
+    }
+    if !usable {
+      return Err("non-finite gradient at the initial point")
+    }
+    return Ok(lbfgsb_iterate(LbfgsbState { best_value: value, best_grad: grad, ..s }))
+  }
+  let enough = finite && value <= s.value + 1e-4 * lbfgsb_slope(s.grad, s.x, s.trial)
+  let better = enough && (s.phase == LBFGSB_SEARCH || value < s.best_value)
+  if better && !usable {
+    return Ok(lbfgsb_stopped(s, "non-finite gradient"))
+  }
+  if s.phase == LBFGSB_SEARCH {
+    if !better {
+      return Ok(lbfgsb_search(LbfgsbState { step: s.step * 0.5, tries: s.tries + 1, ..lbfgsb_reject(s, value) }))
+    }
+    let next = lbfgsb_accept(s, value, grad)
+    // Only a full step that met no bound may be too short.
+    let slope = vec_dot(s.grad, s.direction)
+    if s.step == 1.0 && !s.clipped && slope < 0.0 && lbfgsb_steep(next) {
+      return Ok(lbfgsb_expand(LbfgsbState { low: 1.0, tries: 0, ..next }))
+    }
+    return Ok(lbfgsb_finish(next))
+  }
+  if s.phase == LBFGSB_EXPAND {
+    if !better {
+      return Ok(lbfgsb_bisect(LbfgsbState { high: s.step, tries: 0, ..lbfgsb_reject(s, value) }))
+    }
+    let next = LbfgsbState { low: s.step, tries: s.tries + 1, ..lbfgsb_accept(s, value, grad) }
+    return Ok(if s.clipped || !lbfgsb_steep(next) { lbfgsb_finish(next) } else { lbfgsb_expand(next) })
+  }
+  if !better {
+    return Ok(lbfgsb_bisect(LbfgsbState { high: s.step, tries: s.tries + 1, ..lbfgsb_reject(s, value) }))
+  }
+  let next = LbfgsbState { low: s.step, tries: s.tries + 1, ..lbfgsb_accept(s, value, grad) }
+  Ok(if lbfgsb_steep(next) { lbfgsb_bisect(next) } else { lbfgsb_finish(next) })
+}
+
+fn lbfgsb_accept(s: LbfgsbState, value: F64, grad: Array[F64]) -> LbfgsbState {
+  LbfgsbState { best_x: s.trial, best_value: value, best_grad: grad, ..lbfgsb_note(s, s.best_x, s.best_value) }
+}
+
+fn lbfgsb_reject(s: LbfgsbState, value: F64) -> LbfgsbState {
+  lbfgsb_note(s, s.trial, if value.is_finite() { value } else { LBFGSB_FAILED })
+}
+
+fn lbfgsb_note(s: LbfgsbState, x: Array[F64], value: F64) -> LbfgsbState {
+  LbfgsbState { seen: s.seen.push(x), seen_values: s.seen_values.push(value), ..s }
+}
+
+fn lbfgsb_outcome(s: LbfgsbState, reason: Option[String]) -> LbfgsbOutcome {
+  LbfgsbOutcome {
+    x: s.best_x,
+    value: s.best_value,
+    grad_norm: lbfgsb_norm(s),
+    iterations: s.iteration,
+    evaluations: s.evaluations,
+    stop_reason: reason,
+  }
+}
+
+fn lbfgsb_stopped(s: LbfgsbState, reason: String) -> LbfgsbStep {
+  LbfgsbStep.Stopped(lbfgsb_outcome(s, Some(reason)), reason)
+}
+
+fn lbfgsb_finite(xs: Array[F64]) -> Bool {
+  for v in xs {
+    if !v.is_finite() {
+      return false
+    }
+  }
+  true
+}
+
+// The largest projected gradient component. A component whose x - g or bound
+// distance overflows counts as |g|, which it cannot exceed.
+fn lbfgsb_norm(s: LbfgsbState) -> F64 {
+  let pg = projected_grad_inf(s.best_x, s.best_grad, s.lower, s.upper)
+  if pg.is_finite() {
+    return pg
+  }
+  let mut mx = 0.0
+  for i in 0..<s.x.len() {
+    let g = s.best_grad[i]
+    let one = projected_grad_inf([s.best_x[i]], [g], [s.lower[i]], [s.upper[i]])
+    mx = mx.max(if one.is_finite() { one } else { g.abs() })
+  }
+  mx
+}
+
+// First-order change of the objective from x to the trial point.
+fn lbfgsb_slope(g: Array[F64], x: Array[F64], trial: Array[F64]) -> F64 {
+  let mut acc = 0.0
+  for i in 0..<x.len() { acc += g[i] * (trial[i] - x[i]) }
+  acc
+}
+
+// Whether the slope at the best point still falls too fast (weak Wolfe).
+fn lbfgsb_steep(s: LbfgsbState) -> Bool {
+  vec_dot(s.best_grad, s.direction) < 0.9 * vec_dot(s.grad, s.direction)
+}
+
+// The state that waits for x + step * d clamped to the box. `None` means that
+// the point need not be evaluated: it is not finite, it is no descent, it was
+// seen before, or no finite value could be low enough because the slope
+// overflows.
+fn lbfgsb_ask(s: LbfgsbState, phase: Int, step: F64) -> Option[LbfgsbState] {
+  let mut trial: Array[F64] = []
+  let mut clipped = false
+  for i in 0..<s.x.len() {
+    let raw = s.x[i] + step * s.direction[i]
+    let lo = s.lower[i]
+    let hi = s.upper[i]
+    if raw < lo || raw > hi { clipped = true }
+    trial = trial.push(if raw < lo { lo } else if raw > hi { hi } else { raw })
+  }
+  let slope = lbfgsb_slope(s.grad, s.x, trial)
+  if !slope.is_finite() || slope >= 0.0 || !lbfgsb_finite(trial) || trial == s.best_x {
+    return None
+  }
+  for old in s.seen { if old == trial {
+    return None
+  }
+  }
+  Some(LbfgsbState { phase, step, trial, clipped, ..s })
+}
+
+fn lbfgsb_evaluate(s: LbfgsbState) -> LbfgsbStep { LbfgsbStep.Evaluate(s.trial, s) }
+
+// Start the next iteration from the best point, unless the run is over.
+fn lbfgsb_iterate(s: LbfgsbState) -> LbfgsbStep {
+  let pg = lbfgsb_norm(s)
+  if pg <= s.tol {
+    return LbfgsbStep.Converged(lbfgsb_outcome(s, None))
+  }
+  if s.iteration >= s.max_iter {
+    return lbfgsb_stopped(s, "max_iter reached")
+  }
+  let active = lbfgsb_active(s.best_x, s.best_grad, s.lower, s.upper, pg)
+  let (direction, quasi) = lbfgsb_direction(s.best_grad, active, s.s_hist, s.y_hist)
+  // A point that failed only the sufficient decrease from the old start may
+  // pass from the new one, and so may an equal value once the required
+  // decrease rounds to zero. A point above the best value never will.
+  let mut seen: Array[Array[F64]] = []
+  let mut seen_values: Array[F64] = []
+  for i in 0..<s.seen.len() {
+    if s.seen_values[i] > s.best_value {
+      seen = seen.push(s.seen[i])
+      seen_values = seen_values.push(s.seen_values[i])
+    }
+  }
+  let keep = lbfgsb_keep(s.x.len())
+  if seen.len() > keep {
+    let from = seen.len() - keep
+    seen = seen.slice(from, seen.len()).unwrap_or([])
+    seen_values = seen_values.slice(from, seen_values.len()).unwrap_or([])
+  }
+  lbfgsb_search(LbfgsbState {
+    iteration: s.iteration + 1,
+    x: s.best_x,
+    value: s.best_value,
+    grad: s.best_grad,
+    direction,
+    quasi,
+    step: 1.0,
+    tries: 0,
+    low: 0.0,
+    high: 0.0,
+    seen,
+    seen_values,
+    ..s
+  })
+}
+
+// Projected Armijo backtracking, once more along steepest descent if the
+// quasi-Newton direction fails.
+fn lbfgsb_search(start: LbfgsbState) -> LbfgsbStep {
+  let mut s = start
+  while true {
+    let mut step = s.step
+    // A quasi-Newton direction that overflows is no use.
+    let mut tries = if lbfgsb_finite(s.direction) { s.tries } else { LBFGSB_SEARCH_TRIES }
+    while tries < LBFGSB_SEARCH_TRIES && step >= 1e-16 {
+      if let Some(next) = lbfgsb_ask(s, LBFGSB_SEARCH, step) {
+        return lbfgsb_evaluate(LbfgsbState { tries, ..next })
+      }
+      step *= 0.5
+      tries += 1
+    }
+    if !s.quasi { break }
+    let pg = lbfgsb_norm(s)
+    let active = lbfgsb_active(s.x, s.grad, s.lower, s.upper, pg)
+    let mut direction: Array[F64] = []
+    for i in 0..<s.x.len() { direction = direction.push(if active[i] { 0.0 } else { -s.grad[i] }) }
+    s = LbfgsbState { direction, quasi: false, s_hist: [], y_hist: [], step: 1.0, tries: 0, ..s }
+  }
+  // Rounding can hide any further decrease close to the solution.
+  let pg = lbfgsb_norm(s)
+  if pg <= 10.0 * s.tol {
+    return LbfgsbStep.Converged(lbfgsb_outcome(s, None))
+  }
+  lbfgsb_stopped(s, "line search found no lower value")
+}
+
+// Double the step while the objective keeps falling steeply.
+fn lbfgsb_expand(s: LbfgsbState) -> LbfgsbStep {
+  if s.tries >= LBFGSB_EXPAND_TRIES {
+    return lbfgsb_finish(s)
+  }
+  let step = s.low * 2.0
+  match lbfgsb_ask(s, LBFGSB_EXPAND, step) {
+    Some(next) => lbfgsb_evaluate(next),
+    None => lbfgsb_bisect(LbfgsbState { high: step, tries: 0, ..s }),
+  }
+}
+
+fn lbfgsb_bisect(s: LbfgsbState) -> LbfgsbStep {
+  let mut high = s.high
+  let mut tries = s.tries
+  while tries < LBFGSB_BISECT_TRIES {
+    let mid = 0.5 * (s.low + high)
+    if let Some(next) = lbfgsb_ask(s, LBFGSB_BISECT, mid) {
+      return lbfgsb_evaluate(LbfgsbState { high, tries, ..next })
+    }
+    high = mid
+    tries += 1
+  }
+  lbfgsb_finish(s)
+}
+
+// Record the curvature of the accepted step and go on from there.
+fn lbfgsb_finish(s: LbfgsbState) -> LbfgsbStep {
+  let ds = vec_add_scaled(s.best_x, s.x, -1.0)
+  let dy = vec_add_scaled(s.best_grad, s.grad, -1.0)
+  if !(vec_dot(ds, dy) > 1e-14 * vec_norm(ds) * vec_norm(dy)) {
+    return lbfgsb_iterate(s)
+  }
+  let mut s_hist = s.s_hist
+  let mut y_hist = s.y_hist
+  if s_hist.len() >= s.history {
+    s_hist = s_hist.slice(1, s_hist.len()).unwrap_or([])
+    y_hist = y_hist.slice(1, y_hist.len()).unwrap_or([])
+  }
+  lbfgsb_iterate(LbfgsbState { s_hist: s_hist.push(ds), y_hist: y_hist.push(dy), ..s })
+}
+
+// The first two counts name the layout below.
+const LBFGSB_FORMAT: Int = 374
+const LBFGSB_VERSION: Int = 1
+const LBFGSB_COUNTS: Int = 13
+const LBFGSB_SCALARS: Int = 6
+
+impl LbfgsbState {
+  /// The point whose value and gradient the run waits for.
+  pub fn point(self: Self) -> Array[F64] { self.trial }
+
+  /// End the run here and keep the last accepted point. `None` before the
+  /// first evaluation.
+  pub fn stop(self: Self, reason: String) -> Option[LbfgsbOutcome] {
+    if self.phase == LBFGSB_INITIAL { None } else { Some(lbfgsb_outcome(self, Some(reason))) }
+  }
+
+  /// The whole state as plain data, options included. `lbfgsb_restore` gives
+  /// back a state that continues exactly like this one.
+  pub fn save(self: Self) -> LbfgsbSnapshot {
+    let mut counts = [
+      LBFGSB_FORMAT,
+      LBFGSB_VERSION,
+      self.x.len(),
+      self.s_hist.len(),
+      self.seen.len(),
+      self.max_iter,
+      self.history,
+      self.phase,
+      self.iteration,
+      self.evaluations,
+      if self.quasi { 1 } else { 0 },
+      if self.clipped { 1 } else { 0 },
+      self.tries,
+    ]
+    let mut numbers = [self.tol, self.value, self.step, self.low, self.high, self.best_value]
+    for bounds in [self.lower, self.upper] {
+      for v in bounds {
+        counts = counts.push(if v.is_finite() { 0 } else { 1 })
+        numbers = numbers.push(if v.is_finite() { v } else { 0.0 })
+      }
+    }
+    let vectors = [self.x, self.grad, self.direction, self.trial, self.best_x, self.best_grad]
+    for group in [vectors, self.s_hist, self.y_hist, self.seen, [self.seen_values]] {
+      for row in group {
+        for v in row { numbers = numbers.push(v) }
+      }
+    }
+    LbfgsbSnapshot { counts, numbers }
+  }
+}
+
+/// Rebuild a state from `save()`. Data that was cut or has values out of range
+/// gives `Err`.
+pub fn lbfgsb_restore(saved: LbfgsbSnapshot) -> Result[LbfgsbState, String] {
+  let bad: Result[LbfgsbState, String] = Err("invalid L-BFGS-B state")
+  let counts = saved.counts
+  let numbers = saved.numbers
+  if counts.len() < LBFGSB_COUNTS || counts[0] != LBFGSB_FORMAT || counts[1] != LBFGSB_VERSION {
+    return bad
+  }
+  let n = counts[2]
+  let m = counts[3]
+  let r = counts[4]
+  if n < 1 || n > LBFGSB_MAX_DIM || m < 0 || m > 64 || r < 0 || r > LBFGSB_SEARCH_SEEN + lbfgsb_keep(n) {
+    return bad
+  }
+  let rows = 8 + 2 * m + r
+  if counts.len() != LBFGSB_COUNTS + 2 * n || numbers.len() != LBFGSB_SCALARS + n * rows + r {
+    return bad
+  }
+  for v in numbers {
+    if !v.is_finite() {
+      return bad
+    }
+  }
+  for i in 10..<counts.len() {
+    if i != 12 && counts[i] != 0 && counts[i] != 1 {
+      return bad
+    }
+  }
+  let opts = LbfgsbOptions.try_from(numbers[0], counts[5], counts[6])?
+  let mut vectors: Array[Array[F64]] = []
+  for k in 0..<rows {
+    let from = LBFGSB_SCALARS + k * n
+    vectors = vectors.push(numbers.slice(from, from + n).unwrap_or([]))
+  }
+  let mut lower = vectors[0]
+  let mut upper = vectors[1]
+  for i in 0..<n {
+    if counts[LBFGSB_COUNTS + i] == 1 { lower[i] = -1.0 / 0.0 }
+    if counts[LBFGSB_COUNTS + n + i] == 1 { upper[i] = 1.0 / 0.0 }
+  }
+  check_box_inputs(vectors[2], lower, upper, LBFGSB_MAX_DIM)?
+  let state = LbfgsbState {
+    lower,
+    upper,
+    tol: opts.tol,
+    max_iter: opts.max_iter,
+    history: opts.history,
+    phase: counts[7],
+    iteration: counts[8],
+    evaluations: counts[9],
+    x: vectors[2],
+    value: numbers[1],
+    grad: vectors[3],
+    direction: vectors[4],
+    quasi: counts[10] == 1,
+    s_hist: vectors.slice(8, 8 + m).unwrap_or([]),
+    y_hist: vectors.slice(8 + m, 8 + 2 * m).unwrap_or([]),
+    trial: vectors[5],
+    clipped: counts[11] == 1,
+    step: numbers[2],
+    tries: counts[12],
+    low: numbers[3],
+    high: numbers[4],
+    best_x: vectors[6],
+    best_value: numbers[5],
+    best_grad: vectors[7],
+    seen: vectors.slice(8 + 2 * m, rows).unwrap_or([]),
+    seen_values: numbers.slice(numbers.len() - r, numbers.len()).unwrap_or([]),
+  }
+  let valid = if state.phase == LBFGSB_INITIAL {
+    // Nothing has happened yet, so only one state is possible.
+    lbfgsb_start(state.x, lower, upper, opts)?.save() == saved
+  } else {
+    lbfgsb_pending(state)
+  }
+  if valid { Ok(state) } else { bad }
+}
+
+// Whether a run could be waiting in this state after its first evaluation.
+fn lbfgsb_pending(s: LbfgsbState) -> Bool {
+  // Every iteration needs an evaluation and adds at most one curvature pair.
+  // The upper bound keeps the counter far from overflow.
+  if s.iteration < 1 || s.iteration > s.max_iter || s.evaluations < s.iteration || s.evaluations > 1 + LBFGSB_SEARCH_EVALS * s.iteration {
+    return false
+  }
+  if s.s_hist.len() > s.history || s.s_hist.len() >= s.iteration || s.seen.len() >= s.evaluations {
+    return false
+  }
+  if project_box(s.x, s.lower, s.upper) != s.x || project_box(s.best_x, s.lower, s.upper) != s.best_x {
+    return false
+  }
+  let bracket = if s.phase == LBFGSB_SEARCH {
+    let fresh = s.best_x == s.x && s.best_value == s.value && s.best_grad == s.grad
+    fresh && s.low == 0.0 && s.high == 0.0 && lbfgsb_doubled(s.step, s.tries, LBFGSB_SEARCH_TRIES) == 1.0 && s.step >= 1e-16
+  } else if s.phase == LBFGSB_EXPAND {
+    s.high == 0.0 && s.step == 2.0 * s.low && lbfgsb_doubled(1.0, s.tries, LBFGSB_EXPAND_TRIES) == s.low
+  } else {
+    let tried = s.tries >= 0 && s.tries < LBFGSB_BISECT_TRIES
+    s.phase == LBFGSB_BISECT && tried && s.low >= 1.0 && s.low < s.high && s.high <= 65536.0 && s.step == 0.5 * (s.low + s.high)
+  }
+  if !bracket || !(s.best_value <= s.value) {
+    return false
+  }
+  // The pending point must be the one that the solver asks for from here,
+  // which also puts it inside the box.
+  match lbfgsb_ask(s, s.phase, s.step) {
+    Some(next) => next.trial == s.trial && next.clipped == s.clipped,
+    None => false,
+  }
+}
+
+// x * 2^times, or 0 unless 0 <= times < limit.
+fn lbfgsb_doubled(x: F64, times: Int, limit: Int) -> F64 {
+  if times < 0 || times >= limit {
+    return 0.0
+  }
+  let mut out = x
+  for _ in 0..<times { out *= 2.0 }
+  out
+}
+
+/// Bound-constrained L-BFGS-B with one callback for the value and gradient.
+///
+/// The callback may have any effects and gives both results in one call. A
+/// non-finite value shortens the step. After the first evaluation, a failure
+/// ends the run with the last accepted point: read `converged()` and
+/// `stop_reason`. `Err` is left for invalid input and a failed first
+/// evaluation. `evaluations` counts every callback that returned `Ok`.
+pub fn lbfgsb_with_value_and_grad(
+  f: fn(Array[F64]) -> Result[(F64, Array[F64]), String] effects { | e },
+  x0: Array[F64],
+  lower: Array[F64],
+  upper: Array[F64],
+  opts: LbfgsbOptions,
+) -> Result[LbfgsbOutcome, String] effects { | e } {
+  let mut state = lbfgsb_start(x0, lower, upper, opts)?
+  while true {
+    let (value, grad) = match f(state.point()) {
+      Ok(pair) => pair,
+      Err(reason) => {
+        return state.stop(reason).ok_or(reason)
+      },
+    }
+    match lbfgsb_advance(state, value, grad) {
+      Ok(LbfgsbStep.Evaluate(_, next)) => { state = next },
+      Ok(LbfgsbStep.Converged(outcome)) => {
+        return Ok(outcome)
+      },
+      Ok(LbfgsbStep.Stopped(outcome, _)) => {
+        return Ok(outcome)
+      },
+      Err(reason) => {
+        // The state is unchanged, but the callback did finish.
+        let tried = LbfgsbState { evaluations: state.evaluations + 1, ..state }
+        return tried.stop(reason).ok_or(reason)
+      },
+    }
+  }
+  unreachable()
+}
+
 fn constrained_core(
   f: fn(Array[F64]) -> F64,
   grad_f_eval: fn(Array[F64]) -> Result[(F64, Array[F64]), String],
@@ -1190,7 +1832,7 @@ fn constrained_core(
   upper: Array[F64],
   opts: ConstrainedOptions,
 ) -> Result[ConstrainedResult, String] {
-  check_box_inputs(x0, lower, upper)?
+  check_box_inputs(x0, lower, upper, CONSTRAINED_MAX_DIM)?
   let n = x0.len()
   let m_eq = eq.len()
   let m_ineq = ineq.len()
@@ -1457,6 +2099,8 @@ pub fn hypervolume_2d(values: Array[Array[F64]], reference: Array[F64]) -> Resul
       height = row[1]
     }
   }
-  if !area.is_finite() { return Err("hypervolume overflow") }
+  if !area.is_finite() {
+    return Err("hypervolume overflow")
+  }
   Ok(area)
 }

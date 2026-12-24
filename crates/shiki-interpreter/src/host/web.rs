@@ -37,7 +37,18 @@ fn limited_payload(input: &Value, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn validate_host_header(val: &str) -> Result<HeaderValue> {
+    if val.is_empty() || val.len() > 1024 || val.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("invalid Host header".into());
+    }
+    Ok(HeaderValue::from_str(val)?)
+}
+
 fn headers(input: &Value) -> Result<HeaderMap> {
+    headers_with_host(input, false)
+}
+
+fn headers_with_host(input: &Value, allow_host: bool) -> Result<HeaderMap> {
     let pairs = array(input);
     if pairs.len() > 100 {
         return Err("too many HTTP headers".into());
@@ -55,11 +66,20 @@ fn headers(input: &Value) -> Result<HeaderMap> {
             return Err("HTTP headers exceed 64 KiB".into());
         }
         let name = HeaderName::from_bytes(key.as_bytes())?;
+        if name.as_str() == "host" {
+            if !allow_host {
+                return Err("reserved HTTP header".into());
+            }
+            if output.contains_key(HOST) {
+                return Err("duplicate Host header".into());
+            }
+            output.insert(HOST, validate_host_header(val)?);
+            continue;
+        }
         // The transport owns the destination, frame boundaries and upgrades.
         if matches!(
             name.as_str(),
-            "host"
-                | "content-length"
+            "content-length"
                 | "transfer-encoding"
                 | "connection"
                 | "proxy-connection"
@@ -128,11 +148,22 @@ fn supported_method(method: &str) -> bool {
 
 /// An outgoing request whose body may be up to `limit` bytes: the policy's
 /// body_limit when it is set (ADR 0069), otherwise 64 KiB.
+#[cfg(feature = "http3")]
 pub(super) fn limited_outgoing(
     authority: &str,
     args: &[Value],
     scheme: Option<&str>,
     limit: usize,
+) -> Result<Request<Vec<u8>>> {
+    limited_outgoing_with_host(authority, args, scheme, limit, false)
+}
+
+fn limited_outgoing_with_host(
+    authority: &str,
+    args: &[Value],
+    scheme: Option<&str>,
+    limit: usize,
+    allow_host: bool,
 ) -> Result<Request<Vec<u8>>> {
     let path = text(&args[1]);
     if !path.starts_with('/') || path.contains('#') || path.len() > LIMIT {
@@ -154,8 +185,8 @@ pub(super) fn limited_outgoing(
         .method(method)
         .uri(target)
         .body(limited_payload(&args[3], limit)?)?;
-    *request.headers_mut() = headers(&args[2])?;
-    if scheme.is_none() {
+    *request.headers_mut() = headers_with_host(&args[2], allow_host && scheme.is_none())?;
+    if scheme.is_none() && !request.headers().contains_key(HOST) {
         request
             .headers_mut()
             .insert(HOST, HeaderValue::from_str(authority)?);
@@ -207,6 +238,7 @@ struct Client {
     driver: AbortHandle,
     closed: AtomicBool,
     authority: String,
+    allow_host: bool,
 }
 
 impl Drop for Client {
@@ -216,7 +248,7 @@ impl Drop for Client {
 }
 
 impl Client {
-    async fn handshake<T>(stream: T, authority: String, h2: bool) -> Result<Self>
+    async fn handshake<T>(stream: T, authority: String, h2: bool, allow_host: bool) -> Result<Self>
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -242,6 +274,7 @@ impl Client {
             driver,
             closed: AtomicBool::new(false),
             authority,
+            allow_host,
         })
     }
 
@@ -250,8 +283,14 @@ impl Client {
             return Err("HTTP client closed".into());
         }
         let h2 = matches!(self.sender, Sender::Two(_));
-        let req = limited_outgoing(&self.authority, args, h2.then_some("https"), send_limit)?
-            .map(|v| Full::new(Bytes::from(v)));
+        let req = limited_outgoing_with_host(
+            &self.authority,
+            args,
+            h2.then_some("https"),
+            send_limit,
+            self.allow_host && !h2,
+        )?
+        .map(|v| Full::new(Bytes::from(v)));
         let response = match &self.sender {
             Sender::One(lock) => {
                 let mut sender = lock.lock().await;
@@ -281,7 +320,13 @@ impl Policy {
             if !self.network.contains(&addr) {
                 return Err(format!("permission denied: {op}").into());
             }
-            Client::handshake(TcpStream::connect(addr).await?, addr.to_string(), false).await
+            Client::handshake(
+                TcpStream::connect(addr).await?,
+                addr.to_string(),
+                false,
+                true,
+            )
+            .await
         } else {
             let name = text(&args[0]);
             let addr = text(&args[1]).parse::<SocketAddr>()?;
@@ -295,7 +340,7 @@ impl Policy {
             } else {
                 format!("{name}:{}", addr.port())
             };
-            Client::handshake(stream, authority, h2).await
+            Client::handshake(stream, authority, h2, false).await
         }
     }
 

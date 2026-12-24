@@ -204,6 +204,12 @@ fn compile_verified_internal(
             feature: "extern C requires native AOT",
         }));
     }
+    if let Some(span) = verified.program().provider_call() {
+        return Err(Rejection::Unsupported(Unsupported {
+            span,
+            feature: "provider call",
+        }));
+    }
     let lowered = Instant::now();
     let mut builder = JITBuilder::with_flags(
         &[(

@@ -89,6 +89,57 @@ pub struct Program<F> {
     pub functions: Vec<F>,
 }
 
+impl Program<core::Function> {
+    /// Where the first provider call is.
+    pub fn provider_call(&self) -> Option<Span> {
+        use intrinsic::Intrinsic::{DenseExchange, ProviderCall};
+        self.functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .find(|i| matches!(i.op, core::Op::Intrinsic(ProviderCall | DenseExchange, _)))
+            .map(|i| i.result.span)
+    }
+
+    /// The provider domains that the program can call. Inlining can move a
+    /// provider literal into user code. Its span still identifies the facade.
+    /// Ignore the domain checks of std.wire and unrelated strings in user
+    /// code, so that unused providers stay unlinked.
+    pub fn provider_domains(&self) -> std::collections::BTreeSet<&str> {
+        let facades: std::collections::BTreeSet<_> = self
+            .modules
+            .iter()
+            .filter(|m| m.name.starts_with("std.") && m.name != "std.wire")
+            .map(|m| m.span.file)
+            .collect();
+        self.functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .filter(|i| facades.contains(&i.result.span.file))
+            .filter_map(|i| match &i.op {
+                core::Op::Text(domain) => Some(domain.as_str()),
+                _ => None,
+            })
+            .filter(|domain| {
+                matches!(
+                    *domain,
+                    "crypto"
+                        | "calendar"
+                        | "pattern"
+                        | "formats"
+                        | "compress"
+                        | "binary"
+                        | "raster"
+                        | "exact"
+                        | "science"
+                        | "unicode"
+                )
+            })
+            .collect()
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Operation {
     pub item: Named,

@@ -1,8 +1,204 @@
 module std.hdf5
+import std.numpy as np
 import std.process
 import std.signal as signal
 
-// Native h5py adapter. Each complete command must be granted explicitly.
+// HDF5 files. `inspect` lists the groups, datasets, links and attributes and
+// `decode` reads one dataset, without Python (ADR 0379). Both work on bytes;
+// `inspect_file` and `read_dataset` go through the FileSystem effect and
+// policy. `Bridge` with `read` and `write` is the older h5py adapter.
+
+pub enum Kind {
+  H5Int8, H5Int16, H5Int32, H5Int64,
+  H5Uint8, H5Uint16, H5Uint32, H5Uint64,
+  H5Float16, H5Float32, H5Float64,
+  H5Text,
+  // A type that this module lists, but does not read.
+  H5Other,
+}
+
+// `values` holds every number as F64 in row-major order, and `integers` the
+// exact values of an integer type. `unsupported` is empty, or says why the
+// values are missing. The shape of a scalar is [].
+pub struct Attribute {
+  pub name: String,
+  pub kind: Kind,
+  pub shape: Array[Int],
+  pub values: Array[F64],
+  pub integers: Array[Int],
+  pub texts: Array[String],
+  pub unsupported: String,
+}
+
+pub struct Group {
+  pub path: String,
+  pub attributes: Array[Attribute],
+}
+
+// A dataset without its values. A maximum of -1 is an unlimited dimension.
+// `layout` is compact, contiguous, chunked or other, and `chunk` is empty
+// unless it is chunked.
+pub struct Info {
+  pub path: String,
+  pub kind: Kind,
+  pub shape: Array[Int],
+  pub maximum: Array[Int],
+  pub layout: String,
+  pub chunk: Array[Int],
+  pub filters: Array[String],
+  pub attributes: Array[Attribute],
+  pub unsupported: String,
+}
+
+// A link that is not followed. `kind` is soft, external or user, and an
+// external target is `file:path`.
+pub struct Link {
+  pub path: String,
+  pub kind: String,
+  pub target: String,
+}
+
+pub struct File {
+  pub version: Int,
+  pub groups: Array[Group],
+  pub datasets: Array[Info],
+  pub links: Array[Link],
+}
+
+pub struct Dataset {
+  pub path: String,
+  pub kind: Kind,
+  pub shape: Array[Int],
+  pub attributes: Array[Attribute],
+  pub values: Array[F64],
+  pub integers: Array[Int],
+  pub texts: Array[String],
+}
+
+type RawAttribute = (String, String, Array[Int], Array[F64], Array[Int], Array[String], String)
+type RawNode = (String, String, String, Array[Int], Array[Int], String, Array[Int], Array[String], Array[RawAttribute], String)
+
+fn kind_of(name: String) -> Kind {
+  match name {
+    "int8" => H5Int8,
+    "int16" => H5Int16,
+    "int32" => H5Int32,
+    "int64" => H5Int64,
+    "uint8" => H5Uint8,
+    "uint16" => H5Uint16,
+    "uint32" => H5Uint32,
+    "uint64" => H5Uint64,
+    "float16" => H5Float16,
+    "float32" => H5Float32,
+    "float64" => H5Float64,
+    "text" => H5Text,
+    _ => H5Other,
+  }
+}
+
+fn attributes_of(raw: Array[RawAttribute]) -> Array[Attribute] {
+  raw.iter().map(fn(a: RawAttribute) {
+    Attribute { name: a.0, kind: kind_of(a.1), shape: a.2, values: a.3, integers: a.4, texts: a.5, unsupported: a.6 }
+  }).collect()
+}
+
+pub fn inspect(data: Array[Int]) -> Result[File, String] {
+  let (version, nodes) = SciFormat.hdf5_inspect(data)?
+  let mut groups: Array[Group] = []
+  let mut datasets: Array[Info] = []
+  let mut links: Array[Link] = []
+  for n in nodes {
+    match n.1 {
+      "group" => { groups = groups.push(Group { path: n.0, attributes: attributes_of(n.8) }) },
+      "dataset" => {
+        datasets = datasets.push(Info {
+          path: n.0, kind: kind_of(n.2), shape: n.3, maximum: n.4, layout: n.5, chunk: n.6,
+          filters: n.7, attributes: attributes_of(n.8), unsupported: n.9,
+        })
+      },
+      // A named datatype has no contents to read.
+      "datatype" => (),
+      kind => { links = links.push(Link { path: n.0, kind: kind, target: n.9 }) },
+    }
+  }
+  Ok(File { version: version, groups: groups, datasets: datasets, links: links })
+}
+
+// Read one dataset by its path, such as "/run/positions".
+pub fn decode(data: Array[Int], path: String) -> Result[Dataset, String] {
+  let (n, values, integers, texts) = SciFormat.hdf5_decode(data, path)?
+  Ok(Dataset {
+    path: path, kind: kind_of(n.2), shape: n.3, attributes: attributes_of(n.8),
+    values: values, integers: integers, texts: texts,
+  })
+}
+
+pub async fn inspect_file(file: String) -> Result[File, String] effects { Async, FileSystem } {
+  inspect(await Fs.read_bytes(file)?)
+}
+
+pub async fn read_dataset(file: String, path: String) -> Result[Dataset, String] effects { Async, FileSystem } {
+  decode(await Fs.read_bytes(file)?, path)
+}
+
+fn attribute_named(all: Array[Attribute], name: String) -> Option[Attribute] {
+  all.iter().find(fn(a: Attribute) { a.name == name })
+}
+
+impl File {
+  pub fn dataset(self: Self, path: String) -> Result[Info, String] {
+    self.datasets.iter().find(fn(d: Info) { d.path == path }).ok_or("unknown HDF5 dataset: " + path)
+  }
+
+  pub fn group(self: Self, path: String) -> Result[Group, String] {
+    self.groups.iter().find(fn(g: Group) { g.path == path }).ok_or("unknown HDF5 group: " + path)
+  }
+
+  pub fn dataset_paths(self: Self) -> Array[String] {
+    self.datasets.iter().map(fn(d: Info) { d.path }).collect()
+  }
+}
+
+impl Group {
+  pub fn attribute(self: Self, name: String) -> Option[Attribute] { attribute_named(self.attributes, name) }
+}
+
+impl Info {
+  pub fn attribute(self: Self, name: String) -> Option[Attribute] { attribute_named(self.attributes, name) }
+}
+
+impl Attribute {
+  // The first element, which is the value of a scalar.
+  pub fn number(self: Self) -> Option[F64] { self.values.first() }
+  pub fn integer(self: Self) -> Option[Int] { self.integers.first() }
+  pub fn text(self: Self) -> Option[String] { self.texts.first() }
+}
+
+impl Dataset {
+  pub fn attribute(self: Self, name: String) -> Option[Attribute] { attribute_named(self.attributes, name) }
+
+  pub fn at(self: Self, index: Array[Int]) -> Result[F64, String] {
+    if index.len() != self.shape.len() {
+      return Err("index rank mismatch")
+    }
+    let mut pos = 0
+    for i in 0..<index.len() {
+      if index[i] < 0 || index[i] >= self.shape[i] {
+        return Err("index out of bounds")
+      }
+      pos = pos * self.shape[i] + index[i]
+    }
+    self.values.get(pos).ok_or("index out of bounds")
+  }
+
+  pub fn to_ndarray(self: Self) -> Result[np.NDArray, String] {
+    np.array(self.values, self.shape)
+  }
+}
+
+// ----- h5py adapter for one regular signal
+
+// Each complete command must be granted explicitly.
 pub struct Bridge {
   pub python: String,
   pub script: String,

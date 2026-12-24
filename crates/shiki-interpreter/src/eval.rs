@@ -522,7 +522,7 @@ impl Checked<'_> {
         }
         // Dropping the last handle also cleans up when evaluation panics.
         #[cfg(not(target_family = "wasm"))]
-        let temporaries = control.temporaries.clone();
+        let (temporaries, jobs) = (control.temporaries.clone(), control.jobs.clone());
         // Channel, lock and Task.sleep waits follow the policy (ADR 0136).
         #[cfg(not(target_family = "wasm"))]
         let control = crate::host::Control {
@@ -555,8 +555,10 @@ impl Checked<'_> {
             call_stack: Vec::new(),
         }
         .invoke(sig.function, vec![]);
-        // Every task scope has joined. Temporary entries the program did not
-        // remove go now, whether main returned, failed or called Cli.exit.
+        // Every task scope has joined. Children that still run end before the
+        // temporary entries they may use. Those the program did not remove go now, whether main returned, failed or called Cli.exit.
+        #[cfg(not(target_family = "wasm"))]
+        jobs.release();
         #[cfg(not(target_family = "wasm"))]
         temporaries.release();
         check_main_result(sig.function, &sig.result, value?)

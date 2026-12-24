@@ -1,0 +1,12 @@
+// ADR 0388: parse_svg accepts figures above the former limits of 65,536
+// marks and 1,048,576 points. Each gradient circle becomes 32 rings.
+import std.plot.export as ex
+
+fn dense() -> Result[Int, String] {
+  let head = "<svg width='25.4mm' height='25.4mm' viewBox='0 0 72 72'><defs><radialGradient id='g'><stop offset='0' stop-color='white'/><stop offset='1' stop-color='black'/></radialGradient></defs>"
+  Ok(ex.parse_svg(head + "<circle r='2' fill='url(#g)'/>".repeat(2100) + "</svg>")?.marks.len())
+}
+
+fn main() effects { Console } {
+  println(dense())
+}

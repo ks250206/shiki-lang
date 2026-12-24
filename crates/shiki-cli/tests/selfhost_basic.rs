@@ -4,6 +4,8 @@
 //! report the same message at the same position. The bundled interpreter that
 //! `auto` can fall back to never counts: each build asserts its route.
 #![cfg(not(target_family = "wasm"))]
+#[path = "support/normalization.rs"]
+mod normalization;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use std::{
@@ -47,6 +49,8 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "compress",
     "dispatch",
     "priorities",
+    "normalization",
+    "numeric_normalization",
 ];
 
 /// Programs whose first argument selects a case. Every case stops.
@@ -126,6 +130,119 @@ fn programs_match_the_interpreter() {
         let exe = build(dir, name);
         same(name, &run(Command::new(exe).current_dir(dir)), &expected);
     }
+}
+
+/// All 20,171 rows of the official conformance test, Hangul included, in a
+/// program that prints the number of wrong results (ADR 0385). The interpreter
+/// and native code share the tables, so there is no version to allow for.
+#[test]
+fn normalization_passes_the_official_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("rows.shiki"),
+        normalization::program(&normalization::rows()),
+    )
+    .unwrap();
+    let expected = interpreter(dir, "rows", &[]);
+    assert_eq!(text(&expected.stderr), "");
+    assert_eq!(text(&expected.stdout), "0\n");
+    let exe = build(dir, "rows");
+    same("rows", &run(Command::new(exe).current_dir(dir)), &expected);
+}
+
+/// Stage 2 writes the JavaScript of a package itself, and the provider call
+/// reaches the engine's `normalize` (ADR 0385).
+#[test]
+fn normalization_in_direct_javascript_matches_the_interpreter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let fixture = include_str!("fixtures/native_basic/normalization.shiki");
+    fs::write(dir.join("forms.shiki"), fixture).unwrap();
+    let expected = interpreter(dir, "forms", &[]);
+    let o = run(Command::new(compiler()).current_dir(dir).args([
+        "build",
+        "forms.shiki",
+        "--target",
+        "js",
+        "-o",
+        "forms.mjs",
+    ]));
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let node = run(Command::new("node").current_dir(dir).arg("forms.mjs"));
+    same("forms", &node, &expected);
+}
+
+/// The JIT has no providers. Stage 2 itself refuses the program with the code
+/// that the host driver uses, before the first line is printed.
+#[test]
+fn the_jit_refuses_a_program_that_normalizes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let fixture = include_str!("fixtures/native_basic/numeric_normalization.shiki");
+    fs::write(dir.join("mixed.shiki"), fixture).unwrap();
+    let trace = dir.join("trace");
+    let refused = |format: &[&str]| {
+        let _ = fs::remove_file(&trace);
+        let o = run(Command::new(compiler())
+            .current_dir(dir)
+            .args(["run", "mixed.shiki", "--target", "jit"])
+            .args(format)
+            .env("SHIKI_PIPELINE_TRACE", &trace));
+        assert_eq!((o.status.code(), &*text(&o.stdout)), (Some(1), ""));
+        let route = fs::read_to_string(&trace).unwrap();
+        for key in [
+            "\"actualRoute\":\"unsupported\"",
+            "\"reason\":\"core_unsupported\"",
+            "\"feature\":\"provider call\"",
+        ] {
+            assert!(route.contains(key), "{route}");
+        }
+        text(&o.stderr)
+    };
+    let plain = refused(&[]);
+    assert!(plain.contains(": error[SHK-B001]: "), "{plain}");
+    assert!(plain.contains("provider call"), "{plain}");
+    let json = refused(&["--format=json"]);
+    assert!(json.contains("\"code\":\"SHK-B001\""), "{json}");
+}
+
+/// The tables belong to a domain of their own in the archive.
+#[test]
+fn only_a_program_that_normalizes_links_the_tables() {
+    use object::{Object, ObjectSymbol, SymbolKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let linked = |name: &str, body: &str| {
+        let source = format!(
+            "import std.text\nimport std.bytes\nfn main() effects {{ Console }} {{ println({body}) }}\n"
+        );
+        fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
+        let binary = fs::read(build(dir, name)).unwrap();
+        // GNU ld --gc-sections removes every unreferenced section but can leave
+        // a zero-byte STT_FILE entry in .symtab/.strtab when another symbol in
+        // the same archive CGU is pulled in. Check live defined symbols when a
+        // symbol table is present, and fall back to scanning raw bytes on PE.
+        if let Ok(parsed) = object::File::parse(&*binary)
+            && parsed.symbols().next().is_some()
+        {
+            return parsed.symbols().any(|s| {
+                s.section_index().is_some()
+                    && s.kind() != SymbolKind::File
+                    && s.name().is_ok_and(|n| {
+                        n.contains("unicode_normalization")
+                            || n.contains("shiki_provider_v1_packet_unicode")
+                    })
+            });
+        }
+        let symbol = b"unicode_normalization";
+        binary.windows(symbol.len()).any(|w| w == symbol)
+    };
+    assert!(linked("used", r#"text.nfc("a").unwrap()"#));
+    assert!(!linked(
+        "other",
+        r#"bytes.base64([1]).unwrap() + text.to_snake_case("aB")"#
+    ));
 }
 
 #[test]

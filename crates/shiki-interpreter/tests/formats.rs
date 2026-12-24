@@ -27,6 +27,7 @@ const PRELUDE: &str = r#"import std.bytes
 import std.columnar
 import std.data as data
 import std.geo
+import std.hdf5
 import std.msgpack as mp
 import std.netcdf as nc
 import std.parquet as pq
@@ -90,6 +91,51 @@ fn ok(policy: Value, body: &str) {
 
 fn fixture_policy() -> Value {
     json!({ "read_root": fixtures() })
+}
+
+// ------------------------------------------------------------------ HDF5
+
+/// ADR 0379. `shiki-providers/tests/hdf5.rs` compares every value.
+#[test]
+fn hdf5_reads_h5py_files_without_python() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hdf5");
+    ok(
+        json!({ "read_root": root }),
+        r#"
+  for name in ["earliest.h5", "latest.h5"] {
+    let file = await hdf5.inspect_file(name)?
+    assert file.groups.iter().map(fn(g: hdf5.Group) { g.path }).collect() == ["/", "/run", "/run/frames", "/storage", "/types"]
+    let top = file.group("/")?
+    assert top.attribute("title").map(fn(a: hdf5.Attribute) { a.text() }) == Some(Some("水の軌跡"))
+    assert top.attribute("names").map(fn(a: hdf5.Attribute) { a.texts }) == Some(["O", "H", "水素"])
+    assert top.attribute("version").map(fn(a: hdf5.Attribute) { a.integers }) == Some([1, 2])
+    let info = file.dataset("/run/frames/positions")?
+    assert info.kind == hdf5.H5Float32 && info.layout == "chunked" && info.unsupported == ""
+    assert info.filters == ["shuffle", "deflate"] && info.chunk == [2, 2, 3]
+    assert file.dataset("/storage/growing")?.maximum == [-1, 4]
+
+    let x = await hdf5.read_dataset(name, "/run/frames/positions")?
+    assert x.shape == [5, 3, 3] && x.at([4, 2, 1])? == 3.375
+    assert x.to_ndarray()?.shape == [5, 3, 3]
+    assert err_has(x.at([0, 3, 0]), "out of bounds") && err_has(x.at([0]), "rank")
+    let big = await hdf5.read_dataset(name, "types/int64_be")?
+    assert big.integers == [-9223372036854775807 - 1, 1, 2, 9223372036854775807]
+    assert (await hdf5.read_dataset(name, "/types/symbols")?).texts == ["O", "H", "", "水"]
+    assert err_has(await hdf5.read_dataset(name, "/run"), "is not a dataset")
+    assert err_has(await hdf5.read_dataset(name, "/run/none"), "unknown HDF5 dataset: /run/none")
+  }
+  let file = await hdf5.inspect_file("unsupported.h5")?
+  assert file.links == [
+    hdf5.Link { path: "/external", kind: "external", target: "other.h5:/x" },
+    hdf5.Link { path: "/soft", kind: "soft", target: "/lzf" },
+  ]
+  assert file.dataset("/lzf")?.unsupported == "lzf compression is unsupported"
+  assert err_has(await hdf5.read_dataset("unsupported.h5", "/lzf"), "lzf compression is unsupported")
+  assert err_has(await hdf5.inspect_file("cycle.h5"), "links back to one of its parents")
+  assert err_has(hdf5.inspect([67, 68, 70, 1]), "HDF5 signature not found")
+  assert err_has(hdf5.inspect([256]), "byte outside 0..255")
+"#,
+    );
 }
 
 // ------------------------------------------------------------------ TIFF

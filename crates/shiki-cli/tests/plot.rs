@@ -294,3 +294,18 @@ fn scene_geometry_escaping_and_font_limits() {
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[test]
+fn parse_svg_reads_figures_above_the_former_limits() {
+    let result = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
+        .args(["run", "plot_dense.shiki", "--target", "interpreter"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim_end(),
+        "Ok(67200)",
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

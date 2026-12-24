@@ -74,6 +74,7 @@ export default defineConfig({
           translations: { en: 'Async, Concurrency & I/O' },
           items: [
             'guide/async',
+            'guide/process',
             'guide/serial',
             'guide/concurrency',
             'guide/http-server',

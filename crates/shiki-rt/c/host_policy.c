@@ -2,6 +2,9 @@
 // Native Core policy. Parse the complete document before opening any root.
 // Strings are decoded in place, so the document and the lists built from it
 // live until host_finish.
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #define MIB (1024u * 1024u)
 #define HOST_LIMIT 65536u
 enum { READ_ROOT, CREATE_ROOT, MODIFY_ROOT, ROOTS };
@@ -11,12 +14,22 @@ enum { READ_ROOT, CREATE_ROOT, MODIFY_ROOT, ROOTS };
 typedef struct HostName {
     struct HostName *next;
     const char *text, *value;
+    struct HostScope *scope; // an argument of `starts` below a directory
 } HostName;
+// A directory below which one value of a `starts` grant may vary (ADR 0376).
+typedef struct HostScope {
+    struct HostScope *next;
+    const char *path; // as written, relative to the policy
+    char *full;       // absolute and without symbolic links
+    int fd;
+} HostScope;
 typedef struct HostCommand {
     struct HostCommand *next;
     HostName *argv, *env;
     const char *cwd;
     int input; // whether the program may send standard input
+    HostScope *below, *output; // of a `starts` grant
+    U deadline_ms; // 0 stands for timeout_ms
 } HostCommand;
 typedef union HostBlock {
     union HostBlock *next;
@@ -28,7 +41,8 @@ typedef struct {
     U limit, timeout_ms, receive_limit;
     U facts, signals; // one bit per name of host_facts and host_signals
     HostName *environment;
-    HostCommand *processes, *spawns;
+    HostCommand *processes, *spawns, *starts;
+    HostScope *scopes;
     char *text;
     HostBlock *blocks;
 } HostPolicy;
@@ -55,6 +69,12 @@ static void *policy_alloc(HostPolicy *policy, size_t n) {
 }
 
 static void policy_free(HostPolicy *policy) {
+#ifndef _WIN32
+    for (HostScope *s = policy->scopes; s; s = s->next) {
+        if (s->fd >= 0) close(s->fd);
+        free(s->full);
+    }
+#endif
     while (policy->blocks) {
         HostBlock *next = policy->blocks->next;
         free(policy->blocks);
@@ -357,6 +377,72 @@ static int policy_spawns(char **p, PolicyScope *scope, U arg) {
     return policy_take(p, ']');
 }
 
+// {"within": DIRECTORY}: any path strictly below the directory. The program
+// passes it relative to the directory.
+static int policy_within(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    return (scope->policy->scopes->path = policy_string(p)) != NULL;
+}
+static HostScope *policy_scope(char **p, PolicyScope *scope) {
+    static const PolicyField fields[] = {{"within", policy_within, 0}, {NULL, NULL, 0}};
+    HostScope *s = policy_alloc(scope->policy, sizeof *s);
+    uint64_t seen;
+    if (!s) return NULL;
+    s->fd = -1;
+    s->next = scope->policy->scopes;
+    scope->policy->scopes = s;
+    return policy_fields(p, scope, fields, &seen) && seen ? s : NULL;
+}
+static int policy_scoped(char **p) {
+    *p += strspn(*p, " \n\r\t");
+    return **p == '{';
+}
+static int policy_start_argv(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    HostName **end = &scope->command->argv;
+    if (!policy_take(p, '[')) return 0;
+    do {
+        HostName *n = policy_alloc(scope->policy, sizeof *n);
+        if (!n) return 0;
+        // The program itself is one absolute path.
+        if (policy_scoped(p) && end != &scope->command->argv) n->scope = policy_scope(p, scope);
+        else n->text = policy_string(p);
+        if (!n->scope && (!n->text || (end == &scope->command->argv && *n->text != '/'))) return 0;
+        *end = n;
+        end = &n->next;
+    } while (policy_take(p, ','));
+    return policy_take(p, ']');
+}
+static int policy_start_cwd(char **p, PolicyScope *scope, U arg) {
+    if (!policy_scoped(p))
+        return policy_cwd(p, scope, arg) && (!*scope->command->cwd || *scope->command->cwd == '/');
+    return (scope->command->below = policy_scope(p, scope)) != NULL;
+}
+static int policy_start_output(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    return (scope->command->output = policy_scope(p, scope)) != NULL;
+}
+static int policy_start_deadline(char **p, PolicyScope *scope, U max) {
+    return policy_number(p, max, &scope->command->deadline_ms);
+}
+static int policy_starts(char **p, PolicyScope *scope, U arg) {
+    (void)arg;
+    static const PolicyField fields[] = {
+        {"argv", policy_start_argv, 0}, {"env", policy_env, 0},
+        {"cwd", policy_start_cwd, 0}, {"output", policy_start_output, 0},
+        {"timeout_ms", policy_start_deadline, 604800000}, {NULL, NULL, 0}
+    };
+    HostCommand **end = &scope->policy->starts;
+    if (!policy_take(p, '[')) return 0;
+    if (policy_take(p, ']')) return 1;
+    do {
+        uint64_t seen;
+        scope->command = policy_command(scope, &end);
+        if (!scope->command || !policy_fields(p, scope, fields, &seen) || !(seen & 1)) return 0;
+    } while (policy_take(p, ','));
+    return policy_take(p, ']');
+}
+
 // Check the shape of the C imports only. shiki_user_c_policy keeps the grants
 // and compares them with each call (#601).
 static int policy_params(char **p, PolicyScope *scope, U arg) {
@@ -497,6 +583,7 @@ static int policy_document(char **p, HostPolicy *policy) {
         {"signals", policy_facts, 1},
         {"processes", policy_processes, 0},
         {"spawns", policy_spawns, 0},
+        {"starts", policy_starts, 0},
         {"c_functions", policy_grants, 0},
         {"network", policy_provider, GRANT_LIST},
         {"listen", policy_provider, GRANT_LIST},

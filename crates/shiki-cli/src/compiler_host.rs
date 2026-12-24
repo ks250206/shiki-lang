@@ -330,8 +330,9 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             include_str!("providers/data.shiki"),
         ),
         "std.hdf5" => patched!(
-            "import std.time as time\n",
+            "import std.science\nimport std.time as time\n",
             &[
+                ("SciFormat.", "science."),
                 (
                     "let result: Result[signal.Signal[F64], String] = Json.decode(text)",
                     "let result = native_decode(text)",
@@ -610,6 +611,14 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 )
             })
         }
+        "std.text" => patched!(
+            "import std.octets\nimport std.wire\n",
+            &[
+                ("Bytes.normalize(", "native_normalize("),
+                ("Bytes.is_normalized(", "native_is_normalized("),
+            ],
+            include_str!("providers/text.shiki"),
+        ),
         "std.time" => patched!(SCIENCE, &[("Calendar.", "science.calendar_")], ""),
         "std.wire" => include_str!("providers/wire.shiki"),
         _ => return None,
@@ -711,6 +720,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                     .unwrap_or_default()
                     .into(),
             ]
+        }
+        // Every target of Stage 2 takes the provider form of std.text. Its
+        // checker does not know the host operations of the other form, and
+        // a program that does not normalize reaches neither (ADR 0385).
+        "Fs.read_text" if arg(0)? == "\0std:std.text" => {
+            vec![provider_source("std.text").unwrap().into()]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0wasm:") => {
             vec![wasm_source(&arg(0)?[6..], false).unwrap_or_default().into()]
@@ -1487,19 +1502,19 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         }
     };
     let target = if jit { "jit" } else { "interpreter" };
-    let refused = |message: String| {
-        reject(By::Stage2, "generate", &message);
-        stage2_unsupported(Some(target));
-        io::Error::other(message)
-    };
     let outcome = if jit {
         use shiki_interpreter::native_codegen::jit::{self, Rejection};
         let code = match jit::compile_verified(&verified) {
             Ok(code) => code,
-            Err(Rejection::Unsupported(u)) if let Some(d) = u.internal() => {
-                return Ok(failed(&d, &input.sources, json));
+            Err(Rejection::Unsupported(u)) => {
+                return Ok(refused(target, &u, &input.sources, json));
             }
-            Err(e) => return Err(refused(format!("JIT: {e:?}"))),
+            Err(e) => {
+                let message = format!("JIT: {e:?}");
+                reject(By::Stage2, "generate", &message);
+                stage2_unsupported(Some(target));
+                return Err(io::Error::other(message));
+            }
         };
         let main = code
             .function("main")
@@ -1508,8 +1523,10 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         stage2_route(Some(target), "core", None);
         code.call(main, None).map(|_| ())
     } else {
-        let vm = crate::ir::compile_with_config(&verified, &config)
-            .map_err(|e| refused(format!("interpreter: {e:?}")))?;
+        let vm = match crate::ir::compile_with_config(&verified, &config) {
+            Ok(vm) => vm,
+            Err(u) => return Ok(refused(target, &u, &input.sources, json)),
+        };
         let main = vm
             .function("main")
             .or_else(|| vm.function("@::main"))
@@ -1524,6 +1541,24 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         Err(d) => failed(&d, &input.sources, json),
         Ok(()) => status(true),
     })
+}
+
+/// The program is outside the subset of `target`, and nothing ran. An
+/// internal error is no missing feature, so the route does not record it.
+fn refused(
+    target: &str,
+    u: &crate::ir::Unsupported,
+    sources: &[(String, String)],
+    json: bool,
+) -> Vec<String> {
+    if u.internal().is_none() {
+        reject(By::Stage2, "generate", u.feature);
+        stage2_unsupported(Some(target));
+    }
+    let d = u.diagnostic(|feature| {
+        format!("--target {target} does not support this program yet (core_unsupported: {feature}); nothing was run")
+    });
+    failed(&d, sources, json)
 }
 
 fn failed(d: &shiki_syntax::Diagnostic, sources: &[(String, String)], json: bool) -> Vec<String> {
@@ -1993,6 +2028,7 @@ mod tests {
         "std.serde",
         "std.sparse",
         "std.sync",
+        "std.text",
         "std.tiff",
         "std.time",
         "std.ui",
@@ -2215,6 +2251,42 @@ mod tests {
             }
         }
         items
+    }
+
+    /// The Shiki driver prints this text as it is (#707).
+    #[test]
+    fn a_refused_program_names_the_code_and_the_place() {
+        let sources = [("main.shiki".to_owned(), "a\nbcd\n".to_owned())];
+        let refused = |feature, json| {
+            let span = shiki_syntax::Span {
+                file: 0,
+                start: 3,
+                end: 4,
+            };
+            let u = crate::ir::Unsupported { span, feature };
+            super::refused("jit", &u, &sources, json)
+        };
+        let message = "--target jit does not support this program yet (core_unsupported: provider call); nothing was run";
+        assert_eq!(
+            refused("provider call", false),
+            [
+                "1",
+                "",
+                &format!("main.shiki:2:2: error[SHK-B001]: {message}\n")
+            ]
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&refused("provider call", true)[2]).unwrap();
+        assert_eq!(
+            (&json["code"], &json["line"]),
+            (&"SHK-B001".into(), &2.into())
+        );
+        assert_eq!(json["message"], message);
+        // A bug in the compiler is not a missing feature.
+        assert_eq!(
+            refused("SHK-B006 broken", false)[2],
+            "main.shiki:2:2: error[SHK-B006]: broken\n"
+        );
     }
 
     #[test]

@@ -68,6 +68,7 @@ Inside `Clock.handle`, a successful `Task.sleep(n)` advances deadlines on that c
 - `let (item, rest) = it.next()` reads an iterator snapshot. The original iterator remains reusable. A single-pass `Stream[T]` advances with `s.next()`. An `async generator fn` returns an `AsyncStream[T]` that advances with `await s.next()`. Both return `None` at exhaustion.
 - `Channel.try_send` and `Channel.try_recv` make one attempt. On an open channel, a full queue gives `Ok(false)` and an empty queue gives `Ok(None)`. Pass the previous index plus one to `Channel.select_from(channels, start)` to rotate among ready inputs.
 - `Watch.changed(w, seen)` reports the latest generation and value. Each `Broadcast.subscribe(bus)` creates a cursor. A slow subscriber receives `Lagged(k)` before the next retained item if the ring overwrote `k` unread messages.
+- [`std.sync` `Once`](../concurrency/#initialize-once) runs an async, effectful initializer once and shares its value across tasks.
 
 ## Waiting and cancellation on Core VM and WasmGC
 

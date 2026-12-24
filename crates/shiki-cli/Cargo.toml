@@ -145,6 +145,10 @@ name = "plot"
 path = "tests/plot.rs"
 
 [[test]]
+name = "selfhost_plot_core"
+path = "tests/selfhost_plot_core.rs"
+
+[[test]]
 name = "portable_standard"
 path = "tests/portable_standard.rs"
 
@@ -207,6 +211,10 @@ path = "tests/selfhost_builtin_type_args.rs"
 [[test]]
 name = "selfhost_reassignment_and_dbg"
 path = "tests/selfhost_reassignment_and_dbg.rs"
+
+[[test]]
+name = "selfhost_optimize"
+path = "tests/selfhost_optimize.rs"
 
 [[test]]
 name = "selfhost_phase8_1"
@@ -293,6 +301,10 @@ name = "selfhost_codecs"
 path = "tests/selfhost_codecs.rs"
 
 [[test]]
+name = "selfhost_hdf5"
+path = "tests/selfhost_hdf5.rs"
+
+[[test]]
 name = "selfhost_interpolation"
 path = "tests/selfhost_interpolation.rs"
 
@@ -347,6 +359,10 @@ path = "tests/selfhost_wasm_cells.rs"
 [[test]]
 name = "selfhost_basic"
 path = "tests/selfhost_basic.rs"
+
+[[test]]
+name = "selfhost_process"
+path = "tests/selfhost_process.rs"
 
 [[test]]
 name = "selfhost_sync"

@@ -267,6 +267,7 @@ C 側で配列のコピーを書き換えたり解放したりしないでくだ
 | [`Sql.transaction`・`Sql.transaction_params`](../database/) | Database | `database` |
 | `Process.run("/bin/echo", ["hello"])` | Process | `processes` |
 | `Process.spawn(path, args, stdin, env, cwd)` | Process | `spawns` |
+| [`process.start(command, files)`](../process/) | FileSystem と Process | `starts` |
 | `C.abs(-42)` | Unsafe | `c_abs` |
 | `extern "C" fn` の呼び出し | Unsafe | `c_functions` |
 | [`Wit.call`・`Wit.call_unit`](../wit/) | Unsafe | `wit_modules` |
@@ -312,6 +313,7 @@ async fn main() effects { Async, Process, Console } {
 - `spawns` には実行ファイルの絶対パスに続けて全引数を `argv` に書きます。引数の順序、環境変数の名前と値、作業ディレクトリがすべて一致した場合だけ起動できます。`processes` と `spawns` は独立した許可です。
 - 親の環境変数は渡しません。空の環境には `[]`、現在の作業ディレクトリには `""` を渡し、設定では `env` と `cwd` を省けます。指定する作業ディレクトリは絶対パスです。
 - `stdin: true` で最大 64 KiB の任意の文字列を入力できます。省略すると空文字だけを受け付けます。入力を命令として実行するプログラムには任意入力を許可しないでください。
+- 10 分を超える処理、512 KiB を超える出力、実行中の監視と停止には [`process.start`](../process/) を使います。
 
 ### 実行時間と受信量を調整する
 
@@ -332,6 +334,7 @@ async fn main() effects { Async, Process, Console } {
 - [時計を差し替える](../host-effects/)と、成功した `Task.sleep(n)` で仮想時間を進められます。JavaScript でも `Clock.handle`、`Random.handle`、ファイル読み取り、HTTP、データベースのハンドラーを使えます。
 - [ジェネレータ](../generator/)から一度ずつ受け取るには `Stream[T]`、待機を伴う場合は `AsyncStream[T]` と `await s.next()` を使います。
 - [チャネル](../concurrency/)の空きを待たずに試すには `Channel.try_send`、最新値の共有には `Watch`、購読者ごとに順番に届けるには `Broadcast` を使います。
+- `Task.sleep` や I/O など効果のある初期化を1回だけ行うには [`std.sync` の `Once`](../concurrency/#1回だけ初期化する) を使います。
 
 ## Core VM と WasmGC の待機とキャンセル
 
