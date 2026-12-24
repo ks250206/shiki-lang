@@ -277,6 +277,7 @@ struct Graph<'a> {
     active: HashSet<usize>,
     active_git_repos: HashSet<(String, Option<String>)>,
     git_tracks: TrackMap,
+    cached_registry_hashes: HashMap<(String, Version), String>,
     next: Lock,
     remaining: usize,
 }
@@ -298,6 +299,7 @@ impl<'a> Graph<'a> {
             active: HashSet::new(),
             active_git_repos: HashSet::new(),
             git_tracks: HashMap::new(),
+            cached_registry_hashes: HashMap::new(),
             next: Lock {
                 schema_version: LOCK_SCHEMA,
                 abi_version: shiki_interpreter::ABI_VERSION,
@@ -369,8 +371,110 @@ impl<'a> Graph<'a> {
         Some((child_id, pin, matched_tag))
     }
 
+    /// In read-only analysis mode without `shiki.lock`, scan `.shiki/cache` for
+    /// verified, canonical bundles matching `(name, req)` and select the highest
+    /// matching SemVer version without modifying disk or touching any registry.
+    fn choose_cached_registry(
+        &mut self,
+        alias: &str,
+        name: &str,
+        req: &VersionReq,
+    ) -> Result<(Version, Option<usize>)> {
+        let cache = self.root.join(".shiki").join("cache");
+        let missing = || {
+            error(
+                &self.root.join(MANIFEST),
+                format!(
+                    "registry dependency '{alias}' ({name} {req}) is not cached locally and shiki.lock is absent; run shiki lock to fetch and pin it (read-only analysis does not access the network or write shiki.lock)"
+                ),
+            )
+        };
+        for dir in [cache.parent().unwrap(), &cache] {
+            match dir.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(error(dir, "expected a directory (no symlinks)")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(missing()),
+                Err(e) => return Err(error(dir, e)),
+            }
+        }
+
+        let mut best: Option<(Version, String)> = None;
+        let mut entries = 0usize;
+        for entry in fs::read_dir(&cache).map_err(|e| error(&cache, e))? {
+            entries += 1;
+            if entries > 4096 {
+                break;
+            }
+            let entry = entry.map_err(|e| error(&cache, e))?;
+            let path = entry.path();
+            let Some(stem) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_suffix(".json"))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(bytes) = bundle::read(&path, self.remaining.min(LIMIT)) else {
+                continue;
+            };
+            let hash = digest(&bytes);
+            if hash != stem {
+                continue;
+            }
+            let Ok(bundle) = serde_json::from_slice::<Bundle>(&bytes) else {
+                continue;
+            };
+            if bundle.encode(&path).ok().as_deref() != Some(bytes.as_slice()) {
+                continue;
+            }
+            let Ok(doc) = bundle::registry_manifest(&bundle.manifest, &path) else {
+                continue;
+            };
+            let pkg = &doc["package"];
+            if pkg["name"].as_str() != Some(name) {
+                continue;
+            }
+            let Some(ver) = pkg["version"]
+                .as_str()
+                .and_then(|s| Version::parse(s).ok())
+                .filter(|v| v.build.is_empty() && req.matches(v))
+            else {
+                continue;
+            };
+            match &best {
+                Some((best_ver, best_hash)) if *best_ver == ver && *best_hash != hash => {
+                    return Err(error(
+                        &cache,
+                        format!(
+                            "conflicting cached bundles for registry dependency '{name}' {ver}; run shiki lock"
+                        ),
+                    ));
+                }
+                Some((best_ver, _)) if ver <= *best_ver => {}
+                _ => best = Some((ver, hash)),
+            }
+        }
+
+        let Some((ver, hash)) = best else {
+            return Err(missing());
+        };
+        self.cached_registry_hashes
+            .insert((name.to_owned(), ver.clone()), hash);
+        Ok((ver, None))
+    }
+
     fn choose(
-        &self,
+        &mut self,
         parent: usize,
         alias: &str,
         name: &str,
@@ -387,14 +491,13 @@ impl<'a> Graph<'a> {
                 });
         }
         if !self.updating {
-            let msg = if self.options.is_read_only() {
-                format!(
-                    "registry dependency '{alias}' ({name} {req}) requires shiki.lock; run shiki lock (read-only analysis does not fetch dependencies or write shiki.lock)"
-                )
-            } else {
-                "registry dependency requires shiki lock".to_owned()
-            };
-            return Err(error(&self.root.join(MANIFEST), msg));
+            if self.options.is_read_only() {
+                return self.choose_cached_registry(alias, name, req);
+            }
+            return Err(error(
+                &self.root.join(MANIFEST),
+                "registry dependency requires shiki lock",
+            ));
         }
         if let Some(lock) = self.preserve_lock
             && let Some(old_parent_id) = self.old_lock_ids.get(parent).copied().flatten()
@@ -468,15 +571,22 @@ impl<'a> Graph<'a> {
             ));
         }
         if !self.updating {
-            let msg = if self.options.is_read_only() {
-                format!(
-                    "git dependency '{alias}' ({}) requires shiki.lock; run shiki lock (read-only analysis does not access the network or write shiki.lock)",
-                    git::sanitize_terminal(&spec.url)
-                )
-            } else {
-                "git dependency requires shiki lock".to_owned()
-            };
-            return Err(error(&self.root.join(MANIFEST), msg));
+            if self.options.is_read_only() {
+                let resolved = git::resolve_readonly_cached(spec, self.root, alias, manifest_file)?;
+                return Ok((
+                    GitKey {
+                        url: resolved.url,
+                        commit: resolved.commit,
+                        subdir: resolved.subdir,
+                    },
+                    resolved.tag,
+                    None,
+                ));
+            }
+            return Err(error(
+                &self.root.join(MANIFEST),
+                "git dependency requires shiki lock",
+            ));
         }
         // During `shiki add --git` or relock, preserve already-locked Git pins so unrelated
         // dependencies are not silently upgraded and `--offline` / read-only analysis works
@@ -556,6 +666,10 @@ impl<'a> Graph<'a> {
                         && p.sha256.bytes().all(|b| b.is_ascii_hexdigit())
                 })
                 .map(|p| p.sha256.clone())
+        } else if self.options.is_read_only() {
+            self.cached_registry_hashes
+                .get(&(name.to_owned(), version.clone()))
+                .cloned()
         } else {
             None
         };
@@ -842,7 +956,10 @@ impl<'a> Graph<'a> {
                 &file,
             )?;
         }
-        let snapshot = id != 0 && (self.updating || self.pinned.is_some());
+        let snapshot = id != 0
+            && (self.updating
+                || self.pinned.is_some()
+                || matches!(&source, Source::Registry(_, _) | Source::Git(_)));
         let effects = if snapshot {
             bundle.effects(&file)?
         } else {
@@ -1179,7 +1296,7 @@ pub(super) fn check_registry(root: &Path, alias: &str, req: &str, options: &Opti
             format!("registry has no package '{alias}'"),
         ));
     }
-    let graph = Graph::new(root, options, None, true);
+    let mut graph = Graph::new(root, options, None, true);
     graph.choose(0, alias, alias, &req).map(|_| ())
 }
 
@@ -1258,6 +1375,7 @@ fn resolve_with_entry(
                         resolve_root(root, entry_override, options, cmd)
                     }
                 }
+                Err(relock_err) if options.is_read_only() => Err(relock_err),
                 _ => Err(e),
             }
         }
@@ -1516,6 +1634,108 @@ mod tests {
         assert!(
             err.message.contains("not cached locally"),
             "{}",
+            err.message
+        );
+        assert!(!app.join(".shiki").exists());
+        assert_eq!(fs::read(&lock_path).unwrap(), original_bytes);
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().modified().unwrap(),
+            old_mtime
+        );
+    }
+
+    #[test]
+    fn open_readonly_resolves_cached_registry_without_lockfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_pkg(
+            &root.join("math"),
+            "math",
+            "",
+            true,
+            "pub fn double(n: Int) -> Int { n * 2 }\n",
+        );
+        let store = root.join("store");
+        bundle::publish(&root.join("math"), &store).unwrap();
+
+        write_pkg(
+            &root.join("app"),
+            "app",
+            "math = \"^0.1\"\n",
+            false,
+            "import math\nfn main() { let _ = math.double(2) }\n",
+        );
+        let app = root.join("app");
+        let lock_opts = Options {
+            registry: Some(store),
+            ..Default::default()
+        };
+        resolve(Some(&app), &lock_opts, "lock").unwrap();
+
+        // Remove shiki.lock while keeping .shiki/cache populated.
+        fs::remove_file(app.join("shiki.lock")).unwrap();
+        let project = open_readonly(Some(&app)).unwrap();
+        assert_eq!(project.packages.len(), 2);
+        assert!(
+            project.packages[1]
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.get("lib.shiki"))
+                .is_some_and(|src| src.contains("double"))
+        );
+        assert!(!app.join("shiki.lock").exists());
+    }
+
+    #[test]
+    fn open_readonly_propagates_uncached_dep_error_when_path_dep_also_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_pkg(
+            &root.join("a_lib"),
+            "a_lib",
+            "",
+            true,
+            "pub fn double(n: Int) -> Int { n * 2 }\n",
+        );
+        write_pkg(
+            &root.join("z_reg"),
+            "z_reg",
+            "",
+            true,
+            "pub fn triple(n: Int) -> Int { n * 3 }\n",
+        );
+        let store = root.join("store");
+        bundle::publish(&root.join("z_reg"), &store).unwrap();
+
+        write_pkg(
+            &root.join("app"),
+            "app",
+            "a_lib = { path = \"../a_lib\" }\nz_reg = \"^0.1\"\n",
+            false,
+            "import a_lib\nimport z_reg\nfn main() { let _ = a_lib.double(1) + z_reg.triple(1) }\n",
+        );
+        let app = root.join("app");
+        let lock_opts = Options {
+            registry: Some(store),
+            ..Default::default()
+        };
+        resolve(Some(&app), &lock_opts, "lock").unwrap();
+
+        // Edit a_lib (alphabetically first) AND evict z_reg from .shiki/cache.
+        fs::write(
+            root.join("a_lib/src/lib.shiki"),
+            "pub fn double(n: Int) -> Int { n * 2 }\npub fn quad(n: Int) -> Int { n * 4 }\n",
+        )
+        .unwrap();
+        fs::remove_dir_all(app.join(".shiki")).unwrap();
+        let lock_path = app.join("shiki.lock");
+        let original_bytes = fs::read(&lock_path).unwrap();
+        let old_mtime = set_old_mtime(&lock_path);
+
+        let err = open_readonly(Some(&app)).err().unwrap();
+        assert!(
+            err.message.contains("not cached locally"),
+            "expected specific uncached dep error, got: {}",
             err.message
         );
         assert!(!app.join(".shiki").exists());
