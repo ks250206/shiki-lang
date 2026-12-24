@@ -600,7 +600,6 @@ jobs:
     timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: stable
-      CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
       MANIFEST: crates/shiki-component-helper/Cargo.toml
     steps:
@@ -752,6 +751,7 @@ jobs:
     timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: rustup toolchain install stable --profile minimal --component rust-docs

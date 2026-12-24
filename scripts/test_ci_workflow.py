@@ -1,8 +1,11 @@
-"""Validate GitHub Actions workflows, cache invariants, `ci-required` gate, and retry logic."""
+"""Validate GitHub Actions workflows, cache invariants, `ci-required` gate, and retry logic.
+
+Uses only the Python standard library so it runs in clean environments without PyYAML.
+"""
+import importlib
+import re
 import unittest
 from pathlib import Path
-
-import yaml
 
 import ci_gate
 import ci_scope
@@ -12,14 +15,361 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS_DIR = ROOT / ".github" / "workflows"
 ACTIONS_DIR = ROOT / ".github" / "actions"
 
+_INT_RE = re.compile(r"^[+-]?(?:0|[1-9][0-9]*)$")
+_BLOCK_SCALAR_RE = re.compile(r"^([|>])([-+]?)([1-9]?)$")
+
+
+def _strip_comment(text):
+    """Strip an unquoted `# ...` YAML comment from a single line."""
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (i == 0 or text[i - 1].isspace()):
+                return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
+
+
+def _find_colon(text):
+    """Find the key/value `:` separator outside quotes and flow brackets, or -1."""
+    in_single = False
+    in_double = False
+    depth = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth -= 1
+            elif ch == ":" and depth == 0:
+                if i + 1 == len(text) or text[i + 1].isspace():
+                    return i
+        i += 1
+    return -1
+
+
+def _split_flow(text):
+    """Split a comma-separated flow sequence/mapping body respecting quotes and nesting."""
+    parts = []
+    cur = []
+    in_single = False
+    in_double = False
+    depth = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_single:
+            cur.append(ch)
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    cur.append("'")
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < len(text):
+                cur.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+                cur.append(ch)
+            elif ch == '"':
+                in_double = True
+                cur.append(ch)
+            elif ch in "[{":
+                depth += 1
+                cur.append(ch)
+            elif ch in "]}":
+                depth -= 1
+                cur.append(ch)
+            elif ch == "," and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _unescape_double(s):
+    out = []
+    i = 0
+    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/"}
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            out.append(escapes.get(s[i + 1], "\\" + s[i + 1]))
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
+def _parse_scalar(raw):
+    text = raw.strip()
+    if not text or text in ("null", "Null", "NULL", "~"):
+        return None
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        return _unescape_double(text[1:-1])
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return text[1:-1].replace("''", "'")
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        return [] if not inner else [_parse_scalar(item) for item in _split_flow(inner)]
+    if text.startswith("{") and text.endswith("}"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return {}
+        out = {}
+        for item in _split_flow(inner):
+            idx = _find_colon(item)
+            if idx < 0:
+                raise ValueError(f"invalid flow mapping entry: {item!r}")
+            out[_parse_scalar(item[:idx])] = _parse_scalar(item[idx + 1 :])
+        return out
+    if text in ("true", "True", "TRUE"):
+        return True
+    if text in ("false", "False", "FALSE"):
+        return False
+    if _INT_RE.match(text):
+        return int(text)
+    return text
+
+
+class _YamlParser:
+    """Minimal stdlib-only parser for the YAML subset used by GitHub Actions files."""
+
+    def __init__(self, text):
+        self.lines = text.splitlines()
+        self.n = len(self.lines)
+
+    def _skip_blank_and_comments(self, idx):
+        while idx < self.n:
+            stripped = self.lines[idx].strip()
+            if not stripped or stripped.startswith("#"):
+                idx += 1
+            else:
+                break
+        return idx
+
+    def _indent_of(self, idx):
+        line = self.lines[idx]
+        return len(line) - len(line.lstrip(" "))
+
+    def _parse_block_scalar(self, idx, parent_indent, style, chomp, explicit_indent):
+        block_indent = parent_indent + int(explicit_indent) if explicit_indent else None
+        raw_lines = []
+        while idx < self.n:
+            line = self.lines[idx]
+            if not line.strip():
+                raw_lines.append("")
+                idx += 1
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if block_indent is None:
+                if indent <= parent_indent:
+                    break
+                block_indent = indent
+            if indent < block_indent:
+                break
+            raw_lines.append(line[block_indent:])
+            idx += 1
+
+        trailing_blanks = 0
+        while raw_lines and raw_lines[-1] == "":
+            raw_lines.pop()
+            trailing_blanks += 1
+
+        if style == "|":
+            body = "\n".join(raw_lines)
+        else:
+            # Folded scalar (`>`): join adjacent base-indent non-empty lines with a space;
+            # preserve newlines around blank lines and more-indented lines (YAML spec §8.1.3).
+            chunks = []
+            for i, item in enumerate(raw_lines):
+                if i == 0:
+                    chunks.append(item)
+                elif item == "":
+                    chunks.append("\n")
+                elif raw_lines[i - 1] == "":
+                    chunks.append(item)
+                elif item[0].isspace() or raw_lines[i - 1][0].isspace():
+                    chunks.append("\n" + item)
+                else:
+                    chunks.append(" " + item)
+            body = "".join(chunks)
+
+        if chomp == "-":
+            return body, idx
+        if chomp == "+":
+            suffix = ("\n" if raw_lines else "") + ("\n" * trailing_blanks)
+            return body + suffix, idx
+        return (body + "\n" if raw_lines else ""), idx
+
+    def _parse_value(self, raw_val, idx, parent_indent):
+        val = _strip_comment(raw_val).strip()
+        m = _BLOCK_SCALAR_RE.match(val)
+        if m:
+            return self._parse_block_scalar(idx, parent_indent, m.group(1), m.group(2), m.group(3))
+        if val:
+            return _parse_scalar(val), idx
+        nxt = self._skip_blank_and_comments(idx)
+        if nxt >= self.n:
+            return None, nxt
+        nxt_indent = self._indent_of(nxt)
+        if nxt_indent > parent_indent:
+            return self._parse_node(nxt, nxt_indent)
+        # YAML allows a block sequence at the same indent as its parent mapping key.
+        if nxt_indent == parent_indent and self.lines[nxt][nxt_indent:].startswith(("- ", "-\t")) or (
+            nxt_indent == parent_indent and self.lines[nxt].strip() == "-"
+        ):
+            return self._parse_sequence(nxt, nxt_indent)
+        return None, nxt
+
+    def _parse_sequence(self, idx, base_indent):
+        items = []
+        while True:
+            idx = self._skip_blank_and_comments(idx)
+            if idx >= self.n:
+                break
+            indent = self._indent_of(idx)
+            if indent != base_indent:
+                break
+            content = self.lines[idx][indent:]
+            if not (content == "-" or content.startswith("- ")):
+                break
+            rest = content[2:] if content.startswith("- ") else ""
+            item_indent = indent + 2
+            idx += 1
+
+            stripped_rest = _strip_comment(rest).strip()
+            if not stripped_rest:
+                nxt = self._skip_blank_and_comments(idx)
+                if nxt < self.n and self._indent_of(nxt) > indent:
+                    val, idx = self._parse_node(nxt, self._indent_of(nxt))
+                else:
+                    val = None
+                items.append(val)
+                continue
+
+            if _BLOCK_SCALAR_RE.match(stripped_rest):
+                m = _BLOCK_SCALAR_RE.match(stripped_rest)
+                val, idx = self._parse_block_scalar(idx, indent, m.group(1), m.group(2), m.group(3))
+                items.append(val)
+                continue
+
+            colon = _find_colon(rest)
+            if colon >= 0:
+                key = _parse_scalar(rest[:colon])
+                val, idx = self._parse_value(rest[colon + 1 :], idx, item_indent)
+                mapping = {key: val}
+                idx = self._parse_mapping_entries(idx, item_indent, mapping)
+                items.append(mapping)
+            else:
+                items.append(_parse_scalar(stripped_rest))
+        return items, idx
+
+    def _parse_mapping_entries(self, idx, base_indent, mapping):
+        while True:
+            idx = self._skip_blank_and_comments(idx)
+            if idx >= self.n:
+                break
+            indent = self._indent_of(idx)
+            if indent != base_indent:
+                break
+            content = self.lines[idx][indent:]
+            if content == "-" or content.startswith("- "):
+                break
+            colon = _find_colon(content)
+            if colon < 0:
+                raise ValueError(f"line {idx + 1}: expected mapping entry, got {content!r}")
+            key = _parse_scalar(content[:colon])
+            val, idx = self._parse_value(content[colon + 1 :], idx + 1, base_indent)
+            mapping[key] = val
+        return idx
+
+    def _parse_node(self, idx, base_indent):
+        content = self.lines[idx][base_indent:]
+        if content == "-" or content.startswith("- "):
+            return self._parse_sequence(idx, base_indent)
+        mapping = {}
+        idx = self._parse_mapping_entries(idx, base_indent, mapping)
+        return mapping, idx
+
+    def parse(self):
+        idx = self._skip_blank_and_comments(0)
+        if idx >= self.n:
+            return None
+        doc, end = self._parse_node(idx, self._indent_of(idx))
+        end = self._skip_blank_and_comments(end)
+        if end != self.n:
+            raise ValueError(f"unexpected trailing content at line {end + 1}: {self.lines[end]!r}")
+        return doc
+
+
+def _load_yaml_stdlib(text):
+    return _YamlParser(text).parse()
+
 
 def _load_yaml(path):
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
+    return _load_yaml_stdlib(path.read_text(encoding="utf-8"))
 
 
-def _trigger_section(doc):
-    # PyYAML 1.1 parses unquoted `on:` as boolean True.
-    return doc.get("on", doc.get(True))
+def _normalize_pyyaml_keys(obj):
+    """Normalize PyYAML 1.1's unquoted `on:` -> `True` key quirk for parity checks."""
+    if isinstance(obj, dict):
+        return {
+            ("on" if k is True else k): _normalize_pyyaml_keys(v)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_normalize_pyyaml_keys(v) for v in obj]
+    return obj
 
 
 class WorkflowStructureTests(unittest.TestCase):
@@ -34,9 +384,22 @@ class WorkflowStructureTests(unittest.TestCase):
             doc = _load_yaml(path)
             self.assertIsInstance(doc, dict, path)
 
+    def test_stdlib_yaml_parser_matches_pyyaml_when_available(self):
+        try:
+            pyyaml = importlib.import_module("yaml")
+        except ImportError:
+            return
+        if pyyaml is None:
+            return
+        files = sorted(WORKFLOWS_DIR.glob("*.yml")) + sorted(ACTIONS_DIR.glob("*/action.yml"))
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            parsed_stdlib = _load_yaml_stdlib(text)
+            parsed_pyyaml = _normalize_pyyaml_keys(pyyaml.safe_load(text))
+            self.assertEqual(parsed_stdlib, parsed_pyyaml, path)
+
     def test_pull_request_triggers_include_ready_for_review(self):
-        triggers = _trigger_section(self.ci)
-        pr = triggers["pull_request"]
+        pr = self.ci["on"]["pull_request"]
         self.assertIsInstance(pr, dict)
         self.assertEqual(
             set(pr["types"]),
@@ -110,6 +473,28 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertNotIn("wasmtime-v51.0.0", text, wf_name)
             self.assertIn("./.github/actions/install-wasmtime", text, wf_name)
 
+    def test_wasm_perf_installs_wasmtime_before_historical_checkout(self):
+        wf = _load_yaml(WORKFLOWS_DIR / "wasm-perf.yml")
+        steps = wf["jobs"]["measure"]["steps"]
+        default_checkout_idx = None
+        install_idx = None
+        historical_checkout_idx = None
+        for i, step in enumerate(steps):
+            uses = step.get("uses", "")
+            if uses.startswith("actions/checkout@"):
+                ref = (step.get("with") or {}).get("ref")
+                if ref is None and default_checkout_idx is None:
+                    default_checkout_idx = i
+                elif ref == "${{ steps.ci.outputs.sha }}":
+                    historical_checkout_idx = i
+            elif uses == "./.github/actions/install-wasmtime":
+                install_idx = i
+        self.assertIsNotNone(default_checkout_idx)
+        self.assertIsNotNone(install_idx)
+        self.assertIsNotNone(historical_checkout_idx)
+        self.assertLess(default_checkout_idx, install_idx)
+        self.assertLess(install_idx, historical_checkout_idx)
+
     def test_rust_cache_consolidation_and_single_writer_per_key(self):
         writers_by_key = {}
         keys_seen = set()
@@ -123,7 +508,6 @@ class WorkflowStructureTests(unittest.TestCase):
                 shared_key = with_cfg.get("shared-key")
                 self.assertTrue(shared_key, f"{job_name} rust-cache missing shared-key")
 
-                # Expand matrix cache-key entries if parameterized.
                 if shared_key == "${{ matrix.cache-key }}":
                     entries = [
                         item["cache-key"]
@@ -180,6 +564,41 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertEqual(cache_steps[0]["with"]["shared-key"], "linux-release", reader)
             self.assertIs(cache_steps[0]["with"]["save-if"], False, reader)
 
+    def test_rust_cache_shared_key_cargo_env_parity(self):
+        """Every job sharing a rust-cache `shared-key` must expose identical `CARGO_*` env vars."""
+        workflow_env = self.ci.get("env") or {}
+        cargo_envs_by_key = {}
+
+        for job_name, job in self.jobs.items():
+            job_env = job.get("env") or {}
+            for step in job.get("steps", []):
+                if not step.get("uses", "").startswith("Swatinem/rust-cache@"):
+                    continue
+                step_env = step.get("env") or {}
+                merged = {}
+                for source in (workflow_env, job_env, step_env):
+                    for k, v in source.items():
+                        if str(k).startswith("CARGO_"):
+                            merged[str(k)] = str(v)
+
+                shared_key = step["with"]["shared-key"]
+                if shared_key == "${{ matrix.cache-key }}":
+                    entries = [item["cache-key"] for item in job["strategy"]["matrix"]["include"]]
+                else:
+                    entries = [shared_key]
+
+                for key in entries:
+                    cargo_envs_by_key.setdefault(key, []).append((job_name, merged))
+
+        for key, entries in cargo_envs_by_key.items():
+            first_job, expected = entries[0]
+            for job_name, actual in entries[1:]:
+                self.assertEqual(
+                    actual,
+                    expected,
+                    f"rust-cache key {key!r}: {job_name} CARGO_* env {actual!r} != {first_job} {expected!r}",
+                )
+
     def test_ci_required_covers_all_required_jobs_and_matches_gate_script(self):
         gate = self.jobs["ci-required"]
         self.assertEqual(gate["if"], "always()")
@@ -195,8 +614,11 @@ class WorkflowStructureTests(unittest.TestCase):
 
     def test_retry_workflow_permissions_and_triggers(self):
         retry_wf = _load_yaml(WORKFLOWS_DIR / "retry-unacquired-runner.yml")
-        self.assertEqual(retry_wf["permissions"], {"contents": "read", "actions": "write"})
-        wr = _trigger_section(retry_wf)["workflow_run"]
+        self.assertEqual(
+            retry_wf["permissions"],
+            {"contents": "read", "actions": "write", "pull-requests": "read"},
+        )
+        wr = retry_wf["on"]["workflow_run"]
         self.assertEqual(wr["workflows"], ["Shiki"])
         self.assertEqual(wr["types"], ["completed"])
         self.assertIn("run_attempt < 3", retry_wf["jobs"]["retry"]["if"])
@@ -340,15 +762,81 @@ class RetryUnacquiredRunnerTests(unittest.TestCase):
             should, _ = retry_mod.decide_retry(1, jobs, is_current_head=True)
             self.assertFalse(should)
 
-    def test_never_retries_draft_pr_gate_failure_without_unacquired_jobs(self):
+    def test_never_retries_draft_pr_with_unacquired_job(self):
+        eligible, reason = retry_mod.check_run_eligible(
+            "pull_request",
+            "feat/draft",
+            "abc123",
+            run_id=100,
+            run_number=50,
+            prs=[{"state": "open", "draft": True, "head": {"sha": "abc123"}}],
+            related_runs=[{"id": 100, "run_number": 50}],
+        )
+        self.assertFalse(eligible)
         jobs = [
             self._job("scope", "success"),
-            self._job("rust (1/2)", "success"),
-            self._job("candidate (macos-15)", "skipped", runner_id=None, runner_name=None, steps=[]),
+            self._job("rust (1/2)", "cancelled", runner_id=None, runner_name=None, steps=[]),
             self._job("ci-required", "failure"),
         ]
-        should, _ = retry_mod.decide_retry(1, jobs, is_current_head=True)
+        should, _ = retry_mod.decide_retry(1, jobs, is_current_head=eligible, ineligible_reason=reason)
         self.assertFalse(should)
+
+    def test_never_retries_pr_with_empty_pull_requests_association(self):
+        eligible, reason = retry_mod.check_run_eligible(
+            "pull_request",
+            "feat/fork",
+            "abc123",
+            run_id=100,
+            run_number=50,
+            prs=[],
+            related_runs=[{"id": 100, "run_number": 50}],
+        )
+        self.assertFalse(eligible)
+        jobs = [
+            self._job("scope", "success"),
+            self._job("candidate (macos-15)", "cancelled", runner_id=None, runner_name=None, steps=[]),
+            self._job("ci-required", "failure"),
+        ]
+        should, _ = retry_mod.decide_retry(1, jobs, is_current_head=eligible, ineligible_reason=reason)
+        self.assertFalse(should)
+
+    def test_never_retries_older_run_superseded_by_same_sha_ready_for_review(self):
+        eligible, reason = retry_mod.check_run_eligible(
+            "pull_request",
+            "feat/pr",
+            "abc123",
+            run_id=100,
+            run_number=50,
+            prs=[{"state": "open", "draft": False, "head": {"sha": "abc123"}}],
+            related_runs=[
+                {"id": 101, "run_number": 51},
+                {"id": 100, "run_number": 50},
+            ],
+        )
+        self.assertFalse(eligible)
+        self.assertIn("superseded", reason)
+        jobs = [
+            self._job("scope", "success"),
+            self._job("rust (1/2)", "cancelled", runner_id=None, runner_name=None, steps=[]),
+            self._job("ci-required", "failure"),
+        ]
+        should, _ = retry_mod.decide_retry(1, jobs, is_current_head=eligible, ineligible_reason=reason)
+        self.assertFalse(should)
+
+    def test_eligible_open_non_draft_pr_at_current_head_retries(self):
+        eligible, reason = retry_mod.check_run_eligible(
+            "pull_request",
+            "feat/pr",
+            "abc123",
+            run_id=101,
+            run_number=51,
+            prs=[{"state": "open", "draft": False, "head": {"sha": "abc123"}}],
+            related_runs=[
+                {"id": 101, "run_number": 51},
+                {"id": 100, "run_number": 50},
+            ],
+        )
+        self.assertTrue(eligible, reason)
 
     def test_never_retries_superseded_or_early_cancelled_run(self):
         unacquired = [

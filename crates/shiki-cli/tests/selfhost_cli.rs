@@ -690,8 +690,11 @@ fn check_native_routes_async_and_patterns(parent: &Path, stage: Option<&Path>) {
     let event = |requested: &str, actual: &str| lab.event(requested, actual);
     let explain = ["--explain", "--format", "json"];
     let object = dir.join("plain-object");
-    let bytes = b"preserved-object".to_vec();
-    fs::write(&object, &bytes).unwrap();
+    fs::write(&src, "fn main() effects { Console } { println(42) }").unwrap();
+    success(build_to(&["--emit", "obj"], "auto", true, "plain-object"));
+    event("auto", "core");
+    let bytes = fs::read(&object).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("shiki_program_frames"));
 
     fs::write(
         &src,
