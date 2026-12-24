@@ -211,9 +211,8 @@ interpreter. A new operation is one line in each table.
   not. The interpreter runs a program that its Core VM does
   not support in the legacy evaluator, which has no closure budget. Such a
   program finishes there and stops with `SHK-R005` on Wasm. The test
-  `programs_over_the_closure_budget` keeps an example, which builds the longest
-  inputs of `tests/conformance/crypto.shiki` with `map`. A `for` loop over a
-  range or an array makes no closures.
+  `programs_over_the_closure_budget` keeps such a `sum` over 40,000 elements. A
+  `for` loop over a range or an array makes no closures.
 - **Call depth.** A library function takes frames of the 10,000 on Wasm. The
   legacy evaluator gives it none, so recursion through a callback of `and_then`
   or an iterator ends sooner on Wasm. `SHK-R005` can then name another call, or

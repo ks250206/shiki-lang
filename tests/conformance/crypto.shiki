@@ -51,8 +51,6 @@ fn scalars() effects { Console } {
   }
 }
 
-// The two longest inputs below use `Array.filled`. `seq` makes a closure for
-// each element, and an instance makes at most 65,536 of them (ADR 0283).
 fn main() effects { Console } {
   let key = seq(32, 3)
   let nonce = seq(12, 5)
@@ -72,8 +70,8 @@ fn main() effects { Console } {
   println(crypto.aes256gcm_seal(key, seq(11, 1), aad, []))
   println(crypto.aes256gcm_seal(key, nonce, [256], []))
   println(crypto.aes256gcm_seal(key, nonce, aad, [-1]))
-  println(crypto.aes256gcm_seal(key, nonce, aad, Array.filled(65521, 1)).map(fn(b: Array[Int]) { b.len() }))
-  println(crypto.aes256gcm_seal(key, nonce, aad, Array.filled(65520, 1)).map(fn(b: Array[Int]) { b.len() }))
+  println(crypto.aes256gcm_seal(key, nonce, aad, seq(65521, 1)).map(fn(b: Array[Int]) { b.len() }))
+  println(crypto.aes256gcm_seal(key, nonce, aad, seq(65520, 1)).map(fn(b: Array[Int]) { b.len() }))
   println(crypto.hmac_sha256(seq(20, 1), bytes.utf8("Hi There").unwrap()).map(fn(b: Array[Int]) { bytes.hex(b).unwrap() }))
   println(crypto.hmac_sha512(seq(131, 7), seq(500, 3)).map(fn(b: Array[Int]) { bytes.hex(b).unwrap() }))
   let tag = crypto.hmac_sha256(seq(5, 1), seq(9, 2)).unwrap()

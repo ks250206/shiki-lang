@@ -401,9 +401,10 @@ fn native_checks_loop_contracts() {
 }
 
 /// These programs walk many elements and stay below the closure budget of ADR
-/// 0283, since the prelude walks arrays by position. `crypto.shiki` exceeds it
-/// when `map` builds its two longest inputs, because each step makes a closure.
-/// The interpreter runs that version in its legacy evaluator without a limit.
+/// 0283: the prelude walks arrays by position, and Core lowering turns their
+/// iterator chains into loops. `sum` is still an iterator, whose steps make
+/// closures, so a long one stops at the budget on Wasm. The interpreter runs it
+/// in its legacy evaluator and native code has no such limit.
 #[test]
 fn programs_over_the_closure_budget() {
     if !available() {
@@ -418,11 +419,22 @@ fn programs_over_the_closure_budget() {
         parity(&root().join(name), 0);
     }
     let tmp = tempfile::tempdir().unwrap();
-    let source = fs::read_to_string(root().join("tests/conformance/crypto.shiki")).unwrap();
-    let edited = source.replace("aad, Array.filled(6552", "aad, seq(6552");
-    assert_ne!(source, edited);
     let path = tmp.path().join("program.shiki");
-    fs::write(&path, edited).unwrap();
+    fs::write(
+        &path,
+        "fn main() effects { Console } {
+  println(Array.filled(40000, 1).iter().map(fn(x: Int) { x + 1 }).filter(fn(x: Int) { x > 0 }).sum())
+}
+",
+    )
+    .unwrap();
+    for target in ["interpreter", "native"] {
+        let out = run(&path, target);
+        assert!(
+            out.status.success() && text(&out.stdout) == "80000\n",
+            "{target}: {out:?}"
+        );
+    }
     for target in ["wasm-gc", "wasm", "wasip2"] {
         let out = run(&path, target);
         assert!(
