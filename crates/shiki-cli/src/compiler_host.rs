@@ -383,11 +383,28 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
                 ));
             }
             let edits: Vec<_> = edits.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-            patched(key, "import std.wire\n", &edits, PACKED_CODEC)
+            format!(
+                "{}{}",
+                patched(key, "import std.wire\n", &edits, PACKED_CODEC),
+                shiki_interpreter::standard_extension(key).unwrap()
+            )
         })),
-        "std.compress" | "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.image"
-        | "std.netcdf" | "std.parquet" | "std.random" | "std.regex" | "std.tiff" | "std.time"
-        | "std.zarr" => shiki_interpreter::standard_module(key),
+        "std.compress" => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| extended(key).unwrap()))
+        }
+        "std.archive" => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| extended(key).unwrap()))
+        }
+        "std.fs" => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| extended(key).unwrap()))
+        }
+        "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.image" | "std.netcdf"
+        | "std.parquet" | "std.random" | "std.regex" | "std.tiff" | "std.time" | "std.zarr" => {
+            shiki_interpreter::standard_module(key)
+        }
         _ => provider_source(key).or_else(|| shiki_interpreter::standard_module(key)),
     }
 }

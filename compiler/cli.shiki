@@ -1312,6 +1312,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = wasm_library((shared, basic), pkg.sources, wasi, false)
       Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
     } else {
+      let shared = if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
       Package { sources: pkg.sources.push(("<prelude>", shared + reachable(basic, pkg.sources, ""))), files: pkg.files.push(("<prelude>", shared + basic)), ..pkg }
     }
   } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
@@ -1419,7 +1420,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       // The words of a refusal do not always tell that the prelude would
       // help, so native code always tries it before it gives up.
       Err(d) if needs_prelude(d) || direct && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
-        let prelude = await prelude_parts()?
+        let (shared, basic) = await prelude_parts()?
+        let prelude = (if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }, basic)
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
         let base = before
         let listed = origins.listing(before, trace_files)

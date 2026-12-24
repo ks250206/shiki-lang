@@ -1269,9 +1269,13 @@ fn streams_and_udp_report_a_clear_error_outside_the_interpreter() {
             &["run", "main.shiki", "--target", "wasm", "--format=json"],
             &["build", "main.shiki", "--target", "js", "--format=json"],
         ] {
-            // Native builds run file and buffer streams (ADR 0183), and WASI
-            // runs every stream but a socket (ADR 0358).
-            if op != "Udp.bind" && (args[3] == "native" || args[3] == "wasm") {
+            // Native Stage 2 runs file, buffer and UDP operations (ADR 0183,
+            // ADR 0349); WASI runs every stream but a socket (ADR 0358).
+            let stage2 =
+                cfg!(shiki_embedded_stage2) || std::env::var_os("SHIKI_STAGE2_BIN").is_some();
+            if args[3] == "native" && (stage2 || op == "Fs.create_writer")
+                || op != "Udp.bind" && args[3] == "wasm"
+            {
                 continue;
             }
             let output = shiki_command()
