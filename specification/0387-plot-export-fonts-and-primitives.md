@@ -183,8 +183,9 @@ flat display list as `Clip(Rect)`.
 * **SVG (`to_svg` / `scene_svg`)**: collects all clip definitions into a
   top-level `<defs><clipPath id='clip…'>…</clipPath></defs>` block (`<rect>`
   for `Clip`, `<path d='…Z'/>` for `ClipPath`) and emits `<g
-  clip-path='url(#clip…)'>` … `</g>`. Unclipped scenes omit `<defs>` and remain
-  byte-identical.
+  clip-path='url(#clip…)'>` … `</g>`. Unclipped SVG output remains
+  byte-identical; clipped SVG output moves `<clipPath>` definitions into
+  `<defs>`.
 * **PDF (`vector.pdf`)**: emits `q x y w h re W n` for `Clip`, `q` + contour
   path (`m`/`l`/`h`) + `W n` for `ClipPath`, and `Q` for `EndClip`. Because PDF
   `W n` intersects with the current clipping path and `q`/`Q` saves and restores
@@ -208,13 +209,18 @@ flat display list as `Clip(Rect)`.
   `<polygon>` is also accepted as a regular SVG shape.
 * Supports `clip-path='url(#…)'` (and `clip-path='none'`) on `<g>`, leaf shapes,
   `<image>`, `<text>`, and chained `<clipPath>` definitions, including nested
-  groups. A single axis-aligned positive-scale `<rect>` clip imports back as
-  `Clip(Rect)`; rotated rectangles, paths, polygons, circles, ellipses and
-  multi-shape `clipPath` definitions import as `ClipPath(contours)`.
+  groups and forward references (all `<clipPath>` definitions are collected in
+  a first pass). A single axis-aligned positive-scale `<rect>` clip imports back
+  as `Clip(Rect)`; rotated rectangles, paths, polygons, circles, ellipses and
+  multi-shape `clipPath` definitions import as `ClipPath(contours)`. Multi-shape
+  `<clipPath>` children are normalized to positive orientation so opposing
+  windings form a union rather than cancelling (compound holes inside
+  multi-shape `<clipPath>` return `Err`).
 * Rejects missing `clipPath` targets (`Err("unknown clipPath: …")`), direct or
-  indirect cycles (`Err("cyclic clipPath reference: …")`, even if unreferenced),
-  unsupported `clipPathUnits` values other than `userSpaceOnUse`, empty
-  `clipPath` definitions, and clip chains deeper than 32.
+  indirect cycles (`Err("cyclic clipPath reference: …")`, validated in `O(N)`
+  via DAG memoization even if unreferenced), unsupported `clipPathUnits` values
+  other than `userSpaceOnUse`, `clip-rule` other than `nonzero` (including
+  `evenodd`), empty `clipPath` definitions, and clip chains deeper than 32.
 * Scenes containing nested `Clip` and `ClipPath` marks round-trip cleanly from
   `to_svg()` through `parse_svg()`.
 
@@ -245,9 +251,12 @@ verification and clarity around `flate.encode_raw`.
   - a) * dst`) for `Rgba8` tiles over whatever shapes or background already
   exist on the canvas, leaving fully transparent pixels (`alpha == 0`) untouched.
 * **SVG**: `tile_uri` writes color-type 6 (RGBA8) PNG data URIs without host
-  codecs. `std.plot.export.svg` decodes 8-bit RGB and RGBA PNG data URIs
-  (including PNG filters 0–4) directly via `std.compress.unzlib_bytes_limit` so
-  `Rgba8` tiles preserve their alpha channel on round-trip.
+  codecs. `std.plot.export.svg` extracts inline `<image href='data:image/png;base64,…'>`
+  payloads before XML tag parsing (so tiles larger than `std.xml`'s 256 KiB tag
+  cap round-trip up to the 8 MiB SVG limit), checks PNG signature, per-chunk
+  CRC-32, unique initial `IHDR`, contiguous `IDAT` and `IEND`, and decodes
+  8-bit RGB, RGB+`tRNS` (expanded to `Rgba8`) and RGBA PNGs (filters 0–4)
+  directly via `std.compress.unzlib_bytes_limit`.
 
 ### CMYK color space for PDF and EPS
 
@@ -259,8 +268,9 @@ verification and clarity around `flate.encode_raw`.
 | `pdf_cmyk(page)` / `eps_cmyk(page)` | Shortcuts for CMYK PDF and EPS with bundled Plate Sans |
 
 * Default `encode`, `encode_with`, `pdf` and `eps` remain RGB and byte-identical
-  to prior releases. Requesting `ColorSpace.Cmyk` for SVG or bitmap formats
-  returns `Err`.
+  to prior releases (for SVG, unclipped output remains byte-identical while
+  clipped SVG moves `<clipPath>` definitions into `<defs>`). Requesting
+  `ColorSpace.Cmyk` for SVG or bitmap formats returns `Err`.
 * RGB channels `(r, g, b)` convert to CMYK via `max = max(r, g, b)`, `K = 1 -
   max`, and for `max > 0`: `C = (max - r) / max`, `M = (max - g) / max`, `Y =
   (max - b) / max`; pure black `(0, 0, 0)` maps cleanly to `(0, 0, 0, 1)`.

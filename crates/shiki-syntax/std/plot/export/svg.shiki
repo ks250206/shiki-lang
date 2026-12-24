@@ -2,6 +2,7 @@ module std.plot.export.svg
 import std.xml
 import std.bytes
 import std.compress
+import std.hash
 import std.image
 import std.color
 import std.color.{Rgba}
@@ -108,6 +109,14 @@ fn element_clip(el: xml.Element) -> Result[Option[String], String] {
     None => Ok(None),
   }
 }
+fn check_clip_rule(el: xml.Element) -> Result[Unit, String] {
+  if let Some(v) = el.attr("clip-rule") {
+    if v.trim() != "nonzero" {
+      return Err("unsupported clip-rule: " + v.trim())
+    }
+  }
+  Ok(())
+}
 fn paint(el: xml.Element, parent: Paint) -> Result[Paint, String] {
   let mut style = parent
   for attr in el.attrs {
@@ -127,6 +136,11 @@ fn paint(el: xml.Element, parent: Paint) -> Result[Paint, String] {
       "font-size" => { style.size = if v.ends_with("%") { parent.size * number(v.replace("%", ""))? / 100.0 } else { number(v)? } },
       "text-anchor" => { style.anchor = v },
       "baseline-shift" => { style.dy = if v == "super" { parent.dy - parent.size * 0.36 } else if v == "sub" { parent.dy + parent.size * 0.22 } else { parent.dy - number(v)? } },
+      "clip-rule" => {
+        if v.trim() != "nonzero" {
+          return Err("unsupported clip-rule: " + v.trim())
+        }
+      },
       "href" => { if el.name != "image" || !v.starts_with("data:image/png;base64,") {
         return Err("external resources not supported")
       }
@@ -236,63 +250,122 @@ fn be32(b: bytes.Bytes, at: Int) -> Int {
   b.at(at) * 16777216 + b.at(at + 1) * 65536 + b.at(at + 2) * 256 + b.at(at + 3)
 }
 
-// Preserve straight alpha for 8-bit RGB/RGBA PNG data URIs; fall back to
-// std.image.decode for palette, grayscale, interlaced or 16-bit PNGs.
+// Validate PNG structure (signature, chunk CRCs, unique initial IHDR,
+// contiguous IDAT, IEND) and decode 8-bit RGB/RGBA (including RGB tRNS).
+// Fall back to std.image.decode only for valid non-8-bit/palette/gray PNGs.
 fn decode_png_tile(raw: bytes.Bytes) -> Result[image.Image, String] {
   if raw.len() < 33 || raw.at(0) != 137 || raw.at(1) != 80 || raw.at(2) != 78 || raw.at(3) != 71 || raw.at(4) != 13 || raw.at(5) != 10 || raw.at(6) != 26 || raw.at(7) != 10 {
-    return image.decode_bytes(raw)
+    return Err("invalid PNG signature")
   }
   let mut pos = 8
   let mut w = 0
   let mut h = 0
+  let mut depth = 0
   let mut ctype = 0
-  let mut supported = false
+  let mut comp = 0
+  let mut filt = 0
+  let mut interlace = 0
+  let mut chunk_index = 0
+  let mut idat_state = 0
+  let mut seen_iend = false
+  let mut trns: Option[(Int, Int, Int)] = None
   let mut idat = bytes.ByteBuf.new()
-  while pos + 12 <= raw.len() {
+  while pos < raw.len() {
+    if pos + 12 > raw.len() {
+      return Err("truncated PNG chunk")
+    }
     let len = be32(raw, pos)
     if len < 0 || pos + 12 + len > raw.len() {
-      return image.decode_bytes(raw)
+      return Err("truncated PNG chunk")
+    }
+    let tag_and_body = raw.slice(pos + 4, pos + 8 + len)?
+    let stored_crc = be32(raw, pos + 8 + len)
+    let computed_crc = hash.crc32(tag_and_body.to_array())?
+    if computed_crc != stored_crc {
+      return Err("invalid PNG CRC")
     }
     let tag = raw.slice(pos + 4, pos + 8)?.to_utf8().unwrap_or("")
     let body = raw.slice(pos + 8, pos + 8 + len)?
     pos += 12 + len
-    if tag == "IHDR" {
+    if chunk_index == 0 {
+      if tag != "IHDR" {
+        return Err("missing initial PNG IHDR")
+      }
       if len != 13 {
-        return image.decode_bytes(raw)
+        return Err("invalid PNG IHDR length")
       }
       w = be32(body, 0)
       h = be32(body, 4)
-      let depth = body.at(8)
+      depth = body.at(8)
       ctype = body.at(9)
-      let comp = body.at(10)
-      let filt = body.at(11)
-      let interlace = body.at(12)
-      if depth != 8 || (ctype != 2 && ctype != 6) || comp != 0 || filt != 0 || interlace != 0 {
-        return image.decode_bytes(raw)
-      }
-      if w < 1 || h < 1 || w > 4096 || h > 4096 || w > 24000000 / h {
+      comp = body.at(10)
+      filt = body.at(11)
+      interlace = body.at(12)
+      if w < 1 || h < 1 || w > 24000000 / h {
         return Err("invalid PNG dimensions")
       }
-      supported = true
+    } else if tag == "IHDR" {
+      return Err("duplicate PNG IHDR")
     } else if tag == "IDAT" {
+      if idat_state == 2 {
+        return Err("non-contiguous PNG IDAT chunks")
+      }
+      idat_state = 1
       idat = idat.extend(body)
+    } else if tag == "tRNS" {
+      if idat_state != 0 {
+        return Err("PNG tRNS after IDAT")
+      }
+      if trns.is_some() {
+        return Err("duplicate PNG tRNS")
+      }
+      if ctype == 2 {
+        if len != 6 {
+          return Err("invalid PNG RGB tRNS length")
+        }
+        trns = Some((body.at(0) * 256 + body.at(1), body.at(2) * 256 + body.at(3), body.at(4) * 256 + body.at(5)))
+      } else if ctype == 6 {
+        return Err("PNG tRNS not allowed for RGBA")
+      }
     } else if tag == "IEND" {
+      if len != 0 {
+        return Err("invalid PNG IEND length")
+      }
+      if idat_state == 1 { idat_state = 2 }
+      seen_iend = true
+      if pos != raw.len() {
+        return Err("trailing data after PNG IEND")
+      }
       break
+    } else {
+      if idat_state == 1 { idat_state = 2 }
     }
+    chunk_index += 1
   }
-  if !supported || idat.is_empty() {
+  if !seen_iend {
+    return Err("missing PNG IEND")
+  }
+  if idat.is_empty() {
+    return Err("missing PNG IDAT")
+  }
+  if depth != 8 || (ctype != 2 && ctype != 6) || comp != 0 || filt != 0 || interlace != 0 {
     return image.decode_bytes(raw)
   }
   let bpp = if ctype == 6 { 4 } else { 3 }
   let row_len = w * bpp
   let expected = h * (row_len + 1)
+  if expected > 16777216 {
+    return Err("PNG image exceeds byte limit")
+  }
   let inflated = compress.unzlib_bytes_limit(idat.to_bytes(), expected)?
   if inflated.len() != expected {
     return Err("truncated PNG image data")
   }
   let mut prev = bytes.Bytes.filled(row_len, 0)?.to_array()
   let mut cur = bytes.Bytes.filled(row_len, 0)?.to_array()
-  let mut out = bytes.ByteBuf.with_capacity(h * row_len)
+  let has_trns = ctype == 2 && trns.is_some()
+  let out_bpp = if ctype == 6 || has_trns { 4 } else { 3 }
+  let mut out = bytes.ByteBuf.with_capacity(h * w * out_bpp)
   for y in 0..<h {
     let src_off = y * (row_len + 1)
     let ftype = inflated.at(src_off)
@@ -317,11 +390,74 @@ fn decode_png_tile(raw: bytes.Bytes) -> Result[image.Image, String] {
         _ => return Err("invalid PNG filter"),
       }
       cur[x] = recon
-      out = out.push(recon)?
+    }
+    if let Some(key) = trns {
+      let mut px = 0
+      while px < row_len {
+        let r = cur[px]
+        let g = cur[px + 1]
+        let b = cur[px + 2]
+        let alpha = if r == key.0 && g == key.1 && b == key.2 { 0 } else { 255 }
+        out = out.push(r)?.push(g)?.push(b)?.push(alpha)?
+        px += 3
+      }
+    } else {
+      for x in 0..<row_len { out = out.push(cur[x])? }
     }
     for x in 0..<row_len { prev[x] = cur[x] }
   }
-  image.from_bytes(w, h, if ctype == 6 { image.Rgba8 } else { image.Rgb8 }, out.to_bytes())
+  image.from_bytes(w, h, if out_bpp == 4 { image.Rgba8 } else { image.Rgb8 }, out.to_bytes())
+}
+
+// Extract long inline PNG data URI from an <image ...> tag before std.xml
+// parses the tag so large base64 tiles are not capped by xml.parse's 256 KiB limit.
+fn extract_image_href(tag: String) -> (String, Option[String]) {
+  if !(tag.starts_with("image ") || tag.starts_with("image\t") || tag.starts_with("image\n") || tag.starts_with("image\r")) {
+    return (tag, None)
+  }
+  let prefixes = [
+    (" href='data:image/png;base64,", "'"),
+    ("\thref='data:image/png;base64,", "'"),
+    ("\nhref='data:image/png;base64,", "'"),
+    ("\rhref='data:image/png;base64,", "'"),
+    (" href=\"data:image/png;base64,", "\""),
+    ("\thref=\"data:image/png;base64,", "\""),
+    ("\nhref=\"data:image/png;base64,", "\""),
+    ("\rhref=\"data:image/png;base64,", "\""),
+  ]
+  for item in prefixes {
+    let (prefix, quote) = item
+    if let Some(at) = tag.find(prefix) {
+      let val_start = at + prefix.len() - 22
+      let rest = tag.substring(val_start, tag.len()).unwrap_or("")
+      if let Some(rel_end) = rest.find(quote) {
+        let href_val = rest.substring(0, rel_end).unwrap_or("")
+        let scrubbed = tag.substring(0, val_start).unwrap_or("") + "data:image/png;base64,X" + rest.substring(rel_end, rest.len()).unwrap_or("")
+        return (scrubbed, Some(href_val))
+      }
+    }
+  }
+  (tag, None)
+}
+
+fn signed_area(path: Array[Point]) -> F64 {
+  let mut sum = 0.0
+  for i in 0..<path.len() {
+    let a = path[i]
+    let b = path[(i + 1) % path.len()]
+    sum += a.x * b.y - b.x * a.y
+  }
+  sum
+}
+
+fn reverse_points(path: Array[Point]) -> Array[Point] {
+  let mut out: Array[Point] = []
+  let mut i = path.len() - 1
+  while i >= 0 {
+    out = out.push(path[i])
+    i -= 1
+  }
+  out
 }
 
 struct Gradient { name: String, stops: Array[(F64, Rgba)] }
@@ -390,39 +526,75 @@ fn find_clip(clips: Array[ClipDef], id: String) -> Option[ClipDef] {
   None
 }
 
-fn check_clip_chain(clips: Array[ClipDef], id: String, visiting: Array[String], depth: Int) -> Result[Unit, String] {
+fn lookup_height(memo: Array[(String, Int)], id: String) -> Option[Int] {
+  for item in memo { if item.0 == id {
+    return Some(item.1)
+  }
+  }
+  None
+}
+
+// Validate every clipPath chain in O(N) via DAG memoization, rejecting cycles,
+// missing targets, unsupported multi-shape child clip-paths, and depth > 32.
+fn check_clip_chain(clips: Array[ClipDef], id: String, visiting: Array[String], memo: Array[(String, Int)]) -> Result[(Int, Array[(String, Int)]), String] {
   if visiting.contains(id) {
     return Err("cyclic clipPath reference: " + id)
   }
-  let def = find_clip(clips, id).ok_or("unknown clipPath: " + id)?
-  if depth >= 32 {
-    return Err("clip nesting too deep")
+  if let Some(h) = lookup_height(memo, id) {
+    return Ok((h, memo))
   }
+  let def = find_clip(clips, id).ok_or("unknown clipPath: " + id)?
   let next_visit = visiting.push(id)
+  let mut cur_memo = memo
+  let mut max_sub = 0
   if let Some(parent_id) = def.parent_clip {
-    check_clip_chain(clips, parent_id, next_visit, depth + 1)?
+    let (ph, m2) = check_clip_chain(clips, parent_id, next_visit, cur_memo)?
+    cur_memo = m2
+    if ph > max_sub { max_sub = ph }
   }
   for item in def.shapes {
     if let Some(child_id) = item.1 {
-      check_clip_chain(clips, child_id, next_visit, depth + 1)?
+      let (ch, m2) = check_clip_chain(clips, child_id, next_visit, cur_memo)?
+      cur_memo = m2
       if def.shapes.len() > 1 {
         return Err("unsupported clip-path on multi-shape clipPath child")
       }
+      if ch > max_sub { max_sub = ch }
     }
+  }
+  let height = 1 + max_sub
+  if height > 32 {
+    return Err("clip nesting too deep")
+  }
+  Ok((height, cur_memo.push((id, height))))
+}
+
+fn validate_clip_defs(clips: Array[ClipDef]) -> Result[Unit, String] {
+  let mut memo: Array[(String, Int)] = []
+  for c in clips {
+    let (_, next_memo) = check_clip_chain(clips, c.name, [], memo)?
+    memo = next_memo
   }
   Ok(())
 }
 
-fn validate_clip_defs(clips: Array[ClipDef]) -> Result[Unit, String] {
-  for c in clips { check_clip_chain(clips, c.name, [], 0)? }
-  Ok(())
+fn has_emitted(emitted: Array[(String, Matrix)], id: String, m: Matrix) -> Bool {
+  for item in emitted { if item.0 == id && item.1 == m {
+    return true
+  }
+  }
+  false
 }
 
-fn resolve_clip(id: String, ctm: Matrix, clips: Array[ClipDef], w: F64, h: F64, limit: Int, visiting: Array[String], depth: Int) -> Result[(Array[Mark], Int), String] {
+fn resolve_clip_inner(id: String, ctm: Matrix, clips: Array[ClipDef], w: F64, h: F64, limit: Int, visiting: Array[String], depth: Int, emitted: Array[(String, Matrix)]) -> Result[(Array[Mark], Int, Array[(String, Matrix)]), String] {
   if visiting.contains(id) {
     return Err("cyclic clipPath reference: " + id)
   }
   let def = find_clip(clips, id).ok_or("unknown clipPath: " + id)?
+  let m = mul(ctm, def.transform)
+  if has_emitted(emitted, id, m) {
+    return Ok(([], limit, emitted))
+  }
   if depth >= 32 {
     return Err("clip nesting too deep")
   }
@@ -430,21 +602,24 @@ fn resolve_clip(id: String, ctm: Matrix, clips: Array[ClipDef], w: F64, h: F64, 
   let mut out: Array[Mark] = []
   let mut remaining = limit
   let mut cur_depth = depth
-  let m = mul(ctm, def.transform)
+  let mut cur_emitted = emitted
+  // Reserve 1 slot for `def` itself before recursing into parent/child clips.
   if let Some(parent_id) = def.parent_clip {
-    let (parent_marks, rem) = resolve_clip(parent_id, m, clips, w, h, remaining, next_visit, cur_depth)?
+    let (parent_marks, rem, em2) = resolve_clip_inner(parent_id, m, clips, w, h, remaining, next_visit, cur_depth + 1, cur_emitted)?
     out = out.concat(parent_marks)
     remaining = rem
     cur_depth += parent_marks.len()
+    cur_emitted = em2
   }
   if def.shapes.len() == 1 {
     let (child_el, child_clip) = def.shapes[0]
     let cm = match child_el.attr("transform") { Some(t) => transform(m, t)?, None => m }
     if let Some(cid) = child_clip {
-      let (child_marks, rem) = resolve_clip(cid, cm, clips, w, h, remaining, next_visit, cur_depth)?
+      let (child_marks, rem, em2) = resolve_clip_inner(cid, cm, clips, w, h, remaining, next_visit, cur_depth + 1, cur_emitted)?
       out = out.concat(child_marks)
       remaining = rem
       cur_depth += child_marks.len()
+      cur_emitted = em2
     }
     if cur_depth >= 32 {
       return Err("clip nesting too deep")
@@ -459,11 +634,11 @@ fn resolve_clip(id: String, ctm: Matrix, clips: Array[ClipDef], w: F64, h: F64, 
       }
       let at = cm.apply(x, y)
       out = out.push(plot.Clip(plot.Rect { x: at.x, y: at.y, w: cm.a * dx, h: cm.d * dy }))
-      return Ok((out, remaining))
+      return Ok((out, remaining, cur_emitted.push((id, m))))
     }
     let (contours, rem) = clip_element_contours(child_el, cm, w, h, remaining)?
     out = out.push(plot.ClipPath(contours))
-    return Ok((out, rem))
+    return Ok((out, rem, cur_emitted.push((id, m))))
   }
   if cur_depth >= 32 {
     return Err("clip nesting too deep")
@@ -472,16 +647,36 @@ fn resolve_clip(id: String, ctm: Matrix, clips: Array[ClipDef], w: F64, h: F64, 
   for item in def.shapes {
     let (child_el, child_clip) = item
     if let Some(cid) = child_clip {
-      check_clip_chain(clips, cid, next_visit, cur_depth + 1)?
+      let _ = check_clip_chain(clips, cid, next_visit, [])?
       return Err("unsupported clip-path on multi-shape clipPath child")
     }
     let cm = match child_el.attr("transform") { Some(t) => transform(m, t)?, None => m }
     let (contours, rem) = clip_element_contours(child_el, cm, w, h, remaining)?
     remaining = rem
-    for c in contours { all_contours = all_contours.push(c) }
+    // Normalize child contours to positive winding so multi-shape clipPath
+    // children form a union and opposing orientations never cancel each other.
+    let mut has_pos = false
+    let mut has_neg = false
+    for c in contours {
+      let area = signed_area(c)
+      if area > 1e-12 { has_pos = true }
+      if area < -1e-12 { has_neg = true }
+    }
+    if contours.len() > 1 && has_pos && has_neg {
+      return Err("unsupported compound hole in multi-shape clipPath")
+    }
+    for c in contours {
+      let normalized = if signed_area(c) < 0.0 { reverse_points(c) } else { c }
+      all_contours = all_contours.push(normalized)
+    }
   }
   out = out.push(plot.ClipPath(all_contours))
-  Ok((out, remaining))
+  Ok((out, remaining, cur_emitted.push((id, m))))
+}
+
+fn resolve_clip(id: String, ctm: Matrix, clips: Array[ClipDef], w: F64, h: F64, limit: Int, depth: Int) -> Result[(Array[Mark], Int), String] {
+  let (marks, rem, _) = resolve_clip_inner(id, ctm, clips, w, h, limit, [], depth, [])?
+  Ok((marks, rem))
 }
 
 fn shade(stops: Array[(F64, Rgba)], t: F64) -> Result[Rgba, String] {
@@ -498,7 +693,7 @@ fn shade(stops: Array[(F64, Rgba)], t: F64) -> Result[Rgba, String] {
   }
   Ok(stops[stops.len() - 1].1)
 }
-fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradient], limit: Int) -> Result[(Array[Mark], Int), String] {
+fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradient], limit: Int, href_override: Option[String]) -> Result[(Array[Mark], Int), String] {
   let mut remaining = limit
   let mut result: Array[Mark] = []
   let m = style.matrix
@@ -514,7 +709,10 @@ fn shape(el: xml.Element, style: Paint, w: F64, h: F64, gradients: Array[Gradien
   }
   match el.name {
     "image" => {
-      let src = el.attr("href").ok_or("missing embedded image")?
+      let src = match href_override { Some(s) => s, None => el.attr("href").ok_or("missing embedded image")? }
+      if !src.starts_with("data:image/png;base64,") {
+        return Err("external resources not supported")
+      }
       let raw = bytes.from_base64_bytes(src.substring(22, src.len()).ok_or("expected PNG")?)?
       let im = decode_png_tile(raw)?
       let dx = num(el, "width", 0.0)?
@@ -656,6 +854,93 @@ fn text_mark(el: xml.Element, style: Paint) -> Result[Mark, String] {
   Ok(plot.Styled(StyledText { transform, font: style.font, anchor: style.anchor, spans }))
 }
 
+fn tag_is(tag: String, name: String) -> Bool {
+  tag == name || tag.starts_with(name + " ") || tag.starts_with(name + "\t") || tag.starts_with(name + "\n") || tag.starts_with(name + "\r") || tag.starts_with(name + "/")
+}
+
+// First pass: collect all <clipPath> definitions in document order so forward
+// clip-path="url(#...)" references resolve cleanly across the entire SVG.
+fn collect_clip_defs(tokens: Array[String], initial: Paint) -> Result[Array[ClipDef], String] {
+  let mut clips: Array[ClipDef] = []
+  let mut in_clip = false
+  let mut clip_id = ""
+  let mut clip_transform = plot.translate(0.0, 0.0)
+  let mut clip_parent: Option[String] = None
+  let mut clip_shapes: Array[(xml.Element, Option[String])] = []
+  let mut i = 1
+  while i < tokens.len() {
+    let item = tokens[i]
+    i += 1
+    let end = item.find(">").ok_or("malformed tag")?
+    let tag = item.substring(0, end).unwrap_or("").trim()
+    let rest = item.substring(end + 1, item.len()).unwrap_or("")
+    if tag.starts_with("/") {
+      if in_clip {
+        if tag != "/clipPath" || !rest.trim().is_empty() {
+          return Err("mismatched SVG tag")
+        }
+        if clip_shapes.is_empty() {
+          return Err("empty clipPath")
+        }
+        clips = clips.push(ClipDef { name: clip_id, transform: clip_transform, parent_clip: clip_parent, shapes: clip_shapes })
+        in_clip = false
+      }
+      continue
+    }
+    let leaf = tag.ends_with("/")
+    if !in_clip {
+      if !leaf && (tag_is(tag, "text") || tag_is(tag, "title")) {
+        let name = if tag_is(tag, "text") { "text" } else { "title" }
+        while i < tokens.len() {
+          let part = tokens[i]
+          i += 1
+          if part.split(">")[0].trim() == "/" + name { break }
+        }
+        continue
+      }
+      if !tag_is(tag, "clipPath") { continue }
+      let el = xml.parse("<" + tag + if leaf { ">" } else { "/>" })?
+      if el.name != "clipPath" { continue }
+      if leaf {
+        return Err("empty clipPath")
+      }
+      let _style = paint(el, initial)?
+      check_clip_rule(el)?
+      if let Some(units_attr) = el.attr("clipPathUnits") {
+        if units_attr != "userSpaceOnUse" {
+          return Err("unsupported clipPathUnits: " + units_attr)
+        }
+      }
+      clip_id = el.attr("id").ok_or("missing clipPath id")?
+      if clip_id.is_empty() || clips.iter().any(fn(c: ClipDef) { c.name == clip_id }) {
+        return Err("invalid clipPath id")
+      }
+      clip_transform = match el.attr("transform") { Some(t) => transform(plot.translate(0.0, 0.0), t)?, None => plot.translate(0.0, 0.0) }
+      clip_parent = element_clip(el)?
+      clip_shapes = []
+      in_clip = true
+    } else {
+      if !leaf || !rest.trim().is_empty() {
+        return Err("expected geometry element in clipPath")
+      }
+      let el = xml.parse("<" + tag + ">")?
+      let _style = paint(el, initial)?
+      check_clip_rule(el)?
+      match el.name {
+        "rect" | "polygon" | "circle" | "ellipse" | "path" => (),
+        _ => return Err("unsupported clipPath element " + el.name),
+      }
+      let child_clip = element_clip(el)?
+      clip_shapes = clip_shapes.push((el, child_clip))
+    }
+  }
+  if in_clip {
+    return Err("mismatched SVG tag")
+  }
+  validate_clip_defs(clips)?
+  Ok(clips)
+}
+
 /// Optional bounded physical-size SVG subset. No scripts, CSS or remote resources.
 pub fn parse(svg: String) -> Result[Scene, String] {
   parse_limited(svg, 65536, 1048576)
@@ -668,6 +953,11 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
     return Err("SVG exceeds 8 MiB")
   }
   let initial = Paint { matrix: plot.translate(0.0, 0.0), font: "Arial", fill: "black", stroke: "none", alpha: 1.0, fa: 1.0, sa: 1.0, width: 1.0, dash: [], size: 12.0, weight: false, italic: false, anchor: "start", dy: 0.0 }
+  let tokens = svg.trim().split("<")
+  if tokens[0] != "" {
+    return Err("expected SVG")
+  }
+  let clips = collect_clip_defs(tokens, initial)?
   let mut stack = [("", initial, 0)]
   let mut clip_depth = 0
   let mut w = 0.0
@@ -675,16 +965,7 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
   let mut gradients: Array[Gradient] = []
   let mut gradient_id = ""
   let mut stops: Array[(F64, Rgba)] = []
-  let mut clips: Array[ClipDef] = []
-  let mut clip_id = ""
-  let mut clip_transform = plot.translate(0.0, 0.0)
-  let mut clip_parent: Option[String] = None
-  let mut clip_shapes: Array[(xml.Element, Option[String])] = []
   let mut marks: Array[Mark] = []
-  let tokens = svg.trim().split("<")
-  if tokens[0] != "" {
-    return Err("expected SVG")
-  }
   let mut i = 1
   while i < tokens.len() {
     let item = tokens[i]
@@ -702,11 +983,6 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
           return Err("empty gradient")
         }
         gradients = gradients.push(Gradient { name: gradient_id, stops: stops })
-      } else if tag == "/clipPath" {
-        if clip_shapes.is_empty() {
-          return Err("empty clipPath")
-        }
-        clips = clips.push(ClipDef { name: clip_id, transform: clip_transform, parent_clip: clip_parent, shapes: clip_shapes })
       }
       if parent.2 > 0 {
         if marks.len() + parent.2 > max_marks {
@@ -719,22 +995,16 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
       continue
     }
     let leaf = tag.ends_with("/")
-    let el = xml.parse("<" + tag + if leaf { ">" } else { "/>" })?
-    if parent.0 == "radialGradient" && (el.name != "stop" || !leaf) {
-      return Err("expected gradient stop")
-    }
     if parent.0 == "clipPath" {
       if !leaf || !rest.trim().is_empty() {
         return Err("expected geometry element in clipPath")
       }
-      let _style = paint(el, initial)?
-      match el.name {
-        "rect" | "polygon" | "circle" | "ellipse" | "path" => (),
-        _ => return Err("unsupported clipPath element " + el.name),
-      }
-      let child_clip = element_clip(el)?
-      clip_shapes = clip_shapes.push((el, child_clip))
       continue
+    }
+    let (parse_tag, href_override) = extract_image_href(tag)
+    let el = xml.parse("<" + parse_tag + if leaf { ">" } else { "/>" })?
+    if parent.0 == "radialGradient" && (el.name != "stop" || !leaf) {
+      return Err("expected gradient stop")
     }
     if !leaf && (el.name == "text" || el.name == "title") {
       if parent.0 == "" {
@@ -753,7 +1023,7 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
         let cref = element_clip(block)?
         let mut cmarks: Array[Mark] = []
         if let Some(cid) = cref {
-          let (resolved, rem) = resolve_clip(cid, block_style.matrix, clips, w, h, remaining, [], clip_depth)?
+          let (resolved, rem) = resolve_clip(cid, block_style.matrix, clips, w, h, remaining, clip_depth)?
           cmarks = resolved
           remaining = rem
         }
@@ -804,7 +1074,7 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
         },
         "g" => {
           if let Some(cid) = element_clip(el)? {
-            let (resolved, rem) = resolve_clip(cid, style.matrix, clips, w, h, remaining, [], clip_depth)?
+            let (resolved, rem) = resolve_clip(cid, style.matrix, clips, w, h, remaining, clip_depth)?
             if marks.len() + resolved.len() > max_marks {
               return Err("SVG mark limit exceeded")
             }
@@ -814,20 +1084,7 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
             clip_depth += opened_clips
           }
         },
-        "clipPath" => {
-          if let Some(units_attr) = el.attr("clipPathUnits") {
-            if units_attr != "userSpaceOnUse" {
-              return Err("unsupported clipPathUnits: " + units_attr)
-            }
-          }
-          clip_id = el.attr("id").ok_or("missing clipPath id")?
-          if clip_id.is_empty() || clips.iter().any(fn(c: ClipDef) { c.name == clip_id }) {
-            return Err("invalid clipPath id")
-          }
-          clip_transform = match el.attr("transform") { Some(t) => transform(plot.translate(0.0, 0.0), t)?, None => plot.translate(0.0, 0.0) }
-          clip_parent = element_clip(el)?
-          clip_shapes = []
-        },
+        "clipPath" => (),
         "radialGradient" => {
           stops = []
           gradient_id = el.attr("id").ok_or("missing gradient id")?
@@ -851,11 +1108,11 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
       let cref = element_clip(el)?
       let mut cmarks: Array[Mark] = []
       if let Some(cid) = cref {
-        let (resolved, rem) = resolve_clip(cid, style.matrix, clips, w, h, remaining, [], clip_depth)?
+        let (resolved, rem) = resolve_clip(cid, style.matrix, clips, w, h, remaining, clip_depth)?
         cmarks = resolved
         remaining = rem
       }
-      let (batch, left) = shape(el, style, w, h, gradients, remaining)?
+      let (batch, left) = shape(el, style, w, h, gradients, remaining, href_override)?
       if marks.len() + batch.len() + 2 * cmarks.len() > max_marks {
         return Err("SVG mark limit exceeded")
       }
@@ -865,7 +1122,6 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
       for _ in 0..<cmarks.len() { marks = marks.push(plot.EndClip) }
     }
   }
-  validate_clip_defs(clips)?
   if stack.len() != 1 || w == 0.0 || marks.is_empty() {
     return Err("incomplete SVG")
   }

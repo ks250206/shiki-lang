@@ -262,7 +262,10 @@ fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Resu
       if shape.width > 0.0 {
         let radius = 0.5 * shape.width * scale
         let bound = radius + 0.5
-        for segment in segments(shape)? {
+        let segs = segments(shape)?
+        if segs.is_empty() { continue }
+        if segs.len() == 1 && mask.is_none() {
+          let segment = segs[0]
           let x = scale * segment.a.x - 0.5
           let y = scale * segment.a.y - 0.5
           let u = scale * segment.b.x - 0.5
@@ -288,14 +291,87 @@ fn strip(marks: Array[s.Mark], scale: F64, w: Int, start: Int, end: Int) -> Resu
               let a = px - t * dx
               let b = py - t * dy
               let dist = (a * a + b * b).sqrt()
-              let mut opacity = ink.a * clamp(bound - dist).min(2.0 * radius)
+              let opacity = ink.a * clamp(bound - dist).min(2.0 * radius)
               if opacity <= 0.0 { continue }
+              let k = ((j - start) * w + i) * 3
+              if opacity >= 1.0 {
+                pixels[k] = rr
+                pixels[k + 1] = gg
+                pixels[k + 2] = bb
+              } else {
+                let inva = 1.0 - opacity
+                pixels[k] = floor(inva * pixels[k].to_f64() + opacity * red + 0.5)
+                pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + opacity * green + 0.5)
+                pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + opacity * blue + 0.5)
+              }
+            }
+          }
+        } else {
+          // Accumulate union (max) coverage across all segments of the stroke first,
+          // then apply the clip mask and composite once so joins never double-darken.
+          let mut sxmin = right
+          let mut sxmax = left - 1
+          let mut symin = bottom
+          let mut symax = top - 1
+          for segment in segs {
+            let x = scale * segment.a.x - 0.5
+            let y = scale * segment.a.y - 0.5
+            let u = scale * segment.b.x - 0.5
+            let v = scale * segment.b.y - 0.5
+            sxmin = sxmin.min(floor(x.min(u) - bound).max(left))
+            sxmax = sxmax.max(floor(x.max(u) + bound).min(right - 1))
+            symin = symin.min(floor(y.min(v) - bound).max(top))
+            symax = symax.max(floor(y.max(v) + bound).min(bottom - 1))
+          }
+          if sxmin > sxmax || symin > symax { continue }
+          let bw = sxmax - sxmin + 1
+          let bh = symax - symin + 1
+          let mut cov = bytes.Bytes.filled(bw * bh, 0)?.to_array()
+          for segment in segs {
+            let x = scale * segment.a.x - 0.5
+            let y = scale * segment.a.y - 0.5
+            let u = scale * segment.b.x - 0.5
+            let v = scale * segment.b.y - 0.5
+            let dx = u - x
+            let dy = v - y
+            let inv = 1.0 / (dx * dx + dy * dy).max(1e-14)
+            let xmin = floor(x.min(u) - bound).max(sxmin)
+            let xmax = floor(x.max(u) + bound).min(sxmax)
+            let ymin = floor(y.min(v) - bound).max(symin)
+            let ymax = floor(y.max(v) + bound).min(symax)
+            let horizontal = dy.abs() <= 1e-10
+            let slope = if horizontal { 0.0 } else { dx / dy }
+            let half = bound * (1.0 + slope.abs())
+            for j in ymin..=ymax {
+              let py = j.to_f64() - y
+              let mid = x + py * slope
+              let lo = if horizontal { xmin } else { xmin.max(floor(mid - half)) }
+              let hi = if horizontal { xmax } else { xmax.min(floor(mid + half)) }
+              let row_off = (j - symin) * bw
+              for i in lo..=hi {
+                let px = i.to_f64() - x
+                let t = clamp((px * dx + py * dy) * inv)
+                let a = px - t * dx
+                let b = py - t * dy
+                let dist = (a * a + b * b).sqrt()
+                let c = floor(clamp(bound - dist).min(2.0 * radius) * 65536.0 + 0.5)
+                if c > cov[row_off + (i - sxmin)] { cov[row_off + (i - sxmin)] = c }
+              }
+            }
+          }
+          for j in symin..=symax {
+            let row_off = (j - symin) * bw
+            let strip_row = (j - start) * w
+            for i in sxmin..=sxmax {
+              let c = cov[row_off + (i - sxmin)]
+              if c <= 0 { continue }
+              let mut opacity = ink.a * (c.to_f64() / 65536.0)
               if let Some(m) = mask {
-                let cm = m[(j - start) * w + i]
+                let cm = m[strip_row + i]
                 if cm == 0 { continue }
                 opacity = opacity * cm.to_f64() / 255.0
               }
-              let k = ((j - start) * w + i) * 3
+              let k = (strip_row + i) * 3
               if opacity >= 1.0 {
                 pixels[k] = rr
                 pixels[k + 1] = gg
