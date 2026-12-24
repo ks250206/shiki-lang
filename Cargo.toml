@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/*"]
+# Wasmtime stays out of this workspace and its lockfile (ADR 0365).
+exclude = ["crates/shiki-component-helper"]
 resolver = "3"
 
 [workspace.package]
@@ -12,4 +14,5 @@ publish = false
 shiki-syntax = { path = "crates/shiki-syntax" }
 shiki-interpreter = { path = "crates/shiki-interpreter" }
 stacker = "0.1.25"
+shiki-wit = { path = "crates/shiki-wit" }
 shiki-rt = { path = "crates/shiki-rt" }

@@ -1,0 +1,91 @@
+import wit.acme.compound.api
+import wit.acme.compound.types
+import wit.world
+import wit_types
+
+fn bit(yes: Bool) -> Int { if yes { 1 } else { 0 } }
+
+pub fn text() -> Int effects { Unsafe } { world.give_text().len() }
+pub fn words() -> Int effects { Unsafe } { world.give_words().join("").len() }
+pub fn numbers() -> U32 effects { Unsafe } {
+  let mut n = 0u32
+  for x in world.give_numbers() { n += x }
+  n
+}
+pub fn longs() -> Int effects { Unsafe } { world.give_longs().len() }
+pub fn chars() -> Int effects { Unsafe } { world.give_chars().len() }
+pub fn bools() -> Int effects { Unsafe } {
+  let mut n = 1
+  for x in world.give_bools() { n = n * 10 + bit(x == true) }
+  n
+}
+pub fn shape() -> Int effects { Unsafe } {
+  match world.give_shape() {
+    types.Shape.Empty => 0,
+    types.Shape.Dot(p) => 100 + bit(p.on == true),
+    types.Shape.Tag(s) => 200 + s.len(),
+    types.Shape.Sign(x) => 300 + bit(x == true),
+    types.Shape.Color(types.Color.Blue) => 402,
+    _ => 999,
+  }
+}
+pub fn color() -> Int effects { Unsafe } { match world.give_color() { types.Color.Red => 0, types.Color.Green => 1, types.Color.Blue => 2 } }
+pub fn small() -> Int effects { Unsafe } { world.give_small().len() }
+pub fn smalls() -> Int effects { Unsafe } {
+  let mut n = 0
+  for x in world.give_smalls() { n = n * 10 + x.len() }
+  n
+}
+pub fn colors() -> Int effects { Unsafe } { world.give_colors().len() }
+pub fn maybe() -> U8 effects { Unsafe } { match world.give_maybe() { Some(x) => x, None => 200u8 } }
+pub fn outcome() -> U8 effects { Unsafe } { match world.give_result() { Ok(x) => x, Err(x) => 100u8 + x } }
+pub fn point() -> Int effects { Unsafe } { bit(world.give_point().on == true) }
+
+pub fn wide(x: String) -> String effects { Unsafe } { api.wide(x, "b", "", "d", "e", "f", "g", "h", x) + x }
+pub fn eight(x: String) -> types.Color effects { Unsafe } { api.eight(x, "b", "c", "d", "e", "f", "", x) }
+pub fn seventeen(x: U8) -> Int effects { Unsafe } {
+  api.seventeen(x, -2i16, 3u8, 4u64, 5u8, 0.5f32, 7u8, -8.25, 9u8, true, 11u8, '🫖', 13u8, -14i8, 15u8, 16u32, x)
+}
+pub fn many(a: types.Every) -> types.Every effects { Unsafe } {
+  let point = types.Point { x: -1i32, y: 2.5, on: true }
+  api.many(a, types.Line { label: "row", points: [point, point], next: None }, Some(point))
+  a
+}
+pub fn share(x: U8) -> U8 effects { Unsafe } {
+  match wit_types.Percent.try_from(x) { Ok(p) => api.share(p).value(), Err(_) => 255u8 }
+}
+pub fn shares() -> U8 effects { Unsafe } {
+  let mut n = 0u8
+  for p in api.shares([]) { n += p.value() }
+  n
+}
+pub fn reports() -> String effects { Unsafe } {
+  match api.reports() {
+    Ok(rows) => {
+      let mut out = ""
+      for r in rows {
+        out += r.name.value() + if r.parts.len() == 2 { ":2" } else { ":" }
+        if let Some(s) = r.area { out += if s.high - s.low == 7u32 { "+7" } else { "+" } }
+        out += ";"
+      }
+      out
+    },
+    Err((p, why)) => if p.value() == 99u8 { why + "99" } else { why },
+  }
+}
+
+// Every value is bounded, so only the first round can grow memory.
+pub fn stress(n: U32, keep: Array[String]) -> Array[String] effects { Unsafe } {
+  let point = types.Point { x: 1i32, y: 0.5, on: false }
+  let mut row = types.Line { label: "start", points: [point], next: None }
+  let mut words = keep
+  let mut i = 0u32
+  while i < n {
+    let text = world.take(row.label, words)
+    words = api.echo_words(keep)
+    row = api.echo_line(types.Line { label: text, points: row.points, next: Some(point) })
+    i += 1u32
+  }
+  keep.push(row.label).push(words.join(","))
+}
+pub fn safe() -> Int { 7 }

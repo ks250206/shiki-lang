@@ -16,6 +16,21 @@ pub fn half(a: F64) -> F16 { a.to_f16() }
 "#,
     )
     .unwrap();
+    // The derived order links the whole prelude, which has functions for the
+    // U64 record of a native program. A library must not call them.
+    fs::write(
+        dir.join("ordered.shiki"),
+        r#"
+@derive(Eq, Ord)
+pub struct Wrap { pub k: U64 }
+pub fn before(a: Wrap, b: Wrap) -> Bool { a < b }
+pub fn label(a: U64) -> String { a.to_string() }
+"#,
+    )
+    .unwrap();
+    for target in ["component", "browser"] {
+        success(cli(dir, &["ordered.shiki", "--target", target]));
+    }
     success(cli(dir, &["numbers.shiki", "--target", "component"]));
     let bytes = fs::read(dir.join("numbers.component.wasm")).unwrap();
     assert!(matches!(

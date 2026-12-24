@@ -23,7 +23,7 @@ current behavior.
 | --- | --- |
 | Generator | [component.shiki](../compiler/component.shiki) always emits `package shiki:library; world library`. Exports are pure, synchronous, non-generic `pub fn` declarations of the entry module. There are no imports, interfaces, resources or flags. |
 | Schema | [wasm.rs](../crates/shiki-cli/src/interop/wasm.rs) pairs the Shiki function list with the world's exports using `zip`. Only the number of functions is checked. Field and case rows are also positional. |
-| Importer | [host/wit](../crates/shiki-interpreter/src/host/wit/interface.rs) reads one file with one world, direct function exports and no imports. It rejects fixed-width integers, flags and resources. Every call creates a new instance. |
+| Importer | [shiki-wit](../crates/shiki-wit/src/interface.rs) reads one file with one world, direct function exports and no imports. It rejects fixed-width integers, flags and resources. Every call creates a new instance. |
 | Host | Wasmi, without Wasm GC or Exception Handling. It rejects ordinary `--target component` output, at the exceptions or GC section. The exception is the string concatenation path of ADR 0336, for functions with at most 8 `String` parameters (16 flat slots). |
 | Memory | The library arena and the WASI scratch area claim the same bytes. See [Memory](#5-linear-memory-and-arena-lifetimes). |
 
@@ -90,10 +90,27 @@ None of them walks a `Resolve` independently.
   rejected. Limits are 256 files, 1 MiB per file, 8 MiB in total, 4,096
   types, 1,024 functions and type depth 24. `Wit.call` keeps its smaller
   limits from the policy path (64 KiB, 256 functions, 64 parameters).
+* Four more limits protect the resolver. By a conservative estimate, a type
+  must take less than 2 GiB (at most `i32::MAX` bytes), and so must all
+  parameters of one function together. A contract can expand to 2^20 nested
+  types, for each named type and for all functions of the world together.
+  The last limit is on the work of resolving. Worlds plus `include`
+  statements, times the items that each could copy, can be at most 2^21.
+  A function counts 1 plus its parameters. A type counts 1 plus its fields,
+  cases, labels or tuple elements. Each name in `include … with { … }` counts
+  as much as the largest item. For this, an inline interface is one item with
+  all its functions and types, and unnamed types count with the item that
+  uses them. This is checked before included worlds are copied.
+* In a contract, the limits for a type also apply to types that no function
+  uses. `Wit.call` checks the size only of types that functions use, and has
+  its own expansion limit.
 
 **Diagnostics.** Contract errors use `SHK-B001` and I/O errors `SHK-B002`.
 WIT errors give the WIT file, line and column. Conformance errors give the
-Shiki span and name the WIT item.
+Shiki span and name the WIT item. Text output has one diagnostic for each
+error. JSON output keeps one object for a failed build: its position is that
+of the first error, and each later error is a line of its message that starts
+with `file:line:column: `.
 
 | Condition | Message content |
 | --- | --- |
@@ -115,6 +132,9 @@ must hash the following, in this order, as length-prefixed fields:
    `/` separators, the path and SHA-256 of its bytes. This includes files
    whose items were not selected;
 4. the target, build options and embedded policy records (section 7).
+
+The file list and the option list each start with a tag and their number of
+elements. A path that is not valid UTF-8 is an error.
 
 The key contains no absolute path, modification time or directory order. The
 files are read once. The same bytes are hashed and parsed.
@@ -160,7 +180,8 @@ without knowing about WIT. `shiki wit-bindings` gains a mode that writes the
 same files under `wit/` for the editor and `shiki check`. During a build, a
 file already at such a path must equal the generated text, otherwise the
 build stops and says it is stale. Any other local module under `wit` is
-rejected with `--wit`.
+rejected with `--wit`. A path with the name of a dependency, such as
+`help.wit.util`, is no such module and leads to the file of the dependency.
 
 **Exports.** World-level functions are `pub fn` declarations of the entry
 module. An exported interface is implemented by a module that the entry
@@ -253,10 +274,13 @@ The biased Core representation of `U64` is converted at the boundary
 and never leaves it.
 
 **Discriminants.** Widths are 1 byte up to 256 cases, 2 bytes up to 65,536
-and 4 bytes beyond that. A value outside the cases traps. The existing rule
-that a `bool` must be 0 or 1 stays, although the Canonical ABI accepts any
-nonzero value. A conforming host always lowers 0 or 1. Relaxing the rule
-needs its own decision.
+and 4 bytes beyond that. A value outside the cases traps.
+
+**Booleans.** The Canonical ABI accepts any nonzero value as true, although a
+conforming host always lowers 0 or 1. The result of an import follows it, both
+as a flat value (#675) and anywhere in memory (#677): every nonzero value
+becomes 1 before Shiki code sees it. The existing rule that a `bool` must be 0
+or 1 stays for export parameters. Relaxing it there needs its own decision.
 
 **Enums.** Code-first builds keep emitting `variant` for unit-only enums, so
 existing WIT does not change. In WIT-first builds a unit-only Shiki enum
@@ -292,7 +316,17 @@ results, at any depth, and also values that the caller claims are valid.
 * Imported interfaces normally get plain types. To refine one, declare it in
   an optional `wit_types` module, which cannot import `wit.*` modules. The
   generated module then declares an alias to that type. The unrefined shape
-  must match.
+  must match. An alias of an unnamed type, such as `type percent = u8` or
+  `type names = list<string>`, has no row of its own, so the name of its
+  original definition selects the type (#675, #677). The rules must come from
+  the file that the build inspected. A dependency with the alias `wit_types`,
+  or a second module with that name, is an error, because it could supply a
+  weaker rule.
+* A type of `wit_types` that contains another refined type must use it. With
+  `Percent` declared, a `Quote` whose `rate` is `percent` in the WIT cannot
+  have a plain `U8` there, and `list<percent>` cannot be `Array[U8]`. Rows
+  resolve aliases, so the build compares these declarations with the names in
+  the WIT, also if only an export uses them (#677).
 * The value is lifted completely, then the generated `Name@try_from` runs
   for inner types before outer types. The user body never sees an unchecked
   value.
@@ -453,7 +487,7 @@ use WASI, so #680 does not move anything:
 
 | Region | Opened | Closed |
 | --- | --- | --- |
-| Export input | By the host through `cabi_realloc`, in state 0 | After all parameters are copied to GC values, before refinement checks and the body |
+| Export input | By the host through `cabi_realloc`, in state 0 | After all parameters are copied to GC values and checked, before the body |
 | Import temporary | Before lowering import arguments. The wrapper keeps the cursor in a Wasm local. | After the result is copied to GC values. The cursor returns to the saved value. |
 | WASI scratch | At the start of a standard operation | At its end |
 | Export return | After the body, for an indirect result | By `cabi_post_*` |
@@ -461,7 +495,9 @@ use WASI, so #680 does not move anything:
 An import call performs these steps: save the cursor; lower arguments and,
 if needed, the parameter area and return area; set word 140 to the cursor;
 set state 2; call; set state 1 and word 140 to 0; lift the result; restore the
-cursor; check refinements. The host can use `cabi_realloc` during state 2, and
+cursor. The lift calls `try_from` for each refined value when its parts are
+complete. A failed check traps before the restore and leaves state 1, which
+closes the instance. The host can use `cabi_realloc` during state 2, and
 that memory is released by the same restore.
 
 For a bounded workload with values of the same size, ten thousand calls in one
@@ -518,6 +554,25 @@ component host has no such check, so the guest keeps its own.
 `cabi_post_*` calls no imports, because the Canonical ABI clears `may_leave`
 while it runs.
 
+On entry to state 3 the wrapper records which export returned and the address
+of its result in two private Wasm globals. Each `cabi_post_<name>` traps, and
+changes nothing, unless both its own export and its argument match them.
+
+**After a trap.** Wasm code cannot catch a trap or run code while one unwinds, so
+the state stays where the trap found it. The guest and the host share the
+work:
+
+| Trap in | State left | Closed by the Core guest | Closed by the component host |
+| --- | --- | --- | --- |
+| Guest code | 1 | All exports, `cabi_post_*` and `cabi_realloc` | The whole instance |
+| An import | 2 | All exports and `cabi_post_*` | The whole instance, `cabi_realloc` included |
+
+In state 2 the guest cannot distinguish an import that has trapped from one
+that is still running and may allocate its result. Full invalidation after an
+import trap therefore comes from the component host, which refuses to enter the
+instance again. An embedder that uses the Core module directly must discard
+the instance itself.
+
 #### Function indices
 
 Let *N* be the number of Core function imports, *R* the number of runtime
@@ -534,11 +589,12 @@ helper h           = N + R + F + h
 | --- | ---: | ---: | ---: |
 | Library | 0 | 3 | 3 |
 | Host-run WasmGC | 3, plus `math` and `take` if used | 0 | 3–5 |
-| WASI with *k* extra system calls | 4 + *k* | 10 | 14 + *k* |
+| WASI with *k* extra system calls | 4 + *k* | 11 | 15 + *k* |
 
 Frame, trap and print are imports in the second row and runtime functions in
-the others. The emitter builds one table from symbolic names to indices after
-the import list is known. Calls, element segments, `ref.func`, start and
+the others. The eleventh WASI function formats decimals. Its index is reserved
+even if nothing prints a float. The emitter builds one table from symbolic
+names to indices after the import list is known. Calls, element segments, `ref.func`, start and
 exports read the table. Literal indices such as `call(8 + offset)` are
 removed. Phase 15 adds a runtime function, which changes *R* and nothing
 else. Imports follow resolver row order.

@@ -15,7 +15,11 @@ extern "C" {
  * buffers before the call returns. Policy checks happen in `begin`, before
  * any I/O. Every output is required: a null one returns ARGUMENT, as does an
  * impossible `args`, and nothing starts or is lost. */
+#ifndef SHIKI_HOST_V2_TEXT
+#define SHIKI_HOST_V2_TEXT
+/* Both headers define it, because each can be used alone. */
 typedef struct { const uint8_t *data; uint64_t len; } ShikiHostV2Text;
+#endif
 
 /* A typed SQL value: a parameter, or one cell of a row. */
 #define SHIKI_CELL_NULL 0u

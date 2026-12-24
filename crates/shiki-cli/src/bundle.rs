@@ -190,7 +190,7 @@ pub fn start() -> Option<ExitCode> {
             &project,
             &mut sources,
             json,
-            (Some("interpreter"), None, None),
+            (Some("interpreter"), None, None, None),
             (
                 5000,
                 policy.as_deref(),

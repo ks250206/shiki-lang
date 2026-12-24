@@ -869,3 +869,104 @@ pub fn flat_keys(g: resolve.Globals, q: String, args: Array[Ty], kind: String) -
   }
   (out, has_map)
 }
+
+// Starts the reason for a type that only the interpreter can pass (SHK-B001).
+pub const NO_CORE: String = "unsupported Core "
+
+// The type of a `Wit.call` argument or result as component.rs of
+// shiki-host-providers reads it, and whether a WIT type can match. The
+// interpreter refuses the same types before the program runs, except for
+// those of NO_CORE.
+pub fn component_type(g: resolve.Globals, t: Ty, seen: Array[String]) -> Result[(String, Bool), String] {
+  let large = "recursive or excessively large data schema"
+  let other: Result[(String, Bool), String] = Ok(("x", false))
+  if units.dim(t) != "" {
+    return other
+  }
+  let (head, children) = match t {
+    Ty.TyUnit => ("u", []),
+    Ty.TyBool => ("b", []),
+    Ty.TyChar => ("c", []),
+    Ty.TyInt => ("i", []),
+    Ty.TyF64 => ("f", []),
+    Ty.TyNarrow("F32") => ("s", []),
+    Ty.TyString => ("t", []),
+    Ty.TyArray(x) => ("L", [("", x)]),
+    Ty.TyOption(x) => ("O", [("", x)]),
+    Ty.TyResult(x, e) => ("R", [("", x), ("", e)]),
+    // WIT has these types. Native programs have the integers too (#657), but
+    // the wire form of `Wit.call` only has the types of the other rows.
+    Ty.TyFixed(_) | Ty.TyEnumSet(_) => return Err(NO_CORE + types.show(t)),
+    Ty.TyMap(Ty.TyString, _) | Ty.TyEnumMap(_, _) => return other,
+    Ty.TyNamed(q, args) if q == types.TUPLE => {
+      let mut items: Array[(String, Ty)] = []
+      for x in args { items = items.push(("", x)) }
+      ("T" + args.len().to_string() + ":", items)
+    },
+    Ty.TyNamed(q, args) if g.records.contains_key(q) => {
+      let r = g.records.get(q).unwrap()
+      if seen.contains(types.show(t)) {
+        return other
+      }
+      if r.source.affine {
+        return Err("affine values cannot be serialized or decoded")
+      }
+      if has_inner_field(r.fields) {
+        return Err("decode the base value and call the newtype constructor")
+      }
+      if !r.source.invariants.is_empty() {
+        return Err("convert a plain record and use try_from to check its invariant")
+      }
+      let mut items: Array[(String, Ty)] = []
+      for (i, f) in r.fields.iter().enumerate() {
+        if custom_info(g, r, i).is_some() {
+          return other
+        }
+        items = items.push((f.name + ";", types.substitute(f.ty, r.generics, args)))
+      }
+      ("S" + r.source.name.text + ";" + items.len().to_string() + ":", items)
+    },
+    Ty.TyNamed(q, args) if g.enums.contains_key(q) => {
+      let e = g.enums.get(q).unwrap()
+      if seen.contains(types.show(t)) {
+        return other
+      }
+      let mut items: Array[(String, Ty)] = []
+      let mut prefix = ""
+      let mut known = true
+      for tag in e.tags {
+        let fields = g.variants.get(q + "." + tag).unwrap().fields
+        if fields.is_empty() { prefix += tag + ";-" } else {
+          items = items.push((prefix + tag + ";+", types.substitute(fields[0], e.generics, args)))
+          prefix = ""
+        }
+        if fields.len() > 1 { known = false }
+      }
+      if !known {
+        return other
+      }
+      // Cases without a payload come before the next one that has one.
+      items = items.push((prefix, Ty.TyUnit))
+      ("V" + e.source.name.text + ";" + e.tags.len().to_string() + ":", items)
+    },
+    _ => return Err("unsupported data type " + types.show(t) + "; use Int, F64, Bool, String, Char, Option, arrays, tuples, Map[String, V], structs or enums"),
+  }
+  if seen.len() >= 24 {
+    return Err(large)
+  }
+  let path = seen.push(types.show(t))
+  let mut text = head
+  let mut known = true
+  for (i, (label, child)) in children.iter().enumerate() {
+    text += label
+    // The last entry of an enum only ends its cases.
+    if head.starts_with("V") && i + 1 == children.len() { break }
+    let (inner, ok) = component_type(g, child, path)?
+    text += inner
+    known = known && ok
+    if text.len() > 65536 {
+      return Err(large)
+    }
+  }
+  Ok((text, known))
+}

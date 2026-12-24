@@ -317,3 +317,18 @@ mod boundary;
 
 #[path = "interop/component_numeric.rs"]
 mod component_numeric;
+
+#[path = "interop/contract.rs"]
+mod contract;
+
+#[path = "interop/flags.rs"]
+mod flags;
+
+#[path = "interop/imports.rs"]
+mod imports;
+
+#[path = "interop/scalar_imports.rs"]
+mod scalar_imports;
+
+#[path = "interop/compound_imports.rs"]
+mod compound_imports;

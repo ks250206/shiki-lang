@@ -591,7 +591,7 @@ fn full_counts_only_instrument_emitted_operations_on_request() {
         };
         assert_eq!(count("frame_count="), 1);
         assert_eq!(count("alloc_count="), 1);
-        // Header + two words, plus two cursors of 72 bytes to print a value.
+        // Header + two words, plus the two-cursor console traversal (72B Cursor).
         assert_eq!(count("calloc_bytes="), 96 + 2 * 72);
         let enabled = usize::from(flag == "1");
         assert_eq!(count("frameless_count="), 2 * enabled);

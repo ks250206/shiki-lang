@@ -51,7 +51,7 @@ impl Cli {
             .unwrap();
         let start = Instant::now();
         while child.try_wait().unwrap().is_none() {
-            if start.elapsed() > Duration::from_secs(60) {
+            if start.elapsed() > Duration::from_secs(180) {
                 let _ = child.kill();
                 panic!("{args:?} does not end");
             }

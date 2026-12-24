@@ -214,9 +214,6 @@ pub async fn build_or_handoff(source: String, args: Array[String], allow_handoff
     Ok(()) => Ok(false),
     Err(message) => {
       let code = code_of(message)
-      if code == core_opt.INTERNAL {
-        return Err(message)
-      }
       if allow_handoff && code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {
         return Ok(true)
       }

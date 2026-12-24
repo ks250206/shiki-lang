@@ -14,6 +14,9 @@
 //! Reuse therefore always writes into a Slot which holds no owner.
 //! A dead owner which became a reuse token (#617) keeps its Slot in the same
 //! way, from the acquire to the consume, the abandon edge or the failure path.
+//! Owners that edges pass to one another prefer one Slot. A move between two
+//! values of the same Slot then needs no code, so a loop does not pay for the
+//! owners it only carries along.
 //! An immediate occupies its Slot from its definition to its last use, over
 //! ordinary, back, tail and unwind edges alike. A scalar register is spilled
 //! per block, so its Slot is reserved between its first and last spill there.
@@ -63,6 +66,9 @@ pub struct SlotStats {
     pub scalar_slots: usize,
     pub scratch: usize,
     pub staging: usize,
+    /// Owner moves over edges, and those that stay in their Slot.
+    pub edge_moves: usize,
+    pub kept_moves: usize,
     /// No physical frame at all (direct calls, #610).
     pub frameless: bool,
     /// Frameless, with an option among its values.
@@ -148,6 +154,26 @@ impl Copies {
         out
     }
 
+    /// Drop the moves whose source and destination share a Slot, and return
+    /// their arguments. Those owners stay where they are, so the edge must not
+    /// release them either. An edge with reuse tokens (#617) keeps every move:
+    /// `reuse_edge` empties the sources before it handles the tokens. So does
+    /// the identity layout, where no two values share a Slot.
+    pub fn keep_in_place(&mut self, map: &SlotMap, transfer: &abi::Transfer) -> Vec<ValueId> {
+        let mut kept = vec![];
+        if !map.is_compressed() || !transfer.acquire.is_empty() {
+            return kept;
+        }
+        for i in (self.payload..self.src.len()).rev() {
+            if self.moves[i] == 1 && map.slot(self.src[i]) == map.slot(self.dst[i]) {
+                kept.push(self.src.remove(i));
+                self.dst.remove(i);
+                self.moves.remove(i);
+            }
+        }
+        kept
+    }
+
     /// Slots that `shiki_rt_edge` uses at the end of the frame. It stages a
     /// single move in a local variable.
     /// An edge with reuse tokens (`reuse_edge`, #617) always stages.
@@ -231,6 +257,21 @@ impl Pool {
     }
     fn clear(&mut self, n: usize) {
         self.taken[n / 64] &= !(1 << (n % 64));
+    }
+    fn is_free(&self, n: usize) -> bool {
+        self.taken
+            .get(n / 64)
+            .is_none_or(|w| w & (1 << (n % 64)) == 0)
+    }
+    /// The first free index among `wanted`, else the lowest one.
+    fn prefer(&mut self, wanted: &[usize]) -> usize {
+        match wanted.iter().find(|&&n| self.is_free(n)) {
+            Some(&n) => {
+                self.set(n);
+                n
+            }
+            None => self.take(),
+        }
     }
     fn take(&mut self) -> usize {
         let word = self
@@ -569,14 +610,67 @@ impl Facts<'_> {
         (out, pool.size)
     }
 
+    /// Groups of owners that edges pass to one another, as the number of the
+    /// group of each member. Only a hint for [`Self::color_memory`]: members
+    /// may be alive together.
+    fn webs(&self) -> HashMap<ValueId, usize> {
+        fn root(up: &mut [usize], mut n: usize) -> usize {
+            while up[n] != n {
+                up[n] = up[up[n]];
+                n = up[n];
+            }
+            n
+        }
+        let mut ids = HashMap::new();
+        let mut up: Vec<usize> = vec![];
+        for block in &self.f.blocks {
+            for (e, _) in edges(&block.terminator.as_ref().unwrap().kind) {
+                let params = &self.f.blocks[e.target.0].params;
+                let payload = params.len() - e.args.len();
+                for (&v, p) in e.args.iter().zip(&params[payload..]) {
+                    if self.class(v) != Class::Owner || self.class(p.id) != Class::Owner {
+                        continue;
+                    }
+                    let [a, b] = [v, p.id].map(|v| {
+                        let n = *ids.entry(v).or_insert_with(|| {
+                            up.push(up.len());
+                            up.len() - 1
+                        });
+                        root(&mut up, n)
+                    });
+                    up[a] = b;
+                }
+            }
+        }
+        ids.values_mut().for_each(|n| *n = root(&mut up, *n));
+        ids
+    }
+
     /// Greedy coloring of the memory values along the dominator order.
     /// Strict SSA makes it conflict free; [`SlotMap::verify`] checks that.
+    /// Any free color is correct. An owner takes the one that its web used
+    /// first, which is the color of the loop header rather than the one of a
+    /// value that a branch of the body makes.
     #[allow(clippy::type_complexity)]
     fn color_memory(
         &self,
         immediates: &[BTreeSet<ValueId>],
     ) -> (BTreeMap<ValueId, usize>, [usize; 2], Vec<Vec<ValueId>>) {
-        let mut colors = BTreeMap::new();
+        let mut colors: BTreeMap<ValueId, usize> = BTreeMap::new();
+        let webs = self.webs();
+        // Distinct colors of each web, in the order of their first use.
+        let mut used = HashMap::<usize, Vec<usize>>::new();
+        let mut pick = |pool: &mut Pool, v: ValueId| match webs.get(&v) {
+            Some(&web) => {
+                let used = used.entry(web).or_default();
+                let c = pool.prefer(used);
+                if !used.contains(&c) {
+                    used.push(c);
+                }
+                c
+            }
+            None => pool.take(),
+        };
         let mut pools = [Pool::default(), Pool::default()];
         let mut held = vec![vec![]; self.f.blocks.len()];
         let index = |c: Class| usize::from(c == Class::Immediate);
@@ -606,7 +700,7 @@ impl Facts<'_> {
             }
             for &v in &start {
                 let pool = &mut pools[index(self.class(v))];
-                colors.entry(v).or_insert_with(|| pool.take());
+                colors.entry(v).or_insert_with(|| pick(pool, v));
             }
             for v in &start {
                 if self.class(*v) == Class::Immediate && !last.contains_key(v) {
@@ -624,7 +718,7 @@ impl Facts<'_> {
                     match colors.get(&d) {
                         Some(&c) => pool.set(c),
                         None => {
-                            colors.insert(d, pool.take());
+                            colors.insert(d, pick(pool, d));
                         }
                     }
                 }
@@ -977,6 +1071,15 @@ impl SlotMap {
         } else {
             x.f.blocks.iter().map(|b| b.params.len()).max().unwrap_or(0)
         };
+        let (mut edge_moves, mut kept_moves) = (0, 0);
+        for (block, plan) in x.f.blocks.iter().zip(&x.plan.blocks) {
+            let kind = &block.terminator.as_ref().unwrap().kind;
+            for ((e, selector), transfer) in edges(kind).into_iter().zip(&plan.exits) {
+                let mut copies = Copies::new(x.f, e, selector, transfer, x.regs);
+                edge_moves += copies.moves.iter().filter(|&&m| m == 1).count();
+                kept_moves += copies.keep_in_place(self, transfer).len();
+            }
+        }
         SlotStats {
             function: name.to_owned(),
             values: x.plan.values.len(),
@@ -994,6 +1097,8 @@ impl SlotMap {
             scalar_slots: slots(Class::Scalar),
             scratch,
             staging,
+            edge_moves,
+            kept_moves,
             frameless: false,
             composite: false,
             exclusion,
@@ -1008,7 +1113,7 @@ impl SlotMap {
 pub(in crate::native_codegen) fn report(frames: &[SlotStats], declarations: usize, full: bool) {
     let line = |s: &SlotStats| {
         eprintln!(
-            "native_slots function={:?} values={} logical={} physical={} register_only={} owners={}/{} immediates={}/{} scalars={}/{} diagnostic_only={} call_scalars={} returned_scalars={} scratch={} staging={} frameless={} identity={} call={}",
+            "native_slots function={:?} values={} logical={} physical={} register_only={} owners={}/{} immediates={}/{} scalars={}/{} diagnostic_only={} call_scalars={} returned_scalars={} scratch={} staging={} edge_moves={} kept_moves={} frameless={} identity={} call={}",
             s.function,
             s.values,
             s.logical,
@@ -1025,6 +1130,8 @@ pub(in crate::native_codegen) fn report(frames: &[SlotStats], declarations: usiz
             s.returned_scalars,
             s.scratch,
             s.staging,
+            s.edge_moves,
+            s.kept_moves,
             usize::from(s.frameless),
             s.identity.unwrap_or("-").replace(' ', "-"),
             match &s.exclusion {
@@ -1039,7 +1146,7 @@ pub(in crate::native_codegen) fn report(frames: &[SlotStats], declarations: usiz
     }
     let sum = |f: fn(&SlotStats) -> usize| -> usize { frames.iter().map(f).sum() };
     eprintln!(
-        "native_slots_total functions={} frameless={} identity={} values={} logical={} physical={} register_only={} diagnostic_only={} max_logical={} max_physical={}",
+        "native_slots_total functions={} frameless={} identity={} values={} logical={} physical={} register_only={} diagnostic_only={} edge_moves={} kept_moves={} max_logical={} max_physical={}",
         frames.len(),
         sum(|s| usize::from(s.frameless)),
         sum(|s| usize::from(s.identity.is_some() && !s.frameless)),
@@ -1048,6 +1155,8 @@ pub(in crate::native_codegen) fn report(frames: &[SlotStats], declarations: usiz
         sum(|s| s.physical),
         sum(|s| s.register_only),
         sum(|s| s.diagnostic_only),
+        sum(|s| s.edge_moves),
+        sum(|s| s.kept_moves),
         frames.iter().map(|s| s.logical).max().unwrap_or(0),
         frames.iter().map(|s| s.physical).max().unwrap_or(0),
     );

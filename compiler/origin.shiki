@@ -11,41 +11,47 @@ module origin
 //   r<length>:<start>:<size>  stands for <size> bytes from <start>
 //   i<length>                 inserted text
 
-// Unicode reserves these characters for such internal use.
-const BEGIN: String = "\u{FDD0}"
-const HEAD: String = "\u{FDD1}"
-const CLOSE: String = "\u{FDD2}"
+// The three characters around a marked text: `begin` head `head` text `close`.
+pub struct Marks { begin: String, head: String, close: String }
 
-// Whether marks can be told apart from the text of `source`. Without marks
-// a pass keeps no record.
-pub fn markable(source: String) -> Bool { !source.contains(BEGIN) && !source.contains(HEAD) && !source.contains(CLOSE) }
+// Marks which do not occur in `source`, so that they can be told apart from
+// its text. Unicode reserves the first ones for such internal use, and a
+// source which holds one of them gets the next free characters.
+pub fn marks(source: String) -> Marks {
+  let mut free: Array[String] = []
+  // U+FDD0
+  let mut code = 64976
+  while free.len() < 3 {
+    let mark = Char.from_int(code).unwrap().to_string()
+    if !source.contains(mark) { free = free.push(mark) }
+    code += 1
+  }
+  Marks { begin: free[0], head: free[1], close: free[2] }
+}
 
-pub fn copied(on: Bool, start: Int, text: String) -> String {
-  if on && text != "" { BEGIN + start.to_string() + HEAD + text + CLOSE } else { text }
+// For a pass whose caller needs no record.
+pub fn unmarked() -> Marks { Marks { begin: "", head: "", close: "" } }
+
+pub fn copied(by: Marks, start: Int, text: String) -> String {
+  if by.begin != "" && text != "" { by.begin + start.to_string() + by.head + text + by.close } else { text }
 }
 
 // `text` stands for the source from `start` to `end`.
-pub fn replaced(on: Bool, start: Int, end: Int, text: String) -> String {
-  if on && text != "" { BEGIN + start.to_string() + ":" + (end - start).to_string() + HEAD + text + CLOSE } else { text }
+pub fn replaced(by: Marks, start: Int, end: Int, text: String) -> String {
+  if by.begin != "" && text != "" { by.begin + start.to_string() + ":" + (end - start).to_string() + by.head + text + by.close } else { text }
 }
 
-// The record of a pass over a source which cannot carry marks. The host
-// then finds the changed part of the module by comparing both texts.
-const UNKNOWN: String = "?"
-
 // The text without its marks, and its pieces. `source` is the text the pass
-// read: without `markable` there, characters like the marks are its own.
+// read, which gave the pass its marks.
 pub fn collect(source: String, marked: String) -> (String, String) {
-  if !markable(source) {
-    return (marked, if marked == source { "" } else { UNKNOWN })
-  }
-  let parts = marked.split(BEGIN)
+  let by = marks(source)
+  let parts = marked.split(by.begin)
   let mut texts = [parts[0]]
   let mut pieces: Array[String] = []
   if parts[0] != "" { pieces = pieces.push("i" + parts[0].byte_len().to_string()) }
   for part in parts[1..<parts.len()] {
-    let (head, rest) = part.split_once(HEAD).unwrap()
-    let (text, tail) = rest.split_once(CLOSE).unwrap()
+    let (head, rest) = part.split_once(by.head).unwrap()
+    let (text, tail) = rest.split_once(by.close).unwrap()
     pieces = pieces.push((if head.contains(":") { "r" } else { "c" }) + text.byte_len().to_string() + ":" + head)
     if tail != "" { pieces = pieces.push("i" + tail.byte_len().to_string()) }
     texts = texts.push(text).push(tail)
@@ -53,16 +59,98 @@ pub fn collect(source: String, marked: String) -> (String, String) {
   (texts.join(""), pieces.join(" "))
 }
 
-@test fn collects_pieces_in_bytes() {
-  let marked = "x" + copied(true, 7, "日本") + replaced(true, 1, 4, "b") + "yz"
-  assert collect("", marked) == ("x日本byz", "i1 c6:7 r1:1:3 i2")
-  assert copied(false, 7, "a") == "a" && copied(true, 7, "") == ""
-  assert !markable("a" + CLOSE) && markable("日本")
+// `len` bytes at `at` of the result come from `size` bytes at `from`. Of
+// inserted text, `from` is only the nearest place.
+pub struct Piece { pub kind: String, pub at: Int, pub len: Int, pub from: Int, pub size: Int }
+
+// The pieces of every pass, the last pass first.
+pub fn passes(text: String) -> Array[Array[Piece]] {
+  let mut out: Array[Array[Piece]] = []
+  for pass in text.split("|") {
+    let mut pieces: Array[Piece] = []
+    let mut at = 0
+    let mut near = 0
+    for item in pass.split(" ") {
+      if item == "" { continue }
+      let kind = if item.starts_with("c") { "c" } else if item.starts_with("r") { "r" } else { "i" }
+      let ns = item.strip_prefix(kind).unwrap().split(":").iter().map(fn(n: String) { n.to_int().unwrap() }).collect()
+      let from = ns.get(1).unwrap_or(near)
+      let size = if kind == "c" { ns[0] } else { ns.get(2).unwrap_or(0) }
+      pieces = pieces.push(Piece { kind, at, len: ns[0], from, size })
+      at += ns[0]
+      near = from + size
+    }
+    if !pieces.is_empty() { out = [pieces].concat(out) }
+  }
+  out
 }
 
-@test fn keeps_a_source_which_holds_marks() {
-  for source in [BEGIN, "a" + HEAD, CLOSE + "b", BEGIN + "7" + HEAD + "x" + CLOSE] {
-    assert collect(source, copied(markable(source), 0, source)) == (source, "")
-    assert collect(source, source + "y") == (source + "y", UNKNOWN)
+// The place in the source of a span of the result, by the rules of
+// `Origin::locate` in the host.
+pub fn written(passes: Array[Array[Piece]], start: Int, end: Int) -> (Int, Int) {
+  let mut span = (start, end)
+  for pieces in passes { span = located(pieces, span.0, span.1) }
+  span
+}
+
+fn located(pieces: Array[Piece], start: Int, end: Int) -> (Int, Int) {
+  let mut lo = 0
+  let mut hi = pieces.len()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if pieces[mid].at + pieces[mid].len <= start { lo = mid + 1 } else { hi = mid }
+  }
+  let mut found = (-1, -1)
+  let mut i = lo
+  while i < pieces.len() && pieces[i].at < end {
+    let p = pieces[i]
+    i += 1
+    if p.kind == "i" { continue }
+    let mut a = p.from
+    let mut b = p.from + p.size
+    if p.kind == "c" {
+      if start > p.at { a += start - p.at }
+      if end < p.at + p.len { b -= p.at + p.len - end }
+    }
+    found = if found.0 < 0 { (a, b) } else { (if a < found.0 { a } else { found.0 }, if b > found.1 { b } else { found.1 }) }
+  }
+  if found.0 >= 0 {
+    return found
+  }
+  // Only inserted text, or an empty span.
+  let p = pieces[if lo < pieces.len() { lo } else { pieces.len() - 1 }]
+  if p.kind != "c" {
+    return (p.from, p.from + p.size)
+  }
+  let inside = if start < p.at { 0 } else if start - p.at > p.len { p.len } else { start - p.at }
+  (p.from + inside, p.from + inside)
+}
+
+@test fn finds_the_written_place() {
+  // `a日b` became `xa` + `NN` + `b!`, and then `xaNN` moved behind `b!`.
+  let record = "i1 c1:0 r2:1:3 c1:4 i1|c2:4 c4:0"
+  let at = fn(a: Int, b: Int) { written(passes(record), a, b) }
+  assert at(0, 1) == (4, 5) && at(1, 2) == (5, 5)
+  assert at(3, 4) == (0, 1) && at(5, 6) == (1, 4) && at(4, 6) == (1, 4)
+  assert at(2, 6) == (0, 4) && at(0, 6) == (0, 5) && at(9, 12) == (4, 4)
+  assert written(passes(""), 3, 9) == (3, 9)
+}
+
+@test fn collects_pieces_in_bytes() {
+  let by = marks("")
+  let marked = "x" + copied(by, 7, "日本") + replaced(by, 1, 4, "b") + "yz"
+  assert collect("", marked) == ("x日本byz", "i1 c6:7 r1:1:3 i2")
+  assert copied(unmarked(), 7, "a") == "a" && copied(by, 7, "") == ""
+}
+
+@test fn keeps_the_pieces_of_a_source_which_holds_marks() {
+  let by = marks("")
+  for source in [by.begin, "a" + by.head, by.close + "b", by.begin + "7" + by.head + "x" + by.close, copied(marks(by.begin), 0, "日") + by.head] {
+    let other = marks(source)
+    let size = source.byte_len()
+    assert !source.contains(other.begin) && !source.contains(other.head) && !source.contains(other.close)
+    assert collect(source, copied(other, 0, source)) == (source, format("c{}:0", size))
+    let edited = replaced(other, 0, 1, "xy") + copied(other, 1, source) + "z"
+    assert collect(source, edited) == ("xy" + source + "z", format("r2:0:1 c{}:1 i1", size))
   }
 }

@@ -1,0 +1,7 @@
+package lab:composed;
+
+let library = new lab:plug {};
+let program = new lab:socket {
+  "acme:lab/ledger@1.0.0": library["acme:lab/ledger@1.0.0"],
+};
+export program["acme:lab/audit@1.0.0"];

@@ -278,12 +278,17 @@ fn line_column(text: String, offset: Int) -> (Int, Int) {
   (line, column)
 }
 
+// The path of a module as an error names it.
+pub fn shown(file: Int, name: String, entry: String) -> String {
+  let base = parent(entry)
+  if file == 0 { entry } else if name.starts_with("/") || name.starts_with("<") || name.contains(":") || (base != "" && name.starts_with(base)) { name } else { base + name }
+}
+
 // Every command names the place of an error as the host does:
 // `file:line:column: error[code]: message`, or the same in JSON.
 pub fn diagnostic(d: resolve.Problem, files: Array[(String, String)], entry: String, json: Bool) -> String {
   let (name, source) = files.get(d.at.file).unwrap_or((entry, ""))
-  let base = parent(entry)
-  let path = if d.at.file == 0 { entry } else if name.starts_with("/") || name.starts_with("<") || name.contains(":") || (base != "" && name.starts_with(base)) { name } else { base + name }
+  let path = shown(d.at.file, name, entry)
   let (line, col) = line_column(source, d.at.start)
   if !json {
     return path + ":" + line.to_string() + ":" + col.to_string() + ": error[" + d.code + "]: " + d.message

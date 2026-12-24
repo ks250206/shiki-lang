@@ -357,6 +357,17 @@ pub const TASK_HOST: &[&str] = &[
     "Task.suspend",
     "Task.blocked",
     "Task.until",
+    "Wit.call",
+    "Wit.put",
+    "Wit.put_f32",
+    "Wit.count",
+    "Wit.int",
+    "Wit.f64",
+    "Wit.f32",
+    "Wit.bool",
+    "Wit.char",
+    "Wit.text",
+    "Wit.size",
 ];
 
 /// Every operation a standalone program may import from its runtime.
@@ -393,6 +404,12 @@ pub fn uses_process(core: &ir::Program<ir::core::Function>) -> bool {
     performs(core, |name| {
         name.starts_with("Process.") || name.starts_with("Signal.")
     })
+}
+
+/// Whether the program calls WIT components. The other programs never link
+/// the client of the component helper (ADR 0365).
+pub fn uses_wit(core: &ir::Program<ir::core::Function>) -> bool {
+    performs(core, |name| name.starts_with("Wit."))
 }
 
 fn performs(core: &ir::Program<ir::core::Function>, mut wanted: impl FnMut(&str) -> bool) -> bool {
@@ -716,6 +733,21 @@ fn task_signature(
         "Task.handle" => return n == 0 && handle(core, Some(ty), SYNC).is_some(),
         "Task.error" => return n == 0 && *ty == IrTy::String,
         "Task.suspend" => return n == 0 && *ty == IrTy::Unit,
+        "Wit.put" => {
+            return *ty == IrTy::Unit
+                && n == 1
+                && matches!(
+                    operand(0),
+                    Some(IrTy::Int | IrTy::F64 | IrTy::Bool | IrTy::Char | IrTy::String)
+                );
+        }
+        "Wit.put_f32" => return *ty == IrTy::Unit && n == 1 && operand(0) == Some(&IrTy::F32),
+        "Wit.count" => return *ty == IrTy::Unit && n == 1 && int(0),
+        "Wit.f64" => return n == 0 && *ty == IrTy::F64,
+        "Wit.f32" => return n == 0 && *ty == IrTy::F32,
+        "Wit.bool" => return n == 0 && *ty == IrTy::Bool,
+        "Wit.char" => return n == 0 && *ty == IrTy::Char,
+        "Wit.text" => return n == 0 && *ty == IrTy::String,
         _ => {}
     }
     if *ty != IrTy::Int {
@@ -729,8 +761,9 @@ fn task_signature(
     match name {
         "Task.wait" | "Task.run" => n == 2 && int(0) && int(1),
         "Task.guard" => n == 1 && handle(core, operand(0), &["Mutex", "Semaphore"]).is_some(),
-        "Task.number" | "Task.blocked" => n == 0,
+        "Task.number" | "Task.blocked" | "Wit.int" | "Wit.size" => n == 0,
         "Task.until" => n == 1 && operand(0).is_some_and(|t| net::is_server(core, t)),
+        "Wit.call" => n == 3 && (0..3).all(|i| operand(i) == Some(&IrTy::String)),
         "Task.sleep" | "Channel.new" | "Broadcast.new" | "Semaphore.new" => n == 1 && int(0),
         "Watch.new" => n == 1,
         "Mutex.new" => n <= 1,

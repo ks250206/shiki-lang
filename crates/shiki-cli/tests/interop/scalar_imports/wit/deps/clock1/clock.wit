@@ -1,0 +1,2 @@
+package acme:clock@1.0.0;
+interface now { now: func() -> s64; }

@@ -982,7 +982,7 @@ fn stage2_operations_generate_directly() {
     }
     // Shapes that only this front end checks: a reshape keeps the element
     // count and a transpose needs two axes. The packaged compiler prints
-    // `CODE FILE:START:END MESSAGE`.
+    // `FILE:LINE:COL: error[CODE]: MESSAGE`.
     for (receiver, method, arguments, code, message) in [
         (
             "Tensor[F32, 2, 2].zeros()",
@@ -1016,7 +1016,9 @@ fn stage2_operations_generate_directly() {
         let source = format!(
             "fn main() effects {{ Console }} {{\n  println({receiver}.{method}({arguments}))\n}}\n"
         );
-        let column = source.lines().nth(1).unwrap().find(method).unwrap() + 1;
+        let start = source.find(method).unwrap();
+        let line_start = source.find('\n').unwrap() + 1;
+        let column = start - line_start + 1;
         fs::write(dir.join("main.shiki"), source).unwrap();
         each_target(|target| {
             let out = Command::new(&stage)

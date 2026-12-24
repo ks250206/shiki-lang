@@ -40,6 +40,13 @@ def main():
         raise ValueError(f"Workspace crates missing from audited lockfile: {sorted(missing)}")
     if not {"shiki-providers", "shiki-host-providers", "shiki-gpu"} <= members or packages["shiki-rt"].get("dependencies"):
         raise ValueError("Missing providers or unexpected shiki-rt dependencies")
+    # The component helper has its own workspace (ADR 0365).
+    helper = "crates/shiki-component-helper/Cargo.lock"
+    scanned = scan(ROOT / Path(helper).parent, "cargo", "audit", "--deny", "warnings")
+    if scanned["warnings"] or scanned["settings"]["ignore"] or not scanned["database"]["last-commit"]:
+        raise ValueError("RustSec scan of the component helper is incomplete or has warnings")
+    files[helper] = lock(helper, scanned["lockfile"]["dependency-count"],
+                         scanned["vulnerabilities"]["count"])
     for directory in ("docs", "editors/vscode"):
         audit = scan(ROOT / directory, "npm", "audit", "--package-lock-only",
                      "--include=dev", "--audit-level=low")

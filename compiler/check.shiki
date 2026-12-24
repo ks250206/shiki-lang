@@ -70,13 +70,33 @@ pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Adapt
   finish(adapt(unchanged(sources), sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_marked(pair.1)) }).collect()), checked)
 }
 
+// The position in the source as written of a span in the checked program.
+pub fn written_at(c: infer.Checked, at: Loc) -> Loc { placed(places_of(c, at.file), at) }
+
+// The parsed record of a file, for more than one `placed`.
+pub fn places_of(c: infer.Checked, file: Int) -> Array[Array[origin.Piece]] {
+  if file < 0 || file >= c.origins.len() { [] } else { origin.passes(c.origins[file]) }
+}
+
+pub fn placed(passes: Array[Array[origin.Piece]], at: Loc) -> Loc {
+  // A synthetic span is past the end of every file.
+  if at.start >= 2147483648 {
+    return at
+  }
+  let (start, end) = origin.written(passes, at.start, at.end)
+  Loc { file: at.file, start, end }
+}
+
+pub fn written(c: infer.Checked, p: Problem) -> Problem { Problem { at: written_at(c, p.at), ..p } }
+
 pub fn finish(special: Adapted, checked: infer.Checked) -> Result[(infer.Checked, Adapted), Problem] {
   // Each pass must consume the exact text used for its byte spans. Bind names
   // before projecting dyn arguments, then check the generated positional calls.
   let normalized = adapt(special, arguments.marked(special.files, checked))
   let bound = if normalized.files == special.files { checked } else { recheck(normalized.files, checked)? }
   let result = adapt(normalized, projected(normalized.files, bound))
-  if result.files == normalized.files { Ok((bound, normalized)) } else { Ok((recheck(result.files, bound)?, result)) }
+  let c = if result.files == normalized.files { bound } else { recheck(result.files, bound)? }
+  Ok((infer.Checked { origins: result.origins, ..c }, result))
 }
 
 // Explicit arguments stay in evaluation order. Default expressions move
@@ -131,7 +151,7 @@ fn recheck(sources: Array[(String, String)], original: infer.Checked) -> Result[
 // The projections with the marks of `origin`.
 fn projected(files: Array[(String, String)], c: infer.Checked) -> Array[(String, String)] {
   if !c.coercions.entries().any(fn(e: (Int, (Loc, types.Ty, types.Ty))) { match e.1.1 { types.Ty.TyDyn(_) => true, _ => false } }) {
-    return files.iter().map(fn(f: (String, String)) { (f.0, origin.copied(origin.markable(f.1), 0, f.1)) }).collect()
+    return files.iter().map(fn(f: (String, String)) { (f.0, origin.copied(origin.marks(f.1), 0, f.1)) }).collect()
   }
   let mut result: Array[(String, String)] = []
   for i in 0..<files.len() { result = result.push((files[i].0, upcast.elaborate(c, files, i))) }
@@ -362,4 +382,29 @@ fn sync_handles_have_no_structural_equality() {
   let tree = "enum Tree[T] { Leaf(T), Branch(Array[Tree[T]]) }\nfn eq(t: Tree[Int]) -> Bool { t == t }"
   assert check_package([("@", tree)]).is_ok()
   assert check_package([("@", tree.replace("Tree[Int]", "Tree[Broadcast[Int]]"))]).unwrap_err().code == "SHK-T001"
+}
+
+@test
+fn declarations_keep_their_written_positions() {
+  let head = "import lib\ntrait Named { fn name(self) -> String }\ntrait Loud: Named { }\n"
+  let body = "fn helper(n: Int = 1, s: String = \"é\") -> Int { n }\nfn narrow(x: dyn Loud) -> dyn Named { x }\nfn g() -> Int { helper() + helper(s: \"b\", n: 2) + lib.k() }\nenum Access { Read, Write }\n"
+  let lib = ("lib", "pub fn k(n: Int = 3) -> Int { n }\npub enum Late { A }\n")
+  // The first characters that `origin.marks` would choose.
+  let marks = "// \u{FDD0}7\u{FDD1}x\u{FDD2} \u{FDD4}\n"
+  for source in ["import lib\n" + body.replace("fn narrow(x: dyn Loud) -> dyn Named { x }\n", ""), head + body, marks + head + body] {
+    let c = check_package([("@", source), lib]).unwrap()
+    for m in c.g.modules {
+      let text = if m.file == 0 { source } else { lib.1 }
+      for e in m.program.enums {
+        let start = text.split(e.name.text)[0].byte_len()
+        assert written_at(c, Loc { file: m.file, start: e.name.span.start, end: e.name.span.end }) == Loc { file: m.file, start, end: start + e.name.text.byte_len() }
+        assert e.name.span.start != start
+      }
+      for f in m.program.functions {
+        if f.signature.name.text.contains("__") || f.signature.name.text.contains("project") || f.signature.name.text.contains("@") { continue }
+        let start = text.split("fn " + f.signature.name.text)[0].byte_len() + 3
+        assert written_at(c, Loc { file: m.file, start: f.signature.name.span.start, end: f.signature.name.span.end }) == Loc { file: m.file, start, end: start + f.signature.name.text.byte_len() }
+      }
+    }
+  }
 }

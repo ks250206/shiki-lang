@@ -6,7 +6,7 @@ use crate::{
 };
 #[cfg(not(target_family = "wasm"))]
 use shiki_syntax::Literal;
-use shiki_syntax::{Diagnostic, Fallible, Name, Numeric, Span, TUPLE};
+use shiki_syntax::{Diagnostic, Fallible, Name, Numeric, Span, TUPLE, Width};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn attach_unit(shape: &mut Shape, unit: UnitSpec) {
@@ -56,8 +56,9 @@ pub(crate) struct Schema<'p> {
     pub params: &'p [(Name, Name)],
     /// Only encoded: a record with an invariant holds checked values.
     pub encode: bool,
-    /// WIT boundary schema: permits WIT-specific shapes (`F32`, `Unit`,
-    /// `Result[T, E]`, nested `Option[Option[T]]`).
+    /// WIT boundary schema: permits WIT-specific shapes (`F32`, the
+    /// fixed-width integers up to 64 bits, `Unit`, `Result[T, E]`, nested
+    /// `Option[Option[T]]`).
     pub wit: bool,
     /// The nominal types being built, outermost first.
     building: Vec<String>,
@@ -159,6 +160,8 @@ impl Globals<'_> {
             Ty::Bool => Shape::Bool,
             Ty::F64 => Shape::Float,
             Ty::Narrow(shiki_syntax::Dtype::F32) if cx.wit => Shape::F32,
+            // WIT has no 128-bit integers.
+            Ty::Fixed(w) if cx.wit && !matches!(w, Width::I128 | Width::U128) => Shape::Fixed(*w),
             Ty::Char => Shape::Char,
             Ty::String => Shape::Text,
             Ty::Unit if cx.wit => Shape::Unit,
@@ -238,8 +241,12 @@ impl Globals<'_> {
                         },
                     )?;
                     let concrete = self.specialize(ty, field);
+                    // `Wit.call` takes no part in serialization (#671): every
+                    // field has its declared type there, and no `@serde`
+                    // attribute but a custom conversion has an effect.
                     // Resolve deferred generic `@serde(default)` trait descriptors now.
-                    if let Some(Fallback::DefaultTrait(desc)) = wire.serde_default.get(key)
+                    if !cx.wit
+                        && let Some(Fallback::DefaultTrait(desc)) = wire.serde_default.get(key)
                         && desc.is_empty()
                     {
                         if !self.standard("Default") || !self.implements(&concrete, "Default", &[])
@@ -263,7 +270,9 @@ impl Globals<'_> {
                         };
                         wire.serde_default.insert(key.clone(), fb);
                     }
-                    if wire.skip.contains(key) {
+                    // `Wit.call` moves every field and ignores the names and
+                    // options of data formats, so it needs the real type.
+                    if wire.skip.contains(key) && !cx.wit {
                         // Skipped fields never cross the wire; store a placeholder shape.
                         fields.insert(key.clone(), Shape::Bool);
                         continue;
@@ -301,7 +310,8 @@ impl Globals<'_> {
                     if let Some(unit) = self.field_units.get(&(name.clone(), key.clone())) {
                         attach_unit(&mut fshape, unit.clone());
                     }
-                    if wire.flatten.contains(key)
+                    if !cx.wit
+                        && wire.flatten.contains(key)
                         && !matches!(fshape, Shape::Record(..) | Shape::Map(_))
                     {
                         return Err(Diagnostic::new(
@@ -314,7 +324,7 @@ impl Globals<'_> {
                     }
                     fields.insert(key.clone(), fshape);
                 }
-                if !wire.flatten.is_empty() {
+                if !cx.wit && !wire.flatten.is_empty() {
                     for fmt in [FormatKind::Serde, FormatKind::Json, FormatKind::Csv] {
                         let mut flat_keys = Vec::new();
                         crate::codec::collect_flat_keys(&fields, &wire, fmt, &mut flat_keys);
@@ -355,7 +365,9 @@ impl Globals<'_> {
                         UnknownFields::Default,
                     )
                 });
-                if let EnumTagging::Internal { tag: tag_key } = &ewire.tagging {
+                if !cx.wit
+                    && let EnumTagging::Internal { tag: tag_key } = &ewire.tagging
+                {
                     for (vtag, vfields) in &variants {
                         match vfields.as_slice() {
                             [] | [Shape::Map(_)] => {}
@@ -654,6 +666,7 @@ impl Shape {
             // The program defines `codec_ref` for its named shapes (ADR 0204).
             Self::Ref(r) => format!("Ref(codec_ref({:?}))", r.name),
             Self::F32 => "F32".into(),
+            Self::Fixed(w) => format!("Fixed(shiki_syntax::Width::{w:?})"),
             Self::Unit => "Unit".into(),
             Self::Result(ok, err) => format!(
                 "Result(Box::new({}),Box::new({}))",
@@ -794,7 +807,52 @@ impl EnumWire {
     }
 }
 
+/// The members of a named type in declaration order.
+pub enum Boundary {
+    Record(Vec<(String, Ty)>),
+    Enum(Vec<(String, Vec<Ty>)>),
+}
+
 impl crate::Checked<'_> {
+    /// One level of a record or enum, with its type arguments substituted.
+    /// Unlike the methods below this has no size limit. The caller walks a
+    /// finite WIT type next to it and stops where that one ends.
+    pub fn boundary(&self, ty: &Ty) -> Option<Boundary> {
+        let Ty::Named(name, args) = ty else {
+            return None;
+        };
+        if let Some(decl) = self.program.structs.iter().find(|d| &d.name.text == name) {
+            let types = self.globals.records.get(name)?;
+            if decl.generics.len() != args.len() {
+                return None;
+            }
+            let field = |(f, _): &(shiki_syntax::Name, _)| {
+                let field = self.globals.specialize(ty, types.get(&f.text)?);
+                Some((f.text.clone(), field))
+            };
+            return decl
+                .fields
+                .iter()
+                .map(field)
+                .collect::<Option<_>>()
+                .map(Boundary::Record);
+        }
+        let decl = self.program.enums.iter().find(|d| &d.name.text == name)?;
+        if decl.generics.len() != args.len() {
+            return None;
+        }
+        let case = |tag: &String| {
+            let fields = &self.globals.variants.get(tag)?.1;
+            let fields = fields.iter().map(|f| self.globals.specialize(ty, f));
+            Some((tag.clone(), fields.collect()))
+        };
+        let tags = self.globals.enums.get(name)?;
+        tags.iter()
+            .map(case)
+            .collect::<Option<_>>()
+            .map(Boundary::Enum)
+    }
+
     /// Concrete constructor payloads for the verifier. As with the data
     /// codecs, bound even phantom type arguments before specialization.
     pub fn enum_variants(&self, ty: &Ty) -> Option<Vec<(String, Vec<Ty>)>> {
@@ -1049,7 +1107,7 @@ impl Shape {
                 js_list(variants, |v| js_text(crate::codec::short(v))),
                 value.javascript(function)
             ),
-            Self::F32 | Self::Unit | Self::Result(..) => {
+            Self::F32 | Self::Fixed(_) | Self::Unit | Self::Result(..) => {
                 unreachable!("WIT-only shape in JavaScript codec")
             }
         }
