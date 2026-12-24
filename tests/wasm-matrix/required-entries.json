@@ -5580,6 +5580,66 @@
       "grants": {},
       "mode": "command"
     },
+    "tests/plot-scene/bezier_patterns_gradients.shiki@wasip2:cli": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/bezier_patterns_gradients.shiki@wasm": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/bezier_patterns_gradients.shiki@wasm-gc": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/clip_rgba_cmyk.shiki@wasip2:cli": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/clip_rgba_cmyk.shiki@wasm": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/clip_rgba_cmyk.shiki@wasm-gc": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/fonts.shiki@wasip2:cli": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/fonts.shiki@wasm": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/fonts.shiki@wasm-gc": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/greek.shiki@wasip2:cli": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/greek.shiki@wasm": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/greek.shiki@wasm-gc": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
     "tests/plot-scene/lite-svg.shiki@wasip2:cli": {
       "category": "required_ok",
       "grants": {},
@@ -5735,6 +5795,21 @@
       "mode": "command"
     },
     "tests/science-core/dimensions.shiki@wasm-gc": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/science-core/eigen.shiki@wasip2:cli": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/science-core/eigen.shiki@wasm": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/science-core/eigen.shiki@wasm-gc": {
       "category": "required_ok",
       "grants": {},
       "mode": "command"
@@ -7948,6 +8023,5 @@
       "grants": {},
       "mode": "command"
     }
-  },
-  "schemaVersion": 1
+  }
 }

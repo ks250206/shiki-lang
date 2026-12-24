@@ -332,7 +332,7 @@ def reference(item, cli, stage2, work):
                 else:
                     row = execute([cli, "run", stage.source, "--format", "json", *stage.flags(),
                                    *(["--stdin"] if "stdin" in item else []), *(["--", *stage.args] if stage.args else [])],
-                                  cwd=stage.dir, limit=RUN_LIMIT, stdin=stage.stdin)
+                                  cwd=stage.dir, limit=BUILD_LIMIT, stdin=stage.stdin)
         except OSError as e:
             row = {"exit": None, "error": f"peer: {e}", "stdout": b"", "stderr": b"", "ms": 0}
         # A proof is judged by its whole answer.
