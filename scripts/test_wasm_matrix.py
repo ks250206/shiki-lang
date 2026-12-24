@@ -1265,5 +1265,85 @@ class Evaluation(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text("utf-8")), report)
 
 
+class Phase15NoFallbackAndAntiShrinkage(unittest.TestCase):
+    """ADR 0373 (#653): denominator floor and zero automatic fallback checks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.manifest = matrix.load(matrix.ROOT / matrix.MANIFEST)
+
+    def test_committed_manifest_meets_denominator_floors(self):
+        self.assertEqual(matrix.check_denominators(self.manifest), [])
+
+    def test_denominator_shrinkage_is_detected(self):
+        shrunk = copy.deepcopy(self.manifest)
+        # Drop one required_ok command input.
+        idx = next(i for i, item in enumerate(shrunk["inputs"])
+                   if item["category"] == "required_ok" and item["mode"] == "command" and not item.get("unsupported"))
+        shrunk["inputs"].pop(idx)
+        problems = matrix.check_denominators(shrunk)
+        for target in ("wasm-gc", "wasm", "wasip2:cli"):
+            self.assertTrue(
+                any(f"denominator shrinkage on {target}: required_ok" in p for p in problems),
+                problems,
+            )
+
+    def test_reclassifying_required_input_to_unsupported_shrinks_denominator(self):
+        shrunk = copy.deepcopy(self.manifest)
+        item = next(i for i in shrunk["inputs"]
+                    if i["category"] == "required_ok" and i["mode"] == "command" and not i.get("unsupported"))
+        item["unsupported"] = {"wasm": dict(UNSUPPORTED)}
+        problems = matrix.check_denominators(shrunk)
+        self.assertTrue(
+            any("denominator shrinkage on wasm: required_ok" in p for p in problems),
+            problems,
+        )
+
+    def test_runtime_error_denominator_shrinkage_is_detected(self):
+        shrunk = copy.deepcopy(self.manifest)
+        idx = next(i for i, item in enumerate(shrunk["inputs"])
+                   if item["category"] == "required_runtime_error" and item["mode"] == "command"
+                   and not item.get("unsupported"))
+        shrunk["inputs"].pop(idx)
+        problems = matrix.check_denominators(shrunk)
+        self.assertTrue(
+            any("denominator shrinkage on wasm: required_runtime_error" in p for p in problems),
+            problems,
+        )
+
+    def test_allowed_unsupported_missing_adr_file_is_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "specification").mkdir()
+            problems = matrix.check_denominators(self.manifest, root=root)
+            self.assertTrue(any("references missing ADR" in p for p in problems), problems)
+
+    def test_check_no_fallback_rejects_any_legacy_fallback_or_bundle(self):
+        clean_report = {
+            "results": [
+                {"id": "a@wasm", "target": "wasm", "category": "required_ok", "build": built("wasm")},
+                {"id": "b@wasip2:cli", "target": "wasip2:cli", "category": "required_ok", "build": built("wasip2:cli")},
+            ]
+        }
+        self.assertEqual(matrix.check_no_fallback(clean_report), [])
+
+        for bad_build in (
+            bundled(),
+            built("wasm", bundled=True),
+            built("wasm", route=route(target="wasm", actualRoute="legacy_fallback",
+                                      events=[{"event": "fallback", "by": "host", "to": "bundled_runner", "permittedBy": "auto"}])),
+        ):
+            bad_report = {
+                "results": [
+                    {"id": "a@wasm", "target": "wasm", "category": "required_ok", "build": bad_build}
+                ]
+            }
+            problems = matrix.check_no_fallback(bad_report)
+            self.assertTrue(
+                any("automatic fallback detected on wasm (required_ok)" in p for p in problems),
+                problems,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

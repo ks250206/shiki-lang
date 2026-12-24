@@ -2,6 +2,73 @@
 use crate::pipeline::Requested;
 use std::{env, path::Path, process::ExitCode};
 
+/// Remove a stale regular Wasm output artifact after a failed build (ADR 0373).
+/// Never removes `.shiki` source files, symlinks, directories, or the input file.
+pub fn remove_stale_wasm_output(dest: &Path, input: Option<&Path>) {
+    if dest
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("shiki"))
+    {
+        return;
+    }
+    if !std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file()) {
+        return;
+    }
+    if let Some(src) = input
+        && (dest == src
+            || std::fs::canonicalize(dest)
+                .ok()
+                .zip(std::fs::canonicalize(src).ok())
+                .is_some_and(|(a, b)| a == b))
+    {
+        return;
+    }
+    let _ = std::fs::remove_file(dest);
+}
+
+fn cleanup_stale_wasm_build_output(flags: &[String]) {
+    if flags.first().map(String::as_str) != Some("build") {
+        return;
+    }
+    let mut target: Option<&str> = None;
+    let mut output: Option<&str> = None;
+    let mut entry: Option<&str> = None;
+    let mut iter = flags[1..].iter();
+    while let Some(arg) = iter.next() {
+        let value = if takes_value(arg) {
+            iter.next().map(String::as_str)
+        } else {
+            None
+        };
+        match arg.as_str() {
+            "--bindings" | "--emit" | "--save-temps" | "--compiler-host" => return,
+            "--target" => target = value,
+            "-o" => output = value,
+            s if s.starts_with('-') => {}
+            s if entry.is_none() => entry = Some(s),
+            _ => {}
+        }
+    }
+    if !matches!(target, None | Some("wasm" | "wasip2" | "wasm-gc")) {
+        return;
+    }
+    let entry_path = entry.map(Path::new);
+    let dest = if let Some(out) = output {
+        std::path::PathBuf::from(out)
+    } else if let Some(p) = entry_path {
+        if p.is_dir() {
+            p.join("target").join("main.wasm")
+        } else {
+            p.with_extension("wasm")
+        }
+    } else if Path::new("shiki.toml").is_file() {
+        Path::new("target").join("main.wasm")
+    } else {
+        Path::new("main.wasm").to_path_buf()
+    };
+    remove_stale_wasm_output(&dest, entry_path);
+}
+
 // Bound direct WASI compilation by the size of a single function. Expanded
 // literals can create tens of thousands of live IR definitions before the
 // emitter has a chance to color locals. Count expressions, not file bytes,
@@ -462,7 +529,19 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     if preflight {
         // The check is not an attempt to build. The host starts afresh.
         crate::pipeline::route::discard();
-        return result.filter(|code| *code != ExitCode::SUCCESS);
+        let failed = result.filter(|code| *code != ExitCode::SUCCESS);
+        if let Some(code) = failed
+            && code != ExitCode::from(2)
+        {
+            cleanup_stale_wasm_build_output(flags);
+        }
+        return failed;
+    }
+    if let Some(code) = result
+        && code != ExitCode::SUCCESS
+        && code != ExitCode::from(2)
+    {
+        cleanup_stale_wasm_build_output(flags);
     }
     if result.is_none() {
         crate::pipeline::handoff();
@@ -569,7 +648,8 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     if env::var_os("SHIKI_STAGE2_BIN").is_none() && matches!(cmd, "run" | "build") {
         if !host
             && target == Some("wasm")
-            && pipeline == Requested::Auto
+            && (cmd == "build" && pipeline != Requested::Legacy
+                || cmd == "run" && pipeline == Requested::Auto)
             && !policy
             && flags.len() == args.len() - 1
             && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 50_000)

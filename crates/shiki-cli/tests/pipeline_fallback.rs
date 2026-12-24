@@ -656,3 +656,460 @@ fn native_preflight_does_not_select_stage2_for_the_host_build() {
     assert_eq!(note["frontend"], "stage0");
     assert!(out.is_file());
 }
+
+#[cfg(not(target_family = "wasm"))]
+struct WasmStructure {
+    exports: Vec<String>,
+    imports: Vec<(String, String)>,
+    custom_sections: Vec<String>,
+    memory_count: u32,
+    data_blobs: Vec<Vec<u8>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn inspect_wasm_structure(bytes: &[u8]) -> WasmStructure {
+    use wasmparser::{Parser, Payload, Validator};
+    assert!(
+        bytes.starts_with(b"\0asm\x01\0\0\0"),
+        "expected core Wasm module header"
+    );
+    Validator::new()
+        .validate_all(bytes)
+        .expect("direct Wasm module must validate");
+    let mut exports = Vec::new();
+    let mut imports = Vec::new();
+    let mut custom_sections = Vec::new();
+    let mut memory_count = 0;
+    let mut data_blobs = Vec::new();
+    for part in Parser::new(0).parse_all(bytes) {
+        match part.expect("valid wasm payload") {
+            Payload::ExportSection(section) => {
+                for export in section {
+                    exports.push(export.expect("valid export").name.to_owned());
+                }
+            }
+            Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    let import = import.expect("valid import");
+                    imports.push((import.module.to_owned(), import.name.to_owned()));
+                }
+            }
+            Payload::CustomSection(section) => {
+                custom_sections.push(section.name().to_owned());
+            }
+            Payload::MemorySection(section) => {
+                memory_count += section.count();
+            }
+            Payload::DataSection(section) => {
+                for segment in section {
+                    data_blobs.push(segment.expect("valid data segment").data.to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+    WasmStructure {
+        exports,
+        imports,
+        custom_sections,
+        memory_count,
+        data_blobs,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn assert_direct_wasi_module(bytes: &[u8], forbidden_source_snippets: &[&str]) -> WasmStructure {
+    let info = inspect_wasm_structure(bytes);
+    assert!(
+        !info.exports.iter().any(|e| e == "SHIKI_BUNDLE"),
+        "direct Wasm artifact must not export SHIKI_BUNDLE: {:?}",
+        info.exports
+    );
+    assert!(
+        !info.exports.iter().any(|e| e == "shiki_abi_version"),
+        "direct Wasm artifact must not export shiki_abi_version: {:?}",
+        info.exports
+    );
+    assert!(
+        info.exports.iter().any(|e| e == "_start"),
+        "direct WASI command must export _start: {:?}",
+        info.exports
+    );
+    assert!(
+        info.imports
+            .iter()
+            .any(|(module, _)| module == "wasi_snapshot_preview1"),
+        "direct WASI command must import wasi_snapshot_preview1: {:?}",
+        info.imports
+    );
+    assert!(
+        !info
+            .imports
+            .iter()
+            .any(|(module, _)| module == "shiki:providers"),
+        "provider imports must be statically linked before publishing: {:?}",
+        info.imports
+    );
+    assert!(
+        info.custom_sections.iter().any(|s| s == "shiki.sites"),
+        "direct Wasm module must carry shiki.sites custom section: {:?}",
+        info.custom_sections
+    );
+    for snippet in forbidden_source_snippets {
+        let needle = snippet.as_bytes();
+        assert!(
+            !info
+                .data_blobs
+                .iter()
+                .any(|blob| blob.windows(needle.len()).any(|w| w == needle)),
+            "direct Wasm data sections must not embed source snippet {snippet:?}"
+        );
+    }
+    info
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn has_wasi_artifact(name: &str) -> bool {
+    cfg!(shiki_providers)
+        || Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/wasm32-wasip1/release")
+            .join(name)
+            .is_file()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn wasmtime_available() -> bool {
+    Command::new("wasmtime")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wasip1_default_build_never_bundles_and_structurally_verifies_direct_output() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let src = root.join("main.shiki");
+    let direct_src = "// UNIQUE_DIRECT_SENTINEL_0373\nfn helper_0373(n: Int) -> Int { n * 6 }\nfn main() effects { Console } {\n  println(helper_0373(7))\n}\n";
+    fs::write(&src, direct_src).unwrap();
+
+    // Supported program: omitted --target and explicit --target wasm, with and without cache.
+    for (extra, label) in [
+        (&[][..], "default-cached-cold"),
+        (&[][..], "default-cached-warm"),
+        (&["--no-cache"][..], "default-no-cache"),
+        (&["--target", "wasm"][..], "explicit-cached"),
+        (&["--target", "wasm", "--no-cache"][..], "explicit-no-cache"),
+    ] {
+        let out = root.join(format!("{label}.wasm"));
+        let mut args = vec!["build", "@", "-o", out.to_str().unwrap()];
+        args.extend(extra);
+        let run = shiki(root, &args, &[("SHIKI_CACHE_DIR", cache.to_str().unwrap())]);
+        assert_eq!((run.status, run.stderr.as_str()), (0, ""), "{label}");
+        assert_eq!(route(&run), ("auto", "core", None), "{label}");
+        let bytes = fs::read(&out).unwrap();
+        let info =
+            assert_direct_wasi_module(&bytes, &["UNIQUE_DIRECT_SENTINEL_0373", "helper_0373"]);
+        assert_eq!(info.memory_count, 1, "{label}");
+        if wasmtime_available() && label == "default-cached-cold" {
+            let ran = Command::new("wasmtime")
+                .args([
+                    "run",
+                    "-C",
+                    "cache=n",
+                    "-W",
+                    "gc=y,function-references=y,exceptions=y",
+                ])
+                .arg(&out)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{ran:?}");
+            assert_eq!(ran.stdout, b"42\n");
+        }
+    }
+
+    // Unsupported program (Simd): omitted --target and explicit --target wasm never bundle.
+    let simd_src =
+        "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n";
+    fs::write(&src, simd_src).unwrap();
+    for (extra, env) in [
+        (&[][..], &[][..]),
+        (&["--no-cache"][..], &[][..]),
+        (&["--target", "wasm"][..], &[][..]),
+        (&["--target", "wasm", "--pipeline", "auto"][..], &[][..]),
+        (&["--target", "wasm", "--pipeline", "core"][..], &[][..]),
+        (&[][..], &[("SHIKI_PIPELINE", "auto")][..]),
+    ] {
+        let out = root.join("refused.wasm");
+        let _ = fs::remove_file(&out);
+        let mut args = vec!["build", "@", "-o", out.to_str().unwrap()];
+        args.extend(extra);
+        let mut full_env = vec![("SHIKI_CACHE_DIR", cache.to_str().unwrap())];
+        full_env.extend(env);
+        let run = shiki(root, &args, &full_env);
+        assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{extra:?}");
+        assert_eq!(route(&run).1, "unsupported", "{extra:?}: {:?}", run.trace);
+        assert!(
+            !run.trace[0]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["event"] == "fallback"),
+            "{:?}",
+            run.trace
+        );
+        assert!(run.stderr.contains("error[SHK-B001]:"), "{}", run.stderr);
+        assert!(
+            run.stderr.contains(&format!("{}:2:", src.display())),
+            "missing original source location: {}",
+            run.stderr
+        );
+        assert!(!run.stderr.contains("SHK-B007"), "{}", run.stderr);
+        assert!(!out.exists(), "{extra:?} must not publish a file");
+    }
+
+    // `shiki run` (default interpreter) is unchanged and still executes Simd.
+    let interp = shiki(root, &["run", "@"], &[]);
+    assert_eq!(
+        (
+            interp.status,
+            interp.stdout.as_str(),
+            interp.stderr.as_str()
+        ),
+        (0, "4\n", "")
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wasip1_large_function_refuses_without_bundling() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let list = vec!["1"; 60_000].join(", ");
+    let src_text = format!(
+        "fn small() {{}}\nfn table() -> Int {{ [{list}].len() }}\nfn main() effects {{ Console }} {{ println(table()) }}\n"
+    );
+    let src = root.join("main.shiki");
+    fs::write(&src, &src_text).unwrap();
+    let out = root.join("large.wasm");
+
+    for extra in [
+        &[][..],
+        &["--no-cache"][..],
+        &["--target", "wasm"][..],
+        &["--target", "wasm", "--pipeline", "auto"][..],
+        &["--target", "wasm", "--pipeline", "core"][..],
+    ] {
+        let _ = fs::remove_file(&out);
+        let mut args = vec!["build", "@", "--format=json", "-o", out.to_str().unwrap()];
+        args.extend(extra);
+        let run = shiki(root, &args, &[("SHIKI_CACHE_DIR", cache.to_str().unwrap())]);
+        assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{extra:?}");
+        assert_eq!(route(&run).1, "unsupported", "{extra:?}: {:?}", run.trace);
+        assert_eq!(
+            run.trace[0]["feature"],
+            "function exceeds direct WASI expression budget"
+        );
+        assert!(
+            !run.trace[0]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["event"] == "fallback"),
+            "{:?}",
+            run.trace
+        );
+        let d: Value = serde_json::from_str(&run.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-B001", "{d}");
+        assert_eq!(d["span"]["file"], src.to_str().unwrap());
+        let at = src_text.find("table").unwrap();
+        assert_eq!(d["span"]["startByte"], at);
+        assert_eq!(d["span"]["endByte"], at + "table".len());
+        assert!(!out.exists(), "{extra:?} must not publish a bundled runner");
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wasip1_provider_program_builds_directly_without_bundling() {
+    if !has_wasi_artifact("shiki_providers.wasm") {
+        eprintln!("skipping: shiki_providers.wasm not built");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let src = "// UNIQUE_PROVIDER_SENTINEL_0373\nimport std.crypto\nfn main() -> Result[Unit, String] effects { Console } {\n  println(crypto.hmac_sha256([1], [2])?.len())\n  Ok(())\n}\n";
+    fs::write(root.join("main.shiki"), src).unwrap();
+
+    for (extra, label) in [
+        (&[][..], "default-cached"),
+        (&["--no-cache"][..], "default-no-cache"),
+        (&["--target", "wasm"][..], "explicit-cached"),
+    ] {
+        let out = root.join(format!("{label}.wasm"));
+        let mut args = vec!["build", "@", "-o", out.to_str().unwrap()];
+        args.extend(extra);
+        let run = shiki(root, &args, &[("SHIKI_CACHE_DIR", cache.to_str().unwrap())]);
+        assert_eq!((run.status, run.stderr.as_str()), (0, ""), "{label}");
+        assert_eq!(route(&run), ("auto", "core", None), "{label}");
+        assert!(
+            run.trace[0]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["event"] == "provider_linked"),
+            "{:?}",
+            run.trace
+        );
+        let bytes = fs::read(&out).unwrap();
+        let info = assert_direct_wasi_module(&bytes, &["UNIQUE_PROVIDER_SENTINEL_0373"]);
+        assert_eq!(
+            info.memory_count, 2,
+            "provider-linked WASI module must keep guest memory 0 and reactor memory 1"
+        );
+        if wasmtime_available() && label == "default-cached" {
+            let ran = Command::new("wasmtime")
+                .args([
+                    "run",
+                    "-C",
+                    "cache=n",
+                    "-W",
+                    "gc=y,function-references=y,exceptions=y",
+                ])
+                .arg(&out)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{ran:?}");
+            assert_eq!(ran.stdout, b"32\n");
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wasip1_failed_build_removes_stale_previous_artifact_and_protects_sources() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let src = root.join("main.shiki");
+    let out = root.join("app.wasm");
+    let default_out = root.join("main.wasm");
+
+    let good = "fn main() effects { Console } { println(\"ok\") }\n";
+    let unsupported =
+        "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n";
+    let type_error = "fn main() { let x: Int = \"oops\" }\n";
+
+    // Explicit -o: build succeeds, then unsupported feature removes stale output.
+    fs::write(&src, good).unwrap();
+    let ok = shiki(root, &["build", "@", "-o", out.to_str().unwrap()], &[]);
+    assert_eq!((ok.status, ok.stderr.as_str()), (0, ""));
+    assert!(out.is_file());
+
+    fs::write(&src, unsupported).unwrap();
+    let failed = shiki(root, &["build", "@", "-o", out.to_str().unwrap()], &[]);
+    assert_eq!(failed.status, 1);
+    assert!(failed.stderr.contains("SHK-B001"), "{}", failed.stderr);
+    assert!(
+        !out.exists(),
+        "failed build must not leave stale previous artifact behind"
+    );
+
+    // Default output path (omitted -o and omitted --target): type error removes stale main.wasm.
+    fs::write(&src, good).unwrap();
+    let ok_default = shiki(root, &["build", "@"], &[]);
+    assert_eq!((ok_default.status, ok_default.stderr.as_str()), (0, ""));
+    assert!(default_out.is_file());
+
+    fs::write(&src, type_error).unwrap();
+    let failed_default = shiki(root, &["build", "@"], &[]);
+    assert_eq!(failed_default.status, 1);
+    assert!(!default_out.exists(), "stale default main.wasm remained");
+
+    // Source file protection: refusing to overwrite .shiki must never delete the source.
+    fs::write(&src, unsupported).unwrap();
+    let protect = shiki(root, &["build", "@", "-o", src.to_str().unwrap()], &[]);
+    assert_eq!(protect.status, 1);
+    assert_eq!(fs::read_to_string(&src).unwrap(), unsupported);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wasip1_explicit_legacy_bundles_with_shk_b007_deprecation_warning() {
+    if !has_wasi_artifact("shiki.wasm") {
+        eprintln!("skipping: shiki.wasm not built");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let src = "fn main() effects { Console } {\n  println(Simd.splat[Int, 4](1).reduce_add())\n}\n";
+    fs::write(root.join("main.shiki"), src).unwrap();
+    let out = root.join("legacy.wasm");
+
+    for (extra, env) in [
+        (&["--pipeline", "legacy"][..], &[][..]),
+        (&["--target", "wasm", "--pipeline", "legacy"][..], &[][..]),
+        (&[][..], &[("SHIKI_PIPELINE", "legacy")][..]),
+        (
+            &["--target", "wasm"][..],
+            &[("SHIKI_PIPELINE", "legacy")][..],
+        ),
+    ] {
+        let _ = fs::remove_file(&out);
+        let mut args = vec!["build", "@", "-o", out.to_str().unwrap()];
+        args.extend(extra);
+        let run = shiki(root, &args, env);
+        assert_eq!(run.status, 0, "{extra:?}: {}", run.stderr);
+        assert_eq!(route(&run), ("legacy", "legacy", None), "{extra:?}");
+        assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+        assert!(
+            run.stderr.starts_with("warning[SHK-B007]: "),
+            "{}",
+            run.stderr
+        );
+        for part in ["deprecated", "--target wasm", "shiki run"] {
+            assert!(run.stderr.contains(part), "{part}: {}", run.stderr);
+        }
+        let info = inspect_wasm_structure(&fs::read(&out).unwrap());
+        assert!(
+            info.exports.iter().any(|e| e == "SHIKI_BUNDLE"),
+            "explicit legacy build must bundle SHIKI_BUNDLE runner"
+        );
+        if wasmtime_available() && extra == ["--pipeline", "legacy"] {
+            let ran = Command::new("wasmtime")
+                .args(["run", "-C", "cache=n"])
+                .arg(&out)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{ran:?}");
+            assert_eq!(ran.stdout, b"4\n");
+        }
+    }
+
+    // JSON format emits one SHK-B007 warning object on stderr and one build record on stdout.
+    let _ = fs::remove_file(&out);
+    let json_run = shiki(
+        root,
+        &[
+            "build",
+            "@",
+            "--target",
+            "wasm",
+            "--pipeline",
+            "legacy",
+            "--format=json",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(json_run.status, 0, "{}", json_run.stderr);
+    let warning: Value = serde_json::from_str(&json_run.stderr).unwrap();
+    assert_eq!(warning["severity"], "warning");
+    assert_eq!(warning["code"], "SHK-B007");
+    let record: Value = serde_json::from_str(&json_run.stdout).unwrap();
+    assert_eq!(record["backend"], "wasm");
+}

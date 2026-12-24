@@ -59,6 +59,16 @@ ALLOWED_UNSUPPORTED = {
 GRANTS = {"files", "read_root", "create_root", "modify_root", "environment", "clock", "random",
           "network", "dns", "udp", "http", "listen", "processes", "sqlite", "webrtc", "system"}
 
+# Minimum required denominators pinned by ADR 0363 / ADR 0373 (#653).
+# Detecting denominator shrinkage prevents quietly deleting required inputs or
+# reclassifying gaps out of the required set.
+DENOMINATOR_FLOORS = {
+    "wasm-gc": {"required_ok": 479, "required_runtime_error": 18},
+    "wasm": {"required_ok": 469, "required_runtime_error": 16},
+    "wasip2:cli": {"required_ok": 479, "required_runtime_error": 18},
+    "wasip2:http": {"required_ok": 5, "required_runtime_error": 0},
+}
+
 # An entry is "pass" or one of these. Each is unmet and stays in its denominator.
 UNMET = {
     "gap": "no direct artifact: the compiler refused the program",
@@ -262,6 +272,38 @@ def check_std(manifest, root):
             yield f"{name}: {op!r} is not a public operation of the module"
         elif not calls_operation((root / item["path"]).read_text("utf-8"), name, op):
             yield f"{name}: {row['input']} does not call {op} (an import alone is not a use)"
+
+
+def check_denominators(manifest, floors=DENOMINATOR_FLOORS, root=ROOT):
+    """Detect denominator shrinkage and verify every allowed unsupported rule links to a real ADR (ADR 0373)."""
+    problems = []
+    counts = collections.defaultdict(collections.Counter)
+    for entry in entries(manifest):
+        counts[entry["target"]][entry["category"]] += 1
+    for target, minimums in floors.items():
+        for kind, floor in minimums.items():
+            actual = counts[target][kind]
+            if actual < floor:
+                problems.append(
+                    f"denominator shrinkage on {target}: {kind} has {actual} entries, below floor {floor}"
+                )
+    for target, op, kind, adr in sorted(ALLOWED_UNSUPPORTED):
+        if not re.fullmatch(r"\d{4}", str(adr)) or not list((root / "specification").glob(f"{adr}-*.md")):
+            problems.append(
+                f"ALLOWED_UNSUPPORTED ({target}, {op}, {kind}) references missing ADR {adr!r}"
+            )
+    return problems
+
+
+def check_no_fallback(report):
+    """Enforce zero automatic fallback to the bundled interpreter across all targets (ADR 0373)."""
+    problems = []
+    for (target, kind), stats in sorted(fallbacks(report).items()):
+        problems.append(
+            f"automatic fallback detected on {target} ({kind}): "
+            f"{stats['attempts']} attempts ({stats['bundles']} bundles, {stats['failed']} failed)"
+        )
+    return problems
 
 
 def check_manifest(manifest, root=ROOT):
@@ -1244,6 +1286,8 @@ def main(argv=None):
     check.add_argument("--report", nargs="?", type=Path, const=ROOT / REPORT, metavar="PATH",
                        help="also check the measurements, of the baseline unless a path is given")
     check.add_argument("--strict", action="store_true", help="also fail while an entry is unmet")
+    check.add_argument("--no-fallback", action="store_true",
+                       help="also fail if any build attempted automatic wasip1 interpreter fallback (ADR 0373)")
     sub.add_parser("summary", help="rewrite the Markdown summary from the report")
     run = sub.add_parser("run", help="measure every entry")
     run.add_argument("--cli", required=True, type=Path)
@@ -1259,10 +1303,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     manifest = load(ROOT / MANIFEST)
     problems = check_manifest(manifest)
+    problems += check_denominators(manifest)
     if args.command == "run" and not problems:
         import wasm_matrix_run
         return wasm_matrix_run.main(args, manifest)
-    if args.command == "summary" or getattr(args, "report", False) or getattr(args, "strict", False):
+    if args.command == "summary" or getattr(args, "report", False) or getattr(args, "strict", False) or getattr(args, "no_fallback", False):
         report = load(getattr(args, "report", None) or ROOT / REPORT)
         problems += check_report(manifest, report)
         text = summary(manifest, report) if not problems else None
@@ -1270,6 +1315,8 @@ def main(argv=None):
             (ROOT / SUMMARY).write_text(text, encoding="utf-8")
         elif text and text != (ROOT / SUMMARY).read_text("utf-8"):
             problems.append("summary: out of date, run `scripts/wasm_matrix.py summary`")
+        if getattr(args, "strict", False) or getattr(args, "no_fallback", False):
+            problems += check_no_fallback(report)
         if getattr(args, "strict", False):
             problems += [f"{r['id']}: {r['status']}" for r in report["results"] if r["status"] != "pass"]
     for problem in problems:

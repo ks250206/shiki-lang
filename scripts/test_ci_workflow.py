@@ -612,6 +612,21 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertIn(job, scope_outputs)
         self.assertIn("draft", scope_outputs)
 
+    def test_phase15_wasm_matrix_and_zero_fallback_gates_are_wired(self):
+        scope_runs = "\n".join(s.get("run", "") for s in self.jobs["scope"]["steps"])
+        for cmd in (
+            "python3 scripts/wasm_matrix.py check",
+            "python3 -B scripts/test_wasm_matrix.py",
+            "python3 -B scripts/test_bench_wasm.py",
+            "python3 scripts/check_stage0_freeze.py",
+            "python3 scripts/check_spec_links.py",
+        ):
+            self.assertIn(cmd, scope_runs, f"scope job missing gate: {cmd}")
+        wasi_runs = "\n".join(s.get("run", "") for s in self.jobs["selfhost-wasi"]["steps"])
+        self.assertIn("scripts/bench_wasm.py --check", wasi_runs)
+        self.assertIn("scripts/test_bench_wasm.py Live", wasi_runs)
+        self.assertIn("--test selfhost_routes", wasi_runs)
+
     def test_retry_workflow_permissions_and_triggers(self):
         retry_wf = _load_yaml(WORKFLOWS_DIR / "retry-unacquired-runner.yml")
         self.assertEqual(

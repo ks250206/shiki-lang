@@ -215,8 +215,8 @@ Epic #455 では各バックエンドを共有 Core IR 経路へ順次移行し�
 
 | 指定 | 動作 | 記録される `actualRoute` |
 | :--- | :--- | :--- |
-| `--pipeline auto`（既定） | Core IR 経路が接続済みならそれを使い、未接続・未対応なら旧経路で実行。`build --target native` だけは旧経路へ戻らず `SHK-B001` で終了（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)） | `core` または `legacy_fallback`（`reason` 付き）。`build --target native` は `core` または `unsupported` |
-| `--pipeline legacy` | 既存の評価器・コード生成器で実行。`build --target native` では非推奨で、警告 `SHK-B007` を表示 | `legacy` |
+| `--pipeline auto`（既定） | Core IR 経路が接続済みならそれを使い、未接続・未対応なら旧経路で実行。`build --target native`（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)）および `build --target wasm`（`--target` 省略時を含む、[ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)）は旧経路へ戻らず `SHK-B001` で終了 | `core` または `legacy_fallback`（`reason` 付き）。`build --target native`・`build --target wasm` は `core` または `unsupported` |
+| `--pipeline legacy` | 既存の評価器・コード生成器で実行。`build --target native`・`build --target wasm` では非推奨で、警告 `SHK-B007` を表示 | `legacy` |
 | `--pipeline core` | Core IR 経路のみ。未対応ならプログラムの副作用より前に `SHK-B001` で終了し、旧経路へは戻らない | `core` または `unsupported` |
 
 `SHIKI_PIPELINE=auto|core|legacy` でも指定でき、`--pipeline` が優先されます。`SHIKI_PIPELINE_TRACE=<path>` を設定すると、実際に動いた評価器・コード生成器の入口から 1 行の JSON（`target`、`requestedPipeline`、`actualRoute`、`reason`）がそのファイルへ追記されます。標準出力・標準エラー・`--format=json` の診断は変わりません。記録の有無や `--pipeline core` の指定によって、コンパイルに使うフロントエンドが変わることもありません。

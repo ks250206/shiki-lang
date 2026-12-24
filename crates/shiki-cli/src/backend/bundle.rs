@@ -156,6 +156,16 @@ pub(crate) fn publish(
     output: Option<&str>,
     json: bool,
 ) -> Fallible<u8> {
+    if matches!(target, "wasm" | "native") && !crate::pipeline::use_runner() {
+        return Err(Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            format!(
+                "automatic interpreter bundling is disabled for --target {target} (ADR 0373); \
+                 use --pipeline legacy explicitly or `shiki run`"
+            ),
+        ));
+    }
     let dest = output.map_or_else(
         || {
             input.with_extension(if target == "wasm" {

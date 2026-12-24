@@ -215,8 +215,8 @@ Epic #455 moves each backend onto the shared Core IR one target at a time. So th
 
 | Option | Behavior | Recorded `actualRoute` |
 | :--- | :--- | :--- |
-| `--pipeline auto` (default) | Uses the Core IR path when it is wired for the target; otherwise runs the legacy backend. `build --target native` never falls back and exits with `SHK-B001` instead ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)) | `core` or `legacy_fallback` (with a `reason`). For `build --target native`, `core` or `unsupported` |
-| `--pipeline legacy` | Runs the existing evaluator or code generator. Deprecated for `build --target native`, which prints the warning `SHK-B007` | `legacy` |
+| `--pipeline auto` (default) | Uses the Core IR path when it is wired for the target; otherwise runs the legacy backend. `build --target native` ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)) and `build --target wasm` (including omitted `--target`, [ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)) never fall back and exit with `SHK-B001` instead | `core` or `legacy_fallback` (with a `reason`). For `build --target native` and `build --target wasm`, `core` or `unsupported` |
+| `--pipeline legacy` | Runs the existing evaluator or code generator. Deprecated for `build --target native` and `build --target wasm`, which print the warning `SHK-B007` | `legacy` |
 | `--pipeline core` | Core IR only. When unsupported, exits with `SHK-B001` before any program side effect and never falls back | `core` or `unsupported` |
 
 `SHIKI_PIPELINE=auto|core|legacy` selects the same thing; `--pipeline` takes precedence. With `SHIKI_PIPELINE_TRACE=<path>`, the evaluator or code generator that actually ran appends one JSON line (`target`, `requestedPipeline`, `actualRoute`, `reason`) to that file; stdout, stderr, and `--format=json` diagnostics are unchanged. Neither the trace nor `--pipeline core` changes which frontend compiles the program.

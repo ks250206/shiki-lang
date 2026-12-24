@@ -1039,6 +1039,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0367](specification/0367-wasm-core-lowering-and-ownership.md) | 共通の Core lowering と Native 専用機能の境界・Wasm の所有権 |
 | [ADR 0370](specification/0370-wasm-automatic-differentiation.md) | Wasm の自動微分を生成する Core の変換・テープの所有権 |
 | [ADR 0371](specification/0371-wasm-static-codecs.md) | Wasm の静的コーデックと、生成したコードの位置 |
+| [ADR 0373](specification/0373-phase15-no-wasip1-fallback.md) | Wasm 3 出力先の最終ゲートと `wasip1` 自動フォールバックの廃止 |
 
 ## 15. 保留事項
 

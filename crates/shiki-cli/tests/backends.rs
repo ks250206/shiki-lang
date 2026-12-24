@@ -261,9 +261,9 @@ fn differential_execution_shard(shard: usize, shards: usize) {
         }
     });
     if shard == 0 {
-        // Without Stage 2 a native build of a generator needs the deprecated
-        // bundle (ADR 0368).
-        for (target, pipeline) in [("wasm", "auto"), ("native", "legacy")] {
+        // Without Stage 2, native and WASI builds of a generator need the
+        // deprecated bundle (ADR 0368, ADR 0373).
+        for (target, pipeline) in [("wasm", "legacy"), ("native", "legacy")] {
             let output = dir.path().join(target);
             let r = cli(&[
                 "build",
