@@ -19,13 +19,48 @@ use toml_edit::DocumentMut;
 
 pub const LOCK_SCHEMA: u32 = 1;
 
+/// Controls how package resolution interacts with lockfiles, caches, and the network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Standard CLI resolution: honors `locked` and `offline`, may refresh a
+    /// path-only stale lockfile, and may fetch missing dependencies when online.
+    #[default]
+    Standard,
+    /// Read-only editor/LSP analysis mode:
+    /// - Strictly forbids all network access (Git clone/fetch/ls-remote, HTTP, etc.).
+    /// - Strictly forbids all writes, updates, or creations of `shiki.lock` and cache files.
+    /// - Works cleanly both with and without `shiki.lock`.
+    /// - Surfaces clear, actionable errors for uncached or unpinned external dependencies.
+    ReadOnlyAnalysis,
+}
+
 #[derive(Default)]
 pub struct Options {
     pub registry: Option<PathBuf>,
     pub locked: bool,
     pub offline: bool,
+    pub mode: OpenMode,
 }
 impl Options {
+    pub fn read_only_analysis() -> Self {
+        Self {
+            mode: OpenMode::ReadOnlyAnalysis,
+            ..Default::default()
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.mode == OpenMode::ReadOnlyAnalysis
+    }
+
+    pub fn no_network(&self) -> bool {
+        self.offline || self.is_read_only()
+    }
+
+    pub fn no_writes(&self) -> bool {
+        self.offline || self.is_read_only()
+    }
+
     pub fn registry(&self) -> Result<&Path> {
         self.registry.as_deref().ok_or_else(|| {
             error(
@@ -352,10 +387,14 @@ impl<'a> Graph<'a> {
                 });
         }
         if !self.updating {
-            return Err(error(
-                &self.root.join(MANIFEST),
-                "registry dependency requires shiki lock",
-            ));
+            let msg = if self.options.is_read_only() {
+                format!(
+                    "registry dependency '{alias}' ({name} {req}) requires shiki.lock; run shiki lock (read-only analysis does not fetch dependencies or write shiki.lock)"
+                )
+            } else {
+                "registry dependency requires shiki lock".to_owned()
+            };
+            return Err(error(&self.root.join(MANIFEST), msg));
         }
         if let Some(lock) = self.preserve_lock
             && let Some(old_parent_id) = self.old_lock_ids.get(parent).copied().flatten()
@@ -363,6 +402,14 @@ impl<'a> Graph<'a> {
                 Self::choose_registry_from_lock(lock, old_parent_id, alias, name, req)
         {
             return Ok((v, Some(old_child_id)));
+        }
+        if self.options.is_read_only() {
+            return Err(error(
+                &self.root.join("shiki.lock"),
+                format!(
+                    "missing or incompatible pin for registry dependency '{alias}' ({name} {req}); run shiki lock"
+                ),
+            ));
         }
         let registry = self.options.registry()?;
         directory(registry, false)?;
@@ -404,7 +451,7 @@ impl<'a> Graph<'a> {
                     )
                 })?;
             let commit = pin.rev.as_deref().unwrap();
-            if !self.options.offline
+            if !self.options.no_network()
                 && let Some(tag) = matched_tag.as_deref()
                 && (self.options.locked || !git::is_bundle_cached(self.root, &pin.sha256))
             {
@@ -421,13 +468,19 @@ impl<'a> Graph<'a> {
             ));
         }
         if !self.updating {
-            return Err(error(
-                &self.root.join(MANIFEST),
-                "git dependency requires shiki lock",
-            ));
+            let msg = if self.options.is_read_only() {
+                format!(
+                    "git dependency '{alias}' ({}) requires shiki.lock; run shiki lock (read-only analysis does not access the network or write shiki.lock)",
+                    git::sanitize_terminal(&spec.url)
+                )
+            } else {
+                "git dependency requires shiki lock".to_owned()
+            };
+            return Err(error(&self.root.join(MANIFEST), msg));
         }
-        // During `shiki add --git`, preserve already-locked Git pins so unrelated dependencies
-        // are not silently upgraded and `--offline` works cleanly with existing locked deps.
+        // During `shiki add --git` or relock, preserve already-locked Git pins so unrelated
+        // dependencies are not silently upgraded and `--offline` / read-only analysis works
+        // cleanly with existing locked deps.
         if let Some(lock) = self.preserve_lock
             && let Some(old_parent_id) = self.old_lock_ids.get(parent).copied().flatten()
             && let Some((old_child_id, pin, matched_tag)) =
@@ -444,7 +497,16 @@ impl<'a> Graph<'a> {
                 Some(old_child_id),
             ));
         }
-        let resolved = if self.options.offline {
+        if self.options.is_read_only() {
+            return Err(error(
+                &lock_path,
+                format!(
+                    "missing or incompatible git pin for '{alias}' ({}); run shiki lock",
+                    git::sanitize_terminal(&spec.url)
+                ),
+            ));
+        }
+        let resolved = if self.options.no_network() {
             git::resolve_offline(spec, self.root)?
         } else {
             git::resolve_remote(spec, self.root, manifest_file)?
@@ -497,8 +559,33 @@ impl<'a> Graph<'a> {
         } else {
             None
         };
-        for dir in [cache.parent().unwrap(), &cache] {
-            directory(dir, !self.options.offline)?;
+        let cache_miss = || {
+            if self.options.is_read_only() {
+                error(
+                    &self.root.join("shiki.lock"),
+                    format!(
+                        "registry dependency '{name}' {version} is not cached locally; run shiki check or shiki lock to fetch it (read-only analysis does not access the network or modify cache)"
+                    ),
+                )
+            } else {
+                error(&cache, format!("offline cache miss for {name} {version}"))
+            }
+        };
+        if self.options.is_read_only() {
+            for dir in [cache.parent().unwrap(), &cache] {
+                match dir.symlink_metadata() {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => return Err(error(dir, "expected a directory (no symlinks)")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(cache_miss());
+                    }
+                    Err(e) => return Err(error(dir, e)),
+                }
+            }
+        } else {
+            for dir in [cache.parent().unwrap(), &cache] {
+                directory(dir, !self.options.no_writes())?;
+            }
         }
         let cached = expected
             .as_ref()
@@ -509,11 +596,8 @@ impl<'a> Graph<'a> {
         let path = if from_cache {
             cached.unwrap()
         } else {
-            if self.options.offline {
-                return Err(error(
-                    &cache,
-                    format!("offline cache miss for {name} {version}"),
-                ));
+            if self.options.no_network() {
+                return Err(cache_miss());
             }
             let registry = self.options.registry()?;
             directory(registry, false)?;
@@ -538,7 +622,7 @@ impl<'a> Graph<'a> {
                 "invalid registry identity or noncanonical bundle",
             ));
         }
-        if !from_cache {
+        if !from_cache && !self.options.no_writes() {
             bundle::write(&cache.join(format!("{hash}.json")), &bytes, true)?;
         }
         Ok((bundle, hash))
@@ -589,7 +673,28 @@ impl<'a> Graph<'a> {
             tag: tag.clone(),
             subdir: key.subdir.clone(),
         };
-        git::fetch_bundle(&resolved, expected, self.root, self.options.offline, file)
+        match git::fetch_bundle(
+            &resolved,
+            expected,
+            self.root,
+            self.options.no_network(),
+            file,
+        ) {
+            Err(e)
+                if self.options.is_read_only()
+                    && e.message.starts_with("offline cache miss for git ") =>
+            {
+                Err(error(
+                    &self.root.join("shiki.lock"),
+                    format!(
+                        "git dependency {} @ {} is not cached locally; run shiki check or shiki lock to fetch it (read-only analysis does not access the network)",
+                        git::sanitize_terminal(&key.url),
+                        &key.commit[..12.min(key.commit.len())]
+                    ),
+                ))
+            }
+            other => other,
+        }
     }
 
     fn visit(
@@ -1007,6 +1112,7 @@ pub(super) fn validate_edit(root: &Path, doc: &DocumentMut) -> Result<()> {
 pub(super) struct Relock {
     previous: Lock,
     next: Lock,
+    packages: Vec<Package>,
 }
 
 impl Relock {
@@ -1027,12 +1133,21 @@ impl Relock {
         graph.preserve_lock = Some(&previous);
         match graph.visit(Source::Local(root.into()), None, Some(0), doc) {
             Ok(_) => {}
-            Err(e) if e.message.contains("specify --registry DIR") => return Ok(None),
+            Err(e) if !options.is_read_only() && e.message.contains("specify --registry DIR") => {
+                return Ok(None);
+            }
             Err(e) => return Err(e),
         }
-        previous.check_update(&graph.next, &path)?;
+        if !options.is_read_only() {
+            previous.check_update(&graph.next, &path)?;
+        }
         let next = graph.next;
-        Ok(Some(Self { previous, next }))
+        let packages = graph.packages;
+        Ok(Some(Self {
+            previous,
+            next,
+            packages,
+        }))
     }
 
     /// Whether only path dependencies differ from the existing lock.
@@ -1072,6 +1187,13 @@ pub fn open(dir: Option<&Path>) -> Result<Project> {
     resolve(dir, &Options::default(), "check")
 }
 
+/// Open a package strictly for read-only editor/LSP analysis:
+/// never writes or creates `shiki.lock`, never mutates caches, and never
+/// accesses the network.
+pub fn open_readonly(dir: Option<&Path>) -> Result<Project> {
+    resolve(dir, &Options::read_only_analysis(), "check")
+}
+
 pub fn resolve(dir: Option<&Path>, options: &Options, cmd: &str) -> Result<Project> {
     let root = root(dir)?;
     resolve_with_entry(&root, None, options, cmd)
@@ -1079,6 +1201,23 @@ pub fn resolve(dir: Option<&Path>, options: &Options, cmd: &str) -> Result<Proje
 
 pub fn resolve_file(dir: &Path, entry: &Path, options: &Options, cmd: &str) -> Result<Project> {
     resolve_with_entry(dir, Some(entry), options, cmd)
+}
+
+fn resolve_entry(src: &Path, entry_override: Option<&Path>) -> Result<PathBuf> {
+    match entry_override {
+        Some(path) => Ok(path.to_owned()),
+        None => {
+            let entry = if src.join("main.shiki").is_file() {
+                src.join("main.shiki")
+            } else {
+                src.join("lib.shiki")
+            };
+            if !entry.is_file() {
+                return Err(error(src, "expected src/main.shiki or src/lib.shiki"));
+            }
+            Ok(entry)
+        }
+    }
 }
 
 fn resolve_with_entry(
@@ -1089,7 +1228,9 @@ fn resolve_with_entry(
 ) -> Result<Project> {
     match resolve_root(root, entry_override, options, cmd) {
         // Without --locked or --offline, a lock that is stale only because
-        // the sources of a path dependency changed is refreshed in place.
+        // the sources of a path dependency changed is refreshed in place
+        // (or resolved strictly in memory without touching shiki.lock in
+        // read-only analysis mode).
         Err(e)
             if cmd != "lock"
                 && !options.locked
@@ -1098,12 +1239,24 @@ fn resolve_with_entry(
         {
             match Relock::prepare(root, None, options) {
                 Ok(Some(relock)) if relock.paths_only() => {
-                    relock.write(root)?;
-                    eprintln!(
-                        "note: refreshed {} for changed path dependencies",
-                        root.join("shiki.lock").display()
-                    );
-                    resolve_root(root, entry_override, options, cmd)
+                    if options.is_read_only() {
+                        let entry = resolve_entry(&relock.packages[0].src, entry_override)?;
+                        Ok(Project {
+                            entry,
+                            packages: relock.packages,
+                            source: None,
+                            loose: false,
+                            extra: vec![],
+                            generated: Default::default(),
+                        })
+                    } else {
+                        relock.write(root)?;
+                        eprintln!(
+                            "note: refreshed {} for changed path dependencies",
+                            root.join("shiki.lock").display()
+                        );
+                        resolve_root(root, entry_override, options, cmd)
+                    }
                 }
                 _ => Err(e),
             }
@@ -1121,6 +1274,12 @@ fn resolve_root(
     let root = root.to_owned();
     let path = root.join("shiki.lock");
     let updating = cmd == "lock";
+    if updating && options.is_read_only() {
+        return Err(error(
+            &path,
+            "cannot update shiki.lock in read-only analysis mode",
+        ));
+    }
     let previous = if path.try_exists().map_err(|e| error(&path, e))?
         || path.is_symlink()
         || options.offline
@@ -1153,21 +1312,7 @@ fn resolve_root(
             "manifest or dependency changed; run shiki lock",
         ));
     }
-    let src = &graph.packages[0].src;
-    let entry = match entry_override {
-        Some(path) => path.to_owned(),
-        None => {
-            let entry = if src.join("main.shiki").is_file() {
-                src.join("main.shiki")
-            } else {
-                src.join("lib.shiki")
-            };
-            if !entry.is_file() {
-                return Err(error(src, "expected src/main.shiki or src/lib.shiki"));
-            }
-            entry
-        }
-    };
+    let entry = resolve_entry(&graph.packages[0].src, entry_override)?;
     if updating {
         if let Some(old) = &previous {
             old.check_update(&graph.next, &path)?;
@@ -1185,4 +1330,199 @@ fn resolve_root(
         extra: vec![],
         generated: Default::default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn write_pkg(root: &Path, name: &str, deps: &str, is_lib: bool, body: &str) {
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("shiki.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        let entry = if is_lib {
+            "src/lib.shiki"
+        } else {
+            "src/main.shiki"
+        };
+        fs::write(root.join(entry), body).unwrap();
+    }
+
+    fn set_old_mtime(path: &Path) -> SystemTime {
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn open_readonly_works_without_lockfile_and_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_pkg(
+            &root.join("lib"),
+            "lib",
+            "",
+            true,
+            "pub fn double(n: Int) -> Int { n * 2 }\n",
+        );
+        write_pkg(
+            &root.join("app"),
+            "app",
+            "lib = { path = \"../lib\" }\n",
+            false,
+            "import lib\nfn main() { let _ = lib.double(2) }\n",
+        );
+
+        let app = root.join("app");
+        let project = open_readonly(Some(&app)).unwrap();
+        assert_eq!(project.packages.len(), 2);
+        assert!(!app.join("shiki.lock").exists());
+        assert!(!app.join(".shiki").exists());
+    }
+
+    #[test]
+    fn open_readonly_never_rewrites_stale_lockfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_pkg(
+            &root.join("lib"),
+            "lib",
+            "",
+            true,
+            "pub fn double(n: Int) -> Int { n * 2 }\n",
+        );
+        write_pkg(
+            &root.join("app"),
+            "app",
+            "lib = { path = \"../lib\" }\n",
+            false,
+            "import lib\nfn main() { let _ = lib.double(2) }\n",
+        );
+
+        let app = root.join("app");
+        resolve(Some(&app), &Options::default(), "lock").unwrap();
+        let lock_path = app.join("shiki.lock");
+        let original_bytes = fs::read(&lock_path).unwrap();
+
+        // Make the lock stale by editing the path dependency.
+        fs::write(
+            root.join("lib/src/lib.shiki"),
+            "pub fn double(n: Int) -> Int { n * 2 }\npub fn triple(n: Int) -> Int { n * 3 }\n",
+        )
+        .unwrap();
+        let old_mtime = set_old_mtime(&lock_path);
+
+        // Read-only mode resolves the updated path dependency in memory without touching shiki.lock.
+        let project = open_readonly(Some(&app)).unwrap();
+        assert_eq!(project.packages.len(), 2);
+        assert!(
+            project.packages[1]
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .get("lib.shiki")
+                .unwrap()
+                .contains("triple")
+        );
+        assert_eq!(fs::read(&lock_path).unwrap(), original_bytes);
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().modified().unwrap(),
+            old_mtime
+        );
+
+        // Editing root shiki.toml makes the lock stale beyond path deps: read-only mode
+        // returns an error and still leaves shiki.lock untouched.
+        let mut manifest = fs::read_to_string(app.join("shiki.toml")).unwrap();
+        manifest.push_str("# stale root\n");
+        fs::write(app.join("shiki.toml"), manifest).unwrap();
+
+        let err = open_readonly(Some(&app)).err().unwrap();
+        assert!(err.message.contains("run shiki lock"), "{}", err.message);
+        assert_eq!(fs::read(&lock_path).unwrap(), original_bytes);
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().modified().unwrap(),
+            old_mtime
+        );
+
+        // Explicit `lock` command is also refused in read-only mode.
+        let lock_err = resolve(Some(&app), &Options::read_only_analysis(), "lock")
+            .err()
+            .unwrap();
+        assert!(
+            lock_err.message.contains("read-only analysis mode"),
+            "{}",
+            lock_err.message
+        );
+        assert_eq!(fs::read(&lock_path).unwrap(), original_bytes);
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().modified().unwrap(),
+            old_mtime
+        );
+    }
+
+    #[test]
+    fn open_readonly_rejects_uncached_registry_without_creating_cache_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_pkg(
+            &root.join("math"),
+            "math",
+            "",
+            true,
+            "pub fn double(n: Int) -> Int { n * 2 }\n",
+        );
+        let store = root.join("store");
+        bundle::publish(&root.join("math"), &store).unwrap();
+
+        write_pkg(
+            &root.join("app"),
+            "app",
+            "math = \"0.1\"\n",
+            false,
+            "import math\nfn main() { let _ = math.double(2) }\n",
+        );
+        let app = root.join("app");
+        let lock_opts = Options {
+            registry: Some(store.clone()),
+            ..Default::default()
+        };
+        resolve(Some(&app), &lock_opts, "lock").unwrap();
+
+        // Remove workspace cache so the pinned registry dep is uncached.
+        fs::remove_dir_all(app.join(".shiki")).unwrap();
+        let lock_path = app.join("shiki.lock");
+        let original_bytes = fs::read(&lock_path).unwrap();
+        let old_mtime = set_old_mtime(&lock_path);
+
+        let ro_with_registry = Options {
+            registry: Some(store),
+            mode: OpenMode::ReadOnlyAnalysis,
+            ..Default::default()
+        };
+        let err = resolve(Some(&app), &ro_with_registry, "check")
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains("not cached locally"),
+            "{}",
+            err.message
+        );
+        assert!(!app.join(".shiki").exists());
+        assert_eq!(fs::read(&lock_path).unwrap(), original_bytes);
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().modified().unwrap(),
+            old_mtime
+        );
+    }
 }

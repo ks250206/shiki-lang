@@ -5,7 +5,7 @@ mod git;
 mod graph;
 mod mirror;
 use super::Project;
-pub use graph::{LOCK_SCHEMA, Options, open, resolve, resolve_file};
+pub use graph::{LOCK_SCHEMA, Options, open, open_readonly, resolve, resolve_file};
 pub use mirror::mirror;
 use semver::Version;
 use semver::VersionReq;
