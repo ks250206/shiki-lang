@@ -259,6 +259,7 @@ impl Op {
     /// Conservative upper bound. Calls can diverge or hit a depth limit
     /// even with a closed empty row, so never speculate them.
     pub fn behavior(&self) -> Behavior {
+        use super::intrinsic::Intrinsic as I;
         match self {
             Self::Handle(..) | Self::Perform(..) => Behavior::Effectful,
             Self::Call { effects, .. }
@@ -288,6 +289,9 @@ impl Op {
             // `trap.text` records the text of the trap that follows it: its
             // `Unit` result is never used, and it must never be deleted.
             Self::Intrinsic(i, _) if i.records() => Behavior::Effectful,
+            // Over 16 MiB is SHK-R007 (ADR 0354), which an unused result must
+            // still raise.
+            Self::Intrinsic(I::StrUpper | I::StrLower, _) => Behavior::MayTrap(TrapClass::Semantic),
             Self::Intrinsic(i, _) if i.allocates() => Behavior::MayTrap(TrapClass::Resource),
             Self::Intrinsic(..) => Behavior::Total,
             Self::Literal(_)

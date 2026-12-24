@@ -336,8 +336,8 @@ pub(super) fn run(
         StrFromBytes => text(
             String::from_utf8(crate::standard::bytes(a).map_err(|_| bad())?).map_err(|_| bad())?,
         ),
-        StrUpper => text(s().to_uppercase()),
-        StrLower => text(s().to_lowercase()),
+        StrUpper => text(crate::basics::case_mapping(s(), "to_upper", span)?),
+        StrLower => text(crate::basics::case_mapping(s(), "to_lower", span)?),
         _ => return Err(bad()),
     })
 }

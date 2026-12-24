@@ -554,6 +554,49 @@ fn main() effects { Console } {
     assert!(verify(&program).is_err());
 }
 
+/// The size that a failed `replace` reports stays exact beyond `Int.MAX`,
+/// whose texts are too large to build here (#691).
+#[test]
+fn the_prelude_reports_a_replaced_size_beyond_int_max() {
+    let sizes: [(i64, i64, i64); 7] = [
+        (0, 0, 1),
+        (999_999_999, 1, 1),
+        (65_536, 65_536, 65_535),
+        (100_000_001, 100_000_001, 100_000_000),
+        (3_037_000_500, 3_037_000_500, 3_037_000_499),
+        (4_000_000_000, 4_000_000_000, 3_999_999_999),
+        ((1 << 56) - 1, (1 << 56) - 1, (1 << 56) - 1),
+    ];
+    let lines: String = sizes
+        .iter()
+        .map(|(n, count, grow)| format!("  println(p.replaced_size({n}, {count}, {grow}))\n"))
+        .collect();
+    let ast = shiki_syntax::load_package_with(
+        &format!(
+            "import {} as p\nfn main() effects {{ Console }} {{\n{lines}}}\n",
+            prelude::MODULE
+        ),
+        &[],
+        |_, s| (0, s.into()),
+        |_, _, _| Ok(prelude::SOURCE.replace("fn replaced_size", "pub fn replaced_size")),
+    )
+    .unwrap();
+    let mut program = lower_reachable(&check(&ast).unwrap(), &["main"]).unwrap();
+    let verified = opt::verify_native(&mut program, &opt::OptConfig::default()).unwrap();
+    let exe = compile(&verified).unwrap();
+    let mut out = String::new();
+    exe.call_with(exe.function("@::main").unwrap(), &[], &mut |_, s| {
+        out.push_str(s);
+        Ok(())
+    })
+    .unwrap();
+    let expected: String = sizes
+        .iter()
+        .map(|&(n, count, grow)| format!("{}\n", n as i128 + count as i128 * grow as i128))
+        .collect();
+    assert_eq!(out, expected);
+}
+
 #[test]
 fn f64_training_examples_complete_in_core_without_an_adapter() {
     // Metal cannot execute F64 matmul. Exercise the complete training,

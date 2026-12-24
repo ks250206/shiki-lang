@@ -359,16 +359,47 @@ pub fn string_rfind(s: String, p: String) -> Option[Int] {
 
 pub fn string_count(s: String, p: String) -> Int { matches(s, p).len() }
 
-pub fn string_replace(s: String, from: String, to: String) -> String {
+// The most bytes one replacement makes: 16 MiB, or 1 MiB on Wasm, whose
+// emitter puts its own number here (`wasmgc.limited`).
+fn text_limit() -> Int { 16777216 }
+
+fn nine_digits(n: Int) -> String { slice(int_to_string(1000000000 + n % 1000000000), 1, 10) }
+
+// `n + count * grow` in decimal: the size of a failed replacement can pass
+// `Int.MAX`. Limbs of nine digits keep it exact while each input is below 2^56.
+fn replaced_size(n: Int, count: Int, grow: Int) -> String {
+  let limb = 1000000000
+  let low = n % limb + count % limb * (grow % limb)
+  let middle = n / limb + count / limb * (grow % limb) + count % limb * (grow / limb) + low / limb
+  let high = count / limb * (grow / limb) + middle / limb
+  if high > 0 {
+    int_to_string(high) + nine_digits(middle) + nine_digits(low)
+  } else if middle > 0 {
+    int_to_string(middle) + nine_digits(low)
+  } else {
+    int_to_string(low)
+  }
+}
+
+pub fn string_replace(s: String, from: String, to: String) -> WgOr[String] {
   let at = matches(s, from)
+  let n = s.byte_len()
   let m = from.byte_len()
+  let grow = to.byte_len() - m
+  // Divide the room that is left: `at.len() * grow` can overflow.
+  let over = if grow > 0 { n > text_limit() || at.len() > (text_limit() - n) / grow } else { n + at.len() * grow > text_limit() }
+  if over {
+    let size = if grow > 0 { replaced_size(n, at.len(), grow) } else { int_to_string(n + at.len() * grow) }
+    let limit = int_to_string(text_limit()) + " bytes (" + int_to_string(text_limit() / 1048576) + " MiB)"
+    return WgFail("SHK-R007 String.replace output is " + size + " bytes, over the limit of " + limit)
+  }
   let mut out = ""
   let mut last = 0
   for i in at {
     out = out + slice(s, last, i) + to
     last = i + m
   }
-  out + slice(s, last, s.byte_len())
+  WgOk(out + slice(s, last, s.byte_len()))
 }
 
 pub fn string_split(s: String, sep: String) -> Array[String] {

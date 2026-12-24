@@ -57,6 +57,7 @@ pub fn primitive(name: String) -> Option[String] {
     "bset" => Some("compute.bset"),
     "floats" => Some("compute.floats"),
     "fset" => Some("compute.fset"),
+    "trap_text" => Some("trap.text"),
     _ => None,
   }
 }
@@ -94,6 +95,7 @@ fn octets(n: Int) -> String { "" }
 fn bset(s: String, i: Int, b: Int) -> String { s }
 fn floats(n: Int) -> Array[F64] { [] }
 fn fset(xs: Array[F64], i: Int, x: F64) -> Array[F64] { xs }
+fn trap_text(s: String) { () }
 """
 
 const INTEGER: String = r"""
@@ -680,8 +682,39 @@ fn final_sigma(s: String, at: Int) -> Bool {
   true
 }
 
+fn case_decimal(n: Int) -> String {
+  let mut k = 0
+  let mut x = n
+  while x > 0 {
+    k += 1
+    x = x / 10
+  }
+  if k == 0 { return "0" }
+  let mut out = octets(k)
+  let mut v = n
+  while k > 0 {
+    k -= 1
+    out = bset(out, k, 48 + v % 10)
+    v = v / 10
+  }
+  out
+}
+fn case_over(op: String, size: Int) -> String {
+  trap_text("SHK-R007 String." + op + " output is " + case_decimal(size) + " bytes, over the limit of 1048576 bytes (1 MiB)")
+  ""
+}
+fn all_ascii(s: String) -> Bool {
+  let n = s.byte_len()
+  let mut i = 0
+  while i < n {
+    if byte(s, i) > 127 { return false }
+    i += 1
+  }
+  true
+}
 fn ascii(s: String, base: Int) -> String {
   let n = s.byte_len()
+  if n > 1048576 { return "" }
   let mut out = octets(n)
   let mut i = 0
   while i < n {
@@ -693,17 +726,22 @@ fn ascii(s: String, base: Int) -> String {
   out
 }
 fn upper(s: String) -> String {
+  let n = s.byte_len()
+  if n == 0 { return s }
+  if n > 1048576 && all_ascii(s) { return case_over("to_upper", n) }
   let plain = ascii(s, 97)
-  if plain.byte_len() == s.byte_len() { return plain }
+  if plain.byte_len() == n { return plain }
   // Twice: measure, then write.
   let simple = table_upper()
   let full = table_special()
-  let n = s.byte_len()
   let mut out = ""
   let mut end = 0
   let mut pass = 0
   while pass < 2 {
-    if pass == 1 { out = octets(end) }
+    if pass == 1 {
+      if end > 1048576 { return case_over("to_upper", end) }
+      out = octets(end)
+    }
     end = 0
     let mut i = 0
     while i < n {
@@ -725,15 +763,20 @@ fn upper(s: String) -> String {
   out
 }
 fn lower(s: String) -> String {
-  let plain = ascii(s, 65)
-  if plain.byte_len() == s.byte_len() { return plain }
-  let simple = table_lower()
   let n = s.byte_len()
+  if n == 0 { return s }
+  if n > 1048576 && all_ascii(s) { return case_over("to_lower", n) }
+  let plain = ascii(s, 65)
+  if plain.byte_len() == n { return plain }
+  let simple = table_lower()
   let mut out = ""
   let mut end = 0
   let mut pass = 0
   while pass < 2 {
-    if pass == 1 { out = octets(end) }
+    if pass == 1 {
+      if end > 1048576 { return case_over("to_lower", end) }
+      out = octets(end)
+    }
     end = 0
     let mut i = 0
     while i < n {

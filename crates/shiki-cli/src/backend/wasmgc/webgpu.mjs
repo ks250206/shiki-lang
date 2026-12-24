@@ -1,5 +1,7 @@
 // Paired with compiler/wasmgc.shiki's WebGPU module. The exported accessors
 // are the only way to read and write its opaque GC arrays of externrefs.
+// Like the other Wasm targets, make at most 1 MiB in one operation (ADR 0354).
+mappedLimit = 1048576;
 let webInstance;
 async function linkWebGC(bytes) {
   const registers = new WeakMap();

@@ -429,7 +429,8 @@ fn emit_component(
     json: bool,
 ) -> Result<String, Failure> {
     use crate::backend::{emit_snapshot, source_emitter};
-    use shiki_compiler::compiler_host::{PRELUDE, component};
+    use shiki_compiler::compiler_host::component;
+    use shiki_interpreter::ir::prelude::wasm_source;
     let emit = |stage: &str, data: &str| {
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
         // `emit_snapshot` keeps the code of an error and its place in `snapshot`.
@@ -466,7 +467,7 @@ fn emit_component(
         let layout = component::layout(&description).map_err(invalid)?;
         emit(
             "emit-component",
-            &format!("{layout}\0{PRELUDE}\0{snapshot}"),
+            &format!("{layout}\0{}\0{snapshot}", wasm_source()),
         )?
     };
     let report = component::publish_library(target, path, &description, &hex, json);

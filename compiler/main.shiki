@@ -78,7 +78,7 @@ fn emit_snapshot(args: Array[String], sources: Array[(String, String)], files: A
     }
     return wasmgc.generate_wasi(sources, files, traced(args, files), "", fault)
   }
-  testing.wasi_bench(check.check_package(sources)?, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "", fault)
+  testing.wasi_bench(check.check_package(wasmgc.limited(sources))?, files, args[2], args[3].to_int().unwrap_or(0), args[4].to_int().unwrap_or(0), "", fault)
 }
 
 // The process that sent a snapshot reads this back (`emitter_error` in
@@ -179,7 +179,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
       let mut result = component.generate(checked, parts[0])
       if let Err(d) = result {
         if cli.needs_prelude(d) && !cli.needs_enum_sets(d) {
-          result = match check.check_package(sources.push(("<prelude>", parts[1] + "\n" + lower.FORMAT_PRELUDE))) {
+          result = match check.check_package(sources.push(("<prelude>", wasmgc.limited_prelude(parts[1] + "\n" + lower.FORMAT_PRELUDE)))) {
             Ok(c) => component.generate(c, parts[0]),
             Err(e) => Err(e),
           }

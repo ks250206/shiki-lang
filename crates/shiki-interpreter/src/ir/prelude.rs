@@ -25,6 +25,26 @@ pub fn stage0() -> &'static str {
     &TEXT
 }
 
+/// The prelude for Wasm, where one replacement makes at most 1 MiB. The two
+/// spellings have the same length, so positions do not move. The compiler
+/// does the same in `wasmgc.limited`.
+pub fn wasm_source() -> String {
+    SOURCE.replacen(
+        "fn text_limit() -> Int { 16777216 }",
+        "fn text_limit() -> Int { 1048576  }",
+        1,
+    )
+}
+
+/// `stage0()` with the Wasm text limit for Stage 0 Wasm builds.
+pub fn stage0_wasm() -> String {
+    stage0().replacen(
+        "fn text_limit() -> Int { 16777216 }",
+        "fn text_limit() -> Int { 1048576  }",
+        1,
+    )
+}
+
 /// The host needs only the parallel functions for ordinary Core programs.
 pub const PARALLEL: &str = concat!(
     "module std.wasmgc_prelude\n",

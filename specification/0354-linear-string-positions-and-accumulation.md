@@ -136,3 +136,26 @@ Stage 2 の生成コードが調べないのは以前からの差で、この AD
 
 - `crates/shiki-rt/tests/text.c` 空、ASCII、日本語、絵文字、結合文字、混在の全位置と範囲外の診断を素朴な実装と照合する。24、25、255〜257、4,095〜4,097 バイトなどの境界と、途中から始まるビューを含む。位置の計算が調べたバイト数を数え、入力を 8 倍にしたとき 9 倍以下であることを確かめる（実時間に依存しない）。部分文字列だけを残したときの解放、表の確保の失敗、追記との並行読み取りも調べる。通常、逐次、ASan・UBSan、TSan で実行する。
 - `crates/shiki-cli/tests/selfhost_text.rs` 同じ照合と、別の変数に残した値の維持、JSON の出力、範囲外の診断の位置を、インタプリタ、Native、JIT、JavaScript、WasmGC で比べる。累積と JSON は `copy_bytes` の伸びで、位置のループは 50 万文字で確かめる。
+
+## 追記（2026-12-24、#691）：置換と大小文字変換の上限
+
+「2 つの上限の根拠」で `repeat` などと同じ 1 MiB にそろえていた操作のうち、置換と大小文字変換を分ける。1 MiB の上限は、小さな入力から大きな割り当てを 1 回で要求する操作のためのもので、大きな入力をほぼそのままの大きさで返す `text.replace("\r", "")` まで止めるのは意図に合わない。
+
+| 操作 | インタプリタ・Native・JavaScript（WebGPU を含む） | Wasm（wasm-gc とその WebGPU、WASI） |
+| --- | ---: | ---: |
+| `replace` | 16 MiB | 1 MiB |
+| `replacen` | 16 MiB | 対象外（Core にない） |
+| `to_upper`、`to_lower` | 16 MiB | 1 MiB |
+| `repeat`、`pad_start`、`pad_end` | 1 MiB（変更なし） | 1 MiB（変更なし） |
+| `format` | インタプリタだけ 1 MiB。Stage 2 の生成コードは調べない（変更なし） | 調べない（変更なし） |
+
+- 16 MiB は、1 回の呼び出しで扱う文字列とバイト列の上限（[ADR 0221](0221-larger-standard-library-limits.md)）と同じである。
+- Stage 2 の生成コードも置換と大小文字変換の上限を調べる。以前は Native と JavaScript（Core）と Wasm が調べず、インタプリタで止まるプログラムが動いていた。16 MiB（Wasm は 1 MiB）を超える結果は、これからはどのターゲットでも `SHK-R007` になる。
+- 診断は操作の名前と両方の大きさを示し、どのターゲットでも同じ文言にする：`String.replace output is 17825792 bytes, over the limit of 16777216 bytes (16 MiB)`。大きさは打ち切った位置ではなく、作るはずだった結果全体のものである。積は 32 ビット、倍精度の 53 ビット、`Int.MAX` を超えることがあるので、インタプリタは `u128`、JavaScript は `BigInt`、prelude は 9 桁ずつの整数で計算し、常に正確な値を示す。prelude は掛ける前に割り算で上限と比べるので、`SHK-R001` にはならない。`repeat` などの文言は変えない。
+- 上限は prelude の `text_limit` に 1 か所で書く。Wasm の生成（`wasmgc.limited`、ホストでは `prelude::wasm_source`）は、同じ長さの別の値に置き換えるので、prelude の中の位置は変わらない。
+- Wasm の生成は、検査の前に必ずこの置き換えをする。数値の配列や `Complex` を使うプログラムのために最初から加える prelude、WebGPU、コンポーネントの prelude も同じである。
+- Core の大小文字変換は、Native では C ランタイム、JavaScript（WebGPU を含む）では `mapCase`、WasmGC ではホスト（[ADR 0288](0288-wasmgc-pure-standard-library.md) の `math` 34・35）が調べる。WASI の Core は大小文字変換に対応せず `SHK-B001` で拒否する。同梱のランナーで動かすときは、インタプリタと同じ検査が 1 MiB で働く。C ランタイムは上限を超えたら書き込みをやめて長さだけを数えるので、大きな入力でもメモリ不足にならない。
+- `str.upper` と `str.lower` は、確保だけの命令ではなく意味のあるトラップを持つ命令に分類する。結果を使わなくても、最適化で消えない。
+- JavaScript の Core は、prelude が文字列を 1 バイト読むたびに全体を UTF-8 に変換していたので、1.1 MB の `replace` が終わらなかった。最後に読んだ長い文字列（256 文字以上）のバイト列を 1 つ保持し、この例は約 1 秒で終わる。一致が多い置換は、一致ごとに長さを数え直し、位置の配列を複製するので、JavaScript では今も二乗の時間になる。
+
+試験は `crates/shiki-interpreter/tests/basics.rs` の `replacements_and_case_conversions_make_up_to_16_mib` と、`crates/shiki-cli/tests/selfhost_practical_additions.rs` の `text_mapping_limits`、`text_limits_hold_for_unused_and_huge_results`、`webgpu_hosts_check_text_limits` である。`ir_opt.rs` は結果を使わない変換を最適化の前後で比べ、`ir_vm.rs` は `Int.MAX` を超える大きさを prelude で計算する。
