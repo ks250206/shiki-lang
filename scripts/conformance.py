@@ -509,22 +509,26 @@ class JsModuleRunner:
                 "mainChecks": self.main_checks, "trapChecks": self.trap_checks}
 
 
-def check_differential_pass(cli, ledger, source, name, text, expected_stdout):
+def check_differential_pass(cli, ledger, source, name, text, expected_stdout, target_pipelines=None):
     source.write_bytes(text.encode("utf-8"))
     for target in ALL_TARGETS:
-        out = run_accounted(ledger, cli, "run", source, target, trace_dir=source.parent / "traces")
+        pipeline = (target_pipelines or {}).get(target, "auto")
+        out = run_accounted(ledger, cli, "run", source, target, pipeline=pipeline,
+                            trace_dir=source.parent / "traces")
         require(out.stdout == expected_stdout and not out.stderr,
                 f"{name} on {target}: stdout={out.stdout!r}, stderr={out.stderr!r}")
     return {"name": name, "status": 0, "targets": list(ALL_TARGETS)}
 
 
-def check_differential_trap(cli, ledger, source, name, text, needle, code, expected_stdout, context=None):
+def check_differential_trap(cli, ledger, source, name, text, needle, code, expected_stdout, context=None,
+                            target_pipelines=None):
     source.write_bytes(text.encode("utf-8"))
     start_byte, end_byte = utf8_span(text, needle, context=context)
     expected_span = {"file": str(source), "startByte": start_byte, "endByte": end_byte}
     ref_diag = None
     for target in ALL_TARGETS:
-        out = run_accounted(ledger, cli, "run", source, target, "--format=json", status=1,
+        pipeline = (target_pipelines or {}).get(target, "auto")
+        out = run_accounted(ledger, cli, "run", source, target, "--format=json", pipeline=pipeline, status=1,
                             trace_dir=source.parent / "traces")
         d = json.loads(out.stderr)
         require(out.stdout == expected_stdout,
@@ -708,6 +712,11 @@ def check_backends(cli, work, artifacts=DEFAULT_FAILURE_ARTIFACTS):
 
     # 4. Async Task cancellation (Task.timeout, Task.select, Task.join sibling cancellation)
     # with Channel synchronization for deterministic LIFO errdefer/defer effect ordering.
+    # ADR 0367: direct Wasm tasks are cooperative and never preempt tight loops
+    # (`while true {}` without an `await`). These two cases explicitly test
+    # preempting a spinning task, so on `wasm` they exercise the preemptive
+    # bundled runner (`--pipeline legacy`), matching `backends.rs`.
+    preemptive_wasm = {"wasm": "legacy"}
     cancel_pass_text = (
         '\ufeffasync fn spin_timeout(label: String) -> Int effects { Async, Console } {\r\n'
         '  defer { println(format("defer:{}", label)) }\r\n'
@@ -744,6 +753,7 @@ def check_backends(cli, work, artifacts=DEFAULT_FAILURE_ARTIFACTS):
     ).encode("utf-8")
     diff_cases.append(check_differential_pass(
         cli, ledger, source, "cancellation-timeout-select", cancel_pass_text, cancel_pass_stdout,
+        target_pipelines=preemptive_wasm,
     ))
 
     cancel_join_trap_text = (
@@ -774,7 +784,7 @@ def check_backends(cli, work, artifacts=DEFAULT_FAILURE_ARTIFACTS):
     ).encode("utf-8")
     diff_cases.append(check_differential_trap(
         cli, ledger, source, "cancellation-join-trap", cancel_join_trap_text, "1 / 0", "SHK-R002",
-        cancel_join_trap_stdout,
+        cancel_join_trap_stdout, target_pipelines=preemptive_wasm,
     ))
 
     # 5. Call depth limit (SHK-R005): CALL_DEPTH_LIMIT = 10,000 across all 4 CLI targets
