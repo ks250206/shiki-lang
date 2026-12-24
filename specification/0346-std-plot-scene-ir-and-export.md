@@ -37,6 +37,7 @@ effects, external image references and unsupported containers. It is not a
 general SVG round-trip reader. The importer accepts at most 8 MiB of input,
 65,536 marks and 1,048,576 path points across the document. These limits
 include sampled arcs, gradient rings and separate fill and stroke marks.
+[ADR 0388](0388-plot-accessors-limits-mathtext-preview.md) raises them.
 
 ## Coordinates and marks
 

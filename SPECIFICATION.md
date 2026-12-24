@@ -608,7 +608,7 @@ DataFrame[Schema]、Series[T]、TimeSeries[T]、Signal[T]。Schema は列名・�
 
 [開発計画](docs/src/content/docs/reference/roadmap.md) に、現在使える機能、学習と推論の段階、分野別の検証例を記す。
 
-`std.text` の単語分割と大文字・小文字は Unicode に従い、`std.regex` の `Match.start`・`end` は Unicode スカラー単位（`byte_start`・`byte_end` は UTF-8 のバイト位置）とする。`std.xml` の数値文字参照、`std.serde` の非有限値と整数値の浮動小数点数、`std.plot` の 1 系列 65,536 点の上限、CSV の末尾の空行、`gamma`・`binomial` などの扱いは [ADR 0134](specification/0134-std-unicode-numeric-and-format-fixes.md) に従う。`std.regex` は回数指定の繰り返しを始めない `{` を RE2 と同じく文字として読み、不正なパターンの `Err` に構文解析器の理由を付ける（[ADR 0222](specification/0222-regex-literal-braces.md)）。JSON・CSV の純粋な変換は 16 MiB と 1,048,576 個の値・セル、1 回のバイト列は 16 MiB（Wasm では 1 MiB）まで扱い、`serde.parse_json` はホストで読む（[ADR 0221](specification/0221-larger-standard-library-limits.md)）。
+`std.text` の単語分割と大文字・小文字は Unicode に従い、`std.regex` の `Match.start`・`end` は Unicode スカラー単位（`byte_start`・`byte_end` は UTF-8 のバイト位置）とする。`std.xml` の数値文字参照、`std.serde` の非有限値と整数値の浮動小数点数、CSV の末尾の空行、`gamma`・`binomial` などの扱いは [ADR 0134](specification/0134-std-unicode-numeric-and-format-fixes.md) に従う。`std.regex` は回数指定の繰り返しを始めない `{` を RE2 と同じく文字として読み、不正なパターンの `Err` に構文解析器の理由を付ける（[ADR 0222](specification/0222-regex-literal-braces.md)）。JSON・CSV の純粋な変換は 16 MiB と 1,048,576 個の値・セル、1 回のバイト列は 16 MiB（Wasm では 1 MiB）まで扱い、`serde.parse_json` はホストで読む（[ADR 0221](specification/0221-larger-standard-library-limits.md)）。
 
 v1.14 開発版の型付き変換、日時、国際化の範囲を [ADR 0027](specification/0027-data-time.md) に記す。CSV の方言（引用符、見出しの有無、BOM、未知の列）を指定する型付き変換と、`FileSystem` 効果によるレコード単位の逐次読み込み（`std.csv`）は [ADR 0079](specification/0079-csv-stream.md) に従う。ファイル・標準入出力・TCP・メモリ上のバッファに共通の組み込みトレイト `Reader` / `Writer`（効果はハンドルの型と総称関数の具体化で決まる）、バッファ付きのファイル書き込み、`{a,b}` を展開し走査中に枝刈りする `fs.glob` は [ADR 0082](specification/0082-io-udp-glob.md) に従う。
 
@@ -672,7 +672,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.vector | ベクトル演算、厳密・HNSW 近似検索、チャンク分割、BM25、RRF（[ADR 0077](specification/0077-vector-search.md)） |
 | std.special, std.fft | 特殊関数・Voigt 分布・直交多項式、実数・複素数の多次元 FFT、周波数軸と Hilbert 変換 |
 | std.integrate, std.autodiff | 標本列の積分（座標 x、値 y の順）、Gauss 求積、球面積分、双対数の前進モード、ヤコビ行列と疎な微分 |
-| std.plot, std.plot.export | 単位付き座標軸、論文用レイアウト、パス・テキスト・画像・クリップを保持する共通の `Scene`。用紙寸法は mm、描画座標は pt。`encode(scene, kind, dpi)` は SVG・PDF・EPS・PNG・TIFF・JPEG・BMP を `Result[bytes.Bytes, String]` で返す。`measure_text` は出力と同じ配置計算で文字列の幅・ascent・descent を返し、`encode_with` は Sans・Serif・Mono と代替書体を 4 スタイルで埋め込む（[ADR 0387](specification/0387-plot-export-fonts-and-primitives.md)） |
+| std.plot, std.plot.export | 単位付き座標軸、論文用レイアウト、パス・テキスト・画像・クリップを保持する共通の `Scene`。用紙寸法は mm、描画座標は pt。`encode(scene, kind, dpi)` は SVG・PDF・EPS・PNG・TIFF・JPEG・BMP を `Result[bytes.Bytes, String]` で返す。`measure_text` は出力と同じ配置計算で文字列の幅・ascent・descent を返し、`encode_with` は Sans・Serif・Mono と代替書体を 4 スタイルで埋め込む（[ADR 0387](specification/0387-plot-export-fonts-and-primitives.md)）。系列・点数の上限、欠損値と範囲外の点、ラベルの数式は [ADR 0388](specification/0388-plot-accessors-limits-mathtext-preview.md) に従う |
 | std.crystal, std.xps, std.eis, std.battery, std.spectroscopy | 0.9.0 で非推奨。Edition 2026 では維持し、各分野の解析は [shiki-ext/matlib](https://github.com/ks250206/shiki-ext/tree/main/matlib) に移行する（[ADR 0347](specification/0347-materials-deprecation-and-shiki-ext-boundary.md)） |
 | std.image, std.color | 共通の `Image` が Gray8・Gray16・Rgb8・Rgba8・F32 の画素形式、バイト列と DPI を保持する。`Rgba` は各成分が 0〜1 の sRGB と非乗算アルファを表す |
 | std.ml, std.safetensors | モデル推論、学習、tokenizer、重みの安全な読込 |
@@ -1045,6 +1045,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | ADR | 項目 |
 | --- | --- |
 | [ADR 0387](specification/0387-plot-export-fonts-and-primitives.md) | `std.plot.export` の文字列の実測・複数書体・代替書体 |
+| [ADR 0388](specification/0388-plot-accessors-limits-mathtext-preview.md) | 作図の読み出し・上限・欠損とクリップ・数式ラベル・対話プレビューの設計 |
 
 ## 15. 保留事項
 

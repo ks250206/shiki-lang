@@ -138,6 +138,10 @@ name = "plot"
 path = "tests/plot.rs"
 
 [[test]]
+name = "plot_core"
+path = "tests/plot_core.rs"
+
+[[test]]
 name = "portable_standard"
 path = "tests/portable_standard.rs"
 

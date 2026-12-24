@@ -1964,14 +1964,14 @@ fn collect_defs(tokens: Array[String], initial: Paint, w: F64, h: F64, limit: In
 
 /// Optional bounded physical-size SVG subset. No scripts, CSS or remote resources.
 pub fn parse(svg: String) -> Result[Scene, String] {
-  parse_limited(svg, 65536, 1048576)
+  parse_limited(svg, 262144, 4194304)
 }
 
 // Smaller budgets let callers of this internal module test exact boundaries.
 pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Scene, String] {
   let mut remaining = max_points
-  if svg.byte_len() > 8388608 {
-    return Err("SVG exceeds 8 MiB")
+  if svg.byte_len() > 33554432 {
+    return Err("SVG exceeds 32 MiB")
   }
   let initial = Paint { matrix: plot.translate(0.0, 0.0), font: "Arial", fill: "black", stroke: "none", alpha: 1.0, fa: 1.0, sa: 1.0, width: 1.0, dash: [], size: 12.0, weight: false, italic: false, anchor: "start", dy: 0.0, cap: LineCap.Round, join: LineJoin.Round, miter_limit: 4.0, fill_rule: FillRule.NonZero }
   let tokens = svg.trim().split("<")
