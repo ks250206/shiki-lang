@@ -1297,3 +1297,141 @@ fn local_html_module_owns_render_even_with_the_standard_signature() {
         assert_eq!(out, expected.as_bytes());
     }
 }
+
+/// ADR 0383. Without the last chunk an HTTP/1.1 body is visibly incomplete,
+/// and nothing after the headers may pretend to be another response.
+#[test]
+fn a_streamed_response_is_complete_or_cut_off_on_the_wire() {
+    use std::io::{Read, Write};
+    let addr = address();
+    let client = std::thread::spawn({
+        let addr = addr.clone();
+        move || {
+            ["/whole", "/failed", "/early"].map(|path| {
+                let mut stream = connect_when_ready(&addr);
+                write!(stream, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+                if path == "/whole" {
+                    // The connection stays open after a finished body.
+                    write!(
+                        stream,
+                        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                }
+                let mut reply = vec![];
+                let _ = stream.read_to_end(&mut reply);
+                String::from_utf8(reply).unwrap()
+            })
+        }
+    });
+    let out = run(
+        &r#"
+import std.http
+import std.web
+async fn handle(item: web.StreamIncoming) -> Result[Unit, String] effects { Async, Network } {
+  if item.path == "/early" { return Err("secret") }
+  let out = await web.respond_stream(item, 200, [], web.stream_options())?
+  (await Io.write(out, "first"))?
+  (await Io.flush(out))?
+  (await Io.write(out, "second"))?
+  if item.path == "/failed" { Err("secret") } else { await Io.close(out) }
+}
+async fn main() effects { Async, Console, Network } {
+  let server = (await web.listen_stream("ADDR", web.stream_options())).unwrap()
+  println(await web.serve_stream(server, handle, web.ServeOptions { count: 4, limit: 1 }))
+  println(await Http.close(server))
+}"#
+        .replace("ADDR", &addr),
+        &serde_json::from_value(json!({"listen": [addr]})).unwrap(),
+    );
+    assert_eq!(out, "Err(\"secret\")\nOk(())\n");
+    let [whole, failed, early] = client.join().unwrap();
+    assert_eq!(whole.matches("HTTP/1.1 200 OK").count(), 2, "{whole}");
+    assert_eq!(whole.matches("\r\n0\r\n\r\n").count(), 2, "{whole}");
+    assert!(failed.starts_with("HTTP/1.1 200 OK"), "{failed}");
+    assert!(
+        failed.contains("first") && failed.contains("second"),
+        "{failed}"
+    );
+    assert_eq!(failed.matches("HTTP/1.1").count(), 1, "{failed}");
+    assert!(!failed.contains("\r\n0\r\n"), "{failed}");
+    assert!(early.starts_with("HTTP/1.1 500"), "{early}");
+    for reply in [failed, early] {
+        assert!(!reply.contains("secret"), "{reply}");
+    }
+}
+
+/// A server that breaks off in the middle of a chunked body, or that sends
+/// less than it announced, is no end of the stream.
+#[test]
+fn a_response_cut_off_by_its_server_is_an_error() {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = std::thread::spawn(move || {
+        for head in [
+            "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",
+            "Content-Length: 9\r\n\r\nabc",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\n{head}").unwrap();
+        }
+    });
+    let out = run(
+        &r#"
+import std.http
+import std.web
+async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
+  for _ in 0..<2 {
+    let reply = await web.request_stream("ADDR", http.get("/"), web.stream_options())?
+    println(await Io.read_line(reply.body))
+    println(await Io.read(reply.body, 10))
+  }
+  Ok(())
+}"#
+        .replace("ADDR", &addr),
+        &serde_json::from_value(json!({"network": [addr]})).unwrap(),
+    );
+    server.join().unwrap();
+    let lines = "Err(\"HTTP stream interrupted\")\nErr(\"stream closed\")\n";
+    assert_eq!(out, lines.repeat(2));
+}
+
+#[test]
+fn the_policy_bounds_streams() {
+    for rules in [
+        json!({"stream_limit": 0}),
+        json!({"stream_limit": (1 << 30) + 1}),
+        json!({"idle_timeout_ms": 0}),
+        json!({"idle_timeout_ms": 600_001}),
+    ] {
+        assert!(
+            serde_json::from_value::<Policy>(rules.clone()).is_err(),
+            "{rules}"
+        );
+    }
+    let addr = address();
+    let out = run(
+        &r#"
+import std.web
+async fn main() effects { Async, Console, Network } {
+  println((await web.listen_stream("ADDR", web.stream_options())).is_ok())
+  println((await web.listen_stream("ADDR", web.StreamOptions { limit: 1001, idle_ms: 0 })).err())
+  println((await web.listen_stream("ADDR", web.StreamOptions { limit: 0, idle_ms: 51 })).err())
+  println((await web.listen_stream("127.0.0.1:1", web.stream_options())).err())
+}"#
+        .replace("ADDR", &addr),
+        &serde_json::from_value(
+            json!({"listen": [addr], "stream_limit": 1000, "idle_timeout_ms": 50}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        out,
+        "true\nSome(\"expected an HTTP stream limit of 0..1000\")\n\
+         Some(\"expected an HTTP idle timeout of 0..50\")\n\
+         Some(\"permission denied: Http.stream_listen\")\n"
+    );
+}

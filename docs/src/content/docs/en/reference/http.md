@@ -6,7 +6,7 @@ description: Pure HTTP helpers (std.http), persistent servers & clients (std.web
 ## Module Split
 
 - **[`std.http`](../std/http/) (Pure)**: Request/Response construction, headers, status codes, JSON/HTML/redirect builders, query/cookie/form decoding, flat async routing (`try_route_async`, `try_route_params_async`, `matches`, `path_only`), and fallible middleware (`Middleware`, `try_wrap_async`, `pass`, `keep`).
-- **[`std.web`](../std/web/) (Host Network)**: Persistent HTTP/1.1 & HTTP/2 servers and clients (CLI interpreter + `--policy`).
+- **[`std.web`](../std/web/) (Host Network)**: Persistent HTTP/1.1 & HTTP/2 servers and clients (CLI interpreter and Native with `--policy`). Bodies are buffered, or [streamed](../../guide/http-streaming/) with server-sent events on top.
 - **[`std.net`](../std/net/) (Host Network)**: Policy-gated DNS resolution, TCP streams, TLS, and WebSocket connections (CLI interpreter + `--policy`).
 - **[`std.url`](../std/url/) / [`std.mime`](../std/mime/) / [`std.ip`](../std/ip/) / [`std.cache`](../std/cache/) / [`std.session`](../std/session/)**: Supporting web primitives.
 

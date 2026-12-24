@@ -444,7 +444,11 @@ static int net_result(Frame *f, ShikiHostV2Op *op, char kind, const char *schema
         fields[0] = (Slot){.kind = INTEGER, .word = r->number};
         n = 3;
         break;
-    case 'R':
+    case 'z':
+        fields[0] = (Slot){.kind = INTEGER, .word = r->number};
+        n = 3;
+        break;
+    case 'R': case 'Z':
         if (!r->some) { host_none(v); return 1; }
         n = 5;
         break;
@@ -453,21 +457,24 @@ static int net_result(Frame *f, ShikiHostV2Op *op, char kind, const char *schema
     done = 1;
     if (n > 2) {
         done = net_texts(f, &texts, net_size(parts, r->count));
-        if (kind == 'R') {
+        if (n == 5) {
             done = net_handle(f, r->handle, 'X', &fields[0]) && done;
             for (int i = 0; done && i < 2; ++i) fields[1+i] = net_text(f, &texts, parts[i]);
         }
-        size_t skip = kind == 'R' ? 2 : 0;
+        size_t skip = n == 5 ? 2 : 0;
         done = done && net_headers(f, &texts, parts + skip, r->count - skip, &fields[n-2]);
         if (texts.h) net_texts_end(f, &texts);
     }
-    done = done && net_copy(f, &fields[n-1], BYTE_ARRAY, r->body);
+    // A streamed body is a handle, and the second one of a request.
+    if (kind == 'z' || kind == 'Z')
+        done = net_handle(f, kind == 'z' ? r->handle : (uint64_t)r->number, 'T', &fields[n-1]) && done;
+    else done = done && net_copy(f, &fields[n-1], BYTE_ARRAY, r->body);
     if (!done) {
         for (size_t i = 0; i < n; ++i) release(f, &fields[i]);
         return 0;
     }
     if (!net_pack(f, fields, n, v)) return 0;
-    if (kind == 'R' || kind == 'G') net_some(v);
+    if (kind == 'R' || kind == 'Z' || kind == 'G') net_some(v);
     return 1;
 }
 

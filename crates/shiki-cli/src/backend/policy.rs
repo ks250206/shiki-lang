@@ -35,6 +35,8 @@ pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
             "dns",
             "udp",
             "body_limit",
+            "stream_limit",
+            "idle_timeout_ms",
             "sqlite",
             "database",
             "databases",

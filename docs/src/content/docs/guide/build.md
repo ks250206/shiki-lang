@@ -297,6 +297,7 @@ shiki build server.shiki --target native --pipeline core -o server
 | `tls`、`tls_listen` | TLS で接続する相手の名前と証明書、サーバーの証明書と鍵 |
 | `dns`、`udp` | 調べてよい名前。UDP で使うアドレスと相手 |
 | `body_limit`、`receive_limit`、`timeout_ms` | 送信する本文と受信する本文の上限、1 回の操作の待ち時間 |
+| `stream_limit`、`idle_timeout_ms` | [ストリーミングする HTTP の本文](../http-streaming/)の合計サイズ、次のデータを待つ時間 |
 | `sqlite`、`database` | `Sql` のメモリ内の問い合わせ、登録した操作 |
 | `databases` | `Db` の接続先と文 |
 | `http3` | `Http3` で接続する QUIC のアドレス。`network` と `tls` にも同じ相手が必要 |

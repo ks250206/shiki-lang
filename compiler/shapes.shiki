@@ -92,6 +92,8 @@ const NETWORK_OPERATIONS: Array[String] = [
   "Tcp.close", "Udp.bind", "Udp.send_to", "Udp.recv_from", "Udp.local_address", "Udp.close", "Http.get",
   "Http.request", "Http.connect", "Http.send", "Http.protocol", "Http.disconnect", "Http.listen",
   "Http.accept", "Http.respond", "Http.close", "Http.shutdown", "Http.drain", "Http.worker_limit",
+  "Http.stream_send", "Http.stream_start", "Http.stream_finish", "Http.stream_listen", "Http.stream_accept",
+  "Http.stream_respond", "Http.stream_end", "Http.stream_abort", "Https.stream_listen",
   "Https.get", "Https.request", "Https.connect", "Https.listen", "WebSocket.exchange", "WebSocket.connect",
   "WebSocket.connect_tls", "WebSocket.accept", "WebSocket.accept_tls", "WebSocket.send",
   "WebSocket.send_text", "WebSocket.send_binary", "WebSocket.recv", "WebSocket.recv_text",

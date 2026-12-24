@@ -322,8 +322,10 @@ async fn main() effects { Async, Process, Console } {
 | `timeout_ms` | 10000 | 1〜600000 ミリ秒 |
 | `receive_limit` | 65536 | 1〜524288 バイト |
 | `body_limit` | なし | 1〜1048576 バイト |
+| `stream_limit` | 67108864 | 1〜1073741824 バイト |
+| `idle_timeout_ms` | 30000 | 1〜600000 ミリ秒 |
 
-`timeout_ms` が 10000 より大きいときは、`Task.sleep` とチャネル・ロックの待ちの上限もその値まで延びます（[待ち時間の上限とデッドロック](../concurrency/#待ち時間の上限とデッドロック)）。`receive_limit` は TCP の読み取り、HTTP 本文、WebSocket メッセージ、子プロセスの標準出力と標準エラーに個別に適用します。超過やタイムアウトは `Err` になり、子プロセスは停止して終了を待ちます。`Task.timeout` による短い期限も引き続き有効です。HTTP ヘッダーや送信データ、ファイルの上限は別です。`body_limit` を指定すると、HTTP サーバーの受信と送信、HTTP クライアントの送信の本文はこの上限になります（[HTTP サーバー](../http-server/)）。
+`timeout_ms` が 10000 より大きいときは、`Task.sleep` とチャネル・ロックの待ちの上限もその値まで延びます（[待ち時間の上限とデッドロック](../concurrency/#待ち時間の上限とデッドロック)）。`receive_limit` は TCP の読み取り、HTTP 本文、WebSocket メッセージ、子プロセスの標準出力と標準エラーに個別に適用します。超過やタイムアウトは `Err` になり、子プロセスは停止して終了を待ちます。`Task.timeout` による短い期限も引き続き有効です。HTTP ヘッダーや送信データ、ファイルの上限は別です。`body_limit` を指定すると、HTTP サーバーの受信と送信、HTTP クライアントの送信の本文はこの上限になります（[HTTP サーバー](../http-server/)）。`stream_limit` と `idle_timeout_ms` は[少しずつ送受信する HTTP の本文](../http-streaming/)だけに適用し、本文 1 つの合計サイズと、次のデータを待つ時間を制限します。
 
 ## 期限とデータの受け渡し
 

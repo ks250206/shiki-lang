@@ -88,6 +88,10 @@ shiki run client.shiki --policy client.json
 - `Http.serve_once(address, handler)` は `Result[Unit, String]` を返します。入力と出力の本文は各 64 KiB までです。未対応のメソッドは 405、UTF-8 として読めない本文は 400、入力の上限超過は 413、出力の上限超過は 500 になります。これらは処理系が選ぶステータスです。関数から `"404"` を返しても 200 の本文にその文字列が入ります。
 - `Rpc.call` と `Rpc.call_int` は [JSON-RPC 専用の POST](../../guide/async/) です。メソッド名と整数配列を渡し、応答の ID、形式と結果の型を検査します。`Rpc.call_json` は JSON に変換できるレコードや配列も受け取ります。
 
+## ストリーミング
+
+`std.web` の `send_stream`・`upload`・`listen_stream`・`respond_stream` などは、本文を `TcpStream` として少しずつ読み書きします。HTTP/1.1 と HTTP/2 の両方で使え、許可は `network`・`listen`・`tls`・`tls_listen` のままです。本文の合計は `stream_limit`、データが途切れてよい時間は `idle_timeout_ms` で決まります。使い方は[HTTP のストリーミングと SSE](../../guide/http-streaming/)を参照してください。
+
 ## TLS、DNS とソケット
 
 | 呼び出し | `Ok` に入る値 | 必要な許可 |

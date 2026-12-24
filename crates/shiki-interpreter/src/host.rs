@@ -9,6 +9,7 @@ pub(crate) mod db;
 mod eventstore;
 mod files;
 mod gc;
+mod http_stream;
 mod io;
 pub(crate) use io::stdout as io_stdout;
 mod network;
@@ -21,7 +22,7 @@ mod system;
 pub(crate) use sync::Cell;
 mod web;
 pub(crate) use system::requeue as requeue_signal;
-pub(crate) use web::server_stop;
+pub(crate) use web::{operation as web_operation, server_stop};
 mod webrtc;
 mod websocket;
 pub(crate) mod wit;
@@ -104,6 +105,11 @@ pub struct Policy {
     /// 1 MiB. Without it the server receives up to receive_limit and sends,
     /// like the client, up to 64 KiB, as before.
     body_limit: Option<Bound<LIMIT, 1_048_576>>,
+    /// The size of one streamed HTTP body, which is never held as a whole
+    /// (ADR 0383).
+    stream_limit: Bound<{ 64 << 20 }, { 1 << 30 }>,
+    /// The longest wait for one step of a streamed HTTP body.
+    idle_timeout_ms: Bound<30_000, 600_000>,
     sqlite: bool,
     event_store: Option<PathBuf>,
     database: Option<database::Database>,
@@ -709,12 +715,16 @@ impl Policy {
             | "Http.shutdown" | "Http.drain" => {
                 return self.web_call(ctrl, name, a);
             }
+            _ if name.starts_with("Http.stream_") || name == "Https.stream_listen" => {
+                return self.web_call(ctrl, name, a);
+            }
             _ if name.starts_with("Serial.") => return self.serial_op(ctrl, name, a),
             _ if name.starts_with("EventStore.") => return self.events(ctrl, name, a),
             _ if name.starts_with("Gc.") => return gc::call(name, a),
             _ if name.starts_with("WebSocket.") && name != "WebSocket.exchange" => {
                 return self.websocket_op(ctrl, name, a);
             }
+            _ if web::is_body_io(name, a) => return self.body_io(ctrl, name, a),
             _ if network::is_tcp_tls_op(name, a) => {
                 return self.tcp_tls_op(ctrl, name, a);
             }

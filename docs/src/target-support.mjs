@@ -391,6 +391,7 @@ const MODULE_OVERRIDES = {
     browser: NO_CARGO_LIB('files'),
   }),
   web: cliOnlyModule('HTTP/1.1・HTTP/2・HTTP/3 サーバ/クライアント (--policy listen/network)', 'HTTP/1.1, HTTP/2 & HTTP/3 servers/clients (--policy listen/network)', {
+    native: partial('一部対応（--pipeline core。HTTP/1.1・HTTP/2 の本文のストリーミングを含む）', 'Partial (--pipeline core, including streamed HTTP/1.1 and HTTP/2 bodies)'),
     browser: NO_CARGO_LIB('binary, files'),
   }),
   email: {
@@ -421,6 +422,7 @@ const MODULE_OVERRIDES = {
 const DIRECT_WASI = partial('一部対応（直接出力できる Core 演算）', 'Partial (directly supported Core operations)')
 const COMMAND_MODULES = {
   net: no('std.net の代わりに Dns.resolve、Tcp.exchange、Udp の組み込み操作を直接呼び出します', 'Use the Dns.resolve, Tcp.exchange and Udp builtins directly. The std.net wrappers are unavailable.'),
+  web: no('std.web はコマンド・ハンドラー出力では使えません。HTTP 本文のストリーミングは #649 で扱います', 'std.web is unavailable in command and handler output. Streamed HTTP bodies are tracked in #649.'),
   http: partial('一部対応（Request・Response・ヘッダー・HTTP ハンドラー）', 'Partial (Request, Response, headers and HTTP handlers)'),
   fs: partial('一部対応（許可したルートで読み取り・新規作成・一覧・移動・削除）', 'Partial (read, create, list, rename and remove under granted roots)'),
   env: partial('一部対応（許可した名前の Env.get）', 'Partial (Env.get for granted names)'),

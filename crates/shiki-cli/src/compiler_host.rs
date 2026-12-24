@@ -523,6 +523,18 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             })
         }
         "std.time" => patched!(SCIENCE, &[("Calendar.", "science.calendar_")], ""),
+        // The transport functions of ADR 0383 are host operations here.
+        "std.web" => patched!(
+            "",
+            &[
+                (
+                    "await native_stream_listen_tls(",
+                    "await Https.stream_listen("
+                ),
+                ("await native_stream_", "await Http.stream_"),
+            ],
+            "",
+        ),
         "std.wire" => include_str!("providers/wire.shiki"),
         _ => return None,
     })
@@ -1862,6 +1874,7 @@ mod tests {
         "std.ulid",
         "std.url",
         "std.uuid",
+        "std.web",
         "std.webformat",
         "std.zarr",
     ];

@@ -1,0 +1,54 @@
+module main
+import std.bytes
+import std.http
+
+// ADR 0383. The text of server-sent events, without a connection.
+fn show(item: http.ServerEvent) -> String {
+  item.event + "|" + item.data.replace("\n", "~") + "|" + item.id + "|" + item.retry.to_string()
+}
+
+fn read(data: Array[Int], size: Int, limit: Int) -> Result[Array[String], String] {
+  let mut parser = http.event_parser(limit)
+  let mut out: Array[String] = []
+  let mut at = 0
+  while at < data.len() {
+    let end = if at + size > data.len() { data.len() } else { at + size }
+    let (next, events) = http.parse_events(parser, data.slice(at, end).unwrap_or([]))?
+    for item in events { out = out.push(show(item)) }
+    parser = next
+    at = end
+  }
+  Ok(out.push("last " + parser.last_event_id + " " + parser.retry.to_string()))
+}
+
+fn main() -> Unit effects { Console } {
+  // A leading BOM, every line ending, comments, unknown and empty fields, an
+  // event without data, and one that the end cuts off.
+  let text = "\u{feff}: hello\r\nevent: tick\r\ndata: 東京\r\ndata:second\r\nid: 1\r\n\r\ndata\rdata:  two\rretry: 250\r\rid: 2\nevent: none\n\nother: x\nretry: 5s\nid: a\0b\ndata: \u{1f980}\n\ndata: cut"
+  let data = bytes.utf8(text).unwrap_or([])
+  let whole = read(data, data.len(), 1000)
+  println(whole)
+  // No cut may change the result.
+  let mut same = 0
+  for size in 1..<data.len() {
+    if read(data, size, 1000) == whole { same += 1 }
+  }
+  println(same == data.len() - 1)
+
+  let item = http.ServerEvent { event: "note", data: "a\r\nb\rc\n", id: "7", retry: Some(1500) }
+  let sent = http.format_event(item).unwrap_or("")
+  println(sent.replace("\n", "~"))
+  println(read(bytes.utf8(sent).unwrap_or([]), 3, 100))
+  println(http.format_event(http.server_event("")))
+  println(http.format_comment("wait"))
+  println(http.format_comment("a\nb"))
+  println(http.format_event(http.ServerEvent { event: "a\nb", .. }))
+  println(http.format_event(http.ServerEvent { id: "a\rb", .. }))
+  println(http.format_event(http.ServerEvent { retry: Some(-1), .. }))
+
+  // The bound holds for finished lines and for one that never ends.
+  println(read(bytes.utf8("data: 12345\n\n").unwrap_or([]), 4, 11))
+  println(read(bytes.utf8("data: 123456\n\n").unwrap_or([]), 4, 11))
+  println(read(Array.filled(40, 120), 4, 11))
+  println(read([100, 97, 116, 97, 58, 255, 10], 7, 100))
+}

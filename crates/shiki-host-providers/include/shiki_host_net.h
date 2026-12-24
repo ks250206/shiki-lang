@@ -99,10 +99,17 @@ ShikiHostV2Begin shiki_host_v2_http_protocol, shiki_host_v2_http_disconnect;
 ShikiHostV2Begin shiki_host_v2_http_listen, shiki_host_v2_http_accept, shiki_host_v2_http_respond;
 ShikiHostV2Begin shiki_host_v2_http_close, shiki_host_v2_http_shutdown, shiki_host_v2_http_drain;
 ShikiHostV2Begin shiki_host_v2_http_worker_limit, shiki_host_v2_http_scope;
+/* Streamed bodies (ADR 0383), which the Io entries read and write as any TCP
+ * stream. http_stream_accept answers its second handle in `number`. */
+ShikiHostV2Begin shiki_host_v2_http_stream_send, shiki_host_v2_http_stream_start;
+ShikiHostV2Begin shiki_host_v2_http_stream_finish, shiki_host_v2_http_stream_listen;
+ShikiHostV2Begin shiki_host_v2_http_stream_accept, shiki_host_v2_http_stream_respond;
+ShikiHostV2Begin shiki_host_v2_http_stream_end, shiki_host_v2_http_stream_abort;
 
 /* Feature `https`. */
 ShikiHostV2Begin shiki_host_v2_https_get, shiki_host_v2_https_request;
 ShikiHostV2Begin shiki_host_v2_https_connect, shiki_host_v2_https_listen;
+ShikiHostV2Begin shiki_host_v2_https_stream_listen;
 
 /* Feature `websocket`; the `_tls` operations also need `tls`. */
 ShikiHostV2Begin shiki_host_v2_websocket_exchange;

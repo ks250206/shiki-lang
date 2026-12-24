@@ -13,8 +13,8 @@ use crate::ir::{self, IrTy, core::Function};
 ///
 /// Results: `u` (), `i` Int, `b` Bool, `s` String, `o` Option[String], `y`
 /// bytes, `O` Option of bytes, `l` Array[String], `g` (String, bytes), `G`
-/// Option of it, `r` an HTTP response, `R` Option of an HTTP request, `t`
-/// Array[Row], `v` Array of bytes, `f` Array[F64], `m` Array of it, `n` (Int,
+/// Option of it, `r` an HTTP response, `R` Option of an HTTP request, `z` and
+/// `Z` the same with a TcpStream as the body, `t` Array[Row], `v` Array of bytes, `f` Array[F64], `m` Array of it, `n` (Int,
 /// Int), `x` (String, Bool), `a` Option[(Int, String)], `e` Array[(Int,
 /// String, Int, String)], `k` Array[(Int, F64)] or a handle.
 ///
@@ -56,6 +56,17 @@ pub const NET_HOST: &[(&str, &str, char, &str)] = &[
     ("Http.worker_limit", "V", 'i', "http_worker_limit"),
     // Internal: the event that ends `Http.while_open`.
     ("Http.scope", "V", 'i', "http_scope"),
+    // Streamed bodies (ADR 0383). The two numbers are the size limit and the
+    // idle timeout.
+    ("Http.stream_send", "Ksshbii", 'z', "http_stream_send"),
+    ("Http.stream_start", "Ksshii", 'T', "http_stream_start"),
+    ("Http.stream_finish", "T", 'z', "http_stream_finish"),
+    ("Http.stream_listen", "sii", 'V', "http_stream_listen"),
+    ("Http.stream_accept", "V", 'Z', "http_stream_accept"),
+    ("Http.stream_respond", "Xihii", 'T', "http_stream_respond"),
+    ("Http.stream_end", "Xi", 'u', "http_stream_end"),
+    ("Http.stream_abort", "T", 'u', "http_stream_abort"),
+    ("Https.stream_listen", "sii", 'V', "https_stream_listen"),
     ("Https.get", "sss", 's', "https_get"),
     ("Https.request", "sssshb", 'r', "https_request"),
     ("Https.connect", "ss", 'K', "https_connect"),
@@ -216,7 +227,7 @@ pub fn defines(core: &Core) -> Option<(String, bool)> {
         ]
         .map(|(policy, module)| (policy, any(&|n| n.starts_with(module)))),
     );
-    if any(&|n| n.starts_with("Tcp.")) {
+    if any(&|n| n.starts_with("Tcp.") || n.contains(".stream_")) {
         rows.extend(STREAM.iter().filter(|row| names.contains(row.0)));
     }
     let mut out = String::from("#define SHIKI_NET 1\n");
@@ -435,6 +446,11 @@ pub(super) fn signature(
     };
     let is_tuple = |t: &IrTy, items: &[IrTy]| tuple(core, t) == Some(items);
     let some = |valid: &dyn Fn(&IrTy) -> bool| option(core, ok).is_some_and(valid);
+    // `z` and `Z` stream the body that `r` and `R` hold.
+    let is_body = |t: &IrTy| match result {
+        'z' | 'Z' => is_handle(core, t, 'T'),
+        _ => is_bytes(t),
+    };
     abi::is_builtin_result_adt(&core.adts[id.0])
         && match result {
             'u' => *ok == IrTy::Unit,
@@ -457,14 +473,14 @@ pub(super) fn signature(
             'O' => some(&is_bytes),
             'g' => is_message(core, ok),
             'G' => some(&|t| is_message(core, t)),
-            'r' => matches!(tuple(core, ok), Some([IrTy::Int, headers, body])
-                if is_headers(core, headers) && is_bytes(body)),
-            'R' => some(&|t| {
+            'r' | 'z' => matches!(tuple(core, ok), Some([IrTy::Int, headers, body])
+                if is_headers(core, headers) && is_body(body)),
+            'R' | 'Z' => some(&|t| {
                 matches!(tuple(core, t),
                     Some([exchange, IrTy::String, IrTy::String, headers, body])
                         if is_handle(core, exchange, 'X')
                             && is_headers(core, headers)
-                            && is_bytes(body))
+                            && is_body(body))
             }),
             't' => row(core, ok, time).is_some(),
             &letter => is_handle(core, ok, letter),

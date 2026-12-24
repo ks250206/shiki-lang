@@ -2,16 +2,15 @@
 use crate::{
     host::{LIMIT, network::policy},
     http::{
-        Body, Boxed, Client, Link, Secure, Sender, answer, get, listen, outgoing, serve, target,
+        Answer, Body, Boxed, Client, Link, Secure, Sender, answer, body::Streams, get, listen,
+        outgoing, serve, target,
     },
     net::later,
-    op::{Args, Error, Reply, Result, entries},
+    op::{Args, Error, Reply, Result, Work, entries},
     tls::{Endpoint, acceptor},
 };
-use hyper::{
-    Request, Response, body::Incoming, client::conn::http2::SendRequest, server::conn::http2,
-};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper::{Request, client::conn::http2::SendRequest, server::conn::http2};
+use hyper_util::rt::TokioIo;
 use std::sync::Arc;
 use tokio::{net::TcpStream, sync::watch, time::timeout};
 use tokio_rustls::TlsAcceptor;
@@ -22,11 +21,11 @@ impl Sender for Two {
     fn protocol(&self) -> &'static str {
         "HTTP/2"
     }
-    fn send(&self, request: Request<Body>) -> Boxed<'_, Result<Response<Incoming>>> {
+    fn start(&self, request: Request<Body>) -> Boxed<'_, Result<Answer>> {
         Box::pin(async move {
             let mut stream = self.0.clone();
             stream.ready().await?;
-            Ok(stream.send_request(request).await?)
+            Ok(Box::pin(stream.send_request(request)) as Answer)
         })
     }
 }
@@ -49,7 +48,7 @@ async fn connect(endpoint: Endpoint, authority: String) -> Result<Client> {
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Client::handshake(Box::new(stream), authority).await;
     }
-    let (sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+    let (sender, connection) = hyper::client::conn::http2::Builder::new(Streams)
         .max_header_list_size(LIMIT as u32)
         .handshake(TokioIo::new(stream))
         .await?;
@@ -75,7 +74,7 @@ impl Secure for Tls {
                 return serve(Box::new(stream), link, stop).await;
             }
             let service = hyper::service::service_fn(move |r| answer(r, link.clone()));
-            let connection = http2::Builder::new(TokioExecutor::new())
+            let connection = http2::Builder::new(Streams)
                 .max_concurrent_streams(16)
                 .max_header_list_size(LIMIT as u32)
                 .serve_connection(TokioIo::new(stream), service);
@@ -89,6 +88,14 @@ impl Secure for Tls {
             }
         })
     }
+}
+
+fn listen_tls(args: &Args<'_>, op: &str) -> Result<Work> {
+    let address = args.text(0)?.parse()?;
+    let denied = || -> Error { format!("permission denied: {op}").into() };
+    policy().http_peers(address).ok_or_else(denied)?;
+    let tls = acceptor(address, true).ok_or("permission denied: TLS listener")?;
+    listen(args, op, Some(Arc::new(Tls(tls))))
 }
 
 entries! {
@@ -116,13 +123,8 @@ entries! {
         let (endpoint, authority) = endpoint(args, "TLS connection", true)?;
         later(async move { Ok(Reply::handle(connect(endpoint, authority).await?)) })
     };
-    shiki_host_v2_https_listen => |args| {
-        let denied = || -> Error { "permission denied: Https.listen".into() };
-        let address = args.text(0)?.parse()?;
-        policy().http_peers(address).ok_or_else(denied)?;
-        let tls = acceptor(address, true).ok_or("permission denied: TLS listener")?;
-        listen(args, "Https.listen", Some(Arc::new(Tls(tls))))
-    };
+    shiki_host_v2_https_listen => |args| listen_tls(args, "Https.listen");
+    shiki_host_v2_https_stream_listen => |args| listen_tls(args, "Https.stream_listen");
 }
 
 #[cfg(feature = "http2")]
