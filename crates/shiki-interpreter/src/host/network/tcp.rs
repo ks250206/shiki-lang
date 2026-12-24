@@ -206,7 +206,7 @@ fn exact_count(value: &Value) -> Result<usize> {
         .ok_or_else(|| format!("expected a byte count of 0..{EXACT}").into())
 }
 
-fn prepare_send_bytes(value: &Value) -> Result<Vec<u8>> {
+pub(in crate::host) fn prepare_send_bytes(value: &Value) -> Result<Vec<u8>> {
     let data = if let Value::Lit(Literal::String(s)) = value {
         s.as_bytes().to_vec()
     } else {
@@ -235,7 +235,12 @@ fn format_read_result(op: &str, utf8: bool, data: Vec<u8>) -> Result<Value> {
     Value::variant(name, fields, Span::default()).map_err(|d| d.message.into())
 }
 
-fn finish_scan(op: &str, limit: usize, cap: usize, scanned: Result<Scan>) -> Result<Option<Value>> {
+pub(in crate::host) fn finish_scan(
+    op: &str,
+    limit: usize,
+    cap: usize,
+    scanned: Result<Scan>,
+) -> Result<Option<Value>> {
     let mut data = match scanned? {
         Scan::Found(data) => data,
         Scan::End(data) if data.is_empty() => return Ok(None),

@@ -478,6 +478,135 @@ fn secure_sockets_and_streams_match_the_interpreter() {
     assert!(out.contains(r#"(Ok(7), Ok("Some(\"東京!\")"))"#), "{out}");
 }
 
+/// ADR 0383: bodies larger than any buffer limit, events that arrive before
+/// the response ends, and every way a stream can fail.
+#[test]
+fn http_streams_match_the_interpreter() {
+    let (plain, secure) = (address(), address());
+    let both = json!([plain, secure]);
+    let mut policy = json!({
+        "clock": true, "read_root": ".", "file_limit": 4 << 20, "network": both, "listen": both,
+    });
+    let case = Case::new(fixture!("streaming"), &policy);
+    certificate(&case, &mut policy, &secure, &["localhost"]);
+    fs::write(case.path("policy.json"), policy.to_string()).unwrap();
+    let data: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
+    fs::write(case.path("data.bin"), data).unwrap();
+    let out = case.compare(&[&plain, &secure, "data.bin"], || {});
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 13, "{out}");
+    for (at, version) in [(0, "HTTP/1.1"), (6, "HTTP/2")] {
+        let head = format!(r#"Ok(["{version}", "3145728", "text/plain", "200 received 3145728""#);
+        assert!(lines[at].starts_with(&head), "{out}");
+        assert!(lines[at + 1].ends_with(r#""end after 2"])"#), "{out}");
+        assert_eq!(lines[at + 5], "Ok(())", "{out}");
+    }
+    // Both versions fail alike. Only HTTP/2 survives an unread body.
+    assert_eq!(lines[1..3], lines[7..9], "{out}");
+    assert!(
+        lines[2].contains("200 7 0 then HTTP stream interrupted"),
+        "{out}"
+    );
+    assert!(lines[3].contains(r#""connection closed""#), "{out}");
+    assert!(lines[9].contains(r#""200""#), "{out}");
+    assert_eq!(lines[12], r#"Ok(["false", "200 ab", "true"])"#);
+}
+
+/// Who completes a response, which deadline runs when, and what an event
+/// source has delivered, alike over HTTP/1.1 and HTTP/2.
+#[test]
+fn http_stream_rules_match_the_interpreter() {
+    let (plain, secure) = (address(), address());
+    let both = json!([plain, secure]);
+    let mut policy = json!({
+        "clock": true, "network": both, "listen": both,
+        "timeout_ms": 1500, "idle_timeout_ms": 10000,
+    });
+    let case = Case::new(fixture!("streaming_rules"), &policy);
+    certificate(&case, &mut policy, &secure, &["localhost"]);
+    fs::write(case.path("policy.json"), policy.to_string()).unwrap();
+    let out = case.compare(&[&plain, &secure], || {});
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 7, "{out}");
+    // Four tasks that wait at once all find an idle server, not an error.
+    assert_eq!(
+        lines[0],
+        r#"Ok(["none", "none", "none", "none", "one", "one", "/a", "/b"])"#
+    );
+    assert_eq!(lines[1..4], lines[4..7], "{out}");
+    assert_eq!(
+        lines[1],
+        r#"Ok(["7 then HTTP stream interrupted", "/abandoned true"])"#
+    );
+    let forgotten = "7 then HTTP stream interrupted, HTTP response was not completed";
+    for path in ["/forgotten", "/kept"] {
+        assert!(lines[2].contains(&format!("{path}: {forgotten}")), "{out}");
+    }
+    for ended in [
+        "/aborted: 7 then HTTP stream interrupted, served",
+        "/closed: 7 and the end, served",
+    ] {
+        assert!(lines[2].contains(ended), "{out}");
+    }
+    for part in [
+        r#"Ok(["HTTP GET cannot stream a request body", "HTTP HEAD cannot stream a request body""#,
+        r#""200 POST body", "200 PUT body", "200 PATCH body", "200 DELETE body", "200 OPTIONS body""#,
+        r#""before ", "a after 1", "b after 2", "c after 2", "d after ""#,
+        // A slow upload is answered. A handler that does nothing is not.
+        r#""200 4", "200 4", "504 "])"#,
+    ] {
+        assert!(lines[3].contains(part), "{out}");
+    }
+}
+
+#[test]
+fn server_sent_events_match_the_interpreter() {
+    let case = Case::new(fixture!("server_events"), &json!({}));
+    let out = text(&case.interpreter(&[]).stdout);
+    case.build("app", None);
+    let o = finish(spawn(case.native("app", 1, &[])));
+    assert_eq!(text(&o.stdout), out, "{o:?}");
+    assert!(o.status.success(), "{o:?}");
+    // The program holds no host, so it counts only its allocations.
+    let counts = text(&o.stderr);
+    let freed = count(&counts, "free_count");
+    assert!(freed.is_some(), "{counts}");
+    assert_eq!(count(&counts, "alloc_count"), freed, "{counts}");
+    let mut lines = out.lines();
+    assert_eq!(
+        lines.next(),
+        Some(
+            r#"Ok(["tick|東京~second|1|None", "message|~ two|1|Some(250)", "message|🦀|2|None", "last 2 Some(250)"])"#
+        ),
+        "{out}"
+    );
+    assert_eq!(lines.next(), Some("true"), "{out}");
+    // Every received byte counts, the line endings and comments too.
+    assert_eq!(out.matches("event exceeds 13 bytes").count(), 2, "{out}");
+    assert_eq!(out.matches("event exceeds 14 bytes").count(), 1, "{out}");
+    let cuts = "(9, false, true)\n(10, false, true)\n(11, true, true)\n(12, true, true)\n";
+    assert!(out.contains(cuts), "{out}");
+    assert_eq!(
+        out.matches("invalid UTF-8 in event stream").count(),
+        2,
+        "{out}"
+    );
+    let retries: Vec<&str> = lines.filter(|l| l.starts_with(r#"Ok(["last  "#)).collect();
+    assert_eq!(
+        retries[1..],
+        [
+            r#"Ok(["last  Some(1)"])"#,
+            r#"Ok(["last  Some(7)"])"#,
+            r#"Ok(["last  Some(9223372036854775807)"])"#,
+            r#"Ok(["last  None"])"#,
+            r#"Ok(["last  None"])"#,
+            r#"Ok(["last  None"])"#,
+            r#"Ok(["last  None"])"#,
+        ],
+        "{out}"
+    );
+}
+
 #[test]
 fn sockets_match_the_interpreter() {
     let echo = echo();
@@ -553,6 +682,9 @@ fn an_invalid_policy_stops_the_program() {
         json!({"tcp_listen": [{"address": "127.0.0.1:1", "allow": ["10.0.0.1/8"]}]}),
         json!({"tcp_listen": [{"address": "127.0.0.1:1", "max_connections": 0}]}),
         json!({"tcp_listen": [{"address": "127.0.0.1:1"}, {"address": "127.0.0.1:1"}]}),
+        json!({"stream_limit": 0}),
+        json!({"stream_limit": (1 << 30) + 1}),
+        json!({"idle_timeout_ms": 600_001}),
     ] {
         fs::write(case.path("policy.json"), policy.to_string()).unwrap();
         let o = finish(spawn(case.native("app", 2, &["127.0.0.1:1"])));

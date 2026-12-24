@@ -1,0 +1,274 @@
+module main
+import std.bytes
+import std.http
+import std.io
+import std.web
+
+// ADR 0383: who owns a response, which deadline counts when, and what an
+// event source has delivered. Arguments: an address for HTTP/1.1 and one for
+// HTTP/2. The policy has a timeout_ms of 1500 and a long idle_timeout_ms.
+struct Target {
+  secure: Bool,
+  address: String,
+}
+
+async fn listen(at: Target) -> Result[HttpServer, String] effects { Async, Network } {
+  if at.secure { await web.listen_stream_tls(at.address, web.stream_options()) } else { await web.listen_stream(at.address, web.stream_options()) }
+}
+
+async fn open(at: Target) -> Result[HttpClient, String] effects { Async, Network } {
+  if at.secure { await Https.connect("localhost", at.address) } else { await Http.connect(at.address) }
+}
+
+async fn whole(reply: web.StreamResponse) -> Result[String, String] effects { Async, Network } {
+  let data = await io.read_to_end(reply.body, 1000)?
+  Ok(reply.status.to_string() + " " + bytes.from_utf8(data)?)
+}
+
+// The gate opens when the client has the first part of a response. A reset may
+// overtake what is still on its way, also the head.
+struct Peers {
+  gate: Channel[Int],
+  kept: Channel[TcpStream],
+}
+
+async fn peers() -> Result[Peers, String] effects { Async } {
+  Ok(Peers { gate: await Channel.new[Int](1)?, kept: await Channel.new[TcpStream](1)? })
+}
+
+// What a response holds and how it ends, which must come long before the idle
+// timeout.
+async fn ending(at: Target, path: String, peers: Peers) -> Result[String, String] effects { Async, Clock, Network } {
+  let reply = await web.send_stream(await open(at)?, http.get(path), web.stream_options())?
+  let first = await Io.read(reply.body, 1000)?.unwrap_or([])
+  (await Channel.send(peers.gate, 1))?
+  await Task.timeout(1000, last(reply.body, first.len()))
+}
+
+async fn last(body: TcpStream, first: Int) -> String effects { Async, Network } {
+  let mut size = first
+  loop {
+    match await Io.read(body, 1000) {
+      Ok(Some(data)) => { size += data.len() },
+      Ok(None) => return size.to_string() + " and the end",
+      Err(message) => return size.to_string() + " then " + message,
+    }
+  }
+}
+
+async fn arrival(server: HttpServer) -> Result[web.StreamIncoming, String] effects { Async, Network } {
+  loop {
+    if let Some(item) = await web.accept_stream(server)? {
+      return Ok(item)
+    }
+  }
+}
+
+async fn begin(item: web.StreamIncoming, peers: Peers) -> Result[TcpStream, String] effects { Async, Network } {
+  let out = await web.respond_stream(item, 200, [], web.stream_options())?
+  (await Io.write(out, "partial"))?
+  let _ = await Channel.recv(peers.gate)?
+  Ok(out)
+}
+
+// The only owner of the writer is this call.
+async fn partial(item: web.StreamIncoming, peers: Peers) -> Result[Unit, String] effects { Async, Network } {
+  let _ = await begin(item, peers)?
+  Ok(())
+}
+
+async fn abandoning(server: HttpServer, peers: Peers, seen: Channel[Int]) -> Result[String, String] effects { Async, Network } {
+  let item = await arrival(server)?
+  (await partial(item, peers))?
+  let _ = await Channel.recv(seen)?
+  // The request is still in use, and no longer holds the server up.
+  (await Http.shutdown(server))?
+  let drained = await Http.drain(server, 1000)?
+  Ok(item.path + " " + drained.to_string())
+}
+
+async fn watching(at: Target, peers: Peers, seen: Channel[Int]) -> Result[String, String] effects { Async, Clock, Network } {
+  let end = await ending(at, "/abandoned", peers)
+  (await Channel.send(seen, 1))?
+  end
+}
+
+async fn dropped(at: Target) -> Result[Array[String], String] effects { Async, Clock, Network } {
+  let server = await listen(at)?
+  let seen = await Channel.new[Int](1)?
+  let both = await peers()?
+  let (end, state) = await Task.zip(watching(at, both, seen), abandoning(server, both, seen))
+  (await Http.close(server))?
+  Ok([end?, state?])
+}
+
+async fn handle(item: web.StreamIncoming, peers: Peers) -> Result[Unit, String] effects { Async, Clock, Network } {
+  match item.path {
+    "/forgotten" => await partial(item, peers),
+    // Another owner does not keep the response open either.
+    "/kept" => {
+      let out = await begin(item, peers)?
+      await Channel.send(peers.kept, out)
+    },
+    "/aborted" => {
+      let out = await begin(item, peers)?
+      await web.abort_stream(out)
+    },
+    "/closed" => {
+      let out = await begin(item, peers)?
+      await Io.close(out)
+    },
+    "/echo" => {
+      let req = await web.read_request(item, 1000)?
+      await web.respond_whole(item, http.text(200, req.method + " " + bytes.from_utf8(req.body)?)?)
+    },
+    // A read that waits longer than timeout_ms, and small ones from a chunk
+    // that is here. Both reach the end: an HTTP/1.1 client may lose an answer
+    // that comes before its request ended.
+    "/slow" => {
+      let data = await io.read_to_end(item.body, 100)?
+      await web.respond_whole(item, http.text(200, data.len().to_string())?)
+    },
+    "/sips" => {
+      let mut size = 0
+      while let Some(data) = await Io.read(item.body, 1)? {
+        size += data.len()
+        if size <= 4 { await Task.sleep(500)? }
+      }
+      await web.respond_whole(item, http.text(200, size.to_string())?)
+    },
+    // Neither reads nor answers.
+    "/quiet" => {
+      await Task.sleep(2000)?
+      await web.respond_whole(item, http.text(200, "late")?)
+    },
+    "/events" => {
+      let out = await web.respond_events(item, web.stream_options())?
+      (await Io.write(out, "id: 1\ndata: a\n\nid: 2\ndata: b\n\ndata: c\n\nid\ndata: d\n\nid: 5\n\n"))?
+      await Io.close(out)
+    },
+    _ => await web.respond_whole(item, http.empty(404)),
+  }
+}
+
+async fn serving(server: HttpServer, count: Int, peers: Peers) -> Result[Unit, String] effects { Async, Clock, Network } {
+  await web.serve_stream(server, async fn(item: web.StreamIncoming) -> Result[Unit, String] effects { Async, Clock, Network } {
+    await handle(item, peers)
+  }, web.ServeOptions { count: count, limit: 8 })
+}
+
+// What the client sees, and what the serving loop makes of the handler.
+async fn endings(at: Target) -> Result[Array[String], String] effects { Async, Clock, Network } {
+  let server = await listen(at)?
+  let both = await peers()?
+  let mut out: Array[String] = []
+  for path in ["/forgotten", "/kept", "/aborted", "/closed"] {
+    let (end, served) = await Task.zip(ending(at, path, both), serving(server, 1, both))
+    out = out.push(path + ": " + end? + ", " + served.err().unwrap_or("served"))
+  }
+  let left = await Channel.recv(both.kept)?
+  if let Some(body) = left { out = out.push((await Io.write(body, "x")).err().unwrap_or("written")) }
+  (await Http.close(server))?
+  Ok(out)
+}
+
+// A body of two parts, with a pause between them and one before its end.
+async fn paused(at: Target, path: String, first: Int, second: Int) -> Result[String, String] effects { Async, Clock, Network } {
+  let body = await web.start_upload(await open(at)?, "POST", path, [], web.stream_options())?
+  (await Io.write(body, "ab"))?
+  (await Task.sleep(first))?
+  // The server may have answered and stopped reading.
+  let _ = await Io.write(body, "cd")
+  (await Task.sleep(second))?
+  await whole(await web.finish_upload(body)?)
+}
+
+async fn methods(at: Target) -> Result[Array[String], String] effects { Async, Network } {
+  let client = await open(at)?
+  let mut out: Array[String] = []
+  for method in ["GET", "HEAD", "CONNECT", "TRACE"] {
+    let refused = await web.start_upload(client, method, "/echo", [], web.stream_options())
+    out = out.push(refused.err().unwrap_or("accepted"))
+  }
+  let source = await Io.buffer()?
+  (await Io.write(source, "x"))?
+  out = out.push((await web.upload(client, "GET", "/echo", [], source, web.stream_options())).err().unwrap_or("accepted"))
+  // The refusals sent nothing, and every other method carries its body.
+  for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+    let body = await web.start_upload(client, method, "/echo", [], web.stream_options())?
+    (await Io.write(body, "body"))?
+    out = out.push(await whole(await web.finish_upload(body)?)?)
+  }
+  Ok(out)
+}
+
+async fn events(at: Target) -> Result[Array[String], String] effects { Async, Network } {
+  let reply = await web.send_stream(await open(at)?, http.get("/events"), web.stream_options())?
+  let mut source = web.event_source(reply.body)
+  let mut out: Array[String] = ["before " + source.last_event_id()]
+  while let Some((event, next)) = await web.next_event(source)? {
+    source = next
+    out = out.push(event.data + " after " + source.last_event_id())
+  }
+  Ok(out)
+}
+
+async fn exchanges(at: Target) -> Result[Array[String], String] effects { Async, Clock, Network } {
+  let mut out = (await methods(at)?).concat(await events(at)?)
+  for result in await Task.join(paused(at, "/slow", 2000, 0), paused(at, "/sips", 0, 2500), paused(at, "/quiet", 0, 1700)) {
+    out = out.push(result?)
+  }
+  Ok(out)
+}
+
+async fn client(at: Target, server: HttpServer) -> Result[Array[String], String] effects { Async, Clock, Network } {
+  let out = await exchanges(at)
+  (await Http.close(server))?
+  out
+}
+
+async fn session(at: Target) -> Result[Array[String], String] effects { Async, Clock, Network } {
+  let server = await listen(at)?
+  let (_, out) = await Task.zip(serving(server, 0, await peers()?), client(at, server))
+  out
+}
+
+async fn answer(server: HttpServer) -> Result[String, String] effects { Async, Network } {
+  match await web.accept_stream(server)? {
+    None => Ok("none"),
+    Some(item) => {
+      await web.respond_whole(item, http.text(200, item.path)?)?
+      Ok("one")
+    },
+  }
+}
+
+async fn plain(server: HttpServer) -> Result[String, String] effects { Async, Network } {
+  Ok(if (await web.accept(server)?).is_none() { "none" } else { "one" })
+}
+
+async fn ask(address: String, path: String) -> Result[String, String] effects { Async, Network } {
+  let reply = await web.request(address, http.get(path))?
+  bytes.from_utf8(reply.body)
+}
+
+// Tasks that accept from one server wait side by side. In a row, the second
+// would already pass the timeout.
+async fn waiting(address: String) -> Result[Array[String], String] effects { Async, Network } {
+  let server = await Http.listen(address)?
+  let mut out: Array[String] = []
+  for result in await Task.join(answer(server), plain(server), answer(server), plain(server)) { out = out.push(result?) }
+  for result in await Task.join(answer(server), answer(server), ask(address, "/a"), ask(address, "/b")) { out = out.push(result?) }
+  (await Http.close(server))?
+  Ok(out)
+}
+
+async fn main() -> Unit effects { Async, Clock, Console, Network } {
+  let args = (await Cli.args()).unwrap_or([])
+  println(await waiting(args[0]))
+  for at in [Target { secure: false, address: args[0] }, Target { secure: true, address: args[1] }] {
+    println(await dropped(at))
+    println(await endings(at))
+    println(await session(at))
+  }
+}

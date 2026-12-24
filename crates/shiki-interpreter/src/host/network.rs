@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
     sync::Arc,
 };
-pub(super) use tcp::is_tls_op as is_tcp_tls_op;
+pub(super) use tcp::{finish_scan, is_tls_op as is_tcp_tls_op, prepare_send_bytes};
 pub(super) use tls::{Endpoint, Identity, client_config, dns_name};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};

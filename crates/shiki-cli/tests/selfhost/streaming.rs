@@ -80,7 +80,7 @@ fn compressed_sockets_match_the_interpreter() {
         std::thread::sleep(Duration::from_secs(2));
     });
     let case = Case::new(
-        fixture!("streaming"),
+        fixture!("compressed_sockets"),
         &json!({"clock": true, "timeout_ms": 1000, "network": [echo, silent]}),
     );
     let out = case.compare(&[&echo, &silent], || {});

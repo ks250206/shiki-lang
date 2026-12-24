@@ -322,6 +322,7 @@ Without a policy `Http.listen` returns `Err("permission denied: Http.listen")` a
 | `tls`, `tls_listen` | Name and certificate of a TLS peer, certificate and key of a server |
 | `dns`, `udp` | Names to look up. UDP addresses and their peers |
 | `body_limit`, `receive_limit`, `timeout_ms` | Maximum size of a sent and a received body, and the time for one operation |
+| `stream_limit`, `idle_timeout_ms` | Total size of a [streamed HTTP body](../http-streaming/), and the wait for its next bytes |
 | `sqlite`, `database` | In-memory queries and the registered operations of `Sql` |
 | `databases` | Connections and statements of `Db` |
 | `http3` | QUIC addresses for `Http3`, together with `network` and `tls` |

@@ -401,15 +401,6 @@ fn extended(key: &str) -> Option<String> {
     ))
 }
 
-pub fn provider_source(key: &str) -> Option<&'static str> {
-    macro_rules! patched {
-        ($($argument:expr),* $(,)?) => {{
-            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            SOURCE.get_or_init(|| patched(key, $($argument),*))
-        }};
-    }
-}
-
 macro_rules! patched {
     ($key:expr, $($argument:expr),* $(,)?) => {{
         static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -753,6 +744,19 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             SOURCE.get_or_init(|| extended(key).unwrap())
         }
         "std.time" => patched!(key, SCIENCE, &[("Calendar.", "science.calendar_")], ""),
+        // The transport functions of ADR 0383 are host operations here.
+        "std.web" => patched!(
+            key,
+            "",
+            &[
+                (
+                    "await native_stream_listen_tls(",
+                    "await Https.stream_listen("
+                ),
+                ("await native_stream_", "await Http.stream_"),
+            ],
+            "",
+        ),
         "std.wire" => include_str!("providers/wire.shiki"),
         _ => return None,
     })
@@ -2154,6 +2158,7 @@ mod tests {
         "std.ulid",
         "std.url",
         "std.uuid",
+        "std.web",
         "std.webformat",
         "std.zarr",
     ];

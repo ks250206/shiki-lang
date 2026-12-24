@@ -1363,6 +1363,24 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
       runnable: false,
     },
   ],
+  web: [
+    {
+      title: '応答を受け取りながらファイルに保存する（CLI 実行）',
+      titleEn: 'Save a response to a file while it arrives (CLI)',
+      code: `import std.http
+import std.io
+import std.web
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem, Network } {
+  let reply = await web.request_stream("127.0.0.1:8080", http.get("/big.bin"), web.stream_options())?
+  let file = await Fs.create_writer("copy.bin")?
+  println(await io.copy(reply.body, file, 67108864)?)
+  await Io.close(file)
+}`,
+      output: null,
+      runnable: false,
+    },
+  ],
   sync: [
     {
       title: '型付きチャネルによる非同期メッセージ受け渡し',

@@ -541,6 +541,8 @@ static int policy_document(char **p, HostPolicy *policy) {
         {"dns", policy_provider, GRANT_LIST},
         {"udp", policy_provider, GRANT_LIST},
         {"body_limit", policy_provider, GRANT_COUNT | GRANT_OPTIONAL},
+        {"stream_limit", policy_provider, GRANT_COUNT},
+        {"idle_timeout_ms", policy_provider, GRANT_COUNT},
         {"sqlite", policy_provider, GRANT_FLAG},
         {"database", policy_provider, GRANT_OBJECT | GRANT_OPTIONAL},
         {"databases", policy_provider, GRANT_OBJECT},

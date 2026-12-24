@@ -34,7 +34,23 @@ pub struct Open {
     _slot: Option<OwnedSemaphorePermit>,
 }
 
+/// A byte stream that another protocol puts behind the same operations. Only
+/// that protocol's module names one, so a program without it links none.
+pub trait Duplex: Send + Sync {
+    /// At most `size` bytes. Empty at the end.
+    fn read(&self, size: usize) -> Boxed<'_, Vec<u8>>;
+    fn scan(&self, delimiter: u8, cap: usize) -> Boxed<'_, Scan>;
+    fn write(&self, data: Vec<u8>) -> Boxed<'_, ()>;
+    fn flush(&self) -> Boxed<'_, ()>;
+    fn close(&self) -> Boxed<'_, ()>;
+    fn abort(&self);
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+pub type Boxed<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
 pub enum Stream {
+    /// Bounded by its own idle timeout, not by the policy's `timeout_ms`.
+    Body(Box<dyn Duplex>),
     Plain {
         socket: Mutex<Option<Open>>,
         reader: AsyncMutex<Reader>,
@@ -57,7 +73,7 @@ pub struct Reader {
     eof: bool,
 }
 
-enum Scan {
+pub enum Scan {
     Found(Vec<u8>),
     End(Vec<u8>),
     Full,
@@ -244,6 +260,7 @@ impl Stream {
             Self::Tls(slot) => {
                 slot.try_lock().map_err(|_| "TCP stream busy")?.take();
             }
+            Self::Body(body) => body.abort(),
         }
         Ok(())
     }
@@ -252,6 +269,7 @@ impl Stream {
     fn check(&self) -> Result<()> {
         match self {
             Self::Plain { .. } => self.half().map(drop),
+            Self::Body(_) => Err(FOREIGN.into()),
             Self::Tls(slot) => match &*slot.try_lock().map_err(|_| "TCP stream busy")? {
                 Some(_) => Ok(()),
                 None => Err("stream closed".into()),
@@ -261,11 +279,26 @@ impl Stream {
 
     fn half(&self) -> Result<Half> {
         let Self::Plain { socket, .. } = self else {
-            return Err("stream closed".into());
+            return Err(FOREIGN.into());
         };
         let socket = socket.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(Half(socket.as_ref().ok_or("stream closed")?.socket.clone()))
     }
+}
+
+const FOREIGN: &str = "use Io on an HTTP stream";
+
+/// The operations of `Io` on another protocol's stream.
+fn duplex(
+    stream: Arc<Stream>,
+    work: impl for<'a> FnOnce(&'a dyn Duplex) -> Boxed<'a, Reply> + Send + 'static,
+) -> Result<Work> {
+    Work::later(async move {
+        match &*stream {
+            Stream::Body(body) => work(&**body).await,
+            _ => Err(FOREIGN.into()),
+        }
+    })
 }
 
 /// Closes a plain stream when an operation fails or is dropped halfway: its
@@ -290,8 +323,14 @@ fn outgoing(args: &Args<'_>, i: usize) -> Result<Vec<u8>> {
 fn send(args: &Args<'_>) -> Result<Work> {
     let stream = args.resource::<Stream>(0)?;
     let data = outgoing(args, 1)?;
+    if matches!(&*stream, Stream::Body(_)) {
+        return duplex(stream, |body| {
+            Box::pin(async move { body.write(data).await.map(|()| Reply::unit()) })
+        });
+    }
     later(async move {
         match &*stream {
+            Stream::Body(_) => return Err(FOREIGN.into()),
             Stream::Plain { writer, .. } => {
                 let _writer = writer.try_lock().map_err(|_| "TCP writer busy")?;
                 let mut socket = stream.half()?;
@@ -313,6 +352,11 @@ fn send(args: &Args<'_>) -> Result<Work> {
 
 fn flush(args: &Args<'_>) -> Result<Work> {
     let stream = args.resource::<Stream>(0)?;
+    if matches!(&*stream, Stream::Body(_)) {
+        return duplex(stream, |body| {
+            Box::pin(async move { body.flush().await.map(|()| Reply::unit()) })
+        });
+    }
     later(async move {
         let Stream::Tls(slot) = &*stream else {
             return stream.check().map(|()| Reply::unit());
@@ -339,6 +383,7 @@ fn read(stream: Arc<Stream>, size: usize, kind: Read) -> Result<Work> {
     let utf8 = kind == Read::Text;
     later(async move {
         let data = match &*stream {
+            Stream::Body(_) => return Err(FOREIGN.into()),
             Stream::Plain { reader, .. } => {
                 let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
                 let mut socket = stream.half()?;
@@ -444,9 +489,21 @@ fn scan(args: &Args<'_>) -> Result<Work> {
             size(args, 2)?,
         )
     };
+    if matches!(&*stream, Stream::Body(_)) {
+        return duplex(stream, move |body| {
+            Box::pin(async move {
+                let data = finish(body.scan(delimiter, cap).await?, line, limit, cap);
+                if data.is_err() {
+                    body.abort();
+                }
+                Ok(data?.map_or_else(Reply::unit, Reply::body))
+            })
+        });
+    }
     later(async move {
         // A failure of any kind closes the connection (ADR 0082).
         let data = match &*stream {
+            Stream::Body(_) => return Err(FOREIGN.into()),
             Stream::Plain { reader, .. } => {
                 let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
                 let mut socket = stream.half()?;
@@ -533,13 +590,29 @@ entries! {
         read(chunks.stream.clone(), chunks.size, Read::Bytes)
     };
     shiki_host_v2_tcp_close => |args| {
-        args.resource::<Stream>(0)?.close()?;
+        let stream = args.resource::<Stream>(0)?;
+        if matches!(&*stream, Stream::Body(_)) {
+            return duplex(stream, |body| {
+                Box::pin(async move { body.close().await.map(|()| Reply::unit()) })
+            });
+        }
+        stream.close()?;
         Ok(Work::Ready(Reply::unit()))
     };
     shiki_host_v2_io_read => |args| {
         let size = usize::try_from(args.number(1)?).ok().filter(|&n| n >= 1);
         let size = size.ok_or("expected a positive read size")?;
-        read(args.resource(0)?, size.min(policy().receive_limit()), Read::Bytes)
+        let size = size.min(policy().receive_limit());
+        let stream = args.resource::<Stream>(0)?;
+        if matches!(&*stream, Stream::Body(_)) {
+            return duplex(stream, move |body| {
+                Box::pin(async move {
+                    let data = body.read(size).await?;
+                    Ok(if data.is_empty() { Reply::unit() } else { Reply::body(data) })
+                })
+            });
+        }
+        read(stream, size, Read::Bytes)
     };
     shiki_host_v2_io_scan => scan;
     shiki_host_v2_io_flush => flush;

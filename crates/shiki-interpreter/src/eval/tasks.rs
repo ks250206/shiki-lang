@@ -319,7 +319,9 @@ impl Vm<'_> {
                 Err(_) => unreachable!("checked async closure"),
             },
             Job::Call { callee, args } => {
-                if let Some(op) = crate::sync_api::operation(&callee.text) {
+                if let Some(op) = crate::sync_api::operation(&callee.text)
+                    .or_else(|| crate::host::web_operation(&callee.text))
+                {
                     crate::host::outcome(self.policy.call(&self.control, &op, &args, None), t.span)?
                 } else if let Some(op) = crate::sync_api::tcp_operation(&callee.text) {
                     crate::host::outcome(self.policy.call(&self.control, op, &args, None), t.span)?
