@@ -1,0 +1,103 @@
+fn small(n: Int, len: Int) -> Int { if len == 0 { 0 } else { (n % len + len) % len } }
+fn f0(q: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut a0 = q
+  let mut o = [q]
+  let mut s = ""
+  let mut a1 = a0
+  let mut a2 = a0
+  o = o.push(a2)
+  a1 = a1
+  a1 = a0
+  for i3 in 1..=2 {
+    if a0.len() + a1.len() > 60 { break }
+    a2 = a1.push(i3)
+    if (n + 5) > (i3 - n) && (n - i3) > 5 { return a0 }
+  }
+  println((n, s, o))
+  a0
+}
+fn f1(q: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut a0 = q
+  let mut o = [q]
+  let mut s = ""
+  defer { println("d67") }
+  a0 = a0.push((n * 100))
+  for i4 in 0..<4 {
+    if a0.len() + q.len() > 60 { break }
+    let mut x5 = n
+  }
+  if q[small((n - 100), q.len())] > n { return a0 }
+  a0[1] = (n * n)
+  for i6 in 0..<5 {
+    if a0.len() + q.len() > 60 { break }
+    if q.len() != (i6 % 7) {
+      for i7 in 0..<3 {
+        if a0.len() + q.len() > 60 { break }
+        a0[i7 + 1] = (-1 + i7)
+        a0 = a0.push((n - 100))
+        if (n / (1 + i6 % 5)) == (n + 2) { return a0 }
+      }
+      a0 = a0.push((7 * n))
+      a0 = q
+    } else {
+      a0 = a0
+      a0 = a0.push((n + 1))
+      println(((7 + n), q))
+    }
+    a0 = a0.push(a0[small(n, a0.len())])
+    a0 = a0.push((n + i6))
+    if (i6 + 0) > i6 || n > (5 * n) {
+      let mut a8 = [1, 2]
+      for i9 in 0..<6 {
+        if a0.len() + a0.len() > 60 { break }
+        a8 = a8.push((i6 * n))
+        a0[small(4611686018427387904, a0.len())] = n
+        let mut a10 = q
+        if n == q[i9 + 1] { continue }
+      }
+      if q.len() <= (i6 / (1 + n % 5)) { break }
+      let mut a11 = a0
+    } else {
+      s += f"{0},"
+    }
+  }
+  println((n, s, o))
+  a0
+}
+fn f2(q: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut a0 = q
+  let mut o = [q]
+  let mut s = ""
+  for i12 in 0..<7 {
+    if a0.len() + q.len() > 60 { break }
+    a0 = q
+    for i13 in 1..=2 {
+      if a0.len() + q.len() > 60 { break }
+      o = o.push(q)
+      let mut a14 = a0
+      if i12 > i13 {
+        let mut a15 = a14
+        a0 = a0.push(q.len())
+      } else {
+        a14 = q.push(q[small(i12, q.len())])
+        s += f"{i12},"
+        a14 = a14.push((100 + n))
+        a0 = a0.push(i13)
+      }
+      a0 = a14
+    }
+  }
+  a0[small((2 * n), a0.len())] = n
+  s += f"{n},"
+  println((n, s, o))
+  a0
+}
+fn main() effects { Console } {
+  let mut q = [3, 1, 2]
+  println(f0([], 7))
+  println(f1(q, -3))
+  println(f2(q, -2))
+  println(f0([], 9))
+  println(f1(q, 2))
+  println(f2(q, -2))
+}

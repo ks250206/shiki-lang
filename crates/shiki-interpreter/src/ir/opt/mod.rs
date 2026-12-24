@@ -95,7 +95,7 @@ impl fmt::Display for UnknownOptPass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, tensor-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, reuse, slot-compression, composite-calls, dce, all, or none)",
+            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, tensor-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, reuse, slot-compression, composite-calls, array-growth, structured-control, range-facts, scalar-operands, dce, all, or none)",
             self.token
         )
     }
@@ -243,7 +243,8 @@ impl OptConfig {
     /// Supports individual pass names (`inline`, `tail-rec`, `iterator-fusion`,
     /// `bounds-check-elim`, `const-fold`, `unreachable-blocks`, `escape-analysis`,
     /// `dead-value-elim`), native `rc-elision`, `reuse` (`perceus-reuse`),
-    /// `slot-compression` and `composite-calls`, the `dce` group (`unreachable-blocks` +
+    /// `slot-compression` and `composite-calls`, the Wasm emitter's `array-growth`,
+    /// `structured-control`, `range-facts` and `scalar-operands`, the `dce` group (`unreachable-blocks` +
     /// `dead-value-elim`), `all` / `*`, and `none` / empty tokens.
     pub fn disable_token(&mut self, token: &str) -> Result<(), UnknownOptPass> {
         let trimmed = token.trim();
@@ -276,6 +277,8 @@ impl OptConfig {
                 self.composite_calls = false;
                 Ok(())
             }
+            // ADR 0372: passes of the self-hosted Wasm emitter only.
+            "array-growth" | "structured-control" | "range-facts" | "scalar-operands" => Ok(()),
             "none" => Ok(()),
             "all" | "*" => {
                 *self = Self::none();
@@ -1114,6 +1117,17 @@ mod tests {
             ]
         );
         assert_eq!(OptConfig::none().enabled_passes(), Vec::<OptPass>::new());
+        // ADR 0372: the names of the Wasm emitter change nothing here.
+        let mut wasm = OptConfig::default();
+        for token in [
+            "array-growth",
+            "structured-control",
+            "range-facts",
+            "scalar-operands",
+        ] {
+            wasm.disable_token(token).unwrap();
+        }
+        assert_eq!(wasm, OptConfig::default());
     }
 
     #[test]

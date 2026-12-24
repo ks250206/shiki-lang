@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  let mut i = 0
+  while i <= 9223372036854775807 { if i < 9223372036854775806 { i = 9223372036854775806 }
+    println(i)
+    i += 1 }
+}

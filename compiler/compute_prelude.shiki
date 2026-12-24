@@ -18,7 +18,7 @@ pub fn source(files: Array[(String, String)], wasi: Bool) -> String {
       f.0 != "<prelude>" && (f.1.contains(w) || f.1.contains("to_" + w.to_lower()) || f.1.contains(w.to_lower()) || w == "U64" && f.1.contains("to_bits"))
     })
   }
-  let mut out = compute_collections.SOURCE + "\n" + METHODS
+  let mut out = compute_collections.ITERATORS + compute_collections.SOURCE + "\n" + METHODS
   for w in WIDTHS {
     if named(w) { out += width_source(w) }
   }

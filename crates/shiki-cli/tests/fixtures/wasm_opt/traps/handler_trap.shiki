@@ -1,0 +1,13 @@
+fn f(n: Int) -> Int effects { Console } {
+  let mut t = 0
+  for i in 0..<n {
+    defer { println(100 / (3 - i)) }
+    t += 1
+    if t == 9 { break }
+  }
+  t
+}
+fn main() effects { Console } {
+  println(f(2))
+  println(f(6))
+}

@@ -1,0 +1,9 @@
+fn main() effects { Console } {
+  let mut a = 2147483648
+  let mut b = 3
+  while true {
+    println(a * b)
+    a = a * 2
+    b = b * 5
+  }
+}

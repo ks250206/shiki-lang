@@ -1,0 +1,70 @@
+// Iterators of every stage: the results, what a pull leaves behind, and what
+// is never pulled (#652).
+// Fails on an item past the last one that a traversal needs.
+fn upto(n: Int, last: Int) -> Int { [n][if n > last { 1 } else { 0 }] }
+// The same for a traversal from the back.
+fn downto(n: Int, last: Int) -> Int { -upto(-n, -last) }
+fn small(n: Int) -> Bool { n < 4 }
+
+fn main() effects { Console } {
+  let xs = [1, 2, 3, 4, 5, 6]
+  let ys = [10, 20, 30]
+  println(xs.iter().map(fn(x: Int) { x * 2 }).filter(fn(x: Int) { x % 3 != 0 }).collect())
+  println(xs.iter().filter_map(fn(x: Int) { if x % 2 == 0 { Some(f"<{x}>") } else { None } }).collect())
+  println(xs.iter().flat_map(fn(n: Int) { [n, n * 10].iter() }).collect())
+  println(xs.iter().flat_map(fn(n: Int) { (0..<(n % 3)).map(fn(k: Int) { n * 100 + k }) }).enumerate().collect())
+  println(xs.iter().flat_map(fn(n: Int) { [n].iter() }).filter(small).map(fn(x: Int) { x + 1 }).take(2).collect())
+  println(xs.iter().enumerate().skip(2).take(3).collect())
+  println(xs.iter().skip(9).collect())
+  println((xs.iter().take(0).collect(), xs.iter().take(99).count()))
+  println((xs.iter().take_while(small).collect(), xs.iter().skip_while(small).collect()))
+  println(xs.iter().chain(ys.iter()).chain([7].iter()).collect())
+  println(xs.iter().flat_map(fn(n: Int) { [n].iter() }).chain(ys.iter().flat_map(fn(n: Int) { [n, n].iter() })).skip(4).collect())
+  println((xs.iter().zip(ys.iter()).collect(), ys.iter().zip(xs.iter()).collect()))
+  println(xs.iter().flat_map(fn(n: Int) { [n, n].iter() }).zip(ys.iter().flat_map(fn(n: Int) { [n, n + 1].iter() })).collect())
+  println(xs.iter().rev().map(fn(x: Int) { x * x }).collect())
+  println(xs.iter().map(fn(x: Int) { x * x }).filter(small).rev().collect())
+  println(xs.iter().enumerate().rev().take(2).collect())
+  println((xs.iter().step_by(2).collect(), xs.iter().skip(1).step_by(4).collect(), xs.iter().flat_map(fn(n: Int) { [n, -n].iter() }).step_by(5).collect()))
+  println((ys.iter().cycle().take(8).collect(), ys.iter().filter(small).cycle().take(3).collect(), ys.iter().flat_map(fn(n: Int) { [n, 1].iter() }).cycle().take(9).collect()))
+  println((ys.iter().intersperse(0).collect(), [5].iter().intersperse(0).collect()))
+  println(xs.iter().scan(0, fn(a: Int, x: Int) { a + x }).map(fn(x: Int) { x * 2 }).collect())
+  println(xs.iter().map_while(fn(x: Int) { if x < 4 { Some(x * 7) } else { None } }).collect())
+  println((xs.iter().fold(0, fn(a: Int, x: Int) { a * 3 + x }), xs.iter().map(fn(x: Int) { x - 9 }).max(), xs.iter().sum()))
+  println((xs.iter().any(fn(x: Int) { x == 4 }), xs.iter().all(small), xs.iter().find(fn(x: Int) { x > 4 }), xs.iter().position(fn(x: Int) { x == 3 }), xs.iter().rposition(small)))
+  println((xs.iter().last(), xs.iter().nth(3), xs.iter().nth(30), xs.iter().partition(small)))
+  println("héllo".char_byte_indices().map(fn(p: (Int, Char)) { p.0 }).collect())
+  println(Map.new().insert("a", 1).insert("b", 2).entries().map(fn(p: (String, Int)) { p.0.len() + p.1 }).collect())
+
+  // What a pull leaves: the items, their count and their lazy reverse.
+  let (first, rest) = xs.iter().map(fn(x: Int) { x + 1 }).next()
+  println((first, rest.count(), rest.collect(), rest.rev().collect(), rest.collect()))
+  let (_, tail) = xs.iter().enumerate().skip(1).next()
+  println((tail.next().0, tail.collect(), tail.rev().next().0))
+  let (_, more) = xs.iter().chain(ys.iter()).skip(5).next()
+  println((more.next().0, more.collect(), more.zip(more).count()))
+  let (_, inner) = xs.iter().flat_map(fn(n: Int) { [n, n * 10].iter() }).next()
+  println((inner.next().0, inner.take(4).collect(), inner.count()))
+  let (_, walked) = (3..<9).next()
+  println((walked.collect(), walked.rev().collect(), walked.next().1.next().0))
+  let (none, same) = xs.iter().filter(fn(x: Int) { x > 90 }).next()
+  println((none, same.count()))
+
+  // Items are pulled one by one, only as far as they are needed.
+  println(xs.iter().map(fn(x: Int) { upto(x, 4) }).filter(fn(x: Int) { x % 2 == 0 }).take(2).collect())
+  println(xs.iter().map(fn(x: Int) { upto(x, 3) }).zip(ys.iter()).collect())
+  println(xs.iter().map(fn(x: Int) { upto(x, 4) }).zip(ys.iter().filter(fn(x: Int) { x > 0 })).collect().len())
+  println(xs.iter().map(fn(x: Int) { downto(x, 5) }).rev().take(2).collect())
+  println(xs.iter().flat_map(fn(n: Int) { [upto(n, 2), n].iter() }).map(fn(x: Int) { x * 3 }).find(fn(x: Int) { x == 6 }))
+  println(xs.iter().map(fn(x: Int) { upto(x, 6) }).skip(2).step_by(3).collect())
+  println(xs.iter().map(fn(x: Int) { upto(x, 5) }).skip_while(small).take_while(fn(x: Int) { x < 5 }).chain(ys.iter().map(fn(x: Int) { upto(x, 20) })).take(3).collect())
+  println(xs.iter().map(fn(x: Int) { upto(x, 2) }).cycle().take(2).collect())
+  println(xs.iter().map(fn(x: Int) { upto(x, 2) }).intersperse(0).take(3).collect())
+  println((xs.iter().filter(fn(x: Int) { x > 2 }).rposition(fn(x: Int) { x == 4 }), xs.iter().map(fn(x: Int) { x * x }).rposition(small)))
+
+  let mut total = 0
+  for (i, x) in (0..<20000).map(fn(n: Int) { n % 7 }).filter(fn(n: Int) { n != 3 }).enumerate() {
+    if i % 1000 == 0 { total += x * i }
+  }
+  println(total)
+}

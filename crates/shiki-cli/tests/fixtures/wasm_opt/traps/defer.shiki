@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  for i in 0..<3 {
+    defer { println(f"out {i}") }
+    defer { println(f"in {i}") }
+    println(10 / (1 - i)) }
+}

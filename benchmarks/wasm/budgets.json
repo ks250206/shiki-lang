@@ -29,18 +29,18 @@
           ],
           "rejections": []
         },
-        "bytes": 469,
+        "bytes": 362,
         "sections": {
           "header": 8,
           "type": 39,
           "import": 59,
-          "function": 6,
+          "function": 5,
           "tag": 5,
-          "global": 27,
-          "export": 26,
+          "global": 3,
+          "export": 10,
           "element": 3,
           "data_count": 3,
-          "code": 204,
+          "code": 138,
           "data": 18,
           "custom.shiki.sites": 71
         }
@@ -67,7 +67,7 @@
           ],
           "rejections": []
         },
-        "bytes": 8257,
+        "bytes": 3787,
         "sections": {
           "header": 8,
           "type": 81,
@@ -75,12 +75,12 @@
           "function": 17,
           "memory": 5,
           "tag": 5,
-          "global": 33,
+          "global": 9,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 6938,
-          "data": 866,
+          "code": 2205,
+          "data": 1153,
           "custom.shiki.sites": 124
         }
       },
@@ -108,7 +108,7 @@
           ],
           "rejections": []
         },
-        "bytes": 13575,
+        "bytes": 9105,
         "sections": {
           "component.header": 8,
           "component.type": 405,
@@ -121,12 +121,12 @@
           "main.function": 17,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 33,
+          "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 6938,
-          "main.data": 866,
+          "main.code": 2205,
+          "main.data": 1153,
           "main.custom.shiki.sites": 124,
           "adapter": 1230,
           "glue": 394,
@@ -163,20 +163,20 @@
           ],
           "rejections": []
         },
-        "bytes": 1523,
+        "bytes": 972,
         "sections": {
           "header": 8,
           "type": 37,
           "import": 59,
-          "function": 7,
+          "function": 6,
           "tag": 5,
-          "global": 27,
-          "export": 26,
+          "global": 3,
+          "export": 10,
           "element": 3,
           "data_count": 3,
-          "code": 847,
+          "code": 484,
           "data": 3,
-          "custom.shiki.sites": 498
+          "custom.shiki.sites": 351
         }
       },
       "wasm": {
@@ -201,7 +201,7 @@
           ],
           "rejections": []
         },
-        "bytes": 12307,
+        "bytes": 6288,
         "sections": {
           "header": 8,
           "type": 84,
@@ -209,13 +209,13 @@
           "function": 18,
           "memory": 5,
           "tag": 5,
-          "global": 33,
+          "global": 9,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 8341,
-          "data": 3082,
-          "custom.shiki.sites": 551
+          "code": 3025,
+          "data": 2550,
+          "custom.shiki.sites": 404
         }
       },
       "wasip2": {
@@ -242,7 +242,7 @@
           ],
           "rejections": []
         },
-        "bytes": 17625,
+        "bytes": 11606,
         "sections": {
           "component.header": 8,
           "component.type": 405,
@@ -255,13 +255,13 @@
           "main.function": 18,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 33,
+          "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 8341,
-          "main.data": 3082,
-          "main.custom.shiki.sites": 551,
+          "main.code": 3025,
+          "main.data": 2550,
+          "main.custom.shiki.sites": 404,
           "adapter": 1230,
           "glue": 394,
           "component.core_instance": 547,
@@ -297,20 +297,20 @@
           ],
           "rejections": []
         },
-        "bytes": 8601,
+        "bytes": 7074,
         "sections": {
           "header": 8,
-          "type": 147,
+          "type": 201,
           "import": 77,
-          "function": 19,
+          "function": 24,
           "tag": 5,
-          "global": 27,
-          "export": 26,
+          "global": 3,
+          "export": 10,
           "element": 3,
           "data_count": 3,
-          "code": 5228,
+          "code": 4163,
           "data": 31,
-          "custom.shiki.sites": 3027
+          "custom.shiki.sites": 2546
         }
       },
       "wasm": {
@@ -335,21 +335,21 @@
           ],
           "rejections": []
         },
-        "bytes": 30603,
+        "bytes": 20612,
         "sections": {
           "header": 8,
-          "type": 179,
+          "type": 233,
           "import": 153,
-          "function": 29,
+          "function": 35,
           "memory": 5,
           "tag": 5,
-          "global": 33,
+          "global": 9,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 16153,
-          "data": 10931,
-          "custom.shiki.sites": 3080
+          "code": 8745,
+          "data": 8793,
+          "custom.shiki.sites": 2599
         }
       },
       "wasip2": {
@@ -376,7 +376,7 @@
           ],
           "rejections": []
         },
-        "bytes": 35922,
+        "bytes": 25931,
         "sections": {
           "component.header": 8,
           "component.type": 405,
@@ -384,18 +384,18 @@
           "component.alias": 425,
           "component.framing": 13,
           "main.header": 8,
-          "main.type": 179,
+          "main.type": 233,
           "main.import": 153,
-          "main.function": 29,
+          "main.function": 35,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 33,
+          "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 16153,
-          "main.data": 10931,
-          "main.custom.shiki.sites": 3080,
+          "main.code": 8745,
+          "main.data": 8793,
+          "main.custom.shiki.sites": 2599,
           "adapter": 1230,
           "glue": 394,
           "component.core_instance": 547,
@@ -431,20 +431,20 @@
           ],
           "rejections": []
         },
-        "bytes": 12015,
+        "bytes": 9138,
         "sections": {
           "header": 8,
-          "type": 254,
+          "type": 260,
           "import": 77,
           "function": 21,
           "tag": 5,
-          "global": 27,
-          "export": 26,
+          "global": 3,
+          "export": 10,
           "element": 3,
           "data_count": 3,
-          "code": 7202,
+          "code": 4875,
           "data": 73,
-          "custom.shiki.sites": 4316
+          "custom.shiki.sites": 3800
         }
       },
       "wasm": {
@@ -469,21 +469,21 @@
           ],
           "rejections": []
         },
-        "bytes": 40818,
+        "bytes": 29916,
         "sections": {
           "header": 8,
-          "type": 286,
+          "type": 292,
           "import": 153,
-          "function": 31,
+          "function": 32,
           "memory": 5,
           "tag": 5,
-          "global": 33,
+          "global": 9,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 19666,
-          "data": 16233,
-          "custom.shiki.sites": 4371
+          "code": 11714,
+          "data": 13816,
+          "custom.shiki.sites": 3855
         }
       },
       "wasip2": {
@@ -510,7 +510,7 @@
           ],
           "rejections": []
         },
-        "bytes": 46137,
+        "bytes": 35235,
         "sections": {
           "component.header": 8,
           "component.type": 405,
@@ -518,18 +518,18 @@
           "component.alias": 425,
           "component.framing": 13,
           "main.header": 8,
-          "main.type": 286,
+          "main.type": 292,
           "main.import": 153,
-          "main.function": 31,
+          "main.function": 32,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 33,
+          "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 19666,
-          "main.data": 16233,
-          "main.custom.shiki.sites": 4371,
+          "main.code": 11714,
+          "main.data": 13816,
+          "main.custom.shiki.sites": 3855,
           "adapter": 1230,
           "glue": 394,
           "component.core_instance": 547,
@@ -643,7 +643,7 @@
           ],
           "rejections": []
         },
-        "bytes": 12457,
+        "bytes": 6405,
         "sections": {
           "header": 8,
           "type": 94,
@@ -651,13 +651,13 @@
           "function": 20,
           "memory": 5,
           "tag": 5,
-          "global": 33,
+          "global": 9,
           "export": 21,
           "element": 3,
           "data_count": 3,
-          "code": 8252,
-          "data": 3245,
-          "custom.shiki.sites": 615
+          "code": 2936,
+          "data": 2679,
+          "custom.shiki.sites": 469
         }
       },
       "wasip2": {
@@ -684,7 +684,7 @@
           ],
           "rejections": []
         },
-        "bytes": 17775,
+        "bytes": 11723,
         "sections": {
           "component.header": 8,
           "component.type": 405,
@@ -697,13 +697,13 @@
           "main.function": 20,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 33,
+          "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 8252,
-          "main.data": 3245,
-          "main.custom.shiki.sites": 615,
+          "main.code": 2936,
+          "main.data": 2679,
+          "main.custom.shiki.sites": 469,
           "adapter": 1230,
           "glue": 394,
           "component.core_instance": 547,
@@ -1080,7 +1080,7 @@
           ],
           "rejections": []
         },
-        "bytes": 27836,
+        "bytes": 22697,
         "sections": {
           "component.header": 8,
           "component.type": 2973,
@@ -1093,13 +1093,13 @@
           "main.function": 40,
           "main.memory": 5,
           "main.tag": 5,
-          "main.global": 33,
+          "main.global": 9,
           "main.export": 21,
           "main.element": 3,
           "main.data_count": 3,
-          "main.code": 9972,
-          "main.data": 89,
-          "main.custom.shiki.sites": 1752,
+          "main.code": 4661,
+          "main.data": 377,
+          "main.custom.shiki.sites": 1660,
           "adapter": 3603,
           "glue": 804,
           "component.core_instance": 1298,

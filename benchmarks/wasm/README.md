@@ -2,7 +2,7 @@
 
 **English** · [日本語](README.ja.md)
 
-This suite records what Stage 2 generates for `wasm-gc`, `wasm` (WASI Preview 1) and `wasip2`. Sizes, routes and output are checked on every pull request that builds Stage 2. Times are only recorded, in a weekly run. It covers [#651](https://github.com/ks250206/shiki-lang/issues/651). Optimization belongs to [#652](https://github.com/ks250206/shiki-lang/issues/652).
+This suite records what Stage 2 generates for `wasm-gc`, `wasm` (WASI Preview 1) and `wasip2`. Sizes, routes and output are checked on every pull request that builds Stage 2. Times are only recorded, in a weekly run. It covers [#651](https://github.com/ks250206/shiki-lang/issues/651). [ADR 0372](../../specification/0372-wasm-gc-and-size-optimizations.md) describes the optimizations of [#652](https://github.com/ks250206/shiki-lang/issues/652).
 
 - [`budgets.json`](budgets.json): the expected route, events and section sizes of every case on every target.
 - [`baseline/macos-arm64.md`](baseline/macos-arm64.md): the first measurement, with all raw samples in the [JSON file](baseline/macos-arm64.json).

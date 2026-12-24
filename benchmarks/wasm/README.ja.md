@@ -2,7 +2,7 @@
 
 [English](README.md) · **日本語**
 
-Stage 2 が `wasm-gc`、`wasm`（WASI Preview 1）、`wasip2` 向けに生成する成果物を記録します。サイズ、経路、出力は、Stage 2 をビルドするすべての PR で検査します。時間は週に一度の実行で記録するだけです。対象の Issue は [#651](https://github.com/ks250206/shiki-lang/issues/651) で、最適化は [#652](https://github.com/ks250206/shiki-lang/issues/652) で行います。
+Stage 2 が `wasm-gc`、`wasm`（WASI Preview 1）、`wasip2` 向けに生成する成果物を記録します。サイズ、経路、出力は、Stage 2 をビルドするすべての PR で検査します。時間は週に一度の実行で記録するだけです。対象の Issue は [#651](https://github.com/ks250206/shiki-lang/issues/651) で、[#652](https://github.com/ks250206/shiki-lang/issues/652) の最適化は [ADR 0372](../../specification/0372-wasm-gc-and-size-optimizations.md) に記載しています。
 
 - [`budgets.json`](budgets.json)　各例と各出力先の、想定する経路、事象、セクションごとのサイズ
 - [`baseline/macos-arm64.md`](baseline/macos-arm64.md)　最初の計測結果。すべての生データは [JSON](baseline/macos-arm64.json) にあります。

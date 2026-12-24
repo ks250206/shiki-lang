@@ -17,6 +17,7 @@ import wasmgc
 import wasmgc.{Extra}
 import wasm_code
 import wasm_code.{Val, flat, raw_get, lset, ltee, i32c, i64c, call, read, cast, struct_new, array_get, array_get_u, array_set, array_new_default, uleb}
+import wasm_opt
 
 fn reject(message: String) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, message)
@@ -1381,7 +1382,7 @@ fn library(checked: infer.Checked, text: String) -> Result[Array[Int], resolve.P
     return Ok(bytes)
   }
   let core = imports.iter().map(fn(f: Crossing) { wasmgc.Import { function: f.function, module_name: f.source, name: f.name, params: f.slots, results: f.results } }).collect()
-  let obj = wasmgc.object(program, false, [], true, core).map_err(fn(u: wasmgc.Unsupported) { hir.reject(u.span, u.feature) })?
+  let obj = wasmgc.object(program, false, [], true, core, wasm_opt.raw()).map_err(fn(u: wasmgc.Unsupported) { hir.reject(u.span, u.feature) })?
   let i = Val.I32
   let params = if linked { [i, i, i, i, i] } else { [i, i, i, i] }
   let (a, shared) = helper(obj.x, params, [i], [(if linked { 3 } else { 2 }, Val.I64), (1, i)], if linked { linked_realloc() } else { realloc() })

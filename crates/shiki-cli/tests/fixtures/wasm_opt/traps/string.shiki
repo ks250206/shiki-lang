@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  let mut s = ""
+  for i in 0..<5 { s += "ab"
+    println(s)
+    println([s][s.len() - 2 - i]) }
+}

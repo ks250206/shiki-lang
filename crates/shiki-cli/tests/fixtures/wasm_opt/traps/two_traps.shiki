@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  let xs = [0, 1]
+  println(xs.iter().map(fn(x: Int) { 1 / (x - 1) }).zip(xs.iter().map(fn(x: Int) { xs[x + 1] })).collect())
+}

@@ -6,13 +6,15 @@
 mod capture;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
+#[path = "selfhost_link/wasm_stage2.rs"]
+mod wasm_stage2;
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::OnceLock,
 };
+use wasm_stage2::{Route, direct, stage2};
 
 const TARGETS: [&str; 3] = ["wasm-gc", "wasm", "wasip2"];
 
@@ -32,23 +34,6 @@ fn available() -> bool {
         eprintln!("Wasmtime or Node unavailable");
     }
     found
-}
-
-/// Stage 2 of this source tree, built once for the test process.
-fn stage2() -> &'static Path {
-    static STAGE: OnceLock<PathBuf> = OnceLock::new();
-    STAGE.get_or_init(|| {
-        // A static is never dropped, so the directory lies under `target`.
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wasm_compute");
-        fs::create_dir_all(&dir).unwrap();
-        let stage = dir.join("stage/app.exe");
-        let seed = dir.join("seed.exe");
-        if std::env::var_os("SHIKI_TEST_STAGE2").is_none() {
-            stage1::build(&seed);
-        }
-        capture::stage2_or_capture(&seed, &stage);
-        stage
-    })
 }
 
 fn command(source: &Path, target: &str) -> Command {
@@ -72,7 +57,12 @@ fn command(source: &Path, target: &str) -> Command {
 }
 
 fn run(source: &Path, target: &str) -> Output {
-    command(source, target).output().unwrap()
+    let mut command = command(source, target);
+    if TARGETS.contains(&target) {
+        direct(&mut command, &format!("{} on {target}", source.display()))
+    } else {
+        command.output().unwrap()
+    }
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -156,7 +146,9 @@ fn a_slow_reader_gets_the_whole_output() {
     let path = tmp.path().join("out.shiki");
     let source = "fn main() effects { Console } {\n  for i in 0..<20000 { println(f\"line {i} padding padding padding\") }\n}\n";
     fs::write(&path, source).unwrap();
-    let mut child = command(&path, "wasm-gc")
+    let mut command = command(&path, "wasm-gc");
+    let route = Route::of(&mut command);
+    let mut child = command
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -172,6 +164,7 @@ fn a_slow_reader_gets_the_whole_output() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(child.wait().unwrap().success());
+    route.assert_direct("out.shiki on wasm-gc");
     let wanted: String = (0..20000)
         .map(|i| format!("line {i} padding padding padding\n"))
         .collect();
@@ -400,21 +393,18 @@ fn native_checks_loop_contracts() {
     }
 }
 
-/// These programs walk many elements and stay below the closure budget of ADR
-/// 0283: the prelude walks arrays by position, and Core lowering turns their
-/// iterator chains into loops. `sum` is still an iterator, whose steps make
-/// closures, so a long one stops at the budget on Wasm. The interpreter runs it
-/// in its legacy evaluator and native code has no such limit.
+/// Long traversals that stopped at the closure limit of ADR 0283 while each
+/// step of an iterator made closures. Since ADR 0372 only a stage makes one.
 #[test]
-fn programs_over_the_closure_budget() {
+fn long_traversals_stay_within_the_closure_budget() {
     if !available() {
         return;
     }
     for name in [
         "benchmarks/data/group_counts.shiki",
         "benchmarks/data/nullable_rates.shiki",
-        "tests/conformance/js-std-additions.shiki",
         "tests/conformance/crypto.shiki",
+        "tests/conformance/js-std-additions.shiki",
     ] {
         parity(&root().join(name), 0);
     }
@@ -428,22 +418,35 @@ fn programs_over_the_closure_budget() {
 ",
     )
     .unwrap();
-    for target in ["interpreter", "native"] {
-        let out = run(&path, target);
-        assert!(
-            out.status.success() && text(&out.stdout) == "80000\n",
-            "{target}: {out:?}"
-        );
+    assert_eq!(text(&parity(&path, 0).stdout), "80000\n");
+}
+
+/// ADR 0283: an instance makes at most 65,536 closures with captures. The
+/// Core VM of the interpreter has the same limit.
+#[test]
+fn closure_environments_are_limited() {
+    if !available() {
+        return;
     }
-    for target in ["wasm-gc", "wasm", "wasip2"] {
-        let out = run(&path, target);
-        assert!(
-            !out.status.success()
-                && text(&out.stderr)
-                    .contains("error[SHK-R005]: closure environment limit exceeded"),
-            "{target}: {out:?}"
-        );
-    }
+    let tmp = tempfile::tempdir().unwrap();
+    // Every closure stays reachable: 257 rows of 256.
+    let source = |rows: usize| {
+        format!(
+            "fn row(n: Int) -> Array[fn(Int) -> Int] {{\n  let mut fs: Array[fn(Int) -> Int] = []\n  \
+             for i in 0..<256 {{ let k = n * 256 + i\n    fs = fs.push(fn(x: Int) {{ x + k }}) }}\n  fs\n}}\n\
+             fn main() effects {{ Console }} {{\n  let mut rows: Array[Array[fn(Int) -> Int]] = []\n  \
+             for n in 0..<{rows} {{ rows = rows.push(row(n)) }}\n  println(rows[{rows} - 1][255](1))\n}}\n"
+        )
+    };
+    let path = tmp.path().join("closures.shiki");
+    fs::write(&path, source(256)).unwrap();
+    assert_eq!(text(&parity(&path, 0).stdout), "65536\n");
+    fs::write(&path, source(257)).unwrap();
+    let out = parity(&path, 1);
+    assert!(
+        text(&out.stderr).contains("error[SHK-R005]: closure environment limit exceeded"),
+        "{out:?}"
+    );
 }
 
 /// Core lowering turns these chains into loops (ADR 0362), so they make no
@@ -677,16 +680,16 @@ fn single_operations() {
 }
 
 fn build_gc(source: &Path, artifact: &Path) {
-    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    command
         .env_remove("SHIKI_FRONTEND")
-        .env_remove("SHIKI_PIPELINE_TRACE")
         .env("SHIKI_STAGE2_BIN", stage2())
         .arg("build")
         .arg(source)
-        .args(["--target", "wasm-gc", "--pipeline", "core", "-o"])
-        .arg(artifact)
-        .output()
-        .unwrap();
+        .args(["--no-cache", "--target", "wasm-gc", "--pipeline", "core"])
+        .arg("-o")
+        .arg(artifact);
+    let out = direct(&mut command, &source.display().to_string());
     assert!(out.status.success(), "{}: {out:?}", source.display());
 }
 

@@ -1,0 +1,18 @@
+fn f(n: Int) -> Result[Int, String] effects { Console } {
+  defer { println("a") }
+  errdefer { println("b") }
+  defer { println("c") }
+  let mut xs: Array[Int] = []
+  for i in 0..<n {
+    errdefer { println(xs.len()) }
+    xs = xs.push(i)
+    if i == 4 { return Err("four") }
+    if i == 2 && n == 3 { println(xs[i + 1]) }
+  }
+  Ok(xs.len())
+}
+fn main() effects { Console } {
+  println(f(2))
+  println(f(9))
+  println(f(3))
+}

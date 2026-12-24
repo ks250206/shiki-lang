@@ -4529,12 +4529,12 @@ pub const FORMAT_PRELUDE: String = r"""
     }
   }
 
-  pub fn closing_rev[T](it: WgIter[T]) -> WgIter[T] {
-    match it.back {
-      Some(_) => iter_rev(it),
-      None => WgIter { next: fn() { iter_pull(array_iter(array_reverse(closing_collect(it)))) }, bound: it.bound, back: None },
-    }
+pub fn closing_rev[T](it: WgIter[T]) -> WgIter[T] {
+  match it.back {
+    Some(_) => iter_rev(it),
+    None => WgIter { next: fn() { iter_pull(array_iter(array_reverse(closing_collect(it)))) }, bound: it.bound, back: None },
   }
+}
 
   fn closing_collect[T](it: WgIter[T]) -> Array[T] {
     let t = intrinsic_iter_open()

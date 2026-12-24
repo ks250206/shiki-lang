@@ -1,0 +1,100 @@
+fn small(n: Int, len: Int) -> Int { if len == 0 { 0 } else { (n % len + len) % len } }
+fn f0(q: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut a0 = q
+  let mut o = [q]
+  let mut s = ""
+  o = o.push(q)
+  for i1 in 1..=5 {
+    if a0.len() + q.len() > 60 { break }
+    println(((i1 - i1), a0))
+    s += f"{n},"
+  }
+  let mut a2 = [1, 2]
+  let mut a3 = [1, 2]
+  println((n, s, o))
+  a0
+}
+fn f1(q: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut a0 = q
+  let mut o = [q]
+  let mut s = ""
+  let mut a4 = q
+  for i5 in 1..=6 {
+    if a0.len() + a0.len() > 60 { break }
+    let mut i6 = 0
+    while i6 < a4.len() && i6 < 9 {
+      i6 += 1
+      if i6 != 100 { return a0 }
+      a0 = a0.push((i5 + i5))
+      if a4[small(a4[small(a4.len(), a4.len())], a4.len())] >= i5 { continue }
+    }
+  }
+  a4[0] = (3 * n)
+  println((n, s, o))
+  a0
+}
+fn f2(q: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut a0 = q
+  let mut o = [q]
+  let mut s = ""
+  a0 = q
+  for i7 in 0..<7 {
+    if a0.len() + q.len() > 60 { break }
+    if (-1 * i7) >= i7 {
+      a0 = a0.push((2 + n))
+      a0 = a0.push(n)
+      let mut i8 = 0
+      while i8 < a0.len() && i8 < 9 {
+        i8 += 1
+        s += f"{n},"
+        println(((i8 % 7), q))
+        let mut a9 = [1, 2]
+        a0[small((-4 * 100), a0.len())] = (i8 - -4)
+      }
+    } else {
+      a0[small((7 % 3), a0.len())] = i7
+      a0 = q
+      let mut a10 = q
+      for i11 in 0..<a0.len() {
+        if a0.len() + a0.len() > 60 { break }
+        let mut a12 = [1, 2]
+        let mut a13 = q
+        if a12[small((i11 - i7), a12.len())] > a10[small(i7, a10.len())] { return a0 }
+        a13 = a13.push((i7 + 0))
+      }
+    }
+  }
+  let mut i14 = 0
+  while i14 < q.len() && i14 < 9 {
+    i14 += 1
+    a0 = a0.push(5)
+    let mut x15 = q[small((i14 - i14), q.len())]
+    o = o.push(q)
+    a0[i14 + 1] = 5
+  }
+  a0 = q
+  a0[0] = (4611686018427387904 - n)
+  println((n, s, o))
+  a0
+}
+fn f3(q: Array[Int], n: Int) -> Array[Int] effects { Console } {
+  let mut a0 = q
+  let mut o = [q]
+  let mut s = ""
+  a0 = a0
+  a0 = a0
+  let mut x16 = (-4 * (n - n))
+  a0 = a0.push((n * x16))
+  o = o.push(q)
+  println((n, s, o))
+  a0
+}
+fn main() effects { Console } {
+  let mut q = [3, 1, 2]
+  println(f0([], 4))
+  println(f1(q, -2))
+  println(f2(q, 0))
+  println(f3([], 7))
+  println(f0(q, 2))
+  println(f1(q, -1))
+}

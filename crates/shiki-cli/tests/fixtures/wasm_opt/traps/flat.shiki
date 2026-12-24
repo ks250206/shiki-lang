@@ -1,0 +1,3 @@
+fn main() effects { Console } {
+  println([1, 2, 0, 4].iter().map(fn(x: Int) { 8 / x }).filter(fn(x: Int) { x > 4 }).collect())
+}
