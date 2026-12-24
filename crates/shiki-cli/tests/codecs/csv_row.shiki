@@ -1,0 +1,6 @@
+struct Row { id: Int, name: String }
+fn main() effects { Console } {
+  let r: Result[Array[Row], String] = Csv.decode("id,name\n4,a\n")
+  println(r)
+  println(Csv.encode(r.unwrap()))
+}

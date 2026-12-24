@@ -29,6 +29,7 @@ import origin
 import lower
 import native_clif
 import native_formats
+import origins
 import parser
 import resolve
 import shapes
@@ -95,7 +96,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       }
       // Match the CLI's numeric snapshot, including the transitive
       // dependencies of std.signal and std.plot.export.
-      let facade = if wasm { if providers != "" { "\0wasi:" } else { "\0wasm:" } } else if providers != "" { providers } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
+      let facade = if providers != "" { providers } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
       let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
       if bundled && source == "" { continue }
       let implicit = if wasm && !bundled { resolve.implicit_imports(source) } else { [] }
@@ -866,7 +867,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = ("<prelude>", await full_prelude()?)
       Package { sources: package.sources.push(lib), files: package.files.push(lib), ..package }
     } else { package }
-    let (checked, normalized) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
+    let (checked, normalized, _) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
       Ok(c) => c,
       Err(d) => {
         if await handoff("check", d, package) {
@@ -1061,12 +1062,15 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     for i in 0..<(fields.len() / 2) { generated = generated.insert(fields[2 * i + 1], fields[2 * i + 2]) }
     contract = Some(generated)
   }
+  // Where the bundled modules come from: compiled providers on Native and WASI,
+  // and Shiki code above a JavaScript host on wasm-gc (ADR 0371).
+  let shelf = if backend == "native" { "\0native:" } else if wasi { "\0wasi:" } else if backend == "wasm-gc" { "\0wasm:" } else { "" }
   let pkg = if project && action == "check" {
     let root = sourcemap.parent(entry)
     let source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true)?
-  } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else if backend == "native" { "\0native:" } else if wasi { "\0provider:" } else { "" }, (wasi || backend == "wasm-gc") && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
+  } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || backend == "wasm-gc") && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
   if library {
     let suffix = if backend == "wit" { ".wit" } else if backend == "browser" { ".mjs" } else { ".component.wasm" }
     if out == "" { out = entry.strip_suffix(".shiki").unwrap_or(entry) + suffix }
@@ -1159,11 +1163,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let pkg = if native { instantiated(pkg) } else { pkg }
   let mut translated = false
   let mut bound = pkg.sources
+  // The way from the text that `checked` counts in to the files as written.
+  let mut rewritten = origins.none()
   let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
     match await incremental.prepare(pkg.sources, pkg.parsed, scope) {
       Ok((checked, normalized)) => {
         if !device && !native { translated = await prepare_host(pkg.sources, check.hosted(normalized, checked))? }
         bound = normalized.files
+        rewritten = origins.from_adapted(normalized.origins)
         if backend == "jit" && action == "run" {
           if let Some(main) = async_legacy.async_main(checked) {
             match async_legacy.specialize(checked, main, fault) {
@@ -1220,54 +1227,69 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   let mut pkg = pkg
   let mut checked = checked
+  // The package without generated codecs, which another front end compiles.
+  let authored = pkg
+  // The way from the text of `pkg.sources`, which later passes check again.
+  let mut before = origins.none()
   let chosen = if native { features.native() } else if wasi || backend == "wasm-gc" { features.wasm() } else { features.none() }
   if chosen.language.codecs && checked.is_some() && native_formats.needs_specialize(bound) {
     let mut cur_sources = bound
     let mut cur_checked = checked.unwrap()
-    let mut cur_files = pkg.files
-    let mut cur_trace_files = pkg.trace_files
+    let mut files = pkg.files
+    let mut traces = pkg.trace_files
     let mut changed = false
+    // Labels show the text as written, also in copies of generic functions.
+    rewritten = origins.traced(rewritten, cur_checked.g.modules)
     for _ in 0..<4 {
-      let next_sources = native_formats.specialize(cur_checked, cur_sources)
+      let (next_sources, parts) = native_formats.specialize(cur_checked, cur_sources)
       let need_serde = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.serde" && (x.1.contains("import std.serde") || x.1.contains("Json.parse_value")) })
       let need_csv = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.csv" && (x.1.contains("import std.csv") || x.1.contains("Csv.columns") || x.1.contains("Csv.records") || x.1.contains("Csv.record_at")) })
       let mut sources = next_sources
-      let mut files = cur_files
       if need_serde && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.serde" }) {
-        let lib = ("std.serde", native_formats.open_readers(await Fs.read_text("\0provider:std.serde")?))
+        let lib = ("std.serde", native_formats.open_readers(await Fs.read_text(shelf + "std.serde")?))
         sources = sources.push(lib)
-        files = files.push(lib)
       }
       if need_csv && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.csv" }) {
-        let lib = ("std.csv", await Fs.read_text("\0provider:std.csv")?)
+        let lib = ("std.csv", await Fs.read_text(shelf + "std.csv")?)
         sources = sources.push(lib)
-        files = files.push(lib)
       }
       if (need_serde || need_csv) && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.octets" }) {
-        let lib = ("std.octets", await Fs.read_text("\0provider:std.octets")?)
+        let lib = ("std.octets", await Fs.read_text(shelf + "std.octets")?)
         sources = sources.push(lib)
-        files = files.push(lib)
       }
-      if need_serde && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.wire" }) {
-        let lib = ("std.wire", await Fs.read_text("\0provider:std.wire")?)
+      if (need_serde || need_csv && wasi) && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.wire" }) {
+        let lib = ("std.wire", await Fs.read_text(shelf + "std.wire")?)
         sources = sources.push(lib)
-        files = files.push(lib)
       }
-      if sources == cur_sources { break }
+      // An injected import can renumber the modules. Keep the sources in the
+      // order of the file ids, and lead each id to its written file. Injected
+      // providers follow the files of the user, with their module keys as
+      // paths, including for --explain with --no-dbg.
+      let (order, trees) = resolve.order(sources)
+      let ordered = order.iter().map(fn(i: Int) { sources[i] }).collect()
+      if ordered == cur_sources { break }
       changed = true
-      // Keep original paths for user files. Injected providers use their
-      // module keys as paths, including for --explain with --no-dbg.
-      for i in cur_files.len()..<files.len() { cur_trace_files = cur_trace_files.push(files[i]) }
-      for i in 0..<cur_files.len() { if sources[i].0 == "std.serde" { cur_trace_files[i] = (cur_trace_files[i].0, sources[i].1) } }
-      for i in 0..<sources.len() { files[i] = (files[i].0, sources[i].1) }
-      cur_checked = check.check_package(sources).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
-      cur_sources = sources
-      cur_files = files
+      let mut homes: Array[Int] = []
+      for i in order {
+        if i < cur_sources.len() { homes = homes.push(origins.home(rewritten, i)) } else {
+          homes = homes.push(files.len())
+          files = files.push(sources[i])
+          traces = traces.push(sources[i])
+        }
+      }
+      rewritten = origins.moved(origins.after(rewritten, parts), homes)
+      let placed = rewritten
+      let listed = files
+      let (next, adapted) = check.prepare_with(ordered, trees).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(origins.problem(placed, d), listed, entry, json) })?
+      rewritten = origins.then(rewritten, origins.from_adapted(adapted.origins))
+      cur_checked = origins.checked(rewritten, next)
+      cur_sources = adapted.files
     }
     if changed {
       checked = Some(cur_checked)
-      pkg = Package { sources: cur_sources, files: cur_files, trace_files: cur_trace_files, parsed: Map.new(), ..pkg }
-      if trace { trace_files = pkg.trace_files }
+      before = rewritten
+      pkg = Package { sources: cur_sources, files, trace_files: traces, parsed: Map.new(), ..pkg }
+      if trace { trace_files = traces }
     }
   }
   // Inspect type arguments too, e.g. a direct fft().is_ok() only
@@ -1290,8 +1312,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   } else { pkg }
   let checked = if initial.sources.len() != pkg.sources.len() && cached == "" {
     match await incremental.prepare(initial.sources, initial.parsed, scope) {
-      Ok((c, _)) => Some(c),
-      Err(d) => return Err(sourcemap.diagnostic(d, initial.files, entry, json)),
+      Ok((c, adapted)) => {
+        rewritten = origins.then(before, origins.from_adapted(adapted.origins))
+        Some(origins.checked(before, c))
+      },
+      Err(d) => return Err(sourcemap.diagnostic(origins.problem(before, d), initial.files, entry, json)),
     }
   } else { checked }
   if !webgpu && (backend == "js" || backend == "wasm-gc" || wasi) {
@@ -1332,17 +1357,20 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       data = code
       map = mapping
     } else {
-      let generated = wasmgc.generate_checked(checked.unwrap(), wasi, if wasi { initial.files } else { [] }, trace_files, disabled, backend == "wasm", fault)
+      let written = wasmgc.Written { files: initial.files, trace_files, origins: rewritten }
+      let generated = wasmgc.generate_checked(checked.unwrap(), wasi, written, disabled, backend == "wasm", fault)
       let bytes = match generated {
         Ok(value) => value,
         Err(d) if needs_wasm_prelude(d) => {
           let retry = await wasm_linked(await prelude_parts()?, pkg, wasi, fn(c: infer.Checked, lib: (String, String)) {
-            wasmgc.generate_checked(c, wasi, if wasi { pkg.files.push(lib) } else { [] }, trace_files, disabled, backend == "wasm", fault)
+            let way = origins.then(before, origins.from_adapted(c.origins))
+            let written = wasmgc.Written { files: pkg.files.push(lib), trace_files, origins: way }
+            wasmgc.generate_checked(origins.checked(before, c), wasi, written, disabled, backend == "wasm", fault)
           })
           match retry {
             Ok(value) => value,
             Err(e) => {
-              if await handoff("generate", e, pkg) {
+              if await handoff("generate", e, authored) {
                 return Ok(())
               }
               return Err(sourcemap.diagnostic(e, pkg.files, entry, json))
@@ -1350,7 +1378,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           }
         },
         Err(d) => {
-          if await handoff("generate", d, pkg) {
+          if await handoff("generate", d, authored) {
             return Ok(())
           }
           return Err(sourcemap.diagnostic(d, pkg.files, entry, json))
@@ -1378,17 +1406,28 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Err(d) if d.code == "SHK-E002" => return Err(sourcemap.diagnostic(resolve.Problem { code: "SHK-B001", ..d }, files, entry, json)),
         Err(d) => return Err(sourcemap.diagnostic(d, files, entry, json)),
       }
-    } else { match if direct { lower.native_checked(checked.unwrap(), trace_files) } else { lower.from_checked(checked.unwrap(), false, trace_files) } {
-      Ok(p) => Ok(p),
+    } else { match if direct { lower.native_checked(checked.unwrap(), origins.listing(rewritten, trace_files)) } else { lower.from_checked(checked.unwrap(), false, origins.listing(rewritten, trace_files)) } {
+      Ok(p) => Ok(origins.program(rewritten, p)),
       // The words of a refusal do not always tell that the prelude would
       // help, so native code always tries it before it gives up.
       Err(d) if needs_prelude(d) || direct && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
         let prelude = await prelude_parts()?
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
-        let retry = linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) { if direct { lower.native_user(sources, trace_files) } else { lower.configured(sources, false, trace_files) } })
-        retried(d, core_opt.faulty(retry, fault == "prelude-main-result"))
+        let base = before
+        let listed = origins.listing(before, trace_files)
+        let retry = linked(prelude, pkg.sources, fn(sources: Array[(String, String)]) {
+          let (c, adapted) = check.prepare(sources).map_err(fn(e: resolve.Problem) { origins.problem(base, e) })?
+          let c = origins.checked(base, c)
+          let core = if direct { lower.native_checked(c, listed) } else { lower.from_checked(c, false, listed) }
+          let whole = origins.then(base, origins.from_adapted(adapted.origins))
+          match core {
+            Ok(p) => Ok(origins.program(whole, p)),
+            Err(e) => Err(origins.problem(whole, e)),
+          }
+        })
+        retried(origins.problem(rewritten, d), core_opt.faulty(retry, fault == "prelude-main-result"))
       },
-      Err(d) => Err(d),
+      Err(d) => Err(origins.problem(rewritten, d)),
     }
     }
     // The executor is linked only into a native executable (ADR 0352).
@@ -1512,7 +1551,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if cached == "" { await incremental.write(key, request) }
         let mut result = [pipeline, json.to_string(), explain.to_string(), out, emit, ""]
         if explain {
-          for (i, (name, source)) in pkg.sources.iter().enumerate() {
+          for (i, (file, source)) in pkg.files.iter().enumerate() {
+            let name = authored.sources.get(i).unwrap_or((file, source)).0
             let path = pkg.trace_files.get(i).unwrap_or((name, source)).0
             result = result.push(name).push(path).push(source)
           }

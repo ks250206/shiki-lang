@@ -1,0 +1,29 @@
+import std.csv as csv
+
+struct Row { id: Int, name: String }
+
+fn adders(n: Int) -> Array[fn(Int) -> Int] {
+  [fn(x: Int) { x + n }, fn(x: Int) { x - n }]
+}
+
+// A Wasm run may create 65536 capturing closures. Leave less than one for each
+// record, which the codecs must not need.
+fn main() effects { Console } {
+  let mut sum = 0
+  for i in 0..<32600 { sum += adders(i)[i % 2](i) }
+  println(sum)
+  let mut text = "1,a\n2,b\n"
+  for _ in 0..<9 { text = text + text }
+  let rows: Array[Row] = Csv.decode("id,name\n" + text).unwrap()
+  println((rows.len(), Csv.encode(rows).unwrap().byte_len()))
+  println(Csv.records(text, csv.options()).unwrap().len())
+  println(Csv.columns("id,name\n" + text, ',').unwrap().len())
+  let long: Result[Array[Row], String] = Csv.decode("id,name\n" + text + "x,c\n")
+  println(long)
+  println(Csv.records(text + "\"", csv.options()))
+  println(Csv.columns("id,name\n" + text + "3\n", ','))
+  let json = Json.encode(rows).unwrap()
+  let back: Array[Row] = Json.decode(json).unwrap()
+  let yaml: Array[Row] = Yaml.decode(Yaml.encode(rows).unwrap()).unwrap()
+  println(back.len() + yaml.len())
+}

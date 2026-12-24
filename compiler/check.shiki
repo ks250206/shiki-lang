@@ -47,11 +47,16 @@ pub fn check_package(sources: Array[(String, String)]) -> Result[infer.Checked, 
   Ok(checked)
 }
 
-pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Adapted), Problem] {
+pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Adapted), Problem] { prepare_with(sources, Map.new()) }
+
+// `parsed` holds trees of `sources` by module path.
+pub fn prepare_with(sources: Array[(String, String)], parsed: Map[String, ast.Program]) -> Result[(infer.Checked, Adapted), Problem] {
   let mut specialized: Array[(String, String)] = []
   let mut sites: Array[Array[(Int, Int, Int)]] = []
+  let mut unchanged_trees = parsed
   for (key, text) in sources {
     let (code, moved) = parser.specialize_mapped(text)
+    if code != text { unchanged_trees = unchanged_trees.remove(key.split("\0")[0]) }
     specialized = specialized.push((key, code))
     sites = sites.push(moved)
   }
@@ -64,7 +69,7 @@ pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Adapt
       Problem { at: Loc { file: p.at.file, start: parser.unspecialize(moved, p.at.start, limit), end: parser.unspecialize(moved, p.at.end, limit) }, ..p }
     }
   }
-  let modules = resolve.load(specialized).map_err(written)?
+  let modules = resolve.load_with(specialized, unchanged_trees).map_err(written)?
   let g = resolve.globals(modules).map_err(written)?
   let checked = infer.check(g).map_err(written)?
   finish(adapt(unchanged(sources), sources.iter().map(fn(pair: (String, String)) { (pair.0, parser.specialize_marked(pair.1)) }).collect()), checked)

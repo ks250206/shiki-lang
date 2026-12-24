@@ -623,6 +623,18 @@ fn inline_esm_helper(src: &str) -> String {
     stripped.replace("\nexport ", "\n")
 }
 
+fn formats_module() -> String {
+    let modules = [
+        include_str!("../src/backend/wasmgc/formatvalues.mjs"),
+        include_str!("../src/backend/javascript/documents.mjs"),
+        include_str!("../src/backend/javascript/yamlread.mjs"),
+    ]
+    .map(strip_esm_export)
+    .concat();
+    inline_esm_helper(include_str!("../src/backend/wasmgc/formats.mjs"))
+        .replace("  //@modules\n", &modules)
+}
+
 fn bundle_portable_host() -> String {
     let mut out = String::new();
     out.push_str(strip_esm_export(include_str!(
@@ -648,6 +660,8 @@ fn bundle_portable_host() -> String {
     out.push_str(&inline_esm_helper(
         &shiki_compiler::compiler_host::compute::module(),
     ));
+    out.push('\n');
+    out.push_str(&formats_module());
     out.push('\n');
     out.push_str(&strip_relative_imports(include_str!(
         "../src/backend/wasmgc/host.mjs"
@@ -683,6 +697,22 @@ fn portable_host_capability_enforcement_and_missing_imports() {
         (
             "wasmgc/crypto.mjs",
             include_str!("../src/backend/wasmgc/crypto.mjs"),
+        ),
+        (
+            "wasmgc/formats.mjs",
+            include_str!("../src/backend/wasmgc/formats.mjs"),
+        ),
+        (
+            "wasmgc/formatvalues.mjs",
+            include_str!("../src/backend/wasmgc/formatvalues.mjs"),
+        ),
+        (
+            "javascript/documents.mjs",
+            include_str!("../src/backend/javascript/documents.mjs"),
+        ),
+        (
+            "javascript/yamlread.mjs",
+            include_str!("../src/backend/javascript/yamlread.mjs"),
         ),
         (
             "javascript/fmath.mjs",

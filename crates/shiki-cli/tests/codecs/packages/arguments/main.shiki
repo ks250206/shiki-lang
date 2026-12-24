@@ -1,0 +1,25 @@
+import geo
+import lib.{scale}
+
+struct Row { id: Int }
+
+trait Shape { fn area(self) -> Int }
+trait Named: Shape { fn name(self) -> String }
+struct Box { side: Int }
+impl Shape for Box { fn area(self) -> Int { self.side } }
+impl Named for Box { fn name(self) -> String { "箱" } }
+
+fn pick(x: Int, y: Int = dbg!(2), text: String = "日本語") -> Int { x * 10 + y + text.len() }
+
+fn size(s: dyn Shape) -> Int { s.area() }
+
+fn main() effects { Console } {
+  println(Json.encode(Row { id: pick(y: 1, x: 2) }))
+  let named: dyn Named = Box { side: 3 }
+  println(size(named))
+  let xs = [1, 2]
+  println("é" + pick(text: "é", x: 1).to_string() + dbg!(pick(y: 1,
+    x: 2)).to_string())
+  println(geo.norm(y: 4, x: 3) + scale(2))
+  println(pick(text: "é", x: 1) + xs[pick(y: 0, x: 0) - 1])
+}

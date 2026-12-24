@@ -1,0 +1,11 @@
+struct Doc { text: String }
+fn main() effects { Console } {
+  for text in ["", "\"", "\\", "a\"", "\n\n", "é\t箱\r\u{0}\u{1f}\u{10}\u{8}x\u{7f}\u{2028}", "🙂\"🙂\\", "\u{9}é"] {
+    let json = Json.encode(Doc { text })
+    println(json)
+    println(Json.encode_pretty(text))
+    println(Json.encode(Map.new().insert(text, 1)))
+    let back: Result[Doc, String] = Json.decode(json.unwrap())
+    println(back == Ok(Doc { text }))
+  }
+}

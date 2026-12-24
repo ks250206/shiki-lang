@@ -11,6 +11,7 @@ import { createJsonHost } from "./json.mjs";
 import { createRegexHost } from "./regex.mjs";
 import { createCryptoHost } from "./crypto.mjs";
 import { COMPUTE_CAPABILITIES, createComputeHost } from "./compute.mjs";
+import { createFormatsHost } from "./formats.mjs";
 
 const UTF8_ENC = new TextEncoder();
 // `ignoreBOM: true` ensures leading U+FEFF is preserved verbatim across UTF-8 bridge.
@@ -68,6 +69,8 @@ export function requiredCapabilities(module) {
       crypto: modules.has("shiki:crypto"),
       // The other compute domains (ADR 0357) appear only when they are needed.
       ...Object.fromEntries(COMPUTE_CAPABILITIES.filter(name => modules.has("shiki:" + name)).map(name => [name, true])),
+      // Listed only for a module that imports it (ADR 0371).
+      ...(modules.has("shiki:formats") ? { formats: true } : {}),
       math: hostNames.has("math"),
       jsStringBuiltins,
     },
@@ -120,6 +123,7 @@ export function createHost(options = {}) {
   const permissions = {
     json: true,
     ...Object.fromEntries(COMPUTE_CAPABILITIES.map(name => [name, true])),
+    formats: true,
     ...(options.permissions ?? {}),
   };
 
@@ -419,6 +423,7 @@ export function createHost(options = {}) {
   for (const name of COMPUTE_CAPABILITIES) {
     if (permissions[name]) imports["shiki:" + name] = { ...imports["shiki:" + name], ...createComputeHost(name) };
   }
+  if (permissions.formats) imports["shiki:formats"] = createFormatsHost();
 
   return {
     imports,
@@ -517,7 +522,7 @@ export async function instantiate(source, options = {}) {
   const host = createHost({ ...options, useJsStrings: capabilities.jsStringBuiltins });
 
   // Enforce explicit host capability permissions before linking.
-  for (const cap of ["json", ...COMPUTE_CAPABILITIES]) {
+  for (const cap of ["json", ...COMPUTE_CAPABILITIES, "formats"]) {
     if (capabilities[cap] && !host.permissions[cap]) {
       throw new WasmGcHostError("SHK-B002", `WasmGC module requires denied host capability 'shiki:${cap}'`);
     }

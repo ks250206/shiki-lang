@@ -310,6 +310,10 @@ name = "selfhost_wasm_tensor"
 path = "tests/selfhost_wasm_tensor.rs"
 
 [[test]]
+name = "selfhost_wasm_codecs"
+path = "tests/selfhost_wasm_codecs.rs"
+
+[[test]]
 name = "selfhost_wasmgc"
 path = "tests/selfhost_wasmgc.rs"
 

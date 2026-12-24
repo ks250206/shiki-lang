@@ -1,0 +1,20 @@
+struct Bad { x: Int }
+fn boom(n: Int) -> Int { 10 / n }
+impl Default for Bad {
+  fn default() -> Self { Bad { x: boom(0) } }
+}
+fn enc(n: Int) -> Int { 10 / n }
+fn decx(n: Int) -> Int { 10 / n }
+struct Holder {
+  name: String,
+  @serde(default) bad: Bad,
+}
+struct Custom { @serde(serialize = enc, deserialize = decx) v: Int }
+
+fn main() effects { Console } {
+  println("start")
+  let c: Result[Custom, String] = Json.decode("{\"v\":5}")
+  println(c)
+  let h: Result[Holder, String] = Json.decode("{\"name\":\"x\"}")
+  println(h)
+}

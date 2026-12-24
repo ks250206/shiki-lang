@@ -1,0 +1,2 @@
+module b
+pub fn div(x: Int, y: Int) -> Int { x / dbg!(y) }

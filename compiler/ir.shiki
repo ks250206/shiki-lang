@@ -641,6 +641,10 @@ pub fn intrinsic(name: String) -> Option[(Array[String], String, Bool)] {
   if name.starts_with("host.") {
     return Some((["Bytes"], "Bytes", true))
   }
+  // Only wasm-gc emits this one, so it is not in the shared table (ADR 0371).
+  if name == "dense.formats" {
+    return Some((["Octets"], "Octets", true))
+  }
   if let Some(n) = scientific(name) {
     return Some((Array.filled(n, "Dynamic"), "Dynamic", true))
   }

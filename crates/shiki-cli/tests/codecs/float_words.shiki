@@ -1,0 +1,13 @@
+import std.wire as wire
+
+fn main() effects { Console } {
+  let low = -9223372036854775807 - 1
+  let quiet = 9221120237041090560
+  // 0.0, -0.0, 1.5, infinity, a NaN, two NaNs with a payload, the negative NaN
+  // with a payload, the smallest subnormal number.
+  for word in [0, low, 4609434218613702656, 9218868437227405312, quiet, quiet + 1, quiet + 1311768467, low + quiet + 42, 1] {
+    let value = wire.from_word(word)
+    println((wire.to_word(value) == word, wire.to_word([value][0]) == word, value.is_nan()))
+  }
+  println(wire.to_word(-0.0) == low)
+}

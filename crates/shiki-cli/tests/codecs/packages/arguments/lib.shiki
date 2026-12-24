@@ -1,0 +1,3 @@
+module lib
+
+pub fn scale(n: Int, by: Int = 3) -> Int { n * by }

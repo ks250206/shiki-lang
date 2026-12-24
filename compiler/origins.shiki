@@ -1,0 +1,231 @@
+module origins
+
+// ADR 0371. The way from a checked program back to the files as written.
+//
+// Binding arguments, projecting trait objects and generating static codecs
+// all rewrite modules and check the package again. A span of the checked
+// program then counts bytes of the last text, and an injected import can give
+// a module another file id. A diagnostic, trap site or trace shows a span only
+// after it went back through every rewrite.
+import ast
+import drafts
+import infer
+import ir
+import lexer
+import origin
+import resolve
+
+// `homes` leads from the file id of a checked module to its place in the list
+// of written files, where the injected modules follow the modules of the user.
+// An id without an entry is its own home. A rewrite maps the home of a changed
+// file to the parts of its new text, the oldest rewrite first. `labels` holds
+// the traces as written, by the place of their `dbg`.
+pub struct Origins {
+  pub homes: Array[Int],
+  pub rewrites: Array[Map[Int, Array[drafts.Part]]],
+  pub labels: Map[Int, Array[String]],
+}
+
+pub fn none() -> Origins { Origins { homes: [], rewrites: [], labels: Map.new() } }
+
+// Build an `Origins` from the per-file pass strings of `check.Adapted`.
+pub fn from_adapted(files: Array[String]) -> Origins {
+  let mut out = none()
+  for (file, record) in files.iter().enumerate() {
+    if record == "" { continue }
+    for pass in origin.passes(record).iter().rev() {
+      let parts = pass.iter().map(fn(p: origin.Piece) {
+        drafts.Part { start: p.at, end: p.at + p.len, from: p.from, to: p.from + p.size, copied: p.kind == "c" }
+      }).collect()
+      if !parts.is_empty() { out = after(out, Map.new().insert(file, parts)) }
+    }
+  }
+  out
+}
+
+pub fn home(o: Origins, file: Int) -> Int { o.homes.get(file).unwrap_or(file) }
+
+// Add a rewrite whose keys are the file ids of the program that `o` describes.
+pub fn after(o: Origins, rewrite: Map[Int, Array[drafts.Part]]) -> Origins {
+  if rewrite.is_empty() {
+    return o
+  }
+  let mut moved: Map[Int, Array[drafts.Part]] = Map.new()
+  for (file, parts) in rewrite.iter() { moved = moved.insert(home(o, file), parts) }
+  Origins { rewrites: o.rewrites.push(moved), ..o }
+}
+
+// Add the later rewrites of a package with unchanged file ids.
+pub fn then(o: Origins, later: Origins) -> Origins {
+  let mut out = o
+  for rewrite in later.rewrites { out = after(out, rewrite) }
+  out
+}
+
+pub fn moved(o: Origins, homes: Array[Int]) -> Origins { Origins { homes, ..o } }
+
+// `files`, a list of the written files, in the order of the checked modules.
+pub fn listing(o: Origins, files: Array[(String, String)]) -> Array[(String, String)] {
+  if files.is_empty() || o.homes.is_empty() { files } else { o.homes.iter().map(fn(i: Int) { files[i] }).collect() }
+}
+
+fn written(o: Origins, file: Int, start: Int, end: Int) -> (Int, Int) {
+  let mut at = (start, end)
+  for rewrite in o.rewrites.iter().rev() {
+    if let Some(parts) = rewrite.get(file) { at = drafts.place(parts, at.0, at.1) }
+  }
+  at
+}
+
+fn unchanged(o: Origins) -> Bool { o.homes.is_empty() && o.rewrites.is_empty() }
+
+pub fn problem(o: Origins, d: resolve.Problem) -> resolve.Problem {
+  if unchanged(o) || d.at.file < 0 {
+    return d
+  }
+  let file = home(o, d.at.file)
+  if d.at.start < 0 || d.at.start >= ir.SYNTHETIC {
+    return resolve.Problem { at: resolve.Loc { file, ..d.at }, ..d }
+  }
+  let (start, end) = written(o, file, d.at.start, d.at.end)
+  resolve.Problem { at: resolve.Loc { file, start, end }, ..d }
+}
+
+fn span(o: Origins, at: ir.Span) -> ir.Span {
+  let file = home(o, at.file)
+  if ir.is_synthetic(at) {
+    return ir.Span { file, ..at }
+  }
+  let (start, end) = written(o, file, at.start, at.end)
+  ir.Span { file, start, end }
+}
+
+fn is_trace(e: ast.Expr) -> Option[ast.Name] {
+  match e.kind {
+    ast.Syntax.Expr(ast.ExprKind.Call(n)) if n.text.starts_with("$dbg:") => Some(n),
+    _ => None,
+  }
+}
+
+fn trace_key(o: Origins, file: Int, n: ast.Name) -> Int {
+  let at = home(o, file)
+  let (start, end) = written(o, at, n.span.start, n.span.end)
+  resolve.packed(resolve.Loc { file: at, start, end })
+}
+
+// Instances of a generic trait get new names before the parser labels the
+// traces of `texts`. Show the text of `sources` instead.
+pub fn spelled(o: Origins, modules: Array[resolve.Module], texts: Array[(String, String)], sources: Array[(String, String)]) -> Array[resolve.Module] {
+  let mut out = modules
+  for (m, md) in modules.iter().enumerate() {
+    if !o.rewrites.iter().any(fn(r: Map[Int, Array[drafts.Part]]) { r.contains_key(md.file) }) { continue }
+    let text = lexer.source_of(texts[md.file].1)
+    let source = lexer.source_of(sources[md.file].1)
+    let mut arena = md.program.arena
+    for (i, e) in md.program.arena.iter().enumerate() {
+      let n = match is_trace(e) { Some(n) => n, None => continue }
+      let mut suffix = ""
+      let mut label = ""
+      if !e.children.is_empty() {
+        let at = md.program.arena[e.children[0]].span
+        let (start, end) = written(o, md.file, at.start, at.end)
+        suffix = " " + lexer.excerpt(text, at.start, at.end) + " = "
+        label = " " + lexer.excerpt(source, start, end) + " = "
+      }
+      // The body of a macro of another module is not in this text.
+      if !n.text.ends_with("]" + suffix) { continue }
+      let (start, _) = written(o, md.file, n.span.start, n.span.end)
+      let line = lexer.excerpt(source, 0, start).split("\n").len()
+      let name = ast.Name { text: "$dbg:" + line.to_string() + "]" + label, ..n }
+      arena[i] = ast.Expr { kind: ast.Syntax.Expr(ast.ExprKind.Call(name)), ..e }
+    }
+    out[m] = resolve.Module { program: ast.Program { arena, ..md.program }, ..md }
+  }
+  out
+}
+
+// Remember the labels of every `dbg!` in `modules`.
+pub fn traced(o: Origins, modules: Array[resolve.Module]) -> Origins {
+  let mut labels: Map[Int, Array[String]] = Map.new()
+  for m in modules {
+    for e in m.program.arena {
+      if let Some(n) = is_trace(e) {
+        let key = trace_key(o, m.file, n)
+        labels = labels.insert(key, labels.get(key).unwrap_or([]).push(n.text))
+      }
+    }
+  }
+  Origins { labels, ..o }
+}
+
+// The parser labels a `dbg!` with the text and line of the module it reads.
+// Give each one its label as written. A `dbg!` with several values has one
+// trace for each, in order, and every copy of a generic function repeats them.
+pub fn relabel(o: Origins, modules: Array[resolve.Module]) -> Array[resolve.Module] {
+  if o.labels.is_empty() {
+    return modules
+  }
+  let mut out = modules
+  for (m, md) in modules.iter().enumerate() {
+    let mut used: Map[Int, Int] = Map.new()
+    let mut arena = md.program.arena
+    for (i, e) in md.program.arena.iter().enumerate() {
+      let n = match is_trace(e) { Some(n) => n, None => continue }
+      let key = trace_key(o, md.file, n)
+      let labels = match o.labels.get(key) { Some(xs) => xs, None => continue }
+      let turn = used.get(key).unwrap_or(0)
+      used = used.insert(key, turn + 1)
+      let label = ast.Name { text: labels[turn % labels.len()], ..n }
+      arena[i] = ast.Expr { kind: ast.Syntax.Expr(ast.ExprKind.Call(label)), ..e }
+    }
+    if !used.is_empty() { out[m] = resolve.Module { program: ast.Program { arena, ..md.program }, ..md } }
+  }
+  out
+}
+
+pub fn checked(o: Origins, c: infer.Checked) -> infer.Checked { infer.Checked { g: resolve.Globals { modules: relabel(o, c.g.modules), ..c.g }, ..c } }
+
+// `p` with the spans of the written files.
+pub fn program(o: Origins, p: ir.Program) -> ir.Program {
+  if unchanged(o) {
+    return p
+  }
+  let mut functions: Array[ir.Function] = []
+  for f in p.functions {
+    let sig = f.signature
+    let mut blocks: Array[ir.Block] = []
+    for b in f.blocks {
+      let instructions = b.instructions.iter().map(fn(i: ir.Instruction) { ir.Instruction { result: ir.Definition { span: span(o, i.result.span), ..i.result }, ..i } }).collect()
+      let params = b.params.iter().map(fn(d: ir.Definition) { ir.Definition { span: span(o, d.span), ..d } }).collect()
+      let terminator = match b.terminator {
+        Some(t) => Some(ir.Terminator { span: span(o, t.span), ..t }),
+        None => None,
+      }
+      blocks = blocks.push(ir.Block { span: span(o, b.span), params, instructions, terminator, ..b })
+    }
+    let params = sig.params.iter().map(fn(a: ir.Param) { ir.Param { item: named(o, a.item), ..a } }).collect()
+    let signature = ir.Signature { item: named(o, sig.item), params, ..sig }
+    functions = functions.push(ir.Function { signature, blocks, ..f })
+  }
+  let names = fn(items: Array[ir.Named]) { items.iter().map(fn(n: ir.Named) { named(o, n) }).collect() }
+  let operations = p.operations.iter().map(fn(op: ir.Operation) { ir.Operation { item: named(o, op.item), ..op } }).collect()
+  ir.Program { functions, operations, adts: declarations(o, p.adts), modules: names(p.modules), traits: names(p.traits), ..p }
+}
+
+fn named(o: Origins, item: ir.Named) -> ir.Named { ir.Named { span: span(o, item.span), ..item } }
+
+fn fields(o: Origins, xs: Array[ir.Field]) -> Array[ir.Field] {
+  xs.iter().map(fn(f: ir.Field) { ir.Field { item: named(o, f.item), ..f } }).collect()
+}
+
+fn declarations(o: Origins, adts: Array[ir.Adt]) -> Array[ir.Adt] {
+  let mut out: Array[ir.Adt] = []
+  for a in adts {
+    let shape = match a.shape {
+      ir.Shape.Record(xs) => ir.Shape.Record(fields(o, xs)),
+      ir.Shape.Enum(vs) => ir.Shape.Enum(vs.iter().map(fn(v: ir.Variant) { ir.Variant { item: named(o, v.item), fields: fields(o, v.fields) } }).collect()),
+    }
+    out = out.push(ir.Adt { item: named(o, a.item), params: a.params.iter().map(fn(n: ir.Named) { named(o, n) }).collect(), shape, ..a })
+  }
+  out
+}

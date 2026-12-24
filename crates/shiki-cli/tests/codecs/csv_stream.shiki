@@ -1,0 +1,28 @@
+import std.csv as csv
+struct Item { id: Int, name: String }
+fn main() -> Result[Unit, String] effects { Console } {
+  let mut rows: Array[String] = ["id,name"]
+  for i in 0..<3000 {
+    rows = rows.push(i.to_string() + ",row_" + i.to_string())
+  }
+  let text = rows.join("\n") + "\n"
+  let mut rd = csv.open_text(text, csv.options())?
+  let mut count = 0
+  let mut sum = 0
+  let mut last = ""
+  loop {
+    match csv.next_text(rd)? {
+      Some((cells, next)) => {
+        let item: Item = Csv.decode_record(next.header, cells, next.options)?
+        count += 1
+        sum += item.id
+        last = item.name
+        rd = next
+      },
+      None => break,
+    }
+  }
+  println((count, sum, last))
+  assert count == 3000 && sum == 4498500 && last == "row_2999"
+  Ok(())
+}

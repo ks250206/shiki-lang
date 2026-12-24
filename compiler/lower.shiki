@@ -5431,9 +5431,9 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     return emit(cx, s, at, ty, Op.Intrinsic("dense." + n.text.substring(6, n.text.len()).unwrap(), vs))
   }
   if cx.p.g.modules[cx.file].path == "std.wire" {
-    if n.text == "exchange_bytes" {
+    if n.text == "exchange_bytes" || n.text == "exchange_formats" {
       let (s, raw) = emit(cx, s, at, Ty.Octets, Op.Field(vs[0], 0))?
-      let (s, reply) = emit(cx, s, at, Ty.Octets, Op.Intrinsic("dense.exchange", [raw]))?
+      let (s, reply) = emit(cx, s, at, Ty.Octets, Op.Intrinsic(if n.text == "exchange_formats" { "dense.formats" } else { "dense.exchange" }, [raw]))?
       return emit(cx, s, at, ty, Op.Record([(0, reply)]))
     }
     let intrinsic = match n.text {

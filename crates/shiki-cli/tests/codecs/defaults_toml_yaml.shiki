@@ -1,0 +1,55 @@
+@derive(Eq)
+struct Limits {
+  max: Int = 100,
+  label: String = "default-limit",
+}
+@derive(Eq)
+struct CustomDef {
+  tag: String,
+  n: Int,
+}
+impl Default for CustomDef {
+  fn default() -> Self { CustomDef { tag: "custom", n: 42 } }
+}
+impl CustomDef {
+  fn default() -> Self { CustomDef { tag: "inherent", n: -1 } }
+}
+@derive(Default, Eq)
+enum Mode {
+  Fast,
+  Slow,
+}
+@derive(Eq)
+struct Page[T] {
+  items: Array[T] = [],
+  total: Int = 0,
+}
+@derive(Eq)
+struct Boxed[T] {
+  value: T,
+  tag: String,
+}
+impl[T: Default] Default for Boxed[T] {
+  fn default() -> Self { Boxed { value: T.default(), tag: "boxed" } }
+}
+impl[T: Default] Boxed[T] {
+  fn default() -> Self { Boxed { value: T.default(), tag: "inherent" } }
+}
+@derive(Eq)
+struct Cfg {
+  @serde(default) limits: Limits,
+  @serde(default) custom: CustomDef,
+  @serde(skip) skipped_limits: Limits,
+  @serde(skip) skipped_custom: CustomDef,
+  @serde(default) mode: Mode,
+  @serde(default) page: Page[Int],
+  @serde(default) boxed: Boxed[Int],
+  name: String,
+}
+fn main() effects { Console } {
+  let j: Cfg = Json.decode("{\"name\":\"svc\"}").unwrap()
+  let t: Cfg = Toml.decode("name = \"svc\"\n").unwrap()
+  let y: Cfg = Yaml.decode("name: svc\n").unwrap()
+  println((t, y))
+  assert j == t && t == y
+}

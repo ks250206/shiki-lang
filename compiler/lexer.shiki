@@ -207,6 +207,19 @@ pub fn text(source: Source, token: Token) -> String {
   slice(source.chars, token.first, token.last)
 }
 
+// Bytes `start..<end`, which are character boundaries.
+pub fn excerpt(source: Source, start: Int, end: Int) -> String { slice(source.chars, char_at(source, start), char_at(source, end)) }
+
+fn char_at(source: Source, byte: Int) -> Int {
+  let mut low = 0
+  let mut high = source.offsets.len()
+  while low < high {
+    let mid = (low + high) / 2
+    if source.offsets[mid] < byte { low = mid + 1 } else { high = mid }
+  }
+  low
+}
+
 fn is(cs: Array[Char], i: Int, c: Char) -> Bool {
   i < cs.len() && cs[i] == c
 }

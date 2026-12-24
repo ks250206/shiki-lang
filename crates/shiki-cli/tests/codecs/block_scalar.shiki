@@ -1,0 +1,21 @@
+struct Doc { text: String, tail: Int }
+
+fn lines(count: Int) -> String {
+  let mut block = "0123456\n"
+  let mut size = 1
+  while size < count {
+    block = block + block
+    size *= 2
+  }
+  block
+}
+
+fn main() effects { Console } {
+  // 262,144 lines, far above the argument limit of a JavaScript call.
+  let doc = Doc { text: lines(262144), tail: 7 }
+  let yaml = Yaml.encode(doc)
+  println(yaml.unwrap().len())
+  let back: Result[Doc, String] = Yaml.decode(yaml.unwrap())
+  println(back == Ok(doc))
+  println(Yaml.encode(Doc { text: lines(524288), tail: 7 }).map(fn(s: String) { s.len() }))
+}

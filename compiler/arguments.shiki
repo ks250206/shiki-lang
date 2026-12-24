@@ -405,18 +405,8 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     label += 1
   }
   if imports != "" {
-    let mut at = 0
-    if md.program.module_name != None {
-      let mut header = false
-      for t in l.tokens {
-        if lexer.text(l.source, t) == "module" { header = true }
-        if header && (t.kind == lexer.Kind.Newline || lexer.text(l.source, t) == ";") {
-          at = t.end
-          break
-        }
-      }
-    }
-    input = replace(input, Span { start: at, end: at }, imports)
+    let at = resolve.import_site(md.program, l)
+    input = replace(input, Span { start: at, end: at }, "\n" + imports)
   }
   let mut helpers = ""
   let mut parameters: Array[Edit] = []

@@ -1,0 +1,14 @@
+// The Unicode properties a unit needs, without the tables of `Char` and
+// `String`, which the Wasm targets do not have.
+fn u_space(c: Char) -> Bool {
+  let n = c.to_int()
+  n >= 9 && n <= 13 || n == 32 || n == 133 || n == 160 || n == 5760 || n >= 8192 && n <= 8202 || n == 8232 || n == 8233 || n == 8239 || n == 8287 || n == 12288
+}
+
+fn u_trim(text: String) -> String {
+  let cs: Array[Char] = text.chars().collect()
+  let start = u_skip_ws(cs, 0)
+  let mut end = cs.len()
+  while end > start && u_space(cs[end - 1]) { end -= 1 }
+  slice(cs, start, end)
+}

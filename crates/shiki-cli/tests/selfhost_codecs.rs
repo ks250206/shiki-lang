@@ -165,154 +165,7 @@ fn stage2_static_typed_codecs_parity_and_stdlib() {
     //    duplicate keys, tagged/adjacent/untagged enums, recursive types & 128-level
     //    depth limit, generic T: Codec + function values, custom serde, flatten,
     //    Quantity, CSV edge cases, large numbers, 4/16 MiB size-limit boundaries).
-    let edge_json_csv = r#"import std.csv as csv
-
-@serde(rename_all = "camelCase")
-struct Meta {
-  @serde(rename = "site-id") site_id: String,
-  batch: Int,
-}
-
-@serde(rename_all = "snake_case", unit = "string")
-enum Kind {
-  Voltage,
-  @serde(rename = "temp_c") Temperature,
-}
-
-@serde(tag = "type", rename_all = "snake_case")
-enum Event {
-  Ping,
-  Recorded(Meta),
-}
-
-@serde(tag = "k", content = "v")
-enum Adj { Empty, One(Int), Two(Int, String) }
-
-@serde(untagged, unit = "string")
-enum AnyVal { NoneTag, I(Int), S(String) }
-
-struct Patch {
-  name: Option[Option[String]],
-  age: Option[Int],
-}
-
-@serde(deny_unknown_fields)
-struct StrictRec { a: Int }
-
-@serde(allow_unknown_fields)
-struct LooseRec { a: Int }
-
-enum Tree { Leaf(Int), Node(Array[Tree]) }
-
-fn level_enc(n: Int) -> String { n.to_string() }
-fn level_dec(s: String) -> Result[Int, String] { s.parse[Int]() }
-fn default_retries() -> Int { 3 }
-
-@serde(rename_all = "camelCase", allow_unknown_fields)
-struct Reading {
-  @serde(flatten) meta: Meta,
-  kind: Kind,
-  @serde(unit = "ms") latency: Quantity[F64, Second],
-  @serde(unit = "°C") temp: Quantity[F64, Kelvin],
-  @serde(default = default_retries) retries: Int,
-  @serde(serialize = level_enc, deserialize = level_dec) level: Int,
-  @serde(skip_if_none) note: Option[String],
-  @serde(skip) local_id: Int,
-}
-
-fn dec[T: Codec](s: String) -> Result[T, String] { Json.decode(s) }
-fn apply(f: fn(String) -> Result[Meta, String]) -> Result[Meta, String] {
-  f("{\"site-id\":\"fn\",\"batch\":9}")
-}
-
-struct CsvRow {
-  @csv("id/no") id: Int,
-  note: Option[String],
-  val: F64,
-}
-
-fn main() effects { Console } {
-  // Option[Option[T]] (ADR 0205)
-  for s in ["{}", "{\"name\":null}", "{\"name\":\"x\",\"age\":4}"] {
-    let p: Patch = Json.decode(s).unwrap()
-    println((p, Json.encode(p).unwrap()))
-  }
-  // Strict vs lenient & duplicate keys
-  let s1: Result[StrictRec, String] = Json.decode("{\"a\":1,\"b\":2}")
-  let s2: Result[StrictRec, String] = Json.decode_lenient("{\"a\":1,\"b\":2}")
-  let l1: Result[LooseRec, String] = Json.decode("{\"a\":1,\"b\":2}")
-  let dup: Result[LooseRec, String] = Json.decode_lenient("{\"a\":1,\"a\":2}")
-  let dup_ign: Result[LooseRec, String] = Json.decode_lenient("{\"a\":1,\"x\":1,\"x\":2}")
-  println((s1, s2, l1, dup, dup_ign))
-
-  // Flatten, unit, custom, default, skip, skip_if_none
-  let r = Reading {
-    meta: Meta { site_id: "lab-1", batch: 7 },
-    kind: Kind.Temperature,
-    latency: Quantity[F64, Second](0.025),
-    temp: Quantity[F64, Kelvin](298.15),
-    retries: 3,
-    level: 9,
-    note: None,
-    local_id: 0,
-  }
-  let j = Json.encode(r).unwrap()
-  let j_dec: Result[Reading, String] = Json.decode(j)
-  println((j, Json.encode_declared(r), j_dec))
-  println(Json.encode_pretty(r).unwrap())
-
-  // Enums: internal, adjacent, untagged
-  let ev1: Result[Event, String] = Json.decode("{\"type\":\"recorded\",\"site-id\":\"q\",\"batch\":5}")
-  let ev2: Result[Event, String] = Json.decode("{\"type\":\"ping\"}")
-  let adj1: Result[Adj, String] = Json.decode("{\"k\":\"Two\",\"v\":[1,\"ok\"]}")
-  let any1: Result[AnyVal, String] = Json.decode("\"NoneTag\"")
-  println((ev1, ev2, adj1, any1))
-
-  // Generic Codec function value
-  println(apply(dec))
-
-  // Recursive types & exact 128-level recursion limit
-  let mut deep = Tree.Leaf(0)
-  for _ in 0..<127 { deep = Tree.Node([deep]) }
-  println(Json.encode(deep).is_ok())
-  println(Json.encode(Tree.Node([deep])))
-  let mut nested = ""
-  for _ in 0..<135 { nested = nested + "{\"Node\":[[" }
-  let bad_tree: Result[Tree, String] = Json.decode(nested)
-  println(bad_tree)
-
-  // Large numbers & non-finite floats
-  println(Json.encode([Int.MIN, Int.MAX]))
-  let ovf: Result[Array[Int], String] = Json.decode("[9223372036854775808]")
-  let sub: Result[Array[F64], String] = Json.decode("[5e-324,1.7976931348623157e308,-0.0]")
-  println((ovf, sub, Json.encode([0.0 / 0.0])))
-
-  // CSV edge cases: empty vs quoted empty, embedded newlines, BOM, decimal comma, streaming
-  let csv_text = "\u{feff}id/no;note;val\r\n1;;1,25\r\n2;\"a\nb\"\"c\";-0,5\r\n3;\"\";0,0\r\n"
-  let opts = csv.options().with_delimiter(';').with_decimal(',')
-  let rows: Array[CsvRow] = Csv.decode_options(csv_text, opts).unwrap()
-  println(rows)
-  println(Csv.encode_options(rows, opts).unwrap())
-  let mut rd = csv.open_text("id/no,note,val\n1,,2.5\n2,\"\",3.0\n", csv.options()).unwrap()
-  loop {
-    match csv.next_text(rd).unwrap() {
-      None => break,
-      Some((cells, next)) => {
-        let row: CsvRow = Csv.decode_record(rd.header, cells, rd.options).unwrap()
-        println(row)
-        rd = next
-      },
-    }
-  }
-
-  // Size-limit boundaries (16 MiB JSON & CSV)
-  let mut s16 = "a".repeat(65536)
-  for _ in 0..<8 { s16 = s16 + s16 }
-  let bad_json: Result[String, String] = Json.decode("\"" + s16 + "\"")
-  let bad_csv: Result[Array[CsvRow], String] = Csv.decode("id/no,note,val\n1," + s16 + ",1\n")
-  println((bad_json, bad_csv))
-}
-"#;
+    let edge_json_csv = include_str!("codecs/edge_json_csv.shiki");
     let json_exe = verify_source_parity(dir, stage, "edge_json_csv", edge_json_csv);
 
     // 3. Dead-stripping & no-interpreter-fallback check on JSON/CSV-only binary
@@ -337,40 +190,7 @@ fn main() effects { Console } {
 
     // 4. TOML & YAML edge cases + 4 MiB boundaries (when providers archive exists)
     if providers {
-        let edge_toml_yaml = r#"import std.bytes as bytes
-
-struct Patch {
-  name: Option[Option[String]],
-  age: Option[Int],
-}
-struct Comment {
-  text: String,
-  replies: Array[Comment],
-}
-fn main() effects { Console } {
-  for s in ["{}", "{\"name\":null}", "{\"name\":\"x\",\"age\":4}"] {
-    let p: Patch = Json.decode(s).unwrap()
-    println((p, Yaml.encode(p).unwrap()))
-  }
-  println(Toml.encode(Patch { name: Some(None), age: None }))
-  println(Toml.encode(Patch { name: None, age: Some(1) }))
-  let y_null: Result[Patch, String] = Yaml.decode("name: ~\n")
-  let y_miss: Result[Patch, String] = Yaml.decode("age: 2\n")
-  let y_plain: Result[Comment, String] = Yaml.decode("text: 0123\nreplies:\n  - text: no\n    replies: []\n")
-  let t_dup: Result[Patch, String] = Toml.decode("age = 1\nage = 2\n")
-  let y_dup: Result[Patch, String] = Yaml.decode("age: 1\nage: 2\n")
-  println((y_null, y_miss, y_plain, t_dup.is_err(), y_dup.is_err()))
-
-  // 4 MiB TOML/YAML boundaries & invalid UTF-8
-  let mut s4 = "x".repeat(65536)
-  for _ in 0..<6 { s4 = s4 + s4 }
-  let over = s4 + "x"
-  let t_big: Result[Patch, String] = Toml.decode(over)
-  let y_big: Result[String, String] = Yaml.decode(over)
-  let bad_utf8 = bytes.from_utf8([255, 254])
-  println((t_big, y_big, bad_utf8.is_err()))
-}
-"#;
+        let edge_toml_yaml = include_str!("codecs/edge_toml_yaml.shiki");
         let toml_exe = verify_source_parity(dir, stage, "edge_toml_yaml", edge_toml_yaml);
         let bytes = fs::read(&toml_exe).unwrap();
         let obj = object::File::parse(bytes.as_slice()).unwrap();
@@ -447,169 +267,14 @@ fn main() -> Result[Unit, String] effects { Console } {
     // 6. Adversarial review regression tests (B2, B3, B4, B5)
     // B2: @serde(default) / @serde(skip) honors field defaults, user impl Default,
     //     @derive(Default) enums, and rejects types without Default.
-    let b2_defaults_json = r#"@derive(Eq)
-struct Limits {
-  max: Int = 100,
-  label: String = "default-limit",
-}
-@derive(Eq)
-struct CustomDef {
-  tag: String,
-  n: Int,
-}
-impl Default for CustomDef {
-  fn default() -> Self { CustomDef { tag: "custom", n: 42 } }
-}
-impl CustomDef {
-  fn default() -> Self { CustomDef { tag: "inherent", n: -1 } }
-}
-@derive(Default, Eq)
-enum Mode {
-  Fast,
-  Slow,
-}
-@derive(Default, Eq)
-struct MixedDef {
-  count: Int = 7,
-  label: String,
-  inner: Limits,
-  flag: Bool = true,
-}
-@derive(Eq)
-struct Page[T] {
-  items: Array[T] = [],
-  total: Int = 0,
-}
-@derive(Eq)
-struct Boxed[T] {
-  value: T,
-  tag: String,
-}
-impl[T: Default] Default for Boxed[T] {
-  fn default() -> Self { Boxed { value: T.default(), tag: "boxed" } }
-}
-impl[T: Default] Boxed[T] {
-  fn default() -> Self { Boxed { value: T.default(), tag: "inherent" } }
-}
-@derive(Eq)
-struct Wrap[T] {
-  items: Array[T],
-  label: String,
-}
-impl[T] Default for Wrap[T] {
-  fn default() -> Self { Wrap { items: [], label: "wrap" } }
-}
-@derive(Eq)
-struct Cfg {
-  @serde(default) limits: Limits,
-  @serde(default) custom: CustomDef,
-  @serde(skip) skipped_limits: Limits,
-  @serde(skip) skipped_custom: CustomDef,
-  @serde(default) mode: Mode,
-  @serde(default) mixed: MixedDef,
-  @serde(default) page: Page[Int],
-  @serde(default) boxed: Boxed[Int],
-  @serde(default) wrap: Wrap[String],
-  name: String,
-}
-fn main() effects { Console } {
-  let j: Cfg = Json.decode("{\"name\":\"svc\"}").unwrap()
-  println(j)
-  assert j.limits.max == 100 && j.limits.label == "default-limit"
-  assert j.custom.tag == "custom" && j.custom.n == 42
-  assert j.skipped_limits.max == 100 && j.skipped_custom.n == 42
-  assert j.mode == Mode.Fast
-  assert j.mixed.count == 7 && j.mixed.label == "" && j.mixed.inner.max == 100 && j.mixed.flag
-  assert j.page.items.len() == 0 && j.page.total == 0
-  assert j.boxed.value == 0 && j.boxed.tag == "boxed"
-  assert j.wrap.items.len() == 0 && j.wrap.label == "wrap"
-}
-"#;
+    let b2_defaults_json = include_str!("codecs/defaults_json.shiki");
     verify_source_parity(dir, stage, "b2_default_impls_json", b2_defaults_json);
     // R5-B1: user-declared `struct T` with inherent `fn default() -> Self` must
     // not collide with the generated `<prefix>_default` helper's type parameter.
-    let r5_struct_t_default = r#"@derive(Eq)
-struct T {
-  x: Int,
-}
-impl T {
-  fn default() -> Self { T { x: 99 } }
-}
-@derive(Default, Eq)
-struct Limits {
-  max: Int = 100,
-  label: String = "default-limit",
-}
-@derive(Eq)
-struct Holder {
-  @serde(default) limits: Limits,
-  name: String,
-}
-fn main() effects { Console } {
-  let h: Holder = Json.decode("{\"name\":\"ok\"}").unwrap()
-  println((T.default().x, h))
-  assert T.default().x == 99
-  assert h.limits.max == 100 && h.limits.label == "default-limit"
-}
-"#;
+    let r5_struct_t_default = include_str!("codecs/struct_named_t.shiki");
     verify_source_parity(dir, stage, "r5_b1_struct_t_default", r5_struct_t_default);
     if providers {
-        let b2_defaults_ty = r#"@derive(Eq)
-struct Limits {
-  max: Int = 100,
-  label: String = "default-limit",
-}
-@derive(Eq)
-struct CustomDef {
-  tag: String,
-  n: Int,
-}
-impl Default for CustomDef {
-  fn default() -> Self { CustomDef { tag: "custom", n: 42 } }
-}
-impl CustomDef {
-  fn default() -> Self { CustomDef { tag: "inherent", n: -1 } }
-}
-@derive(Default, Eq)
-enum Mode {
-  Fast,
-  Slow,
-}
-@derive(Eq)
-struct Page[T] {
-  items: Array[T] = [],
-  total: Int = 0,
-}
-@derive(Eq)
-struct Boxed[T] {
-  value: T,
-  tag: String,
-}
-impl[T: Default] Default for Boxed[T] {
-  fn default() -> Self { Boxed { value: T.default(), tag: "boxed" } }
-}
-impl[T: Default] Boxed[T] {
-  fn default() -> Self { Boxed { value: T.default(), tag: "inherent" } }
-}
-@derive(Eq)
-struct Cfg {
-  @serde(default) limits: Limits,
-  @serde(default) custom: CustomDef,
-  @serde(skip) skipped_limits: Limits,
-  @serde(skip) skipped_custom: CustomDef,
-  @serde(default) mode: Mode,
-  @serde(default) page: Page[Int],
-  @serde(default) boxed: Boxed[Int],
-  name: String,
-}
-fn main() effects { Console } {
-  let j: Cfg = Json.decode("{\"name\":\"svc\"}").unwrap()
-  let t: Cfg = Toml.decode("name = \"svc\"\n").unwrap()
-  let y: Cfg = Yaml.decode("name: svc\n").unwrap()
-  println((t, y))
-  assert j == t && t == y
-}
-"#;
+        let b2_defaults_ty = include_str!("codecs/defaults_toml_yaml.shiki");
         verify_source_parity(dir, stage, "b2_default_impls_ty", b2_defaults_ty);
     }
 
@@ -770,32 +435,9 @@ fn main() effects { Console } {
     // B4: Untagged-enum decoding threads the value budget across failed attempts
     //     so deeply nested backtracking fails fast instead of taking O(2^n).
     let b4_untagged_dos = if providers {
-        r#"@serde(untagged)
-enum U {
-  A(Array[U]),
-  B(Array[U]),
-}
-fn main() effects { Console } {
-  let input = "[".repeat(80) + "1" + "]".repeat(80)
-  let j: Result[U, String] = Json.decode(input)
-  let y: Result[U, String] = Yaml.decode(input)
-  println((j, y))
-  assert j.is_err() && y.is_err()
-}
-"#
+        include_str!("codecs/untagged_budget.shiki")
     } else {
-        r#"@serde(untagged)
-enum U {
-  A(Array[U]),
-  B(Array[U]),
-}
-fn main() effects { Console } {
-  let input = "[".repeat(80) + "1" + "]".repeat(80)
-  let j: Result[U, String] = Json.decode(input)
-  println(j)
-  assert j.is_err()
-}
-"#
+        include_str!("codecs/untagged_budget_json.shiki")
     };
     let t_b4 = std::time::Instant::now();
     verify_source_parity(dir, stage, "b4_untagged_budget", b4_untagged_dos);
@@ -806,35 +448,7 @@ fn main() effects { Console } {
     );
 
     // B5: Linear O(n) scaling of csv.open_text / csv.next_text on 3,000 rows
-    let b5_csv_linear = r#"import std.csv as csv
-struct Item { id: Int, name: String }
-fn main() -> Result[Unit, String] effects { Console } {
-  let mut rows: Array[String] = ["id,name"]
-  for i in 0..<3000 {
-    rows = rows.push(i.to_string() + ",row_" + i.to_string())
-  }
-  let text = rows.join("\n") + "\n"
-  let mut rd = csv.open_text(text, csv.options())?
-  let mut count = 0
-  let mut sum = 0
-  let mut last = ""
-  loop {
-    match csv.next_text(rd)? {
-      Some((cells, next)) => {
-        let item: Item = Csv.decode_record(next.header, cells, next.options)?
-        count += 1
-        sum += item.id
-        last = item.name
-        rd = next
-      },
-      None => break,
-    }
-  }
-  println((count, sum, last))
-  assert count == 3000 && sum == 4498500 && last == "row_2999"
-  Ok(())
-}
-"#;
+    let b5_csv_linear = include_str!("codecs/csv_stream.shiki");
     verify_source_parity(dir, stage, "b5_csv_linear_stream", b5_csv_linear);
 
     verify_source_parity(dir, stage, "stdlib_modules_probe", stdlib_probe);

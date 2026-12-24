@@ -34,7 +34,7 @@ Stage 0 の凍結ファイルは変更しない。
 | 構成 | 使う経路 | 内容 |
 | --- | --- | --- |
 | `features.native()` | `--target native --pipeline core` | `closing` と `console_handlers` を除く全部 |
-| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `coroutines`、`closing`、`tasks`（#638）、`cells`（#640）、`effect_rows` と `console_handlers`（#639） |
+| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `coroutines`、`closing`、`tasks`（#638）、`cells`（#640）、`effect_rows` と `console_handlers`（#639）、`codecs`（[ADR 0371](0371-wasm-static-codecs.md)） |
 | `features.none()` | JS、`component`、ブラウザ、コンパイラ自身（`compiler-bootstrap`） | なし |
 | `features.portable(language)` | 上の `wasm()` と検証用の段 | `Language` だけ。`Native` と `Host` は常に偽 |
 
