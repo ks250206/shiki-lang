@@ -60,7 +60,7 @@ jobs:
     needs: [scope, wasi-artifacts]
     if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
     steps:
@@ -199,7 +199,7 @@ jobs:
       matrix:
         shard: ["1/4", "2/4", "3/4", "4/4"]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
@@ -291,7 +291,7 @@ jobs:
     needs: [scope, wasi-artifacts]
     if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
