@@ -794,3 +794,57 @@ fn main() effects { Console } {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "68190208\n");
 }
+
+/// ADR 0385. Normalization runs in the reactor. Importing `std.text` without
+/// normalizing links nothing, and `wasm-gc` rejects the operation.
+#[test]
+fn unicode_normalization_is_linked_only_when_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("normalization.shiki");
+    let fixture = include_str!("fixtures/native_basic/normalization.shiki");
+    fs::write(&source, fixture).unwrap();
+    let mut gc = shiki();
+    cleanup(&mut gc);
+    let rejected = gc
+        .arg("build")
+        .arg(&source)
+        .args(["--target", "wasm-gc", "-o"])
+        .arg(dir.path().join("gc.wasm"))
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("SHK-B001"));
+    assert!(!dir.path().join("gc.wasm").exists());
+
+    let pure = dir.path().join("pure.shiki");
+    fs::write(
+        &pure,
+        "import std.text\nfn main() effects { Console } { println(text.natural_compare(\"温度2\", \"温度10\")) }\n",
+    )
+    .unwrap();
+    if !wasmtime_available() {
+        assert!(!require_wasi(), "missing Wasmtime");
+        eprintln!("skipping WASI provider tests: Wasmtime unavailable");
+        return;
+    }
+    let expected = run_stage0(&source, "interpreter");
+    assert!(expected.status.success(), "{expected:?}");
+    for (target, force_stage0) in wasi_modes(stage2_available(), stage0_wasip2_available()) {
+        let output = run_on(&source, target, force_stage0);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&expected.stdout),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if force_stage0 {
+            continue;
+        }
+        let out = dir.path().join(format!("pure-{target}.wasm"));
+        let bytes = build(&pure, target, &out);
+        let artifact = inspect_bytes(&bytes);
+        assert_no_provider_imports(target, &artifact);
+        assert_eq!(artifact.memories, 1, "{target}");
+        assert!(bytes.len() < 128 * 1024, "{target}: {}", bytes.len());
+    }
+}

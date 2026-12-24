@@ -243,6 +243,7 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ✅ | ✅ (`shiki:formats`) | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ⚠️ (calendar) | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo features) |
+| Unicode normalization (`text.nfc` and others) | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (Unicode version of the runtime) | ✅ | ❌ |
 | `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️ (without `Random.bytes`) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ❌ | ✅ | ❌ (Cargo features) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |

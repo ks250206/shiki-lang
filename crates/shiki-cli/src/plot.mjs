@@ -1,6 +1,7 @@
 // Shared by Playground and the offline Notebook export. Inputs are numeric
 // series and plain text only. No HTML, SVG markup or user-supplied URLs.
 const colors = ['#126b70', '#c04c25', '#5843a3', '#884599', '#8b6606', '#3266b1', '#0072B2', '#D55E00', '#009E73', '#CC79A7', '#E69F00', '#000000']
+const color = i => colors[i % colors.length]
 const kinds = ['line', 'scatter', 'bar', 'histogram']
 const label = s => typeof s === 'string' && s.length <= 512
 const axis = a => a && label(a.label) && Number.isInteger(a.intervals) &&
@@ -18,7 +19,7 @@ export function readPlot(text) {
         !f.panels.length || f.panels.length > 12) return null
     for (const p of f.panels) {
       if (!axis(p.x) || !axis(p.y) || !Array.isArray(p.series) ||
-          !p.series.length || p.series.length > colors.length) return null
+          !p.series.length || p.series.length > 128) return null
       for (const k of ['x', 'y']) {
         const log = p['log_' + k]
         if (log !== undefined && typeof log !== 'boolean') return null
@@ -28,27 +29,41 @@ export function readPlot(text) {
       let bins
       for (const s of p.series) {
         if (!label(s.name) || !kinds.includes(s.kind) || !Array.isArray(s.x) || !Array.isArray(s.y) ||
-            s.x.length !== s.y.length || !s.x.length || s.x.length > 65536) return null
+            s.x.length !== s.y.length || s.x.length > 262144) return null
+        // Series with gaps or clipping carry their visible polylines (ADR 0388).
+        if (s.paths === undefined ? !s.x.length : !polylines(p, s.paths)) return null
+        // values holds the heights of bars, which a limit may have cut.
+        if (s.values !== undefined && (!Array.isArray(s.values) || (s.values.length && s.values.length !== s.x.length) ||
+            s.values.some(v => !Number.isFinite(v)))) return null
         for (const k of ['x','y']) {
           const unit = k + '_unit'
           if (!label(s[unit]) || s[unit] !== p.series[0][unit] ||
               s[k].some(v => !Number.isFinite(v) || !inside(p[k], v))) return null
         }
-        if (s.kind === 'histogram') {
+        if (s.kind === 'histogram' && s.x.length) {
           const e = s.edges
-          if (!Array.isArray(e) || e.length !== s.x.length + 1 || e.length > 33 ||
+          if (!Array.isArray(e) || e.length !== s.x.length + 1 || e.length > 1025 ||
               e.some((v,i) => !Number.isFinite(v) || !inside(p.x, v) ||
                   (i && v <= e[i-1]) || (bins && v !== bins[i])) ||
               (bins && e.length !== bins.length)) return null
           bins = e
         }
-        if (isBar(s) && !inside(p.y, 0)) return null
+        // Gaps alone also set paths, so only the clip flag lifts the baseline.
+        if (s.clip !== undefined && typeof s.clip !== 'boolean') return null
+        if (isBar(s) && !s.clip && !inside(p.y, 0)) return null
       }
     }
     return f
   } catch { return null }
 }
 
+function polylines(p, paths) {
+  return Array.isArray(paths) && paths.every(run => Array.isArray(run) && run.length === 2 &&
+    run.every(Array.isArray) && run[0].length === run[1].length && run[0].length > 1 &&
+    run[0].every((v, i) => Number.isFinite(v) && Number.isFinite(run[1][i]) && inside(p.x, v) && inside(p.y, run[1][i])))
+}
+
+const heights = s => s.values?.length ? s.values : s.y
 function isBar(s) { return s.kind === 'bar' || s.kind === 'histogram' }
 function node(parent, tag, text, css) {
   const el = document.createElement(tag)
@@ -110,7 +125,7 @@ export function renderPlot(parent, fig) {
     const chart = svg(box,'svg',{viewBox:'0 0 580 302',width:'100%',tabindex:0,'aria-label':panel.y.label + ' / ' + panel.x.label})
     chart.style.cssText = 'display:block;width:100%;height:auto;touch-action:pan-y;user-select:none;overflow:hidden;font:15px system-ui,sans-serif'
     const show = (s,i) => {
-      readout.textContent = s.name + '　' + panel.x.label + ' ' + format(s.x[i]) + '　' + panel.y.label + ' ' + format(s.y[i])
+      readout.textContent = s.name + '　' + panel.x.label + ' ' + format(s.x[i]) + '　' + panel.y.label + ' ' + format(heights(s)[i])
     }
     let width, W, H
     function draw() {
@@ -158,8 +173,8 @@ export function renderPlot(parent, fig) {
       const histograms = panel.series.filter(s => s.kind === 'histogram')
       panel.series.forEach((s,j)=>{
         if (!visible[j]) return
-        const c=colors[j]
-        if (s.kind==='line') svg(plot,'polyline',{points:s.x.map((v,i)=>px(v)+','+py(s.y[i])).join(' '),stroke:c,'stroke-width':2.6,fill:'none'})
+        const c=color(j), base=py(clamp(0,Math.min(panel.y.low,panel.y.high),Math.max(panel.y.low,panel.y.high)))
+        if (s.kind==='line') for (const [xs,ys] of s.paths || [[s.x,s.y]]) svg(plot,'polyline',{points:xs.map((v,i)=>px(v)+','+py(ys[i])).join(' '),stroke:c,'stroke-width':2.6,fill:'none'})
         s.x.forEach((v,i)=>{
           const x=px(v), y=py(s.y[i])
           let point
@@ -169,11 +184,11 @@ export function renderPlot(parent, fig) {
             const start = hist ? px(s.edges[i]) : x-8
             const step = (hist ? px(s.edges[i+1])-start : 16) / group.length
             const left = start + group.indexOf(s)*step
-            const width = hist ? Math.abs(step) : step-1
-            point=svg(plot,'rect',{x:hist && step < 0 ? left+step : left,y:Math.min(y,py(0)),width,height:Math.max(1,Math.abs(y-py(0))),fill:c,rx:1})
+            const width = hist ? Math.abs(step) : step - Math.min(1, step/2)
+            point=svg(plot,'rect',{x:hist && step < 0 ? left+step : left,y:Math.min(y,base),width,height:Math.max(1,Math.abs(y-base)),fill:c,rx:1})
           } else point=svg(plot,'circle',{cx:x,cy:y,r:s.kind==='line'?4:6,fill:c,stroke:'white','stroke-width':1.5})
           point.setAttribute('tabindex','0')
-          point.setAttribute('aria-label',s.name+' '+format(v)+' / '+format(s.y[i]))
+          point.setAttribute('aria-label',s.name+' '+format(v)+' / '+format(heights(s)[i]))
           point.style.cursor='crosshair'
           point.onpointerenter=point.onfocus=point.onclick=()=>show(s,i)
         })
@@ -187,7 +202,7 @@ export function renderPlot(parent, fig) {
         draw()
       })
       b.setAttribute('aria-pressed','true')
-      b.style.color=colors[i]
+      b.style.color=color(i)
     })
     let drag
     chart.onpointerdown=e=>{
@@ -238,7 +253,7 @@ function download(fig,views,save) {
   let y=52
   views.forEach(({chart,visible},index)=>{
     fig.panels[index].series.forEach((s,i)=>{
-      if (visible[i]) svg(root,'text',{x:14+184*(i%3),y:y+15+22*Math.floor(i/3),fill:colors[i],'font-size':14,'font-family':'sans-serif'},'● '+s.name)
+      if (visible[i]) svg(root,'text',{x:14+184*(i%3),y:y+15+22*Math.floor(i/3),fill:color(i),'font-size':14,'font-family':'sans-serif'},'● '+s.name)
     })
     const copy=chart.cloneNode(true)
     copy.style.removeProperty('width')

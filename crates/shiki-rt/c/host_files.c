@@ -574,6 +574,30 @@ static const char *files_exists(char *path, const char *shown, int *found) {
 }
 #endif
 
+#ifndef _WIN32
+// Declared here because strict POSIX modes hide it.
+char *realpath(const char *restrict, char *restrict);
+// Open the directories of `starts`. One that is missing makes the policy
+// invalid, like a missing file root.
+static int policy_scopes(const char *policy) {
+    const char *slash = strrchr(policy, '/');
+    size_t base = slash ? (size_t)(slash-policy) + 1 : 0;
+    for (HostScope *s = grants.scopes; s; s = s->next) {
+        size_t n = *s->path == '/' ? 0 : base;
+        char *joined = malloc(n + strlen(s->path) + 2);
+        if (!joined) return 0;
+        memcpy(joined, policy, n);
+        strcpy(joined+n, *s->path ? s->path : ".");
+        s->full = realpath(joined, NULL);
+        free(joined);
+        if (!s->full || !host_utf8((unsigned char *)s->full, strlen(s->full))) return 0;
+        s->fd = open(s->full, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (s->fd < 0) return 0;
+    }
+    return 1;
+}
+#endif
+
 static int policy_root(const char *policy, int root) {
     const char *path = grants.root[root], *slash = strrchr(policy, '/');
 #ifdef _WIN32
@@ -599,7 +623,7 @@ static const char *read_all(Context *ctx, Frame *f, int fd, const char *shown, i
     if (!h) return "allocation failed";
     *out = (Slot){.kind = text ? TEXT : BYTE_ARRAY, .owner = h};
     while (n <= limit) {
-        if (shiki_rt_poll(ctx)) return "cancelled";
+        if (host_poll(ctx)) return "cancelled";
         if (n == cap) {
             cap = cap*2 < limit+1 ? cap*2 : limit+1;
             Slot *larger = realloc(h->fields, cap);

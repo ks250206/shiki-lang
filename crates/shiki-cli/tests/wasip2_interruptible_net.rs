@@ -448,16 +448,6 @@ fn datagrams_wait_and_close_with_the_other_tasks() {
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         udp.set_read_timeout(Some(LIMIT)).unwrap();
         let datagrams = udp.local_addr().unwrap();
-        let echo = thread::spawn(move || {
-            let mut buf = [0; 16];
-            loop {
-                let (n, from) = udp.recv_from(&mut buf).unwrap();
-                if n == 0 {
-                    break;
-                }
-                udp.send_to(&buf[..n], from).unwrap();
-            }
-        });
         g.file(
             "grants.json",
             &serde_json::json!({
@@ -505,6 +495,16 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Console, Clock
 "#
             .replace("ECHO", &datagrams.to_string()),
         );
+        let echo = thread::spawn(move || {
+            let mut buf = [0; 16];
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                udp.send_to(&buf[..n], from).unwrap();
+            }
+        });
         let mut flags = vec!["-W", "timeout=60000ms"];
         flags.extend(LIMITS);
         assert_eq!(
@@ -524,16 +524,6 @@ fn a_ready_receiver_closes_the_socket_of_the_others() {
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         udp.set_read_timeout(Some(LIMIT)).unwrap();
         let datagrams = udp.local_addr().unwrap();
-        let echo = thread::spawn(move || {
-            let mut buf = [0; 16];
-            loop {
-                let (n, from) = udp.recv_from(&mut buf).unwrap();
-                if n == 0 {
-                    break;
-                }
-                udp.send_to(&buf[..n], from).unwrap();
-            }
-        });
         g.file(
             "grants.json",
             &serde_json::json!({
@@ -587,6 +577,16 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Console, Clock
 "#
             .replace("ECHO", &datagrams.to_string()),
         );
+        let echo = thread::spawn(move || {
+            let mut buf = [0; 16];
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                udp.send_to(&buf[..n], from).unwrap();
+            }
+        });
         // A poll lends each of the 20 pollables a second handle.
         let flags = [
             "-W",

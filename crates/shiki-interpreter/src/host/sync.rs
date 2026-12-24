@@ -3,10 +3,95 @@ mod storage;
 use super::{Control, Result, Value, array, int};
 use crate::{atomic::Atomic, channels};
 use shiki_syntax::{Literal, Span, TUPLE};
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 pub(crate) use storage::Graph;
 use storage::{Item, Node};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Returned when a task or one of its structured ancestors holds every
+/// permit of a gate it is trying to acquire again.
+pub(crate) const REENTRANT_ACQUIRE: &str = "semaphore: re-entrant acquire";
+
+static NEXT_TASK: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Current task id first, then its structured parents.
+    static TASK_CHAIN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn current_task_chain() -> Vec<u64> {
+    TASK_CHAIN.with(|slot| {
+        let mut chain = slot.borrow_mut();
+        if chain.is_empty() {
+            chain.push(NEXT_TASK.fetch_add(1, Ordering::Relaxed));
+        }
+        chain.clone()
+    })
+}
+
+pub(crate) fn child_task_chain(parent: &[u64]) -> Vec<u64> {
+    let mut chain = Vec::with_capacity(parent.len() + 1);
+    chain.push(NEXT_TASK.fetch_add(1, Ordering::Relaxed));
+    chain.extend_from_slice(parent);
+    chain
+}
+
+pub(crate) fn with_task_chain<T>(chain: &[u64], f: impl FnOnce() -> T) -> T {
+    struct Restore(Vec<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TASK_CHAIN.with(|slot| *slot.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    TASK_CHAIN.with(|slot| {
+        let old = std::mem::replace(&mut *slot.borrow_mut(), chain.to_vec());
+        let _restore = Restore(old);
+        f()
+    })
+}
+
+struct Gate {
+    semaphore: Arc<Semaphore>,
+    capacity: usize,
+    holders: Mutex<BTreeMap<u64, usize>>,
+}
+
+impl Gate {
+    fn new(capacity: usize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(capacity)),
+            capacity,
+            holders: Mutex::new(BTreeMap::new()),
+        }
+    }
+    fn acquire_holder(&self, owner: u64) {
+        let mut holders = self.holders.lock().unwrap_or_else(|e| e.into_inner());
+        *holders.entry(owner).or_insert(0) += 1;
+    }
+    fn release_holder(&self, owner: u64) {
+        let mut holders = self.holders.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = holders.get_mut(&owner) {
+            *count -= 1;
+            if *count == 0 {
+                holders.remove(&owner);
+            }
+        }
+    }
+    fn held_by(&self, chain: &[u64]) -> usize {
+        let holders = self.holders.lock().unwrap_or_else(|e| e.into_inner());
+        chain
+            .iter()
+            .map(|id| holders.get(id).copied().unwrap_or(0))
+            .sum()
+    }
+}
 
 pub(super) fn handle<T: Send + Sync + 'static>(v: &Value) -> Arc<T> {
     let Value::Handle(_, a) = v else {
@@ -36,7 +121,7 @@ impl channels::Scheduler for &Control {
 
 pub(crate) struct Cell {
     node: Node,
-    gate: Arc<Semaphore>,
+    gate: Arc<Gate>,
     state: Mutex<Item>,
 }
 
@@ -47,7 +132,7 @@ impl Cell {
         node.attach(&state)?;
         Ok(Self {
             node,
-            gate: Arc::new(Semaphore::new(1)),
+            gate: Arc::new(Gate::new(1)),
             state: Mutex::new(state),
         })
     }
@@ -82,26 +167,39 @@ impl Cell {
 /// may take it next (ADR 0136).
 pub(crate) struct Permit {
     permit: Option<OwnedSemaphorePermit>,
+    gate: Arc<Gate>,
+    owner: u64,
     waits: std::sync::Arc<super::Waits>,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        drop(self.permit.take());
+        if let Some(permit) = self.permit.take() {
+            self.gate.release_holder(self.owner);
+            drop(permit);
+        }
         self.waits.progress();
     }
 }
 
 impl Control {
     pub(crate) fn acquire(&self, gate: &Value) -> std::result::Result<Permit, String> {
-        let gate = Cell::from_handle(gate)
-            .map_or_else(|| handle::<Semaphore>(gate), |cell| cell.gate.clone());
-        let permit = |permit| Permit {
+        let gate =
+            Cell::from_handle(gate).map_or_else(|| handle::<Gate>(gate), |cell| cell.gate.clone());
+        let chain = current_task_chain();
+        let owner = chain[0];
+        let permit = |permit, gate: Arc<Gate>| Permit {
             permit: Some(permit),
+            gate,
+            owner,
             waits: self.waits.clone(),
         };
-        if let Ok(held) = gate.clone().try_acquire_owned() {
-            return Ok(permit(held));
+        if let Ok(held) = gate.semaphore.clone().try_acquire_owned() {
+            gate.acquire_holder(owner);
+            return Ok(permit(held, gate));
+        }
+        if gate.held_by(&chain) >= gate.capacity {
+            return Err(REENTRANT_ACQUIRE.into());
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -113,7 +211,8 @@ impl Control {
         let timed = self.timed();
         runtime.block_on(async {
             let interrupt = self.interrupt();
-            let acquired = gate.acquire_owned();
+            let acquired = gate.semaphore.clone().acquire_owned();
+            let owner_gate = gate.clone();
             tokio::pin!(interrupt, acquired);
             loop {
                 let changed = self.waits.changed();
@@ -123,7 +222,9 @@ impl Control {
                     biased;
                     _ = &mut interrupt => return Err("timeout or cancellation".into()),
                     result = &mut acquired => {
-                        return result.map(permit).map_err(|e| e.to_string());
+                        let held = result.map_err(|e| e.to_string())?;
+                        owner_gate.acquire_holder(owner);
+                        return Ok(permit(held, owner_gate.clone()));
                     }
                     _ = self.waits.deadlock(), if !timed => return Err(super::DEADLOCK.into()),
                     _ = changed => {}
@@ -193,10 +294,10 @@ impl Control {
             "Mutex.new" if !a.is_empty() => {
                 Ok(Value::Handle("Mutex", Arc::new(Cell::new(self, &a[0])?)))
             }
-            "Mutex.new" => Ok(Value::Handle("Mutex", Arc::new(Semaphore::new(1)))),
+            "Mutex.new" => Ok(Value::Handle("Mutex", Arc::new(Gate::new(1)))),
             "Semaphore.new" => Ok(Value::Handle(
                 "Semaphore",
-                Arc::new(Semaphore::new(capacity(&a[0])?)),
+                Arc::new(Gate::new(capacity(&a[0])?)),
             )),
             op if op.starts_with("Watch.") || op.starts_with("Broadcast.") => loop {
                 let ready = self.ready.notified();

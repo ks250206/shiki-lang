@@ -817,6 +817,7 @@ fn package_snapshot(
                 | "std.nn"
                 | "std.science"
                 | "std.hash"
+                | "std.text"
                 | "std.time"
         );
         let facade = if let Some(wasi) = wasm {

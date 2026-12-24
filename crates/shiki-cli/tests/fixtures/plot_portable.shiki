@@ -1,0 +1,20 @@
+// ADR 0388 on every target. WasmGC has no struct update, so this file and
+// std.plot spell structs out.
+import std.plot as p
+
+fn axis(label: String, high: F64) -> p.Axis { p.Axis { label, low: 0.0, high, intervals: 2 } }
+
+fn figure() -> Result[(Int, String, String), String] {
+  let nan = 0.0 / 0.0
+  let line = p.line("\\hat{k}_{n_{1}}", ("", [0.0, 1.0, nan, 1.5, 3.0]), ("", [0.2, 1.4, 0.5, 0.5, 0.9]))
+  let band = p.band(line, [0.1, 1.0, 0.4, 0.4, 0.8], [0.3, 1.8, 0.6, 0.6, 1.0])
+  let bars = p.bar("b", ("", [0.5, 9.0]), ("", [5.0, 1.0])).with_clip()
+  let axes = p.axes(axis("\\frac{\\Delta E}{k_{B}T} \\mathbf{x} \\mathit{y}", 2.0), axis("A_{i}^{j}\\,\\bar{1}\\dot{q}", 1.0), [band, p.trace(bars)])
+  let page = p.scene("\\Omega", p.nature_single(), [p.tile(axes.with_gaps().with_clip())])?
+  let checked = p.panel(axis("x", 2.0), axis("y", 2.0), [line.with_gaps().with_clip()])?
+  Ok((page.marks.len(), p.svg("\\sum", [checked])?, page.to_svg()?))
+}
+
+fn main() effects { Console } {
+  println(figure())
+}

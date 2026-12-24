@@ -14,6 +14,7 @@ mod eis;
 mod evolution;
 pub(crate) mod exact;
 mod formats;
+mod hdf5;
 mod inference;
 mod netcdf;
 mod onnx;
@@ -27,6 +28,7 @@ mod sciformat;
 mod serde;
 mod sparse;
 mod tiff;
+mod unicode;
 use crate::{types::Ty, value::Value as V};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use binary::TextEncoding;
@@ -40,6 +42,7 @@ const PLAYGROUND: bool = cfg!(target_family = "wasm");
 pub(crate) use common::{BYTE_LIMIT, array, bytes};
 pub(crate) use formats::convert;
 use shiki_syntax::{Fallible, Span, TUPLE};
+pub(crate) use unicode::packet as normalization_packet;
 
 /// The linked name of `std.serde.Value`, the result of `Json.parse_value`.
 pub const JSON_VALUE: &str = "std::serde::Value";
@@ -106,6 +109,8 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         "SciFormat" => "sciformat",
         "Digest" => "digest",
         "Bytes" if bytetext::member(member) => "bytetext",
+        // The host operations of `std.text` (ADR 0385).
+        "Bytes" if unicode::member(member) => "unicode",
         "Bytes" | "Hash" | "Uuid" => "binary",
         "Compress" => "compress",
         "Regex" => "pattern",
@@ -367,6 +372,8 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         | "Regex.replace_all"
         | "Regex.replace_expand"
         | "Regex.replace_all_expand" => (vec![Str, Str, Str], Str),
+        "Bytes.normalize" => (vec![Str, Str], Str),
+        "Bytes.is_normalized" => (vec![Str, Str], Bool),
         "Bytes.utf8"
         | "Bytes.to_latin1"
         | "Bytes.to_windows1252"
@@ -454,6 +461,25 @@ fn sciformat_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     let attr = || tup(vec![Str, Str, floats(), Str]);
     let tag = tup(vec![Int, Int, floats(), Str]);
     let dim = || tup(vec![Str, Int, Bool]);
+    // (path, node, type, shape, limits, layout, chunk, filters, attributes,
+    // detail), where an attribute is (name, type, shape, numbers, integers,
+    // texts, detail).
+    let node = || {
+        let ints = || arr(Int);
+        let value = tup(vec![Str, Str, ints(), floats(), ints(), arr(Str), Str]);
+        tup(vec![
+            Str,
+            Str,
+            Str,
+            ints(),
+            ints(),
+            Str,
+            ints(),
+            arr(Str),
+            arr(value),
+            Str,
+        ])
+    };
     Some(match name {
         "SciFormat.tiff_decode" | "SciFormat.tiff_decode_raw" => (
             vec![bytes(), Int],
@@ -569,6 +595,11 @@ fn sciformat_signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
             ],
             bytes(),
         ),
+        "SciFormat.hdf5_inspect" => (vec![bytes()], tup(vec![Int, arr(node())])),
+        "SciFormat.hdf5_decode" => (
+            vec![bytes(), Str],
+            tup(vec![node(), floats(), arr(Int), arr(Str)]),
+        ),
         "SciFormat.unpack" => (vec![bytes(), Str], floats()),
         "SciFormat.unpack_int" => (vec![bytes(), Str], arr(Int)),
         "SciFormat.pack" => (vec![floats(), Str], bytes()),
@@ -605,6 +636,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
         "inference" => inference::call(name, args, span),
         "binary" => binary::call(name, args, span),
         "bytetext" => bytetext::call(name, args, span),
+        "unicode" => unicode::call(name, args, span),
         "compress" => compress::call(name, args, span),
         "calendar" => calendar::call(name, args, span),
         "raster" => raster::call(name, args, span),

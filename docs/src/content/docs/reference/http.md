@@ -9,8 +9,8 @@ description: HTTP/1.1 と HTTP/2 のサーバーとクライアントを Shiki �
 
 | 用途 | 利用できる操作 | 制限 |
 | --- | --- | --- |
-| 応答・ルーティング | `std.http` の Request・Response、`route`、`route_params`、`query` と `wrap`、非同期の `route_async`・`route_params_async`・`wrap_async` | 完全一致と [パス変数](../../guide/http-server/)、順序付きクエリ。`route_params_async` は JavaScript では使えない |
-| HTTP クライアント | `std.web` の request・https・send、接続再利用、非 2xx の本文も取得 | ヘッダーと本文は既定で各 64 KiB、自動リダイレクトなし |
+| 応答・ルーティング・Cookie | `std.http` の Request・Response、`route`、`route_params`、`query` と `wrap`、非同期の `route_async`・`route_params_async`・`wrap_async`、純粋な `CookieJar`・`parse_http_date` | 完全一致と [パス変数](../../guide/http-server/)、順序付きクエリ。`CookieJar` は公開サフィックス一覧を持たないため発行ホスト限定。`route_params_async` は JavaScript では使えない |
+| HTTP クライアント | `std.web` の `request`・`https`・`send`（1 往復・接続再利用）、および設定付きクライアント `client`・`fetch`・`client_request`・`client_https`（リダイレクト・gzip 自動展開・Cookie・明示的プロキシ） | 低水準 API は自動リダイレクトなし。設定付きクライアントは 4 機能すべて既定無効、毎ホップでポリシー照合、`HTTP_PROXY` 等の環境変数は読まない（[ADR 0384](https://github.com/ks250206/shiki-lang/blob/main/specification/0384-http-client-extensions.md)） |
 | HTTP サーバー | `Http.listen`、`Https.listen`、`web.serve`、`web.serve_async`、`web.serve_concurrent`、`web.accept`、`web.respond`、`Http.close`、`Http.shutdown`、`Http.drain`、[`web.serve_until_signal`](../../guide/system/) | 既定はループバック限定。[`http_clients`](../../guide/concurrency/) で接続元を指定可能。HTTP 本文のストリーミングは未対応 |
 | TLS・HTTP/2 | 証明書検証、TLS 終端、ALPN と多重化、`Http2.connect` | 証明書の自動更新とクライアント証明書は未対応 |
 | [WebSocket](../../guide/websocket/) | ws・wss のクライアントとサーバー、テキスト・バイナリの継続送受信 | accept ごとに 1 接続 |

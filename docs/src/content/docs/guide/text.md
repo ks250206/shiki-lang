@@ -106,7 +106,7 @@ None
 | `is_empty()` | 空なら `true` |
 | `starts_with(s)` / `ends_with(s)` / `contains(s)` | 先頭・末尾・部分文字列の一致を判定 |
 
-見た目が同じでも、`"é"` は 1 個、`"e\u{301}"` は 2 個のスカラー値です。文字列の内容は自動で正規化されません。`len()` は数えた個数を文字列に記録し、2 回目からは一定時間で返します。ASCII だけの文字列の `get(i)` も一定時間です。それ以外の文字列の `get(i)` は直前に読んだ位置（または先頭・末尾の近いほう）から数えるため、`for i in 0..<s.len() { s.get(i) }` のように順に読むループは文字列の長さに比例する時間で終わります。離れた位置を読むときは、その距離に比例する時間がかかります。`substring(i, j)` と `s[i..<j]` も同じ位置から数え始めるので、ASCII だけの文字列では取り出す長さに比例する時間で終わります（[ADR 0227](https://github.com/ks250206/shiki-lang/blob/main/specification/0227-shared-text-and-slices.md)）。文字列を別の変数に入れたり関数に渡したりしても、内容はコピーされません。
+見た目が同じでも、`"é"` は 1 個、`"e\u{301}"` は 2 個のスカラー値です。文字列の内容は自動で正規化されません。そろえて比べる方法は[表記の違いをそろえる](#表記の違いをそろえる)で説明します。`len()` は数えた個数を文字列に記録し、2 回目からは一定時間で返します。ASCII だけの文字列の `get(i)` も一定時間です。それ以外の文字列の `get(i)` は直前に読んだ位置（または先頭・末尾の近いほう）から数えるため、`for i in 0..<s.len() { s.get(i) }` のように順に読むループは文字列の長さに比例する時間で終わります。離れた位置を読むときは、その距離に比例する時間がかかります。`substring(i, j)` と `s[i..<j]` も同じ位置から数え始めるので、ASCII だけの文字列では取り出す長さに比例する時間で終わります（[ADR 0227](https://github.com/ks250206/shiki-lang/blob/main/specification/0227-shared-text-and-slices.md)）。文字列を別の変数に入れたり関数に渡したりしても、内容はコピーされません。
 
 Native Core では、UTF-8 で 256 バイトを超える非 ASCII の文字列を位置で読むと、最初の 1 回だけ全体を数えて索引を作ります。`s[i..<j]` と `get(i)` は、それ以降どの位置から読んでも文字列の長さにほとんど影響されません。大きな文字列の一部だけを残した場合、元の文字列は解放されます（[ADR 0354](https://github.com/ks250206/shiki-lang/blob/main/specification/0354-linear-string-positions-and-accumulation.md)）。
 
@@ -135,6 +135,68 @@ fn main() effects { Console } { println(binary(10)) }
 ```
 
 `repeat`、`pad_start` など回数や幅を指定して長い文字列を作る操作には、結果の大きさに [1 MiB の上限](../basics-formatting/)があります。`+`、`f"..."`、`join` にこの上限はありません。
+
+## 表記の違いをそろえる
+
+「が」は 1 文字でも、「か」と濁点の 2 文字でも書けます。画面では同じに見えても、`==` は等しくないと判定します。macOS のファイル名や PDF から取り出した文字列でよく起こる違いです。`std.text` の `nfc` で形をそろえてから比べます。
+
+```shiki title="normalize.shiki"
+import std.text
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let typed = "が"
+  let file_name = "か\u{3099}"
+  println(typed == file_name)
+  println((typed.len(), file_name.len()))
+  println(text.nfc(file_name)? == typed)
+  println(text.is_nfc(file_name))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+false
+(1, 2)
+true
+false
+```
+
+全角と半角、`①` や `㈱` のような文字の違いも無視して検索したいときは、`nfkc` でキーを作ります。
+
+```shiki title="search-key.shiki"
+import std.text
+
+fn key(s: String) -> Result[String, String] {
+  Ok(text.nfkc(s)?.to_lower())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  println(key("ＡＢＣ１２３")? == key("abc123")?)
+  println(text.nfkc("ｶﾞｽ ㈱ ① ㎏ x²")?)
+  println(text.nfc("ｶﾞｽ ㈱ ① ㎏ x²")?)
+  Ok(())
+}
+```
+
+```text title="実行結果"
+true
+ガス (株) 1 kg x2
+ｶﾞｽ ㈱ ① ㎏ x²
+```
+
+`nfkc` と `nfkd` は照合用です。`x²` は `x2` になり、元には戻せません。**元の文字列をこの結果で上書きせず**、キーを別に持たせてください。保存する文字列の形をそろえるなら `nfc` を使います。
+
+| 関数 | 用途 |
+| --- | --- |
+| `text.nfc(s)` / `text.nfd(s)` | 同じ文字を表す表記を、合成した形 / 分解した形にそろえる |
+| `text.nfkc(s)` / `text.nfkd(s)` | 全角・半角や丸数字などの違いも除く。照合や検索のキーに使う |
+| `text.is_nfc(s)` / `is_nfd` / `is_nfkc` / `is_nfkd` | すでにその形なら `true`。長さの上限はない |
+
+- 変換の戻り値は `Result[String, String]` です。入力か結果が UTF-8 で 1 MiB を超えると `Err` になります。
+- 正規化は明示して呼んだときだけ行います。`==`、`Map` のキー、`len()` の結果は変わりません。`Map` のキーをそろえるには、入れるときと引くときの両方で同じ変換を呼びます。
+- 正規化しても大文字と小文字はそろいません。上の `key` のように `to_lower()` を組み合わせます。
+- 文字の表は Unicode 18.0.0 です。`--target js` だけは実行環境の表を使うため、その環境より新しい文字を含むと結果が変わることがあります。Node.js では `process.versions.unicode` で版を確認できます。
+- `wasm-gc` とブラウザ向けライブラリでは、正規化を呼ぶプログラムのビルドは `SHK-B001` になります。詳しくは [ADR 0385](https://github.com/ks250206/shiki-lang/blob/main/specification/0385-unicode-normalization.md) を参照してください。
 
 ## 前後を除き、区切りで分ける
 

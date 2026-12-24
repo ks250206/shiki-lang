@@ -57,6 +57,14 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
   println(await sync.broadcast_recv(rx))
   println(await sync.broadcast_close(bus))
   println(await sync.broadcast_recv(rx))
+
+  let once_ok: sync.Once[Int] = await sync.once[Int]()?
+  println(await sync.once_get_or_init(once_ok, async fn() -> Int effects { Async } { 41 }))
+  println(await sync.once_get_or_init(once_ok, async fn() -> Int effects { Async } { 99 }))
+  let once_try: sync.Once[String] = await sync.once[String]()?
+  println(await sync.once_get_or_try_init(once_try, async fn() -> Result[String, String] effects { Async } { Err("retry") }))
+  println(await sync.once_get_or_try_init(once_try, async fn() -> Result[String, String] effects { Async } { Ok("ready") }))
+  println(await sync.once_get_or_try_init(once_try, async fn() -> Result[String, String] effects { Async } { Ok("stale") }))
   println((a, text, gate, i, w, bus, rx))
   Ok(())
 }

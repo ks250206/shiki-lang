@@ -22,6 +22,8 @@ mod pattern;
 mod raster;
 #[cfg(feature = "science")]
 mod science;
+#[cfg(feature = "unicode")]
+mod unicode;
 #[cfg(feature = "science")]
 use science::{
     fmath, linear,
@@ -86,7 +88,8 @@ pub unsafe extern "C" fn shiki_provider_v1_free(out: *mut Buffer) {
     feature = "exact",
     feature = "formats",
     feature = "compress",
-    feature = "science"
+    feature = "science",
+    feature = "unicode"
 ))]
 mod abi {
     use super::{Buffer, Input};
@@ -192,6 +195,7 @@ provider!("exact", exact, shiki_provider_v1_exact);
 provider!("formats", formats, shiki_provider_v1_formats);
 provider!("binary", binary, shiki_provider_v1_binary);
 provider!("science", science, shiki_provider_v1_science);
+provider!("unicode", unicode, shiki_provider_v1_unicode);
 
 #[cfg(all(test, panic = "unwind"))]
 #[test]
@@ -224,15 +228,20 @@ pub extern "C" fn shiki_provider_v1_alloc(len: usize) -> *mut u8 {
     Box::into_raw(bytes.into_boxed_slice()).cast()
 }
 
-#[cfg(all(
-    feature = "crypto",
-    feature = "pattern",
-    feature = "formats",
-    feature = "calendar",
-    feature = "compress",
-    feature = "raster",
-    feature = "exact",
-    feature = "binary",
-    feature = "science"
+// The packets of the nine first domains need all of them, as before the
+// `unicode` domain, which stands alone.
+#[cfg(any(
+    feature = "unicode",
+    all(
+        feature = "crypto",
+        feature = "pattern",
+        feature = "formats",
+        feature = "calendar",
+        feature = "compress",
+        feature = "raster",
+        feature = "exact",
+        feature = "binary",
+        feature = "science"
+    )
 ))]
 mod packet;

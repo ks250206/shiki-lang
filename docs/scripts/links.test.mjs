@@ -77,7 +77,10 @@ function checkBackendOracle(report) {
     // Ordinary oracle runs and builds can also select Core automatically.
     const otherAutoCore = { interpreter: 10, native: 10, wasm: 13, js: 11 }
     assert.equal(row.autoCore, coreRuns(target) + otherAutoCore[target], target)
-    assert.equal(row.legacySucceeded, 1 + coreRuns(target), target)
+    // ADR 0367 §non-preemption: on wasm, the 2 preemptive-spin cancellation
+    // differential checks run on --pipeline legacy in addition to the oracle.
+    const otherLegacy = { interpreter: 1, native: 1, wasm: 3, js: 1 }
+    assert.equal(row.legacySucceeded, otherLegacy[target] + coreRuns(target), target)
   }
   assert.deepEqual(routes.coreCases.map(c => c.name),
     ['phase1b-branch-guarded-add', 'phase1b-branch-selected-overflow',

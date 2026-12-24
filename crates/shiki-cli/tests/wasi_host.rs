@@ -683,17 +683,32 @@ fn an_empty_read_is_not_the_end_of_input() {
     }
 }
 
-/// The default pipeline reports the scheduler's limit too, instead of handing
-/// the program to the bundled runner, which would only say it has no files.
+/// The default pipeline reports WASI host limits directly, instead of handing
+/// the program to the bundled runner, while `#638` Task.timeout runs on Core.
 #[test]
 fn the_scheduler_limit_is_reported_by_default() {
     for guest in guests() {
+        // `#638` supports Task.timeout directly on the Wasm Core state machine.
+        let timed = "async fn main() effects { Async, Console, FileSystem } {\n  let r = await Task.timeout(1, Fs.read_text(\"f.txt\"))\n  println(r.is_ok())\n}";
+        for target in &TARGETS[1..] {
+            let dir = prepare(&guest, target, timed, FULL);
+            let mut cmd = guest.command(env!("CARGO_BIN_EXE_shiki"));
+            cmd.current_dir(&dir).args([
+                "run",
+                "main.shiki",
+                "--target",
+                target,
+                "--policy",
+                "policy.json",
+            ]);
+            assert_eq!(success(cmd.output().unwrap()).stdout, b"true\n", "{target}");
+        }
         for rest in [
             "",
             "\n  println(Some(1).unwrap_or(2))\n  println(\"ab\".starts_with(\"a\"))",
         ] {
             let source = format!(
-                "// 雪\nasync fn main() effects {{ Async, Console, FileSystem }} {{\n  let r = await Task.timeout(1, Fs.read_text(\"f\")){rest}\n}}"
+                "// 雪\nasync fn main() effects {{ Async, Console, FileSystem }} {{\n  let r = await Fs.lines(\"f\", \"utf-16le\"){rest}\n}}"
             );
             for target in &TARGETS[1..] {
                 for action in ["run", "build"] {
@@ -707,14 +722,14 @@ fn the_scheduler_limit_is_reported_by_default() {
                     assert!(!out.status.success(), "{target} {action}: {out:?}");
                     let d: Value = serde_json::from_slice(&out.stderr).unwrap();
                     assert_eq!(d["code"], "SHK-B001", "{d}");
-                    assert_eq!(
-                        d["message"],
-                        "unsupported WASI Task.timeout: the WASI scheduler only runs tasks, channels and Task.sleep",
-                        "{target} {action}"
+                    let message = d["message"].as_str().unwrap();
+                    assert!(
+                        message.contains("Fs.lines") && message.contains("UTF-8 only"),
+                        "{target} {action}: {d}"
                     );
                     assert_eq!(
                         d["span"]["startByte"],
-                        source.find("Task.timeout").unwrap(),
+                        source.find("Fs.lines").unwrap(),
                         "{d}"
                     );
                 }
@@ -745,11 +760,6 @@ fn unavailable_operations_are_positioned() {
                 "no system temporary directory",
             ),
             ("FileSystem", r#"Fs.lines("f", "utf-16le")"#, "UTF-8 only"),
-            (
-                "FileSystem",
-                r#"Task.timeout(1, Fs.read_text("f"))"#,
-                "WASI scheduler",
-            ),
         ] {
             let source = format!(
                 "// 雪\nasync fn main() effects {{ Async, {effect} }} {{\n  let value = await {call}\n}}"

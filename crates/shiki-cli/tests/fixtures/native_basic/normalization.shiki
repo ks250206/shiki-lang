@@ -1,0 +1,61 @@
+import std.text
+
+// Issue #707. Only characters that have been in Unicode for a long time, so
+// that JavaScript agrees whatever the version of its engine is.
+fn codes(s: String) -> String {
+  s.chars().map(fn(c: Char) { c.to_int().to_string() }).collect().join(" ")
+}
+
+fn shown(r: Result[String, String]) -> String {
+  match r {
+    Ok(s) => codes(s),
+    Err(e) => "Err " + e,
+  }
+}
+
+fn size(r: Result[String, String]) -> String {
+  match r {
+    Ok(s) => s.byte_len().to_string(),
+    Err(e) => "Err " + e,
+  }
+}
+
+fn show(name: String, s: String) effects { Console } {
+  println(format("{}: {}", name, codes(s)))
+  println(format("  {} | {}", shown(text.nfc(s)), text.is_nfc(s)))
+  println(format("  {} | {}", shown(text.nfd(s)), text.is_nfd(s)))
+  println(format("  {} | {}", shown(text.nfkc(s)), text.is_nfkc(s)))
+  println(format("  {} | {}", shown(text.nfkd(s)), text.is_nfkd(s)))
+}
+
+fn main() effects { Console } {
+  show("empty", "")
+  show("ascii", "Shiki 2026\n\u{0}\u{7F}")
+  show("voiced", "が")
+  show("voiced, two characters", "か\u{3099}")
+  show("semi-voiced", "は\u{309A}ぱ")
+  show("full-width", "ＡＢＣ１２３！")
+  show("half-width kana", "ｶﾞｷﾞﾊﾟｱｰ")
+  show("hangul", "각가")
+  show("hangul jamo", "\u{1100}\u{1161}\u{11A8}")
+  show("compatibility", "①㍿ﬁ²")
+  show("mark order", "a\u{301}\u{323}")
+  show("singleton", "\u{212B}\u{2126}")
+  show("composition exclusion", "\u{0958}")
+  show("supplementary", "𝐀🍎𠮷")
+  show("longest", "\u{FDFA}")
+
+  // Normalization is explicit.
+  let one = "が"
+  let two = "か\u{3099}"
+  println([one == two, text.nfc(one) == text.nfc(two), text.nfkc("ｶﾞ") == Ok("ガ")])
+  println([one.len(), two.len(), Map.new().insert(one, 1).insert(two, 2).len()])
+
+  // 1 MiB of UTF-8, both for the input and for the result.
+  let full = "a".repeat(1048576)
+  println([size(text.nfc(full)), size(text.nfkd(full + "a"))])
+  println([size(text.nfkd("\u{FDFA}".repeat(31775))), size(text.nfkd("\u{FDFA}".repeat(31776)))])
+  println([size(text.nfkc("\u{FDFA}".repeat(349525))), size(text.nfd("\u{FDFA}".repeat(349525)))])
+  println([size(text.nfkc("𝐀".repeat(262144))), size(text.nfkc("𝐀".repeat(262144) + "a"))])
+  println([text.is_nfc(full + "が"), text.is_nfd(full + "が"), text.is_nfkd("\u{FDFA}".repeat(349525) + "\u{FDFA}")])
+}

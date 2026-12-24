@@ -9,6 +9,15 @@ import std.image
 import std.bytes
 
 pub enum ExportFormat { Svg, Pdf, Eps, Png, Tiff, Jpeg, Bmp }
+/// Color space for vector PDF and EPS export.
+pub enum ColorSpace { Rgb, Cmyk }
+
+/// Options for `encode_options`. Defaults match `encode`.
+pub struct ExportOptions {
+  pub dpi: Int = 600,
+  pub color_space: ColorSpace = Rgb,
+  pub fonts: Option[Fonts] = None,
+}
 pub fn format(path: String) -> Result[ExportFormat, String] {
   let components = path.to_lower().split("/")
   let parts = components[components.len() - 1].split(".")
@@ -63,14 +72,171 @@ pub fn encode(page: plot.Scene, kind: ExportFormat, dpi: Int) -> Result[bytes.By
 }
 
 /// Use explicitly supplied embeddable static TrueType programs for both weights.
+/// Italic spans are slanted. `encode_with` takes true italics and more families.
 pub fn with_fonts(page: plot.Scene, kind: ExportFormat, dpi: Int, regular: bytes.Bytes, bold: bytes.Bytes) -> Result[bytes.Bytes, String] {
   if kind == Svg {
     return Err("set the SVG font family on the scene")
   }
   plot.validate_scene(page)?
-  let normal = truetype.load(regular, fonts.characters(page, false))?
+  let mut normal = truetype.load(regular, fonts.characters(page, false))?
   let strong = truetype.load(bold, fonts.characters(page, true))?
-  render(page, kind, dpi, [normal, strong])
+  // Regular also covers what the bold face lacks.
+  let mut lacking = ""
+  for ch in fonts.characters(page, true).chars() {
+    if !strong.glyphs.iter().any(fn(g: fonts.Glyph) { g.code == ch.to_int() }) { lacking += ch.to_string() }
+  }
+  if lacking != "" { normal = truetype.load(regular, fonts.characters(page, false) + lacking)? }
+  render(page, kind, dpi, [normal, fonts.Face { bold: true, ..strong }])
+}
+
+/// Embeddable static TrueType programs of one family. An italic span without
+/// an italic face is slanted from the upright face of the same weight.
+pub struct FontFamily {
+  pub regular: bytes.Bytes,
+  pub bold: Option[bytes.Bytes] = None,
+  pub italic: Option[bytes.Bytes] = None,
+  pub bold_italic: Option[bytes.Bytes] = None,
+}
+
+/// Font families of an export. Without `sans`, bundled Plate Sans is used. A
+/// missing `serif` or `mono` is set in sans. Fallback families are searched in
+/// order for characters the requested family lacks.
+pub struct FontSet {
+  pub sans: Option[FontFamily] = None,
+  pub serif: Option[FontFamily] = None,
+  pub mono: Option[FontFamily] = None,
+  pub fallback: Array[FontFamily] = [],
+}
+
+/// Checked fonts. Load them once and reuse them for measuring and export.
+pub struct Fonts { sources: Array[truetype.Source] }
+
+/// Bundled Plate Sans in regular and bold, the fonts `encode` uses.
+pub fn default_fonts() -> Result[Fonts, String] {
+  Ok(Fonts { sources: [truetype.bundled(false)?, truetype.bundled(true)?] })
+}
+
+/// Check the tables of every program in a font set. The outline of a
+/// character is checked when it is first used, by measuring and export alike.
+pub fn load_fonts(set: FontSet) -> Result[Fonts, String] {
+  let mut families: Array[(String, FontFamily)] = []
+  if let Some(f) = set.sans { families = families.push(("sans", f)) }
+  if let Some(f) = set.serif { families = families.push(("serif", f)) }
+  if let Some(f) = set.mono { families = families.push(("mono", f)) }
+  for i in 0..<set.fallback.len() { families = families.push(("fallback" + i.to_string(), set.fallback[i])) }
+  let mut sources = if set.sans.is_none() { default_fonts()?.sources } else { [] }
+  for (name, f) in families {
+    for (data, bold, italic) in [(Some(f.regular), false, false), (f.bold, true, false), (f.italic, false, true), (f.bold_italic, true, true)] {
+      if let Some(program) = data { sources = sources.push(truetype.custom(program, name, bold, italic)?) }
+    }
+  }
+  Ok(Fonts { sources })
+}
+
+/// `encode` with loaded fonts. PDF embeds the faces the page uses. SVG names
+/// the families only, so the viewer supplies its fonts.
+pub fn encode_with(page: plot.Scene, kind: ExportFormat, dpi: Int, set: Fonts) -> Result[bytes.Bytes, String] {
+  if kind == Svg {
+    return encode(page, kind, dpi)
+  }
+  plot.validate_scene(page)?
+  render(page, kind, dpi, truetype.select(set.sources, fonts.labels(page), kind != Pdf, kind == Pdf)?)
+}
+
+/// Export with explicit options such as CMYK vector output and loaded fonts.
+pub fn encode_options(page: plot.Scene, kind: ExportFormat, opts: ExportOptions) -> Result[bytes.Bytes, String] {
+  let cmyk = opts.color_space == Cmyk
+  if cmyk && kind != Pdf && kind != Eps {
+    return Err("CMYK color space is only supported for PDF and EPS")
+  }
+  if kind == Svg {
+    return encode(page, Svg, opts.dpi)
+  }
+  plot.validate_scene(page)?
+  match (kind, opts.fonts) {
+    (Pdf, Some(set)) => {
+      let faces = truetype.select(set.sources, fonts.labels(page), false, true)?
+      if cmyk { vector.pdf_cmyk(page, faces) } else { vector.pdf(page, faces) }
+    },
+    (Pdf, None) => {
+      let regular = truetype.subset(false, fonts.characters(page, false))?
+      let bold = truetype.subset(true, fonts.characters(page, true))?
+      if cmyk { vector.pdf_cmyk(page, [regular, bold]) } else { vector.pdf(page, [regular, bold]) }
+    },
+    (Eps, Some(set)) => {
+      let faces = truetype.select(set.sources, fonts.labels(page), true, false)?
+      if cmyk { vector.eps_cmyk(page, faces) } else { vector.eps(page, faces) }
+    },
+    (Eps, None) => {
+      let faces = fonts.defaults()?
+      if cmyk { vector.eps_cmyk(page, faces) } else { vector.eps(page, faces) }
+    },
+    (_, Some(set)) => encode_with(page, kind, opts.dpi, set),
+    (_, None) => encode(page, kind, opts.dpi),
+  }
+}
+
+/// `rasterize` with loaded fonts.
+pub fn rasterize_with(page: plot.Scene, dpi: Int, set: Fonts) -> Result[image.Image, String] {
+  plot.validate_scene(page)?
+  bitmap.rasterize(page, dpi, truetype.select(set.sources, fonts.labels(page), true, false)?)
+}
+
+/// Text size in points. `width` is the sum of the glyph advances. `ascent` and
+/// `descent` are the distances from the baseline to the top and bottom of the
+/// used font faces, including raised and lowered spans. Both are positive
+/// for ordinary text.
+pub struct TextMetrics { pub width: F64, pub ascent: F64, pub descent: F64 }
+impl TextMetrics {
+  pub fn height(self: Self) -> F64 { self.ascent + self.descent }
+}
+
+fn line(text: plot.StyledText, set: Fonts, outlines: Bool) -> Result[(fonts.Line, Array[fonts.Face]), String] {
+  plot.validate_text(text)?
+  let faces = truetype.select(set.sources, [text], outlines, false)?
+  Ok((fonts.layout(text, faces)?, faces))
+}
+
+/// Measure spans on one line, in sans, with the positions the PDF, EPS and
+/// bitmap writers use. Text without characters measures zero.
+pub fn measure_text(spans: Array[plot.Span], set: Fonts) -> Result[TextMetrics, String] {
+  measure_label(plot.Text { transform: plot.translate(0.0, 0.0), font: "sans-serif", anchor: "start", spans }.styled(), set)
+}
+
+/// `measure_text` with bundled Plate Sans. Prefer a shared `default_fonts()`
+/// when measuring many labels.
+pub fn measure_text_default(spans: Array[plot.Span]) -> Result[TextMetrics, String] { measure_text(spans, default_fonts()?) }
+
+/// Measure a label with its font families. Use `text.styled()` for a `Text`.
+/// The size is in the label's own frame and ignores its transform and anchor.
+pub fn measure_label(text: plot.StyledText, set: Fonts) -> Result[TextMetrics, String] {
+  let (placed, faces) = line(plot.StyledText { transform: plot.translate(0.0, 0.0), anchor: "start", ..text }, set, false)?
+  let mut ascent = -1e9
+  let mut descent = -1e9
+  for run in placed.runs {
+    let face = faces[run.face]
+    ascent = ascent.max(face.ascent * run.size / 1000.0 - run.transform.y)
+    descent = descent.max(run.transform.y - face.descent * run.size / 1000.0)
+  }
+  Ok(if ascent == -1e9 { TextMetrics { width: placed.width, ascent: 0.0, descent: 0.0 } } else { TextMetrics { width: placed.width, ascent, descent } })
+}
+
+/// Bounds of the glyph outlines on the page, after transform and anchor.
+/// None means the label draws nothing.
+pub fn label_bounds(text: plot.StyledText, set: Fonts) -> Result[Option[plot.Rect], String] {
+  let (placed, _faces) = line(text, set, true)?
+  let mut box: Option[(F64, F64, F64, F64)] = None
+  for run in placed.runs {
+    for shape in fonts.outline(run) {
+      for path in shape.contours {
+        for p in path {
+          let (left, top, right, bottom) = box.unwrap_or((p.x, p.y, p.x, p.y))
+          box = Some((left.min(p.x), top.min(p.y), right.max(p.x), bottom.max(p.y)))
+        }
+      }
+    }
+  }
+  Ok(box.map(fn(b: (F64, F64, F64, F64)) { plot.Rect { x: b.0, y: b.1, w: b.2 - b.0, h: b.3 - b.1 } }))
 }
 
 pub fn pdf(page: plot.Scene) -> Result[bytes.Bytes, String] {
@@ -79,7 +245,15 @@ pub fn pdf(page: plot.Scene) -> Result[bytes.Bytes, String] {
   let bold = truetype.subset(true, fonts.characters(page, true))?
   vector.pdf(page, [regular, bold])
 }
+/// PDF 1.4 in `/DeviceCMYK` color space with bundled Plate Sans.
+pub fn pdf_cmyk(page: plot.Scene) -> Result[bytes.Bytes, String] {
+  encode_options(page, Pdf, ExportOptions { color_space: Cmyk, .. })
+}
 pub fn eps(page: plot.Scene) -> Result[bytes.Bytes, String] { vector.eps(page, fonts.defaults()?) }
+/// EPS Level 2 in CMYK color space (`setcmykcolor` and 4-channel `colorimage`).
+pub fn eps_cmyk(page: plot.Scene) -> Result[bytes.Bytes, String] {
+  encode_options(page, Eps, ExportOptions { color_space: Cmyk, .. })
+}
 pub fn png(page: plot.Scene, dpi: Int) -> Result[bytes.Bytes, String] { bitmap.png(rasterize(page, dpi)?, dpi) }
 pub fn tiff(page: plot.Scene, dpi: Int) -> Result[bytes.Bytes, String] { bitmap.tif(rasterize(page, dpi)?, dpi) }
 pub fn jpeg(page: plot.Scene, dpi: Int) -> Result[bytes.Bytes, String] { bitmap.jpeg(rasterize(page, dpi)?, dpi) }

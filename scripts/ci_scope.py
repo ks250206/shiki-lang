@@ -198,10 +198,11 @@ def classify(event, paths, examples=frozenset()):
 
     # Enforce DAG & main-parity invariants:
     # - gpu depends on selfhost-bootstrap.
+    # - wac (interop) reuses prebuilt CLI & test archive from linux-test-build (selfhost).
     # - platform_native depends on wasi-artifacts (which runs when rust=true).
     # - selfhost/runtime changes can affect conformance.json & docs/scripts/links.test.mjs
     #   (checkBackendOracle & compiler/signatures.shiki) enforced by pages on main.
-    if flags["gpu"]:
+    if flags["gpu"] or flags["interop"]:
         flags["selfhost"] = True
     if flags["selfhost"]:
         flags["guide"] = True

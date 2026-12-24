@@ -772,7 +772,10 @@ fn runtime_source(modules: &Modules) -> String {
         writeln!(
             out,
             "mod suggest {{\n{}\n}}\nmod types {{ pub(crate) const FILE_METADATA: &str = {:?}; }}",
-            include_str!("../../shiki-syntax/src/suggest.rs"),
+            include_str!("../../shiki-syntax/src/suggest.rs").replace(
+                "#[path = \"normalization.rs\"]\npub mod normalization;\n",
+                ""
+            ),
             crate::types::FILE_METADATA
         )
         .unwrap();
@@ -790,7 +793,7 @@ fn runtime_source(modules: &Modules) -> String {
         );
     }
     if !modules.standard.is_empty() {
-        out.push_str("pub mod standard { mod common {\n");
+        out.push_str("pub mod standard { const PLAYGROUND: bool = false; mod common {\n");
         out.push_str(include_str!("standard/common.rs"));
         out.push_str("} use common::*;\n");
         if modules.files {
@@ -816,10 +819,11 @@ fn runtime_source(modules: &Modules) -> String {
         if modules.standard.contains("sciformat") {
             writeln!(
                 out,
-                "mod tiff {{\n{}\n}}\nmod parquet {{\n{}\n}}\nmod netcdf {{\n{}\n}}",
+                "mod tiff {{\n{}\n}}\nmod parquet {{\n{}\n}}\nmod netcdf {{\n{}\n}}\nmod hdf5 {{\n{}\n}}",
                 include_str!("standard/tiff.rs"),
                 include_str!("standard/parquet.rs"),
-                include_str!("standard/netcdf.rs")
+                include_str!("standard/netcdf.rs"),
+                include_str!("standard/hdf5.rs")
             )
             .unwrap();
         }
@@ -849,6 +853,8 @@ fn runtime_source(modules: &Modules) -> String {
                 "random" => include_str!("standard/random.rs"),
                 "digest" => include_str!("standard/digest.rs"),
                 "serde" => include_str!("standard/serde.rs"),
+                // The tables are not part of generated Rust (ADR 0385).
+                "unicode" => include_str!("standard/unicode_absent.rs"),
                 // RustCrypto in place of the interpreter's aws-lc (ADR 0182).
                 "crypto" => include_str!("standard/crypto_portable.rs"),
                 _ => unreachable!(),
@@ -970,6 +976,39 @@ impl Checked<'_> {
             })
     }
 
+    /// Whether code outside `std.text` normalizes text. The checker records
+    /// the feature for every program that imports the module (ADR 0385).
+    fn normalizes(&self) -> bool {
+        let normalizing = |name: &str| {
+            crate::standard::runtime(name) == Some("unicode")
+                || name.strip_prefix("std::text::").is_some_and(|f| {
+                    let form = f.strip_prefix("is_").unwrap_or(f);
+                    matches!(form, "nfc" | "nfd" | "nfkc" | "nfkd")
+                })
+        };
+        let found = |e: &Expr| {
+            e.any(&mut |x: &Expr| match &x.kind {
+                ExprKind::Call(n, _) => normalizing(&n.text),
+                ExprKind::Var(n) => normalizing(&n.text),
+                _ => false,
+            })
+        };
+        self.program
+            .functions
+            .iter()
+            .filter(|f| !f.name.text.starts_with("std::text::"))
+            .chain(self.program.impls.iter().flat_map(|i| &i.methods))
+            .chain(self.globals.inherited.iter().map(|(_, _, f)| *f))
+            .any(|f| {
+                f.requires
+                    .iter()
+                    .chain(&f.ensures)
+                    .chain(&f.decreases)
+                    .chain([&f.body])
+                    .any(found)
+            })
+    }
+
     /// Only these closed, compiler-selected runtime features need Cargo.
     pub fn runtime_features(&self) -> Vec<&'static str> {
         // Only modules with external standalone dependencies need Cargo features.
@@ -996,7 +1035,7 @@ impl Checked<'_> {
                         | "random"
                         | "digest"
                         | "serde"
-                )
+                ) && (name != "unicode" || self.normalizes())
             })
             .collect();
         features.sort_unstable();

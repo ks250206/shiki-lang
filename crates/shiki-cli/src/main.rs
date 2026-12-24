@@ -3131,6 +3131,27 @@ fn execute(
     } else {
         (None, sources.as_slice())
     };
+    // The package can have files that `sources` does not: the provider form of
+    // a module and what that imports. No source text can show those.
+    #[cfg(not(target_family = "wasm"))]
+    let packaged = |mut d: Diagnostic| {
+        let place = |span: Span| {
+            let (path, _) = core_sources.get(span.file)?;
+            let file = sources.iter().position(|(p, _)| p == path)?;
+            Some(Span { file, ..span })
+        };
+        d.span = place(d.span).unwrap_or_default();
+        if let Some(bt) = &mut d.backtrace {
+            bt.frames.retain_mut(|f| match place(f.span) {
+                Some(span) => {
+                    f.span = span;
+                    true
+                }
+                None => false,
+            });
+        }
+        located(d)
+    };
     // Before any side effect: --pipeline core refuses what the Core IR path
     // cannot run yet instead of falling back silently (ADR 0262).
     if matches!(cmd, "run" | "build") {
@@ -3166,6 +3187,9 @@ fn execute(
                 }
                 checked.run(&mut io::stdout().lock()).map_err(located)?;
                 return Ok(ExitCode::SUCCESS);
+            }
+            Err(d) if specialized.is_some() => {
+                return Ok(report_with_sources(sources, packaged(d), json));
             }
             Err(d) => return Ok(report_with_sources(sources, located(d), json)),
         };
@@ -3220,7 +3244,10 @@ fn execute(
             }
         }
         pipeline::timings(cmd, &timings);
-        result.map_err(located)?;
+        result.map_err(|d| match specialized {
+            Some(_) => packaged(d),
+            None => located(d),
+        })?;
         return Ok(ExitCode::SUCCESS);
     }
     // The interpreter's Core path (ADR 0263): lowered, verified and compiled
@@ -3229,21 +3256,27 @@ fn execute(
     if cmd == "run" && matches!(target, None | Some("interpreter")) {
         #[cfg(not(target_family = "wasm"))]
         if let Some(verified) = &specialized {
-            let vm = shiki_interpreter::ir::compile(verified)
-                .map_err(|u| u.diagnostic(str::to_owned))?;
-            let main = vm
-                .function("main")
-                .or_else(|| vm.function("@::main"))
-                .ok_or_else(|| {
-                    Diagnostic::new("SHK-B001", Span::default(), "missing main function")
-                })?;
-            pipeline::enter_direct(cmd, "interpreter");
-            vm.run_entry(
-                main,
-                verified.program().functions[main.0].signature.item.span,
-            )
-            .map_err(located)?;
-            return Ok(ExitCode::SUCCESS);
+            // `auto` runs a program with other providers on the evaluator.
+            match pipeline::prepare(cmd, "interpreter", || {
+                shiki_interpreter::ir::compile(verified)
+            }) {
+                Ok(Some(vm)) => {
+                    let main = vm
+                        .function("main")
+                        .or_else(|| vm.function("@::main"))
+                        .ok_or_else(|| {
+                            Diagnostic::new("SHK-B001", Span::default(), "missing main function")
+                        })?;
+                    vm.run_entry(
+                        main,
+                        verified.program().functions[main.0].signature.item.span,
+                    )
+                    .map_err(packaged)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Ok(None) => {}
+                Err(d) => return Ok(report_with_sources(sources, packaged(d), json)),
+            }
         }
         match pipeline::interpreter(cmd, &checked, policy_file.is_some()) {
             Ok(Some(main)) => {

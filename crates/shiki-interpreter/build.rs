@@ -22,6 +22,7 @@ fn main() {
             "sequence.c",
             "startup.c",
             "parallel.c",
+            "jobs.c",
         ] {
             println!("cargo:rerun-if-changed=../shiki-rt/c/{file}");
         }
@@ -57,7 +58,11 @@ fn main() {
                 "SHIKI_EXPECTED_ABI",
                 shiki_rt::SHIKI_RT_ABI_VERSION.to_string().as_str(),
             )
-            .file(path)
+            .file(&path)
             .compile("shiki_values");
+        // ADR 0376. Child processes start and end as in native programs.
+        let path = path.with_file_name("jobs.c");
+        std::fs::write(&path, shiki_rt::io::jobs_source()).unwrap();
+        cc::Build::new().file(path).compile("shiki_jobs");
     }
 }

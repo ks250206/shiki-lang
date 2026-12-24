@@ -1,0 +1,24 @@
+// #685, ADR 0376. The program ends while its child still runs.
+import std.process as process
+
+async fn main() -> Result[Int, String] effects { Async, Clock, FileSystem, Process, Console } {
+  let run = process.command("/bin/sh").with_args(["-c", "trap '' HUP INT TERM; sleep 60 & echo $$ $! ready; wait; sleep 60"])
+  let child = await process.start(run, process.to_file("pids"))?
+  while !(await Fs.read_text("runs/pids")?.contains("ready")) { await Task.sleep(5)? }
+  println("ready")
+  match await Fs.read_text("how")? {
+    "return" => {
+      return Ok(0)
+    },
+    "error" => {
+      return Err("stopped")
+    },
+    "exit" => { await Cli.exit(9) },
+    "trap" => {
+      let empty: Array[Int] = []
+      println(empty[0])
+    },
+    _ => {},
+  }
+  await child.wait()
+}

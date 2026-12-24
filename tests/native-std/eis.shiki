@@ -4,7 +4,8 @@ fn run() -> Result[Unit, String] effects { Console } {
   let text = "frequency_hz,real_ohm,imag_ohm\n10,9.92079207920792,-0.792079207920792\n100,6,-4\n1000,2.07920792079208,-0.792079207920792\n"
   let s = eis.analyze(text, false)
   println(s?.points.len())
-  println(eis.point(eis.Row { frequency_hz: 100.0, real_ohm: 6.0, imag_ohm: -4.0 })?)
+  let p = eis.point(eis.Row { frequency_hz: 100.0, real_ohm: 3.0, imag_ohm: -4.0 })?
+  println((p.frequency_hz, p.real_ohm, p.imag_ohm, p.nyquist_y_ohm, p.magnitude_ohm, (p.phase_deg - (-53.13010235415598)).abs() < 1e-12))
   let rows = [
     eis.Row { frequency_hz: 10.0, real_ohm: 9.92079207920792, imag_ohm: -0.792079207920792 },
     eis.Row { frequency_hz: 100.0, real_ohm: 6.0, imag_ohm: -4.0 },

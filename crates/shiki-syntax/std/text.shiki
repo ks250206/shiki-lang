@@ -573,3 +573,25 @@ pub fn natural_compare(a: String, b: String) -> Int {
   }
   if i < ac.len() { 1 } else if j < bc.len() { -1 } else { 0 }
 }
+
+// Unicode normalization (ADR 0385). It is always explicit: `==`, the keys of
+// `Map` and `len()` compare and count the characters as written. A
+// conversion returns `Err` when its input or its result exceeds 1 MiB of
+// UTF-8. NFKC and NFKD lose information (`①` becomes `1`), so use them for a
+// matching key and keep the original text.
+pub fn nfc(s: String) -> Result[String, String] { Bytes.normalize(s, "NFC") }
+
+pub fn nfd(s: String) -> Result[String, String] { Bytes.normalize(s, "NFD") }
+
+pub fn nfkc(s: String) -> Result[String, String] { Bytes.normalize(s, "NFKC") }
+
+pub fn nfkd(s: String) -> Result[String, String] { Bytes.normalize(s, "NFKD") }
+
+// Whether the conversion would return `s` unchanged, for a text of any size.
+pub fn is_nfc(s: String) -> Bool { Bytes.is_normalized(s, "NFC").unwrap() }
+
+pub fn is_nfd(s: String) -> Bool { Bytes.is_normalized(s, "NFD").unwrap() }
+
+pub fn is_nfkc(s: String) -> Bool { Bytes.is_normalized(s, "NFKC").unwrap() }
+
+pub fn is_nfkd(s: String) -> Bool { Bytes.is_normalized(s, "NFKD").unwrap() }

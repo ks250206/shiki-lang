@@ -37,6 +37,7 @@ effects, external image references and unsupported containers. It is not a
 general SVG round-trip reader. The importer accepts at most 8 MiB of input,
 65,536 marks and 1,048,576 path points across the document. These limits
 include sampled arcs, gradient rings and separate fill and stroke marks.
+[ADR 0388](0388-plot-accessors-limits-mathtext-preview.md) raises them.
 
 ## Coordinates and marks
 
@@ -130,9 +131,20 @@ The Plate Sans Regular and Bold data and flattened outlines come from
 `crates/shiki-syntax/std/plot/FONT-LICENSE.txt`. Only export modules import
 the font tables. SVG uses the scene's font family. The binary writers use
 Plate Sans by default and return an error for missing glyphs.
+
+`scripts/build_plate_sans.py` rebuilds both tables from Liberation Sans 2.1.5,
+checked by SHA-256. It reproduces the original b959f79 data byte for byte from
+the original character list. Issue #698 extended the list with the missing 21
+uppercase Greek letters, so all 24 are present. U+2225, U+27E8 and U+27E9 have
+no glyph in Liberation Sans and stay unsupported. ADR 0387 adds more symbols,
+including a derived U+207B.
+
+[ADR 0387](0387-plot-export-fonts-and-primitives.md) adds text measurement, font
+families with true italics and fallback fonts.
+
 `with_fonts` accepts two trusted, embeddable static TrueType fonts. The
 loader checks Unicode platform and encoding pairs for cmap formats 4 and
-12, accepts BMP characters and bounds table reads. Composite expansion
+12 and bounds table reads. Composite expansion
 allows six levels, 64 children per node and 256 visits per root. The PDF
 writer embeds supplied programs whole to respect no-subsetting flags.
 
