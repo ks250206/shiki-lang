@@ -1,0 +1,13 @@
+import std.numpy
+import std.text
+
+// The interpreter takes the numerical route of ADR 0385 here.
+fn main() effects { Console } {
+  let x = Tensor[F64, 2]([1.0, 2.0])
+  println(x.sum())
+  println(text.is_nfc("が"))
+  println(text.is_nfkc("①"))
+  println(text.nfc("か\u{3099}"))
+  println(text.nfkd("ｶﾞ"))
+  println(text.nfkd("\u{FDFA}".repeat(31776)))
+}

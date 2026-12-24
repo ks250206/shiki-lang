@@ -294,16 +294,29 @@ impl From<Diagnostic> for Failure {
 
 /// Preserve the loader's qualified names, including implicit modules, and the
 /// original text before host-only source transformations.
-fn snapshot(sources: &[(String, String)]) -> Fallible<String> {
+fn snapshot(sources: &[(String, String)]) -> Fallible<(String, Option<usize>)> {
+    // Stage 2 does not know the host operations of std.text. In the provider
+    // form, only a library that normalizes reaches a provider (ADR 0385).
+    let mut sources = sources.to_vec();
+    let text = sources.iter().position(|(key, _)| key == "std.text");
+    if let Some(index) = text {
+        use shiki_compiler::compiler_host::provider_source;
+        sources[index].1 = provider_source("std.text").unwrap().into();
+        for name in ["std.octets", "std.wire"] {
+            if !sources.iter().any(|(key, _)| key == name) {
+                sources.push((name.into(), provider_source(name).unwrap().into()));
+            }
+        }
+    }
     let mut fields = Vec::new();
-    for (key, source) in sources {
+    for (key, source) in &sources {
         if source.contains('\0') {
             return Err(error("invalid library source"));
         }
         let (name, local) = key.split_once('\0').unwrap_or((key, ""));
         fields.extend([name, local, source]);
     }
-    Ok(fields.join("\0"))
+    Ok((fields.join("\0"), text))
 }
 
 /// Read the contract before the program, whose imports can need it.
@@ -347,11 +360,16 @@ pub fn contract(
     }
     let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
     let failed = |problems: Vec<_>| Ok(contract_failed(&problems, files, json));
-    let snapshot = snapshot(sources)?;
+    let (snapshot, text) = snapshot(sources)?;
     let emit = |stage: &str, data: &str| {
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
-        emit_snapshot(command, data).inspect_err(|d| {
-            crate::pipeline::unsupported("build", "component", d);
+        emit_snapshot(command, data).map_err(|mut d| {
+            crate::pipeline::unsupported("build", "component", &d);
+            // The caller has the other form of this module.
+            if text == Some(d.span.file) {
+                d.span = Span::default();
+            }
+            d
         })
     };
     let modules = contract.modules().collect::<Vec<_>>().join(" ");
@@ -395,17 +413,24 @@ pub fn component(
     if path == input {
         return Err(error("refusing to overwrite source").into());
     }
-    let snapshot = snapshot(sources)?;
+    let (snapshot, text) = snapshot(sources)?;
     let path = path.to_str().ok_or_else(|| error("invalid library path"))?;
     let report =
-        emit_component(program, checked, &snapshot, target, path, json).inspect_err(|failure| {
-            let problems = match failure {
-                Failure::Checked(problems) => problems.as_slice(),
-                Failure::Emitted(d) => std::slice::from_ref(d),
+        emit_component(program, checked, &snapshot, target, path, json).map_err(|mut failure| {
+            let problems = match &mut failure {
+                Failure::Checked(problems) => problems.as_mut_slice(),
+                Failure::Emitted(d) => std::slice::from_mut(d),
             };
             if let Some(d) = problems.iter().find(|d| d.code == "SHK-B001") {
                 crate::pipeline::unsupported("build", target, d);
             }
+            // The caller has the other form of this module.
+            if let Failure::Emitted(d) = &mut failure
+                && text == Some(d.span.file)
+            {
+                d.span = Span::default();
+            }
+            failure
         })?;
     crate::pipeline::enter_direct("build", target);
     let bytes = std::fs::metadata(path).map_err(|e| error(e.to_string()))?;

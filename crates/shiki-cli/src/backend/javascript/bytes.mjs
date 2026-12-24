@@ -86,6 +86,14 @@ function byteMethod(op, value, span) {
     return ok(btoa(raw));
   } catch (e) { return err(e.message); }
 }
+// The host operations of std.text (ADR 0385).
+function normalizeText(op, [s, form], span) {
+  const err = message => variant("Err", [message], span);
+  if (!NORMAL_FORMS.includes(form)) return err("unknown normalization form");
+  if (op === "Bytes.is_normalized") return variant("Ok", [isNormalized(s, form)], span);
+  const text = normalized(s, form);
+  return text === null ? err("normalization input or output exceeds 1 MiB") : variant("Ok", [text], span);
+}
 // The WHATWG encoders of encoding_rs, built by inverting the platform's
 // decoders: each code point takes its first byte sequence, and Shift_JIS
 // skips the NEC-selected IBM duplicates (pointers 8272..8835).

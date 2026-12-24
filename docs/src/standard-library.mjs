@@ -146,7 +146,7 @@ const descriptions = {
   spectroscopy: ['eis', '非推奨。Edition 2026 では維持します。新規コードでは shiki-ext/matlib の matlib.spectroscopy を使ってください。ピーク形状（Gaussian/Lorentzian/擬 Voigt/GL 積/Doniach–Šunjić）、Shirley 背景、XRD 面間隔・hkl 生成と XYZ 解析。'],
   xps: ['xps', '非推奨。Edition 2026 では維持します。新規コードでは shiki-ext/matlib の matlib.xps を使ってください。XPS スペクトルの VAMAS・CSV 読み込み、Shirley・Tougaard 背景、ダブレットの当てはめ、相対感度係数による定量と図。'],
   crystal: ['crystal', '非推奨。Edition 2026 では維持します。新規コードでは shiki-ext/matlib の matlib.crystal を使ってください。CIF の読み込み、230 空間群の対称操作と原子位置の展開、周期境界を含む原子間距離、消滅則と多重度つきの反射、構造因子と粉末回折強度。'],
-  text: ['text', 'ケース変換、東アジア表示幅、折り返し、Levenshtein 距離、行差分と自然順比較。'],
+  text: ['text', 'ケース変換、Unicode 正規化（NFC・NFD・NFKC・NFKD）、東アジア表示幅、折り返し、Levenshtein 距離、行差分と自然順比較。'],
   collections: ['next/collections', 'Union-Find、BitSet、上限付き LRU キャッシュ、RingBuffer と前方一致集合。'],
   order: ['next/arrays', 'sort_by_key・min_by_key・top_k_by_key などのキーを逆順にする Reverse。タプルと組み合わせて複数キー・降順に並べます。'],
   semver: ['next/packages', 'Semantic Versioning 2.0.0 のパース、順序比較、バージョン更新と範囲制約判定。'],

@@ -174,6 +174,8 @@ mod struct_defaults;
 mod system;
 #[path = "test_runner.rs"]
 mod test_runner;
+#[path = "text_normalization.rs"]
+mod text_normalization;
 #[path = "timeseries.rs"]
 mod timeseries;
 #[path = "transfer.rs"]

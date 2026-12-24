@@ -106,7 +106,7 @@ None
 | `is_empty()` | `true` for an empty string |
 | `starts_with(s)` / `ends_with(s)` / `contains(s)` | Whether the prefix, suffix or any substring matches `s` |
 
-The strings `"é"` and `"e\u{301}"` may look alike, but the first contains one scalar and the second contains two. Shiki does not normalize strings automatically.
+The strings `"é"` and `"e\u{301}"` may look alike, but the first contains one scalar and the second contains two. Shiki does not normalize strings automatically. To compare them by appearance, see [Match different spellings](#match-different-spellings).
 
 After the first count, `len()` uses a cached value and takes constant time. For ASCII strings, `get(i)` also takes constant time. For other strings, it counts from the nearest of the last position, the start and the end. A sequential loop such as `for i in 0..<s.len() { s.get(i) }` takes linear time overall. A jump costs time proportional to the distance scanned.
 
@@ -161,6 +161,68 @@ lazy and yields no items for an empty string. Use `char_indices()` for scalar
 indices 0, 1 and 2, which work with `get(i)`. Use `chars()` for the scalars
 alone. For a `StrView`, `view.to_string().char_byte_indices()` gives offsets
 relative to the start of the view.
+
+## Match different spellings
+
+The Japanese character `が` can be one scalar, or `か` followed by a combining mark. Both look the same, but `==` says they differ. File names from macOS and text extracted from PDFs often contain the second form. Convert both sides with `nfc` from `std.text` before you compare them.
+
+```shiki title="normalize.shiki"
+import std.text
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let typed = "が"
+  let file_name = "か\u{3099}"
+  println(typed == file_name)
+  println((typed.len(), file_name.len()))
+  println(text.nfc(file_name)? == typed)
+  println(text.is_nfc(file_name))
+  Ok(())
+}
+```
+
+```text title="Output"
+false
+(1, 2)
+true
+false
+```
+
+To ignore the difference between fullwidth and halfwidth characters, or between `①` and `1`, build a search key with `nfkc`.
+
+```shiki title="search-key.shiki"
+import std.text
+
+fn key(s: String) -> Result[String, String] {
+  Ok(text.nfkc(s)?.to_lower())
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  println(key("ＡＢＣ１２３")? == key("abc123")?)
+  println(text.nfkc("ｶﾞｽ ㈱ ① ㎏ x²")?)
+  println(text.nfc("ｶﾞｽ ㈱ ① ㎏ x²")?)
+  Ok(())
+}
+```
+
+```text title="Output"
+true
+ガス (株) 1 kg x2
+ｶﾞｽ ㈱ ① ㎏ x²
+```
+
+Use `nfkc` and `nfkd` for matching, not for storage. They turn `x²` into `x2`, and nothing can turn it back. **Keep the original string** and store the key separately. To store text in one consistent form, use `nfc`.
+
+| Function | Use |
+| --- | --- |
+| `text.nfc(s)` / `text.nfd(s)` | Convert equivalent spellings to the composed / decomposed form |
+| `text.nfkc(s)` / `text.nfkd(s)` | Also remove differences such as width and circled digits, for a matching or search key |
+| `text.is_nfc(s)` / `is_nfd` / `is_nfkc` / `is_nfkd` | Whether the string is already in that form, for a string of any length |
+
+- A conversion returns `Result[String, String]`. It gives `Err` when the input or the result exceeds 1 MiB of UTF-8.
+- Shiki normalizes only when you call these functions. `==`, `Map` keys and `len()` are unchanged. To match `Map` keys, apply the same conversion when you insert and when you look up.
+- Normalization keeps upper and lower case. Combine it with `to_lower()`, as `key` does above.
+- The character tables are Unicode 18.0.0. `--target js` uses the tables of the JavaScript runtime instead, so results can differ for characters newer than the runtime. In Node.js, `process.versions.unicode` gives the version.
+- A program that normalizes does not build for `wasm-gc` or as a browser library. The compiler reports `SHK-B001`. See [ADR 0385](https://github.com/ks250206/shiki-lang/blob/main/specification/0385-unicode-normalization.md).
 
 ## Trim, split and search
 

@@ -141,6 +141,42 @@ fn incompatible_exports_fail_closed_before_replacing_files() {
     assert_eq!(fs::read(dir.join("entry.shiki")).unwrap(), source);
 }
 
+/// ADR 0385. A library can use the rest of `std.text` as before. One which
+/// normalizes needs tables that a library does not have.
+#[test]
+fn only_a_library_that_normalizes_is_rejected() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let routes = [
+        ("--target", "component"),
+        ("--target", "browser"),
+        ("--bindings", "python"),
+        ("--bindings", "rust"),
+        ("--bindings", "csharp"),
+    ];
+    for (source, normalizes) in [
+        (
+            "import std.text\npub fn width(s: String) -> Int { text.display_width(s) }\n",
+            false,
+        ),
+        (
+            "import std.text\npub fn key(s: String) -> Result[String, String] { text.nfkc(s) }\n",
+            true,
+        ),
+    ] {
+        fs::write(dir.join("entry.shiki"), source).unwrap();
+        for (switch, kind) in routes {
+            let out = cli(dir, &["entry.shiki", switch, kind, "-o", kind]);
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), !normalizes, "{kind}: {errors}");
+            if normalizes {
+                let diagnostic: Value = serde_json::from_slice(&out.stderr).unwrap();
+                assert_eq!(diagnostic["code"], "SHK-B001", "{kind}: {diagnostic}");
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires wasmtime Python component bindings"]
 fn wasmtime_loads_and_calls_component() {
