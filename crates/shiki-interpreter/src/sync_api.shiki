@@ -38,3 +38,11 @@ async fn broadcast_close[T: Send + Sync](b: Broadcast[T]) -> Result[Unit, String
 async fn broadcast_recv[T: Send + Sync](rx: BroadcastReceiver[T]) -> Result[BroadcastRecv[T], String] effects { Async } { Err("unavailable sync operation") }
 
 async fn broadcast_try_recv[T: Send + Sync](rx: BroadcastReceiver[T]) -> Result[Option[BroadcastRecv[T]], String] effects { Async } { Err("unavailable sync operation") }
+
+async fn file_read_at(reader: FileReader, offset: Int, n: Int) -> Result[Array[Int], String] effects { Async, FileSystem } { Err("unavailable file operation") }
+
+async fn file_seek(reader: FileReader, origin: String, offset: Int) -> Result[Int, String] effects { Async, FileSystem } { Err("unavailable file operation") }
+
+async fn file_position(reader: FileReader) -> Result[Int, String] effects { Async, FileSystem } { Err("unavailable file operation") }
+
+async fn file_write_at(path: String, offset: Int, data: Array[Int]) -> Result[Unit, String] effects { Async, FileSystem } { Err("unavailable file operation") }

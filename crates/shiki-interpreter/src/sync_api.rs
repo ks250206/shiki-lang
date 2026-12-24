@@ -22,6 +22,21 @@ pub fn operation(name: &str) -> Option<String> {
     }
 }
 
+/// Random access to files (ADR 0381). The parser reads every `Fs.name` as a
+/// qualified call, and only the checker's table ends before these.
+pub fn file_operation(name: &str) -> bool {
+    matches!(
+        name,
+        "Fs.read_at" | "Fs.seek" | "Fs.position" | "Fs.write_at"
+    )
+}
+
+/// Whether a declaration only carries the signature of a host operation. Its
+/// body never runs, so a backend must implement or reject the call.
+pub fn stub(name: &str) -> bool {
+    operation(name).is_some() || file_operation(name)
+}
+
 #[derive(Default)]
 pub struct Prelude {
     user_watch: bool,
@@ -29,6 +44,7 @@ pub struct Prelude {
     channel: bool,
     watch: bool,
     broadcast: bool,
+    files: bool,
 }
 
 impl Prelude {
@@ -55,7 +71,7 @@ impl Prelude {
 
     pub fn prepare(&mut self, source: &str) -> String {
         self.declare(source);
-        if !["Channel", "Watch", "Broadcast", "Sys"]
+        if !["Channel", "Watch", "Broadcast", "Sys", "Fs"]
             .iter()
             .any(|s| source.contains(s))
         {
@@ -83,6 +99,10 @@ impl Prelude {
                 }
             }
             if ts[1].text(source) != "." {
+                continue;
+            }
+            if owner == "Fs" {
+                self.files |= file_operation(&format!("Fs.{}", ts[2].text(source)));
                 continue;
             }
             let prefix = match owner {
@@ -121,7 +141,7 @@ impl Prelude {
     ) -> Fallible<()> {
         self.watch &= !self.user_watch;
         self.broadcast &= !self.user_broadcast;
-        if !(self.channel || self.watch || self.broadcast) {
+        if !(self.channel || self.watch || self.broadcast || self.files) {
             return Ok(());
         }
         let api = shiki_syntax::parse_file(API, sources.len())?;
@@ -152,6 +172,8 @@ impl Prelude {
                     "Sys.b_",
                     m.strip_prefix('_').unwrap_or("new"),
                 )
+            } else if let Some(m) = key.strip_prefix("file_") {
+                (self.files, "Fs.", m)
             } else {
                 (self.channel, "Channel.", key)
             };

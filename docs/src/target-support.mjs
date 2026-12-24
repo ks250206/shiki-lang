@@ -346,9 +346,9 @@ const MODULE_OVERRIDES = {
   fs: {
     interpreter: full('完全対応（--policy の files 権限必須）', 'Full support (requires files grant in --policy)'),
     native: full('完全対応（--policy 必須・同梱: files）', 'Full support (requires --policy & bundled: files)'),
-    wasm: partial('一部対応（直接出力で許可したルートのみ）', 'Partial (granted roots on the direct backend)'),
+    wasm: partial('一部対応（直接出力で許可したルートのみ。Fs.write_at は未実装）', 'Partial (granted roots on the direct backend; no Fs.write_at)'),
     wasm_gc: WASM_GC_NO,
-    js: partial('一部対応（Node.js で Fs.read_text/write_text/list/create_dir 等のみ。Fs.exists/glob 等は未実装）', 'Partial (Node.js basic Fs.read/write/list/create_dir only; Fs.exists/glob unsupported)'),
+    js: partial('一部対応（Node.js で Fs.read_text/write_text/list/create_dir 等のみ。Fs.exists/glob/write_at 等は未実装）', 'Partial (Node.js basic Fs.read/write/list/create_dir only; Fs.exists/glob/write_at unsupported)'),
     playground: no('未対応（ブラウザ Playground にはホスト FS なし）', 'Unsupported (no host filesystem in Playground)'),
     browser: NO_CARGO_LIB('files'),
   },
@@ -385,6 +385,8 @@ const MODULE_OVERRIDES = {
   net: cliOnlyModule('DNS / TCP / TLS / WebSocket (--policy network/dns)', 'DNS / TCP / TLS / WebSocket (--policy network/dns)'),
   process: cliOnlyModule('外部プロセス起動 (--policy spawns)', 'Subprocess spawning (--policy spawns)'),
   io: cliOnlyModule('ストリーム I/O・標準入出力 (--policy files)', 'Streaming I/O & stdio (--policy files)', {
+    native: full('完全対応（ファイルと標準入出力。read_at・seek・position を含む。--policy 必須）', 'Full support (files and stdio, including read_at, seek and position; requires --policy)'),
+    wasm: partial('一部対応（直接出力のストリームのみ。read_at・seek・position は未実装）', 'Partial (streams on the direct backend; no read_at, seek or position)'),
     browser: NO_CARGO_LIB('binary, files'),
   }),
   sys: cliOnlyModule('システム情報・シグナル・一時ファイル (--policy system/signals/files)', 'System info, signals & temp files (--policy system/signals/files)', {
@@ -422,7 +424,8 @@ const DIRECT_WASI = partial('一部対応（直接出力できる Core 演算）
 const COMMAND_MODULES = {
   net: no('std.net の代わりに Dns.resolve、Tcp.exchange、Udp の組み込み操作を直接呼び出します', 'Use the Dns.resolve, Tcp.exchange and Udp builtins directly. The std.net wrappers are unavailable.'),
   http: partial('一部対応（Request・Response・ヘッダー・HTTP ハンドラー）', 'Partial (Request, Response, headers and HTTP handlers)'),
-  fs: partial('一部対応（許可したルートで読み取り・新規作成・一覧・移動・削除）', 'Partial (read, create, list, rename and remove under granted roots)'),
+  fs: partial('一部対応（許可したルートで読み取り・新規作成・一覧・移動・削除。write_at は未実装）', 'Partial (read, create, list, rename and remove under granted roots; no write_at)'),
+  io: partial('一部対応（ファイルと標準入出力のストリーム。read_at・seek・position は未実装）', 'Partial (file and standard streams; no read_at, seek or position)'),
   env: partial('一部対応（許可した名前の Env.get）', 'Partial (Env.get for granted names)'),
   cli: partial('一部対応（Cli.args・stdin・stderr・exit）', 'Partial (Cli.args, stdin, stderr and exit)'),
   crypto: partial('一部対応（同梱の暗号プロバイダ）', 'Partial (bundled crypto provider)'),

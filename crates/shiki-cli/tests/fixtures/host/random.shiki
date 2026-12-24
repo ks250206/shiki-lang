@@ -1,0 +1,135 @@
+// Random access to files (ADR 0381). large.bin is a sparse file of more than
+// 16 MiB, and the policy decides which of the operations may run.
+import std.fs as fs
+import std.io as io
+
+fn lowest() -> Int { 0 - 9223372036854775807 - 1 }
+
+// The checker selects the operation by the handle, also behind a type alias.
+struct Log { reader: FileReader, size: Int }
+
+async fn last_line(log: Log) -> Result[Option[String], String] effects { Async, FileSystem } {
+  await io.seek(log.reader, io.SeekFrom.End(-6))?
+  await io.read_line(log.reader)
+}
+
+async fn large() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let r = await Fs.open_reader("large.bin")?
+  let size = await io.seek(r, io.SeekFrom.End(0))?
+  println(size)
+  println(await io.read_line(r))
+  println(await io.read_at(r, size - 6, 64))
+  println(await io.read_at(r, size - 6, 2))
+  println(await io.read_at(r, size, 1))
+  println(await io.read_at(r, size + 1, 1))
+  println(await last_line(Log { reader: r, size }))
+  println(await io.position(r))
+  println(await Io.read(r, 8))
+  println(await Io.read(r, 8))
+  println(await fs.write_at("large.bin", size - 6, [76]))
+  println(await fs.write_at("large.bin", size - 1, [46, 46]))
+  println(await io.read_at(r, size - 6, 6))
+  await Io.close(r)
+}
+
+async fn cursor() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let r = await Fs.open_reader("in.txt")?
+  let alias = r
+  println(await io.read_line(r))
+  println(await io.position(alias))
+  println(await Fs.append_text("in.txt", "gamma\n"))
+  println(await io.read_line(alias))
+  println(await io.read_line(r))
+  println(await io.position(r))
+  println(await fs.write_at("in.txt", 0, [65, 76]))
+  println(await io.seek(r, io.SeekFrom.Current(0)))
+  println(await io.read_line(r))
+  println(await io.read_line(r))
+  println(await Fs.append_text("in.txt", "delta\n"))
+  println(await io.read_line(r))
+  println(await io.seek(r, io.SeekFrom.Start(0)))
+  println(await io.read_line(r))
+  println(await io.seek(r, io.SeekFrom.Current(-3)))
+  println(await Io.read(r, 3))
+  println(await io.read_at(r, 1, 2))
+  println(await io.position(r))
+  println(await Io.read_until(r, 10, 2))
+  println(await io.position(r))
+  println(await io.seek(r, io.SeekFrom.Start(0)))
+  println(await io.read_at(r, 0, 1))
+  Ok(())
+}
+
+async fn invalid() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let r = await Fs.open_reader("keep.txt")?
+  println(await Io.read(r, 1))
+  let max = 9223372036854775807
+  for at in [-1, lowest(), 5, max] {
+    println(await io.read_at(r, at, 1))
+    println(await io.seek(r, io.SeekFrom.Start(at)))
+    println(await io.seek(r, io.SeekFrom.Current(at)))
+    println(await io.seek(r, io.SeekFrom.End(at)))
+    println(await fs.write_at("keep.txt", at, [33]))
+  }
+  println(await io.seek(r, io.SeekFrom.Start(1)))
+  for n in [0, -1, lowest(), 4096, 4097, 16777216, 16777217, max] {
+    println(await io.read_at(r, 1, n))
+  }
+  println(await io.read_at(r, -1, 0))
+  println(await Fs.seek(r, "middle", 0))
+  println(await Fs.seek(r, "", -1))
+  println(await io.position(r))
+  println(await Io.close(r))
+  println(await io.read_at(r, -1, 0))
+  println(await io.seek(r, io.SeekFrom.Start(-1)))
+  println(await Fs.seek(r, "middle", 0))
+  println(await io.position(r))
+  let none = await Fs.open_reader("empty.txt")?
+  println(await io.read_at(none, 0, 1))
+  println(await io.read_line(none))
+  println(await io.seek(none, io.SeekFrom.End(0)))
+  println(await io.seek(none, io.SeekFrom.End(1)))
+  println(await io.position(none))
+  Ok(())
+}
+
+async fn write() effects { Async, FileSystem, Console } {
+  println(await fs.write_at("other.txt", 1, [84, 72]))
+  println(await fs.write_at("other.txt", 5, [33, 0, 255]))
+  println(await fs.write_at("other.txt", 0, []))
+  println(await fs.write_at("other.txt", 9, []))
+  println(await Fs.read_bytes("other.txt"))
+  println(await fs.write_at("other.txt", 0, [1, 256]))
+  println(await fs.write_at("other.txt", 0, [-1]))
+  println(await fs.write_at("other.txt", 9, [-1]))
+  println(await fs.write_at("missing.txt", 0, [1]))
+  println(await fs.write_at("missing.txt", -1, [1]))
+  println(await fs.write_at("missing/a.txt", 0, [1]))
+  println(await fs.write_at("work", 0, [1]))
+  println(await fs.write_at(".", 0, [1]))
+  println((await fs.write_at("", 0, [1])).is_err())
+  println(await fs.write_at("../escape.txt", 0, [1]))
+  println(await fs.write_at("/tmp/shiki-host-escape.txt", 0, [1]))
+  println((await fs.write_at("link/policy.json", 0, [1])).is_err())
+  let page = (0..<4096).map(fn(i: Int) { i % 256 }).collect()
+  println(await fs.write_at("empty.txt", 0, page))
+  println(await fs.write_at("empty.txt", 4096, [1]))
+  println(await fs.write_at("empty.txt", 1, page))
+  println(await fs.write_at("empty.txt", 0, page.push(0)))
+}
+
+async fn shared() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let r = await Fs.open_reader("large.bin")?
+  println(await Task.join(io.read_at(r, 16777216, 3), io.read_at(r, 0, 2)))
+  println(await Task.join(io.position(r), io.position(r)))
+  println(await Task.all([16777219, 0, 16777221, -1], 2, fn(at: Int) { io.read_at(r, at, 4) }))
+  Ok(())
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await large())
+  println(await cursor())
+  println(await invalid())
+  await write()
+  println(await shared())
+}

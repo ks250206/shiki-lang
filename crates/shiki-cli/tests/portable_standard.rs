@@ -1293,6 +1293,67 @@ fn streams_and_udp_report_a_clear_error_outside_the_interpreter() {
     }
 }
 
+/// ADR 0381. A target without random file access says so at build time, also
+/// when a program reaches the operation through std.io or std.fs.
+#[test]
+fn random_file_access_is_rejected_on_other_targets() {
+    let reader = "let r = await Fs.open_reader(\"f\")?\n  ";
+    for (op, body) in [
+        (
+            "read_at",
+            format!("{reader}println(await io.read_at(r, 0, 1)?)"),
+        ),
+        (
+            "seek",
+            format!("{reader}println(await io.seek(r, io.SeekFrom.End(0))?)"),
+        ),
+        (
+            "position",
+            format!("{reader}println(await Fs.position(r)?)"),
+        ),
+        ("write_at", "await fs.write_at(\"f\", 0, [1])?".into()),
+    ] {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("main.shiki"),
+            format!(
+                "import std.io\nimport std.fs\nasync fn main() -> Result[Unit, String] effects {{ Console, Async, FileSystem }} {{\n  {body}\n  Ok(())\n}}\n"
+            ),
+        )
+        .unwrap();
+        // The compiler rejects the operations together, by name. Two of them
+        // cover both modules on the targets that it generates.
+        let targets: &[&str] = match op {
+            "seek" | "write_at" => &["js", "wasm", "wasip2", "wasm-gc"],
+            _ => &["js"],
+        };
+        for target in targets {
+            let output = shiki_command()
+                .current_dir(dir.path())
+                .args(["build", "main.shiki", "--target", target, "--format=json"])
+                .args(["-o", "out"])
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{op} {target}");
+            let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(
+                diagnostic["code"], "SHK-B001",
+                "{op} {target}: {diagnostic}"
+            );
+            // A program that opens a reader stops there on JS, and Wasm-GC has
+            // no async functions.
+            let expected = match *target {
+                "wasm-gc" => "async",
+                "js" if op != "write_at" => "Fs.open_reader",
+                _ => &format!("Fs.{op}"),
+            };
+            let message = diagnostic["message"].as_str().unwrap();
+            assert!(message.contains(expected), "{op} {target}: {diagnostic}");
+            assert!(!dir.path().join("out").exists(), "{op} {target}");
+        }
+    }
+}
+
 #[test]
 fn portable_nn_regression_agrees_bit_for_bit() {
     // Issue #133: MSE training shares the CNN runtime, so a ReLU network trains

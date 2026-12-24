@@ -291,6 +291,15 @@ static const char *op_cursor(HostCall *c) {
     return error;
 }
 
+static const char *op_random_access(HostCall *c) {
+    Resource *r;
+    host_lock();
+    const char *error = host_lookup((uint64_t)c->a[0].owner->fields[0].word, &r) == HOST_OK
+        ? reader_random(c->f, r, c->name, c->a[1], c->a[2], &c->out) : "stream closed";
+    host_unlock();
+    return error;
+}
+
 static const char *op_read(HostCall *c) {
     return host_file(c->ctx, c->f, c->name, READ_ROOT, c->a, &c->out);
 }
@@ -491,7 +500,7 @@ static const char *op_signal(HostCall *c) { return host_signal(c->ctx, c->f, c->
 // The operations of a standalone program. `grant` is checked before the
 // arguments are read, `SELF` operations check a finer grant themselves.
 // Argument kinds: s String, i Int, c Char, a Array, d String or Array[Int],
-// h stream handle, l line cursor, r record cursor.
+// h stream handle, f file reader, l line cursor, r record cursor.
 enum { FREE, SELF, CLOCK, RANDOM, READ, CREATE, MODIFY };
 static const struct {
     const char *name, *args;
@@ -521,6 +530,9 @@ static const struct {
     {"Fs.close", "l", FREE, op_cursor},
     {"Fs.next_record", "r", FREE, op_cursor},
     {"Fs.close_records", "r", FREE, op_cursor},
+    {"Fs.read_at", "fii", FREE, op_random_access},
+    {"Fs.seek", "fsi", FREE, op_random_access},
+    {"Fs.position", "f", FREE, op_random_access},
     {"Fs.exists", "s", READ, op_read},
     {"Fs.read_text", "s", READ, op_read},
     {"Fs.read_bytes", "s", READ, op_read},
@@ -538,6 +550,7 @@ static const struct {
     {"Fs.rename", "ss", MODIFY, op_modify},
     {"Fs.append_text", "ss", MODIFY, op_modify},
     {"Fs.append_writer", "s", MODIFY, op_modify},
+    {"Fs.write_at", "sia", MODIFY, op_modify},
     {"Fs.replace_text", "ss", SELF, op_modify},
     {"Fs.replace_bytes", "sa", SELF, op_modify},
     {"Fs.create_temp_dir", "s", SELF, op_temporary},
@@ -582,6 +595,7 @@ static int host_accepts(char kind, Slot v) {
     case 'a': return array;
     case 'd': return array || v.kind == TEXT;
     case 'h': return handle >= FILE_READER && handle <= STDERR_STREAM;
+    case 'f': return handle == FILE_READER;
     case 'l': return handle == FILE_LINES;
     case 'r': return handle == CSV_RECORDS;
     default: return 0;

@@ -2548,6 +2548,16 @@ impl Lower<'_> {
         if let Some(id) = self.locals.get(&n.text) {
             return Ok(self.temp(n.span, id.clone()));
         }
+        if shiki_interpreter::sync_api::file_operation(&n.text) {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                n.span,
+                format!(
+                    "{} requires the native interpreter or --target native",
+                    n.text
+                ),
+            ));
+        }
         if let Some(op) = shiki_interpreter::sync_api::operation(&n.text) {
             self.sync = true;
             let shape = match op.as_str() {

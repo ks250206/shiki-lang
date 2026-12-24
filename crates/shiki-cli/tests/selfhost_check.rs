@@ -45,15 +45,29 @@ fn reference(package: &Package) -> String {
             .map(|(_, s)| s.clone())
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not found"))
     });
-    let program = match program {
+    let mut program = match program {
         Ok(p) => p,
         Err(d) => return diagnostic(&d),
     };
+    // The frozen table lacks the operations of ADR 0381, so the host adds
+    // their signatures before it checks a program.
+    if package.iter().any(|(_, s)| {
+        ["read_at", "seek", "position", "write_at"]
+            .iter()
+            .any(|op| s.contains(&format!("Fs.{op}(")))
+    }) {
+        let mut prelude = shiki_interpreter::sync_api::Prelude::default();
+        let mut sources = package.clone();
+        for (_, source) in package {
+            prelude.prepare(source);
+        }
+        prelude.install(&mut program, &mut sources).unwrap();
+    }
     let checked = match shiki_interpreter::check(&program) {
         Ok(c) => c,
         Err(d) => return diagnostic(&d),
     };
-    let real = |s: &Span| s.start < SYNTHETIC && s.end < SYNTHETIC;
+    let real = |s: &Span| s.file < package.len() && s.start < SYNTHETIC && s.end < SYNTHETIC;
     let mut defs = checked
         .resolved_bindings()
         .filter(|(s, t)| real(s) && real(t))
@@ -2931,6 +2945,11 @@ fn host_handles() {
             "fn id[T](x: T) -> T { x }",
             "await Io.write(w, id(\"hello\"))?\n  await Io.write(id(w), id([1]))?\n  println(await Io.read(id(r), id(2))?)",
         ),
+        // ADR 0381. Only a FileReader has a position.
+        with(
+            "",
+            "println(await Fs.read_at(r, 0, 4)?)\n  println(await Fs.seek(r, \"end\", -1)? + await Fs.position(r)?)\n  await Fs.write_at(\"a\", 0, [1])?",
+        ),
         // A source declaration may use the name of a handle.
         "struct Platform { x: Int }\nstruct Stdin { p: Platform }\nfn f() -> Int { Stdin { p: Platform { x: 1 } }.p.x }".into(),
     ];
@@ -2962,6 +2981,16 @@ fn host_handles() {
         "println(await read(w)?)",
         "println(await Clock.now_millis()?)",
         "println(await Random.bytes(1)?)",
+        "println(await Fs.read_at(await Io.stdin()?, 0, 1)?)",
+        "println(await Fs.seek(await Io.stdout()?, \"start\", 0)?)",
+        "println(await Fs.position(await Io.stderr()?)?)",
+        "println(await Fs.position(await Io.buffer()?)?)",
+        "println(await Fs.read_at(w, 0, 1)?)",
+        "println(await Fs.seek(await Fs.lines(\"a\")?, \"start\", 0)?)",
+        "println(await Fs.read_at(r, 0)?)",
+        "println(await Fs.seek(r, 0, 0)?)",
+        "await Fs.write_at(\"a\", 0, \"text\")?",
+        "await Fs.write_at(w, 0, [1])?",
     ] {
         cases.push(with(read, body));
     }

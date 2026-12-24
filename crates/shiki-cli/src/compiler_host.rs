@@ -224,6 +224,15 @@ fn patched(key: &str, imports: &str, edits: &[(&str, &str)], helpers: &str) -> S
     format!("{header}\n{imports}{body}{helpers}")
 }
 
+/// A bundled module with the wrappers that need the extended prelude.
+fn extended(key: &str) -> Option<String> {
+    let extension = shiki_interpreter::standard_extension(key).unwrap_or_default();
+    Some(format!(
+        "{}{extension}",
+        shiki_interpreter::standard_module(key)?
+    ))
+}
+
 pub fn provider_source(key: &str) -> Option<&'static str> {
     macro_rules! patched {
         ($($argument:expr),* $(,)?) => {{
@@ -358,7 +367,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         "std.io" => patched!(
             "import std.bytes as native_text\n",
             &[("Bytes.", "native_text.")],
-            "",
+            shiki_interpreter::standard_extension(key).unwrap(),
         ),
         "std.otp" => patched!("", &[("Bytes.", "bytes.")], ""),
         "std.webformat" => patched!(
@@ -514,13 +523,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         // The wrappers that need the extended prelude (ADR 0326).
         "std.sync" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            SOURCE.get_or_init(|| {
-                format!(
-                    "{}{}",
-                    shiki_interpreter::standard_module("std.sync").unwrap(),
-                    include_str!("sync_extensions.shiki.in")
-                )
-            })
+            SOURCE.get_or_init(|| extended(key).unwrap())
         }
         "std.time" => patched!(SCIENCE, &[("Calendar.", "science.calendar_")], ""),
         "std.wire" => include_str!("providers/wire.shiki"),
@@ -619,16 +622,14 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             let key = &arg(0)?[10..];
             vec![
                 provider_source(key)
-                    .or_else(|| shiki_interpreter::standard_module(key))
-                    .unwrap_or_default()
-                    .into(),
+                    .map(Into::into)
+                    .or_else(|| extended(key))
+                    .unwrap_or_default(),
             ]
         }
-        "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
-            shiki_interpreter::standard_module(&arg(0)?[5..])
-                .unwrap_or_default()
-                .into(),
-        ],
+        "Fs.read_text" if arg(0)?.starts_with("\0std:") => {
+            vec![extended(&arg(0)?[5..]).unwrap_or_default()]
+        }
         "Fs.read_text" if arg(0)?.starts_with("\0target:") => {
             let src = Path::new(&arg(0)?[8..]);
             let root = src

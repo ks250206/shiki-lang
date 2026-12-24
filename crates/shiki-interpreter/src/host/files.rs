@@ -756,6 +756,9 @@ impl Files {
         if matches!(name, "Fs.next_record" | "Fs.close_records") {
             return Records::call(name, &args[0], limit);
         }
+        if matches!(name, "Fs.read_at" | "Fs.seek" | "Fs.position") {
+            return super::io::random_access(name, args, limit.min(standard::BYTE_LIMIT));
+        }
         if matches!(name, "Fs.replace_text" | "Fs.replace_bytes") {
             let path = relative(text(&args[0]))?;
             let contents = if name == "Fs.replace_text" {
@@ -774,7 +777,9 @@ impl Files {
         let dir = match name {
             "Fs.lines" | "Fs.csv" | "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.exists"
             | "Fs.metadata" | "Fs.open_reader" => &self.read,
-            "Fs.remove" | "Fs.rename" | "Fs.append_text" | "Fs.append_writer" => &self.modify,
+            "Fs.remove" | "Fs.rename" | "Fs.append_text" | "Fs.append_writer" | "Fs.write_at" => {
+                &self.modify
+            }
             "Fs.create_dir" | "Fs.write_text" | "Fs.write_bytes" | "Fs.create_writer" => {
                 &self.create
             }
@@ -854,19 +859,35 @@ impl Files {
                     }
                 }
             }
-            "Fs.append_writer" => {
+            "Fs.append_writer" | "Fs.write_at" => {
+                let patch = if name == "Fs.write_at" {
+                    let data = standard::bytes(&args[2])?;
+                    if data.len() > limit {
+                        return Err("byte limit exceeded".into());
+                    }
+                    Some(data)
+                } else {
+                    None
+                };
                 if path.file_name().is_none() {
                     return Err("cannot modify the granted root".into());
                 }
                 if !inspect(dir, path)?.is_file() {
                     return Err("expected a regular file".into());
                 }
-                let file = dir.open_with(path, OpenOptions::new().append(true))?;
-                let stat = file.metadata()?;
-                if !stat.is_file() {
+                let mut options = OpenOptions::new();
+                match patch {
+                    Some(_) => options.write(true),
+                    None => options.append(true),
+                };
+                let file = dir.open_with(path, &options)?;
+                if !file.metadata()?.is_file() {
                     return Err("expected a regular file".into());
                 }
-                return Ok(super::io::Writer::handle(file, true, limit));
+                let Some(data) = patch else {
+                    return Ok(super::io::Writer::handle(file, true, limit));
+                };
+                super::io::write_at(file, args[1].integer(), &data, limit)?;
             }
             "Fs.create_writer" => {
                 let file = create_file(dir, path)?;

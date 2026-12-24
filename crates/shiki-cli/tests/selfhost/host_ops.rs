@@ -2,7 +2,13 @@
 //! The interpreter is the reference for output, diagnostics and the files that
 //! remain. Every run starts from the same directory at the same path.
 use super::{Command, Path, RUST, Value, fs, success};
-use std::{io::Write, path::PathBuf, process::Output, process::Stdio};
+use std::{
+    cell::Cell,
+    io::{Seek, Write},
+    path::PathBuf,
+    process::Output,
+    process::Stdio,
+};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/host");
 // The macOS shell has no -I option, so the script itself takes it.
@@ -20,6 +26,8 @@ struct Suite<'a> {
     src: &'a Path,
     exe: &'a Path,
     build: &'a dyn Fn(),
+    /// Whether each run starts with large.bin, a sparse file over 16 MiB.
+    large: Cell<bool>,
 }
 
 impl Suite<'_> {
@@ -90,6 +98,12 @@ impl Suite<'_> {
             ("python", PYTHON),
         ] {
             fs::write(self.work.join(name), text).unwrap();
+        }
+        if self.large.get() {
+            let mut file = fs::File::create(self.work.join("large.bin")).unwrap();
+            file.set_len(16 * 1024 * 1024 + 3).unwrap();
+            file.seek(std::io::SeekFrom::End(0)).unwrap();
+            file.write_all(b"last\n!").unwrap();
         }
         let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         fs::set_permissions(self.python(), executable).unwrap();
@@ -242,9 +256,11 @@ pub fn check(dir: &Path, src: &Path, exe: &Path, providers: bool, build: impl Fn
         src,
         exe,
         build: &build,
+        large: Cell::new(false),
     };
     let policy = suite.policy().to_string();
     operations(&suite, &policy, providers);
+    random_access(&suite, &policy);
     cleanup(&suite, &policy);
     grants(&suite);
 }
@@ -284,6 +300,38 @@ fn operations(suite: &Suite, policy: &str, providers: bool) {
         assert!(!links(&names, "shiki_provider_v1_packet_compress"));
         assert!(!links(&names, "fork"));
     }
+}
+
+/// ADR 0381. Offsets beyond 16 MiB, every rejected position and each missing
+/// permission have the results of the interpreter.
+fn random_access(suite: &Suite, policy: &str) {
+    suite.large.set(true);
+    suite.fixture("random.shiki");
+    success(suite.compare(false, policy, &[]).0);
+    let files = |allow: &str| format!(r#"{{"files":{{"root":".","allow":[{allow}]}}}}"#);
+    for (policy, changes) in [
+        ("{}".into(), false),
+        (r#"{"read_root":"."}"#.into(), false),
+        (r#"{"modify_root":"."}"#.into(), true),
+        (files(r#""read""#), false),
+        (files(r#""create""#), false),
+        (files(r#""read","create""#), false),
+        (files(r#""modify""#), true),
+        // A file larger than the limit can be read and changed in place.
+        (
+            r#"{"files":{"root":".","allow":["read","modify"]},"file_limit":3}"#.into(),
+            true,
+        ),
+    ] {
+        let (output, tree) = suite.compare(true, &policy, &[]);
+        success(output);
+        assert!(!tree.iter().any(|(p, _)| p == "/missing.txt"), "{policy}");
+        suite.reset(&policy);
+        let mut before = Vec::new();
+        entries(&suite.work, "", &mut before);
+        assert_eq!(tree != before, changes, "{policy}");
+    }
+    suite.large.set(false);
 }
 
 fn cleanup(suite: &Suite, policy: &str) {

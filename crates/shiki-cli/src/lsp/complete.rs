@@ -173,7 +173,10 @@ impl Server {
                 let (id, name) = project.resolve(0, &import.path);
                 if let Ok(source) =
                     project.read_module(id, &name, || self.read(&project.module_file(id, &name)))
-                    && let Ok(module) = shiki_syntax::module_info(&source)
+                    && let extension = shiki_interpreter::standard_extension(&name)
+                        .filter(|_| shiki_interpreter::standard_module(&name) == Some(&source))
+                    && let Ok(module) =
+                        shiki_syntax::module_info(&(source + extension.unwrap_or_default()))
                 {
                     for n in module.macros.iter().filter(|n| n.public) {
                         add(&format!("{}!", n.text), 3);

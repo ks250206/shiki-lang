@@ -646,7 +646,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.serde.json/yaml/toml | 型付き encode/decode、schema、versioning |
 | std.hash, std.crypto | Hash、SHA-2/3、BLAKE3、xxHash（XXH64/XXH3-128）、SipHash-2-4、MD5・SHA-1（互換性専用）、逐次 Hasher、HMAC（SHA-256/512）、CSPRNG、TLS primitives |
 | std.jwt | RS256・ES256 の署名と検証、JWKS からの鍵選択。鍵の種類・曲線・用途・アルゴリズムと指定された `kid` に一致する鍵が一つのときだけ検証する。`exp` の必須化、未来の `iat` の拒否、発行後の最大経過時間を指定できる（[ADR 0331](specification/0331-jwt-rs256-es256-jwks-and-claim-policies.md)） |
-| std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム（Reader / Writer、バッファ付き書き込み、glob、[ADR 0082](specification/0082-io-udp-glob.md)） |
+| std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム（Reader / Writer、バッファ付き書き込み、glob、[ADR 0082](specification/0082-io-udp-glob.md)）、位置を指定した読み書き（[ADR 0381](specification/0381-file-random-access.md)） |
 | std.process | argv ベース子プロセス、stdin/out/err、終了 status、timeout |
 | std.ui | Notebook のウィジェット（既定値を返す純粋関数）と表・画像・Markdown 出力（[ADR 0101](specification/0101-interactive-notebook.md)） |
 | std.sys | プラットフォーム・ホスト名・PID・作業ディレクトリ等の情報、files.root 内の一時ファイルと自動削除、SIGINT/SIGTERM の待機と HTTP の段階的停止（[ADR 0081](specification/0081-os-system-signals.md)） |

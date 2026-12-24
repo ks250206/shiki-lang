@@ -275,6 +275,10 @@ pub const USER_HOST: &[&str] = &[
     "Fs.rename",
     "Fs.append_text",
     "Fs.append_writer",
+    "Fs.read_at",
+    "Fs.seek",
+    "Fs.position",
+    "Fs.write_at",
     "Fs.replace_text",
     "Fs.replace_bytes",
     "Fs.create_temp_dir",
@@ -382,6 +386,9 @@ fn posix_host(name: &str) -> bool {
                 | "csv"
                 | "next_record"
                 | "close_records"
+                | "read_at"
+                | "seek"
+                | "position"
         ),
         _ => false,
     }
@@ -454,6 +461,10 @@ fn host_result(core: &ir::Program<ir::core::Function>, name: &str, n: usize, ty:
         "Cli.read_line" | "Sys.home_dir" => (0, option(ok, &text)),
         "Env.get" | "Fs.next" | "Io.read_line" => (1, option(ok, &text)),
         "Fs.read_bytes" | "Random.bytes" | "Io.contents" => (1, bytes(ok)),
+        "Fs.read_at" => (3, bytes(ok)),
+        "Fs.seek" => (3, *ok == IrTy::Int),
+        "Fs.position" => (1, *ok == IrTy::Int),
+        "Fs.write_at" => (3, *ok == IrTy::Unit),
         "Io.read" => (2, option(ok, &bytes)),
         "Io.read_until" => (3, option(ok, &bytes)),
         "Fs.next_record" => (

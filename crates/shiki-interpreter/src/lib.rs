@@ -22,7 +22,8 @@ mod cursor;
 mod eval;
 mod extra_std;
 pub use extra_std::{
-    EXTRA_STANDARD_MODULES, all_standard_modules, standard_module, with_standard_module,
+    EXTRA_STANDARD_MODULES, all_standard_modules, standard_extension, standard_module,
+    with_standard_module,
 };
 
 /// The Stage 0 adapter wraps a trace in an identity block with a fresh

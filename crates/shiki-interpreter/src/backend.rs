@@ -219,7 +219,9 @@ fn compute_always_answered(
         }
         match &e.kind {
             Call(n, args) => {
-                if !fn_by_name.contains_key(n.text.as_str()) {
+                if !fn_by_name.contains_key(n.text.as_str())
+                    || crate::sync_api::file_operation(&n.text)
+                {
                     (queue.visit)(&n.name, mask);
                 }
                 let bits = handler_op_bits(&n.text);
@@ -1326,7 +1328,7 @@ impl Checked<'_> {
                 .enumerate()
                 .filter(|(_, f)| {
                     f.asynchronous
-                        && crate::sync_api::operation(&f.name.text).is_none()
+                        && !crate::sync_api::stub(&f.name.text)
                         && !f.generator
                         && !f.extern_c
                         && !f.ghost
@@ -4424,7 +4426,8 @@ impl Lower<'_> {
                 // File access of native programs (ADR 0183).
                 _ if name.starts_with("Fs.")
                     && crate::check::effects::substitutions(name).is_none()
-                    && !self.checked.globals.functions.contains_key(name)
+                    && (!self.checked.globals.functions.contains_key(name)
+                        || crate::sync_api::file_operation(name))
                     && !self.locals.contains(name)
                     && !self.wasm =>
                 {
@@ -4447,7 +4450,8 @@ impl Lower<'_> {
                 }
                 _ if name.starts_with("Fs.")
                     && crate::check::effects::substitutions(name).is_none()
-                    && !self.checked.globals.functions.contains_key(name)
+                    && (!self.checked.globals.functions.contains_key(name)
+                        || crate::sync_api::file_operation(name))
                     && !self.locals.contains(name) =>
                 {
                     self.unsupported.get_or_insert_with(|| {

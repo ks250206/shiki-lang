@@ -1,6 +1,6 @@
 ---
 title: ファイルと標準入力
-description: 引数の渡し方、標準入力の読み取り、ファイルの容量制限、測定装置が出力するテキストの行単位の読み取り、バッファ付きの書き込み、Reader / Writer と glob。
+description: 引数の渡し方、標準入力の読み取り、ファイルの容量制限、測定装置が出力するテキストの行単位の読み取り、バッファ付きの書き込み、位置を指定した読み書き、Reader / Writer と glob。
 ---
 
 [CLI の開発版](../rc/) に同梱されている例を使います。ここでの `Cli` と `Fs` は、手元の CLI で `shiki run` を使うときに利用できます。`Fs` の操作は、`Fs.open_reader`・`Fs.create_writer`・`Fs.append_writer` のストリームと `Io` の読み書きを含めて `--target native` でも使えます。権限は `shiki run --target native --policy FILE` か、ビルドした実行ファイルの `./program --policy FILE --` で渡し、ネイティブが読むのは `files`・`read_root`・`create_root`・`modify_root`・`file_limit`（と乱数の `random`、環境変数の `environment`）です。Stage 2 のネイティブビルドは[ほかのホスト操作の許可](../build/)も読みます。`Cli.args`・`Cli.stderr`・`Cli.exit` もネイティブで使えます（[ADR 0209](https://github.com/ks250206/shiki-lang/blob/main/specification/0209-native-cli-and-environment.md)）。パスの検査やエラーの文言はインタプリタと同じです（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)）。Playground と `--target wasm` ではファイルを扱えません。
@@ -210,6 +210,59 @@ shiki run squares.shiki --policy write.json
 - 最後の `await Io.close(out)` は書き出しの失敗を `Err` で返します。`defer` の `close` は途中で `?` によって抜けた場合の保険で、2 回目の `close` は何もしません。
 - 書き込みのたびに、ファイルの現在の大きさとバッファの合計が `file_limit` を超えないかを確かめます。超える書き込みは書く前に `Err("file would exceed N bytes")` で拒否され、`FileWriter` は開いたままです。同じファイルにほかの `FileWriter` や `Fs.append_text` が書いた分も数えるため、バッファを書き出す直前にも同じ検査をします。
 - 上限を超える書き出しや OS の書き込みに失敗した `FileWriter` は、残りのバッファを捨てて閉じます。途中で失敗した場合、そこまでの内容は残ります。置き換えを原子的にしたい場合は `Fs.replace_text` を使ってください。
+
+## 位置を指定して読み書きする
+
+`std.io` の `read_at`・`seek`・`position` は `FileReader` を任意の位置から読み、`std.fs` の `write_at` は既存のファイルの一部を書き換えます。次の例は、ログ全体を読まずに末尾の行を取り出し、先頭の 1 バイトを書き換えて読み直します。
+
+```shiki title="tail.shiki"
+import std.fs
+import std.io
+
+async fn tail(path: String, bytes: Int) -> Result[Array[String], String] effects { Async, FileSystem } {
+  let r = await Fs.open_reader(path)?
+  defer { let _ = await Io.close(r) }
+  let size = await io.seek(r, io.SeekFrom.End(0))?
+  if size > bytes {
+    let _ = await io.seek(r, io.SeekFrom.End(0 - bytes))?
+    // 行の途中から始まるため、次の改行まで読み飛ばす。
+    let _ = await io.read_line(r)?
+  } else {
+    let _ = await io.seek(r, io.SeekFrom.Start(0))?
+  }
+  await io.read_lines(r, bytes)
+}
+
+async fn mark(path: String) -> Result[Array[Int], String] effects { Async, FileSystem } {
+  await fs.write_at(path, 0, [35])?
+  let r = await Fs.open_reader(path)?
+  defer { let _ = await Io.close(r) }
+  await io.read_at(r, 0, 4)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await tail("app.log", 4096))
+  println(await mark("app.log"))
+}
+```
+
+| 操作 | 成功時の値 | 動作 |
+| --- | --- | --- |
+| `io.read_at(r, offset, n)` | `Array[Int]` | `offset` から最大 `n` バイトを読む。`n` より短ければ、そこがファイルの終端 |
+| `io.seek(r, to)` | `Int` | 読み取り位置を動かし、新しい位置を返す。`to` は `io.SeekFrom.Start(n)`・`Current(n)`・`End(n)` |
+| `io.position(r)` | `Int` | 次に読むバイトの位置 |
+| `fs.write_at(path, offset, data)` | `Unit` | 既存のファイルの `offset` からのバイトを置き換える |
+
+- `read_at` は `Io.read` などの読み取り位置を使わず、変えもしません。1 つの `FileReader` を複数のタスクで共有し、`Task.all` で別々の範囲を同時に読めます。
+- `seek` は先読みしたバイトを捨てるので、その後の読み取りはファイルの現在の内容を返します。`position` は先読みした分を数えません。`Io.read_line` で 1 行読んだ直後なら、次の行の先頭です。
+- 終端の `None` は、`seek` するまで変わりません。読み終えたファイルに追記された分は、`io.seek(r, io.SeekFrom.Current(0))` の後に読めます。
+- 指定できる位置は 0 からファイルの大きさまでです。範囲外と桁あふれは `Err("position is before the start of the file")` または `Err("position is past the end of the file")` です。これらの操作が失敗しても `FileReader` は開いたままで、位置も変わりません。
+- `read_at` の `n` は 1 から、`file_limit` と 16 MiB の小さい方までです。ファイル自体の大きさは制限しないので、上限より大きなファイルの末尾も読めます。
+- `write_at` には `modify` 権限が必要です。`create` だけでは使えず、`create` があってもファイルを作りません。切り詰めることもなく、終端より先に隙間を作る位置は `Err` です。1 回に書けるのは `file_limit` と 16 MiB の小さい方までで、ファイルが大きくなる場合だけ、書いた後の大きさが `file_limit` 以内かを確かめます。
+- `write_at` は書き換えを直接行うため、途中で失敗すると一部だけが書き換わることがあります。全体を原子的に置き換えるには `Fs.replace_bytes` を使ってください。
+- `TcpStream` や `Stdin` のように位置を持たないハンドルを渡すと、型検査で `SHK-T001` になります。
+
+インタプリタとネイティブ（`--pipeline core` を含む）で同じ結果になります。ただし `write_at` は、ほかの書き込みと同じくネイティブの Windows では使えません。WASM・JavaScript・ブラウザ向けのビルドは `SHK-B001` を返します。設計の理由は [ADR 0381](https://github.com/ks250206/shiki-lang/blob/main/specification/0381-file-random-access.md) にあります。
 
 ## 入力の種類によらずに読み書きする
 

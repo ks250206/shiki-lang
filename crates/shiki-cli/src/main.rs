@@ -1477,7 +1477,11 @@ fn bundled_module(path: &str, source: &str) -> Option<&'static str> {
         return None;
     }
     shiki_interpreter::all_standard_modules()
-        .find(|(_, text)| *text == source)
+        .find(|(name, text)| {
+            source.strip_prefix(text).is_some_and(|rest| {
+                rest.is_empty() || shiki_interpreter::standard_extension(name) == Some(rest)
+            })
+        })
         .map(|(name, _)| name)
 }
 
@@ -2416,6 +2420,12 @@ fn load_snapshot(
                     .read_module(package, module, || read(&path))
                     .map_err(|e| project.not_found(package, module, &path, e))?
             };
+            let bundled = shiki_interpreter::standard_module(module) == Some(content.as_str());
+            // The frozen syntax library must also load these modules on its
+            // own. Link the wrappers that require the extended prelude here.
+            if bundled && let Some(extension) = shiki_interpreter::standard_extension(module) {
+                content.push_str(extension);
+            }
             if let Some(r) = report.as_deref_mut() {
                 r.modules.push(
                     modules
@@ -2423,22 +2433,13 @@ fn load_snapshot(
                         .map_or_else(|| module.to_owned(), |&i| inputs[i].0.clone()),
                 );
                 #[cfg(not(target_family = "wasm"))]
-                if project.packages[package].registry
-                    || shiki_interpreter::standard_module(module) == Some(content.as_str())
-                {
+                if project.packages[package].registry || bundled {
                     r.virtual_files.insert(id);
                 }
                 r.original
                     .push((path.display().to_string(), content.clone()));
             }
             debug_assert_eq!(id, sources.len());
-            // The frozen syntax library must also load std.sync on its own.
-            // Link the wrappers that require the extended prelude here.
-            if module == "std.sync"
-                && shiki_interpreter::standard_module(module) == Some(content.as_str())
-            {
-                content.push_str(include_str!("sync_extensions.shiki.in"));
-            }
             if let Err(mut d) = adapt_module(&path, &mut content) {
                 d.span.file = id;
                 translation_error.get_or_insert(d);

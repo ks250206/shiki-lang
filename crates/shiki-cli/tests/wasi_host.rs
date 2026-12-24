@@ -746,6 +746,11 @@ fn unavailable_operations_are_positioned() {
             ("FileSystem", r#"Fs.lines("f", "utf-16le")"#, "UTF-8 only"),
             (
                 "FileSystem",
+                r#"Fs.write_at("f", 0, [1])"#,
+                "random file access is not implemented on WASI",
+            ),
+            (
+                "FileSystem",
                 r#"Task.timeout(1, Fs.read_text("f"))"#,
                 "WASI scheduler",
             ),
