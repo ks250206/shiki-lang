@@ -43,6 +43,8 @@ Keep only the latest value with `Watch`: `Watch.get` reads it without waiting, `
 
 ## Initialize once
 
+<span id="1回だけ初期化する"></span>
+
 `sync.once[T]()` creates a `sync.Once[T]`. `sync.once_get_or_try_init(once, init)` runs `init` at most once when it succeeds, stores the `Ok` value, and returns that same value to every concurrent or later caller. Unlike `Mutex.with`, whose update callback is synchronous and pure, `init` is an async function that may perform effects such as `Task.sleep`, file I/O, or `Console` output. `sync.once_get_or_init` is the variant whose initializer returns `T` instead of `Result[T, String]`.
 
 ```shiki
@@ -83,6 +85,11 @@ Ok(1)
 
 ## Waiting for a dynamic number of tasks
 
+<span id="ワーカーをクロージャーで書く"></span>
+<span id="件数が実行時に決まるタスクをまとめて待つ"></span>
+<span id="値を取り込む非同期の関数"></span>
+<span id="メソッドを非同期にする"></span>
+
 `Task.all(items, limit, worker)` runs a worker for each array item with at most `limit` (1 to 32) concurrent tasks per batch. `worker` is a unary named `async fn`, an async closure, or a closure whose body is one async call. Results and output keep input order. `Err` values are collected without stopping sibling work; a trap or assertion failure cancels siblings. `Task.join` takes 2 to 32 tasks with the same result type and returns an `Array` in argument order. `Task.zip` takes tasks whose result types may differ and returns a tuple in argument order.
 
 ## Limiting and updating shared state
@@ -103,6 +110,8 @@ Standard wrappers in `std.sync` mirror these operations: `channel`, `send`, `rec
 For read-mostly state, publish immutable snapshots through `Watch` so readers call `Watch.get` without taking a lock, while writers use `Watch.send`. Use `Mutex[T]` when several fields must be updated consistently or when reads and writes must be mutually exclusive. A real gap that would justify adding `RwLock` is a measured bottleneck from readers contending on `Mutex` under multi-core load, or a requirement that versioned snapshots cannot express; the evaluation and revisit trigger are recorded in [ADR 0386](https://github.com/ks250206/shiki-lang/blob/main/specification/0386-sync-once-and-rwlock.md).
 
 ## Wait limits and deadlocks
+
+<span id="待ち時間の上限とデッドロック"></span>
 
 Channel operations, lock waits, `Task.sleep` and `Task.timeout` are bounded. An implicit wait-limit expiry on a channel, lock or `Task.sleep` returns `Err("timeout or cancellation")` after 10 seconds by default, or after `timeout_ms` when the policy raises it (up to 600000 ms). `Task.sleep` longer than the current limit fails immediately with `Err("duration exceeds ...")`. An explicit `Task.timeout(ms, task)` expiry returns its own outer `Err("timeout")`, distinct from the implicit wait-limit error.
 
