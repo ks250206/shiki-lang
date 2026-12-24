@@ -516,13 +516,22 @@ class WorkflowStructureTests(unittest.TestCase):
             )
             runs = "\n".join(s.get("run", "") for s in steps)
             self.assertIn("SHIKI_TEST_CLI=", runs, job_name)
-            self.assertIn(
-                'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="env RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo"',
-                runs,
-                job_name,
-            )
+            self.assertIn('rm -f "$GITHUB_WORKSPACE/target/release/shiki"', runs, job_name)
+            self.assertIn('test ! -e "$GITHUB_WORKSPACE/target/release/shiki"', runs, job_name)
+            self.assertIn("-u CARGO_BIN_EXE_shiki -u NEXTEST_BIN_EXE_shiki", runs, job_name)
+            self.assertIn("RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo", runs, job_name)
+            self.assertIn('CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/cleanroom-runner.sh"', runs, job_name)
 
-        for job_name in ("candidate-linux", "candidate"):
+        # Ensure packaged-CLI test suites never invoke Command::new(env!("CARGO_BIN_EXE_shiki")) directly.
+        for rel in (
+            "crates/shiki-cli/tests/backends.rs",
+            "crates/shiki-cli/tests/numeric_targets.rs",
+            "crates/shiki-cli/tests/portable_standard.rs",
+        ):
+            src = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn('Command::new(env!("CARGO_BIN_EXE_shiki"))', src, rel)
+
+        for job_name in ("candidate-linux", "candidate-windows", "candidate-macos"):
             steps = self.jobs[job_name]["steps"]
             runs = "\n".join(s.get("run", "") for s in steps)
             self.assertNotIn("--archive-file", runs, job_name)
@@ -551,20 +560,29 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertNotIn("-p shiki-cli", runs, job_name)
 
     def test_candidate_prepare_dag_and_prepared_dir_reuse(self):
-        prep = self.jobs["candidate-prepare"]
-        cand = self.jobs["candidate"]
+        self.assertNotIn("candidate-prepare", self.jobs)
+        self.assertNotIn("candidate", self.jobs)
+        prep = self.jobs["candidate-prepare-windows"]
+        win = self.jobs["candidate-windows"]
+        mac = self.jobs["candidate-macos"]
+        self.assertEqual(prep["runs-on"], "windows-2025")
         self.assertEqual(prep["needs"], "scope")
-        self.assertIn("candidate-prepare", cand["needs"])
+        self.assertEqual(win["runs-on"], "windows-2025")
+        self.assertIn("candidate-prepare-windows", win["needs"])
+        self.assertEqual(mac["runs-on"], "macos-15")
+        self.assertEqual(set(mac["needs"]), {"scope", "wasi-artifacts", "selfhost-bootstrap"})
         prep_runs = "\n".join(s.get("run", "") for s in prep["steps"])
-        self.assertIn("candidate.py --prepare", prep_runs)
+        self.assertIn("candidate.py --prepare --target x86_64-pc-windows-msvc", prep_runs)
         self.assertTrue(
-            any(s.get("with", {}).get("name") == "shiki-prepared-${{ matrix.target }}" for s in prep["steps"])
+            any(s.get("with", {}).get("name") == "shiki-prepared-x86_64-pc-windows-msvc" for s in prep["steps"])
         )
-        cand_runs = "\n".join(s.get("run", "") for s in cand["steps"])
-        self.assertIn("--prepared-dir dist/prepared", cand_runs)
+        win_runs = "\n".join(s.get("run", "") for s in win["steps"])
+        self.assertIn("--prepared-dir dist/prepared", win_runs)
         self.assertTrue(
-            any(s.get("with", {}).get("name") == "shiki-prepared-${{ matrix.target }}" for s in cand["steps"])
+            any(s.get("with", {}).get("name") == "shiki-prepared-x86_64-pc-windows-msvc" for s in win["steps"])
         )
+        self.assertIn("candidate-macos", self.jobs["pages"]["needs"])
+        self.assertIn("candidate-windows", self.jobs["pages"]["needs"])
 
     def test_platform_native_rename_and_wasi_artifact_reuse(self):
         self.assertNotIn("gpu-check", self.jobs)
@@ -684,14 +702,15 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertEqual(cache_steps[0]["with"]["shared-key"], "linux-release", reader)
             self.assertIs(cache_steps[0]["with"]["save-if"], False, reader)
 
-        self.assertEqual(writers_by_key["mac-release"], ["candidate-prepare"])
-        self.assertEqual(writers_by_key["win-release"], ["candidate-prepare"])
-        cand_cache = [
-            s for s in self.jobs["candidate"]["steps"]
+        self.assertEqual(writers_by_key["mac-release"], ["candidate-macos"])
+        self.assertEqual(writers_by_key["win-release"], ["candidate-prepare-windows"])
+        win_cache = [
+            s for s in self.jobs["candidate-windows"]["steps"]
             if s.get("uses", "").startswith("Swatinem/rust-cache@")
         ]
-        self.assertEqual(len(cand_cache), 1)
-        self.assertIs(cand_cache[0]["with"]["save-if"], False)
+        self.assertEqual(len(win_cache), 1)
+        self.assertEqual(win_cache[0]["with"]["shared-key"], "win-release")
+        self.assertIs(win_cache[0]["with"]["save-if"], False)
 
     def test_rust_cache_shared_key_cargo_env_parity(self):
         """Every job sharing a rust-cache `shared-key` must expose identical `CARGO_*` env vars."""
@@ -796,10 +815,10 @@ class CiGateTests(unittest.TestCase):
         self.assertTrue(any("Draft PR" in e for e in errors))
 
     def test_unexpected_skip_fails_gate(self):
-        needs = self._make_needs(self._full_outputs(), {"candidate": "skipped"})
+        needs = self._make_needs(self._full_outputs(), {"candidate-windows": "skipped"})
         passed, errors = ci_gate.evaluate(needs, "pull_request", is_draft=False)
         self.assertFalse(passed)
-        self.assertTrue(any("candidate: skipped unexpectedly" in e for e in errors))
+        self.assertTrue(any("candidate-windows: skipped unexpectedly" in e for e in errors))
 
     def test_guide_skipped_on_pr_when_enabled_fails_gate(self):
         needs = self._make_needs(self._full_outputs(), {"guide": "skipped"})

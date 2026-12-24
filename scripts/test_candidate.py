@@ -9,8 +9,9 @@ import zipfile
 from pathlib import Path
 from unittest.mock import call, patch
 
-from candidate import (CANDIDATE_PACKAGES, EXE, build, main, notices, pack, prepare_stage2,
-                       reuse_stage2, smoke, stage_prepared, stage_wasi, target_dependencies, unpack)
+from candidate import (CLI_BIN_ARGS, CLI_GPU_BRIDGE_PACKAGES, EXE, NATIVE_PROVIDER_PACKAGES, build,
+                       main, notices, pack, prepare_stage2, reuse_stage2, smoke, stage_prepared,
+                       stage_wasi, target_dependencies, unpack)
 
 
 class CandidateTest(unittest.TestCase):
@@ -38,9 +39,11 @@ class CandidateTest(unittest.TestCase):
             {"id": "provider-only", "source": "registry"},
         ]})
         cli, dependencies = build("host", {"normal", "provider-only"})
-        self.assertIn("shiki-cli/gpu", cargo.call_args.args[0])
-        for pkg in ("shiki-providers", "shiki-host-providers", "shiki-gpu", "shiki-cli"):
-            self.assertIn(pkg, cargo.call_args.args[0])
+        self.assertEqual(
+            cargo.call_args.args[0],
+            ["cargo", "build", "--release", "--locked", "-p", *CLI_BIN_ARGS,
+             "--message-format=json-render-diagnostics"],
+        )
         self.assertEqual(cli, Path(EXE))
         self.assertEqual([p["id"] for p in dependencies], ["normal", "provider-only"])
 
@@ -235,7 +238,7 @@ class Stage2Test(unittest.TestCase):
                 (self.bundle / "host").write_bytes(self.host.encode())
                 output = reuse_stage2(self.bundle, self.root / "式 🧪" / platform, self.target, host)
                 self.assertEqual(cargo.call_args.args[0],
-                                 ["cargo", "build", "--release", "--locked", "-p", *CANDIDATE_PACKAGES, "--lib"])
+                                 ["cargo", "build", "--release", "--locked", "-p", *CLI_GPU_BRIDGE_PACKAGES, "--lib"])
                 load.assert_called_with(str(self.target / "release" / library))
                 self.assertEqual(fn.argtypes, [ctypes.POINTER(ctypes.c_int64), ctypes.c_size_t])
                 self.assertEqual(fn.restype, ctypes.c_int64)
@@ -374,14 +377,16 @@ class WasiTest(unittest.TestCase):
                                SHIKI_PREBUILT_STAGE2_DIR=stage2_default), \
                     patch("candidate.reuse_stage2", return_value=stage2) as reuse:
                 artifacts.reset_mock()
-                artifacts.side_effect = [[{"package_id": workspace}, {"package_id": "windows-guest"}],
+                artifacts.side_effect = [[{"package_id": workspace}],
+                                         [{"package_id": "windows-guest"}],
                                          [{"package_id": workspace, "executable": str(self.root / EXE)}]]
                 main()
                 self.prepare.assert_not_called()
                 self.assertEqual(reuse.call_args.args[0], stage2)
                 self.assertEqual(artifacts.call_args_list, [
-                    call(*CANDIDATE_PACKAGES, "--lib"),
-                    call(*CANDIDATE_PACKAGES)])
+                    call(*NATIVE_PROVIDER_PACKAGES),
+                    call(*CLI_GPU_BRIDGE_PACKAGES, "--lib"),
+                    call(*CLI_BIN_ARGS)])
                 self.assertEqual(os.environ["SHIKI_PROVIDERS_DIR"], str(self.target))
                 for name, data in self.modules.items():
                     self.assertEqual((self.release / name).read_bytes(), data)
@@ -404,7 +409,7 @@ class WasiTest(unittest.TestCase):
         packages = [dict(self.package, id="guest"), {"id": "cli", "source": None}]
         metadata = json.dumps({"target_directory": str(self.target), "packages": packages})
         run.side_effect = ["revision", metadata, "host: host", metadata, str(self.root), "rustc 1"]
-        artifacts.side_effect = [[], [], [{"package_id": "guest"}],
+        artifacts.side_effect = [[], [], [], [{"package_id": "guest"}],
                                  [{"package_id": "cli", "executable": str(self.root / EXE)}]]
         with patch("sys.argv", ["candidate.py", "--target", "host", "--output", str(self.root)]):
             main()
@@ -414,8 +419,9 @@ class WasiTest(unittest.TestCase):
             ("shiki-cli", "--bin", "shiki", "--target", "wasm32-wasip1"),
         ])
         self.assertEqual([c.args for c in artifacts.call_args_list if "--target" not in c.args], [
-            (*CANDIDATE_PACKAGES, "--lib"),
-            CANDIDATE_PACKAGES,
+            NATIVE_PROVIDER_PACKAGES,
+            (*CLI_GPU_BRIDGE_PACKAGES, "--lib"),
+            CLI_BIN_ARGS,
         ])
 
     @patch("candidate.cargo_artifacts")
@@ -440,16 +446,19 @@ class WasiTest(unittest.TestCase):
 
         run.side_effect = command
         prepared = self.root / "dist/prepared"
-        artifacts.side_effect = [[{"package_id": workspace}, {"package_id": "native-guest"}]]
+        artifacts.side_effect = [[{"package_id": workspace}], [{"package_id": "native-guest"}]]
         with patch("sys.argv", ["candidate.py", "--prepare", "--target", "host", "--output", str(prepared)]):
             main()
-        self.assertEqual(artifacts.call_args_list, [call(*CANDIDATE_PACKAGES, "--lib")])
+        self.assertEqual(artifacts.call_args_list, [
+            call(*NATIVE_PROVIDER_PACKAGES),
+            call(*CLI_GPU_BRIDGE_PACKAGES, "--lib"),
+        ])
         self.assertEqual((prepared / "host").read_text(encoding="utf-8"), "host")
         self.assertEqual((prepared / bridge_name).read_bytes(), b"bridge-so")
         self.assertEqual(json.loads((prepared / "native-packages.json").read_bytes()), [self.record])
 
-        # Now package using --prepared-dir: only the single final build runs, with isolated SHIKI_PROVIDERS_DIR
-        # and prebuilt bridge passed to reuse_stage2 (zero emit_stage2 cargo rebuild).
+        # Now package using --prepared-dir: only the single final shiki-cli --bin shiki build runs,
+        # never rebuilding shiki-providers, shiki-host-providers, shiki-gpu, or --lib.
         artifacts.reset_mock()
         seen_env = {}
 
@@ -476,7 +485,9 @@ class WasiTest(unittest.TestCase):
             "--output", str(self.root),
         ]), patch("candidate.reuse_stage2", return_value=stage2) as reuse:
             main()
-        self.assertEqual(artifacts.call_args_list, [call(*CANDIDATE_PACKAGES)])
+        self.assertEqual(artifacts.call_args_list, [call("shiki-cli", "--bin", "shiki", "--features", "gpu")])
+        for forbidden in ("shiki-providers", "shiki-host-providers", "shiki-gpu", "--lib"):
+            self.assertNotIn(forbidden, artifacts.call_args.args)
         self.assertEqual(reuse.call_args.kwargs["bridge"], prepared / bridge_name)
         self.assertNotEqual(seen_env["SHIKI_PROVIDERS_DIR"], str(self.target))
         self.assertEqual(seen_env["SHIKI_STAGE2_DIR"], str(stage2))

@@ -226,7 +226,7 @@ fn native_columnar_matches_interpreter() {
     let program = dir
         .path()
         .join(format!("frame{}", std::env::consts::EXE_SUFFIX));
-    let reference = Command::new(env!("CARGO_BIN_EXE_shiki"))
+    let reference = shiki_command()
         .env_remove("SHIKI_STAGE2_BIN")
         .env("SHIKI_FRONTEND", "stage0")
         .arg("run")

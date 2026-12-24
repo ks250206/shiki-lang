@@ -71,17 +71,13 @@ WASI_MODULES = ("shiki_providers.wasm", "shiki.wasm")
 WASI_PACKAGES = "wasi-packages.json"
 NATIVE_PROVIDERS = ("providers", "host_providers", "gpu")
 NATIVE_PACKAGES = "native-packages.json"
-CANDIDATE_PACKAGES = (
-    "shiki-providers",
-    "-p",
-    "shiki-host-providers",
-    "-p",
-    "shiki-gpu",
-    "-p",
-    "shiki-cli",
-    "--features",
-    "shiki-cli/gpu",
-)
+# Build `shiki-gpu` and the `shiki-cli` host bridge together with `shiki-cli/gpu`
+# so Cargo resolves the exact same dependency feature graph (0 diffs) as the final
+# `shiki-cli --bin shiki --features gpu` build. `shiki_emit_v1` reaches zero
+# `#[cfg(feature = "gpu")]` gates and emits byte-identical Stage 2 outputs.
+NATIVE_PROVIDER_PACKAGES = ("shiki-providers", "-p", "shiki-host-providers")
+CLI_GPU_BRIDGE_PACKAGES = ("shiki-gpu", "-p", "shiki-cli", "--features", "shiki-cli/gpu")
+CLI_BIN_ARGS = ("shiki-cli", "--bin", "shiki", "--features", "gpu")
 PACKAGE_FIELDS = ("name", "version", "source")
 STAGE2_NATIVE = ("program.o", "runtime.c", "compiler_host.c")
 
@@ -166,8 +162,9 @@ def read_native_archive(directory, name, host):
 
 
 def build_native_deps():
-    """Build native provider archives and the compiler bridge with the CLI's unified feature set."""
-    artifacts = cargo_artifacts(*CANDIDATE_PACKAGES, "--lib")
+    """Build native provider archives and compiler bridge with the CLI's GPU feature graph."""
+    artifacts = cargo_artifacts(*NATIVE_PROVIDER_PACKAGES)
+    artifacts += cargo_artifacts(*CLI_GPU_BRIDGE_PACKAGES, "--lib")
     return {a["package_id"] for a in artifacts}
 
 
@@ -253,7 +250,7 @@ def stage_prepared(directory, providers_release, host, packages):
 
 def build(target, provider_ids=(), packages=None):
     """Cargo metadata alone unifies features from the workspace's dev dependencies."""
-    artifacts = cargo_artifacts(*CANDIDATE_PACKAGES)
+    artifacts = cargo_artifacts(*CLI_BIN_ARGS)
     built = {a["package_id"] for a in artifacts}
     built.update(provider_ids)
     executables = [Path(a["executable"]) for a in artifacts if a.get("executable")]
@@ -579,7 +576,7 @@ def export_stage2(directory):
 def emit_stage2(artifacts, target_dir, bridge=None):
     if bridge is None:
         subprocess.run(
-            ["cargo", "build", "--release", "--locked", "-p", *CANDIDATE_PACKAGES, "--lib"],
+            ["cargo", "build", "--release", "--locked", "-p", *CLI_GPU_BRIDGE_PACKAGES, "--lib"],
             cwd=ROOT, check=True,
         )
         bridge = target_dir / "release" / compiler_library_name()

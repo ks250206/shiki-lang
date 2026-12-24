@@ -630,8 +630,18 @@ jobs:
           unzip -q target/candidate/*.zip -d "$RUNNER_TEMP/dist"
           export SHIKI_TEST_CLI="$(find "$RUNNER_TEMP/dist" -type f -name shiki)"
           test -x "$SHIKI_TEST_CLI"
-          # Scope the missing toolchain to test processes, including discovery.
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="env RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo"
+          # Scope the missing toolchain to test processes (including discovery) and remove
+          # any archived unpackaged target/release/shiki so only SHIKI_TEST_CLI can run.
+          cat <<'EOF' > "$RUNNER_TEMP/cleanroom-runner.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          rm -f "$GITHUB_WORKSPACE/target/release/shiki"
+          test ! -e "$GITHUB_WORKSPACE/target/release/shiki"
+          exec env -u CARGO_BIN_EXE_shiki -u NEXTEST_BIN_EXE_shiki \
+            RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/cleanroom-runner.sh"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/cleanroom-runner.sh"
           cargo +stable nextest run \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
             --workspace-remap . \
@@ -674,7 +684,16 @@ jobs:
           unzip -q target/candidate/*.zip -d "$RUNNER_TEMP/dist"
           export SHIKI_TEST_CLI="$(find "$RUNNER_TEMP/dist" -type f -name shiki)"
           test -x "$SHIKI_TEST_CLI"
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="env RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo"
+          cat <<'EOF' > "$RUNNER_TEMP/cleanroom-runner.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          rm -f "$GITHUB_WORKSPACE/target/release/shiki"
+          test ! -e "$GITHUB_WORKSPACE/target/release/shiki"
+          exec env -u CARGO_BIN_EXE_shiki -u NEXTEST_BIN_EXE_shiki \
+            RUSTC=/nonexistent/rustc CARGO=/nonexistent/cargo "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/cleanroom-runner.sh"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/cleanroom-runner.sh"
           cargo +stable nextest run \
             --archive-file "$RUNNER_TEMP/nextest/shiki-linux-tests.tar.zst" \
             --workspace-remap . \
@@ -1026,23 +1045,12 @@ jobs:
           path: conformance.json
           if-no-files-found: error
 
-  # Pre-build macOS/Windows native provider archives and compiler bridge in
-  # parallel with selfhost-bootstrap. Designated writers for `mac-release` and
-  # `win-release` rust-cache on main.
-  candidate-prepare:
+  # Pre-build Windows native provider archives and compiler bridge in parallel
+  # with selfhost-bootstrap. Designated writer for `win-release` rust-cache on main.
+  candidate-prepare-windows:
     needs: scope
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            cache-key: mac-release
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            cache-key: win-release
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2025
     timeout-minutes: 45
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
@@ -1053,34 +1061,24 @@ jobs:
           python-version: '3.13'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ matrix.cache-key }}
+          shared-key: win-release
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: python -B scripts/test_candidate.py
       - run: python -B scripts/test_cleanroom_e2e.py
-      - run: python scripts/candidate.py --prepare --target ${{ matrix.target }} --output dist/prepared
+      - run: python scripts/candidate.py --prepare --target x86_64-pc-windows-msvc --output dist/prepared
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: shiki-prepared-${{ matrix.target }}
+          name: shiki-prepared-x86_64-pc-windows-msvc
           path: dist/prepared
           retention-days: 1
           if-no-files-found: error
 
-  # Final embedded Stage 2 link, packaging, and offline cleanroom E2E.
-  candidate:
-    needs: [scope, wasi-artifacts, selfhost-bootstrap, candidate-prepare]
+  # Final Windows embedded Stage 2 link, packaging, and offline cleanroom E2E.
+  candidate-windows:
+    needs: [scope, wasi-artifacts, selfhost-bootstrap, candidate-prepare-windows]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            cache-key: mac-release
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            cache-key: win-release
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2025
     timeout-minutes: 45
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
@@ -1091,7 +1089,7 @@ jobs:
           python-version: '3.13'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ matrix.cache-key }}
+          shared-key: win-release
           cache-bin: false
           save-if: false
       - run: rustup component add rust-docs
@@ -1105,24 +1103,63 @@ jobs:
           path: dist/stage2
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: shiki-prepared-${{ matrix.target }}
+          name: shiki-prepared-x86_64-pc-windows-msvc
           path: dist/prepared
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - uses: ./.github/actions/install-wasmtime
-      - run: python scripts/candidate.py --target ${{ matrix.target }} --wasi-dir dist/wasi --stage2-dir dist/stage2 --prepared-dir dist/prepared
+      - run: python scripts/candidate.py --target x86_64-pc-windows-msvc --wasi-dir dist/wasi --stage2-dir dist/stage2 --prepared-dir dist/prepared
       - name: Test the ZIP offline
         shell: bash
-        run: |
-          prefix=()
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            prefix=(sandbox-exec -p '(version 1)(allow default)(deny network*)')
-          fi
-          "${prefix[@]}" python scripts/cleanroom_e2e.py --zip target/candidate/shiki-*.zip --target ${{ matrix.target }}
+        run: python scripts/cleanroom_e2e.py --zip target/candidate/shiki-*.zip --target x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: shiki-cli-${{ matrix.target }}
+          name: shiki-cli-x86_64-pc-windows-msvc
+          path: target/candidate
+          if-no-files-found: error
+
+  # Single macOS candidate job (avoids consuming a second scarce macos-15 runner).
+  # Designated writer for `mac-release` rust-cache on main.
+  candidate-macos:
+    needs: [scope, wasi-artifacts, selfhost-bootstrap]
+    if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: mac-release
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: rustup component add rust-docs
+      - run: python -B scripts/test_candidate.py
+      - run: python -B scripts/test_cleanroom_e2e.py
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-wasi-artifacts
+          path: dist/wasi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: shiki-stage2-artifacts
+          path: dist/stage2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/install-wasmtime
+      - run: python scripts/candidate.py --target aarch64-apple-darwin --wasi-dir dist/wasi --stage2-dir dist/stage2
+      - name: Test the ZIP offline
+        shell: bash
+        run: sandbox-exec -p '(version 1)(allow default)(deny network*)' python scripts/cleanroom_e2e.py --zip target/candidate/shiki-*.zip --target aarch64-apple-darwin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shiki-cli-aarch64-apple-darwin
           path: target/candidate
           if-no-files-found: error
 
@@ -1364,13 +1401,14 @@ jobs:
   # Non-gating Pages build and deployment artifact job (excluded from `ci-required`).
   # Designated writer for `docs-pages` rust-cache on main.
   pages:
-    needs: [scope, editor, package-linux, candidate-linux, candidate, audit]
+    needs: [scope, editor, package-linux, candidate-linux, candidate-macos, candidate-windows, audit]
     if: >-
       github.event_name != 'pull_request'
       && !cancelled() && needs.scope.result == 'success' && needs.editor.result == 'success'
       && needs.audit.result == 'success'
       && needs.scope.outputs.docs_only != 'true' && needs.package-linux.result == 'success'
-      && needs.candidate-linux.result == 'success' && needs.candidate.result == 'success'
+      && needs.candidate-linux.result == 'success'
+      && needs.candidate-macos.result == 'success' && needs.candidate-windows.result == 'success'
     env:
       SHIKI_BASE: /shiki-lang/
     runs-on: ubuntu-latest
@@ -1443,8 +1481,9 @@ jobs:
       - component-helper
       - package-linux
       - candidate-linux
-      - candidate-prepare
-      - candidate
+      - candidate-prepare-windows
+      - candidate-windows
+      - candidate-macos
       - platform-native
       - interop
       - wac
