@@ -137,6 +137,9 @@ pub struct Globals {
   pub operations: Map[String, ast.Prototype],
   // The effect groups and generic effects of each module. See `group`.
   pub groups: Map[String, ast.EffectGroup],
+  // The labels that each effect group stands for, in terms of its own type
+  // parameters. `settle_group` fills it once, dependencies first.
+  pub expansions: Map[String, Array[String]],
   pub functions: Map[String, FnSig],
   pub records: Map[String, Record],
   pub enums: Map[String, EnumInfo],
@@ -1896,15 +1899,53 @@ pub fn effect_arguments(g: Globals, m: Int, generics: Array[String], n: Name, pa
         return Err(problem("SHK-T002", at(g.modules[m].file, t.span), "`_` cannot stand for a type argument of an effect"))
       }
     }
-    out = out.push(lower(g, m, generics, t)?)
+    let argument = lower(g, m, generics, t)?
+    // An instance is told by its type arguments, so each has to be a known
+    // type or an associated type of a parameter in scope.
+    if let Some(text) = foreign_projection(argument, generics) {
+      return Err(problem("SHK-N001", at(g.modules[m].file, t.span), "unknown type '" + text + "' in a type argument of an effect; an associated type needs a type parameter, as in S.Item"))
+    }
+    out = out.push(argument)
   }
   Ok(out)
+}
+
+// An associated type in `t` that belongs to no type parameter.
+fn foreign_projection(t: Ty, generics: Array[String]) -> Option[String] {
+  if let Ty.TyProj(owner, _) = t {
+    return if owner == "Self" || generics.contains(owner) { None } else { Some(types.show(t)) }
+  }
+  for part in types.parts(t).concat(types.row_arguments(t)) {
+    if let Some(text) = foreign_projection(part, generics) {
+      return Some(text)
+    }
+  }
+  None
+}
+
+// Rows and their labels stay below these limits, whatever the groups that
+// they name multiply to.
+const MAX_LABELS: Int = 1024
+const MAX_LABEL_TEXT: Int = 65536
+
+fn bounded_labels(labels: Array[String], site: Loc) -> Result[Array[String], Problem] {
+  let out = types.label_set(labels)
+  let mut size = 0
+  for l in out { size += l.byte_len() }
+  if out.len() > MAX_LABELS || size > MAX_LABEL_TEXT {
+    return Err(too_many_labels(site))
+  }
+  Ok(out)
+}
+
+fn too_many_labels(site: Loc) -> Problem {
+  problem("SHK-E001", site, "the effect groups here stand for too many or too large effects")
 }
 
 // The labels of one written effect. A label is named after the declaration,
 // like a type, so that `Ask`, `a.Ask` and the `Ask` of the module `a` itself
 // are one effect. An effect group stands for the effects it names.
-fn effect_labels(g: Globals, m: Int, generics: Array[String], n: Name, written: Array[TypeExpr], active: Array[String]) -> Result[Array[String], Problem] {
+fn effect_labels(g: Globals, m: Int, generics: Array[String], n: Name, written: Array[TypeExpr]) -> Result[Array[String], Problem] {
   if parser.builtin_effect(n.text) {
     let _ = effect_arguments(g, m, generics, n, 0, written)?
     return Ok([n.text])
@@ -1918,19 +1959,28 @@ fn effect_labels(g: Globals, m: Int, generics: Array[String], n: Name, written: 
   }
   let args = effect_arguments(g, m, generics, n, e.generics.len(), written)?
   let name = g.modules[home].prefix + e.name.text
-  let row = match e.alias { Some(row) => row, None => return Ok([types.effect_label(name, args)]) }
-  if active.contains(name) || active.len() >= 64 {
-    return Err(problem("SHK-E001", at(g.modules[home].file, e.name.span), "effect group '" + e.name.text + "' names itself"))
+  if e.alias.is_none() {
+    return Ok([types.effect_label(name, args)])
   }
-  let params = generic_names(e.generics)
-  let mut out: Array[String] = []
-  for i in 0..<row.labels.len() { out = out.concat(effect_labels(g, home, params, row.labels[i], ast.label_arguments(row, i), active.push(name))?) }
-  Ok(types.substitute_row(Row { labels: out, ..types.pure() }, params, args).labels)
+  match g.expansions.get(name) {
+    Some(labels) => {
+      let site = at(g.modules[m].file, n.span)
+      let params = generic_names(e.generics)
+      if types.substituted_size(labels, params, args) > MAX_LABEL_TEXT {
+        return Err(too_many_labels(site))
+      }
+      bounded_labels(types.substitute_row(Row { labels, ..types.pure() }, params, args).labels, site)
+    },
+    None => Err(problem("SHK-E001", at(g.modules[home].file, e.name.span), "effect group '" + e.name.text + "' names itself")),
+  }
 }
 
 pub fn row_of(g: Globals, m: Int, generics: Array[String], e: ast.Effects) -> Result[Row, Problem] {
   let mut labels: Array[String] = []
-  for i in 0..<e.labels.len() { labels = labels.concat(effect_labels(g, m, generics, e.labels[i], ast.label_arguments(e, i), [])?) }
+  for i in 0..<e.labels.len() {
+    labels = labels.concat(effect_labels(g, m, generics, e.labels[i], ast.label_arguments(e, i))?)
+    if labels.len() > MAX_LABELS { labels = bounded_labels(labels, at(g.modules[m].file, e.labels[i].span))? }
+  }
   let tail = match e.tail {
     Some(n) => Some(n.text),
     None => None,
@@ -1950,8 +2000,8 @@ pub fn member_type(g: Globals, home: Int, e: ast.EffectGroup, op: ast.Prototype,
   Ok(Ty.TyFn(params, types.substitute(result, generics, args), row))
 }
 
-// The declarations of effect groups: distinct names and parameters, known
-// types, and aliases that end.
+// The declarations of effect groups: distinct names and parameters, and
+// known types. `settle_group` has checked that aliases end.
 fn check_groups(g: Globals, m: Int, names: Set[String]) -> Result[Unit, Problem] {
   let md = g.modules[m]
   if md.program.groups.is_empty() {
@@ -1972,11 +2022,6 @@ fn check_groups(g: Globals, m: Int, names: Set[String]) -> Result[Unit, Problem]
       let mut taken: Set[String] = Set.new()
       for p in op.params { if p.name.text != "_" { taken = unique(taken, p.name.text, at(md.file, p.name.span))? } }
       let _ = member_type(g, m, e, op, args)?
-    }
-    if let Some(row) = e.alias {
-      for i in 0..<row.labels.len() {
-        let _ = effect_labels(g, m, params, row.labels[i], ast.label_arguments(row, i), [md.prefix + e.name.text])?
-      }
     }
   }
   Ok(())
@@ -2113,6 +2158,12 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
     TypeKind.Projection(a, b) => Ok(Ty.TyProj(a.text, b.text)),
     TypeKind.Named(n, args) => {
       let text = n.text
+      // An expression spells the associated type `S.Item` as a dotted name.
+      if let Some((owner, item)) = text.split_once(".") {
+        if args.is_empty() && !text.contains("::") && (owner == "Self" || generics.contains(owner)) {
+          return Ok(Ty.TyProj(owner, item))
+        }
+      }
       if generics.contains("$" + text) {
         return Err(problem("SHK-T002", at(file, n.span), "const parameter is not a type"))
       }
@@ -2387,52 +2438,108 @@ pub fn unique(seen: Set[String], name: String, site: Loc) -> Result[Set[String],
   Ok(seen.insert(name))
 }
 
-// The named types that a written type mentions, in order.
-fn mentioned(t: TypeExpr) -> Array[String] {
+// Type aliases and effect groups can name each other: a group in the row of a
+// function type, and a type as the argument of an effect. `done` has every
+// alias that ends, with the depth of the aliases below it.
+struct Settled { g: Globals, done: Map[String, Int] }
+
+const ALIAS_DEPTH: Int = 64
+
+fn settle_types(s: Settled, m: Int, items: Array[TypeExpr], active: Array[String]) -> Result[(Settled, Int), Problem] {
+  let mut s = s
+  let mut depth = 0
+  for t in items {
+    let (next, below) = settle_type(s, m, t, active)?
+    s = next
+    depth = depth.max(below)
+  }
+  Ok((s, depth))
+}
+
+// Settle the aliases that a written type mentions, in order.
+fn settle_type(s: Settled, m: Int, t: TypeExpr, active: Array[String]) -> Result[(Settled, Int), Problem] {
   match t.kind {
     TypeKind.Named(n, args) => {
-      let mut out = [n.text]
-      for a in args { out = out.concat(mentioned(a)) }
-      out
+      let (s, depth) = settle_alias(s, m, n.text, active)?
+      let (s, below) = settle_types(s, m, args, active)?
+      Ok((s, depth.max(below)))
     },
-    TypeKind.Function(params, result, _, _) => {
-      let mut out: Array[String] = []
-      for a in params { out = out.concat(mentioned(a)) }
-      out.concat(mentioned(result))
+    TypeKind.Tuple(items) => settle_types(s, m, items, active),
+    TypeKind.Function(params, result, row, _) => {
+      let (s, depth) = settle_types(s, m, params.push(result), active)?
+      let (s, below) = settle_row(s, m, row, active)?
+      Ok((s, depth.max(below)))
     },
-    _ => [],
+    _ => Ok((s, 0)),
   }
+}
+
+fn settle_row(s: Settled, m: Int, row: ast.Effects, active: Array[String]) -> Result[(Settled, Int), Problem] {
+  let mut s = s
+  let mut depth = 0
+  for i in 0..<row.labels.len() {
+    let (next, below) = settle_types(s, m, ast.label_arguments(row, i), active)?
+    s = next
+    depth = depth.max(below)
+    if let Some((home, e)) = group_of(s.g, m, row.labels[i].text) {
+      if e.alias.is_some() {
+        let (next, below) = settle_group(s, home, e, active)?
+        s = next
+        depth = depth.max(below)
+      }
+    }
+  }
+  Ok((s, depth))
 }
 
 // `Globals::collect_aliases`: an alias may name other aliases, but not
 // itself, through at most 64 of them; then its target must lower.
-fn check_alias(g: Globals, m: Int, a: ast.TypeAlias, active: Array[String], done: Set[String]) -> Result[Set[String], Problem] {
-  let md = g.modules[m]
-  let name = md.prefix + a.name.text
-  if done.contains(name) {
-    return Ok(done)
+fn settle_alias(s: Settled, m: Int, text: String, active: Array[String]) -> Result[(Settled, Int), Problem] {
+  let name = match type_name(s.g, m, text) { Some(q) => q, None => return Ok((s, 0)) }
+  let home = match s.g.aliases.get(name) { Some(a) => a.home, None => return Ok((s, 0)) }
+  if let Some(depth) = s.done.get(name) {
+    return Ok((s, depth))
   }
-  if active.len() >= 64 || active.contains(name) {
-    return Err(problem("SHK-T002", at(md.file, a.name.span), "cyclic or deeply nested type alias"))
-  }
-  let active = active.push(name)
-  let mut done = done
-  for dep in mentioned(a.target) {
-    match type_name(g, m, dep) {
-      Some(q) => match g.aliases.get(q) {
-        Some(inner) => {
-          let home = g.modules[inner.home]
-          for b in home.program.aliases {
-            if home.prefix + b.name.text == q { done = check_alias(g, inner.home, b, active, done)? }
-          }
-        },
-        None => (),
-      },
-      None => (),
+  let md = s.g.modules[home]
+  for a in md.program.aliases {
+    if md.prefix + a.name.text != name { continue }
+    if active.len() >= ALIAS_DEPTH || active.contains(name) {
+      return Err(problem("SHK-T002", at(md.file, a.name.span), "cyclic or deeply nested type alias"))
     }
+    let (s, below) = settle_type(s, home, a.target, active.push(name))?
+    let _ = lower(s.g, home, generic_names(a.generics), a.target)?
+    return Ok((Settled { done: s.done.insert(name, below + 1), ..s }, below + 1))
   }
-  let _ = lower(g, m, generic_names(a.generics), a.target)?
-  Ok(done.insert(name))
+  Ok((s, 0))
+}
+
+// ADR 0398. The labels of a group, once those of every group that it names
+// are known. So a group that many others name is expanded once.
+fn settle_group(s: Settled, home: Int, e: ast.EffectGroup, active: Array[String]) -> Result[(Settled, Int), Problem] {
+  let md = s.g.modules[home]
+  // `=` keeps the names of groups apart from those of types.
+  let name = md.prefix + e.name.text
+  let key = "=" + name
+  if let Some(depth) = s.done.get(key) {
+    return Ok((s, depth))
+  }
+  let site = at(md.file, e.name.span)
+  if active.contains(key) {
+    return Err(problem("SHK-E001", site, "effect group '" + e.name.text + "' names itself"))
+  }
+  let deep = problem("SHK-E001", site, "effect group '" + e.name.text + "' names other groups more than " + ALIAS_DEPTH.to_string() + " levels deep")
+  if active.len() >= ALIAS_DEPTH {
+    return Err(deep)
+  }
+  let row = e.alias.unwrap()
+  let (s, below) = settle_row(s, home, row, active.push(key))?
+  if below >= ALIAS_DEPTH {
+    return Err(deep)
+  }
+  let mut labels: Array[String] = []
+  for i in 0..<row.labels.len() { labels = bounded_labels(labels.concat(effect_labels(s.g, home, generic_names(e.generics), row.labels[i], ast.label_arguments(row, i))?), site)? }
+  let g = Globals { expansions: s.g.expansions.insert(name, labels), ..s.g }
+  Ok((Settled { g, done: s.done.insert(key, below + 1) }, below + 1))
 }
 
 // The type parameters of a declaration are distinct and shadow no type.
@@ -2574,7 +2681,17 @@ fn associated_type(g: Globals, m: Int, i: ast.Impl, t: Ty) -> Result[Ty, Problem
   }
   let mut children: Array[Ty] = []
   for part in types.parts(t) { children = children.push(associated_type(g, m, i, part)?) }
-  Ok(if children.is_empty() { t } else { types.rebuild(t, children) })
+  let out = if children.is_empty() { t } else { types.rebuild(t, children) }
+  Ok(match out {
+    Ty.TyFn(params, result, row) => Ty.TyFn(params, result, own_row(g, m, i, row)),
+    _ => out,
+  })
+}
+
+// A row with the associated types that the impl gives. An associated type
+// whose target is unknown stays, and `lower` reports the target.
+fn own_row(g: Globals, m: Int, i: ast.Impl, row: Row) -> Row {
+  types.map_row(row, fn(t: Ty) { associated_type(g, m, i, t).unwrap_or(t) })
 }
 
 fn names_of(names: Array[Name]) -> Set[String] {
@@ -2685,8 +2802,8 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
               return Err(problem("SHK-T016", at(md.file, arg.name.span), format("method '{0}.{1}' implements '{2}.{1}', whose parameter '{3}' is local, so it must be declared `local {3}` too", owner, member, name, arg.name.text)))
             }
           }
-          let row = types.map_row(row_of(g, home, names.concat(own), req.effect_row)?, fn(t: Ty) { associated_type(g, m, i, types.substitute(t, names, values)).unwrap_or(t) })
-          let extra = actual.row.labels.iter().filter(fn(label: String) { !row.labels.contains(label) }).collect()
+          let row = own_row(g, m, i, types.substitute_row(row_of(g, home, names.concat(own), req.effect_row)?, names, values))
+          let extra = own_row(g, m, i, actual.row).labels.iter().filter(fn(label: String) { !row.labels.contains(label) }).collect()
           if actual.row.tail != None && row.tail == None && extra.is_empty() {
             return Err(problem("SHK-T007", actual.decl, prefix + " must keep the effects of the trait declaration" + types.show_row(row)))
           }
@@ -2728,7 +2845,7 @@ pub fn library_globals(modules: Array[Module]) -> Result[Globals, Problem] {
 
 fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[Globals, Problem] {
   let (builtins, statics) = builtin_table(used)
-  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), groups: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
+  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), groups: Map.new(), expansions: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
   g = implementation_tables(g)
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()
@@ -2758,10 +2875,14 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       g.aliases = g.aliases.insert(md.prefix + a.name.text, Alias { generics: generic_names(a.generics), target: a.target, home: m })
     }
   }
-  let mut done: Set[String] = Set.new()
+  let mut settled = Settled { g, done: Map.new() }
   for m in 0..<count {
-    for a in g.modules[m].program.aliases { done = check_alias(g, m, a, [], done)? }
+    for a in modules[m].program.aliases { settled = settle_alias(settled, m, a.name.text, [])?.0 }
   }
+  for m in 0..<count {
+    for e in modules[m].program.groups { if e.alias.is_some() { settled = settle_group(settled, m, e, [])?.0 } }
+  }
+  g = settled.g
   for m in 0..<count { check_groups(g, m, names)? }
   for m in 0..<count {
     let md = g.modules[m]
@@ -2836,7 +2957,18 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
         }
         let sig = signature(g, m, owner + "." + member, outer, f)?
         let result = associated_type(g, m, i, sig.result)?
-        table = table.insert(member_key(g, m, i, member), FnSig { result, ..sig })
+        let mut params = sig.params
+        let mut row = sig.row
+        if types.has_applied_row(Ty.TyFn(params, result, row)) {
+          for k in 0..<params.len() { params[k] = associated_type(g, m, i, params[k])? }
+          row = own_row(g, m, i, row)
+          for (owner, item) in types.items(Ty.TyFn(params, result, row)) {
+            if owner == "Self" {
+              return Err(problem("SHK-N001", site, "unknown type 'Self." + item + "' in the signature of '" + member + "'"))
+            }
+          }
+        }
+        table = table.insert(member_key(g, m, i, member), FnSig { params, result, row, ..sig })
       }
       g.methods = g.methods.insert(owner, table)
     }
@@ -2850,7 +2982,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       if f.test || name == "main" {
         for i in 0..<f.signature.effect_row.labels.len() {
           let label = f.signature.effect_row.labels[i]
-          for named in effect_labels(g, m, generic_names(f.signature.generics), label, ast.label_arguments(f.signature.effect_row, i), [])? {
+          for named in effect_labels(g, m, generic_names(f.signature.generics), label, ast.label_arguments(f.signature.effect_row, i))? {
             if !parser.builtin_effect(named) {
               let shown = if group_of(g, m, label.text).is_some() { types.show_label(named) } else { label.text.replace("::", ".") }
               return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + shown + " at entry point"))

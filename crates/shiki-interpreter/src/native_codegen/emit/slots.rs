@@ -1258,7 +1258,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .filter_map(|i| match i.op {
             Op::Handle(..) => Some(EVIDENCE),
             Op::HandleGroup(..) => Some(GROUP_EVIDENCE),
-            Op::Perform(id, _) => scoped_operation(&p.operations[id.0]).then_some(EVIDENCE),
+            Op::Perform(id, _) => p.operations[id.0].handleable().then_some(EVIDENCE),
             _ => None,
         })
         .max()
@@ -1625,7 +1625,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let effect = match inst.op {
                 Op::Handle(id, ..) => Some((id, 0)),
                 Op::HandleGroup(g, ..) => Some((p.groups[g.0].first, 3)),
-                Op::Perform(id, _) if scoped_operation(&p.operations[id.0]) => Some((id, 1)),
+                Op::Perform(id, _) if p.operations[id.0].handleable() => Some((id, 1)),
                 _ => None,
             };
             if effect.is_some() || matches!(inst.op, Op::Call { .. }) {

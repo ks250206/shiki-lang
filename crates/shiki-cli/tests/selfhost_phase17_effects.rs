@@ -115,18 +115,31 @@ fn build_js(dir: &Path, stage: Option<&Path>, pipeline: &str) -> PathBuf {
 /// The Core VM, Native Core, WasmGC and JS Core agree on the output, the exit
 /// status and the trap with its position.
 fn assert_parity(name: &str, source: &str, stdout: &str, trap: Option<(&str, &str)>) {
+    assert_modules_parity(name, source, &[], stdout, trap);
+}
+
+fn assert_modules_parity(
+    name: &str,
+    source: &str,
+    modules: &[(&str, &str)],
+    stdout: &str,
+    trap: Option<(&str, &str)>,
+) {
     let Some(stage) = stage2_bin() else { return };
     let stage = stage.as_deref();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("main.shiki"), source).unwrap();
+    for (file, text) in modules {
+        fs::write(dir.join(file), text).unwrap();
+    }
     let on = |target: &[&str]| {
         let args = [&["run", "main.shiki", "--format=json"], target].concat();
         observed(&run(dir, stage, &args), &format!("{name} on {target:?}"))
     };
     // The default run uses the Core VM: no other route knows the syntax.
     let expected = on(&[]);
-    assert_eq!(expected.1, stdout, "{name}");
+    assert_eq!(expected.1, stdout, "{name}: {:?}", expected.2);
     let found = expected.2.as_ref();
     let found = found.map(|t| (t.0.as_str(), &source[t.2 as usize..t.3 as usize]));
     assert_eq!(found, trap, "{name}");
@@ -342,6 +355,195 @@ fn main() effects { Console } {
     );
 }
 
+/// The default run lowers with Stage 2 and executes Core, also when another
+/// module declares the generic effects.
+#[test]
+fn generic_effects_of_another_module_run_as_core() {
+    let library = r#"module m
+pub struct Wrap[T] { pub v: T }
+pub fn wrap[T](v: T) -> Wrap[T] { Wrap { v } }
+pub effect Store[T] {
+  fn get() -> T
+  fn put(v: T)
+}
+pub effect group Kept[T] = { Store[Wrap[T]] }
+pub fn swap[T](v: T) -> T effects { Kept[T] } {
+  let old = Store[Wrap[T]].get().v
+  Store[Wrap[T]].put(wrap(v))
+  old
+}
+"#;
+    // The case of an alias does not matter, and neither instance is the other.
+    let source = r#"import m
+import m as M
+fn number() -> Int effects { M.Store[M.Wrap[Int]] } { M.Store[M.Wrap[Int]].get().v + M.swap(1) }
+fn text() -> String effects { m.Kept[String] } { M.Store[m.Wrap[String]].get().v + m.swap("a") }
+fn main() effects { Console } {
+  println(M.Store[M.Wrap[Int]].handle(fn() effects { m.Store[m.Wrap[Int]] } { number() }, {
+    get: fn() { M.wrap(20) },
+    put: fn(w: M.Wrap[Int]) effects { Console } { println(w.v) },
+  }))
+  println(m.Store[M.Wrap[String]].handle(fn() effects { M.Kept[String] } { text() }, {
+    get: fn() { m.wrap("t") },
+    put: fn(w: m.Wrap[String]) effects { Console } { println(w.v) },
+  }))
+}
+"#;
+    let modules = [("m.shiki", library)];
+    assert_modules_parity("modules", source, &modules, "1\n40\na\ntt\n", None);
+
+    let Some(stage) = stage2_bin() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("m.shiki"), library).unwrap();
+    fs::write(dir.join("main.shiki"), source).unwrap();
+    let trace = dir.join("run.trace");
+    let out = shiki_cmd(dir, stage.as_deref())
+        .env("SHIKI_PIPELINE_TRACE", &trace)
+        .args(["run", "main.shiki"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let row: Value = serde_json::from_str(fs::read_to_string(&trace).unwrap().trim()).unwrap();
+    assert_eq!(row["frontend"], "stage2", "{row}");
+    assert_eq!(row["actualRoute"], "core", "{row}");
+
+    // One instance does not handle the other.
+    let wrong = source.replace(
+        "fn main()",
+        "fn wrong() -> Int effects { M.Store[M.Wrap[String]] } { number() }\nfn main()",
+    );
+    for (source, message) in [
+        (wrong, "Store[m.Wrap[Int]]"),
+        (source.replace("M.Wrap[Int]] }", "M.Wrop[Int]] }"), "Wrop"),
+        (source.replace("M.Wrap[Int]] }", "M.Item] }"), "Item"),
+    ] {
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let out = run(dir, stage.as_deref(), &["check", "main.shiki"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(message),
+            "{stderr}"
+        );
+    }
+}
+
+/// Type arguments that only the effects of a function name.
+#[test]
+fn effect_only_type_arguments_survive_lowering() {
+    let source = r#"effect Ping[T]() -> Int
+fn fire[T]() -> Int effects { Ping[T] } { Ping[T]() }
+fn both[A, B]() -> Int effects { Ping[A], Ping[B] } { Ping[A]() * 10 + Ping[B]() }
+struct Box { n: Int }
+impl Box {
+  fn poke[T](self: Self) -> Int effects { Ping[T] } { self.n + Ping[T]() }
+}
+trait Tag {
+  fn tag[T](self: Self) -> Int effects { Ping[T] }
+}
+impl Tag for Box {
+  fn tag[T](self: Self) -> Int effects { Ping[T] } { self.n * Ping[T]() }
+}
+fn call(f: fn() -> Int effects { Ping[String] }) -> Int effects { Ping[String] } { f() }
+fn pair(f: fn() -> Int effects { Ping[Int], Ping[String] }) -> Int effects { Ping[Int], Ping[String] } { f() }
+fn through[X, T: Tag](t: T) -> Int effects { Ping[X] } {
+  let f = fire[X]
+  f() + t.tag[X]()
+}
+fn all() -> Array[Int] effects { Ping[Int], Ping[String] } {
+  let f = fire[Int]
+  let g = both[String, Int]
+  let b = Box { n: 100 }
+  [f(), g(), fire[String](), call(fire), pair(both[Int, String]), b.poke[Int](), b.poke[String](), through[String, Box](b), through[Int, Box](b)]
+}
+fn main() effects { Console } {
+  println(Ping[Int].handle(fn() effects { Ping[Int] } {
+    Ping[String].handle(fn() effects { Ping[Int], Ping[String] } { all() }, fn() { 2 })
+  }, fn() { 1 }))
+}
+"#;
+    let stdout = "[1, 21, 2, 2, 12, 101, 102, 202, 101]\n";
+    assert_parity("effect-only type arguments", source, stdout, None);
+}
+
+/// `Store[S.Item]` is the instance that the associated type of `S` tells.
+#[test]
+fn associated_types_tell_instances() {
+    let source = with_store(
+        r#"trait Source {
+  type Item
+  fn item(self: Self) -> Self.Item
+  fn fill(self: Self) effects { Store[Self.Item] }
+  fn both(self: Self) -> Self.Item effects { Store[Self.Item] } {
+    self.fill()
+    Store[Self.Item].get()
+  }
+}
+struct S { n: Int }
+struct Box[T] { v: T }
+impl Source for S {
+  type Item = Int
+  fn item(self: Self) -> Int { self.n }
+  fn fill(self: Self) effects { Store[Self.Item] } { Store[Int].put(self.n) }
+}
+impl[E] Source for Box[E] {
+  type Item = Array[E]
+  fn item(self: Self) -> Array[E] { [self.v] }
+  fn fill(self: Self) effects { Store[Array[E]] } { Store[Array[E]].put(self.item()) }
+}
+fn read[A: Source](a: A) -> A.Item effects { Store[A.Item] } {
+  Store[A.Item].put(a.item())
+  a.fill()
+  Store[A.Item].get()
+}
+fn feed[A: Source](a: A, f: fn(A.Item) -> Int effects { Store[A.Item] }) -> Int effects { Store[A.Item] } { f(read(a)) }
+fn main() effects { Console } {
+  println(Store[Int].handle(fn() effects { Store[Int] } {
+    feed(S { n: 4 }, fn(v: Int) effects { Store[Int] } { v + Store[Int].get() + S { n: 5 }.both() })
+  }, { get: fn() { 30 }, put: fn(v: Int) effects { Console } { println(v) } }))
+  println(Store[Array[String]].handle(fn() effects { Store[Array[String]] } { read(Box { v: "x" }) }, {
+    get: fn() { ["y"] },
+    put: fn(v: Array[String]) effects { Console } { println(v) },
+  }))
+}
+"#,
+    );
+    let stdout = "4\n4\n5\n90\n[\"x\"]\n[\"x\"]\n[\"y\"]\n";
+    assert_parity("associated types", &source, stdout, None);
+}
+
+/// Function types in the signature of an operation, also where they are the
+/// only use of an instance of another effect.
+#[test]
+fn operations_take_and_return_functions() {
+    let source = with_store(
+        r#"effect Make {
+  fn make() -> fn(Int) -> Int
+  fn other(n: Int) -> (fn() -> Int effects { Console })
+  fn last() -> Int
+}
+effect Pick[T]() -> fn(T) -> Int
+effect Run(f: fn() -> Int effects { Store[Int] }) -> Int
+fn use() -> Int effects { Make, Pick[String], Console } {
+  Make.make()(4) + Make.other(3)() + Make.last() + Pick[String]()("abc")
+}
+fn main() effects { Console } {
+  println(Pick[String].handle(fn() effects { Pick[String], Console } {
+    Make.handle(use, {
+      make: fn() { fn(x: Int) { x + 1 } },
+      other: fn(n: Int) { fn() effects { Console } { println("other"); n * 10 } },
+      last: fn() { 100 },
+    })
+  }, fn() { fn(s: String) { s.len() * 1000 } }))
+  println(Run.handle(fn() effects { Run } { Run(fn() effects { Store[Int] } { Store[Int].get() }) }, fn(f: fn() -> Int effects { Store[Int] }) {
+    Store[Int].handle(f, { get: fn() { 9 }, put: fn(v: Int) { () } })
+  }))
+}
+"#,
+    );
+    assert_parity("functions of operations", &source, "other\n3135\n9\n", None);
+}
+
 /// `(name, source after STORE, code, a part of the message)`.
 const REJECTED: &[(&str, &str, &str, &str)] = &[
     (
@@ -439,6 +641,78 @@ const REJECTED: &[(&str, &str, &str, &str)] = &[
         "async fn f() -> Int effects { Async } { await Store[Int].handle(fn() effects { Store[Int] } { 1 }, { get: fn() { 1 }, put: fn(v: Int) { () } }) }\nfn main() {}\n",
         "SHK-E002",
         "",
+    ),
+    (
+        "cycle through the row of a function type",
+        "effect group Loop = { Store[fn() -> Int effects { Loop }] }\nfn f() effects { Loop } {}\nfn main() {}\n",
+        "SHK-E001",
+        "names itself",
+    ),
+    (
+        "cycle of a type alias through a type argument",
+        "type F = fn() -> Int effects { Store[F] }\nfn f(g: F) {}\nfn main() {}\n",
+        "SHK-T002",
+        "cyclic",
+    ),
+    (
+        "cycle of a type alias and a group",
+        "type F = fn() -> Int effects { L }\neffect group L = { Store[F] }\nfn main() {}\n",
+        "SHK-T002",
+        "cyclic",
+    ),
+    (
+        "body of an operation of a group",
+        "effect Make {\n  fn a() -> fn() -> Int { 1 }\n}\nfn main() {}\n",
+        "SHK-E001",
+        "an effect operation has no body",
+    ),
+    (
+        "body of a generic operation",
+        "effect Make[T]() -> Int { 1 }\nfn main() {}\n",
+        "SHK-E001",
+        "an effect operation has no body",
+    ),
+    (
+        "effects of an operation of a group",
+        "effect Make {\n  fn a() -> fn(Int) -> Int effects { Console }\n}\nfn main() {}\n",
+        "SHK-E001",
+        "an effect operation has no 'effects' clause",
+    ),
+    (
+        "effects of a generic operation",
+        "effect Make[T]() -> Int effects { Console }\nfn main() {}\n",
+        "SHK-E001",
+        "an effect operation has no 'effects' clause",
+    ),
+    (
+        "contract of a generic operation",
+        "effect Make[T]() -> Int requires true\nfn main() {}\n",
+        "SHK-E001",
+        "an effect operation has no 'requires' clause",
+    ),
+    (
+        "contract of an operation of a group",
+        "effect Make {\n  fn a(n: Int) -> Int ensures result > n\n}\nfn main() {}\n",
+        "SHK-E001",
+        "an effect operation has no 'ensures' clause",
+    ),
+    (
+        "associated type of a type without one",
+        "trait Source {\n  type Item\n}\nfn f[S](s: S) effects { Store[S.Item] } {}\nfn g() effects { Store[Int] } { f(1) }\nfn main() {}\n",
+        "SHK-T007",
+        "has no associated type 'Item'",
+    ),
+    (
+        "another associated type than the effect",
+        "trait Source {\n  type Item\n}\nstruct S { n: Int }\nimpl Source for S {\n  type Item = Int\n}\nfn f[A: Source](a: A) effects { Store[A.Item] } {}\nfn g() effects { Store[String] } { f(S { n: 1 }) }\nfn main() {}\n",
+        "SHK-E001",
+        "Store[Int]",
+    ),
+    (
+        "type argument that nothing tells",
+        "fn f[T]() effects { Store[T] } {}\nfn main() {\n  let g = f\n}\n",
+        "SHK-T003",
+        "cannot infer the type argument T",
     ),
     (
         "asynchronous clause",
@@ -546,9 +820,11 @@ fn module_info_expands_groups_into_their_effects() {
         .collect();
     assert!(kinds.contains(&("All", "effect-group")), "{kinds:?}");
     assert!(kinds.contains(&("Cell", "effect")), "{kinds:?}");
-    // A module without groups answers as before.
     let net = &answer["modules"][1];
     assert_eq!(net["declaredEffects"], json!(["Audit"]));
+    // Only these need no permission of whoever performs them.
+    assert_eq!(net["ordinaryEffects"], json!(["Audit"]));
+    assert_eq!(lib["ordinaryEffects"], json!(["Cell"]));
     assert!(net.get("foreignEffects").is_none());
 }
 
@@ -660,6 +936,242 @@ fn lock_sbom_and_add_never_report_a_group_as_pure() {
     let text = succeeds(&fresh, stage, &["add", "user", "--path", "../user"]);
     assert!(text.contains("unexpanded groups::Net"), "{text}");
     assert!(!text.contains("none (pure)"), "{text}");
+}
+
+fn locked_effects(app: &Path, stage: Option<&Path>, name: &str) -> Value {
+    succeeds(app, stage, &["lock"]);
+    let lock: Value =
+        serde_json::from_str(&fs::read_to_string(app.join("shiki.lock")).unwrap()).unwrap();
+    let packages = lock["packages"].as_array().unwrap();
+    packages.iter().find(|p| p["name"] == name).unwrap()["effects"].clone()
+}
+
+fn declared_in_sbom(app: &Path, stage: Option<&Path>) -> BTreeSet<String> {
+    let sbom: Value =
+        serde_json::from_str(&succeeds(app, stage, &["sbom", "--locked", "--offline"])).unwrap();
+    sbom["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|c| c["properties"].as_array().unwrap())
+        .filter(|p| p["name"] == "shiki:declaredEffects")
+        .map(|p| p["value"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// An import of a dependency means that package, so a local module of the same
+/// name must not answer for it.
+#[test]
+fn a_local_module_cannot_hide_the_effects_of_a_dependency() {
+    let Some(stage) = stage2_bin() else { return };
+    let stage = stage.as_deref();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    package(
+        &dir.join("dep"),
+        "groups",
+        "",
+        &[
+            ("lib.shiki", "pub effect group Net = { Network }\n"),
+            (
+                "disk.shiki",
+                "module disk\npub effect group Disk = { FileSystem }\n",
+            ),
+        ],
+    );
+    let user = dir.join("user");
+    package(
+        &user,
+        "user",
+        "groups = { path = \"../dep\" }\n",
+        &[
+            (
+                "lib.shiki",
+                "import groups\nimport groups.disk.{Disk}\npub fn fetch() effects { groups.Net } {}\npub fn read() effects { Disk } {}\n",
+            ),
+            ("groups.shiki", "module groups\npub effect Net()\n"),
+        ],
+    );
+    fs::create_dir(user.join("src/groups")).unwrap();
+    fs::write(user.join("src/groups/disk.shiki"), "pub effect Disk()\n").unwrap();
+    let app = dir.join("app");
+    let main = "import user\nfn main() effects { Network, FileSystem } {\n  user.fetch()\n  user.read()\n}\n";
+    let deps = "user = { path = \"../user\" }\n";
+    package(&app, "app", deps, &[("main.shiki", main)]);
+    // The compiler agrees: without both permissions the program is an error.
+    succeeds(&app, stage, &["check"]);
+    assert_eq!(
+        locked_effects(&app, stage, "user"),
+        json!(["FileSystem", "Network"])
+    );
+    let declared = declared_in_sbom(&app, stage);
+    assert!(declared.contains("FileSystem,Network"), "{declared:?}");
+    fs::write(
+        app.join("src/main.shiki"),
+        main.replace("Network, FileSystem", "FileSystem"),
+    )
+    .unwrap();
+    let out = run(&app, stage, &["check"]);
+    assert!(!out.status.success());
+
+    let fresh = dir.join("fresh");
+    package(&fresh, "fresh", "", &[("main.shiki", "fn main() {}\n")]);
+    let text = succeeds(&fresh, stage, &["add", "user", "--path", "../user"]);
+    for name in ["unexpanded groups::Net", "unexpanded groups.disk::Disk"] {
+        assert!(text.contains(name), "{text}");
+    }
+}
+
+/// Only a confirmed effect of its own adds nothing to the declared effects.
+#[test]
+fn an_unknown_effect_stays_in_the_lock() {
+    let Some(stage) = stage2_bin() else { return };
+    let stage = stage.as_deref();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    package(
+        &dir.join("dep"),
+        "dep",
+        "",
+        &[
+            (
+                "lib.shiki",
+                "pub import inner.{Say}\neffect Hidden()\npub effect Ask() -> Int\npub fn helper() {}\npub effect group Self1 = { Self1 }\n",
+            ),
+            ("inner.shiki", "module inner\npub effect Say()\n"),
+        ],
+    );
+    let declare = |row: &str| {
+        package(
+            &dir.join("user"),
+            "user",
+            "dep = { path = \"../dep\" }\n",
+            &[(
+                "lib.shiki",
+                &format!(
+                    "import dep\nimport std.scpi\npub trait Job {{\n  fn idle(self: Self) effects {{ Database }}\n  fn run(self: Self) effects {{ Clock }} {{}}\n}}\npub fn f() effects {{ {row} }} {{}}\n"
+                ),
+            )],
+        );
+        let app = dir.join("app");
+        package(
+            &app,
+            "app",
+            "user = { path = \"../user\" }\n",
+            &[("main.shiki", "fn main() {}\n")],
+        );
+        locked_effects(&app, stage, "user")
+    };
+    // The default method of the trait runs here. `idle` has no body, so the
+    // package that implements it declares its effects.
+    assert_eq!(
+        declare("dep.Ask, dep.Say, scpi.ScpiWrite"),
+        json!(["Clock"])
+    );
+    assert_eq!(
+        declare("dep.Gone, dep.Hidden, dep.helper, dep.Self1, scpi.Gone"),
+        json!([
+            "Clock",
+            "unexpanded dep::Gone",
+            "unexpanded dep::Hidden",
+            "unexpanded dep::helper",
+            "unexpanded lib::Self1",
+            "unexpanded std.scpi::Gone"
+        ])
+    );
+}
+
+/// Without Stage 2 the effect of a dependency may still be a group.
+#[test]
+fn stage0_metadata_keeps_what_it_cannot_explain() {
+    if cfg!(shiki_embedded_stage2) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    package(
+        &dir.join("dep"),
+        "dep",
+        "",
+        &[
+            (
+                "lib.shiki",
+                "pub import inner.{Say}\npub effect Ask() -> Int\n",
+            ),
+            ("inner.shiki", "module inner\npub effect Say()\n"),
+        ],
+    );
+    let user = dir.join("user");
+    package(
+        &user,
+        "user",
+        "dep = { path = \"../dep\" }\n",
+        &[
+            (
+                "lib.shiki",
+                "import dep\nimport near\npub trait Job {\n  fn run(self: Self) effects { Clock } {}\n}\npub fn f() effects { dep.Ask, dep.Say, near.Own, Console } {}\npub fn g() effects { dep.Net, dep.Gone, near.Lost } {}\n",
+            ),
+            ("near.shiki", "module near\npub effect Own()\n"),
+            // The dependency wins over this module, as in the compiler.
+            (
+                "dep.shiki",
+                "module dep\npub effect Net()\npub effect Gone()\n",
+            ),
+        ],
+    );
+    let app = dir.join("app");
+    package(
+        &app,
+        "app",
+        "user = { path = \"../user\" }\n",
+        &[("main.shiki", "fn main() {}\n")],
+    );
+    let expected = json!([
+        "Clock",
+        "Console",
+        "unexpanded dep::Gone",
+        "unexpanded dep::Net",
+        "unexpanded near::Lost"
+    ]);
+    assert_eq!(locked_effects(&app, None, "user"), expected);
+    let declared = declared_in_sbom(&app, None);
+    assert!(
+        declared.iter().any(|d| d.contains("unexpanded dep::Net")),
+        "{declared:?}"
+    );
+    let fresh = dir.join("fresh");
+    package(&fresh, "fresh", "", &[("main.shiki", "fn main() {}\n")]);
+    let text = succeeds(&fresh, None, &["add", "user", "--path", "../user"]);
+    assert!(text.contains("unexpanded dep::Net"), "{text}");
+}
+
+/// The members of an exported group are a part of the module's interface.
+#[test]
+fn a_changed_group_invalidates_the_modules_that_name_it() {
+    let Some(stage) = stage2_bin() else { return };
+    let stage = stage.as_deref();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = "import io\nfn say() effects { io.Out } { println(\"said\") }\nfn main() effects { Console } { say() }\n";
+    fs::write(dir.join("main.shiki"), source).unwrap();
+    let build = |members: &str| {
+        let text = format!("module io\npub effect group Out = {{ {members} }}\n");
+        fs::write(dir.join("io.shiki"), text).unwrap();
+        let args = ["build", "main.shiki", "--target", "native", "-o", "app"];
+        run(dir, stage, &args)
+    };
+    for _ in 0..2 {
+        assert!(build("Console").status.success());
+    }
+    for (members, message) in [("Clock", "Console effect"), ("Console, Clock", "Clock")] {
+        let out = build(members);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(message),
+            "{members}: {stderr}"
+        );
+    }
+    assert!(build("Console").status.success());
 }
 
 #[test]

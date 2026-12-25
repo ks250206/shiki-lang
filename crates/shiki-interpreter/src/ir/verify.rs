@@ -5,7 +5,7 @@
 use super::core::{self, BasicBlock, Callee, Edge, Exit, Op};
 use super::{
     Adt, AdtId, BlockId, EffectOpId, Effects, FieldId, FnId, GroupId, IrTy, Literal, ModuleId,
-    Named, Program, Shape, Span, TraitId, TypeParamId, Unsupported, ValueId, VariantId,
+    Named, Operation, Program, Shape, Span, TraitId, TypeParamId, Unsupported, ValueId, VariantId,
 };
 use shiki_syntax::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet};
@@ -316,7 +316,7 @@ fn check_declarations(program: &Program<core::Function>, out: &mut Vec<Violation
             && g.first.0 >= from
             && end
                 .and_then(|end| program.operations.get(g.first.0..end))
-                .is_some_and(|ops| ops.iter().all(|o| o.signature.is_some()));
+                .is_some_and(|ops| ops.iter().all(Operation::handleable));
         if !valid {
             report(
                 declaration,
@@ -944,7 +944,7 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             Op::Intrinsic(i, args) => self.check_intrinsic(b, position, *i, args, ty, result),
             Op::Handle(op, body, handler) => {
                 let known = self.effect_known(*op);
-                if known && self.program.operations[op.0].signature.is_none() {
+                if known && !self.program.operations[op.0].handleable() {
                     self.report(None, ViolationKind::HostOperationHandled(*op));
                 }
                 if known && self.program.group_of(*op).is_some() {

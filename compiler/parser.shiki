@@ -2983,6 +2983,39 @@ fn effect_parameters(p: Input, open: Int) -> Option[Parsed] {
   None
 }
 
+// The end of the signature of the effect operation whose name is at `key`.
+// The result may be a function type, so that only the grammar of types tells
+// where it ends.
+fn operation_end(p: Input, key: Int, b: Int) -> Int {
+  let open = until(p, key + 1, b, ["("])
+  if open >= b || p.close[open] == open {
+    return b
+  }
+  let i = p.close[open] + 1
+  if p.w[i] != "->" {
+    return i
+  }
+  let start = nl(p, i + 1)
+  let t = type_at(p, start, until(p, start, b, ["effects", "requires", "ensures", "decreases", "{", ";"]), 0, "Result")
+  if has_failure(t.nodes) { b } else { t.pos }
+}
+
+// ADR 0398. An operation of an effect group, or a generic effect that is one
+// operation: a signature, whose behaviour each handler gives.
+fn read_operation(p: Input, h: Prefix, b: Int) -> Parsed {
+  let end = nl(p, operation_end(p, h.next + 1, b))
+  if end < b {
+    let word = p.w[end]
+    if word == "{" {
+      return effect_failure(p, end, end + 1, "an effect operation has no body")
+    }
+    if ["effects", "requires", "ensures", "decreases"].contains(word) {
+      return effect_failure(p, end, end + 1, "an effect operation has no '" + word + "' clause")
+    }
+  }
+  read_function(p, h, b, true, 0, false, false)
+}
+
 // The declarations of ADR 0398: `effect Store[T] { fn get() -> T }` and the
 // alias `effect group IO = { Console, Ask }`.
 fn read_group(p: Input, h: Prefix, b: Int) -> Parsed {
@@ -3030,7 +3063,7 @@ fn read_group(p: Input, h: Prefix, b: Int) -> Parsed {
     }
     let name = i + 1
     let head = Prefix { next: i, attrs: [], visibility: Visibility.Private, asynchronous: false }
-    let member = read_function(p, head, stop, true, 0, false, false)
+    let member = read_operation(p, head, stop)
     nodes = nodes.concat(member.nodes)
     if has_failure(member.nodes) {
       return Parsed { nodes, pos: member.pos }
@@ -3045,20 +3078,9 @@ fn read_group(p: Input, h: Prefix, b: Int) -> Parsed {
     if p.w[name + 1] == "[" {
       return effect_failure(p, name + 1, p.close[name + 1] + 1, "an effect operation has no type parameters of its own; declare them on the effect")
     }
-    let from = p.close[until(p, name, stop, ["("])] + 1
-    for word in ["effects", "requires", "ensures", "decreases"] {
-      let at = until(p, from, member.pos, [word])
-      if at < member.pos && p.w[at] == word {
-        return effect_failure(p, at, at + 1, "an effect operation has no '" + word + "' clause")
-      }
-    }
-    let default = until(p, name + 2, p.close[name + 1], ["="])
-    if default < p.close[name + 1] {
-      return effect_failure(p, default, default + 1, "an effect operation has no default arguments")
-    }
     i = member.pos
     if i < stop && !sep(p.w[i]) {
-      return invalid(p, i, if p.w[i] == "{" { "an effect operation has no body" } else { "expected a separator or '}'" })
+      return invalid(p, i, "expected a separator or '}'")
     }
   }
   if p.w[stop] != "}" {
@@ -3078,8 +3100,9 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
     return read_group(p, h, b)
   }
   if kind == "Function" || kind == "Macro" || kind == "Effect" {
-    let parsed = read_function(p, h, b, false, depth, false, false)
-    if kind == "Effect" && p.w[i + 1] == "[" && !has_failure(parsed.nodes) {
+    let generic = kind == "Effect" && ident(p, i) && p.w[i + 1] == "["
+    let parsed = if generic { read_operation(p, h, b) } else { read_function(p, h, b, false, depth, false, false) }
+    if generic && !has_failure(parsed.nodes) {
       if let Some(wrong) = effect_parameters(p, i + 1) {
         return wrong
       }
@@ -3824,6 +3847,11 @@ fn ty(p: Input, a: Int, b: Int) -> TypeExpr {
     let end = until(p, start, b, ["effects"])
     TypeKind.Function(types(p, i + 1), ty(p, start, end), row(p, end), async_callback)
   } else if p.w[i] == "(" {
+    // `(T)` is the type `T`, as in `fn make() -> (fn() -> Int effects { Ask })`.
+    let end = p.close[i]
+    if nl(p, i + 1) < end && until(p, i + 1, end, [","]) >= end {
+      return ty(p, i + 1, end)
+    }
     TypeKind.Tuple(types(p, i))
   } else if p.w[i] == "dyn" {
     // `dyn geo.Shape` names one trait, `geo::Shape`, like a named type.
@@ -3841,7 +3869,9 @@ fn ty(p: Input, a: Int, b: Int) -> TypeExpr {
     TypeKind.Dyn(bounds)
   } else if p.ts[i].kind == Kind.Int { TypeKind.Const(first) }
   else if i + 2 < b && p.w[i + 1] == "." {
-    if first.text.get(0).unwrap().is_lowercase() {
+    // `m.Wrap[Int]` names a type of an imported module, whatever the case of
+    // its alias. Any other owner in upper case has an associated type.
+    if first.text.get(0).unwrap().is_lowercase() || p.aliases.contains(first.text) {
       let key = Name { text: first.text + "::" + p.w[i + 2], span: span(p, i, i + 3) }
       let args: Array[TypeExpr] = if i + 3 < b && p.w[i + 3] == "[" { types(p, i + 3) } else { [] }
       TypeKind.Named(key, args)
@@ -5475,12 +5505,12 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
               i = p.close[i] + 1
               continue
             }
-            let end = until(p, i + 1, p.close[after], ["fn", ";"])
+            let end = operation_end(p, i + 1, p.close[after])
             group.members = group.members.push(method(l, p, Prefix { next: i, attrs: [], visibility, asynchronous: false }, end, arena)?.signature)
             i = end
           }
         } else {
-          let m = method(l, p, h, b, arena)?
+          let m = method(l, p, h, operation_end(p, h.next + 1, b), arena)?
           arena = m.arena
           group.single = true
           group.members = [Prototype { generics: [], ..m.signature }]

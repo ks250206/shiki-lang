@@ -212,27 +212,29 @@ fn measure(t: Ty, depth: Int) -> Int {
     return 257
   }
   let mut size = 1
-  for a in types.parts(t) {
+  for a in types.parts(t).concat(types.row_arguments(t)) {
     size += measure(a, depth + 1)
     if size > 256 { break }
   }
   size
 }
 
-pub fn request(jobs: Queue, source: Int, f: resolve.FnSig, args: Array[Ty], result: Ty, at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
+// `written` are the type arguments that only the row of `f` names.
+pub fn request(jobs: Queue, source: Int, f: resolve.FnSig, args: Array[Ty], result: Ty, written: Array[(String, Ty)], at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
   if args.len() != f.params.len() {
     return Err(hir.reject(at, "arity"))
   }
   let mut env: Map[String, Ty] = Map.new()
   for i in 0..<args.len() { env = bind(f.params[i], args[i], env) }
   env = bind(f.result, result, env)
+  for (name, t) in written { env = env.insert(name, t) }
   let mut values: Array[Ty] = []
   for name in parameters(f) {
     let t = match env.get(name) {
       Some(t) => t,
       // `Box.of(x)` leaves the parameter of its impl open. No value has that
       // type if the signature does not name it, so any type will do.
-      None => if f.params.concat([f.result]).iter().any(fn(t: Ty) { types.substitute(t, [name], [Ty.TyUnit]) != t }) {
+      None => if f.params.concat([f.result, Ty.TyFn([], Ty.TyUnit, f.row)]).iter().any(fn(t: Ty) { types.substitute(t, [name], [Ty.TyUnit]) != t }) {
         return Err(hir.reject(at, "open instance"))
       } else { Ty.TyUnit },
     }

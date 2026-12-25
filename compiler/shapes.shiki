@@ -73,11 +73,15 @@ fn known_instances(table: Table, g: resolve.Globals, order: Array[Int]) -> Table
   table
 }
 
+// Whether a type argument of an effect is not a closed type, so that it tells
+// no instance.
+fn open_argument(t: Ty) -> Bool { types.has_param(t) || types.has_var(t) || !types.items(t).is_empty() }
+
 // The closed labels with type arguments in a type.
 fn named_effects(t: Ty) -> Array[String] {
   let mut out: Array[String] = []
   if let Ty.TyFn(_, _, row) = t {
-    for l in row.labels { if types.applied(l) && !types.label_parts(l).1.iter().any(fn(a: Ty) { types.has_param(a) || types.has_var(a) }) { out = out.push(l) } }
+    for l in row.labels { if types.applied(l) && !types.label_parts(l).1.iter().any(open_argument) { out = out.push(l) } }
   }
   for p in types.parts(t) { out = out.concat(named_effects(p)) }
   out
@@ -340,7 +344,7 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
       for op in group.first..<group.first + group.count { ops = ops.insert(op) }
     } else if types.applied(label) {
       let site = resolve.Loc { file: at.file, start: at.start, end: at.end }
-      if types.label_parts(label).1.iter().any(fn(t: Ty) { types.has_param(t) || types.has_var(t) }) {
+      if types.label_parts(label).1.iter().any(open_argument) {
         return Err(resolve.problem("SHK-B001", site, "unsupported Core effect " + types.show_label(label) + " with an open type argument"))
       }
       return Err(resolve.problem(MISSING, site, label))

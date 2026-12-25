@@ -1587,6 +1587,27 @@ fn group_of_host_operation() -> Program<core::Function> {
     p
 }
 
+/// The second operation of the group is a C import, which has a signature. It
+/// always calls the C function, so neither kind of handler can take it.
+fn group_of_c_import() -> Program<core::Function> {
+    let mut p = grouped(vec![group_handler(
+        "handled",
+        &[ASK, GET, PUT],
+        &[ASK],
+        |[b, g, p, _]| Op::HandleGroup(GroupId(0), b, vec![(GET, g), (PUT, p)]),
+    )]);
+    p.operations[PUT.0].item.name = "$c.put".into();
+    p
+}
+
+fn handled_c_import() -> Program<core::Function> {
+    let mut p = grouped(vec![group_handler("handled", &[ASK], &[], |[b, g, ..]| {
+        Op::Handle(ASK, b, g)
+    })]);
+    p.operations[ASK.0].item.name = "$c.ask".into();
+    p
+}
+
 pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
     let mut out = Vec::new();
     let mut add = |name, p| out.push((name, p));
@@ -2040,5 +2061,7 @@ fn main() effects { Console } { println(Ask.handle(body, fn(x: Int) { x + 1 })) 
     add("effect_group_rejections", group_rejections());
     add("effect_group_declarations", group_declarations());
     add("effect_group_of_host_operation", group_of_host_operation());
+    add("group_of_c_import", group_of_c_import());
+    add("handled_c_import", handled_c_import());
     out
 }

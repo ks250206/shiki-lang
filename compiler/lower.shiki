@@ -77,6 +77,16 @@ fn iterated(cx: Context, at: ir.Span) -> Option[(types.Ty, types.Ty)] {
   }
 }
 
+// ADR 0398. The type arguments of the function that `n` names here which its
+// parameters and result do not tell.
+fn exact(cx: Context, n: ast.Name) -> Array[(String, types.Ty)] {
+  if cx.p.instances.is_empty() {
+    return []
+  }
+  let found = cx.p.instances.get(hir.key(hir.span(cx.file, n.span))).unwrap_or([])
+  found.iter().map(fn(e: (String, types.Ty)) { (e.0, mono.instantiate(cx.p, e.1, cx.names, cx.args)) }).collect()
+}
+
 fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   for (node, _, t) in cx.given { if node == id {
     return Ok(t)
@@ -936,7 +946,7 @@ fn assertion(cx: Context, initial: State, id: Int, op: String) -> Result[State, 
     if source < 0 {
       return Err(hir.reject(at, "prelude assertion_message"))
     }
-    let (jobs, index) = mono.request(start.jobs, source, cx.p.functions[source], args, types.Ty.TyString, at)?
+    let (jobs, index) = mono.request(start.jobs, source, cx.p.functions[source], args, types.Ty.TyString, [], at)?
     emit(cx, State { jobs, ..start }, at, Ty.String, Op.Call(ir.Callee.Direct(index), [symbol].concat(values), ir.pure()))?
   }
   let (recorded, _) = emit(cx, failed, at, Ty.Unit, Op.Intrinsic("trap.text", [text]))?
@@ -2312,7 +2322,7 @@ fn callback(cx: Context, initial: State, id: Int) -> Result[(State, Callback), P
       let f = cx.p.functions[i]
       let plain = target == Some(resolve.packed(f.decl)) && i < cx.p.roots && f.generics.is_empty() && f.row.tail.is_none()
       if plain && !f.asynchronous && !f.function.extern_c && !hir.is_ghost(f.function) && !coerced(cx, id) {
-        let (jobs, job) = mono.request(initial.jobs, i, f, f.params, f.result, at)?
+        let (jobs, job) = mono.request(initial.jobs, i, f, f.params, f.result, [], at)?
         return Ok((State { jobs, ..initial }, Callback { job, row: mono.row(cx.p, f, jobs.items[job], at)?, ..base }))
       }
     }
@@ -3813,7 +3823,7 @@ fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name,
   let pick = call_pick(cx, id, name, c)
   let (m, _) = choose_method(cx, found, pick, name.text, at)?
   let f = cx.p.functions[m.source]
-  let (jobs, index) = mono.request(s.jobs, m.source, f, pick.given, inferred(cx, id)?, at)?
+  let (jobs, index) = mono.request(s.jobs, m.source, f, pick.given, inferred(cx, id)?, exact(cx, name), at)?
   let row = mono.row(cx.p, f, jobs.items[index], at)?
   Ok(Some(emit(cx, State { jobs, ..s }, at, t, Op.Call(ir.Callee.Direct(index), vs, row))?))
 }
@@ -4504,7 +4514,7 @@ fn prelude_target(cx: Context, s: State, at: ir.Span, name: String, args: Array[
       _ => false,
     }
     let actual = if fallible { types.Ty.TyNamed("<prelude>.WgOr", [result]) } else { result }
-    let (jobs, index) = mono.request(s.jobs, i, f, args, actual, at)?
+    let (jobs, index) = mono.request(s.jobs, i, f, args, actual, [], at)?
     let row = mono.row(cx.p, f, jobs.items[index], at)?
     let (s, value) = emit(cx, State { jobs, ..s }, at, mono.close(cx.p, actual, at)?, Op.Call(ir.Callee.Direct(index), vs, row))?
     if !fallible {
@@ -5298,7 +5308,7 @@ fn default_value(cx: Context, s: State, at: ir.Span, result: types.Ty) -> Result
         }
         if let Some(i) = found {
           let f = cx.p.functions[i]
-          let (jobs, index) = mono.request(s.jobs, i, f, [], result, at)?
+          let (jobs, index) = mono.request(s.jobs, i, f, [], result, [], at)?
           return Ok(Some(emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), [], mono.row(cx.p, f, jobs.items[index], at)?))?))
         }
       }
@@ -5508,7 +5518,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     if hook != "" {
       if let Some(i) = cx.p.by_name.get(hook) {
         let f = cx.p.functions[i]
-        let (jobs, index) = mono.request(s.jobs, i, f, f.params, result, at)?
+        let (jobs, index) = mono.request(s.jobs, i, f, f.params, result, [], at)?
         return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
       }
     }
@@ -5517,7 +5527,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
     // The packet wrappers of compute_std.shiki.
     if let Some(i) = cx.p.by_name.get("<prelude>." + compute_std.member(n.text.replace("@", "."))) {
       let f = cx.p.functions[i]
-      let (jobs, index) = mono.request(s.jobs, i, f, f.params, result, at)?
+      let (jobs, index) = mono.request(s.jobs, i, f, f.params, result, [], at)?
       return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
     }
   }
@@ -5691,7 +5701,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
         written = written.push(mono.instantiate(cx.p, t, cx.names, cx.args))
       } else { args = args.push(inferred(cx, child)?) }
     }
-    let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, at)? } else { mono.request_call(s.jobs, i, f, args, written, at)? }
+    let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, exact(cx, n), at)? } else { mono.request_call(s.jobs, i, f, args, written, at)? }
     let row = mono.row(cx.p, f, jobs.items[index], at)?
     return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, row))
   }
@@ -7174,12 +7184,12 @@ fn callee(cx: Context, n: ast.Name) -> Option[Int] {
   }
 }
 
-fn instance_call(cx: Context, s: State, at: ir.Span, source: Int, vs: Array[Int], ts: Array[types.Ty], output: types.Ty) -> Result[(State, Call), Problem] {
+fn instance_call(cx: Context, s: State, at: ir.Span, n: ast.Name, source: Int, vs: Array[Int], ts: Array[types.Ty], output: types.Ty) -> Result[(State, Call), Problem] {
   let f = cx.p.functions[source]
   if !f.asynchronous {
     return Err(hir.reject(at, "synchronous await"))
   }
-  let (jobs, index) = mono.request(s.jobs, source, f, ts, output, at)?
+  let (jobs, index) = mono.request(s.jobs, source, f, ts, output, exact(cx, n), at)?
   let args = jobs.items[index].args
   let ty = mono.close(cx.p, mono.instantiate(cx.p, f.result, mono.parameters(f), args), at)?
   Ok((State { jobs, ..s }, Call { index, vs, ty, row: mono.row(cx.p, f, jobs.items[index], at)? }))
@@ -7208,7 +7218,7 @@ fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span
   for i in held { s = owners.consume(s, i, at) }
   match cx.arena[id].kind {
     Syntax.Expr(ExprKind.Call(n)) => match callee(cx, n) {
-      Some(source) => instance_call(cx, s, at, source, vs, ts, output),
+      Some(source) => instance_call(cx, s, at, n, source, vs, ts, output),
       None => Err(coro_reject(at, "task " + n.text)),
     },
     Syntax.Expr(ExprKind.Method(n)) => {
@@ -8354,7 +8364,7 @@ fn thunk_body(cx: Context, co: Coro, initial: State, info: mono.Lift, at: ir.Spa
   let (s, item) = emit(cx, s, at, ty, Op.Index(first, co.mode))?
   if let Syntax.Expr(ExprKind.Var(n)) = cx.arena[args[2]].kind {
     if let Some(source) = callee(cx, n) {
-      let (s, c) = instance_call(cx, s, at, source, [item], [element], info.output)?
+      let (s, c) = instance_call(cx, s, at, n, source, [item], [element], info.output)?
       return await_call(cx, s, at, c)
     }
   }
@@ -8870,7 +8880,8 @@ fn si_magnitude(cx: Context, initial: State, id: Int, outer: ir.Span) -> Out {
 
 fn instance_value(cx: Context, s: State, id: Int, source: Int) -> Out {
   let (params, result) = match inferred(cx, id)? { types.Ty.TyFn(ps, r, _) => (ps, r), _ => return Err(hir.reject(site(cx, id), "generic function")) }
-  let (jobs, index) = mono.request(s.jobs, source, cx.p.functions[source], params, result, site(cx, id))?
+  let written = match cx.arena[id].kind { Syntax.Expr(ExprKind.Var(n)) => exact(cx, n), _ => [] }
+  let (jobs, index) = mono.request(s.jobs, source, cx.p.functions[source], params, result, written, site(cx, id))?
   lift(cx, State { jobs, ..s }, id, mono.Target.Function(index))
 }
 
@@ -9506,7 +9517,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       if !named.is_empty() {
         let (m, _) = choose_method(cx, named, call_pick(cx, id, n, c), n.text, at)?
         let f = cx.p.functions[m.source]
-        let (jobs, index) = mono.request(s.jobs, m.source, f, [receiver, inferred(cx, c[1])?], inferred(cx, id)?, at)?
+        let (jobs, index) = mono.request(s.jobs, m.source, f, [receiver, inferred(cx, c[1])?], inferred(cx, id)?, [], at)?
         return emit(cx, State { jobs, ..s }, at, t, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
       }
       return dispatch_in(cx, s, receiver, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), vs, t, at)
@@ -9984,10 +9995,24 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
     let m = p.g.modules[home]
     for op in m.program.operations {
       let at = hir.span(m.file, op.name.span)
-      let mut ps: Array[Ty] = []
-      for a in op.params { ps = ps.push(mono.close(p, resolve.lower(p.g, home, [], a.annotation.unwrap())?, at)?) }
-      let result = match op.result { Some(t) => mono.close(p, resolve.lower(p.g, home, [], t)?, at)?, None => Ty.Unit }
-      operations = operations.push(ir.Operation { item: ir.Named { name: m.prefix + op.name.text, span: at }, signature: Some((ps, result)) })
+      let mut closed: Array[Ty] = []
+      for written in op.params.iter().map(fn(a: ast.Param) { a.annotation }).collect().push(op.result) {
+        let t = match written { Some(t) => resolve.lower(p.g, home, [], t)?, None => types.Ty.TyUnit }
+        // A callback or a function result can name the first use of an
+        // instance of a generic effect, as in `function` below.
+        loop {
+          match mono.close(p, t, at) {
+            Ok(t) => {
+              closed = closed.push(t)
+              break
+            },
+            Err(d) if d.code == shapes.MISSING => { p = add_instance(p, d.message)? },
+            Err(d) => return Err(d),
+          }
+        }
+      }
+      let last = closed.len() - 1
+      operations = operations.push(ir.Operation { item: ir.Named { name: m.prefix + op.name.text, span: at }, signature: Some((closed[0..<last], closed[last])) })
     }
   }
   // During bootstrap, audit each independently queued function even

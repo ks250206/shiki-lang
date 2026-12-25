@@ -323,6 +323,10 @@ pub struct Operation {
   pub signature: Option[(Array[Ty], Ty)],
 }
 
+// Whether a scoped handler can handle `op`. An operation of the host has no
+// signature. A C import has one, but always calls the C function.
+pub fn handleable(op: Operation) -> Bool { op.signature.is_some() && !op.item.name.starts_with("$") }
+
 // The operations `first..first + count` of one closed instance of an effect
 // group (ADR 0398). The number of a group is its index in the program.
 pub struct Group {

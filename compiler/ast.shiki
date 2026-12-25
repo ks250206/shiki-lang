@@ -290,7 +290,7 @@ pub fn label_arguments(row: Effects, i: Int) -> Array[TypeExpr] { row.arguments.
 pub fn type_source(t: TypeExpr) -> String {
   let list = fn(items: Array[TypeExpr]) { items.iter().map(type_source).collect().join(", ") }
   match t.kind {
-    TypeKind.Named(n, args) => n.text + (if args.is_empty() { "" } else { "[" + list(args) + "]" }),
+    TypeKind.Named(n, args) => path_source(n) + (if args.is_empty() { "" } else { "[" + list(args) + "]" }),
     TypeKind.Tuple(args) => "(" + list(args) + ")",
     TypeKind.Const(n) => n.text,
     TypeKind.Projection(a, b) => a.text + "." + b.text,
@@ -300,8 +300,20 @@ pub fn type_source(t: TypeExpr) -> String {
       let suffix = if labels.is_empty() { "" } else { " effects { " + labels.join(", ").replace(", |", " |") + " }" }
       (if asynchronous { "async " } else { "" }) + "fn(" + list(params) + ") -> " + type_source(result) + suffix
     },
-    TypeKind.Dyn(bounds) => "dyn " + bounds.iter().map(fn(n: Name) { n.text }).collect().join(" + "),
+    TypeKind.Dyn(bounds) => "dyn " + bounds.iter().map(path_source).collect().join(" + "),
   }
+}
+
+// `m.Store`: the parser keeps a qualified name as `m::Store`.
+fn path_source(n: Name) -> String { n.text.replace("::", ".") }
+
+// The type of an operation of a generic effect or an effect group.
+pub fn operation_source(e: EffectGroup, op: Prototype) -> String {
+  let mut params: Array[String] = []
+  for p in op.params { if let Some(t) = p.annotation { params = params.push(type_source(t)) } }
+  let names = e.generics.iter().map(fn(g: TypeParam) { g.name.text }).collect()
+  let result = match op.result { Some(t) => type_source(t), None => "Unit" }
+  "fn(" + params.join(", ") + ") -> " + result + " effects { " + e.name.text + (if names.is_empty() { "" } else { "[" + names.join(", ") + "]" }) + " }"
 }
 
 // The labels of a row as written, `Store[Int]`, in order and without repeats.
@@ -309,7 +321,7 @@ pub fn label_texts(row: Effects) -> Array[String] {
   let mut out: Array[String] = []
   for i in 0..<row.labels.len() {
     let args = label_arguments(row, i)
-    let text = row.labels[i].text + (if args.is_empty() { "" } else { "[" + args.iter().map(type_source).collect().join(", ") + "]" })
+    let text = path_source(row.labels[i]) + (if args.is_empty() { "" } else { "[" + args.iter().map(type_source).collect().join(", ") + "]" })
     if !out.contains(text) { out = out.push(text) }
   }
   out.sorted()

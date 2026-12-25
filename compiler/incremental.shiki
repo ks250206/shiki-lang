@@ -362,6 +362,7 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
   for (_, value) in fresh.coercions.iter() { plans = plans.insert(value.0.file) }
   for (key, _) in fresh.pattern_types.iter() { plans = plans.insert(key >> 49) }
   for (key, _) in fresh.associated.iter() { plans = plans.insert(key >> 49) }
+  for (key, _) in fresh.instances.iter() { plans = plans.insert(key >> 49) }
   for file in fresh.reread { plans = plans.insert(file) }
   let d = declarations(g)
   let mut defs: Array[(Loc, Loc)] = []

@@ -338,7 +338,7 @@ fn instruction(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> 
     ir.Op.Call(ir.Callee.Direct(id), _, _) if ["<prelude>::tree_put", "<prelude>::tree_remove", "<prelude>::tree_get", "<prelude>::size", "<prelude>::char_offset"].contains(p.functions[id].signature.item.name) => "; %status" + n + " = call %shiki_rt_value(" + args + ", 124)\n",
     ir.Op.Call(ir.Callee.Direct(id), _, _) => "; call %f" + id.to_string() + "(" + args + ")\n",
     ir.Op.Handle(_, _, _) | ir.Op.HandleGroup(_, _, _) => "; call shiki_rt_effect bind, call_indirect body, restore\n",
-    ir.Op.Perform(id, _) if p.operations[id].signature.is_some() && !p.operations[id].item.name.starts_with("$c.") => "; call shiki_rt_effect mask, call_indirect handler, restore\n",
+    ir.Op.Perform(id, _) if ir.handleable(p.operations[id]) => "; call shiki_rt_effect mask, call_indirect handler, restore\n",
     ir.Op.Call(ir.Callee.Closure(v), _, _) => "; call_indirect v" + v.to_string() + "(" + args + ")\n",
     ir.Op.Call(ir.Callee.Dyn(v, id), _, _) => "; call_indirect v" + v.to_string() + ".method" + id.to_string() + "(" + args + ")\n",
     _ => "; %op" + n + " = iconst.i32 " + opcode(p, inst, kinds).to_string() + "\n; %status" + n + " = call %shiki_rt_value(" + args + ", %op" + n + ")\n",

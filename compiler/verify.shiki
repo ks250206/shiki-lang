@@ -272,7 +272,7 @@ fn check_declarations(p: ir.Program) -> Array[Violation] {
     // starts after the end of this one, which can be out of range.
     let after = from
     from = if g.first > p.operations.len() || g.count > p.operations.len() { p.operations.len() + 1 } else { g.first + g.count }
-    if g.count < 1 || g.first < after || g.first > p.operations.len() - g.count || p.operations[g.first..<g.first + g.count].iter().any(fn(o: ir.Operation) { o.signature.is_none() }) {
+    if g.count < 1 || g.first < after || g.first > p.operations.len() - g.count || p.operations[g.first..<g.first + g.count].iter().any(fn(o: ir.Operation) { !ir.handleable(o) }) {
       out = out.push(at_declaration(d, g.item.span, ViolationKind.InvalidGroup(i)))
     }
   }
@@ -1352,7 +1352,7 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
       let (known, reports) = effect_known(c, e)
       let mut out = reports
       let sig = if known { c.program.operations[e].signature } else { None }
-      if known && sig.is_none() {
+      if known && !ir.handleable(c.program.operations[e]) {
         out = out.concat(report(None, ViolationKind.HostOperationHandled(e)))
       }
       if known && ir.group_of(c.program, e).is_some() {

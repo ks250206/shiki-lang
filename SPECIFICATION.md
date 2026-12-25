@@ -89,12 +89,13 @@ generic       = ident, [ ":", type ] ;
 params        = param, { ",", param }, [ "," ] ;
 param         = [ "local" ], ( ident | single_pattern ), ":", type, [ "=", expr ] ;   (* local は文脈キーワード *)
 effect_clause = "effects", effect_row ;
-effect_row    = "{", [ effect, { ",", effect }, [ "|", ident ] ], "}" ;
+effect_row    = "{", [ effect_list | [ effect_list ], "|", ident ], "}" ;   (* { | e } は行変数だけ *)
+effect_list   = effect, { ",", effect }, [ "," ] ;
 effect        = path, [ "[", type, { ",", type }, "]" ] ;
 effect_decl   = "effect", ident, [ generics ], "(", [ params ], ")", [ "->", type ], sep
-              | "effect", ident, [ generics ], "{", { operation, sep }, "}"
-              | "effect", "group", ident, [ generics ], "=", effect_row ;   (* 静的別名。行変数は書けない *)
-operation     = "fn", ident, "(", [ params ], ")", [ "->", type ] ;
+              | "effect", ident, [ generics ], "{", operation, { sep, operation }, [ sep ], "}"
+              | "effect", "group", ident, [ generics ], "=", "{", effect_list, "}" ;   (* 静的別名 *)
+operation     = "fn", ident, "(", [ params ], ")", [ "->", type ] ;   (* 本体・エフェクト・契約・既定値は書けない *)
 contract      = ( "requires" | "ensures" | "decreases" ), expr, sep
               | "modifies", path, { ",", path }, sep ;
 struct_decl   = "struct", ident, [ generics ],

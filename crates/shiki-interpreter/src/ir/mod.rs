@@ -88,8 +88,9 @@ pub struct Program<F> {
     pub operations: Vec<Operation>,
     pub adts: Vec<Adt>,
     pub functions: Vec<F>,
-    /// Ascending and disjoint. Only Stage 2 programs declare groups.
-    #[serde(default)]
+    /// Ascending and disjoint. Only Stage 2 programs declare groups,
+    /// and the JSON of any other program has no such field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Group>,
 }
 
@@ -174,6 +175,15 @@ pub struct Operation {
     pub item: Named,
     /// Polymorphic host operations have no fixed signature.
     pub signature: Option<(Vec<IrTy>, IrTy)>,
+}
+
+impl Operation {
+    /// Whether a scoped handler can handle this operation. An operation of the
+    /// host has no signature. A C import has one, but always calls the C
+    /// function through the policy-checked selector.
+    pub fn handleable(&self) -> bool {
+        self.signature.is_some() && !self.item.name.starts_with('$')
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]

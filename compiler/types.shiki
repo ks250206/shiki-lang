@@ -142,7 +142,7 @@ pub fn show_label(label: String) -> String {
   if args.is_empty() { name } else { name + "[" + show_list(args) + "]" }
 }
 
-fn applied_row(row: Row) -> Bool { row.labels.iter().any(fn(l: String) { applied(l) }) }
+pub fn applied_row(row: Row) -> Bool { row.labels.iter().any(fn(l: String) { applied(l) }) }
 
 // Sorted labels, each once: two arguments can become equal.
 pub fn label_set(labels: Array[String]) -> Array[String] {
@@ -167,6 +167,54 @@ pub fn map_row(row: Row, change: fn(Ty) -> Ty) -> Row {
   Row { labels: label_set(row.labels.iter().map(fn(l: String) { map_label(l, change) }).collect()), ..row }
 }
 
+// Whether a function type in `t` performs an instance of a generic effect.
+pub fn has_applied_row(t: Ty) -> Bool {
+  let own = match t { Ty.TyFn(_, _, row) => applied_row(row), _ => false }
+  own || parts(t).iter().any(has_applied_row)
+}
+
+// Whether `t` names the type parameter, other than in an effect row.
+pub fn names_param(t: Ty, name: String) -> Bool {
+  match t {
+    Ty.TyParam(n) => n == name,
+    _ => parts(t).iter().any(fn(p: Ty) { names_param(p, name) }),
+  }
+}
+
+// The associated types, such as `S.Item`, that `t` names.
+pub fn items(t: Ty) -> Array[(String, String)] {
+  if let Ty.TyProj(owner, item) = t {
+    return [(owner, item)]
+  }
+  let mut out: Array[(String, String)] = []
+  for p in parts(t).concat(row_arguments(t)) { out = out.concat(items(p)) }
+  out
+}
+
+// The associated types that the rows in `t` name.
+pub fn row_items(t: Ty) -> Array[(String, String)] {
+  let mut out: Array[(String, String)] = []
+  for p in row_arguments(t) { out = out.concat(items(p)) }
+  for p in parts(t) { out = out.concat(row_items(p)) }
+  out
+}
+
+// `substitute`, with a value for each associated type `S.Item` in `known`.
+pub fn substitute_items(t: Ty, names: Array[String], values: Array[Ty], known: Map[String, Ty]) -> Ty {
+  match t {
+    Ty.TyProj(owner, item) => known.get(owner + "." + item).unwrap_or(t),
+    Ty.TyParam(_) | Ty.TyVar(_) => substitute(t, names, values),
+    _ => {
+      let own = parts(t)
+      if own.is_empty() {
+        return t
+      }
+      let change = fn(p: Ty) { substitute_items(p, names, values, known) }
+      with_row(rebuild(t, own.iter().map(change).collect()), change)
+    },
+  }
+}
+
 pub fn with_row(t: Ty, change: fn(Ty) -> Ty) -> Ty {
   match t {
     Ty.TyFn(params, result, row) if applied_row(row) => Ty.TyFn(params, result, map_row(row, change)),
@@ -175,12 +223,25 @@ pub fn with_row(t: Ty, change: fn(Ty) -> Ty) -> Ty {
 }
 
 // The type arguments of the labels of a function type.
-fn row_arguments(t: Ty) -> Array[Ty] {
+pub fn row_arguments(t: Ty) -> Array[Ty] {
   let mut out: Array[Ty] = []
   if let Ty.TyFn(_, _, row) = t {
     for l in row.labels { if applied(l) { out = out.concat(label_parts(l).1) } }
   }
   out
+}
+
+// About how many bytes `substitute_row` would write for these labels.
+pub fn substituted_size(labels: Array[String], names: Array[String], values: Array[Ty]) -> Int {
+  let mut size = 0
+  for l in labels { size += l.byte_len() }
+  for i in 0..<names.len().min(values.len()) {
+    let mark = "p" + seg(names[i])
+    let mut uses = 0
+    for l in labels { uses += l.split(mark).len() - 1 }
+    if uses > 0 { size += uses * key(values[i]).byte_len() }
+  }
+  size
 }
 
 pub fn substitute_row(row: Row, names: Array[String], values: Array[Ty]) -> Row {

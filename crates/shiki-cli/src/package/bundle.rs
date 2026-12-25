@@ -2,7 +2,7 @@
 use super::{Dependency, MANIFEST, ManifestWarning, Result, error, parse_manifest, valid_name};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use shiki_syntax::Effects;
+use shiki_syntax::{Effects, Program};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -115,7 +115,8 @@ impl Bundle {
     pub fn effects(&self, file: &Path) -> Result<Effects> {
         let declared = self.declared(file)?;
         let mut effects = declared.effects;
-        effects.extend(declared.foreign.iter().map(|l| unexpanded(l)));
+        let unknown = declared.foreign.iter().chain(&declared.unresolved);
+        effects.extend(unknown.map(|l| unexpanded(l)));
         Ok(effects)
     }
 
@@ -136,7 +137,15 @@ impl Bundle {
             }
             modules.push((key.as_str(), text.as_str()));
         }
-        match crate::stage2_query::query_module_info(&modules) {
+        // An import of a dependency means that package, even where a module of
+        // this one has the same name.
+        let doc = self
+            .manifest
+            .parse::<DocumentMut>()
+            .map_err(|e| error(file, e))?;
+        let (dependencies, ..) = parse_manifest(&doc, file)?;
+        let dependencies: Vec<&str> = dependencies.keys().map(String::as_str).collect();
+        match crate::stage2_query::query_module_info(&modules, &dependencies) {
             Ok(info) => {
                 let mut declared = Declared {
                     effects: built_in(info.declared_effects),
@@ -144,11 +153,19 @@ impl Bundle {
                 };
                 for m in info.modules {
                     declared.foreign.extend(m.foreign_effects);
-                    let key = m.path.strip_suffix(".shiki").unwrap_or(&m.path);
+                    declared.unresolved.extend(m.unresolved_effects);
+                    let module = module_key(&m.path);
+                    for name in m.ordinary_effects {
+                        declared.ordinary.insert((module.clone(), name));
+                    }
                     for g in m.effect_groups {
                         declared.groups.insert(
-                            (key.replace('/', "."), g.name),
-                            (built_in(g.effects), g.foreign_effects),
+                            (module.clone(), g.name),
+                            Expansion {
+                                effects: built_in(g.effects),
+                                foreign: g.foreign_effects,
+                                unresolved: g.unresolved_effects,
+                            },
                         );
                     }
                 }
@@ -166,7 +183,7 @@ impl Bundle {
                 format!("Stage 2 module-info query failed: {message}"),
             )),
             Err(crate::stage2_query::QueryError::Unavailable) => {
-                let mut effects = Effects::new();
+                let mut programs = BTreeMap::new();
                 for (key, text) in &self.sources {
                     if let Some(reason) = crate::stage2_detect::stage0_only_reason(
                         text,
@@ -179,17 +196,153 @@ impl Bundle {
                             ),
                         ));
                     }
-                    let info = shiki_syntax::module_info(text)
+                    let program = shiki_syntax::parse_syntax(text)
                         .map_err(|d| error(file, format!("{key}: {}", d.message)))?;
-                    effects.extend(built_in(info.effects));
+                    programs.insert(module_key(key), program);
                 }
-                Ok(Declared {
-                    effects,
-                    ..Declared::default()
-                })
+                Ok(syntax_declared(&programs, &dependencies))
             }
         }
     }
+}
+
+fn module_key(path: &str) -> String {
+    path.strip_suffix(".shiki")
+        .unwrap_or(path)
+        .replace('/', ".")
+}
+
+/// The declared effects without Stage 2. Such sources declare no effect group,
+/// but an effect of a dependency may be one, so it stays a foreign name.
+fn syntax_declared(programs: &BTreeMap<String, Program>, dependencies: &[&str]) -> Declared {
+    let mut declared = Declared::default();
+    for (module, program) in programs {
+        let labels = program
+            .functions
+            .iter()
+            .chain(program.impls.iter().flat_map(|i| &i.methods))
+            .chain(
+                program
+                    .traits
+                    .iter()
+                    .chain(&program.templates)
+                    .flat_map(|t| &t.defaults),
+            )
+            .flat_map(|f| &f.effects.labels);
+        for label in labels {
+            match origin(programs, dependencies, module, label) {
+                Origin::BuiltIn => {
+                    declared.effects.insert(label.clone());
+                }
+                Origin::Ordinary => {}
+                Origin::Foreign(name) => {
+                    declared.foreign.insert(name);
+                }
+                Origin::Unresolved(name) => {
+                    declared.unresolved.insert(name);
+                }
+            }
+        }
+        for op in program.operations.iter().filter(|op| op.name.public) {
+            declared
+                .ordinary
+                .insert((module.clone(), op.name.text.clone()));
+        }
+        for name in program.imports.iter().flat_map(|i| &i.names) {
+            let key = (module.clone(), name.text.clone());
+            if !name.public {
+                continue;
+            }
+            match origin(programs, dependencies, module, &name.text) {
+                Origin::Ordinary => {
+                    declared.ordinary.insert(key);
+                }
+                Origin::Foreign(name) => {
+                    let foreign = vec![name];
+                    declared.groups.insert(
+                        key,
+                        Expansion {
+                            foreign,
+                            ..Expansion::default()
+                        },
+                    );
+                }
+                // Most exports are no effects.
+                Origin::BuiltIn | Origin::Unresolved(_) => {}
+            }
+        }
+    }
+    declared
+}
+
+/// Where the declaration behind a label is.
+enum Origin {
+    BuiltIn,
+    Ordinary,
+    Foreign(String),
+    Unresolved(String),
+}
+
+fn origin(
+    programs: &BTreeMap<String, Program>,
+    dependencies: &[&str],
+    module: &str,
+    label: &str,
+) -> Origin {
+    if shiki_syntax::EFFECTS.contains(&label) {
+        return Origin::BuiltIn;
+    }
+    let mut module = module.to_owned();
+    let mut label = label.to_owned();
+    let mut seen = BTreeSet::new();
+    loop {
+        let name = format!("{module}::{label}");
+        // The compiler follows a chain of re-exports to its end.
+        let Some(program) = programs.get(&module).filter(|_| seen.insert(name.clone())) else {
+            return Origin::Unresolved(name);
+        };
+        if program.operations.iter().any(|op| op.name.text == label) {
+            return Origin::Ordinary;
+        }
+        let (import, raw) = match label.split_once("::") {
+            Some((alias, raw)) => (
+                program.imports.iter().find(|i| i.alias.text == alias),
+                raw.to_owned(),
+            ),
+            None => (
+                program
+                    .imports
+                    .iter()
+                    .find(|i| i.names.iter().any(|n| n.text == label)),
+                label.clone(),
+            ),
+        };
+        let Some(import) = import else {
+            return Origin::Unresolved(name);
+        };
+        let first = import.path.split('.').next().unwrap_or_default();
+        if import.path.starts_with("std.")
+            || import.path.starts_with("wit.")
+            || dependencies.contains(&first)
+            || !programs.contains_key(&import.path)
+        {
+            return Origin::Foreign(format!("{}::{raw}", import.path));
+        }
+        module = import.path.clone();
+        label = raw;
+    }
+}
+
+/// Whether a standard module exports `name` as an effect of its own. Those
+/// modules declare no effect group.
+pub fn standard_effect(module: &str, name: &str) -> bool {
+    shiki_syntax::standard_module(module)
+        .and_then(|source| shiki_syntax::parse_syntax(source).ok())
+        .is_some_and(|p| {
+            p.operations
+                .iter()
+                .any(|op| op.name.public && op.name.text == name)
+        })
 }
 
 /// The declared effects of one package (ADR 0398).
@@ -199,9 +352,21 @@ pub struct Declared {
     pub effects: Effects,
     /// Effects `module::Name` of other packages.
     pub foreign: BTreeSet<String>,
+    /// Effects `module::Name` that the package itself does not explain.
+    pub unresolved: BTreeSet<String>,
+    /// By module and name, the public effects that are no group. Only these
+    /// need no permission: whoever performs one handles it.
+    pub ordinary: BTreeSet<(String, String)>,
     /// By module and name, what each public effect group and each export
     /// that may be one stands for.
-    pub groups: BTreeMap<(String, String), (Effects, Vec<String>)>,
+    pub groups: BTreeMap<(String, String), Expansion>,
+}
+
+#[derive(Default)]
+pub struct Expansion {
+    pub effects: Effects,
+    pub foreign: Vec<String>,
+    pub unresolved: Vec<String>,
 }
 
 fn built_in(labels: impl IntoIterator<Item = String>) -> Effects {

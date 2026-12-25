@@ -1119,11 +1119,19 @@ impl<'a> Graph<'a> {
     }
 
     /// Add the effects behind the effect groups of other packages (ADR 0398).
-    /// A label that no package of the graph explains stays visible, so that
-    /// its user never looks pure.
+    /// Only a confirmed effect of its own adds nothing. Any other label that
+    /// no package of the graph explains stays visible, so that its user never
+    /// looks pure.
     fn expand_effects(&mut self) {
         for id in 0..self.packages.len() {
             let mut seen = HashSet::new();
+            let effects = &mut self.next.packages[id].effects;
+            effects.extend(
+                self.declared[id]
+                    .unresolved
+                    .iter()
+                    .map(|l| bundle::unexpanded(l)),
+            );
             let mut stack: Vec<_> = self.declared[id]
                 .foreign
                 .iter()
@@ -1134,25 +1142,28 @@ impl<'a> Graph<'a> {
                     continue;
                 }
                 let (module, name) = label.split_once("::").unwrap_or((&label, ""));
-                // Labels of the standard library name no groups.
                 if module.starts_with("std.") {
+                    if !bundle::standard_effect(module, name) {
+                        effects.insert(bundle::unexpanded(&label));
+                    }
                     continue;
                 }
                 let (alias, rest) = module.split_once('.').unwrap_or((module, "lib"));
-                let effects = &mut self.next.packages[id].effects;
-                let Some(&home) = self.packages[from].deps.get(alias) else {
-                    effects.insert(bundle::unexpanded(&label));
-                    continue;
-                };
-                if self.packages[home].snapshot.is_none() {
-                    effects.insert(bundle::unexpanded(&label));
-                    continue;
-                }
-                // Otherwise it is an effect of its own, which its user handles.
                 let key = (rest.to_owned(), name.to_owned());
-                if let Some((known, foreign)) = self.declared[home].groups.get(&key) {
-                    effects.extend(known.iter().cloned());
-                    stack.extend(foreign.iter().map(|l| (home, l.clone())));
+                // Without a snapshot, `declared` knows neither kind.
+                let home = self.packages[from].deps.get(alias).copied();
+                let known = home.map(|home| (home, &self.declared[home]));
+                match known {
+                    Some((_, d)) if d.ordinary.contains(&key) => {}
+                    Some((home, d)) if d.groups.contains_key(&key) => {
+                        let group = &d.groups[&key];
+                        effects.extend(group.effects.iter().cloned());
+                        effects.extend(group.unresolved.iter().map(|l| bundle::unexpanded(l)));
+                        stack.extend(group.foreign.iter().map(|l| (home, l.clone())));
+                    }
+                    _ => {
+                        effects.insert(bundle::unexpanded(&label));
+                    }
                 }
             }
         }
