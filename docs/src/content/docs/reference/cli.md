@@ -140,9 +140,9 @@ Stage 2 の `check`、`build`、`run`、`test` と自己ホスト版 LSP は、�
 Shiki はオフラインビルド（`--offline` / `--locked`）の再現性を損なわずに容量を回収できるよう、キャッシュを 4 つに分類して管理します。
 
 - **ビルドキャッシュ**: 現行のインクリメンタルキャッシュ（`stage2-v1`）と C99 ランタイムキャッシュ（`dev-rt-v1`、`runtime-locks`）。
-- **旧世代キャッシュ**: 現行ツールチェーンが参照しなくなった旧世代ディレクトリ（`cargo-v1`、`runtime-v1`、`native-v1` や旧版の `stage2-v*` / `dev-rt-v*` / `test-v*` など）。
+- **旧世代キャッシュ**: 現行ツールチェーンが参照しなくなった廃止済みディレクトリ（`cargo-v1`、`runtime-v1`、`native-v1`、`incremental-v1`）と、現行世代より古い番号の世代（`stage2-v*` / `dev-rt-v*` / `test-v*`）。将来の世代や無関係なディレクトリは削除しません。
 - **依存キャッシュ**: グローバルの Git ベアミラー・検証済みバンドル（`$SHIKI_CACHE_DIR/git` または `~/.shiki/cache/git`）と、パッケージ内のワークスペース依存キャッシュ（`.shiki/cache`）。
-- **失敗テスト記録**: `shiki test --failed` が使用する記録ファイル（`test-v1`）。
+- **失敗テスト記録**: `shiki test --failed` が使用する記録ファイル（`$SHIKI_TEST_CACHE/test-v1`、未設定時は `$XDG_CACHE_HOME/shiki/test-v1`・`~/.cache/shiki/test-v1`・Windows は `%LOCALAPPDATA%\shiki\test-v1`）。
 
 ```sh
 shiki cache info

@@ -1004,26 +1004,23 @@ fn lcov(
 #[cfg(not(target_family = "wasm"))]
 pub(crate) const CACHE_DIR: &str = "test-v1";
 
-/// Resolve the failed-test cache base directory without creating directories.
-/// Checks `SHIKI_TEST_CACHE`, then `SHIKI_CACHE_DIR` (if non-empty), then
-/// `LOCALAPPDATA` (Windows) / `XDG_CACHE_HOME` (Unix), then `~/.cache`.
+/// Resolve the failed-test cache base directory without creating directories
+/// (ADR 0087): `SHIKI_TEST_CACHE`, else `LOCALAPPDATA` (Windows) /
+/// `XDG_CACHE_HOME` (Unix), else `~/.cache`, joined with `shiki`.
 /// A relative value such as `off` disables the record.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn cache_base() -> Option<PathBuf> {
     let base = match std::env::var_os("SHIKI_TEST_CACHE") {
         Some(value) => PathBuf::from(value),
-        None => match std::env::var_os("SHIKI_CACHE_DIR").filter(|v| !v.is_empty()) {
-            Some(value) => PathBuf::from(value),
-            None => std::env::var_os(if cfg!(windows) {
-                "LOCALAPPDATA"
-            } else {
-                "XDG_CACHE_HOME"
-            })
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::home_dir().map(|p| p.join(".cache")))?
-            .join("shiki"),
-        },
+        None => std::env::var_os(if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "XDG_CACHE_HOME"
+        })
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|p| p.join(".cache")))?
+        .join("shiki"),
     };
     base.is_absolute().then_some(base)
 }
@@ -1049,9 +1046,8 @@ mod state {
         entry: String,
     }
 
-    /// `$SHIKI_TEST_CACHE/test-v1`, `$SHIKI_CACHE_DIR/test-v1`, else
-    /// `shiki/test-v1` in the user cache directory. A relative value such as
-    /// `off` disables the record.
+    /// `$SHIKI_TEST_CACHE/test-v1`, else `shiki/test-v1` in the user cache
+    /// directory. A relative value such as `off` disables the record.
     pub fn path(entry: &Path) -> Option<Record> {
         let base = super::cache_base()?;
         // A directory without shiki.toml has no entry file: its record is

@@ -87,9 +87,9 @@ The Stage 2 driver reuses module types and resolved references for `check`, `bui
 Shiki separates caches into four categories so you can reclaim disk space without breaking offline builds (`--offline` / `--locked`):
 
 - **Build cache**: active incremental compilation cache (`stage2-v1`) and C99 runtime object cache (`dev-rt-v1`, `runtime-locks`).
-- **Legacy generations**: obsolete versioned cache directories no longer referenced by the current toolchain (such as `cargo-v1`, `runtime-v1`, `native-v1`, or older `stage2-v*` / `dev-rt-v*` / `test-v*` generations).
+- **Legacy generations**: confirmed retired cache directories no longer referenced by the current toolchain (`cargo-v1`, `runtime-v1`, `native-v1`, `incremental-v1`) and strictly older numeric generations of active families (`stage2-v*`, `dev-rt-v*`, `test-v*`). Future generations and unrelated directories are preserved.
 - **Dependency cache**: global Git bare mirrors and verified bundles (`$SHIKI_CACHE_DIR/git` or `~/.shiki/cache/git`) and, when inside a package, workspace registry bundles (`.shiki/cache`).
-- **Failed-test records**: state files used by `shiki test --failed` (`test-v1`).
+- **Failed-test records**: state files used by `shiki test --failed` (`$SHIKI_TEST_CACHE/test-v1`, else `$XDG_CACHE_HOME/shiki/test-v1`, `~/.cache/shiki/test-v1`, or `%LOCALAPPDATA%\shiki\test-v1`).
 
 ```sh
 shiki cache info
@@ -327,8 +327,8 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 - `SHIKI_JIT_TIMINGS=<path>` / `SHIKI_JIT_ITERATIONS=N`: append separated frontend, lowering, Cranelift and execution timings of `--target jit` runs, and repeat `main` N times for warm timings.
 - `SHIKI_BUILD_CACHE=/abs/path|off`: configure or disable native AOT build caching.
 - `SHIKI_REGISTRY=<url-or-path>`: default package registry when `--registry` is omitted.
-- `SHIKI_CACHE_DIR=/abs/path`: unified cache root for incremental/runtime builds, Git dependencies, and failed-test records (when `SHIKI_TEST_CACHE` is unset).
-- `SHIKI_TEST_CACHE=/abs/path|off`: configure or disable `shiki test --failed` records.
+- `SHIKI_CACHE_DIR=/abs/path`: cache directory for incremental/runtime builds and Git dependencies.
+- `SHIKI_TEST_CACHE=/abs/path|off`: configure or disable `shiki test --failed` records (defaults to `$XDG_CACHE_HOME/shiki/test-v1`, `~/.cache/shiki/test-v1`, or `%LOCALAPPDATA%\shiki\test-v1`).
 - `SHIKI_LEAN=<path>`: path to the `lean` executable for Lean-assisted proofs.
 
 ## Which compiler runs?
