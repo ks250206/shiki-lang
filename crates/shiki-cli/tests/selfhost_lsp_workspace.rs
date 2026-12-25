@@ -8,8 +8,32 @@ fn pos(src: &str, needle: &str) -> Value {
     json!({"line":before.matches('\n').count(),"character":before.rsplit('\n').next().unwrap().encode_utf16().count()})
 }
 
+fn required_stage2() -> Option<PathBuf> {
+    if let Some(binary) = stage2() {
+        assert!(
+            binary.is_file(),
+            "invalid Stage 2 binary {}",
+            binary.display()
+        );
+        return Some(binary);
+    }
+    assert!(
+        env::var_os("SHIKI_TEST_STAGE2").is_none()
+            && env::var("SHIKI_REQUIRE_STAGE2_TESTS").as_deref() != Ok("1"),
+        "Stage 2 tests required but the compiler is unavailable"
+    );
+    eprintln!(
+        "Skipping Stage 2 LSP workspace test: set SHIKI_TEST_STAGE2 to the standalone binary"
+    );
+    None
+}
+
 fn client(seed: bool) -> Option<Client> {
-    let binary = if seed { PathBuf::from(CLI) } else { stage2()? };
+    let binary = if seed {
+        PathBuf::from(CLI)
+    } else {
+        required_stage2()?
+    };
     Some(Client::initialize(
         Some(&binary),
         None,
@@ -344,7 +368,9 @@ fn external_path_dependency_is_searchable_but_never_edited() {
 
 #[test]
 fn loose_file_requires_a_workspace_for_complete_coverage() {
-    let Some(binary) = stage2() else { return };
+    let Some(binary) = required_stage2() else {
+        return;
+    };
     for folder in [false, true] {
         let mut c = Client::initialize(Some(&binary), None, false, |root| {
             if folder {
@@ -397,5 +423,334 @@ fn type_import_follows_existing_imports_and_uses_phase17_export() {
     assert_eq!(edits[0]["newText"], "import shapes\n", "{report} {r}");
     assert_eq!(edits[0]["range"]["start"], pos(src, "fn read"));
     assert_eq!(edits[1]["newText"], "shapes.Point");
+    c.finish();
+}
+
+#[test]
+fn shorthand_renames_preserve_the_field_even_when_another_field_has_the_new_name() {
+    let Some(mut c) = client(false) else { return };
+    locked_project(c.dir.path());
+    c.write(
+        "src/helper.shiki",
+        "pub struct P { pub x: Int, pub y: Int }\n",
+    );
+    let cases = [
+        (
+            "struct P { x: Int, y: Int }\nfn g(p: P) -> Int { let P { x, .. } = p; let out = P { x, ..p }; out.x + x }\n",
+            "x, ..",
+            vec!["x: y", "x: y", "y"],
+        ),
+        (
+            "import helper.{P}\nfn g(p: P) -> Int { let P { x, .. } = p; let out = P { x, ..p }; out.x + x }\n",
+            "x, ..",
+            vec!["x: y", "x: y", "y"],
+        ),
+        (
+            "struct Opts { x: Int = 1, y: Int = 2 }\nfn make(x: Int) -> Opts { Opts { x, .. } }\n",
+            "x: Int) ->",
+            vec!["y", "x: y"],
+        ),
+        (
+            "struct P { x: Int, y: Int }\nfn g(p: P) -> Int { match p { P { x, y: _ } => x } }\n",
+            "x, y:",
+            vec!["x: y", "y"],
+        ),
+    ];
+    for (i, (src, needle, expected)) in cases.into_iter().enumerate() {
+        let version = i as i64 + 1;
+        if i == 0 {
+            c.open(src)
+        } else {
+            c.change(version, src)
+        }
+        let report = c.report(version);
+        let r = c.ask("rename", src, needle, "y");
+        let edits = r["result"]["documentChanges"][0]["edits"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{src} {report} {r}"));
+        let replacements: Vec<_> = edits
+            .iter()
+            .map(|edit| edit["newText"].as_str().unwrap())
+            .collect();
+        assert_eq!(replacements, expected, "{src} {r}");
+    }
+    c.finish();
+}
+
+#[test]
+fn untitled_closure_rename_checks_capture_and_versions_compiler_fixes() {
+    let Some(mut c) = client(false) else { return };
+    c.uri = "untitled:Untitled-1".into();
+    let src = "fn f(x: Int) -> Int { let g = fn(y: Int) { x + y }; g(2) }\n";
+    c.open(src);
+    let report = c.report(1);
+    let r = c.ask("rename", src, "y: Int", "arg");
+    let doc = &r["result"]["documentChanges"][0];
+    assert_eq!(
+        doc["textDocument"],
+        json!({"uri":c.uri,"version":1}),
+        "{report} {r}"
+    );
+    assert_eq!(doc["edits"].as_array().unwrap().len(), 2);
+    // Both parameters have the same type. A type check alone would accept capture.
+    let capture = c.ask("rename", src, "x: Int", "y");
+    assert!(
+        capture["error"]["message"]
+            .as_str()
+            .is_some_and(|e| e.contains("would change what names refer to")),
+        "{capture}"
+    );
+    let src = "fn main(){let _=[1].iter().fold(0, fn(acc, x: Int) { acc + x })}";
+    c.change(2, src);
+    let report = c.report(2);
+    let r = c.ask("rename", src, "acc", "sum");
+    assert_eq!(
+        r["result"]["documentChanges"][0]["edits"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "{report} {r}"
+    );
+    let src = "fn typo(total: Int) -> Int { totl }\n";
+    c.change(3, src);
+    let report = c.report(3);
+    let r = c.ask("codeAction", src, "totl", "");
+    let doc = &r["result"][0]["edit"]["documentChanges"][0];
+    assert_eq!(
+        doc["textDocument"],
+        json!({"uri":c.uri,"version":3}),
+        "{report} {r}"
+    );
+    assert_eq!(doc["edits"][0]["newText"], "total");
+    c.finish();
+}
+
+#[test]
+fn auto_import_avoids_cycles_and_local_aliases() {
+    let Some(mut c) = client(false) else { return };
+    locked_project(c.dir.path());
+    c.write("src/helper.shiki", LIB);
+    c.write("src/cyclic.shiki", &format!("import main\n{LIB}"));
+    let src = "fn main() { let helper = 3; assert twice(helper) == 6 }\n";
+    c.open(src);
+    let report = c.report(1);
+    assert_eq!(report["diagnostics"][0]["code"], "SHK-N001", "{report}");
+    let r = c.ask("codeAction", src, "twice", "");
+    assert_eq!(r["result"], json!([]), "{r}");
+    c.finish();
+}
+
+#[test]
+fn broken_candidates_are_isolated_and_nondeclarations_never_start_a_worker() {
+    let mut c = Client::configured(None, None, false);
+    locked_project(c.dir.path());
+    c.write(
+        "src/other.shiki",
+        "// pub fn twice() {} crash\npub fn unrelated() {}\nfn twice() {}\n",
+    );
+    // A reverse dependency is never a candidate, even before the worker
+    // could discover the cycle. Only the four actual candidates may crash.
+    c.write(
+        "src/cyclic.shiki",
+        "import main\npub fn twice() {} // crash\n",
+    );
+    for i in 0..4 {
+        c.write(
+            &format!("src/broken{i}.shiki"),
+            "pub fn twice() {} // crash\n",
+        );
+    }
+    let src = "twice // lookup-missing";
+    c.open(src);
+    assert_eq!(c.report(1)["diagnostics"][0]["code"], "SHK-N001");
+    for _ in 0..4 {
+        let r = c.ask("codeAction", src, "twice", "");
+        assert_eq!(r["result"], json!([]), "{r}");
+        assert_eq!(r["logs"], json!([]), "{r}");
+    }
+    let log = fs::read_to_string(c.dir.path().join("requests")).unwrap();
+    assert_eq!(log.lines().count(), 5, "{log}");
+    c.change(2, "fn main() {}");
+    assert_eq!(c.report(2)["diagnostics"], json!([]));
+    c.finish();
+}
+
+impl Client {
+    fn symbols(&mut self, query: &str) -> Value {
+        self.send(json!({"id":18,"method":"workspace/symbol","params":{"query":query}}));
+        loop {
+            let msg = self.next();
+            if msg["method"] == "textDocument/publishDiagnostics" {
+                continue;
+            }
+            assert_eq!(msg["id"], 18, "{msg}");
+            return msg["result"].clone();
+        }
+    }
+}
+
+#[test]
+fn opened_folders_include_nonmembers_and_report_excluded_siblings() {
+    let Some(binary) = required_stage2() else {
+        return;
+    };
+    for subfolder in [false, true] {
+        let mut c = Client::initialize(Some(&binary), None, false, |root| {
+            let folder = if subfolder {
+                root.join("math")
+            } else {
+                root.to_owned()
+            };
+            json!({"rootUri":Url::from_file_path(folder).unwrap().to_string()})
+        });
+        c.write("shiki.toml", "[workspace]\nmembers = ['math', 'app']\n");
+        c.write(
+            "math/shiki.toml",
+            "[package]\nname = 'math'\nversion = '0.1.0'\nedition = '2026'\n",
+        );
+        for (dir, name, path) in [
+            ("app", "app", "../math"),
+            ("examples/demo", "demo", "../../math"),
+        ] {
+            c.write(&format!("{dir}/shiki.toml"),&format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2026'\n[dependencies]\nmath = {{path = '{path}'}}\n"));
+            c.write(
+                &format!("{dir}/src/main.shiki"),
+                &CALL
+                    .replace("helper", "math")
+                    .replace("main()", &format!("{name}()")),
+            );
+        }
+        c.write("math/src/lib.shiki", LIB);
+        c.uri = c.url("math/src/lib.shiki");
+        c.open(LIB);
+        c.report(1);
+        let refs = c.ask("references", LIB, "twice", "");
+        let rename = c.ask("rename", LIB, "twice", "double");
+        if subfolder {
+            assert!(
+                refs["logs"][0]
+                    .as_str()
+                    .is_some_and(|s| s.contains("outside opened folders")),
+                "{refs}"
+            );
+            assert_eq!(rename["error"]["code"], -32803, "{rename}");
+        } else {
+            let demo = c.url("examples/demo/src/main.shiki");
+            assert_eq!(refs["logs"], json!([]), "{refs}");
+            assert_eq!(refs["result"].as_array().unwrap().len(), 3, "{refs}");
+            assert_eq!(
+                rename["result"]["changes"][&demo][0]["newText"], "double",
+                "{rename}"
+            );
+            let results = c.symbols("demo");
+            assert_eq!(results[0]["location"]["uri"], demo, "{results}");
+        }
+        c.finish();
+    }
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn linked_root_keeps_client_uris_and_overlays_in_every_caller() {
+    let Some(binary) = required_stage2() else {
+        return;
+    };
+    let mut c = Client::initialize(Some(&binary), None, false, |root| {
+        fs::create_dir(root.join("real")).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new("powershell.exe").current_dir(root)
+            .args(["-NoProfile","-NonInteractive","-Command","New-Item -ItemType Junction -Path alias -Target (Resolve-Path real).Path -ErrorAction Stop | Out-Null"])
+            .status().unwrap().success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        json!({"rootUri":Url::from_file_path(root.join("alias")).unwrap().to_string()})
+    });
+    locked_project(&c.dir.path().join("real"));
+    c.write("real/src/main.shiki", CALL);
+    c.write("real/src/helper.shiki", "pub fn old() {}\n");
+    c.write(
+        "real/node_modules/ignored.shiki",
+        "import helper\nfn broken(",
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("shiki.toml", c.dir.path().join("real/other.txt")).unwrap();
+    c.uri = c.url("alias/src/helper.shiki");
+    c.open(LIB);
+    assert_eq!(c.report(1)["uri"], c.uri);
+    let refs = c.ask("references", LIB, "twice", "");
+    assert_eq!(refs["logs"], json!([]), "{refs}");
+    assert_eq!(refs["result"].as_array().unwrap().len(), 2, "{refs}");
+    let r = c.ask("rename", LIB, "twice", "double");
+    for url in [&c.uri, &c.url("alias/src/main.shiki")] {
+        assert_eq!(r["result"]["changes"][url][0]["newText"], "double", "{r}");
+    }
+    c.finish();
+}
+
+#[test]
+fn revalidates_unwatched_crlf_callers_and_symbols_before_edits() {
+    let Some(mut c) = client(false) else { return };
+    locked_project(c.dir.path());
+    c.uri = c.url("src/helper.shiki");
+    let lib = LIB.replace('\n', "\r\n");
+    c.open(&lib);
+    c.report(1);
+    assert_eq!(
+        c.ask("references", &lib, "twice", "")["result"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let call = CALL.replace('\n', "\r\n").replace("main()", "fresh()");
+    for text in [call.clone(), call.replace("2) == 4", "2) == h.twice(2)")] {
+        c.write("src/fresh.shiki", &text);
+        let r = c.ask("rename", &lib, "twice", "double");
+        let changes = r["result"]["documentChanges"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{r}"));
+        let edits = &changes
+            .iter()
+            .find(|d| d["textDocument"]["uri"] == c.url("src/fresh.shiki"))
+            .unwrap_or_else(|| panic!("{r}"))["edits"];
+        assert_eq!(
+            edits.as_array().unwrap().len(),
+            text.matches("twice").count(),
+            "{r}"
+        );
+        assert_eq!(edits[0]["range"]["start"], pos(&text, "twice"), "{r}");
+    }
+    c.write("src/added.shiki", "pub fn added() {}\n");
+    let results = c.symbols("added");
+    assert_eq!(
+        results[0]["location"]["uri"],
+        c.url("src/added.shiki"),
+        "{results}"
+    );
+    c.report(1);
+    c.finish();
+}
+
+#[test]
+fn registers_manifest_and_source_watchers_when_supported() {
+    let Some(binary) = required_stage2() else {
+        return;
+    };
+    let mut c = Client::initialize(
+        Some(&binary),
+        None,
+        false,
+        |_| json!({"capabilities":{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}}}),
+    );
+    c.send(json!({"method":"initialized","params":{}}));
+    let req = c.next();
+    assert_eq!(req["method"], "client/registerCapability", "{req}");
+    let reg = &req["params"]["registrations"][0];
+    assert_eq!(reg["method"], "workspace/didChangeWatchedFiles");
+    assert_eq!(
+        reg["registerOptions"]["watchers"],
+        json!([{"globPattern":"**/*.shiki"},{"globPattern":"**/shiki.toml"}])
+    );
+    c.send(json!({"id":req["id"],"result":null}));
     c.finish();
 }

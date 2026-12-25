@@ -100,12 +100,13 @@ impl Analysis {
                 &mut actions,
                 |path, name| {
                     roots.get(path).is_some_and(|r| {
-                        r.response.symbols.iter().any(|s| {
-                            s.file == 0
-                                && s.visibility == "public"
-                                && !matches!(s.kind.as_str(), "method" | "variant")
-                                && s.name == name
-                        })
+                        !r.has_errors()
+                            && r.response.symbols.iter().any(|s| {
+                                s.file == 0
+                                    && s.visibility == "public"
+                                    && !matches!(s.kind.as_str(), "method" | "variant")
+                                    && s.name == name
+                            })
                     })
                 },
             );
@@ -170,7 +171,23 @@ impl Import {
             return None;
         }
         let project = state.project(path).ok()?;
-        let candidates = state.workspace.as_ref()?.candidates(&project, &word);
+        let mut candidates = state.workspace.as_ref()?.candidates(&project, &word);
+        let existing = crate::imports::parse_imports(text).ok()?;
+        candidates.retain(|_, module| {
+            let alias = module.rsplit('.').next().unwrap();
+            // Check before scheduling any speculative analysis. A local,
+            // parameter or top-level name must not capture the new alias.
+            qualifier.as_deref().is_none_or(|q| q == alias)
+                && !existing.iter().any(|i| {
+                    i.path == *module
+                        || i.alias.text == alias
+                        || i.names.iter().any(|n| n.text == word || n.text == alias)
+                })
+                && !tokens
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| i != first && t.kind == Kind::Ident && t.text(text) == alias)
+        });
         Some(Self {
             candidates,
             word,
@@ -188,19 +205,9 @@ impl Import {
         out: &mut Vec<Value>,
         public: impl Fn(&Path, &str) -> bool,
     ) {
-        let Ok(existing) = crate::imports::parse_imports(text) else {
-            return;
-        };
         for (p, module) in &self.candidates {
             let alias = module.rsplit('.').next().unwrap();
-            if self.qualifier.as_deref().is_some_and(|q| q != alias)
-                || existing.iter().any(|i| {
-                    i.path == *module
-                        || i.alias.text == alias
-                        || i.names.iter().any(|n| n.text == self.word)
-                })
-                || !public(p, &self.word)
-            {
+            if !public(p, &self.word) {
                 continue;
             }
             let at = insertion(text);

@@ -37,11 +37,11 @@ Enable `editor.inlayHints.enabled` in VS Code. Look for `: Int` beside `total` a
 
 ## Find and rename workspace symbols
 
-Use Find All References on a public function to see calls in unopened files. The server follows imports and re-exports across your workspace folders. Without a folder it looks for an enclosing package and the members of its `[workspace]`. Open buffers take precedence over disk. Open, change, save, close and watched-file notifications refresh the index. The server reads local sources without fetching dependencies or writing locks or caches.
+Use Find All References on a public function to see calls in unopened files. The server follows imports and re-exports throughout the opened folders, including examples outside the `[workspace]` member list. Without a folder it looks for an enclosing package or workspace. Open buffers take precedence over disk. The index follows buffer and file watcher notifications. The server also rechecks the disk before references, rename and workspace symbol searches. It reads local sources without fetching dependencies or writing locks or caches.
 
 Rename a function, type or constant from its declaration or a use. For example, renaming `twice` to `double` updates both `h.twice(2)` under `import helper as h` and the selected name in `import helper.{twice}`. The server checks the proposed sources and returns one workspace edit. Clients supporting document changes receive open document versions. The server rejects reserved names, conflicting identifiers, read-only dependencies, standard library items and unsafe edits.
 
-The scan skips hidden directories and `target`. It visits up to 20,000 directory entries and indexes up to 2,048 files, 1 MiB per file and 32 MiB in total. Check the server log for incomplete coverage if a root is missing, a limit is reached, or an importer cannot be analyzed. References can be partial in these cases. Cross-file rename requires complete coverage.
+The scan skips hidden directories, `target` and `node_modules`. It visits up to 20,000 directory entries and indexes up to 2,048 files, 1 MiB per file and 32 MiB in total. Check the server log for incomplete coverage if a root is missing, a workspace member lies outside the opened folders, a limit is reached, or an importer cannot be analyzed. References can be partial in these cases. Cross-file rename requires complete coverage.
 
 ## Fix unresolved names
 

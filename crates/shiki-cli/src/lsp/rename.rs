@@ -4,11 +4,18 @@ use super::{transport::Analysis, *};
 use shiki_compiler::stage2_query::SourceLoc;
 
 #[derive(Default)]
-pub(super) struct Sites(pub BTreeMap<String, BTreeSet<(usize, usize)>>);
+pub(super) struct Sites {
+    spans: BTreeMap<String, BTreeSet<(usize, usize)>>,
+    // Original binding start -> start of its shorthand (possibly 'mut').
+    shorthand: BTreeMap<usize, usize>,
+}
 
 impl Sites {
     pub fn add(&mut self, url: &str, start: usize, end: usize) {
-        self.0.entry(url.into()).or_default().insert((start, end));
+        self.spans
+            .entry(url.into())
+            .or_default()
+            .insert((start, end));
     }
 
     pub fn rename(
@@ -32,7 +39,8 @@ impl Sites {
         let mut changes = BTreeMap::new();
         let mut sources = BTreeMap::new();
         let mut shifts = BTreeMap::new();
-        for (url, spans) in &self.0 {
+        let mut labels = BTreeSet::new();
+        for (url, spans) in &self.spans {
             let path = workspace::path(url).ok_or("read-only dependency")?;
             let source = state
                 .workspace
@@ -43,9 +51,10 @@ impl Sites {
             if !state.editable(url, source) {
                 return Err(format!("read-only or changed file: {url}"));
             }
-            // Even a successful type check can hide capture by a binding of
-            // the same type. Reject reuse of an identifier in any edited module.
-            if new != name
+            // Cross-module renames conservatively reject existing names.
+            // Local capture is checked precisely on the speculative result.
+            if !local(kind)
+                && new != name
                 && shiki_syntax::lex_recovering(source)
                     .0
                     .iter()
@@ -64,16 +73,36 @@ impl Sites {
                 if start < previous || source.get(start..end) != Some(name) {
                     return Err(format!("ambiguous or stale reference in {url}"));
                 }
-                next.push_str(&source[previous..start]);
-                next.push_str(new);
+                if new == name {
+                    continue;
+                }
+                let edit_start = *self.shorthand.get(&start).unwrap_or(&start);
+                next.push_str(
+                    source
+                        .get(previous..edit_start)
+                        .ok_or("overlapping edits")?,
+                );
+                let replacement = if self.shorthand.contains_key(&start) {
+                    labels.insert(SourceLoc {
+                        file: 0,
+                        start: next.len(),
+                        end: next.len() + name.len(),
+                    });
+                    let prefix = format!("{name}: {}", &source[edit_start..start]);
+                    offsets.push((start, next.len() + prefix.len()));
+                    format!("{prefix}{new}")
+                } else {
+                    new.to_owned()
+                };
+                next.push_str(&replacement);
                 previous = end;
                 offsets.push((end, next.len()));
                 let r = lines.range(Span {
                     file: 0,
-                    start,
+                    start: edit_start,
                     end,
                 });
-                edits.push(json!({"range":r,"newText":new}));
+                edits.push(json!({"range":r,"newText":replacement}));
             }
             next.push_str(&source[previous..]);
             shifts.insert(url.clone(), offsets);
@@ -84,12 +113,14 @@ impl Sites {
             value: state.edits(changes),
             sources,
             shifts,
+            labels,
         })
     }
 }
 
 pub(super) struct Edit {
     pub value: Value,
+    labels: BTreeSet<SourceLoc>,
     pub sources: BTreeMap<PathBuf, String>,
     shifts: BTreeMap<String, Vec<(usize, usize)>>,
 }
@@ -111,7 +142,14 @@ impl Edit {
             }
             loc
         };
-        before.index.targets.len() == after.index.targets.len()
+        // Expanding a local shorthand introduces a second site for the
+        // field label. It may be resolved separately by the worker.
+        let added = self
+            .labels
+            .iter()
+            .filter(|label| after.index.targets.contains_key(label))
+            .count();
+        before.index.targets.len() + added == after.index.targets.len()
             && before
                 .index
                 .targets
@@ -120,24 +158,23 @@ impl Edit {
     }
 }
 
+fn local(kind: &str) -> bool {
+    matches!(
+        kind,
+        "local" | "pattern" | "parameter" | "closure" | "inferredClosure"
+    )
+}
+
 pub(super) fn supported(name: &str, kind: &str) -> Result<(), String> {
     if name == "main" {
         return Err("main is the entry point and cannot be renamed".into());
     }
     if !editor::valid_identifier(name)
-        || !matches!(
-            kind,
-            "function"
-                | "type"
-                | "struct"
-                | "enum"
-                | "newtype"
-                | "trait"
-                | "const"
-                | "local"
-                | "pattern"
-                | "parameter"
-        )
+        || !(local(kind)
+            || matches!(
+                kind,
+                "function" | "type" | "struct" | "enum" | "newtype" | "trait" | "const"
+            ))
     {
         return Err(format!("'{name}' cannot be renamed"));
     }
@@ -145,6 +182,86 @@ pub(super) fn supported(name: &str, kind: &str) -> Result<(), String> {
 }
 
 impl Analysis {
+    // Stage 2 supplies original tokens even when the seed cannot parse a
+    // record expression. Only consider the direct fields of a record brace,
+    // never a nested block, call argument or an explicit field value.
+    fn shorthands(&self, sites: &BTreeSet<(usize, usize)>) -> BTreeMap<usize, usize> {
+        let mut out = BTreeMap::new();
+        let text = &self.request.modules[0].source;
+        let tokens: Vec<_> = self
+            .response
+            .editor
+            .iter()
+            .flat_map(|e| &e.tokens)
+            .filter(|t| t.2 != "comment")
+            .filter_map(|t| Some((t.0, t.1, text.get(t.0..t.1)?)))
+            .collect();
+        let bodies: BTreeSet<_> = self
+            .facts()
+            .iter()
+            .filter(|f| f.kind == "body" && f.span.file == 0)
+            .map(|f| f.span.start)
+            .collect();
+        let mut stack = vec![];
+        for (i, &(start, end, word)) in tokens.iter().enumerate() {
+            match word {
+                "{" => {
+                    let mut before = i;
+                    if before > 0 && tokens[before - 1].2 == "]" {
+                        let mut depth = 0;
+                        while before > 0 {
+                            before -= 1;
+                            match tokens[before].2 {
+                                "]" => depth += 1,
+                                "[" => depth -= 1,
+                                _ => (),
+                            }
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    let record = before > 0
+                        && !bodies.contains(&start)
+                        && (before < 2 || tokens[before - 2].2 != "->")
+                        && {
+                            let (a, b, ty) = tokens[before - 1];
+                            let owner = SourceLoc {
+                                file: 0,
+                                start: a,
+                                end: b,
+                            };
+                            self.index.targets.get(&owner).map_or_else(
+                                || ty.starts_with(char::is_uppercase),
+                                |d| {
+                                    matches!(
+                                        self.kind(*d),
+                                        "struct" | "type" | "newtype" | "variant"
+                                    )
+                                },
+                            )
+                        };
+                    stack.push(record);
+                }
+                "(" | "[" => stack.push(false),
+                ")" | "]" | "}" => {
+                    stack.pop();
+                }
+                _ if stack.last() == Some(&true) && sites.contains(&(start, end)) => {
+                    let field = i - usize::from(tokens[i - 1].2 == "mut");
+                    if field > 0
+                        && matches!(tokens[field - 1].2, "{" | ",")
+                        && tokens.get(i + 1).is_some_and(|t| matches!(t.2, "," | "}"))
+                    {
+                        out.insert(start, tokens[field].0);
+                    }
+                }
+                _ => (),
+            }
+        }
+        out
+    }
+
     pub fn target(&self, p: &Value) -> Option<(SourceLoc, SourceLoc)> {
         self.resolve(offset(&self.request.modules[0].source, &p["position"])?)
     }
@@ -192,9 +309,10 @@ impl Analysis {
             return Err("cannot rename an unresolved, generated or read-only symbol".into());
         }
         if self.symbol(decl).is_none()
-            && !self.facts().iter().any(|f| {
-                f.span == decl && matches!(f.kind.as_str(), "local" | "parameter" | "pattern")
-            })
+            && !self
+                .facts()
+                .iter()
+                .any(|f| f.span == decl && local(&f.kind))
         {
             return Err("cannot rename a built-in or synthetic item".into());
         }
@@ -204,6 +322,7 @@ impl Analysis {
                 value: json!({"range":range,"placeholder":name}),
                 sources: Default::default(),
                 shifts: Default::default(),
+                labels: Default::default(),
             });
         }
         let new = req.params["newName"].as_str().ok_or("expected newName")?;
@@ -231,6 +350,12 @@ impl Analysis {
                     sites.add(&m.path, s.start, s.end);
                 }
             }
+        }
+        if local(kind) {
+            if decl.file != 0 || sites.spans.len() != 1 {
+                return Err("ambiguous local binding".into());
+            }
+            sites.shorthand = self.shorthands(&sites.spans[&module.path]);
         }
         sites.rename(state, name, kind, new)
     }

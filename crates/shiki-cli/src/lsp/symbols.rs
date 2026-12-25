@@ -303,7 +303,7 @@ impl Server {
             let Some(program) = parse(text) else {
                 continue;
             };
-            let location = uri(&path);
+            let location = self.client_uri(&path);
             let mut add = |n: &Name, kind: u8, container: Option<&str>| {
                 if let Some(name) = spelled(text, n)
                     && matches(name)

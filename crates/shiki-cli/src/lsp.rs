@@ -40,6 +40,9 @@ struct Server {
     snippets: bool,
     /// The workspace folders, for workspace/symbol.
     roots: Vec<PathBuf>,
+    folders: BTreeMap<PathBuf, PathBuf>,
+    open_uris: BTreeMap<PathBuf, String>,
+    register_watchers: bool,
 }
 #[derive(Clone)]
 struct Document {
@@ -122,7 +125,7 @@ fn file(params: &Value) -> Option<PathBuf> {
     if cfg!(windows) && path.is_none() && url.host_str().is_none() {
         return Some(virtual_path(text));
     }
-    path
+    path.map(|p| workspace::identity(&p))
 }
 fn uri(path: &Path) -> String {
     if let Some(uri) = VIRTUAL
@@ -217,6 +220,8 @@ impl Server {
             .as_array()
             .and_then(|formats| formats.first())
             .is_some_and(|f| f == "markdown");
+        self.register_watchers =
+            capabilities["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"] == true;
         let mut roots: Vec<PathBuf> = params["workspaceFolders"]
             .as_array()
             .into_iter()
@@ -225,6 +230,11 @@ impl Server {
             .chain(params["rootUri"].as_str())
             .filter_map(|u| Url::parse(u).ok()?.to_file_path().ok())
             .collect();
+        for root in &mut roots {
+            let canonical = workspace::identity(root);
+            self.folders.insert(canonical.clone(), root.clone());
+            *root = canonical;
+        }
         roots.dedup();
         self.roots = roots;
     }
@@ -262,20 +272,27 @@ impl Server {
         Response::new_ok(id, result)
     }
 
-    fn overlay(&self, path: &Path) -> Option<&str> {
-        if let Some(doc) = self.docs.get(path) {
-            return Some(&doc.text);
+    fn client_uri(&self, p: &Path) -> String {
+        let p = workspace::identity(p);
+        if let Some(url) = self.open_uris.get(&p) {
+            return url.clone();
         }
-        // canonicalize() gives package roots a verbatim prefix on Windows.
-        // Use the client's file-URL spelling even for unsaved imports.
-        #[cfg(windows)]
-        if let Ok(url) = Url::from_file_path(path)
-            && let Ok(client_path) = url.to_file_path()
-            && let Some(doc) = self.docs.get(&client_path)
+        if let Some((root, folder)) = self
+            .folders
+            .iter()
+            .filter(|(r, _)| p.starts_with(r))
+            .max_by_key(|(r, _)| r.components().count())
         {
-            return Some(&doc.text);
+            return uri(&folder.join(p.strip_prefix(root).unwrap()));
         }
-        None
+        uri(&p)
+    }
+
+    fn overlay(&self, path: &Path) -> Option<&str> {
+        self.docs
+            .get(path)
+            .or_else(|| self.docs.get(&workspace::identity(path)))
+            .map(|doc| doc.text.as_str())
     }
 
     fn read(&self, path: &Path) -> io::Result<String> {
@@ -323,7 +340,7 @@ impl Server {
             report,
             lint,
         } = loaded;
-        files.push((uri(entry), source.to_owned()));
+        files.push((self.client_uri(entry), source.to_owned()));
         let project = self.project(entry).map_err(|e| {
             Diagnostic::new(
                 "SHK-I004",
@@ -349,7 +366,7 @@ impl Server {
             *location = if !path.is_absolute() || report.virtual_files.contains(&id) {
                 source_uri(original)
             } else {
-                uri(path)
+                self.client_uri(path)
             };
         }
         result
@@ -357,7 +374,7 @@ impl Server {
     fn publish(&mut self, output: &mut impl Write) -> io::Result<()> {
         let mut messages = BTreeMap::<String, Vec<Value>>::new();
         for (path, doc) in &self.docs {
-            messages.entry(uri(path)).or_default();
+            messages.entry(self.client_uri(path)).or_default();
             let mut loaded = Loaded::default();
             let result = self.program(path, &mut loaded);
             let Loaded {
@@ -382,7 +399,7 @@ impl Server {
                 && key.as_ref() == Some(previous)
             {
                 messages
-                    .entry(uri(path))
+                    .entry(self.client_uri(path))
                     .or_default()
                     .extend_from_slice(diagnostics);
                 continue;
@@ -392,7 +409,7 @@ impl Server {
                 && let Ok(program) = &result
                 && let Ok(checked) = shiki_interpreter::check(program)
             {
-                let list = messages.entry(uri(path)).or_default();
+                let list = messages.entry(self.client_uri(path)).or_default();
                 let start = list.len();
                 let lines = Positions::new(&doc.text);
                 for mut f in crate::development::findings(&files[0].1, program, &checked) {
@@ -436,8 +453,8 @@ impl Server {
     ) -> io::Result<()> {
         let mut versions = BTreeMap::new();
         for (path, doc) in &self.docs {
-            versions.insert(uri(path), doc.version);
-            messages.entry(uri(path)).or_default();
+            versions.insert(self.client_uri(path), doc.version);
+            messages.entry(self.client_uri(path)).or_default();
         }
         let current = messages.keys().cloned().collect();
         for old in std::mem::replace(&mut self.published, current) {
@@ -465,6 +482,8 @@ impl Server {
                 let Some(text) = doc["text"].as_str() else {
                     return false;
                 };
+                self.open_uris
+                    .insert(path.clone(), doc["uri"].as_str().unwrap().to_owned());
                 self.docs.insert(
                     path,
                     Document {
@@ -506,6 +525,7 @@ impl Server {
             }
             "textDocument/didClose" => {
                 self.docs.remove(&path);
+                self.open_uris.remove(&path);
                 self.checks.remove(&path);
             }
             "textDocument/didSave" => {}
@@ -539,7 +559,7 @@ impl Server {
                     .0
             };
             let (id, module) = project.resolve(from, import);
-            Some(uri(&project.module_file(id, &module)))
+            Some(self.client_uri(&project.module_file(id, &module)))
         };
         navigate::Index::new(loaded, program, checked, &module_file)
     }
@@ -853,6 +873,20 @@ fn protocol() -> io::Result<()> {
         match message {
             Message::Request(req) => {
                 let method = req.method.as_str();
+                if initialized
+                    && !shutdown
+                    && matches!(
+                        method,
+                        "textDocument/prepareRename"
+                            | "textDocument/rename"
+                            | "workspace/symbol"
+                            | "textDocument/references"
+                    )
+                    && state.revalidate_workspace()
+                    && let Some(q) = &mut queue
+                {
+                    q.update(&state, "workspace/didChangeWatchedFiles", &mut output)?;
+                }
                 let response = match method {
                     "initialize" if initialized => Response::new_err(
                         req.id,
@@ -925,7 +959,20 @@ fn protocol() -> io::Result<()> {
             }
             // Notifications before initialize are dropped (LSP 3.17).
             Message::Notification(n) if initialized && !shutdown => {
-                if n.method == "$/cancelRequest" {
+                if n.method == "initialized" && std::mem::take(&mut state.register_watchers) {
+                    let watchers =
+                        json!([{"globPattern":"**/*.shiki"},{"globPattern":"**/shiki.toml"}]);
+                    let registration = json!({
+                        "id":"shiki-watch", "method":"workspace/didChangeWatchedFiles",
+                        "registerOptions":{"watchers":watchers}
+                    });
+                    Message::Request(lsp_server::Request::new(
+                        "shiki-watch".to_string().into(),
+                        "client/registerCapability".into(),
+                        json!({"registrations":[registration]}),
+                    ))
+                    .write(&mut output)?;
+                } else if n.method == "$/cancelRequest" {
                     if let Some(q) = &mut queue {
                         q.cancel(&n.params["id"], &mut output)?;
                     }

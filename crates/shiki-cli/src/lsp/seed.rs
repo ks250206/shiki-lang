@@ -23,7 +23,7 @@ impl Server {
             if let Some(import) = fixes::Import::discover(self, &p, params, item) {
                 import.actions(
                     self,
-                    &uri(&p),
+                    &self.client_uri(&p),
                     &self.docs[&p].text,
                     &mut actions,
                     |path, name| {
@@ -176,6 +176,8 @@ impl Server {
             )?;
             let mut trial = Server::default();
             trial.docs.clone_from(&self.docs);
+            trial.open_uris.clone_from(&self.open_uris);
+            trial.folders.clone_from(&self.folders);
             for (path, text) in edit.sources {
                 trial.docs.insert(path, Document { text, version: 0 });
             }

@@ -7,27 +7,98 @@ const FILES: usize = 2048;
 const BYTES: usize = 1 << 20;
 const TOTAL: usize = 32 << 20;
 
+// Resolve junctions, case and symlinked roots even for a new, unsaved file.
+// Normalize verbatim Windows paths to the same form used by file URLs.
+pub(super) fn identity(p: &Path) -> PathBuf {
+    if p.starts_with(virtual_root()) {
+        return p.to_owned();
+    }
+    for ancestor in p.ancestors() {
+        if let Ok(real) = ancestor.canonicalize() {
+            let real = Url::from_file_path(&real)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .unwrap_or(real);
+            let tail = p.strip_prefix(ancestor).unwrap();
+            return if tail.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(tail)
+            };
+        }
+    }
+    p.to_owned()
+}
+
 pub(super) fn path(url: &str) -> Option<PathBuf> {
-    Url::parse(url).ok()?.to_file_path().ok()
+    if let Ok(p) = Url::parse(url).ok()?.to_file_path() {
+        return Some(identity(&p));
+    }
+    // Only the client can introduce a virtual document. Never synthesize
+    // an editable path for a compiler-owned shiki-source URI.
+    if url.starts_with("shiki-source:") {
+        return None;
+    }
+    VIRTUAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find_map(|(p, u)| (u == url).then(|| p.clone()))
 }
 
-// In particular, remove the verbatim prefix of canonical Windows paths.
-fn client(p: &Path) -> PathBuf {
-    path(&uri(p)).unwrap_or_else(|| p.to_owned())
-}
-
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct Index {
     pub sources: BTreeMap<PathBuf, String>,
+    exports: BTreeMap<PathBuf, BTreeSet<String>>,
     reverse: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     roots: BTreeSet<PathBuf>,
     issues: BTreeMap<PathBuf, String>,
     truncated: bool,
     size: usize,
+    modified: BTreeMap<PathBuf, Option<std::time::SystemTime>>,
+}
+
+// Keep a lightweight declaration table in the disk index. The worker
+// confirms visibility before offering a fix. The token pass also works for
+// Stage 2 declarations that the seed's full parser cannot consume.
+fn exports(source: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut depth = 0usize;
+    let mut public = false;
+    let mut declaration = false;
+    for token in shiki_syntax::lex_recovering(source).0 {
+        if matches!(token.kind, Kind::Trivia | Kind::Newline) {
+            continue;
+        }
+        let word = token.text(source);
+        match word {
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            _ if depth != 0 => continue,
+            "pub" => {
+                public = true;
+                declaration = false;
+                continue;
+            }
+            "async" | "comptime" if public => continue,
+            "fn" | "const" | "struct" | "newtype" | "trait" | "type" | "enum" if public => {
+                public = false;
+                declaration = true;
+                continue;
+            }
+            _ if declaration && token.kind == Kind::Ident => {
+                names.insert(word.to_owned());
+            }
+            _ => (),
+        }
+        public = false;
+        declaration = false;
+    }
+    names
 }
 
 impl Index {
-    fn scan(state: &Server) -> Self {
+    fn discover(state: &Server) -> (Self, BTreeSet<PathBuf>) {
         let mut index = Self::default();
         let mut dirs: BTreeSet<_> = state.roots.iter().cloned().collect();
         if dirs.is_empty() {
@@ -44,23 +115,30 @@ impl Index {
                     }),
             );
         }
+        index.roots.clone_from(&dirs);
         for dir in dirs {
-            // An explicitly opened subfolder does not grant edit scope over
-            // sibling packages. With no folders use the enclosing workspace.
+            // A folder can contain examples and other non-member packages.
+            // Never silently expand an explicit edit scope to sibling folders.
             match find_root(Some(&dir)).and_then(|root| {
-                root.filter(|r| state.roots.is_empty() || client(r) == dir)
-                    .map(|r| Workspace::load(&r))
+                root.map(|r| Workspace::load(&r).map(|ws| (identity(&r), ws)))
                     .transpose()
             }) {
-                Ok(Some(ws)) => index
-                    .roots
-                    .extend(ws.members.iter().map(|m| client(&m.dir))),
-                Ok(None) => {
-                    index.roots.insert(dir);
+                Ok(Some((root, _))) if state.roots.is_empty() => {
+                    index.roots.insert(root);
                 }
+                Ok(Some((_, ws))) => {
+                    for member in ws.members {
+                        let member = identity(&member.dir);
+                        if !index.roots.iter().any(|r| member.starts_with(r)) {
+                            index
+                                .issues
+                                .insert(member, "workspace member outside opened folders".into());
+                        }
+                    }
+                }
+                Ok(None) => (),
                 Err(e) => {
                     index.issues.insert(e.file, e.message);
-                    index.roots.insert(dir);
                 }
             }
         }
@@ -91,7 +169,10 @@ impl Index {
                 };
                 let p = entry.path();
                 let name = entry.file_name();
-                if name == "target" || name.to_string_lossy().starts_with('.') {
+                if name == "node_modules"
+                    || name == "target"
+                    || name.to_string_lossy().starts_with('.')
+                {
                     continue;
                 }
                 match entry.file_type() {
@@ -100,12 +181,27 @@ impl Index {
                     }
                     Ok(t) if t.is_file() && p.extension().is_some_and(|e| e == "shiki") => {
                         if p.to_str().is_some() {
+                            if !state.docs.contains_key(&p) {
+                                index.modified.insert(
+                                    p.clone(),
+                                    entry.metadata().and_then(|m| m.modified()).ok(),
+                                );
+                            }
                             files.insert(p);
                         } else {
                             index.truncated = true;
                         }
                     }
+                    Ok(t) if t.is_file() && name == "shiki.toml" => {
+                        index
+                            .modified
+                            .insert(p, entry.metadata().and_then(|m| m.modified()).ok());
+                    }
                     Ok(t) if t.is_file() => (),
+                    Ok(t)
+                        if t.is_symlink()
+                            && p.extension().is_none_or(|e| e != "shiki")
+                            && !p.is_dir() => {}
                     _ => {
                         index
                             .issues
@@ -115,18 +211,35 @@ impl Index {
             }
         }
         files.extend(state.docs.keys().filter(|p| index.contains(p)).cloned());
-        let mut projects = BTreeMap::new();
-        for p in files {
-            index.replace(state, p, &mut projects);
-        }
-        index
+        (index, files)
+    }
+
+    // Avoid lexing sources and resolving all package graphs again when
+    // nothing changed. Compare contents too, for coarse filesystem clocks.
+    fn unchanged(&self, state: &Server, old: &Index, files: &BTreeSet<PathBuf>) -> bool {
+        !self.truncated
+            && !old.truncated
+            && self.issues.is_empty()
+            && old.issues.is_empty()
+            && self.roots == old.roots
+            && self.modified == old.modified
+            && files.iter().eq(old.sources.keys())
+            && old.sources.iter().all(|(p, source)| {
+                if let Some(doc) = state.docs.get(p) {
+                    return doc.text == *source;
+                }
+                p.symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == source.len() as u64)
+                    && fs::read(p).is_ok_and(|s| s == source.as_bytes())
+            })
     }
 
     fn contains(&self, p: &Path) -> bool {
         self.roots.iter().any(|root| {
             p.strip_prefix(root).is_ok_and(|rel| {
-                !rel.iter()
-                    .any(|s| s == "target" || s.to_string_lossy().starts_with('.'))
+                !rel.iter().any(|s| {
+                    s == "node_modules" || s == "target" || s.to_string_lossy().starts_with('.')
+                })
             })
         })
     }
@@ -134,6 +247,7 @@ impl Index {
     fn replace(&mut self, state: &Server, p: PathBuf, projects: &mut BTreeMap<PathBuf, Project>) {
         if let Some(old) = self.sources.remove(&p) {
             self.size -= old.len();
+            self.exports.remove(&p);
             self.reverse.retain(|_, importers| {
                 importers.remove(&p);
                 !importers.is_empty()
@@ -157,6 +271,7 @@ impl Index {
             }
             self.size += source.len();
             let source = self.sources.entry(p.clone()).or_insert(source);
+            self.exports.insert(p.clone(), exports(source));
             let imports = crate::imports::parse_imports(source).map_err(|d| d.message)?;
             if imports.is_empty() {
                 return Ok(());
@@ -176,7 +291,7 @@ impl Index {
             for import in imports {
                 let (id, module) = project.resolve(0, &import.path);
                 if !project.packages[id].registry {
-                    let target = client(&project.module_file(id, &module));
+                    let target = identity(&project.module_file(id, &module));
                     self.reverse.entry(target).or_default().insert(p.clone());
                 }
             }
@@ -224,8 +339,9 @@ impl Index {
     /// Invert Project::resolve for the requesting package's direct dependencies.
     pub fn candidates(&self, project: &Project, word: &str) -> BTreeMap<PathBuf, String> {
         let mut found = BTreeMap::new();
-        for (path, source) in &self.sources {
-            if path == &project.entry || !source.contains("pub") || !source.contains(word) {
+        let callers = self.callers(&project.entry);
+        for (path, names) in &self.exports {
+            if path == &project.entry || callers.contains(path) || !names.contains(word) {
                 continue;
             }
             for (prefix, id) in std::iter::once(("", 0)).chain(
@@ -238,7 +354,7 @@ impl Index {
                 if package.registry {
                     continue;
                 }
-                let Ok(rel) = path.strip_prefix(client(&package.src)) else {
+                let Ok(rel) = path.strip_prefix(identity(&package.src)) else {
                     continue;
                 };
                 let module = rel
@@ -264,9 +380,30 @@ impl Index {
 }
 
 impl Server {
+    // The client may not implement watched files. Compare the bounded disk
+    // snapshot (including source contents, even for equal timestamps) before
+    // reusing any semantic result from a previous workspace operation.
+    pub(super) fn revalidate_workspace(&mut self) -> bool {
+        let (mut fresh, files) = Index::discover(self);
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|old| fresh.unchanged(self, old, &files))
+        {
+            return false;
+        }
+        let mut projects = BTreeMap::new();
+        for p in files {
+            fresh.replace(self, p, &mut projects);
+        }
+        let changed = self.workspace.as_ref().is_some_and(|old| old != &fresh);
+        self.workspace = Some(fresh);
+        changed
+    }
+
     pub(super) fn workspace(&mut self) -> &Index {
         if self.workspace.is_none() {
-            self.workspace = Some(Index::scan(self));
+            self.revalidate_workspace();
         }
         self.workspace.as_ref().unwrap()
     }
@@ -302,6 +439,13 @@ impl Server {
             if !index.contains(&p) {
                 return;
             }
+            if !self.docs.contains_key(&p)
+                && let Ok(meta) = p.symlink_metadata()
+            {
+                index.modified.insert(p.clone(), meta.modified().ok());
+            } else {
+                index.modified.remove(&p);
+            }
             index.replace(self, p, &mut projects);
         }
         self.workspace = Some(index);
@@ -309,6 +453,9 @@ impl Server {
 
     pub(super) fn editable(&self, url: &str, text: &str) -> bool {
         let Some(p) = path(url) else { return false };
+        if p.starts_with(virtual_root()) {
+            return self.docs.get(&p).is_some_and(|d| d.text == text);
+        }
         if let Ok(meta) = p.symlink_metadata()
             && (!meta.is_file() || meta.permissions().readonly())
         {

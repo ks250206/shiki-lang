@@ -83,7 +83,9 @@ fn main() {
         let id = id + i64::from(body.contains("wrong-id"));
         let version = version + i64::from(body.contains("wrong-version"));
         let generation = generation + i64::from(body.contains("wrong-graph"));
-        let diagnostics = if body.contains("spanless") {
+        let diagnostics = if body.contains("lookup-missing") {
+            r#"[{"code":"SHK-N001","severity":"error","message":"unknown name","span":{"file":0,"start":0,"end":5},"related":[],"suggestedFixes":[]}]"#
+        } else if body.contains("spanless") {
             r#"[{"code":"SHK-X001","severity":"error","message":"spanless","span":null,"related":[],"suggestedFixes":[]},{"code":"SHK-X002","severity":"error","message":"unmapped","span":{"file":7,"start":0,"end":1},"related":[],"suggestedFixes":[]}]"#
         } else {
             "[]"

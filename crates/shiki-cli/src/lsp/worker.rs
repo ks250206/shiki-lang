@@ -114,6 +114,7 @@ impl Work {
     }
 }
 struct Active {
+    candidate: bool,
     trial: bool,
     id: i64,
     path: PathBuf,
@@ -350,9 +351,17 @@ impl Queue {
 
     fn failed(&mut self, reason: &str, output: &mut impl Write) -> io::Result<()> {
         self.worker.take();
-        if self.active.take().is_some_and(|a| a.obsolete) {
-            // Deliberately retiring superseded work is normal while typing.
-            return Ok(());
+        if let Some(active) = self.active.take() {
+            if active.obsolete {
+                return Ok(());
+            }
+            if active.candidate {
+                // Cache the failed unopened candidate for this generation.
+                // Speculative work must not disable diagnostics or navigation.
+                self.errors
+                    .insert(uri(&active.path), vec![json!({"message":reason})]);
+                return Ok(());
+            }
         }
         let now = Instant::now();
         self.failures.retain(|t| now.duration_since(*t) < WINDOW);
@@ -410,7 +419,7 @@ impl Queue {
                     {
                         work.verify.clear();
                         work.incomplete = Some(format!(
-                            "rename changes bindings or fails analysis in {}",
+                            "rename would change what names refer to or fail analysis in {}",
                             active.path.display()
                         ));
                     }
@@ -589,7 +598,7 @@ impl Queue {
                         if let Some(analysis) = self.results.get(&path) {
                             state.worker_diagnostics(&path, analysis, &mut messages);
                         } else if let Some(errors) = self.errors.get(&uri(&path)) {
-                            messages.insert(uri(&path), errors.clone());
+                            messages.insert(state.client_uri(&path), errors.clone());
                         }
                     }
                     self.due = None;
@@ -668,6 +677,11 @@ impl Queue {
             };
             self.active = Some(Active {
                 id: self.serial,
+                candidate: !state.docs.contains_key(&path)
+                    && self
+                        .queries
+                        .front()
+                        .is_some_and(|(_, r)| r.method == "textDocument/codeAction"),
                 trial: trial.is_some(),
                 path,
                 deadline: Instant::now() + self.timeout,
@@ -720,6 +734,7 @@ mod tests {
         }))
         .unwrap();
         queue.active = Some(Active {
+            candidate: false,
             trial: false,
             id: 1,
             path: path.clone(),

@@ -57,7 +57,7 @@ impl Server {
             return;
         }
         let key = self.lint_key(path, &analysis.request);
-        let list = messages.entry(uri(path)).or_default();
+        let list = messages.entry(self.client_uri(path)).or_default();
         if let Some((previous, diagnostics)) = self.checks.get(path)
             && key.as_ref() == Some(previous)
         {
@@ -111,7 +111,7 @@ impl Server {
         let version = self.docs.get(entry).map_or(0, |doc| doc.version.max(0));
         let mut modules = vec![AnalysisModuleInput {
             key: "@".into(),
-            path: uri(entry),
+            path: self.client_uri(entry),
             source: self.read(entry).map_err(|e| e.to_string())?,
         }];
         let mut seen = BTreeMap::<(usize, String), usize>::new();
@@ -172,7 +172,7 @@ impl Server {
                 let path = if external || !path.is_absolute() || standard {
                     source_uri(&source)
                 } else {
-                    uri(&path)
+                    self.client_uri(&path)
                 };
                 let key = if id == 0 || name.starts_with("std.") {
                     name
