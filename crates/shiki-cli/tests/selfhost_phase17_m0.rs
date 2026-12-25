@@ -694,6 +694,11 @@ fn stage0_guidance_leaves_other_syntax_to_the_stage0_route() {
         "fn main() { let xs = [1]\n  let _ = [0, ..xs] }\n",
     );
     for (selected, spread) in [(false, "SHK-B002"), (true, "SHK-P001")] {
+        // Without a selection, a CLI with an embedded Stage 2 has no Stage 0
+        // route: it runs all of these.
+        if !selected && cfg!(shiki_embedded_stage2) {
+            continue;
+        }
         let run = |file: &str| {
             let args = ["run", "--target", "interpreter", file];
             if selected {
