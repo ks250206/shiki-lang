@@ -1037,7 +1037,9 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     while let Some(flag) = iter.next() {
         let value = if takes_value(flag) {
             iter.next()
-                .filter(|v| !v.is_empty() && !v.starts_with('-'))?
+                .filter(|v| {
+                    (!v.is_empty() || (cmd == "test" && flag == "--filter")) && !v.starts_with('-')
+                })?
                 .as_str()
         } else {
             ""

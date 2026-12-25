@@ -35,7 +35,7 @@ shiki test . --filter receipt --update-snapshots
 
 Selection matches a substring of the qualified name. `--failed` reads the previous failures for this entry and can be combined with the filter. The compiler links one dispatcher for the selected suite. Each case runs in a fresh child selected by ID. A failure leaves subsequent cases runnable and never restarts the suite on Stage 0.
 
-The default limit is 10,000 ms per child, including hooks. `@test(timeout_ms = 500)` overrides `--timeout-ms`. On timeout the runner terminates the process tree and reports `SHK-R009`. Text mode shows failed output. Use `--no-capture` to show passing output too.
+The default limit is 10,000 ms per child, including hooks. `@test(timeout_ms = 500)` overrides `--timeout-ms`. On timeout the runner terminates the process tree and reports `SHK-R009`. Text mode shows failed output. Use `--no-capture` to show passing output too. For each stream, the runner keeps up to 1 MiB and marks any omitted middle section. If truncation affects a snapshot value, the runner reports a failure and leaves the saved value intact. A late JUnit or snapshot write error still leaves the latest failures available to `--failed`.
 
 Read JSON lines from stderr. Failure diagnostics precede the final `summary` event. Its `tests` array contains ordered `test` events with ID, status, location and, for executed cases, duration, stdout and stderr. JUnit includes both streams. A `@test(snapshot)` function returns a String. The first run saves it beside the source in `__snapshots__/<stem>.snap.json`. Review differences before accepting them with `-u`. A filtered update keeps unrelated entries.
 

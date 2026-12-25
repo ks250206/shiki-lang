@@ -1094,7 +1094,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let (checked, normalized) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
       Ok(c) => c,
       Err(d) => {
-        if await handoff("check", d, package) {
+        let test_error = action == "test" && (d.message.starts_with("@") || d.message.starts_with("duplicate @"))
+        if !test_error && (await handoff("check", d, package)) {
           return Ok(())
         }
         return Err(sourcemap.diagnostic(d, package.files, path, json))
@@ -1120,10 +1121,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       return await testing.core_bench(checked, package.files, pattern, json, iterations, warmup, baseline, primary, has_tests, targets, path)
     }
     if action == "test" {
-      let plan = testing.plan(checked, package.files, primary, has_tests, path)?
+      let plan = testing.plan(checked, package.files, primary, has_tests, path).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, package.files, path, json) })?
+      let origin = resolve.Loc { file: 0, start: 0, end: 0 }
+      if pattern == Some("") {
+        return Err(sourcemap.diagnostic(resolve.problem("SHK-I001", origin, "empty test filter"), package.files, path, json))
+      }
       let selection = await Process.spawn("\0test-plan", [plan, json.to_string(), pattern.unwrap_or("")].concat(test_flags), "", [], "")?
       if selection.code != 0 {
-        return Err(selection.stderr)
+        return Err(sourcemap.diagnostic(resolve.problem("SHK-I001", origin, selection.stderr), package.files, path, json))
       }
       // Only preparation can retry with the full prelude. No result or
       // reporter error can re-enter this block after a child starts.
@@ -1137,25 +1142,38 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       if selection.stdout != "" {
         let roots = selection.stdout.split(",")
-        let request = match testing.dispatcher(checked, package.files, traces, roots) {
-          Ok(value) => value,
-          Err(d) => {
-            if d.code != "SHK-B001" || !d.message.contains("unsupported Core ") {
-              return Err(sourcemap.diagnostic(d, package.files, path, json))
-            }
+        let lowered = match testing.dispatcher(checked, package.files, traces, roots) {
+          Err(d) if d.code == "SHK-B001" && d.message.contains("unsupported Core ") => {
             let lib = ("<prelude>", await full_prelude()?)
             let files = package.files.push(lib)
             let (c2, _) = match await incremental.prepare(package.sources.push(lib), package.parsed, "") {
               Ok(pair) => pair,
               Err(problem) => return Err(sourcemap.diagnostic(problem, files, path, json)),
             }
-            testing.dispatcher(c2, files, traces, roots).map_err(fn(problem: resolve.Problem) { sourcemap.diagnostic(problem, files, path, json) })?
+            testing.dispatcher(c2, files, traces, roots)
+          },
+          other => other,
+        }
+        let request = match lowered {
+          Ok(value) => value,
+          Err(d) => {
+            if d.code == "SHK-B001" && (await handoff("generate", d, package)) {
+              return Ok(())
+            }
+            return Err(sourcemap.diagnostic(d, package.files, path, json))
           },
         }
-        await link.build(request, ["link", exe, "cc", "host", dir + "/link", "test", selection.stderr])?
+        if await link.build_or_handoff(request, ["link", exe, "cc", "host", dir + "/link", "test", selection.stderr], package.stage2_reason == "")? {
+          return Ok(())
+        }
       }
       let result = await Process.spawn("\0test-run", [selection.stderr, exe], "", [], "")?
-      if result.code != 0 { await Cli.exit(1) }
+      if result.code != 0 {
+        if dir != "" {
+          let _ = await Fs.remove_temp(dir)
+        }
+        await Cli.exit(1)
+      }
       return Ok(())
     }
     await prepare_host(package.sources, check.hosted(normalized, checked))?

@@ -20,6 +20,10 @@ fn command(dir: &Path) -> Option<Command> {
     if let Some(stage) = stage {
         cmd.env("SHIKI_STAGE2_BIN", fs::canonicalize(stage).unwrap());
     } else if !cfg!(shiki_embedded_stage2) {
+        assert!(
+            std::env::var("SHIKI_REQUIRE_STAGE2_TESTS").as_deref() != Ok("1"),
+            "SHIKI_REQUIRE_STAGE2_TESTS=1 requires a Stage 2 compiler"
+        );
         eprintln!("skipping Stage 2 integration test without a compiler");
         return None;
     }
@@ -213,6 +217,8 @@ fn no_post_start_fallback_on_exit_and_report_error() {
             .collect::<Vec<_>>(),
         ["first-marker", "last-marker"]
     );
+    let rerun = cli(dir).unwrap().arg("--failed").output().unwrap();
+    assert_eq!(summary(&rerun)["failures"], serde_json::json!(["stop"]));
 }
 
 #[test]
@@ -267,20 +273,47 @@ fn descendant_helper() {
     if std::env::var_os("SHIKI_TREE_GRANDCHILD").is_some() {
         let mut socket = TcpStream::connect(addr).unwrap();
         socket.write_all(b"!").unwrap();
+        if let Ok(parent) = std::env::var("SHIKI_PARENT_READY") {
+            let mut ack = [0];
+            socket.read_exact(&mut ack).unwrap();
+            TcpStream::connect(parent).unwrap();
+        }
         std::thread::sleep(Duration::from_secs(20));
     } else {
         println!("parent started");
         eprintln!("parent stderr");
-        let _ = Command::new(std::env::current_exe().unwrap())
+        let mut grandchild = Command::new(std::env::current_exe().unwrap());
+        grandchild
             .args(["--exact", "descendant_helper", "--nocapture"])
-            .env("SHIKI_TREE_GRANDCHILD", "1")
-            .status()
-            .unwrap();
+            .env("SHIKI_TREE_GRANDCHILD", "1");
+        if std::env::var_os("SHIKI_TREE_NORMAL").is_some() {
+            // Wait for the grandchild's own readiness signal before exiting.
+            let ready = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let _child = grandchild
+                .env(
+                    "SHIKI_PARENT_READY",
+                    ready.local_addr().unwrap().to_string(),
+                )
+                .spawn()
+                .unwrap();
+            ready.accept().unwrap();
+            std::process::exit(0);
+        }
+        let _ = grandchild.status().unwrap();
     }
 }
 
 #[test]
 fn timeout_kills_grandchild() {
+    check_tree(false);
+}
+
+#[test]
+fn normal_exit_kills_grandchild_holding_stdio() {
+    check_tree(true);
+}
+
+fn check_tree(normal: bool) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "descendant_helper", "--nocapture"])
@@ -298,10 +331,19 @@ fn timeout_kills_grandchild() {
         let mut byte = [0];
         socket.read_exact(&mut byte).unwrap();
         assert_eq!(byte, *b"!");
+        if normal {
+            socket.write_all(b"!").unwrap();
+        }
         ready.send(socket).unwrap();
     });
-    let output = test_process::run(&mut cmd, 1500).unwrap();
-    assert!(output.timed_out && !output.status.success() && output.pid > 0);
+    if normal {
+        cmd.env("SHIKI_TREE_NORMAL", "1");
+    }
+    let start = std::time::Instant::now();
+    let output = test_process::run(&mut cmd, 3000, None).unwrap();
+    assert_eq!(output.timed_out, !normal);
+    assert_eq!(output.status.success(), normal);
+    assert!(output.pid > 0 && start.elapsed() < Duration::from_secs(10));
     assert!(String::from_utf8_lossy(&output.stdout).contains("parent started"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("parent stderr"));
     let mut socket = connected
@@ -312,5 +354,242 @@ fn timeout_kills_grandchild() {
         Ok(0) => (),
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
         other => panic!("grandchild survived: {other:?}"),
+    }
+}
+
+#[test]
+fn runtime_errors_and_private_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let Some(mut cmd) = cli(dir) else { return };
+    fs::write(
+        dir.join("suite.shiki"),
+        r#"linear struct Ticket { id: Int }
+@test async fn args() -> Result[Unit, String] effects { Async, Console } {
+  let arguments = (await Cli.args())?
+  assert arguments.len() == 0
+  Ok(())
+}
+@test fn bounds() { let xs = [10]; assert xs[4] == 10 }
+@test fn failure() -> Result[Unit, String] { Err("bad input") }
+@test fn missing() -> Option[Unit] { None }
+"#,
+    )
+    .unwrap();
+    let out = cmd.args(["--junit", "results.xml"]).output().unwrap();
+    let report = summary(&out);
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(report["tests"][0]["status"], "passed");
+    let events = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(events[0]["code"], "SHK-R007");
+    for (row, expected) in events[1..3].iter().zip([
+        r#"the test returned Err("bad input")"#,
+        "the test returned None",
+    ]) {
+        assert_eq!(row["code"], "SHK-R011", "{row}");
+        assert_eq!(row["message"], expected);
+    }
+    let xml = fs::read_to_string(dir.join("results.xml")).unwrap();
+    assert!(
+        xml.contains("type=\"SHK-R007\"") && xml.contains("the test returned None"),
+        "{xml}"
+    );
+    let text = command(dir).unwrap().output().unwrap();
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert!(
+        stderr.contains("error[SHK-R007]")
+            && stderr.contains(r#"the test returned Err("bad input")"#),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn validate_all_scopes_before_listing_or_filtering() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let Some(_) = cli(dir) else { return };
+    for (code, source) in [
+        (
+            "SHK-T002",
+            "@before_each fn setup() -> Int { 1 }\n@test fn bad(x: Bool) {}",
+        ),
+        (
+            "SHK-T013",
+            "@before_each fn setup() -> Token { Token { n: 3 } }\n@test fn bad(x: Token) {}",
+        ),
+        ("SHK-T002", "@before_each fn a() {}\n@before_each fn b() {}"),
+        ("SHK-T002", "@test(cases = [true]) fn bad(n: Int) {}"),
+        (
+            "SHK-T002",
+            "@test(cases = [(1, 2)]) fn bad(n: Int, m: Int, o: Int) {}",
+        ),
+        ("SHK-T002", "@test(timeout_ms = 0) fn bad() {}"),
+    ] {
+        fs::write(
+            dir.join("suite.shiki"),
+            format!("linear struct Token {{ n: Int }}\n@describe(\"invalid\") {{\n{source}\n}}\n@test fn selected() {{}}\n"),
+        )
+        .unwrap();
+        for args in [&["--list"][..], &["--filter", "selected"]] {
+            let out = cli(dir).unwrap().args(args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let d: Value =
+                serde_json::from_str(&stderr).unwrap_or_else(|_| panic!("{source}: {stderr}"));
+            assert!(
+                !out.status.success()
+                    && d["code"] == code
+                    && d["line"].as_u64().unwrap_or(0) > 1
+                    && d["span"]["file"] == "suite.shiki",
+                "{source}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn selection_locations_and_empty_suites() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let Some(_) = cli(dir) else { return };
+    let file = dir.join("suite.shiki");
+    for (source, skipped) in [
+        ("fn main() {}", 0),
+        ("@test(ignore) fn ignored() { assert false }", 1),
+    ] {
+        fs::write(&file, source).unwrap();
+        let out = cli(dir).unwrap().output().unwrap();
+        let report = summary(&out);
+        assert!(out.status.success());
+        assert_eq!(report["passed"], 0);
+        assert_eq!(report["skipped"], skipped);
+    }
+    fs::write(
+        &file,
+        "@test(cases = [3]) fn item(n: Int) { assert n == 3 }",
+    )
+    .unwrap();
+    for filter in ["absent", ""] {
+        let out = command(dir)
+            .unwrap()
+            .args(["--filter", filter])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("suite.shiki:1:1: error[SHK-I001]"),
+            "{stderr}"
+        );
+        let out = cli(dir)
+            .unwrap()
+            .args(["--filter", filter])
+            .output()
+            .unwrap();
+        let d: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(d["span"]["startByte"], 0);
+        assert_eq!(d["line"], 1);
+    }
+    for frontend in ["stage0", "stage2"] {
+        let mut cmd = cli(dir).unwrap();
+        if frontend == "stage0" {
+            cmd.args(["--frontend", "stage0"]);
+        }
+        let out = cmd.arg("--list").output().unwrap();
+        let list = summary(&out);
+        assert_eq!(list["event"], "list");
+        assert_eq!(list["tests"][0]["arguments"], "(3)");
+    }
+    assert_eq!(summary(&cli(dir).unwrap().output().unwrap())["passed"], 1);
+}
+
+#[test]
+fn emission_handoff_only_for_ordinary_programs_before_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let Some(_) = cli(dir) else { return };
+    for prefix in ["", "linear struct Token { n: Int }\n"] {
+        fs::write(
+            dir.join("suite.shiki"),
+            format!("{prefix}@test fn sample() effects {{ Console }} {{ println(\"ran\") }}"),
+        )
+        .unwrap();
+        let out = command(dir)
+            .unwrap()
+            .arg("--no-capture")
+            .env("SHIKI_TEST_CORE_FAULT", "unsupported-test-emission")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if prefix.is_empty() {
+            assert!(out.status.success(), "{stderr}");
+            assert_eq!(out.stdout, b"ran\n");
+        } else {
+            assert!(
+                !out.status.success() && stderr.contains("SHK-B001"),
+                "{stderr}"
+            );
+            assert!(out.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
+fn nested_setup_and_cleanup_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let Some(mut cmd) = cli(dir) else { return };
+    fs::write(
+        dir.join("suite.shiki"),
+        r#"@before_each fn outer() effects { Console } { println("outer") }
+@after_each fn done() effects { Console } { println("done") }
+@describe("inner") {
+  @before_each fn setup() effects { Console } { println("setup") }
+  @after_each fn cleanup() effects { Console } { println("cleanup") }
+  @test fn body() effects { Console } { println("body") }
+}
+@describe("broken") {
+  @before_each fn fails() effects { Console } { println("fails"); assert false }
+  @after_each fn never() effects { Console } { println("never") }
+  @test fn skipped_body() effects { Console } { println("unexpected") }
+}
+"#,
+    )
+    .unwrap();
+    let report = summary(&cmd.output().unwrap());
+    assert_eq!(
+        report["tests"][0]["stdout"],
+        "outer\nsetup\nbody\ncleanup\ndone\n"
+    );
+    assert_eq!(report["tests"][1]["stdout"], "outer\nfails\ndone\n");
+    assert_eq!(report["failed"], 1);
+}
+
+#[test]
+fn large_streams_are_drained_and_bounded() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let Some(mut cmd) = cli(dir) else { return };
+    let chunk = "x".repeat(1024);
+    fs::write(
+        dir.join("suite.shiki"),
+        format!(
+            r#"@test(cases = [80, 1200]) fn writes(count: Int) effects {{ Console }} {{
+  for i in 0..<count {{
+    println("{chunk}")
+    eprintln("{chunk}")
+  }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let report = summary(&cmd.output().unwrap());
+    assert_eq!(report["passed"], 2);
+    for key in ["stdout", "stderr"] {
+        assert_eq!(report["tests"][0][key].as_str().unwrap().len(), 80 * 1025);
+        let text = report["tests"][1][key].as_str().unwrap();
+        assert!(text.len() <= 1024 * 1024 + 64 && text.contains("[output truncated at 1 MiB]"));
     }
 }

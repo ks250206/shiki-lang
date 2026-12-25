@@ -1,6 +1,6 @@
 //! Isolated test cases. Never let a descendant holding stdio open block reaping.
 use std::{
-    io::{self, Read, Seek},
+    io::{self, Read, Write},
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
@@ -13,8 +13,11 @@ pub(super) struct Output {
     pub pid: u32,
 }
 
+pub(super) const STREAM_LIMIT: usize = 1024 * 1024;
+
 struct Tree {
     child: Child,
+    reaped: bool,
     #[cfg(windows)]
     job: std::os::windows::io::OwnedHandle,
 }
@@ -32,77 +35,175 @@ impl Tree {
             }
             Ok(Self {
                 child: command.spawn()?,
+                reaped: false,
             })
         }
     }
 
-    fn terminate(&mut self) {
-        #[cfg(unix)]
-        // SAFETY: the child leads its own group, separate from the runner.
+    #[cfg(unix)]
+    fn exited(&mut self) -> io::Result<bool> {
+        // Reserve the group leader's PID until killpg has finished. A
+        // successful try_wait would release it for reuse too early.
+        // SAFETY: waitid writes to a live, zeroed siginfo_t. WNOWAIT leaves
+        // the child waitable. With WNOHANG a zero si_pid means no event.
         unsafe {
-            libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL);
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                self.child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) == -1
+            {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ECHILD) {
+                    self.reaped = true;
+                }
+                if error.kind() == io::ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
+            Ok(info.si_pid() != 0)
         }
+    }
+
+    #[cfg(not(unix))]
+    fn exited(&mut self) -> io::Result<bool> {
+        self.reaped = self.child.try_wait()?.is_some();
+        Ok(self.reaped)
+    }
+
+    fn finish(&mut self) -> io::Result<ExitStatus> {
         #[cfg(windows)]
         windows::terminate(&self.job);
-        let _ = self.child.kill();
+        if !self.reaped {
+            #[cfg(unix)]
+            // SAFETY: this unreaped child still owns the process group ID.
+            unsafe {
+                libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL);
+            }
+            #[cfg(not(unix))]
+            let _ = self.child.kill();
+        }
+        let result = self.child.wait();
+        self.reaped = true;
+        result
     }
 }
 
 impl Drop for Tree {
     fn drop(&mut self) {
-        self.terminate();
-        let _ = self.child.wait();
+        if !self.reaped {
+            let _ = self.finish();
+        }
     }
 }
 
-pub(super) fn run(command: &mut Command, timeout_ms: u32) -> io::Result<Output> {
-    #[cfg(unix)]
+// Drain both pipes even after reaching the limit. Keep a tail for runtime
+// diagnostics and framed results, without an unbounded temporary file.
+fn capture(
+    mut pipe: impl Read + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<io::Result<Vec<u8>>>> {
+    std::thread::Builder::new().spawn(move || {
+        const MARK: &[u8] = b"\n[output truncated at 1 MiB]\n";
+        let mut bytes = Vec::new();
+        let mut buf = [0; 16384];
+        let mut tail = std::collections::VecDeque::<u8>::new();
+        let mut truncated = false;
+        loop {
+            let n = match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let head = n.min(STREAM_LIMIT / 2 - bytes.len());
+            bytes.extend_from_slice(&buf[..head]);
+            tail.extend(&buf[head..n]);
+            if tail.len() > STREAM_LIMIT / 2 {
+                tail.drain(..tail.len() - STREAM_LIMIT / 2);
+                truncated = true;
+            }
+        }
+        if truncated {
+            bytes.extend_from_slice(MARK);
+        }
+        bytes.extend(tail);
+        Ok(bytes)
+    })
+}
+
+pub(super) fn run(
+    command: &mut Command,
+    timeout_ms: u32,
+    case: Option<usize>,
+) -> io::Result<Output> {
+    #[cfg(any(unix, windows))]
     let signals = cancellation::Guard::install()?;
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
     let mut tree = Tree::spawn(
         command
-            .stdin(Stdio::null())
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?),
+            .stdin(if case.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
     )?;
     let pid = tree.child.id();
     let start = Instant::now();
+    let stdout = capture(tree.child.stdout.take().unwrap())?;
+    let stderr = capture(tree.child.stderr.take().unwrap())?;
+    if let Some(id) = case {
+        writeln!(tree.child.stdin.take().unwrap(), "{id}")?;
+    }
     let timeout = Duration::from_millis(timeout_ms.into());
-    let (status, timed_out) = loop {
-        #[cfg(unix)]
-        if let Some(signal) = signals.pending() {
-            drop(tree);
-            drop(signals);
-            // SAFETY: restore the caller's disposition before redelivery.
-            unsafe {
-                libc::raise(signal);
-            }
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "test cancelled"));
+    let timed_out = loop {
+        #[cfg(any(unix, windows))]
+        if signals.pending().is_some() {
+            break false;
         }
-        if let Some(status) = tree.child.try_wait()? {
-            break (status, false);
+        if tree.exited()? {
+            break false;
         }
         let left = timeout.saturating_sub(start.elapsed());
         if left.is_zero() {
-            tree.terminate();
-            break (tree.child.wait()?, true);
+            break true;
         }
         std::thread::sleep(left.min(Duration::from_millis(5)));
     };
+    let status = tree.finish()?;
     drop(tree);
-    let read = |f: &mut std::fs::File| -> io::Result<Vec<u8>> {
-        f.rewind()?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    };
+    #[cfg(any(unix, windows))]
+    if let Some(signal) = signals.pending() {
+        if case.is_some() {
+            let exe = std::path::Path::new(command.get_program());
+            if exe.file_name().is_some_and(|name| name == "tests.exe")
+                && std::fs::remove_file(exe).is_ok()
+                && let Some(dir) = exe.parent()
+            {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+        drop(signals);
+        #[cfg(unix)]
+        // SAFETY: redeliver after restoring the previous disposition.
+        unsafe {
+            libc::raise(signal);
+        }
+        std::process::exit(128 + signal);
+    }
     Ok(Output {
         status,
         timed_out,
-        stdout: read(&mut stdout)?,
-        stderr: read(&mut stderr)?,
         pid,
+        stdout: stdout
+            .join()
+            .map_err(|_| io::Error::other("stdout reader failed"))??,
+        stderr: stderr
+            .join()
+            .map_err(|_| io::Error::other("stderr reader failed"))??,
     })
 }
 
@@ -184,7 +285,11 @@ mod windows {
         // The suspended child cannot fork before assignment. On either
         // failure Tree::drop also kills and reaps an unassigned child.
         let child = command.creation_flags(CREATE_SUSPENDED).spawn()?;
-        let tree = Tree { child, job };
+        let tree = Tree {
+            child,
+            job,
+            reaped: false,
+        };
         // SAFETY: both handles are borrowed from the live tree.
         unsafe {
             if AssignProcessToJobObject(tree.job.as_raw_handle(), tree.child.as_raw_handle()) == 0
@@ -218,7 +323,7 @@ mod cancellation {
         pub(super) fn install() -> io::Result<Self> {
             let mut guard = Self(Vec::new());
             PENDING.store(0, Ordering::Relaxed);
-            for signal in [libc::SIGINT, libc::SIGTERM] {
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
                 // SAFETY: the C handler only stores an atomic integer. Each
                 // successfully replaced action is restored on every exit.
                 unsafe {
@@ -248,6 +353,53 @@ mod cancellation {
                 unsafe {
                     libc::sigaction(*signal, previous, std::ptr::null_mut());
                 }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod cancellation {
+    use std::{
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    static PENDING: AtomicBool = AtomicBool::new(false);
+
+    extern "system" fn interrupt(event: u32) -> i32 {
+        // CTRL_C_EVENT and CTRL_BREAK_EVENT. The polling thread owns cleanup.
+        if event > 1 {
+            return 0;
+        }
+        PENDING.store(true, Ordering::Relaxed);
+        1
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+    }
+
+    pub(super) struct Guard;
+    impl Guard {
+        pub(super) fn install() -> io::Result<Self> {
+            PENDING.store(false, Ordering::Relaxed);
+            // SAFETY: the callback has static lifetime and only sets an atomic.
+            if unsafe { SetConsoleCtrlHandler(interrupt, 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self)
+        }
+        pub(super) fn pending(&self) -> Option<i32> {
+            PENDING.load(Ordering::Relaxed).then_some(2)
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: remove the handler installed by this guard.
+            unsafe {
+                SetConsoleCtrlHandler(interrupt, 0);
             }
         }
     }

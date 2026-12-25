@@ -819,6 +819,7 @@ fn command() -> ExitCode {
                 tests.filter = Some(text);
             }
             "-u" | "--update-snapshots" if !tests.update => tests.update = true,
+            "--list" if !tests.list => tests.list = true,
             "--no-capture" if !tests.no_capture => tests.no_capture = true,
             "--junit" if tests.junit.is_none() => {
                 let Some(path) = args.next().filter(|p| !p.is_empty() && !p.starts_with('-'))

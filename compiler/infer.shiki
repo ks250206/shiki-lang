@@ -18,6 +18,7 @@ import units
 import tensor
 import types.{Ty, Row, Inf}
 import moves
+import test_rules
 import resolve
 import signatures
 import suggest
@@ -6743,18 +6744,11 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
         }
       }
     }
-    let fixture = md.program.functions.iter().any(fn(h: ast.Function) { h.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "before_each" }) })
-    for f in g.modules[m].program.functions {
+    test_rules.validate(g, md, st.affine)?
+    for f in md.program.functions {
       let signature = g.functions.get(prefix + f.signature.name.text).unwrap()
       if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" }) && (!signature.params.is_empty() || signature.result != Ty.TyUnit) {
         return Err(resolve.problem("SHK-T002", signature.decl, "@bench requires a zero-argument function returning Unit"))
-      }
-      if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "test" && a.arguments.is_empty() }) {
-        let valid = match signature.result { Ty.TyUnit | Ty.TyOption(Ty.TyUnit) | Ty.TyResult(Ty.TyUnit, _) => true, _ => false }
-        if !valid || (!fixture && !signature.params.is_empty()) {
-          let detail = if signature.params.is_empty() { "this one returns " + types.show(signature.result) } else { "parameters receive case values with @test(cases = [...]) or the fixture of an enclosing @before_each" }
-          return Err(resolve.problem("SHK-T002", signature.decl, "@test requires a parameterless function that returns Unit, Result[Unit, E] or Option[Unit]; " + detail))
-        }
       }
       if !lenient {
         st = function(st, signature)?

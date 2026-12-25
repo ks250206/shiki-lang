@@ -121,9 +121,11 @@ pub(super) fn select(args: &[&str]) -> io::Result<Vec<String>> {
         return Err(io::Error::other("invalid TestPlan v1"));
     }
     if !filter.is_empty() && !plan.cases.iter().any(|c| c.name.contains(filter)) {
-        return Err(io::Error::other(format!(
-            "SHK-I001 no test name contains '{filter}'"
-        )));
+        return Ok(vec![
+            "1".into(),
+            String::new(),
+            format!("no test name contains '{filter}'"),
+        ]);
     }
     let previous = if options.failed {
         let record = state::path(&plan.entry)
@@ -206,6 +208,13 @@ fn snapshot(output: &mut Vec<u8>) -> Option<String> {
         .parse::<usize>()
         .ok()?;
     let begin = end.checked_sub(size)?;
+    // A truncated stream keeps its final half intact. Never persist a
+    // snapshot whose bytes would cross the truncation marker.
+    if output.len() > test_process::STREAM_LIMIT
+        && begin < output.len() - test_process::STREAM_LIMIT / 2
+    {
+        return None;
+    }
     let text = std::str::from_utf8(&output[begin..end]).ok()?.to_owned();
     output.truncate(begin);
     Some(text)
@@ -231,8 +240,8 @@ fn execute(
         .unwrap_or(DEFAULT_TIMEOUT_MS);
     let start = Instant::now();
     let result = host_command(exe, "").and_then(|mut cmd| {
-        cmd.args(["--format=json", "--", &case.id.to_string()]);
-        test_process::run(&mut cmd, ms)
+        cmd.args(["--format=json", "--"]);
+        test_process::run(&mut cmd, ms, Some(case.id))
     });
     let mut ran = Ran {
         duration: start.elapsed(),
@@ -262,15 +271,10 @@ fn execute(
             .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
             .find(|v| v["code"].is_string() && v["message"].is_string());
         if let Some(v) = event {
-            let code = match v["code"].as_str() {
-                Some("SHK-R001") => "SHK-R001",
-                Some("SHK-R002") => "SHK-R002",
-                Some("SHK-R004") => "SHK-R004",
-                Some("SHK-R006") => "SHK-R006",
-                Some("SHK-R009") => "SHK-R009",
-                Some("SHK-R011") => "SHK-R011",
-                _ => "SHK-R003",
-            };
+            let code = v["code"]
+                .as_str()
+                .and_then(crate::runtime_code)
+                .unwrap_or("SHK-R003");
             let mut f = failed(case, code, v["message"].as_str().unwrap());
             let loc = &v["span"];
             if let (Some(file), Some(start), Some(end)) = (
@@ -296,7 +300,11 @@ fn execute(
         }
     } else if case.snapshot {
         match snapshot(&mut child.stdout) {
-            None => Some(failed(case, "SHK-R003", "missing snapshot result")),
+            None => Some(failed(
+                case,
+                "SHK-R003",
+                "missing or truncated snapshot result",
+            )),
             Some(text) => match snapshots.check(
                 snapshot_path(&plan.sources[case.span.file].0),
                 case,
@@ -403,28 +411,18 @@ pub(super) fn run(raw: &str, exe: &str) -> io::Result<Vec<String>> {
         outcomes.push(Outcome { case, ran });
     }
     super::stage2_route(Some("test"), "core", None);
+    if let Some(record) = state::path(&plan.entry) {
+        state::update(&record, &outcomes, selection.json);
+    }
     let declared = (selection.options.update && !selection.filtered)
         .then(|| declared_snapshots(&plan.cases, &plan.sources));
     snapshots.save(declared.as_ref()).map_err(problem)?;
     if let Some(path) = &selection.options.junit {
         fs::write(path, junit(&outcomes, &plan.sources)).map_err(|e| problem(io_error(path, e)))?;
     }
-    if let Some(record) = state::path(&plan.entry) {
-        state::update(&record, &outcomes, selection.json);
-    }
     summary(&outcomes, &plan.sources, selection.json);
     let ok = !outcomes
         .iter()
         .any(|o| o.ran.as_ref().is_some_and(|r| r.failure.is_some()));
-    if !ok {
-        // Cli.exit(1) bypasses the compiler's deferred temp cleanup. Only
-        // unlink our dispatcher and its now-empty staging directory.
-        let path = std::path::Path::new(exe);
-        if fs::remove_file(path).is_ok()
-            && let Some(parent) = path.parent()
-        {
-            let _ = fs::remove_dir(parent);
-        }
-    }
     Ok(status(ok))
 }

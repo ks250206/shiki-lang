@@ -52,7 +52,7 @@ pub(crate) fn install(p: &mut Program<Function>, raw: &str) -> Result<(), String
         .filter(|c| selected.contains(&c.id))
         .peekable();
     let span = cases.peek().ok_or("missing test root")?.span;
-    let args = op(p, "Cli.args")?;
+    let read_line = op(p, "Cli.read_line")?;
     let print = op(p, "Console.print")?;
     let mut main = Function::new(Signature {
         item: Named {
@@ -61,24 +61,27 @@ pub(crate) fn install(p: &mut Program<Function>, raw: &str) -> Result<(), String
         },
         module: ir::ModuleId(0),
         effects: ir::Effects {
-            operations: [args, print].into(),
+            operations: [read_line, print].into(),
             tail: None,
         },
         params: vec![],
         result: Ty::Unit,
     });
     let start = main.block(span, []);
-    let array = Ty::Array(Box::new(Ty::String));
-    let id = p
-        .adts
-        .iter()
-        .position(|a| a.item.name == "Result")
-        .ok_or("missing Result")?;
-    let argv = main.emit(
+    // Consume the private ID line. Guest argv stays empty and further reads see EOF.
+    let adt = |name| {
+        p.adts
+            .iter()
+            .position(|a| a.item.name == name)
+            .map(AdtId)
+            .ok_or_else(|| format!("missing {name}"))
+    };
+    let option = Ty::Adt(adt("Option")?, vec![Ty::String]);
+    let input = main.emit(
         start,
         span,
-        Ty::Adt(AdtId(id), vec![array.clone(), Ty::String]),
-        Op::Perform(args, vec![]),
+        Ty::Adt(adt("Result")?, vec![option.clone(), Ty::String]),
+        Op::Perform(read_line, vec![]),
     );
     let invalid = main.block(span, []);
     main.finish(
@@ -89,21 +92,23 @@ pub(crate) fn install(p: &mut Program<Function>, raw: &str) -> Result<(), String
             message: "invalid test case ID".into(),
         },
     );
-    let mut next = main.block(span, [(span, array)]);
-    main.finish(
-        start,
-        span,
-        Exit::Switch {
-            value: argv,
-            cases: vec![SwitchCase {
-                variant: VariantId(0),
-                edge: edge(next),
-            }],
-            default: Some(edge(invalid)),
-        },
-    );
-    let zero = main.emit(next, span, Ty::Int, Op::Literal(Literal::Int(0)));
-    let id = main.emit(next, span, Ty::String, Op::Index(main.param(next, 0), zero));
+    let ok = main.block(span, [(span, option)]);
+    let mut next = main.block(span, [(span, Ty::String)]);
+    for (block, value, tag, target) in [(start, input, 0, ok), (ok, main.param(ok, 0), 1, next)] {
+        main.finish(
+            block,
+            span,
+            Exit::Switch {
+                value,
+                cases: vec![SwitchCase {
+                    variant: VariantId(tag),
+                    edge: edge(target),
+                }],
+                default: Some(edge(invalid)),
+            },
+        );
+    }
+    let id = main.param(next, 0);
     while let Some(case) = cases.next() {
         let expected = main.emit(next, case.span, Ty::String, Op::Text(case.id.to_string()));
         let matches = main.emit(
@@ -217,7 +222,7 @@ fn emit_case(
         .ok_or("missing fixture parameter")?;
     if let Some(text) = &case.arguments {
         let values = match parse(text)? {
-            CaseValue::Tuple(items) if params.len() > 1 => items,
+            CaseValue::Tuple(items) => items,
             v => vec![v],
         };
         if values.len() != params.len() {
@@ -252,21 +257,42 @@ fn emit_case(
         _ if case.snapshot => return Err("@test(snapshot) must return String".into()),
         Ty::Unit => (),
         Ty::Adt(id, types) if types.first() == Some(&Ty::Unit) => {
-            let (variant, message) = match p.adts[id.0].item.name.as_str() {
-                "Result" => (0, "test returned Err"),
-                "Option" => (1, "test returned None"),
+            let variant = match p.adts[id.0].item.name.as_str() {
+                "Result" => 0,
+                "Option" => 1,
                 _ => return Err("invalid test result".into()),
             };
             let ok = f.emit(b, span, Ty::Bool, Op::IsVariant(value, VariantId(variant)));
             let pass = f.block(span, []);
             let fail = f.block(span, []);
             branch(f, b, span, ok, pass, fail);
+            let prefix = f.emit(
+                fail,
+                span,
+                Ty::String,
+                Op::Text("SHK-R011 the test returned ".into()),
+            );
+            let rendered = f.emit(
+                fail,
+                span,
+                Ty::String,
+                Op::Intrinsic(Intrinsic::ValueText, vec![value]),
+            );
+            let message = f.emit(fail, span, Ty::String, Op::Concat(prefix, rendered));
+            f.emit(
+                fail,
+                span,
+                Ty::Unit,
+                Op::Intrinsic(Intrinsic::TrapText, vec![message]),
+            );
             f.finish(
                 fail,
                 span,
                 Exit::Trap {
-                    code: "SHK-R011".into(),
-                    message: message.into(),
+                    // The native backend requires this synthetic terminator
+                    // after trap.text. The dynamic message carries SHK-R011.
+                    code: "SHK-R012".into(),
+                    message: "computed".into(),
                 },
             );
             b = pass;

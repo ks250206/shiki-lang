@@ -19,6 +19,7 @@ use std::{
 /// Options that only `shiki test` accepts.
 #[derive(Default)]
 pub(crate) struct Options {
+    pub list: bool,
     /// Run tests whose reported name contains this text.
     pub filter: Option<String>,
     /// Accept new snapshot text instead of failing on a mismatch.
@@ -46,8 +47,11 @@ impl Options {
     /// Whether any test-only option was given. `--watch` also works for
     /// run and check, so it is not one.
     pub fn any(&self) -> bool {
-        let common =
-            self.filter.is_some() || self.update || self.junit.is_some() || self.no_capture;
+        let common = self.list
+            || self.filter.is_some()
+            || self.update
+            || self.junit.is_some()
+            || self.no_capture;
         #[cfg(not(target_family = "wasm"))]
         return common || self.failed || self.lcov.is_some();
         #[cfg(target_family = "wasm")]
@@ -235,6 +239,25 @@ fn run_on(
             Span::default(),
             format!("no test name contains '{text}'"),
         ));
+    }
+    if options.list {
+        let mut rows = vec![];
+        for (id, case) in plan.iter().enumerate().filter(|(_, c)| selected(c)) {
+            if json {
+                let (file, source) = &sources[case.span.file];
+                let (line, column) = crate::host_source::location(file, source, case.span);
+                rows.push(json!({"id": id, "name":case.name, "file":file, "line":line,
+                    "column":column,"span":case.span,"case":case.case,"arguments":case.arguments,
+                    "snapshot":case.snapshot,"timeoutMs":case.timeout_ms,"key":case.key,
+                    "hasHooks":case.has_hooks()}));
+            } else {
+                println!("{}", case.name);
+            }
+        }
+        if json {
+            eprintln!("{}", json!({"schemaVersion":1,"event":"list","tests":rows}));
+        }
+        return Ok(ExitCode::SUCCESS);
     }
     #[allow(unused_mut)]
     let mut run_options = TestOptions {
