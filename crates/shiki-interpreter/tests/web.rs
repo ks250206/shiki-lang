@@ -2728,6 +2728,12 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console
 import std.http
 import std.web
 
+async fn check_worker_limits(server: HttpServer) -> Result[(Int, Int, Int), String] effects { Async, Network } {
+  let top = (await Http.worker_limit(server))?
+  let nested = await Task.join(Http.worker_limit(server), Http.worker_limit(server))
+  Ok((top, nested[0]?, nested[1]?))
+}
+
 async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console } {
   let active = (await Atomic.new(0))?
   let peak = (await Atomic.new(0))?
@@ -2748,6 +2754,11 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console
   }
   let server = (await web.listen_with("ADDR", web.ServeOptions { count: 40, limit: 40, max_connections: Some(64), .. }))?
   defer { let _ = await Http.close(server) }
+  // Http.worker_limit inside Http.while_open must report 40 (not rounded 64)
+  // and 20 inside a nested 2-way Task.join, matching Native Core.
+  assert (await Http.worker_limit(server))? == 40
+  let (inside, left, right) = (await Http.while_open(server, check_worker_limits(server)))??
+  assert inside == 40 && left == 20 && right == 20
   (await web.serve_concurrent(server, hold, web.ServeOptions { count: 40, limit: 40, max_connections: Some(64), .. }))?
   let max_seen = (await Atomic.load(peak))?
   assert max_seen >= 36
@@ -2774,27 +2785,27 @@ import std.http
 import std.web
 
 async fn accept_two_no_reconfig(server: HttpServer) -> Result[Unit, String] effects { Async, Network } {
-  for _ in 0..<2 {
-    loop {
-      match await web.accept(server)? {
-        Some(item) => {
-          (await web.respond(item, http.text(200, "ok")?))?
-          break
-        },
-        None => (),
-      }
+  loop {
+    match await web.accept(server)? {
+      Some(item) => {
+        let done = item.request.path == "/after-disconnect"
+        let _ = await web.respond(item, http.text(200, "ok")?)
+        if done {
+          return Ok(())
+        }
+      },
+      None => (),
     }
   }
-  Ok(())
 }
 
 async fn first_conn_limit_client() -> Result[Unit, String] effects { Async, Clock, Network } {
   let c1 = (await Http.connect("ADDR"))?
   assert (await web.send(c1, http.get("/1")))?.status == 200
   // max_connections=1 enforced immediately on the first connection without configure_server!
-  assert (await Task.timeout(250, web.request("ADDR", http.get("/2")))).is_err()
+  assert (await Task.timeout(250, web.request("ADDR", http.get("/blocked")))).is_err()
   (await Http.disconnect(c1))?
-  assert (await web.request("ADDR", http.get("/2")))?.status == 200
+  assert (await web.request("ADDR", http.get("/after-disconnect")))?.status == 200
   Ok(())
 }
 

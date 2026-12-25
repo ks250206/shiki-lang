@@ -830,7 +830,10 @@ impl Policy {
                 if server_stop(&a[0]).get().is_some() {
                     return Err("HTTP server closed".into());
                 }
-                let base = ctrl.effective_task_limit().max(server_max_handlers(&a[0]));
+                // Report the server's configured handler budget, never the
+                // internal power-of-two binary-tree headroom in `ctrl.task_limit`,
+                // so Interpreter and Native Core agree verbatim (ADR 0392).
+                let base = server_max_handlers(&a[0]);
                 let limit = ctrl
                     .groups
                     .iter()
