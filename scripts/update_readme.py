@@ -27,6 +27,9 @@ def check_versions(base):
         raise ValueError(f"Cargo.toml: expected 0.x.y or 0.x.y-dev, got {version}")
     if json.loads(read("capabilities.json"))["version"] != version:
         raise ValueError(f"capabilities.json: expected {version}")
+    vscode_version = json.loads(read("editors/vscode/package.json")).get("version")
+    if vscode_version != version:
+        raise ValueError(f"editors/vscode/package.json: expected {version}, got {vscode_version!r}")
     # Standalone Stage 2 gets CARGO_PKG_VERSION through the compiler host.
     if tomllib.loads(read("crates/shiki-cli/Cargo.toml"))["package"]["version"] != {"workspace": True}:
         raise ValueError("crates/shiki-cli/Cargo.toml: inherit the workspace version")

@@ -5,3 +5,5 @@ test/**
 scripts.mjs
 package-lock.json
 *.vsix
+*.log
+.DS_Store

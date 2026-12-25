@@ -120,6 +120,7 @@ jobs:
           cache: npm
           cache-dependency-path: editors/vscode/package-lock.json
       - run: npm ci
+      - run: npm run test:unit
       - run: npm run package
       - run: git diff --exit-code -- syntaxes
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -781,3 +782,60 @@ jobs:
           git add Formula/shiki.rb
           git commit -m "shiki ${RELEASE_TAG}"
           git push origin HEAD
+
+  # Minimal-privilege extension registry publish job: runs ONLY after the
+  # protected-tag GitHub Release succeeds. Inherits top-level `contents: read`
+  # permissions (no repo-write, id-token, or attestation permissions).
+  # Each registry is opt-in via VSCE_PAT / OVSX_PAT and skips cleanly with a
+  # notice when its secret is not configured.
+  publish-extension:
+    needs:
+      - publish
+    if: >-
+      github.event_name == 'push'
+      && startsWith(github.ref, 'refs/tags/v')
+      && github.ref_protected == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-staged-bundle
+          path: dist/release
+      - name: Re-verify staged VSIX checksum
+        run: |
+          set -euo pipefail
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+      - name: Install lockfile-pinned publishing CLIs without credentials
+        working-directory: editors/vscode
+        run: npm ci --ignore-scripts
+      - name: Publish VSIX to Visual Studio Marketplace
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${VSCE_PAT:-}" ]]; then
+            echo "::notice::VSCE_PAT is not configured; skipping Visual Studio Marketplace publish."
+            exit 0
+          fi
+          editors/vscode/node_modules/.bin/vsce publish \
+            --packagePath dist/release/shiki-lang.vsix \
+            --skip-duplicate
+      - name: Publish VSIX to Open VSX Registry
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${OVSX_PAT:-}" ]]; then
+            echo "::notice::OVSX_PAT is not configured; skipping Open VSX Registry publish."
+            exit 0
+          fi
+          editors/vscode/node_modules/.bin/ovsx publish \
+            --packagePath dist/release/shiki-lang.vsix \
+            --skip-duplicate

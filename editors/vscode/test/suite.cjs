@@ -62,6 +62,17 @@ exports.run = async () => {
     const state = await (await fetch(new URL('/api/state', url), {headers: {'X-Shiki-Token': token}})).json()
     assert.equal(state.cells.find(c => c.name === 'answer').value, '42')
     await vscode.commands.executeCommand('shiki.stopNotebooks')
+    const untitled = await vscode.workspace.openTextDocument({
+      language: 'shiki',
+      content: 'fn main() { let x: Bool = 42 }\n',
+    })
+    assert.equal(untitled.uri.scheme, 'untitled')
+    await vscode.window.showTextDocument(untitled)
+    for (let i = 0; i < 60 && !vscode.languages.getDiagnostics(untitled.uri).length; i++) await wait(100)
+    assert.equal(vscode.languages.getDiagnostics(untitled.uri)[0]?.code, 'SHK-T001')
+    const untitledNotebook = await vscode.commands.executeCommand('shiki.openNotebook', untitled.uri)
+    assert.equal(untitledNotebook, undefined)
+    console.log('Shiki extension: untitled LSP diagnostics and notebook file-only guard passed')
     console.log('Shiki extension: notebook server passed')
     console.log('Shiki extension: verified registry definition passed')
     console.log('Shiki extension: definition, hover, completion, diagnostics and format on save passed')
