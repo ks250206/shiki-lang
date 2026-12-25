@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import tomllib
 import unittest
+import zipfile
 from pathlib import Path
 
 from release_tag import (
@@ -22,8 +23,9 @@ class VersionSync(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
-        for name in ["Cargo.toml", "capabilities.json", "crates/shiki-cli/Cargo.toml",
-                     "compiler/main.shiki", "crates/shiki-cli/src/compiler_host.rs", *VERSION_LABELS]:
+        for name in ["Cargo.toml", "capabilities.json", "editors/vscode/package.json",
+                     "crates/shiki-cli/Cargo.toml", "compiler/main.shiki",
+                     "crates/shiki-cli/src/compiler_host.rs", *VERSION_LABELS]:
             (self.base / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(root / name, self.base / name)
         self.version = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
@@ -39,7 +41,7 @@ class VersionSync(unittest.TestCase):
         path.write_text(original, encoding="utf-8")
 
     def test_development_version(self):
-        for name in ["Cargo.toml", "capabilities.json", *VERSION_LABELS]:
+        for name in ["Cargo.toml", "capabilities.json", "editors/vscode/package.json", *VERSION_LABELS]:
             path = self.base / name
             source = path.read_text(encoding="utf-8")
             path.write_text(source.replace(self.version, "0.12.3-dev"), encoding="utf-8")
@@ -49,6 +51,7 @@ class VersionSync(unittest.TestCase):
         for invalid in ["1.44.0-dev", "0.06.0", "0.6.00", "0.6", "0.6.0-rc"]:
             self.mismatch("Cargo.toml", self.version, invalid)
         self.mismatch("capabilities.json", self.version, "0.99.1")
+        self.mismatch("editors/vscode/package.json", self.version, "0.99.1")
         self.mismatch("crates/shiki-cli/Cargo.toml", "version.workspace = true", 'version = "0.1.0"')
 
     def test_stage2_query(self):
@@ -67,8 +70,9 @@ class ReleaseTagTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
-        for name in ["Cargo.toml", "capabilities.json", "crates/shiki-cli/Cargo.toml",
-                     "compiler/main.shiki", "crates/shiki-cli/src/compiler_host.rs", *VERSION_LABELS]:
+        for name in ["Cargo.toml", "capabilities.json", "editors/vscode/package.json",
+                     "crates/shiki-cli/Cargo.toml", "compiler/main.shiki",
+                     "crates/shiki-cli/src/compiler_host.rs", *VERSION_LABELS]:
             (self.base / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(root / name, self.base / name)
         self.version = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
@@ -95,11 +99,19 @@ class ReleaseTagTests(unittest.TestCase):
             with self.subTest(ref=bad), self.assertRaises(ValueError):
                 validate_tag_ref(bad, self.base)
 
+    def _write_vsix(self, path, version=None, *, include_manifest=True):
+        with zipfile.ZipFile(path, "w") as archive:
+            if include_manifest:
+                archive.writestr(
+                    "extension/package.json",
+                    json.dumps({"name": "shiki-lang", "version": version or self.version}),
+                )
+
     def test_stage_release_assets_requires_all_three_os_matching_revision_and_vsix(self):
         candidates = self.base / "candidates"
         candidates.mkdir()
         vsix = self.base / "shiki-lang.vsix"
-        vsix.write_bytes(b"vsix-payload")
+        self._write_vsix(vsix, self.version)
         revision = "a" * 40
 
         for target in RELEASE_TARGETS:
@@ -145,6 +157,22 @@ class ReleaseTagTests(unittest.TestCase):
         for bad_rev in ("", "abc123", "g" * 40, "A" * 40, "a" * 39 + " "):
             with self.subTest(bad_rev=bad_rev), self.assertRaisesRegex(ValueError, "40-char lowercase hex"):
                 stage_release_assets(candidates, vsix, self.base / "staged-bad-sha", self.version, bad_rev)
+
+        # Mismatched, missing-manifest, or corrupt VSIX must fail closed.
+        bad_vsix = self.base / "bad-version.vsix"
+        self._write_vsix(bad_vsix, "9.9.9")
+        with self.assertRaisesRegex(ValueError, "version mismatch"):
+            stage_release_assets(candidates, bad_vsix, self.base / "staged-bad-vsix-ver", self.version, revision)
+
+        no_manifest_vsix = self.base / "no-manifest.vsix"
+        self._write_vsix(no_manifest_vsix, include_manifest=False)
+        with self.assertRaisesRegex(ValueError, "missing extension/package.json"):
+            stage_release_assets(candidates, no_manifest_vsix, self.base / "staged-no-manifest", self.version, revision)
+
+        corrupt_vsix = self.base / "corrupt.vsix"
+        corrupt_vsix.write_bytes(b"not-a-zip")
+        with self.assertRaisesRegex(ValueError, "invalid VSIX zip archive"):
+            stage_release_assets(candidates, corrupt_vsix, self.base / "staged-corrupt-vsix", self.version, revision)
 
         # Missing OS archive must fail (no partial release)
         (candidates / f"shiki-{self.version}-{RELEASE_TARGETS[1]}.zip").unlink()

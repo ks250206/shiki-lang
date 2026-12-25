@@ -558,6 +558,9 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist/release && sha256sum -c SHA256SUMS.txt)
+      - name: Install lockfile-pinned publishing CLIs without credentials
+        working-directory: editors/vscode
+        run: npm ci --ignore-scripts
       - name: Publish VSIX to Visual Studio Marketplace
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
@@ -567,7 +570,6 @@ jobs:
             echo "::notice::VSCE_PAT is not configured; skipping Visual Studio Marketplace publish."
             exit 0
           fi
-          (cd editors/vscode && env -u VSCE_PAT npm ci --ignore-scripts)
           editors/vscode/node_modules/.bin/vsce publish \
             --packagePath dist/release/shiki-lang.vsix \
             --skip-duplicate
@@ -580,7 +582,6 @@ jobs:
             echo "::notice::OVSX_PAT is not configured; skipping Open VSX Registry publish."
             exit 0
           fi
-          env -u OVSX_PAT npm install --prefix "$RUNNER_TEMP/ovsx" --ignore-scripts --no-audit --no-fund ovsx@1.5.0
-          "$RUNNER_TEMP/ovsx/node_modules/.bin/ovsx" publish \
+          editors/vscode/node_modules/.bin/ovsx publish \
             --packagePath dist/release/shiki-lang.vsix \
             --skip-duplicate

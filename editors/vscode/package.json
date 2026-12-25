@@ -2,7 +2,7 @@
   "name": "shiki-lang",
   "displayName": "Shiki Language",
   "description": "Diagnostics, types, navigation, completion, syntax highlighting, formatting, and interactive notebooks for Shiki (式).",
-  "version": "1.0.0",
+  "version": "0.9.0",
   "publisher": "ks250206",
   "license": "MIT",
   "homepage": "https://ks250206.github.io/shiki-lang/",
@@ -41,7 +41,8 @@
   ],
   "capabilities": {
     "untrustedWorkspaces": {
-      "supported": false
+      "supported": false,
+      "description": "Shiki spawns the local shiki CLI language server and executes Shiki Notebook code, which requires a trusted workspace."
     }
   },
   "contributes": {
@@ -117,7 +118,7 @@
       "explorer/context": [
         {
           "command": "shiki.openNotebook",
-          "when": "resourceExtname == .shiki",
+          "when": "resourceExtname == .shiki && resourceScheme == file",
           "group": "navigation"
         }
       ],
@@ -144,6 +145,7 @@
     "@vscode/test-electron": "^2.5.2",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
+    "ovsx": "1.5.0",
     "vscode-languageclient": "^9.0.1"
   },
   "overrides": {

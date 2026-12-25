@@ -1129,6 +1129,17 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         runs = "\n".join(s.get("run", "") for s in steps)
         self.assertIn("sha256sum -c SHA256SUMS.txt", runs)
+        self.assertNotIn("npm install", runs, "publish-extension must use lockfile-pinned npm ci, never npm install")
+
+        install_step = next(
+            (s for s in steps if "npm ci --ignore-scripts" in s.get("run", "")),
+            None,
+        )
+        self.assertIsNotNone(install_step, "publish-extension must have a dedicated npm ci --ignore-scripts step")
+        self.assertEqual(install_step.get("working-directory"), "editors/vscode")
+        install_env = install_step.get("env") or {}
+        self.assertNotIn("VSCE_PAT", install_env, "install step must not receive VSCE_PAT")
+        self.assertNotIn("OVSX_PAT", install_env, "install step must not receive OVSX_PAT")
 
         vsce_step = next(
             (s for s in steps if (s.get("env") or {}).get("VSCE_PAT") == "${{ secrets.VSCE_PAT }}"),
@@ -1136,10 +1147,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         self.assertIsNotNone(vsce_step, "missing VSCE_PAT Marketplace publish step")
         self.assertNotIn("continue-on-error", vsce_step)
+        self.assertNotIn("OVSX_PAT", vsce_step.get("env") or {})
         vsce_run = vsce_step.get("run", "")
         self.assertIn("skipping Visual Studio Marketplace", vsce_run)
-        self.assertIn("env -u VSCE_PAT npm ci --ignore-scripts", vsce_run)
-        self.assertIn("vsce publish", vsce_run)
+        self.assertNotIn("npm ci", vsce_run)
+        self.assertIn("editors/vscode/node_modules/.bin/vsce publish", vsce_run)
         self.assertIn("dist/release/shiki-lang.vsix", vsce_run)
         self.assertNotIn("--pat", vsce_run, "VSCE_PAT must be read from env, not passed on CLI argv")
 
@@ -1149,12 +1161,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         self.assertIsNotNone(ovsx_step, "missing OVSX_PAT Open VSX publish step")
         self.assertNotIn("continue-on-error", ovsx_step)
+        self.assertNotIn("VSCE_PAT", ovsx_step.get("env") or {})
         ovsx_run = ovsx_step.get("run", "")
         self.assertIn("skipping Open VSX Registry", ovsx_run)
-        self.assertIn("env -u OVSX_PAT npm install", ovsx_run)
-        self.assertIn("ovsx@1.5.0", ovsx_run)
-        self.assertIn("--ignore-scripts", ovsx_run)
-        self.assertRegex(ovsx_run, r'ovsx"?\s+publish')
+        self.assertNotIn("npm install", ovsx_run)
+        self.assertIn("editors/vscode/node_modules/.bin/ovsx publish", ovsx_run)
         self.assertIn("dist/release/shiki-lang.vsix", ovsx_run)
         self.assertNotIn("--pat", ovsx_run, "OVSX_PAT must be read from env, not passed on CLI argv")
 

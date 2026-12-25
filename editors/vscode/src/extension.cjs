@@ -1,15 +1,23 @@
 const vscode = require('vscode')
 const { spawn } = require('node:child_process')
 const path = require('node:path')
-const { LanguageClient, TransportKind } = require('vscode-languageclient/node')
+const {
+  LanguageClient,
+  TransportKind,
+  ErrorAction,
+  CloseAction,
+} = require('vscode-languageclient/node')
 
 const RELEASES_URL = 'https://github.com/ks250206/shiki-lang/releases'
 const ACTION_INSTALL_RELEASES = 'Install Shiki (Releases)'
 const ACTION_CONFIGURE_PATH = 'Configure shiki.executablePath'
+const MAX_LSP_RESTART_COUNT = 4
+const LSP_RESTART_WINDOW_MS = 3 * 60 * 1000
 const LSP_DOCUMENT_SELECTOR = Object.freeze([
   Object.freeze({ language: 'shiki', scheme: 'file' }),
   Object.freeze({ language: 'shiki', scheme: 'untitled' }),
 ])
+const NON_MISSING_SPAWN_CODES = new Set(['EACCES', 'EPERM', 'ENOEXEC', 'EISDIR', 'ENOTDIR', 'E2BIG'])
 
 let client
 // One `shiki notebook serve` process per file and mode (ADR 0101).
@@ -25,10 +33,27 @@ function isMissingCliError(error) {
   if (!error) return false
   if (typeof error === 'object') {
     if (error.code === 'ENOENT' || error.errno === -2) return true
+    if (typeof error.code === 'string' && NON_MISSING_SPAWN_CODES.has(error.code)) return false
     if (error.cause && isMissingCliError(error.cause)) return true
   }
   const message = errorText(error)
-  return /\bENOENT\b|Launching server using command .* failed|not found|cannot find the file/i.test(message)
+  if (/\b(?:EACCES|EPERM|ENOEXEC|EISDIR|ENOTDIR|E2BIG)\b/.test(message)) return false
+  return (
+    /\bENOENT\b/.test(message) ||
+    /is not recognized as an internal or external command/i.test(message) ||
+    /cannot find the file/i.test(message) ||
+    /command not found/i.test(message)
+  )
+}
+
+function isCliSpawnError(error) {
+  if (!error) return false
+  if (isMissingCliError(error)) return true
+  if (typeof error === 'object') {
+    if (typeof error.code === 'string' && NON_MISSING_SPAWN_CODES.has(error.code)) return true
+    if (error.cause && isCliSpawnError(error.cause)) return true
+  }
+  return /\b(?:EACCES|EPERM|ENOEXEC|EISDIR|ENOTDIR|E2BIG)\b|exec format error/i.test(errorText(error))
 }
 
 function formatMissingCliMessage(command, error) {
@@ -43,18 +68,16 @@ function formatMissingCliMessage(command, error) {
   const suffix = detail ? `: ${detail}` : '.'
   return (
     `Failed to start the Shiki CLI ("${command}")${suffix} ` +
-    'Install Shiki via install.sh / install.ps1 or GitHub Releases, ' +
-    'or check shiki.executablePath and reload the window.'
+    'Check executable permissions, binary format, or shiki.executablePath and reload the window.'
   )
 }
 
 function showCliErrorPrompt(command, error) {
   const message = formatMissingCliMessage(command, error)
-  const choice = vscode.window.showErrorMessage(
-    message,
-    ACTION_INSTALL_RELEASES,
-    ACTION_CONFIGURE_PATH,
-  )
+  const actions = isMissingCliError(error)
+    ? [ACTION_INSTALL_RELEASES, ACTION_CONFIGURE_PATH]
+    : [ACTION_CONFIGURE_PATH]
+  const choice = vscode.window.showErrorMessage(message, ...actions)
   if (choice && typeof choice.then === 'function') {
     return choice.then(selected => {
       if (selected === ACTION_INSTALL_RELEASES) {
@@ -71,6 +94,38 @@ function showCliErrorPrompt(command, error) {
 
 function resolveExecutablePath() {
   return vscode.workspace.getConfiguration('shiki').get('executablePath', 'shiki')
+}
+
+function createBoundedErrorHandler(
+  getCommand,
+  maxRestartCount = MAX_LSP_RESTART_COUNT,
+  windowMs = LSP_RESTART_WINDOW_MS,
+  now = Date.now,
+) {
+  const restarts = []
+  return {
+    error(err, _message, count) {
+      if (count && count <= 3) {
+        return { action: ErrorAction.Continue }
+      }
+      showCliErrorPrompt(getCommand(), err)
+      return { action: ErrorAction.Shutdown, handled: true }
+    },
+    closed() {
+      restarts.push(now())
+      if (restarts.length <= maxRestartCount) {
+        return { action: CloseAction.Restart }
+      }
+      const diff = restarts[restarts.length - 1] - restarts[0]
+      if (diff <= windowMs) {
+        const message = `The Shiki language server crashed ${maxRestartCount + 1} times in the last 3 minutes and will not be restarted.`
+        showCliErrorPrompt(getCommand(), new Error(message))
+        return { action: CloseAction.DoNotRestart, message, handled: true }
+      }
+      restarts.shift()
+      return { action: CloseAction.Restart }
+    },
+  }
 }
 
 function serve(command, file, app) {
@@ -126,7 +181,7 @@ async function openNotebook(command, uri, app) {
     }
     return url
   } catch (error) {
-    if (isMissingCliError(error)) {
+    if (isCliSpawnError(error)) {
       showCliErrorPrompt(command, error)
     } else {
       vscode.window.showErrorMessage('Failed to start Shiki Notebook: ' + errorText(error))
@@ -146,11 +201,40 @@ exports.activate = async function (context) {
     vscode.commands.registerCommand('shiki.stopNotebooks', () => stopServers()),
     { dispose: stopServers },
   )
+
+  let activated = false
+  let promptedForCurrentStart = false
   client = new LanguageClient('shiki', 'Shiki', {
     command, args: ['lsp'], transport: TransportKind.stdio,
-  }, { documentSelector: LSP_DOCUMENT_SELECTOR.map(entry => ({ ...entry })) })
+  }, {
+    documentSelector: LSP_DOCUMENT_SELECTOR.map(entry => ({ ...entry })),
+    errorHandler: createBoundedErrorHandler(resolveExecutablePath),
+    initializationFailedHandler(error) {
+      if (!promptedForCurrentStart) {
+        promptedForCurrentStart = true
+        showCliErrorPrompt(resolveExecutablePath(), error)
+      }
+      return false
+    },
+  })
+
+  const rawStart = client.start.bind(client)
+  client.start = async function (...args) {
+    promptedForCurrentStart = false
+    try {
+      return await rawStart(...args)
+    } catch (error) {
+      if (activated && !promptedForCurrentStart) {
+        promptedForCurrentStart = true
+        showCliErrorPrompt(resolveExecutablePath(), error)
+      }
+      throw error
+    }
+  }
+
   try {
     await client.start()
+    activated = true
     context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('shiki-source', {
       async provideTextDocumentContent(uri) {
         const text = await client.sendRequest('shiki/source', { uri: uri.toString() })
@@ -162,7 +246,10 @@ exports.activate = async function (context) {
     }))
   } catch (error) {
     client = undefined
-    showCliErrorPrompt(command, error)
+    if (!promptedForCurrentStart) {
+      promptedForCurrentStart = true
+      showCliErrorPrompt(command, error)
+    }
     throw error
   }
 }
@@ -183,10 +270,13 @@ exports._testing = {
   RELEASES_URL,
   ACTION_INSTALL_RELEASES,
   ACTION_CONFIGURE_PATH,
+  MAX_LSP_RESTART_COUNT,
   LSP_DOCUMENT_SELECTOR,
   isMissingCliError,
+  isCliSpawnError,
   formatMissingCliMessage,
   showCliErrorPrompt,
+  createBoundedErrorHandler,
   openNotebook,
   stopServers,
 }

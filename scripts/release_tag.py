@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 import tomllib
+import zipfile
 from pathlib import Path
 
 from update_readme import check_versions
@@ -87,6 +88,29 @@ def resolve_release_context(ref, event, base=ROOT, *, verify_labels=True):
     raise ValueError(f"unsupported release event {event!r}")
 
 
+def validate_vsix_version(vsix_path, expected_version):
+    vsix_path = Path(vsix_path)
+    require(vsix_path.is_file() and vsix_path.stat().st_size > 0, f"missing VSIX artifact: {vsix_path}")
+    try:
+        with zipfile.ZipFile(vsix_path, "r") as archive:
+            try:
+                raw = archive.read("extension/package.json")
+            except KeyError as exc:
+                raise ValueError(f"{vsix_path}: missing extension/package.json inside VSIX") from exc
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"{vsix_path}: invalid VSIX zip archive") from exc
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{vsix_path}: invalid extension/package.json JSON") from exc
+    actual = manifest.get("version")
+    require(
+        actual == expected_version,
+        f"{vsix_path}: extension/package.json version mismatch {actual!r} != {expected_version!r}",
+    )
+    return actual
+
+
 def stage_release_assets(candidates_dir, vsix_path, output_dir, version, revision):
     candidates_dir = Path(candidates_dir)
     vsix_path = Path(vsix_path)
@@ -95,7 +119,7 @@ def stage_release_assets(candidates_dir, vsix_path, output_dir, version, revisio
         isinstance(revision, str) and COMMIT_SHA_RE.fullmatch(revision) is not None,
         f"expected 40-char lowercase hex commit SHA, got {revision!r}",
     )
-    require(vsix_path.is_file() and vsix_path.stat().st_size > 0, f"missing VSIX artifact: {vsix_path}")
+    validate_vsix_version(vsix_path, version)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     checksums = {}

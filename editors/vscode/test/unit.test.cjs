@@ -6,7 +6,11 @@ const Module = require('node:module')
 const { EventEmitter } = require('node:events')
 
 const EXT_ROOT = path.resolve(__dirname, '..')
+const REPO_ROOT = path.resolve(EXT_ROOT, '..', '..')
 const EXT_ENTRY = path.join(EXT_ROOT, 'src', 'extension.cjs')
+
+const ErrorAction = { Continue: 1, Shutdown: 2 }
+const CloseAction = { DoNotRestart: 1, Restart: 2 }
 
 function loadExtensionWithMocks(options = {}) {
   const {
@@ -110,10 +114,12 @@ function loadExtensionWithMocks(options = {}) {
       this.clientOptions = clientOptions
       this.started = false
       this.stopped = false
+      this.startCount = 0
       state.languageClients.push(this)
     }
     async start() {
-      await startBehavior(this)
+      this.startCount += 1
+      await startBehavior(this, this.startCount)
       this.started = true
     }
     async stop() {
@@ -122,11 +128,25 @@ function loadExtensionWithMocks(options = {}) {
     async sendRequest(method, params) {
       return sendRequestBehavior(method, params)
     }
+    // Mirrors vscode-languageclient BaseLanguageClient.handleConnectionClosed().
+    async simulateConnectionClosed() {
+      const result = await this.clientOptions.errorHandler.closed()
+      if (result.action === CloseAction.Restart) {
+        try {
+          await this.start()
+        } catch {
+          // vscode-languageclient logs and transitions to StartFailed.
+        }
+      }
+      return result
+    }
   }
 
   const mockLanguageClientModule = {
     LanguageClient: MockLanguageClient,
     TransportKind: { stdio: 'stdio' },
+    ErrorAction,
+    CloseAction,
   }
 
   const mockChildProcess = {
@@ -157,9 +177,11 @@ function loadExtensionWithMocks(options = {}) {
 
 test('package.json is ready for Marketplace and Open VSX publication and preserves Workspace Trust', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'))
+  const capabilities = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'capabilities.json'), 'utf8'))
 
   assert.notEqual(pkg.private, true, 'package.json must not set private: true')
   assert.equal(pkg.name, 'shiki-lang')
+  assert.equal(pkg.version, capabilities.version, 'extension version must stay synced with workspace version')
   assert.equal(pkg.publisher, 'ks250206')
   assert.equal(pkg.license, 'MIT')
   assert.ok(pkg.engines?.vscode, 'engines.vscode must be specified')
@@ -172,15 +194,26 @@ test('package.json is ready for Marketplace and Open VSX publication and preserv
   assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.length > 0 && pkg.keywords.length <= 5,
     'keywords must be non-empty and within the 5-keyword Marketplace limit')
   assert.ok(pkg.galleryBanner?.color && pkg.galleryBanner?.theme)
+  assert.ok(pkg.devDependencies?.['@vscode/vsce'], 'vsce must be declared in devDependencies')
+  assert.ok(pkg.devDependencies?.ovsx, 'ovsx must be declared in devDependencies and locked in package-lock.json')
 
-  // Workspace Trust must remain strictly disabled for untrusted workspaces.
-  assert.deepEqual(pkg.capabilities?.untrustedWorkspaces, { supported: false })
+  // Workspace Trust must remain strictly disabled for untrusted workspaces with a clear description.
+  assert.equal(pkg.capabilities?.untrustedWorkspaces?.supported, false)
+  assert.equal(typeof pkg.capabilities?.untrustedWorkspaces?.description, 'string')
+  assert.match(pkg.capabilities.untrustedWorkspaces.description, /trusted workspace/i)
+  assert.match(pkg.capabilities.untrustedWorkspaces.description, /shiki/i)
 
-  // Notebook menu entries must be gated to saved file: documents.
+  // Notebook menu entries must be gated to saved file: documents across editor/title, explorer/context, and commandPalette.
   const editorTitle = pkg.contributes?.menus?.['editor/title'] || []
   const openNotebookTitle = editorTitle.find(entry => entry.command === 'shiki.openNotebook')
   assert.ok(openNotebookTitle, 'editor/title must expose shiki.openNotebook')
   assert.match(openNotebookTitle.when, /resourceScheme == file/)
+
+  const explorerContext = pkg.contributes?.menus?.['explorer/context'] || []
+  const openNotebookExplorer = explorerContext.find(entry => entry.command === 'shiki.openNotebook')
+  assert.ok(openNotebookExplorer, 'explorer/context must expose shiki.openNotebook')
+  assert.match(openNotebookExplorer.when, /resourceExtname == \.shiki/)
+  assert.match(openNotebookExplorer.when, /resourceScheme == file/)
 
   const palette = pkg.contributes?.menus?.commandPalette || []
   for (const cmd of ['shiki.openNotebook', 'shiki.openNotebookApp']) {
@@ -226,6 +259,9 @@ test('activate configures LSP for both file and untitled buffers while preservin
     { language: 'shiki', scheme: 'file' },
     { language: 'shiki', scheme: 'untitled' },
   ])
+  assert.equal(typeof lc.clientOptions.errorHandler?.closed, 'function')
+  assert.equal(typeof lc.clientOptions.errorHandler?.error, 'function')
+  assert.equal(typeof lc.clientOptions.initializationFailedHandler, 'function')
 
   const provider = state.contentProviders.get('shiki-source')
   assert.ok(provider, 'shiki-source content provider must be registered')
@@ -278,8 +314,8 @@ test('Notebook commands remain strictly file-only and reject untitled buffers', 
   await ext.deactivate()
 })
 
-test('missing shiki CLI during LSP activation shows English guidance with Releases and Settings buttons', async () => {
-  // 1. Clicking "Install Shiki (Releases)" opens GitHub Releases.
+test('missing shiki CLI during LSP activation (POSIX & Windows shiki.exe) shows English guidance with Releases and Settings buttons', async () => {
+  // 1. POSIX ENOENT clicking "Install Shiki (Releases)" opens GitHub Releases.
   {
     const { ext, state } = loadExtensionWithMocks({
       executablePath: '/missing/shiki',
@@ -291,7 +327,6 @@ test('missing shiki CLI during LSP activation shows English guidance with Releas
       errorMessageChoice: 'Install Shiki (Releases)',
     })
     await assert.rejects(() => ext.activate({ subscriptions: [] }), /ENOENT/)
-    // Allow .then() on showErrorMessage promise to settle.
     await new Promise(resolve => setImmediate(resolve))
 
     assert.equal(state.errorMessages.length, 1)
@@ -307,27 +342,138 @@ test('missing shiki CLI during LSP activation shows English guidance with Releas
     await ext.deactivate()
   }
 
-  // 2. Clicking "Configure shiki.executablePath" opens Settings for shiki.executablePath,
-  //    including when vscode-languageclient rejects with its string start-failure message.
+  // 2. Windows shiki.exe missing-CLI string from vscode-languageclient clicking "Configure shiki.executablePath".
   {
     const { ext, state } = loadExtensionWithMocks({
-      executablePath: 'shiki',
+      executablePath: 'shiki.exe',
       startBehavior: async () => {
-        throw 'Launching server using command shiki failed.'
+        throw 'Launching server using command shiki.exe failed. Error: spawn shiki.exe ENOENT'
       },
       errorMessageChoice: 'Configure shiki.executablePath',
     })
-    await assert.rejects(() => ext.activate({ subscriptions: [] }), /Launching server/)
+    await assert.rejects(() => ext.activate({ subscriptions: [] }), /ENOENT/)
     await new Promise(resolve => setImmediate(resolve))
 
     assert.equal(state.errorMessages.length, 1)
-    assert.match(state.errorMessages[0].message, /Shiki CLI.*was not found/i)
+    assert.match(state.errorMessages[0].message, /Shiki CLI \("shiki\.exe"\) was not found/)
+    assert.deepEqual(state.errorMessages[0].items, ['Install Shiki (Releases)', 'Configure shiki.executablePath'])
     assert.deepEqual(state.executedCommands, [
       { id: 'workbench.action.openSettings', args: ['shiki.executablePath'] },
     ])
     assert.equal(state.openedExternal.length, 0)
     await ext.deactivate()
   }
+
+  // 3. Windows shell missing-CLI messages ("not recognized" / "cannot find the file").
+  {
+    const { ext } = loadExtensionWithMocks()
+    assert.equal(
+      ext._testing.isMissingCliError(new Error("'shiki.exe' is not recognized as an internal or external command")),
+      true,
+    )
+    assert.equal(
+      ext._testing.isMissingCliError(new Error('The system cannot find the file specified.')),
+      true,
+    )
+  }
+})
+
+test('non-ENOENT CLI errors (EACCES, EPERM, ENOEXEC) preserve error details and are not misclassified as missing', async () => {
+  const cases = [
+    {
+      label: 'EACCES',
+      error: Object.assign(new Error('spawn /opt/shiki EACCES'), { code: 'EACCES' }),
+      pattern: /EACCES/,
+    },
+    {
+      label: 'EPERM',
+      error: Object.assign(new Error('spawn /opt/shiki EPERM'), { code: 'EPERM' }),
+      pattern: /EPERM/,
+    },
+    {
+      label: 'ENOEXEC',
+      error: Object.assign(new Error('spawn /opt/shiki ENOEXEC'), { code: 'ENOEXEC' }),
+      pattern: /ENOEXEC/,
+    },
+    {
+      label: 'vscode-languageclient string EACCES',
+      error: 'Launching server using command /opt/shiki failed. Error: spawn /opt/shiki EACCES',
+      pattern: /EACCES/,
+    },
+    {
+      label: 'invalid executable format',
+      error: new Error('Exec format error'),
+      pattern: /Exec format error/,
+    },
+  ]
+
+  for (const { label, error, pattern } of cases) {
+    const { ext, state } = loadExtensionWithMocks({
+      executablePath: '/opt/shiki',
+      startBehavior: async () => {
+        throw error
+      },
+      errorMessageChoice: 'Configure shiki.executablePath',
+    })
+    assert.equal(ext._testing.isMissingCliError(error), false, `${label} must not be classified as missing CLI`)
+    await assert.rejects(() => ext.activate({ subscriptions: [] }))
+    await new Promise(resolve => setImmediate(resolve))
+
+    assert.equal(state.errorMessages.length, 1, label)
+    const { message, items } = state.errorMessages[0]
+    assert.doesNotMatch(message, /was not found/i, `${label} must not falsely claim binary was not found`)
+    assert.match(message, pattern, `${label} must preserve underlying error details`)
+    assert.deepEqual(items, ['Configure shiki.executablePath'], `${label} should offer Configure shiki.executablePath`)
+    assert.deepEqual(state.executedCommands, [
+      { id: 'workbench.action.openSettings', args: ['shiki.executablePath'] },
+    ])
+    await ext.deactivate()
+  }
+})
+
+test('automatic LSP restart failure after successful activation surfaces actionable guidance and stays bounded', async () => {
+  const { ext, state } = loadExtensionWithMocks({
+    executablePath: 'shiki',
+    startBehavior: async (_lc, attempt) => {
+      if (attempt === 1) return
+      const err = new Error('spawn shiki ENOENT')
+      err.code = 'ENOENT'
+      throw err
+    },
+    errorMessageChoice: 'Install Shiki (Releases)',
+  })
+
+  await ext.activate({ subscriptions: [] })
+  assert.equal(state.errorMessages.length, 0, 'initial activation succeeded without errors')
+
+  const lc = state.languageClients[0]
+  const closeResult = await lc.simulateConnectionClosed()
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.equal(closeResult.action, CloseAction.Restart)
+  assert.equal(lc.startCount, 2)
+  assert.equal(state.errorMessages.length, 1, 'failed automatic restart must surface actionable prompt')
+  assert.match(state.errorMessages[0].message, /Shiki CLI.*was not found/i)
+  assert.deepEqual(state.errorMessages[0].items, ['Install Shiki (Releases)', 'Configure shiki.executablePath'])
+  assert.deepEqual(state.openedExternal, ['https://github.com/ks250206/shiki-lang/releases'])
+
+  // initializationFailedHandler must return false (never infinite re-initialization) and surface prompt.
+  const retry = lc.clientOptions.initializationFailedHandler(new Error('initialize failed: EACCES'))
+  assert.equal(retry, false)
+  assert.equal(state.errorMessages.length, 1, 'same start cycle must not emit duplicate prompt')
+
+  // Repeated crashes within 3 minutes must stop restarting after MAX_LSP_RESTART_COUNT.
+  let now = 1_000
+  const bounded = ext._testing.createBoundedErrorHandler(() => 'shiki', 2, 180_000, () => (now += 1_000))
+  assert.equal(bounded.closed().action, CloseAction.Restart)
+  assert.equal(bounded.closed().action, CloseAction.Restart)
+  const stopped = bounded.closed()
+  assert.equal(stopped.action, CloseAction.DoNotRestart)
+  assert.equal(stopped.handled, true)
+  assert.equal(state.errorMessages.length, 2)
+  assert.match(state.errorMessages[1].message, /crashed 3 times/i)
+
+  await ext.deactivate()
 })
 
 test('missing shiki CLI during Notebook launch shows English guidance with actionable buttons', async () => {
