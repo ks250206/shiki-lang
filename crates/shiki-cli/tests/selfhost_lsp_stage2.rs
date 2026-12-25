@@ -792,3 +792,69 @@ fn loaded_importer_contributes_references_without_opening_it() {
     }
     c.finish();
 }
+
+#[test]
+fn shorthand_fields_and_destructuring_do_not_omit_required_fields() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    let src = r#"struct Opts { retries: Int = 3, verbose: Bool }
+pub fn make(verbose: Bool) -> Opts { Opts { verbose, .. } }
+"#;
+    c.open(src);
+    assert_eq!(c.report(1)["diagnostics"], json!([]));
+    let patterns = r#"struct P { x: Int, y: Int }
+pub fn g(P { y, .. }: P) -> Int { y }
+pub fn apply(p: P) -> Int { let f = fn(P { y, .. }: P) { y }; f(p) }
+"#;
+    c.change(2, patterns);
+    assert_eq!(c.report(2)["diagnostics"], json!([]));
+    c.finish();
+}
+
+#[test]
+fn nested_default_literals_check_each_resolved_record_independently() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    locked_project(c.dir.path());
+    fs::write(
+        c.dir.path().join("src/net.shiki"),
+        "pub struct Options { pub port: Int = 80 }\n",
+    )
+    .unwrap();
+    let src = r#"import net
+struct Config { net: net.Options, name: String, enabled: Bool = true }
+pub fn make() -> Config { Config { net: net.Options { .. }, name: "x", .. } }
+struct Box[T] { value: T, flag: Bool = false }
+struct Outer { b: Box[Int], name: String, enabled: Bool = true }
+pub fn wrap() -> Outer { Outer { b: Box[Int] { value: 1, .. }, name: "x", .. } }
+"#;
+    c.open(src);
+    assert_eq!(c.report(1)["diagnostics"], json!([]));
+    let missing = src.replace("value: 1, ..", "..");
+    c.change(2, &missing);
+    let report = c.report(2);
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{report}");
+    let error = &diagnostics[0];
+    assert_eq!(error["code"], "SHK-T002", "{error}");
+    assert!(
+        error["message"].as_str().unwrap().contains("'value'"),
+        "{error}"
+    );
+    assert_eq!(error["range"]["start"], pos(&missing, "Box[Int] { .. }"));
+    c.finish();
+}
+
+#[test]
+fn negation_on_the_next_line_does_not_turn_a_reference_into_a_macro() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    let src = "pub fn invert(a: Bool) -> Bool {\n  let c = a\n  !c\n}\n";
+    c.open(src);
+    assert_eq!(c.report(1)["diagnostics"], json!([]));
+    let decl = c.query("definition", src, "a\n");
+    assert_eq!(decl["range"]["start"], pos(src, "a: Bool"), "{decl}");
+    let refs = c.query("references", src, "a: Bool");
+    assert_eq!(refs.as_array().unwrap().len(), 2, "{refs}");
+    c.finish();
+}

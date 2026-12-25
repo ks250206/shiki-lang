@@ -143,6 +143,19 @@ pub struct EditorData {
     #[serde(default)]
     pub dependencies: Vec<Vec<(usize, usize, String)>>,
     pub facts: Vec<EditorFact>,
+    #[serde(default, rename = "defaultStructs")]
+    pub default_structs: Vec<DefaultStruct>,
+}
+
+/// A checked record literal with a bare spread. Field names refer to the
+/// nominal record declaration, independently of local shorthand bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultStruct {
+    pub span: SourceLoc,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub supplied: Vec<String>,
+    pub required: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

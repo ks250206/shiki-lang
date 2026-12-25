@@ -975,6 +975,38 @@ fn argument_facts(out: Array[String], mapper: SpanMapper, file: Int, arena: Arra
   result
 }
 
+// ADR 0111. Only record expressions with a bare spread request defaults.
+// Join the parser's keys to the inferred nominal type before mapping spans:
+// a shorthand use also resolves to a local, and patterns are not literals.
+fn default_structs(checked: infer.Checked, mapper: SpanMapper, tables: TypeNameTables) -> String {
+  let mut supplied: Map[Int, Array[String]] = Map.new()
+  for md in checked.g.modules {
+    if map_file(mapper, md.file) != 0 { continue }
+    for e in md.program.arena {
+      if let Syntax.Expr(ExprKind.Record(ast.RecordKind.DefaultStruct, _, _, keys)) = e.kind {
+        supplied = supplied.insert(resolve.packed(resolve.at(md.file, e.span)), keys)
+      }
+    }
+  }
+  if supplied.is_empty() {
+    return "[]"
+  }
+  let mut out: Array[String] = []
+  for (at, ty) in checked.types {
+    let keys = match supplied.get(resolve.packed(at)) { Some(k) => k, None => continue }
+    let name = match ty { types.Ty.TyNamed(n, _) => n, _ => continue }
+    let record = match checked.g.records.get(name) { Some(r) => r, None => continue }
+    let span = match map_loc(mapper, at) { Some(l) => l, None => continue }
+    let mut required: Array[String] = []
+    for field in record.source.fields {
+      if field.default_value.is_none() { required = required.push(quote(field.name.text)) }
+    }
+    let label = restore_type_names(types.show(ty), tables, span.file)
+    out = out.push("{\"span\":" + opt_loc_json(Some(span)) + ",\"type\":" + quote(label) + ",\"supplied\":" + list(keys.iter().map(quote).collect()) + ",\"required\":" + list(required) + "}")
+  }
+  list(out)
+}
+
 fn editor_facts(modules: Array[Module], mapper: SpanMapper, trees: Map[String, Program]) -> String {
   let mut out: Array[String] = []
   for md in modules {
@@ -1251,6 +1283,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
   let mut ref_groups: Array[(Loc, Array[Loc])] = []
 
   let mut facts = "[]"
+  let mut defaults = "[]"
   if syntax_broken {
     let fallback_mods = parse_fallback_modules(specialized, Set.new())
     if editor { facts = editor_facts(fallback_mods, req_mapper, Map.new()) }
@@ -1296,6 +1329,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
               Ok((fresh, problems)) => {
                 let checked = restore(fresh, old, hits)
                 if problems.is_empty() {
+                  if editor { defaults = default_structs(checked, mapper, tables) }
                   saved = Snapshot { path: paths[0], sources: specialized, trees, checked: Some(checked), reused: hits.len() }
                 }
                 symbols = extract_symbols(sources, specialized, checked.g.modules, mapper, Some(checked), tables).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
@@ -1370,7 +1404,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
   let extra = if editor {
     let mut dependencies: Array[String] = []
     for i in 1..<sources.len() { dependencies = dependencies.push(editor_tokens(sources[i].1)) }
-    ",\"editor\":{\"tokens\":" + editor_tokens(sources[0].1) + ",\"dependencies\":" + list(dependencies) + ",\"facts\":" + facts + "}"
+    ",\"editor\":{\"tokens\":" + editor_tokens(sources[0].1) + ",\"dependencies\":" + list(dependencies) + ",\"facts\":" + facts + ",\"defaultStructs\":" + defaults + "}"
   } else { "" }
   (true, "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json + extra + "}", saved)
 }

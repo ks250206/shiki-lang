@@ -138,6 +138,9 @@ impl Prefixes {
             }
         }
         if let Some(editor) = &mut result.editor {
+            for literal in &mut editor.default_structs {
+                span(&mut literal.span);
+            }
             for f in &mut editor.facts {
                 span(&mut f.span);
                 span(&mut f.parent);

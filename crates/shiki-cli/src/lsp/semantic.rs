@@ -297,7 +297,8 @@ impl Analysis {
                 };
                 let next = stream.peek().and_then(|t| text.get(t.0..t.1));
                 let label = next == Some(":") && matches!(prev, "{" | "," | "(");
-                let is_macro = macro_uses.contains(&site) || next == Some("!");
+                let is_macro = text[end..].starts_with('!')
+                    && (macro_uses.contains(&site) || next == Some("!"));
                 if kind == "identifier"
                     && !label
                     && (is_macro || !index.targets.contains_key(&site))
@@ -407,88 +408,30 @@ impl Analysis {
         Some(Value::Array(found))
     }
 
-    // ADR 0111. Inference resolves the supplied fields of a default
-    // literal but does not check omitted fields until lowering. Use those
-    // resolved identities and the declaration annotations, without lowering.
+    // ADR 0111. Use the supplied keys and required fields from the same
+    // checked literal. A shorthand field's reference points to a local.
     pub(super) fn missing_defaults(&self) -> Vec<shiki_compiler::stage2_query::AnalysisDiagnostic> {
         let mut errors = vec![];
-        let text = &self.request.modules[0].source;
-        if !text.contains("..") || !self.response.diagnostics.is_empty() {
+        let Some(editor) = &self.response.editor else {
+            return errors;
+        };
+        if !self.response.diagnostics.is_empty() {
             return errors;
         }
-        let mut braces = vec![];
-        let mut prev = "";
-        for &(s, e, ref kind) in self.tokens() {
-            if kind == "comment" {
-                continue;
-            }
-            let Some(word) = text.get(s..e) else { continue };
-            match word {
-                "{" => braces.push((s, BTreeSet::new())),
-                "}" => {
-                    let Some((open, fields)) = braces.pop() else {
-                        continue;
-                    };
-                    if prev != ".." {
-                        continue;
-                    }
-                    let Some(t) = self.response.types.iter().find(|t| {
-                        t.span.file == 0
-                            && t.span.end == e
-                            && t.span.start < open
-                            && self.text(t.span).is_some_and(|s| !s.starts_with('{'))
-                    }) else {
-                        continue;
-                    };
-                    let Some(&record) = self
-                        .index
-                        .targets
-                        .get(&entry(t.span.start, text[..open].trim_end().len()))
-                    else {
-                        continue;
-                    };
-                    if self.kind(record) != "struct" {
-                        continue;
-                    }
-                    for f in self
-                        .facts()
-                        .iter()
-                        .filter(|f| f.kind == "field" && f.parent == record)
-                    {
-                        let Some(ty) = self.index.annotations.get(&f.span) else {
-                            continue;
-                        };
-                        let source = &self.request.modules[ty.file].source;
-                        if fields.contains(&f.span)
-                            || source[ty.end..].trim_start().starts_with('=')
-                        {
-                            continue;
-                        }
-                        let name = self.text(f.span).unwrap_or_default();
-                        errors.push(shiki_compiler::stage2_query::AnalysisDiagnostic {
-                            severity: "error".into(),
-                            code: "SHK-T002".into(),
-                            message: format!(
-                                "missing required field '{name}' of {} (no default value declared)",
-                                t.ty
-                            ),
-                            span: Some(t.span),
-                            related: vec![],
-                            suggested_fixes: vec![],
-                        });
-                        break;
-                    }
-                }
-                _ if let Some((_, fields)) = braces.last_mut()
-                    && matches!(prev, "{" | ",")
-                    && let Some(&decl) = self.index.targets.get(&entry(s, e)) =>
-                {
-                    fields.insert(decl);
-                }
-                _ => (),
-            }
-            if word != "," || prev != ".." {
-                prev = word;
+        for literal in &editor.default_structs {
+            let supplied: BTreeSet<_> = literal.supplied.iter().collect();
+            if let Some(name) = literal.required.iter().find(|key| !supplied.contains(*key)) {
+                errors.push(shiki_compiler::stage2_query::AnalysisDiagnostic {
+                    severity: "error".into(),
+                    code: "SHK-T002".into(),
+                    message: format!(
+                        "missing required field '{name}' of {} (no default value declared)",
+                        literal.ty
+                    ),
+                    span: Some(literal.span),
+                    related: vec![],
+                    suggested_fixes: vec![],
+                });
             }
         }
         errors
@@ -783,7 +726,7 @@ impl Analysis {
                     let token = |i| tokens.get(i).and_then(|&(s, e, _)| text.get(s..e));
                     let member = i > 0 && token(i - 1) == Some(".");
                     match token(i + 1) {
-                        Some("!") => "macro",
+                        Some("!") if tokens[i + 1].0 == end => "macro",
                         Some("(") if member => "method",
                         Some("(") => "function",
                         _ if member => "property",
