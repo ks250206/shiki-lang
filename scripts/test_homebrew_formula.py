@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -173,7 +174,11 @@ class HomebrewFormulaTests(unittest.TestCase):
             candidates = tmp_path / "candidates"
             candidates.mkdir()
             vsix = tmp_path / "shiki-lang.vsix"
-            vsix.write_bytes(b"vsix-bytes")
+            with zipfile.ZipFile(vsix, "w") as archive:
+                archive.writestr(
+                    "extension/package.json",
+                    json.dumps({"name": "shiki-lang", "version": version}),
+                )
 
             expected_hashes = {}
             for target in release_tag.RELEASE_TARGETS:

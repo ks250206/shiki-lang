@@ -429,6 +429,9 @@ fn workspace_rejects_invalid_structures_unknown_member_and_outside_workspace() {
         &["build", "--workspace"][..],
         &["run", "--workspace"][..],
         &["lock", "--workspace"][..],
+        &["cache", "--workspace"][..],
+        &["cache", "info", "--workspace"][..],
+        &["cache", "clean", "-p", "foo"][..],
     ] {
         let out = shiki(&solo.path().join("app"), args);
         assert_eq!(
@@ -1221,6 +1224,9 @@ fn workspace_round1_edge_cases_selectors_reports_cycles_symlinks_and_unsupported
         &["add", "foo", "-p", "bar"][..],
         &["run", "--workspace"][..],
         &["lock", "--workspace"][..],
+        &["cache", "--workspace"][..],
+        &["cache", "info", "--workspace"][..],
+        &["cache", "clean", "-p", "foo"][..],
     ] {
         let out = shiki(&solo, args);
         assert_eq!(
@@ -1670,11 +1676,23 @@ fn workspace_fmt_json_uses_stage2_formatter_for_stage2_syntax_parity() {
     )
     .unwrap();
 
-    // Stage 2 array spread syntax (`[1, ...xs]`) is rejected by Stage 0's frozen parser.
-    let unformatted_a = "pub fn spread_a(xs:Array[Int])->Array[Int]{[1,...xs]}\n";
-    let unformatted_b = "pub fn spread_b(ys:Array[Int])->Array[Int]{[2,...ys]}\n";
+    // Canonical Stage 2 array spread syntax (`[1, ..xs]`) is rejected by Stage 0's frozen parser.
+    let unformatted_a = "pub fn spread_a(xs:Array[Int])->Array[Int]{[1,..xs]}\n";
+    let unformatted_b = "pub fn spread_b(ys:Array[Int])->Array[Int]{[2,..ys]}\n";
     create_lib_member(&ws, "pkg-a", "pkg-a", "", unformatted_a);
     create_lib_member(&ws, "pkg-b", "pkg-b", "", unformatted_b);
+
+    // Confirm Stage 0's frozen parser rejects canonical Stage 2 `..xs` spread syntax.
+    let stage0_chk = shiki(
+        &ws,
+        &["fmt", "--frontend", "stage0", "--workspace", "--check"],
+    );
+    assert_eq!(stage0_chk.status.code(), Some(1));
+    assert!(
+        text(&stage0_chk.stderr).contains("error[SHK-P"),
+        "expected Stage 0 syntax error for Stage 2 array spread `..xs`: {}",
+        text(&stage0_chk.stderr)
+    );
 
     // If Stage 2 is not embedded in this binary, supply a tiny SHIKI_STAGE2_BIN helper
     // implementing Stage 2's exact `format-host` and `fmt [--check]` protocol so the
@@ -1688,7 +1706,7 @@ from pathlib import Path
 def fmt_src(src: str) -> str:
     # Canonicalize Stage 2 array-spread test fixtures deterministically.
     out = src.replace(":Array[Int])->Array[Int]{[", ": Array[Int]) -> Array[Int] {\n  [")
-    out = out.replace(",...", ", ...")
+    out = out.replace(",..", ", ..")
     out = out.replace("]}\n", "]\n}\n")
     return out
 
@@ -1799,8 +1817,8 @@ sys.exit(2)
     );
     let formatted_a = fs::read_to_string(ws.join("pkg-a/src/lib.shiki")).unwrap();
     let formatted_b = fs::read_to_string(ws.join("pkg-b/src/lib.shiki")).unwrap();
-    assert!(formatted_a.contains("...xs"), "{formatted_a}");
-    assert!(formatted_b.contains("...ys"), "{formatted_b}");
+    assert!(formatted_a.contains("..xs"), "{formatted_a}");
+    assert!(formatted_b.contains("..ys"), "{formatted_b}");
 
     // 3. Parity check: both `fmt --workspace --check` and `fmt --workspace --check --format json` now pass!
     let post_txt = run_stage2(&["fmt", "--workspace", "--check"]);

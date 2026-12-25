@@ -444,7 +444,7 @@ impl<'a> Graph<'a> {
             if bundle.encode(&path).ok().as_deref() != Some(bytes.as_slice()) {
                 continue;
             }
-            let Ok(doc) = bundle::registry_manifest(&bundle.manifest, &path) else {
+            let Ok((doc, _)) = bundle::registry_manifest(&bundle.manifest, &path) else {
                 continue;
             };
             let pkg = &doc["package"];
