@@ -512,6 +512,31 @@ fn main() effects { Console } {
     assert_parity("associated types", &source, stdout, None);
 }
 
+/// A bound that names an instance of a generic trait (ADR 0161) selects it
+/// also where the signature has a generic effect.
+#[test]
+fn bounds_hold_beside_generic_effects() {
+    let source = with_store(
+        r#"trait Mark[T] { fn mark(self: Self) -> T }
+struct P { x: Int }
+impl Mark[Int] for P { fn mark(self: Self) -> Int { self.x } }
+impl Mark[String] for P { fn mark(self: Self) -> String { "p" } }
+fn need[X: Mark[Int]](x: X) -> Int effects { Store[Int] } {
+  Store[Int].put(x.mark())
+  Store[Int].get()
+}
+fn go[Y: Mark[String] + Mark[Int]](y: Y) -> Int effects { Store[Int] } { need(y) }
+fn main() effects { Console } {
+  println(Store[Int].handle(fn() effects { Store[Int] } { need(P { x: 7 }) + go(P { x: 8 }) }, {
+    get: fn() { 3 },
+    put: fn(v: Int) effects { Console } { println(v) },
+  }))
+}
+"#,
+    );
+    assert_parity("bounds", &source, "7\n8\n6\n", None);
+}
+
 /// Function types in the signature of an operation, also where they are the
 /// only use of an instance of another effect.
 #[test]
@@ -701,6 +726,24 @@ const REJECTED: &[(&str, &str, &str, &str)] = &[
         "trait Source {\n  type Item\n}\nfn f[S](s: S) effects { Store[S.Item] } {}\nfn g() effects { Store[Int] } { f(1) }\nfn main() {}\n",
         "SHK-T007",
         "has no associated type 'Item'",
+    ),
+    (
+        "another instance of a trait than the bound",
+        "trait Mark[T] { fn mark(self: Self) -> T }\nstruct P { x: Int }\nimpl Mark[String] for P { fn mark(self: Self) -> String { \"s\" } }\nfn need[X: Mark[Int]](x: X) effects { Store[Int] } {}\nfn g() effects { Store[Int] } { need(P { x: 1 }) }\nfn main() {}\n",
+        "SHK-T007",
+        "P does not implement Mark[Int]",
+    ),
+    (
+        "another instance of a trait than the bound of a generic caller",
+        "trait Mark[T] { fn mark(self: Self) -> T }\nfn need[X: Mark[Int]](x: X) effects { Store[Int] } {}\nfn g[Y: Mark[String]](y: Y) effects { Store[Int] } { need(y) }\nfn main() {}\n",
+        "SHK-T007",
+        "Y does not implement Mark[Int]",
+    ),
+    (
+        "another associated type than the bound",
+        "trait Source {\n  type Item\n}\nstruct S { n: Int }\nimpl Source for S {\n  type Item = Int\n}\nfn f[A: Source[Item = String]](a: A) effects { Store[Int] } {}\nfn g() effects { Store[Int] } { f(S { n: 1 }) }\nfn main() {}\n",
+        "SHK-T007",
+        "Source.Item of S is Int, but a bound requires Source[Item = String]",
     ),
     (
         "another associated type than the effect",

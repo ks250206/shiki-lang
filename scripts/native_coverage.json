@@ -94,9 +94,9 @@
   "conformance/standard-traits.shiki#4a05937d7a": {
    "status": "assigned_issue",
    "issue": "#591",
-   "reason": "the associated type T.Output of an operator bound when T is String",
+   "reason": "the associated type T.Error of a Parse bound when T is a built-in type",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 unsupported Core String.Output"
+   "diagnostic": "SHK-B001 unsupported Core T.Error"
   },
   "conformance/std-api-additions.shiki#b877e4d363": {
    "status": "assigned_issue",

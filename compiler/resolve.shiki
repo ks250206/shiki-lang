@@ -3169,11 +3169,14 @@ fn method_bounds(g: Globals, m: Int, i: ast.Impl, home: Int, req: ast.Prototype,
     if !own.contains(p.name.text) { continue }
     for eq in p.equations {
       let ty = lower(g, m, actual_names, eq.ty)?
+      let instance = lower_all(g, m, actual_names, eq.arguments)?
       let mut found = false
       for q in req.generics {
         if q.name.text != p.name.text { continue }
         for e in q.equations {
-          if e.item.text == eq.item.text && types.substitute(lower(g, home, names.concat(own), e.ty)?, names, values) == ty { found = true }
+          if e.item.text != eq.item.text || canonical(g, home, e.interface.text) != canonical(g, m, eq.interface.text) { continue }
+          let declared = lower_all(g, home, names.concat(own), e.arguments)?.iter().map(fn(t: Ty) { types.substitute(t, names, values) }).collect()
+          if declared == instance && types.substitute(lower(g, home, names.concat(own), e.ty)?, names, values) == ty { found = true }
         }
       }
       if !found {

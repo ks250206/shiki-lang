@@ -159,7 +159,9 @@ pub struct Span { pub start: Int, pub end: Int }
 pub struct Name { pub text: String, pub span: Span }
 pub enum Visibility { Private, Package, Public }
 pub struct Attribute { pub span: Span, pub name: Name, pub arguments: Array[Name] }
-pub struct Equation { pub interface: Name, pub item: Name, pub ty: TypeExpr }
+// `Out = Int` in the bound `Swap[Int, Out = Int]`. `arguments` tell which
+// instance of a generic trait the equation is about.
+pub struct Equation { pub interface: Name, pub arguments: Array[TypeExpr], pub item: Name, pub ty: TypeExpr }
 pub struct TypeParam { pub equations: Array[Equation], pub name: Name, pub constant: Bool, pub bounds: Array[TypeExpr] }
 // `inherited`: a supertrait of a bound that the source writes (ADR 0395).
 pub struct WhereBound { pub param: Name, pub bound: TypeExpr, pub inherited: Bool }

@@ -392,6 +392,143 @@ fn main() effects { Console } {
     );
 }
 
+/// `Use` has a bounded method, which only Stage 2 compiles. Without it the
+/// Stage 0 lowering takes the program for wasm-gc and rejects equations.
+const SWAP: &str = r#"trait Swap[T] {
+  type Out
+  fn swap(self: Self, x: T) -> Self.Out
+}
+struct P { x: Int }
+impl Swap[Int] for P {
+  type Out = Int
+  fn swap(self: Self, x: Int) -> Int { x + self.x }
+}
+impl Swap[String] for P {
+  type Out = String
+  fn swap(self: Self, x: String) -> String { x + "!" }
+}
+trait Use {
+  fn int[X: Swap[Int, Out = Int] + Swap[String]](self: Self, x: X) -> Int
+}
+struct Q { k: Int }
+impl Use for Q {
+  fn int[X: Swap[String] + Swap[Int, Out = Int]](self: Self, x: X) -> Int { Swap[Int].swap(x, self.k) }
+}
+"#;
+
+/// Each equation belongs to the instance that its bound names, in whichever
+/// order the bounds stand (ADR 0149, ADR 0161).
+#[test]
+fn equations_of_two_instances_do_not_depend_on_their_order() {
+    let Some(case) = Case::new() else { return };
+    for (name, bounds) in [
+        (
+            "int-first",
+            "Swap[Int, Out = Int] + Swap[String, Out = String]",
+        ),
+        (
+            "string-first",
+            "Swap[String, Out = String] + Swap[Int, Out = Int]",
+        ),
+    ] {
+        case.prints(
+            name,
+            &format!(
+                r#"{SWAP}fn first[X: {bounds}](x: X) -> Int {{ Swap[Int].swap(x, 1) }}
+fn second[X: {bounds}](x: X) -> String {{ Swap[String].swap(x, "s") }}
+fn both[X: {bounds}](x: X) -> (Int, String) {{ (first(x), second(x)) }}
+fn main() effects {{ Console }} {{
+  println(first(P {{ x: 2 }}))
+  println(second(P {{ x: 2 }}))
+  println(both(P {{ x: 3 }}))
+  println(Q {{ k: 4 }}.int(P {{ x: 5 }}))
+}}
+"#
+            ),
+            "3\ns!\n(4, \"s!\")\n9\n",
+        );
+        case.rejects(
+            name,
+            &format!(
+                "{SWAP}fn f[X: {bounds}](x: X) -> Int {{ Swap[String].swap(x, \"s\") }}\nfn main() {{}}\n"
+            ),
+            &["SHK-T001", "expected Int, found String"],
+        );
+    }
+}
+
+/// The type of a call must have the associated types that the bounds require.
+/// The bounds of a generic caller answer for its own parameters (ADR 0149).
+#[test]
+fn a_mismatched_associated_type_does_not_meet_an_equation() {
+    let Some(case) = Case::new() else { return };
+    let wants = "fn f[X: Swap[Int, Out = String]](x: X) -> String { Swap[Int].swap(x, 1) }\n";
+    let wrong = "Swap[Int].Out of P is Int, but a bound requires Swap[Int, Out = String]";
+    for (name, rest, message) in [
+        ("call", "fn main() { let _ = f(P { x: 1 }) }\n", wrong),
+        (
+            "function value",
+            "fn main() {\n  let g: fn(P) -> String = f\n  let _ = g(P { x: 1 })\n}\n",
+            wrong,
+        ),
+        (
+            "method",
+            "impl Q { fn go[X: Swap[Int, Out = String]](self: Self, x: X) {} }\nfn main() { Q { k: 1 }.go(P { x: 1 }) }\n",
+            wrong,
+        ),
+        (
+            "trait method",
+            "trait Go { fn go[X: Swap[Int, Out = String]](self: Self, x: X) }\nfn g[U: Go](u: U) { u.go(P { x: 1 }) }\nfn main() {}\n",
+            wrong,
+        ),
+        (
+            "generic caller",
+            "fn g[X: Swap[Int]](x: X) -> String { f(x) }\nfn main() {}\n",
+            "Swap[Int].Out of X is X.Out, but a bound requires Swap[Int, Out = String]",
+        ),
+        (
+            "caller with another equation",
+            "fn g[X: Swap[Int, Out = Int] + Swap[String, Out = String]](x: X) -> String { f(x) }\nfn main() {}\n",
+            "Swap[Int].Out of X is Int, but a bound requires Swap[Int, Out = String]",
+        ),
+        (
+            "operator",
+            "struct M { v: Int }\nimpl Add for M {\n  type Output = Int\n  fn add(self: Self, o: Self) -> Int { self.v + o.v }\n}\nfn total[T: Add[T, Output = T]](a: T, b: T) -> T { a + b }\nfn main() { let _ = total(M { v: 1 }, M { v: 2 }) }\n",
+            "Add.Output of M is Int, but a bound requires Add[Output = M]",
+        ),
+        (
+            "ambiguous result",
+            "fn g[X: Swap[Int] + Swap[String]](x: X) -> X.Out { Swap[Int].swap(x, 1) }\nfn main() { let _ = g(P { x: 1 }) }\n",
+            "ambiguous associated type 'Out' of P",
+        ),
+        (
+            "unknown associated type",
+            "fn g[X: Swap[Int, Nope = Int]](x: X) {}\nfn main() {}\n",
+            "Swap[Int] has no associated type Nope",
+        ),
+    ] {
+        case.rejects(
+            name,
+            &format!("{SWAP}{wants}{rest}"),
+            &["SHK-T007", message],
+        );
+    }
+    case.prints(
+        "met",
+        &format!(
+            r#"{SWAP}fn f[R, X: Swap[Int, Out = R]](x: X) -> R {{ Swap[Int].swap(x, 1) }}
+fn g[X: Swap[Int, Out = Int]](x: X) -> Int {{ f(x) }}
+fn total[T: Add[T, Output = T]](a: T, b: T) -> T {{ a + b }}
+fn main() effects {{ Console }} {{
+  println(f(P {{ x: 1 }}) + g(P {{ x: 2 }}))
+  println((total(1, 2), total("a", "b")))
+}}
+"#
+        ),
+        "5\n(3, \"ab\")\n",
+    );
+}
+
 #[test]
 fn one_type_can_implement_several_instances_of_a_trait() {
     let Some(case) = Case::new() else { return };

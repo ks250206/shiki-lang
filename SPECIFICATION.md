@@ -1065,6 +1065,11 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | --- | --- |
 | [ADR 0387](specification/0387-plot-export-fonts-and-primitives.md) | `std.plot.export` の文字列の実測・複数書体・代替書体 |
 | [ADR 0388](specification/0388-plot-accessors-limits-mathtext-preview.md) | 作図の読み出し・上限・欠損とクリップ・数式ラベル・対話プレビューの設計 |
+
+### v0.11.0 の標準ライブラリ（#760・#763）の設計記録
+
+| ADR | 項目 |
+| --- | --- |
 | [ADR 0391](specification/0391-interval-elementary-and-set-ops.md) | `std.exact.Interval` の初等関数と区間集合演算 |
 | [ADR 0392](specification/0392-http-server-extensions.md) | HTTP サーバーの拡張（同じポートでの WebSocket 昇格、接続元アドレス、上限の設定、応答の時間切れ） |
 

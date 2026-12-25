@@ -242,6 +242,42 @@ fn explicit_const_arguments_and_direct_dyn_dispatch() {
   assert check_package([("@", generic + " fn f(v: dyn Id) -> Int { v.id(42) }")]).is_ok()
 }
 
+// ADR 0149: an equation is about the instance that its bound names, and the
+// types of a call must satisfy it.
+@test
+fn associated_type_equations_hold_for_one_instance() {
+  let swap = "trait Swap[T] { type Out\n fn swap(self: Self, x: T) -> Self.Out }\nstruct P {}\nimpl Swap[Int] for P { type Out = Int\n fn swap(self: Self, x: Int) -> Int { x } }\nimpl Swap[String] for P { type Out = String\n fn swap(self: Self, x: String) -> String { x } }\n"
+  let failure = fn(rest: String) { match check_package([("@", swap + rest)]) { Ok(_) => "", Err(p) => p.code + " " + p.message } }
+  let bounds = ["Swap[Int, Out = Int] + Swap[String, Out = String]", "Swap[String, Out = String] + Swap[Int, Out = Int]"]
+  for b in bounds {
+    assert failure("fn f[X: " + b + "](x: X) -> String { Swap[String].swap(x, \"s\") }\nfn g[X: " + b + "](x: X) -> Int { Swap[Int].swap(x, 1) + f(x).len() }\nfn h() -> Int { g(P {}) }") == ""
+    assert failure("fn f[X: " + b + "](x: X) -> Int { Swap[String].swap(x, \"s\") }") == "SHK-T001 expected Int, found String"
+  }
+  let wrong = "SHK-T007 Swap[Int].Out of P is Int, but a bound requires Swap[Int, Out = String]"
+  let f = "fn f[X: Swap[Int, Out = String]](x: X) -> String { Swap[Int].swap(x, 1) }\n"
+  assert failure(f + "fn g() -> String { f(P {}) }") == wrong
+  assert failure(f + "fn g() -> String { let h: fn(P) -> String = f\n h(P {}) }") == wrong
+  assert failure("struct Q {}\nimpl Q { fn f[X: Swap[Int, Out = String]](self: Self, x: X) {} }\nfn g() { Q {}.f(P {}) }") == wrong
+  assert failure("trait Use { fn f[X: Swap[Int, Out = String]](self: Self, x: X) }\nfn g[U: Use](u: U) { u.f(P {}) }") == wrong
+  assert failure(f + "fn g[X: Swap[Int]](x: X) -> String { f(x) }").starts_with("SHK-T007 Swap[Int].Out of X is X.Out, but")
+  assert failure(f + "fn g[X: Swap[Int, Out = String]](x: X) -> String { f(x) }") == ""
+  assert failure("fn f[R, X: Swap[Int, Out = R]](x: X) -> R { Swap[Int].swap(x, 1) }\nfn g() -> Int { f(P {}) }") == ""
+  assert failure("fn f[X: Swap[Int, Nope = Int]](x: X) {}") == "SHK-T007 Swap[Int] has no associated type Nope"
+  assert failure("fn f[X: Swap[Int] + Swap[String]](x: X) -> X.Out { Swap[Int].swap(x, 1) }\nfn g() -> Int { f(P {}) }").starts_with("SHK-T007 ambiguous associated type 'Out' of P")
+  // While `T` is open, no single equation answers for `X`.
+  let open = "fn f[T, X: Swap[T]](x: X, t: fn() -> T) -> X.Out { Swap[T].swap(x, t()) }\n"
+  assert failure(open + "fn g[X: Swap[Int, Out = Int] + Swap[String]](x: X) -> Int { f(x, fn() { \"s\" }) }").starts_with("SHK-T001 expected Int, found X.Out")
+  assert failure(open + "fn g[X: Swap[Int, Out = Int] + Swap[String]](x: X) -> Int { f(x, fn() { 1 }) }") == ""
+  let user = "trait Use { fn f[X: Swap[Int, Out = Int] + Swap[String]](self: Self, x: X) }\nstruct Q {}\n"
+  assert failure(user + "impl Use for Q { fn f[X: Swap[Int] + Swap[String, Out = Int]](self: Self, x: X) {} }").starts_with("SHK-T007 method 'f' requires X.Out = Int")
+  // The bounds of a function with a generic effect hold like any other.
+  let mark = "trait Mark[T] { fn mark(self: Self) -> T }\nimpl Mark[String] for P { fn mark(self: Self) -> String { \"s\" } }\neffect Trace[T] { fn trace(v: T) }\n"
+  let need = mark + "fn need[X: Mark[Int]](x: X) effects { Trace[Int] } { Trace[Int].trace(x.mark()) }\nfn g() effects { Trace[Int] } { need(P {}) }\n"
+  assert failure(need) == "SHK-T007 P does not implement Mark[Int]"
+  assert failure(need + "impl Mark[Int] for P { fn mark(self: Self) -> Int { 1 } }") == ""
+  assert failure("effect Trace[T] { fn trace(v: T) }\nfn need[X: Swap[Int, Out = String]](x: X) effects { Trace[Int] } {}\nfn g() effects { Trace[Int] } { need(P {}) }") == wrong
+}
+
 @test
 fn checks_imports_and_visibility() {
   let geo = ("geo", "module geo\npub fn origin() -> Int { 0 }\nfn hidden() -> Int { 1 }\n")
