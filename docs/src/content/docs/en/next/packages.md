@@ -61,10 +61,17 @@ shiki build --workspace --target js
 # Target specific members (repeatable or comma-separated)
 shiki test -p core-lib
 shiki check -p core-lib -p cli-app
+shiki check --workspace -p core-lib       # --workspace with -p filters to the selected member(s)
+shiki check --workspace ./path/to/ws      # discover the workspace starting from DIRECTORY
 ```
 
-- **Supported commands & defaults**: `fmt`, `check`, `lint`, `test`, `doc`, and `build` accept `--workspace` and `-p <member>` / `--package <member>`. Running any of these 6 commands in a virtual workspace root without an explicit path defaults to workspace execution.
-- **Deterministic order & strict validation**: Members run in deterministic topological order (dependencies before dependents, breaking ties lexicographically by package name and normalized path). Paths escaping the workspace root (via `..` or symlinks), duplicate member paths, package name collisions, nested `[workspace]` tables inside members, missing manifests, and inter-member cycles are rejected.
-- **Per-member `shiki.lock` & version-drift reporting**: Each member retains its own independent `shiki.lock` (lock schema 1), and flags such as `--locked`, `--offline`, `--check`, `--fix`, `--target`, and `--format json` propagate to every selected member. When two or more members pin the same external registry or Git dependency at differing versions or commit SHAs, Shiki reports the version drift clearly on stderr (or in the structured `versionDrift` JSON field without corrupting JSON output).
+- **Supported commands & defaults**: `fmt`, `check`, `lint`, `test`, `doc`, and `build` accept `--workspace` and `-p <member>` / `--package <member>`. Running any of these 6 commands in a virtual workspace root without an explicit path defaults to workspace execution. Passing `--workspace` or `-p` to unsupported commands exits with code 2.
+- **Flag & path combination semantics**:
+  - `--workspace -p a` (or `--workspace --package=a`): activates workspace mode and filters execution to member `a`.
+  - `--workspace DIRECTORY` / `-p a DIRECTORY`: discovers the workspace root starting from `DIRECTORY` (and its ancestors).
+  - Explicit file paths (e.g. `shiki check --workspace src/main.shiki`) are rejected with exit code 2.
+  - Shared single-file output flags (`-o` for `build`, `--junit` and `--coverage-lcov` for `test`) are rejected with exit code 2 when more than one member is selected; select a single member with `-p <member>` to use them.
+- **Deterministic order & strict validation**: Members run in deterministic topological order (dependencies before dependents, breaking ties lexicographically by package name and normalized path). Empty `members = []` (including on hybrid roots), paths escaping the workspace root (via `..` or symlinks), duplicate member paths, package name collisions, nested `[workspace]` tables inside members, missing manifests, and direct or indirect inter-member cycles are rejected.
+- **Per-member `shiki.lock` & version-drift reporting**: Each member retains its own independent `shiki.lock` (lock schema 1), and flags such as `--locked`, `--offline`, `--check`, `--fix`, `--target`, and `--format json` propagate to every selected member. In `--format json` mode, all 6 workspace commands emit a single valid JSON document on stdout with empty stderr. When two or more members resolve the same external registry or Git dependency to differing coordinate sets (whether from `shiki.lock` or non-persisting resolution of unlocked members), Shiki reports the version drift clearly on stderr (or in the structured `versionDrift` JSON field without corrupting JSON output).
 
 See also [Project Setup & Complete Toolchain Guide](../../guide/getting-started/).

@@ -158,6 +158,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
     }
+    opts.pkg_opts.json = opts.json;
     if let Some(path) = &opts.policy {
         if opts.targets.as_deref() != Some("wasip2")
             && (opts.targets.as_deref() != Some("wasm") || crate::frontend::primary() != "stage2")
@@ -367,7 +368,7 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
         Ok(selected) => selected,
         Err(msg) => return usage_error_maybe_json(&msg, opts.json),
     };
-    let drifts = ws.version_drift();
+    let drifts = ws.version_drift(&opts.pkg_opts);
     let mut seen_warnings: HashSet<package::ManifestWarning> = HashSet::new();
     if !opts.json {
         for w in &ws.warnings {

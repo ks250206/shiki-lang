@@ -448,12 +448,16 @@ pub fn compile(
     }
     crate::pipeline::published("direct", files[1].1.len());
     if json {
-        println!(
-            "{}",
-            json!({"schemaVersion":1,"compilerVersion":env!("CARGO_PKG_VERSION"),
-            "backend":"js","target":"esm","exports":module.exports,"typescript":package,
-            "file":path,"sha256":format!("{:x}",Sha256::digest(files[1].1.as_bytes()))})
-        );
+        crate::emit_build_json(json!({
+            "schemaVersion": 1,
+            "compilerVersion": env!("CARGO_PKG_VERSION"),
+            "backend": "js",
+            "target": "esm",
+            "exports": module.exports,
+            "typescript": package,
+            "file": path,
+            "sha256": format!("{:x}", Sha256::digest(files[1].1.as_bytes()))
+        }));
     } else {
         println!("{}", path.display());
     }

@@ -221,14 +221,26 @@ fn workspace_all_six_commands_and_package_filtering() {
 
     let test_json = shiki(&ws, &["test", "--workspace", "--format=json"]);
     assert!(test_json.status.success(), "{}", text(&test_json.stderr));
+    assert!(
+        test_json.stderr.is_empty(),
+        "test --workspace --format json stderr must be empty: {}",
+        text(&test_json.stderr)
+    );
     let test_stdout: Value = serde_json::from_slice(&test_json.stdout).unwrap();
     assert_eq!(test_stdout["command"], "test");
+    assert_eq!(test_stdout["workspace"], true);
     assert_eq!(test_stdout["status"], "ok");
-    // Every stderr line in JSON mode must be valid JSON (no plain-text corruption).
-    for line in text(&test_json.stderr).lines() {
-        let _: Value = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("corrupt JSON stderr line '{line}': {e}"));
-    }
+    assert_eq!(test_stdout["members"][0]["tests"]["passed"], 1);
+    assert_eq!(test_stdout["members"][1]["tests"]["passed"], 2);
+
+    // fmt --workspace --check --format json produces a single valid JSON document on stdout with empty stderr.
+    let fmt_json = shiki(&ws, &["fmt", "--workspace", "--check", "--format", "json"]);
+    assert!(fmt_json.status.success(), "{}", text(&fmt_json.stderr));
+    assert!(fmt_json.stderr.is_empty(), "{}", text(&fmt_json.stderr));
+    let fmt_val: Value = serde_json::from_slice(&fmt_json.stdout).unwrap();
+    assert_eq!(fmt_val["command"], "fmt");
+    assert_eq!(fmt_val["workspace"], true);
+    assert_eq!(fmt_val["status"], "ok");
 
     // 5. doc (--workspace, --format json, -p)
     let doc_ok = shiki(&ws, &["doc", "--workspace"]);
@@ -267,16 +279,23 @@ fn workspace_all_six_commands_and_package_filtering() {
         &["build", "--workspace", "--target", "js", "--format", "json"],
     );
     assert!(build_json.status.success(), "{}", text(&build_json.stderr));
-    assert!(build_json.stderr.is_empty(), "{}", text(&build_json.stderr));
-    let lines: Vec<Value> = text(&build_json.stdout)
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad JSON '{l}': {e}")))
-        .collect();
-    assert!(lines.len() >= 3, "{lines:?}");
-    let last = lines.last().unwrap();
-    assert_eq!(last["command"], "build");
-    assert_eq!(last["workspace"], true);
-    assert_eq!(last["status"], "ok");
+    assert!(
+        build_json.stderr.is_empty(),
+        "build --workspace --format json stderr must be empty: {}",
+        text(&build_json.stderr)
+    );
+    let build_val: Value = serde_json::from_slice(&build_json.stdout).unwrap_or_else(|e| {
+        panic!(
+            "build --workspace --format json must be a single valid JSON doc: {e}\n{}",
+            text(&build_json.stdout)
+        )
+    });
+    assert_eq!(build_val["command"], "build");
+    assert_eq!(build_val["workspace"], true);
+    assert_eq!(build_val["status"], "ok");
+    assert_eq!(build_val["members"].as_array().unwrap().len(), 2);
+    assert_eq!(build_val["members"][0]["artifacts"][0]["backend"], "js");
+    assert_eq!(build_val["members"][1]["artifacts"][0]["backend"], "js");
 
     // Multi-member -o is rejected with exit 2; single-member -p with -o succeeds.
     let bad_out = shiki(
@@ -299,7 +318,8 @@ fn workspace_all_six_commands_and_package_filtering() {
     assert!(single_out.status.success(), "{}", text(&single_out.stderr));
     assert!(ws.join("custom.js").is_file());
 
-    // Failure in one member produces non-zero exit code and names the failed member.
+    // Failure in one member produces non-zero exit code, names the failed member,
+    // and keeps `--format json` as ONE single valid JSON document on stdout with empty stderr.
     fs::write(&app_file, "fn main() {\n  let x: Int = \"oops\"\n}\n").unwrap();
     let fail_chk = shiki(&ws, &["check", "--workspace"]);
     assert_eq!(fail_chk.status.code(), Some(1));
@@ -310,13 +330,19 @@ fn workspace_all_six_commands_and_package_filtering() {
     );
     let fail_json = shiki(&ws, &["check", "--workspace", "--format", "json"]);
     assert_eq!(fail_json.status.code(), Some(1));
+    assert!(
+        fail_json.stderr.is_empty(),
+        "workspace JSON failure stderr must be empty: {}",
+        text(&fail_json.stderr)
+    );
     let fail_stdout: Value = serde_json::from_slice(&fail_json.stdout).unwrap();
     assert_eq!(fail_stdout["status"], "failed");
     assert_eq!(fail_stdout["members"][0]["status"], "ok");
     assert_eq!(fail_stdout["members"][1]["status"], "failed");
-    // Stderr diagnostic must still be valid JSON without plain-text lines.
-    let fail_diag: Value = serde_json::from_slice(&fail_json.stderr).unwrap();
-    assert_eq!(fail_diag["code"], "SHK-T001");
+    assert_eq!(
+        fail_stdout["members"][1]["diagnostics"][0]["code"],
+        "SHK-T001"
+    );
 }
 
 #[test]
@@ -842,4 +868,626 @@ fn workspace_reports_cross_member_registry_and_git_version_drift() {
     assert!(lint_json.stderr.is_empty(), "{}", text(&lint_json.stderr));
     let lint_val: Value = serde_json::from_slice(&lint_json.stdout).unwrap();
     assert_eq!(lint_val["versionDrift"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn fmt_empty_directory_does_not_rewrite_current_package_src() {
+    let dir = tempdir().unwrap();
+    let pkg = dir.path().join("app");
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::create_dir_all(pkg.join("empty-dir")).unwrap();
+    fs::write(
+        pkg.join("shiki.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    let unformatted = "fn main(){let x=1+2;let _=x}\n";
+    let main_file = pkg.join("src/main.shiki");
+    fs::write(&main_file, unformatted).unwrap();
+
+    let out = shiki(&pkg, &["fmt", "empty-dir"]);
+    assert!(!out.status.success(), "formatting an empty dir must fail");
+    assert_eq!(
+        fs::read_to_string(&main_file).unwrap(),
+        unformatted,
+        "explicit empty directory must NOT fall back to formatting current package's src/"
+    );
+}
+
+#[test]
+fn workspace_json_single_document_on_multi_member_failures_test_output_and_lock_refresh() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("shiki.toml"),
+        "[workspace]\nmembers = [\"pkg-a\", \"pkg-b\"]\n",
+    )
+    .unwrap();
+
+    // 1. Failing tests with Console stdout output in BOTH members must still emit ONE valid JSON doc on stdout and empty stderr!
+    create_lib_member(
+        &ws,
+        "pkg-a",
+        "pkg-a",
+        "",
+        "pub fn a() -> Int { 1 }\n\n@test fn fail_a() effects { Console } {\n  println(\"stdout-from-a\")\n  assert false\n}\n",
+    );
+    create_lib_member(
+        &ws,
+        "pkg-b",
+        "pkg-b",
+        "",
+        "pub fn b() -> Int { 2 }\n\n@test fn fail_b() effects { Console } {\n  println(\"stdout-from-b\")\n  assert false\n}\n",
+    );
+    for args in [
+        &["test", "--workspace", "--format", "json"][..],
+        &["test", "--workspace", "--no-capture", "--format=json"][..],
+    ] {
+        let out = shiki(&ws, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "{args:?} stderr must be empty: {}",
+            text(&out.stderr)
+        );
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{args:?} stdout must be single valid JSON: {e}\n{}",
+                text(&out.stdout)
+            )
+        });
+        assert_eq!(val["status"], "failed");
+        assert_eq!(val["members"][0]["status"], "failed");
+        assert_eq!(val["members"][1]["status"], "failed");
+        assert!(
+            val["members"][0]["output"][0]
+                .as_str()
+                .unwrap()
+                .contains("stdout-from-a"),
+            "{val}"
+        );
+        assert!(
+            val["members"][1]["output"][0]
+                .as_str()
+                .unwrap()
+                .contains("stdout-from-b"),
+            "{val}"
+        );
+    }
+
+    // 2. Multiple failing members in check, fmt --check, lint, doc, build --target js (both text and whole-stream JSON).
+    fs::write(ws.join("pkg-a/src/lib.shiki"), "pub fn a()->Int{true}\n").unwrap();
+    fs::write(ws.join("pkg-b/src/lib.shiki"), "pub fn b()->Int{false}\n").unwrap();
+
+    for args in [
+        &["check", "--workspace", "--format", "json"][..],
+        &["fmt", "--workspace", "--check", "--format", "json"][..],
+        &["lint", "--workspace", "--format", "json"][..],
+        &["doc", "--workspace", "--format", "json"][..],
+        &["build", "--workspace", "--target", "js", "--format", "json"][..],
+    ] {
+        let out = shiki(&ws, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "{args:?} stderr must be empty: {}",
+            text(&out.stderr)
+        );
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{args:?} stdout must be single valid JSON: {e}\n{}",
+                text(&out.stdout)
+            )
+        });
+        assert_eq!(val["workspace"], true, "{args:?}: {val}");
+        assert_eq!(val["status"], "failed", "{args:?}: {val}");
+        assert_eq!(val["members"][0]["status"], "failed", "{args:?}: {val}");
+        assert_eq!(val["members"][1]["status"], "failed", "{args:?}: {val}");
+    }
+
+    // Text mode names BOTH failing members.
+    let chk_txt = shiki(&ws, &["check", "--workspace"]);
+    assert_eq!(chk_txt.status.code(), Some(1));
+    assert!(
+        text(&chk_txt.stderr).contains("workspace check failed for member(s): pkg-a, pkg-b"),
+        "{}",
+        text(&chk_txt.stderr)
+    );
+
+    // 3. Path-lock refresh under `--format json` must NOT leak `note: refreshed ...` to stderr.
+    create_lib_member(&ws, "pkg-a", "pkg-a", "", "pub fn a() -> Int {\n  1\n}\n");
+    create_lib_member(
+        &ws,
+        "pkg-b",
+        "pkg-b",
+        "\n[dependencies]\npkg_a = { path = \"../pkg-a\" }\n",
+        "import pkg_a\n\npub fn b() -> Int {\n  pkg_a.a() + 1\n}\n",
+    );
+    assert!(shiki(&ws.join("pkg-b"), &["lock"]).status.success());
+    // Mutate pkg-a so pkg-b's shiki.lock needs a path-only refresh.
+    fs::write(
+        ws.join("pkg-a/src/lib.shiki"),
+        "pub fn a() -> Int {\n  2\n}\n",
+    )
+    .unwrap();
+    let refreshed = shiki(&ws, &["check", "--workspace", "--format", "json"]);
+    assert!(refreshed.status.success(), "{}", text(&refreshed.stderr));
+    assert!(
+        refreshed.stderr.is_empty(),
+        "path-lock refresh must not emit plain-text note in JSON mode: {}",
+        text(&refreshed.stderr)
+    );
+    let ref_val: Value = serde_json::from_slice(&refreshed.stdout).unwrap();
+    assert_eq!(ref_val["status"], "ok");
+}
+
+#[test]
+fn workspace_unlocked_and_mixed_locked_version_drift_without_creating_lockfiles() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let store = root.join("store");
+
+    // Publish extlib 1.0.0 and 2.0.0.
+    let ext = root.join("extlib");
+    fs::create_dir_all(ext.join("src")).unwrap();
+    for (ver, val) in [("1.0.0", "1"), ("2.0.0", "2")] {
+        fs::write(
+            ext.join("shiki.toml"),
+            format!("[package]\nname = \"extlib\"\nversion = \"{ver}\"\nedition = \"2026\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            ext.join("src/lib.shiki"),
+            format!("pub fn v() -> Int {{ {val} }}\n"),
+        )
+        .unwrap();
+        assert!(
+            shiki(root, &["publish", "extlib", "--registry", "store"])
+                .status
+                .success()
+        );
+    }
+
+    // Create local git repo with 2 commits.
+    let git_repo = root.join("gitdep");
+    fs::create_dir_all(git_repo.join("src")).unwrap();
+    git(&git_repo, &["init"]);
+    fs::write(
+        git_repo.join("shiki.toml"),
+        "[package]\nname = \"gitdep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(git_repo.join("src/lib.shiki"), "pub fn g() -> Int { 1 }\n").unwrap();
+    git(&git_repo, &["add", "."]);
+    git(&git_repo, &["commit", "-m", "c1"]);
+    let rev1 = git(&git_repo, &["rev-parse", "HEAD"]);
+    fs::write(
+        git_repo.join("shiki.toml"),
+        "[package]\nname = \"gitdep\"\nversion = \"0.2.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(git_repo.join("src/lib.shiki"), "pub fn g() -> Int { 2 }\n").unwrap();
+    git(&git_repo, &["add", "."]);
+    git(&git_repo, &["commit", "-m", "c2"]);
+    let rev2 = git(&git_repo, &["rev-parse", "HEAD"]);
+    let git_url = format!("file://{}", git_repo.display());
+
+    // Unlocked workspace: NEITHER pkg-a nor pkg-b has shiki.lock.
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("shiki.toml"),
+        "[workspace]\nmembers = [\"pkg-a\", \"pkg-b\"]\n",
+    )
+    .unwrap();
+    create_lib_member(
+        &ws,
+        "pkg-a",
+        "pkg-a",
+        &format!(
+            "\n[dependencies]\nextlib = \"=1.0.0\"\ngitdep = {{ git = \"{git_url}\", rev = \"{rev1}\" }}\n"
+        ),
+        "import extlib\nimport gitdep\n\npub fn a() -> Int {\n  extlib.v() + gitdep.g()\n}\n",
+    );
+    create_lib_member(
+        &ws,
+        "pkg-b",
+        "pkg-b",
+        &format!(
+            "\n[dependencies]\nextlib = \"=2.0.0\"\ngitdep = {{ git = \"{git_url}\", rev = \"{rev2}\" }}\n"
+        ),
+        "import extlib\nimport gitdep\n\npub fn b() -> Int {\n  extlib.v() + gitdep.g()\n}\n",
+    );
+
+    // 1. Unlocked workspace fmt --workspace --check --registry reports BOTH registry & git drift without writing shiki.lock!
+    let fmt_txt = shiki(
+        &ws,
+        &[
+            "fmt",
+            "--workspace",
+            "--check",
+            "--registry",
+            store.to_str().unwrap(),
+        ],
+    );
+    assert!(fmt_txt.status.success(), "{}", text(&fmt_txt.stderr));
+    let err = text(&fmt_txt.stderr);
+    assert!(
+        err.contains("dependency version drift for 'extlib'"),
+        "{err}"
+    );
+    assert!(
+        err.contains("dependency version drift for 'gitdep'"),
+        "{err}"
+    );
+    assert!(err.contains(&rev1) && err.contains(&rev2), "{err}");
+    assert!(
+        !ws.join("pkg-a/shiki.lock").exists(),
+        "must not create pkg-a/shiki.lock"
+    );
+    assert!(
+        !ws.join("pkg-b/shiki.lock").exists(),
+        "must not create pkg-b/shiki.lock"
+    );
+    assert!(
+        !ws.join("shiki.lock").exists(),
+        "must not create root shiki.lock"
+    );
+
+    let fmt_json = shiki(
+        &ws,
+        &[
+            "fmt",
+            "--workspace",
+            "--check",
+            "--registry",
+            store.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(fmt_json.status.success(), "{}", text(&fmt_json.stderr));
+    assert!(fmt_json.stderr.is_empty(), "{}", text(&fmt_json.stderr));
+    let fval: Value = serde_json::from_slice(&fmt_json.stdout).unwrap();
+    assert_eq!(fval["versionDrift"].as_array().unwrap().len(), 2, "{fval}");
+
+    // 2. Mixed locked/unlocked workspace: lock only pkg-a, leave pkg-b unlocked.
+    assert!(
+        shiki(
+            &ws.join("pkg-a"),
+            &["lock", "--registry", store.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    assert!(ws.join("pkg-a/shiki.lock").is_file());
+    assert!(!ws.join("pkg-b/shiki.lock").exists());
+
+    // Running `check -p pkg-a --registry <store>` succeeds and STILL detects drift with unlocked pkg-b without creating pkg-b/shiki.lock!
+    let mixed = shiki(
+        &ws,
+        &[
+            "check",
+            "-p",
+            "pkg-a",
+            "--registry",
+            store.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(mixed.status.success(), "{}", text(&mixed.stderr));
+    assert!(mixed.stderr.is_empty(), "{}", text(&mixed.stderr));
+    let mval: Value = serde_json::from_slice(&mixed.stdout).unwrap();
+    assert_eq!(mval["versionDrift"].as_array().unwrap().len(), 2, "{mval}");
+    assert!(!ws.join("pkg-b/shiki.lock").exists());
+
+    // Strict --locked still fails on unlocked pkg-b!
+    let strict_locked = shiki(&ws, &["check", "--workspace", "--locked"]);
+    assert_eq!(strict_locked.status.code(), Some(1));
+    assert!(text(&strict_locked.stderr).contains("pkg-b"));
+}
+
+#[test]
+fn workspace_round1_edge_cases_selectors_reports_cycles_symlinks_and_unsupported_commands() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. Unsupported early-dispatched commands MUST uniformly exit with code 2.
+    let solo = root.join("solo");
+    fs::create_dir_all(solo.join("src")).unwrap();
+    fs::write(
+        solo.join("src/main.shiki"),
+        "fn main() effects { Console } {\n  println(\"ok\")\n}\n",
+    )
+    .unwrap();
+    for args in [
+        &["inspect", "--workspace"][..],
+        &["inspect", "-p", "alpha"][..],
+        &["inspect", "--package", "alpha"][..],
+        &["patch", "--workspace"][..],
+        &["notebook", "--workspace"][..],
+        &["mcp", "--workspace"][..],
+        &["plot", "--workspace"][..],
+        &["wit-bindings", "--workspace"][..],
+        &["kernel", "-p", "alpha"][..],
+        &["model", "--workspace"][..],
+        &["bench", "--workspace"][..],
+        &["debug", "-p", "alpha"][..],
+        &["fuzz", "--workspace"][..],
+        &["explain", "-p", "alpha"][..],
+        &["add", "foo", "--workspace"][..],
+        &["add", "foo", "-p", "bar"][..],
+        &["run", "--workspace"][..],
+        &["lock", "--workspace"][..],
+    ] {
+        let out = shiki(&solo, args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} must exit 2: {}",
+            text(&out.stderr)
+        );
+    }
+    // Arguments after `--` in `shiki run` are preserved!
+    let run_passthrough = shiki(
+        &solo,
+        &["run", "src/main.shiki", "--", "--workspace", "-p", "alpha"],
+    );
+    assert!(
+        run_passthrough.status.success(),
+        "args after -- must not be rejected: {}",
+        text(&run_passthrough.stderr)
+    );
+
+    // 2. Build a virtual workspace for selector, nested subdir, alias permutation, and test report checks.
+    let ws = root.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("shiki.toml"),
+        "[workspace]\nmembers = [\"libs/alpha\", \"apps/beta\"]\n",
+    )
+    .unwrap();
+    create_lib_member(
+        &ws,
+        "libs/alpha",
+        "alpha",
+        "",
+        "pub fn val() -> Int {\n  7\n}\n\n@test fn ta() {\n  assert val() == 7\n}\n",
+    );
+    create_lib_member(
+        &ws,
+        "apps/beta",
+        "beta",
+        "\n[dependencies]\nmy_custom_alias = { path = \"../../libs/alpha\" }\n",
+        "import my_custom_alias\n\npub fn doubled() -> Int {\n  my_custom_alias.val() * 2\n}\n\n@test fn tb() {\n  assert doubled() == 14\n}\n",
+    );
+
+    // Combination semantics: --workspace -p, --package=, --workspace DIRECTORY, nested member subdir, file rejection.
+    let combo = shiki(
+        &ws,
+        &[
+            "check",
+            "--workspace",
+            "--package=alpha",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(combo.status.success(), "{}", text(&combo.stderr));
+    let cval: Value = serde_json::from_slice(&combo.stdout).unwrap();
+    assert_eq!(cval["members"].as_array().unwrap().len(), 1);
+    assert_eq!(cval["members"][0]["name"], "alpha");
+
+    let by_dir = shiki(root, &["check", "--workspace", "ws", "--format", "json"]);
+    assert!(by_dir.status.success(), "{}", text(&by_dir.stderr));
+    let dval: Value = serde_json::from_slice(&by_dir.stdout).unwrap();
+    assert_eq!(dval["members"].as_array().unwrap().len(), 2);
+
+    let from_nested = shiki(
+        &ws.join("libs/alpha/src"),
+        &["check", "-p", "beta", "--format", "json"],
+    );
+    assert!(
+        from_nested.status.success(),
+        "{}",
+        text(&from_nested.stderr)
+    );
+    let nval: Value = serde_json::from_slice(&from_nested.stdout).unwrap();
+    assert_eq!(nval["members"][0]["name"], "beta");
+
+    // Explicit file path with --workspace is rejected with exit 2.
+    let file_err = shiki(&ws, &["check", "--workspace", "libs/alpha/src/lib.shiki"]);
+    assert_eq!(file_err.status.code(), Some(2));
+
+    // Escaping/absolute selectors rejected with exit 2.
+    for bad_sel in ["../alpha", "/alpha", ".."] {
+        let out = shiki(&ws, &["check", "-p", bad_sel]);
+        assert_eq!(out.status.code(), Some(2), "selector {bad_sel} must exit 2");
+    }
+
+    // Shared --junit / --coverage-lcov rejected for multi-member test (exit 2), allowed for single -p.
+    let junit_multi = shiki(&ws, &["test", "--workspace", "--junit", "out.xml"]);
+    assert_eq!(junit_multi.status.code(), Some(2));
+    let lcov_multi = shiki(&ws, &["test", "--workspace", "--coverage-lcov", "out.lcov"]);
+    assert_eq!(lcov_multi.status.code(), Some(2));
+    let junit_single = shiki(&ws, &["test", "-p", "alpha", "--junit", "alpha.xml"]);
+    assert!(
+        junit_single.status.success(),
+        "{}",
+        text(&junit_single.stderr)
+    );
+    assert!(ws.join("alpha.xml").is_file());
+    let lcov_single = shiki(
+        &ws,
+        &["test", "-p", "alpha", "--coverage-lcov", "alpha.lcov"],
+    );
+    assert!(
+        lcov_single.status.success(),
+        "{}",
+        text(&lcov_single.stderr)
+    );
+    assert!(ws.join("alpha.lcov").is_file());
+
+    // 3. Hybrid root with `members = []` and `members = [".", "./"]` rejected.
+    let hybrid = root.join("hybrid-bad");
+    fs::create_dir_all(hybrid.join("src")).unwrap();
+    fs::write(hybrid.join("src/main.shiki"), "fn main() {}\n").unwrap();
+    fs::write(
+        hybrid.join("shiki.toml"),
+        "[package]\nname = \"h\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[workspace]\nmembers = []\n",
+    )
+    .unwrap();
+    let empty_hyb = shiki(&hybrid, &["check", "--workspace"]);
+    assert_eq!(empty_hyb.status.code(), Some(1));
+    assert!(
+        text(&empty_hyb.stderr).contains("at least one member"),
+        "{}",
+        text(&empty_hyb.stderr)
+    );
+
+    fs::write(
+        hybrid.join("shiki.toml"),
+        "[package]\nname = \"h\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[workspace]\nmembers = [\".\", \"./\"]\n",
+    )
+    .unwrap();
+    let dup_hyb = shiki(&hybrid, &["check", "--workspace"]);
+    assert_eq!(dup_hyb.status.code(), Some(1));
+    assert!(
+        text(&dup_hyb.stderr).contains("duplicate workspace member"),
+        "{}",
+        text(&dup_hyb.stderr)
+    );
+
+    // 4. Symlink alias inside workspace pointing to the same member is rejected as duplicate.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_ws = root.join("sym-dup");
+        fs::create_dir_all(&sym_ws).unwrap();
+        create_lib_member(&sym_ws, "alpha", "alpha", "", "pub fn v() -> Int { 1 }\n");
+        symlink(sym_ws.join("alpha"), sym_ws.join("alpha-alias")).unwrap();
+        fs::write(
+            sym_ws.join("shiki.toml"),
+            "[workspace]\nmembers = [\"alpha\", \"alpha-alias\"]\n",
+        )
+        .unwrap();
+        let sym_dup = shiki(&sym_ws, &["check", "--workspace"]);
+        assert_eq!(sym_dup.status.code(), Some(1));
+        assert!(
+            text(&sym_dup.stderr).contains("duplicate workspace member"),
+            "{}",
+            text(&sym_dup.stderr)
+        );
+    }
+
+    // 5. Indirect cycle through a valid non-member local path dependency is rejected.
+    let cyc_root = root.join("indirect-cyc");
+    let cyc_ws = cyc_root.join("ws");
+    fs::create_dir_all(&cyc_ws).unwrap();
+    create_lib_member(
+        &cyc_root,
+        "bridge",
+        "bridge",
+        "\n[dependencies]\nbeta = { path = \"../ws/beta\" }\n",
+        "pub fn br() -> Int { 1 }\n",
+    );
+    create_lib_member(
+        &cyc_ws,
+        "alpha",
+        "alpha",
+        "\n[dependencies]\nbridge = { path = \"../../bridge\" }\n",
+        "pub fn a() -> Int { 1 }\n",
+    );
+    create_lib_member(
+        &cyc_ws,
+        "beta",
+        "beta",
+        "\n[dependencies]\nalpha = { path = \"../alpha\" }\n",
+        "pub fn b() -> Int { 2 }\n",
+    );
+    fs::write(
+        cyc_ws.join("shiki.toml"),
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\n",
+    )
+    .unwrap();
+    let ind_cyc = shiki(&cyc_ws, &["check", "--workspace"]);
+    assert_eq!(ind_cyc.status.code(), Some(1));
+    let ind_err = text(&ind_cyc.stderr);
+    assert!(
+        ind_err.contains("cyclic dependency")
+            && ind_err.contains("alpha")
+            && ind_err.contains("beta"),
+        "{ind_err}"
+    );
+
+    // 6. Identical multi-version dependency sets with different aliases across members produce ZERO false-positive drift.
+    let store = root.join("multi-store");
+    let shared = root.join("shared-pkg");
+    fs::create_dir_all(shared.join("src")).unwrap();
+    for (ver, n) in [("1.0.0", "1"), ("2.0.0", "2")] {
+        fs::write(
+            shared.join("shiki.toml"),
+            format!("[package]\nname = \"shared\"\nversion = \"{ver}\"\nedition = \"2026\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            shared.join("src/lib.shiki"),
+            format!("pub fn v() -> Int {{ {n} }}\n"),
+        )
+        .unwrap();
+        assert!(
+            shiki(
+                root,
+                &["publish", "shared-pkg", "--registry", "multi-store"]
+            )
+            .status
+            .success()
+        );
+    }
+    let mv_ws = root.join("mv-ws");
+    fs::create_dir_all(&mv_ws).unwrap();
+    fs::write(
+        mv_ws.join("shiki.toml"),
+        "[workspace]\nmembers = [\"m1\", \"m2\"]\n",
+    )
+    .unwrap();
+    // Different dependency aliases for the exact same two versions {1.0.0, 2.0.0}!
+    create_lib_member(
+        &mv_ws,
+        "m1",
+        "m1",
+        "\n[dependencies]\ns_old = { package = \"shared\", version = \"=1.0.0\" }\ns_new = { package = \"shared\", version = \"=2.0.0\" }\n",
+        "import s_old\nimport s_new\n\npub fn sum() -> Int {\n  s_old.v() + s_new.v()\n}\n",
+    );
+    create_lib_member(
+        &mv_ws,
+        "m2",
+        "m2",
+        "\n[dependencies]\nalt_two = { package = \"shared\", version = \"=2.0.0\" }\nalt_one = { package = \"shared\", version = \"=1.0.0\" }\n",
+        "import alt_one\nimport alt_two\n\npub fn sum() -> Int {\n  alt_one.v() + alt_two.v()\n}\n",
+    );
+    for m in ["m1", "m2"] {
+        assert!(
+            shiki(
+                &mv_ws.join(m),
+                &["lock", "--registry", store.to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+    }
+    let mv_out = shiki(
+        &mv_ws,
+        &["check", "--workspace", "--offline", "--format", "json"],
+    );
+    assert!(mv_out.status.success(), "{}", text(&mv_out.stderr));
+    assert!(mv_out.stderr.is_empty(), "{}", text(&mv_out.stderr));
+    let mv_val: Value = serde_json::from_slice(&mv_out.stdout).unwrap();
+    assert_eq!(
+        mv_val["versionDrift"].as_array().unwrap().len(),
+        0,
+        "identical multi-version sets under different aliases must not trigger drift: {mv_val}"
+    );
 }

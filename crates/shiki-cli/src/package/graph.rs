@@ -24,6 +24,7 @@ pub struct Options {
     pub registry: Option<PathBuf>,
     pub locked: bool,
     pub offline: bool,
+    pub json: bool,
 }
 impl Options {
     pub fn registry(&self) -> Result<&Path> {
@@ -235,6 +236,7 @@ struct Graph<'a> {
     updating: bool,
     skip_external: bool,
     skip_registry: bool,
+    read_only_cache: bool,
     root_lint: LintConfig,
     warnings: Vec<ManifestWarning>,
     packages: Vec<Package>,
@@ -258,6 +260,7 @@ impl<'a> Graph<'a> {
             updating,
             skip_external: false,
             skip_registry: false,
+            read_only_cache: false,
             root_lint: LintConfig::default(),
             warnings: vec![],
             packages: vec![],
@@ -501,8 +504,10 @@ impl<'a> Graph<'a> {
         } else {
             None
         };
-        for dir in [cache.parent().unwrap(), &cache] {
-            directory(dir, !self.options.offline)?;
+        if !self.read_only_cache {
+            for dir in [cache.parent().unwrap(), &cache] {
+                directory(dir, !self.options.offline)?;
+            }
         }
         let cached = expected
             .as_ref()
@@ -542,7 +547,7 @@ impl<'a> Graph<'a> {
                 "invalid registry identity or noncanonical bundle",
             ));
         }
-        if !from_cache {
+        if !from_cache && !self.read_only_cache {
             bundle::write(&cache.join(format!("{hash}.json")), &bytes, true)?;
         }
         Ok((bundle, hash))
@@ -1102,30 +1107,84 @@ pub(super) struct ExternalPin {
     pub subdir: Option<String>,
 }
 
-/// Read resolved external (`registry` / `git`) pins from a member's `shiki.lock`,
-/// returning `None` if no valid schema-1 lockfile is present.
-pub(super) fn read_external_pins(member_dir: &Path) -> Option<Vec<ExternalPin>> {
-    let lock_path = member_dir.join("shiki.lock");
-    if !lock_path.is_file() {
+fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn pin_to_external(p: Pin) -> Option<ExternalPin> {
+    if !matches!(p.source.as_str(), "registry" | "git") {
         return None;
     }
-    let lock = Lock::read(&lock_path).ok()?;
-    Some(
-        lock.packages
-            .into_iter()
-            .skip(1)
-            .filter(|p| matches!(p.source.as_str(), "registry" | "git"))
-            .map(|p| ExternalPin {
-                name: p.name,
-                version: p.version,
-                source: p.source,
-                sha256: p.sha256,
-                git: p.git,
-                rev: p.rev,
-                subdir: p.subdir,
-            })
-            .collect(),
-    )
+    if p.name.is_empty() || Version::parse(&p.version).is_err() || !is_valid_sha256(&p.sha256) {
+        return None;
+    }
+    if p.source == "git" {
+        if p.git.as_deref().is_none_or(str::is_empty) {
+            return None;
+        }
+        if !p.rev.as_deref().is_some_and(git::is_full_sha) {
+            return None;
+        }
+    }
+    Some(ExternalPin {
+        name: p.name,
+        version: p.version,
+        source: p.source,
+        sha256: p.sha256,
+        git: p.git,
+        rev: p.rev,
+        subdir: p.subdir,
+    })
+}
+
+/// Resolve external (`registry` / `git`) pins for a workspace member without
+/// creating or mutating `shiki.lock`.
+///
+/// - When `shiki.lock` exists, reads and validates its schema-1 pins directly.
+/// - When `shiki.lock` does not exist and `--locked` is not set, performs
+///   in-memory non-persisting graph resolution (honoring `--offline` and
+///   `--registry`) so unlocked and mixed locked/unlocked workspaces still
+///   report version drift accurately.
+pub(super) fn resolve_external_pins(
+    member_dir: &Path,
+    options: &Options,
+) -> Option<Vec<ExternalPin>> {
+    let lock_path = member_dir.join("shiki.lock");
+    if lock_path.try_exists().ok().unwrap_or(false) || lock_path.is_symlink() {
+        let lock = Lock::read(&lock_path).ok()?;
+        let mut pins = Vec::new();
+        for p in lock.packages.into_iter().skip(1) {
+            if matches!(p.source.as_str(), "registry" | "git") {
+                pins.push(pin_to_external(p)?);
+            }
+        }
+        return Some(pins);
+    }
+    if options.locked {
+        return None;
+    }
+    let mut full = Graph::new(member_dir, options, None, true);
+    full.read_only_cache = true;
+    let packages = match full.visit(Source::Local(member_dir.to_owned()), None, None, None) {
+        Ok(_) => full.next.packages,
+        Err(e) if e.message.contains("specify --registry DIR") => {
+            let mut partial = Graph::new(member_dir, options, None, true);
+            partial.read_only_cache = true;
+            partial.skip_registry = true;
+            partial
+                .visit(Source::Local(member_dir.to_owned()), None, None, None)
+                .ok()?;
+            partial.next.packages
+        }
+        Err(_) => return None,
+    };
+    let mut pins = Vec::new();
+    for p in packages.into_iter().skip(1) {
+        if matches!(p.source.as_str(), "registry" | "git") {
+            pins.push(pin_to_external(p)?);
+        }
+    }
+    Some(pins)
 }
 
 pub fn open(dir: Option<&Path>) -> Result<Project> {
@@ -1159,10 +1218,12 @@ fn resolve_with_entry(
             match Relock::prepare(root, None, options) {
                 Ok(Some(relock)) if relock.paths_only() => {
                     relock.write(root)?;
-                    eprintln!(
-                        "note: refreshed {} for changed path dependencies",
-                        root.join("shiki.lock").display()
-                    );
+                    if !options.json {
+                        eprintln!(
+                            "note: refreshed {} for changed path dependencies",
+                            root.join("shiki.lock").display()
+                        );
+                    }
                     resolve_root(root, entry_override, options, cmd)
                 }
                 Err(relock_err) if relock_err.mandatory => Err(relock_err),

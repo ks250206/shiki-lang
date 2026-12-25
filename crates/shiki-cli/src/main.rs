@@ -539,6 +539,121 @@ fn help(args: &[String]) -> Option<ExitCode> {
     Some(ExitCode::SUCCESS)
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod json_capture {
+    use serde_json::Value;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    pub(crate) struct Capture {
+        pub artifacts: Vec<Value>,
+        pub diagnostics: Vec<Value>,
+        pub test_summary: Option<Value>,
+        pub test_output: Vec<String>,
+    }
+
+    thread_local! {
+        static ACTIVE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn is_active() -> bool {
+        ACTIVE.with(|c| c.borrow().is_some())
+    }
+
+    pub(crate) fn push_artifact(v: Value) -> bool {
+        ACTIVE.with(|c| {
+            if let Some(cap) = c.borrow_mut().as_mut() {
+                cap.artifacts.push(v);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub(crate) fn push_diagnostic(v: Value) -> bool {
+        ACTIVE.with(|c| {
+            if let Some(cap) = c.borrow_mut().as_mut() {
+                cap.diagnostics.push(v);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub(crate) fn set_test_summary(v: Value) -> bool {
+        ACTIVE.with(|c| {
+            if let Some(cap) = c.borrow_mut().as_mut() {
+                cap.test_summary = Some(v);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub(crate) fn push_test_output(text: String) -> bool {
+        ACTIVE.with(|c| {
+            if let Some(cap) = c.borrow_mut().as_mut() {
+                cap.test_output.push(text);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub(crate) fn with<R>(f: impl FnOnce() -> R) -> (R, Capture) {
+        ACTIVE.with(|c| *c.borrow_mut() = Some(Capture::default()));
+        let res = f();
+        let cap = ACTIVE.with(|c| c.borrow_mut().take()).unwrap_or_default();
+        (res, cap)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn emit_build_json(value: serde_json::Value) {
+    if !json_capture::push_artifact(value.clone()) {
+        println!("{value}");
+    }
+}
+
+/// Reject `--workspace` / `-p` / `--package` uniformly with exit code 2 on
+/// unsupported subcommands before any early subcommand dispatch (`plot`,
+/// `wit-bindings`, `development`, `logic`, `assist`, etc.), while preserving
+/// `shiki add --package` and all arguments after `--`.
+#[cfg(not(target_family = "wasm"))]
+fn reject_unsupported_workspace_flags(argv: &[String]) -> Option<ExitCode> {
+    let cmd = argv.first()?.as_str();
+    if matches!(cmd, "fmt" | "check" | "lint" | "test" | "doc" | "build") {
+        return None;
+    }
+    let before_sep = argv[1..].split(|a| a == "--").next()?;
+    let json = before_sep.iter().any(|a| a == "--format=json")
+        || before_sep.windows(2).any(|w| w == ["--format", "json"]);
+    let mut i = 0;
+    while i < before_sep.len() {
+        let arg = before_sep[i].as_str();
+        let is_ws_flag = arg == "--workspace"
+            || arg == "-p"
+            || arg.starts_with("-p=")
+            || (cmd != "add" && (arg == "--package" || arg.starts_with("--package=")));
+        if is_ws_flag {
+            return Some(usage_error_maybe_json(
+                "--workspace and -p/--package are supported by fmt, check, lint, test, doc, and build",
+                json,
+            ));
+        }
+        if shiki_compiler::incremental::takes_value(arg) && !arg.contains('=') {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 fn command() -> ExitCode {
     #[cfg(any(target_os = "wasi", not(target_family = "wasm")))]
     if let Some(code) = bundle::start() {
@@ -562,6 +677,10 @@ fn command() -> ExitCode {
     {
         frontend::normalize(&mut argv);
         shiki_compiler::incremental::options(&mut argv);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(code) = reject_unsupported_workspace_flags(&argv) {
+        return code;
     }
     #[cfg(not(target_family = "wasm"))]
     frontend::debug_options(&mut argv);
@@ -634,6 +753,8 @@ fn command() -> ExitCode {
     let mut proof = ProofOptions::default();
     let mut all = false;
     let mut explain = false;
+    #[cfg(not(target_family = "wasm"))]
+    let mut webgpu = false;
     let mut tests = testing::Options::default();
     let (mut target, mut bindings, mut output) = (None, None, None);
     let (mut wit, mut world): (Option<String>, Option<String>) = (None, None);
@@ -756,6 +877,8 @@ fn command() -> ExitCode {
             #[cfg(not(target_family = "wasm"))]
             "--release" if !input.release => input.release = true,
             "--explain" if !explain => explain = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--webgpu" if !webgpu => webgpu = true,
             "--profile" if profile.is_none() => {
                 const PROFILES: &[&str] = &["typed", "checked", "verified", "strict"];
                 match args.next() {
@@ -929,6 +1052,17 @@ fn command() -> ExitCode {
     {
         return usage_error("--explain is only supported by shiki build --target native or wasm");
     }
+    #[cfg(not(target_family = "wasm"))]
+    if webgpu
+        && (positional
+            .first()
+            .is_none_or(|cmd| !matches!(cmd.as_str(), "run" | "build"))
+            || !matches!(target.as_deref(), Some("js" | "wasm-gc")))
+    {
+        return usage_error(
+            "--webgpu is only supported by shiki run and shiki build with --target js or wasm-gc",
+        );
+    }
     // A native program takes its file grants from the policy (ADR 0183),
     // and native and WASI programs their random grant (ADR 0188).
     let first = positional.first().map(String::as_str);
@@ -974,6 +1108,7 @@ fn command() -> ExitCode {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
         }
+        opts.json = json;
         flags
     };
     // Both typed and checked retain executable contracts. Only the proof
@@ -1295,7 +1430,21 @@ fn command() -> ExitCode {
                     json,
                 );
             }
-            let drifts = ws.version_drift();
+            if *cmd == "test" && selected.len() > 1 {
+                if tests.junit.is_some() {
+                    return usage_error_maybe_json(
+                        "--junit cannot be used when testing multiple workspace members; select a single member with -p <member>",
+                        json,
+                    );
+                }
+                if tests.lcov.is_some() {
+                    return usage_error_maybe_json(
+                        "--coverage-lcov cannot be used when testing multiple workspace members; select a single member with -p <member>",
+                        json,
+                    );
+                }
+            }
+            let drifts = ws.version_drift(&opts);
             let mut seen_warnings = std::collections::HashSet::new();
             if !json {
                 for w in &ws.warnings {
@@ -1312,66 +1461,98 @@ fn command() -> ExitCode {
                     eprintln!("==> workspace {cmd}: {} ({})", member.name, member.rel_path);
                 }
                 let dir_str = member.dir.to_string_lossy().into_owned();
-                let project = match open_project(Some(&dir_str), &opts, cmd) {
-                    Ok(project) => project,
-                    Err(e) => {
-                        let err_msg = e.message.clone();
-                        failed_members.push(member.name.clone());
-                        let _ = package_error(e, json);
-                        member_results.push(json!({
-                            "name": member.name,
-                            "path": member.rel_path,
-                            "status": "failed",
-                            "error": err_msg,
-                        }));
-                        continue;
+                let mut run_member = || -> ExitCode {
+                    if *cmd == "build" && webgpu && frontend::primary() != "stage2" {
+                        return report(
+                            "webgpu",
+                            "",
+                            Diagnostic::new(
+                                "SHK-B002",
+                                Span::default(),
+                                "--webgpu requires a Stage 2 compiler. For CPU execution omit --webgpu or use --target interpreter.",
+                            ),
+                            json,
+                        );
                     }
-                };
-                if !json {
-                    for w in &project.warnings {
-                        if seen_warnings.insert(w.clone()) {
-                            eprintln!("{}", w.display_line());
+                    if *cmd == "build"
+                        && (webgpu || target.as_deref() == Some("gpu"))
+                        && let Some(code) = frontend::dispatch_member_gpu_build(
+                            &member.dir,
+                            target.as_deref(),
+                            webgpu,
+                            output.as_deref(),
+                            pipeline_flag.as_deref(),
+                            opts.locked,
+                            json,
+                        )
+                    {
+                        return code;
+                    }
+                    let project = match open_project(Some(&dir_str), &opts, cmd) {
+                        Ok(project) => project,
+                        Err(e) => return package_error(e, json),
+                    };
+                    if !json {
+                        for w in &project.warnings {
+                            if seen_warnings.insert(w.clone()) {
+                                eprintln!("{}", w.display_line());
+                            }
                         }
                     }
-                }
-                let mut sources = vec![(project.entry.display().to_string(), String::new())];
-                let code = match execute(
-                    cmd,
-                    &project,
-                    &mut sources,
-                    json,
-                    (
-                        target.as_deref(),
-                        bindings.as_deref(),
-                        output.as_deref(),
-                        wit.as_deref().map(|wit| (wit, world.as_deref())),
-                    ),
-                    (
-                        timeout.unwrap_or(5000),
-                        policy_file.as_deref(),
-                        input.clone(),
-                        all,
-                        proof.clone(),
-                        explain,
-                    ),
-                    &tests,
-                ) {
-                    Ok(code) => code,
-                    Err(d) => report_project_diagnostic(&project, &sources, d, json),
+                    let mut sources = vec![(project.entry.display().to_string(), String::new())];
+                    match execute(
+                        cmd,
+                        &project,
+                        &mut sources,
+                        json,
+                        (
+                            target.as_deref(),
+                            bindings.as_deref(),
+                            output.as_deref(),
+                            wit.as_deref().map(|wit| (wit, world.as_deref())),
+                        ),
+                        (
+                            timeout.unwrap_or(5000),
+                            policy_file.as_deref(),
+                            input.clone(),
+                            all,
+                            proof.clone(),
+                            explain,
+                        ),
+                        &tests,
+                    ) {
+                        Ok(code) => code,
+                        Err(d) => report_project_diagnostic(&project, &sources, d, json),
+                    }
                 };
-                if code == ExitCode::SUCCESS {
-                    member_results.push(json!({
-                        "name": member.name,
-                        "path": member.rel_path,
-                        "status": "ok",
-                    }));
+                let (code, cap) = if json {
+                    json_capture::with(run_member)
                 } else {
+                    (run_member(), json_capture::Capture::default())
+                };
+                let ok = code == ExitCode::SUCCESS;
+                if !ok {
                     failed_members.push(member.name.clone());
-                    member_results.push(json!({
+                }
+                if json {
+                    let mut entry = json!({
                         "name": member.name,
                         "path": member.rel_path,
-                        "status": "failed",
-                    }));
+                        "status": if ok { "ok" } else { "failed" },
+                    });
+                    if !cap.artifacts.is_empty() {
+                        entry["artifacts"] = json!(cap.artifacts);
+                    }
+                    if !cap.diagnostics.is_empty() {
+                        entry["diagnostics"] = json!(cap.diagnostics);
+                    }
+                    if let Some(summary) = cap.test_summary {
+                        entry["tests"] = summary;
+                    }
+                    if !cap.test_output.is_empty() {
+                        entry["output"] = json!(cap.test_output);
+                    }
+                    member_results.push(entry);
                 }
             }
             if json {
@@ -2031,6 +2212,10 @@ fn report_inner(
     if json {
         let mut value = located_json_in(path, lines, &d);
         attach_backtrace_json(&mut value, path, generated, sources, &d);
+        #[cfg(not(target_family = "wasm"))]
+        if json_capture::push_diagnostic(value.clone()) {
+            return ExitCode::FAILURE;
+        }
         eprintln!("{value}");
     } else {
         eprint!("{}", located_text_in(path, lines, &d));
@@ -2093,10 +2278,10 @@ fn explain_wasm(
         "WASI bundled runner (ADR 0314)"
     };
     if json {
-        eprintln!(
-            "{}",
-            json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":"SHK-B004","severity":"note","message":message,"suggestedFixes":[]})
-        );
+        let note = json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":"SHK-B004","severity":"note","message":message,"suggestedFixes":[]});
+        if !json_capture::push_diagnostic(note.clone()) {
+            eprintln!("{note}");
+        }
     } else {
         eprintln!("note[SHK-B004]: {message}");
     }

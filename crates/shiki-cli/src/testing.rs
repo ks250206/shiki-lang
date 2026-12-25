@@ -373,15 +373,20 @@ fn run_on(
             Engine::Jit(jit) => {
                 use shiki_interpreter::native_codegen::jit::Deadline;
                 let timeout = case.timeout_ms.or(run_options.timeout_ms);
+                let capture_jit = !options.no_capture || crate::json_capture::is_active();
                 jit.call_uncounted(
                     natives[_index].unwrap(),
                     timeout.map(Deadline::after),
-                    (!options.no_capture).then_some(&mut output),
+                    capture_jit.then_some(&mut output),
                 )
                 .map(|_| None)
             }
             #[cfg(target_family = "wasm")]
             Engine::Never(_) => unreachable!(),
+            #[cfg(not(target_family = "wasm"))]
+            Engine::Interpreter if options.no_capture && crate::json_capture::is_active() => {
+                checked.run_test_case(case, &mut output, &run_options)
+            }
             Engine::Interpreter if options.no_capture => {
                 let mut lock = stdout.lock();
                 let mut tee = Tee {
@@ -392,6 +397,10 @@ fn run_on(
             }
             Engine::Interpreter => checked.run_test_case(case, &mut output, &run_options),
         };
+        #[cfg(not(target_family = "wasm"))]
+        if options.no_capture && crate::json_capture::is_active() && !output.is_empty() {
+            crate::json_capture::push_test_output(String::from_utf8_lossy(&output).into_owned());
+        }
         let duration = started.elapsed();
         *execution += duration;
         let (snapshot, failure) = match result {
@@ -413,8 +422,20 @@ fn run_on(
         };
         if let Some(failure) = &failure {
             if !options.no_capture && !output.is_empty() {
-                let mut lock = stdout.lock();
-                let _ = lock.write_all(&output).and_then(|()| lock.flush());
+                #[cfg(not(target_family = "wasm"))]
+                if crate::json_capture::push_test_output(
+                    String::from_utf8_lossy(&output).into_owned(),
+                ) {
+                    // Captured into structured workspace JSON output instead of raw stdout.
+                } else {
+                    let mut lock = stdout.lock();
+                    let _ = lock.write_all(&output).and_then(|()| lock.flush());
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    let mut lock = stdout.lock();
+                    let _ = lock.write_all(&output).and_then(|()| lock.flush());
+                }
             }
             print_failure(case, failure, sources, json);
         }
@@ -481,6 +502,10 @@ fn print_failure(case: &TestCase, failure: &Failure, sources: &[(String, String)
         }
         if !failure.diff.is_empty() {
             value["diff"] = json!(failure.diff);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if crate::json_capture::push_diagnostic(value.clone()) {
+            return;
         }
         eprintln!("{value}");
         return;
@@ -552,6 +577,10 @@ fn summary(outcomes: &[Outcome<'_>], sources: &[(String, String)], json: bool) {
         if !failures.is_empty() {
             value["failed"] = json!(failures.len());
             value["failures"] = json!(failures);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if crate::json_capture::set_test_summary(value.clone()) {
+            return;
         }
         eprintln!("{value}");
         return;
@@ -1120,10 +1149,10 @@ mod state {
         if let Err(e) = result {
             let message = format!("could not record failed tests in {}: {e}", path.display());
             if json {
-                eprintln!(
-                    "{}",
-                    json!({"schemaVersion":super::super::DIAGNOSTIC_SCHEMA,"severity":"warning","message":message})
-                );
+                let val = json!({"schemaVersion":super::super::DIAGNOSTIC_SCHEMA,"severity":"warning","message":message});
+                if !crate::json_capture::push_diagnostic(val.clone()) {
+                    eprintln!("{val}");
+                }
             } else {
                 eprintln!("warning: {message}");
             }

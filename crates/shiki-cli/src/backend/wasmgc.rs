@@ -29,18 +29,15 @@ pub fn build(entry: &Path, dest: &Path, bytes: &[u8], json_output: bool) -> Fall
     tmp.persist(dest).map_err(|e| output_error(dest, e.error))?;
     crate::pipeline::published("direct", bytes.len());
     if json_output {
-        println!(
-            "{}",
-            json!({
-                "schemaVersion": 1,
-                "abiVersion": ABI_VERSION,
-                "compilerVersion": env!("CARGO_PKG_VERSION"),
-                "backend": "wasm-gc",
-                "target": "wasm-gc",
-                "features": [],
-                "sha256": format!("{:x}", Sha256::digest(bytes)),
-            })
-        );
+        crate::emit_build_json(json!({
+            "schemaVersion": 1,
+            "abiVersion": ABI_VERSION,
+            "compilerVersion": env!("CARGO_PKG_VERSION"),
+            "backend": "wasm-gc",
+            "target": "wasm-gc",
+            "features": [],
+            "sha256": format!("{:x}", Sha256::digest(bytes)),
+        }));
     } else {
         println!("{}", dest.display());
     }

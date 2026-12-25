@@ -234,19 +234,28 @@ fn normalize_relative(ws_root: &Path, member_canonical: &Path) -> String {
     }
 }
 
-fn normalize_selector_path(raw: &str) -> String {
-    let parts: Vec<String> = Path::new(raw)
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    if parts.is_empty() {
-        ".".to_owned()
-    } else {
-        parts.join("/")
+fn normalize_selector_path(raw: &str) -> Option<String> {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return None;
     }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        Some(".".to_owned())
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn safe_prefix(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
 impl Workspace {
@@ -566,7 +575,12 @@ impl Workspace {
         }
         let mut selected_indices: BTreeSet<usize> = BTreeSet::new();
         for spec in requested {
-            let normalized = normalize_selector_path(spec);
+            let Some(normalized) = normalize_selector_path(spec) else {
+                return Err(format!(
+                    "invalid workspace member selector '{}': path must be a member name or relative path inside the workspace",
+                    git::sanitize_terminal(spec)
+                ));
+            };
             let found = self
                 .members
                 .iter()
@@ -604,13 +618,14 @@ impl Workspace {
     }
 
     /// Inspect resolved external dependencies (`registry` / `git`) across all
-    /// workspace members' `shiki.lock` files and report every package resolved
-    /// at differing versions or Git commits/SHAs across members.
-    pub fn version_drift(&self) -> Vec<VersionDrift> {
+    /// workspace members (from existing `shiki.lock` files or non-persisting
+    /// in-memory resolution) and report every package whose normalized
+    /// per-member coordinate sets differ across members.
+    pub fn version_drift(&self, options: &super::Options) -> Vec<VersionDrift> {
         let mut by_key: BTreeMap<DriftKey, (String, String, Vec<DriftEntry>)> = BTreeMap::new();
 
         for member in &self.members {
-            let Some(pins) = graph::read_external_pins(&member.dir) else {
+            let Some(pins) = graph::resolve_external_pins(&member.dir, options) else {
                 continue;
             };
             for pin in pins {
@@ -640,30 +655,30 @@ impl Workspace {
             }
         }
 
+        type DriftCoord<'a> = (&'a str, Option<&'a str>, &'a str);
         let mut drifts = Vec::new();
         for (key, (dep_name, source, mut entries)) in by_key {
-            let distinct_members: BTreeSet<&str> =
-                entries.iter().map(|e| e.member.as_str()).collect();
-            if distinct_members.len() < 2 {
+            // Compare normalized per-member coordinate sets so identical multi-version
+            // sets across members (e.g. both resolving {1.0.0, 2.0.0}) do not trigger drift.
+            let mut per_member: BTreeMap<&str, BTreeSet<DriftCoord<'_>>> = BTreeMap::new();
+            for e in &entries {
+                let coord = match &key {
+                    DriftKey::Registry { .. } => (e.version.as_str(), None, e.sha256.as_str()),
+                    DriftKey::Git { .. } => {
+                        (e.version.as_str(), e.rev.as_deref(), e.sha256.as_str())
+                    }
+                };
+                per_member
+                    .entry(e.member.as_str())
+                    .or_default()
+                    .insert(coord);
+            }
+            if per_member.len() < 2 {
                 continue;
             }
-            let has_drift = match &key {
-                DriftKey::Registry { .. } => {
-                    let coords: BTreeSet<(&str, &str)> = entries
-                        .iter()
-                        .map(|e| (e.version.as_str(), e.sha256.as_str()))
-                        .collect();
-                    coords.len() >= 2
-                }
-                DriftKey::Git { .. } => {
-                    let coords: BTreeSet<(Option<&str>, &str)> = entries
-                        .iter()
-                        .map(|e| (e.rev.as_deref(), e.version.as_str()))
-                        .collect();
-                    coords.len() >= 2
-                }
-            };
-            if !has_drift {
+            let distinct_member_sets: BTreeSet<&BTreeSet<DriftCoord<'_>>> =
+                per_member.values().collect();
+            if distinct_member_sets.len() < 2 {
                 continue;
             }
             entries.sort_by(|a, b| {
@@ -800,7 +815,7 @@ pub fn emit_version_drift(drifts: &[VersionDrift], json: bool) {
                     );
                 }
                 None if same_version => {
-                    let short = &entry.sha256[..12.min(entry.sha256.len())];
+                    let short = safe_prefix(&git::sanitize_terminal(&entry.sha256), 12);
                     eprintln!("  {member} ({path}): {ver} (sha256 {short})");
                 }
                 None => {
@@ -1041,5 +1056,128 @@ mod tests {
         let names: Vec<&str> = ws.members.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["sub-lib", "root-app"]);
         assert_eq!(ws.members[1].rel_path, ".");
+    }
+
+    #[test]
+    fn rejects_empty_members_including_hybrid_root() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.shiki"), "fn main() {}\n").unwrap();
+        fs::write(
+            root.join("shiki.toml"),
+            "[package]\nname = \"root-app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[workspace]\nmembers = []\n",
+        )
+        .unwrap();
+        let err = Workspace::load(root).unwrap_err();
+        assert!(err.message.contains("at least one member"), "{err:?}");
+    }
+
+    #[test]
+    fn selector_rejects_absolute_and_parent_escaping_paths() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.shiki"), "fn main() {}\n").unwrap();
+        write_member(root, "alpha", "alpha", "");
+        fs::write(
+            root.join("shiki.toml"),
+            "[package]\nname = \"root-app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[workspace]\nmembers = [\"alpha\"]\n",
+        )
+        .unwrap();
+        let ws = Workspace::load(root).unwrap();
+
+        for bad in ["../alpha", "/alpha", "..", "alpha/../alpha"] {
+            let err = ws.select(&[bad.into()]).unwrap_err();
+            assert!(
+                err.contains("invalid workspace member selector"),
+                "{bad}: {err}"
+            );
+        }
+        assert_eq!(ws.select(&["./alpha".into()]).unwrap()[0].name, "alpha");
+        assert_eq!(ws.select(&["alpha/".into()]).unwrap()[0].name, "alpha");
+        assert_eq!(ws.select(&[".".into()]).unwrap()[0].name, "root-app");
+        assert_eq!(ws.select(&["./".into()]).unwrap()[0].name, "root-app");
+    }
+
+    #[test]
+    fn safe_prefix_handles_multibyte_utf8_without_panicking() {
+        let utf8 = "あいうえおあいうえおあいうえお";
+        assert_eq!(safe_prefix(utf8, 12).chars().count(), 12);
+        let drift = VersionDrift {
+            dependency: "dep".into(),
+            source: "registry".into(),
+            git: None,
+            subdir: None,
+            entries: vec![
+                DriftEntry {
+                    member: "a".into(),
+                    member_path: "a".into(),
+                    version: "1.0.0".into(),
+                    rev: None,
+                    sha256: "あいうえおあいうえお".into(),
+                },
+                DriftEntry {
+                    member: "b".into(),
+                    member_path: "b".into(),
+                    version: "1.0.0".into(),
+                    rev: None,
+                    sha256: "かきくけこかきくけこ".into(),
+                },
+            ],
+        };
+        emit_version_drift(&[drift], false);
+    }
+
+    #[test]
+    fn identical_multi_version_sets_across_members_do_not_report_drift() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_member(root, "pkg-a", "pkg-a", "");
+        write_member(root, "pkg-b", "pkg-b", "");
+        fs::write(
+            root.join("shiki.toml"),
+            "[workspace]\nmembers = [\"pkg-a\", \"pkg-b\"]\n",
+        )
+        .unwrap();
+        let sha1 = "1".repeat(64);
+        let sha2 = "2".repeat(64);
+        let abi = shiki_interpreter::ABI_VERSION;
+        let same_multi_lock = format!(
+            r#"{{
+  "schemaVersion": 1,
+  "abiVersion": {abi},
+  "packages": [
+    {{"name":"root","version":"0.1.0","source":"root","sha256":"{sha1}","license":null,"effects":[],"dependencies":{{"d1":1,"d2":2}}}},
+    {{"name":"shared","version":"1.0.0","source":"registry","sha256":"{sha1}","license":null,"effects":[],"dependencies":{{}}}},
+    {{"name":"shared","version":"2.0.0","source":"registry","sha256":"{sha2}","license":null,"effects":[],"dependencies":{{}}}}
+  ]
+}}"#
+        );
+        fs::write(root.join("pkg-a/shiki.lock"), &same_multi_lock).unwrap();
+        fs::write(root.join("pkg-b/shiki.lock"), &same_multi_lock).unwrap();
+
+        let ws = Workspace::load(root).unwrap();
+        let drifts = ws.version_drift(&super::super::Options::default());
+        assert!(
+            drifts.is_empty(),
+            "identical multi-version sets must not report drift: {drifts:?}"
+        );
+
+        // Now pkg-b only pins 1.0.0 -> differing sets MUST report drift!
+        let single_lock = format!(
+            r#"{{
+  "schemaVersion": 1,
+  "abiVersion": {abi},
+  "packages": [
+    {{"name":"root","version":"0.1.0","source":"root","sha256":"{sha1}","license":null,"effects":[],"dependencies":{{"d1":1}}}},
+    {{"name":"shared","version":"1.0.0","source":"registry","sha256":"{sha1}","license":null,"effects":[],"dependencies":{{}}}}
+  ]
+}}"#
+        );
+        fs::write(root.join("pkg-b/shiki.lock"), &single_lock).unwrap();
+        let drifts = ws.version_drift(&super::super::Options::default());
+        assert_eq!(drifts.len(), 1, "{drifts:?}");
+        assert_eq!(drifts[0].dependency, "shared");
     }
 }

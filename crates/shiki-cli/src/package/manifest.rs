@@ -481,6 +481,12 @@ pub fn validate_manifest(
                 "invalid workspace.members: expected an array of non-empty member path strings",
             )
         })?;
+        if arr.is_empty() {
+            return Err(mandatory_error(
+                file,
+                "invalid workspace.members: workspace must declare at least one member",
+            ));
+        }
         for elem in arr.iter() {
             if elem.as_str().is_none_or(|s| s.trim().is_empty()) {
                 return Err(mandatory_error(

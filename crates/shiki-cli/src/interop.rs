@@ -258,13 +258,16 @@ pub fn build(
     }
     persist(&path, &bytes)?;
     if json {
-        println!(
-            "{}",
-            json!({"schemaVersion":1,"backend":target,"bindings":bindings,
-            "compilerVersion":env!("CARGO_PKG_VERSION"),"path":path,"library":companion,
-            "exports":api.iter().map(|f| f.name).collect::<Vec<_>>(),
-            "sha256":format!("{:x}",Sha256::digest(&bytes))})
-        );
+        crate::emit_build_json(json!({
+            "schemaVersion": 1,
+            "backend": target,
+            "bindings": bindings,
+            "compilerVersion": env!("CARGO_PKG_VERSION"),
+            "path": path,
+            "library": companion,
+            "exports": api.iter().map(|f| f.name).collect::<Vec<_>>(),
+            "sha256": format!("{:x}", Sha256::digest(&bytes))
+        }));
     } else {
         println!("{}", path.display());
     }
