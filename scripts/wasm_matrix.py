@@ -64,9 +64,9 @@ GRANTS = {"files", "read_root", "create_root", "modify_root", "environment", "cl
 # Detecting denominator shrinkage prevents quietly deleting required inputs or
 # reclassifying gaps out of the required set.
 DENOMINATOR_FLOORS = {
-    "wasm-gc": {"required_ok": 484, "required_runtime_error": 18},
-    "wasm": {"required_ok": 474, "required_runtime_error": 16},
-    "wasip2:cli": {"required_ok": 484, "required_runtime_error": 18},
+    "wasm-gc": {"required_ok": 485, "required_runtime_error": 18},
+    "wasm": {"required_ok": 475, "required_runtime_error": 16},
+    "wasip2:cli": {"required_ok": 485, "required_runtime_error": 18},
     "wasip2:http": {"required_ok": 5, "required_runtime_error": 0},
 }
 
