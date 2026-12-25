@@ -1208,7 +1208,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       Err(d) => return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", a, i) }], pos: i },
       Ok(_) => (),
     }
-  } else if p.ts[a].kind == Kind.Symbol && !opening(w) && !["-", "!", "~", "."].contains(w) {
+  } else if p.ts[a].kind == Kind.Symbol && !opening(w) && !["-", "!", "~", ".", "?"].contains(w) {
     return Parsed { nodes: [failure(p, a, "expected expression")], pos: i }
   }
   if lexer.is_reserved(w) && !["fn", "async", "await", "match", "if", "while", "for", "loop", "break", "return", "continue", "true", "false"].contains(w) {
@@ -1477,6 +1477,14 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
     let rhs = expr(p, i, b, 15, depth + 1)
     nodes = rhs.nodes
     i = rhs.pos
+  }
+  if w == "?" {
+    if i < b && ident(p, i) {
+      i += 1
+      special = "Hole"
+    } else {
+      return Parsed { nodes: [failure(p, i, "expected identifier")], pos: i }
+    }
   }
   if w == "." && i < b && p.ts[i].kind == Kind.Ident {
     i += 1
@@ -3243,9 +3251,92 @@ fn test_prefix_error(p: Input, at: Int) -> Option[Diagnostic] {
   None
 }
 
+struct DescribeParsed { names: Set[String], parsed: Parsed }
+
+fn read_describe(p: Input, start: Int, b: Int, depth: Int, siblings: Set[String]) -> DescribeParsed {
+  let fail = fn(at: Int, msg: String) -> DescribeParsed {
+    DescribeParsed { names: siblings, parsed: invalid(p, at, msg) }
+  }
+  let mut i = start + 2
+  if i >= b || p.w[i] != "(" {
+    return fail(i, "expected '('")
+  }
+  let close_paren = p.close[i]
+  if close_paren == i {
+    return fail(i, "expected ')'")
+  }
+  if i + 1 >= close_paren || p.ts[i + 1].kind != Kind.String {
+    return fail(i + 1, "expected a @describe name string")
+  }
+  let name = match lexer.decode(p.source, p.ts[i + 1], false) {
+    Ok(lexer.Literal.Text(s)) => s,
+    _ => return fail(i + 1, "expected a @describe name string"),
+  }
+  if i + 2 != close_paren {
+    return fail(i + 2, "expected ')'")
+  }
+  let mut bad_char = false
+  for c in name.chars() {
+    if c == '/' || c.to_int() < 32 || c.to_int() == 127 { bad_char = true }
+  }
+  if name.trim().is_empty() || bad_char {
+    return fail(start, "a @describe name is non-empty text without '/' or control characters")
+  }
+  if depth >= 16 {
+    return fail(start, "@describe nesting limit exceeded")
+  }
+  if siblings.contains(name) {
+    return fail(start, "duplicate @describe name '" + name + "' in this scope")
+  }
+  let next_siblings = siblings.insert(name)
+  i = nl(p, close_paren + 1)
+  if i >= b || p.w[i] != "{" {
+    return fail(i, "expected '{'")
+  }
+  let stop = p.close[i]
+  if stop == i || stop >= b {
+    return fail(i, "expected '}'")
+  }
+  let mut nested: Set[String] = Set.new()
+  let mut out: Array[Node] = []
+  let mut j = i + 1
+  while j < stop {
+    if sep(p.w[j]) {
+      j += 1
+      continue
+    }
+    if p.w[j] == "@" && j + 1 < stop && p.w[j + 1] == "describe" {
+      let sub = read_describe(p, j, stop, depth + 1, nested)
+      nested = sub.names
+      out = out.concat(sub.parsed.nodes)
+      if has_failure(sub.parsed.nodes) {
+        return DescribeParsed { names: next_siblings, parsed: Parsed { nodes: out, pos: sub.parsed.pos } }
+      }
+      j = sub.parsed.pos
+      continue
+    }
+    let h = prefix(p, j, stop)
+    let is_private = match h.visibility { Visibility.Private => true, _ => false }
+    let valid_test = is_private && !h.attrs.is_empty() && h.attrs.iter().all(fn(a: Attribute) { ["test", "before_each", "after_each"].contains(a.name.text) }) && p.w[h.next] == "fn"
+    if !valid_test {
+      return DescribeParsed { names: next_siblings, parsed: Parsed { nodes: out.push(failure(p, j, "@describe holds only @test, @before_each, @after_each and @describe items")), pos: j } }
+    }
+    let item = read_function(p, h, stop, false, 0, false, false)
+    if has_failure(item.nodes) {
+      return DescribeParsed { names: next_siblings, parsed: Parsed { nodes: out.concat(item.nodes), pos: item.pos } }
+    }
+    let next_pos = if item.pos > j { item.pos } else { j + 1 }
+    out = out.concat(item.nodes).push(node(p, "Function", j, next_pos))
+    j = next_pos
+  }
+  out = out.push(node(p, "Describe", start, stop + 1))
+  DescribeParsed { names: next_siblings, parsed: Parsed { nodes: out, pos: stop + 1 } }
+}
+
 fn inspect_input(l: Lexed, p: Input) -> Tree {
   let mut errors = p.errors
   let mut nodes: Array[Node] = []
+  let mut describes: Set[String] = Set.new()
   let end = p.ts.len() - 1
   let mut i = 0
   let mut imports = true
@@ -3254,6 +3345,32 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
       continue
     }
     let start = i
+    if p.w[start] == "@" && start + 1 < end && p.w[start + 1] == "describe" {
+      imports = false
+      let res = read_describe(p, start, end, 0, describes)
+      describes = res.names
+      let mut desc_issue: Option[Diagnostic] = None
+      i = res.parsed.pos
+      for n in res.parsed.nodes {
+        if n.kind == "Failure" {
+          desc_issue = n.issue
+          i = if n.end > n.start { index(p, n.end) } else { index(p, n.start) }
+          break
+        }
+      }
+      match desc_issue {
+        Some(d) => {
+          errors = errors.push(d)
+          i = synchronize(p, if i > start { i - 1 } else { start })
+          nodes = nodes.push(node(p, "Error", start, i))
+        },
+        None => {
+          if i <= start { i = start + 1 }
+          nodes = nodes.concat(res.parsed.nodes)
+        },
+      }
+      continue
+    }
     let h = prefix(p, i, end)
     let kind = declaration(p.w[h.next])
     let mut recovery = start
@@ -3396,17 +3513,20 @@ fn until(p: Input, a: Int, b: Int, stops: Array[String]) -> Int {
 fn row(p: Input, i: Int) -> Effects {
   let mut labels: Array[Name] = []
   let mut tail: Option[Name] = None
-  if p.w[i] == "effects" && p.w[i + 1] == "{" {
-    let end = p.close[i + 1]
-    let bar = until(p, i + 2, end, ["|"])
-    let mut j = i + 2
-    while j < bar {
-      let first = name(p, j)
-      let qualified = j + 2 < bar && p.w[j + 1] == "." && p.aliases.contains(first.text)
-      if !sep(first.text) { labels = labels.push(if qualified { Name { text: first.text + "::" + p.w[j + 2], span: span(p, j, j + 3) } } else { first }) }
-      j += if qualified { 3 } else { 1 }
+  if i >= 0 && i < p.w.len() && p.w[i] == "effects" && i + 1 < p.w.len() {
+    let open = nl(p, i + 1)
+    if open < p.w.len() && p.w[open] == "{" {
+      let end = p.close[open]
+      let bar = until(p, open + 1, end, ["|"])
+      let mut j = open + 1
+      while j < bar {
+        let first = name(p, j)
+        let qualified = j + 2 < bar && p.w[j + 1] == "." && p.aliases.contains(first.text)
+        if !sep(first.text) { labels = labels.push(if qualified { Name { text: first.text + "::" + p.w[j + 2], span: span(p, j, j + 3) } } else { first }) }
+        j += if qualified { 3 } else { 1 }
+      }
+      if bar + 1 < end { tail = Some(name(p, bar + 1)) }
     }
-    if bar + 1 < end { tail = Some(name(p, bar + 1)) }
   }
   Effects { labels, tail }
 }
@@ -3811,6 +3931,7 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int, children: Array[Int]) -> 
     _ if tag.starts_with("Var ") && p.units.contains(w) => ExprKind.Record(ast.RecordKind.Struct, [], name(p, a), []),
     "Var Self" if p.units.contains(p.owner) => ExprKind.Record(ast.RecordKind.Struct, [], qualified(p, a, b), field_keys(p, a, b)),
     "Var Self" => ExprKind.Var(qualified(p, a, b)),
+    "Hole" => ExprKind.Var(Name { text: "?" + p.w[a + 1], span: Span { start: p.ts[a].start, end: p.ts[a + 1].end } }),
     "Implicit" | "Qualified" => ExprKind.Var(qualified(p, a, b)),
     "Unit" => ExprKind.Unit,
     "Try" => ExprKind.Try,
@@ -4963,9 +5084,10 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
       let start = nl(p, i + 1)
       i = until(p, start, b, ["effects", "requires", "ensures", "decreases", "where", "{", "\n", ";"])
       result = Some(ty(p, start, i))
-    } else if w == "effects" && p.w[i + 1] == "{" {
+    } else if w == "effects" && i + 1 < p.w.len() && p.w[nl(p, i + 1)] == "{" {
+      let open = nl(p, i + 1)
       effect_row = row(p, i)
-      i = p.close[i + 1] + 1
+      i = p.close[open] + 1
     } else if w == "requires" || w == "ensures" || w == "decreases" {
       let clause = pratt(Input { locals, ..p }, nl(p, i + 1), b, 1, 0, false)
       arena = lower(l, p, clause.nodes, arena)?
@@ -5593,7 +5715,11 @@ fn lift(l: Lexed, p: Input, owners: Array[Function], previous: Array[Expr]) -> R
   let mut consts: Array[ast.Const] = []
   let mut taken: Set[String] = Set.new()
   let mut arena = previous
-  for owner in owners.sort_by_key(source_order) {
+  let mut queue = owners.sort_by_key(source_order)
+  let mut q = 0
+  while q < queue.len() {
+    let owner = queue[q]
+    q += 1
     let body = arena[owner.body].span
     let mut locals: Array[(Int, Name)] = []
     let mut i = index(p, body.start) + 1
@@ -5625,7 +5751,9 @@ fn lift(l: Lexed, p: Input, owners: Array[Function], previous: Array[Expr]) -> R
             taken = taken.insert(text)
             let key = Name { text, ..s.name }
             locals = locals.push((i, key))
-            items = items.push(Function { signature: Prototype { name: key, ..s }, ..f })
+            let lifted_fn = Function { signature: Prototype { name: key, ..s }, ..f }
+            items = items.push(lifted_fn)
+            queue = queue.push(lifted_fn)
           },
           None => (),
         }

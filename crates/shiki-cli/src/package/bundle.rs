@@ -116,7 +116,7 @@ impl Bundle {
                 "expected src/lib.shiki and at most 4096 sources",
             ));
         }
-        let mut effects = Effects::new();
+        let mut modules = Vec::with_capacity(self.sources.len());
         for (key, text) in &self.sources {
             if !key
                 .strip_suffix(".shiki")
@@ -124,15 +124,47 @@ impl Bundle {
             {
                 return Err(error(file, format!("invalid module path {key:?}")));
             }
-            let info = shiki_syntax::module_info(text)
-                .map_err(|d| error(file, format!("{key}: {}", d.message)))?;
-            effects.extend(
-                info.effects
-                    .into_iter()
-                    .filter(|s| shiki_syntax::EFFECTS.contains(&s.as_str())),
-            );
+            modules.push((key.as_str(), text.as_str()));
         }
-        Ok(effects)
+        match crate::stage2_query::query_module_info(&modules) {
+            Ok(info) => Ok(info
+                .declared_effects
+                .into_iter()
+                .filter(|s| shiki_syntax::EFFECTS.contains(&s.as_str()))
+                .collect()),
+            Err(crate::stage2_query::QueryError::Diagnostic { path, message, .. }) => {
+                if path.is_empty() {
+                    Err(error(file, message))
+                } else {
+                    Err(error(file, format!("{path}: {message}")))
+                }
+            }
+            Err(crate::stage2_query::QueryError::Transport(message)) => Err(error(
+                file,
+                format!("Stage 2 module-info query failed: {message}"),
+            )),
+            Err(crate::stage2_query::QueryError::Unavailable) => {
+                let mut effects = Effects::new();
+                for (key, text) in &self.sources {
+                    if let Some(reason) = crate::stage2_detect::stage0_only_reason(text) {
+                        return Err(error(
+                            file,
+                            format!(
+                                "{key}: uses Stage 2 syntax ({reason}), which requires the distributed Shiki CLI built with Stage 2 (not a Stage 0-only build)"
+                            ),
+                        ));
+                    }
+                    let info = shiki_syntax::module_info(text)
+                        .map_err(|d| error(file, format!("{key}: {}", d.message)))?;
+                    effects.extend(
+                        info.effects
+                            .into_iter()
+                            .filter(|s| shiki_syntax::EFFECTS.contains(&s.as_str())),
+                    );
+                }
+                Ok(effects)
+            }
+        }
     }
 }
 

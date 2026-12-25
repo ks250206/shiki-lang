@@ -4,6 +4,8 @@ module incremental
 // link adapter. The trusted compiler host supplies hashing and atomic I/O.
 import ast
 import check
+import local as local_check
+import no_alloc
 import parser
 import infer
 import lexer
@@ -215,7 +217,7 @@ pub async fn prepare(sources: Array[(String, String)], parsed: Map[String, ast.P
 
 pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[infer.Checked, resolve.Problem] effects { Async, Process } {
   let g = resolve.globals(resolve.load_with(sources, parsed)?)?
-  if scope == "" || sources.len() != g.modules.len() {
+  if scope == "" || sources.len() != g.modules.len() || no_alloc.has_any(g) || local_check.has_any(g) {
     return infer.check(g)
   }
   // Global impl and method search can see modules outside the immediate

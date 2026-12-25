@@ -1058,6 +1058,13 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0387](specification/0387-plot-export-fonts-and-primitives.md) | `std.plot.export` の文字列の実測・複数書体・代替書体 |
 | [ADR 0388](specification/0388-plot-accessors-limits-mathtext-preview.md) | 作図の読み出し・上限・欠損とクリップ・数式ラベル・対話プレビューの設計 |
 
+### Phase 17 基盤（#717）の設計記録
+
+| ADR | 項目 |
+| --- | --- |
+| [ADR 0389](specification/0389-requires-stage2-routing-and-diagnostics.md) | パッケージ全体の `requires_stage2` 二段階判定と Stage 2 診断抜け補完（小さい M0） |
+| [ADR 0390](specification/0390-stage2-versioned-query-api-and-bundle-effects.md) | Stage 2 の版管理された問い合わせ API（`module-info` / `analysis`）と `Bundle::effects` 移行 |
+
 ## 15. 保留事項
 
 以下は設計の方向性は決まっているが実装前に RFC/ADR が必要。選択肢の列挙は採用確定を意味しない。

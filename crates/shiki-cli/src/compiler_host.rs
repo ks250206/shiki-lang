@@ -93,13 +93,60 @@ pub fn wasm_stack_args() -> [&'static str; 3] {
 }
 
 // Requests run serially on the CLI's large-stack worker.
+type EmbeddedStage2Invoker = fn(Vec<String>) -> Option<u8>;
+static EMBEDDED_STAGE2_INVOKER: std::sync::OnceLock<EmbeddedStage2Invoker> =
+    std::sync::OnceLock::new();
+static STAGE0_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn register_embedded_stage2(invoker: EmbeddedStage2Invoker) {
+    let _ = EMBEDDED_STAGE2_INVOKER.set(invoker);
+}
+
+pub fn has_embedded_stage2() -> bool {
+    EMBEDDED_STAGE2_INVOKER.get().is_some()
+}
+
+pub fn invoke_embedded_stage2(args: Vec<String>) -> Option<Option<u8>> {
+    EMBEDDED_STAGE2_INVOKER.get().map(|f| f(args))
+}
+
+pub fn set_stage0_forced(forced: bool) {
+    STAGE0_FORCED.store(forced, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn stage0_forced() -> bool {
+    STAGE0_FORCED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 thread_local! {
     static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     static STAGE2_STALE_WASM: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    static STAGE2_GRAPH_OPTIONS: std::cell::RefCell<(bool, Option<std::path::PathBuf>)> = const { std::cell::RefCell::new((false, None)) };
+    static STAGE2_CALLBACK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOST_INPUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, (String, String)>> = Default::default();
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STAGE2_NO_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn in_stage2_callback() -> bool {
+    STAGE2_CALLBACK_DEPTH.get() > 0
+}
+
+struct CallbackDepthGuard;
+
+impl CallbackDepthGuard {
+    fn enter() -> Self {
+        STAGE2_CALLBACK_DEPTH.set(STAGE2_CALLBACK_DEPTH.get() + 1);
+        Self
+    }
+}
+
+impl Drop for CallbackDepthGuard {
+    fn drop(&mut self) {
+        STAGE2_CALLBACK_DEPTH.set(STAGE2_CALLBACK_DEPTH.get().saturating_sub(1));
+    }
 }
 
 pub fn begin_preparation(input: Vec<String>) {
@@ -136,11 +183,20 @@ pub fn finish_preparation() -> String {
 pub fn set_stage2_args(args: Vec<String>) {
     native::take_rejection();
     HOST_REQUIRED.set(false);
+    STAGE2_NO_HANDOFF.set(false);
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = Some(args));
 }
 
 /// Register a validated candidate stale Wasm build artifact path for cleanup if
 /// embedded Stage 2 exits early via `Cli.exit(1)` (ADR 0373).
+pub fn set_stage2_graph_options(offline: bool, registry: Option<std::path::PathBuf>) {
+    STAGE2_GRAPH_OPTIONS.with(|slot| *slot.borrow_mut() = (offline, registry));
+}
+
+pub fn stage2_graph_options() -> (bool, Option<std::path::PathBuf>) {
+    STAGE2_GRAPH_OPTIONS.with_borrow(Clone::clone)
+}
+
 pub fn set_stage2_stale_wasm(dest: Option<std::path::PathBuf>) {
     STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = dest);
 }
@@ -165,6 +221,7 @@ fn cleanup_stage2_stale_wasm() {
 pub fn finish_stage2() -> bool {
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = None);
     STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = None);
+    STAGE2_NO_HANDOFF.set(false);
     HOST_REQUIRED.replace(false)
 }
 
@@ -179,8 +236,15 @@ fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 /// Record the route of the build or run that Stage 2 finished by itself.
-/// Its other commands have no route.
-fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
+/// Its other commands have no route unless an explicit command override is
+/// supplied (e.g. a `--pipeline legacy` preflight refusal).
+fn stage2_route_override(
+    cmd_override: Option<&str>,
+    target: Option<&str>,
+    requested_override: Option<&str>,
+    route: &str,
+    reason: Option<&str>,
+) {
     if !route::enabled() {
         return;
     }
@@ -191,11 +255,14 @@ fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
         "external"
     };
     let args = embedded.unwrap_or_else(|| std::env::args().skip(1).collect());
-    let Some(command @ ("run" | "build" | "science")) = args.first().map(String::as_str) else {
+    let Some(command @ ("run" | "build" | "science")) =
+        cmd_override.or_else(|| args.first().map(String::as_str))
+    else {
         return;
     };
     let default = std::env::var("SHIKI_PIPELINE").unwrap_or_default();
-    let requested = option(&args, "--pipeline")
+    let requested = requested_override
+        .or_else(|| option(&args, "--pipeline"))
         .or(Some(default.as_str()))
         .filter(|s| !s.is_empty())
         .unwrap_or("auto");
@@ -205,6 +272,10 @@ fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
     route::finish(Some(binary), command, target, requested, route, reason);
     // The standalone driver ends in C, without returning to the CLI.
     route::flush();
+}
+
+fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
+    stage2_route_override(None, target, None, route, reason);
 }
 
 fn stage2_unsupported(target: Option<&str>) {
@@ -854,6 +925,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             crate::incremental::options(&mut args);
             args
         }
+        "Fs.read_text" if arg(0)? == "\0host-backend" && STAGE2_NO_HANDOFF.get() => {
+            stage2_unsupported(None);
+            return Err(io::Error::other(
+                "package requires Stage 2; host fallback refused",
+            ));
+        }
         "Fs.read_text"
             if arg(0)? == "\0host-backend" && STAGE2_ARGS.with(|slot| slot.borrow().is_some()) =>
         {
@@ -881,7 +958,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             if let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF")
                 && STAGE2_ARGS.with_borrow(Option::is_none)
             {
-                serde_json::from_slice(&fs::read(Path::new(&marker).with_extension("inputs"))?)?
+                let inputs = Path::new(&marker).with_extension("inputs");
+                if inputs.is_file() {
+                    serde_json::from_slice(&fs::read(inputs)?)?
+                } else {
+                    Vec::new()
+                }
             } else {
                 HOST_INPUT.take()
             }
@@ -896,8 +978,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             vec![]
         }
-        "Fs.list" if arg(0)?.starts_with("\0graph:") => graph(&arg(0)?[7..], false)?,
-        "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true)?,
+        "Fs.list" if arg(0)?.starts_with("\0graph:") => graph(&arg(0)?[7..], false, false)?,
+        "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true, false)?,
+        "Fs.list" if arg(0)?.starts_with("\0graph-tests:") => graph(&arg(0)?[13..], false, true)?,
+        "Fs.list" if arg(0)?.starts_with("\0locked-tests:") => graph(&arg(0)?[14..], true, true)?,
         "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
@@ -1033,8 +1117,13 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0core-bench" => gpu::bench_service(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0gpu" => gpu_service(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0gpu-science" => science_service(&args[2..])?,
-        "Process.spawn" if matches!(arg(0)?, "\0jit" | "\0interpreter") => {
-            execute_core(arg(2)?, arg(3)? == "true", arg(0)? == "\0jit")?
+        "Process.spawn" if matches!(arg(0)?, "\0jit" | "\0interpreter" | "\0test-core") => {
+            execute_core(
+                arg(2)?,
+                arg(3)? == "true",
+                arg(0)? == "\0jit",
+                arg(0)? != "\0test-core",
+            )?
         }
         "Fs.list" => {
             let mut names = fs::read_dir(arg(0)?)?
@@ -1123,9 +1212,23 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             vec![]
         }
+        "Fs.write_text" if arg(0)? == "\0no-handoff" => {
+            STAGE2_NO_HANDOFF.set(!arg(1)?.is_empty());
+            vec![]
+        }
         "Fs.write_text" if arg(0)? == "\0legacy-unsupported" => {
-            let reason = Some("legacy_pipeline_unsupported");
-            stage2_route(Some(arg(1)?), "unsupported", reason);
+            let raw = arg(1)?;
+            let (cmd_override, target) = match raw.split_once(':') {
+                Some((c, t)) => (Some(c), t),
+                None => (None, raw),
+            };
+            stage2_route_override(
+                cmd_override,
+                Some(target),
+                Some("legacy"),
+                "unsupported",
+                Some("legacy_pipeline_unsupported"),
+            );
             vec![]
         }
         "Fs.write_text" if arg(0)?.starts_with("\0rejected:") => {
@@ -1293,6 +1396,7 @@ pub unsafe extern "C" fn shiki_host_v1_invoke(
     write: unsafe extern "C" fn(*mut std::ffi::c_void, u32, *const Text, usize) -> u32,
 ) -> u32 {
     std::panic::catch_unwind(|| {
+        let _guard = CallbackDepthGuard::enter();
         // SAFETY: the trusted compiler marshaller supplies borrowed slices.
         let result = (|| unsafe {
             let args = std::slice::from_raw_parts(argv, argc)
@@ -1392,26 +1496,38 @@ pub unsafe extern "C" fn shiki_host_v1_float_text(
 
 // NUL-prefixed services are unreachable as filesystem paths or executable
 // names. They reuse the compiler-only vector ABI, including on Stage 1.
-fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
+fn graph(root: &str, locked: bool, include_tests: bool) -> io::Result<Vec<String>> {
     let embedded = STAGE2_ARGS.with(|slot| slot.borrow().is_some());
+    let (graph_offline, graph_registry) = stage2_graph_options();
     let mut options = crate::package::Options {
         locked,
-        ..Default::default()
+        offline: graph_offline || std::env::var("SHIKI_STAGE2_OFFLINE").as_deref() == Ok("1"),
+        registry: graph_registry.or_else(|| {
+            std::env::var_os("SHIKI_STAGE2_REGISTRY")
+                .filter(|v| !v.is_empty())
+                .map(Into::into)
+        }),
     };
     if embedded {
         let mut args = std::env::args().skip(1).take_while(|a| a != "--");
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--offline" => options.offline = true,
-                "--registry" => options.registry = args.next().map(Into::into),
+                "--registry" => {
+                    if options.registry.is_none() {
+                        options.registry = args.next().map(Into::into);
+                    } else {
+                        args.next();
+                    }
+                }
                 _ => (),
             }
         }
-        if options.registry.is_none() && !options.offline {
-            options.registry = std::env::var_os("SHIKI_REGISTRY")
-                .filter(|v| !v.is_empty())
-                .map(Into::into);
-        }
+    }
+    if options.registry.is_none() && !options.offline {
+        options.registry = std::env::var_os("SHIKI_REGISTRY")
+            .filter(|v| !v.is_empty())
+            .map(Into::into);
     }
     let path = Path::new(root);
     let project = if path.is_file() {
@@ -1433,8 +1549,41 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
         "src:".into(),
         project.packages[0].src.display().to_string(),
     ];
+    if include_tests && let Some(pkg_root) = project.packages[0].src.parent() {
+        let tests_dir = pkg_root.join("tests");
+        if tests_dir.is_dir() && !project.packages[0].deps.contains_key("tests") {
+            let src_dir = &project.packages[0].src;
+            let src_base = src_dir.display().to_string().replace('\\', "/");
+            let tests_str = tests_dir.display().to_string();
+            let tests_base = tests_str.replace('\\', "/");
+            let mount_name =
+                if !src_dir.join("tests.shiki").is_file() && !src_dir.join("tests").is_dir() {
+                    "tests"
+                } else {
+                    "__shiki_tests"
+                };
+            rows.extend([
+                "tests:".into(),
+                tests_str.clone(),
+                format!("{src_base}/{mount_name}"),
+                tests_str,
+            ]);
+            if let Some(pkg_name) = crate::package::manifest_name(pkg_root) {
+                rows.extend([
+                    format!("{tests_base}/{}", pkg_name.replace('-', "_")),
+                    src_dir.display().to_string(),
+                ]);
+            }
+            for (dep_name, id) in &project.packages[0].deps {
+                rows.extend([
+                    format!("{tests_base}/{dep_name}"),
+                    project.packages[*id].src.display().to_string(),
+                ]);
+            }
+        }
+    }
     for package in &project.packages {
-        if package.registry && !(embedded && package.snapshot.is_some()) {
+        if package.registry && package.snapshot.is_none() {
             return Err(io::Error::other("Stage 2 requires local path dependencies"));
         }
         let base = package.src.display().to_string().replace('\\', "/");
@@ -1686,7 +1835,12 @@ fn user_input(request: &str) -> io::Result<crate::Input> {
     Ok(input)
 }
 
-fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>> {
+fn execute_core(
+    request: &str,
+    json: bool,
+    jit: bool,
+    record_route: bool,
+) -> io::Result<Vec<String>> {
     let mut input = user_input(request)?;
     if let Err(errors) = crate::ir::verify(&input.core) {
         return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));
@@ -1700,12 +1854,12 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         }
     };
     let target = if jit { "jit" } else { "interpreter" };
-    let outcome = if jit {
+    let run_jit = |verified: &crate::ir::Verified<'_>| -> io::Result<Result<(), Vec<String>>> {
         use shiki_interpreter::native_codegen::jit::{self, Rejection};
-        let code = match jit::compile_verified(&verified) {
+        let code = match jit::compile_verified(verified) {
             Ok(code) => code,
             Err(Rejection::Unsupported(u)) => {
-                return Ok(refused(target, &u, &input.sources, json));
+                return Ok(Err(refused(target, &u, &input.sources, json)));
             }
             Err(e) => {
                 let message = format!("JIT: {e:?}");
@@ -1718,22 +1872,42 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
             .function("main")
             .or_else(|| code.function("@::main"))
             .ok_or_else(|| io::Error::other("missing main function"))?;
-        stage2_route(Some(target), "core", None);
-        code.call(main, None).map(|_| ())
+        if record_route {
+            stage2_route(Some(target), "core", None);
+        }
+        Ok(match code.call(main, None) {
+            Ok(_) => Ok(()),
+            Err(d) => Err(failed(&d, &input.sources, json)),
+        })
+    };
+    let outcome = if jit {
+        match run_jit(&verified)? {
+            Ok(()) => Ok(()),
+            Err(out) => return Ok(out),
+        }
     } else {
-        let vm = match crate::ir::compile_with_config(&verified, &config) {
-            Ok(vm) => vm,
-            Err(u) => return Ok(refused(target, &u, &input.sources, json)),
-        };
-        let main = vm
-            .function("main")
-            .or_else(|| vm.function("@::main"))
-            .ok_or_else(|| io::Error::other("missing main function"))?;
-        stage2_route(Some(target), "core", None);
-        vm.run_entry(
-            main,
-            verified.program().functions[main.0].signature.item.span,
-        )
+        match crate::ir::compile_with_config(&verified, &config) {
+            Ok(vm) => {
+                let main = vm
+                    .function("main")
+                    .or_else(|| vm.function("@::main"))
+                    .ok_or_else(|| io::Error::other("missing main function"))?;
+                if record_route {
+                    stage2_route(Some(target), "core", None);
+                }
+                vm.run_entry(
+                    main,
+                    verified.program().functions[main.0].signature.item.span,
+                )
+            }
+            // CoreVm only supports a subset of verified Core (e.g. scalar
+            // MakeDyn). Fall through to in-process Core JIT on the same
+            // verified Core IR before refusing (never back to Stage 0).
+            Err(_) => match run_jit(&verified)? {
+                Ok(()) => Ok(()),
+                Err(out) => return Ok(out),
+            },
+        }
     };
     Ok(match outcome {
         Err(d) => failed(&d, &input.sources, json),
