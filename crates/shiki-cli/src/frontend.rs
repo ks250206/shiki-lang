@@ -1426,10 +1426,37 @@ mod tests {
         )
         .unwrap();
         let p = pkg.to_string_lossy();
-        let meta = |reason: &[&str]| [&["check"], reason, &[p.as_ref(), "--no-tests"]].concat();
+        let meta = |reason: &[&str]| -> Vec<String> {
+            [&["check"], reason, &[p.as_ref(), "--no-tests"]]
+                .concat()
+                .into_iter()
+                .map(String::from)
+                .collect()
+        };
         let (args, preflight) = route(&format!("run --target interpreter {p}")).unwrap();
+        // Stage 2 runs this package itself, and `run` never loads tests/.
+        assert!(!preflight);
+        assert_eq!(
+            args,
+            [
+                "run",
+                "--default-interpreter",
+                "--target",
+                "interpreter",
+                p.as_ref()
+            ]
+        );
+        let (args, preflight) = route(&format!("run --offline {p}")).unwrap();
         assert!(preflight);
-        assert_eq!(args, meta(&["--for-host-meta", "run:interpreter"]));
+        assert_eq!(
+            args,
+            meta(&[
+                "--for-host",
+                "--offline",
+                "--for-host-meta",
+                "run:interpreter"
+            ])
+        );
         let (args, preflight) = route(&format!(
             "build --target js --bindings typescript -o out {p}"
         ))
