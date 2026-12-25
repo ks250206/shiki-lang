@@ -2052,6 +2052,7 @@ fn make_writable(path: &std::path::Path) {
     }
     #[cfg(not(unix))]
     {
+        #[allow(clippy::permissions_set_readonly_false)] // Unix uses owner-write above.
         perms.set_readonly(false);
     }
     std::fs::set_permissions(path, perms).unwrap();

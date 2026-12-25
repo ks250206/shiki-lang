@@ -788,7 +788,7 @@ fn phase17_library_path_registry_git_lock_publish_sbom_locked_offline() {
         .unwrap()
         .trim()
         .to_owned();
-    let git_url = format!("file://{}", git_repo.display());
+    let git_url = url::Url::from_file_path(&git_repo).unwrap();
     let git_app = dir.path().join("git_app");
     write_pkg(
         &git_app,

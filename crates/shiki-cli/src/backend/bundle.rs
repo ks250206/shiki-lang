@@ -116,6 +116,7 @@ fn native(path: &Path, data: &[u8]) -> Fallible<()> {
         permissions.set_mode(permissions.mode() | 0o200);
     }
     #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)] // Windows read-only attribute.
     permissions.set_readonly(false);
     fs::set_permissions(path, permissions).map_err(io)?;
     #[cfg(target_os = "macos")]
