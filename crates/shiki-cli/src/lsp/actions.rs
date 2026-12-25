@@ -11,8 +11,8 @@ fn unnecessary(code: &str) -> bool {
     )
 }
 
-pub(super) fn diagnostic(lines: &Positions<'_>, f: &Finding) -> Value {
-    let mut value = json!({"source":"Shiki","severity":2,"code":f.code,"message":f.message,
+pub(super) fn diagnostic(lines: &Positions<'_>, f: &Finding, severity: u8) -> Value {
+    let mut value = json!({"source":"Shiki","severity":severity,"code":f.code,"message":f.message,
         "range":lines.range(f.span)});
     if unnecessary(f.code) {
         value["tags"] = json!([1]);
@@ -39,8 +39,9 @@ fn title(f: &Finding, text: &str) -> String {
 }
 
 impl Server {
-    /// The unsuppressed lint findings of an open document that checks.
-    pub(super) fn lint(&self, path: &Path) -> Vec<Finding> {
+    /// The unsuppressed lint findings of an open document that checks, paired
+    /// with their LSP diagnostic severity (`1` = Error for `deny`, `2` = Warning).
+    pub(super) fn lint(&self, path: &Path) -> Vec<(Finding, u8)> {
         let mut loaded = Loaded::default();
         let Ok(program) = self.program(path, &mut loaded) else {
             return vec![];
@@ -48,16 +49,25 @@ impl Server {
         let Ok(checked) = shiki_interpreter::check(&program) else {
             return vec![];
         };
+        let lint_config = &loaded.lint;
         findings(&loaded.files[0].1, &program, &checked)
             .into_iter()
-            .filter(|f| f.suppressed.is_none())
+            .filter(|f| {
+                f.suppressed.is_none()
+                    && lint_config.get(f.code) != Some(package::LintSeverity::Allow)
+            })
             .filter_map(|mut f| {
+                let severity = if lint_config.get(f.code) == Some(package::LintSeverity::Deny) {
+                    1
+                } else {
+                    2
+                };
                 f.span = loaded.written(f.span)?;
                 // An edit of text that the user did not write is no fix.
                 for (span, _) in &mut f.fix {
                     *span = loaded.written(*span)?;
                 }
-                Some(f)
+                Some((f, severity))
             })
             .collect()
     }
@@ -71,7 +81,7 @@ impl Server {
         let url = params["textDocument"]["uri"].as_str()?;
         let mut actions = vec![];
         let lines = Positions::new(text);
-        for f in self.lint(&path) {
+        for (f, severity) in self.lint(&path) {
             if f.fix.is_empty() || f.span.end < start || f.span.start > end {
                 continue;
             }
@@ -86,7 +96,7 @@ impl Server {
                 json!({"changes":{(url):edits}})
             };
             actions.push(json!({"title":title(&f, text),"kind":"quickfix",
-                "diagnostics":[diagnostic(&lines,&f)],"isPreferred":true,"edit":edit}));
+                "diagnostics":[diagnostic(&lines,&f,severity)],"isPreferred":true,"edit":edit}));
         }
         Some(Value::Array(actions))
     }

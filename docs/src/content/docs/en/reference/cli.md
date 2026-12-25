@@ -32,6 +32,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki debug FILE --interactive [--break LINE]` | Interactive step debugger |
 | `shiki bench FILE` / `shiki profile FILE` | Measure mean, median, p95 and calls per second for each `@bench` function (the Rust CLI times main when none are present) / profile allocations |
 | `shiki add` / `remove` / `lock` / `update` / `publish` / `mirror` / `sbom` | Dependency, lockfile, registry, and CycloneDX SBOM management |
+| `shiki <fmt\|check\|lint\|test\|doc\|build> [--workspace \| -p NAME]` | Batch-execute `[workspace]` members in deterministic topological order with independent per-member `shiki.lock` and cross-member version-drift reporting |
 | `shiki doctor [--format json]` | List enabled features, Stage 2 embedding status (warns on Stage 0 builds), and external toolchain availability (including Wasmtime 51+ and Node.js 24.2+) |
 | `shiki --version [--verbose] [--format json\|--json]` | Print version (`--verbose` / `--json` also report commit SHA, `stage2Embedded`, and effective `primaryPipeline`) |
 | `shiki compat [--against FILE]` / `shiki abi` | Edition 2026 compatibility & ABI verification |

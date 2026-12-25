@@ -17,6 +17,8 @@ description: 13 種類の組み込みエフェクトを型検査と実行権限�
 
 下表は標準インタプリタでの代表例です。`await` を使う操作は、各行のエフェクトに加えて `async fn` と `Async` を必要とします。ポリシーは `shiki run main.shiki --policy policy.json` のように渡します。
 
+> **注意**: パッケージの `shiki.toml` に記載する `[capabilities]` / `[permissions]` は、`shiki add` でのレビュー用に示す**自己申告のメタデータ専用**であり、**実行時権限を一切付与しません**。実行時のアクセス許可は厳密に `--policy` によってのみ制御されます。
+
 | エフェクト | 代表的な操作 | 実行時に必要な指定 |
 | --- | --- | --- |
 | `Async` | `Task.join`、`Task.zip`、`Task.all`、`Task.timeout`、`Channel.new` | タスクの操作自体に追加の許可は不要。子の操作にはそれぞれの許可が必要 |

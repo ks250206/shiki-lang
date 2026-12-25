@@ -148,31 +148,57 @@ fn format_modifiers(source: &str) -> Fallible<String> {
     Ok(format_stage0(&masked)?.replace(&marker, "async"))
 }
 
-fn run(args: &[&str]) -> Result<bool, String> {
-    let check = args.contains(&"--check");
-    let stdout = args.contains(&"--stdout") || args.contains(&"-");
-    let mut paths = vec![];
-    for &arg in args {
-        match arg {
-            "--check" | "--stdout" => continue,
-            "-" => paths.push(PathBuf::from("-")),
-            _ => files(Path::new(arg), &mut paths).map_err(|e| format!("{arg}: {e}"))?,
+struct FmtResult {
+    ok: bool,
+    changed_files: Vec<String>,
+}
+
+fn format_one(path: &Path, source: &str) -> Result<String, String> {
+    #[cfg(not(target_family = "wasm"))]
+    if crate::frontend::primary() == "stage2" {
+        if source.is_empty() {
+            return Ok(String::new());
         }
-    }
-    if paths.is_empty() {
-        #[cfg(not(target_family = "wasm"))]
-        if args.iter().all(|a| a.starts_with("--")) {
-            let project = crate::package::open(None).map_err(|e| e.message)?;
-            files(&project.packages[0].src, &mut paths).map_err(|e| e.to_string())?;
+        if let Some(formatted) = crate::frontend::format_host(source) {
+            return Ok(formatted);
         }
+        return match format_host(source) {
+            Err(e) => {
+                let (line, col) = crate::line_column(source, e.span.start);
+                Err(format!(
+                    "{}:{line}:{col}: error[{}]: {}",
+                    path.display(),
+                    e.code,
+                    e.message
+                ))
+            }
+            Ok(_) => Err(format!("{}: Stage 2 formatting failed", path.display())),
+        };
     }
+    format_host(source).map_err(|e| {
+        let (line, col) = crate::line_column(source, e.span.start);
+        format!(
+            "{}:{line}:{col}: error[{}]: {}",
+            path.display(),
+            e.code,
+            e.message
+        )
+    })
+}
+
+fn format_paths(
+    mut paths: Vec<PathBuf>,
+    check: bool,
+    stdout: bool,
+    json: bool,
+) -> Result<FmtResult, String> {
     paths.sort();
     paths.dedup();
     if paths.is_empty() || (stdout && paths.len() != 1) {
         return Err("expected Shiki sources (one file for stdout)".into());
     }
     #[cfg(not(target_family = "wasm"))]
-    if crate::frontend::primary() == "stage2" {
+    if crate::frontend::primary() == "stage2" && !json {
         let mut flags = vec!["fmt".to_owned()];
         if check {
             flags.push("--check".into());
@@ -184,7 +210,10 @@ fn run(args: &[&str]) -> Result<bool, String> {
                 .into_iter()
                 .map(|path| path.to_string_lossy().into_owned()),
         );
-        return Ok(crate::frontend::invoke(flags) == Some(ExitCode::SUCCESS));
+        return Ok(FmtResult {
+            ok: crate::frontend::invoke(flags) == Some(ExitCode::SUCCESS),
+            changed_files: vec![],
+        });
     }
     // Parse every file first. An error in one file leaves the entire batch intact.
     let mut changes = vec![];
@@ -197,15 +226,7 @@ fn run(args: &[&str]) -> Result<bool, String> {
         } else {
             source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        let output = format_host(&source).map_err(|e| {
-            let (line, col) = crate::line_column(&source, e.span.start);
-            format!(
-                "{}:{line}:{col}: error[{}]: {}",
-                path.display(),
-                e.code,
-                e.message
-            )
-        })?;
+        let output = format_one(&path, &source)?;
         if stdout && !check {
             print!("{output}");
         } else if source != output {
@@ -213,30 +234,425 @@ fn run(args: &[&str]) -> Result<bool, String> {
         }
     }
     let clean = changes.is_empty();
+    let mut changed_files = Vec::with_capacity(changes.len());
     for (path, output) in changes {
+        changed_files.push(path.display().to_string());
         if check {
-            eprintln!("would format {}", path.display());
+            if !json {
+                eprintln!("would format {}", path.display());
+            }
         } else {
             fs::write(&path, output).map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
-    Ok(!check || clean)
+    Ok(FmtResult {
+        ok: !check || clean,
+        changed_files,
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn collect_member_files(member_dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for sub in ["src", "tests"] {
+        let dir = member_dir.join(sub);
+        if dir.is_dir() && !dir.is_symlink() {
+            files(&dir, out)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run_workspace_fmt(
+    root_dir: Option<&Path>,
+    explicit_ws: bool,
+    packages: &[String],
+    pkg_opts: &crate::package::Options,
+    check: bool,
+    json: bool,
+) -> ExitCode {
+    let ws_root = match crate::package::workspace::find_root(root_dir) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            let msg = if explicit_ws {
+                "no [workspace] found in shiki.toml; --workspace and -p/--package require a workspace"
+            } else {
+                "no [workspace] found in shiki.toml"
+            };
+            return super::usage_error_maybe_json(msg, json);
+        }
+        Err(e) => return super::package_error(e, json),
+    };
+    let ws = match crate::package::workspace::Workspace::load(&ws_root) {
+        Ok(ws) => ws,
+        Err(e) => return super::package_error(e, json),
+    };
+    let selected = match ws.select(packages) {
+        Ok(selected) => selected,
+        Err(msg) => return super::usage_error_maybe_json(&msg, json),
+    };
+    let drifts = ws.version_drift(pkg_opts);
+    let mut seen_warnings = std::collections::HashSet::new();
+    if !json {
+        for w in &ws.warnings {
+            if seen_warnings.insert(w.clone()) {
+                eprintln!("{}", w.display_line());
+            }
+        }
+        crate::package::workspace::emit_version_drift(&drifts, false);
+    }
+
+    let mut failed_members = Vec::new();
+    let mut member_results = Vec::new();
+    for member in selected {
+        if !json {
+            eprintln!("==> workspace fmt: {} ({})", member.name, member.rel_path);
+        }
+        if pkg_opts.locked || pkg_opts.offline {
+            match crate::package::resolve(Some(&member.dir), pkg_opts, "check") {
+                Ok(project) => {
+                    if !json {
+                        for w in project.warnings {
+                            if seen_warnings.insert(w.clone()) {
+                                eprintln!("{}", w.display_line());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = e.message.clone();
+                    if !json {
+                        let _ = super::package_error(e, false);
+                    }
+                    failed_members.push(member.name.clone());
+                    member_results.push(serde_json::json!({
+                        "name": member.name,
+                        "path": member.rel_path,
+                        "status": "failed",
+                        "changedFiles": [],
+                        "error": msg,
+                    }));
+                    continue;
+                }
+            }
+        }
+        let mut member_paths = Vec::new();
+        if let Err(e) = collect_member_files(&member.dir, &mut member_paths) {
+            let msg = format!("{}: {e}", member.dir.display());
+            if !json {
+                eprintln!("error: {msg}");
+            }
+            failed_members.push(member.name.clone());
+            member_results.push(serde_json::json!({
+                "name": member.name,
+                "path": member.rel_path,
+                "status": "failed",
+                "changedFiles": [],
+                "error": msg,
+            }));
+            continue;
+        }
+        match format_paths(member_paths, check, false, json) {
+            Ok(res) if res.ok => {
+                member_results.push(serde_json::json!({
+                    "name": member.name,
+                    "path": member.rel_path,
+                    "status": "ok",
+                    "changedFiles": res.changed_files,
+                }));
+            }
+            Ok(res) => {
+                failed_members.push(member.name.clone());
+                member_results.push(serde_json::json!({
+                    "name": member.name,
+                    "path": member.rel_path,
+                    "status": "failed",
+                    "changedFiles": res.changed_files,
+                }));
+            }
+            Err(e) => {
+                if !json {
+                    if e.contains(": error[") {
+                        eprintln!("{e}");
+                    } else {
+                        eprintln!("error: {e}");
+                    }
+                }
+                failed_members.push(member.name.clone());
+                member_results.push(serde_json::json!({
+                    "name": member.name,
+                    "path": member.rel_path,
+                    "status": "failed",
+                    "changedFiles": [],
+                    "error": e,
+                }));
+            }
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schemaVersion": 1,
+                "command": "fmt",
+                "workspace": true,
+                "check": check,
+                "status": if failed_members.is_empty() { "ok" } else { "failed" },
+                "members": member_results,
+                "versionDrift": crate::package::workspace::version_drift_json(&drifts),
+            })
+        );
+    } else if !failed_members.is_empty() {
+        eprintln!(
+            "error: workspace fmt failed for member(s): {}",
+            failed_members.join(", ")
+        );
+    }
+    if failed_members.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 pub fn command(args: &[String]) -> ExitCode {
-    if args
-        .iter()
-        .any(|a| a.starts_with('-') && !matches!(a.as_str(), "-" | "--stdout" | "--check"))
-        || args.iter().any(|a| a == "--stdout") && args.iter().any(|a| a == "--check")
-    {
+    let mut check = false;
+    let mut stdout = false;
+    let mut stdin_dash = false;
+    let mut json = false;
+    #[cfg(not(target_family = "wasm"))]
+    let mut workspace = false;
+    #[cfg(not(target_family = "wasm"))]
+    let mut packages: Vec<String> = Vec::new();
+    #[cfg(not(target_family = "wasm"))]
+    let mut pkg_opts = crate::package::Options::default();
+    let mut positional: Vec<&str> = Vec::new();
+
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--stdout" => stdout = true,
+            "--format" => match iter.next().map(String::as_str) {
+                Some("json") => json = true,
+                value => return super::invalid_value("--format", value, &["json"]),
+            },
+            "--format=json" => json = true,
+            "-" => {
+                stdin_dash = true;
+                stdout = true;
+                positional.push("-");
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "--workspace" => workspace = true,
+            #[cfg(not(target_family = "wasm"))]
+            "-p" | "--package" => {
+                let Some(val) = iter.next() else {
+                    return super::usage_error(&format!("missing value for '{arg}'"));
+                };
+                match crate::package::workspace::parse_package_selector(val) {
+                    Ok(mut names) => packages.append(&mut names),
+                    Err(msg) => return super::usage_error(&msg),
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            s if s.starts_with("--package=") || s.starts_with("-p=") => {
+                let val = s.split_once('=').unwrap().1;
+                match crate::package::workspace::parse_package_selector(val) {
+                    Ok(mut names) => packages.append(&mut names),
+                    Err(msg) => return super::usage_error(&msg),
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "--locked" if !pkg_opts.locked => pkg_opts.locked = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--offline" if !pkg_opts.offline => pkg_opts.offline = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--registry" if pkg_opts.registry.is_none() => {
+                let Some(path) = iter.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
+                else {
+                    return super::usage();
+                };
+                pkg_opts.registry = Some(PathBuf::from(path));
+            }
+            #[cfg(not(target_family = "wasm"))]
+            s if s.starts_with("--registry=") && pkg_opts.registry.is_none() => {
+                let path = s.strip_prefix("--registry=").unwrap();
+                if path.is_empty() || path.starts_with('-') {
+                    return super::usage();
+                }
+                pkg_opts.registry = Some(PathBuf::from(path));
+            }
+            s if s.starts_with('-') => return super::usage(),
+            s => positional.push(s),
+        }
+    }
+    if stdout && (check || json) {
         return super::usage();
     }
-    match run(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if pkg_opts.registry.is_none() && !pkg_opts.offline {
+            pkg_opts.registry = std::env::var_os("SHIKI_REGISTRY")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+        }
+        pkg_opts.json = json;
+        let explicit_ws = workspace || !packages.is_empty();
+        if explicit_ws {
+            if stdout || stdin_dash {
+                return super::usage_error_maybe_json(
+                    "--stdout and stdin '-' cannot be used with --workspace or -p/--package",
+                    json,
+                );
+            }
+            if positional.len() > 1 {
+                return super::usage_error_maybe_json(
+                    "at most one workspace directory may be passed with --workspace or -p/--package",
+                    json,
+                );
+            }
+            if let Some(&dir) = positional.first()
+                && !Path::new(dir).is_dir()
+            {
+                return super::usage_error_maybe_json(
+                    "--workspace and -p/--package cannot be combined with a file path",
+                    json,
+                );
+            }
+            return run_workspace_fmt(
+                positional.first().map(Path::new),
+                true,
+                &packages,
+                &pkg_opts,
+                check,
+                json,
+            );
+        }
+        let implicit_ws = !stdout
+            && !stdin_dash
+            && match positional.as_slice() {
+                [] => crate::package::workspace::is_in_virtual_workspace(None),
+                [dir] if Path::new(dir).is_dir() => {
+                    crate::package::workspace::is_virtual_workspace_dir(Path::new(dir))
+                }
+                _ => false,
+            };
+        if implicit_ws {
+            return run_workspace_fmt(
+                positional.first().map(Path::new),
+                false,
+                &[],
+                &pkg_opts,
+                check,
+                json,
+            );
+        }
+    }
+
+    let mut paths = vec![];
+    for &arg in &positional {
+        if arg == "-" {
+            paths.push(PathBuf::from("-"));
+        } else if let Err(e) = files(Path::new(arg), &mut paths) {
+            let msg = format!("{arg}: {e}");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schemaVersion": 1,
+                        "command": "fmt",
+                        "check": check,
+                        "status": "failed",
+                        "changedFiles": [],
+                        "error": msg,
+                    })
+                );
+            } else {
+                eprintln!("error: {msg}");
+            }
+            return ExitCode::FAILURE;
+        }
+    }
+    if positional.is_empty() {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let project = match crate::package::resolve(None, &pkg_opts, "check") {
+                Ok(project) => project,
+                Err(e) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "schemaVersion": 1,
+                                "command": "fmt",
+                                "check": check,
+                                "status": "failed",
+                                "changedFiles": [],
+                                "error": e.message,
+                            })
+                        );
+                    } else {
+                        eprintln!("error: {}", e.message);
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+            crate::package::emit_warnings(&project.warnings, json);
+            if let Err(e) = files(&project.packages[0].src, &mut paths) {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "schemaVersion": 1,
+                            "command": "fmt",
+                            "check": check,
+                            "status": "failed",
+                            "changedFiles": [],
+                            "error": e.to_string(),
+                        })
+                    );
+                } else {
+                    eprintln!("error: {e}");
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match format_paths(paths, check, stdout, json) {
+        Ok(res) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schemaVersion": 1,
+                        "command": "fmt",
+                        "check": check,
+                        "status": if res.ok { "ok" } else { "failed" },
+                        "changedFiles": res.changed_files,
+                    })
+                );
+            }
+            if res.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Err(e) => {
-            // A syntax error already reads `file:line:column: error[CODE]: ...`.
-            if e.contains(": error[") {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schemaVersion": 1,
+                        "command": "fmt",
+                        "check": check,
+                        "status": "failed",
+                        "changedFiles": [],
+                        "error": e,
+                    })
+                );
+            } else if e.contains(": error[") {
                 eprintln!("{e}");
             } else {
                 eprintln!("error: {e}");

@@ -160,6 +160,8 @@ name = "my-app"
 version = "0.1.0"
 edition = "2026"
 license = "MIT"
+# 任意: 必要な Shiki ツールチェーンの最小バージョン（SemVer 条件）
+shiki = ">=0.9"
 
 [dependencies]
 # ローカルパス依存（エイリアスは識別子として有効な名前を使用）
@@ -168,7 +170,14 @@ mylib = { path = "../my-lib" }
 utils = { git = "github.com/owner/shiki-utils", tag = "v1.0.0" }
 # ハイフン付きパッケージをレジストリから導入する場合は alias = { package = "...", version = "..." }
 stats_extra = { package = "stats-extra", version = "^0.2" }
+
+[lint]
+# 任意: ルールごとの重大度（"allow" / "warn" / "deny"）
+unused_variable = "warn"
+SHK-W004 = "deny"
 ```
+
+> **注意（`[capabilities]` / `[permissions]`）**: `shiki.toml` の `[capabilities]` や `[permissions]` は `shiki add` 時に確認用として表示される**自己申告のメタデータ専用**であり、**実行時権限を一切付与しません**。実際のホストアクセス制御は常に `--policy` によってのみ強制されます。未知のセクションやキーは警告として通知されます。
 
 依存操作コマンド:
 
@@ -183,7 +192,13 @@ shiki lock --registry ./store
 shiki run --locked
 shiki run --offline
 shiki sbom --offline
+
+# 複数パッケージのワークスペース一括実行（[workspace] members = [...]）
+shiki check --workspace --locked --offline
+shiki test -p core-lib -p cli-app
 ```
+
+複数パッケージを管理する場合はルート `shiki.toml` に `[workspace]`（`members = ["libs/core-lib", "apps/cli-app"]`）を記述し、`fmt`・`check`・`lint`・`test`・`doc`・`build` で `--workspace` / `-p <member>` を利用できます。各メンバーは独立した `shiki.lock` を保持し、依存順の決定的な順序で実行され、メンバー間で外部依存のバージョンや Git コミットにずれがある場合は警告が表示されます（詳細: [ローカルパッケージ](../../next/packages/#ワークスペース一括実行workspace)）。
 
 ## モジュール構成と可視性（`pub` / `pub(pkg)` / 非公開）
 
