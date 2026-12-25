@@ -131,7 +131,9 @@ pub fn report(
         event["code"] = json!(code);
         event["message"] = json!(message);
         event["suggestedFixes"] = json!([]);
-        eprintln!("{event}");
+        if !crate::json_capture::push_diagnostic(event.clone()) {
+            eprintln!("{event}");
+        }
     } else {
         if let Some(d) = rejection {
             eprint!("{}:{}:{}: ", d.span.file, d.line, d.column);
@@ -150,13 +152,13 @@ pub const DEPRECATED: &str = "--pipeline legacy is deprecated for --target nativ
 
 fn deprecated(json: bool) {
     if json {
-        eprintln!(
-            "{}",
-            json!({
-                "schemaVersion": 1, "severity": "warning", "code": "SHK-B007",
-                "message": DEPRECATED, "suggestedFixes": [],
-            })
-        );
+        let val = json!({
+            "schemaVersion": 1, "severity": "warning", "code": "SHK-B007",
+            "message": DEPRECATED, "suggestedFixes": [],
+        });
+        if !crate::json_capture::push_diagnostic(val.clone()) {
+            eprintln!("{val}");
+        }
     } else {
         eprintln!("warning[SHK-B007]: {DEPRECATED}");
     }
@@ -211,7 +213,13 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
         if internal || recheck && rejection.code != "SHK-B001" {
             // Standalone compiler without a parent checker, or its own bug.
             if json {
-                eprintln!("{problem}");
+                if let Ok(val) = serde_json::from_str::<Value>(problem) {
+                    if !crate::json_capture::push_diagnostic(val) {
+                        eprintln!("{problem}");
+                    }
+                } else {
+                    eprintln!("{problem}");
+                }
             } else {
                 eprintln!(
                     "{}:{}:{}: error[{}]: {}",
@@ -319,13 +327,13 @@ pub fn explain_copies(
         );
         if json {
             let related = note.reason.related();
-            eprintln!(
-                "{}",
-                json!({"schemaVersion":1,"code":code,"severity":"note","message":message,
-                    "span":{"file":path,"startByte":note.span.start,"endByte":note.span.end},"suggestedFixes":[],
-                    "copy":{"variable":note.variable,"update":note.update,"reason":note.reason.kind(),
-                        "related":{"file":&sources[related.file].0,"startByte":related.start,"endByte":related.end,"line":line(related)}}})
-            );
+            let val = json!({"schemaVersion":1,"code":code,"severity":"note","message":message,
+                "span":{"file":path,"startByte":note.span.start,"endByte":note.span.end},"suggestedFixes":[],
+                "copy":{"variable":note.variable,"update":note.update,"reason":note.reason.kind(),
+                    "related":{"file":&sources[related.file].0,"startByte":related.start,"endByte":related.end,"line":line(related)}}});
+            if !crate::json_capture::push_diagnostic(val.clone()) {
+                eprintln!("{val}");
+            }
         } else {
             let (line, column) = line_column(source, note.span.start);
             eprintln!("{path}:{line}:{column}: note[{code}]: {message}");

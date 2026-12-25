@@ -339,7 +339,15 @@ pub fn contract_failed(
     files: &[(&str, &str)],
     json: bool,
 ) -> ExitCode {
-    eprint!("{}", contract::report(problems, files, json));
+    let rendered = contract::report(problems, files, json);
+    if json
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&rendered)
+        && crate::json_capture::push_diagnostic(val)
+    {
+        // Captured into structured workspace JSON output.
+    } else {
+        eprint!("{rendered}");
+    }
     crate::pipeline::unsupported("build", "component", &problems[0].diagnostic());
     ExitCode::FAILURE
 }
@@ -394,7 +402,14 @@ pub fn contract(
     crate::pipeline::enter_direct("build", "component");
     let bytes = std::fs::metadata(path).map_err(|e| error(e.to_string()))?;
     crate::pipeline::published("direct", bytes.len() as usize);
-    print!("{report}");
+    if json
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&report)
+        && crate::json_capture::push_artifact(val)
+    {
+        // Captured into structured workspace JSON output.
+    } else {
+        print!("{report}");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -441,7 +456,14 @@ pub fn component(
     crate::pipeline::enter_direct("build", target);
     let bytes = std::fs::metadata(path).map_err(|e| error(e.to_string()))?;
     crate::pipeline::published("direct", bytes.len() as usize);
-    print!("{report}");
+    if json
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&report)
+        && crate::json_capture::push_artifact(val)
+    {
+        // Captured into structured workspace JSON output.
+    } else {
+        print!("{report}");
+    }
     Ok(())
 }
 

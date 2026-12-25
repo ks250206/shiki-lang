@@ -153,6 +153,39 @@ struct FmtResult {
     changed_files: Vec<String>,
 }
 
+fn format_one(path: &Path, source: &str) -> Result<String, String> {
+    #[cfg(not(target_family = "wasm"))]
+    if crate::frontend::primary() == "stage2" {
+        if source.is_empty() {
+            return Ok(String::new());
+        }
+        if let Some(formatted) = crate::frontend::format_host(source) {
+            return Ok(formatted);
+        }
+        return match format_host(source) {
+            Err(e) => {
+                let (line, col) = crate::line_column(source, e.span.start);
+                Err(format!(
+                    "{}:{line}:{col}: error[{}]: {}",
+                    path.display(),
+                    e.code,
+                    e.message
+                ))
+            }
+            Ok(_) => Err(format!("{}: Stage 2 formatting failed", path.display())),
+        };
+    }
+    format_host(source).map_err(|e| {
+        let (line, col) = crate::line_column(source, e.span.start);
+        format!(
+            "{}:{line}:{col}: error[{}]: {}",
+            path.display(),
+            e.code,
+            e.message
+        )
+    })
+}
+
 fn format_paths(
     mut paths: Vec<PathBuf>,
     check: bool,
@@ -193,15 +226,7 @@ fn format_paths(
         } else {
             source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        let output = format_host(&source).map_err(|e| {
-            let (line, col) = crate::line_column(&source, e.span.start);
-            format!(
-                "{}:{line}:{col}: error[{}]: {}",
-                path.display(),
-                e.code,
-                e.message
-            )
-        })?;
+        let output = format_one(&path, &source)?;
         if stdout && !check {
             print!("{output}");
         } else if source != output {

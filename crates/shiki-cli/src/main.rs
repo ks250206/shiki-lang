@@ -540,77 +540,7 @@ fn help(args: &[String]) -> Option<ExitCode> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) mod json_capture {
-    use serde_json::Value;
-    use std::cell::RefCell;
-
-    #[derive(Default)]
-    pub(crate) struct Capture {
-        pub artifacts: Vec<Value>,
-        pub diagnostics: Vec<Value>,
-        pub test_summary: Option<Value>,
-        pub test_output: Vec<String>,
-    }
-
-    thread_local! {
-        static ACTIVE: RefCell<Option<Capture>> = const { RefCell::new(None) };
-    }
-
-    pub(crate) fn is_active() -> bool {
-        ACTIVE.with(|c| c.borrow().is_some())
-    }
-
-    pub(crate) fn push_artifact(v: Value) -> bool {
-        ACTIVE.with(|c| {
-            if let Some(cap) = c.borrow_mut().as_mut() {
-                cap.artifacts.push(v);
-                true
-            } else {
-                false
-            }
-        })
-    }
-
-    pub(crate) fn push_diagnostic(v: Value) -> bool {
-        ACTIVE.with(|c| {
-            if let Some(cap) = c.borrow_mut().as_mut() {
-                cap.diagnostics.push(v);
-                true
-            } else {
-                false
-            }
-        })
-    }
-
-    pub(crate) fn set_test_summary(v: Value) -> bool {
-        ACTIVE.with(|c| {
-            if let Some(cap) = c.borrow_mut().as_mut() {
-                cap.test_summary = Some(v);
-                true
-            } else {
-                false
-            }
-        })
-    }
-
-    pub(crate) fn push_test_output(text: String) -> bool {
-        ACTIVE.with(|c| {
-            if let Some(cap) = c.borrow_mut().as_mut() {
-                cap.test_output.push(text);
-                true
-            } else {
-                false
-            }
-        })
-    }
-
-    pub(crate) fn with<R>(f: impl FnOnce() -> R) -> (R, Capture) {
-        ACTIVE.with(|c| *c.borrow_mut() = Some(Capture::default()));
-        let res = f();
-        let cap = ACTIVE.with(|c| c.borrow_mut().take()).unwrap_or_default();
-        (res, cap)
-    }
-}
+pub(crate) use shiki_compiler::json_capture;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn emit_build_json(value: serde_json::Value) {

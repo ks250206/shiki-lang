@@ -1491,3 +1491,335 @@ fn workspace_round1_edge_cases_selectors_reports_cycles_symlinks_and_unsupported
         "identical multi-version sets under different aliases must not trigger drift: {mv_val}"
     );
 }
+
+#[test]
+fn workspace_json_captures_interop_wit_contract_and_native_diagnostics() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("shiki.toml"),
+        "[workspace]\nmembers = [\"lib-a\", \"lib-b\"]\n",
+    )
+    .unwrap();
+    create_lib_member(
+        &ws,
+        "lib-a",
+        "lib-a",
+        "",
+        "pub fn add(a: Int, b: Int) -> Int {\n  a + b\n}\n",
+    );
+    create_lib_member(
+        &ws,
+        "lib-b",
+        "lib-b",
+        "",
+        "pub fn mul(a: Int, b: Int) -> Int {\n  a * b\n}\n",
+    );
+
+    // 1. `build --workspace --target wit --format json` (interop::component -> interop.rs:444)
+    // must emit ONE valid JSON document on stdout with empty stderr.
+    let wit_out = shiki(
+        &ws,
+        &[
+            "build",
+            "--workspace",
+            "--target",
+            "wit",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(wit_out.status.success(), "{}", text(&wit_out.stderr));
+    assert!(
+        wit_out.stderr.is_empty(),
+        "wit workspace JSON stderr must be empty: {}",
+        text(&wit_out.stderr)
+    );
+    let wit_val: Value = serde_json::from_slice(&wit_out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "wit workspace JSON stdout must be a single valid JSON doc: {e}\n{}",
+            text(&wit_out.stdout)
+        )
+    });
+    assert_eq!(wit_val["command"], "build");
+    assert_eq!(wit_val["workspace"], true);
+    assert_eq!(wit_val["status"], "ok");
+    assert_eq!(wit_val["members"].as_array().unwrap().len(), 2);
+    assert_eq!(wit_val["members"][0]["artifacts"][0]["backend"], "wit");
+    assert_eq!(wit_val["members"][1]["artifacts"][0]["backend"], "wit");
+
+    // 2. `build --workspace --target component --wit missing.wit --format json`
+    // (interop::open_contract -> interop::contract_failed at interop.rs:342)
+    // must capture contract diagnostics into ONE valid JSON doc on stdout with empty stderr.
+    let bad_contract = shiki(
+        &ws,
+        &[
+            "build",
+            "--workspace",
+            "--target",
+            "component",
+            "--wit",
+            "missing.wit",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(bad_contract.status.code(), Some(1));
+    assert!(
+        bad_contract.stderr.is_empty(),
+        "contract failure workspace JSON stderr must be empty: {}",
+        text(&bad_contract.stderr)
+    );
+    let contract_val: Value = serde_json::from_slice(&bad_contract.stdout).unwrap_or_else(|e| {
+        panic!(
+            "contract failure workspace JSON stdout must be single valid JSON: {e}\n{}",
+            text(&bad_contract.stdout)
+        )
+    });
+    assert_eq!(contract_val["status"], "failed");
+    assert_eq!(contract_val["members"][0]["status"], "failed");
+    assert_eq!(contract_val["members"][1]["status"], "failed");
+    assert!(
+        !contract_val["members"][0]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{contract_val}"
+    );
+    assert!(
+        !contract_val["members"][1]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{contract_val}"
+    );
+
+    // 3. `build --workspace --target native --explain --format json`
+    // (compiler_host::native::report at native.rs:134 and explain_copies at native.rs:322)
+    // must capture native diagnostics/notes into ONE valid JSON doc on stdout with empty stderr.
+    let app_ws = dir.path().join("native-ws");
+    fs::create_dir_all(&app_ws).unwrap();
+    fs::write(
+        app_ws.join("shiki.toml"),
+        "[workspace]\nmembers = [\"app-a\", \"app-b\"]\n",
+    )
+    .unwrap();
+    // Use an unsupported native construct (or plain native with --explain + --pipeline legacy)
+    // to exercise native::report and native::deprecated diagnostic capture.
+    create_app_member(
+        &app_ws,
+        "app-a",
+        "app-a",
+        "",
+        "fn main() effects { Console } {\n  let a = [1, 2]\n  let b = a\n  let c = a.push(3)\n  println(b.len() + c.len())\n}\n",
+    );
+    create_app_member(
+        &app_ws,
+        "app-b",
+        "app-b",
+        "",
+        "fn main() effects { Console } {\n  println(42)\n}\n",
+    );
+    let native_explain = shiki(
+        &app_ws,
+        &[
+            "build",
+            "--workspace",
+            "--target",
+            "native",
+            "--explain",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        native_explain.stderr.is_empty(),
+        "native --explain workspace JSON stderr must be empty: {}",
+        text(&native_explain.stderr)
+    );
+    let native_val: Value = serde_json::from_slice(&native_explain.stdout).unwrap_or_else(|e| {
+        panic!(
+            "native --explain workspace JSON stdout must be single valid JSON: {e}\n{}",
+            text(&native_explain.stdout)
+        )
+    });
+    assert_eq!(native_val["command"], "build");
+    assert_eq!(native_val["workspace"], true);
+    assert_eq!(native_val["members"].as_array().unwrap().len(), 2);
+    assert!(
+        !native_val["members"][0]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "expected captured native explain/rejection diagnostics: {native_val}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_fmt_json_uses_stage2_formatter_for_stage2_syntax_parity() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("shiki.toml"),
+        "[workspace]\nmembers = [\"pkg-a\", \"pkg-b\"]\n",
+    )
+    .unwrap();
+
+    // Stage 2 array spread syntax (`[1, ...xs]`) is rejected by Stage 0's frozen parser.
+    let unformatted_a = "pub fn spread_a(xs:Array[Int])->Array[Int]{[1,...xs]}\n";
+    let unformatted_b = "pub fn spread_b(ys:Array[Int])->Array[Int]{[2,...ys]}\n";
+    create_lib_member(&ws, "pkg-a", "pkg-a", "", unformatted_a);
+    create_lib_member(&ws, "pkg-b", "pkg-b", "", unformatted_b);
+
+    // If Stage 2 is not embedded in this binary, supply a tiny SHIKI_STAGE2_BIN helper
+    // implementing Stage 2's exact `format-host` and `fmt [--check]` protocol so the
+    // Stage 2 formatting routing path in `fmt.rs` is exercised end-to-end.
+    let mock_bin = dir.path().join("mock-stage2");
+    if !cfg!(shiki_embedded_stage2) {
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+def fmt_src(src: str) -> str:
+    # Canonicalize Stage 2 array-spread test fixtures deterministically.
+    out = src.replace(":Array[Int])->Array[Int]{[", ": Array[Int]) -> Array[Int] {\n  [")
+    out = out.replace(",...", ", ...")
+    out = out.replace("]}\n", "]\n}\n")
+    return out
+
+args = sys.argv[1:]
+if args == ["format-host"]:
+    marker = Path(os.environ["SHIKI_STAGE2_HANDOFF"])
+    inputs = json.loads(marker.with_suffix(".inputs").read_text(encoding="utf-8"))
+    formatted = fmt_src(inputs[0])
+    marker.with_suffix(".diagnostics").write_text(formatted, encoding="utf-8")
+    sys.exit(0)
+if args and args[0] == "fmt":
+    check = "--check" in args[1:]
+    paths = [a for a in args[1:] if not a.startswith("-")]
+    clean = True
+    for p in paths:
+        path = Path(p)
+        src = path.read_text(encoding="utf-8")
+        out = fmt_src(src)
+        if src != out:
+            clean = False
+            if check:
+                print(f"would format {p}", file=sys.stderr)
+            else:
+                path.write_text(out, encoding="utf-8")
+    sys.exit(0 if (not check or clean) else 1)
+sys.exit(2)
+"#;
+        fs::write(&mock_bin, script).unwrap();
+        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_bin, perms).unwrap();
+    }
+
+    let run_stage2 = |args: &[&str]| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        cmd.args(args).current_dir(&ws);
+        if !cfg!(shiki_embedded_stage2) {
+            cmd.env("SHIKI_STAGE2_BIN", &mock_bin);
+        }
+        cmd.output().expect("run shiki")
+    };
+
+    // 1. Both text `--check` and JSON `--check --format json` fail with parity (no Stage 0 parse error!).
+    let chk_txt = run_stage2(&["fmt", "--workspace", "--check"]);
+    assert_eq!(chk_txt.status.code(), Some(1));
+    assert!(
+        !text(&chk_txt.stderr).contains("error[SHK-P"),
+        "Stage 2 fmt --check must not fail with Stage 0 syntax error: {}",
+        text(&chk_txt.stderr)
+    );
+
+    let chk_json = run_stage2(&["fmt", "--workspace", "--check", "--format", "json"]);
+    assert_eq!(chk_json.status.code(), Some(1));
+    assert!(
+        chk_json.stderr.is_empty(),
+        "fmt --workspace --check --format json stderr must be empty: {}",
+        text(&chk_json.stderr)
+    );
+    let chk_val: Value = serde_json::from_slice(&chk_json.stdout).unwrap();
+    assert_eq!(chk_val["command"], "fmt");
+    assert_eq!(chk_val["status"], "failed");
+    assert!(
+        chk_val["members"][0].get("error").is_none(),
+        "must not fail with Stage 0 parse error: {chk_val}"
+    );
+    assert!(
+        chk_val["members"][1].get("error").is_none(),
+        "must not fail with Stage 0 parse error: {chk_val}"
+    );
+    assert_eq!(
+        chk_val["members"][0]["changedFiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        chk_val["members"][1]["changedFiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. `fmt --workspace --format json` formats Stage 2 array spread syntax cleanly!
+    let fmt_json = run_stage2(&["fmt", "--workspace", "--format", "json"]);
+    assert!(fmt_json.status.success(), "{}", text(&fmt_json.stderr));
+    assert!(
+        fmt_json.stderr.is_empty(),
+        "fmt --workspace --format json stderr must be empty: {}",
+        text(&fmt_json.stderr)
+    );
+    let fmt_val: Value = serde_json::from_slice(&fmt_json.stdout).unwrap();
+    assert_eq!(fmt_val["status"], "ok");
+    assert_eq!(
+        fmt_val["members"][0]["changedFiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        fmt_val["members"][1]["changedFiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let formatted_a = fs::read_to_string(ws.join("pkg-a/src/lib.shiki")).unwrap();
+    let formatted_b = fs::read_to_string(ws.join("pkg-b/src/lib.shiki")).unwrap();
+    assert!(formatted_a.contains("...xs"), "{formatted_a}");
+    assert!(formatted_b.contains("...ys"), "{formatted_b}");
+
+    // 3. Parity check: both `fmt --workspace --check` and `fmt --workspace --check --format json` now pass!
+    let post_txt = run_stage2(&["fmt", "--workspace", "--check"]);
+    assert!(post_txt.status.success(), "{}", text(&post_txt.stderr));
+    let post_json = run_stage2(&["fmt", "--workspace", "--check", "--format", "json"]);
+    assert!(post_json.status.success(), "{}", text(&post_json.stderr));
+    assert!(post_json.stderr.is_empty(), "{}", text(&post_json.stderr));
+    let post_val: Value = serde_json::from_slice(&post_json.stdout).unwrap();
+    assert_eq!(post_val["status"], "ok");
+    assert!(
+        post_val["members"][0]["changedFiles"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        post_val["members"][1]["changedFiles"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
