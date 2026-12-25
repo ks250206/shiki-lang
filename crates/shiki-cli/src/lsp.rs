@@ -43,6 +43,7 @@ type Sources = Vec<(String, String)>;
 struct Loaded {
     files: Sources,
     report: crate::LoadReport,
+    lint: package::LintConfig,
 }
 
 impl Loaded {
@@ -265,7 +266,11 @@ impl Server {
     /// Load `source` as the text of `entry`. Replaces what `loaded` holds.
     fn program_source(&self, entry: &Path, source: &str, loaded: &mut Loaded) -> Fallible<Program> {
         *loaded = Loaded::default();
-        let Loaded { files, report } = loaded;
+        let Loaded {
+            files,
+            report,
+            lint,
+        } = loaded;
         files.push((uri(entry), source.to_owned()));
         let project = self.project(entry).map_err(|e| {
             Diagnostic::new(
@@ -274,6 +279,7 @@ impl Server {
                 format!("{}: {}", e.file.display(), e.message),
             )
         })?;
+        *lint = project.lint.clone();
         let result = crate::load_snapshot(
             &project,
             files,
@@ -308,8 +314,11 @@ impl Server {
             messages.entry(uri(path)).or_default();
             let mut loaded = Loaded::default();
             let result = self.program(path, &mut loaded);
-            let Loaded { mut files, report } = loaded;
-            let lint_config = self.project(path).map(|p| p.lint).unwrap_or_default();
+            let Loaded {
+                mut files,
+                report,
+                lint: lint_config,
+            } = loaded;
             let lint_key = format!("{:?}", lint_config.rules);
             let key = if result.is_ok()
                 && report.bindings.is_empty()

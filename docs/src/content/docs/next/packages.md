@@ -98,7 +98,7 @@ import geo_lib
 
 ## マニフェストの検証・最小 Shiki バージョン・`[lint]`・`[capabilities]`
 
-- **未知のセクション・キーの警告**: `shiki.toml` の未知のトップレベルセクション（例: `[workspace]`、`[dev-dependencies]`）や既知セクション内の未知のキーは、マニフェストのパスとセクション・キー名を含む警告として標準エラーに出力されます（既存のマニフェストはそのまま読み込みを続行します）。
+- **未知のセクション・キーの検証**: `shiki.toml` の未知のトップレベルセクション（例: `[workspace]`、`[dev-dependencies]`）や `[package]`・`[build]`・`[capabilities]`・`[permissions]`・`[lint]` 内の未知のキーは、マニフェストのパスとセクション・キー名を含む警告として標準エラーに出力されます（`--format json` 時は JSON 出力を汚さないよう抑制）。一方、`[dependencies]` エントリ内の未知のフィールドや競合するセレクタは [ADR 0098](https://github.com/ks250206/shiki-lang/blob/main/specification/0098-git-dependencies.md) に従い `SHK-I004` エラーとして拒否されます。
 - **最小 Shiki バージョン宣言（`[package].shiki`）**: `[package]` に `shiki = ">=0.11"` のような SemVer 条件を書くと、実行中の `shiki` CLI が条件を満たさない場合にパッケージ名・要求条件・現在の CLI バージョンを示してエラー（`SHK-I004`）で停止します。
 - **`[lint]` によるルール別重大度設定**: `[lint]` にルールコード（`SHK-W001`〜`SHK-W010`）またはルール名（`unused_parameter`、`formatting`、`unused_variable`、`unused_mut`、`unused_import`、`dead_function`、`unreachable_code`、`invalid_allow`、`unreachable_arm`、`lost_groups`）をキーとして `"allow"`（抑制）・`"warn"`（警告出力のみで終了コード 0）・`"deny"`（エラー出力で終了コード 1）を指定できます。
 - **`[capabilities]` / `[permissions]` は自己申告メタデータ専用**: マニフェスト内の `[capabilities]` や `[permissions]` は `shiki add` での確認用に表示される**自己申告のメタデータのみ**であり、**実行時権限を一切付与しません**。ファイル・ネットワーク・データベース・プロセスなどの実行時権限は、必ず `--policy`（[エフェクト・権限リファレンス](../../reference/effects/)）で明示的に許可してください。

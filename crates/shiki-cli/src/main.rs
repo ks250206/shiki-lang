@@ -77,6 +77,9 @@ struct Project {
     /// Per-rule lint severities from `[lint]` in `shiki.toml`.
     #[cfg(not(target_family = "wasm"))]
     lint: package::LintConfig,
+    /// Structured non-fatal warnings collected while validating manifests.
+    #[cfg(not(target_family = "wasm"))]
+    warnings: Vec<package::ManifestWarning>,
 }
 impl Project {
     fn file(path: &str) -> Self {
@@ -97,6 +100,8 @@ impl Project {
             generated: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             lint: package::LintConfig::default(),
+            #[cfg(not(target_family = "wasm"))]
+            warnings: vec![],
         }
     }
 
@@ -109,6 +114,7 @@ impl Project {
         let error = |file: &Path, message: &str| package::Error {
             file: file.to_owned(),
             message: message.to_owned(),
+            mandatory: false,
         };
         if !matches!(cmd, "check" | "test" | "bench" | "prove") {
             return Err(error(dir, "directory has no shiki.toml; pass a file"));
@@ -1128,7 +1134,7 @@ fn command() -> ExitCode {
                 let Some(dir) = dir.or(init.then_some(".")) else {
                     return usage_error("shiki new expects a directory");
                 };
-                Some(package::scaffold(Path::new(dir), init, library, name))
+                Some(package::scaffold(Path::new(dir), init, library, name).map(|()| vec![]))
             }
             ["add", alias, "--path", dir] if !dir.starts_with('-') => Some(package::edit(
                 alias,
@@ -1160,14 +1166,17 @@ fn command() -> ExitCode {
                 Some(if *cmd == "publish" {
                     package::publish(dir, &opts)
                 } else {
-                    package::resolve(dir, &opts, cmd).map(|_| ())
+                    package::resolve(dir, &opts, cmd).map(|p| p.warnings)
                 })
             }
             _ => None,
         };
         if let Some(result) = action {
             return match result {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(warnings) => {
+                    package::emit_warnings(&warnings, json);
+                    ExitCode::SUCCESS
+                }
                 Err(e) => package_error(e, json),
             };
         }
@@ -1236,6 +1245,7 @@ fn command() -> ExitCode {
                     }
                 }
             };
+            package::emit_warnings(&project.warnings, json);
             let mut sources = vec![(project.entry.display().to_string(), String::new())];
             let options = (
                 timeout.unwrap_or(5000),
@@ -1275,6 +1285,8 @@ fn command() -> ExitCode {
             project.watched(&sources, !project.loose && !loose_dir)
         });
     }
+    #[cfg(not(target_family = "wasm"))]
+    package::emit_warnings(&project.warnings, json);
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
     match execute(
         cmd,
@@ -2152,6 +2164,9 @@ fn open_file(file: &str, options: &package::Options, cmd: &str) -> Result<Projec
         match package::resolve_file(&root, path, options, cmd) {
             Ok(project) => return Ok(project),
             Err(err) => {
+                if err.mandatory {
+                    return Err(err);
+                }
                 let standalone = fs::read_to_string(path).ok().is_some_and(|src| {
                     shiki_syntax::lex(&src).is_ok_and(|tokens| {
                         !tokens.iter().any(|t| {

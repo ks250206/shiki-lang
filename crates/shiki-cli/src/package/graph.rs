@@ -1,7 +1,7 @@
 use super::{
-    Dependency, LintConfig, MANIFEST, Project, Result,
+    Dependency, LintConfig, MANIFEST, ManifestWarning, Project, Result,
     bundle::{self, Bundle, LIMIT, digest, directory},
-    error,
+    dedup_warnings, error,
     git::{self, GitSelector, TrackMap},
     parse_manifest, root,
 };
@@ -233,10 +233,10 @@ struct Graph<'a> {
     pinned: Option<&'a Lock>,
     preserve_lock: Option<&'a Lock>,
     updating: bool,
-    emit_warnings: bool,
     skip_external: bool,
     skip_registry: bool,
     root_lint: LintConfig,
+    warnings: Vec<ManifestWarning>,
     packages: Vec<Package>,
     permissions: Vec<Vec<String>>,
     old_lock_ids: Vec<Option<usize>>,
@@ -256,10 +256,10 @@ impl<'a> Graph<'a> {
             pinned,
             preserve_lock: None,
             updating,
-            emit_warnings: true,
             skip_external: false,
             skip_registry: false,
             root_lint: LintConfig::default(),
+            warnings: vec![],
             packages: vec![],
             permissions: vec![],
             old_lock_ids: vec![],
@@ -531,7 +531,7 @@ impl<'a> Graph<'a> {
             return Err(error(&path, "SHA-256 mismatch"));
         }
         let bundle: Bundle = serde_json::from_slice(&bytes).map_err(|e| error(&path, e))?;
-        let doc = bundle::registry_manifest(&bundle.manifest, &path)?;
+        let (doc, _) = bundle::registry_manifest(&bundle.manifest, &path)?;
         let pkg = &doc["package"];
         if pkg["name"].as_str() != Some(name)
             || pkg["version"].as_str() != Some(&version.to_string())
@@ -727,11 +727,7 @@ impl<'a> Graph<'a> {
             .parse::<DocumentMut>()
             .map_err(|e| error(&file, e))?;
         let (deps, lint_config, warnings) = parse_manifest(&doc, &file)?;
-        if self.emit_warnings {
-            for w in &warnings {
-                eprintln!("{}", w.display_line());
-            }
-        }
+        self.warnings.extend(warnings);
         if id == 0 {
             self.root_lint = lint_config;
         }
@@ -897,6 +893,7 @@ pub(super) struct AddGitOutcome {
     pub permissions: Vec<String>,
     pub transitive_effects: Vec<(String, String, Effects)>,
     pub transitive_permissions: Vec<(String, String, Vec<String>)>,
+    pub warnings: Vec<ManifestWarning>,
     lock: Option<Lock>,
 }
 
@@ -970,7 +967,6 @@ pub(super) fn prepare_add_git(
                 // Project has an unpinned registry dependency and no --registry was given;
                 // still validate all local + git dependencies and print the effects summary.
                 let mut partial = Graph::new(root, options, None, true);
-                partial.emit_warnings = false;
                 partial.preserve_lock = previous.as_ref();
                 partial.skip_registry = true;
                 partial.visit(Source::Local(root.into()), None, root_old_id, Some(doc))?;
@@ -1002,16 +998,17 @@ pub(super) fn prepare_add_git(
         permissions: graph.permissions[added_id].clone(),
         transitive_effects: transitive.effects,
         transitive_permissions: transitive.permissions,
+        warnings: dedup_warnings(graph.warnings),
         lock: can_lock.then_some(graph.next),
     })
 }
 
-pub(super) fn validate_edit(root: &Path, doc: &DocumentMut) -> Result<()> {
+pub(super) fn validate_edit(root: &Path, doc: &DocumentMut) -> Result<Vec<ManifestWarning>> {
     let options = Options::default();
     let mut graph = Graph::new(root, &options, None, false);
     graph.skip_external = true;
     graph.visit(Source::Local(root.into()), None, None, Some(doc))?;
-    Ok(())
+    Ok(dedup_warnings(graph.warnings))
 }
 
 /// A lock re-resolved for an edited manifest or changed path dependencies.
@@ -1037,7 +1034,6 @@ impl Relock {
         }
         let previous = Lock::read(&path)?;
         let mut graph = Graph::new(root, options, None, true);
-        graph.emit_warnings = false;
         graph.preserve_lock = Some(&previous);
         match graph.visit(Source::Local(root.into()), None, Some(0), doc) {
             Ok(_) => {}
@@ -1069,7 +1065,14 @@ impl Relock {
 }
 
 /// `shiki add ALIAS --version REQ`: the registry must offer a matching version.
-pub(super) fn check_registry(root: &Path, alias: &str, req: &str, options: &Options) -> Result<()> {
+/// Returns any self-declared `[capabilities]` / `[permissions]` and manifest
+/// warnings from the matching registry bundle.
+pub(super) fn check_registry(
+    root: &Path,
+    alias: &str,
+    req: &str,
+    options: &Options,
+) -> Result<(Vec<String>, Vec<ManifestWarning>)> {
     let req = VersionReq::parse(req).map_err(|e| error(&root.join(MANIFEST), e))?;
     let registry = options.registry()?;
     if !registry.join(alias).is_dir() {
@@ -1079,7 +1082,13 @@ pub(super) fn check_registry(root: &Path, alias: &str, req: &str, options: &Opti
         ));
     }
     let graph = Graph::new(root, options, None, true);
-    graph.choose(0, alias, alias, &req).map(|_| ())
+    let (ver, _) = graph.choose(0, alias, alias, &req)?;
+    let path = registry.join(alias).join(format!("{ver}.json"));
+    let bytes = bundle::read(&path, LIMIT)?;
+    let bundle: Bundle = serde_json::from_slice(&bytes).map_err(|e| error(&path, e))?;
+    let (doc, warnings) = bundle::registry_manifest(&bundle.manifest, &path)?;
+    let perms = git::declared_permissions(&doc);
+    Ok((perms, dedup_warnings(warnings)))
 }
 
 pub fn open(dir: Option<&Path>) -> Result<Project> {
@@ -1199,5 +1208,6 @@ fn resolve_root(
         extra: vec![],
         generated: Default::default(),
         lint: graph.root_lint,
+        warnings: dedup_warnings(graph.warnings),
     })
 }

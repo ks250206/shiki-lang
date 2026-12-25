@@ -86,6 +86,8 @@ struct Project {
     generated: std::cell::OnceCell<BTreeMap<String, String>>,
     /// Per-rule lint severities from `[lint]` in `shiki.toml`.
     lint: package::LintConfig,
+    /// Structured non-fatal warnings collected while validating manifests.
+    warnings: Vec<package::ManifestWarning>,
 }
 #[allow(dead_code)]
 /// The weakest evidence `--proof-terms` accepts for an obligation (ADR 0095).

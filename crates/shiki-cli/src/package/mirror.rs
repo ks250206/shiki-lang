@@ -1,6 +1,6 @@
 //! Only an explicit mirror command contacts a remote registry. The reviewed
 //! publisher key comes from the caller, never from a manifest or the server.
-use super::{Options, Result, bundle, error, valid_name};
+use super::{ManifestWarning, Options, Result, bundle, error, valid_name};
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use semver::Version;
 use std::{path::Path, time::Duration};
@@ -19,7 +19,13 @@ fn get(agent: &ureq::Agent, url: &Url, limit: usize, dest: &Path) -> Result<Vec<
         .map_err(|e| error(dest, e))
 }
 
-pub fn mirror(base: &str, name: &str, version: &str, key: &str, opts: &Options) -> Result<()> {
+pub fn mirror(
+    base: &str,
+    name: &str,
+    version: &str,
+    key: &str,
+    opts: &Options,
+) -> Result<Vec<ManifestWarning>> {
     let store = opts.registry()?;
     let invalid = |message| error(store, message);
     let base = Url::parse(base).map_err(|e| error(store, e))?;
@@ -75,7 +81,7 @@ pub fn mirror(base: &str, name: &str, version: &str, key: &str, opts: &Options) 
         .verify(statement.as_bytes(), &sig)
         .map_err(|_| error(&dest, "invalid Ed25519 registry signature"))?;
     let bundle: bundle::Bundle = serde_json::from_slice(&bytes).map_err(|e| error(&dest, e))?;
-    let doc = bundle::registry_manifest(&bundle.manifest, &dest)?;
+    let (doc, warnings) = bundle::registry_manifest(&bundle.manifest, &dest)?;
     let pkg = &doc["package"];
     if pkg["name"].as_str() != Some(name)
         || pkg["version"].as_str() != Some(version)
@@ -101,5 +107,5 @@ pub fn mirror(base: &str, name: &str, version: &str, key: &str, opts: &Options) 
         serde_json::json!({"schemaVersion":1,"registry":base.as_str(),"name":name,
         "version":version,"sha256":hash,"ed25519":key,"signature":sig})
     );
-    Ok(())
+    Ok(warnings)
 }

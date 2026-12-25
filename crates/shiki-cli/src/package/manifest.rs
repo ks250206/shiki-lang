@@ -1,9 +1,9 @@
 //! Schema validation, minimum Shiki toolchain version checking, and `[lint]`
 //! severity configuration for `shiki.toml` manifests.
-use super::{Result, error, git};
+use super::{Result, git, mandatory_error};
 use semver::{Op, Version, VersionReq};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 use toml_edit::{DocumentMut, Item};
@@ -70,6 +70,9 @@ pub const KNOWN_CAPABILITY_KEYS: &[&str] = &[
     "wit",
     "wit_modules",
     "timeout_ms",
+    "timeout_sec",
+    "max_connections",
+    "max_retries",
     "receive_limit",
     "body_limit",
 ];
@@ -172,7 +175,7 @@ impl LintConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ManifestWarning {
     pub file: PathBuf,
     pub section: Option<String>,
@@ -186,6 +189,35 @@ impl ManifestWarning {
     }
 }
 
+/// Deduplicate manifest warnings by `(file, section, key, message)` preserving order.
+pub fn dedup_warnings(warnings: impl IntoIterator<Item = ManifestWarning>) -> Vec<ManifestWarning> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for w in warnings {
+        if seen.insert((
+            w.file.clone(),
+            w.section.clone(),
+            w.key.clone(),
+            w.message.clone(),
+        )) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// Emit deduplicated manifest warnings to stderr only in plain-text mode.
+/// Machine-readable JSON modes (`--format json`) suppress plain-text stderr
+/// lines so JSON stderr diagnostics remain valid single-object JSON (ADR 0036).
+pub fn emit_warnings(warnings: &[ManifestWarning], json: bool) {
+    if json || warnings.is_empty() {
+        return;
+    }
+    for w in dedup_warnings(warnings.iter().cloned()) {
+        eprintln!("{}", w.display_line());
+    }
+}
+
 pub fn current_cli_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION"))
         .expect("CARGO_PKG_VERSION must be a valid SemVer version")
@@ -193,14 +225,31 @@ pub fn current_cli_version() -> Version {
 
 /// Evaluate whether a running Shiki CLI `version` satisfies a package's
 /// `[package].shiki` SemVer requirement, including pre-release versions
-/// (e.g. `0.11.0-rc.1` satisfies `>=0.10` and `>=0.11.0-rc.1`, but not `>=0.11`).
+/// (e.g. `0.11.0-rc.1` satisfies `>=0.10` and `>=0.11.0-rc.1`, and `0.9.0-rc.1`
+/// satisfies `>=0.9.0-dev, <0.9.0`, while `0.11.0-rc.1` does not satisfy
+/// `>=0.11` or `<0.11`).
 pub fn version_matches_req(version: &Version, req: &VersionReq) -> bool {
     let normalized = Version {
         build: semver::BuildMetadata::EMPTY,
         ..version.clone()
     };
+    if req.matches(&normalized) {
+        return true;
+    }
     if normalized.pre.is_empty() {
-        return req.matches(&normalized);
+        return false;
+    }
+    // If any comparator explicitly targets this exact (major, minor, patch)
+    // with a pre-release tag, standard `req.matches` above is already
+    // authoritative (including explicit intervals like `>=0.9.0-dev, <0.9.0`).
+    let explicit_pre_on_same_tuple = req.comparators.iter().any(|c| {
+        !c.pre.is_empty()
+            && c.major == normalized.major
+            && c.minor.unwrap_or(0) == normalized.minor
+            && c.patch.unwrap_or(0) == normalized.patch
+    });
+    if explicit_pre_on_same_tuple {
+        return false;
     }
     req.comparators
         .iter()
@@ -237,8 +286,14 @@ fn comparator_matches_prerelease(c: &semver::Comparator, v: &Version) -> bool {
             v >= &bound
         }
         Op::Greater => match (c.minor, c.patch) {
-            (None, _) => v >= &Version::new(c.major.saturating_add(1), 0, 0),
-            (Some(m), None) => v >= &Version::new(c.major, m.saturating_add(1), 0),
+            (None, _) => c
+                .major
+                .checked_add(1)
+                .is_some_and(|next| v >= &Version::new(next, 0, 0)),
+            (Some(m), None) => match m.checked_add(1) {
+                Some(next) => v >= &Version::new(c.major, next, 0),
+                None => v.major > c.major,
+            },
             (Some(m), Some(p)) => v > &Version::new(c.major, m, p),
         },
         Op::Less => {
@@ -260,29 +315,42 @@ fn comparator_matches_prerelease(c: &semver::Comparator, v: &Version) -> bool {
             if v < &lower {
                 return false;
             }
-            let upper = match c.op {
+            match c.op {
                 Op::Tilde => match c.minor {
-                    None => Version::new(c.major.saturating_add(1), 0, 0),
-                    Some(m) => Version::new(c.major, m.saturating_add(1), 0),
+                    None => c
+                        .major
+                        .checked_add(1)
+                        .is_none_or(|next| base < Version::new(next, 0, 0)),
+                    Some(m) => match m.checked_add(1) {
+                        Some(next) => base < Version::new(c.major, next, 0),
+                        None => v.major == c.major,
+                    },
                 },
                 Op::Caret => {
                     if c.major > 0 {
-                        Version::new(c.major.saturating_add(1), 0, 0)
+                        c.major
+                            .checked_add(1)
+                            .is_none_or(|next| base < Version::new(next, 0, 0))
                     } else if let Some(m) = c.minor {
                         if m > 0 {
-                            Version::new(0, m.saturating_add(1), 0)
+                            match m.checked_add(1) {
+                                Some(next) => base < Version::new(0, next, 0),
+                                None => v.major == 0,
+                            }
                         } else if let Some(p) = c.patch {
-                            Version::new(0, 0, p.saturating_add(1))
+                            match p.checked_add(1) {
+                                Some(next) => base < Version::new(0, 0, next),
+                                None => v.major == 0 && v.minor == 0,
+                            }
                         } else {
-                            Version::new(0, 1, 0)
+                            base < Version::new(0, 1, 0)
                         }
                     } else {
-                        Version::new(1, 0, 0)
+                        base < Version::new(1, 0, 0)
                     }
                 }
                 _ => unreachable!(),
-            };
-            base < upper
+            }
         }
         _ => false,
     }
@@ -292,9 +360,9 @@ fn comparator_matches_prerelease(c: &semver::Comparator, v: &Version) -> bool {
 /// and `[lint]` rule severities against `current_cli`.
 ///
 /// Hard schema errors (malformed/unsatisfied `package.shiki`, invalid `[lint]`
-/// severity or non-table `[lint]`) return `Err`. Unknown sections and unknown
-/// keys produce structured `ManifestWarning` entries without rejecting the
-/// manifest.
+/// severity or non-table `[lint]`) return `Err` with `mandatory = true`.
+/// Unknown sections and unknown keys produce structured `ManifestWarning`
+/// entries without rejecting the manifest.
 pub fn validate_manifest(
     doc: &DocumentMut,
     file: &Path,
@@ -347,20 +415,20 @@ pub fn validate_manifest(
 
         if let Some(item) = pkg.get("shiki") {
             let raw = item.as_str().ok_or_else(|| {
-                error(
+                mandatory_error(
                     file,
                     "invalid package.shiki: expected a SemVer requirement string (for example \">=0.11\")",
                 )
             })?;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err(error(
+                return Err(mandatory_error(
                     file,
                     "invalid package.shiki: version requirement cannot be empty",
                 ));
             }
             let req = VersionReq::parse(trimmed).map_err(|e| {
-                error(
+                mandatory_error(
                     file,
                     format!(
                         "invalid package.shiki '{}': {e}",
@@ -369,7 +437,7 @@ pub fn validate_manifest(
                 )
             })?;
             if !version_matches_req(current_cli, &req) {
-                return Err(error(
+                return Err(mandatory_error(
                     file,
                     format!(
                         "package '{pkg_name}' requires Shiki {}, but the running shiki CLI is {current_cli}; upgrade shiki or update package.shiki",
@@ -431,7 +499,9 @@ pub fn validate_manifest(
                         file: file.to_owned(),
                         section: Some(section.to_owned()),
                         key: Some(skey.clone()),
-                        message: format!("unknown key '{skey}' in [{section}] (ignored){hint}"),
+                        message: format!(
+                            "unknown key '{skey}' in [{section}] (self-declared metadata only; not enforced at runtime){hint}"
+                        ),
                     });
                 }
             }
@@ -449,12 +519,12 @@ pub fn validate_manifest(
     if let Some(item) = doc.get("lint") {
         let table = item
             .as_table_like()
-            .ok_or_else(|| error(file, "expected [lint] table"))?;
+            .ok_or_else(|| mandatory_error(file, "expected [lint] table"))?;
         let rule_candidates: Vec<&str> = LINT_RULES.iter().flat_map(|r| [r.code, r.name]).collect();
         for (key, val) in table.iter() {
             let skey = git::sanitize_terminal(key);
             let Some(sev_str) = val.as_str() else {
-                return Err(error(
+                return Err(mandatory_error(
                     file,
                     format!(
                         "invalid [lint] severity for '{skey}': expected \"allow\", \"warn\", or \"deny\""
@@ -462,7 +532,7 @@ pub fn validate_manifest(
                 ));
             };
             let Some(severity) = LintSeverity::parse(sev_str) else {
-                return Err(error(
+                return Err(mandatory_error(
                     file,
                     format!(
                         "invalid [lint] severity '{}' for '{skey}': expected \"allow\", \"warn\", or \"deny\"",
@@ -472,7 +542,7 @@ pub fn validate_manifest(
             };
             if let Some(rule) = resolve_lint_rule(key) {
                 if lint_config.rules.contains_key(rule.code) {
-                    return Err(error(
+                    return Err(mandatory_error(
                         file,
                         format!("duplicate [lint] setting for {} ({})", rule.code, rule.name),
                     ));
@@ -491,7 +561,7 @@ pub fn validate_manifest(
         }
     }
 
-    Ok((lint_config, warnings))
+    Ok((lint_config, dedup_warnings(warnings)))
 }
 
 #[cfg(test)]
@@ -527,6 +597,9 @@ unused-mut = "deny"
 [capabilities]
 console = true
 network = ["api.example.com"]
+max_retries = 3
+max_connections = 16
+timeout_sec = 2.5
 "#,
         );
         let cli = Version::parse("0.11.0").unwrap();
@@ -595,17 +668,20 @@ unused_var = "warn"
                     && l.contains("did you mean 'debug_trace'")),
             "{lines:?}"
         );
+        let cap_line = lines
+            .iter()
+            .find(|l| l.contains("unknown key 'netwrok' in [capabilities]"))
+            .unwrap_or_else(|| panic!("missing capabilities warning: {lines:?}"));
+        assert!(cap_line.contains("did you mean 'network'"), "{cap_line}");
         assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("unknown key 'netwrok' in [capabilities]")
-                    && l.contains("did you mean 'network'")),
-            "{lines:?}"
+            cap_line.contains("self-declared metadata only") && !cap_line.contains("(ignored)"),
+            "capabilities warning should not falsely say ignored: {cap_line}"
         );
         assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("unknown key 'unknown_perm' in [permissions]")),
+            lines.iter().any(
+                |l| l.contains("unknown key 'unknown_perm' in [permissions]")
+                    && !l.contains("(ignored)")
+            ),
             "{lines:?}"
         );
         assert!(
@@ -636,11 +712,31 @@ unused_var = "warn"
             ("=0.11.0", "0.11.1", false),
             ("^0.11", "0.11.5", true),
             ("^0.11", "0.12.0", false),
+            // Zero-major caret & tilde bounds
+            ("^0.0.2", "0.0.2", true),
+            ("^0.0.2", "0.0.3", false),
+            ("^0.0.2", "0.0.2-rc.1", false),
+            ("^0.0.2", "0.0.3-rc.1", false),
+            ("^0.2.0", "0.2.0", true),
+            ("^0.2.0", "0.2.5", true),
+            ("^0.2.0", "0.2.1-rc.1", true),
+            ("^0.2.0", "0.2.0-rc.1", false),
+            ("^0.2.0", "0.3.0-rc.1", false),
+            ("~0.9.0", "0.9.0", true),
+            ("~0.9.0", "0.9.3", true),
+            ("~0.9.0", "0.9.1-rc.1", true),
+            ("~0.9.0", "0.9.0-rc.1", false),
+            ("~0.9.0", "0.10.0-rc.1", false),
             ("~0.11.0", "0.11.3", true),
             ("~0.11.0", "0.12.0", false),
             (">=0.10, <1.0", "0.11.0", true),
             (">=0.10, <0.11", "0.11.0", false),
-            // Pre-release handling
+            // Explicit prerelease intervals
+            (">=0.9.0-dev, <0.9.0", "0.9.0-rc.1", true),
+            (">=0.9.0-dev, <0.9.0", "0.9.0-dev", true),
+            (">=0.9.0-dev, <0.9.0", "0.9.0-alpha.1", false),
+            (">=0.9.0-dev, <0.9.0", "0.9.0", false),
+            // Pre-release handling across stable bounds
             (">=0.10", "0.11.0-rc.1", true),
             (">=0.11", "0.11.0-rc.1", false),
             (">=0.11.0-rc.1", "0.11.0-rc.1", true),
@@ -651,6 +747,23 @@ unused_var = "warn"
             (">=0.10, <0.11", "0.11.0-rc.1", false),
             ("^0.11", "0.11.0-rc.1", false),
             ("^0.11", "0.11.1-rc.1", true),
+            // Maximum-component bounds (no u64 overflow)
+            (
+                "^18446744073709551615.0.0",
+                "18446744073709551615.1.0-rc.1",
+                true,
+            ),
+            (
+                "~0.18446744073709551615.0",
+                "0.18446744073709551615.1-rc.1",
+                true,
+            ),
+            (
+                ">18446744073709551615",
+                "18446744073709551615.0.1-rc.1",
+                false,
+            ),
+            (">0.18446744073709551615", "1.0.0-rc.1", true),
         ];
         for (req_str, ver_str, expected) in cases {
             let req = VersionReq::parse(req_str).unwrap();
@@ -673,11 +786,13 @@ unused_var = "warn"
         ] {
             let doc = parse(bad);
             let err = validate_manifest(&doc, Path::new("shiki.toml"), &cli).unwrap_err();
+            assert!(err.mandatory, "expected mandatory error: {err:?}");
             assert!(err.message.contains("invalid package.shiki"), "{err:?}");
         }
 
         let doc = parse("[package]\nname='my_pkg'\nversion='0.1.0'\nshiki='>=0.11'\n");
         let err = validate_manifest(&doc, Path::new("shiki.toml"), &cli).unwrap_err();
+        assert!(err.mandatory, "expected mandatory error: {err:?}");
         assert!(err.message.contains("my_pkg"), "{err:?}");
         assert!(err.message.contains(">=0.11"), "{err:?}");
         assert!(err.message.contains("0.10.0"), "{err:?}");
@@ -693,10 +808,9 @@ unused_var = "warn"
             "[package]\nname='a'\nversion='0.1.0'\n[lint]\nSHK-W003='allow'\nunused_variable='deny'\n",
         ] {
             let doc = parse(bad);
-            assert!(
-                validate_manifest(&doc, Path::new("shiki.toml"), &cli).is_err(),
-                "expected error for {bad}"
-            );
+            let err = validate_manifest(&doc, Path::new("shiki.toml"), &cli)
+                .expect_err(&format!("expected error for {bad}"));
+            assert!(err.mandatory, "expected mandatory error: {err:?}");
         }
     }
 }

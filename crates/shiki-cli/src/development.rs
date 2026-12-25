@@ -218,6 +218,8 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
         },
     };
     let directory = opts.file.as_deref().is_none_or(|p| Path::new(p).is_dir());
+    let all_warnings = package::dedup_warnings(projects.iter().flat_map(|p| p.warnings.clone()));
+    package::emit_warnings(&all_warnings, opts.json);
     let several = projects.len() > 1;
     let lint_json_dir = cmd == "lint" && opts.json && directory;
     let mut docs = Docs::default();
@@ -291,18 +293,44 @@ fn modules(path: Option<&str>) -> Result<Vec<Project>, package::Error> {
             return Err(package::Error {
                 file: dir.to_owned(),
                 message: "directory has no shiki.toml and no .shiki files".into(),
+                mandatory: false,
             });
         }
-        return Ok(files
-            .iter()
-            .map(|f| Project::file(&f.display().to_string()))
-            .collect());
+        let mut cache: std::collections::HashMap<PathBuf, Project> =
+            std::collections::HashMap::new();
+        let mut projects = Vec::with_capacity(files.len());
+        for f in files {
+            if let Some(root) = owning_package_dir(&f) {
+                let template = match cache.get(&root) {
+                    Some(p) => p,
+                    None => {
+                        let opened = package::open(Some(&root))?;
+                        cache.insert(root.clone(), opened);
+                        &cache[&root]
+                    }
+                };
+                projects.push(Project {
+                    entry: f,
+                    packages: template.packages.clone(),
+                    source: None,
+                    loose: false,
+                    extra: vec![],
+                    generated: Default::default(),
+                    lint: template.lint.clone(),
+                    warnings: template.warnings.clone(),
+                });
+            } else {
+                projects.push(Project::file(&f.display().to_string()));
+            }
+        }
+        return Ok(projects);
     }
     let project = package::open(path.map(Path::new))?;
     let src = project.packages[0].src.clone();
     let entry = project.entry.clone();
     let packages = project.packages.clone();
     let lint = project.lint.clone();
+    let warnings = project.warnings.clone();
     let mut projects = vec![project];
     for file in shiki_files(&src).into_iter().filter(|f| *f != entry) {
         projects.push(Project {
@@ -313,6 +341,7 @@ fn modules(path: Option<&str>) -> Result<Vec<Project>, package::Error> {
             extra: vec![],
             generated: Default::default(),
             lint: lint.clone(),
+            warnings: warnings.clone(),
         });
     }
     Ok(projects)

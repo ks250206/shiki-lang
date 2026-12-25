@@ -39,8 +39,9 @@ fn title(f: &Finding, text: &str) -> String {
 }
 
 impl Server {
-    /// The unsuppressed lint findings of an open document that checks.
-    pub(super) fn lint(&self, path: &Path) -> Vec<Finding> {
+    /// The unsuppressed lint findings of an open document that checks, paired
+    /// with their LSP diagnostic severity (`1` = Error for `deny`, `2` = Warning).
+    pub(super) fn lint(&self, path: &Path) -> Vec<(Finding, u8)> {
         let mut loaded = Loaded::default();
         let Ok(program) = self.program(path, &mut loaded) else {
             return vec![];
@@ -48,7 +49,7 @@ impl Server {
         let Ok(checked) = shiki_interpreter::check(&program) else {
             return vec![];
         };
-        let lint_config = self.project(path).map(|p| p.lint).unwrap_or_default();
+        let lint_config = &loaded.lint;
         findings(&loaded.files[0].1, &program, &checked)
             .into_iter()
             .filter(|f| {
@@ -56,12 +57,17 @@ impl Server {
                     && lint_config.get(f.code) != Some(package::LintSeverity::Allow)
             })
             .filter_map(|mut f| {
+                let severity = if lint_config.get(f.code) == Some(package::LintSeverity::Deny) {
+                    1
+                } else {
+                    2
+                };
                 f.span = loaded.written(f.span)?;
                 // An edit of text that the user did not write is no fix.
                 for (span, _) in &mut f.fix {
                     *span = loaded.written(*span)?;
                 }
-                Some(f)
+                Some((f, severity))
             })
             .collect()
     }
@@ -75,16 +81,10 @@ impl Server {
         let url = params["textDocument"]["uri"].as_str()?;
         let mut actions = vec![];
         let lines = Positions::new(text);
-        let lint_config = self.project(&path).map(|p| p.lint).unwrap_or_default();
-        for f in self.lint(&path) {
+        for (f, severity) in self.lint(&path) {
             if f.fix.is_empty() || f.span.end < start || f.span.start > end {
                 continue;
             }
-            let severity = if lint_config.get(f.code) == Some(package::LintSeverity::Deny) {
-                1
-            } else {
-                2
-            };
             let edits: Vec<Value> = f
                 .fix
                 .iter()

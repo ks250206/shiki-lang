@@ -163,6 +163,7 @@ fn run(args: &[&str]) -> Result<bool, String> {
         #[cfg(not(target_family = "wasm"))]
         if args.iter().all(|a| a.starts_with("--")) {
             let project = crate::package::open(None).map_err(|e| e.message)?;
+            crate::package::emit_warnings(&project.warnings, false);
             files(&project.packages[0].src, &mut paths).map_err(|e| e.to_string())?;
         }
     }

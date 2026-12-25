@@ -419,3 +419,305 @@ fn add_clarifies_capabilities_and_permissions_are_metadata_only() {
         "[capabilities] must not grant runtime permissions: {run_stdout}"
     );
 }
+
+#[test]
+fn json_format_stderr_is_not_corrupted_by_manifest_warnings() {
+    let dir = tempdir().unwrap();
+    let app = dir.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("shiki.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[workspace]\nmembers = [\"a\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.shiki"),
+        "@test fn ok() {\n  assert 1 + 1 == 2\n}\n\nfn main() {}\n",
+    )
+    .unwrap();
+
+    // Passing `shiki check --format json` must not emit plain-text warnings to stderr.
+    let ok_check = shiki(&app, &["check", "--format", "json"]);
+    assert!(
+        ok_check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_check.stderr)
+    );
+    assert!(
+        ok_check.stderr.is_empty(),
+        "JSON check stderr must not contain plain-text warnings: {}",
+        String::from_utf8_lossy(&ok_check.stderr)
+    );
+
+    // `shiki test --format json` stderr must be a single valid JSON object.
+    let test_json = shiki(&app, &["test", "--format", "json"]);
+    assert!(test_json.status.success());
+    let summary: Value = serde_json::from_slice(&test_json.stderr).unwrap_or_else(|e| {
+        panic!(
+            "test --format json stderr corrupted: {e}\n{}",
+            String::from_utf8_lossy(&test_json.stderr)
+        )
+    });
+    assert_eq!(summary["passed"], 1);
+
+    // Failing `shiki check --format json` stderr must remain a single valid JSON diagnostic.
+    fs::write(
+        app.join("src/main.shiki"),
+        "fn bad() -> Int { true }\nfn main() {}\n",
+    )
+    .unwrap();
+    let bad_check = shiki(&app, &["check", "--format", "json"]);
+    assert!(!bad_check.status.success());
+    let diag: Value = serde_json::from_slice(&bad_check.stderr).unwrap_or_else(|e| {
+        panic!(
+            "check --format json stderr corrupted: {e}\n{}",
+            String::from_utf8_lossy(&bad_check.stderr)
+        )
+    });
+    assert_eq!(diag["code"], "SHK-T001");
+}
+
+#[test]
+fn single_file_run_and_check_enforce_mandatory_manifest_validation() {
+    let dir = tempdir().unwrap();
+    let app = dir.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    // Zero imports in src/main.shiki — mandatory manifest errors must still fail!
+    fs::write(
+        app.join("src/main.shiki"),
+        "fn main() effects { Console } { println(\"hi\") }\n",
+    )
+    .unwrap();
+
+    let cli_ver = env!("CARGO_PKG_VERSION");
+    for (manifest, expected) in [
+        (
+            "[package]\nname = \"solo_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nshiki = \">=99.0\"\n",
+            ">=99.0",
+        ),
+        (
+            "[package]\nname = \"solo_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nshiki = \"bad-req\"\n",
+            "invalid package.shiki",
+        ),
+        (
+            "[package]\nname = \"solo_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[lint]\nSHK-W003 = \"error\"\n",
+            "invalid [lint] severity",
+        ),
+    ] {
+        fs::write(app.join("shiki.toml"), manifest).unwrap();
+        for args in [
+            &["run", "src/main.shiki"][..],
+            &["check", "src/main.shiki"][..],
+        ] {
+            let out = shiki(&app, args);
+            assert!(
+                !out.status.success(),
+                "{args:?} must enforce mandatory manifest error for:\n{manifest}"
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("SHK-I004"), "{args:?}: {err}");
+            assert!(err.contains(expected), "{args:?}: {err}");
+        }
+    }
+
+    // JSON diagnostics also carry SHK-I004 for both root and dependency package.shiki.
+    fs::write(
+        app.join("shiki.toml"),
+        "[package]\nname = \"solo_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nshiki = \">=99.0\"\n",
+    )
+    .unwrap();
+    let root_json = shiki(&app, &["check", "--format", "json"]);
+    assert!(!root_json.status.success());
+    let diag: Value = serde_json::from_slice(&root_json.stderr).unwrap();
+    assert_eq!(diag["code"], "SHK-I004");
+    assert!(diag["message"].as_str().unwrap().contains("solo_app"));
+    assert!(diag["message"].as_str().unwrap().contains(cli_ver));
+
+    let dep = dir.path().join("dep_req");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(dep.join("src/lib.shiki"), "pub fn k() -> Int { 1 }\n").unwrap();
+    fs::write(
+        dep.join("shiki.toml"),
+        "[package]\nname = \"dep_req\"\nversion = \"0.1.0\"\nedition = \"2026\"\nshiki = \">=99.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("shiki.toml"),
+        "[package]\nname = \"solo_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep_req = { path = \"../dep_req\" }\n",
+    )
+    .unwrap();
+    let dep_json = shiki(&app, &["check", "--format", "json"]);
+    assert!(!dep_json.status.success());
+    let dep_diag: Value = serde_json::from_slice(&dep_json.stderr).unwrap();
+    assert_eq!(dep_diag["code"], "SHK-I004");
+    assert!(dep_diag["message"].as_str().unwrap().contains("dep_req"));
+    assert!(dep_diag["message"].as_str().unwrap().contains(cli_ver));
+}
+
+#[test]
+fn lint_subdir_resolves_owning_package_and_fix_respects_allow() {
+    let dir = tempdir().unwrap();
+    let app = dir.path().join("app");
+    fs::create_dir_all(app.join("src/sub")).unwrap();
+    fs::write(
+        app.join("shiki.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[lint]\nunused_variable = \"allow\"\nSHK-W004 = \"warn\"\nformatting = \"allow\"\n",
+    )
+    .unwrap();
+    let src = "fn main() {\n  let unused = 1\n  let mut never = 2\n  let _ = never\n}\n";
+    fs::write(app.join("src/main.shiki"), src).unwrap();
+    fs::write(
+        app.join("src/sub/helper.shiki"),
+        "pub fn f() -> Int {\n  let unused_sub = 9\n  let mut kept = 3\n  kept\n}\n",
+    )
+    .unwrap();
+
+    // `shiki lint`, `shiki lint src`, and `shiki lint src/main.shiki` all honor [lint] identically.
+    for args in [
+        &["lint"][..],
+        &["lint", "src"][..],
+        &["lint", "src/sub"][..],
+        &["lint", "src/main.shiki"][..],
+    ] {
+        let out = shiki(&app, args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("warning[SHK-W004]"), "{args:?}: {err}");
+        assert!(!err.contains("SHK-W003"), "{args:?}: {err}");
+    }
+
+    // `shiki lint src --fix` fixes SHK-W004 while skipping `"allow"`-ed SHK-W003.
+    let fix_out = shiki(&app, &["lint", "src", "--fix"]);
+    assert_eq!(
+        fix_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&fix_out.stderr)
+    );
+    let fixed_main = fs::read_to_string(app.join("src/main.shiki")).unwrap();
+    assert!(
+        fixed_main.contains("let unused = 1"),
+        "allowed SHK-W003 must not be rewritten:\n{fixed_main}"
+    );
+    assert!(
+        !fixed_main.contains("let mut never"),
+        "SHK-W004 should be fixed:\n{fixed_main}"
+    );
+    let fixed_sub = fs::read_to_string(app.join("src/sub/helper.shiki")).unwrap();
+    assert!(
+        fixed_sub.contains("let unused_sub = 9"),
+        "allowed SHK-W003 in subdir must not be rewritten:\n{fixed_sub}"
+    );
+    assert!(
+        !fixed_sub.contains("let mut kept"),
+        "SHK-W004 in subdir should be fixed:\n{fixed_sub}"
+    );
+}
+
+#[test]
+fn dependency_table_reports_exact_unknown_and_conflicting_fields() {
+    let dir = tempdir().unwrap();
+    let app = dir.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("src/main.shiki"), "fn main() {}\n").unwrap();
+
+    for (dep_line, expected_substr) in [
+        (
+            "foo = { path = \"../foo\", branch = \"main\" }",
+            "cannot combine 'path' with 'branch'",
+        ),
+        (
+            "foo = { path = \"../foo\", bogus = \"1\" }",
+            "unknown field 'bogus' in path dependency",
+        ),
+        (
+            "foo = { git = \"github.com/owner/repo\", bogus = \"1\" }",
+            "unknown field 'bogus' in git dependency",
+        ),
+        (
+            "foo = { git = \"github.com/owner/repo\", path = \"../foo\" }",
+            "cannot combine 'git' with 'path'",
+        ),
+        (
+            "foo = { version = \"^0.1\", bogus = \"1\" }",
+            "unknown field 'bogus' in version dependency",
+        ),
+    ] {
+        fs::write(
+            app.join("shiki.toml"),
+            format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dep_line}\n"
+            ),
+        )
+        .unwrap();
+        let out = shiki(&app, &["check"]);
+        assert!(!out.status.success(), "expected error for {dep_line}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("SHK-I004"), "{dep_line}: {err}");
+        assert!(err.contains(expected_substr), "{dep_line}: {err}");
+    }
+}
+
+#[test]
+fn registry_add_displays_declared_permissions_metadata_only_disclaimer() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+
+    let lib = root.join("caplib");
+    fs::create_dir_all(lib.join("src")).unwrap();
+    fs::write(
+        lib.join("shiki.toml"),
+        "[package]\nname = \"caplib\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[capabilities]\nnetwork = [\"api.example.com\"]\nmax_retries = 3\n",
+    )
+    .unwrap();
+    fs::write(lib.join("src/lib.shiki"), "pub fn ping() -> Int { 1 }\n").unwrap();
+
+    let pub_out = shiki(root, &["publish", "caplib", "--registry", "store"]);
+    assert!(
+        pub_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+    assert!(
+        pub_out.stderr.is_empty(),
+        "max_retries should be accepted without warning: {}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+
+    assert!(shiki(root, &["new", "app"]).status.success());
+    let app = root.join("app");
+    let add_out = shiki(
+        &app,
+        &[
+            "add",
+            "caplib",
+            "--version",
+            "^0.1",
+            "--registry",
+            "../store",
+        ],
+    );
+    assert!(
+        add_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&add_out.stdout);
+    assert!(
+        stdout.contains("Added caplib (registry, version ^0.1)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("network=[\"api.example.com\"]"), "{stdout}");
+    assert!(stdout.contains("max_retries=3"), "{stdout}");
+    assert!(
+        stdout.contains("self-declared metadata only")
+            && stdout.contains("grants no runtime permissions")
+            && stdout.contains("--policy"),
+        "{stdout}"
+    );
+}

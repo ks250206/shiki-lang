@@ -46,7 +46,7 @@ latest = { git = "github.com/owner/repo" }
 Validation rules:
 
 - Specifying more than one of `tag`, `rev`, `branch`, or `version` is rejected (`SHK-I004`).
-- Combining `git` with `path`, `package`, or unknown fields is rejected (`SHK-I004`).
+- Combining `git` with `path` or `package`, combining `path` with other fields, or passing unknown/non-string fields in any `[dependencies]` entry is rejected (`SHK-I004`) with a message naming the exact conflicting or unknown field.
 - `subdir` must be a clean relative POSIX path with no leading `/`, no `\`, no `.` or `..` segments, and no control characters.
 
 ### 2. CLI Syntax
