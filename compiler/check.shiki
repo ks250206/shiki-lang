@@ -11,6 +11,7 @@ module check
 import arguments
 import ast
 import lexer
+import local as local_check
 import origin
 import origins as origin_map
 import parser
@@ -424,5 +425,20 @@ fn declarations_keep_their_written_positions() {
         assert written_at(c, Loc { file: m.file, start: f.signature.name.span.start, end: f.signature.name.span.end }) == Loc { file: m.file, start, end: start + f.signature.name.text.byte_len() }
       }
     }
+  }
+}
+
+// The prelude is not part of the program: its generic view methods hand out
+// elements, and it must not turn off the incremental cache (ADR 0252, 0389).
+@test
+fn the_escape_check_covers_the_program_and_not_the_prelude() {
+  let get = "fn slice_get[T](local v: Slice[T], i: Int) -> Option[T] { if i >= 0 && i < v.len() { Some(v[i]) } else { None } }\n"
+  let escape = "fn keep(x: Int) -> fn() -> Int { let local f = fn() { x }\n  f }\n"
+  let entry = ("@", "fn main() {}\n")
+  let prelude = ("<prelude>", "pub " + get)
+  assert prepare([entry, prelude]).is_ok()
+  assert !local_check.has_any(resolve.globals(resolve.load([entry, prelude]).unwrap()).unwrap())
+  for source in [get, escape] {
+    assert prepare([("@", source + entry.1), prelude]).unwrap_err().code == "SHK-T016"
   }
 }

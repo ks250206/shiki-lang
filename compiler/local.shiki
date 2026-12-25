@@ -738,8 +738,14 @@ fn param_names(s: Prototype) -> Array[String] {
   s.params.iter().map(fn(p: ast.Param) { p.name.text }).collect()
 }
 
+// The compiler adds the prelude, which Stage 0 never sees. Its generic view
+// methods (`slice_get[T]`) hand out elements that the caller's own check
+// already follows, so only the modules of the program are checked.
+fn trusted(md: resolve.Module) -> Bool { md.path == "<prelude>" }
+
 pub fn has_any(g: Globals) -> Bool {
   for md in g.modules {
+    if trusted(md) { continue }
     for f in md.program.functions {
       if f.signature.params.iter().any(fn(p: ast.Param) { p.borrowed }) {
         return true
@@ -857,6 +863,7 @@ pub fn check(g: Globals, types_map: Map[Int, (Loc, Ty)], defs_map: Map[Int, (Loc
   let mut errors: Array[Problem] = []
   for m in 0..<g.modules.len() {
     let md = g.modules[m]
+    if trusted(md) { continue }
     for f in md.program.functions {
       errors = errors.concat(check_function(cx, md.file, m, f, display(md.prefix + f.signature.name.text)))
     }

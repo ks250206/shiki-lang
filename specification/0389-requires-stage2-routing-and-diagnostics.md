@@ -51,7 +51,7 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
 | --- | --- | --- |
 | `SHK-T014` | `compiler/no_alloc.shiki` + `compiler/infer.shiki` | `@no_alloc` 関数・トレイト実装の推移的割り当て検査（[ADR 0106](0106-no-alloc.md)） |
 | `SHK-T015` | `compiler/infer.shiki` | 効果を持たない式文の値破棄検査（[ADR 0122](0122-discarded-values.md)） |
-| `SHK-T016` | `compiler/local.shiki` + `compiler/infer.shiki` | `local` 引数・`let local` 束縛の非脱出検査（[ADR 0252](0252-local-borrows-and-zero-copy-views.md)） |
+| `SHK-T016` | `compiler/local.shiki` + `compiler/infer.shiki` | `local` 引数・`let local` 束縛の非脱出検査（[ADR 0252](0252-local-borrows-and-zero-copy-views.md)）。Stage 0 と同じく、コンパイラが加える `<prelude>` は検査しない |
 | `SHK-H001` | `compiler/parser.shiki` + `compiler/infer.shiki` | `?name` 型付き Hole の構文解析と期待型診断 |
 | `SHK-N003` | `compiler/resolve.shiki` | 小文字で始まる enum バリアント名の拒否 |
 
