@@ -560,7 +560,9 @@ pub(crate) fn emit_build_json(value: serde_json::Value) {
 #[cfg(not(target_family = "wasm"))]
 fn reject_unsupported_workspace_flags(argv: &[String]) -> Option<ExitCode> {
     let cmd = argv.first()?.as_str();
-    if matches!(cmd, "fmt" | "check" | "lint" | "test" | "doc" | "build") {
+    if matches!(cmd, "fmt" | "check" | "lint" | "test" | "doc" | "build")
+        || frontend::is_internal_stage2_command(cmd)
+    {
         return None;
     }
     let before_sep = argv[1..].split(|a| a == "--").next()?;
@@ -4548,5 +4550,33 @@ mod tests {
         assert!(warning.contains("Stage 0"));
         assert!(warning.contains("Stage 2"));
         assert!(stage0_build_warning_for(true).is_none());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn internal_stage2_emit_commands_allow_boolean_package_flag() {
+        for line in [
+            "emit-wasi --preview1 --package",
+            "emit-wasi --package --gc",
+            "emit-wasi --package --core",
+            "emit-wit --package",
+            "emit-outline --package",
+            "emit-component --package",
+            "emit-library-source --package",
+        ] {
+            let argv: Vec<String> = line.split_whitespace().map(String::from).collect();
+            assert!(
+                reject_unsupported_workspace_flags(&argv).is_none(),
+                "{line} must not be rejected as a workspace selector"
+            );
+        }
+        let user_argv: Vec<String> = ["run", "--package", "foo"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            reject_unsupported_workspace_flags(&user_argv),
+            Some(ExitCode::from(2))
+        );
     }
 }

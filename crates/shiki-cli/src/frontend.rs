@@ -523,6 +523,15 @@ pub fn debug_options(args: &mut Vec<String>) {
     let _ = crate::NO_DBG.set(off || explicit);
 }
 
+/// Internal embedded Stage 2 emitter commands invoked by `backend::source_emitter`
+/// (which accept their own boolean `--package` flag, not the CLI workspace selector).
+pub(crate) fn is_internal_stage2_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "emit-wasi" | "emit-wit" | "emit-outline" | "emit-component" | "emit-library-source"
+    )
+}
+
 /// Whether `args` targets a workspace (via explicit `--workspace` / `-p` /
 /// `--package`, or an implicit virtual `[workspace]` root), so direct Stage 2
 /// single-package dispatch must defer to the host workspace batch runner.
@@ -530,6 +539,9 @@ pub fn is_workspace_invocation(args: &[String]) -> bool {
     let Some(cmd) = args.first().map(String::as_str) else {
         return false;
     };
+    if is_internal_stage2_command(cmd) {
+        return false;
+    }
     let Some(flags) = args[1..].split(|s| s == "--").next() else {
         return false;
     };
@@ -631,12 +643,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         return None;
     }
     #[cfg(shiki_embedded_stage2)]
-    if args.first().is_some_and(|s| {
-        matches!(
-            s.as_str(),
-            "emit-wasi" | "emit-wit" | "emit-outline" | "emit-component" | "emit-library-source"
-        )
-    }) {
+    if args.first().is_some_and(|s| is_internal_stage2_command(s)) {
         return embedded(args.to_vec()).map(ExitCode::from);
     }
     // GPU has its own verified Core service. Trace collection must not
@@ -1267,6 +1274,22 @@ mod tests {
         ];
         assert!(is_workspace_invocation(&args));
         assert_eq!(dispatch(&args), None);
+    }
+
+    #[test]
+    fn internal_stage2_emit_commands_never_trigger_workspace_routing() {
+        for line in [
+            "emit-wasi --preview1 --package",
+            "emit-wasi --package --gc",
+            "emit-wasi --package --core",
+            "emit-wit --package",
+            "emit-outline --package",
+            "emit-component --package",
+            "emit-library-source --package",
+        ] {
+            let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+            assert!(!is_workspace_invocation(&args), "{line}");
+        }
     }
 
     #[test]
