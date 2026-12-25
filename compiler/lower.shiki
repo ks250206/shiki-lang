@@ -2527,6 +2527,7 @@ fn scalar_zero(s: State, at: ir.Span, ty: Ty) -> Option[(State, Int)] {
     Ty.Bool => Some(cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(false)))),
     Ty.Char => Some(cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(0)))),
     Ty.Unit => Some(cfg.emit(s, at, Ty.Unit, Op.Literal(Literal.Unit))),
+    Ty.String => Some(cfg.emit(s, at, Ty.String, Op.Text(""))),
     _ => None,
   }
 }
@@ -2600,6 +2601,10 @@ fn terminal(cx: Context, id: Int, name: ast.Name, c: Array[Int]) -> Bool {
   }
   if ["reduce", "min", "max", "min_by", "max_by"].contains(name.text) {
     match inferred(cx, id) { Ok(types.Ty.TyOption(_)) => (), _ => return false }
+    let elem = match mono.close(cx.p, item, site(cx, id)) { Ok(t) => t, Err(_) => return false }
+    if bounded(cx, elem, [], []).is_none() {
+      return false
+    }
   }
   fusible(cx, c[0], c)
 }

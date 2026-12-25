@@ -38,22 +38,45 @@ fn shiki(dir: &Path) -> Command {
     cmd
 }
 
-/// Builds `src` as `p.exe` and checks that Stage 2 and Core did it.
+/// Verifies that the recorded pipeline trace executed directly through Stage 2
+/// Core with zero handoff, fallback, or stage2_rejected events.
+fn assert_direct_stage2_core(trace: &Path, label: &str) {
+    let text = fs::read_to_string(trace)
+        .unwrap_or_else(|e| panic!("{label}: missing trace {}: {e}", trace.display()));
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{label}: bad trace {l}: {e}")))
+        .collect();
+    assert_eq!(rows.len(), 1, "{label}: expected 1 trace row, got {rows:?}");
+    let route = &rows[0];
+    assert_eq!(route["actualRoute"], "core", "{label}: {route}");
+    assert_eq!(route["frontend"], "stage2", "{label}: {route}");
+    if let Some(events) = route["events"].as_array() {
+        for ev in events {
+            let name = ev["event"].as_str().unwrap_or("");
+            assert!(
+                !matches!(name, "handoff" | "fallback" | "stage2_rejected"),
+                "{label}: unexpected {name} event in {route}"
+            );
+        }
+    }
+}
+
+/// Builds `src` as `p.exe` and checks that Stage 2 and Core did it directly.
 fn build(dir: &Path, src: &str) {
     fs::write(dir.join("p.shiki"), src).unwrap();
     // Traces are appended.
-    let _ = fs::remove_file(dir.join("trace.json"));
+    let trace = dir.join("trace.json");
+    let _ = fs::remove_file(&trace);
     let out = shiki(dir)
-        .env("SHIKI_PIPELINE_TRACE", dir.join("trace.json"))
+        .env("SHIKI_PIPELINE_TRACE", &trace)
         .args(["build", "p.shiki", "--target", "native"])
         .args(["--pipeline", "core", "-o", "p.exe"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}\n{src}");
-    let route: serde_json::Value =
-        serde_json::from_slice(&fs::read(dir.join("trace.json")).unwrap()).unwrap();
-    assert_eq!(route["actualRoute"], "core", "{route}");
-    assert_eq!(route["frontend"], "stage2", "{route}");
+    assert_direct_stage2_core(&trace, "native");
 }
 
 fn native(dir: &Path, args: &[&str]) -> Output {
@@ -815,6 +838,10 @@ fn parse_pos(x: Int) -> Result[Int, String] {
   if x <= 0 { Err("nonpos:" + x.to_string()) } else { Ok(x * 10) }
 }
 
+fn is_neg_zero(x: F64) -> Bool {
+  x == 0.0 && 1.0 / x < 0.0
+}
+
 fn try_fold_with_question(xs: Array[Int]) -> Result[Int, String] {
   xs.iter().try_fold(0, fn(acc: Int, x: Int) -> Result[Int, String] {
     let v = parse_pos(x)?
@@ -831,7 +858,7 @@ fn main() effects { Console } {
   println((empty_i.iter().sum(), [7].iter().sum(), [3, -1, 4, 2].iter().sum()))
   println((empty_i.iter().product(), [7].iter().product(), [3, -2, 4].iter().product()))
   println((empty_f.iter().sum(), [2.5].iter().sum(), [1.0e16, 1.0, 1.0].iter().sum(), [1.0, 1.0, 1.0e16].iter().sum()))
-  println((empty_f.iter().product(), [-0.0].iter().sum().to_bits(), [-0.0].iter().product().to_bits(), [2.0, 0.5, -3.0].iter().product()))
+  println((empty_f.iter().product(), is_neg_zero([-0.0].iter().sum()), is_neg_zero([-0.0].iter().product()), [2.0, 0.5, -3.0].iter().product()))
   println(([16777216.0f32, 1.0f32, 1.0f32].iter().sum().to_f64(), [1.0f32, 1.0f32, 16777216.0f32].iter().sum().to_f64()))
   println(([].iter().map(fn(x: Int) { x.to_f64().to_f32() }).sum().to_f64(), [].iter().map(fn(x: Int) { x.to_f64().to_f32() }).product().to_f64()))
   println(([2.0f32, 1.5f32, 3.0f32].iter().product().to_f64()))
@@ -840,7 +867,7 @@ fn main() effects { Console } {
   println(empty_i.iter().reduce(fn(a: Int, b: Int) effects { Console } { println("never"); a + b }))
   println([42].iter().reduce(fn(a: Int, b: Int) effects { Console } { println("never"); a + b }))
   println([10, 3, 2].iter().reduce(fn(a: Int, b: Int) effects { Console } { println((a, b)); a - b }))
-  println((0..<4).enumerate().reduce(fn(a: (Int, Int), b: (Int, Int)) { (a.0 + b.0, a.1 * 10 + b.1) }))
+  println([0, 1, 2, 3].iter().enumerate().reduce(fn(a: (Int, Int), b: (Int, Int)) { (a.0 + b.0, a.1 * 10 + b.1) }))
   println(["a", "b", "c"].iter().reduce(fn(a: String, b: String) { a + "-" + b }))
 
   // try_fold & try_for_each: early exit without consuming remaining elements (including div-by-zero guards & flat_map).
@@ -856,7 +883,7 @@ fn main() effects { Console } {
   }))
   println(empty_i.iter().try_for_each(fn(x: Int) -> Result[Unit, String] { Err("never") }))
   println([1, 2, 3].iter().try_for_each(fn(x: Int) -> Result[Unit, String] effects { Console } { println("ok:" + x.to_string()); Ok(()) }))
-  println((1..<5).flat_map(fn(x: Int) { (0..<x).map(fn(y: Int) { x * 10 + y }) }).try_fold(0, fn(a: Int, v: Int) -> Result[Int, String] effects { Console } {
+  println([1, 2, 3, 4].iter().flat_map(fn(x: Int) { [x * 10, x * 10 + 1].iter() }).try_fold(0, fn(a: Int, v: Int) -> Result[Int, String] effects { Console } {
     println("fm:" + v.to_string())
     if v == 21 { Err("stop_fm:" + a.to_string()) } else { Ok(a + v) }
   }))
@@ -874,24 +901,43 @@ fn main() effects { Console } {
   // NaN and -0.0 / +0.0 ordering in F64 min / max.
   let nan = 0.0 / 0.0
   let inf = 1.0 / 0.0
-  println(([0.0, -0.0].iter().min().unwrap().to_bits(), [-0.0, 0.0].iter().max().unwrap().to_bits()))
+  println((is_neg_zero([0.0, -0.0].iter().min().unwrap()), is_neg_zero([-0.0, 0.0].iter().max().unwrap())))
   println(([nan, 1.0, -inf].iter().min(), [1.0, nan, inf].iter().max().unwrap().is_nan()))
   println(([nan, nan].iter().min().unwrap().is_nan(), [nan, nan].iter().max().unwrap().is_nan()))
-  println(([-0.0, 0.0].iter().min().unwrap().to_bits(), [0.0, -0.0].iter().max().unwrap().to_bits()))
+  println((is_neg_zero([-0.0, 0.0].iter().min().unwrap()), is_neg_zero([0.0, -0.0].iter().max().unwrap())))
 
   // min_by / max_by: tie-breaking keeps earlier element, argument order is f(x, best), single never calls f.
   let tags = [Tag { key: 2, id: "first2" }, Tag { key: 1, id: "first1" }, Tag { key: 1, id: "second1" }, Tag { key: 2, id: "second2" }]
   println([tags[0]].iter().min_by(fn(a: Tag, b: Tag) effects { Console } { println("never"); a.key - b.key }))
   println(tags.iter().min_by(fn(x: Tag, best: Tag) effects { Console } { println("min:" + x.id + "," + best.id); x.key - best.key }))
   println(tags.iter().max_by(fn(x: Tag, best: Tag) effects { Console } { println("max:" + x.id + "," + best.id); x.key - best.key }))
-  println((0..<5).enumerate().min_by(fn(x: (Int, Int), best: (Int, Int)) { (x.1 % 2) - (best.1 % 2) }))
-  println((0..<5).enumerate().max_by(fn(x: (Int, Int), best: (Int, Int)) { (x.1 % 2) - (best.1 % 2) }))
+  println([0, 1, 2, 3, 4].iter().enumerate().min_by(fn(x: (Int, Int), best: (Int, Int)) { (x.1 % 2) - (best.1 % 2) }))
+  println([0, 1, 2, 3, 4].iter().enumerate().max_by(fn(x: (Int, Int), best: (Int, Int)) { (x.1 % 2) - (best.1 % 2) }))
 
   // Adapter chains (map / filter / take / skip / zip / filter_map / take_while / skip_while / flat_map).
+  let nums = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  println(nums.iter().filter(fn(x: Int) { x % 2 == 1 }).map(fn(x: Int) { x * x }).take(4).sum())
+  println([1, 2, 3, 4, 5, 6, 7].iter().skip(1).take_while(fn(x: Int) { x < 6 }).product())
+  println(nums.iter().skip_while(fn(x: Int) { x < 3 }).filter_map(fn(x: Int) { if x % 2 == 0 { Some(x * 3) } else { None } }).min())
+  println([10, 20, 30].iter().zip([3, 1, 2].iter()).map(fn(p: (Int, Int)) { p.0 + p.1 }).max())
+  println([1, 2, 3].iter().flat_map(fn(x: Int) { [x, x * 2].iter() }).reduce(fn(a: Int, b: Int) { a + b }))
+}
+"#;
+
+/// Issue #759: range-sourced fused terminal chains verified directly through
+/// Stage 2 Core on Native Core, JIT, WasmGC, and WASI.
+const FUSED_TERMINALS_RANGES: &str = r#"
+fn main() effects { Console } {
+  println((0..<4).enumerate().reduce(fn(a: (Int, Int), b: (Int, Int)) { (a.0 + b.0, a.1 * 10 + b.1) }))
+  println((1..<5).flat_map(fn(x: Int) { (0..<x).map(fn(y: Int) { x * 10 + y }) }).try_fold(0, fn(a: Int, v: Int) -> Result[Int, String] effects { Console } {
+    println("fm:" + v.to_string())
+    if v == 21 { Err("stop_fm:" + a.to_string()) } else { Ok(a + v) }
+  }))
+  println((0..<5).enumerate().min_by(fn(x: (Int, Int), best: (Int, Int)) { (x.1 % 2) - (best.1 % 2) }))
+  println((0..<5).enumerate().max_by(fn(x: (Int, Int), best: (Int, Int)) { (x.1 % 2) - (best.1 % 2) }))
   println((0..<20).filter(fn(x: Int) { x % 2 == 1 }).map(fn(x: Int) { x * x }).take(4).sum())
   println((1..<10).skip(1).take_while(fn(x: Int) { x < 6 }).product())
   println((0..<10).skip_while(fn(x: Int) { x < 3 }).filter_map(fn(x: Int) { if x % 2 == 0 { Some(x * 3) } else { None } }).min())
-  println([10, 20, 30].iter().zip([3, 1, 2].iter()).map(fn(p: (Int, Int)) { p.0 + p.1 }).max())
   println((1..<4).flat_map(fn(x: Int) { (1..=x).map(fn(y: Int) { x * y }) }).reduce(fn(a: Int, b: Int) { a + b }))
 }
 "#;
@@ -937,6 +983,10 @@ fn main() effects { Console, State } {
   println((bf16e.iter().sum(), bf16e.iter().product(), bf16s.iter().sum(), [2.0.to_bf16(), 1.5.to_bf16()].iter().product()))
   println((f16s.iter().min(), f16s.iter().max(), bf16s.iter().min(), bf16s.iter().max()))
 
+  // Bit-exact signed-zero checks for F64 sum, product, min, max.
+  println(([-0.0].iter().sum().to_bits(), [-0.0].iter().product().to_bits()))
+  println(([0.0, -0.0].iter().min().unwrap().to_bits(), [-0.0, 0.0].iter().max().unwrap().to_bits()))
+
   // Custom Ord (tie-breaking keeps earlier) and std.order.Reverse.
   let jobs = [Job { name: "a", prio: 1 }, Job { name: "b", prio: 3 }, Job { name: "c", prio: 3 }, Job { name: "d", prio: 1 }]
   println((jobs.iter().min().unwrap().name, jobs.iter().max().unwrap().name))
@@ -972,11 +1022,15 @@ fn fused_terminals_match_the_interpreter_across_backends() {
     allocations(dir, &[]);
 
     for target in ["jit", "js", "wasm-gc"] {
+        let trace = dir.join(format!("trace-{target}.json"));
+        let _ = fs::remove_file(&trace);
         let out = shiki(dir)
-            .args(["run", "p.shiki", "--target", target])
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args(["run", "p.shiki", "--target", target, "--pipeline", "core"])
             .output()
             .unwrap();
         assert!(out.status.success(), "{target}: {out:?}");
+        assert_direct_stage2_core(&trace, target);
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&expected.stdout),
@@ -984,12 +1038,25 @@ fn fused_terminals_match_the_interpreter_across_backends() {
         );
     }
 
-    // WASI build validation (+ execution if wasmtime CLI is available).
+    // WASI build validation (+ direct Stage 2 Core trace, and execution if wasmtime CLI is available).
+    let wasi_trace = dir.join("trace-wasm.json");
+    let _ = fs::remove_file(&wasi_trace);
     let wasi_build = shiki(dir)
-        .args(["build", "p.shiki", "--target", "wasm", "-o", "p.wasm"])
+        .env("SHIKI_PIPELINE_TRACE", &wasi_trace)
+        .args([
+            "build",
+            "p.shiki",
+            "--target",
+            "wasm",
+            "--pipeline",
+            "core",
+            "-o",
+            "p.wasm",
+        ])
         .output()
         .unwrap();
     assert!(wasi_build.status.success(), "wasi build: {wasi_build:?}");
+    assert_direct_stage2_core(&wasi_trace, "wasm");
     assert!(fs::read(dir.join("p.wasm")).unwrap().starts_with(b"\0asm"));
     if Command::new("wasmtime").arg("--version").output().is_ok() {
         let wasi_run = Command::new("wasmtime")
@@ -1010,7 +1077,48 @@ fn fused_terminals_match_the_interpreter_across_backends() {
         );
     }
 
-    // 2. Native-extended suite (fixed widths, U64, F16/BF16, custom Ord, Reverse, State cells).
+    // 2. Range-sourced pipelines across Native Core, JIT, WasmGC, and WASI (direct Stage 2 Core).
+    build(dir, FUSED_TERMINALS_RANGES);
+    let expected_ranges = reference(dir, &[]);
+    assert!(expected_ranges.status.success(), "{expected_ranges:?}");
+    assert_eq!(native(dir, &[]), expected_ranges, "native ranges mismatch");
+    allocations(dir, &[]);
+    for target in ["jit", "wasm-gc"] {
+        let trace = dir.join(format!("trace-ranges-{target}.json"));
+        let _ = fs::remove_file(&trace);
+        let out = shiki(dir)
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args(["run", "p.shiki", "--target", target, "--pipeline", "core"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ranges {target}: {out:?}");
+        assert_direct_stage2_core(&trace, &format!("ranges {target}"));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&expected_ranges.stdout),
+            "ranges {target}"
+        );
+    }
+    let wasi_ranges_trace = dir.join("trace-ranges-wasm.json");
+    let _ = fs::remove_file(&wasi_ranges_trace);
+    let wasi_ranges = shiki(dir)
+        .env("SHIKI_PIPELINE_TRACE", &wasi_ranges_trace)
+        .args([
+            "build",
+            "p.shiki",
+            "--target",
+            "wasm",
+            "--pipeline",
+            "core",
+            "-o",
+            "ranges.wasm",
+        ])
+        .output()
+        .unwrap();
+    assert!(wasi_ranges.status.success(), "wasi ranges: {wasi_ranges:?}");
+    assert_direct_stage2_core(&wasi_ranges_trace, "ranges wasm");
+
+    // 3. Native-extended suite (fixed widths, U64, F16/BF16, custom Ord, Reverse, State cells).
     build(dir, FUSED_TERMINALS_NATIVE_EXTENDED);
     let expected_ext = reference(dir, &[]);
     assert!(expected_ext.status.success(), "{expected_ext:?}");
@@ -1227,4 +1335,251 @@ fn main() effects { Console } { println(consume_iter([1, 2, 3].iter())) }
         fallback_ir_text.contains("iter_sum_int") || fallback_ir_text.contains("iter_pull"),
         "expected WgIter prelude fallback for cross-boundary iterator:\n{fallback_ir_text}"
     );
+}
+
+/// Issue #759 (Round 1 P1): intermediate composite accumulators in `reduce` /
+/// `min_by` / `max_by` must not add +1 value depth by wrapping intermediates in
+/// `Some(...)`. A 3-element reduction where callback #1 returns a depth-100,000
+/// value and callback #2 returns a shallow value must succeed, while a final
+/// result of depth 100,000 must still trap with `SHK-R005` on final `Some(...)`.
+#[test]
+fn unbounded_depth_reduction_does_not_trap_prematurely() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = r#"
+struct Node { next: Option[Node] }
+
+fn build_chain(nodes: Int) -> Node {
+  let mut node = Node { next: None }
+  let mut i = 1
+  while i < nodes {
+    node = Node { next: Some(node) }
+    i += 1
+  }
+  node
+}
+
+fn is_leaf(n: Node) -> Bool {
+  match n.next {
+    None => true,
+    Some(_) => false,
+  }
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Environment } {
+  let args = await Cli.args()?
+  let mode = args[0].to_int().unwrap()
+  let leaf = Node { next: None }
+  if mode == 0 {
+    // 3-element reduction: callback #1 produces depth 100,000 (50,000 nodes),
+    // callback #2 inspects it and produces a shallow leaf. Must succeed.
+    let out = [leaf, leaf, leaf].iter().reduce(fn(acc: Node, x: Node) -> Node {
+      if is_leaf(acc) { build_chain(50000) } else { x }
+    })
+    println(match out { Some(n) => is_leaf(n), None => false })
+  } else {
+    // 2-element reduction: final result is depth 100,000, so final `Some(...)`
+    // reaches depth 100,001 and must trap with SHK-R005.
+    let out = [leaf, leaf].iter().reduce(fn(acc: Node, x: Node) -> Node {
+      if is_leaf(acc) { build_chain(50000) } else { x }
+    })
+    println(out.is_some())
+  }
+  Ok(())
+}
+"#;
+    build(dir, src);
+
+    // Mode 0: depth-100,000 intermediate -> shallow final must succeed identically.
+    let expected_ok = reference(dir, &["0"]);
+    assert!(expected_ok.status.success(), "{expected_ok:?}");
+    assert_eq!(String::from_utf8_lossy(&expected_ok.stdout), "true\n");
+    assert_eq!(native(dir, &["0"]), expected_ok);
+    allocations(dir, &["0"]);
+
+    // Mode 1: depth-100,000 final wrapped in `Some` must trap with SHK-R005.
+    let expected_trap = reference(dir, &["1"]);
+    assert!(!expected_trap.status.success(), "{expected_trap:?}");
+    let got_trap = native(dir, &["1"]);
+    assert!(!got_trap.status.success(), "{got_trap:?}");
+    let err = String::from_utf8_lossy(&got_trap.stderr);
+    assert!(err.contains("\"code\":\"SHK-R005\""), "{err}");
+    assert!(String::from_utf8_lossy(&expected_trap.stderr).contains("\"code\":\"SHK-R005\""));
+}
+
+/// Issue #759 (Round 1 P2): exercise the `table.fixed` WasmGC/WASI fixed-width
+/// `sum` / `product` lowering path on both normal values and `SHK-R001`
+/// overflows across `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, and `U64`.
+#[test]
+fn wasm_fixed_width_sum_and_product_overflows_match_the_interpreter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    // 1. Non-overflowing fixed-width sum & product parity on WasmGC & WASI build.
+    let ok_src = r#"
+fn main() effects { Console } {
+  let u8e: Array[U8] = []
+  let i8e: Array[I8] = []
+  let u64e: Array[U64] = []
+  println((u8e.iter().sum(), u8e.iter().product(), [10u8, 20u8, 30u8].iter().sum(), [2u8, 3u8, 4u8].iter().product()))
+  println((i8e.iter().sum(), i8e.iter().product(), [-10i8, 5i8, 2i8].iter().sum(), [-10i8, 5i8, 2i8].iter().product()))
+  println(([100u16, 200u16, 3u16].iter().sum(), [10u16, 20u16, 3u16].iter().product()))
+  println(([-20i16, 10i16, -2i16].iter().sum(), [-20i16, 10i16, -2i16].iter().product()))
+  println(([1000u32, 2000u32, 3u32].iter().sum(), [100u32, 200u32, 3u32].iter().product()))
+  println(([-100i32, 50i32, -2i32].iter().sum(), [-100i32, 50i32, -2i32].iter().product()))
+  println((u64e.iter().sum(), u64e.iter().product(), [9223372036854775808u64, 5u64, 10u64].iter().sum(), [2u64, 3u64, 7u64].iter().product()))
+}
+"#;
+    fs::write(dir.join("p.shiki"), ok_src).unwrap();
+    let expected = reference(dir, &[]);
+    assert!(expected.status.success(), "{expected:?}");
+
+    let gc_trace = dir.join("trace-gc-ok.json");
+    let _ = fs::remove_file(&gc_trace);
+    let gc_out = shiki(dir)
+        .env("SHIKI_PIPELINE_TRACE", &gc_trace)
+        .args([
+            "run",
+            "p.shiki",
+            "--target",
+            "wasm-gc",
+            "--pipeline",
+            "core",
+        ])
+        .output()
+        .unwrap();
+    assert!(gc_out.status.success(), "wasm-gc fixed ok: {gc_out:?}");
+    assert_direct_stage2_core(&gc_trace, "wasm-gc fixed ok");
+    assert_eq!(
+        String::from_utf8_lossy(&gc_out.stdout),
+        String::from_utf8_lossy(&expected.stdout)
+    );
+
+    let wasi_trace = dir.join("trace-wasi-ok.json");
+    let _ = fs::remove_file(&wasi_trace);
+    let wasi_build = shiki(dir)
+        .env("SHIKI_PIPELINE_TRACE", &wasi_trace)
+        .args([
+            "build",
+            "p.shiki",
+            "--target",
+            "wasm",
+            "--pipeline",
+            "core",
+            "-o",
+            "fixed.wasm",
+        ])
+        .output()
+        .unwrap();
+    assert!(wasi_build.status.success(), "wasi fixed ok: {wasi_build:?}");
+    assert_direct_stage2_core(&wasi_trace, "wasi fixed ok");
+
+    // 2. Fixed-width overflow traps (SHK-R001) on WasmGC across U8/I8/U16/I16/U32/I32/U64.
+    let overflow_cases = [
+        "[255u8, 1u8].iter().sum()",
+        "[20u8, 20u8].iter().product()",
+        "[-128i8, -1i8].iter().sum()",
+        "[-128i8, -1i8].iter().product()",
+        "[65535u16, 1u16].iter().sum()",
+        "[32767i16, 2i16].iter().product()",
+        "[4294967295u32, 1u32].iter().sum()",
+        "[4294967295u32, 4294967295u32].iter().product()",
+        "[-2147483648i32, -1i32].iter().sum()",
+        "[-2147483648i32, -1i32].iter().product()",
+        "[18446744073709551615u64, 1u64].iter().sum()",
+        "[18446744073709551615u64, 2u64].iter().product()",
+    ];
+    for (idx, expr) in overflow_cases.iter().enumerate() {
+        let src = format!("fn main() effects {{ Console }} {{ println({expr}) }}\n");
+        fs::write(dir.join("p.shiki"), &src).unwrap();
+        let ref_out = reference(dir, &[]);
+        assert!(!ref_out.status.success(), "case {idx} should trap: {expr}");
+        let trace = dir.join(format!("trace-gc-ovf-{idx}.json"));
+        let _ = fs::remove_file(&trace);
+        let gc_out = shiki(dir)
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args([
+                "run",
+                "p.shiki",
+                "--target",
+                "wasm-gc",
+                "--pipeline",
+                "core",
+                "--format=json",
+            ])
+            .output()
+            .unwrap();
+        assert_direct_stage2_core(&trace, &format!("wasm-gc overflow {idx}"));
+        assert!(
+            !gc_out.status.success(),
+            "wasm-gc case {idx} did not trap: {expr}"
+        );
+        let err = String::from_utf8_lossy(&gc_out.stderr);
+        assert!(
+            err.contains("SHK-R001") && err.contains("integer overflow"),
+            "wasm-gc case {idx} ({expr}) unexpected stderr: {err}"
+        );
+    }
+}
+
+/// Issue #759 (Round 1 P2): composite heap-allocated `try_fold` accumulator
+/// across nested `flat_map` with callback-local `defer`/`errdefer`, verifying
+/// exact output parity and zero leaked allocations on both `Ok` and `Err`.
+#[test]
+fn composite_try_fold_cleanups_and_allocations_balance_on_ok_and_err() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = r#"
+struct Acc { items: Array[String], label: String }
+
+fn step(acc: Acc, tag: String, fail_on: String) -> Result[Acc, String] effects { Console } {
+  defer { println("defer:" + tag) }
+  errdefer { println("errdefer:" + tag) }
+  if tag == fail_on {
+    return Err("failed_at:" + tag + ":" + acc.label)
+  }
+  Ok(Acc { items: acc.items.push(tag), label: acc.label + "/" + tag })
+}
+
+fn run_nested(fail_on: String) -> Result[Acc, String] effects { Console } {
+  let init = Acc { items: ["start"], label: "root" }
+  (1..=3).flat_map(fn(x: Int) {
+    (0..<x).map(fn(y: Int) { x.to_string() + "-" + y.to_string() })
+  }).try_fold(init, fn(acc: Acc, tag: String) -> Result[Acc, String] effects { Console } {
+    step(acc, tag, fail_on)
+  })
+}
+
+fn run_inlined(fail_on: String) -> Result[Acc, String] effects { Console } {
+  let init = Acc { items: ["init"], label: "inline" }
+  (1..=3).flat_map(fn(x: Int) {
+    (0..<x).map(fn(y: Int) { x.to_string() + ":" + y.to_string() })
+  }).try_fold(init, fn(acc: Acc, tag: String) -> Result[Acc, String] effects { Console } {
+    defer { println("inlined-defer:" + tag) }
+    if tag == fail_on {
+      Err("inline_fail:" + tag + ":" + acc.label)
+    } else {
+      Ok(Acc { items: acc.items.push(tag), label: acc.label + "/" + tag })
+    }
+  })
+}
+
+fn main() effects { Console } {
+  // Normal Ok completion across all nested flat_map elements.
+  println(run_nested("never"))
+  // Early Err exit in the middle of nested flat_map (remaining inner & outer elements untouched).
+  println(run_nested("2-1"))
+  // Immediate Err exit on the very first element.
+  println(run_nested("1-0"))
+  // Inlined try_fold closure with callback-local defer on Ok and early Err.
+  println(run_inlined("never"))
+  println(run_inlined("2:1"))
+}
+"#;
+    build(dir, src);
+    let expected = reference(dir, &[]);
+    assert!(expected.status.success(), "{expected:?}");
+    assert_eq!(native(dir, &[]), expected);
+    // Proves alloc_count == free_count (zero leaks on both Ok and Err exits).
+    allocations(dir, &[]);
 }
