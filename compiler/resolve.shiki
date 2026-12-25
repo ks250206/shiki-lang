@@ -705,29 +705,10 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   // receiver child. Keep the written owner for origin() to qualify.
   let mut arena = program.arena
   let captured = local_callees(program, aliases, selected)
-  // Mark AST subtrees that appear in written type-argument positions (e.g.
-  // `Box[lib.Item].of(...)`) so a 0-field unit struct is not rewritten into a
-  // value constructor there.
-  let mut type_arg_nodes: Set[Int] = Set.new()
-  for e in arena {
-    let is_index = e.kind == Syntax.Expr(ExprKind.Index) && !e.children.is_empty() && match arena[e.children[0]].kind {
-      Syntax.Expr(ExprKind.Var(n)) => n.text.split("::").last().unwrap_or("").chars().first().is_some_and(fn(c: Char) { c.is_ascii_uppercase() }),
-      _ => false,
-    }
-    let is_type_call = match e.kind {
-      Syntax.Expr(ExprKind.Call(n)) if ["@dyn", "@type_list", "@type_arguments"].contains(n.text) => true,
-      _ => false,
-    }
-    if is_index || is_type_call {
-      let mut stack = if is_index { e.children[1..<e.children.len()] } else { e.children }
-      while let Some(cid) = stack.last() {
-        stack = stack[0..<stack.len() - 1]
-        if type_arg_nodes.contains(cid) { continue }
-        type_arg_nodes = type_arg_nodes.insert(cid)
-        stack = stack.concat(arena[cid].children)
-      }
-    }
-  }
+  // Pass 1: resolve Image adapters, shadowed locals, imported effects, and
+  // imported associated-function calls first so type-position receivers (such
+  // as `U` in `U.code()`) are preserved before bare unit-struct value rewrites.
+  let mut type_position_nodes: Set[Int] = Set.new()
   for index in 0..<program.arena.len() {
     let node = program.arena[index]
     // Edition 2026 Image literals omit the new metadata. The adapter
@@ -763,46 +744,17 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       }
       continue
     }
-    // Imported positional or unit struct (`shapes.Pt(1, 2)`, `Pt(1, 2)`, `shapes.U`).
-    let positional = match node.kind {
-      Syntax.Expr(ExprKind.Call(n)) => match imported_positional(l, aliases, selected, n.text) {
-        Some(count) if count > 0 || node.children.is_empty() => Some((n, true)),
-        _ => None,
-      },
-      Syntax.Expr(ExprKind.Var(n)) if !type_arg_nodes.contains(index) => match imported_positional(l, aliases, selected, n.text) {
-        Some(0) => Some((n, false)),
-        _ => None,
-      },
-      _ => None,
-    }
-    if let Some((n, call)) = positional {
-      let mut type_args: Array[TypeExpr] = []
-      let mut values: Array[Int] = []
-      let mut keys: Array[String] = []
-      if call {
-        for child in node.children {
-          match arena[child].kind {
-            Syntax.Annotation(t) => { type_args = type_args.push(t) },
-            _ => {
-              keys = keys.push(values.len().to_string())
-              values = values.push(child)
-            },
-          }
-        }
-      }
-      arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, type_args, n, keys)), children: values, ..node }
-      continue
-    }
     // `Ask(1)`, `a.Ask(1)` and `Ask.handle(...)` of an imported effect.
     let performed = match node.kind {
-      Syntax.Expr(ExprKind.Call(n)) if imports_effect(l, aliases, selected, n.text) => Some(ExprKind.Perform(n)),
+      Syntax.Expr(ExprKind.Call(n)) if imports_effect(l, aliases, selected, n.text) => Some((ExprKind.Perform(n), false)),
       Syntax.Expr(ExprKind.Method(n)) if n.text == "handle" => match arena[node.children[0]].kind {
-        Syntax.Expr(ExprKind.Var(v)) if imports_effect(l, aliases, selected, v.text) => Some(ExprKind.Handle(n)),
+        Syntax.Expr(ExprKind.Var(v)) if imports_effect(l, aliases, selected, v.text) => Some((ExprKind.Handle(n), true)),
         _ => None,
       },
       _ => None,
     }
-    if let Some(kind) = performed {
+    if let Some((kind, consumed_receiver)) = performed {
+      if consumed_receiver { type_position_nodes = type_position_nodes.insert(node.children[0]) }
       arena[index] = ast.Expr { kind: Syntax.Expr(kind), ..node }
       continue
     }
@@ -831,8 +783,66 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
         }
       }
       if octet { aliases = aliases.insert("#octets", "std.octets") }
+      if first == 1 { type_position_nodes = type_position_nodes.insert(node.children[0]) }
       let callee = Name { text: (if octet { "#octets::" + raw } else { owner }) + "@" + method, span: site }
       arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Call(callee)), children: node.children[first..<node.children.len()], ..node }
+    }
+  }
+  // Mark AST subtrees that appear in written type-argument or type-receiver
+  // positions (e.g. `Box[lib.Item].of(...)`, `lib.Marker[Int].of(...)`) so a
+  // 0-field unit struct is not rewritten into a value constructor there.
+  for e in arena {
+    let is_index = e.kind == Syntax.Expr(ExprKind.Index) && !e.children.is_empty() && match arena[e.children[0]].kind {
+      Syntax.Expr(ExprKind.Var(n)) => n.text.split("::").last().unwrap_or("").chars().first().is_some_and(fn(c: Char) { c.is_ascii_uppercase() }),
+      _ => false,
+    }
+    let is_type_call = match e.kind {
+      Syntax.Expr(ExprKind.Call(n)) if ["@dyn", "@type_list", "@type_arguments"].contains(n.text) => true,
+      _ => false,
+    }
+    if is_index || is_type_call {
+      if is_index { type_position_nodes = type_position_nodes.insert(e.children[0]) }
+      let mut stack = if is_index { e.children[1..<e.children.len()] } else { e.children }
+      while let Some(cid) = stack.last() {
+        stack = stack[0..<stack.len() - 1]
+        if type_position_nodes.contains(cid) { continue }
+        type_position_nodes = type_position_nodes.insert(cid)
+        stack = stack.concat(arena[cid].children)
+      }
+    }
+  }
+  // Pass 2: rewrite imported positional and unit structs (`shapes.Pt(1, 2)`,
+  // `Marker[Int]()`, `shapes.U`) into Record nodes after associated calls and
+  // type-position receivers have been resolved.
+  for index in 0..<arena.len() {
+    if captured.contains_key(index) { continue }
+    let node = arena[index]
+    match node.kind {
+      Syntax.Expr(ExprKind.Call(n)) => {
+        if let Some(count) = imported_positional(l, aliases, selected, n.text) {
+          let mut type_args: Array[TypeExpr] = []
+          let mut values: Array[Int] = []
+          let mut keys: Array[String] = []
+          for child in node.children {
+            match arena[child].kind {
+              Syntax.Annotation(t) => { type_args = type_args.push(t) },
+              _ => {
+                keys = keys.push(values.len().to_string())
+                values = values.push(child)
+              },
+            }
+          }
+          if count > 0 || values.is_empty() {
+            arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, type_args, n, keys)), children: values, ..node }
+          }
+        }
+      },
+      Syntax.Expr(ExprKind.Var(n)) if !type_position_nodes.contains(index) => {
+        if imported_positional(l, aliases, selected, n.text) == Some(0) {
+          arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, [], n, [])), children: [], ..node }
+        }
+      },
+      _ => (),
     }
   }
   let program = add_imported_witnesses(l, Program { arena, ..program }, aliases, selected)
@@ -1752,7 +1762,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
           // its arguments (`Globals::lower_type`).
           let params = g.parameters.get(q).unwrap_or([])
           if params.len() != args.len() {
-            return Err(argument_count(at(file, n.span), text))
+            return Err(problem("SHK-T002", at(file, n.span), "wrong number of type arguments for " + q.replace(".", "::")))
           }
           let mut lowered: Array[Ty] = []
           for i in 0..<args.len() {

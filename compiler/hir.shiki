@@ -110,6 +110,28 @@ pub fn trait_id(p: Package, r: types.TraitRef) -> Option[TraitId] {
   }
 }
 
+pub fn ops_for(table: shapes.Table, g: resolve.Globals, order: Array[Int]) -> Ops {
+  let mut user_decls: Map[String, Int] = Map.new()
+  for home in order {
+    let m = g.modules[home]
+    for op in m.program.operations {
+      user_decls = user_decls.insert(m.prefix + op.name.text, symbol_id(m.file, op.name.span).value)
+    }
+  }
+  Ops {
+    cell_get: table.operations.get("$cell.get").unwrap_or(-1),
+    cell_set: table.operations.get("$cell.set").unwrap_or(-1),
+    cell_take: table.operations.get("$cell.take").unwrap_or(-1),
+    wit_end: table.operations.get("Wit.end").unwrap_or(-1),
+    trace_op: 3 + table.operations.len(),
+    user_decls,
+  }
+}
+
+pub fn with_table(p: Package, table: shapes.Table) -> Package {
+  Package { table, ops: ops_for(table, p.g, p.order), ..p }
+}
+
 pub fn user_op(p: Package, home: Int, text: String) -> Option[UserOp] {
   if p.g.operations.is_empty() {
     return None
@@ -354,21 +376,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
   let table = shapes.collect(bootstrap, wasi, library, wasm, chosen, c.g, order, ids, c.types)?
-  let mut user_decls: Map[String, Int] = Map.new()
-  for home in order {
-    let m = c.g.modules[home]
-    for op in m.program.operations {
-      user_decls = user_decls.insert(m.prefix + op.name.text, symbol_id(m.file, op.name.span).value)
-    }
-  }
-  let ops = Ops {
-    cell_get: table.operations.get("$cell.get").unwrap_or(-1),
-    cell_set: table.operations.get("$cell.set").unwrap_or(-1),
-    cell_take: table.operations.get("$cell.take").unwrap_or(-1),
-    wit_end: table.operations.get("Wit.end").unwrap_or(-1),
-    trace_op: 3 + table.operations.len(),
-    user_decls,
-  }
+  let ops = ops_for(table, c.g, order)
   Ok(Package { stubs: [], resources: [], affine: Set.new(), interfaces: [], trace_files: [], coercions: c.coercions, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table, ops, functions, modules, ids, arenas, types: ts, defs: ds })
 }
 // Resolve ghost references through declaration spans. A shadowing local
@@ -413,6 +421,11 @@ fn structured_hir_ids_and_ops() {
   assert trait_id(p, types.trait_ref("Show", false, false)) == Some(TraitId { index: 0 })
   assert trait_id(p, types.trait_ref("Missing", false, false)) == None
   assert p.ops.trace_op == 3 + p.table.operations.len()
+  // Recomputing `ops` via `with_table` keeps Cell/Wit/trace IDs in sync with a replaced op table.
+  let updated_ops = p.table.operations.insert("$cell.get", 10).insert("$cell.set", 11).insert("$cell.take", 12).insert("Wit.end", 13)
+  let updated = with_table(p, shapes.Table { operations: updated_ops, ..p.table })
+  assert updated.ops.cell_get == 10 && updated.ops.cell_set == 11 && updated.ops.cell_take == 12 && updated.ops.wit_end == 13
+  assert updated.ops.trace_op == 3 + updated.table.operations.len()
   let fn_decl = symbol_id(0, p.functions[1].function.signature.name.span)
   assert type_of(p, fn_decl).is_some()
 }

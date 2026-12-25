@@ -3399,3 +3399,264 @@ fn main() effects { Console } {
     let revert_trace = String::from_utf8_lossy(&s2_revert.stderr);
     assert!(revert_trace.contains("hit graph check"), "{revert_trace}");
 }
+
+/// Issue #719 follow-up: explicit constructor type-argument validation (under-arity,
+/// over-arity, explicit Nat const arguments), imported unit-struct associated calls
+/// vs value construction, generic unit-struct construction (`Marker[Int]()`), and
+/// qualified supertrait static witnesses (`trait Child: geo.Zero`).
+#[test]
+fn imported_constructors_unit_structs_and_qualified_supertraits() {
+    let lib = r#"module lib
+pub struct Pair[A, B](A, B)
+pub struct Frame[const N: Nat](Vector[Int, N])
+pub struct Marker[T]
+pub struct U
+impl U {
+  pub fn code() -> Int { 42 }
+}
+pub trait Zero {
+  fn zero() -> Self
+}
+pub struct Num { pub v: Int }
+impl Zero for Num {
+  fn zero() -> Self { Num { v: 7 } }
+}
+"#;
+
+    let mut names: Vec<String> = Vec::new();
+    let mut packages: Vec<Package> = Vec::new();
+    let mut push = |name: &str, entry: &str, expect_err: bool| {
+        let pkg = vec![("@".into(), entry.into()), ("lib".into(), lib.into())];
+        let want = reference(&pkg);
+        assert_eq!(
+            want.starts_with("! "),
+            expect_err,
+            "{name}: unexpected Stage 0 result: {want}"
+        );
+        names.push(name.to_owned());
+        packages.push(pkg);
+    };
+
+    // Finding 2: explicit generic constructor type-arg validation (valid, under-arity, over-arity, Nat).
+    push(
+        "imported positional generic valid",
+        "import lib.{Pair}\nfn f() -> Pair[Int, String] { Pair[Int, String](1, \"ok\") }\nfn main() {}\n",
+        false,
+    );
+    push(
+        "imported positional generic under-arity",
+        "import lib.{Pair}\nfn f() { let p = Pair[Int](1, 2) }\nfn main() {}\n",
+        true,
+    );
+    push(
+        "imported positional generic over-arity",
+        "import lib.{Pair}\nfn f() { let p = Pair[Int, Int, Int](1, 2) }\nfn main() {}\n",
+        true,
+    );
+    push(
+        "imported positional explicit Nat valid",
+        "import lib.{Frame}\nfn f(v: Vector[Int, 2]) -> Frame[2] { Frame[2](v) }\nfn main() {}\n",
+        false,
+    );
+    push(
+        "imported positional explicit Nat wrong kind",
+        "import lib.{Frame}\nfn f(v: Vector[Int, 2]) { let x = Frame[Int](v) }\nfn main() {}\n",
+        true,
+    );
+    push(
+        "imported positional explicit Nat wrong arity",
+        "import lib.{Frame}\nfn f(v: Vector[Int, 2]) { let x = Frame[2, 3](v) }\nfn main() {}\n",
+        true,
+    );
+
+    // Finding 3: imported unit struct associated call (`U.code()`) AND value construction (`U`).
+    push(
+        "imported unit struct selective assoc call and value",
+        "import lib.{U}\nfn f() -> (Int, U) { (U.code(), U) }\nfn main() {}\n",
+        false,
+    );
+    push(
+        "imported unit struct qualified assoc call and value",
+        "import lib\nfn f() -> (Int, lib.U) { (lib.U.code(), lib.U) }\nfn main() {}\n",
+        false,
+    );
+
+    // Finding 4: generic unit-struct construction (`Marker[Int]()`) and arity rejection.
+    push(
+        "imported generic unit struct selective construction",
+        "import lib.{Marker}\nfn f() -> Marker[Int] { Marker[Int]() }\nfn main() {}\n",
+        false,
+    );
+    push(
+        "imported generic unit struct qualified construction",
+        "import lib\nfn f() -> lib.Marker[Int] { lib.Marker[Int]() }\nfn main() {}\n",
+        false,
+    );
+    push(
+        "imported generic unit struct wrong arity",
+        "import lib.{Marker}\nfn f() { let m = Marker[Int, String]() }\nfn main() {}\n",
+        true,
+    );
+
+    // Finding 5: qualified supertrait with alias-only import (`trait Child: lib.Zero`) calling inherited static method.
+    push(
+        "qualified supertrait alias-only static witness",
+        r#"import lib
+trait Child: lib.Zero {
+  fn label(self: Self) -> Int { 1 }
+}
+impl Child for lib.Num {}
+fn make[T: Child]() -> T { T.zero() }
+fn main() effects { Console } {
+  let n: lib.Num = make()
+  println(n.v + n.label())
+}
+"#,
+        false,
+    );
+
+    let failures = compare(&names, &packages);
+    assert!(
+        failures.is_empty(),
+        "{}",
+        failures
+            .iter()
+            .map(|(_, f)| f.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// Issue #719 P0 regression: live Stage 2 native execution exercising
+/// `Cell.get`/`set`/`replace`/`update`, `dbg!` tracing, and `dbg!` alongside `extern "C"`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn stage2_native_cell_and_dbg_ops() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path();
+    let stage_tmp = tempfile::tempdir().unwrap();
+    let stage2 = if let Some(exe) = std::env::var_os("SHIKI_TEST_STAGE2") {
+        std::fs::canonicalize(exe).unwrap()
+    } else {
+        let path = stage_tmp.path().join("stage1.exe");
+        stage1::build(&path);
+        path
+    };
+
+    // 1. Cell.get / set / replace / update + dbg! tracing.
+    let cell_dbg_src = r#"fn main() effects { State, Console } {
+  let c = Cell.new(10)
+  let a = c.get()
+  c.set(a + 5)
+  let prev = c.replace(20)
+  c.update(fn(x: Int) { x + prev })
+  let final_val = dbg!(c.get())
+  println(final_val)
+}
+"#;
+    std::fs::write(root_dir.join("cell_dbg.shiki"), cell_dbg_src).unwrap();
+    let build_cell = std::process::Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(root_dir)
+        .env("SHIKI_STAGE2_BIN", &stage2)
+        .env_remove("SHIKI_FRONTEND")
+        .env("SHIKI_CACHE_DIR", root_dir.join("cache"))
+        .args([
+            "build",
+            "cell_dbg.shiki",
+            "--target",
+            "native",
+            "--pipeline",
+            "core",
+            "-o",
+            "cell_dbg.exe",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_cell.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_cell.stderr)
+    );
+    let run_cell = std::process::Command::new(root_dir.join("cell_dbg.exe"))
+        .output()
+        .unwrap();
+    assert!(
+        run_cell.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_cell.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_cell.stdout), "35\n");
+    let cell_err = String::from_utf8_lossy(&run_cell.stderr);
+    assert!(cell_err.contains("c.get() = 35"), "{cell_err}");
+
+    // 2. dbg! tracing alongside extern "C" import.
+    std::fs::write(
+        root_dir.join("helper.c"),
+        "#include <stdint.h>\nint64_t helper_add(int64_t a, int64_t b) { return a + b; }\n",
+    )
+    .unwrap();
+    let cc = std::process::Command::new("cc")
+        .current_dir(root_dir)
+        .args(["-std=c99", "-c", "helper.c", "-o", "helper.o"])
+        .status()
+        .unwrap();
+    assert!(cc.success());
+    let ar = std::process::Command::new("ar")
+        .current_dir(root_dir)
+        .args(["rcs", "libhelper.a", "helper.o"])
+        .status()
+        .unwrap();
+    assert!(ar.success());
+    std::fs::write(
+        root_dir.join("policy.json"),
+        r#"{"c_functions":{"helper_add":{"library":"libhelper.a","params":["Int","Int"],"result":"Int"}}}"#,
+    )
+    .unwrap();
+    let c_dbg_src = r#"extern "C" fn helper_add(a: Int, b: Int) -> Int effects { Unsafe }
+async fn main() effects { Async, Console, Unsafe } {
+  let sum = dbg!(await helper_add(19, 23))
+  println(sum)
+}
+"#;
+    std::fs::write(root_dir.join("c_dbg.shiki"), c_dbg_src).unwrap();
+    let build_c = std::process::Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(root_dir)
+        .env("SHIKI_STAGE2_BIN", &stage2)
+        .env_remove("SHIKI_FRONTEND")
+        .env("SHIKI_CACHE_DIR", root_dir.join("cache"))
+        .args([
+            "build",
+            "c_dbg.shiki",
+            "--target",
+            "native",
+            "--pipeline",
+            "core",
+            "--policy",
+            "policy.json",
+            "-o",
+            "c_dbg.exe",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_c.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_c.stderr)
+    );
+    let run_c = std::process::Command::new(root_dir.join("c_dbg.exe"))
+        .current_dir(root_dir)
+        .args(["--policy", "policy.json"])
+        .output()
+        .unwrap();
+    assert!(
+        run_c.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_c.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_c.stdout), "Ok(42)\n");
+    let c_err = String::from_utf8_lossy(&run_c.stderr);
+    assert!(
+        c_err.contains("await helper_add(19, 23) = Ok(42)"),
+        "{c_err}"
+    );
+}

@@ -9996,7 +9996,8 @@ pub fn selected(c: infer.Checked, chosen: features.Features, trace_files: Array[
     }
   }
   let table = shapes.Table { bootstrap: false, operations, ..p.table }
-  reachable(owners.sessions(hir.Package { table, trace_files, ..p }), "main")
+  let p = hir.with_table(p, table)
+  reachable(owners.sessions(hir.Package { trace_files, ..p }), "main")
 }
 
 pub fn selected_sources(sources: Array[(String, String)], chosen: features.Features) -> Result[ir.Program, Problem] {
@@ -10045,4 +10046,41 @@ pub fn describe(sources: Array[(String, String)]) -> String {
     Ok(p) => dump.core(p),
     Err(d) => format("! {} {} {}\n", d.code, resolve.key(d.at), lexer.escape(d.message)),
   }
+}
+
+@test
+fn native_ops_recompute_cell_and_trace_with_extern_c() {
+  let cell_src = "fn main() effects { State, Console } {\n  let c = Cell.new(10)\n  let a = c.get()\n  c.set(a + 5)\n  let prev = c.replace(20)\n  c.update(fn(x: Int) { x + prev })\n  println(c.get())\n}\n"
+  let cell_prog = native_user([("@", cell_src)], []).unwrap()
+  let mut cell_ops: Set[String] = Set.new()
+  for f in cell_prog.functions {
+    for b in f.blocks {
+      for inst in b.instructions {
+        if let Op.Perform(id, _) = inst.op {
+          assert id >= 0 && id < cell_prog.operations.len()
+          cell_ops = cell_ops.insert(cell_prog.operations[id].item.name)
+        }
+      }
+    }
+  }
+  assert cell_ops.contains("$cell.get") && cell_ops.contains("$cell.set") && cell_ops.contains("$cell.take")
+
+  // `dbg!` tracing alongside `extern "C"` must emit the trace op after C imports.
+  let dbg_src = "extern \"C\" fn c_add(a: Int, b: Int) -> Int effects { Unsafe }\nasync fn main() effects { Async, Console, Unsafe } {\n  let x = dbg!(await c_add(1, 2))\n  println(x)\n}\n"
+  let dbg_prog = native_user([("@", dbg_src)], [("main.shiki", dbg_src)]).unwrap()
+  let mut saw_c = false
+  let mut saw_dbg = false
+  for f in dbg_prog.functions {
+    for b in f.blocks {
+      for inst in b.instructions {
+        if let Op.Perform(id, _) = inst.op {
+          assert id >= 0 && id < dbg_prog.operations.len()
+          let name = dbg_prog.operations[id].item.name
+          if name == "$c.c_add" { saw_c = true }
+          if name == "$dbg" { saw_dbg = true }
+        }
+      }
+    }
+  }
+  assert saw_c && saw_dbg
 }

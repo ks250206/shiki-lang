@@ -5454,9 +5454,7 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
   let (st, owner) = if args.is_empty() {
     record_instance(st, q)
   } else {
-    let mut lowered: Array[Ty] = []
-    for a in args { lowered = lowered.push(resolve.lower(st.g, st.m, st.generics, a)?) }
-    (st, Ty.TyNamed(q, lowered))
+    (st, resolve.lower(st.g, st.m, st.generics, TypeExpr { span: n.span, kind: TypeKind.Named(n, args) })?)
   }
   let mut st = st
   if let Ty.TyNamed(_, actual) = owner {

@@ -106,12 +106,13 @@ pub fn temp_scale_code(s: TempScale) -> String {
   }
 }
 
-pub fn parse_temp_scale(code: String) -> TempScale {
+pub fn parse_temp_scale(code: String) -> Option[TempScale] {
   match code {
-    "1" => TempScale.Kelvin,
-    "2" => TempScale.Celsius,
-    "3" => TempScale.Fahrenheit,
-    _ => TempScale.Linear,
+    "0" => Some(TempScale.Linear),
+    "1" => Some(TempScale.Kelvin),
+    "2" => Some(TempScale.Celsius),
+    "3" => Some(TempScale.Fahrenheit),
+    _ => None,
   }
 }
 

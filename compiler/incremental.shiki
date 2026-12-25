@@ -128,62 +128,117 @@ fn encode(t: Ty) -> String {
   }
 }
 
-fn decode(xs: Array[String], at: Int) -> (Ty, Int) {
+fn parse_bool(text: String) -> Option[Bool] {
+  match text {
+    "true" => Some(true),
+    "false" => Some(false),
+    _ => None,
+  }
+}
+
+fn decode(xs: Array[String], at: Int) -> Option[(Ty, Int)] {
+  if at < 0 || at >= xs.len() {
+    return None
+  }
   let tag = xs[at]
   let i = at + 1
-  let leaf = match tag {
-    "u" => Ty.TyUnit, "n" => Ty.TyNever, "i" => Ty.TyInt, "b" => Ty.TyBool,
-    "f" => Ty.TyF64, "c" => Ty.TyChar, "s" => Ty.TyString, "v" => Ty.TyStrView,
-    "p" => return (Ty.TyParam(xs[i]), i + 1), "w" => return (Ty.TyFixed(xs[i]), i + 1),
-    "r" => return (Ty.TyNarrow(xs[i]), i + 1), "x" => return (Ty.TyVar(xs[i].to_int().unwrap()), i + 1),
-    "N" => return (Ty.TyNat(xs[i].to_int().unwrap()), i + 1),
-    "D" => return (Ty.TyDim(ty.Dim {
-      name: xs[i],
-      kg: xs[i + 1].to_int().unwrap(),
-      m: xs[i + 2].to_int().unwrap(),
-      s: xs[i + 3].to_int().unwrap(),
-      a: xs[i + 4].to_int().unwrap(),
-      k: xs[i + 5].to_int().unwrap(),
-      mol: xs[i + 6].to_int().unwrap(),
-      cd: xs[i + 7].to_int().unwrap(),
-      scale: ty.parse_temp_scale(xs[i + 8]),
-    }), i + 9),
-    "P" => return (Ty.TyProj(xs[i], xs[i + 1]), i + 2),
-    "T" => return (ty.dyn_trait(xs[i], xs[i + 1] == "true", xs[i + 2] == "true"), i + 3),
-    "o" => return (Ty.TyOther(xs[i]), i + 1),
+  match tag {
+    "u" => Some((Ty.TyUnit, i)),
+    "n" => Some((Ty.TyNever, i)),
+    "i" => Some((Ty.TyInt, i)),
+    "b" => Some((Ty.TyBool, i)),
+    "f" => Some((Ty.TyF64, i)),
+    "c" => Some((Ty.TyChar, i)),
+    "s" => Some((Ty.TyString, i)),
+    "v" => Some((Ty.TyStrView, i)),
+    "p" => if i < xs.len() { Some((Ty.TyParam(xs[i]), i + 1)) } else { None },
+    "w" => if i < xs.len() { Some((Ty.TyFixed(xs[i]), i + 1)) } else { None },
+    "r" => if i < xs.len() { Some((Ty.TyNarrow(xs[i]), i + 1)) } else { None },
+    "x" => {
+      if i >= xs.len() {
+        return None
+      }
+      Some((Ty.TyVar(xs[i].to_int()?), i + 1))
+    },
+    "N" => {
+      if i >= xs.len() {
+        return None
+      }
+      Some((Ty.TyNat(xs[i].to_int()?), i + 1))
+    },
+    "D" => {
+      if i + 9 > xs.len() {
+        return None
+      }
+      let kg = xs[i + 1].to_int()?
+      let m = xs[i + 2].to_int()?
+      let s = xs[i + 3].to_int()?
+      let a = xs[i + 4].to_int()?
+      let k = xs[i + 5].to_int()?
+      let mol = xs[i + 6].to_int()?
+      let cd = xs[i + 7].to_int()?
+      let scale = ty.parse_temp_scale(xs[i + 8])?
+      Some((Ty.TyDim(ty.Dim { name: xs[i], kg, m, s, a, k, mol, cd, scale }), i + 9))
+    },
+    "P" => if i + 2 <= xs.len() { Some((Ty.TyProj(xs[i], xs[i + 1]), i + 2)) } else { None },
+    "T" => {
+      if i + 3 > xs.len() {
+        return None
+      }
+      let send = parse_bool(xs[i + 1])?
+      let sync = parse_bool(xs[i + 2])?
+      Some((ty.dyn_trait(xs[i], send, sync), i + 3))
+    },
+    "o" => if i < xs.len() { Some((Ty.TyOther(xs[i]), i + 1)) } else { None },
     "F" | "a" => {
       let mut pos = i + if tag == "F" { 3 } else { 1 }
-      let count = xs[pos].to_int().unwrap()
+      if pos >= xs.len() {
+        return None
+      }
+      let count = xs[pos].to_int()?
+      if count < 0 {
+        return None
+      }
       pos += 1
       let mut args: Array[Ty] = []
       for _ in 0..<count {
-        let (arg, end) = decode(xs, pos)
+        let (arg, end) = decode(xs, pos)?
         args = args.push(arg)
         pos = end
       }
       if tag == "a" {
-        return (Ty.TyNamed(xs[i], args), pos)
+        return Some((Ty.TyNamed(xs[i], args), pos))
       }
-      let (result, end) = decode(xs, pos)
-      let row = ty.Row { callback: xs[i] == "true", tail: if xs[i + 1] == "" { None } else { Some(xs[i + 1]) }, labels: if xs[i + 2] == "" { [] } else { xs[i + 2].split(",") } }
-      return (Ty.TyFn(args, result, row), end)
+      let callback = parse_bool(xs[i])?
+      let (result, end) = decode(xs, pos)?
+      let row = ty.Row {
+        callback,
+        tail: if xs[i + 1] == "" { None } else { Some(xs[i + 1]) },
+        labels: if xs[i + 2] == "" { [] } else { xs[i + 2].split(",") },
+      }
+      Some((Ty.TyFn(args, result, row), end))
     },
-    _ => {
-      let (a, next) = decode(xs, i)
+    "Array" | "Set" | "Deque" | "BinaryHeap" | "Slice" | "Iterator" | "Option" | "EnumSet" | "Cell" => {
+      let (a, next) = decode(xs, i)?
       let unary = match tag {
         "Array" => Ty.TyArray(a), "Set" => Ty.TySet(a), "Deque" => Ty.TyDeque(a),
         "BinaryHeap" => Ty.TyHeap(a), "Slice" => Ty.TySlice(a), "Iterator" => Ty.TyIter(a),
-        "Option" => Ty.TyOption(a), "EnumSet" => Ty.TyEnumSet(a), "Cell" => Ty.TyCell(a),
-        _ => {
-          let (b, end) = decode(xs, next)
-          let t = match tag { "Map" => Ty.TyMap(a, b), "Result" => Ty.TyResult(a, b), _ => Ty.TyEnumMap(a, b), }
-          return (t, end)
-        },
+        "Option" => Ty.TyOption(a), "EnumSet" => Ty.TyEnumSet(a), _ => Ty.TyCell(a),
       }
-      return (unary, next)
+      Some((unary, next))
     },
+    "Map" | "Result" | "EnumMap" => {
+      let (a, next) = decode(xs, i)?
+      let (b, end) = decode(xs, next)?
+      let binary = match tag {
+        "Map" => Ty.TyMap(a, b),
+        "Result" => Ty.TyResult(a, b),
+        _ => Ty.TyEnumMap(a, b),
+      }
+      Some((binary, end))
+    },
+    _ => None,
   }
-  (leaf, i)
 }
 
 struct Tables { defs: Array[(Loc, Loc)], types: Array[(Loc, Ty)] }
@@ -213,19 +268,34 @@ fn unpack(file: Int, data: String, d: Declarations) -> Option[Tables] {
   let mut defs: Array[(Loc, Loc)] = []
   let mut types: Array[(Loc, Ty)] = []
   let mut i = 2
-  let def_count = match xs[1].to_int() { Some(n) => n, None => return None }
+  let def_count = xs[1].to_int()?
+  if def_count < 0 || i + def_count * 4 > xs.len() {
+    return None
+  }
   for _ in 0..<def_count {
-    let site = Loc { file, start: xs[i].to_int().unwrap(), end: xs[i + 1].to_int().unwrap() }
-    let last = xs[i + 3].to_int().unwrap()
-    let target = if xs[i + 2] == "ref" { d.items[last] } else { Loc { file, start: xs[i + 2].to_int().unwrap(), end: last } }
-    defs = defs.push((site, target))
+    let start = xs[i].to_int()?
+    let end = xs[i + 1].to_int()?
+    let last = xs[i + 3].to_int()?
+    let target = if xs[i + 2] == "ref" {
+      if last < 0 || last >= d.items.len() {
+        return None
+      }
+      d.items[last]
+    } else {
+      Loc { file, start: xs[i + 2].to_int()?, end: last }
+    }
+    defs = defs.push((Loc { file, start, end }, target))
     i += 4
   }
   while i < xs.len() {
-    let site = Loc { file, start: xs[i].to_int().unwrap(), end: xs[i + 1].to_int().unwrap() }
-    let (t, end) = decode(xs, i + 2)
-    types = types.push((site, t))
-    i = end
+    if i + 2 >= xs.len() {
+      return None
+    }
+    let start = xs[i].to_int()?
+    let end = xs[i + 1].to_int()?
+    let (t, next) = decode(xs, i + 2)?
+    types = types.push((Loc { file, start, end }, t))
+    i = next
   }
   Some(Tables { defs, types })
 }
@@ -338,7 +408,7 @@ fn cache_v2_roundtrips_structured_types_and_rejects_v1() {
   for sample in samples {
     let encoded = encode(sample)
     let xs = encoded.split("\0")
-    let (decoded, end) = decode(xs, 0)
+    let (decoded, end) = decode(xs, 0).unwrap()
     assert decoded == sample && end == xs.len()
   }
   let loc0 = Loc { file: 0, start: 1, end: 5 }
@@ -349,6 +419,26 @@ fn cache_v2_roundtrips_structured_types_and_rejects_v1() {
   let restored = unpack(0, packed, decls).unwrap()
   assert restored.defs == [(loc0, loc1)]
   assert restored.types == [(loc0, samples[0]), (loc1, samples[2])]
-  // Legacy v1 cache payloads without the v2 header must not decode.
-  assert unpack(0, "0\01\05\0o\0Meter", decls).is_none()
+  // Legacy v1 and malformed/truncated v2 cache payloads must return None without panicking.
+  let malformed: Array[String] = [
+    "0\01\05\0o\0Meter",
+    [TABLE_HEADER, "1"].join("\0"),
+    [TABLE_HEADER, "-1"].join("\0"),
+    [TABLE_HEADER, "1", "0", "1", "ref", "0"].join("\0"),
+    [TABLE_HEADER, "1", "0", "1", "ref", "-1"].join("\0"),
+    [TABLE_HEADER, "1", "bad", "1", "0", "1"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "N", "notanint"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "BogusTag", "i", "i"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "D", "Meter", "0", "1", "0", "0", "0", "0", "0", "9"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "D", "Meter", "0", "1"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "T", "Show", "maybe", "false"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "T", "Show", "true", "bogus"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "F", "maybe", "", "", "0", "i"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "a", "Pair", "-1"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "P", "T"].join("\0"),
+  ]
+  for bad in malformed {
+    assert unpack(0, bad, decls).is_none()
+  }
 }
