@@ -197,7 +197,7 @@ pub(crate) fn publish(
         crate::pipeline::published("bundled_runner", bytes as usize);
     }
     if json {
-        println!("{}", metadata(&dest, target)?)
+        crate::emit_build_json(metadata(&dest, target)?);
     } else {
         println!("{}", dest.display())
     }

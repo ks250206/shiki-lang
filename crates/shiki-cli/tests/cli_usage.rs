@@ -25,7 +25,7 @@ fn every_command_answers_help_and_shiki_help_names_one() {
     let dir = tempfile::tempdir().unwrap();
     for cmd in [
         "run", "check", "test", "build", "fmt", "lint", "doc", "bench", "explain", "debug", "fuzz",
-        "notebook", "new", "init", "repl", "lsp", "doctor", "compat", "kernel",
+        "notebook", "new", "init", "repl", "lsp", "doctor", "compat", "cache", "kernel",
     ] {
         for flag in ["--help", "-h"] {
             let out = shiki(dir.path(), &[cmd, flag]);

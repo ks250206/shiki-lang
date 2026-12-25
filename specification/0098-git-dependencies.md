@@ -46,7 +46,7 @@ latest = { git = "github.com/owner/repo" }
 Validation rules:
 
 - Specifying more than one of `tag`, `rev`, `branch`, or `version` is rejected (`SHK-I004`).
-- Combining `git` with `path`, `package`, or unknown fields is rejected (`SHK-I004`).
+- Combining `git` with `path` or `package`, combining `path` with other fields, or passing unknown/non-string fields in any `[dependencies]` entry is rejected (`SHK-I004`) with a message naming the exact conflicting or unknown field.
 - `subdir` must be a clean relative POSIX path with no leading `/`, no `\`, no `.` or `..` segments, and no control characters.
 
 ### 2. CLI Syntax
@@ -178,10 +178,10 @@ During `shiki add`, `shiki` parses all `.shiki` modules in the added package (an
 ```text
 Added netutil (netutil 1.2.0, git https://github.com/owner/netutil @ a1b2c3d4e5f6 (tag v1.2.0), sha256 9f8e7d6c5b4a)
   effects: Console, Network
-  permissions: network=["api.example.com"]
+  declared permissions: network=["api.example.com"] (self-declared metadata only; grants no runtime permissions — runtime access requires --policy)
 ```
 
-Pure packages explicitly report `effects: none (pure)` and `permissions: none`. Transitive dependencies with non-empty effects or permissions are listed underneath. All untrusted manifest strings, keys, and values (including numeric capabilities) are sanitized to escape ANSI control sequences and Unicode bidi overrides before terminal display.
+Pure packages explicitly report `effects: none (pure)` and `declared permissions: none (self-declared metadata only; grants no runtime permissions — runtime access requires --policy)`. `[capabilities]` and `[permissions]` in `shiki.toml` are **self-declared metadata only** and grant zero runtime permissions; runtime enforcement is strictly controlled by `--policy`. Transitive dependencies with non-empty effects or permissions are listed underneath. All untrusted manifest strings, keys, and values (including numeric capabilities) are sanitized to escape ANSI control sequences and Unicode bidi overrides before terminal display.
 
 ### 10. Package Discovery Convention (No Central Registry)
 
@@ -190,7 +190,7 @@ Without a central registry service, packages are discovered via standard Git for
 - **GitHub topic**: publish Shiki library repositories with the GitHub repository topic **`shiki-package`** (searchable at `https://github.com/topics/shiki-package`).
 - **Repository layout**: place `shiki.toml` and `src/lib.shiki` at the repository root (or under `packages/<name>/` for monorepos, documenting the `--subdir` path in `README.md`).
 - **Release tagging**: tag immutable SemVer releases as `vMAJOR.MINOR.PATCH` (e.g., `v1.0.0`, `v1.2.0`) so consumers can specify either `--tag v1.2.0` or `--version '^1.2'`.
-- **Metadata**: declare `license` in `[package]` and any expected host capabilities in `[capabilities]` so `shiki add` and `shiki sbom` surface accurate provenance and permission summaries.
+- **Metadata**: declare `license` in `[package]` and any expected host capabilities in `[capabilities]` (self-declared metadata only — grants zero runtime permissions; runtime enforcement requires `--policy`) so `shiki add` and `shiki sbom` surface accurate provenance and capability summaries.
 
 ## Consequences
 

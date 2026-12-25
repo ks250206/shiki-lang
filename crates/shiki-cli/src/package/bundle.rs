@@ -1,5 +1,5 @@
 //! Source archives are read in memory. Archive keys are never extracted to disk.
-use super::{Dependency, MANIFEST, Result, dependencies, error, valid_name};
+use super::{Dependency, MANIFEST, ManifestWarning, Result, error, parse_manifest, valid_name};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shiki_syntax::Effects;
@@ -136,9 +136,9 @@ impl Bundle {
     }
 }
 
-pub fn registry_manifest(text: &str, file: &Path) -> Result<DocumentMut> {
+pub fn registry_manifest(text: &str, file: &Path) -> Result<(DocumentMut, Vec<ManifestWarning>)> {
     let doc = text.parse::<DocumentMut>().map_err(|e| error(file, e))?;
-    let deps = dependencies(&doc, file)?;
+    let (deps, _, warnings) = parse_manifest(&doc, file)?;
     if deps
         .values()
         .any(|d| matches!(d, Dependency::Path(_) | Dependency::Git(_)))
@@ -154,13 +154,13 @@ pub fn registry_manifest(text: &str, file: &Path) -> Result<DocumentMut> {
             "registry versions cannot contain build metadata",
         ));
     }
-    Ok(doc)
+    Ok((doc, warnings))
 }
 
-pub fn publish(root: &Path, registry: &Path) -> Result<()> {
+pub fn publish(root: &Path, registry: &Path) -> Result<Vec<ManifestWarning>> {
     let file = root.join(MANIFEST);
     let manifest = String::from_utf8(read(&file, LIMIT)?).map_err(|e| error(&file, e))?;
-    let doc = registry_manifest(&manifest, &file)?;
+    let (doc, warnings) = registry_manifest(&manifest, &file)?;
     let package = &doc["package"];
     let bundle = Bundle::local(root, manifest)?;
     bundle.effects(&file)?;
@@ -172,5 +172,5 @@ pub fn publish(root: &Path, registry: &Path) -> Result<()> {
     directory(&dir, true)?;
     write(&dest, &bytes, false)?;
     println!("{}  {}", digest(&bytes), dest.display());
-    Ok(())
+    Ok(warnings)
 }

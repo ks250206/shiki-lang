@@ -254,7 +254,13 @@ def rust_host():
     return line.removeprefix("host: ")
 
 
-def keep_stage2_artifacts(artifacts, destination, host=None):
+def git_revision():
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    require(rev, "git rev-parse HEAD returned an empty revision")
+    return rev
+
+
+def keep_stage2_artifacts(artifacts, destination, host=None, revision=None):
     """Export the complete Stage 2 bundle consumed by candidate.py packaging."""
     destination.mkdir(parents=True, exist_ok=True)
     for name in STAGE2_ARTIFACTS:
@@ -267,6 +273,9 @@ def keep_stage2_artifacts(artifacts, destination, host=None):
     host = rust_host() if host is None else host
     require(host, "missing rustc host triple")
     (destination / "host").write_text(host, encoding="utf-8")
+    revision = git_revision() if revision is None else revision
+    require(revision, "missing git revision")
+    (destination / "revision").write_text(revision, encoding="utf-8")
 
 
 def keep_stage2_standalone(binary, library, destination):

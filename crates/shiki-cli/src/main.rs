@@ -9,6 +9,8 @@ mod bindings;
 mod builtin_args;
 mod bundle;
 #[cfg(not(target_family = "wasm"))]
+mod cache;
+#[cfg(not(target_family = "wasm"))]
 mod compat;
 #[cfg(not(target_family = "wasm"))]
 mod development;
@@ -52,6 +54,7 @@ use std::{
 #[cfg(not(target_family = "wasm"))]
 mod package;
 
+#[derive(Clone)]
 struct Package {
     src: PathBuf,
     deps: BTreeMap<String, usize>,
@@ -73,6 +76,12 @@ struct Project {
     /// The generated modules of `--wit` (ADR 0364) by path. They have no file,
     /// and nothing else supplies a module below `wit`.
     generated: std::cell::OnceCell<BTreeMap<String, String>>,
+    /// Per-rule lint severities from `[lint]` in `shiki.toml`.
+    #[cfg(not(target_family = "wasm"))]
+    lint: package::LintConfig,
+    /// Structured non-fatal warnings collected while validating manifests.
+    #[cfg(not(target_family = "wasm"))]
+    warnings: Vec<package::ManifestWarning>,
 }
 impl Project {
     fn file(path: &str) -> Self {
@@ -91,6 +100,10 @@ impl Project {
             loose: true,
             extra: vec![],
             generated: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            lint: package::LintConfig::default(),
+            #[cfg(not(target_family = "wasm"))]
+            warnings: vec![],
         }
     }
 
@@ -103,6 +116,7 @@ impl Project {
         let error = |file: &Path, message: &str| package::Error {
             file: file.to_owned(),
             message: message.to_owned(),
+            mandatory: false,
         };
         if !matches!(cmd, "check" | "test" | "bench" | "prove") {
             return Err(error(dir, "directory has no shiki.toml; pass a file"));
@@ -375,8 +389,11 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki profile [file.shiki|directory] [--policy FILE]
        shiki abi [artifact --metadata FILE [--compatible]]
        shiki compat [--against FILE] [--format json]
+       shiki cache info [--format json]
+       shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]
        Cache option for check/run/test/build/bench/lsp: --no-cache
        Project options for check/run/test/build/prove/profile/sbom: --locked --offline --registry DIR
+       Workspace options for fmt/check/lint/test/doc/build: --workspace -p|--package NAME
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
        shiki kernel FILE [--emit-certificate | --certificate JSON]
        shiki model MACHINE.json
@@ -392,11 +409,11 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki doctor [--format json]
        shiki help [COMMAND]
        shiki <COMMAND> --help
-       shiki --version";
+       shiki --version [--verbose] [--format json|--json]";
 const DIAGNOSTIC_SCHEMA: u32 = 1;
 const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RunInput {
     #[cfg(not(target_family = "wasm"))]
     release: bool,
@@ -418,7 +435,7 @@ enum Trust {
     Solver,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ProofOptions {
     strict: bool,
     terms: bool,
@@ -526,6 +543,54 @@ fn help(args: &[String]) -> Option<ExitCode> {
     Some(ExitCode::SUCCESS)
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use shiki_compiler::json_capture;
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn emit_build_json(value: serde_json::Value) {
+    if !json_capture::push_artifact(value.clone()) {
+        println!("{value}");
+    }
+}
+
+/// Reject `--workspace` / `-p` / `--package` uniformly with exit code 2 on
+/// unsupported subcommands before any early subcommand dispatch (`plot`,
+/// `wit-bindings`, `development`, `logic`, `assist`, etc.), while preserving
+/// `shiki add --package` and all arguments after `--`.
+#[cfg(not(target_family = "wasm"))]
+fn reject_unsupported_workspace_flags(argv: &[String]) -> Option<ExitCode> {
+    let cmd = argv.first()?.as_str();
+    if matches!(cmd, "fmt" | "check" | "lint" | "test" | "doc" | "build")
+        || frontend::is_internal_stage2_command(cmd)
+    {
+        return None;
+    }
+    let before_sep = argv[1..].split(|a| a == "--").next()?;
+    let json = before_sep.iter().any(|a| a == "--format=json")
+        || before_sep.windows(2).any(|w| w == ["--format", "json"]);
+    let mut i = 0;
+    while i < before_sep.len() {
+        let arg = before_sep[i].as_str();
+        let is_ws_flag = arg == "--workspace"
+            || arg == "-p"
+            || arg.starts_with("-p=")
+            || (cmd != "add" && (arg == "--package" || arg.starts_with("--package=")));
+        if is_ws_flag {
+            let msg = "--workspace and -p/--package are supported by fmt, check, lint, test, doc, and build";
+            if cmd == "cache" {
+                return Some(cache::usage_error(msg, cache::wants_json(before_sep)));
+            }
+            return Some(usage_error_maybe_json(msg, json));
+        }
+        if shiki_compiler::incremental::takes_value(arg) && !arg.contains('=') {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 fn command() -> ExitCode {
     #[cfg(any(target_os = "wasi", not(target_family = "wasm")))]
     if let Some(code) = bundle::start() {
@@ -551,6 +616,10 @@ fn command() -> ExitCode {
         shiki_compiler::incremental::options(&mut argv);
     }
     #[cfg(not(target_family = "wasm"))]
+    if let Some(code) = reject_unsupported_workspace_flags(&argv) {
+        return code;
+    }
+    #[cfg(not(target_family = "wasm"))]
     frontend::debug_options(&mut argv);
     #[cfg(not(target_family = "wasm"))]
     if let Some(code) = frontend::dispatch(&argv) {
@@ -568,6 +637,10 @@ fn command() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "plot") {
         return plot_export::command(&args.skip(1).collect::<Vec<_>>());
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if args.peek().is_some_and(|arg| arg == "cache") {
+        return cache::command(&args.skip(1).collect::<Vec<_>>());
     }
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "wit-bindings") {
@@ -605,6 +678,9 @@ fn command() -> ExitCode {
     let input = RunInput::default();
     let mut positional = vec![];
     let mut json = false;
+    let mut show_version = false;
+    let mut verbose = false;
+    let mut version_json = false;
     let mut timeout = None;
     let mut seed = None;
     #[cfg(not(target_family = "wasm"))]
@@ -613,10 +689,16 @@ fn command() -> ExitCode {
     let policy_file: Option<String> = None;
     #[cfg(not(target_family = "wasm"))]
     let mut opts = package::Options::default();
+    #[cfg(not(target_family = "wasm"))]
+    let mut workspace = false;
+    #[cfg(not(target_family = "wasm"))]
+    let mut ws_packages: Vec<String> = Vec::new();
     let mut profile = None;
     let mut proof = ProofOptions::default();
     let mut all = false;
     let mut explain = false;
+    #[cfg(not(target_family = "wasm"))]
+    let mut webgpu = false;
     let mut tests = testing::Options::default();
     let (mut target, mut bindings, mut output) = (None, None, None);
     let (mut wit, mut world): (Option<String>, Option<String>) = (None, None);
@@ -660,6 +742,26 @@ fn command() -> ExitCode {
                 if positional.first().is_some_and(|cmd| cmd == "add") =>
             {
                 positional.push(arg)
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "--workspace" => workspace = true,
+            #[cfg(not(target_family = "wasm"))]
+            "-p" | "--package" => {
+                let Some(val) = args.next() else {
+                    return usage_error(&format!("missing value for '{arg}'"));
+                };
+                match package::workspace::parse_package_selector(&val) {
+                    Ok(mut names) => ws_packages.append(&mut names),
+                    Err(msg) => return usage_error(&msg),
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            s if s.starts_with("--package=") || s.starts_with("-p=") => {
+                let val = s.split_once('=').unwrap().1;
+                match package::workspace::parse_package_selector(val) {
+                    Ok(mut names) => ws_packages.append(&mut names),
+                    Err(msg) => return usage_error(&msg),
+                }
             }
             #[cfg(not(target_family = "wasm"))]
             "--against" if positional.first().is_some_and(|cmd| cmd == "compat") => {
@@ -719,6 +821,8 @@ fn command() -> ExitCode {
             #[cfg(not(target_family = "wasm"))]
             "--release" if !input.release => input.release = true,
             "--explain" if !explain => explain = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--webgpu" if !webgpu => webgpu = true,
             "--profile" if profile.is_none() => {
                 const PROFILES: &[&str] = &["typed", "checked", "verified", "strict"];
                 match args.next() {
@@ -808,10 +912,9 @@ fn command() -> ExitCode {
                 println!("{HELP}");
                 return ExitCode::SUCCESS;
             }
-            "-V" | "--version" => {
-                println!("shiki {}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
-            }
+            "-V" | "--version" if !show_version => show_version = true,
+            "-v" | "--verbose" if !verbose => verbose = true,
+            "--json" if !version_json => version_json = true,
             #[cfg(not(target_family = "wasm"))]
             "--stdio" if positional == ["lsp"] => continue,
             #[cfg(not(target_family = "wasm"))]
@@ -834,6 +937,61 @@ fn command() -> ExitCode {
             }
             _ => positional.push(arg),
         }
+    }
+    if show_version {
+        let extra_flags = timeout.is_some()
+            || seed.is_some()
+            || policy_file.is_some()
+            || profile.is_some()
+            || proof.terms
+            || proof.lean
+            || proof.emit
+            || proof.replay.is_some()
+            || proof.trust_set
+            || proof.solvers.is_some()
+            || all
+            || explain
+            || tests.any()
+            || target.is_some()
+            || bindings.is_some()
+            || output.is_some()
+            || wit.is_some()
+            || world.is_some()
+            || pipeline_flag.is_some();
+        #[cfg(not(target_family = "wasm"))]
+        let extra_flags = extra_flags
+            || input.stdin
+            || input.release
+            || tests.watch
+            || opts.locked
+            || opts.offline
+            || opts.registry.is_some();
+        if !positional.is_empty() || extra_flags {
+            return usage_error("usage: shiki --version [--verbose] [--format json|--json]");
+        }
+        if json || version_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&version_metadata()).unwrap()
+            );
+        } else if verbose {
+            println!("shiki {}", env!("CARGO_PKG_VERSION"));
+            println!("commit: {}", env!("SHIKI_GIT_COMMIT"));
+            println!("stage2-embedded: {}", stage2_embedded());
+            println!("primary-pipeline: {}", primary_pipeline());
+            println!("target: {}", env!("SHIKI_TARGET"));
+        } else {
+            println!("shiki {}", env!("CARGO_PKG_VERSION"));
+        }
+        return ExitCode::SUCCESS;
+    }
+    if verbose {
+        return usage_error("--verbose is only supported with --version");
+    }
+    if version_json {
+        return usage_error(
+            "--json is only supported with --version (use --format json for commands)",
+        );
     }
     #[cfg(not(target_family = "wasm"))]
     if input.stdin
@@ -892,6 +1050,17 @@ fn command() -> ExitCode {
     {
         return usage_error("--explain is only supported by shiki build --target native or wasm");
     }
+    #[cfg(not(target_family = "wasm"))]
+    if webgpu
+        && (positional
+            .first()
+            .is_none_or(|cmd| !matches!(cmd.as_str(), "run" | "build"))
+            || !matches!(target.as_deref(), Some("js" | "wasm-gc")))
+    {
+        return usage_error(
+            "--webgpu is only supported by shiki run and shiki build with --target js or wasm-gc",
+        );
+    }
     // A native program takes its file grants from the policy (ADR 0183),
     // and native and WASI programs their random grant (ADR 0188).
     let first = positional.first().map(String::as_str);
@@ -937,6 +1106,7 @@ fn command() -> ExitCode {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
         }
+        opts.json = json;
         flags
     };
     // Both typed and checked retain executable contracts. Only the proof
@@ -979,6 +1149,25 @@ fn command() -> ExitCode {
             return usage();
         }
         positional[0] = "prove".into();
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if (workspace || !ws_packages.is_empty())
+        && !matches!(
+            positional.first().map(String::as_str),
+            Some("check" | "test" | "build")
+        )
+    {
+        return usage_error_maybe_json(
+            "--workspace and -p/--package are supported by fmt, check, lint, test, doc, and build",
+            json,
+        );
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if (workspace || !ws_packages.is_empty()) && tests.watch {
+        return usage_error_maybe_json(
+            "--watch is not supported with --workspace or -p/--package",
+            json,
+        );
     }
     if proof.lean && (!proof.terms || proof.emit || json)
         || proof.terms && proof.trust == Trust::Kernel && timeout.is_some()
@@ -1052,17 +1241,27 @@ fn command() -> ExitCode {
         let tools = environment();
         #[cfg(target_family = "wasm")]
         let tools: Vec<serde_json::Value> = vec![];
+        let stage0_warning = stage0_build_warning_for(stage2_embedded());
+        let warnings: Vec<&str> = stage0_warning.into_iter().collect();
         if json {
+            data["commit"] = json!(env!("SHIKI_GIT_COMMIT"));
+            data["stage2Embedded"] = json!(stage2_embedded());
             #[cfg(not(target_family = "wasm"))]
             {
                 data["primaryPipeline"] = json!(frontend::primary());
             }
+            data["warnings"] = json!(warnings);
             data["environment"] = json!(tools);
             println!("{}", serde_json::to_string_pretty(&data).unwrap());
         } else {
             println!("shiki {} (interpreter)", env!("CARGO_PKG_VERSION"));
+            println!("commit: {}", env!("SHIKI_GIT_COMMIT"));
+            println!("stage2 embedded: {}", stage2_embedded());
             #[cfg(not(target_family = "wasm"))]
             println!("primary pipeline: {}", frontend::primary());
+            if let Some(warning) = stage0_warning {
+                println!("warning: {warning}");
+            }
             for row in data["features"].as_array().unwrap() {
                 println!("{}: {}", row[0].as_str().unwrap(), row[1].as_str().unwrap());
             }
@@ -1122,7 +1321,7 @@ fn command() -> ExitCode {
                 let Some(dir) = dir.or(init.then_some(".")) else {
                     return usage_error("shiki new expects a directory");
                 };
-                Some(package::scaffold(Path::new(dir), init, library, name))
+                Some(package::scaffold(Path::new(dir), init, library, name).map(|()| vec![]))
             }
             ["add", alias, "--path", dir] if !dir.starts_with('-') => Some(package::edit(
                 alias,
@@ -1154,14 +1353,17 @@ fn command() -> ExitCode {
                 Some(if *cmd == "publish" {
                     package::publish(dir, &opts)
                 } else {
-                    package::resolve(dir, &opts, cmd).map(|_| ())
+                    package::resolve(dir, &opts, cmd).map(|p| p.warnings)
                 })
             }
             _ => None,
         };
         if let Some(result) = action {
             return match result {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(warnings) => {
+                    package::emit_warnings(&warnings, json);
+                    ExitCode::SUCCESS
+                }
                 Err(e) => package_error(e, json),
             };
         }
@@ -1208,6 +1410,215 @@ fn command() -> ExitCode {
             frontend::remove_stale_wasm_output(&dest, entry);
         }
     };
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let explicit_ws = workspace || !ws_packages.is_empty();
+        let implicit_ws = !explicit_ws
+            && matches!(*cmd, "check" | "test" | "build")
+            && !tests.watch
+            && match rest {
+                [] => package::workspace::is_in_virtual_workspace(None),
+                [dir] if Path::new(dir).is_dir() => {
+                    package::workspace::is_virtual_workspace_dir(Path::new(dir))
+                }
+                _ => false,
+            };
+        if explicit_ws || implicit_ws {
+            if rest.len() > 1 {
+                return usage();
+            }
+            if let Some(&arg) = rest.first()
+                && !Path::new(arg).is_dir()
+            {
+                return usage_error_maybe_json(
+                    "--workspace and -p/--package cannot be combined with a file path",
+                    json,
+                );
+            }
+            let ws_root = match package::workspace::find_root(rest.first().map(Path::new)) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    return usage_error_maybe_json(
+                        "no [workspace] found in shiki.toml; --workspace and -p/--package require a workspace",
+                        json,
+                    );
+                }
+                Err(e) => return package_error(e, json),
+            };
+            let ws = match package::workspace::Workspace::load(&ws_root) {
+                Ok(ws) => ws,
+                Err(e) => return package_error(e, json),
+            };
+            let selected = match ws.select(&ws_packages) {
+                Ok(selected) => selected,
+                Err(msg) => return usage_error_maybe_json(&msg, json),
+            };
+            if *cmd == "build" && output.is_some() && selected.len() > 1 {
+                return usage_error_maybe_json(
+                    "-o cannot be used when building multiple workspace members; omit -o to write each member to its own target/ directory",
+                    json,
+                );
+            }
+            if *cmd == "test" && selected.len() > 1 {
+                if tests.junit.is_some() {
+                    return usage_error_maybe_json(
+                        "--junit cannot be used when testing multiple workspace members; select a single member with -p <member>",
+                        json,
+                    );
+                }
+                if tests.lcov.is_some() {
+                    return usage_error_maybe_json(
+                        "--coverage-lcov cannot be used when testing multiple workspace members; select a single member with -p <member>",
+                        json,
+                    );
+                }
+            }
+            let drifts = ws.version_drift(&opts);
+            let mut seen_warnings = std::collections::HashSet::new();
+            if !json {
+                for w in &ws.warnings {
+                    if seen_warnings.insert(w.clone()) {
+                        eprintln!("{}", w.display_line());
+                    }
+                }
+                package::workspace::emit_version_drift(&drifts, false);
+            }
+            let mut member_results = Vec::new();
+            let mut failed_members = Vec::new();
+            for member in selected {
+                if !json {
+                    eprintln!("==> workspace {cmd}: {} ({})", member.name, member.rel_path);
+                }
+                let dir_str = member.dir.to_string_lossy().into_owned();
+                let mut run_member = || -> ExitCode {
+                    if *cmd == "build" && webgpu && frontend::primary() != "stage2" {
+                        return report(
+                            "webgpu",
+                            "",
+                            Diagnostic::new(
+                                "SHK-B002",
+                                Span::default(),
+                                "--webgpu requires a Stage 2 compiler. For CPU execution omit --webgpu or use --target interpreter.",
+                            ),
+                            json,
+                        );
+                    }
+                    if *cmd == "build"
+                        && (webgpu || target.as_deref() == Some("gpu"))
+                        && let Some(code) = frontend::dispatch_member_gpu_build(
+                            &member.dir,
+                            target.as_deref(),
+                            webgpu,
+                            output.as_deref(),
+                            pipeline_flag.as_deref(),
+                            opts.locked,
+                            json,
+                        )
+                    {
+                        return code;
+                    }
+                    let project = match open_project(Some(&dir_str), &opts, cmd) {
+                        Ok(project) => project,
+                        Err(e) => {
+                            cleanup_failed_wasm(Some(&member.dir), Some(&member.dir));
+                            return package_error(e, json);
+                        }
+                    };
+                    if !json {
+                        for w in &project.warnings {
+                            if seen_warnings.insert(w.clone()) {
+                                eprintln!("{}", w.display_line());
+                            }
+                        }
+                    }
+                    let mut sources = vec![(project.entry.display().to_string(), String::new())];
+                    let code = match execute(
+                        cmd,
+                        &project,
+                        &mut sources,
+                        json,
+                        (
+                            target.as_deref(),
+                            bindings.as_deref(),
+                            output.as_deref(),
+                            wit.as_deref().map(|wit| (wit, world.as_deref())),
+                        ),
+                        (
+                            timeout.unwrap_or(5000),
+                            policy_file.as_deref(),
+                            input.clone(),
+                            all,
+                            proof.clone(),
+                            explain,
+                        ),
+                        &tests,
+                    ) {
+                        Ok(code) => code,
+                        Err(d) => report_project_diagnostic(&project, &sources, d, json),
+                    };
+                    if code != ExitCode::SUCCESS && code != ExitCode::from(2) {
+                        cleanup_failed_wasm(
+                            Some(&project.entry),
+                            project.package_root().as_deref(),
+                        );
+                    }
+                    code
+                };
+                let (code, cap) = if json {
+                    json_capture::with(run_member)
+                } else {
+                    (run_member(), json_capture::Capture::default())
+                };
+                let ok = code == ExitCode::SUCCESS;
+                if !ok {
+                    failed_members.push(member.name.clone());
+                }
+                if json {
+                    let mut entry = json!({
+                        "name": member.name,
+                        "path": member.rel_path,
+                        "status": if ok { "ok" } else { "failed" },
+                    });
+                    if !cap.artifacts.is_empty() {
+                        entry["artifacts"] = json!(cap.artifacts);
+                    }
+                    if !cap.diagnostics.is_empty() {
+                        entry["diagnostics"] = json!(cap.diagnostics);
+                    }
+                    if let Some(summary) = cap.test_summary {
+                        entry["tests"] = summary;
+                    }
+                    if !cap.test_output.is_empty() {
+                        entry["output"] = json!(cap.test_output);
+                    }
+                    member_results.push(entry);
+                }
+            }
+            if json {
+                println!(
+                    "{}",
+                    json!({
+                        "schemaVersion": 1,
+                        "command": cmd,
+                        "workspace": true,
+                        "status": if failed_members.is_empty() { "ok" } else { "failed" },
+                        "members": member_results,
+                        "versionDrift": package::workspace::version_drift_json(&drifts),
+                    })
+                );
+            } else if !failed_members.is_empty() {
+                eprintln!(
+                    "error: workspace {cmd} failed for member(s): {}",
+                    failed_members.join(", ")
+                );
+            }
+            return if failed_members.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+    }
     let project = match rest {
         #[cfg(not(target_family = "wasm"))]
         [file] if !file.starts_with('-') && !Path::new(file).is_dir() => {
@@ -1258,6 +1669,7 @@ fn command() -> ExitCode {
                     }
                 }
             };
+            package::emit_warnings(&project.warnings, json);
             let mut sources = vec![(project.entry.display().to_string(), String::new())];
             let options = (
                 timeout.unwrap_or(5000),
@@ -1297,6 +1709,8 @@ fn command() -> ExitCode {
             project.watched(&sources, !project.loose && !loose_dir)
         });
     }
+    #[cfg(not(target_family = "wasm"))]
+    package::emit_warnings(&project.warnings, json);
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
     let code = match execute(
         cmd,
@@ -1405,12 +1819,83 @@ fn environment() -> Vec<serde_json::Value> {
             "--target js and wasm-gc need Node.js 24.2 or later",
         ),
     });
-    rows.push(row(
+    rows.push(wasmtime_environment_row(tool_version(
         "wasmtime",
-        tool_version("wasmtime", &["--version"]),
-        "install Wasmtime for shiki run --target wasm or wasip2",
-    ));
+        &["--version"],
+    )));
     rows
+}
+
+fn stage2_embedded() -> bool {
+    cfg!(shiki_embedded_stage2)
+}
+
+fn primary_pipeline() -> &'static str {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        frontend::primary()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        "stage0"
+    }
+}
+
+fn stage0_build_warning_for(embedded: bool) -> Option<&'static str> {
+    (!embedded).then_some(
+        "Stage 0 build without embedded Stage 2 compiler; behavior and available pipelines differ from the official distributed CLI (download an official release archive from GitHub Releases, or build with SHIKI_STAGE2_DIR)",
+    )
+}
+
+fn version_metadata() -> serde_json::Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env!("SHIKI_GIT_COMMIT"),
+        "stage2Embedded": stage2_embedded(),
+        "primaryPipeline": primary_pipeline(),
+        "target": env!("SHIKI_TARGET"),
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_wasmtime_version(version_line: &str) -> Option<semver::Version> {
+    let mut tokens = version_line.split_whitespace();
+    let program = tokens.next()?;
+    if program != "wasmtime" && program != "wasmtime-cli" {
+        return None;
+    }
+    let raw = tokens.next()?;
+    let raw = raw.strip_prefix('v').unwrap_or(raw);
+    semver::Version::parse(raw).ok()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn wasmtime_environment_row(version: Option<String>) -> serde_json::Value {
+    let min = semver::Version::new(51, 0, 0);
+    match version {
+        None => json!({
+            "name": "wasmtime",
+            "status": "missing",
+            "detail": format!("install Wasmtime {min} or later for shiki run --target wasm or wasip2")
+        }),
+        Some(v) => match parse_wasmtime_version(&v) {
+            Some(parsed) if parsed < min => json!({
+                "name": "wasmtime",
+                "status": "outdated",
+                "detail": format!("{v}; --target wasm and wasip2 need Wasmtime {min} or later")
+            }),
+            Some(_) => json!({
+                "name": "wasmtime",
+                "status": "found",
+                "detail": v
+            }),
+            None => json!({
+                "name": "wasmtime",
+                "status": "unknown",
+                "detail": format!("{v}; unrecognized Wasmtime version output (need Wasmtime {min} or later)")
+            }),
+        },
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1854,6 +2339,10 @@ fn report_inner(
     if json {
         let mut value = located_json_in(path, lines, &d);
         attach_backtrace_json(&mut value, path, generated, sources, &d);
+        #[cfg(not(target_family = "wasm"))]
+        if json_capture::push_diagnostic(value.clone()) {
+            return ExitCode::FAILURE;
+        }
         eprintln!("{value}");
     } else {
         eprint!("{}", located_text_in(path, lines, &d));
@@ -1916,10 +2405,10 @@ fn explain_wasm(
         "WASI bundled runner (ADR 0314)"
     };
     if json {
-        eprintln!(
-            "{}",
-            json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":"SHK-B004","severity":"note","message":message,"suggestedFixes":[]})
-        );
+        let note = json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":"SHK-B004","severity":"note","message":message,"suggestedFixes":[]});
+        if !json_capture::push_diagnostic(note.clone()) {
+            eprintln!("{note}");
+        }
     } else {
         eprintln!("note[SHK-B004]: {message}");
     }
@@ -2006,6 +2495,7 @@ const COMMANDS: &[&str] = &[
     "profile",
     "abi",
     "compat",
+    "cache",
     "fmt",
     "kernel",
     "model",
@@ -2054,9 +2544,13 @@ const OPTIONS: &[&str] = &[
     "--format",
     "--help",
     "--version",
+    "--verbose",
+    "--json",
     "--lib",
     "--name",
     "--package",
+    "-p",
+    "--workspace",
     "--path",
     "--git",
     "--tag",
@@ -2070,6 +2564,21 @@ fn usage_error(message: &str) -> ExitCode {
     eprintln!("error: {message}");
     eprintln!("run `shiki --help` for usage");
     ExitCode::from(2)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn usage_error_maybe_json(message: &str, json: bool) -> ExitCode {
+    if json {
+        eprintln!(
+            "{}",
+            diagnostic_json(
+                "shiki.toml",
+                &Diagnostic::new("SHK-I004", Span::default(), message),
+            )
+        );
+        return ExitCode::from(2);
+    }
+    usage_error(message)
 }
 
 fn invalid_value(option: &str, value: Option<&str>, values: &[&str]) -> ExitCode {
@@ -2174,6 +2683,9 @@ fn open_file(file: &str, options: &package::Options, cmd: &str) -> Result<Projec
         match package::resolve_file(&root, path, options, cmd) {
             Ok(project) => return Ok(project),
             Err(err) => {
+                if err.mandatory {
+                    return Err(err);
+                }
                 let standalone = fs::read_to_string(path).ok().is_some_and(|src| {
                     shiki_syntax::lex(&src).is_ok_and(|tokens| {
                         !tokens.iter().any(|t| {
@@ -3963,5 +4475,108 @@ mod tests {
         assert_eq!((&first["line"], &first["column"]), (&json!(3), &json!(10)));
         first["message"] = value["message"].clone();
         assert_eq!(value, first);
+    }
+
+    #[test]
+    fn parse_wasmtime_version_handles_semver_and_rejects_unrecognized() {
+        assert_eq!(
+            parse_wasmtime_version("wasmtime 51.0.0 (abc1234 2026-01-01)"),
+            Some(semver::Version::new(51, 0, 0))
+        );
+        assert_eq!(
+            parse_wasmtime_version("wasmtime-cli 50.9.0 (deadbeef 2025-12-01)"),
+            Some(semver::Version::new(50, 9, 0))
+        );
+        assert_eq!(
+            parse_wasmtime_version("wasmtime 51.0.0-rc.1 (abc1234 2026-01-01)"),
+            Some(semver::Version::parse("51.0.0-rc.1").unwrap())
+        );
+        assert_eq!(
+            parse_wasmtime_version("wasmtime v52.0.0-dev"),
+            Some(semver::Version::parse("52.0.0-dev").unwrap())
+        );
+        assert_eq!(parse_wasmtime_version("wasmtime 51"), None);
+        assert_eq!(parse_wasmtime_version("other-tool 51.0.0"), None);
+        assert_eq!(parse_wasmtime_version("wasmtime unknown"), None);
+        assert_eq!(parse_wasmtime_version(""), None);
+    }
+
+    #[test]
+    fn wasmtime_environment_row_flags_missing_unknown_outdated_prerelease_and_supported() {
+        let missing = wasmtime_environment_row(None);
+        assert_eq!(missing["name"], "wasmtime");
+        assert_eq!(missing["status"], "missing");
+        assert!(missing["detail"].as_str().unwrap().contains("51.0.0"));
+
+        let unknown = wasmtime_environment_row(Some("wasmtime unknown".into()));
+        assert_eq!(unknown["status"], "unknown");
+        assert!(
+            unknown["detail"]
+                .as_str()
+                .unwrap()
+                .contains("unrecognized Wasmtime version")
+        );
+
+        let wrong_tool = wasmtime_environment_row(Some("custom-runtime 99.0.0".into()));
+        assert_eq!(wrong_tool["status"], "unknown");
+
+        let outdated = wasmtime_environment_row(Some("wasmtime 50.9.0 (abc)".into()));
+        assert_eq!(outdated["status"], "outdated");
+        assert!(outdated["detail"].as_str().unwrap().contains("50.9.0"));
+        assert!(
+            outdated["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Wasmtime 51.0.0 or later")
+        );
+
+        let prerelease_51 = wasmtime_environment_row(Some("wasmtime 51.0.0-rc.1 (abc)".into()));
+        assert_eq!(prerelease_51["status"], "outdated");
+
+        let exact = wasmtime_environment_row(Some("wasmtime 51.0.0 (abc)".into()));
+        assert_eq!(exact["status"], "found");
+        assert_eq!(exact["detail"], "wasmtime 51.0.0 (abc)");
+
+        let next_dev = wasmtime_environment_row(Some("wasmtime 52.0.0-dev (abc)".into()));
+        assert_eq!(next_dev["status"], "found");
+
+        let newer = wasmtime_environment_row(Some("wasmtime 52.0.0".into()));
+        assert_eq!(newer["status"], "found");
+    }
+
+    #[test]
+    fn stage0_warning_triggers_only_when_stage2_not_embedded() {
+        let warning = stage0_build_warning_for(false).expect("Stage 0 should warn");
+        assert!(warning.contains("Stage 0"));
+        assert!(warning.contains("Stage 2"));
+        assert!(stage0_build_warning_for(true).is_none());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn internal_stage2_emit_commands_allow_boolean_package_flag() {
+        for line in [
+            "emit-wasi --preview1 --package",
+            "emit-wasi --package --gc",
+            "emit-wasi --package --core",
+            "emit-wit --package",
+            "emit-outline --package",
+            "emit-component --package",
+            "emit-library-source --package",
+        ] {
+            let argv: Vec<String> = line.split_whitespace().map(String::from).collect();
+            assert!(
+                reject_unsupported_workspace_flags(&argv).is_none(),
+                "{line} must not be rejected as a workspace selector"
+            );
+        }
+        let user_argv: Vec<String> = ["run", "--package", "foo"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            reject_unsupported_workspace_flags(&user_argv),
+            Some(ExitCode::from(2))
+        );
     }
 }

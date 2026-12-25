@@ -38,6 +38,8 @@ shiki explain SHK-T001
 
 `lint --fix` は整形に加えて、未使用の名前への `_` の付加、不要な `mut` の削除、未使用の `import` の削除を適用し、型検査後にファイルを書き換えます。`_` を付けた名前が同じ関数の中ですでに使われているときは、参照先が変わるおそれがあるので、警告だけを出して名前は変えません。警告が残ると終了コードは 1 です。
 
+パッケージの `shiki.toml` に `[lint]` セクションを書くと、ルールコード（`SHK-W001`〜`SHK-W010`）またはルール名（`unused_parameter`、`formatting`、`unused_variable`、`unused_mut`、`unused_import`、`dead_function`、`unreachable_code`、`invalid_allow`、`unreachable_arm`、`lost_groups`）ごとに重大度を設定できます。`"allow"` は診断を抑制し、`"warn"` は警告を表示しつつ終了コード 0 を維持し、`"deny"` はエラーとして終了コード 1 で失敗させます。`"allow"`・`"warn"`・`"deny"` 以外の値はマニフェストエラー（`SHK-I004`）になります。
+
 `doc` は `pub` の関数、構造体、列挙型、トレイト、型の別名、定数と、公開された型のメソッドについて `///` コメント、宣言、結果型、副作用、契約を出力します。`pub` でない項目は含みません。`pub` でない型のメソッドや関連関数は、`pub fn` でも含みません。メソッドと `self` を取らない関連関数は `P.get`・`P.make` のように型の名前を付けて、構造体形式の列挙子は `Shape.Rect` のように列挙型の名前を付けて（JSON の `kind` は `variant`）出力します。構造体の宣言には `pub` のフィールドだけを書き、残りは `/* private fields */` にまとめます。JSON では関数が `functions`、型が `types`、定数が `constants` に入ります。パッケージのディレクトリを指定すると `src/` のすべてのモジュールを `# Module` ごとにまとめます。型検査済みの関数は `typed`、カーネルで検査した定理は `kernel_checked`、公理に依存する定理は `assumed` です。関数の事後条件を確かめるには [prove](../proof/) を使います。
 
 ## 途中の値を追う

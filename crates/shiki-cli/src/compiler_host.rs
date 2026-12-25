@@ -1390,6 +1390,30 @@ pub unsafe extern "C" fn shiki_host_v1_float_text(
     text.len()
 }
 
+fn wants_json_args() -> bool {
+    let check = |iter: &mut dyn Iterator<Item = &str>| -> bool {
+        let mut prev_format = false;
+        for arg in iter {
+            if arg == "--" {
+                break;
+            }
+            if arg == "--format=json" || (prev_format && arg == "json") {
+                return true;
+            }
+            prev_format = arg == "--format";
+        }
+        false
+    };
+    STAGE2_ARGS.with_borrow(|slot| {
+        if let Some(args) = slot.as_ref() {
+            check(&mut args.iter().map(String::as_str))
+        } else {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            check(&mut args.iter().map(String::as_str))
+        }
+    })
+}
+
 // NUL-prefixed services are unreachable as filesystem paths or executable
 // names. They reuse the compiler-only vector ABI, including on Stage 1.
 fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
@@ -1427,7 +1451,8 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
     } else {
         crate::package::resolve(Some(path), &options, "check")
     }
-    .map_err(|e| io::Error::other(format!("{}: {}", e.file.display(), e.message)))?;
+    .map_err(|e| io::Error::other(format!("SHK-I004 {}: {}", e.file.display(), e.message)))?;
+    crate::package::emit_warnings(&project.warnings, wants_json_args());
     let mut rows = vec![
         project.entry.display().to_string(),
         "src:".into(),
@@ -2555,5 +2580,52 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "missing:\n{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn graph_preserves_shk_i004_for_incompatible_root_and_dependency() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("src/main.shiki"), "fn main() {}\n").unwrap();
+
+        // Incompatible root package.shiki
+        std::fs::write(
+            app.join("shiki.toml"),
+            "[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\nshiki = \">=99.0\"\n",
+        )
+        .unwrap();
+        let query = format!("\0graph:{}", app.display());
+        let err = super::invoke("Fs.list", &[&query]).unwrap_err().to_string();
+        assert!(
+            err.starts_with("SHK-I004 "),
+            "expected SHK-I004 prefix: {err}"
+        );
+        assert!(err.contains("root_pkg"), "{err}");
+        assert!(err.contains(">=99.0"), "{err}");
+        assert!(err.contains(env!("CARGO_PKG_VERSION")), "{err}");
+
+        // Incompatible dependency package.shiki
+        let dep = dir.path().join("dep_pkg");
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::write(dep.join("src/lib.shiki"), "pub fn v() -> Int { 1 }\n").unwrap();
+        std::fs::write(
+            dep.join("shiki.toml"),
+            "[package]\nname = \"dep_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\nshiki = \">=99.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("shiki.toml"),
+            "[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep_pkg = { path = \"../dep_pkg\" }\n",
+        )
+        .unwrap();
+        let dep_err = super::invoke("Fs.list", &[&query]).unwrap_err().to_string();
+        assert!(
+            dep_err.starts_with("SHK-I004 "),
+            "expected SHK-I004 prefix: {dep_err}"
+        );
+        assert!(dep_err.contains("dep_pkg"), "{dep_err}");
+        assert!(dep_err.contains(">=99.0"), "{dep_err}");
+        assert!(dep_err.contains(env!("CARGO_PKG_VERSION")), "{dep_err}");
     }
 }

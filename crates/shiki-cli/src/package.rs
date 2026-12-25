@@ -3,9 +3,12 @@
 mod bundle;
 mod git;
 mod graph;
+mod manifest;
 mod mirror;
+pub mod workspace;
 use super::Project;
-pub use graph::{LOCK_SCHEMA, Options, open, resolve, resolve_file};
+pub use graph::{LOCK_SCHEMA, Options, open, open_readonly, resolve, resolve_file};
+pub use manifest::{LintConfig, LintSeverity, ManifestWarning, dedup_warnings, emit_warnings};
 pub use mirror::mirror;
 use semver::Version;
 use semver::VersionReq;
@@ -33,6 +36,10 @@ const LIB: &str = r#"pub fn double(n: Int) -> Int { n * 2 }
 pub struct Error {
     pub file: PathBuf,
     pub message: String,
+    /// Hard manifest validation errors (such as incompatible `package.shiki` or
+    /// invalid `[lint]` configuration) that must never be bypassed by the
+    /// standalone single-file fallback.
+    pub mandatory: bool,
 }
 type Result<T> = std::result::Result<T, Error>;
 
@@ -50,7 +57,27 @@ fn error(path: &Path, reason: impl std::fmt::Display) -> Error {
     Error {
         file: path.to_owned(),
         message: reason.to_string(),
+        mandatory: false,
     }
+}
+
+fn mandatory_error(path: &Path, reason: impl std::fmt::Display) -> Error {
+    Error {
+        file: path.to_owned(),
+        message: reason.to_string(),
+        mandatory: true,
+    }
+}
+
+pub fn locate_optional() -> Option<PathBuf> {
+    let cwd = env::current_dir().ok()?;
+    cwd.ancestors()
+        .find(|p| p.join(MANIFEST).is_file())
+        .map(Path::to_owned)
+}
+
+pub fn global_git_cache_root() -> Option<PathBuf> {
+    git::global_cache_root()
 }
 
 fn locate() -> Result<PathBuf> {
@@ -211,6 +238,23 @@ pub fn manifest_name(root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Validate mandatory root manifest rules (such as `[package].shiki` and
+/// `[lint]` severity syntax) even if lockfile or dependency resolution failed
+/// earlier. Non-mandatory errors are ignored so caller error/fallback behavior
+/// is preserved.
+pub(super) fn check_root_manifest_mandatory(root: &Path) -> Result<()> {
+    let file = root.join(MANIFEST);
+    let Ok(doc) = read_manifest(root) else {
+        return Ok(());
+    };
+    if let Err(err) = manifest::validate_manifest(&doc, &file, &manifest::current_cli_version())
+        && err.mandatory
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn read_manifest(root: &Path) -> Result<DocumentMut> {
     let file = root.join(MANIFEST);
     let text =
@@ -224,12 +268,25 @@ enum Dependency {
     Git(git::GitSpec),
 }
 
-fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Dependency>> {
+fn parse_manifest(
+    doc: &DocumentMut,
+    file: &Path,
+) -> Result<(
+    BTreeMap<String, Dependency>,
+    LintConfig,
+    Vec<ManifestWarning>,
+)> {
     let invalid = |msg: &str| error(file, msg);
     let package = doc
         .get("package")
         .and_then(Item::as_table_like)
-        .ok_or_else(|| invalid("missing [package]"))?;
+        .ok_or_else(|| {
+            if doc.get("workspace").is_some() {
+                invalid("virtual workspace manifest has no [package]; use --workspace or -p <member> with fmt, check, lint, test, doc, or build, or run from a member directory")
+            } else {
+                invalid("missing [package]")
+            }
+        })?;
     if !package
         .get("name")
         .and_then(Item::as_str)
@@ -253,6 +310,8 @@ fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Depen
     {
         return Err(invalid("invalid package.license"));
     }
+    let (lint, warnings) =
+        manifest::validate_manifest(doc, file, &manifest::current_cli_version())?;
     let mut deps = BTreeMap::new();
     if let Some(table) = doc.get("dependencies") {
         let table = table
@@ -262,71 +321,167 @@ fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Depen
             if !valid_alias(alias) {
                 return Err(error(file, format!("invalid import alias '{alias}'")));
             }
-            let table = item.as_table_like();
-            let get = |name: &str| table.and_then(|t| t.get(name)).and_then(Item::as_str);
-            let dep = if let Some(git_raw) = get("git") {
-                let t = table.unwrap();
-                let url = git::normalize_url(git_raw, file)?;
-                let subdir = match get("subdir") {
-                    Some(s) => Some(git::normalize_subdir(s, file)?),
-                    None => None,
-                };
-                let tag = get("tag");
-                let rev = get("rev");
-                let branch = get("branch");
-                let version = get("version");
-                let selector_count = usize::from(tag.is_some())
-                    + usize::from(rev.is_some())
-                    + usize::from(branch.is_some())
-                    + usize::from(version.is_some());
-                if selector_count > 1 {
-                    return Err(error(
-                        file,
-                        format!(
-                            "dependency '{alias}': specify at most one of tag, rev, branch, or version"
-                        ),
-                    ));
-                }
-                let expected_len = 1 + usize::from(subdir.is_some()) + selector_count;
-                if t.len() != expected_len {
-                    return Err(error(
-                        file,
-                        format!("invalid git dependency '{alias}': unexpected or non-string field"),
-                    ));
-                }
-                let selector = if let Some(tag) = tag {
-                    git::validate_ref_name(tag, "tag", file)?;
-                    git::GitSelector::Tag(tag.to_owned())
-                } else if let Some(rev) = rev {
-                    git::GitSelector::Rev(git::validate_rev(rev, file)?)
-                } else if let Some(branch) = branch {
-                    git::validate_ref_name(branch, "branch", file)?;
-                    git::GitSelector::Branch(branch.to_owned())
-                } else if let Some(req) = version {
-                    git::GitSelector::Version(VersionReq::parse(req).map_err(|e| error(file, e))?)
-                } else {
-                    git::GitSelector::DefaultHead
-                };
-                Dependency::Git(git::GitSpec {
-                    url,
-                    selector,
-                    subdir,
-                })
-            } else if let Some(path) =
-                get("path").filter(|s| !s.is_empty() && table.is_some_and(|t| t.len() == 1))
-            {
-                Dependency::Path(PathBuf::from(path))
-            } else if let Some(req) = item.as_str().or_else(|| get("version")) {
-                let name = get("package").unwrap_or(alias);
-                if !valid_name(name)
-                    || table.is_some_and(|t| t.len() != 1 + usize::from(get("package").is_some()))
-                {
+            const GIT_KEYS: &[&str] = &["git", "subdir", "tag", "rev", "branch", "version"];
+            const REGISTRY_KEYS: &[&str] = &["version", "package"];
+            let dep = if let Some(req) = item.as_str() {
+                if !valid_name(alias) {
                     return Err(invalid("invalid version dependency"));
                 }
                 Dependency::Registry(
-                    name.to_owned(),
+                    alias.to_owned(),
                     VersionReq::parse(req).map_err(|e| error(file, e))?,
                 )
+            } else if let Some(t) = item.as_table_like() {
+                if t.contains_key("git") {
+                    for (k, v) in t.iter() {
+                        if matches!(k, "path" | "package") {
+                            return Err(error(
+                                file,
+                                format!("dependency '{alias}': cannot combine 'git' with '{k}'"),
+                            ));
+                        }
+                        if !GIT_KEYS.contains(&k) {
+                            let sk = git::sanitize_terminal(k);
+                            let hint =
+                                shiki_syntax::suggest::did_you_mean(k, GIT_KEYS.iter().copied());
+                            return Err(error(
+                                file,
+                                format!(
+                                    "dependency '{alias}': unknown field '{sk}' in git dependency{hint}"
+                                ),
+                            ));
+                        }
+                        if v.as_str().is_none() {
+                            return Err(error(
+                                file,
+                                format!(
+                                    "dependency '{alias}': field '{}' in git dependency must be a string",
+                                    git::sanitize_terminal(k)
+                                ),
+                            ));
+                        }
+                    }
+                    let get = |name: &str| t.get(name).and_then(Item::as_str);
+                    let git_raw = get("git").unwrap();
+                    let url = git::normalize_url(git_raw, file)?;
+                    let subdir = match get("subdir") {
+                        Some(s) => Some(git::normalize_subdir(s, file)?),
+                        None => None,
+                    };
+                    let tag = get("tag");
+                    let rev = get("rev");
+                    let branch = get("branch");
+                    let version = get("version");
+                    let selector_count = usize::from(tag.is_some())
+                        + usize::from(rev.is_some())
+                        + usize::from(branch.is_some())
+                        + usize::from(version.is_some());
+                    if selector_count > 1 {
+                        return Err(error(
+                            file,
+                            format!(
+                                "dependency '{alias}': specify at most one of tag, rev, branch, or version"
+                            ),
+                        ));
+                    }
+                    let selector = if let Some(tag) = tag {
+                        git::validate_ref_name(tag, "tag", file)?;
+                        git::GitSelector::Tag(tag.to_owned())
+                    } else if let Some(rev) = rev {
+                        git::GitSelector::Rev(git::validate_rev(rev, file)?)
+                    } else if let Some(branch) = branch {
+                        git::validate_ref_name(branch, "branch", file)?;
+                        git::GitSelector::Branch(branch.to_owned())
+                    } else if let Some(req) = version {
+                        git::GitSelector::Version(
+                            VersionReq::parse(req).map_err(|e| error(file, e))?,
+                        )
+                    } else {
+                        git::GitSelector::DefaultHead
+                    };
+                    Dependency::Git(git::GitSpec {
+                        url,
+                        selector,
+                        subdir,
+                    })
+                } else if t.contains_key("path") {
+                    for (k, v) in t.iter() {
+                        if matches!(
+                            k,
+                            "version" | "package" | "tag" | "rev" | "branch" | "subdir"
+                        ) {
+                            return Err(error(
+                                file,
+                                format!("dependency '{alias}': cannot combine 'path' with '{k}'"),
+                            ));
+                        }
+                        if k != "path" {
+                            let sk = git::sanitize_terminal(k);
+                            return Err(error(
+                                file,
+                                format!(
+                                    "dependency '{alias}': unknown field '{sk}' in path dependency"
+                                ),
+                            ));
+                        }
+                        if v.as_str().is_none_or(str::is_empty) {
+                            return Err(error(
+                                file,
+                                format!(
+                                    "dependency '{alias}': field 'path' must be a non-empty string"
+                                ),
+                            ));
+                        }
+                    }
+                    Dependency::Path(PathBuf::from(t.get("path").and_then(Item::as_str).unwrap()))
+                } else if t.contains_key("version") {
+                    for (k, v) in t.iter() {
+                        if matches!(k, "tag" | "rev" | "branch" | "subdir") {
+                            return Err(error(
+                                file,
+                                format!(
+                                    "dependency '{alias}': cannot use '{k}' without 'git' in dependency"
+                                ),
+                            ));
+                        }
+                        if !REGISTRY_KEYS.contains(&k) {
+                            let sk = git::sanitize_terminal(k);
+                            let hint = shiki_syntax::suggest::did_you_mean(
+                                k,
+                                REGISTRY_KEYS.iter().copied(),
+                            );
+                            return Err(error(
+                                file,
+                                format!(
+                                    "dependency '{alias}': unknown field '{sk}' in version dependency{hint}"
+                                ),
+                            ));
+                        }
+                        if v.as_str().is_none() {
+                            return Err(error(
+                                file,
+                                format!(
+                                    "dependency '{alias}': field '{}' in version dependency must be a string",
+                                    git::sanitize_terminal(k)
+                                ),
+                            ));
+                        }
+                    }
+                    let req = t.get("version").and_then(Item::as_str).unwrap();
+                    let name = t.get("package").and_then(Item::as_str).unwrap_or(alias);
+                    if !valid_name(name) {
+                        return Err(invalid("invalid version dependency"));
+                    }
+                    Dependency::Registry(
+                        name.to_owned(),
+                        VersionReq::parse(req).map_err(|e| error(file, e))?,
+                    )
+                } else {
+                    return Err(error(
+                        file,
+                        format!("dependency '{alias}' needs a path, version, or git"),
+                    ));
+                }
             } else {
                 return Err(error(
                     file,
@@ -336,7 +491,7 @@ fn dependencies(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Depen
             deps.insert(alias.to_owned(), dep);
         }
     }
-    Ok(deps)
+    Ok((deps, lint, warnings))
 }
 
 pub fn root(dir: Option<&Path>) -> Result<PathBuf> {
@@ -346,7 +501,7 @@ pub fn root(dir: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
-pub fn publish(dir: Option<&Path>, options: &Options) -> Result<()> {
+pub fn publish(dir: Option<&Path>, options: &Options) -> Result<Vec<ManifestWarning>> {
     bundle::publish(&root(dir)?, options.registry()?)
 }
 
@@ -363,9 +518,14 @@ fn print_effect_summary(
         println!("  effects: {list}");
     }
     if permissions.is_empty() {
-        println!("  permissions: none");
+        println!(
+            "  declared permissions: none (self-declared metadata only; grants no runtime permissions — runtime access requires --policy)"
+        );
     } else {
-        println!("  permissions: {}", permissions.join(", "));
+        println!(
+            "  declared permissions: {} (self-declared metadata only; grants no runtime permissions — runtime access requires --policy)",
+            permissions.join(", ")
+        );
     }
     for (name, ver, effs) in transitive_effects {
         let list = effs.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -377,7 +537,7 @@ fn print_effect_summary(
     }
     for (name, ver, perms) in transitive_permissions {
         println!(
-            "  transitive permissions ({} {}): {}",
+            "  transitive declared permissions ({} {}): {} (self-declared metadata only; runtime access requires --policy)",
             git::sanitize_terminal(name),
             git::sanitize_terminal(ver),
             perms.join(", ")
@@ -385,7 +545,7 @@ fn print_effect_summary(
     }
 }
 
-pub fn add_git(alias: &str, spec: &AddGit, options: &Options) -> Result<()> {
+pub fn add_git(alias: &str, spec: &AddGit, options: &Options) -> Result<Vec<ManifestWarning>> {
     let root = locate()?;
     let file = root.join(MANIFEST);
     let mut doc = read_manifest(&root)?;
@@ -476,7 +636,7 @@ pub fn add_git(alias: &str, spec: &AddGit, options: &Options) -> Result<()> {
     if !locked {
         eprintln!("note: run shiki lock --registry DIR to update shiki.lock");
     }
-    Ok(())
+    Ok(outcome.warnings)
 }
 
 pub fn edit(
@@ -485,7 +645,7 @@ pub fn edit(
     version: Option<&str>,
     package_name: Option<&str>,
     options: &Options,
-) -> Result<()> {
+) -> Result<Vec<ManifestWarning>> {
     let root = locate()?;
     let file = root.join(MANIFEST);
     // A version requirement is only resolvable against a registry, so name
@@ -543,9 +703,13 @@ pub fn edit(
         return Err(error(&file, "unknown dependency"));
     }
     // Validate first, then atomically replace the manifest without reformatting unrelated entries.
-    graph::validate_edit(&root, &doc)?;
+    let mut warnings = graph::validate_edit(&root, &doc)?;
+    let mut registry_permissions = Vec::new();
     if let Some(req) = version {
-        graph::check_registry(&root, package_name.unwrap_or(alias), req, options)?;
+        let (perms, reg_warnings) =
+            graph::check_registry(&root, package_name.unwrap_or(alias), req, options)?;
+        registry_permissions = perms;
+        warnings.extend(reg_warnings);
     }
     // An existing lock follows the manifest, so the next plain command does
     // not fail with a stale lock.
@@ -581,8 +745,14 @@ pub fn edit(
             "Added {alias} (registry, version {})",
             git::sanitize_terminal(req)
         );
+        if !registry_permissions.is_empty() {
+            println!(
+                "  declared permissions: {} (self-declared metadata only; grants no runtime permissions — runtime access requires --policy)",
+                registry_permissions.join(", ")
+            );
+        }
     } else if add.is_none() {
         println!("Removed {alias}");
     }
-    Ok(())
+    Ok(dedup_warnings(warnings))
 }

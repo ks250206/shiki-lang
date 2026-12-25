@@ -373,15 +373,20 @@ fn run_on(
             Engine::Jit(jit) => {
                 use shiki_interpreter::native_codegen::jit::Deadline;
                 let timeout = case.timeout_ms.or(run_options.timeout_ms);
+                let capture_jit = !options.no_capture || crate::json_capture::is_active();
                 jit.call_uncounted(
                     natives[_index].unwrap(),
                     timeout.map(Deadline::after),
-                    (!options.no_capture).then_some(&mut output),
+                    capture_jit.then_some(&mut output),
                 )
                 .map(|_| None)
             }
             #[cfg(target_family = "wasm")]
             Engine::Never(_) => unreachable!(),
+            #[cfg(not(target_family = "wasm"))]
+            Engine::Interpreter if options.no_capture && crate::json_capture::is_active() => {
+                checked.run_test_case(case, &mut output, &run_options)
+            }
             Engine::Interpreter if options.no_capture => {
                 let mut lock = stdout.lock();
                 let mut tee = Tee {
@@ -392,6 +397,10 @@ fn run_on(
             }
             Engine::Interpreter => checked.run_test_case(case, &mut output, &run_options),
         };
+        #[cfg(not(target_family = "wasm"))]
+        if options.no_capture && crate::json_capture::is_active() && !output.is_empty() {
+            crate::json_capture::push_test_output(String::from_utf8_lossy(&output).into_owned());
+        }
         let duration = started.elapsed();
         *execution += duration;
         let (snapshot, failure) = match result {
@@ -413,8 +422,20 @@ fn run_on(
         };
         if let Some(failure) = &failure {
             if !options.no_capture && !output.is_empty() {
-                let mut lock = stdout.lock();
-                let _ = lock.write_all(&output).and_then(|()| lock.flush());
+                #[cfg(not(target_family = "wasm"))]
+                if crate::json_capture::push_test_output(
+                    String::from_utf8_lossy(&output).into_owned(),
+                ) {
+                    // Captured into structured workspace JSON output instead of raw stdout.
+                } else {
+                    let mut lock = stdout.lock();
+                    let _ = lock.write_all(&output).and_then(|()| lock.flush());
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    let mut lock = stdout.lock();
+                    let _ = lock.write_all(&output).and_then(|()| lock.flush());
+                }
             }
             print_failure(case, failure, sources, json);
         }
@@ -481,6 +502,10 @@ fn print_failure(case: &TestCase, failure: &Failure, sources: &[(String, String)
         }
         if !failure.diff.is_empty() {
             value["diff"] = json!(failure.diff);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if crate::json_capture::push_diagnostic(value.clone()) {
+            return;
         }
         eprintln!("{value}");
         return;
@@ -552,6 +577,10 @@ fn summary(outcomes: &[Outcome<'_>], sources: &[(String, String)], json: bool) {
         if !failures.is_empty() {
             value["failed"] = json!(failures.len());
             value["failures"] = json!(failures);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if crate::json_capture::set_test_summary(value.clone()) {
+            return;
         }
         eprintln!("{value}");
         return;
@@ -1000,6 +1029,31 @@ fn lcov(
     out
 }
 
+/// Active failed-test record subdirectory name inside the test cache base.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const CACHE_DIR: &str = "test-v1";
+
+/// Resolve the failed-test cache base directory without creating directories
+/// (ADR 0087): `SHIKI_TEST_CACHE`, else `LOCALAPPDATA` (Windows) /
+/// `XDG_CACHE_HOME` (Unix), else `~/.cache`, joined with `shiki`.
+/// A relative value such as `off` disables the record.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn cache_base() -> Option<PathBuf> {
+    let base = match std::env::var_os("SHIKI_TEST_CACHE") {
+        Some(value) => PathBuf::from(value),
+        None => std::env::var_os(if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "XDG_CACHE_HOME"
+        })
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|p| p.join(".cache")))?
+        .join("shiki"),
+    };
+    base.is_absolute().then_some(base)
+}
+
 /// The failed-test record behind `--failed`: JSON in the user cache, never
 /// beside the sources. Like the native build cache it has 256 slots chosen
 /// by the entry path's SHA-256; a collision evicts the other entry's record.
@@ -1012,7 +1066,7 @@ mod state {
     use shiki_syntax::{Diagnostic, Fallible, Span};
     use std::{
         collections::BTreeSet,
-        env, fs,
+        fs,
         path::{Path, PathBuf},
     };
 
@@ -1024,21 +1078,7 @@ mod state {
     /// `$SHIKI_TEST_CACHE/test-v1`, else `shiki/test-v1` in the user cache
     /// directory. A relative value such as `off` disables the record.
     pub fn path(entry: &Path) -> Option<Record> {
-        let base = match env::var_os("SHIKI_TEST_CACHE") {
-            Some(value) => PathBuf::from(value),
-            None => env::var_os(if cfg!(windows) {
-                "LOCALAPPDATA"
-            } else {
-                "XDG_CACHE_HOME"
-            })
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| env::home_dir().map(|p| p.join(".cache")))?
-            .join("shiki"),
-        };
-        if !base.is_absolute() {
-            return None;
-        }
+        let base = super::cache_base()?;
         // A directory without shiki.toml has no entry file: its record is
         // keyed by the directory, through a name no file has
         // (`DIR/(directory)`).
@@ -1052,7 +1092,7 @@ mod state {
         .to_string();
         let slot = Sha256::digest(entry.as_bytes())[0];
         Some(Record {
-            path: base.join("test-v1").join(format!("{slot:02x}.json")),
+            path: base.join(super::CACHE_DIR).join(format!("{slot:02x}.json")),
             entry,
         })
     }
@@ -1120,10 +1160,10 @@ mod state {
         if let Err(e) = result {
             let message = format!("could not record failed tests in {}: {e}", path.display());
             if json {
-                eprintln!(
-                    "{}",
-                    json!({"schemaVersion":super::super::DIAGNOSTIC_SCHEMA,"severity":"warning","message":message})
-                );
+                let val = json!({"schemaVersion":super::super::DIAGNOSTIC_SCHEMA,"severity":"warning","message":message});
+                if !crate::json_capture::push_diagnostic(val.clone()) {
+                    eprintln!("{val}");
+                }
             } else {
                 eprintln!("warning: {message}");
             }
