@@ -2569,6 +2569,14 @@ fn load_snapshot(
                     }
                     d
                 })?;
+                // The guards above cannot see past an interpolation: the frozen
+                // parser stops there. The pieces of the passes follow the text.
+                let plain = translated
+                    .rsplit_once('\0')
+                    .map_or(translated.as_str(), |(text, _)| text);
+                if let Some(reason) = stage2_detect::stage_a_requires_stage2_source(plain) {
+                    return Err(frontend::needs_distributed_cli(reason));
+                }
                 shiki_compiler::compiler_host::register_source(text.clone(), translated);
             }
         }

@@ -725,6 +725,91 @@ fn stage0_guidance_leaves_other_syntax_to_the_stage0_route() {
     }
 }
 
+/// The frozen parser stops at an interpolation, so the features that need an
+/// AST are only visible in the source that the emitter rewrote.
+#[test]
+fn stage0_guidance_sees_features_behind_an_interpolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+    let main = "fn main() effects { Console } { let n = 41\n  println(f\"n={n + 1}\") }\n";
+    let value = "const generic value expression";
+    let bound = "generic trait bound";
+    write(
+        "value.shiki",
+        &format!("fn len[const N: Nat](v: Vector[Int, N]) -> Int {{ N }}\n{main}"),
+    );
+    // The only use of the value is inside the interpolation.
+    write(
+        "inside.shiki",
+        "fn show[const N: Nat](v: Vector[Int, N]) -> String { f\"{N}\" }\nfn main() {}\n",
+    );
+    write(
+        "bound.shiki",
+        &format!(
+            "trait Conv[T] {{ fn conv(self: Self) -> T }}\nfn convert[T, X: Conv[T]](x: X) -> T {{ x.conv() }}\n{main}"
+        ),
+    );
+    write(
+        "imports.shiki",
+        &format!("import value\nfn twice(n: Int) -> Int {{ n * 2 }}\n{main}"),
+    );
+    // Edition 2026 forms beside an interpolation stay on Stage 0.
+    write(
+        "plain.shiki",
+        &format!("fn add[T: Add[T, Output = T]](a: T, b: T) -> T {{ a + b }}\n{main}"),
+    );
+    let check = &["check"][..];
+    let run = &["run", "--target", "interpreter"][..];
+    // The expected output or the reason of the refusal.
+    let mut cases = vec![
+        (Some("flag"), check, "value.shiki", Err(value)),
+        (Some("flag"), check, "inside.shiki", Err(value)),
+        (Some("flag"), check, "imports.shiki", Err(value)),
+        (Some("flag"), run, "bound.shiki", Err(bound)),
+        (Some("flag"), run, "plain.shiki", Ok("n=42\n")),
+        (Some("variable"), run, "value.shiki", Err(value)),
+        (Some("variable"), check, "bound.shiki", Err(bound)),
+    ];
+    if !cfg!(shiki_embedded_stage2) {
+        cases.extend([
+            (None, run, "value.shiki", Err(value)),
+            (None, check, "inside.shiki", Err(value)),
+            (None, check, "bound.shiki", Err(bound)),
+            (None, run, "plain.shiki", Ok("n=42\n")),
+        ]);
+    }
+    let one = |(selection, command, file, expected): &(_, &[&str], &str, Result<&str, &str>)| {
+        let mut cmd = shiki_cmd(dir.path(), None);
+        cmd.args(*command);
+        match selection {
+            Some("flag") => drop(cmd.args(["--frontend", "stage0"])),
+            Some(_) => drop(cmd.env("SHIKI_FRONTEND", "stage0")),
+            None => (),
+        }
+        let out = cmd.arg(file).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let fine = match expected {
+            Ok(text) => out.status.success() && stdout == *text,
+            Err(reason) => {
+                !out.status.success()
+                    && stdout.is_empty()
+                    && stderr.contains("SHK-B002")
+                    && stderr.contains(reason)
+            }
+        };
+        assert!(fine, "{selection:?} {command:?} {file}: {stdout}{stderr}");
+    };
+    // The emitter of a source tree interprets the compiler: seconds each.
+    for cases in cases.chunks(4) {
+        std::thread::scope(|s| {
+            for case in cases {
+                s.spawn(|| one(case));
+            }
+        });
+    }
+}
+
 #[test]
 fn generic_trait_bounds_alignment_and_operator_bound_exclusion() {
     let Some(stage) = stage2_bin() else {

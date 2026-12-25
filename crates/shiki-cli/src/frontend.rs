@@ -422,6 +422,17 @@ fn guidance() -> crate::stage2_detect::Guidance {
     }
 }
 
+/// The refusal of a program that Stage 0 cannot take, whatever its route.
+pub fn needs_distributed_cli(reason: &str) -> shiki_syntax::Diagnostic {
+    shiki_syntax::Diagnostic::new(
+        "SHK-B002",
+        shiki_syntax::Span::default(),
+        format!(
+            "this package uses Stage 2 syntax ({reason}), which requires the distributed Shiki CLI built with Stage 2 (not a Stage 0-only build)"
+        ),
+    )
+}
+
 /// Guard unmigrated or host-only commands (`lint`, `doc`, `debug`, `profile`,
 /// `fuzz`, `mcp`, `inspect`, `patch`, `--watch`, `--all`, etc.) so a
 /// `requires_stage2` package never falls through to the legacy Stage 0 checker.
@@ -443,13 +454,7 @@ pub fn guard_unmigrated_sources(
         .iter()
         .find_map(|(_, s)| crate::stage2_detect::stage0_only_reason(s, guidance()))
     {
-        return Err(Diagnostic::new(
-            "SHK-B002",
-            Span::default(),
-            format!(
-                "this package uses Stage 2 syntax ({reason}), which requires the distributed Shiki CLI built with Stage 2 (not a Stage 0-only build)"
-            ),
-        ));
+        return Err(needs_distributed_cli(reason));
     }
     Ok(())
 }
@@ -662,13 +667,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
                 return Some(crate::report(
                     &file.display().to_string(),
                     "",
-                    shiki_syntax::Diagnostic::new(
-                        "SHK-B002",
-                        shiki_syntax::Span::default(),
-                        format!(
-                            "this package uses Stage 2 syntax ({reason}), which requires the distributed Shiki CLI built with Stage 2 (not a Stage 0-only build)"
-                        ),
-                    ),
+                    needs_distributed_cli(reason),
                     json,
                 ));
             }
