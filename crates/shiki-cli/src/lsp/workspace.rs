@@ -31,12 +31,15 @@ pub(super) fn identity(p: &Path) -> PathBuf {
 }
 
 pub(super) fn path(url: &str) -> Option<PathBuf> {
-    if let Ok(p) = Url::parse(url).ok()?.to_file_path() {
+    let parsed = Url::parse(url).ok()?;
+    if parsed.scheme() == "file"
+        && let Ok(p) = parsed.to_file_path()
+    {
         return Some(identity(&p));
     }
     // Only the client can introduce a virtual document. Never synthesize
     // an editable path for a compiler-owned shiki-source URI.
-    if url.starts_with("shiki-source:") {
+    if parsed.scheme() == "shiki-source" {
         return None;
     }
     VIRTUAL
@@ -66,10 +69,12 @@ fn exports(source: &str) -> BTreeSet<String> {
     let mut depth = 0usize;
     let mut public = false;
     let mut declaration = false;
-    for token in shiki_syntax::lex_recovering(source).0 {
-        if matches!(token.kind, Kind::Trivia | Kind::Newline) {
-            continue;
-        }
+    let mut tokens = shiki_syntax::lex_recovering(source)
+        .0
+        .into_iter()
+        .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+        .peekable();
+    while let Some(token) = tokens.next() {
         let word = token.text(source);
         match word {
             "{" => depth += 1,
@@ -80,7 +85,14 @@ fn exports(source: &str) -> BTreeSet<String> {
                 declaration = false;
                 continue;
             }
-            "async" | "comptime" if public => continue,
+            "async" | "comptime" | "affine" | "linear" | "ghost" | "lemma" | "generator"
+                if public =>
+            {
+                continue;
+            }
+            "extern" if public && tokens.next_if(|t| t.text(source) == "\"C\"").is_some() => {
+                continue;
+            }
             "fn" | "const" | "struct" | "newtype" | "trait" | "type" | "enum" if public => {
                 public = false;
                 declaration = true;

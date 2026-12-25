@@ -132,8 +132,14 @@ impl Import {
     ) -> Option<Self> {
         let code = diagnostic["code"].as_str()?;
         let message = diagnostic["message"].as_str()?;
+        // Stage 2 can report the operator on a qualified call before it
+        // reports the missing module, e.g. helper.f(1) + helper.f(2).
+        let unknown_operand = code == "SHK-T001"
+            && message.starts_with("operator '")
+            && message.ends_with("' is not defined for _");
         if !(matches!(code, "SHK-N001" | "SHK-N002" | "SHK-N003")
             || message.contains("not an imported module")
+            || unknown_operand
             || (code == "SHK-T001"
                 && message.starts_with("no method ")
                 && message.ends_with(" on _")))
@@ -156,6 +162,9 @@ impl Import {
             at
         };
         let qualified = tokens.get(first + 1).is_some_and(|t| t.text(text) == ".");
+        if unknown_operand && !qualified {
+            return None;
+        }
         let qualifier = qualified.then(|| tokens[first].text(text).to_owned());
         let token = tokens.get(if qualified { first + 2 } else { first })?;
         if !intersects(
@@ -183,10 +192,14 @@ impl Import {
                         || i.alias.text == alias
                         || i.names.iter().any(|n| n.text == word || n.text == alias)
                 })
-                && !tokens
-                    .iter()
-                    .enumerate()
-                    .any(|(i, t)| i != first && t.kind == Kind::Ident && t.text(text) == alias)
+                && !tokens.iter().enumerate().any(|(i, t)| {
+                    // Other qualified uses and member names do not bind the alias.
+                    i != first
+                        && t.kind == Kind::Ident
+                        && t.text(text) == alias
+                        && (i == 0 || tokens[i - 1].text(text) != ".")
+                        && tokens.get(i + 1).is_none_or(|next| next.text(text) != ".")
+                })
         });
         Some(Self {
             candidates,

@@ -241,6 +241,38 @@ fn quick_fixes_import_public_exports_only() {
 }
 
 #[test]
+fn repeated_qualified_uses_need_only_one_module_import() {
+    for seed in [true, false] {
+        let Some(mut c) = client(seed) else { continue };
+        locked_project(c.dir.path());
+        c.write("src/helper.shiki", LIB);
+        let src = "fn main() { assert helper.twice(1) + helper.twice(2) == 6 }\n";
+        c.open(src);
+        let report = c.report(1);
+        let r = c.ask("codeAction", src, "helper", "");
+        let edits = &r["result"][0]["edit"]["documentChanges"][0]["edits"];
+        assert_eq!(edits.as_array().map(Vec::len), Some(1), "{report} {r}");
+        assert_eq!(edits[0]["newText"], "import helper\n");
+        c.finish();
+    }
+}
+
+#[test]
+fn auto_import_finds_public_affine_structs() {
+    let Some(mut c) = client(false) else { return };
+    locked_project(c.dir.path());
+    c.write("src/ledger.shiki", "pub affine struct Tx { pub id: Int }\n");
+    let src = "fn consume(tx: Tx) -> Int { tx.id }\n";
+    c.open(src);
+    let report = c.report(1);
+    let r = c.ask("codeAction", src, "Tx", "");
+    let edits = &r["result"][0]["edit"]["documentChanges"][0]["edits"];
+    assert_eq!(edits[0]["newText"], "import ledger\n", "{report} {r}");
+    assert_eq!(edits[1]["newText"], "ledger.Tx");
+    c.finish();
+}
+
+#[test]
 fn phase17_metadata_and_fixes_follow_current_utf16_snapshot() {
     let Some(mut c) = client(false) else { return };
     locked_project(c.dir.path());
@@ -480,7 +512,7 @@ fn shorthand_renames_preserve_the_field_even_when_another_field_has_the_new_name
 #[test]
 fn untitled_closure_rename_checks_capture_and_versions_compiler_fixes() {
     let Some(mut c) = client(false) else { return };
-    c.uri = "untitled:Untitled-1".into();
+    c.uri = "untitled:/path/new.shiki".into();
     let src = "fn f(x: Int) -> Int { let g = fn(y: Int) { x + y }; g(2) }\n";
     c.open(src);
     let report = c.report(1);
