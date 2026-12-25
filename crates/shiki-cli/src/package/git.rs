@@ -647,6 +647,47 @@ fn base_git_command(network_scheme: Option<&str>, auth: Option<&AuthContext>) ->
     cmd
 }
 
+/// Build a strictly read-only, zero-network, zero-write local `git` command.
+/// Used for inspecting and extracting objects from bare mirrors without ever
+/// triggering lazy promisor fetches, transport protocols, optional locks,
+/// auto-gc, commit-graph writes, or inherited trace log file writes.
+fn readonly_git_command() -> Command {
+    let mut cmd = base_git_command(None, None);
+    for (key, _) in env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_TRACE")
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "protocol.http.allow=never",
+            "-c",
+            "protocol.https.allow=never",
+            "-c",
+            "protocol.ssh.allow=never",
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "-c",
+            "remote.origin.promisor=false",
+            "-c",
+            "core.commitGraph=false",
+            "-c",
+            "gc.auto=0",
+        ]);
+    cmd
+}
+
 fn run_git(
     mut cmd: Command,
     auth: &AuthContext,
@@ -859,11 +900,19 @@ fn ensure_bare_repo(bare_dir: &Path, redactor: &AuthContext, file: &Path) -> Res
     Ok(())
 }
 
+fn is_bare_repo_dir(bare_dir: &Path) -> bool {
+    bare_dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && bare_dir
+            .join("HEAD")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+}
+
 fn has_commit(bare_dir: &Path, rev: &str) -> Option<String> {
-    if !bare_dir.join("HEAD").is_file() {
+    if !is_bare_repo_dir(bare_dir) {
         return None;
     }
-    let mut cmd = base_git_command(None, None);
+    let mut cmd = readonly_git_command();
     cmd.arg("-C").arg(bare_dir).args([
         "rev-parse",
         "--verify",
@@ -880,6 +929,50 @@ fn has_commit(bare_dir: &Path, rev: &str) -> Option<String> {
         .trim()
         .to_ascii_lowercase();
     is_full_sha(&sha).then_some(sha)
+}
+
+fn parse_show_ref(stdout: &[u8]) -> BTreeMap<String, String> {
+    let mut direct = BTreeMap::new();
+    let mut peeled = BTreeMap::new();
+    for line in String::from_utf8_lossy(stdout).lines() {
+        let Some((sha, reference)) = line.split_once(' ') else {
+            continue;
+        };
+        let sha = sha.trim().to_ascii_lowercase();
+        if !is_full_sha(&sha) {
+            continue;
+        }
+        let reference = reference.trim();
+        if let Some(base) = reference.strip_suffix("^{}") {
+            peeled.insert(base.to_owned(), sha);
+        } else {
+            direct.insert(reference.to_owned(), sha);
+        }
+    }
+    for (k, v) in peeled {
+        direct.insert(k, v);
+    }
+    direct
+}
+
+fn select_local_semver_tag(
+    bare_dir: &Path,
+    req: &VersionReq,
+    subdir: Option<&str>,
+) -> Option<(String, String)> {
+    if !is_bare_repo_dir(bare_dir) {
+        return None;
+    }
+    let mut cmd = readonly_git_command();
+    cmd.arg("-C")
+        .arg(bare_dir)
+        .args(["show-ref", "--tags", "-d"]);
+    let out = run_command_bounded(&mut cmd, LS_REMOTE_LIMIT, STDERR_LIMIT, TIMEOUT_LOCAL).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let refs = parse_show_ref(&out.stdout);
+    select_semver_tag(&refs, req, subdir)
 }
 
 fn fetch_ref_or_commit(
@@ -909,20 +1002,25 @@ fn fetch_ref_or_commit(
 
     let mut attempts: Vec<Vec<String>> = Vec::new();
     if let Some(r) = refspec {
+        let local_refspec = if r.starts_with("refs/tags/") {
+            format!("{r}:{r}")
+        } else {
+            r.to_owned()
+        };
         attempts.push(vec![
             "fetch".into(),
             "--no-tags".into(),
             "--depth=1".into(),
             "--".into(),
             url.into(),
-            r.into(),
+            local_refspec.clone(),
         ]);
         attempts.push(vec![
             "fetch".into(),
             "--no-tags".into(),
             "--".into(),
             url.into(),
-            r.into(),
+            local_refspec,
         ]);
     }
     if let Some(rev) = target_rev
@@ -993,6 +1091,84 @@ pub fn resolve_offline(spec: &GitSpec, project_root: &Path) -> Result<GitResolve
             spec.url
         )),
     ))
+}
+
+/// Resolve a locally identifiable `GitSpec` strictly from local bare mirror
+/// cache in read-only editor analysis mode (zero network, zero filesystem writes).
+pub fn resolve_readonly_cached(
+    spec: &GitSpec,
+    project_root: &Path,
+    alias: &str,
+    manifest_file: &Path,
+) -> Result<GitResolved> {
+    let redactor = AuthContext::redactor_only();
+    let safe_url = sanitize_terminal(&redactor.redact(&spec.url));
+    let bare_dir = bare_repo_path(project_root, &spec.url);
+
+    match &spec.selector {
+        GitSelector::Rev(rev) => {
+            if let Some(full) = has_commit(&bare_dir, rev) {
+                return Ok(GitResolved {
+                    url: spec.url.clone(),
+                    commit: full,
+                    tag: None,
+                    subdir: spec.subdir.clone(),
+                });
+            }
+            Err(error(
+                manifest_file,
+                format!(
+                    "git dependency '{alias}' ({safe_url} @ {rev}) is not cached locally and shiki.lock is absent; run shiki lock to fetch and pin it (read-only analysis does not access the network or write shiki.lock)"
+                ),
+            ))
+        }
+        GitSelector::Tag(tag) => {
+            if let Some(full) = has_commit(&bare_dir, &format!("refs/tags/{tag}")) {
+                return Ok(GitResolved {
+                    url: spec.url.clone(),
+                    commit: full,
+                    tag: Some(tag.clone()),
+                    subdir: spec.subdir.clone(),
+                });
+            }
+            Err(error(
+                manifest_file,
+                format!(
+                    "git dependency '{alias}' ({safe_url}, tag '{tag}') is not cached locally without shiki.lock; run shiki lock to fetch and pin it (read-only analysis does not access the network or write shiki.lock)"
+                ),
+            ))
+        }
+        GitSelector::Version(req) => {
+            if let Some((tag, commit)) =
+                select_local_semver_tag(&bare_dir, req, spec.subdir.as_deref())
+            {
+                return Ok(GitResolved {
+                    url: spec.url.clone(),
+                    commit,
+                    tag: Some(tag),
+                    subdir: spec.subdir.clone(),
+                });
+            }
+            Err(error(
+                manifest_file,
+                format!(
+                    "git dependency '{alias}' ({safe_url}, version '{req}') is not cached locally without shiki.lock; run shiki lock to fetch and pin it (read-only analysis does not access the network or write shiki.lock)"
+                ),
+            ))
+        }
+        GitSelector::Branch(branch) => Err(error(
+            manifest_file,
+            format!(
+                "git dependency '{alias}' ({safe_url}, branch '{branch}') cannot be uniquely identified without shiki.lock; run shiki lock to pin it (read-only analysis does not access the network or write shiki.lock)"
+            ),
+        )),
+        GitSelector::DefaultHead => Err(error(
+            manifest_file,
+            format!(
+                "git dependency '{alias}' ({safe_url}) cannot be uniquely identified without shiki.lock; run shiki lock to pin it (read-only analysis does not access the network or write shiki.lock)"
+            ),
+        )),
+    }
 }
 
 pub fn is_bundle_cached(project_root: &Path, sha256: &str) -> bool {
@@ -1206,7 +1382,7 @@ fn read_blob_bounded(
     if !is_full_sha(oid) {
         return Err(error(file, "invalid git blob object id"));
     }
-    let mut size_cmd = base_git_command(None, None);
+    let mut size_cmd = readonly_git_command();
     size_cmd
         .arg("-C")
         .arg(bare_dir)
@@ -1226,7 +1402,7 @@ fn read_blob_bounded(
     if size > limit {
         return Err(error(file, "git file exceeds size limit"));
     }
-    let mut blob_cmd = base_git_command(None, None);
+    let mut blob_cmd = readonly_git_command();
     blob_cmd
         .arg("-C")
         .arg(bare_dir)
@@ -1265,7 +1441,7 @@ fn extract_bundle_from_bare(
             prefix_paths.push(acc.clone());
         }
         for p in &prefix_paths {
-            let mut check = base_git_command(None, None);
+            let mut check = readonly_git_command();
             check
                 .arg("--literal-pathspecs")
                 .arg("-C")
@@ -1306,7 +1482,7 @@ fn extract_bundle_from_bare(
     let src_dir = format!("{prefix}src");
     let src_prefix = format!("{prefix}src/");
 
-    let mut ls_cmd = base_git_command(None, None);
+    let mut ls_cmd = readonly_git_command();
     ls_cmd
         .arg("--literal-pathspecs")
         .arg("-C")

@@ -253,7 +253,7 @@ impl Server {
         }
         for dir in entry.ancestors().skip(1) {
             if dir.join("shiki.toml").is_file() && entry.starts_with(dir.join("src")) {
-                let mut project = package::open(Some(dir))?;
+                let mut project = package::open_readonly(Some(dir))?;
                 project.entry = entry.to_owned();
                 return Ok(project);
             }
