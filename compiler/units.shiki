@@ -75,6 +75,12 @@ fn checked_si_dimensions() {
     assert power(d, 1).is_err()
     assert quantity(d).is_err()
   }
+  for sym in ["m", "s", "kg", "A", "K", "mol", "cd", "Hz", "N", "J", "W", "V", "F", "S", "H", "C", "Pa", "degC", "degF", "dK", "ohm", "Wh", "Ah", "d", "l"] {
+    assert reserved_symbol(sym)
+  }
+  for alias in ["km", "ms", "kWh", "lane"] {
+    assert !reserved_symbol(alias)
+  }
 }
 
 fn canonical(v: Array[Int]) -> String {
@@ -365,6 +371,11 @@ pub fn known(name: String) -> Bool {
   }
   }
   false
+}
+
+// Bare SI symbols and built-in unit names cannot be redefined as aliases.
+pub fn reserved_symbol(key: String) -> Bool {
+  symbol_name(key) != ""
 }
 
 // Wire units also accept SI symbols, including compact prefixes.

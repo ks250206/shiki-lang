@@ -160,6 +160,13 @@ pub fn dispatcher(checked: infer.Checked, files: Array[(String, String)], trace_
   Ok(core_bin.request(ir.Program { adts, ..program }, files, false))
 }
 
+@test
+fn unit_imports_do_not_break_test_scanners() {
+  let src = "import measures as u\nunit lane = 2 * u.km\n@test\nfn ok() {\n  let d: Quantity[F64, u.km] = Quantity[F64, lane](1.0)\n  assert d.value() > 0.0\n}\n"
+  assert !uses_parallel(src)
+  assert host_attribute(src) == ""
+}
+
 pub fn wasi_bench(checked: infer.Checked, files: Array[(String, String)], name: String, warmup: Int, iterations: Int, disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {
   let p = wasmgc.wasi_package(checked, true)?
   for f in p.functions {

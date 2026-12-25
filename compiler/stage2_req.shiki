@@ -197,18 +197,47 @@ pub fn lexical_reason(source: String) -> String {
   let mut kinds: Array[lexer.Kind] = []
   let mut starts: Array[Int] = []
   let mut ends: Array[Int] = []
+  let mut lines: Array[Int] = []
+  let mut end_lines: Array[Int] = []
+  let mut line = 0
   for tok in lexed.tokens {
-    if tok.kind == lexer.Kind.Trivia || tok.kind == lexer.Kind.Newline || tok.kind == lexer.Kind.Eof {
+    if tok.kind == lexer.Kind.Eof {
       continue
     }
-    words = words.push(lexer.text(lexed.source, tok))
+    let text = lexer.text(lexed.source, tok)
+    if tok.kind == lexer.Kind.Newline {
+      line += 1
+      continue
+    }
+    if tok.kind == lexer.Kind.Trivia {
+      for c in text.chars() {
+        if c == '\n' { line += 1 }
+      }
+      continue
+    }
+    let start_line = line
+    for c in text.chars() {
+      if c == '\n' { line += 1 }
+    }
+    words = words.push(text)
     kinds = kinds.push(tok.kind)
     starts = starts.push(tok.start)
     ends = ends.push(tok.end)
+    lines = lines.push(start_line)
+    end_lines = end_lines.push(line)
   }
   let n = words.len()
+  let mut brace_depth = 0
+  let mut paren_depth = 0
+  let mut bracket_depth = 0
   for i in 0..<n {
     let w = words[i]
+    if w == "{" { brace_depth += 1 }
+    else if w == "}" && brace_depth > 0 { brace_depth -= 1 }
+    else if w == "(" { paren_depth += 1 }
+    else if w == ")" && paren_depth > 0 { paren_depth -= 1 }
+    else if w == "[" { bracket_depth += 1 }
+    else if w == "]" && bracket_depth > 0 { bracket_depth -= 1 }
     if w == "derive" && i > 0 && words[i - 1] == "@" && i + 1 < n && words[i + 1] == "(" {
       let mut j = i + 2
       while j < n && words[j] != ")" {
@@ -279,8 +308,17 @@ pub fn lexical_reason(source: String) -> String {
     if w == "handle" && group_handler(words, kinds, i) {
       return "effect group handler"
     }
-    if w == "unit" && i + 2 < n && kinds[i + 1] == lexer.Kind.Ident && words[i + 2] == "=" {
-      return "user-defined SI unit"
+    if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && w == "unit" && i + 2 < n && kinds[i + 1] == lexer.Kind.Ident && words[i + 2] == "=" && lines[i] == lines[i + 1] && lines[i + 1] == lines[i + 2] {
+      let head = if i >= 4 && words[i - 4] == "pub" && words[i - 3] == "(" && words[i - 2] == "pkg" && words[i - 1] == ")" {
+        i - 4
+      } else if i >= 1 && words[i - 1] == "pub" {
+        i - 1
+      } else {
+        i
+      }
+      if head == 0 || lines[head] > end_lines[head - 1] || words[head - 1] == ";" || words[head - 1] == "}" {
+        return "user-defined SI unit"
+      }
     }
     if w == "dimension" && i + 1 < n && kinds[i + 1] == lexer.Kind.Ident {
       let prev = if i > 0 { words[i - 1] } else { "" }
@@ -1916,4 +1954,26 @@ fn affine_linear_newtype_and_oneshot_lexical_detection() {
   // Enum variant payload mentioning prelude Oneshot still requires Stage 2.
   assert lexical_reason("enum Holder { Wrap(Oneshot[Int]) }\nfn main() {}\n") == "standard one-shot wrapper"
   assert lexical_reason("import std.oneshot.{Oneshot}\nfn main() { let o = Oneshot(1)\n let _ = o.take() }\n") == "standard one-shot wrapper"
+}
+
+@test
+fn unit_lexical_detection_requires_top_level_single_line_declaration() {
+  for valid in [
+    "unit km = 1000 * Meter",
+    "pub unit km = 1000 * Meter",
+    "pub(pkg) unit km = 1000 * Meter",
+    "import measures\nunit lane = 2 * measures.km",
+    "unit a = Meter; unit b = Second",
+  ] {
+    assert lexical_reason(valid) == "user-defined SI unit"
+  }
+  for ignored in [
+    "x = unit\ny = 1",
+    "x = s.unit\ny = 1",
+    "fn f() {\n  let unit = 1\n  let mut x = 0\n  let mut y = 0\n  x = unit\n  y = 1\n}",
+    "struct S { unit: Int }\nfn f(s: S) {\n  let mut x = 0\n  let mut y = 0\n  x = s.unit\n  y = 1\n}",
+    "fn f() { unit x = 1 }",
+  ] {
+    assert lexical_reason(ignored) == ""
+  }
 }

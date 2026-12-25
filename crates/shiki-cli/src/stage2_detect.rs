@@ -20,22 +20,38 @@ struct TokenView<'a> {
     /// Whether it is the first token of its line.
     first: bool,
     text: &'a str,
+    line: usize,
+    end_line: usize,
 }
 
 fn lex_code(source: &str) -> Vec<TokenView<'_>> {
     let (tokens, _) = shiki_syntax::lex_recovering(source);
     let mut out = Vec::with_capacity(tokens.len());
     let mut first = true;
+    let mut line = 0usize;
     for t in tokens {
         let text = t.text(source);
         if matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof) {
             first |= text.contains('\n');
+            if t.kind == Kind::Newline || text.contains('\n') {
+                line += text
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count()
+                    .max(usize::from(t.kind == Kind::Newline));
+            }
             continue;
+        }
+        let start_line = line;
+        if text.contains('\n') {
+            line += text.bytes().filter(|&b| b == b'\n').count();
         }
         out.push(TokenView {
             kind: t.kind,
             start: t.span.start,
             end: t.span.end,
+            line: start_line,
+            end_line: line,
             first,
             text,
         });
@@ -323,8 +339,20 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
         }
         idx += 1;
     }
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     for i in 0..n {
         let w = tokens[i].text;
+        match w {
+            "{" => brace_depth += 1,
+            "}" => brace_depth = brace_depth.saturating_sub(1),
+            "(" => paren_depth += 1,
+            ")" => paren_depth = paren_depth.saturating_sub(1),
+            "[" => bracket_depth += 1,
+            "]" => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
         if w == "struct" && i + 2 < n {
             let open = if tokens[i + 2].text == "[" {
                 bracketed(tokens, i + 2).1 + 1
@@ -433,12 +461,34 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
         if w == "handle" && group_handler(tokens, i) {
             return Some("effect group handler");
         }
-        if w == "unit"
+        if brace_depth == 0
+            && paren_depth == 0
+            && bracket_depth == 0
+            && w == "unit"
             && i + 2 < n
             && tokens[i + 1].kind == Kind::Ident
             && tokens[i + 2].text == "="
+            && tokens[i].line == tokens[i + 1].line
+            && tokens[i + 1].line == tokens[i + 2].line
         {
-            return Some("user-defined SI unit");
+            let head = if i >= 4
+                && tokens[i - 4].text == "pub"
+                && tokens[i - 3].text == "("
+                && tokens[i - 2].text == "pkg"
+                && tokens[i - 1].text == ")"
+            {
+                i - 4
+            } else if i >= 1 && tokens[i - 1].text == "pub" {
+                i - 1
+            } else {
+                i
+            };
+            let at_item_start = head == 0
+                || tokens[head].line > tokens[head - 1].end_line
+                || matches!(tokens[head - 1].text, ";" | "}");
+            if at_item_start {
+                return Some("user-defined SI unit");
+            }
         }
         if w == "dimension" && i + 1 < n && tokens[i + 1].kind == Kind::Ident {
             let prev = i.checked_sub(1).map_or("", |k| tokens[k].text);
@@ -2819,6 +2869,32 @@ fn main() {
             lexical_requires_stage2("fn f(x: Quantity[F32, Meter]) {}"),
             Some("non-F64 Quantity type")
         );
+        for valid_unit in [
+            "unit km = 1000 * Meter",
+            "pub unit km = 1000 * Meter",
+            "pub(pkg) unit km = 1000 * Meter",
+            "import measures\nunit lane = 2 * measures.km",
+            "unit a = Meter; unit b = Second",
+        ] {
+            assert_eq!(
+                lexical_requires_stage2(valid_unit),
+                Some("user-defined SI unit"),
+                "{valid_unit}"
+            );
+        }
+        for not_unit_decl in [
+            "x = unit\ny = 1",
+            "x = s.unit\ny = 1",
+            "fn f() {\n  let unit = 1\n  let mut x = 0\n  let mut y = 0\n  x = unit\n  y = 1\n}",
+            "struct S { unit: Int }\nfn f(s: S) {\n  let mut x = 0\n  let mut y = 0\n  x = s.unit\n  y = 1\n}",
+            "fn f() { unit x = 1 }",
+        ] {
+            assert_eq!(
+                lexical_requires_stage2(not_unit_decl),
+                None,
+                "{not_unit_decl}"
+            );
+        }
     }
 
     /// The same tables as `compiler/stage2_req.shiki`.

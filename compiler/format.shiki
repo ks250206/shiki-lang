@@ -213,7 +213,7 @@ pub fn format_tree(source: String, tree: ast.Tree) -> Result[String, Diagnostic]
     if stack.is_empty() && !comment {
       record = match w {
         "struct" => true,
-        "fn" | "async" | "generator" | "enum" | "trait" | "impl" | "const" | "type" | "newtype" | "effect" | "macro" | "ghost" | "lemma" | "theorem" | "axiom" | "extern" | "import" | "@" => false,
+        "fn" | "async" | "generator" | "enum" | "trait" | "impl" | "const" | "unit" | "type" | "newtype" | "effect" | "macro" | "ghost" | "lemma" | "theorem" | "axiom" | "extern" | "import" | "@" => false,
         _ => record,
       }
     }

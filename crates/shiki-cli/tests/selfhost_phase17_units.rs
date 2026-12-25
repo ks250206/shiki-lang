@@ -2,12 +2,15 @@
 //! the import cache and direct execution on all four Core targets.
 #![cfg(not(target_family = "wasm"))]
 
-use serde_json::Value;
+use lsp_server::Message;
+use serde_json::{Value, json};
 use std::{
     fs,
+    io::{BufReader, Write},
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
+use url::Url;
 
 const MEASURES: &str = r#"module measures
 pub unit km = 1000 * Meter
@@ -254,8 +257,11 @@ fn rejects_invalid_units_before_execution() {
             "unit X = Meter\nfn f(x: Quantity[F64, Unknown]) {}",
             "unknown SI",
         ),
-        ("unit A = 2 * B; unit B = 2 * A", "cyclic unit"),
-        ("unit A = A", "cyclic unit"),
+        (
+            "unit LoopA = 2 * LoopB; unit LoopB = 2 * LoopA",
+            "cyclic unit",
+        ),
+        ("unit SelfLoop = SelfLoop", "cyclic unit"),
         ("unit X = 0 * Second", "positive finite"),
         ("unit X = -1 * Meter", "positive finite"),
         ("unit X = NaN * Meter", "positive finite"),
@@ -265,12 +271,34 @@ fn rejects_invalid_units_before_execution() {
         ("unit X = 1e-320 * Angstrom", "outside F64"),
         ("unit X = Meter; unit X = Second", "duplicate"),
         ("unit Meter = Second", "shadowed"),
+        ("unit m = 2 * Second", "shadowed"),
+        ("unit s = 2 * Meter", "shadowed"),
+        ("unit kg = 2 * Gram", "shadowed"),
+        ("unit J = 2 * Watt", "shadowed"),
+        ("unit K = 2 * Second", "shadowed"),
+        ("unit degC = 2 * Kelvin", "shadowed"),
+        ("unit A = 2 * Meter", "shadowed"),
+        ("unit ohm = 2 * Ohm", "shadowed"),
+        ("unit Huge = Meter ^ 32768", "16-bit exponent"),
+        ("unit Huge = Meter ^ -32769", "16-bit exponent"),
+        (
+            "unit Over = Meter ^ 20000 * Meter ^ 20000",
+            "dimension exponent overflow",
+        ),
+        (
+            "unit Big = Meter ^ 20000; unit Bigger = Big * Big",
+            "dimension exponent overflow",
+        ),
+        (
+            "unit Big = Meter ^ 20000; unit Bigger = Big ^ 2",
+            "16-bit exponent",
+        ),
         ("unit X = Second\nstruct X {}", "conflicting"),
         ("import measures.{km}\nunit km = Second", "shadowed"),
         ("import measures.{hidden}", "private"),
-        ("unit C = Celsius", "offset"),
-        ("unit F = 2 * Fahrenheit", "offset"),
-        ("unit C = Kelvin + 273.15", "offset"),
+        ("unit TempC = Celsius", "offset"),
+        ("unit TempF = 2 * Fahrenheit", "offset"),
+        ("unit TempC = Kelvin + 273.15", "offset"),
         (
             "unit km = Kilo[Meter]\nfn f() { let _ = Quantity[F64, km](1.0) + Quantity[F64, Second](1.0) }",
             "SHK-T010",
@@ -411,4 +439,445 @@ fn main() effects { Console } {
     for disable in ["none", "escape-analysis"] {
         assert_eq!(direct(dir, "native", disable).stdout, expected);
     }
+}
+
+#[test]
+fn edition_unit_identifier_does_not_trigger_stage2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = r#"struct Rec { unit: Int }
+fn main() effects { Console } {
+  let unit = 10
+  let s = Rec { unit: 20 }
+  let mut x = 0
+  let mut y = 0
+  x = unit
+  y = 1
+  println(x + y)
+  x = s.unit
+  y = 1
+  println(x + y)
+}
+"#;
+    fs::write(dir.join("main.shiki"), source).unwrap();
+    let stage0 = success(
+        cli(dir)
+            .env("SHIKI_FRONTEND", "stage0")
+            .args(["run", "main.shiki"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(stage0.stdout, b"11\n21\n");
+    if let Some(mut cmd) = stage2(dir) {
+        let legacy = success(
+            cmd.args(["run", "main.shiki", "--pipeline", "legacy"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(legacy.stdout, b"11\n21\n");
+    }
+}
+
+#[test]
+fn tools_accept_imported_and_derived_units() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    if stage2(dir).is_none() {
+        return;
+    }
+    let measures = "module measures\npub unit km = 1000 * Meter\n";
+    let main_src = r#"import measures as u
+unit lane = 2 * u.km
+
+fn double_km(d: Quantity[F64, u.km]) -> F64 {
+  d.to(lane)
+}
+
+@test
+fn lane_is_two_km() {
+  let d = Quantity[F64, u.km](4.0)
+  assert double_km(d) == 2.0
+}
+
+fn main() {}
+"#;
+    fs::write(dir.join("measures.shiki"), measures).unwrap();
+    fs::write(dir.join("main.shiki"), main_src).unwrap();
+
+    // 1. shiki fmt --check
+    success(
+        stage2(dir)
+            .unwrap()
+            .args(["fmt", "--check", "main.shiki"])
+            .output()
+            .unwrap(),
+    );
+
+    // 2. shiki test
+    let test_out = success(
+        stage2(dir)
+            .unwrap()
+            .args(["test", "main.shiki", "--format=json"])
+            .output()
+            .unwrap(),
+    );
+    let report: Value = serde_json::from_slice(&test_out.stderr).unwrap();
+    assert_eq!(report["passed"], 1, "{report}");
+
+    // 3. shiki module-info
+    let mi_payload = json!({
+        "schemaVersion": 1,
+        "modules": [{ "path": "main.shiki", "source": main_src }],
+    })
+    .to_string();
+    let mut mi_child = stage2(dir)
+        .unwrap()
+        .arg("module-info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    mi_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(mi_payload.as_bytes())
+        .unwrap();
+    let mi_out = success(mi_child.wait_with_output().unwrap());
+    let mi_json: Value = serde_json::from_slice(&mi_out.stdout).unwrap();
+    assert_eq!(mi_json["ok"], true, "{mi_json}");
+
+    // 4. shiki analysis
+    let an_payload = json!({
+        "schemaVersion": 1,
+        "documentVersion": 1,
+        "graphGeneration": 1,
+        "modules": [
+            { "key": "@", "path": "main.shiki", "source": main_src },
+            { "key": "measures", "path": "measures.shiki", "source": measures },
+        ],
+    })
+    .to_string();
+    let mut an_child = stage2(dir)
+        .unwrap()
+        .arg("analysis")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    an_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(an_payload.as_bytes())
+        .unwrap();
+    let an_out = success(an_child.wait_with_output().unwrap());
+    let an_json: Value = serde_json::from_slice(&an_out.stdout).unwrap();
+    assert_eq!(
+        an_json["diagnostics"].as_array().unwrap().len(),
+        0,
+        "{an_json}"
+    );
+
+    // 5. Stage 2 LSP (`compiler/lsp.shiki`) when an external Stage 2 binary is provided
+    if let Some(exe) =
+        std::env::var_os("SHIKI_TEST_STAGE2").or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"))
+    {
+        let measures_uri = Url::from_file_path(dir.join("measures.shiki"))
+            .unwrap()
+            .to_string();
+        let main_uri = Url::from_file_path(dir.join("main.shiki"))
+            .unwrap()
+            .to_string();
+        let mut lsp_child = Command::new(fs::canonicalize(exe).unwrap())
+            .current_dir(dir)
+            .env("SHIKI_CACHE_DIR", dir.join("cache"))
+            .arg("lsp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = lsp_child.stdin.take().unwrap();
+        for mut msg in [
+            json!({"id": 1, "method": "initialize", "params": {}}),
+            json!({"method": "initialized", "params": {}}),
+            json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": measures_uri, "text": measures, "version": 1}}}),
+            json!({"method": "textDocument/didOpen", "params": {"textDocument": {"uri": main_uri, "text": main_src, "version": 1}}}),
+            json!({"id": 2, "method": "shutdown", "params": null}),
+            json!({"method": "exit"}),
+        ] {
+            msg["jsonrpc"] = json!("2.0");
+            let body = msg.to_string();
+            write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        }
+        drop(stdin);
+        let mut stdout = BufReader::new(lsp_child.stdout.take().unwrap());
+        let mut diags: Option<Vec<Value>> = None;
+        while let Some(msg) = Message::read(&mut stdout).unwrap() {
+            let val = serde_json::to_value(msg).unwrap();
+            if val["method"] == "textDocument/publishDiagnostics"
+                && val["params"]["uri"] == main_uri
+            {
+                diags = Some(val["params"]["diagnostics"].as_array().unwrap().clone());
+            }
+        }
+        assert!(lsp_child.wait().unwrap().success());
+        let published = diags.expect("LSP should publish diagnostics for main.shiki");
+        let errs: Vec<&Value> = published.iter().filter(|d| d["severity"] == 1).collect();
+        assert!(errs.is_empty(), "unexpected LSP errors: {errs:?}");
+    }
+}
+
+#[test]
+fn derived_imported_unit_preserves_specialize_and_instantiated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    if stage2(dir).is_none() {
+        return;
+    }
+    fs::write(dir.join("measures.shiki"), MEASURES).unwrap();
+    let four_target_source = r#"import measures.{km}
+unit lane = 2 * km
+
+trait Show[T] {
+  fn show(self: Self, x: T) -> String
+  fn tag(self: Self, x: T) -> String { self.show(x) }
+}
+
+struct Boxed { d: Quantity[F64, lane] }
+
+impl Show[Int] for Boxed {
+  fn show(self: Self, x: Int) -> String { f"{self.d.to(km)}:{x}" }
+}
+
+fn render(v: dyn Show[Int]) -> String { v.tag(3) }
+
+fn main() effects { Console } {
+  let b = Boxed { d: Quantity[F64, lane](1.5) }
+  println(render(b))
+  println(b.tag(4))
+}
+"#;
+    fs::write(dir.join("main.shiki"), four_target_source).unwrap();
+    let expected = b"3:3\n3:4\n";
+    for target in ["interpreter", "native", "wasm-gc", "js"] {
+        assert_eq!(direct(dir, target, "none").stdout, expected, "{target}");
+    }
+
+    // Native runs both `specialize_with` (closed `dyn Show[Int]`) and
+    // `instantiated` (blanket impls + multi-instance generic trait defaults).
+    let native_source = r#"import measures.{km}
+unit lane = 2 * km
+
+trait Show[T] {
+  fn show(self: Self, x: T) -> String
+  fn tag(self: Self, x: T) -> String { self.show(x) }
+}
+
+trait Get[T] {
+  fn get(self: Self) -> T
+  fn pair(self: Self, x: T) -> Array[T] { [self.get(), x] }
+}
+
+trait Mark {
+  fn mark(self: Self) -> Int
+}
+
+trait Wrap {
+  fn wrap(self: Self) -> Int
+}
+
+impl[T: Mark] Wrap for T {
+  fn wrap(self: Self) -> Int { self.mark() + 10 }
+}
+
+struct Boxed { d: Quantity[F64, lane] }
+struct Label { text: String }
+
+impl Show[Int] for Boxed {
+  fn show(self: Self, x: Int) -> String { f"{self.d.to(km)}:{x}" }
+}
+
+impl Get[Int] for Boxed {
+  fn get(self: Self) -> Int { self.d.to(km).to_int().unwrap() }
+}
+
+impl Get[String] for Label {
+  fn get(self: Self) -> String { self.text }
+}
+
+impl Mark for Boxed {
+  fn mark(self: Self) -> Int { self.d.to(km).to_int().unwrap() }
+}
+
+fn render(v: dyn Show[Int]) -> String { v.tag(3) }
+
+fn main() effects { Console } {
+  let b = Boxed { d: Quantity[F64, lane](1.5) }
+  let l = Label { text: "ok" }
+  println(render(b))
+  println(b.pair(4))
+  println(l.pair("go"))
+  println(b.wrap())
+}
+"#;
+    fs::write(dir.join("main.shiki"), native_source).unwrap();
+    assert_eq!(
+        direct(dir, "native", "none").stdout,
+        b"3:3\n[3, 4]\n[\"ok\", \"go\"]\n13\n"
+    );
+}
+
+#[test]
+fn local_shadowing_of_unit_module_alias() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    if stage2(dir).is_none() {
+        return;
+    }
+    fs::write(dir.join("measures.shiki"), MEASURES).unwrap();
+    let source = r#"import measures as u
+import measures.{ms}
+struct Rec { km: Int }
+struct Other {}
+impl Other {
+  fn to(self: Self, n: Int) -> Int { n * 10 }
+}
+fn from_param(u: Rec) -> Int {
+  Other {}.to(u.km)
+}
+fn from_selective(ms: Int) -> Int {
+  Other {}.to(ms)
+}
+fn from_let() -> Int {
+  let ms = 3
+  Other {}.to(ms)
+}
+fn main() effects { Console } {
+  println(from_param(Rec { km: 7 }))
+  println(from_selective(4))
+  println(from_let())
+  println(Quantity[F64, u.km](2.5).to(u.km))
+  println(Quantity[F64, ms](250.0).to(ms))
+}
+"#;
+    fs::write(dir.join("main.shiki"), source).unwrap();
+    assert_eq!(
+        direct(dir, "interpreter", "none").stdout,
+        b"70\n40\n30\n2.5\n250\n"
+    );
+}
+
+#[test]
+fn package_visibility_for_unit_aliases_across_packages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dep = tmp.path().join("dep");
+    let app = tmp.path().join("app");
+    if stage2(tmp.path()).is_none() {
+        return;
+    }
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        dep.join("shiki.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/units_mod.shiki"),
+        "module units_mod\npub unit pub_km = 1000 * Meter\npub(pkg) unit pkg_km = 500 * Meter\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.shiki"),
+        "module lib\nimport units_mod.{pkg_km}\npub import units_mod.{pub_km}\npub fn half_km(n: F64) -> Quantity[F64, Meter] { Quantity[F64, pkg_km](n) }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("shiki.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    )
+    .unwrap();
+
+    // Same-package pub(pkg) unit works inside dep, and pub unit works across packages.
+    fs::write(
+        app.join("src/main.shiki"),
+        "import dep as d\nfn main() effects { Console } {\n  println(d.half_km(3.0))\n  println(Quantity[F64, d.pub_km](2.0))\n}\n",
+    )
+    .unwrap();
+    let ok = success(
+        stage2(&app)
+            .unwrap()
+            .args(["run", "src/main.shiki", "--pipeline", "core"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(ok.stdout, b"1500 Meter\n2000 Meter\n");
+
+    // Cross-package selective import of pub(pkg) unit fails with SHK-N004.
+    fs::write(
+        app.join("src/main.shiki"),
+        "import dep.units_mod.{pkg_km}\nfn main() { let _ = Quantity[F64, pkg_km](1.0) }\n",
+    )
+    .unwrap();
+    let sel_err = stage2(&app)
+        .unwrap()
+        .args(["check", "src/main.shiki"])
+        .output()
+        .unwrap();
+    let sel_stderr = String::from_utf8_lossy(&sel_err.stderr);
+    assert!(
+        !sel_err.status.success()
+            && sel_stderr.contains("SHK-N004")
+            && sel_stderr.contains("pub(pkg)"),
+        "{sel_err:?}"
+    );
+
+    // Cross-package qualified use of pub(pkg) unit fails with SHK-T010.
+    fs::write(
+        app.join("src/main.shiki"),
+        "import dep.units_mod as u\nfn main() { let _ = Quantity[F64, u.pkg_km](1.0) }\n",
+    )
+    .unwrap();
+    let qual_err = stage2(&app)
+        .unwrap()
+        .args(["check", "src/main.shiki"])
+        .output()
+        .unwrap();
+    let qual_stderr = String::from_utf8_lossy(&qual_err.stderr);
+    assert!(
+        !qual_err.status.success() && qual_stderr.contains("SHK-T010"),
+        "{qual_err:?}"
+    );
+}
+
+#[test]
+fn js_core_reports_failing_assert_in_quantity_program() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    if stage2(dir).is_none() {
+        return;
+    }
+    fs::write(
+        dir.join("main.shiki"),
+        "unit km = 1000 * Meter\nfn main() {\n  let d = Quantity[F64, km](1.0)\n  assert d.to(Meter) == 999.0\n}\n",
+    )
+    .unwrap();
+    let trace = dir.join("trace.jsonl");
+    let out = stage2(dir)
+        .unwrap()
+        .env("SHIKI_PIPELINE_TRACE", &trace)
+        .args(["run", "main.shiki", "--target", "js", "--pipeline", "core"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("SHK-R003"), "{out:?}");
+    let row: Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+    assert_eq!(row["frontend"], "stage2", "{row}");
+    assert_eq!(row["actualRoute"], "core", "{row}");
+    assert_eq!(row["target"], "js", "{row}");
 }

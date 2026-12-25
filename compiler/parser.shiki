@@ -41,6 +41,7 @@ struct Input {
   const_names: Set[String],
   units: Set[String],
   measures: Map[String, ast.UnitAlias],
+  resolve_units: Bool,
   owner: String,
   owner_args: Array[TypeExpr],
   breaks: Map[Int, Int],
@@ -56,9 +57,21 @@ fn closer(w: String) -> String {
   match w { "<field>" => "</field>", "(" => ")", "[" => "]", "{" => "}", _ => "" }
 }
 
-fn prepare(l: Lexed) -> Input { prepare_with(l, Map.new()) }
+fn prepare(l: Lexed) -> Input { prepare_structural(l).0 }
 
-fn prepare_with(l: Lexed, measures: Map[String, ast.UnitAlias]) -> Input {
+fn prepare_units(l: Lexed, measures: Map[String, ast.UnitAlias]) -> Input {
+  let (base, declarations) = prepare_structural(l)
+  let p = Input { measures, resolve_units: true, ..base }
+  if declarations.is_empty() || !p.errors.is_empty() {
+    return p
+  }
+  match define_units(p, declarations) {
+    Ok(table) => Input { measures: table, ..p },
+    Err(d) => Input { errors: p.errors.push(d), ..p },
+  }
+}
+
+fn prepare_structural(l: Lexed) -> (Input, Array[Int]) {
   let mut ts: Array[Token] = []
   let mut w: Array[String] = []
   let reserved = lexer.reserved()
@@ -141,7 +154,18 @@ fn prepare_with(l: Lexed, measures: Map[String, ast.UnitAlias]) -> Input {
     if level == 0 && (word == "struct" || word == "enum" || word == "type" || word == "newtype") { declared = declared.insert(w[i + 1]) }
     if level == 0 && word == "newtype" { newtypes = newtypes.insert(w[i + 1]) }
     if level == 0 && word == "unit" && names[i + 1] && i + 2 < w.len() && w[i + 2] == "=" {
-      declarations = declarations.push(i + 1)
+      let mut prev = i
+      while prev > 0 && w[prev - 1] == "\n" { prev -= 1 }
+      let head = if prev >= 4 && w[prev - 4] == "pub" && w[prev - 3] == "(" && w[prev - 2] == "pkg" && w[prev - 1] == ")" {
+        prev - 4
+      } else if prev >= 1 && w[prev - 1] == "pub" {
+        prev - 1
+      } else {
+        i
+      }
+      if head == 0 || w[head - 1] == "\n" || w[head - 1] == ";" || w[head - 1] == "}" {
+        declarations = declarations.push(i + 1)
+      }
     }
     if level == 0 && word == "enum" && i + 2 < w.len() {
       let open = if w[i + 2] == "[" { close[i + 2] + 1 } else { i + 2 }
@@ -201,14 +225,8 @@ fn prepare_with(l: Lexed, measures: Map[String, ast.UnitAlias]) -> Input {
     if opening(word) || ts[i].kind == Kind.FStart { level += 1 }
     else if level > 0 && (ts[i].kind == Kind.FEnd || word == "}" || word == ")" || word == "]") { level -= 1 }
   }
-  let p = Input { measures, concrete: true, deriving: false, source: l.source, ts, w, names, close, open, errors, payloads, positional, newtypes, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
-  if declarations.is_empty() || !errors.is_empty() {
-    return p
-  }
-  match define_units(p, declarations) {
-    Ok(table) => Input { measures: table, ..p },
-    Err(d) => Input { errors: errors.push(d), ..p },
-  }
+  let p = Input { measures: Map.new(), resolve_units: false, concrete: true, deriving: false, source: l.source, ts, w, names, close, open, errors, payloads, positional, newtypes, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
+  (p, declarations)
 }
 
 // `effect group IO = { ... }`, with `effect` at `i`. `group` is no keyword.
@@ -1028,7 +1046,7 @@ fn define_units(p: Input, declarations: Array[Int]) -> Result[Map[String, ast.Un
   let mut sites: Map[String, Int] = Map.new()
   for i in declarations {
     let key = p.w[i]
-    if sites.contains_key(key) || ["inf", "infinity", "nan"].contains(key.to_lower()) || si.known(key) || si.prefix(key.to_lower()) != None || p.imported.contains(key) || p.aliases.contains(key) || p.measures.contains_key(key) {
+    if sites.contains_key(key) || ["inf", "infinity", "nan"].contains(key.to_lower()) || si.known(key) || si.reserved_symbol(key) || si.prefix(key.to_lower()) != None || p.imported.contains(key) || p.aliases.contains(key) || p.measures.contains_key(key) {
       return Err(unit_error(p, i, "duplicate or shadowed SI unit '" + key + "'"))
     }
     sites = sites.insert(key, i)
@@ -1109,11 +1127,11 @@ fn starts_unit(p: Input, start: Int) -> Bool {
   }
   let key = p.w[i]
   let next = p.w[i + 1]
-  if next == "." && i + 2 < p.w.len() {
-    return p.measures.contains_key(key + "." + p.w[i + 2])
-  }
   if p.locals.contains(key) {
     return false
+  }
+  if next == "." && i + 3 < p.w.len() {
+    return [")", "*", "/", "^", ","].contains(p.w[i + 3]) && p.measures.contains_key(key + "." + p.w[i + 2])
   }
   if next == "[" { si.prefix(key.to_lower()) != None } else { [")", "*", "/", "^", ","].contains(next) && (si.known(key) || p.measures.contains_key(key)) }
 }
@@ -1198,7 +1216,7 @@ pub fn wire_unit_spec(raw: String) -> Result[(String, F64, F64), String] {
     } else { token += mark }
     index += 1
   }
-  let p = prepare(lexer.lex(words.join(" ")))
+  let p = Input { resolve_units: true, ..prepare(lexer.lex(words.join(" "))) }
   if !p.errors.is_empty() {
     return Err("expected ')' in unit expression")
   }
@@ -1248,7 +1266,13 @@ fn unit_syntax(p: Input, a: Int, depth: Int) -> Parsed {
         return invalid(p, i, "expected identifier")
       }
       let key = measure_key(p, i)
-      let valid = if p.w[i + 1] == "[" { si.prefix(key.to_lower()) != None } else { si.known(key) || p.measures.contains_key(key) }
+      let valid = if p.w[i + 1] == "[" {
+        si.prefix(key.to_lower()) != None
+      } else if p.resolve_units {
+        si.known(key) || p.measures.contains_key(key)
+      } else {
+        true
+      }
       if !valid {
         let d = Diagnostic { code: "SHK-T010", ..error(p.ts[i], "unknown SI unit or prefix") }
         return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", i, i + 1) }], pos: i }
@@ -1278,9 +1302,11 @@ fn unit_syntax(p: Input, a: Int, depth: Int) -> Parsed {
     if p.w[i] != "*" && p.w[i] != "/" { break }
     i += 1
   }
-  let u = unit(p, a, i)
-  if u.issue != "" {
-    return unit_failure(p, u.at, u.issue)
+  if p.resolve_units {
+    let u = unit(p, a, i)
+    if u.issue != "" {
+      return unit_failure(p, u.at, u.issue)
+    }
   }
   Parsed { nodes: [], pos: i }
 }
@@ -1632,12 +1658,14 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       }
       if p.w[end + 1] == "." && p.w[end + 2] != "from_csv" {
         let method = p.w[end + 2]
-        let value = unit(p, i + 3, end)
         let prefix = if method.starts_with("from_") { si.prefix(method.substring(5, method.len()).unwrap()) } else { None }
         if let Some((factor, _)) = prefix {
-          let scale = factor * value.scale
-          if value.offset != 0.0 || !scale.is_finite() || scale <= 0.0 {
-            return unit_failure(p, end + 2, "invalid SI input prefix")
+          if p.resolve_units {
+            let value = unit(p, i + 3, end)
+            let scale = factor * value.scale
+            if value.offset != 0.0 || !scale.is_finite() || scale <= 0.0 {
+              return unit_failure(p, end + 2, "invalid SI input prefix")
+            }
           }
         } else {
           let d = Diagnostic { code: "SHK-T010", ..error(p.ts[end + 2], "unknown SI input prefix") }
@@ -2340,10 +2368,14 @@ fn modifier(w: String) -> Bool {
   }
 }
 
+fn unit_declaration(p: Input, i: Int) -> Bool {
+  p.w[i] == "unit" && i + 2 < p.w.len() && p.names[i + 1] && p.w[i + 2] == "=" && !p.breaks.contains_key(i + 1) && !p.breaks.contains_key(i + 2)
+}
+
 fn synchronize(p: Input, start: Int) -> Int {
   let mut i = start + 1
   // Recovery must not mistake an attribute for a template declaration.
-  while i < p.ts.len() - 1 && (declaration(p.w[i]) == "" || p.w[i] == "derive" && p.w[i - 1] == "@") && !modifier(p.w[i]) && handle_kind(p, i) == "" && p.w[i] != "@" { i += 1 }
+  while i < p.ts.len() - 1 && (p.w[i] == "unit" && !unit_declaration(p, i) || declaration(p.w[i]) == "" || p.w[i] == "derive" && p.w[i - 1] == "@") && !modifier(p.w[i]) && handle_kind(p, i) == "" && p.w[i] != "@" { i += 1 }
   i
 }
 
@@ -3654,7 +3686,11 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
     if p.w[i] != "=" || !h.attrs.is_empty() || h.asynchronous {
       return invalid(p, i, "expected unit Name = [factor *] expression")
     }
-    return Parsed { nodes, pos: until(p, i + 1, b, ["\n", ";"]) }
+    let stop = until(p, i + 1, b, ["\n", ";"])
+    if i + 1 >= stop {
+      return invalid(p, i + 1, "expected SI unit expression")
+    }
+    return Parsed { nodes, pos: stop }
   }
   if kind == "Module" || kind == "Import" {
     // `header` in crates/shiki-syntax/src/parser.rs.
@@ -5912,49 +5948,26 @@ fn shared_tags(p: Input, nodes: Array[Node]) -> Set[String] {
 
 // The standalone syntax API exposes the traditional built-in impl trees.
 // Package loading defers all method generation until imports are linked.
-pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_mode(source, [], Map.new(), true) }
+pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_input(source, [], false, Map.new(), true) }
 
 // `implicit` lists imports that the text does not write: (alias, path).
+// Context-free syntax parsing accepts well-formed unit paths structurally;
+// `resolve` validates and lowers unit expressions via `parse_units`.
 pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] {
-  parse_units(source, implicit, Map.new())
+  parse_input(source, implicit, false, Map.new(), false)
 }
 
-// A unit may need an imported scale before its syntax can be lowered. Keep
-// only a checked header for DFS in that case. Never type-check this stub.
 pub fn discover(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] {
-  let d = match parse_with(source, implicit) { Ok(tree) => return Ok(tree), Err(d) => d }
-  if d.code != "SHK-T010" || !source.contains("import") {
-    return Err(d)
-  }
-  let p = prepare(lexer.lex(source))
-  let end = p.ts.len() - 1
-  let mut i = 0
-  while i < end {
-    if sep(p.w[i]) { i += 1
-      continue
-    }
-    let h = prefix(p, i, end)
-    if !["module", "import"].contains(p.w[h.next]) { break }
-    let item = read_item(p, h, end, 0)
-    if item.pos <= i || has_failure(item.nodes) {
-      return Err(d)
-    }
-    i = item.pos
-  }
-  let header = parse_with(lexer.excerpt(p.source, 0, p.ts[i].start), implicit)?
-  if header.imports.is_empty() {
-    return Err(d)
-  }
-  Ok(Program { deferred_units: true, ..header })
+  parse_with(source, implicit)
 }
 
 pub fn parse_units(source: String, implicit: Array[(String, String)], measures: Map[String, ast.UnitAlias]) -> Result[Program, Diagnostic] {
-  parse_mode(source, implicit, measures, false)
+  parse_input(source, implicit, true, measures, false)
 }
 
-fn parse_mode(source: String, implicit: Array[(String, String)], measures: Map[String, ast.UnitAlias], standalone: Bool) -> Result[Program, Diagnostic] {
+fn parse_input(source: String, implicit: Array[(String, String)], resolve_units: Bool, measures: Map[String, ast.UnitAlias], standalone: Bool) -> Result[Program, Diagnostic] {
   let l = lexer.lex(source)
-  let mut initial = prepare_with(l, measures)
+  let mut initial = if resolve_units { prepare_units(l, measures) } else { prepare(l) }
   if !initial.errors.is_empty() && initial.errors[0].code == "SHK-T010" {
     return Err(initial.errors[0])
   }
@@ -6011,7 +6024,11 @@ fn parse_mode(source: String, implicit: Array[(String, String)], measures: Map[S
         imports = imports.push(item)
       },
       "UnitAlias" => {
-        let u = p.measures.get(key.text).ok_or(error(p.ts[a], "invalid unit declaration"))?
+        let u = if p.resolve_units {
+          p.measures.get(key.text).ok_or(error(p.ts[a], "invalid unit declaration"))?
+        } else {
+          ast.UnitAlias { name: key, dimension: "", scale: 1.0, visibility }
+        }
         unit_aliases = unit_aliases.push(ast.UnitAlias { visibility, ..u })
       },
       "TypeAlias" if after + 1 < b => {
@@ -6412,7 +6429,8 @@ fn parse_mode(source: String, implicit: Array[(String, String)], measures: Map[S
   for i in 0..<p.ts.len() {
     if p.ts[i].kind == Kind.Int && p.w[i].ends_with("i64") { suffixed = suffixed.push(name(p, i).span) }
   }
-  Ok(Program { unit_aliases, deferred_units: false, derivations, expansions: [], suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, replaced, functions, macros, operations, groups, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
+  let deferred = !resolve_units && (!unit_aliases.is_empty() || p.w.iter().any(fn(w: String) { w == "Quantity" || w == "to" || w == "format_unit" }))
+  Ok(Program { unit_aliases, deferred_units: deferred, derivations, expansions: [], suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, replaced, functions, macros, operations, groups, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
 }
 
 // Default expressions are evaluated at construction time. A private function
@@ -7318,6 +7336,11 @@ fn default_bodies_and_blanket_impls_have_a_copy_for_each_instance() {
   let object = source.replace("impl Get[S", "fn a(x: dyn Get[Int], y: dyn Get[Int]) {}\ntrait Set[T] { fn set(self: Self) -> T }\nimpl Get[S") + "impl Set[Int] for P { fn set(self: Self) -> Int { 1 } }\n"
   let program = parse_syntax(instantiated(object)).unwrap()
   assert program.impls.iter().map(fn(i: ast.Impl) { (i.methods.len(), i.inherited) }).collect() == [(2, ["all"]), (2, ["all"]), (1, [])]
+  let imported_units = "import measures.{km}\nunit lane = 2 * km\ntrait Show[T] {\n  fn show(self: Self, x: T) -> String\n  fn tag(self: Self, x: T) -> String { self.show(x) }\n}\ntrait Wrap { fn wrap(self: Self) -> String }\nstruct Boxed { d: Quantity[F64, lane] }\nimpl Show[Int] for Boxed { fn show(self: Self, x: Int) -> String { f\"{x}\" } }\nimpl[T: Show[Int]] Wrap for T { fn wrap(self: Self) -> String { self.tag(1) } }\nfn render(v: dyn Show[Int]) -> String { v.tag(2) }\n"
+  let inst = instantiated(imported_units)
+  assert inst.contains("impl Wrap for Boxed") && inst.contains("fn tag(self: Self, x: Int)")
+  let recovered = parse_recovering("struct Bad {\n  a: ,\n  unit: Int\n}\nfn ok() {}\n")
+  assert recovered.diagnostics.len() == 1
 }
 
 // The names q0, q1, ... stand in the default bodies and blanket impls. Each
