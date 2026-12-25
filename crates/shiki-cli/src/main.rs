@@ -2986,13 +2986,63 @@ impl LoadReport {
 }
 
 #[cfg(not(target_family = "wasm"))]
+fn uses_octets_stage2(source: &str) -> bool {
+    if !source.contains("Bytes") && !source.contains("ByteBuf") {
+        return false;
+    }
+    shiki_syntax::lex_recovering(source).0.into_iter().any(|t| {
+        t.kind == shiki_syntax::Kind::Ident && matches!(t.text(source), "Bytes" | "ByteBuf")
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn uses_events_stage2(source: &str) -> bool {
+    if !source.contains("Broadcast") {
+        return false;
+    }
+    let mut prev = "";
+    let mut found = false;
+    for t in shiki_syntax::lex_recovering(source).0 {
+        if matches!(
+            t.kind,
+            shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
+        ) {
+            continue;
+        }
+        let word = t.text(source);
+        if t.kind == shiki_syntax::Kind::Ident
+            && matches!(word, "Broadcast" | "BroadcastReceiver" | "BroadcastRecv")
+        {
+            if matches!(prev, "struct" | "enum" | "type") {
+                return false;
+            }
+            found = true;
+        }
+        prev = word;
+    }
+    found
+}
+
+#[cfg(not(target_family = "wasm"))]
+const STAGE2_SYNC_EVENTS_SOURCE: &str =
+    "module std.sync_events\n\npub enum BroadcastRecv[T] { Item(T), Lagged(Int), Closed }\n";
+
+#[cfg(not(target_family = "wasm"))]
 fn gather_analysis_modules(
     project: &Project,
     entry_path: &str,
     entry_source: String,
 ) -> Vec<stage2_query::AnalysisModuleInput> {
-    let mut inputs = vec![("@".to_owned(), entry_path.to_owned(), entry_source)];
+    let entry_key = if project.source.is_some() && entry_path.starts_with("std.") {
+        entry_path.to_owned()
+    } else {
+        "@".to_owned()
+    };
+    let mut inputs = vec![(entry_key.clone(), entry_path.to_owned(), entry_source)];
     let mut modules = BTreeMap::new();
+    if entry_key != "@" {
+        modules.insert((0usize, entry_key), 0usize);
+    }
     let mut pending: Vec<_> = project
         .extra
         .iter()
@@ -3004,6 +3054,16 @@ fn gather_analysis_modules(
     loop {
         while scan_idx < inputs.len() {
             let pkg = packages[scan_idx];
+            let cur_key = inputs[scan_idx].0.split('\0').next().unwrap_or("");
+            // Push hidden prelude modules first on the LIFO stack so written
+            // imports load before hidden modules (matching `resolve.order` and
+            // `compiler/cli.shiki`).
+            if cur_key != "std.sync_events" && uses_events_stage2(&inputs[scan_idx].2) {
+                pending.push((0, "std.sync_events".to_owned()));
+            }
+            if cur_key != "std.octets" && uses_octets_stage2(&inputs[scan_idx].2) {
+                pending.push((0, "std.octets".to_owned()));
+            }
             if let Ok(imports) = crate::imports::parse_imports(&inputs[scan_idx].2) {
                 pending.extend(imports.into_iter().rev().map(|i| (pkg, i.path)));
             }
@@ -3011,6 +3071,13 @@ fn gather_analysis_modules(
         }
         let Some((id, name, module)) =
             std::iter::from_fn(|| pending.pop()).find_map(|(from, name)| {
+                if name == "std.sync_events" || name == "std.octets" {
+                    return (!modules.contains_key(&(0, name.clone()))).then_some((
+                        0,
+                        name.clone(),
+                        name,
+                    ));
+                }
                 let (id, module) = project.resolve(from, &name);
                 if project
                     .generated(id, &module)
@@ -3027,14 +3094,34 @@ fn gather_analysis_modules(
             modules.insert((id, module), 0);
             continue;
         }
-        let path = project.module_file(id, &module);
-        let content = if module.starts_with("std.")
-            && !path.is_file()
-            && let Some(patched) = shiki_compiler::compiler_host::provider_source(&module)
-        {
-            Ok(patched.to_owned())
+        let (path_display, content) = if module == "std.sync_events" {
+            (
+                "<std.sync_events>".to_owned(),
+                Ok(STAGE2_SYNC_EVENTS_SOURCE.to_owned()),
+            )
         } else {
-            project.read_module(id, &module, || fs::read_to_string(&path))
+            let path = project.module_file(id, &module);
+            let display = if module.starts_with("std.") && !path.is_file() {
+                format!("<{module}>")
+            } else {
+                path.display().to_string()
+            };
+            let content = if module.starts_with("std.") && !path.is_file() {
+                if let Some(patched) = shiki_compiler::compiler_host::provider_source(&module) {
+                    Ok(patched.to_owned())
+                } else if let Some(base) = shiki_interpreter::standard_module(&module) {
+                    let mut text = base.to_owned();
+                    if let Some(ext) = shiki_interpreter::standard_extension(&module) {
+                        text.push_str(ext);
+                    }
+                    Ok(text)
+                } else {
+                    project.read_module(id, &module, || fs::read_to_string(&path))
+                }
+            } else {
+                project.read_module(id, &module, || fs::read_to_string(&path))
+            };
+            (display, content)
         };
         let Ok(content) = content else { continue };
         let key = if id == 0 || name.starts_with("std.") {
@@ -3043,7 +3130,7 @@ fn gather_analysis_modules(
             format!("{name}\0{module}#{id}")
         };
         modules.insert((id, module), inputs.len());
-        inputs.push((key, path.display().to_string(), content));
+        inputs.push((key, path_display, content));
         packages.push(id);
     }
     inputs

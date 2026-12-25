@@ -8143,6 +8143,10 @@ fn declared_objects(st: St) -> Result[Unit, Problem] {
       let parameters = [ast.TypeParam { equations: [], name: ast.Name { text: "Self", span: tr.name.span }, constant: false, bounds: [] }].concat(req.generics)
       prototype_objects(St { generics: outer.concat(own), bounds: all_bounds(tr.generics, []).concat(bounds_of(req)), parameters, caller: req.name.text, ..st }, req)?
     }
+  }
+  Ok(())
+}
+
 fn unordered_float(t: Ty) -> Option[Ty] {
   match t {
     Ty.TyF64 | Ty.TyNarrow(_) => Some(t),

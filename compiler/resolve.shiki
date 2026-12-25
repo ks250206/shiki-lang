@@ -2083,8 +2083,11 @@ pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program])
   let (root_key, entry) = sources[0]
   let edges = parse_edges(root_key)
   let (packages, by_pkg) = build_package_tables(sources)
-  let l = Loader { parsed, sources, packages, edges, by_pkg, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
-  let mut l = visit(l, entry, 0, "@", None)?
+  let root_path = if root_key.starts_with("std.") { root_key.split("\0")[0] } else { "@" }
+  let init_ids = if root_path == "@" { Map.new() } else { Map.new().insert(root_path, 0) }
+  let init_active = if root_path == "@" { Set.new() } else { Set.new().insert(root_path) }
+  let l = Loader { parsed, sources, packages, edges, by_pkg, libraries: Map.new(), constants: Map.new(), modules: [None], active: init_active, ids: init_ids }
+  let mut l = visit(l, entry, 0, root_path, None)?
   if let Some(prelude) = source_of(l, "<prelude>") {
     let id = l.modules.len()
     l = visit(Loader { modules: l.modules.push(None), ..l }, prelude, id, "<prelude>", None)?

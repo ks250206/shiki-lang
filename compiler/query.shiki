@@ -1798,7 +1798,7 @@ fn collect_lint_warnings(
     let fn_anchor = map_loc(mapper, resolve.at(md.file, f.signature.name.span))
     for param in f.signature.params {
       let n = param.name
-      if n.text.starts_with("_") || n.text == "self" || n.text.starts_with("param$") || n.span.start < 0 || n.span.start >= SYNTHETIC || n.span.start >= n.span.end {
+      if n.text.starts_with("_") || n.text == "self" || n.text.starts_with("param$") || n.text.starts_with("@") || n.span.start < 0 || n.span.start >= SYNTHETIC || n.span.start >= n.span.end {
         continue
       }
       let pk = resolve.packed(resolve.at(md.file, n.span))
@@ -1944,7 +1944,7 @@ fn collect_lint_warnings(
   }
 
   for (mutable, n) in lets {
-    if n.text.starts_with("_") || n.text.starts_with("$") || n.text == "self" || n.span.start < 0 || n.span.start >= SYNTHETIC || n.span.start >= n.span.end {
+    if n.text.starts_with("_") || n.text.starts_with("$") || n.text.starts_with("@") || n.text == "self" || n.span.start < 0 || n.span.start >= SYNTHETIC || n.span.start >= n.span.end {
       continue
     }
     let uses = all_refs.get(resolve.packed(resolve.at(md.file, n.span))).unwrap_or([])
@@ -1986,7 +1986,7 @@ fn collect_lint_warnings(
   }
 
   for n in dedup_bound {
-    if n.text.starts_with("_") || n.text.starts_with("$") || n.text == "self" || n.span.start < 0 || n.span.start >= SYNTHETIC || n.span.start >= n.span.end {
+    if n.text.starts_with("_") || n.text.starts_with("$") || n.text.starts_with("@") || n.text == "self" || n.span.start < 0 || n.span.start >= SYNTHETIC || n.span.start >= n.span.end {
       continue
     }
     let uses = all_refs.get(resolve.packed(resolve.at(md.file, n.span))).unwrap_or([])
@@ -2029,6 +2029,7 @@ fn collect_lint_warnings(
   if !p.imports.is_empty() {
     let mut after = 0
     for imp in p.imports {
+      if imp.alias.text.starts_with("#") { continue }
       if let Some(al) = map_loc(mapper, resolve.at(md.file, imp.alias.span)) {
         if al.end > after { after = al.end }
       }
@@ -2095,13 +2096,13 @@ fn collect_lint_warnings(
     }
 
     for imp in p.imports {
+      // Hidden prelude imports (`#octets`, `#events`) are synthesized by the
+      // resolver and are never user-written imports.
+      if imp.alias.text.starts_with("#") {
+        continue
+      }
       if imp.names.is_empty() {
-        let mut used = is_token_used(imp.alias.text)
-        if !used {
-          if let Some(dep_file) = mod_file_by_path.get(imp.path) {
-            if cross_file_targets.contains(dep_file) { used = true }
-          }
-        }
+        let used = is_token_used(imp.alias.text)
         if !used {
           let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, imp.alias.span))
           if let Some(span) = span_opt {
@@ -2372,22 +2373,14 @@ fn slice_expr_orig(orig_src: lexer.Source, arena: Array[Expr], md_file: Int, map
 }
 
 fn extract_theorems_json(proofs: Array[ast.Theorem]) -> Array[String] {
-  let mut axioms_by_name: Map[String, Set[String]] = Map.new()
+  // Stage 2 does not replay proof terms through the host proof kernel; never
+  // claim `kernel_checked` here. Axioms report `assumed` and theorems report
+  // `unchecked` until the CLI replays them through `shiki_interpreter::kernel`.
   let mut out: Array[String] = []
   for th in proofs {
-    let mut ax: Set[String] = Set.new()
-    if th.tactics.is_empty() {
-      ax = ax.insert(th.name.text)
-    } else {
-      for tok in th.tactics {
-        if let Some(prev) = axioms_by_name.get(tok.text) {
-          for a in prev.iter() { ax = ax.insert(a) }
-        }
-      }
-    }
-    axioms_by_name = axioms_by_name.insert(th.name.text, ax)
-    let ax_list = sorted_set(ax)
-    let status = if ax_list.is_empty() { "kernel_checked" } else { "assumed" }
+    let is_axiom = th.tactics.is_empty()
+    let ax_list = if is_axiom { [th.name.text] } else { [] }
+    let status = if is_axiom { "assumed" } else { "unchecked" }
     out = out.push("{\"name\":" + quote(th.name.text) + ",\"file\":0,\"axioms\":" + list(ax_list.iter().map(quote).collect()) + ",\"status\":" + quote(status) + "}")
   }
   out
@@ -2711,6 +2704,16 @@ fn extract_docs_json(
         for tc in tp.consts {
           if tc.name.text == nm.text && tc.name.span.start < SYNTHETIC {
             if let Some(nl) = map_loc(mapper, resolve.at(tmd.file, tc.name.span)) {
+              found = Some((nl.start, declaration_with(t_src, t_tokens, nl.start, nl.end)))
+              break
+            }
+          }
+        }
+      }
+      if found.is_none() {
+        for top in tp.operations {
+          if top.name.text == nm.text && top.name.span.start < SYNTHETIC {
+            if let Some(nl) = map_loc(mapper, resolve.at(tmd.file, top.name.span)) {
               found = Some((nl.start, declaration_with(t_src, t_tokens, nl.start, nl.end)))
               break
             }
@@ -3232,6 +3235,11 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
     for i in 1..<sources.len() { dependencies = dependencies.push(editor_tokens(sources[i].1)) }
     ",\"editor\":{\"tokens\":" + editor_tokens(sources[0].1) + ",\"dependencies\":" + list(dependencies) + ",\"facts\":" + facts + ",\"defaultStructs\":" + defaults + "}"
   } else { "" }
+  let mut result_json = "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json
+  if let Some(djson) = docs_opt {
+    result_json = result_json + ",\"docs\":" + djson
+  }
+  (true, result_json + extra + "}", saved)
 }
 
 pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console, FileSystem } {
@@ -3521,12 +3529,19 @@ fn analysis_emits_stage2_lint_warnings_and_marks_non_exact_spans() {
   assert json.contains("\"spanOrigin\":\"transformed\"")
   assert json.contains("\"anchor\":")
 
+  // P2-3: whole-module `import dep` paired with used selective `import dep.{one}`
+  // still reports `SHK-W005` on `import dep`.
+  let paired_src = "import dep\nimport dep.{one}\n\npub fn main() -> Int {\n  one()\n}\n"
+  let (ok_paired, json_paired) = analysis(1, 1, [("@", "main.shiki", paired_src), ("dep", "dep.shiki", dep)])
+  assert ok_paired
+  assert json_paired.contains("\"SHK-W005\"")
+  assert json_paired.contains("unused import dep")
+  assert !json_paired.contains("unused import dep.one")
+
   // Verify `map_loc_exact` marks synthetic spans (`>= SYNTHETIC`) as `"synthetic"`.
   let synth_mapper = SpanMapper {
     limits: [100],
-    passes: [[]],
     synthetics: [[(Span { start: SYNTHETIC, end: SYNTHETIC + 10 }, Span { start: 10, end: 20 })]],
-    spec_tails: [-1],
     file_map: [0],
   }
   let (mapped, origin_kind) = map_loc_exact(synth_mapper, Loc { file: 0, start: SYNTHETIC + 2, end: SYNTHETIC + 5 })
@@ -3536,8 +3551,8 @@ fn analysis_emits_stage2_lint_warnings_and_marks_non_exact_spans() {
 
 @test
 fn analysis_extracts_stage2_docs_for_phase17_and_reexports() {
-  let core_src = "module core\n/// A guarded session.\npub affine struct Session {\n  pub tag: Int,\n  secret: Int,\n  invariant tag > 0,\n}\n/// Peek at a session.\npub fn peek(local s: Session) -> Int\n  ensures result > 0\n{\n  s.tag\n}\n/// Generic display trait.\npub trait Show[T] {\n  fn show(self: Self) -> T\n}\n"
-  let lib_src = "module lib\npub import core.{Session, Show}\n/// Identity vector.\npub fn vec_id[const N: Nat](v: Vector[Int, N]) -> Vector[Int, N] {\n  v\n}\n"
+  let core_src = "module core\n/// A guarded session.\npub affine struct Session {\n  pub tag: Int,\n  secret: Int,\n  invariant tag > 0,\n}\n/// Peek at a session.\npub fn peek(local s: Session) -> Int\n  ensures result > 0\n{\n  s.tag\n}\n/// Generic display trait.\npub trait Show[T] {\n  fn show(self: Self) -> T\n}\n/// Audit effect.\npub effect Audit(msg: String) -> Unit\ntheorem trivial(x: Nat): x == x by { rfl }\n"
+  let lib_src = "module lib\npub import core.{Session, Show, Audit}\n/// Identity vector.\npub fn vec_id[const N: Nat](v: Vector[Int, N]) -> Vector[Int, N] {\n  v\n}\n"
   let (ok_core, json_core) = analysis(1, 1, [("@", "core.shiki", core_src)])
   assert ok_core
   assert json_core.contains("\"docs\":{")
@@ -3547,6 +3562,10 @@ fn analysis_extracts_stage2_docs_for_phase17_and_reexports() {
   assert json_core.contains("\"peek\"")
   assert json_core.contains("\"ensures\":[\"result > 0\"]")
   assert json_core.contains("\"Show\"")
+  assert json_core.contains("\"Audit\"")
+  // Stage 2 query API must never claim `kernel_checked` before host kernel replay.
+  assert json_core.contains("\"status\":\"unchecked\"")
+  assert !json_core.contains("\"kernel_checked\"")
 
   let (ok_lib, json_lib) = analysis(1, 1, [("@", "lib.shiki", lib_src), ("core", "core.shiki", core_src)])
   assert ok_lib
@@ -3555,4 +3574,6 @@ fn analysis_extracts_stage2_docs_for_phase17_and_reexports() {
   assert json_lib.contains("\"declaredIn\":\"core\"")
   assert json_lib.contains("A guarded session.")
   assert json_lib.contains("Generic display trait.")
+  assert json_lib.contains("Audit effect.")
+  assert json_lib.contains("\"name\":\"Audit\"")
 }

@@ -23,7 +23,7 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
   - `AnalysisDiagnostic` に後方互換の任意フィールド `anchor`（`SHK-W001` 等の抑制行アンカー位置）と `spanOrigin`（`"exact"` / `"synthetic"` / `"transformed"`）を追加する。
 - **Rust CLI 側（`crates/shiki-cli/src/development.rs`）の責務境界**:
   - `frontend::primary() == "stage2"` のとき、単体ファイル・ディレクトリ・パッケージ・`--workspace` / `-p` のすべての `shiki lint` 経路を直接 Stage 2 `lint_stage2` にルーティングする（`SHK-B001` で拒否せず、レガシー `shiki_interpreter::check` へフォールバックしない）。
-  - Rust 側は `// shiki-allow` 抑制および `SHK-W008` 検証、`shiki.toml` の `[lint]` 重大度設定（`allow` / `warn` / `deny`）、Stage 2 フォーマッタ経由の `SHK-W002` 検査、`--fix` 安全性検証と適用、テキスト / JSON 出力、終了コード管理のみを担当する。
+  - Rust 側は `// shiki-allow` 抑制および `SHK-W008` 検証、`shiki.toml` の `[lint]` 重大度設定（`allow` / `warn` / `deny`）、ホスト証明カーネル（`shiki_interpreter::kernel::verify`）による定理再検証（不正・循環・前方参照証明は `SHK-K001` で fail-closed）、Stage 2 フォーマッタ経由の `SHK-W002` 検査、`--fix` 安全性検証と適用、テキスト / JSON 出力、終了コード管理のみを担当する。
   - Stage 0 のみビルドでは Phase 17 構文パッケージに対して従来どおり `SHK-B002` で fail-closed とする。
 
 ### 2. 非厳密・変換済みスパンに対する `shiki lint --fix` の安全拒否
@@ -34,14 +34,14 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
 - **Rust 側の二重検証と明示的拒否（`validate_stage2_fix_edits`）**:
   - `spanOrigin` が `"synthetic"` または `"transformed"` の診断、範囲外または UTF-8 文字境界外のスパン、重複編集、および文脈不一致（`SHK-W004` で対象が `mut ` でない、`SHK-W011` で挿入位置が行頭/文頭でない、`SHK-W001`/`W003` で識別子先頭でない）をすべて拒否する。
   - Stage 0 ホスト経路でも `original != src`（書き換え・投影済みソース）の `--fix` を明示的に拒否する。
-  - 拒否された修正はファイルを一切破損させず、テキスト出力では `note[lint-fix-skipped]`、JSON 出力では `skippedFixes` 配列に理由付きで報告する。同一ファイル内の厳密な自筆スパンの修正は安全に適用を続行する。
+  - 拒否された修正はファイルを一切破損させず、テキスト出力では `note[lint-fix-skipped]`、JSON 出力では最終書き換え後の正確な行・列を持つ `skippedFixes` 配列に理由付きで報告する。一括適用後の Stage 2 再解析が失敗した場合（例: 名前付き引数で呼ばれる関数の未使用引数リネーム）は候補修正を個別に再試行し、安全な厳密スパンの修正のみ適用を続行して失敗した修正を `skippedFixes` へ記録する。なお自動修正を持たない警告（`SHK-W006` / `SHK-W007` / `SHK-W009` / `SHK-W010`）は非厳密スパンであっても `skippedFixes` を発出しない。
 
 ### 3. `shiki doc`（Markdown / JSON）の Stage 2 問い合わせ API 移行
 
 - **`AnalysisResponse.docs`（`schemaVersion: 1` の後方互換追加フィールド）**:
-  - `compiler/query.shiki` の `extract_docs_json` が、ファイル 0 の公開項目（`struct` / `affine struct` / `newtype` / `enum` / レコード列挙子 `variant` / `trait`（ジェネリックトレイト含む） / `type` 別名 / `pub effect`）、`///` ドキュメントコメント（`\r` / `\r\n` / `\n` および列 0 コメント対応）、非公開フィールドを `/* private fields */` で隠蔽した正確なシグネチャ、可視性、構造体 `invariants`、関数の `requires` / `ensures` / `decreases` 契約・効果行・推論型、定理の検証状態（`kernel_checked` / `assumed`）、および `pub import` の推移的再公開（`from` / `declaredIn`）を抽出する。
+  - `compiler/query.shiki` の `extract_docs_json` が、ファイル 0 の公開項目（`struct` / `affine struct` / `newtype` / `enum` / レコード列挙子 `variant` / `trait`（ジェネリックトレイト含む） / `type` 別名 / `pub effect`）、`///` ドキュメントコメント（`\r` / `\r\n` / `\n` および列 0 コメント対応）、非公開フィールドを `/* private fields */` で隠蔽した正確なシグネチャ、可視性、構造体 `invariants`、関数の `requires` / `ensures` / `decreases` 契約・効果行・推論型、および `pub import` の推移的再公開（`pub effect` を含む、`from` / `declaredIn`）を抽出する。定理については Stage 2 自体は `kernel_checked` を主張せず（`unchecked` / `assumed`）、`doc_stage2` がホスト証明カーネル（`shiki_interpreter::kernel::verify`）を実行して `SHK-K001` 検証および正確な `kernel_checked` / `assumed`・使用公理リストを確定する。
 - **CLI ルーティングと fail-closed**:
-  - `frontend::primary() == "stage2"` のとき、単体ファイル・パッケージ・標準ライブラリ（`std.*`）・`--workspace` / `-p` のすべての `shiki doc` 経路を Stage 2 `doc_stage2` にルーティングし、`shiki_interpreter::check` を呼び出さない。
+  - `frontend::primary() == "stage2"` のとき、単体ファイル・パッケージ・標準ライブラリ（`std.*`、プロバイダパッチ適用しつつ内部ヘルパをドキュメントに漏洩させない）・`--workspace` / `-p` のすべての `shiki doc` 経路を Stage 2 `doc_stage2` にルーティングし、`shiki_interpreter::check` を呼び出さない。また組み込み `Bytes` / `ByteBuf`（`std.octets`）および `BroadcastRecv`（`std.sync_events`）の隠しプレリュードを `gather_analysis_modules` で自動供給する。
   - Stage 0 のみビルドでは Phase 17 構文パッケージの `shiki doc` を `SHK-B002` で fail-closed とし、Edition 2026 パッケージの既存出力とテストを完全維持する。
 
 ## 検証

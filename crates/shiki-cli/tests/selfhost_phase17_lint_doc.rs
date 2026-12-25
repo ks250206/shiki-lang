@@ -609,12 +609,22 @@ fn main() {
         "expected explicit transformed-span refusal note on stderr, got:\n{only_stderr}"
     );
 
-    // Case 2: Mixed file with BOTH a transformed generic-trait SHK-W011 AND an
-    // exact authored SHK-W003 (`let unused_exact = 99`). `--fix` MUST safely
-    // fix `_unused_exact` while refusing the transformed SHK-W011 and keeping
-    // the resulting file valid!
+    // Case 2: Mixed file with an unused import on line 1 (deleted by `--fix`,
+    // shifting every subsequent line up!) + a transformed generic-trait
+    // SHK-W011 + an exact authored SHK-W003 (`let unused_exact = 99`).
+    // `--fix` MUST safely fix the import & `_unused_exact`, refuse the
+    // transformed SHK-W011, and report `skippedFixes` with the EXACT post-fix
+    // line and column (P2-1)!
+    let dep_mod = dir.path().join("unused_dep.shiki");
+    fs::write(
+        &dep_mod,
+        "module unused_dep\npub fn helper() -> Int { 1 }\n",
+    )
+    .unwrap();
     let mixed = dir.path().join("mixed_spans.shiki");
-    let mixed_src = r#"fn fallible() -> Result[Int, String] {
+    let mixed_src = r#"import unused_dep
+
+fn fallible() -> Result[Int, String] {
   Ok(1)
 }
 
@@ -657,6 +667,10 @@ fn main() {
     );
     let after_mixed = fs::read_to_string(&mixed).unwrap();
     assert!(
+        !after_mixed.contains("import unused_dep"),
+        "exact unused import should have been removed:\n{after_mixed}"
+    );
+    assert!(
         after_mixed.contains("let _unused_exact = 99"),
         "exact authored SHK-W003 should have been safely fixed:\n{after_mixed}"
     );
@@ -668,17 +682,127 @@ fn main() {
     let skipped = mixed_json["skippedFixes"]
         .as_array()
         .unwrap_or_else(|| panic!("expected skippedFixes in JSON report: {mixed_json}"));
-    assert!(
-        skipped.iter().any(|s| {
+    let sf = skipped
+        .iter()
+        .find(|s| {
             s["code"] == "SHK-W011" && s["reason"].as_str().unwrap_or("").contains("transformed")
-        }),
-        "expected SHK-W011 transformed refusal in skippedFixes: {mixed_json}"
+        })
+        .unwrap_or_else(|| {
+            panic!("expected SHK-W011 transformed refusal in skippedFixes: {mixed_json}")
+        });
+    let diag = mixed_json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "SHK-W011")
+        .unwrap_or_else(|| panic!("expected SHK-W011 diagnostic in JSON report: {mixed_json}"));
+    // P2-1: Exact post-fix line & column must match the rewritten file and diagnostic!
+    let expected_line = after_mixed
+        .lines()
+        .enumerate()
+        .find_map(|(idx, line)| (line.trim() == "fallible()").then_some(idx + 1))
+        .unwrap();
+    let expected_col = after_mixed
+        .lines()
+        .nth(expected_line - 1)
+        .unwrap()
+        .find("fallible()")
+        .unwrap()
+        + 1;
+    assert_eq!(
+        sf["line"].as_u64().unwrap() as usize,
+        expected_line,
+        "skippedFixes line must reflect post-fix file:\n{after_mixed}\njson={mixed_json}"
     );
+    assert_eq!(
+        sf["column"].as_u64().unwrap() as usize,
+        expected_col,
+        "skippedFixes column must reflect post-fix file:\n{after_mixed}\njson={mixed_json}"
+    );
+    assert_eq!(sf["line"], diag["line"]);
+    assert_eq!(sf["column"], diag["column"]);
     let check_after = run_stage2(dir.path(), &stage, &["check", mixed.to_str().unwrap()]);
     assert!(
         check_after.status.success(),
         "file became invalid after lint --fix:\n{}",
         String::from_utf8_lossy(&check_after.stderr)
+    );
+
+    // Case 2b (P2-2): One fix that breaks Stage 2 re-analysis (renaming an
+    // unused parameter of a function called with named arguments) must NOT
+    // cancel an unrelated safe fix (`let unused_local = 42`), and must be
+    // reported in `skippedFixes` with exact line/column.
+    let partial_file = dir.path().join("partial_fix.shiki");
+    let partial_src = r#"fn greet(name: String, unused_arg: Int) -> String {
+  name
+}
+
+pub fn run() -> String {
+  let unused_local = 42
+  greet(name: "hi", unused_arg: 1)
+}
+"#;
+    fs::write(&partial_file, partial_src).unwrap();
+    let fix_partial = run_stage2(
+        dir.path(),
+        &stage,
+        &[
+            "lint",
+            "--fix",
+            "--format",
+            "json",
+            partial_file.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !fix_partial.status.success(),
+        "expected non-zero exit while unfixable SHK-W001 remains"
+    );
+    let after_partial = fs::read_to_string(&partial_file).unwrap();
+    assert!(
+        after_partial.contains("let _unused_local = 42"),
+        "unrelated safe fix must still be applied when another fix fails re-analysis:\n{after_partial}"
+    );
+    assert!(
+        after_partial.contains("unused_arg: Int"),
+        "unsafe rename must be skipped:\n{after_partial}"
+    );
+    let partial_json: Value = serde_json::from_slice(&fix_partial.stdout).unwrap();
+    let p_skipped = partial_json["skippedFixes"].as_array().unwrap_or_else(|| {
+        panic!("expected skippedFixes for failing re-analysis fix: {partial_json}")
+    });
+    let p_sf = p_skipped
+        .iter()
+        .find(|s| {
+            s["code"] == "SHK-W001"
+                && s["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("re-analysis failed")
+        })
+        .unwrap_or_else(|| {
+            panic!("expected SHK-W001 re-analysis refusal in skippedFixes: {partial_json}")
+        });
+    assert_eq!(p_sf["line"], 1);
+    assert_eq!(
+        p_sf["column"].as_u64().unwrap() as usize,
+        after_partial
+            .lines()
+            .next()
+            .unwrap()
+            .find("unused_arg")
+            .unwrap()
+            + 1
+    );
+    let check_partial = run_stage2(
+        dir.path(),
+        &stage,
+        &["check", partial_file.to_str().unwrap()],
+    );
+    assert!(
+        check_partial.status.success(),
+        "partial fix produced invalid file:\n{}",
+        String::from_utf8_lossy(&check_partial.stderr)
     );
 
     // Case 3: Synthetic/macro-expanded span refusal end-to-end via CLI:
@@ -894,4 +1018,329 @@ fn stage2_edition2026_compat_and_workspace_lint_doc() {
     );
     assert!(!priv_doc.status.success());
     assert!(String::from_utf8_lossy(&priv_doc.stderr).contains("SHK-I001"));
+}
+
+#[test]
+fn stage2_proof_kernel_enforcement_in_lint_and_doc() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 proof kernel lint/doc test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let circular = root.join("tests/compile-fail/proof_circular.shiki");
+    let invalid = root.join("tests/compile-fail/proof_invalid.shiki");
+
+    // P0-1: `proof_circular.shiki` and `proof_invalid.shiki` must fail closed
+    // with `SHK-K001` on BOTH `shiki doc` and `shiki lint`.
+    for fixture in [&circular, &invalid] {
+        for cmd in ["lint", "doc"] {
+            let out = run_stage2(dir.path(), &stage, &[cmd, fixture.to_str().unwrap()]);
+            assert!(
+                !out.status.success(),
+                "Stage 2 `shiki {cmd}` unexpectedly succeeded on {}",
+                fixture.display()
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("SHK-K001"),
+                "Stage 2 `shiki {cmd}` on {} must fail closed with SHK-K001, got:\n{stderr}",
+                fixture.display()
+            );
+        }
+    }
+
+    // P0-1: A theorem referencing an axiom declared LATER in the file must also
+    // fail closed with `SHK-K001` on both `lint` and `doc`.
+    let forward = dir.path().join("forward_axiom.shiki");
+    fs::write(
+        &forward,
+        "theorem uses_later: 1 == 0 by { symm; exact later }\naxiom later: 0 == 1\n",
+    )
+    .unwrap();
+    for cmd in ["lint", "doc"] {
+        let out = run_stage2(dir.path(), &stage, &[cmd, forward.to_str().unwrap()]);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("SHK-K001"),
+            "Stage 2 `shiki {cmd}` on forward axiom must emit SHK-K001, got:\n{stderr}"
+        );
+    }
+
+    // Valid proofs + Phase 17 syntax (`affine struct ... invariant`) replay
+    // through the host kernel and report accurate `kernel_checked` / `assumed`.
+    let valid_p17 = dir.path().join("p17_proofs.shiki");
+    fs::write(
+        &valid_p17,
+        "pub affine struct Token {\n  pub id: Int,\n  invariant id > 0,\n}\n\naxiom base_ax: 0 == 1\n\ntheorem checked_rfl(x: Nat): x == x by { rfl }\n\ntheorem uses_base: 1 == 0 by { symm; exact base_ax }\n",
+    )
+    .unwrap();
+    let fmt_p17 = run_stage2(dir.path(), &stage, &["fmt", valid_p17.to_str().unwrap()]);
+    assert!(
+        fmt_p17.status.success(),
+        "fmt p17_proofs.shiki failed:\n{}",
+        String::from_utf8_lossy(&fmt_p17.stderr)
+    );
+    let lint_ok = run_stage2(dir.path(), &stage, &["lint", valid_p17.to_str().unwrap()]);
+    assert!(
+        lint_ok.status.success(),
+        "valid Phase 17 + proofs lint failed:\n{}",
+        String::from_utf8_lossy(&lint_ok.stderr)
+    );
+    let doc_ok = run_stage2(
+        dir.path(),
+        &stage,
+        &["doc", "--format=json", valid_p17.to_str().unwrap()],
+    );
+    assert!(
+        doc_ok.status.success(),
+        "valid Phase 17 + proofs doc failed:\n{}",
+        String::from_utf8_lossy(&doc_ok.stderr)
+    );
+    let doc_json: Value = serde_json::from_slice(&doc_ok.stdout).unwrap();
+    let theorems = doc_json["theorems"].as_array().unwrap();
+    assert!(
+        theorems.iter().any(|t| {
+            t["name"] == "checked_rfl"
+                && t["status"] == "kernel_checked"
+                && t["axioms"] == serde_json::json!([])
+        }),
+        "expected kernel_checked checked_rfl: {doc_json}"
+    );
+    assert!(
+        theorems.iter().any(|t| {
+            t["name"] == "uses_base"
+                && t["status"] == "assumed"
+                && t["axioms"] == serde_json::json!(["base_ax"])
+        }),
+        "expected assumed uses_base referencing base_ax: {doc_json}"
+    );
+}
+
+#[test]
+fn stage2_hidden_prelude_paired_imports_and_reexported_effects() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 prelude/import/effect regression test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // P1-2: Programs using built-in `Bytes`/`ByteBuf` and `BroadcastRecv`
+    // cleanly pass `shiki lint` and `shiki doc` without hidden-module leaks or
+    // bogus `SHK-W005` warnings.
+    let octets_file = dir.path().join("octets_use.shiki");
+    fs::write(
+        &octets_file,
+        "/// Identity over built-in Bytes.\npub fn same(b: Bytes) -> Bytes {\n  b\n}\n\n/// Allocate an empty ByteBuf.\npub fn make_buf() -> ByteBuf {\n  ByteBuf.with_capacity(4)\n}\n",
+    )
+    .unwrap();
+    let lint_oct = run_stage2(dir.path(), &stage, &["lint", octets_file.to_str().unwrap()]);
+    assert!(
+        lint_oct.status.success(),
+        "Stage 2 lint failed on Bytes/ByteBuf:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lint_oct.stdout),
+        String::from_utf8_lossy(&lint_oct.stderr)
+    );
+    let doc_oct = run_stage2(
+        dir.path(),
+        &stage,
+        &["doc", "--format=json", octets_file.to_str().unwrap()],
+    );
+    assert!(
+        doc_oct.status.success(),
+        "Stage 2 doc failed on Bytes/ByteBuf:\n{}",
+        String::from_utf8_lossy(&doc_oct.stderr)
+    );
+    let doc_oct_json: Value = serde_json::from_slice(&doc_oct.stdout).unwrap();
+    let oct_fns = doc_oct_json["functions"].as_array().unwrap();
+    assert_eq!(
+        oct_fns.len(),
+        2,
+        "hidden std.octets must not leak into docs: {doc_oct_json}"
+    );
+    assert!(oct_fns.iter().any(|f| f["name"] == "same"));
+    assert!(oct_fns.iter().any(|f| f["name"] == "make_buf"));
+
+    let events_file = dir.path().join("events_use.shiki");
+    fs::write(
+        &events_file,
+        "/// Inspect a BroadcastRecv event.\npub fn tag(ev: BroadcastRecv[Int]) -> Int {\n  match ev {\n    Item(n) => n,\n    Lagged(k) => k,\n    Closed => 0,\n  }\n}\n",
+    )
+    .unwrap();
+    let lint_ev = run_stage2(dir.path(), &stage, &["lint", events_file.to_str().unwrap()]);
+    assert!(
+        lint_ev.status.success(),
+        "Stage 2 lint failed on BroadcastRecv:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lint_ev.stdout),
+        String::from_utf8_lossy(&lint_ev.stderr)
+    );
+    let doc_ev = run_stage2(
+        dir.path(),
+        &stage,
+        &["doc", "--format=json", events_file.to_str().unwrap()],
+    );
+    assert!(
+        doc_ev.status.success(),
+        "Stage 2 doc failed on BroadcastRecv:\n{}",
+        String::from_utf8_lossy(&doc_ev.stderr)
+    );
+    let doc_ev_json: Value = serde_json::from_slice(&doc_ev.stdout).unwrap();
+    assert_eq!(
+        doc_ev_json["functions"].as_array().unwrap().len(),
+        1,
+        "hidden std.sync_events must not leak into docs: {doc_ev_json}"
+    );
+    assert_eq!(doc_ev_json["types"].as_array().unwrap().len(), 0);
+
+    // P2-3: Unused whole-module `import dep` paired with used `import dep.{one}`
+    // MUST still emit `SHK-W005` for `import dep`, and `--fix` removes only
+    // `import dep`.
+    let paired_dir = dir.path().join("paired_imports");
+    fs::create_dir_all(&paired_dir).unwrap();
+    fs::write(
+        paired_dir.join("dep.shiki"),
+        "module dep\npub fn one() -> Int {\n  1\n}\n",
+    )
+    .unwrap();
+    let paired_main = paired_dir.join("main.shiki");
+    fs::write(
+        &paired_main,
+        "import dep\nimport dep.{one}\n\npub fn main() -> Int {\n  one()\n}\n",
+    )
+    .unwrap();
+    let paired_lint = run_stage2(
+        &paired_dir,
+        &stage,
+        &["lint", "--format", "json", "main.shiki"],
+    );
+    assert!(!paired_lint.status.success());
+    let paired_json: Value = serde_json::from_slice(&paired_lint.stdout).unwrap();
+    let paired_diags = paired_json["diagnostics"].as_array().unwrap();
+    assert!(
+        paired_diags
+            .iter()
+            .any(|d| d["code"] == "SHK-W005" && d["message"] == "unused import dep"),
+        "expected SHK-W005 for unused whole-module `import dep`: {paired_json}"
+    );
+    assert!(
+        !paired_diags
+            .iter()
+            .any(|d| d["message"] == "unused import dep.one"),
+        "used selective import `dep.one` must not be flagged: {paired_json}"
+    );
+    let paired_fix = run_stage2(&paired_dir, &stage, &["lint", "--fix", "main.shiki"]);
+    assert!(
+        paired_fix.status.success(),
+        "paired import fix failed:\n{}",
+        String::from_utf8_lossy(&paired_fix.stderr)
+    );
+    let paired_after = fs::read_to_string(&paired_main).unwrap();
+    assert!(paired_after.contains("import dep.{one}"));
+    assert!(!paired_after.contains("import dep\n"));
+
+    // P2-4: Re-exported effects (`pub import audit.{Audit}`) appear in
+    // `shiki doc` JSON and Markdown.
+    let eff_dir = dir.path().join("reexport_effect");
+    fs::create_dir_all(&eff_dir).unwrap();
+    fs::write(
+        eff_dir.join("audit.shiki"),
+        "module audit\n/// Audit log effect.\npub effect Audit(msg: String) -> Unit\n",
+    )
+    .unwrap();
+    fs::write(
+        eff_dir.join("facade.shiki"),
+        "module facade\npub import audit.{Audit}\n",
+    )
+    .unwrap();
+    let eff_doc = run_stage2(&eff_dir, &stage, &["doc", "--format=json", "facade.shiki"]);
+    assert!(
+        eff_doc.status.success(),
+        "Stage 2 doc on re-exported effect failed:\n{}",
+        String::from_utf8_lossy(&eff_doc.stderr)
+    );
+    let eff_json: Value = serde_json::from_slice(&eff_doc.stdout).unwrap();
+    let reexports = eff_json["reexports"].as_array().unwrap();
+    assert!(
+        reexports.iter().any(|r| {
+            r["name"] == "Audit"
+                && r["from"] == "audit"
+                && r["declaredIn"] == "audit"
+                && r["signature"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("pub effect Audit")
+                && r["documentation"] == "Audit log effect."
+        }),
+        "missing re-exported effect Audit in shiki doc JSON: {eff_json}"
+    );
+}
+
+#[test]
+fn stage2_doc_succeeds_for_every_public_std_module() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 all-public-std doc test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let public_mods: Vec<&str> = shiki_interpreter::all_standard_modules()
+        .map(|(name, _)| name)
+        .filter(|name| !name.starts_with("std.plot.export."))
+        .collect();
+    assert!(
+        public_mods.len() > 100,
+        "expected full stdlib catalog, found {}",
+        public_mods.len()
+    );
+
+    let mut failures = Vec::new();
+    for module in &public_mods {
+        let out = run_stage2(dir.path(), &stage, &["doc", "--format=json", module]);
+        if !out.status.success() {
+            failures.push(format!(
+                "{module}: exit={:?} stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+            continue;
+        }
+        let parsed: Result<Value, _> = serde_json::from_slice(&out.stdout);
+        let Ok(json) = parsed else {
+            failures.push(format!("{module}: invalid JSON stdout"));
+            continue;
+        };
+        if json["schemaVersion"] != 1 {
+            failures.push(format!(
+                "{module}: unexpected schemaVersion {}",
+                json["schemaVersion"]
+            ));
+        }
+        // Ensure internal provider helpers do not leak into patched stdlib docs.
+        if *module == "std.csv" {
+            let fns = json["functions"].as_array().unwrap();
+            if fns.iter().any(|f| {
+                let n = f["name"].as_str().unwrap_or("");
+                n.starts_with("native_") || n.starts_with("csv_")
+            }) {
+                failures.push(format!("std.csv leaked internal provider helpers: {json}"));
+            }
+        }
+        if *module == "std.serde" {
+            let fns = json["functions"].as_array().unwrap();
+            if fns
+                .iter()
+                .any(|f| f["name"].as_str().unwrap_or("").starts_with("native_"))
+            {
+                failures.push(format!(
+                    "std.serde leaked internal provider helpers: {json}"
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Stage 2 `shiki doc` failed on {} public std.* module(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

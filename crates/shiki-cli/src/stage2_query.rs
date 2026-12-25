@@ -164,6 +164,37 @@ pub struct AnalysisReferenceGroup {
     pub definition: SourceLoc,
     pub references: Vec<SourceLoc>,
 }
+/// Optional worker data. All spans use the same original bytes as the
+/// public type and reference tables. Dependency tokens follow request order after the entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorData {
+    pub tokens: Vec<(usize, usize, String)>,
+    #[serde(default)]
+    pub dependencies: Vec<Vec<(usize, usize, String)>>,
+    pub facts: Vec<EditorFact>,
+    #[serde(default, rename = "defaultStructs")]
+    pub default_structs: Vec<DefaultStruct>,
+}
+
+/// A checked record literal with a bare spread. Field names refer to the
+/// nominal record declaration, independently of local shorthand bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultStruct {
+    pub span: SourceLoc,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub supplied: Vec<String>,
+    pub required: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorFact {
+    pub kind: String,
+    pub span: SourceLoc,
+    pub parent: SourceLoc,
+    pub detail: String,
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -247,6 +278,8 @@ pub struct AnalysisResponse {
     pub types: Vec<AnalysisType>,
     pub references: Vec<AnalysisReferenceGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs: Option<AnalysisDocs>,
 }
