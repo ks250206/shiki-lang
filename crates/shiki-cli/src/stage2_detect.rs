@@ -467,7 +467,7 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
             && w == "unit"
             && i + 2 < n
             && tokens[i + 1].kind == Kind::Ident
-            && tokens[i + 2].text == "="
+            && matches!(tokens[i + 2].text, "=" | ":")
             && tokens[i].line == tokens[i + 1].line
             && tokens[i + 1].line == tokens[i + 2].line
         {
@@ -490,9 +490,30 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
                 return Some("user-defined SI unit");
             }
         }
-        if w == "dimension" && i + 1 < n && tokens[i + 1].kind == Kind::Ident {
-            let prev = i.checked_sub(1).map_or("", |k| tokens[k].text);
-            if matches!(prev, "" | "pub" | "}" | ";") {
+        if brace_depth == 0
+            && paren_depth == 0
+            && bracket_depth == 0
+            && w == "dimension"
+            && i + 1 < n
+            && tokens[i + 1].kind == Kind::Ident
+            && tokens[i].line == tokens[i + 1].line
+        {
+            let head = if i >= 4
+                && tokens[i - 4].text == "pub"
+                && tokens[i - 3].text == "("
+                && tokens[i - 2].text == "pkg"
+                && tokens[i - 1].text == ")"
+            {
+                i - 4
+            } else if i >= 1 && tokens[i - 1].text == "pub" {
+                i - 1
+            } else {
+                i
+            };
+            let at_item_start = head == 0
+                || tokens[head].line > tokens[head - 1].end_line
+                || matches!(tokens[head - 1].text, ";" | "}");
+            if at_item_start {
                 return Some("user-defined unit dimension");
             }
         }
@@ -2873,6 +2894,8 @@ fn main() {
             "unit km = 1000 * Meter",
             "pub unit km = 1000 * Meter",
             "pub(pkg) unit km = 1000 * Meter",
+            "pub unit USD: Currency",
+            "pub(pkg) unit JPY: Currency = 0.0067 * USD",
             "import measures\nunit lane = 2 * measures.km",
             "unit a = Meter; unit b = Second",
         ] {
@@ -2882,12 +2905,28 @@ fn main() {
                 "{valid_unit}"
             );
         }
+        for valid_dim in [
+            "dimension Currency",
+            "pub dimension Currency",
+            "pub(pkg) dimension Angle",
+            "import a\ndimension Pixel",
+            "dimension A; dimension B",
+        ] {
+            assert_eq!(
+                lexical_requires_stage2(valid_dim),
+                Some("user-defined unit dimension"),
+                "{valid_dim}"
+            );
+        }
         for not_unit_decl in [
             "x = unit\ny = 1",
             "x = s.unit\ny = 1",
             "fn f() {\n  let unit = 1\n  let mut x = 0\n  let mut y = 0\n  x = unit\n  y = 1\n}",
-            "struct S { unit: Int }\nfn f(s: S) {\n  let mut x = 0\n  let mut y = 0\n  x = s.unit\n  y = 1\n}",
+            "struct S { unit: Int, dimension: Int }\nfn f(s: S) {\n  let mut x = 0\n  let mut y = 0\n  x = s.unit\n  y = 1\n}",
             "fn f() { unit x = 1 }",
+            "fn f() { dimension Pixel }",
+            "fn f() {\n  let dimension = 1\n  let x = dimension\n}",
+            "// dimension Pixel\nfn main() { let s = \"dimension Currency\" }",
         ] {
             assert_eq!(
                 lexical_requires_stage2(not_unit_decl),

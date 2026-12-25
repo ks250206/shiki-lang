@@ -14,22 +14,52 @@ pub struct Row { pub labels: Array[String], pub tail: Option[String], pub callba
 // Celsius and Fahrenheit display as Kelvin while preserving scaling diagnostics).
 pub enum TempScale { Linear, Kelvin, Celsius, Fahrenheit }
 
-// Canonical SI physical dimension with exponents in kg, m, s, A, K, mol, cd order.
+// A single base dimension axis and its non-zero signed 16-bit exponent.
+// Built-in SI axes use canonical IDs `"kg"`, `"m"`, `"s"`, `"A"`, `"K"`, `"mol"`, `"cd"`.
+// User-defined base dimensions use their fully-qualified module ID (`"<module>::<Name>"`).
+pub struct DimTerm { pub id: String, pub exp: Int }
+
+// Canonical physical or domain dimension represented as a sorted sparse table
+// of `(QualifiedDimId, non-zero i16 exponent)` terms, plus temperature scale.
 pub struct Dim {
   pub name: String,
-  pub kg: Int,
-  pub m: Int,
-  pub s: Int,
-  pub a: Int,
-  pub k: Int,
-  pub mol: Int,
-  pub cd: Int,
+  pub terms: Array[DimTerm],
   pub scale: TempScale,
 }
 
 // Structured trait object reference: canonical head trait name, the type
 // arguments of a generic trait (ADR 0395) and the Send/Sync markers.
 pub struct TraitRef { pub name: String, pub args: Array[Ty], pub send: Bool, pub sync: Bool }
+fn display_axis(id: String) -> String {
+  match id.strip_prefix("@::") {
+    Some(short) => short,
+    None => id.replace("::", "."),
+  }
+}
+
+pub fn display_dim_name(name: String) -> String {
+  if !name.contains("::") {
+    return name
+  }
+  if !name.contains(" ") {
+    if let Some((base, exp)) = name.split_once("^") {
+      let shown = display_axis(base)
+      return if exp == "1" { shown } else { shown + "^" + exp }
+    }
+    return display_axis(name)
+  }
+  let mut out: Array[String] = []
+  for part in name.split(" ") {
+    if let Some((base, exp)) = part.split_once("^") {
+      out = out.push(display_axis(base) + "^" + exp)
+    } else {
+      out = out.push(display_axis(part))
+    }
+  }
+  out.join(" ")
+}
+
+// Structured trait object reference: canonical head trait name plus Send/Sync markers.
 
 pub enum Ty {
   TyUnit,
@@ -725,7 +755,11 @@ pub fn key(t: Ty) -> String {
       for i in 0..<atoms.len() { parts = parts.push(coefficients[i].to_string() + "*" + key(atoms[i])) }
       "G" + c.to_string() + ";" + atoms.len().to_string() + "(" + parts.join(",") + ")"
     },
-    Ty.TyDim(d) => "D" + seg(d.name) + d.kg.to_string() + "," + d.m.to_string() + "," + d.s.to_string() + "," + d.a.to_string() + "," + d.k.to_string() + "," + d.mol.to_string() + "," + d.cd.to_string() + "," + temp_scale_code(d.scale),
+    Ty.TyDim(d) => {
+      let mut parts: Array[String] = []
+      for term in d.terms { parts = parts.push(seg(term.id) + term.exp.to_string()) }
+      "D" + seg(d.name) + d.terms.len().to_string() + "[" + parts.join(",") + "]" + temp_scale_code(d.scale)
+    },
     Ty.TyProj(owner, item) => "P" + seg(owner) + seg(item),
     Ty.TyOther(n) => "o" + seg(n),
     Ty.TyNamed(n, args) => {
@@ -809,7 +843,7 @@ pub fn show(t: Ty) -> String {
     Ty.TyNatLin(c, atoms, coefficients) => show_nat(c, atoms, coefficients),
     Ty.TyDim(d) => match d.scale {
       TempScale.Celsius | TempScale.Fahrenheit => "Kelvin",
-      _ => d.name,
+      _ => display_dim_name(d.name),
     },
     Ty.TyProj(owner, item) => owner + "." + item,
     Ty.TyOther("Celsius") | Ty.TyOther("Fahrenheit") => "Kelvin",
@@ -1351,7 +1385,25 @@ fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Failure] {
         return unify_all(inf, xs, ys, 1)
       }
     }
-    if name == "Quantity" || name == "Complex" || name == "Tensor" && !has_var(left) && !has_var(right) {
+    if name == "Quantity" {
+      if let Ty.TyNamed("Quantity", ys) = right {
+        let xs = parts(left)
+        if xs.len() == 2 && ys.len() == 2 && xs[0] == ys[0] {
+          match (xs[1], ys[1]) {
+            (Ty.TyDim(a), Ty.TyDim(b)) => {
+              if a.terms == b.terms && (a.scale == TempScale.Linear) == (b.scale == TempScale.Linear) {
+                return Ok(inf)
+              }
+            },
+            _ => if show(left) == show(right) {
+              return Ok(inf)
+            },
+          }
+        }
+      }
+      return Err(failure(inf, "SHK-T001", left, right))
+    }
+    if name == "Complex" || name == "Tensor" && !has_var(left) && !has_var(right) {
       if show(left) == show(right) {
         return Ok(inf)
       }
@@ -1637,11 +1689,18 @@ fn structured_nat_dim_proj_and_dyn() {
   let (inf, x) = fresh(new_inf())
   assert resolve(unify(inf, conv(x), conv(Ty.TyInt)).unwrap(), x) == Ty.TyInt
   assert unify(inf, conv(Ty.TyString), conv(Ty.TyInt)).is_err()
-  let c = Dim { name: "Celsius", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: TempScale.Celsius }
-  let k = Dim { name: "Kelvin", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: TempScale.Kelvin }
+  let c = Dim { name: "Celsius", terms: [DimTerm { id: "K", exp: 1 }], scale: TempScale.Celsius }
+  let k = Dim { name: "Kelvin", terms: [DimTerm { id: "K", exp: 1 }], scale: TempScale.Kelvin }
+  let a_tok = Dim { name: "a::Token", terms: [DimTerm { id: "a::Token", exp: 1 }], scale: TempScale.Linear }
+  let b_tok = Dim { name: "b::Token", terms: [DimTerm { id: "b::Token", exp: 1 }], scale: TempScale.Linear }
   assert show(Ty.TyDim(c)) == "Kelvin"
   assert show(Ty.TyDim(k)) == "Kelvin"
+  assert show(Ty.TyDim(a_tok)) == "a.Token"
   assert key(Ty.TyDim(c)) != key(Ty.TyDim(k))
+  assert key(Ty.TyDim(a_tok)) != key(Ty.TyDim(b_tok))
+  assert unify(new_inf(), Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(c)]), Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(k)])).is_ok()
+  assert unify(new_inf(), Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(a_tok)]), Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(b_tok)])).is_err()
+  assert unify(new_inf(), Ty.TyNamed("Quantity", [Ty.TyNarrow("F32"), Ty.TyDim(k)]), Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(k)])).is_err()
   assert key(Ty.TyNat(2)) != key(Ty.TyOther("2"))
   assert key(Ty.TyProj("T", "Item")) != key(Ty.TyOther("T.Item"))
   assert shape_size(Ty.TyNamed("Tensor", [Ty.TyF64, Ty.TyNat(2), Ty.TyNat(3)])) == 6

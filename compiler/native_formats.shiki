@@ -52,21 +52,60 @@ fn f64_lit(x: F64) -> String {
   if s.contains(".") || s.contains("e") || s.contains("E") { s } else { s + ".0" }
 }
 
-fn unit_expr(dim: String) -> String {
-  if !dim.contains("^") {
-    return dim
+fn dim_axis_expr(g: resolve.Globals, md: resolve.Module, b: String) -> Option[String] {
+  match b {
+    "kg" => return Some("Kilogram"),
+    "m" => return Some("Meter"),
+    "s" => return Some("Second"),
+    "A" => return Some("Ampere"),
+    "K" => return Some("DeltaKelvin"),
+    "mol" => return Some("Mole"),
+    "cd" => return Some("Candela"),
+    _ => (),
+  }
+  if let Some((owner, uname)) = b.split_once("::") {
+    if owner == md.path {
+      return Some(uname)
+    }
+    if md.selected.get(uname) == Some(owner) {
+      return Some(uname)
+    }
+    for (alias, path) in md.aliases.iter() {
+      if path == owner && alias.get(0).unwrap().is_lowercase() {
+        return Some(alias + "." + uname)
+      }
+    }
+    return None
+  }
+  Some(b)
+}
+
+fn unit_expr(g: resolve.Globals, md: resolve.Module, dim: String) -> Option[String] {
+  if !dim.contains("^") && !dim.contains(" ") {
+    return dim_axis_expr(g, md, dim)
   }
   let mut parts: Array[String] = []
   for part in dim.split(" ") {
     if let Some((b, n)) = part.split_once("^") {
-      let name = match b {
-        "kg" => "Kilogram", "m" => "Meter", "s" => "Second", "A" => "Ampere",
-        "K" => "DeltaKelvin", "mol" => "Mole", "cd" => "Candela", _ => b,
-      }
+      let name = dim_axis_expr(g, md, b)?
       if n == "1" { parts = parts.push(name) } else { parts = parts.push(name + "^" + n) }
+    } else {
+      parts = parts.push(dim_axis_expr(g, md, part)?)
     }
   }
-  parts.join(" * ")
+  Some(parts.join(" * "))
+}
+
+fn quantity_ctor(g: resolve.Globals, md: resolve.Module, t: Ty, dim: String) -> Option[String] {
+  let scalar = if units.scalar(t) == Ty.TyNarrow("F32") { "F32" } else { "F64" }
+  Some("Quantity[" + scalar + ", " + unit_expr(g, md, dim)? + "]")
+}
+
+fn quantity_is_f32(t: Ty) -> Bool {
+  match t {
+    Ty.TyOption(x) | Ty.TyArray(x) => quantity_is_f32(x),
+    _ => units.dim(t) != "" && units.scalar(t) == Ty.TyNarrow("F32"),
+  }
 }
 
 fn module_qual(g: resolve.Globals, md: resolve.Module, home: Int, name: String) -> Option[String] {
@@ -94,7 +133,7 @@ fn enum_head(g: resolve.Globals, md: resolve.Module, q: String) -> Option[String
 
 fn spelling(g: resolve.Globals, md: resolve.Module, t: Ty) -> Option[String] {
   if units.dim(t) != "" {
-    return Some("Quantity[F64, " + unit_expr(units.canonical_name(units.dim(t))) + "]")
+    return quantity_ctor(g, md, t, units.canonical_name(units.dim(t)))
   }
   match t {
     Ty.TyString | Ty.TyInt | Ty.TyF64 | Ty.TyBool | Ty.TyChar => Some(types.show(t)),
@@ -362,8 +401,12 @@ fn in_spans(spans: Array[(Int, Int)], pos: Int) -> Bool {
   false
 }
 
-fn enc_unit_conv(dom: String, sc: String, off: String, e: String) -> String {
-  "{ let __si = (" + e + ").value(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __qv = (__si - " + off + ") / " + sc + "; if !__qv.is_finite() { return Err(\"expected finite quantity value\") }; " + dom + ".native_float(__qv)? }"
+fn enc_unit_conv(dom: String, sc: String, off: String, e: String, is_f32: Bool) -> String {
+  if is_f32 {
+    "{ let __si = (" + e + ").value().to_f64(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __qv32 = ((__si - " + off + ") / " + sc + ").to_f32(); if !__qv32.is_finite() { return Err(\"expected finite quantity value\") }; let __qv = __qv32.to_string().to_f64().unwrap_or(__qv32.to_f64()); " + dom + ".native_float(__qv)? }"
+  } else {
+    "{ let __si = (" + e + ").value(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __qv = (__si - " + off + ") / " + sc + "; if !__qv.is_finite() { return Err(\"expected finite quantity value\") }; " + dom + ".native_float(__qv)? }"
+  }
 }
 
 // =====================================================================
@@ -384,10 +427,11 @@ fn enc_field_expr(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete: T
   if let Some((_, scale, offset)) = codec.unit_spec(attrs) {
     let sc = f64_lit(scale)
     let off = f64_lit(offset)
+    let is_f32 = quantity_is_f32(concrete)
     match concrete {
-      Ty.TyOption(_) => return Some((gen, "match " + val_expr + " { None => \"null\", Some(__qx) => " + enc_unit_conv(dom, sc, off, "__qx") + " }")),
-      Ty.TyArray(_) => return Some((gen, "{ let mut __qa: Array[String] = []; for __qx in " + val_expr + " { __qa = __qa.push(" + enc_unit_conv(dom, sc, off, "__qx") + ") }; \"[\" + __qa.join(\",\") + \"]\" }")),
-      _ => return Some((gen, enc_unit_conv(dom, sc, off, val_expr))),
+      Ty.TyOption(_) => return Some((gen, "match " + val_expr + " { None => \"null\", Some(__qx) => " + enc_unit_conv(dom, sc, off, "__qx", is_f32) + " }")),
+      Ty.TyArray(_) => return Some((gen, "{ let mut __qa: Array[String] = []; for __qx in " + val_expr + " { __qa = __qa.push(" + enc_unit_conv(dom, sc, off, "__qx", is_f32) + ") }; \"[\" + __qa.join(\",\") + \"]\" }")),
+      _ => return Some((gen, enc_unit_conv(dom, sc, off, val_expr, is_f32))),
     }
   }
   let (gen, helper) = ensure_encode(gen, mode, concrete)?
@@ -487,9 +531,16 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   let full = "{ return Err(\"output exceeds " + (if mode == "se" { "4 MiB" } else { "16 MiB" }) + "\") }"
   let mut body = ""
   if units.dim(t) != "" {
-    let sym = quote_lit(units.unit_name(units.canonical_name(units.dim(t))).2)
-    let sym_expr = if units.canonical_name(units.dim(t)).contains("^") { dom + ".native_dim_symbol(" + quote_lit(units.canonical_name(units.dim(t))) + ")" } else { sym }
-    body = "let __si = __v.value()\nif !__si.is_finite() { return Err(\"expected finite quantity value\") }\nlet __n = " + dom + ".native_float(__si)?\n" + (if declared { "Ok(\"{\\\"value\\\":\" + __n + \",\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \"}\")" } else { "Ok(\"{\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \",\\\"value\\\":\" + __n + \"}\")" })
+    let d = units.dim_of(t).unwrap()
+    let dim_name = units.canonical_name(d.name)
+    let sym = quote_lit(units.unit_name(dim_name).2)
+    let sym_expr = if units.is_si_only(d) && dim_name.contains("^") { dom + ".native_dim_symbol(" + quote_lit(dim_name) + ")" } else { sym }
+    let load_si = if units.scalar(t) == Ty.TyNarrow("F32") {
+      "let __si32 = __v.value()\nif !__si32.is_finite() { return Err(\"expected finite quantity value\") }\nlet __si = __si32.to_string().to_f64().unwrap_or(__si32.to_f64())\n"
+    } else {
+      "let __si = __v.value()\nif !__si.is_finite() { return Err(\"expected finite quantity value\") }\n"
+    }
+    body = load_si + "let __n = " + dom + ".native_float(__si)?\n" + (if declared { "Ok(\"{\\\"value\\\":\" + __n + \",\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \"}\")" } else { "Ok(\"{\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \",\\\"value\\\":\" + __n + \"}\")" })
   } else {
     match t {
       Ty.TyString => { body = "if __v.byte_len() > 16777216 " + full + "\nlet __q = " + dom + ".native_quote(__v)\nif __q.byte_len() > 16777216 " + full + "\nOk(__q)" },
@@ -838,10 +889,16 @@ fn jdec_field_helper(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete
       return Some((gen, name))
     }
     let fty = spelling(gen.g, gen.md, concrete)?
-    let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
+    let item_ty = match concrete { Ty.TyOption(x) | Ty.TyArray(x) => x, _ => concrete }
+    let is_f32 = units.scalar(item_ty) == Ty.TyNarrow("F32")
+    let qctor = quantity_ctor(gen.g, gen.md, item_ty, dim_name)?
     let (g2, raw) = json_read(gen, mode, Ty.TyF64, "__raw", "__d", "__e")?
     gen = g2
-    let si = "let __si = __raw * " + f64_lit(scale) + " + " + f64_lit(offset) + "\nif !__si.is_finite() { return Err(" + dom + ".j_fault(__st, \"expected finite quantity value\")) }"
+    let si = if is_f32 {
+      "let __si64 = __raw * " + f64_lit(scale) + " + " + f64_lit(offset) + "\nlet __si = __si64.to_f32()\nif !__si.is_finite() { return Err(" + dom + ".j_fault(__st, \"expected finite quantity value\")) }"
+    } else {
+      "let __si = __raw * " + f64_lit(scale) + " + " + f64_lit(offset) + "\nif !__si.is_finite() { return Err(" + dom + ".j_fault(__st, \"expected finite quantity value\")) }"
+    }
     let body = match concrete {
       Ty.TyOption(_) => "let mut __st = " + dom + ".js_null(__t, __st0)\nif __st < 0 { return Err(" + dom + ".j_fault(__st0, \"too many values\")) }\nif __st >= " + JSON_CLOSED + " { return Ok((__st - " + JSON_CLOSED + ", None)) }\n" + raw + "\n" + si + "\nOk((__st, Some(" + qctor + "(__si))))",
       Ty.TyArray(_) => json_array_body(dom, fty, raw + "\n" + si, "__out = __out.push(" + qctor + "(__si))"),
@@ -1446,8 +1503,12 @@ fn ensure_json_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   let mut body = ""
   if units.dim(t) != "" {
     let dim_name = units.canonical_name(units.dim(t))
-    let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
-    body = "let (__s2, __si) = " + dom + ".jx_quantity(__c, __st0, " + quote_lit(dim_name) + ")?\nOk((__s2, " + qctor + "(__si)))"
+    let qctor = quantity_ctor(gen.g, gen.md, t, dim_name)?
+    if units.scalar(t) == Ty.TyNarrow("F32") {
+      body = "let (__s2, __si64) = " + dom + ".jx_quantity(__c, __st0, " + quote_lit(dim_name) + ")?\nlet __si = __si64.to_f32()\nif !__si.is_finite() { return Err(" + dom + ".j_fault(__s2, \"expected finite quantity value\")) }\nOk((__s2, " + qctor + "(__si)))"
+    } else {
+      body = "let (__s2, __si) = " + dom + ".jx_quantity(__c, __st0, " + quote_lit(dim_name) + ")?\nOk((__s2, " + qctor + "(__si)))"
+    }
   } else {
     match t {
       Ty.TyString | Ty.TyChar | Ty.TyBool | Ty.TyInt | Ty.TyF64 | Ty.TyOption(_) => {
@@ -1672,21 +1733,28 @@ fn vdec_field_helper(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete
     let sc = f64_lit(scale)
     let off = f64_lit(offset)
     let fty = spelling(gen.g, gen.md, concrete)?
-    let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
+    let item_ty = match concrete { Ty.TyOption(x) | Ty.TyArray(x) => x, _ => concrete }
+    let is_f32 = units.scalar(item_ty) == Ty.TyNarrow("F32")
+    let qctor = quantity_ctor(gen.g, gen.md, item_ty, dim_name)?
+    let make_si = if is_f32 {
+      "let __si = (__raw * " + sc + " + " + off + ").to_f32()\n"
+    } else {
+      "let __si = __raw * " + sc + " + " + off + "\n"
+    }
     let mut body = ""
     match concrete {
       Ty.TyOption(_) => {
         if mode == "td" {
-          body = "let __r1 = " + dom + ".v_count(" + dom + ".v_count(__rem)?)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\nlet __si = __raw * " + sc + " + " + off + "\nif !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, Some(" + qctor + "(__si))))"
+          body = "let __r1 = " + dom + ".v_count(" + dom + ".v_count(__rem)?)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\n" + make_si + "if !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, Some(" + qctor + "(__si))))"
         } else {
-          body = "let __r0 = " + dom + ".v_count(__rem)?\nif __v.is_null() { return Ok((__r0, None)) }\nlet __r1 = " + dom + ".v_count(__r0)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\nlet __si = __raw * " + sc + " + " + off + "\nif !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, Some(" + qctor + "(__si))))"
+          body = "let __r0 = " + dom + ".v_count(__rem)?\nif __v.is_null() { return Ok((__r0, None)) }\nlet __r1 = " + dom + ".v_count(__r0)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\n" + make_si + "if !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, Some(" + qctor + "(__si))))"
         }
       },
       Ty.TyArray(_) => {
-        body = "let mut __r1 = " + dom + ".v_count(__rem)?\nlet __xs = match __v.as_array() { Some(__a) => __a, None => return Err((__r1, \"expected '['\")) }\nlet mut __out: " + fty + " = []\nfor __item in __xs {\n  __r1 = " + dom + ".v_count(__r1)?\n  let __raw = match __item { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\n  let __si = __raw * " + sc + " + " + off + "\n  if !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\n  __out = __out.push(" + qctor + "(__si))\n}\nOk((__r1, __out))"
+        body = "let mut __r1 = " + dom + ".v_count(__rem)?\nlet __xs = match __v.as_array() { Some(__a) => __a, None => return Err((__r1, \"expected '['\")) }\nlet mut __out: " + fty + " = []\nfor __item in __xs {\n  __r1 = " + dom + ".v_count(__r1)?\n  let __raw = match __item { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\n  " + make_si + "  if !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\n  __out = __out.push(" + qctor + "(__si))\n}\nOk((__r1, __out))"
       },
       _ => {
-        body = "let __r1 = " + dom + ".v_count(__rem)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\nlet __si = __raw * " + sc + " + " + off + "\nif !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, " + qctor + "(__si)))"
+        body = "let __r1 = " + dom + ".v_count(__rem)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\n" + make_si + "if !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, " + qctor + "(__si)))"
       },
     }
     let def = "\nfn " + name + "(__v: " + dom + ".Value, __rem: Int, __d: Int) -> Result[(Int, " + fty + "), (Int, String)] {\n" + body + "\n}\n"
@@ -2088,8 +2156,12 @@ fn ensure_val_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   let mut body = ""
   if units.dim(t) != "" {
     let dim_name = units.canonical_name(units.dim(t))
-    let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
-    body = "let __r1 = " + dom + ".v_count(__rem)?\nlet __si = " + dom + ".v_quantity(__v, __r1, " + quote_lit(dim_name) + ", " + tflag + ")?\nOk((__r1, " + qctor + "(__si)))"
+    let qctor = quantity_ctor(gen.g, gen.md, t, dim_name)?
+    if units.scalar(t) == Ty.TyNarrow("F32") {
+      body = "let __r1 = " + dom + ".v_count(__rem)?\nlet __si64 = " + dom + ".v_quantity(__v, __r1, " + quote_lit(dim_name) + ", " + tflag + ")?\nlet __si = __si64.to_f32()\nif !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, " + qctor + "(__si)))"
+    } else {
+      body = "let __r1 = " + dom + ".v_count(__rem)?\nlet __si = " + dom + ".v_quantity(__v, __r1, " + quote_lit(dim_name) + ", " + tflag + ")?\nOk((__r1, " + qctor + "(__si)))"
+    }
   } else {
     match t {
       Ty.TyString => {
@@ -2234,15 +2306,23 @@ fn csv_encode_scalar(gen: Gen, t: Ty, val_expr: String, unit_opt: Option[(String
     _ => (),
   }
   if units.dim(t) != "" {
+    let is_f32 = units.scalar(t) == Ty.TyNarrow("F32")
     if let Some((_, scale, offset)) = unit_opt {
       let sc = f64_lit(scale)
       let off = f64_lit(offset)
+      if is_f32 {
+        return Some((gen, "{ let __si = (" + val_expr + ").value().to_f64(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __qv32 = ((__si - " + off + ") / " + sc + ").to_f32(); if !__qv32.is_finite() { return Err(\"expected finite quantity value\") }; let __qv = __qv32.to_string().to_f64().unwrap_or(__qv32.to_f64()); " + csv + ".csv_format_f64(__qv, __opts.decimal, __opts.delimiter, __opts.quote)? }"))
+      }
       return Some((gen, "{ let __si = (" + val_expr + ").value(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __qv = (__si - " + off + ") / " + sc + "; if !__qv.is_finite() { return Err(\"expected finite quantity value\") }; " + csv + ".csv_format_f64(__qv, __opts.decimal, __opts.delimiter, __opts.quote)? }"))
     }
     let gen = Gen { need_serde: true, ..gen }
-    let dim_name = units.canonical_name(units.dim(t))
+    let d = units.dim_of(t).unwrap()
+    let dim_name = units.canonical_name(d.name)
     let sym = quote_lit(units.unit_name(dim_name).2)
-    let sym_expr = if dim_name.contains("^") { dom + ".native_dim_symbol(" + quote_lit(dim_name) + ")" } else { sym }
+    let sym_expr = if units.is_si_only(d) && dim_name.contains("^") { dom + ".native_dim_symbol(" + quote_lit(dim_name) + ")" } else { sym }
+    if is_f32 {
+      return Some((gen, "{ let __si32 = (" + val_expr + ").value(); if !__si32.is_finite() { return Err(\"expected finite quantity value\") }; let __si = __si32.to_string().to_f64().unwrap_or(__si32.to_f64()); let __ns = " + dom + ".native_float(__si)?; let __nf = if __opts.decimal == ',' { __ns.replace(\".\", \",\") } else { __ns }; " + csv + ".csv_quote_cell(__nf + \" \" + " + sym_expr + ", __opts.delimiter, __opts.quote)? }"))
+    }
     return Some((gen, "{ let __si = (" + val_expr + ").value(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __ns = " + dom + ".native_float(__si)?; let __nf = if __opts.decimal == ',' { __ns.replace(\".\", \",\") } else { __ns }; " + csv + ".csv_quote_cell(__nf + \" \" + " + sym_expr + ", __opts.delimiter, __opts.quote)? }"))
   }
   match t {
@@ -2338,13 +2418,20 @@ fn csv_decode_scalar(gen: Gen, t: Ty, text_expr: String, quoted_expr: String, un
   }
   if units.dim(t) != "" {
     let dim_name = units.canonical_name(units.dim(t))
-    let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
+    let is_f32 = units.scalar(t) == Ty.TyNarrow("F32")
+    let qctor = quantity_ctor(gen.g, gen.md, t, dim_name)?
     if let Some((_, scale, offset)) = unit_opt {
       let sc = f64_lit(scale)
       let off = f64_lit(offset)
+      if is_f32 {
+        return Some((gen, "{ let __raw = " + csv + ".csv_parse_f64(" + text_expr + ", __opts.decimal)?; let __si = (__raw * " + sc + " + " + off + ").to_f32(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; " + qctor + "(__si) }"))
+      }
       return Some((gen, "{ let __raw = " + csv + ".csv_parse_f64(" + text_expr + ", __opts.decimal)?; let __si = __raw * " + sc + " + " + off + "; if !__si.is_finite() { return Err(\"expected finite quantity value\") }; " + qctor + "(__si) }"))
     }
     let gen = Gen { need_serde: true, ..gen }
+    if is_f32 {
+      return Some((gen, "{ let __si = " + dom + ".native_parse_quantity(" + text_expr + ", " + quote_lit(dim_name) + ", __opts.decimal)?.to_f32(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; " + qctor + "(__si) }"))
+    }
     return Some((gen, qctor + "(" + dom + ".native_parse_quantity(" + text_expr + ", " + quote_lit(dim_name) + ", __opts.decimal)?)"))
   }
   match t {

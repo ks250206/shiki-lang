@@ -1350,8 +1350,9 @@ impl fmt::Display for Nested<'_> {
 }
 
 /// The name prefix of the record ADT of a quantity, followed by the unit
-/// it prints (ADR 0288).
+/// it prints (ADR 0288). F32 quantities use `@quantity_f32:` (ADR 0406).
 pub const QUANTITY: &str = "@quantity:";
+pub const QUANTITY_F32: &str = "@quantity_f32:";
 
 fn write_magnitude(f: &mut fmt::Formatter<'_>, x: f64) -> fmt::Result {
     if x != 0.0 && x.is_finite() && !(1e-6..1e9).contains(&x.abs()) {
@@ -1548,7 +1549,7 @@ impl Value {
             }
             // A struct-like variant shows its hidden payload struct
             // `E@V` as `V { .. }` (ADR 0120).
-            Self::Variant(_, args, _) if matches!(&args[..], [Self::Record(name, _, _)] if !name.starts_with(QUANTITY) && name.rsplit("::").next().unwrap().contains('@')) => {
+            Self::Variant(_, args, _) if matches!(&args[..], [Self::Record(name, _, _)] if !name.starts_with(QUANTITY) && !name.starts_with(QUANTITY_F32) && name.rsplit("::").next().unwrap().contains('@')) => {
                 args[0].fmt(f)
             }
             Self::Variant(tag, args, _) => {
@@ -1602,6 +1603,15 @@ impl Value {
                     && let Some(x) = fields.get("value").and_then(Self::float)
                 {
                     write_magnitude(f, x)?;
+                    if !unit.is_empty() {
+                        write!(f, " {unit}")?;
+                    }
+                    return Ok(());
+                }
+                if let Some(unit) = name.strip_prefix(QUANTITY_F32)
+                    && let Some(Self::Lit(Literal::Narrow(dt, x))) = fields.get("value")
+                {
+                    write_magnitude(f, dt.shortest(*x))?;
                     if !unit.is_empty() {
                         write!(f, " {unit}")?;
                     }

@@ -116,8 +116,8 @@ fn declarations(g: resolve.Globals) -> Declarations {
 
 // Bump schema version whenever the serialized type/table layout changes so
 // older cache entries are never mis-decoded.
-pub const CACHE_SCHEMA_VERSION: String = "v5"
-const TABLE_HEADER: String = "shk-tbl-v5"
+pub const CACHE_SCHEMA_VERSION: String = "v6"
+const TABLE_HEADER: String = "shk-tbl-v6"
 
 // Prefix syntax preserves TyParam vs TyNamed, structured Nat/Dim/Proj/TraitRef,
 // residual TyOther spelling, effect-row tails and callback bits that the
@@ -130,7 +130,11 @@ fn encode(t: Ty) -> String {
     Ty.TyVar(n) => "x\0" + n.to_string(),
     Ty.TyNat(n) => "N\0" + n.to_string(),
     Ty.TyNatLin(c, atoms, coefficients) => ["G", c.to_string(), atoms.len().to_string()].concat(coefficients.iter().map(fn(k: Int) { k.to_string() }).collect()).concat(atoms.iter().map(encode).collect()).join("\0"),
-    Ty.TyDim(d) => ["D", d.name, d.kg.to_string(), d.m.to_string(), d.s.to_string(), d.a.to_string(), d.k.to_string(), d.mol.to_string(), d.cd.to_string(), ty.temp_scale_code(d.scale)].join("\0"),
+    Ty.TyDim(d) => {
+      let mut parts = ["D", d.name, ty.temp_scale_code(d.scale), d.terms.len().to_string()]
+      for item in d.terms { parts = parts.push(item.id).push(item.exp.to_string()) }
+      parts.join("\0")
+    },
     Ty.TyProj(owner, item) => "P\0" + owner + "\0" + item,
     Ty.TyDyn(r) => ["T", r.name, r.send.to_string(), r.sync.to_string(), r.args.len().to_string()].concat(r.args.iter().map(encode).collect()).join("\0"),
     Ty.TyOther(n) => "o\0" + n,
@@ -205,18 +209,25 @@ fn decode(xs: Array[String], at: Int) -> Option[(Ty, Int)] {
       Some((t, pos))
     },
     "D" => {
-      if i + 9 > xs.len() {
+      if i + 3 > xs.len() {
         return None
       }
-      let kg = xs[i + 1].to_int()?
-      let m = xs[i + 2].to_int()?
-      let s = xs[i + 3].to_int()?
-      let a = xs[i + 4].to_int()?
-      let k = xs[i + 5].to_int()?
-      let mol = xs[i + 6].to_int()?
-      let cd = xs[i + 7].to_int()?
-      let scale = ty.parse_temp_scale(xs[i + 8])?
-      Some((Ty.TyDim(ty.Dim { name: xs[i], kg, m, s, a, k, mol, cd, scale }), i + 9))
+      let scale = ty.parse_temp_scale(xs[i + 1])?
+      let count = xs[i + 2].to_int()?
+      if count < 0 || count > (xs.len() - (i + 3)) / 2 {
+        return None
+      }
+      let mut terms: Array[ty.DimTerm] = []
+      let mut pos = i + 3
+      for _ in 0..<count {
+        let exp = xs[pos + 1].to_int()?
+        if exp == 0 || exp < -32768 || exp > 32767 {
+          return None
+        }
+        terms = terms.push(ty.DimTerm { id: xs[pos], exp })
+        pos += 2
+      }
+      Some((Ty.TyDim(ty.Dim { name: xs[i], terms, scale }), pos))
     },
     "P" => if i + 2 <= xs.len() { Some((Ty.TyProj(xs[i], xs[i + 1]), i + 2)) } else { None },
     "T" => {
@@ -428,7 +439,12 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
     }
     parts = parts.push(name).push(digest)
     // Also fingerprint the resolved public surface. A local alias can depend
-    // on a private or imported unit whose scale changed in another file.
+    // on a private or imported unit/dimension whose scale or identity changed in another file.
+    for d in m.program.dimensions {
+      if d.visibility != ast.Visibility.Private {
+        parts = parts.push("dim").push(d.name.text).push(d.id)
+      }
+    }
     for u in m.program.unit_aliases {
       if u.visibility != ast.Visibility.Private {
         parts = parts.push("unit").push(u.name.text).push(u.dimension).push(u.scale.to_bits().to_string())
@@ -502,9 +518,10 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
 }
 
 @test
-fn cache_v4_roundtrips_structured_types_and_rejects_older_tables() {
-  let dim = ty.Dim { name: "MeterPerSecond", kg: 0, m: 1, s: -1, a: 0, k: 0, mol: 0, cd: 0, scale: ty.TempScale.Linear }
-  let celsius = ty.Dim { name: "Celsius", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: ty.TempScale.Celsius }
+fn cache_v6_roundtrips_structured_types_and_rejects_legacy() {
+  let dim = ty.Dim { name: "MeterPerSecond", terms: [ty.DimTerm { id: "m", exp: 1 }, ty.DimTerm { id: "s", exp: -1 }], scale: ty.TempScale.Linear }
+  let celsius = ty.Dim { name: "Celsius", terms: [ty.DimTerm { id: "K", exp: 1 }], scale: ty.TempScale.Celsius }
+  let currency = ty.Dim { name: "finance::Currency", terms: [ty.DimTerm { id: "finance::Currency", exp: 1 }], scale: ty.TempScale.Linear }
   let n = Ty.TyParam("$N")
   let samples: Array[Ty] = [
     Ty.TyNat(42),
@@ -512,7 +529,9 @@ fn cache_v4_roundtrips_structured_types_and_rejects_older_tables() {
     Ty.TyNamed("Vector", [Ty.TyInt, ty.nat_sub(ty.nat_add(ty.nat_scale(2, n), Ty.TyParam("$M")), Ty.TyNat(1))]),
     Ty.TyNamed("Tensor", [Ty.TyF64, Ty.TyNat(2), Ty.TyNat(3)]),
     Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(dim)]),
+    Ty.TyNamed("Quantity", [Ty.TyNarrow("F32"), Ty.TyDim(dim)]),
     Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(celsius)]),
+    Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(currency)]),
     Ty.TyProj("T", "Item"),
     ty.dyn_trait("geo.Shape", true, false),
     ty.dyn_trait("Display", true, true),
@@ -576,6 +595,11 @@ fn cache_v4_roundtrips_structured_types_and_rejects_older_tables() {
     [TABLE_HEADER, "0", "9", "1", "5", "-", "-", "Tag", "i", "0", "0"].join("\0"),
     ["shk-tbl-v2", "0"].join("\0"),
     ["shk-tbl-v3", "0", "0", "0"].join("\0"),
+    ["shk-tbl-v5", "0", "0", "0"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "D", "Meter", "9", "0"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "D", "Meter", "0", "1", "m", "0"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "D", "Meter", "0", "1", "m"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "D", "Meter", "0", "-1"].join("\0"),
   ]
   for bad in malformed {
     assert unpack(0, bad, decls).is_none()

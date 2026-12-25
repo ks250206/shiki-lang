@@ -1440,12 +1440,31 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
         return Err(fail(st, e.span, "SHK-T009", "wrong number of constructor arguments"))
       }
       if text.starts_with("Quantity[") {
-        let input = c[0]
         if csv {
           return Err(fail(st, e.span, "SHK-T009", "CSV requires a rank-2 tensor"))
         }
-        let (st, _) = expect(st, input, Ty.TyF64)?
-        return Ok((st, units.quantity(text.substring(14, text.len() - 1).unwrap()).map_err(fn(msg) { fail(st, e.span, "SHK-T010", msg) })?))
+        let inner = text.substring(9, text.len() - 1).unwrap()
+        let (scalar_name, dim_text) = inner.split_once(", ").ok_or(fail(st, e.span, "SHK-T010", "invalid Quantity constructor"))?
+        let scalar = match scalar_name {
+          "F64" => Ty.TyF64,
+          "F32" => Ty.TyNarrow("F32"),
+          _ => return Err(fail(st, e.span, "SHK-T010", "quantities require F32 or F64")),
+        }
+        // Unwrap parser-synthesized unit scaling/offset nodes (same span as Construct)
+        // so F32 inputs check against F32 before widening to F64 for linear conversion.
+        let mut input = c[0]
+        if scalar == Ty.TyNarrow("F32") {
+          while st.arena[input].span == e.span {
+            match st.arena[input].kind {
+              Syntax.Expr(ExprKind.Binary("*")) | Syntax.Expr(ExprKind.Binary("+")) if st.arena[input].children.len() == 2 => {
+                input = st.arena[input].children[0]
+              },
+              _ => break,
+            }
+          }
+        }
+        let (st, _) = expect(st, input, scalar)?
+        return Ok((st, units.quantity_of(scalar, dim_text).map_err(fn(msg) { fail(st, e.span, "SHK-T010", msg) })?))
       }
       let t = tensor.construct(text)
       let size = types.shape_size(t)
@@ -2417,7 +2436,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       return Err(fail(st, n.span, "SHK-T010", "Complex components require identical dimensions"))
     }
     let (st, t) = join(st, a, b, n.span)?
-    if t != Ty.TyF64 && units.dim(t) == "" {
+    if t != Ty.TyF64 && !(units.dim(t) != "" && units.scalar(t) == Ty.TyF64) {
       return Err(fail(st, n.span, "SHK-T010", "Complex requires F64 or a quantity with F64 components"))
     }
     return Ok((st, units.complex(t)))
@@ -4551,6 +4570,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
   }
   let dim = units.dim(t)
   if dim != "" {
+    let qscalar = units.scalar(t)
     if n.text == "sqrt" {
       if units.shifted(dim) {
         return Err(fail(st, n.span, "SHK-T010", units.scaling_error(dim)))
@@ -4559,11 +4579,11 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       if d == "" {
         return Err(fail(st, n.span, "SHK-T010", "quantity sqrt requires even unit exponents"))
       }
-      return apply(st, n, types.function([], units.quantity(d).map_err(fn(msg) { fail(st, n.span, "SHK-T010", msg) })?), args, true)
+      return apply(st, n, types.function([], units.quantity_of(qscalar, d).map_err(fn(msg) { fail(st, n.span, "SHK-T010", msg) })?), args, true)
     }
     if n.text == "pow" || n.text == "powi" {
       arity(st, n, 1, args.len())?
-      return apply(st, n, types.function([Ty.TyInt], quantity_power(st, dim, args[0])?), args, true)
+      return apply(st, n, types.function([Ty.TyInt], quantity_power(st, qscalar, dim, args[0])?), args, true)
     }
     if n.text == "min" || n.text == "max" {
       arity(st, n, 1, args.len())?
@@ -4577,7 +4597,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       if let Some(ExprKind.Construct(text, _)) = kind_of(st, args[0]) {
         let target = text.substring(14, text.len() - 1).unwrap()
         if units.canonical_name(dim) != units.canonical_name(target) {
-          return Err(fail(st, st.arena[args[0]].span, "SHK-T010", "cannot convert " + units.canonical_name(dim) + " to " + units.canonical_name(target)))
+          return Err(fail(st, st.arena[args[0]].span, "SHK-T010", "cannot convert " + units.display_name(dim) + " to " + units.display_name(target)))
         }
       }
     }
@@ -5745,14 +5765,14 @@ pub fn operator_name(op: String) -> String {
 
 fn scientific(t: Ty) -> Bool { tensor.is_tensor(t) || units.dim(t) != "" || units.is_complex(t) }
 
-fn quantity_power(st: St, d: String, id: Int) -> Result[Ty, Problem] {
+fn quantity_power(st: St, scalar: Ty, d: String, id: Int) -> Result[Ty, Problem] {
   if units.shifted(d) {
     return Err(fail(st, st.arena[id].span, "SHK-T010", units.scaling_error(d)))
   }
   if let Some(ExprKind.Lit(lexer.Literal.Int(n))) = kind_of(st, id) {
     let out = units.power(d, n).map_err(fn(msg) { fail(st, st.arena[id].span, "SHK-T010", msg) })?
     if out != "" {
-      return units.quantity(out).map_err(fn(msg) { fail(st, st.arena[id].span, "SHK-T010", msg) })
+      return units.quantity_of(scalar, out).map_err(fn(msg) { fail(st, st.arena[id].span, "SHK-T010", msg) })
     }
   }
   Err(fail(st, st.arena[id].span, "SHK-T010", "quantity power requires a literal integer and dimensions within the signed 16-bit range"))
@@ -5793,10 +5813,10 @@ fn lift(st: St, op: String, x: Ty, y: Ty, site: Span) -> Out {
     return Ok((next, res(next, types.rebuild(t, parts))))
   }
   let arithmetic = ["+", "-", "*", "/"].contains(op)
-  if arithmetic && !(x == Ty.TyF64 && op == "/") {
+  if arithmetic && !(units.valid_scalar(x) && op == "/") {
     match units.arithmetic(x, op, y) {
       Ok(Some(t)) => return Ok((st, t)),
-      Err(msg) => return Err(fail(st, site, "SHK-T010", if op == "+" || op == "-" { "incompatible quantities: " + units.canonical_name(units.dim(x)) + " " + op + " " + units.canonical_name(units.dim(y)) } else { msg })),
+      Err(msg) => return Err(fail(st, site, "SHK-T010", if (op == "+" || op == "-") && units.scalar(x) == units.scalar(y) { "incompatible quantities: " + units.display_name(units.dim(x)) + " " + op + " " + units.display_name(units.dim(y)) } else { msg })),
       _ => (),
     }
   }
@@ -6006,7 +6026,7 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
       }
     }
     if op == "**" && units.dim(x) != "" {
-      return Ok((st, quantity_power(st, units.dim(x), right)?))
+      return Ok((st, quantity_power(st, units.scalar(x), units.dim(x), right)?))
     }
     let tensors = tensor.is_tensor(x) || tensor.is_tensor(y)
     if tensors && ["+", "-", "*", "/"].contains(op) {

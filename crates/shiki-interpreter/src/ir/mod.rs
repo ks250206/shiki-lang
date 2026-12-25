@@ -18,7 +18,7 @@ mod pattern;
 pub mod prelude;
 pub(crate) mod scientific;
 
-pub use crate::value::QUANTITY;
+pub use crate::value::{QUANTITY, QUANTITY_F32};
 mod run;
 pub mod seq;
 mod verify;

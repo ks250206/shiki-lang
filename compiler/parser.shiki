@@ -59,19 +59,32 @@ fn closer(w: String) -> String {
 
 fn prepare(l: Lexed) -> Input { prepare_structural(l).0 }
 
-fn prepare_units(l: Lexed, measures: Map[String, ast.UnitAlias]) -> Input {
-  let (base, declarations) = prepare_structural(l)
+fn at_top_level_item_start(w: Array[String], i: Int) -> Bool {
+  let mut prev = i
+  while prev > 0 && w[prev - 1] == "\n" { prev -= 1 }
+  let head = if prev >= 4 && w[prev - 4] == "pub" && w[prev - 3] == "(" && w[prev - 2] == "pkg" && w[prev - 1] == ")" {
+    prev - 4
+  } else if prev >= 1 && w[prev - 1] == "pub" {
+    prev - 1
+  } else {
+    i
+  }
+  head == 0 || w[head - 1] == "\n" || w[head - 1] == ";" || w[head - 1] == "}"
+}
+
+fn prepare_units(l: Lexed, module_path: String, measures: Map[String, ast.UnitAlias]) -> Input {
+  let (base, dim_declarations, declarations) = prepare_structural(l)
   let p = Input { measures, resolve_units: true, ..base }
-  if declarations.is_empty() || !p.errors.is_empty() {
+  if dim_declarations.is_empty() && declarations.is_empty() || !p.errors.is_empty() {
     return p
   }
-  match define_units(p, declarations) {
+  match define_dimensions_and_units(p, module_path, dim_declarations, declarations) {
     Ok(table) => Input { measures: table, ..p },
     Err(d) => Input { errors: p.errors.push(d), ..p },
   }
 }
 
-fn prepare_structural(l: Lexed) -> (Input, Array[Int]) {
+fn prepare_structural(l: Lexed) -> (Input, Array[Int], Array[Int]) {
   let mut ts: Array[Token] = []
   let mut w: Array[String] = []
   let reserved = lexer.reserved()
@@ -147,25 +160,18 @@ fn prepare_structural(l: Lexed) -> (Input, Array[Int]) {
   let mut operation_names: Set[String] = Set.new()
   let mut imported: Set[String] = Set.new()
   let mut const_names: Set[String] = Set.new()
+  let mut dim_declarations: Array[Int] = []
   let mut declarations: Array[Int] = []
   let mut level = 0
   for i in 0..<w.len() - 1 {
     let word = w[i]
     if level == 0 && (word == "struct" || word == "enum" || word == "type" || word == "newtype") { declared = declared.insert(w[i + 1]) }
     if level == 0 && word == "newtype" { newtypes = newtypes.insert(w[i + 1]) }
-    if level == 0 && word == "unit" && names[i + 1] && i + 2 < w.len() && w[i + 2] == "=" {
-      let mut prev = i
-      while prev > 0 && w[prev - 1] == "\n" { prev -= 1 }
-      let head = if prev >= 4 && w[prev - 4] == "pub" && w[prev - 3] == "(" && w[prev - 2] == "pkg" && w[prev - 1] == ")" {
-        prev - 4
-      } else if prev >= 1 && w[prev - 1] == "pub" {
-        prev - 1
-      } else {
-        i
-      }
-      if head == 0 || w[head - 1] == "\n" || w[head - 1] == ";" || w[head - 1] == "}" {
-        declarations = declarations.push(i + 1)
-      }
+    if level == 0 && word == "dimension" && names[i + 1] && at_top_level_item_start(w, i) {
+      dim_declarations = dim_declarations.push(i + 1)
+    }
+    if level == 0 && word == "unit" && names[i + 1] && i + 2 < w.len() && (w[i + 2] == "=" || w[i + 2] == ":") && at_top_level_item_start(w, i) {
+      declarations = declarations.push(i + 1)
     }
     if level == 0 && word == "enum" && i + 2 < w.len() {
       let open = if w[i + 2] == "[" { close[i + 2] + 1 } else { i + 2 }
@@ -226,7 +232,7 @@ fn prepare_structural(l: Lexed) -> (Input, Array[Int]) {
     else if level > 0 && (ts[i].kind == Kind.FEnd || word == "}" || word == ")" || word == "]") { level -= 1 }
   }
   let p = Input { measures: Map.new(), resolve_units: false, concrete: true, deriving: false, source: l.source, ts, w, names, close, open, errors, payloads, positional, newtypes, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
-  (p, declarations)
+  (p, dim_declarations, declarations)
 }
 
 // `effect group IO = { ... }`, with `effect` at `i`. `group` is no keyword.
@@ -1042,49 +1048,56 @@ fn unit_error(p: Input, i: Int, message: String) -> Diagnostic {
   Diagnostic { code: "SHK-T010", ..error(p.ts[i], message) }
 }
 
-fn define_units(p: Input, declarations: Array[Int]) -> Result[Map[String, ast.UnitAlias], Diagnostic] {
+fn reserved_unit_name(p: Input, key: String) -> Bool {
+  ["inf", "infinity", "nan"].contains(key.to_lower()) || si.known(key) || si.reserved_symbol(key) || si.prefix(key.to_lower()) != None || p.imported.contains(key) || p.aliases.contains(key) || p.measures.contains_key(key)
+}
+
+fn define_dimensions_and_units(p: Input, module_path: String, dim_declarations: Array[Int], declarations: Array[Int]) -> Result[Map[String, ast.UnitAlias], Diagnostic] {
+  let mut table = p.measures
+  let mut dim_sites: Set[String] = Set.new()
+  for i in dim_declarations {
+    let key = p.w[i]
+    if dim_sites.contains(key) || reserved_unit_name(p, key) {
+      return Err(unit_error(p, i, "duplicate or shadowed dimension '" + key + "'"))
+    }
+    if i + 1 < p.ts.len() - 1 && p.w[i + 1] != "\n" && p.w[i + 1] != ";" {
+      return Err(unit_error(p, i + 1, "expected newline or ';' after dimension declaration"))
+    }
+    dim_sites = dim_sites.insert(key)
+    let id = module_path + "::" + key
+    table = table.insert(key, ast.UnitAlias { name: name(p, i), dimension: id, scale: 1.0, visibility: Visibility.Private })
+  }
+  let p = Input { measures: table, ..p }
   let mut sites: Map[String, Int] = Map.new()
   for i in declarations {
     let key = p.w[i]
-    if sites.contains_key(key) || ["inf", "infinity", "nan"].contains(key.to_lower()) || si.known(key) || si.reserved_symbol(key) || si.prefix(key.to_lower()) != None || p.imported.contains(key) || p.aliases.contains(key) || p.measures.contains_key(key) {
+    if sites.contains_key(key) || reserved_unit_name(p, key) {
       return Err(unit_error(p, i, "duplicate or shadowed SI unit '" + key + "'"))
     }
     sites = sites.insert(key, i)
   }
-  let mut table = p.measures
   for i in declarations { table = define_unit(Input { measures: table, ..p }, sites, i, [])? }
   Ok(table)
 }
 
-// Resolve forward references once, checking even unused declarations. Unit
-// expressions have no values or calls, so only bare atoms are local edges.
-fn define_unit(p: Input, sites: Map[String, Int], i: Int, active: Array[String]) -> Result[Map[String, ast.UnitAlias], Diagnostic] {
-  let key = p.w[i]
-  if p.measures.contains_key(key) {
-    return Ok(p.measures)
-  }
-  if active.contains(key) {
-    return Err(unit_error(p, i, "cyclic unit alias '" + key + "'"))
-  }
-  if active.len() >= 96 {
-    return Err(unit_error(p, i, "unit alias depth limit exceeded"))
-  }
-  let mut start = i + 2
-  let end = until(p, start, p.ts.len() - 1, ["\n", ";"])
+fn resolve_unit_expr(p: Input, sites: Map[String, Int], key: String, owner: Int, active: Array[String], start: Int, end: Int, allow_factor: Bool) -> Result[(Map[String, ast.UnitAlias], String, F64), Diagnostic] {
+  let mut start = start
   let mut factor = 1.0
   let bad = "unit scale must be a positive finite number followed by '*'"
-  if [Kind.Int, Kind.Float].contains(p.ts[start].kind) {
-    factor = match lexer.decode(p.source, p.ts[start], false) {
-      Ok(lexer.Literal.Int(n)) => n.to_f64(),
-      Ok(lexer.Literal.Float(x)) => x,
-      _ => return Err(unit_error(p, start, bad)),
-    }
-    if !factor.is_finite() || factor <= 0.0 || p.w[start + 1] != "*" {
+  if allow_factor {
+    if [Kind.Int, Kind.Float].contains(p.ts[start].kind) {
+      factor = match lexer.decode(p.source, p.ts[start], false) {
+        Ok(lexer.Literal.Int(n)) => n.to_f64(),
+        Ok(lexer.Literal.Float(x)) => x,
+        _ => return Err(unit_error(p, start, bad)),
+      }
+      if !factor.is_finite() || factor <= 0.0 || p.w[start + 1] != "*" {
+        return Err(unit_error(p, start, bad))
+      }
+      start += 2
+    } else if ["-", "+", "nan", "inf", "infinity"].contains(p.w[start].to_lower()) {
       return Err(unit_error(p, start, bad))
     }
-    start += 2
-  } else if ["-", "+", "nan", "inf", "infinity"].contains(p.w[start].to_lower()) {
-    return Err(unit_error(p, start, bad))
   }
   if start >= end {
     return Err(unit_error(p, start, "expected SI unit expression"))
@@ -1114,9 +1127,42 @@ fn define_unit(p: Input, sites: Map[String, Int], i: Int, active: Array[String])
   }
   let scale = factor * u.scale
   if !scale.is_finite() || scale <= 0.0 {
-    return Err(unit_error(p, i, "unit scale outside F64 range"))
+    return Err(unit_error(p, owner, "unit scale outside F64 range"))
   }
-  Ok(table.insert(key, ast.UnitAlias { name: name(p, i), dimension: u.dimension, scale, visibility: Visibility.Private }))
+  Ok((table, u.dimension, scale))
+}
+
+// Resolve forward references once, checking even unused declarations. Unit
+// expressions have no values or calls, so only bare atoms are local edges.
+fn define_unit(p: Input, sites: Map[String, Int], i: Int, active: Array[String]) -> Result[Map[String, ast.UnitAlias], Diagnostic] {
+  let key = p.w[i]
+  if p.measures.contains_key(key) {
+    return Ok(p.measures)
+  }
+  if active.contains(key) {
+    return Err(unit_error(p, i, "cyclic unit alias '" + key + "'"))
+  }
+  if active.len() >= 96 {
+    return Err(unit_error(p, i, "unit alias depth limit exceeded"))
+  }
+  let line_end = until(p, i + 2, p.ts.len() - 1, ["\n", ";"])
+  if p.w[i + 1] == ":" {
+    let eq = until(p, i + 2, line_end, ["="])
+    let (table, dim_expected, dim_scale) = resolve_unit_expr(p, sites, key, i, active, i + 2, eq, false)?
+    if eq == line_end {
+      if dim_scale != 1.0 {
+        return Err(unit_error(p, i + 2, "expected a dimension without scale factor, or use '=' to define a scaled unit"))
+      }
+      return Ok(table.insert(key, ast.UnitAlias { name: name(p, i), dimension: dim_expected, scale: 1.0, visibility: Visibility.Private }))
+    }
+    let (table, rhs_dim, rhs_scale) = resolve_unit_expr(Input { measures: table, ..p }, sites, key, i, active, eq + 1, line_end, true)?
+    if si.canonical_name(rhs_dim) != si.canonical_name(dim_expected) {
+      return Err(unit_error(p, i, "unit '" + key + "' has dimension " + si.display_name(rhs_dim) + ", expected " + si.display_name(dim_expected)))
+    }
+    return Ok(table.insert(key, ast.UnitAlias { name: name(p, i), dimension: rhs_dim, scale: rhs_scale, visibility: Visibility.Private }))
+  }
+  let (table, dim, scale) = resolve_unit_expr(p, sites, key, i, active, i + 2, line_end, true)?
+  Ok(table.insert(key, ast.UnitAlias { name: name(p, i), dimension: dim, scale, visibility: Visibility.Private }))
 }
 
 fn starts_unit(p: Input, start: Int) -> Bool {
@@ -1376,8 +1422,8 @@ fn type_at(p: Input, a: Int, b: Int, depth: Int, position: String) -> Parsed {
     }
     i += 1
     if quantity {
-      if scalar != "F64" {
-        return invalid(p, i, "quantities require F64")
+      if !["F32", "F64"].contains(scalar) {
+        return invalid(p, i, "quantities require F32 or F64")
       }
       let u = unit_syntax(p, i, depth + 1)
       if has_failure(u.nodes) {
@@ -1646,8 +1692,8 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   } else if (w == "Quantity" || w == "Tensor") && i < b && p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && (p.w[p.close[i] + 1] == "(" || p.w[p.close[i] + 1] == "." && p.close[i] + 3 < b && ident(p, p.close[i] + 2) && p.w[p.close[i] + 3] == "(") {
     let end = p.close[i]
     if w == "Quantity" && i + 3 < end {
-      if p.w[i + 1] != "F64" {
-        return invalid(p, i + 3, "quantities require F64")
+      if !["F32", "F64"].contains(p.w[i + 1]) {
+        return invalid(p, i + 3, "quantities require F32 or F64")
       }
       let u = unit_syntax(p, i + 3, depth + 1)
       if has_failure(u.nodes) {
@@ -2349,6 +2395,7 @@ fn declaration(w: String) -> String {
     "trait" => "Trait",
     "const" => "Const",
     "unit" => "UnitAlias",
+    "dimension" => "DimensionDecl",
     "type" => "TypeAlias",
     "newtype" => "Newtype",
     "effect" => "Effect",
@@ -2369,13 +2416,17 @@ fn modifier(w: String) -> Bool {
 }
 
 fn unit_declaration(p: Input, i: Int) -> Bool {
-  p.w[i] == "unit" && i + 2 < p.w.len() && p.names[i + 1] && p.w[i + 2] == "=" && !p.breaks.contains_key(i + 1) && !p.breaks.contains_key(i + 2)
+  p.w[i] == "unit" && i + 2 < p.w.len() && p.names[i + 1] && (p.w[i + 2] == "=" || p.w[i + 2] == ":") && !p.breaks.contains_key(i + 1) && !p.breaks.contains_key(i + 2)
+}
+
+fn dimension_declaration(p: Input, i: Int) -> Bool {
+  p.w[i] == "dimension" && i + 1 < p.w.len() && p.names[i + 1] && !p.breaks.contains_key(i + 1)
 }
 
 fn synchronize(p: Input, start: Int) -> Int {
   let mut i = start + 1
   // Recovery must not mistake an attribute for a template declaration.
-  while i < p.ts.len() - 1 && (p.w[i] == "unit" && !unit_declaration(p, i) || declaration(p.w[i]) == "" || p.w[i] == "derive" && p.w[i - 1] == "@") && !modifier(p.w[i]) && handle_kind(p, i) == "" && p.w[i] != "@" { i += 1 }
+  while i < p.ts.len() - 1 && (p.w[i] == "unit" && !unit_declaration(p, i) || p.w[i] == "dimension" && !dimension_declaration(p, i) || declaration(p.w[i]) == "" || p.w[i] == "derive" && p.w[i - 1] == "@") && !modifier(p.w[i]) && handle_kind(p, i) == "" && p.w[i] != "@" { i += 1 }
   i
 }
 
@@ -3682,9 +3733,18 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
   }
   let key = i
   i += 1
+  if kind == "DimensionDecl" {
+    if !h.attrs.is_empty() || h.asynchronous {
+      return invalid(p, i, "expected dimension Name")
+    }
+    if i < b && p.w[i] != "\n" && p.w[i] != ";" {
+      return invalid(p, i, "expected newline or ';' after dimension declaration")
+    }
+    return Parsed { nodes, pos: i }
+  }
   if kind == "UnitAlias" {
-    if p.w[i] != "=" || !h.attrs.is_empty() || h.asynchronous {
-      return invalid(p, i, "expected unit Name = [factor *] expression")
+    if p.w[i] != "=" && p.w[i] != ":" || !h.attrs.is_empty() || h.asynchronous {
+      return invalid(p, i, "expected unit Name = [factor *] expression or unit Name: Dimension [= [factor *] expression]")
     }
     let stop = until(p, i + 1, b, ["\n", ";"])
     if i + 1 >= stop {
@@ -5403,13 +5463,14 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
       let mut offset = 0.0
       let mut args: Array[String] = []
       if p.w[a] == "Quantity" && a + 4 < end {
+        let scalar = p.w[a + 2]
         let u = unit(p, a + 4, end)
         scale = u.scale
         offset = u.offset
         if method.starts_with("from_") {
           if let Some((factor, _)) = si.prefix(method.substring(5, method.len()).unwrap()) { scale *= factor }
         }
-        args = ["F64", u.dimension]
+        args = [scalar, u.dimension]
       } else {
         for part in words(p, a + 2, end) { args = args.push(part.text) }
       }
@@ -5948,26 +6009,26 @@ fn shared_tags(p: Input, nodes: Array[Node]) -> Set[String] {
 
 // The standalone syntax API exposes the traditional built-in impl trees.
 // Package loading defers all method generation until imports are linked.
-pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_input(source, [], false, Map.new(), true) }
+pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_input(source, [], false, "@", Map.new(), true) }
 
 // `implicit` lists imports that the text does not write: (alias, path).
 // Context-free syntax parsing accepts well-formed unit paths structurally;
 // `resolve` validates and lowers unit expressions via `parse_units`.
 pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] {
-  parse_input(source, implicit, false, Map.new(), false)
+  parse_input(source, implicit, false, "@", Map.new(), false)
 }
 
 pub fn discover(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] {
   parse_with(source, implicit)
 }
 
-pub fn parse_units(source: String, implicit: Array[(String, String)], measures: Map[String, ast.UnitAlias]) -> Result[Program, Diagnostic] {
-  parse_input(source, implicit, true, measures, false)
+pub fn parse_units(source: String, implicit: Array[(String, String)], module_path: String, measures: Map[String, ast.UnitAlias]) -> Result[Program, Diagnostic] {
+  parse_input(source, implicit, true, module_path, measures, false)
 }
 
-fn parse_input(source: String, implicit: Array[(String, String)], resolve_units: Bool, measures: Map[String, ast.UnitAlias], standalone: Bool) -> Result[Program, Diagnostic] {
+fn parse_input(source: String, implicit: Array[(String, String)], resolve_units: Bool, module_path: String, measures: Map[String, ast.UnitAlias], standalone: Bool) -> Result[Program, Diagnostic] {
   let l = lexer.lex(source)
-  let mut initial = if resolve_units { prepare_units(l, measures) } else { prepare(l) }
+  let mut initial = if resolve_units { prepare_units(l, module_path, measures) } else { prepare(l) }
   if !initial.errors.is_empty() && initial.errors[0].code == "SHK-T010" {
     return Err(initial.errors[0])
   }
@@ -5984,6 +6045,7 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
   }
   let mut imports: Array[ast.Import] = []
   let mut aliases: Array[ast.TypeAlias] = []
+  let mut dimensions: Array[ast.DimensionDecl] = []
   let mut unit_aliases: Array[ast.UnitAlias] = []
   let mut functions: Array[Function] = []
   let mut operations: Array[Prototype] = []
@@ -6002,7 +6064,7 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
   for n in tree.nodes {
     if n.tag == "CST" { continue }
     match n.kind {
-      "UnitAlias" | "CImport" | "Function" | "Import" | "Macro" | "Effect" | "TypeAlias" | "Struct" | "Enum" | "Newtype" | "Const" | "Trait" | "Impl" | "Derive" | "Theorem" => (),
+      "DimensionDecl" | "UnitAlias" | "CImport" | "Function" | "Import" | "Macro" | "Effect" | "TypeAlias" | "Struct" | "Enum" | "Newtype" | "Const" | "Trait" | "Impl" | "Derive" | "Theorem" => (),
       _ => continue,
     }
     let b = index(p, n.end)
@@ -6022,6 +6084,14 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
           p.selected = p.selected.insert(member.text, item.alias.text + "::" + member.text)
         }
         imports = imports.push(item)
+      },
+      "DimensionDecl" => {
+        let id = if p.resolve_units {
+          p.measures.get(key.text).ok_or(error(p.ts[a], "invalid dimension declaration"))?.dimension
+        } else {
+          ""
+        }
+        dimensions = dimensions.push(ast.DimensionDecl { name: key, id, visibility })
       },
       "UnitAlias" => {
         let u = if p.resolve_units {
@@ -6429,8 +6499,8 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
   for i in 0..<p.ts.len() {
     if p.ts[i].kind == Kind.Int && p.w[i].ends_with("i64") { suffixed = suffixed.push(name(p, i).span) }
   }
-  let deferred = !resolve_units && (!unit_aliases.is_empty() || p.w.iter().any(fn(w: String) { w == "Quantity" || w == "to" || w == "format_unit" }))
-  Ok(Program { unit_aliases, deferred_units: deferred, derivations, expansions: [], suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, replaced, functions, macros, operations, groups, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
+  let deferred = !resolve_units && (!dimensions.is_empty() || !unit_aliases.is_empty() || p.w.iter().any(fn(w: String) { w == "Quantity" || w == "to" || w == "format_unit" }))
+  Ok(Program { dimensions, unit_aliases, deferred_units: deferred, derivations, expansions: [], suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, replaced, functions, macros, operations, groups, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
 }
 
 // Default expressions are evaluated at construction time. A private function

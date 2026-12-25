@@ -1024,7 +1024,7 @@ fn tracked_op(start: Edit, op: Op, ty: Ty) -> Edited {
     Op.Record(fields) => {
       // A quantity of a tracked number is an unsupported use.
       let united = match ty {
-        Ty.Adt(id, _) => e.cx.p.adts[id].item.name.starts_with("@quantity:") || e.cx.p.adts[id].item.name == "@ComplexQuantity",
+        Ty.Adt(id, _) => e.cx.p.adts[id].item.name.starts_with("@quantity:") || e.cx.p.adts[id].item.name.starts_with("@quantity_f32:") || e.cx.p.adts[id].item.name == "@ComplexQuantity",
         _ => false,
       }
       if !united {

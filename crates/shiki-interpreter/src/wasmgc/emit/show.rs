@@ -11,7 +11,7 @@ impl Body<'_> {
     /// quantity record (`"Quantity"`).
     pub(super) fn collection(&self, a: ir::AdtId) -> Option<(&'static str, &'static str)> {
         let name = &self.p.adts[a.0].item.name;
-        if name.starts_with(ir::QUANTITY) {
+        if name.starts_with(ir::QUANTITY) || name.starts_with(ir::QUANTITY_F32) {
             return Some(("Quantity", ""));
         }
         Some(match name.strip_prefix(&ir::prelude::name(""))? {
@@ -334,7 +334,10 @@ impl Body<'_> {
                 let base = idx();
                 let (kind, label) = self.collection(*a).unwrap();
                 let name = &self.p.adts[a.0].item.name;
-                if let Some(unit) = name.strip_prefix(ir::QUANTITY) {
+                if let Some(unit) = name
+                    .strip_prefix(ir::QUANTITY)
+                    .or_else(|| name.strip_prefix(ir::QUANTITY_F32))
+                {
                     o.extend([
                         I32Const(intrinsic::F64_MAGNITUDE),
                         I32Const(intrinsic::KIND_F64),
@@ -474,7 +477,7 @@ impl Body<'_> {
                                 I32Eq,
                                 If(Empty),
                             ]);
-                            let hidden = matches!(fs.as_slice(),[f] if matches!(&f.ty,IrTy::Adt(id,_) if self.p.adts[id.0].item.name.rsplit("::").next().unwrap().contains('@') && !self.p.adts[id.0].item.name.starts_with(ir::QUANTITY)));
+                            let hidden = matches!(fs.as_slice(),[f] if matches!(&f.ty,IrTy::Adt(id,_) if self.p.adts[id.0].item.name.rsplit("::").next().unwrap().contains('@') && !self.p.adts[id.0].item.name.starts_with(ir::QUANTITY) && !self.p.adts[id.0].item.name.starts_with(ir::QUANTITY_F32)));
                             if !hidden {
                                 text(o, shiki_syntax::variant_name(&name.name));
                                 if !fs.is_empty() {

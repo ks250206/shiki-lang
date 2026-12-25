@@ -96,6 +96,8 @@ const PRELUDE: String = "std::wasmgc_prelude"
 // The module of the linked functions of compute_host.shiki.
 const COMPUTE: String = "<compute>::"
 const QUANTITY: String = "@quantity:"
+const QUANTITY_F32: String = "@quantity_f32:"
+fn is_quantity_adt(name: String) -> Bool { name.starts_with(QUANTITY) || name.starts_with(QUANTITY_F32) }
 const TENSOR_DTYPES: Array[String] = ["F16", "BF16", "F32", "F64"]
 const EMPTY_CELL: String = "the Cell lost its value when an earlier update callback failed"
 
@@ -3473,7 +3475,7 @@ pub fn variant_name(tag: String) -> String {
 
 fn collection(b: Body, a: Int) -> Bool {
   let n = b.p.adts[a].item.name
-  n.starts_with(QUANTITY) || n.starts_with(PRELUDE + "::Wg")
+  is_quantity_adt(n) || n.starts_with(PRELUDE + "::Wg")
 }
 
 // The prelude's iterator is opaque, as it is on every other target.
@@ -3824,7 +3826,7 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
             let variant = variant_index(b.t, t, k)
             o = o.concat(flat([raw_get(0), read(base, 0), i32c(k), I32_EQ, IF]))
             let hidden = v.fields.len() == 1 && match v.fields[0].ty {
-              ir.Ty.Adt(id, _) => last_segment(b.p.adts[id].item.name, "::").contains("@") && !b.p.adts[id].item.name.starts_with(QUANTITY),
+              ir.Ty.Adt(id, _) => last_segment(b.p.adts[id].item.name, "::").contains("@") && !is_quantity_adt(b.p.adts[id].item.name),
               _ => false,
             }
             if !hidden {
@@ -6572,7 +6574,7 @@ fn scalar_bytes(p: ir.Program, t: ir.Ty) -> Int {
     ir.Ty.Unit | ir.Ty.Int | ir.Ty.Bool | ir.Ty.F64 | ir.Ty.F32 | ir.Ty.Char => 8,
     ir.Ty.Adt(id, _) => {
       let name = p.adts[id].item.name
-      if name.starts_with("@quantity:") { 8 } else if name == "@Complex" || name == "@ComplexQuantity" { 16 } else { 0 }
+      if is_quantity_adt(name) { 8 } else if name == "@Complex" || name == "@ComplexQuantity" { 16 } else { 0 }
     },
     _ => 0,
   }

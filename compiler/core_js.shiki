@@ -755,7 +755,7 @@ pub fn emit(pkg: hir.Package, p: ir.Program) -> Result[Module, Unsupported] {
   })
   // Quantity constructors and conversions use the numeric runtime even
   // when the program contains no other scientific scalar.
-  if !numeric && !p.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@Complex" || a.item.name.starts_with("@quantity:") }) {
+  if !numeric && !p.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@Complex" || a.item.name.starts_with("@quantity:") || a.item.name.starts_with("@quantity_f32:") }) {
     check_assertions(p)?
     check_portable_subset(p)?
   }

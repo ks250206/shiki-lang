@@ -455,9 +455,16 @@ fn unit_kind(cx: Context, t: Ty) -> String {
   match t {
     Ty.Adt(i, _) => {
       let name = cx.p.table.items[i].item.name
-      if name.starts_with("@quantity:") { "quantity" } else if name == "@Complex" || name == "@ComplexQuantity" { "complex" } else { "" }
+      if name.starts_with("@quantity:") || name.starts_with("@quantity_f32:") { "quantity" } else if name == "@Complex" || name == "@ComplexQuantity" { "complex" } else { "" }
     },
     _ => "",
+  }
+}
+
+fn quantity_scalar(cx: Context, t: Ty) -> Ty {
+  match t {
+    Ty.Adt(i, _) if cx.p.table.items[i].item.name.starts_with("@quantity_f32:") => Ty.F32,
+    _ => Ty.F64,
   }
 }
 
@@ -466,7 +473,7 @@ fn unit_part(cx: Context, t: Ty) -> Ty {
 }
 
 fn magnitude(cx: Context, s: State, at: ir.Span, t: Ty, value: Int) -> Out {
-  if unit_kind(cx, t) == "quantity" { emit(cx, s, at, Ty.F64, Op.Field(value, 0)) } else { Ok((s, value)) }
+  if unit_kind(cx, t) == "quantity" { emit(cx, s, at, quantity_scalar(cx, t), Op.Field(value, 0)) } else { Ok((s, value)) }
 }
 
 fn with_unit(cx: Context, s: State, at: ir.Span, t: Ty, value: Int) -> Out {
@@ -518,6 +525,17 @@ fn unit_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, left: Ty, 
     if ["==", "!=", "<", "<=", ">", ">="].contains(op) {
       return Ok(Some(binary(cx, s, at, t, op, x, y)?))
     }
+    let scalar = if unit_kind(cx, t) == "quantity" { quantity_scalar(cx, t) } else if left == Ty.F32 || right == Ty.F32 || quantity_scalar(cx, left) == Ty.F32 || quantity_scalar(cx, right) == Ty.F32 { Ty.F32 } else { Ty.F64 }
+    if scalar == Ty.F32 {
+      let (s, wide) = if op == "**" {
+        let (s, wx) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [x]))?
+        emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.powi", [wx, y]))?
+      } else {
+        binary(cx, s, at, Ty.F64, op, x, y)?
+      }
+      let (s, value) = emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide]))?
+      return Ok(Some(with_unit(cx, s, at, t, value)?))
+    }
     let (s, value) = if op == "**" { emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.powi", [x, y]))? } else { binary(cx, s, at, Ty.F64, op, x, y)? }
     return Ok(Some(with_unit(cx, s, at, t, value)?))
   }
@@ -543,8 +561,9 @@ fn unit_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, left: Ty, 
 
 fn unit_negate(cx: Context, s: State, at: ir.Span, t: Ty, value: Int) -> Out {
   if unit_kind(cx, t) == "quantity" {
+    let scalar = quantity_scalar(cx, t)
     let (s, x) = magnitude(cx, s, at, t, value)?
-    let (s, x) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.neg", [x]))?
+    let (s, x) = emit(cx, s, at, scalar, Op.Intrinsic("f64.neg", [x]))?
     return with_unit(cx, s, at, t, x)
   }
   let complex = units.complex(types.Ty.TyF64)
@@ -557,6 +576,7 @@ fn quantity_method(cx: Context, s: State, at: ir.Span, t: Ty, name: String, sour
   if name == "to_string" {
     return Ok(Some(emit(cx, s, at, t, Op.Intrinsic("value.text", vs))?))
   }
+  let scalar = quantity_scalar(cx, source)
   let (s, x) = magnitude(cx, s, at, source, vs[0])?
   if name == "value" {
     return Ok(Some((s, x)))
@@ -567,19 +587,43 @@ fn quantity_method(cx: Context, s: State, at: ir.Span, t: Ty, name: String, sour
   if name.starts_with("in_") {
     if let Some((factor, _)) = units.prefix(name.substring(3, name.len()).unwrap()) {
       let (s, k) = cfg.emit(s, at, Ty.F64, Op.Literal(Literal.F64(ir.unsigned(factor.to_bits().to_string()).unwrap())))
+      if scalar == Ty.F32 {
+        let (s, wx) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [x]))?
+        let (s, wide) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.div", [wx, k]))?
+        return Ok(Some(emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide]))?))
+      }
       return Ok(Some(emit(cx, s, at, t, Op.Intrinsic("f64.div", [x, k]))?))
     }
   }
   if (name == "min" || name == "max") && vs.len() == 2 {
-    let (s, y) = emit(cx, s, at, Ty.F64, Op.Field(vs[1], 0))?
+    let (s, y) = magnitude(cx, s, at, source, vs[1])?
+    if scalar == Ty.F32 {
+      let (s, wx) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [x]))?
+      let (s, wy) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [y]))?
+      let (s, wide) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64." + name, [wx, wy]))?
+      let (s, value) = emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide]))?
+      return Ok(Some(with_unit(cx, s, at, t, value)?))
+    }
     let (s, value) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64." + name, [x, y]))?
     return Ok(Some(with_unit(cx, s, at, t, value)?))
   }
   if name == "abs" || name == "sqrt" {
+    if scalar == Ty.F32 {
+      let (s, wx) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [x]))?
+      let (s, wide) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64." + name, [wx]))?
+      let (s, value) = emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide]))?
+      return Ok(Some(with_unit(cx, s, at, t, value)?))
+    }
     let (s, value) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64." + name, [x]))?
     return Ok(Some(with_unit(cx, s, at, t, value)?))
   }
   if (name == "pow" || name == "powi") && vs.len() == 2 {
+    if scalar == Ty.F32 {
+      let (s, wx) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [x]))?
+      let (s, wide) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.powi", [wx, vs[1]]))?
+      let (s, value) = emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide]))?
+      return Ok(Some(with_unit(cx, s, at, t, value)?))
+    }
     let (s, value) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.powi", [x, vs[1]]))?
     return Ok(Some(with_unit(cx, s, at, t, value)?))
   }
@@ -595,20 +639,35 @@ fn converted(cx: Context, initial: State, id: Int, c: Array[Int], format: Bool) 
   if s.current < 0 {
     return Ok((s, -1))
   }
-  let (s, x) = emit(cx, s, at, Ty.F64, Op.Field(q, 0))?
+  let is_f32 = units.scalar(inferred(cx, c[0])?) == types.Ty.TyNarrow("F32")
+  let (s, x) = if is_f32 {
+    let (s, raw) = emit(cx, s, at, Ty.F32, Op.Field(q, 0))?
+    emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [raw]))?
+  } else {
+    emit(cx, s, at, Ty.F64, Op.Field(q, 0))?
+  }
   let (s, scale) = literal(s, at, constant(cx.arena[c[1]].children[0])?)?
   let (s, offset) = literal(s, at, constant(c[2])?)?
   let (s, shifted) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.sub", [x, offset]))?
   let (s, value) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.div", [shifted, scale]))?
   if !format {
+    if is_f32 {
+      return emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [value]))
+    }
     return Ok((s, value))
+  }
+  let (s, formatted_val) = if is_f32 {
+    let (s, rounded) = emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [value]))?
+    emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [rounded]))?
+  } else {
+    (s, value)
   }
   let (s, symbol) = literal(s, at, constant(c[3])?)?
   let (s, digits) = expr(cx, s, c[4])?
   if s.current < 0 {
     return Ok((s, -1))
   }
-  prelude_apply(cx, s, at, "quantity_format", [types.Ty.TyF64, types.Ty.TyString, types.Ty.TyInt], [value, symbol, digits], types.Ty.TyString)
+  prelude_apply(cx, s, at, "quantity_format", [types.Ty.TyF64, types.Ty.TyString, types.Ty.TyInt], [formatted_val, symbol, digits], types.Ty.TyString)
 }
 
 // The evaluator's method `abs` is hypot, which rounds differently from
@@ -813,9 +872,12 @@ fn place_type(cx: Context, t: Ty, operand: types.Ty, at: ir.Span) -> Result[type
     Ty.Array(e) => types.Ty.TyArray(place_type(cx, e, match array_shape(cx, operand) { types.Ty.TyArray(x) => x, _ => operand }, at)?),
     Ty.Adt(k, args) => {
       let name = cx.p.table.items[k].item.name
-      if name == "@Complex" { units.complex(types.Ty.TyF64) } else if name.starts_with("@quantity:") {
+      if name == "@Complex" { units.complex(types.Ty.TyF64) } else if name.starts_with("@quantity_f32:") {
+        let dim = name[14..<name.len()]
+        units.quantity_of(types.Ty.TyNarrow("F32"), units.from_display_dim(dim)).map_err(fn(msg) { hir.reject(at, msg) })?
+      } else if name.starts_with("@quantity:") {
         let dim = name[10..<name.len()]
-        units.quantity(if dim == "" { "One" } else { dim }).map_err(fn(msg) { hir.reject(at, msg) })?
+        units.quantity(units.from_display_dim(dim)).map_err(fn(msg) { hir.reject(at, msg) })?
       } else {
         let mut found = types.Ty.TyNever
         for (q, i) in cx.p.table.ids.entries() {
@@ -5253,9 +5315,13 @@ fn wasm_text(cx: Context, s: State, at: ir.Span, value: Int, source: types.Ty) -
           return wasm_fields(cx, s, at, value, fields, "(", ")")
         },
         types.Ty.TyNamed("Quantity", _) => {
-          let (s, x) = cfg.emit(s, at, Ty.F64, Op.Field(value, 0))
-          let unit = units.dim(source)
+          let unit = units.display_dim(units.dim_of(source).unwrap())
           let (s, u) = cfg.emit(s, at, Ty.String, Op.Text(if unit == "One" { "" } else { " " + unit }))
+          if units.scalar(source) == types.Ty.TyNarrow("F32") {
+            let (s, x) = cfg.emit(s, at, Ty.F32, Op.Field(value, 0))
+            return prelude_apply(cx, s, at, "quantity_f32_text", [types.Ty.TyNarrow("F32"), types.Ty.TyString], [x, u], types.Ty.TyString)
+          }
+          let (s, x) = cfg.emit(s, at, Ty.F64, Op.Field(value, 0))
           return prelude_apply(cx, s, at, "quantity_text", [types.Ty.TyF64, types.Ty.TyString], [x, u], types.Ty.TyString)
         },
         types.Ty.TyNamed("Complex", args) => {
@@ -9552,12 +9618,30 @@ fn generic_function(cx: Context, id: Int) -> Int {
   if source < 0 || cx.p.functions[source].generics.is_empty() || cx.p.functions[source].asynchronous { -1 } else { source }
 }
 
-fn si_magnitude(cx: Context, initial: State, id: Int, outer: ir.Span) -> Out {
+fn si_magnitude(cx: Context, initial: State, id: Int, outer: ir.Span, is_f32: Bool) -> Out {
   let at = site(cx, id)
   let c = cx.arena[id].children
   if let Syntax.Expr(ExprKind.Binary(op)) = cx.arena[id].kind {
     if at == outer && (op == "*" || op == "+") {
-      let (s, x) = si_magnitude(cx, initial, c[0], outer)?
+      let (s, x) = si_magnitude_wide(cx, initial, c[0], outer, is_f32)?
+      if s.current < 0 {
+        return Ok((s, -1))
+      }
+      let factor = match cx.arena[c[1]].kind { Syntax.Expr(ExprKind.Lit(l)) => l, _ => return Err(hir.reject(at, "unit scale")) }
+      let (s, k) = literal(s, at, factor)?
+      let (s, wide) = binary(cx, s, at, Ty.F64, op, x, k)?
+      return if is_f32 { emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide])) } else { Ok((s, wide)) }
+    }
+  }
+  expr(cx, initial, id)
+}
+
+fn si_magnitude_wide(cx: Context, initial: State, id: Int, outer: ir.Span, is_f32: Bool) -> Out {
+  let at = site(cx, id)
+  let c = cx.arena[id].children
+  if let Syntax.Expr(ExprKind.Binary(op)) = cx.arena[id].kind {
+    if at == outer && (op == "*" || op == "+") {
+      let (s, x) = si_magnitude_wide(cx, initial, c[0], outer, is_f32)?
       if s.current < 0 {
         return Ok((s, -1))
       }
@@ -9566,7 +9650,11 @@ fn si_magnitude(cx: Context, initial: State, id: Int, outer: ir.Span) -> Out {
       return binary(cx, s, at, Ty.F64, op, x, k)
     }
   }
-  expr(cx, initial, id)
+  let (s, v) = expr(cx, initial, id)?
+  if s.current < 0 || !is_f32 {
+    return Ok((s, v))
+  }
+  emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [v]))
 }
 
 fn instance_value(cx: Context, s: State, id: Int, source: Int) -> Out {
@@ -9675,8 +9763,10 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     // `Quantity[F64, Kilo[Meter]](x)` is `x * 1000.0` in SI units. The parser
     // gives both the same span, so only the outer type is known by position.
     ExprKind.Construct(text, false) if text.starts_with("Quantity[") => {
-      let (s, value) = si_magnitude(cx, initial, c[0], at)?
-      return if s.current < 0 { Ok((s, -1)) } else { emit(cx, s, at, mono.close(cx.p, inferred(cx, id)?, at)?, Op.Record([(0, value)])) }
+      let q_ty = inferred(cx, id)?
+      let is_f32 = units.scalar(q_ty) == types.Ty.TyNarrow("F32")
+      let (s, value) = si_magnitude(cx, initial, c[0], at, is_f32)?
+      return if s.current < 0 { Ok((s, -1)) } else { emit(cx, s, at, mono.close(cx.p, q_ty, at)?, Op.Record([(0, value)])) }
     },
     ExprKind.Index if generic_function(cx, c[0]) >= 0 => return instance_value(cx, initial, c[0], generic_function(cx, c[0])),
     ExprKind.Var(_) if generic_function(cx, id) >= 0 => return instance_value(cx, initial, id, generic_function(cx, id)),

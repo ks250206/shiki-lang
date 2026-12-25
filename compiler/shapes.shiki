@@ -114,7 +114,13 @@ fn key(t: Ty) -> String {
     Ty.TyNamed("Complex", args) if args.len() == 1 && units.dim(args[0]) != "" => "@ComplexQuantity",
     Ty.TyNamed("Mutex", args) if !args.is_empty() => "@Mutex",
     // Celsius and Fahrenheit values are stored, and shown, in Kelvin.
-    Ty.TyNamed("Quantity", _) if units.dim(t) != "" => "@quantity:" + if units.dim(t) == "One" { "" } else { units.canonical_name(units.dim(t)) },
+    // F32 quantities use `@quantity_f32:` so their record holds `ir.Ty.F32`
+    // while preserving `@quantity:` unchanged for Edition 2026 F64 quantities.
+    Ty.TyNamed("Quantity", args) if units.dim(t) != "" => {
+      let prefix = if args.len() == 2 && args[0] == Ty.TyNarrow("F32") { "@quantity_f32:" } else { "@quantity:" }
+      let label = units.display_dim(units.dim_of(t).unwrap())
+      prefix + if label == "One" { "" } else { label }
+    },
     Ty.TyNamed(n, args) => if n == types.TUPLE { n + args.len().to_string() } else { n },
     _ => "",
   }
@@ -671,6 +677,9 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   }
   // Retain the unit in the shape of imported scientific records. Complex
   // quantities have record fields and cannot use packed F64 pair storage.
+  if name.starts_with("@quantity_f32:") {
+    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [], shape: ir.Shape.Record([ir.Field { item: generated("value"), ty: ir.Ty.F32 }]) })
+  }
   if name.starts_with("@quantity:") {
     return Ok(ir.Adt { module_id: 0, item: generated(name), params: [], shape: ir.Shape.Record([ir.Field { item: generated("value"), ty: ir.Ty.F64 }]), affine: false })
   }

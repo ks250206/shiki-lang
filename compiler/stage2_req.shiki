@@ -189,7 +189,7 @@ pub fn generic_object(source: String) -> Bool {
   words.iter().enumerate().any(fn(e: (Int, String)) { e.1 == "dyn" && applied(words, kinds, e.0 + 1).1 })
 }
 
-// Scan non-trivia tokens for lexical/syntactic constructs that require Stage 2
+// NatScan non-trivia tokens for lexical/syntactic constructs that require Stage 2
 // even before full parsing succeeds (e.g. Phase 17 syntax rejected by Stage 0).
 pub fn lexical_reason(source: String) -> String {
   let lexed = lexer.lex(source)
@@ -308,7 +308,7 @@ pub fn lexical_reason(source: String) -> String {
     if w == "handle" && group_handler(words, kinds, i) {
       return "effect group handler"
     }
-    if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && w == "unit" && i + 2 < n && kinds[i + 1] == lexer.Kind.Ident && words[i + 2] == "=" && lines[i] == lines[i + 1] && lines[i + 1] == lines[i + 2] {
+    if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && w == "unit" && i + 2 < n && kinds[i + 1] == lexer.Kind.Ident && (words[i + 2] == "=" || words[i + 2] == ":") && lines[i] == lines[i + 1] && lines[i + 1] == lines[i + 2] {
       let head = if i >= 4 && words[i - 4] == "pub" && words[i - 3] == "(" && words[i - 2] == "pkg" && words[i - 1] == ")" {
         i - 4
       } else if i >= 1 && words[i - 1] == "pub" {
@@ -320,9 +320,15 @@ pub fn lexical_reason(source: String) -> String {
         return "user-defined SI unit"
       }
     }
-    if w == "dimension" && i + 1 < n && kinds[i + 1] == lexer.Kind.Ident {
-      let prev = if i > 0 { words[i - 1] } else { "" }
-      if prev == "" || prev == "pub" || prev == "}" || prev == ";" {
+    if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && w == "dimension" && i + 1 < n && kinds[i + 1] == lexer.Kind.Ident && lines[i] == lines[i + 1] {
+      let head = if i >= 4 && words[i - 4] == "pub" && words[i - 3] == "(" && words[i - 2] == "pkg" && words[i - 1] == ")" {
+        i - 4
+      } else if i >= 1 && words[i - 1] == "pub" {
+        i - 1
+      } else {
+        i
+      }
+      if head == 0 || lines[head] > end_lines[head - 1] || words[head - 1] == ";" || words[head - 1] == "}" {
         return "user-defined unit dimension"
       }
     }
@@ -347,11 +353,11 @@ pub fn lexical_reason(source: String) -> String {
     }
   }
   if resolve.uses_oneshot(source) { return "standard one-shot wrapper" }
-  nat_syntax(Scan { words, kinds, starts, ends })
+  nat_syntax(NatScan { words, kinds, starts, ends })
 }
 
 // The tokens of a source without trivia and newlines.
-struct Scan { words: Array[String], kinds: Array[lexer.Kind], starts: Array[Int], ends: Array[Int] }
+struct NatScan { words: Array[String], kinds: Array[lexer.Kind], starts: Array[Int], ends: Array[Int] }
 
 // The names one source declares, as far as `nat_syntax` needs them.
 struct NatNames {
@@ -388,7 +394,7 @@ fn after_brackets(words: Array[String], open: Int) -> Int {
   words.len()
 }
 
-fn nat_names(s: Scan) -> NatNames {
+fn nat_names(s: NatScan) -> NatNames {
   let words = s.words
   let kinds = s.kinds
   let n = words.len()
@@ -473,7 +479,7 @@ fn nat_names(s: Scan) -> NatNames {
 // more than one argument, which no index does. Every operand must be a
 // decimal, a const parameter, a module constant or an imported name: `i + 1`
 // is an index and `m * s` a unit.
-fn nat_argument(s: Scan, open: Int, close: Int, names: NatNames) -> (Bool, Bool) {
+fn nat_argument(s: NatScan, open: Int, close: Int, names: NatNames) -> (Bool, Bool) {
   let words = s.words
   let kinds = s.kinds
   let mut found = false
@@ -520,7 +526,7 @@ fn nat_argument(s: Scan, open: Int, close: Int, names: NatNames) -> (Bool, Bool)
 
 // Whether the function header whose name is at `name` has a `where` clause that
 // compares Nats. A `where` in a `newtype` declares a refinement instead.
-fn has_nat_where(s: Scan, name: Int) -> Bool {
+fn has_nat_where(s: NatScan, name: Int) -> Bool {
   let words = s.words
   let n = words.len()
   let mut depth = 0
@@ -571,7 +577,7 @@ fn has_letter(name: String, first: Bool, lower: Bool) -> Bool {
 // Stage 0 reads `xs[i + 1]` as an index, so arithmetic counts only where no
 // index can be: in a list of several arguments, or after the name of a type or
 // of a function with a const parameter. `stage2_detect.rs` has the same rules.
-fn nat_syntax(s: Scan) -> String {
+fn nat_syntax(s: NatScan) -> String {
   let words = s.words
   let kinds = s.kinds
   let n = words.len()
@@ -1083,6 +1089,9 @@ pub fn program_reason(p: Program) -> String {
   let env = build_type_env_single(p)
   if program_has_local_affine(env, 0, p) {
     return "local affine borrow"
+  }
+  if !p.dimensions.is_empty() {
+    return "user-defined unit dimension"
   }
   if !p.unit_aliases.is_empty() {
     return "user-defined SI unit"
@@ -1962,17 +1971,30 @@ fn unit_lexical_detection_requires_top_level_single_line_declaration() {
     "unit km = 1000 * Meter",
     "pub unit km = 1000 * Meter",
     "pub(pkg) unit km = 1000 * Meter",
+    "pub unit USD: Currency",
+    "pub(pkg) unit JPY: Currency = 0.0067 * USD",
     "import measures\nunit lane = 2 * measures.km",
     "unit a = Meter; unit b = Second",
   ] {
     assert lexical_reason(valid) == "user-defined SI unit"
   }
+  for dim in [
+    "dimension Currency",
+    "pub dimension Currency",
+    "pub(pkg) dimension Angle",
+    "import a\ndimension Pixel",
+    "dimension A; dimension B",
+  ] {
+    assert lexical_reason(dim) == "user-defined unit dimension"
+  }
   for ignored in [
     "x = unit\ny = 1",
     "x = s.unit\ny = 1",
     "fn f() {\n  let unit = 1\n  let mut x = 0\n  let mut y = 0\n  x = unit\n  y = 1\n}",
-    "struct S { unit: Int }\nfn f(s: S) {\n  let mut x = 0\n  let mut y = 0\n  x = s.unit\n  y = 1\n}",
+    "struct S { unit: Int, dimension: Int }\nfn f(s: S) {\n  let mut x = 0\n  let mut y = 0\n  x = s.unit\n  y = 1\n}",
     "fn f() { unit x = 1 }",
+    "fn f() { dimension Pixel }",
+    "fn f() {\n  let dimension = 1\n  let x = dimension\n}",
   ] {
     assert lexical_reason(ignored) == ""
   }

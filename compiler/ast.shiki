@@ -287,10 +287,12 @@ pub struct Derivation {
   pub bounds: Array[TypeExpr], pub methods: Array[Function], pub arena: Array[Expr],
 }
 pub struct Expansion { pub range: Span, pub argument: Span, pub home: Int, pub body: Span }
+pub struct DimensionDecl { pub name: Name, pub id: String, pub visibility: Visibility }
 pub struct UnitAlias { pub name: Name, pub dimension: String, pub scale: F64, pub visibility: Visibility }
 pub struct Program {
   pub derivations: Array[Derivation],
   pub expansions: Array[Expansion],
+  pub dimensions: Array[DimensionDecl],
   pub unit_aliases: Array[UnitAlias],
   pub deferred_units: Bool,
   pub suffixed: Array[Span],
@@ -431,8 +433,9 @@ pub fn type_text(t: TypeExpr) -> String {
   match t.kind {
     TypeKind.Named(n, args) => {
       if n.text == "Quantity" && args.len() == 2 {
+        let scalar = match args[0].kind { TypeKind.Named(s, _) => s.text, _ => "F64" }
         match args[1].kind {
-          TypeKind.Named(unit, _) => return "Quantity[F64, " + (if unit.text == "Hz" { "Hertz" } else { units.canonical_name(unit.text) }) + "]",
+          TypeKind.Named(unit, _) => return "Quantity[" + scalar + ", " + (if unit.text == "Hz" { "Hertz" } else { units.display_name(unit.text) }) + "]",
           _ => (),
         }
       }

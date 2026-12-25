@@ -63,7 +63,61 @@ fn main() effects { Console } {
 
 順に `2500 Meter`、`2.50 km`、`5000 MeterPerSecond` と表示します。構築時に一度だけ倍率を掛けます。型注釈では次元を検査します。`d.value()` は SI 単位の値を、`d.to(u.km)` はキロメートルでの値を、それぞれ `F64` で返します。
 
-使える基本次元は SI の 7 つです。倍率を明記する場合は正の有限な数値リテラルを使います。`eV`、`Angstrom`、`bar` は組み込みです。名前の重複、循環参照、独自のオフセット、摂氏や華氏の別名はエラーです。温度差には `DeltaKelvin` を使います。未知の次元は 0 乗する場合もコンパイル時に `SHK-T010` になります。無次元は `One` と書きます。Stage 0 専用 CLI では、取り込み先も含めて単位宣言があると `SHK-B002` になります。
+倍率を明記する場合は正の有限な数値リテラルを使います。`eV`、`Angstrom`、`bar` は組み込みです。名前の重複、循環参照、独自のオフセット、摂氏や華氏の別名はエラーです。温度差には `DeltaKelvin` を使います。未知の次元は 0 乗する場合もコンパイル時に `SHK-T010` になります。無次元は `One` と書きます。Stage 0 専用 CLI では、取り込み先も含めて単位・次元宣言や `Quantity[F32, ...]` があると `SHK-B002` になります。
+
+### ユーザー定義の基本次元（疎な次元表）
+
+Stage 2 では、次元を `(完全修飾次元 ID, 非零の 16 ビット符号付き指数)` のソート済み疎テーブルとして表現します。通貨・ピクセル・角度などのドメイン固有の基本次元を `dimension` で宣言し、その上に `unit` を定義して SI 次元と自由に合成できます。
+
+```text
+module finance
+pub dimension Currency
+pub unit USD: Currency
+pub unit Cent: Currency = 0.01 * USD
+```
+
+```text
+import finance as fin
+import finance.{USD}
+dimension Pixel
+unit px: Pixel
+unit rem: Pixel = 16 * px
+unit rate = USD / Hour
+
+fn main() effects { Console } {
+  let a: Quantity[F64, fin.Currency] = Quantity[F64, USD](12.0)
+  let b = Quantity[F64, fin.USD](3.0)
+  let total = a + b
+  println(total)
+  println(total.format_unit(fin.Cent, 4))
+  println(Quantity[F64, rem](2.0).to(px))
+  println((Quantity[F64, rate](3600.0) * Quantity[F64, Hour](1.0)).to(USD))
+}
+```
+
+ユーザー定義の基本次元は宣言モジュール単位で厳密な公称型です。別々のモジュールが同名の `pub dimension Token` を宣言しても完全修飾 ID（`a::Token` と `b::Token`）が異なるため単一化せず、誤った混用を防ぎます。一方、同じモジュールを別名インポート（`fin.USD`）と選択インポート（`USD`）で参照した場合は同一の次元として単一化します。可視性は通常の `pub`、`pub(pkg)`、非公開に従い、公開次元や単位倍率を変更すると増分検査キャッシュも自動で再検査されます。
+
+### 単精度の物理量（`Quantity[F32, U]`）
+
+`Quantity[T, U]` のスカラー型 `T` は閉じた集合 `{F32, F64}` に対応します（`Int` や `String` の指定、および `Quantity[F32, U]` と `Quantity[F64, U]` の混在はコンパイルエラーになります）。
+
+```text
+fn main() effects { Console } {
+  let d = Quantity[F32, Meter](1250.0f32)
+  let t = Quantity[F32, Second](25.0f32)
+  let v = d / t
+  println(v)
+  println(d.to(Kilo[Meter]))
+  println(d.format_unit(Kilo[Meter], 3))
+}
+```
+
+Core VM・Native Core・WasmGC・JS Core の 4 バックエンド間で結果と表示が完全一致するよう、`Quantity[F32, U]` の IEEE 754 binary32 丸め点（`round_f32`）を次のように定めています。
+
+- **構築** `Quantity[F32, U](x)`（`x: F32`）: 倍率 1.0・オフセット 0.0 なら `x` をそのまま格納します。換算がある場合は `x` を `F64` へ拡幅して `x_f64 * scale_f64 + offset_f64` を計算し、最後に一度だけ `round_f32` します。
+- **算術**（`+`、`-`、`*`、`/`、スカラー倍、`abs`、`sqrt`、`min`、`max`、`pow`/`powi`）: `F32` 値を `F64` へ拡幅して演算し、結果を一度だけ `round_f32` します。単項 `-` は丸めなしで符号反転し、比較は格納済みの `F32` 値どうしを直接比較します。
+- **取り出しと換算**: `.value()` は格納済みの `F32` をそのまま返します。`.to(U)` と `.in_<prefix>()` は `F64` で `(x_f64 - offset_f64) / scale_f64` を計算し、一度だけ `round_f32` した `F32` を返します。`.format_unit(U, digits)` はその丸め済み値を整形します。
+- **表示と JSON / CSV**: `F32` の最短 10 進表現を用います（通常表示では絶対値が `1e-6` 未満または `1e9` 以上で指数表記）。JSON / CSV のデコード時は SI 値を `round_f32` し有限性を検査します。Edition 2026 の `Quantity[F64, U]` の動作は一切変わりません。
 
 Native Core で局所的な計算を 10 万回繰り返す実験では、逃避解析を無効にすると一時的な物理量の割り当てが 40 万回、有効にすると 0 回でした。出力はどちらも `1250087500` です。`Option`、クロージャ、`dyn Display` などを通じて外に渡る物理量は従来の表現を保ちます。
 
