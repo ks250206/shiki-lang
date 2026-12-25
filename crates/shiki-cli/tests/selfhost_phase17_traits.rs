@@ -541,6 +541,509 @@ fn main() effects { Console } { println(Pair { a: 1, b: 2 }.tag() + Pair { a: 1,
     );
 }
 
+const MARKED: &str = "trait Mark { fn mark(self: Self) -> Int }
+struct No { v: Int }
+struct Yes { v: Int }
+impl Mark for Yes { fn mark(self: Self) -> Int { self.v } }
+struct Box[T] { v: T }
+struct Pair[A, B] { a: A, b: B }
+";
+
+/// A form that only Stage 2 accepts. The distributed CLI leaves ordinary
+/// single files to the Stage 0 backends for some targets.
+const ONLY_STAGE_2: &str = "trait Only[T: Eq] { fn only(self: Self) -> T }\n";
+
+#[test]
+fn every_call_form_owes_the_bounds_of_the_trait_method() {
+    let Some(case) = Case::new() else { return };
+    let head = with(
+        MARKED,
+        "trait Mapper[T] { fn map[U: Mark](self: Self, x: U) -> U }
+struct M { k: Int }
+impl Mapper[Int] for M { fn map[U](self: Self, x: U) -> U { x } }
+fn via[X: Mapper[Int], U: Mark](m: X, x: U) -> U { m.map(x) }
+fn open[U: Mark](m: M, x: U) -> U { m.map(x) }
+",
+    );
+    for (name, call) in [
+        ("method", "M { k: 1 }.map(no)"),
+        ("qualified", "Mapper.map(M { k: 1 }, no)"),
+        ("instance", "Mapper[Int].map(M { k: 1 }, no)"),
+        ("bounded generic", "via(M { k: 1 }, no)"),
+        ("generic", "open(M { k: 1 }, no)"),
+    ] {
+        case.rejects(
+            name,
+            &with(
+                &head,
+                &format!("fn main() {{ let no = No {{ v: 1 }}\n let _ = {call} }}\n"),
+            ),
+            &["SHK-T007", "No does not implement Mark"],
+        );
+    }
+    for (name, rest, expected) in [
+        (
+            "generic argument",
+            "fn f[U](m: M, x: U) -> U { m.map(x) }\nfn main() {}\n",
+            "U does not implement Mark",
+        ),
+        (
+            "bounded receiver",
+            "fn f[X: Mapper[Int], U](m: X, x: U) -> U { m.map(x) }\nfn main() {}\n",
+            "U does not implement Mark",
+        ),
+        (
+            "associated function",
+            "trait Make { fn make[U: Mark](x: U) -> Int }
+impl Make for M { fn make[U](x: U) -> Int { 1 } }
+fn main() { let _ = M.make(No { v: 1 }) }
+",
+            "No does not implement Mark",
+        ),
+    ] {
+        case.rejects(name, &with(&head, rest), &["SHK-T007", expected]);
+    }
+    case.prints(
+        "a type that has the bound",
+        &with(
+            &head,
+            "fn main() effects { Console } {
+  let m = M { k: 1 }
+  println(m.map(Yes { v: 1 }).v)
+  println(Mapper.map(m, Yes { v: 2 }).v)
+  println(Mapper[Int].map(m, Yes { v: 3 }).v)
+  println(via(m, Yes { v: 4 }).v)
+  println(open(m, Yes { v: 5 }).v)
+}
+",
+        ),
+        "1\n2\n3\n4\n5\n",
+    );
+}
+
+#[test]
+fn trait_objects_owe_the_bounds_of_the_trait_parameters() {
+    let Some(case) = Case::new() else { return };
+    let head = "trait Holder[T: Eq] { fn holds(self: Self, x: T) -> Bool }
+struct M { k: Int }
+struct No { f: fn(Int) -> Int }
+impl Holder[Int] for M { fn holds(self: Self, x: Int) -> Bool { x == self.k } }
+fn ask(h: dyn Holder[Int]) -> Bool { h.holds(1) }
+";
+    let bad = "impl Holder[No] for M { fn holds(self: Self, x: No) -> Bool { true } }\n";
+    let owed = "No does not implement Eq, which Holder requires of its type parameter T";
+    for (name, rest, at) in [
+        ("impl", format!("{bad}fn main() {{}}\n"), "main.shiki:6:"),
+        (
+            "parameter",
+            "fn f(h: dyn Holder[No]) {}\nfn main() {}\n".to_owned(),
+            "main.shiki:6:13",
+        ),
+        (
+            "result",
+            "fn f() -> Option[dyn Holder[No]] { None }\nfn main() {}\n".to_owned(),
+            "main.shiki:6:22",
+        ),
+        (
+            "field",
+            "struct S { h: dyn Holder[No] }\nfn main() {}\n".to_owned(),
+            "main.shiki:6:19",
+        ),
+        (
+            "both",
+            format!("{bad}fn f(h: dyn Holder[No]) {{}}\nfn main() {{ f(M {{ k: 1 }}) }}\n"),
+            "main.shiki:",
+        ),
+    ] {
+        case.rejects(name, &with(head, &rest), &["SHK-T007", owed, at]);
+    }
+    case.rejects(
+        "supertrait of the object",
+        &with(
+            MARKED,
+            "trait P[T: Mark] { fn p(self: Self) -> Int }
+trait Q[T]: P[T] { fn q(self: Self) -> Int }
+fn f(x: dyn Q[No]) {}
+fn main() {}
+",
+        ),
+        &["SHK-T007", "No does not implement Mark, which P requires"],
+    );
+    case.prints(
+        "an argument that has the bound",
+        &with(
+            head,
+            "fn main() effects { Console } {
+  println(ask(M { k: 1 }))
+  println(ask(M { k: 2 }))
+}
+",
+        ),
+        "true\nfalse\n",
+    );
+}
+
+#[test]
+fn a_written_instance_selects_its_own_impl() {
+    let Some(case) = Case::new() else { return };
+    // The bound sends the program to Stage 2 on the web targets too.
+    let head = "trait Pick[T: Eq] {
+  fn id(self: Self) -> T
+  fn code(self: Self) -> Int { 1 }
+}
+struct M { k: Int }
+impl Pick[Int] for M { fn id(self: Self) -> Int { self.k } }
+";
+    let over = "impl Pick[String] for M {
+  fn id(self: Self) -> String { \"s\" }
+  fn code(self: Self) -> Int { 2 }
+}
+";
+    let plain = "impl Pick[String] for M { fn id(self: Self) -> String { \"s\" } }\n";
+    case.prints(
+        "default and override",
+        &with(
+            head,
+            &with(
+                over,
+                "fn main() effects { Console } {
+  let x = M { k: 7 }
+  println(Pick[Int].code(x))
+  println(Pick[String].code(x))
+  println(Pick[Int].id(x))
+  println(Pick[String].id(x))
+}
+",
+            ),
+        ),
+        "1\n2\n7\ns\n",
+    );
+    case.prints(
+        "the only impl",
+        &with(
+            head,
+            "fn main() effects { Console } { println(M { k: 1 }.code() + Pick.code(M { k: 1 })) }\n",
+        ),
+        "2\n",
+    );
+    for (name, impls, call, expected) in [
+        (
+            "no such instance",
+            over,
+            "Pick[Bool].code(M { k: 1 })",
+            "Pick[Bool]",
+        ),
+        (
+            "no such instance of a method",
+            over,
+            "Pick[Bool].id(M { k: 1 })",
+            "Pick[Bool]",
+        ),
+        (
+            "one other impl",
+            "",
+            "Pick[Bool].code(M { k: 1 })",
+            "Pick[Bool]",
+        ),
+        (
+            "two defaults",
+            plain,
+            "M { k: 1 }.code()",
+            "ambiguous method 'code'",
+        ),
+        (
+            "two defaults, qualified",
+            plain,
+            "Pick.code(M { k: 1 })",
+            "ambiguous method 'code'",
+        ),
+        (
+            "default and override",
+            over,
+            "M { k: 1 }.code()",
+            "ambiguous method 'code'",
+        ),
+    ] {
+        case.rejects(
+            name,
+            &format!("{head}{impls}fn main() {{ let _ = {call} }}\n"),
+            &["SHK-T007", expected],
+        );
+    }
+}
+
+#[test]
+fn an_operator_without_an_operand_type_means_its_own_type() {
+    let Some(case) = Case::new() else { return };
+    let own = "impl Add for Box[Int] { type Output = Int\n fn add(self: Self, rhs: Self) -> Int { 1 } }\n";
+    let written = "impl Add[Box[Int]] for Box[Int] { type Output = Int\n fn add(self: Self, rhs: Box[Int]) -> Int { 2 } }\n";
+    let main = "fn main() effects { Console } { println(Box { v: 1 } + Box { v: 2 }) }\n";
+    for (name, impls) in [
+        ("implicit first", format!("{own}{written}")),
+        ("written first", format!("{written}{own}")),
+    ] {
+        case.rejects(
+            name,
+            &format!("{MARKED}{impls}{main}"),
+            &["SHK-T007", "duplicate trait implementation"],
+        );
+    }
+    case.prints(
+        "another operand",
+        &format!(
+            "{MARKED}{own}impl Add[Int] for Box[Int] {{ type Output = Int\n fn add(self: Self, rhs: Int) -> Int {{ rhs }} }}
+fn main() effects {{ Console }} {{ println(Box {{ v: 1 }} + Box {{ v: 2 }})\n println(Box {{ v: 1 }} + 5) }}
+"
+        ),
+        "1\n5\n",
+    );
+}
+
+#[test]
+fn every_use_of_an_impl_owes_the_bounds_of_the_impl() {
+    let Some(case) = Case::new() else { return };
+    let head = with(
+        MARKED,
+        "trait Tag[T] {
+  fn own(self: Self) -> T
+  fn inherited(self: Self) -> Int { 5 }
+}
+impl[A: Mark] Tag[Int] for Pair[Int, A] { fn own(self: Self) -> Int { self.b.mark() } }
+impl[A: Mark] Add for Pair[Int, A] { type Output = Int
+ fn add(self: Self, rhs: Self) -> Int { self.b.mark() + rhs.b.mark() } }
+impl[A: Mark] Neg for Pair[Int, A] { type Output = Int
+ fn neg(self: Self) -> Int { 0 - self.b.mark() } }
+impl[A: Mark] Ord for Box[Array[A]] { fn cmp(self: Self, other: Self) -> Int { self.v.len() - other.v.len() } }
+struct Wrap[A] { v: A }
+impl[A: Mark] From[A] for Wrap[Array[A]] { fn from(x: A) -> Wrap[Array[A]] { Wrap { v: [x] } } }
+fn fails[A](x: A) -> Result[Int, A] { Err(x) }
+",
+    );
+    let uses = [
+        ("direct", "pair.own()", "3"),
+        ("inherited default", "pair.inherited()", "5"),
+        ("qualified", "Tag.inherited(pair)", "5"),
+        ("instance", "Tag[Int].own(pair)", "3"),
+        ("operator", "pair + pair", "6"),
+        ("prefix operator", "-pair", "-3"),
+        ("comparison", "Box { v: [x] } < Box { v: [x, x] }", "true"),
+        (
+            "sort key",
+            "[1].sort_by_key(fn(n: Int) { Box { v: [x] } }).len()",
+            "1",
+        ),
+        ("conversion", "into(x).v.len()", "1"),
+        (
+            "error conversion",
+            "(match raised(x) { Ok(_) => 0, Err(e) => e.v.len() })",
+            "1",
+        ),
+    ];
+    for (name, value, _) in uses {
+        let source = format!(
+            "{head}fn into(x: No) -> Wrap[Array[No]] {{ {} }}
+fn raised(x: No) -> Result[Int, Wrap[Array[No]]] {{ {} }}
+fn main() effects {{ Console }} {{ let x = No {{ v: 3 }}\n let pair = Pair {{ a: 1, b: x }}\n println({value}) }}
+",
+            if name == "conversion" { "Wrap.from(x)" } else { "Wrap { v: [x] }" },
+            if name == "error conversion" {
+                "let n = fails(x)?\n Ok(n)"
+            } else {
+                "Ok(1)"
+            },
+        );
+        case.rejects(name, &source, &["error[SHK-T", "No"]);
+    }
+    let lines: String = uses
+        .iter()
+        .map(|(_, value, _)| format!("  println({value})\n"))
+        .collect();
+    let expected: String = uses.iter().map(|(.., out)| format!("{out}\n")).collect();
+    case.prints(
+        "a type that has the bound",
+        &format!(
+            "{head}fn into(x: Yes) -> Wrap[Array[Yes]] {{ Wrap.from(x) }}
+fn raised(x: Yes) -> Result[Int, Wrap[Array[Yes]]] {{ let n = fails(x)?\n Ok(n) }}
+fn main() effects {{ Console }} {{\n  let x = Yes {{ v: 3 }}\n  let pair = Pair {{ a: 1, b: x }}\n{lines}}}
+"
+        ),
+        &expected,
+    );
+    // In a generic function the type parameter has to declare the bound.
+    case.rejects(
+        "generic",
+        &with(
+            &head,
+            "fn f[B](x: Pair[Int, B]) -> Int { x.inherited() }\nfn main() {}\n",
+        ),
+        &["SHK-T007", "B does not implement Mark"],
+    );
+    case.prints(
+        "bounded generic",
+        &with(
+            &head,
+            "fn f[B: Mark](x: Pair[Int, B]) -> Int { x.inherited() + x.own() }
+fn main() effects { Console } { println(f(Pair { a: 1, b: Yes { v: 2 } })) }
+",
+        ),
+        "7\n",
+    );
+    // Every value has a text. The impl gives it only to types that meet its
+    // bounds, also where a generic function prints them.
+    case.prints(
+        "text",
+        &with(
+            MARKED,
+            "impl[A: Mark] Display for Box[Array[A]] { fn to_string(self: Self) -> String { \"marked\" } }
+fn show[T](x: T) -> String { x.to_string() }
+fn main() effects { Console } {
+  println(Box { v: [Yes { v: 1 }] })
+  println(Box { v: [No { v: 1 }] })
+  println(show(Box { v: [Yes { v: 1 }] }))
+  println(show(Box { v: [No { v: 1 }] }))
+}
+",
+        ),
+        "marked\nBox { v: [No { v: 1 }] }\nmarked\nBox { v: [No { v: 1 }] }\n",
+    );
+}
+
+#[test]
+fn an_impl_proves_the_bounds_of_its_supertrait() {
+    let Some(case) = Case::new() else { return };
+    let head = with(
+        MARKED,
+        "trait Parent { fn p(self: Self) -> Int }
+trait Child: Parent { fn c(self: Self) -> Int { self.p() } }
+impl[T: Mark] Parent for Box[T] { fn p(self: Self) -> Int { self.v.mark() } }
+",
+    );
+    for (name, target) in [
+        ("closed", "impl Child for Box[No] {}"),
+        ("open", "impl[T] Child for Box[T] {}"),
+        ("nested", "impl[T: Mark] Child for Box[Array[T]] {}"),
+    ] {
+        case.rejects(
+            name,
+            &format!("{head}{target}\nfn main() {{}}\n"),
+            &["SHK-T007", "supertrait Parent"],
+        );
+    }
+    for target in [
+        "impl Child for Box[Yes] {}",
+        "impl[T: Mark] Child for Box[T] {}",
+    ] {
+        case.prints(
+            target,
+            &format!(
+                "{ONLY_STAGE_2}{head}{target}\nfn main() effects {{ Console }} {{ println(Box {{ v: Yes {{ v: 4 }} }}.c()) }}\n"
+            ),
+            "4\n",
+        );
+    }
+}
+
+#[test]
+fn qualified_calls_reach_generic_methods_on_every_target() {
+    let Some(case) = Case::new() else { return };
+    case.prints(
+        "qualified",
+        "trait Mapper {
+  fn map[U: Eq](self: Self, x: U) -> U
+  fn same[U: Eq](self: Self, x: U) -> Bool { self.map(x) == x }
+}
+trait Gen[T] { fn gen[U: Eq](self: Self, x: U, y: T) -> (U, T) }
+struct M { k: Int }
+impl Mapper for M { fn map[U: Eq](self: Self, x: U) -> U { x } }
+impl Gen[Int] for M { fn gen[U: Eq](self: Self, x: U, y: Int) -> (U, Int) { (x, y + self.k) } }
+impl Gen[String] for M { fn gen[U: Eq](self: Self, x: U, y: String) -> (U, String) { (x, y + \"!\") } }
+fn through[X: Mapper](m: X) -> Int { Mapper.map(m, 4) }
+fn main() effects { Console } {
+  let m = M { k: 1 }
+  println(Mapper.map(m, 1))
+  println(Mapper.map(m, \"x\"))
+  println(Mapper.same(m, 2))
+  println(Gen[Int].gen(m, \"a\", 1))
+  println(Gen[String].gen(m, true, \"b\"))
+  println(through(m))
+}
+",
+        "1\nx\ntrue\n(\"a\", 2)\n(true, \"b!\")\n4\n",
+    );
+}
+
+#[test]
+fn an_associated_type_can_borrow_a_local_value() {
+    let Some(case) = Case::new() else { return };
+    case.rejects(
+        "projection",
+        "trait Source { type Item\n fn s(self: Self) -> Int }
+fn leak[T: Source](t: T, local x: T.Item) -> T.Item { x }
+fn main() {}
+",
+        &["SHK-T016", "local 'x' cannot be returned from 'leak'"],
+    );
+    // The prelude is exempt from the check.
+    let view = "fn main() effects { Console } { let xs = [1, 2, 3]\n println(xs.view(0, 2).contains(2)) }\n";
+    case.prints("view", &with(ONLY_STAGE_2, view), "true\n");
+    case.write("ordinary.shiki", view);
+    let out = case.run(&["run", "ordinary.shiki"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "true\n");
+}
+
+#[test]
+fn a_derived_impl_counts_for_coherence() {
+    let Some(case) = Case::new() else { return };
+    for (derived, name, member) in [
+        (
+            "Display",
+            "Display",
+            "fn to_string(self: Self) -> String { \"\" }",
+        ),
+        (
+            "Eq",
+            "Eq",
+            "fn eq(self: Self, other: Self) -> Bool { true }",
+        ),
+        ("Eq, Hash", "Hash", "fn hash(self: Self) -> Int { 0 }"),
+    ] {
+        for (declared, target, expected) in [
+            ("S { v: Int }", "S", "duplicate trait implementation"),
+            (
+                "S[T] { v: T }",
+                "S[Int]",
+                "conflicting trait implementation",
+            ),
+        ] {
+            case.rejects(
+                &format!("{name} for {target}"),
+                &format!(
+                    "@derive({derived})\nstruct {declared}\nimpl {name} for {target} {{ {member} }}\nfn main() {{}}\n"
+                ),
+                &["SHK-T007", expected],
+            );
+        }
+    }
+}
+
+#[test]
+fn a_malformed_type_parameter_list_is_a_syntax_error() {
+    let Some(case) = Case::new() else { return };
+    for source in [
+        "impl[,T] Tag for Box[T] {}",
+        "impl[T,,U] Tag for Box[T] {}",
+        "trait P[,T: Eq] {}",
+        "trait P { fn p[,U: Eq](self: Self) }",
+    ] {
+        case.rejects(
+            source,
+            &format!("{TYPES}{source}\nfn main() {{}}\n"),
+            &["error[SHK-P001]"],
+        );
+    }
+}
+
 const LIB: &str = "module lib
 pub trait Tag { fn tag(self: Self) -> String
  fn loud(self: Self) -> String { self.tag() + \"!\" } }

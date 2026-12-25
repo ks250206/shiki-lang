@@ -3509,6 +3509,10 @@ fn holds_float(t: types.Ty) -> Bool {
   }
 }
 
+// A program that only Stage 2 accepts has its member calls lowered on every
+// target, and so its own conversions (`hir.configured_with`).
+fn own_conversions(cx: Context) -> Bool { cx.p.table.language.conversions || cx.p.table.language.members }
+
 // The `from` or `try_from` that converts `given` to `wanted`. Compare the
 // source types: `From[Int]` and `From[U8]` have one Core signature.
 fn converter(cx: Context, at: ir.Span, member: String, given: types.Ty, result: types.Ty) -> Result[Option[(Int, Array[types.Ty])], Problem] {
@@ -3829,10 +3833,11 @@ fn static_member(p: hir.Package, id: resolve.ImplId, member: String) -> Bool {
 }
 
 // A method with type parameters of its own: `Box[T].map[U]`.
-fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name, vs: Array[Int], t: Ty) -> Result[Option[(State, Int)], Problem] {
+// `owner` is the trait that a call `Trait.method(x)` names, or "".
+fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name, owner: String, vs: Array[Int], t: Ty) -> Result[Option[(State, Int)], Problem] {
   let at = site(cx, id)
   let receiver = inferred(cx, c[0])?
-  let wanted = bound_trait(cx, c[0], name.text)
+  let wanted = if owner != "" { owner } else { bound_trait(cx, c[0], name.text) }
   let pick = call_pick(cx, id, name, c)
   let fits = fn(m: hir.Method, outer: Array[types.Ty]) {
     let f = cx.p.functions[m.source]
@@ -5343,6 +5348,10 @@ fn displayed(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Res
   }
   if (cx.p.table.language.formatting || cx.p.table.wasm || !cx.p.table.bootstrap) && named(t) {
     if cx.p.methods.iter().any(fn(m: hir.Method) { m.member == "to_string" && m.interface == "Display" && hir.applies(m, t).is_some() }) {
+      // A type that misses a bound of the impl has the built-in text.
+      if resolve.choices(cx.p.g, t, "Display").iter().any(fn(c: resolve.Choice) { !infer.holds(cx.p.g, c) }) {
+        return Ok(None)
+      }
       return Ok(Some(dispatch_in(cx, s, t, "to_string", "Display", any_method(), [value], Ty.String, at)?))
     }
   }
@@ -5805,7 +5814,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
 
     }
   }
-  if target.is_none() && cx.p.table.language.conversions && vs.len() == 1 && (n.text.ends_with("@from") || n.text.ends_with("@try_from")) {
+  if target.is_none() && own_conversions(cx) && vs.len() == 1 && (n.text.ends_with("@from") || n.text.ends_with("@try_from")) {
     if let Some((source, values)) = converter(cx, at, if n.text.ends_with("@from") { "from" } else { "try_from" }, inferred(cx, cx.arena[id].children[0])?, result)? {
       return convert_with(cx, s, at, source, values, vs[0])
     }
@@ -9073,6 +9082,11 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         s = next
         vs = vs.push(v)
       }
+      if cx.p.table.language.members {
+        if let Some(value) = generic_method(cx, s, id, c[1..<c.len()], n, owner, vs, t)? {
+          return conclude(cx, initial, value, at)
+        }
+      }
       return conclude(cx, initial, dispatch_in(cx, s, inferred(cx, c[1])?, n.text, owner, call_pick(cx, id, n, c[1..<c.len()]), vs, t, at)?, at)
     },
     // A lemma call is a proof step. Nothing of it runs (ADR 0089).
@@ -9242,9 +9256,9 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
           return Ok(value)
         }
       }
-      if n.text == "try_into" && c.len() == 1 && cx.p.table.language.conversions {
+      if n.text == "try_into" && c.len() == 1 && own_conversions(cx) {
         let result = inferred(cx, id)?
-        if let types.Ty.TyResult(inner, _) = result {
+        if let types.Ty.TyResult(inner, _) = result && cx.p.table.language.conversions {
           if let Some(value) = number_read(cx, s, id, inner, false, vs[0], result)? {
             return Ok(value)
           }
@@ -9445,7 +9459,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     // method that has the same name.
     ExprKind.Method(n) if bound_trait(cx, c[0], n.text) != "" || dynamic(cx, c[0], n.text, at)? => {
       if cx.p.table.language.members {
-        if let Some(value) = generic_method(cx, s, id, c, n, vs, t)? {
+        if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
           return Ok(value)
         }
       }
@@ -9533,7 +9547,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       "cmp" if vs.len() == 2 && derived_impl(cx.p, inferred(cx, c[0])?) == Some(true) => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
       _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) || declared(cx, inferred(cx, c[0])?, n.text) => {
         if cx.p.table.language.members {
-          if let Some(value) = generic_method(cx, s, id, c, n, vs, t)? {
+          if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
             return Ok(value)
           }
         }
@@ -9595,7 +9609,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       "to_string" => return value_text(cx, s, at, inferred(cx, c[0])?, vs[0]),
       _ => {
         if cx.p.table.language.members {
-          if let Some(value) = generic_method(cx, s, id, c, n, vs, t)? {
+          if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
             return Ok(value)
           }
         }

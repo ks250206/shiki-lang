@@ -96,8 +96,9 @@ fn ty_at(cx: Context, file: Int, s: Span) -> Option[Ty] {
 
 fn may_borrow(g: Globals, t: Ty, seen: Set[String]) -> Bool {
   match t {
-    Ty.TyUnit | Ty.TyNever | Ty.TyInt | Ty.TyFixed(_) | Ty.TyNarrow(_) | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyString | Ty.TyEnumSet(_) | Ty.TyNat(_) | Ty.TyDim(_) | Ty.TyProj(_, _) | Ty.TyOther(_) => false,
-    Ty.TySlice(_) | Ty.TyStrView | Ty.TyIter(_) | Ty.TyFn(_, _, _) | Ty.TyParam(_) | Ty.TyVar(_) | Ty.TyDyn(_) | Ty.TyCell(_) => true,
+    Ty.TyUnit | Ty.TyNever | Ty.TyInt | Ty.TyFixed(_) | Ty.TyNarrow(_) | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyString | Ty.TyEnumSet(_) | Ty.TyNat(_) | Ty.TyDim(_) | Ty.TyOther(_) => false,
+    // An associated type of a parameter can be a view.
+    Ty.TyProj(_, _) | Ty.TySlice(_) | Ty.TyStrView | Ty.TyIter(_) | Ty.TyFn(_, _, _) | Ty.TyParam(_) | Ty.TyVar(_) | Ty.TyDyn(_) | Ty.TyCell(_) => true,
     Ty.TyArray(a) | Ty.TySet(a) | Ty.TyDeque(a) | Ty.TyHeap(a) | Ty.TyOption(a) | Ty.TyEnumMap(_, a) => may_borrow(g, a, seen),
     Ty.TyMap(k, v) | Ty.TyResult(k, v) => may_borrow(g, k, seen) || may_borrow(g, v, seen),
     Ty.TyNamed(name, args) => {

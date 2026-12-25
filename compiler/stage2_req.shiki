@@ -63,7 +63,8 @@ fn trait_reason(words: Array[String], kinds: Array[lexer.Kind], at: Int) -> Stri
       while j + 1 < n && kinds[j] == lexer.Kind.Ident && words[j + 1] == "." { j += 2 }
       if j < n && kinds[j] == lexer.Kind.Ident { j += 1 }
       if j < n && (words[j] == "[" || words[j] == "(") {
-        let names = params.iter().map(fn(p: Array[Int]) { if words[p[0]] == "const" && p.len() > 1 { words[p[1]] } else { words[p[0]] } }).collect()
+        // `[,T]` leaves an empty part, which the parser reports.
+        let names = params.iter().map(fn(p: Array[Int]) { if p.is_empty() { "" } else if words[p[0]] == "const" && p.len() > 1 { words[p[1]] } else { words[p[0]] } }).collect()
         let (args, close) = bracketed(words, j)
         let written = args.iter().map(fn(a: Array[Int]) { if a.len() == 1 { words[a[0]] } else { "" } }).collect()
         if close < n && !written.is_empty() && written != names {
@@ -496,4 +497,15 @@ fn trait_forms_of_adr_0391_need_stage_2() {
   assert lexical_reason("// impl Tag for Box[Int]\nfn main() { let s = \"trait P[T: Eq]\" }") == ""
   // A macro template counts once it is expanded.
   assert lexical_reason("impl Tag for Box[Int] {") == "specialized trait impl"
+}
+
+// A type parameter list with an empty part is an error that the parser
+// reports, so the detection must get past it.
+@test
+fn malformed_type_parameters_have_no_reason() {
+  let head = "trait Tag { fn tag(self: Self) -> String }\nstruct Box[T] { v: T }\n"
+  for source in ["impl[,T] Tag for Box[T] {}", "impl[T,,U] Tag for Box[T] {}", "impl[,] Tag for Box[T] {}", "impl[] Tag for Box[T] {}", "impl[: Eq] Tag for Box[T] {}", "trait P[,T] {}", "trait P[,] {}", "trait P { fn p[,U](self: Self) }"] {
+    let _ = lexical_reason(head + source)
+    assert parser.parse_with(head + source, []).is_err()
+  }
 }

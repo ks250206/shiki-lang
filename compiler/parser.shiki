@@ -5721,7 +5721,8 @@ fn pattern_sugar() {
 
 // Instantiate closed trait-object heads before parsing the Stage 0 subset.
 // The key is a token sequence, so trivia cannot change type identity.
-struct Instance { head: String, args: Array[String], symbol: String }
+// `from` and `to` are the bytes of its first use.
+struct Instance { head: String, args: Array[String], symbol: String, from: Int, to: Int }
 
 fn instance_args(p: Input, open: Int, bindings: Map[String, String]) -> Array[String] {
   let mut args: Array[String] = []
@@ -5785,7 +5786,7 @@ fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[Stri
         Some(existing) => existing,
         None => {
           let fresh = prefix + instances.len().to_string()
-          instances = instances.push(Instance { head: word, args, symbol: fresh })
+          instances = instances.push(Instance { head: word, args, symbol: fresh, from: p.ts[i].start, to: p.ts[p.close[i + 1]].end })
           index = index.insert(key, fresh)
           fresh
         },
@@ -5808,10 +5809,18 @@ fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[Stri
 pub fn specialize_objects(source: String) -> String { specialize_mapped(source).0 }
 
 // Map a byte offset of the specialized source back to the source as
-// written: each site is (start, end, length of its replacement).
+// written: each site is (start, end, length of its replacement). A site with a
+// negative length is text after the source, (start of its cause, offset,
+// -length).
 pub fn unspecialize(sites: Array[(Int, Int, Int)], at: Int, limit: Int) -> Int {
   let mut delta = 0
   for (a, b, n) in sites {
+    if n < 0 {
+      if at >= b && at < b - n {
+        return a
+      }
+      continue
+    }
     if at < a + delta {
       return at - delta
     }
@@ -5835,6 +5844,30 @@ pub fn specialize_marked_mapped(source: String) -> Option[(String, Array[(Int, I
   }
   let (marked, sites) = specialize_with(source, origin.marks(source))
   if sites.is_empty() { None } else { Some((marked, sites)) }
+}
+
+// An instance has lost the type arguments of its trait. When the trait bounds
+// them, a function that is never called keeps the obligation: its bound names a
+// trait with the same parameters and, as arguments, those of the instance, so
+// the checker treats `impl Holder[No]` and `dyn Holder[No]` as any other use
+// of `Holder[No]` (ADR 0391). `carried` gives the name to show for it.
+fn obligation(inst: Instance, params: Array[(String, String)]) -> String {
+  if !params.iter().any(fn(e: (String, String)) { e.1 != "" }) {
+    return ""
+  }
+  let shown = params.iter().map(fn(e: (String, String)) { if e.1 == "" { e.0 } else { e.0 + ": " + e.1 } }).collect().join(", ")
+  let name = inst.symbol + CARRIER + inst.head
+  format("\ntrait {0}[{1}] {{}}\nfn {0}_use[ShikiHolder: {0}[{2}]]() {{}}\n", name, shown, inst.args.join(", "))
+}
+
+const CARRIER: String = "_of_"
+
+// The trait that a synthetic one of `obligation` stands for.
+pub fn carried(name: String) -> String {
+  match name.rsplit_once("ShikiObjectInstance") {
+    Some((_, rest)) => match rest.split_once(CARRIER) { Some((_, head)) => head, None => name },
+    None => name,
+  }
 }
 
 fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int, Int)]) {
@@ -5915,6 +5948,9 @@ fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int
   sites = sites.concat(moved)
   instances = initial
   inst_index = initial_index
+  let mut size = source.byte_len()
+  for (a, b, n) in sites { size += n - (b - a) }
+  let mut bodies = ""
   index = 0
   while index < instances.len() {
     if index >= 1024 {
@@ -5928,13 +5964,34 @@ fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int
     }
     let mut bindings: Map[String, String] = Map.new()
     for j in 0..<params.len() { bindings = bindings.insert(params[j], inst.args[j]) }
+    let count = instances.len()
+    let mut bounds: Array[(String, String)] = []
+    for (from, to) in segments(p, i + 2) {
+      let first = nl(p, from)
+      if p.w[first] == "const" || p.w[first + 1] != ":" {
+        bounds = bounds.push((lexer.slice(p.source.chars, p.ts[from].first, p.ts[to - 1].last), ""))
+        continue
+      }
+      let (text, next, next_index, _) = specialize_range(p, first + 2, to, names, open, bindings, instances, inst_index, prefix, origin.unmarked())
+      instances = next
+      inst_index = next_index
+      bounds = bounds.push((p.w[first], text))
+    }
+    let owed = obligation(inst, bounds)
+    if owed != "" {
+      out += origin.replaced(by, inst.from, inst.to, owed)
+      sites = sites.push((inst.from, size, -owed.byte_len()))
+      size += owed.byte_len()
+    }
     let (body, next, next_index, _) = specialize_range(p, p.close[i + 2] + 1, after, names, open, bindings, instances, inst_index, prefix, by)
     instances = next
     inst_index = next_index
-    out += "\n" + (if i > 0 && p.w[i - 1] == "pub" { "pub " } else { "" }) + "trait " + inst.symbol + " " + body + "\n"
+    // What an instance needs is needed where the instance is.
+    for k in count..<instances.len() { instances[k] = Instance { from: inst.from, to: inst.to, ..instances[k] } }
+    bodies += "\n" + (if i > 0 && p.w[i - 1] == "pub" { "pub " } else { "" }) + "trait " + inst.symbol + " " + body + "\n"
     index += 1
   }
-  (out, sites)
+  (out + bodies, sites)
 }
 
 // ---- host source -----------------------------------------------------------
@@ -6562,4 +6619,28 @@ fn a_source_with_a_missing_token_gets_no_copy_and_no_trap() {
     let _ = instantiated(before + lexer.slice(l.source.chars, t.last, l.source.chars.len()))
     let _ = instantiated(before)
   }
+}
+
+// A bounded template leaves its obligation after the source, and each offset
+// of it maps to the `dyn` that needs it.
+@test
+fn an_object_instance_keeps_the_bounds_of_its_trait() {
+  let source = "trait Holder[T: Eq] { fn holds(self: Self, x: T) -> Bool }\nstruct No { f: fn(Int) -> Int }\nfn f(h: dyn Holder[No]) {}\nfn main() {}\n"
+  let (text, sites) = specialize_mapped(source)
+  let owed = "trait ShikiObjectInstance0_of_Holder[T: Eq] {}\nfn ShikiObjectInstance0_of_Holder_use[ShikiHolder: ShikiObjectInstance0_of_Holder[No]]() {}\n"
+  assert text.contains(owed)
+  assert parse_syntax(text).is_ok()
+  let cause = source.split("dyn Holder").get(0).unwrap().byte_len()
+  let start = text.split(owed).get(0).unwrap().byte_len()
+  for k in 0..<owed.byte_len() {
+    let at = unspecialize(sites, start + k, source.byte_len())
+    assert at >= cause && at < cause + "dyn Holder[No]".byte_len()
+  }
+  for word in ["struct No", "fn main"] {
+    let there = text.split(word).get(0).unwrap().byte_len()
+    assert unspecialize(sites, there, source.byte_len()) == source.split(word).get(0).unwrap().byte_len()
+  }
+  assert carried("ShikiObjectInstance0_of_Holder") == "Holder" && carried("Holder") == "Holder"
+  // Without a bound there is nothing to keep.
+  assert !specialize_objects(source.replace("[T: Eq]", "[T]")).contains("_of_Holder")
 }

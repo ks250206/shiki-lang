@@ -870,6 +870,28 @@ fn convert[T, X: Conv[T]](x: X) -> T {
         );
     }
 
+    /// The same sources as `malformed_type_parameters_have_no_reason` in
+    /// `compiler/stage2_req.shiki`.
+    #[test]
+    fn malformed_type_parameters_leave_the_error_to_the_parser() {
+        let head = "trait Tag { fn tag(self: Self) -> String }\nstruct Box[T] { v: T }\n";
+        for source in [
+            "impl[,T] Tag for Box[T] {}",
+            "impl[T,,U] Tag for Box[T] {}",
+            "impl[,] Tag for Box[T] {}",
+            "impl[] Tag for Box[T] {}",
+            "impl[: Eq] Tag for Box[T] {}",
+            "trait P[,T] {}",
+            "trait P[,] {}",
+            "trait P { fn p[,U](self: Self) }",
+        ] {
+            let src = format!("{head}{source}\nfn main() {{}}\n");
+            let _ = needs_stage2_frontend(&src);
+            let _ = stage_a_requires_stage2_source(&src);
+            assert!(shiki_syntax::parse_syntax(&src).is_err(), "{source}");
+        }
+    }
+
     /// The same cases as `trait_forms_of_adr_0391_need_stage_2` in
     /// `compiler/stage2_req.shiki`.
     #[test]

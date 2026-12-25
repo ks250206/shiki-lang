@@ -2395,6 +2395,14 @@ fn names_of(names: Array[Name]) -> Set[String] {
 
 fn conflict(name: String, reason: String) -> String { "conflicting trait implementation of " + name + ": " + reason }
 
+const BINARY: Array[String] = ["Add", "Sub", "Mul", "Div", "Rem", "BitAnd", "BitOr", "BitXor", "Shl", "Shr"]
+
+// The type arguments that an impl gives its trait. `impl Add for V` leaves out
+// the right operand, which is then `V` itself.
+fn operands(g: Globals, info: ImplInfo) -> Array[Ty] {
+  if info.arguments.is_empty() && BINARY.contains(info.interface) && traits(g, info.interface).is_empty() { [info.receiver] } else { info.arguments }
+}
+
 // An impl must not apply to a type that another impl of the trait covers. The
 // bounds of an impl do not count, and no impl takes priority (ADR 0391).
 fn overlap(g: Globals, m: Int, index: Int, known: Map[String, Array[ImplInfo]]) -> Result[Unit, Problem] {
@@ -2421,10 +2429,10 @@ fn overlap(g: Globals, m: Int, index: Int, known: Map[String, Array[ImplInfo]]) 
     if other.blanket {
       return Err(problem("SHK-T007", site, conflict(info.interface, "already covered by a blanket impl")))
     }
-    // The members of the type tell of a derived impl that is written again.
-    if (info.source.derived || other.source.derived) && !specialized(info.source) && !specialized(other.source) { continue }
-    if !types.overlapping([info.receiver].concat(info.arguments), info.generics, [other.receiver].concat(other.arguments), other.generics) { continue }
-    let same = other.receiver == info.receiver && other.arguments == info.arguments
+    let ours = operands(g, info)
+    let theirs = operands(g, other)
+    if !types.overlapping([info.receiver].concat(ours), info.generics, [other.receiver].concat(theirs), other.generics) { continue }
+    let same = other.receiver == info.receiver && ours == theirs
     if same || !specialized(info.source) && !specialized(other.source) {
       return Err(problem("SHK-T007", site, "duplicate trait implementation"))
     }
@@ -2940,6 +2948,39 @@ fn trait_impls_have_receiver_patterns_and_do_not_overlap() {
     assert err.code == "SHK-T007" && err.message.contains(message)
   }
   assert build(base + "impl[A] Tag for Pair[A, A]" + body + "impl Tag for Pair[Int, String]" + body).is_ok()
+}
+
+@test
+fn an_operator_impl_without_an_operand_takes_its_own_type() {
+  let build = fn(source: String) { globals(load([("@", "struct Box[T] { v: T }\n" + source)]).unwrap()) }
+  let operator = fn(head: String, rhs: String) { "impl" + head + " { type Output = Int\n fn add(self: Self, rhs: " + rhs + ") -> Int { 1 } }\n" }
+  let own = operator(" Add for Box[Int]", "Self")
+  let same = operator(" Add[Box[Int]] for Box[Int]", "Box[Int]")
+  for (first, second) in [(own, same), (same, own), (operator("[T] Add for Box[T]", "Self"), same), (same, operator("[T] Add for Box[T]", "Self"))] {
+    assert build(first + second).unwrap_err().code == "SHK-T007"
+  }
+  assert build(own + operator(" Add[Int] for Box[Int]", "Int")).is_ok()
+  assert build(own + operator(" Add for Box[String]", "Self")).is_ok()
+}
+
+@test
+fn a_derived_impl_overlaps_a_handwritten_one() {
+  let build = fn(derived: String, name: String, target: String, member: String) {
+    let generic = if target == "S" { "" } else { "[T]" }
+    let field = if generic == "" { "Int" } else { "T" }
+    globals(load([("@", "@derive(" + derived + ")\nstruct S" + generic + " { v: " + field + " }\nimpl " + name + " for " + target + " { " + member + " }\n")]).unwrap())
+  }
+  for (derived, name, member) in [
+    ("Display", "Display", "fn to_string(self: Self) -> String { \"\" }"),
+    ("Eq", "Eq", "fn eq(self: Self, other: Self) -> Bool { true }"),
+    ("Eq, Hash", "Hash", "fn hash(self: Self) -> Int { 0 }"),
+    ("Eq, Ord", "Ord", "fn cmp(self: Self, other: Self) -> Int { 0 }"),
+  ] {
+    for target in ["S", "S[Int]"] {
+      assert build(derived, name, target, member).unwrap_err().code == "SHK-T007"
+    }
+  }
+  assert build("Eq", "Display", "S[Int]", "fn to_string(self: Self) -> String { \"\" }").is_ok()
 }
 
 @test
