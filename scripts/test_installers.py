@@ -27,6 +27,7 @@ INSTALL_PS1 = ROOT / "install.ps1"
 SETUP_ACTION = ROOT / ".github" / "actions" / "setup-shiki" / "action.yml"
 RELEASE_TARGETS = (
     "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
 )
@@ -37,6 +38,8 @@ def _host_posix_target():
     machine = platform.machine().lower()
     if sys_name == "Linux" and machine in ("x86_64", "amd64"):
         return "x86_64-unknown-linux-gnu"
+    if sys_name == "Linux" and machine in ("aarch64", "arm64"):
+        return "aarch64-unknown-linux-gnu"
     if sys_name == "Darwin" and machine in ("arm64", "aarch64"):
         return "aarch64-apple-darwin"
     return None
@@ -714,11 +717,53 @@ class PosixInstallerTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("not a valid stable release tag", res.stderr)
 
+    def test_linux_arm64_target_detection_and_install(self):
+        if self.target is None:
+            self.skipTest("POSIX installer execution tests run on Linux or macOS")
+
+        for arch_name in ("aarch64", "arm64"):
+            with self.subTest(arch=arch_name), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                fake_bin = tmp_path / "fake-bin"
+                fake_bin.mkdir()
+                uname = fake_bin / "uname"
+                uname.write_text(
+                    f'#!/bin/sh\nif [ "$1" = "-s" ]; then echo "Linux"; else echo "{arch_name}"; fi\n',
+                    encoding="utf-8",
+                )
+                uname.chmod(0o755)
+                install_dir = tmp_path / "shiki-arm64"
+                bin_dir = tmp_path / "bin-arm64"
+                res = self._run_installer(
+                    [
+                        "--version",
+                        "v0.10.0",
+                        "--base-url",
+                        self.mock.base_url,
+                        "--dir",
+                        str(install_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                    ],
+                    env_overrides={"PATH": f"{fake_bin}:{os.environ['PATH']}"},
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("Downloading Shiki v0.10.0 (aarch64-unknown-linux-gnu)...", res.stdout)
+                self.assertIn(
+                    "target=aarch64-unknown-linux-gnu\n",
+                    (install_dir / ".shiki-managed").read_text(encoding="utf-8"),
+                )
+                self.assertTrue(
+                    (install_dir / "lib" / "shiki" / "aarch64-unknown-linux-gnu" / "libshiki_gpu.a").is_file()
+                )
+                out = subprocess.check_output([str(bin_dir / "shiki"), "--version"], text=True)
+                self.assertEqual(out, "shiki 0.10.0\n")
+
     def test_unsupported_os_or_arch_fails_closed(self):
         if self.target is None:
-            self.skipTest("POSIX installer execution tests run on Linux x86_64 or macOS arm64")
+            self.skipTest("POSIX installer execution tests run on Linux or macOS")
 
-        for os_name, arch_name in (("Linux", "aarch64"), ("Darwin", "x86_64"), ("FreeBSD", "amd64")):
+        for os_name, arch_name in (("Linux", "riscv64"), ("Linux", "armv7l"), ("Darwin", "x86_64"), ("FreeBSD", "amd64")):
             with self.subTest(os=os_name, arch=arch_name), tempfile.TemporaryDirectory() as tmp:
                 fake_bin = Path(tmp) / "fake-bin"
                 fake_bin.mkdir()
@@ -1146,6 +1191,44 @@ class SetupShikiActionTests(unittest.TestCase):
         self.assertEqual(vres.returncode, 0, vres.stderr)
         return p_outputs, i_outputs, vres.stdout
 
+    def test_setup_shiki_prepare_posix_supports_linux_arm64(self):
+        if platform.system() == "Windows":
+            self.skipTest("POSIX composite action simulation runs on Linux/macOS")
+        prep_step = next(s for s in self.action["runs"]["steps"] if s.get("id") == "prepare-posix")
+        for arch_name in ("aarch64", "arm64"):
+            with self.subTest(arch=arch_name), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                fake_bin = tmp_path / "fake-bin"
+                fake_bin.mkdir()
+                uname = fake_bin / "uname"
+                uname.write_text(
+                    f'#!/bin/sh\nif [ "$1" = "-s" ]; then echo "Linux"; else echo "{arch_name}"; fi\n',
+                    encoding="utf-8",
+                )
+                uname.chmod(0o755)
+                out_file = tmp_path / "github-output"
+                out_file.touch()
+                env = dict(os.environ)
+                env.update(
+                    {
+                        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                        "RUNNER_TEMP": str(tmp_path),
+                        "GITHUB_OUTPUT": str(out_file),
+                        "SHIKI_INPUT_VERSION": "v0.11.0",
+                        "SHIKI_INPUT_VERIFY_ATTESTATION": "false",
+                        "SHIKI_INPUT_CACHE": "true",
+                        "SHIKI_INPUT_BASE_URL": "",
+                        "SHIKI_INPUT_REPO": "ks250206/shiki-lang",
+                    }
+                )
+                res = subprocess.run(["bash", "-c", prep_step["run"]], capture_output=True, text=True, env=env, timeout=30)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                outputs = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines() if "=" in line)
+                self.assertEqual(outputs["target"], "aarch64-unknown-linux-gnu")
+                self.assertEqual(outputs["normalized-version"], "v0.11.0")
+                self.assertEqual(outputs["cache-enabled"], "true")
+                self.assertIn("aarch64-unknown-linux-gnu", outputs["cache-key"])
+
     def test_posix_action_multi_version_isolation_cache_hit_and_no_token_leak(self):
         target = _host_posix_target()
         if target is None:
@@ -1219,6 +1302,11 @@ class DocsAndConsumerWorkflowTests(unittest.TestCase):
             self.assertIn("install.sh", text, f"{path} must document install.sh")
             self.assertIn("install.ps1", text, f"{path} must document install.ps1")
             self.assertIn("setup-shiki", text, f"{path} must document setup-shiki")
+            self.assertIn("brew install ks250206/tap/shiki", text, f"{path} must document Homebrew install")
+            self.assertTrue(
+                "arm64" in text or "aarch64-unknown-linux-gnu" in text,
+                f"{path} must document Linux arm64 support",
+            )
 
             for match in re.finditer(r"^[ \t]*(?:```|~~~)ya?ml[^\n]*\n(.*?)\n[ \t]*(?:```|~~~)[ \t]*$", text, re.S | re.M):
                 snippet = textwrap.dedent(match.group(1))

@@ -1,4 +1,4 @@
-"""Validate release version tags and assemble all-or-nothing 3-OS release assets."""
+"""Validate release version tags and assemble all-or-nothing 4-target release assets."""
 
 import argparse
 import hashlib
@@ -17,6 +17,7 @@ RELEASE_TAG_RE = re.compile(r"^v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 RELEASE_TARGETS = (
     "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
 )
@@ -153,7 +154,7 @@ def main(argv=None):
     check_cmd.add_argument("--event", required=True)
     check_cmd.add_argument("--github-output", type=Path)
 
-    stage_cmd = sub.add_parser("stage", help="verify and stage all 3 OS archives + VSIX + SHA256SUMS.txt")
+    stage_cmd = sub.add_parser("stage", help="verify and stage all 4 target archives + VSIX + SHA256SUMS.txt")
     stage_cmd.add_argument("--candidates-dir", type=Path, required=True)
     stage_cmd.add_argument("--vsix", type=Path, required=True)
     stage_cmd.add_argument("--output-dir", type=Path, required=True)

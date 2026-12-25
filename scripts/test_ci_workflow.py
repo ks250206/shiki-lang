@@ -605,10 +605,12 @@ class WorkflowStructureTests(unittest.TestCase):
         action_text = (ACTIONS_DIR / "install-wasmtime" / "action.yml").read_text(encoding="utf-8")
         for expected_sha in (
             "a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32",
+            "a263f34aefad1b24ba4d9ca635ddfea415f4acfe3f3f1bb6d4525c34fc6a7397",
             "61dd882b44bcf854b301518781f407b9f6db4c6bd157a55f8f44b1f1357f93dc",
             "d2f5853a1cded9b1256b45cd57686b6855e69049ef07fd4ad78feb78dfa3aada",
         ):
             self.assertIn(expected_sha, action_text)
+        self.assertIn("wasmtime-v51.0.0-aarch64-linux", action_text)
 
         for wf_name in ("ci.yml", "wasm-perf.yml"):
             text = (WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8")
@@ -626,6 +628,7 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertNotIn("${{", step.get("run", ""), f"setup-shiki step {idx} must pass inputs via env:")
         scope_runs = "\n".join(s.get("run", "") for s in self.jobs["scope"]["steps"])
         self.assertIn("scripts/test_installers.py", scope_runs)
+        self.assertIn("scripts/test_homebrew_formula.py", scope_runs)
         pn_runs = "\n".join(s.get("run", "") for s in self.jobs["platform-native"]["steps"])
         self.assertIn("scripts/test_installers.py", pn_runs)
 
@@ -1032,6 +1035,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_minimal_permissions_and_read_only_stage_separation(self):
         self.assertEqual(self.release["permissions"], {"contents": "read"})
         self.assertIn("stage", self.jobs)
+        self.assertIn("publish-homebrew", self.jobs)
         for name, job in self.jobs.items():
             if name == "publish":
                 self.assertEqual(
@@ -1042,6 +1046,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                         "attestations": "write",
                     },
                 )
+            elif name == "publish-homebrew":
+                self.assertEqual(job.get("permissions"), {"contents": "read"})
             else:
                 self.assertNotIn("permissions", job, f"{name} must inherit read-only permissions")
 
@@ -1053,6 +1059,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 "editor",
                 "build-linux",
                 "verify-linux-glibc",
+                "build-linux-arm64",
+                "verify-linux-arm64-glibc",
                 "build-macos",
                 "build-windows",
             },
@@ -1060,8 +1068,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
         stage_runs = "\n".join(s.get("run", "") for s in stage["steps"])
         self.assertIn("scripts/release_tag.py stage", stage_runs)
         self.assertIn("sha256sum -c SHA256SUMS.txt", stage_runs)
+        self.assertIn("scripts/homebrew_formula.py", stage_runs)
+        self.assertIn("ruby -c", stage_runs)
         self.assertTrue(
             any(s.get("with", {}).get("name") == "release-staged-bundle" for s in stage["steps"])
+        )
+        self.assertTrue(
+            any(s.get("with", {}).get("name") == "release-homebrew-formula" for s in stage["steps"])
         )
 
     def test_no_raw_github_context_interpolation_in_run_blocks(self):
@@ -1083,14 +1096,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertRegex(uses, sha_pin, f"{name}: unpinned action {uses!r}")
         text = (WORKFLOWS_DIR / "release.yml").read_text(encoding="utf-8")
         self.assertNotIn("wasmtime-v51.0.0", text)
-        for os_job in ("build-linux", "build-macos", "build-windows"):
+        for os_job in ("build-linux", "build-linux-arm64", "build-macos", "build-windows"):
             steps = self.jobs[os_job]["steps"]
             self.assertTrue(
                 any(s.get("uses") == "./.github/actions/install-wasmtime" for s in steps),
                 f"{os_job} must install Wasmtime via SHA-256-pinned composite action",
             )
 
-    def test_publish_requires_protected_tag_all_three_os_and_remote_tag_match(self):
+    def test_publish_requires_protected_tag_all_four_targets_and_remote_tag_match(self):
         pub = self.jobs["publish"]
         self.assertEqual(
             set(pub["needs"]),
@@ -1099,11 +1112,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 "editor",
                 "build-linux",
                 "verify-linux-glibc",
+                "build-linux-arm64",
+                "verify-linux-arm64-glibc",
                 "build-macos",
                 "build-windows",
                 "stage",
             },
         )
+        self.assertEqual(pub.get("outputs", {}).get("tag"), "${{ needs.verify-tag.outputs.tag }}")
         job_if = pub.get("if", "")
         self.assertIn("github.event_name == 'push'", job_if)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", job_if)
@@ -1125,23 +1141,66 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("gh release create", runs)
         self.assertIn("--verify-tag", runs)
 
+    def test_publish_homebrew_security_and_graceful_skip(self):
+        hb = self.jobs["publish-homebrew"]
+        self.assertEqual(hb["needs"], ["publish"])
+        self.assertEqual(hb["permissions"], {"contents": "read"})
+        hb_if = hb.get("if", "")
+        self.assertIn("github.event_name == 'push'", hb_if)
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')", hb_if)
+        self.assertIn("github.ref_protected == true", hb_if)
+
+        checkout_steps = [s for s in hb["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(len(checkout_steps), 1)
+        self.assertIs(checkout_steps[0].get("with", {}).get("persist-credentials"), False)
+
+        update_step = next(s for s in hb["steps"] if "HOMEBREW_TAP_TOKEN" in (s.get("env") or {}))
+        env = update_step["env"]
+        self.assertEqual(env["HOMEBREW_TAP_TOKEN"], "${{ secrets.HOMEBREW_TAP_TOKEN }}")
+        self.assertIn("ks250206/homebrew-tap", env["HOMEBREW_TAP_REPO"])
+        self.assertEqual(env["RELEASE_TAG"], "${{ needs.publish.outputs.tag }}")
+        run = update_step["run"]
+        self.assertIn("::notice::", run)
+        self.assertIn("scripts/homebrew_formula.py", run)
+        self.assertIn("--check", run)
+        self.assertIn("GIT_ASKPASS", run)
+        self.assertIn("GIT_TERMINAL_PROMPT=0", run)
+        self.assertNotIn("${HOMEBREW_TAP_TOKEN}@", run)
+
     def test_tag_check_linux_glibc_bash_and_windows_offline_isolation(self):
         verify_runs = "\n".join(s.get("run", "") for s in self.jobs["verify-tag"]["steps"])
         self.assertIn("scripts/release_tag.py check", verify_runs)
+        self.assertIn("scripts/test_homebrew_formula.py", verify_runs)
 
-        glibc = self.jobs["verify-linux-glibc"]
-        self.assertEqual(glibc["container"]["image"], "ubuntu:24.04")
-        glibc_run_steps = [s for s in glibc["steps"] if "run" in s]
-        self.assertTrue(glibc_run_steps)
-        for step in glibc_run_steps:
-            self.assertEqual(step.get("shell"), "bash", "container step using pipefail must set shell: bash")
-        glibc_runs = "\n".join(s["run"] for s in glibc_run_steps)
-        self.assertIn("GLIBC_", glibc_runs)
-        self.assertIn("--version", glibc_runs)
-        self.assertIn("--verbose", glibc_runs)
-        self.assertIn("--target native", glibc_runs)
+        self.assertEqual(self.jobs["build-linux-arm64"]["runs-on"], "ubuntu-24.04-arm")
+        arm_runs = "\n".join(s.get("run", "") for s in self.jobs["build-linux-arm64"]["steps"])
+        self.assertIn("--target aarch64-unknown-linux-gnu", arm_runs)
+        self.assertTrue(
+            any(
+                s.get("with", {}).get("name") == "release-cli-aarch64-unknown-linux-gnu"
+                for s in self.jobs["build-linux-arm64"]["steps"]
+            )
+        )
 
-        for os_job in ("build-linux", "build-macos", "build-windows"):
+        for job_name, expected_runner, expected_target in (
+            ("verify-linux-glibc", "ubuntu-24.04", "x86_64-unknown-linux-gnu"),
+            ("verify-linux-arm64-glibc", "ubuntu-24.04-arm", "aarch64-unknown-linux-gnu"),
+        ):
+            glibc = self.jobs[job_name]
+            self.assertEqual(glibc["runs-on"], expected_runner, job_name)
+            self.assertEqual(glibc["container"]["image"], "ubuntu:24.04", job_name)
+            glibc_run_steps = [s for s in glibc["steps"] if "run" in s]
+            self.assertTrue(glibc_run_steps, job_name)
+            for step in glibc_run_steps:
+                self.assertEqual(step.get("shell"), "bash", f"{job_name}: container step using pipefail must set shell: bash")
+            glibc_runs = "\n".join(s["run"] for s in glibc_run_steps)
+            self.assertIn("GLIBC_", glibc_runs, job_name)
+            self.assertIn("--version", glibc_runs, job_name)
+            self.assertIn("--verbose", glibc_runs, job_name)
+            self.assertIn("--target native", glibc_runs, job_name)
+            self.assertIn(expected_target, glibc_runs, job_name)
+
+        for os_job in ("build-linux", "build-linux-arm64", "build-macos", "build-windows"):
             runs = "\n".join(s.get("run", "") for s in self.jobs[os_job]["steps"])
             self.assertIn("cleanroom_e2e.py", runs, os_job)
             self.assertIn("--revision", runs, os_job)

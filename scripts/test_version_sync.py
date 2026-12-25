@@ -95,7 +95,9 @@ class ReleaseTagTests(unittest.TestCase):
             with self.subTest(ref=bad), self.assertRaises(ValueError):
                 validate_tag_ref(bad, self.base)
 
-    def test_stage_release_assets_requires_all_three_os_matching_revision_and_vsix(self):
+    def test_stage_release_assets_requires_all_four_targets_matching_revision_and_vsix(self):
+        self.assertIn("aarch64-unknown-linux-gnu", RELEASE_TARGETS)
+        self.assertEqual(len(RELEASE_TARGETS), 4)
         candidates = self.base / "candidates"
         candidates.mkdir()
         vsix = self.base / "shiki-lang.vsix"
@@ -125,7 +127,7 @@ class ReleaseTagTests(unittest.TestCase):
         self.assertEqual(summary["targets"], list(RELEASE_TARGETS))
         self.assertTrue((out / VSIX_NAME).is_file())
         sums = (out / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(sums), 4)
+        self.assertEqual(len(sums), 5)
         self.assertEqual(
             [line.split("  ", 1)[1] for line in sums],
             sorted([*(f"shiki-{self.version}-{t}.zip" for t in RELEASE_TARGETS), VSIX_NAME]),

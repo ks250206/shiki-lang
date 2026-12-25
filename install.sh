@@ -1,5 +1,5 @@
 #!/bin/sh
-# Official POSIX installer for the Shiki CLI (Linux x86_64 and macOS arm64).
+# Official POSIX installer for the Shiki CLI (Linux x86_64/arm64 and macOS arm64).
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
@@ -38,7 +38,7 @@ SWAP_STATE="none"
 
 usage() {
   cat <<'EOF'
-Official Shiki CLI installer (Linux x86_64 and macOS arm64, no sudo required)
+Official Shiki CLI installer (Linux x86_64/arm64 and macOS arm64, no sudo required)
 
 Usage:
   install.sh [OPTIONS]
@@ -241,6 +241,10 @@ detect_target() {
           printf '%s\n' "x86_64-unknown-linux-gnu"
           return 0
           ;;
+        aarch64|arm64)
+          printf '%s\n' "aarch64-unknown-linux-gnu"
+          return 0
+          ;;
       esac
       ;;
     Darwin)
@@ -252,7 +256,7 @@ detect_target() {
       esac
       ;;
   esac
-  die "unsupported platform: ${_os} ${_arch}. Supported POSIX targets: Linux x86_64 (x86_64-unknown-linux-gnu) and macOS arm64 (aarch64-apple-darwin). On Windows x64, use install.ps1."
+  die "unsupported platform: ${_os} ${_arch}. Supported POSIX targets: Linux x86_64 (x86_64-unknown-linux-gnu), Linux arm64 (aarch64-unknown-linux-gnu), and macOS arm64 (aarch64-apple-darwin). On Windows x64, use install.ps1."
 }
 
 abs_target_dir() {

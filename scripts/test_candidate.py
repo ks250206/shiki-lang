@@ -216,14 +216,16 @@ class Stage2Test(unittest.TestCase):
 
     @patch("candidate.emit_stage2")
     def test_reuse_matching_target_without_building(self, emit):
-        for platform, host, label in (("linux", self.host, "linux"), ("darwin", "aarch64-apple-darwin", "macos"),
+        for platform, host, label in (("linux", self.host, "linux"),
+                                      ("linux", "aarch64-unknown-linux-gnu", "linux"),
+                                      ("darwin", "aarch64-apple-darwin", "macos"),
                                       ("win32", "x86_64-pc-windows-msvc", "msvc"),
                                       ("win32", "x86_64-pc-windows-gnu", "mingw")):
             with self.subTest(host=host), patch("sys.platform", platform):
                 (self.bundle / "target").write_bytes(label.encode())
                 (self.bundle / "host").write_bytes(host.encode())
-                output = reuse_stage2(self.bundle, self.root / label, self.target, host)
-                self.assertEqual(output, self.root / label / "stage2/artifacts")
+                output = reuse_stage2(self.bundle, self.root / f"{label}-{host}", self.target, host)
+                self.assertEqual(output, self.root / f"{label}-{host}" / "stage2/artifacts")
                 self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, self.native)
         emit.assert_not_called()
 

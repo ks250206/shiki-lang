@@ -8,7 +8,7 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[0.9.0 のダウンロードと SHA-256・来歴証明の確認](https://ks250206.github.io/shiki-lang/guide/rc/)、またはタグ付きリリースの [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) から Linux x86-64（glibc 2.39 以降）、Apple Silicon 搭載の macOS、Windows x64 向けの Stage 2 組み込み済み CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[0.9.0 のダウンロードと SHA-256・来歴証明の確認](https://ks250206.github.io/shiki-lang/guide/rc/)、またはタグ付きリリースの [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) から Linux x86-64・arm64（glibc 2.39 以降）、Apple Silicon 搭載の macOS、Windows x64 向けの Stage 2 組み込み済み CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。
 
@@ -18,10 +18,13 @@ fn main() effects { Console } {
 }
 ~~~
 
-公式インストーラーを使うと、`sudo` や管理者権限なしでユーザーローカルに Stage 2 組み込み済み CLI を導入できます（展開前に `SHA256SUMS.txt` で SHA-256 とアーカイブ内容を検証し、一時ディレクトリからアトミックに入れ替えます。既定の導入先は Linux/macOS が `~/.local/share/shiki`、Windows が `%LOCALAPPDATA%\Shiki\toolchain` です）。
+Homebrew または公式インストーラーを使うと、`sudo` や管理者権限なしでユーザーローカルに Stage 2 組み込み済み CLI を導入できます（Linux x86-64 / arm64・macOS Apple Silicon・Windows x64 対応。公式インストーラーは展開前に `SHA256SUMS.txt` で SHA-256 とアーカイブ内容を検証し、一時ディレクトリからアトミックに入れ替えます。既定の導入先は Linux/macOS が `~/.local/share/shiki`、Windows が `%LOCALAPPDATA%\Shiki\toolchain` です）。
 
 ~~~sh
-# Linux (x86-64) / macOS (Apple Silicon)
+# Homebrew (macOS Apple Silicon / Linux x86-64・arm64)
+brew install ks250206/tap/shiki
+
+# Linux (x86-64 / arm64) / macOS (Apple Silicon)
 curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
 
 # 公開済みリリースタグ（vX.Y.Z を置換）の固定 + GitHub Artifact Attestation 検証（`gh` が必要）

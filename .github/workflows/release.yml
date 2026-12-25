@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Build and verify all 3 OS release artifacts without publishing a GitHub Release
+        description: Build and verify all 4 native target release artifacts without publishing a GitHub Release
         type: boolean
         default: true
 
@@ -44,6 +44,7 @@ jobs:
           python3 -B scripts/test_cleanroom_e2e.py
           python3 -B scripts/test_ci_workflow.py
           python3 -B scripts/test_installers.py
+          python3 -B scripts/test_homebrew_formula.py
           python3 scripts/check_stage0_freeze.py
 
   wasi-artifacts:
@@ -230,6 +231,7 @@ jobs:
           meta = json.loads(subprocess.check_output([cli, "--version", "--json"], text=True))
           assert meta["version"] == version, meta
           assert meta["commit"] == sha, meta
+          assert meta["target"] == "x86_64-unknown-linux-gnu", meta
           assert meta["stage2Embedded"] is True, meta
           assert meta["primaryPipeline"] == "stage2", meta
 
@@ -247,6 +249,127 @@ jobs:
           "$cli" build "$work/smoke.shiki" --target native -o "$work/smoke-bin"
           out="$("$work/smoke-bin")"
           test "$out" = "glibc-aot-ok"
+
+  build-linux-arm64:
+    needs: [verify-tag, wasi-artifacts, selfhost-bootstrap]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal --component rust-docs
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-arm64-release
+          cache-bin: false
+          save-if: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-wasi-artifacts
+          path: dist/wasi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-stage2-artifacts
+          path: dist/stage2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/install-wasmtime
+      - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python3 scripts/candidate.py --target aarch64-unknown-linux-gnu --wasi-dir dist/wasi --stage2-dir dist/stage2
+      - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
+      - name: Verify Linux arm64 release ZIP offline in empty network namespace
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            env PATH="$PATH" SHIKI_REQUIRE_GPU=1 SHIKI_OFFLINE_VERIFY=1 /usr/bin/python3 scripts/cleanroom_e2e.py \
+            --zip target/candidate/shiki-*.zip \
+            --target aarch64-unknown-linux-gnu \
+            --revision "$RELEASE_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-cli-aarch64-unknown-linux-gnu
+          path: target/candidate
+          retention-days: 1
+          if-no-files-found: error
+
+  # Verify the Linux arm64 release ZIP on the minimum supported glibc baseline (Ubuntu 24.04 / glibc 2.39)
+  # inside a clean container without Rust/Cargo: CLI startup, metadata, and Native AOT link smoke test.
+  verify-linux-arm64-glibc:
+    needs: [verify-tag, build-linux-arm64]
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ubuntu:24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-cli-aarch64-unknown-linux-gnu
+          path: dist/linux-arm64
+      - name: Verify minimum glibc compatibility, CLI startup, and Native AOT link (arm64)
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-tag.outputs.version }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends unzip gcc libc6-dev binutils python3
+          ldd --version | head -n 1
+          command -v rustc && exit 1 || true
+          command -v cargo && exit 1 || true
+
+          work="$(mktemp -d /tmp/shiki-glibc-arm64.XXXXXX)"
+          trap 'rm -rf "$work"' EXIT
+          unzip -q dist/linux-arm64/shiki-*.zip -d "$work"
+          cli="$(find "$work" -maxdepth 2 -type f -name shiki)"
+          test -x "$cli"
+
+          python3 - "$cli" "$EXPECTED_VERSION" "$EXPECTED_SHA" <<'PY'
+          import json, re, subprocess, sys
+
+          cli, version, sha = sys.argv[1:4]
+          syms = subprocess.check_output(["readelf", "--version-info", "-W", cli], text=True)
+          versions = [tuple(map(int, m.split("."))) for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", syms)]
+          assert versions, "no GLIBC symbol versions found"
+          max_glibc = max(versions)
+          print("max required GLIBC:", ".".join(map(str, max_glibc)))
+          assert max_glibc <= (2, 39), f"requires glibc > 2.39: {max_glibc}"
+
+          plain = subprocess.check_output([cli, "--version"], text=True)
+          assert plain == f"shiki {version}\n", plain
+
+          verbose = subprocess.check_output([cli, "--version", "--verbose"], text=True)
+          assert f"commit: {sha}\n" in verbose, verbose
+          assert "stage2-embedded: true\n" in verbose, verbose
+          assert "primary-pipeline: stage2\n" in verbose, verbose
+
+          meta = json.loads(subprocess.check_output([cli, "--version", "--json"], text=True))
+          assert meta["version"] == version, meta
+          assert meta["commit"] == sha, meta
+          assert meta["target"] == "aarch64-unknown-linux-gnu", meta
+          assert meta["stage2Embedded"] is True, meta
+          assert meta["primaryPipeline"] == "stage2", meta
+
+          doctor = json.loads(subprocess.check_output([cli, "doctor", "--format=json"], text=True))
+          assert doctor["stage2Embedded"] is True, doctor
+          assert doctor["primaryPipeline"] == "stage2", doctor
+          assert not doctor.get("warnings"), doctor
+          PY
+
+          cat <<'EOF' > "$work/smoke.shiki"
+          fn main() effects { Console } {
+            println("glibc-arm64-aot-ok")
+          }
+          EOF
+          "$cli" build "$work/smoke.shiki" --target native -o "$work/smoke-bin"
+          out="$("$work/smoke-bin")"
+          test "$out" = "glibc-arm64-aot-ok"
 
   build-macos:
     needs: [verify-tag, wasi-artifacts, selfhost-bootstrap]
@@ -428,13 +551,15 @@ jobs:
           if-no-files-found: error
 
   # Read-only staging job: runs on both tag pushes and workflow_dispatch dry-runs
-  # ONLY after all 3 OS builds, cleanroom checks, Linux glibc check, and VSIX succeed.
+  # ONLY after all 4 native target builds, cleanroom checks, Linux glibc checks, and VSIX succeed.
   stage:
     needs:
       - verify-tag
       - editor
       - build-linux
       - verify-linux-glibc
+      - build-linux-arm64
+      - verify-linux-arm64-glibc
       - build-macos
       - build-windows
     runs-on: ubuntu-24.04
@@ -453,7 +578,7 @@ jobs:
         with:
           name: release-vscode
           path: dist/vscode
-      - name: Verify and stage all 3 OS archives, VSIX, and SHA256SUMS.txt
+      - name: Verify and stage all 4 native archives, VSIX, and SHA256SUMS.txt
         env:
           RELEASE_VERSION: ${{ needs.verify-tag.outputs.version }}
           RELEASE_SHA: ${{ github.sha }}
@@ -465,21 +590,40 @@ jobs:
             --version "$RELEASE_VERSION" \
             --revision "$RELEASE_SHA"
           (cd dist/release && sha256sum -c SHA256SUMS.txt)
+      - name: Generate and syntax-check Homebrew formula
+        env:
+          RELEASE_TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          python3 -B scripts/homebrew_formula.py \
+            --tag "$RELEASE_TAG" \
+            --checksums dist/release/SHA256SUMS.txt \
+            --output dist/homebrew/Formula/shiki.rb
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist/homebrew/Formula/shiki.rb
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-staged-bundle
           path: dist/release
           retention-days: 1
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-homebrew-formula
+          path: dist/homebrew
+          retention-days: 1
+          if-no-files-found: error
 
   # Privileged publish job: runs ONLY on protected v*.*.* tag pushes (never workflow_dispatch)
-  # after read-only staging and all 3 OS + glibc + VSIX verifications have succeeded.
+  # after read-only staging and all 4 native target + glibc + VSIX verifications have succeeded.
   publish:
     needs:
       - verify-tag
       - editor
       - build-linux
       - verify-linux-glibc
+      - build-linux-arm64
+      - verify-linux-arm64-glibc
       - build-macos
       - build-windows
       - stage
@@ -489,6 +633,8 @@ jobs:
       && github.ref_protected == true
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      tag: ${{ needs.verify-tag.outputs.tag }}
     permissions:
       contents: write
       id-token: write
@@ -528,3 +674,91 @@ jobs:
             --verify-tag \
             --title "Shiki $TAG" \
             --generate-notes
+
+  # Opt-in, secret-gated minimal-privilege Homebrew tap update job.
+  # Runs ONLY after `publish` succeeds on a protected v*.*.* tag push.
+  publish-homebrew:
+    needs: [publish]
+    if: >-
+      github.event_name == 'push'
+      && startsWith(github.ref, 'refs/tags/v')
+      && github.ref_protected == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-staged-bundle
+          path: dist/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-homebrew-formula
+          path: dist/homebrew
+      - name: Update Homebrew tap Formula/shiki.rb
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'ks250206/homebrew-tap' }}
+          RELEASE_TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update for ${RELEASE_TAG}."
+            exit 0
+          fi
+
+          if [[ ! "$HOMEBREW_TAP_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "Invalid HOMEBREW_TAP_REPO: '$HOMEBREW_TAP_REPO'" >&2
+            exit 1
+          fi
+          tap_owner="${HOMEBREW_TAP_REPO%%/*}"
+          tap_name="${HOMEBREW_TAP_REPO#*/}"
+          if [[ "$tap_owner" == "." || "$tap_owner" == ".." || "$tap_name" == "." || "$tap_name" == ".." ]]; then
+            echo "Invalid HOMEBREW_TAP_REPO: '$HOMEBREW_TAP_REPO'" >&2
+            exit 1
+          fi
+
+          python3 -B scripts/homebrew_formula.py \
+            --tag "$RELEASE_TAG" \
+            --checksums dist/release/SHA256SUMS.txt \
+            --check dist/homebrew/Formula/shiki.rb
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist/homebrew/Formula/shiki.rb
+          fi
+
+          work="$(mktemp -d "${RUNNER_TEMP}/homebrew-tap.XXXXXX")"
+          askpass="$(mktemp "${RUNNER_TEMP}/git-askpass.XXXXXX")"
+          trap 'rm -rf "$work" "$askpass"' EXIT
+          chmod 700 "$askpass"
+          cat <<'EOF' > "$askpass"
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *Password*) printf '%s\n' "$HOMEBREW_TAP_TOKEN" ;;
+          esac
+          EOF
+
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_ASKPASS="$askpass"
+          git clone --depth 1 "https://github.com/${HOMEBREW_TAP_REPO}.git" "$work/tap"
+          mkdir -p "$work/tap/Formula"
+          cp dist/homebrew/Formula/shiki.rb "$work/tap/Formula/shiki.rb"
+
+          cd "$work/tap"
+          if git diff --quiet -- Formula/shiki.rb && [[ -z "$(git ls-files --others --exclude-standard -- Formula/shiki.rb)" ]]; then
+            echo "::notice::Formula/shiki.rb in ${HOMEBREW_TAP_REPO} is already up to date for ${RELEASE_TAG}."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/shiki.rb
+          git commit -m "shiki ${RELEASE_TAG}"
+          git push origin HEAD

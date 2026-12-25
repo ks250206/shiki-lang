@@ -7,17 +7,20 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 
 Keep the CLI together with its `lib/shiki/` directory for standalone GPU builds. The archive includes the native and GPU providers. The CLI embeds the WASI runner and provider. See [target support](../../reference/targets/) for WASI 0.2, typed components and WebGPU.
 
-Download `0.9.0` from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (recommended) or from the rolling [GitHub Pages archive list](../../../guide/rc/) for Linux x86-64 (glibc 2.39+ / Ubuntu 24.04 LTS+), macOS on Apple Silicon, or Windows x64.
+Download `0.9.0` from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (recommended) or from the rolling [GitHub Pages archive list](../../../guide/rc/) for Linux x86-64 / arm64 (glibc 2.39+ / Ubuntu 24.04 LTS+), macOS on Apple Silicon, or Windows x64.
 
-- **Tagged GitHub Releases (recommended)**: Published all-or-nothing only after all 3 OS builds, offline cleanroom checks, Linux glibc checks, and the VS Code VSIX package succeed from a protected `v*.*.*` tag (maintainers must configure a one-time GitHub repository ruleset protecting `v*.*.*` tags so `github.ref_protected == true` holds for release tags). Includes `SHA256SUMS.txt` and GitHub Artifact Attestations.
+- **Tagged GitHub Releases (recommended)**: Published all-or-nothing only after all 4 native target builds (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`), offline cleanroom checks, Linux x86-64 & arm64 glibc checks, and the VS Code VSIX package succeed from a protected `v*.*.*` tag (maintainers must configure a one-time GitHub repository ruleset protecting `v*.*.*` tags so `github.ref_protected == true` holds for release tags). Includes `SHA256SUMS.txt` and GitHub Artifact Attestations.
 - **Rolling GitHub Pages candidates**: Latest checked `main` snapshot built by `ci.yml`. Includes individual `.zip.sha256` files only — no immutable release tag or build-provenance attestation.
 
-## Official installers & GitHub Actions
+## Official installers, Homebrew & GitHub Actions
 
-For tagged GitHub Releases, you can install without `sudo` or Administrator privileges using `install.sh` (Linux x86-64 / macOS arm64), `install.ps1` (Windows x64), or the `setup-shiki` composite action (`ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z`). Both installers verify SHA-256 against `SHA256SUMS.txt` before extraction and perform an atomic swap into a user-local directory (pass `--verify-attestation`, `-VerifyAttestation`, or `verify-attestation: 'true'` to also enforce `gh attestation verify`):
+For tagged GitHub Releases, you can install without `sudo` or Administrator privileges using Homebrew (`macOS arm64` / `Linux x86-64 & arm64`), `install.sh` (`Linux x86-64 / arm64` & `macOS arm64`), `install.ps1` (`Windows x64`), or the `setup-shiki` composite action (`ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z`). Both installers verify SHA-256 against `SHA256SUMS.txt` before extraction and perform an atomic swap into a user-local directory (pass `--verify-attestation`, `-VerifyAttestation`, or `verify-attestation: 'true'` to also enforce `gh attestation verify`):
 
 ```sh
-# Linux (x86-64) / macOS (Apple Silicon)
+# Homebrew (macOS Apple Silicon / Linux x86-64 & arm64)
+brew install ks250206/tap/shiki
+
+# Linux (x86-64 / arm64) / macOS (Apple Silicon)
 curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
 ```
 
@@ -26,16 +29,19 @@ curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh
 irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
 ```
 
-See [Project Setup & Complete Toolchain Guide](../getting-started/) for version pinning and a multi-OS `setup-shiki` workflow example.
+See [Project Setup & Complete Toolchain Guide](../getting-started/) for version pinning and a multi-target `setup-shiki` workflow example.
 
 ## Verify downloads
 
-1. **Verify SHA-256 checksums (single-OS download supported)** — Save your OS archive and `SHA256SUMS.txt` (or its individual `.zip.sha256` file) in an empty directory. Because `SHA256SUMS.txt` lists all 3 OS ZIPs plus `shiki-lang.vsix`, filter the line for your downloaded file when you did not download every asset:
+1. **Verify SHA-256 checksums (single-target download supported)** — Save your target archive and `SHA256SUMS.txt` (or its individual `.zip.sha256` file) in an empty directory. Because `SHA256SUMS.txt` lists all 4 native target ZIPs plus `shiki-lang.vsix`, filter the line for your downloaded file when you did not download every asset:
    ```sh
-   # Linux (single file from GitHub Releases SHA256SUMS.txt; replace X.Y.Z with the release version)
+   # Linux x86-64 (single file from GitHub Releases SHA256SUMS.txt; replace X.Y.Z with the release version)
    grep "shiki-X.Y.Z-x86_64-unknown-linux-gnu.zip" SHA256SUMS.txt | sha256sum -c -
 
-   # macOS (single file from GitHub Releases SHA256SUMS.txt)
+   # Linux arm64 (single file from GitHub Releases SHA256SUMS.txt)
+   grep "shiki-X.Y.Z-aarch64-unknown-linux-gnu.zip" SHA256SUMS.txt | sha256sum -c -
+
+   # macOS Apple Silicon (single file from GitHub Releases SHA256SUMS.txt)
    grep "shiki-X.Y.Z-aarch64-apple-darwin.zip" SHA256SUMS.txt | shasum -a 256 -c -
 
    # Individual .zip.sha256 file (works for both GitHub Releases and Pages candidates)
@@ -66,3 +72,12 @@ SHA-256 checksums alone only detect accidental download corruption or changes re
 Run `./shiki --version` in the extracted directory (use `.\shiki.exe --version` on Windows). Expect `shiki 0.9.0`. Use `./shiki --version --verbose` or `./shiki --version --json` to inspect the embedded commit SHA, `stage2Embedded: true`, and `primaryPipeline: "stage2"`, and run `./shiki doctor` to verify local toolchains (including Wasmtime 51+). See [Edition compatibility](../../reference/compatibility/) for the review history.
 
 ADR 0317 adopted SemVer 0.x. The milestones are `0.5.0 → 0.6.0 → 0.7.0 → 0.8.0 → 0.9.0` for Phases 6–11. Version 0.8.0 covered Phases 9 and 10. Phase 11 adds dense bytes, packed numeric arrays, scientific computing and publication graphics in 0.9.0.
+
+## Maintainer setup: Homebrew tap auto-update
+
+`release.yml` generates and syntax-checks `Formula/shiki.rb` (covering macOS arm64, Linux x86-64, and Linux arm64) during the read-only `stage` job, and updates the tap automatically in the secret-gated `publish-homebrew` job after `publish` succeeds on a protected `v*.*.*` tag push:
+
+1. Create the public GitHub repository `ks250206/homebrew-tap` (initialized with a `main` branch; `publish-homebrew` creates `Formula/shiki.rb` automatically).
+2. Create a fine-grained Personal Access Token scoped **only** to `ks250206/homebrew-tap` with **Contents: Read and write** permission.
+3. Add that token as the `HOMEBREW_TAP_TOKEN` repository secret in `ks250206/shiki-lang` (optionally set repository variable `HOMEBREW_TAP_REPO` to override the default `ks250206/homebrew-tap`).
+4. When `HOMEBREW_TAP_TOKEN` is not configured, `publish-homebrew` exits cleanly with a `::notice::` message without failing the release.
