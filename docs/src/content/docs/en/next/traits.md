@@ -164,3 +164,50 @@ abab
 - The receiver must name the type itself, not an alias of it.
 
 Only the distributed Shiki CLI (Stage 2) accepts these two forms. A build with Stage 0 alone stops with `SHK-B002`, and unsupported routes such as `shiki lint` or `--pipeline legacy` stop with `SHK-B001`; neither runs the program with another meaning. See [ADR 0391](https://github.com/ks250206/shiki-lang/blob/main/specification/0391-trait-orthogonalization.md).
+
+## Objects of a Generic Trait
+
+`dyn Source[Int]` is an object of one instance of a generic trait. The trait can come from any module, as in `dyn m.Source[Int]`, and the same module can also use it as a bound.
+
+```text title="generic-objects.shiki"
+trait Named { fn name(self: Self) -> String }
+trait Source[T: Eq] {
+  fn next(self: Self) -> T
+  fn gives(self: Self, x: T) -> Bool { self.next() == x }
+}
+trait Sensor[T]: Source[T] + Named { fn unit(self: Self) -> String }
+
+struct Thermo { celsius: Int }
+struct Label { text: String }
+impl Named for Thermo { fn name(self: Self) -> String { "thermo" } }
+impl Source[Int] for Thermo { fn next(self: Self) -> Int { self.celsius } }
+impl Sensor[Int] for Thermo { fn unit(self: Self) -> String { "C" } }
+impl Source[String] for Label { fn next(self: Self) -> String { self.text } }
+
+fn read(s: dyn Source[Int]) -> Int { s.next() }
+fn same[T: Eq, S: Source[T]](s: S, x: T) -> Bool { s.gives(x) }
+
+fn main() effects { Console } {
+  let sensors: Array[dyn Sensor[Int]] = [Thermo { celsius: 20 }, Thermo { celsius: 25 }]
+  for s in sensors { println(s.name() + " " + read(s).to_string() + s.unit()) }
+  let label: dyn Source[String] = Label { text: "ok" }
+  println(label.gives("ok"))
+  println(same(sensors[0], 21))
+}
+```
+
+```text title="Prints"
+thermo 20C
+thermo 25C
+true
+false
+```
+
+- `dyn Source[Int]` and `dyn Source[String]` are different types. An object converts to its supertraits with the arguments filled in: `dyn Sensor[Int]` becomes `dyn Source[Int]` or `dyn Named`, never `dyn Source[String]` (`SHK-T001`).
+- The arguments must meet the bounds of the trait. `dyn Source[X]` is `SHK-T007` when `X` does not implement `Eq`.
+- `+ Send` and `+ Sync` work as for other objects: `dyn Source[Int] + Send` accepts only a value that is `Send`.
+- The arguments must be closed. Inside `fn f[T]`, write a bound such as `S: Source[T]` instead of `dyn Source[T]`.
+- A generic trait whose methods have type parameters of their own, return `Self`, or that has an associated type cannot be an object (`SHK-T007`).
+- If an object has two instances of one supertrait, name the one you mean: `Source[Int].next(x)`.
+
+This form, and a supertrait with type arguments, need the distributed Shiki CLI (Stage 2) as described above. See [ADR 0395](https://github.com/ks250206/shiki-lang/blob/main/specification/0395-structural-dyn-generic.md).

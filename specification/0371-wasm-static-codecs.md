@@ -82,7 +82,7 @@ UTF-8 でない引数、未知の `op`、順序の違う呼び出しは、`Range
 
 本文を書き換えるのはコーデックだけではない。利用者が書いた本文は、次の順に最大で 4 種類の書き換えを通る。
 
-1. ジェネリックなトレイトオブジェクトの具体化（`parser.specialize_mapped`）
+1. ジェネリックなトレイトオブジェクトの具体化（`parser.specialize_mapped`。[ADR 0395](0395-structural-dyn-generic.md) で廃止）
 2. 名前付き引数と既定値の並べ替え（`arguments.normalize`）
 3. トレイトオブジェクトへの変換の挿入（`upcast.elaborate`）
 4. コーデックの生成（`native_formats.specialize`、最大 4 回）

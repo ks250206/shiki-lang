@@ -756,7 +756,7 @@ fn main() effects { Console } {
 
 - どちらの `conv` を呼ぶかは、`let s: String = p.conv()` のような期待される型、制約 `X: Conv[String]`、または `Conv[Int].conv(p)` で決まります。決まらなければ `SHK-T007` です。
 - `impl` と制約には具体的な型を書きます。`impl[T] Conv[T] for Wrapper[T]` や `fn f[T, X: Conv[T]]` のように型パラメータを書くと `SHK-T007` です。
-- 型引数を持つトレイトは、関数とトレイトのメソッドの制約に書けます。構造体と `impl` の制約、親トレイトにはまだ使えません。型引数の制約は「[トレイトとメソッドの型引数に制約を付ける](#トレイトとメソッドの型引数に制約を付ける)」にあります（[ADR 0161](https://github.com/ks250206/shiki-lang/blob/main/specification/0161-generic-traits.md)）。
+- 型引数を持つトレイトは、関数とトレイトのメソッドの制約に書けます。構造体と `impl` の制約にはまだ使えません。`dyn` と親トレイトでの使い方は「[型引数を持つトレイトのオブジェクト](#型引数を持つトレイトのオブジェクト)」にあります。型引数の制約は「[トレイトとメソッドの型引数に制約を付ける](#トレイトとメソッドの型引数に制約を付ける)」にあります（[ADR 0161](https://github.com/ks250206/shiki-lang/blob/main/specification/0161-generic-traits.md)）。
 
 ## 組み込みの型に実装する
 
@@ -910,3 +910,50 @@ fn main() effects { Console } {
 `dyn` にできるのは、値の型を知らなくても全メソッドを呼べるトレイトだけです。関連型を宣言するトレイト、`self` 以外の引数や戻り値に `Self` を使うトレイト（`fn merge(self: Self, other: Self) -> Self` など）、`self` のない関数を宣言するトレイト、`dyn` にできない親トレイトを持つトレイトは `SHK-T007` になります。こうしたトレイトも型パラメータの制約には使えます。詳しい規則は [ADR 0080](https://github.com/ks250206/shiki-lang/blob/main/specification/0080-dyn-trait.md) を参照してください。
 
 `dyn` は型の位置でトレイト名の前に書いたときだけ特別な意味を持ちます。`dyn` という名前の変数や型を使う既存のコードはそのまま動きます。
+
+## 型引数を持つトレイトのオブジェクト
+
+`dyn Source[Int]` は、型引数を持つトレイトの 1 つの具体化のオブジェクトです。`dyn m.Source[Int]` のように別のモジュールのトレイトも使え、同じモジュールで制約としても使えます。
+
+```text title="generic-objects.shiki"
+trait Named { fn name(self: Self) -> String }
+trait Source[T: Eq] {
+  fn next(self: Self) -> T
+  fn gives(self: Self, x: T) -> Bool { self.next() == x }
+}
+trait Sensor[T]: Source[T] + Named { fn unit(self: Self) -> String }
+
+struct Thermo { celsius: Int }
+struct Label { text: String }
+impl Named for Thermo { fn name(self: Self) -> String { "thermo" } }
+impl Source[Int] for Thermo { fn next(self: Self) -> Int { self.celsius } }
+impl Sensor[Int] for Thermo { fn unit(self: Self) -> String { "C" } }
+impl Source[String] for Label { fn next(self: Self) -> String { self.text } }
+
+fn read(s: dyn Source[Int]) -> Int { s.next() }
+fn same[T: Eq, S: Source[T]](s: S, x: T) -> Bool { s.gives(x) }
+
+fn main() effects { Console } {
+  let sensors: Array[dyn Sensor[Int]] = [Thermo { celsius: 20 }, Thermo { celsius: 25 }]
+  for s in sensors { println(s.name() + " " + read(s).to_string() + s.unit()) }
+  let label: dyn Source[String] = Label { text: "ok" }
+  println(label.gives("ok"))
+  println(same(sensors[0], 21))
+}
+```
+
+```text title="実行結果"
+thermo 20C
+thermo 25C
+true
+false
+```
+
+- `dyn Source[Int]` と `dyn Source[String]` は別の型です。親トレイトへは、型引数を当てはめた形で変換できます。`dyn Sensor[Int]` は `dyn Source[Int]` や `dyn Named` になりますが、`dyn Source[String]` にはなりません（`SHK-T001`）。
+- 型引数はトレイトの制約を満たす必要があります。`Eq` を実装しない `X` では、`dyn Source[X]` は `SHK-T007` です。
+- `+ Send` と `+ Sync` はほかのオブジェクトと同じです。`dyn Source[Int] + Send` には `Send` を満たす値だけを入れられます。
+- 型引数には決まった型だけを書けます。`fn f[T]` の中では、`dyn Source[T]` の代わりに制約 `S: Source[T]` を使います。
+- メソッド自身が型引数を持つもの、`Self` を返すもの、関連型を持つものは、型引数を持つトレイトでも `dyn` にできません（`SHK-T007`）。
+- 1 つのオブジェクトが同じ親トレイトの 2 つの具体化を持つときは、`Source[Int].next(x)` のように指定して呼びます。
+
+この書き方と、型引数を付けた親トレイトには、配布版の Shiki CLI（Stage 2）が必要です。Stage 0 だけのビルドは `SHK-B002` で停止します。詳しい規則は [ADR 0395](https://github.com/ks250206/shiki-lang/blob/main/specification/0395-structural-dyn-generic.md) を参照してください。

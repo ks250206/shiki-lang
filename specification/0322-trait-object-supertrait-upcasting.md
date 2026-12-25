@@ -45,6 +45,10 @@ that only share a common ancestor still need an annotation.
 
 ## Closed trait instances
 
+> Superseded by [ADR 0395](0395-structural-dyn-generic.md): the checker now gives
+> each closed instance a trait ID of its own, in any module, and the source is
+> no longer rewritten.
+
 The frontend specializes local generic trait declarations used as object
 types before ordinary resolution. Only the traits that a closed object head
 reaches, directly or through supertraits, are specialized. Bounds on their

@@ -77,7 +77,7 @@ Stage 0 は凍結しているので（[ADR 0310](0310-stage2-primary-pipeline-an
 ## 影響
 
 - Runtime ABI v3（80 バイト）、Slot ABI v3、Provider ABI v1、Host Provider ABI v2、`Cargo.lock`、Stage 0 の凍結ファイルは変更しない。
-- `dyn Holder[Int]` を使うモジュールでは、`dyn` に現れたトレイトを具体化ごとのトレイトへ書き換える従来の方式が残る。同じモジュールで、そのトレイトを型引数のまま使う制約（`H: Holder[T]`）と併用すると `SHK-T007` になる。
+- `dyn Holder[Int]` を使うモジュールでは、`dyn` に現れたトレイトを具体化ごとのトレイトへ書き換える従来の方式が残る。同じモジュールで、そのトレイトを型引数のまま使う制約（`H: Holder[T]`）と併用すると `SHK-T007` になる。（[ADR 0395](0395-structural-dyn-generic.md) でこの方式と制限をなくした。）
 - 型引数に依存する型（`T.Item`）は借用を持ちうるものとして `local` の検査で扱う。`local x: T.Item` をそのまま返す関数は `SHK-T016` になる。
 - `sort_by_key`、`min_by_key`、`binary_search`、`top_k` などのキーに `Ord` を要求する。Stage 0 は以前から要求しており、Stage 2 だけが検査を欠いていた。
 - `shiki fmt` は Stage 0 の構文解析を使うため、ほかの Phase 17 の構文と同じく F1 の構文をまだ整形できない。
