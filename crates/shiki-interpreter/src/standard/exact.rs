@@ -1094,13 +1094,83 @@ fn outward(r: &Ratio, lower: bool) -> Data<f64> {
 }
 
 fn interval_op(op: &str, a: &[V], span: Span) -> Data<V> {
+    let raw_float = |v: &V| -> f64 {
+        if matches!(v, V::Tracked(..)) {
+            crate::autodiff::unsupported();
+        }
+        v.float().unwrap()
+    };
+    let float = |x| V::Lit(Literal::Float(x));
+    let pack = |(lo, hi): (f64, f64)| {
+        V::variant(TUPLE, vec![float(lo), float(hi)], span).map_err(|d| d.message)
+    };
+    match op {
+        "sqr" => {
+            return pack(super::interval_math::interval_sqr(
+                raw_float(&a[0]),
+                raw_float(&a[1]),
+            )?);
+        }
+        "sqrt" => {
+            return pack(super::interval_math::interval_sqrt(
+                raw_float(&a[0]),
+                raw_float(&a[1]),
+            )?);
+        }
+        "exp" => {
+            return pack(super::interval_math::interval_exp(
+                raw_float(&a[0]),
+                raw_float(&a[1]),
+            )?);
+        }
+        "ln" => {
+            return pack(super::interval_math::interval_ln(
+                raw_float(&a[0]),
+                raw_float(&a[1]),
+            )?);
+        }
+        "sin" => {
+            return pack(super::interval_math::interval_sin(
+                raw_float(&a[0]),
+                raw_float(&a[1]),
+            )?);
+        }
+        "cos" => {
+            return pack(super::interval_math::interval_cos(
+                raw_float(&a[0]),
+                raw_float(&a[1]),
+            )?);
+        }
+        "atan" => {
+            return pack(super::interval_math::interval_atan(
+                raw_float(&a[0]),
+                raw_float(&a[1]),
+            )?);
+        }
+        "sinh" => {
+            return pack(super::interval_math::interval_sinh(
+                raw_float(&a[0]),
+                raw_float(&a[1]),
+            )?);
+        }
+        "cosh" => {
+            return pack(super::interval_math::interval_cosh(
+                raw_float(&a[0]),
+                raw_float(&a[1]),
+            )?);
+        }
+        "powi" => {
+            return pack(super::interval_math::interval_powi(
+                raw_float(&a[0]),
+                raw_float(&a[1]),
+                a[2].integer(),
+            )?);
+        }
+        _ => {}
+    }
     let bounds = |pair: &[V]| -> Data<[Ratio; 2]> {
-        let endpoint = |v: &V| {
-            if matches!(v, V::Tracked(..)) {
-                crate::autodiff::unsupported();
-            }
-            Ratio::from_float(v.float().unwrap()).ok_or("non-finite interval endpoint")
-        };
+        let endpoint =
+            |v: &V| Ratio::from_float(raw_float(v)).ok_or("non-finite interval endpoint");
         let lo = endpoint(&pair[0])?;
         let hi = endpoint(&pair[1])?;
         if lo > hi {
@@ -1129,11 +1199,5 @@ fn interval_op(op: &str, a: &[V], span: Span) -> Data<V> {
             _ => unreachable!(),
         }
     };
-    let float = |x| V::Lit(Literal::Float(x));
-    V::variant(
-        TUPLE,
-        vec![float(outward(&lo, true)?), float(outward(&hi, false)?)],
-        span,
-    )
-    .map_err(|d| d.message)
+    pack((outward(&lo, true)?, outward(&hi, false)?))
 }

@@ -1,6 +1,7 @@
 //! Text and packed BigInt ABI for std.exact. Keep rounding in sync with standard/exact.rs.
 //! All arithmetic before the final rounding step is exact.
 use super::abi::{Output, text};
+use crate::interval_math;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_rational::BigRational as Ratio;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -495,24 +496,66 @@ fn outward(r: &Ratio, lower: bool) -> Option<f64> {
 // "interval" carries decimal text. "interval-bits" carries each endpoint as its
 // IEEE 754 word in a signed Int, for guests whose decimal conversions round.
 fn interval(op: &str, bits: bool, args: &[&str]) -> Exact<String> {
+    let parse_f64 = |s: &str| -> Exact<f64> {
+        if bits {
+            let word = s.parse::<i64>().map_err(|_| "invalid integer")?;
+            Ok(f64::from_bits(word as u64))
+        } else {
+            s.parse().map_err(|_| "non-finite interval endpoint")
+        }
+    };
+    let format_pair = |(lo, hi): (f64, f64)| -> String {
+        if bits {
+            format!("{},{}", lo.to_bits() as i64, hi.to_bits() as i64)
+        } else {
+            format!("[{lo},{hi}]")
+        }
+    };
+    let [a, b, rest @ ..] = args else {
+        return Err("invalid interval operation");
+    };
+    match (op, rest) {
+        ("sqr", []) => {
+            return interval_math::interval_sqr(parse_f64(a)?, parse_f64(b)?).map(format_pair);
+        }
+        ("sqrt", []) => {
+            return interval_math::interval_sqrt(parse_f64(a)?, parse_f64(b)?).map(format_pair);
+        }
+        ("exp", []) => {
+            return interval_math::interval_exp(parse_f64(a)?, parse_f64(b)?).map(format_pair);
+        }
+        ("ln", []) => {
+            return interval_math::interval_ln(parse_f64(a)?, parse_f64(b)?).map(format_pair);
+        }
+        ("sin", []) => {
+            return interval_math::interval_sin(parse_f64(a)?, parse_f64(b)?).map(format_pair);
+        }
+        ("cos", []) => {
+            return interval_math::interval_cos(parse_f64(a)?, parse_f64(b)?).map(format_pair);
+        }
+        ("atan", []) => {
+            return interval_math::interval_atan(parse_f64(a)?, parse_f64(b)?).map(format_pair);
+        }
+        ("sinh", []) => {
+            return interval_math::interval_sinh(parse_f64(a)?, parse_f64(b)?).map(format_pair);
+        }
+        ("cosh", []) => {
+            return interval_math::interval_cosh(parse_f64(a)?, parse_f64(b)?).map(format_pair);
+        }
+        ("powi", [exp_s]) => {
+            let n = exp_s.parse::<i64>().map_err(|_| "invalid integer")?;
+            return interval_math::interval_powi(parse_f64(a)?, parse_f64(b)?, n).map(format_pair);
+        }
+        _ => {}
+    }
     let bounds = |a: &str, b: &str| {
         let endpoint = |s: &str| {
-            let value = if bits {
-                let word = s.parse::<i64>().map_err(|_| "invalid integer")?;
-                Some(f64::from_bits(word as u64))
-            } else {
-                s.parse().ok()
-            };
-            value
-                .and_then(Ratio::from_float)
-                .ok_or("non-finite interval endpoint")
+            let value = parse_f64(s)?;
+            Ratio::from_float(value).ok_or("non-finite interval endpoint")
         };
         let x = endpoint(a)?;
         let y = endpoint(b)?;
         (x <= y).then_some((x, y)).ok_or("reversed interval")
-    };
-    let [a, b, rest @ ..] = args else {
-        return Err("invalid interval operation");
     };
     let (x, y) = bounds(a, b)?;
     let (lo, hi) = match (op, rest) {
@@ -539,11 +582,7 @@ fn interval(op: &str, bits: bool, args: &[&str]) -> Exact<String> {
     };
     let lo = outward(&lo, true).ok_or("interval has no finite enclosure")?;
     let hi = outward(&hi, false).ok_or("interval has no finite enclosure")?;
-    Ok(if bits {
-        format!("{},{}", lo.to_bits() as i64, hi.to_bits() as i64)
-    } else {
-        format!("[{lo},{hi}]")
-    })
+    Ok(format_pair((lo, hi)))
 }
 
 fn quantize(value: &Ratio, n: u32, mode: &str) -> Exact<String> {
@@ -912,5 +951,59 @@ mod tests {
             &["new", "interval", "x", "1"],
             "non-finite interval endpoint",
         );
+
+        // Elementary functions & powi via interval-bits and text interval ABI.
+        assert_eq!(run_bits("sqr", &[-2.0, 3.0]), bits(0.0, 9.0));
+        assert_eq!(run_bits("sqrt", &[4.0, 9.0]), bits(2.0, 3.0));
+        assert_eq!(
+            run_bits("sqrt", &[-1.0, 1.0]),
+            error("sqrt of negative interval")
+        );
+        assert_eq!(run_bits("exp", &[0.0, 0.0]), bits(1.0, 1.0));
+        assert_eq!(
+            run_bits("exp", &[710.0, 710.0]),
+            error("interval has no finite enclosure")
+        );
+        assert_eq!(run_bits("ln", &[1.0, 1.0]), bits(0.0, 0.0));
+        assert_eq!(
+            run_bits("ln", &[0.0, 1.0]),
+            error("ln of non-positive interval")
+        );
+        assert_eq!(run_bits("sin", &[0.0, 2.0]), bits(0.0, 1.0));
+        assert_eq!(
+            run_bits("cos", &[3.0, 3.2]).unwrap()[0],
+            (-1.0f64).to_bits()
+        );
+        assert_eq!(run_bits("atan", &[0.0, 0.0]), bits(0.0, 0.0));
+        assert_eq!(run_bits("sinh", &[0.0, 0.0]), bits(0.0, 0.0));
+        assert_eq!(run_bits("cosh", &[-2.0, 1.0]).unwrap()[0], 1.0f64.to_bits());
+        let run_powi = |lo: f64, hi: f64, n: &str| {
+            let a = (lo.to_bits() as i64).to_string();
+            let b = (hi.to_bits() as i64).to_string();
+            let args = [
+                b"powi".as_slice(),
+                b"interval-bits",
+                a.as_bytes(),
+                b.as_bytes(),
+                n.as_bytes(),
+            ];
+            run("powi", &args[1..])
+                .map(|bytes| {
+                    let text = String::from_utf8(bytes).unwrap();
+                    let (l, h) = text.split_once(',').unwrap();
+                    [l, h].map(|s| s.parse::<i64>().unwrap() as u64)
+                })
+                .ok_or_else(|| String::from_utf8(run("error", &args).unwrap()).unwrap())
+        };
+        assert_eq!(run_powi(-2.0, 3.0, "0"), bits(1.0, 1.0));
+        assert_eq!(run_powi(-2.0, 3.0, "2"), bits(0.0, 9.0));
+        assert_eq!(run_powi(-2.0, 3.0, "3"), bits(-8.0, 27.0));
+        assert_eq!(
+            run_powi(-2.0, 3.0, "-1"),
+            error("negative power of interval containing zero")
+        );
+        assert_eq!(run_powi(1.0, 2.0, "bad"), error("invalid integer"));
+        check("sqr", &["interval", "-2", "3"], "[0,9]");
+        check("powi", &["interval", "-2", "3", "3"], "[-8,27]");
     }
 }

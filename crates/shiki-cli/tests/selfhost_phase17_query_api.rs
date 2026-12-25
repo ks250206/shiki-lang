@@ -1161,7 +1161,8 @@ fn analysis_maps_file_indices_correctly_when_import_order_differs_from_request_o
 
     // 4. Round 2 P1 #2: `resolve.load` failure (`SHK-N004` via selective import of private `beta.hidden`)
     // when request order is `[@, alpha, beta]` and import order is `beta, alpha`:
-    // both primary diagnostic AND `related` / `suggestedFixes` (`pub `) must target `beta` (file 2), NOT `alpha` (file 1)!
+    // the primary diagnostic must target the import in the entry (file 0), while `related` and
+    // `suggestedFixes` (`pub `) must target `beta` (file 2), NOT `alpha` (file 1)!
     let load_fail_entry =
         "import beta.{hidden}\nimport alpha\npub fn main_fn() -> Int { hidden() + alpha.one() }\n";
     let load_fail_beta =

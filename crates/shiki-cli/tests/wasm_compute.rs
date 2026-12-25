@@ -107,7 +107,7 @@ fn fixture(name: &str) {
 macro_rules! fixtures {
     ($($name:ident)*) => { $(#[test] fn $name() { fixture(stringify!($name)); })* };
 }
-fixtures! { unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster columns }
+fixtures! { unicode strings decimal math integers wide limits namespaces collections ordering quantities complex complex_math values loops codecs compress_bytes raster columns interval_elementary }
 
 /// Every method, operator and format of each fixed-width integer.
 #[test]

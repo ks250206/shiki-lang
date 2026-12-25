@@ -1,0 +1,121 @@
+// Bit-exact cross-target verification of std.exact.Interval elementary functions
+// and interval set operations (Issue #760, ADR 0391).
+import std.exact as e
+
+fn show(label: String, r: Result[e.Interval, String]) effects { Console } {
+  match r {
+    Ok(iv) => println(label + " Ok(" + iv.lower().to_bits().to_string() + "," + iv.upper().to_bits().to_string() + ")"),
+    Err(msg) => println(label + " Err(" + msg + ")"),
+  }
+}
+
+fn show_iv(label: String, iv: e.Interval) effects { Console } {
+  println(label + " (" + iv.lower().to_bits().to_string() + "," + iv.upper().to_bits().to_string() + ")")
+}
+
+fn main() effects { Console } {
+  let a = e.interval(-2.0, 3.0).unwrap()
+  let b = e.interval(1.0, 5.0).unwrap()
+  let c = e.interval(3.0, 4.0).unwrap()
+  let d = e.interval(4.0, 6.0).unwrap()
+  let tiny = F64.from_bits(1)
+  let huge = F64.from_bits(9218868437227405311) // F64.MAX
+  // Kahan/Ng worst-case f64 near a multiple of pi/2: 6381956970095103 * 2^797
+  let kahan = F64.from_bits(8432616859780293119)
+
+  // Set & unary ops
+  show_iv("neg", a.neg())
+  show_iv("neg0", e.interval(0.0, 0.0).unwrap().neg())
+  show_iv("abs_straddle", a.abs())
+  show_iv("abs_neg", e.interval(-5.0, -2.0).unwrap().abs())
+  show_iv("hull", a.hull(b))
+  match a.intersect(b) {
+    Some(iv) => show_iv("inter_ab", iv),
+    None => println("inter_ab None"),
+  }
+  match a.intersect(c) {
+    Some(iv) => show_iv("inter_ac", iv),
+    None => println("inter_ac None"),
+  }
+  match a.intersect(d) {
+    Some(iv) => show_iv("inter_ad", iv),
+    None => println("inter_ad None"),
+  }
+  println((a.overlaps(b), a.overlaps(c), a.overlaps(d), e.interval(1.0, 2.0).unwrap().subset_of(a), b.subset_of(a)))
+
+  // sqr & sqrt
+  show("sqr_straddle", a.sqr())
+  show("sqr_tiny", e.interval(-1.0e-200, 1.0e-200).unwrap().sqr())
+  show("sqr_ovf", e.interval(1.0e200, 1.0e200).unwrap().sqr())
+  show("sqrt_0", e.interval(0.0, 0.0).unwrap().sqrt())
+  show("sqrt_2", e.interval(2.0, 2.0).unwrap().sqrt())
+  show("sqrt_sub", e.interval(tiny, tiny).unwrap().sqrt())
+  show("sqrt_neg", e.interval(-tiny, 1.0).unwrap().sqrt())
+
+  // exp & ln
+  show("exp_0", e.interval(0.0, 0.0).unwrap().exp())
+  show("exp_1", e.interval(1.0, 1.0).unwrap().exp())
+  show("exp_m1", e.interval(-1.0, -1.0).unwrap().exp())
+  show("exp_tiny", e.interval(tiny, tiny).unwrap().exp())
+  show("exp_mtiny", e.interval(-tiny, -tiny).unwrap().exp())
+  show("exp_under", e.interval(-1000.0, -1000.0).unwrap().exp())
+  show("exp_ovf", e.interval(710.0, 710.0).unwrap().exp())
+  show("ln_1", e.interval(1.0, 1.0).unwrap().ln())
+  show("ln_2", e.interval(2.0, 2.0).unwrap().ln())
+  show("ln_sub", e.interval(tiny, huge).unwrap().ln())
+  show("ln_zero", e.interval(0.0, 1.0).unwrap().ln())
+  show("ln_neg", e.interval(-1.0, 1.0).unwrap().ln())
+
+  // sin & cos
+  show("sin_0", e.interval(0.0, 0.0).unwrap().sin())
+  show("cos_0", e.interval(0.0, 0.0).unwrap().cos())
+  show("sin_1", e.interval(1.0, 1.0).unwrap().sin())
+  show("cos_1", e.interval(1.0, 1.0).unwrap().cos())
+  show("sin_peak", e.interval(0.0, 2.0).unwrap().sin())
+  show("sin_neg_trough", e.interval(-2.0, 0.0).unwrap().sin())
+  show("cos_pi", e.interval(3.0, 3.2).unwrap().cos())
+  show("cos_neg_pi", e.interval(-4.0, -2.0).unwrap().cos())
+  show("cos_zero_tiny", e.interval(-1.0e-100, 1.0e-100).unwrap().cos())
+  show("sin_sat", e.interval(0.0, 7.0).unwrap().sin())
+  show("cos_sat", e.interval(-10.0, 10.0).unwrap().cos())
+  show("sin_1e100", e.interval(1.0e100, 1.0e100).unwrap().sin())
+  show("cos_1e100", e.interval(1.0e100, 1.0e100).unwrap().cos())
+  show("sin_max", e.interval(huge, huge).unwrap().sin())
+  show("cos_max", e.interval(huge, huge).unwrap().cos())
+  show("sin_kahan", e.interval(kahan, kahan).unwrap().sin())
+  show("cos_kahan", e.interval(kahan, kahan).unwrap().cos())
+
+  // atan
+  show("atan_0", e.interval(0.0, 0.0).unwrap().atan())
+  show("atan_1", e.interval(1.0, 1.0).unwrap().atan())
+  show("atan_2", e.interval(-2.0, 2.0).unwrap().atan())
+  show("atan_tiny", e.interval(tiny, tiny).unwrap().atan())
+  show("atan_huge", e.interval(huge, huge).unwrap().atan())
+
+  // sinh & cosh
+  show("sinh_0", e.interval(0.0, 0.0).unwrap().sinh())
+  show("cosh_0", e.interval(0.0, 0.0).unwrap().cosh())
+  show("sinh_1", e.interval(-1.0, 1.0).unwrap().sinh())
+  show("cosh_straddle", e.interval(-2.0, 1.0).unwrap().cosh())
+  show("sinh_tiny", e.interval(tiny, tiny).unwrap().sinh())
+  show("sinh_710", e.interval(710.0, 710.0).unwrap().sinh())
+  show("cosh_710", e.interval(710.0, 710.0).unwrap().cosh())
+  show("sinh_ovf", e.interval(711.0, 711.0).unwrap().sinh())
+  show("cosh_ovf", e.interval(-711.0, 0.0).unwrap().cosh())
+
+  // powi
+  show("powi_0", a.powi(0))
+  show("powi_1", a.powi(1))
+  show("powi_2", a.powi(2))
+  show("powi_3", a.powi(3))
+  show("powi_4", a.powi(4))
+  show("powi_m1_err", a.powi(-1))
+  show("powi_m2_pos", e.interval(2.0, 4.0).unwrap().powi(-2))
+  show("powi_m3_neg", e.interval(-4.0, -2.0).unwrap().powi(-3))
+  show("powi_min_1", e.interval(1.0, 1.0).unwrap().powi(Int.MIN))
+  show("powi_min_m1", e.interval(-1.0, -1.0).unwrap().powi(Int.MIN))
+  show("powi_min_max", e.interval(huge, huge).unwrap().powi(Int.MIN))
+  show("powi_min_sub", e.interval(tiny, tiny).unwrap().powi(Int.MIN))
+  let near_one = F64.from_bits(1.0.to_bits() + 1)
+  show("powi_2_60", e.interval(near_one, near_one).unwrap().powi(1 << 60))
+}
