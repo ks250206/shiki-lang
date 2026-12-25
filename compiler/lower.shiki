@@ -612,7 +612,7 @@ fn operator(cx: Context, s: State, at: ir.Span, t: Ty, op: String, left: types.T
   if trait_name != "" && !(left == right && ["Int", "F64", "String"].contains(types.show(left))) {
     if let Some((source, args)) = find_method(cx, left, trait_name.to_lower(), trait_name, right, at)? {
       let (s, index) = instance(s, source, args, at)?
-      let row = mono.row(cx.p, cx.p.functions[source], s.jobs.items[index].rows, at)?
+      let row = mono.row(cx.p, cx.p.functions[source], s.jobs.items[index], at)?
       return emit(cx, s, at, t, Op.Call(ir.Callee.Direct(index), vs, row))
     }
   }
@@ -2313,7 +2313,7 @@ fn callback(cx: Context, initial: State, id: Int) -> Result[(State, Callback), P
       let plain = target == Some(resolve.packed(f.decl)) && i < cx.p.roots && f.generics.is_empty() && f.row.tail.is_none()
       if plain && !f.asynchronous && !f.function.extern_c && !hir.is_ghost(f.function) && !coerced(cx, id) {
         let (jobs, job) = mono.request(initial.jobs, i, f, f.params, f.result, at)?
-        return Ok((State { jobs, ..initial }, Callback { job, row: mono.row(cx.p, f, jobs.items[job].rows, at)?, ..base }))
+        return Ok((State { jobs, ..initial }, Callback { job, row: mono.row(cx.p, f, jobs.items[job], at)?, ..base }))
       }
     }
   }
@@ -3529,7 +3529,7 @@ fn converter(cx: Context, at: ir.Span, member: String, given: types.Ty, wanted: 
 fn convert_with(cx: Context, s: State, at: ir.Span, source: Int, value: Int) -> Out {
   let f = cx.p.functions[source]
   let (jobs, index) = mono.request_call(s.jobs, source, f, f.params, [], at)?
-  let row = mono.row(cx.p, f, jobs.items[index].rows, at)?
+  let row = mono.row(cx.p, f, jobs.items[index], at)?
   emit(cx, State { jobs, ..s }, at, mono.close(cx.p, f.result, at)?, Op.Call(ir.Callee.Direct(index), [value], row))
 }
 
@@ -3814,7 +3814,7 @@ fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name,
   let (m, _) = choose_method(cx, found, pick, name.text, at)?
   let f = cx.p.functions[m.source]
   let (jobs, index) = mono.request(s.jobs, m.source, f, pick.given, inferred(cx, id)?, at)?
-  let row = mono.row(cx.p, f, jobs.items[index].rows, at)?
+  let row = mono.row(cx.p, f, jobs.items[index], at)?
   Ok(Some(emit(cx, State { jobs, ..s }, at, t, Op.Call(ir.Callee.Direct(index), vs, row))?))
 }
 
@@ -3828,13 +3828,13 @@ fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: S
         return Err(hir.reject(at, "dynamic method with a local parameter"))
       }
       let (next, first) = declarations(cx, s, tr, at)?
-      return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], shapes.row(cx.p.table, resolve.row_of(cx.p.g, cx.p.owners[tr][j].1, slots[j].effect_row), at)?))
+      return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], shapes.row(cx.p.table, resolve.row_of(cx.p.g, cx.p.owners[tr][j].1, [], slots[j].effect_row)?, at)?))
     }
     return Err(hir.reject(at, "dynamic method"))
   }
   let (next, index) = method(cx, s, receiver, name, owner, pick, at)?
   let job = next.jobs.items[index]
-  let row = mono.row(cx.p, cx.p.functions[job.source], job.rows, at)?
+  let row = mono.row(cx.p, cx.p.functions[job.source], job, at)?
   emit(cx, next, at, t, Op.Call(ir.Callee.Direct(index), vs, row))
 }
 
@@ -3869,7 +3869,7 @@ fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Proble
   let file = p.g.modules[home].file
   let at = hir.span(file, proto.name.span)
   let item = ir.Named { name: proto.name.text, span: at }
-  let row = resolve.row_of(p.g, home, proto.effect_row)
+  let row = resolve.row_of(p.g, home, [], proto.effect_row)?
   if !p.table.language.effect_rows && !row.labels.is_empty() || row.tail != None || proto.asynchronous {
     return Err(hir.reject(at, "method effects"))
   }
@@ -4505,7 +4505,7 @@ fn prelude_target(cx: Context, s: State, at: ir.Span, name: String, args: Array[
     }
     let actual = if fallible { types.Ty.TyNamed("<prelude>.WgOr", [result]) } else { result }
     let (jobs, index) = mono.request(s.jobs, i, f, args, actual, at)?
-    let row = mono.row(cx.p, f, jobs.items[index].rows, at)?
+    let row = mono.row(cx.p, f, jobs.items[index], at)?
     let (s, value) = emit(cx, State { jobs, ..s }, at, mono.close(cx.p, actual, at)?, Op.Call(ir.Callee.Direct(index), vs, row))?
     if !fallible {
       return Ok((s, value))
@@ -5299,7 +5299,7 @@ fn default_value(cx: Context, s: State, at: ir.Span, result: types.Ty) -> Result
         if let Some(i) = found {
           let f = cx.p.functions[i]
           let (jobs, index) = mono.request(s.jobs, i, f, [], result, at)?
-          return Ok(Some(emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), [], mono.row(cx.p, f, jobs.items[index].rows, at)?))?))
+          return Ok(Some(emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), [], mono.row(cx.p, f, jobs.items[index], at)?))?))
         }
       }
       Ok(None)
@@ -5692,7 +5692,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       } else { args = args.push(inferred(cx, child)?) }
     }
     let (jobs, index) = if written.is_empty() { mono.request(s.jobs, i, f, args, result, at)? } else { mono.request_call(s.jobs, i, f, args, written, at)? }
-    let row = mono.row(cx.p, f, jobs.items[index].rows, at)?
+    let row = mono.row(cx.p, f, jobs.items[index], at)?
     return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, row))
   }
   if cx.p.table.language.conversions && target.is_none() && vs.len() == 1 && (n.text.ends_with("@parse") || n.text.ends_with("@try_from")) {
@@ -6736,6 +6736,49 @@ fn user_operation(cx: Context, text: String) -> Option[hir.UserOp] {
   hir.user_op(cx.p, cx.p.functions[cx.source].home, text)
 }
 
+// The closed instance of the generic effect or effect group that `n` names
+// here. Inference noted the label at the name (ADR 0398).
+fn effect_instance(cx: Context, n: ast.Name) -> Result[Option[(shapes.Instance, ast.EffectGroup)], Problem] {
+  let at = hir.span(cx.file, n.span)
+  let (_, e) = match resolve.group_of(cx.p.g, cx.p.functions[cx.source].home, n.text) { Some(found) => found, None => return Ok(None) }
+  match cx.p.types.get(hir.key(at)) {
+    Some(noted) => match mono.instantiate(cx.p, noted, cx.names, cx.args) {
+      types.Ty.TyFn(_, _, row) if row.labels.len() == 1 => {
+        // This adds the instance on first use.
+        let _ = shapes.row(cx.p.table, row, at)?
+        Ok(Some((shapes.instance(cx.p.table, row.labels[0]).ok_or(hir.reject(at, "effect"))?, e)))
+      },
+      _ => Err(hir.reject(at, "effect")),
+    },
+    None => Err(hir.reject(at, "effect")),
+  }
+}
+
+fn member_index(e: ast.EffectGroup, name: String) -> Int { e.members.iter().position(fn(p: ast.Prototype) { p.name.text == name }).unwrap_or(0) }
+
+// One handler for all operations of a group. The clauses are evaluated in
+// their written order and stored in that of the operations.
+fn handle_group(cx: Context, initial: State, id: Int, c: Array[Int], group: shapes.Instance, e: ast.EffectGroup, at: ir.Span) -> Out {
+  let (s, body) = expr(cx, initial, c[c.len() - 2])?
+  let node = cx.arena[c[c.len() - 1]]
+  let keys = match node.kind { Syntax.Expr(ExprKind.Record(_, _, _, keys)) => keys, _ => return Err(hir.reject(at, "handler")) }
+  let mut s = s
+  let mut clauses: Array[(Int, Int)] = []
+  for (i, key) in keys.iter().enumerate() {
+    if s.current < 0 {
+      return Ok((s, -1))
+    }
+    let (next, v) = expr(cx, s, node.children[i])?
+    s = next
+    clauses = clauses.push((group.first + member_index(e, key), v))
+  }
+  if s.current < 0 {
+    return Ok((s, -1))
+  }
+  let index = cx.p.table.instances.iter().filter(fn(x: shapes.Instance) { !x.single && x.first < group.first }).count()
+  emit(cx, s, at, mono.close(cx.p, inferred(cx, id)?, at)?, Op.HandleGroup(index, body, clauses.sort_by_key(fn(x: (Int, Int)) { x.0 })))
+}
+
 fn lift(cx: Context, s: State, id: Int, target: mono.Target) -> Out {
   let at = site(cx, id)
   let t = mono.close(cx.p, inferred(cx, id)?, at)?
@@ -7139,7 +7182,7 @@ fn instance_call(cx: Context, s: State, at: ir.Span, source: Int, vs: Array[Int]
   let (jobs, index) = mono.request(s.jobs, source, f, ts, output, at)?
   let args = jobs.items[index].args
   let ty = mono.close(cx.p, mono.instantiate(cx.p, f.result, mono.parameters(f), args), at)?
-  Ok((State { jobs, ..s }, Call { index, vs, ty, row: mono.row(cx.p, f, jobs.items[index].rows, at)? }))
+  Ok((State { jobs, ..s }, Call { index, vs, ty, row: mono.row(cx.p, f, jobs.items[index], at)? }))
 }
 
 // Evaluate the arguments of a call of an async function or method once.
@@ -7176,7 +7219,7 @@ fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span
       }
       let args = s.jobs.items[index].args
       let ty = mono.close(cx.p, mono.instantiate(cx.p, f.result, mono.parameters(f), args), at)?
-      Ok((s, Call { index, vs, ty, row: mono.row(cx.p, f, s.jobs.items[index].rows, at)? }))
+      Ok((s, Call { index, vs, ty, row: mono.row(cx.p, f, s.jobs.items[index], at)? }))
     },
     _ => Err(coro_reject(at, "task expression")),
   }
@@ -7510,7 +7553,7 @@ fn hosted(cx: Context, initial: State, id: Int, name: String, args: Array[Int], 
   let source = cx.p.by_name.get(wasi_host.PATH + "." + entry).ok_or(wasi_reject(here, name))?
   let f = cx.p.functions[source]
   let (jobs, index) = mono.request_instance(s.jobs, source, [], at)?
-  emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, jobs.items[index].rows, at)?))
+  emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, mono.row(cx.p, f, jobs.items[index], at)?))
 }
 
 // The function that flushes streams and removes temporary entries when the
@@ -8485,7 +8528,7 @@ fn entry_function(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) ->
   let f = cx.p.functions[cx.source]
   let at = hir.span(cx.file, f.function.signature.name.span)
   let frame = frame_ty(cx.p, cx.plan, jobs, owner)
-  let row = mono.row(cx.p, f, cx.rows, at)?
+  let row = mono.row_with(cx.p, f, cx.args, cx.rows, at)?
   let params = poll_params(at, Some(index), frame)
   let s = cfg.block(fresh_state(jobs, false), at, param_defs(params))
   let (s, v) = cfg.emit(s, at, frame, Op.Call(ir.Callee.Direct(target), [1, 2], row))
@@ -9020,11 +9063,19 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       let i = lookup(cx, initial, n)?
       return Ok((owners.consume(initial, i, at), initial.locals[i].value))
     },
-    ExprKind.Handle(_) if c.len() == 3 => {
+    ExprKind.Handle(_) if c.len() >= 3 => {
       let n = match cx.arena[c[0]].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return Err(hir.reject(at, "handler")) }
-      let index = match user_operation(cx, n.text) { Some(op) => op.id.index, None => return Err(hir.reject(at, "operation")) }
-      let (s, a) = expr(cx, initial, c[1])?
-      let (s, b) = expr(cx, s, c[2])?
+      let group = effect_instance(cx, n)?
+      if let Some((group, e)) = group { if !group.single {
+        return handle_group(cx, initial, id, c, group, e, at)
+      }
+      }
+      let index = match group {
+        Some((group, _)) => group.first,
+        None => match user_operation(cx, n.text) { Some(op) => op.id.index, None => return Err(hir.reject(at, "operation")) },
+      }
+      let (s, a) = expr(cx, initial, c[c.len() - 2])?
+      let (s, b) = expr(cx, s, c[c.len() - 1])?
       if s.current < 0 {
         return Ok((s, -1))
       }
@@ -9271,6 +9322,10 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     },
     ExprKind.Unary("!") => Op.Not(vs[0]),
     ExprKind.Unary("-") => return negated(cx, s, at, t, inferred(cx, c[0])?, vs[0]),
+    ExprKind.Perform(n) if resolve.group_of(cx.p.g, cx.p.functions[cx.source].home, n.text).is_some() => {
+      let (group, e) = effect_instance(cx, n)?.unwrap()
+      Op.Perform(group.first + member_index(e, n.text.split_once(".").unwrap_or(("", "")).1), vs)
+    },
     ExprKind.Perform(n) if user_operation(cx, n.text).is_some() => Op.Perform(user_operation(cx, n.text).unwrap().id.index, vs),
     ExprKind.Call(n) => return invoke(cx, s, id, n, vs),
     ExprKind.Apply => match mono.close(cx.p, inferred(cx, c[0])?, at)? {
@@ -9344,7 +9399,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
         let f = cx.p.functions[i]
         let (jobs, index) = mono.request_call(state.jobs, i, f, [], types.parts(owner), at)?
         let ty = mono.close(cx.p, mono.instantiate(cx.p, f.result, f.generics, types.parts(owner)), at)?
-        let (next, value) = emit(cx, State { jobs, ..state }, at, ty, Op.Call(ir.Callee.Direct(index), [], mono.row(cx.p, f, jobs.items[index].rows, at)?))?
+        let (next, value) = emit(cx, State { jobs, ..state }, at, ty, Op.Call(ir.Callee.Direct(index), [], mono.row(cx.p, f, jobs.items[index], at)?))?
         fields = fields.push((j, value))
         state = next
       }
@@ -9706,7 +9761,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     _ => false,
   }
   let name = if portable { name + "_named" } else { name }
-  let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, job.rows, at)? }
+  let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, job, at)? }
   let cx = Context { row: signature.row, ..cx }
   let mut tys: Array[Ty] = []
   for a in job.args {
@@ -9759,7 +9814,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     for id in posts { end = contract(cx, end, id, "postcondition failed")? }
     end = cfg.finish(end, b.span, Exit.Return(v))
   }
-  if owners.any(p) { owners.audit(p, end, "'" + src.signature.name.text + "'", mono.labels(f, job.rows))? }
+  if owners.any(p) { owners.audit(p, end, "'" + src.signature.name.text + "'", mono.labels(p, f, job.args, job.rows))? }
   Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: generic, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs, None))
 }
 
@@ -9845,7 +9900,63 @@ fn requested(p: hir.Package, jobs: mono.Queue, functions: Array[ir.Function], in
   Problem { at, ..d }
 }
 
-pub fn instances(p: hir.Package, roots: mono.Queue) -> Result[ir.Program, Problem] {
+// The operations and groups of the instances of effects. A signature can
+// itself name an instance that nothing else does, so the table can grow.
+fn effect_operations(package: hir.Package, before: Array[ir.Operation]) -> Result[(hir.Package, Array[ir.Operation], Array[ir.Group]), Problem] {
+  let mut p = package
+  let mut operations = before
+  let mut groups: Array[ir.Group] = []
+  if !p.table.instances.is_empty() && operations.is_empty() { operations = console_operations() }
+  let mut i = 0
+  while i < p.table.instances.len() {
+    let instance = p.table.instances[i]
+    let (home, e) = shapes.declared_effect(p.g, instance.label).unwrap()
+    let file = p.g.modules[home].file
+    let name = types.show_label(instance.label)
+    let mut added: Array[ir.Operation] = []
+    let mut missing = ""
+    for op in e.members {
+      let at = hir.span(file, op.name.span)
+      let (params, result) = match resolve.member_type(p.g, home, e, op, types.label_parts(instance.label).1)? { types.Ty.TyFn(ps, r, _) => (ps, r), _ => ([], types.Ty.TyUnit) }
+      let mut closed: Array[Ty] = []
+      for t in params.push(result) {
+        match mono.close(p, t, at) {
+          Ok(t) => { closed = closed.push(t) },
+          Err(d) if d.code == shapes.MISSING => { missing = d.message },
+          Err(d) => return Err(d),
+        }
+      }
+      if !missing.is_empty() { break }
+      let item = ir.Named { name: if e.single { name } else { name + "." + op.name.text }, span: at }
+      added = added.push(ir.Operation { item, signature: Some((closed[0..<closed.len() - 1], closed[closed.len() - 1])) })
+    }
+    if !missing.is_empty() {
+      p = add_instance(p, missing)?
+      continue
+    }
+    if operations.len() != instance.first {
+      return Err(hir.reject(hir.span(file, e.name.span), "effect numbering"))
+    }
+    if !e.single { groups = groups.push(ir.Group { item: ir.Named { name, span: hir.span(file, e.name.span) }, first: instance.first, count: instance.count }) }
+    operations = operations.concat(added)
+    i += 1
+  }
+  Ok((p, operations, groups))
+}
+
+fn console_operations() -> Array[ir.Operation] {
+  ["Console.print", "Console.println", "Console.eprintln"].iter().map(fn(name: String) { ir.Operation { item: ir.Named { name, span: ir.synthetic() }, signature: None } }).collect()
+}
+
+fn add_instance(p: hir.Package, label: String) -> Result[hir.Package, Problem] {
+  if p.table.instances.len() >= mono.MAX_INSTANCES || mono.oversized(types.label_parts(label).1) {
+    return Err(hir.reject(ir.synthetic(), "effect instance limit"))
+  }
+  Ok(hir.with_table(p, shapes.with_instance(p.table, p.g, label)))
+}
+
+pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, Problem] {
+  let mut p = package
   let mut jobs = roots
   if jobs.items.len() > mono.MAX_INSTANCES {
     return Err(hir.reject(ir.synthetic(), "instance limit"))
@@ -9897,6 +10008,16 @@ pub fn instances(p: hir.Package, roots: mono.Queue) -> Result[ir.Program, Proble
           frames = frames.push(adt)
         }
       },
+      // The first use of an instance of a generic effect (ADR 0398). Its
+      // operations follow all others, so lowered functions stay valid, except
+      // that the number of the debug entry changes.
+      Err(d) if d.code == shapes.MISSING => {
+        p = add_instance(p, d.message)?
+        if !p.trace_files.is_empty() {
+          return instances(p, roots)
+        }
+        continue
+      },
       Err(d) if p.table.bootstrap => { errors = errors.push(d) },
       Err(d) => return Err(requested(p, jobs, functions, index, d)),
     }
@@ -9921,6 +10042,13 @@ pub fn instances(p: hir.Package, roots: mono.Queue) -> Result[ir.Program, Proble
     }
     return Err(Problem { message, ..errors[0] })
   }
+  let known = p.table.instances.len()
+  let (next, listed, groups) = effect_operations(p, operations)?
+  if next.table.instances.len() != known && !p.trace_files.is_empty() {
+    return instances(next, roots)
+  }
+  p = next
+  operations = listed
   // Keep existing operation numbers and omit the debug entry in programs
   // without traces, including the compiler itself.
   let trace = p.ops.trace_op
@@ -9944,7 +10072,7 @@ pub fn instances(p: hir.Package, roots: mono.Queue) -> Result[ir.Program, Proble
       adts = adts.push(frames[found])
     }
   }
-  let program = ir.Program { source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, adts }
+  let program = ir.Program { source_file_count: p.arenas.len(), modules: p.modules, functions, traits: p.traits, operations, groups, adts }
   // Standard modules can introduce trailing record types used only by
   // unrequested functions. Drop that suffix only if all Core references
   // remain valid, without renumbering any retained type.
@@ -9995,7 +10123,8 @@ pub fn selected(c: infer.Checked, chosen: features.Features, trace_files: Array[
       operations = operations.insert(m.prefix + op.name.text, operations.len() + 3)
     }
   }
-  let table = shapes.Table { bootstrap: false, operations, ..p.table }
+  let mut table = shapes.Table { bootstrap: false, operations, instances: [], ..p.table }
+  for x in p.table.instances { table = shapes.with_instance(table, p.g, x.label) }
   let p = hir.with_table(p, table)
   reachable(owners.sessions(hir.Package { trace_files, ..p }), "main")
 }

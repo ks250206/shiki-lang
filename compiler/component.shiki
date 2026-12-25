@@ -428,7 +428,7 @@ pub fn outline(c: infer.Checked, wanted: Array[String]) -> String {
       if f.visibility == ast.Visibility.Public { flags += "p" }
       if !sig.generics.is_empty() { flags += "g" }
       if sig.asynchronous { flags += "a" }
-      let labels = if sig.row.labels.is_empty() { "-" } else { sig.row.labels.join(",") }
+      let labels = if sig.row.labels.is_empty() { "-" } else { sig.row.labels.iter().map(fn(l: String) { types.show_label(l).replace(", ", ";").replace(" ", "") }).collect().join(",") }
       let (next, result) = sketch(c.g, out, sig.result, 0)
       out = next
       let at = check.placed(places, resolve.Loc { file: m.file, start: name.span.start, end: name.span.end })

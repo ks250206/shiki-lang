@@ -112,7 +112,7 @@ impl Gen {
     }
     g = g.at("type " + result)
     if result == g.result_type() { g = g.at("type " + g.me()) }
-    let signature = ast.Prototype { attributes: [], no_alloc: false, name: key, generics: [], bounds: [], params, result: Some(g.ty(result)), effect_row: ast.Effects { labels: [], tail: None }, asynchronous: false }
+    let signature = ast.Prototype { attributes: [], no_alloc: false, name: key, generics: [], bounds: [], params, result: Some(g.ty(result)), effect_row: ast.no_effects(), asynchronous: false }
     let f = Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body: g.stack[0] }
     if !inputs.is_empty() && inputs[0].0 == "self" {
       return Gen { methods: g.methods.push(f), stack: [], ..g }

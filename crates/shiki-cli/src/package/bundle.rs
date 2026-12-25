@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shiki_syntax::Effects;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     path::Path,
@@ -109,7 +109,17 @@ impl Bundle {
         Ok(bytes)
     }
 
+    /// The built-in effects that the sources declare, and each effect of
+    /// another package as `unexpanded util::Net`: without that package nobody
+    /// knows whether it is an effect group (ADR 0398).
     pub fn effects(&self, file: &Path) -> Result<Effects> {
+        let declared = self.declared(file)?;
+        let mut effects = declared.effects;
+        effects.extend(declared.foreign.iter().map(|l| unexpanded(l)));
+        Ok(effects)
+    }
+
+    pub fn declared(&self, file: &Path) -> Result<Declared> {
         if !self.sources.contains_key("lib.shiki") || self.sources.len() > FILES {
             return Err(error(
                 file,
@@ -127,11 +137,23 @@ impl Bundle {
             modules.push((key.as_str(), text.as_str()));
         }
         match crate::stage2_query::query_module_info(&modules) {
-            Ok(info) => Ok(info
-                .declared_effects
-                .into_iter()
-                .filter(|s| shiki_syntax::EFFECTS.contains(&s.as_str()))
-                .collect()),
+            Ok(info) => {
+                let mut declared = Declared {
+                    effects: built_in(info.declared_effects),
+                    ..Declared::default()
+                };
+                for m in info.modules {
+                    declared.foreign.extend(m.foreign_effects);
+                    let key = m.path.strip_suffix(".shiki").unwrap_or(&m.path);
+                    for g in m.effect_groups {
+                        declared.groups.insert(
+                            (key.replace('/', "."), g.name),
+                            (built_in(g.effects), g.foreign_effects),
+                        );
+                    }
+                }
+                Ok(declared)
+            }
             Err(crate::stage2_query::QueryError::Diagnostic { path, message, .. }) => {
                 if path.is_empty() {
                     Err(error(file, message))
@@ -159,16 +181,38 @@ impl Bundle {
                     }
                     let info = shiki_syntax::module_info(text)
                         .map_err(|d| error(file, format!("{key}: {}", d.message)))?;
-                    effects.extend(
-                        info.effects
-                            .into_iter()
-                            .filter(|s| shiki_syntax::EFFECTS.contains(&s.as_str())),
-                    );
+                    effects.extend(built_in(info.effects));
                 }
-                Ok(effects)
+                Ok(Declared {
+                    effects,
+                    ..Declared::default()
+                })
             }
         }
     }
+}
+
+/// The declared effects of one package (ADR 0398).
+#[derive(Default)]
+pub struct Declared {
+    /// Built-in effects.
+    pub effects: Effects,
+    /// Effects `module::Name` of other packages.
+    pub foreign: BTreeSet<String>,
+    /// By module and name, what each public effect group and each export
+    /// that may be one stands for.
+    pub groups: BTreeMap<(String, String), (Effects, Vec<String>)>,
+}
+
+fn built_in(labels: impl IntoIterator<Item = String>) -> Effects {
+    labels
+        .into_iter()
+        .filter(|s| shiki_syntax::EFFECTS.contains(&s.as_str()))
+        .collect()
+}
+
+pub fn unexpanded(label: &str) -> String {
+    format!("unexpanded {label}")
 }
 
 pub fn registry_manifest(text: &str, file: &Path) -> Result<(DocumentMut, Vec<ManifestWarning>)> {

@@ -76,6 +76,29 @@ impl<'de> de::SeqAccess<'de> for Items<'_, 'de> {
     }
 }
 
+struct Program<'r, 'de> {
+    reader: &'r mut Reader<'de>,
+    left: usize,
+}
+
+impl<'de> de::SeqAccess<'de> for Program<'_, 'de> {
+    type Error = Error;
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        self.left -= 1;
+        if self.left == 0 {
+            match self.reader.bytes.first() {
+                None => return Ok(None),
+                Some(0) => return Err(invalid()),
+                Some(_) => {}
+            }
+        }
+        seed.deserialize(&mut *self.reader).map(Some)
+    }
+}
+
 struct Tag<'r, 'de>(&'r mut Reader<'de>, u32);
 
 impl<'de, 'r> de::EnumAccess<'de> for Tag<'r, 'de> {
@@ -172,11 +195,24 @@ impl<'de> Deserializer<'de> for &mut Reader<'de> {
     }
     fn deserialize_struct<V: Visitor<'de>>(
         self,
-        _: &'static str,
+        name: &'static str,
         fields: &'static [&'static str],
         v: V,
     ) -> Result<V::Value> {
-        self.deserialize_tuple(fields.len(), v)
+        if name != "Program" {
+            return self.deserialize_tuple(fields.len(), v);
+        }
+        // The last field of a program is the section of its effect groups. It
+        // ends the input, and only a program with groups has it (ADR 0398).
+        let mut items = Program {
+            reader: self,
+            left: fields.len(),
+        };
+        let value = v.visit_seq(&mut items)?;
+        if items.left != 0 {
+            return Err(invalid());
+        }
+        Ok(value)
     }
     fn deserialize_enum<V: Visitor<'de>>(
         self,
@@ -238,6 +274,20 @@ mod tests {
         }
         input.push(0);
         assert!(decode(&input).is_err());
+        // One group `S` of the operations 1 and 2 at synthetic positions.
+        input.pop();
+        let plain = input.len();
+        input.extend_from_slice(b"\x01\x01S\0\0\0\x01\x02");
+        let group = &decode(&input).unwrap().core.groups[0];
+        assert_eq!(
+            (group.item.name.as_str(), group.first.0, group.count),
+            ("S", 1, 2)
+        );
+        for i in plain + 1..input.len() {
+            assert!(decode(&input[..i]).is_err());
+        }
+        input.truncate(plain);
+        input.push(0);
         input[4] = 2;
         assert!(decode(&input[..input.len() - 1]).is_err());
         for bytes in [

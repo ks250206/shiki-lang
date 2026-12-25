@@ -9,7 +9,7 @@ module query
 //     `graphGeneration`.
 
 import ast
-import ast.{Expr, ExprKind, Function, Program, Span, Statement, Syntax, Visibility}
+import ast.{Expr, ExprKind, Function, Name, Program, Span, Statement, Syntax, Visibility}
 import check
 import core_json
 import infer
@@ -136,24 +136,91 @@ fn module_info_error(path: String, code: String, message: String, start: Int, en
   "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"ok\":false,\"modules\":[],\"declaredEffects\":[],\"error\":{\"path\":" + quote(path) + ",\"code\":" + quote(code) + ",\"message\":" + quote(message) + ",\"span\":" + span_json(start, end) + "}}"
 }
 
+// The effects of a label, and the labels `path::Name` of modules that the
+// request does not have. Only their package tells whether one is a group.
+struct Expanded { labels: Array[String], foreign: Array[String] }
+
+fn names(xs: Array[String]) -> String {
+  let mut out: Set[String] = Set.new()
+  for x in xs { out = out.insert(x) }
+  list(sorted_set(out).iter().map(quote).collect())
+}
+
+fn module_key(path: String) -> String { path.strip_suffix(".shiki").unwrap_or(path).replace("/", ".") }
+
+// ADR 0398. An effect group is only a name for other effects. Whoever reads
+// the declared effects (`shiki.lock`, SBOM, `shiki add`) must see those.
+// `text` is written in the module `m`. `active` ends an invalid cycle.
+fn expand_label(programs: Array[Program], modules: Map[String, Int], m: Int, text: String, active: Set[String]) -> Expanded {
+  let plain = Expanded { labels: [text], foreign: [] }
+  if parser.builtin_effect(text) {
+    return plain
+  }
+  let p = programs[m]
+  let (path, raw) = match text.split_once("::") {
+    Some((alias, raw)) => match p.imports.iter().find(fn(i: ast.Import) { i.alias.text == alias }) {
+      Some(i) => (i.path, raw),
+      None => return plain,
+    },
+    None => {
+      if let Some(e) = p.groups.iter().find(fn(e: ast.EffectGroup) { e.name.text == text }) {
+        let row = match e.alias { Some(row) => row, None => return plain }
+        let key = m.to_string() + ":" + text
+        if active.contains(key) {
+          return Expanded { labels: [], foreign: [] }
+        }
+        let mut out = Expanded { labels: [], foreign: [] }
+        for l in row.labels {
+          let part = expand_label(programs, modules, m, l.text, active.insert(key))
+          out = Expanded { labels: out.labels.concat(part.labels), foreign: out.foreign.concat(part.foreign) }
+        }
+        return out
+      }
+      match p.imports.iter().find(fn(i: ast.Import) { i.names.iter().any(fn(n: Name) { n.text == text }) }) {
+        Some(i) => (i.path, text),
+        None => return plain,
+      }
+    },
+  }
+  match modules.get(path) {
+    // A chain of re-exports may lead on to another module.
+    Some(home) => {
+      let key = home.to_string() + "::" + raw
+      if active.contains(key) { plain } else { expand_label(programs, modules, home, raw, active.insert(key)) }
+    },
+    None => Expanded { labels: [text], foreign: [path + "::" + raw] },
+  }
+}
+
 // Stage 1: non-executing module-info extraction over one or more modules.
 // Never invokes comptime evaluation, macro expansion, or user code execution.
 pub fn module_info(entries: Array[(String, String)]) -> (Bool, String) {
   if entries.is_empty() {
     return (false, module_info_error("", "SHK-B001", "module-info request requires at least one module", 0, 0))
   }
-  let mut all_effects: Set[String] = Set.new()
-  let mut rendered_modules: Array[String] = []
+  let mut programs: Array[Program] = []
+  let mut texts: Array[(String, Array[(Int, Int, Int)])] = []
+  let mut modules: Map[String, Int] = Map.new()
   for (path, source) in entries {
-    let limit = source.byte_len()
     let (specialized, sites) = parser.specialize_mapped(source)
     let program = match parser.parse_syntax(specialized) {
       Ok(p) => p,
       Err(d) => {
-        let (s, e) = unspecialize_range(sites, d.start, d.end, limit)
+        let (s, e) = unspecialize_range(sites, d.start, d.end, source.byte_len())
         return (false, module_info_error(path, d.code, d.message, s, e))
       },
     }
+    modules = modules.insert(module_key(path), programs.len())
+    programs = programs.push(program)
+    texts = texts.push((specialized, sites))
+  }
+  let mut all_effects: Set[String] = Set.new()
+  let mut rendered_modules: Array[String] = []
+  for index in 0..<entries.len() {
+    let (path, source) = entries[index]
+    let limit = source.byte_len()
+    let (specialized, sites) = texts[index]
+    let program = programs[index]
     let mut pub_types: Array[String] = []
     let mut pub_values: Array[String] = []
     let mut pub_macros: Array[String] = []
@@ -162,6 +229,8 @@ pub fn module_info(entries: Array[(String, String)]) -> (Bool, String) {
     let mut macro_names: Array[String] = []
     let mut seen_traits: Set[String] = Set.new()
     let mut mod_effects: Set[String] = Set.new()
+    let mut foreign: Set[String] = Set.new()
+    let mut labels: Array[Name] = []
 
     for s in program.structs {
       if s.name.text.contains("@") { continue }
@@ -214,10 +283,7 @@ pub fn module_info(entries: Array[(String, String)]) -> (Bool, String) {
       }
     }
     for f in program.functions {
-      for label in f.signature.effect_row.labels {
-        mod_effects = mod_effects.insert(label.text)
-        all_effects = all_effects.insert(label.text)
-      }
+      labels = labels.concat(f.signature.effect_row.labels)
       if f.signature.name.text.contains("@default$") || f.signature.name.text.contains("@") || f.signature.name.text.contains("$") {
         continue
       }
@@ -229,10 +295,31 @@ pub fn module_info(entries: Array[(String, String)]) -> (Bool, String) {
     }
     for imp in program.impls {
       for m in imp.methods {
-        for label in m.signature.effect_row.labels {
-          mod_effects = mod_effects.insert(label.text)
-          all_effects = all_effects.insert(label.text)
-        }
+        labels = labels.concat(m.signature.effect_row.labels)
+      }
+    }
+    for label in labels {
+      let found = expand_label(programs, modules, index, label.text, Set.new())
+      for e in found.labels {
+        mod_effects = mod_effects.insert(e)
+        all_effects = all_effects.insert(e)
+      }
+      for l in found.foreign { foreign = foreign.insert(l) }
+    }
+    // What another package needs to expand a label that it imports from here.
+    let mut groups: Array[String] = []
+    let group = fn(name: String) {
+      let found = expand_label(programs, modules, index, name, Set.new())
+      if found.labels == [name] && found.foreign.is_empty() { None } else { Some("{\"name\":" + quote(name) + ",\"effects\":" + names(found.labels) + ",\"foreignEffects\":" + names(found.foreign) + "}") }
+    }
+    for e in program.groups {
+      let public = is_public(e.visibility)
+      let kind = if e.alias.is_some() { "effect-group" } else if e.single { "operation" } else { "effect" }
+      value_names = value_names.push(e.name.text)
+      if public {
+        let (a, b) = unspecialize_range(sites, e.name.span.start, e.name.span.end, limit)
+        pub_values = pub_values.push(item_json(e.name.text, kind, a, b))
+        if e.alias.is_some() { if let Some(g) = group(e.name.text) { groups = groups.push(g) } }
       }
     }
     for op in program.operations {
@@ -256,6 +343,7 @@ pub fn module_info(entries: Array[(String, String)]) -> (Bool, String) {
         for n in imp.names {
           let (a, b) = unspecialize_range(sites, n.span.start, n.span.end, limit)
           pub_values = pub_values.push(item_json(n.text, "reexport", a, b))
+          if let Some(g) = group(n.text) { groups = groups.push(g) }
         }
       }
     }
@@ -272,7 +360,7 @@ pub fn module_info(entries: Array[(String, String)]) -> (Bool, String) {
       None => "null",
     }
     let effects_json = list(sorted_set(mod_effects).iter().map(quote).collect())
-    let entry_json = "{\"path\":" + quote(path) + ",\"moduleName\":" + mod_name + ",\"publicTypes\":" + list(pub_types) + ",\"publicValues\":" + list(pub_values) + ",\"publicMacros\":" + list(pub_macros) + ",\"types\":" + list(type_names.iter().map(quote).collect()) + ",\"values\":" + list(value_names.iter().map(quote).collect()) + ",\"macros\":" + list(macro_names.iter().map(quote).collect()) + ",\"declaredEffects\":" + effects_json + "}"
+    let entry_json = "{\"path\":" + quote(path) + ",\"moduleName\":" + mod_name + ",\"publicTypes\":" + list(pub_types) + ",\"publicValues\":" + list(pub_values) + ",\"publicMacros\":" + list(pub_macros) + ",\"types\":" + list(type_names.iter().map(quote).collect()) + ",\"values\":" + list(value_names.iter().map(quote).collect()) + ",\"macros\":" + list(macro_names.iter().map(quote).collect()) + ",\"declaredEffects\":" + effects_json + (if foreign.is_empty() { "" } else { ",\"foreignEffects\":" + list(sorted_set(foreign).iter().map(quote).collect()) }) + (if groups.is_empty() { "" } else { ",\"effectGroups\":" + list(groups) }) + "}"
     rendered_modules = rendered_modules.push(entry_json)
   }
   let all_effects_json = list(sorted_set(all_effects).iter().map(quote).collect())
@@ -542,9 +630,7 @@ fn decl_range_from_cst(p: Program, kind: String, name_span: Span) -> (Int, Int) 
 }
 
 fn fn_effects(f: Function) -> Array[String] {
-  let mut out: Set[String] = Set.new()
-  for label in f.signature.effect_row.labels { out = out.insert(label.text) }
-  sorted_set(out)
+  ast.label_texts(f.signature.effect_row)
 }
 
 fn extract_symbols(
@@ -644,6 +730,17 @@ fn extract_symbols(
       let vis = p.effect_visibility.get(op.name.text).unwrap_or(Visibility.Private)
       let sig_text = type_by_loc.get(resolve.packed(raw_sel)).unwrap_or("")
       syms = syms.push(AnalysisSymbol { name: op.name.text, kind: "operation", visibility: visibility_name(vis), file: req_file, range: sel, selection: sel, signature: sig_text, effect_labels: [] })
+    }
+    for e in p.groups {
+      let sel = match map_loc(mapper, resolve.at(md.file, e.name.span)) { Some(l) => l, None => continue }
+      let kind = if e.alias.is_some() { "effect-group" } else if e.single { "operation" } else { "effect" }
+      let labels = match e.alias { Some(row) => ast.label_texts(row), None => [] }
+      syms = syms.push(AnalysisSymbol { name: e.name.text, kind, visibility: visibility_name(e.visibility), file: req_file, range: sel, selection: sel, signature: "", effect_labels: labels })
+      if e.single { continue }
+      for op in e.members {
+        let msel = match map_loc(mapper, resolve.at(md.file, op.name.span)) { Some(l) => l, None => continue }
+        syms = syms.push(AnalysisSymbol { name: op.name.text, kind: "operation", visibility: visibility_name(e.visibility), file: req_file, range: msel, selection: msel, signature: "", effect_labels: [] })
+      }
     }
     for imp in p.impls {
       if imp.derived { continue }
@@ -1202,4 +1299,14 @@ fn analysis_returns_versioned_metadata_fixes_and_rejects_empty() {
   assert !ok_empty
   assert json_empty.contains("\"files\":[]")
   assert json_empty.contains("\"span\":null")
+}
+
+@test
+fn analysis_shows_effect_groups_as_written() {
+  let src = "effect Cell[T] {\n  fn get() -> T\n}\neffect group All[T] = { Network, Cell[fn(T, (Int, U8)) -> Option[T] effects { Clock }] }\nfn all() effects { All[Int], Cell[Array[Int]] } {}\nfn main() {}\n"
+  let (ok, json) = analysis(1, 1, [("@", "main.shiki", src)])
+  assert ok
+  assert json.contains("\"name\":\"All\",\"kind\":\"effect-group\"")
+  assert json.contains("\"effects\":[\"Cell[fn(T, (Int, U8)) -> Option[T] effects { Clock }]\",\"Network\"]")
+  assert json.contains("\"effects\":[\"All[Int]\",\"Cell[Array[Int]]\"]")
 }

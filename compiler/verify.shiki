@@ -21,6 +21,7 @@ pub enum Declaration {
   Module(Int),
   Trait(Int),
   Operation(Int),
+  Group(Int),
   Adt(Int),
 }
 
@@ -50,6 +51,15 @@ pub enum ViolationKind {
   UnknownTrait(Int),
   UnknownEffect(Int),
   HostOperationHandled(Int),
+  // ADR 0398. A group that is no range of declared user operations of its
+  // own, a handler of one operation of a group, and the clauses of a group
+  // handler: one outside the group or out of order, twice, or absent.
+  UnknownGroup(Int),
+  InvalidGroup(Int),
+  PartialHandler(Int),
+  InvalidClause(Int),
+  DuplicateClause(Int),
+  MissingClause(Int),
   UnknownVariant(Int),
   UnknownField(Int),
   SpanOutOfRange,
@@ -252,6 +262,18 @@ fn check_declarations(p: ir.Program) -> Array[Violation] {
         }
       },
       None => {},
+    }
+  }
+  let mut from = 0
+  for (i, g) in p.groups.iter().enumerate() {
+    let d = Declaration.Group(i)
+    out = out.concat(span_check(p, d, g.item.span))
+    // Groups follow each other, so none shares an operation. The next group
+    // starts after the end of this one, which can be out of range.
+    let after = from
+    from = if g.first > p.operations.len() || g.count > p.operations.len() { p.operations.len() + 1 } else { g.first + g.count }
+    if g.count < 1 || g.first < after || g.first > p.operations.len() - g.count || p.operations[g.first..<g.first + g.count].iter().any(fn(o: ir.Operation) { o.signature.is_none() }) {
+      out = out.push(at_declaration(d, g.item.span, ViolationKind.InvalidGroup(i)))
     }
   }
   for (i, adt) in p.adts.iter().enumerate() {
@@ -473,6 +495,7 @@ fn is_call_or_perform(op: ir.Op) -> Bool {
   match op {
     ir.Op.Call(_, _, _) => true,
     ir.Op.Perform(_, _) => true,
+    ir.Op.HandleGroup(_, _, _) => true,
     _ => false,
   }
 }
@@ -730,6 +753,45 @@ fn performed(c: Check, op: Int) -> Array[Report] {
     rs.concat(declared_by_caller(c, op))
   } else {
     rs
+  }
+}
+
+// The body of a handler for the operations `first..first + count`. The caller
+// needs every other operation of its row.
+fn handled_body(c: Check, b: Int, position: Int, v: Int, t: ir.Ty, r: Option[Int], first: Int, count: Int) -> Array[Report] {
+  let (found, reports) = use_value(c, b, position, v)
+  match found {
+    Some(ir.Ty.Function(params, res, row)) => {
+      let mut out = reports.concat(arity(r, 0, params.len())).concat(same(r, res, t))
+      for op in ir.ascending(row.operations) {
+        if op < first || op - first >= count { out = out.concat(declared_by_caller(c, op)) }
+      }
+      out
+    },
+    Some(other) => reports.concat(shape(Some(v), "function", other)),
+    None => reports,
+  }
+}
+
+// A clause has the signature of its operation. It runs without the handler,
+// so the caller needs its whole row.
+fn handler_clause(c: Check, b: Int, position: Int, v: Int, sig: Option[(Array[ir.Ty], ir.Ty)]) -> Array[Report] {
+  let (found, reports) = use_value(c, b, position, v)
+  match found {
+    Some(ir.Ty.Function(params, res, row)) => {
+      let mut out = reports
+      if let Some((expected, ret)) = sig {
+        out = out.concat(arity(Some(v), expected.len(), params.len()))
+        if expected.len() == params.len() {
+          for (i, a) in expected.iter().enumerate() { out = out.concat(same(Some(v), a, params[i])) }
+        }
+        out = out.concat(same(Some(v), ret, res))
+      }
+      for op in ir.ascending(row.operations) { out = out.concat(declared_by_caller(c, op)) }
+      out
+    },
+    Some(other) => reports.concat(shape(Some(v), "function", other)),
+    None => reports,
   }
 }
 
@@ -1293,38 +1355,34 @@ fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -
       if known && sig.is_none() {
         out = out.concat(report(None, ViolationKind.HostOperationHandled(e)))
       }
-      for (v, is_body) in [(body, true), (handler, false)] {
-        let (found, rs) = use_value(c, b, position, v)
-        out = out.concat(rs)
-        match found {
-          Some(ir.Ty.Function(params, res, row)) => {
-            if is_body {
-              out = out.concat(arity(r, 0, params.len())).concat(same(r, res, t))
-            } else {
-              match sig {
-                Some((expected, ret)) => {
-                  out = out.concat(arity(Some(v), expected.len(), params.len()))
-                  if expected.len() == params.len() {
-                    for (i, a) in expected.iter().enumerate() {
-                      out = out.concat(same(Some(v), a, params[i]))
-                    }
-                  }
-                  out = out.concat(same(Some(v), ret, res))
-                },
-                None => {},
-              }
-            }
-            for op in ir.ascending(row.operations) {
-              if !is_body || op != e {
-                out = out.concat(declared_by_caller(c, op))
-              }
-            }
-          },
-          Some(other) => {
-            out = out.concat(shape(Some(v), "function", other))
-          },
-          None => {},
+      if known && ir.group_of(c.program, e).is_some() {
+        out = out.concat(report(None, ViolationKind.PartialHandler(e)))
+      }
+      out.concat(handled_body(c, b, position, body, t, r, e, 1)).concat(handler_clause(c, b, position, handler, sig))
+    },
+    ir.Op.HandleGroup(g, body, clauses) => {
+      let group = match c.program.groups.get(g) {
+        Some(group) => group,
+        None => return report(None, ViolationKind.UnknownGroup(g)).concat(uses(c, b, position, [body].concat(clauses.iter().map(fn(x: (Int, Int)) { x.1 }).collect()))),
+      }
+      let mut out = handled_body(c, b, position, body, t, r, group.first, group.count)
+      let mut seen: Set[Int] = Set.new()
+      let mut last = -1
+      for (op, v) in clauses {
+        let member = op >= group.first && op - group.first < group.count
+        if member && seen.contains(op) {
+          out = out.concat(report(Some(v), ViolationKind.DuplicateClause(op)))
+        } else if !member || op < last {
+          out = out.concat(report(Some(v), ViolationKind.InvalidClause(op)))
         }
+        seen = seen.insert(op)
+        last = op
+        out = out.concat(handler_clause(c, b, position, v, if member && ir.below(op, c.program.operations.len()) { c.program.operations[op].signature } else { None }))
+      }
+      // `check_declarations` reports a group that ends out of range.
+      let end = if group.first > c.program.operations.len() - group.count { group.first } else { group.first + group.count }
+      for op in group.first..<end {
+        if !seen.contains(op) { out = out.concat(report(None, ViolationKind.MissingClause(op))) }
       }
       out
     },
@@ -2168,14 +2226,15 @@ fn optional(x: Option[Int]) -> Int {
   }
 }
 
-// None before Some, then Module < Trait < Operation < Adt, by index.
+// None before Some, then Module < Trait < Operation < Group < Adt, by index.
 fn declaration_key(d: Option[Declaration]) -> Array[Int] {
   match d {
     None => [-1, 0],
     Some(Declaration.Module(i)) => [0, i],
     Some(Declaration.Trait(i)) => [1, i],
     Some(Declaration.Operation(i)) => [2, i],
-    Some(Declaration.Adt(i)) => [3, i],
+    Some(Declaration.Group(i)) => [3, i],
+    Some(Declaration.Adt(i)) => [4, i],
   }
 }
 
@@ -2356,6 +2415,7 @@ pub fn operands(op: ir.Op) -> Array[Int] {
       }
     },
     ir.Op.Handle(_, body, handler) => [body, handler],
+    ir.Op.HandleGroup(_, body, clauses) => [body].concat(clauses.iter().map(fn(x: (Int, Int)) { x.1 }).collect()),
     ir.Op.Perform(_, vs) => vs,
     ir.Op.Variant(_, vs) => vs,
     ir.Op.Array(vs) => vs,
@@ -2566,6 +2626,12 @@ pub fn kind_text(k: ViolationKind) -> String {
     ViolationKind.UnknownFunction(f) => "UnknownFunction(f" + ir.index_text(f) + ")",
     ViolationKind.UnknownAdt(a) => "UnknownAdt(a" + ir.index_text(a) + ")",
     ViolationKind.UnknownTrait(t) => "UnknownTrait(tr" + ir.index_text(t) + ")",
+    ViolationKind.UnknownGroup(g) => "UnknownGroup(g" + ir.index_text(g) + ")",
+    ViolationKind.InvalidGroup(g) => "InvalidGroup(g" + ir.index_text(g) + ")",
+    ViolationKind.PartialHandler(e) => "PartialHandler(e" + ir.index_text(e) + ")",
+    ViolationKind.InvalidClause(e) => "InvalidClause(e" + ir.index_text(e) + ")",
+    ViolationKind.DuplicateClause(e) => "DuplicateClause(e" + ir.index_text(e) + ")",
+    ViolationKind.MissingClause(e) => "MissingClause(e" + ir.index_text(e) + ")",
     ViolationKind.HostOperationHandled(e) => "HostOperationHandled(e" + ir.index_text(e) + ")",
     ViolationKind.UnknownEffect(e) => "UnknownEffect(e" + ir.index_text(e) + ")",
     ViolationKind.UnknownVariant(v) => "UnknownVariant(#" + ir.index_text(v) + ")",
@@ -2597,6 +2663,7 @@ pub fn violation_text(v: Violation) -> String {
     Some(Declaration.Module(i)) => "m" + i.to_string(),
     Some(Declaration.Trait(i)) => "tr" + i.to_string(),
     Some(Declaration.Operation(i)) => "e" + i.to_string(),
+    Some(Declaration.Group(i)) => "g" + i.to_string(),
     Some(Declaration.Adt(i)) => "a" + i.to_string(),
   }
   let parts = [or_dash("f", v.function), declaration, or_dash("b", v.block), or_dash("i", v.index), or_dash("v", v.value), dump.span(v.span), kind_text(v.kind)]
@@ -2709,8 +2776,28 @@ pub fn describe(text: String) -> Array[String] {
 }
 
 @test
+fn a_group_handler_covers_every_operation_once() {
+  let head = "shiki-core v1 sources 1\nmodule m0 \"main\" @0:0..0\neffect e0 \"Ask\"() -> Unit @0:0..0\neffect e1 \"S.get\"() -> Unit @0:0..0\neffect e2 \"S.put\"() -> Unit @0:0..0\ngroup g0 \"S\" e1 2 @0:0..0\n"
+  let handled = fn(clause: String, caller: String, handler: String) {
+    let start = "fn f0 m0 \"f\" @0:0..6 -> Unit !{" + caller + "}\n"
+    let params = "  param 0 \"b\" @0:0..0: fn() -> Unit !{e1, e2}\n  param 1 \"c\" @0:0..0: fn() -> Unit !{" + clause + "}\n"
+    let defs = "  b0 @0:0..5\n    v0: fn() -> Unit !{e1, e2} = param @0:0..0\n    v1: fn() -> Unit !{" + clause + "} = param @0:0..0\n"
+    report_lines(ir.read(head + start + params + defs + "    v2: Unit = " + handler + " [effect] @0:0..5\n    return v2 @0:0..5\nend f0\n").unwrap())
+  }
+  let both = "handle_group g0(v0, e1 v1, e2 v1)"
+  assert handled("", "", both) == ["ok"]
+  // The residual row keeps what each clause performs, a sibling included.
+  assert handled("e0", "e0", both) == ["ok"]
+  assert handled("e0", "", both) == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e0)", "f0 - b0 i0 - @0:0..5 UndeclaredEffect(e0)"]
+  assert handled("e2", "", both) == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e2)", "f0 - b0 i0 - @0:0..5 UndeclaredEffect(e2)"]
+  assert handled("", "", "handle_group g0(v0, e1 v1)") != ["ok"]
+  assert handled("", "", "handle_group g0(v0, e1 v1, e1 v1)") != ["ok"]
+  assert handled("", "e2", "handle e1(v0, v1)") != ["ok"]
+}
+
+@test
 fn scientific_shape_contracts() {
-  let p = ir.Program { source_file_count: 0, modules: [], traits: [], operations: [], adts: [], functions: [] }
+  let p = ir.Program { source_file_count: 0, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
   let x = ir.Ty.Tensor("F32", [2, 3])
   let y = ir.Ty.Tensor("F32", [3, 2])
   assert scientific(p, "tensor.matmul", [x, y], ir.Ty.Tensor("F32", [2, 2]))

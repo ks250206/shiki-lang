@@ -37,7 +37,24 @@ pub struct ModuleInfoEntry {
     pub types: Vec<String>,
     pub values: Vec<String>,
     pub macros: Vec<String>,
+    /// Effect groups are expanded (ADR 0398), so a group of `Network` lists
+    /// `Network`.
     pub declared_effects: Vec<String>,
+    /// Declared effects `module::Name` that the request has no module for.
+    /// Each may be an effect group of another package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_effects: Vec<String>,
+    /// The public effect groups, and the exports that may be one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effect_groups: Vec<ModuleInfoEffectGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModuleInfoEffectGroup {
+    pub name: String,
+    pub effects: Vec<String>,
+    pub foreign_effects: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

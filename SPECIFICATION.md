@@ -78,7 +78,8 @@ name_list     = "{", ident, { ",", ident }, [ "," ], "}" ;
 path          = ident, { ".", ident } ;
 declaration   = { attribute }, [ "pub" ],
                 ( fn_decl | struct_decl | enum_decl | type_decl
-                | trait_decl | impl_decl | const_decl | theorem_decl ) ;
+                | trait_decl | impl_decl | const_decl | theorem_decl
+                | effect_decl ) ;
 attribute     = "@", ident, [ "(", args, ")" ] ;
 fn_decl       = [ "async" | "ghost" | "lemma" ], "fn", ident, [ generics ],
                 "(", [ params ], ")", [ "->", type ],
@@ -87,7 +88,13 @@ generics      = "[", generic, { ",", generic }, "]" ;
 generic       = ident, [ ":", type ] ;
 params        = param, { ",", param }, [ "," ] ;
 param         = [ "local" ], ( ident | single_pattern ), ":", type, [ "=", expr ] ;   (* local は文脈キーワード *)
-effect_clause = "effects", "{", [ path, { ",", path }, [ "|", ident ] ], "}" ;
+effect_clause = "effects", effect_row ;
+effect_row    = "{", [ effect, { ",", effect }, [ "|", ident ] ], "}" ;
+effect        = path, [ "[", type, { ",", type }, "]" ] ;
+effect_decl   = "effect", ident, [ generics ], "(", [ params ], ")", [ "->", type ], sep
+              | "effect", ident, [ generics ], "{", { operation, sep }, "}"
+              | "effect", "group", ident, [ generics ], "=", effect_row ;   (* 静的別名。行変数は書けない *)
+operation     = "fn", ident, "(", [ params ], ")", [ "->", type ] ;
 contract      = ( "requires" | "ensures" | "decreases" ), expr, sep
               | "modifies", path, { ",", path }, sep ;
 struct_decl   = "struct", ident, [ generics ],
@@ -1064,6 +1071,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | --- | --- |
 | [ADR 0389](specification/0389-requires-stage2-routing-and-diagnostics.md) | パッケージ全体の `requires_stage2` 二段階判定と Stage 2 診断抜け補完（小さい M0） |
 | [ADR 0390](specification/0390-stage2-versioned-query-api-and-bundle-effects.md) | Stage 2 の版管理された問い合わせ API（`module-info` / `analysis`）と `Bundle::effects` 移行 |
+| [ADR 0398](specification/0398-generic-effects-and-effect-groups.md) | ジェネリックエフェクトとエフェクトグループ（静的別名・単相化 ID・同期グループハンドラー） |
 
 ## 15. 保留事項
 

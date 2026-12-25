@@ -225,6 +225,9 @@ pub enum Op {
   Call(Callee, Array[Int], Effects),
   Handle(Int, Int, Int),
   Perform(Int, Array[Int]),
+  // The group, the body, and one (operation, clause) pair for each operation
+  // of the group in ascending order (ADR 0398).
+  HandleGroup(Int, Int, Array[(Int, Int)]),
   // (field, value) pairs in written order.
   Record(Array[(Int, Int)]),
   Field(Int, Int),
@@ -320,11 +323,29 @@ pub struct Operation {
   pub signature: Option[(Array[Ty], Ty)],
 }
 
+// The operations `first..first + count` of one closed instance of an effect
+// group (ADR 0398). The number of a group is its index in the program.
+pub struct Group {
+  pub item: Named,
+  pub first: Int,
+  pub count: Int,
+}
+
+// The group that the operation `op` belongs to.
+pub fn group_of(p: Program, op: Int) -> Option[Int] {
+  for (i, g) in p.groups.iter().enumerate() { if op >= g.first && op - g.first < g.count {
+    return Some(i)
+  }
+  }
+  None
+}
+
 pub struct Program {
   pub source_file_count: Int,
   pub modules: Array[Named],
   pub traits: Array[Named],
   pub operations: Array[Operation],
+  pub groups: Array[Group],
   pub adts: Array[Adt],
   pub functions: Array[Function],
 }
@@ -341,7 +362,7 @@ pub enum Behavior {
 // `Op::behavior`, the conservative upper bound.
 pub fn behavior(op: Op) -> Behavior {
   match op {
-    Op.Handle(_, _, _) => Behavior.Effect,
+    Op.Handle(_, _, _) | Op.HandleGroup(_, _, _) => Behavior.Effect,
     Op.Perform(_, _) => Behavior.Effect,
     Op.Call(_, _, r) => {
       if r.tail.is_some() || !r.operations.is_empty() {
@@ -1163,6 +1184,18 @@ fn op(ts: Array[Tok], i: Int) -> Result[(Op, Int), String] {
     let i = sym(ts, i, "(")?
     let (body, handler, i) = two_values(ts, i)?
     return Ok((Op.Handle(e, body, handler), sym(ts, i, ")")?))
+  } else if w == "handle_group" {
+    let (g, i) = indexed(ts, i, "g")?
+    let (body, i) = indexed(ts, sym(ts, i, "(")?, "v")?
+    let mut i = i
+    let mut clauses: Array[(Int, Int)] = []
+    while !is_sym(ts, i, ")") {
+      let (e, j) = indexed(ts, sym(ts, i, ",")?, "e")?
+      let (v, j) = indexed(ts, j, "v")?
+      clauses = clauses.push((e, v))
+      i = j
+    }
+    return Ok((Op.HandleGroup(g, body, clauses), i + 1))
   } else if w == "perform" || w == "environment" {
     let (id, i) = indexed(ts, i, if w == "perform" { "e" } else { "f" })?
     let i = sym(ts, i, "(")?
@@ -1364,6 +1397,16 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
     } else {
       r.program.operations = r.program.operations.push(Operation { item, signature })
     }
+    return Ok(r)
+  }
+  if head == "group" {
+    let i = indexed_at(ts, i, "g", r.program.groups.len())?
+    let (name, i) = text(ts, i)?
+    let (first, i) = indexed(ts, i, "e")?
+    let (count, i) = number(ts, i)?
+    let (at, i) = span(ts, i)?
+    done(ts, i)?
+    r.program.groups = r.program.groups.push(Group { item: Named { name, span: at }, first, count })
     return Ok(r)
   }
   if head == "record" || head == "enum" {
@@ -1638,7 +1681,7 @@ pub fn read(text: String) -> Result[Program, String] {
     Ok((n, _)) => n,
     Err(e) => return Err("line 1: " + e),
   }
-  let empty = Program { source_file_count: count, modules: [], traits: [], operations: [], adts: [], functions: [] }
+  let empty = Program { source_file_count: count, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
   let mut r = Reader { program: empty, adt: None, function: None, block: None }
   for n in 1..<lines.len() - 1 {
     let result = match tokens(lines[n]) {

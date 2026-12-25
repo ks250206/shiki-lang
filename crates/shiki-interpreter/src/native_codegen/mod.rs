@@ -941,7 +941,7 @@ fn check_with(
             }
             for i in &b.instructions {
                 match &i.op {
-                    Op::Call { .. } | Op::Handle(..) => count += 1,
+                    Op::Call { .. } | Op::Handle(..) | Op::HandleGroup(..) => count += 1,
                     Op::Perform(op, _) if scoped_operation(&program.program().operations[op.0]) => {
                         count += 1
                     }

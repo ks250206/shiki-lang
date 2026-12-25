@@ -135,6 +135,8 @@ pub struct Globals {
   pub instances: Map[String, Array[ast.Impl]],
   // The effect operations of each module. See `operation`.
   pub operations: Map[String, ast.Prototype],
+  // The effect groups and generic effects of each module. See `group`.
+  pub groups: Map[String, ast.EffectGroup],
   pub functions: Map[String, FnSig],
   pub records: Map[String, Record],
   pub enums: Map[String, EnumInfo],
@@ -251,6 +253,7 @@ fn declared_names(p: Program) -> Array[Name] {
   }
   for c in p.consts { out = out.push(c.name) }
   for op in p.operations { out = out.push(op.name) }
+  for e in p.groups { out = out.push(e.name) }
   out
 }
 
@@ -432,6 +435,144 @@ fn imported(l: Loader, aliases: Map[String, String], selected: Map[String, Strin
 
 fn imports_effect(l: Loader, aliases: Map[String, String], selected: Map[String, String], text: String) -> Bool {
   imported(l, aliases, selected, text).is_some_and(fn(found: (Module, String)) { found.0.program.effect_visibility.contains_key(found.1) })
+}
+
+// ADR 0398. The effect group or generic effect that `text` names.
+fn group_named(l: Loader, program: Program, aliases: Map[String, String], selected: Map[String, String], text: String) -> Option[ast.EffectGroup] {
+  let declares = fn(p: Program, raw: String) {
+    let mut found: Option[ast.EffectGroup] = None
+    for e in p.groups { if e.name.text == raw { found = Some(e) } }
+    found
+  }
+  match imported(l, aliases, selected, text) {
+    Some((home, raw)) => declares(home.program, raw),
+    None => declares(program, text),
+  }
+}
+
+// The type that an expression in brackets spells, as in `Store[Array[Int]]`.
+fn spelled_type(arena: Array[ast.Expr], id: Int, inner: Bool) -> Option[TypeExpr] {
+  let e = arena[id]
+  let typed = fn(n: Name) { n.text.split("::").last().unwrap().chars().first().is_some_and(fn(c: Char) { c.is_uppercase() }) }
+  match e.kind {
+    Syntax.Annotation(t) => Some(t),
+    Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(v))) if inner => Some(TypeExpr { span: e.span, kind: TypeKind.Const(Name { text: v.to_string(), span: e.span }) }),
+    Syntax.Expr(ExprKind.Var(n)) if typed(n) => Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, []) }),
+    Syntax.Expr(ExprKind.Index) => match arena[e.children[0]].kind {
+      Syntax.Expr(ExprKind.Var(n)) if typed(n) => match spelled_types(arena, e.children[1], true) {
+        Ok(args) => Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, args) }),
+        Err(_) => None,
+      },
+      _ => None,
+    },
+    Syntax.Expr(ExprKind.Tuple) if e.children.len() > 1 => {
+      let mut items: Array[TypeExpr] = []
+      for c in e.children { items = items.push(spelled_type(arena, c, false)?) }
+      Some(TypeExpr { span: e.span, kind: TypeKind.Tuple(items) })
+    },
+    _ => None,
+  }
+}
+
+// The types of a bracket, or the first expression that spells none.
+fn spelled_types(arena: Array[ast.Expr], id: Int, inner: Bool) -> Result[Array[TypeExpr], Int] {
+  let items = match arena[id].kind {
+    Syntax.Expr(ExprKind.Call(n)) if n.text == "@type_arguments" => arena[id].children,
+    _ => [id],
+  }
+  let mut out: Array[TypeExpr] = []
+  for c in items { out = out.push(match spelled_type(arena, c, inner) { Some(t) => t, None => return Err(c) }) }
+  Ok(out)
+}
+
+fn suggestion(word: String, known: Array[String]) -> String {
+  match suggest.closest(word, known) { Some(c) => "; did you mean '" + c + "'?", None => "" }
+}
+
+// `Store[Int].get()` performs `Store.get`, `Store[Int].handle(body, clauses)`
+// handles the effect, and `Ask[Int]()` performs a generic operation. Their
+// first children are the written type arguments, for a handler after the
+// effect itself.
+fn group_use(l: Loader, file: Int, program: Program, aliases: Map[String, String], selected: Map[String, String], arena: Array[ast.Expr], index: Int) -> Result[Option[Array[ast.Expr]], Problem] {
+  let node = arena[index]
+  let c = node.children
+  let (callee, method) = match node.kind {
+    Syntax.Expr(ExprKind.Call(n)) => (n, false),
+    Syntax.Expr(ExprKind.Perform(n)) => (n, false),
+    Syntax.Expr(ExprKind.Method(n)) => (n, true),
+    Syntax.Expr(ExprKind.Handle(n)) => (n, true),
+    _ => return Ok(None),
+  }
+  let receiver = if method { arena[c[0]] } else { node }
+  let (owner, bracket) = if !method {
+    (Name { text: callee.text.split_once(".").unwrap_or((callee.text, "")).0, ..callee }, None)
+  } else {
+    match receiver.kind {
+      Syntax.Expr(ExprKind.Var(n)) => (n, None),
+      Syntax.Expr(ExprKind.Index) => match arena[receiver.children[0]].kind {
+        Syntax.Expr(ExprKind.Var(n)) => (n, Some(receiver.children[1])),
+        _ => return Ok(None),
+      },
+      _ => return Ok(None),
+    }
+  }
+  let found = match group_named(l, program, aliases, selected, owner.text) { Some(e) => e, None => return Ok(None) }
+  let shown = owner.text.replace("::", ".")
+  let site = at(file, callee.span)
+  if found.alias.is_some() {
+    return Err(problem("SHK-E001", site, "effect group '" + shown + "' only names other effects; perform or handle one of them"))
+  }
+  let mut out = arena
+  let mut written: Array[Int] = []
+  if let Some(id) = bracket {
+    let args = match spelled_types(arena, id, false) {
+      Ok(args) => args,
+      Err(bad) => return Err(problem("SHK-T002", at(file, arena[bad].span), "expected a type argument of effect '" + shown + "'")),
+    }
+    for t in args {
+      written = written.push(out.len())
+      out = out.push(ast.Expr { span: t.span, kind: Syntax.Annotation(t), children: [] })
+    }
+  }
+  let rest = if method { c[1..<c.len()] } else { c }
+  let member = if method { callee.text } else { callee.text.split_once(".").unwrap_or(("", "")).1 }
+  if member == "handle" && method {
+    let mut rest = rest
+    if !found.single && rest.len() == 2 {
+      // `{ get }` and `{}` are blocks to the parser.
+      let block = out[rest[1]]
+      let keys = match block.kind {
+        Syntax.Expr(ExprKind.Block) if block.children.is_empty() => Some([]),
+        Syntax.Expr(ExprKind.Block) if block.children.len() == 1 => match out[block.children[0]].kind {
+          Syntax.Expr(ExprKind.Var(n)) => Some([n.text]),
+          _ => None,
+        },
+        _ => None,
+      }
+      if let Some(keys) = keys { out[rest[1]] = ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, [], Name { text: ast.CLAUSES, span: block.span }, keys)), ..block } }
+    }
+    let effect = out.len()
+    out = out.push(ast.Expr { span: owner.span, kind: Syntax.Expr(ExprKind.Var(owner)), children: [] })
+    out[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Handle(callee)), children: [effect].concat(written).concat(rest), ..node }
+    return Ok(Some(out))
+  }
+  let known: Array[String] = found.members.iter().map(fn(p: ast.Prototype) { p.name.text }).collect()
+  let name = if found.single {
+    if !member.is_empty() {
+      return Err(problem("SHK-E001", site, "effect '" + shown + "' is one operation; perform it as " + shown + "[...](...)"))
+    }
+    owner
+  } else {
+    if member.is_empty() {
+      return Err(problem("SHK-E001", site, "effect '" + shown + "' has several operations; perform one of them: " + known.iter().map(fn(k: String) { shown + "." + k }).collect().join(", ")))
+    }
+    if !known.contains(member) {
+      return Err(problem("SHK-E001", site, "effect '" + shown + "' has no operation '" + member + "'" + suggestion(member, known)))
+    }
+    Name { text: owner.text + "." + member, span: Span { start: owner.span.start, end: callee.span.end } }
+  }
+  out[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Perform(name)), children: written.concat(rest), ..node }
+  Ok(Some(out))
 }
 
 // `geo.Pt` when module `geo` (or a `pub import` target) declares a positional
@@ -819,6 +960,11 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       }
       continue
     }
+    if let Some(next) = group_use(l, file, program, aliases, selected, arena, index)? {
+      if let Syntax.Expr(ExprKind.Handle(_)) = next[index].kind { type_position_nodes = type_position_nodes.insert(next[index].children[0]) }
+      arena = next
+      continue
+    }
     // `Ask(1)`, `a.Ask(1)` and `Ask.handle(...)` of an imported effect.
     let performed = match node.kind {
       Syntax.Expr(ExprKind.Call(n)) if imports_effect(l, aliases, selected, n.text) => Some((ExprKind.Perform(n), false)),
@@ -1011,7 +1157,10 @@ fn linked(l: Loader, file: Int, n: Name, kind: String) -> Result[Unit, Problem] 
 fn linked_row(l: Loader, file: Int, row: ast.Effects) -> Result[Unit, Problem] {
   let m = module_at(l, file)
   let mut seen: Set[String] = Set.new()
-  for n in row.labels {
+  for i in 0..<row.labels.len() {
+    let n = row.labels[i]
+    let args = ast.label_arguments(row, i)
+    for t in args { linked_type(l, file, t)? }
     let mut key = n.text
     if !parser.builtin_effect(n.text) && !m.program.effect_visibility.contains_key(n.text) {
       if n.text.contains("::") { linked(l, file, n, "effect")? }
@@ -1024,7 +1173,8 @@ fn linked_row(l: Loader, file: Int, row: ast.Effects) -> Result[Unit, Problem] {
         },
       }
     }
-    if seen.contains(key) {
+    // Two instances of one generic effect are compared by their types later.
+    if args.is_empty() && seen.contains(key) {
       return Err(problem("SHK-E001", at(file, n.span), "duplicate effect"))
     }
     seen = seen.insert(key)
@@ -1174,7 +1324,7 @@ fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: 
   match e.kind {
     Syntax.Expr(ExprKind.Var(n)) => if !shadowed_alias(locals, n) { linked(l, file, n, "value")? },
     Syntax.Expr(ExprKind.Call(n)) => if !shadowed_alias(locals, n) { linked(l, file, n, "value")? },
-    Syntax.Expr(ExprKind.Perform(n)) => linked(l, file, n, "value")?,
+    Syntax.Expr(ExprKind.Perform(n)) => linked(l, file, Name { text: owner_of(n.text), ..n }, "value")?,
     Syntax.Expr(ExprKind.Record(_, args, n, _)) => {
       linked(l, file, n, "type")?
       for a in args { linked_type(l, file, a)? }
@@ -1326,6 +1476,10 @@ fn link(l: Loader, file: Int) -> Result[Unit, Problem] {
   }
   for a in p.aliases { linked_type(l, file, a.target)? }
   for op in p.operations { linked_prototype(l, file, op)? }
+  for e in p.groups {
+    for op in e.members { linked_prototype(l, file, op)? }
+    if let Some(row) = e.alias { linked_row(l, file, row)? }
+  }
   for c in p.consts { linked_type(l, file, c.ty)? }
   for t in p.traits {
     for req in t.methods { linked_prototype(l, file, req)? }
@@ -1718,23 +1872,114 @@ pub fn effect_of(g: Globals, m: Int, text: String) -> Option[(Int, ast.Prototype
   match operation(g, home, raw) { Some(op) => Some((home, op)), None => None }
 }
 
-// A label is named after the declaration, like a type, so that `Ask`,
-// `a.Ask` and the `Ask` of the module `a` itself are one effect.
-fn effect_label(g: Globals, m: Int, text: String) -> String {
-  if parser.builtin_effect(text) {
-    return text
+// The module that declares the group or generic effect that `text`, or the
+// owner of the operation `text`, names in `m` (ADR 0398).
+pub fn group_of(g: Globals, m: Int, text: String) -> Option[(Int, ast.EffectGroup)] {
+  if g.groups.is_empty() {
+    return None
   }
-  match effect_of(g, m, text) { Some((home, op)) => g.modules[home].prefix + op.name.text, None => text }
+  let (home, raw) = origin(g, m, owner_of(text))
+  match group(g, home, raw) { Some(e) => Some((home, e)), None => None }
 }
 
-pub fn row_of(g: Globals, m: Int, e: ast.Effects) -> Row {
+// The written type arguments of the effect `n`. They are never inferred.
+pub fn effect_arguments(g: Globals, m: Int, generics: Array[String], n: Name, params: Int, written: Array[TypeExpr]) -> Result[Array[Ty], Problem] {
+  let site = at(g.modules[m].file, n.span)
+  if params != written.len() {
+    let name = owner_of(n.text).replace("::", ".")
+    return Err(problem("SHK-T002", site, if params == 0 { "effect '" + name + "' has no type parameters; remove the type arguments" } else { format("effect '{}' takes {} type argument{}, found {}", name, params, if params == 1 { "" } else { "s" }, written.len()) }))
+  }
+  let mut out: Array[Ty] = []
+  for t in written {
+    if let TypeKind.Named(hole, _) = t.kind {
+      if hole.text == "_" {
+        return Err(problem("SHK-T002", at(g.modules[m].file, t.span), "`_` cannot stand for a type argument of an effect"))
+      }
+    }
+    out = out.push(lower(g, m, generics, t)?)
+  }
+  Ok(out)
+}
+
+// The labels of one written effect. A label is named after the declaration,
+// like a type, so that `Ask`, `a.Ask` and the `Ask` of the module `a` itself
+// are one effect. An effect group stands for the effects it names.
+fn effect_labels(g: Globals, m: Int, generics: Array[String], n: Name, written: Array[TypeExpr], active: Array[String]) -> Result[Array[String], Problem] {
+  if parser.builtin_effect(n.text) {
+    let _ = effect_arguments(g, m, generics, n, 0, written)?
+    return Ok([n.text])
+  }
+  let (home, e) = match group_of(g, m, n.text) {
+    Some(found) => found,
+    None => {
+      let _ = effect_arguments(g, m, generics, n, 0, written)?
+      return Ok([match effect_of(g, m, n.text) { Some((home, op)) => g.modules[home].prefix + op.name.text, None => n.text }])
+    },
+  }
+  let args = effect_arguments(g, m, generics, n, e.generics.len(), written)?
+  let name = g.modules[home].prefix + e.name.text
+  let row = match e.alias { Some(row) => row, None => return Ok([types.effect_label(name, args)]) }
+  if active.contains(name) || active.len() >= 64 {
+    return Err(problem("SHK-E001", at(g.modules[home].file, e.name.span), "effect group '" + e.name.text + "' names itself"))
+  }
+  let params = generic_names(e.generics)
+  let mut out: Array[String] = []
+  for i in 0..<row.labels.len() { out = out.concat(effect_labels(g, home, params, row.labels[i], ast.label_arguments(row, i), active.push(name))?) }
+  Ok(types.substitute_row(Row { labels: out, ..types.pure() }, params, args).labels)
+}
+
+pub fn row_of(g: Globals, m: Int, generics: Array[String], e: ast.Effects) -> Result[Row, Problem] {
   let mut labels: Array[String] = []
-  for n in e.labels { labels = labels.push(effect_label(g, m, n.text)) }
+  for i in 0..<e.labels.len() { labels = labels.concat(effect_labels(g, m, generics, e.labels[i], ast.label_arguments(e, i), [])?) }
   let tail = match e.tail {
     Some(n) => Some(n.text),
     None => None,
   }
-  Row { labels: labels.sorted(), tail, callback: false }
+  Ok(Row { labels: types.label_set(labels), tail, callback: false })
+}
+
+// The type of the operation `op` of the group `e` with the type arguments
+// `args`. Performing it performs the whole effect.
+pub fn member_type(g: Globals, home: Int, e: ast.EffectGroup, op: ast.Prototype, args: Array[Ty]) -> Result[Ty, Problem] {
+  let generics = generic_names(e.generics)
+  let mut params: Array[Ty] = []
+  for p in op.params { params = params.push(lower(g, home, generics, p.annotation.unwrap())?) }
+  let result = match op.result { Some(t) => lower(g, home, generics, t)?, None => Ty.TyUnit }
+  let row = Row { labels: [types.effect_label(g.modules[home].prefix + e.name.text, args)], ..types.pure() }
+  let params = params.iter().map(fn(t: Ty) { types.substitute(t, generics, args) }).collect()
+  Ok(Ty.TyFn(params, types.substitute(result, generics, args), row))
+}
+
+// The declarations of effect groups: distinct names and parameters, known
+// types, and aliases that end.
+fn check_groups(g: Globals, m: Int, names: Set[String]) -> Result[Unit, Problem] {
+  let md = g.modules[m]
+  if md.program.groups.is_empty() {
+    return Ok(())
+  }
+  let mut seen: Set[String] = Set.new()
+  for op in md.program.operations { seen = seen.insert(op.name.text) }
+  for e in md.program.groups {
+    let site = at(md.file, e.name.span)
+    seen = unique(seen, e.name.text, site)?
+    if names.contains(md.prefix + e.name.text) || parser.builtin_effect(e.name.text) {
+      return Err(problem("SHK-N002", site, "'" + e.name.text + "' is already declared"))
+    }
+    check_generics(g, m, names, e.generics)?
+    let params = generic_names(e.generics)
+    let args = params.iter().map(fn(p: String) { Ty.TyParam(p) }).collect()
+    for op in e.members {
+      let mut taken: Set[String] = Set.new()
+      for p in op.params { if p.name.text != "_" { taken = unique(taken, p.name.text, at(md.file, p.name.span))? } }
+      let _ = member_type(g, m, e, op, args)?
+    }
+    if let Some(row) = e.alias {
+      for i in 0..<row.labels.len() {
+        let _ = effect_labels(g, m, params, row.labels[i], ast.label_arguments(row, i), [md.prefix + e.name.text])?
+      }
+    }
+  }
+  Ok(())
 }
 
 fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Option[String] {
@@ -1831,7 +2076,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
     TypeKind.Function(params, result, eff, asynchronous) => {
       let mut out: Array[Ty] = []
       for i in params { out = out.push(lower(g, m, generics, i)?) }
-      let row = row_of(g, m, eff)
+      let row = row_of(g, m, generics, eff)?
       Ok(Ty.TyFn(out, lower(g, m, generics, result)?, Row { callback: asynchronous, ..row }))
     },
     TypeKind.Dyn(bounds) => {
@@ -2098,7 +2343,7 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
     Some(t) => lower(g, m, generics, t)?,
     None => Ty.TyUnit,
   }
-  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(g, m, s.effect_row), asynchronous: s.asynchronous, visibility: f.visibility, function: f })
+  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(g, m, generics, s.effect_row)?, asynchronous: s.asynchronous, visibility: f.visibility, function: f })
 }
 
 // The built-in method table, by method name, and the static functions.
@@ -2263,6 +2508,8 @@ pub fn specializations(g: Globals, home: Int, raw: String) -> Array[ast.Impl] { 
 // The effect operation that module `home` declares as `raw`.
 pub fn operation(g: Globals, home: Int, raw: String) -> Option[ast.Prototype] { g.operations.get(instance_key(home, raw)) }
 
+pub fn group(g: Globals, home: Int, raw: String) -> Option[ast.EffectGroup] { g.groups.get(instance_key(home, raw)) }
+
 fn instance_key(home: Int, raw: String) -> String { home.to_string() + "@" + raw }
 
 // Names resolve through the modules only, so these tables are complete
@@ -2276,6 +2523,7 @@ fn implementation_tables(g: Globals) -> Globals {
   let mut traits: Map[String, Array[(Int, ast.Trait)]] = Map.new()
   let mut instances: Map[String, Array[ast.Impl]] = Map.new()
   let mut operations: Map[String, ast.Prototype] = Map.new()
+  let mut groups: Map[String, ast.EffectGroup] = Map.new()
   for m in 0..<g.modules.len() {
     let md = g.modules[m]
     for t in md.program.traits {
@@ -2291,6 +2539,7 @@ fn implementation_tables(g: Globals) -> Globals {
       let key = instance_key(m, op.name.text)
       if !operations.contains_key(key) { operations = operations.insert(key, op) }
     }
+    for e in md.program.groups { groups = groups.insert(instance_key(m, e.name.text), e) }
     for i in md.program.impls {
       if i.interface == None { continue }
       let owner = canonical(g, m, head(i.target))
@@ -2302,7 +2551,7 @@ fn implementation_tables(g: Globals) -> Globals {
       instances = grouped(instances, instance_key(m, interface_name(i)), i)
     }
   }
-  Globals { implementations: items, interfaces: names, implementing, providers, declaring, traits, instances, operations, ..g }
+  Globals { implementations: items, interfaces: names, implementing, providers, declaring, traits, instances, operations, groups, ..g }
 }
 
 // Add an item to the group of `key`. The table gives the group up first:
@@ -2436,13 +2685,13 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
               return Err(problem("SHK-T016", at(md.file, arg.name.span), format("method '{0}.{1}' implements '{2}.{1}', whose parameter '{3}' is local, so it must be declared `local {3}` too", owner, member, name, arg.name.text)))
             }
           }
-          let row = row_of(g, home, req.effect_row)
+          let row = types.map_row(row_of(g, home, names.concat(own), req.effect_row)?, fn(t: Ty) { associated_type(g, m, i, types.substitute(t, names, values)).unwrap_or(t) })
           let extra = actual.row.labels.iter().filter(fn(label: String) { !row.labels.contains(label) }).collect()
           if actual.row.tail != None && row.tail == None && extra.is_empty() {
             return Err(problem("SHK-T007", actual.decl, prefix + " must keep the effects of the trait declaration" + types.show_row(row)))
           }
           if !extra.is_empty() {
-            return Err(problem("SHK-T007", actual.decl, prefix + " performs effects { " + extra.join(", ") + " } that the trait does not declare; an implementation may perform fewer effects than the trait, not more"))
+            return Err(problem("SHK-T007", actual.decl, prefix + " performs effects { " + extra.iter().map(fn(l: String) { types.show_label(l) }).collect().join(", ") + " } that the trait does not declare; an implementation may perform fewer effects than the trait, not more"))
           }
         }
         if !found {
@@ -2479,7 +2728,7 @@ pub fn library_globals(modules: Array[Module]) -> Result[Globals, Problem] {
 
 fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[Globals, Problem] {
   let (builtins, statics) = builtin_table(used)
-  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
+  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), groups: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
   g = implementation_tables(g)
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()
@@ -2513,6 +2762,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
   for m in 0..<count {
     for a in g.modules[m].program.aliases { done = check_alias(g, m, a, [], done)? }
   }
+  for m in 0..<count { check_groups(g, m, names)? }
   for m in 0..<count {
     let md = g.modules[m]
     for c in md.program.consts { g.consts = g.consts.insert(md.prefix + c.name.text, lower(g, m, [], c.ty)?) }
@@ -2598,9 +2848,13 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       values = unique(values, name, at(md.file, f.signature.name.span))?
       let mut seen: Set[String] = Set.new()
       if f.test || name == "main" {
-        for label in f.signature.effect_row.labels {
-          if !parser.builtin_effect(label.text) {
-            return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + label.text.replace("::", ".") + " at entry point"))
+        for i in 0..<f.signature.effect_row.labels.len() {
+          let label = f.signature.effect_row.labels[i]
+          for named in effect_labels(g, m, generic_names(f.signature.generics), label, ast.label_arguments(f.signature.effect_row, i), [])? {
+            if !parser.builtin_effect(named) {
+              let shown = if group_of(g, m, label.text).is_some() { types.show_label(named) } else { label.text.replace("::", ".") }
+              return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + shown + " at entry point"))
+            }
           }
         }
       }

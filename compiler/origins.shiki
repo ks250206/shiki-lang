@@ -209,7 +209,8 @@ pub fn program(o: Origins, p: ir.Program) -> ir.Program {
   }
   let names = fn(items: Array[ir.Named]) { items.iter().map(fn(n: ir.Named) { named(o, n) }).collect() }
   let operations = p.operations.iter().map(fn(op: ir.Operation) { ir.Operation { item: named(o, op.item), ..op } }).collect()
-  ir.Program { functions, operations, adts: declarations(o, p.adts), modules: names(p.modules), traits: names(p.traits), ..p }
+  let groups = p.groups.iter().map(fn(g: ir.Group) { ir.Group { item: named(o, g.item), ..g } }).collect()
+  ir.Program { functions, operations, groups, adts: declarations(o, p.adts), modules: names(p.modules), traits: names(p.traits), ..p }
 }
 
 fn named(o: Origins, item: ir.Named) -> ir.Named { ir.Named { span: span(o, item.span), ..item } }

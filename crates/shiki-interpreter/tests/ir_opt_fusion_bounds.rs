@@ -251,6 +251,7 @@ fn single_module_program(functions: Vec<core::Function>) -> Program<core::Functi
         operations: vec![],
         adts: vec![],
         functions,
+        groups: vec![],
     }
 }
 

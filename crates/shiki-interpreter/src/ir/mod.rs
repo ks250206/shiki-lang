@@ -68,6 +68,7 @@ indices!(
     VariantId,
     FieldId,
     EffectOpId,
+    GroupId,
     TraitId,
     TypeParamId,
     RowParamId,
@@ -87,6 +88,34 @@ pub struct Program<F> {
     pub operations: Vec<Operation>,
     pub adts: Vec<Adt>,
     pub functions: Vec<F>,
+    /// Ascending and disjoint. Only Stage 2 programs declare groups.
+    #[serde(default)]
+    pub groups: Vec<Group>,
+}
+
+/// One closed instance of an effect with several operations, such as
+/// `Store[Int]` (ADR 0398). Its operations are `first..first + count`.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub item: Named,
+    pub first: EffectOpId,
+    pub count: usize,
+}
+
+impl Group {
+    /// The position of `op` in the group, if `op` belongs to it.
+    pub fn index(&self, op: EffectOpId) -> Option<usize> {
+        op.0.checked_sub(self.first.0).filter(|i| *i < self.count)
+    }
+}
+
+impl<F> Program<F> {
+    /// The group which `op` belongs to.
+    pub fn group_of(&self, op: EffectOpId) -> Option<GroupId> {
+        let after = self.groups.partition_point(|g| g.first <= op);
+        let id = after.checked_sub(1)?;
+        self.groups[id].index(op).map(|_| GroupId(id))
+    }
 }
 
 impl Program<core::Function> {

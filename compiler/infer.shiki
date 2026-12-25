@@ -452,7 +452,7 @@ fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -> (St, T
   let count = sig.function.signature.params.iter().filter(fn(p: ast.Param) { !p.name.text.starts_with("@") }).count()
   let params = sig.params[0..<count].iter().map(fn(p: Ty) { types.substitute(p, sig.generics, values) }).collect()
   let result = types.substitute(sig.result, sig.generics, values)
-  (st, Ty.TyFn(params, result, sig.row), values)
+  (st, Ty.TyFn(params, result, types.substitute_row(sig.row, sig.generics, values)), values)
 }
 
 fn record_instance(st: St, name: String) -> (St, Ty) {
@@ -1117,6 +1117,7 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
     ExprKind.LabeledExit(op, label) => exit(st, e, label, c, op == "break"),
     ExprKind.Try => try_operator(st, c[0], e.span),
     ExprKind.Closure(names, annotations, result, row, asynchronous, from_use) => closure(st, e, names, annotations, result, row, asynchronous, from_use, c[c.len() - 1], hint),
+    ExprKind.Record(_, _, n, _) if n.text == ast.CLAUSES => Err(fail(st, e.span, "SHK-E001", "only the handler of an effect group takes clauses: Name.handle(body, { operation: ... })")),
     ExprKind.Record(form, args, n, keys) => record(st, e, form, args, n, keys, c, hint, false),
     _ => Err(fail(st, e.span, "SHK-X000", "this construct is outside the self-hosted checker")),
   }
@@ -1215,6 +1216,9 @@ fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
       return Ok((st, t))
     },
     None => (),
+  }
+  if let Some((_, e)) = resolve.group_of(st.g, st.m, n.text) {
+    return Err(fail(st, n.span, "SHK-E001", "effect '" + display(n.text) + "' is not a value" + if e.alias.is_some() { "" } else { "; perform it or handle it" }))
   }
   if let Some((home, op)) = resolve.effect_of(st.g, st.m, n.text) {
     return Ok((define(st, loc(st, n.span), resolve.at(st.g.modules[home].file, op.name.span)), op_type(st, home, op)?))
@@ -1439,9 +1443,16 @@ fn apply(st: St, n: Name, f: Ty, args: Array[Int], declared: Bool) -> Out {
       diverges = true
       continue
     }
-    // A callback argument takes the effects its parameter allows.
+    // A callback argument takes the effects its parameter allows. It also
+    // tells the type arguments of a generic effect (ADR 0398).
     let actual = match (param, actual) {
       (Ty.TyFn(_, _, limit), Ty.TyFn(ps, r, supplied)) => {
+        st = St { inf: types.unify_rows(st.inf, limit, supplied), ..st }
+        let limit = types.resolve_row(st.inf, limit)
+        let supplied = types.resolve_row(st.inf, supplied)
+        if let Some(label) = types.ambiguous_label(limit, supplied) {
+          return Err(fail(st, st.arena[args[i]].span, "SHK-T002", "cannot infer the type arguments of the effect " + label + ": the callback performs several instances of it"))
+        }
         if supplied.callback != limit.callback {
           return Err(fail(st, st.arena[args[i]].span, "SHK-E002", "callback calling convention mismatch"))
         }
@@ -1474,7 +1485,7 @@ fn apply(st: St, n: Name, f: Ty, args: Array[Int], declared: Bool) -> Out {
     st = unify_at(st, param, actual, st.arena[args[i]].span)?
   }
   for (t, end) in descriptors { st = witness(st, res(st, t), end) }
-  for label in labels.sorted() { st = require_label(st, label, n.span)? }
+  for label in types.resolve_row(st.inf, Row { labels: labels.sorted(), ..types.pure() }).labels { st = require_label(st, label, n.span)? }
   match tail {
     Some(v) => {
       st = St { performed: st.performed + 1, ..st }
@@ -1784,7 +1795,73 @@ fn op_type(st: St, home: Int, op: ast.Prototype) -> Result[Ty, Problem] {
   Ok(Ty.TyFn(ps, r, Row { labels: [st.g.modules[home].prefix + op.name.text], ..types.pure() }))
 }
 
+// A generic effect or an operation of an effect group (ADR 0398). The type
+// arguments are the first children. The type noted at `n` holds the label
+// of the instance, which lowering reads.
+fn group_operation(st: St, n: Name, home: Int, e: ast.EffectGroup, args: Array[Int], handled: Bool) -> Out {
+  let (written, values) = split_type_arguments(st, args)
+  let types_given = resolve.effect_arguments(st.g, st.m, st.generics, n, e.generics.len(), written)?
+  let member = match n.text.split_once(".") { Some((_, m)) => m, None => "" }
+  let file = st.g.modules[home].file
+  if handled && !e.single {
+    let st = define(st, loc(st, n.span), resolve.at(file, e.name.span))
+    return group_handler(st, n, home, e, types_given, values)
+  }
+  let op = if e.single { e.members[0] } else { match e.members.iter().find(fn(p: ast.Prototype) { p.name.text == member }) { Some(op) => op, None => return Err(unknown_name(st, n)) } }
+  let st = define(st, loc(st, n.span), resolve.at(file, op.name.span))
+  let t = resolve.member_type(st.g, home, e, op, types_given)?
+  let st = note(st, loc(st, n.span), t)
+  if handled { handler(st, n, t, values) } else { apply(st, n, t, values, true) }
+}
+
+// `Store[Int].handle(body, { get: f, put: g })` handles every operation of
+// the group at once. Its clauses run without the group, so one that performs
+// it again needs an outer handler.
+fn group_handler(st: St, n: Name, home: Int, e: ast.EffectGroup, given: Array[Ty], args: Array[Int]) -> Out {
+  arity(st, n, 2, args.len())?
+  let node = st.arena[args[1]]
+  let shown = display(n.text)
+  let keys = match kind_of(st, args[1]) {
+    Some(ExprKind.Record(ast.RecordKind.Struct, _, name, keys)) if name.text == ast.CLAUSES => keys,
+    _ => return Err(fail(st, node.span, "SHK-E001", "the handler of effect '" + shown + "' takes one clause for each operation: { " + e.members.iter().map(fn(p: ast.Prototype) { p.name.text + ": ..." }).collect().join(", ") + " }")),
+  }
+  let label = types.effect_label(st.g.modules[home].prefix + e.name.text, given)
+  let st = St { performed: st.performed + 1, ..st }
+  let (st, r) = fresh(st)
+  let row = Row { tail: Some("e"), ..types.pure() }
+  let mut params = [Ty.TyFn([], r, Row { labels: [label], ..row })]
+  let mut values = [args[0]]
+  for (i, key) in keys.iter().enumerate() {
+    let site = st.arena[node.children[i]].span
+    if keys[0..<i].contains(key) {
+      return Err(fail(st, site, "SHK-E001", "duplicate clause '" + key + "' in the handler of effect '" + shown + "'"))
+    }
+    let op = match e.members.iter().find(fn(p: ast.Prototype) { p.name.text == key }) {
+      Some(op) => op,
+      None => return Err(fail(st, site, "SHK-E001", "effect '" + shown + "' has no operation '" + key + "'")),
+    }
+    match resolve.member_type(st.g, home, e, op, given)? {
+      Ty.TyFn(ps, output, _) => { params = params.push(Ty.TyFn(ps, output, row)) },
+      _ => (),
+    }
+    values = values.push(node.children[i])
+  }
+  let missing = e.members.iter().filter(fn(p: ast.Prototype) { !keys.contains(p.name.text) }).map(fn(p: ast.Prototype) { p.name.text }).collect()
+  if !missing.is_empty() {
+    return Err(fail(st, node.span, "SHK-E001", "the handler of effect '" + shown + "' has no clause for " + missing.join(", ") + "; a handler covers the whole group"))
+  }
+  let st = note(st, loc(st, n.span), Ty.TyFn([], Ty.TyUnit, Row { labels: [label], ..types.pure() }))
+  apply(st, n, Ty.TyFn(params, r, row), values, true)
+}
+
 fn operation(st: St, n: Name, args: Array[Int], handled: Bool) -> Out {
+  if let Some((home, e)) = resolve.group_of(st.g, st.m, n.text) {
+    return group_operation(st, n, home, e, args, handled)
+  }
+  let (written, _) = split_type_arguments(st, args)
+  if !written.is_empty() {
+    let _ = resolve.effect_arguments(st.g, st.m, st.generics, n, 0, written)?
+  }
   let (home, op) = match resolve.effect_of(st.g, st.m, n.text) {
     Some(found) => found,
     None => return Err(unknown_name(st, n)),
@@ -1823,6 +1900,14 @@ fn require_label(st: St, label: String, site: Span) -> Result[St, Problem] {
   if !st.contract && st.allowed.labels.contains(label) {
     return Ok(st)
   }
+  // The row of a parameter can still have an open type argument.
+  if !st.contract {
+    let inf = types.unify_rows(st.inf, st.allowed, Row { labels: [label], ..types.pure() })
+    if types.resolve_row(inf, st.allowed).labels.contains(label) {
+      return Ok(St { inf, ..st })
+    }
+  }
+  let label = types.show_label(label)
   let fix = if st.contract { "; contracts cannot perform effects" } else if !st.closures.is_empty() {
     "; declare it on the closure: " + (if st.asynchronous { "async fn(...) effects { Async, " } else { "fn(...) effects { " }) + label + " } { ... }"
   } else { "; add effects { " + label + " } to the signature of fn " + st.caller }
@@ -3334,7 +3419,7 @@ fn method_signature(st: St, home: Int, tr: ast.Trait, req: ast.Prototype, t: Ty,
     },
     None => Ty.TyUnit,
   }
-  Ok((st, Ty.TyFn(ps, result, resolve.row_of(st.g, home, req.effect_row))))
+  Ok((st, Ty.TyFn(ps, result, types.substitute_row(resolve.row_of(st.g, home, names, req.effect_row)?, names, values))))
 }
 
 fn matches_generic(t: Ty) -> Bool { match t { Ty.TyParam(_) | Ty.TyDyn(_) => true, _ => false } }
@@ -3408,7 +3493,7 @@ fn trait_method(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], wanted: Optio
               if selected {
                 let ps = sig.params[1..<sig.params.len()].iter().map(fn(p: Ty) { types.substitute(p, names, values) }).collect()
                 let next = if first { define(st, loc(st, n.span), decl) } else { st }
-                return Ok(Some(bind_arguments(next, e, n, home, req.params, receiver, Ty.TyFn(ps, result, sig.row), args, [])?))
+                return Ok(Some(bind_arguments(next, e, n, home, req.params, receiver, Ty.TyFn(ps, result, types.substitute_row(sig.row, names, values)), args, [])?))
               }
               first = false
             }
@@ -4176,6 +4261,11 @@ fn task(st: St, v: Int) -> Out {
   match kind_of(st, v) {
     Some(ExprKind.Method(_)) => return expr(st, v),
     Some(ExprKind.Handle(n)) => {
+      if let Some(ExprKind.Var(owner)) = kind_of(st, e.children[0]) {
+        if resolve.group_of(st.g, st.m, owner.text).is_some() {
+          return Err(fail(st, n.span, "SHK-E002", "the handler of effect '" + display(owner.text) + "' is synchronous: an effect group and a generic effect have no async handler (ADR 0398)"))
+        }
+      }
       let st = St { performed: st.performed + 1, ..st }
       arity(st, n, 2, e.children.len() - 1)?
       let (next, op) = expr(st, e.children[0])?
@@ -4231,7 +4321,7 @@ fn task(st: St, v: Int) -> Out {
             if names.len() != 1 {
               return Err(fail(st, worker.span, "SHK-T002", "Task.all expects a unary async worker"))
             }
-            if !types.is_empty_row(resolve.row_of(st.g, st.m, row)) {
+            if !types.is_empty_row(resolve.row_of(st.g, st.m, st.generics, row)?) {
               return Err(fail(st, worker.span, "SHK-E002", "a Task.all worker closure has no effects clause: the effects of the task it names count for the caller"))
             }
             let param = match annotations[0] { Some(t) => resolve.lower(st.g, st.m, st.generics, t)?, None => item }
@@ -5340,10 +5430,10 @@ fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeEx
   let row = if from_use {
     let mut labels = st.allowed.labels
     if let Some(Ty.TyFn(_, _, limit)) = hint {
-      for label in limit.labels { if !labels.contains(label) { labels = labels.push(label) } }
+      for label in types.resolve_row(st.inf, limit).labels { if !labels.contains(label) { labels = labels.push(label) } }
     }
     Row { labels: labels.sorted(), ..st.allowed }
-  } else { resolve.row_of(st.g, st.m, row) }
+  } else { resolve.row_of(st.g, st.m, st.generics, row)? }
   let st = St { chain: false, worker: false, contract: false, allowed: row, asynchronous, result: expected, loops: [], item: None, ..st }
   let (st, _) = expect(st, body, expected)?
   let st = leave(St { chain: outer_chain, worker: outer_worker, contract: outer_contract, allowed: outer_allowed, asynchronous: outer_async, result: outer_result, loops: outer_loops, closures: outer_closures, item: outer_item, ..st }, base)
@@ -6720,6 +6810,16 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
       st = define(st, site, site)
       st.types = st.types.insert(resolve.packed(site), (site, op_type(st, m, op)?))
     }
+    for e in md.program.groups {
+      let site = loc(st, e.name.span)
+      st = define(st, site, site)
+      let params = resolve.generic_names(e.generics).iter().map(fn(p: String) { Ty.TyParam(p) }).collect()
+      for op in e.members {
+        let site = loc(st, op.name.span)
+        st = define(st, site, site)
+        st.types = st.types.insert(resolve.packed(site), (site, resolve.member_type(g, m, e, op, params)?))
+      }
+    }
     for tr in md.program.traits {
       for d in tr.defaults {
         let names = resolve.generic_names(tr.generics)
@@ -6736,7 +6836,7 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
           for a in resolve.arguments(instance.interface.unwrap()) { values = values.push(resolve.lower(g, m, resolve.generic_names(instance.generics), a)?) }
           if values.len() != names.len() { continue }
           let params = sig.params.iter().map(fn(p: Ty) { types.substitute(p, names, values) }).collect()
-          let next = function(st, FnSig { params, result: types.substitute(sig.result, names, values), ..sig })?
+          let next = function(st, FnSig { params, result: types.substitute(sig.result, names, values), row: types.substitute_row(sig.row, names, values), ..sig })?
           if first { st = next
             first = false
           }

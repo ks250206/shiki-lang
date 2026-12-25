@@ -294,6 +294,7 @@ pub(crate) fn sample(op: N, a: &[f64], b: &[f64]) -> Result<Vec<f64>, String> {
         operations: vec![],
         adts: vec![],
         functions: vec![f],
+        groups: vec![],
     };
     let core = super::verify(&program).map_err(|e| format!("invalid science kernel: {e:?}"))?;
     let exe = super::compile(&core).map_err(|e| e.to_string())?;

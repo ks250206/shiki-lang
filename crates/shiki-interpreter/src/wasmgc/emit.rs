@@ -810,6 +810,10 @@ fn op_uses(op: &Op, out: &mut Vec<ValueId>) {
             out.push(*x);
             out.push(*y);
         }
+        Op::HandleGroup(_, body, clauses) => {
+            out.push(*body);
+            out.extend(clauses.iter().map(|c| c.1));
+        }
         Op::View { source, start, end } => {
             out.push(*source);
             out.push(*start);
@@ -1710,7 +1714,9 @@ impl<'a> Body<'a> {
                     .ok_or(unsupported(span, "effect"))?;
                 self.console(args[0], kind as i32, span)?;
             }
-            Op::Handle(..) | Op::Perform(..) => return Err(unsupported(span, "effect")),
+            Op::Handle(..) | Op::HandleGroup(..) | Op::Perform(..) => {
+                return Err(unsupported(span, "effect"));
+            }
             Op::Intrinsic(i, ref args) => self.intrinsic(i, args, d)?,
             _ => self.sequence(op, d),
         }

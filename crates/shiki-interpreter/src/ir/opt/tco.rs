@@ -82,7 +82,11 @@ fn candidate(f: &Function, id: FnId) -> Option<usize> {
         .filter(|i| {
             matches!(
                 i.op,
-                Op::Call { .. } | Op::Perform(..) | Op::Handle(..) | Op::Intrinsic(..)
+                Op::Call { .. }
+                    | Op::Perform(..)
+                    | Op::Handle(..)
+                    | Op::HandleGroup(..)
+                    | Op::Intrinsic(..)
             )
         })
         .count()
@@ -296,7 +300,7 @@ fn self_tail(f: &Function, id: FnId) -> Option<usize> {
     for (index, b) in f.blocks.iter().enumerate() {
         for (k, i) in b.instructions.iter().enumerate() {
             match &i.op {
-                Op::Perform(..) | Op::Handle(..) => return None,
+                Op::Perform(..) | Op::Handle(..) | Op::HandleGroup(..) => return None,
                 Op::Call {
                     target: Callee::Direct(g),
                     ..

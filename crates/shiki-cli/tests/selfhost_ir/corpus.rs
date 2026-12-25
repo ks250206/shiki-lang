@@ -112,6 +112,7 @@ fn program(rest: Vec<core::Function>) -> Program<core::Function> {
             },
         ],
         functions,
+        groups: vec![],
     }
 }
 
@@ -1444,12 +1445,163 @@ fn host_intrinsics() -> core::Function {
 /// F64 and Char from source: arithmetic, comparisons and literals.
 const PRIMITIVES: &str = "fn near(x: F64, y: F64) -> Bool {\n  (x - y).abs() < 0.5 * y\n}\nfn main() {\n  let c = 'z'\n  let n = near(1.25, -2.0)\n  let k = c >= 'a'\n}\n";
 
+/// `effect Ask { fn ask() -> Int }` is the operation 1. The operations 2 and
+/// 3 are `effect Store { fn get() -> Int; fn put(v: Int) }` (ADR 0398).
+const ASK: EffectOpId = EffectOpId(1);
+const GET: EffectOpId = EffectOpId(2);
+const PUT: EffectOpId = EffectOpId(3);
+
+fn grouped(rest: Vec<core::Function>) -> Program<core::Function> {
+    let mut p = program(rest);
+    for (name, params, result) in [
+        ("Ask.ask", vec![], Int),
+        ("Store.get", vec![], Int),
+        ("Store.put", vec![Int], IrTy::Unit),
+    ] {
+        p.operations.push(Operation {
+            item: named(name, at(0, 5)),
+            signature: Some((params, result)),
+        });
+    }
+    p.groups.push(Group {
+        item: named("Store", at(0, 5)),
+        first: GET,
+        count: 2,
+    });
+    p
+}
+
+/// A function of a body with the row `body`, the two clauses of `Store`, and
+/// a third function for the errors. `op` handles the body with them.
+fn group_handler(
+    name: &str,
+    body: &[EffectOpId],
+    declared: &[EffectOpId],
+    op: impl FnOnce([ValueId; 4]) -> Op,
+) -> core::Function {
+    let function = |params: Vec<IrTy>, result: IrTy, row: &[EffectOpId]| {
+        IrTy::Function(
+            params,
+            Box::new(result),
+            Effects {
+                operations: row.iter().copied().collect(),
+                tail: None,
+            },
+        )
+    };
+    let types = [
+        function(vec![], Int, body),
+        function(vec![], Int, &[]),
+        function(vec![Int], IrTy::Unit, &[ASK]),
+        function(vec![Bool], IrTy::Unit, &[GET]),
+    ];
+    let names = ["body", "get", "put", "wrong"];
+    let params: Vec<_> = names.into_iter().zip(types.clone()).collect();
+    let mut sig = signature(name, &params, Int);
+    sig.effects.operations = declared.iter().copied().collect();
+    let mut f = core::Function::new(sig);
+    let span = at(0, 4);
+    let b = f.block(span, types.map(|t| (span, t)));
+    let vs = [0, 1, 2, 3].map(|i| f.param(b, i));
+    let v = f.emit(b, span, Int, op(vs));
+    f.finish(b, span, Exit::Return(v));
+    f
+}
+
+fn group_rejections() -> Program<core::Function> {
+    const STORE: GroupId = GroupId(0);
+    let row = [GET, PUT];
+    let handle = |clauses: Vec<(EffectOpId, ValueId)>, body| Op::HandleGroup(STORE, body, clauses);
+    grouped(vec![
+        group_handler("partial", &row, &[ASK, PUT], |[b, g, ..]| {
+            Op::Handle(GET, b, g)
+        }),
+        group_handler("missing", &row, &[ASK], |[b, g, ..]| {
+            handle(vec![(GET, g)], b)
+        }),
+        group_handler("none", &row, &[ASK], |[b, ..]| handle(vec![], b)),
+        group_handler("twice", &row, &[ASK], |[b, g, p, _]| {
+            handle(vec![(GET, g), (GET, g), (PUT, p)], b)
+        }),
+        group_handler("reversed", &row, &[ASK], |[b, g, p, _]| {
+            handle(vec![(PUT, p), (GET, g)], b)
+        }),
+        group_handler("foreign", &row, &[ASK], |[b, g, p, _]| {
+            handle(vec![(ASK, g), (GET, g), (PUT, p), (EffectOpId(9), p)], b)
+        }),
+        // The clause has another signature and performs its own group.
+        group_handler("wrong_clause", &row, &[ASK], |[b, g, _, w]| {
+            handle(vec![(GET, g), (PUT, w)], b)
+        }),
+        group_handler("swapped", &row, &[ASK], |[b, g, p, _]| {
+            handle(vec![(GET, p), (PUT, g)], b)
+        }),
+        // The residual row has PRINT of the body and ASK of a clause.
+        group_handler("residual", &[PRINT, GET, PUT], &[], |[b, g, p, _]| {
+            handle(vec![(GET, g), (PUT, p)], b)
+        }),
+        group_handler("no_function", &row, &[ASK], |[b, g, p, _]| {
+            handle(vec![(GET, g), (PUT, p)], ValueId(b.0 + 40))
+        }),
+        group_handler("body_parameters", &row, &[ASK], |[_, g, p, _]| {
+            handle(vec![(GET, g), (PUT, p)], p)
+        }),
+        group_handler("unknown_group", &row, &[ASK], |[b, g, p, _]| {
+            Op::HandleGroup(GroupId(7), b, vec![(GET, g), (PUT, p)])
+        }),
+    ])
+}
+
+/// No operations, an overlap, a host operation, and a range past the end.
+fn group_declarations() -> Program<core::Function> {
+    let mut p = grouped(vec![]);
+    for (first, count) in [(4, 0), (3, 1), (1, 1), (3, 2), (usize::MAX >> 1, 2)] {
+        p.groups.push(Group {
+            item: named("Bad", at(1, 4)),
+            first: EffectOpId(first),
+            count,
+        });
+    }
+    p.groups.push(Group {
+        item: named(
+            "Far",
+            Span {
+                file: 9,
+                start: 0,
+                end: 1,
+            },
+        ),
+        first: PRINT,
+        count: 1,
+    });
+    let mut host = grouped(vec![]);
+    host.groups[0].first = PRINT;
+    p.groups.extend(host.groups);
+    p
+}
+
+/// The first operation of the group is a host operation.
+fn group_of_host_operation() -> Program<core::Function> {
+    let mut p = grouped(vec![]);
+    p.groups[0].first = PRINT;
+    p
+}
+
 pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
     let mut out = Vec::new();
     let mut add = |name, p| out.push((name, p));
 
     // ---- accepted -------------------------------------------------------
     add("diamond_checked_add_and_call", program(vec![choose()]));
+    add(
+        "effect_group",
+        grouped(vec![group_handler(
+            "handled",
+            &[ASK, GET, PUT],
+            &[ASK],
+            |[b, g, p, _]| Op::HandleGroup(GroupId(0), b, vec![(GET, g), (PUT, p)]),
+        )]),
+    );
     add("switch_on_enum", program(vec![matcher(E)]));
     add("switch_on_generic_payload", program(vec![matcher(OPT)]));
     add("golden", program(vec![choose(), matcher(OPT)]));
@@ -1885,5 +2037,8 @@ fn main() effects { Console } { println(Ask.handle(body, fn(x: Int) { x + 1 })) 
         "tail_jump_edge_and_local_escape",
         tail_jump_edge_and_local_escape(),
     );
+    add("effect_group_rejections", group_rejections());
+    add("effect_group_declarations", group_declarations());
+    add("effect_group_of_host_operation", group_of_host_operation());
     out
 }

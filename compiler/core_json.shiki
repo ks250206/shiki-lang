@@ -328,6 +328,7 @@ fn write_op(x: ir.Op) -> String {
     ir.Op.Not(a) => tag("Not", a.to_string()),
     ir.Op.Call(a, b, c) => tag("Call", "{" + "\"target\":" + (write_callee(a)) + "," + "\"args\":" + (ints(b)) + "," + "\"effects\":" + (write_effects(c)) + "}"),
     ir.Op.Handle(a, b, c) => tag("Handle", list([a.to_string(), b.to_string(), c.to_string()])),
+    ir.Op.HandleGroup(a, b, c) => tag("HandleGroup", list([a.to_string(), b.to_string(), pairs(c)])),
     ir.Op.Perform(a, b) => tag("Perform", list([a.to_string(), ints(b)])),
     ir.Op.Record(a) => tag("Record", pairs(a)),
     ir.Op.Field(a, b) => tag("Field", list([a.to_string(), b.to_string()])),
@@ -392,8 +393,16 @@ fn write_function(x: ir.Function) -> String {
 fn write_operation(x: ir.Operation) -> String {
   "{" + "\"item\":" + (named(x.item)) + "," + "\"signature\":" + (match x.signature { None => "null", Some(y) => list([list(y.0.iter().map(fn(z: ir.Ty) { write_ty(z) }).collect()), write_ty(y.1)]), }) + "}"
 }
+// Only a program with effect groups has the field, so every other program
+// keeps its text.
+fn write_groups(x: ir.Program) -> String {
+  if x.groups.is_empty() {
+    return ""
+  }
+  ",\"groups\":" + list(x.groups.iter().map(fn(g: ir.Group) { "{\"item\":" + named(g.item) + ",\"first\":" + g.first.to_string() + ",\"count\":" + g.count.to_string() + "}" }).collect())
+}
 fn write_program(x: ir.Program) -> String {
-  "{" + "\"source_file_count\":" + (x.source_file_count.to_string()) + "," + "\"modules\":" + (names(x.modules)) + "," + "\"traits\":" + (names(x.traits)) + "," + "\"operations\":" + (list(x.operations.iter().map(fn(z: ir.Operation) { write_operation(z) }).collect())) + "," + "\"adts\":" + (list(x.adts.iter().map(fn(z: ir.Adt) { write_adt(z) }).collect())) + "," + "\"functions\":" + (list(x.functions.iter().map(fn(z: ir.Function) { write_function(z) }).collect())) + "}"
+  "{" + "\"source_file_count\":" + (x.source_file_count.to_string()) + "," + "\"modules\":" + (names(x.modules)) + "," + "\"traits\":" + (names(x.traits)) + "," + "\"operations\":" + (list(x.operations.iter().map(fn(z: ir.Operation) { write_operation(z) }).collect())) + "," + "\"adts\":" + (list(x.adts.iter().map(fn(z: ir.Adt) { write_adt(z) }).collect())) + "," + "\"functions\":" + (list(x.functions.iter().map(fn(z: ir.Function) { write_function(z) }).collect())) + write_groups(x) + "}"
 }
 pub fn request(p: ir.Program, sources: Array[(String, String)], bootstrap: Bool) -> String {
   let policy = if bootstrap { "\"profile\":\"compiler-bootstrap\",\"host_abi\":1," } else { "\"profile\":\"user\",\"host_abi\":null," }
