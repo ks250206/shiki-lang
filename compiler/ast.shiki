@@ -168,6 +168,9 @@ pub struct WhereBound { pub param: Name, pub bound: TypeExpr, pub inherited: Boo
 // `arguments` are the type arguments of each label (ADR 0398), or empty if no
 // label has any.
 pub struct Effects { pub labels: Array[Name], pub arguments: Array[Array[TypeExpr]], pub tail: Option[Name] }
+// One comparison of a `where` clause (ADR 0402): `op` is `>=`, `>`, `<=`, `<`
+// or `==`, between two linear Nat expressions.
+pub struct NatBound { pub left: TypeExpr, pub op: Name, pub right: TypeExpr }
 pub struct TypeExpr { pub span: Span, pub kind: TypeKind }
 pub enum TypeKind {
   Named(Name, Array[TypeExpr]),
@@ -177,6 +180,9 @@ pub enum TypeKind {
   Dyn(Array[TypeExpr]),
   Const(Name),
   Projection(Name, Name),
+  // Arithmetic on Nats in a const argument (ADR 0402): `N + 1`. The operator
+  // is any of `+ - * / %`; `resolve.axis` rejects what is not linear.
+  NatArith(Name, TypeExpr, TypeExpr),
 }
 pub struct Param { pub name: Name, pub borrowed: Bool, pub mutable: Bool, pub annotation: Option[TypeExpr], pub default_value: Option[Int] }
 pub struct Prototype {
@@ -188,6 +194,7 @@ pub struct Prototype {
   pub result: Option[TypeExpr],
   pub effect_row: Effects,
   pub bounds: Array[WhereBound],
+  pub nats: Array[NatBound],
   pub asynchronous: Bool,
 }
 pub struct Function {
@@ -423,6 +430,7 @@ pub fn type_text(t: TypeExpr) -> String {
     },
     TypeKind.Tuple(args) => named("type", Name { text: "@tuple", span: t.span }) + type_list(args),
     TypeKind.Const(n) => named("nat", n),
+    TypeKind.NatArith(op, a, b) => named("nat-op", op) + type_list([a, b]),
     TypeKind.Projection(a, b) => named("projection", Name { text: a.text + "." + b.text, span: t.span }),
     TypeKind.Function(params, result, row, asynchronous) => format("fn {}{}->{}!{}", asynchronous, type_list(params), type_text(result), effect_text(row)),
     TypeKind.Dyn(bounds) => {
@@ -470,6 +478,7 @@ fn signature_lines(s: Prototype) -> Array[String] {
     if p.borrowed { lines = lines.push(format("local {}", i)) }
     i += 1
   }
+  for n in s.nats { lines = lines.push(named("nat-bound", n.op) + type_list([n.left, n.right])) }
   lines = lines.push(format("params {} async {} -> {} !{}", i, s.asynchronous, optional_type(s.result), effect_text(s.effect_row)))
   lines
 }

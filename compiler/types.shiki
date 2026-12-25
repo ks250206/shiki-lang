@@ -62,6 +62,11 @@ pub enum Ty {
   TyDyn(TraitRef),
   // Static non-negative integer dimension / const Nat argument.
   TyNat(Int),
+  // `c + a1 * N1 + a2 * N2 + ...` (ADR 0402): the constant, the atoms in the
+  // order of `key`, and their coefficients, none of which is zero. A constant
+  // is always `TyNat` and a single atom stands for itself. Only `nat_linear`
+  // makes one, so equal expressions have equal forms.
+  TyNatLin(Int, Array[Ty], Array[Int]),
   // Canonical SI physical dimension.
   TyDim(Dim),
   // Associated type projection (`owner.item`).
@@ -110,6 +115,261 @@ pub fn nat_value(t: Ty) -> Option[Int] {
     Ty.TyOther(text) => text.to_int(),
     _ => None,
   }
+}
+
+// ----------------------------------------------- linear Nat (ADR 0402)
+
+pub const NAT_MAX: Int = 4294967295
+
+// Coefficients and constants stay within this bound, so neither a sum nor the
+// check of a product can overflow Int. Anything larger becomes NAT_OVERFLOW,
+// which is no Nat and which no operation turns back into one.
+const NAT_BOUND: Int = 2305843009213693952
+pub const NAT_OVERFLOW: Int = 9223372036854775807
+
+fn nat_fits(n: Int) -> Bool { n >= -NAT_BOUND && n <= NAT_BOUND }
+
+fn nat_sum(a: Int, b: Int) -> Int {
+  if !nat_fits(a) || !nat_fits(b) || !nat_fits(a + b) { NAT_OVERFLOW } else { a + b }
+}
+
+fn nat_product(a: Int, b: Int) -> Int {
+  if !nat_fits(a) || !nat_fits(b) {
+    return NAT_OVERFLOW
+  }
+  if a == 0 || b == 0 {
+    return 0
+  }
+  let x = if a < 0 { -a } else { a }
+  let y = if b < 0 { -b } else { b }
+  if x > NAT_BOUND / y { NAT_OVERFLOW } else { a * b }
+}
+
+// The constant, the atoms and the coefficients of any Nat.
+fn nat_terms(t: Ty) -> (Int, Array[Ty], Array[Int]) {
+  match t {
+    Ty.TyNat(n) => (n, [], []),
+    Ty.TyNatLin(c, atoms, coefficients) => (c, atoms, coefficients),
+    _ => (0, [t], [1]),
+  }
+}
+
+// The normal form of `c + sum of coefficients[i] * items[i]`.
+pub fn nat_linear(c: Int, items: Array[Ty], coefficients: Array[Int]) -> Ty {
+  let mut constant = c
+  let mut atoms: Array[Ty] = []
+  let mut counts: Array[Int] = []
+  let mut keys: Array[String] = []
+  for i in 0..<items.len() {
+    let (part, inner, scales) = nat_terms(items[i])
+    constant = nat_sum(constant, nat_product(coefficients[i], part))
+    for j in 0..<inner.len() {
+      let scale = nat_product(coefficients[i], scales[j])
+      let k = key(inner[j])
+      let mut at = 0
+      while at < keys.len() && keys[at] < k { at += 1 }
+      if at < keys.len() && keys[at] == k { counts[at] = nat_sum(counts[at], scale) }
+      else {
+        keys = keys[0..<at].push(k).concat(keys[at..<keys.len()])
+        atoms = atoms[0..<at].push(inner[j]).concat(atoms[at..<atoms.len()])
+        counts = counts[0..<at].push(scale).concat(counts[at..<counts.len()])
+      }
+      if counts[at] == NAT_OVERFLOW {
+        return Ty.TyNat(NAT_OVERFLOW)
+      }
+    }
+  }
+  if constant == NAT_OVERFLOW {
+    return Ty.TyNat(NAT_OVERFLOW)
+  }
+  let mut kept: Array[Ty] = []
+  let mut scales: Array[Int] = []
+  for i in 0..<atoms.len() {
+    if counts[i] != 0 {
+      kept = kept.push(atoms[i])
+      scales = scales.push(counts[i])
+    }
+  }
+  if kept.is_empty() {
+    return Ty.TyNat(constant)
+  }
+  if constant == 0 && scales == [1] {
+    return kept[0]
+  }
+  Ty.TyNatLin(constant, kept, scales)
+}
+
+pub fn nat_add(a: Ty, b: Ty) -> Ty { nat_linear(0, [a, b], [1, 1]) }
+
+pub fn nat_sub(a: Ty, b: Ty) -> Ty { nat_linear(0, [a, b], [1, -1]) }
+
+pub fn nat_scale(k: Int, a: Ty) -> Ty { nat_linear(0, [a], [k]) }
+
+// The least value of a Nat whose atoms may each be zero, when it has one.
+fn nat_least(t: Ty) -> Option[Int] {
+  let (c, _, coefficients) = nat_terms(t)
+  if coefficients.iter().any(fn(k: Int) { k < 0 }) { None } else { Some(c) }
+}
+
+// The first Nat of a type that no argument can make a Nat: a negative
+// constant, one above NAT_MAX, or a sum that already starts above it.
+pub fn nat_out_of_range(t: Ty) -> Option[Ty] {
+  match t {
+    Ty.TyNat(n) => return if n < 0 || n > NAT_MAX { Some(t) } else { None },
+    Ty.TyNatLin(_, _, _) => return if nat_least(t).is_some_and(fn(n: Int) { n > NAT_MAX }) { Some(t) } else { None },
+    _ => (),
+  }
+  for p in parts(t) {
+    if let Some(bad) = nat_out_of_range(p) {
+      return Some(bad)
+    }
+  }
+  None
+}
+
+pub fn nat_range_error(t: Ty) -> Option[String] {
+  match nat_out_of_range(t)? {
+    Ty.TyNat(n) if n == NAT_OVERFLOW => Some("const Nat arithmetic overflows (expected 0..=4294967295)"),
+    bad => Some("const Nat value " + show(bad) + " is out of range (expected 0..=4294967295)"),
+  }
+}
+
+// The first type inside `t` that `shaped` accepts, a Vector, Matrix or Tensor
+// of the language, and whose dimensions are invalid.
+pub fn invalid_shape(t: Ty, shaped: fn(Ty) -> Bool) -> Option[Ty] {
+  if shaped(t) && shape_size(t) == 0 {
+    return Some(t)
+  }
+  for p in parts(t) {
+    if let Some(bad) = invalid_shape(p, shaped) {
+      return Some(bad)
+    }
+  }
+  None
+}
+
+pub fn shape_error(t: Ty) -> String { show(t) + " needs positive dimensions and at most 1048576 elements" }
+
+fn show_terms(c: Int, atoms: Array[Ty], coefficients: Array[Int]) -> String {
+  let mut out = ""
+  for i in 0..<atoms.len() {
+    let k = coefficients[i]
+    let size = if k < 0 { -k } else { k }
+    let term = if size == 1 { show(atoms[i]) } else { size.to_string() + " * " + show(atoms[i]) }
+    out += (if out.is_empty() { if k < 0 { "-" } else { "" } } else if k < 0 { " - " } else { " + " }) + term
+  }
+  if out.is_empty() {
+    return c.to_string()
+  }
+  if c > 0 { out + " + " + c.to_string() } else if c < 0 { out + " - " + (-c).to_string() } else { out }
+}
+
+fn show_nat(c: Int, atoms: Array[Ty], coefficients: Array[Int]) -> String {
+  // `3 - N` reads better than `-N + 3`.
+  if c > 0 && coefficients.iter().all(fn(k: Int) { k < 0 }) {
+    let mut out = c.to_string()
+    for i in 0..<atoms.len() { out += " - " + (if coefficients[i] == -1 { "" } else { (-coefficients[i]).to_string() + " * " }) + show(atoms[i]) }
+    return out
+  }
+  show_terms(c, atoms, coefficients)
+}
+
+// A fact is an expression that is at least zero. Show it as a comparison
+// with no negative term: `N - M - 1` is `N >= M + 1`.
+pub fn show_fact(t: Ty) -> String {
+  let (c, atoms, coefficients) = nat_terms(t)
+  let mut left: Array[Ty] = []
+  let mut ls: Array[Int] = []
+  let mut right: Array[Ty] = []
+  let mut rs: Array[Int] = []
+  for i in 0..<atoms.len() {
+    if coefficients[i] > 0 {
+      left = left.push(atoms[i])
+      ls = ls.push(coefficients[i])
+    } else {
+      right = right.push(atoms[i])
+      rs = rs.push(-coefficients[i])
+    }
+  }
+  if left.is_empty() && !right.is_empty() {
+    return show_terms(0, right, rs) + " <= " + c.to_string()
+  }
+  show_terms(if c > 0 { c } else { 0 }, left, ls) + " >= " + show_terms(if c < 0 { -c } else { 0 }, right, rs)
+}
+
+fn gcd(a: Int, b: Int) -> Int { if b == 0 { a } else { gcd(b, a % b) } }
+
+// Divide a fact by the common divisor of its coefficients. Its atoms are
+// integers, so the constant rounds down: `2 * N - 1 >= 0` is `N - 1 >= 0`.
+fn tightened(t: Ty) -> Ty {
+  match t {
+    Ty.TyNatLin(c, atoms, coefficients) => {
+      let mut d = 0
+      for k in coefficients { d = gcd(if k < 0 { -k } else { k }, d) }
+      if d <= 1 {
+        return t
+      }
+      let q = c / d
+      let floor = if c < 0 && q * d != c { q - 1 } else { q }
+      nat_linear(floor, atoms, coefficients.iter().map(fn(k: Int) { k / d }).collect())
+    },
+    _ => t,
+  }
+}
+
+// How many inequalities one proof may hold. A proof that needs more fails,
+// which rejects the program and never accepts a wrong one.
+const FACT_LIMIT: Int = 256
+
+// Whether `goal >= 0` follows from `facts`, each of which is `>= 0`, and from
+// every atom being a Nat. Fourier-Motzkin elimination refutes the integer
+// negation `-goal - 1 >= 0`; an inequality that overflows is left out.
+pub fn nat_proves(facts: Array[Ty], goal: Ty) -> Bool {
+  if let Ty.TyNat(n) = goal {
+    if n == NAT_OVERFLOW {
+      return false
+    }
+    if n >= 0 {
+      return true
+    }
+  }
+  if nat_least(goal).is_some_and(fn(n: Int) { n >= 0 }) {
+    return true
+  }
+  let mut system: Array[Ty] = [nat_linear(-1, [goal], [-1])].concat(facts)
+  let mut atoms: Array[Ty] = []
+  for t in system {
+    let (_, inner, _) = nat_terms(t)
+    for a in inner { if !atoms.contains(a) { atoms = atoms.push(a) } }
+  }
+  system = system.concat(atoms)
+  for atom in atoms {
+    let mut kept: Array[Ty] = []
+    let mut above: Array[(Int, Ty)] = []
+    let mut below: Array[(Int, Ty)] = []
+    for t in system {
+      let (_, inner, coefficients) = nat_terms(t)
+      let mut k = 0
+      for i in 0..<inner.len() { if inner[i] == atom { k = coefficients[i] } }
+      if k > 0 { above = above.push((k, t)) } else if k < 0 { below = below.push((-k, t)) } else { kept = kept.push(t) }
+    }
+    if kept.len() + above.len() * below.len() > FACT_LIMIT {
+      return false
+    }
+    for (a, x) in above {
+      for (b, y) in below {
+        let t = tightened(nat_linear(0, [x, y], [b, a]))
+        match t {
+          Ty.TyNat(n) => if n < 0 {
+            return true
+          },
+          _ => if !kept.contains(t) { kept = kept.push(t) },
+        }
+      }
+    }
+    system = kept
+  }
+  system.iter().any(fn(t: Ty) { nat_value(t).is_some_and(fn(n: Int) { n < 0 }) })
 }
 
 pub fn temp_scale_code(s: TempScale) -> String {
@@ -460,6 +720,11 @@ pub fn key(t: Ty) -> String {
     Ty.TyVar(n) => "x" + n.to_string() + ";",
     Ty.TyDyn(r) => (if r.args.is_empty() { "T" + seg(r.name) } else { "G" + seg(r.name) + keys(r.args) }) + (if r.send { "1" } else { "0" }) + (if r.sync { "1" } else { "0" }),
     Ty.TyNat(n) => "N" + n.to_string() + ";",
+    Ty.TyNatLin(c, atoms, coefficients) => {
+      let mut parts: Array[String] = []
+      for i in 0..<atoms.len() { parts = parts.push(coefficients[i].to_string() + "*" + key(atoms[i])) }
+      "G" + c.to_string() + ";" + atoms.len().to_string() + "(" + parts.join(",") + ")"
+    },
     Ty.TyDim(d) => "D" + seg(d.name) + d.kg.to_string() + "," + d.m.to_string() + "," + d.s.to_string() + "," + d.a.to_string() + "," + d.k.to_string() + "," + d.mol.to_string() + "," + d.cd.to_string() + "," + temp_scale_code(d.scale),
     Ty.TyProj(owner, item) => "P" + seg(owner) + seg(item),
     Ty.TyOther(n) => "o" + seg(n),
@@ -541,6 +806,7 @@ pub fn show(t: Ty) -> String {
     Ty.TyVar(_) => "_",
     Ty.TyDyn(r) => "dyn " + show_trait_ref(r),
     Ty.TyNat(n) => n.to_string(),
+    Ty.TyNatLin(c, atoms, coefficients) => show_nat(c, atoms, coefficients),
     Ty.TyDim(d) => match d.scale {
       TempScale.Celsius | TempScale.Fahrenheit => "Kelvin",
       _ => d.name,
@@ -569,6 +835,7 @@ pub fn parts(t: Ty) -> Array[Ty] {
     Ty.TyEnumMap(k, v) => [k, v],
     Ty.TyFn(params, result, _) => params.push(result),
     Ty.TyDyn(r) => r.args,
+    Ty.TyNatLin(_, atoms, _) => atoms,
     _ => [],
   }
 }
@@ -591,6 +858,7 @@ pub fn rebuild(t: Ty, items: Array[Ty]) -> Ty {
     Ty.TyEnumMap(_, _) => Ty.TyEnumMap(items[0], items[1]),
     Ty.TyFn(_, _, row) => Ty.TyFn(items[0..<items.len() - 1], items[items.len() - 1], row),
     Ty.TyDyn(r) => Ty.TyDyn(TraitRef { args: items, ..r }),
+    Ty.TyNatLin(c, _, coefficients) => nat_linear(c, items, coefficients),
     _ => t,
   }
 }
@@ -682,9 +950,12 @@ pub fn is_numeric(t: Ty) -> Bool {
 
 // The inference variables of one function (`types::Inference`), and those
 // that the current unification has bound so far.
-pub struct Inf { pub vars: Array[Option[Ty]], bound: Array[Int] }
+// `nats` holds the equations between linear Nats whose variables are not
+// known yet. Nothing solves them for a variable (ADR 0402): once the variables
+// are known from elsewhere, `infer` checks that each pair is equal.
+pub struct Inf { pub vars: Array[Option[Ty]], bound: Array[Int], pub nats: Array[(Ty, Ty)], mark: Int }
 
-pub fn new_inf() -> Inf { Inf { vars: [], bound: [] } }
+pub fn new_inf() -> Inf { Inf { vars: [], bound: [], nats: [], mark: 0 } }
 
 pub fn fresh(inf: Inf) -> (Inf, Ty) {
   let n = inf.vars.len()
@@ -774,6 +1045,8 @@ fn same(inf: Inf, a: Ty, b: Ty) -> Bool {
   let y = follow(inf, b)
   match (x, y) {
     (Ty.TyVar(i), Ty.TyVar(j)) => i == j,
+    (Ty.TyNatLin(_, _, _), _) => resolve(inf, x) == resolve(inf, y),
+    (_, Ty.TyNatLin(_, _, _)) => resolve(inf, x) == resolve(inf, y),
     (Ty.TyVar(_), _) => false,
     (_, Ty.TyVar(_)) => false,
     (Ty.TyFn(px, rx, ex), Ty.TyFn(py, ry, ey)) => (ex == ey || resolve_row(inf, ex) == resolve_row(inf, ey)) && px.len() == py.len() && same_all(inf, px, py) && same(inf, rx, ry),
@@ -954,7 +1227,7 @@ fn failure(inf: Inf, code: String, left: Ty, right: Ty) -> Failure {
 }
 
 pub fn unify(inf: Inf, expected: Ty, actual: Ty) -> Result[Inf, Mismatch] {
-  match solve(Inf { bound: [], ..inf }, expected, actual) {
+  match solve(Inf { bound: [], mark: inf.nats.len(), ..inf }, expected, actual) {
     Ok(next) => Ok(next),
     Err(f) => Err(f.mismatch),
   }
@@ -981,10 +1254,40 @@ fn assign(inf: Inf, i: Int, t: Ty) -> Inf {
   let value = resolve(inf, t)
   let mut vars = inf.vars
   vars[i] = Some(value)
-  Inf { vars, bound: inf.bound.push(i) }
+  Inf { vars, bound: inf.bound.push(i), ..inf }
+}
+
+// Unify two Nats of which one is a sum. A variable on its own takes the other
+// side; any other unknown leaves an equation, because `N + M == 5` does not
+// tell `N` (ADR 0402).
+fn unify_nat(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Failure] {
+  let x = resolve(inf, left)
+  let y = resolve(inf, right)
+  if x == y {
+    return Ok(inf)
+  }
+  match (x, y) {
+    (Ty.TyVar(i), _) if !occurs(inf, i, y) => return Ok(assign(inf, i, y)),
+    (_, Ty.TyVar(i)) if !occurs(inf, i, x) => return Ok(assign(inf, i, x)),
+    _ => (),
+  }
+  if has_var(nat_sub(x, y)) {
+    return Ok(Inf { nats: inf.nats.push((left, right)), ..inf })
+  }
+  Err(failure(inf, "SHK-T009", left, right))
+}
+
+pub fn is_nat_sum(t: Ty) -> Bool {
+  match t {
+    Ty.TyNatLin(_, _, _) => true,
+    _ => false,
+  }
 }
 
 fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Failure] {
+  if is_nat_sum(left) || is_nat_sum(right) {
+    return unify_nat(inf, left, right)
+  }
   match left {
     Ty.TyVar(i) => if !occurs(inf, i, right) {
       return Ok(assign(inf, i, right))
@@ -1045,6 +1348,7 @@ fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Failure] {
           match (follow(inf, xs[i]), follow(inf, ys[i])) {
             (Ty.TyNat(m), Ty.TyNat(n)) if m != n => return Err(failure(inf, "SHK-T009", left, right)),
             (Ty.TyOther(m), Ty.TyOther(n)) if m != n => return Err(failure(inf, "SHK-T009", left, right)),
+            (m, n) if (is_nat_sum(m) || is_nat_sum(n)) && !has_var(nat_sub(resolve(inf, m), resolve(inf, n))) && resolve(inf, m) != resolve(inf, n) => return Err(failure(inf, "SHK-T009", left, right)),
             _ => (),
           }
         }
@@ -1066,7 +1370,7 @@ fn unify_all(inf: Inf, xs: Array[Ty], ys: Array[Ty], at: Int) -> Result[Inf, Fai
 // Unify completely or leave every variable unchanged. Undoing the bindings of
 // a failure needs no copy of the variables, which a long function has many of.
 pub fn try_unify(inf: Inf, expected: Ty, actual: Ty) -> (Inf, Bool) {
-  match solve(Inf { bound: [], ..inf }, expected, actual) {
+  match solve(Inf { bound: [], mark: inf.nats.len(), ..inf }, expected, actual) {
     Ok(next) => (next, true),
     Err(f) => (undo(f.inf), false),
   }
@@ -1076,7 +1380,8 @@ fn undo(inf: Inf) -> Inf {
   let bound = inf.bound
   let mut vars = inf.vars
   for i in bound { vars[i] = None }
-  Inf { vars, bound: [] }
+  let mark = inf.mark
+  Inf { vars, bound: [], nats: if inf.nats.len() > mark { inf.nats[0..<mark] } else { inf.nats }, ..inf }
 }
 
 // ------------------------------------------------------------ type text
@@ -1237,7 +1542,8 @@ pub fn shape_size(t: Ty) -> Int {
   }
   let mut count = 1
   for i in 1..<a.len() {
-    let n = nat_value(a[i]).unwrap_or(1)
+    let least = nat_least(a[i]).unwrap_or(1)
+    let n = nat_value(a[i]).unwrap_or(if least > 1 { least } else { 1 })
     if n <= 0 || n > 1048576 / count {
       return 0
     }
@@ -1334,4 +1640,98 @@ fn a_closed_type_names_nothing_from_outside() {
   assert closed(tuple([Ty.TyParam("T"), Ty.TyInt]), ["Self", "T"])
   assert closed(Ty.TyFn([Ty.TyInt], Ty.TyInt, pure()), [])
   assert weight(tuple([Ty.TyInt, Ty.TyInt]), 4) == 1 && weight(tuple([Ty.TyInt, Ty.TyInt]), 3) == 0
+}
+
+@test
+fn linear_nat_normal_form() {
+  let n = Ty.TyParam("$N")
+  let m = Ty.TyParam("$M")
+  let k = Ty.TyParam("$K")
+  let one = Ty.TyNat(1)
+  assert nat_add(n, m) == nat_add(m, n)
+  assert nat_add(nat_add(n, m), k) == nat_add(n, nat_add(m, k))
+  assert nat_add(n, Ty.TyNat(0)) == n
+  assert nat_add(n, n) == nat_scale(2, n)
+  assert nat_sub(nat_add(n, one), one) == n
+  assert nat_scale(2, nat_add(n, m)) == nat_add(nat_scale(2, n), nat_scale(2, m))
+  assert nat_sub(n, n) == Ty.TyNat(0)
+  assert nat_scale(0, n) == Ty.TyNat(0)
+  assert show(nat_add(nat_scale(2, n), one)) == "2 * N + 1"
+  assert show(nat_sub(n, one)) == "N - 1"
+  assert show(nat_sub(Ty.TyNat(3), n)) == "3 - N"
+  assert key(nat_add(n, one)) != key(nat_add(n, Ty.TyNat(2)))
+  assert key(nat_add(n, one)) != key(nat_sub(n, one))
+  let sum = nat_add(nat_scale(2, n), nat_sub(m, one))
+  assert substitute(sum, ["$N", "$M"], [Ty.TyNat(4), Ty.TyNat(3)]) == Ty.TyNat(10)
+  assert substitute(sum, ["$N"], [m]) == nat_sub(nat_scale(3, m), one)
+  assert has_param(sum) && !has_param(substitute(sum, ["$N", "$M"], [one, one]))
+}
+
+@test
+fn linear_nat_overflow_and_limits() {
+  let n = Ty.TyParam("$N")
+  let over = Ty.TyNat(NAT_OVERFLOW)
+  let mut t = nat_scale(NAT_MAX, n)
+  t = nat_scale(NAT_MAX, t)
+  assert t == over
+  assert nat_sub(t, t) == over
+  assert substitute(nat_scale(NAT_MAX, n), ["$N"], [Ty.TyNat(NAT_MAX)]) == over
+  assert nat_out_of_range(over) == Some(over)
+  assert nat_out_of_range(Ty.TyNat(-1)) == Some(Ty.TyNat(-1))
+  assert nat_out_of_range(Ty.TyNat(NAT_MAX)) == None
+  assert nat_out_of_range(Ty.TyArray(Ty.TyNat(NAT_MAX + 1))) == Some(Ty.TyNat(NAT_MAX + 1))
+  let vector = fn(length: Ty) { Ty.TyNamed("Vector", [Ty.TyInt, length]) }
+  let bad = fn(t: Ty) { invalid_shape(t, fn(x: Ty) { head(x) == "named Vector" }) }
+  assert bad(Ty.TyArray(vector(Ty.TyNat(0)))) == Some(vector(Ty.TyNat(0)))
+  assert bad(vector(Ty.TyNat(1048576))) == None
+  assert bad(vector(Ty.TyNat(1048577))) != None
+  assert bad(vector(nat_add(n, Ty.TyNat(1048577)))) != None
+  assert bad(vector(nat_sub(n, Ty.TyNat(1)))) == None
+}
+
+@test
+fn linear_nat_proofs() {
+  let n = Ty.TyParam("$N")
+  let m = Ty.TyParam("$M")
+  let k = Ty.TyParam("$K")
+  let minus = fn(a: Ty, c: Int) { nat_sub(a, Ty.TyNat(c)) }
+  assert nat_proves([], nat_add(n, m))
+  assert !nat_proves([], minus(n, 1))
+  assert nat_proves([minus(n, 1)], minus(n, 1))
+  assert nat_proves([minus(n, 2)], minus(n, 1))
+  assert !nat_proves([minus(n, 1)], minus(n, 2))
+  assert nat_proves([nat_sub(n, m), nat_sub(m, k)], nat_sub(n, k))
+  assert !nat_proves([nat_sub(n, m)], nat_sub(m, n))
+  assert nat_proves([minus(nat_scale(2, n), 1)], minus(n, 1))
+  assert nat_proves([nat_sub(n, nat_add(m, Ty.TyNat(1)))], minus(n, 1))
+  assert nat_proves([minus(n, 1), minus(m, 1)], minus(nat_add(n, m), 2))
+  assert !nat_proves([], Ty.TyNat(-1))
+  assert !nat_proves([], Ty.TyNat(NAT_OVERFLOW))
+  assert show_fact(minus(n, 1)) == "N >= 1"
+  assert show_fact(nat_sub(n, nat_add(m, Ty.TyNat(1)))) == "N >= M + 1"
+  assert show_fact(nat_sub(Ty.TyNat(8), n)) == "N <= 8"
+}
+
+@test
+fn linear_nat_unification() {
+  let (a, x) = fresh(new_inf())
+  let (b, y) = fresh(a)
+  let vector = fn(length: Ty) { Ty.TyNamed("Vector", [Ty.TyInt, length]) }
+  // A result type can meet the sum before the arguments give its terms.
+  let mut inf = unify(b, vector(Ty.TyNat(5)), vector(nat_add(x, y))).unwrap()
+  assert inf.nats.len() == 1 && resolve(inf, x) == x
+  inf = unify(inf, vector(x), vector(Ty.TyNat(2))).unwrap()
+  inf = unify(inf, vector(y), vector(Ty.TyNat(3))).unwrap()
+  assert resolve(inf, inf.nats[0].0) == resolve(inf, inf.nats[0].1)
+  assert unify(inf, vector(nat_add(x, y)), vector(Ty.TyNat(6))).unwrap_err().code == "SHK-T009"
+  // A failed attempt leaves neither a binding nor an equation behind.
+  let pair = fn(l: Ty, r: Ty) { tuple([l, r]) }
+  let (tried, ok) = try_unify(b, pair(nat_add(x, y), Ty.TyInt), pair(Ty.TyNat(5), Ty.TyString))
+  assert !ok && tried.nats.is_empty()
+  // Parameters are rigid: only equal sums unify.
+  let n = Ty.TyParam("$N")
+  assert unify(b, vector(nat_add(n, Ty.TyNat(1))), vector(nat_add(Ty.TyNat(1), n))).is_ok()
+  assert unify(b, vector(nat_add(n, Ty.TyNat(1))), vector(n)).unwrap_err().code == "SHK-T009"
+  let bound = unify(b, x, nat_add(n, Ty.TyNat(1))).unwrap()
+  assert show(resolve(bound, vector(x))) == "Vector[Int, N + 1]"
 }

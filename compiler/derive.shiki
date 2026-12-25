@@ -559,7 +559,7 @@ pub struct Wrapper { pub constructor: Function, pub getter: ast.Impl, pub arena:
 
 fn unary(key: Name, input: TypeExpr, output: TypeExpr, body: Int, visibility: ast.Visibility) -> Function {
   let signature = Prototype { attributes: [], no_alloc: false,
-    name: key, generics: [], bounds: [], params: [arg(key.span, "self", input)], result: Some(output),
+    name: key, generics: [], bounds: [], nats: [], params: [arg(key.span, "self", input)], result: Some(output),
     effect_row: ast.no_effects(), asynchronous: false,
   }
   Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body }
@@ -621,7 +621,7 @@ pub fn checked_record(previous: Array[Expr], key: Name, generics: Array[ast.Type
   arena = arena.push(value(s, ExprKind.Call(named("Err", s)), [record + 2]))
   arena = arena.push(value(s, ExprKind.If, [predicate, record + 1, record + 3]))
   let signature = Prototype { attributes: [], no_alloc: false,
-    name: named(key.text + "@try_from", s), generics, bounds, params: inputs, result: Some(result),
+    name: named(key.text + "@try_from", s), generics, bounds, nats: [], params: inputs, result: Some(result),
     effect_row: ast.no_effects(), asynchronous: false,
   }
   let constructor = Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body: arena.len() - 1 }

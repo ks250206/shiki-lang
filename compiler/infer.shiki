@@ -30,6 +30,10 @@ import resolve.{Loc, Problem, Globals, FnSig}
 // `outer` is the index of the local that this one shadows, or -1.
 pub struct Local { pub name: String, pub ty: Ty, pub mutable: Bool, pub decl: Loc, pub outer: Int }
 pub struct Hole { pub name: String, pub at: Loc, pub ty: Ty }
+// A call that ADR 0402 checks, with its type arguments in the order of the
+// callee's generics, and a call between two declarations of the program.
+struct NatCall { at: Span, callee: FnSig, args: Array[Ty] }
+struct NatEdge { at: Loc, from: Int, to: Int, name: String, source: Array[String], target: Array[String], args: Array[Ty] }
 struct Frame { label: String, value: Option[Ty], unit: Bool }
 
 // `value` stands for the associated type `item` of `owner`, which one of
@@ -77,6 +81,14 @@ pub struct St {
   pub affine: moves.Rules,
   pub copied: Array[(Span, Ty)],
   pub const_args: Array[(Span, Ty)],
+  // Linear Nats (ADR 0402): where each equation of `inf.nats` comes from, the
+  // calls of the function being checked, and what the whole program needs. A
+  // module without const parameters records only calls that take a Nat.
+  nat_sites: Array[Loc],
+  nat_calls: Array[NatCall],
+  nat_module: Bool,
+  nat_edges: Array[NatEdge],
+  nat_failures: Array[Problem],
   // Calls of methods with the arguments of their type's own parameters, and
   // those among all functions so far whose arguments are affine.
   pub methods: Array[(Span, FnSig, Array[Ty])],
@@ -221,9 +233,16 @@ fn unify_in(st: St, expected: Ty, actual: Ty, s: Span, nested: Bool) -> Result[S
   // Nothing reads `st.inf` again, so its variables are bound in place.
   let at = loc(st, s)
   match types.unify(st.inf, expected, actual) {
-    Ok(inf) => Ok(St { inf, ..st }),
+    Ok(inf) => Ok(if inf.nats.len() > st.nat_sites.len() { sited(St { inf, ..st }, at) } else { St { inf, ..st } }),
     Err(m) => Err(resolve.problem(m.code, at, m.message)),
   }
+}
+
+// Attribute the equations that have no source position yet to `at`.
+fn sited(st: St, at: Loc) -> St {
+  let mut sites = st.nat_sites
+  while sites.len() < st.inf.nats.len() { sites = sites.push(at) }
+  St { nat_sites: sites, ..st }
 }
 
 fn try_unify(st: St, expected: Ty, actual: Ty) -> (St, Bool) {
@@ -491,9 +510,20 @@ fn instantiate_with(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -
   (st, t)
 }
 
+fn takes_nat(sig: FnSig) -> Bool { sig.generics.iter().any(fn(n: String) { n.starts_with("$") }) }
+
+// Remember a call for `nat_checks`. `args` may stop after the parameters of
+// the impl, when the receiver of a trait method gives only those.
+fn nat_call(st: St, callee: FnSig, args: Array[Ty], at: Span) -> St {
+  if !st.nat_module && !takes_nat(callee) {
+    return st
+  }
+  St { nat_calls: st.nat_calls.push(NatCall { at, callee, args }), ..st }
+}
+
 fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -> (St, Ty, Array[Ty]) {
   if sig.generics.is_empty() {
-    return (st, Ty.TyFn(sig.params, sig.result, sig.row), [])
+    return (nat_call(st, sig, [], at), Ty.TyFn(sig.params, sig.result, sig.row), [])
   }
   let mut st = st
   let mut values: Array[Ty] = []
@@ -511,6 +541,7 @@ fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -> (St, T
       st.const_args = st.const_args.push((at, values[i]))
     }
   }
+  st = nat_call(st, sig, values, at)
   if !st.affine.affine.is_empty() {
     // The parameters of a method's own type belong to the receiver.
     for i in sig.outer..<values.len() {
@@ -804,6 +835,10 @@ fn placeholder(st: St, owner: String, t: TypeExpr) -> Result[Unit, Problem] {
       for arg in args { placeholder(st, owner, arg)? }
       placeholder(st, owner, result)?
     },
+    TypeKind.NatArith(_, a, b) => {
+      placeholder(st, owner, a)?
+      placeholder(st, owner, b)?
+    },
     _ => (),
   }
   Ok(())
@@ -911,6 +946,12 @@ fn written_type(st: St, id: Int, constant: Bool) -> Option[TypeExpr] {
       }
       Some(TypeExpr { span: e.span, kind: TypeKind.Tuple(items) })
     },
+    // `f[N + 1](x)` parses as an index: only a const slot reads arithmetic.
+    Some(ExprKind.Binary(op)) if constant && ["+", "-", "*", "/", "%"].contains(op) => {
+      let left = written_type(st, e.children[0], true)?
+      let right = written_type(st, e.children[1], true)?
+      Some(TypeExpr { span: e.span, kind: TypeKind.NatArith(Name { text: op, span: e.span }, left, right) })
+    },
     _ => None,
   }
 }
@@ -947,6 +988,15 @@ fn written_types(st: St, id: Int, params: Array[String]) -> Result[Array[TypeExp
     }
   }
   Ok(out)
+}
+
+// The names in Nat arithmetic that a value of the function shadows.
+fn shadowed_nat(st: St, t: TypeExpr) -> Bool {
+  match t.kind {
+    TypeKind.Named(n, _) => find_local(st, n.text).is_some_and(fn(level: Int) { st.locals[level].decl.start >= 0 }),
+    TypeKind.NatArith(_, a, b) => shadowed_nat(st, a) || shadowed_nat(st, b),
+    _ => false,
+  }
 }
 
 fn method_name_has_const_generic(st: St, member: String) -> Bool {
@@ -1015,6 +1065,9 @@ fn explicit_method(st: St, e: Expr, hint: Option[Ty]) -> Result[Option[(St, Ty)]
         if !const_param_ref {
           return Ok(None)
         }
+      },
+      TypeKind.NatArith(_, _, _) => if shadowed_nat(st, t) {
+        return Ok(None)
       },
       _ => (),
     }
@@ -3777,7 +3830,7 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
     Ty.TyParam(_) => return marker == "Reusable" || template || provides(st, t, bound),
     Ty.TyDyn(r) => return marker == "Reusable" || r.name == bound || types.trait_has_marker(r, bound),
     Ty.TyFn(_, _, row) if marker == "Task" && row.callback => return true,
-    Ty.TyVar(_) | Ty.TyDeque(_) | Ty.TyHeap(_) | Ty.TyIter(_) | Ty.TySlice(_) | Ty.TyStrView | Ty.TyFn(_, _, _) | Ty.TyCell(_) | Ty.TyNat(_) | Ty.TyDim(_) | Ty.TyProj(_, _) | Ty.TyOther(_) => return false,
+    Ty.TyVar(_) | Ty.TyDeque(_) | Ty.TyHeap(_) | Ty.TyIter(_) | Ty.TySlice(_) | Ty.TyStrView | Ty.TyFn(_, _, _) | Ty.TyCell(_) | Ty.TyNat(_) | Ty.TyNatLin(_, _, _) | Ty.TyDim(_) | Ty.TyProj(_, _) | Ty.TyOther(_) => return false,
     Ty.TyNamed(q, args) => {
       // Numeric and tensor metadata are static. Sized collections and
       // Soa transfer only their elements, never their dimension arguments.
@@ -4788,6 +4841,9 @@ fn generic_value(st: St, base: Int, at: Int) -> Result[Option[(St, Ty)], Problem
   }
   let saved_const = st.const_args.len()
   let (st, generic) = expr(st, base)?
+  // The Nats of the unapplied function are the written ones. Its type alone
+  // does not tell them where a parameter only occurs in a sum (ADR 0402).
+  let open_const = st.const_args[saved_const..<st.const_args.len()]
   let st = St { const_args: st.const_args[0..<saved_const], ..st }
   let values = lower_arguments(st, owner, written, sig.generics)?
   // Two labels of one effect do not tell their arguments by themselves.
@@ -4800,6 +4856,14 @@ fn generic_value(st: St, base: Int, at: Int) -> Result[Option[(St, Ty)], Problem
     }
   }
   let (st, instance) = instantiate_with(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect(), st.arena[at].span)
+  let mut st = st
+  let mut given = 0
+  for i in 0..<sig.generics.len() {
+    if sig.generics[i].starts_with("$") && given < open_const.len() {
+      st = unify_at(st, open_const[given].1, values[i], st.arena[at].span)?
+      given += 1
+    }
+  }
   let st = unify_at(st, instance, generic, st.arena[at].span)?
   // A single numeric bracket parses as indexing until resolution. Save
   // the checked argument list for HIR without rewriting the source.
@@ -4899,7 +4963,9 @@ fn array(st: St, items: Array[Int], hint: Option[Ty], site: Span) -> Out {
           }
           st = unify_at(st, axes[1], Ty.TyNat(items.len()), site)?
         },
-        Ty.TyParam(_) => return Err(fail(st, site, "SHK-T009", "an array literal has a known length, but " + types.show(t) + " has a symbolic one")),
+        // The arguments of the call may still give the terms of the sum.
+        Ty.TyNatLin(_, _, _) if types.has_var(axes[1]) && !items.is_empty() => { st = unify_at(st, axes[1], Ty.TyNat(items.len()), site)? },
+        Ty.TyParam(_) | Ty.TyNatLin(_, _, _) => return Err(fail(st, site, "SHK-T009", "an array literal has a known length, but " + types.show(t) + " has a symbolic one")),
         Ty.TyNat(n) if n == items.len() => (),
         _ if types.show(axes[1]) != items.len().to_string() => return Err(fail(st, site, "SHK-T009", format("expected {} items for {}, found {}", types.show(axes[1]), types.show(t), items.len()))),
         _ => (),
@@ -7140,6 +7206,196 @@ fn finish(st: St, sig: FnSig) -> Result[St, Problem] {
   }
 }
 
+// ------------------------------------------------ linear Nat (ADR 0402)
+
+// What the inferred arguments of a function's calls must satisfy: the open
+// equations between sums, the `where` clause of each callee, and the range and
+// shapes of its signature. A failed clause waits in `nat_failures`, because a
+// recursion that changes a Nat explains it better.
+fn nat_checks(st: St, sig: FnSig) -> Result[St, Problem] {
+  if st.inf.nats.is_empty() && st.nat_calls.is_empty() {
+    return Ok(st)
+  }
+  let mut st = sited(st, sig.decl)
+  for i in 0..<st.inf.nats.len() {
+    let (left, right) = st.inf.nats[i]
+    let x = res(st, left)
+    let y = res(st, right)
+    if x == y { continue }
+    if types.has_var(types.nat_sub(x, y)) {
+      return Err(resolve.problem("SHK-T003", st.nat_sites[i], "cannot infer const generic arguments from '" + types.show(x) + " = " + types.show(y) + "': a sum does not determine its terms; provide them explicitly in brackets, e.g. `f[2, 3](...)`"))
+    }
+    return Err(resolve.problem("SHK-T009", st.nat_sites[i], "expected " + types.show(x) + ", found " + types.show(y)))
+  }
+  let shaped = fn(t: Ty) { tensor.is_sized(st.g, t) || tensor.is_tensor(t) }
+  for call in st.nat_calls {
+    let callee = call.callee
+    let at = loc(st, call.at)
+    let names = callee.generics[0..<call.args.len()]
+    let args = call.args.iter().map(fn(t: Ty) { res(st, t) }).collect()
+    if st.nat_module {
+      let nats = fn(all: Array[String]) { all.iter().filter(fn(n: String) { n.starts_with("$") }).collect() }
+      let mut given: Array[Ty] = []
+      for i in 0..<names.len() { if names[i].starts_with("$") { given = given.push(args[i]) } }
+      st.nat_edges = st.nat_edges.push(NatEdge { at, from: resolve.packed(sig.decl), to: resolve.packed(callee.decl), name: display(callee.name).replace("@", "."), source: nats(sig.generics), target: nats(names), args: given })
+    }
+    if !takes_nat(callee) || args.iter().any(fn(t: Ty) { types.has_var(t) }) { continue }
+    let mut held = true
+    for fact in callee.nats {
+      let goal = types.substitute(fact, names, args)
+      if types.nat_proves(sig.nats, goal) { continue }
+      let owner = "'" + display(callee.name).replace("@", ".") + "' requires `where " + types.show_fact(fact) + "`"
+      let detail = match goal {
+        Ty.TyNat(_) => {
+          let mut known: Array[String] = []
+          for i in 0..<names.len() { if types.substitute(fact, [names[i]], [Ty.TyUnit]) != fact { known = known.push(names[i].replace("$", "") + " = " + types.show(args[i])) } }
+          owner + ", which " + known.join(", ") + " does not satisfy"
+        },
+        _ => owner + ", and the caller does not guarantee it: add `where " + types.show_fact(goal) + "` to '" + st.caller.replace("@", ".") + "'"
+      }
+      st.nat_failures = st.nat_failures.push(resolve.problem("SHK-T009", at, detail))
+      held = false
+      break
+    }
+    if !held { continue }
+    for t in callee.params.push(callee.result) {
+      let actual = types.substitute(t, names, args)
+      if let Some(message) = types.nat_range_error(actual) {
+        return Err(resolve.problem("SHK-T009", at, message))
+      }
+      if let Some(bad) = types.invalid_shape(actual, shaped) {
+        return Err(resolve.problem("SHK-T009", at, "this call of '" + display(callee.name).replace("@", ".") + "' needs the type " + types.shape_error(bad).replace(" needs ", ", which needs ")))
+      }
+    }
+  }
+  Ok(st)
+}
+
+// The strongly connected component of each node (Kosaraju), without recursion
+// of its own: a call graph can be deep.
+fn components(count: Int, edges: Array[(Int, Int)]) -> Array[Int] {
+  let mut forward: Array[Array[Int]] = Array.filled(count, [])
+  let mut backward: Array[Array[Int]] = Array.filled(count, [])
+  for (a, b) in edges {
+    forward[a] = forward[a].push(b)
+    backward[b] = backward[b].push(a)
+  }
+  let mut seen: Array[Bool] = Array.filled(count, false)
+  let mut order: Array[Int] = []
+  for root in 0..<count {
+    if seen[root] { continue }
+    seen[root] = true
+    let mut stack = [(root, 0)]
+    while !stack.is_empty() {
+      let top = stack.len() - 1
+      let (v, i) = stack[top]
+      if i == forward[v].len() {
+        order = order.push(v)
+        stack = stack[0..<top]
+        continue
+      }
+      stack[top] = (v, i + 1)
+      let w = forward[v][i]
+      if !seen[w] {
+        seen[w] = true
+        stack = stack.push((w, 0))
+      }
+    }
+  }
+  let mut out: Array[Int] = Array.filled(count, -1)
+  for k in 0..<count {
+    let root = order[count - 1 - k]
+    if out[root] >= 0 { continue }
+    out[root] = root
+    let mut stack = [root]
+    while !stack.is_empty() {
+      let v = stack[stack.len() - 1]
+      stack = stack[0..<stack.len() - 1]
+      for w in backward[v] {
+        if out[w] < 0 {
+          out[w] = root
+          stack = stack.push(w)
+        }
+      }
+    }
+  }
+  out
+}
+
+fn class_of(classes: Array[Int], i: Int) -> Int {
+  let mut at = i
+  while classes[at] != at { at = classes[at] }
+  at
+}
+
+// Every call inside a recursion cycle must hand on the caller's own const
+// parameters, and every way around the cycle must return each parameter to its
+// own place. Anything else makes the Nats of the instances vary, and unlike a
+// growing type argument a varying Nat has no size that `mono.oversized` sees.
+fn varying_recursion(edges: Array[NatEdge]) -> Option[Problem] {
+  if edges.iter().all(fn(e: NatEdge) { e.target.is_empty() }) {
+    return None
+  }
+  let mut nodes: Map[Int, Int] = Map.new()
+  // The first of the consecutive classes of a declaration's const parameters.
+  let mut offsets: Array[Int] = []
+  let mut widths: Array[Int] = []
+  let mut classes: Array[Int] = []
+  let mut pairs: Array[(Int, Int)] = []
+  for e in edges {
+    let mut ends: Array[Int] = []
+    for (decl, names) in [(e.from, e.source), (e.to, e.target)] {
+      let id = match nodes.get(decl) {
+        Some(id) => id,
+        None => {
+          let id = offsets.len()
+          nodes = nodes.insert(decl, id)
+          offsets = offsets.push(classes.len())
+          widths = widths.push(names.len())
+          let first = classes.len()
+          for i in 0..<names.len() { classes = classes.push(first + i) }
+          id
+        },
+      }
+      ends = ends.push(id)
+    }
+    pairs = pairs.push((ends[0], ends[1]))
+  }
+  let groups = components(offsets.len(), pairs)
+  for k in 0..<edges.len() {
+    let e = edges[k]
+    let (from, to) = pairs[k]
+    if groups[from] != groups[to] { continue }
+    for i in 0..<e.args.len() {
+      let own = match e.args[i] {
+        Ty.TyParam(n) => e.source.index_of(n),
+        _ => None,
+      }
+      let message = "recursive call of '" + e.name + "' changes its const Nat argument " + e.target[i].replace("$", "") + " to `" + types.show(e.args[i]) + "`: each Nat is another instance, so every call of a recursion cycle must pass the caller's const parameters unchanged; pass a value that changes as an Int parameter"
+      match own {
+        Some(j) if i < widths[to] && j < widths[from] => {
+          let a = class_of(classes, offsets[to] + i)
+          let b = class_of(classes, offsets[from] + j)
+          classes[a] = b
+          // Two parameters of one declaration in one class have changed places.
+          for id in 0..<offsets.len() {
+            if groups[id] != groups[from] { continue }
+            for x in 0..<widths[id] {
+              for y in 0..<x {
+                if class_of(classes, offsets[id] + x) == class_of(classes, offsets[id] + y) {
+                  return Some(resolve.problem("SHK-T002", e.at, message))
+                }
+              }
+            }
+          }
+        },
+        _ => return Some(resolve.problem("SHK-T002", e.at, message)),
+      }
+    }
+  }
+  None
+}
+
 fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
   let mut st = settle(st)?
   if let Some(i) = st.items.first() {
@@ -7156,6 +7412,7 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
     }
     st = St { instances: st.instances.insert(resolve.packed(site), out), ..st }
   }
+  let st = nat_checks(st, sig)?
   for heap in [true, false] {
     for (site, key, kind) in st.keys {
       if (kind == "Heap") != heap { continue }
@@ -7213,7 +7470,8 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
     }
   }
   if let Some(p) = first {
-    return Err(p)
+    // The failed clause of a call explains the invalid shape of its result.
+    return Err(if p.code == "SHK-T009" && !st.nat_failures.is_empty() { st.nat_failures[0] } else { p })
   }
   let allowed = codec_params(st)
   for (n, data) in st.codec_bounds {
@@ -7299,7 +7557,7 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
   for h in st.holes {
     all_holes = all_holes.push(Hole { ty: res(st, h.ty), ..h })
   }
-  Ok(St { types: types_out, all_holes, holes: [], discards: [], keys: [], comparisons: [], uses: [], demands: [], pending: [], copied: [], const_args: [], methods: [], messages: [], named: [], ..st })
+  Ok(St { nat_sites: [], nat_calls: [], types: types_out, all_holes, holes: [], discards: [], keys: [], comparisons: [], uses: [], demands: [], pending: [], copied: [], const_args: [], methods: [], messages: [], named: [], ..st })
 }
 
 // Discarded values of expressions without effects (ADR 0122, SHK-T015).
@@ -7891,7 +8149,9 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let m = sig.home
   let md = st.g.modules[m]
   let f = sig.function
-  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], const_args: [], methods: [], messages: [], uses: [], demands: [], pending: [], named: [], items: [], equalities: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
+  // The facts of a `where` clause hold in the whole body (ADR 0402).
+  let g = if st.g.nats == Some(sig.nats) { st.g } else { Globals { nats: Some(sig.nats), ..st.g } }
+  let st = St { g, nat_sites: [], nat_calls: [], m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], const_args: [], methods: [], messages: [], uses: [], demands: [], pending: [], named: [], items: [], equalities: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
   let decl_row = Row { callback: sig.asynchronous && sig.name != md.prefix + f.signature.name.text, ..sig.row }
   let st = St { types: st.types.insert(resolve.packed(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
   let st = define(st, sig.decl, sig.decl)
@@ -7986,7 +8246,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
 }
 
 fn blank(g: Globals, lenient: Bool, affine: moves.Rules) -> St {
-  St { lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], equalities: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], g, awaited: None, async_base: 0, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, instance: ([], []), masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
+  St { nat_module: false, nat_edges: [], nat_failures: [], nat_sites: [], nat_calls: [], lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], equalities: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], g, awaited: None, async_base: 0, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, instance: ([], []), masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
 }
 
 // Whether the type of a closed choice meets the bounds of its impl. Code that
@@ -7994,6 +8254,8 @@ fn blank(g: Globals, lenient: Bool, affine: moves.Rules) -> St {
 pub fn holds(g: Globals, c: resolve.Choice) -> Bool {
   let i = c.info.source
   all_bounds(i.generics, i.bounds).is_empty() || satisfied(blank(g, false, moves.none()), c)
+}
+
 }
 
 // Globals and package-wide checks always see the current graph. Only
@@ -8005,6 +8267,7 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
 fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
   let mut st = blank(g, lenient, moves.rules(g)?)
+  let g = Globals { nats: Some([]), ..g }
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
@@ -8015,7 +8278,8 @@ fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, A
     if hits.contains(m) { continue }
     let prefix = g.modules[m].prefix
     let md = g.modules[m]
-    st = St { m, file: md.file, arena: md.program.arena, ..st }
+    st = St { m, file: md.file, arena: md.program.arena, nat_module: declares_nat(md.program), ..st }
+    st = St { nat_module: declares_nat(md.program), m, file: md.file, arena: md.program.arena, ..st }
     declared_objects(st)?
     for op in md.program.operations {
       let site = loc(st, op.name.span)
@@ -8080,6 +8344,7 @@ fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, A
   }
   for m in 0..<g.modules.len() {
     if hits.contains(m) { continue }
+    st.nat_module = declares_nat(g.modules[m].program)
     for i in g.modules[m].program.impls {
       if let Some(written) = i.interface {
         let md = g.modules[m]
@@ -8129,6 +8394,16 @@ fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, A
       }
     }
   }
+  // A module that its cache entry covers passed this check with it: imports
+  // have no cycles, so a recursion cycle lies in one module.
+  let mut nat_problems = st.nat_failures
+  if let Some(p) = varying_recursion(st.nat_edges) { nat_problems = [p].concat(nat_problems) }
+  for p in nat_problems {
+    if !lenient {
+      return Err(p)
+    }
+    problems = problems.push(p)
+  }
   if let Err(p) = obligations(st) {
     if !lenient {
       return Err(p)
@@ -8163,5 +8438,5 @@ fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, A
   for (_, t) in st.types.iter() { out = out.push(t) }
   let mut selections: Array[(Loc, resolve.Selection)] = []
   for (_, found) in st.selections.iter() { selections = selections.push(found) }
-  Ok((Checked { origins: [], reread: st.obligations.iter().map(fn(o: moves.Obligation) { o.at.file }).collect(), pattern_types: st.pattern_types, associated: st.associated, instances: st.instances, calls: st.calls, coercions: st.coercions, selections, g, defs, types: out }, problems.concat(st.problems)))
+  Ok((Checked { origins: [], reread: st.obligations.iter().map(fn(o: moves.Obligation) { o.at.file }).collect(), pattern_types: st.pattern_types, associated: st.associated, instances: st.instances, calls: st.calls, coercions: st.coercions, selections, g: Globals { nats: None, ..g }, defs, types: out }, problems.concat(st.problems)))
 }

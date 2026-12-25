@@ -108,6 +108,8 @@ pub struct FnSig {
   pub params: Array[Ty],
   pub result: Ty,
   pub row: Row,
+  // The `where` clause: linear Nats that are each at least zero (ADR 0402).
+  pub nats: Array[Ty],
   pub asynchronous: Bool,
   pub visibility: Visibility,
   pub function: ast.Function,
@@ -201,6 +203,10 @@ pub struct Globals {
   pub parameters: Map[String, Array[String]],
   // The aliases whose targets `lower` is inside.
   pub expanding: Array[String],
+  // What the declaration being checked knows about its Nats: `axis` proves
+  // from it that no written subtraction is negative (ADR 0402). `None` once
+  // the program is checked, when lowering reads the same types again.
+  pub nats: Option[Array[Ty]],
 }
 
 // ------------------------------------------------------------- loading
@@ -1447,6 +1453,20 @@ fn linked_type(l: Loader, file: Int, t: TypeExpr) -> Result[Unit, Problem] {
       for b in bounds { linked_type(l, file, b)? }
       Ok(())
     },
+    TypeKind.NatArith(_, a, b) => {
+      linked_nat(l, file, a)?
+      linked_nat(l, file, b)
+    },
+    _ => Ok(()),
+  }
+}
+
+// A name inside Nat arithmetic is a const parameter or a constant, never a
+// type. `axis` diagnoses any other; only a module must be linked here.
+fn linked_nat(l: Loader, file: Int, t: TypeExpr) -> Result[Unit, Problem] {
+  match t.kind {
+    TypeKind.Named(n, _) if n.text.contains("::") => linked(l, file, n, "value"),
+    TypeKind.NatArith(_, _, _) => linked_type(l, file, t),
     _ => Ok(()),
   }
 }
@@ -1459,6 +1479,10 @@ fn linked_prototype(l: Loader, file: Int, f: ast.Prototype) -> Result[Unit, Prob
     }
   }
   linked_row(l, file, f.effect_row)?
+  for n in f.nats {
+    linked_nat(l, file, n.left)?
+    linked_nat(l, file, n.right)?
+  }
   match f.result {
     Some(t) => linked_type(l, file, t),
     None => Ok(()),
@@ -2470,6 +2494,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
       Ok(Ty.TyDyn(types.TraitRef { args, ..types.trait_ref(q, markers.contains("Send"), markers.contains("Sync")) }))
     },
     TypeKind.Const(n) => Err(problem("SHK-T002", at(file, n.span), "expected a type, found Nat")),
+    TypeKind.NatArith(_, _, _) => Err(problem("SHK-T002", at(file, t.span), "expected a type, found Nat arithmetic; only a const Nat argument takes it")),
     TypeKind.Projection(a, b) => Ok(Ty.TyProj(a.text, b.text)),
     TypeKind.Named(n, args) => {
       let text = n.text
@@ -2507,7 +2532,9 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
               if g.expanding.len() >= 64 || g.expanding.contains(q) {
                 return Err(problem("SHK-T002", at(file, n.span), "cyclic or deeply nested type alias"))
               }
-              let target = lower(Globals { expanding: g.expanding.push(q), ..g }, alias.home, alias.generics, alias.target)?
+              // The target knows nothing about the caller's parameters.
+              let scoped = if g.nats == None || !has_nat(alias.generics) { g } else { Globals { nats: Some([]), ..g } }
+              let target = lower(Globals { expanding: g.expanding.push(q), ..scoped }, alias.home, alias.generics, alias.target)?
               return checked_shape(types.substitute(target, alias.generics, lowered), at(file, n.span))
             },
             None => (),
@@ -2529,6 +2556,9 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
 fn argument_count(site: Loc, text: String) -> Problem { problem("SHK-T002", site, "wrong number of type arguments for " + text.replace("::", ".")) }
 
 fn checked_shape(t: Ty, site: Loc) -> Result[Ty, Problem] {
+  if let Some(message) = types.nat_range_error(t) {
+    return Err(problem("SHK-T009", site, message))
+  }
   if let Ty.TyNamed(key, _) = t {
     if ["Tensor", "Vector", "Matrix"].contains(key) && types.shape_size(t) == 0 {
       return Err(problem("SHK-T009", site, "expected " + (if key == "Tensor" { "1–8 " } else { "" }) + "positive dimensions and at most 1048576 elements"))
@@ -2541,9 +2571,74 @@ fn decimal_nat_text(w: String) -> Bool {
   !w.is_empty() && w.chars().all(fn(c: Char) { c >= '0' && c <= '9' })
 }
 
+fn has_nat(generics: Array[String]) -> Bool { generics.iter().any(fn(n: String) { n.starts_with("$") }) }
+
+// Combine two Nats into the normal form of ADR 0402. The type system decides
+// equality of linear expressions only, so nothing else has a form.
+fn nat_operation(g: Globals, site: Loc, op: String, a: Ty, b: Ty) -> Result[Ty, Problem] {
+  let written = fn() {
+    let side = fn(t: Ty) { if types.is_nat_sum(t) { "(" + types.show(t) + ")" } else { types.show(t) } }
+    side(a) + " " + op + " " + side(b)
+  }
+  let value = match op {
+    "+" => types.nat_add(a, b),
+    "-" => {
+      let difference = types.nat_sub(a, b)
+      if let Some(facts) = g.nats {
+        if !types.nat_proves(facts, difference) {
+          let hint = if types.nat_value(difference) == None { "; it needs `where " + types.show_fact(difference) + "`, which a function or method declares" } else { "" }
+          return Err(problem("SHK-T009", site, "const Nat subtraction '" + written() + "' can be negative" + hint))
+        }
+      }
+      difference
+    },
+    "*" => match (types.nat_value(a), types.nat_value(b)) {
+      (Some(k), _) => types.nat_scale(k, b),
+      (_, Some(k)) => types.nat_scale(k, a),
+      _ => return Err(problem("SHK-T002", site, "const Nat product '" + written() + "' is not linear: one factor must be a constant")),
+    },
+    _ => return Err(problem("SHK-T002", site, "const Nat arithmetic has no '" + op + "': only `+`, `-` and multiplication by a constant are linear")),
+  }
+  // A `where` clause compares integers, so only its written terms are Nats.
+  if types.nat_value(value) == Some(types.NAT_OVERFLOW) || g.nats != None && types.nat_out_of_range(value) != None {
+    return Err(problem("SHK-T002", site, "const Nat expression '" + written() + "' is out of range (expected 0..=4294967295)"))
+  }
+  Ok(value)
+}
+
+// The facts of a `where` clause, each a linear Nat that is at least zero.
+fn nat_facts(g: Globals, m: Int, generics: Array[String], bounds: Array[ast.NatBound]) -> Result[Array[Ty], Problem] {
+  let mut out: Array[Ty] = []
+  if !bounds.is_empty() && !has_nat(generics) {
+    return Err(problem("SHK-T002", at(g.modules[m].file, bounds[0].op.span), "a `where` clause compares const Nat parameters, and this function has none"))
+  }
+  // The clause is what proves a subtraction, so it needs no proof itself.
+  let free = Globals { nats: None, ..g }
+  for b in bounds {
+    let left = axis(free, m, generics, b.left)?
+    let right = axis(free, m, generics, b.right)?
+    let one = Ty.TyNat(1)
+    let facts = match b.op.text {
+      ">=" => [types.nat_sub(left, right)],
+      ">" => [types.nat_sub(types.nat_sub(left, right), one)],
+      "<=" => [types.nat_sub(right, left)],
+      "<" => [types.nat_sub(types.nat_sub(right, left), one)],
+      _ => [types.nat_sub(left, right), types.nat_sub(right, left)],
+    }
+    for f in facts {
+      if f == Ty.TyNat(types.NAT_OVERFLOW) {
+        return Err(problem("SHK-T002", at(g.modules[m].file, b.op.span), "const Nat arithmetic overflows (expected 0..=4294967295)"))
+      }
+      out = out.push(f)
+    }
+  }
+  Ok(out)
+}
+
 pub fn axis(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
   let site = at(g.modules[m].file, t.span)
   match t.kind {
+    TypeKind.NatArith(op, a, b) => return nat_operation(g, site, op.text, axis(g, m, generics, a)?, axis(g, m, generics, b)?),
     TypeKind.Const(n) => {
       if !decimal_nat_text(n.text) {
         return Err(problem("SHK-T002", site, format("const Nat argument '{}' must be an unsigned decimal literal (0..=4294967295)", n.text)))
@@ -2707,6 +2802,8 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
   let s = f.signature
   // Inherent methods already carry the impl parameters on the prototype.
   let generics = outer.concat(generic_names(s.generics).iter().filter(fn(key: String) { !outer.contains(key) }).collect())
+  let nats = nat_facts(g, m, generics, s.nats)?
+  let g = if has_nat(generics) { Globals { nats: Some(nats), ..g } } else { g }
   let mut params: Array[Ty] = []
   let mut seen: Set[String] = Set.new()
   for p in s.params {
@@ -2721,7 +2818,7 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
     Some(t) => lower(g, m, generics, t)?,
     None => Ty.TyUnit,
   }
-  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(g, m, generics, s.effect_row)?, asynchronous: s.asynchronous, visibility: f.visibility, function: f })
+  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(g, m, generics, s.effect_row)?, nats, asynchronous: s.asynchronous, visibility: f.visibility, function: f })
 }
 
 // The built-in method table, by method name, and the static functions.
@@ -3446,7 +3543,12 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
   for tr in md.program.traits {
     let mut members: Set[String] = Set.new()
     for item in tr.associated { members = unique(members, item.text, at(md.file, item.span))? }
-    for req in tr.methods { members = unique(members, req.name.text, at(md.file, req.name.span))? }
+    for req in tr.methods {
+      members = unique(members, req.name.text, at(md.file, req.name.span))?
+      if !req.nats.is_empty() {
+        return Err(problem("SHK-T007", at(md.file, req.nats[0].op.span), "method '" + req.name.text + "' of a trait cannot declare a `where` clause"))
+      }
+    }
   }
   for (index, i) in md.program.impls.iter().enumerate() {
     let owner = canonical(g, m, head(i.target))
@@ -3479,6 +3581,9 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
       let mut methods: Map[String, Array[ast.Function]] = Map.new()
       for f in i.methods {
         methods = grouped(methods, f.signature.name.text, f)
+        if !f.signature.nats.is_empty() {
+          return Err(problem("SHK-T007", at(md.file, f.signature.nats[0].op.span), "method '" + f.signature.name.text + "' implements trait " + name + ", so it cannot declare a `where` clause: the trait's callers would not see it"))
+        }
         if !required.contains(f.signature.name.text) {
           return Err(problem("SHK-T007", at(md.file, f.signature.name.span), "method '" + f.signature.name.text + "' is not declared in trait " + name))
         }
@@ -3587,7 +3692,7 @@ pub fn library_globals(modules: Array[Module]) -> Result[Globals, Problem] {
 
 fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[Globals, Problem] {
   let (builtins, statics) = builtin_table(used)
-  let mut g = Globals { impls: Map.new(), modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), groups: Map.new(), expansions: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new(), expanding: [] }
+  let mut g = Globals { nats: None, impls: Map.new(), modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), groups: Map.new(), expansions: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new(), expanding: [] }
   g = implementation_tables(g)
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()

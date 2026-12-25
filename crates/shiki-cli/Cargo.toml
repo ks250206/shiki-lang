@@ -503,3 +503,7 @@ path = "tests/selfhost_dyn_async.rs"
 [[test]]
 name = "selfhost_typed_handlers"
 path = "tests/selfhost_typed_handlers.rs"
+
+[[test]]
+name = "selfhost_phase17_const_nat_arith"
+path = "tests/selfhost_phase17_const_nat_arith.rs"

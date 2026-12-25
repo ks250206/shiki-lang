@@ -96,8 +96,7 @@ fn ty_at(cx: Context, file: Int, s: Span) -> Option[Ty] {
 
 fn may_borrow(g: Globals, t: Ty, seen: Set[String]) -> Bool {
   match t {
-    Ty.TyUnit | Ty.TyNever | Ty.TyInt | Ty.TyFixed(_) | Ty.TyNarrow(_) | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyString | Ty.TyEnumSet(_) | Ty.TyNat(_) | Ty.TyDim(_) | Ty.TyOther(_) => false,
-    // The value of a `const N: Nat` parameter is a plain Int.
+    Ty.TyUnit | Ty.TyNever | Ty.TyInt | Ty.TyFixed(_) | Ty.TyNarrow(_) | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyString | Ty.TyEnumSet(_) | Ty.TyNat(_) | Ty.TyNatLin(_, _, _) | Ty.TyDim(_) | Ty.TyOther(_) => false,
     Ty.TyParam(p) if p.starts_with("$") => false,
     Ty.TySlice(_) | Ty.TyStrView | Ty.TyIter(_) | Ty.TyFn(_, _, _) | Ty.TyParam(_) | Ty.TyVar(_) | Ty.TyDyn(_) | Ty.TyProj(_, _) => true,
     // A shared cell keeps what it holds alive, so only that can borrow.

@@ -726,6 +726,151 @@ fn decimal_nat(w: String) -> Bool {
   digits.len() < 10 || digits.len() == 10 && digits <= "4294967295"
 }
 
+// Whether the tokens of one type argument are Nat arithmetic (ADR 0402):
+// names, decimals and parentheses joined by at least one operator. A leading
+// sign keeps its ordinary diagnostic.
+fn nat_arithmetic(p: Input, a: Int, b: Int) -> Bool {
+  let mut operators = 0
+  let first = nl(p, a)
+  for i in first..<b {
+    match p.w[i] {
+      "+" | "-" | "*" | "/" | "%" => {
+        if i == first {
+          return false
+        }
+        operators += 1
+      },
+      "(" | ")" | "." | "\n" => (),
+      "dyn" | "fn" => return false,
+      _ => if p.ts[i].kind != Kind.Int && !ident(p, i) {
+        return false
+      },
+    }
+  }
+  operators > 0
+}
+
+const NAT_OPERATORS: Int = 64
+
+// One operand of Nat arithmetic: a decimal, a name or a group.
+fn read_nat_operand(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
+  let i = nl(p, a)
+  if i >= b || depth >= 96 {
+    return invalid(p, i, "expected a decimal Nat or a const parameter")
+  }
+  if p.w[i] == "(" && p.close[i] > i {
+    let inner = read_nat(p, i + 1, p.close[i], depth + 1)
+    if has_failure(inner.nodes) {
+      return inner
+    }
+    if nl(p, inner.pos) != p.close[i] {
+      return invalid(p, nl(p, inner.pos), "expected ')'")
+    }
+    return Parsed { nodes: [], pos: p.close[i] + 1 }
+  }
+  if p.ts[i].kind == Kind.Int {
+    if !decimal_nat(p.w[i]) {
+      let d = Diagnostic { code: "SHK-T002", ..error(p.ts[i], "expected a decimal Nat up to 4294967295") }
+      return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", i, i + 1) }], pos: i }
+    }
+    return Parsed { nodes: [], pos: i + 1 }
+  }
+  if !ident(p, i) {
+    return invalid(p, i, "expected a decimal Nat or a const parameter")
+  }
+  Parsed { nodes: [], pos: if i + 2 < b && p.w[i + 1] == "." && ident(p, i + 2) { i + 3 } else { i + 1 } }
+}
+
+// Operands joined by `+ - * / %`. `nat_type` gives them their precedence.
+fn read_nat(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
+  let start = nl(p, a)
+  let mut operand = read_nat_operand(p, start, b, depth)
+  let mut operators = 0
+  while !has_failure(operand.nodes) && operand.pos < b && ["+", "-", "*", "/", "%"].contains(p.w[operand.pos]) {
+    operators += 1
+    if operators > NAT_OPERATORS {
+      return invalid(p, operand.pos, "a const Nat expression has at most 64 operators")
+    }
+    operand = read_nat_operand(p, operand.pos + 1, b, depth)
+  }
+  if has_failure(operand.nodes) {
+    return operand
+  }
+  Parsed { nodes: [node(p, "NatExpression", start, operand.pos)], pos: operand.pos }
+}
+
+// Read one argument of a type argument list, which may be Nat arithmetic.
+fn read_argument(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
+  let end = until(p, a, b, [","])
+  if nat_arithmetic(p, a, end) { read_nat(p, a, end, depth) } else { read_type(p, a, b, depth) }
+}
+
+// The tree of an expression that `read_nat` accepts: it splits at the last
+// operator that binds loosest, so equal operators associate to the left.
+fn nat_type(p: Input, a: Int, b: Int) -> TypeExpr {
+  let start = nl(p, a)
+  let mut end = b
+  while end > start + 1 && p.w[end - 1] == "\n" { end -= 1 }
+  let mut split = -1
+  let mut loose = false
+  let mut i = start
+  while i < end {
+    match p.w[i] {
+      "+" | "-" => {
+        split = i
+        loose = true
+      },
+      "*" | "/" | "%" => if !loose { split = i },
+      _ => (),
+    }
+    i = p.close[i] + 1
+  }
+  if split >= 0 {
+    return TypeExpr { span: span(p, start, end), kind: TypeKind.NatArith(name(p, split), nat_type(p, start, split), nat_type(p, split + 1, end)) }
+  }
+  if p.w[start] == "(" { nat_type(p, start + 1, p.close[start]) } else { ty(p, start, end) }
+}
+
+const NAT_COMPARISONS: Array[String] = [">=", ">", "<=", "<", "=="]
+
+// The `where` clause of a function (ADR 0402): comparisons of linear Nat
+// expressions, joined by `,` or `&&`.
+fn where_clause(p: Input, a: Int, b: Int) -> (Array[ast.NatBound], Parsed) {
+  let mut out: Array[ast.NatBound] = []
+  let mut i = nl(p, a + 1)
+  loop {
+    if ident(p, i) && p.w[i + 1] == ":" {
+      return (out, invalid(p, i + 1, "a `where` clause compares const Nat parameters, as in `where N >= 1`; write a trait bound in the type parameter list, as in [T: Show]"))
+    }
+    let left = read_nat(p, i, b, 0)
+    if has_failure(left.nodes) {
+      return (out, left)
+    }
+    let op = nl(p, left.pos)
+    if op >= b || !NAT_COMPARISONS.contains(p.w[op]) {
+      return (out, invalid(p, op, "expected `>=`, `>`, `<=`, `<` or `==` between const Nat expressions"))
+    }
+    let right = read_nat(p, op + 1, b, 0)
+    if has_failure(right.nodes) {
+      return (out, right)
+    }
+    out = out.push(ast.NatBound { left: nat_type(p, i, left.pos), op: name(p, op), right: nat_type(p, op + 1, right.pos) })
+    i = right.pos
+    if i < b && (p.w[i] == "," || p.w[i] == "&&") {
+      i = nl(p, i + 1)
+      // The last comparison can end with a comma.
+      if p.w[i - 1] != "&&" && ["{", "effects", "requires", "ensures", "decreases"].contains(p.w[i]) {
+        return (out, Parsed { nodes: [], pos: i })
+      }
+      continue
+    }
+    if i < b && (p.w[i] == "||" || NAT_COMPARISONS.contains(p.w[i])) {
+      return (out, invalid(p, i, "join the comparisons of a `where` clause with `,`: all of them must hold"))
+    }
+    return (out, Parsed { nodes: [], pos: i })
+  }
+}
+
 fn type_list_nodes(p: Input, open: Int, depth: Int) -> Array[Node] {
   let stop = closing(p, open)
   let mut i = open + 1
@@ -734,7 +879,7 @@ fn type_list_nodes(p: Input, open: Int, depth: Int) -> Array[Node] {
     return [failure(p, i, "expected type argument")]
   }
   while !(i == stop && p.w[i] == closer(p.w[open])) {
-    let t = read_type(p, i, stop, depth + 1)
+    let t = read_argument(p, i, stop, depth + 1)
     nodes = nodes.concat(t.nodes)
     if has_failure(t.nodes) {
       return nodes
@@ -1091,7 +1236,7 @@ fn type_at(p: Input, a: Int, b: Int, depth: Int, position: String) -> Parsed {
       i = u.pos
     } else {
       loop {
-        let t = read_type(p, i, stop, depth + 1)
+        let t = read_argument(p, i, stop, depth + 1)
         nodes = nodes.concat(t.nodes)
         if has_failure(t.nodes) {
           return Parsed { nodes, pos: t.pos }
@@ -1212,9 +1357,12 @@ fn complete_type_args(p: Input, open: Int, depth: Int) -> Option[Array[Node]] {
   }
   let mut out: Array[Node] = []
   let mut k = nl(p, open + 1)
+  // `fs[i + 1](x)` may call an element, so inference tells what a single sum
+  // is. No value that takes several indices holds a function.
+  let several = until(p, k, stop, [","]) < stop
   while k < stop {
     let end = until(p, k, stop, [","])
-    let t = read_type(p, k, end, depth + 1)
+    let t = if several { read_argument(p, k, end, depth + 1) } else { read_type(p, k, end, depth + 1) }
     if has_failure(t.nodes) || nl(p, t.pos) != end {
       return None
     }
@@ -2496,6 +2644,20 @@ fn late(p: Input, code: String, at: Int, end: Int, message: String) -> Node {
   Node { issue: Some(d), ..node(p, "Failure", at, if end > at { end } else { at + 1 }) }
 }
 
+// The `where` clause of a declaration, when one follows. Only a function or
+// method with a body takes one: its calls are checked against it.
+fn read_where(p: Input, h: Prefix, a: Int, b: Int, prototype: Bool) -> Parsed {
+  let at = nl(p, a)
+  if at >= b || p.w[at] != "where" {
+    return Parsed { nodes: [], pos: a }
+  }
+  if prototype || p.w[h.next] != "fn" {
+    return invalid(p, at, "only a function or method with a body can declare a `where` clause")
+  }
+  let (_, clause) = where_clause(p, at, b)
+  clause
+}
+
 fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, member: Bool, interface: Bool) -> Parsed {
   let key = h.next + 1
   let mut i = key + 1
@@ -2603,7 +2765,7 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
     }
   }
   if p.w[i] == "->" {
-    let t = type_at(p, nl(p, i + 1), until(p, i + 1, b, ["effects", "requires", "ensures", "decreases", "{", ";"]), 0, "Result")
+    let t = type_at(p, nl(p, i + 1), until(p, i + 1, b, ["effects", "requires", "ensures", "decreases", "where", "{", ";"]), 0, "Result")
     nodes = nodes.concat(t.nodes)
     i = t.pos
     for n in nodes { if n.kind == "Failure" {
@@ -2611,6 +2773,12 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
     }
     }
   }
+  let leading = read_where(p, h, i, b, prototype)
+  if has_failure(leading.nodes) {
+    return Parsed { nodes: nodes.concat(leading.nodes), pos: leading.pos }
+  }
+  let constrained = leading.pos > i
+  i = leading.pos
   let mut asynchronous = false
   let declared_row = p.w[nl(p, i)] == "effects"
   if declared_row {
@@ -2635,6 +2803,14 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
   if !declared_row && !callbacks.is_empty() {
     return Parsed { nodes: nodes.push(late(p, "SHK-E001", callbacks[0], i, "callback row '| " + tails[0] + "' must match the function effect row")), pos: i }
   }
+  if constrained && p.w[nl(p, i)] == "where" {
+    return invalid(p, nl(p, i), "duplicate `where` clause")
+  }
+  let trailing = read_where(p, h, i, b, prototype)
+  if has_failure(trailing.nodes) {
+    return Parsed { nodes: nodes.concat(trailing.nodes), pos: trailing.pos }
+  }
+  i = trailing.pos
   while ["requires", "ensures", "decreases"].contains(p.w[nl(p, i)]) {
     let start = nl(p, nl(p, i) + 1)
     if start >= b {
@@ -3817,7 +3993,7 @@ fn types(p: Input, open: Int) -> Array[TypeExpr] {
   let mut i = open + 1
   while i < p.close[open] {
     let end = until(p, i, p.close[open], [","])
-    if i < end { out = out.push(ty(p, i, end)) }
+    if i < end { out = out.push(if nat_arithmetic(p, i, end) { nat_type(p, i, end) } else { ty(p, i, end) }) }
     i = end + 1
   }
   out
@@ -4247,6 +4423,9 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int, children: Array[Int]) -> 
   }
   if ["Type", "TupleType", "FunctionType", "Projection", "NatArgument"].contains(n.kind) {
     return Ok(Syntax.Annotation(ty(p, a, b)))
+  }
+  if n.kind == "NatExpression" {
+    return Ok(Syntax.Annotation(nat_type(p, a, b)))
   }
   let tag = n.tag
   let k = match tag {
@@ -5342,6 +5521,7 @@ fn specialize(t: TypeExpr, target: TypeExpr) -> TypeExpr {
       for a in args { items = items.push(specialize(a, target)) }
       TypeExpr { kind: TypeKind.Dyn(items), ..t }
     },
+    TypeKind.NatArith(op, a, b) => TypeExpr { kind: TypeKind.NatArith(op, specialize(a, target), specialize(b, target)), ..t },
     _ => t,
   }
 }
@@ -5419,6 +5599,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
   let mut postconditions: Array[Int] = []
   let mut measure: Option[Int] = None
   let mut bounds: Array[ast.WhereBound] = []
+  let mut nats: Array[ast.NatBound] = []
   let mut effect_row = ast.no_effects()
   while i < b && p.w[i] != "{" {
     let w = p.w[i]
@@ -5437,6 +5618,10 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
       else if w == "ensures" { postconditions = postconditions.push(arena.len() - 1) }
       else { measure = Some(arena.len() - 1) }
       i = clause.pos
+    } else if w == "where" {
+      let (constraints, clause) = where_clause(p, i, b)
+      nats = nats.concat(constraints)
+      i = if clause.pos > i { clause.pos } else { i + 1 }
     } else if i + 2 < b && p.w[i + 1] == ":" {
       let stop = until(p, i + 2, b, [",", "{", "\n"])
       bounds = bounds.push(ast.WhereBound { param: name(p, i), bound: ty(p, i + 2, stop), inherited: false })
@@ -5444,7 +5629,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
     } else if w == "fn" || w == "type" || w == "@" || w == "pub" || w == "async" { break }
     else { i = p.close[i] + 1 }
   }
-  let signature = Prototype { attributes: head.attrs, no_alloc: head.attrs.iter().any(fn(attr: Attribute) { attr.name.text == "no_alloc" }), name: name(p, key), generics: generics(p, key + 1), params, result, effect_row, bounds, asynchronous: head.asynchronous }
+  let signature = Prototype { attributes: head.attrs, no_alloc: head.attrs.iter().any(fn(attr: Attribute) { attr.name.text == "no_alloc" }), name: name(p, key), generics: generics(p, key + 1), params, result, effect_row, bounds, nats, asynchronous: head.asynchronous }
   let mut implementation: Option[Function] = None
   if i < b && p.w[i] == "{" {
     let mut aliases = p.aliases
@@ -5786,7 +5971,7 @@ fn parse_mode(source: String, implicit: Array[(String, String)], standalone: Boo
           if p.w[i] == "const" {
             let key = Name { text: "@const#" + p.w[i + 1], ..name(p, i + 1) }
             let t = read_type(p, i + 3, p.close[open], 0)
-            let signature = Prototype { name: key, attributes: [], no_alloc: false, generics: [], params: [], result: Some(ty(p, i + 3, t.pos)), effect_row: ast.no_effects(), bounds: [], asynchronous: false }
+            let signature = Prototype { name: key, attributes: [], no_alloc: false, generics: [], params: [], result: Some(ty(p, i + 3, t.pos)), effect_row: ast.no_effects(), bounds: [], nats: [], asynchronous: false }
             methods = methods.push(signature)
             i = t.pos
             if p.w[i] == "=" {
@@ -5983,7 +6168,7 @@ fn default_helper(record: Name, params: Array[TypeParam], field: ast.Field, body
   let key = Name { text: record.text + "@default$" + field.name.text, span: Span { start: at, end: at } }
   let signature = Prototype { attributes: [], no_alloc: false,
     name: key, generics: params, params: [], result: Some(field.ty),
-    effect_row: ast.no_effects(), bounds: [], asynchronous: false,
+    effect_row: ast.no_effects(), bounds: [], nats: [], asynchronous: false,
   }
   Function {
     no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility: Visibility.Private, attributes: [], preconditions: [],

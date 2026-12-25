@@ -240,7 +240,7 @@ pub fn format_tree(source: String, tree: ast.Tree) -> Result[String, Diagnostic]
         let j = next(ts, i + 1, true)
         let lead = if comment { ws[j] } else { w }
         let extra = match lead {
-          "requires" | "ensures" | "decreases" => true,
+          "requires" | "ensures" | "decreases" | "where" => true,
           "invariant" => !(record && stack.len() == 1),
           "." => !(ts[j].kind == Kind.Ident && ws[j].get(0).unwrap().is_uppercase()),
           _ => false,

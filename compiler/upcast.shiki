@@ -157,6 +157,7 @@ fn written(t: TypeExpr) -> Array[Name] {
     TypeKind.Dyn(bounds) => {
       for b in bounds { out = out.concat(written(b)) }
     },
+    TypeKind.NatArith(_, a, b) => { out = written(a).concat(written(b)) },
     _ => (),
   }
   out

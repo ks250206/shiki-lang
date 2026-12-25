@@ -207,6 +207,10 @@ fn bind(t: Ty, actual: Ty, env: Map[String, Ty]) -> Map[String, Ty] {
   if let Ty.TyParam(n) = t {
     return env.insert(n, actual)
   }
+  // A sum does not determine its terms (ADR 0402).
+  if types.is_nat_sum(t) {
+    return env
+  }
   let ps = types.parts(t)
   let xs = types.parts(actual)
   let mut out = env
@@ -307,6 +311,12 @@ pub fn request_instance(jobs: Queue, source: Int, values: Array[Ty], at: ir.Span
 fn enqueue(jobs: Queue, source: Int, values: Array[Ty], rows: Array[types.Row], at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
   if oversized(values) {
     return Err(hir.reject(at, "type limit"))
+  }
+  // ADR 0402: arithmetic on the Nats of a caller can leave their range.
+  for t in values {
+    if let Some(message) = types.nat_range_error(t) {
+      return Err(resolve.problem("SHK-T009", resolve.Loc { file: at.file, start: at.start, end: at.end }, message))
+    }
   }
   let job = Job { rows, declaration: None, lifted: None, source, args: values }
   let key = job_key(source, values, rows)

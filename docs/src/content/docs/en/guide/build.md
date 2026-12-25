@@ -61,6 +61,73 @@ The explicit `--pipeline legacy` Preview 1 runner uses `shiki.wasm`. Before pack
 
 When distributing a runner bundle created with explicit `--pipeline legacy`, remember that it contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. Running a direct Preview 1 module requires Wasmtime 51+ with GC, function references and exceptions enabled (`wasmtime run -W gc=y,function-references=y,exceptions=y app.wasm`). For WASI 0.2 commands use `--target wasip2`. To expose pure public functions as a typed library use `--target component`. Both use direct code generation.
 
+### Arithmetic on `const N: Nat`
+
+Stage 2 accepts linear expressions such as `N + M`, `2 * N` and `N - 1` wherever a type or call takes a `const` argument ([ADR 0402](https://github.com/ks250206/shiki-lang/blob/main/specification/0402-const-nat-linear-arithmetic.md)). A subtraction needs a `where` clause that shows it cannot be negative.
+
+```text title="Stage 2 example"
+fn size[const N: Nat]() -> Int {
+  N
+}
+
+fn join[const N: Nat, const M: Nat](
+  a: Vector[Int, N],
+  b: Vector[Int, M],
+  out: Vector[Int, N + M]
+) -> Vector[Int, M + N] {
+  let len = N + M
+  let mut joined = out
+  for i in 0..<len {
+    joined[i] = if i < N { a[i] } else { b[i - N] }
+  }
+  joined
+}
+
+fn tail[const N: Nat](v: Vector[Int, N], out: Vector[Int, N - 1]) -> Vector[Int, N - 1]
+  where N >= 1
+{
+  let mut rest = out
+  for i in 0..<N - 1 {
+    rest[i] = v[i + 1]
+  }
+  rest
+}
+
+fn main() effects { Console } {
+  let a: Vector[Int, 2] = [1, 2]
+  let b: Vector[Int, 3] = [3, 4, 5]
+  println(join(a, b, [0, 0, 0, 0, 0]))
+  println(tail(b, a))
+  println(size[2 * 3 + 1]())
+}
+```
+
+```text title="Output"
+[1, 2, 3, 4, 5]
+[4, 5]
+7
+```
+
+The compiler compares expressions in the form `constant + coefficient * parameter + …`. `N + M` and `M + N` are the same type, as are `N + N` and `2 * N`, and `(N + 1) - 1` and `N`.
+
+A `where` clause joins comparisons (`>=`, `>`, `<=`, `<`, `==`) with `,` or `&&`. Functions with a body and inherent `impl` methods can declare one. Every caller has to satisfy it:
+
+| Call | Result |
+| --- | --- |
+| `tail[3](b, a)` | Accepted |
+| `tail[0](…)` | `SHK-T009`: `N >= 1` does not hold |
+| `tail[1](…)` | `SHK-T009`: `N >= 1` holds, but the result would be `Vector[Int, 0]` |
+| `tail[K](…)` in a function with `where K >= 2` | Accepted |
+| `tail[K](…)` in a function without `where` | `SHK-T009`, naming the missing constraint |
+
+The compiler also checks the limits once the values are known. A `Nat` is between 0 and 4294967295. Each dimension of a `Vector`, `Matrix` or `Tensor` is at least 1, and the whole value has at most 1,048,576 elements. `Vector[Int, N + M]` with `N = 1000000` and `M = 100000` fails with `SHK-T009`.
+
+These forms are rejected:
+
+- Products of two parameters such as `N * M`, and `/` or `%` (`SHK-T002`).
+- Solving a sum for its terms. Passing a value of length 5 as `Vector[Int, N + 1]` does not determine `N` (`SHK-T003`); write `f[4](v)`.
+- Changing a `const` argument on the way around a recursion. A call from `f[N]` that returns to `f[N - 1]` or `f[N + 1]` is `SHK-T002`, even through other functions. Recursion from `f[N]` to `f[N]` works. Pass a value that changes as an `Int` parameter.
+
 ### Bundling the interpreter is deprecated
 
 `shiki build --target native --pipeline legacy` and `shiki build --target wasm --pipeline legacy` (including omitted `--target`) pack the interpreter and your source text into one artifact, as earlier versions did. Because bundling is scheduled for removal, every such build prints the warning `SHK-B007` to stderr. The same applies when `SHIKI_PIPELINE=legacy` is set ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md), [ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)).

@@ -465,6 +465,18 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
   Ok(ir.Effects { operations: ops, tail: None })
 }
 
+// The limits that a type only meets once its Nats are known (ADR 0402). A
+// generic body passed inference with symbolic dimensions.
+fn checked_nats(table: Table, t: Ty, at: ir.Span) -> Result[Unit, resolve.Problem] {
+  let message = match t {
+    Ty.TyNat(_) => types.nat_range_error(t),
+    Ty.TyNamed("Vector" | "Matrix", _) => if types.shape_size(t) == 0 { Some(types.shape_error(t)) } else { None },
+    Ty.TyNamed("Tensor", args) => if args[1..<args.len()].iter().all(fn(a: Ty) { types.nat_value(a) != None }) && types.shape_size(t) == 0 { Some(types.shape_error(t)) } else { None },
+    _ => None,
+  }
+  match message { Some(text) => Err(resolve.problem("SHK-T009", resolve.Loc { file: at.file, start: at.start, end: at.end }, text)), None => Ok(()) }
+}
+
 pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
   match t {
     Ty.TyDyn(r) => if let Some(id) = table.traits.get(types.instance_key(r.name, r.args)) {
@@ -473,7 +485,13 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     Ty.TyInt => return Ok(ir.Ty.Int),
     // Only checked Nat arguments have static integer values. At this point
     // jobs and concrete Tensor axes already retain their distinct values.
-    Ty.TyNat(_) => return Ok(ir.Ty.Int),
+    Ty.TyNat(_) => {
+      checked_nats(table, t, at)?
+      return Ok(ir.Ty.Int)
+    },
+    // The field of a record or an enum that takes the Nat, which is declared
+    // once for all of its arguments.
+    Ty.TyNatLin(_, _, _) => return Ok(ir.Ty.Int),
     Ty.TyOther(n) if n.to_int().is_some() => return Ok(ir.Ty.Int),
     Ty.TyUnit => return Ok(ir.Ty.Unit),
     Ty.TyBool => return Ok(ir.Ty.Bool),
@@ -500,8 +518,14 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     },
     Ty.TyF64 => return Ok(ir.Ty.F64),
     Ty.TyNever if table.language.diverging => return Ok(ir.Ty.Never),
-    Ty.TyNamed("Vector", args) if args.len() == 2 && !table.ids.contains_key("Vector") => return Ok(ir.Ty.Array(lower(table, args[0], generics, at)?)),
-    Ty.TyNamed("Matrix", args) if args.len() == 3 && !table.ids.contains_key("Matrix") => return Ok(ir.Ty.Array(ir.Ty.Array(lower(table, args[0], generics, at)?))),
+    Ty.TyNamed("Vector", args) if args.len() == 2 && !table.ids.contains_key("Vector") => {
+      checked_nats(table, t, at)?
+      return Ok(ir.Ty.Array(lower(table, args[0], generics, at)?))
+    },
+    Ty.TyNamed("Matrix", args) if args.len() == 3 && !table.ids.contains_key("Matrix") => {
+      checked_nats(table, t, at)?
+      return Ok(ir.Ty.Array(ir.Ty.Array(lower(table, args[0], generics, at)?)))
+    },
     Ty.TyNamed("Tensor", args) if types.shape_size(t) > 0 => {
       let mut axes: Array[Int] = []
       for a in args[1..<args.len()] {
@@ -540,6 +564,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     for a in types.parts(t) { args = args.push(lower(table, a, generics, at)?) }
     return Ok(ir.Ty.Adt(id, args))
   }
+  if let Ty.TyNamed("Tensor", args) = t { if args.len() >= 2 { checked_nats(table, t, at)? } }
   Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t)))
 }
 

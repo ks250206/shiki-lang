@@ -317,6 +317,255 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
             return Some("non-F64 Quantity type");
         }
     }
+    nat_syntax(tokens)
+}
+
+/// Reserved words after which a `[` opens an array, not type arguments.
+const ARRAY_HEADS: [&str; 13] = [
+    "assert",
+    "await",
+    "break",
+    "decreases",
+    "else",
+    "ensures",
+    "if",
+    "in",
+    "invariant",
+    "match",
+    "requires",
+    "return",
+    "while",
+];
+
+/// The names one source declares, as far as `nat_syntax` needs them.
+#[derive(Default)]
+struct NatNames<'a> {
+    /// `const N: Nat` parameters.
+    params: HashSet<&'a str>,
+    /// Functions, methods and types with a const parameter.
+    generic: HashSet<&'a str>,
+    /// Those of `generic` that are functions or methods.
+    functions: HashSet<&'a str>,
+    imported: HashSet<&'a str>,
+    /// Locals, function parameters and module constants.
+    values: HashSet<&'a str>,
+    fields: HashSet<&'a str>,
+}
+
+/// The index after the `]` that closes the `[` at `open`.
+fn after_brackets(tokens: &[TokenView<'_>], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (k, t) in tokens.iter().enumerate().skip(open) {
+        match t.text {
+            "[" => depth += 1,
+            "]" => {
+                depth -= 1;
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+fn nat_names<'a>(tokens: &[TokenView<'a>]) -> NatNames<'a> {
+    let n = tokens.len();
+    let mut names = NatNames::default();
+    let mut delimiters: Vec<&str> = Vec::new();
+    for i in 0..n {
+        let w = tokens[i].text;
+        let next = tokens.get(i + 1).map_or("", |t| t.text);
+        let prev = i.checked_sub(1).map_or("", |k| tokens[k].text);
+        match w {
+            "[" | "{" | "(" => delimiters.push(w),
+            "]" | "}" | ")" => {
+                delimiters.pop();
+            }
+            "import" => {
+                let mut j = i + 1;
+                while j < n && (tokens[j].kind == Kind::Ident || tokens[j].text == ".") {
+                    // Two names in a row are two items: the import has ended.
+                    if tokens[j].kind == Kind::Ident {
+                        if j > i + 1 && !matches!(tokens[j - 1].text, "." | "as") {
+                            if tokens[j].text != "as" {
+                                break;
+                            }
+                        } else {
+                            names.imported.insert(tokens[j].text);
+                        }
+                    }
+                    j += 1;
+                }
+                if j < n && tokens[j].text == "{" && tokens[j - 1].text == "." {
+                    while j < n && tokens[j].text != "}" {
+                        if tokens[j].kind == Kind::Ident {
+                            names.imported.insert(tokens[j].text);
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if tokens[i].kind != Kind::Ident {
+            continue;
+        }
+        if prev == "const" && next == ":" && i >= 2 && matches!(tokens[i - 2].text, "[" | ",") {
+            names.params.insert(w);
+        } else if matches!(prev, "let" | "mut" | "for" | "const") {
+            names.values.insert(w);
+        } else if next == ":" {
+            if delimiters.last() == Some(&"(") {
+                names.values.insert(w);
+            } else {
+                names.fields.insert(w);
+            }
+        }
+        if next == "["
+            && matches!(prev, "fn" | "struct" | "enum" | "type" | "newtype")
+            && tokens[i + 1..after_brackets(tokens, i + 1)]
+                .iter()
+                .any(|t| t.text == "const")
+        {
+            names.generic.insert(w);
+            if prev == "fn" {
+                names.functions.insert(w);
+            }
+        }
+    }
+    names
+}
+
+/// Whether the brackets at `open` hold arithmetic that can only be on Nats, and
+/// whether they hold more than one argument, which no index does.
+fn nat_argument(
+    tokens: &[TokenView<'_>],
+    open: usize,
+    close: usize,
+    names: &NatNames<'_>,
+) -> (bool, bool) {
+    let (mut found, mut several) = (false, false);
+    let (mut brackets, mut parens) = (0usize, 0usize);
+    let (mut linear, mut other, mut param, mut literal) = (false, false, false, false);
+    for k in open + 1..close {
+        let t = &tokens[k];
+        match t.text {
+            "[" | "{" => brackets += 1,
+            "]" | "}" if brackets > 0 => brackets -= 1,
+            _ if brackets > 0 => {}
+            "(" => parens += 1,
+            ")" => parens = parens.saturating_sub(1),
+            "," if parens == 0 => {
+                found |= (param && (linear || other)) || (literal && linear && !other);
+                several |= k + 2 < close;
+                (linear, other, param, literal) = (false, false, false, false);
+            }
+            "+" | "-" | "*" | "/" | "%" | "^" => {
+                let left = &tokens[k - 1];
+                if matches!(left.kind, Kind::Ident | Kind::Int) || left.text == ")" {
+                    if matches!(t.text, "+" | "-" | "*") {
+                        linear = true;
+                    } else {
+                        other = true;
+                    }
+                }
+            }
+            _ if t.kind == Kind::Int => literal = true,
+            _ if t.kind == Kind::Ident && names.params.contains(t.text) => param = true,
+            _ => {}
+        }
+    }
+    found |= (param && (linear || other)) || (literal && linear && !other);
+    (found, several)
+}
+
+/// Whether the function header whose name is at `name` has a `where` clause
+/// that compares Nats. A `where` in a `newtype` declares a refinement instead.
+fn has_nat_where(tokens: &[TokenView<'_>], name: usize) -> bool {
+    let n = tokens.len();
+    let mut depth = 0usize;
+    let mut clause = false;
+    let mut k = name + 1;
+    while k < n {
+        match tokens[k].text {
+            "effects" if k + 1 < n && tokens[k + 1].text == "{" => {
+                while k < n && tokens[k].text != "}" {
+                    k += 1;
+                }
+            }
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.saturating_sub(1),
+            "{" | "}" | "newtype" | "requires" | "ensures" | "decreases" => return false,
+            "fn" if k + 1 < n && tokens[k + 1].kind == Kind::Ident => return false,
+            "where" if depth == 0 => clause = true,
+            ":" if clause => return false,
+            ">=" | ">" | "<=" | "<" | "==" | "!=" if clause => return true,
+            _ => {}
+        }
+        k += 1;
+    }
+    false
+}
+
+/// Linear arithmetic on `const N: Nat` and its `where` clause (ADR 0402).
+///
+/// Stage 0 reads `xs[i + 1]` as an index, so arithmetic counts only where no
+/// index can be: in a list of several arguments, or after the name of a type or
+/// of a function with a const parameter.
+fn nat_syntax(tokens: &[TokenView<'_>]) -> Option<&'static str> {
+    let n = tokens.len();
+    for i in 0..n {
+        if tokens[i].text == "fn"
+            && i + 1 < n
+            && tokens[i + 1].kind == Kind::Ident
+            && has_nat_where(tokens, i + 1)
+        {
+            return Some("const Nat where clause");
+        }
+    }
+    let names = nat_names(tokens);
+    for i in 1..n {
+        let head = &tokens[i - 1];
+        if tokens[i].text != "["
+            || head.kind != Kind::Ident
+            || head.end != tokens[i].start
+            || head.text == "Quantity"
+            || ARRAY_HEADS.contains(&head.text)
+        {
+            continue;
+        }
+        let after = after_brackets(tokens, i);
+        let (found, several) = nat_argument(tokens, i, after - 1, &names);
+        if !found {
+            continue;
+        }
+        let name = head.text;
+        let called = after < n && tokens[after].text == "(";
+        let owner = if i >= 3 && tokens[i - 2].text == "." {
+            tokens[i - 3].text
+        } else {
+            ""
+        };
+        let upper = name.starts_with(|c: char| c.is_ascii_uppercase());
+        let certain = if several {
+            true
+        } else if i >= 2 && tokens[i - 2].text == "." && !upper {
+            called
+                && ((names.functions.contains(name) && !names.fields.contains(name))
+                    || (names.imported.contains(owner) && !names.values.contains(owner)))
+        } else if names.values.contains(name) {
+            false
+        } else if upper {
+            names.generic.contains(name) || name.contains(|c: char| c.is_ascii_lowercase())
+        } else {
+            names.functions.contains(name) || (called && names.imported.contains(name))
+        };
+        if certain {
+            return Some("const Nat arithmetic");
+        }
+    }
     None
 }
 
@@ -1311,6 +1560,65 @@ fn main() {
             lexical_requires_stage2("fn f(x: Quantity[F32, Meter]) {}"),
             Some("non-F64 Quantity type")
         );
+    }
+
+    /// The same tables as `compiler/stage2_req.shiki`.
+    #[test]
+    fn nat_arithmetic_and_where_clauses_need_stage2() {
+        for src in [
+            "fn f[const N: Nat, const M: Nat](v: Vector[Int, N + M]) -> Int { 1 }",
+            "fn f[const N: Nat](v: Matrix[Int, 3, 2 * N]) -> Int { 1 }",
+            "fn f(v: Vector[Int, 2 + 1]) -> Int { 1 }",
+            "type Pair[const N: Nat] = Vector[Int, (N + 1) * 2]",
+            "struct Buf[const N: Nat] { xs: Vector[Int, N] }\nfn f[const N: Nat](b: Buf[N - 1]) -> Int { 1 }",
+            "import a.{Buf}\nfn f(b: Buf[3 + 1]) -> Int { 1 }",
+            "fn sz[const N: Nat]() -> Int { 1 }\nfn main() { let a = sz[1 + 2]() }",
+            "import a.{sz}\nfn main() { let a = sz[1 + 2]() }",
+            "import a.m\nfn main() { let a = m.sz[1 + 2]() }",
+            "impl B { fn go[const N: Nat](self) -> Int { 1 } }\nfn main() { let a = b.go[1 + 2]() }",
+            "fn f[const N: Nat](v: Vector[Int, N * N]) -> Int { 1 }",
+            "fn main() { print(f\"a\") }\nfn f[const N: Nat](v: Vector[Int, N + 1]) -> Int { 1 }",
+        ] {
+            assert_eq!(
+                stage_a_requires_stage2_source(src),
+                Some("const Nat arithmetic"),
+                "{src}"
+            );
+            assert_eq!(
+                stage0_only_reason(src),
+                Some("const Nat arithmetic"),
+                "{src}"
+            );
+            assert!(needs_stage2_frontend(src) && needs_host_preparation(src));
+        }
+        for src in [
+            "fn f[const N: Nat]() -> Int where N >= 1 { 1 }",
+            "fn f[const N: Nat]() -> Int effects { Console, Clock } where N > 1 { 1 }",
+            "fn f[const N: Nat, const M: Nat]() -> Int\n  where 1 <= N, N >= M\n{ print(f\"a\") }",
+        ] {
+            assert_eq!(
+                stage_a_requires_stage2_source(src),
+                Some("const Nat where clause"),
+                "{src}"
+            );
+        }
+        for src in [
+            "fn main() { let a = xs[i + 1] }",
+            "fn main() { let a = hs[i + 1](4) }",
+            "struct B { hs: Array[fn(Int) -> Int] }\nfn main() { let a = b.hs[i + 1](4) }",
+            "const Table: Array[Int] = [1, 2]\nfn f() -> Int { Table[0 + 1] }",
+            "const TABLE: Array[Int] = [1, 2]\nfn f() -> Int { TABLE[0 + 1] }",
+            "fn f(a: Int) -> Array[Int] { return[a + 1, 3] }",
+            "fn f(a: Int) { let b = a\n [a + 1, 3] }",
+            "fn f(v: Quantity[F64, m / s]) -> Quantity[F64, kg * m ^ 2] { v }",
+            "newtype Age = Int where self >= 0",
+            "fn f() -> Int { 1 }\nnewtype Age = Int where self >= 0",
+            "trait T { fn f(self) -> Int }\nnewtype Age = Int where self >= 0",
+            "fn f[T](x: T) -> Int where T: Show { 1 }",
+            "// Vector[Int, N + 1]\nfn main() { let s = \"Vector[Int, 1 + 1] where N >= 1\" }",
+        ] {
+            assert_eq!(lexical_requires_stage2(src), None, "{src}");
+        }
     }
 
     #[test]
