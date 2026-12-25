@@ -95,6 +95,7 @@ pub fn wasm_stack_args() -> [&'static str; 3] {
 // Requests run serially on the CLI's large-stack worker.
 thread_local! {
     static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    static STAGE2_STALE_WASM: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     static HOST_INPUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, (String, String)>> = Default::default();
@@ -138,8 +139,32 @@ pub fn set_stage2_args(args: Vec<String>) {
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = Some(args));
 }
 
+/// Register a validated candidate stale Wasm build artifact path for cleanup if
+/// embedded Stage 2 exits early via `Cli.exit(1)` (ADR 0373).
+pub fn set_stage2_stale_wasm(dest: Option<std::path::PathBuf>) {
+    STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = dest);
+}
+
+fn cleanup_stage2_stale_wasm() {
+    use std::io::Read;
+    let Some(dest) = STAGE2_STALE_WASM.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    if !fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) {
+        return;
+    }
+    let Ok(mut file) = fs::File::open(&dest) else {
+        return;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_ok() && magic == *b"\0asm" {
+        let _ = fs::remove_file(&dest);
+    }
+}
+
 pub fn finish_stage2() -> bool {
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = None);
+    STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = None);
     HOST_REQUIRED.replace(false)
 }
 
@@ -383,13 +408,39 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
                 ));
             }
             let edits: Vec<_> = edits.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-            patched(key, "import std.wire\n", &edits, PACKED_CODEC)
+            format!(
+                "{}{}",
+                patched(key, "import std.wire\n", &edits, PACKED_CODEC),
+                shiki_interpreter::standard_extension(key).unwrap()
+            )
         })),
-        "std.compress" | "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.image"
-        | "std.netcdf" | "std.parquet" | "std.random" | "std.regex" | "std.tiff" | "std.time"
-        | "std.zarr" => shiki_interpreter::standard_module(key),
+        "std.compress" => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| extended(key).unwrap()))
+        }
+        "std.archive" => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| extended(key).unwrap()))
+        }
+        "std.fs" => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| extended(key).unwrap()))
+        }
+        "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.image" | "std.netcdf"
+        | "std.parquet" | "std.random" | "std.regex" | "std.tiff" | "std.time" | "std.zarr" => {
+            shiki_interpreter::standard_module(key)
+        }
         _ => provider_source(key).or_else(|| shiki_interpreter::standard_module(key)),
     }
+}
+
+/// A bundled module with the wrappers that need the extended prelude.
+fn extended(key: &str) -> Option<String> {
+    let extension = shiki_interpreter::standard_extension(key).unwrap_or_default();
+    Some(format!(
+        "{}{extension}",
+        shiki_interpreter::standard_module(key)?
+    ))
 }
 
 macro_rules! patched {
@@ -562,7 +613,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             key,
             "import std.bytes as native_text\n",
             &[("Bytes.", "native_text.")],
-            "",
+            shiki_interpreter::standard_extension(key).unwrap(),
         ),
         "std.otp" => patched!(key, "", &[("Bytes.", "bytes.")], ""),
         "std.webformat" => patched!(
@@ -603,7 +654,13 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 format!("{}{algorithms}", include_str!("providers/bytes.shiki"))
             })
         }
-        "std.compress" => include_str!("providers/compress.shiki"),
+        "std.compress" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                let extension = shiki_interpreter::standard_extension(key).unwrap();
+                format!("{}{extension}", include_str!("providers/compress.shiki"))
+            })
+        }
         "std.crypto" => include_str!("providers/crypto.shiki"),
         "std.exact" => include_str!("providers/exact.shiki"),
         "std.hash" => patched!(
@@ -722,13 +779,12 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         // The wrappers that need the extended prelude (ADR 0326).
         "std.sync" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            SOURCE.get_or_init(|| {
-                format!(
-                    "{}{}",
-                    shiki_interpreter::standard_module("std.sync").unwrap(),
-                    include_str!("sync_extensions.shiki.in")
-                )
-            })
+            SOURCE.get_or_init(|| extended(key).unwrap())
+        }
+        // The wrappers of a TCP listener (ADR 0377).
+        "std.net" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| extended(key).unwrap())
         }
         "std.text" => patched!(
             key,
@@ -740,6 +796,19 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             include_str!("providers/text.shiki"),
         ),
         "std.time" => patched!(key, SCIENCE, &[("Calendar.", "science.calendar_")], ""),
+        // The transport functions of ADR 0383 are host operations here.
+        "std.web" => patched!(
+            key,
+            "",
+            &[
+                (
+                    "await native_stream_listen_tls(",
+                    "await Https.stream_listen("
+                ),
+                ("await native_stream_", "await Http.stream_"),
+            ],
+            "",
+        ),
         "std.wire" => include_str!("providers/wire.shiki"),
         _ => return None,
     })
@@ -843,9 +912,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             };
             vec![
                 facade(key)
-                    .or_else(|| shiki_interpreter::standard_module(key))
-                    .unwrap_or_default()
-                    .into(),
+                    .map(Into::into)
+                    .or_else(|| extended(key))
+                    .unwrap_or_default(),
             ]
         }
         // Every target of Stage 2 takes the provider form of std.text. Its
@@ -860,11 +929,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.read_text" if arg(0)?.starts_with("\0wasi:") => {
             vec![wasm_source(&arg(0)?[6..], true).unwrap_or_default().into()]
         }
-        "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
-            shiki_interpreter::standard_module(&arg(0)?[5..])
-                .unwrap_or_default()
-                .into(),
-        ],
+        "Fs.read_text" if arg(0)?.starts_with("\0std:") => {
+            vec![extended(&arg(0)?[5..]).unwrap_or_default()]
+        }
         "Fs.read_text" if arg(0)?.starts_with("\0target:") => {
             let src = Path::new(&arg(0)?[8..]);
             let root = src
@@ -992,8 +1059,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             vec![]
         }
         "Cli.exit" => {
+            let code: i32 = arg(0)?.parse().unwrap_or(1);
+            if code != 0 && code != 2 {
+                cleanup_stage2_stale_wasm();
+            }
             route::flush();
-            std::process::exit(arg(0)?.parse().unwrap_or(1))
+            std::process::exit(code)
         }
         "Env.list" => vec![],
         "Fs.read_text" if arg(0)? == "\0bench-driver" => {
@@ -1820,20 +1891,19 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                 wasi_policy::snapshot(policy, *target == "wasip2").map_err(io::Error::other)?;
             let services = wasip2::Services::inspect(&bytes)?;
             if *target == "wasm" && services.required() {
-                // Preview 1 shares the direct emitter. Let its existing host
-                // checker report the unsupported operation at the call site.
-                reject(
-                    by,
-                    "link",
-                    "WASI network operations require --target wasip2",
-                );
+                // Preview 1 shares the direct emitter. Preserve the specific
+                // operation name when present so the host can pair it with the
+                // original source span (ADR 0373).
+                let message = if let Some(op) = services.operation() {
+                    format!("unsupported WASI network operation {op} (requires --target wasip2)")
+                } else {
+                    "WASI network operations require --target wasip2".to_owned()
+                };
+                reject(by, "link", &message);
                 if handoff() {
                     return Ok(status(true));
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SHK-B001 WASI network operations require --target wasip2",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, message));
             }
             let bytes = if matches!(*target, "wasm" | "wasip2") {
                 // A rejected direct module must never reach Wasmtime or be
@@ -2174,6 +2244,7 @@ mod tests {
         "std.linalg",
         "std.ml",
         "std.nanoid",
+        "std.net",
         "std.netcdf",
         "std.nn",
         "std.numpy",
@@ -2194,6 +2265,7 @@ mod tests {
         "std.ulid",
         "std.url",
         "std.uuid",
+        "std.web",
         "std.webformat",
         "std.zarr",
     ];

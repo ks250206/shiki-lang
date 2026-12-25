@@ -558,3 +558,81 @@ async fn main() effects { Async, Network, Console } {
 TCP の1回の送信が、受信側で複数回に分かれたり、他の送信とまとまったりします。メッセージの区切りが必要なら、長さや区切り文字を決めるか、[WebSocket](../websocket/) を使います。
 
 `Tcp.close` は接続を共有するすべての変数とイテレーターに作用します。送信や `recv`、`recv_text`、`next` の途中で期限切れや中止が起きた場合も接続が閉じます。送信済みの部分は取り消せません。従来の `Tcp.read(socket, n)` は EOF で空の配列を返し、待機がタイムアウトしても同じ接続で読み直せます。
+
+## TCP サーバーを作る
+
+`Tcp.listen` でポートを開き、`Tcp.accept` で接続を1つずつ受け取ります。受け取った `TcpStream` は `Tcp.connect` のものと同じように読み書きできます。次のサーバーは、先頭4バイトに長さを付けたメッセージを1件受け取り、中身を逆順にして返します。
+
+```shiki title="tcp-server.shiki"
+import std.net
+
+fn frame(body: Array[Int]) -> Array[Int] {
+  let n = body.len()
+  [n / 16777216 % 256, n / 65536 % 256, n / 256 % 256, n % 256].concat(body)
+}
+
+async fn message(s: TcpStream) -> Result[Array[Int], String] effects { Async, Network } {
+  let head = await Tcp.read_exact(s, 4)?
+  await Tcp.read_exact(s, head.iter().fold(0, fn(n: Int, b: Int) { n * 256 + b }))
+}
+
+async fn serve(l: TcpListener) -> Result[Unit, String] effects { Async, Network } {
+  let s = await Tcp.accept(l)?
+  defer {
+    let _ = await Tcp.close(s)
+  }
+  let request = await message(s)?
+  await Tcp.write(s, frame(request.reverse()))
+}
+
+async fn run() -> Result[Unit, String] effects { Async, Console, Network } {
+  let l = await Tcp.listen("127.0.0.1:0")?
+  println(await net.tcp_local_port(l)?)
+  let served = await serve(l)
+  (await Tcp.close(l))?
+  served
+}
+
+async fn main() effects { Async, Console, Network } {
+  println(await run())
+}
+```
+
+```json title="policy.json"
+{"tcp_listen":[{"address":"127.0.0.1:0"}],"timeout_ms":60000}
+```
+
+```sh
+shiki run tcp-server.shiki --policy policy.json
+```
+
+ポート 0 を指定すると、OS が空いているポートを選びます。番号は `net.tcp_local_port(l)`、アドレス全体は `Tcp.local_address(l)` で調べられます。表示された番号を `PORT` に入れて、別の端末から接続します。
+
+```sh
+python3 -c 'import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+s.sendall(bytes([0, 0, 0, 3, 1, 2, 3]))
+print(list(s.recv(16)))' PORT
+```
+
+```text
+[0, 0, 0, 3, 3, 2, 1]
+```
+
+`Tcp.read_exact(s, n)` は、相手が何回に分けて送っても、ちょうど `n` バイトが届くまで待ちます。`n` は 0〜16,777,216 です。途中で相手が切断すると `Err("unexpected end of stream: 3 of 8 bytes")` のように、届いた量を示します。切断、期限切れ、取り消しのどれでも読みかけの分は失われ、接続は閉じます。ファイルなど他の入力には `std.io` の `io.read_exact(r, n)` を使います。
+
+待ち受けには、HTTP の `listen` や接続先の `network` とは別に `tcp_listen` の許可が必要です。許可のないアドレスは `Err("permission denied: Tcp.listen")` になります。自分のコンピューター以外からの接続を受けるには、`allow` に相手のネットワークを書きます。範囲外の相手は切断され、プログラムには渡りません。
+
+```json
+{
+  "tcp_listen": [
+    {"address": "0.0.0.0:31415", "allow": ["10.1.0.0/16"], "max_connections": 8}
+  ]
+}
+```
+
+- `Tcp.accept` は `timeout_ms`（既定10秒）まで待ち、`Err("timeout or cancellation")` を返します。`Task.timeout` や `Task.select` でも打ち切れます。どの場合も待ち受けは続き、次の `Tcp.accept` で接続を受け取れます。
+- 1つの待ち受けで同時に開ける接続は `max_connections`（既定32、最大1024）までです。上限に達している間の `Tcp.accept` は、待たずに `Err("TCP connection limit exceeded")` を返します。待ち受けはプログラム全体で16個までです。
+- `Tcp.close(l)` は待ち受けだけを閉じます。待機中の `Tcp.accept` は `Err("listener closed")` で終わり、受け取った接続はそのまま使えます。閉じ忘れた待ち受けと接続も、最後の参照がなくなると閉じます。
+
+インタプリタと `--target native --pipeline core` で使えます。他のターゲットではビルドエラー（`SHK-B001`）になります。暗号化は行わないため、信頼できるネットワークで使ってください。規則の全体は [ADR 0377](https://github.com/ks250206/shiki-lang/blob/main/specification/0377-tcp-server-listen-accept.md) にあります。

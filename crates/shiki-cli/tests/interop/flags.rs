@@ -530,3 +530,80 @@ export echo: func(x: access) -> access; }";
         );
     }
 }
+
+/// `--target component --wit` with `EnumSet` applies the 1 MiB Wasm
+/// replacement limit on both `--frontend stage0` and Stage 2.
+#[test]
+fn wit_component_with_enum_set_enforces_wasm_replacement_limit() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let wit = "package a:b;\nworld w {\n  flags access { read, write }\n  export check: func(x: access, extra: bool) -> s64;\n}\n";
+    let source = r#"pub enum Access { Read, Write }
+pub fn check(x: EnumSet[Access], extra: Bool) -> Int {
+  let mb = "0123456789abcdef".repeat(65536)
+  let src = if extra { mb + "a" } else { mb }
+  let out = src.replace("0", "1")
+  out.byte_len() + x.len()
+}
+"#;
+    write(dir, &[("app.shiki", source), ("a.wit", wit)]);
+    let has_wasmtime = Command::new("wasmtime").arg("--version").output().is_ok();
+    for route in routes() {
+        success(command(dir, &route, &["--wit", "a.wit"]).output().unwrap());
+        let component = fs::read(dir.join("app.component.wasm")).unwrap();
+        let mut saw_1mib = false;
+        let mut saw_16mib = false;
+        for payload in wasmparser::Parser::new(0).parse_all(core(&component)) {
+            if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+                for op in body.get_operators_reader().unwrap() {
+                    match op.unwrap() {
+                        wasmparser::Operator::I64Const { value: 1_048_576 } => saw_1mib = true,
+                        wasmparser::Operator::I64Const { value: 16_777_216 } => saw_16mib = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_1mib && !saw_16mib,
+            "{route:?}: expected 1 MiB limit constant without 16 MiB (saw_1mib={saw_1mib}, saw_16mib={saw_16mib})"
+        );
+        if has_wasmtime {
+            let ok = Command::new("wasmtime")
+                .current_dir(dir)
+                .args([
+                    "run",
+                    "-W",
+                    "gc=y,function-references=y,exceptions=y",
+                    "--invoke",
+                    "check({read}, false)",
+                    "app.component.wasm",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                ok.status.success(),
+                "{route:?}: 1 MiB call failed: {}",
+                String::from_utf8_lossy(&ok.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "1048577");
+            let over = Command::new("wasmtime")
+                .current_dir(dir)
+                .args([
+                    "run",
+                    "-W",
+                    "gc=y,function-references=y,exceptions=y",
+                    "--invoke",
+                    "check({read}, true)",
+                    "app.component.wasm",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !over.status.success(),
+                "{route:?}: 1 MiB + 1 call unexpectedly succeeded: {}",
+                String::from_utf8_lossy(&over.stdout)
+            );
+        }
+    }
+}

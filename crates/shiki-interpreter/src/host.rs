@@ -9,20 +9,23 @@ pub(crate) mod db;
 mod eventstore;
 mod files;
 mod gc;
+mod http_stream;
 mod io;
 mod jobs;
 pub(crate) use io::stdout as io_stdout;
+pub(crate) use stream::wraps;
 mod network;
 mod process;
 mod rpc;
 mod serial;
+mod stream;
 mod structured;
 mod sync;
 mod system;
 pub(crate) use sync::{Cell, child_task_chain, current_task_chain, with_task_chain};
 mod web;
 pub(crate) use system::requeue as requeue_signal;
-pub(crate) use web::server_stop;
+pub(crate) use web::{operation as web_operation, server_stop};
 mod webrtc;
 mod websocket;
 pub(crate) mod wit;
@@ -87,6 +90,10 @@ pub struct Policy {
     dns: Vec<String>,
     listen: Vec<SocketAddr>,
     http_clients: network::HttpClients,
+    /// Addresses for `Tcp.listen`, their clients and connections (ADR 0377).
+    tcp_listen: network::TcpListeners,
+    #[serde(skip)]
+    tcp_listeners: OnceLock<Arc<tokio::sync::Semaphore>>,
     tls: Vec<network::Endpoint>,
     /// SMTP submission servers, their security and credential sources (ADR 0076).
     smtp: Vec<network::SmtpGrant>,
@@ -108,6 +115,11 @@ pub struct Policy {
     /// 1 MiB. Without it the server receives up to receive_limit and sends,
     /// like the client, up to 64 KiB, as before.
     body_limit: Option<Bound<LIMIT, 1_048_576>>,
+    /// The size of one streamed HTTP body, which is never held as a whole
+    /// (ADR 0383).
+    stream_limit: Bound<{ 64 << 20 }, { 1 << 30 }>,
+    /// The longest wait for one step of a streamed HTTP body.
+    idle_timeout_ms: Bound<30_000, 600_000>,
     sqlite: bool,
     event_store: Option<PathBuf>,
     database: Option<database::Database>,
@@ -138,6 +150,10 @@ pub(super) struct Control {
     pub deadlines: Vec<Deadline>,
     pub clock_depth: usize,
     pub cleaning: Option<Cleanup>,
+    /// The program just received the result of a C call (ADR 0375). It may
+    /// hold a C object without a `defer` yet, so expressions do not check for
+    /// cancellation until a loop iteration, a call or another await.
+    pub held: bool,
     /// Temporary entries of this execution, shared by its tasks (ADR 0081).
     pub temporaries: files::Temporaries,
     /// Child handles of this execution, shared by its tasks (ADR 0376).
@@ -792,12 +808,16 @@ impl Policy {
             | "Http.shutdown" | "Http.drain" => {
                 return self.web_call(ctrl, name, a);
             }
+            _ if name.starts_with("Http.stream_") || name == "Https.stream_listen" => {
+                return self.web_call(ctrl, name, a);
+            }
             _ if name.starts_with("Serial.") => return self.serial_op(ctrl, name, a),
             _ if name.starts_with("EventStore.") => return self.events(ctrl, name, a),
             _ if name.starts_with("Gc.") => return gc::call(name, a),
             _ if name.starts_with("WebSocket.") && name != "WebSocket.exchange" => {
                 return self.websocket_op(ctrl, name, a);
             }
+            _ if web::is_body_io(name, a) => return self.body_io(ctrl, name, a),
             _ if network::is_tcp_tls_op(name, a) => {
                 return self.tcp_tls_op(ctrl, name, a);
             }
@@ -892,7 +912,8 @@ impl Policy {
             | "Fs.create_dir" | "Fs.list" | "Fs.exists" | "Fs.metadata" | "Fs.remove"
             | "Fs.rename" | "Fs.append_text" | "Fs.lines" | "Fs.next" | "Fs.close" | "Fs.csv"
             | "Fs.next_record" | "Fs.close_records" | "Fs.replace_text" | "Fs.replace_bytes"
-            | "Fs.open_reader" | "Fs.create_writer" | "Fs.append_writer" => {
+            | "Fs.open_reader" | "Fs.create_writer" | "Fs.append_writer" | "Fs.read_at"
+            | "Fs.seek" | "Fs.position" | "Fs.write_at" => {
                 return self
                     .files
                     .call(name, a, self.file_limit.0)
@@ -940,7 +961,7 @@ impl Policy {
             }
             "Wit.call" | "Wit.call_unit" => {
                 let grant = self.wit_modules.get(text(&a[0])).ok_or_else(denied)?;
-                // Only the component helper needs it. Wasmi stops by fuel.
+                // Wasmi looks at it only with more `fuel` than the default.
                 let deadline = Instant::now() + self.timeout();
                 return wit::call(grant, ctrl, &self.wit_sessions, deadline, name, a, schema);
             }

@@ -15,13 +15,15 @@ mod tls;
 
 use super::{Bound, LIMIT, Result};
 use datagram::Grants;
-use peers::HttpClients;
 pub(crate) use peers::Peers;
+use peers::{HttpClients, TcpListeners};
 use std::{net::SocketAddr, sync::OnceLock, time::Duration};
 #[cfg(feature = "tls")]
 pub(in crate::host) use tls::{Endpoint, client_config, dns_name};
 
 pub(crate) const DATAGRAM: usize = datagram::DATAGRAM;
+pub(crate) const TCP_LISTENERS: usize = peers::TCP_LISTENERS;
+pub(crate) const TCP_EXACT: usize = peers::TCP_EXACT;
 
 pub(crate) fn canonical(address: SocketAddr) -> SocketAddr {
     datagram::canonical(address)
@@ -34,10 +36,13 @@ pub(crate) struct Policy {
     pub dns: Vec<String>,
     listen: Vec<SocketAddr>,
     http_clients: HttpClients,
+    tcp_listen: TcpListeners,
     udp: Grants,
     timeout_ms: Bound<10_000, 600_000>,
     receive_limit: Bound<LIMIT, 524_288>,
     body_limit: Option<Bound<LIMIT, 1_048_576>>,
+    stream_limit: Bound<{ 64 << 20 }, { 1 << 30 }>,
+    idle_timeout_ms: Bound<30_000, 600_000>,
 }
 
 pub(crate) static POLICY: OnceLock<Policy> = OnceLock::new();
@@ -64,6 +69,11 @@ impl Policy {
             .as_ref()
             .map_or(self.receive_limit.0, |b| b.0)
     }
+    /// The largest streamed HTTP body, and the longest wait for one step of it.
+    #[cfg(feature = "http")]
+    pub fn stream_limits(&self) -> (usize, usize) {
+        (self.stream_limit.0, self.idle_timeout_ms.0)
+    }
     /// A granted destination, parsed from the program's text.
     pub fn target(&self, op: &str, address: &str) -> Result<SocketAddr> {
         let address = address.parse()?;
@@ -77,6 +87,10 @@ impl Policy {
     }
     pub fn http_peers(&self, address: SocketAddr) -> Option<Peers> {
         self.http_clients.peers(&self.listen, address)
+    }
+    /// The clients and the open streams of an approved `Tcp.listen` address.
+    pub fn tcp_listener(&self, address: SocketAddr) -> Option<(Peers, usize)> {
+        self.tcp_listen.grant(address)
     }
     /// The peers of an approved UDP bind address.
     pub fn datagrams(&self, bind: SocketAddr) -> Option<Vec<SocketAddr>> {

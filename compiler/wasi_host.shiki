@@ -39,6 +39,8 @@ pub fn unavailable(name: String) -> String {
     "Sys.cwd" => "WASI has no working directory; paths are relative to a granted root",
     "Sys.home_dir" => "WASI has no home directory",
     "Sys.temp_dir" => "WASI has no system temporary directory; use Fs.create_temp_dir with files.temp",
+    "Fs.read_at" | "Fs.seek" | "Fs.position" | "Fs.write_at" => "random file access is not implemented on WASI",
+    "Compress.open_reader" | "Compress.open_writer" | "Compress.finish" | "Compress.read_frame" | "Compress.write_frame" => "streaming compression and archives are not implemented on WASI",
     "Cli.read_frame" => "framed standard input is a compiler service",
     _ => "",
   }

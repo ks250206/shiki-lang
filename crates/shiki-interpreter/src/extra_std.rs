@@ -22,6 +22,7 @@ pub const EXTRA_STANDARD_MODULES: &[(&str, &str)] = &[
         include_str!("../../shiki-syntax/std/special.shiki"),
     ),
     ("std.fft", include_str!("../../shiki-syntax/std/fft.shiki")),
+    ("std.ffi", include_str!("../../shiki-syntax/std/ffi.shiki")),
     (
         "std.integrate",
         include_str!("../../shiki-syntax/std/integrate.shiki"),
@@ -53,6 +54,21 @@ pub fn all_standard_modules() -> impl Iterator<Item = (&'static str, &'static st
 
 pub fn standard_module(path: &str) -> Option<&'static str> {
     all_standard_modules().find_map(|(name, source)| (name == path).then_some(source))
+}
+
+/// Wrappers that call operations the frozen checker does not know (ADRs 0326,
+/// 0381 and 0382). A loader that installs `sync_api::Prelude` appends them to the
+/// bundled module of that name. The module also has to load without them.
+pub fn standard_extension(path: &str) -> Option<&'static str> {
+    Some(match path {
+        "std.archive" => include_str!("std_extensions/archive.shiki.in"),
+        "std.compress" => include_str!("std_extensions/compress.shiki.in"),
+        "std.fs" => include_str!("std_extensions/fs.shiki.in"),
+        "std.io" => include_str!("std_extensions/io.shiki.in"),
+        "std.net" => include_str!("../../shiki-cli/src/net_extensions.shiki.in"),
+        "std.sync" => include_str!("../../shiki-cli/src/sync_extensions.shiki.in"),
+        _ => return None,
+    })
 }
 
 /// Preserve local overrides and propagate all errors except missing files.

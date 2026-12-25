@@ -1,0 +1,27 @@
+
+// Random access to a FileReader (ADR 0381). A stream such as TcpStream or
+// Stdin has no position to change and is a type error.
+
+// Where a position is counted from.
+pub enum SeekFrom { Start(Int), Current(Int), End(Int) }
+
+// Up to `n` bytes from the byte `offset`. Fewer mean that the file ends there.
+// The position of the other reads neither matters nor changes, so concurrent
+// tasks can share one reader.
+pub async fn read_at(r: FileReader, offset: Int, n: Int) -> Result[Array[Int], String] effects { Async, FileSystem } {
+  await Fs.read_at(r, offset, n)
+}
+
+// Move the reader and return its new position. Bytes read ahead are dropped.
+pub async fn seek(r: FileReader, to: SeekFrom) -> Result[Int, String] effects { Async, FileSystem } {
+  match to {
+    SeekFrom.Start(n) => await Fs.seek(r, "start", n),
+    SeekFrom.Current(n) => await Fs.seek(r, "current", n),
+    SeekFrom.End(n) => await Fs.seek(r, "end", n),
+  }
+}
+
+// The offset of the next byte that a read returns.
+pub async fn position(r: FileReader) -> Result[Int, String] effects { Async, FileSystem } {
+  await Fs.position(r)
+}

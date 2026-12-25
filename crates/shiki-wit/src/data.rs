@@ -5,15 +5,44 @@
 //! a record have the order of the caller's [`Type`]. A value of a type that
 //! no WIT type matches takes no bytes. An integer has the bytes of its width,
 //! and `flags` are a `u32` with bit `i` for label `i`. The caller checks
-//! nothing. It may stop after [`RAW_BYTES`], because the budget ends before
+//! nothing. It may stop after [`raw_bytes`], because the budget ends before
 //! that.
 use super::interface::{Function, Kind, Layout};
-use super::{Call, Result, wire};
+use super::{
+    Call, Result,
+    wire::{self, Side},
+};
 use shiki_syntax::Width;
 
+/// The bytes of arguments that decide every call under this `transfer_limit`.
 /// Four bytes stand for at most one canonical byte, and what the budget does
-/// not count is small.
-pub const RAW_BYTES: usize = 1 << 20;
+/// not count is small. `wit_raw` of the C runtime is the same.
+pub const fn raw_bytes(transfer: usize) -> usize {
+    4 * transfer + (768 << 10)
+}
+
+/// The budget is spent, or the arguments end early because they were cut off.
+/// [`exceeded`] adds the limit.
+#[derive(Debug)]
+pub(super) struct TooMuch;
+
+impl std::fmt::Display for TooMuch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("too much WIT data")
+    }
+}
+
+impl std::error::Error for TooMuch {}
+
+pub(super) fn exceeded(side: Side, limit: usize) -> impl Fn(super::Error) -> super::Error {
+    move |e| {
+        if e.is::<TooMuch>() {
+            wire::too_much_data(side, limit).into()
+        } else {
+            e
+        }
+    }
+}
 
 /// A type of the caller.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,7 +70,7 @@ pub enum Type {
     Other,
 }
 
-/// What is left of the 64 KiB, in canonical bytes without padding (ADR 0365),
+/// What is left of `transfer_limit`, in canonical bytes without padding (ADR 0365),
 /// and the session of the resources.
 struct Budget(usize, Option<i64>);
 
@@ -67,18 +96,24 @@ pub(super) const RESOURCE: [&str; 3] = ["session", "kind", "id"];
 
 impl Budget {
     fn spend(&mut self, n: usize) -> Result<()> {
-        self.0 = self.0.checked_sub(n).ok_or(wire::TOO_MUCH_DATA)?;
+        self.0 = self.0.checked_sub(n).ok_or(TooMuch)?;
         Ok(())
     }
 }
 
 /// The matching of the types with the WIT is complete before this.
-pub(super) fn encode(f: &Function, call: &Call<'_>, session: Option<i64>) -> Result<Vec<u8>> {
+pub(super) fn encode(
+    f: &Function,
+    call: &Call<'_>,
+    session: Option<i64>,
+    limit: usize,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut budget = Budget(wire::DATA_BYTES, session);
+    let mut budget = Budget(limit, session);
     let mut input = call.args;
     for (p, ty) in f.params.iter().zip(call.params) {
-        p.ty.encode(ty, &mut input, &mut out, &mut budget)?;
+        p.ty.encode(ty, &mut input, &mut out, &mut budget)
+            .map_err(exceeded(Side::Input, limit))?;
     }
     Ok(out)
 }
@@ -88,15 +123,13 @@ pub(super) fn decode(
     ty: Option<&Type>,
     mut bytes: &[u8],
     session: Option<i64>,
+    limit: usize,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     if let (Some(layout), Some(ty)) = (&f.output, ty) {
-        layout.decode(
-            ty,
-            &mut bytes,
-            &mut out,
-            &mut Budget(wire::DATA_BYTES, session),
-        )?;
+        layout
+            .decode(ty, &mut bytes, &mut out, &mut Budget(limit, session))
+            .map_err(exceeded(Side::Output, limit))?;
     }
     if !bytes.is_empty() {
         return Err(malformed());
@@ -114,7 +147,7 @@ fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {
 
 /// Arguments end early only if they are too long.
 pub(super) fn arg<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {
-    wire::take(input).ok_or_else(|| wire::TOO_MUCH_DATA.into())
+    wire::take(input).ok_or_else(|| TooMuch.into())
 }
 
 pub(super) fn arg_size(input: &mut &[u8]) -> Result<usize> {
@@ -122,7 +155,7 @@ pub(super) fn arg_size(input: &mut &[u8]) -> Result<usize> {
 }
 
 pub(super) fn arg_bytes<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
-    let (head, tail) = input.split_at_checked(n).ok_or(wire::TOO_MUCH_DATA)?;
+    let (head, tail) = input.split_at_checked(n).ok_or(TooMuch)?;
     *input = tail;
     Ok(head)
 }
@@ -301,7 +334,7 @@ impl Layout {
                 let n = arg_size(input)?;
                 // Each element has at least one byte.
                 if n > budget.0 {
-                    return Err(wire::TOO_MUCH_DATA.into());
+                    return Err(TooMuch.into());
                 }
                 out.extend((n as u32).to_le_bytes());
                 for _ in 0..n {
@@ -507,12 +540,14 @@ mod tests {
     use super::*;
     use crate::Interface;
 
+    const LIMIT: usize = wire::Limits::DEFAULT.transfer;
+
     fn encode(f: &Function, call: &Call<'_>) -> Result<Vec<u8>> {
-        super::encode(f, call, None)
+        super::encode(f, call, None, LIMIT)
     }
 
     fn decode(f: &Function, ty: Option<&Type>, bytes: &[u8]) -> Result<Vec<u8>> {
-        super::decode(f, ty, bytes, None)
+        super::decode(f, ty, bytes, None, LIMIT)
     }
 
     const WORLD: &str = "package a:b; world w {
@@ -569,7 +604,7 @@ mod tests {
         // Arguments that were cut off are too long by definition.
         for n in 0..raw.len() {
             let e = encode(f, &call(&raw[..n])).unwrap_err();
-            assert_eq!(e.to_string(), wire::TOO_MUCH_DATA);
+            assert_eq!(e.to_string(), wire::too_much_data(Side::Input, LIMIT));
         }
         assert!(!f.params[0].ty.matches(&inner(false)));
         assert!(!f.params[0].ty.matches(&Type::Other));
@@ -667,7 +702,7 @@ mod tests {
 
         // 8 bytes for the list and one for each item.
         let list = [Type::List(Box::new(few()))];
-        for (n, fits) in [(wire::DATA_BYTES - 8, true), (wire::DATA_BYTES - 7, false)] {
+        for (n, fits) in [(LIMIT - 8, true), (LIMIT - 7, false)] {
             let mut raw = (n as u32).to_le_bytes().to_vec();
             raw.extend(5u32.to_le_bytes().repeat(n));
             assert_eq!(encode(find("h"), &call(&list, &raw)).is_ok(), fits, "{n}");

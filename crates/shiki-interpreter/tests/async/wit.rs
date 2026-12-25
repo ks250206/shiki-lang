@@ -527,17 +527,17 @@ fn the_wasmtime_engine_is_explicit_and_never_a_fallback() {
         json!({"engine":"wasmtime"}),
         json!({"engine":"wasmtime", "helper":absolute, "fuel":100_000_000_000u64}),
         json!({"engine":"wasmtime", "max_sessions":32, "max_resources":65535}),
+        json!({"fuel":1, "memory_limit":1, "transfer_limit":1, "module_limit":1}),
+        json!({"fuel":null, "memory_limit":null, "transfer_limit":null, "module_limit":null}),
+        json!({"fuel":100_000_000_000u64, "memory_limit":268_435_456,
+            "transfer_limit":8_388_608, "module_limit":16_777_216}),
         json!({"engine":"wasmtime", "max_sessions":0, "max_resources":null}),
     ] {
         grant(ok).unwrap();
     }
     for (bad, want) in [
         (json!({"engine":"auto"}), "unknown variant `auto`"),
-        (json!({"helper":absolute}), "need \"engine\": \"wasmtime\""),
-        (
-            json!({"engine":"wasmi", "fuel":1}),
-            "need \"engine\": \"wasmtime\"",
-        ),
+        (json!({"helper":absolute}), "needs \"engine\": \"wasmtime\""),
         (
             json!({"engine":"wasmtime", "helper":"helper"}),
             "absolute path",
@@ -572,6 +572,24 @@ fn the_wasmtime_engine_is_explicit_and_never_a_fallback() {
             "max_resources",
         ),
         (json!({"engin":"wasmtime"}), "unknown field `engin`"),
+        (
+            json!({"memory_limit":0}),
+            "expected 'memory_limit' of a WIT module in 1..=268435456",
+        ),
+        (
+            json!({"memory_limit":268_435_457}),
+            "expected 'memory_limit' of a WIT module in 1..=268435456",
+        ),
+        (
+            json!({"transfer_limit":8_388_609}),
+            "expected 'transfer_limit' of a WIT module in 1..=8388608",
+        ),
+        (
+            json!({"module_limit":16_777_217}),
+            "expected 'module_limit' of a WIT module in 1..=16777216",
+        ),
+        (json!({"fuel":-1}), "invalid value"),
+        (json!({"transfer_limit":65536.5}), "invalid type"),
     ] {
         let e = grant(bad).unwrap_err();
         assert!(e.contains(want), "{e}");
@@ -600,7 +618,7 @@ fn the_wasmtime_engine_is_explicit_and_never_a_fallback() {
     };
     // 8 for the string and 1 for the enum.
     let limit = 65_536 - 9;
-    let too_much = "Err(\"WIT data exceeds 64 KiB\")\n";
+    let too_much = "Err(\"WIT input exceeds its transfer limit of 65536 bytes\")\n";
     assert_eq!(call(limit + 1), too_much);
     let e = call(limit);
     assert!(e.starts_with("Err(") && e != too_much, "{e}");

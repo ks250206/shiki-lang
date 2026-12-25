@@ -1,0 +1,75 @@
+module main
+
+import std.io
+
+// Exact reads beside other tasks, and a TCP server that also uses the
+// channels and locks of the extended prelude (#686). The argument is an
+// address for a single connection. The policy sets a receive_limit of 4.
+async fn pair(l: TcpListener, address: String) -> Result[(TcpStream, TcpStream), String] effects { Async, Network } {
+  let (a, b) = await Task.zip(Tcp.accept(l), Tcp.connect(address))
+  Ok((a?, b?))
+}
+
+// Closes the stream that another task reads. Its place is free at once.
+async fn replace(l: TcpListener, a: TcpStream) -> Result[TcpStream, String] effects { Async, Clock, Network } {
+  await Task.sleep(50)?
+  (await Tcp.close(a))?
+  await Tcp.accept(l)
+}
+
+async fn places(l: TcpListener, address: String) -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let (a, b) = await pair(l, address)?
+  let waiting = await Tcp.connect(address)?
+  println(format("full {}", (await Tcp.accept(l)).err()))
+  let (read, next) = await Task.zip(Tcp.read_exact(a, 8), replace(l, a))
+  println(format("{} {}", read, next.err()))
+  let next = next?
+  // The place was released once: the listener is full again.
+  println(format("full {}", (await Tcp.accept(l)).err()))
+  (await Tcp.write(waiting, [1, 2]))?
+  println(format("{}", await Tcp.read_exact(next, 2)))
+  (await Tcp.close(b))?
+  (await Tcp.close(next))?
+  await Tcp.close(waiting)
+}
+
+// Reads nothing while another task reads, then lets that read end.
+async fn nothing(a: TcpStream, b: TcpStream) -> Result[Array[Int], String] effects { Async, Clock, Network } {
+  await Task.sleep(50)?
+  let none = await Tcp.read_exact(a, 0)
+  (await Tcp.write(b, [1, 2, 3, 4, 5, 6, 7, 8]))?
+  none
+}
+
+async fn counts(l: TcpListener, address: String) -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let (a, b) = await pair(l, address)?
+  let (read, none) = await Task.zip(Tcp.read_exact(a, 8), nothing(a, b))
+  println(format("{} {}", read, none))
+  // receive_limit bounds each receive, not the message.
+  let sent = (0..<100).collect()
+  (await Tcp.write(b, sent))?
+  println(format("{}", await Tcp.read_exact(a, 100) == Ok(sent)))
+  (await Tcp.write(b, [1, 2, 3, 4]))?
+  println(format("{}", await Tcp.read_exact(a, 4)))
+  println(format("{}", await Tcp.read(a, 5)))
+  (await Tcp.close(a))?
+  println(format("{} {}", await Tcp.read_exact(a, 0), await io.read_exact(a, 0)))
+  println(format("{} {}", await Tcp.read_exact(a, 1), await Tcp.read_exact(a, -1)))
+  await Tcp.close(b)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let address = (await Cli.args()?)[0]
+  let state = await Watch.new(1)?
+  let gate = await Mutex.new(0)?
+  let l = await Tcp.listen(address)?
+  (await places(l, address))?
+  (await counts(l, address))?
+  (await Watch.send(state, 2))?
+  println(format("{}", await Watch.get(state)))
+  println(format("{}", await Mutex.with(gate, fn(n) { (n + 1, n) })))
+  println(format("{}", await Tcp.close(l)))
+  println(format("{}", (await Tcp.accept(l)).err()))
+  println(format("{}", await Task.timeout(1000, Task.timeout(1000, Tcp.close(l)))))
+  Ok(())
+}

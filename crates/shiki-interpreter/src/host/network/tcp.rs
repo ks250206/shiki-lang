@@ -18,7 +18,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     runtime::Runtime,
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit},
 };
 use tokio_rustls::client::TlsStream;
 
@@ -28,13 +28,23 @@ struct TlsSession {
     reader: Reader,
 }
 
+/// The largest `Tcp.read_exact`.
+const EXACT: usize = super::peers::TCP_EXACT;
+
 enum Inner {
     Plain {
-        socket: Mutex<Option<std::net::TcpStream>>,
+        socket: Mutex<Option<Open>>,
         reader: AsyncMutex<Reader>,
         writer: AsyncMutex<()>,
     },
     Tls(Mutex<Option<Box<TlsSession>>>),
+}
+
+/// A connected socket. One from `Tcp.accept` counts for its listener until it
+/// closes (ADR 0377).
+struct Open {
+    socket: std::net::TcpStream,
+    _slot: Option<OwnedSemaphorePermit>,
 }
 
 struct Stream {
@@ -101,6 +111,36 @@ impl Reader {
         Ok(Some(data))
     }
 
+    // Exactly `count` bytes in reads of at most `limit`. Memory grows with
+    // what arrives, not with the count, which often comes from the peer.
+    async fn exact<S: AsyncRead + Unpin>(
+        &mut self,
+        socket: &mut S,
+        count: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let mut out: Vec<u8> = self
+            .pending
+            .drain(..count.min(self.pending.len()))
+            .collect();
+        while out.len() < count {
+            let missing = (count - out.len()).min(limit);
+            out.reserve(missing);
+            if self.eof
+                || (&mut *socket)
+                    .take(missing as u64)
+                    .read_buf(&mut out)
+                    .await?
+                    == 0
+            {
+                self.eof = true;
+                let got = out.len();
+                return Err(format!("unexpected end of stream: {got} of {count} bytes").into());
+            }
+        }
+        Ok(out)
+    }
+
     // Through `delimiter` without returning more than `cap` bytes. Bytes
     // received past the delimiter stay pending for the next read.
     async fn scan<S: AsyncRead + Unpin>(
@@ -138,7 +178,35 @@ impl Reader {
     }
 }
 
-fn prepare_send_bytes(value: &Value) -> Result<Vec<u8>> {
+fn plain(socket: std::net::TcpStream, slot: Option<OwnedSemaphorePermit>) -> Value {
+    Value::Handle(
+        "TcpStream",
+        Arc::new(Stream {
+            inner: Inner::Plain {
+                socket: Mutex::new(Some(Open {
+                    socket,
+                    _slot: slot,
+                })),
+                reader: AsyncMutex::default(),
+                writer: AsyncMutex::default(),
+            },
+        }),
+    )
+}
+
+/// The stream of a connection that `Tcp.accept` took.
+pub(super) fn accepted(socket: TcpStream, slot: OwnedSemaphorePermit) -> Result<Value> {
+    Ok(plain(socket.into_std()?, Some(slot)))
+}
+
+fn exact_count(value: &Value) -> Result<usize> {
+    usize::try_from(value.integer())
+        .ok()
+        .filter(|n| *n <= EXACT)
+        .ok_or_else(|| format!("expected a byte count of 0..{EXACT}").into())
+}
+
+pub(in crate::host) fn prepare_send_bytes(value: &Value) -> Result<Vec<u8>> {
     let data = if let Value::Lit(Literal::String(s)) = value {
         s.as_bytes().to_vec()
     } else {
@@ -167,7 +235,12 @@ fn format_read_result(op: &str, utf8: bool, data: Vec<u8>) -> Result<Value> {
     Value::variant(name, fields, Span::default()).map_err(|d| d.message.into())
 }
 
-fn finish_scan(op: &str, limit: usize, cap: usize, scanned: Result<Scan>) -> Result<Option<Value>> {
+pub(in crate::host) fn finish_scan(
+    op: &str,
+    limit: usize,
+    cap: usize,
+    scanned: Result<Scan>,
+) -> Result<Option<Value>> {
     let mut data = match scanned? {
         Scan::Found(data) => data,
         Scan::End(data) if data.is_empty() => return Ok(None),
@@ -198,13 +271,7 @@ impl Stream {
         matches!(self.inner, Inner::Tls(_))
     }
 
-    fn plain_parts(
-        &self,
-    ) -> (
-        &Mutex<Option<std::net::TcpStream>>,
-        &AsyncMutex<Reader>,
-        &AsyncMutex<()>,
-    ) {
+    fn plain_parts(&self) -> (&Mutex<Option<Open>>, &AsyncMutex<Reader>, &AsyncMutex<()>) {
         match &self.inner {
             Inner::Plain {
                 socket,
@@ -219,15 +286,15 @@ impl Stream {
         let (socket, _, _) = self.plain_parts();
         let socket = socket.lock().unwrap();
         Ok(TcpStream::from_std(
-            socket.as_ref().ok_or("stream closed")?.try_clone()?,
+            socket.as_ref().ok_or("stream closed")?.socket.try_clone()?,
         )?)
     }
 
     fn close(&self) {
         match &self.inner {
             Inner::Plain { socket, .. } => {
-                if let Some(socket) = socket.lock().unwrap().take() {
-                    let _ = socket.shutdown(Shutdown::Both);
+                if let Some(open) = socket.lock().unwrap().take() {
+                    let _ = open.socket.shutdown(Shutdown::Both);
                 }
             }
             Inner::Tls(slot) => {
@@ -282,6 +349,27 @@ impl Stream {
         format_read_result(op, utf8, data)
     }
 
+    // `Tcp.read_exact` (ADR 0377). Bytes of an incomplete read are lost, so
+    // it closes the connection unless every byte arrived.
+    async fn exact(&self, ctrl: &Control, count: usize, limit: usize) -> Result<Value> {
+        // Nothing to wait for, whatever the state of the stream.
+        if count == 0 {
+            return Ok(crate::standard::array(vec![])?);
+        }
+        let (_, reader, _) = self.plain_parts();
+        let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
+        let mut socket = self.socket()?;
+        let data = tokio::select! {
+            biased;
+            _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+            result = reader.exact(&mut socket, count, limit) => result,
+        };
+        if data.is_err() {
+            self.close();
+        }
+        Ok(crate::standard::array(data?)?)
+    }
+
     // `Io.read_until` and `Io.read_line` (ADR 0082). Like the other reads,
     // a failure, timeout or cancellation closes the connection.
     async fn scan(&self, ctrl: &Control, op: &str, args: &[Value], limit: usize) -> Result<Value> {
@@ -312,6 +400,9 @@ impl Stream {
         let Inner::Tls(slot) = &self.inner else {
             unreachable!("plain stream routed to tls_op");
         };
+        if op == "Tcp.read_exact" && exact_count(&args[1])? == 0 {
+            return Ok(crate::standard::array(vec![])?);
+        }
         let mut guard = slot.try_lock().map_err(|_| "TCP stream busy")?;
         if matches!(op, "Tcp.close" | "Io.close") {
             guard.take();
@@ -350,6 +441,20 @@ impl Stream {
                 }
                 res?;
                 Ok(Value::Lit(Literal::Unit))
+            }
+            "Tcp.read_exact" => {
+                let count = exact_count(&args[1])?;
+                let data = session.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+                        r = session.reader.exact(&mut session.socket, count, limit) => r,
+                    }
+                });
+                if data.is_err() {
+                    guard.take();
+                }
+                Ok(crate::standard::array(data?)?)
             }
             "Io.read_until" | "Io.read_line" => {
                 let (delimiter, cap) = if op == "Io.read_line" {
@@ -495,6 +600,9 @@ impl Policy {
         op: &str,
         args: &[Value],
     ) -> Result<Value> {
+        if op == "Tcp.listen" || matches!(args.first(), Some(Value::Handle("TcpListener", _))) {
+            return self.tcp_listener_op(ctrl, op, args).await;
+        }
         if op == "Tcp.connect" {
             let addr = text(&args[0]).parse::<SocketAddr>()?;
             if !self.network.contains(&addr) {
@@ -505,16 +613,7 @@ impl Policy {
                 _ = ctrl.interrupt() => return Err("timeout or cancellation".into()),
                 result = TcpStream::connect(addr) => result?.into_std()?,
             };
-            return Ok(Value::Handle(
-                "TcpStream",
-                Arc::new(Stream {
-                    inner: Inner::Plain {
-                        socket: Mutex::new(Some(socket)),
-                        reader: AsyncMutex::default(),
-                        writer: AsyncMutex::default(),
-                    },
-                }),
-            ));
+            return Ok(plain(socket, None));
         }
         if op == "Tcp.next" {
             let chunks = handle::<Chunks>(&args[0]);
@@ -546,6 +645,7 @@ impl Policy {
             "Tcp.write" | "Tcp.send" | "Tcp.send_text" | "Tcp.send_binary" => {
                 stream.send(ctrl, &args[1]).await
             }
+            "Tcp.read_exact" => stream.exact(ctrl, exact_count(&args[1])?, limit).await,
             "Tcp.chunks" | "Tcp.read" | "Tcp.recv" | "Tcp.recv_text" | "Tcp.recv_binary" => {
                 let limit = self.receive_limit.0;
                 let size = args.get(1).map_or(limit as i64, Value::integer);
@@ -567,6 +667,48 @@ impl Policy {
                 }
             }
             _ => unreachable!("checked TCP operation"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    /// Fills each read and records how much it asked for.
+    struct Source(Vec<usize>);
+
+    impl AsyncRead for Source {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let n = buf.remaining();
+            buf.put_slice(&vec![7; n]);
+            self.0.push(n);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn an_exact_read_receives_at_most_the_limit_at_once() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (count, limit, reads) in [
+            (10, 4, &[4, 4, 2][..]),
+            (4, 4, &[4]),
+            (100_000, 524_288, &[100_000]),
+        ] {
+            let mut source = Source(vec![]);
+            let data = runtime.block_on(Reader::default().exact(&mut source, count, limit));
+            assert_eq!(data.unwrap(), vec![7; count]);
+            assert_eq!(source.0, reads);
         }
     }
 }

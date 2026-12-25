@@ -22,6 +22,12 @@ mod pattern;
 mod raster;
 #[cfg(feature = "science")]
 mod science;
+#[cfg(feature = "compress")]
+mod stream;
+#[cfg(feature = "compress")]
+mod stream_abi;
+#[cfg(all(test, feature = "compress"))]
+mod stream_tests;
 #[cfg(feature = "unicode")]
 mod unicode;
 #[cfg(feature = "science")]

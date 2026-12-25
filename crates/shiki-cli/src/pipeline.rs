@@ -5,9 +5,11 @@
 //! the shared Core IR; until a target's Core path is wired, `auto` falls
 //! back to the existing backend and `core` refuses to run at all.
 //!
-//! `shiki build --target native` never falls back (ADR 0368, #591): `auto`
-//! refuses with `SHK-B001` what Stage 2 cannot lower, as `core` does, and only
-//! `legacy` bundles the evaluator.
+//! `shiki build --target native` never falls back (ADR 0368, #591) and
+//! `shiki build --target wasm` (including omitted `--target`) never falls back
+//! either (ADR 0373, #653): `auto` refuses with `SHK-B001` what direct
+//! compilation cannot lower, as `core` does, and only explicit `legacy`
+//! bundles the evaluator (emitting deprecation warning `SHK-B007`).
 //!
 //! `shiki run --target interpreter` is wired (ADR 0263, #463): [`interpreter`]
 //! lowers, verifies and compiles the program for the Phase 0 VM before it
@@ -634,6 +636,15 @@ pub fn use_runner() -> bool {
     requested() == Requested::Legacy || requested() == Requested::Core && forced_legacy()
 }
 
+/// Only explicit `--pipeline legacy` / `SHIKI_PIPELINE=legacy` may publish a
+/// bundled WASI interpreter on `shiki build --target wasm` (ADR 0373).
+/// The conformance test hook `SHIKI_TEST_FORCE_LEGACY_FALLBACK=1` applies to
+/// `shiki run` and non-Wasm conformance checks, never to Wasm build publication.
+#[cfg(not(target_family = "wasm"))]
+pub fn use_wasm_build_runner() -> bool {
+    requested() == Requested::Legacy
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub const LARGE_FUNCTION: &str = "function exceeds direct WASI expression budget";
 
@@ -651,9 +662,37 @@ pub fn large_function(span: Span, sources: &[(String, String)]) {
     }
 }
 
-/// After [`large_function`]. Only `auto` and `legacy` take the shortcut.
+/// The deprecated way to get the bundled WASI interpreter (ADR 0373).
+/// `requested` is explicit then, by `--pipeline legacy` or `SHIKI_PIPELINE=legacy`.
+#[cfg(not(target_family = "wasm"))]
+pub const DEPRECATED_WASM: &str = "--pipeline legacy is deprecated for --target wasm and will be \
+    removed: it bundles the interpreter and source instead of compiling the program directly; \
+    drop the option for direct Wasm compilation, or use `shiki run` during development";
+
+#[cfg(not(target_family = "wasm"))]
+pub fn warn_deprecated_wasm_legacy(json: bool) {
+    if json {
+        let val = json!({
+            "schemaVersion": 1,
+            "severity": "warning",
+            "code": "SHK-B007",
+            "message": DEPRECATED_WASM,
+            "suggestedFixes": [],
+        });
+        if !crate::json_capture::push_diagnostic(val.clone()) {
+            eprintln!("{val}");
+        }
+    } else {
+        eprintln!("warning[SHK-B007]: {DEPRECATED_WASM}");
+    }
+}
+
+/// After [`large_function`]. Only `shiki run --target wasm` or explicit
+/// `--pipeline legacy` enters the bundled runner; `shiki build` under `auto`
+/// and `core` never falls back (ADR 0373).
 #[cfg(not(target_family = "wasm"))]
 pub fn enter_large(command: &str) {
+    debug_assert!(command != "build" || use_wasm_build_runner());
     let _ = FALLBACK.set(CORE_UNSUPPORTED);
     fall_back(command, "wasm", "bundled_runner");
 }
@@ -678,20 +717,28 @@ pub fn handoff() {
 
 #[cfg(not(target_family = "wasm"))]
 pub fn enter_runner(command: &str, target: &str, d: &Diagnostic) -> Result<(), Diagnostic> {
+    let runner = if command == "build" && target == "wasm" {
+        use_wasm_build_runner()
+    } else {
+        use_runner()
+    };
     // An explicit runner request rejected nothing.
-    if !use_runner() {
+    if !runner {
         reject(d.code, &d.message, d.span);
     }
-    if requested() == Requested::Core && !forced_legacy() {
+    if (command == "build" && matches!(target, "wasm" | "native") || requested() == Requested::Core)
+        && !runner
+    {
         record(command, target, "unsupported", Some(CORE_UNSUPPORTED));
-        return Err(Diagnostic::new(
-            "SHK-B001",
-            d.span,
+        let message = if requested() == Requested::Core {
             format!(
                 "--pipeline core does not support this program on {target}: {}",
                 d.message
-            ),
-        ));
+            )
+        } else {
+            d.message.clone()
+        };
+        return Err(Diagnostic::new("SHK-B001", d.span, message));
     }
     let _ = FALLBACK.set(CORE_UNSUPPORTED);
     // A run needs no artifact: the evaluator takes over in this process.

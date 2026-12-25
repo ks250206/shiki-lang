@@ -61,6 +61,54 @@ static void format(Input kind) {
     shiki_provider_v1_free(&encoded);
 }
 
+/* A pipe in memory for the wrapped streams of ADR 0382. */
+typedef struct { uint8_t data[4096]; size_t from, to; } Pipe;
+static uint32_t pipe_io(void *context, uint32_t op, int64_t a, size_t n, Input data, Input *reply) {
+    Pipe *p=context;
+    (void)a;
+    if(op==SHIKI_STREAM_READ) {
+        if(p->from==p->to) return 1;
+        if(n>7) n=7;
+        if(n>p->to-p->from) n=p->to-p->from;
+        *reply=(Input){p->data+p->from,n};
+        p->from+=n;
+        return 0;
+    }
+    if(op==SHIKI_STREAM_WRITE) {
+        if(data.len>sizeof p->data-p->to) { *reply=S("pipe is full"); return 2; }
+        memcpy(p->data+p->to,data.data,data.len);
+        p->to+=data.len;
+        return 0;
+    }
+    return op!=SHIKI_STREAM_FLUSH;
+}
+static uint32_t stream_call(ShikiProviderStream *s, Pipe *p, Input name, int64_t a, Input data, Buffer *out) {
+    ShikiProviderStreamRequest request={.name=name,.data=data,.a=a,.chunk=65536,.line=65536};
+    ShikiProviderStreamInner inner={p,pipe_io};
+    return shiki_provider_v1_stream_call(s,&request,&inner,out);
+}
+static void streams(void) {
+    static Pipe pipe;
+    ShikiProviderStream *w,*r;
+    Buffer out;
+    int64_t limit=9;
+    assert(shiki_provider_v1_stream_open(S("Compress.open_writer"),S("gzip"),(ShikiProviderInts){0},&w,&out)==SHIKI_STREAM_UNIT);
+    assert(stream_call(w,&pipe,S("Io.write"),0,S("one\ntwo\n!"),&out)==SHIKI_STREAM_UNIT);
+    assert(stream_call(w,&pipe,S("Compress.finish"),0,S(""),&out)==SHIKI_STREAM_UNIT);
+    assert(stream_call(w,&pipe,S("Io.write"),0,S("x"),&out)==SHIKI_STREAM_ERROR);
+    expect(out,S("stream closed"));
+    shiki_provider_v1_stream_drop(w);
+    assert(shiki_provider_v1_stream_open(S("Compress.open_reader"),S("gzip"),(ShikiProviderInts){&limit,1},&r,&out)==SHIKI_STREAM_UNIT);
+    assert(stream_call(r,&pipe,S("Io.read_line"),0,S(""),&out)==SHIKI_STREAM_TEXT);
+    expect(out,S("one"));
+    assert(stream_call(r,&pipe,S("Io.read"),100,S(""),&out)==SHIKI_STREAM_BYTES);
+    expect(out,S("two\n!"));
+    assert(stream_call(r,&pipe,S("Io.read"),100,S(""),&out)==SHIKI_STREAM_NONE);
+    shiki_provider_v1_free(&out);
+    shiki_provider_v1_stream_drop(r);
+    assert(shiki_provider_v1_stream_open(S("Compress.open_reader"),S("bzip"),(ShikiProviderInts){&limit,1},&r,&out)==SHIKI_STREAM_ERROR);
+    expect(out,S("unknown stream format"));
+}
 int main(void) {
     assert(shiki_provider_v1_abi_version()==SHIKI_PROVIDER_ABI_VERSION);
     error(shiki_provider_v1_crypto,NULL,1);
@@ -156,5 +204,6 @@ int main(void) {
     expect(CALL(science,S("SciFormat.pack"),S(N("\0") N("\1") "?")),S("\1" N("\x14") "unsupported dtype: ?"));
     ERROR(science,S("SciFormat.pack"),S("\1"));
     ERROR(science,S("SciFormat.unknown"),S(""));
+    streams();
     return 0;
 }

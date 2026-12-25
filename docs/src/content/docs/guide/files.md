@@ -1,6 +1,6 @@
 ---
 title: ファイルと標準入力
-description: 引数の渡し方、標準入力の読み取り、ファイルの容量制限、測定装置が出力するテキストの行単位の読み取り、バッファ付きの書き込み、Reader / Writer と glob。
+description: 引数の渡し方、標準入力の読み取り、ファイルの容量制限、測定装置が出力するテキストの行単位の読み取り、バッファ付きの書き込み、位置を指定した読み書き、Reader / Writer と glob。
 ---
 
 [CLI の開発版](../rc/) に同梱されている例を使います。ここでの `Cli` と `Fs` は、手元の CLI で `shiki run` を使うときに利用できます。`Fs` の操作は、`Fs.open_reader`・`Fs.create_writer`・`Fs.append_writer` のストリームと `Io` の読み書きを含めて `--target native` でも使えます。権限は `shiki run --target native --policy FILE` か、ビルドした実行ファイルの `./program --policy FILE --` で渡し、ネイティブが読むのは `files`・`read_root`・`create_root`・`modify_root`・`file_limit`（と乱数の `random`、環境変数の `environment`）です。Stage 2 のネイティブビルドは[ほかのホスト操作の許可](../build/)も読みます。`Cli.args`・`Cli.stderr`・`Cli.exit` もネイティブで使えます（[ADR 0209](https://github.com/ks250206/shiki-lang/blob/main/specification/0209-native-cli-and-environment.md)）。パスの検査やエラーの文言はインタプリタと同じです（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)）。Playground と `--target wasm` ではファイルを扱えません。
@@ -211,6 +211,62 @@ shiki run squares.shiki --policy write.json
 - 書き込みのたびに、ファイルの現在の大きさとバッファの合計が `file_limit` を超えないかを確かめます。超える書き込みは書く前に `Err("file would exceed N bytes")` で拒否され、`FileWriter` は開いたままです。同じファイルにほかの `FileWriter` や `Fs.append_text` が書いた分も数えるため、バッファを書き出す直前にも同じ検査をします。
 - 上限を超える書き出しや OS の書き込みに失敗した `FileWriter` は、残りのバッファを捨てて閉じます。途中で失敗した場合、そこまでの内容は残ります。置き換えを原子的にしたい場合は `Fs.replace_text` を使ってください。
 
+## 位置を指定して読み書きする
+
+`std.io` の `read_at`・`seek`・`position` は `FileReader` を任意の位置から読み、`std.fs` の `write_at` は既存のファイルの一部を書き換えます。次の例は、ログ全体を読まずに末尾の行を取り出し、先頭の 1 バイトを書き換えて読み直します。
+
+```shiki title="tail.shiki"
+import std.fs
+import std.io
+
+async fn tail(path: String, bytes: Int) -> Result[Array[String], String] effects { Async, FileSystem } {
+  let r = await Fs.open_reader(path)?
+  defer { let _ = await Io.close(r) }
+  let size = await io.seek(r, io.SeekFrom.End(0))?
+  if size > bytes {
+    // 範囲より前から続く行の残りを読み飛ばす。1 バイト手前から始めると、
+    // 範囲の先頭がちょうど行頭でも、その行を失わない。
+    let _ = await io.seek(r, io.SeekFrom.End(0 - bytes - 1))?
+    let _ = await Io.read_until(r, 10, bytes + 1)?
+  } else {
+    let _ = await io.seek(r, io.SeekFrom.Start(0))?
+  }
+  await io.read_lines(r, bytes)
+}
+
+async fn mark(path: String) -> Result[Array[Int], String] effects { Async, FileSystem } {
+  await fs.write_at(path, 0, [35])?
+  let r = await Fs.open_reader(path)?
+  defer { let _ = await Io.close(r) }
+  await io.read_at(r, 0, 4)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await tail("app.log", 4096))
+  println(await mark("app.log"))
+}
+```
+
+| 操作 | 成功時の値 | 動作 |
+| --- | --- | --- |
+| `io.read_at(r, offset, n)` | `Array[Int]` | `offset` から最大 `n` バイトを読む。`n` より短ければ、そこがファイルの終端 |
+| `io.seek(r, to)` | `Int` | 読み取り位置を動かし、新しい位置を返す。`to` は `io.SeekFrom.Start(n)`・`Current(n)`・`End(n)` |
+| `io.position(r)` | `Int` | 次に読むバイトの位置 |
+| `fs.write_at(path, offset, data)` | `Unit` | 既存のファイルの `offset` からのバイトを置き換える |
+
+- `read_at` は `Io.read` などの読み取り位置を使わず、変えもしません。1 つの `FileReader` を複数のタスクで共有し、`Task.all` で別々の範囲を同時に読めます。
+- `seek` は先読みしたバイトを捨てるので、その後の読み取りはファイルの現在の内容を返します。`position` は先読みした分を数えません。`Io.read_line` で 1 行読んだ直後なら、次の行の先頭です。
+- 位置はバイト単位なので、行や UTF-8 の文字の途中にもなります。文字の途中から `Io.read_line` を呼ぶと `invalid UTF-8 line` で失敗し、`FileReader` は閉じます。例では、バイト単位で読む `Io.read_until` を使って次の行頭まで進めています。
+- 終端の `None` は、`seek` するまで変わりません。読み終えたファイルに追記された分は、`io.seek(r, io.SeekFrom.Current(0))` の後に読めます。
+- 指定できる位置は 0 からファイルの大きさまでです。範囲外と桁あふれは `Err("position is before the start of the file")` または `Err("position is past the end of the file")` です。これらの操作が失敗しても `FileReader` は開いたままで、位置も変わりません。
+- `read_at` の `n` は 1 から、`file_limit` と 16 MiB の小さい方までです。ファイル自体の大きさは制限しないので、上限より大きなファイルの末尾も読めます。
+- `write_at` には `modify` 権限が必要です。`create` だけでは使えず、`create` があってもファイルを作りません。切り詰めることもなく、終端より先に隙間を作る位置は `Err` です。1 回に書けるのは `file_limit` と 16 MiB の小さい方までで、ファイルが大きくなる場合だけ、書いた後の大きさが `file_limit` 以内かを確かめます。
+- `write_at` はシンボリックリンクをたどりません。ファイル自体だけでなく途中のディレクトリがリンクの場合も同じで、リンク先がルートの中でも `Err("permission denied: …")` です。
+- `write_at` は書き換えを直接行うため、途中で失敗すると一部だけが書き換わることがあります。全体を原子的に置き換えるには `Fs.replace_bytes` を使ってください。
+- `TcpStream` や `Stdin` のように位置を持たないハンドルを渡すと、型検査で `SHK-T001` になります。
+
+インタプリタとネイティブ（`--pipeline core` を含む）で同じ結果になります。Windows では、`write_at` はインタプリタと、インタプリタを同梱するビルド（`--pipeline legacy`、または `auto` が切り替えた場合）で動きます。Windows の Native Core はファイルの読み取りにだけ対応するため、`--pipeline core` とオブジェクトファイルの出力は、ほかの書き込みと同じく `SHK-B001` になります。WASM・JavaScript・ブラウザ向けのビルドは `SHK-B001` を返します。設計の理由は [ADR 0381](https://github.com/ks250206/shiki-lang/blob/main/specification/0381-file-random-access.md) にあります。
+
 ## 入力の種類によらずに読み書きする
 
 ファイル、標準入出力、TCP 接続、メモリ上のバッファは、どれも `Io` の同じ操作で読み書きできます。読み取りができるハンドルは組み込みのトレイト `Reader`、書き込みができるハンドルは `Writer` を満たします。
@@ -264,6 +320,114 @@ Ok("the longest line")
 - `Stdin` は `Cli.read_line` と読み取り位置を共有し、`Stdout` は `println` と同じ出力先に順序どおりに書きます。`ByteBuffer` は先入れ先出しで、空のときの読み取りは待たずに `None` を返します。
 - `Reader` と `Writer` を利用者の型に実装することはできません（`SHK-T007`）。
 - `longest` のように `Reader` / `Writer` 制約を持つ総称関数は、直接呼び出します。コールバックとして値で渡すと、ハンドルの効果を関数型に書けないため `SHK-E001` になります。渡したい場合は `async fn line(r: FileReader) -> Result[Option[String], String] effects { Async, FileSystem }` のように、ハンドルの型と効果を宣言した関数で包んでください。
+
+## 圧縮しながら読み書きする
+
+`std.compress` は、`Reader` や `Writer` を、展開しながら読む Reader や圧縮しながら書く Writer で包みます。結果の型は中のハンドルと同じです。そのため `Io` の操作と `std.io` の関数をすべて使え、必要な効果も変わりません。メモリ使用量はデータの大きさによりません。
+
+```shiki title="compressed.shiki"
+import std.compress
+import std.io
+
+async fn export(path: String, rows: Int) -> Result[Unit, String] effects { Async, FileSystem } {
+  let file = await Fs.create_writer(path)?
+  defer { let _ = await Io.close(file) }
+  let w = await compress.gzip_writer(file)?
+  for i in 0..<rows { await io.write_line(w, i.to_string())? }
+  await compress.finish(w)
+}
+
+async fn total(path: String) -> Result[Int, String] effects { Async, FileSystem } {
+  let file = await Fs.open_reader(path)?
+  defer { let _ = await Io.close(file) }
+  let r = await compress.gzip_reader(file, 64 * 1024 * 1024)?
+  let mut sum = 0
+  while let Some(line) = await io.read_line(r)? { sum += line.to_int().ok_or("not a number")? }
+  Ok(sum)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await export("rows.gz", 1000))
+  println(await total("rows.gz"))
+}
+```
+
+| 関数 | 動作 |
+| --- | --- |
+| `gzip_reader(r, max_total_bytes)`・`zstd_reader`・`zlib_reader`・`deflate_reader` | 展開したデータを読む。上限は必須で、`gzip_decompress_limit` の 16 MiB を超えてもよい |
+| `gzip_writer(w)`・`zstd_writer`・`zlib_writer`・`deflate_writer` | 書いたデータを圧縮する |
+| `finish(w)` | 圧縮データの終わりを書き、中の Writer を flush する。中の Writer は開いたまま残る |
+
+- **すべて書き終えたら `finish` を呼びます。** その前に破棄・キャンセル・クローズした Writer は未完成のデータを残し、どの Reader もそれを拒否します。`Io.close` は `Err("compressed stream closed before finish")` を返します。
+- **データが最後まで正しいと分かるのは、読み取りが `None` を返したときだけです。** 途中で切れた入力や壊れた入力では、その手前の正しいバイトを返した後に `Err("invalid compressed data")` になります。終わりに達する前の結果を確定させないでください。
+- 上限を超えるデータは、上限までのバイトを返した後に `Err("decompressed data exceeds limit")` になります。
+- 空の gzip が延々と続くなど、1 MiB 読んでも中身が出てこない入力は `Err("too much compressed data without content")` になります。
+- 連結した gzip は 1 つのデータとして読みます。終わりの後の余分なバイトは、gzip と zstd では拒否し、zlib と deflate では無視します。一括で展開する関数と同じです。
+- gzip と zstd は、終わりの後に続きがあるかを確かめます。開いたままのソケットから読むときは、最後の行を読んだところで止めて Reader を閉じてください。
+- `Io.flush` までに書いたバイトは相手側で読めます。ただし zstd の展開は、終わりまで最大 128 KiB を保留します。
+- 包んだ側の `Io.close` は中のハンドルを閉じません。中のハンドルも閉じてください。
+
+## 大きなアーカイブを読み書きする
+
+`std.archive` は tar と zip を 1 エントリずつ読み書きします。次のプログラムは `.tar.gz` を展開します。
+
+```shiki title="unpack.shiki"
+import std.archive
+import std.fs
+import std.io
+import std.path
+
+async fn unpack(source: String, dir: String) -> Result[Int, String] effects { Async, FileSystem } {
+  let file = await Fs.open_reader(source)?
+  defer { let _ = await Io.close(file) }
+  let limits = archive.StreamLimits { max_entries: 100, max_entry_bytes: 64 * 1024 * 1024, max_total_bytes: 256 * 1024 * 1024 }
+  let t = await archive.tar_gz_reader(file, limits)?
+  let mut n = 0
+  while let Some(e) = await archive.tar_next(t)? {
+    let target = path.join(dir, e.name)
+    await fs.create_dir_all(path.parent(target).unwrap_or(dir))?
+    let out = await Fs.create_writer(target)?
+    await io.copy(e.reader, out, e.size.max(1))?
+    await Io.close(out)?
+    n += 1
+  }
+  Ok(n)
+}
+
+async fn main() effects { Async, FileSystem, Console } {
+  println(await unpack("backup.tar.gz", "restored"))
+}
+```
+
+| 目的 | 関数 |
+| --- | --- |
+| tar を読む | `tar_reader(r, limits)` または `tar_gz_reader(r, limits)` の後、`None` になるまで `tar_next(t)` |
+| tar を書く | `tar_writer(w)` または `tar_gz_writer(w)` の後、`tar_create(t, archive.tar_header(name, size))` か `tar_add(t, entry)`、最後に `tar_finish(t)` |
+| zip を読む | `zip_reader(file, limits)` の後、`z.entries` の要素を `zip_open(z, e)` で開く。順序は自由 |
+| zip を書く | `zip_writer(w)` の後、`zip_create(z, archive.zip_header(name))` か `zip_add(z, entry)`、最後に `zip_finish(z)` |
+
+- 3 つの上限はすべて必須です。上限を超えるアーカイブと、`..`・先頭の `/`・`\`・`:`・NUL を含むパスは、そのエントリのデータを読む前にエラーになります。
+- エントリの Reader と Writer は、次のエントリに進むまで有効です。`tar_next` は読み残したデータを飛ばします。
+- tar の Writer には、宣言した大きさちょうどのデータを書きます。zip の Writer に大きさの指定は要りません。
+- 終わりのないアーカイブはエラーです。`finish` しなかった Writer が残したものも同じです。
+- エントリの一覧はファイルの末尾にあるため、`zip_reader` には `FileReader` が必要です。Reader の位置は変わりません。
+- ZIP64・暗号化・リンクなどの特殊なファイルには対応していません。
+- `zip_reader` は `from_zip` より厳密です。同じバイトを共有するエントリ、誤ったデータ記述子、圧縮データの終わりの後の余分なバイトはエラーになります。
+- アーカイブには同じ名前が 2 回入っていることがあります。Reader は両方を順番どおりに返します。上のプログラムでは、2 つ目を `Fs.create_writer` が拒否します。
+
+ストリームの関数が動くターゲットは、一括処理の関数より少なくなります。
+
+| ターゲット | ストリーム | 一括処理 |
+| --- | --- | --- |
+| インタプリタ | ○ | ○ |
+| Linux と macOS の Native Core（`--target native --pipeline core`） | ○ | ○ |
+| Windows の Native Core | ファイルの読み取りのみ。ファイルに書くプログラムは `SHK-B001` | ○ |
+| インタプリタを同梱するネイティブビルド（`--pipeline legacy`、またはそこへ切り替わった `auto`） | ファイルを使うプログラムのみ | ○ |
+| `wasm`・`wasip2` | `SHK-B001` | ○ |
+| `js` | `SHK-B001` | 非圧縮の tar のみ |
+| `wasm-gc`・`component`・`browser` | `SHK-B001` | × |
+
+設計は [ADR 0382](https://github.com/ks250206/shiki-lang/blob/main/specification/0382-streaming-compress-and-archive.md) を参照してください。
 
 ## パターンでファイルを探す
 

@@ -1,12 +1,12 @@
 ---
 title: 実行環境・ターゲット対応マトリクス
-description: Shiki の全実行環境（インタプリタ・ネイティブ AOT・WASM WASI P1・WASI 0.2・GPU・WebGPU・Wasm-GC・JavaScript/TS・ブラウザ/Component・FFI）の対応範囲、ホスト権限、スタック上限、全 110 標準モジュールの対応表。
+description: Shiki の全実行環境（インタプリタ・ネイティブ AOT・WASM WASI P1・WASI 0.2・GPU・WebGPU・Wasm-GC・JavaScript/TS・ブラウザ/Component・FFI）の対応範囲、ホスト権限、スタック上限、全 111 標準モジュールの対応表。
 ---
 
 import { Aside } from '@astrojs/starlight/components'
 import TargetMatrix from '../../../TargetMatrix.astro'
 
-Shiki は単一のソースコードから複数の実行環境へ出力できます。このページでは各ターゲットの仕様・制限、ホスト機能の対応状況、および **全 110 標準モジュール** の詳細な対応マトリクスをまとめています。
+Shiki は単一のソースコードから複数の実行環境へ出力できます。このページでは各ターゲットの仕様・制限、ホスト機能の対応状況、および **全 111 標準モジュール** の詳細な対応マトリクスをまとめています。
 
 ## ターゲット概要
 
@@ -121,7 +121,7 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 `--target wasm-gc`、`wasm`、`wasip2` は、`F16`・`BF16`・`F32`・`F64` の CPU テンソルを直接生成します。構築、四則演算とスカラーとの演算、`map`、活性化関数、集約、`softmax`、行列積、`solve`、`least_squares` の結果は、インタプリタとビット単位で一致します。例外は NaN のビット列だけです。NaN になる演算の結果はどのターゲットでも NaN ですが、その符号とペイロードは Wasm エンジンが決めます。要素を移すだけの操作と、`F16`・`BF16` への丸めは、元の NaN のビット列を保ちます。各演算は `F64` で計算し、要素を格納するときに一度だけ丸めます。`sum()` などの集約は `F32` テンソルでも `F64` を返し、途中では丸めません。
 
-行列分解（`inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`）、CSV、自動微分は未対応で、該当箇所を示す `SHK-B001` になります。`--target wasm` は `--pipeline core` を付けないかぎり、これらを使うプログラムにインタプリタを同梱します。対応表は [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照してください。
+行列分解（`inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`）など未対応の演算は、該当箇所を示す `SHK-B001` になります。`--target wasm` でも自動的なインタプリタ同梱は行いません（移行用に同梱が必要な場合のみ `--pipeline legacy` を明示してください。`SHK-B007` の非推奨警告が出ます）。対応表は [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照してください。
 
 ## Wasm の標準ライブラリ
 
@@ -129,14 +129,7 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 文字列処理、数学関数、列指向データなど大半の計算はモジュールの中で行います。`wasm` と `wasip2` は、残りの処理に必要な provider だけをモジュールに含めます。`wasm-gc` は `shiki:compress` や `shiki:crypto` のように、使う機能だけをホストから取り込みます。圧縮、暗号、画像、ハッシュなどに渡せるデータは 1 回の呼び出しにつき 16 MiB までです。ネイティブの `std.compress` は 64 MiB まで扱えます。
 
-次の機能は `--pipeline core` を付けると該当箇所を示す `SHK-B001` になります。
-
-- 型付きの `Json`・`Csv`・`Toml`・`Yaml`
-- `Linear.*`・`Cnn.*`・`Ai.*`・`Eis.*`・`Plot.*`・`Safetensors.*` の組み込み操作
-- `ad.*` の自動微分
-- `newtype`、ジェネレータ、ビットフィールド
-
-`wasm-gc` と `wasip2` では常に `SHK-B001` です。`wasm` は `--pipeline core` を付けないかぎりインタプリタを同梱します。
+直接生成の対象外となる機能（例: ネイティブ専用の組み込み操作や `Simd`、`extern "C"`、SQLite 等）は、`wasm-gc`・`wasm`・`wasip2` のいずれでも `--pipeline auto`・`--pipeline core` を問わず該当箇所を示す `SHK-B001` で失敗します。`--target wasm` でも自動的なインタプリタ同梱は行いません。移行用に同梱が必要な場合のみ `--target wasm --pipeline legacy` を明示してください（毎回 `SHK-B007` の非推奨警告が出ます）。開発中の実行には `shiki run` を使用してください。
 
 これらのターゲットの `push` と `collect` は、1 要素を加えるたびに配列をコピーします。時間は要素数の 2 乗に比例し、30 万個の整数で数秒かかります。
 
@@ -215,8 +208,8 @@ Epic #455 では各バックエンドを共有 Core IR 経路へ順次移行し�
 
 | 指定 | 動作 | 記録される `actualRoute` |
 | :--- | :--- | :--- |
-| `--pipeline auto`（既定） | Core IR 経路が接続済みならそれを使い、未接続・未対応なら旧経路で実行。`build --target native` だけは旧経路へ戻らず `SHK-B001` で終了（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)） | `core` または `legacy_fallback`（`reason` 付き）。`build --target native` は `core` または `unsupported` |
-| `--pipeline legacy` | 既存の評価器・コード生成器で実行。`build --target native` では非推奨で、警告 `SHK-B007` を表示 | `legacy` |
+| `--pipeline auto`（既定） | Core IR 経路が接続済みならそれを使い、未接続・未対応なら旧経路で実行。`build --target native`（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)）および `build --target wasm`（`--target` 省略時を含む、[ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)）は旧経路へ戻らず `SHK-B001` で終了 | `core` または `legacy_fallback`（`reason` 付き）。`build --target native`・`build --target wasm` は `core` または `unsupported` |
+| `--pipeline legacy` | 既存の評価器・コード生成器で実行。`build --target native`・`build --target wasm` では非推奨で、警告 `SHK-B007` を表示 | `legacy` |
 | `--pipeline core` | Core IR 経路のみ。未対応ならプログラムの副作用より前に `SHK-B001` で終了し、旧経路へは戻らない | `core` または `unsupported` |
 
 `SHIKI_PIPELINE=auto|core|legacy` でも指定でき、`--pipeline` が優先されます。`SHIKI_PIPELINE_TRACE=<path>` を設定すると、実際に動いた評価器・コード生成器の入口から 1 行の JSON（`target`、`requestedPipeline`、`actualRoute`、`reason`）がそのファイルへ追記されます。標準出力・標準エラー・`--format=json` の診断は変わりません。記録の有無や `--pipeline core` の指定によって、コンパイルに使うフロントエンドが変わることもありません。
@@ -255,13 +248,20 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ❌ | ✅ | ❌ (Cargo 機能) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
+| ファイルの位置指定（`io.read_at`・`io.seek`・`io.position`・`fs.write_at`） | ✅ (`--policy`) | ✅ (`--policy`、Windows は表の下を参照) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| ストリームの圧縮とアーカイブ（`compress.gzip_reader`・`archive.tar_reader` など） | ✅ | ✅ (Windows は表の下を参照) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ |
 | `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
 | `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ |
 | `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` のみ) | ❌ | ❌ |
+| TCP サーバー（`Tcp.listen`、`Tcp.accept`、`Tcp.read_exact`） | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2、Linux・macOS](../../guide/build/#ホスト操作とポリシー)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
+| `extern "C"` の関数呼び出し（[出力配列、8 引数まで](../../guide/async/#c-関数を宣言する)） | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Wit.call`（[モジュールごとの上限](../../guide/wit/#上限)） | ✅ (`--policy`) | ✅ (`--policy`、[使える型は一部](../../guide/wit/#ネイティブのプログラムから呼び出す)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+
+Windows の Native Core はファイルの読み取りにだけ対応します。`fs.write_at` を含む `Fs` の書き込みは、`--pipeline core` とオブジェクトファイルの出力では `SHK-B001` になります。インタプリタと、インタプリタを同梱するビルド（`--pipeline legacy`、または `auto` が切り替えた場合）では使えます。 ストリームの圧縮とアーカイブも同じで、ファイルの読み取りだけができます。
 
 ネイティブ AOT を Core 経路でビルドすると、`Task` の子は複数のスレッドで並行して動きます。`Watch`・`Broadcast`・`std.sync`・`std.retry` も同じ経路に対応し、`Simd` と `Stream`・`AsyncStream` を返すジェネレータには対応しません。ワーカー数の上限と残る制限は[非同期のガイド](../../guide/async/#native-の-core-パイプラインで実行する)にまとめています。
 
@@ -305,7 +305,7 @@ fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, St
 
 JIT と Wasm-GC は Core IR だけを使うため、スカラーの `F32` や固定幅整数と同じく `SHK-B001` になります。整数レーンのトラップ位置は、レーン演算を定義する `<simd>` の行で報告されます。呼び出し元はバックトレースに表示されます。
 
-## 全 109 標準モジュールのターゲット対応表
+## 全 116 標準モジュールのターゲット対応表
 
 各モジュール名をクリックすると、型定義・フィールド表・メソッドシグネチャ・コード例・ターゲット詳細を含む個別リファレンスページが開きます。
 

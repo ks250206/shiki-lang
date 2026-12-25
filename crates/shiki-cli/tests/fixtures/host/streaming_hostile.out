@@ -1,0 +1,64 @@
+Ok(Some([120]))
+Ok(None)
+Err("operation unavailable on a wrapped stream")
+Err("operation unavailable on a wrapped stream")
+Err("operation unavailable on a wrapped stream")
+Err("expected a positive read size")
+Ok(None)
+Ok(None)
+Ok(None)
+Err("operation unavailable on a wrapped stream")
+Err("operation unavailable on a wrapped stream")
+Err("operation unavailable on a wrapped stream")
+Err("operation unavailable on a wrapped stream")
+Ok(None)
+Ok(())
+Err("stream closed")
+Ok
+Ok(7)
+Ok("locked")
+Ok
+Ok(["a 29 end", "b 29 end"])
+Ok(["zero 0 decompressed data exceeds limit"])
+Ok(["a 28 decompressed data exceeds limit"])
+Ok(["a 29 zip entry uncompressed size mismatch"])
+Ok(["a 29 end", "b 29 end"])
+Ok(["a 29 end", "b 29 end"])
+Ok(["a 0 open: zip data descriptor mismatch", "b 29 end"])
+Ok(["a 0 open: zip data descriptor mismatch"])
+Ok(["a 0 open: zip data descriptor mismatch", "b 29 end"])
+Ok(["a 0 open: zip data descriptor mismatch", "b 29 end"])
+Ok(["a 0 open: zip data descriptor mismatch", "b 29 end"])
+Ok(["a 0 open: encrypted zip entries are unsupported"])
+Err("encrypted zip entries are unsupported")
+Ok(["a 0 open: zip local/central flag mismatch"])
+Ok(["a 0 open: zip local/central flag mismatch"])
+Ok(["a 0 open: encrypted zip entries are unsupported"])
+Err("encrypted zip entries are unsupported")
+Ok(["a 0 open: encrypted zip entries are unsupported"])
+Err("encrypted zip entries are unsupported")
+Ok(["a 0 open: zip local/central flag mismatch"])
+Ok(["a 0 open: zip local/central flag mismatch"])
+Ok(["a 0 open: patched zip entries are unsupported"])
+Err("zip entries overlap")
+Err("zip entries overlap")
+Err("zip entries overlap")
+Ok(["b 0 end", "a 29 end"])
+Ok(["b 0 open: zip entries overlap", "a 29 end"])
+Err("ZIP64 archives are unsupported")
+Err("ZIP64 archives are unsupported")
+Err("ZIP64 archives are unsupported")
+Ok(["a 29 trailing compressed data"])
+Ok(["zero 0 trailing compressed data"])
+Ok
+101
+true
+4950
+Ok
+122880
+Ok
+true
+Err("archive entry is no longer current")
+[102, 108, 117, 115, 104, 101, 100, 32, 97, 110, 100, 32, 109, 111, 114, 101]
+[1]
+Ok

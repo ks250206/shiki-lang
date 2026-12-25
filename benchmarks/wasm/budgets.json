@@ -903,15 +903,13 @@
           ]
         },
         "auto": {
-          "route": "legacy_fallback",
+          "route": "unsupported",
           "exit": 1,
-          "code": "SHK-N001",
+          "code": "SHK-B001",
           "artifact": null,
           "events": [
             "stage2:stage2_rejected",
             "stage2:handoff",
-            "host:host_rejected",
-            "host:fallback",
             "host:host_rejected"
           ],
           "rejections": [
@@ -924,11 +922,6 @@
               "code": "SHK-B001",
               "phase": "link",
               "feature": "WASI network operations require --target wasip2"
-            },
-            {
-              "code": "SHK-N001",
-              "phase": "bundle",
-              "feature": "missing main function"
             }
           ]
         },

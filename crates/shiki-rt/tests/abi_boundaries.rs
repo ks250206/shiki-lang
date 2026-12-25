@@ -293,6 +293,17 @@ fn a_cleanup_starts_its_own_network_operations() {
     assert_eq!(run.stdout.split(|&b| b == b'\n').count(), 6, "{run:?}");
 }
 
+/// ADR 0382: wrapped streams call the one inside them, keep its type and
+/// release it, also when they are nested, cancelled or refused.
+#[cfg(unix)]
+#[test]
+fn wrapped_streams_use_and_release_the_stream_inside() {
+    for (build, mut flags) in c_test_builds("streams") {
+        flags.extend(["-I", "../shiki-providers/include"]);
+        run_c_test("tests/streams.c", &format!("streams-{build}"), &flags);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn tensor_kernels_preserve_values_and_diagnostics() {

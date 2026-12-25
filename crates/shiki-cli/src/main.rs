@@ -1388,6 +1388,27 @@ fn command() -> ExitCode {
         return usage();
     }
     #[cfg(not(target_family = "wasm"))]
+    let stage2_explicit_shiki =
+        frontend::handed_off() && matches!(rest, [file] if file.ends_with(".shiki"));
+    #[cfg(not(target_family = "wasm"))]
+    let cleanup_failed_wasm = |entry: Option<&Path>, pkg_root: Option<&Path>| {
+        if *cmd == "build"
+            && bindings.is_none()
+            && matches!(
+                target.as_deref(),
+                None | Some("wasm" | "wasip2" | "wasm-gc")
+            )
+        {
+            let root = if stage2_explicit_shiki {
+                None
+            } else {
+                pkg_root
+            };
+            let dest = frontend::wasm_build_destination(entry, root, output.as_deref());
+            frontend::remove_stale_wasm_output(&dest, entry);
+        }
+    };
+    #[cfg(not(target_family = "wasm"))]
     {
         let explicit_ws = workspace || !ws_packages.is_empty();
         let implicit_ws = !explicit_ws
@@ -1496,7 +1517,10 @@ fn command() -> ExitCode {
                     }
                     let project = match open_project(Some(&dir_str), &opts, cmd) {
                         Ok(project) => project,
-                        Err(e) => return package_error(e, json),
+                        Err(e) => {
+                            cleanup_failed_wasm(Some(&member.dir), Some(&member.dir));
+                            return package_error(e, json);
+                        }
                     };
                     if !json {
                         for w in &project.warnings {
@@ -1506,7 +1530,7 @@ fn command() -> ExitCode {
                         }
                     }
                     let mut sources = vec![(project.entry.display().to_string(), String::new())];
-                    match execute(
+                    let code = match execute(
                         cmd,
                         &project,
                         &mut sources,
@@ -1529,7 +1553,14 @@ fn command() -> ExitCode {
                     ) {
                         Ok(code) => code,
                         Err(d) => report_project_diagnostic(&project, &sources, d, json),
+                    };
+                    if code != ExitCode::SUCCESS && code != ExitCode::from(2) {
+                        cleanup_failed_wasm(
+                            Some(&project.entry),
+                            project.package_root().as_deref(),
+                        );
                     }
+                    code
                 };
                 let (code, cap) = if json {
                     json_capture::with(run_member)
@@ -1591,7 +1622,11 @@ fn command() -> ExitCode {
         [file] if !file.starts_with('-') && !Path::new(file).is_dir() => {
             match open_file(file, &opts, cmd) {
                 Ok(project) => project,
-                Err(e) => return package_error(e, json),
+                Err(e) => {
+                    let path = Path::new(file);
+                    cleanup_failed_wasm(Some(path), frontend::owning_package_dir(path).as_deref());
+                    return package_error(e, json);
+                }
             }
         }
         #[cfg(target_family = "wasm")]
@@ -1600,7 +1635,10 @@ fn command() -> ExitCode {
         [] | [_] if !rest.iter().any(|arg| arg.starts_with('-')) => {
             match open_project(rest.first().copied(), &opts, cmd) {
                 Ok(project) => project,
-                Err(e) => return package_error(e, json),
+                Err(e) => {
+                    cleanup_failed_wasm(rest.first().map(Path::new), None);
+                    return package_error(e, json);
+                }
             }
         }
         _ => return usage(),
@@ -1672,7 +1710,7 @@ fn command() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     package::emit_warnings(&project.warnings, json);
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
-    match execute(
+    let code = match execute(
         cmd,
         &project,
         &mut sources,
@@ -1695,7 +1733,12 @@ fn command() -> ExitCode {
     ) {
         Ok(code) => code,
         Err(d) => report_project_diagnostic(&project, &sources, d, json),
+    };
+    #[cfg(not(target_family = "wasm"))]
+    if code != ExitCode::SUCCESS && code != ExitCode::from(2) {
+        cleanup_failed_wasm(Some(&project.entry), project.package_root().as_deref());
     }
+    code
 }
 
 fn report_project_diagnostic(
@@ -1998,6 +2041,7 @@ fn permission_hint(message: &str) -> Option<&'static str> {
         }
         "Env" => "pass --policy FILE with environment",
         "Process" => "pass --policy FILE with processes",
+        "Tcp" if operation.starts_with("Tcp.listen") => "pass --policy FILE with tcp_listen",
         "Http" | "Tcp" | "Udp" | "Dns" | "HTTP" | "TLS" | "WebSocket" | "Http3" => {
             "pass --policy FILE with network"
         }
@@ -2012,7 +2056,11 @@ fn bundled_module(path: &str, source: &str) -> Option<&'static str> {
         return None;
     }
     shiki_interpreter::all_standard_modules()
-        .find(|(_, text)| *text == source)
+        .find(|(name, text)| {
+            source.strip_prefix(text).is_some_and(|rest| {
+                rest.is_empty() || shiki_interpreter::standard_extension(name) == Some(rest)
+            })
+        })
         .map(|(name, _)| name)
 }
 
@@ -2605,20 +2653,10 @@ fn load_entry(
     result
 }
 
-/// The package root directory whose `src/` holds `file`, if any.
-#[cfg(not(target_family = "wasm"))]
-fn owning_package_dir(file: &Path) -> Option<PathBuf> {
-    let file = fs::canonicalize(file).ok()?;
-    file.ancestors()
-        .skip(1)
-        .find(|dir| dir.join("shiki.toml").is_file() && file.starts_with(dir.join("src")))
-        .map(Path::to_owned)
-}
-
 /// The package directory whose `src/` holds `file`, as the user would type it.
 #[cfg(not(target_family = "wasm"))]
 fn owning_package(file: &Path) -> Option<String> {
-    let root = owning_package_dir(file)?;
+    let root = frontend::owning_package_dir(file)?;
     let cwd = std::env::current_dir()
         .ok()
         .and_then(|d| fs::canonicalize(d).ok());
@@ -2639,7 +2677,7 @@ fn owning_package(file: &Path) -> Option<String> {
 #[cfg(not(target_family = "wasm"))]
 fn open_file(file: &str, options: &package::Options, cmd: &str) -> Result<Project, package::Error> {
     let path = Path::new(file);
-    if let Some(root) = owning_package_dir(path) {
+    if let Some(root) = frontend::owning_package_dir(path) {
         match package::resolve_file(&root, path, options, cmd) {
             Ok(project) => return Ok(project),
             Err(err) => {
@@ -2867,6 +2905,8 @@ fn adapt_text(
 #[derive(Default)]
 struct LoadReport {
     native: bool,
+    // Whether to link the prelude with the limits of Wasm.
+    wasm: bool,
     // Import keys in linker file order, including package-local names.
     modules: Vec<String>,
     library: Option<Vec<(String, String)>>,
@@ -3078,11 +3118,15 @@ fn load_snapshot(
         |package, module, id| {
             if prelude && package == 0 && module == prelude::MODULE {
                 debug_assert_eq!(id, sources.len());
+                let mut text = prelude::stage0().to_owned();
                 if let Some(r) = report.as_deref_mut() {
                     r.modules.push(module.into());
+                    if r.wasm {
+                        text = prelude::stage0_wasm();
+                    }
                 }
-                sources.push((format!("<{module}>"), prelude::stage0().into()));
-                return Ok(prelude::stage0().into());
+                sources.push((format!("<{module}>"), text.clone()));
+                return Ok(text);
             }
             let path = project.module_file(package, module);
             let mut content = if let Some(&index) = modules.get(&(package, module.to_owned())) {
@@ -3093,11 +3137,11 @@ fn load_snapshot(
                     .read_module(package, module, || read(&path))
                     .map_err(|e| project.not_found(package, module, &path, e))?
             };
-            let standard = shiki_interpreter::standard_module(module) == Some(content.as_str());
-            // The frozen syntax library must also load std.sync on its own.
-            // Link the wrappers that require the extended prelude here.
-            if standard && module == "std.sync" {
-                content.push_str(include_str!("sync_extensions.shiki.in"));
+            let bundled = shiki_interpreter::standard_module(module) == Some(content.as_str());
+            // The frozen syntax library must also load these modules on its
+            // own. Link the wrappers that require the extended prelude here.
+            if bundled && let Some(extension) = shiki_interpreter::standard_extension(module) {
+                content.push_str(extension);
             }
             if let Some(r) = report.as_deref_mut() {
                 r.modules.push(
@@ -3106,7 +3150,7 @@ fn load_snapshot(
                         .map_or_else(|| module.to_owned(), |&i| inputs[i].0.clone()),
                 );
                 #[cfg(not(target_family = "wasm"))]
-                if project.packages[package].registry || standard {
+                if project.packages[package].registry || bundled {
                     r.virtual_files.insert(id);
                 }
                 r.original
@@ -3171,6 +3215,8 @@ fn load_snapshot(
             sources[file].1 = kernels;
         }
     }
+    // Last, since it needs a program that passes the check (ADR 0377).
+    shiki_interpreter::sync_api::resolve_closes(&mut program);
     Ok(program)
 }
 
@@ -3219,6 +3265,7 @@ fn execute(
     let mut diagnostics = LoadReport {
         native: matches!(target, Some("native" | "jit"))
             && pipeline::requested() != pipeline::Requested::Legacy,
+        wasm: wasmgc,
         library: library.then(Vec::new),
         ..Default::default()
     };
@@ -3556,17 +3603,18 @@ fn execute(
         if cmd == "run" {
             backend::wasmgc::run(&bytes).map_err(located)?;
         } else {
-            let dest = if let Some(path) = output {
-                PathBuf::from(path)
-            } else if let Some(root) = project.package_root() {
-                let dir = root.join("target");
-                fs::create_dir_all(&dir)
+            let dest = frontend::wasm_build_destination(
+                Some(&project.entry),
+                project.package_root().as_deref(),
+                output,
+            );
+            if output.is_none()
+                && let Some(dir) = dest.parent()
+                && !dir.as_os_str().is_empty()
+            {
+                fs::create_dir_all(dir)
                     .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
-                dir.join(project.entry.file_name().unwrap_or_default())
-                    .with_extension("wasm")
-            } else {
-                project.entry.with_extension("wasm")
-            };
+            }
             backend::wasmgc::build(&project.entry, &dest, &bytes, json)?;
         }
         return Ok(ExitCode::SUCCESS);
@@ -3912,8 +3960,12 @@ fn execute(
         #[cfg(not(target_family = "wasm"))]
         if let Some(p) = policy_file
             && let Err(e) = if target == Some("wasip2")
-                || target == Some("wasm") && !pipeline::use_runner()
-            {
+                || target.unwrap_or("wasm") == "wasm"
+                    && !(if cmd == "build" {
+                        pipeline::use_wasm_build_runner()
+                    } else {
+                        pipeline::use_runner()
+                    }) {
                 // The direct emitter gives both WASI targets one runtime.
                 shiki_compiler::compiler_host::wasi_policy::snapshot(p, target == Some("wasip2"))
                     .map(drop)
@@ -3925,31 +3977,29 @@ fn execute(
             return Ok(report(p, "", d, json));
         }
         #[cfg(not(target_family = "wasm"))]
-        if target == Some("wasm")
+        if target.unwrap_or("wasm") == "wasm"
             && policy_file.is_none()
             && input.args.is_empty()
-            && !pipeline::native_core()
             && let Some(span) = frontend::large_wasi_body(&program)
         {
-            if pipeline::requested() == pipeline::Requested::Auto {
+            if cmd == "build" && !pipeline::use_wasm_build_runner() {
                 pipeline::large_function(span, sources);
+                let d = Diagnostic::new("SHK-B001", span, pipeline::LARGE_FUNCTION);
+                pipeline::unsupported(cmd, "wasm", &d);
+                return Err(standard_caller(&program, sources, located(d)));
             }
-            pipeline::enter_large(cmd);
-            checked
-                .check_bundle(true)
-                .inspect_err(pipeline::bundle_refused)
-                .map_err(|d| standard_caller(&program, sources, located(d)))?;
-            let data = bundle::encode(project, sources);
-            return if cmd == "build" {
-                backend::publish_bundle(&data, "wasm", &named, output, json).inspect(|_| {
-                    if explain {
-                        explain_wasm(&checked, sources, false, json);
-                    }
-                })
-            } else {
-                backend::run_wasi(&data, json)
+            if cmd == "run" && !pipeline::native_core() {
+                if pipeline::requested() == pipeline::Requested::Auto {
+                    pipeline::large_function(span, sources);
+                }
+                pipeline::enter_large(cmd);
+                checked
+                    .check_bundle(true)
+                    .inspect_err(pipeline::bundle_refused)
+                    .map_err(|d| standard_caller(&program, sources, located(d)))?;
+                let data = bundle::encode(project, sources);
+                return backend::run_wasi(&data, json).map(ExitCode::from);
             }
-            .map(ExitCode::from);
         }
         #[cfg(not(target_family = "wasm"))]
         let compile = |package: bool| {
@@ -3977,14 +4027,18 @@ fn execute(
                 &input.args,
             )
         };
-        // The bundled runner has no files or environment (ADR 0358). Without
-        // it, a wasip1 program takes the package route of wasip2, at once if
-        // it has imports and otherwise if it needs the prelude.
+        // Direct WASI compilation handles all `shiki build --target wasm`
+        // (including omitted `--target`) under both `auto` and `core` without
+        // falling back to the bundled interpreter (ADR 0373).
         // Derivatives always take the emitter for closed packages, as wasip2 does.
         #[cfg(not(target_family = "wasm"))]
         let direct = target.unwrap_or("wasm") == "wasm"
-            && !pipeline::use_runner()
-            && (pipeline::native_core() || checked.check_runner(true, cmd == "build").is_err());
+            && if cmd == "build" {
+                !pipeline::use_wasm_build_runner()
+            } else {
+                !pipeline::use_runner()
+                    && (pipeline::native_core() || checked.check_runner(true, false).is_err())
+            };
         #[cfg(not(target_family = "wasm"))]
         let result = match compile(
             target == Some("wasip2")
@@ -4100,8 +4154,13 @@ fn execute(
                         if explain {
                             explain_copies(&checked, sources, json);
                         }
-                    } else if explain {
-                        explain_wasm(&checked, sources, false, json);
+                    } else {
+                        if backend == "wasm" && pipeline::use_wasm_build_runner() {
+                            pipeline::warn_deprecated_wasm_legacy(json);
+                        }
+                        if explain {
+                            explain_wasm(&checked, sources, false, json);
+                        }
                     }
                 })
                 .map(ExitCode::from);

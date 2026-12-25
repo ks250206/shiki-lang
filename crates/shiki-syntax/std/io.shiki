@@ -74,6 +74,23 @@ pub async fn read_line[R: Reader](r: R) -> Result[Option[String], String] effect
   await Io.read_line(r)
 }
 
+// Exactly `count` bytes, or Err when the stream ends before (ADR 0377). The
+// bytes read until an Err are lost. For a TcpStream, Tcp.read_exact also
+// closes the stream then.
+pub async fn read_exact[R: Reader](r: R, count: Int) -> Result[Array[Int], String] effects { Async } {
+  if count < 0 || count > 16777216 {
+    return Err("expected a byte count of 0..16777216")
+  }
+  let mut out: Array[Int] = []
+  while out.len() < count {
+    match await Io.read(r, count - out.len())? {
+      Some(data) => { out = out.concat(data) }
+      None => return Err(format("unexpected end of stream: {} of {} bytes", out.len(), count)),
+    }
+  }
+  Ok(out)
+}
+
 // Every remaining byte, or Err once more than `limit` bytes arrive.
 pub async fn read_to_end[R: Reader](r: R, limit: Int) -> Result[Array[Int], String] effects { Async } {
   if limit < 0 {

@@ -365,7 +365,6 @@ pub fn contract(
     json: bool,
 ) -> Fallible<ExitCode> {
     use crate::backend::{emit_snapshot, source_emitter};
-    use shiki_compiler::compiler_host::PRELUDE;
     let path = output.map_or_else(|| input.with_extension("component.wasm"), Into::into);
     if path == input {
         return Err(error("refusing to overwrite source"));
@@ -393,7 +392,10 @@ pub fn contract(
     };
     let hex = emit(
         "emit-component",
-        &format!("{layout}\0{PRELUDE}\0{snapshot}"),
+        &format!(
+            "{layout}\0{}\0{snapshot}",
+            shiki_interpreter::ir::prelude::wasm_source()
+        ),
     )?;
     let report = match contract.publish(path, &hex, json) {
         Ok(report) => report,
@@ -476,7 +478,8 @@ fn emit_component(
     json: bool,
 ) -> Result<String, Failure> {
     use crate::backend::{emit_snapshot, source_emitter};
-    use shiki_compiler::compiler_host::{PRELUDE, component};
+    use shiki_compiler::compiler_host::component;
+    use shiki_interpreter::ir::prelude::wasm_source;
     let emit = |stage: &str, data: &str| {
         let command = source_emitter(stage)?.ok_or_else(|| error("Shiki emitter unavailable"))?;
         // `emit_snapshot` keeps the code of an error and its place in `snapshot`.
@@ -513,7 +516,7 @@ fn emit_component(
         let layout = component::layout(&description).map_err(invalid)?;
         emit(
             "emit-component",
-            &format!("{layout}\0{PRELUDE}\0{snapshot}"),
+            &format!("{layout}\0{}\0{snapshot}", wasm_source()),
         )?
     };
     let report = component::publish_library(target, path, &description, &hex, json);

@@ -196,6 +196,8 @@ pub struct Reply {
     pub some: bool,
     pub number: i64,
     pub handle: Option<Owned>,
+    /// A second handle, which the program reads from `number`.
+    pub second: Option<Owned>,
     text: Vec<u8>,
     ends: Vec<usize>,
     /// A payload that is not copied into `text`.
@@ -221,8 +223,11 @@ impl Reply {
         }
     }
     pub fn handle<T: Any + Send + Sync>(value: T) -> Self {
+        Self::share(Arc::new(value))
+    }
+    pub fn share<T: Any + Send + Sync>(value: Arc<T>) -> Self {
         Self {
-            handle: Some(Owned::new(value)),
+            handle: Some(Owned::share(value)),
             ..Self::default()
         }
     }
@@ -593,11 +598,15 @@ pub unsafe extern "C" fn shiki_host_v2_op_reply(
                     op.parts.push(raw(&reply.text[start..end]));
                     start = end;
                 }
-                let handle = reply.handle.take().map_or(0, |owned| {
+                let give = |owned: Owned| {
                     let handle = owned.0;
                     std::mem::forget(owned);
                     handle
-                });
+                };
+                let handle = reply.handle.take().map_or(0, give);
+                if let Some(second) = reply.second.take() {
+                    reply.number = give(second) as i64;
+                }
                 let view = ReplyView {
                     some: reply.some.into(),
                     reserved: 0,

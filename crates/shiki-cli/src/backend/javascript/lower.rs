@@ -2577,6 +2577,17 @@ impl Lower<'_> {
         if let Some(id) = self.locals.get(&n.text) {
             return Ok(self.temp(n.span, id.clone()));
         }
+        use shiki_interpreter::sync_api;
+        if sync_api::file_operation(&n.text) || sync_api::stream_operation(&n.text) {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                n.span,
+                format!(
+                    "{} requires the native interpreter or --target native",
+                    n.text
+                ),
+            ));
+        }
         if let Some(op) = shiki_interpreter::sync_api::operation(&n.text) {
             self.sync = true;
             let shape = match op.as_str() {
@@ -2593,6 +2604,9 @@ impl Lower<'_> {
                 quote(&op),
                 site(n.span)
             ));
+        }
+        if let Some(op) = shiki_interpreter::sync_api::tcp_operation(&n.text) {
+            return Err(unsupported(n.span, op));
         }
         if let Some(id) = self.reference(&n.text, n.span) {
             // A generic async function receives the shapes of its
@@ -4671,7 +4685,7 @@ fn compute_coop_sync_js(
     };
 
     for (i, f) in program.functions.iter().enumerate() {
-        if f.ghost || f.extern_c {
+        if f.ghost || shiki_interpreter::is_c_import(f) {
             continue;
         }
         let mut calls = Vec::new();

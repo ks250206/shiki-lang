@@ -23,7 +23,7 @@ or use the one that `SHIKI_BIN` names.
 | --- | --- |
 | `src/check.rs` | Imports, start functions, tables and built-ins, before compilation |
 | `src/lib.rs` | Engine settings, limits, cancellation and one call |
-| `src/value.rs` | Values, and what counts towards the 64 KiB |
+| `src/value.rs` | Values, and what counts towards `transfer_limit` |
 | `src/process.rs` | The memory limits of the process and its heap |
 | `src/main.rs` | The process: requests on stdin, replies on stdout |
 | `../shiki-wit/src/wire.rs` | The protocol, shared with `shiki` |

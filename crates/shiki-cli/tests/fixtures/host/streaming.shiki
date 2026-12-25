@@ -1,0 +1,389 @@
+// Streaming compression and archives (ADR 0382). Every result is also a
+// result of the buffered functions where those have one.
+import std.archive as archive
+import std.bytes as bytes
+import std.compress as compress
+import std.io as io
+
+const KINDS: Array[String] = ["gzip", "zstd", "zlib", "deflate"]
+
+async fn reader[R: Reader](kind: String, r: R, limit: Int) -> Result[R, String] effects { Async } {
+  match kind {
+    "gzip" => await compress.gzip_reader(r, limit),
+    "zstd" => await compress.zstd_reader(r, limit),
+    "zlib" => await compress.zlib_reader(r, limit),
+    _ => await compress.deflate_reader(r, limit),
+  }
+}
+
+async fn writer[W: Writer](kind: String, w: W) -> Result[W, String] effects { Async } {
+  match kind {
+    "gzip" => await compress.gzip_writer(w),
+    "zstd" => await compress.zstd_writer(w),
+    "zlib" => await compress.zlib_writer(w),
+    _ => await compress.deflate_writer(w),
+  }
+}
+
+fn pack(kind: String, data: Array[Int]) -> Result[Array[Int], String] {
+  match kind {
+    "gzip" => compress.gzip_compress(data),
+    "zstd" => compress.zstd_compress(data),
+    "zlib" => compress.zlib_compress(data),
+    _ => compress.deflate_compress(data),
+  }
+}
+
+fn unpack(kind: String, data: Array[Int], limit: Int) -> Result[Array[Int], String] {
+  match kind {
+    "gzip" => compress.gzip_decompress_limit(data, limit),
+    "zstd" => compress.zstd_decompress_limit(data, limit),
+    "zlib" => compress.zlib_decompress_limit(data, limit),
+    _ => compress.deflate_decompress_limit(data, limit),
+  }
+}
+
+// Everything the reader delivers, and how it ended.
+async fn drain[R: Reader](r: R) -> (Array[Int], String) effects { Async } {
+  let mut out: Array[Int] = []
+  while true {
+    match await Io.read(r, 1000) {
+      Ok(Some(data)) => { out = out.concat(data) }
+      Ok(None) => return (out, "end"),
+      Err(e) => return (out, e),
+    }
+  }
+  (out, "")
+}
+
+async fn streamed(kind: String, data: Array[Int], limit: Int) -> Result[(Array[Int], String), String] effects { Async } {
+  Ok(await drain(await reader(kind, await io.from_bytes(data)?, limit)?))
+}
+
+// Both ways accept or reject the same input. A stream delivers what precedes
+// the error.
+async fn both(label: String, kind: String, data: Array[Int], limit: Int) -> Result[Unit, String] effects { Async, Console } {
+  let (out, end) = await streamed(kind, data, limit)?
+  match unpack(kind, data, limit) {
+    Ok(all) => println(format("{} {}: {} {} {}", label, kind, end, out == all, out.len())),
+    Err(e) => println(format("{} {}: {} | {}", label, kind, end, e)),
+  }
+  Ok(())
+}
+
+fn text(lines: Int) -> Array[Int] {
+  let mut out = ""
+  for i in 0..<lines { out = out + "line " + (i * i % 977).to_string() + " of the sample\n" }
+  bytes.utf8(out).unwrap()
+}
+
+fn changed(data: Array[Int], at: Int) -> Array[Int] {
+  let mut out = data
+  out[at] = out[at] ^ 85
+  out
+}
+
+async fn codecs() -> Result[Unit, String] effects { Async, Console } {
+  let data = text(3000)
+  for kind in KINDS {
+    let packed = pack(kind, data)?
+    let n = packed.len()
+    await both("whole", kind, packed, data.len())?
+    await both("empty", kind, pack(kind, [])?, 1)?
+    await both("limit", kind, packed, data.len() - 1)?
+    await both("cut", kind, packed.slice(0, n / 2).unwrap(), data.len())?
+    await both("no end", kind, packed.slice(0, n - 1).unwrap(), data.len())?
+    await both("nothing", kind, [], 10)?
+    await both("garbage", kind, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 10)?
+    await both("trailing", kind, packed.concat([0, 1, 2]), data.len())?
+    await both("twice", kind, packed.concat(packed), data.len() * 2)?
+    await both("twice, limit", kind, packed.concat(packed), data.len() * 2 - 1)?
+    // The checksum is the last field of zstd and zlib, before the size in gzip.
+    if kind != "deflate" {
+      await both("sum", kind, changed(packed, if kind == "gzip" { n - 8 } else { n - 1 }), data.len())?
+    }
+    for limit in [0, -1] {
+      println(format("{} {}: {} | {}", kind, limit, await reader(kind, await Io.buffer()?, limit), unpack(kind, packed, limit)))
+    }
+
+    // What a stream writes is what the buffered functions read.
+    let b = await Io.buffer()?
+    let w = await writer(kind, b)?
+    println(await io.copy(await io.from_bytes(data)?, w, data.len()))
+    println(await Io.write(w, "tail é"))
+    println(await Io.write(w, [256]))
+    println(await compress.finish(w))
+    println(await Io.write(w, "late"))
+    println(await compress.finish(w))
+    println(unpack(kind, await Io.contents(b)?, data.len() + 100)? == data.concat(bytes.utf8("tail é")?))
+
+    // Dropped, closed or only flushed, the stream has no end.
+    for how in ["drop", "flush", "close"] {
+      let b = await Io.buffer()?
+      let w = await writer(kind, b)?
+      await Io.write(w, data)?
+      if how == "flush" { await Io.flush(w)? }
+      if how == "close" { println(await Io.close(w)) }
+      let left = await Io.contents(b)?
+      println(format("{} {}: {} {}", how, kind, unpack(kind, left, data.len() + 1), (await streamed(kind, left, data.len() + 1)?).1))
+    }
+  }
+  println(await compress.finish(await Io.buffer()?))
+  Ok(())
+}
+
+// A stream has the operations and the limits of the handle inside it.
+async fn handles() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let f = await Fs.create_writer("lines.gz")?
+  let outer = await compress.gzip_writer(f)?
+  let w = await compress.zstd_writer(outer)?
+  await io.write_lines(w, ["first", "", "third é"])?
+  await Io.write(w, "no newline")?
+  await compress.finish(w)?
+  await compress.finish(outer)?
+  await Io.close(f)?
+  let file = await Fs.open_reader("lines.gz")?
+  println(file)
+  let r = await compress.zstd_reader(await compress.gzip_reader(file, 1000)?, 1000)?
+  println(r)
+  println(await io.read_line(r))
+  println(await Fs.read_at(r, 0, 1))
+  println(await Fs.position(r))
+  println(await Io.read_until(r, 10, 5))
+  println(await Io.read(r, 3))
+  println(await io.read_line(r))
+  println(await io.read_line(r))
+  println(await io.read_line(r))
+  println(await Io.close(r))
+  println(await Io.read(r, 1))
+  println(await Io.close(r))
+  println(await Io.close(file))
+  println(await Io.read(file, 1))
+  let closed = await compress.gzip_reader(file, 10)?
+  println(await Io.read(closed, 1))
+  println(await Io.read(closed, 1))
+  let out = await compress.deflate_reader(await io.from_bytes(compress.deflate_compress([255, 10, 65])?)?, 9)?
+  println(await io.read_line(out))
+  println(await io.read_line(out))
+  let console = await compress.gzip_writer(await Io.stdout()?)?
+  println(console)
+  println(await Io.close(console))
+  Ok(())
+}
+
+// 18 MiB of lines leave through a file and return, one line at a time.
+async fn large() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let total = 18 * 1024 * 1024
+  let line = "0123456789abcde".repeat(68) + "xyz\n"
+  let block = line.repeat(64)
+  let f = await Fs.create_writer("large.gz")?
+  let w = await compress.gzip_writer(f)?
+  for _ in 0..<total / 65536 { await Io.write(w, block)? }
+  await compress.finish(w)?
+  await Io.close(f)?
+  for limit in [total, total - 1] {
+    let r = await compress.gzip_reader(await Fs.open_reader("large.gz")?, limit)?
+    let mut lines = 0
+    let mut size = 0
+    let mut end = "end"
+    while true {
+      match await io.read_line(r) {
+        Ok(Some(text)) => { lines += 1;
+          size += text.byte_len() + 1
+        }
+        Ok(None) => break,
+        Err(e) => { end = e;
+          break
+        }
+      }
+    }
+    println(format("{} {} {}", lines, size, end))
+  }
+  println(compress.gzip_decompress_limit(await Fs.read_bytes("large.gz")?, 16777216))
+  Ok(())
+}
+
+fn limits(n: Int, each: Int, total: Int) -> archive.StreamLimits {
+  archive.StreamLimits { max_entries: n, max_entry_bytes: each, max_total_bytes: total }
+}
+
+async fn tar_list(data: Array[Int], l: archive.StreamLimits) -> Result[Array[String], String] effects { Async } {
+  let t = await archive.tar_reader(await io.from_bytes(data)?, l)?
+  let mut out: Array[String] = []
+  while let Some(e) = await archive.tar_next(t)? {
+    let (body, end) = await drain(e.reader)
+    out = out.push(format("{} {} {} {} {} {} {}", e.name.len(), e.name.substring(0, 12).unwrap_or(e.name), e.size, e.mode, e.mtime, body.len(), end))
+  }
+  Ok(out)
+}
+
+async fn tar_streams() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let wide = limits(10, 100000, 200000)
+  let long = "dir/" + "é".repeat(80) + "/name.txt"
+  let entries = [
+    archive.entry("a.txt", text(3))?,
+    archive.entry("empty", [])?,
+    archive.Entry { name: long, data: text(200), mode: 493, mtime: 1700000000 },
+  ]
+  let batch = archive.to_tar(entries)?
+  println(await tar_list(batch, wide))
+
+  // The streams write the same bytes as the buffered functions.
+  let b = await Io.buffer()?
+  let t = await archive.tar_writer(b)?
+  let first = await archive.tar_create(t, archive.tar_header("a.txt", text(3).len()))?
+  println(await Io.write(first, text(4)))
+  await Io.write(first, text(3))?
+  println(await Io.write(first, "x"))
+  await archive.tar_add(t, entries[1])?
+  println(await Io.write(first, "x"))
+  for name in ["../up", "/root", "a//b", "a\u{0}b", "c:x", ""] {
+    println(await archive.tar_create(t, archive.tar_header(name, 0)))
+  }
+  let last = await archive.tar_create(t, archive.TarHeader { name: long, size: entries[2].data.len(), mode: 493, mtime: 1700000000 })?
+  println(await io.copy(await io.from_bytes(entries[2].data)?, last, 100000))
+  await archive.tar_finish(t)?
+  println(await archive.tar_finish(t))
+  println(await Io.contents(b)? == batch)
+
+  // An entry that is too short, and an archive without its end.
+  let b = await Io.buffer()?
+  let t = await archive.tar_writer(b)?
+  let w = await archive.tar_create(t, archive.tar_header("short", 600))?
+  await Io.write(w, text(1))?
+  println(await archive.tar_finish(t))
+  println(await tar_list(await Io.contents(b)?, wide))
+  println(await tar_list(batch.slice(0, batch.len() - 1024).unwrap(), wide))
+  println(await tar_list(batch.slice(0, 700).unwrap(), wide))
+  println(await tar_list(changed(batch, 3), wide))
+  println(await tar_list(batch, limits(2, 100000, 100000)))
+  println(await tar_list(batch, limits(10, 100, 100000)))
+  println(await tar_list(batch, limits(10, 100000, 1000)))
+  println(await tar_list(batch, limits(0, 1, 1)))
+  println(await tar_list([], wide))
+
+  // Unsafe names in a header made by another program.
+  for name in ["../../etc/x", "/etc/passwd", "a/../b"] {
+    let mut raw = archive.to_tar([archive.entry("0123456789abc".substring(0, name.len()).unwrap_or("0"), [])?])?
+    let mut delta = 0
+    for (i, byte) in bytes.utf8(name)?.iter().enumerate() {
+      delta += byte - raw[i]
+      raw[i] = byte
+    }
+    let mut sum = 0
+    for i in 148..<154 { sum = sum * 8 + raw[i] - 48 }
+    sum += delta
+    for i in 0..<6 { raw[153 - i] = 48 + (sum >> (3 * i) & 7) }
+    println(format("{} | {}", await tar_list(raw, wide), archive.from_tar(raw, archive.default_extract_options())))
+  }
+
+  // Inside gzip, over a file. The rest of an entry is skipped.
+  let f = await Fs.create_writer("a.tgz")?
+  let t = await archive.tar_gz_writer(f)?
+  for e in entries { await archive.tar_add(t, e)? }
+  await archive.tar_finish(t)?
+  await Io.close(f)?
+  let packed = await Fs.read_bytes("a.tgz")?
+  println(archive.from_tar_gz(packed, archive.default_extract_options())? == entries)
+  let t = await archive.tar_gz_reader(await Fs.open_reader("a.tgz")?, wide)?
+  let e = (await archive.tar_next(t)?).unwrap()
+  println(await io.read_line(e.reader))
+  await archive.tar_next(t)?
+  println(await io.read_line(e.reader))
+  println((await archive.tar_next(t)?).unwrap().size)
+  println((await archive.tar_next(t)?).is_none())
+  println((await archive.tar_next(t)?).is_none())
+  let broken = await archive.tar_gz_reader(await io.from_bytes(changed(packed, packed.len() - 8))?, wide)?
+  for _ in entries {
+    let _ = await archive.tar_next(broken)?
+  }
+  println((await archive.tar_next(broken)).map(fn(e: Option[archive.TarEntry[ByteBuffer]]) { e.is_none() }))
+  println((await archive.tar_next(broken)).map(fn(e: Option[archive.TarEntry[ByteBuffer]]) { e.is_none() }))
+  Ok(())
+}
+
+async fn zip_list(data: Array[Int], l: archive.StreamLimits) -> Result[Array[String], String] effects { Async, FileSystem } {
+  let _ = await Fs.remove("list.zip")
+  await Fs.write_bytes("list.zip", data)?
+  let z = await archive.zip_reader(await Fs.open_reader("list.zip")?, l)?
+  let mut out: Array[String] = []
+  for e in z.entries {
+    let (body, end) = match await archive.zip_open(z, e) { Ok(r) => await drain(r), Err(m) => ([], "open: " + m) }
+    out = out.push(format("{} {} {} {} {} {}", e.name, e.size, e.mode, e.mtime, body.len(), end))
+  }
+  Ok(out)
+}
+
+fn whole(data: Array[Int]) -> Result[Int, String] {
+  Ok(archive.from_zip(data, archive.ExtractOptions { max_entries: 10, max_total_bytes: 100000 })?.len())
+}
+
+async fn zip_streams() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let wide = limits(10, 100000, 200000)
+  let entries = [
+    archive.entry("a.txt", text(3))?,
+    archive.entry("empty", [])?,
+    archive.Entry { name: "dir/é.txt", data: text(2000), mode: 493, mtime: 1700000000 },
+  ]
+  let batch = archive.to_zip(entries)?
+  println(await zip_list(batch, wide))
+
+  let b = await Io.buffer()?
+  let z = await archive.zip_writer(b)?
+  await archive.zip_add(z, entries[0])?
+  let w = await archive.zip_create(z, archive.zip_header("empty"))?
+  println(await archive.zip_create(z, archive.zip_header("../up")))
+  println(await archive.zip_create(z, archive.zip_header("/root")))
+  let last = await archive.zip_create(z, archive.ZipHeader { name: "dir/é.txt", mode: 493, mtime: 1700000000 })?
+  println(await Io.write(w, "x"))
+  println(await io.copy(await io.from_bytes(entries[2].data)?, last, 100000))
+  let unfinished = await Io.contents(b)?
+  await archive.zip_finish(z)?
+  println(await archive.zip_finish(z))
+  let data = await Io.contents(b)?
+  println(archive.from_zip(data, archive.ExtractOptions { max_entries: 3, max_total_bytes: 100000 })? == entries)
+  println(await zip_list(data, wide))
+  println(await zip_list(unfinished, wide))
+  println(await zip_list(data, limits(2, 100000, 100000)))
+  println(await zip_list(data, limits(10, 100, 100000)))
+  println(await zip_list(data, limits(10, 100000, 1000)))
+
+  // The same damage has the same message in both.
+  for (i, at) in [0, 8, 34, 40, data.len() - 1, data.len() - 22].iter().enumerate() {
+    let bad = changed(data, at)
+    println(format("{}: {} | {}", i, await zip_list(bad, wide), whole(bad)))
+  }
+  println(format("{} | {}", await zip_list(data.slice(0, data.len() - 1).unwrap(), wide), whole(data.slice(0, data.len() - 1).unwrap())))
+  // Replace a name in the central directory and in the local header.
+  let mut unsafe_name = data
+  for i in 0..<data.len() - 5 {
+    if data.slice(i, i + 5) == Some([97, 46, 116, 120, 116]) {
+      for (j, byte) in [46, 46, 47, 120, 120].iter().enumerate() { unsafe_name[i + j] = byte }
+    }
+  }
+  println(format("{} | {}", await zip_list(unsafe_name, wide), whole(unsafe_name)))
+
+  // Entries open in any order and at the same time, and the file can be read.
+  await Fs.write_bytes("b.zip", data)?
+  let file = await Fs.open_reader("b.zip")?
+  await Io.read(file, 2)?
+  let z = await archive.zip_reader(file, wide)?
+  println(await io.position(file))
+  let a = await archive.zip_open(z, z.entries[2])?
+  let b = await archive.zip_open(z, z.entries[0])?
+  println(await io.read_line(a))
+  println(await io.read_line(b))
+  println(await io.read_line(a))
+  println(await io.read_line(b))
+  println(await Io.read(file, 2))
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  println(await codecs())
+  println(await handles())
+  println(await large())
+  println(await tar_streams())
+  println(await zip_streams())
+  Ok(())
+}

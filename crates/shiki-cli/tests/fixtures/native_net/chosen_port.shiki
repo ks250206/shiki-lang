@@ -1,0 +1,21 @@
+module main
+
+import std.net
+
+// Serves one message on a port that the system chooses (#686). The argument is
+// the address to bind, with port 0.
+async fn serve(l: TcpListener) -> Result[Unit, String] effects { Async, Network } {
+  let stream = await Tcp.accept(l)?
+  let head = await Tcp.read_exact(stream, 4)?
+  let body = await Tcp.read_exact(stream, head.iter().fold(0, fn(n: Int, b: Int) { n * 256 + b }))?
+  (await Tcp.write(stream, head.concat(body.reverse())))?
+  await Tcp.close(stream)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let l = await Tcp.listen((await Cli.args()?)[0])?
+  println(await net.tcp_local_port(l)?)
+  (await serve(l))?
+  println(format("closed {}", await Tcp.close(l)))
+  Ok(())
+}

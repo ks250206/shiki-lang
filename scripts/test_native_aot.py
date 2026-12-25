@@ -19,7 +19,7 @@ SPAN = {"file": "p.shiki", "startByte": 1, "endByte": 2}
 
 
 def report(target=None, sha256="ab" * 32, **fields):
-    return json.dumps({"abiVersion": 3, "backend": "native", "compilerVersion": "0.9.0", "features": [], "schemaVersion": 1,
+    return json.dumps({"abiVersion": 3, "backend": "native", "compilerVersion": "0.10.0", "features": [], "schemaVersion": 1,
                        "sha256": sha256, "target": target or nc.host_target(), **fields}) + "\n"
 
 
@@ -424,7 +424,7 @@ class Inventory(unittest.TestCase):
             self.assertEqual(len(keys), len(set(keys)), suite)
             count[suite] = len(keys)
         self.assertEqual(count["std"], len(aot.std_modules()))
-        self.assertEqual(count, {"std": 123, "docs": 462, "conformance": 145, "traps": 147, "diagnostics": 86,
+        self.assertEqual(count, {"std": 124, "docs": 471, "conformance": 145, "traps": 147, "diagnostics": 86,
                                  "proof": 3, "langarena": 50, "techempower": 4})
 
     def test_the_shards_of_ci_are_the_whole_inventory(self):
@@ -440,7 +440,7 @@ class Inventory(unittest.TestCase):
         whole = [k for u in every for k in u.ids]
         parts = [[k for u in nc.select(every, part, None, lambda u: u.ids) for k in u.ids] for part in shards]
         self.assertEqual(sorted(k for p in parts for k in p), sorted(whole))
-        self.assertEqual(len(set(whole)), 1020)
+        self.assertEqual(len(set(whole)), 1030)
         # Every known gap is one of these inputs: 58 programs and 7 diagnostics.
         gaps = [*nc.load_manifest(nc.MANIFEST)["examples"], *nc.load_manifest(aot.MANIFEST, "gaps")["examples"]]
         self.assertEqual((len(gaps), len(set(gaps)), set(gaps) - set(whole)), (65, 65, set()))

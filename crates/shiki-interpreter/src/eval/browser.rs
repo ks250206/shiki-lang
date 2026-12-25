@@ -78,7 +78,7 @@ impl Checked<'_> {
 impl<'a> Vm<'a> {
     pub(super) async fn invoke_async(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
         portable::check(f.name.span)?;
-        if f.extern_c {
+        if crate::is_c_import(f) {
             return Err(Diagnostic::new(
                 "SHK-B001",
                 f.name.span,
@@ -365,6 +365,14 @@ impl<'a> Vm<'a> {
                         }
                     })
                 }
+                s if crate::sync_api::file_operation(s) || crate::sync_api::stream_operation(s) => {
+                    return Err(Diagnostic::new(
+                        "SHK-B001",
+                        span,
+                        format!("{s} requires the native interpreter"),
+                    )
+                    .into());
+                }
                 s if crate::sync_api::operation(s).is_some() => portable::channel(
                     &crate::sync_api::operation(s).unwrap(),
                     self.arguments(args, env).await?,
@@ -461,11 +469,15 @@ impl<'a> Vm<'a> {
                         Some(Value::NamedFn(target)) => target,
                         _ => &name.text,
                     };
-                    let Some(sig) = self.globals.functions.get(target) else {
+                    // A TCP server call has a signature only (ADR 0377).
+                    let operation = crate::sync_api::tcp_operation(target);
+                    let sig = self.globals.functions.get(target);
+                    let Some(sig) = sig.filter(|_| operation.is_none()) else {
+                        let name_text = operation.unwrap_or(&name.text);
                         return Err(Diagnostic::new(
                             "SHK-B001",
                             name.span,
-                            format!("{} requires the native interpreter", name.text),
+                            format!("{name_text} requires the native interpreter"),
                         )
                         .into());
                     };

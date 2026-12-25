@@ -17,11 +17,10 @@ The release CLI uses the self-hosted Stage 2 compiler for native builds. For dev
 └─ shiki build (Stage 2)
    ├─ Core IR
    │  ├─ native  → Cranelift → object + shiki-rt → executable
-   │  ├─ wasm    → WASI Preview 1 module
+   │  ├─ wasm    → WASI Preview 1 module (default)
    │  ├─ wasip2  → WASI Preview 2 component
    │  └─ wasm-gc → WasmGC module + ES host
-   ├─ js → transpile → standalone ES module (+ optional WebGPU)
-   └─ fallback (wasm only) → runner + source
+   └─ js → transpile → standalone ES module (+ optional WebGPU)
 ```
 
 For native AOT, the system linker combines Cranelift objects with the C99 runtime `shiki-rt`. When a program needs extended standard library providers, the CLI links `libshiki_providers.a` on Unix or `shiki_providers.lib` on MSVC. For direct Preview 1 output it links the `shiki_providers.wasm` reactor into the module as needed. These [prebuilt providers](https://github.com/ks250206/shiki-lang/blob/main/specification/0313-prebuilt-stdlib-provider-archives.md) ship with the CLI. Direct Preview 1 modules require Wasmtime 51+ with GC, function references and exceptions enabled.
@@ -54,22 +53,22 @@ Native builds use the Stage 2 checker. It reports most errors as `shiki check` d
 
 Keep using `shiki run` and `shiki test` for development runs and `@test` functions. Both use the reference interpreter, so they also accept programs that report `SHK-B001`. `shiki prove` checks proofs with a solver such as Z3 and does not run the program.
 
-For Preview 1 modules (`--target wasm`), `auto` bundles the [ADR 0314 runner](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md) when a program is outside the range of the direct emitter. `core` rejects that fallback and `legacy` explicitly selects the runner.
+For Preview 1 modules (`--target wasm`, as well as `shiki build` when `--target` is omitted), `auto` also emits direct Wasm only and never falls back automatically to bundling the interpreter ([ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)). Unsupported features and single functions exceeding 50,000 expressions fail cleanly with a positioned `SHK-B001` and leave no stale previous `.wasm` artifact behind. `core` names the same direct route explicitly, while only explicit `--pipeline legacy` bundles the [ADR 0314 runner](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md).
 
 Native Core specializes functions with explicit `const N: Nat` arguments and keeps distinct tensor dimensions. For `a ?? b`, it evaluates `a` once and runs `b` only for `None`. If both operands have type `Option[Int]`, the result keeps that type. If `a` is `Some(None)` of type `Option[Option[Int]]` and `b` has type `Option[Int]`, the result is `None` and `b` does not run. String prefixes, structs and named enum variants can be matched with guards. A false guard continues at the next arm without evaluating the subject again.
 
-The Preview 1 runner uses `shiki.wasm`. Before packaging, `check_bundle(wasm=true)` rejects reachable host calls such as `Fs`, `Http` and `Sql` that the program does not handle itself. Direct Preview 1 output can use granted directories. [Preview 2 and WasmGC](../../reference/targets/) are AOT-only and have no runner fallback.
+The explicit `--pipeline legacy` Preview 1 runner uses `shiki.wasm`. Before packaging, `check_bundle(wasm=true)` rejects reachable host calls such as `Fs`, `Http` and `Sql` that the program does not handle itself. Direct Preview 1 output can use granted directories. [Preview 2 and WasmGC](../../reference/targets/) are AOT-only and reject `--pipeline legacy`.
 
-When distributing a runner bundle, remember that it contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. Use `--pipeline core` to restrict a Preview 1 build to direct output. Host restrictions still apply. For WASI 0.2 commands use `--target wasip2`. To expose pure public functions as a typed library use `--target component`. Both use direct code generation.
+When distributing a runner bundle created with explicit `--pipeline legacy`, remember that it contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. Running a direct Preview 1 module requires Wasmtime 51+ with GC, function references and exceptions enabled (`wasmtime run -W gc=y,function-references=y,exceptions=y app.wasm`). For WASI 0.2 commands use `--target wasip2`. To expose pure public functions as a typed library use `--target component`. Both use direct code generation.
 
 ### Bundling the interpreter is deprecated
 
-`shiki build --target native --pipeline legacy` packs the interpreter and your source text into one executable, as earlier versions did. The next version will remove it, so every such build prints the warning `SHK-B007`. The same applies when `SHIKI_PIPELINE=legacy` is set.
+`shiki build --target native --pipeline legacy` and `shiki build --target wasm --pipeline legacy` (including omitted `--target`) pack the interpreter and your source text into one artifact, as earlier versions did. Because bundling is scheduled for removal, every such build prints the warning `SHK-B007` to stderr. The same applies when `SHIKI_PIPELINE=legacy` is set ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md), [ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)).
 
 If a build now stops with `SHK-B001`:
 
-1. Replace the feature at the reported position with a supported one. For example, use `Int` or the `BigInt` of `std.exact` instead of `I128`, and `Set` instead of `EnumSet`.
-2. If you do not need to distribute the program, run it with `shiki run`.
+1. Replace or migrate the feature at the reported position: e.g., use `Int` or `std.exact` `BigInt` instead of `I128` on native, switch WASI networking programs from `--target wasm` to `--target wasip2`, or split functions exceeding 50,000 expressions into smaller helpers or external data.
+2. If you do not need to distribute the program, run it with `shiki run` (`shiki run`, `shiki test`, and `shiki prove` are unchanged).
 3. Only if you cannot change the program yet, add `--pipeline legacy` and [open an issue](https://github.com/ks250206/shiki-lang/issues) for the feature you need.
 
 Native and bundled executables both accept `--policy FILE`, `--format=json` and program arguments after `--`.
@@ -245,7 +244,7 @@ The run writes `data/report.txt` and removes the temporary directory on exit.
 | `system`, `signals` | Individual `Sys.*` facts, and signals delivered after `Signal.listen` |
 | `random` | `Random.bytes` and the generators of `std.uuid`, `std.ulid` and `std.nanoid` |
 | `clock` | `false` rejects clock reads |
-| `c_functions` | Calls to [`extern "C"` functions](../async/) |
+| `c_functions` | Calls to [`extern "C"` functions](../async/). `array_limit` caps the array elements per function |
 
 Relative paths start at the directory of the policy file. An unknown key or invalid value stops the program with status 2 before `main` starts.
 
@@ -319,9 +318,11 @@ Without a policy `Http.listen` returns `Err("permission denied: Http.listen")` a
 | --- | --- |
 | `network` | Peers as `IP:port` for `Tcp`, `Http` and `WebSocket` clients |
 | `listen`, `http_clients` | Addresses to listen on, and the clients they accept |
+| `tcp_listen` | Addresses for `Tcp.listen`, the clients they accept and the number of open connections |
 | `tls`, `tls_listen` | Name and certificate of a TLS peer, certificate and key of a server |
 | `dns`, `udp` | Names to look up. UDP addresses and their peers |
 | `body_limit`, `receive_limit`, `timeout_ms` | Maximum size of a sent and a received body, and the time for one operation |
+| `stream_limit`, `idle_timeout_ms` | Total size of a [streamed HTTP body](../http-streaming/), and the wait for its next bytes |
 | `sqlite`, `database` | In-memory queries and the registered operations of `Sql` |
 | `databases` | Connections and statements of `Db` |
 | `http3` | QUIC addresses for `Http3`, together with `network` and `tls` |

@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX = Path("tests/wasm-matrix")
 MANIFEST = MATRIX / "manifest.json"
+REQUIRED_PIN = MATRIX / "required-entries.json"
 REPORT = MATRIX / "baseline/report.json"
 SUMMARY = MATRIX / "baseline/summary.md"
 CLASSES = MATRIX / "classes.json"
@@ -58,6 +59,16 @@ ALLOWED_UNSUPPORTED = {
 }
 GRANTS = {"files", "read_root", "create_root", "modify_root", "environment", "clock", "random",
           "network", "dns", "udp", "http", "listen", "processes", "sqlite", "webrtc", "system"}
+
+# Minimum required denominators pinned by ADR 0363 / ADR 0373 (#653).
+# Detecting denominator shrinkage prevents quietly deleting required inputs or
+# reclassifying gaps out of the required set.
+DENOMINATOR_FLOORS = {
+    "wasm-gc": {"required_ok": 485, "required_runtime_error": 18},
+    "wasm": {"required_ok": 475, "required_runtime_error": 16},
+    "wasip2:cli": {"required_ok": 485, "required_runtime_error": 18},
+    "wasip2:http": {"required_ok": 5, "required_runtime_error": 0},
+}
 
 # An entry is "pass" or one of these. Each is unmet and stays in its denominator.
 UNMET = {
@@ -181,6 +192,8 @@ def is_operation(text, name):
 
 def std_modules(root):
     base = root / STD
+    if not base.is_dir():
+        return {}
     return {"std." + p.relative_to(base).with_suffix("").as_posix().replace("/", "."): p
             for p in base.rglob("*.shiki")}
 
@@ -206,7 +219,40 @@ def entries(manifest):
                    "unsupported": item.get("unsupported", {}).get(target)}
 
 
-def check_unsupported(name, target, record, root):
+def operation_referenced(operation, item, manifest, root):
+    """Whether `item` (including its driver, package modules, and imported std modules) actually
+    references the claimed unsupported `operation` (ADR 0373)."""
+    paths = [root / item["path"]]
+    if item.get("driver"):
+        paths.append(root / item["driver"])
+    for mod in (manifest or {}).get("modules", []):
+        if mod.get("of") == item["path"]:
+            paths.append(root / mod["path"])
+    raw_texts = [p.read_text("utf-8") for p in paths if p.is_file()]
+    if not raw_texts:
+        return False
+    std_map = std_modules(root)
+    seen_std = set()
+    todo = [m[1] for text in raw_texts for m in IMPORT.finditer(strip_source(text))]
+    while todo:
+        mod_name = todo.pop()
+        if mod_name in seen_std or mod_name not in std_map:
+            continue
+        seen_std.add(mod_name)
+        mod_text = std_map[mod_name].read_text("utf-8")
+        raw_texts.append(mod_text)
+        todo.extend(m[1] for m in IMPORT.finditer(strip_source(mod_text)))
+    raw = "\n".join(raw_texts)
+    code = strip_source(raw)
+    if operation == 'extern "C"':
+        no_comments = re.sub(r"//[^\n]*", "", raw)
+        return re.search(r'\bextern\s+"C"(?=\s|$)', no_comments) is not None
+    if "." in operation:
+        return re.search(rf"(?<!\w){re.escape(operation)}(?!\w)", code) is not None
+    return re.search(rf"\b{re.escape(operation)}\b", code) is not None
+
+
+def check_unsupported(name, target, record, root, item=None, manifest=None):
     missing = [k for k in UNSUPPORTED_FIELDS if not str(record.get(k) or "").strip()]
     if missing:
         yield f"{name}: intentional_unsupported on {target} lacks {', '.join(missing)}"
@@ -225,6 +271,9 @@ def check_unsupported(name, target, record, root):
                f"{target} under ADR {record['adr']}")
     if re.search(r"未実装|not (yet )?implemented|unimplemented|todo", record["reason"], re.I):
         yield f"{name}: a missing implementation on {target} is a gap, not intentional_unsupported"
+    if item is not None and not operation_referenced(record["operation"], item, manifest, root):
+        yield (f"{name}: intentional_unsupported on {target} claims {record['operation']!r}, "
+               "which is not referenced by the input or its imports")
 
 
 def check_std(manifest, root):
@@ -262,6 +311,84 @@ def check_std(manifest, root):
             yield f"{name}: {op!r} is not a public operation of the module"
         elif not calls_operation((root / item["path"]).read_text("utf-8"), name, op):
             yield f"{name}: {row['input']} does not call {op} (an import alone is not a use)"
+
+
+def build_required_pin(manifest):
+    """Canonical pinned table of every required entry's identity, category, mode, and grants (ADR 0373)."""
+    pinned = {}
+    for entry in entries(manifest):
+        if entry["category"] in ("required_ok", "required_runtime_error"):
+            pinned[entry["id"]] = {
+                "category": entry["category"],
+                "mode": entry["mode"],
+                "grants": entry["grants"],
+            }
+    return {"schemaVersion": 1, "adr": "0373", "entries": dict(sorted(pinned.items()))}
+
+
+def check_denominators(manifest, floors=DENOMINATOR_FLOORS, root=ROOT, pin=None):
+    """Detect denominator shrinkage, required-entry swaps/reclassification, grant weakening,
+    and verify every allowed unsupported rule links to a real ADR (ADR 0373)."""
+    problems = []
+    counts = collections.defaultdict(collections.Counter)
+    by_id = {}
+    for entry in entries(manifest):
+        counts[entry["target"]][entry["category"]] += 1
+        by_id[entry["id"]] = entry
+    for target, minimums in floors.items():
+        for kind, floor in minimums.items():
+            actual = counts[target][kind]
+            if actual < floor:
+                problems.append(
+                    f"denominator shrinkage on {target}: {kind} has {actual} entries, below floor {floor}"
+                )
+    for target, op, kind, adr in sorted(ALLOWED_UNSUPPORTED):
+        if not re.fullmatch(r"\d{4}", str(adr)) or not list((root / "specification").glob(f"{adr}-*.md")):
+            problems.append(
+                f"ALLOWED_UNSUPPORTED ({target}, {op}, {kind}) references missing ADR {adr!r}"
+            )
+    if pin is None:
+        pin_path = root / REQUIRED_PIN
+        if pin_path.is_file():
+            pin = load(pin_path)
+        elif root == ROOT:
+            problems.append(f"missing pinned required-entry table {REQUIRED_PIN}")
+    if pin is not None:
+        pin_adr = str(pin.get("adr") or "")
+        if not re.fullmatch(r"\d{4}", pin_adr) or not list((root / "specification").glob(f"{pin_adr}-*.md")):
+            problems.append(f"required-entries pin references missing ADR {pin_adr!r}")
+        for eid, expected in sorted((pin.get("entries") or {}).items()):
+            actual = by_id.get(eid)
+            if actual is None:
+                problems.append(f"pinned required entry removed: {eid} (was {expected['category']})")
+                continue
+            if actual["category"] != expected["category"]:
+                problems.append(
+                    f"pinned required entry reclassified: {eid} changed from "
+                    f"{expected['category']!r} to {actual['category']!r}"
+                )
+            if actual["mode"] != expected["mode"]:
+                problems.append(
+                    f"pinned required entry form changed: {eid} changed mode from "
+                    f"{expected['mode']!r} to {actual['mode']!r}"
+                )
+            if actual["grants"] != expected["grants"]:
+                problems.append(
+                    f"pinned required entry grants changed: {eid} grants altered from "
+                    f"{expected['grants']!r} to {actual['grants']!r}"
+                )
+    return problems
+
+
+def check_no_fallback(report):
+    """Enforce zero automatic fallback to the bundled interpreter across all targets (ADR 0373)."""
+    problems = []
+    for (target, kind), stats in sorted(fallbacks(report).items()):
+        problems.append(
+            f"automatic fallback detected on {target} ({kind}): "
+            f"{stats['attempts']} attempts ({stats['bundles']} bundles, {stats['failed']} failed)"
+        )
+    return problems
 
 
 def check_manifest(manifest, root=ROOT):
@@ -314,7 +441,7 @@ def check_manifest(manifest, root=ROOT):
         for target, record in item.get("unsupported", {}).items():
             if target not in MODE_TARGETS[item["mode"]]:
                 add(f"{name}: intentional_unsupported for an unrelated target {target!r}")
-            problems.extend(check_unsupported(name, target, record, root))
+            problems.extend(check_unsupported(name, target, record, root, item=item, manifest=manifest))
     owners = {i["path"] for i in manifest["inputs"]}
     for part in manifest["modules"]:
         seen[part["path"]] += 1
@@ -1237,6 +1364,93 @@ def fallbacks(report):
     return found
 
 
+def parse_shard(spec):
+    """Parse a 1-based shard spec `K/N` into `(K, N)`."""
+    m = re.fullmatch(r"([1-9]\d*)/([1-9]\d*)", str(spec or "").strip())
+    if not m:
+        raise ValueError(f"invalid shard {spec!r}; expected K/N with 1 <= K <= N")
+    index, total = int(m[1]), int(m[2])
+    if index > total:
+        raise ValueError(f"invalid shard {spec!r}; shard index exceeds total")
+    return index, total
+
+
+def shard_slice(items, shard):
+    """Deterministically select items belonging to 1-based shard `(index, total)`."""
+    index, total = shard
+    return [item for i, item in enumerate(items) if i % total == index - 1]
+
+
+def combine_shards(manifest, shard_reports, root=ROOT):
+    """Merge sharded run reports, verifying full 1..N coverage and matching build environments."""
+    problems = []
+    if not shard_reports:
+        return None, ["combine: no shard reports provided"]
+    totals = set()
+    seen_indices = set()
+    base_env = None
+    probes_by_mod = {}
+    refs_by_id = {}
+    results_by_id = {}
+    for i, part in enumerate(shard_reports):
+        shard = part.get("shard")
+        if not isinstance(shard, dict) or type(shard.get("index")) is not int or type(shard.get("total")) is not int:
+            problems.append(f"combine: shard report #{i + 1} lacks valid shard metadata")
+            continue
+        idx, total = shard["index"], shard["total"]
+        if not 1 <= idx <= total:
+            problems.append(f"combine: shard report #{i + 1} has invalid shard {idx}/{total}")
+            continue
+        totals.add(total)
+        if idx in seen_indices:
+            problems.append(f"combine: duplicate shard {idx}/{total}")
+        seen_indices.add(idx)
+        env = part.get("environment")
+        if base_env is None:
+            base_env = env
+        elif env != base_env:
+            problems.append(f"combine: shard {idx}/{total} environment differs from shard 1")
+        for p in part.get("probes") or []:
+            mod = p.get("module")
+            if mod in probes_by_mod:
+                problems.append(f"combine: duplicate probe for {mod}")
+            probes_by_mod[mod] = p
+        for ref_id, ref in (part.get("references") or {}).items():
+            if ref_id in refs_by_id and refs_by_id[ref_id] != ref:
+                # Multiple shards can execute the same input on different targets; keep identical reference.
+                if ref.get("inputSha256") != refs_by_id[ref_id].get("inputSha256") or ref.get("exit") != refs_by_id[ref_id].get("exit"):
+                    problems.append(f"combine: conflicting reference for {ref_id} across shards")
+            refs_by_id.setdefault(ref_id, ref)
+        for row in part.get("results") or []:
+            rid = row.get("id")
+            if rid in results_by_id:
+                problems.append(f"combine: duplicate result {rid}")
+            results_by_id[rid] = row
+    if len(totals) > 1:
+        problems.append(f"combine: mismatched shard totals {sorted(totals)}")
+    elif len(totals) == 1:
+        total = next(iter(totals))
+        missing = sorted(set(range(1, total + 1)) - seen_indices)
+        if missing:
+            problems.append(f"combine: missing shards {missing} of {total}")
+    rules = load(root / CLASSES) if (root / CLASSES).is_file() else []
+    ordered_results = [results_by_id[e["id"]] for e in entries(manifest) if e["id"] in results_by_id]
+    ordered_results += [row for rid, row in sorted(results_by_id.items()) if rid not in {e["id"] for e in entries(manifest)}]
+    ordered_probes = [probes_by_mod[r["module"]] for r in manifest["std"] if r["module"] in probes_by_mod]
+    used = {r.get("class") for r in ordered_results if r.get("class")}
+    classes = {r["id"]: {k: r[k] for k in ("title", "owner", "reproduction")} for r in rules if r["id"] in used}
+    combined = {
+        "schemaVersion": 1,
+        "environment": base_env or {},
+        "classes": classes,
+        "probes": ordered_probes,
+        "references": dict(sorted(refs_by_id.items())),
+        "results": ordered_results,
+    }
+    problems += check_report(manifest, combined, root)
+    return combined, problems
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1244,6 +1458,8 @@ def main(argv=None):
     check.add_argument("--report", nargs="?", type=Path, const=ROOT / REPORT, metavar="PATH",
                        help="also check the measurements, of the baseline unless a path is given")
     check.add_argument("--strict", action="store_true", help="also fail while an entry is unmet")
+    check.add_argument("--no-fallback", action="store_true",
+                       help="also fail if any build attempted automatic wasip1 interpreter fallback (ADR 0373)")
     sub.add_parser("summary", help="rewrite the Markdown summary from the report")
     run = sub.add_parser("run", help="measure every entry")
     run.add_argument("--cli", required=True, type=Path)
@@ -1255,21 +1471,45 @@ def main(argv=None):
     run.add_argument("--stage2-executable", type=Path, default=ROOT / "target/selfhost-bootstrap/standalone/stage2",
                      help="the standalone Stage 2, which checks the programs that must not compile")
     run.add_argument("--only", help="regular expression over entry ids. Writes no report")
+    run.add_argument("--shard", help="run only shard K/N (1-based) and write a shard report")
+    run.add_argument("--report-out", type=Path, help="destination JSON path for the written report or shard")
     run.add_argument("--budget", type=float, help="stop after this many seconds. A later run resumes")
+    combine = sub.add_parser("combine", help="merge shard reports and validate the combined matrix")
+    combine.add_argument("shards", nargs="+", type=Path, help="shard JSON files produced by `run --shard`")
+    combine.add_argument("--out", type=Path, help="optional path to write the merged report JSON")
+    combine.add_argument("--strict", action="store_true", help="also fail while an entry is unmet")
+    combine.add_argument("--no-fallback", action="store_true",
+                         help="also fail if any build attempted automatic wasip1 interpreter fallback (ADR 0373)")
     args = parser.parse_args(argv)
     manifest = load(ROOT / MANIFEST)
     problems = check_manifest(manifest)
+    problems += check_denominators(manifest)
     if args.command == "run" and not problems:
         import wasm_matrix_run
         return wasm_matrix_run.main(args, manifest)
-    if args.command == "summary" or getattr(args, "report", False) or getattr(args, "strict", False):
-        report = load(getattr(args, "report", None) or ROOT / REPORT)
+    if args.command == "combine" and not problems:
+        import wasm_matrix_run
+        shard_reports = [load(p) for p in args.shards]
+        report, combine_problems = combine_shards(manifest, shard_reports, ROOT)
+        problems += combine_problems
+        if args.out and report is not None:
+            wasm_matrix_run.write_report(report, args.out)
+        if report is not None and (args.strict or args.no_fallback):
+            problems += check_no_fallback(report)
+        if report is not None and args.strict:
+            problems += [f"{r['id']}: {r['status']}" for r in report["results"] if r["status"] != "pass"]
+    if args.command == "summary" or getattr(args, "report", False) or (
+            args.command == "check" and (getattr(args, "strict", False) or getattr(args, "no_fallback", False))):
+        report_path = getattr(args, "report", None) or ROOT / REPORT
+        report = load(report_path)
         problems += check_report(manifest, report)
         text = summary(manifest, report) if not problems else None
         if args.command == "summary" and text:
             (ROOT / SUMMARY).write_text(text, encoding="utf-8")
-        elif text and text != (ROOT / SUMMARY).read_text("utf-8"):
+        elif text and report_path.resolve() == (ROOT / REPORT).resolve() and text != (ROOT / SUMMARY).read_text("utf-8"):
             problems.append("summary: out of date, run `scripts/wasm_matrix.py summary`")
+        if getattr(args, "strict", False) or getattr(args, "no_fallback", False):
+            problems += check_no_fallback(report)
         if getattr(args, "strict", False):
             problems += [f"{r['id']}: {r['status']}" for r in report["results"] if r["status"] != "pass"]
     for problem in problems:

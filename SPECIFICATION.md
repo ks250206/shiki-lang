@@ -646,7 +646,8 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.serde.json/yaml/toml | 型付き encode/decode、schema、versioning |
 | std.hash, std.crypto | Hash、SHA-2/3、BLAKE3、xxHash（XXH64/XXH3-128）、SipHash-2-4、MD5・SHA-1（互換性専用）、逐次 Hasher、HMAC（SHA-256/512）、CSPRNG、TLS primitives |
 | std.jwt | RS256・ES256 の署名と検証、JWKS からの鍵選択。鍵の種類・曲線・用途・アルゴリズムと指定された `kid` に一致する鍵が一つのときだけ検証する。`exp` の必須化、未来の `iat` の拒否、発行後の最大経過時間を指定できる（[ADR 0331](specification/0331-jwt-rs256-es256-jwks-and-claim-policies.md)） |
-| std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム（Reader / Writer、バッファ付き書き込み、glob、[ADR 0082](specification/0082-io-udp-glob.md)） |
+| std.fs, std.io, std.path, std.env | ファイル、バッファ、環境、ストリーム（Reader / Writer、バッファ付き書き込み、glob、[ADR 0082](specification/0082-io-udp-glob.md)）、位置を指定した読み書き（[ADR 0381](specification/0381-file-random-access.md)） |
+| std.compress, std.archive | gzip・zstd・zlib・deflate・tar・zip、上限付きの一括処理とストリーム（[ADR 0382](specification/0382-streaming-compress-and-archive.md)） |
 | std.process | argv ベース子プロセス、stdin/out/err、終了 status、timeout |
 | std.ui | Notebook のウィジェット（既定値を返す純粋関数）と表・画像・Markdown 出力（[ADR 0101](specification/0101-interactive-notebook.md)） |
 | std.sys | プラットフォーム・ホスト名・PID・作業ディレクトリ等の情報、files.root 内の一時ファイルと自動削除、SIGINT/SIGTERM の待機と HTTP の段階的停止（[ADR 0081](specification/0081-os-system-signals.md)） |
@@ -672,6 +673,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.vector | ベクトル演算、厳密・HNSW 近似検索、チャンク分割、BM25、RRF（[ADR 0077](specification/0077-vector-search.md)） |
 | std.special, std.fft | 特殊関数・Voigt 分布・直交多項式、実数・複素数の多次元 FFT、周波数軸と Hilbert 変換 |
 | std.integrate, std.autodiff | 標本列の積分（座標 x、値 y の順）、Gauss 求積、球面積分、双対数の前進モード、ヤコビ行列と疎な微分 |
+| std.ffi | `extern "C"` 宣言用の C の `int`（`CInt`）と、呼び出し側が長さを決める出力配列 `Out[T]`、状態コードの判定（[ADR 0375](specification/0375-extern-c-output-arrays-and-handles.md)） |
 | std.plot, std.plot.export | 単位付き座標軸、論文用レイアウト、パス・テキスト・画像・クリップを保持する共通の `Scene`。用紙寸法は mm、描画座標は pt。`encode(scene, kind, dpi)` は SVG・PDF・EPS・PNG・TIFF・JPEG・BMP を `Result[bytes.Bytes, String]` で返す。`measure_text` は出力と同じ配置計算で文字列の幅・ascent・descent を返し、`encode_with` は Sans・Serif・Mono と代替書体を 4 スタイルで埋め込む（[ADR 0387](specification/0387-plot-export-fonts-and-primitives.md)）。系列・点数の上限、欠損値と範囲外の点、ラベルの数式は [ADR 0388](specification/0388-plot-accessors-limits-mathtext-preview.md) に従う |
 | std.crystal, std.xps, std.eis, std.battery, std.spectroscopy | 0.9.0 で非推奨。Edition 2026 では維持し、各分野の解析は [shiki-ext/matlib](https://github.com/ks250206/shiki-ext/tree/main/matlib) に移行する（[ADR 0347](specification/0347-materials-deprecation-and-shiki-ext-boundary.md)） |
 | std.image, std.color | 共通の `Image` が Gray8・Gray16・Rgb8・Rgba8・F32 の画素形式、バイト列と DPI を保持する。`Rgba` は各成分が 0〜1 の sRGB と非乗算アルファを表す |
@@ -1040,6 +1042,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0367](specification/0367-wasm-core-lowering-and-ownership.md) | 共通の Core lowering と Native 専用機能の境界・Wasm の所有権 |
 | [ADR 0370](specification/0370-wasm-automatic-differentiation.md) | Wasm の自動微分を生成する Core の変換・テープの所有権 |
 | [ADR 0371](specification/0371-wasm-static-codecs.md) | Wasm の静的コーデックと、生成したコードの位置 |
+| [ADR 0373](specification/0373-phase15-no-wasip1-fallback.md) | Wasm 3 出力先の最終ゲートと `wasip1` 自動フォールバックの廃止 |
 
 ### 原子シミュレーションの基盤（#682）の設計記録
 

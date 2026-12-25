@@ -1,6 +1,208 @@
 //! ADR 0310. Select the compiler once, before any host command consumes argv.
 use crate::pipeline::Requested;
-use std::{env, path::Path, process::ExitCode};
+use std::{
+    env,
+    path::Path,
+    process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// Records whether `frontend::dispatch` handed a Stage 2 build off to the host
+/// in this process, independent of `SHIKI_PIPELINE_TRACE` (ADR 0373).
+static STAGE2_HANDOFF_RECORDED: AtomicBool = AtomicBool::new(false);
+
+pub fn handed_off() -> bool {
+    STAGE2_HANDOFF_RECORDED.load(Ordering::SeqCst)
+}
+
+/// The package root directory whose `src/` holds `file`, if any (single source
+/// of truth shared with host `open_file` in `main.rs`).
+pub fn owning_package_dir(file: &Path) -> Option<std::path::PathBuf> {
+    let file = std::fs::canonicalize(file).ok()?;
+    file.ancestors()
+        .skip(1)
+        .find(|dir| dir.join("shiki.toml").is_file() && file.starts_with(dir.join("src")))
+        .map(Path::to_owned)
+}
+
+/// Return whether `dest` is a regular non-symlink WebAssembly binary (`\0asm`)
+/// safe to remove as a stale build artifact (ADR 0373).
+fn is_wasm_artifact(dest: &Path) -> bool {
+    use std::io::Read;
+    if !std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(dest) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"\0asm"
+}
+
+/// Centralized Wasm build output path resolution matching `compiler/cli.shiki`
+/// and host builds (ADR 0373):
+/// - explicit `-o` when given
+/// - `<package_root>/target/<stem>.wasm` (or `target/main.wasm` for `shiki.toml` / directory)
+/// - `<stem>.wasm` for standalone `.shiki` files
+pub fn wasm_build_destination(
+    entry: Option<&Path>,
+    package_root: Option<&Path>,
+    output: Option<&str>,
+) -> std::path::PathBuf {
+    if let Some(out) = output {
+        return std::path::PathBuf::from(out);
+    }
+    if let Some(root) = package_root {
+        let name = entry
+            .filter(|p| !p.is_dir() && p.extension().is_some_and(|e| e == "shiki"))
+            .and_then(Path::file_name)
+            .unwrap_or_else(|| std::ffi::OsStr::new("main.wasm"));
+        return root.join("target").join(name).with_extension("wasm");
+    }
+    if let Some(p) = entry {
+        if p.is_dir() {
+            return p.join("target").join("main.wasm");
+        }
+        if p.file_name().is_some_and(|n| n == "shiki.toml") {
+            let root = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            return root.join("target").join("main.wasm");
+        }
+        return p.with_extension("wasm");
+    }
+    if Path::new("shiki.toml").is_file() {
+        Path::new("target").join("main.wasm")
+    } else {
+        Path::new("main.wasm").to_path_buf()
+    }
+}
+
+/// Remove a stale regular Wasm output artifact (`\0asm`) after a failed build (ADR 0373).
+/// Never removes non-Wasm files (such as `README.md`, `policy.json`, `shiki.toml`),
+/// `.shiki` source files, symlinks, directories, or the input file.
+pub fn remove_stale_wasm_output(dest: &Path, input: Option<&Path>) {
+    if dest
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("shiki"))
+        || dest
+            .file_name()
+            .is_some_and(|n| n == "shiki.toml" || n == "shiki.lock")
+    {
+        return;
+    }
+    if !is_wasm_artifact(dest) {
+        return;
+    }
+    if let Some(src) = input
+        && (dest == src
+            || std::fs::canonicalize(dest)
+                .ok()
+                .zip(std::fs::canonicalize(src).ok())
+                .is_some_and(|(a, b)| a == b))
+    {
+        return;
+    }
+    let _ = std::fs::remove_file(dest);
+}
+
+fn find_manifest_root(entry: &Path) -> Option<std::path::PathBuf> {
+    let mut dir = if entry.is_dir() {
+        entry
+    } else {
+        entry
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    };
+    loop {
+        if dir.join("shiki.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        let parent = dir.parent()?;
+        if parent.as_os_str().is_empty() {
+            return Path::new("shiki.toml")
+                .is_file()
+                .then(|| Path::new(".").to_path_buf());
+        }
+        dir = parent;
+    }
+}
+
+fn stale_wasm_build_target(
+    flags: &[String],
+    stage2_direct: bool,
+) -> Option<(std::path::PathBuf, Option<&Path>)> {
+    if flags.first().map(String::as_str) != Some("build") {
+        return None;
+    }
+    let mut target: Option<&str> = None;
+    let mut output: Option<&str> = None;
+    let mut entry: Option<&str> = None;
+    let mut iter = flags[1..].iter();
+    while let Some(arg) = iter.next() {
+        let value = if takes_value(arg) {
+            iter.next().map(String::as_str)
+        } else {
+            None
+        };
+        match arg.as_str() {
+            "--bindings" | "--emit" | "--save-temps" | "--compiler-host" => return None,
+            "--target" => target = value,
+            "-o" => output = value,
+            s if s.starts_with('-') => {}
+            s if entry.is_none() => entry = Some(s),
+            _ => {}
+        }
+    }
+    if !matches!(target, None | Some("wasm" | "wasip2" | "wasm-gc")) {
+        return None;
+    }
+    let entry_path = entry.map(Path::new);
+    // Match `compiler/cli.shiki:1051,1230` when Stage 2 owns the build: an
+    // explicit `.shiki` path (`!project`) writes a sibling `.wasm` even inside
+    // a package directory. When the host owns the build (preflight for
+    // `--pipeline legacy`, `--offline`, etc.), `main.rs` only treats a file as
+    // belonging to a package when it lives under `<package_root>/src/`
+    // (`owning_package_dir`).
+    let explicit_shiki = entry_path.is_some_and(|p| p.extension().is_some_and(|e| e == "shiki"));
+    let package_root = if explicit_shiki {
+        if stage2_direct {
+            None
+        } else {
+            entry_path.and_then(owning_package_dir)
+        }
+    } else {
+        entry_path.and_then(find_manifest_root)
+    };
+    let dest = wasm_build_destination(entry_path, package_root.as_deref(), output);
+    if dest
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("shiki"))
+        || dest
+            .file_name()
+            .is_some_and(|n| n == "shiki.toml" || n == "shiki.lock")
+    {
+        return None;
+    }
+    if let Some(src) = entry_path
+        && (dest == src
+            || std::fs::canonicalize(&dest)
+                .ok()
+                .zip(std::fs::canonicalize(src).ok())
+                .is_some_and(|(a, b)| a == b))
+    {
+        return None;
+    }
+    Some((dest, entry_path))
+}
+
+fn cleanup_stale_wasm_build_output(flags: &[String], stage2_direct: bool) {
+    if let Some((dest, entry_path)) = stale_wasm_build_target(flags, stage2_direct) {
+        remove_stale_wasm_output(&dest, entry_path);
+    }
+}
 
 // Bound direct WASI compilation by the size of a single function. Expanded
 // literals can create tens of thousands of live IR definitions before the
@@ -407,6 +609,7 @@ pub fn dispatch_member_gpu_build(
 }
 
 pub fn dispatch(args: &[String]) -> Option<ExitCode> {
+    STAGE2_HANDOFF_RECORDED.store(false, Ordering::SeqCst);
     if is_workspace_invocation(args) {
         return None;
     }
@@ -500,7 +703,11 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
                 );
             }
         }
-        return Some(invoke(direct).unwrap_or(ExitCode::FAILURE));
+        let code = invoke(direct).unwrap_or(ExitCode::FAILURE);
+        if code != ExitCode::SUCCESS && code != ExitCode::from(2) {
+            cleanup_stale_wasm_build_output(args, true);
+        }
+        return Some(code);
     }
     let native = args[0] == "build" && flags.windows(2).any(|a| a == ["--target", "native"]);
     // Only the pipeline decides whether the host compiles instead. Tracing
@@ -519,7 +726,15 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     } else {
         Ok(Requested::Auto)
     };
-    let host = env::var("SHIKI_TEST_FORCE_LEGACY_FALLBACK").as_deref() == Ok("1");
+    let wasm_build = args[0] == "build"
+        && matches!(
+            flags
+                .windows(2)
+                .find(|a| a[0] == "--target")
+                .map(|a| a[1].as_str()),
+            None | Some("wasm" | "wasip2" | "wasm-gc")
+        );
+    let host = !wasm_build && env::var("SHIKI_TEST_FORCE_LEGACY_FALLBACK").as_deref() == Ok("1");
     let pipeline = *selected.as_ref().unwrap_or(&Requested::Auto);
     let (request, preflight) = request(args, host, pipeline)?;
     if let Err((opt, value)) = selected {
@@ -538,7 +753,11 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
                 flags.windows(2).any(|a| a == ["--format", "json"]),
             ));
         }
+        shiki_compiler::compiler_host::set_stage2_stale_wasm(
+            stale_wasm_build_target(args, true).map(|(dest, _)| dest),
+        );
         let result = invoke(request);
+        shiki_compiler::compiler_host::set_stage2_stale_wasm(None);
         if result.is_none() {
             // Even an older compiler returning a bare handoff must not
             // silently retry Core lowering in the seed.
@@ -546,13 +765,30 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         }
         return result;
     }
+    shiki_compiler::compiler_host::set_stage2_stale_wasm(
+        stale_wasm_build_target(args, !preflight).map(|(dest, _)| dest),
+    );
     let result = invoke(request);
+    shiki_compiler::compiler_host::set_stage2_stale_wasm(None);
     if preflight {
         // The check is not an attempt to build. The host starts afresh.
         crate::pipeline::route::discard();
-        return result.filter(|code| *code != ExitCode::SUCCESS);
+        let failed = result.filter(|code| *code != ExitCode::SUCCESS);
+        if let Some(code) = failed
+            && code != ExitCode::from(2)
+        {
+            cleanup_stale_wasm_build_output(args, false);
+        }
+        return failed;
+    }
+    if let Some(code) = result
+        && code != ExitCode::SUCCESS
+        && code != ExitCode::from(2)
+    {
+        cleanup_stale_wasm_build_output(args, true);
     }
     if result.is_none() {
+        STAGE2_HANDOFF_RECORDED.store(true, Ordering::SeqCst);
         crate::pipeline::handoff();
     }
     result
@@ -665,7 +901,8 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     if env::var_os("SHIKI_STAGE2_BIN").is_none() && matches!(cmd, "run" | "build") {
         if !host
             && target == Some("wasm")
-            && pipeline == Requested::Auto
+            && (cmd == "build" && pipeline != Requested::Legacy
+                || cmd == "run" && pipeline == Requested::Auto)
             && !policy
             && flags.len() == args.len() - 1
             && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 50_000)
@@ -674,6 +911,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             && let Some(span) = large_wasi_body(&program)
         {
             crate::pipeline::large_function(span, &[(path.to_owned(), text)]);
+            STAGE2_HANDOFF_RECORDED.store(true, Ordering::SeqCst);
             crate::pipeline::handoff();
             return None;
         }
@@ -767,6 +1005,80 @@ mod tests {
             assert!(!preflight, "{line}");
             assert_eq!(args[0], "build");
         }
+    }
+
+    #[test]
+    fn stage2_stale_wasm_target_matches_cli_shiki_output_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("examples")).unwrap();
+        let manifest = root.join("shiki.toml");
+        let main_src = root.join("src/main.shiki");
+        let example_src = root.join("examples/main.shiki");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(&main_src, "fn main() {}\n").unwrap();
+        std::fs::write(&example_src, "fn main() {}\n").unwrap();
+
+        let args = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // Explicit .shiki inside a package writes a sibling .wasm under Stage 2,
+        // and target/main.wasm under host-routed builds only when inside `src/`.
+        let (dest, _) =
+            stale_wasm_build_target(&args(&["build", main_src.to_str().unwrap()]), true).unwrap();
+        assert_eq!(dest, root.join("src/main.wasm"));
+        let (dest, _) = stale_wasm_build_target(
+            &args(&["build", main_src.to_str().unwrap(), "--pipeline", "legacy"]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            dest,
+            std::fs::canonicalize(root)
+                .unwrap()
+                .join("target/main.wasm")
+        );
+
+        // Explicit .shiki outside `src/` (e.g. examples/main.shiki) writes sibling .wasm even when host-routed.
+        let (dest, _) = stale_wasm_build_target(
+            &args(&[
+                "build",
+                example_src.to_str().unwrap(),
+                "--pipeline",
+                "legacy",
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(dest, root.join("examples/main.wasm"));
+
+        // Package directory writes target/main.wasm.
+        let (dest, _) =
+            stale_wasm_build_target(&args(&["build", root.to_str().unwrap()]), true).unwrap();
+        assert_eq!(dest, root.join("target/main.wasm"));
+
+        // Explicit shiki.toml writes target/main.wasm.
+        let (dest, _) =
+            stale_wasm_build_target(&args(&["build", manifest.to_str().unwrap()]), true).unwrap();
+        assert_eq!(dest, root.join("target/main.wasm"));
+
+        // Explicit -o always wins.
+        let custom = root.join("custom.wasm");
+        let (dest, _) = stale_wasm_build_target(
+            &args(&[
+                "build",
+                main_src.to_str().unwrap(),
+                "-o",
+                custom.to_str().unwrap(),
+            ]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(dest, custom);
     }
 
     #[test]

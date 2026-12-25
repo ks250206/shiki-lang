@@ -8,12 +8,16 @@
 //! | Request | Fields | Reply |
 //! | --- | --- | --- |
 //! | `hello` | | protocol, engine, process memory limit |
-//! | `load` | component, granted exports (lines), bytes | |
+//! | `load` | component, granted exports (lines), memory limit, transfer limit, module limit, bytes | |
 //! | `call` | component, call, fuel, microseconds left, export, arguments | result |
 //! | `open` | component, call, fuel, microseconds left, resource limit | |
 //! | `enter` | call, fuel, microseconds left, export, arguments | result |
 //! | `close` | call, fuel, microseconds left | |
 //! | `cancel` | call | none |
+//!
+//! The limits of `load` are those of one policy entry, see [`Limits`]. They hold
+//! for everything that the component does. The helper refuses each limit and
+//! each fuel outside of `1..=` its maximum below.
 //!
 //! A reply starts with `ok`, or is `err`, a kind and a message.
 //!
@@ -21,7 +25,8 @@
 //! instance, `enter` calls a function in it, or drops a resource if the name
 //! has the form `interface#[resource-drop]name`, and `close` ends it. An error
 //! of the kind `refused` leaves the session as it was. Every other error of
-//! the three ends the session without its destructors.
+//! the three ends the session without its destructors, unless the call number,
+//! the fuel or the time was already wrong.
 //!
 //! Values have no type tags. The parent has compared the types with the WIT,
 //! and the helper reads them from the component. Numbers have their WIT width,
@@ -33,7 +38,7 @@
 use std::io::{self, Read, Write};
 
 /// Changes with every incompatible change of this file.
-pub const PROTOCOL: &str = "shiki-component-helper/2";
+pub const PROTOCOL: &str = "shiki-component-helper/3";
 /// The version that Cargo.toml of the helper locks. The parent accepts no
 /// other engine.
 pub const ENGINE: &str = "wasmtime/52.0.1";
@@ -42,9 +47,41 @@ pub const ENGINE: &str = "wasmtime/52.0.1";
 pub const MEMORY: usize = 512 << 20;
 
 pub const FUEL: u64 = 10_000_000;
-pub const MODULE_BYTES: usize = 1 << 20;
-/// Canonical bytes without padding, for all arguments and for the result.
-pub const DATA_BYTES: usize = 64 << 10;
+/// The most fuel of one call, or of the end of a session.
+pub const MAX_FUEL: u64 = 100_000_000_000;
+/// The most resources of one session.
+pub const MAX_RESOURCES: usize = 65_535;
+
+/// What one policy entry allows, apart from fuel and time. All are bytes. ADR
+/// 0378 has the measurements behind the highest values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Each linear memory, and the GC heap.
+    pub memory: usize,
+    /// All arguments of a call, and its result.
+    pub transfer: usize,
+    /// The file.
+    pub module: usize,
+}
+
+impl Limits {
+    /// Of an entry with `"engine": "wasmtime"` that sets none.
+    pub const DEFAULT: Self = Self {
+        memory: 32 << 20,
+        transfer: 64 << 10,
+        module: 1 << 20,
+    };
+    pub const MAX: Self = Self {
+        memory: 256 << 20,
+        transfer: 8 << 20,
+        module: 16 << 20,
+    };
+
+    /// The fields of `load`, in their order.
+    pub fn fields(self) -> [[u8; 8]; 3] {
+        [self.memory, self.transfer, self.module].map(|n| (n as u64).to_le_bytes())
+    }
+}
 
 /// The kind of an error before the guest runs.
 pub const REFUSED: &str = "refused";
@@ -54,10 +91,46 @@ pub const DROP: &str = "[resource-drop]";
 /// Both sides can notice these first, and the caller must not see which did.
 pub const TIMEOUT: &str = "WIT call timed out";
 pub const CANCELLED: &str = "WIT task cancelled";
-pub const TOO_MUCH_DATA: &str = "WIT data exceeds 64 KiB";
 
-/// A module, or four bytes for each of 64 Ki one-byte discriminants.
-const MAX_FRAME: usize = MODULE_BYTES + (1 << 20);
+/// The two directions of `transfer_limit`, which count apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Input,
+    Output,
+}
+
+// Each limit has an error of its own, whichever engine and program meets it.
+
+pub fn too_much_data(side: Side, limit: usize) -> String {
+    let side = match side {
+        Side::Input => "input",
+        Side::Output => "output",
+    };
+    format!("WIT {side} exceeds its transfer limit of {limit} bytes")
+}
+
+pub fn module_too_large(limit: usize) -> String {
+    format!("WIT module exceeds its module limit of {limit} bytes")
+}
+
+pub fn out_of_fuel(limit: u64) -> String {
+    format!("WIT guest used up its fuel of {limit}")
+}
+
+/// `refused` says what the guest asked for.
+pub fn out_of_memory(limit: usize, refused: &str, error: &str) -> String {
+    format!("WIT guest exceeded its memory limit of {limit} bytes ({refused}): {error}")
+}
+
+pub fn refused_growth(bytes: usize) -> String {
+    format!("refused growth to {bytes} bytes")
+}
+
+/// A module, or four bytes for each one-byte discriminant, and the rest.
+const MAX_FRAME: usize = {
+    let (module, data) = (Limits::MAX.module, 4 * Limits::MAX.transfer);
+    (if module > data { module } else { data }) + (1 << 20)
+};
 
 pub fn frame(fields: &[&[u8]]) -> Vec<u8> {
     let size: usize = fields.iter().map(|f| 4 + f.len()).sum();

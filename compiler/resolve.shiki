@@ -1665,7 +1665,7 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
   if ["Channel", "Atomic"].contains(text) && count == 0 {
     return Ok(Ty.TyNamed(text, [if text == "Atomic" { Ty.TyInt } else { Ty.TyString }]))
   }
-  if count == 0 && ["Mutex", "Semaphore", "DbTransaction", "HttpClient", "HttpServer", "HttpExchange", "GcHeap", "GcRoot", "GcWeak", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "FileReader", "FileWriter", "FileLines", "CsvRecords", "ByteBuffer", "Stdin", "Stdout", "Stderr", "UdpSocket", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata", "Platform"].contains(text) {
+  if count == 0 && ["Mutex", "Semaphore", "DbTransaction", "HttpClient", "HttpServer", "HttpExchange", "GcHeap", "GcRoot", "GcWeak", "WebSocket", "WebSocketMessages", "TcpStream", "TcpChunks", "TcpListener", "FileReader", "FileWriter", "FileLines", "CsvRecords", "ByteBuffer", "Stdin", "Stdout", "Stderr", "UdpSocket", "AiStream", "SerialPort", "ProcessOutput", "FileMetadata", "Platform"].contains(text) {
     return Ok(types.named(text, []))
   }
   let unknown = problem("SHK-N001", site, "unknown type '" + text + "'")

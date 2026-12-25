@@ -13,7 +13,7 @@ pub mod spawning;
 mod wire;
 pub mod wit_schema;
 
-pub use data::{RAW_BYTES, Type};
+pub use data::Type;
 pub use helper::{Owner, Sessions};
 pub use interface::Interface;
 use serde::Deserialize;
@@ -61,6 +61,9 @@ pub struct Grant {
     module: PathBuf,
     exports: Vec<String>,
     engine: Engine,
+    limits: wire::Limits,
+    /// For each call.
+    fuel: u64,
 }
 
 /// ADR 0364 section 7. Neither engine is a fallback for the other.
@@ -68,7 +71,6 @@ enum Engine {
     Wasmi,
     Wasmtime {
         helper: Option<PathBuf>,
-        fuel: u64,
         /// Both are 0 without an entry in the policy. A session needs both.
         max_sessions: usize,
         max_resources: u32,
@@ -86,6 +88,9 @@ struct Entry {
     engine: EngineName,
     helper: Option<PathBuf>,
     fuel: Option<u64>,
+    memory_limit: Option<u64>,
+    transfer_limit: Option<u64>,
+    module_limit: Option<u64>,
     max_sessions: Option<u64>,
     max_resources: Option<u64>,
 }
@@ -98,19 +103,43 @@ enum EngineName {
     Wasmtime,
 }
 
-const MAX_FUEL: u64 = 100_000_000_000;
+/// The Wasmi path has accepted this since before the other engine.
+const WASMI_MODULE: usize = 4 << 20;
 /// Every session has a process.
 const MAX_SESSIONS: u64 = 32;
-const MAX_RESOURCES: u64 = 65_535;
 
 impl TryFrom<Entry> for Grant {
     type Error = String;
     fn try_from(e: Entry) -> std::result::Result<Self, String> {
+        let within = |name: &str, value: Option<u64>, default: u64, max: u64| {
+            let value = value.unwrap_or(default);
+            if !(1..=max).contains(&value) {
+                return Err(format!("expected '{name}' of a WIT module in 1..={max}"));
+            }
+            Ok(value)
+        };
+        let bytes = |name, value, default: usize, max: usize| {
+            within(name, value, default as u64, max as u64).map(|n| n as usize)
+        };
+        let (default, max) = (wire::Limits::DEFAULT, wire::Limits::MAX);
+        let module = match e.engine {
+            EngineName::Wasmi => WASMI_MODULE,
+            EngineName::Wasmtime => default.module,
+        };
+        let limits = wire::Limits {
+            memory: bytes("memory_limit", e.memory_limit, default.memory, max.memory)?,
+            transfer: bytes(
+                "transfer_limit",
+                e.transfer_limit,
+                default.transfer,
+                max.transfer,
+            )?,
+            module: bytes("module_limit", e.module_limit, module, max.module)?,
+        };
+        let fuel = within("fuel", e.fuel, wire::FUEL, wire::MAX_FUEL)?;
         let engine = match e.engine {
-            EngineName::Wasmi if e.helper.is_some() || e.fuel.is_some() => {
-                return Err(
-                    "'helper' and 'fuel' of a WIT module need \"engine\": \"wasmtime\"".into(),
-                );
+            EngineName::Wasmi if e.helper.is_some() => {
+                return Err("'helper' of a WIT module needs \"engine\": \"wasmtime\"".into());
             }
             EngineName::Wasmi if e.max_sessions.is_some() || e.max_resources.is_some() => {
                 return Err("'max_sessions' and 'max_resources' of a WIT module need \"engine\": \"wasmtime\"".into());
@@ -128,19 +157,18 @@ impl TryFrom<Entry> for Grant {
                 {
                     return Err("'helper' of a WIT module must not contain '..'".into());
                 }
-                let fuel = e.fuel.unwrap_or(wire::FUEL);
-                if !(1..=MAX_FUEL).contains(&fuel) {
-                    return Err(format!("expected 'fuel' of a WIT module in 1..={MAX_FUEL}"));
-                }
                 let count = |name: &str, value: Option<u64>, max: u64| match value.unwrap_or(0) {
                     n if n <= max => Ok(n),
                     _ => Err(format!("expected '{name}' of a WIT module in 0..={max}")),
                 };
                 Engine::Wasmtime {
                     helper: e.helper,
-                    fuel,
                     max_sessions: count("max_sessions", e.max_sessions, MAX_SESSIONS)? as usize,
-                    max_resources: count("max_resources", e.max_resources, MAX_RESOURCES)? as u32,
+                    max_resources: count(
+                        "max_resources",
+                        e.max_resources,
+                        wire::MAX_RESOURCES as u64,
+                    )? as u32,
                 }
             }
         };
@@ -149,6 +177,8 @@ impl TryFrom<Entry> for Grant {
             module: e.module,
             exports: e.exports,
             engine,
+            limits,
+            fuel,
         })
     }
 }
@@ -195,6 +225,11 @@ impl Grant {
     pub fn resolve(&mut self, base: &Path) {
         self.interface = base.join(&self.interface);
         self.module = base.join(&self.module);
+    }
+
+    /// The caller may leave out what follows this many bytes of arguments.
+    pub fn raw_bytes(&self) -> usize {
+        data::raw_bytes(self.limits.transfer)
     }
 
     /// The result as the bytes of data.rs, or nothing for `Wit.call_unit`.
@@ -254,26 +289,34 @@ impl Grant {
                 args: &call.args[data::SESSION_BYTES..],
                 ..*call
             };
-            let input = data::encode(f, &rest, Some(handle))?;
+            let limit = self.limits.transfer;
+            let input = data::encode(f, &rest, Some(handle), limit)?;
             let output =
                 sessions
                     .table
                     .enter(control, deadline, (handle, &live), &f.name, &input)?;
-            return data::decode(f, call.result, &output, Some(handle));
+            return data::decode(f, call.result, &output, Some(handle), limit);
         }
         if f.uses_resources() {
             return Err(format!("WIT function '{}' needs a session", f.name).into());
         }
         check_types(f, call.params, call.result)?;
-        let Engine::Wasmtime { helper, fuel, .. } = &self.engine else {
-            let bytes = read(&self.module, 4 * 1024 * 1024)?;
-            return runtime::run(control, &bytes, &contract.interface, f, call);
+        let limits = self.limits;
+        let Engine::Wasmtime { helper, .. } = &self.engine else {
+            let bytes = read(&self.module, limits.module)?;
+            let bounds = runtime::Bounds {
+                control,
+                deadline,
+                limits,
+                fuel: self.fuel,
+            };
+            return runtime::run(&bounds, &bytes, &contract.interface, f, call);
         };
-        let input = data::encode(f, call, None)?;
+        let input = data::encode(f, call, None, limits.transfer)?;
         let (path, name, types_of) = (self.module.clone(), f.name.clone(), sessions.types());
         let checked = contract.clone();
         let bytes = helper::within(control, deadline, move || {
-            let bytes = read(&path, wire::MODULE_BYTES)?;
+            let bytes = read(&path, limits.module)?;
             checked.conform(&*types_of.get(&bytes)?, &name)?;
             Ok(bytes)
         })?;
@@ -286,10 +329,11 @@ impl Grant {
                 exports: &self.exports,
                 export: &f.name,
                 args: &input,
-                fuel: *fuel,
+                limits,
+                fuel: self.fuel,
             },
         )?;
-        data::decode(f, call.result, &output, None)
+        data::decode(f, call.result, &output, None, limits.transfer)
     }
 
     /// The policy key is a canonical world ID, so it also selects the world.
@@ -322,7 +366,6 @@ impl Grant {
     ) -> Result<Vec<u8>> {
         let Engine::Wasmtime {
             helper,
-            fuel,
             max_sessions: max_sessions @ 1..,
             max_resources: max_resources @ 1..,
         } = &self.engine
@@ -333,9 +376,9 @@ impl Grant {
             return Err(data::mismatch());
         };
         let contract = self.contract(control, deadline, call.world)?;
-        let (path, types_of) = (self.module.clone(), sessions.types());
+        let (path, types_of, limits) = (self.module.clone(), sessions.types(), self.limits);
         let (bytes, component) = helper::within(control, deadline, move || {
-            let bytes = read(&path, wire::MODULE_BYTES)?;
+            let bytes = read(&path, limits.module)?;
             let types = types_of.get(&bytes)?;
             Ok((bytes, types))
         })?;
@@ -343,14 +386,15 @@ impl Grant {
             world: call.world,
             contract,
             component,
-            fuel: *fuel,
+            fuel: self.fuel,
             max_sessions: *max_sessions,
         };
         let start = helper::Start {
             helper: helper.as_deref(),
             component: &bytes,
             exports: &self.exports,
-            fuel: *fuel,
+            limits,
+            fuel: self.fuel,
             max_resources: *max_resources,
         };
         let handle = sessions.table.open(control, deadline, opening, || {
@@ -367,7 +411,7 @@ pub struct Call<'a> {
     pub function: &'a str,
     pub params: &'a [Type],
     pub result: Option<&'a Type>,
-    /// At least the first [`RAW_BYTES`] of all arguments.
+    /// At least the first [`Grant::raw_bytes`] of all arguments.
     pub args: &'a [u8],
 }
 
@@ -386,7 +430,7 @@ fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     file.take(max as u64 + 1).read_to_end(&mut data)?;
     if data.len() > max {
-        return Err("WIT file too large".into());
+        return Err(wire::module_too_large(max).into());
     }
     Ok(data)
 }

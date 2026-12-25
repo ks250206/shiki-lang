@@ -258,7 +258,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
         }
         Some(path) if !Path::new(path).is_dir() => {
             if cmd == "lint"
-                && let Some(root) = owning_package_dir(Path::new(path))
+                && let Some(root) = frontend::owning_package_dir(Path::new(path))
             {
                 match package::resolve_file(&root, Path::new(path), &opts.pkg_opts, "lint") {
                     Ok(project) => vec![project],
@@ -598,7 +598,7 @@ fn modules(
             std::collections::HashMap::new();
         let mut projects = Vec::with_capacity(files.len());
         for f in files {
-            if let Some(root) = owning_package_dir(&f) {
+            if let Some(root) = frontend::owning_package_dir(&f) {
                 let template = match cache.get(&root) {
                     Some(p) => p,
                     None => {
@@ -746,7 +746,7 @@ fn explain(code: &str) -> Option<&'static str> {
             "The compiler generated invalid code. Report the whole message with the program; no other backend is tried in its place."
         }
         "SHK-B007" => {
-            "Drop --pipeline legacy or SHIKI_PIPELINE=legacy. A native build then compiles the whole program, and reports SHK-B001 at what it cannot compile. shiki run uses the interpreter."
+            "Drop --pipeline legacy or SHIKI_PIPELINE=legacy. Native and WASI (`--target wasm`) builds then compile directly, and report SHK-B001 at what they cannot compile. shiki run uses the interpreter."
         }
         "SHK-B003" => "Check the compatibility baseline and reported differences.",
         "SHK-W001" => "Remove unused parameters or prefix intentionally unused names with _.",
@@ -1513,7 +1513,7 @@ fn dead_functions(p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
         if n.public
             || f.test
             || f.ghost
-            || f.extern_c
+            || shiki_interpreter::is_c_import(f)
             || n.span.file != 0
             || n.span.is_synthetic()
             || n.span.start >= n.span.end

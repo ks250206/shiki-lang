@@ -31,6 +31,7 @@
     "std.exact": "crates/shiki-cli/tests/fixtures/native_basic/exact.shiki",
     "std.expr": "tests/native-std/expr.shiki",
     "std.fft": "tests/science/fft.shiki",
+    "std.ffi": "tests/wasm-matrix/std/ffi.shiki",
     "std.fs": "tests/native-std/host.shiki",
     "std.fsm": "crates/shiki-cli/tests/wasmgc/std/fsm.shiki",
     "std.geo": "tests/native-std/geo.shiki",
@@ -224,7 +225,7 @@
       "diagnostic": "auto: built",
       "native": {
         "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.10.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
         "stderr": ""
       }
     },
@@ -236,7 +237,7 @@
       "diagnostic": "auto: built",
       "native": {
         "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.10.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
         "stderr": ""
       }
     },
@@ -248,7 +249,7 @@
       "diagnostic": "auto: built",
       "native": {
         "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.10.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
         "stderr": ""
       }
     },
@@ -272,7 +273,7 @@
       "diagnostic": "auto: built",
       "native": {
         "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.10.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
         "stderr": ""
       }
     },
@@ -284,7 +285,7 @@
       "diagnostic": "auto: built",
       "native": {
         "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.9.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
+        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.10.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
         "stderr": ""
       }
     },

@@ -16,6 +16,7 @@ pub(super) struct Services {
     tcp: bool,
     udp: bool,
     dns: bool,
+    operation: Option<String>,
 }
 
 impl Services {
@@ -30,10 +31,30 @@ impl Services {
                     }
                     match item.name {
                         "shiki_incoming" => services.proxy = true,
-                        s if s.starts_with("shiki_Http.") => services.http = true,
-                        s if s.starts_with("shiki_Tcp.") => services.tcp = true,
-                        s if s.starts_with("shiki_Udp.") => services.udp = true,
-                        "shiki_Dns.resolve" => services.dns = true,
+                        s if s.starts_with("shiki_Http.") => {
+                            services.http = true;
+                            services
+                                .operation
+                                .get_or_insert_with(|| s.trim_start_matches("shiki_").to_owned());
+                        }
+                        s if s.starts_with("shiki_Tcp.") => {
+                            services.tcp = true;
+                            services
+                                .operation
+                                .get_or_insert_with(|| s.trim_start_matches("shiki_").to_owned());
+                        }
+                        s if s.starts_with("shiki_Udp.") => {
+                            services.udp = true;
+                            services
+                                .operation
+                                .get_or_insert_with(|| s.trim_start_matches("shiki_").to_owned());
+                        }
+                        "shiki_Dns.resolve" => {
+                            services.dns = true;
+                            services
+                                .operation
+                                .get_or_insert_with(|| "Dns.resolve".to_owned());
+                        }
                         _ => (),
                     }
                 }
@@ -41,6 +62,10 @@ impl Services {
             }
         }
         Ok(services)
+    }
+
+    pub(super) fn operation(&self) -> Option<&str> {
+        self.operation.as_deref()
     }
 
     pub(super) fn world(&self) -> &'static str {

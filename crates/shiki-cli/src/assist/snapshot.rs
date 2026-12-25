@@ -30,7 +30,7 @@ impl Snapshot {
     ) -> Result<Self> {
         let mut names = vec![ENTRY.to_owned()];
         let mut sources = BTreeMap::from([(ENTRY.to_owned(), source.to_owned())]);
-        let program = load_package(
+        let mut program = load_package(
             source,
             |_, module| (0, module.into()),
             |_, module, id| {
@@ -42,6 +42,7 @@ impl Snapshot {
             },
         )
         .map_err(|e| located(&names, e))?;
+        shiki_interpreter::c_import::prepare(&mut program);
         let holes = inspect(&program).map_err(|e| located(&names, e))?;
         Ok(Self {
             names,
@@ -154,13 +155,14 @@ impl Snapshot {
                 .unwrap()
                 .replace_range(span.start..span.end, &expr);
         }
-        let program = load(&self.sources[ENTRY], |name, _| {
+        let mut program = load(&self.sources[ENTRY], |name, _| {
             self.sources
                 .get(name)
                 .cloned()
                 .ok_or_else(|| io::ErrorKind::NotFound.into())
         })
         .map_err(|e| located(&self.names, e))?;
+        shiki_interpreter::c_import::prepare(&mut program);
         check(&program).map_err(|e| located(&self.names, e))?;
         if single {
             let source = &self.sources[ENTRY];

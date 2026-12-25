@@ -153,6 +153,8 @@ async fn fetch_example() -> Result[String, String] effects { Async, Clock, Netwo
 - ステータスは 200〜599 です。204、205、304 の本文は空にします。ヘッダーは UTF-8 で 100 個まで、ヘッダー全体は 64 KiB までです。本文の上限はポリシーの `body_limit`（1 バイト〜1 MiB）で決まり、サーバーの受信と送信、クライアントの送信に使います。指定しない場合、サーバーの受信本文は `receive_limit`（既定 64 KiB）、送信本文は 64 KiB です。上限を超える要求は 413、送信できない大きさの応答は 500 になります。Host や Content-Length など、接続と転送に関わるヘッダーは処理系が設定します。
 - `listen` だけを指定した場合の待受はループバックに限ります。ほかの端末から接続するには [`http_clients` で接続元の範囲を指定](../concurrency/)します。サーバーあたり同時 32 接続、HTTP/2 は 1 接続あたり 16 ストリーム、処理中 64 件、受信キュー 32 件が上限です。
 
+- 大きな本文や、少しずつ届くイベントには[ストリーミング](../http-streaming/)を使います。本文をメモリにまとめないので、1 MiB を超えるファイルも送受信できます。
+
 同じサーバーは `shiki build --target native --pipeline core` で[単体の実行ファイル](../build/)にもなります。
 
 [通信 API の対応表](../../reference/http/)・[WebSocket](../websocket/)

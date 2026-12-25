@@ -318,7 +318,7 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 | `SHK-R001`–`R012` | Runtime traps: overflow, div-by-zero, assertions/contracts, call/value depth (`R005`), I/O, index bounds and missing Map keys in updates (`R007`), task cancellation, `Err`/`None` from `main` (`R011`), `panic`/`todo`/`unreachable` (`R012`) |
 | `SHK-B001`–`B005` | Backend unsupported ops, toolchain errors, compat diffs, `--explain` direct-path (`B004`) and copy-elision (`B005`) notes |
 | `SHK-B006` | Internal compiler error: the Core verifier rejected generated code. The message names the function, value and rule. Never handed to another pipeline, also under `--pipeline auto` |
-| `SHK-B007` | Warning: a native build with the deprecated `--pipeline legacy` (or `SHIKI_PIPELINE=legacy`), which bundles the interpreter. See [Build](../../guide/build/#bundling-the-interpreter-is-deprecated) |
+| `SHK-B007` | Warning: a native or WASI Preview 1 (`--target wasm`, including omitted `--target`) build with the deprecated `--pipeline legacy` (or `SHIKI_PIPELINE=legacy`), which bundles the interpreter and source. See [Build](../../guide/build/#bundling-the-interpreter-is-deprecated) |
 | `SHK-W001`–`W010` | `shiki lint` warnings |
 
 ## Exit Codes & Environment Variables

@@ -220,8 +220,8 @@ def route_problems(build, event):
         problems.append(f"route record: {event_names(event)} cannot lead to route {route!r}")
     if any(e in events[:i] for i, e in enumerate(events)):
         problems.append("route record: duplicate event")
-    if route == "legacy_fallback" and asked != "auto":
-        problems.append(f"route record: --pipeline {asked} may not fall back")
+    if route == "legacy_fallback":
+        problems.append(f"route record: --pipeline {asked} may not fall back (ADR 0373)")
     fields = dict(
         handoff={"from": "stage2", "to": "host"}, fallback=dict(to="bundled_runner", permittedBy="auto"),
         adapter_attached=dict(adapter="wasi_snapshot_preview1", world=build["world"]),
@@ -282,15 +282,12 @@ def observe(build):
 
 
 def pair_problems(core, auto, event, other):
-    """`auto` differs from `core` in one way: it may bundle the interpreter
-    after the same rejections."""
+    """Under ADR 0373, `auto` never falls back to the bundled interpreter and
+    must match `core` on route, exit status, and artifact."""
     if not event or not other:
         return []
     if other["actualRoute"] == "legacy_fallback":
-        names = [e["event"] for e in other["events"]]
-        shared = other["events"][:names.index("fallback")] if "fallback" in names else None
-        same = event["actualRoute"] == "unsupported" and event["events"] == shared
-        return [] if same else ["auto fell back, but core did not refuse the program for the same reasons"]
+        return ["auto fell back to bundled interpreter (forbidden by ADR 0373)"]
     problems = []
     asked = dict(requestedPipeline=None, requestedRoute=None)
     if event | asked != other | asked:
@@ -382,8 +379,8 @@ def outcome_problems(value, pipeline, case, target):
         return [f"events are {events}, but their producers can only be {want}"]
     if ("adapter_attached" in names) != (names[-1] == "output" and KINDS[target] == "component"):
         return ["only a published wasip2 component has an adapter"]
-    if route == "legacy_fallback" and pipeline == "core":
-        return ["core may not fall back"]
+    if route == "legacy_fallback":
+        return [f"{pipeline} may not fall back (ADR 0373)"]
     places = [i for i, n in enumerate(names) if n in REJECTIONS]
     if not isinstance(rejections, list) or len(rejections) != len(places):
         return [f"rejections must list the {len(places)} of its events"]

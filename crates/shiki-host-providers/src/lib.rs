@@ -31,6 +31,8 @@ mod http;
 #[cfg(feature = "https")]
 mod https;
 #[cfg(feature = "net")]
+mod listener;
+#[cfg(feature = "net")]
 mod net;
 #[cfg(any(feature = "net", feature = "sql", feature = "serial"))]
 #[doc(hidden)]

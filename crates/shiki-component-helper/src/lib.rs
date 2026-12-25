@@ -28,6 +28,7 @@ use wasmtime::{
 };
 
 pub use wire::ENGINE;
+use wire::Side;
 
 #[derive(Debug, Clone)]
 pub struct Failure {
@@ -73,15 +74,24 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
+        wire::Limits::DEFAULT.into()
+    }
+}
+
+/// The part of `store_bytes` above `memory_bytes` that no policy raises.
+const MORE_STORE: usize = 32 << 20;
+
+impl From<wire::Limits> for Limits {
+    fn from(grant: wire::Limits) -> Self {
         Self {
-            memory_bytes: 32 << 20,
-            store_bytes: 64 << 20,
+            memory_bytes: grant.memory,
+            store_bytes: grant.memory + grant.memory.min(MORE_STORE),
             table_elements: 4096,
             instances: 32,
             memories: 8,
             tables: 8,
-            data_bytes: wire::DATA_BYTES,
-            module_bytes: wire::MODULE_BYTES,
+            data_bytes: grant.transfer,
+            module_bytes: grant.module,
             wasm_stack: 512 << 10,
         }
     }
@@ -111,7 +121,8 @@ impl Default for Options {
 struct Usage {
     limits: Limits,
     total: usize,
-    refused: Option<usize>,
+    /// Why this refused to give memory.
+    refused: Option<String>,
 }
 
 impl ResourceLimiter for Usage {
@@ -122,15 +133,21 @@ impl ResourceLimiter for Usage {
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
         let total = self.total.saturating_add(desired.saturating_sub(current));
-        let ok = desired <= self.limits.memory_bytes
-            && total <= self.limits.store_bytes
-            && maximum.is_none_or(|m| desired <= m);
+        if desired > self.limits.memory_bytes {
+            self.refused = Some(wire::refused_growth(desired));
+            return Ok(false);
+        }
+        if total > self.limits.store_bytes {
+            let all = self.limits.store_bytes;
+            self.refused = Some(format!("all memories together may have {all} bytes"));
+            return Ok(false);
+        }
+        // The guest chose `maximum` itself.
+        let ok = maximum.is_none_or(|m| desired <= m);
         // An allowed growth that then fails in the OS stays counted. That errs
         // on the strict side and the store lives for one call.
         if ok {
             self.total = total
-        } else {
-            self.refused = Some(desired)
         }
         Ok(ok)
     }
@@ -266,19 +283,29 @@ impl Canceller {
     }
 }
 
+/// The engine under the limits of one policy entry.
+#[derive(Clone)]
 pub struct Runtime {
     engine: Engine,
     pub options: Options,
     pub canceller: Canceller,
-    watcher: Option<JoinHandle<()>>,
+    _watcher: Arc<Watcher>,
 }
 
-impl Drop for Runtime {
+/// Ends its thread with the last [`Runtime`] of the engine.
+struct Watcher(Canceller, Option<JoinHandle<()>>);
+
+impl Drop for Watcher {
     fn drop(&mut self) {
-        self.canceller.close();
-        let _ = self.watcher.take().map(JoinHandle::join);
+        self.0.close();
+        let _ = self.1.take().map(JoinHandle::join);
     }
 }
+
+/// The most that a result may take while it is lifted, however high
+/// `transfer_limit` is. The arguments take as much, and [`process::MEMORY`]
+/// has to hold both and the guest.
+const LIFTED: usize = 256 << 20;
 
 /// One request.
 pub struct Call<'a> {
@@ -329,8 +356,9 @@ impl Runtime {
             .cranelift_opt_level(OptLevel::Speed)
             // Fuel charged for data segments otherwise differs between hosts.
             .memory_init_cow(false)
-            // Reserve what the limits allow, not 4 GiB for each memory.
-            .memory_reservation(options.limits.memory_bytes as u64)
+            // Reserve what a policy can allow, not 4 GiB for each memory. A
+            // larger memory would move, and need room for both copies.
+            .memory_reservation(wire::Limits::MAX.memory as u64)
             .memory_reservation_for_growth(0)
             .gc_heap_initial_size(options.gc_initial)
             // Failure texts must not depend on code offsets.
@@ -338,13 +366,20 @@ impl Runtime {
         let engine = Engine::new(&c)?;
         let canceller = Canceller::new(engine.clone());
         let timer = canceller.clone();
-        let watcher = Some(std::thread::spawn(move || timer.watch()));
+        let thread = std::thread::spawn(move || timer.watch());
         Ok(Self {
             engine,
             options,
+            _watcher: Arc::new(Watcher(canceller.clone(), Some(thread))),
             canceller,
-            watcher,
         })
+    }
+
+    /// The same engine and calls for a component with other limits.
+    pub fn with_limits(&self, limits: wire::Limits) -> Self {
+        let mut runtime = self.clone();
+        runtime.options.limits = limits.into();
+        runtime
     }
 
     pub fn check(&self, bytes: &[u8]) -> Result<(), Failure> {
@@ -383,17 +418,17 @@ impl Runtime {
             .map_err(|e| Failure::new("internal", e.to_string()))?;
         // Bounds what the host allocates while lifting, before we can measure.
         // The unit is host bytes: a one-byte record field costs over 64.
-        let limits_host = self.options.limits.data_bytes.saturating_mul(256);
-        store.set_hostcall_fuel(limits_host);
+        let limits = &self.options.limits;
+        store.set_hostcall_fuel(limits.data_bytes.saturating_mul(256).min(LIFTED));
         store.data_mut().refused = None;
         self.canceller.begin(bounds.number, bounds.timeout)?;
         let result = step(store);
         let stop = self.canceller.end();
-        let refused = store.data().refused;
+        let refused = store.data_mut().refused.take();
         match (stop, result) {
             // A result that arrives with the deadline is not delivered.
             (Some(stop), _) => Err(stop.into()),
-            (None, Err(e)) => Err(classify(e, refused, bounds.fuel)),
+            (None, Err(e)) => Err(classify(e, refused, bounds.fuel, limits)),
             (None, Ok(v)) => Ok(v),
         }
     }
@@ -486,7 +521,11 @@ impl Runtime {
         };
         let own = Codec::new(Type::Own(ty));
         let value = own
-            .decode(&mut args, &mut Budget(limit), &mut handles)
+            .decode(
+                &mut args,
+                &mut Budget::new(Side::Input, limit),
+                &mut handles,
+            )
             .map_err(|e| refused(e.message))?;
         session::transfer(&mut handles)?;
         let Val::Resource(resource) = value else {
@@ -580,7 +619,7 @@ fn invoke(
     mut handles: Handles<'_>,
 ) -> wasmtime::Result<Vec<u8>> {
     let ty = func.ty(&*store);
-    let mut budget = Budget(limit);
+    let mut budget = Budget::new(Side::Input, limit);
     let mut values = Vec::new();
     // Nothing has run in the session so far.
     let session = handles.table.is_some();
@@ -608,7 +647,7 @@ fn invoke(
         }
     }
     let mut out = Vec::new();
-    let mut budget = Budget(limit);
+    let mut budget = Budget::new(Side::Output, limit);
     for (ty, v) in ty.results().zip(&results) {
         Codec::new(ty)
             .encode(v, &mut out, &mut budget, &mut handles)
@@ -617,23 +656,29 @@ fn invoke(
     Ok(out)
 }
 
-fn classify(e: wasmtime::Error, refused: Option<usize>, fuel: u64) -> Failure {
+/// A guest usually traps after a growth that was refused. The error then names
+/// the limit and the trap, whichever kind of memory it was.
+fn classify(e: wasmtime::Error, refused: Option<String>, fuel: u64, limits: &Limits) -> Failure {
     if let Some(Tagged(f)) = e.downcast_ref() {
         return f.clone();
     }
-    let note = refused
-        .map(|n| format!(" (refused growth to {n} bytes)"))
-        .unwrap_or_default();
-    let (kind, message) = match e.downcast_ref::<Trap>() {
-        Some(Trap::OutOfFuel) => ("fuel", format!("WIT guest used up its fuel of {fuel}")),
-        Some(Trap::StackOverflow) => ("stack", "WIT guest used up its call stack".into()),
-        Some(Trap::HostcallFuelExhausted) => ("data", wire::TOO_MUCH_DATA.into()),
-        Some(_) => ("trap", format!("WIT guest trapped: {e:#}{note}")),
-        None if refused.is_some() => (
-            "memory",
-            format!("WIT guest exceeded its memory limit: {e:#}{note}"),
+    let (kind, message) = match (e.downcast_ref::<Trap>(), refused) {
+        (Some(Trap::OutOfFuel), _) => ("fuel", wire::out_of_fuel(fuel)),
+        (Some(Trap::StackOverflow), _) => ("stack", "WIT guest used up its call stack".into()),
+        (Some(Trap::HostcallFuelExhausted), _) => (
+            "data",
+            if limits.data_bytes.saturating_mul(256) > LIFTED {
+                format!("WIT output needs more than {LIFTED} bytes in the component helper")
+            } else {
+                wire::too_much_data(Side::Output, limits.data_bytes)
+            },
         ),
-        None => ("guest", format!("WIT guest failed: {e:#}")),
+        (_, Some(refused)) => (
+            "memory",
+            wire::out_of_memory(limits.memory_bytes, &refused, &format!("{e:#}")),
+        ),
+        (Some(_), None) => ("trap", format!("WIT guest trapped: {e:#}")),
+        (None, None) => ("guest", format!("WIT guest failed: {e:#}")),
     };
     Failure::new(kind, message)
 }
@@ -674,8 +719,15 @@ mod tests {
     fn dropping_a_runtime_ends_its_watcher() {
         let r = Runtime::new(Options::default()).unwrap();
         let state = Arc::downgrade(&r.canceller.state);
-        assert_eq!(state.strong_count(), 2, "the runtime and its watcher");
+        assert_eq!(
+            state.strong_count(),
+            3,
+            "the runtime, its watcher, a thread"
+        );
+        let other = r.with_limits(wire::Limits::MAX);
         drop(r);
+        assert_eq!(state.strong_count(), 3, "the engine is still in use");
+        drop(other);
         assert_eq!(state.strong_count(), 0);
     }
 }

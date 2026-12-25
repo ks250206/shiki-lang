@@ -112,6 +112,7 @@ pub fn intrinsic_compute_atanh(x: F64) -> F64 { 0.0 }
 pub fn intrinsic_compute_exp2(x: F64) -> F64 { 0.0 }
 pub fn intrinsic_compute_log(x: F64, y: F64) -> F64 { 0.0 }
 pub fn intrinsic_compute_fma(x: F64, y: F64, z: F64) -> F64 { 0.0 }
+pub fn intrinsic_compute_eq_ignore_case(a: String, b: String) -> Bool { false }
 // The carrier of a fixed-width value from its two's-complement words, and
 // back. The high word of a type of at most 64 bits repeats the sign.
 pub fn intrinsic_fixed_join[T](high: Int, low: Int, witness: T) -> T { witness }
@@ -345,8 +346,8 @@ fn next_match(s: String, p: String, at: Int) -> Int {
   if at < 0 { 0 } else if at >= s.byte_len() { -1 } else { next_boundary(s, at) }
 }
 
-pub fn string_replacen(s: String, from: String, to: String, n: Int) -> WgOr[String] {
-  if n < 0 { return count_error("replacen") }
+fn replace_bounded(s: String, from: String, to: String, n: Int, op: String) -> WgOr[String] {
+  let len = s.byte_len()
   let m = from.byte_len()
   let mut count = 0
   let mut at = if n > 0 { next_match(s, from, -1) } else { -1 }
@@ -354,7 +355,13 @@ pub fn string_replacen(s: String, from: String, to: String, n: Int) -> WgOr[Stri
     count += 1
     at = if count < n { next_match(s, from, at) } else { -1 }
   }
-  if s.byte_len() + count * (to.byte_len() - m) > 1048576 { return WgFail("SHK-R007 invalid string count or output exceeds 1 MiB") }
+  let grow = to.byte_len() - m
+  // Divide the room that is left: `count * grow` can overflow.
+  let over = if grow > 0 { len > 1048576 || count > (1048576 - len) / grow } else { len + count * grow > 1048576 }
+  if over {
+    let size = if grow > 0 { replaced_size(len, count, grow) } else { int_to_string(len + count * grow) }
+    return WgFail("SHK-R007 String." + op + " output is " + size + " bytes, over the limit of 1048576 bytes (1 MiB)")
+  }
   // Collect short pieces first, so a long result is not copied per match.
   let mut out = ""
   let mut piece = ""
@@ -369,7 +376,16 @@ pub fn string_replacen(s: String, from: String, to: String, n: Int) -> WgOr[Stri
       piece = ""
     }
   }
-  WgOk(out + piece + slice(s, last, s.byte_len()))
+  WgOk(out + piece + slice(s, last, len))
+}
+
+pub fn string_replace(s: String, from: String, to: String) -> WgOr[String] {
+  replace_bounded(s, from, to, s.byte_len() + 1, "replace")
+}
+
+pub fn string_replacen(s: String, from: String, to: String, n: Int) -> WgOr[String] {
+  if n < 0 { return count_error("replacen") }
+  replace_bounded(s, from, to, n, "replacen")
 }
 
 pub fn string_splitn(s: String, n: Int, sep: String) -> WgOr[Array[String]] {
@@ -397,7 +413,7 @@ pub fn string_rsplit(s: String, sep: String) -> Array[String] {
   out
 }
 
-pub fn string_eq_ignore_case(a: String, b: String) -> Bool { intrinsic_str_lower(a) == intrinsic_str_lower(b) }
+pub fn string_eq_ignore_case(a: String, b: String) -> Bool { intrinsic_compute_eq_ignore_case(a, b) }
 
 // Pad with whole copies of `pattern` and one cut copy, counted in scalars.
 pub fn string_pad_start_text(s: String, width: Int, pattern: String) -> WgOr[String] {
@@ -610,7 +626,7 @@ pub fn format_float(x: F64, text: String, width: Int, precision: Int) -> Option[
   let body = match kind {
     102 => intrinsic_f64_fixed(x, digits),
     101 => intrinsic_f64_exp_fixed(x, digits),
-    69 => string_replace(intrinsic_f64_exp_fixed(x, digits), "e", "E"),
+    69 => ascii_upper(intrinsic_f64_exp_fixed(x, digits)),
     103 => general_text(x, spec.precision, false, spec.alternate),
     71 => general_text(x, spec.precision, true, spec.alternate),
     63 => return write_field(spec, false, intrinsic_f64_text(x)),

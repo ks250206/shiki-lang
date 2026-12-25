@@ -760,9 +760,19 @@ fn unavailable_operations_are_positioned() {
                 "no system temporary directory",
             ),
             ("FileSystem", r#"Fs.lines("f", "utf-16le")"#, "UTF-8 only"),
+            (
+                "FileSystem",
+                r#"Fs.write_at("f", 0, [1])"#,
+                "random file access is not implemented on WASI",
+            ),
+            (
+                "Console",
+                r#"Compress.open_reader(await Io.stdin()?, "gzip", [1])"#,
+                "streaming compression and archives are not implemented on WASI",
+            ),
         ] {
             let source = format!(
-                "// 雪\nasync fn main() effects {{ Async, {effect} }} {{\n  let value = await {call}\n}}"
+                "// 雪\nasync fn main() -> Result[Unit, String] effects {{ Async, {effect} }} {{\n  let value = await {call}\n  Ok(())\n}}"
             );
             let op = call.split('(').next().unwrap();
             for target in &TARGETS[1..] {

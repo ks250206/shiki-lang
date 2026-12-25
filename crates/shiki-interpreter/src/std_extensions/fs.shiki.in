@@ -1,0 +1,6 @@
+
+// Replace the bytes of an existing file from `offset` on (ADR 0381). Needs the
+// modify permission. Never creates or truncates the file or leaves a gap.
+pub async fn write_at(p: String, offset: Int, data: Array[Int]) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.write_at(p, offset, data)
+}

@@ -93,7 +93,7 @@ elif tool == "shiki":
     events = [adapter, output] if target == "wasip2" else [output]
     if gap and target == "wasm-gc":
         events = [*handed, dict(output, by="host")]
-    elif gap and target == "wasm" and asked == "auto":
+    elif gap and target == "wasm" and asked == "auto" and mode in ("auto_fallback", "auto_fails", "auto_refuses", "not_a_bundle", "wrong_bundle"):
         if mode != "not_a_bundle": data = t.module(code, export="SHIKI_BUNDLE")
         events = [*handed, refused, fallback, dict(output, by="host", artifact="bundled_runner", bytes=len(data))]
         route, reason = "legacy_fallback", "core_unsupported"
@@ -218,10 +218,8 @@ class Fakes(unittest.TestCase):
         cls.budgets = budgets(direct)
         why = dict(issue=1)
         hosted = published(*HANDED, "host:output", rejections=[FIRST])
-        bundle = published(*REFUSED["events"], "host:fallback", "host:output",
-                           route="legacy_fallback", artifact="bundled_runner", rejections=REFUSED["rejections"])
         cls.gaps = budgets({"wasm-gc": dict(why, core=hosted, auto=hosted, knownOutput="24\n"),
-                            "wasm": dict(why, core=REFUSED, auto=bundle),
+                            "wasm": dict(why, core=REFUSED, auto=REFUSED),
                             "wasip2": dict(why, core=REFUSED, auto=REFUSED)})
 
     def fakes(self, mode, path=None, **more):
@@ -302,9 +300,11 @@ class Fakes(unittest.TestCase):
                 self.assertRegex(line, "^FAIL numeric (wasm|wasip2): (core|auto) rejections is ")
 
     def test_gap_conceals_no_failed_fallback(self):
+        self.fails("auto_fallback", "route record: --pipeline auto may not fall back", gap=True, targets=("wasm",))
+        self.fails("auto_fallback", "auto fell back to bundled interpreter", gap=True, targets=("wasm",))
         self.fails("auto_fails", "auto: build exited 1, its route record means 0", gap=True, targets=("wasm",))
         self.fails("auto_fails", r"auto: build published \[\]", gap=True, targets=("wasm",))
-        self.fails("auto_refuses", "auto artifact is None, the budget file expects 'bundled_runner'", gap=True,
+        self.fails("auto_refuses", "auto route is 'legacy_fallback', the budget file expects 'unsupported'", gap=True,
                    targets=("wasm",))
         self.fails("not_a_bundle", "auto: fallback artifact is not the bundled interpreter", gap=True,
                    targets=("wasm",))
@@ -574,7 +574,7 @@ class Rules(unittest.TestCase):
             ((*hello, "core", "events"), ["stage2:adapter_attached"]), ((*hello, "core", "events"), "stage2:output"),
             ((*hello, "auto", "artifact"), "bundled_runner"), ((*hello, "rejection"), {}),
             ((*hello, "core", "rejections"), [{}]), ((*hello, "core", "rejections"), None),
-            ((*http, "wasm", "core"), good["cases"]["http"]["wasm"]["auto"]),
+            ((*http, "wasm", "auto", "route"), "legacy_fallback"),
             ((*http, "wasm", "auto", "exit"), 0), ((*http, "wasm", "core", "code"), None),
             ((*http, "wasm", "core", "rejections"), []), ((*http, "wasm", "issue"), "638"),
             ((*http, "wasm-gc", "knownOutput"), ""), ((*http, "wasm-gc", "knownOutput"), False),
@@ -663,10 +663,12 @@ class Rules(unittest.TestCase):
             routes = dict(
                 direct=("wasm", "core", "core", [output]), component=("wasip2", "auto", "core", [adapter, output]),
                 hosted=("wasm-gc", "core", "core", [rejected, handoff, {**output, "by": "host"}]),
-                refused=("wasm", "core", "unsupported", [rejected, handoff, refused]),
-                bundled=("wasm", "auto", "legacy_fallback", [rejected, handoff, refused, fallback, bundle]))
+                refused=("wasm", "core", "unsupported", [rejected, handoff, refused]))
             for name, route in routes.items():
                 self.assertEqual(check(*route), [], name)
+            bundled = ("wasm", "auto", "legacy_fallback", [rejected, handoff, refused, fallback, bundle])
+            self.assertIn("--pipeline auto may not fall back", "\n".join(check(*bundled)))
+            routes["bundled"] = bundled
             generated = dict(file="hello.shiki", startByte=1 << 31, endByte=1 << 31)
 
             def both(**fields):
@@ -933,7 +935,8 @@ if args[0] == "build" and target == "wasm-gc":
         for target, entry in self.budgets["cases"]["http"].items():
             entry.update(self.budgets["cases"]["hello"][target])
         rows = self.check("http")
-        self.assertIn("auto: route is legacy_fallback", " ".join(rows["wasm"]["problems"]))
+        self.assertIn("auto: route is unsupported", " ".join(rows["wasm"]["problems"]))
+        self.assertNotIn("legacy_fallback", " ".join(rows["wasm"]["problems"]))
         for target, r in rows.items():
             self.assertEqual(r["status"], "failed", target)
 

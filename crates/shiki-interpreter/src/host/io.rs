@@ -1,14 +1,16 @@
 //! `Io` streams (ADR 0082): buffered file readers and writers, in-memory
 //! byte buffers and the standard streams. Every alias of a handle shares one
 //! position. A read failure closes the stream, like `Fs.lines`.
+//! `Fs.read_at`, `Fs.seek`, `Fs.position` and `Fs.write_at` address a file by
+//! byte offset (ADR 0381).
 use super::{Control, Policy, Result, Value, string};
 use crate::standard;
 use cap_std::fs::File;
 use shiki_syntax::{Literal, Span};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -16,6 +18,8 @@ use std::{
 const CAPACITY: usize = 64 * 1024;
 const CLOSED: &str = "stream closed";
 const BUSY: &str = "stream busy";
+const BEFORE_START: &str = "position is before the start of the file";
+const PAST_END: &str = "position is past the end of the file";
 
 /// A buffered byte source: `fill` returns an empty slice only at the end.
 pub(super) trait Fill {
@@ -23,7 +27,58 @@ pub(super) trait Fill {
     fn consume(&mut self, n: usize);
 }
 
-impl Fill for BufReader<File> {
+/// An open file with a read position of its own. The descriptor's shared
+/// cursor is never used, so `Fs.read_at` on another thread cannot move it.
+struct Source {
+    file: Arc<std::fs::File>,
+    offset: u64,
+}
+
+impl Read for Source {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let n = read_from(&self.file, buffer, self.offset)?;
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
+// `BufReader` discards what it read ahead when it forwards a seek.
+impl Seek for Source {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let SeekFrom::Start(offset) = to else {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        };
+        self.offset = offset;
+        Ok(offset)
+    }
+}
+
+fn read_from(file: &std::fs::File, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_at(file, buffer, offset);
+    #[cfg(windows)]
+    return std::os::windows::fs::FileExt::seek_read(file, buffer, offset);
+}
+
+fn write_to(file: &std::fs::File, buffer: &[u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::write_at(file, buffer, offset);
+    #[cfg(windows)]
+    return std::os::windows::fs::FileExt::seek_write(file, buffer, offset);
+}
+
+/// A byte position of `0..=size`, the only ones a file of that size has.
+fn position(offset: i128, size: u64) -> Result<u64> {
+    if offset < 0 {
+        return Err(BEFORE_START.into());
+    }
+    match u64::try_from(offset) {
+        Ok(at) if at <= size => Ok(at),
+        _ => Err(PAST_END.into()),
+    }
+}
+
+impl Fill for BufReader<Source> {
     fn fill(&mut self) -> Result<&[u8]> {
         Ok(self.fill_buf()?)
     }
@@ -159,17 +214,121 @@ pub(super) fn data(value: &Value) -> Result<std::borrow::Cow<'_, [u8]>> {
     }
 }
 
-pub(super) enum Reader {
-    Open(BufReader<File>),
-    Eof,
+pub(super) struct Reader {
+    // None once closed. Held only to copy or clear the reference, so a
+    // positional read never waits for a sequential one.
+    file: Mutex<Option<Arc<std::fs::File>>>,
+    cursor: Mutex<Cursor>,
+}
+
+enum Cursor {
+    Open(BufReader<Source>),
+    // Sequential reads answer None until a seek, even if the file grows.
+    End(BufReader<Source>),
     Closed,
 }
 
 impl Reader {
     pub(super) fn handle(file: File) -> Value {
-        let reader = Self::Open(BufReader::with_capacity(CAPACITY, file));
-        Value::Handle("FileReader", Arc::new(Mutex::new(reader)))
+        let file = Arc::new(file.into_std());
+        let source = Source {
+            file: file.clone(),
+            offset: 0,
+        };
+        let reader = Self {
+            file: Mutex::new(Some(file)),
+            cursor: Mutex::new(Cursor::Open(BufReader::with_capacity(CAPACITY, source))),
+        };
+        Value::Handle("FileReader", Arc::new(reader))
     }
+
+    fn close(&self, cursor: &mut Cursor) {
+        *cursor = Cursor::Closed;
+        *self.file.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// `Fs.read_at`: up to `n` bytes from `offset`. Fewer mean that the file
+    /// ends there. The sequential position is neither used nor changed, and
+    /// a failure leaves the stream open.
+    fn read_at(&self, offset: i64, n: &Value, chunk: usize) -> Result<Value> {
+        let file = self
+            .file
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(CLOSED)?;
+        let n = read_size(n, chunk)?;
+        let size = file.metadata()?.len();
+        let offset = position(offset.into(), size)?;
+        let mut data = vec![0; n.min(usize::try_from(size - offset).unwrap_or(usize::MAX))];
+        let mut filled = 0;
+        while filled < data.len() {
+            match read_from(&file, &mut data[filled..], offset + filled as u64) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        data.truncate(filled);
+        Ok(standard::array(data)?)
+    }
+}
+
+/// `Fs.read_at`, `Fs.seek` and `Fs.position` on a `FileReader` (ADR 0381).
+pub(super) fn random_access(name: &str, args: &[Value], chunk: usize) -> Result<Value> {
+    let reader = super::sync::handle::<Reader>(&args[0]);
+    if name == "Fs.read_at" {
+        return reader.read_at(args[1].integer(), &args[2], chunk);
+    }
+    let mut cursor = reader.cursor.try_lock().map_err(|_| BUSY)?;
+    let (Cursor::Open(source) | Cursor::End(source)) = &mut *cursor else {
+        return Err(CLOSED.into());
+    };
+    // What was read ahead has not been consumed yet.
+    let current = source.get_ref().offset - source.buffer().len() as u64;
+    if name == "Fs.position" {
+        return Ok(super::int(current.try_into()?));
+    }
+    let size = source.get_ref().file.metadata()?.len();
+    let base = match super::text(&args[1]) {
+        "start" => 0,
+        "current" => current,
+        "end" => size,
+        _ => return Err("expected a seek origin of start, current or end".into()),
+    };
+    let target = position(i128::from(base) + i128::from(args[2].integer()), size)?;
+    source.seek(SeekFrom::Start(target))?;
+    *cursor = match std::mem::replace(&mut *cursor, Cursor::Closed) {
+        Cursor::End(source) => Cursor::Open(source),
+        open => open,
+    };
+    Ok(super::int(target.try_into()?))
+}
+
+/// `Fs.write_at`: replace bytes of an existing file from `offset`. The write
+/// may continue past the end but never leaves a gap, and the file may only
+/// grow within `limit` (ADR 0381).
+pub(super) fn write_at(file: File, offset: i64, mut data: &[u8], limit: usize) -> Result<()> {
+    let size = file.metadata()?.len();
+    let mut offset = position(offset.into(), size)?;
+    let end = offset + data.len() as u64;
+    if end > size && end > limit as u64 {
+        return Err(format!("file would exceed {limit} bytes").into());
+    }
+    let file = file.into_std();
+    while !data.is_empty() {
+        match write_to(&file, data, offset) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+            Ok(n) => {
+                offset += n as u64;
+                data = &data[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// A file writer with its own buffer. The limit is checked against the
@@ -351,27 +510,29 @@ pub(super) fn file_stream(name: &str, args: &[Value], chunk: usize, limit: usize
     };
     match *kind {
         "FileReader" => {
-            let cell = super::sync::handle::<Mutex<Reader>>(&args[0]);
-            let mut reader = cell.try_lock().map_err(|_| BUSY)?;
+            let reader = super::sync::handle::<Reader>(&args[0]);
+            let mut cursor = reader.cursor.try_lock().map_err(|_| BUSY)?;
             if name == "Io.close" {
-                *reader = Reader::Closed;
+                reader.close(&mut cursor);
                 return Ok(unit());
             }
-            let file = match &mut *reader {
-                Reader::Closed => return Err(CLOSED.into()),
-                Reader::Eof => return option(None),
-                Reader::Open(file) => file,
+            let source = match &mut *cursor {
+                Cursor::Closed => return Err(CLOSED.into()),
+                Cursor::End(_) => return option(None),
+                Cursor::Open(source) => source,
             };
             // Argument errors leave the stream open; read errors close it.
             validate(name, args, chunk)?;
-            match read(file, name, args, chunk, limit) {
+            match read(source, name, args, chunk, limit) {
                 Ok(None) => {
-                    *reader = Reader::Eof;
+                    if let Cursor::Open(source) = std::mem::replace(&mut *cursor, Cursor::Closed) {
+                        *cursor = Cursor::End(source);
+                    }
                     option(None)
                 }
                 Ok(value) => option(value),
                 Err(error) => {
-                    *reader = Reader::Closed;
+                    reader.close(&mut cursor);
                     Err(error)
                 }
             }

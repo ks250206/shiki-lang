@@ -133,6 +133,38 @@ fn unary_holes_use_operator_and_result_constraints() {
     assert!(shiki_interpreter::inspect(&bad).is_err());
 }
 
+// ADR 0375. The assist commands load a program on their own.
+#[test]
+fn patches_check_c_declarations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = |result: &str| {
+        format!(
+            "import std.ffi as ffi\nextern \"C\" fn f(a: Int, b: Int, out: ffi.Out[F64]) -> {result} effects {{ Unsafe }}\nfn n() -> Int {{ ?n }}\n"
+        )
+    };
+    let run = |args: &[&str]| cli().current_dir(dir).args(args).output().unwrap();
+    fs::write(dir.join("main.shiki"), source("(ffi.CInt, Array[F64])")).unwrap();
+    let info = run(&["inspect", "main.shiki"]);
+    assert!(info.status.success(), "{info:?}");
+    let info: Value = serde_json::from_slice(&info.stdout).unwrap();
+    let hole = &info["holes"][0];
+    let edit = json!({"file":hole["file"], "hole":hole["name"], "startByte":hole["startByte"], "replacement":"1"});
+    let patch = json!({"schemaVersion":2, "revisions":info["revisions"], "edits":[edit]});
+    fs::write(dir.join("edits.json"), patch.to_string()).unwrap();
+    let out = run(&["patch", "main.shiki", "edits.json"]);
+    assert!(out.status.success(), "{out:?}");
+    // Both commands check the C signature, with and without a hole.
+    let bad = "extern \"C\" fn bad(x: String) -> Int effects { Unsafe }\n";
+    for rest in ["", "fn n() -> Int { ?n }\n", "fn n() -> Int { true }\n"] {
+        fs::write(dir.join("main.shiki"), format!("{bad}{rest}")).unwrap();
+        let out = run(&["inspect", "main.shiki"]);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains("SHK-T011"), "{rest}: {error}");
+    }
+}
+
 #[test]
 fn multi_file_patch_checks_one_snapshot_on_cli_and_mcp() {
     let tmp = tempfile::tempdir().unwrap();

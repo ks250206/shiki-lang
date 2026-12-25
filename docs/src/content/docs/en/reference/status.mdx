@@ -5,7 +5,7 @@ description: Implementation status and verification evidence for every language 
 
 import Support from '../../../../Support.astro'
 
-Current milestone: `0.9.0`. ADR 0317 adopted SemVer 0.x. The milestones are `0.5.0 → 0.6.0 → 0.7.0 → 0.8.0 → 0.9.0` for Phases 6–11. Version 0.8.0 covered Phases 9 and 10. Phase 11 adds dense bytes, packed numeric arrays, scientific computing and publication graphics in 0.9.0.
+Current milestone: `0.10.0`. ADR 0317 adopted SemVer 0.x. The milestones are `0.5.0 → 0.6.0 → 0.7.0 → 0.8.0 → 0.9.0 → 0.10.0` for Phases 6–16. Version 0.8.0 covered Phases 9 and 10, and 0.9.0 covered Phase 11 (dense bytes, packed numeric arrays, scientific computing and publication graphics). Version 0.10.0 covers Phases 12–16: Stage 2 Core optimization and concurrency (`Once`, `watch`, `broadcast`, `Channel(0)`), WasmGC and WASI 0.2 full AOT with zero automatic `wasip1` fallbacks and a 3-target Wasm gate, Web/Cloud HTTP client, SSE, `CookieJar` and streaming, Atomistic Foundations (`extern "C"` out-arrays, `Tcp.listen`, `Wit.call` budgets, streaming compression/archives and random-access `File`), and 2.4× CI acceleration.
 
 This table is generated directly from `capabilities.json` and `specification/support.json` — the exact same data reported by `shiki doctor`.
 

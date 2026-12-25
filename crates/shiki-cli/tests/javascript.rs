@@ -1141,6 +1141,21 @@ import {main} from "./sync-exit.js";
 assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
 "#,
     );
+    // A replacement makes up to 16 MiB. Both were over the earlier 1 MiB.
+    fs::write(
+        dir.join("replaced.shiki"),
+        r#"fn main() effects { Console } {
+  println("a".repeat(900000).replacen("", "b", 200000).byte_len())
+  println("a".repeat(1048575).replacen("a", "式", 1).byte_len())
+  let mut s = "a"
+  while s.byte_len() < 16777216 { s = s + s }
+  println(s.replacen("a", "b", 1).byte_len())
+  println(s.to_upper().byte_len())
+}
+"#,
+    )
+    .unwrap();
+    compare(dir, "replaced.shiki", true);
     for expression in [
         "Int.MAX + 1",
         "Int.MIN % -1",
@@ -1155,8 +1170,13 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
         "'a'.is_digit(1)",
         "\"a,b\".splitn(-1, \",\")",
         "\"aa\".replacen(\"a\", \"b\", -1)",
-        "\"a\".repeat(900000).replacen(\"\", \"b\", 200000)",
-        "\"a\".repeat(1048575).replacen(\"a\", \"式\", 1)",
+        // One byte over 16 MiB, and sizes that need more than 32 bits and more
+        // than the 53 bits of a double (#691).
+        "{ let s = text(16777216); (s + \"a\").replacen(\"b\", \"\", 1).len() }",
+        "{ let s = text(16777214); s.replacen(\"a\", \"式a\", 1).len() }",
+        "{ let s = text(16777216); (s + \"a\").to_upper().len() }",
+        "\"a\".repeat(65536).replacen(\"a\", \"b\".repeat(65536), 65536).len()",
+        "{ let s = text(100000001); s.replacen(\"a\", s, 100000001).len() }",
         "{ assert false; 1 }",
         "[1, 2].take(-1)",
         "[\"a\"].skip(Int.MIN)",
@@ -1199,6 +1219,11 @@ fn bad_post(n: Int) -> Int ensures result == 0 {{ return n; }}
 fn bad_decrease(n: Int) -> Int decreases n {{ bad_decrease(n) }}
 struct R {{ lo: Int, hi: Int, invariant lo <= hi }}
 fn mk(lo: Int) -> R {{ R {{ lo, hi: 1 }} }}
+fn text(n: Int) -> String {{
+  let mut s = "a"
+  while s.byte_len() * 2 <= n {{ s = s + s }}
+  if s.byte_len() == n {{ s }} else {{ s + text(n - s.byte_len()) }}
+}}
 fn main() effects {{ Console }} {{ println("before"); println({expression}) }}
 "#
             ),

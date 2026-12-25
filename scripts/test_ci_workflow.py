@@ -777,6 +777,62 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertIn(job, scope_outputs)
         self.assertIn("draft", scope_outputs)
 
+    def test_phase15_wasm_matrix_and_zero_fallback_gates_are_wired(self):
+        scope_runs = "\n".join(s.get("run", "") for s in self.jobs["scope"]["steps"])
+        for cmd in (
+            "python3 scripts/wasm_matrix.py check --report --no-fallback",
+            "python3 -B scripts/test_wasm_matrix.py",
+            "python3 -B scripts/test_bench_wasm.py",
+            "python3 scripts/check_stage0_freeze.py",
+            "python3 scripts/check_spec_links.py",
+        ):
+            self.assertIn(cmd, scope_runs, f"scope job missing gate: {cmd}")
+
+        wasi_build_steps = self.jobs["linux-wasi-test-build"]["steps"]
+        wasi_build_runs = "\n".join(s.get("run", "") for s in wasi_build_steps)
+        self.assertIn("--test selfhost_routes", wasi_build_runs)
+        self.assertIn("--test pipeline_fallback", wasi_build_runs)
+        self.assertTrue(
+            any(s.get("with", {}).get("name") == "shiki-linux-wasi-cli" for s in wasi_build_steps),
+            "linux-wasi-test-build must upload shiki-linux-wasi-cli for zero-compile wasm-matrix shards",
+        )
+
+        wasi_runs = "\n".join(s.get("run", "") for s in self.jobs["selfhost-wasi"]["steps"])
+        self.assertIn("scripts/bench_wasm.py --check", wasi_runs)
+        self.assertIn("scripts/test_bench_wasm.py Live", wasi_runs)
+
+        matrix_job = self.jobs["wasm-matrix"]
+        self.assertEqual(
+            set(matrix_job["needs"]),
+            {"scope", "selfhost-bootstrap", "linux-wasi-test-build"},
+        )
+        self.assertEqual(len(matrix_job["strategy"]["matrix"]["shard"]), 8)
+        matrix_steps = matrix_job["steps"]
+        self.assertTrue(
+            any(
+                s.get("with", {}).get("name") == "shiki-linux-wasi-cli"
+                and s.get("with", {}).get("path") == "target/release"
+                for s in matrix_steps
+            ),
+            "wasm-matrix must reuse prebuilt shiki-linux-wasi-cli",
+        )
+        self.assertFalse(
+            any(s.get("uses", "").startswith("Swatinem/rust-cache@") for s in matrix_steps),
+            "wasm-matrix shards must not restore rust-cache",
+        )
+        matrix_runs = "\n".join(s.get("run", "") for s in matrix_steps)
+        self.assertNotIn("cargo +stable build", matrix_runs)
+        self.assertNotIn("cargo build", matrix_runs)
+        self.assertIn("scripts/wasm_matrix.py run", matrix_runs)
+        self.assertIn("--shard", matrix_runs)
+
+        gate_job = self.jobs["wasm-matrix-gate"]
+        self.assertEqual(set(gate_job["needs"]), {"scope", "wasm-matrix"})
+        gate_runs = "\n".join(s.get("run", "") for s in gate_job["steps"])
+        self.assertIn("scripts/wasm_matrix_gate.py", gate_runs)
+        self.assertIn("--no-fallback", gate_runs)
+        self.assertIn("--no-regressions", gate_runs)
+
     def test_retry_workflow_permissions_and_triggers(self):
         retry_wf = _load_yaml(WORKFLOWS_DIR / "retry-unacquired-runner.yml")
         self.assertEqual(

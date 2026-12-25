@@ -65,7 +65,7 @@ typedef struct {
     U next_free;    // index + 1
     int fd;         // -1 without a file of its own
     int append;     // a writer that adds to the end of the file
-    uint64_t position;              // of the next flushed byte
+    uint64_t position;              // of the next byte to flush or to read ahead
     unsigned char *data;            // unread or unwritten bytes in start..end
     size_t start, end, capacity;
     U delimiter;    // CSV dialect and the number of records returned
@@ -163,6 +163,37 @@ static int64_t host_read_fd(int fd, void *p, size_t n) {
         if (got >= 0 || errno != EINTR) return got;
     }
 #endif
+}
+// Read at an offset. Windows has no pread, so the file's own cursor moves, and
+// nothing relies on it: every sequential read passes its offset too. The
+// caller holds the resource table.
+static int64_t host_read_at(int fd, void *p, size_t n, uint64_t at) {
+#ifdef _WIN32
+    if (_lseeki64(fd, (__int64)at, SEEK_SET) < 0) return -1;
+    return _read(fd, p, (unsigned)n);
+#else
+    for (;;) {
+        ssize_t got = pread(fd, p, n, (off_t)at);
+        if (got >= 0 || errno != EINTR) return got;
+    }
+#endif
+}
+static const char *host_file_size(int fd, uint64_t *size) {
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_fstat64(fd, &st)) return host_os(errno, NULL);
+#else
+    struct stat st;
+    if (fstat(fd, &st)) return host_os(errno, NULL);
+#endif
+    *size = (uint64_t)st.st_size;
+    return NULL;
+}
+// `base + offset` as one of the positions 0..size of a file (ADR 0381).
+static const char *host_position(uint64_t base, int64_t offset, uint64_t size, uint64_t *at) {
+    if (offset < 0 && base < 0 - (uint64_t)offset) return "position is before the start of the file";
+    *at = base + (uint64_t)offset; // both are below 2^63
+    return *at > size ? "position is past the end of the file" : NULL;
 }
 // Write everything or return the error number.
 static int host_write_fd(int fd, const unsigned char *p, size_t n) {
@@ -378,9 +409,10 @@ static const char *stream_window(Resource *r, const unsigned char **p, size_t *n
     } else {
         if (r->start == r->end && r->fd >= 0) {
             if (!stream_reserve(r, HOST_CHUNK)) return "allocation failed";
-            int64_t got = host_read_fd(r->fd, r->data, HOST_CHUNK);
+            int64_t got = host_read_at(r->fd, r->data, HOST_CHUNK, r->position);
             if (got < 0) return host_os(errno, NULL);
             r->end = (size_t)got;
+            r->position += (uint64_t)got;
         }
         *n = r->end - r->start;
     }
@@ -503,14 +535,9 @@ static const char *host_data(Slot v, const unsigned char **p, size_t *n, unsigne
 // Compare with the file's size now, not one cached at open time, so other
 // writers of the same file count.
 static const char *writer_fits(Resource *r, size_t extra, size_t limit, int *fits) {
-#ifdef _WIN32
-    struct _stat64 st;
-    if (_fstat64(r->fd, &st)) return host_os(errno, NULL);
-#else
-    struct stat st;
-    if (fstat(r->fd, &st)) return host_os(errno, NULL);
-#endif
-    uint64_t disk = (uint64_t)st.st_size, pending = (uint64_t)r->end + extra;
+    uint64_t disk, pending = (uint64_t)r->end + extra;
+    const char *error = host_file_size(r->fd, &disk);
+    if (error) return error;
     uint64_t end = (r->append ? disk : r->position) + pending;
     if (end < disk) end = disk;
     *fits = end <= limit;
@@ -588,7 +615,8 @@ static const char *host_stream(Frame *f, Resource *r, const char *name, Slot a, 
     case FILE_READER:
         if (r->state == STREAM_END) return host_none(v);
         error = stream_read(f, r, name, a, b, v);
-        if (!error && !v->owner) stream_end(r, STREAM_END);
+        // The file stays open: a seek leaves the end again.
+        if (!error && !v->owner) r->state = STREAM_END;
         return error;
     case BYTE_BUFFER:
         if (!strcmp(name, "Io.flush")) return NULL;
@@ -611,6 +639,48 @@ static const char *host_stream(Frame *f, Resource *r, const char *name, Slot a, 
         }
     }
     return stream_read(f, r, name, a, b, v);
+}
+
+// Fs.read_at, Fs.seek and Fs.position. No failure closes the reader.
+static const char *reader_random(Frame *f, Resource *r, const char *name, Slot a, Slot b, Slot *v) {
+    if (r->state == STREAM_CLOSED) return "stream closed";
+    // What was read ahead has not been consumed yet.
+    uint64_t current = r->position - (r->end - r->start), size, at;
+    if (!strcmp(name, "Fs.position")) {
+        *v = (Slot){.kind = INTEGER, .word = (int64_t)current};
+        return NULL;
+    }
+    const char *error;
+    if (!strcmp(name, "Fs.seek")) {
+        if ((error = host_file_size(r->fd, &size))) return error;
+        uint64_t base;
+        if (a.u.len == 5 && !memcmp(a.ptr, "start", 5)) base = 0;
+        else if (a.u.len == 7 && !memcmp(a.ptr, "current", 7)) base = current;
+        else if (a.u.len == 3 && !memcmp(a.ptr, "end", 3)) base = size;
+        else return "expected a seek origin of start, current or end";
+        if ((error = host_position(base, b.word, size, &at))) return error;
+        r->start = r->end = 0;
+        r->position = at;
+        r->state = STREAM_OPEN;
+        *v = (Slot){.kind = INTEGER, .word = (int64_t)at};
+        return NULL;
+    }
+    size_t limit = chunk_limit(), n = 0;
+    if (b.word < 1 || (uint64_t)b.word > limit)
+        return host_error("expected a read size of 1..%zu", limit);
+    if ((error = host_file_size(r->fd, &size)) || (error = host_position(0, a.word, size, &at))) return error;
+    size_t want = size-at < (uint64_t)b.word ? (size_t)(size-at) : (size_t)b.word;
+    Header *h = allocate(f, want, 1);
+    if (!h) return "allocation failed";
+    *v = (Slot){.kind = BYTE_ARRAY, .owner = h, .ptr = h->fields};
+    while (n < want) {
+        int64_t got = host_read_at(r->fd, (unsigned char *)h->fields + n, want-n, at+n);
+        if (got < 0) return host_os(errno, NULL);
+        if (!got) break;
+        n += (size_t)got;
+    }
+    v->u.len = n;
+    return NULL;
 }
 
 static const char *host_read_line(Frame *f, Slot *v) {

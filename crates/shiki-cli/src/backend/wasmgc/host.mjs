@@ -14,6 +14,8 @@ import { COMPUTE_CAPABILITIES, createComputeHost } from "./compute.mjs";
 import { createFormatsHost } from "./formats.mjs";
 
 const UTF8_ENC = new TextEncoder();
+// The most UTF-8 bytes one case conversion makes on Wasm (ADR 0354).
+const TEXT_LIMIT = 1048576;
 // `ignoreBOM: true` ensures leading U+FEFF is preserved verbatim across UTF-8 bridge.
 const UTF8_DEC = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
@@ -293,6 +295,26 @@ export function createHost(options = {}) {
     fmSinh, fmCosh, fmTanh, fmCbrt,
   ];
 
+  // Convert the captured text in place. A result over the limit records the
+  // text of the trap that the module raises next.
+  function mapCase(upper) {
+    const start = marks[marks.length - 1];
+    const text = output.slice(start);
+    const mapped = upper ? text.toUpperCase() : text.toLowerCase();
+    // A UTF-16 code unit takes at most three UTF-8 bytes.
+    if (mapped.length > TEXT_LIMIT / 3) {
+      const size = UTF8_ENC.encode(mapped).length;
+      if (size > TEXT_LIMIT) {
+        if (!pending) {
+          computed = `SHK-R007 String.${upper ? "to_upper" : "to_lower"} output is ${size} bytes, over the limit of ${TEXT_LIMIT} bytes (${TEXT_LIMIT / 1048576} MiB)`;
+        }
+        return false;
+      }
+    }
+    output = output.slice(0, start) + mapped;
+    return true;
+  }
+
   // Shared bridge object used by json/regex/crypto host boundaries.
   const bridge = {
     get useJsStrings() { return useJsStrings; },
@@ -357,11 +379,6 @@ export function createHost(options = {}) {
         const text = captured();
         if (!pending) computed = text;
       }
-      if (type === 10) {
-        const start = marks[marks.length - 1];
-        const text = output.slice(start);
-        output = output.slice(0, start) + (op ? text.toLowerCase() : text.toUpperCase());
-      }
     },
     print_str(op, str) {
       append(flush());
@@ -373,6 +390,7 @@ export function createHost(options = {}) {
         const x = parseF64(captured());
         return op === 32 ? (x ?? NaN) : Number(x !== null);
       }
+      if (op === 34 || op === 35) return Number(!mapCase(op === 34));
       if (op === 70 || op === 71) return Number(xid(a, op - 69));
       return Number(properties[op].test(String.fromCodePoint(a)));
     },
