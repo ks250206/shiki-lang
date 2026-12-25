@@ -478,29 +478,7 @@ impl<'a> Index<'a> {
         let member = self
             .decl(decl)
             .is_some_and(|d| matches!(d.item, Item::Field | Item::Variant));
-        let before = source[..at.start].rsplit('\n').next().unwrap_or("");
-        let own_line = before
-            .trim()
-            .strip_prefix("pub")
-            .unwrap_or(before.trim())
-            .trim()
-            .is_empty();
-        let mut lines = source[..at.start]
-            .lines()
-            .rev()
-            .skip(1)
-            .map(str::trim)
-            .skip_while(|s| s.starts_with('@'))
-            .map_while(|s| s.strip_prefix("///").map(str::trim))
-            .collect::<Vec<_>>();
-        if member && !own_line {
-            lines.clear();
-        }
-        lines.reverse();
-        let mut parts = vec![];
-        if !lines.is_empty() {
-            parts.push(lines.join("\n"));
-        }
+        let mut parts = comments(source, at.start, member);
         let function = self
             .program
             .functions
@@ -525,4 +503,32 @@ impl<'a> Index<'a> {
         }
         parts.join("\n\n")
     }
+}
+
+pub(super) fn comments(source: &str, start: usize, member: bool) -> Vec<String> {
+    let before = source[..start].rsplit('\n').next().unwrap_or("");
+    let own_line = before
+        .trim()
+        .strip_prefix("pub")
+        .unwrap_or(before.trim())
+        .trim()
+        .is_empty();
+    let mut lines = source[..start]
+        .rsplit_once('\n')
+        .map_or("", |(s, _)| s)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .skip_while(|s| s.starts_with('@'))
+        .map_while(|s| s.strip_prefix("///").map(str::trim))
+        .collect::<Vec<_>>();
+    if member && !own_line {
+        lines.clear();
+    }
+    lines.reverse();
+    let mut parts = vec![];
+    if !lines.is_empty() {
+        parts.push(lines.join("\n"));
+    }
+    parts
 }

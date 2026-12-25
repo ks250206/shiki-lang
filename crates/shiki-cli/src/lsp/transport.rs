@@ -21,6 +21,7 @@ pub(super) enum Event {
 pub(super) struct Analysis {
     pub request: AnalysisRequest,
     pub response: AnalysisResponse,
+    pub index: semantic::Index,
 }
 
 pub(super) struct Packet {
@@ -42,7 +43,7 @@ impl Packet {
         let body = serde_json::to_vec(&json!({
             "schemaVersion":stage2_query::QUERY_SCHEMA_VERSION, "requestId":id,
             "documentVersion":request.document_version, "graphGeneration":request.graph_generation,
-            "modules":request.modules,
+            "modules":request.modules, "editor":true,
         }))
         .map_err(|e| e.to_string())?;
         if body.len() > 16 << 20 {
@@ -164,5 +165,11 @@ fn exchange(
     {
         return Err(io::Error::other("analysis file map mismatch"));
     }
-    Ok(Box::new(Analysis { request, response }))
+    let mut analysis = Analysis {
+        request,
+        response,
+        index: Default::default(),
+    };
+    analysis.index = analysis.build_index();
+    Ok(Box::new(analysis))
 }

@@ -909,9 +909,123 @@ fn analysis_error_json(doc_version: Int, graph_gen: Int, message: String) -> Str
   "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":[],\"diagnostics\":[" + diag_json(diag) + "],\"symbols\":[],\"types\":[],\"references\":[]}"
 }
 
+// Opt-in worker extension (ADR 0397). Keep the public symbol list and
+// single-shot queries unchanged. Tokenize the original entry, including the
+// identifiers between f-string segments, even during syntax recovery.
+fn editor_tokens(source: String) -> String {
+  let input = lexer.lex(source)
+  let keywords = lexer.reserved()
+  let mut out: Array[String] = []
+  for t in input.tokens {
+    let kind = match t.kind {
+      lexer.Kind.Eof | lexer.Kind.Newline => continue,
+      lexer.Kind.Trivia => {
+        let word = lexer.text(input.source, t).trim()
+        if !word.starts_with("//") && !word.starts_with("/*") { continue }
+        "comment"
+      },
+      lexer.Kind.String | lexer.Kind.Char | lexer.Kind.FStart | lexer.Kind.FMiddle | lexer.Kind.FEnd | lexer.Kind.FPlain => "string",
+      lexer.Kind.Int | lexer.Kind.Float => "number",
+      lexer.Kind.Label => "keyword",
+      lexer.Kind.Ident => if keywords.contains(lexer.text(input.source, t)) { "keyword" } else { "identifier" },
+      _ => "symbol",
+    }
+    out = out.push("[" + t.start.to_string() + "," + t.end.to_string() + "," + quote(kind) + "]")
+  }
+  list(out)
+}
+
+// The parent is the declaring item, lexical scope or callee, as appropriate.
+// Use the same DFS and specialization maps as types and definition groups.
+fn fact(mapper: SpanMapper, file: Int, kind: String, span: Span, parent: Span, detail: String) -> String {
+  let at = match map_loc(mapper, resolve.at(file, span)) { Some(l) => l, None => return "" }
+  let owner = match map_loc(mapper, resolve.at(file, parent)) { Some(l) => l, None => return "" }
+  if at.start == at.end {
+    return ""
+  }
+  "{\"kind\":" + quote(kind) + ",\"span\":" + opt_loc_json(Some(at)) + ",\"parent\":" + opt_loc_json(Some(owner)) + ",\"detail\":" + quote(detail) + "}"
+}
+
+fn editor_facts(modules: Array[Module], mapper: SpanMapper) -> String {
+  let mut out: Array[String] = []
+  for md in modules {
+    let p = md.program
+    let file = md.file
+    for s in p.structs {
+      for f in s.fields {
+        out = out.push(fact(mapper, file, "field", f.name.span, s.name.span, visibility_name(f.visibility)))
+        out = out.push(fact(mapper, file, "annotation", f.ty.span, f.name.span, ""))
+      }
+    }
+    for en in p.enums {
+      for v in en.variants { out = out.push(fact(mapper, file, "variant", v.name.span, en.name.span, "")) }
+    }
+    for tr in p.traits {
+      for m in tr.methods { out = out.push(fact(mapper, file, "traitMethod", m.name.span, tr.name.span, "")) }
+    }
+    for m in p.macros {
+      out = out.push(fact(mapper, file, "macro", m.signature.name.span, m.signature.name.span, visibility_name(m.visibility)))
+    }
+    let mut functions = p.functions
+    for imp in p.impls {
+      if imp.derived { continue }
+      functions = functions.concat(imp.methods)
+      for m in imp.methods {
+        out = out.push(fact(mapper, file, "method", m.signature.name.span, imp.target.span, resolve.interface_name(imp)))
+      }
+    }
+    for f in functions {
+      let name = f.signature.name.span
+      if f.signature.name.text.contains("@") {
+        let owner = f.signature.name.text.split("@")[0]
+        out = out.push(fact(mapper, file, "associated", name, name, owner))
+      }
+      for a in f.signature.params {
+        out = out.push(fact(mapper, file, "parameter", a.name.span, name, ""))
+        if let Some(ty) = a.annotation { out = out.push(fact(mapper, file, "annotation", ty.span, a.name.span, "")) }
+      }
+      for id in f.preconditions { out = out.push(fact(mapper, file, "requires", p.arena[id].span, name, "")) }
+      for id in f.postconditions { out = out.push(fact(mapper, file, "ensures", p.arena[id].span, name, "")) }
+      if let Some(id) = f.measure { out = out.push(fact(mapper, file, "decreases", p.arena[id].span, name, "")) }
+    }
+    if map_file(mapper, file) != 0 { continue }
+    for e in p.arena {
+      match e.kind {
+        Syntax.Expr(ExprKind.Block) => {
+          for id in e.children {
+            let stmt = p.arena[id]
+            if let Syntax.Stmt(Statement.Let(n, _, _)) = stmt.kind {
+              out = out.push(fact(mapper, file, "local", n.span, e.span, ""))
+              for child in stmt.children {
+                if let Syntax.Annotation(ty) = p.arena[child].kind {
+                  out = out.push(fact(mapper, file, "annotation", ty.span, n.span, ""))
+                }
+              }
+            }
+          }
+        },
+        Syntax.Expr(ExprKind.Closure(names, annotations, _, _, _, _)) => {
+          for i in 0..<names.len() {
+            let kind = if annotations[i].is_some() { "closure" } else { "inferredClosure" }
+            out = out.push(fact(mapper, file, kind, names[i].span, e.span, ""))
+          }
+        },
+        Syntax.Expr(ExprKind.Call(n)) => {
+          for id in e.children { out = out.push(fact(mapper, file, "argument", p.arena[id].span, n.span, "")) }
+        },
+        Syntax.Expr(ExprKind.Method(n)) => {
+          for i in 1..<e.children.len() { out = out.push(fact(mapper, file, "argument", p.arena[e.children[i]].span, n.span, "")) }
+        },
+        _ => (),
+      }
+    }
+  }
+  list(out.iter().filter(fn(s: String) { !s.is_empty() }).collect())
+}
+
 // Stage 2: versioned full semantic analysis over an in-memory module snapshot.
 pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)]) -> (Bool, String) {
-  let (ok, rendered, _) = analyze(doc_version, graph_gen, entries, cold())
+  let (ok, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false)
   (ok, rendered)
 }
 
@@ -989,7 +1103,7 @@ fn restore(fresh: infer.Checked, old: Snapshot, hits: Set[Int]) -> infer.Checked
   infer.Checked { defs, types: inferred, reread, ..fresh }
 }
 
-fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)], old: Snapshot) -> (Bool, String, Snapshot) {
+fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)], old: Snapshot, editor: Bool) -> (Bool, String, Snapshot) {
   let mut saved = cold()
   if entries.is_empty() {
     return (false, analysis_error_json(doc_version, graph_gen, "analysis request requires at least one module"), saved)
@@ -1053,8 +1167,10 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
   let mut type_entries: Array[(Loc, String)] = []
   let mut ref_groups: Array[(Loc, Array[Loc])] = []
 
+  let mut facts = "[]"
   if syntax_broken {
     let fallback_mods = parse_fallback_modules(specialized, Set.new())
+    if editor { facts = editor_facts(fallback_mods, req_mapper) }
     symbols = extract_symbols(sources, specialized, fallback_mods, req_mapper, None, tables)
   } else {
     let (load_order, trees) = resolve.order_with(specialized, cached)
@@ -1062,6 +1178,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
     match resolve.load_with(specialized, trees) {
       Err(p) => {
         let fallback_mods = parse_fallback_modules(specialized, Set.new())
+        if editor { facts = editor_facts(fallback_mods, req_mapper) }
         symbols = extract_symbols(sources, specialized, fallback_mods, req_mapper, None, tables)
         // Primary diagnostic uses `order_mapper` (DFS -> request), while `fallback_mods`
         // declaration lookups (`related` / `suggestedFixes`) use `req_mapper` (request order).
@@ -1080,6 +1197,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
         let mapper = SpanMapper { limits, passes, synthetics: mod_synthetics, file_map: fmap }
         let unused_mods = parse_fallback_modules(specialized, loaded_req)
         let unused_syms = extract_symbols(sources, specialized, unused_mods, req_mapper, None, tables)
+        if editor { facts = editor_facts(modules, mapper) }
         match resolve.globals(modules) {
           Err(p) => {
             symbols = extract_symbols(sources, specialized, modules, mapper, None, tables).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
@@ -1166,7 +1284,8 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
     "{\"definition\":" + loc_json(group.0.file, group.0.start, group.0.end) + ",\"references\":" + uses + "}"
   }).collect())
 
-  (true, "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json + "}", saved)
+  let extra = if editor { ",\"editor\":{\"tokens\":" + editor_tokens(sources[0].1) + ",\"facts\":" + facts + "}" } else { "" }
+  (true, "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json + extra + "}", saved)
 }
 
 pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console, FileSystem } {
@@ -1256,7 +1375,7 @@ fn request_entries(req: Value) -> Result[Array[(String, String, String)], String
 
 // The resolver addresses trees by import path. A snapshot with two
 // package identities for that path cannot safely share the resolver map.
-fn worker_analysis(version: Int, generation: Int, entries: Array[(String, String, String)], old: Snapshot) -> (Bool, String, Snapshot) {
+fn worker_analysis(version: Int, generation: Int, entries: Array[(String, String, String)], old: Snapshot, editor: Bool) -> (Bool, String, Snapshot) {
   let mut paths: Set[String] = Set.new()
   for (key, _, _) in entries {
     let path = key.split("\0")[0]
@@ -1265,7 +1384,7 @@ fn worker_analysis(version: Int, generation: Int, entries: Array[(String, String
     }
     paths = paths.insert(path)
   }
-  analyze(version, generation, entries, old)
+  analyze(version, generation, entries, old, editor)
 }
 
 // Only the parent reads files and resolves packages. Invalid host frames
@@ -1288,7 +1407,7 @@ pub async fn worker() -> Result[Unit, String] effects { Async, Console } {
     for item in recent {
       if !entries.is_empty() && item.path == entries[0].1 { old = item } else { keep = keep.push(item) }
     }
-    let (_, result, saved) = worker_analysis(version, generation, entries, old)
+    let (_, result, saved) = worker_analysis(version, generation, entries, old, field(req, "editor") == Value.Raw("true"))
     if saved.checked.is_some() {
       if keep.len() >= 8 { keep = keep[1..<keep.len()] }
       recent = keep.push(saved)

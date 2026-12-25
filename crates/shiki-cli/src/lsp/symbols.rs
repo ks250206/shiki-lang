@@ -390,7 +390,6 @@ impl Server {
     pub(super) fn semantic_tokens(&self, params: &Value) -> Option<Value> {
         let path = file(params)?;
         let text = &self.docs.get(&path)?.text;
-        let lines = Positions::new(text);
         let tokens = lex(text).ok()?;
         let mut loaded = Loaded::default();
         let program = self.program(&path, &mut loaded).ok();
@@ -421,28 +420,8 @@ impl Server {
             .copied()
             .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof))
             .collect();
-        // (line, UTF-16 character, length, type, modifiers), one token per
-        // line: clients need not support multiline tokens.
-        let mut absolute = vec![];
-        let mut emit = |span: Span, kind: &str, modifiers: u32| {
-            let mut start = span.start;
-            for piece in text[span.start..span.end].split_inclusive('\n') {
-                let body = piece.trim_end_matches(['\n', '\r']);
-                let lead = body.len() - body.trim_start().len();
-                let body = body.trim();
-                if !body.is_empty() {
-                    let at = lines.position(start + lead);
-                    absolute.push((
-                        at["line"].as_u64().unwrap_or(0) as u32,
-                        at["character"].as_u64().unwrap_or(0) as u32,
-                        body.encode_utf16().count() as u32,
-                        token_type(kind),
-                        modifiers,
-                    ));
-                }
-                start += piece.len();
-            }
-        };
+        let mut encoder = Encoder::new(text);
+        let mut emit = |span, kind: &str, modifiers| encoder.emit(span, kind, modifiers);
         for (i, t) in significant.iter().enumerate() {
             let word = t.text(text);
             let next = significant.get(i + 1).map_or("", |n| n.text(text));
@@ -502,6 +481,48 @@ impl Server {
                 emit(t.span, "comment", 0);
             }
         }
+        Some(encoder.finish())
+    }
+}
+
+pub(super) struct Encoder<'a> {
+    text: &'a str,
+    lines: Positions<'a>,
+    absolute: Vec<(u32, u32, u32, u32, u32)>,
+}
+
+impl<'a> Encoder<'a> {
+    pub(super) fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            lines: Positions::new(text),
+            absolute: vec![],
+        }
+    }
+    pub(super) fn emit(&mut self, span: Span, kind: &str, modifiers: u32) {
+        let text = self.text;
+        let lines = &self.lines;
+        let absolute = &mut self.absolute;
+        let mut start = span.start;
+        for piece in text[span.start..span.end].split_inclusive('\n') {
+            let body = piece.trim_end_matches(['\n', '\r']);
+            let lead = body.len() - body.trim_start().len();
+            let body = body.trim();
+            if !body.is_empty() {
+                let at = lines.position(start + lead);
+                absolute.push((
+                    at["line"].as_u64().unwrap_or(0) as u32,
+                    at["character"].as_u64().unwrap_or(0) as u32,
+                    body.encode_utf16().count() as u32,
+                    token_type(kind),
+                    modifiers,
+                ));
+            }
+            start += piece.len();
+        }
+    }
+    pub(super) fn finish(self) -> Value {
+        let mut absolute = self.absolute;
         absolute.sort_unstable();
         let mut out = vec![];
         let (mut last_line, mut last_char) = (0u32, 0u32);
@@ -514,6 +535,6 @@ impl Server {
             out.extend([line - last_line, delta, length, kind, modifiers]);
             (last_line, last_char) = (line, character);
         }
-        Some(json!({"data":out}))
+        json!({"data":out})
     }
 }

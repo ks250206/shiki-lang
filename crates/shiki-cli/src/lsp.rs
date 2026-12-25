@@ -16,6 +16,7 @@ mod analysis;
 mod complete;
 mod editor;
 mod navigate;
+mod semantic;
 mod symbols;
 mod transport;
 mod worker;
@@ -30,6 +31,7 @@ struct Server {
     versioned_edits: bool,
     /// The client renders Markdown hovers.
     markdown: bool,
+    snippets: bool,
     /// The workspace folders, for workspace/symbol.
     roots: Vec<PathBuf>,
 }
@@ -202,6 +204,8 @@ impl Server {
         let capabilities = &params["capabilities"];
         self.versioned_edits =
             capabilities["workspace"]["workspaceEdit"]["documentChanges"] == true;
+        self.snippets =
+            capabilities["textDocument"]["completion"]["completionItem"]["snippetSupport"] == true;
         self.markdown = capabilities["textDocument"]["hover"]["contentFormat"]
             .as_array()
             .and_then(|formats| formats.first())
@@ -243,7 +247,7 @@ impl Server {
             | "textDocument/references"
             | "textDocument/definition"
             | "textDocument/formatting"
-            | "textDocument/completion" => self.query(method, params, None).unwrap_or(Value::Null),
+            | "textDocument/completion" => self.query(method, params).unwrap_or(Value::Null),
             _ => {
                 return Response::new_err(id, -32601, format!("unknown method {method}"));
             }
@@ -495,7 +499,7 @@ impl Server {
         }
         true
     }
-    fn query(&self, method: &str, p: &Value, signature: Option<&str>) -> Option<Value> {
+    fn query(&self, method: &str, p: &Value) -> Option<Value> {
         if method == "shiki/source" {
             // Only return verified modules reachable from an open document. Never
             // interpret a client-supplied virtual URI as a filesystem path.
@@ -610,7 +614,7 @@ impl Server {
                 }
                 Some(Value::Array(found))
             }
-            "textDocument/hover" => self.hover(&index, cursor, resolved, signature),
+            "textDocument/hover" => self.hover(&index, cursor, resolved),
             _ => None,
         }
     }
@@ -623,7 +627,6 @@ impl Server {
         index: &navigate::Index<'_>,
         cursor: usize,
         resolved: Option<(Span, Span)>,
-        signature: Option<&str>,
     ) -> Option<Value> {
         let loaded = index.loaded;
         let typed = index.checked.and_then(|c| c.symbol_at(0, cursor));
@@ -650,11 +653,6 @@ impl Server {
                     )
                 );
                 let label = match ty {
-                    _ if let Some(signature) = signature
-                        && item == Some(navigate::Item::Function) =>
-                    {
-                        signature.to_owned()
-                    }
                     Some(ty) if !declared => match loaded.slice(decl) {
                         Some(name) if !decl.is_synthetic() => format!("{name}: {ty}"),
                         _ => ty.to_string(),
@@ -865,6 +863,9 @@ fn protocol() -> io::Result<()> {
                     "textDocument/hover"
                     | "textDocument/definition"
                     | "textDocument/completion"
+                    | "textDocument/references"
+                    | "textDocument/inlayHint"
+                    | "textDocument/semanticTokens/full"
                         if let Some(q) = &mut queue
                             && let Some(path) = file(&req.params)
                             && state.docs.contains_key(&path) =>

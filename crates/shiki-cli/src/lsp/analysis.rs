@@ -66,7 +66,32 @@ impl Server {
         }
         let start = list.len();
         let lines = Positions::new(&self.docs[path].text);
-        for (finding, severity) in self.lint(path) {
+        // Keep the Edition 2026 quick-fix linter (ADR 0396) only for
+        // graphs it can consume directly. Never translate a Stage 2 graph
+        // back through the seed checker for diagnostics.
+        let findings = if analysis
+            .request
+            .modules
+            .iter()
+            .any(|m| !crate::stage2_detect::seed_lint_compatible(&m.source))
+        {
+            let config = self.project(path).map(|p| p.lint).unwrap_or_default();
+            analysis
+                .binding_lints()
+                .into_iter()
+                .filter_map(|f| {
+                    let severity = match config.get(f.code) {
+                        Some(package::LintSeverity::Allow) => return None,
+                        Some(package::LintSeverity::Deny) => 1,
+                        _ => 2,
+                    };
+                    f.suppressed.is_none().then_some((f, severity))
+                })
+                .collect()
+        } else {
+            self.lint(path)
+        };
+        for (finding, severity) in findings {
             list.push(actions::diagnostic(&lines, &finding, severity));
         }
         if let Some(key) = key {
@@ -165,7 +190,7 @@ impl Server {
 }
 
 impl Analysis {
-    fn location(&self, span: &SourceLoc) -> Option<(&str, Value)> {
+    pub(super) fn location(&self, span: &SourceLoc) -> Option<(&str, Value)> {
         let module = self.request.modules.get(span.file)?;
         module.source.get(span.start..span.end)?;
         Some((
@@ -200,93 +225,5 @@ impl Analysis {
                 list.push(item);
             }
         }
-    }
-
-    pub fn answer(&self, req: &lsp_server::Request, state: &Server) -> Option<Value> {
-        let text = &self.request.modules[0].source;
-        let at = offset(text, &req.params["position"])?;
-        if req.method == "textDocument/completion" {
-            // Module members, including declarations the seed parser cannot read.
-            let prefix = text[..at].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
-            let receiver = prefix
-                .strip_suffix('.')?
-                .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
-                .next()?;
-            let import = crate::imports::parse_imports(text)
-                .ok()?
-                .into_iter()
-                .find(|i| i.alias.text == receiver)?;
-            let file = self
-                .request
-                .modules
-                .iter()
-                .position(|m| m.key.split('\0').next() == Some(&import.path))?;
-            let mut items = BTreeMap::new();
-            for s in &self.response.symbols {
-                if s.file == file && s.visibility == "public" && s.kind != "method" {
-                    let kind = match s.kind.as_str() {
-                        "function" | "fn" | "macro" => 3,
-                        "const" => 21,
-                        _ => 7,
-                    };
-                    let name = if s.kind == "macro" {
-                        format!("{}!", s.name)
-                    } else {
-                        s.name.clone()
-                    };
-                    items.insert(name.clone(), json!({"label":name,"kind":kind}));
-                }
-            }
-            return (!items.is_empty()).then(|| Value::Array(items.into_values().collect()));
-        }
-        let at = navigate::normalize(text, at);
-        let contains = |s: &SourceLoc| s.file == 0 && (s.start..s.end).contains(&at);
-        let target = self
-            .response
-            .references
-            .iter()
-            .find(|g| contains(&g.definition) || g.references.iter().any(contains));
-        if req.method == "textDocument/definition" {
-            let (uri, range) = self.location(&target?.definition)?;
-            return Some(json!({"uri":uri,"range":range}));
-        }
-        // A call expression's type is the return type, not the function
-        // signature. Combine the worker's declaration with the editor's
-        // doc comments and contracts. Keep inferred spans for locals.
-        if let Some(group) = target
-            && let Some(symbol) = self
-                .response
-                .symbols
-                .iter()
-                .find(|s| s.selection_range == group.definition)
-        {
-            let signature = symbol
-                .signature
-                .as_ref()
-                .map(|ty| format!("{}: {ty}", symbol.name));
-            if let Some(hover) = state.query(&req.method, &req.params, signature.as_deref()) {
-                return Some(hover);
-            }
-        }
-        let markdown = state.markdown;
-        let ty = self
-            .response
-            .types
-            .iter()
-            .filter(|t| contains(&t.span))
-            .min_by_key(|t| t.span.end - t.span.start)?;
-        let (_, range) = self.location(&ty.span)?;
-        let name = text.get(ty.span.start..ty.span.end)?;
-        let mut label = if name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            format!("{name}: {}", ty.ty)
-        } else {
-            ty.ty.clone()
-        };
-        if markdown {
-            label = format!("```shiki\n{label}\n```");
-        }
-        Some(
-            json!({"contents":{"kind":if markdown {"markdown"} else {"plaintext"},"value":label},"range":range}),
-        )
     }
 }

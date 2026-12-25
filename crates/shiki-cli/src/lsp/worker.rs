@@ -43,6 +43,8 @@ pub(super) struct Queue {
     publishing: bool,
     pending: BTreeSet<PathBuf>,
     results: BTreeMap<PathBuf, Box<Analysis>>,
+    // Never publish diagnostics or answer navigation from repaired text.
+    completions: BTreeMap<PathBuf, Box<Analysis>>,
     errors: BTreeMap<String, Vec<Value>>,
     failures: VecDeque<Instant>,
     debounce: Duration,
@@ -77,6 +79,7 @@ impl Queue {
             publishing: false,
             pending: BTreeSet::new(),
             results: BTreeMap::new(),
+            completions: BTreeMap::new(),
             errors: BTreeMap::new(),
             failures: VecDeque::new(),
             debounce: milliseconds("SHIKI_LSP_DEBOUNCE_MS", 75),
@@ -216,6 +219,7 @@ impl Queue {
         self.supersede();
         self.publishing = false;
         self.results.clear();
+        self.completions.clear();
         self.errors.clear();
         self.pending = state.docs.keys().cloned().collect();
         let edit = method == "textDocument/didChange";
@@ -290,8 +294,11 @@ impl Queue {
                 .get(&active.path)
                 .is_some_and(|d| d.version.max(0) == result.request.document_version)
         {
-            self.pending.remove(&active.path);
-            self.results.insert(active.path, result);
+            if self.pending.remove(&active.path) {
+                self.results.insert(active.path, result);
+            } else {
+                self.completions.insert(active.path, result);
+            }
         }
         Ok(())
     }
@@ -326,13 +333,52 @@ impl Queue {
             if self.answering.is_some() {
                 return Ok(self.active.as_ref().map(|a| a.deadline));
             }
+            let repair = self.queries.front().and_then(|(path, req)| {
+                if req.method != "textDocument/completion" {
+                    return None;
+                }
+                self.results.get(path)?.repair(&req.params)
+            });
             let path = if let Some((path, req)) = self.queries.front() {
-                if self.results.contains_key(path) || self.errors.contains_key(&uri(path)) {
+                // A declaration can be used by another open root which
+                // imports it. Wait only for this generation's open roots.
+                if req.method == "textDocument/references"
+                    && self.results.contains_key(path)
+                    && let Some(next) = self.pending.first()
+                {
+                    next.clone()
+                } else if let Some(source) = &repair
+                    && self
+                        .completions
+                        .get(path)
+                        .is_none_or(|r| &r.request.modules[0].source != source)
+                {
+                    path.clone()
+                } else if self.results.contains_key(path) || self.errors.contains_key(&uri(path)) {
                     let response = match self.results.get(path) {
-                        Some(result) => match result.answer(req, state) {
-                            Some(answer) => Response::new_ok(req.id.clone(), answer),
-                            None => state.request(req.id.clone(), &req.method, &req.params),
-                        },
+                        Some(result)
+                            if repair.is_some()
+                                && let Some(recovered) = self.completions.get(path)
+                                && let Some(at) = offset(
+                                    &result.request.modules[0].source,
+                                    &req.params["position"],
+                                ) =>
+                        {
+                            Response::new_ok(
+                                req.id.clone(),
+                                recovered.completions(
+                                    &result.request.modules[0].source,
+                                    at,
+                                    state.snippets,
+                                ),
+                            )
+                        }
+                        Some(result) => Response::new_ok(
+                            req.id.clone(),
+                            result
+                                .answer(req, state, &self.results)
+                                .unwrap_or(Value::Null),
+                        ),
                         None => {
                             let error = &self.errors[&uri(path)][0];
                             Response::new_err(
@@ -354,8 +400,9 @@ impl Queue {
                         .send(Event::Answer(self.serial, response))
                         .map_err(|_| io::Error::other("LSP event loop closed"))?;
                     continue;
+                } else {
+                    path.clone()
                 }
-                path.clone()
             } else if let Some(active) = &self.active {
                 return Ok(Some(active.deadline));
             } else if self.due.is_some_and(|due| due <= now) {
@@ -381,14 +428,23 @@ impl Queue {
                 return Ok(Some(active.deadline));
             }
             self.serial += 1;
-            let packet = state
-                .snapshot(&path, self.generation)
+            let snapshot = if let Some(source) = repair {
+                let mut request = self.results[&path].request.clone();
+                request.modules[0].source = source;
+                Ok(request)
+            } else {
+                state.snapshot(&path, self.generation)
+            };
+            let packet = snapshot
                 .map_err(|msg| ("SHK-I004", msg))
                 .and_then(|req| Packet::new(self.serial, req).map_err(|msg| ("SHK-B001", msg)));
             let request = match packet {
                 Ok(req) => req,
                 Err((code, message)) => {
-                    self.pending.remove(&path);
+                    if !self.pending.remove(&path) {
+                        self.reject(-32803, &message, output)?;
+                        continue;
+                    }
                     self.errors.insert(
                         uri(&path),
                         vec![json!({"source":"Shiki","code":code,"severity":1,
@@ -458,7 +514,11 @@ mod tests {
         });
         tx.send(Event::Reply(
             1,
-            Ok(Box::new(Analysis { request, response })),
+            Ok(Box::new(Analysis {
+                request,
+                response,
+                index: Default::default(),
+            })),
         ))
         .unwrap();
         // Simulate returning from a synchronous editor handler after the

@@ -59,7 +59,7 @@ pub struct ModuleInfoResponse {
     pub error: Option<ModuleInfoError>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceLoc {
     pub file: usize,
@@ -135,6 +135,22 @@ pub struct AnalysisReferenceGroup {
     pub references: Vec<SourceLoc>,
 }
 
+/// Optional worker data. All spans use the same original bytes as the
+/// public type and reference tables. Tokens cover the entry module only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorData {
+    pub tokens: Vec<(usize, usize, String)>,
+    pub facts: Vec<EditorFact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorFact {
+    pub kind: String,
+    pub span: SourceLoc,
+    pub parent: SourceLoc,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AnalysisResponse {
@@ -146,6 +162,8 @@ pub struct AnalysisResponse {
     pub symbols: Vec<AnalysisSymbol>,
     pub types: Vec<AnalysisType>,
     pub references: Vec<AnalysisReferenceGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorData>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

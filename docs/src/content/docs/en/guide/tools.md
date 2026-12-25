@@ -3,7 +3,7 @@ title: Editor, LSP, REPL & Developer Tools
 description: Set up VS Code, shiki lsp, shiki repl, shiki notebook, shiki mcp, check --all --policy, and runtime backtraces.
 ---
 
-- **VS Code & LSP**: Install the extension from `editors/vscode` or point any LSP-capable editor to `shiki lsp` for real-time diagnostics, hover types, go-to-definition, formatting, and completion.
+- **VS Code & LSP**: Install the extension from `editors/vscode` or point any LSP-capable editor to `shiki lsp` for diagnostics, navigation, and completion. The [LSP guide](../lsp/) shows how to enable type hints and compares the Stage 2 and Stage 0 backends.
 - **Interactive REPL**: `shiki repl` evaluates expressions, shows types, and supports multi-line declarations.
 - **Multi-error & SQL Policy Checking**:
   ```sh
