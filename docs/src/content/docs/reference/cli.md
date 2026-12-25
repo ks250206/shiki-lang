@@ -75,6 +75,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki abi app.wasm --metadata app.json` | ABI とハッシュを照合。v0.9・v1.0 開発版からの移行には `--compatible` を追加 |
 | `shiki compat` | [Edition 2026 の文法と標準メソッド](../compatibility/)を JSON に出力 |
 | `shiki compat --against edition.json` | 保存した基準との互換性を確認 |
+| `shiki cache info [--format json]` | ビルド・旧世代・依存（グローバルとワークスペース）・失敗テスト記録の各キャッシュのパス・件数・サイズを表示 |
+| `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | 既定では依存キャッシュを保持したまま、ビルド・旧世代・失敗テスト記録のキャッシュを安全に削除 |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
 | `shiki <fmt\|check\|lint\|test\|doc\|build> [--workspace \| -p NAME]` | `[workspace]` のメンバーを依存順の決定的な順序で一括実行（各メンバーの `shiki.lock` を独立解決し、外部依存のバージョンずれを警告） |
 | `shiki test tests/` / `shiki check tests/` | `shiki.toml` のないディレクトリでは、その下のすべての `.shiki` ファイルを相対パスのモジュール（`account/deposit.shiki` は `account.deposit`）として検査・テスト。`run` はファイルの指定が必要 |
@@ -133,6 +135,29 @@ Stage 2 の `check`、`build`、`run`、`test` と自己ホスト版 LSP は、�
 - `SHIKI_CACHE_TRACE=1` で再利用した項目（`hit`）と再計算した項目（`miss`）を標準エラーに出します。全体が一致するとモジュール別の照会は省略します。
 - `SHIKI_CACHE_DIR` に自分だけが書き込めるディレクトリの絶対パスを指定します。未指定時は `SHIKI_BUILD_CACHE`、次に利用者のキャッシュを使います。`stage2-v1` 以下にはソース本文も含まれるため、共有・公開しないでください。コンパイラ停止中にこのサブディレクトリを削除すると再生成できます。
 - `--save-temps` と `--policy` はインクリメンタルキャッシュを使いません。通常の利用者ビルドでは保存時も C ランタイムを再利用できます。保存先を利用できない場合もコンパイルを続けます。`--emit core` と `--emit core-json` は従来の出力形式です。
+
+### キャッシュ管理（`shiki cache`）
+
+Shiki はオフラインビルド（`--offline` / `--locked`）の再現性を損なわずに容量を回収できるよう、キャッシュを 4 つに分類して管理します。
+
+- **ビルドキャッシュ**: 現行のインクリメンタルキャッシュ（`stage2-v1`）と C99 ランタイムキャッシュ（`dev-rt-v1`、`runtime-locks`）。
+- **旧世代キャッシュ**: 現行ツールチェーンが参照しなくなった廃止済みディレクトリ（`cargo-v1`、`runtime-v1`、`native-v1`、`incremental-v1`）と、現行世代より古い番号の世代（`stage2-v*` / `dev-rt-v*` / `test-v*`）。将来の世代や無関係なディレクトリは削除しません。
+- **依存キャッシュ**: グローバルの Git ベアミラー・検証済みバンドル（`$SHIKI_CACHE_DIR/git` または `~/.shiki/cache/git`）と、パッケージ内のワークスペース依存キャッシュ（`.shiki/cache`）。
+- **失敗テスト記録**: `shiki test --failed` が使用する記録ファイル（`$SHIKI_TEST_CACHE/test-v1`、未設定時は `$XDG_CACHE_HOME/shiki/test-v1`・`~/.cache/shiki/test-v1`・Windows は `%LOCALAPPDATA%\shiki\test-v1`）。
+
+```sh
+shiki cache info
+shiki cache info --format json
+shiki cache clean --dry-run
+shiki cache clean                 # ビルド・旧世代・失敗テスト記録のみ削除（依存キャッシュは保持）
+shiki cache clean --legacy        # 旧世代キャッシュのみ削除
+shiki cache clean --build         # ビルドキャッシュと旧世代キャッシュを削除
+shiki cache clean --failed-tests  # 失敗テスト記録のみ削除
+shiki cache clean --deps          # グローバルおよびワークスペースの依存キャッシュを削除
+shiki cache clean --all           # 4 種類すべてのキャッシュを削除
+```
+
+`shiki cache info` は未作成のディレクトリを作りません。`info`・`clean` ともにシンボリックリンク先を辿らず、キャッシュ外のファイルを誤って削除しないよう検査します。
 
 ### Stage 2 Unified CLI (ADR 0309)
 

@@ -586,14 +586,15 @@ pub fn is_full_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-pub fn cache_root(project_root: &Path) -> PathBuf {
+pub fn global_cache_root() -> Option<PathBuf> {
     if let Some(dir) = env::var_os("SHIKI_CACHE_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("git");
+        return Some(PathBuf::from(dir).join("git"));
     }
-    if let Some(home) = env::home_dir() {
-        return home.join(".shiki").join("cache").join("git");
-    }
-    project_root.join(".shiki").join("cache").join("git")
+    env::home_dir().map(|home| home.join(".shiki").join("cache").join("git"))
+}
+
+pub fn cache_root(project_root: &Path) -> PathBuf {
+    global_cache_root().unwrap_or_else(|| project_root.join(".shiki").join("cache").join("git"))
 }
 
 /// Build an isolated `git` command.

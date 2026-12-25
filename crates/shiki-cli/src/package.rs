@@ -69,6 +69,17 @@ fn mandatory_error(path: &Path, reason: impl std::fmt::Display) -> Error {
     }
 }
 
+pub fn locate_optional() -> Option<PathBuf> {
+    let cwd = env::current_dir().ok()?;
+    cwd.ancestors()
+        .find(|p| p.join(MANIFEST).is_file())
+        .map(Path::to_owned)
+}
+
+pub fn global_git_cache_root() -> Option<PathBuf> {
+    git::global_cache_root()
+}
+
 fn locate() -> Result<PathBuf> {
     let cwd = env::current_dir().map_err(|e| error(Path::new("."), e))?;
     cwd.ancestors()

@@ -9,6 +9,8 @@ mod bindings;
 mod builtin_args;
 mod bundle;
 #[cfg(not(target_family = "wasm"))]
+mod cache;
+#[cfg(not(target_family = "wasm"))]
 mod compat;
 #[cfg(not(target_family = "wasm"))]
 mod development;
@@ -387,6 +389,8 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki profile [file.shiki|directory] [--policy FILE]
        shiki abi [artifact --metadata FILE [--compatible]]
        shiki compat [--against FILE] [--format json]
+       shiki cache info [--format json]
+       shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]
        Cache option for check/run/test/build/bench/lsp: --no-cache
        Project options for check/run/test/build/prove/profile/sbom: --locked --offline --registry DIR
        Workspace options for fmt/check/lint/test/doc/build: --workspace -p|--package NAME
@@ -630,6 +634,10 @@ fn command() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "plot") {
         return plot_export::command(&args.skip(1).collect::<Vec<_>>());
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if args.peek().is_some_and(|arg| arg == "cache") {
+        return cache::command(&args.skip(1).collect::<Vec<_>>());
     }
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "wit-bindings") {
@@ -2436,6 +2444,7 @@ const COMMANDS: &[&str] = &[
     "profile",
     "abi",
     "compat",
+    "cache",
     "fmt",
     "kernel",
     "model",
