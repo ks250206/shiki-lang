@@ -287,6 +287,12 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
             let marker = dir.path().join("host-backend");
             shiki_compiler::compiler_host::write_preparation(&marker)?;
             let mut cmd = std::process::Command::new(binary);
+            // Internal queries read the marker payload. Never let their CRT
+            // inherit the LSP reader's blocked stdin handle on Windows.
+            // Public analysis/module-info and interactive run still use stdin.
+            if crate::current_command() == "lsp" || marker.with_extension("inputs").is_file() {
+                cmd.stdin(std::process::Stdio::null());
+            }
             if shiki_compiler::incremental::disabled() {
                 cmd.env("SHIKI_NO_CACHE", "1");
             }

@@ -14,6 +14,8 @@ import check
 import core_json
 import infer
 import lexer
+import local as local_check
+import no_alloc
 import origin
 import parser
 import resolve
@@ -907,10 +909,319 @@ fn analysis_error_json(doc_version: Int, graph_gen: Int, message: String) -> Str
   "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":[],\"diagnostics\":[" + diag_json(diag) + "],\"symbols\":[],\"types\":[],\"references\":[]}"
 }
 
+// Opt-in worker extension (ADR 0397). Keep the public symbol list and
+// single-shot queries unchanged. Tokenize the original entry, including the
+// identifiers between f-string segments, even during syntax recovery.
+fn editor_tokens(source: String) -> String {
+  let input = lexer.lex(source)
+  let keywords = lexer.reserved()
+  let mut out: Array[String] = []
+  for t in input.tokens {
+    let kind = match t.kind {
+      lexer.Kind.Eof | lexer.Kind.Newline => continue,
+      lexer.Kind.Trivia => {
+        let word = lexer.text(input.source, t).trim()
+        if !word.starts_with("//") && !word.starts_with("/*") { continue }
+        "comment"
+      },
+      lexer.Kind.String | lexer.Kind.Char | lexer.Kind.FStart | lexer.Kind.FMiddle | lexer.Kind.FEnd | lexer.Kind.FPlain => "string",
+      lexer.Kind.Int | lexer.Kind.Float => "number",
+      lexer.Kind.Label => "keyword",
+      lexer.Kind.Ident => if keywords.contains(lexer.text(input.source, t)) { "keyword" } else { "identifier" },
+      _ => "symbol",
+    }
+    out = out.push("[" + t.start.to_string() + "," + t.end.to_string() + "," + quote(kind) + "]")
+  }
+  list(out)
+}
+
+// The parent is the declaring item, lexical scope or callee, as appropriate.
+// Use the same DFS and specialization maps as types and definition groups.
+fn fact(mapper: SpanMapper, file: Int, kind: String, span: Span, parent: Span, detail: String) -> String {
+  let at = match map_loc(mapper, resolve.at(file, span)) { Some(l) => l, None => return "" }
+  let owner = match map_loc(mapper, resolve.at(file, parent)) { Some(l) => l, None => return "" }
+  if at.start == at.end {
+    return ""
+  }
+  "{\"kind\":" + quote(kind) + ",\"span\":" + opt_loc_json(Some(at)) + ",\"parent\":" + opt_loc_json(Some(owner)) + ",\"detail\":" + quote(detail) + "}"
+}
+
+fn pattern_facts(out: Array[String], mapper: SpanMapper, file: Int, arena: Array[Expr], id: Int, scope: Span) -> Array[String] {
+  let mut result = out
+  let node = arena[id]
+  match node.kind {
+    Syntax.Pat(ast.Pattern.Bind(n)) | Syntax.Pat(ast.Pattern.At(n)) => {
+      result = result.push(fact(mapper, file, "pattern", n.span, scope, ""))
+    },
+    Syntax.Pat(_) => (),
+    _ => return result,
+  }
+  for child in node.children { result = pattern_facts(result, mapper, file, arena, child, scope) }
+  result
+}
+
+// Only positional value arguments occupy hint slots. The parser encodes
+// named arguments (including shorthand) as calls to @argument:name.
+fn argument_facts(out: Array[String], mapper: SpanMapper, file: Int, arena: Array[Expr], children: Array[Int], callee: Span) -> Array[String] {
+  let mut result = out
+  for id in children {
+    let child = arena[id]
+    match child.kind {
+      Syntax.Annotation(_) => continue,
+      Syntax.Expr(ExprKind.Call(key)) if key.text.starts_with("@argument:") => continue,
+      _ => { result = result.push(fact(mapper, file, "argument", child.span, callee, "")) },
+    }
+  }
+  result
+}
+
+// ADR 0111. Only record expressions with a bare spread request defaults.
+// Join the parser's keys to the inferred nominal type before mapping spans:
+// a shorthand use also resolves to a local, and patterns are not literals.
+fn default_structs(checked: infer.Checked, mapper: SpanMapper, tables: TypeNameTables) -> String {
+  let mut supplied: Map[Int, Array[String]] = Map.new()
+  for md in checked.g.modules {
+    if map_file(mapper, md.file) != 0 { continue }
+    for e in md.program.arena {
+      if let Syntax.Expr(ExprKind.Record(ast.RecordKind.DefaultStruct, _, _, keys)) = e.kind {
+        supplied = supplied.insert(resolve.packed(resolve.at(md.file, e.span)), keys)
+      }
+    }
+  }
+  if supplied.is_empty() {
+    return "[]"
+  }
+  let mut out: Array[String] = []
+  for (at, ty) in checked.types {
+    let keys = match supplied.get(resolve.packed(at)) { Some(k) => k, None => continue }
+    let name = match ty { types.Ty.TyNamed(n, _) => n, _ => continue }
+    let record = match checked.g.records.get(name) { Some(r) => r, None => continue }
+    let span = match map_loc(mapper, at) { Some(l) => l, None => continue }
+    let mut required: Array[String] = []
+    for field in record.source.fields {
+      if field.default_value.is_none() { required = required.push(quote(field.name.text)) }
+    }
+    let label = restore_type_names(types.show(ty), tables, span.file)
+    out = out.push("{\"span\":" + opt_loc_json(Some(span)) + ",\"type\":" + quote(label) + ",\"supplied\":" + list(keys.iter().map(quote).collect()) + ",\"required\":" + list(required) + "}")
+  }
+  list(out)
+}
+
+fn editor_facts(modules: Array[Module], mapper: SpanMapper, trees: Map[String, Program]) -> String {
+  let mut out: Array[String] = []
+  for md in modules {
+    // Expansion discards macros and folds their calls. Keep the original
+    // lexical scopes and use sites, even when checking succeeded.
+    let p = trees.get(md.path).unwrap_or(md.program)
+    let file = md.file
+    let mut records: Set[(Int, Int)] = Set.new()
+    for s in p.structs {
+      records = records.insert((s.name.span.start, s.name.span.end))
+      for g in s.generics { out = out.push(fact(mapper, file, "generic", g.name.span, s.name.span, "")) }
+      for f in s.fields {
+        if f.name.text.starts_with("@") { continue }
+        out = out.push(fact(mapper, file, "field", f.name.span, s.name.span, visibility_name(f.visibility)))
+        out = out.push(fact(mapper, file, "annotation", f.ty.span, f.name.span, ""))
+      }
+    }
+    for en in p.enums {
+      for v in en.variants { out = out.push(fact(mapper, file, "variant", v.name.span, en.name.span, "")) }
+    }
+    let mut functions = p.functions
+    for tr in p.traits {
+      for m in tr.methods { out = out.push(fact(mapper, file, "traitMethod", m.name.span, tr.name.span, "")) }
+      for m in tr.defaults {
+        out = out.push(fact(mapper, file, "defaultMethod", m.signature.name.span, tr.name.span, ""))
+      }
+      functions = functions.concat(tr.defaults)
+    }
+    for m in p.macros {
+      out = out.push(fact(mapper, file, "macro", m.signature.name.span, m.signature.name.span, visibility_name(m.visibility)))
+    }
+    for imp in p.impls {
+      if imp.derived { continue }
+      if let Some(tr) = imp.interface {
+        out = out.push(fact(mapper, file, "implements", tr.span, imp.target.span, resolve.interface_name(imp)))
+      }
+      for m in imp.methods {
+        let key = m.signature.name
+        if key.span.start >= SYNTHETIC || records.contains((key.span.start, key.span.end)) {
+          // No declaration site exists. Only advertise the member, never
+          // turn its type's span into a method or a self parameter.
+          out = out.push(fact(mapper, file, "generatedMethod", imp.target.span, imp.target.span, key.text))
+          continue
+        }
+        functions = functions.push(m)
+        out = out.push(fact(mapper, file, "method", key.span, imp.target.span, resolve.interface_name(imp)))
+      }
+    }
+    for f in functions {
+      let name = f.signature.name.span
+      let key = f.signature.name.text
+      if f.extern_c || key.contains("$") { continue }
+      if name.start >= SYNTHETIC || records.contains((name.start, name.end)) {
+        if key.contains("@") {
+          let parts = key.split("@")
+          for s in p.structs {
+            if s.name.text == parts[0] {
+              out = out.push(fact(mapper, file, "generatedAssociated", s.name.span, s.name.span, parts[1]))
+            }
+          }
+        }
+        continue
+      }
+      if key.contains("@") {
+        out = out.push(fact(mapper, file, "associated", name, name, key.split("@")[0]))
+      }
+      let mut slot = 0
+      for a in f.signature.params {
+        if !a.mutable && !a.name.text.starts_with("param$") && a.name.span.start < SYNTHETIC {
+          out = out.push(fact(mapper, file, "parameter", a.name.span, name, slot.to_string()))
+          if let Some(ty) = a.annotation { out = out.push(fact(mapper, file, "annotation", ty.span, a.name.span, "")) }
+        }
+        if a.name.text != "self" { slot = slot + 1 }
+      }
+      if f.body >= 0 { out = out.push(fact(mapper, file, "body", p.arena[f.body].span, name, "")) }
+      for id in f.preconditions { out = out.push(fact(mapper, file, "requires", p.arena[id].span, name, "")) }
+      for id in f.postconditions { out = out.push(fact(mapper, file, "ensures", p.arena[id].span, name, "")) }
+      if let Some(id) = f.measure { out = out.push(fact(mapper, file, "decreases", p.arena[id].span, name, "")) }
+    }
+    for e in p.arena {
+      if e.span.start >= SYNTHETIC || records.contains((e.span.start, e.span.end)) { continue }
+      if let Syntax.Expr(ExprKind.MacroCall(n)) = e.kind {
+        out = out.push(fact(mapper, file, "macroUse", n.span, n.span, n.text))
+      }
+      if map_file(mapper, file) != 0 { continue }
+      match e.kind {
+        Syntax.Expr(ExprKind.Block) => {
+          for id in e.children {
+            let stmt = p.arena[id]
+            if stmt.kind == Syntax.Stmt(Statement.Bind) && !stmt.children.is_empty() {
+              out = pattern_facts(out, mapper, file, p.arena, stmt.children[0], e.span)
+            }
+            if let Syntax.Stmt(Statement.Let(n, _, _)) = stmt.kind {
+              out = out.push(fact(mapper, file, "local", n.span, e.span, ""))
+              for child in stmt.children {
+                if let Syntax.Annotation(ty) = p.arena[child].kind {
+                  out = out.push(fact(mapper, file, "annotation", ty.span, n.span, ""))
+                }
+              }
+            }
+          }
+        },
+        Syntax.Expr(ExprKind.Closure(names, annotations, _, _, _, _)) => {
+          for i in 0..<names.len() {
+            let kind = if annotations[i].is_some() { "closure" } else { "inferredClosure" }
+            out = out.push(fact(mapper, file, kind, names[i].span, e.span, ""))
+          }
+        },
+        Syntax.Expr(ExprKind.For(_)) => {
+          out = pattern_facts(out, mapper, file, p.arena, e.children[0], p.arena[e.children.last().unwrap()].span)
+        },
+        Syntax.Expr(ExprKind.Match(arms)) => {
+          for arm in arms {
+            let body = p.arena[arm.body].span
+            let start = match arm.guard { Some(id) => p.arena[id].span.start, None => body.start }
+            out = pattern_facts(out, mapper, file, p.arena, arm.pattern, Span { start, end: body.end })
+          }
+        },
+        Syntax.Expr(ExprKind.Call(n)) if !n.text.starts_with("@") => {
+          out = argument_facts(out, mapper, file, p.arena, e.children, n.span)
+        },
+        Syntax.Expr(ExprKind.Method(n)) => {
+          out = argument_facts(out, mapper, file, p.arena, e.children[1..<e.children.len()], n.span)
+        },
+        _ => (),
+      }
+    }
+  }
+  list(out.iter().filter(fn(s: String) { !s.is_empty() }).collect())
+}
+
 // Stage 2: versioned full semantic analysis over an in-memory module snapshot.
 pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)]) -> (Bool, String) {
+  let (ok, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false)
+  (ok, rendered)
+}
+
+// Only successful checks enter the cache. Trees precede expansion, while
+// inference tables refer to DFS file numbers in the ordered graph.
+struct Snapshot { path: String, sources: Array[(String, String)], trees: Map[String, Program], checked: Option[infer.Checked], reused: Int }
+
+fn cold() -> Snapshot { Snapshot { path: "", sources: [], trees: Map.new(), checked: None, reused: 0 } }
+
+// Like incremental.interface, retain the complete declaration surface for
+// global method lookup. Ignore only ordinary entry function bodies.
+fn surface(m: Module, source: String) -> Array[String] {
+  if m.defines_macros || source.contains("comptime") {
+    return [source]
+  }
+  let text = lexer.source_of(source)
+  let mut pieces: Array[String] = []
+  let mut cursor = 0
+  for f in m.program.functions {
+    if f.extern_c || !f.signature.generics.is_empty() || f.body < 0 { continue }
+    let span = m.program.arena[f.body].span
+    if span.start > f.signature.name.span.end && span.start >= cursor && span.end <= source.byte_len() {
+      pieces = pieces.push(lexer.excerpt(text, cursor, span.start))
+      cursor = span.end
+    }
+  }
+  pieces.push(lexer.excerpt(text, cursor, source.byte_len()))
+}
+
+fn reusable(old: Snapshot, sources: Array[(String, String)], g: resolve.Globals) -> Set[Int] {
+  let mut hits: Set[Int] = Set.new()
+  let c = match old.checked { Some(c) => c, None => return hits }
+  if sources.len() != old.sources.len() || g.modules.len() != c.g.modules.len() || no_alloc.has_any(g) || local_check.has_any(g) {
+    return hits
+  }
+  for i in 1..<sources.len() {
+    if sources[i] != old.sources[i] {
+      return hits
+    }
+  }
+  for i in 0..<g.modules.len() {
+    if g.modules[i].path != c.g.modules[i].path {
+      return hits
+    }
+  }
+  let same = old.sources[0] == sources[0]
+  if !same {
+    if surface(g.modules[0], sources[0].1) != surface(c.g.modules[0], old.sources[0].1) {
+      return hits
+    }
+    // A moved entry declaration invalidates references into it.
+    for (site, target) in c.defs {
+      if site.file != 0 && target.file == 0 {
+        return hits
+      }
+    }
+  }
+  for i in 0..<g.modules.len() {
+    if same || (i != 0 && !c.reread.contains(i)) { hits = hits.insert(i) }
+  }
+  hits
+}
+
+fn restore(fresh: infer.Checked, old: Snapshot, hits: Set[Int]) -> infer.Checked {
+  if hits.is_empty() {
+    return fresh
+  }
+  let c = old.checked.unwrap()
+  let mut defs = fresh.defs
+  let mut inferred = fresh.types
+  for pair in c.defs { if hits.contains(pair.0.file) { defs = defs.push(pair) } }
+  for pair in c.types { if hits.contains(pair.0.file) { inferred = inferred.push(pair) } }
+  let mut reread = fresh.reread
+  for file in c.reread { if hits.contains(file) { reread = reread.push(file) } }
+  infer.Checked { defs, types: inferred, reread, ..fresh }
+}
+
+fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)], old: Snapshot, editor: Bool) -> (Bool, String, Snapshot) {
+  let mut saved = cold()
   if entries.is_empty() {
-    return (false, analysis_error_json(doc_version, graph_gen, "analysis request requires at least one module"))
+    return (false, analysis_error_json(doc_version, graph_gen, "analysis request requires at least one module"), saved)
   }
   let mut sources: Array[(String, String)] = []
   let mut paths: Array[String] = []
@@ -950,7 +1261,15 @@ pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String
 
   let mut diagnostics: Array[AnalysisDiag] = []
   let mut syntax_broken = false
-  for (i, (_, code)) in specialized.iter().enumerate() {
+  let mut cached: Map[String, Program] = Map.new()
+  for (i, (key, code)) in specialized.iter().enumerate() {
+    let path = key.split("\0")[0]
+    if i < old.sources.len() && old.sources[i] == specialized[i] {
+      if let Some(tree) = old.trees.get(path) {
+        cached = cached.insert(path, tree)
+        continue
+      }
+    }
     let tree = parser.parse_recovering(code)
     for d in tree.input.diagnostics.concat(tree.diagnostics) {
       syntax_broken = true
@@ -963,15 +1282,19 @@ pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String
   let mut type_entries: Array[(Loc, String)] = []
   let mut ref_groups: Array[(Loc, Array[Loc])] = []
 
+  let mut facts = "[]"
+  let mut defaults = "[]"
   if syntax_broken {
     let fallback_mods = parse_fallback_modules(specialized, Set.new())
+    if editor { facts = editor_facts(fallback_mods, req_mapper, Map.new()) }
     symbols = extract_symbols(sources, specialized, fallback_mods, req_mapper, None, tables)
   } else {
-    let (load_order, _) = resolve.order(specialized)
+    let (load_order, trees) = resolve.order_with(specialized, cached)
     let order_mapper = SpanMapper { limits, passes, synthetics: empty_synthetics, file_map: load_order }
-    match resolve.load(specialized) {
+    match resolve.load_with(specialized, trees) {
       Err(p) => {
         let fallback_mods = parse_fallback_modules(specialized, Set.new())
+        if editor { facts = editor_facts(fallback_mods, req_mapper, Map.new()) }
         symbols = extract_symbols(sources, specialized, fallback_mods, req_mapper, None, tables)
         // Primary diagnostic uses `order_mapper` (DFS -> request), while `fallback_mods`
         // declaration lookups (`related` / `suggestedFixes`) use `req_mapper` (request order).
@@ -990,18 +1313,25 @@ pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String
         let mapper = SpanMapper { limits, passes, synthetics: mod_synthetics, file_map: fmap }
         let unused_mods = parse_fallback_modules(specialized, loaded_req)
         let unused_syms = extract_symbols(sources, specialized, unused_mods, req_mapper, None, tables)
+        if editor { facts = editor_facts(modules, mapper, trees) }
         match resolve.globals(modules) {
           Err(p) => {
             symbols = extract_symbols(sources, specialized, modules, mapper, None, tables).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
             diagnostics = diagnostics.push(enrich_diagnostic(p, sources, modules, mapper, mapper, tables))
           },
           Ok(g) => {
-            match infer.check_all(g, true) {
+            let hits = reusable(old, specialized, g)
+            match infer.check_missing(g, true, hits) {
               Err(p) => {
                 symbols = extract_symbols(sources, specialized, g.modules, mapper, None, tables).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
                 diagnostics = diagnostics.push(enrich_diagnostic(p, sources, g.modules, mapper, mapper, tables))
               },
-              Ok((checked, problems)) => {
+              Ok((fresh, problems)) => {
+                let checked = restore(fresh, old, hits)
+                if problems.is_empty() {
+                  if editor { defaults = default_structs(checked, mapper, tables) }
+                  saved = Snapshot { path: paths[0], sources: specialized, trees, checked: Some(checked), reused: hits.len() }
+                }
                 symbols = extract_symbols(sources, specialized, checked.g.modules, mapper, Some(checked), tables).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
                 for p in problems {
                   diagnostics = diagnostics.push(enrich_diagnostic(p, sources, checked.g.modules, mapper, mapper, tables))
@@ -1071,7 +1401,12 @@ pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String
     "{\"definition\":" + loc_json(group.0.file, group.0.start, group.0.end) + ",\"references\":" + uses + "}"
   }).collect())
 
-  (true, "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json + "}")
+  let extra = if editor {
+    let mut dependencies: Array[String] = []
+    for i in 1..<sources.len() { dependencies = dependencies.push(editor_tokens(sources[i].1)) }
+    ",\"editor\":{\"tokens\":" + editor_tokens(sources[0].1) + ",\"dependencies\":" + list(dependencies) + ",\"facts\":" + facts + ",\"defaultStructs\":" + defaults + "}"
+  } else { "" }
+  (true, "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json + extra + "}", saved)
 }
 
 pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console, FileSystem } {
@@ -1125,27 +1460,13 @@ pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console
       return Ok(())
     },
   }
-  let mods = match field(req, "modules").as_array() {
-    Some(xs) => xs,
-    None => {
-      print(analysis_error_json(doc_version, graph_gen, "missing 'modules' array in analysis request"))
+  let entries = match request_entries(req) {
+    Ok(xs) => xs,
+    Err(msg) => {
+      print(analysis_error_json(doc_version, graph_gen, msg))
       await Cli.exit(1)
       return Ok(())
     },
-  }
-  let mut entries: Array[(String, String, String)] = []
-  for item in mods {
-    let key = field(item, "key").as_string().unwrap_or("@")
-    let path = field(item, "path").as_string().unwrap_or(key)
-    let source = match field(item, "source").as_string() {
-      Some(s) => s,
-      None => {
-        print(analysis_error_json(doc_version, graph_gen, "missing 'source' string in analysis request"))
-        await Cli.exit(1)
-        return Ok(())
-      },
-    }
-    entries = entries.push((key, path, source))
   }
   let (ok, rendered) = analysis(doc_version, graph_gen, entries)
   print(rendered)
@@ -1153,6 +1474,68 @@ pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console
     await Cli.exit(1)
   }
   Ok(())
+}
+
+fn request_entries(req: Value) -> Result[Array[(String, String, String)], String] {
+  let mods = match field(req, "modules").as_array() {
+    Some(xs) => xs,
+    None => return Err("missing 'modules' array in analysis request"),
+  }
+  let mut entries: Array[(String, String, String)] = []
+  for item in mods {
+    let key = field(item, "key").as_string().unwrap_or("@")
+    let path = field(item, "path").as_string().unwrap_or(key)
+    let source = match field(item, "source").as_string() {
+      Some(s) => s,
+      None => return Err("missing 'source' string in analysis request"),
+    }
+    entries = entries.push((key, path, source))
+  }
+  Ok(entries)
+}
+
+// The resolver addresses trees by import path. A snapshot with two
+// package identities for that path cannot safely share the resolver map.
+fn worker_analysis(version: Int, generation: Int, entries: Array[(String, String, String)], old: Snapshot, editor: Bool) -> (Bool, String, Snapshot) {
+  let mut paths: Set[String] = Set.new()
+  for (key, _, _) in entries {
+    let path = key.split("\0")[0]
+    if paths.contains(path) {
+      return (false, analysis_error_json(version, generation, "ambiguous module key: " + path), cold())
+    }
+    paths = paths.insert(path)
+  }
+  analyze(version, generation, entries, old, editor)
+}
+
+// Only the parent reads files and resolves packages. Invalid host frames
+// end this worker, never the LSP. Retain at most eight recent roots.
+pub async fn worker() -> Result[Unit, String] effects { Async, Console } {
+  let mut recent: Array[Snapshot] = []
+  loop {
+    let body = await Cli.read_frame()?
+    if body == "" {
+      return Ok(())
+    }
+    let req = serde.parse_json(body)?
+    let _ = require_schema_version(req)?
+    let id = require_non_negative_field(req, "requestId")?
+    let version = require_non_negative_field(req, "documentVersion")?
+    let generation = require_non_negative_field(req, "graphGeneration")?
+    let entries = request_entries(req)?
+    let mut old = cold()
+    let mut keep: Array[Snapshot] = []
+    for item in recent {
+      if !entries.is_empty() && item.path == entries[0].1 { old = item } else { keep = keep.push(item) }
+    }
+    let (_, result, saved) = worker_analysis(version, generation, entries, old, field(req, "editor") == Value.Raw("true"))
+    if saved.checked.is_some() {
+      if keep.len() >= 8 { keep = keep[1..<keep.len()] }
+      recent = keep.push(saved)
+    }
+    let response = "{\"requestId\":" + id.to_string() + ",\"reusedModules\":" + saved.reused.to_string() + ",\"result\":" + result + "}"
+    print("Content-Length: " + response.byte_len().to_string() + "\r\n\r\n" + response)
+  }
 }
 
 @test

@@ -1,4 +1,4 @@
-//! Synchronous stdio LSP. Keep open buffers authoritative, including imports.
+//! Stdio LSP. Keep open buffers authoritative, including imports.
 use crate::{Project, package};
 use lsp_server::{Message, Notification, Response};
 use serde_json::{Value, json};
@@ -12,13 +12,23 @@ use std::{
 };
 use url::Url;
 mod actions;
+mod analysis;
 mod complete;
 mod editor;
+mod fixes;
 mod navigate;
+mod rename;
+mod scoped_imports;
+mod seed;
+mod semantic;
 mod symbols;
+mod transport;
+mod worker;
+mod workspace;
 
 #[derive(Default)]
 struct Server {
+    workspace: Option<workspace::Index>,
     docs: BTreeMap<PathBuf, Document>,
     published: BTreeSet<String>,
     // One successful check per open document. Re-resolve all files (including
@@ -27,9 +37,14 @@ struct Server {
     versioned_edits: bool,
     /// The client renders Markdown hovers.
     markdown: bool,
+    snippets: bool,
     /// The workspace folders, for workspace/symbol.
     roots: Vec<PathBuf>,
+    folders: BTreeMap<PathBuf, PathBuf>,
+    open_uris: BTreeMap<PathBuf, String>,
+    register_watchers: bool,
 }
+#[derive(Clone)]
 struct Document {
     text: String,
     version: i64,
@@ -101,9 +116,16 @@ fn file(params: &Value) -> Option<PathBuf> {
     if url.scheme() != "file" {
         return Some(virtual_path(text));
     }
-    url.to_file_path()
+    let path = url
+        .to_file_path()
         .ok()
-        .filter(|path| path.is_absolute() && path.to_str().is_some())
+        .filter(|path| path.is_absolute() && path.to_str().is_some());
+    // A Unix file URI from a remote editor has no drive on Windows.
+    // Analyze the overlay without guessing a local directory for imports.
+    if cfg!(windows) && path.is_none() && url.host_str().is_none() {
+        return Some(virtual_path(text));
+    }
+    path.map(|p| workspace::identity(&p))
 }
 fn uri(path: &Path) -> String {
     if let Some(uri) = VIRTUAL
@@ -116,6 +138,14 @@ fn uri(path: &Path) -> String {
     Url::from_file_path(path)
         .expect("absolute document path")
         .to_string()
+}
+
+fn source_uri(source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "shiki-source:/{:x}.shiki",
+        Sha256::digest(source.as_bytes())
+    )
 }
 
 fn capabilities() -> Value {
@@ -184,10 +214,14 @@ impl Server {
         let capabilities = &params["capabilities"];
         self.versioned_edits =
             capabilities["workspace"]["workspaceEdit"]["documentChanges"] == true;
+        self.snippets =
+            capabilities["textDocument"]["completion"]["completionItem"]["snippetSupport"] == true;
         self.markdown = capabilities["textDocument"]["hover"]["contentFormat"]
             .as_array()
             .and_then(|formats| formats.first())
             .is_some_and(|f| f == "markdown");
+        self.register_watchers =
+            capabilities["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"] == true;
         let mut roots: Vec<PathBuf> = params["workspaceFolders"]
             .as_array()
             .into_iter()
@@ -196,6 +230,11 @@ impl Server {
             .chain(params["rootUri"].as_str())
             .filter_map(|u| Url::parse(u).ok()?.to_file_path().ok())
             .collect();
+        for root in &mut roots {
+            let canonical = workspace::identity(root);
+            self.folders.insert(canonical.clone(), root.clone());
+            *root = canonical;
+        }
         roots.dedup();
         self.roots = roots;
     }
@@ -210,7 +249,7 @@ impl Server {
                     Err(message) => Response::new_err(id, -32803, message),
                 };
             }
-            "textDocument/codeAction" => self.code_actions(params).unwrap_or(json!([])),
+            "textDocument/codeAction" => self.seed_actions(params),
             "textDocument/documentSymbol" => self.document_symbols(params).unwrap_or(Value::Null),
             "workspace/symbol" => self.workspace_symbols(params),
             "textDocument/semanticTokens/full" => {
@@ -233,9 +272,32 @@ impl Server {
         Response::new_ok(id, result)
     }
 
+    fn client_uri(&self, p: &Path) -> String {
+        let p = workspace::identity(p);
+        if let Some(url) = self.open_uris.get(&p) {
+            return url.clone();
+        }
+        if let Some((root, folder)) = self
+            .folders
+            .iter()
+            .filter(|(r, _)| p.starts_with(r))
+            .max_by_key(|(r, _)| r.components().count())
+        {
+            return uri(&folder.join(p.strip_prefix(root).unwrap()));
+        }
+        uri(&p)
+    }
+
+    fn overlay(&self, path: &Path) -> Option<&str> {
+        self.docs
+            .get(path)
+            .or_else(|| self.docs.get(&workspace::identity(path)))
+            .map(|doc| doc.text.as_str())
+    }
+
     fn read(&self, path: &Path) -> io::Result<String> {
-        if let Some(doc) = self.docs.get(path) {
-            return Ok(doc.text.clone());
+        if let Some(text) = self.overlay(path) {
+            return Ok(text.to_owned());
         }
         // A document without a file imports standard modules only (ADR
         // 0130): its directory is a made-up path, never read from disk.
@@ -254,6 +316,13 @@ impl Server {
         for dir in entry.ancestors().skip(1) {
             if dir.join("shiki.toml").is_file() && entry.starts_with(dir.join("src")) {
                 let mut project = package::open_readonly(Some(dir))?;
+                // A path dependency may also have a locked snapshot. Let both
+                // frontends read its live overlay, including speculative edits.
+                for package in &mut project.packages {
+                    if !package.registry {
+                        package.snapshot = None;
+                    }
+                }
                 project.entry = entry.to_owned();
                 return Ok(project);
             }
@@ -271,7 +340,7 @@ impl Server {
             report,
             lint,
         } = loaded;
-        files.push((uri(entry), source.to_owned()));
+        files.push((self.client_uri(entry), source.to_owned()));
         let project = self.project(entry).map_err(|e| {
             Diagnostic::new(
                 "SHK-I004",
@@ -295,23 +364,17 @@ impl Server {
                 .get(id)
                 .map_or(text.as_str(), |(_, s)| s.as_str());
             *location = if !path.is_absolute() || report.virtual_files.contains(&id) {
-                use sha2::{Digest, Sha256};
-                format!(
-                    "shiki-source:/{:x}.shiki",
-                    Sha256::digest(original.as_bytes())
-                )
+                source_uri(original)
             } else {
-                uri(path)
+                self.client_uri(path)
             };
         }
         result
     }
     fn publish(&mut self, output: &mut impl Write) -> io::Result<()> {
         let mut messages = BTreeMap::<String, Vec<Value>>::new();
-        let mut versions = BTreeMap::new();
         for (path, doc) in &self.docs {
-            versions.insert(uri(path), doc.version);
-            messages.entry(uri(path)).or_default();
+            messages.entry(self.client_uri(path)).or_default();
             let mut loaded = Loaded::default();
             let result = self.program(path, &mut loaded);
             let Loaded {
@@ -336,7 +399,7 @@ impl Server {
                 && key.as_ref() == Some(previous)
             {
                 messages
-                    .entry(uri(path))
+                    .entry(self.client_uri(path))
                     .or_default()
                     .extend_from_slice(diagnostics);
                 continue;
@@ -346,7 +409,7 @@ impl Server {
                 && let Ok(program) = &result
                 && let Ok(checked) = shiki_interpreter::check(program)
             {
-                let list = messages.entry(uri(path)).or_default();
+                let list = messages.entry(self.client_uri(path)).or_default();
                 let start = list.len();
                 let lines = Positions::new(&doc.text);
                 for mut f in crate::development::findings(&files[0].1, program, &checked) {
@@ -380,6 +443,19 @@ impl Server {
                 }
             }
         }
+        self.publish_messages(messages, output)
+    }
+
+    fn publish_messages(
+        &mut self,
+        mut messages: BTreeMap<String, Vec<Value>>,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        let mut versions = BTreeMap::new();
+        for (path, doc) in &self.docs {
+            versions.insert(self.client_uri(path), doc.version);
+            messages.entry(self.client_uri(path)).or_default();
+        }
         let current = messages.keys().cloned().collect();
         for old in std::mem::replace(&mut self.published, current) {
             messages.entry(old).or_default();
@@ -406,6 +482,8 @@ impl Server {
                 let Some(text) = doc["text"].as_str() else {
                     return false;
                 };
+                self.open_uris
+                    .insert(path.clone(), doc["uri"].as_str().unwrap().to_owned());
                 self.docs.insert(
                     path,
                     Document {
@@ -447,12 +525,43 @@ impl Server {
             }
             "textDocument/didClose" => {
                 self.docs.remove(&path);
+                self.open_uris.remove(&path);
                 self.checks.remove(&path);
             }
             "textDocument/didSave" => {}
             _ => return false,
         }
         true
+    }
+    fn navigation<'a>(
+        &self,
+        path: &Path,
+        loaded: &'a Loaded,
+        program: &'a Program,
+        checked: Option<&'a shiki_interpreter::Checked<'a>>,
+    ) -> navigate::Index<'a> {
+        let files = &loaded.files;
+        let project = self.project(path).ok();
+        // An import resolves in the package of the file that declares it:
+        // the open document's, or the package whose sources hold the file.
+        let module_file = |file: usize, import: &str| {
+            let project = project.as_ref()?;
+            let from = if file == 0 {
+                0
+            } else {
+                let path = Url::parse(&files.get(file)?.0).ok()?.to_file_path().ok()?;
+                project
+                    .packages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| path.starts_with(&p.src))
+                    .max_by_key(|(_, p)| p.src.components().count())?
+                    .0
+            };
+            let (id, module) = project.resolve(from, import);
+            Some(self.client_uri(&project.module_file(id, &module)))
+        };
+        navigate::Index::new(loaded, program, checked, &module_file)
     }
     fn query(&self, method: &str, p: &Value) -> Option<Value> {
         if method == "shiki/source" {
@@ -522,27 +631,7 @@ impl Server {
         if method == "shiki/proof" {
             return editor::proof(&loaded, &program, checked.as_ref()?, cursor);
         }
-        let project = self.project(&path).ok();
-        // An import resolves in the package of the file that declares it:
-        // the open document's, or the package whose sources hold the file.
-        let module_file = |file: usize, import: &str| {
-            let project = project.as_ref()?;
-            let from = if file == 0 {
-                0
-            } else {
-                let path = Url::parse(&files.get(file)?.0).ok()?.to_file_path().ok()?;
-                project
-                    .packages
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| path.starts_with(&p.src))
-                    .max_by_key(|(_, p)| p.src.components().count())?
-                    .0
-            };
-            let (id, module) = project.resolve(from, import);
-            Some(uri(&project.module_file(id, &module)))
-        };
-        let index = navigate::Index::new(&loaded, &program, checked.as_ref(), &module_file);
+        let index = self.navigation(&path, &loaded, &program, checked.as_ref());
         let lines: Vec<Positions> = (0..files.len())
             .map(|file| Positions::new(loaded.text(file)))
             .collect();
@@ -648,7 +737,7 @@ fn format(text: &str) -> Option<String> {
 /// One framed message: the JSON body, or `None` at the end of the input.
 /// A malformed header cannot be resynchronized and ends the session; a
 /// body that is not a JSON-RPC message is answered and skipped.
-fn read_frame(input: &mut impl io::BufRead) -> io::Result<Option<Vec<u8>>> {
+fn read_frame(input: &mut impl io::BufRead, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let mut size = None;
     let mut line = String::new();
     loop {
@@ -675,6 +764,12 @@ fn read_frame(input: &mut impl io::BufRead) -> io::Result<Option<Vec<u8>>> {
     }
     let size =
         size.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no Content-Length"))?;
+    if size > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
     let mut body = vec![0; size];
     input.read_exact(&mut body)?;
     Ok(Some(body))
@@ -697,12 +792,76 @@ fn decode(body: &[u8]) -> Result<Message, (i32, String)> {
 }
 
 fn protocol() -> io::Result<()> {
-    let mut input = io::stdin().lock();
+    use std::sync::mpsc;
+    use transport::Event;
+    let (tx, rx) = mpsc::channel();
+    let mut queue =
+        (crate::frontend::primary() == "stage2").then(|| worker::Queue::new(tx.clone()));
+    std::thread::Builder::new()
+        .name("shiki-lsp-input".into())
+        .spawn(move || {
+            let mut input = io::stdin().lock();
+            loop {
+                let frame = read_frame(&mut input, usize::MAX);
+                let done = !matches!(frame, Ok(Some(_)));
+                if tx.send(Event::Input(frame)).is_err() || done {
+                    break;
+                }
+            }
+        })?;
     let mut output = io::stdout().lock();
     let mut state = Server::default();
     let mut initialized = false;
     let mut shutdown = false;
-    while let Some(body) = read_frame(&mut input)? {
+    let mut deferred = std::collections::VecDeque::new();
+    loop {
+        let deadline = match &mut queue {
+            Some(q) => q.drive(&mut state, &mut output)?,
+            None => None,
+        };
+        output.flush()?;
+        let event = if let Some(event) = deferred.pop_front() {
+            event
+        } else if let Some(deadline) = deadline {
+            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Ok(e) => e,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            }
+        } else {
+            let Ok(e) = rx.recv() else { break };
+            e
+        };
+        let body = match event {
+            Event::Input(frame) => match frame? {
+                Some(b) => b,
+                None => break,
+            },
+            Event::Reply(id, result) => {
+                if let Some(q) = &mut queue {
+                    q.reply(id, result, &state, &mut output)?;
+                }
+                continue;
+            }
+            Event::Diagnostics(generation, messages) => {
+                if let Some(q) = &mut queue {
+                    q.publish(generation, messages, &mut state, &mut output)?;
+                }
+                continue;
+            }
+            Event::Deadline(id) => {
+                if let Some(q) = &mut queue {
+                    q.expire(id, &mut output)?;
+                }
+                continue;
+            }
+            Event::Answer(id, response) => {
+                if let Some(q) = &mut queue {
+                    q.answer(id, response, &mut output)?;
+                }
+                continue;
+            }
+        };
         let message = match decode(&body) {
             Ok(message) => message,
             Err((code, reason)) => {
@@ -714,6 +873,20 @@ fn protocol() -> io::Result<()> {
         match message {
             Message::Request(req) => {
                 let method = req.method.as_str();
+                if initialized
+                    && !shutdown
+                    && matches!(
+                        method,
+                        "textDocument/prepareRename"
+                            | "textDocument/rename"
+                            | "workspace/symbol"
+                            | "textDocument/references"
+                    )
+                    && state.revalidate_workspace()
+                    && let Some(q) = &mut queue
+                {
+                    q.update(&state, "workspace/didChangeWatchedFiles", &mut output)?;
+                }
                 let response = match method {
                     "initialize" if initialized => Response::new_err(
                         req.id,
@@ -733,9 +906,46 @@ fn protocol() -> io::Result<()> {
                     ),
                     "shutdown" => {
                         shutdown = true;
+                        if let Some(mut q) = queue.take() {
+                            q.shutdown(&mut state, &rx, &mut deferred, &mut output)?;
+                        }
                         Response::new_ok(req.id, Value::Null)
                     }
                     _ if shutdown => Response::new_err(req.id, -32600, "server shut down".into()),
+                    "shiki/source"
+                        if let Some(q) = &queue
+                            && let Some(source) = q.source(&req.params) =>
+                    {
+                        Response::new_ok(req.id, source)
+                    }
+                    "textDocument/hover"
+                    | "textDocument/definition"
+                    | "textDocument/completion"
+                    | "textDocument/rename"
+                    | "textDocument/prepareRename"
+                    | "textDocument/codeAction"
+                    | "textDocument/references"
+                    | "textDocument/inlayHint"
+                    | "textDocument/semanticTokens/full"
+                        if let Some(q) = &mut queue
+                            && let Some(path) = file(&req.params)
+                            && state.docs.contains_key(&path) =>
+                    {
+                        q.enqueue(req, path);
+                        continue;
+                    }
+                    "textDocument/references"
+                    | "textDocument/rename"
+                    | "textDocument/prepareRename"
+                        if queue.is_none()
+                            && let Some(result) =
+                                state.seed_search(method, &req.params, &mut output)? =>
+                    {
+                        match result {
+                            Ok(value) => Response::new_ok(req.id, value),
+                            Err(reason) => Response::new_err(req.id, -32803, reason),
+                        }
+                    }
                     _ => state.request(req.id, method, &req.params),
                 };
                 Message::Response(response).write(&mut output)?;
@@ -748,10 +958,37 @@ fn protocol() -> io::Result<()> {
                 };
             }
             // Notifications before initialize are dropped (LSP 3.17).
-            Message::Notification(n)
-                if initialized && !shutdown && state.update(&n.method, &n.params) =>
-            {
-                state.publish(&mut output)?
+            Message::Notification(n) if initialized && !shutdown => {
+                if n.method == "initialized" && std::mem::take(&mut state.register_watchers) {
+                    let watchers =
+                        json!([{"globPattern":"**/*.shiki"},{"globPattern":"**/shiki.toml"}]);
+                    let registration = json!({
+                        "id":"shiki-watch", "method":"workspace/didChangeWatchedFiles",
+                        "registerOptions":{"watchers":watchers}
+                    });
+                    Message::Request(lsp_server::Request::new(
+                        "shiki-watch".to_string().into(),
+                        "client/registerCapability".into(),
+                        json!({"registrations":[registration]}),
+                    ))
+                    .write(&mut output)?;
+                } else if n.method == "$/cancelRequest" {
+                    if let Some(q) = &mut queue {
+                        q.cancel(&n.params["id"], &mut output)?;
+                    }
+                } else if state.update(&n.method, &n.params)
+                    || matches!(
+                        n.method.as_str(),
+                        "workspace/didChangeConfiguration" | "workspace/didChangeWatchedFiles"
+                    )
+                {
+                    state.refresh_workspace(&n.method, &n.params);
+                    if let Some(q) = &mut queue {
+                        q.update(&state, &n.method, &mut output)?;
+                    } else {
+                        state.publish(&mut output)?;
+                    }
+                }
             }
             _ => {}
         }

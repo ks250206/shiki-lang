@@ -1256,6 +1256,7 @@ fn clean_inventory(
 }
 
 #[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)] // Windows read-only attribute.
 fn clear_readonly_regular_file(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;

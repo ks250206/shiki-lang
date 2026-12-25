@@ -23,7 +23,7 @@ fn functions(program: &Program) -> impl Iterator<Item = &Function> {
         .filter(|f| !f.name.span.is_synthetic() && f.body.span.end > f.name.span.end)
 }
 
-fn valid_identifier(name: &str) -> bool {
+pub(super) fn valid_identifier(name: &str) -> bool {
     let Ok(tokens) = lex(name) else { return false };
     let [ident, _] = tokens.as_slice() else {
         return false;
@@ -144,9 +144,8 @@ impl Server {
         let local = functions(program).any(|f| {
             f.name.span.file == 0 && f.name.span.end <= decl.start && decl.end <= f.body.span.end
         });
-        // Top-level items of this file (ADR 0099 consts included). A pub
-        // item of a package or of a directory with other modules may be
-        // used by another file, which this rename cannot see.
+        // Public workspace items go through seed_search. Do not let an
+        // unresolved one fall through to a single-document edit.
         let item = program
             .functions
             .iter()
@@ -169,7 +168,7 @@ impl Server {
             }
             if item.public && self.shared(path) {
                 return Err(format!(
-                    "'{name}' is pub and other files may use it; renaming across files is not supported"
+                    "'{name}' may be used by other files and could not be indexed safely"
                 ));
             }
         }

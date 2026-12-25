@@ -1675,7 +1675,10 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
         }
     }
     found.extend(lost_groups(p, checked));
-    found.sort_by_key(|f| f.span.start);
+    apply_suppressions(src, found)
+}
+
+pub(crate) fn apply_suppressions(src: &str, mut found: Vec<Finding>) -> Vec<Finding> {
     let ranges = line_ranges(src);
     let list = suppressions(src);
     for f in &mut found {

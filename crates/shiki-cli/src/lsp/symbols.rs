@@ -82,38 +82,6 @@ fn spelled<'t>(text: &'t str, n: &Name) -> Option<&'t str> {
         .filter(|s| !s.is_empty())
 }
 
-/// The `.shiki` files below `dir`, without hidden directories, visiting at
-/// most a few thousand directory entries so a large folder stays fast.
-fn source_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files = vec![];
-    let mut pending = vec![dir.to_owned()];
-    let mut budget = 20_000usize;
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            budget = budget.saturating_sub(1);
-            if budget == 0 {
-                return files;
-            }
-            let path = entry.path();
-            let hidden = entry.file_name().to_string_lossy().starts_with('.');
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() && !hidden && entry.file_name() != "target" => {
-                    pending.push(path)
-                }
-                Ok(kind) if kind.is_file() && path.extension().is_some_and(|e| e == "shiki") => {
-                    files.push(path)
-                }
-                _ => {}
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
 impl Server {
     pub(super) fn document_symbols(&self, params: &Value) -> Option<Value> {
         let path = file(params)?;
@@ -296,7 +264,7 @@ impl Server {
 
     /// Items whose name contains the query's characters in order, in the
     /// `.shiki` files of the workspace folders and the open documents.
-    pub(super) fn workspace_symbols(&self, params: &Value) -> Value {
+    pub(super) fn workspace_symbols(&mut self, params: &Value) -> Value {
         let query: Vec<char> = params["query"]
             .as_str()
             .unwrap_or("")
@@ -315,39 +283,33 @@ impl Server {
         // The open documents first, then the files of the workspace
         // folders or, without folders, of the packages of open documents.
         let mut paths: Vec<PathBuf> = self.docs.keys().cloned().collect();
-        let mut dirs = self.roots.clone();
-        if dirs.is_empty() {
-            dirs.extend(self.docs.keys().filter_map(|p| {
-                p.ancestors()
-                    .skip(1)
-                    .find(|d| d.join("shiki.toml").is_file())
-                    .map(Path::to_owned)
-            }));
-            dirs.sort();
-            dirs.dedup();
-        }
-        for dir in dirs {
-            for path in source_files(&dir) {
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
-        }
+        self.workspace();
+        let index = self.workspace.as_ref().unwrap();
+        paths.extend(
+            index
+                .sources
+                .keys()
+                .filter(|p| !self.docs.contains_key(*p))
+                .cloned(),
+        );
         let mut out = vec![];
         for path in paths {
-            let Ok(text) = self.read(&path) else {
+            let Some(text) = self
+                .overlay(&path)
+                .or_else(|| index.sources.get(&path).map(String::as_str))
+            else {
                 continue;
             };
-            let Some(program) = parse(&text) else {
+            let Some(program) = parse(text) else {
                 continue;
             };
-            let location = uri(&path);
+            let location = self.client_uri(&path);
             let mut add = |n: &Name, kind: u8, container: Option<&str>| {
-                if let Some(name) = spelled(&text, n)
+                if let Some(name) = spelled(text, n)
                     && matches(name)
                 {
                     let mut value = json!({"name":name,"kind":kind,
-                        "location":{"uri":location,"range":range(&text,n.span)}});
+                        "location":{"uri":location,"range":range(text,n.span)}});
                     if let Some(container) = container {
                         value["containerName"] = json!(container);
                     }
@@ -373,7 +335,7 @@ impl Server {
                 add(&f.name, 12, None);
             }
             for i in program.impls.iter().filter(|i| !i.derived) {
-                let target = spelled(&text, &i.target).map(str::to_owned);
+                let target = spelled(text, &i.target).map(str::to_owned);
                 for m in &i.methods {
                     add(&m.name, 6, target.as_deref());
                 }
@@ -390,7 +352,6 @@ impl Server {
     pub(super) fn semantic_tokens(&self, params: &Value) -> Option<Value> {
         let path = file(params)?;
         let text = &self.docs.get(&path)?.text;
-        let lines = Positions::new(text);
         let tokens = lex(text).ok()?;
         let mut loaded = Loaded::default();
         let program = self.program(&path, &mut loaded).ok();
@@ -421,28 +382,8 @@ impl Server {
             .copied()
             .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof))
             .collect();
-        // (line, UTF-16 character, length, type, modifiers), one token per
-        // line: clients need not support multiline tokens.
-        let mut absolute = vec![];
-        let mut emit = |span: Span, kind: &str, modifiers: u32| {
-            let mut start = span.start;
-            for piece in text[span.start..span.end].split_inclusive('\n') {
-                let body = piece.trim_end_matches(['\n', '\r']);
-                let lead = body.len() - body.trim_start().len();
-                let body = body.trim();
-                if !body.is_empty() {
-                    let at = lines.position(start + lead);
-                    absolute.push((
-                        at["line"].as_u64().unwrap_or(0) as u32,
-                        at["character"].as_u64().unwrap_or(0) as u32,
-                        body.encode_utf16().count() as u32,
-                        token_type(kind),
-                        modifiers,
-                    ));
-                }
-                start += piece.len();
-            }
-        };
+        let mut encoder = Encoder::new(text);
+        let mut emit = |span, kind: &str, modifiers| encoder.emit(span, kind, modifiers);
         for (i, t) in significant.iter().enumerate() {
             let word = t.text(text);
             let next = significant.get(i + 1).map_or("", |n| n.text(text));
@@ -502,6 +443,48 @@ impl Server {
                 emit(t.span, "comment", 0);
             }
         }
+        Some(encoder.finish())
+    }
+}
+
+pub(super) struct Encoder<'a> {
+    text: &'a str,
+    lines: Positions<'a>,
+    absolute: Vec<(u32, u32, u32, u32, u32)>,
+}
+
+impl<'a> Encoder<'a> {
+    pub(super) fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            lines: Positions::new(text),
+            absolute: vec![],
+        }
+    }
+    pub(super) fn emit(&mut self, span: Span, kind: &str, modifiers: u32) {
+        let text = self.text;
+        let lines = &self.lines;
+        let absolute = &mut self.absolute;
+        let mut start = span.start;
+        for piece in text[span.start..span.end].split_inclusive('\n') {
+            let body = piece.trim_end_matches(['\n', '\r']);
+            let lead = body.len() - body.trim_start().len();
+            let body = body.trim();
+            if !body.is_empty() {
+                let at = lines.position(start + lead);
+                absolute.push((
+                    at["line"].as_u64().unwrap_or(0) as u32,
+                    at["character"].as_u64().unwrap_or(0) as u32,
+                    body.encode_utf16().count() as u32,
+                    token_type(kind),
+                    modifiers,
+                ));
+            }
+            start += piece.len();
+        }
+    }
+    pub(super) fn finish(self) -> Value {
+        let mut absolute = self.absolute;
         absolute.sort_unstable();
         let mut out = vec![];
         let (mut last_line, mut last_char) = (0u32, 0u32);
@@ -514,6 +497,6 @@ impl Server {
             out.extend([line - last_line, delta, length, kind, modifiers]);
             (last_line, last_char) = (line, character);
         }
-        Some(json!({"data":out}))
+        json!({"data":out})
     }
 }

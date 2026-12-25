@@ -465,15 +465,27 @@ pub fn has_f_string(source: &str) -> bool {
 /// Stage A check for `prepare_host` on an already-gathered package snapshot.
 /// Uses lexed tokens and parsed ASTs (no `text.contains("dyn")`).
 pub fn needs_host_preparation(source: &str) -> bool {
+    direct_program(source).is_none()
+}
+
+fn direct_program(source: &str) -> Option<Program> {
     let tokens = lex_code(source);
     if lexical_requires_stage2_tokens(&tokens).is_some()
         || lexical_stage2_only_syntax(&tokens).is_some()
         || has_dyn_keyword(&tokens)
         || has_deque_from(&tokens)
     {
-        return true;
+        return None;
     }
-    shiki_syntax::parse_syntax(source).map_or(true, |p| updates_maps(&tokens, &p))
+    let p = shiki_syntax::parse_syntax(source).ok()?;
+    (!updates_maps(&tokens, &p)).then_some(p)
+}
+
+/// Only use the Edition 2026 quick-fix linter for graphs which require
+/// neither Stage 2 semantics nor translation to the seed grammar.
+pub fn seed_lint_compatible(source: &str) -> bool {
+    direct_program(source)
+        .is_some_and(|p| !has_any_const_generic(&p) && program_requires_stage2(&p).is_none())
 }
 
 /// Definitive Stage A `requires_stage2` reason on a single source file.

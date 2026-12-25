@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from candidate import pack
-from cleanroom_e2e import (EXE, ROOT, RUST, WINDOWS, environment, frame, gpu_result, rust_free,
+from cleanroom_e2e import (EXE, LSP_URI, ROOT, RUST, WINDOWS, environment, frame, gpu_result, rust_free,
                            unpack, verify_lsp, verify_offline_isolation, verify_package_tests)
 
 
@@ -95,9 +95,15 @@ class Cleanroom(unittest.TestCase):
                     documentFormattingProvider=True)
         shutdown = frame(dict(id=2, result=None))
         initialize = frame(dict(id=1, result=dict(capabilities=caps)))
-        verify_lsp(initialize + shutdown)
+        published = frame(dict(method="textDocument/publishDiagnostics", params=dict(
+            uri=LSP_URI, version=1, diagnostics=[dict(code="SHK-T001")])))
+        verify_lsp(initialize + published + shutdown)
+        with self.assertRaisesRegex(ValueError, "missing LSP diagnostics"):
+            verify_lsp(initialize + shutdown)
+        with self.assertRaisesRegex(ValueError, "unexpected LSP diagnostics"):
+            verify_lsp(initialize + published.replace(b"SHK-T001", b"SHK-T002") + shutdown)
         with self.assertRaises(ValueError):
-            verify_lsp(initialize + shutdown[:-1])
+            verify_lsp(initialize + published + shutdown[:-1])
         caps["hoverProvider"] = False
         with self.assertRaisesRegex(ValueError, "hover"):
             verify_lsp(frame(dict(id=1, result=dict(capabilities=caps))) + shutdown)

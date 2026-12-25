@@ -59,7 +59,7 @@ pub struct ModuleInfoResponse {
     pub error: Option<ModuleInfoError>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceLoc {
     pub file: usize,
@@ -135,6 +135,37 @@ pub struct AnalysisReferenceGroup {
     pub references: Vec<SourceLoc>,
 }
 
+/// Optional worker data. All spans use the same original bytes as the
+/// public type and reference tables. Dependency tokens follow request order after the entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorData {
+    pub tokens: Vec<(usize, usize, String)>,
+    #[serde(default)]
+    pub dependencies: Vec<Vec<(usize, usize, String)>>,
+    pub facts: Vec<EditorFact>,
+    #[serde(default, rename = "defaultStructs")]
+    pub default_structs: Vec<DefaultStruct>,
+}
+
+/// A checked record literal with a bare spread. Field names refer to the
+/// nominal record declaration, independently of local shorthand bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultStruct {
+    pub span: SourceLoc,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub supplied: Vec<String>,
+    pub required: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorFact {
+    pub kind: String,
+    pub span: SourceLoc,
+    pub parent: SourceLoc,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AnalysisResponse {
@@ -146,6 +177,8 @@ pub struct AnalysisResponse {
     pub symbols: Vec<AnalysisSymbol>,
     pub types: Vec<AnalysisType>,
     pub references: Vec<AnalysisReferenceGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorData>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +429,15 @@ pub fn parse_analysis_response(
 ) -> Result<AnalysisResponse, QueryError> {
     let response: AnalysisResponse = serde_json::from_str(raw)
         .map_err(|e| QueryError::Transport(format!("invalid analysis JSON response: {e}")))?;
+    validate_analysis_response(response, expected_doc_version, expected_graph_gen)
+}
+
+/// The worker envelope and the single-shot CLI share the same invariants.
+pub fn validate_analysis_response(
+    response: AnalysisResponse,
+    expected_doc_version: i64,
+    expected_graph_gen: i64,
+) -> Result<AnalysisResponse, QueryError> {
     if response.schema_version != QUERY_SCHEMA_VERSION {
         return Err(QueryError::Transport(format!(
             "unsupported analysis schemaVersion {} (expected {QUERY_SCHEMA_VERSION})",
