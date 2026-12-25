@@ -292,7 +292,7 @@ fn link_runtime(cx: Cx, at: ir.Span) -> Result[Cx, Failure] {
       blocks = blocks.push(ir.Block { span: at, params: moved_definitions(b.params, adts, at), instructions, terminator, unwind: b.unwind })
     }
     let signature = ir.Signature { module_id: cx.module_id, item: ir.Named { name: MODULE + "::" + names[i], span: at }, params, result: moved(f.signature.result, adts), row: f.signature.row }
-    functions = functions.push(ir.Function { instance: None, signature, blocks, ..f })
+    functions = functions.push(ir.Function { constructor: false, instance: None, signature, blocks, ..f })
   }
   Ok(Cx { p: ir.Program { adts: all, functions, ..cx.p }, runtime, scalar: found.get("AdScalar").unwrap(), tensor: found.get("AdTensor").unwrap(), tape: found.get("AdTape").unwrap(), ..cx })
 }
@@ -323,7 +323,7 @@ fn placeholder(cx: Cx, name: String, at: ir.Span, params: Array[Ty], result: Ty)
   let mut ps: Array[ir.Param] = []
   for (i, t) in params.iter().enumerate() { ps = ps.push(ir.Param { item: ir.Named { name: "a" + i.to_string(), span: at }, ty: t, is_local: false }) }
   let signature = ir.Signature { module_id: cx.module_id, item: ir.Named { name: MODULE + "::" + name, span: at }, params: ps, result, row: ir.pure() }
-  ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks: [] }
+  ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks: [] }
 }
 
 fn add_function(cx: Cx, f: ir.Function) -> (Cx, Int) {
@@ -591,7 +591,7 @@ fn request_copy(cx: Cx, id: Int) -> (Cx, Int) {
   let name = f.signature.item.name
   let signature = if name.starts_with("<prelude>::complex_") { ir.Signature { item: ir.Named { name: name + "$tracked", ..f.signature.item }, ..signature } } else { signature }
   let declaration = f.declaration.map(fn(d: (Int, Int)) { (cx.traits + d.0, d.1) })
-  let (cx, _) = add_function(cx, ir.Function { instance: None, declaration, captures: tracked_all(cx, f.captures), signature, blocks: [], ..f })
+  let (cx, _) = add_function(cx, ir.Function { constructor: false, instance: None, declaration, captures: tracked_all(cx, f.captures), signature, blocks: [], ..f })
   (cx, copy)
 }
 

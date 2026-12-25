@@ -315,7 +315,11 @@ pub struct Instance {
 
 // `declaration` is `Some((trait, slot))` for the bodiless declaration of a
 // trait method, the only target of `Callee.Dyn` (ADR 0265).
+// `constructor` marks the `T@try_from` that the compiler generated for a
+// refined type (ADR 0404). Only lowering sets it. The text and binary forms of
+// Core do not hold it, and a function that a module wrote never has it.
 pub struct Function {
+  pub constructor: Bool,
   pub kind: FunctionKind,
   pub instance: Option[Instance],
   pub declaration: Option[(Int, Int)],
@@ -1501,7 +1505,7 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
     let (row, i) = row(ts, i)?
     done(ts, i)?
     let signature = Signature { module_id, item, params: [], result, row }
-    r.function = Some(Function { signature, kind: FunctionKind.Plain, instance: None, declaration: None, captures: [], blocks: [] })
+    r.function = Some(Function { constructor: false, signature, kind: FunctionKind.Plain, instance: None, declaration: None, captures: [], blocks: [] })
     return Ok(r)
   }
   let mut f = r.function.ok_or("unexpected " + head + " outside a function")?

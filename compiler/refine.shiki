@@ -9,7 +9,9 @@ module refine
 // The pass runs that constructor on symbolic arguments, under the facts that
 // hold at the call. The call goes away only if every possible path returns
 // `Ok` and no operation on it can trap. In all other cases, and when the step
-// budget ends, the call stays as it was.
+// budget ends, the call stays as it was. The Wasm targets do not run the pass:
+// each function there compares its frame with the bytes of stack that are left,
+// so without the call a program could go on where it has to stop.
 //
 // No solver process, cache or clock takes part. `shiki prove` is unrelated.
 import ir
@@ -29,6 +31,12 @@ pub const CODE: String = "SHK-B008"
 const BUDGET: Int = 4096
 // How many inequalities one proof may hold.
 const SYSTEM: Int = 256
+// The parts of a field type, written out, and so the depth of its values.
+// Every target allows a depth of at least 10,000.
+const PARTS: Int = 256
+// A program without recursion and with fewer functions than this stays under
+// the limit of 10,000 calls.
+const FUNCTIONS: Int = 9000
 const DEPTH: Int = 64
 
 const PROVEN: String = "proven by contextual linear facts (trap-free)"
@@ -38,15 +46,17 @@ const CALL: String = "function call in predicate"
 const UNSUPPORTED: String = "non-linear / unsupported expression"
 const UNPROVEN: String = "unproven"
 const EXHAUSTED: String = "solver budget exceeded"
+const NESTED: String = "a field can hold a value of any depth, where the check counts toward the value depth limit"
 const RECURSION: String = "in recursion, where the check counts toward the call depth limit"
 const BRANCH: String = "the failure branch uses an operation that a target may reject"
+const DEAD: String = "no path runs this code"
 
 pub struct Site { pub at: Span, pub name: String, pub elided: Bool, pub reason: String }
 
 pub struct Elision { pub program: Program, pub sites: Array[Site] }
 
 pub fn text(s: Site) -> String {
-  format("check of '{}' {}: {}", s.name, if s.elided { "elided" } else { "retained" }, s.reason)
+  format("check of '{}' {}: {}", s.name, if s.elided { "elided" } else if s.reason == DEAD { "unreachable" } else { "retained" }, s.reason)
 }
 
 // ---- linear sums --------------------------------------------------------------
@@ -178,16 +188,24 @@ fn spend(s: Proof) -> Proof { Proof { budget: s.budget - 1, ..s } }
 
 fn fact(s: Proof, x: Sum) -> Proof { if x.terms.is_empty() || !small(x) { s } else { Proof { path: s.path.push(tight(x)), ..s } } }
 
-// Keep the tightest of the inequalities over the same atoms.
-fn include(system: Array[Sum], x: Sum) -> Array[Sum] {
+// Keep the tightest of the inequalities over the same atoms. Each addition
+// takes one step, and one that the system has no room for ends the proof.
+fn include(s: Proof, system: Array[Sum], x: Sum) -> (Proof, Array[Sum]) {
+  let s = spend(s)
+  if s.budget < 0 {
+    return (s, system)
+  }
   let mut out = system
   for i in 0..<out.len() {
     if out[i].terms == x.terms {
       if below(x.base, out[i].base) { out[i] = x }
-      return out
+      return (s, out)
     }
   }
-  out.push(x)
+  if out.len() >= SYSTEM {
+    return (Proof { budget: -1, ..s }, out)
+  }
+  (s, out.push(x))
 }
 
 fn factor(s: Sum, id: Int) -> Int {
@@ -241,10 +259,15 @@ fn holds(s: Proof, goal: Sum) -> (Proof, Bool) {
       taken[i] = true
       grew = true
       for (id, _) in f.terms { linked[id] = true }
-      system = include(system, f)
+      let (next, more) = include(s, system, f)
+      s = next
+      if s.budget < 0 {
+        return (s, false)
+      }
+      system = more
     }
   }
-  while system.len() <= SYSTEM {
+  while true {
     let id = cheapest(system, atoms)
     if id < 0 {
       return (s, false)
@@ -270,15 +293,17 @@ fn holds(s: Proof, goal: Sum) -> (Proof, Bool) {
           return (s, true)
         }
         if next.terms.is_empty() || !small(next) { continue }
-        kept = include(kept, next)
-        if kept.len() > SYSTEM {
-          return (Proof { budget: -1, ..s }, false)
+        let (after, more) = include(s, kept, next)
+        s = after
+        if s.budget < 0 {
+          return (s, false)
         }
+        kept = more
       }
     }
     system = kept
   }
-  (Proof { budget: -1, ..s }, false)
+  (s, false)
 }
 
 fn opposite(op: String) -> String {
@@ -338,8 +363,20 @@ fn separate(s: Proof) -> Proof {
 // ---- constructors ---------------------------------------------------------------
 
 // The generated constructor of a refined type. Field `k` of the record is
-// parameter `fields[k]`.
-struct Maker { index: Int, ty: Ty, name: String, fields: Array[Int], record: Int, variant: Int, closed: Bool }
+// parameter `fields[k]`. `record`, `variant` and `failures` are the values that
+// it makes itself: the record, its `Ok` and each `Err`.
+struct Maker {
+  index: Int,
+  ty: Ty,
+  name: String,
+  fields: Array[Int],
+  record: Int,
+  variant: Int,
+  failures: Array[Int],
+  closed: Bool,
+  // No field holds a value that can be of any depth.
+  shallow: Bool,
+}
 
 struct World { p: Program, makers: Array[Maker], by_function: Map[Int, Int] }
 
@@ -348,14 +385,18 @@ fn adt_name(p: Program, t: Ty) -> String { match t { Ty.Adt(i, _) => p.adts[i].i
 fn maker(p: Program, index: Int) -> Option[Maker] {
   let f = p.functions[index]
   let sig = f.signature
-  if !sig.item.name.ends_with("@try_from") || f.kind != ir.FunctionKind.Plain || f.declaration.is_some() || f.blocks.is_empty() || sig.row != ir.pure() {
+  if !f.constructor || f.kind != ir.FunctionKind.Plain || f.declaration.is_some() || f.blocks.is_empty() || sig.row != ir.pure() {
     return None
   }
   let ty = match sig.result { Ty.Adt(r, [t, Ty.String]) if p.adts[r].item.name == "Result" => t, _ => return None }
   let mut record = -1
   let mut variant = -1
   let mut fields: Array[Int] = []
+  let mut failures: Array[Int] = []
   for b in f.blocks {
+    if b.unwind.is_some() {
+      return None
+    }
     for i in b.instructions {
       match i.op {
         Op.Record(fs) if i.result.ty == ty => {
@@ -374,6 +415,7 @@ fn maker(p: Program, index: Int) -> Option[Maker] {
           }
           variant = i.result.id
         },
+        Op.Variant(1, _) if i.result.ty == sig.result => { failures = failures.push(i.result.id) },
         _ => (),
       }
     }
@@ -381,7 +423,76 @@ fn maker(p: Program, index: Int) -> Option[Maker] {
   if variant < 0 || fields.contains(-1) {
     return None
   }
-  Some(Maker { index, ty, name: adt_name(p, ty).split("::").last().unwrap_or(""), fields, record, variant, closed: false })
+  // The constructor may return nothing but what it makes itself.
+  match results(f) {
+    Some(values) if values.iter().all(fn(v: Int) { v == variant || failures.contains(v) }) => (),
+    _ => return None,
+  }
+  let shallow = sig.params.iter().all(fn(a: ir.Param) { parts(p, a.ty, PARTS) > 0 })
+  Some(Maker { index, ty, name: adt_name(p, ty).split("::").last().unwrap_or(""), fields, record, variant, failures, closed: false, shallow })
+}
+
+// The instructions whose values `f` can return, through block parameters.
+fn results(f: Function) -> Option[Array[Int]] {
+  let mut slots: Map[Int, (Int, Int)] = Map.new()
+  let mut todo: Array[Int] = []
+  for (n, b) in f.blocks.iter().enumerate() {
+    for (k, d) in b.params.iter().enumerate() { slots = slots.insert(d.id, (n, k)) }
+    if let Exit.Return(v) = b.terminator.unwrap().kind { todo = todo.push(v) }
+  }
+  let mut out: Array[Int] = []
+  let mut seen: Set[Int] = Set.new()
+  let mut next = 0
+  while next < todo.len() {
+    let v = todo[next]
+    next += 1
+    if seen.contains(v) { continue }
+    seen = seen.insert(v)
+    let (block, slot) = match slots.get(v) {
+      Some(at) => at,
+      None => {
+        out = out.push(v)
+        continue
+      },
+    }
+    if block == 0 {
+      return None
+    }
+    for b in f.blocks {
+      for e in core_opt.edges(b.terminator.unwrap().kind) {
+        if e.target != block { continue }
+        // The first parameters can be the payload of a variant.
+        let k = slot + e.args.len() - f.blocks[block].params.len()
+        if k < 0 {
+          return None
+        }
+        todo = todo.push(e.args[k])
+      }
+    }
+  }
+  Some(out)
+}
+
+// What is left of `fuel` after one step for each part of `t`, or 0. A type that
+// contains itself has no end, so it always uses up the fuel. The values of any
+// other type are at most as deep as it has parts.
+fn parts(p: Program, t: Ty, fuel: Int) -> Int {
+  if fuel <= 1 {
+    return 0
+  }
+  match t {
+    Ty.Unit | Ty.Int | Ty.Bool | Ty.String | Ty.F64 | Ty.F32 | Ty.Char => fuel - 1,
+    Ty.Array(e) | Ty.Slice(e) => parts(p, e, fuel - 1),
+    Ty.Adt(i, args) if stable(p, t) => {
+      let mut left = fuel - 1
+      let groups = match p.adts[i].shape { ir.Shape.Record(fs) => [fs], ir.Shape.Enum(vs) => vs.iter().map(fn(v: ir.Variant) { v.fields }).collect() }
+      for fs in groups {
+        for f in fs { left = parts(p, verify.subst(f.ty, args), left) }
+      }
+      left
+    },
+    _ => 0,
+  }
 }
 
 // Core erases the arguments of `T[N]` for a `const N: Nat` and the widths of
@@ -496,11 +607,12 @@ fn facts_of(w: World, s: Proof, key: String, t: Ty) -> Proof {
   s
 }
 
-// What follows from the constructor having returned `Ok` for `args`. Only a
-// single way to `Ok` gives facts.
+// What follows from the constructor having returned `Ok` for `args`. It takes
+// the whole constructor and a single way to `Ok`. If a part of it is unknown,
+// another way can exist, and nothing follows.
 fn passed(w: World, s: Proof, m: Maker, args: Array[Val]) -> Proof {
   let r = walk(w, Proof { path: [], apart: [], ..s }, m, args, true)
-  let (path, apart) = if r.ways.len() == 1 { r.ways[0] } else { ([], []) }
+  let (path, apart) = if r.reason == "" && r.ways.len() == 1 { r.ways[0] } else { ([], []) }
   Proof { path: s.path.concat(path), apart: s.apart.concat(apart), seen: s.seen, vague: s.vague, ..r.proof }
 }
 
@@ -665,8 +777,9 @@ fn step(w: World, s: Proof, env: Map[Int, Val], i: Instruction, key: String, tru
 
 // ---- the constructor -----------------------------------------------------------
 
-// `reason` is empty if every path returns `Ok` without a trap. `ways` holds
-// `path` and `apart` of each path to `Ok`.
+// `reason` is empty if every path returns `Ok` without a trap. For a call that
+// has ended, it is empty if every path is known to the end. `ways` holds `path`
+// and `apart` of each path to `Ok`, which says nothing if there is a `reason`.
 struct Walk { proof: Proof, reason: String, ways: Array[(Array[Sum], Array[Sum])] }
 
 fn stopped(proof: Proof, reason: String, ways: Array[(Array[Sum], Array[Sum])]) -> Walk {
@@ -697,10 +810,11 @@ fn explore(w: World, s: Proof, m: Maker, block: Int, env: Map[Int, Val], ways: A
       if s.budget < 0 {
         return stopped(s, EXHAUSTED, ways)
       }
-      // The predicate itself may not build a value, which can meet a limit.
-      let result = match i.op { Op.Variant(1, _) => true, Op.Record(_) | Op.Variant(_, _) => i.result.id == m.record || i.result.id == m.variant, _ => true }
-      if !trusted && !result {
-        return stopped(s, UNSUPPORTED, ways)
+      // The predicate itself may not build a value, which can meet a limit. So
+      // the only ones are the record and its `Ok`, or the `Err` of a failure.
+      let builds = match i.op { Op.Record(_) | Op.Variant(_, _) => true, _ => false }
+      if !trusted && builds && i.result.id != m.record && i.result.id != m.variant {
+        return stopped(s, if m.failures.contains(i.result.id) && !s.vague { UNPROVEN } else { UNSUPPORTED }, ways)
       }
       let (next, value) = step(w, s, env, i, "step " + s.budget.to_string(), trusted)
       s = next
@@ -712,7 +826,8 @@ fn explore(w: World, s: Proof, m: Maker, block: Int, env: Map[Int, Val], ways: A
     let edge = match b.terminator.unwrap().kind {
       Exit.Return(v) => return match env.get(v) {
         Some(Val.Tag(0, _)) => stopped(s, "", ways.push((s.path, s.apart))),
-        _ => stopped(s, if trusted { "" } else if s.vague { UNSUPPORTED } else { UNPROVEN }, ways),
+        Some(Val.Tag(1, _)) if trusted => stopped(s, "", ways),
+        _ => stopped(s, UNSUPPORTED, ways),
       },
       Exit.Jump(e) => e,
       Exit.Branch(v, yes, no) => {
@@ -748,6 +863,8 @@ fn explore(w: World, s: Proof, m: Maker, block: Int, env: Map[Int, Val], ways: A
           },
         }
       },
+      // A call that has ended did not come this way.
+      Exit.Trap(_, _) | Exit.Unreachable if trusted => return stopped(s, "", ways),
       _ => return stopped(s, UNSUPPORTED, ways),
     }
     env = entered(blocks[edge.target], edge, env)
@@ -1061,9 +1178,12 @@ fn judge(w: World, c: Caller, block: Int, m: Maker, args: Array[Int]) -> String 
 
 // The functions that recursion can reach. A call there may be the one that
 // meets the limit of 10,000 calls, and SHK-R005 must not move. Elsewhere the
-// depth is below the number of functions, which is under the limit.
+// depth is at most the number of functions, which is under the limit.
 fn recursive(p: Program) -> Array[Bool] {
   let n = p.functions.len()
+  if n >= FUNCTIONS {
+    return Array.filled(n, true)
+  }
   // The node after the functions stands for every function that is a value,
   // and the following ones for those of one type.
   let mut succ: Array[Array[Int]] = []
@@ -1207,8 +1327,8 @@ fn chosen(cases: Array[ir.SwitchCase], other: Option[Edge]) -> (Edge, Bool) {
 // ---- the pass -----------------------------------------------------------------------
 
 // Replace each call in `gone` by the record and the `Ok` that it returns, and
-// a switch on that `Ok` by a jump.
-fn rewrite(w: World, f: Function, gone: Map[Int, Int]) -> Function {
+// a switch on that `Ok` by a jump. The flags tell which blocks of `f` stay.
+fn rewrite(w: World, f: Function, gone: Map[Int, Int]) -> (Function, Array[Bool]) {
   let mut next = 0
   for b in f.blocks { next += b.params.len() + b.instructions.len() }
   let mut records: Map[Int, Int] = Map.new()
@@ -1249,7 +1369,7 @@ fn rewrite(w: World, f: Function, gone: Map[Int, Int]) -> Function {
     }
     blocks[n] = Block { instructions, ..blocks[n] }
   }
-  core_opt.unreachable_blocks(core_opt.compact(Function { blocks, ..f }, Map.new(), Map.new()))
+  (core_opt.unreachable_blocks(core_opt.compact(Function { blocks, ..f }, Map.new(), Map.new())), verify.reach(blocks, [0], true))
 }
 
 pub fn elide(p: Program) -> Elision {
@@ -1264,6 +1384,7 @@ pub fn elide(p: Program) -> Elision {
     if f.blocks.is_empty() || w.by_function.contains_key(index) { continue }
     let mut cached: Option[Caller] = None
     let mut gone: Map[Int, Int] = Map.new()
+    let mut found: Array[(Int, Site)] = []
     for (n, b) in f.blocks.iter().enumerate() {
       for i in b.instructions {
         let (k, args) = match i.op {
@@ -1275,14 +1396,21 @@ pub fn elide(p: Program) -> Elision {
         cached = Some(c)
         // A block that nothing enters has no facts, and does not run.
         let mut reason = if c.flow.number[n] < 0 { UNPROVEN } else { judge(w, c, n, m, args) }
+        if reason == "" && !m.shallow { reason = NESTED }
         if reason == "" && deep[index] { reason = RECURSION }
         if reason == "" && !removable(p, f, i.result.id) { reason = BRANCH }
         if reason == "" { gone = gone.insert(i.result.id, k) }
-        let site = Site { at: i.result.span, name: m.name, elided: reason == "", reason: if reason == "" { PROVEN } else { reason } }
-        if !sites.contains(site) { sites = sites.push(site) }
+        found = found.push((n, Site { at: i.result.span, name: m.name, elided: reason == "", reason: if reason == "" { PROVEN } else { reason } }))
       }
     }
-    if !gone.is_empty() { functions[index] = rewrite(w, f, gone) }
+    if found.is_empty() { continue }
+    let (next, live) = if gone.is_empty() { (f, verify.reach(f.blocks, [0], true)) } else { rewrite(w, f, gone) }
+    functions[index] = next
+    // Without the failure branch of one check, no path may reach another.
+    for (n, s) in found {
+      let site = if live[n] { s } else { Site { elided: false, reason: DEAD, ..s } }
+      if !sites.contains(site) { sites = sites.push(site) }
+    }
   }
   Elision { program: Program { functions, ..p }, sites }
 }
@@ -1299,8 +1427,8 @@ pub fn apply(p: Program, disabled: String) -> Result[Elision, resolve.Problem] {
 }
 
 // The decisions on the checks of a program, in the order of its Core. The
-// rewritten program must be valid, and hold as many calls of constructors as
-// decisions to retain.
+// rewritten program must be valid, and its reachable blocks must hold as many
+// calls of constructors as decisions to retain.
 fn decisions(source: String) -> Array[String] {
   let p = lower.native_user([("@", source)], []).unwrap()
   let r = elide(p)
@@ -1309,11 +1437,12 @@ fn decisions(source: String) -> Array[String] {
   let w = world(p)
   let mut calls = 0
   for f in r.program.functions {
-    for b in f.blocks {
-      for i in b.instructions { if let Op.Call(Callee.Direct(g), _, _) = i.op { if w.by_function.contains_key(g) { calls += 1 } } }
+    let live = verify.reach(f.blocks, [0], true)
+    for (n, b) in f.blocks.iter().enumerate() {
+      for i in b.instructions { if let Op.Call(Callee.Direct(g), _, _) = i.op { if live[n] && w.by_function.contains_key(g) { calls += 1 } } }
     }
   }
-  assert calls == r.sites.iter().filter(fn(s: Site) { !s.elided }).count()
+  assert calls == r.sites.iter().filter(fn(s: Site) { !s.elided && s.reason != DEAD }).count()
   r.sites.iter().map(fn(s: Site) { if s.elided { "elided" } else { s.reason } }).collect()
 }
 
@@ -1416,6 +1545,106 @@ fn assignment_and_loops() {
 fn recursion_and_failure_branches() {
   assert body("Positive", "x: Int", "if x > 9 { f(x - 1) } else { Positive.try_from(1) }") == [RECURSION]
   assert body("Positive", "x: Int", "match Positive.try_from(1) {\nOk(p) => Ok(p),\nErr(e) => {\nassert x > 0\nErr(e)\n},\n}") == [BRANCH]
+}
+
+// Every path to `Ok` must be known before one of them says anything.
+@test
+fn an_unknown_path_gives_no_facts() {
+  let gate = fn(predicate: String) {
+    decisions("fn yes() -> Bool { true }\nstruct Gate { x: Int, allow: Option[Bool], invariant " + predicate + " }\nstruct Next { n: Int, invariant n + 1 > n }\nfn f(g: Gate) -> Result[Next, String] { Next.try_from(g.x) }\nfn main() {\nlet _ = f\nlet _ = Gate.try_from(1, None)\n}\n").last().unwrap()
+  }
+  assert gate("if x < 9223372036854775807 { true } else { allow ?? false }") == OVERFLOW
+  assert gate("if x < 9223372036854775807 { true } else { yes() }") == OVERFLOW
+  assert gate("x < 9223372036854775807 || match allow { Some(b) => b, None => false }") == OVERFLOW
+  assert gate("x < 9223372036854775807") == "elided"
+}
+
+// A function that only has the name of a constructor is any other function.
+@test
+fn a_written_try_from_gives_no_facts() {
+  let zero = "newtype Zero = Int where self == 0\n"
+  let raw = zero + "struct Raw { x: Int }\nfn alternate() -> Result[Raw, String] { Ok(Raw { x: 1 }) }\nimpl Raw {\npub fn try_from(x: Int) -> Result[Raw, String] { if x == 0 { alternate() } else { Err(\"no\") } }\n}\nfn main() { let _ = f }\n"
+  assert decisions(raw + "fn f() -> Result[Zero, String] {\nlet r = Raw.try_from(0)?\nZero.try_from(r.x)\n}\n") == [UNPROVEN]
+  let plain = raw.replace("alternate() } else", "Ok(Raw { x }) } else")
+  assert decisions(plain + "fn f() -> Result[Zero, String] {\nlet r = Raw.try_from(0)?\nZero.try_from(r.x)\n}\n") == [UNPROVEN]
+  assert !lower.native_user([("@", raw + "fn f() { let _ = Raw.try_from(0) }\n")], []).unwrap().functions.iter().any(fn(f: Function) { f.constructor })
+  let checked = lower.native_user([("@", zero + "fn main() { let _ = Zero.try_from(0) }\n")], []).unwrap()
+  assert checked.functions.iter().filter(fn(f: Function) { f.constructor }).map(fn(f: Function) { f.signature.item.name }).collect() == ["Zero@try_from"]
+}
+
+// `Ok(record)` is one level deeper than the record.
+@test
+fn deep_values_keep_the_check() {
+  let types = "enum L { Nil, Cons(L) }\nstruct Tree { kids: Array[Tree] }\nenum Shape { Dot, Box(Int, Option[String]) }\n"
+  let field = fn(t: String) { decisions(types + "struct Boxed { item: " + t + ", invariant true }\nfn f(l: " + t + ") -> Result[Boxed, String] { Boxed.try_from(l) }\nfn main() { let _ = f }\n") }
+  for t in ["L", "Option[L]", "Tree", "Array[Tree]", "fn(Int) -> Int"] {
+    assert field(t) == [NESTED]
+  }
+  for t in ["Int", "Shape", "Array[Option[Option[Shape]]]"] {
+    assert field(t) == ["elided"]
+  }
+  let builds = fn(predicate: String) { decisions(types + "newtype A = Int where " + predicate + "\nfn f() -> Result[A, String] { A.try_from(1) }\nfn main() { let _ = f }\n") }
+  assert builds("match L.Cons(L.Nil) { L.Nil => false, L.Cons(_) => true }") == [UNSUPPORTED]
+  assert builds("match Some(self) { Some(_) => true, None => false }") == [UNSUPPORTED]
+  assert builds("self > 0") == ["elided"]
+}
+
+@test
+fn a_dead_check_is_no_decision() {
+  assert body("Positive", "x: Int", "match Positive.try_from(1) {\nOk(p) => Ok(p),\nErr(_) => Positive.try_from(x),\n}") == ["elided", DEAD]
+  assert text(Site { at: ir.synthetic(), name: "A", elided: false, reason: DEAD }) == "check of 'A' unreachable: no path runs this code"
+}
+
+@test
+fn arithmetic_at_the_ends_of_int() {
+  let use = fn(predicate: String, condition: String) { decisions("struct S { a: Int, b: Int, invariant " + predicate + " || true }\nfn f(a: Int, b: Int) -> Result[S, String] { if " + condition + " { S.try_from(a, b) } else { Err(\"no\") } }\nfn main() { let _ = f }\n") }
+  assert use("a % b == 0", "b < 0") == [DIVISION]
+  assert use("a % b == 0", "b < 0 && a > Int.MIN") == ["elided"]
+  assert use("-a > 0", "a < 0") == [OVERFLOW]
+  assert use("-a > 0", "a < 0 && a > Int.MIN") == ["elided"]
+  assert use("a - 1 > 0", "a < 0") == [OVERFLOW]
+  assert use("a - 1 > 0", "a > Int.MIN") == ["elided"]
+  assert use("a + b > 0", "a > 0 && b > 0") == [OVERFLOW]
+  assert use("a + b > 0", "a > 0 && b < 0") == ["elided"]
+  assert use("a + b > 0", "a > 0 && b > 0 && a < 4611686018427387904 && b <= 4611686018427387904") == ["elided"]
+}
+
+// A system that is full ends the proof before the next inequality enters it.
+@test
+fn the_system_has_a_limit() {
+  let wide_sum = fn(atoms: Int) {
+    let mut s = start()
+    let mut goal = constant(0)
+    for k in 0..<atoms {
+      let (next, x) = atom(s, k.to_string(), 0)
+      s = next
+      if let Val.Num(x) = x { goal = mix(goal, 1, x, 1) }
+    }
+    (s, goal)
+  }
+  let (s, goal) = wide_sum(20)
+  assert holds(s, goal).1
+  let (s, goal) = wide_sum(130)
+  let (after, yes) = holds(s, goal)
+  assert !yes && after.budget == -1
+  let mut system: Array[Sum] = []
+  let mut s = start()
+  for k in 0..<SYSTEM {
+    let (next, more) = include(s, system, Sum { base: wide(0), terms: [(k, 1)] })
+    s = next
+    system = more
+  }
+  assert s.budget == BUDGET - SYSTEM && system.len() == SYSTEM
+  let (same, more) = include(s, system, Sum { base: wide(-1), terms: [(0, 1)] })
+  assert same.budget == s.budget - 1 && more.len() == SYSTEM
+  let (full, more) = include(s, system, Sum { base: wide(0), terms: [(SYSTEM, 1)] })
+  assert full.budget < 0 && more == system
+  let (empty, more) = include(Proof { budget: 0, ..start() }, [], goal)
+  assert empty.budget < 0 && more.is_empty()
+  let names = (0..<130).map(fn(k: Int) { "a" + k.to_string() }).collect()
+  let fields = names.iter().map(fn(n: String) { n + ": Int" }).collect().join(", ")
+  let long = "struct S { " + fields + ", invariant " + names.join(" + ") + " >= 0 }\nfn f(" + fields + ") -> Result[S, String] { if " + names.iter().map(fn(n: String) { n + " >= 0 && " + n + " < 9" }).collect().join(" && ") + " { S.try_from(" + names.join(", ") + ") } else { Err(\"no\") } }\nfn main() { let _ = f }\n"
+  assert decisions(long) == [EXHAUSTED]
 }
 
 @test

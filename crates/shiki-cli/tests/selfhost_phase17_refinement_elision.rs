@@ -6,6 +6,7 @@
 //! - `SHIKI_OPT_DISABLE=refinement-elision` keeps every check, with the same
 //!   output on the Core VM, Native, JS, WasmGC and WASI
 //! - Strict direct Stage 2 Core traces on all of them
+//! - The Wasm targets keep every check, so their stack limit does not move
 //!
 //! Each program runs with newtypes and with equal structs (see `as_structs`).
 #![cfg(not(target_family = "wasm"))]
@@ -122,14 +123,24 @@ type Run = (&'static str, bool, String, String);
 /// the target, the success, stdout and stderr of each run. See [`as_structs`]
 /// for the programs that Core JS cannot run.
 fn runs(dir: &Path, stage: &Option<PathBuf>, disabled: &str) -> Vec<Run> {
+    let targets = ["core-vm", "native", "js", "wasm-gc", "wasm"];
+    runs_on(dir, stage, disabled, &targets)
+}
+
+fn runs_on(
+    dir: &Path,
+    stage: &Option<PathBuf>,
+    disabled: &str,
+    targets: &[&'static str],
+) -> Vec<Run> {
     let source = fs::read_to_string(dir.join("main.shiki")).unwrap();
     // Core JS also makes one constructor for all arguments of a `const N: Nat`
     // (the struct `Below` here), with or without the pass.
     let js = !source.contains("newtype ") && !source.contains("struct Below[");
-    let targets = ["core-vm", "native", "js", "wasm-gc", "wasm"];
     std::thread::scope(|scope| {
         let jobs: Vec<_> = targets
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|t| *t != "js" || js)
             .map(|t| scope.spawn(move || run_on(dir, stage, disabled, t)))
             .collect();
@@ -270,9 +281,8 @@ fn expected(source: &str) -> BTreeMap<usize, Vec<String>> {
     out
 }
 
-/// Per function of the Core of `main.shiki`: the calls of constructors, and
-/// the traps of a failed invariant.
-fn checks(dir: &Path, stage: &Option<PathBuf>, disabled: &str) -> BTreeMap<String, (usize, usize)> {
+/// The Core of `main.shiki`.
+fn core(dir: &Path, stage: &Option<PathBuf>, disabled: &str) -> String {
     let out = shiki_cmd(dir, stage.as_deref())
         .env("SHIKI_OPT_DISABLE", disabled)
         .args([
@@ -286,7 +296,13 @@ fn checks(dir: &Path, stage: &Option<PathBuf>, disabled: &str) -> BTreeMap<Strin
         .output()
         .unwrap();
     succeeded(&out, "--emit core");
-    let core = text(&out.stdout);
+    text(&out.stdout)
+}
+
+/// Per function of the Core of `main.shiki`: the calls of constructors, and
+/// the traps of a failed invariant.
+fn checks(dir: &Path, stage: &Option<PathBuf>, disabled: &str) -> BTreeMap<String, (usize, usize)> {
+    let core = core(dir, stage, disabled);
     // The linked prelude puts the module in front of a name.
     let name = |l: &str| {
         let id = l.strip_prefix("fn ")?.split(' ').next()?;
@@ -761,4 +777,295 @@ fn explain_writes_json_notes() {
         notes[0]["message"],
         "check of 'P' elided: proven by contextual linear facts (trap-free)"
     );
+}
+
+const DIRECT: &str = "fn direct[const N: Nat]() -> Int { N }\n";
+
+/// Programs whose check once looked proven, or whose predicate traps at an end
+/// of Int. The Core is the same with and without the pass, and so are the
+/// output and the trap on each target.
+#[test]
+fn unsafe_proofs_are_not_used() {
+    let Some(stage) = stage2_bin() else { return };
+    let max = "9223372036854775807";
+    let two = "struct Two { a: Int, b: Int, invariant PREDICATE || true }\nfn go(a: Int, b: Int) -> String {\n  if CONDITION { say(Two.try_from(a, b)) } else { \"skipped\" }\n}\nfn say(r: Result[Two, String]) -> String { match r { Ok(_) => \"ok\", Err(e) => e } }\n";
+    let ends = |predicate: &str, condition: &str| {
+        two.replace("PREDICATE", predicate)
+            .replace("CONDITION", condition)
+    };
+    let gate = |predicate: &str| {
+        format!(
+            "fn no() -> Bool {{ true }}\nstruct Gate {{ x: Int, allow: Option[Bool], invariant {predicate} }}\nstruct Next {{ n: Int, invariant n + 1 > n }}\nfn next(g: Gate) -> Result[Next, String] {{ Next.try_from(g.x) }}\nfn go(x: Int) -> String {{\n  match Gate.try_from(x, Some(true)) {{\n    Ok(g) => match next(g) {{ Ok(n) => n.n.to_string(), Err(e) => e }},\n    Err(e) => e,\n  }}\n}}\n"
+        )
+    };
+    let raw = |made: &str| {
+        format!(
+            "struct Raw {{ x: Int }}\nstruct Zero {{ v: Int, invariant v == 0 }}\nfn alternate() -> Result[Raw, String] {{ Ok(Raw {{ x: 1 }}) }}\nimpl Raw {{\n  pub fn try_from(x: Int) -> Result[Raw, String] {{ if x == 0 {{ {made} }} else {{ Err(\"raw\") }} }}\n}}\nfn zero(x: Int) -> Result[Zero, String] {{\n  let r = Raw.try_from(x)?\n  Zero.try_from(r.x)\n}}\nfn go(x: Int) -> String {{ match zero(x) {{ Ok(z) => z.v.to_string(), Err(e) => e }} }}\n"
+        )
+    };
+    let cases = [
+        // The rest of the predicate of `Gate` is unknown to the pass.
+        (
+            gate(&format!(
+                "if x < {max} {{ true }} else {{ allow ?? false }}"
+            )),
+            "go(3)",
+            max,
+            Err("SHK-R001"),
+        ),
+        (
+            gate(&format!("if x < {max} {{ true }} else {{ no() }}")),
+            "go(3)",
+            max,
+            Err("SHK-R001"),
+        ),
+        // A written `try_from` can return anything.
+        (
+            raw("alternate()"),
+            "go(1)",
+            "0",
+            Ok("Zero invariant failed"),
+        ),
+        (
+            raw("Ok(Raw { x: 1 })"),
+            "go(1)",
+            "0",
+            Ok("Zero invariant failed"),
+        ),
+        // Arithmetic at the ends of Int.
+        (
+            ends("a % b == 0", "b < 0"),
+            "go(-9, -4)",
+            "Int.MIN, -1",
+            Err("SHK-R001"),
+        ),
+        (
+            ends("-a > b", "a < b"),
+            "go(-9, 0)",
+            "Int.MIN, 0",
+            Err("SHK-R001"),
+        ),
+        (
+            ends("a - 1 < b", "a < b"),
+            "go(-9, 0)",
+            "Int.MIN, 0",
+            Err("SHK-R001"),
+        ),
+        (
+            ends("a + b > 0", "a > 0 && b > 0"),
+            "go(1, 2)",
+            "4611686018427387904, 4611686018427387904",
+            Err("SHK-R001"),
+        ),
+    ];
+    let agree =
+        |stage: &Option<PathBuf>,
+         (items, good, args, result): &(String, &str, &str, Result<&str, &str>)| {
+            let source = format!(
+                "{DIRECT}{items}fn main() effects {{ Console }} {{\n  println({good})\n  println(go({args}))\n}}\n"
+            );
+            let dir = package(&source);
+            let dir = dir.path();
+            assert_eq!(core(dir, stage, ""), core(dir, stage, PASS), "{source}");
+            let decisions: Vec<_> = explained(dir, stage).into_values().flatten().collect();
+            assert!(
+                !decisions.is_empty() && decisions.iter().all(|d| d.starts_with("retained: ")),
+                "{decisions:?}\n{source}"
+            );
+            let with = runs(dir, stage, "");
+            assert_eq!(with, runs(dir, stage, PASS), "{source}");
+            for (target, ok, stdout, stderr) in with {
+                let what = format!("{target}: {stdout}\n{stderr}\n{source}");
+                assert_eq!(ok, result.is_ok(), "{what}");
+                match result {
+                    Ok(line) => assert_eq!(stdout.lines().nth(1), Some(*line), "{what}"),
+                    Err(code) => {
+                        assert_eq!(stdout.lines().count(), 1, "{what}");
+                        assert!(stderr.contains(code), "{what}");
+                    }
+                }
+            }
+        };
+    for group in cases.chunks(3) {
+        std::thread::scope(|scope| {
+            for case in group {
+                scope.spawn(|| agree(&stage, case));
+            }
+        });
+    }
+}
+
+/// `Ok(record)` and a value that a predicate builds are each one level deeper
+/// than what they hold. The value depth limit stays at the same level.
+#[test]
+fn the_value_depth_limit_does_not_move() {
+    let Some(stage) = stage2_bin() else { return };
+    let types = [
+        "struct Boxed { item: L, invariant true }",
+        "struct Boxed { item: L, invariant match L.Cons(L.Cons(L.Cons(item))) { L.Nil => false, L.Cons(_) => true } }",
+    ];
+    let source = |boxed: &str, n: usize| {
+        format!(
+            "{DIRECT}enum L {{ Nil, Cons(L) }}\n{boxed}\nfn go(l: L) -> Bool {{\n  match Boxed.try_from(l) {{\n    Ok(_) => true,\n    Err(_) => false,\n  }}\n}}\nfn main() effects {{ Console }} {{\n  let mut l = L.Nil\n  for _ in 0..<{n} {{ l = L.Cons(l) }}\n  println(\"start\")\n  println(go(l))\n}}\n"
+        )
+    };
+    for boxed in types {
+        for (limit, targets) in [
+            (10_000, &["wasm"][..]),
+            (100_000, &["core-vm", "native", "js", "wasm-gc"][..]),
+        ] {
+            let all: Vec<Vec<Run>> = std::thread::scope(|scope| {
+                let jobs: Vec<_> = (limit - 5..limit)
+                    .map(|n| {
+                        let stage = &stage;
+                        scope.spawn(move || {
+                            let source = source(boxed, n);
+                            let dir = package(&source);
+                            let dir = dir.path();
+                            assert_eq!(core(dir, stage, ""), core(dir, stage, PASS));
+                            let with = runs_on(dir, stage, "", targets);
+                            assert_eq!(with, runs_on(dir, stage, PASS, targets), "{source}");
+                            with
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().map(|job| job.join().unwrap()).collect()
+            });
+            for (k, (target, ..)) in all[0].iter().enumerate() {
+                let row: Vec<_> = all.iter().map(|runs| &runs[k]).collect();
+                assert!(row[0].1 && row[0].2 == "start\ntrue\n", "{row:?}");
+                let (_, ok, stdout, stderr) = row[row.len() - 1];
+                assert!(!ok && stdout == "start\n", "{target}: {row:?}");
+                assert!(stderr.contains("SHK-R005"), "{target}: {row:?}");
+            }
+        }
+    }
+}
+
+/// Each Wasm function compares its frame with the bytes of stack that are
+/// left, also without recursion. The Wasm targets skip the pass, so a program
+/// needs the same stack with and without it.
+#[test]
+fn wasm_keeps_the_frame_of_each_check() {
+    let Some(stage) = stage2_bin() else { return };
+    let source = |last: &str| {
+        let mut out = format!("{DIRECT}struct Positive {{ v: Int, invariant v > 0 }}\n");
+        for k in 0..60 {
+            let locals: String = (0..64)
+                .map(|i| format!("  let v{i} = n % {} + {i}\n", i + 3))
+                .collect();
+            let uses: String = (0..64).map(|i| format!(" ^ v{i}")).collect();
+            out += &format!(
+                "fn f{k}(n: Int) -> Int {{\n{locals}  let r = if n < 0 {{ 1 }} else {{ f{}(n + 1) }}\n  r{uses}\n}}\n",
+                k + 1
+            );
+        }
+        out + &format!(
+            "fn f60(n: Int) -> Int {{\n  if n > 0 {{ {last} }} else {{ 0 }}\n}}\nfn main() effects {{ Console }} {{\n  println(\"start\")\n  println(f0(1))\n}}\n"
+        )
+    };
+    let check = "match Positive.try_from(n) { Ok(p) => p.v, Err(_) => 0 }";
+    let checked = package(&source(check));
+    let plain = package(&source("n"));
+    // Native has no such limit and does lose the check.
+    assert_eq!(checks(checked.path(), &stage, "")["f60"].0, 0);
+    let build = |dir: &Path, target: &str, disabled: &str| {
+        let out = dir.join(format!("{target}-{}.wasm", disabled.len()));
+        // The inliner must not remove the frame that this test measures.
+        let result = shiki_cmd(dir, stage.as_deref())
+            .env("SHIKI_OPT_DISABLE", disabled)
+            .args(["build", "main.shiki", "--target", target])
+            .args(["--pipeline", "core", "-o"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        succeeded(&result, target);
+        out
+    };
+    let kept = format!("inline,{PASS}");
+    std::thread::scope(|scope| {
+        for target in ["wasm-gc", "wasm", "wasip2"] {
+            let (build, kept, dir) = (&build, kept.as_str(), checked.path());
+            scope.spawn(move || {
+                for (with, without) in [("inline", kept), ("", PASS)] {
+                    let [a, b] = [with, without]
+                        .map(|disabled| fs::read(build(dir, target, disabled)).unwrap());
+                    assert!(a == b, "{target}: the module changed");
+                }
+            });
+        }
+    });
+    if !tool_available("wasmtime") {
+        eprintln!("skipping the wasm run: wasmtime is not installed");
+        return;
+    }
+    let run = |module: &Path, stack: usize| {
+        let features = "gc=y,function-references=y,exceptions=y";
+        Command::new("wasmtime")
+            .args(["run", "-W", &format!("{features},max-wasm-stack={stack}")])
+            .arg(format!("--env=SHIKI_WASM_STACK={stack}"))
+            .arg(module)
+            .output()
+            .unwrap()
+    };
+    // The smallest stack that a module runs on. One byte less is SHK-R005.
+    let smallest = |module: PathBuf| {
+        let (mut low, mut high) = (128 << 10, 512 << 10);
+        succeeded(&run(&module, high), "the largest stack");
+        while high - low > 1 {
+            let middle = (low + high) / 2;
+            if run(&module, middle).status.success() {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        let out = run(&module, low);
+        assert_eq!(text(&out.stdout), "start\n");
+        assert!(text(&out.stderr).contains("SHK-R005"), "{out:?}");
+        high
+    };
+    let modules = [
+        build(checked.path(), "wasm", "inline"),
+        build(checked.path(), "wasm", &kept),
+        build(plain.path(), "wasm", "inline"),
+    ];
+    let [with, without, plain] = std::thread::scope(|scope| {
+        modules
+            .map(|m| scope.spawn(|| smallest(m)))
+            .map(|job| job.join().unwrap())
+    });
+    assert_eq!(with, without);
+    assert!(plain < with, "the check takes stack: {plain} {with}");
+}
+
+/// Removing one check can leave another without a path. `--explain` does not
+/// call that one retained.
+#[test]
+fn a_check_without_a_path_is_unreachable() {
+    let Some(stage) = stage2_bin() else { return };
+    let source = format!(
+        "{TYPES}{}",
+        r#"fn go(x: Int) -> Result[Positive, String] {
+  match Positive.try_from(1) { //! elided
+    Ok(p) => Ok(p),
+    Err(_) => Positive.try_from(x), //! unreachable: no path runs this code
+  }
+}
+
+fn main() effects { Console } {
+  println(pos(go(-1)))
+}
+"#
+    );
+    for source in forms(&source) {
+        let dir = package(&source);
+        let dir = dir.path();
+        assert_eq!(explained(dir, &stage), expected(&source));
+        assert_eq!(checks(dir, &stage, "")["go"].0, 0);
+        assert_eq!(checks(dir, &stage, PASS)["go"].0, 2);
+        let with = runs(dir, &stage, "");
+        assert_eq!(with, runs(dir, &stage, PASS));
+        assert!(with.iter().all(|r| r.1 && r.2 == "1\n"), "{with:?}");
+    }
 }

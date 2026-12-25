@@ -4348,7 +4348,7 @@ fn declaration(p: hir.Package, plan: async_sm.Plan, tr: Int, slot: Int) -> Resul
   let result = match proto.result { Some(r) => mono.close(p, shapes.slot_type(p.g, owner, types.Ty.TyUnit, r)?, at)?, None => Ty.Unit }
   let result = match async_sm.slot_index(plan.dynamic, owner) { Some(k) => slot_frame(p, k), None => result }
   let signature = ir.Signature { module_id: p.method_module, item, params, result, row: shapes.row(p.table, row, at)? }
-  Ok(ir.Function { kind: ir.FunctionKind.Plain, captures: [], signature, blocks: [], declaration: Some((tr, slot)), instance: None })
+  Ok(ir.Function { constructor: false, kind: ir.FunctionKind.Plain, captures: [], signature, blocks: [], declaration: Some((tr, slot)), instance: None })
 }
 
 // Resolve builtins only in the compiler-supplied module. User declarations
@@ -7356,7 +7356,7 @@ fn lifted(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) -> Result[
   let name = if lambda { "<closure>" } else { "<function item>" }
   let signature = ir.Signature { module_id: cx.p.ids.get(cx.file).unwrap(), item: ir.Named { name, span: at }, params, result, row }
   let kind = if lambda { ir.FunctionKind.Lambda } else { ir.FunctionKind.FunctionItem }
-  Ok((ir.Function { kind, captures, signature, blocks: end.blocks, declaration: None, instance: None }, end.jobs))
+  Ok((ir.Function { constructor: false, kind, captures, signature, blocks: end.blocks, declaration: None, instance: None }, end.jobs))
 }
 
 // The generated constructor shares its declaration span with several
@@ -9075,7 +9075,7 @@ fn generator_call(cx: Context, jobs: mono.Queue, index: Int, signature: ir.Signa
   let (s, packed) = emit(cx, s, at, frame, Op.Variant(async_sm.START, args))?
   let (s, it) = mk_iter(cx, g, s, at, packed)?
   let s = cfg.finish(s, at, Exit.Return(it))
-  Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
+  Ok((ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
 }
 
 // ---- coroutine bodies ------------------------------------------------------
@@ -9112,7 +9112,7 @@ fn entry_function(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) ->
   let (s, v) = cfg.emit(s, at, frame, Op.Call(ir.Callee.Direct(target), [1, 2], row))
   let s = cfg.finish(s, at, Exit.Return(v))
   let signature = ir.Signature { module_id: cx.p.ids.get(cx.file).unwrap(), item: ir.Named { name: "<task>", span: at }, params, result: frame, row }
-  Ok((ir.Function { kind: ir.FunctionKind.FunctionItem, captures: [], signature, blocks: s.blocks, declaration: None, instance: None }, s.jobs, None))
+  Ok((ir.Function { constructor: false, kind: ir.FunctionKind.FunctionItem, captures: [], signature, blocks: s.blocks, declaration: None, instance: None }, s.jobs, None))
 }
 
 fn thunk_function(cx0: Context, jobs: mono.Queue, index: Int, info: mono.Lift) -> Lowered {
@@ -9211,7 +9211,7 @@ fn coroutine(cx0: Context, jobs: mono.Queue, index: Int, owner: Int, signature: 
   blocks[0] = ir.Block { terminator: Some(ir.Terminator { span: at, kind: Exit.Switch(fr, cases, None) }), ..blocks[0] }
   let kind = if asynchronous && info.is_none() { ir.FunctionKind.Plain } else { ir.FunctionKind.Lambda }
   let captures = if asynchronous { [] } else { [frame] }
-  let draft = ir.Function { kind, instance, declaration: None, captures, signature, blocks }
+  let draft = ir.Function { constructor: false, kind, instance, declaration: None, captures, signature, blocks }
   let (repaired, counts) = match async_sm.repair(draft, frame, resumes, payloads) {
     Ok(x) => x,
     Err(message) => return Err(coro_reject(at, message)),
@@ -9275,7 +9275,7 @@ fn driver(cx: Context, jobs: mono.Queue, index: Int, signature: ir.Signature, in
   let (s, _) = perform(cx, s, at, "Task.run", [zero, zero], Ty.Int)?
   let (s, v) = take(cx, s, at, c, zero)?
   let s = cfg.finish(s, at, Exit.Return(v))
-  Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
+  Ok((ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
 }
 
 fn slice_value(cx: Context, s: State, at: ir.Span, t: Ty, vs: Array[Int]) -> Out {
@@ -10327,6 +10327,19 @@ fn body_instance(p: hir.Package, names: Array[String], args: Array[types.Ty], at
   Ok((bound, bound.iter().map(fn(n: String) { env.get(n).unwrap() }).collect()))
 }
 
+// Whether `f` is the constructor that the compiler made for a refined type. It
+// sits at the name in the declaration of the type, where no written function
+// can be. A type without a predicate can have its own `try_from` elsewhere.
+fn generated(p: hir.Package, f: resolve.FnSig, result: Ty) -> Bool {
+  match result {
+    Ty.Adt(r, [Ty.Adt(t, _), Ty.String]) if Some(r) == p.table.ids.get("Result") && f.name.ends_with("@try_from") => {
+      let item = p.table.items[t].item.span
+      f.decl.file == item.file && f.decl.start == item.start && f.decl.end == item.end
+    },
+    _ => false,
+  }
+}
+
 fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -> Lowered {
   let job = jobs.items[index]
   // A slot can acquire more implementations later in the queue. Reserve
@@ -10462,7 +10475,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   let mut entry = cfg.block(start, extent, defs)
   if p.stubs.contains(f.name) {
     let blocks = cfg.finish(entry, extent, Exit.Unreachable).blocks
-    return Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks }, jobs, None))
+    return Ok((ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks }, jobs, None))
   }
   for id in src.preconditions { if !hir.erased(p, file, id) { entry = contract(cx, entry, id, "precondition failed")? } }
   if owners.any(p) && !p.resources.iter().any(fn(r: hir.Resource) { r.drop == job.source }) {
@@ -10480,7 +10493,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     end = cfg.finish(end, b.span, Exit.Return(v))
   }
   if owners.any(p) { owners.audit(p, end, "'" + src.signature.name.text + "'", mono.labels(p, f, job.args, job.rows))? }
-  Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: generic, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs, None))
+  Ok((ir.Function { constructor: generated(p, f, signature.result), kind: ir.FunctionKind.Plain, instance: generic, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs, None))
 }
 
 pub fn core(p: hir.Package) -> Result[ir.Program, Problem] {

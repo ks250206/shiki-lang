@@ -109,6 +109,10 @@ percent.shiki:7:5: note[SHK-B008]: check of 'Percent' retained: unproven
 | `function call in predicate` | 条件を式で直接書く |
 | `solver budget exceeded` | 条件が長すぎる。検査は通常どおり働く |
 | `in recursion, …` | 再帰の中では呼び出しの深さを保つために残す |
+| `a field can hold a value of any depth, …` | 再帰する型や関数をフィールドに持つ型では、値の深さを保つために残す |
+| `the failure branch uses …` | 失敗側の分岐を拒否するターゲットがあるために残す |
+
+`unreachable: no path runs this code` は、省いた検査の失敗側だけから届く検査を示します。表示はネイティブコードについてのものです。Core JS と `--target interpreter` も同じ規則に従います。Wasm のターゲットでは、各関数が残りのスタックも調べるため、すべての検査が残ります。
 
 判定は Z3 も `shiki prove` の結果も使わず、同じソースからは同じ結果になります。比較のために `SHIKI_OPT_DISABLE=refinement-elision` ですべての検査を残せます。規則の詳細は [ADR 0404](https://github.com/ks250206/shiki-lang/blob/main/specification/0404-deterministic-refinement-elision.md) にあります。
 

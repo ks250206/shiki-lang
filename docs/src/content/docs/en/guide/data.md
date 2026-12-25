@@ -178,6 +178,13 @@ A true condition is not enough: evaluating it must not trap either. With
 | `function call in predicate` | Write the condition as an expression |
 | `solver budget exceeded` | The condition is too long to prove. The check works as usual |
 | `in recursion, …` | Recursive code keeps its checks, so that the call depth does not change |
+| `a field can hold a value of any depth, …` | A type with a recursive or function field keeps its checks, so that the value depth does not change |
+| `the failure branch uses …` | The check stays because some targets reject that branch |
+
+`unreachable: no path runs this code` marks a check that only the failure of a
+removed check could reach. The notes describe native code. Core JS and
+`--target interpreter` follow the same rules. The Wasm targets keep every check,
+because each function there also tests how much stack is left.
 
 The decision uses neither Z3 nor results of `shiki prove`, and the same source
 always gives the same decision. Set `SHIKI_OPT_DISABLE=refinement-elision` to
