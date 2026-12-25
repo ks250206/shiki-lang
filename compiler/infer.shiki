@@ -2372,6 +2372,9 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   if n.text == "@default" && written.len() == 1 {
     arity(st, n, 0, args.len())?
     let t = annotated(st, written[0])?
+    if !implemented(st, t, "Default") {
+      return Err(fail(st, n.span, "SHK-T007", types.show(t) + " does not implement Default"))
+    }
     return Ok((witness(st, t, e.span.end), t))
   }
   if ["Toml.encode", "Toml.decode", "Yaml.encode", "Yaml.decode", "Csv.encode", "Csv.decode", "Csv.encode_with", "Csv.decode_with", "Csv.encode_sorted", "Json.decode", "Json.decode_lenient", "Json.encode", "Json.encode_declared", "Json.encode_pretty"].contains(n.text) {
@@ -4539,6 +4542,9 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
     }
   }
   if n.text == "@cmp" {
+    if !implemented(st, t, "Ord") {
+      return Err(fail(st, n.span, "SHK-T007", types.show(t) + " does not implement Ord"))
+    }
     return apply(st, n, types.function([t], Ty.TyInt), args, true)
   }
   // A target constrains the item itself, including the error type.
@@ -7698,6 +7704,41 @@ fn declared_objects(st: St) -> Result[Unit, Problem] {
       let parameters = [ast.TypeParam { equations: [], name: ast.Name { text: "Self", span: tr.name.span }, constant: false, bounds: [] }].concat(req.generics)
       prototype_objects(St { generics: outer.concat(own), bounds: all_bounds(tr.generics, []).concat(bounds_of(req)), parameters, caller: req.name.text, ..st }, req)?
     }
+// Structural folds emit intrinsic comparisons and default calls. Check
+// their obligations under the impl bounds before checking method bodies.
+fn derived_fields(st: St, item: ast.Impl, written: TypeExpr) -> Result[Unit, Problem] {
+  let name = resolve.head(written)
+  if !item.derived || !["Ord", "Default"].contains(name) {
+    return Ok(())
+  }
+  let owner = resolve.canonical(st.g, st.m, resolve.head(item.target))
+  if !resolve.traits(st.g, resolve.canonical(st.g, st.m, name)).is_empty() {
+    return Err(fail(st, written.span, "SHK-T007", "cannot derive '" + name + "': a declared trait with that name shadows the standard trait"))
+  }
+  if name == "Ord" && !resolve.implements(st.g, owner, "Eq") {
+    return Err(fail(st, written.span, "SHK-T007", "Ord requires Eq; add @derive(Eq) to " + owner))
+  }
+  let mut fields: Array[(String, Ty)] = []
+  if let Some(r) = st.g.records.get(owner) {
+    for (index, f) in r.fields.iter().enumerate() {
+      if name == "Default" && r.source.fields[index].default_value != None { continue }
+      fields = fields.push((f.name, f.ty))
+    }
+  } else if name == "Ord" {
+    if let Some(e) = st.g.enums.get(owner) {
+      for tag in e.tags {
+        for t in st.g.variants.get(owner + "." + tag).unwrap().fields { fields = fields.push((tag, t)) }
+      }
+    }
+  }
+  for (label, t) in fields {
+    if implemented(st, t, name) { continue }
+    let field = if label == "@inner" { "its base type is " } else { "'" + label + "' has type " }
+    let message = "cannot derive " + name + " for " + owner + ": " + field + types.show(t)
+    if name == "Ord" && match t { Ty.TyF64 | Ty.TyNarrow(_) => true, _ => false } {
+      return Err(fail(st, written.span, "SHK-T007", message + ", and " + types.show(t) + " has no total order; implement Ord by hand, comparing with `a.total_cmp(b)`"))
+    }
+    return Err(fail(st, written.span, "SHK-T007", message + ", which does not implement " + name))
   }
   Ok(())
 }
@@ -7937,6 +7978,10 @@ pub fn holds(g: Globals, c: resolve.Choice) -> Bool {
 // Globals and package-wide checks always see the current graph. Only
 // complete, previously successful module tables can skip body inference.
 pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
+  check_bodies(g, lenient, hits).map_err(fn(d: Problem) { resolve.derive_problem(g.modules, d) })
+}
+
+fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
   let mut st = blank(g, lenient, moves.rules(g)?)
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
@@ -8018,6 +8063,7 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
       if let Some(written) = i.interface {
         let md = g.modules[m]
         let header = St { m, file: md.file, generics: resolve.generic_names(i.generics), bounds: all_bounds(i.generics, i.bounds), parameters: [], ..st }
+        derived_fields(header, i, written)?
         trait_parameters(header, written)?
         objects(header, i.target)?
         for (_, t) in i.associated { objects(header, t)? }

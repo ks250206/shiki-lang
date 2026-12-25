@@ -1,6 +1,6 @@
 //! The Core VM retains tracked floats in value slots, including across
 //! closure captures and arrays. Only closed kernel names reach the runtime.
-use super::{Intrinsic as N, IrTy, Value as V, scientific};
+use super::{Intrinsic as N, IrTy, Shape, Value as V, scientific};
 use crate::{autodiff as ad, science};
 use shiki_syntax::{Diagnostic, Fallible, Literal as L, Span};
 
@@ -28,6 +28,7 @@ pub(super) fn run(
     op: N,
     args: &[V],
     ty: &IrTy,
+    shapes: &[Shape],
     codec: Option<&crate::codec::Shape>,
     span: Span,
     mut apply: impl FnMut(usize, V) -> Fallible<V>,
@@ -265,7 +266,7 @@ pub(super) fn run(
             text(quoted)
         }
         ValueEq => boolean(a == &args[1]),
-        ValueCmp => int(crate::operations::order(a, &args[1]) as i64),
+        ValueCmp => int(declared_order(shapes, ty, &[], a, &args[1]) as i64),
         ValueKey => int(crate::hooks::structural(a, &args[1]) as i64),
         ValueText => text(a.to_string()),
         ValueNests => boolean(a.shallow_depth() < crate::value::VALUE_DEPTH_LIMIT),
@@ -346,4 +347,77 @@ pub(super) fn run(
         StrLower => text(crate::basics::case_mapping(s(), "to_lower", span)?),
         _ => return Err(bad()),
     })
+}
+
+// The VM stores records by field name and variants by text tag. Core
+// value.cmp instead compares fields and tags in declaration order. Follow
+// the type arguments lazily, so comparing recursive generic payloads never
+// constructs the (potentially exponential) fully substituted type.
+fn declared_order<'a>(
+    shapes: &'a [Shape],
+    ty: &'a IrTy,
+    bindings: &[&'a [IrTy]],
+    a: &V,
+    b: &V,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ty = ty;
+    let mut bindings = bindings;
+    while let IrTy::Param(param) = ty {
+        let (args, outer) = bindings.split_last().expect("closed Core comparison");
+        ty = &args[param.0];
+        bindings = outer;
+    }
+    match (ty, a, b) {
+        (IrTy::Array(elem), V::Array(xs, _), V::Array(ys, _)) => (0..xs.len().min(ys.len()))
+            .map(|i| {
+                crate::grow_stack(|| {
+                    declared_order(shapes, elem, bindings, &xs.item(i), &ys.item(i))
+                })
+            })
+            .find(|o| o.is_ne())
+            .unwrap_or_else(|| xs.len().cmp(&ys.len())),
+        (IrTy::Adt(id, args), _, _) => crate::grow_stack(|| {
+            let mut nested = bindings.to_vec();
+            nested.push(args);
+            let compare = |field: &crate::ir::Field, x: &V, y: &V| {
+                declared_order(shapes, &field.ty, &nested, x, y)
+            };
+            let payload = |fields: &[crate::ir::Field], xs: &[V], ys: &[V]| {
+                fields
+                    .iter()
+                    .zip(xs)
+                    .zip(ys)
+                    .map(|((f, x), y)| compare(f, x, y))
+                    .find(|o| o.is_ne())
+                    .unwrap_or(Ordering::Equal)
+            };
+            match (&shapes[id.0], a, b) {
+                (Shape::Record(fields), V::Record(_, xs, _), V::Record(_, ys, _)) => fields
+                    .iter()
+                    .map(|f| {
+                        let key = &f.item.name;
+                        compare(f, xs.get(key).unwrap(), ys.get(key).unwrap())
+                    })
+                    .find(|o| o.is_ne())
+                    .unwrap_or(Ordering::Equal),
+                (Shape::Record(fields), V::Variant(_, xs, _), V::Variant(_, ys, _)) => {
+                    payload(fields, xs, ys)
+                }
+                (Shape::Enum(variants), V::Variant(x, xs, _), V::Variant(y, ys, _)) => {
+                    let rank = |tag: &str| {
+                        variants
+                            .iter()
+                            .position(|(name, _)| name.name == tag)
+                            .expect("verified Core variant")
+                    };
+                    let i = rank(x.as_str());
+                    i.cmp(&rank(y.as_str()))
+                        .then_with(|| payload(&variants[i].1, xs, ys))
+                }
+                _ => crate::operations::order(a, b),
+            }
+        }),
+        _ => crate::operations::order(a, b),
+    }
 }

@@ -264,7 +264,7 @@ pub fn refused_generator(sources: Array[(String, String)], d: resolve.Problem) -
       let word = fn(at: Int) { lexer.text(input.source, tokens[at]) }
       if word(i - 1) == "fn" && word(i - 2) == "generator" && word(i - 3) == "async" {
         let at = resolve.Loc { file, start: tokens[i].start, end: tokens[i].end }
-        return resolve.Problem { code: "SHK-B001", at, message: lower.confinement("the async generator " + word(i)) }
+        return resolve.Problem { related: None, code: "SHK-B001", at, message: lower.confinement("the async generator " + word(i)) }
       }
     }
   }

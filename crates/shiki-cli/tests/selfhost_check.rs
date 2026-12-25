@@ -70,7 +70,47 @@ fn reference(package: &Package) -> String {
         Ok(c) => c,
         Err(d) => return diagnostic(&d),
     };
-    let real = |s: &Span| s.file < package.len() && s.start < SYNTHETIC && s.end < SYNTHETIC;
+    // ADR 0400 gives generated methods synthetic spans. The seed reuses
+    // the derive argument for the method, its end for a generic witness,
+    // and the field declarations for generated reads and initializers.
+    // Identify those rows from the seed AST, keeping source references,
+    // diagnostics and all handwritten impls in the comparison.
+    let mut methods = std::collections::HashSet::new();
+    let mut fields = std::collections::HashSet::new();
+    for item in program.impls.iter().filter(|item| item.derived) {
+        for method in &item.methods {
+            let site = method.name.span;
+            methods.insert(site);
+            if !method.generics.is_empty() {
+                methods.insert(Span {
+                    start: site.end,
+                    ..site
+                });
+            }
+            method.body.any(&mut |expr| {
+                use shiki_syntax::ExprKind;
+                match &expr.kind {
+                    // The newtype constructor also types its own name at @inner.
+                    ExprKind::Field(_, name) if name.text != "@inner" => {
+                        fields.insert(name.span);
+                    }
+                    ExprKind::Struct(_, values) | ExprKind::Validated(_, values) => {
+                        fields.extend(
+                            values
+                                .iter()
+                                .filter(|(name, _)| name.text != "@inner")
+                                .map(|(name, _)| name.span),
+                        );
+                    }
+                    _ => {}
+                }
+                false
+            });
+        }
+    }
+    let real = |s: &Span| {
+        s.file < package.len() && s.start < SYNTHETIC && s.end < SYNTHETIC && !methods.contains(s)
+    };
     let mut defs = checked
         .resolved_bindings()
         .filter(|(s, t)| real(s) && real(t))
@@ -84,7 +124,7 @@ fn reference(package: &Package) -> String {
     defs.sort();
     let mut types = checked
         .typed_spans()
-        .filter(|(s, _)| real(s))
+        .filter(|(s, _)| real(s) && !fields.contains(s))
         .map(|(s, t)| ((s.file, s.start, s.end), format!("type {} {t}", span(s))))
         .collect::<Vec<_>>();
     types.sort();
@@ -1137,7 +1177,11 @@ fn repository_corpus() {
         .zip(&sources)
         .filter(|(_, s)| !s.lines().any(|l| l.trim_start().starts_with("import ")))
         .map(|(p, s)| {
-            let name = p.strip_prefix(root()).unwrap_or(p).display().to_string();
+            let name = p
+                .strip_prefix(root())
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/");
             (name, vec![("@".to_owned(), s.clone())])
         })
         .unzip();

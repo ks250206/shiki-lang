@@ -13,6 +13,7 @@ import ir
 import compute_std
 import lexer
 import layout
+import derive
 import ast
 import ast.{Name, Span, TypeExpr, TypeKind, Program, Visibility, Syntax, ExprKind, Pattern}
 import parser
@@ -27,7 +28,7 @@ import suggest
 pub struct Loc { pub file: Int, pub start: Int, pub end: Int }
 
 // A diagnostic of a file.
-pub struct Problem { pub code: String, pub at: Loc, pub message: String }
+pub struct Problem { pub related: Option[Loc], pub code: String, pub at: Loc, pub message: String }
 
 pub fn at(file: Int, s: Span) -> Loc { Loc { file, start: s.start, end: s.end } }
 
@@ -44,6 +45,15 @@ pub fn span_key(file: Int, start: Int, end: Int) -> Int {
     return base | (start << 24) | end
   }
   let generated = base | (1 << 48)
+  // ADR 0400 reserves the last eighth of the virtual position space.
+  // Each method and each node gets its own start, independent of the
+  // target span or the number of concrete uses of a generic type.
+  if start >= derive.BASE && start < derive.BASE + 65536 {
+    assert end >= start && end - start < 65536
+    // Reserve payload tag 111 for derive (layout/comptime use 10,
+    // parser uses 110). Retain ordering by expansion and then by node.
+    return generated | (7 << 45) | ((start - derive.BASE) << 16) | (end - start)
+  }
   if start == -1 {
     assert end >= 0 && end < 4294967296
     return generated | end
@@ -57,13 +67,14 @@ fn packed_spans_keep_generated_positions_distinct() {
   assert span_key(0, 16777215, 16777215) < span_key(0, -1, 0)
   assert span_key(0, -1, 4294967295) < span_key(0, 2147483648, 2147483648)
   assert span_key(0, 2147483648, 2147483649) < span_key(0, 3221225472, 3221225472)
-  assert span_key(0, 3221225472, 3221225472) < span_key(1, 0, 0)
+  assert span_key(0, 3221225472, 3221225472) < span_key(0, derive.BASE, derive.BASE + 1)
+  assert span_key(0, derive.BASE, derive.BASE + 1) < span_key(1, 0, 0)
   assert span_key(16383, 4294967295, 4294967295) > 0
 }
 
 pub fn packed(l: Loc) -> Int { span_key(l.file, l.start, l.end) }
 
-pub fn problem(code: String, at: Loc, message: String) -> Problem { Problem { code, at, message } }
+pub fn problem(code: String, at: Loc, message: String) -> Problem { Problem { code, at, message, related: None } }
 
 pub struct Module {
   pub file: Int,
@@ -276,7 +287,7 @@ fn source_of(l: Loader, path: String) -> Option[String] {
   None
 }
 
-fn located(file: Int, d: lexer.Diagnostic) -> Problem { Problem { code: d.code, at: Loc { file, start: d.start, end: d.end }, message: d.message } }
+fn located(file: Int, d: lexer.Diagnostic) -> Problem { Problem { related: None, code: d.code, at: Loc { file, start: d.start, end: d.end }, message: d.message } }
 
 fn visibility_of(v: Visibility) -> Visibility { v }
 
@@ -835,7 +846,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   }
   let parsed = match l.parsed.get(path) {
     Some(tree) => tree,
-    None => match parser.parse_syntax(source) {
+    None => match parser.parse_with(source, []) {
       Ok(p) => p,
       Err(d) => return Err(located(file, d)),
     },
@@ -1129,7 +1140,170 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   l.libraries = l.libraries.insert(path, evaluated.library)
   l.constants = l.constants.insert(path, exports)
   link(l, file)?
+  let linked = module_at(l, file)
+  if !linked.program.derivations.is_empty() || linked.program.impls.iter().any(fn(item: ast.Impl) { item.derived }) {
+    let expanded = expand_derivations(l, linked)?
+    l.modules[file] = Some(expanded)
+  }
   Ok(Loader { active: ancestors, ..l })
+}
+
+// The normal checker reports errors at generated names and expressions.
+// Recover the argument and the defining method even across module boundaries.
+pub fn derive_problem(modules: Array[Module], d: Problem) -> Problem {
+  if d.at.file < 0 || d.at.file >= modules.len() || d.related != None {
+    return d
+  }
+  for x in modules[d.at.file].program.expansions {
+    if d.at.start >= x.range.start && d.at.start < x.range.end || d.at.start == x.argument.start && d.at.end == x.argument.end {
+      let related = if x.home < 0 { None } else { Some(at(x.home, x.body)) }
+      return Problem { at: at(d.at.file, x.argument), related, ..d }
+    }
+  }
+  d
+}
+
+fn derive_shape(p: Program, item: ast.Impl, builtin: Bool) -> derive.Shape {
+  let raw = head(item.target)
+  for r in p.structs {
+    if r.name.text == raw {
+      return derive.Shape { key: r.name, fields: r.fields, variants: None, validated: !r.invariants.is_empty() }
+    }
+  }
+  for e in p.enums {
+    if e.name.text != raw { continue }
+    let mut variants = e.variants
+    // A named payload has a private record in the executable AST. Reflect
+    // its written fields, preserving the record for structural folds.
+    if !builtin {
+      for j in 0..<variants.len() {
+        let v = variants[j]
+        if v.fields.len() != 1 || !v.fields[0].name.text.contains("@") { continue }
+        for r in p.structs {
+          if r.name.text == v.fields[0].name.text { variants[j] = ast.Variant { fields: r.fields, ..v } }
+        }
+      }
+    }
+    return derive.Shape { key: e.name, fields: [], variants: Some(variants), validated: false }
+  }
+  panic("missing derive target")
+}
+
+// A definition's imports are already resolved. Rebind only the identifiers
+// from the template, using aliases that cannot be written in source.
+fn definition_scope(md: Module, home: Module) -> (Map[String, String], derive.Scope) {
+  let mut names: Map[String, String] = Map.new()
+  let mut aliases = md.aliases
+  let mut imports: Map[String, String] = Map.new()
+  if md.file != home.file {
+    let prefix = "#derive" + home.file.to_string()
+    aliases = aliases.insert(prefix, home.path)
+    // Unbound names must not start resolving just because the caller has
+    // a homonym. Bind those spellings to the definition module as well.
+    for name in md.types.keys().chain(md.values.keys()).chain(md.selected.keys()) { names = names.insert(name, prefix + "::" + name) }
+    for name in home.types.keys().chain(home.values.keys()) { names = names.insert(name, prefix + "::" + name) }
+    for (name, path) in home.selected.iter() {
+      let key = prefix + ":" + name
+      aliases = aliases.insert(key, path)
+      names = names.insert(name, key + "::" + name)
+    }
+    for (alias, path) in home.aliases.iter() {
+      let key = prefix + ":" + alias
+      aliases = aliases.insert(key, path)
+      imports = imports.insert(alias, key)
+    }
+  }
+  (aliases, derive.Scope { names, aliases: imports, source: md.program.cst.input.source, standard: false })
+}
+
+fn expand_derivations(l: Loader, md: Module) -> Result[Module, Problem] {
+  let p = md.program
+  let mut seen: Set[String] = Set.new()
+  for t in p.derivations {
+    let name = t.name.text
+    let site = at(md.file, t.name.span)
+    if ["Eq", "Hash", "Ord", "Default", "Display"].contains(name) {
+      return Err(problem("SHK-T007", site, "cannot redefine a standard derive template"))
+    }
+    seen = unique(seen, name, site)?
+    if md.types.contains_key(t.parameter.text) || md.selected.contains_key(t.parameter.text) || PRELUDE_TYPES.contains(t.parameter.text) {
+      return Err(problem("SHK-T007", at(md.file, t.parameter.span), "a derive target must be a fresh type parameter"))
+    }
+    if !p.traits.iter().any(fn(tr: ast.Trait) { tr.name.text == name }) {
+      return Err(problem("SHK-T007", site, "derive requires an existing trait of this module: " + name))
+    }
+  }
+  // Layout and comptime allocate from 2^31 upwards. Their generated
+  // regions must end before the parser's band even for hostile input.
+  for (range, _) in p.synthetic {
+    if range.end >= 3221225472 {
+      return Err(problem("SHK-T007", Loc { file: md.file, start: 0, end: 0 }, "generated span budget exceeded"))
+    }
+  }
+  let mut standard: Array[ast.Derivation] = []
+  let mut next = derive.BASE
+  let mut arena = p.arena
+  let mut impls = p.impls
+  let mut expansions = p.expansions
+  let mut aliases = md.aliases
+  for index in 0..<impls.len() {
+    let item = impls[index]
+    if !item.derived || !item.methods.is_empty() { continue }
+    let name = interface_name(item)
+    if ["Eq", "Hash", "Display"].contains(name) { continue }
+    let argument = item.interface.unwrap().span
+    let site = at(md.file, argument)
+    let builtin = name == "Ord" || name == "Default"
+    if builtin && standard.is_empty() {
+      standard = parser.parse_with(derive.STANDARD, []).unwrap().derivations
+    }
+    let home = match md.selected.get(name) { Some(path) => module_at(l, l.ids.get(path).unwrap()), None => md }
+    let templates = if builtin { standard } else { home.program.derivations }
+    let template = templates.iter().find(fn(t: ast.Derivation) { t.name.text == name }).ok_or(problem("SHK-T007", site, "cannot derive '" + name + "'; no visible derive template"))?
+    if home.file != md.file && !builtin {
+      if let Some(reason) = hidden_name(home, template.visibility, md.package) {
+        return Err(problem("SHK-N004", site, "derive template '" + name + "' is " + reason))
+      }
+    }
+    let (imports, scope) = definition_scope(Module { aliases, ..md }, if builtin { md } else { home })
+    aliases = imports
+    let shape = derive_shape(p, item, builtin)
+    let out = match derive.instantiate(arena, item, template, shape, derive.Scope { standard: builtin, ..scope }, next) {
+      Ok(out) => out,
+      Err(d) => {
+        let related = if builtin { None } else { Some(Loc { file: home.file, start: d.start, end: d.end }) }
+        return Err(Problem { code: d.code, at: site, related, message: d.message })
+      },
+    }
+    if out.next - derive.BASE > 65536 {
+      return Err(problem("SHK-T007", site, "derive module expansion budget exceeded"))
+    }
+    let mut methods = out.item.methods
+    let mut first = next
+    for j in 0..<methods.len() {
+      let f = methods[j]
+      let sig = f.signature
+      let last = sig.name.span.end + sig.params.len()
+      let body = template.arena[template.methods[j].body].span
+      expansions = expansions.push(ast.Expansion { range: Span { start: first, end: last }, argument, home: if builtin { -1 } else { home.file }, body })
+      first = last
+      if sig.params.is_empty() || sig.params[0].name.text != "self" {
+        let mut params = sig.params
+        for g in item.generics { if !g.constant { params = params.push(witness_param(g)) } }
+        methods[j] = ast.Function { signature: ast.Prototype { params, ..sig }, ..f }
+      }
+    }
+    arena = out.arena
+    let target = if builtin { item.target } else {
+      match item.target.kind {
+        TypeKind.Named(n, args) => TypeExpr { span: argument, kind: TypeKind.Named(Name { span: argument, ..n }, args) },
+        _ => item.target,
+      }
+    }
+    impls[index] = ast.Impl { methods, target, ..out.item }
+    next = out.next
+  }
+  Ok(Module { aliases, program: Program { arena, impls, expansions, ..p }, ..md })
 }
 
 // ------------------------------------------------------------- linking
@@ -1534,6 +1708,9 @@ fn link(l: Loader, file: Int) -> Result[Unit, Problem] {
     for parent in t.supers { linked_type(l, file, parent)? }
     for req in t.methods { linked_prototype(l, file, req)? }
     for d in t.defaults { linked_function(l, file, p.arena, d)? }
+  }
+  for t in p.derivations {
+    for f in t.methods { linked_function(l, file, t.arena, f)? }
   }
   for f in p.functions { linked_function(l, file, p.arena, f)? }
   for i in p.impls {
@@ -3363,7 +3540,7 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
 // every module, then of the aliases, the type parameters, the alias
 // targets, the struct fields, the variants, the impls and the functions.
 pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
-  collect_globals(modules, None)
+  collect_globals(modules, None).map_err(fn(d: Problem) { derive_problem(modules, d) })
 }
 
 // A library has no implicit entry point. Look up all overloads of each
@@ -3379,7 +3556,7 @@ pub fn library_globals(modules: Array[Module]) -> Result[Globals, Problem] {
       }
     }
   }
-  collect_globals(modules, Some(names))
+  collect_globals(modules, Some(names)).map_err(fn(d: Problem) { derive_problem(modules, d) })
 }
 
 fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[Globals, Problem] {

@@ -53,6 +53,11 @@ pub async fn graph(sources: Array[(String, String)], files: Array[(String, Strin
 async fn interface(m: resolve.Module, source: String) -> String effects { Async, Process } {
   // Evaluation has removed the definitions from m.program. Hash the exact
   // source of their owner, including offsets and private nested helpers.
+  // A template can reference private helpers. The ordered closure below
+  // also covers imported helpers and the complete target declaration.
+  if !m.program.derivations.is_empty() || !m.program.expansions.is_empty() {
+    return await request(["key", "derive-source-v1", source])
+  }
   if m.defines_macros {
     return await request(["key", "macro-source", source])
   }

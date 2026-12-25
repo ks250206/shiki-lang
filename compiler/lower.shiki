@@ -1,6 +1,7 @@
 module lower
 
 import ast
+import derive
 import ast.{Syntax, ExprKind, Statement}
 import ir
 import ir.{Op, Ty, Exit, Literal}
@@ -178,7 +179,7 @@ fn lookup(cx: Context, s: State, n: ast.Name) -> Result[Int, Problem] {
   let at = hir.span(cx.file, n.span)
   // The code generated for a binary layout has one position for each type,
   // so two parameters of one type differ in their names only.
-  if n.span.start >= ir.SYNTHETIC {
+  if n.span.start >= ir.SYNTHETIC && n.span.start < derive.BASE {
     let ps = cx.p.functions[cx.source].function.signature.params
     let twins = ps.iter().filter(fn(p: ast.Param) { p.name.span == n.span }).count()
     for (i, p) in ps.iter().enumerate() {
@@ -4552,8 +4553,7 @@ fn value_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int]) 
       let (next, index) = method(cx, s, t, "cmp", "Ord", any_method(), at)?
       emit(cx, next, at, Ty.Int, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
     },
-    // The nodes of a derived `cmp` share one span and thus one type, so
-    // compare the fields here instead of lowering that body.
+    // Collection operations retain the structural prelude fast path.
     _ => prelude_apply(cx, s, at, "derived_order", [t, t], vs, types.Ty.TyInt),
   }
 }
@@ -10161,8 +10161,9 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     },
     ExprKind.Method(n) => match n.text {
       "to_string" if vs.len() == 1 && displayed(cx, s, at, inferred(cx, c[0])?, vs[0])?.is_some() => return Ok(displayed(cx, s, at, inferred(cx, c[0])?, vs[0])?.unwrap()),
-      // The body of a derived `cmp` cannot be lowered (see value_order).
-      "cmp" if vs.len() == 2 && derived_impl(cx.p, inferred(cx, c[0])?) == Some(true) => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
+      // ADR 0400. Direct cmp calls dispatch to the checked template body.
+      // Only its field comparison intrinsic needs structural ordering.
+      "@cmp" if vs.len() == 2 => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
       _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) || declared(cx, inferred(cx, c[0])?, n.text) => {
         if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
           return Ok(value)

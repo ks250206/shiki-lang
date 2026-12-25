@@ -4,8 +4,6 @@ import ast
 import ast.{Name, Span, TypeExpr, TypeKind, Expr, ExprKind, Syntax, Pattern, Arm, Function, Prototype, Param}
 import lexer
 
-// Generated bodies share the derive argument's span. References to source
-// fields and variants retain the span of their declaration.
 fn named(text: String, span: Span) -> Name { Name { text, span } }
 fn plain(n: Name) -> TypeExpr { TypeExpr { span: n.span, kind: TypeKind.Named(n, []) } }
 fn value(s: Span, k: ExprKind, children: Array[Int]) -> Expr { Expr { span: s, kind: Syntax.Expr(k), children } }
@@ -20,24 +18,19 @@ fn arg(s: Span, text: String, receiver: TypeExpr) -> Param {
 
 // Construct the comparison from last field to first. Only evaluate the
 // suffix after a zero comparison. Enum payloads use the pattern bindings.
-fn compare(input: Array[Expr], s: Span, fields: Array[ast.Field], payload: Bool) -> Array[Expr] {
+fn compare(c: Context, input: Array[Expr], fields: Array[ast.Field], payload: Bool, term: Int, depth: Int) -> Result[Array[Expr], lexer.Diagnostic] {
+  let s = c.site
+  if fields.len() > 512 {
+    return Err(failure(c.template.arena[term].span, "derive comparison depth budget exceeded"))
+  }
   let mut arena = input.push(number(s, 0))
   let mut i = fields.len()
   while i > 0 {
     i -= 1
     let rest = arena.len() - 1
-    let mut pair: Array[Int] = []
-    for side in 0..<2 {
-      if payload {
-        arena = arena.push(variable(s, (if side == 0 { "%l" } else { "%r" }) + i.to_string()))
-      } else {
-        arena = arena.push(variable(s, if side == 0 { "self" } else { "%other" }))
-        arena = arena.push(value(s, ExprKind.Field(fields[i].name), [arena.len() - 1]))
-      }
-      pair = pair.push(arena.len() - 1)
-    }
-    let j = arena.len()
-    arena = arena.push(value(s, ExprKind.Method(named("@cmp", s)), pair))
+    let ctx = Context { member: Some(fields[i]), payload: if payload { i } else { -1 }, ..c }
+    arena = emit(ctx, arena, term, depth)?
+    let j = arena.len() - 1
     arena = arena.push(binding(s, "%c", j))
     arena = arena.push(variable(s, "%c")).push(number(s, 0))
     arena = arena.push(value(s, ExprKind.Binary("!="), [j + 2, j + 3]))
@@ -45,7 +38,7 @@ fn compare(input: Array[Expr], s: Span, fields: Array[ast.Field], payload: Bool)
     arena = arena.push(value(s, ExprKind.If, [j + 4, j + 5, rest]))
     arena = arena.push(value(s, ExprKind.Block, [j + 1, j + 6]))
   }
-  arena
+  Ok(arena)
 }
 
 fn variant(input: Array[Expr], s: Span, v: ast.Variant, prefix: String) -> Array[Expr] {
@@ -69,15 +62,21 @@ fn choose(s: Span, subject: Int, arms: Array[Arm]) -> Expr {
   value(s, ExprKind.Match(arms), children)
 }
 
-fn compare_enum(input: Array[Expr], s: Span, vs: Array[ast.Variant]) -> Array[Expr] {
+fn compare_enum(c: Context, input: Array[Expr], vs: Array[ast.Variant], term: Int, depth: Int) -> Result[Array[Expr], lexer.Diagnostic] {
+  let s = c.site
+  let mut cost = 0
+  for v in vs { cost += 12 + v.fields.len() * 5 }
+  if cost > LIMIT {
+    return Err(failure(c.template.arena[term].span, "derive expansion budget exceeded"))
+  }
   if vs.is_empty() {
-    return input.push(number(s, 0))
+    return Ok(input.push(number(s, 0)))
   }
   let mut arena = input
   let mut block: Array[Int] = []
   for side in 0..<2 {
     let subject = arena.len()
-    arena = arena.push(variable(s, if side == 0 { "self" } else { "%other" }))
+    arena = arena.push(variable(s, if side == 0 { "self" } else if c.scope.standard { "%other" } else { "other" }))
     let mut arms: Array[Arm] = []
     for i in 0..<vs.len() {
       arena = variant(arena, s, vs[i], "").push(number(s, i))
@@ -96,10 +95,10 @@ fn compare_enum(input: Array[Expr], s: Span, vs: Array[ast.Variant]) -> Array[Ex
   for v in vs {
     arena = variant(arena, s, v, "%l")
     let left = arena.len() - 1
-    arena = arena.push(variable(s, "%other"))
+    arena = arena.push(variable(s, if c.scope.standard { "%other" } else { "other" }))
     arena = variant(arena, s, v, "%r")
     let right = arena.len() - 1
-    arena = compare(arena, s, v.fields, true)
+    arena = compare(c, arena, v.fields, true, term, depth)?
     let mut inner = [arm(right, arena.len() - 1)]
     if vs.len() > 1 {
       arena = arena.push(Expr { span: s, kind: Syntax.Pat(Pattern.Wild), children: [] }).push(number(s, 0))
@@ -110,12 +109,349 @@ fn compare_enum(input: Array[Expr], s: Span, vs: Array[ast.Variant]) -> Array[Ex
   }
   arena = arena.push(choose(s, j + 4, arms))
   arena = arena.push(value(s, ExprKind.If, [j + 2, j + 3, arena.len() - 1]))
-  arena.push(value(s, ExprKind.Block, block.push(arena.len() - 1)))
+  Ok(arena.push(value(s, ExprKind.Block, block.push(arena.len() - 1))))
+}
+
+// ADR 0400. These are ordinary parsed templates. The two structural folds
+// have the same meaning in library templates. Neither runs user code.
+pub const STANDARD: String = r"""
+  derive Ord for T: Ord {
+    fn cmp(self: T, other: T) -> Int {
+      lexicographic(comptime for f in T.fields { f.compare(self, other) })
+    }
+  }
+  derive Default for T: Default {
+    fn default() -> T {
+      construct(comptime for f in T.fields { f.default })
+    }
+  }
+  """
+
+pub const BASE: Int = 3758096384
+const LIMIT: Int = 16384
+pub struct Scope {
+  pub names: Map[String, String], pub aliases: Map[String, String],
+  pub source: lexer.Source, pub standard: Bool,
+}
+pub struct Shape {
+  pub key: Name, pub fields: Array[ast.Field], pub variants: Option[Array[ast.Variant]], pub validated: Bool,
+}
+struct Context {
+  template: ast.Derivation, item: ast.Impl, shape: Shape, scope: Scope,
+  locals: Set[String], start: Int, site: Span, field: String, member: Option[ast.Field],
+  tag: String, variant: Option[ast.Variant], payload: Int,
+}
+
+fn failure(s: Span, message: String) -> lexer.Diagnostic {
+  lexer.Diagnostic { code: "SHK-T007", start: s.start, end: s.end, message }
+}
+
+fn qualified(c: Context, text: String) -> String {
+  match text.split_once("::") {
+    Some((alias, raw)) => c.scope.aliases.get(alias).unwrap_or(alias) + "::" + raw,
+    None => c.scope.names.get(text).unwrap_or(text),
+  }
+}
+
+fn specialize(c: Context, t: TypeExpr, s: Span) -> TypeExpr {
+  let kind = match t.kind {
+    TypeKind.Named(n, args) => {
+      if n.text == c.template.parameter.text || n.text == "Self" {
+        return c.item.target
+      }
+      let mut types: Array[TypeExpr] = []
+      for arg in args { types = types.push(specialize(c, arg, s)) }
+      TypeKind.Named(named(qualified(c, n.text), s), types)
+    },
+    TypeKind.Tuple(ts) => TypeKind.Tuple(ts.iter().map(fn(t: TypeExpr) { specialize(c, t, s) }).collect()),
+    TypeKind.Function(ts, result, row, async_call) => TypeKind.Function(ts.iter().map(fn(t: TypeExpr) { specialize(c, t, s) }).collect(), specialize(c, result, s), row, async_call),
+    _ => t.kind,
+  }
+  TypeExpr { kind, span: s }
+}
+
+fn variable_name(c: Context, id: Int) -> String {
+  match c.template.arena[id].kind { Syntax.Expr(ExprKind.Var(n)) => n.text, _ => "" }
+}
+
+fn argument_types(t: TypeExpr) -> Array[TypeExpr] {
+  match t.kind { TypeKind.Named(_, args) => args, _ => [] }
+}
+
+fn default_value(c: Context, input: Array[Expr], f: ast.Field) -> Array[Expr] {
+  let helper = f.default_value != None
+  let text = if helper { c.shape.key.text + "@default$" + f.name.text } else { "@default" }
+  let types = if helper { argument_types(c.item.target) } else { [f.ty] }
+  let mut ids: Array[Int] = []
+  let mut arena = input
+  for t in types {
+    ids = ids.push(arena.len())
+    arena = arena.push(Expr { span: c.site, kind: Syntax.Annotation(t), children: [] })
+  }
+  arena.push(value(c.site, ExprKind.Call(named(text, c.site)), ids))
+}
+
+fn metadata(c: Context, input: Array[Expr], key: Name, label: String, attrs: Array[ast.Attribute], field: Option[ast.Field]) -> Result[Array[Expr], lexer.Diagnostic] {
+  let mut text = label
+  if key.text == "attributes" {
+    let mut names: Array[String] = []
+    for a in attrs { names = names.push(lexer.excerpt(c.scope.source, a.span.start, a.span.end).trim()) }
+    text = names.join(" ")
+  } else if key.text != "name" {
+    let f = field.ok_or(failure(key.span, "unknown variant metadata '" + key.text + "'"))?
+    if key.text == "default" {
+      return Ok(default_value(c, input, f))
+    }
+    if key.text == "has_default" {
+      return Ok(input.push(value(c.site, ExprKind.Lit(lexer.Literal.Bool(f.default_value != None)), [])))
+    }
+    if key.text != "type_name" && key.text != "type" && key.text != "ty" {
+      return Err(failure(key.span, "unknown field metadata '" + key.text + "'"))
+    }
+    text = lexer.excerpt(c.scope.source, f.ty.span.start, f.ty.span.end).trim()
+  }
+  Ok(input.push(value(c.site, ExprKind.Lit(lexer.Literal.Text(text)), [])))
+}
+
+fn reflect(c: Context, input: Array[Expr], e: Expr, n: Name, depth: Int) -> Result[Array[Expr], lexer.Diagnostic] {
+  let owner = variable_name(c, e.children[0])
+  if owner == c.template.parameter.text {
+    if n.text != "name" {
+      return Err(failure(n.span, "unsupported derive metadata " + owner + "." + n.text + "; memory layout is unavailable"))
+    }
+    return Ok(input.push(value(c.site, ExprKind.Lit(lexer.Literal.Text(c.shape.key.text)), [])))
+  }
+  if owner == c.tag && c.variant != None {
+    let v = c.variant.unwrap()
+    return metadata(c, input, n, v.name.text.split("@").last().unwrap(), v.attributes, None)
+  }
+  let f = c.member.ok_or(failure(n.span, "expected a field binding"))?
+  if n.text == "get" && e.children.len() == 2 {
+    let arena = emit(c, input, e.children[1], depth + 1)?
+    return Ok(arena.push(value(c.site, ExprKind.Field(f.name), [arena.len() - 1])))
+  }
+  if n.text == "compare" && e.children.len() == 3 {
+    let mut arena = input
+    let mut pair: Array[Int] = []
+    for side in 0..<2 {
+      if c.payload >= 0 {
+        arena = arena.push(variable(c.site, (if side == 0 { "%l" } else { "%r" }) + c.payload.to_string()))
+      } else {
+        arena = emit(c, arena, e.children[side + 1], depth + 1)?
+        arena = arena.push(value(c.site, ExprKind.Field(f.name), [arena.len() - 1]))
+      }
+      pair = pair.push(arena.len() - 1)
+    }
+    return Ok(arena.push(value(c.site, ExprKind.Method(named("@cmp", c.site)), pair)))
+  }
+  if e.children.len() != 1 {
+    return Err(failure(n.span, "invalid field operation"))
+  }
+  metadata(c, input, n, f.name.text, f.attributes, Some(f))
+}
+
+fn single(c: Context, id: Int) -> Int {
+  let e = c.template.arena[id]
+  if e.kind == Syntax.Expr(ExprKind.Block) && e.children.len() == 1 { e.children[0] } else { id }
+}
+
+fn repeat(c: Context, input: Array[Expr], e: Expr, fold: String, depth: Int) -> Result[Array[Expr], lexer.Diagnostic] {
+  let bad = failure(e.span, "expected comptime for over T.fields, T.variants or variant.fields")
+  if e.children.len() != 3 {
+    return Err(bad)
+  }
+  let src = c.template.arena
+  let name = match src[e.children[0]].kind { Syntax.Pat(Pattern.Bind(n)) => n.text, _ => return Err(bad) }
+  if name == c.template.parameter.text || name == c.tag || name == c.field || c.locals.contains(name) {
+    return Err(failure(e.span, "duplicate reflection binding"))
+  }
+  let seq = src[e.children[1]]
+  let what = match seq.kind { Syntax.Expr(ExprKind.Field(n)) => n.text, _ => return Err(bad) }
+  let owner = variable_name(c, seq.children[0])
+  let target = owner == c.template.parameter.text
+  let body = e.children[2]
+  let mut arena = input
+  let mut children: Array[Int] = []
+  if target && what == "variants" && fold == "" {
+    for v in c.shape.variants.unwrap_or([]) {
+      arena = emit(Context { tag: name, variant: Some(v), ..c }, arena, body, depth + 1)?
+      children = children.push(arena.len())
+      arena = arena.push(Expr { span: c.site, kind: Syntax.Stmt(ast.Statement.Discard), children: [arena.len() - 1] })
+    }
+  } else if what == "fields" && (target || owner == c.tag && c.variant != None) {
+    let fields = if target { c.shape.fields } else { c.variant.unwrap().fields }
+    let ctx = Context { field: name, ..c }
+    if fold != "" {
+      if !target {
+        return Err(bad)
+      }
+      let term = single(c, body)
+      if fold == "lexicographic" {
+        return match c.shape.variants {
+          Some(vs) => compare_enum(ctx, arena, vs, term, depth + 1),
+          None => compare(ctx, arena, fields, false, term, depth + 1),
+        }
+      }
+      if let Some(vs) = c.shape.variants {
+        if vs.is_empty() || !vs[0].fields.is_empty() {
+          return Err(failure(e.span, if vs.is_empty() { "cannot derive Default for an enum without variants" } else { "cannot derive Default: the first variant '" + vs[0].name.text + "' carries a payload; declare a unit variant first or implement Default" }))
+        }
+        return Ok(arena.push(value(c.site, ExprKind.Var(vs[0].name), [])))
+      }
+      for f in fields {
+        arena = emit(Context { member: Some(f), ..ctx }, arena, term, depth + 1)?
+        children = children.push(arena.len() - 1)
+      }
+      let kind = if c.shape.validated { ast.RecordKind.Validated } else { ast.RecordKind.Struct }
+      return Ok(arena.push(value(c.site, ExprKind.Record(kind, argument_types(c.item.target), c.shape.key, fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), children)))
+    }
+    for f in fields {
+      arena = emit(Context { member: Some(f), ..ctx }, arena, body, depth + 1)?
+      children = children.push(arena.len())
+      arena = arena.push(Expr { span: c.site, kind: Syntax.Stmt(ast.Statement.Discard), children: [arena.len() - 1] })
+    }
+  } else {
+    return Err(bad)
+  }
+  children = children.push(arena.len())
+  arena = arena.push(value(c.site, ExprKind.Unit, []))
+  Ok(arena.push(value(c.site, ExprKind.Block, children)))
+}
+
+fn emit(c: Context, input: Array[Expr], id: Int, depth: Int) -> Result[Array[Expr], lexer.Diagnostic] {
+  let e = c.template.arena[id]
+  if depth > 48 || input.len() - c.start >= LIMIT {
+    return Err(failure(e.span, "derive expansion budget exceeded (16384 nodes, depth 48)"))
+  }
+  let s = c.site
+  let mut kind = e.kind
+  match e.kind {
+    Syntax.Expr(ExprKind.For(_)) => return repeat(c, input, e, "", depth),
+    Syntax.Expr(ExprKind.Field(n)) | Syntax.Expr(ExprKind.Method(n)) => {
+      let owner = variable_name(c, e.children[0])
+      if owner != "" && (owner == c.template.parameter.text || owner == c.field || owner == c.tag) {
+        return reflect(c, input, e, n, depth)
+      }
+    },
+    Syntax.Expr(ExprKind.Call(n)) => {
+      if ["lexicographic", "construct"].contains(n.text) && e.children.len() == 1 {
+        let seq = c.template.arena[e.children[0]]
+        if let Syntax.Expr(ExprKind.For(_)) = seq.kind {
+          return repeat(c, input, seq, n.text, depth + 1)
+        }
+      }
+      if !c.locals.contains(n.text) { kind = Syntax.Expr(ExprKind.Call(named(qualified(c, n.text), n.span))) }
+    },
+    Syntax.Expr(ExprKind.Var(n)) => {
+      if n.text == c.field || n.text == c.tag || n.text == c.template.parameter.text {
+        return Err(failure(e.span, "reflection bindings are not runtime values"))
+      }
+      if !c.locals.contains(n.text) { kind = Syntax.Expr(ExprKind.Var(named(qualified(c, n.text), n.span))) }
+      if c.scope.standard && n.text == "other" { kind = Syntax.Expr(ExprKind.Var(named("%other", s))) }
+    },
+    Syntax.Annotation(t) => { kind = Syntax.Annotation(specialize(c, t, s)) },
+    Syntax.Stmt(ast.Statement.Let(n, _, _)) => {
+      if n.text == c.field || n.text == c.tag || n.text == c.template.parameter.text {
+        return Err(failure(n.span, "cannot shadow a reflection binding"))
+      }
+    },
+    Syntax.Expr(ExprKind.Record(form, args, key, keys)) => {
+      let own = key.text == c.template.parameter.text || key.text == "Self"
+      let ts = if own { argument_types(c.item.target) } else { args.iter().map(fn(t: TypeExpr) { specialize(c, t, s) }).collect() }
+      kind = Syntax.Expr(ExprKind.Record(form, ts, if own { c.shape.key } else { named(qualified(c, key.text), s) }, keys))
+    },
+    Syntax.Expr(ExprKind.Block) | Syntax.Expr(ExprKind.If) | Syntax.Expr(ExprKind.Return) | Syntax.Expr(ExprKind.Unit) | Syntax.Expr(ExprKind.Lit(_)) | Syntax.Expr(ExprKind.Binary(_)) | Syntax.Expr(ExprKind.Unary(_)) | Syntax.Expr(ExprKind.Array) | Syntax.Expr(ExprKind.Index) | Syntax.Expr(ExprKind.Tuple) | Syntax.Stmt(ast.Statement.Discard) | Syntax.Stmt(ast.Statement.Assign(_)) => (),
+    _ => return Err(failure(e.span, "unsupported derive expression; only pure method expressions and comptime for are allowed")),
+  }
+  let mut arena = input
+  let mut children: Array[Int] = []
+  let mut scope = c
+  for child in e.children {
+    arena = emit(scope, arena, child, depth + 1)?
+    if let Syntax.Stmt(ast.Statement.Let(n, _, _)) = c.template.arena[child].kind {
+      scope.locals = scope.locals.insert(n.text)
+    }
+    children = children.push(arena.len() - 1)
+  }
+  Ok(arena.push(Expr { span: s, kind, children }))
+}
+
+// The parser's standalone syntax view keeps the historical spans. Linking
+// assigns disjoint keys to every node, including generated field accesses.
+fn stamp(k: Syntax, s: Span) -> Syntax {
+  match k {
+    Syntax.Expr(ExprKind.Var(n)) => Syntax.Expr(ExprKind.Var(named(n.text, s))),
+    Syntax.Expr(ExprKind.Call(n)) => Syntax.Expr(ExprKind.Call(named(n.text, s))),
+    Syntax.Expr(ExprKind.Method(n)) => Syntax.Expr(ExprKind.Method(named(n.text, s))),
+    Syntax.Expr(ExprKind.Field(n)) => Syntax.Expr(ExprKind.Field(named(n.text, s))),
+    Syntax.Expr(ExprKind.Record(form, args, n, keys)) => Syntax.Expr(ExprKind.Record(form, args, named(n.text, s), keys)),
+    Syntax.Pat(Pattern.Bind(n)) => Syntax.Pat(Pattern.Bind(named(n.text, s))),
+    Syntax.Pat(Pattern.Variant(n)) => Syntax.Pat(Pattern.Variant(named(n.text, s))),
+    Syntax.Stmt(ast.Statement.Let(n, a, b)) => Syntax.Stmt(ast.Statement.Let(named(n.text, s), a, b)),
+    Syntax.Annotation(t) => Syntax.Annotation(TypeExpr { span: s, ..t }),
+    _ => k,
+  }
+}
+
+pub struct Instance { pub item: ast.Impl, pub arena: Array[Expr], pub next: Int }
+
+pub fn instantiate(input: Array[Expr], item: ast.Impl, template: ast.Derivation, shape: Shape, scope: Scope, base: Int) -> Result[Instance, lexer.Diagnostic] {
+  let site = item.interface.unwrap().span
+  let c = Context { item, template, shape, scope, site, locals: Set.new(), start: input.len(), field: "", member: None, tag: "", variant: None, payload: -1 }
+  let mut arena = input
+  let mut methods: Array[Function] = []
+  let mut bounds = item.bounds
+  let mut next = base
+  if scope.standard && shape.validated && template.name.text == "Default" && !item.generics.is_empty() {
+    return Err(failure(template.name.span, "cannot derive Default for generic struct '" + shape.key.text + "' with an invariant"))
+  }
+  let mut all = !shape.fields.is_empty()
+  for f in shape.fields { if f.default_value == None { all = false } }
+  if !(scope.standard && template.name.text == "Default" && all) {
+    for g in item.generics {
+      if g.constant { continue }
+      for t in template.bounds {
+        bounds = bounds.push(ast.WhereBound { param: g.name, bound: specialize(c, t, site) })
+      }
+    }
+  }
+  for f in template.methods {
+    let sig = f.signature
+    let start = arena.len()
+    let root = if scope.standard { single(c, f.body) } else { f.body }
+    let mut locals: Set[String] = Set.new()
+    for p in sig.params { locals = locals.insert(p.name.text) }
+    arena = emit(Context { locals, ..c }, arena, root, 0)?
+    if arena.len() - input.len() > LIMIT {
+      return Err(failure(template.arena[f.body].span, "derive expansion budget exceeded"))
+    }
+    if base != 0 {
+      for i in start..<arena.len() {
+        let span = Span { start: next, end: next + 1 }
+        next += 1
+        arena[i] = Expr { span, kind: stamp(arena[i].kind, span), ..arena[i] }
+      }
+    }
+    let s = if base == 0 { site } else { Span { start: next, end: next + 1 } }
+    next += 1
+    let mut params: Array[Param] = []
+    for p in sig.params {
+      let at = if base == 0 { site } else { Span { start: next, end: next + 1 } }
+      next += 1
+      let name = if scope.standard && p.name.text == "other" { "%other" } else { p.name.text }
+      let annotation = p.annotation.map(fn(t: TypeExpr) { specialize(c, t, at) })
+      params = params.push(Param { name: named(name, at), annotation, ..p })
+    }
+    let result = sig.result.map(fn(t: TypeExpr) { specialize(c, t, s) })
+    let signature = Prototype { name: named(sig.name.text, s), generics: item.generics, params, result, bounds, ..sig }
+    methods = methods.push(Function { signature, body: arena.len() - 1, ..f })
+  }
+  Ok(Instance { arena, item: ast.Impl { methods, bounds, derived: scope.standard, ..item }, next })
 }
 
 pub struct Generated { pub impls: Array[ast.Impl], pub arena: Array[Expr] }
 
-pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: Array[ast.Attribute], fields: Array[ast.Field], variants: Option[Array[ast.Variant]], validated: Bool) -> Result[Generated, lexer.Diagnostic] {
+pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: Array[ast.Attribute], fields: Array[ast.Field], variants: Option[Array[ast.Variant]], validated: Bool, standard: Array[ast.Derivation]) -> Result[Generated, lexer.Diagnostic] {
   let mut arena = input.arena
   let mut impls = input.impls
   let mut args: Array[TypeExpr] = []
@@ -124,69 +460,32 @@ pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: 
   for attr in attrs {
     if attr.name.text != "derive" { continue }
     for interface in attr.arguments {
-      let s = interface.span
-      let mut methods: Array[Function] = []
+      if key.text.contains("@") && !["Eq", "Hash", "Display", "Ord", "Default"].contains(interface.text) { continue }
       let mut bounds: Array[ast.WhereBound] = []
-      let mut all = !fields.is_empty()
-      for f in fields { if f.default_value == None { all = false } }
-      if interface.text != "Display" && !(interface.text == "Default" && all) {
+      if ["Eq", "Hash"].contains(interface.text) {
         for g in params {
           if !g.constant { bounds = bounds.push(ast.WhereBound { param: g.name, bound: plain(interface), inherited: false }) }
         }
       }
-      if interface.text == "Ord" || interface.text == "Default" {
-        let order = interface.text == "Ord"
-        let mut inputs: Array[Param] = []
-        let mut result = receiver
-        if order {
-          inputs = [arg(s, "self", receiver), arg(s, "%other", receiver)]
-          result = plain(named("Int", s))
-          arena = match variants {
-            Some(vs) => compare_enum(arena, s, vs),
-            None => compare(arena, s, fields, false),
-          }
-        } else {
-          match variants {
-            Some(vs) => {
-              if vs.is_empty() || !vs[0].fields.is_empty() {
-                let message = if vs.is_empty() { "cannot derive Default for an enum without variants" } else { "cannot derive Default: the first variant '" + vs[0].name.text + "' carries a payload; declare a unit variant first or implement Default" }
-                return Err(lexer.Diagnostic { code: "SHK-T007", start: s.start, end: s.end, message })
-              }
-              arena = arena.push(value(s, ExprKind.Var(vs[0].name), []))
-            },
-            None => {
-              let mut children: Array[Int] = []
-              for f in fields {
-                let helper = f.default_value != None
-                let text = if helper { key.text + "@default$" + f.name.text } else { "@default" }
-                let types = if helper { args } else { [f.ty] }
-                let mut ids: Array[Int] = []
-                for t in types {
-                  ids = ids.push(arena.len())
-                  arena = arena.push(Expr { span: s, kind: Syntax.Annotation(t), children: [] })
-                }
-                children = children.push(arena.len())
-                arena = arena.push(value(s, ExprKind.Call(named(text, s)), ids))
-              }
-              arena = arena.push(value(s, ExprKind.Record(if validated { ast.RecordKind.Validated } else { ast.RecordKind.Struct }, args, key, fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), children))
-            },
-          }
+      let mut item = ast.Impl { associated: [], target: receiver, interface: Some(plain(interface)), generics: params, bounds, methods: [], derived: true, inherited: [] }
+      for t in standard {
+        if t.name.text != interface.text { continue }
+        let shape = Shape { key, fields, variants, validated }
+        let scope = Scope { names: Map.new(), aliases: Map.new(), source: lexer.source_of(""), standard: true }
+        match instantiate(arena, item, t, shape, scope, 0) {
+          Ok(out) => { item = out.item
+            arena = out.arena
+          },
+          Err(d) => return Err(failure(interface.span, d.message)),
         }
-        let signature = Prototype { attributes: [], no_alloc: false,
-          name: named(if order { "cmp" } else { "default" }, s), generics: params, params: inputs,
-          result: Some(result), effect_row: ast.no_effects(), bounds, asynchronous: false,
-        }
-        methods = methods.push(Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility: ast.Visibility.Private, attributes: [], preconditions: [], postconditions: [], measure: None, body: arena.len() - 1 })
-      } else if !["Eq", "Hash", "Display"].contains(interface.text) {
-        return Err(lexer.Diagnostic { code: "SHK-T007", start: s.start, end: s.end, message: "cannot derive '" + interface.text + "'; @derive supports Eq, Hash, Ord, Default, Display" })
       }
-      impls = impls.push(ast.Impl { associated: [], target: receiver, interface: Some(plain(interface)), generics: params, bounds, methods, derived: true, inherited: [] })
+      impls = impls.push(item)
     }
   }
   Ok(Generated { arena, impls })
 }
 
-pub fn auto_defaults(input: Generated, structs: Array[ast.Struct], traits: Array[ast.Trait]) -> Result[Generated, lexer.Diagnostic] {
+pub fn auto_defaults(input: Generated, structs: Array[ast.Struct], traits: Array[ast.Trait], standard: Array[ast.Derivation]) -> Result[Generated, lexer.Diagnostic] {
   for t in traits { if t.name.text == "Default" {
     return Ok(input)
   }
@@ -212,7 +511,7 @@ pub fn auto_defaults(input: Generated, structs: Array[ast.Struct], traits: Array
     if !found {
       let s = Span { start: r.name.span.end, end: r.name.span.end }
       let attr = ast.Attribute { span: s, name: named("derive", s), arguments: [named("Default", s)] }
-      generated = expand(generated, r.name, r.generics, [attr], r.fields, None, !r.invariants.is_empty())?
+      generated = expand(generated, r.name, r.generics, [attr], r.fields, None, !r.invariants.is_empty(), standard)?
     }
   }
   Ok(generated)

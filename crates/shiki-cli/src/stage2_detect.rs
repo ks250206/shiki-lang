@@ -208,6 +208,13 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
                 return Some("async callback field");
             }
         }
+        if w == "derive"
+            && i + 2 < n
+            && tokens[i + 1].kind == Kind::Ident
+            && tokens[i + 2].text == "for"
+        {
+            return Some("typed derive template");
+        }
         if w == "dyn" {
             let mut j = i + 1;
             if j < n && tokens[j].kind == Kind::Ident {

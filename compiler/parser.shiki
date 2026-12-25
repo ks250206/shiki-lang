@@ -16,6 +16,7 @@ struct Input {
   // Concrete mode records grammar productions. Lowering also needs the
   // intermediate operands of desugared operators (pipes and let chains).
   concrete: Bool,
+  deriving: Bool,
   source: lexer.Source,
   ts: Array[Token],
   w: Array[String],
@@ -190,7 +191,7 @@ fn prepare(l: Lexed) -> Input {
     if opening(word) || ts[i].kind == Kind.FStart { level += 1 }
     else if level > 0 && (ts[i].kind == Kind.FEnd || word == "}" || word == ")" || word == "]") { level -= 1 }
   }
-  Input { concrete: true, source: l.source, ts, w, names, close, open, errors, payloads, positional, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
+  Input { concrete: true, deriving: false, source: l.source, ts, w, names, close, open, errors, payloads, positional, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
 }
 
 // `effect group IO = { ... }`, with `effect` at `i`. `group` is no keyword.
@@ -1277,6 +1278,9 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   if a >= b || depth >= 96 {
     return Parsed { nodes: [failure(p, a, "expected expression")], pos: b }
   }
+  if p.deriving && p.w[a] == "comptime" && a + 1 < b && p.w[a + 1] == "for" {
+    return pratt(p, a + 1, b, min, depth + 1, records)
+  }
   if p.ts[a].kind == Kind.Label && a + 2 < b && p.w[a + 1] == ":" {
     let nested = pratt(p, a + 2, b, min, depth + 1, records)
     if nested.nodes.is_empty() {
@@ -2035,6 +2039,7 @@ fn declaration(w: String) -> String {
     "enum" => "Enum",
     "struct" => "Struct",
     "impl" => "Impl",
+    "derive" => "Derive",
     "trait" => "Trait",
     "const" => "Const",
     "type" => "TypeAlias",
@@ -2058,7 +2063,8 @@ fn modifier(w: String) -> Bool {
 
 fn synchronize(p: Input, start: Int) -> Int {
   let mut i = start + 1
-  while i < p.ts.len() - 1 && declaration(p.w[i]) == "" && !modifier(p.w[i]) && p.w[i] != "@" { i += 1 }
+  // Recovery must not mistake an attribute for a template declaration.
+  while i < p.ts.len() - 1 && (declaration(p.w[i]) == "" || p.w[i] == "derive" && p.w[i - 1] == "@") && !modifier(p.w[i]) && p.w[i] != "@" { i += 1 }
   i
 }
 
@@ -3149,6 +3155,43 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
       }
     }
     return parsed
+  }
+  if kind == "Derive" {
+    if !h.attrs.is_empty() {
+      return invalid(p, h.next, "recursive derive and attributes on templates are forbidden")
+    }
+    if i + 3 >= b || !ident(p, i) || p.w[i + 1] != "for" || !ident(p, i + 2) {
+      return invalid(p, i, "expected derive Trait for T { ... }")
+    }
+    i += 3
+    if p.w[i] == ":" {
+      while i + 1 < b {
+        if !ident(p, i + 1) {
+          return invalid(p, i + 1, "expected a trait bound")
+        }
+        i += 2
+        if p.w[i] != "+" { break }
+      }
+    }
+    if p.w[i] != "{" {
+      return invalid(p, i, "a derive target must be a type parameter")
+    }
+    for j in i + 1..<p.close[i] {
+      let w = p.w[j]
+      if w == "derive" && p.w[j - 1] != "." {
+        return invalid(p, j, "recursive derive is forbidden")
+      }
+      if ["impl", "import", "trait", "struct", "enum", "const", "macro", "extern", "effect", "type"].contains(w) && p.w[j - 1] != "." {
+        return invalid(p, j, "derive can only generate methods of its own impl; forbidden " + w)
+      }
+      if w == "comptime" && p.w[j + 1] != "for" {
+        return invalid(p, j, "derive permits only comptime for; host I/O is forbidden")
+      }
+      if w == "for" && p.w[j - 1] != "comptime" {
+        return invalid(p, j, "expected comptime for in derive")
+      }
+    }
+    return read_members(Input { deriving: true, ..p }, i, false, [], true)
   }
   if kind == "Impl" {
     let mut params: Array[TypeParam] = []
@@ -4372,7 +4415,10 @@ fn format_names(text: String, count: Int, token: Token, source: lexer.Source) ->
 
 // Reduce the postorder stream without walking an expression recursively.
 // The stack contains the roots of disjoint, completed subtrees.
-fn generated_span(id: Int) -> Span { Span { start: 3221225472 + id, end: 3221225472 + id } }
+fn generated_span(id: Int) -> Span {
+  assert id >= 0 && 3221225472 + id < derive.BASE
+  Span { start: 3221225472 + id, end: 3221225472 + id }
+}
 
 struct Link { pat: Int, value: Int, guard: Option[Int] }
 
@@ -5480,14 +5526,19 @@ fn shared_tags(p: Input, nodes: Array[Node]) -> Set[String] {
   shared
 }
 
-pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_with(source, []) }
+// The standalone syntax API exposes the traditional built-in impl trees.
+// Package loading defers all method generation until imports are linked.
+pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_mode(source, [], true) }
 
 // `implicit` lists imports that the text does not write: (alias, path).
-pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] {
+pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] { parse_mode(source, implicit, false) }
+
+fn parse_mode(source: String, implicit: Array[(String, String)], standalone: Bool) -> Result[Program, Diagnostic] {
   let l = lexer.lex(source)
   let mut initial = prepare(l)
   for (alias, _) in implicit { initial = Input { aliases: initial.aliases.insert(alias), ..initial } }
   let tree = checked(inspect_input(l, initial))?
+  let standard: Array[ast.Derivation] = if standalone && (initial.w.contains("derive") || initial.w.contains("struct") && initial.w.contains("=")) { parse_with(derive.STANDARD, [])?.derivations } else { [] }
   let shared = shared_tags(initial, tree.nodes)
   let mut p = Input { concrete: false, shared, ..initial }
   let mut module_name: Option[String] = None
@@ -5505,6 +5556,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
   let mut structs: Array[ast.Struct] = []
   let mut enums: Array[ast.Enum] = []
   let mut traits: Array[ast.Trait] = []
+  let mut derivations: Array[ast.Derivation] = []
   let mut impls: Array[ast.Impl] = []
   let mut macros: Array[Function] = []
   let mut attributes: Array[Attribute] = []
@@ -5514,7 +5566,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
   for n in tree.nodes {
     if n.tag == "CST" { continue }
     match n.kind {
-      "CImport" | "Function" | "Import" | "Macro" | "Effect" | "TypeAlias" | "Struct" | "Enum" | "Newtype" | "Const" | "Trait" | "Impl" | "Theorem" => (),
+      "CImport" | "Function" | "Import" | "Macro" | "Effect" | "TypeAlias" | "Struct" | "Enum" | "Newtype" | "Const" | "Trait" | "Impl" | "Derive" | "Theorem" => (),
       _ => continue,
     }
     let b = index(p, n.end)
@@ -5624,7 +5676,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
           getter = Some(generated.getter)
           members = [ast.Field { name: Name { text: "@inner", span: key.span }, ty: base, visibility: Visibility.Private, attributes: [], default_value: None }]
         }
-        let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, members, None, !fs.invariants.is_empty())?
+        let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, members, None, !fs.invariants.is_empty(), standard)?
         impls = generated.impls
         arena = generated.arena
         match getter { Some(g) => { impls = impls.push(g) }, None => () }
@@ -5661,7 +5713,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
             if p.w[i] == "{" {
               for k in 0..<items.len() { items[k] = ast.Field { visibility, ..items[k] } }
               let payload = Name { text: key.text + "@" + label.text, span: label.span }
-              let generated = derive.expand(derive.Generated { impls, arena }, payload, params, h.attrs, items, None, false)?
+              let generated = derive.expand(derive.Generated { impls, arena }, payload, params, h.attrs, items, None, false, standard)?
               impls = generated.impls
               arena = generated.arena
               structs = structs.push(ast.Struct { name: payload, generics: params, fields: items, attributes: [], visibility, affine: h.next > 0 && p.w[h.next - 1] == "affine", invariants: [] })
@@ -5675,10 +5727,35 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
           let scoped = if shared.contains(label.text) { Name { text: key.text + "@" + label.text, ..label } } else { label }
           variants = variants.push(ast.Variant { name: scoped, fields: items, attributes: v.attrs })
         }
-        let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, [], Some(variants), false)?
+        let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, [], Some(variants), false, standard)?
         impls = generated.impls
         arena = generated.arena
         enums = enums.push(ast.Enum { affine: h.next > 0 && p.w[h.next - 1] == "affine", name: key, generics: params, variants, attributes: h.attrs, visibility })
+      },
+      "Derive" => {
+        let open = until(p, a, b, ["{"])
+        let mut bounds: Array[TypeExpr] = []
+        let mut j = a + 4
+        while j < open {
+          bounds = bounds.push(ty(p, j, j + 1))
+          j += 2
+        }
+        let mut methods: Array[Function] = []
+        let mut body: Array[Expr] = []
+        let mut i = open + 1
+        while i < p.close[open] {
+          let member = prefix(p, i, p.close[open])
+          if member.next >= p.close[open] { break }
+          let m = method(l, Input { deriving: true, ..p }, member, p.close[open], body)?
+          let f = m.implementation.unwrap()
+          if !f.signature.effect_row.labels.is_empty() || f.signature.asynchronous || f.signature.effect_row.tail != None || !f.preconditions.is_empty() || !f.postconditions.is_empty() || f.measure != None || !f.signature.generics.is_empty() || !f.signature.bounds.is_empty() || f.signature.params.iter().any(fn(arg: Param) { arg.default_value != None }) {
+            return Err(error(p.ts[member.next], "derive requires pure, non-generic methods without contracts or parameter defaults"))
+          }
+          body = m.arena
+          methods = methods.push(f)
+          i = m.next
+        }
+        derivations = derivations.push(ast.Derivation { name: key, parameter: name(p, a + 2), visibility, bounds, methods, arena: body })
       },
       "Trait" | "Impl" => {
         let open = until(p, a, b, ["{"])
@@ -5812,7 +5889,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
       _ => (),
     }
   }
-  let generated = derive.auto_defaults(derive.Generated { arena, impls }, structs, traits)?
+  let generated = derive.auto_defaults(derive.Generated { arena, impls }, structs, traits, standard)?
   arena = generated.arena
   let (kept_impls, replaced) = extended(source, generated.impls)
   impls = kept_impls
@@ -5882,7 +5959,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
   for i in 0..<p.ts.len() {
     if p.ts[i].kind == Kind.Int && p.w[i].ends_with("i64") { suffixed = suffixed.push(name(p, i).span) }
   }
-  Ok(Program { suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, replaced, functions, macros, operations, groups, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
+  Ok(Program { derivations, expansions: [], suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, replaced, functions, macros, operations, groups, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
 }
 
 // Default expressions are evaluated at construction time. A private function

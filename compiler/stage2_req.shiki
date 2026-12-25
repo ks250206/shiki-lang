@@ -205,6 +205,9 @@ pub fn lexical_reason(source: String) -> String {
   let n = words.len()
   for i in 0..<n {
     let w = words[i]
+    if w == "derive" && i + 2 < n && kinds[i + 1] == lexer.Kind.Ident && words[i + 2] == "for" {
+      return "typed derive template"
+    }
     if w == "struct" && i + 2 < n {
       let open = if words[i + 2] == "[" { bracketed(words, i + 2).1 + 1 } else { i + 2 }
       if open < n && words[open] == "{" {
@@ -498,6 +501,9 @@ fn own_bounds(params: Array[TypeParam], outer: Array[String]) -> Bool {
 
 // Inspect a parsed or macro-expanded AST for constructs requiring Stage 2.
 pub fn program_reason(p: Program) -> String {
+  if !p.derivations.is_empty() {
+    return "typed derive template"
+  }
   for s in p.structs {
     if s.affine && !s.invariants.is_empty() {
       return "affine struct with invariant"
@@ -580,7 +586,7 @@ pub fn program_reason(p: Program) -> String {
 // Whether a module contains macros, comptime blocks or `@derive` declarations
 // whose expansion could introduce `requires_stage2` constructs.
 pub fn has_dynamic_decls(p: Program) -> Bool {
-  if !p.macros.is_empty() {
+  if !p.macros.is_empty() || !p.derivations.is_empty() {
     return true
   }
   for s in p.structs {

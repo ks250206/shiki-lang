@@ -260,7 +260,16 @@ pub enum Syntax { PlaceField(Name), PlaceIndex, Expr(ExprKind), Stmt(Statement),
 pub struct Expr { pub span: Span, pub kind: Syntax, pub children: Array[Int] }
 pub struct BitSlot { pub name: String, pub width: Int, pub shift: Int }
 pub struct Bitfield { pub backing: String, pub msb0: Bool, pub slots: Array[BitSlot] }
+// Templates own a separate arena. Nothing in it participates in ordinary
+// comptime evaluation, linking of use-site expressions or code generation.
+pub struct Derivation {
+  pub name: Name, pub parameter: Name, pub visibility: Visibility,
+  pub bounds: Array[TypeExpr], pub methods: Array[Function], pub arena: Array[Expr],
+}
+pub struct Expansion { pub range: Span, pub argument: Span, pub home: Int, pub body: Span }
 pub struct Program {
+  pub derivations: Array[Derivation],
+  pub expansions: Array[Expansion],
   pub suffixed: Array[Span],
   pub attributes: Array[Attribute],
   pub bitfields: Map[String, Bitfield],

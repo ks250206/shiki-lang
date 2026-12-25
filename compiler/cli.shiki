@@ -329,7 +329,7 @@ pub async fn requires_stage2_request() -> Result[Unit, String] effects { Async, 
       Ok(modules) => { reason = stage2_req.package_reason(sources, modules) },
       Err(_) => {
         for (_, text) in sources {
-          if let Ok(tree) = parser.parse_syntax(text) {
+          if let Ok(tree) = parser.parse_with(text, []) {
             let r = stage2_req.program_reason(tree)
             if r != "" {
               reason = r
