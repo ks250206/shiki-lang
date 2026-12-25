@@ -1445,6 +1445,83 @@ class Phase15NoFallbackAndAntiShrinkage(unittest.TestCase):
         problems = gate.check_regressions(dropped, baseline)
         self.assertTrue(any("baseline passing entry missing: a@wasm" in p for p in problems), problems)
 
+    def test_wasm_matrix_gate_shard_environment_kernel_tolerance_and_strict_toolchains(self):
+        import wasm_matrix_gate as gate
+
+        base_env = {
+            "baseSha": "a" * 40,
+            "mergedSha": "a" * 40,
+            "measuredSha": "a" * 40,
+            "compilerTree": {"compiler": "b" * 40, "crates": "c" * 40},
+            "cliSha256": "1" * 64,
+            "harnessSha256": matrix.harness_digests(),
+            "stage2": {"mode": "embedded", "programObjectSha256": "2" * 64},
+            "node": "v24.11.0",
+            "wasmtime": "wasmtime 52.0.0 (78604e5c0 2026-12-21)",
+            "z3": "Z3 version 4.15.4 - 64 bit",
+            "flags": {"build": ["--pipeline", "auto"]},
+            "limitsSeconds": {"build": 180, "run": 60},
+            "platform": "Linux 6.11.0-1018-azure x86_64",
+        }
+        # Different VM kernel patch on same OS + arch must normalize identically.
+        other_kernel = {**base_env, "platform": "Linux 6.14.0-1017-azure x86_64"}
+        self.assertEqual(gate.diff_shard_environments(base_env, other_kernel), [])
+
+        # Different OS or architecture must still fail naming `platform`.
+        other_arch = {**base_env, "platform": "Linux 6.14.0-1017-azure aarch64"}
+        self.assertEqual(gate.diff_shard_environments(base_env, other_arch), ["platform"])
+        other_os = {**base_env, "platform": "Darwin 24.3.0 x86_64"}
+        self.assertEqual(gate.diff_shard_environments(base_env, other_os), ["platform"])
+
+        # End-to-end combine on a tiny 2-shard manifest: kernel patch difference passes cleanly.
+        baseline_report = matrix.load(matrix.ROOT / matrix.REPORT)
+        all_entries = list(matrix.entries(self.manifest))
+        all_probes = [w for w in self.manifest["std"] if w["class"] == "public"]
+        results_by_id = {r["id"]: r for r in baseline_report["results"]}
+        probes_by_mod = {p["module"]: p for p in baseline_report["probes"]}
+
+        def make_shard(idx, total, env):
+            sliced_entries = matrix.shard_slice(all_entries, (idx, total))
+            sliced_probes = matrix.shard_slice(all_probes, (idx, total))
+            ref_ids = {matrix.input_id(e["item"]) for e in sliced_entries}
+            return {
+                "schemaVersion": 1,
+                "shard": {"index": idx, "total": total},
+                "environment": env,
+                "classes": baseline_report["classes"],
+                "probes": [probes_by_mod[w["module"]] for w in sliced_probes],
+                "references": {k: baseline_report["references"][k] for k in sorted(ref_ids)},
+                "results": [results_by_id[e["id"]] for e in sliced_entries],
+            }
+
+        shard1_env = dict(baseline_report["environment"], platform="Linux 6.11.0-1018-azure x86_64")
+        shard2_env = dict(baseline_report["environment"], platform="Linux 6.14.0-1017-azure x86_64")
+        combined, problems = gate.combine_shards(
+            self.manifest,
+            [make_shard(1, 2, shard1_env), make_shard(2, 2, shard2_env)],
+        )
+        self.assertIsNotNone(combined)
+        self.assertEqual(problems, [])
+
+        # Real toolchain mismatches (wasmtime, node, cliSha256) must fail and name the differing field.
+        for field, bad_val in (
+            ("wasmtime", "wasmtime 51.0.0 (deadbeef 2026-01-01)"),
+            ("node", "v22.0.0"),
+            ("cliSha256", "0" * 64),
+        ):
+            bad_env = {**shard1_env, field: bad_val}
+            _, bad_problems = gate.combine_shards(
+                self.manifest,
+                [make_shard(1, 2, shard1_env), make_shard(2, 2, bad_env)],
+            )
+            self.assertTrue(
+                any(
+                    "shard 2/2 environment differs from shard 1" in p and field in p
+                    for p in bad_problems
+                ),
+                f"expected mismatch naming {field!r}, got: {bad_problems}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

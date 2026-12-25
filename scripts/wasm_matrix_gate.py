@@ -19,6 +19,90 @@ import wasm_matrix as matrix  # noqa: E402
 import wasm_matrix_run as runner  # noqa: E402
 
 
+def normalize_platform(platform):
+    """Normalize `uname -srm` (`<sysname> <release> <machine>`) to `<sysname> <machine>`.
+
+    GitHub-hosted runners within the same matrix job can land on Azure VMs with
+    different Linux kernel patch releases while running identical OS, architecture,
+    and toolchains. Preserve any non-3-token value verbatim so OS/arch differences
+    are still caught.
+    """
+    if not isinstance(platform, str):
+        return platform
+    parts = platform.split()
+    if len(parts) == 3:
+        return f"{parts[0]} {parts[2]}"
+    return platform
+
+
+def normalize_shard_environment(env):
+    """Return a comparison view of a shard's `environment` with only volatile VM kernel patch stripped."""
+    if not isinstance(env, dict):
+        return env
+    normalized = dict(env)
+    if "platform" in normalized:
+        normalized["platform"] = normalize_platform(normalized["platform"])
+    return normalized
+
+
+def diff_shard_environments(base_env, env):
+    """Return the sorted list of environment keys that differ between two shards."""
+    norm_base = normalize_shard_environment(base_env)
+    norm_env = normalize_shard_environment(env)
+    if norm_base == norm_env:
+        return []
+    if not isinstance(norm_base, dict) or not isinstance(norm_env, dict):
+        return ["environment"]
+    keys = sorted(set(norm_base) | set(norm_env))
+    return [k for k in keys if norm_base.get(k) != norm_env.get(k)]
+
+
+def combine_shards(manifest, shard_reports, root=matrix.ROOT):
+    """Combine shards while ignoring volatile VM kernel release differences in `platform`."""
+    if not shard_reports:
+        return matrix.combine_shards(manifest, shard_reports, root)
+
+    env_problems = []
+    base_env = None
+    base_idx = 1
+    normalized_reports = []
+    for part in shard_reports:
+        shard = part.get("shard")
+        valid_shard = (
+            isinstance(shard, dict)
+            and type(shard.get("index")) is int
+            and type(shard.get("total")) is int
+            and 1 <= shard["index"] <= shard["total"]
+        )
+        if not valid_shard:
+            normalized_reports.append(part)
+            continue
+        idx, total = shard["index"], shard["total"]
+        env = part.get("environment")
+        if base_env is None:
+            base_env = env
+            base_idx = idx
+            normalized_reports.append(part)
+            continue
+        diff_keys = diff_shard_environments(base_env, env)
+        if not diff_keys:
+            if env != base_env and isinstance(env, dict) and isinstance(base_env, dict):
+                aligned_env = dict(env)
+                if "platform" in base_env:
+                    aligned_env["platform"] = base_env["platform"]
+                part = {**part, "environment": aligned_env}
+            normalized_reports.append(part)
+        else:
+            env_problems.append(
+                f"combine: shard {idx}/{total} environment differs from shard {base_idx} in {diff_keys}"
+            )
+            # Align environment when delegating so matrix.combine_shards does not emit a duplicate generic line.
+            normalized_reports.append({**part, "environment": base_env})
+
+    combined, problems = matrix.combine_shards(manifest, normalized_reports, root)
+    return combined, env_problems + problems
+
+
 def check_regressions(report, baseline):
     """Fail if any entry that passed in `baseline` regressed out of `pass`."""
     problems = []
@@ -45,7 +129,7 @@ def evaluate_shards(manifest, shard_reports, *, baseline=None, no_fallback=True,
     problems += matrix.check_denominators(manifest, root=root)
     if problems:
         return None, problems
-    combined, combine_problems = matrix.combine_shards(manifest, shard_reports, root)
+    combined, combine_problems = combine_shards(manifest, shard_reports, root)
     problems += combine_problems
     if combined is None:
         return None, problems
