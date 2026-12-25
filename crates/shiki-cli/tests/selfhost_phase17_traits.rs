@@ -621,6 +621,81 @@ fn main() { let _ = M.make(No { v: 1 }) }
     );
 }
 
+/// `Codec` has no declaration and is checked by structure, yet a use of an
+/// impl or a trait method owes it like any other bound.
+#[test]
+fn codec_bounds_are_owed_like_any_other() {
+    let Some(case) = Case::new() else { return };
+    let head = "trait Tag { fn tag(self: Self) -> Int }
+struct Pair[A, B] { a: A, b: B }
+impl[A: Codec] Tag for Pair[Int, A] { fn tag(self: Self) -> Int { 1 } }
+trait Keep { fn keep[U: Codec](self: Self, x: U) -> Int }
+trait Hold[T] {
+  fn hold[U: Codec](self: Self, x: U) -> Int
+  fn inherited[U: Codec](self: Self, x: U) -> Int { 4 }
+}
+struct M { k: Int }
+impl Keep for M { fn keep[U](self: Self, x: U) -> Int { 2 } }
+impl Hold[Int] for M { fn hold[U](self: Self, x: U) -> Int { 3 } }
+fn via[X: Keep, U: Codec](m: X, x: U) -> Int { m.keep(x) }
+";
+    case.rejects(
+        "impl",
+        &with(
+            head,
+            "fn bad(x: Pair[Int, Set[Int]]) -> Int { x.tag() }\nfn main() {}\n",
+        ),
+        &["SHK-T007", "Set[Int] does not implement Codec"],
+    );
+    for call in [
+        "m.keep(s)",
+        "Keep.keep(m, s)",
+        "m.hold(s)",
+        "Hold[Int].hold(m, s)",
+        "m.inherited(s)",
+        "via(m, s)",
+    ] {
+        case.rejects(
+            call,
+            &format!(
+                "{head}fn main() {{ let m = M {{ k: 1 }}\n let s: Set[Int] = Set.new()\n let _ = {call} }}\n"
+            ),
+            &["SHK-T007", "Set[Int] does not implement Codec"],
+        );
+    }
+    for (name, source) in [
+        (
+            "generic impl",
+            "fn f[U](x: Pair[Int, U]) -> Int { x.tag() }\nfn main() {}\n",
+        ),
+        (
+            "generic method",
+            "fn f[U](m: M, x: U) -> Int { m.keep(x) }\nfn main() {}\n",
+        ),
+    ] {
+        case.rejects(
+            name,
+            &with(head, source),
+            &["SHK-T007", "U does not implement Codec"],
+        );
+    }
+    case.prints(
+        "types with a codec",
+        &with(
+            head,
+            "fn f[U: Codec](x: Pair[Int, U]) -> Int { x.tag() }
+fn main() effects { Console } {
+  let m = M { k: 1 }
+  println(Pair { a: 1, b: \"x\" }.tag() + f(Pair { a: 1, b: [2] }))
+  println(m.keep([1]) + Keep.keep(m, 1) + via(m, true))
+  println(m.hold(\"a\") + Hold[Int].hold(m, 1) + m.inherited(1))
+}
+",
+        ),
+        "2\n6\n10\n",
+    );
+}
+
 #[test]
 fn trait_objects_owe_the_bounds_of_the_trait_parameters() {
     let Some(case) = Case::new() else { return };

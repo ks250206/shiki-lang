@@ -475,7 +475,7 @@ fn demand(st: St, at: Span, home: Int, bounds: Array[ast.WhereBound], names: Arr
   let mut demands = st.demands
   for b in bounds {
     let name = resolve.canonical(st.g, home, resolve.head(b.bound))
-    if name == "Codec" || !all && resolve.traits(st.g, name).is_empty() { continue }
+    if !all && (name == "Codec" || resolve.traits(st.g, name).is_empty()) { continue }
     let index = match names.index_of(b.param.text) { Some(i) => i, None => continue }
     let mut args: Array[Ty] = []
     for a in resolve.arguments(b.bound) {
