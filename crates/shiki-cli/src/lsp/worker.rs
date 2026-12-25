@@ -21,7 +21,100 @@ fn milliseconds(key: &str, default: u64) -> Duration {
     )
 }
 
+// Additional analysis is demand-driven. A request can be cancelled between
+// any two callers, and speculative rename results never enter the cache.
+#[derive(Default)]
+struct Work {
+    roots: BTreeSet<PathBuf>,
+    imports: Vec<fixes::Import>,
+    incomplete: Option<String>,
+    edit: Option<rename::Edit>,
+    verify: BTreeSet<PathBuf>,
+    affected: BTreeSet<PathBuf>,
+    declaration: Option<String>,
+}
+
+impl Work {
+    fn plan(state: &mut Server, path: &Path, req: &Request, result: &Analysis) -> Self {
+        let mut work = Self::default();
+        match req.method.as_str() {
+            "textDocument/references" | "textDocument/rename" | "textDocument/prepareRename" => {
+                if let Some((_, decl)) = result.target(&req.params)
+                    && result.shared_target(decl)
+                {
+                    let url = &result.request.modules[decl.file].path;
+                    if let Some(target) = workspace::path(url) {
+                        let index = state.workspace();
+                        work.declaration = Some(url.clone());
+                        work.incomplete = index.coverage(&target);
+                        work.roots = index.callers(&target);
+                        if index.sources.contains_key(&target) {
+                            work.roots.insert(target);
+                        }
+                        if req.method == "textDocument/rename" {
+                            work.affected.clone_from(&work.roots);
+                        }
+                    } else {
+                        work.incomplete = Some("external or standard library declaration".into());
+                    }
+                }
+            }
+            "textDocument/codeAction" if result.has_errors() => {
+                state.workspace();
+                for d in &result.response.diagnostics {
+                    if d.span.is_some_and(|s| s.file == 0)
+                        && let Some(import) = fixes::Import::discover(
+                            state,
+                            path,
+                            &req.params,
+                            result.diagnostic(d).1,
+                        )
+                    {
+                        work.roots.extend(import.candidates.keys().cloned());
+                        work.imports.push(import);
+                    }
+                }
+            }
+            _ => (),
+        }
+        work
+    }
+
+    fn next(
+        &mut self,
+        results: &BTreeMap<PathBuf, Box<Analysis>>,
+        errors: &BTreeMap<String, Vec<Value>>,
+    ) -> Option<PathBuf> {
+        while let Some(p) = self.roots.first() {
+            if let Some(r) = results.get(p) {
+                if r.has_errors()
+                    || r.response.editor.is_none()
+                    || self
+                        .declaration
+                        .as_ref()
+                        .is_some_and(|url| !r.request.modules.iter().any(|m| &m.path == url))
+                {
+                    self.incomplete
+                        .get_or_insert_with(|| format!("analysis failed for {}", p.display()));
+                }
+            } else if errors.contains_key(&uri(p)) {
+                self.incomplete.get_or_insert_with(|| {
+                    format!(
+                        "could not load {}: {}",
+                        p.display(),
+                        errors[&uri(p)][0]["message"]
+                    )
+                });
+            } else {
+                return Some(p.clone());
+            }
+            self.roots.pop_first();
+        }
+        None
+    }
+}
 struct Active {
+    trial: bool,
     id: i64,
     path: PathBuf,
     deadline: Instant,
@@ -36,6 +129,7 @@ pub(super) struct Queue {
     serial: i64,
     generation: i64,
     queries: VecDeque<(PathBuf, Request)>,
+    work: Option<Work>,
     answering: Option<i64>,
     // All documents may depend on the changed overlay. Publish the graph
     // atomically so errors in closed imports are also cleared correctly.
@@ -43,6 +137,7 @@ pub(super) struct Queue {
     publishing: bool,
     pending: BTreeSet<PathBuf>,
     results: BTreeMap<PathBuf, Box<Analysis>>,
+    closed_bytes: usize,
     // Never publish diagnostics or answer navigation from repaired text.
     completions: BTreeMap<PathBuf, Box<Analysis>>,
     errors: BTreeMap<String, Vec<Value>>,
@@ -74,11 +169,13 @@ impl Queue {
             serial: 0,
             generation: 0,
             queries: VecDeque::new(),
+            work: None,
             answering: None,
             due: None,
             publishing: false,
             pending: BTreeSet::new(),
             results: BTreeMap::new(),
+            closed_bytes: 0,
             completions: BTreeMap::new(),
             errors: BTreeMap::new(),
             failures: VecDeque::new(),
@@ -165,6 +262,7 @@ impl Queue {
     ) -> io::Result<()> {
         if self.answering == Some(serial) {
             self.answering = None;
+            self.work = None;
             self.queries.pop_front();
             Message::Response(response).write(output)?;
         }
@@ -182,6 +280,14 @@ impl Queue {
         if let Some(i) = self.queries.iter().position(|(_, r)| json!(r.id) == *id) {
             if i == 0 {
                 self.answering = None;
+                self.work = None;
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.trial || !self.pending.contains(&a.path))
+                {
+                    self.supersede()
+                }
             }
             let (path, req) = self.queries.remove(i).unwrap();
             Message::Response(Response::new_err(
@@ -202,6 +308,7 @@ impl Queue {
 
     fn reject(&mut self, code: i32, reason: &str, output: &mut impl Write) -> io::Result<()> {
         self.answering = None;
+        self.work = None;
         for (_, req) in self.queries.drain(..) {
             Message::Response(Response::new_err(req.id, code, reason.into())).write(output)?;
         }
@@ -219,6 +326,7 @@ impl Queue {
         self.supersede();
         self.publishing = false;
         self.results.clear();
+        self.closed_bytes = 0;
         self.completions.clear();
         self.errors.clear();
         self.pending = state.docs.keys().cloned().collect();
@@ -289,12 +397,25 @@ impl Queue {
         let active = self.active.take().unwrap();
         if !active.obsolete
             && result.request.graph_generation == self.generation
-            && state
-                .docs
-                .get(&active.path)
-                .is_some_and(|d| d.version.max(0) == result.request.document_version)
+            && state.docs.get(&active.path).map_or(0, |d| d.version.max(0))
+                == result.request.document_version
         {
-            if self.pending.remove(&active.path) {
+            if active.trial {
+                if let Some(work) = &mut self.work {
+                    work.verify.remove(&active.path);
+                    if result.has_errors()
+                        || work.edit.as_ref().is_none_or(|edit| {
+                            !edit.preserves_bindings(&self.results[&active.path], &result)
+                        })
+                    {
+                        work.verify.clear();
+                        work.incomplete = Some(format!(
+                            "rename changes bindings or fails analysis in {}",
+                            active.path.display()
+                        ));
+                    }
+                }
+            } else if self.pending.remove(&active.path) || !state.docs.contains_key(&active.path) {
                 self.results.insert(active.path, result);
             } else {
                 self.completions.insert(active.path, result);
@@ -340,9 +461,17 @@ impl Queue {
                 self.results.get(path)?.repair(&req.params)
             });
             let path = if let Some((path, req)) = self.queries.front() {
-                // A declaration can be used by another open root which
-                // imports it. Wait only for this generation's open roots.
-                if req.method == "textDocument/references"
+                if let Some(result) = self.results.get(path)
+                    && self.work.is_none()
+                {
+                    self.work = Some(Work::plan(state, path, req, result));
+                }
+                if let Some(next) = self.work.as_mut().and_then(|w| {
+                    w.next(&self.results, &self.errors)
+                        .or_else(|| w.verify.first().cloned())
+                }) {
+                    next
+                } else if req.method == "textDocument/references"
                     && self.results.contains_key(path)
                     && let Some(next) = self.pending.first()
                 {
@@ -373,12 +502,60 @@ impl Queue {
                                 ),
                             )
                         }
-                        Some(result) => Response::new_ok(
-                            req.id.clone(),
-                            result
-                                .answer(req, state, &self.results)
-                                .unwrap_or(Value::Null),
-                        ),
+                        Some(result)
+                            if matches!(
+                                req.method.as_str(),
+                                "textDocument/rename" | "textDocument/prepareRename"
+                            ) =>
+                        {
+                            let work = self.work.as_mut().unwrap();
+                            if let Some(reason) = &work.incomplete {
+                                Response::new_err(
+                                    req.id.clone(),
+                                    -32803,
+                                    format!("this item cannot be renamed: {reason}"),
+                                )
+                            } else if let Some(edit) = work.edit.take() {
+                                Response::new_ok(req.id.clone(), edit.value)
+                            } else {
+                                match result.rename(state, req, &self.results) {
+                                    Err(reason) => {
+                                        Response::new_err(req.id.clone(), -32803, reason)
+                                    }
+                                    Ok(edit) => {
+                                        work.verify.append(&mut work.affected);
+                                        work.verify.extend(edit.sources.keys().cloned());
+                                        work.edit = Some(edit);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        Some(result) if req.method == "textDocument/codeAction" => {
+                            Response::new_ok(
+                                req.id.clone(),
+                                result.fixes(
+                                    state,
+                                    &req.params,
+                                    &self.results,
+                                    &self.work.as_ref().unwrap().imports,
+                                ),
+                            )
+                        }
+                        Some(result) => {
+                            if req.method == "textDocument/references"
+                                && let Some(reason) =
+                                    self.work.as_ref().and_then(|w| w.incomplete.as_deref())
+                            {
+                                workspace::warn(output, reason)?;
+                            }
+                            Response::new_ok(
+                                req.id.clone(),
+                                result
+                                    .answer(req, state, &self.results)
+                                    .unwrap_or(Value::Null),
+                            )
+                        }
                         None => {
                             let error = &self.errors[&uri(path)][0];
                             Response::new_err(
@@ -407,9 +584,13 @@ impl Queue {
                 return Ok(Some(active.deadline));
             } else if self.due.is_some_and(|due| due <= now) {
                 let Some(path) = self.pending.first() else {
-                    let mut messages = std::mem::take(&mut self.errors);
-                    for (path, analysis) in &self.results {
-                        state.worker_diagnostics(path, analysis, &mut messages);
+                    let mut messages = BTreeMap::new();
+                    for path in state.docs.keys().cloned().collect::<Vec<_>>() {
+                        if let Some(analysis) = self.results.get(&path) {
+                            state.worker_diagnostics(&path, analysis, &mut messages);
+                        } else if let Some(errors) = self.errors.get(&uri(&path)) {
+                            messages.insert(uri(&path), errors.clone());
+                        }
                     }
                     self.due = None;
                     // Linting can take time. Observe edits queued during it
@@ -428,12 +609,42 @@ impl Queue {
                 return Ok(Some(active.deadline));
             }
             self.serial += 1;
-            let snapshot = if let Some(source) = repair {
+            let trial = self.work.as_ref().and_then(|w| w.edit.as_ref());
+            let snapshot = if let Some(edit) = trial {
+                let Some(original) = self.results.get(&path) else {
+                    self.reject(-32803, "missing analysis for rename", output)?;
+                    continue;
+                };
+                let mut request = original.request.clone();
+                for m in &mut request.modules {
+                    if let Some(p) = workspace::path(&m.path)
+                        && let Some(source) = edit.sources.get(&p)
+                    {
+                        m.source.clone_from(source);
+                    }
+                }
+                Ok(request)
+            } else if let Some(source) = repair {
                 let mut request = self.results[&path].request.clone();
                 request.modules[0].source = source;
                 Ok(request)
             } else {
-                state.snapshot(&path, self.generation)
+                state.snapshot(&path, self.generation).and_then(|request| {
+                    // A common dependency can be repeated in many worker results.
+                    // Bound the retained closed graphs separately from the disk scan.
+                    if !state.docs.contains_key(&path) {
+                        let size = request
+                            .modules
+                            .iter()
+                            .map(|m| m.source.len())
+                            .sum::<usize>();
+                        if self.closed_bytes + size > 32 << 20 {
+                            return Err("closed analysis graph size limit reached".into());
+                        }
+                        self.closed_bytes += size;
+                    }
+                    Ok(request)
+                })
             };
             let packet = snapshot
                 .map_err(|msg| ("SHK-I004", msg))
@@ -441,7 +652,9 @@ impl Queue {
             let request = match packet {
                 Ok(req) => req,
                 Err((code, message)) => {
-                    if !self.pending.remove(&path) {
+                    if trial.is_some()
+                        || (state.docs.contains_key(&path) && !self.pending.remove(&path))
+                    {
                         self.reject(-32803, &message, output)?;
                         continue;
                     }
@@ -455,6 +668,7 @@ impl Queue {
             };
             self.active = Some(Active {
                 id: self.serial,
+                trial: trial.is_some(),
                 path,
                 deadline: Instant::now() + self.timeout,
                 obsolete: false,
@@ -506,6 +720,7 @@ mod tests {
         }))
         .unwrap();
         queue.active = Some(Active {
+            trial: false,
             id: 1,
             path: path.clone(),
             deadline: Instant::now() + Duration::from_secs(10),

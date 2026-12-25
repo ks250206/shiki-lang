@@ -15,15 +15,20 @@ mod actions;
 mod analysis;
 mod complete;
 mod editor;
+mod fixes;
 mod navigate;
+mod rename;
 mod scoped_imports;
+mod seed;
 mod semantic;
 mod symbols;
 mod transport;
 mod worker;
+mod workspace;
 
 #[derive(Default)]
 struct Server {
+    workspace: Option<workspace::Index>,
     docs: BTreeMap<PathBuf, Document>,
     published: BTreeSet<String>,
     // One successful check per open document. Re-resolve all files (including
@@ -36,6 +41,7 @@ struct Server {
     /// The workspace folders, for workspace/symbol.
     roots: Vec<PathBuf>,
 }
+#[derive(Clone)]
 struct Document {
     text: String,
     version: i64,
@@ -233,7 +239,7 @@ impl Server {
                     Err(message) => Response::new_err(id, -32803, message),
                 };
             }
-            "textDocument/codeAction" => self.code_actions(params).unwrap_or(json!([])),
+            "textDocument/codeAction" => self.seed_actions(params),
             "textDocument/documentSymbol" => self.document_symbols(params).unwrap_or(Value::Null),
             "workspace/symbol" => self.workspace_symbols(params),
             "textDocument/semanticTokens/full" => {
@@ -293,6 +299,13 @@ impl Server {
         for dir in entry.ancestors().skip(1) {
             if dir.join("shiki.toml").is_file() && entry.starts_with(dir.join("src")) {
                 let mut project = package::open_readonly(Some(dir))?;
+                // A path dependency may also have a locked snapshot. Let both
+                // frontends read its live overlay, including speculative edits.
+                for package in &mut project.packages {
+                    if !package.registry {
+                        package.snapshot = None;
+                    }
+                }
                 project.entry = entry.to_owned();
                 return Ok(project);
             }
@@ -500,6 +513,36 @@ impl Server {
         }
         true
     }
+    fn navigation<'a>(
+        &self,
+        path: &Path,
+        loaded: &'a Loaded,
+        program: &'a Program,
+        checked: Option<&'a shiki_interpreter::Checked<'a>>,
+    ) -> navigate::Index<'a> {
+        let files = &loaded.files;
+        let project = self.project(path).ok();
+        // An import resolves in the package of the file that declares it:
+        // the open document's, or the package whose sources hold the file.
+        let module_file = |file: usize, import: &str| {
+            let project = project.as_ref()?;
+            let from = if file == 0 {
+                0
+            } else {
+                let path = Url::parse(&files.get(file)?.0).ok()?.to_file_path().ok()?;
+                project
+                    .packages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| path.starts_with(&p.src))
+                    .max_by_key(|(_, p)| p.src.components().count())?
+                    .0
+            };
+            let (id, module) = project.resolve(from, import);
+            Some(uri(&project.module_file(id, &module)))
+        };
+        navigate::Index::new(loaded, program, checked, &module_file)
+    }
     fn query(&self, method: &str, p: &Value) -> Option<Value> {
         if method == "shiki/source" {
             // Only return verified modules reachable from an open document. Never
@@ -568,27 +611,7 @@ impl Server {
         if method == "shiki/proof" {
             return editor::proof(&loaded, &program, checked.as_ref()?, cursor);
         }
-        let project = self.project(&path).ok();
-        // An import resolves in the package of the file that declares it:
-        // the open document's, or the package whose sources hold the file.
-        let module_file = |file: usize, import: &str| {
-            let project = project.as_ref()?;
-            let from = if file == 0 {
-                0
-            } else {
-                let path = Url::parse(&files.get(file)?.0).ok()?.to_file_path().ok()?;
-                project
-                    .packages
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| path.starts_with(&p.src))
-                    .max_by_key(|(_, p)| p.src.components().count())?
-                    .0
-            };
-            let (id, module) = project.resolve(from, import);
-            Some(uri(&project.module_file(id, &module)))
-        };
-        let index = navigate::Index::new(&loaded, &program, checked.as_ref(), &module_file);
+        let index = self.navigation(&path, &loaded, &program, checked.as_ref());
         let lines: Vec<Positions> = (0..files.len())
             .map(|file| Positions::new(loaded.text(file)))
             .collect();
@@ -864,6 +887,9 @@ fn protocol() -> io::Result<()> {
                     "textDocument/hover"
                     | "textDocument/definition"
                     | "textDocument/completion"
+                    | "textDocument/rename"
+                    | "textDocument/prepareRename"
+                    | "textDocument/codeAction"
                     | "textDocument/references"
                     | "textDocument/inlayHint"
                     | "textDocument/semanticTokens/full"
@@ -873,6 +899,18 @@ fn protocol() -> io::Result<()> {
                     {
                         q.enqueue(req, path);
                         continue;
+                    }
+                    "textDocument/references"
+                    | "textDocument/rename"
+                    | "textDocument/prepareRename"
+                        if queue.is_none()
+                            && let Some(result) =
+                                state.seed_search(method, &req.params, &mut output)? =>
+                    {
+                        match result {
+                            Ok(value) => Response::new_ok(req.id, value),
+                            Err(reason) => Response::new_err(req.id, -32803, reason),
+                        }
                     }
                     _ => state.request(req.id, method, &req.params),
                 };
@@ -897,6 +935,7 @@ fn protocol() -> io::Result<()> {
                         "workspace/didChangeConfiguration" | "workspace/didChangeWatchedFiles"
                     )
                 {
+                    state.refresh_workspace(&n.method, &n.params);
                     if let Some(q) = &mut queue {
                         q.update(&state, &n.method, &mut output)?;
                     } else {

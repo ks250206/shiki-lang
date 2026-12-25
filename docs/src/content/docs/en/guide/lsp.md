@@ -12,7 +12,8 @@ Install the [VS Code extension](../tools/) or configure your editor to run `shik
 | Diagnostics | Syntax, names, types, effects, and lint | Rust diagnostics and lint |
 | Go to definition | Locals, types, members, and imports | Same targets |
 | Hover | Inferred types, declarations, doc comments, and contracts | Same information |
-| References | All open documents and their loaded imports | Current document and loaded modules |
+| References and rename | Workspace callers, including unopened files | Workspace callers for Edition 2026 items |
+| Quick fixes | Compiler suggestions, auto-import, and supported lints | Auto-import and lint fixes |
 | Completion | Scoped names, members, exports, keywords, and client-enabled snippets | Names, members, exports, and keywords |
 | Inlay hints | Inferred locals, closure parameters, and argument names | Inferred locals and closure parameters |
 | Semantic tokens | Full document, including expressions in f-strings | Full document |
@@ -34,4 +35,16 @@ fn main() {
 
 Enable `editor.inlayHints.enabled` in VS Code. Look for `: Int` beside `total` and `items:` at the call. Hover over `count` to see its signature and documentation. Use Go to Definition on `total` inside the string to jump to the binding. Type `more.` to list array members.
 
-Find All References includes uses in every module loaded by an open document, even if the module itself is closed. Open any other callers you want to include. The server does not scan the rest of the workspace or libraries, rename across files, or insert imports. After a successful analysis, ordinary Edition 2026 files retain the quick-fix lints. For graphs requiring Stage 2 syntax, the server checks unused parameters and locals using worker references.
+## Find and rename workspace symbols
+
+Use Find All References on a public function to see calls in unopened files. The server follows imports and re-exports across your workspace folders. Without a folder it looks for an enclosing package and the members of its `[workspace]`. Open buffers take precedence over disk. Open, change, save, close and watched-file notifications refresh the index. The server reads local sources without fetching dependencies or writing locks or caches.
+
+Rename a function, type or constant from its declaration or a use. For example, renaming `twice` to `double` updates both `h.twice(2)` under `import helper as h` and the selected name in `import helper.{twice}`. The server checks the proposed sources and returns one workspace edit. Clients supporting document changes receive open document versions. The server rejects reserved names, conflicting identifiers, read-only dependencies, standard library items and unsafe edits.
+
+The scan skips hidden directories and `target`. It visits up to 20,000 directory entries and indexes up to 2,048 files, 1 MiB per file and 32 MiB in total. Check the server log for incomplete coverage if a root is missing, a limit is reached, or an importer cannot be analyzed. References can be partial in these cases. Cross-file rename requires complete coverage.
+
+## Fix unresolved names
+
+If `helper.shiki` exports `pub fn twice`, use Quick Fix on an unresolved `twice(2)` to insert `import helper` after the module header and existing imports and change the call to `helper.twice(2)`. An already qualified call needs only the import. Private declarations are excluded.
+
+Stage 2 diagnostics link to the [diagnostic code families](../../reference/cli/#diagnostic-code-families) and show related declarations when available. Compiler fixes such as correcting a misspelled parameter work in Phase 17 files too. The server uses the current buffer and UTF-16 positions. Ordinary Edition 2026 files retain the quick-fix lints. For graphs requiring Stage 2 syntax, the server checks unused parameters and locals using worker references.

@@ -62,8 +62,17 @@ impl Client {
         Self::configured(Some(binary), None, false)
     }
     fn configured(binary: Option<&Path>, settings: Option<(u64, u64)>, stage0: bool) -> Self {
+        Self::initialize(binary, settings, stage0, |_| json!({}))
+    }
+    fn initialize(
+        binary: Option<&Path>,
+        settings: Option<(u64, u64)>,
+        stage0: bool,
+        params: impl FnOnce(&Path) -> Value,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let params = params(root);
         let mock = root.join(format!("mock{}", env::consts::EXE_SUFFIX));
         if binary.is_none() {
             assert!(
@@ -117,7 +126,7 @@ impl Client {
             dir,
             uri,
         };
-        client.send(json!({"id":0,"method":"initialize","params":{}}));
+        client.send(json!({"id":0,"method":"initialize","params":params}));
         assert_eq!(client.next()["id"], 0);
         client
     }

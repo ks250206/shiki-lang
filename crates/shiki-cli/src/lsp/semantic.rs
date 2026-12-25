@@ -68,7 +68,7 @@ fn substitute(ty: &str, params: &HashMap<&str, &str>) -> String {
 
 #[derive(Default)]
 pub(super) struct Index {
-    targets: BTreeMap<Loc, Loc>,
+    pub(super) targets: BTreeMap<Loc, Loc>,
     kinds: HashMap<Loc, String>,
     types: HashMap<Loc, usize>,
     modules: HashMap<String, usize>,
@@ -81,7 +81,7 @@ pub(super) struct Index {
 }
 
 impl Analysis {
-    fn text(&self, span: Loc) -> Option<&str> {
+    pub(super) fn text(&self, span: Loc) -> Option<&str> {
         self.request
             .modules
             .get(span.file)?
@@ -89,7 +89,7 @@ impl Analysis {
             .get(span.start..span.end)
     }
 
-    fn facts(&self) -> &[EditorFact] {
+    pub(super) fn facts(&self) -> &[EditorFact] {
         self.response
             .editor
             .as_ref()
@@ -103,11 +103,11 @@ impl Analysis {
             .map_or(&[], |e| e.tokens.as_slice())
     }
 
-    fn symbol(&self, decl: Loc) -> Option<&AnalysisSymbol> {
+    pub(super) fn symbol(&self, decl: Loc) -> Option<&AnalysisSymbol> {
         self.response.symbols.get(*self.index.symbols.get(&decl)?)
     }
 
-    fn kind(&self, decl: Loc) -> &str {
+    pub(super) fn kind(&self, decl: Loc) -> &str {
         self.index.kinds.get(&decl).map_or("local", String::as_str)
     }
 
@@ -345,7 +345,7 @@ impl Analysis {
         index
     }
 
-    fn resolve(&self, at: usize) -> Option<(Loc, Loc)> {
+    pub(super) fn resolve(&self, at: usize) -> Option<(Loc, Loc)> {
         let (&site, &decl) = self
             .index
             .targets

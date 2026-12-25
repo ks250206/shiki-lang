@@ -69,6 +69,7 @@ pub(super) struct Index<'a> {
     /// Per file: the names it re-exports with `pub import` (ADR 0167) and
     /// the file of the module each comes from.
     reexports: Vec<Vec<(String, Option<usize>)>>,
+    selected: Vec<Vec<(String, Option<usize>)>>,
     tokens: Vec<Vec<Token>>,
     /// The first declaration at each span, and the declarations by
     /// spelling in declaration order, so a lookup per token stays cheap in a
@@ -188,12 +189,15 @@ impl<'a> Index<'a> {
             .collect();
         let mut aliases = vec![];
         let mut reexports = vec![];
+        let mut selected = vec![];
         for (file, (_, text)) in files.iter().enumerate() {
             let mut own = vec![];
             let mut public = vec![];
+            let mut names = vec![];
             for i in crate::imports::parse_imports(text).unwrap_or_default() {
                 let target = module_file(file, &i.path)
                     .and_then(|uri| files.iter().position(|(u, _)| *u == uri));
+                names.extend(i.names.iter().map(|n| (n.text.clone(), target)));
                 public.extend(
                     i.names
                         .iter()
@@ -204,6 +208,7 @@ impl<'a> Index<'a> {
             }
             aliases.push(own);
             reexports.push(public);
+            selected.push(names);
         }
         let mut by_span = HashMap::new();
         let mut by_word = HashMap::<&str, Vec<usize>>::new();
@@ -221,6 +226,7 @@ impl<'a> Index<'a> {
             decls,
             aliases,
             reexports,
+            selected,
             tokens,
             by_span,
             by_word,
@@ -344,6 +350,9 @@ impl<'a> Index<'a> {
     /// written alone in a pattern when it is unique; and, without the
     /// checker, a top-level function.
     fn unqualified(&self, file: usize, word: &str) -> Option<Span> {
+        if let Some((_, Some(target))) = self.selected[file].iter().find(|(name, _)| name == word) {
+            return self.exported(*target, word);
+        }
         if let Some(d) = self.named(file, word, &[Item::Type, Item::Const]).first() {
             return Some(d.span);
         }

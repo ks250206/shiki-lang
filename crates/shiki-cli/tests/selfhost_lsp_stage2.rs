@@ -37,7 +37,17 @@ impl Client {
             "context":{"includeDeclaration":true},
             "range":{"start":{"line":0,"character":0},"end":{"line":src.lines().count(),"character":0}}
         }}));
-        let reply = self.next();
+        let mut reply = self.next();
+        if method == "references" && reply["method"] == "window/logMessage" {
+            assert!(
+                reply["params"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no workspace root"),
+                "{reply}"
+            );
+            reply = self.next();
+        }
         assert_eq!(reply["id"], 42, "{reply}");
         assert!(reply["error"].is_null(), "{reply}");
         reply["result"].clone()

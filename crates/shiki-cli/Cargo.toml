@@ -145,6 +145,10 @@ name = "selfhost_lsp_stage2"
 path = "tests/selfhost_lsp_stage2.rs"
 
 [[test]]
+name = "selfhost_lsp_workspace"
+path = "tests/selfhost_lsp_workspace.rs"
+
+[[test]]
 name = "selfhost_lsp_worker"
 path = "tests/selfhost_lsp_worker.rs"
 

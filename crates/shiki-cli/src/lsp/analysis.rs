@@ -108,11 +108,11 @@ impl Server {
         let project = self
             .project(entry)
             .map_err(|e| format!("{}: {}", e.file.display(), e.message))?;
-        let doc = &self.docs[entry];
+        let version = self.docs.get(entry).map_or(0, |doc| doc.version.max(0));
         let mut modules = vec![AnalysisModuleInput {
             key: "@".into(),
             path: uri(entry),
-            source: doc.text.clone(),
+            source: self.read(entry).map_err(|e| e.to_string())?,
         }];
         let mut seen = BTreeMap::<(usize, String), usize>::new();
         let mut pending = Vec::new();
@@ -133,7 +133,7 @@ impl Server {
             loop {
                 let Some((from, name)) = pending.pop() else {
                     return Ok(AnalysisRequest {
-                        document_version: doc.version.max(0),
+                        document_version: version,
                         graph_generation: generation,
                         modules,
                     });
@@ -208,19 +208,8 @@ impl Analysis {
 
     pub fn diagnostics(&self, out: &mut BTreeMap<String, Vec<Value>>) {
         for d in &self.response.diagnostics {
-            let (path, range) = d
-                .span
-                .as_ref()
-                .and_then(|s| self.location(s))
-                .unwrap_or_else(|| {
-                    (
-                        self.request.modules[0].path.as_str(),
-                        range("", Span::default()),
-                    )
-                });
-            let item = json!({"source":"Shiki","code":d.code,"message":d.message,"range":range,
-                "severity":if d.severity=="warning" {2} else {1}});
-            let list = out.entry(path.into()).or_default();
+            let (path, item) = self.diagnostic(d);
+            let list = out.entry(path).or_default();
             if !list.contains(&item) {
                 list.push(item);
             }
