@@ -230,6 +230,9 @@ fn explicit_const_arguments_and_direct_dyn_dispatch() {
   assert check_package([("@", frame + " fn f(v: Vector[Int, 2]) -> Frame[2] { Frame[2].of(v) }")]).is_ok()
   let box = "struct Box[T] { v: T } impl[T] Box[T] { fn of(v: T) -> Box[T] { Box { v } } }"
   assert check_package([("@", box + " fn f(v: Simd[Int, 4]) -> Box[Simd[Int, 4]] { Box[Simd[Int, 4]].of(v) }")]).is_ok()
+  // The kind `Nat` of a const parameter is not a trait bound of the impl.
+  let ring = "trait Size { fn size(self: Self) -> Int }\nstruct Ring[const N: Nat] { step: Int }\nimpl[const N: Nat] Size for Ring[N] { fn size(self: Self) -> Int { N * self.step } }\n"
+  assert describe(check_package([("@", ring + "fn f[X: Size](x: X) -> Int { x.size() }\nfn g(x: dyn Size) -> Int { x.size() }\nfn h(r: Ring[3]) -> Int { f(r) + g(r) }\n")])).iter().all(fn(line: String) { !line.starts_with("!") })
   let generic = "trait Id { fn id[T](self: Self, x: T) -> T }"
   assert check_package([("@", generic + " fn f(v: dyn Id) -> Int { v.id(42) }")]).is_ok()
 }

@@ -5995,6 +5995,7 @@ fn expanded_bounds(params: Array[TypeParam], extra: Array[ast.WhereBound], recor
   }
   for j in 0..<record.len() {
     if j >= params.len() { break }
+    if record[j].constant { continue }
     let key = params[j].name
     for ty in record[j].bounds {
       match ty.kind {

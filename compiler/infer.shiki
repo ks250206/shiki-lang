@@ -3343,9 +3343,12 @@ pub fn bounds_of(proto: ast.Prototype) -> Array[ast.WhereBound] {
   all_bounds(proto.generics, proto.bounds)
 }
 
+// `Nat` of a const parameter is its kind, which `resolve.axis` checks, and not
+// a trait that its value implements.
 fn all_bounds(params: Array[ast.TypeParam], extra: Array[ast.WhereBound]) -> Array[ast.WhereBound] {
   let mut out: Array[ast.WhereBound] = []
   for g in params {
+    if g.constant { continue }
     for b in g.bounds { out = out.push(ast.WhereBound { param: g.name, bound: b, inherited: false }) }
   }
   out.concat(extra)

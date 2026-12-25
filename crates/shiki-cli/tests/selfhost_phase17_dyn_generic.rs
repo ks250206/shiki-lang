@@ -1385,3 +1385,84 @@ fn converts() {{ assert up(S {{ k: 1 }}).sup(2) == {expected} }}
         assert_eq!(shown.contains("SHK-R003"), !passes, "{shown}");
     }
 }
+
+/// Objects of generic traits (#724) over a type with a const parameter (#721)
+/// that has several instances of one trait (#723), whose slots, calls and
+/// function types carry generic effects and a group (#730).
+#[test]
+fn objects_compose_with_const_parameters_and_generic_effects() {
+    let Some(case) = Case::new() else { return };
+    case.prints(
+        "composed",
+        r#"trait Source[T] {
+  fn next(self: Self) -> T effects { Cell[T] }
+}
+
+trait Named { fn name(self: Self) -> String }
+trait Both[T]: Source[T] + Named {}
+
+effect Cell[T] {
+  fn read() -> T
+  fn write(v: T)
+}
+
+effect Trace[T](v: T) -> Unit
+
+effect group Io[T] = { Cell[T], Trace[String] }
+
+struct Ring[const N: Nat] { step: Int }
+
+fn size[const N: Nat](r: Ring[N]) -> Int { N * r.step }
+
+impl[const N: Nat] Source[Int] for Ring[N] {
+  fn next(self: Self) -> Int effects { Cell[Int] } {
+    let v = Cell[Int].read() + N
+    Cell[Int].write(v)
+    v
+  }
+}
+
+impl[const N: Nat] Source[String] for Ring[N] {
+  fn next(self: Self) -> String effects { Cell[String] } {
+    let v = Cell[String].read() + "." + N.to_string()
+    Cell[String].write(v)
+    v
+  }
+}
+
+impl[const N: Nat] Named for Ring[N] { fn name(self: Self) -> String { "ring" + N.to_string() } }
+impl[const N: Nat] Both[Int] for Ring[N] {}
+
+fn pull(s: dyn Source[Int]) -> Int effects { Io[Int] } {
+  Trace[String]("pull")
+  s.next() * 100 + s.next()
+}
+
+fn hold(f: fn(dyn Source[Int]) -> Int effects { Io[Int] }, s: dyn Both[Int]) -> Int effects { Io[Int] } {
+  Trace[String](s.name())
+  let up: dyn Source[Int] = s
+  f(up)
+}
+
+fn boxed[X: Source[T], T](s: X, like: Array[T]) -> Array[T] effects { Cell[T] } { [s.next(), s.next()] }
+
+fn cells[T, R](start: T, body: fn() -> R effects { Cell[T] }) -> R {
+  Cell[T].handle(body, { read: fn() { start }, write: fn(v: T) { () } })
+}
+
+fn traced(body: fn() -> Int effects { Io[Int] }) -> Int effects { Cell[Int], Console } {
+  Trace[String].handle(body, fn(v: String) effects { Console } { println("trace " + v) })
+}
+
+fn main() effects { Console } {
+  let r = Ring[3] { step: 2 }
+  println(size(r))
+  println(Cell[Int].handle(fn() effects { Cell[Int], Console } { traced(fn() effects { Io[Int] } { hold(pull, r) }) }, { read: fn() { 10 }, write: fn(v: Int) { () } }))
+  println(cells("a", fn() effects { Cell[String] } { boxed(r, ["b"]) }))
+  let five = Ring[5] { step: 1 }
+  println(cells(1, fn() effects { Cell[Int] } { boxed(five, [1]) }))
+}
+"#,
+        "6\ntrace ring3\ntrace pull\n1313\n[\"a.3\", \"a.3\"]\n[6, 6]\n",
+    );
+}
