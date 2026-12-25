@@ -7722,6 +7722,88 @@ fn default_body(st: St, tr: ast.Trait, d: ast.Function, sig: FnSig) -> Result[St
   Ok(St { lenient: st.lenient, ..next })
 }
 
+// Check a default body with the type arguments that an impl gives the trait.
+// None if the impl has a method of its own.
+fn inherited(st: St, tr: ast.Trait, d: ast.Function, sig: FnSig, instance: ast.Impl) -> Result[Option[St], Problem] {
+  if instance.methods.iter().any(fn(f: ast.Function) { f.signature.name.text == d.signature.name.text }) {
+    return Ok(None)
+  }
+  let names = resolve.generic_names(tr.generics)
+  // No written name is one of these, so they differ from the type parameters
+  // of the trait and of the method.
+  let own = resolve.generic_names(instance.generics)
+  let open = own.iter().map(fn(n: String) { n + "'" }).collect()
+  let opened = open.iter().map(fn(n: String) { Ty.TyParam(n) }).collect()
+  let mut values: Array[Ty] = []
+  for a in resolve.arguments(instance.interface.unwrap()) { values = values.push(types.substitute(resolve.lower(st.g, st.m, own, a)?, own, opened)) }
+  if values.len() != names.len() {
+    return Ok(None)
+  }
+  let params = sig.params.iter().map(fn(p: Ty) { types.substitute(p, names, values) }).collect()
+  let next = function(St { within: Some((st.g.modules[st.m].prefix + tr.name.text, values, Ty.TyParam("Self"))), instance: (names, values), ..st }, FnSig { params, result: types.substitute(sig.result, names, values), row: types.substitute_row(sig.row, names, values), ..sig })?
+  let all = values.concat(opened)
+  let known = names.concat(open).iter().enumerate().map(fn(e: (Int, String)) { (e.1, all[e.0]) }).collect()
+  Ok(Some(St { within: None, instance: ([], []), instances: next.instances.insert(resolve.packed(sig.decl), known), ..next }))
+}
+
+fn replaced[V](all: Map[Int, V], old: Map[Int, V], new: Map[Int, V]) -> Map[Int, V] {
+  let mut out = all
+  for (at, _) in old.iter() { out = out.remove(at) }
+  for (at, value) in new.iter() { out = out.insert(at, value) }
+  out
+}
+
+// What lowering reads of a check. Most default bodies hold for every type, so
+// all instances of their trait can share the types that they have then. Any
+// other body keeps those of its first instance, and `instances` tells which.
+pub fn shared(c: Checked) -> Result[Checked, Problem] {
+  if c.instances.is_empty() {
+    return Ok(c)
+  }
+  let g = c.g
+  let mut every = blank(g, false, moves.rules(g)?)
+  let mut one = every
+  for m in 0..<g.modules.len() {
+    let md = g.modules[m]
+    for tr in md.program.traits {
+      let names = resolve.generic_names(tr.generics)
+      if names.is_empty() { continue }
+      for d in tr.defaults {
+        if !c.instances.contains_key(resolve.packed(resolve.at(md.file, d.signature.name.span))) { continue }
+        let sig = resolve.signature(g, m, tr.name.text + "." + d.signature.name.text, names, d)?
+        if let Ok(next) = default_body(St { m, file: md.file, arena: md.program.arena, ..every }, tr, d, sig) {
+          every = next
+          for instance in resolve.specializations(g, m, tr.name.text) {
+            if let Some(next) = inherited(St { m, file: md.file, arena: md.program.arena, ..one }, tr, d, sig, instance)? {
+              one = next
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+  if one.instances.is_empty() {
+    return Ok(c)
+  }
+  let mut all: Map[Int, (Loc, Ty)] = Map.new()
+  for t in c.types { all = all.insert(resolve.packed(t.0), t) }
+  let mut defs: Map[Int, (Loc, Loc)] = Map.new()
+  for d in c.defs { defs = defs.insert(resolve.packed(d.0), d) }
+  let mut selections: Map[Int, (Loc, resolve.Selection)] = Map.new()
+  for s in c.selections { selections = selections.insert(resolve.packed(s.0), s) }
+  Ok(Checked {
+    types: replaced(all, one.types, every.types).values().collect(),
+    defs: replaced(defs, one.defs, every.defs).values().collect(),
+    selections: replaced(selections, one.selections, every.selections).values().collect(),
+    coercions: replaced(c.coercions, one.coercions, every.coercions),
+    pattern_types: replaced(c.pattern_types, one.pattern_types, every.pattern_types),
+    associated: replaced(c.associated, one.associated, every.associated),
+    instances: replaced(c.instances, one.instances, every.instances),
+    ..c
+  })
+}
+
 fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let m = sig.home
   let md = st.g.modules[m]
@@ -7875,19 +7957,11 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
           continue
         }
         // Without bounds, a default body is checked at each inherited specialization.
-        // Shared source spans describe the first instance, which lowering
-        // compares with the one that it needs.
+        // Shared source spans describe the first instance (see `shared`).
         let mut first = true
         for instance in resolve.specializations(g, m, tr.name.text) {
-          if instance.methods.iter().any(fn(f: ast.Function) { f.signature.name.text == d.signature.name.text }) { continue }
-          let mut values: Array[Ty] = []
-          for a in resolve.arguments(instance.interface.unwrap()) { values = values.push(resolve.lower(g, m, resolve.generic_names(instance.generics), a)?) }
-          if values.len() != names.len() { continue }
-          let params = sig.params.iter().map(fn(p: Ty) { types.substitute(p, names, values) }).collect()
-          let next = function(St { within: Some((prefix + tr.name.text, values, Ty.TyParam("Self"))), instance: (names, values), ..st }, FnSig { params, result: types.substitute(sig.result, names, values), row: types.substitute_row(sig.row, names, values), ..sig })?
-          if first {
-            let known = names.iter().enumerate().map(fn(e: (Int, String)) { (e.1, values[e.0]) }).collect()
-            st = St { within: None, instance: ([], []), instances: next.instances.insert(resolve.packed(sig.decl), known), ..next }
+          if let Some(next) = inherited(st, tr, d, sig, instance)? {
+            if first { st = next }
             first = false
           }
         }

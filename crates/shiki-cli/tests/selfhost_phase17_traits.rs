@@ -1350,6 +1350,184 @@ fn main() effects { Console } {
     assert!(out.status.success(), "{}", text(&out.stderr));
 }
 
+/// Instances share a default body without a copy, so its types must be right
+/// for each of them: also for one impl with type arguments of its own, which
+/// inherits the body for `Tag[Int]` and `Tag[String]`.
+#[test]
+fn the_instances_of_a_generic_impl_share_a_default_body() {
+    let Some(case) = Case::new() else { return };
+    let wrap = "struct Wrap[X] { value: X }\n";
+    let get = "trait Tag[T] {
+  fn get(self: Self) -> T
+  fn both(self: Self) -> Array[T] {
+    let y: T = self.get()
+    [y, self.get()]
+  }
+}
+";
+    let both = "fn main() effects { Console } {
+  println((Wrap { value: 42 }.both(), Wrap { value: \"s\" }.both()))
+}
+";
+    let size = "trait Tag[T] {
+  fn get(self: Self) -> T
+  fn size(self: Self) -> Int {
+    let count = fn() -> Int { self.get().len() }
+    count()
+  }
+}
+impl[X] Tag[Array[X]] for Wrap[X] { fn get(self: Self) -> Array[X] { [self.value, self.value] } }
+";
+    let programs = [
+        (
+            "no type of the instance",
+            "struct Wrap[X] { value: X }
+trait Tag[T] {
+  fn tag(self: Self) -> Int { 1 }
+}
+impl[X] Tag[X] for Wrap[X] {}
+fn main() effects { Console } {
+  println(Wrap { value: 42 }.tag())
+}
+"
+            .to_string(),
+            "1\n",
+        ),
+        (
+            "types of the instance",
+            format!(
+                "{wrap}{get}impl[X] Tag[X] for Wrap[X] {{ fn get(self: Self) -> X {{ self.value }} }}\n{both}"
+            ),
+            "([42, 42], [\"s\", \"s\"])\n",
+        ),
+        // The parameter of the impl has the name of the parameter of the trait.
+        (
+            "one name for two parameters",
+            format!(
+                "{wrap}{get}impl[T] Tag[Array[T]] for Wrap[T] {{ fn get(self: Self) -> Array[T] {{ [self.value] }} }}\n{both}"
+            ),
+            "([[42], [42]], [[\"s\"], [\"s\"]])\n",
+        ),
+        (
+            "a generic and a concrete impl",
+            format!(
+                "{wrap}struct P {{}}
+trait Pick[T] {{
+  fn pick(self: Self, i: Int, d: T) -> (Int, T) {{ (i, d) }}
+}}
+impl[X] Pick[X] for Wrap[X] {{}}
+impl Pick[String] for P {{}}
+fn main() effects {{ Console }} {{
+  println((Wrap {{ value: 42 }}.pick(0, 1), P {{}}.pick(3, \"s\")))
+}}
+"
+            ),
+            "((0, 1), (3, \"s\"))\n",
+        ),
+        // This body needs an array, but of any elements.
+        (
+            "a body for some instances",
+            format!(
+                "{wrap}{size}fn main() effects {{ Console }} {{
+  println((Wrap {{ value: 42 }}.size(), Wrap {{ value: \"s\" }}.size()))
+}}
+"
+            ),
+            "(2, 2)\n",
+        ),
+    ];
+    let mut targets = vec!["wasm", "wasm-gc"];
+    if Command::new("node").arg("--version").output().is_ok() {
+        targets.push("js");
+    } else {
+        eprintln!("skipping JS (no node)");
+    }
+    for (name, source, expected) in &programs {
+        case.write("main.shiki", source);
+        let out = case.run(&["check", "main.shiki"]);
+        assert!(out.status.success(), "{name} check: {}", text(&out.stderr));
+        let build = ["build", "--target", "native", "--pipeline", "core"];
+        let out = case.run(&[&build[..], &["main.shiki", "-o", "app"]].concat());
+        assert!(out.status.success(), "{name} native: {}", text(&out.stderr));
+        let out = Command::new(case.dir.path().join("app")).output().unwrap();
+        assert!(out.status.success(), "{name} native: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), *expected, "{name} native");
+        for target in &targets {
+            let out = case.run(&["run", "--target", target, "main.shiki"]);
+            assert!(
+                out.status.success(),
+                "{name} {target}: {}",
+                text(&out.stderr)
+            );
+            assert_eq!(text(&out.stdout), *expected, "{name} {target}");
+        }
+    }
+    // The types of `Tag[Array[X]]` are not those of `Tag[String]`: a target
+    // copies the body or refuses the program.
+    let mixed = format!(
+        "{wrap}{size}struct P {{}}
+impl Tag[String] for P {{ fn get(self: Self) -> String {{ \"abc\" }} }}
+fn main() effects {{ Console }} {{
+  println((Wrap {{ value: 42 }}.size(), P {{}}.size()))
+}}
+"
+    );
+    case.write("main.shiki", &mixed);
+    case.write("copied.shiki", &with(ONLY_STAGE_2, &mixed));
+    for target in &targets {
+        let out = case.run(&["run", "--target", target, "main.shiki"]);
+        assert!(!out.status.success(), "{target}: {}", text(&out.stdout));
+        assert_eq!(text(&out.stdout), "", "{target}");
+        let out = case.run(&["run", "--target", target, "copied.shiki"]);
+        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), "(2, 3)\n", "{target}");
+    }
+}
+
+/// The same for the impls of several types, with concrete type arguments.
+#[test]
+fn the_impls_of_several_types_share_a_default_body() {
+    let Some(case) = Case::new() else { return };
+    case.write(
+        "main.shiki",
+        r#"struct A {}
+struct B {}
+trait Tag[T] {
+  fn get(self: Self) -> T
+  fn tag(self: Self) -> Int { 1 }
+  fn tagged(self: Self) -> (T, Int) {
+    let y = self.get()
+    (y, self.tag())
+  }
+}
+impl Tag[Int] for A { fn get(self: Self) -> Int { 7 } }
+impl Tag[String] for B { fn get(self: Self) -> String { "s" } }
+fn main() effects { Console } {
+  println((A {}.tag(), B {}.tag(), A {}.tagged(), B {}.tagged()))
+}
+"#,
+    );
+    for target in ["interpreter", "native", "wasm", "wasm-gc", "js"] {
+        if target == "js" && Command::new("node").arg("--version").output().is_err() {
+            eprintln!("skipping JS (no node)");
+            continue;
+        }
+        // A native run can otherwise fall back to the interpreter.
+        let core: &[&str] = if target == "native" {
+            &["--pipeline", "core"]
+        } else {
+            &[]
+        };
+        let out = case.run(&[&["run", "--target", target], core, &["main.shiki"]].concat());
+        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+        assert_eq!(
+            text(&out.stdout),
+            "(1, 1, (7, 1), (\"s\", 1))\n",
+            "{target}"
+        );
+    }
+}
+
 /// A default body writes the type parameters of its trait, which are the types
 /// of the instance there, as in the signatures of the methods it calls
 /// (ADR 0161).

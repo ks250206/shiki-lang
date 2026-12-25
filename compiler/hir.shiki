@@ -111,8 +111,9 @@ pub struct Package {
   pub selections: Map[Int, resolve.Selection],
   pub traits: Array[ir.Named],
   // The type arguments that only the effects of a callee name (ADR 0398). At
-  // the declaration of a default method, those of the one instance of its trait
-  // that the types of the body describe.
+  // the declaration of a default method that does not hold for every type, those
+  // of the one instance of its trait that the types of the body describe, and
+  // the type parameters of its impl.
   pub instances: Map[Int, Array[(String, types.Ty)]],
   pub coercions: Map[Int, (resolve.Loc, types.Ty, types.Ty)],
   // The methods in the table of each trait, inherited ones included.
@@ -290,6 +291,7 @@ fn open_callbacks(f: resolve.FnSig) -> resolve.FnSig {
 }
 
 fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: features.Features) -> Result[Package, resolve.Problem] {
+  let c = infer.shared(c)?
   // A target can leave the member calls of ordinary programs to its other
   // front end. A program that only Stage 2 accepts has no other (ADR 0393).
   // `let f = fire[Int]` may name the effects of `fire` only by the written

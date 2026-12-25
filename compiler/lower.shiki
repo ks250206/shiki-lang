@@ -39,8 +39,11 @@ struct Context {
   p: hir.Package,
   arena: Array[ast.Expr],
   file: Int,
+  // The type parameters that the types of the body name, and their values:
+  // `own`, those of the instance, then those of `body_instance`.
   names: Array[String],
   args: Array[types.Ty],
+  own: Array[types.Ty],
   co: Option[Coro],
   plan: async_sm.Plan,
   row: ir.Effects,
@@ -4260,7 +4263,7 @@ fn project(cx: Context, s: State, id: Int, v: Int, from: Int, tr: Int) -> Out {
       continue
     }
     let info = mono.Lift { id, target, captures: [], output: types.Ty.TyUnit, row: ir.pure() }
-    let (next, i) = mono.push_checked(jobs, mono.Job { rows: cx.rows, declaration: None, source: cx.source, args: cx.args, lifted: Some(info) }, at)?
+    let (next, i) = mono.push_checked(jobs, mono.Job { rows: cx.rows, declaration: None, source: cx.source, args: cx.own, lifted: Some(info) }, at)?
     jobs = next
     methods = methods.push(i)
   }
@@ -7232,7 +7235,7 @@ fn lift(cx: Context, s: State, id: Int, target: mono.Target) -> Out {
   let mut jobs = s.jobs
   if index == jobs.items.len() {
     let info = mono.Lift { id, target, captures, output: types.Ty.TyUnit, row: ir.pure() }
-    let (next_jobs, new_index) = mono.push_checked(jobs, mono.Job { rows: cx.rows, declaration: None, source: cx.source, args: cx.args, lifted: Some(info) }, at)?
+    let (next_jobs, new_index) = mono.push_checked(jobs, mono.Job { rows: cx.rows, declaration: None, source: cx.source, args: cx.own, lifted: Some(info) }, at)?
     jobs = next_jobs
     index = new_index
   }
@@ -8528,7 +8531,7 @@ fn thunk(cx: Context, s: State, at: ir.Span, marker: Int, id: Int, held: Array[O
     vs = vs.push(o.value)
   }
   let info = mono.Lift { id: marker, target: mono.Target.Task(id), captures, output, row: cx.row }
-  let (jobs, entry) = mono.push_checked(s.jobs, mono.Job { rows: cx.rows, declaration: None, source: cx.source, args: cx.args, lifted: Some(info) }, at)?
+  let (jobs, entry) = mono.push_checked(s.jobs, mono.Job { rows: cx.rows, declaration: None, source: cx.source, args: cx.own, lifted: Some(info) }, at)?
   let frame = frame_ty(cx.p, cx.plan, jobs, entry)
   let (s, start) = emit(cx, State { jobs, ..s }, at, frame, Op.Variant(async_sm.START, vs))?
   Ok((s, Child { entry, row: cx.row, frame, start, ty: mono.close(cx.p, output, at)? }))
@@ -8962,7 +8965,7 @@ fn entry_function(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) ->
   let f = cx.p.functions[cx.source]
   let at = hir.span(cx.file, f.function.signature.name.span)
   let frame = frame_ty(cx.p, cx.plan, jobs, owner)
-  let row = mono.row_with(cx.p, f, cx.args, cx.rows, at)?
+  let row = mono.row_with(cx.p, f, cx.own, cx.rows, at)?
   let params = poll_params(at, Some(index), frame)
   let s = cfg.block(fresh_state(jobs, false), at, param_defs(params))
   let (s, v) = cfg.emit(s, at, frame, Op.Call(ir.Callee.Direct(target), [1, 2], row))
@@ -9267,7 +9270,7 @@ fn user_iterator(cx: Context, s: State, id: Int, v: Int, source: types.Ty, item:
     Some(i) => (s.jobs, i),
     None => {
       let info = mono.Lift { id, target, captures: [], output: step, row: ir.pure() }
-      mono.push_checked(s.jobs, mono.Job { rows: cx.rows, declaration: None, source: cx.source, args: cx.args, lifted: Some(info) }, at)?
+      mono.push_checked(s.jobs, mono.Job { rows: cx.rows, declaration: None, source: cx.source, args: cx.own, lifted: Some(info) }, at)?
     },
   }
   let (s, env) = emit(cx, State { jobs, ..s }, at, Ty.Environment(index), Op.Environment(index, []))?
@@ -10151,6 +10154,26 @@ fn transfer(cx: Context, initial: State, at: ir.Span, label: String, stop: Bool,
   Err(hir.reject(at, "loop exit"))
 }
 
+// Without a copy of the body for each instance (parser.instantiated), the types
+// of a default body that does not hold for every type are those of one impl.
+// The type parameters of that impl, which are no `names`, with the values that
+// the instance `args` gives them.
+fn body_instance(p: hir.Package, names: Array[String], args: Array[types.Ty], at: ir.Span) -> Result[(Array[String], Array[types.Ty]), Problem] {
+  let known = p.instances.get(hir.key(at)).unwrap_or([])
+  let open = known.iter().map(fn(e: (String, types.Ty)) { e.0 }).filter(fn(n: String) { !names.contains(n) }).collect()
+  let mut env: Map[String, types.Ty] = Map.new()
+  for (name, t) in known {
+    if open.contains(name) { continue }
+    let given = env
+    match names.index_of(name).and_then(fn(i: Int) { args.get(i) }).and_then(fn(a: types.Ty) { types.matched(t, open, a, given) }) {
+      Some((next, false)) => { env = next },
+      _ => return Err(hir.reject(at, "default body that several instances of its trait share")),
+    }
+  }
+  let bound = open.iter().filter(fn(n: String) { env.contains_key(n) }).collect()
+  Ok((bound, bound.iter().map(fn(n: String) { env.get(n).unwrap() }).collect()))
+}
+
 fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -> Lowered {
   let job = jobs.items[index]
   if let Some((tr, slot)) = job.declaration {
@@ -10164,17 +10187,11 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     return Err(hir.reject(at, "function modifier"))
   }
   let names = mono.parameters(f)
-  // Without a copy of the body for each instance (parser.instantiated), its
-  // types are those of one instance.
-  for (name, t) in p.instances.get(hir.key(at)).unwrap_or([]) {
-    if names.index_of(name).and_then(fn(i: Int) { job.args.get(i) }) != Some(t) {
-      return Err(hir.reject(at, "default body that several instances of its trait share"))
-    }
-  }
+  let (open, bound) = body_instance(p, names, job.args, at)?
   let output = mono.instantiate(p, f.result, names, job.args)
   let result = mono.close(p, output, at)?
   let posts = src.postconditions.iter().filter(fn(id: Int) { !hir.erased(p, file, id) }).collect()
-  let cx = Context { rows: job.rows, source: job.source, posts, result, output, p, arena: p.arenas.get(file).unwrap(), file, names, args: job.args, co: None, plan, row: ir.pure(), held: false, given: [], cleanup: false }
+  let cx = Context { rows: job.rows, source: job.source, posts, result, output, p, arena: p.arenas.get(file).unwrap(), file, names: names.concat(open), args: job.args.concat(bound), own: job.args, co: None, plan, row: ir.pure(), held: false, given: [], cleanup: false }
   let mut marker = 0
   let mut owner = index
   if let Some(info) = job.lifted {
