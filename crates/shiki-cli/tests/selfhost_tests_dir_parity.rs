@@ -585,3 +585,158 @@ fn package_without_tests_deduplicates_dep_and_dep_lib_and_isolates_helpers() {
         );
     }
 }
+
+#[test]
+fn single_file_test_failure_record_uses_full_path_without_collision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cache = root.join("cache");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::create_dir_all(root.join("other")).unwrap();
+
+    let sub_file = root.join("sub/foo.shiki");
+    let other_file = root.join("other/foo.shiki");
+    fs::write(
+        &sub_file,
+        "@test fn ok_case() { assert true }\n\n@test fn broken_case() { assert 1 == 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        &other_file,
+        "@test fn ok_case() { assert true }\n\n@test fn broken_case() { assert true }\n",
+    )
+    .unwrap();
+
+    let stage2 = external_stage2();
+
+    // Direct single-file `shiki test sub/foo.shiki` fails and records under canonical `sub/foo.shiki`.
+    let fail = run_cli(
+        root,
+        &cache,
+        &["test", "sub/foo.shiki", "--format=json"],
+        stage2.as_deref(),
+    );
+    assert_eq!(fail.status.code(), Some(1), "{fail:?}");
+    let fail_json = json_summary(&fail);
+    assert_eq!(fail_json["passed"], 1, "{fail_json}");
+    assert_eq!(fail_json["failed"], 1, "{fail_json}");
+    assert_eq!(fail_json["failures"], serde_json::json!(["broken_case"]));
+
+    // Immediately running `shiki test sub/foo.shiki --failed` re-runs ONLY `broken_case`.
+    let rerun = run_cli(
+        root,
+        &cache,
+        &["test", "sub/foo.shiki", "--failed", "--format=json"],
+        stage2.as_deref(),
+    );
+    assert_eq!(rerun.status.code(), Some(1), "{rerun:?}");
+    let rerun_json = json_summary(&rerun);
+    assert_eq!(rerun_json["passed"], 0, "{rerun_json}");
+    assert_eq!(rerun_json["failed"], 1, "{rerun_json}");
+    assert_eq!(rerun_json["skipped"], 1, "{rerun_json}");
+    assert_eq!(rerun_json["failures"], serde_json::json!(["broken_case"]));
+
+    // Sibling `other/foo.shiki` has the same basename but MUST NOT collide with `sub/foo.shiki`'s record.
+    let other_rerun = run_cli(
+        root,
+        &cache,
+        &["test", "other/foo.shiki", "--failed", "--format=json"],
+        stage2.as_deref(),
+    );
+    assert!(other_rerun.status.success(), "{other_rerun:?}");
+    let other_json = json_summary(&other_rerun);
+    assert_eq!(other_json["passed"], 0, "{other_json}");
+    assert_eq!(other_json["skipped"], 2, "{other_json}");
+
+    // Fixing `sub/foo.shiki` and running direct `shiki test sub/foo.shiki` clears its record.
+    fs::write(
+        &sub_file,
+        "@test fn ok_case() { assert true }\n\n@test fn broken_case() { assert 2 == 2 }\n",
+    )
+    .unwrap();
+    let pass = run_cli(
+        root,
+        &cache,
+        &["test", "sub/foo.shiki", "--format=json"],
+        stage2.as_deref(),
+    );
+    assert!(pass.status.success(), "{pass:?}");
+    let cleared = run_cli(
+        root,
+        &cache,
+        &["test", "sub/foo.shiki", "--failed", "--format=json"],
+        stage2.as_deref(),
+    );
+    assert!(cleared.status.success(), "{cleared:?}");
+    let cleared_json = json_summary(&cleared);
+    assert_eq!(cleared_json["passed"], 0, "{cleared_json}");
+    assert_eq!(cleared_json["skipped"], 2, "{cleared_json}");
+}
+
+#[test]
+fn package_prove_with_dependency_importing_bundled_stdlib() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cache = root.join("cache");
+
+    let dep = root.join("const-dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("shiki.toml"),
+        "[package]\nname = \"const-dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.shiki"),
+        "import std.constants\n\npub fn light_speed() -> Quantity[F64, MeterPerSecond] { constants.c() }\n",
+    )
+    .unwrap();
+
+    let app = root.join("prove-app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("shiki.toml"),
+        "[package]\nname = \"prove-app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nconst_dep = { path = \"../const-dep\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.shiki"),
+        "import const_dep\n\ntheorem trivial_ok(n: Nat): n == n by { simp }\n\nfn main() {\n  let _ = const_dep.light_speed()\n}\n",
+    )
+    .unwrap();
+
+    let stage2 = external_stage2();
+    let prove = run_cli(&app, &cache, &["prove"], stage2.as_deref());
+    assert!(
+        prove.status.success(),
+        "prove failed when dependency imports std.constants:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&prove.stdout),
+        String::from_utf8_lossy(&prove.stderr)
+    );
+    if let Some(bin) = stage2.as_deref() {
+        let standalone = Command::new(bin)
+            .args(["prove", "."])
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(
+            standalone.status.success(),
+            "standalone Stage 2 prove failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&standalone.stdout),
+            String::from_utf8_lossy(&standalone.stderr)
+        );
+    }
+
+    // Also verify a dependency importing `std.math` never hits `invalid vc1 source reference`.
+    fs::write(
+        dep.join("src/lib.shiki"),
+        "import std.math\n\npub fn light_speed() -> F64 { math.pi() }\n",
+    )
+    .unwrap();
+    let math_prove = run_cli(&app, &cache, &["prove"], stage2.as_deref());
+    let stderr = String::from_utf8_lossy(&math_prove.stderr);
+    assert!(
+        !stderr.contains("invalid vc1 source reference"),
+        "prove failed with invalid vc1 source reference on dependency std.math:\n{stderr}"
+    );
+}

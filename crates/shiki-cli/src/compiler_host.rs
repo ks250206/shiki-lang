@@ -1537,6 +1537,16 @@ fn verify(args: &[&str]) -> io::Result<bool> {
                 if let Some(&to) = edges.get(&(from, first)) {
                     return (to, rest.into());
                 }
+                if parts.iter().any(|part| part.1 == from && part.2 == name) {
+                    return (from, name.into());
+                }
+                if (name.starts_with("std.")
+                    || name.starts_with("wit.")
+                    || shiki_interpreter::standard_module(name).is_some())
+                    && parts.iter().any(|part| part.1 == 0 && part.2 == name)
+                {
+                    return (0, name.into());
+                }
                 return (from, name.into());
             }
             parts
@@ -2100,6 +2110,30 @@ fn trap_reports_use_the_nearest_known_position() {
         "SHK-R008 no\n"
     );
     assert!(trap_text(&[], &files, false).is_err());
+}
+
+#[test]
+fn verify_resolves_bundled_stdlib_imported_by_dependency() {
+    let std_math = shiki_interpreter::standard_module("std.math").unwrap();
+    let entry = "import dep\n\ntheorem trivial_ok(n: Nat): n == n by { simp }\n\nfn main() { let _ = dep.area(2.0) }\n";
+    let dep = "import std.math\n\npub fn area(r: F64) -> F64 { math.pi() * r * r }\n";
+    let args = [
+        "1000",
+        "false",
+        "area",
+        "",
+        "@\0:dep=1",
+        "src/main.shiki",
+        entry,
+        "dep\0lib#1",
+        "dep/src/lib.shiki",
+        dep,
+        "std.math",
+        "std/math.shiki",
+        std_math,
+    ];
+    let ok = verify(&args).expect("verify should resolve std.math imported by dependency");
+    assert!(ok);
 }
 fn digit(b: u8) -> io::Result<u32> {
     (b as char)

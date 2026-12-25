@@ -216,7 +216,11 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
     return Err(path + ":1:1: error[SHK-I001]: " + message)
   }
   if action == "test" {
-    let record_entry = files[if primary == "" { 0 } else { 1 }].0
+    let record_entry = if primary != "" {
+      files[1].0
+    } else if files[0].0.ends_with("/(directory)") {
+      files[0].0
+    } else { entry }
     let _ = await Process.spawn("\0test-record", [record_entry, json.to_string(), all_names.join("\n"), passed_names.join("\n"), failures.join("\n")], "", [], "")
   }
   if action == "bench" {
