@@ -278,7 +278,12 @@ pub fn compile(
     timeout: Option<u32>,
     args: &[String],
 ) -> Fallible<u8> {
-    if matches!(target, "native" | "wasm" | "wasip2") && crate::pipeline::use_runner()
+    let runner_requested = if !run && target == "wasm" {
+        crate::pipeline::use_wasm_build_runner()
+    } else {
+        crate::pipeline::use_runner()
+    };
+    if matches!(target, "native" | "wasm" | "wasip2") && runner_requested
         || !run && target == "native" && crate::pipeline::native_runner()
     {
         return Err(Diagnostic::new(
@@ -304,6 +309,9 @@ pub fn compile(
     if (numeric_package || package || target == "wasm" && (sources.len() == 1 || parallel_prelude))
         && let Some(mut command) = source_emitter("emit-wasi")?
     {
+        if target == "wasm" {
+            command.arg("--preview1");
+        }
         let snapshot;
         let input_text = if numeric_package {
             command.arg("--package");
@@ -370,7 +378,14 @@ pub fn compile(
         })
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::InvalidData {
-                Diagnostic::new("SHK-B001", Span::default(), e.to_string())
+                let message = e.to_string();
+                let message = message.strip_prefix("SHK-B001 ").unwrap_or(&message);
+                if target == "wasm"
+                    && let Err(d) = checked.check_bundle(true)
+                {
+                    return Diagnostic::new(d.code, d.span, message);
+                }
+                Diagnostic::new("SHK-B001", Span::default(), message)
             } else {
                 io(e)
             }

@@ -74,7 +74,17 @@ fn virtual_deadline_during_stream_resume() {
             .join("../../target/wasm32-wasip1/release/shiki.wasm")
             .is_file();
     if wasi {
-        cli(&["build", "main.shiki", "--target", "wasm", "-o", "app.wasm"]);
+        // Explicit `--pipeline legacy` is required to bundle the Tier 2 WASI runner (ADR 0373).
+        cli(&[
+            "build",
+            "main.shiki",
+            "--target",
+            "wasm",
+            "--pipeline",
+            "legacy",
+            "-o",
+            "app.wasm",
+        ]);
         let bytes = fs::read(root.join("app.wasm")).unwrap();
         assert!(
             wasmparser::Parser::new(0).parse_all(&bytes).any(|part| {

@@ -29,11 +29,10 @@ fn main() effects { Console } {
 └─ shiki build (Stage 2)
    ├─ Core IR
    │  ├─ native  → Cranelift → object + shiki-rt → executable
-   │  ├─ wasm    → WASI Preview 1 module
+   │  ├─ wasm    → WASI Preview 1 module (default)
    │  ├─ wasip2  → WASI Preview 2 component
    │  └─ wasm-gc → WasmGC module + ES host
-   ├─ js → transpile → standalone ES module (+ optional WebGPU)
-   └─ fallback (wasm only) → runner + source
+   └─ js → transpile → standalone ES module (+ optional WebGPU)
 ```
 
 ネイティブ AOT では、システムのリンカーが Cranelift のオブジェクトと C99 ランタイム `shiki-rt` をリンクします。拡張標準ライブラリが必要な場合は Unix なら `libshiki_providers.a`、MSVC なら `shiki_providers.lib` もリンクします。Preview 1 の直接出力では必要に応じてリアクター `shiki_providers.wasm` をモジュールに組み込みます。これらの[ビルド済みプロバイダー](https://github.com/ks250206/shiki-lang/blob/main/specification/0313-prebuilt-stdlib-provider-archives.md)は CLI に同梱されています。Preview 1 の直接出力を実行するには、GC・関数参照・例外を有効にした Wasmtime 51 以降を使います。
@@ -66,22 +65,22 @@ wide.shiki:2:17: error[SHK-B001]: stage2 unsupported: unsupported native build: 
 
 開発中の実行と `@test` には、これまでどおり `shiki run` と `shiki test` を使います。どちらも参照実装のインタプリタで動くため、`SHK-B001` になるプログラムも実行できます。証明は `shiki prove` が Z3 などのソルバーで確かめます。プログラムは実行しません。
 
-Preview 1 モジュール（`--target wasm`）の `auto` は、直接出力の範囲を超えた場合に限り [ADR 0314 の実行系](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md)の同梱に切り替えます。`core` は直接出力に限定し、`legacy` は明示的に実行系を同梱します。
+Preview 1 モジュール（`--target wasm` および `--target` 省略時の既定 `shiki build`）の `auto` も直接出力のみを行い、インタプリタ同梱へ自動では切り替えません（[ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)）。対応範囲を超えたプログラムや 50,000 式を超える単一関数は元ソースの位置を示す `SHK-B001` で終了し、出力ファイルを書きません（前回ビルドの古い `.wasm` ファイルがある場合も削除します）。`core` は同じ直接経路を明示し、`legacy` だけが明示的に [ADR 0314 の実行系](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md)を同梱します。
 
 ネイティブの Core 経路では、明示した `const N: Nat` 引数ごとに関数を具体化し、異なるテンソルの次元を区別します。`a ?? b` は `a` を一度だけ評価し、`None` のときだけ `b` を評価します。両辺が `Option[Int]` なら結果も `Option[Int]` です。`a` が `Option[Option[Int]]` の `Some(None)` で、`b` が `Option[Int]` なら、`b` を評価せずに `None` を返します。文字列の接頭辞、構造体、名前付きフィールドを持つ列挙型のバリアントにはガード付きパターンが使えます。ガードが偽なら、対象の式を評価し直さずに次の腕へ進みます。
 
-Preview 1 の同梱実行系は `shiki.wasm` です。パッケージ化の前に `check_bundle(wasm=true)` が、プログラム内で処理されずホストに届く `Fs`・`Http`・`Sql` などの呼び出しを拒否します。Preview 1 の直接出力では許可されたディレクトリを使えます。[Preview 2 と WasmGC](../../reference/targets/) は AOT 専用で、実行系の同梱には切り替わりません。
+Preview 1 の明示的な `--pipeline legacy` 同梱実行系は `shiki.wasm` です。パッケージ化の前に `check_bundle(wasm=true)` が、プログラム内で処理されずホストに届く `Fs`・`Http`・`Sql` などの呼び出しを拒否します。Preview 1 の直接出力では許可されたディレクトリを使えます。[Preview 2 と WasmGC](../../reference/targets/) は AOT 専用で、`--pipeline legacy` 自体を受け付けません。
 
-実行系を同梱した成果物は **ソース本文と診断用パス** を含み、元のプロジェクトがなくても実行できます。WASI のスナップショットは長さを含めて 16 MiB までです。Preview 1 を直接出力に限定する場合は `--pipeline core` を指定してください。ホスト操作の制限は変わりません。WASI 0.2 のコマンドには `--target wasip2`、純粋な公開関数を持つ型付きライブラリには `--target component` を使います。どちらも直接生成できます。
+明示的な `--pipeline legacy` で実行系を同梱した成果物は **ソース本文と診断用パス** を含み、元のプロジェクトがなくても実行できます。WASI のスナップショットは長さを含めて 16 MiB までです。既定の `shiki build`（`wasm`）で生成した直接モジュールを実行するには、Wasmtime 51 以降で GC・関数参照・例外を有効にします（`wasmtime run -W gc=y,function-references=y,exceptions=y app.wasm`）。WASI 0.2 のコマンドには `--target wasip2`、純粋な公開関数を持つ型付きライブラリには `--target component` を使います。どちらも直接生成できます。
 
 ### インタプリタを同梱する方式は非推奨
 
-`shiki build --target native --pipeline legacy` は、以前の版と同じく、インタプリタとソース本文を 1 つの実行ファイルにまとめます。次の版で廃止する予定のため、ビルドのたびに警告 `SHK-B007` を表示します。`SHIKI_PIPELINE=legacy` を設定した場合も同じです。
+`shiki build --target native --pipeline legacy` および `shiki build --target wasm --pipeline legacy`（`--target` 省略時を含む）は、以前の版と同じく、インタプリタとソース本文を 1 つの成果物にまとめます。今後の版で廃止する予定のため、ビルドのたびに警告 `SHK-B007` を標準エラーへ表示します。`SHIKI_PIPELINE=legacy` を設定した場合も同じです（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)・[ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)）。
 
 ビルドが `SHK-B001` で止まるようになったときは、次の順に対応してください。
 
-1. 診断が示す位置の機能を、対応している書き方に変えます。例えば `I128` は `Int` か `std.exact` の `BigInt`、`EnumSet` は `Set` に置き換えられます。
-2. 配布が不要なら `shiki run` で実行します。
+1. 診断が示す位置の機能を、対応している書き方に変えます。例えば Native の `I128` は `Int` や `std.exact` の `BigInt` に、WASI Preview 1 のネットワーク呼び出しは `--target wasip2` に、50,000 式を超える巨大な配列・テーブル関数は複数関数または外部データ読み込みに分割できます。
+2. 配布が不要なら `shiki run` で実行します（`shiki run`、`shiki test`、`shiki prove` の挙動は変わりません）。
 3. すぐに書き換えられない場合に限り `--pipeline legacy` を付け、対応してほしい機能を [Issue](https://github.com/ks250206/shiki-lang/issues) で知らせてください。
 
 ネイティブの実行ファイルと、同梱した実行ファイルは、どちらも `--policy FILE`、`--format=json`、`--` 以降の引数を受け取ります。

@@ -121,7 +121,7 @@ For Node.js 24.2+ with a WebGPU provider, use `shiki run examples/tensor_grad.sh
 
 `--target wasm-gc`, `wasm` and `wasip2` generate CPU tensors directly for `F16`, `BF16`, `F32` and `F64`. Constructors, arithmetic with tensors and scalars, `map`, activations, reductions, `softmax`, matrix products, `solve` and `least_squares` match the interpreter bit for bit, except for the bits of a NaN. Arithmetic that produces a NaN gives a NaN on every target, but the Wasm engine chooses its sign and payload. Operations that only move elements, and rounding to `F16` or `BF16`, keep the bits of an existing NaN. Each operation computes in `F64` and rounds once when it stores an element. Reductions such as `sum()` return `F64` and do not round between steps, even for `F32` tensors.
 
-Factorizations (`inverse`, `determinant`, `lu`, `cholesky`, `eigh`, `svd`), CSV and automatic differentiation are not supported yet. They report `SHK-B001` at the call. Without `--pipeline core`, `--target wasm` bundles the interpreter for programs that use them. [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) has the full support table.
+Unsupported operations such as matrix factorizations (`inverse`, `determinant`, `lu`, `cholesky`, `eigh`, `svd`) report `SHK-B001` at the call site. `--target wasm` does not automatically bundle the interpreter; pass `--pipeline legacy` explicitly only when you need the deprecated bundled fallback (which emits `SHK-B007`). [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) has the full support table.
 
 ## Standard library on Wasm
 
@@ -129,14 +129,7 @@ Factorizations (`inverse`, `determinant`, `lu`, `cholesky`, `eigh`, `svd`), CSV 
 
 Most of this runs inside the module, including strings, math and columnar data. For the rest, `wasm` and `wasip2` link only the provider that a program reaches, and `wasm-gc` imports only the capability it uses, such as `shiki:compress` or `shiki:crypto`. One call to compression, cryptography, image or hash operations accepts up to 16 MiB. Native `std.compress` accepts 64 MiB.
 
-With `--pipeline core`, these features report `SHK-B001` at their position.
-
-- Typed `Json`, `Csv`, `Toml` and `Yaml`
-- The builtins `Linear.*`, `Cnn.*`, `Ai.*`, `Eis.*`, `Plot.*` and `Safetensors.*`
-- Automatic differentiation with `ad.*`
-- Newtypes, generators and bitfields
-
-`wasm-gc` and `wasip2` always report `SHK-B001` for them. `wasm` bundles the interpreter unless you pass `--pipeline core`.
+Features outside direct Wasm code generation (such as native-only builtins, `Simd`, `extern "C"`, or SQLite) report `SHK-B001` at their source location on `wasm-gc`, `wasm`, and `wasip2` under both `--pipeline auto` and `--pipeline core`. `--target wasm` never automatically bundles the interpreter; pass `--pipeline legacy` explicitly only as a temporary migration path (which emits the `SHK-B007` deprecation warning), or use `shiki run` during development.
 
 On these targets, `push` and `collect` copy the array for each element. Time grows with the square of the length, and 300,000 integers take several seconds.
 
@@ -215,8 +208,8 @@ Epic #455 moves each backend onto the shared Core IR one target at a time. So th
 
 | Option | Behavior | Recorded `actualRoute` |
 | :--- | :--- | :--- |
-| `--pipeline auto` (default) | Uses the Core IR path when it is wired for the target; otherwise runs the legacy backend. `build --target native` never falls back and exits with `SHK-B001` instead ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)) | `core` or `legacy_fallback` (with a `reason`). For `build --target native`, `core` or `unsupported` |
-| `--pipeline legacy` | Runs the existing evaluator or code generator. Deprecated for `build --target native`, which prints the warning `SHK-B007` | `legacy` |
+| `--pipeline auto` (default) | Uses the Core IR path when it is wired for the target; otherwise runs the legacy backend. `build --target native` ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)) and `build --target wasm` (including omitted `--target`, [ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)) never fall back and exit with `SHK-B001` instead | `core` or `legacy_fallback` (with a `reason`). For `build --target native` and `build --target wasm`, `core` or `unsupported` |
+| `--pipeline legacy` | Runs the existing evaluator or code generator. Deprecated for `build --target native` and `build --target wasm`, which print the warning `SHK-B007` | `legacy` |
 | `--pipeline core` | Core IR only. When unsupported, exits with `SHK-B001` before any program side effect and never falls back | `core` or `unsupported` |
 
 `SHIKI_PIPELINE=auto|core|legacy` selects the same thing; `--pipeline` takes precedence. With `SHIKI_PIPELINE_TRACE=<path>`, the evaluator or code generator that actually ran appends one JSON line (`target`, `requestedPipeline`, `actualRoute`, `reason`) to that file; stdout, stderr, and `--format=json` diagnostics are unchanged. Neither the trace nor `--pipeline core` changes which frontend compiles the program.

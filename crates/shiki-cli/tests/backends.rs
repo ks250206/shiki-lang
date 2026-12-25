@@ -261,9 +261,9 @@ fn differential_execution_shard(shard: usize, shards: usize) {
         }
     });
     if shard == 0 {
-        // Without Stage 2 a native build of a generator needs the deprecated
-        // bundle (ADR 0368).
-        for (target, pipeline) in [("wasm", "auto"), ("native", "legacy")] {
+        // Without Stage 2, native and WASI builds of a generator need the
+        // deprecated bundle (ADR 0368, ADR 0373).
+        for (target, pipeline) in [("wasm", "legacy"), ("native", "legacy")] {
             let output = dir.path().join(target);
             let r = cli(&[
                 "build",
@@ -411,7 +411,7 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             );
         };
         let binary = format!("{stem}.bin");
-        // The full runtime needs Stage 2 or the deprecated bundle (ADR 0368).
+        // The full runtime needs Stage 2 or the deprecated bundle (ADR 0368, ADR 0373).
         let built = run_in(&[
             "build",
             file,
@@ -432,7 +432,16 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             Command::new(dir.path().join(&binary)).output().unwrap(),
         );
         let module = format!("{stem}.wasm");
-        let built = run_in(&["build", file, "--target", "wasm", "-o", &module]);
+        let built = run_in(&[
+            "build",
+            file,
+            "--target",
+            "wasm",
+            "--pipeline",
+            "legacy",
+            "-o",
+            &module,
+        ]);
         assert!(
             built.status.success(),
             "{}",

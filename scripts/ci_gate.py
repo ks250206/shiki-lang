@@ -29,6 +29,8 @@ REQUIRED_JOBS = {
     "native-coverage": "selfhost",
     "native-aot": "selfhost",
     "selfhost-wasi": "selfhost",
+    "wasm-matrix": "selfhost",
+    "wasm-matrix-gate": "selfhost",
     "backends": "selfhost",
     "portable": "selfhost",
     "component-helper": "selfhost",
