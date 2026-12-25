@@ -164,6 +164,18 @@ struct Loader {
   ids: Map[String, Int],
 }
 
+fn canonical_import_path(sources: Array[(String, String)], imp_path: String) -> String {
+  for (key, _) in sources {
+    let parts = key.split("\0")
+    for i in 1..<parts.len() {
+      if parts[i] == "alias=" + imp_path {
+        return parts[0]
+      }
+    }
+  }
+  imp_path
+}
+
 fn source_of(l: Loader, path: String) -> Option[String] {
   for i in 1..<l.sources.len() {
     let (p, s) = l.sources[i]
@@ -541,8 +553,14 @@ pub fn order(sources: Array[(String, String)]) -> (Array[Int], Map[String, Progr
   let mut trees: Map[String, Program] = Map.new()
   let mut index: Map[String, Int] = Map.new()
   for (i, (key, _)) in sources.iter().enumerate() {
-    let path = key.split("\0")[0]
+    let parts = key.split("\0")
+    let path = parts[0]
     if !index.contains_key(path) { index = index.insert(path, i) }
+    for k in 1..<parts.len() {
+      if let Some(alias) = parts[k].strip_prefix("alias=") {
+        if !index.contains_key(alias) { index = index.insert(alias, i) }
+      }
+    }
   }
   let mut out: Array[Int] = []
   let mut seen: Set[Int] = Set.new()
@@ -618,27 +636,31 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let mut selected: Map[String, String] = Map.new()
   let mut reexports: Map[String, String] = Map.new()
   for imp in program.imports {
+    let target = canonical_import_path(l.sources, imp.path)
     let site = at(file, imp.alias.span)
     // Its packet functions trust the bundled modules to pass valid UTF-8.
     // Other code only gets the Bytes and ByteBuf that with_octets adds.
-    if imp.path == "std.octets" && imp.alias.text != "#octets" && !path.starts_with("std.") {
+    if target == "std.octets" && imp.alias.text != "#octets" && !path.starts_with("std.") {
       return Err(problem("SHK-I002", site, "cannot import 'std.octets': not found"))
     }
-    if l.active.contains(imp.path) {
+    if l.active.contains(target) {
       return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
     }
-    if !l.ids.contains_key(imp.path) {
+    if !l.ids.contains_key(target) {
       if l.active.len() >= 64 {
         return Err(problem("SHK-I003", site, "import depth limit exceeded"))
       }
       // A dependency submodule has a package-local header and a qualified
       // import path. Keep both in the loader key, preserving source bytes.
-      let mut local = imp.path
-      let mut dep_source = source_of(l, imp.path)
+      let mut local = target
+      let mut dep_source = source_of(l, target)
       if dep_source == None {
         for (key, text) in l.sources {
-          if key.starts_with(imp.path + "\0") {
-            local = key.split("\0")[1].split("#")[0]
+          if key.starts_with(target + "\0") {
+            let parts = key.split("\0")
+            if parts.len() > 1 && !parts[1].starts_with("alias=") {
+              local = parts[1].split("#")[0]
+            }
             dep_source = Some(text)
             break
           }
@@ -649,14 +671,14 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
         None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
       }
       let id = l.modules.len()
-      l = Loader { modules: l.modules.push(None), active: l.active.insert(imp.path), ids: l.ids.insert(imp.path, id), ..l }
-      l = visit(l, dep, id, imp.path, Some((local, site)))?
-      l = Loader { active: l.active.remove(imp.path), ..l }
+      l = Loader { modules: l.modules.push(None), active: l.active.insert(target), ids: l.ids.insert(target, id), ..l }
+      l = visit(l, dep, id, target, Some((local, site)))?
+      l = Loader { active: l.active.remove(target), ..l }
     }
-    aliases = aliases.insert(imp.alias.text, imp.path)
+    aliases = aliases.insert(imp.alias.text, target)
     for n in imp.names {
       // The portable std.bytes aliases name the same records and statics.
-      let home = if imp.path == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { declaring_path(module_at(l, l.ids.get(imp.path).unwrap()), n.text) }
+      let home = if target == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { declaring_path(module_at(l, l.ids.get(target).unwrap()), n.text) }
       selected = selected.insert(n.text, home)
       if imp.visibility == Visibility.Public { reexports = reexports.insert(n.text, home) }
     }
@@ -670,10 +692,11 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let mut internal: Set[String] = Set.new()
   let package = l.packages.get(path).unwrap_or("")
   for imp in program.imports {
-    let dep = module_at(l, l.ids.get(imp.path).unwrap())
-    libraries = libraries.insert(imp.alias.text, l.libraries.get(imp.path).unwrap())
+    let target = canonical_import_path(l.sources, imp.path)
+    let dep = module_at(l, l.ids.get(target).unwrap())
+    libraries = libraries.insert(imp.alias.text, l.libraries.get(target).unwrap())
     if dep.package != package { external = external.insert(imp.alias.text) }
-    let constants = l.constants.get(imp.path).unwrap()
+    let constants = l.constants.get(target).unwrap()
     for (name, value) in constants.iter() {
       let visibility = dep.values.get(name)
       let foreign = visibility == Some(Visibility.Package) && dep.package != package
@@ -1273,7 +1296,8 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
   let m = module_at(l, file)
   let mut seen: Set[String] = Set.new()
   for imp in m.program.imports {
-    let dep = module_at(l, l.ids.get(imp.path).unwrap())
+    let target = canonical_import_path(l.sources, imp.path)
+    let dep = module_at(l, l.ids.get(target).unwrap())
     for n in imp.names {
       let site = at(file, n.span)
       if m.types.contains_key(n.text) || m.values.contains_key(n.text) || seen.contains(n.text) {
@@ -1282,7 +1306,7 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
       seen = seen.insert(n.text)
       let home = module_at(l, l.ids.get(declaring_path(dep, n.text)).unwrap())
       let visible = [home.types.get(n.text), home.values.get(n.text)]
-      let vis = comptime.macro_visibility(l.libraries.get(imp.path).unwrap(), n.text)
+      let vis = comptime.macro_visibility(l.libraries.get(target).unwrap(), n.text)
       if vis.is_some() && imp.visibility == Visibility.Public && visible[0] == None && visible[1] == None {
         return Err(problem("SHK-P001", site, "`pub import` cannot re-export the macro '" + n.text + "'; importers import it from " + imp.path + " itself"))
       }
@@ -1332,8 +1356,9 @@ pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program])
   let (_, entry) = sources[0]
   let mut packages: Map[String, String] = Map.new()
   for (key, _) in sources {
-    if let Some((path, local)) = key.split_once("\0") {
-      if let Some((_, id)) = local.split_once("#") { packages = packages.insert(path, id) }
+    let parts = key.split("\0")
+    if parts.len() > 1 && !parts[1].starts_with("alias=") {
+      if let Some((_, id)) = parts[1].split_once("#") { packages = packages.insert(parts[0], id) }
     }
   }
   let l = Loader { parsed, sources, packages, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
@@ -2429,6 +2454,13 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       let mut tags: Array[String] = []
       for v in e.variants {
         values = unique(values, md.prefix + v.name.text, at(file, v.name.span))?
+        let short = match v.name.text.rfind("@") {
+          Some(i) => v.name.text.substring(i + 1, v.name.text.len()).unwrap(),
+          None => v.name.text,
+        }
+        if !short.chars().first().is_some_and(fn(c: Char) { c.is_uppercase() }) {
+          return Err(problem("SHK-N003", at(file, v.name.span), "variant name must start with an uppercase letter"))
+        }
         let mut fields: Array[Ty] = []
         for f in v.fields { fields = fields.push(lower(g, m, generics, f.ty)?) }
         tags = tags.push(v.name.text)

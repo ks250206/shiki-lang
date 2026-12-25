@@ -7,10 +7,12 @@ module infer
 // expression and binding, resolved when its function is done.
 
 import lexer
+import local as local_check
 import ast
 import comptime
 import codec
 import ast.{Name, Span, Expr, ExprKind, Syntax, Statement, Pattern, TypeExpr, TypeKind, Visibility}
+import no_alloc
 import types
 import units
 import tensor
@@ -24,11 +26,16 @@ import resolve.{Loc, Problem, Globals, FnSig}
 
 // `outer` is the index of the local that this one shadows, or -1.
 pub struct Local { pub name: String, pub ty: Ty, pub mutable: Bool, pub decl: Loc, pub outer: Int }
+pub struct Hole { pub name: String, pub at: Loc, pub ty: Ty }
 struct Frame { label: String, value: Option[Ty], unit: Bool }
 
 pub struct St {
   pub lenient: Bool,
   pub problems: Array[Problem],
+  pub holes: Array[Hole],
+  pub all_holes: Array[Hole],
+  pub discards: Array[Problem],
+  pub performed: Int,
   pub associated: Map[Int, Array[TypeExpr]],
   pub calls: Array[Arguments],
   pub g: Globals,
@@ -1167,6 +1174,11 @@ fn below(a: String, b: String) -> Bool {
 fn smaller(a: String, b: String) -> Bool { a.len() < b.len() || a.len() == b.len() && a < b }
 
 fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
+  if n.text.starts_with("?") {
+    let (st, t) = fresh(st)
+    let name = n.text.substring(1, n.text.len()).unwrap()
+    return Ok((St { holes: st.holes.push(Hole { name, at: loc(st, n.span), ty: t }), ..st }, t))
+  }
   // `.Pending` (#447).
   if n.text.starts_with(".") {
     let (st, owner, fields) = implicit_variant(st, n.text.substring(1, n.text.len()).unwrap(), hint, n.span)?
@@ -1462,10 +1474,13 @@ fn apply(st: St, n: Name, f: Ty, args: Array[Int], declared: Bool) -> Out {
     st = unify_at(st, param, actual, st.arena[args[i]].span)?
   }
   for (t, end) in descriptors { st = witness(st, res(st, t), end) }
-  for label in labels.sorted() { require_label(st, label, n.span)? }
+  for label in labels.sorted() { st = require_label(st, label, n.span)? }
   match tail {
-    Some(v) => if st.contract || tail != st.allowed.tail {
-      return Err(fail(st, n.span, "SHK-E001", "call requires the effect row '| " + v + "'"))
+    Some(v) => {
+      st = St { performed: st.performed + 1, ..st }
+      if st.contract || tail != st.allowed.tail {
+        return Err(fail(st, n.span, "SHK-E001", "call requires the effect row '| " + v + "'"))
+      }
     },
     None => (),
   }
@@ -1783,6 +1798,8 @@ fn operation(st: St, n: Name, args: Array[Int], handled: Bool) -> Out {
 }
 
 fn handler(st: St, n: Name, t: Ty, args: Array[Int]) -> Out {
+  // The handled effects still happen inside the call (mirrors Stage 0 effects.rs).
+  let st = St { performed: st.performed + 1, ..st }
   let (st, r) = fresh(st)
   let row = Row { tail: Some("e"), ..types.pure() }
   match t {
@@ -1801,9 +1818,10 @@ fn erased(f: ast.Function) -> Bool {
   f.is_lemma || f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" || a.name.text == "lemma" })
 }
 
-fn require_label(st: St, label: String, site: Span) -> Result[Unit, Problem] {
+fn require_label(st: St, label: String, site: Span) -> Result[St, Problem] {
+  let st = St { performed: st.performed + 1, ..st }
   if !st.contract && st.allowed.labels.contains(label) {
-    return Ok(())
+    return Ok(st)
   }
   let fix = if st.contract { "; contracts cannot perform effects" } else if !st.closures.is_empty() {
     "; declare it on the closure: " + (if st.asynchronous { "async fn(...) effects { Async, " } else { "fn(...) effects { " }) + label + " } { ... }"
@@ -2251,7 +2269,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     return Ok((st, Ty.TyNever))
   }
   if n.text == "print" || n.text == "println" || n.text == "eprintln" && sig == None {
-    require_label(st, "Console", n.span)?
+    let st = require_label(st, "Console", n.span)?
     arity(st, n, 1, args.len())?
     let (st, t) = expr(st, args[0])?
     return Ok((st, if t == Ty.TyNever { Ty.TyNever } else { Ty.TyUnit }))
@@ -4062,7 +4080,7 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
     if !st.asynchronous {
       return Err(fail(st, e.span, "SHK-E002", "await requires an async fn"))
     }
-    require_label(st, "Async", e.span)?
+    let st = require_label(st, "Async", e.span)?
     return task(st, v)
   }
   if op == "yield" {
@@ -4158,6 +4176,7 @@ fn task(st: St, v: Int) -> Out {
   match kind_of(st, v) {
     Some(ExprKind.Method(_)) => return expr(st, v),
     Some(ExprKind.Handle(n)) => {
+      let st = St { performed: st.performed + 1, ..st }
       arity(st, n, 2, e.children.len() - 1)?
       let (next, op) = expr(st, e.children[0])?
       match op {
@@ -4181,6 +4200,7 @@ fn task(st: St, v: Int) -> Out {
         return Ok((st, Ty.TyResult(r, Ty.TyString)))
       }
       if n.text == "Console.capture" || n.text == "Console.handle" {
+        let st = St { performed: st.performed + 1, ..st }
         let capture = n.text == "Console.capture"
         arity(st, n, if capture { 1 } else { 2 }, args.len())?
         let inner = Row { labels: st.allowed.labels.push("Console"), ..st.allowed }
@@ -4195,7 +4215,7 @@ fn task(st: St, v: Int) -> Out {
       }
       if n.text == "Http.while_open" {
         arity(st, n, 2, args.len())?
-        require_label(st, "Network", n.span)?
+        let st = require_label(st, "Network", n.span)?
         let (st, _) = expect(st, args[0], types.named("HttpServer", []))?
         let (st, r) = task(st, args[1])?
         return Ok((st, Ty.TyResult(r, Ty.TyString)))
@@ -4258,8 +4278,8 @@ fn task(st: St, v: Int) -> Out {
         let (st, worker) = hinted(st, args[2], callback)?
         match worker {
           Ty.TyFn(ps, r, row) if ps.len() == 1 => {
-            let st = unify_at(st, ps[0], item, st.arena[args[0]].span)?
-            for label in row.labels { require_label(st, label, n.span)? }
+            let mut st = unify_at(st, ps[0], item, st.arena[args[0]].span)?
+            for label in row.labels { st = require_label(st, label, n.span)? }
             let messages = st.messages.push((st.arena[args[0]].span, item, "Task")).push((st.arena[args[2]].span, r, "Task"))
             return Ok((St { messages, ..st }, Ty.TyArray(res(st, r))))
           },
@@ -4401,7 +4421,7 @@ fn task(st: St, v: Int) -> Out {
         return Ok((St { masked: st.masked, allowed: outer, ..next }, t))
       }
       if ["Db.query", "Db.query_in", "Db.execute", "Db.execute_in"].contains(n.text) {
-        if !st.masked.contains("Db") { require_label(st, "Database", n.span)? }
+        let st = if !st.masked.contains("Db") { require_label(st, "Database", n.span)? } else { St { performed: st.performed + 1, ..st } }
         let (st, input) = fresh(st)
         let (st, row) = fresh(st)
         let database = if n.text.ends_with("_in") { types.named("DbTransaction", []) } else { Ty.TyString }
@@ -4410,9 +4430,9 @@ fn task(st: St, v: Int) -> Out {
         let result = if n.text.starts_with("Db.query") { Ty.TyArray(row) } else { Ty.TyInt }
         return apply(st, n, types.function([database, Ty.TyString, input], Ty.TyResult(result, Ty.TyString)), args, false)
       }
-      if n.text.starts_with("Ai.") { require_label(st, "LLM", n.span)? }
+      let st = if n.text.starts_with("Ai.") { require_label(st, "LLM", n.span)? } else { st }
       if n.text == "Udp.send_to" || n.text == "Tcp.send" || n.text == "WebSocket.send" {
-        require_label(st, "Network", n.span)?
+        let st = require_label(st, "Network", n.span)?
         let udp = n.text == "Udp.send_to"
         arity(st, n, if udp { 3 } else { 2 }, args.len())?
         let socket = if udp { "UdpSocket" } else if n.text == "Tcp.send" { "TcpStream" } else { "WebSocket" }
@@ -4425,14 +4445,14 @@ fn task(st: St, v: Int) -> Out {
       }
       if n.text == "Tcp.close" && args.len() == 1 {
         // A stream or a listener (ADR 0377).
-        require_label(st, "Network", n.span)?
+        let st = require_label(st, "Network", n.span)?
         let (next, t) = expr(st, args[0])?
         let listener = types.named("TcpListener", [])
         let next = if [listener, Ty.TyNever].contains(res(next, t)) { next } else { unify_at(next, types.named("TcpStream", []), t, next.arena[args[0]].span)? }
         return Ok((next, Ty.TyResult(Ty.TyUnit, Ty.TyString)))
       }
       if ["Ai.generate", "Ai.chat", "Ai.tool", "Rpc.call", "Rpc.call_json"].contains(n.text) {
-        require_label(st, "Network", n.span)?
+        let st = require_label(st, "Network", n.span)?
         let (st, data) = fresh(st)
         let (st, input) = fresh(st)
         let ps = match n.text {
@@ -4454,7 +4474,7 @@ fn task(st: St, v: Int) -> Out {
         let mut st = st
         let mut ps = [Ty.TyString]
         if n.text.starts_with("Wit.") {
-          require_label(st, "Unsafe", n.span)?
+          st = require_label(st, "Unsafe", n.span)?
           if args.len() < 2 || args.len() > 66 {
             return Err(fail(st, n.span, "SHK-T002", "expected WIT world, function and up to 64 arguments"))
           }
@@ -4468,7 +4488,7 @@ fn task(st: St, v: Int) -> Out {
             st = St { conversions: st.conversions.push((n, data, true)), ..st }
           }
         } else {
-          require_label(st, "Database", n.span)?
+          st = require_label(st, "Database", n.span)?
           let ints = Ty.TyArray(Ty.TyInt)
           if n.text.ends_with("_params") {
             let (next, input) = fresh(st)
@@ -4483,7 +4503,7 @@ fn task(st: St, v: Int) -> Out {
         return apply(st, n, types.function(ps, Ty.TyResult(out, Ty.TyString)), args, false)
       }
       if n.text == "Cli.exit" || n.text == "Process.exit" {
-        require_label(st, if n.text == "Cli.exit" { "Console" } else { "Process" }, n.span)?
+        let st = require_label(st, if n.text == "Cli.exit" { "Console" } else { "Process" }, n.span)?
         return apply(st, n, types.function([Ty.TyInt], Ty.TyUnit), args, true)
       }
       if stream_operation(n.text).1 != 0 {
@@ -4491,12 +4511,12 @@ fn task(st: St, v: Int) -> Out {
       }
       if n.text == "Fs.lines" && args.len() == 2 {
         // The encoding names of a line stream.
-        require_label(st, "FileSystem", n.span)?
+        let st = require_label(st, "FileSystem", n.span)?
         return apply(st, n, types.function([Ty.TyString, Ty.TyString], Ty.TyResult(types.named("FileLines", []), Ty.TyString)), args, true)
       }
       if st.caller.starts_with("shikiNativeCodec") {
         if let Some(Ty.TyFn(ps, result, _)) = wire_signature(n.text) {
-          require_label(st, "Network", n.span)?
+          let st = require_label(st, "Network", n.span)?
           return apply(st, n, types.function(ps, Ty.TyResult(result, Ty.TyString)), args, true)
         }
       }
@@ -4505,7 +4525,7 @@ fn task(st: St, v: Int) -> Out {
           // These take an optional size.
           let sized = args.len() != 1 && ["Tcp.recv", "Tcp.recv_binary", "Tcp.recv_text", "Udp.recv_from"].contains(n.text)
           let params = if sized { required.push(Ty.TyInt) } else { required }
-          if !st.masked.contains(n.text) && !(n.text.starts_with("Db.") && st.masked.contains("Db")) { require_label(st, label, n.span)? }
+          let st = if !st.masked.contains(n.text) && !(n.text.starts_with("Db.") && st.masked.contains("Db")) { require_label(st, label, n.span)? } else { St { performed: st.performed + 1, ..st } }
           return apply(st, n, types.function(params, Ty.TyResult(result, Ty.TyString)), args, true)
         },
         _ => (),
@@ -5919,7 +5939,12 @@ fn statement(st: St, id: Int, stmt: Statement) -> Out {
       Ok((st, t))
     },
     Statement.Assign(op) => assign(st, e, op),
-    Statement.Discard => expr(st, c[0]),
+    Statement.Discard => {
+      let before = st.performed
+      let (st, ty) = expr(st, c[0])?
+      let st = if st.performed == before { discarded(st, c[0], ty) } else { st }
+      Ok((st, ty))
+    },
     Statement.Assert => {
       let (next, t) = expect(St { asserting: true, ..st }, c[0], Ty.TyBool)?
       Ok((St { asserting: st.asserting, ..next }, t))
@@ -6344,7 +6369,171 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
     }
     moves.check(st.affine, st.g, sig, types_out, st.defs)?
   }
-  Ok(St { types: types_out, keys: [], comparisons: [], pending: [], copied: [], methods: [], messages: [], ..st })
+  if !st.discards.is_empty() {
+    return Err(st.discards[0])
+  }
+  let mut all_holes = st.all_holes
+  for h in st.holes {
+    all_holes = all_holes.push(Hole { ty: res(st, h.ty), ..h })
+  }
+  Ok(St { types: types_out, all_holes, holes: [], discards: [], keys: [], comparisons: [], pending: [], copied: [], methods: [], messages: [], ..st })
+}
+
+// Discarded values of expressions without effects (ADR 0122, SHK-T015).
+fn pending_type_at(st: St, s: Span) -> Option[Ty] {
+  let target = loc(st, s)
+  let mut i = st.pending.len()
+  while i > 0 {
+    i -= 1
+    if st.pending[i].0 == target {
+      return Some(res(st, st.pending[i].1))
+    }
+  }
+  None
+}
+
+fn diverges_or_assigns(arena: Array[Expr], id: Int) -> Bool {
+  let mut stack = [id]
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let cur = stack[last]
+    stack = stack[0..<last]
+    let e = arena[cur]
+    match e.kind {
+      Syntax.Expr(ExprKind.Return) | Syntax.Expr(ExprKind.Break) | Syntax.Expr(ExprKind.Continue) | Syntax.Expr(ExprKind.LabeledExit(_, _)) | Syntax.Expr(ExprKind.While(_)) | Syntax.Expr(ExprKind.For(_)) | Syntax.Expr(ExprKind.Loop(_)) => return true,
+      Syntax.Expr(ExprKind.Unary(op)) if ["await", "yield", "defer", "errdefer"].contains(op) => return true,
+      Syntax.Stmt(Statement.Assign(_)) | Syntax.Stmt(Statement.Assert) | Syntax.Stmt(Statement.Defer(_)) | Syntax.Stmt(Statement.Yield) => return true,
+      _ => (),
+    }
+    for child in e.children { stack = stack.push(child) }
+  }
+  false
+}
+
+fn controls_or_traps(arena: Array[Expr], id: Int) -> Bool {
+  let mut stack = [id]
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let cur = stack[last]
+    stack = stack[0..<last]
+    let e = arena[cur]
+    match e.kind {
+      Syntax.Expr(ExprKind.Try) | Syntax.Expr(ExprKind.Index) => return true,
+      Syntax.Expr(ExprKind.Return) | Syntax.Expr(ExprKind.Break) | Syntax.Expr(ExprKind.Continue) | Syntax.Expr(ExprKind.LabeledExit(_, _)) | Syntax.Expr(ExprKind.While(_)) | Syntax.Expr(ExprKind.For(_)) | Syntax.Expr(ExprKind.Loop(_)) => return true,
+      Syntax.Expr(ExprKind.Unary(op)) if ["await", "yield", "defer", "errdefer"].contains(op) => return true,
+      Syntax.Stmt(Statement.Assign(_)) | Syntax.Stmt(Statement.Assert) | Syntax.Stmt(Statement.Defer(_)) | Syntax.Stmt(Statement.Yield) => return true,
+      Syntax.Expr(ExprKind.Binary(op)) if (op == "/" || op == "%") && e.children.len() >= 2 => {
+        match arena[e.children[1]].kind {
+          Syntax.Expr(ExprKind.Lit(_)) => (),
+          _ => return true,
+        }
+      },
+      Syntax.Expr(ExprKind.Method(m)) if ["unwrap", "expect", "unwrap_err", "expect_err"].contains(m.text) => return true,
+      _ => (),
+    }
+    for child in e.children { stack = stack.push(child) }
+  }
+  false
+}
+
+fn consumes_affine(st: St, id: Int) -> Bool {
+  if st.affine.affine.is_empty() {
+    return false
+  }
+  let mut stack = [id]
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let cur = stack[last]
+    stack = stack[0..<last]
+    let e = st.arena[cur]
+    if let Some(t) = pending_type_at(st, e.span) {
+      if moves.is_affine(st.affine, t) {
+        return true
+      }
+    }
+    for child in e.children { stack = stack.push(child) }
+  }
+  false
+}
+
+fn is_standard_trait(name: String) -> Bool {
+  ["Eq", "Hash", "Ord", "Display", "Default", "From", "TryFrom", "Parse", "Iterator", "IntoIterator", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Index", "Error", "Codec"].contains(name)
+}
+
+fn discarded(st: St, id: Int, ty: Ty) -> St {
+  let ty = res(st, ty)
+  match ty {
+    Ty.TyUnit | Ty.TyNever | Ty.TyVar(_) => return st,
+    _ => (),
+  }
+  let e = st.arena[id]
+  if e.span.start >= 2147483648 || st.erased_body || st.contract || consumes_affine(st, id) {
+    return st
+  }
+  let mut receiver_ty: Option[Ty] = None
+  let mut declared = false
+  let mut method_name = ""
+  let mut receiver_id = -1
+  if let Syntax.Expr(ExprKind.Method(m)) = e.kind {
+    method_name = m.text
+    receiver_id = e.children[0]
+    receiver_ty = pending_type_at(st, st.arena[receiver_id].span)
+    declared = match receiver_ty {
+      Some(Ty.TyNamed(record, _)) => st.g.methods.get(record).is_some_and(fn(ms: Map[String, FnSig]) { ms.contains_key(m.text) }) || st.g.records.get(record).is_some_and(fn(r: resolve.Record) { r.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == m.text }) }),
+      Some(Ty.TyParam(_)) | Some(Ty.TyDyn(_)) | None => true,
+      _ => false,
+    }
+    if !declared {
+      if let Some(rty) = receiver_ty {
+        if let Some(trs) = st.g.declaring.get(m.text) {
+          for (home, tr) in trs {
+            let q = st.g.modules[home].prefix + tr.name.text
+            if !is_standard_trait(tr.name.text) && implemented(st, rty, q) {
+              declared = true
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+  let same_type_pure_method = method_name != "" && !declared && !["unwrap", "expect", "unwrap_err", "expect_err"].contains(method_name) && receiver_ty == Some(ty)
+  if same_type_pure_method {
+    if diverges_or_assigns(st.arena, id) {
+      return st
+    }
+  } else if controls_or_traps(st.arena, id) {
+    return st
+  }
+  let shown = types.show(ty)
+  let message = match e.kind {
+    Syntax.Expr(ExprKind.Call(n)) => {
+      if find_local(st, n.text).is_some() || st.g.functions.contains_key(resolve.value_name(st.g, st.m, n.text)) || resolve.effect_of(st.g, st.m, n.text).is_some() {
+        return st
+      }
+      "this expression has no effect: its value of type " + shown + " is discarded; use the value, or write `let _ = ...` to discard it"
+    },
+    Syntax.Expr(ExprKind.Apply) | Syntax.Expr(ExprKind.Perform(_)) | Syntax.Expr(ExprKind.Handle(_)) => return st,
+    Syntax.Expr(ExprKind.Method(m)) => {
+      if declared {
+        return st
+      }
+      match kind_of(st, receiver_id) {
+        Some(ExprKind.Var(n)) if receiver_ty == Some(ty) => {
+          let mutable = match find_local(st, n.text) { Some(idx) => st.locals[idx].mutable, None => false }
+          let fix = if mutable {
+            "write `" + n.text + " = " + n.text + "." + m.text + "(...)` to keep it"
+          } else {
+            "declare `let mut " + n.text + "` and write `" + n.text + " = " + n.text + "." + m.text + "(...)` to keep it"
+          }
+          "the result of " + n.text + "." + m.text + "(...) is discarded: " + m.text + " returns a new " + shown + " and does not change " + n.text + "; " + fix
+        },
+        _ => "the result of ." + m.text + "(...) is discarded: it returns a value of type " + shown + " and has no effect; use the value, or write `let _ = ...` to discard it",
+      }
+    },
+    _ => "this expression has no effect: its value of type " + shown + " is discarded; use the value, or write `let _ = ...` to discard it",
+  }
+  St { discards: st.discards.push(fail(st, e.span, "SHK-T015", message)), ..st }
 }
 
 // Check each called method again with the parameters that have an affine
@@ -6427,7 +6616,7 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let m = sig.home
   let md = st.g.modules[m]
   let f = sig.function
-  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], methods: [], messages: [], pending: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
+  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], methods: [], messages: [], pending: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
   let decl_row = Row { callback: sig.asynchronous && sig.name != md.prefix + f.signature.name.text, ..sig.row }
   let st = St { types: st.types.insert(resolve.packed(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
   let st = define(st, sig.decl, sig.decl)
@@ -6514,7 +6703,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
 // complete, previously successful module tables can skip body inference.
 pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
-  let mut st = St { lenient, problems: [], pattern_types: Map.new(), associated: Map.new(), calls: [], coercions: Map.new(), g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine: moves.rules(g)?, copied: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
+  let mut st = St { lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), calls: [], coercions: Map.new(), g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine: moves.rules(g)?, copied: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
@@ -6621,6 +6810,28 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
     }
   }
   if let Err(p) = obligations(st) {
+    if !lenient {
+      return Err(p)
+    }
+    problems = problems.push(p)
+  }
+  if hits.is_empty() {
+    if let Err(p) = no_alloc.check(g, st.types, st.defs, st.coercions) {
+      if !lenient {
+        return Err(p)
+      }
+      problems = problems.push(p)
+    }
+    if let Err(p) = local_check.check(g, st.types, st.defs) {
+      if !lenient {
+        return Err(p)
+      }
+      problems = problems.push(p)
+    }
+  }
+  if !st.all_holes.is_empty() {
+    let h = st.all_holes[0]
+    let p = resolve.problem("SHK-H001", h.at, "unfilled hole ?" + h.name + " expects " + types.show(h.ty))
     if !lenient {
       return Err(p)
     }
