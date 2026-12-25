@@ -40,6 +40,8 @@ pub fn takes_value(flag: &str) -> bool {
             | "--certificate"
             | "--suite"
             | "--compiler-host"
+            | "-p"
+            | "--package"
     )
 }
 

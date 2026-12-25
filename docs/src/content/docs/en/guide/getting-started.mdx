@@ -112,7 +112,13 @@ shiki lock --registry ./store
 shiki run --locked
 shiki run --offline
 shiki sbom --offline
+
+# Multi-package workspace batch execution ([workspace] members = [...])
+shiki check --workspace --locked --offline
+shiki test -p core-lib -p cli-app
 ```
+
+For multi-package repositories, define `[workspace]` (`members = ["libs/core-lib", "apps/cli-app"]`) in the root `shiki.toml` and pass `--workspace` or `-p <member>` to `fmt`, `check`, `lint`, `test`, `doc`, or `build`. Each member keeps its own independent `shiki.lock`, executes in deterministic topological order, and reports cross-member external dependency version drift (see [Workspace Batch Execution](../../next/packages/#workspace-batch-execution-workspace)).
 
 ## Module Layout & Visibility (`pub` / `pub(pkg)` / private)
 

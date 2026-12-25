@@ -512,7 +512,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             "--no-dbg" | "--locked" | "--sourcemap" | "-o" | "--filter" | "--timeout-ms"
             | "--cc" | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix"
             | "--iterations" | "--warmup" | "--baseline" => (),
-            "--suite" | "--all" | "--watch" => return None,
+            "--suite" | "--all" | "--watch" | "--workspace" | "-p" | "--package" => return None,
             // Stage 2 compiles for both auto and core. Commands without a
             // pipeline still need the host's usage error.
             "--pipeline" if routed => (),
@@ -560,6 +560,14 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         && Path::new(path).is_dir()
         && !Path::new(path).join("shiki.toml").exists()
     {
+        return None;
+    }
+    if Path::new(path).is_dir()
+        && crate::package::workspace::is_virtual_workspace_dir(Path::new(path))
+    {
+        return None;
+    }
+    if entry.is_none() && crate::package::workspace::is_in_virtual_workspace(None) {
         return None;
     }
     // Native builds always use the Stage 2 package driver. Some run and

@@ -120,7 +120,13 @@ shiki lock --registry ./store
 shiki run --locked
 shiki run --offline
 shiki sbom --offline
+
+# 複数パッケージのワークスペース一括実行（[workspace] members = [...]）
+shiki check --workspace --locked --offline
+shiki test -p core-lib -p cli-app
 ```
+
+複数パッケージを管理する場合はルート `shiki.toml` に `[workspace]`（`members = ["libs/core-lib", "apps/cli-app"]`）を記述し、`fmt`・`check`・`lint`・`test`・`doc`・`build` で `--workspace` / `-p <member>` を利用できます。各メンバーは独立した `shiki.lock` を保持し、依存順の決定的な順序で実行され、メンバー間で外部依存のバージョンや Git コミットにずれがある場合は警告が表示されます（詳細: [ローカルパッケージ](../../next/packages/#ワークスペース一括実行workspace)）。
 
 ## モジュール構成と可視性（`pub` / `pub(pkg)` / 非公開）
 

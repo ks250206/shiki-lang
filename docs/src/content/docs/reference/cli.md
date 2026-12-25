@@ -76,6 +76,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki compat` | [Edition 2026 の文法と標準メソッド](../compatibility/)を JSON に出力 |
 | `shiki compat --against edition.json` | 保存した基準との互換性を確認 |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
+| `shiki <fmt\|check\|lint\|test\|doc\|build> [--workspace \| -p NAME]` | `[workspace]` のメンバーを依存順の決定的な順序で一括実行（各メンバーの `shiki.lock` を独立解決し、外部依存のバージョンずれを警告） |
 | `shiki test tests/` / `shiki check tests/` | `shiki.toml` のないディレクトリでは、その下のすべての `.shiki` ファイルを相対パスのモジュール（`account/deposit.shiki` は `account.deposit`）として検査・テスト。`run` はファイルの指定が必要 |
 | `shiki fmt file.shiki` | ファイルを整形して上書き |
 | `shiki fmt --check src` | ファイルを変更せず、整形が必要なら終了コード 1 |

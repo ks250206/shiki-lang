@@ -1091,6 +1091,43 @@ pub(super) fn check_registry(
     Ok((perms, dedup_warnings(warnings)))
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ExternalPin {
+    pub name: String,
+    pub version: String,
+    pub source: String,
+    pub sha256: String,
+    pub git: Option<String>,
+    pub rev: Option<String>,
+    pub subdir: Option<String>,
+}
+
+/// Read resolved external (`registry` / `git`) pins from a member's `shiki.lock`,
+/// returning `None` if no valid schema-1 lockfile is present.
+pub(super) fn read_external_pins(member_dir: &Path) -> Option<Vec<ExternalPin>> {
+    let lock_path = member_dir.join("shiki.lock");
+    if !lock_path.is_file() {
+        return None;
+    }
+    let lock = Lock::read(&lock_path).ok()?;
+    Some(
+        lock.packages
+            .into_iter()
+            .skip(1)
+            .filter(|p| matches!(p.source.as_str(), "registry" | "git"))
+            .map(|p| ExternalPin {
+                name: p.name,
+                version: p.version,
+                source: p.source,
+                sha256: p.sha256,
+                git: p.git,
+                rev: p.rev,
+                subdir: p.subdir,
+            })
+            .collect(),
+    )
+}
+
 pub fn open(dir: Option<&Path>) -> Result<Project> {
     resolve(dir, &Options::default(), "check")
 }

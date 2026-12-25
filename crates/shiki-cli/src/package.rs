@@ -5,6 +5,7 @@ mod git;
 mod graph;
 mod manifest;
 mod mirror;
+pub mod workspace;
 use super::Project;
 pub use graph::{LOCK_SCHEMA, Options, open, resolve, resolve_file};
 pub use manifest::{LintConfig, LintSeverity, ManifestWarning, dedup_warnings, emit_warnings};
@@ -268,7 +269,13 @@ fn parse_manifest(
     let package = doc
         .get("package")
         .and_then(Item::as_table_like)
-        .ok_or_else(|| invalid("missing [package]"))?;
+        .ok_or_else(|| {
+            if doc.get("workspace").is_some() {
+                invalid("virtual workspace manifest has no [package]; use --workspace or -p <member> with fmt, check, lint, test, doc, or build, or run from a member directory")
+            } else {
+                invalid("missing [package]")
+            }
+        })?;
     if !package
         .get("name")
         .and_then(Item::as_str)

@@ -71,6 +71,8 @@ mod tooling;
 mod webformat_shiki;
 #[path = "wit_bindings.rs"]
 mod wit_bindings;
+#[path = "workspace_batch.rs"]
+mod workspace_batch;
 
 #[test]
 fn every_test_file_is_registered() {

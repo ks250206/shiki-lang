@@ -29,9 +29,13 @@ versoin = "0.2.0"
 
 [workspace]
 members = ["sub"]
+bogus = 1
 
 [dev-dependencies]
 helper = "0.1"
+
+[unknown-section]
+extra = 1
 
 [build]
 debug_trace = false
@@ -63,9 +67,20 @@ SHK-W999 = "allow"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("shiki.toml"), "{stderr}");
-    assert!(stderr.contains("unknown section [workspace]"), "{stderr}");
+    assert!(
+        !stderr.contains("unknown section [workspace]"),
+        "[workspace] is now a known section: {stderr}"
+    );
+    assert!(
+        stderr.contains("unknown key 'bogus' in [workspace]"),
+        "{stderr}"
+    );
     assert!(
         stderr.contains("unknown section [dev-dependencies]"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("unknown section [unknown-section]"),
         "{stderr}"
     );
     assert!(
@@ -427,7 +442,7 @@ fn json_format_stderr_is_not_corrupted_by_manifest_warnings() {
     fs::create_dir_all(app.join("src")).unwrap();
     fs::write(
         app.join("shiki.toml"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[workspace]\nmembers = [\"a\"]\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dev-dependencies]\nhelper = \"0.1\"\n",
     )
     .unwrap();
     fs::write(

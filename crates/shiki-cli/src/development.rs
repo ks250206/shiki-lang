@@ -26,6 +26,9 @@ struct Options {
     policy: Option<String>,
     filter: Option<String>,
     seed: Option<u64>,
+    workspace: bool,
+    packages: Vec<String>,
+    pkg_opts: package::Options,
 }
 fn number(s: Option<String>, limit: usize) -> Option<usize> {
     s?.parse().ok().filter(|n| (1..=limit).contains(n))
@@ -82,6 +85,41 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
                 o.arrays = true
             }
             "--fix" if cmd == "lint" && !o.fix => o.fix = true,
+            "--workspace" if matches!(cmd, "lint" | "doc") => o.workspace = true,
+            "-p" | "--package" if matches!(cmd, "lint" | "doc") => {
+                let raw = args.next()?;
+                let names = package::workspace::parse_package_selector(&raw).ok()?;
+                o.packages.extend(names);
+            }
+            s if matches!(cmd, "lint" | "doc")
+                && (s.starts_with("--package=") || s.starts_with("-p=")) =>
+            {
+                let raw = s.split_once('=').unwrap().1;
+                let names = package::workspace::parse_package_selector(raw).ok()?;
+                o.packages.extend(names);
+            }
+            "--locked" if matches!(cmd, "lint" | "doc") && !o.pkg_opts.locked => {
+                o.pkg_opts.locked = true;
+            }
+            "--offline" if matches!(cmd, "lint" | "doc") && !o.pkg_opts.offline => {
+                o.pkg_opts.offline = true;
+            }
+            "--registry" if matches!(cmd, "lint" | "doc") && o.pkg_opts.registry.is_none() => {
+                let path = args
+                    .next()
+                    .filter(|p| !p.is_empty() && !p.starts_with('-'))?;
+                o.pkg_opts.registry = Some(PathBuf::from(path));
+            }
+            s if matches!(cmd, "lint" | "doc")
+                && s.starts_with("--registry=")
+                && o.pkg_opts.registry.is_none() =>
+            {
+                let path = s.strip_prefix("--registry=").unwrap();
+                if path.is_empty() || path.starts_with('-') {
+                    return None;
+                }
+                o.pkg_opts.registry = Some(PathBuf::from(path));
+            }
             "--iterations" if matches!(cmd, "bench" | "fuzz") && o.iterations.is_none() => {
                 o.iterations = Some(number(args.next(), 10000)?)
             }
@@ -111,9 +149,15 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
 
 pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let cmd = args.next().unwrap();
-    let Some(opts) = options(&cmd, args) else {
-        return usage();
+    let mut opts = match options(&cmd, args) {
+        Some(opts) => opts,
+        None => return usage(),
     };
+    if opts.pkg_opts.registry.is_none() && !opts.pkg_opts.offline {
+        opts.pkg_opts.registry = env::var_os("SHIKI_REGISTRY")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+    }
     if let Some(path) = &opts.policy {
         if opts.targets.as_deref() != Some("wasip2")
             && (opts.targets.as_deref() != Some("wasm") || crate::frontend::primary() != "stage2")
@@ -163,6 +207,30 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if matches!(cmd.as_str(), "lint" | "doc") {
+        let explicit_ws = opts.workspace || !opts.packages.is_empty();
+        if explicit_ws {
+            if let Some(path) = opts.file.as_deref()
+                && !Path::new(path).is_dir()
+            {
+                return usage_error_maybe_json(
+                    "--workspace and -p/--package cannot be combined with a file path",
+                    opts.json,
+                );
+            }
+            return run_workspace_dev(&cmd, &opts, true);
+        }
+        let implicit_ws = match opts.file.as_deref() {
+            None => package::workspace::is_in_virtual_workspace(None),
+            Some(dir) if Path::new(dir).is_dir() => {
+                package::workspace::is_virtual_workspace_dir(Path::new(dir))
+            }
+            _ => false,
+        };
+        if implicit_ws {
+            return run_workspace_dev(&cmd, &opts, false);
+        }
+    }
     // lint and doc cover every module: all files of a plain directory, or
     // the entry and the other modules under a package's src/.
     let projects = match opts.file.as_deref() {
@@ -191,12 +259,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
             if cmd == "lint"
                 && let Some(root) = owning_package_dir(Path::new(path))
             {
-                match package::resolve_file(
-                    &root,
-                    Path::new(path),
-                    &package::Options::default(),
-                    "lint",
-                ) {
+                match package::resolve_file(&root, Path::new(path), &opts.pkg_opts, "lint") {
                     Ok(project) => vec![project],
                     Err(e) => return package_error(e, opts.json),
                 }
@@ -204,7 +267,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
                 vec![Project::file(path)]
             }
         }
-        path if matches!(cmd.as_str(), "lint" | "doc") => match modules(path) {
+        path if matches!(cmd.as_str(), "lint" | "doc") => match modules(path, &opts.pkg_opts) {
             Ok(projects) => projects,
             Err(e) => return package_error(e, opts.json),
         },
@@ -283,8 +346,242 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     status
 }
 
+fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
+    let ws_root = match package::workspace::find_root(opts.file.as_deref().map(Path::new)) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            let msg = if explicit_ws {
+                "no [workspace] found in shiki.toml; --workspace and -p/--package require a workspace"
+            } else {
+                "no [workspace] found in shiki.toml"
+            };
+            return usage_error_maybe_json(msg, opts.json);
+        }
+        Err(e) => return package_error(e, opts.json),
+    };
+    let ws = match package::workspace::Workspace::load(&ws_root) {
+        Ok(ws) => ws,
+        Err(e) => return package_error(e, opts.json),
+    };
+    let selected = match ws.select(&opts.packages) {
+        Ok(selected) => selected,
+        Err(msg) => return usage_error_maybe_json(&msg, opts.json),
+    };
+    let drifts = ws.version_drift();
+    let mut seen_warnings: HashSet<package::ManifestWarning> = HashSet::new();
+    if !opts.json {
+        for w in &ws.warnings {
+            if seen_warnings.insert(w.clone()) {
+                eprintln!("{}", w.display_line());
+            }
+        }
+        package::workspace::emit_version_drift(&drifts, false);
+    }
+
+    let mut member_json: Vec<serde_json::Value> = Vec::new();
+    let mut all_lint_files: Vec<serde_json::Value> = Vec::new();
+    let mut combined_docs = Docs::default();
+    let mut failed_members: Vec<String> = Vec::new();
+
+    for member in selected {
+        if !opts.json {
+            eprintln!("==> workspace {cmd}: {} ({})", member.name, member.rel_path);
+        }
+        let dir_str = member.dir.to_string_lossy().into_owned();
+        let projects = match modules(Some(&dir_str), &opts.pkg_opts) {
+            Ok(projects) => projects,
+            Err(e) => {
+                let err_msg = e.message.clone();
+                if !opts.json {
+                    let _ = package_error(e, false);
+                }
+                failed_members.push(member.name.clone());
+                if opts.json {
+                    if cmd == "lint" {
+                        member_json.push(json!({
+                            "name": member.name,
+                            "path": member.rel_path,
+                            "status": "failed",
+                            "error": err_msg,
+                            "files": [],
+                        }));
+                    } else {
+                        member_json.push(json!({
+                            "name": member.name,
+                            "path": member.rel_path,
+                            "status": "failed",
+                            "error": err_msg,
+                            "functions": [],
+                            "types": [],
+                            "constants": [],
+                            "theorems": [],
+                            "reexports": [],
+                        }));
+                    }
+                }
+                continue;
+            }
+        };
+        if !opts.json {
+            for w in package::dedup_warnings(projects.iter().flat_map(|p| p.warnings.clone())) {
+                if seen_warnings.insert(w.clone()) {
+                    eprintln!("{}", w.display_line());
+                }
+            }
+        }
+        let several = projects.len() > 1;
+        let mut member_lint_reports = Vec::new();
+        let mut member_docs = Docs::default();
+        let mut member_ok = true;
+        let mut member_error: Option<String> = None;
+
+        for project in &projects {
+            let mut sources = vec![(project.entry.display().to_string(), String::new())];
+            let result = read_entry(project).and_then(|original| {
+                let program = load_entry(project, &mut sources, false, original.clone(), None)?;
+                let checked = shiki_interpreter::check(&program)?;
+                let src = &sources[0].1;
+                match cmd {
+                    "lint" => lint(
+                        project,
+                        (src, &original),
+                        &program,
+                        &checked,
+                        opts,
+                        opts.json.then_some(&mut member_lint_reports),
+                    ),
+                    "doc" => {
+                        let module = several.then(|| module_name(project));
+                        member_docs.add(src, &program, &checked, module);
+                        member_docs.reexports(
+                            &sources,
+                            &program,
+                            several.then(|| module_name(project)),
+                        );
+                        Ok(true)
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            match result {
+                Ok(true) => {}
+                Ok(false) => member_ok = false,
+                Err(mut e) => {
+                    e.message = project.user_names(&e.message);
+                    let (path, src) = &sources[e.span.file];
+                    member_ok = false;
+                    if cmd == "lint" && opts.json {
+                        let lines = super::Lines::new(src);
+                        let mut entry = warning(&lines, e.span, e.code, e.message);
+                        entry["severity"] = json!("error");
+                        member_lint_reports.push(json!({
+                            "path": path,
+                            "diagnostics": [entry],
+                            "suppressed": [],
+                        }));
+                    } else if cmd == "doc" && opts.json {
+                        member_error = Some(format!("{path}: {}: {}", e.code, e.message));
+                    } else {
+                        let _ = report(path, src, e, opts.json);
+                    }
+                }
+            }
+        }
+        if !member_ok {
+            failed_members.push(member.name.clone());
+        }
+        if cmd == "lint" && opts.json {
+            all_lint_files.extend(member_lint_reports.iter().cloned());
+            member_json.push(json!({
+                "name": member.name,
+                "path": member.rel_path,
+                "status": if member_ok { "ok" } else { "failed" },
+                "files": member_lint_reports,
+            }));
+        } else if cmd == "doc" {
+            if !opts.json {
+                combined_docs.markdown.push(format!(
+                    "# Member `{}` ({})\n",
+                    member.name, member.rel_path
+                ));
+                combined_docs.markdown.extend(member_docs.markdown);
+            } else {
+                let mut obj = json!({
+                    "name": member.name,
+                    "path": member.rel_path,
+                    "status": if member_ok { "ok" } else { "failed" },
+                    "functions": member_docs.functions,
+                    "types": member_docs.types,
+                    "constants": member_docs.constants,
+                    "theorems": member_docs.theorems,
+                    "reexports": member_docs.reexports,
+                });
+                if let Some(err) = member_error {
+                    obj["error"] = json!(err);
+                }
+                member_json.push(obj);
+            }
+            combined_docs.functions.extend(member_docs.functions);
+            combined_docs.types.extend(member_docs.types);
+            combined_docs.constants.extend(member_docs.constants);
+            combined_docs.theorems.extend(member_docs.theorems);
+            combined_docs.reexports.extend(member_docs.reexports);
+        }
+    }
+
+    if opts.json {
+        if cmd == "lint" {
+            println!(
+                "{}",
+                json!({
+                    "schemaVersion": 1,
+                    "workspace": true,
+                    "status": if failed_members.is_empty() { "ok" } else { "failed" },
+                    "members": member_json,
+                    "files": all_lint_files,
+                    "versionDrift": package::workspace::version_drift_json(&drifts),
+                })
+            );
+        } else {
+            println!(
+                "{}",
+                json!({
+                    "schemaVersion": 1,
+                    "workspace": true,
+                    "status": if failed_members.is_empty() { "ok" } else { "failed" },
+                    "members": member_json,
+                    "functions": combined_docs.functions,
+                    "types": combined_docs.types,
+                    "constants": combined_docs.constants,
+                    "theorems": combined_docs.theorems,
+                    "reexports": combined_docs.reexports,
+                    "versionDrift": package::workspace::version_drift_json(&drifts),
+                })
+            );
+        }
+    } else {
+        if cmd == "doc" && failed_members.is_empty() {
+            combined_docs.print(false);
+        }
+        if !failed_members.is_empty() {
+            eprintln!(
+                "error: workspace {cmd} failed for member(s): {}",
+                failed_members.join(", ")
+            );
+        }
+    }
+    if failed_members.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 /// The projects of `lint` and `doc` for a directory argument.
-fn modules(path: Option<&str>) -> Result<Vec<Project>, package::Error> {
+fn modules(
+    path: Option<&str>,
+    pkg_opts: &package::Options,
+) -> Result<Vec<Project>, package::Error> {
     if let Some(dir) = path.map(Path::new)
         && !dir.join("shiki.toml").is_file()
     {
@@ -304,7 +601,7 @@ fn modules(path: Option<&str>) -> Result<Vec<Project>, package::Error> {
                 let template = match cache.get(&root) {
                     Some(p) => p,
                     None => {
-                        let opened = package::open(Some(&root))?;
+                        let opened = package::resolve(Some(&root), pkg_opts, "check")?;
                         cache.insert(root.clone(), opened);
                         &cache[&root]
                     }
@@ -325,7 +622,7 @@ fn modules(path: Option<&str>) -> Result<Vec<Project>, package::Error> {
         }
         return Ok(projects);
     }
-    let project = package::open(path.map(Path::new))?;
+    let project = package::resolve(path.map(Path::new), pkg_opts, "check")?;
     let src = project.packages[0].src.clone();
     let entry = project.entry.clone();
     let packages = project.packages.clone();

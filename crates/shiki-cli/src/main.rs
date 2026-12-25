@@ -389,6 +389,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki compat [--against FILE] [--format json]
        Cache option for check/run/test/build/bench/lsp: --no-cache
        Project options for check/run/test/build/prove/profile/sbom: --locked --offline --registry DIR
+       Workspace options for fmt/check/lint/test/doc/build: --workspace -p|--package NAME
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
        shiki kernel FILE [--emit-certificate | --certificate JSON]
        shiki model MACHINE.json
@@ -408,7 +409,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
 const DIAGNOSTIC_SCHEMA: u32 = 1;
 const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RunInput {
     #[cfg(not(target_family = "wasm"))]
     release: bool,
@@ -430,7 +431,7 @@ enum Trust {
     Solver,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ProofOptions {
     strict: bool,
     terms: bool,
@@ -625,6 +626,10 @@ fn command() -> ExitCode {
     let policy_file: Option<String> = None;
     #[cfg(not(target_family = "wasm"))]
     let mut opts = package::Options::default();
+    #[cfg(not(target_family = "wasm"))]
+    let mut workspace = false;
+    #[cfg(not(target_family = "wasm"))]
+    let mut ws_packages: Vec<String> = Vec::new();
     let mut profile = None;
     let mut proof = ProofOptions::default();
     let mut all = false;
@@ -672,6 +677,26 @@ fn command() -> ExitCode {
                 if positional.first().is_some_and(|cmd| cmd == "add") =>
             {
                 positional.push(arg)
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "--workspace" => workspace = true,
+            #[cfg(not(target_family = "wasm"))]
+            "-p" | "--package" => {
+                let Some(val) = args.next() else {
+                    return usage_error(&format!("missing value for '{arg}'"));
+                };
+                match package::workspace::parse_package_selector(&val) {
+                    Ok(mut names) => ws_packages.append(&mut names),
+                    Err(msg) => return usage_error(&msg),
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            s if s.starts_with("--package=") || s.starts_with("-p=") => {
+                let val = s.split_once('=').unwrap().1;
+                match package::workspace::parse_package_selector(val) {
+                    Ok(mut names) => ws_packages.append(&mut names),
+                    Err(msg) => return usage_error(&msg),
+                }
             }
             #[cfg(not(target_family = "wasm"))]
             "--against" if positional.first().is_some_and(|cmd| cmd == "compat") => {
@@ -992,6 +1017,25 @@ fn command() -> ExitCode {
         }
         positional[0] = "prove".into();
     }
+    #[cfg(not(target_family = "wasm"))]
+    if (workspace || !ws_packages.is_empty())
+        && !matches!(
+            positional.first().map(String::as_str),
+            Some("check" | "test" | "build")
+        )
+    {
+        return usage_error_maybe_json(
+            "--workspace and -p/--package are supported by fmt, check, lint, test, doc, and build",
+            json,
+        );
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if (workspace || !ws_packages.is_empty()) && tests.watch {
+        return usage_error_maybe_json(
+            "--watch is not supported with --workspace or -p/--package",
+            json,
+        );
+    }
     if proof.lean && (!proof.terms || proof.emit || json)
         || proof.terms && proof.trust == Trust::Kernel && timeout.is_some()
         || (proof.trust_set || proof.solvers.is_some()) && !proof.terms
@@ -1201,6 +1245,159 @@ fn command() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     if project_only && rest.first().is_some_and(|file| !Path::new(file).is_dir()) {
         return usage();
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let explicit_ws = workspace || !ws_packages.is_empty();
+        let implicit_ws = !explicit_ws
+            && matches!(*cmd, "check" | "test" | "build")
+            && !tests.watch
+            && match rest {
+                [] => package::workspace::is_in_virtual_workspace(None),
+                [dir] if Path::new(dir).is_dir() => {
+                    package::workspace::is_virtual_workspace_dir(Path::new(dir))
+                }
+                _ => false,
+            };
+        if explicit_ws || implicit_ws {
+            if rest.len() > 1 {
+                return usage();
+            }
+            if let Some(&arg) = rest.first()
+                && !Path::new(arg).is_dir()
+            {
+                return usage_error_maybe_json(
+                    "--workspace and -p/--package cannot be combined with a file path",
+                    json,
+                );
+            }
+            let ws_root = match package::workspace::find_root(rest.first().map(Path::new)) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    return usage_error_maybe_json(
+                        "no [workspace] found in shiki.toml; --workspace and -p/--package require a workspace",
+                        json,
+                    );
+                }
+                Err(e) => return package_error(e, json),
+            };
+            let ws = match package::workspace::Workspace::load(&ws_root) {
+                Ok(ws) => ws,
+                Err(e) => return package_error(e, json),
+            };
+            let selected = match ws.select(&ws_packages) {
+                Ok(selected) => selected,
+                Err(msg) => return usage_error_maybe_json(&msg, json),
+            };
+            if *cmd == "build" && output.is_some() && selected.len() > 1 {
+                return usage_error_maybe_json(
+                    "-o cannot be used when building multiple workspace members; omit -o to write each member to its own target/ directory",
+                    json,
+                );
+            }
+            let drifts = ws.version_drift();
+            let mut seen_warnings = std::collections::HashSet::new();
+            if !json {
+                for w in &ws.warnings {
+                    if seen_warnings.insert(w.clone()) {
+                        eprintln!("{}", w.display_line());
+                    }
+                }
+                package::workspace::emit_version_drift(&drifts, false);
+            }
+            let mut member_results = Vec::new();
+            let mut failed_members = Vec::new();
+            for member in selected {
+                if !json {
+                    eprintln!("==> workspace {cmd}: {} ({})", member.name, member.rel_path);
+                }
+                let dir_str = member.dir.to_string_lossy().into_owned();
+                let project = match open_project(Some(&dir_str), &opts, cmd) {
+                    Ok(project) => project,
+                    Err(e) => {
+                        let err_msg = e.message.clone();
+                        failed_members.push(member.name.clone());
+                        let _ = package_error(e, json);
+                        member_results.push(json!({
+                            "name": member.name,
+                            "path": member.rel_path,
+                            "status": "failed",
+                            "error": err_msg,
+                        }));
+                        continue;
+                    }
+                };
+                if !json {
+                    for w in &project.warnings {
+                        if seen_warnings.insert(w.clone()) {
+                            eprintln!("{}", w.display_line());
+                        }
+                    }
+                }
+                let mut sources = vec![(project.entry.display().to_string(), String::new())];
+                let code = match execute(
+                    cmd,
+                    &project,
+                    &mut sources,
+                    json,
+                    (
+                        target.as_deref(),
+                        bindings.as_deref(),
+                        output.as_deref(),
+                        wit.as_deref().map(|wit| (wit, world.as_deref())),
+                    ),
+                    (
+                        timeout.unwrap_or(5000),
+                        policy_file.as_deref(),
+                        input.clone(),
+                        all,
+                        proof.clone(),
+                        explain,
+                    ),
+                    &tests,
+                ) {
+                    Ok(code) => code,
+                    Err(d) => report_project_diagnostic(&project, &sources, d, json),
+                };
+                if code == ExitCode::SUCCESS {
+                    member_results.push(json!({
+                        "name": member.name,
+                        "path": member.rel_path,
+                        "status": "ok",
+                    }));
+                } else {
+                    failed_members.push(member.name.clone());
+                    member_results.push(json!({
+                        "name": member.name,
+                        "path": member.rel_path,
+                        "status": "failed",
+                    }));
+                }
+            }
+            if json {
+                println!(
+                    "{}",
+                    json!({
+                        "schemaVersion": 1,
+                        "command": cmd,
+                        "workspace": true,
+                        "status": if failed_members.is_empty() { "ok" } else { "failed" },
+                        "members": member_results,
+                        "versionDrift": package::workspace::version_drift_json(&drifts),
+                    })
+                );
+            } else if !failed_members.is_empty() {
+                eprintln!(
+                    "error: workspace {cmd} failed for member(s): {}",
+                    failed_members.join(", ")
+                );
+            }
+            return if failed_members.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
     }
     let project = match rest {
         #[cfg(not(target_family = "wasm"))]
@@ -2037,6 +2234,8 @@ const OPTIONS: &[&str] = &[
     "--lib",
     "--name",
     "--package",
+    "-p",
+    "--workspace",
     "--path",
     "--git",
     "--tag",
@@ -2050,6 +2249,21 @@ fn usage_error(message: &str) -> ExitCode {
     eprintln!("error: {message}");
     eprintln!("run `shiki --help` for usage");
     ExitCode::from(2)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn usage_error_maybe_json(message: &str, json: bool) -> ExitCode {
+    if json {
+        eprintln!(
+            "{}",
+            diagnostic_json(
+                "shiki.toml",
+                &Diagnostic::new("SHK-I004", Span::default(), message),
+            )
+        );
+        return ExitCode::from(2);
+    }
+    usage_error(message)
 }
 
 fn invalid_value(option: &str, value: Option<&str>, values: &[&str]) -> ExitCode {

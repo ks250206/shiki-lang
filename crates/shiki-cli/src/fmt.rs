@@ -148,25 +148,7 @@ fn format_modifiers(source: &str) -> Fallible<String> {
     Ok(format_stage0(&masked)?.replace(&marker, "async"))
 }
 
-fn run(args: &[&str]) -> Result<bool, String> {
-    let check = args.contains(&"--check");
-    let stdout = args.contains(&"--stdout") || args.contains(&"-");
-    let mut paths = vec![];
-    for &arg in args {
-        match arg {
-            "--check" | "--stdout" => continue,
-            "-" => paths.push(PathBuf::from("-")),
-            _ => files(Path::new(arg), &mut paths).map_err(|e| format!("{arg}: {e}"))?,
-        }
-    }
-    if paths.is_empty() {
-        #[cfg(not(target_family = "wasm"))]
-        if args.iter().all(|a| a.starts_with("--")) {
-            let project = crate::package::open(None).map_err(|e| e.message)?;
-            crate::package::emit_warnings(&project.warnings, false);
-            files(&project.packages[0].src, &mut paths).map_err(|e| e.to_string())?;
-        }
-    }
+fn format_paths(mut paths: Vec<PathBuf>, check: bool, stdout: bool) -> Result<bool, String> {
     paths.sort();
     paths.dedup();
     if paths.is_empty() || (stdout && paths.len() != 1) {
@@ -224,15 +206,253 @@ fn run(args: &[&str]) -> Result<bool, String> {
     Ok(!check || clean)
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn collect_member_files(member_dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for sub in ["src", "tests"] {
+        let dir = member_dir.join(sub);
+        if dir.is_dir() && !dir.is_symlink() {
+            files(&dir, out)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run_workspace_fmt(
+    root_dir: Option<&Path>,
+    explicit_ws: bool,
+    packages: &[String],
+    pkg_opts: &crate::package::Options,
+    check: bool,
+) -> ExitCode {
+    let ws_root = match crate::package::workspace::find_root(root_dir) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            if explicit_ws {
+                return super::usage_error(
+                    "no [workspace] found in shiki.toml; --workspace and -p/--package require a workspace",
+                );
+            }
+            return super::usage_error("no [workspace] found in shiki.toml");
+        }
+        Err(e) => return super::package_error(e, false),
+    };
+    let ws = match crate::package::workspace::Workspace::load(&ws_root) {
+        Ok(ws) => ws,
+        Err(e) => return super::package_error(e, false),
+    };
+    let selected = match ws.select(packages) {
+        Ok(selected) => selected,
+        Err(msg) => return super::usage_error(&msg),
+    };
+    let mut seen_warnings = std::collections::HashSet::new();
+    for w in &ws.warnings {
+        if seen_warnings.insert(w.clone()) {
+            eprintln!("{}", w.display_line());
+        }
+    }
+    let drifts = ws.version_drift();
+    crate::package::workspace::emit_version_drift(&drifts, false);
+
+    let mut failed_members = Vec::new();
+    for member in selected {
+        eprintln!("==> workspace fmt: {} ({})", member.name, member.rel_path);
+        if pkg_opts.locked || pkg_opts.offline {
+            match crate::package::resolve(Some(&member.dir), pkg_opts, "check") {
+                Ok(project) => {
+                    for w in project.warnings {
+                        if seen_warnings.insert(w.clone()) {
+                            eprintln!("{}", w.display_line());
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = super::package_error(e, false);
+                    failed_members.push(member.name.clone());
+                    continue;
+                }
+            }
+        }
+        let mut member_paths = Vec::new();
+        if let Err(e) = collect_member_files(&member.dir, &mut member_paths) {
+            eprintln!("error: {}: {e}", member.dir.display());
+            failed_members.push(member.name.clone());
+            continue;
+        }
+        match format_paths(member_paths, check, false) {
+            Ok(true) => {}
+            Ok(false) => failed_members.push(member.name.clone()),
+            Err(e) => {
+                if e.contains(": error[") {
+                    eprintln!("{e}");
+                } else {
+                    eprintln!("error: {e}");
+                }
+                failed_members.push(member.name.clone());
+            }
+        }
+    }
+    if failed_members.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "error: workspace fmt failed for member(s): {}",
+            failed_members.join(", ")
+        );
+        ExitCode::FAILURE
+    }
+}
+
 pub fn command(args: &[String]) -> ExitCode {
-    if args
-        .iter()
-        .any(|a| a.starts_with('-') && !matches!(a.as_str(), "-" | "--stdout" | "--check"))
-        || args.iter().any(|a| a == "--stdout") && args.iter().any(|a| a == "--check")
-    {
+    let mut check = false;
+    let mut stdout = false;
+    let mut stdin_dash = false;
+    #[cfg(not(target_family = "wasm"))]
+    let mut workspace = false;
+    #[cfg(not(target_family = "wasm"))]
+    let mut packages: Vec<String> = Vec::new();
+    #[cfg(not(target_family = "wasm"))]
+    let mut pkg_opts = crate::package::Options::default();
+    let mut positional: Vec<&str> = Vec::new();
+
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--stdout" => stdout = true,
+            "-" => {
+                stdin_dash = true;
+                stdout = true;
+                positional.push("-");
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "--workspace" => workspace = true,
+            #[cfg(not(target_family = "wasm"))]
+            "-p" | "--package" => {
+                let Some(val) = iter.next() else {
+                    return super::usage_error(&format!("missing value for '{arg}'"));
+                };
+                match crate::package::workspace::parse_package_selector(val) {
+                    Ok(mut names) => packages.append(&mut names),
+                    Err(msg) => return super::usage_error(&msg),
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            s if s.starts_with("--package=") || s.starts_with("-p=") => {
+                let val = s.split_once('=').unwrap().1;
+                match crate::package::workspace::parse_package_selector(val) {
+                    Ok(mut names) => packages.append(&mut names),
+                    Err(msg) => return super::usage_error(&msg),
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "--locked" if !pkg_opts.locked => pkg_opts.locked = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--offline" if !pkg_opts.offline => pkg_opts.offline = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--registry" if pkg_opts.registry.is_none() => {
+                let Some(path) = iter.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
+                else {
+                    return super::usage();
+                };
+                pkg_opts.registry = Some(PathBuf::from(path));
+            }
+            #[cfg(not(target_family = "wasm"))]
+            s if s.starts_with("--registry=") && pkg_opts.registry.is_none() => {
+                let path = s.strip_prefix("--registry=").unwrap();
+                if path.is_empty() || path.starts_with('-') {
+                    return super::usage();
+                }
+                pkg_opts.registry = Some(PathBuf::from(path));
+            }
+            s if s.starts_with('-') => return super::usage(),
+            s => positional.push(s),
+        }
+    }
+    if stdout && check {
         return super::usage();
     }
-    match run(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if pkg_opts.registry.is_none() && !pkg_opts.offline {
+            pkg_opts.registry = std::env::var_os("SHIKI_REGISTRY")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+        }
+        let explicit_ws = workspace || !packages.is_empty();
+        if explicit_ws {
+            if stdout || stdin_dash {
+                return super::usage_error(
+                    "--stdout and stdin '-' cannot be used with --workspace or -p/--package",
+                );
+            }
+            if positional.len() > 1 {
+                return super::usage_error(
+                    "at most one workspace directory may be passed with --workspace or -p/--package",
+                );
+            }
+            if let Some(&dir) = positional.first()
+                && !Path::new(dir).is_dir()
+            {
+                return super::usage_error(
+                    "--workspace and -p/--package cannot be combined with a file path",
+                );
+            }
+            return run_workspace_fmt(
+                positional.first().map(Path::new),
+                true,
+                &packages,
+                &pkg_opts,
+                check,
+            );
+        }
+        let implicit_ws = !stdout
+            && !stdin_dash
+            && match positional.as_slice() {
+                [] => crate::package::workspace::is_in_virtual_workspace(None),
+                [dir] if Path::new(dir).is_dir() => {
+                    crate::package::workspace::is_virtual_workspace_dir(Path::new(dir))
+                }
+                _ => false,
+            };
+        if implicit_ws {
+            return run_workspace_fmt(
+                positional.first().map(Path::new),
+                false,
+                &[],
+                &pkg_opts,
+                check,
+            );
+        }
+    }
+
+    let mut paths = vec![];
+    for &arg in &positional {
+        if arg == "-" {
+            paths.push(PathBuf::from("-"));
+        } else if let Err(e) = files(Path::new(arg), &mut paths) {
+            eprintln!("error: {arg}: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if paths.is_empty() {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let project = match crate::package::resolve(None, &pkg_opts, "check") {
+                Ok(project) => project,
+                Err(e) => {
+                    eprintln!("error: {}", e.message);
+                    return ExitCode::FAILURE;
+                }
+            };
+            crate::package::emit_warnings(&project.warnings, false);
+            if let Err(e) = files(&project.packages[0].src, &mut paths) {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match format_paths(paths, check, stdout) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {

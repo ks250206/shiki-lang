@@ -10,6 +10,7 @@ use toml_edit::{DocumentMut, Item};
 
 pub const KNOWN_SECTIONS: &[&str] = &[
     "package",
+    "workspace",
     "dependencies",
     "build",
     "lint",
@@ -18,6 +19,8 @@ pub const KNOWN_SECTIONS: &[&str] = &[
 ];
 
 pub const KNOWN_PACKAGE_KEYS: &[&str] = &["name", "version", "edition", "license", "shiki"];
+
+pub const KNOWN_WORKSPACE_KEYS: &[&str] = &["members"];
 
 pub const KNOWN_BUILD_KEYS: &[&str] = &["debug_trace"];
 
@@ -448,6 +451,46 @@ pub fn validate_manifest(
         }
     }
 
+    // 2b. [workspace] section
+    if let Some(item) = doc.get("workspace") {
+        let table = item
+            .as_table_like()
+            .ok_or_else(|| mandatory_error(file, "expected [workspace] table"))?;
+        for (key, _) in table.iter() {
+            if !KNOWN_WORKSPACE_KEYS.contains(&key) {
+                let skey = git::sanitize_terminal(key);
+                let hint =
+                    shiki_syntax::suggest::did_you_mean(key, KNOWN_WORKSPACE_KEYS.iter().copied());
+                warnings.push(ManifestWarning {
+                    file: file.to_owned(),
+                    section: Some("workspace".to_owned()),
+                    key: Some(skey.clone()),
+                    message: format!("unknown key '{skey}' in [workspace] (ignored){hint}"),
+                });
+            }
+        }
+        let members = table.get("members").ok_or_else(|| {
+            mandatory_error(
+                file,
+                "missing workspace.members (expected an array of member paths)",
+            )
+        })?;
+        let arr = members.as_array().ok_or_else(|| {
+            mandatory_error(
+                file,
+                "invalid workspace.members: expected an array of non-empty member path strings",
+            )
+        })?;
+        for elem in arr.iter() {
+            if elem.as_str().is_none_or(|s| s.trim().is_empty()) {
+                return Err(mandatory_error(
+                    file,
+                    "invalid workspace.members: every member entry must be a non-empty string",
+                ));
+            }
+        }
+    }
+
     // 3. [build] section
     if let Some(item) = doc.get("build") {
         if let Some(table) = item.as_table_like() {
@@ -621,9 +664,13 @@ versoin = "0.2.0"
 
 [workspace]
 members = ["a"]
+membrs = ["b"]
 
 [dev-dependencies]
 foo = "1.0"
+
+[unknown-section]
+bar = 1
 
 [build]
 debug_trce = true
@@ -643,9 +690,21 @@ unused_var = "warn"
         let (_, warnings) = validate_manifest(&doc, Path::new("app/shiki.toml"), &cli).unwrap();
         let lines: Vec<String> = warnings.iter().map(ManifestWarning::display_line).collect();
         assert!(
+            lines.iter().any(|l| l.contains("app/shiki.toml")
+                && l.contains("unknown key 'membrs' in [workspace]")
+                && l.contains("did you mean 'members'")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("unknown section [workspace]")),
+            "[workspace] must now be a known section: {lines:?}"
+        );
+        assert!(
             lines
                 .iter()
-                .any(|l| l.contains("app/shiki.toml") && l.contains("unknown section [workspace]")),
+                .any(|l| l.contains("unknown section [unknown-section]")),
             "{lines:?}"
         );
         assert!(
