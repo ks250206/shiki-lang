@@ -40,6 +40,11 @@ fn target_key(target: Target) -> String {
   }
 }
 
+// Specialization key invariant (ADR 0394): deduplication MUST key on source
+// `types.Ty` (via `types.key`, where `TyNat(n)` encodes injectively as
+// `"N<n>;"`), NEVER on Core `ir.Instance.types` (where `TyNat(_)` collapses to
+// `ir.Ty.Int`). This guarantees `f[3]` and `f[5]` always specialize distinctly
+// even when `N` does not appear in any runtime parameter or return type.
 fn job_key(source: Int, values: Array[Ty], rows: Array[types.Row]) -> String {
   let mut vs: Array[String] = []
   for t in values { vs = vs.push(types.key(t)) }
@@ -354,4 +359,21 @@ fn indexed_queue_preserves_deterministic_order_and_scales() {
     q = next
   }
   assert q.items.len() == start + 400
+}
+
+@test
+fn const_nat_specializations_never_collide() {
+  let at = ir.synthetic()
+  let q = empty()
+  // Distinct `TyNat` arguments for the same source function MUST produce
+  // distinct specializations even though both collapse to `ir.Ty.Int` in
+  // `ir.Instance.types` (ADR 0394).
+  let (q1, i3) = request_instance(q, 7, [Ty.TyNat(3)], at).unwrap()
+  let (q2, i5) = request_instance(q1, 7, [Ty.TyNat(5)], at).unwrap()
+  let (q3, i3_again) = request_instance(q2, 7, [Ty.TyNat(3)], at).unwrap()
+  let (q4, i_int) = request_instance(q3, 7, [Ty.TyInt], at).unwrap()
+  assert i3 == 0 && i5 == 1 && i3_again == 0 && i_int == 2
+  assert q4.items.len() == 3
+  assert q4.items[i3].args == [Ty.TyNat(3)]
+  assert q4.items[i5].args == [Ty.TyNat(5)]
 }

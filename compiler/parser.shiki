@@ -1604,6 +1604,9 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
         i = stop + 1
       }
     }
+    if i > a + 1 && special == "" {
+      special = "Qualified"
+    }
   }
   if (i == a + 1 || special == "MacroCall" || special.starts_with("Call ") || p.w[a + 1] == "[") && (p.ts[a].kind == Kind.Ident || w == ".") && i < b && p.w[i] == "(" && p.close[i] > i && p.close[i] < b {
     nodes = nodes.concat(arguments(p, i + 1, p.close[i], depth))

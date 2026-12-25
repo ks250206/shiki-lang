@@ -188,6 +188,41 @@ fn lookup(cx: Context, s: State, n: ast.Name) -> Result[Int, Problem] {
 
 fn unit_value(s: State, at: ir.Span) -> Out { Ok(cfg.emit(s, at, Ty.Unit, Op.Literal(Literal.Unit))) }
 
+// ADR 0041 / ADR 0394: `const N: Nat` bounds are 0..=4294967295 (u32::MAX),
+// which always fit non-negatively in signed 64-bit Int.
+const MAX_NAT: Int = 4294967295
+
+fn const_nat_opt(cx: Context, name: String) -> Option[Int] {
+  let key = "$" + name
+  for i in 0..<cx.names.len() {
+    if cx.names[i] == key && i < cx.args.len() {
+      if let Some(n) = types.nat_value(cx.args[i]) {
+        if n >= 0 && n <= MAX_NAT {
+          return Some(n)
+        }
+      }
+    }
+  }
+  None
+}
+
+fn const_nat_value(cx: Context, name: String, at: ir.Span) -> Result[Option[Int], Problem] {
+  let key = "$" + name
+  for i in 0..<cx.names.len() {
+    if cx.names[i] == key {
+      if i >= cx.args.len() {
+        return Err(hir.reject(at, "unbound const generic parameter " + name))
+      }
+      match types.nat_value(cx.args[i]) {
+        Some(n) if n >= 0 && n <= MAX_NAT => return Ok(Some(n)),
+        Some(n) => return Err(resolve.problem("SHK-T001", resolve.Loc { file: at.file, start: at.start, end: at.end }, format("const generic argument '{}' has value {}, expected 0..={}", name, n, MAX_NAT))),
+        None => return Err(hir.reject(at, "unresolved const generic parameter " + name)),
+      }
+    }
+  }
+  Ok(None)
+}
+
 fn literal(s: State, at: ir.Span, l: lexer.Literal) -> Out {
   Ok(match l {
     lexer.Literal.Int(x) => cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(x))),
@@ -2088,6 +2123,7 @@ fn number(s: State, at: ir.Span, n: Int) -> (State, Int) { cfg.emit(s, at, Ty.In
 fn constant(cx: Context, id: Int) -> Option[Int] {
   match cx.arena[id].kind {
     Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(n))) => Some(n),
+    Syntax.Expr(ExprKind.Var(n)) if cx.p.defs.get(hir.key(hir.span(cx.file, n.span))).is_none() => const_nat_opt(cx, n.text),
     _ => None,
   }
 }
@@ -3811,9 +3847,22 @@ fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name,
     return Ok(None)
   }
   let pick = call_pick(cx, id, name, c)
-  let (m, _) = choose_method(cx, found, pick, name.text, at)?
+  let (m, outer) = choose_method(cx, found, pick, name.text, at)?
   let f = cx.p.functions[m.source]
-  let (jobs, index) = mono.request(s.jobs, m.source, f, pick.given, inferred(cx, id)?, at)?
+  let (jobs, index) = match cx.p.associated.get(hir.key(hir.span(cx.file, name.span))) {
+    Some(written) if outer.len() + written.len() == mono.parameters(f).len() => {
+      let home = cx.p.functions[cx.source].home
+      let all_params = mono.parameters(f)
+      let mut values = outer
+      for k in 0..<written.len() {
+        let a = written[k]
+        let t = if all_params[outer.len() + k].starts_with("$") { resolve.axis(cx.p.g, home, cx.names, a)? } else { resolve.lower(cx.p.g, home, cx.names, a)? }
+        values = values.push(mono.instantiate(cx.p, t, cx.names, cx.args))
+      }
+      mono.request_call(s.jobs, m.source, f, pick.given, values, at)?
+    },
+    _ => mono.request(s.jobs, m.source, f, pick.given, inferred(cx, id)?, at)?,
+  }
   let row = mono.row(cx.p, f, jobs.items[index].rows, at)?
   Ok(Some(emit(cx, State { jobs, ..s }, at, t, Op.Call(ir.Callee.Direct(index), vs, row))?))
 }
@@ -4984,6 +5033,7 @@ fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: 
     types.Ty.TyFixed("U64") if cx.p.table.library => return unsigned_text(cx, s, at, value),
     types.Ty.TyFixed("U64") => return emit(cx, s, at, Ty.String, Op.Intrinsic("int.unsigned_text", [value])),
     types.Ty.TyArray(item) => return items_text(cx, s, at, item, value, "[", "]", how),
+    types.Ty.TyNamed("Vector", args) if args.len() == 2 => return items_text(cx, s, at, args[0], value, "[", "]", how),
     types.Ty.TySet(item) => {
       let (s, items) = prelude_apply(cx, s, at, "set_to_array", [t], [value], types.Ty.TyArray(item))?
       return items_text(cx, s, at, item, items, "Set{", "}", how)
@@ -8800,7 +8850,7 @@ fn user_iterator(cx: Context, s: State, id: Int, v: Int, source: types.Ty, item:
 
 // The generic function that `id` or `id[String]` names, or -1.
 fn generic_function(cx: Context, id: Int) -> Int {
-  if !cx.p.table.language.members {
+  if !cx.p.table.language.members && !cx.p.associated.contains_key(hir.key(site(cx, id))) {
     return -1
   }
   let n = match cx.arena[id].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return -1 }
@@ -8826,8 +8876,23 @@ fn si_magnitude(cx: Context, initial: State, id: Int, outer: ir.Span) -> Out {
 }
 
 fn instance_value(cx: Context, s: State, id: Int, source: Int) -> Out {
-  let (params, result) = match inferred(cx, id)? { types.Ty.TyFn(ps, r, _) => (ps, r), _ => return Err(hir.reject(site(cx, id), "generic function")) }
-  let (jobs, index) = mono.request(s.jobs, source, cx.p.functions[source], params, result, site(cx, id))?
+  let at = site(cx, id)
+  let f = cx.p.functions[source]
+  let (params, result) = match inferred(cx, id)? { types.Ty.TyFn(ps, r, _) => (ps, r), _ => return Err(hir.reject(at, "generic function")) }
+  let (jobs, index) = match cx.p.associated.get(hir.key(at)) {
+    Some(written) if written.len() == mono.parameters(f).len() => {
+      let home = cx.p.functions[cx.source].home
+      let all_params = mono.parameters(f)
+      let mut values: Array[types.Ty] = []
+      for k in 0..<written.len() {
+        let a = written[k]
+        let t = if all_params[k].starts_with("$") { resolve.axis(cx.p.g, home, cx.names, a)? } else { resolve.lower(cx.p.g, home, cx.names, a)? }
+        values = values.push(mono.instantiate(cx.p, t, cx.names, cx.args))
+      }
+      mono.request_call(s.jobs, source, f, params, values, at)?
+    },
+    _ => mono.request(s.jobs, source, f, params, result, at)?,
+  }
   lift(cx, State { jobs, ..s }, id, mono.Target.Function(index))
 }
 
@@ -8835,11 +8900,11 @@ fn instance_value(cx: Context, s: State, id: Int, source: Int) -> Out {
 // used the written types.
 fn explicit_method(cx: Context, c: Array[Int]) -> Option[(ast.Name, Array[Int])] {
   let f = cx.arena[c[0]]
-  if !cx.p.table.language.members || f.kind != Syntax.Expr(ExprKind.Index) || cx.p.types.contains_key(hir.key(site(cx, c[0]))) {
+  if f.kind != Syntax.Expr(ExprKind.Index) || cx.p.types.contains_key(hir.key(site(cx, c[0]))) {
     return None
   }
   match cx.arena[f.children[0]].kind {
-    Syntax.Expr(ExprKind.Field(n)) => Some((n, [cx.arena[f.children[0]].children[0]].concat(c[1..<c.len()]))),
+    Syntax.Expr(ExprKind.Field(n)) if cx.p.table.language.members || cx.p.associated.contains_key(hir.key(hir.span(cx.file, n.span))) => Some((n, [cx.arena[f.children[0]].children[0]].concat(c[1..<c.len()]))),
     _ => None,
   }
 }
@@ -8988,6 +9053,15 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         }
         if n.text == "Int.MIN" || n.text == "Int.MAX" {
           return literal(initial, at, lexer.Literal.Int(if n.text == "Int.MIN" { Int.MIN } else { Int.MAX }))
+        }
+        // Zero-overhead monomorphization substitution for `const N: Nat`
+        // value references (ADR 0394): emit `Op.Literal(Literal.Int(n))`
+        // directly when `N` is not shadowed by a runtime local or `result`,
+        // before checking module-level `const N`.
+        if lookup(cx, initial, n).is_err() {
+          if let Some(v) = const_nat_value(cx, n.text, at)? {
+            return literal(initial, at, lexer.Literal.Int(v))
+          }
         }
         let q = resolve.value_name(cx.p.g, cx.p.functions[cx.source].home, n.text)
         if cx.p.g.consts.contains_key(q) {
@@ -9409,7 +9483,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     ExprKind.Index if inferred(cx, c[0])? == types.Ty.TyStrView => {
       return prelude_apply(cx, s, site(cx, c[1]), "strview_at", [types.Ty.TyStrView, types.Ty.TyInt], vs, types.Ty.TyChar)
     },
-    ExprKind.Index if match inferred(cx, c[0])? { types.Ty.TyNamed(_, _) => true, _ => false } => {
+    ExprKind.Index if !tensor.sized(inferred(cx, c[0])?) && match inferred(cx, c[0])? { types.Ty.TyNamed(_, _) => true, _ => false } => {
       let receiver = inferred(cx, c[0])?
       return dispatch_in(cx, s, receiver, "index", "Index", Pick { given: [receiver, inferred(cx, c[1])?], ..any_method() }, vs, t, at)
     },
@@ -9417,7 +9491,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     // A bound or a trait object decides before any builtin or intrinsic
     // method that has the same name.
     ExprKind.Method(n) if bound_trait(cx, c[0], n.text) != "" || dynamic(cx, c[0], n.text, at)? => {
-      if cx.p.table.language.members {
+      if cx.p.table.language.members || cx.p.associated.contains_key(hir.key(hir.span(cx.file, n.span))) {
         if let Some(value) = generic_method(cx, s, id, c, n, vs, t)? {
           return Ok(value)
         }
@@ -9505,7 +9579,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       // The body of a derived `cmp` cannot be lowered (see value_order).
       "cmp" if vs.len() == 2 && derived_impl(cx.p, inferred(cx, c[0])?) == Some(true) => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
       _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) || declared(cx, inferred(cx, c[0])?, n.text) => {
-        if cx.p.table.language.members {
+        if cx.p.table.language.members || cx.p.associated.contains_key(hir.key(hir.span(cx.file, n.span))) {
           if let Some(value) = generic_method(cx, s, id, c, n, vs, t)? {
             return Ok(value)
           }
@@ -9548,6 +9622,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       "byte_len" => Op.ByteLength(vs[0]),
       "push" if vs.len() == 2 => Op.Push(vs[0], vs[1]),
       "view" if vs.len() == 3 => Op.View(vs[0], vs[1], vs[2]),
+      "to_array" if tensor.sized(inferred(cx, c[0])?) => return Ok((s, vs[0])),
       "to_array" => Op.Own(vs[0]),
       "to_upper" | "to_uppercase" | "to_lower" if cx.p.table.fixed && inferred(cx, c[0])? == types.Ty.TyString => return wasm_case(cx, s, at, t, if n.text == "to_lower" { "str.lower" } else { "str.upper" }, vs),
       "to_upper" | "to_uppercase" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
@@ -9567,7 +9642,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       "to_string" if inferred(cx, c[0])? == types.Ty.TyStrView => Op.Own(vs[0]),
       "to_string" => return value_text(cx, s, at, inferred(cx, c[0])?, vs[0]),
       _ => {
-        if cx.p.table.language.members {
+        if cx.p.table.language.members || cx.p.associated.contains_key(hir.key(hir.span(cx.file, n.span))) {
           if let Some(value) = generic_method(cx, s, id, c, n, vs, t)? {
             return Ok(value)
           }
@@ -9708,6 +9783,9 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   let name = if portable { name + "_named" } else { name }
   let signature = ir.Signature { module_id, item: ir.Named { name, span: at }, params, result, row: mono.row(cx.p, f, job.rows, at)? }
   let cx = Context { row: signature.row, ..cx }
+  // Invariant (ADR 0394): `ir.Instance.types` erases `TyNat(n)` to `Ty.Int`
+  // for provenance metadata only. Specialization deduplication happens in
+  // `mono.Queue` using injective `types.key` (`"N<n>;"`), NEVER `Instance.types`.
   let mut tys: Array[Ty] = []
   for a in job.args {
     tys = tys.push(match a {

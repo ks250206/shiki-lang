@@ -1063,6 +1063,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | ADR | 項目 |
 | --- | --- |
 | [ADR 0389](specification/0389-requires-stage2-routing-and-diagnostics.md) | パッケージ全体の `requires_stage2` 二段階判定と Stage 2 診断抜け補完（小さい M0） |
+| [ADR 0394](specification/0394-const-nat-value-reference.md) | `const N: Nat` の関数本体内での読み取り専用 `Int` 値参照（Phase 17.2a / A1） |
 
 ## 15. 保留事項
 

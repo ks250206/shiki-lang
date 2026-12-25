@@ -1558,7 +1558,7 @@ fn scan(arena: Array[Expr], id: Int, bound: Set[String], names: Set[String], use
       }
     },
     Syntax.Pat(Pattern.Variant(n)) if e.children.is_empty() => {
-      if names.contains(n.text) { uses = uses.insert(key(n.span)) }
+      if names.contains(n.text) && !bound.contains(n.text) { uses = uses.insert(key(n.span)) }
     },
     Syntax.Expr(ExprKind.Block) | Syntax.Expr(ExprKind.Comptime) => {
       let mut scope = bound
@@ -1608,7 +1608,34 @@ fn scan(arena: Array[Expr], id: Int, bound: Set[String], names: Set[String], use
 fn params_of(s: Prototype) -> Set[String] {
   let mut names: Set[String] = Set.new()
   for p in s.params { names = names.insert(p.name.text) }
+  // `const N: Nat` generic parameters shadow module-level `const N` inside
+  // the function body and contracts (ADR 0394).
+  for g in s.generics {
+    if g.constant { names = names.insert(g.name.text) }
+  }
   names
+}
+
+fn const_generics_of(params: Array[ast.TypeParam]) -> Set[String] {
+  let mut names: Set[String] = Set.new()
+  for g in params {
+    if g.constant { names = names.insert(g.name.text) }
+  }
+  names
+}
+
+fn record_body_uses(arena: Array[Expr], f: Function, outer: Set[String], names: Set[String], uses: Set[String]) -> Set[String] {
+  let mut params = params_of(f.signature)
+  for g in outer { params = params.insert(g) }
+  let mut uses = uses
+  for c in f.preconditions { uses = scan(arena, c, params, names, uses) }
+  let after = params.insert("result")
+  for c in f.postconditions { uses = scan(arena, c, after, names, uses) }
+  match f.measure {
+    Some(m) => { uses = scan(arena, m, params, names, uses) },
+    None => (),
+  }
+  scan(arena, f.body, params, names, uses)
 }
 
 fn bodies(program: Program) -> Array[Function] {
@@ -1868,16 +1895,20 @@ fn record_uses(program: Program, st: St) -> St {
   for name in st.imports.keys() { names = names.insert(name) }
   let mut st = st
   let mut uses: Set[String] = Set.new()
-  for f in bodies(program) {
-    let params = params_of(f.signature)
-    for c in f.preconditions { uses = scan(st.arena, c, params, names, uses) }
-    let after = params.insert("result")
-    for c in f.postconditions { uses = scan(st.arena, c, after, names, uses) }
-    match f.measure {
-      Some(m) => { uses = scan(st.arena, m, params, names, uses) },
-      None => (),
+  for f in program.functions {
+    uses = record_body_uses(st.arena, f, Set.new(), names, uses)
+  }
+  for item in program.impls {
+    let outer = const_generics_of(item.generics)
+    for f in item.methods {
+      uses = record_body_uses(st.arena, f, outer, names, uses)
     }
-    uses = scan(st.arena, f.body, params, names, uses)
+  }
+  for item in program.traits {
+    let outer = const_generics_of(item.generics)
+    for f in item.defaults {
+      uses = record_body_uses(st.arena, f, outer, names, uses)
+    }
   }
   for c in program.consts { uses = scan(st.arena, c.value, Set.new(), names, uses) }
   st.uses = uses
