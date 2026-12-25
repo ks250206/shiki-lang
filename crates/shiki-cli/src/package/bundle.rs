@@ -146,7 +146,7 @@ impl Bundle {
             Err(crate::stage2_query::QueryError::Unavailable) => {
                 let mut effects = Effects::new();
                 for (key, text) in &self.sources {
-                    if let Some(reason) = crate::stage2_detect::stage0_only_reason(text) {
+                    if let Some(reason) = crate::stage2_detect::stage0_only_reason(text, false) {
                         return Err(error(
                             file,
                             format!(

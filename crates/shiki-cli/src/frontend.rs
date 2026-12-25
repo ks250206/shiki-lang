@@ -403,6 +403,16 @@ pub fn requires_stage2_query(files: &[(String, String)], extra: &[String]) -> Op
     }
 }
 
+/// Whether the Stage 0 route can rewrite `f"..."` with the source emitter
+/// before it parses a package (`load` in main.rs). A build without a source
+/// tree or an embedded Stage 2 cannot.
+fn projects_f_strings() -> bool {
+    matches!(
+        crate::backend::source_emitter("emit-library-source"),
+        Ok(Some(_))
+    )
+}
+
 /// Guard unmigrated or host-only commands (`lint`, `doc`, `debug`, `profile`,
 /// `fuzz`, `mcp`, `inspect`, `patch`, `--watch`, `--all`, etc.) so a
 /// `requires_stage2` package never falls through to the legacy Stage 0 checker.
@@ -422,7 +432,7 @@ pub fn guard_unmigrated_sources(
         }
     } else if let Some(reason) = files
         .iter()
-        .find_map(|(_, s)| crate::stage2_detect::stage0_only_reason(s))
+        .find_map(|(_, s)| crate::stage2_detect::stage0_only_reason(s, projects_f_strings()))
     {
         return Err(Diagnostic::new(
             "SHK-B002",
@@ -638,6 +648,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
             if let Some((file, reason)) = crate::stage2_detect::stage0_only_reason_for_path(
                 Path::new(entry),
                 matches!(args.first()?.as_str(), "check" | "test"),
+                projects_f_strings(),
             ) {
                 return Some(crate::report(
                     &file.display().to_string(),

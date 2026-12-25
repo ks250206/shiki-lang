@@ -166,7 +166,7 @@ impl Snapshot {
                         self.cmd
                     ));
                 }
-            } else if let Some(reason) = crate::stage2_detect::stage0_only_reason(expr) {
+            } else if let Some(reason) = crate::stage2_detect::stage0_only_reason(expr, false) {
                 return Err(format!(
                     "error[SHK-B002]: this package uses Stage 2 syntax ({reason}), which requires the distributed Shiki CLI built with Stage 2 (not a Stage 0-only build)"
                 ));

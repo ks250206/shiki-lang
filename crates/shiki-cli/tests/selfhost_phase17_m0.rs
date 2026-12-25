@@ -676,6 +676,37 @@ fn stage0_only_build_guides_user_to_distributed_stage2_cli() {
     }
 }
 
+/// The Stage 0 route of a source tree rewrites `f"..."` with the source
+/// emitter, so the guidance above must not refuse it.
+#[test]
+fn stage0_route_still_projects_f_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "fn main() effects { Console } { let n = 41\n  println(f\"n={n + 1}\") }\n";
+    fs::write(dir.path().join("text.shiki"), text).unwrap();
+    let out = run_stage0(
+        dir.path(),
+        &["run", "--target", "interpreter", "text.shiki"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "n=42\n");
+
+    fs::write(
+        dir.path().join("linear.shiki"),
+        format!("linear struct Token {{ id: Int }}\n{text}"),
+    )
+    .unwrap();
+    let out = run_stage0(dir.path(), &["run", "linear.shiki"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("SHK-B002") && stderr.contains("linear type"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn generic_trait_bounds_alignment_and_operator_bound_exclusion() {
     let Some(stage) = stage2_bin() else {
