@@ -1,0 +1,382 @@
+module stage2_req
+
+// Two-stage package-wide `requires_stage2` detection (Stage B: authoritative,
+// ADR 0389). Runs on both individual parsed modules (persisted in the import
+// cache) and the full expanded package after imports, dependency resolution,
+// macro expansion, comptime evaluation and `@derive` generation.
+
+import ast
+import ast.{Expr, ExprKind, Function, Pattern, Program, Statement, Syntax, TypeExpr, TypeKind, TypeParam}
+import lexer
+import parser
+import resolve
+
+// Scan non-trivia tokens for lexical/syntactic constructs that require Stage 2
+// even before full parsing succeeds (e.g. Phase 17 syntax rejected by Stage 0).
+pub fn lexical_reason(source: String) -> String {
+  if parser.specialize_objects(source) != source {
+    return "generic trait object (dyn Generic[...])"
+  }
+  let lexed = lexer.lex(source)
+  let mut words: Array[String] = []
+  let mut kinds: Array[lexer.Kind] = []
+  for tok in lexed.tokens {
+    if tok.kind == lexer.Kind.Trivia || tok.kind == lexer.Kind.Newline || tok.kind == lexer.Kind.Eof {
+      continue
+    }
+    words = words.push(lexer.text(lexed.source, tok))
+    kinds = kinds.push(tok.kind)
+  }
+  let n = words.len()
+  for i in 0..<n {
+    let w = words[i]
+    if w == "dyn" {
+      let mut j = i + 1
+      if j < n && kinds[j] == lexer.Kind.Ident {
+        j += 1
+        while j + 1 < n && words[j] == "." && kinds[j + 1] == lexer.Kind.Ident {
+          j += 2
+        }
+        if j < n && words[j] == "[" {
+          return "generic trait object (dyn Generic[...])"
+        }
+      }
+    }
+    if w == "linear" && i + 1 < n && ["struct", "enum", "type", "newtype", "fn"].contains(words[i + 1]) {
+      return "linear type declaration"
+    }
+    if w == "effect" && i + 1 < n {
+      if words[i + 1] == "group" {
+        return "effect group declaration"
+      }
+      if kinds[i + 1] == lexer.Kind.Ident && i + 2 < n && words[i + 2] == "[" {
+        return "generic effect declaration"
+      }
+    }
+    if w == "dimension" && i + 1 < n && kinds[i + 1] == lexer.Kind.Ident {
+      let prev = if i > 0 { words[i - 1] } else { "" }
+      if prev == "" || prev == "pub" || prev == "}" || prev == ";" {
+        return "user-defined unit dimension"
+      }
+    }
+    if w == "Quantity" && i + 2 < n && words[i + 1] == "[" && ["F32", "F16", "BF16"].contains(words[i + 2]) {
+      return "non-F64 Quantity type"
+    }
+  }
+  ""
+}
+
+fn const_param_names(params: Array[TypeParam]) -> Set[String] {
+  let mut names: Set[String] = Set.new()
+  for g in params {
+    if g.constant { names = names.insert(g.name.text) }
+  }
+  names
+}
+
+fn pat_bindings(arena: Array[Expr], id: Int, out: Set[String]) -> Set[String] {
+  let e = arena[id]
+  let mut out = out
+  match e.kind {
+    Syntax.Pat(Pattern.Bind(n)) | Syntax.Pat(Pattern.At(n)) => { out = out.insert(n.text) },
+    _ => (),
+  }
+  for child in e.children { out = pat_bindings(arena, child, out) }
+  out
+}
+
+fn find_const_var_in(arena: Array[Expr], id: Int, consts: Set[String], shadowed: Set[String]) -> String {
+  if id < 0 || id >= arena.len() {
+    return ""
+  }
+  let e = arena[id]
+  match e.kind {
+    Syntax.Expr(ExprKind.Var(n)) => {
+      if consts.contains(n.text) && !shadowed.contains(n.text) {
+        return n.text
+      }
+      return ""
+    },
+    Syntax.Expr(ExprKind.Block) | Syntax.Expr(ExprKind.Comptime) => {
+      let mut inner = shadowed
+      for child in e.children {
+        let found = find_const_var_in(arena, child, consts, inner)
+        if found != "" {
+          return found
+        }
+        match arena[child].kind {
+          Syntax.Stmt(Statement.Let(n, _, _)) => { inner = inner.insert(n.text) },
+          Syntax.Stmt(Statement.Bind) if !arena[child].children.is_empty() => { inner = pat_bindings(arena, arena[child].children[0], inner) },
+          _ => (),
+        }
+      }
+      return ""
+    },
+    Syntax.Expr(ExprKind.Closure(names, _, _, _, _, _)) => {
+      let mut inner = shadowed
+      for n in names { inner = inner.insert(n.text) }
+      for child in e.children {
+        let found = find_const_var_in(arena, child, consts, inner)
+        if found != "" {
+          return found
+        }
+      }
+      return ""
+    },
+    Syntax.Expr(ExprKind.Match(arms)) => {
+      if !e.children.is_empty() {
+        let found = find_const_var_in(arena, e.children[0], consts, shadowed)
+        if found != "" {
+          return found
+        }
+      }
+      for arm in arms {
+        let inner = pat_bindings(arena, arm.pattern, shadowed)
+        if let Some(g) = arm.guard {
+          let found = find_const_var_in(arena, g, consts, inner)
+          if found != "" {
+            return found
+          }
+        }
+        let found = find_const_var_in(arena, arm.body, consts, inner)
+        if found != "" {
+          return found
+        }
+      }
+      return ""
+    },
+    Syntax.Expr(ExprKind.For(_)) if e.children.len() >= 2 => {
+      let found = find_const_var_in(arena, e.children[1], consts, shadowed)
+      if found != "" {
+        return found
+      }
+      let inner = pat_bindings(arena, e.children[0], shadowed)
+      for i in 2..<e.children.len() {
+        let found = find_const_var_in(arena, e.children[i], consts, inner)
+        if found != "" {
+          return found
+        }
+      }
+      return ""
+    },
+    Syntax.Stmt(Statement.Let(_, _, _)) => {
+      if !e.children.is_empty() {
+        return find_const_var_in(arena, e.children[e.children.len() - 1], consts, shadowed)
+      }
+      return ""
+    },
+    Syntax.Stmt(Statement.Bind) => {
+      if !e.children.is_empty() {
+        return find_const_var_in(arena, e.children[e.children.len() - 1], consts, shadowed)
+      }
+      return ""
+    },
+    Syntax.Annotation(_) => return "",
+    _ => (),
+  }
+  for child in e.children {
+    let found = find_const_var_in(arena, child, consts, shadowed)
+    if found != "" {
+      return found
+    }
+  }
+  ""
+}
+
+fn fn_const_value_ref(arena: Array[Expr], f: Function, outer_consts: Set[String]) -> String {
+  let mut consts = outer_consts
+  for g in f.signature.generics {
+    if g.constant { consts = consts.insert(g.name.text) }
+  }
+  if consts.is_empty() {
+    return ""
+  }
+  let mut shadowed: Set[String] = Set.new()
+  for p in f.signature.params { shadowed = shadowed.insert(p.name.text) }
+  for pre in f.preconditions {
+    let found = find_const_var_in(arena, pre, consts, shadowed)
+    if found != "" {
+      return found
+    }
+  }
+  for post in f.postconditions {
+    let found = find_const_var_in(arena, post, consts, shadowed.insert("result"))
+    if found != "" {
+      return found
+    }
+  }
+  if let Some(m) = f.measure {
+    let found = find_const_var_in(arena, m, consts, shadowed)
+    if found != "" {
+      return found
+    }
+  }
+  find_const_var_in(arena, f.body, consts, shadowed)
+}
+
+fn type_has_non_f64_quantity(t: TypeExpr) -> Bool {
+  match t.kind {
+    TypeKind.Named(n, args) => {
+      if n.text == "Quantity" && args.len() == 2 {
+        match args[0].kind {
+          TypeKind.Named(scalar, _) if ["F32", "F16", "BF16"].contains(scalar.text) => return true,
+          _ => (),
+        }
+      }
+      args.iter().any(type_has_non_f64_quantity)
+    },
+    TypeKind.Tuple(args) => args.iter().any(type_has_non_f64_quantity),
+    TypeKind.Function(ps, r, _, _) => ps.iter().any(type_has_non_f64_quantity) || type_has_non_f64_quantity(r),
+    _ => false,
+  }
+}
+
+fn bound_uses_generic_args(params: Array[TypeParam], bounds: Array[ast.WhereBound]) -> Bool {
+  for g in params {
+    for b in g.bounds {
+      if let TypeKind.Named(_, args) = b.kind {
+        if !args.is_empty() {
+          for a in args {
+            if let TypeKind.Named(n, []) = a.kind {
+              if params.iter().any(fn(p: TypeParam) { p.name.text == n.text }) {
+                return true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  for b in bounds {
+    if let TypeKind.Named(_, args) = b.bound.kind {
+      if !args.is_empty() {
+        for a in args {
+          if let TypeKind.Named(n, []) = a.kind {
+            if params.iter().any(fn(p: TypeParam) { p.name.text == n.text }) {
+              return true
+            }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+// Inspect a parsed or macro-expanded AST for constructs requiring Stage 2.
+pub fn program_reason(p: Program) -> String {
+  for s in p.structs {
+    if s.affine && !s.invariants.is_empty() {
+      return "affine struct with invariant"
+    }
+    for f in s.fields {
+      if type_has_non_f64_quantity(f.ty) {
+        return "non-F64 Quantity type"
+      }
+    }
+  }
+  for f in p.functions {
+    let found = fn_const_value_ref(p.arena, f, Set.new())
+    if found != "" {
+      return "const generic value expression (" + found + ")"
+    }
+    if bound_uses_generic_args(f.signature.generics, f.signature.bounds) {
+      return "generic trait bound"
+    }
+  }
+  for i in p.impls {
+    let outer = const_param_names(i.generics)
+    for m in i.methods {
+      let found = fn_const_value_ref(p.arena, m, outer)
+      if found != "" {
+        return "const generic value expression (" + found + ")"
+      }
+      if bound_uses_generic_args(i.generics.concat(m.signature.generics), i.bounds.concat(m.signature.bounds)) {
+        return "generic trait bound"
+      }
+    }
+    if i.interface.is_some() {
+      if let TypeKind.Named(_, args) = i.target.kind {
+        if !args.is_empty() {
+          let mut names: Set[String] = Set.new()
+          for g in i.generics { names = names.insert(g.name.text) }
+          for arg in args {
+            let is_param = match arg.kind {
+              TypeKind.Named(n, []) => names.contains(n.text),
+              TypeKind.Const(n) => names.contains(n.text),
+              _ => false,
+            }
+            if !is_param {
+              return "specialized trait impl"
+            }
+          }
+        }
+      }
+    }
+  }
+  for tr in p.traits {
+    let outer = const_param_names(tr.generics)
+    for d in tr.defaults {
+      let found = fn_const_value_ref(p.arena, d, outer)
+      if found != "" {
+        return "const generic value expression (" + found + ")"
+      }
+    }
+  }
+  ""
+}
+
+// Whether a module contains macros, comptime blocks or `@derive` declarations
+// whose expansion could introduce `requires_stage2` constructs.
+pub fn has_dynamic_decls(p: Program) -> Bool {
+  if !p.macros.is_empty() {
+    return true
+  }
+  for s in p.structs {
+    if s.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "derive" }) {
+      return true
+    }
+  }
+  for e in p.enums {
+    if e.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "derive" }) {
+      return true
+    }
+  }
+  for node in p.arena {
+    match node.kind {
+      Syntax.Expr(ExprKind.Comptime) => return true,
+      Syntax.Expr(ExprKind.MacroCall(n)) if n.text != "dbg" => return true,
+      _ => (),
+    }
+  }
+  false
+}
+
+pub fn module_reason(source: String, tree: Option[Program]) -> String {
+  let lex = lexical_reason(source)
+  if lex != "" {
+    return lex
+  }
+  match tree {
+    Some(p) => program_reason(p),
+    None => "",
+  }
+}
+
+// Authoritative Stage B check over the full expanded package (including
+// imports, dependencies, macro expansions and generated declarations).
+pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.Module]) -> String {
+  for (_, source) in sources {
+    let lex = lexical_reason(source)
+    if lex != "" {
+      return lex
+    }
+  }
+  for md in modules {
+    let ast_reason = program_reason(md.program)
+    if ast_reason != "" {
+      return ast_reason
+    }
+  }
+  ""
+}

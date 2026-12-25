@@ -35,6 +35,8 @@ mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
 mod rewrite;
+#[cfg(not(target_family = "wasm"))]
+mod stage2_detect;
 mod streams;
 mod testing;
 #[cfg(not(target_family = "wasm"))]
@@ -441,6 +443,13 @@ mod host_source;
 mod origin;
 use origin::Origin;
 static NO_DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+#[cfg(not(target_family = "wasm"))]
+static CURRENT_COMMAND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(not(target_family = "wasm"))]
+fn current_command() -> &'static str {
+    CURRENT_COMMAND.get().map_or("host", String::as_str)
+}
 
 fn main() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
@@ -544,6 +553,10 @@ fn command() -> ExitCode {
     }
     if let Some(code) = help(&argv) {
         return code;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(cmd) = argv.first() {
+        let _ = CURRENT_COMMAND.set(cmd.clone());
     }
     #[cfg(not(target_family = "wasm"))]
     {
@@ -2524,13 +2537,17 @@ fn load_snapshot(
         package = id;
     }
     #[cfg(not(target_family = "wasm"))]
+    if !frontend::handed_off() {
+        frontend::guard_unmigrated_sources(current_command(), &inputs, &project.extra)?;
+    }
+    #[cfg(not(target_family = "wasm"))]
     let mut bindings = frontend::prepare_host(&inputs, &project.extra)?;
     // Preserve the original snapshot for the direct emitters. Project interpolations
     // for the frozen parser only, using the same lexer as Stage 2.
     #[cfg(not(target_family = "wasm"))]
     if frontend::primary() == "stage0" {
         for (file, (_, text)) in inputs.iter().enumerate() {
-            if text.contains("f\"")
+            if stage2_detect::has_f_string(text)
                 && shiki_syntax::parse_syntax(text).is_err()
                 && let Some(cmd) = backend::source_emitter("emit-library-source")?
             {

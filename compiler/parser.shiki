@@ -1208,7 +1208,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       Err(d) => return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", a, i) }], pos: i },
       Ok(_) => (),
     }
-  } else if p.ts[a].kind == Kind.Symbol && !opening(w) && !["-", "!", "~", "."].contains(w) {
+  } else if p.ts[a].kind == Kind.Symbol && !opening(w) && !["-", "!", "~", ".", "?"].contains(w) {
     return Parsed { nodes: [failure(p, a, "expected expression")], pos: i }
   }
   if lexer.is_reserved(w) && !["fn", "async", "await", "match", "if", "while", "for", "loop", "break", "return", "continue", "true", "false"].contains(w) {
@@ -1477,6 +1477,14 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
     let rhs = expr(p, i, b, 15, depth + 1)
     nodes = rhs.nodes
     i = rhs.pos
+  }
+  if w == "?" {
+    if i < b && ident(p, i) {
+      i += 1
+      special = "Hole"
+    } else {
+      return Parsed { nodes: [failure(p, i, "expected identifier")], pos: i }
+    }
   }
   if w == "." && i < b && p.ts[i].kind == Kind.Ident {
     i += 1
@@ -3811,6 +3819,7 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int, children: Array[Int]) -> 
     _ if tag.starts_with("Var ") && p.units.contains(w) => ExprKind.Record(ast.RecordKind.Struct, [], name(p, a), []),
     "Var Self" if p.units.contains(p.owner) => ExprKind.Record(ast.RecordKind.Struct, [], qualified(p, a, b), field_keys(p, a, b)),
     "Var Self" => ExprKind.Var(qualified(p, a, b)),
+    "Hole" => ExprKind.Var(Name { text: "?" + p.w[a + 1], span: Span { start: p.ts[a].start, end: p.ts[a + 1].end } }),
     "Implicit" | "Qualified" => ExprKind.Var(qualified(p, a, b)),
     "Unit" => ExprKind.Unit,
     "Try" => ExprKind.Try,

@@ -2214,6 +2214,13 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       let mut tags: Array[String] = []
       for v in e.variants {
         values = unique(values, md.prefix + v.name.text, at(file, v.name.span))?
+        let short = match v.name.text.rfind("@") {
+          Some(i) => v.name.text.substring(i + 1, v.name.text.len()).unwrap(),
+          None => v.name.text,
+        }
+        if !short.chars().first().is_some_and(fn(c: Char) { c.is_uppercase() }) {
+          return Err(problem("SHK-N003", at(file, v.name.span), "variant name must start with an uppercase letter"))
+        }
         let mut fields: Array[Ty] = []
         for f in v.fields { fields = fields.push(lower(g, m, generics, f.ty)?) }
         tags = tags.push(v.name.text)

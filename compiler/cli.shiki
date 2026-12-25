@@ -33,12 +33,15 @@ import origins
 import parser
 import resolve
 import shapes
+import stage2_req
 import types
 
 pub struct Package {
   pub parsed: Map[String, ast.Program],
   pub cache: Bool,
   pub host_syntax: Bool,
+  pub stage2_reason: String,
+  pub has_dynamic: Bool,
   pub sources: Array[(String, String)],
   pub files: Array[(String, String)],
   pub trace_files: Array[(String, String)],
@@ -70,6 +73,8 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
   let mut pending = [("@", root)]
   let mut seen: Map[String, String] = Map.new()
   let mut host_syntax = false
+  let mut stage2_reason = ""
+  let mut has_dynamic = false
   while !pending.is_empty() {
     let (key, owner) = pending.last().unwrap()
     let bundled = key.starts_with("std.")
@@ -108,9 +113,19 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       let digest = if cache { await incremental.source_key(qualified, source) } else { "" }
       let saved = if implicit.is_empty() { await incremental.read("imports " + key, digest) } else { "" }
       let imports = if saved != "" {
-        if saved.starts_with("host") { host_syntax = true }
-        saved.split("\0").iter().skip(1).collect()
+        let fields = saved.split("\0")
+        let header = fields[0]
+        if let Some(rest) = header.strip_prefix("v2:") {
+          let parts = rest.split(":")
+          if parts.get(0) == Some("1") { host_syntax = true }
+          if parts.get(1) == Some("1") { has_dynamic = true }
+          let reason = if parts.len() > 2 { parts[2..<parts.len()].join(":") } else { "" }
+          if reason != "" && stage2_reason == "" { stage2_reason = reason }
+        } else if header.starts_with("host") { host_syntax = true }
+        fields.iter().skip(1).collect()
       } else {
+        let lex_s2 = stage2_req.lexical_reason(source)
+        if lex_s2 != "" && stage2_reason == "" { stage2_reason = lex_s2 }
         let tree = match parser.parse_with(parser.specialize_objects(source), implicit) {
           Ok(t) => t,
           Err(_) => if docs.is_empty() {
@@ -120,8 +135,13 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         parsed = parsed.insert(key, tree)
         let paths = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
         let host = requires_host(tree)
+        let s2 = if lex_s2 != "" { lex_s2 } else { stage2_req.program_reason(tree) }
+        let dyn_decl = stage2_req.has_dynamic_decls(tree)
         if host { host_syntax = true }
-        if cache && implicit.is_empty() { await incremental.write(digest, [if host { "host" } else { "imports" }].concat(paths).join("\0")) }
+        if s2 != "" && stage2_reason == "" { stage2_reason = s2 }
+        if dyn_decl { has_dynamic = true }
+        let header = "v2:" + (if host { "1" } else { "0" }) + ":" + (if dyn_decl { "1" } else { "0" }) + ":" + s2
+        if cache && implicit.is_empty() { await incremental.write(digest, [header].concat(paths).join("\0")) }
         paths
       }
       // The resolver appends the hidden import after the written ones.
@@ -138,7 +158,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       }
     }
   }
-  Ok(Package { sources, files, parsed, cache, host_syntax, trace_files })
+  Ok(Package { sources, files, parsed, cache, host_syntax, stage2_reason, has_dynamic, trace_files })
 }
 
 async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Async, FileSystem, Console } {
@@ -194,6 +214,70 @@ pub async fn host_request() -> Result[Unit, String] effects { Async, FileSystem 
   for i in 0..<(input.len() / 2) { sources = sources.push((input[2 * i], input[2 * i + 1])) }
   await translate_host(sources)?
   Ok(())
+}
+
+// Authoritative Stage B `requires_stage2` query over an in-memory package
+// snapshot (imports, dependencies, macro expansions and generated declarations).
+pub async fn requires_stage2_request() -> Result[Unit, String] effects { Async, FileSystem } {
+  let input = await Fs.list("\0host-input")?
+  let mut sources: Array[(String, String)] = []
+  for i in 0..<(input.len() / 2) { sources = sources.push((input[2 * i], input[2 * i + 1])) }
+  let mut reason = ""
+  for (_, text) in sources {
+    let r = stage2_req.lexical_reason(text)
+    if r != "" {
+      reason = r
+      break
+    }
+  }
+  if reason == "" {
+    match resolve.load(sources) {
+      Ok(modules) => { reason = stage2_req.package_reason(sources, modules) },
+      Err(_) => {
+        for (_, text) in sources {
+          if let Ok(tree) = parser.parse_syntax(text) {
+            let r = stage2_req.program_reason(tree)
+            if r != "" {
+              reason = r
+              break
+            }
+          }
+        }
+      },
+    }
+  }
+  await Fs.write_text("\0host-diagnostics", reason)
+}
+
+fn confirm_stage2(pkg: Package) -> Package {
+  if pkg.stage2_reason != "" || !pkg.has_dynamic {
+    return pkg
+  }
+  match resolve.load_with(pkg.sources, pkg.parsed) {
+    Ok(modules) => Package { stage2_reason: stage2_req.package_reason(pkg.sources, modules), ..pkg },
+    Err(_) => pkg,
+  }
+}
+
+fn confirm_stage2_checked(pkg: Package, checked: infer.Checked) -> Package {
+  if pkg.stage2_reason != "" {
+    return pkg
+  }
+  Package { stage2_reason: stage2_req.package_reason(pkg.sources, checked.g.modules), ..pkg }
+}
+
+async fn host_conflict(pkg: Package, tasks: Bool, entry: String, json: Bool) -> Option[String] effects { Async, FileSystem } {
+  if pkg.stage2_reason == "" {
+    return None
+  }
+  match host_requirement(pkg, tasks) {
+    Some(d) => {
+      let conflict = resolve.problem("SHK-B001", d.at, "package requires both Stage 2 (" + pkg.stage2_reason + ") and host-only feature '" + d.message + "', which cannot be combined")
+      await note("unsupported:requirement", conflict, pkg)
+      Some(sourcemap.diagnostic(conflict, pkg.files, entry, json))
+    },
+    None => None,
+  }
 }
 
 async fn translate_host(sources: Array[(String, String)]) -> Result[Bool, String] effects { Async, FileSystem } {
@@ -369,6 +453,11 @@ async fn handoff(phase: String, d: resolve.Problem, pkg: Package) -> Bool effect
 fn map_read(d: resolve.Problem) -> Bool { d.message.contains("`m[key] = value`") }
 
 async fn prepare_handoff(d: resolve.Problem, pkg: Package) -> Bool effects { Async, FileSystem } {
+  // Stage 2 is authoritative for `requires_stage2` packages (ADR 0389):
+  // never fall back to the Stage 0 checker or host backend on any error.
+  if pkg.stage2_reason != "" {
+    return false
+  }
   // The full checker resolves traits, host effects and generic decoders that
   // the bootstrap checker cannot yet model. The host rechecks the whole
   // package before compiling it or considering a runner.
@@ -720,10 +809,22 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut webgpu = false
   let mut pipeline = ""
   let mut extended = false
+  let mut timeout_test = false
+  let mut for_host = ""
+  let mut default_interpreter = false
   let mut k = 1
   while k < raw.len() {
     let flag = raw[k]
     k += 1
+    if flag == "--for-host" {
+      for_host = raw.get(k).ok_or("error: missing --for-host reason")?
+      k += 1
+      continue
+    }
+    if flag == "--default-interpreter" {
+      default_interpreter = true
+      continue
+    }
     if flag == "--webgpu" {
       if webgpu || !["run", "build"].contains(action) {
         return Err("error: unexpected --webgpu")
@@ -744,6 +845,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     if action == "test" && (flag == "--timeout-ms" || flag.starts_with("--timeout-ms=")) {
       extended = true
+      timeout_test = true
       if flag == "--timeout-ms" { k += 1 }
       continue
     }
@@ -851,15 +953,35 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let graph = await packages.open(path, locked)?
       await gather(graph.entry, Map.new(), graph.roots, None, "", false, false, true)?
     }
-    if targets == "native" && (await extended_host(package, false)) {
-      return Ok(())
-    }
+    let package = confirm_stage2(package)
+    let mut host_attr = ""
     if action == "test" {
       for (_, source) in package.sources {
-        if testing.needs_host(source) {
+        let attr = testing.host_attribute(source)
+        if attr != "" {
           extended = true
+          if host_attr == "" { host_attr = attr }
         }
       }
+    }
+    if package.stage2_reason != "" {
+      if for_host != "" {
+        return Err("SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
+      }
+      if targets == "native" {
+        if let Some(msg) = await host_conflict(package, false, path, json) {
+          return Err(msg)
+        }
+      }
+      if action == "test" && timeout_test {
+        return Err("SHK-B001 --timeout-ms is not supported for tests requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
+      }
+      if action == "test" && host_attr != "" {
+        return Err("SHK-B001 test attribute " + host_attr + " is not supported for packages requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
+      }
+    }
+    if targets == "native" && package.stage2_reason == "" && (await extended_host(package, false)) {
+      return Ok(())
     }
     // Tests lower once, without the build/run prelude retry. Include the
     // collection and Result methods used by byte APIs and parallel kernels.
@@ -876,8 +998,48 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err(sourcemap.diagnostic(d, package.files, path, json))
       },
     }
+    let package = confirm_stage2_checked(package, checked)
+    if package.stage2_reason != "" {
+      if for_host != "" {
+        return Err("SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
+      }
+      if targets == "native" {
+        if let Some(msg) = await host_conflict(package, false, path, json) {
+          return Err(msg)
+        }
+      }
+      if action == "test" && timeout_test {
+        return Err("SHK-B001 --timeout-ms is not supported for tests requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
+      }
+      if action == "test" && host_attr != "" {
+        return Err("SHK-B001 test attribute " + host_attr + " is not supported for packages requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
+      }
+    }
+    if for_host != "" {
+      await prepare_host(package.sources, check.hosted(normalized, checked))?
+      return Ok(())
+    }
     if targets != "native" {
       return await testing.core_bench(checked, package.files, pattern, json, iterations, warmup, baseline, primary, targets, path)
+    }
+    if action == "test" && package.stage2_reason != "" {
+      let ok = match await testing.run_core(checked, package.files, pattern, json, primary, if trace { package.trace_files } else { [] }, path) {
+        Ok(value) => value,
+        Err(message) => {
+          if message.contains("SHK-B001") && message.contains("unsupported Core ") {
+            let lib = ("<prelude>", await full_prelude()?)
+            let (c2, _) = match await incremental.prepare(package.sources.push(lib), package.parsed, "") {
+              Ok(pair) => pair,
+              Err(d) => return Err(sourcemap.diagnostic(d, package.files.push(lib), path, json)),
+            }
+            await testing.run_core(c2, package.files.push(lib), pattern, json, primary, if trace { package.trace_files } else { [] }, path)?
+          } else {
+            return Err(message)
+          }
+        },
+      }
+      if !ok { await Cli.exit(1) }
+      return Ok(())
     }
     await prepare_host(package.sources, check.hosted(normalized, checked))?
     if extended {
@@ -886,7 +1048,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let ok = match await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary, if trace { package.trace_files } else { [] }, path) {
       Ok(value) => value,
       Err(message) => {
-        if message.starts_with("SHK-B001 ") && message.contains("unsupported Core ") && (await Fs.read_text("\0host-backend")).is_ok() {
+        if package.stage2_reason == "" && message.starts_with("SHK-B001 ") && message.contains("unsupported Core ") && (await Fs.read_text("\0host-backend")).is_ok() {
           return Ok(())
         }
         return Err(message)
@@ -896,7 +1058,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Ok(())
   }
   let mut sample: Array[String] = []
-  let mut backend = if action == "build" && !args.contains("--emit") && !args.contains("--save-temps") && !args.contains("--compiler-host") { "wasm" } else { "native" }
+  let mut backend = if default_interpreter { "interpreter" } else if action == "build" && !args.contains("--emit") && !args.contains("--save-temps") && !args.contains("--compiler-host") { "wasm" } else { "native" }
   let mut json = false
   let mut timeout = if action == "prove" { 5000 } else { 0 }
   let mut pattern = ""
@@ -1073,6 +1235,15 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true)?
   } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
+  let pkg = confirm_stage2(pkg)
+  if pkg.stage2_reason != "" && for_host != "" {
+    if for_host.contains("--pipeline legacy") {
+      let _ = await Fs.write_text("\0legacy-unsupported", backend)
+    } else {
+      await note("unsupported:check", resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, for_host), pkg)
+    }
+    return Err("SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + pkg.stage2_reason + ")")
+  }
   if library {
     let suffix = if backend == "wit" { ".wit" } else if backend == "browser" { ".mjs" } else { ".component.wasm" }
     if out == "" { out = entry.strip_suffix(".shiki").unwrap_or(entry) + suffix }
@@ -1136,6 +1307,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return (await service("\0component", [backend, out, description, hex, json.to_string()])).map_err(fn(e: String) { "SHK-B001 " + e })
   }
   if native && pipeline == "legacy" {
+    if pkg.stage2_reason != "" {
+      let _ = await Fs.write_text("\0legacy-unsupported", "native")
+      return Err("SHK-B001 --pipeline legacy is not supported for packages requiring Stage 2 (" + pkg.stage2_reason + ")")
+    }
     if emit == "obj" {
       return await rejected(native_problem("--pipeline legacy cannot emit an object"), pkg, pipeline, out, emit, json)
     }
@@ -1147,13 +1322,21 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return await rejected(native_problem("--release requires an executable"), pkg, pipeline, out, emit, json)
   }
   if native {
+    if let Some(msg) = await host_conflict(pkg, true, entry, json) {
+      return Err(msg)
+    }
     if let Some(d) = host_requirement(pkg, true) {
       let _ = await translate_host(pkg.sources)?
       return await rejected(d, pkg, pipeline, out, emit, json)
     }
   }
-  if !native && !device && !bootstrap && (await extended_host(pkg, wasi || backend == "wasm-gc")) {
-    return Ok(())
+  if !native && !device && !bootstrap {
+    if let Some(msg) = await host_conflict(pkg, wasi || backend == "wasm-gc", entry, json) {
+      return Err(msg)
+    }
+    if await extended_host(pkg, wasi || backend == "wasm-gc") {
+      return Ok(())
+    }
   }
   let mut trace_files = if trace { pkg.trace_files } else { [] }
   // Only a test sets this fault. The standalone compiler never has one.
@@ -1203,6 +1386,28 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       },
     }
   } else { None }
+  let pkg = match checked {
+    Some(c) => confirm_stage2_checked(pkg, c),
+    None => pkg,
+  }
+  if pkg.stage2_reason != "" {
+    if for_host != "" {
+      if for_host.contains("--pipeline legacy") {
+        let _ = await Fs.write_text("\0legacy-unsupported", backend)
+      } else {
+        await note("unsupported:check", resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, for_host), pkg)
+      }
+      return Err("SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + pkg.stage2_reason + ")")
+    }
+    if !device && !bootstrap {
+      if let Some(msg) = await host_conflict(pkg, native || wasi || backend == "wasm-gc", entry, json) {
+        return Err(msg)
+      }
+    }
+  }
+  if action == "run" && default_interpreter && pkg.stage2_reason == "" && (await Fs.read_text("\0host-backend")).is_ok() {
+    return Ok(())
+  }
   if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
   if !sample.is_empty() && wasi {
     let warmup = sample[1].to_int().ok_or("invalid warmup")?
@@ -1406,7 +1611,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut plan = ""
   if cached == "" {
     let mut files = initial.files
-    let direct = backend == "native" || backend == "jit" || device
+    let direct = backend == "native" || backend == "jit" || backend == "interpreter" || device
     let lowered = if bootstrap {
       let prelude = await Fs.read_text("\0prelude")?
       files = files.push(("<prelude>", prelude))
@@ -1515,7 +1720,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
             let (d, pkg) = authored(d, pkg)
             return await rejected(d, pkg, pipeline, out, emit, json)
           }
-          if !bootstrap && (await Fs.read_text("\0host-backend")).is_ok() {
+          if !bootstrap && pkg.stage2_reason == "" && (await Fs.read_text("\0host-backend")).is_ok() {
             return Ok(())
           }
           return Err(sourcemap.diagnostic(d, files, entry, json))
@@ -1529,7 +1734,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let _ = await Fs.remove_temp(dir)
     }
     let exe = dir + "/app.exe"
-    if await link.build_or_handoff(request, ["link", exe, cc, target, prefix, emit, plan], !bootstrap)? {
+    if await link.build_or_handoff(request, ["link", exe, cc, target, prefix, emit, plan], !bootstrap && pkg.stage2_reason == "")? {
       return Ok(())
     }
     if cached == "" { await incremental.write(key, request) }
@@ -1577,7 +1782,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       Err(d) => return Err(d.message),
     }
   }
-  let handed = await link.build_or_handoff(request, options, !bootstrap)?
+  let handed = await link.build_or_handoff(request, options, !bootstrap && pkg.stage2_reason == "")?
   if !handed && cached == "" { await incremental.write(key, request) }
   Ok(())
 }

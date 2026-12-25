@@ -24,10 +24,33 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) fn open(
+    pub(super) fn open_for(
+        cmd: &str,
         source: &str,
         mut read: impl FnMut(&str) -> io::Result<String>,
     ) -> Result<Self> {
+        let mut pre_inputs = vec![("@".to_owned(), source.to_owned())];
+        let mut pre_loaded = BTreeMap::<String, String>::new();
+        let mut pending: Vec<String> = crate::imports::parse_imports(source)
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .map(|i| i.path)
+            .collect();
+        while let Some(module) = pending.pop() {
+            if pre_loaded.contains_key(&module) {
+                continue;
+            }
+            if let Ok(text) = with_standard_module(&module, read(&module)) {
+                if let Ok(more) = crate::imports::parse_imports(&text) {
+                    pending.extend(more.into_iter().rev().map(|i| i.path));
+                }
+                pre_loaded.insert(module.clone(), text.clone());
+                pre_inputs.push((module, text));
+            }
+        }
+        crate::frontend::guard_unmigrated_sources(cmd, &pre_inputs, &[]).map_err(diagnostic)?;
+
         let mut names = vec![ENTRY.to_owned()];
         let mut sources = BTreeMap::from([(ENTRY.to_owned(), source.to_owned())]);
         let mut program = load_package(
@@ -35,7 +58,10 @@ impl Snapshot {
             |_, module| (0, module.into()),
             |_, module, id| {
                 debug_assert_eq!(id, names.len());
-                let text = with_standard_module(module, read(module))?;
+                let text = match pre_loaded.get(module) {
+                    Some(text) => text.clone(),
+                    None => with_standard_module(module, read(module))?,
+                };
                 names.push(module.into());
                 sources.insert(module.into(), text.clone());
                 Ok(text)

@@ -1033,8 +1033,13 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0core-bench" => gpu::bench_service(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0gpu" => gpu_service(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0gpu-science" => science_service(&args[2..])?,
-        "Process.spawn" if matches!(arg(0)?, "\0jit" | "\0interpreter") => {
-            execute_core(arg(2)?, arg(3)? == "true", arg(0)? == "\0jit")?
+        "Process.spawn" if matches!(arg(0)?, "\0jit" | "\0interpreter" | "\0test-core") => {
+            execute_core(
+                arg(2)?,
+                arg(3)? == "true",
+                arg(0)? == "\0jit",
+                arg(0)? != "\0test-core",
+            )?
         }
         "Fs.list" => {
             let mut names = fs::read_dir(arg(0)?)?
@@ -1686,7 +1691,12 @@ fn user_input(request: &str) -> io::Result<crate::Input> {
     Ok(input)
 }
 
-fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>> {
+fn execute_core(
+    request: &str,
+    json: bool,
+    jit: bool,
+    record_route: bool,
+) -> io::Result<Vec<String>> {
     let mut input = user_input(request)?;
     if let Err(errors) = crate::ir::verify(&input.core) {
         return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));
@@ -1700,12 +1710,12 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         }
     };
     let target = if jit { "jit" } else { "interpreter" };
-    let outcome = if jit {
+    let run_jit = |verified: &crate::ir::Verified<'_>| -> io::Result<Result<(), Vec<String>>> {
         use shiki_interpreter::native_codegen::jit::{self, Rejection};
-        let code = match jit::compile_verified(&verified) {
+        let code = match jit::compile_verified(verified) {
             Ok(code) => code,
             Err(Rejection::Unsupported(u)) => {
-                return Ok(refused(target, &u, &input.sources, json));
+                return Ok(Err(refused(target, &u, &input.sources, json)));
             }
             Err(e) => {
                 let message = format!("JIT: {e:?}");
@@ -1718,22 +1728,42 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
             .function("main")
             .or_else(|| code.function("@::main"))
             .ok_or_else(|| io::Error::other("missing main function"))?;
-        stage2_route(Some(target), "core", None);
-        code.call(main, None).map(|_| ())
+        if record_route {
+            stage2_route(Some(target), "core", None);
+        }
+        Ok(match code.call(main, None) {
+            Ok(_) => Ok(()),
+            Err(d) => Err(failed(&d, &input.sources, json)),
+        })
+    };
+    let outcome = if jit {
+        match run_jit(&verified)? {
+            Ok(()) => Ok(()),
+            Err(out) => return Ok(out),
+        }
     } else {
-        let vm = match crate::ir::compile_with_config(&verified, &config) {
-            Ok(vm) => vm,
-            Err(u) => return Ok(refused(target, &u, &input.sources, json)),
-        };
-        let main = vm
-            .function("main")
-            .or_else(|| vm.function("@::main"))
-            .ok_or_else(|| io::Error::other("missing main function"))?;
-        stage2_route(Some(target), "core", None);
-        vm.run_entry(
-            main,
-            verified.program().functions[main.0].signature.item.span,
-        )
+        match crate::ir::compile_with_config(&verified, &config) {
+            Ok(vm) => {
+                let main = vm
+                    .function("main")
+                    .or_else(|| vm.function("@::main"))
+                    .ok_or_else(|| io::Error::other("missing main function"))?;
+                if record_route {
+                    stage2_route(Some(target), "core", None);
+                }
+                vm.run_entry(
+                    main,
+                    verified.program().functions[main.0].signature.item.span,
+                )
+            }
+            // CoreVm only supports a subset of verified Core (e.g. scalar
+            // MakeDyn). Fall through to in-process Core JIT on the same
+            // verified Core IR before refusing (never back to Stage 0).
+            Err(_) => match run_jit(&verified)? {
+                Ok(()) => Ok(()),
+                Err(out) => return Ok(out),
+            },
+        }
     };
     Ok(match outcome {
         Err(d) => failed(&d, &input.sources, json),
