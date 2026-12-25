@@ -7,11 +7,11 @@ import Candidate from '../../../Candidate.astro'
 
 配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。 CLI、プロバイダー、WASI 実行系の依存一覧とライセンスは `dependencies.json` と `THIRD-PARTY.txt` にあります。
 
-ADR 0317 で SemVer 0.x に移行しました。Phase 6〜11 のマイルストーンは `0.5.0 → 0.6.0 → 0.7.0 → 0.8.0 → 0.9.0` です。0.8.0 は Phase 9 と 10 に対応します。Phase 11 の 0.9.0 ではバイト列、数値配列、科学計算と論文図の出力を強化しました。
+ADR 0317 で SemVer 0.x に移行しました。Phase 6〜16 のマイルストーンは `0.5.0 → 0.6.0 → 0.7.0 → 0.8.0 → 0.9.0 → 0.10.0` です。0.8.0 は Phase 9・10 に、0.9.0 は Phase 11（バイト列、数値配列、科学計算、論文図出力）に対応します。0.10.0 は Phase 12〜16 に対応し、Stage 2 Core の最適化と並行機能（`Once`・`watch`・`broadcast`・`Channel(0)`）、自動 `wasip1` フォールバックを廃した WasmGC・WASI 0.2 の完全 AOT と 3 ターゲット Wasm ゲート、Web/Cloud 向け HTTP クライアント・SSE・`CookieJar`・ストリーミング、Atomistic Foundations（`extern "C"` 出力配列、`Tcp.listen`、`Wit.call` 予算制御、ストリーミング圧縮・アーカイブ、ランダムアクセス `File`）、および CI の 2.4 倍高速化を導入しました。
 
 GPU 用の単体実行ファイルをビルドするには、CLI と `lib/shiki/` を一緒に配置します。ZIP にはネイティブ用と GPU 用のプロバイダがあり、CLI には WASI 実行系とプロバイダが埋め込まれています。WASI 0.2、型付きコンポーネントと WebGPU の詳細は[ターゲット別の対応状況](../../reference/targets/)を参照してください。
 
-`0.9.0` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。
+`0.10.0` は Edition 2026 の開発版です。インストール済みの Shiki を上書きせず、空のフォルダで試せます。
 
 ## CLI を入手する
 
@@ -46,7 +46,7 @@ ZIP を展開し、`manifest.json` のあるフォルダに移動します。Win
 ./shiki test examples/factorial.shiki
 ```
 
-最初に `shiki 0.9.0` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
+最初に `shiki 0.10.0` が表示され、互換性の結果に `"compatible":true` が含まれることを確認します。文字列の例の出力は次の 3 行です。
 
 ```text
 Some(42)

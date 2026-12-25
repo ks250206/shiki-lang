@@ -12,7 +12,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **0.9.0** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **0.10.0** and verify its SHA-256](https://ks250206.github.io/shiki-lang/guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. This development build includes the default CLI and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC.
 
