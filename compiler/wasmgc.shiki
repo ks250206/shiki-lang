@@ -26,6 +26,7 @@ import mono
 import check
 import infer
 import ast
+import refine
 import resolve
 import core_js
 import sourcemap
@@ -5486,7 +5487,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
         }
       }
       let program = placed(wasi_package(checked, false).and_then(fn(pkg: hir.Package) { lower.reachable(hir.Package { trace_files, ..pkg }, "handle") }))?
-      return module_bytes(core_opt.optimize(program, disabled)?, true, files, [], disabled).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
+      return module_bytes(core_opt.optimize(refine.apply(program, disabled)?.program, disabled)?, true, files, [], disabled).map_err(fn(u: Unsupported) { resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature) })
     }
   }
   // Only an async `main` can await the operations of the WASI host.
@@ -5502,7 +5503,7 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
       return Err(resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature))
     }
   }
-  match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, [], disabled) {
+  match module_bytes(core_opt.optimize(refine.apply(p, disabled)?.program, disabled)?, wasi, files, [], disabled) {
     Ok(bs) => Ok(bs),
     Err(u) if wasi => Err(resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature)),
     Err(u) => Err(reject(u)),

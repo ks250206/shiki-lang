@@ -95,7 +95,7 @@ impl fmt::Display for UnknownOptPass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, tensor-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, reuse, slot-compression, composite-calls, array-growth, structured-control, range-facts, scalar-operands, dce, all, or none)",
+            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, tensor-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, reuse, slot-compression, composite-calls, array-growth, structured-control, range-facts, scalar-operands, refinement-elision, dce, all, or none)",
             self.token
         )
     }
@@ -277,8 +277,9 @@ impl OptConfig {
                 self.composite_calls = false;
                 Ok(())
             }
-            // ADR 0372: passes of the self-hosted Wasm emitter only.
-            "array-growth" | "structured-control" | "range-facts" | "scalar-operands" => Ok(()),
+            // ADR 0372, ADR 0404: passes of the self-hosted compiler only.
+            "array-growth" | "structured-control" | "range-facts" | "scalar-operands"
+            | "refinement-elision" => Ok(()),
             "none" => Ok(()),
             "all" | "*" => {
                 *self = Self::none();
@@ -1131,13 +1132,14 @@ mod tests {
             ]
         );
         assert_eq!(OptConfig::none().enabled_passes(), Vec::<OptPass>::new());
-        // ADR 0372: the names of the Wasm emitter change nothing here.
+        // ADR 0372, ADR 0404: these names change nothing here.
         let mut wasm = OptConfig::default();
         for token in [
             "array-growth",
             "structured-control",
             "range-facts",
             "scalar-operands",
+            "refinement-elision",
         ] {
             wasm.disable_token(token).unwrap();
         }

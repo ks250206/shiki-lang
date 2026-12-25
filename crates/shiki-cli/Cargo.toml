@@ -507,3 +507,7 @@ path = "tests/selfhost_typed_handlers.rs"
 [[test]]
 name = "selfhost_phase17_const_nat_arith"
 path = "tests/selfhost_phase17_const_nat_arith.rs"
+
+[[test]]
+name = "selfhost_phase17_refinement_elision"
+path = "tests/selfhost_phase17_refinement_elision.rs"

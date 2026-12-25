@@ -748,6 +748,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-B007" => {
             "Drop --pipeline legacy or SHIKI_PIPELINE=legacy. Native and WASI (`--target wasm`) builds then compile directly, and report SHK-B001 at what they cannot compile. shiki run uses the interpreter."
         }
+        "SHK-B008" => {
+            "The note tells whether the compiler removed the runtime check of a refined type. A retained check runs as written. Test the condition before the constructor call to let the compiler prove it."
+        }
         "SHK-B003" => "Check the compatibility baseline and reported differences.",
         "SHK-W001" => "Remove unused parameters or prefix intentionally unused names with _.",
         "SHK-W002" => "Run shiki fmt or shiki lint --fix and review the formatting.",

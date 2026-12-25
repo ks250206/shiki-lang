@@ -17,6 +17,7 @@ import types
 import link
 import lower
 import parser
+import refine
 import resolve
 import sourcemap
 
@@ -171,7 +172,7 @@ pub fn wasi_bench(checked: infer.Checked, files: Array[(String, String)], name: 
         resolve.FnSig { name, function: ast.Function { test: false, ..g.function }, ..g }
       }).collect()
       let program = harness(core_opt.faulty(lower.reachable(hir.Package { functions, ..p }, "main"), fault == "main-result")?, f.decl.file, id.span.start)
-      return wasmgc.benchmark(core_opt.optimize(program, disabled)?, files, warmup, iterations, disabled).map_err(fn(message: String) { resolve.problem("SHK-B001", f.decl, message) })
+      return wasmgc.benchmark(core_opt.optimize(refine.apply(program, disabled)?.program, disabled)?, files, warmup, iterations, disabled).map_err(fn(message: String) { resolve.problem("SHK-B001", f.decl, message) })
     }
   }
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "missing WASI benchmark " + name))

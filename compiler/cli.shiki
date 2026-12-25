@@ -31,6 +31,7 @@ import native_clif
 import native_formats
 import origins
 import parser
+import refine
 import resolve
 import shapes
 import stage2_req
@@ -1582,9 +1583,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut trace_files = if trace { pkg.trace_files } else { [] }
   // Only a test sets this fault. The standalone compiler never has one.
   let fault = (await Fs.read_text("\0core-fault")).unwrap_or("")
-  let disabled = if wasi || ["wasm-gc", "js", "gpu"].contains(backend) { await Fs.read_text("\0opt-disable")? } else { "" }
+  let disabled = if !bootstrap { await Fs.read_text("\0opt-disable")? } else { "" }
   let scope = if pkg.cache { action + "/" + backend + "/" + profile + "/" + target } else { "" }
-  let key = if !device && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
+  // The cache holds no notes, so `--explain` lowers the program again.
+  let key = if !explain && !device && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
     await incremental.graph(pkg.sources, pkg.files, trace_files, [scope, disabled, trace.to_string(), if backend == "js" { out } else { "" }])
   } else { "" }
   let saved = await incremental.read("graph " + action, key)
@@ -1816,6 +1818,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if prefix == "" { prefix = sourcemap.parent(out) + ".shiki" }
   let mut request = cached
   let mut plan = ""
+  let mut sites: Array[refine.Site] = []
   if cached == "" {
     let mut files = initial.files
     let direct = backend == "native" || backend == "jit" || backend == "interpreter" || device
@@ -1889,6 +1892,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     let program = if copied { authored_spans(program, pkg.sources) } else { program }
     let program = if backend == "gpu" { core_opt.gpu(program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })? } else { program }
+    let program = if bootstrap || backend == "gpu" { program } else {
+      let r = refine.apply(program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
+      sites = r.sites
+      r.program
+    }
     request = if emit == "core" { "" } else if emit == "core-json" { core_json.request(program, files, bootstrap) } else { core_bin.request(program, files, bootstrap) }
     if backend == "gpu" {
       if action == "build" {
@@ -1977,6 +1985,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
             let name = original_pkg.sources.get(i).unwrap_or((file, source)).0
             let path = pkg.trace_files.get(i).unwrap_or((name, source)).0
             result = result.push(name).push(path).push(source)
+            // Like the other notes, only for the files of the user.
+            if i > 0 && !(await Fs.exists(path)).unwrap_or(false) { continue }
+            for s in sites {
+              if s.at.file != i || ir.is_synthetic(s.at) { continue }
+              let d = resolve.problem(refine.CODE, resolve.Loc { file: 0, start: s.at.start, end: s.at.end }, refine.text(s))
+              await Cli.stderr(sourcemap.note(d, [(path, source)], path, json) + "\n")?
+            }
           }
         }
         return await service("\0native", result)

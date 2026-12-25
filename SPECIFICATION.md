@@ -1088,6 +1088,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0399](specification/0399-unified-test-plan-and-runner.md) | Stage 2 のテスト計画と結果形式、単一実行ファイルによるケースごとの隔離実行 |
 | [ADR 0400](specification/0400-typed-derive-templates.md) | 宣言時に 1 回展開する型付き derive テンプレートと基本型リフレクション |
 | [ADR 0402](specification/0402-const-nat-linear-arithmetic.md) | `const N: Nat` の限定線形算術（`N + M`、`where` 付き `N - 1`）と正規化（Phase 17.2b / A2） |
+| [ADR 0404](specification/0404-deterministic-refinement-elision.md) | 決定的な予算付き線形判定による篩型・不変条件の実行時検査の省略と `--explain` の `SHK-B008`（Phase 17.4b / D1） |
 | [ADR 0410](specification/0410-codec-generic-methods-and-typed-async-handlers.md) | Codec 制約付きメソッド・impl の総称制約・型付き非同期ハンドラー |
 | [ADR 0411](specification/0411-dyn-trait-async-methods-core.md) | Core におけるトレイトオブジェクトの非同期メソッド |
 

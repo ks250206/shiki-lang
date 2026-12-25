@@ -49,7 +49,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki build lib.shiki --target browser` | ブラウザ向けライブラリを生成 |
 | `shiki build lib.shiki --bindings python` / `--bindings rust` | 検査済み関数と CPU テンソルのライブラリを生成 |
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
-| `shiki build file.shiki --target native --explain` | [使用するバックエンドと更新がコピーになる箇所を表示](../../guide/build/) |
+| `shiki build file.shiki --target native --explain` | [使用するバックエンド、更新がコピーになる箇所、省いた検査を表示](../../guide/build/) |
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
 | `shiki run file.shiki --target jit` / `shiki test file.shiki --target jit` | [Cranelift でプロセス内にコンパイルして実行](#cranelift-jit)。全体を実行前に判定し、範囲外なら何も実行せずに `SHK-B001` |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行。テストが 1 つも無ければ `no tests found` と表示（終了コード 0） |
@@ -418,6 +418,8 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 `SHK-B006` はコンパイラ自身の不具合で、生成した中間コードが検証に通らなかったことを示します。プログラムの誤りではありません。`--pipeline auto` でも別の方式には切り替えず、ここで止まります。メッセージの末尾にある検証器の詳細を添えて報告してください。
 
 `SHK-B007` は警告で、ネイティブまたは WASI Preview 1（`--target wasm`、`--target` 省略時を含む）のビルドに非推奨の `--pipeline legacy`（または `SHIKI_PIPELINE=legacy`）を指定したことを示します。ビルドは成功しますが、生成物は直接出力ではなくインタプリタとソース本文を同梱したものです。移行の手順は [ビルド](../../guide/build/#インタプリタを同梱する方式は非推奨) を参照してください。
+
+`SHK-B008` も `--explain` の注記で、`newtype` の条件や `invariant` の実行時検査を省いたか残したかと、その理由を示します。エラーではありません。[実行時の検査が省かれる場所を確かめる](../../guide/checked-records/#実行時の検査が省かれる場所を確かめる) を参照してください。
 
 ## JSON と終了コード
 

@@ -16,6 +16,7 @@ import hir
 import infer
 import lower
 import check
+import refine
 import resolve
 import types
 import ast
@@ -817,7 +818,7 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
       exports = exports.insert(f.name).insert("@::" + f.name)
     }
   }
-  let p = core_opt.optimize_with_exports(lower.core(hir.Package { trace_files, ..pkg })?, disabled, exports)?
+  let p = core_opt.optimize_with_exports(refine.apply(lower.core(hir.Package { trace_files, ..pkg })?, disabled)?.program, disabled, exports)?
   let m = match emit(pkg, p) {
     Ok(m) => m,
     Err(u) => return Err(reject(u)),

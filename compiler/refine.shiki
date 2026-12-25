@@ -1,0 +1,1427 @@
+module refine
+
+// ADR 0404. Drop the runtime check of a refinement (`newtype T = B where P`
+// or a struct `invariant`) if the program proves it at the place of the check.
+//
+// The pass reads lowered Core. Each value has one definition there, so a fact
+// about a value stays true: an assignment to a `mut` binding and a loop make
+// new values. A check is a call to the generated constructor `T@try_from`.
+// The pass runs that constructor on symbolic arguments, under the facts that
+// hold at the call. The call goes away only if every possible path returns
+// `Ok` and no operation on it can trap. In all other cases, and when the step
+// budget ends, the call stays as it was.
+//
+// No solver process, cache or clock takes part. `shiki prove` is unrelated.
+import ir
+import ir.{Op, Literal, Exit, Callee, Ty, Program, Function, Block, Instruction, Edge, Span}
+import async_sm
+import comptime
+import core_opt
+import lower
+import resolve
+import verify
+import wasm_opt
+
+pub const CODE: String = "SHK-B008"
+
+// Each value that is read, operation that is run and pair of inequalities
+// that is combined takes one step. The budget is for one check.
+const BUDGET: Int = 4096
+// How many inequalities one proof may hold.
+const SYSTEM: Int = 256
+const DEPTH: Int = 64
+
+const PROVEN: String = "proven by contextual linear facts (trap-free)"
+const OVERFLOW: String = "potential Int overflow in predicate"
+const DIVISION: String = "potential division by zero or overflow in predicate"
+const CALL: String = "function call in predicate"
+const UNSUPPORTED: String = "non-linear / unsupported expression"
+const UNPROVEN: String = "unproven"
+const EXHAUSTED: String = "solver budget exceeded"
+const RECURSION: String = "in recursion, where the check counts toward the call depth limit"
+const BRANCH: String = "the failure branch uses an operation that a target may reject"
+
+pub struct Site { pub at: Span, pub name: String, pub elided: Bool, pub reason: String }
+
+pub struct Elision { pub program: Program, pub sites: Array[Site] }
+
+pub fn text(s: Site) -> String {
+  format("check of '{}' {}: {}", s.name, if s.elided { "elided" } else { "retained" }, s.reason)
+}
+
+// ---- linear sums --------------------------------------------------------------
+
+// `high * 2^32 + low` with `0 <= low < 2^32`. The bounds of Int and their
+// sums need more than 64 bits.
+struct Wide { high: Int, low: Int }
+
+const WORD: Int = 4294967296
+// The largest factor and the largest `high` of a sum that later steps use.
+// With them no computation below leaves the range of Int.
+const FACTOR: Int = 536870912
+
+fn carry(high: Int, low: Int) -> Wide { Wide { high: high + (low >> 32), low: low & 4294967295 } }
+
+fn wide(n: Int) -> Wide { carry(0, n) }
+
+// `base + k1 * atom1 + k2 * atom2 + ...`, by increasing atom, no zero factor.
+struct Sum { base: Wide, terms: Array[(Int, Int)] }
+
+fn constant(n: Int) -> Sum { Sum { base: wide(n), terms: [] } }
+
+// `a * x + b * y`, for factors up to FACTOR and sums that are `small`.
+fn mix(x: Sum, a: Int, y: Sum, b: Int) -> Sum {
+  let mut terms: Array[(Int, Int)] = []
+  let mut i = 0
+  let mut j = 0
+  while i < x.terms.len() || j < y.terms.len() {
+    let p = if i < x.terms.len() { x.terms[i].0 } else { Int.MAX }
+    let q = if j < y.terms.len() { y.terms[j].0 } else { Int.MAX }
+    let id = if p < q { p } else { q }
+    let mut k = 0
+    if p == id {
+      k += a * x.terms[i].1
+      i += 1
+    }
+    if q == id {
+      k += b * y.terms[j].1
+      j += 1
+    }
+    if k != 0 { terms = terms.push((id, k)) }
+  }
+  Sum { base: carry(a * x.base.high + b * y.base.high, a * x.base.low + b * y.base.low), terms }
+}
+
+fn magnitude(n: Int) -> Int { if n < 0 { -n } else { n } }
+
+fn small(s: Sum) -> Bool {
+  for (_, k) in s.terms { if magnitude(k) > FACTOR {
+    return false
+  }
+  }
+  magnitude(s.base.high) <= WORD
+}
+
+fn gcd(a: Int, b: Int) -> Int {
+  let mut a = a
+  let mut b = b
+  while b != 0 {
+    let r = a % b
+    a = b
+    b = r
+  }
+  a
+}
+
+// `s >= 0` divided by the common factor of its atoms. The atoms are integers,
+// so the constant rounds down.
+fn tight(s: Sum) -> Sum {
+  let mut g = 0
+  for (_, k) in s.terms { g = gcd(magnitude(k), g) }
+  if g <= 1 || g > FACTOR {
+    return s
+  }
+  let mut terms: Array[(Int, Int)] = []
+  for (id, k) in s.terms { terms = terms.push((id, k / g)) }
+  let mut high = s.base.high / g
+  let mut rest = s.base.high - high * g
+  if rest < 0 {
+    high -= 1
+    rest += g
+  }
+  Sum { base: carry(high, (rest * WORD + s.base.low) / g), terms }
+}
+
+fn below(a: Wide, b: Wide) -> Bool { a.high < b.high || a.high == b.high && a.low < b.low }
+
+fn negative(s: Sum) -> Bool { s.terms.is_empty() && s.base.high < 0 }
+
+// The value of a sum without atoms, if it is an Int.
+fn fixed(s: Sum) -> Option[Int] {
+  if s.terms.is_empty() && s.base.high >= -2147483648 && s.base.high < 2147483648 { Some(s.base.high * WORD + s.base.low) } else { None }
+}
+
+// ---- proofs -------------------------------------------------------------------
+
+// What a value is known to be. `Test` compares a sum with zero.
+enum Val {
+  Num(Sum),
+  Known(Bool),
+  Test(String, Sum),
+  Rec(Array[Val]),
+  Tag(Int, Array[Val]),
+  // Any other value, by a name that equal values may share.
+  Ref(String, Ty),
+}
+
+struct Proof {
+  budget: Int,
+  // Atoms stand for unknown Int values.
+  atoms: Map[String, Int],
+  // Sums that are never negative: for every atom, and on the present path.
+  known: Array[Sum],
+  path: Array[Sum],
+  // Sums that are not zero.
+  apart: Array[Sum],
+  // The values whose invariant is already on the path.
+  seen: Set[String],
+  memo: Map[Int, Val],
+  // A step lost what a value is.
+  vague: Bool,
+}
+
+fn start() -> Proof {
+  Proof { budget: BUDGET, atoms: Map.new(), known: [], path: [], apart: [], seen: Set.new(), memo: Map.new(), vague: false }
+}
+
+fn spend(s: Proof) -> Proof { Proof { budget: s.budget - 1, ..s } }
+
+fn fact(s: Proof, x: Sum) -> Proof { if x.terms.is_empty() || !small(x) { s } else { Proof { path: s.path.push(tight(x)), ..s } } }
+
+// Keep the tightest of the inequalities over the same atoms.
+fn include(system: Array[Sum], x: Sum) -> Array[Sum] {
+  let mut out = system
+  for i in 0..<out.len() {
+    if out[i].terms == x.terms {
+      if below(x.base, out[i].base) { out[i] = x }
+      return out
+    }
+  }
+  out.push(x)
+}
+
+fn factor(s: Sum, id: Int) -> Int {
+  for (a, k) in s.terms { if a == id {
+    return k
+  }
+  }
+  0
+}
+
+// The atom whose elimination combines the fewest pairs, and the first of them.
+fn cheapest(system: Array[Sum], atoms: Int) -> Int {
+  let mut above = Array.filled(atoms, 0)
+  let mut under = Array.filled(atoms, 0)
+  for s in system {
+    for (id, k) in s.terms { if k > 0 { above[id] += 1 } else { under[id] += 1 } }
+  }
+  let mut best = -1
+  for id in 0..<atoms {
+    if above[id] + under[id] > 0 && (best < 0 || above[id] * under[id] < above[best] * under[best]) { best = id }
+  }
+  best
+}
+
+// Whether `goal >= 0` follows from the facts. Fourier-Motzkin elimination
+// refutes the integer negation `-goal - 1 >= 0`. An inequality with large
+// numbers is left out, which can only lose a proof.
+fn holds(s: Proof, goal: Sum) -> (Proof, Bool) {
+  if goal.terms.is_empty() {
+    return (s, goal.base.high >= 0)
+  }
+  let negated = tight(mix(goal, -1, constant(-1), 1))
+  if !small(negated) {
+    return (s, false)
+  }
+  let facts = s.known.concat(s.path)
+  let atoms = s.atoms.len()
+  let mut s = s
+  let mut system = [negated]
+  let mut linked = Array.filled(atoms, false)
+  for (id, _) in negated.terms { linked[id] = true }
+  let mut taken = Array.filled(facts.len(), false)
+  let mut grew = true
+  while grew {
+    grew = false
+    for (i, f) in facts.iter().enumerate() {
+      if taken[i] { continue }
+      let mut shares = false
+      for (id, _) in f.terms { shares = shares || linked[id] }
+      if !shares { continue }
+      taken[i] = true
+      grew = true
+      for (id, _) in f.terms { linked[id] = true }
+      system = include(system, f)
+    }
+  }
+  while system.len() <= SYSTEM {
+    let id = cheapest(system, atoms)
+    if id < 0 {
+      return (s, false)
+    }
+    let mut kept: Array[Sum] = []
+    let mut above: Array[Sum] = []
+    let mut under: Array[Sum] = []
+    for x in system {
+      let k = factor(x, id)
+      if k > 0 { above = above.push(x) } else if k < 0 { under = under.push(x) } else { kept = kept.push(x) }
+    }
+    for x in above {
+      for y in under {
+        s = spend(s)
+        if s.budget < 0 {
+          return (s, false)
+        }
+        let a = factor(x, id)
+        let b = -factor(y, id)
+        let g = gcd(a, b)
+        let next = tight(mix(x, b / g, y, a / g))
+        if negative(next) {
+          return (s, true)
+        }
+        if next.terms.is_empty() || !small(next) { continue }
+        kept = include(kept, next)
+        if kept.len() > SYSTEM {
+          return (Proof { budget: -1, ..s }, false)
+        }
+      }
+    }
+    system = kept
+  }
+  (Proof { budget: -1, ..s }, false)
+}
+
+fn opposite(op: String) -> String {
+  match op { "lt" => "ge", "ge" => "lt", "gt" => "le", "le" => "gt", "eq" => "ne", _ => "eq" }
+}
+
+// The sums that are not negative if `d op 0`.
+fn implied(op: String, d: Sum) -> Array[Sum] {
+  match op {
+    "lt" => [mix(d, -1, constant(-1), 1)],
+    "le" => [mix(d, -1, constant(0), 1)],
+    "gt" => [mix(d, 1, constant(-1), 1)],
+    "ge" => [d],
+    "eq" => [d, mix(d, -1, constant(0), 1)],
+    _ => [],
+  }
+}
+
+fn decide(s: Proof, op: String, d: Sum) -> (Proof, Bool) {
+  if op == "ne" {
+    if s.apart.contains(d) || s.apart.contains(mix(d, -1, constant(0), 0)) {
+      return (s, true)
+    }
+    let (s, less) = decide(s, "lt", d)
+    return if less { (s, true) } else { decide(s, "gt", d) }
+  }
+  let mut s = s
+  for goal in implied(op, d) {
+    let (next, yes) = holds(s, goal)
+    s = next
+    if !yes {
+      return (s, false)
+    }
+  }
+  (s, true)
+}
+
+fn suppose(s: Proof, op: String, d: Sum) -> Proof {
+  let mut s = s
+  if op == "ne" { s = Proof { apart: s.apart.push(d), ..s } }
+  for x in implied(op, d) { s = fact(s, x) }
+  s
+}
+
+// `x != 0` says something to linear arithmetic once the sign of `x` is known.
+fn separate(s: Proof) -> Proof {
+  let mut s = s
+  for d in s.apart {
+    for op in ["ge", "le"] {
+      let (next, yes) = decide(s, op, d)
+      s = if yes { suppose(next, if op == "ge" { "gt" } else { "lt" }, d) } else { next }
+    }
+  }
+  s
+}
+
+// ---- constructors ---------------------------------------------------------------
+
+// The generated constructor of a refined type. Field `k` of the record is
+// parameter `fields[k]`.
+struct Maker { index: Int, ty: Ty, name: String, fields: Array[Int], record: Int, variant: Int, closed: Bool }
+
+struct World { p: Program, makers: Array[Maker], by_function: Map[Int, Int] }
+
+fn adt_name(p: Program, t: Ty) -> String { match t { Ty.Adt(i, _) => p.adts[i].item.name, _ => "" } }
+
+fn maker(p: Program, index: Int) -> Option[Maker] {
+  let f = p.functions[index]
+  let sig = f.signature
+  if !sig.item.name.ends_with("@try_from") || f.kind != ir.FunctionKind.Plain || f.declaration.is_some() || f.blocks.is_empty() || sig.row != ir.pure() {
+    return None
+  }
+  let ty = match sig.result { Ty.Adt(r, [t, Ty.String]) if p.adts[r].item.name == "Result" => t, _ => return None }
+  let mut record = -1
+  let mut variant = -1
+  let mut fields: Array[Int] = []
+  for b in f.blocks {
+    for i in b.instructions {
+      match i.op {
+        Op.Record(fs) if i.result.ty == ty => {
+          if record >= 0 || fs.len() != sig.params.len() {
+            return None
+          }
+          record = i.result.id
+          fields = Array.filled(fs.len(), -1)
+          for (k, v) in fs {
+            for (n, d) in f.blocks[0].params.iter().enumerate() { if d.id == v { fields[k] = n } }
+          }
+        },
+        Op.Variant(0, xs) if i.result.ty == sig.result => {
+          if variant >= 0 || xs != [record] {
+            return None
+          }
+          variant = i.result.id
+        },
+        _ => (),
+      }
+    }
+  }
+  if variant < 0 || fields.contains(-1) {
+    return None
+  }
+  Some(Maker { index, ty, name: adt_name(p, ty).split("::").last().unwrap_or(""), fields, record, variant, closed: false })
+}
+
+// Core erases the arguments of `T[N]` for a `const N: Nat` and the widths of
+// integers, so constructors with different predicates can share a type. A
+// value of the type then tells nothing. The same holds if anything else in
+// the program makes such a value without the check.
+fn world(p: Program) -> World {
+  let mut makers: Array[Maker] = []
+  let mut by_function: Map[Int, Int] = Map.new()
+  for index in 0..<p.functions.len() {
+    if let Some(m) = maker(p, index) {
+      by_function = by_function.insert(index, makers.len())
+      makers = makers.push(m)
+    }
+  }
+  if makers.is_empty() {
+    return World { p, makers, by_function }
+  }
+  let mut open: Set[Int] = Set.new()
+  for i in 0..<makers.len() {
+    for j in 0..<i { if makers[i].ty == makers[j].ty { open = open.insert(i).insert(j) } }
+  }
+  for (index, f) in p.functions.iter().enumerate() {
+    for b in f.blocks {
+      for i in b.instructions {
+        let makes = match i.op { Op.Record(_) => true, Op.Intrinsic(_, _) => true, _ => false }
+        if !makes { continue }
+        for (k, m) in makers.iter().enumerate() { if m.ty == i.result.ty && m.index != index { open = open.insert(k) } }
+      }
+    }
+  }
+  for k in 0..<makers.len() { makers[k] = Maker { closed: !open.contains(k), ..makers[k] } }
+  World { p, makers, by_function }
+}
+
+// The generated `value` of a newtype. No written function can name its field.
+fn getter(p: Program, index: Int) -> Bool {
+  let f = p.functions[index]
+  if f.blocks.len() != 1 || f.signature.params.len() != 1 {
+    return false
+  }
+  let named = match f.signature.params[0].ty {
+    Ty.Adt(i, _) => match p.adts[i].shape { ir.Shape.Record([only]) => only.item.name == "@inner", _ => false },
+    _ => false,
+  }
+  let b = f.blocks[0]
+  if !named || b.instructions.len() != 1 {
+    return false
+  }
+  let i = b.instructions[0]
+  i.op == Op.Field(b.params[0].id, 0) && b.terminator.unwrap().kind == Exit.Return(i.result.id)
+}
+
+// ---- symbolic values --------------------------------------------------------------
+
+fn low() -> Wide { wide(Int.MIN) }
+fn high() -> Wide { wide(Int.MAX) }
+
+// Between `least` and `most`.
+fn between(x: Sum, least: Wide, most: Wide) -> Array[Sum] {
+  [mix(x, 1, Sum { base: least, terms: [] }, -1), mix(x, -1, Sum { base: most, terms: [] }, 1)]
+}
+
+fn atom(s: Proof, key: String, least: Int) -> (Proof, Val) {
+  if let Some(id) = s.atoms.get(key) {
+    return (s, Val.Num(Sum { base: wide(0), terms: [(id, 1)] }))
+  }
+  let id = s.atoms.len()
+  let x = Sum { base: wide(0), terms: [(id, 1)] }
+  (Proof { atoms: s.atoms.insert(key, id), known: s.known.concat(between(x, wide(least), high())), ..s }, Val.Num(x))
+}
+
+fn unknown(s: Proof, key: String, t: Ty) -> (Proof, Val) {
+  match t { Ty.Int => atom(s, key, Int.MIN), _ => (s, Val.Ref(key, t)) }
+}
+
+// Whether the fields of a value never change. A `Cell` has one that does.
+fn stable(p: Program, t: Ty) -> Bool {
+  let name = adt_name(p, t)
+  name != "" && !name.starts_with("$") && !name.starts_with("@host")
+}
+
+fn project(w: World, s: Proof, v: Val, k: Int, t: Ty) -> (Proof, Option[Val]) {
+  match v {
+    Val.Rec(xs) => (s, xs.get(k)),
+    Val.Ref(key, owner) if stable(w.p, owner) => {
+      let s = facts_of(w, s, key, owner)
+      let (s, x) = unknown(s, key + "." + k.to_string(), t)
+      (s, Some(x))
+    },
+    _ => (s, None),
+  }
+}
+
+// A value of a refined type passed its check when it was made.
+fn facts_of(w: World, s: Proof, key: String, t: Ty) -> Proof {
+  if s.seen.contains(key) {
+    return s
+  }
+  let mut s = Proof { seen: s.seen.insert(key), ..s }
+  for m in w.makers {
+    if !m.closed || m.ty != t { continue }
+    let ps = w.p.functions[m.index].signature.params
+    let mut args = Array.filled(ps.len(), Val.Known(false))
+    for (k, n) in m.fields.iter().enumerate() {
+      let (next, x) = unknown(s, key + "." + k.to_string(), ps[n].ty)
+      s = next
+      args[n] = x
+    }
+    s = passed(w, s, m, args)
+  }
+  s
+}
+
+// What follows from the constructor having returned `Ok` for `args`. Only a
+// single way to `Ok` gives facts.
+fn passed(w: World, s: Proof, m: Maker, args: Array[Val]) -> Proof {
+  let r = walk(w, Proof { path: [], apart: [], ..s }, m, args, true)
+  let (path, apart) = if r.ways.len() == 1 { r.ways[0] } else { ([], []) }
+  Proof { path: s.path.concat(path), apart: s.apart.concat(apart), seen: s.seen, vague: s.vague, ..r.proof }
+}
+
+fn arithmetic(s: Proof, key: String, op: String, x: Sum, y: Sum, trusted: Bool) -> (Proof, Result[Val, String]) {
+  let (a, b) = (fixed(x), fixed(y))
+  if let (Some(a), Some(b)) = (a, b) {
+    return match comptime.int_op(op, a, b) {
+      Some(n) => (s, Ok(Val.Num(constant(n)))),
+      None if trusted => lost(s, key),
+      None => (s, Err(if op == "/" || op == "%" { DIVISION } else { OVERFLOW })),
+    }
+  }
+  if op == "/" || op == "%" {
+    return quotient(s, key, op, x, y, trusted)
+  }
+  let zero = constant(0)
+  let sum = match (op, a, b) {
+    ("+", _, _) => Some(mix(x, 1, y, 1)),
+    ("-", _, _) => Some(mix(x, 1, y, -1)),
+    (_, Some(k), _) if k >= -FACTOR && k <= FACTOR => Some(mix(y, k, zero, 0)),
+    (_, _, Some(k)) if k >= -FACTOR && k <= FACTOR => Some(mix(x, k, zero, 0)),
+    _ => None,
+  }
+  let r = match sum {
+    Some(r) if small(r) => r,
+    _ if trusted => return lost(s, key),
+    _ => return (s, Err(UNSUPPORTED)),
+  }
+  let mut s = s
+  for goal in between(r, low(), high()) {
+    if trusted { s = fact(s, goal) } else {
+      let (next, yes) = holds(s, goal)
+      s = next
+      if !yes {
+        return (s, Err(OVERFLOW))
+      }
+    }
+  }
+  (s, Ok(Val.Num(r)))
+}
+
+fn lost(s: Proof, key: String) -> (Proof, Result[Val, String]) {
+  let (s, x) = atom(Proof { vague: true, ..s }, key, Int.MIN)
+  (s, Ok(x))
+}
+
+// `x / y` and `x % y` round toward zero. A divisor that is positive bounds
+// the result, and most of all for a dividend that is not negative.
+fn quotient(s: Proof, key: String, op: String, x: Sum, y: Sum, trusted: Bool) -> (Proof, Result[Val, String]) {
+  let (s, positive) = decide(s, "gt", y)
+  let mut s = s
+  if !trusted && !positive {
+    let (next, under) = decide(s, "lt", y)
+    let (next, other) = if under { decide(next, "lt", mix(y, 1, constant(1), 1)) } else { (next, false) }
+    let (next, room) = if under && !other { decide(next, "gt", Sum { base: carry(x.base.high + 2147483648, x.base.low), ..x }) } else { (next, other) }
+    s = next
+    if !room {
+      return (s, Err(DIVISION))
+    }
+  }
+  let (next, result) = lost(s, key)
+  let r = match result { Ok(Val.Num(r)) => r, _ => return (next, result) }
+  if !positive {
+    return (next, result)
+  }
+  let (next, natural) = decide(next, "ge", x)
+  s = next
+  let last = mix(y, 1, constant(-1), 1)
+  if op == "%" {
+    s = fact(s, mix(last, 1, r, -1))
+    if !natural { s = fact(s, mix(last, 1, r, 1)) }
+  }
+  if natural { s = fact(fact(s, r), mix(x, 1, r, -1)) }
+  if let (true, "/", Some(n)) = (natural, op, fixed(y)) {
+    if n <= FACTOR {
+      let rest = mix(x, 1, r, -n)
+      s = fact(fact(s, rest), mix(last, 1, rest, -1))
+    }
+  }
+  (s, result)
+}
+
+fn sum_of(env: Map[Int, Val], v: Int) -> Option[Sum] { match env.get(v) { Some(Val.Num(x)) => Some(x), _ => None } }
+
+// The result of one operation over the values of `env`, or why the check has
+// to stay. A trusted operation is one that has already ended without a trap.
+fn step(w: World, s: Proof, env: Map[Int, Val], i: Instruction, key: String, trusted: Bool) -> (Proof, Result[Val, String]) {
+  let t = i.result.ty
+  let binary = match i.op {
+    Op.CheckedAdd(a, b) => Some(("+", a, b)),
+    Op.CheckedSub(a, b) => Some(("-", a, b)),
+    Op.CheckedMul(a, b) => Some(("*", a, b)),
+    Op.CheckedDiv(a, b) => Some(("/", a, b)),
+    Op.CheckedRem(a, b) => Some(("%", a, b)),
+    _ => None,
+  }
+  if let Some((op, a, b)) = binary {
+    if let (Some(x), Some(y)) = (sum_of(env, a), sum_of(env, b)) {
+      return arithmetic(s, key, op, x, y, trusted)
+    }
+  }
+  match i.op {
+    Op.Literal(Literal.Int(n)) => return (s, Ok(Val.Num(constant(n)))),
+    Op.Literal(Literal.Bool(b)) => return (s, Ok(Val.Known(b))),
+    Op.Text(x) => return (s, Ok(Val.Ref("\"" + x, t))),
+    Op.CheckedNeg(a) => if let Some(x) = sum_of(env, a) {
+      return arithmetic(s, key, "-", constant(0), x, trusted)
+    },
+    Op.Compare(op, a, b) => if let (Some(x), Some(y)) = (sum_of(env, a), sum_of(env, b)) {
+      let d = mix(x, 1, y, -1)
+      if small(d) {
+        if d.terms.is_empty() {
+          let (s, yes) = decide(s, op, d)
+          return (s, Ok(Val.Known(yes)))
+        }
+        return (s, Ok(Val.Test(op, d)))
+      }
+    },
+    Op.Not(a) => match env.get(a) {
+      Some(Val.Known(b)) => return (s, Ok(Val.Known(!b))),
+      Some(Val.Test(op, d)) => return (s, Ok(Val.Test(opposite(op), d))),
+      _ => (),
+    },
+    Op.Field(a, k) => if let Some(v) = env.get(a) {
+      let (s, found) = project(w, s, v, k, t)
+      if let Some(x) = found {
+        return (s, Ok(x))
+      }
+    },
+    Op.Length(a) | Op.ByteLength(a) => if let Some(Val.Ref(name, _)) = env.get(a) {
+      let bytes = match i.op { Op.ByteLength(_) => true, _ => false }
+      if let Some(x) = name.strip_prefix("\"") {
+        return (s, Ok(Val.Num(constant(if bytes { x.byte_len() } else { x.len() }))))
+      }
+      let (s, x) = atom(s, if bytes { "bytes " } else { "len " } + name, 0)
+      return (s, Ok(x))
+    },
+    Op.IsVariant(a, k) => if let Some(Val.Tag(tag, _)) = env.get(a) {
+      return (s, Ok(Val.Known(tag == k)))
+    },
+    Op.Record(fs) => {
+      let mut xs = Array.filled(fs.len(), Val.Known(false))
+      for (k, v) in fs { xs[k] = env.get(v).unwrap_or(Val.Ref(key + "." + k.to_string(), Ty.Unit)) }
+      return (s, Ok(Val.Rec(xs)))
+    },
+    Op.Variant(k, _) => return (s, Ok(Val.Tag(k, []))),
+    Op.Call(Callee.Direct(g), [a], _) if getter(w.p, g) => if let Some(v) = env.get(a) {
+      let (s, found) = project(w, s, v, 0, t)
+      if let Some(x) = found {
+        return (s, Ok(x))
+      }
+    },
+    Op.Call(_, _, _) if !trusted => return (s, Err(CALL)),
+    _ => (),
+  }
+  if !trusted && ir.behavior(i.op) != ir.Behavior.Total {
+    return (s, Err(UNSUPPORTED))
+  }
+  let (s, x) = unknown(Proof { vague: true, ..s }, key, t)
+  (s, Ok(x))
+}
+
+// ---- the constructor -----------------------------------------------------------
+
+// `reason` is empty if every path returns `Ok` without a trap. `ways` holds
+// `path` and `apart` of each path to `Ok`.
+struct Walk { proof: Proof, reason: String, ways: Array[(Array[Sum], Array[Sum])] }
+
+fn stopped(proof: Proof, reason: String, ways: Array[(Array[Sum], Array[Sum])]) -> Walk {
+  Walk { reason: if proof.budget < 0 { EXHAUSTED } else { reason }, proof, ways }
+}
+
+fn walk(w: World, s: Proof, m: Maker, args: Array[Val], trusted: Bool) -> Walk {
+  let mut env: Map[Int, Val] = Map.new()
+  for (k, d) in w.p.functions[m.index].blocks[0].params.iter().enumerate() { env = env.insert(d.id, args[k]) }
+  explore(w, s, m, 0, env, [], trusted, 0)
+}
+
+// Run the constructor from `block`. It has no loop of its own, and the budget
+// would end one.
+fn explore(w: World, s: Proof, m: Maker, block: Int, env: Map[Int, Val], ways: Array[(Array[Sum], Array[Sum])], trusted: Bool, depth: Int) -> Walk {
+  let blocks = w.p.functions[m.index].blocks
+  let mut s = s
+  let mut env = env
+  let mut at = block
+  while true {
+    s = spend(s)
+    if s.budget < 0 || depth > DEPTH {
+      return Walk { proof: Proof { budget: -1, ..s }, reason: EXHAUSTED, ways }
+    }
+    let b = blocks[at]
+    for i in b.instructions {
+      s = spend(s)
+      if s.budget < 0 {
+        return stopped(s, EXHAUSTED, ways)
+      }
+      // The predicate itself may not build a value, which can meet a limit.
+      let result = match i.op { Op.Variant(1, _) => true, Op.Record(_) | Op.Variant(_, _) => i.result.id == m.record || i.result.id == m.variant, _ => true }
+      if !trusted && !result {
+        return stopped(s, UNSUPPORTED, ways)
+      }
+      let (next, value) = step(w, s, env, i, "step " + s.budget.to_string(), trusted)
+      s = next
+      match value {
+        Ok(x) => { env = env.insert(i.result.id, x) },
+        Err(reason) => return stopped(s, reason, ways),
+      }
+    }
+    let edge = match b.terminator.unwrap().kind {
+      Exit.Return(v) => return match env.get(v) {
+        Some(Val.Tag(0, _)) => stopped(s, "", ways.push((s.path, s.apart))),
+        _ => stopped(s, if trusted { "" } else if s.vague { UNSUPPORTED } else { UNPROVEN }, ways),
+      },
+      Exit.Jump(e) => e,
+      Exit.Branch(v, yes, no) => {
+        let test = env.get(v).unwrap_or(Val.Known(false))
+        let mut chosen: Option[Edge] = None
+        if let Val.Known(b) = test { chosen = Some(if b { yes } else { no }) }
+        if let (Val.Test(op, d), false) = (test, trusted) {
+          let (next, always) = decide(s, op, d)
+          s = next
+          if always { chosen = Some(yes) } else {
+            let (next, never) = decide(s, opposite(op), d)
+            s = next
+            if never { chosen = Some(no) }
+          }
+        }
+        match chosen {
+          Some(e) => e,
+          None => {
+            let before = s
+            let mut found = ways
+            for side in [true, false] {
+              let e = if side { yes } else { no }
+              s = Proof { path: before.path, apart: before.apart, seen: before.seen, ..s }
+              if let Val.Test(op, d) = test { s = suppose(s, if side { op } else { opposite(op) }, d) }
+              let r = explore(w, s, m, e.target, entered(blocks[e.target], e, env), found, trusted, depth + 1)
+              if r.reason != "" {
+                return r
+              }
+              s = r.proof
+              found = r.ways
+            }
+            return stopped(Proof { path: before.path, apart: before.apart, seen: before.seen, ..s }, "", found)
+          },
+        }
+      },
+      _ => return stopped(s, UNSUPPORTED, ways),
+    }
+    env = entered(blocks[edge.target], edge, env)
+    at = edge.target
+  }
+  stopped(s, UNSUPPORTED, ways)
+}
+
+fn entered(b: Block, e: Edge, env: Map[Int, Val]) -> Map[Int, Val] {
+  let mut out = env
+  for (k, d) in b.params.iter().enumerate() {
+    if let Some(x) = env.get(e.args[k]) { out = out.insert(d.id, x) }
+  }
+  out
+}
+
+// ---- the caller --------------------------------------------------------------------
+
+// `slot` is the number of a block parameter, or -1 for an instruction.
+struct Def { block: Int, slot: Int, i: Instruction }
+
+struct Caller { f: Function, flow: wasm_opt.Flow, defs: Map[Int, Def] }
+
+// An ordinary edge into a block. The first `payload` parameters receive the
+// fields of variant `tag` of `scrutinee`.
+struct Entry { from: Int, args: Array[Int], payload: Int, tag: Int, scrutinee: Int }
+
+fn caller(f: Function) -> Caller {
+  let mut defs: Map[Int, Def] = Map.new()
+  for (n, b) in f.blocks.iter().enumerate() {
+    for (k, d) in b.params.iter().enumerate() { defs = defs.insert(d.id, Def { block: n, slot: k, i: Instruction { result: d, op: Op.Literal(Literal.Unit) } }) }
+    for i in b.instructions { defs = defs.insert(i.result.id, Def { block: n, slot: -1, i }) }
+  }
+  Caller { f, flow: wasm_opt.flow(f), defs }
+}
+
+fn entries(c: Caller, block: Int) -> Array[Entry] {
+  let mut out: Array[Entry] = []
+  let mut last = -1
+  for from in c.flow.preds[block] {
+    // A block that names the target twice is there twice.
+    if from == last { continue }
+    last = from
+    let kind = c.f.blocks[from].terminator.unwrap().kind
+    if let Exit.Switch(v, cases, other) = kind {
+      for x in cases {
+        if x.edge.target == block { out = out.push(Entry { from, args: x.edge.args, payload: c.f.blocks[block].params.len() - x.edge.args.len(), tag: x.variant, scrutinee: v }) }
+      }
+      if let Some(e) = other {
+        if e.target == block { out = out.push(Entry { from, args: e.args, payload: 0, tag: -1, scrutinee: -1 }) }
+      }
+      continue
+    }
+    for e in core_opt.edges(kind) {
+      if e.target == block { out = out.push(Entry { from, args: e.args, payload: 0, tag: -1, scrutinee: -1 }) }
+    }
+  }
+  out
+}
+
+fn handler(c: Caller, block: Int) -> Bool {
+  for from in c.flow.preds[block] { if c.f.blocks[from].unwind == Some(block) {
+    return true
+  }
+  }
+  false
+}
+
+// The value that a block parameter always equals: there is one edge, or all
+// edges pass the same value or the parameter itself.
+fn source(c: Caller, v: Int) -> Int {
+  let mut v = v
+  for _ in 0..<DEPTH {
+    let d = c.defs.get(v).unwrap()
+    if d.slot < 0 || d.block == 0 {
+      return v
+    }
+    let mut same = -1
+    for e in entries(c, d.block) {
+      if d.slot < e.payload {
+        return v
+      }
+      let x = e.args[d.slot - e.payload]
+      if x == v || x == same { continue }
+      if same >= 0 {
+        return v
+      }
+      same = x
+    }
+    if same < 0 {
+      return v
+    }
+    v = same
+  }
+  v
+}
+
+fn number(c: Caller, v: Int) -> Option[Int] {
+  match c.defs.get(source(c, v)).unwrap().i.op { Op.Literal(Literal.Int(n)) => Some(n), _ => None }
+}
+
+fn look(w: World, s: Proof, c: Caller, v: Int, depth: Int) -> (Proof, Val) {
+  let v = source(c, v)
+  if let Some(x) = s.memo.get(v) {
+    return (s, x)
+  }
+  let d = c.defs.get(v).unwrap()
+  let key = "v" + v.to_string()
+  let mut s = spend(s)
+  let (next, x) = if s.budget < 0 || depth > DEPTH { unknown(s, key, d.i.result.ty) } else if d.slot >= 0 { argument(w, s, c, v, d, key, depth) } else {
+    let mut env: Map[Int, Val] = Map.new()
+    let read = match d.i.op {
+      Op.Call(Callee.Direct(g), _, _) => getter(w.p, g),
+      Op.Call(_, _, _) | Op.Perform(_, _) | Op.Handle(_, _, _) | Op.Array(_) | Op.Variant(_, _) | Op.Environment(_, _) | Op.Closure(_, _) | Op.MakeDyn(_, _) | Op.Intrinsic(_, _) => false,
+      _ => true,
+    }
+    if read {
+      for a in verify.operands(d.i.op) {
+        let (next, x) = look(w, s, c, a, depth + 1)
+        s = next
+        env = env.insert(a, x)
+      }
+    }
+    let (next, value) = step(w, s, env, d.i, key, true)
+    (next, value.unwrap_or(Val.Ref(key, d.i.result.ty)))
+  }
+  (Proof { memo: next.memo.insert(v, x), ..next }, x)
+}
+
+// The value that the call `v` of a constructor returned in `Ok`, with the
+// facts that follow from it.
+fn checked(w: World, s: Proof, c: Caller, v: Int, depth: Int) -> (Proof, Option[Val]) {
+  let (g, args) = match c.defs.get(source(c, v)).unwrap().i.op { Op.Call(Callee.Direct(g), args, _) => (g, args), _ => return (s, None) }
+  let m = match w.by_function.get(g) { Some(k) => w.makers[k], None => return (s, None) }
+  let mut s = s
+  let mut xs: Array[Val] = []
+  for a in args {
+    let (next, x) = look(w, s, c, a, depth + 1)
+    s = next
+    xs = xs.push(x)
+  }
+  (passed(w, s, m, xs), Some(Val.Rec(m.fields.iter().map(fn(n: Int) { xs[n] }).collect())))
+}
+
+// A block parameter with no single source.
+fn argument(w: World, s: Proof, c: Caller, v: Int, d: Def, key: String, depth: Int) -> (Proof, Val) {
+  let t = d.i.result.ty
+  if d.block == 0 {
+    return unknown(s, key, t)
+  }
+  let incoming = entries(c, d.block)
+  // `Ok(p)` of an earlier check holds the arguments of that check.
+  if incoming.len() == 1 && d.slot == 0 && incoming[0].payload == 1 && incoming[0].tag == 0 {
+    if let (s, Some(x)) = checked(w, s, c, incoming[0].scrutinee, depth) {
+      return (s, x)
+    }
+  }
+  let (s, x) = unknown(s, key, t)
+  match x { Val.Num(n) => (counter(w, s, c, v, d.block, incoming, n, depth), x), _ => (s, x) }
+}
+
+// A loop variable that only ever grows is at least its first value, and one
+// that only shrinks is at most that. A step that overflows would have trapped.
+fn counter(w: World, s: Proof, c: Caller, v: Int, block: Int, incoming: Array[Entry], x: Sum, depth: Int) -> Proof {
+  let slot = c.defs.get(v).unwrap().slot
+  let mut first = -1
+  let mut up = true
+  let mut down = true
+  for e in incoming {
+    if slot < e.payload {
+      return s
+    }
+    let a = source(c, e.args[slot - e.payload])
+    if a == v { continue }
+    let by = match c.defs.get(a).unwrap().i.op {
+      Op.CheckedAdd(p, k) if source(c, p) == v => number(c, k),
+      Op.CheckedAdd(k, p) if source(c, p) == v => number(c, k),
+      Op.CheckedSub(p, k) if source(c, p) == v => match number(c, k) { Some(n) if n > Int.MIN => Some(-n), _ => None },
+      _ => None,
+    }
+    match by {
+      Some(n) => {
+        up = up && n >= 0
+        down = down && n <= 0
+      },
+      None => {
+        let from = c.defs.get(a).unwrap().block
+        if first >= 0 && first != a || from == block || !async_sm.dominates(c.flow.idom, from, block) {
+          return s
+        }
+        first = a
+      },
+    }
+  }
+  if first < 0 || !up && !down {
+    return s
+  }
+  let (s, start) = look(w, s, c, first, depth + 1)
+  match start {
+    Val.Num(n) if up => fact(s, mix(x, 1, n, -1)),
+    Val.Num(n) => fact(s, mix(n, 1, x, -1)),
+    _ => s,
+  }
+}
+
+// Whether a joined block dominates `block`. Its values are then of a later
+// pass through a loop than those at the join.
+fn later(c: Caller, joins: Array[Int], block: Int) -> Bool {
+  for j in joins { if async_sm.dominates(c.flow.idom, j, block) {
+    return true
+  }
+  }
+  false
+}
+
+// The conditions that hold when `block` runs: those of each edge that is the
+// only way into a block that dominates it. The outer ones come first, since
+// they can bound what an inner one computes.
+fn gather(w: World, s: Proof, c: Caller, block: Int, joins: Array[Int], depth: Int) -> Proof {
+  let mut chain: Array[Int] = []
+  let mut at = block
+  while at != 0 {
+    chain = chain.push(at)
+    at = c.flow.idom[at]
+  }
+  let mut s = s
+  for k in 0..<chain.len() {
+    let at = chain[chain.len() - 1 - k]
+    s = spend(s)
+    if s.budget < 0 {
+      return s
+    }
+    if c.flow.preds[at].len() == 1 && !handler(c, at) && !later(c, joins, at) { s = taken(w, s, c, c.flow.preds[at][0], at, joins, depth) }
+  }
+  s
+}
+
+// The condition of the only edge from `from` to `to`.
+fn taken(w: World, s: Proof, c: Caller, from: Int, to: Int, joins: Array[Int], depth: Int) -> Proof {
+  match c.f.blocks[from].terminator.unwrap().kind {
+    Exit.Branch(v, yes, no) if yes.target != no.target => given(w, s, c, v, yes.target == to, joins, depth),
+    // The `Ok` of an earlier check holds for the values that it saw.
+    Exit.Switch(v, cases, other) if !other.is_some_and(fn(e: Edge) { e.target == to }) && cases.iter().all(fn(x: ir.SwitchCase) { (x.variant == 0) == (x.edge.target == to) }) => checked(w, s, c, v, 0).0,
+    _ => s,
+  }
+}
+
+fn given(w: World, s: Proof, c: Caller, v: Int, truth: Bool, joins: Array[Int], depth: Int) -> Proof {
+  let v = source(c, v)
+  let d = c.defs.get(v).unwrap()
+  let s = spend(s)
+  if s.budget < 0 || depth > DEPTH {
+    return s
+  }
+  if d.slot >= 0 {
+    return if d.block == 0 { s } else { joined(w, s, c, d, truth, joins, depth) }
+  }
+  if let Op.Not(a) = d.i.op {
+    return given(w, s, c, a, !truth, joins, depth + 1)
+  }
+  let (s, x) = look(w, s, c, v, 0)
+  match x { Val.Test(op, d) => suppose(s, if truth { op } else { opposite(op) }, d), _ => s }
+}
+
+// `a && b` and `a || b` join in a block with a Bool parameter. If only one
+// edge can have passed `truth`, control came along that edge.
+fn joined(w: World, s: Proof, c: Caller, d: Def, truth: Bool, joins: Array[Int], depth: Int) -> Proof {
+  let mut only: Option[(Int, Int)] = None
+  for e in entries(c, d.block) {
+    if d.slot < e.payload {
+      return s
+    }
+    let a = e.args[d.slot - e.payload]
+    let passes = match c.f.blocks[e.from].terminator.unwrap().kind {
+      Exit.Branch(v, yes, no) if v == a && yes.target != no.target => Some(yes.target == d.block),
+      _ => match c.defs.get(source(c, a)).unwrap().i.op { Op.Literal(Literal.Bool(b)) => Some(b), _ => None },
+    }
+    if passes == Some(!truth) { continue }
+    if only.is_some() {
+      return s
+    }
+    only = Some((e.from, a))
+  }
+  let (from, a) = match only { Some(pair) => pair, None => return s }
+  let joins = joins.push(d.block)
+  if later(c, joins, from) {
+    return s
+  }
+  let s = gather(w, s, c, from, joins, depth + 1)
+  let s = taken(w, s, c, from, d.block, joins, depth + 1)
+  if later(c, joins, c.defs.get(source(c, a)).unwrap().block) { s } else { given(w, s, c, a, truth, joins, depth + 1) }
+}
+
+// Why the call of `m` in `block` stays, or nothing if it can go.
+fn judge(w: World, c: Caller, block: Int, m: Maker, args: Array[Int]) -> String {
+  let mut s = gather(w, start(), c, block, [], 0)
+  let mut xs: Array[Val] = []
+  for a in args {
+    let (next, x) = look(w, s, c, a, 0)
+    s = next
+    xs = xs.push(x)
+  }
+  s = separate(s)
+  if s.budget < 0 {
+    return EXHAUSTED
+  }
+  walk(w, Proof { vague: false, ..s }, m, xs, false).reason
+}
+
+// ---- what a removed call could change -----------------------------------------------
+
+// The functions that recursion can reach. A call there may be the one that
+// meets the limit of 10,000 calls, and SHK-R005 must not move. Elsewhere the
+// depth is below the number of functions, which is under the limit.
+fn recursive(p: Program) -> Array[Bool] {
+  let n = p.functions.len()
+  // The node after the functions stands for every function that is a value,
+  // and the following ones for those of one type.
+  let mut succ: Array[Array[Int]] = []
+  for _ in 0..=n { succ = succ.push([]) }
+  let mut kinds: Array[Ty] = []
+  for (index, f) in p.functions.iter().enumerate() {
+    let mut types: Map[Int, Ty] = Map.new()
+    for b in f.blocks {
+      for d in b.params { types = types.insert(d.id, d.ty) }
+      for i in b.instructions {
+        types = types.insert(i.result.id, i.result.ty)
+        let kind = match i.op {
+          Op.Closure(_, _) => Some(i.result.ty),
+          Op.Call(Callee.Closure(v), _, _) => types.get(v),
+          _ => None,
+        }
+        let mut node = n
+        if let Some(Ty.Function(ps, r, _)) = kind {
+          let t = Ty.Function(ps, r, ir.pure())
+          node = -1
+          for (k, other) in kinds.iter().enumerate() { if other == t { node = n + 1 + k } }
+          if node < 0 {
+            node = n + 1 + kinds.len()
+            kinds = kinds.push(t)
+            succ = succ.push([])
+          }
+        }
+        match i.op {
+          Op.Call(Callee.Direct(g), _, _) => { succ[index] = succ[index].push(g) },
+          Op.Call(_, _, _) | Op.Handle(_, _, _) => { succ[index] = succ[index].push(node) },
+          Op.Closure(g, _) => {
+            succ[n] = succ[n].push(g)
+            succ[node] = succ[node].push(g)
+          },
+          Op.MakeDyn(_, ms) => for g in ms { succ[n] = succ[n].push(g) },
+          Op.Perform(_, xs) | Op.Intrinsic(_, xs) => {
+            let mut calls = match i.op { Op.Perform(k, _) => p.operations[k].signature.is_some(), _ => false }
+            for x in xs { if let Some(Ty.Function(_, _, _)) = types.get(x) { calls = true } }
+            if calls { succ[index] = succ[index].push(n) }
+          },
+          _ => (),
+        }
+      }
+    }
+  }
+  // What stays after removing every node without a caller.
+  let mut waiting = Array.filled(succ.len(), 0)
+  for xs in succ {
+    for x in xs { waiting[x] += 1 }
+  }
+  let mut out = Array.filled(succ.len(), true)
+  let mut ready: Array[Int] = []
+  for (k, count) in waiting.iter().enumerate() { if count == 0 { ready = ready.push(k) } }
+  let mut next = 0
+  while next < ready.len() {
+    let k = ready[next]
+    next += 1
+    out[k] = false
+    for x in succ[k] {
+      waiting[x] -= 1
+      if waiting[x] == 0 { ready = ready.push(x) }
+    }
+  }
+  out
+}
+
+// Whether every target accepts this operation. The code generator of a target
+// may reject others, and must see them also where they no longer run.
+fn portable(p: Program, i: Instruction) -> Bool {
+  let plain = match i.result.ty { Ty.Unit | Ty.Int | Ty.Bool | Ty.String | Ty.Adt(_, _) => true, _ => false }
+  plain && match i.op {
+    Op.Literal(_) | Op.Text(_) | Op.Concat(_, _) | Op.Not(_) | Op.Field(_, _) | Op.IsVariant(_, _) | Op.Record(_) | Op.Variant(_, _) => true,
+    Op.CheckedAdd(_, _) | Op.CheckedSub(_, _) | Op.CheckedMul(_, _) | Op.CheckedDiv(_, _) | Op.CheckedRem(_, _) | Op.CheckedNeg(_) => true,
+    Op.Call(Callee.Direct(_), _, _) => true,
+    Op.Intrinsic(name, _) => name == "trap.text" || name == "value.text",
+    Op.Perform(k, _) => ["Console.print", "Console.println", "Console.eprintln"].contains(p.operations[k].item.name),
+    _ => false,
+  }
+}
+
+// Whether the blocks that only `Err` of the value `v` leads to can go. This
+// pass or a later one removes them. `v` may pass through block parameters.
+fn removable(p: Program, f: Function, v: Int) -> Bool {
+  let mut same: Set[Int] = Set.new().insert(v)
+  let mut grew = true
+  while grew {
+    grew = false
+    for b in f.blocks {
+      for e in core_opt.edges(b.terminator.unwrap().kind) {
+        let ps = f.blocks[e.target].params
+        for (k, a) in e.args.iter().enumerate() {
+          let q = ps[ps.len() - e.args.len() + k].id
+          if same.contains(a) && !same.contains(q) {
+            same = same.insert(q)
+            grew = true
+          }
+        }
+      }
+    }
+  }
+  let live = verify.reach(f.blocks, [0], true)
+  let mut kept = Array.filled(f.blocks.len(), false)
+  let mut stack = [0]
+  let mut next = 0
+  while next < stack.len() {
+    let n = stack[next]
+    next += 1
+    if kept[n] { continue }
+    kept[n] = true
+    let b = f.blocks[n]
+    let succ = match b.terminator.unwrap().kind {
+      Exit.Switch(x, cases, other) if same.contains(x) => [chosen(cases, other).0.target],
+      _ => core_opt.edges(b.terminator.unwrap().kind).iter().map(fn(e: Edge) { e.target }).collect(),
+    }
+    stack = stack.concat(succ)
+    if let Some(h) = b.unwind { stack = stack.push(h) }
+  }
+  for (n, b) in f.blocks.iter().enumerate() {
+    if !live[n] || kept[n] { continue }
+    // Core JS rejects a program with an `assert`.
+    if let Exit.Trap("SHK-R003", _) = b.terminator.unwrap().kind {
+      return false
+    }
+    for i in b.instructions { if !portable(p, i) {
+      return false
+    }
+    }
+  }
+  true
+}
+
+// The edge that `Ok` takes, and whether it receives the payload.
+fn chosen(cases: Array[ir.SwitchCase], other: Option[Edge]) -> (Edge, Bool) {
+  for c in cases { if c.variant == 0 {
+    return (c.edge, true)
+  }
+  }
+  (other.unwrap(), false)
+}
+
+// ---- the pass -----------------------------------------------------------------------
+
+// Replace each call in `gone` by the record and the `Ok` that it returns, and
+// a switch on that `Ok` by a jump.
+fn rewrite(w: World, f: Function, gone: Map[Int, Int]) -> Function {
+  let mut next = 0
+  for b in f.blocks { next += b.params.len() + b.instructions.len() }
+  let mut records: Map[Int, Int] = Map.new()
+  let mut blocks: Array[Block] = []
+  let mut left: Set[Int] = Set.new()
+  for b in f.blocks {
+    let mut instructions: Array[Instruction] = []
+    for i in b.instructions {
+      for v in verify.operands(i.op) { left = left.insert(v) }
+      if let (Some(k), Op.Call(_, args, _)) = (gone.get(i.result.id), i.op) {
+        let m = w.makers[k]
+        let mut fields: Array[(Int, Int)] = []
+        for (field, n) in m.fields.iter().enumerate() { fields = fields.push((field, args[n])) }
+        instructions = instructions.push(Instruction { result: ir.Definition { id: next, ty: m.ty, ..i.result }, op: Op.Record(fields) })
+        instructions = instructions.push(Instruction { op: Op.Variant(0, [next]), ..i })
+        records = records.insert(i.result.id, next)
+        next += 1
+      } else { instructions = instructions.push(i) }
+    }
+    blocks = blocks.push(Block { instructions, ..b })
+  }
+  for n in 0..<blocks.len() {
+    let t = blocks[n].terminator.unwrap()
+    let mut kind = t.kind
+    if let Exit.Switch(v, cases, other) = kind {
+      if let Some(record) = records.get(v) {
+        let (e, payload) = chosen(cases, other)
+        kind = Exit.Jump(Edge { args: if payload { [record].concat(e.args) } else { e.args }, ..e })
+      }
+    }
+    for v in core_opt.exit_operands(kind) { left = left.insert(v) }
+    blocks[n] = Block { terminator: Some(ir.Terminator { kind, ..t }), ..blocks[n] }
+  }
+  for n in 0..<blocks.len() {
+    let mut instructions: Array[Instruction] = []
+    for i in blocks[n].instructions {
+      if !gone.contains_key(i.result.id) || left.contains(i.result.id) { instructions = instructions.push(i) }
+    }
+    blocks[n] = Block { instructions, ..blocks[n] }
+  }
+  core_opt.unreachable_blocks(core_opt.compact(Function { blocks, ..f }, Map.new(), Map.new()))
+}
+
+pub fn elide(p: Program) -> Elision {
+  let w = world(p)
+  if w.makers.is_empty() {
+    return Elision { program: p, sites: [] }
+  }
+  let deep = recursive(p)
+  let mut sites: Array[Site] = []
+  let mut functions = p.functions
+  for (index, f) in p.functions.iter().enumerate() {
+    if f.blocks.is_empty() || w.by_function.contains_key(index) { continue }
+    let mut cached: Option[Caller] = None
+    let mut gone: Map[Int, Int] = Map.new()
+    for (n, b) in f.blocks.iter().enumerate() {
+      for i in b.instructions {
+        let (k, args) = match i.op {
+          Op.Call(Callee.Direct(g), args, _) => match w.by_function.get(g) { Some(k) => (k, args), None => continue },
+          _ => continue,
+        }
+        let m = w.makers[k]
+        let c = match cached { Some(c) => c, None => caller(f) }
+        cached = Some(c)
+        // A block that nothing enters has no facts, and does not run.
+        let mut reason = if c.flow.number[n] < 0 { UNPROVEN } else { judge(w, c, n, m, args) }
+        if reason == "" && deep[index] { reason = RECURSION }
+        if reason == "" && !removable(p, f, i.result.id) { reason = BRANCH }
+        if reason == "" { gone = gone.insert(i.result.id, k) }
+        let site = Site { at: i.result.span, name: m.name, elided: reason == "", reason: if reason == "" { PROVEN } else { reason } }
+        if !sites.contains(site) { sites = sites.push(site) }
+      }
+    }
+    if !gone.is_empty() { functions[index] = rewrite(w, f, gone) }
+  }
+  Elision { program: Program { functions, ..p }, sites }
+}
+
+// The pass, unless `SHIKI_OPT_DISABLE` names it. The optimizer of each target
+// reports an unknown name there.
+pub fn apply(p: Program, disabled: String) -> Result[Elision, resolve.Problem] {
+  if core_opt.disabled(disabled).unwrap_or(Set.new()).contains(core_opt.REFINEMENT) {
+    return Ok(Elision { program: p, sites: [] })
+  }
+  let r = elide(p)
+  if r.sites.iter().any(fn(s: Site) { s.elided }) { core_opt.certify(r.program)? }
+  Ok(r)
+}
+
+// The decisions on the checks of a program, in the order of its Core. The
+// rewritten program must be valid, and hold as many calls of constructors as
+// decisions to retain.
+fn decisions(source: String) -> Array[String] {
+  let p = lower.native_user([("@", source)], []).unwrap()
+  let r = elide(p)
+  assert verify.verify(r.program).is_empty()
+  assert elide(p).sites == r.sites
+  let w = world(p)
+  let mut calls = 0
+  for f in r.program.functions {
+    for b in f.blocks {
+      for i in b.instructions { if let Op.Call(Callee.Direct(g), _, _) = i.op { if w.by_function.contains_key(g) { calls += 1 } } }
+    }
+  }
+  assert calls == r.sites.iter().filter(fn(s: Site) { !s.elided }).count()
+  r.sites.iter().map(fn(s: Site) { if s.elided { "elided" } else { s.reason } }).collect()
+}
+
+const TYPES: String = "newtype Positive = Int where self > 0\nnewtype NonNeg = Int where self >= 0\nnewtype Small = Int where self >= 0 && self < 100\nnewtype NonZero = Int where self != 0\nnewtype Next = Int where self + 1 > 0\nstruct Range { lo: Int, hi: Int, invariant lo <= hi }\n"
+
+fn body(name: String, params: String, code: String) -> Array[String] {
+  decisions(TYPES + "fn f(" + params + ") -> Result[" + name + ", String] {\n" + code + "\n}\nfn main() { let _ = f }\n")
+}
+
+@test
+fn wide_sums() {
+  let least = Sum { base: low(), terms: [] }
+  let most = Sum { base: high(), terms: [] }
+  assert fixed(least) == Some(Int.MIN) && fixed(most) == Some(Int.MAX)
+  assert fixed(mix(most, 1, constant(1), 1)).is_none()
+  assert mix(least, 1, most, 1) == constant(-1)
+  assert tight(Sum { base: wide(-3), terms: [(0, 2)] }) == Sum { base: wide(-2), terms: [(0, 1)] }
+  assert tight(Sum { base: wide(3), terms: [(0, -2)] }) == Sum { base: wide(1), terms: [(0, -1)] }
+  assert mix(constant(5), 3, constant(-7), 2) == constant(1)
+}
+
+@test
+fn conditions_prove_a_check() {
+  assert body("Positive", "x: Int", "if x > 0 { Positive.try_from(x) } else { Err(\"no\") }") == ["elided"]
+  assert body("Positive", "x: Int", "if x <= 0 { Err(\"no\") } else { Positive.try_from(x) }") == ["elided"]
+  assert body("Positive", "x: Int", "if x <= 0 {\nreturn Err(\"no\")\n}\nPositive.try_from(x)") == ["elided"]
+  assert body("Positive", "x: Int", "if !(x <= 0) { Positive.try_from(x) } else { Err(\"no\") }") == ["elided"]
+  assert body("Small", "x: Int", "if 0 <= x && x < 99 { Small.try_from(x + 1) } else { Err(\"no\") }") == ["elided"]
+  assert body("Small", "x: Int", "if x < 0 || x >= 100 { Err(\"no\") } else { Small.try_from(x) }") == ["elided"]
+  assert body("Small", "x: Int", "if 0 <= x || x < 100 { Small.try_from(x) } else { Err(\"no\") }") == [UNPROVEN]
+  assert body("NonNeg", "x: Int", "assert x > 3\nlet y = x - 4\nNonNeg.try_from(y)") == ["elided"]
+  assert body("Next", "n: Int, d: Int", "if d > 0 && n >= 0 && n < 9 { Next.try_from(n / d) } else { Err(\"no\") }") == ["elided"]
+  assert body("Small", "n: Int", "Small.try_from(n % 100)") == [UNPROVEN]
+  assert body("Small", "n: Int", "if n >= 0 { Small.try_from(n % 100) } else { Err(\"no\") }") == ["elided"]
+  assert body("NonZero", "x: Int", "if x != 0 { NonZero.try_from(x) } else { Err(\"no\") }") == ["elided"]
+  assert body("Positive", "x: Int", "if x >= 0 && x != 0 { Positive.try_from(x) } else { Err(\"no\") }") == ["elided"]
+  assert body("Positive", "x: Int", "if x >= 0 { Positive.try_from(x) } else { Err(\"no\") }") == [UNPROVEN]
+}
+
+@test
+fn constants_and_refined_values_prove_a_check() {
+  assert body("Positive", "", "Positive.try_from(7)") == ["elided"]
+  assert body("Positive", "", "Positive.try_from(0)") == [UNPROVEN]
+  assert body("NonNeg", "x: Int", "let p = Positive.try_from(x)?\nNonNeg.try_from(p.value())") == [UNPROVEN, "elided"]
+  assert body("Range", "a: Int, b: Int", "if a < b { Ok(Range { lo: a, hi: b }) } else { Err(\"no\") }") == ["elided"]
+  assert body("Range", "a: Int, b: Int", "Ok(Range { lo: a, hi: b })") == [UNPROVEN]
+  assert body("NonNeg", "x: Int", "let p = Positive.try_from(x)?\nNonNeg.try_from(x)") == [UNPROVEN, "elided"]
+  assert body("NonNeg", "x: Int", "let _ = Positive.try_from(x)\nNonNeg.try_from(x)") == [UNPROVEN, UNPROVEN]
+  assert body("NonNeg", "x: Int", "match Positive.try_from(x) {\nOk(_) => NonNeg.try_from(x),\nErr(_) => NonNeg.try_from(x),\n}") == [UNPROVEN, "elided", UNPROVEN]
+  assert decisions(TYPES + "fn f(x: Int) -> Result[Positive, String] requires x > 1 { Positive.try_from(x) }\nfn main() { let _ = f }\n") == ["elided"]
+  assert decisions("pub struct Gen[const N: Nat] { n: Int, invariant n < N }\nfn a(g: Gen[9]) -> Result[Gen[10], String] { Gen[10].try_from(g.n) }\nfn b(x: Int) -> Result[Gen[10], String] { if x < 10 { Gen[10].try_from(x) } else { Err(\"no\") } }\nfn main() {\nlet _ = a\nlet _ = b\n}\n").len() == 2
+}
+
+// A value of a refined type satisfies the predicate wherever it comes from,
+// if only one constructor makes such values.
+@test
+fn types_prove_a_check() {
+  let use = fn(types: String, name: String, params: String, code: String) {
+    decisions(TYPES + types + "fn f(" + params + ") -> Result[" + name + ", String] {\n" + code + "\n}\nfn main() {\nlet _ = Positive.try_from(1)\nlet _ = NonNeg.try_from(0)\nlet _ = NonZero.try_from(-1)\nlet _ = Range { lo: 1, hi: 2 }\nlet _ = f\n}\n").iter().skip(4).collect()
+  }
+  assert use("", "NonNeg", "p: Positive", "NonNeg.try_from(p.value())") == ["elided"]
+  assert use("", "Positive", "p: NonNeg", "Positive.try_from(p.value())") == [UNPROVEN]
+  assert use("", "NonZero", "p: NonZero", "NonZero.try_from(p.value())") == ["elided"]
+  assert use("", "NonNeg", "r: Range", "if r.lo >= 5 { NonNeg.try_from(r.hi) } else { Err(\"no\") }") == ["elided"]
+  assert use("", "NonNeg", "o: Option[Positive]", "match o { Some(p) => NonNeg.try_from(p.value()), None => Err(\"no\") }") == ["elided"]
+  assert use("struct Pair { p: Positive, n: Int }\n", "NonNeg", "o: Pair", "NonNeg.try_from(o.p.value())") == ["elided"]
+  assert use("struct Pair { p: Positive, n: Int }\n", "NonNeg", "o: Pair", "NonNeg.try_from(o.n)") == [UNPROVEN]
+}
+
+@test
+fn a_check_that_can_trap_stays() {
+  assert body("Next", "x: Int", "if x > 0 { Next.try_from(x) } else { Err(\"no\") }") == [OVERFLOW]
+  assert body("Next", "x: Int", "if x > 0 && x < 9223372036854775807 { Next.try_from(x) } else { Err(\"no\") }") == ["elided"]
+  assert body("Next", "", "Next.try_from(9223372036854775807)") == [OVERFLOW]
+  let ratio = "struct Ratio { n: Int, d: Int, invariant n / d >= 0 || true }\n"
+  let use = fn(condition: String) { decisions(ratio + "fn f(n: Int, d: Int) -> Result[Ratio, String] { if " + condition + " { Ratio.try_from(n, d) } else { Err(\"no\") } }\nfn main() { let _ = f }\n") }
+  assert use("n > 0") == [DIVISION]
+  assert use("d != 0") == [DIVISION]
+  assert use("d < 0") == [DIVISION]
+  assert use("d < 0 && n > 0") == ["elided"]
+  assert use("d < -1") == ["elided"]
+  assert use("d > 0") == ["elided"]
+  let guarded = "struct Ratio { n: Int, d: Int, invariant d > 0 && n / d >= 0 }\n"
+  assert decisions(guarded + "fn f(n: Int, d: Int) -> Result[Ratio, String] { if n >= 0 && d > 0 { Ratio.try_from(n, d) } else { Err(\"no\") } }\nfn main() { let _ = f }\n") == ["elided"]
+  assert decisions("fn ok(x: Int) -> Bool { x > 0 }\nnewtype A = Int where ok(self)\nfn f() -> Result[A, String] { A.try_from(1) }\nfn main() { let _ = f }\n") == [CALL]
+  assert decisions("newtype A = Int where self * self >= 0\nfn f(x: Int) -> Result[A, String] { if x > 0 && x < 9 { A.try_from(x) } else { Err(\"no\") } }\nfn main() { let _ = f }\n") == [UNSUPPORTED]
+}
+
+@test
+fn assignment_and_loops() {
+  assert body("Positive", "x: Int, z: Int", "let mut y = x\nif y > 0 {\ny = z\nPositive.try_from(y)\n} else { Err(\"no\") }") == [UNPROVEN]
+  assert body("Positive", "x: Int, b: Bool", "let mut y = x\nif x > 0 {\nif b { y = 0 - x }\nPositive.try_from(y)\n} else { Err(\"no\") }") == [UNPROVEN]
+  assert body("Positive", "x: Int", "let mut y = x\nif y > 0 {\ny = y - 1\nPositive.try_from(y)\n} else { Err(\"no\") }") == [UNPROVEN]
+  assert body("Positive", "x: Int", "let mut y = x\nif y > 0 {\nwhile y > -5 { y -= 1 }\nPositive.try_from(y)\n} else { Err(\"no\") }") == [UNPROVEN]
+  assert body("Small", "n: Int", "let mut i = 0\nwhile i < 100 {\nif i == n {\nreturn Small.try_from(i)\n}\ni += 1\n}\nErr(\"no\")") == ["elided"]
+  assert body("Positive", "x: Int, y: Int", "let mut ok = x > 0\nif y > 0 { ok = true }\nif ok { Positive.try_from(x) } else { Err(\"no\") }") == [UNPROVEN]
+}
+
+@test
+fn recursion_and_failure_branches() {
+  assert body("Positive", "x: Int", "if x > 9 { f(x - 1) } else { Positive.try_from(1) }") == [RECURSION]
+  assert body("Positive", "x: Int", "match Positive.try_from(1) {\nOk(p) => Ok(p),\nErr(e) => {\nassert x > 0\nErr(e)\n},\n}") == [BRANCH]
+}
+
+@test
+fn the_budget_ends_a_proof() {
+  let mut terms: Array[String] = []
+  for k in 0..<700 { terms = terms.push("self + " + k.to_string() + " > 0") }
+  let long = "newtype A = Int where " + terms.join(" && ") + "\nfn f() -> Result[A, String] { A.try_from(1) }\nfn main() { let _ = f }\n"
+  assert decisions(long) == [EXHAUSTED]
+}

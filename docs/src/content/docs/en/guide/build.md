@@ -428,7 +428,8 @@ elements, even inside a struct with other fields, a tuple, an `Option`, another
 array or a `Map`: `s = St { xs: s.xs.push(i), ..s }`, `grid[r][c] = v`,
 `m[k] .= push(x)`, `a = a.swap(i, j)`, `a = a.take(n)`. It copies when another
 variable still holds the value, or when a `defer` or an effect handler can read the
-value from before the update. `shiki build --explain` lists copies as `SHK-B005`.
+value from before the update. `shiki build --explain` lists copies as `SHK-B005`
+and removed type checks as [`SHK-B008`](../data/#checks-the-compiler-removes).
 JavaScript and WasmGC output copies the array on each `push`, so growing one long
 array takes quadratic time there. Update a `Cell` with
 `c.update(fn(xs) { xs.push(x) })`: `c.set(c.get().push(x))` copies. See
