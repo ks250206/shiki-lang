@@ -2744,13 +2744,14 @@ fn lsp_never_accesses_network_or_mutates_cache_for_uncached_dependencies() {
             ("SHIKI_CACHE_DIR", &populated_cache),
             ("GIT_TRACE", &trace_file),
             ("GIT_TRACE2", &trace_file),
+            ("GIT_TRACE_REFS", &trace_file),
         ],
     );
     let mirror_hover = &mirror_resp.iter().find(|r| r["id"] == 2).unwrap()["result"];
     assert_eq!(mirror_hover["contents"]["value"], "v: Int");
     assert_clean_diagnostics(&mirror_resp, &git_main_uri, 2);
     assert!(!populated_cache.join("git/bundles").exists());
-    assert!(!trace_file.exists(), "inherited GIT_TRACE wrote a file");
+    assert!(!trace_file.exists(), "inherited GIT_TRACE* wrote a file");
     assert_eq!(snapshot_tree(&populated_cache), mirror_cache_before);
     assert_eq!(std::fs::read(&git_lock).unwrap(), git_lock_bytes);
     assert_eq!(
@@ -2771,12 +2772,19 @@ fn lsp_never_accesses_network_or_mutates_cache_for_uncached_dependencies() {
             json!({"id":3,"method":"shutdown","params":null}),
             json!({"method":"exit"}),
         ],
-        &[("SHIKI_CACHE_DIR", &populated_cache)],
+        &[
+            ("SHIKI_CACHE_DIR", &populated_cache),
+            ("GIT_TRACE_REFS", &trace_file),
+        ],
     );
     let tag_hover = &lockless_tag_resp.iter().find(|r| r["id"] == 2).unwrap()["result"];
     assert_eq!(tag_hover["contents"]["value"], "v: Int");
     assert_clean_diagnostics(&lockless_tag_resp, &git_main_uri, 2);
     assert!(!git_lock.exists());
+    assert!(
+        !trace_file.exists(),
+        "inherited GIT_TRACE_REFS wrote a file"
+    );
     assert_eq!(snapshot_tree(&populated_cache), mirror_cache_before);
 
     // Also verify lockless exact-rev Git resolution with zero writes.

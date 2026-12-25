@@ -653,18 +653,14 @@ fn base_git_command(network_scheme: Option<&str>, auth: Option<&AuthContext>) ->
 /// auto-gc, commit-graph writes, or inherited trace log file writes.
 fn readonly_git_command() -> Command {
     let mut cmd = base_git_command(None, None);
-    for var in [
-        "GIT_TRACE",
-        "GIT_TRACE2",
-        "GIT_TRACE2_EVENT",
-        "GIT_TRACE2_PERF",
-        "GIT_TRACE_PACKET",
-        "GIT_TRACE_PERFORMANCE",
-        "GIT_TRACE_PACK_ACCESS",
-        "GIT_TRACE_SETUP",
-        "GIT_TRACE_CURL",
-    ] {
-        cmd.env_remove(var);
+    for (key, _) in env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_TRACE")
+        {
+            cmd.env_remove(&key);
+        }
     }
     cmd.env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
