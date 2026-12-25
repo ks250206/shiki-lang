@@ -4,14 +4,15 @@
 
 .DESCRIPTION
   Downloads the official Shiki Windows release ZIP and SHA256SUMS.txt, verifies the SHA-256 digest
-  before extraction (fail-closed), optionally verifies GitHub Artifact Attestation via `gh`,
-  atomically swaps the bundle into the user-local install directory, and updates the User PATH.
+  and archive member table before extraction (fail-closed), optionally verifies GitHub Artifact
+  Attestation via `gh`, atomically swaps the bundle into the user-local toolchain directory
+  (%LOCALAPPDATA%\Shiki\toolchain), and updates the User PATH.
 
 .EXAMPLE
   irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
 
 .EXAMPLE
-  .\install.ps1 -Version v0.10.0 -InstallDir "$env:LOCALAPPDATA\Shiki"
+  .\install.ps1 -Version vX.Y.Z -InstallDir "$env:LOCALAPPDATA\Shiki\toolchain"
 #>
 [CmdletBinding()]
 param(
@@ -33,6 +34,10 @@ try {
     # PowerShell 7+ on modern .NET manages TLS versions automatically.
 }
 
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$ManagedMarker = '.shiki-managed'
+
 function ConvertTo-StrictBool {
     param(
         [string]$Value,
@@ -52,6 +57,34 @@ function Test-ValidRepo {
     if ($Value -cnotmatch '\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') { return $false }
     $parts = $Value.Split('/')
     return ($parts.Length -eq 2) -and ($parts[0] -notin @('.', '..')) -and ($parts[1] -notin @('.', '..'))
+}
+
+function Test-ValidBaseUrl {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    if ($Value -match "[\s\r\n]") { return $false }
+    $uri = $null
+    if (-not [Uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri)) { return $false }
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo)) { return $false }
+    if ($uri.Scheme -ceq 'https') {
+        return -not [string]::IsNullOrWhiteSpace($uri.Host)
+    }
+    if ($uri.Scheme -ceq 'http') {
+        $h = $uri.Host.ToLowerInvariant()
+        return $h -in @('127.0.0.1', 'localhost', '::1', '[::1]')
+    }
+    return $false
+}
+
+function Test-TrustedGitHubOrigin {
+    param([string]$Url)
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) { return $false }
+    if ($uri.Scheme -cne 'https') { return $false }
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo)) { return $false }
+    if ($uri.Port -ne 443) { return $false }
+    $h = $uri.Host.ToLowerInvariant()
+    return $h -in @('github.com', 'api.github.com')
 }
 
 function ConvertTo-ValidatedVersion {
@@ -87,6 +120,48 @@ function Get-WindowsTarget {
     }
 }
 
+function Resolve-RedirectHop {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$Method,
+        [string]$AuthToken = ''
+    )
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Method = $Method
+    $req.AllowAutoRedirect = $false
+    $req.UserAgent = 'shiki-installer'
+    if (-not [string]::IsNullOrEmpty($AuthToken) -and (Test-TrustedGitHubOrigin -Url $Url)) {
+        if ($AuthToken -match "[\r\n]") {
+            throw "GITHUB_TOKEN / GH_TOKEN must not contain newline characters."
+        }
+        $req.Headers['Authorization'] = "Bearer $AuthToken"
+    }
+
+    $resp = $null
+    try {
+        $resp = $req.GetResponse()
+        return [PSCustomObject]@{
+            StatusCode  = [int]$resp.StatusCode
+            Location    = $resp.Headers['Location']
+            ResponseUri = $resp.ResponseUri.AbsoluteUri
+        }
+    } catch [System.Net.WebException] {
+        if ($null -ne $_.Exception.Response) {
+            $resp = $_.Exception.Response
+            return [PSCustomObject]@{
+                StatusCode  = [int]$resp.StatusCode
+                Location    = $resp.Headers['Location']
+                ResponseUri = $resp.ResponseUri.AbsoluteUri
+            }
+        }
+        throw "Failed to request ${Url}: $($_.Exception.Message)"
+    } finally {
+        if ($null -ne $resp) {
+            $resp.Dispose()
+        }
+    }
+}
+
 function Invoke-DownloadFile {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
@@ -94,48 +169,23 @@ function Invoke-DownloadFile {
         [string]$AuthToken = ''
     )
     $currentUrl = $Url
-    $initialHost = ([Uri]$currentUrl).Host
-    if (-not [string]::IsNullOrEmpty($AuthToken)) {
-        if ($AuthToken -match "[\r\n]") {
-            throw "GITHUB_TOKEN / GH_TOKEN must not contain newline characters."
+    for ($hop = 0; $hop -lt 5; $hop++) {
+        $probe = Resolve-RedirectHop -Url $currentUrl -Method 'HEAD' -AuthToken $AuthToken
+        if ($probe.StatusCode -in @(301, 302, 303, 307, 308) -and -not [string]::IsNullOrWhiteSpace($probe.Location)) {
+            $currentUrl = [Uri]::new([Uri]$currentUrl, $probe.Location).AbsoluteUri
+            continue
         }
-        for ($hop = 0; $hop -lt 5; $hop++) {
-            if (([Uri]$currentUrl).Host -ne $initialHost) {
-                break
-            }
-            $req = [System.Net.HttpWebRequest]::Create($currentUrl)
-            $req.Method = 'HEAD'
-            $req.AllowAutoRedirect = $false
-            $req.UserAgent = 'shiki-installer'
-            $req.Headers['Authorization'] = "Bearer $AuthToken"
-            $resp = $null
-            try {
-                $resp = $req.GetResponse()
-                $statusCode = [int]$resp.StatusCode
-                $location = $resp.Headers['Location']
-            } catch [System.Net.WebException] {
-                if ($null -ne $_.Exception.Response) {
-                    $resp = $_.Exception.Response
-                    $statusCode = [int]$resp.StatusCode
-                    $location = $resp.Headers['Location']
-                } else {
-                    break
-                }
-            } finally {
-                if ($null -ne $resp) { $resp.Dispose() }
-            }
-            if ($statusCode -in @(301, 302, 303, 307, 308) -and -not [string]::IsNullOrWhiteSpace($location)) {
-                $currentUrl = [Uri]::new([Uri]$currentUrl, $location).AbsoluteUri
-                continue
-            }
-            break
-        }
+        break
     }
 
     $headers = @{ 'User-Agent' = 'shiki-installer' }
-    if (-not [string]::IsNullOrEmpty($AuthToken) -and ([Uri]$currentUrl).Host -eq $initialHost) {
+    if (-not [string]::IsNullOrEmpty($AuthToken) -and (Test-TrustedGitHubOrigin -Url $currentUrl)) {
+        if ($AuthToken -match "[\r\n]") {
+            throw "GITHUB_TOKEN / GH_TOKEN must not contain newline characters."
+        }
         $headers['Authorization'] = "Bearer $AuthToken"
     }
+
     $invokeParams = @{
         Uri         = $currentUrl
         OutFile     = $OutFile
@@ -154,51 +204,17 @@ function Resolve-LatestReleaseTag {
         [string]$AuthToken = ''
     )
     $currentUrl = "$ReleasesBaseUrl/latest"
-    $initialHost = ([Uri]$currentUrl).Host
 
     for ($hop = 0; $hop -lt 5; $hop++) {
-        $req = [System.Net.HttpWebRequest]::Create($currentUrl)
-        $req.Method = 'GET'
-        $req.AllowAutoRedirect = $false
-        $req.UserAgent = 'shiki-installer'
-        if (-not [string]::IsNullOrEmpty($AuthToken) -and ([Uri]$currentUrl).Host -eq $initialHost) {
-            if ($AuthToken -match "[\r\n]") {
-                throw "GITHUB_TOKEN / GH_TOKEN must not contain newline characters."
-            }
-            $req.Headers['Authorization'] = "Bearer $AuthToken"
-        }
-
-        $resp = $null
-        try {
-            $resp = $req.GetResponse()
-            $statusCode = [int]$resp.StatusCode
-            $location = $resp.Headers['Location']
-            $responseUri = $resp.ResponseUri.AbsoluteUri
-        } catch [System.Net.WebException] {
-            if ($null -ne $_.Exception.Response) {
-                $resp = $_.Exception.Response
-                $statusCode = [int]$resp.StatusCode
-                $location = $resp.Headers['Location']
-                $responseUri = $resp.ResponseUri.AbsoluteUri
-            } else {
-                throw "Failed to query latest release at ${currentUrl}: $($_.Exception.Message)"
-            }
-        } finally {
-            if ($null -ne $resp) {
-                $resp.Dispose()
-            }
-        }
-
-        if ($statusCode -in @(301, 302, 303, 307, 308) -and -not [string]::IsNullOrWhiteSpace($location)) {
-            $nextUri = [Uri]::new([Uri]$currentUrl, $location).AbsoluteUri
-            $currentUrl = $nextUri
+        $probe = Resolve-RedirectHop -Url $currentUrl -Method 'GET' -AuthToken $AuthToken
+        if ($probe.StatusCode -in @(301, 302, 303, 307, 308) -and -not [string]::IsNullOrWhiteSpace($probe.Location)) {
+            $currentUrl = [Uri]::new([Uri]$currentUrl, $probe.Location).AbsoluteUri
             if ($currentUrl -match '/tag/([^/?#]+)') {
                 return ConvertTo-ValidatedVersion -Value $Matches[1]
             }
             continue
         }
-
-        if ($responseUri -match '/tag/([^/?#]+)') {
+        if ($probe.ResponseUri -match '/tag/([^/?#]+)') {
             return ConvertTo-ValidatedVersion -Value $Matches[1]
         }
         break
@@ -228,6 +244,96 @@ function Find-ExpectedSha256 {
         throw "Missing or ambiguous SHA-256 entry for '$ArchiveName' in SHA256SUMS.txt (matched $($found.Count) entries)."
     }
     return $found[0]
+}
+
+function Assert-SafeZipArchive {
+    param(
+        [Parameter(Mandatory = $true)][string]$ArchivePath,
+        [Parameter(Mandatory = $true)][string]$ExpectedStem
+    )
+    $prefix = "$ExpectedStem/"
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $hasBinary = $false
+
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        if ($zip.Entries.Count -eq 0) {
+            throw "Release archive '$ArchivePath' is empty."
+        }
+        foreach ($entry in $zip.Entries) {
+            $name = $entry.FullName
+            if ([string]::IsNullOrEmpty($name) -or $name.Contains('\') -or $name.StartsWith('/') -or $name.Contains(':') -or $name.Contains([char]0)) {
+                throw "Unsafe archive member path rejected: '$name'."
+            }
+            $parts = @($name.Split('/') | Where-Object { $_ -ne '' })
+            if ($parts.Length -eq 0) {
+                throw "Empty archive member path rejected: '$name'."
+            }
+            foreach ($part in $parts) {
+                if ($part -eq '..' -or $part -eq '.') {
+                    throw "Archive member path traversal rejected: '$name'."
+                }
+            }
+            if ($name -cne $ExpectedStem -and $name -cne $prefix -and -not $name.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
+                throw "Unexpected archive root for member '$name' (expected '$prefix')."
+            }
+
+            $norm = $name.TrimEnd('/')
+            if (-not $seen.Add($norm)) {
+                throw "Duplicate archive member rejected: '$name'."
+            }
+
+            # Reject Unix symlinks (0xA0000000) and non-regular/non-dir special modes when present.
+            $unixType = ([uint32]$entry.ExternalAttributes) -band [uint32]0xF0000000
+            if ($unixType -eq [uint32]0xA0000000) {
+                throw "Symlink archive member rejected: '$name'."
+            }
+            if ($unixType -ne [uint32]0 -and $unixType -ne [uint32]0x80000000 -and $unixType -ne [uint32]0x40000000) {
+                throw "Special file archive member rejected: '$name'."
+            }
+
+            if ($name -ceq "${prefix}shiki.exe") {
+                if ($entry.Length -le 0) {
+                    throw "Archive entry '${prefix}shiki.exe' is empty."
+                }
+                $hasBinary = $true
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
+    if (-not $hasBinary) {
+        throw "Archive is missing expected executable '${prefix}shiki.exe'."
+    }
+}
+
+function Assert-SafeInstallDir {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    if (-not $item.PSIsContainer) {
+        throw "Refusing to overwrite existing non-directory at '$Path'."
+    }
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to overwrite existing symlink or junction at '$Path'."
+    }
+    $children = @(Get-ChildItem -LiteralPath $Path -Force)
+    if ($children.Count -eq 0) {
+        return
+    }
+    $markerPath = Join-Path $Path $ManagedMarker
+    if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+        return
+    }
+    $hasLib = Test-Path -LiteralPath (Join-Path $Path 'lib\shiki') -PathType Container
+    $hasExe = (Test-Path -LiteralPath (Join-Path $Path 'shiki.exe') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $Path 'bin\shiki.exe') -PathType Leaf)
+    if ($hasLib -and $hasExe) {
+        return
+    }
+    throw "Refusing to overwrite non-empty directory '$Path' that does not look like a managed Shiki installation (missing '$ManagedMarker' or Shiki bundle layout). Choose an empty directory or remove it manually."
 }
 
 function Add-UserPathEntry {
@@ -278,12 +384,16 @@ if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
     $BaseUrl = "https://github.com/$Repo/releases"
 }
 $BaseUrl = $BaseUrl.TrimEnd('/')
+if (-not (Test-ValidBaseUrl -Value $BaseUrl)) {
+    throw "Invalid -BaseUrl '$BaseUrl': expected https:// URL (or http://127.0.0.1 / http://localhost for local testing)."
+}
 
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $InstallDir = Join-Path $env:LOCALAPPDATA 'Shiki'
+        # Keep the managed toolchain separate from %LOCALAPPDATA%\Shiki runtime/test caches.
+        $InstallDir = Join-Path (Join-Path $env:LOCALAPPDATA 'Shiki') 'toolchain'
     } elseif (-not [string]::IsNullOrWhiteSpace($HOME)) {
-        $InstallDir = Join-Path $HOME '.shiki'
+        $InstallDir = Join-Path (Join-Path $HOME '.shiki') 'toolchain'
     } else {
         throw "Could not determine user-local install directory; pass -InstallDir explicitly."
     }
@@ -305,6 +415,8 @@ if ($Version -ceq 'latest') {
     $resolved = ConvertTo-ValidatedVersion -Value $Version
 }
 
+Assert-SafeInstallDir -Path $InstallDir
+
 $archiveStem = "shiki-$($resolved.Version)-$target"
 $archiveName = "$archiveStem.zip"
 $archiveUrl = "$BaseUrl/download/$($resolved.Tag)/$archiveName"
@@ -314,6 +426,26 @@ $guid = [Guid]::NewGuid().ToString('N')
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) "shiki-install-$guid"
 $stageDir = $null
 $backupDir = $null
+$swapState = 'none'
+
+function Invoke-RollbackSwap {
+    if ($script:swapState -ne 'backed_up') { return }
+    if ($null -eq $script:backupDir -or -not (Test-Path -LiteralPath $script:backupDir)) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $script:InstallDir)) {
+            Move-Item -LiteralPath $script:backupDir -Destination $script:InstallDir -Force
+            if (Test-Path -LiteralPath $script:InstallDir) {
+                $script:swapState = 'none'
+                $script:backupDir = $null
+                Write-Warning "Restored previous Shiki installation at '$script:InstallDir'."
+                return
+            }
+        }
+    } catch {
+        # Leave backup intact and report recovery path below.
+    }
+    Write-Warning "CRITICAL: failed to roll back previous installation to '$script:InstallDir'; backup preserved at '$script:backupDir'."
+}
 
 try {
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
@@ -346,44 +478,61 @@ try {
         }
     }
 
+    Assert-SafeZipArchive -ArchivePath $archivePath -ExpectedStem $archiveStem
     Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
+
     $extractRoot = Join-Path $extractDir $archiveStem
     $extractedExe = Join-Path $extractRoot 'shiki.exe'
-    if (-not (Test-Path -Path $extractedExe -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath $extractedExe -PathType Leaf)) {
         throw "Extracted archive is missing executable binary '$archiveStem\shiki.exe'."
     }
-    if ((Get-Item -Path $extractedExe).Length -le 0) {
+    if ((Get-Item -LiteralPath $extractedExe).Length -le 0) {
         throw "Extracted binary '$extractedExe' is empty."
+    }
+    $reparseEntries = @(Get-ChildItem -LiteralPath $extractRoot -Recurse -Force | Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 })
+    if ($reparseEntries.Count -gt 0) {
+        throw "Disallowed symlink or reparse point found in extracted archive: '$($reparseEntries[0].FullName)'."
     }
 
     New-Item -ItemType Directory -Path $installParent -Force | Out-Null
     $stageDir = Join-Path $installParent ".shiki-install-$guid"
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
     Copy-Item -Path (Join-Path $extractRoot '*') -Destination $stageDir -Recurse -Force
-    if (-not (Test-Path -Path (Join-Path $stageDir 'shiki.exe') -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $stageDir 'shiki.exe') -PathType Leaf)) {
         throw "Staged installation is missing shiki.exe."
     }
+    @(
+        'schema=1'
+        "version=$($resolved.Version)"
+        "target=$target"
+    ) | Set-Content -LiteralPath (Join-Path $stageDir $ManagedMarker) -Encoding UTF8
 
-    if (Test-Path -Path $InstallDir) {
+    Assert-SafeInstallDir -Path $InstallDir
+
+    if (Test-Path -LiteralPath $InstallDir) {
         $backupDir = Join-Path $installParent ".shiki-backup-$guid"
-        Move-Item -Path $InstallDir -Destination $backupDir -Force
-        try {
-            Move-Item -Path $stageDir -Destination $InstallDir -Force
-            $stageDir = $null
-        } catch {
-            if (Test-Path -Path $backupDir) {
-                Move-Item -Path $backupDir -Destination $InstallDir -Force -ErrorAction SilentlyContinue
-                $backupDir = $null
-            }
-            throw
+        Move-Item -LiteralPath $InstallDir -Destination $backupDir -Force
+        $swapState = 'backed_up'
+
+        Move-Item -LiteralPath $stageDir -Destination $InstallDir -Force
+        $stageDir = $null
+
+        $liveOk = (Test-Path -LiteralPath $InstallDir -PathType Container) `
+            -and (Test-Path -LiteralPath (Join-Path $InstallDir 'shiki.exe') -PathType Leaf) `
+            -and (Test-Path -LiteralPath (Join-Path $InstallDir $ManagedMarker) -PathType Leaf)
+        if (-not $liveOk) {
+            throw "Post-swap verification failed for '$InstallDir'."
         }
-        if ($null -ne $backupDir -and (Test-Path -Path $backupDir)) {
-            Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        $swapState = 'swapped'
+
+        if ($null -ne $backupDir -and (Test-Path -LiteralPath $backupDir)) {
+            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
             $backupDir = $null
         }
     } else {
-        Move-Item -Path $stageDir -Destination $InstallDir -Force
+        Move-Item -LiteralPath $stageDir -Destination $InstallDir -Force
         $stageDir = $null
+        $swapState = 'swapped'
     }
 
     if (-not $skipPathUpdate) {
@@ -401,13 +550,13 @@ try {
         Write-Host "Tip: to also verify GitHub Artifact Attestation (SLSA build provenance), re-run with -VerifyAttestation or use 'gh attestation verify'."
     }
 } finally {
-    if ($null -ne $stageDir -and (Test-Path -Path $stageDir)) {
-        Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($swapState -eq 'backed_up') {
+        Invoke-RollbackSwap
     }
-    if ($null -ne $backupDir -and (Test-Path -Path $backupDir)) {
-        Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($null -ne $stageDir -and (Test-Path -LiteralPath $stageDir)) {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    if (Test-Path -Path $tempDir) {
-        Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $tempDir) {
+        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

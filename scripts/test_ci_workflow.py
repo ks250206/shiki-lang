@@ -626,6 +626,8 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertNotIn("${{", step.get("run", ""), f"setup-shiki step {idx} must pass inputs via env:")
         scope_runs = "\n".join(s.get("run", "") for s in self.jobs["scope"]["steps"])
         self.assertIn("scripts/test_installers.py", scope_runs)
+        pn_runs = "\n".join(s.get("run", "") for s in self.jobs["platform-native"]["steps"])
+        self.assertIn("scripts/test_installers.py", pn_runs)
 
     def test_wasm_perf_installs_wasmtime_before_historical_checkout(self):
         wf = _load_yaml(WORKFLOWS_DIR / "wasm-perf.yml")

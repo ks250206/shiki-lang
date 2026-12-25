@@ -19,7 +19,7 @@ inputs:
     required: false
     default: 'true'
   base-url:
-    description: Optional override for the release base URL (for mirrors or local testing)
+    description: Optional override for the release base URL (https:// or loopback http:// for local testing)
     required: false
     default: ''
   repo:
@@ -41,16 +41,177 @@ outputs:
 runs:
   using: composite
   steps:
+    - id: prepare-posix
+      name: Validate and normalize inputs (Linux / macOS)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        SHIKI_INPUT_VERSION: ${{ inputs.version }}
+        SHIKI_INPUT_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
+        SHIKI_INPUT_CACHE: ${{ inputs.cache }}
+        SHIKI_INPUT_BASE_URL: ${{ inputs.base-url }}
+        SHIKI_INPUT_REPO: ${{ inputs.repo }}
+      run: |
+        set -euo pipefail
+        if [[ "$SHIKI_INPUT_VERIFY_ATTESTATION" != "true" && "$SHIKI_INPUT_VERIFY_ATTESTATION" != "false" ]]; then
+          echo "Invalid verify-attestation input: '$SHIKI_INPUT_VERIFY_ATTESTATION' (expected 'true' or 'false')" >&2
+          exit 1
+        fi
+        if [[ "$SHIKI_INPUT_CACHE" != "true" && "$SHIKI_INPUT_CACHE" != "false" ]]; then
+          echo "Invalid cache input: '$SHIKI_INPUT_CACHE' (expected 'true' or 'false')" >&2
+          exit 1
+        fi
+        if [[ ! "$SHIKI_INPUT_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+          echo "Invalid repo input: '$SHIKI_INPUT_REPO' (expected owner/name)" >&2
+          exit 1
+        fi
+        owner="${SHIKI_INPUT_REPO%%/*}"
+        name="${SHIKI_INPUT_REPO#*/}"
+        if [[ "$owner" == "." || "$owner" == ".." || "$name" == "." || "$name" == ".." ]]; then
+          echo "Invalid repo input: '$SHIKI_INPUT_REPO'" >&2
+          exit 1
+        fi
+
+        if [[ -n "$SHIKI_INPUT_BASE_URL" ]]; then
+          if [[ "$SHIKI_INPUT_BASE_URL" =~ [[:space:]] ]]; then
+            echo "Invalid base-url input: contains whitespace" >&2
+            exit 1
+          fi
+          case "$SHIKI_INPUT_BASE_URL" in
+            https://*)
+              auth="${SHIKI_INPUT_BASE_URL#https://}"
+              auth="${auth%%/*}"
+              auth="${auth%%\?*}"
+              auth="${auth%%\#*}"
+              if [[ -z "$auth" || "$auth" == *"@"* ]]; then
+                echo "Invalid base-url input: '$SHIKI_INPUT_BASE_URL'" >&2
+                exit 1
+              fi
+              ;;
+            http://127.0.0.1|http://127.0.0.1/*|http://127.0.0.1:*|\
+            http://localhost|http://localhost/*|http://localhost:*|\
+            http://\[::1\]|http://\[::1\]/*|http://\[::1\]:*)
+              ;;
+            *)
+              echo "Invalid base-url input: '$SHIKI_INPUT_BASE_URL' (expected https:// or loopback http://)" >&2
+              exit 1
+              ;;
+          esac
+        fi
+
+        if [[ "$SHIKI_INPUT_VERSION" == "latest" ]]; then
+          norm_version="latest"
+          expected_cli_version=""
+        elif [[ "$SHIKI_INPUT_VERSION" =~ ^v?((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]]; then
+          expected_cli_version="${BASH_REMATCH[1]}"
+          norm_version="v${expected_cli_version}"
+        else
+          echo "Invalid version input: '$SHIKI_INPUT_VERSION' (expected vX.Y.Z or 'latest')" >&2
+          exit 1
+        fi
+
+        case "$(uname -s):$(uname -m)" in
+          Linux:x86_64|Linux:amd64) target="x86_64-unknown-linux-gnu" ;;
+          Darwin:arm64|Darwin:aarch64) target="aarch64-apple-darwin" ;;
+          *)
+            echo "Unsupported POSIX platform: $(uname -s) $(uname -m)" >&2
+            exit 1
+            ;;
+        esac
+
+        repo_safe="${owner}__${name}"
+        install_dir="${RUNNER_TEMP}/shiki-install/${repo_safe}/${norm_version}/${target}"
+        cache_enabled="false"
+        if [[ "$SHIKI_INPUT_CACHE" == "true" && "$norm_version" != "latest" && "$SHIKI_INPUT_VERIFY_ATTESTATION" != "true" && -z "$SHIKI_INPUT_BASE_URL" ]]; then
+          cache_enabled="true"
+        fi
+        cache_key="setup-shiki-${target}-${repo_safe}-${norm_version}"
+
+        {
+          echo "normalized-version=${norm_version}"
+          echo "expected-cli-version=${expected_cli_version}"
+          echo "target=${target}"
+          echo "install-dir=${install_dir}"
+          echo "cache-enabled=${cache_enabled}"
+          echo "cache-key=${cache_key}"
+        } >> "$GITHUB_OUTPUT"
+
+    - id: prepare-windows
+      name: Validate and normalize inputs (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        SHIKI_INPUT_VERSION: ${{ inputs.version }}
+        SHIKI_INPUT_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
+        SHIKI_INPUT_CACHE: ${{ inputs.cache }}
+        SHIKI_INPUT_BASE_URL: ${{ inputs.base-url }}
+        SHIKI_INPUT_REPO: ${{ inputs.repo }}
+      run: |
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+
+        if ($env:SHIKI_INPUT_VERIFY_ATTESTATION -notin @('true', 'false')) {
+          throw "Invalid verify-attestation input: '$env:SHIKI_INPUT_VERIFY_ATTESTATION' (expected 'true' or 'false')"
+        }
+        if ($env:SHIKI_INPUT_CACHE -notin @('true', 'false')) {
+          throw "Invalid cache input: '$env:SHIKI_INPUT_CACHE' (expected 'true' or 'false')"
+        }
+        if ($env:SHIKI_INPUT_REPO -cnotmatch '\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') {
+          throw "Invalid repo input: '$env:SHIKI_INPUT_REPO' (expected owner/name)"
+        }
+        $repoParts = $env:SHIKI_INPUT_REPO.Split('/')
+        if ($repoParts[0] -in @('.', '..') -or $repoParts[1] -in @('.', '..')) {
+          throw "Invalid repo input: '$env:SHIKI_INPUT_REPO'"
+        }
+
+        if (-not [string]::IsNullOrEmpty($env:SHIKI_INPUT_BASE_URL)) {
+          $u = $null
+          if ($env:SHIKI_INPUT_BASE_URL -match '[\s\r\n]' -or -not [Uri]::TryCreate($env:SHIKI_INPUT_BASE_URL, [UriKind]::Absolute, [ref]$u) -or -not [string]::IsNullOrEmpty($u.UserInfo)) {
+            throw "Invalid base-url input: '$env:SHIKI_INPUT_BASE_URL'"
+          }
+          $okUrl = ($u.Scheme -ceq 'https' -and -not [string]::IsNullOrWhiteSpace($u.Host)) -or `
+            ($u.Scheme -ceq 'http' -and $u.Host.ToLowerInvariant() -in @('127.0.0.1', 'localhost', '::1', '[::1]'))
+          if (-not $okUrl) {
+            throw "Invalid base-url input: '$env:SHIKI_INPUT_BASE_URL' (expected https:// or loopback http://)"
+          }
+        }
+
+        if ($env:SHIKI_INPUT_VERSION -ceq 'latest') {
+          $normVersion = 'latest'
+          $expectedCliVersion = ''
+        } elseif ($env:SHIKI_INPUT_VERSION -cmatch '\Av?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\z') {
+          $expectedCliVersion = $Matches[1]
+          $normVersion = "v$expectedCliVersion"
+        } else {
+          throw "Invalid version input: '$env:SHIKI_INPUT_VERSION' (expected vX.Y.Z or 'latest')"
+        }
+
+        $arch = $env:PROCESSOR_ARCHITECTURE
+        if ([string]::IsNullOrWhiteSpace($arch) -or $arch.ToUpperInvariant() -notin @('AMD64', 'X64')) {
+          throw "Unsupported Windows architecture: '$arch'"
+        }
+        $target = 'x86_64-pc-windows-msvc'
+
+        $repoSafe = "$($repoParts[0])__$($repoParts[1])"
+        $installDir = Join-Path $env:RUNNER_TEMP "shiki-install\$repoSafe\$normVersion\$target"
+        $cacheEnabled = if ($env:SHIKI_INPUT_CACHE -ceq 'true' -and $normVersion -cne 'latest' -and $env:SHIKI_INPUT_VERIFY_ATTESTATION -cne 'true' -and [string]::IsNullOrEmpty($env:SHIKI_INPUT_BASE_URL)) { 'true' } else { 'false' }
+        $cacheKey = "setup-shiki-$target-$repoSafe-$normVersion"
+
+        @(
+          "normalized-version=$normVersion"
+          "expected-cli-version=$expectedCliVersion"
+          "target=$target"
+          "install-dir=$installDir"
+          "cache-enabled=$cacheEnabled"
+          "cache-key=$cacheKey"
+        ) | Add-Content -Path $env:GITHUB_OUTPUT -Encoding UTF8
+
     - id: cache
-      if: >-
-        inputs.cache == 'true'
-        && inputs.version != 'latest'
-        && inputs.verify-attestation != 'true'
-        && inputs.base-url == ''
+      if: (steps.prepare-posix.outputs.cache-enabled || steps.prepare-windows.outputs.cache-enabled) == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ runner.temp }}/shiki-install
-        key: setup-shiki-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repo }}-${{ inputs.version }}
+        path: ${{ steps.prepare-posix.outputs.install-dir || steps.prepare-windows.outputs.install-dir }}
+        key: ${{ steps.prepare-posix.outputs.cache-key || steps.prepare-windows.outputs.cache-key }}
 
     - id: install-posix
       name: Install Shiki CLI (Linux / macOS)
@@ -58,7 +219,9 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-        SHIKI_INPUT_VERSION: ${{ inputs.version }}
+        SHIKI_NORM_VERSION: ${{ steps.prepare-posix.outputs.normalized-version }}
+        SHIKI_EXPECTED_CLI_VERSION: ${{ steps.prepare-posix.outputs.expected-cli-version }}
+        SHIKI_INSTALL_TARGET_DIR: ${{ steps.prepare-posix.outputs.install-dir }}
         SHIKI_INPUT_TOKEN: ${{ inputs.token }}
         SHIKI_INPUT_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
         SHIKI_INPUT_BASE_URL: ${{ inputs.base-url }}
@@ -66,17 +229,24 @@ runs:
         SHIKI_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
       run: |
         set -euo pipefail
-        if [[ "$SHIKI_INPUT_VERIFY_ATTESTATION" != "true" && "$SHIKI_INPUT_VERIFY_ATTESTATION" != "false" ]]; then
-          echo "Invalid verify-attestation input: '$SHIKI_INPUT_VERIFY_ATTESTATION' (expected 'true' or 'false')" >&2
-          exit 1
-        fi
-
-        install_dir="$RUNNER_TEMP/shiki-install"
+        install_dir="$SHIKI_INSTALL_TARGET_DIR"
         shiki_path="$install_dir/shiki"
 
-        if [[ "$SHIKI_CACHE_HIT" != "true" || ! -x "$shiki_path" ]]; then
+        use_cached="false"
+        if [[ "$SHIKI_CACHE_HIT" == "true" && -x "$shiki_path" ]]; then
+          cached_line="$(env -u GITHUB_TOKEN -u GH_TOKEN -u SHIKI_INPUT_TOKEN "$shiki_path" --version 2>/dev/null || true)"
+          cached_ver="$(printf '%s\n' "$cached_line" | awk '{print $2}')"
+          if [[ -n "$SHIKI_EXPECTED_CLI_VERSION" && "$cached_ver" == "$SHIKI_EXPECTED_CLI_VERSION" ]]; then
+            use_cached="true"
+            echo "Restored verified cached Shiki v${cached_ver} from ${install_dir}"
+          else
+            echo "Cached Shiki version mismatch (expected '${SHIKI_EXPECTED_CLI_VERSION}', got '${cached_ver}'); reinstalling cleanly." >&2
+          fi
+        fi
+
+        if [[ "$use_cached" != "true" ]]; then
           args=(
-            --version "$SHIKI_INPUT_VERSION"
+            --version "$SHIKI_NORM_VERSION"
             --dir "$install_dir"
             --bin-dir "$install_dir"
             --no-shim
@@ -88,17 +258,30 @@ runs:
           if [[ "$SHIKI_INPUT_VERIFY_ATTESTATION" == "true" ]]; then
             args+=(--verify-attestation)
           fi
-          GITHUB_TOKEN="$SHIKI_INPUT_TOKEN" GH_TOKEN="$SHIKI_INPUT_TOKEN" \
+          env \
+            -u SHIKI_RELEASE_BASE_URL \
+            -u SHIKI_VERSION \
+            -u SHIKI_INSTALL_DIR \
+            -u SHIKI_BIN_DIR \
+            -u SHIKI_NO_SHIM \
+            -u SHIKI_VERIFY_ATTESTATION \
+            -u SHIKI_REPO \
+            GITHUB_TOKEN="$SHIKI_INPUT_TOKEN" \
+            GH_TOKEN="$SHIKI_INPUT_TOKEN" \
             sh "$ACTION_PATH/../../../install.sh" "${args[@]}"
         fi
 
         test -x "$shiki_path"
         echo "$install_dir" >> "$GITHUB_PATH"
 
-        ver_line="$("$shiki_path" --version)"
+        ver_line="$(env -u GITHUB_TOKEN -u GH_TOKEN -u SHIKI_INPUT_TOKEN "$shiki_path" --version)"
         raw_ver="$(printf '%s\n' "$ver_line" | awk '{print $2}')"
         if [[ -z "$raw_ver" ]]; then
           echo "Unexpected shiki --version output: $ver_line" >&2
+          exit 1
+        fi
+        if [[ -n "$SHIKI_EXPECTED_CLI_VERSION" && "$raw_ver" != "$SHIKI_EXPECTED_CLI_VERSION" ]]; then
+          echo "Installed Shiki version mismatch: expected ${SHIKI_EXPECTED_CLI_VERSION}, got ${raw_ver}" >&2
           exit 1
         fi
 
@@ -114,7 +297,9 @@ runs:
       shell: pwsh
       env:
         ACTION_PATH: ${{ github.action_path }}
-        SHIKI_INPUT_VERSION: ${{ inputs.version }}
+        SHIKI_NORM_VERSION: ${{ steps.prepare-windows.outputs.normalized-version }}
+        SHIKI_EXPECTED_CLI_VERSION: ${{ steps.prepare-windows.outputs.expected-cli-version }}
+        SHIKI_INSTALL_TARGET_DIR: ${{ steps.prepare-windows.outputs.install-dir }}
         SHIKI_INPUT_TOKEN: ${{ inputs.token }}
         SHIKI_INPUT_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
         SHIKI_INPUT_BASE_URL: ${{ inputs.base-url }}
@@ -123,36 +308,61 @@ runs:
       run: |
         Set-StrictMode -Version Latest
         $ErrorActionPreference = 'Stop'
-        if ($env:SHIKI_INPUT_VERIFY_ATTESTATION -notin @('true', 'false')) {
-          throw "Invalid verify-attestation input: '$env:SHIKI_INPUT_VERIFY_ATTESTATION' (expected 'true' or 'false')"
+
+        $installDir = $env:SHIKI_INSTALL_TARGET_DIR
+        $shikiPath = Join-Path $installDir 'shiki.exe'
+        $token = $env:SHIKI_INPUT_TOKEN
+
+        # Clear ambient installer env vars and credentials before running the CLI.
+        foreach ($v in @('SHIKI_RELEASE_BASE_URL', 'SHIKI_VERSION', 'SHIKI_INSTALL_DIR', 'SHIKI_NO_MODIFY_PATH', 'SHIKI_VERIFY_ATTESTATION', 'SHIKI_REPO', 'SHIKI_INPUT_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN')) {
+          Remove-Item -Path "Env:$v" -ErrorAction SilentlyContinue
         }
 
-        $installDir = Join-Path $env:RUNNER_TEMP 'shiki-install'
-        $shikiPath = Join-Path $installDir 'shiki.exe'
+        $useCached = $false
+        if ($env:SHIKI_CACHE_HIT -ceq 'true' -and (Test-Path -LiteralPath $shikiPath -PathType Leaf)) {
+          try {
+            $cachedLine = (& $shikiPath --version).Trim()
+            if ($LASTEXITCODE -eq 0) {
+              $cachedParts = $cachedLine.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+              if ($cachedParts.Length -ge 2 -and -not [string]::IsNullOrEmpty($env:SHIKI_EXPECTED_CLI_VERSION) -and $cachedParts[1] -ceq $env:SHIKI_EXPECTED_CLI_VERSION) {
+                $useCached = $true
+                Write-Host "Restored verified cached Shiki v$($cachedParts[1]) from $installDir"
+              } else {
+                Write-Warning "Cached Shiki version mismatch (expected '$env:SHIKI_EXPECTED_CLI_VERSION', got '$cachedLine'); reinstalling cleanly."
+              }
+            }
+          } catch {
+            Write-Warning "Cached Shiki binary verification failed; reinstalling cleanly."
+          }
+        }
 
-        if ($env:SHIKI_CACHE_HIT -ne 'true' -or -not (Test-Path -Path $shikiPath -PathType Leaf)) {
+        if (-not $useCached) {
           $installer = [System.IO.Path]::GetFullPath((Join-Path $env:ACTION_PATH '..\..\..\install.ps1'))
           $installParams = @{
-            Version      = $env:SHIKI_INPUT_VERSION
+            Version      = $env:SHIKI_NORM_VERSION
             InstallDir   = $installDir
             Repo         = $env:SHIKI_INPUT_REPO
             NoModifyPath = $true
           }
-          if (-not [string]::IsNullOrEmpty($env:SHIKI_INPUT_TOKEN)) {
-            $installParams['Token'] = $env:SHIKI_INPUT_TOKEN
-            $env:GH_TOKEN = $env:SHIKI_INPUT_TOKEN
-            $env:GITHUB_TOKEN = $env:SHIKI_INPUT_TOKEN
+          if (-not [string]::IsNullOrEmpty($token)) {
+            $installParams['Token'] = $token
+            $env:GH_TOKEN = $token
           }
           if (-not [string]::IsNullOrEmpty($env:SHIKI_INPUT_BASE_URL)) {
             $installParams['BaseUrl'] = $env:SHIKI_INPUT_BASE_URL
           }
-          if ($env:SHIKI_INPUT_VERIFY_ATTESTATION -eq 'true') {
+          if ($env:SHIKI_INPUT_VERIFY_ATTESTATION -ceq 'true') {
             $installParams['VerifyAttestation'] = $true
           }
-          & $installer @installParams
+          try {
+            & $installer @installParams
+          } finally {
+            Remove-Item -Path 'Env:GH_TOKEN' -ErrorAction SilentlyContinue
+            Remove-Item -Path 'Env:GITHUB_TOKEN' -ErrorAction SilentlyContinue
+          }
         }
 
-        if (-not (Test-Path -Path $shikiPath -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $shikiPath -PathType Leaf)) {
           throw "Installed shiki.exe not found at $shikiPath"
         }
         Add-Content -Path $env:GITHUB_PATH -Value $installDir -Encoding UTF8
@@ -163,7 +373,11 @@ runs:
         if ($parts.Length -lt 2) {
           throw "Unexpected shiki --version output: $verLine"
         }
-        $resolvedTag = "v$($parts[1])"
+        $rawVer = $parts[1]
+        if (-not [string]::IsNullOrEmpty($env:SHIKI_EXPECTED_CLI_VERSION) -and $rawVer -cne $env:SHIKI_EXPECTED_CLI_VERSION) {
+          throw "Installed Shiki version mismatch: expected $env:SHIKI_EXPECTED_CLI_VERSION, got $rawVer"
+        }
+        $resolvedTag = "v$rawVer"
 
         @(
           "version=$resolvedTag"
@@ -176,7 +390,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        shiki --version --verbose
+        env -u GITHUB_TOKEN -u GH_TOKEN shiki --version --verbose
 
     - name: Verify Shiki CLI on PATH (Windows)
       if: runner.os == 'Windows'
@@ -184,5 +398,7 @@ runs:
       run: |
         Set-StrictMode -Version Latest
         $ErrorActionPreference = 'Stop'
+        Remove-Item -Path 'Env:GITHUB_TOKEN' -ErrorAction SilentlyContinue
+        Remove-Item -Path 'Env:GH_TOKEN' -ErrorAction SilentlyContinue
         shiki --version --verbose
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

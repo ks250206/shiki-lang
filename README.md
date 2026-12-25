@@ -69,14 +69,14 @@ Browse the [standard library reference](https://ks250206.github.io/shiki-lang/re
 
 ## Try Shiki
 
-For everyday use, install the prebuilt Stage 2 CLI for Linux x86-64, macOS (Apple Silicon), or Windows x64 without `sudo` or Administrator privileges. Both official installers verify the archive's SHA-256 checksum against `SHA256SUMS.txt` before extracting and perform an atomic swap into the user-local directory:
+For everyday use, install the prebuilt Stage 2 CLI for Linux x86-64, macOS (Apple Silicon), or Windows x64 without `sudo` or Administrator privileges. Both official installers verify the archive's SHA-256 checksum against `SHA256SUMS.txt` and validate archive entries before extracting, then atomically swap into the user-local directory (`~/.local/share/shiki` on Linux/macOS, `%LOCALAPPDATA%\Shiki\toolchain` on Windows):
 
 ~~~sh
 # Linux (x86-64) / macOS (Apple Silicon)
 curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
 
-# Pin a specific release and verify GitHub Artifact Attestation (requires `gh`)
-curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version v0.10.0 --verify-attestation
+# Pin a published release tag (replace vX.Y.Z) and verify GitHub Artifact Attestation (requires `gh`)
+curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version vX.Y.Z --verify-attestation
 ~~~
 
 ~~~powershell
@@ -84,22 +84,22 @@ curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh
 irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
 ~~~
 
-In GitHub Actions (Linux, macOS, and Windows), use the official `setup-shiki` composite action (`ks250206/shiki-lang/.github/actions/setup-shiki@v0.10.0`):
+In GitHub Actions (Linux, macOS, and Windows), use the official `setup-shiki` composite action (pin the action ref and CLI `version` independently — replace `vX.Y.Z` with a published release tag, or use `@main` with `version: latest`):
 
 ~~~yaml
-- uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.10.0
+- uses: ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z
   with:
-    version: v0.10.0
+    version: vX.Y.Z
     verify-attestation: 'true'
 ~~~
 
-You can also download release archives manually from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (or the [download and verification guide](https://ks250206.github.io/shiki-lang/guide/rc/)). Once installed, run:
+You can also download release archives manually from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (or the [download and verification guide](https://ks250206.github.io/shiki-lang/guide/rc/)). Once installed, run the bundled examples from the install directory (`$SHIKI_INSTALL_DIR`, default `~/.local/share/shiki` on Linux/macOS or `%LOCALAPPDATA%\Shiki\toolchain` on Windows):
 
 ~~~sh
 shiki --version --verbose
 shiki doctor
-shiki run examples/hello.shiki
-shiki test examples/factorial.shiki
+shiki run ~/.local/share/shiki/examples/hello.shiki
+shiki test ~/.local/share/shiki/examples/factorial.shiki
 ~~~
 
 The first example prints `Hello, Shiki!`. The factorial example prints `3628800` and contains a separate `@test` function.

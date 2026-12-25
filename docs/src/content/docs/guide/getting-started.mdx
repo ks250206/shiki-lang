@@ -23,26 +23,27 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
        # 最新リリースを導入（既定: ~/.local/share/shiki + ~/.local/bin/shiki）
        curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
 
-       # 版の固定・インストール先指定・来歴証明検証（gh が必要）
+       # 版の固定（vX.Y.Z を公開済みタグに置換）・インストール先指定・来歴証明検証（gh が必要）
        curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- \
-         --version v0.10.0 \
+         --version vX.Y.Z \
          --dir "$HOME/.local/share/shiki" \
          --verify-attestation
        ```
      </TabItem>
      <TabItem label="Windows PowerShell (install.ps1)">
        ```powershell
-       # 最新リリースを導入（既定: %LOCALAPPDATA%\Shiki、ユーザー PATH を自動更新）
+       # 最新リリースを導入（既定: %LOCALAPPDATA%\Shiki\toolchain、ユーザー PATH を自動更新）
        irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
 
-       # 版の固定・PATH 変更なし・来歴証明検証（gh が必要）
-       $env:SHIKI_VERSION = "v0.10.0"
+       # 版の固定（vX.Y.Z を公開済みタグに置換）・PATH 変更なし・来歴証明検証（gh が必要）
+       $env:SHIKI_VERSION = "vX.Y.Z"
+       $env:SHIKI_NO_MODIFY_PATH = "1"
        $env:SHIKI_VERIFY_ATTESTATION = "1"
        irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
        ```
      </TabItem>
      <TabItem label="GitHub Actions (setup-shiki)">
-       外部リポジトリ（`shiki-ext` やアプリ/ライブラリのリポジトリ）の CI で 3 OS に Shiki CLI を導入するワークフロー例です。
+       外部リポジトリ（`shiki-ext` やアプリ/ライブラリのリポジトリ）の CI で 3 OS に Shiki CLI を導入するワークフロー例です（アクション参照 `@vX.Y.Z` と CLI の `version` は公開済みリリースタグに置換してください。最新版を追従する場合は `@main` と `version: latest` を指定します）。
 
        ```yaml title=".github/workflows/ci.yml"
        name: Shiki CI
@@ -55,9 +56,9 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
            runs-on: ${{ matrix.os }}
            steps:
              - uses: actions/checkout@v4
-             - uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.10.0
+             - uses: ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z
                with:
-                 version: v0.10.0
+                 version: vX.Y.Z
                  verify-attestation: 'true'
              - run: shiki fmt --check .
              - run: shiki check

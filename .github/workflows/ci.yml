@@ -1250,6 +1250,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Verify official installers on macOS and Windows
+        run: python -B scripts/test_installers.py
       - name: Validate WasmGC types and execute scalar and composite modules in Node
         run: cargo test --locked -p shiki-interpreter -p shiki-cli --test wasmgc
       - run: cargo check --locked --features gpu

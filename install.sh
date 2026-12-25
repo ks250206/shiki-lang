@@ -3,7 +3,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version v0.10.0
+#   curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version vX.Y.Z
 #
 # Environment variables:
 #   SHIKI_VERSION            Release tag (vX.Y.Z or X.Y.Z) or "latest" (default: latest)
@@ -13,7 +13,7 @@
 #   SHIKI_VERIFY_ATTESTATION Set to 1/true to require `gh attestation verify` before installing
 #   SHIKI_RELEASE_BASE_URL   Override releases base URL (default: https://github.com/<repo>/releases)
 #   SHIKI_REPO               Override GitHub repository (default: ks250206/shiki-lang)
-#   GITHUB_TOKEN / GH_TOKEN  Optional token for release requests and attestation verification
+#   GITHUB_TOKEN / GH_TOKEN  Optional token sent ONLY to https://github.com or https://api.github.com (port 443)
 
 set -eu
 
@@ -27,9 +27,14 @@ NO_SHIM="${SHIKI_NO_SHIM:-0}"
 VERIFY_ATTESTATION="${SHIKI_VERIFY_ATTESTATION:-0}"
 TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
 
+MANAGED_MARKER=".shiki-managed"
+SHIM_MARKER="# shiki-installer-shim"
+
 TMP_DIR=""
 STAGE_DIR=""
 SHIM_TMP=""
+BACKUP_PARENT=""
+SWAP_STATE="none"
 
 usage() {
   cat <<'EOF'
@@ -46,7 +51,7 @@ Options:
                              (default: $HOME/.local/bin)
   --no-shim                  Do not create a shim in --bin-dir
   --verify-attestation       Verify GitHub Artifact Attestation via `gh` (fail-closed)
-  --base-url <url>           Override release base URL (for mirrors or local testing)
+  --base-url <url>           Override release base URL (https:// or loopback http:// for local tests)
   --repo <owner/name>        Override GitHub repository (default: ks250206/shiki-lang)
   -h, --help                 Show this help message
 EOF
@@ -65,7 +70,27 @@ die() {
   exit 1
 }
 
+rollback_swap() {
+  if [ "$SWAP_STATE" != "backed_up" ]; then
+    return 0
+  fi
+  if [ -z "${BACKUP_PARENT:-}" ] || [ ! -e "${BACKUP_PARENT}/old" ]; then
+    return 0
+  fi
+  if [ ! -e "$INSTALL_DIR" ] && [ ! -L "$INSTALL_DIR" ] && mv "${BACKUP_PARENT}/old" "$INSTALL_DIR" && [ -e "$INSTALL_DIR" ]; then
+    SWAP_STATE="none"
+    rm -rf "$BACKUP_PARENT" || true
+    BACKUP_PARENT=""
+    err "restored previous Shiki installation at ${INSTALL_DIR}"
+  else
+    err "CRITICAL: failed to roll back previous installation to ${INSTALL_DIR}; backup preserved at ${BACKUP_PARENT}/old"
+  fi
+}
+
 cleanup() {
+  if [ "$SWAP_STATE" = "backed_up" ]; then
+    rollback_swap
+  fi
   if [ -n "${SHIM_TMP:-}" ] && [ -e "$SHIM_TMP" ]; then
     rm -f "$SHIM_TMP" || true
   fi
@@ -119,12 +144,66 @@ validate_repo() {
   esac
 }
 
+validate_base_url() {
+  _u="$1"
+  if [ -z "$_u" ] || has_ctrl_newline "$_u"; then
+    return 1
+  fi
+  case "$_u" in
+    *[[:space:]]*)
+      return 1
+      ;;
+    https://*)
+      _rest="${_u#https://}"
+      _auth="${_rest%%/*}"
+      _auth="${_auth%%\?*}"
+      _auth="${_auth%%\#*}"
+      case "$_auth" in
+        ""|*@*) return 1 ;;
+      esac
+      return 0
+      ;;
+    http://127.0.0.1|http://127.0.0.1/*|http://127.0.0.1:*|\
+    http://localhost|http://localhost/*|http://localhost:*|\
+    http://\[::1\]|http://\[::1\]/*|http://\[::1\]:*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+is_trusted_github_origin() {
+  _u="$1"
+  case "$_u" in
+    https://*)
+      _rest="${_u#https://}"
+      _auth="${_rest%%/*}"
+      _auth="${_auth%%\?*}"
+      _auth="${_auth%%\#*}"
+      case "$_auth" in
+        *@*) return 1 ;;
+      esac
+      _lower="$(printf '%s' "$_auth" | tr 'A-Z' 'a-z')"
+      case "$_lower" in
+        github.com|github.com:443|api.github.com|api.github.com:443)
+          return 0
+          ;;
+      esac
+      return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 validate_semver() {
   _v="$1"
   case "$_v" in
     v*) _v="${_v#v}" ;;
   esac
-  # Reject empty, leading/trailing/consecutive dots, and any non-digit/dot char (including newlines, slashes, spaces).
   case "$_v" in
     ""|.*|*.|*..*|*[!0-9.]*)
       return 1
@@ -197,12 +276,30 @@ abs_target_dir() {
   fi
   _dir="$(dirname "$_p")"
   mkdir -p "$_dir"
-  _abs_dir="$(cd "$_dir" && pwd)"
+  _abs_dir="$(cd "$_dir" && pwd -P)"
   if [ "$_abs_dir" = "/" ]; then
-    printf '/%s\n' "$_base"
+    _candidate="/${_base}"
   else
-    printf '%s/%s\n' "$_abs_dir" "$_base"
+    _candidate="${_abs_dir}/${_base}"
   fi
+  # If the target directory itself already exists as a directory (not a symlink), resolve its physical path.
+  if [ -d "$_candidate" ] && [ ! -L "$_candidate" ]; then
+    (cd "$_candidate" && pwd -P)
+  else
+    printf '%s\n' "$_candidate"
+  fi
+}
+
+phys_dir() {
+  if [ -d "$1" ]; then
+    (cd "$1" && pwd -P)
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+same_physical_dir() {
+  [ "$(phys_dir "$1")" = "$(phys_dir "$2")" ]
 }
 
 sh_quote() {
@@ -212,6 +309,9 @@ sh_quote() {
 prepare_curl_auth() {
   CURL_AUTH_CFG=""
   if [ -z "$TOKEN" ]; then
+    return 0
+  fi
+  if ! is_trusted_github_origin "$BASE_URL"; then
     return 0
   fi
   if has_ctrl_newline "$TOKEN"; then
@@ -228,7 +328,7 @@ prepare_curl_auth() {
 curl_download() {
   _url="$1"
   _dest="$2"
-  if [ -n "${CURL_AUTH_CFG:-}" ]; then
+  if [ -n "${CURL_AUTH_CFG:-}" ] && is_trusted_github_origin "$_url"; then
     curl -fsSL --retry 3 --retry-delay 2 -K "$CURL_AUTH_CFG" -o "$_dest" "$_url"
   else
     curl -fsSL --retry 3 --retry-delay 2 -o "$_dest" "$_url"
@@ -237,7 +337,7 @@ curl_download() {
 
 resolve_latest_tag() {
   _latest_url="${BASE_URL}/latest"
-  if [ -n "${CURL_AUTH_CFG:-}" ]; then
+  if [ -n "${CURL_AUTH_CFG:-}" ] && is_trusted_github_origin "$_latest_url"; then
     _effective="$(curl -fsSL --retry 3 --retry-delay 2 -K "$CURL_AUTH_CFG" -o /dev/null -w '%{url_effective}' "$_latest_url")" \
       || die "failed to query latest release at ${_latest_url}"
   else
@@ -290,13 +390,17 @@ lookup_checksum() {
       line = $0
       sub(/\r$/, "", line)
       if (line == "") next
-      if (match(line, /^[0-9a-fA-F]{64}[ \t]+\*?/)) {
-        digest = tolower(substr(line, 1, 64))
-        name = substr(line, RLENGTH + 1)
-        if (name == target) {
-          count++
-          found = digest
-        }
+      pos = match(line, /[ \t]+/)
+      if (pos <= 1) next
+      digest = substr(line, 1, pos - 1)
+      if (length(digest) != 64 || digest !~ /^[0-9a-fA-F]+$/) next
+      rest = substr(line, pos + RLENGTH)
+      if (substr(rest, 1, 1) == "*") {
+        rest = substr(rest, 2)
+      }
+      if (rest == target) {
+        count++
+        found = tolower(digest)
       }
     }
     END {
@@ -305,6 +409,123 @@ lookup_checksum() {
       }
     }
   ' "$_sums_file"
+}
+
+validate_zip_archive() {
+  _zip="$1"
+  _stem="$2"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$_zip" "$_stem" <<'PY' || die "archive validation failed for ${_zip}"
+import posixpath
+import stat
+import sys
+import zipfile
+
+zip_path, stem = sys.argv[1], sys.argv[2]
+prefix = stem + "/"
+seen = set()
+has_binary = False
+
+with zipfile.ZipFile(zip_path, "r") as zf:
+    infos = zf.infolist()
+    if not infos:
+        sys.stderr.write("archive is empty\n")
+        sys.exit(1)
+    for info in infos:
+        name = info.filename
+        if "\\" in name or name.startswith("/") or "\x00" in name:
+            sys.stderr.write(f"unsafe archive member path: {name!r}\n")
+            sys.exit(1)
+        parts = [p for p in name.split("/") if p]
+        if not parts or ".." in parts or "." in parts:
+            sys.stderr.write(f"archive member contains traversal component: {name!r}\n")
+            sys.exit(1)
+        if not (name == stem or name == prefix or name.startswith(prefix)):
+            sys.stderr.write(f"unexpected archive root for member: {name!r} (expected {prefix!r})\n")
+            sys.exit(1)
+        norm = posixpath.normpath(name)
+        if norm in seen:
+            sys.stderr.write(f"duplicate archive member: {name!r}\n")
+            sys.exit(1)
+        seen.add(norm)
+        mode = info.external_attr >> 16
+        ftype = stat.S_IFMT(mode)
+        if ftype == stat.S_IFLNK:
+            sys.stderr.write(f"symlink entry rejected in archive: {name!r}\n")
+            sys.exit(1)
+        if ftype not in (0, stat.S_IFREG, stat.S_IFDIR):
+            sys.stderr.write(f"special file entry rejected in archive: {name!r}\n")
+            sys.exit(1)
+        if name == prefix + "shiki":
+            if info.is_dir() or info.file_size <= 0:
+                sys.stderr.write("archive shiki entry is not a non-empty regular file\n")
+                sys.exit(1)
+            has_binary = True
+
+if not has_binary:
+    sys.stderr.write(f"archive missing expected binary {prefix}shiki\n")
+    sys.exit(1)
+PY
+    return 0
+  fi
+
+  if command -v unzip >/dev/null 2>&1; then
+    _names_file="$TMP_DIR/zip-names.txt"
+    _meta_file="$TMP_DIR/zip-meta.txt"
+    unzip -Z1 "$_zip" > "$_names_file" || die "failed to inspect ZIP entries with unzip -Z1"
+    unzip -Z "$_zip" > "$_meta_file" || die "failed to inspect ZIP metadata with unzip -Z"
+
+    # Reject symlinks or special device/fifo/socket entries in zipinfo permissions column.
+    if awk '/^[lbcps][rwxstST-]{9}[ \t]/ { exit 1 } END { exit 0 }' "$_meta_file"; then
+      :
+    else
+      die "archive contains disallowed symlink or special file entry"
+    fi
+
+    awk -v stem="$_stem" '
+      BEGIN { prefix = stem "/"; found_bin = 0; total = 0 }
+      {
+        name = $0
+        sub(/\r$/, "", name)
+        if (name == "") next
+        total++
+        if (index(name, "\\") > 0 || substr(name, 1, 1) == "/") {
+          print "unsafe archive member path: " name > "/dev/stderr"
+          exit 1
+        }
+        n = split(name, parts, "/")
+        for (i = 1; i <= n; i++) {
+          if (parts[i] == ".." || parts[i] == ".") {
+            print "archive member traversal rejected: " name > "/dev/stderr"
+            exit 1
+          }
+        }
+        if (name != stem && name != prefix && substr(name, 1, length(prefix)) != prefix) {
+          print "unexpected archive root: " name > "/dev/stderr"
+          exit 1
+        }
+        norm = name
+        sub(/\/+$/, "", norm)
+        if (norm in seen) {
+          print "duplicate archive member: " name > "/dev/stderr"
+          exit 1
+        }
+        seen[norm] = 1
+        if (name == prefix "shiki") {
+          found_bin = 1
+        }
+      }
+      END {
+        if (total == 0 || found_bin != 1) {
+          print "archive missing expected binary " prefix "shiki" > "/dev/stderr"
+          exit 1
+        }
+      }
+    ' "$_names_file" || die "archive member validation failed"
+    return 0
+  fi
+
+  die "no ZIP inspection tool found (install unzip or python3)"
 }
 
 extract_zip() {
@@ -318,6 +539,75 @@ extract_zip() {
   else
     die "no ZIP extraction tool found (install unzip or python3)"
   fi
+}
+
+verify_extracted_tree() {
+  _extract_dir="$1"
+  _stem="$2"
+  _root="${_extract_dir}/${_stem}"
+
+  # Ensure only the single expected top-level directory exists.
+  for _top in "$_extract_dir"/* "$_extract_dir"/.[!.]* "$_extract_dir"/..?*; do
+    [ -e "$_top" ] || [ -L "$_top" ] || continue
+    if [ "$_top" != "$_root" ]; then
+      die "unexpected top-level entry in extracted archive: $(basename "$_top")"
+    fi
+  done
+
+  if [ ! -d "$_root" ] || [ -L "$_root" ]; then
+    die "extracted archive missing expected root directory ${_stem}"
+  fi
+
+  # Defense-in-depth: reject any symlink or non-regular/non-dir entry anywhere in the extracted tree.
+  _bad_entry="$(find "$_root" \( -type l -o \( ! -type f ! -type d \) \) -print 2>/dev/null | head -n 1 || true)"
+  if [ -n "$_bad_entry" ]; then
+    die "disallowed symlink or special file found in extracted archive: ${_bad_entry}"
+  fi
+
+  if [ ! -f "$_root/shiki" ] || [ -L "$_root/shiki" ] || [ ! -s "$_root/shiki" ]; then
+    die "extracted archive is missing executable binary ${_stem}/shiki"
+  fi
+}
+
+verify_install_dir_ownership() {
+  _dest="$1"
+  if [ ! -e "$_dest" ] && [ ! -L "$_dest" ]; then
+    return 0
+  fi
+  if [ -L "$_dest" ] || [ ! -d "$_dest" ]; then
+    die "refusing to overwrite existing non-directory or symlink at ${_dest}"
+  fi
+  # Allow empty directory.
+  if [ -z "$(ls -A "$_dest")" ]; then
+    return 0
+  fi
+  # Allow managed Shiki bundle.
+  if [ -f "${_dest}/${MANAGED_MARKER}" ] && [ ! -L "${_dest}/${MANAGED_MARKER}" ]; then
+    return 0
+  fi
+  # Allow recognizable legacy/manually-extracted Shiki release bundle.
+  if [ -d "${_dest}/lib/shiki" ] && { [ -f "${_dest}/shiki" ] || [ -f "${_dest}/bin/shiki" ]; }; then
+    return 0
+  fi
+  die "refusing to overwrite non-empty directory '${_dest}' that does not look like a managed Shiki installation (missing '${MANAGED_MARKER}' or Shiki bundle layout). Choose an empty directory or remove it manually."
+}
+
+verify_shim_ownership() {
+  _shim="$1"
+  if [ ! -e "$_shim" ] && [ ! -L "$_shim" ]; then
+    return 0
+  fi
+  if [ -L "$_shim" ] || [ ! -f "$_shim" ]; then
+    die "refusing to overwrite existing symlink or directory at shim path '${_shim}'"
+  fi
+  if grep -Fq "$SHIM_MARKER" "$_shim" 2>/dev/null; then
+    return 0
+  fi
+  # Also recognize v1 shim written without the comment marker.
+  if head -n 2 "$_shim" 2>/dev/null | grep -Fq "exec '" && head -n 2 "$_shim" 2>/dev/null | grep -Fq "/shiki'"; then
+    return 0
+  fi
+  die "refusing to overwrite existing unmanaged file at '${_shim}'. Remove it or pass --bin-dir / --no-shim."
 }
 
 parse_args() {
@@ -403,6 +693,7 @@ main() {
     BASE_URL="https://github.com/${REPO}/releases"
   fi
   BASE_URL="${BASE_URL%/}"
+  validate_base_url "$BASE_URL" || die "invalid --base-url '${BASE_URL}': expected https:// URL (or http://127.0.0.1 / http://localhost for local testing)"
 
   if [ -z "$INSTALL_DIR" ]; then
     if [ -z "${HOME:-}" ]; then
@@ -428,6 +719,11 @@ main() {
   RESOLVED_TAG=""
   if [ "$VERSION" != "latest" ]; then
     validate_semver "$VERSION" || die "invalid version '${VERSION}': expected vX.Y.Z (for example v0.10.0) or 'latest'"
+  fi
+
+  verify_install_dir_ownership "$INSTALL_DIR"
+  if [ "$NO_SHIM" != "1" ] && ! same_physical_dir "$INSTALL_DIR" "$BIN_DIR"; then
+    verify_shim_ownership "${BIN_DIR}/shiki"
   fi
 
   _tmp_root="${TMPDIR:-/tmp}"
@@ -473,11 +769,10 @@ main() {
       || die "GitHub Artifact Attestation verification failed for ${ARCHIVE_NAME}"
   fi
 
+  validate_zip_archive "$TMP_DIR/$ARCHIVE_NAME" "$ARCHIVE_STEM"
   extract_zip "$TMP_DIR/$ARCHIVE_NAME" "$TMP_DIR/extract"
+  verify_extracted_tree "$TMP_DIR/extract" "$ARCHIVE_STEM"
   EXTRACT_ROOT="$TMP_DIR/extract/$ARCHIVE_STEM"
-  if [ ! -d "$EXTRACT_ROOT" ] || [ ! -f "$EXTRACT_ROOT/shiki" ] || [ -L "$EXTRACT_ROOT/shiki" ] || [ ! -s "$EXTRACT_ROOT/shiki" ]; then
-    die "extracted archive is missing executable binary ${ARCHIVE_STEM}/shiki"
-  fi
   chmod 0755 "$EXTRACT_ROOT/shiki"
 
   # Stage on the same filesystem as INSTALL_DIR so the directory swap is atomic.
@@ -488,33 +783,51 @@ main() {
   cp -Rp "$EXTRACT_ROOT/." "$STAGE_DIR/"
   chmod 0755 "$STAGE_DIR/shiki"
   [ -x "$STAGE_DIR/shiki" ] || die "staged shiki binary is not executable"
+  {
+    printf 'schema=1\n'
+    printf 'version=%s\n' "$RESOLVED_VERSION"
+    printf 'target=%s\n' "$TARGET"
+  } > "${STAGE_DIR}/${MANAGED_MARKER}"
 
-  if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+  # Re-verify ownership right before swapping.
+  verify_install_dir_ownership "$INSTALL_DIR"
+
+  if [ -e "$INSTALL_DIR" ]; then
     BACKUP_PARENT="$(mktemp -d "${INSTALL_PARENT}/.shiki-backup.XXXXXX")"
-    if ! mv "$INSTALL_DIR" "$BACKUP_PARENT/old"; then
+    if ! mv "$INSTALL_DIR" "${BACKUP_PARENT}/old"; then
       rm -rf "$BACKUP_PARENT" || true
+      BACKUP_PARENT=""
       die "failed to move existing installation aside for atomic upgrade"
     fi
-    if mv "$STAGE_DIR" "$INSTALL_DIR"; then
+    SWAP_STATE="backed_up"
+
+    if mv "$STAGE_DIR" "$INSTALL_DIR" \
+      && [ -d "$INSTALL_DIR" ] \
+      && [ -x "${INSTALL_DIR}/shiki" ] \
+      && [ -f "${INSTALL_DIR}/${MANAGED_MARKER}" ]; then
       STAGE_DIR=""
+      SWAP_STATE="swapped"
       rm -rf "$BACKUP_PARENT" || true
+      BACKUP_PARENT=""
     else
-      mv "$BACKUP_PARENT/old" "$INSTALL_DIR" || true
-      rm -rf "$BACKUP_PARENT" || true
-      die "failed to swap new Shiki installation into ${INSTALL_DIR} (restored previous installation)"
+      rollback_swap
+      die "failed to swap new Shiki installation into ${INSTALL_DIR}"
     fi
   else
     mv "$STAGE_DIR" "$INSTALL_DIR"
     STAGE_DIR=""
+    SWAP_STATE="swapped"
   fi
 
   ACTIVE_BIN_DIR="$INSTALL_DIR"
-  if [ "$NO_SHIM" != "1" ] && [ "$BIN_DIR" != "$INSTALL_DIR" ]; then
+  if [ "$NO_SHIM" != "1" ] && ! same_physical_dir "$INSTALL_DIR" "$BIN_DIR"; then
     mkdir -p "$BIN_DIR"
+    verify_shim_ownership "${BIN_DIR}/shiki"
     SHIM_TMP="$(mktemp "${BIN_DIR}/.shiki-shim.XXXXXX")"
     QUOTED_BIN="$(sh_quote "${INSTALL_DIR}/shiki")"
     {
       printf '#!/bin/sh\n'
+      printf '%s\n' "$SHIM_MARKER"
       printf 'exec %s "$@"\n' "$QUOTED_BIN"
     } > "$SHIM_TMP"
     chmod 0755 "$SHIM_TMP"
@@ -533,9 +846,10 @@ main() {
     *":${ACTIVE_BIN_DIR}:"*)
       ;;
     *)
+      QUOTED_PATH_DIR="$(sh_quote "$ACTIVE_BIN_DIR")"
       say ""
       say "Add Shiki to your PATH by adding this line to your shell profile:"
-      say "  export PATH=\"${ACTIVE_BIN_DIR}:\$PATH\""
+      say "  export PATH=${QUOTED_PATH_DIR}:\"\$PATH\""
       ;;
   esac
 

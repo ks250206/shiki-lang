@@ -23,26 +23,27 @@ This guide walks through installing Shiki, creating a project, managing dependen
        # Install the latest release (default: ~/.local/share/shiki + ~/.local/bin/shiki)
        curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
 
-       # Pin a version, choose an install directory, and verify provenance attestation (`gh` required)
+       # Pin a published release tag (replace vX.Y.Z), choose a directory, and verify provenance (`gh` required)
        curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- \
-         --version v0.10.0 \
+         --version vX.Y.Z \
          --dir "$HOME/.local/share/shiki" \
          --verify-attestation
        ```
      </TabItem>
      <TabItem label="Windows PowerShell (install.ps1)">
        ```powershell
-       # Install the latest release (default: %LOCALAPPDATA%\Shiki, updates User PATH)
+       # Install the latest release (default: %LOCALAPPDATA%\Shiki\toolchain, updates User PATH)
        irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
 
-       # Pin a version and verify provenance attestation (`gh` required)
-       $env:SHIKI_VERSION = "v0.10.0"
+       # Pin a published release tag (replace vX.Y.Z), skip PATH modification, and verify provenance (`gh` required)
+       $env:SHIKI_VERSION = "vX.Y.Z"
+       $env:SHIKI_NO_MODIFY_PATH = "1"
        $env:SHIKI_VERIFY_ATTESTATION = "1"
        irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
        ```
      </TabItem>
      <TabItem label="GitHub Actions (setup-shiki)">
-       Example workflow for downstream repositories (such as `shiki-ext` or application/library repos) installing Shiki across all 3 OSes:
+       Example workflow for downstream repositories (such as `shiki-ext` or application/library repos) installing Shiki across all 3 OSes. Pin the action ref (`@vX.Y.Z` or `@main`) and the installed CLI `version` independently (replace `vX.Y.Z` with a published release tag):
 
        ```yaml title=".github/workflows/ci.yml"
        name: Shiki CI
@@ -55,9 +56,9 @@ This guide walks through installing Shiki, creating a project, managing dependen
            runs-on: ${{ matrix.os }}
            steps:
              - uses: actions/checkout@v4
-             - uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.10.0
+             - uses: ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z
                with:
-                 version: v0.10.0
+                 version: vX.Y.Z
                  verify-attestation: 'true'
              - run: shiki fmt --check .
              - run: shiki check

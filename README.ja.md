@@ -18,14 +18,14 @@ fn main() effects { Console } {
 }
 ~~~
 
-公式インストーラーを使うと、`sudo` や管理者権限なしでユーザーローカルに Stage 2 組み込み済み CLI を導入できます（展開前に `SHA256SUMS.txt` で SHA-256 を検証し、一時ディレクトリからアトミックに入れ替えます）。
+公式インストーラーを使うと、`sudo` や管理者権限なしでユーザーローカルに Stage 2 組み込み済み CLI を導入できます（展開前に `SHA256SUMS.txt` で SHA-256 とアーカイブ内容を検証し、一時ディレクトリからアトミックに入れ替えます。既定の導入先は Linux/macOS が `~/.local/share/shiki`、Windows が `%LOCALAPPDATA%\Shiki\toolchain` です）。
 
 ~~~sh
 # Linux (x86-64) / macOS (Apple Silicon)
 curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
 
-# バージョン固定 + GitHub Artifact Attestation 検証（`gh` が必要）
-curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version v0.10.0 --verify-attestation
+# 公開済みリリースタグ（vX.Y.Z を置換）の固定 + GitHub Artifact Attestation 検証（`gh` が必要）
+curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version vX.Y.Z --verify-attestation
 ~~~
 
 ~~~powershell
@@ -33,23 +33,23 @@ curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh
 irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
 ~~~
 
-GitHub Actions（Linux・macOS・Windows）では公式の `setup-shiki` コンポジットアクションを利用できます。
+GitHub Actions（Linux・macOS・Windows）では公式の `setup-shiki` コンポジットアクションを利用できます（アクション参照と導入する CLI の `version` はそれぞれ指定でき、`vX.Y.Z` を公開済みリリースタグに置換するか、`@main` と `version: latest` を使います）。
 
 ~~~yaml
-- uses: ks250206/shiki-lang/.github/actions/setup-shiki@v0.10.0
+- uses: ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z
   with:
-    version: v0.10.0
+    version: vX.Y.Z
     verify-attestation: 'true'
 ~~~
 
-導入後（または配布 ZIP を展開したディレクトリで）次を実行できます（Windows で直接実行する場合は `./shiki` を `.\shiki.exe` に読み替えます）。
+導入後は、同梱サンプルをインストール先（既定: `~/.local/share/shiki`、Windows は `%LOCALAPPDATA%\Shiki\toolchain`、`SHIKI_INSTALL_DIR` で変更可）から直接実行できます。
 
 ~~~sh
 shiki --version --verbose
 shiki doctor
-shiki run examples/hello.shiki
-shiki run examples/factorial.shiki
-shiki test examples/factorial.shiki
+shiki run ~/.local/share/shiki/examples/hello.shiki
+shiki run ~/.local/share/shiki/examples/factorial.shiki
+shiki test ~/.local/share/shiki/examples/factorial.shiki
 ~~~
 
 最初の例は `Hello, Shiki!`、次の例は `3628800` を表示します。最後の行は独立した `@test` 関数を実行します。
