@@ -24,6 +24,7 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
 
 - **Stage A（入口・保守的候補検出）**: `crates/shiki-cli/src/stage2_detect.rs` で字句トークン列（コメント・文字列を除外）と構文木に基づく判定へ統一し、`text.contains("dyn")` 等の文字列部分一致を撤廃する。
   - `needs_stage2_frontend` は `import`、マクロ/`comptime`/`@derive`、`const` 型引数（`[const N: Nat]`）、`dyn` トークン、Map 更新、`Deque.from`、Phase 17 構文候補、および Stage 0 構文エラーのいずれかがあれば必ず Stage 2 へ送る。
+  - 単独ファイルの候補の理由がマクロ/`comptime`/`@derive`/`const` 型引数だけなら、内蔵 Stage 2 の CLI の `run` と `build` は先に Stage B へ問い合わせる（`standalone_need`）。`requires_stage2` でなければ、Stage 2 の検査を通さず従来の高速経路へ戻す。Stage 2 の検査器がまだ受理しない通常のプログラム（`cmp` という名前のフィールドを持つ構造体の `@derive(Ord)` など）を `run` で拒否しないためである。
   - これらを含まない通常の単独ファイル Edition 2026 ソースは従来通り高速経路を保ち、起動固定費を載せない。
 - **Stage B（Stage 2 権威確定）**: `compiler/stage2_req.shiki` が `import`・依存先・マクロ展開・`comptime`・`@derive` 生成宣言を含む **パッケージ全体** を検査して `requires_stage2`（および理由文字列）を確定する。
   - モジュール単位の結果（`host_syntax`、`has_dynamic`、`stage2_reason`）は `compiler/cli.shiki` の import キャッシュ（`v2:<host>:<dynamic>:<reason>` 形式）へ永続化する。

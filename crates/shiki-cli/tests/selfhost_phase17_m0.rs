@@ -1149,6 +1149,66 @@ fn main() effects { Console } {
     }
 }
 
+/// Stage 2 does not check these ordinary programs yet. Without a feature that
+/// requires it, `run` and `build` leave a standalone file to the host, even
+/// when a derive or `comptime` had to be confirmed first.
+#[cfg(shiki_embedded_stage2)]
+#[test]
+fn confirmed_ordinary_standalone_files_keep_the_host_route() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source, expected) in [
+        (
+            "derived",
+            "@derive(Eq, Ord)\nstruct P { cmp: Int }\nfn main() effects { Console } { println(P { cmp: 1 } < P { cmp: 2 }) }\n",
+            "true\n",
+        ),
+        (
+            "contextual",
+            "fn next(yield: Int) -> Int { yield + 1 }\nfn main() effects { Console } { println(next(comptime { 2 + 1 })) }\n",
+            "4\n",
+        ),
+    ] {
+        let file = format!("{name}.shiki");
+        fs::write(dir.path().join(&file), source).unwrap();
+        let out = run_stage2(dir.path(), &None, &["run", &file]);
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{name}");
+        let js = format!("{name}.mjs");
+        let out = run_stage2(
+            dir.path(),
+            &None,
+            &["build", &file, "--target", "js", "-o", &js],
+        );
+        assert!(
+            out.status.success(),
+            "{name} js: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // What a macro generates still decides.
+    fs::write(
+        dir.path().join("generated.shiki"),
+        "macro size(x: Int) -> Int { x }\nfn len[const N: Nat](v: Vector[Int, N]) -> Int { size!(N) }\nfn main() effects { Console } { println(len([1, 2, 3])) }\n",
+    )
+    .unwrap();
+    let out = run_stage2(
+        dir.path(),
+        &None,
+        &["run", "generated.shiki", "--pipeline", "legacy"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("SHK-B001"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn wasm_preview1_refusal_never_falls_back_to_stage0_on_requires_stage2() {
     let Some(stage) = stage2_bin() else {

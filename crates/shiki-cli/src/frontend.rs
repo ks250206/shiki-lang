@@ -392,17 +392,48 @@ pub fn requires_stage2_query(files: &[(String, String)], extra: &[String]) -> Op
     if primary() != "stage2" || !crate::stage2_detect::stage_a_package_candidate(files) {
         return None;
     }
+    // The route of a standalone file and the guard of its loader ask about the
+    // same text. The answer depends on nothing but this snapshot.
+    type Answer = (Vec<(String, String)>, Vec<String>, Option<String>);
+    static LAST: std::sync::Mutex<Option<Answer>> = std::sync::Mutex::new(None);
+    if let Ok(last) = LAST.lock()
+        && let Some((asked, with, reason)) = last.as_ref()
+        && asked == files
+        && with == extra
+    {
+        return reason.clone();
+    }
     let input = build_preparation_input(files, extra);
     compiler_host::begin_preparation(input);
     let result = invoke(vec!["requires-stage2".into()]);
     let reason = compiler_host::finish_preparation();
-    if result == Some(ExitCode::SUCCESS) {
+    let reason = if result == Some(ExitCode::SUCCESS) {
         (!reason.is_empty()).then_some(reason)
     } else {
         files
             .iter()
             .find_map(|(_, s)| crate::stage2_detect::stage_a_requires_stage2_source(s))
             .map(str::to_owned)
+    };
+    if let Ok(mut last) = LAST.lock() {
+        *last = Some((files.to_vec(), extra.to_vec(), reason.clone()));
+    }
+    reason
+}
+
+/// Whether a standalone file is ordinary Stage 0 input, which `run` and
+/// `build` give to the host without the Stage 2 checker. Stage B decides on
+/// what a macro, `comptime` or `@derive` generates (ADR 0389).
+#[cfg(any(shiki_embedded_stage2, test))]
+fn ordinary_standalone(source: &str) -> bool {
+    use crate::stage2_detect::StandaloneNeed;
+    match crate::stage2_detect::standalone_need(source) {
+        StandaloneNeed::Nothing => true,
+        StandaloneNeed::Stage2 => false,
+        StandaloneNeed::Confirmation => {
+            primary() == "stage2"
+                && requires_stage2_query(&[("@".to_owned(), source.to_owned())], &[]).is_none()
+        }
     }
 }
 
@@ -1130,7 +1161,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             && flags.len() == args.len() - 1
             && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 50_000)
             && let Ok(text) = std::fs::read_to_string(path)
-            && !crate::stage2_detect::needs_stage2_frontend(&text)
+            && ordinary_standalone(&text)
             && let Ok(program) = shiki_syntax::parse_syntax(&text)
             && let Some(span) = large_wasi_body(&program)
         {
@@ -1157,7 +1188,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             && Path::new(path).is_file()
         {
             let source = std::fs::read_to_string(path).unwrap_or_default();
-            if !crate::stage2_detect::needs_stage2_frontend(&source) {
+            if ordinary_standalone(&source) {
                 let imports = crate::imports::parse_imports(&source).unwrap_or_default();
                 // Keep parallel programs on the embedded compiler's Core route.
                 // This is only a routing hint. Both checkers resolve the receiver.
@@ -1173,17 +1204,17 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             }
         }
         // Keep Phase 7's fast path for ordinary, standalone Stage 0 input.
-        // Stage A lexical/syntactic detection ensures `const N`, imports,
-        // macros, `linear`, `dyn`, Map updates, etc. never bypass Stage 2.
+        // `linear`, `dyn`, imports, Map updates, etc. never bypass Stage 2, and
+        // Stage B confirms what macros, `comptime` and `@derive` generate.
         if host
             && Path::new(path).is_file()
             && let Ok(text) = std::fs::read_to_string(path)
-            && !crate::stage2_detect::needs_stage2_frontend(&text)
+            && ordinary_standalone(&text)
         {
             return None;
         }
     }
-    // Route Stage A candidate default `shiki run` through Stage 2 so
+    // Route every other default `shiki run` through Stage 2 so
     // `requires_stage2` packages execute via `execute_core` while ordinary
     // packages hand off to the host interpreter.
     if default_run {

@@ -406,25 +406,47 @@ fn program_requires_stage2(program: &Program) -> Option<&'static str> {
 /// preserving zero Stage 2 startup overhead for ordinary `shiki run`.
 /// Returns `true` whenever imports, macros, `const` generic parameters,
 /// Stage 2 translations, or any Phase 17 syntax candidate are present.
-#[cfg(any(shiki_embedded_stage2, test))]
+#[cfg(test)]
 pub fn needs_stage2_frontend(source: &str) -> bool {
+    standalone_need(source) != StandaloneNeed::Nothing
+}
+
+/// What Stage A knows about a standalone file.
+#[cfg(any(shiki_embedded_stage2, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StandaloneNeed {
+    /// Ordinary Stage 0 input.
+    Nothing,
+    /// Ordinary as written, but a macro, `comptime`, `@derive` or a `const`
+    /// parameter can expand to a Stage 2 feature. Only Stage B can tell.
+    Confirmation,
+    /// The frozen seed cannot take the file, or not alone.
+    Stage2,
+}
+
+#[cfg(any(shiki_embedded_stage2, test))]
+pub fn standalone_need(source: &str) -> StandaloneNeed {
     let tokens = lex_code(source);
     if lexical_requires_stage2_tokens(&tokens).is_some()
         || lexical_stage2_only_syntax(&tokens).is_some()
         || has_dyn_keyword(&tokens)
         || has_deque_from(&tokens)
-        || has_dynamic_decl_tokens(&tokens)
     {
-        return true;
+        return StandaloneNeed::Stage2;
     }
     match shiki_syntax::parse_syntax(source) {
-        Err(_) => true,
-        Ok(program) => {
-            !program.imports.is_empty()
-                || has_any_const_generic(&program)
+        Err(_) => StandaloneNeed::Stage2,
+        Ok(program)
+            if !program.imports.is_empty()
                 || updates_maps(&tokens, &program)
-                || program_requires_stage2(&program).is_some()
+                || program_requires_stage2(&program).is_some() =>
+        {
+            StandaloneNeed::Stage2
         }
+        Ok(program) if has_dynamic_decl_tokens(&tokens) || has_any_const_generic(&program) => {
+            StandaloneNeed::Confirmation
+        }
+        Ok(_) => StandaloneNeed::Nothing,
     }
 }
 
@@ -681,6 +703,24 @@ fn main() {
 }
 "#;
         assert!(!needs_stage2_frontend(plain));
+
+        // Only what these generate can need Stage 2, so Stage B confirms.
+        for source in [
+            "fn main() { let _ = comptime { 1 + 2 } }",
+            "@derive(Ord) struct S { n: Int } fn main() {}",
+            "macro twice(x: Int) -> Int { x + x } fn main() { let _ = twice!(2) }",
+            "fn first[const N: Nat](v: Vector[Int, N]) -> Int { v[0] } fn main() {}",
+        ] {
+            assert_eq!(
+                standalone_need(source),
+                StandaloneNeed::Confirmation,
+                "{source}"
+            );
+        }
+        assert_eq!(
+            standalone_need("import a fn main() { let _ = comptime { 1 } }"),
+            StandaloneNeed::Stage2
+        );
         assert!(stage_a_requires_stage2_source(plain).is_none());
         assert!(stage0_only_reason(plain, Guidance::Syntax).is_none());
     }
