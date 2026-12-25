@@ -269,7 +269,7 @@ fn unpack(file: Int, data: String, d: Declarations) -> Option[Tables] {
   let mut types: Array[(Loc, Ty)] = []
   let mut i = 2
   let def_count = xs[1].to_int()?
-  if def_count < 0 || i + def_count * 4 > xs.len() {
+  if def_count < 0 || def_count > (xs.len() - i) / 4 {
     return None
   }
   for _ in 0..<def_count {
@@ -424,6 +424,8 @@ fn cache_v2_roundtrips_structured_types_and_rejects_v1() {
     "0\01\05\0o\0Meter",
     [TABLE_HEADER, "1"].join("\0"),
     [TABLE_HEADER, "-1"].join("\0"),
+    [TABLE_HEADER, "9223372036854775807"].join("\0"),
+    [TABLE_HEADER, "2305843009213693952"].join("\0"),
     [TABLE_HEADER, "1", "0", "1", "ref", "0"].join("\0"),
     [TABLE_HEADER, "1", "0", "1", "ref", "-1"].join("\0"),
     [TABLE_HEADER, "1", "bad", "1", "0", "1"].join("\0"),

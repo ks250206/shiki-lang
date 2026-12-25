@@ -3468,6 +3468,16 @@ impl Zero for Num {
         "import lib.{Frame}\nfn f(v: Vector[Int, 2]) { let x = Frame[2, 3](v) }\nfn main() {}\n",
         true,
     );
+    push(
+        "imported positional explicit Nat arithmetic expression rejected",
+        "import lib.{Frame}\nfn f(v: Vector[Int, 2]) { let x = Frame[2 + 1](v) }\nfn main() {}\n",
+        true,
+    );
+    push(
+        "imported positional qualified explicit Nat arithmetic expression rejected",
+        "import lib\nfn f(v: Vector[Int, 2]) { let x = lib.Frame[2 + 1](v) }\nfn main() {}\n",
+        true,
+    );
 
     // Finding 3: imported unit struct associated call (`U.code()`) AND value construction (`U`).
     push(

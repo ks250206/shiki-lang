@@ -1125,6 +1125,15 @@ fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: 
     _ => (),
   }
   let c = e.children
+  if e.kind == Syntax.Expr(ExprKind.Index) && c.len() == 2 {
+    if let Syntax.Expr(ExprKind.Var(n)) = arena[c[0]].kind {
+      if type_receiver(l, file, locals, n) {
+        linked(l, file, n, "type")?
+        linked_argument(l, file, arena, c[1])?
+        return Ok(())
+      }
+    }
+  }
   if let Syntax.Expr(ExprKind.Method(_)) = e.kind {
     let base = arena[c[0]]
     // Both dm.Left.tag(x) and dm.Box[T].make(x) name a type.

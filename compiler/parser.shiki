@@ -1137,6 +1137,25 @@ fn type_nodes(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
   read_type(p, a, b, depth).nodes
 }
 
+fn complete_type_args(p: Input, open: Int, depth: Int) -> Option[Array[Node]] {
+  let stop = p.close[open]
+  if stop <= open + 1 {
+    return None
+  }
+  let mut out: Array[Node] = []
+  let mut k = nl(p, open + 1)
+  while k < stop {
+    let end = until(p, k, stop, [","])
+    let t = read_type(p, k, end, depth + 1)
+    if has_failure(t.nodes) || nl(p, t.pos) != end {
+      return None
+    }
+    out = out.concat(t.nodes)
+    k = nl(p, end + 1)
+  }
+  Some(out)
+}
+
 fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
   pratt(p, a, b, min, depth, true)
 }
@@ -1520,14 +1539,13 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       if stop == i + 1 && path.text.contains(".") {
         return Parsed { nodes: [late(p, "SHK-T002", i, stop, "expected type argument")], pos: b }
       }
-      special = "Call " + path.text
-      i += 1
-      while i < stop {
-        let end = until(p, i, stop, [","])
-        nodes = nodes.concat(type_nodes(p, i, end, depth + 1))
-        i = end + 1
+      if let Some(parsed_types) = complete_type_args(p, i, depth) {
+        special = "Call " + path.text
+        nodes = nodes.concat(parsed_types)
+        i = stop + 1
+      } else if i > a + 1 && special == "" {
+        special = "Qualified"
       }
-      i = stop + 1
     } else if records && p.w[i] == "{" && p.close[i] > i && p.close[i] < b {
       let stop = p.close[i]
       let first = nl(p, i + 1)

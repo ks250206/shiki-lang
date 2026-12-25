@@ -930,6 +930,13 @@ fn name_hint(st: St, target: String) -> String {
 }
 
 fn unknown_name(st: St, n: Name) -> Problem {
+  if !n.text.contains(".") && !n.text.contains("::") {
+    if let Some(q) = resolve.type_name(st.g, st.m, n.text) {
+      if q.contains(".") {
+        return fail(st, n.span, "SHK-N001", "unknown name '" + q + "'")
+      }
+    }
+  }
   let base = unknown(st, n)
   if n.text.contains(".") || n.text.contains("::") {
     return base
