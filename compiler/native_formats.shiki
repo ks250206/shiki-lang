@@ -21,6 +21,9 @@ import units
 struct Gen {
   g: resolve.Globals,
   md: resolve.Module,
+  sources: Array[(String, String)],
+  edges: Map[String, String],
+  path_to_file: Map[String, Int],
   dom: String,
   csv_mod: String,
   prefix: String,
@@ -30,6 +33,10 @@ struct Gen {
   site: (Int, Int),
   need_serde: Bool,
   need_csv: Bool,
+  extra_imports: Map[Int, String],
+  extra_import_list: Array[(String, String)],
+  extra_edges: Array[String],
+  promote_pub: Map[Int, Set[String]],
 }
 
 fn quote_lit(s: String) -> String {
@@ -186,9 +193,12 @@ fn spelling(g: resolve.Globals, md: resolve.Module, t: Ty) -> Option[String] {
     return quantity_ctor(g, md, t, units.canonical_name(units.dim(t)))
   }
   match t {
+    Ty.TyUnit => Some("Unit"),
     Ty.TyString | Ty.TyInt | Ty.TyF64 | Ty.TyBool | Ty.TyChar => Some(types.show(t)),
-    Ty.TyOption(x) | Ty.TyArray(x) => Some(types.head(t) + "[" + spelling(g, md, x)? + "]"),
-    Ty.TyMap(Ty.TyString, x) => Some("Map[String, " + spelling(g, md, x)? + "]"),
+    Ty.TyOption(x) | Ty.TyArray(x) | Ty.TySet(x) => Some(types.head(t) + "[" + spelling(g, md, x)? + "]"),
+    Ty.TyResult(a, b) => Some("Result[" + spelling(g, md, a)? + ", " + spelling(g, md, b)? + "]"),
+    Ty.TyMap(k, v) => Some("Map[" + spelling(g, md, k)? + ", " + spelling(g, md, v)? + "]"),
+    Ty.TyEnumMap(k, v) => Some("EnumMap[" + spelling(g, md, k)? + ", " + spelling(g, md, v)? + "]"),
     Ty.TyNamed(q, args) if q == types.TUPLE => {
       let mut parts: Array[String] = []
       for a in args { parts = parts.push(spelling(g, md, a)?) }
@@ -3176,6 +3186,625 @@ fn fn_span(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], f: ast
   Some((fstart, body_end))
 }
 
+fn is_ident_char(c: Char) -> Bool { c.is_ascii_alphanumeric() || c == '_' }
+
+fn parse_edges(key: String) -> Map[String, String] {
+  let mut edges: Map[String, String] = Map.new()
+  if let Some((_, rest)) = key.split_once("\0") {
+    for item in rest.split(",") {
+      if let Some((lhs, rhs)) = item.split_once("=") {
+        edges = edges.insert(lhs, rhs)
+      }
+    }
+  }
+  edges
+}
+
+fn module_local_name(key: String) -> String {
+  let parts = key.split("\0")
+  let path = parts[0]
+  for i in 1..<parts.len() {
+    let part = parts[i]
+    if !part.starts_with("alias=") {
+      if let Some((local, _)) = part.split_once("#") {
+        return local
+      }
+    }
+  }
+  path
+}
+
+fn is_internal_std(path: String) -> Bool {
+  path == "std.serde" || path == "std.csv" || path == "std.octets" || path == "std.wire" || path == "<prelude>" || path == resolve.EVENTS
+}
+
+fn import_path_for(gen: Gen, target_file: Int) -> Option[(Gen, String)] {
+  if target_file <= 0 || target_file >= gen.g.modules.len() || target_file >= gen.sources.len() {
+    return None
+  }
+  let target_md = gen.g.modules[target_file]
+  let path = target_md.path
+  if path == "@" || path == "std.octets" || path == resolve.EVENTS || path == "<prelude>" {
+    return None
+  }
+  if path.starts_with("std.") || path.starts_with("wit.") {
+    return Some((gen, path))
+  }
+  if gen.edges.is_empty() {
+    return Some((gen, path))
+  }
+  let target_local = module_local_name(gen.sources[target_file].0)
+  if target_md.package == gen.md.package {
+    return Some((gen, target_local))
+  }
+  let edge_prefix = gen.md.package + ":"
+  for (lhs, rhs) in gen.edges.iter() {
+    if rhs == target_md.package && lhs.starts_with(edge_prefix) {
+      let dep_alias = lhs[edge_prefix.len()..<lhs.len()]
+      let imp = if target_local == "lib" { dep_alias } else { dep_alias + "." + target_local }
+      return Some((gen, imp))
+    }
+  }
+  // Transitive dependency package not directly referenced in `gen.md`'s package:
+  // synthesize a package dependency edge so the re-check can import it cleanly.
+  let dep_alias = gen.prefix + "_pkg" + gen.extra_edges.len().to_string()
+  let lhs = edge_prefix + dep_alias
+  let next_edges = gen.edges.insert(lhs, target_md.package)
+  let next_extra = gen.extra_edges.push(lhs + "=" + target_md.package)
+  let imp = if target_local == "lib" { dep_alias } else { dep_alias + "." + target_local }
+  Some((Gen { edges: next_edges, extra_edges: next_extra, ..gen }, imp))
+}
+
+fn ensure_module_alias(gen: Gen, target_file: Int, forbidden: Set[String]) -> Option[(Gen, String)] {
+  if target_file == gen.md.file {
+    return Some((gen, ""))
+  }
+  if target_file < 0 || target_file >= gen.g.modules.len() {
+    return None
+  }
+  let target_path = gen.g.modules[target_file].path
+  for (alias, path) in gen.md.aliases.iter() {
+    if path == target_path && alias.get(0).unwrap().is_lowercase() && !forbidden.contains(alias) {
+      return Some((gen, alias))
+    }
+  }
+  if let Some(existing) = gen.extra_imports.get(target_file) {
+    if !forbidden.contains(existing) {
+      return Some((gen, existing))
+    }
+  }
+  let (g2, imp_path) = import_path_for(gen, target_file)?
+  let mut n = g2.extra_import_list.len()
+  let mut alias = g2.prefix + "_imp" + n.to_string()
+  while forbidden.contains(alias) || g2.md.aliases.contains_key(alias) {
+    n += 1
+    alias = g2.prefix + "_imp" + n.to_string()
+  }
+  let next_aliases = g2.md.aliases.insert(alias, target_path)
+  let next_map = if g2.extra_imports.contains_key(target_file) { g2.extra_imports } else { g2.extra_imports.insert(target_file, alias) }
+  let next_list = g2.extra_import_list.push((alias, imp_path))
+  let need_serde = g2.need_serde || target_path == "std.serde"
+  let need_csv = g2.need_csv || target_path == "std.csv"
+  let next_gen = Gen {
+    md: resolve.Module { aliases: next_aliases, ..g2.md },
+    extra_imports: next_map,
+    extra_import_list: next_list,
+    need_serde,
+    need_csv,
+    ..g2
+  }
+  Some((next_gen, alias))
+}
+
+fn mark_promote(gen: Gen, target_file: Int, name: String) -> Gen {
+  if target_file == gen.md.file || target_file <= 0 || target_file >= gen.g.modules.len() {
+    return gen
+  }
+  if is_internal_std(gen.g.modules[target_file].path) {
+    return gen
+  }
+  let cur = gen.promote_pub.get(target_file).unwrap_or(Set.new())
+  if cur.contains(name) {
+    return gen
+  }
+  Gen { promote_pub: gen.promote_pub.insert(target_file, cur.insert(name)), ..gen }
+}
+
+fn ensure_helper_fn_import(gen: Gen, home: Int, raw_name: String) -> Gen {
+  let cleaned = codec.attr_unquote(raw_name).replace("::", ".")
+  if let Some((prefix, member)) = cleaned.split_once(".") {
+    if let Some(dep) = resolve.alias_module(gen.g, home, prefix) {
+      let mut g = match ensure_module_alias(gen, dep, Set.new()) { Some((g2, _)) => g2, None => gen }
+      if dep != g.md.file {
+        if let Some(vis) = g.g.modules[dep].values.get(member) {
+          if vis != ast.Visibility.Public { g = mark_promote(g, dep, member) }
+        }
+      }
+      return g
+    }
+    return gen
+  }
+  if home != gen.md.file {
+    if let Some(vis) = gen.g.modules[home].values.get(cleaned) {
+      let mut g = match ensure_module_alias(gen, home, Set.new()) { Some((g2, _)) => g2, None => gen }
+      if vis != ast.Visibility.Public { g = mark_promote(g, home, cleaned) }
+      return g
+    }
+  }
+  gen
+}
+
+fn ensure_type_imports(gen_in: Gen, t: Ty, visited_in: Set[String]) -> (Gen, Set[String]) {
+  let mut gen = gen_in
+  let mut visited = visited_in
+  match t {
+    Ty.TyOption(x) | Ty.TyArray(x) | Ty.TySet(x) => ensure_type_imports(gen, x, visited),
+    Ty.TyMap(k, v) | Ty.TyEnumMap(k, v) | Ty.TyResult(k, v) => {
+      let (g1, v1) = ensure_type_imports(gen, k, visited)
+      ensure_type_imports(g1, v, v1)
+    },
+    Ty.TyNamed(q, args) if q == types.TUPLE => {
+      for a in args {
+        let (g1, v1) = ensure_type_imports(gen, a, visited)
+        gen = g1
+        visited = v1
+      }
+      (gen, visited)
+    },
+    Ty.TyNamed(q, args) if gen.g.records.contains_key(q) => {
+      for a in args {
+        let (g1, v1) = ensure_type_imports(gen, a, visited)
+        gen = g1
+        visited = v1
+      }
+      let key = types.show(t)
+      if visited.contains(key) {
+        return (gen, visited)
+      }
+      visited = visited.insert(key)
+      let r = gen.g.records.get(q).unwrap()
+      if r.home != gen.md.file {
+        if let Some((g1, _)) = ensure_module_alias(gen, r.home, Set.new()) { gen = g1 }
+        if r.source.visibility != ast.Visibility.Public || !can_access_record(gen.g, gen.md, q) {
+          gen = mark_promote(gen, r.home, r.source.name.text)
+        }
+      }
+      for i in 0..<r.fields.len() {
+        let concrete = types.substitute(r.fields[i].ty, r.generics, args)
+        let (g1, v1) = ensure_type_imports(gen, concrete, visited)
+        gen = g1
+        visited = v1
+        if let Some(ci) = codec.custom_info(gen.g, r, i) {
+          gen = ensure_helper_fn_import(gen, r.home, ci.enc_name)
+          gen = ensure_helper_fn_import(gen, r.home, ci.dec_name)
+        }
+        let attrs = r.source.fields[i].attributes
+        if let Some(n) = codec.attr_value(attrs, "serde", "default") {
+          gen = ensure_helper_fn_import(gen, r.home, n.text)
+        }
+      }
+      (gen, visited)
+    },
+    Ty.TyNamed(q, args) if gen.g.enums.contains_key(q) => {
+      for a in args {
+        let (g1, v1) = ensure_type_imports(gen, a, visited)
+        gen = g1
+        visited = v1
+      }
+      let key = types.show(t)
+      if visited.contains(key) {
+        return (gen, visited)
+      }
+      visited = visited.insert(key)
+      let e = gen.g.enums.get(q).unwrap()
+      if e.home != gen.md.file {
+        if let Some((g1, _)) = ensure_module_alias(gen, e.home, Set.new()) { gen = g1 }
+        if e.source.visibility != ast.Visibility.Public {
+          gen = mark_promote(gen, e.home, e.source.name.text)
+        }
+      }
+      for tag in e.tags {
+        if let Some(v) = gen.g.variants.get(q + "." + tag) {
+          for ft in v.fields {
+            let (g1, v1) = ensure_type_imports(gen, types.substitute(ft, e.generics, args), visited)
+            gen = g1
+            visited = v1
+          }
+        }
+      }
+      (gen, visited)
+    },
+    _ => (gen, visited),
+  }
+}
+
+fn find_where_span(src: lexer.Source, offsets: Map[Int, Int], f: ast.Function, gen_end: Int) -> Option[(Int, Int)] {
+  if f.signature.bounds.is_empty() {
+    return None
+  }
+  let first_param = f.signature.bounds[0].param.span.start
+  let mut last_end = first_param
+  for wb in f.signature.bounds {
+    if wb.bound.span.end > last_end { last_end = wb.bound.span.end }
+  }
+  // Scan backwards from the first where-bound parameter to locate `where`.
+  let mut idx = offsets.get(first_param)?
+  let min_idx = offsets.get(gen_end).unwrap_or(0)
+  while idx >= min_idx + 5 {
+    idx -= 1
+    if src.chars[idx] == 'w' && idx + 5 <= src.chars.len() && lexer.slice(src.chars, idx, idx + 5) == "where" {
+      let left_ok = idx == 0 || !is_ident_char(src.chars[idx - 1])
+      let right_ok = idx + 5 >= src.chars.len() || !is_ident_char(src.chars[idx + 5])
+      if left_ok && right_ok {
+        let mut end_idx = offsets.get(last_end)?
+        while end_idx < src.chars.len() && (src.chars[end_idx] == ',' || src.chars[end_idx] == ' ' || src.chars[end_idx] == '\t') {
+          let is_comma = src.chars[end_idx] == ','
+          end_idx += 1
+          if is_comma { break }
+        }
+        return Some((src.offsets[idx], src.offsets[end_idx]))
+      }
+    }
+  }
+  None
+}
+
+fn owner_of(text: String) -> String {
+  let owner = match text.split_once(".") { Some((h, _)) => h, None => text }
+  match owner.split_once("@") { Some((h, _)) => h, None => owner }
+}
+
+fn pat_bindings(arena: Array[ast.Expr], id: Int) -> Array[String] {
+  let e = arena[id]
+  let mut out: Array[String] = []
+  match e.kind {
+    ast.Syntax.Expr(_) | ast.Syntax.Annotation(_) => return [],
+    ast.Syntax.Stmt(ast.Statement.Let(n, _, _)) => return [n.text],
+    ast.Syntax.Stmt(ast.Statement.Bind) | ast.Syntax.Stmt(ast.Statement.LetElse) => {
+      return if e.children.is_empty() { [] } else { pat_bindings(arena, e.children[0]) }
+    },
+    ast.Syntax.Pat(ast.Pattern.Bind(n)) | ast.Syntax.Pat(ast.Pattern.At(n)) => { out = [n.text] },
+    _ => (),
+  }
+  for child in e.children { out = out.concat(pat_bindings(arena, child)) }
+  out
+}
+
+fn expr_scoped(arena: Array[ast.Expr], root: Int, locals: Set[String]) -> Array[(Int, Set[String])] {
+  let e = arena[root]
+  let c = e.children
+  let mut out: Array[(Int, Set[String])] = []
+  let mut order = c
+  let mut inner = locals
+  match e.kind {
+    ast.Syntax.Stmt(ast.Statement.Bind) => if !c.is_empty() { order = c[1..<c.len()].push(c[0]) },
+    ast.Syntax.Stmt(ast.Statement.LetElse) => if c.len() >= 3 { order = [c[1], c[2], c[0]] },
+    ast.Syntax.Pat(ast.Pattern.At(n)) => { inner = inner.insert(n.text) },
+    ast.Syntax.Expr(ast.ExprKind.Closure(names, _, _, _, _, _)) => for n in names { inner = inner.insert(n.text) },
+    ast.Syntax.Expr(ast.ExprKind.Quantifier(_, n, _)) => { inner = inner.insert(n.text) },
+    ast.Syntax.Expr(ast.ExprKind.For(_)) => if c.len() >= 2 { order = [c[1], c[0]].concat(c[2..<c.len()]) },
+    ast.Syntax.Expr(ast.ExprKind.Match(arms)) => {
+      let mut parts: Set[Int] = Set.new()
+      for arm in arms {
+        parts = parts.insert(arm.pattern).insert(arm.body)
+        if let Some(g) = arm.guard { parts = parts.insert(g) }
+      }
+      for id in c { if !parts.contains(id) { out = out.push((id, locals)) } }
+      for arm in arms {
+        let mut arm_inner = locals
+        for name in pat_bindings(arena, arm.pattern) { arm_inner = arm_inner.insert(name) }
+        out = out.push((arm.pattern, locals))
+        if let Some(g) = arm.guard { out = out.push((g, arm_inner)) }
+        out = out.push((arm.body, arm_inner))
+      }
+      return out
+    },
+    _ => (),
+  }
+  for id in order {
+    out = out.push((id, inner))
+    for name in pat_bindings(arena, id) { inner = inner.insert(name) }
+  }
+  out
+}
+
+fn fn_scopes(f: ast.Function) -> Array[(Int, Set[String])] {
+  let mut params: Set[String] = Set.new()
+  for p in f.signature.params { params = params.insert(p.name.text) }
+  let mut out: Array[(Int, Set[String])] = []
+  for id in f.preconditions { out = out.push((id, params)) }
+  if let Some(id) = f.measure { out = out.push((id, params)) }
+  for id in f.postconditions { out = out.push((id, params.insert("result"))) }
+  out.push((f.body, params))
+}
+
+fn collect_all_locals(arena: Array[ast.Expr], root: Int, acc_in: Set[String]) -> Set[String] {
+  let mut acc = acc_in
+  let e = arena[root]
+  match e.kind {
+    ast.Syntax.Stmt(ast.Statement.Let(n, _, _)) => { acc = acc.insert(n.text) },
+    ast.Syntax.Pat(ast.Pattern.Bind(n)) | ast.Syntax.Pat(ast.Pattern.At(n)) => { acc = acc.insert(n.text) },
+    ast.Syntax.Expr(ast.ExprKind.Closure(names, _, _, _, _, _)) => for n in names { acc = acc.insert(n.text) },
+    ast.Syntax.Expr(ast.ExprKind.Quantifier(_, n, _)) => { acc = acc.insert(n.text) },
+    _ => (),
+  }
+  for child in e.children { acc = collect_all_locals(arena, child, acc) }
+  acc
+}
+
+fn needs_pub_promote(g: resolve.Globals, dst_md: resolve.Module, home_md: resolve.Module, head: String) -> Bool {
+  if home_md.file == dst_md.file {
+    return false
+  }
+  if let Some(v) = home_md.types.get(head) {
+    if v != ast.Visibility.Public {
+      return true
+    }
+  }
+  if let Some(v) = home_md.values.get(head) {
+    if v != ast.Visibility.Public {
+      return true
+    }
+  }
+  if let Some(v) = home_md.program.effect_visibility.get(head) {
+    if v != ast.Visibility.Public {
+      return true
+    }
+  }
+  if let Some(r) = g.records.get(home_md.prefix + head) {
+    for fld in r.source.fields {
+      if fld.visibility != ast.Visibility.Public {
+        return true
+      }
+    }
+  }
+  false
+}
+
+struct CloneState {
+  gen: Gen,
+  src_md: resolve.Module,
+  src: lexer.Source,
+  offsets: Map[Int, Int],
+  fstart: Int,
+  fend: Int,
+  gen_end: Int,
+  subs: Map[String, String],
+  forbidden: Set[String],
+  edits: Array[(Int, Int, String)],
+}
+
+fn clone_rewrite_name(st_in: CloneState, n: ast.Name, kind: String, locals: Set[String]) -> Option[CloneState] {
+  let mut st = st_in
+  if n.span.start < st.gen_end || n.span.start < st.fstart || n.span.end > st.fend {
+    return Some(st)
+  }
+  if n.text.starts_with(".") || n.text.starts_with("@") || n.text.starts_with("$") {
+    return Some(st)
+  }
+  if let Some(rep) = st.subs.get(n.text) {
+    if kind == "type" || kind == "const" || !locals.contains(n.text) {
+      return Some(CloneState { edits: st.edits.push((n.span.start, n.span.end, rep)), ..st })
+    }
+  }
+  if let Some((alias, raw)) = n.text.split_once("::") {
+    if kind == "value" && locals.contains(alias) {
+      return Some(st)
+    }
+    let dep_path = match st.src_md.aliases.get(alias) { Some(p) => p, None => return Some(st) }
+    let dep_file = st.gen.path_to_file.get(dep_path)?
+    let owner = owner_of(raw)
+    let dep_md = st.gen.g.modules[dep_file]
+    let home_path = dep_md.reexports.get(owner).unwrap_or(dep_path)
+    let home_file = st.gen.path_to_file.get(home_path).unwrap_or(dep_file)
+    let home_md = st.gen.g.modules[home_file]
+    if needs_pub_promote(st.gen.g, st.gen.md, home_md, owner) {
+      st = CloneState { gen: mark_promote(st.gen, home_file, owner), ..st }
+    }
+    let (g2, new_alias) = ensure_module_alias(st.gen, home_file, st.forbidden)?
+    st = CloneState { gen: g2, ..st }
+    let s_idx = st.offsets.get(n.span.start)?
+    let e_idx = st.offsets.get(n.span.end)?
+    let written = lexer.slice(st.src.chars, s_idx, e_idx)
+    if written.starts_with(alias) {
+      let after_alias = n.span.start + alias.byte_len()
+      if new_alias == "" {
+        let mut dot_i = st.offsets.get(after_alias)?
+        while dot_i < e_idx && st.src.chars[dot_i] != '.' { dot_i += 1 }
+        if dot_i < e_idx && st.src.chars[dot_i] == '.' {
+          dot_i += 1
+          while dot_i < e_idx && st.src.chars[dot_i].is_whitespace() { dot_i += 1 }
+          st = CloneState { edits: st.edits.push((n.span.start, st.src.offsets[dot_i], "")), ..st }
+        }
+      } else if new_alias != alias {
+        st = CloneState { edits: st.edits.push((n.span.start, after_alias, new_alias)), ..st }
+      }
+    } else if new_alias != "" {
+      st = CloneState { edits: st.edits.push((n.span.start, n.span.start, new_alias + ".")), ..st }
+    }
+    return Some(st)
+  }
+  let head = owner_of(n.text)
+  if kind == "value" && locals.contains(head) {
+    return Some(st)
+  }
+  let in_src = if kind == "type" || kind == "bound" {
+    st.src_md.types.contains_key(head)
+  } else if kind == "effect" {
+    st.src_md.program.effect_visibility.contains_key(head)
+  } else if kind == "const" {
+    st.src_md.values.contains_key(head)
+  } else {
+    st.src_md.values.contains_key(head) || st.src_md.types.contains_key(head)
+  }
+  let target_file_opt = if in_src {
+    Some(st.src_md.file)
+  } else if let Some(dep_path) = st.src_md.selected.get(head) {
+    st.gen.path_to_file.get(dep_path)
+  } else { None }
+  if let Some(home_file) = target_file_opt {
+    let home_md = st.gen.g.modules[home_file]
+    if needs_pub_promote(st.gen.g, st.gen.md, home_md, head) {
+      st = CloneState { gen: mark_promote(st.gen, home_file, head), ..st }
+    }
+    let (g2, new_alias) = ensure_module_alias(st.gen, home_file, st.forbidden)?
+    st = CloneState { gen: g2, ..st }
+    if new_alias != "" {
+      st = CloneState { edits: st.edits.push((n.span.start, n.span.start, new_alias + ".")), ..st }
+    }
+  }
+  Some(st)
+}
+
+fn clone_walk_row(st_in: CloneState, row: ast.Effects) -> Option[CloneState] {
+  let mut st = st_in
+  for label in row.labels {
+    st = clone_rewrite_name(st, label, "effect", Set.new())?
+  }
+  Some(st)
+}
+
+fn clone_walk_type(st_in: CloneState, t: ast.TypeExpr) -> Option[CloneState] {
+  let mut st = st_in
+  match t.kind {
+    ast.TypeKind.Named(n, args) => {
+      st = clone_rewrite_name(st, n, "type", Set.new())?
+      for a in args { st = clone_walk_type(st, a)? }
+      Some(st)
+    },
+    ast.TypeKind.Tuple(items) => {
+      for a in items { st = clone_walk_type(st, a)? }
+      Some(st)
+    },
+    ast.TypeKind.Function(params, result, row, _) => {
+      for a in params { st = clone_walk_type(st, a)? }
+      st = clone_walk_row(st, row)?
+      clone_walk_type(st, result)
+    },
+    ast.TypeKind.Dyn(bounds) => {
+      for n in bounds { st = clone_rewrite_name(st, n, "bound", Set.new())? }
+      Some(st)
+    },
+    ast.TypeKind.Const(n) => clone_rewrite_name(st, n, "const", Set.new()),
+    ast.TypeKind.Projection(a, _) => clone_rewrite_name(st, a, "type", Set.new()),
+  }
+}
+
+fn clone_walk_expr(st_in: CloneState, root: Int, locals: Set[String]) -> Option[CloneState] {
+  let mut st = st_in
+  let arena = st.src_md.program.arena
+  let e = arena[root]
+  match e.kind {
+    ast.Syntax.Expr(ast.ExprKind.Var(n)) => { st = clone_rewrite_name(st, n, "value", locals)? },
+    ast.Syntax.Expr(ast.ExprKind.Call(n)) => { st = clone_rewrite_name(st, n, "value", locals)? },
+    ast.Syntax.Expr(ast.ExprKind.Perform(n)) => { st = clone_rewrite_name(st, n, "value", locals)? },
+    ast.Syntax.Expr(ast.ExprKind.Record(_, args, n, _)) => {
+      st = clone_rewrite_name(st, n, "type", locals)?
+      for a in args { st = clone_walk_type(st, a)? }
+    },
+    ast.Syntax.Expr(ast.ExprKind.Closure(_, annotations, result, row, _, _)) => {
+      st = clone_walk_row(st, row)?
+      for a in annotations {
+        if let Some(ty) = a { st = clone_walk_type(st, ty)? }
+      }
+      if let Some(ty) = result { st = clone_walk_type(st, ty)? }
+    },
+    ast.Syntax.Expr(ast.ExprKind.Quantifier(_, _, ty)) => { st = clone_walk_type(st, ty)? },
+    ast.Syntax.Pat(ast.Pattern.Variant(n)) => { st = clone_rewrite_name(st, n, "value", locals)? },
+    ast.Syntax.Pat(ast.Pattern.Constant(n)) => { st = clone_rewrite_name(st, n, "value", locals)? },
+    ast.Syntax.Pat(ast.Pattern.Record(n, _, _)) => { st = clone_rewrite_name(st, n, "type", locals)? },
+    ast.Syntax.Annotation(ty) => { st = clone_walk_type(st, ty)? },
+    _ => (),
+  }
+  for (id, inner) in expr_scoped(arena, root, locals) {
+    st = clone_walk_expr(st, id, inner)?
+  }
+  Some(st)
+}
+
+fn find_generic_bracket_end(src: lexer.Source, offsets: Map[Int, Int], name_end: Int, fend: Int) -> Option[Int] {
+  let start_idx = offsets.get(name_end)?
+  let end_idx = offsets.get(fend)?
+  let mut i = start_idx
+  while i < end_idx && src.chars[i].is_whitespace() { i += 1 }
+  if i >= end_idx || src.chars[i] != '[' {
+    return None
+  }
+  let mut depth = 1
+  i += 1
+  while i < end_idx && depth > 0 {
+    if src.chars[i] == '[' { depth += 1 }
+    else if src.chars[i] == ']' { depth -= 1 }
+    i += 1
+  }
+  if depth == 0 && i < src.offsets.len() { Some(src.offsets[i]) } else { None }
+}
+
+fn clone_cross_module_fn(
+  gen_in: Gen,
+  src_file: Int,
+  f: ast.Function,
+  new_name: String,
+  subs: Map[String, String],
+) -> Option[(Gen, drafts.Draft)] {
+  if src_file < 0 || src_file >= gen_in.g.modules.len() || src_file >= gen_in.sources.len() {
+    return None
+  }
+  let src_md = gen_in.g.modules[src_file]
+  let src = lexer.source_of(gen_in.sources[src_file].1)
+  let mut offsets: Map[Int, Int] = Map.new()
+  for (i, b) in src.offsets.iter().enumerate() { offsets = offsets.insert(b, i) }
+  let (fstart, fend) = fn_span(src_md, src, offsets, f)?
+  let gen_end = find_generic_bracket_end(src, offsets, f.signature.name.span.end, fend)?
+  let mut forbidden: Set[String] = Set.new()
+  for p in f.signature.params { forbidden = forbidden.insert(p.name.text) }
+  for (id, _) in fn_scopes(f) { forbidden = collect_all_locals(src_md.program.arena, id, forbidden) }
+  let mut init_edits: Array[(Int, Int, String)] = [(f.signature.name.span.start, gen_end, new_name)]
+  if let Some((ws, we)) = find_where_span(src, offsets, f, gen_end) {
+    init_edits = init_edits.push((ws, we, ""))
+  }
+  let mut st = CloneState {
+    gen: gen_in,
+    src_md,
+    src,
+    offsets,
+    fstart,
+    fend,
+    gen_end,
+    subs,
+    forbidden,
+    edits: init_edits,
+  }
+  for p in f.signature.params {
+    if let Some(ty) = p.annotation { st = clone_walk_type(st, ty)? }
+    if let Some(def_id) = p.default_value { st = clone_walk_expr(st, def_id, Set.new())? }
+  }
+  if let Some(ty) = f.signature.result { st = clone_walk_type(st, ty)? }
+  st = clone_walk_row(st, f.signature.effect_row)?
+  for (id, scope) in fn_scopes(f) {
+    st = clone_walk_expr(st, id, scope)?
+  }
+  let sorted = st.edits.sort_by_key(fn(ed: (Int, Int, String)) { (ed.0, ed.1) })
+  let start_idx = offsets.get(fstart)?
+  let end_idx = offsets.get(fend)?
+  let mut pieces: Array[String] = ["\n"]
+  let mut last_idx = start_idx
+  let mut prev_insert = -1
+  for (es, ee, rep) in sorted {
+    let si = offsets.get(es)?
+    let ei = offsets.get(ee)?
+    if si < last_idx || ei > end_idx { continue }
+    if si == ei && si == prev_insert { continue }
+    if si > last_idx { pieces = pieces.push(lexer.slice(src.chars, last_idx, si)) }
+    pieces = pieces.push(rep)
+    if si == ei { prev_insert = si }
+    last_idx = ei
+  }
+  if last_idx < end_idx { pieces = pieces.push(lexer.slice(src.chars, last_idx, end_idx)) }
+  pieces = pieces.push("\n")
+  Some((st.gen, drafts.generate(drafts.empty(), pieces.join(""), st.gen.site)))
+}
+
 fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], f: ast.Function, new_name: String, subs: Map[String, String]) -> Option[drafts.Draft] {
   let (fstart, fend) = fn_span(md, src, offsets, f)?
   let fn_text = lexer.slice(src.chars, offsets.get(fstart)?, offsets.get(fend)?)
@@ -3211,9 +3840,14 @@ fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int],
   if gen_start < 0 || gen_end < 0 {
     return None
   }
+  let where_rel = match find_where_span(src, offsets, f, fstart + gen_end) {
+    Some((ws, we)) => (ws - fstart, we - fstart),
+    None => (-1, -1),
+  }
   let mut out = drafts.generate(drafts.empty(), "\n", (fstart, fstart))
   let mut pos = 0
   let mut i = 0
+  let mut prev_word = ""
   let copied = fn(out: drafts.Draft, from: Int, to: Int) { drafts.copy(out, lexer.slice(lexed.source.chars, from, to), fstart + lexed.source.offsets[from]) }
   while i < lexed.tokens.len() {
     let tok = lexed.tokens[i]
@@ -3221,14 +3855,25 @@ fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int],
       out = drafts.generate(copied(out, pos, foff.get(tok.start)?), new_name, (fstart + tok.start, fstart + tok.end))
       pos = foff.get(gen_end)?
       while i < lexed.tokens.len() && lexed.tokens[i].end <= gen_end { i += 1 }
+      prev_word = ""
       continue
     }
-    if tok.start >= gen_end && tok.kind == lexer.Kind.Ident {
+    if where_rel.0 >= 0 && tok.start == where_rel.0 {
+      out = drafts.generate(copied(out, pos, foff.get(where_rel.0)?), "", (fstart + where_rel.0, fstart + where_rel.1))
+      pos = foff.get(where_rel.1)?
+      while i < lexed.tokens.len() && lexed.tokens[i].start < where_rel.1 { i += 1 }
+      prev_word = ""
+      continue
+    }
+    if tok.start >= gen_end && tok.kind == lexer.Kind.Ident && prev_word != "." {
       let w = lexer.text(lexed.source, tok)
       if let Some(rep) = subs.get(w) {
         out = drafts.generate(copied(out, pos, foff.get(tok.start)?), rep, (fstart + tok.start, fstart + tok.end))
         pos = foff.get(tok.end)?
       }
+    }
+    if tok.kind != lexer.Kind.Trivia && tok.kind != lexer.Kind.Newline {
+      prev_word = lexer.text(lexed.source, tok)
     }
     i += 1
   }
@@ -3237,6 +3882,159 @@ fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int],
 
 pub fn generated_call(name: String) -> Bool {
   HOST_CALLS.contains(name) || name == "Csv.record_at" || format_ops().contains(name)
+}
+fn find_kw_before(src: lexer.Source, offsets: Map[Int, Int], byte_pos: Int, kw: String) -> Option[Int] {
+  let klen = kw.len()
+  let mut idx = offsets.get(byte_pos)?
+  while idx >= klen {
+    idx -= 1
+    if idx + klen <= src.chars.len() && lexer.slice(src.chars, idx, idx + klen) == kw {
+      let left_ok = idx == 0 || !is_ident_char(src.chars[idx - 1])
+      let right_ok = idx + klen >= src.chars.len() || !is_ident_char(src.chars[idx + klen])
+      if left_ok && right_ok {
+        return Some(src.offsets[idx])
+      }
+    }
+  }
+  None
+}
+
+fn promote_vis_edit(src: lexer.Source, offsets: Map[Int, Int], kw_byte: Int, vis: ast.Visibility) -> Option[(Int, Int, String)] {
+  match vis {
+    ast.Visibility.Public => None,
+    ast.Visibility.Private => Some((kw_byte, kw_byte, "pub ")),
+    ast.Visibility.Package => {
+      let mut idx = offsets.get(kw_byte)?
+      while idx > 0 && src.chars[idx - 1].is_whitespace() { idx -= 1 }
+      if idx >= 8 && lexer.slice(src.chars, idx - 8, idx) == "pub(pkg)" {
+        return Some((src.offsets[idx - 8], src.offsets[idx], "pub"))
+      }
+      // Fallback: handle whitespace inside `pub ( pkg )`
+      let end_idx = idx
+      while idx > 0 && src.chars[idx - 1] != '(' { idx -= 1 }
+      if idx > 0 {
+        idx -= 1
+        while idx > 0 && src.chars[idx - 1].is_whitespace() { idx -= 1 }
+        if idx >= 3 && lexer.slice(src.chars, idx - 3, idx) == "pub" {
+          return Some((src.offsets[idx - 3], src.offsets[end_idx], "pub"))
+        }
+      }
+      None
+    },
+  }
+}
+
+fn is_named_struct(src: lexer.Source, offsets: Map[Int, Int], name_end: Int) -> Bool {
+  let mut i = match offsets.get(name_end) { Some(v) => v, None => return false }
+  while i < src.chars.len() && src.chars[i].is_whitespace() { i += 1 }
+  if i < src.chars.len() && src.chars[i] == '[' {
+    let mut depth = 1
+    i += 1
+    while i < src.chars.len() && depth > 0 {
+      if src.chars[i] == '[' { depth += 1 }
+      else if src.chars[i] == ']' { depth -= 1 }
+      i += 1
+    }
+    while i < src.chars.len() && src.chars[i].is_whitespace() { i += 1 }
+  }
+  i < src.chars.len() && src.chars[i] == '{'
+}
+
+fn back_up_affine(src: lexer.Source, offsets: Map[Int, Int], kw_byte: Int) -> Int {
+  let idx = match offsets.get(kw_byte) { Some(v) => v, None => return kw_byte }
+  let mut before = idx
+  while before > 0 && src.chars[before - 1].is_whitespace() { before -= 1 }
+  if before < idx && before >= 6 && lexer.slice(src.chars, before - 6, before) == "affine" {
+    let left_ok = before - 6 == 0 || !is_ident_char(src.chars[before - 7])
+    if left_ok {
+      return src.offsets[before - 6]
+    }
+  }
+  kw_byte
+}
+
+fn promote_pub_edits(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], names: Set[String]) -> Array[(Int, Int, String)] {
+  if names.is_empty() || is_internal_std(md.path) {
+    return []
+  }
+  let mut edits: Array[(Int, Int, String)] = []
+  for f in md.program.functions {
+    if names.contains(f.signature.name.text) && f.visibility != ast.Visibility.Public {
+      if let Some((fstart, _)) = fn_span(md, src, offsets, f) {
+        if let Some(ed) = promote_vis_edit(src, offsets, fstart, f.visibility) {
+          edits = edits.push(ed)
+        }
+      }
+    }
+  }
+  for s in md.program.structs {
+    if names.contains(s.name.text) {
+      if s.visibility != ast.Visibility.Public {
+        let kw_pos = match find_kw_before(src, offsets, s.name.span.start, "struct") {
+          Some(p) => Some(back_up_affine(src, offsets, p)),
+          None => find_kw_before(src, offsets, s.name.span.start, "newtype"),
+        }
+        if let Some(p) = kw_pos {
+          if let Some(ed) = promote_vis_edit(src, offsets, p, s.visibility) {
+            edits = edits.push(ed)
+          }
+        }
+      }
+      if is_named_struct(src, offsets, s.name.span.end) {
+        for fld in s.fields {
+          if fld.visibility != ast.Visibility.Public {
+            if let Some(ed) = promote_vis_edit(src, offsets, fld.name.span.start, fld.visibility) {
+              edits = edits.push(ed)
+            }
+          }
+        }
+      }
+    }
+  }
+  for en in md.program.enums {
+    let mut matched = names.contains(en.name.text)
+    if !matched {
+      for v in en.variants {
+        if names.contains(v.name.text) { matched = true }
+      }
+    }
+    if matched && en.visibility != ast.Visibility.Public {
+      if let Some(p) = find_kw_before(src, offsets, en.name.span.start, "enum") {
+        let kw_pos = back_up_affine(src, offsets, p)
+        if let Some(ed) = promote_vis_edit(src, offsets, kw_pos, en.visibility) {
+          edits = edits.push(ed)
+        }
+      }
+    }
+  }
+  for c in md.program.consts {
+    if names.contains(c.name.text) && c.visibility != ast.Visibility.Public {
+      if let Some(p) = find_kw_before(src, offsets, c.name.span.start, "const") {
+        if let Some(ed) = promote_vis_edit(src, offsets, p, c.visibility) {
+          edits = edits.push(ed)
+        }
+      }
+    }
+  }
+  for a in md.program.aliases {
+    if names.contains(a.name.text) && a.visibility != ast.Visibility.Public {
+      if let Some(p) = find_kw_before(src, offsets, a.name.span.start, "type") {
+        if let Some(ed) = promote_vis_edit(src, offsets, p, a.visibility) {
+          edits = edits.push(ed)
+        }
+      }
+    }
+  }
+  for t in md.program.traits {
+    if names.contains(t.name.text) && t.visibility != ast.Visibility.Public {
+      if let Some(p) = find_kw_before(src, offsets, t.name.span.start, "trait") {
+        if let Some(ed) = promote_vis_edit(src, offsets, p, t.visibility) {
+          edits = edits.push(ed)
+        }
+      }
+    }
+  }
+  edits
 }
 
 fn format_ops() -> Array[String] {
@@ -3283,7 +4081,7 @@ pub fn needs_specialize(sources: Array[(String, String)]) -> Bool {
 }
 
 fn mono_codec_instance(
-  g: resolve.Globals,
+  src_file: Int,
   md: resolve.Module,
   src: lexer.Source,
   offsets: Map[Int, Int],
@@ -3292,22 +4090,25 @@ fn mono_codec_instance(
   env: Map[String, Ty],
   prefix: String,
   mono_clones: Map[String, String],
-  gen: Gen,
+  gen_in: Gen,
 ) -> (Gen, Map[String, String], String) {
+  let mut gen = gen_in
   let mut subs: Map[String, String] = Map.new()
-  let mut key_parts: Array[String] = [f.signature.name.text]
+  let mut key_parts: Array[String] = [resolve.packed(sig.decl).to_string()]
   for gname in sig.generics {
     match env.get(gname) {
       Some(ct) if !types.has_param(ct) => {
-        match spelling(g, md, ct) {
+        let (g1, _) = ensure_type_imports(gen, ct, Set.new())
+        gen = g1
+        match spelling(gen.g, gen.md, ct) {
           Some(sp) => {
             subs = subs.insert(gname, sp)
             key_parts = key_parts.push(types.show(ct))
           },
-          None => return (gen, mono_clones, ""),
+          None => return (gen_in, mono_clones, ""),
         }
       },
-      _ => return (gen, mono_clones, ""),
+      _ => return (gen_in, mono_clones, ""),
     }
   }
   let mkey = key_parts.join("\0")
@@ -3315,9 +4116,16 @@ fn mono_codec_instance(
     return (gen, mono_clones, existing)
   }
   let fresh_name = prefix + "_m" + mono_clones.len().to_string()
-  match clone_codec_fn(md, src, offsets, f, fresh_name, subs) {
-    Some(cloned) => (Gen { defs: drafts.append(gen.defs, cloned), ..gen }, mono_clones.insert(mkey, fresh_name), fresh_name),
-    None => (gen, mono_clones, ""),
+  if src_file == md.file {
+    match clone_codec_fn(md, src, offsets, f, fresh_name, subs) {
+      Some(cloned) => (Gen { defs: drafts.append(gen.defs, cloned), ..gen }, mono_clones.insert(mkey, fresh_name), fresh_name),
+      None => (gen_in, mono_clones, ""),
+    }
+  } else {
+    match clone_cross_module_fn(gen, src_file, f, fresh_name, subs) {
+      Some((g2, cloned)) => (Gen { defs: drafts.append(g2.defs, cloned), ..g2 }, mono_clones.insert(mkey, fresh_name), fresh_name),
+      None => (gen_in, mono_clones, ""),
+    }
   }
 }
 
@@ -3330,23 +4138,34 @@ fn find_sig_by_decl(g: resolve.Globals, target: Int) -> Option[resolve.FnSig] {
   None
 }
 
+struct ModPlan {
+  entries: Map[String, String],
+  md: resolve.Module,
+  text: String,
+  src: lexer.Source,
+  offsets: Map[Int, Int],
+  prefix: String,
+  dom: String,
+  csv_mod: String,
+  has_serde_alias: Bool,
+  has_csv_alias: Bool,
+  edits: Array[(Int, Int, String)],
+  gen: Gen,
+}
+
 fn specialize_module(
   c: infer.Checked,
   md: resolve.Module,
   text: String,
+  sources: Array[(String, String)],
+  edges: Map[String, String],
+  path_to_file: Map[String, Int],
+  codec_fns: Map[Int, (Int, ast.Function, resolve.FnSig)],
   table: Map[Int, Ty],
   defs_map: Map[Int, Int],
   ops: Array[String],
   requests: Array[(String, String, Ty)],
-) -> Option[(drafts.Draft, Map[String, String])] {
-  let mut codec_fns: Map[Int, (ast.Function, resolve.FnSig)] = Map.new()
-  for f in md.program.functions {
-    if has_codec_bound(f) {
-      if let Some(sig) = c.g.functions.get(md.prefix + f.signature.name.text) {
-        codec_fns = codec_fns.insert(resolve.packed(sig.decl), (f, sig))
-      }
-    }
-  }
+) -> Option[ModPlan] {
   if requests.is_empty() && !has_codec_text(text) && codec_fns.is_empty() {
     return None
   }
@@ -3372,6 +4191,9 @@ fn specialize_module(
   let mut gen = Gen {
     g: c.g,
     md,
+    sources,
+    edges,
+    path_to_file,
     dom,
     csv_mod,
     prefix,
@@ -3380,6 +4202,10 @@ fn specialize_module(
     site: (0, 0),
     need_serde: false,
     need_csv: false,
+    extra_imports: Map.new(),
+    extra_import_list: [],
+    extra_edges: [],
+    promote_pub: Map.new(),
   }
   let mut entries: Map[String, String] = Map.new()
   for (path, op, data) in requests {
@@ -3410,13 +4236,14 @@ fn specialize_module(
                 ast.Syntax.Annotation(_) => continue,
                 ast.Syntax.Expr(ast.ExprKind.Var(vn)) => {
                   if let Some(vtarget) = defs_map.get(resolve.packed(resolve.at(md.file, vn.span))) {
-                    if let Some((f, sig)) = codec_fns.get(vtarget) {
+                    if let Some((src_file, f, sig)) = codec_fns.get(vtarget) {
                       if arg_i < callee_sig.params.len() {
                         if let Ty.TyFn(ps, res_ty, _) = callee_sig.params[arg_i] {
                           let mut env: Map[String, Ty] = Map.new()
                           for i in 0..<ps.len().min(sig.params.len()) { env = bind_params(sig.params[i], ps[i], env) }
                           env = bind_params(sig.result, res_ty, env)
-                          let (g2, mc2, mname) = mono_codec_instance(c.g, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
+                          gen = Gen { site: (vn.span.start, vn.span.end), ..gen }
+                          let (g2, mc2, mname) = mono_codec_instance(src_file, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
                           gen = g2
                           mono_clones = mc2
                           if mname != "" { edits = edits.push((vn.span.start, vn.span.end, mname)) }
@@ -3432,7 +4259,7 @@ fn specialize_module(
           }
         }
         if let Some(target_key) = defs_map.get(site_key) {
-          if let Some((f, sig)) = codec_fns.get(target_key) {
+          if let Some((src_file, f, sig)) = codec_fns.get(target_key) {
             if let Some(res_ty) = table.get(resolve.packed(resolve.at(md.file, e.span))) {
               let mut env: Map[String, Ty] = Map.new()
               let mut arg_i = 0
@@ -3448,7 +4275,8 @@ fn specialize_module(
                 }
               }
               env = bind_params(sig.result, res_ty, env)
-              let (g2, mc2, mname) = mono_codec_instance(c.g, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
+              gen = Gen { site: (e.span.start, e.span.end), ..gen }
+              let (g2, mc2, mname) = mono_codec_instance(src_file, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
               gen = g2
               mono_clones = mc2
               if mname != "" {
@@ -3461,12 +4289,13 @@ fn specialize_module(
       },
       ast.Syntax.Expr(ast.ExprKind.Var(n)) if !codec_fns.is_empty() => {
         if let Some(target_key) = defs_map.get(resolve.packed(resolve.at(md.file, n.span))) {
-          if let Some((f, sig)) = codec_fns.get(target_key) {
+          if let Some((src_file, f, sig)) = codec_fns.get(target_key) {
             if let Some(Ty.TyFn(ps, res_ty, _)) = table.get(resolve.packed(resolve.at(md.file, e.span))) {
               let mut env: Map[String, Ty] = Map.new()
               for i in 0..<ps.len().min(sig.params.len()) { env = bind_params(sig.params[i], ps[i], env) }
               env = bind_params(sig.result, res_ty, env)
-              let (g2, mc2, mname) = mono_codec_instance(c.g, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
+              gen = Gen { site: (e.span.start, e.span.end), ..gen }
+              let (g2, mc2, mname) = mono_codec_instance(src_file, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
               gen = g2
               mono_clones = mc2
               if mname != "" {
@@ -3490,6 +4319,9 @@ fn specialize_module(
         match table.get(resolve.packed(resolve.at(md.file, md.program.arena[e.children[e.children.len() - 1]].span))) { Some(x) => x, None => continue }
       } else { ints }
       if types.has_param(t) || types.has_param(input) { continue }
+      let (g0, vis0) = ensure_type_imports(gen, t, Set.new())
+      let (g1, _) = ensure_type_imports(g0, input, vis0)
+      gen = Gen { site: (e.span.start, e.span.end), ..g1 }
       if let Some((g2, wrapper)) = ensure_host_call(gen, n.text, t, input) {
         gen = g2
         edits = edits.push((n.span.start, call_type_arg_end(md, src, offsets, n), wrapper))
@@ -3513,7 +4345,8 @@ fn specialize_module(
       _ => continue,
     }
     if types.has_param(t) { continue }
-    gen = Gen { site: (e.span.start, e.span.end), ..gen }
+    let (g0, _) = ensure_type_imports(gen, t, Set.new())
+    gen = Gen { site: (e.span.start, e.span.end), ..g0 }
     let (g2, entry_name) = match ensure_entry(gen, n.text, t) {
       Some(pair) => pair,
       None => continue,
@@ -3522,40 +4355,84 @@ fn specialize_module(
     edits = edits.push((n.span.start, call_type_arg_end(md, src, offsets, n), entry_name))
   }
 
-  if edits.is_empty() && entries.is_empty() {
+  if edits.is_empty() && entries.is_empty() && gen.promote_pub.is_empty() {
+    return None
+  }
+  Some(ModPlan { entries, md, text, src, offsets, prefix, dom, csv_mod, has_serde_alias, has_csv_alias, edits, gen })
+}
+
+fn finish_module_draft(
+  g: resolve.Globals,
+  plan: Option[ModPlan],
+  md: resolve.Module,
+  text: String,
+  promote_names: Set[String],
+) -> Option[drafts.Draft] {
+  let has_edits = match plan { Some(p) => !p.edits.is_empty() || !p.entries.is_empty(), None => false }
+  if !has_edits && promote_names.is_empty() {
+    return None
+  }
+  let (src, offsets) = match plan {
+    Some(p) => (p.src, p.offsets),
+    None => {
+      let s = lexer.source_of(text)
+      let mut off: Map[Int, Int] = Map.new()
+      for (i, b) in s.offsets.iter().enumerate() { off = off.insert(b, i) }
+      (s, off)
+    },
+  }
+  let prom_edits = promote_pub_edits(md, src, offsets, promote_names)
+  let base_edits = match plan { Some(p) => p.edits, None => [] }
+  let all_edits = base_edits.concat(prom_edits)
+  if all_edits.is_empty() && !has_edits {
     return None
   }
   let mut code = drafts.empty()
   let mut pos = 0
   let mut imports_add = ""
-  if gen.need_serde && !has_serde_alias {
-    imports_add += "\nimport std.serde as " + dom + "\n"
-  }
-  if gen.need_csv && !has_csv_alias {
-    imports_add += "\nimport std.csv as " + csv_mod + "\n"
+  if let Some(p) = plan {
+    if !p.edits.is_empty() || !p.entries.is_empty() {
+      if p.gen.need_serde && !p.has_serde_alias {
+        imports_add += "\nimport std.serde as " + p.dom + "\n"
+      }
+      if p.gen.need_csv && !p.has_csv_alias {
+        imports_add += "\nimport std.csv as " + p.csv_mod + "\n"
+      }
+      for (alias, imp_path) in p.gen.extra_import_list {
+        imports_add += "\nimport " + imp_path + " as " + alias + "\n"
+      }
+    }
   }
   if imports_add != "" {
     let insert = resolve.import_site(md.program, md.program.cst.input)
     pos = offsets.get(insert).unwrap()
     code = drafts.generate(drafts.copy(code, lexer.slice(src.chars, 0, pos), 0), imports_add, (insert, insert))
   }
-  let sorted_edits = edits.sort_by_key(fn(e: (Int, Int, String)) { e.0 })
+  let sorted_edits = all_edits.sort_by_key(fn(e: (Int, Int, String)) { (e.0, e.1) })
   let mut last_end = pos
+  let mut prev_insert = -1
   for (start, end, name) in sorted_edits {
     let s_idx = offsets.get(start).unwrap()
     let e_idx = offsets.get(end).unwrap()
     if s_idx < last_end { continue }
+    if s_idx == e_idx && s_idx == prev_insert { continue }
     code = drafts.generate(drafts.copy(code, lexer.slice(src.chars, last_end, s_idx), src.offsets[last_end]), name, (start, end))
+    if s_idx == e_idx { prev_insert = s_idx }
     last_end = e_idx
   }
   code = drafts.copy(code, lexer.slice(src.chars, last_end, src.chars.len()), src.offsets[last_end])
-  let defs_text = drafts.text(gen.defs)
-  let def_helper = if defs_text.contains(prefix + "_default[") {
-    let mut tp = "SkDefault"
-    while text.contains(tp) || defs_text.contains(tp) || c.g.functions.contains_key(tp + "@default") { tp += "_" }
-    "\nfn " + prefix + "_default[" + tp + ": Default]() -> " + tp + " { " + tp + ".default() }\n"
-  } else { "" }
-  Some((drafts.append(drafts.generate(code, def_helper, gen.site), gen.defs), entries))
+  if let Some(p) = plan {
+    if !p.edits.is_empty() || !p.entries.is_empty() {
+      let defs_text = drafts.text(p.gen.defs)
+      let def_helper = if defs_text.contains(p.prefix + "_default[") {
+        let mut tp = "SkDefault"
+        while text.contains(tp) || defs_text.contains(tp) || g.functions.contains_key(tp + "@default") { tp += "_" }
+        "\nfn " + p.prefix + "_default[" + tp + ": Default]() -> " + tp + " { " + tp + ".default() }\n"
+      } else { "" }
+      return Some(drafts.append(drafts.generate(code, def_helper, p.gen.site), p.gen.defs))
+    }
+  }
+  Some(code)
 }
 
 // Let generated decoders call the JSON readers of std.serde. They are private
@@ -3605,16 +4482,56 @@ pub fn specialize(c: infer.Checked, sources: Array[(String, String)], requests: 
     by_file = by_file.insert(home, local.push((path, op, data)))
   }
   let ops = format_ops()
+  let mut path_to_file: Map[String, Int] = Map.new()
+  let mut codec_fns: Map[Int, (Int, ast.Function, resolve.FnSig)] = Map.new()
+  for md in c.g.modules {
+    path_to_file = path_to_file.insert(md.path, md.file)
+    if is_internal_std(md.path) { continue }
+    for f in md.program.functions {
+      if has_codec_bound(f) {
+        if let Some(sig) = c.g.functions.get(md.prefix + f.signature.name.text) {
+          codec_fns = codec_fns.insert(resolve.packed(sig.decl), (md.file, f, sig))
+        }
+      }
+    }
+  }
+  let mut edges = if sources.is_empty() { Map.new() } else { parse_edges(sources[0].0) }
+  let mut plans: Map[Int, ModPlan] = Map.new()
+  let mut promote_all: Map[Int, Set[String]] = Map.new()
+  let mut all_extra_edges: Array[String] = []
+  for md in c.g.modules {
+    if md.file >= sources.len() { continue }
+    let (_, text) = sources[md.file]
+    if md.path == "std.serde" || md.path == "std.csv" || md.path == "std.octets" || md.path == "std.wire" { continue }
+    if let Some(plan) = specialize_module(c, md, text, sources, edges, path_to_file, codec_fns, table, defs_map, ops, by_file.get(md.file).unwrap_or([])) {
+      for (key, name) in plan.entries.iter() { entries = entries.insert(key, name) }
+      if !plan.edits.is_empty() || !plan.entries.is_empty() {
+        edges = plan.gen.edges
+        for ee in plan.gen.extra_edges {
+          if !all_extra_edges.contains(ee) { all_extra_edges = all_extra_edges.push(ee) }
+        }
+      }
+      for (file, names) in plan.gen.promote_pub.iter() {
+        let mut merged = promote_all.get(file).unwrap_or(Set.new())
+        for name in names { merged = merged.insert(name) }
+        promote_all = promote_all.insert(file, merged)
+      }
+      plans = plans.insert(md.file, plan)
+    }
+  }
   for md in c.g.modules {
     if md.file >= sources.len() { continue }
     let (key, text) = sources[md.file]
     if md.path == "std.serde" || md.path == "std.csv" || md.path == "std.octets" || md.path == "std.wire" { continue }
-    let local = by_file.get(md.file).unwrap_or([])
-    if let Some((updated, names)) = specialize_module(c, md, text, table, defs_map, ops, local) {
-      for (key, name) in names.iter() { entries = entries.insert(key, name) }
+    let prom = promote_all.get(md.file).unwrap_or(Set.new())
+    if let Some(updated) = finish_module_draft(c.g, plans.get(md.file), md, text, prom) {
       out[md.file] = (key, drafts.text(updated))
       parts = parts.insert(md.file, updated.parts)
     }
+  }
+  if !all_extra_edges.is_empty() && !out.is_empty() {
+    let sep = if out[0].0.contains("\0") { "," } else { "\0" }
+    out[0] = (out[0].0 + sep + all_extra_edges.join(","), out[0].1)
   }
   if out != sources {
     for i in 0..<out.len() { if out[i].0 == "std.serde" { out[i] = (out[i].0, open_readers(out[i].1)) } }
