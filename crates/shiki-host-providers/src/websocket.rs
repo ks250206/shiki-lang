@@ -105,13 +105,21 @@ struct Connection {
 /// `WebSocket.messages`: a cursor on the same protocol state.
 struct Messages(Arc<Connection>);
 
-/// Opens a connection inside the quota of 32, from before the first packet.
-fn open(work: impl Future<Output = Result<Socket>> + Send + 'static) -> Result<Work> {
+/// Acquire one WebSocket connection slot inside the quota (default 32, or
+/// policy's `http_max_connections` when raised).
+fn acquire_slot() -> Result<OwnedSemaphorePermit> {
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    let slots = SLOTS.get_or_init(|| Arc::new(Semaphore::new(32))).clone();
-    let slot = slots
+    let slots = SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(32.max(policy().http_max_connections()))))
+        .clone();
+    slots
         .try_acquire_owned()
-        .map_err(|_| "WebSocket connection limit exceeded")?;
+        .map_err(|_| "WebSocket connection limit exceeded".into())
+}
+
+/// Opens a connection inside the quota, from before the first packet.
+fn open(work: impl Future<Output = Result<Socket>> + Send + 'static) -> Result<Work> {
+    let slot = acquire_slot()?;
     later(async move {
         let session = Session {
             socket: work.await?,
@@ -289,6 +297,49 @@ entries! {
             Ok(Reply::unit())
         })
     };
+}
+
+#[cfg(feature = "http")]
+mod upgrade {
+    use super::{Connection, Session, State, acquire_slot, config};
+    use crate::{
+        http::{Exchange, headers_for_upgrade},
+        net::{Transport, later},
+        op::{Reply, entries},
+    };
+    use hyper_util::rt::TokioIo;
+    use tokio::sync::{Mutex, Notify};
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::{handshake::derive_accept_key, protocol::Role},
+    };
+
+    entries! {
+        shiki_host_v2_http_upgrade_websocket => |args| {
+            let exchange = args.resource::<Exchange>(0)?;
+            let extra = headers_for_upgrade(args, 1)?;
+            let slot = acquire_slot()?;
+            let on_upgrade = exchange.begin_upgrade(extra, |key| derive_accept_key(key.as_bytes()))?;
+            later(async move {
+                let upgraded = on_upgrade
+                    .await
+                    .map_err(|e| format!("WebSocket upgrade failed: {e}"))?;
+                let stream: Box<dyn Transport> = Box::new(TokioIo::new(upgraded));
+                let socket = WebSocketStream::from_raw_socket(stream, Role::Server, config()).await;
+                let session = Session {
+                    socket,
+                    _slot: slot,
+                };
+                Ok(Reply::handle(Connection {
+                    state: Mutex::new(State {
+                        session: Some(session),
+                        eof: false,
+                    }),
+                    cancel: Notify::new(),
+                }))
+            })
+        };
+    }
 }
 
 #[cfg(feature = "tls")]

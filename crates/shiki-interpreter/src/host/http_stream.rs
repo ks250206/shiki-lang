@@ -16,7 +16,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
     },
     task::{Context, Poll, ready},
     time::Duration,
@@ -130,28 +130,227 @@ pub fn streams_body(method: &str) -> Fallible<()> {
     }
 }
 
+// ---- server limits and WebSocket upgrade validation (ADR 0392) -----------
+
+/// Policy upper bounds for one HTTP/HTTPS server.
+#[derive(Clone, Copy)]
+pub struct ServerCaps {
+    pub max_connections: usize,
+    pub max_h2_streams: usize,
+    pub max_handlers: usize,
+    pub response_timeout_ms: usize,
+}
+
+/// Active per-server concurrency and timeout limits, bounded by policy caps.
+pub struct ServerLimits {
+    max_connections: AtomicUsize,
+    max_h2_streams: AtomicUsize,
+    max_handlers: AtomicUsize,
+    response_timeout_ms: AtomicU64,
+    inflight: AtomicUsize,
+    pub changed: Notify,
+}
+
+pub struct InflightPermit(Arc<ServerLimits>);
+
+impl Drop for InflightPermit {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, SeqCst);
+    }
+}
+
+impl ServerLimits {
+    pub fn new(caps: ServerCaps) -> Arc<Self> {
+        Arc::new(Self {
+            max_connections: AtomicUsize::new(caps.max_connections),
+            max_h2_streams: AtomicUsize::new(caps.max_h2_streams),
+            max_handlers: AtomicUsize::new(caps.max_handlers),
+            response_timeout_ms: AtomicU64::new(caps.response_timeout_ms as u64),
+            inflight: AtomicUsize::new(0),
+            changed: Notify::new(),
+        })
+    }
+
+    pub fn max_connections(&self) -> usize {
+        self.max_connections.load(SeqCst)
+    }
+
+    pub fn max_h2_streams(&self) -> usize {
+        self.max_h2_streams.load(SeqCst)
+    }
+
+    pub fn max_handlers(&self) -> usize {
+        self.max_handlers.load(SeqCst)
+    }
+
+    pub fn response_timeout(&self) -> Duration {
+        Duration::from_millis(self.response_timeout_ms.load(SeqCst))
+    }
+
+    pub fn max_inflight(&self) -> usize {
+        self.max_connections()
+            .max(self.max_handlers())
+            .max(self.max_h2_streams())
+            .saturating_mul(2)
+            .clamp(64, 4096)
+    }
+
+    pub fn try_acquire_inflight(self: &Arc<Self>) -> Option<InflightPermit> {
+        let cap = self.max_inflight();
+        self.inflight
+            .try_update(SeqCst, SeqCst, |n| (n < cap).then_some(n + 1))
+            .ok()?;
+        Some(InflightPermit(self.clone()))
+    }
+
+    /// Validate all requested values against policy caps before applying any.
+    /// Zero for optional fields selects the policy cap; `limit` must be >= 1.
+    pub fn configure<T>(
+        &self,
+        queue: &Queue<T>,
+        limit: i64,
+        max_connections: i64,
+        max_h2_streams: i64,
+        response_timeout_ms: i64,
+        caps: ServerCaps,
+    ) -> Fallible<()> {
+        let handlers = usize::try_from(limit)
+            .ok()
+            .filter(|n| (1..=caps.max_handlers).contains(n))
+            .ok_or_else(|| format!("expected HTTP max handlers in 1..={}", caps.max_handlers))?;
+        let pick = |value: i64, cap: usize, what: &str| match usize::try_from(value) {
+            Ok(0) => Ok(cap),
+            Ok(n) if n <= cap => Ok(n),
+            _ => Err(format!("expected {what} in 1..={cap}")),
+        };
+        let conns = pick(
+            max_connections,
+            caps.max_connections,
+            "HTTP max connections",
+        )?;
+        let streams = pick(
+            max_h2_streams,
+            caps.max_h2_streams,
+            "HTTP/2 max concurrent streams",
+        )?;
+        let timeout_ms = pick(
+            response_timeout_ms,
+            caps.response_timeout_ms,
+            "HTTP response timeout (ms)",
+        )?;
+        self.max_handlers.store(handlers, SeqCst);
+        self.max_connections.store(conns, SeqCst);
+        self.max_h2_streams.store(streams, SeqCst);
+        self.response_timeout_ms.store(timeout_ms as u64, SeqCst);
+        queue.set_capacity(conns.max(handlers).clamp(32, 2048));
+        self.changed.notify_waiters();
+        Ok(())
+    }
+}
+
+/// Whether a header field contains `token` in a comma-separated token list
+/// (ASCII case-insensitive, RFC 9110 §7.8).
+pub fn has_header_token(headers: &hyper::HeaderMap, name: &str, token: &str) -> bool {
+    headers.get_all(name).iter().any(|value| {
+        value.to_str().is_ok_and(|text| {
+            text.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+    })
+}
+
+/// RFC 6455 §4.2.1 item 5: base64 encoding of exactly 16 random bytes.
+pub fn is_valid_ws_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.len() != 24 || &bytes[22..] != b"==" {
+        return false;
+    }
+    if !bytes[..22]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+    {
+        return false;
+    }
+    // 16 bytes = 128 bits = 21*6 + 2 bits; the 4 trailing padding bits of the
+    // 22nd base64 digit must be zero (A=0, Q=16, g=32, w=48).
+    matches!(bytes[21], b'A' | b'Q' | b'g' | b'w')
+}
+
+/// Validates an incoming HTTP request for RFC 6455 WebSocket upgrade and
+/// returns the trimmed `Sec-WebSocket-Key` on success.
+pub fn validate_ws_upgrade(
+    version: hyper::Version,
+    method: &hyper::Method,
+    headers: &hyper::HeaderMap,
+    has_body: bool,
+) -> Fallible<String> {
+    if version != hyper::Version::HTTP_11 {
+        return Err("WebSocket upgrade requires HTTP/1.1".into());
+    }
+    if *method != hyper::Method::GET {
+        return Err("WebSocket upgrade requires GET".into());
+    }
+    if has_body {
+        return Err("WebSocket upgrade request must not have a body".into());
+    }
+    if !has_header_token(headers, "upgrade", "websocket") {
+        return Err("missing or invalid Upgrade: websocket header".into());
+    }
+    if !has_header_token(headers, "connection", "upgrade") {
+        return Err("missing or invalid Connection: Upgrade header".into());
+    }
+    let mut versions = headers.get_all("sec-websocket-version").iter();
+    let version_ok = match (versions.next(), versions.next()) {
+        (Some(v), None) => v.to_str().is_ok_and(|s| s.trim() == "13"),
+        _ => false,
+    };
+    if !version_ok {
+        return Err("unsupported Sec-WebSocket-Version; expected 13".into());
+    }
+    let mut keys = headers.get_all("sec-websocket-key").iter();
+    let key = match (keys.next(), keys.next()) {
+        (Some(v), None) => v
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| is_valid_ws_key(s)),
+        _ => None,
+    }
+    .ok_or_else(|| "missing or invalid Sec-WebSocket-Key header".to_owned())?;
+    Ok(key.to_owned())
+}
+
 // ---- requests of a server ------------------------------------------------
 
-/// At most 32 requests that no task has accepted. Accepting tasks wait
-/// independently, and one arrival wakes one of them.
+/// Bounded queue of requests that no task has accepted yet (default 32).
+/// Accepting tasks wait independently, and one arrival wakes one of them.
 pub struct Queue<T> {
     items: Mutex<(VecDeque<T>, bool)>,
+    capacity: AtomicUsize,
     pub ready: Notify,
 }
 
 impl<T> Default for Queue<T> {
     fn default() -> Self {
-        Self {
-            items: Mutex::new((VecDeque::new(), false)),
-            ready: Notify::new(),
-        }
+        Self::with_capacity(32)
     }
 }
 
 impl<T> Queue<T> {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            items: Mutex::new((VecDeque::new(), false)),
+            capacity: AtomicUsize::new(capacity.max(1)),
+            ready: Notify::new(),
+        }
+    }
+    pub fn set_capacity(&self, capacity: usize) {
+        self.capacity.store(capacity.max(1), SeqCst);
+    }
     pub fn push(&self, item: T) -> bool {
+        let cap = self.capacity.load(SeqCst);
         let mut queue = lock(&self.items);
-        if queue.1 || queue.0.len() == 32 {
+        if queue.1 || queue.0.len() >= cap {
             return false;
         }
         queue.0.push_back(item);
@@ -890,5 +1089,101 @@ mod tests {
                 drop(stream);
             }
         });
+    }
+
+    #[test]
+    fn websocket_key_and_upgrade_validation_enforce_rfc6455() {
+        use hyper::{HeaderMap, Method, Version, header::HeaderValue};
+        // Standard 16-byte base64 key from RFC 6455 §1.3 example.
+        assert!(is_valid_ws_key("dGhlIHNhbXBsZSBub25jZQ=="));
+        // Wrong length, missing padding, bad chars, or non-zero trailing pad bits.
+        for bad in [
+            "",
+            "short==",
+            "dGhlIHNhbXBsZSBub25jZQ=",
+            "dGhlIHNhbXBsZSBub25jZR==", // 'R' has non-zero low 4 bits
+            "dGhlIHNhbXBsZSBub25jZ===",
+            "dGhlIHNhbXBsZSBub25jZ!==",
+        ] {
+            assert!(!is_valid_ws_key(bad), "should reject {bad:?}");
+        }
+
+        let valid_headers = || {
+            let mut h = HeaderMap::new();
+            h.insert("upgrade", HeaderValue::from_static("WebSocket"));
+            h.insert(
+                "connection",
+                HeaderValue::from_static("keep-alive, Upgrade"),
+            );
+            h.insert("sec-websocket-version", HeaderValue::from_static("13"));
+            h.insert(
+                "sec-websocket-key",
+                HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+            );
+            h
+        };
+        assert_eq!(
+            validate_ws_upgrade(Version::HTTP_11, &Method::GET, &valid_headers(), false).unwrap(),
+            "dGhlIHNhbXBsZSBub25jZQ=="
+        );
+        assert!(
+            validate_ws_upgrade(Version::HTTP_2, &Method::GET, &valid_headers(), false)
+                .unwrap_err()
+                .contains("HTTP/1.1")
+        );
+        assert!(
+            validate_ws_upgrade(Version::HTTP_11, &Method::POST, &valid_headers(), false)
+                .unwrap_err()
+                .contains("GET")
+        );
+        assert!(
+            validate_ws_upgrade(Version::HTTP_11, &Method::GET, &valid_headers(), true)
+                .unwrap_err()
+                .contains("body")
+        );
+        let mut wrong_ver = valid_headers();
+        wrong_ver.insert("sec-websocket-version", HeaderValue::from_static("12"));
+        assert!(
+            validate_ws_upgrade(Version::HTTP_11, &Method::GET, &wrong_ver, false)
+                .unwrap_err()
+                .contains("13")
+        );
+    }
+
+    #[test]
+    fn server_limits_validate_fail_closed_and_update_atomically() {
+        let caps = ServerCaps {
+            max_connections: 64,
+            max_h2_streams: 32,
+            max_handlers: 48,
+            response_timeout_ms: 20_000,
+        };
+        let limits = ServerLimits::new(caps);
+        let queue = Queue::<()>::default();
+        assert_eq!(limits.max_connections(), 64);
+        assert_eq!(limits.max_h2_streams(), 32);
+        assert_eq!(limits.max_handlers(), 48);
+        assert_eq!(limits.response_timeout(), Duration::from_millis(20_000));
+
+        // Out-of-bounds must fail without mutating existing values.
+        assert!(limits.configure(&queue, 0, 10, 8, 500, caps).is_err());
+        assert!(limits.configure(&queue, 49, 10, 8, 500, caps).is_err());
+        assert!(limits.configure(&queue, 8, 65, 8, 500, caps).is_err());
+        assert!(limits.configure(&queue, 8, -1, 8, 500, caps).is_err());
+        assert!(limits.configure(&queue, 8, 10, 33, 500, caps).is_err());
+        assert!(limits.configure(&queue, 8, 10, 8, 20_001, caps).is_err());
+        assert_eq!(limits.max_connections(), 64);
+
+        limits.configure(&queue, 12, 20, 4, 1500, caps).unwrap();
+        assert_eq!(limits.max_handlers(), 12);
+        assert_eq!(limits.max_connections(), 20);
+        assert_eq!(limits.max_h2_streams(), 4);
+        assert_eq!(limits.response_timeout(), Duration::from_millis(1500));
+
+        // 0 resets optional fields to policy cap.
+        limits.configure(&queue, 48, 0, 0, 0, caps).unwrap();
+        assert_eq!(limits.max_connections(), 64);
+        assert_eq!(limits.max_h2_streams(), 32);
+        assert_eq!(limits.response_timeout(), Duration::from_millis(20_000));
     }
 }

@@ -841,9 +841,10 @@ impl State {
     }
 
     /// How many children one more group of `id` may run at the same time:
-    /// the limit of 32 shared with every group around it (ADR 0069).
-    pub fn width(&self, mut id: u64) -> usize {
-        let mut limit = 32;
+    /// `base` (default 32, or the server's `http_max_handlers` when higher)
+    /// shared with every group around it (ADR 0069, ADR 0392).
+    pub fn width(&self, mut id: u64, base: usize) -> usize {
+        let mut limit = base;
         while let Some(task) = self.tasks.get(id) {
             if task.parent == 0 {
                 break;

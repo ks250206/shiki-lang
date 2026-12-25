@@ -538,7 +538,7 @@ async fn stop_after(server: HttpServer) -> Result[Unit, String] effects { Async,
 }
 async fn main() -> Result[Unit, String] effects { Async, Network, Clock, Console } {
   let server = (await Http.listen("ADDR"))?
-  let opts = web.ServeOptions { count: 0, limit: 4 }
+  let opts = web.ServeOptions { count: 0, limit: 4, .. }
   let results = (await Task.timeout(8000, Task.join(web.serve_concurrent(server, slow, opts), stop_after(server))))?
   println(results)
   (await Http.close(server))?
@@ -908,7 +908,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network
   println(await web.serve_until_signal(a, hello, web.serve_options(), -1))
   println(await rebind())
   let b = (await Http.listen("ADDR"))?
-  println(await web.serve_until_signal(b, hello, web.ServeOptions { count: -1, limit: 1 }, 10))
+  println(await web.serve_until_signal(b, hello, web.ServeOptions { count: -1, limit: 1, .. }, 10))
   println(await rebind())
   let c = (await Http.listen("ADDR"))?
   println(await Task.timeout(200, web.serve_until_signal(c, hello, web.serve_options(), 10)))
@@ -922,7 +922,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network
     assert_eq!(
         run(&src.replace("ADDR", &addr), &granted),
         "Err(\"grace_ms must be in 0..600000\")\nrebound\n\
-         Err(\"invalid serve options: count must be >= 0 and limit in 1..32\")\nrebound\n\
+         Err(\"invalid serve options: count must be >= 0\")\nrebound\n\
          Err(\"timeout\")\nrebound\n"
     );
     let denied = r#"

@@ -452,15 +452,19 @@ impl Vm<'_> {
         {
             let server = self.expr(&args[0], env)?;
             let stop = crate::host::server_stop(&server);
+            let max_handlers = crate::host::server_max_handlers(&server);
             let task = self.prepare(&args[1], env)?;
             // A width-one cancellation scope is shared by all nested workers.
             // Unlike Task.select it does not consume an extra worker.
             let depth = self.depth;
             let measures = self.measures.len();
+            let saved_limit = self.control.task_limit;
+            self.control.task_limit = self.control.effective_task_limit().max(max_handlers);
             let scope = crate::host::Scope::new(stop.clone(), 1);
             self.control.groups.push(scope.clone());
             let result = self.start(task);
             self.control.groups.pop();
+            self.control.task_limit = saved_limit;
             if result.is_ok() {
                 scope.leave();
             }

@@ -48,6 +48,14 @@ fn headers(input: &Value) -> Result<HeaderMap> {
     headers_with_host(input, false)
 }
 
+fn headers_for_upgrade(input: &Value) -> Result<HeaderMap> {
+    let map = headers_with_host(input, false)?;
+    if map.contains_key("sec-websocket-accept") {
+        return Err("reserved HTTP header".into());
+    }
+    Ok(map)
+}
+
 fn headers_with_host(input: &Value, allow_host: bool) -> Result<HeaderMap> {
     let pairs = array(input);
     if pairs.len() > 100 {
@@ -231,8 +239,8 @@ pub(super) fn response_value(response: Response<Vec<u8>>) -> Result<Value> {
 use super::{
     Control, Policy,
     http_stream::{
-        self, Activity, Body, Fallible, Guard, HttpStream, Input, Limits, Output, Queue, Streams,
-        Written, killable,
+        self, Activity, Body, Fallible, Guard, HttpStream, Input, Limits, Output, Queue,
+        ServerCaps, ServerLimits, Streams, Written, killable,
     },
     io,
     sync::handle,
@@ -403,12 +411,32 @@ impl Policy {
             op,
             "Http.respond"
                 | "Http.accept"
+                | "Http.remote_addr"
+                | "Http.configure_server"
                 | "Http.stream_respond"
                 | "Http.stream_end"
                 | "Http.stream_abort"
         ) {
             if ctrl.cancelled() {
                 return Err("timeout or cancellation".into());
+            }
+            if op == "Http.remote_addr" {
+                return Ok(string(handle::<Exchange>(&args[0]).peer.to_string()));
+            }
+            if op == "Http.configure_server" {
+                let server = handle::<Server>(&args[0]);
+                server.limits.configure(
+                    &server.queue,
+                    args[1].integer(),
+                    args[2].integer(),
+                    args[3].integer(),
+                    args[4].integer(),
+                    self.http_server_caps(),
+                )?;
+                if server.stop.get().is_some() {
+                    return Err("HTTP server closed".into());
+                }
+                return Ok(io::unit());
             }
             if op == "Http.stream_abort" {
                 stream(&args[0])?.abort();
@@ -538,9 +566,22 @@ impl Policy {
                     stream,
                     deadline: self.timeout(),
                 };
-                let mut server = Server::listen(address, peers, tls, limits).await?;
+                let caps = self.http_server_caps();
+                let mut server = Server::listen(address, peers, tls, limits, caps).await?;
                 server.reply_limit = reply_limit;
                 Ok(Value::Handle("HttpServer", Arc::new(server)))
+            }
+            "Http.upgrade_websocket" => {
+                let exchange = handle::<Exchange>(&args[0]);
+                let extra = headers_for_upgrade(&args[1])?;
+                let slot = self.acquire_websocket_slot()?;
+                let on_upgrade = exchange.begin_upgrade(extra)?;
+                let upgraded = on_upgrade
+                    .await
+                    .map_err(|e| format!("WebSocket upgrade failed: {e}"))?;
+                Ok(self
+                    .websocket_from_upgraded(upgraded, slot, runtime()?)
+                    .await)
             }
             "Http.accept" => handle::<Server>(&args[0]).accept(None).await,
             "Http.stream_accept" => {
@@ -598,11 +639,20 @@ impl Policy {
 
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, oneshot, watch},
+    sync::{oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
+
+/// RFC 6455 upgrade metadata attached to an incoming request exchange.
+struct UpgradeInfo {
+    version: hyper::Version,
+    method: hyper::Method,
+    headers: HeaderMap,
+    has_body: bool,
+    on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+}
 
 /// One request's reply channel and the server's body limit. The request
 /// counts as outstanding until it is answered or its exchange is dropped.
@@ -612,6 +662,8 @@ struct Exchange {
     /// The request was a HEAD, whose answer has no body.
     head: bool,
     inflight: Arc<AtomicUsize>,
+    peer: SocketAddr,
+    upgrade: std::sync::Mutex<Option<UpgradeInfo>>,
 }
 
 enum Answering {
@@ -650,11 +702,21 @@ fn stream_response(parts: &hyper::http::response::Parts, body: HttpStream) -> Re
 /// The operation behind a transport function of std.web. Its body in the
 /// module is what a target without this host runs.
 pub(crate) fn operation(name: &str) -> Option<String> {
-    let name = name.strip_prefix("std::web::native_stream_")?;
-    Some(match name {
-        "listen_tls" => "Https.stream_listen".into(),
-        _ => format!("Http.stream_{name}"),
-    })
+    if let Some(name) = name.strip_prefix("std::web::native_stream_") {
+        return Some(match name {
+            "listen_tls" => "Https.stream_listen".into(),
+            _ => format!("Http.stream_{name}"),
+        });
+    }
+    Some(
+        match name {
+            "std::web::native_remote_addr" => "Http.remote_addr",
+            "std::web::native_server_configure" => "Http.configure_server",
+            "std::web::native_upgrade_websocket" => "Http.upgrade_websocket",
+            _ => return None,
+        }
+        .into(),
+    )
 }
 
 /// `Io` on an HTTP body.
@@ -804,6 +866,48 @@ impl Exchange {
         Ok(stream_value(stream))
     }
 
+    /// Validate RFC 6455 headers, commit the 101 Switching Protocols response,
+    /// and return the Hyper upgrade future. On validation failure, the
+    /// exchange stays unanswered so the handler can still send an HTTP error.
+    fn begin_upgrade(&self, mut extra: HeaderMap) -> Result<hyper::upgrade::OnUpgrade> {
+        let mut guard = self.upgrade.lock().unwrap();
+        let info = guard.as_ref().ok_or("HTTP exchange already answered")?;
+        let key = http_stream::validate_ws_upgrade(
+            info.version,
+            &info.method,
+            &info.headers,
+            info.has_body,
+        )?;
+        if info.on_upgrade.is_none() {
+            return Err("WebSocket upgrade is not available on this connection".into());
+        }
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+        let (reply, _busy) = self.take()?;
+        let on_upgrade = guard
+            .take()
+            .and_then(|u| u.on_upgrade)
+            .ok_or("HTTP exchange already answered")?;
+        drop(guard);
+        let mut response = Response::builder()
+            .status(hyper::StatusCode::SWITCHING_PROTOCOLS)
+            .body(Body::default())?;
+        extra.insert(
+            hyper::header::UPGRADE,
+            HeaderValue::from_static("websocket"),
+        );
+        extra.insert(
+            hyper::header::CONNECTION,
+            HeaderValue::from_static("Upgrade"),
+        );
+        extra.insert(
+            HeaderName::from_static("sec-websocket-accept"),
+            HeaderValue::from_str(&accept)?,
+        );
+        *response.headers_mut() = extra;
+        reply.send(response).map_err(|_| "HTTP exchange closed")?;
+        Ok(on_upgrade)
+    }
+
     /// The end of a handler: a streamed answer that is still open is reset,
     /// and a request without an answer gets a 500.
     fn end(&self) -> Fallible<()> {
@@ -820,10 +924,14 @@ impl Exchange {
 }
 
 struct Pending {
+    version: hyper::Version,
     method: hyper::Method,
     target: hyper::http::uri::PathAndQuery,
     headers: HeaderMap,
     body: Content,
+    has_body: bool,
+    peer: SocketAddr,
+    on_upgrade: Option<hyper::upgrade::OnUpgrade>,
     reply: oneshot::Sender<Reply>,
 }
 
@@ -846,9 +954,17 @@ pub(crate) fn server_stop(server: &Value) -> Arc<OnceLock<Instant>> {
     handle::<Server>(server).stop.clone()
 }
 
+pub(crate) fn server_max_handlers(server: &Value) -> usize {
+    handle::<Server>(server)
+        .policy_max_handlers
+        .max(crate::check::MAX_TASKS)
+}
+
 struct Server {
     stop: Arc<OnceLock<Instant>>,
     queue: Arc<Queue<Pending>>,
+    limits: Arc<ServerLimits>,
+    policy_max_handlers: usize,
     shutdown: watch::Sender<bool>,
     // A hard close bounds how long the driver waits for open connections.
     hard: Arc<tokio::sync::Notify>,
@@ -877,10 +993,14 @@ impl Server {
         peers: super::network::Peers,
         tls: Option<TlsAcceptor>,
         limits: Accept,
+        caps: ServerCaps,
     ) -> Result<Self> {
         let socket = TcpListener::bind(addr).await?;
-        let queue = Arc::<Queue<Pending>>::default();
+        let queue_cap = caps.max_connections.max(caps.max_handlers).clamp(32, 2048);
+        let queue = Arc::new(Queue::<Pending>::with_capacity(queue_cap));
         let arrivals = queue.clone();
+        let server_limits = ServerLimits::new(caps);
+        let driver_limits = server_limits.clone();
         let (shutdown, mut stop) = watch::channel(false);
         let (open, listening) = watch::channel(true);
         let inflight = Arc::new(AtomicUsize::new(0));
@@ -889,24 +1009,25 @@ impl Server {
         let closing = hard.clone();
         let driver = tokio::spawn(async move {
             let mut clients = JoinSet::new();
-            let slots = Arc::new(Semaphore::new(64));
             loop {
                 tokio::select! {
                     biased;
                     _=stop.changed()=>break,
                     Some(_)=clients.join_next()=>{},
-                    incoming=socket.accept(), if clients.len()<32=>{
+                    _=driver_limits.changed.notified()=>{},
+                    incoming=socket.accept(), if clients.len()<driver_limits.max_connections()=>{
                         let Ok((stream,peer))=incoming else {break};
                         if !peers.allows(peer.ip()) {continue;}
-                        let (queue,done,slots,tls)=(arrivals.clone(),stop.clone(),slots.clone(),tls.clone());
-                        let link=Link{queue,slots,inflight:requests.clone()};
+                        let peer = super::network::canonical(peer);
+                        let (queue,done,tls)=(arrivals.clone(),stop.clone(),tls.clone());
+                        let link=Link{queue,limits:driver_limits.clone(),inflight:requests.clone()};
                         clients.spawn(async move {
                             if let Some(tls)=tls {
                                 let Ok(Ok(stream))=timeout(limits.deadline,tls.accept(stream)).await else {return};
                                 let h2=stream.get_ref().1.alpn_protocol()==Some(b"h2");
-                                serve(stream,h2,link,done,limits).await;
+                                serve(stream,peer,h2,link,done,limits).await;
                             }else{
-                                serve(stream,false,link,done,limits).await;
+                                serve(stream,peer,false,link,done,limits).await;
                             }
                         });
                     }
@@ -933,6 +1054,8 @@ impl Server {
         Ok(Self {
             stop: Arc::default(),
             queue,
+            limits: server_limits,
+            policy_max_handlers: caps.max_handlers,
             shutdown,
             hard,
             listening,
@@ -1016,18 +1139,28 @@ impl Server {
             };
             body = stream_value(HttpStream::reader(input, None));
         }
+        let head = pending.method == hyper::Method::HEAD;
+        let method_text = pending.method.as_str().to_owned();
         let exchange = Value::Handle(
             "HttpExchange",
             Arc::new(Exchange {
                 state: std::sync::Mutex::new(Answering::Waiting(pending.reply, busy)),
                 limit: self.reply_limit,
-                head: pending.method == hyper::Method::HEAD,
+                head,
                 inflight: self.inflight.clone(),
+                peer: pending.peer,
+                upgrade: std::sync::Mutex::new(Some(UpgradeInfo {
+                    version: pending.version,
+                    method: pending.method,
+                    headers: pending.headers,
+                    has_body: pending.has_body,
+                    on_upgrade: pending.on_upgrade,
+                })),
             }),
         );
         let request = http_tuple([
             exchange,
-            Value::Lit(Literal::String(pending.method.as_str().into())),
+            Value::Lit(Literal::String(method_text.into())),
             Value::Lit(Literal::String(pending.target.as_str().into())),
             headers,
             body,
@@ -1089,18 +1222,42 @@ fn error(code: u16) -> Reply {
 #[derive(Clone)]
 struct Link {
     queue: Arc<Queue<Pending>>,
-    slots: Arc<Semaphore>,
+    limits: Arc<ServerLimits>,
     inflight: Arc<AtomicUsize>,
 }
 
-async fn dispatch(request: Request<Incoming>, link: Link, limits: Accept) -> Reply {
+fn header_indicates_body(headers: &HeaderMap) -> bool {
+    if headers.contains_key("transfer-encoding") {
+        return true;
+    }
+    headers
+        .get_all("content-length")
+        .iter()
+        .any(|v| v.to_str().ok().map(str::trim) != Some("0"))
+}
+
+async fn dispatch(
+    mut request: Request<Incoming>,
+    peer: SocketAddr,
+    link: Link,
+    limits: Accept,
+) -> Reply {
     // Counted until the reply leaves, also when this future is dropped.
     let _inflight = Busy::new(&link.inflight);
-    let Ok(_permit) = link.slots.try_acquire() else {
+    let Some(_permit) = link.limits.try_acquire_inflight() else {
         return error(503);
     };
+    let is_ws_upgrade = request.headers().contains_key("upgrade")
+        && http_stream::has_header_token(request.headers(), "upgrade", "websocket");
+    let on_upgrade = if request.version() == hyper::Version::HTTP_11 && is_ws_upgrade {
+        Some(hyper::upgrade::on(&mut request))
+    } else {
+        None
+    };
     let (parts, body) = request.into_parts();
-    if !supported_method(parts.method.as_str()) || parts.headers.contains_key("upgrade") {
+    if !supported_method(parts.method.as_str())
+        || (parts.headers.contains_key("upgrade") && !is_ws_upgrade)
+    {
         return error(405);
     }
     if parts.version != hyper::Version::HTTP_2 && parts.uri.authority().is_some() {
@@ -1116,53 +1273,70 @@ async fn dispatch(request: Request<Incoming>, link: Link, limits: Accept) -> Rep
         return error(400);
     }
     let activity = Activity::new();
-    let body = if let Some(stream) = limits.stream {
-        Content::Stream(Input::new(body, stream, Some(activity.clone())))
+    let (body, has_body) = if let Some(stream) = limits.stream {
+        let has_body = header_indicates_body(&parts.headers);
+        (
+            Content::Stream(Input::new(body, stream, Some(activity.clone()))),
+            has_body,
+        )
     } else {
-        let Ok(bytes) = Limited::new(body, limits.limit).collect().await else {
+        let Ok(collected) =
+            timeout(limits.deadline, Limited::new(body, limits.limit).collect()).await
+        else {
+            return error(504);
+        };
+        let Ok(bytes) = collected else {
             return error(413);
         };
-        Content::Whole(bytes.to_bytes())
+        let raw = bytes.to_bytes();
+        let has_body = !raw.is_empty();
+        (Content::Whole(raw), has_body)
     };
     let (reply, wait) = oneshot::channel();
     let event = Pending {
+        version: parts.version,
         method: parts.method,
         target,
         headers: parts.headers,
         body,
+        has_body,
+        peer,
+        on_upgrade,
         reply,
     };
     if !link.queue.push(event) {
         return error(503);
     }
+    let response_timeout = link.limits.response_timeout();
     // A handler that is still reading its request is not late.
     tokio::select! {
         biased;
         reply = wait => reply.unwrap_or_else(|_| error(500)),
-        () = activity.quiet(limits.deadline), if limits.stream.is_some() => error(504),
+        () = activity.quiet(response_timeout), if limits.stream.is_some() => error(504),
+        () = tokio::time::sleep(response_timeout), if limits.stream.is_none() => error(504),
     }
 }
 
-async fn serve<T>(io: T, h2: bool, link: Link, mut stop: watch::Receiver<bool>, limits: Accept)
-where
+async fn serve<T>(
+    io: T,
+    peer: SocketAddr,
+    h2: bool,
+    link: Link,
+    mut stop: watch::Receiver<bool>,
+    limits: Accept,
+) where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use hyper::server::conn::{http1, http2};
+    let h2_streams = link.limits.max_h2_streams() as u32;
     let service = hyper::service::service_fn(move |req| {
-        let event = dispatch(req, link.clone(), limits);
-        async move {
-            Ok::<_, std::convert::Infallible>(match limits.stream {
-                Some(_) => event.await,
-                None => timeout(limits.deadline, event)
-                    .await
-                    .unwrap_or_else(|_| error(504)),
-            })
-        }
+        let event = dispatch(req, peer, link.clone(), limits);
+        async move { Ok::<_, std::convert::Infallible>(event.await) }
     });
     let io = TokioIo::new(io);
     if h2 {
         let conn = http2::Builder::new(Streams)
-            .max_concurrent_streams(16)
+            .max_concurrent_streams(h2_streams)
             .max_header_list_size(LIMIT as u32)
             .serve_connection(io, service);
         tokio::pin!(conn);
@@ -1175,7 +1349,8 @@ where
             .timer(TokioTimer::new())
             .header_read_timeout(limits.deadline)
             .max_buf_size(LIMIT)
-            .serve_connection(io, service);
+            .serve_connection(io, service)
+            .with_upgrades();
         // An aborted answer may have to end a connection whose peer no
         // longer reads.
         killable(async move {
