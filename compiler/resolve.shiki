@@ -110,7 +110,7 @@ pub struct Alias { pub generics: Array[String], pub target: TypeExpr, pub home: 
 // A built-in method: the receiver pattern and the signature.
 pub struct Builtin { pub receiver: Ty, pub signature: Ty }
 
-// ADR 0391. A trait impl by its module and its place among the impls there.
+// ADR 0393. A trait impl by its module and its place among the impls there.
 pub struct ImplId { pub home: Int, pub index: Int }
 
 // What an impl declares: the trait with its type arguments and the pattern of
@@ -133,7 +133,7 @@ pub struct Choice { pub info: ImplInfo, pub values: Array[Ty], pub open: Bool }
 // The implementation that a call or a static use of a trait means: the impl
 // with a type for each of its parameters, or no impl where a bound of a type
 // parameter provides the trait. Core instantiates the types and, without an
-// impl, selects one for the closed receiver (ADR 0391).
+// impl, selects one for the closed receiver (ADR 0393).
 pub struct Selection {
   pub id: Option[ImplId],
   pub interface: String,
@@ -2711,7 +2711,7 @@ fn written(t: TypeExpr) -> String {
 }
 
 // Whether the receiver is a pattern other than the type applied to the
-// parameters of the impl, in order (ADR 0391).
+// parameters of the impl, in order (ADR 0393).
 pub fn specialized(i: ast.Impl) -> Bool {
   let args = arguments(i.target)
   if i.interface == None || args.is_empty() {
@@ -2964,7 +2964,7 @@ fn operands(g: Globals, info: ImplInfo) -> Array[Ty] {
 }
 
 // An impl must not apply to a type that another impl of the trait covers. The
-// bounds of an impl do not count, and no impl takes priority (ADR 0391).
+// bounds of an impl do not count, and no impl takes priority (ADR 0393).
 fn overlap(g: Globals, m: Int, index: Int, known: Map[String, Array[ImplInfo]]) -> Result[Unit, Problem] {
   let info = match describe(g, m, index) { Ok(info) => info, Err(_) => return Ok(()) }
   let md = g.modules[m]
@@ -2997,7 +2997,7 @@ fn overlap(g: Globals, m: Int, index: Int, known: Map[String, Array[ImplInfo]]) 
       return Err(problem("SHK-T007", site, "duplicate trait implementation"))
     }
     let shown = fn(i: ImplInfo) { (if i.generics.is_empty() { "" } else { "impl[" + i.generics.iter().map(fn(n: String) { n.replace("$", "const ") }).collect().join(", ") + "] for " }) + types.show(i.receiver) }
-    return Err(problem("SHK-T007", site, conflict(info.interface, shown(info) + " overlaps " + shown(other) + "; no implementation takes priority over another (ADR 0391)")))
+    return Err(problem("SHK-T007", site, conflict(info.interface, shown(info) + " overlaps " + shown(other) + "; no implementation takes priority over another (ADR 0393)")))
   }
   Ok(())
 }
@@ -3059,7 +3059,7 @@ fn mentions_own(g: Globals, m: Int, t: Ty) -> Bool {
 
 // The orphan rule (ADR 0174). The trait or the type belongs to the module of
 // the impl. A specialized receiver also counts the types in its arguments:
-// `impl Show for Box[Local]` (ADR 0391).
+// `impl Show for Box[Local]` (ADR 0393).
 fn orphan(g: Globals, m: Int, info: ImplInfo) -> Result[Unit, Problem] {
   let md = g.modules[m]
   let site = at(md.file, info.source.target.span)
@@ -3145,7 +3145,7 @@ fn shown_bound(b: (String, Array[Ty])) -> String {
 }
 
 // A caller knows the bounds that the trait declares, so a method of an impl
-// must not need more (ADR 0391). `names` and `values` give Self and the type
+// must not need more (ADR 0393). `names` and `values` give Self and the type
 // parameters of the trait their types in the impl.
 fn method_bounds(g: Globals, m: Int, i: ast.Impl, home: Int, req: ast.Prototype, f: ast.Function, names: Array[String], values: Array[Ty]) -> Result[Unit, Problem] {
   let outer = generic_names(i.generics)
@@ -3162,7 +3162,7 @@ fn method_bounds(g: Globals, m: Int, i: ast.Impl, home: Int, req: ast.Prototype,
     for b in implied(g, m, actual_names, given, param)? {
       if known.contains(b) { continue }
       let declared = known.iter().map(shown_bound).collect().join(" + ")
-      return Err(problem("SHK-T007", site, "method '" + req.name.text + "' requires " + param + ": " + shown_bound(b) + ", but the trait declares " + (if declared == "" { "no bound on " + param } else { param + ": " + declared }) + "; an implementation must not require more than the trait (ADR 0391)"))
+      return Err(problem("SHK-T007", site, "method '" + req.name.text + "' requires " + param + ": " + shown_bound(b) + ", but the trait declares " + (if declared == "" { "no bound on " + param } else { param + ": " + declared }) + "; an implementation must not require more than the trait (ADR 0393)"))
     }
   }
   for p in f.signature.generics {
@@ -3177,7 +3177,7 @@ fn method_bounds(g: Globals, m: Int, i: ast.Impl, home: Int, req: ast.Prototype,
         }
       }
       if !found {
-        return Err(problem("SHK-T007", site, "method '" + req.name.text + "' requires " + p.name.text + "." + eq.item.text.replace("@", "") + " = " + types.show(ty) + ", which the trait does not declare; an implementation must not require more than the trait (ADR 0391)"))
+        return Err(problem("SHK-T007", site, "method '" + req.name.text + "' requires " + p.name.text + "." + eq.item.text.replace("@", "") + " = " + types.show(ty) + ", which the trait does not declare; an implementation must not require more than the trait (ADR 0393)"))
       }
     }
   }

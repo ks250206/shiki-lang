@@ -2,8 +2,8 @@
 
 - **状態** 採択
 - **日付** 2026-12-25
-- **対象** [#724](https://github.com/ks250206/shiki-lang/issues/724)（Phase 17.2d、F4、親 Epic #717）。前提は [ADR 0391](0391-trait-orthogonalization.md)（#723）。Stage 2（`compiler/` の `ast`、`types`、`parser`、`resolve`、`infer`、`shapes`、`hir`、`lower`、`upcast`、`incremental`、`stage2_req`）と CLI 入口（`crates/shiki-cli/src/stage2_detect.rs`）。
-- **更新する決定** [ADR 0322](0322-trait-object-supertrait-upcasting.md) の「Closed trait instances」（同じファイルのトレイトを字句で具体化する方式）、[ADR 0391](0391-trait-orthogonalization.md) の「影響」にある `dyn Holder[Int]` と `H: Holder[T]` の併用の制限、[ADR 0371](0371-wasm-static-codecs.md) の書き換えの一覧（1 番目がなくなる）。
+- **対象** [#724](https://github.com/ks250206/shiki-lang/issues/724)（Phase 17.2d、F4、親 Epic #717）。前提は [ADR 0393](0393-trait-orthogonalization.md)（#723）。Stage 2（`compiler/` の `ast`、`types`、`parser`、`resolve`、`infer`、`shapes`、`hir`、`lower`、`upcast`、`incremental`、`stage2_req`）と CLI 入口（`crates/shiki-cli/src/stage2_detect.rs`）。
+- **更新する決定** [ADR 0322](0322-trait-object-supertrait-upcasting.md) の「Closed trait instances」（同じファイルのトレイトを字句で具体化する方式）、[ADR 0393](0393-trait-orthogonalization.md) の「影響」にある `dyn Holder[Int]` と `H: Holder[T]` の併用の制限、[ADR 0371](0371-wasm-static-codecs.md) の書き換えの一覧（1 番目がなくなる）。
 
 ## 背景
 
@@ -43,7 +43,7 @@
 - `shapes.collect` が、プログラムに現れる閉じた `dyn` と、その親トレイトを集める。HIR では、宣言したトレイトの後に、具体化ごとのトレイトを `Conv[Int]` という名前で加える。
 - Core IR の形は変えない。`Ty.Dyn(id, [])`、`Op.MakeDyn`、`Callee.Dyn` は、具体化したトレイトの ID を引数なしで持つ。`verify.shiki`、Native Core、WasmGC、JS Core からは、型引数のない普通のトレイトに見える。
 - スロットの順番は、型引数のないトレイトと同じく宣言の順である。宣言したトレイトの ID は変わらない。
-- スロットに入れる関数は、ADR 0391 の選択（`ImplId` と `impl` の型引数）から決める。`impl[T] Get[T] for Box[T]` のような実装も、別のモジュールの既定の実装も入れられる。
+- スロットに入れる関数は、ADR 0393 の選択（`ImplId` と `impl` の型引数）から決める。`impl[T] Get[T] for Box[T]` のような実装も、別のモジュールの既定の実装も入れられる。
 - 具体化が具体化を生み続ける場合（`trait A[T] { fn n(self: Self) -> dyn A[Array[T]] }`）は、1,024 個か、1 つの型の大きさ 256 を超えたところで `SHK-B001` とする。関数の具体化と同じく低下での検査なので、`shiki check` は報告しない。
 
 ### 4. 変換の中継

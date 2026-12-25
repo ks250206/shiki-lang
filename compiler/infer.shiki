@@ -77,7 +77,7 @@ pub struct St {
   pub messages: Array[(Span, Ty, String)],
   pub coercions: Map[Int, (Loc, Ty, Ty)],
   // The uses of traits in this function, whose types can still be open, and
-  // the selections of all functions so far (ADR 0391).
+  // the selections of all functions so far (ADR 0393).
   pub uses: Array[Use],
   pub selections: Map[Int, (Loc, resolve.Selection)],
   // The bounds that the type arguments of calls must meet, once inferred.
@@ -3239,7 +3239,7 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
               let fitting = special.iter().filter(fn(info: resolve.ImplInfo) { special.len() == 1 || hint.is_some_and(fn(t: Ty) { types.overlapping([resolve.method_of(st.g, info, n.text).unwrap().result], info.generics, [res(st, t)], []) }) }).collect()
               if fitting.len() != 1 {
                 let calls = special.iter().map(fn(info: resolve.ImplInfo) { types.show(info.receiver) + "." + n.text + "(...)" }).collect().sorted().join(" or ")
-                return Err(fail(st, n.span, "SHK-T007", "ambiguous function '" + n.text + "' of " + display(owner.text) + "; call it as " + calls + " (ADR 0391)"))
+                return Err(fail(st, n.span, "SHK-T007", "ambiguous function '" + n.text + "' of " + display(owner.text) + "; call it as " + calls + " (ADR 0393)"))
               }
               let info = fitting[0]
               let mut next = st
@@ -3392,7 +3392,7 @@ fn possible(st: St, c: resolve.Choice) -> Bool {
 }
 
 // The type must meet the bounds of the impl that a use of a trait selects:
-// a method, an inherited default, an operator or a conversion (ADR 0391).
+// a method, an inherited default, an operator or a conversion (ADR 0393).
 fn owed(st: St, at: Span, c: resolve.Choice, receiver: Ty) -> St {
   if c.open {
     return St { demands: st.demands.push((at, receiver, c.info.interface, [])), ..st }
@@ -3402,7 +3402,7 @@ fn owed(st: St, at: Span, c: resolve.Choice, receiver: Ty) -> St {
 }
 
 // The bounds that the trait declares for the type parameters of a method hold
-// at every call, even where the selected impl needs less (ADR 0391). `actuals`
+// at every call, even where the selected impl needs less (ADR 0393). `actuals`
 // are the types of the impl's method, whose last ones are the method's own.
 fn promised(st: St, at: Span, c: resolve.Choice, receiver: Ty, member: String, actuals: Array[Ty]) -> St {
   for (home, tr) in resolve.traits(st.g, c.info.interface) {
@@ -3945,7 +3945,7 @@ fn trait_method(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], wanted: Optio
         }
         if variants.len() > 1 && tr.generics.is_empty() {
           let found = variants.iter().map(fn(v: (String, Option[FnSig], Ty, resolve.Choice)) { types.show(v.3.info.receiver) }).collect().sorted()
-          return Err(fail(st, n.span, "SHK-T007", format("ambiguous method '{}' on {}: the implementations of {} for {} all match; add a type annotation (ADR 0391)", n.text, types.show(t), name, found.join(" and "))))
+          return Err(fail(st, n.span, "SHK-T007", format("ambiguous method '{}' on {}: the implementations of {} for {} all match; add a type annotation (ADR 0393)", n.text, types.show(t), name, found.join(" and "))))
         }
         if variants.len() > 1 {
           let mut fitting = variants.iter().filter(fn(v: (String, Option[FnSig], Ty, resolve.Choice)) { hint == Some(v.2) }).collect()
@@ -7287,7 +7287,7 @@ fn c_signature(sig: FnSig) -> Bool {
 }
 
 // The arguments that a bound or an impl gives a trait must meet the bounds of
-// the trait's own type parameters (ADR 0391).
+// the trait's own type parameters (ADR 0393).
 fn trait_parameters(st: St, written: TypeExpr) -> Result[Unit, Problem] {
   let name = resolve.canonical(st.g, st.m, resolve.head(written))
   let args = resolve.arguments(written)
@@ -7315,7 +7315,7 @@ fn instance_bounds(st: St, name: String, values: Array[Ty], at: Array[Span]) -> 
         let mut given: Array[Ty] = []
         for a in resolve.arguments(b) { given = given.push(types.substitute(resolve.lower(st.g, home, names, a)?, names, values)) }
         if !fixed_operator(values[i], bound) && !meets(st, values[i], bound, given) {
-          return Err(fail(st, at[i], "SHK-T007", types.show(values[i]) + " does not implement " + shown_trait(bound, given) + ", which " + shown_trait(name, []) + " requires of its type parameter " + p.name.text + " (ADR 0391)"))
+          return Err(fail(st, at[i], "SHK-T007", types.show(values[i]) + " does not implement " + shown_trait(bound, given) + ", which " + shown_trait(name, []) + " requires of its type parameter " + p.name.text + " (ADR 0393)"))
         }
       }
     }
@@ -7437,7 +7437,7 @@ fn declared_objects(st: St) -> Result[Unit, Problem] {
 }
 
 // An impl of a trait needs its supertraits for every type it covers: the
-// parent's impl must hold under the bounds of this one (ADR 0391).
+// parent's impl must hold under the bounds of this one (ADR 0393).
 fn supertraits(st: St, i: ast.Impl, written: TypeExpr) -> Result[Unit, Problem] {
   let name = resolve.canonical(st.g, st.m, resolve.head(written))
   for (home, tr) in resolve.traits(st.g, name) {
@@ -7579,7 +7579,7 @@ fn blank(g: Globals, lenient: Bool, affine: moves.Rules) -> St {
 }
 
 // Whether the type of a closed choice meets the bounds of its impl. Code that
-// gives any type a text asks this before it calls a `Display` impl (ADR 0391).
+// gives any type a text asks this before it calls a `Display` impl (ADR 0393).
 pub fn holds(g: Globals, c: resolve.Choice) -> Bool {
   let i = c.info.source
   all_bounds(i.generics, i.bounds).is_empty() || satisfied(blank(g, false, moves.none()), c)

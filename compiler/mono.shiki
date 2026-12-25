@@ -182,7 +182,7 @@ fn associated(p: hir.Package, t: Ty, item: String) -> Option[Ty] {
 
 // A selection of the checker in one instance of the function that makes it:
 // the method with its leading type arguments. A bound names no impl, so the
-// closed receiver decides; coherence leaves at most one (ADR 0391).
+// closed receiver decides; coherence leaves at most one (ADR 0393).
 pub fn selected(p: hir.Package, chosen: resolve.Selection, member: String, names: Array[String], values: Array[Ty]) -> Option[(hir.Method, Array[Ty])] {
   let closed = fn(ts: Array[Ty]) { ts.iter().map(fn(t: Ty) { instantiate(p, t, names, values) }).collect() }
   let receiver = instantiate(p, chosen.receiver, names, values)

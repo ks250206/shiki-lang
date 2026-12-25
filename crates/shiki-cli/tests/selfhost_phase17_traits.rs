@@ -1,4 +1,4 @@
-//! Phase 17.2c trait orthogonalization (ADR 0391, #723):
+//! Phase 17.2c trait orthogonalization (ADR 0393, #723):
 //! - F1: bounds on the type parameters of traits and of their methods
 //! - F2: the impl that the checker selects is the one that every target runs
 //! - F3: impls for certain type arguments (`impl Tag for Box[Int]`), coherence

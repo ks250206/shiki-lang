@@ -3119,7 +3119,7 @@ fn target_arguments(p: Input, open: Int) -> Arguments {
 }
 
 // Whether the target of a trait impl at `at` is a pattern other than the type
-// applied to the parameters `declared` of the impl, in order (ADR 0391).
+// applied to the parameters `declared` of the impl, in order (ADR 0393).
 fn patterned(p: Input, declared: Array[TypeParam], at: Int) -> Bool {
   let open = if p.w[at] == "(" { at } else { path(p, at).pos }
   if p.w[open] != "[" && p.w[open] != "(" {
@@ -3242,7 +3242,7 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
         if names.contains(target) && !arguments.is_empty() {
           return impl_failure(p, at, end, "type parameter '" + target + "' cannot take type arguments")
         }
-        // The arguments of a trait impl are patterns (ADR 0391): any type, as
+        // The arguments of a trait impl are patterns (ADR 0393): any type, as
         // long as the receiver determines every type parameter of the impl.
         let determined = interface && !arguments.is_empty() && names.iter().all(fn(name: String) { p.w[target_from..<i].contains(name) })
         if !determined {

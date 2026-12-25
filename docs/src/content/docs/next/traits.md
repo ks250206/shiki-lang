@@ -526,7 +526,7 @@ true
 - メソッドを呼ぶ型が制約を満たさなければ、直接の呼び出しでも `T: Mapper` を通した呼び出しでも `SHK-T007` です。
 - `impl Holder[X] for P` と制約 `H: Holder[X]` では、`X` が `Eq` を実装していなければなりません。
 - 実装のメソッドは、トレイトより強い制約を要求できません。弱い制約や、制約のない型引数で実装することはできます。
-- この構文と次の[型引数ごとの実装](#型引数ごとにトレイトを実装する)は、配布版の Shiki CLI（Stage 2）だけが受け付けます。Stage 0 だけのビルドは `SHK-B002`、`shiki lint` や `--pipeline legacy` などの未対応の経路は `SHK-B001` で止まり、別の意味で実行することはありません（[ADR 0391](https://github.com/ks250206/shiki-lang/blob/main/specification/0391-trait-orthogonalization.md)）。
+- この構文と次の[型引数ごとの実装](#型引数ごとにトレイトを実装する)は、配布版の Shiki CLI（Stage 2）だけが受け付けます。Stage 0 だけのビルドは `SHK-B002`、`shiki lint` や `--pipeline legacy` などの未対応の経路は `SHK-B001` で止まり、別の意味で実行することはありません（[ADR 0393](https://github.com/ks250206/shiki-lang/blob/main/specification/0393-trait-orthogonalization.md)）。
 
 ## 特定の型引数だけにメソッドを定義する
 
@@ -589,7 +589,7 @@ abab
 - 1 つの型に合う実装は 1 つだけです。`impl[T] Tag for Box[T]` と `impl Tag for Box[Int]` のように両方に合う型があれば、書いた順や制約に関係なく `SHK-T007` です。より具体的な実装を優先する規則はありません。`Pair[A, Int]` と `Pair[B, String]` のように重ならない実装は並べて書けます。
 - 合う実装のない型（上の例の `Box[Bool]`）でメソッドを呼ぶか、制約に渡すと `SHK-T007` か `SHK-N001` です。
 - 孤児規則では、受け手の型引数にある自分のモジュールの型も数えます。他のモジュールの `Tag` と `Box` に対して、`impl Tag for Box[Local]` は書けますが、`impl Tag for Box[Int]` は書けません。
-- 受け手は型そのものの名前で書きます。型の別名には実装できません（[ADR 0391](https://github.com/ks250206/shiki-lang/blob/main/specification/0391-trait-orthogonalization.md)）。
+- 受け手は型そのものの名前で書きます。型の別名には実装できません（[ADR 0393](https://github.com/ks250206/shiki-lang/blob/main/specification/0393-trait-orthogonalization.md)）。
 
 ## 構造体の型引数に制約を付ける
 

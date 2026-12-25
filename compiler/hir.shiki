@@ -16,7 +16,7 @@ import ast
 // type parameters of the impl: `Conv[Int]` and `Conv[U8]` can have one Core
 // signature, so only the source types tell their methods apart.
 // A method of a trait impl has the id of the impl and the pattern of its
-// receiver over the type parameters `names` (ADR 0391). Without an id it is
+// receiver over the type parameters `names` (ADR 0393). Without an id it is
 // inherent or, if `owner` is empty, a default of its trait.
 pub struct Method {
   pub owner: String,
@@ -289,7 +289,7 @@ fn open_callbacks(f: resolve.FnSig) -> resolve.FnSig {
 
 fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: features.Features) -> Result[Package, resolve.Problem] {
   // A target can leave the member calls of ordinary programs to its other
-  // front end. A program that only Stage 2 accepts has no other (ADR 0391).
+  // front end. A program that only Stage 2 accepts has no other (ADR 0393).
   // `let f = fire[Int]` may name the effects of `fire` only by the written
   // type argument (ADR 0398), so every target lowers such a function value.
   let only = !chosen.language.members && (!c.g.groups.is_empty() || c.g.modules.iter().any(fn(m: resolve.Module) { stage2_req.program_reason(m.program) != "" }))

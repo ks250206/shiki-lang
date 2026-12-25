@@ -1490,7 +1490,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let cached = if replay { saved.split_once("\0").unwrap().1 } else { saved }
   // Core lowering types an expression by its span, so a body that several
   // types share needs a copy for each. The forms that only Stage 2 accepts
-  // (ADR 0391) need the copies on every target. There a blanket impl is
+  // (ADR 0393) need the copies on every target. There a blanket impl is
   // selected like any other, and needs none.
   let copied = native || pkg.stage2_reason != ""
   let pkg = if copied { instantiated(pkg) } else { pkg }

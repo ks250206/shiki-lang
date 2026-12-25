@@ -67,7 +67,7 @@ fn bounded(params: &[Vec<&TokenView<'_>>]) -> bool {
 }
 
 /// Bounds on the type parameters of a trait or of its methods, impls of a trait
-/// for certain type arguments (ADR 0391), and supertraits with type arguments
+/// for certain type arguments (ADR 0393), and supertraits with type arguments
 /// (ADR 0395). Stage 0 rejects each of them,
 /// so ordinary traits and impls never match. `at` is a `trait` or an `impl`.
 fn trait_requires_stage2(tokens: &[TokenView<'_>], at: usize) -> Option<&'static str> {
@@ -1313,10 +1313,10 @@ fn convert[T, X: Conv[T]](x: X) -> T {
         }
     }
 
-    /// The same cases as `trait_forms_of_adr_0391_need_stage_2` in
+    /// The same cases as `trait_forms_of_adr_0393_need_stage_2` in
     /// `compiler/stage2_req.shiki`.
     #[test]
-    fn trait_forms_of_adr_0391_need_stage_2() {
+    fn trait_forms_of_adr_0393_need_stage_2() {
         let head = "trait Tag { fn tag(self: Self) -> String }\nstruct Box[T] { v: T }\nstruct Pair[A, B] { a: A, b: B }\n";
         let body = " { fn tag(self: Self) -> String { \"\" } }\n";
         for ordinary in [
@@ -1381,7 +1381,7 @@ fn convert[T, X: Conv[T]](x: X) -> T {
 
     /// Whatever Stage 0 parses keeps its routing.
     #[test]
-    fn no_file_that_stage_0_parses_has_a_trait_form_of_adr_0391() {
+    fn no_file_that_stage_0_parses_has_a_trait_form_of_adr_0393() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut files = Vec::new();
         for dir in ["compiler", "examples", "crates"] {

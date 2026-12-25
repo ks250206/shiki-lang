@@ -277,7 +277,7 @@ fn decode_all(xs: Array[String], at: Int) -> Option[(Array[Ty], Int)] {
   Some((out, i))
 }
 
-// ADR 0391. An impl by its module and its place there. The key of a table
+// ADR 0393. An impl by its module and its place there. The key of a table
 // covers the interfaces of every module, so both stay valid.
 fn encode_selection(chosen: resolve.Selection) -> Array[String] {
   let id = match chosen.id { Some(id) => [id.home.to_string(), id.index.to_string()], None => ["-", "-"] }

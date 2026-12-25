@@ -80,7 +80,7 @@ fn bounded(words: Array[String], params: Array[Array[Int]]) -> Bool {
 }
 
 // Bounds on the type parameters of a trait or of its methods, and impls of a
-// trait for certain type arguments (ADR 0391), and supertraits with type
+// trait for certain type arguments (ADR 0393), and supertraits with type
 // arguments (ADR 0395). `at` is a `trait` or an `impl`.
 fn trait_reason(words: Array[String], kinds: Array[lexer.Kind], at: Int) -> String {
   let n = words.len()
@@ -584,7 +584,7 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
 }
 
 @test
-fn trait_forms_of_adr_0391_need_stage_2() {
+fn trait_forms_of_adr_0393_need_stage_2() {
   let of = fn(source: String) -> (String, String) {
     (lexical_reason(source), match parser.parse_with(source, []) { Ok(p) => program_reason(p), Err(_) => "syntax" })
   }

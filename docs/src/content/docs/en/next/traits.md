@@ -163,7 +163,7 @@ abab
 - **Orphan rule**: the trait or the type must be declared in the module of the impl. For a specialized receiver, the types among its arguments count as well: with `Tag` and `Box` from another module, `impl Tag for Box[Local]` is allowed and `impl Tag for Box[Int]` is not.
 - The receiver must name the type itself, not an alias of it.
 
-Only the distributed Shiki CLI (Stage 2) accepts these two forms. A build with Stage 0 alone stops with `SHK-B002`, and unsupported routes such as `shiki lint` or `--pipeline legacy` stop with `SHK-B001`; neither runs the program with another meaning. See [ADR 0391](https://github.com/ks250206/shiki-lang/blob/main/specification/0391-trait-orthogonalization.md).
+Only the distributed Shiki CLI (Stage 2) accepts these two forms. A build with Stage 0 alone stops with `SHK-B002`, and unsupported routes such as `shiki lint` or `--pipeline legacy` stop with `SHK-B001`; neither runs the program with another meaning. See [ADR 0393](https://github.com/ks250206/shiki-lang/blob/main/specification/0393-trait-orthogonalization.md).
 
 ## Objects of a Generic Trait
 

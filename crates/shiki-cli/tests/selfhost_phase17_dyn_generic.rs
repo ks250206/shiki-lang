@@ -222,7 +222,7 @@ fn main() effects { Console } {
     case.prints("alias and selected name", &renamed, expected);
 }
 
-/// ADR 0391 could not tell `dyn Holder[Int]` from the bound `H: Holder[T]`
+/// ADR 0393 could not tell `dyn Holder[Int]` from the bound `H: Holder[T]`
 /// in one module.
 #[test]
 fn an_object_and_a_bound_share_a_trait_in_one_module() {

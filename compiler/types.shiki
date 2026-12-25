@@ -824,7 +824,7 @@ pub fn head(t: Ty) -> String {
 // listed. It narrows a search; only `matched` decides whether an impl applies.
 pub fn constructor(t: Ty) -> String { match t { Ty.TyNamed(q, _) => q, _ => head(t) } }
 
-// Match the pattern of an impl against a type (ADR 0391). `names` are the type
+// Match the pattern of an impl against a type (ADR 0393). `names` are the type
 // parameters of the impl; the parameters of `actual` stand for themselves.
 // `env` gives the types they have so far. The flag is set when an inference
 // variable leaves the answer open.

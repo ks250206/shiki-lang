@@ -457,7 +457,7 @@ match fmt.format_source(s) {
                 "Type 8 12\nPrimary 25 27\nBlock 23 28\n\
                 Primary 14 28\nType 33 37\nPrimary 39 41\nBlock 37 42\nFunction 0 42\nProgram 0 42\nok\n"
             }
-            // ADR 0391 accepts bounds on trait and trait method parameters and
+            // ADR 0393 accepts bounds on trait and trait method parameters and
             // concrete types in the target of a trait implementation.
             "impl X for Y[1 + ] {}" => {
                 "Error 0 21\nProgram 0 21\n\
