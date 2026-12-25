@@ -16,6 +16,12 @@ mod crypto;
 mod exact;
 #[cfg(feature = "formats")]
 mod formats;
+#[cfg(any(
+    feature = "exact",
+    all(feature = "science", any(target_family = "wasm", test))
+))]
+#[path = "../../shiki-interpreter/src/standard/interval_math.rs"]
+pub(crate) mod interval_math;
 #[cfg(feature = "pattern")]
 mod pattern;
 #[cfg(feature = "raster")]

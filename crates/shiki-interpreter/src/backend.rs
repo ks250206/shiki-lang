@@ -841,6 +841,14 @@ fn runtime_source(modules: &Modules) -> String {
             if *name == "cnn" {
                 writeln!(out, "mod onnx {{\n{}\n}}", include_str!("standard/onnx.rs")).unwrap();
             }
+            if *name == "exact" {
+                writeln!(
+                    out,
+                    "mod interval_math {{\n{}\n}}",
+                    include_str!("standard/interval_math.rs")
+                )
+                .unwrap();
+            }
             let body = match *name {
                 "cnn" => include_str!("standard/cnn.rs"),
                 "formats" => include_str!("standard/formats.rs"),

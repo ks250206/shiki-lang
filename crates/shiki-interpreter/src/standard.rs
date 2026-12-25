@@ -16,6 +16,7 @@ pub(crate) mod exact;
 mod formats;
 mod hdf5;
 mod inference;
+mod interval_math;
 mod netcdf;
 mod onnx;
 mod parquet;
@@ -426,7 +427,11 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Decimal.div" | "BigFloat.add" | "BigFloat.sub" | "BigFloat.mul" | "BigFloat.div" => {
             (vec![Str, Str, Int, Str], Str)
         }
-        "Interval.new" => (vec![F64, F64], interval()),
+        "Interval.new" | "Interval.sqr" | "Interval.sqrt" | "Interval.exp" | "Interval.ln"
+        | "Interval.sin" | "Interval.cos" | "Interval.atan" | "Interval.sinh" | "Interval.cosh" => {
+            (vec![F64, F64], interval())
+        }
+        "Interval.powi" => (vec![F64, F64, Int], interval()),
         "Interval.add" | "Interval.sub" | "Interval.mul" | "Interval.div" => {
             (vec![F64, F64, F64, F64], interval())
         }

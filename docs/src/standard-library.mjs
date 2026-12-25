@@ -92,7 +92,7 @@ const descriptions = {
   battery: ['eis', '非推奨。Edition 2026 では維持します。新規コードでは shiki-ext/matlib の matlib.battery を使ってください。不等間隔の電流・電圧の測定値から充電量、放電量、入出力エネルギーを求めます。'],
   eis: ['eis', '非推奨。Edition 2026 では維持します。新規コードでは shiki-ext/matlib の matlib.eis を使ってください。単位付きのインピーダンス、Nyquist・Bode データと等価回路の推定。残差や標準誤差も取得できます。'],
   env: ['standard', '環境変数の読み取りと許可された変数の一覧。許可した名前が未設定なら Ok(None)、許可がなければ Err です。'],
-  exact: ['standard', '多倍長整数、有理数、十進数、高精度浮動小数点数と区間演算。多倍長整数・有理数・十進数は演算子で計算し、数として表示します。丸め方は Rounding で選びます。'],
+  exact: ['standard', '多倍長整数、有理数、十進数、高精度浮動小数点数と区間演算（四則・初等関数 sqrt/exp/ln/sin/cos/atan/sinh/cosh/powi/sqr の外向き丸め包含と neg/abs/hull/intersect/overlaps/subset_of）。多倍長整数・有理数・十進数は演算子で計算し、数として表示します。丸め方は Rounding で選びます。'],
   hash: ['crypto', 'SHA-2、SHA-3、BLAKE3、xxHash、SipHash と互換性専用の MD5・SHA-1。方式を選ぶ digest、逐次処理の Hasher、HMAC も使えます。'],
   hdf5: ['scientific-formats', 'Python なしの HDF5 読み込み。グループ・データセット・属性の一覧と、数値・文字列データセットの読み出し（gzip・shuffle）。等間隔の信号の保存だけは、許可した Python と h5py を使います。'],
   i18n: ['localization', 'ロケールの選択、複数形を含む翻訳、数値・通貨・日時の地域別表示。'],

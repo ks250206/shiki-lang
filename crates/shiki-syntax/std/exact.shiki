@@ -352,4 +352,102 @@ impl Interval {
   pub fn div(self: Self, other: Self) -> Result[Self, String] {
     unpack(Interval.div(self.low, self.high, other.low, other.high))
   }
+
+  /// Negate the interval: `[-upper, -lower]`.
+  pub fn neg(self: Self) -> Self {
+    let lo = if self.high == 0.0 { 0.0 } else { -self.high }
+    let hi = if self.low == 0.0 { 0.0 } else { -self.low }
+    Interval { low: lo, high: hi }
+  }
+
+  /// Tight enclosure of `|x|` for `x` in `self`.
+  pub fn abs(self: Self) -> Self {
+    if self.low >= 0.0 {
+      self
+    } else if self.high <= 0.0 {
+      self.neg()
+    } else {
+      let a = -self.low
+      let hi = if a > self.high { a } else { self.high }
+      Interval { low: 0.0, high: hi }
+    }
+  }
+
+  /// Dependency-aware tight enclosure of `x^2` (guarantees lower bound `0.0` when `0` is inside).
+  pub fn sqr(self: Self) -> Result[Self, String] {
+    unpack(Interval.sqr(self.low, self.high))
+  }
+
+  /// Smallest interval containing both `self` and `other`.
+  pub fn hull(self: Self, other: Self) -> Self {
+    let lo = if self.low < other.low { self.low } else { other.low }
+    let hi = if self.high > other.high { self.high } else { other.high }
+    Interval { low: lo, high: hi }
+  }
+
+  /// Intersection of two intervals, or `None` if disjoint.
+  pub fn intersect(self: Self, other: Self) -> Option[Self] {
+    let lo = if self.low > other.low { self.low } else { other.low }
+    let hi = if self.high < other.high { self.high } else { other.high }
+    if lo <= hi {
+      Some(Interval { low: lo, high: hi })
+    } else {
+      None
+    }
+  }
+
+  /// Whether `self` and `other` share at least one point.
+  pub fn overlaps(self: Self, other: Self) -> Bool {
+    self.low <= other.high && other.low <= self.high
+  }
+
+  /// Whether every point of `self` lies inside `other`.
+  pub fn subset_of(self: Self, other: Self) -> Bool {
+    other.low <= self.low && self.high <= other.high
+  }
+
+  /// Outward-rounded enclosure of `sqrt(x)`. Fails when `lower < 0`.
+  pub fn sqrt(self: Self) -> Result[Self, String] {
+    unpack(Interval.sqrt(self.low, self.high))
+  }
+
+  /// Outward-rounded enclosure of `exp(x)`. Fails on upper overflow.
+  pub fn exp(self: Self) -> Result[Self, String] {
+    unpack(Interval.exp(self.low, self.high))
+  }
+
+  /// Outward-rounded enclosure of `ln(x)`. Fails when `lower <= 0`.
+  pub fn ln(self: Self) -> Result[Self, String] {
+    unpack(Interval.ln(self.low, self.high))
+  }
+
+  /// Outward-rounded enclosure of `sin(x)` with high-precision pi reduction and extrema.
+  pub fn sin(self: Self) -> Result[Self, String] {
+    unpack(Interval.sin(self.low, self.high))
+  }
+
+  /// Outward-rounded enclosure of `cos(x)` with high-precision pi reduction and extrema.
+  pub fn cos(self: Self) -> Result[Self, String] {
+    unpack(Interval.cos(self.low, self.high))
+  }
+
+  /// Outward-rounded enclosure of `atan(x)`.
+  pub fn atan(self: Self) -> Result[Self, String] {
+    unpack(Interval.atan(self.low, self.high))
+  }
+
+  /// Outward-rounded enclosure of `sinh(x)`. Fails on overflow.
+  pub fn sinh(self: Self) -> Result[Self, String] {
+    unpack(Interval.sinh(self.low, self.high))
+  }
+
+  /// Outward-rounded enclosure of `cosh(x)` (lower bound `1.0` when straddling `0`). Fails on overflow.
+  pub fn cosh(self: Self) -> Result[Self, String] {
+    unpack(Interval.cosh(self.low, self.high))
+  }
+
+  /// Outward-rounded enclosure of `x^n` for integer `n`.
+  pub fn powi(self: Self, n: Int) -> Result[Self, String] {
+    unpack(Interval.powi(self.low, self.high, n))
+  }
 }

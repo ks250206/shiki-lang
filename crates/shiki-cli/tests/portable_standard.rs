@@ -1658,6 +1658,13 @@ fn jwt_providers_match_the_interpreter() {
     check_provider_fixture(include_str!("fixtures/jwt.shiki"));
 }
 
+#[test]
+fn interval_elementary_matches_the_interpreter() {
+    check_provider_fixture(include_str!(
+        "fixtures/wasm_compute/interval_elementary.shiki"
+    ));
+}
+
 fn check_provider_fixture(source: &str) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("providers.shiki");
