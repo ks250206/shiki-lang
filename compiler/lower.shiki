@@ -2077,7 +2077,7 @@ struct Chain {
   stages: Array[Stage],
 }
 
-struct Sink { name: String, at: ir.Span, call: Callback, slot: Int, stop: Int, dest: Int, ids: Array[Int], pattern: Int, body: Int, label: String, ty: Ty }
+struct Sink { name: String, at: ir.Span, call: Callback, slot: Int, flag: Int, stop: Int, dest: Int, ids: Array[Int], pattern: Int, body: Int, label: String, ty: Ty, item: types.Ty }
 
 const HIDDEN: Int = -9
 
@@ -2499,13 +2499,90 @@ fn fusible(cx: Context, id: Int, roots: Array[Int]) -> Bool {
   traversable(cx, id)
 }
 
-// Terminals that consume a traversal. `sum`, `min` and `max` are not fused:
-// they call the basic prelude (ADR 0362).
+fn numeric_fusible(cx: Context, item: types.Ty) -> Bool {
+  match item {
+    types.Ty.TyInt | types.Ty.TyF64 => true,
+    types.Ty.TyNarrow(w) => w == "F32" || cx.p.table.fixed || cx.p.table.native.numbers,
+    types.Ty.TyFixed(_) => cx.p.table.fixed || carried_width(cx, item).is_some() || is_u64(cx, item) && has_basic(cx),
+    _ => false,
+  }
+}
+
+fn direct_order(cx: Context, item: types.Ty) -> Bool {
+  match item {
+    types.Ty.TyInt | types.Ty.TyChar => true,
+    types.Ty.TyFixed(_) => carried_width(cx, item).is_some(),
+    _ => false,
+  }
+}
+
+fn scalar_zero(s: State, at: ir.Span, ty: Ty) -> Option[(State, Int)] {
+  match ty {
+    Ty.Int => Some(cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))),
+    Ty.F64 => Some(cfg.emit(s, at, Ty.F64, Op.Literal(Literal.F64(0)))),
+    Ty.F32 => {
+      let (s, zero) = cfg.emit(s, at, Ty.F64, Op.Literal(Literal.F64(0)))
+      Some(cfg.emit(s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [zero])))
+    },
+    Ty.Bool => Some(cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(false)))),
+    Ty.Char => Some(cfg.emit(s, at, Ty.Char, Op.Literal(Literal.Char(0)))),
+    Ty.Unit => Some(cfg.emit(s, at, Ty.Unit, Op.Literal(Literal.Unit))),
+    _ => None,
+  }
+}
+
+fn numeric_init(cx: Context, s: State, at: ir.Span, item: types.Ty, sum: Bool) -> Out {
+  match item {
+    types.Ty.TyInt => Ok(number(s, at, if sum { 0 } else { 1 })),
+    types.Ty.TyF64 => literal(s, at, lexer.Literal.Float(if sum { 0.0 } else { 1.0 })),
+    types.Ty.TyNarrow("F32") => literal(s, at, lexer.Literal.Narrow("F32", if sum { 0.0 } else { 1.0 })),
+    types.Ty.TyNarrow(_) => literal(s, at, lexer.Literal.Float(if sum { 0.0 } else { 1.0 })),
+    types.Ty.TyFixed(w) if cx.p.table.fixed => library_number(cx, s, at, w, if sum { "0" } else { "1" }),
+    types.Ty.TyFixed(_) if carried_width(cx, item).is_some() => Ok(number(s, at, if sum { 0 } else { 1 })),
+    _ if is_u64(cx, item) => u64_literal(cx, s, at, if sum { "0" } else { "1" }),
+    _ => Err(hir.reject(at, if sum { "sum" } else { "product" })),
+  }
+}
+
+fn numeric_step(cx: Context, s: State, at: ir.Span, item: types.Ty, ty: Ty, sum: Bool, acc: Int, x: Int) -> Out {
+  match item {
+    types.Ty.TyInt => emit(cx, s, at, Ty.Int, if sum { Op.CheckedAdd(acc, x) } else { Op.CheckedMul(acc, x) }),
+    types.Ty.TyF64 => emit(cx, s, at, Ty.F64, Op.Intrinsic(if sum { "f64.add" } else { "f64.mul" }, [acc, x])),
+    types.Ty.TyNarrow(w) => {
+      let (s, raw) = emit(cx, s, at, Ty.F64, Op.Intrinsic(if sum { "f64.add" } else { "f64.mul" }, [acc, x]))?
+      emit(cx, s, at, ty, Op.Intrinsic("f64.to_" + w.to_lower(), [raw]))
+    },
+    types.Ty.TyFixed(w) if cx.p.table.fixed => {
+      if w == "I64" {
+        return emit(cx, s, at, ty, if sum { Op.CheckedAdd(acc, x) } else { Op.CheckedMul(acc, x) })
+      }
+      emit(cx, s, at, ty, Op.Intrinsic("component." + w + "." + (if sum { "+" } else { "*" }), [acc, x]))
+    },
+    types.Ty.TyFixed(w) if carried_width(cx, item).is_some() => {
+      let (lo, hi, _) = shapes.limits(w).unwrap()
+      let (s, raw) = emit(cx, s, at, Ty.Int, if sum { Op.CheckedAdd(acc, x) } else { Op.CheckedMul(acc, x) })?
+      let (s, hi_v) = number(s, at, hi)
+      let (s, high) = cfg.emit(s, at, Ty.Bool, Op.Compare("gt", raw, hi_v))
+      let s = trap_if(cx, s, at, high, "SHK-R001", "integer overflow")?
+      if lo < 0 {
+        let (s, lo_v) = number(s, at, lo)
+        let (s, low) = cfg.emit(s, at, Ty.Bool, Op.Compare("lt", raw, lo_v))
+        let s = trap_if(cx, s, at, low, "SHK-R001", "integer overflow")?
+        return Ok((s, raw))
+      }
+      Ok((s, raw))
+    },
+    _ if is_u64(cx, item) => u64_call(cx, s, at, if sum { "add" } else { "mul" }, [item, item], [acc, x], item),
+    _ => Err(hir.reject(at, if sum { "sum" } else { "product" })),
+  }
+}
+
+// Terminals that consume a traversal in a single loop (ADR 0282, ADR 0362, #759).
 fn terminal(cx: Context, id: Int, name: ast.Name, c: Array[Int]) -> Bool {
   let args = match name.text {
-    "collect" | "count" | "first" => 1,
-    "any" | "all" | "find" | "find_map" | "position" | "for_each" => 2,
-    "fold" => 3,
+    "collect" | "count" | "first" | "sum" | "product" | "min" | "max" => 1,
+    "any" | "all" | "find" | "find_map" | "position" | "for_each" | "reduce" | "try_for_each" | "min_by" | "max_by" => 2,
+    "fold" | "try_fold" => 3,
     _ => return false,
   }
   if c.len() != args || cx.p.defs.contains_key(hir.key(hir.span(cx.file, name.span))) || bound_trait(cx, c[0], name.text) != "" {
@@ -2514,6 +2591,15 @@ fn terminal(cx: Context, id: Int, name: ast.Name, c: Array[Int]) -> Bool {
   let item = match inferred(cx, c[0]) { Ok(types.Ty.TyIter(item)) => item, _ => return false }
   if name.text == "collect" && !typed(cx, id, types.Ty.TyArray(item)) {
     return false
+  }
+  if (name.text == "sum" || name.text == "product") && (!numeric_fusible(cx, item) || !typed(cx, id, item)) {
+    return false
+  }
+  if name.text == "try_fold" || name.text == "try_for_each" {
+    match inferred(cx, id) { Ok(types.Ty.TyResult(_, _)) => (), _ => return false }
+  }
+  if ["reduce", "min", "max", "min_by", "max_by"].contains(name.text) {
+    match inferred(cx, id) { Ok(types.Ty.TyOption(_)) => (), _ => return false }
   }
   fusible(cx, c[0], c)
 }
@@ -2979,6 +3065,84 @@ fn bind_pattern(cx: Context, initial: State, id: Int, item: Item) -> Result[Stat
 // A terminal that ends early jumps past the loop with its result.
 fn finish_with(s: State, sink: Sink, v: Int) -> State { cfg.finish(s, sink.at, Exit.Jump(cfg.edge(s, sink.dest, [v], sink.ids))) }
 
+fn consume_reduce(cx: Context, initial: State, item: Item, sink: Sink) -> Result[State, Problem] {
+  let at = sink.at
+  let elem_ty = match sink.ty { Ty.Adt(_, ts) if ts.len() == 1 => ts[0], _ => item_ty(item) }
+  let mut merge_ids = cfg.carried(initial)
+  if !merge_ids.contains(sink.slot) { merge_ids = merge_ids.push(sink.slot) }
+  if sink.flag >= 0 && !merge_ids.contains(sink.flag) { merge_ids = merge_ids.push(sink.flag) }
+  let first = initial.blocks.len()
+  let next = first + 1
+  let merge = next + 1
+  let split = if sink.flag >= 0 {
+    let s = cfg.join(cfg.block(cfg.block(initial, at, []), at, []), at, None, merge_ids)
+    cfg.finish(s, at, Exit.Branch(s.locals[sink.flag].value, cfg.plain(next), cfg.plain(first)))
+  } else {
+    let s = cfg.join(cfg.join(cfg.block(initial, at, []), at, Some(elem_ty), []), at, None, merge_ids)
+    let cases = [ir.SwitchCase { variant: 0, edge: cfg.plain(first) }, ir.SwitchCase { variant: 1, edge: cfg.plain(next) }]
+    cfg.finish(s, at, Exit.Switch(s.locals[sink.slot].value, cases, None))
+  }
+  let (s1, v1) = solid(cx, State { current: first, ..split }, at, item)?
+  let s1 = if sink.flag >= 0 {
+    let (s1, yes) = cfg.emit(s1, at, Ty.Bool, Op.Literal(Literal.Bool(true)))
+    store(store(s1, sink.slot, v1), sink.flag, yes)
+  } else {
+    let (s1, some) = emit(cx, s1, at, sink.ty, Op.Variant(1, [v1]))?
+    store(s1, sink.slot, some)
+  }
+  let s1 = cfg.finish(s1, at, Exit.Jump(cfg.edge(s1, merge, [], merge_ids)))
+  let mut s2 = State { current: next, locals: split.locals, ..s1 }
+  let prev = if sink.flag >= 0 { s2.locals[sink.slot].value } else { s2.blocks[next].params[0].id }
+  if sink.name == "reduce" {
+    let (next_s, input) = settle(cx, s2, at, sink.call, 1, item)?
+    let (next_s, v) = call(cx, next_s, at, sink.call, [Item.Solid(prev, elem_ty), input])?
+    s2 = next_s
+    if s2.current >= 0 {
+      s2 = if sink.flag >= 0 {
+        store(s2, sink.slot, v)
+      } else {
+        let (next_s, some) = emit(cx, s2, at, sink.ty, Op.Variant(1, [v]))?
+        store(next_s, sink.slot, some)
+      }
+      s2 = cfg.finish(s2, at, Exit.Jump(cfg.edge(s2, merge, [], merge_ids)))
+    }
+  } else {
+    let want = if sink.name == "min" || sink.name == "min_by" { "lt" } else { "gt" }
+    let (next_s, input, better) = if sink.name == "min" || sink.name == "max" {
+      let (next_s, x) = solid(cx, s2, at, item)?
+      if direct_order(cx, sink.item) {
+        let (next_s, b) = cfg.emit(next_s, at, Ty.Bool, Op.Compare(want, x, prev))
+        (next_s, Item.Solid(x, elem_ty), b)
+      } else {
+        let (next_s, cmp) = value_order(cx, next_s, at, sink.item, [x, prev])?
+        let (next_s, zero) = number(next_s, at, 0)
+        let (next_s, b) = cfg.emit(next_s, at, Ty.Bool, Op.Compare(want, cmp, zero))
+        (next_s, Item.Solid(x, elem_ty), b)
+      }
+    } else {
+      let (next_s, input) = settle(cx, s2, at, sink.call, 0, item)?
+      let (next_s, cmp) = call(cx, next_s, at, sink.call, [input, Item.Solid(prev, elem_ty)])?
+      let (next_s, zero) = number(next_s, at, 0)
+      let (next_s, b) = cfg.emit(next_s, at, Ty.Bool, Op.Compare(want, cmp, zero))
+      (next_s, input, b)
+    }
+    s2 = next_s
+    if s2.current >= 0 {
+      let take = s2.blocks.len()
+      let branched = cfg.finish(cfg.block(s2, at, []), at, Exit.Branch(better, cfg.plain(take), cfg.edge(s2, merge, [], merge_ids)))
+      let (s3, xv) = solid(cx, State { current: take, ..branched }, at, input)?
+      let s3 = if sink.flag >= 0 {
+        store(s3, sink.slot, xv)
+      } else {
+        let (s3, some) = emit(cx, s3, at, sink.ty, Op.Variant(1, [xv]))?
+        store(s3, sink.slot, some)
+      }
+      s2 = cfg.finish(s3, at, Exit.Jump(cfg.edge(s3, merge, [], merge_ids)))
+    }
+  }
+  Ok(cfg.enter(State { locals: split.locals, cleanups: split.cleanups, ..s2 }, merge, merge_ids, 0))
+}
+
 fn consume(cx: Context, initial: State, item: Item, sink: Sink) -> Result[State, Problem] {
   let at = sink.at
   let k = initial.loops.len() - 1
@@ -2993,11 +3157,29 @@ fn consume(cx: Context, initial: State, item: Item, sink: Sink) -> Result[State,
       let (s, out) = emit(cx, s, at, sink.ty, Op.Push(s.locals[sink.slot].value, v))?
       return Ok(store(s, sink.slot, out))
     },
+    "sum" | "product" => {
+      let (s, v) = solid(cx, initial, at, item)?
+      let (s, out) = numeric_step(cx, s, at, sink.item, sink.ty, sink.name == "sum", s.locals[sink.slot].value, v)?
+      return Ok(if s.current < 0 { s } else { store(s, sink.slot, out) })
+    },
     "fold" => {
       let (s, input) = settle(cx, initial, at, sink.call, 1, item)?
       let (s, v) = call(cx, s, at, sink.call, [Item.Solid(s.locals[sink.slot].value, sink.ty), input])?
       return Ok(if s.current < 0 { s } else { store(s, sink.slot, v) })
     },
+    "try_fold" => {
+      let (s, input) = settle(cx, initial, at, sink.call, 1, item)?
+      let acc_ty = s.locals[sink.slot].ty
+      let (s, v) = call(cx, s, at, sink.call, [Item.Solid(s.locals[sink.slot].value, acc_ty), input])?
+      if s.current < 0 {
+        return Ok(s)
+      }
+      let ok = s.blocks.len()
+      let err = cfg.edge(s, sink.dest, [v], sink.ids)
+      let end = cfg.finish(cfg.join(s, at, Some(acc_ty), []), at, Exit.Switch(v, [ir.SwitchCase { variant: 0, edge: cfg.plain(ok) }], Some(err)))
+      return Ok(store(State { current: ok, ..end }, sink.slot, end.blocks[ok].params[0].id))
+    },
+    "reduce" | "min" | "max" | "min_by" | "max_by" => return consume_reduce(cx, initial, item, sink),
     "first" => {
       let (s, v) = solid(cx, initial, at, item)?
       let (s, some) = emit(cx, s, at, sink.ty, Op.Variant(1, [v]))?
@@ -3009,6 +3191,12 @@ fn consume(cx: Context, initial: State, item: Item, sink: Sink) -> Result[State,
   let (s, v) = call(cx, s, at, sink.call, [input])?
   if s.current < 0 || sink.name == "for_each" {
     return Ok(s)
+  }
+  if sink.name == "try_for_each" {
+    let ok = s.blocks.len()
+    let err = cfg.edge(s, sink.dest, [v], sink.ids)
+    let end = cfg.finish(cfg.join(s, at, Some(Ty.Unit), []), at, Exit.Switch(v, [ir.SwitchCase { variant: 0, edge: cfg.plain(ok) }], Some(err)))
+    return Ok(State { current: ok, ..end })
   }
   if sink.name == "find_map" {
     let (s, edge) = skip_edge(s, k)
@@ -3065,7 +3253,7 @@ fn fused_for(cx: Context, initial: State, at: ir.Span, c: Array[Int], label: Str
   if s.current < 0 {
     return Ok((State { locals: s.locals[0..<base], ..s }, -1))
   }
-  let sink = Sink { name: "for", at, call: idle(), slot: -1, stop: s.loops.len(), dest: -1, ids, pattern: c[0], body: c[2], label, ty: Ty.Unit }
+  let sink = Sink { name: "for", at, call: idle(), slot: -1, flag: -1, stop: s.loops.len(), dest: -1, ids, pattern: c[0], body: c[2], label, ty: Ty.Unit, item: types.Ty.TyUnit }
   let s = traverse(cx, s, chain, [], sink, ids, base)?
   unit_value(State { locals: s.locals[0..<base], ..s }, at)
 }
@@ -3075,6 +3263,7 @@ fn fused(cx: Context, initial: State, id: Int, name: String, c: Array[Int]) -> O
   let ids = assigned(cx, initial, [])
   let base = initial.locals.len()
   let ty = mono.close(cx.p, inferred(cx, id)?, at)?
+  let item = iter_item(cx, c[0])?
   let (s, chain) = prepare(cx, initial, c[0], name == "count")?
   if s.current < 0 {
     return Ok((State { locals: s.locals[0..<base], ..s }, -1))
@@ -3091,11 +3280,15 @@ fn fused(cx: Context, initial: State, id: Int, name: String, c: Array[Int]) -> O
   }
   let mut s = s
   let mut slot = -1
-  if name == "fold" {
+  let mut flag = -1
+  if name == "fold" || name == "try_fold" {
     let (next, init) = expr(cx, s, c[1])?
     s = next
     slot = s.locals.len()
-    if s.current >= 0 { s = stash(s, ty, init) }
+    if s.current >= 0 {
+      let acc_ty = if name == "fold" { ty } else { match ty { Ty.Adt(_, ts) if ts.len() == 2 => ts[0], _ => mono.close(cx.p, inferred(cx, c[1])?, at)? } }
+      s = stash(s, acc_ty, init)
+    }
   }
   let mut f = idle()
   if c.len() > 1 && s.current >= 0 {
@@ -3110,16 +3303,56 @@ fn fused(cx: Context, initial: State, id: Int, name: String, c: Array[Int]) -> O
     let (next, start) = if name == "collect" { emit(cx, s, at, ty, Op.Array([]))? } else { number(s, at, 0) }
     slot = s.locals.len()
     s = stash(next, if name == "collect" { ty } else { Ty.Int }, start)
+  } else if name == "sum" || name == "product" {
+    let (next, start) = numeric_init(cx, s, at, item, name == "sum")?
+    slot = next.locals.len()
+    s = stash(next, ty, start)
+  } else if ["reduce", "min", "max", "min_by", "max_by"].contains(name) {
+    let elem_ty = match ty { Ty.Adt(_, ts) if ts.len() == 1 => ts[0], _ => mono.close(cx.p, item, at)? }
+    match scalar_zero(s, at, elem_ty) {
+      Some((next, zero)) => {
+        let (next, no) = cfg.emit(next, at, Ty.Bool, Op.Literal(Literal.Bool(false)))
+        slot = next.locals.len()
+        flag = slot + 1
+        s = stash(stash(next, elem_ty, zero), Ty.Bool, no)
+      },
+      None => {
+        let (next, none) = emit(cx, s, at, ty, Op.Variant(0, []))?
+        slot = next.locals.len()
+        s = stash(next, ty, none)
+      },
+    }
   }
   let mut dest = -1
-  if ["any", "all", "find", "find_map", "position", "first"].contains(name) {
+  if ["any", "all", "find", "find_map", "position", "first", "try_fold", "try_for_each"].contains(name) {
     dest = s.blocks.len()
     s = cfg.join(s, at, Some(ty), ids)
   }
-  let sink = Sink { name, at, call: f, slot, stop: s.loops.len(), dest, ids, pattern: -1, body: -1, label: "", ty }
+  let sink = Sink { name, at, call: f, slot, flag, stop: s.loops.len(), dest, ids, pattern: -1, body: -1, label: "", ty, item }
   s = traverse(cx, s, chain, [], sink, ids, base)?
   let (end, v) = match name {
-    "count" | "collect" | "fold" => (s, s.locals[slot].value),
+    "count" | "collect" | "fold" | "sum" | "product" => (s, s.locals[slot].value),
+    "try_fold" => emit(cx, s, at, ty, Op.Variant(0, [s.locals[slot].value]))?,
+    "try_for_each" => {
+      let (s, u) = unit_value(s, at)?
+      emit(cx, s, at, ty, Op.Variant(0, [u]))?
+    },
+    "reduce" | "min" | "max" | "min_by" | "max_by" => {
+      if flag < 0 {
+        (s, s.locals[slot].value)
+      } else {
+        let some_blk = s.blocks.len()
+        let none_blk = some_blk + 1
+        let join_blk = none_blk + 1
+        let s = cfg.join(cfg.block(cfg.block(s, at, []), at, []), at, Some(ty), [])
+        let s = cfg.finish(s, at, Exit.Branch(s.locals[flag].value, cfg.plain(some_blk), cfg.plain(none_blk)))
+        let (s, some) = emit(cx, State { current: some_blk, ..s }, at, ty, Op.Variant(1, [s.locals[slot].value]))?
+        let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: join_blk, args: [some] }))
+        let (s, none) = emit(cx, State { current: none_blk, ..s }, at, ty, Op.Variant(0, []))?
+        let s = cfg.finish(s, at, Exit.Jump(ir.Edge { target: join_blk, args: [none] }))
+        (State { current: join_blk, ..s }, s.blocks[join_blk].params[0].id)
+      }
+    },
     "for_each" => unit_value(s, at)?,
     "any" | "all" => cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(name == "all"))),
     _ => emit(cx, s, at, ty, Op.Variant(0, []))?,
