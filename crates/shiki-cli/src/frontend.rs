@@ -232,10 +232,13 @@ fn stage0_requested(args: impl Iterator<Item = String>) -> bool {
     args.any(|arg| arg == "--frontend") && args.next().as_deref() == Some("stage0")
 }
 
+/// Whether the user selected Stage 0, also on a build with Stage 2.
+fn stage0_selected() -> bool {
+    env::var("SHIKI_FRONTEND").as_deref() == Ok("stage0") || stage0_requested(env::args().skip(1))
+}
+
 pub fn primary() -> &'static str {
-    if env::var("SHIKI_FRONTEND").as_deref() == Ok("stage0")
-        || stage0_requested(env::args().skip(1))
-    {
+    if stage0_selected() {
         "stage0"
     } else if cfg!(shiki_embedded_stage2) || env::var_os("SHIKI_STAGE2_BIN").is_some() {
         "stage2"
@@ -403,14 +406,20 @@ pub fn requires_stage2_query(files: &[(String, String)], extra: &[String]) -> Op
     }
 }
 
-/// Whether the Stage 0 route can rewrite `f"..."` with the source emitter
-/// before it parses a package (`load` in main.rs). A build without a source
-/// tree or an embedded Stage 2 cannot.
-fn projects_f_strings() -> bool {
-    matches!(
+/// The Stage 0-only guidance of this run. A source tree or an embedded
+/// Stage 2 can rewrite `f"..."` before the frozen parser reads it (`load`).
+fn guidance() -> crate::stage2_detect::Guidance {
+    use crate::stage2_detect::Guidance;
+    if stage0_selected() {
+        Guidance::FeaturesOnly
+    } else if matches!(
         crate::backend::source_emitter("emit-library-source"),
         Ok(Some(_))
-    )
+    ) {
+        Guidance::ExceptFStrings
+    } else {
+        Guidance::Syntax
+    }
 }
 
 /// Guard unmigrated or host-only commands (`lint`, `doc`, `debug`, `profile`,
@@ -432,7 +441,7 @@ pub fn guard_unmigrated_sources(
         }
     } else if let Some(reason) = files
         .iter()
-        .find_map(|(_, s)| crate::stage2_detect::stage0_only_reason(s, projects_f_strings()))
+        .find_map(|(_, s)| crate::stage2_detect::stage0_only_reason(s, guidance()))
     {
         return Err(Diagnostic::new(
             "SHK-B002",
@@ -648,7 +657,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
             if let Some((file, reason)) = crate::stage2_detect::stage0_only_reason_for_path(
                 Path::new(entry),
                 matches!(args.first()?.as_str(), "check" | "test"),
-                projects_f_strings(),
+                guidance(),
             ) {
                 return Some(crate::report(
                     &file.display().to_string(),

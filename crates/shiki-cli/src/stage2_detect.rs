@@ -466,12 +466,22 @@ pub fn stage_a_requires_stage2_source(source: &str) -> Option<&'static str> {
     None
 }
 
+/// Which lexical syntax that Stage 0 cannot parse earns the Stage 0-only
+/// guidance. `requires_stage2` features always do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Guidance {
+    /// All of it: this build has no Stage 2.
+    Syntax,
+    /// All but a source with `f"..."`, which the host rewrites for Stage 0.
+    ExceptFStrings,
+    /// None: the user selected Stage 0, whose parser reports it (ADR 0359).
+    FeaturesOnly,
+}
+
 /// Stage 0-only build diagnostic check: returns a Stage 2 reason if the source
 /// uses `requires_stage2` features or Stage 2-only syntax that Stage 0 cannot
-/// parse, without misclassifying genuine syntax errors. `projects_f_strings`
-/// says that this build can rewrite `f"..."` for the frozen parser, so a
-/// source with one is not refused for its lexical syntax.
-pub fn stage0_only_reason(source: &str, projects_f_strings: bool) -> Option<&'static str> {
+/// parse, without misclassifying genuine syntax errors.
+pub fn stage0_only_reason(source: &str, guidance: Guidance) -> Option<&'static str> {
     let tokens = lex_code(source);
     if let Some(reason) = lexical_requires_stage2_tokens(&tokens) {
         return Some(reason);
@@ -479,10 +489,11 @@ pub fn stage0_only_reason(source: &str, projects_f_strings: bool) -> Option<&'st
     if let Ok(program) = shiki_syntax::parse_syntax(source) {
         return program_requires_stage2(&program);
     }
-    if projects_f_strings && has_f_string(source) {
-        return None;
+    match guidance {
+        Guidance::Syntax => lexical_stage2_only_syntax(&tokens),
+        Guidance::ExceptFStrings if !has_f_string(source) => lexical_stage2_only_syntax(&tokens),
+        Guidance::ExceptFStrings | Guidance::FeaturesOnly => None,
     }
-    lexical_stage2_only_syntax(&tokens)
 }
 
 /// Whether Stage A sees any `requires_stage2` candidate or macro/comptime/
@@ -511,7 +522,7 @@ pub fn stage_a_package_candidate(sources: &[(String, String)]) -> bool {
 pub fn stage0_only_reason_for_path(
     entry: &Path,
     include_tests: bool,
-    projects_f_strings: bool,
+    guidance: Guidance,
 ) -> Option<(PathBuf, &'static str)> {
     let mut visited = BTreeSet::new();
     let mut visited_pkgs = BTreeSet::new();
@@ -558,7 +569,7 @@ pub fn stage0_only_reason_for_path(
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        if let Some(reason) = stage0_only_reason(&text, projects_f_strings) {
+        if let Some(reason) = stage0_only_reason(&text, guidance) {
             return Some((path, reason));
         }
         if let Ok(imports) = crate::imports::parse_imports(&text) {
@@ -671,20 +682,30 @@ fn main() {
 "#;
         assert!(!needs_stage2_frontend(plain));
         assert!(stage_a_requires_stage2_source(plain).is_none());
-        assert!(stage0_only_reason(plain, false).is_none());
+        assert!(stage0_only_reason(plain, Guidance::Syntax).is_none());
     }
 
     #[test]
-    fn projected_f_strings_are_refused_only_for_requires_stage2_features() {
+    fn guidance_leaves_projected_and_selected_stage0_syntax_alone() {
         let text = "fn main() effects { Console } { let n = 1\n  println(f\"{n}\") }\n";
         assert_eq!(
-            stage0_only_reason(text, false),
+            stage0_only_reason(text, Guidance::Syntax),
             Some("string interpolation (f\"...\")")
         );
-        assert!(stage0_only_reason(text, true).is_none());
+        assert!(stage0_only_reason(text, Guidance::ExceptFStrings).is_none());
+        let spread = "fn main() { let xs = [1]\n  let _ = [0, ..xs] }\n";
+        assert_eq!(
+            stage0_only_reason(spread, Guidance::ExceptFStrings),
+            Some("array spread syntax")
+        );
+        assert!(stage0_only_reason(spread, Guidance::FeaturesOnly).is_none());
         let linear = format!("linear struct Token {{ id: Int }}\n{text}");
         assert_eq!(
-            stage0_only_reason(&linear, true),
+            stage0_only_reason(&linear, Guidance::ExceptFStrings),
+            Some("linear type declaration")
+        );
+        assert_eq!(
+            stage0_only_reason(&linear, Guidance::FeaturesOnly),
             Some("linear type declaration")
         );
     }
@@ -740,7 +761,7 @@ fn add_twice[T: Add[T, Output = T]](a: T, b: T) -> T {
 }
 "#;
         assert!(stage_a_requires_stage2_source(op_bound).is_none());
-        assert!(stage0_only_reason(op_bound, false).is_none());
+        assert!(stage0_only_reason(op_bound, Guidance::Syntax).is_none());
 
         let concrete_bound = r#"
 trait Conv[T] {
@@ -766,7 +787,7 @@ fn convert[T, X: Conv[T]](x: X) -> T {
             Some("generic trait bound")
         );
         assert_eq!(
-            stage0_only_reason(generic_bound, false),
+            stage0_only_reason(generic_bound, Guidance::Syntax),
             Some("generic trait bound")
         );
     }

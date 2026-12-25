@@ -677,34 +677,47 @@ fn stage0_only_build_guides_user_to_distributed_stage2_cli() {
 }
 
 /// The Stage 0 route of a source tree rewrites `f"..."` with the source
-/// emitter, so the guidance above must not refuse it.
+/// emitter, and the parser of a selected Stage 0 reports the other forms
+/// (ADR 0359). The guidance above must not come before either.
 #[test]
-fn stage0_route_still_projects_f_strings() {
+fn stage0_guidance_leaves_other_syntax_to_the_stage0_route() {
     let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
     let text = "fn main() effects { Console } { let n = 41\n  println(f\"n={n + 1}\") }\n";
-    fs::write(dir.path().join("text.shiki"), text).unwrap();
-    let out = run_stage0(
-        dir.path(),
-        &["run", "--target", "interpreter", "text.shiki"],
+    write("text.shiki", text);
+    write(
+        "linear.shiki",
+        &format!("linear struct Token {{ id: Int }}\n{text}"),
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    write(
+        "spread.shiki",
+        "fn main() { let xs = [1]\n  let _ = [0, ..xs] }\n",
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "n=42\n");
-
-    fs::write(
-        dir.path().join("linear.shiki"),
-        format!("linear struct Token {{ id: Int }}\n{text}"),
-    )
-    .unwrap();
-    let out = run_stage0(dir.path(), &["run", "linear.shiki"]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && stderr.contains("SHK-B002") && stderr.contains("linear type"),
-        "{stderr}"
-    );
+    for (selected, spread) in [(false, "SHK-B002"), (true, "SHK-P001")] {
+        let run = |file: &str| {
+            let args = ["run", "--target", "interpreter", file];
+            if selected {
+                run_stage0(dir.path(), &args)
+            } else {
+                shiki_cmd(dir.path(), None).args(args).output().unwrap()
+            }
+        };
+        let out = run("text.shiki");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "n=42\n");
+        for (file, code) in [("linear.shiki", "SHK-B002"), ("spread.shiki", spread)] {
+            let out = run(file);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && stderr.contains(code),
+                "{file}: {stderr}"
+            );
+        }
+    }
 }
 
 #[test]

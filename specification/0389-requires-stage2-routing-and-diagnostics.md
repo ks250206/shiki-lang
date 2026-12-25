@@ -43,7 +43,7 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
   - `shiki test` は `requires_stage2` パッケージを `\0test-core`（同一の `execute_core` Core VM）で実行する。
   - ホスト専用テストオプション（`--junit`、`--coverage-lcov`、`-u` / `--update-snapshots`、`--failed`、`--no-capture`、`--timeout-ms`、`--target ...`）やホスト専用テスト属性（`@before_each`、`@after_each`、`@test(...)`）が指定された場合は **1 件もテストを実行する前に** オプション名または属性名を示して停止する。
 - **未移行サブコマンドの fail-closed**: `lint` / `doc` / `debug` / `profile` / `fuzz` / `mcp` / `inspect` / `patch`（および `--watch` / `--all`）は Stage A → Stage B 判定を通して `requires_stage2` パッケージを検出し、旧検査器へ流さず明示的に未対応（`SHK-B001`）と返す。
-- **Stage 0 のみビルドでの案内**: `SHIKI_STAGE2_DIR` なしビルド等（Stage 2 不在）で Stage 2 構文を検出した場合は、配布版 Shiki CLI（Stage 2 込み）が必要である旨の `SHK-B002` 診断を返す。ただし `f"..."` は、ソースツリーの CLI や `--frontend stage0` がソースエミッタで凍結パーサ向けに書き換えるため拒否しない。
+- **Stage 0 のみビルドでの案内**: `SHIKI_STAGE2_DIR` なしビルド等（Stage 2 不在）で Stage 2 構文を検出した場合は、配布版 Shiki CLI（Stage 2 込み）が必要である旨の `SHK-B002` 診断を返す。ただし `f"..."` は、ソースツリーの CLI がソースエミッタで凍結パーサ向けに書き換えるため拒否しない。`SHIKI_FRONTEND=stage0`・`--frontend stage0` で Stage 0 を明示した場合は `requires_stage2` の機能だけを `SHK-B002` とし、その他の構文は従来どおり Stage 0 のパーサが診断する（[ADR 0359](0359-practical-syntax-and-stdlib-additions.md)）。
 
 ### 3. Stage 2 診断抜け 5 件の補完
 
