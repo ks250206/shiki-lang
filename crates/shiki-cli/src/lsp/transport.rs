@@ -1,0 +1,145 @@
+//! One bounded exchange at a time. The event loop owns the process handle
+//! even while the pipe thread is blocked writing a large request.
+use super::*;
+use shiki_compiler::stage2_query::{self, AnalysisRequest, AnalysisResponse};
+use std::{
+    env,
+    io::BufReader,
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+};
+
+pub(super) enum Event {
+    Input(io::Result<Option<Vec<u8>>>),
+    Reply(i64, io::Result<Box<Analysis>>),
+    Answer(i64, Response),
+}
+
+pub(super) struct Analysis {
+    pub request: AnalysisRequest,
+    pub response: AnalysisResponse,
+}
+
+pub(super) struct Worker {
+    child: Child,
+    requests: Option<mpsc::Sender<(i64, AnalysisRequest)>>,
+    pipes: Option<thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    pub fn start(events: mpsc::Sender<Event>) -> io::Result<Self> {
+        let binary = match env::var_os("SHIKI_STAGE2_BIN") {
+            Some(path) => PathBuf::from(path),
+            None => env::current_exe()?,
+        };
+        let child = Command::new(binary)
+            .args(["analysis", "--worker"])
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_STAGE2_HANDOFF")
+            .env("SHIKI_STAGE2_OFFLINE", "1")
+            .env("SHIKI_NO_CACHE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let (tx, rx) = mpsc::channel();
+        let mut worker = Self {
+            child,
+            requests: Some(tx),
+            pipes: None,
+        };
+        let mut input = worker.child.stdin.take().unwrap();
+        let mut output = BufReader::new(worker.child.stdout.take().unwrap());
+        worker.pipes = Some(thread::Builder::new().name("shiki-analysis".into()).spawn(
+            move || {
+                for (id, request) in rx {
+                    let result = exchange(id, request, &mut input, &mut output);
+                    let failed = result.is_err();
+                    if events.send(Event::Reply(id, result)).is_err() || failed {
+                        break;
+                    }
+                }
+            },
+        )?);
+        Ok(worker)
+    }
+
+    pub fn send(&self, id: i64, request: AnalysisRequest) -> io::Result<()> {
+        self.requests
+            .as_ref()
+            .unwrap()
+            .send((id, request))
+            .map_err(|_| io::Error::other("analysis pipe closed"))
+    }
+
+    pub fn close_idle(&mut self) {
+        // Let an idle child consume EOF. Drop remains the bounded fallback
+        // for a child which stops reading between two exchanges.
+        self.requests.take();
+        for _ in 0..10 {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.requests.take();
+        // Kill before joining: a compiler stuck in either read or write
+        // cannot observe EOF. Always reap, even after an independent crash.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(thread) = self.pipes.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn exchange(
+    id: i64,
+    request: AnalysisRequest,
+    input: &mut impl Write,
+    output: &mut impl io::BufRead,
+) -> io::Result<Box<Analysis>> {
+    let body = serde_json::to_vec(&json!({
+        "schemaVersion":stage2_query::QUERY_SCHEMA_VERSION, "requestId":id,
+        "documentVersion":request.document_version, "graphGeneration":request.graph_generation,
+        "modules":request.modules,
+    }))?;
+    if body.len() > 16 << 20 {
+        return Err(io::Error::other("analysis snapshot exceeds 16 MiB"));
+    }
+    write!(input, "Content-Length: {}\r\n\r\n", body.len())?;
+    input.write_all(&body)?;
+    input.flush()?;
+    let bytes =
+        read_frame(output, 128 << 20)?.ok_or_else(|| io::Error::other("analysis worker exited"))?;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reply {
+        request_id: i64,
+        result: AnalysisResponse,
+    }
+    let envelope: Reply = serde_json::from_slice(&bytes)?;
+    if envelope.request_id != id {
+        return Err(io::Error::other("analysis requestId mismatch"));
+    }
+    let response = stage2_query::validate_analysis_response(
+        envelope.result,
+        request.document_version,
+        request.graph_generation,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    if response.files.len() != request.modules.len()
+        || response.files.iter().enumerate().any(|(i, f)| {
+            f.file != i || f.path != request.modules[i].path || f.key != request.modules[i].key
+        })
+    {
+        return Err(io::Error::other("analysis file map mismatch"));
+    }
+    Ok(Box::new(Analysis { request, response }))
+}

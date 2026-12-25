@@ -411,6 +411,10 @@ pub fn import_site(program: Program, input: lexer.Lexed) -> Int {
 // The order in which `load` numbers the modules that the entry reaches, and
 // their trees for `load_with`.
 pub fn order(sources: Array[(String, String)]) -> (Array[Int], Map[String, Program]) {
+  order_with(sources, Map.new())
+}
+
+pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]) -> (Array[Int], Map[String, Program]) {
   let mut trees: Map[String, Program] = Map.new()
   let mut index: Map[String, Int] = Map.new()
   for (i, (key, _)) in sources.iter().enumerate() {
@@ -434,8 +438,10 @@ pub fn order(sources: Array[(String, String)]) -> (Array[Int], Map[String, Progr
     let (key, source) = sources[i]
     let mut next: Array[String] = []
     // A module that does not parse is where `load` stops.
-    if let Ok(tree) = parser.parse_syntax(source) {
-      trees = trees.insert(key.split("\0")[0], tree)
+    let path = key.split("\0")[0]
+    let parsed = match cached.get(path) { Some(tree) => Ok(tree), None => parser.parse_syntax(source) }
+    if let Ok(tree) = parsed {
+      trees = trees.insert(path, tree)
       next = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
     }
     if key != "std.octets" && uses_octets(source) { next = next.push("std.octets") }

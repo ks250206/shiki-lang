@@ -1,4 +1,4 @@
-//! Synchronous stdio LSP. Keep open buffers authoritative, including imports.
+//! Stdio LSP. Keep open buffers authoritative, including imports.
 use crate::{Project, package};
 use lsp_server::{Message, Notification, Response};
 use serde_json::{Value, json};
@@ -12,10 +12,13 @@ use std::{
 };
 use url::Url;
 mod actions;
+mod analysis;
 mod complete;
 mod editor;
 mod navigate;
 mod symbols;
+mod transport;
+mod worker;
 
 #[derive(Default)]
 struct Server {
@@ -116,6 +119,14 @@ fn uri(path: &Path) -> String {
     Url::from_file_path(path)
         .expect("absolute document path")
         .to_string()
+}
+
+fn source_uri(source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "shiki-source:/{:x}.shiki",
+        Sha256::digest(source.as_bytes())
+    )
 }
 
 fn capabilities() -> Value {
@@ -233,9 +244,25 @@ impl Server {
         Response::new_ok(id, result)
     }
 
-    fn read(&self, path: &Path) -> io::Result<String> {
+    fn overlay(&self, path: &Path) -> Option<&str> {
         if let Some(doc) = self.docs.get(path) {
-            return Ok(doc.text.clone());
+            return Some(&doc.text);
+        }
+        // canonicalize() gives package roots a verbatim prefix on Windows.
+        // Use the client's file-URL spelling even for unsaved imports.
+        #[cfg(windows)]
+        if let Ok(url) = Url::from_file_path(path)
+            && let Ok(client_path) = url.to_file_path()
+            && let Some(doc) = self.docs.get(&client_path)
+        {
+            return Some(&doc.text);
+        }
+        None
+    }
+
+    fn read(&self, path: &Path) -> io::Result<String> {
+        if let Some(text) = self.overlay(path) {
+            return Ok(text.to_owned());
         }
         // A document without a file imports standard modules only (ADR
         // 0130): its directory is a made-up path, never read from disk.
@@ -295,11 +322,7 @@ impl Server {
                 .get(id)
                 .map_or(text.as_str(), |(_, s)| s.as_str());
             *location = if !path.is_absolute() || report.virtual_files.contains(&id) {
-                use sha2::{Digest, Sha256};
-                format!(
-                    "shiki-source:/{:x}.shiki",
-                    Sha256::digest(original.as_bytes())
-                )
+                source_uri(original)
             } else {
                 uri(path)
             };
@@ -308,9 +331,7 @@ impl Server {
     }
     fn publish(&mut self, output: &mut impl Write) -> io::Result<()> {
         let mut messages = BTreeMap::<String, Vec<Value>>::new();
-        let mut versions = BTreeMap::new();
         for (path, doc) in &self.docs {
-            versions.insert(uri(path), doc.version);
             messages.entry(uri(path)).or_default();
             let mut loaded = Loaded::default();
             let result = self.program(path, &mut loaded);
@@ -379,6 +400,19 @@ impl Server {
                     list.push(item);
                 }
             }
+        }
+        self.publish_messages(messages, output)
+    }
+
+    fn publish_messages(
+        &mut self,
+        mut messages: BTreeMap<String, Vec<Value>>,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        let mut versions = BTreeMap::new();
+        for (path, doc) in &self.docs {
+            versions.insert(uri(path), doc.version);
+            messages.entry(uri(path)).or_default();
         }
         let current = messages.keys().cloned().collect();
         for old in std::mem::replace(&mut self.published, current) {
@@ -648,7 +682,7 @@ fn format(text: &str) -> Option<String> {
 /// One framed message: the JSON body, or `None` at the end of the input.
 /// A malformed header cannot be resynchronized and ends the session; a
 /// body that is not a JSON-RPC message is answered and skipped.
-fn read_frame(input: &mut impl io::BufRead) -> io::Result<Option<Vec<u8>>> {
+fn read_frame(input: &mut impl io::BufRead, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let mut size = None;
     let mut line = String::new();
     loop {
@@ -675,6 +709,12 @@ fn read_frame(input: &mut impl io::BufRead) -> io::Result<Option<Vec<u8>>> {
     }
     let size =
         size.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no Content-Length"))?;
+    if size > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
     let mut body = vec![0; size];
     input.read_exact(&mut body)?;
     Ok(Some(body))
@@ -697,12 +737,61 @@ fn decode(body: &[u8]) -> Result<Message, (i32, String)> {
 }
 
 fn protocol() -> io::Result<()> {
-    let mut input = io::stdin().lock();
+    use std::sync::mpsc;
+    use transport::Event;
+    let (tx, rx) = mpsc::channel();
+    let mut queue =
+        (crate::frontend::primary() == "stage2").then(|| worker::Queue::new(tx.clone()));
+    std::thread::Builder::new()
+        .name("shiki-lsp-input".into())
+        .spawn(move || {
+            let mut input = io::stdin().lock();
+            loop {
+                let frame = read_frame(&mut input, usize::MAX);
+                let done = !matches!(frame, Ok(Some(_)));
+                if tx.send(Event::Input(frame)).is_err() || done {
+                    break;
+                }
+            }
+        })?;
     let mut output = io::stdout().lock();
     let mut state = Server::default();
     let mut initialized = false;
     let mut shutdown = false;
-    while let Some(body) = read_frame(&mut input)? {
+    loop {
+        let deadline = match &mut queue {
+            Some(q) => q.drive(&mut state, &mut output)?,
+            None => None,
+        };
+        output.flush()?;
+        let event = if let Some(deadline) = deadline {
+            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Ok(e) => e,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            }
+        } else {
+            let Ok(e) = rx.recv() else { break };
+            e
+        };
+        let body = match event {
+            Event::Input(frame) => match frame? {
+                Some(b) => b,
+                None => break,
+            },
+            Event::Reply(id, result) => {
+                if let Some(q) = &mut queue {
+                    q.reply(id, result, &state, &mut output)?;
+                }
+                continue;
+            }
+            Event::Answer(id, response) => {
+                if let Some(q) = &mut queue {
+                    q.answer(id, response, &mut output)?;
+                }
+                continue;
+            }
+        };
         let message = match decode(&body) {
             Ok(message) => message,
             Err((code, reason)) => {
@@ -733,9 +822,28 @@ fn protocol() -> io::Result<()> {
                     ),
                     "shutdown" => {
                         shutdown = true;
+                        if let Some(mut q) = queue.take() {
+                            q.shutdown(&mut output)?;
+                        }
                         Response::new_ok(req.id, Value::Null)
                     }
                     _ if shutdown => Response::new_err(req.id, -32600, "server shut down".into()),
+                    "shiki/source"
+                        if let Some(q) = &queue
+                            && let Some(source) = q.source(&req.params) =>
+                    {
+                        Response::new_ok(req.id, source)
+                    }
+                    "textDocument/hover"
+                    | "textDocument/definition"
+                    | "textDocument/completion"
+                        if let Some(q) = &mut queue
+                            && let Some(path) = file(&req.params)
+                            && state.docs.contains_key(&path) =>
+                    {
+                        q.enqueue(req, path);
+                        continue;
+                    }
                     _ => state.request(req.id, method, &req.params),
                 };
                 Message::Response(response).write(&mut output)?;
@@ -748,10 +856,23 @@ fn protocol() -> io::Result<()> {
                 };
             }
             // Notifications before initialize are dropped (LSP 3.17).
-            Message::Notification(n)
-                if initialized && !shutdown && state.update(&n.method, &n.params) =>
-            {
-                state.publish(&mut output)?
+            Message::Notification(n) if initialized && !shutdown => {
+                if n.method == "$/cancelRequest" {
+                    if let Some(q) = &mut queue {
+                        q.cancel(&n.params["id"], &mut output)?;
+                    }
+                } else if state.update(&n.method, &n.params)
+                    || matches!(
+                        n.method.as_str(),
+                        "workspace/didChangeConfiguration" | "workspace/didChangeWatchedFiles"
+                    )
+                {
+                    if let Some(q) = &mut queue {
+                        q.update(&state, &n.method, &mut output)?;
+                    } else {
+                        state.publish(&mut output)?;
+                    }
+                }
             }
             _ => {}
         }

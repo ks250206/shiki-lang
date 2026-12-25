@@ -141,6 +141,10 @@ name = "lsp"
 path = "tests/lsp.rs"
 
 [[test]]
+name = "selfhost_lsp_worker"
+path = "tests/selfhost_lsp_worker.rs"
+
+[[test]]
 name = "plot"
 path = "tests/plot.rs"
 

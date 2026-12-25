@@ -396,6 +396,15 @@ pub fn parse_analysis_response(
 ) -> Result<AnalysisResponse, QueryError> {
     let response: AnalysisResponse = serde_json::from_str(raw)
         .map_err(|e| QueryError::Transport(format!("invalid analysis JSON response: {e}")))?;
+    validate_analysis_response(response, expected_doc_version, expected_graph_gen)
+}
+
+/// The worker envelope and the single-shot CLI share the same invariants.
+pub fn validate_analysis_response(
+    response: AnalysisResponse,
+    expected_doc_version: i64,
+    expected_graph_gen: i64,
+) -> Result<AnalysisResponse, QueryError> {
     if response.schema_version != QUERY_SCHEMA_VERSION {
         return Err(QueryError::Transport(format!(
             "unsupported analysis schemaVersion {} (expected {QUERY_SCHEMA_VERSION})",

@@ -14,6 +14,8 @@ import check
 import core_json
 import infer
 import lexer
+import local as local_check
+import no_alloc
 import origin
 import parser
 import resolve
@@ -909,8 +911,88 @@ fn analysis_error_json(doc_version: Int, graph_gen: Int, message: String) -> Str
 
 // Stage 2: versioned full semantic analysis over an in-memory module snapshot.
 pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)]) -> (Bool, String) {
+  let (ok, rendered, _) = analyze(doc_version, graph_gen, entries, cold())
+  (ok, rendered)
+}
+
+// Only successful checks enter the cache. Trees precede expansion, while
+// inference tables refer to DFS file numbers in the ordered graph.
+struct Snapshot { path: String, sources: Array[(String, String)], trees: Map[String, Program], checked: Option[infer.Checked], reused: Int }
+
+fn cold() -> Snapshot { Snapshot { path: "", sources: [], trees: Map.new(), checked: None, reused: 0 } }
+
+// Like incremental.interface, retain the complete declaration surface for
+// global method lookup. Ignore only ordinary entry function bodies.
+fn surface(m: Module, source: String) -> Array[String] {
+  if m.defines_macros || source.contains("comptime") {
+    return [source]
+  }
+  let text = lexer.source_of(source)
+  let mut pieces: Array[String] = []
+  let mut cursor = 0
+  for f in m.program.functions {
+    if f.extern_c || !f.signature.generics.is_empty() || f.body < 0 { continue }
+    let span = m.program.arena[f.body].span
+    if span.start > f.signature.name.span.end && span.start >= cursor && span.end <= source.byte_len() {
+      pieces = pieces.push(lexer.excerpt(text, cursor, span.start))
+      cursor = span.end
+    }
+  }
+  pieces.push(lexer.excerpt(text, cursor, source.byte_len()))
+}
+
+fn reusable(old: Snapshot, sources: Array[(String, String)], g: resolve.Globals) -> Set[Int] {
+  let mut hits: Set[Int] = Set.new()
+  let c = match old.checked { Some(c) => c, None => return hits }
+  if sources.len() != old.sources.len() || g.modules.len() != c.g.modules.len() || no_alloc.has_any(g) || local_check.has_any(g) {
+    return hits
+  }
+  for i in 1..<sources.len() {
+    if sources[i] != old.sources[i] {
+      return hits
+    }
+  }
+  for i in 0..<g.modules.len() {
+    if g.modules[i].path != c.g.modules[i].path {
+      return hits
+    }
+  }
+  let same = old.sources[0] == sources[0]
+  if !same {
+    if surface(g.modules[0], sources[0].1) != surface(c.g.modules[0], old.sources[0].1) {
+      return hits
+    }
+    // A moved entry declaration invalidates references into it.
+    for (site, target) in c.defs {
+      if site.file != 0 && target.file == 0 {
+        return hits
+      }
+    }
+  }
+  for i in 0..<g.modules.len() {
+    if same || (i != 0 && !c.reread.contains(i)) { hits = hits.insert(i) }
+  }
+  hits
+}
+
+fn restore(fresh: infer.Checked, old: Snapshot, hits: Set[Int]) -> infer.Checked {
+  if hits.is_empty() {
+    return fresh
+  }
+  let c = old.checked.unwrap()
+  let mut defs = fresh.defs
+  let mut inferred = fresh.types
+  for pair in c.defs { if hits.contains(pair.0.file) { defs = defs.push(pair) } }
+  for pair in c.types { if hits.contains(pair.0.file) { inferred = inferred.push(pair) } }
+  let mut reread = fresh.reread
+  for file in c.reread { if hits.contains(file) { reread = reread.push(file) } }
+  infer.Checked { defs, types: inferred, reread, ..fresh }
+}
+
+fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)], old: Snapshot) -> (Bool, String, Snapshot) {
+  let mut saved = cold()
   if entries.is_empty() {
-    return (false, analysis_error_json(doc_version, graph_gen, "analysis request requires at least one module"))
+    return (false, analysis_error_json(doc_version, graph_gen, "analysis request requires at least one module"), saved)
   }
   let mut sources: Array[(String, String)] = []
   let mut paths: Array[String] = []
@@ -950,7 +1032,15 @@ pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String
 
   let mut diagnostics: Array[AnalysisDiag] = []
   let mut syntax_broken = false
-  for (i, (_, code)) in specialized.iter().enumerate() {
+  let mut cached: Map[String, Program] = Map.new()
+  for (i, (key, code)) in specialized.iter().enumerate() {
+    let path = key.split("\0")[0]
+    if i < old.sources.len() && old.sources[i] == specialized[i] {
+      if let Some(tree) = old.trees.get(path) {
+        cached = cached.insert(path, tree)
+        continue
+      }
+    }
     let tree = parser.parse_recovering(code)
     for d in tree.input.diagnostics.concat(tree.diagnostics) {
       syntax_broken = true
@@ -967,9 +1057,9 @@ pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String
     let fallback_mods = parse_fallback_modules(specialized, Set.new())
     symbols = extract_symbols(sources, specialized, fallback_mods, req_mapper, None, tables)
   } else {
-    let (load_order, _) = resolve.order(specialized)
+    let (load_order, trees) = resolve.order_with(specialized, cached)
     let order_mapper = SpanMapper { limits, passes, synthetics: empty_synthetics, file_map: load_order }
-    match resolve.load(specialized) {
+    match resolve.load_with(specialized, trees) {
       Err(p) => {
         let fallback_mods = parse_fallback_modules(specialized, Set.new())
         symbols = extract_symbols(sources, specialized, fallback_mods, req_mapper, None, tables)
@@ -996,12 +1086,17 @@ pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String
             diagnostics = diagnostics.push(enrich_diagnostic(p, sources, modules, mapper, mapper, tables))
           },
           Ok(g) => {
-            match infer.check_all(g, true) {
+            let hits = reusable(old, specialized, g)
+            match infer.check_missing(g, true, hits) {
               Err(p) => {
                 symbols = extract_symbols(sources, specialized, g.modules, mapper, None, tables).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
                 diagnostics = diagnostics.push(enrich_diagnostic(p, sources, g.modules, mapper, mapper, tables))
               },
-              Ok((checked, problems)) => {
+              Ok((fresh, problems)) => {
+                let checked = restore(fresh, old, hits)
+                if problems.is_empty() {
+                  saved = Snapshot { path: paths[0], sources: specialized, trees, checked: Some(checked), reused: hits.len() }
+                }
                 symbols = extract_symbols(sources, specialized, checked.g.modules, mapper, Some(checked), tables).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
                 for p in problems {
                   diagnostics = diagnostics.push(enrich_diagnostic(p, sources, checked.g.modules, mapper, mapper, tables))
@@ -1071,7 +1166,7 @@ pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String
     "{\"definition\":" + loc_json(group.0.file, group.0.start, group.0.end) + ",\"references\":" + uses + "}"
   }).collect())
 
-  (true, "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json + "}")
+  (true, "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json + "}", saved)
 }
 
 pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console, FileSystem } {
@@ -1125,27 +1220,13 @@ pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console
       return Ok(())
     },
   }
-  let mods = match field(req, "modules").as_array() {
-    Some(xs) => xs,
-    None => {
-      print(analysis_error_json(doc_version, graph_gen, "missing 'modules' array in analysis request"))
+  let entries = match request_entries(req) {
+    Ok(xs) => xs,
+    Err(msg) => {
+      print(analysis_error_json(doc_version, graph_gen, msg))
       await Cli.exit(1)
       return Ok(())
     },
-  }
-  let mut entries: Array[(String, String, String)] = []
-  for item in mods {
-    let key = field(item, "key").as_string().unwrap_or("@")
-    let path = field(item, "path").as_string().unwrap_or(key)
-    let source = match field(item, "source").as_string() {
-      Some(s) => s,
-      None => {
-        print(analysis_error_json(doc_version, graph_gen, "missing 'source' string in analysis request"))
-        await Cli.exit(1)
-        return Ok(())
-      },
-    }
-    entries = entries.push((key, path, source))
   }
   let (ok, rendered) = analysis(doc_version, graph_gen, entries)
   print(rendered)
@@ -1153,6 +1234,54 @@ pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console
     await Cli.exit(1)
   }
   Ok(())
+}
+
+fn request_entries(req: Value) -> Result[Array[(String, String, String)], String] {
+  let mods = match field(req, "modules").as_array() {
+    Some(xs) => xs,
+    None => return Err("missing 'modules' array in analysis request"),
+  }
+  let mut entries: Array[(String, String, String)] = []
+  for item in mods {
+    let key = field(item, "key").as_string().unwrap_or("@")
+    let path = field(item, "path").as_string().unwrap_or(key)
+    let source = match field(item, "source").as_string() {
+      Some(s) => s,
+      None => return Err("missing 'source' string in analysis request"),
+    }
+    entries = entries.push((key, path, source))
+  }
+  Ok(entries)
+}
+
+// Only the parent reads files and resolves packages. Invalid host frames
+// end this worker, never the LSP. Retain at most eight recent roots.
+pub async fn worker() -> Result[Unit, String] effects { Async, Console } {
+  let mut recent: Array[Snapshot] = []
+  loop {
+    let body = await Cli.read_frame()?
+    if body == "" {
+      return Ok(())
+    }
+    let req = serde.parse_json(body)?
+    let _ = require_schema_version(req)?
+    let id = require_non_negative_field(req, "requestId")?
+    let version = require_non_negative_field(req, "documentVersion")?
+    let generation = require_non_negative_field(req, "graphGeneration")?
+    let entries = request_entries(req)?
+    let mut old = cold()
+    let mut keep: Array[Snapshot] = []
+    for item in recent {
+      if !entries.is_empty() && item.path == entries[0].1 { old = item } else { keep = keep.push(item) }
+    }
+    let (_, result, saved) = analyze(version, generation, entries, old)
+    if saved.checked.is_some() {
+      if keep.len() >= 8 { keep = keep[1..<keep.len()] }
+      recent = keep.push(saved)
+    }
+    let response = "{\"requestId\":" + id.to_string() + ",\"reusedModules\":" + saved.reused.to_string() + ",\"result\":" + result + "}"
+    print("Content-Length: " + response.byte_len().to_string() + "\r\n\r\n" + response)
+  }
 }
 
 @test
