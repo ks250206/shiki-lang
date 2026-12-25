@@ -7,8 +7,10 @@
 use shiki_syntax::{
     Expr, ExprKind, Kind, PatKind, Pattern, Place, Program, Statement, Type, TypeParam,
 };
+use std::collections::HashSet;
+#[cfg(not(target_family = "wasm"))]
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -914,10 +916,12 @@ fn lexical_stage2_only_syntax(tokens: &[TokenView<'_>]) -> Option<&'static str> 
     None
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn has_dyn_keyword(tokens: &[TokenView<'_>]) -> bool {
     tokens.iter().any(|t| t.text == "dyn")
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn has_deque_from(tokens: &[TokenView<'_>]) -> bool {
     tokens.windows(3).any(|w| {
         w[0].kind == Kind::Ident
@@ -928,6 +932,7 @@ fn has_deque_from(tokens: &[TokenView<'_>]) -> bool {
     })
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn has_dynamic_decl_tokens(tokens: &[TokenView<'_>]) -> bool {
     let n = tokens.len();
     for i in 0..n {
@@ -950,6 +955,7 @@ fn has_dynamic_decl_tokens(tokens: &[TokenView<'_>]) -> bool {
     false
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn has_map_helper_ident(tokens: &[TokenView<'_>]) -> bool {
     tokens.iter().any(|t| {
         t.kind == Kind::Ident
@@ -962,6 +968,7 @@ fn has_map_helper_ident(tokens: &[TokenView<'_>]) -> bool {
 
 /// Only Stage 2 knows element updates of a Map (ADR 0355). Checked via lexed
 /// identifiers and AST indexed assignments (never raw substrings).
+#[cfg(not(target_family = "wasm"))]
 fn updates_maps(tokens: &[TokenView<'_>], program: &Program) -> bool {
     if has_map_helper_ident(tokens) {
         return true;
@@ -986,10 +993,12 @@ fn updates_maps(tokens: &[TokenView<'_>], program: &Program) -> bool {
             .any(defaults)
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn has_const_generic_params(params: &[TypeParam]) -> bool {
     params.iter().any(|g| g.constant)
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn has_any_const_generic(program: &Program) -> bool {
     program
         .functions
@@ -1503,6 +1512,7 @@ pub fn has_f_string(source: &str) -> bool {
 
 /// Stage A check for `prepare_host` on an already-gathered package snapshot.
 /// Uses lexed tokens and parsed ASTs (no `text.contains("dyn")`).
+#[cfg(not(target_family = "wasm"))]
 pub fn needs_host_preparation(source: &str) -> bool {
     direct_program(source).is_none()
 }
@@ -2412,6 +2422,7 @@ impl Scan<'_, '_> {
 }
 
 /// Definitive Stage A `requires_stage2` reason on a single source file.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub fn stage_a_requires_stage2_source(source: &str) -> Option<&'static str> {
     let tokens = lex_code(source);
     if let Some(reason) = lexical_requires_stage2_tokens(&tokens) {
@@ -2434,6 +2445,7 @@ pub fn stage_a_requires_stage2_source(source: &str) -> Option<&'static str> {
 /// Which lexical syntax that Stage 0 cannot parse earns the Stage 0-only
 /// guidance. `requires_stage2` features always do.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub enum Guidance {
     /// All of it: this build has no Stage 2.
     Syntax,
@@ -2443,9 +2455,9 @@ pub enum Guidance {
     FeaturesOnly,
 }
 
-/// Stage 0-only build diagnostic check: returns a Stage 2 reason if the source
-/// uses `requires_stage2` features or Stage 2-only syntax that Stage 0 cannot
-/// parse, without misclassifying genuine syntax errors.
+/// Stage 0-only / Playground Wasm diagnostic check: returns a Stage 2 reason
+/// if the source uses `requires_stage2` features or Stage 2-only syntax that
+/// Stage 0 cannot parse, without misclassifying genuine syntax errors.
 pub fn stage0_only_reason(source: &str, guidance: Guidance) -> Option<&'static str> {
     let tokens = lex_code(source);
     if let Some(reason) = lexical_requires_stage2_tokens(&tokens) {
@@ -2505,9 +2517,19 @@ pub fn stage0_only_reason_for_sources(
     tokens_borrow_in_callback(&files).map(|_| CALLBACK_BORROW)
 }
 
+/// Diagnostic message used by the Stage 0 Wasm Playground / Playground notebook
+/// when Stage 2 / Phase 17 syntax is encountered (ADR 0408).
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub fn playground_stage2_unsupported_message(reason: &str) -> String {
+    format!(
+        "Playground (Stage 0 Wasm) does not support Stage 2 syntax ({reason}) yet; use the distributed Stage 2 CLI"
+    )
+}
+
 /// Whether Stage A sees any `requires_stage2` candidate or macro/comptime/
 /// `@derive` declaration across the given package sources, requiring Stage B
 /// confirmation from Stage 2.
+#[cfg(not(target_family = "wasm"))]
 pub fn stage_a_package_candidate(sources: &[(String, String)]) -> bool {
     let mut any_affine = false;
     let mut any_local = false;
@@ -2534,16 +2556,65 @@ pub fn stage_a_package_candidate(sources: &[(String, String)]) -> bool {
     any_affine && any_local
 }
 
+/// Best-effort Stage A package-wide candidate check starting from a filesystem
+/// entry path (file, directory, or `shiki.toml`), used to preflight commands
+/// like `prove` only when Stage 2 features or dynamic declarations are present.
+#[cfg(not(target_family = "wasm"))]
+pub fn stage_a_package_candidate_for_path(entry: &Path, include_tests: bool) -> bool {
+    let mut found = false;
+    walk_package_files(entry, include_tests, |_, text| {
+        let tokens = lex_code(text);
+        if lexical_requires_stage2_tokens(&tokens).is_some() || has_dynamic_decl_tokens(&tokens) {
+            found = true;
+            return false;
+        }
+        match shiki_syntax::parse_syntax(text) {
+            Err(_) => {
+                found = true;
+                false
+            }
+            Ok(program) => {
+                if has_any_const_generic(&program) || program_requires_stage2(&program).is_some() {
+                    found = true;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    });
+    found
+}
+
 /// Best-effort Stage A package-wide scan starting from a filesystem entry path
 /// (file, directory, or `shiki.toml`), traversing local relative imports,
 /// sibling `tests/` modules, and transitive `[dependencies]` path dependencies.
 /// Used on Stage 0-only builds to detect Stage 2 syntax even in imported
 /// modules or dependencies.
+#[cfg(not(target_family = "wasm"))]
 pub fn stage0_only_reason_for_path(
     entry: &Path,
     include_tests: bool,
     guidance: Guidance,
 ) -> Option<(PathBuf, &'static str)> {
+    let mut hit = None;
+    walk_package_files(entry, include_tests, |path, text| {
+        if let Some(reason) = stage0_only_reason(text, guidance) {
+            hit = Some((path.to_path_buf(), reason));
+            false
+        } else {
+            true
+        }
+    });
+    hit
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn walk_package_files(
+    entry: &Path,
+    include_tests: bool,
+    mut visit: impl FnMut(&Path, &str) -> bool,
+) {
     let mut visited = BTreeSet::new();
     let mut visited_pkgs = BTreeSet::new();
     let mut queue = Vec::new();
@@ -2578,7 +2649,7 @@ pub fn stage0_only_reason_for_path(
             collect_manifest_deps(pkg_root, &mut visited_pkgs, &mut queue);
         }
     } else {
-        return None;
+        return;
     }
 
     let mut visited_files: Vec<(PathBuf, String)> = Vec::new();
@@ -2590,8 +2661,8 @@ pub fn stage0_only_reason_for_path(
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        if let Some(reason) = stage0_only_reason(&text, guidance) {
-            return Some((path, reason));
+        if !visit(&path, &text) {
+            return;
         }
         if let Ok(imports) = crate::imports::parse_imports(&text) {
             let owner_dir = path
@@ -2640,6 +2711,7 @@ pub fn stage0_only_reason_for_path(
     tokens_borrow_in_callback(&files).map(|k| (token_lists[k].0.clone(), CALLBACK_BORROW))
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn collect_manifest_package(
     pkg_root: &Path,
     include_tests: bool,
@@ -2660,6 +2732,7 @@ fn collect_manifest_package(
     collect_manifest_deps(pkg_root, visited_pkgs, out);
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn collect_manifest_deps(
     pkg_root: &Path,
     visited_pkgs: &mut BTreeSet<PathBuf>,
@@ -2689,6 +2762,7 @@ fn collect_manifest_deps(
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn collect_shiki_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;

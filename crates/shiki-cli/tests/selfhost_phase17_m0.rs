@@ -7,16 +7,17 @@
 //! - Fail-closed conflict & routing guarantees (`requires_stage2 && requires_host`,
 //!   `--pipeline legacy`, `--policy`, trace, `--timeout-ms`, host-only `test`
 //!   options before running any test, unmigrated subcommands `lint`/`doc`/
-//!   `debug`/`profile`/`fuzz`/`mcp`/`inspect`/`patch`, Stage 0-only build).
+//!   `debug`/`profile`/`fuzz`, Stage 0-only build).
+//!   (`inspect`/`patch`/`mcp` transitioned to Stage 2 `analysis` API in ADR 0408 / #735;
+//!   covered in `tests/selfhost_phase17_subcommands.rs`).
 #![cfg(not(target_family = "wasm"))]
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
 };
 
 fn stage2_bin() -> Option<Option<PathBuf>> {
@@ -564,18 +565,12 @@ fn requires_stage2_unmigrated_subcommands_fail_closed() {
         "import dynlib\nfn main() effects { Console } { println(dynlib.compute(35)) }\n",
     )
     .unwrap();
-    fs::write(
-        dir.path().join("patch.json"),
-        r#"{"schemaVersion":1,"revision":"sha256:0","hole":"x","replacement":"1"}"#,
-    )
-    .unwrap();
-
+    // `inspect`, `patch`, and `mcp` migrated to Stage 2 `analysis` API in ADR 0408 (#735);
+    // remaining unmigrated subcommands (`debug`, `profile`, `fuzz`) stay fail-closed.
     for (cmd_name, args) in [
         ("debug", &["debug", "main.shiki"][..]),
         ("profile", &["profile", "main.shiki"][..]),
         ("fuzz", &["fuzz", "main.shiki"][..]),
-        ("inspect", &["inspect", "main.shiki"][..]),
-        ("patch", &["patch", "main.shiki", "patch.json"][..]),
     ] {
         let out = run_stage2(dir.path(), &stage, args);
         assert!(
@@ -644,12 +639,9 @@ fn requires_stage2_unmigrated_subcommands_fail_closed() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let reply_line = stdout.lines().nth(1).unwrap_or("");
     let reply: Value = serde_json::from_str(reply_line).unwrap();
-    assert_eq!(reply["result"]["isError"], true, "{reply}");
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(
-        text.contains("SHK-B001") && text.contains("Stage 2"),
-        "mcp shiki_inspect should refuse requires_stage2: {text}"
-    );
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert!(reply["result"]["content"].is_array(), "{reply}");
 }
 
 #[test]
@@ -1364,26 +1356,46 @@ fn assist_json_guard_and_post_patch_recheck_and_comptime_derive() {
     )
     .unwrap();
 
-    // 1. `inspect --format=json` emits structured JSON error on `requires_stage2`.
+    // 1. `inspect --format=json` is migrated to Stage 2 `analysis` API (ADR 0408 / #735):
+    //    valid `requires_stage2` packages succeed, while type errors emit structured JSON.
     let insp = run_stage2(
         dir.path(),
         &stage,
         &["inspect", "--format=json", "dyn_main.shiki"],
     );
-    assert!(!insp.status.success());
-    let j = parse_first_json(&String::from_utf8_lossy(&insp.stderr));
+    assert!(
+        insp.status.success(),
+        "Stage 2 inspect should succeed on valid requires_stage2 package: {}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(ok_json["schemaVersion"], 2, "{ok_json}");
+    assert_eq!(ok_json["holes"].as_array().unwrap().len(), 0, "{ok_json}");
+
+    fs::write(
+        dir.path().join("dyn_bad.shiki"),
+        "import dynlib\nfn bad() -> Bool { dynlib.compute(1) }\n",
+    )
+    .unwrap();
+    let bad_insp = run_stage2(
+        dir.path(),
+        &stage,
+        &["inspect", "--format=json", "dyn_bad.shiki"],
+    );
+    assert!(!bad_insp.status.success());
+    let j = parse_first_json(&String::from_utf8_lossy(&bad_insp.stderr));
     assert_eq!(j["schemaVersion"], 1, "{j}");
     assert_eq!(j["severity"], "error", "{j}");
-    assert_eq!(j["code"], "SHK-B001", "{j}");
+    assert_eq!(j["code"], "SHK-T001", "{j}");
 
-    // 2. `patch` on an initially ordinary file that introduces `const N` in body
-    // MUST be rejected by post-patch `guard_unmigrated_sources`!
+    // 2. `patch` on a Stage 0-only build introducing `const N` in body still fails
+    //    closed with `SHK-B002`, while Stage 2 validates patches via `analysis` API.
     fs::write(
         dir.path().join("hole_const.shiki"),
         "fn len[const N: Nat](v: Vector[Int, N]) -> Int { ?body }\nfn main() {}\n",
     )
     .unwrap();
-    let inspected = run_stage2(dir.path(), &stage, &["inspect", "hole_const.shiki"]);
+    let inspected = run_stage0(dir.path(), &["inspect", "hole_const.shiki"]);
     assert!(
         inspected.status.success(),
         "initial inspect of ordinary hole file should succeed: {}",
@@ -1399,19 +1411,18 @@ fn assist_json_guard_and_post_patch_recheck_and_comptime_derive() {
         "replacement": "N"
     });
     fs::write(dir.path().join("patch_const.json"), patch_const.to_string()).unwrap();
-    let patched = run_stage2(
+    let patched_s0 = run_stage0(
         dir.path(),
-        &stage,
         &["patch", "hole_const.shiki", "patch_const.json"],
     );
     assert!(
-        !patched.status.success(),
-        "patch introducing const N value expression must fail closed"
+        !patched_s0.status.success(),
+        "Stage 0 patch introducing const N value expression must fail closed"
     );
-    let stderr = String::from_utf8_lossy(&patched.stderr);
+    let stderr = String::from_utf8_lossy(&patched_s0.stderr);
     assert!(
-        stderr.contains("SHK-B001") && stderr.contains("const generic value expression"),
-        "expected SHK-B001 from post-patch recheck, got: {stderr}"
+        stderr.contains("SHK-B002") && stderr.contains("const generic value expression"),
+        "expected SHK-B002 from Stage 0 post-patch recheck, got: {stderr}"
     );
 
     // 3. `comptime` and `@derive`-generated declarations triggering `requires_stage2`.

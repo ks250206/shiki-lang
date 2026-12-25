@@ -1096,6 +1096,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0404](specification/0404-deterministic-refinement-elision.md) | 決定的な予算付き線形判定による篩型・不変条件の実行時検査の省略と `--explain` の `SHK-B008`（Phase 17.4b / D1） |
 | [ADR 0406](specification/0406-sparse-dimensions-and-quantity-f32.md) | 疎な次元表によるユーザー定義基本次元と `Quantity[F32, U]` |
 | [ADR 0407](specification/0407-lint-and-doc-stage2.md) | `shiki lint`・`shiki doc` の Stage 2 移行と非厳密スパンに対する `--fix` 安全ガード |
+| [ADR 0408](specification/0408-phase17-remaining-subcommands-stage2.md) | `mcp` / `inspect` / `patch` の Stage 2 移行と `prove` / `repl` / `notebook` / `playground` / `debug` / `profile` / `fuzz` の段階移行設計 |
 | [ADR 0410](specification/0410-codec-generic-methods-and-typed-async-handlers.md) | Codec 制約付きメソッド・impl の総称制約・型付き非同期ハンドラー |
 | [ADR 0411](specification/0411-dyn-trait-async-methods-core.md) | Core におけるトレイトオブジェクトの非同期メソッド |
 

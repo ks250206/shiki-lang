@@ -9,6 +9,15 @@ pub fn parse_imports(source: &str) -> Fallible<Vec<Import>> {
     shiki_syntax::parse_imports(&scrub(source))
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[allow(dead_code)]
+pub(crate) fn scrub_f_strings(source: &str) -> String {
+    if !source.contains("f\"") {
+        return source.to_owned();
+    }
+    scrub(source)
+}
+
 // Skip an ordinary, multiline or raw string, or a character literal.
 fn quoted(bytes: &[u8], start: usize, raw: bool) -> usize {
     let after_prefix = start + usize::from(raw);

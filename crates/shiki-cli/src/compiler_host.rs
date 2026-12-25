@@ -1051,7 +1051,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             result
         }
-        "Process.spawn" if arg(0)? == "\0prove" => status(verify(&args[2..])?),
+        "Process.spawn" if arg(0)? == "\0prove" => verify(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0component-layout" => {
             let mut result = status(true);
             result[1] = component::layout(arg(2)?).inspect_err(|e| {
@@ -1625,7 +1625,22 @@ mod builtin_args;
 #[allow(dead_code)]
 mod rewrite;
 
-fn verify(args: &[&str]) -> io::Result<bool> {
+fn prove_requires_stage2_reason(keyed: &[(String, String)]) -> Option<String> {
+    if let Some(reason) = keyed
+        .iter()
+        .find_map(|(_, s)| crate::stage2_detect::stage_a_requires_stage2_source(s))
+    {
+        return Some(reason.to_owned());
+    }
+    if crate::stage2_detect::stage_a_package_candidate(keyed)
+        && let Ok(Some(reason)) = crate::stage2_query::query_requires_stage2(keyed)
+    {
+        return Some(reason);
+    }
+    None
+}
+
+fn verify(args: &[&str]) -> io::Result<Vec<String>> {
     let [ms, json, filter, vc, rest @ ..] = args else {
         return Err(io::Error::other("invalid proof request"));
     };
@@ -1659,9 +1674,25 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     }
     // vc1 is an index, never executable SMT. Regenerate queries from the
     // supplied snapshot, with no filesystem reload between check and solve.
-    // Validate vc1 against the original offsets above, then reparse the
-    // same Stage 2 translations as the interpreter, including imports.
+    // Validate vc1 against the original offsets above, then fail closed if the
+    // snapshot requires Stage 2 (never silently falling back to the frozen
+    // Stage 0 checker for VC generation, ADR 0408).
     let written = sources.clone();
+    let keyed_written: Vec<(String, String)> = keys
+        .iter()
+        .zip(&written)
+        .map(|(k, (_, src))| ((*k).to_owned(), src.clone()))
+        .collect();
+    if let Some(reason) = prove_requires_stage2_reason(&keyed_written) {
+        let d = shiki_syntax::Diagnostic::new(
+            "SHK-B001",
+            shiki_syntax::Span::default(),
+            format!(
+                "`shiki prove` VC generation does not support packages requiring Stage 2 ({reason}) yet"
+            ),
+        );
+        return Ok(failed(&d, &written, *json == "true"));
+    }
     let open = |(), module: &str| {
         let id = keys
             .iter()
@@ -1783,7 +1814,7 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     let program = shiki_interpreter::prepare_host(program);
     let checked = shiki_interpreter::check(&program).map_err(|d| io::Error::other(d.message))?;
     let ms = ms.parse().map_err(io::Error::other)?;
-    Ok(crate::prove::run(
+    Ok(status(crate::prove::run(
         &program,
         &checked,
         ms,
@@ -1791,7 +1822,7 @@ fn verify(args: &[&str]) -> io::Result<bool> {
         &Default::default(),
         &ordered,
         Some(filter),
-    ))
+    )))
 }
 
 #[path = "interop/wasm.rs"]
@@ -2385,8 +2416,20 @@ fn verify_resolves_bundled_stdlib_imported_by_dependency() {
         "std/math.shiki",
         std_math,
     ];
-    let ok = verify(&args).expect("verify should resolve std.math imported by dependency");
-    assert!(ok);
+    let out = verify(&args).expect("verify should resolve std.math imported by dependency");
+    assert_eq!(out[0], "0", "verify failed: {out:?}");
+}
+
+#[test]
+fn verify_fails_closed_on_requires_stage2_without_stage0_fallback() {
+    let entry = "fn vec_len[const N: Nat](v: Vector[Int, N]) -> Int\n  requires true\n{\n  let _ = v\n  N\n}\n";
+    let args = ["1000", "true", "", "", "@", "src/main.shiki", entry];
+    let out = verify(&args).expect("verify should return structured fail-closed response");
+    assert_eq!(out[0], "1", "expected non-zero status: {out:?}");
+    assert!(
+        out[2].contains("SHK-B001") && out[2].contains("Stage 2"),
+        "expected SHK-B001 Stage 2 refusal, got: {out:?}"
+    );
 }
 fn digit(b: u8) -> io::Result<u32> {
     (b as char)

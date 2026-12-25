@@ -445,7 +445,7 @@ fn ordinary_standalone(source: &str) -> bool {
 
 /// The Stage 0-only guidance of this run. A source tree or an embedded
 /// Stage 2 can rewrite `f"..."` before the frozen parser reads it (`load`).
-pub fn guidance() -> crate::stage2_detect::Guidance {
+pub(crate) fn guidance() -> crate::stage2_detect::Guidance {
     use crate::stage2_detect::Guidance;
     if stage0_selected() {
         Guidance::FeaturesOnly
@@ -778,15 +778,22 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
                 | "fuzz"
                 | "inspect"
                 | "patch"
+                | "notebook"
         ) {
+            let cmd = args.first()?.as_str();
             let mut iter = flags.iter().skip(1);
             let mut entry: Option<&str> = None;
             while let Some(arg) = iter.next() {
                 if takes_value(arg) {
                     iter.next();
+                } else if cmd == "notebook" && entry.is_none() && arg == "serve" {
+                    continue;
                 } else if !arg.starts_with('-') && entry.is_none() {
                     entry = Some(arg.as_str());
                 }
+            }
+            if cmd == "notebook" && entry.is_none() {
+                return None;
             }
             let entry = entry.unwrap_or_else(|| {
                 if Path::new("shiki.toml").exists() {
@@ -797,7 +804,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
             });
             if let Some((file, reason)) = crate::stage2_detect::stage0_only_reason_for_path(
                 Path::new(entry),
-                matches!(args.first()?.as_str(), "check" | "test"),
+                matches!(cmd, "check" | "test"),
                 guidance(),
             ) {
                 return Some(crate::report(
@@ -982,6 +989,57 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         .windows(2)
         .find(|a| a[0] == "--registry")
         .map(|a| std::path::PathBuf::from(&a[1]));
+    // For direct Stage 2 `prove` on packages with Stage 2 / dynamic candidates,
+    // run authoritative Stage 2 check preflight first so Stage 2 type errors and
+    // `requires_stage2` (`SHK-B001`) are reported cleanly before `prove.request`
+    // re-parses unspecialized sources or invokes Stage 0 VC generation (ADR 0408).
+    if args[0] == "prove" && !preflight {
+        let mut iter = request.iter().skip(1);
+        let mut entry: Option<&str> = None;
+        while let Some(arg) = iter.next() {
+            if takes_value(arg) {
+                iter.next();
+            } else if !arg.starts_with('-') && entry.is_none() {
+                entry = Some(arg.as_str());
+            }
+        }
+        if let Some(path) = entry
+            && crate::stage2_detect::stage_a_package_candidate_for_path(Path::new(path), false)
+        {
+            let mut check = vec![
+                "check".into(),
+                "--for-host".into(),
+                "`shiki prove` VC generation".into(),
+                "--for-host-meta".into(),
+                "prove:wasm".into(),
+                path.to_owned(),
+            ];
+            let is_pkg = !Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext == "shiki");
+            if is_pkg {
+                check.push("--no-tests".into());
+            }
+            if flags.windows(2).any(|a| a == ["--format", "json"])
+                || flags.iter().any(|a| a == "--format=json")
+            {
+                check.push("--format=json".into());
+            }
+            if flags.iter().any(|s| s == "--locked") {
+                check.push("--locked".into());
+            }
+            shiki_compiler::compiler_host::set_stage2_graph_options(
+                graph_offline,
+                graph_registry.clone(),
+            );
+            let check_res = invoke(check);
+            shiki_compiler::compiler_host::set_stage2_graph_options(false, None);
+            if let Some(code) = check_res.filter(|c| *c != ExitCode::SUCCESS) {
+                return Some(code);
+            }
+            crate::pipeline::route::discard();
+        }
+    }
     shiki_compiler::compiler_host::set_stage2_graph_options(graph_offline, graph_registry);
     shiki_compiler::compiler_host::set_stage2_stale_wasm(
         stale_wasm_build_target(args, !preflight).map(|(dest, _)| dest),

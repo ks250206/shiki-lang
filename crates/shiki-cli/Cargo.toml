@@ -501,6 +501,10 @@ name = "selfhost_phase17_lint_doc"
 path = "tests/selfhost_phase17_lint_doc.rs"
 
 [[test]]
+name = "selfhost_phase17_subcommands"
+path = "tests/selfhost_phase17_subcommands.rs"
+
+[[test]]
 name = "selfhost_tests_dir_parity"
 path = "tests/selfhost_tests_dir_parity.rs"
 

@@ -637,3 +637,28 @@ pub fn query_analysis_with_binary(
     let raw = invoke_subprocess(binary, "analysis", &input)?;
     parse_analysis_response(&raw, request.document_version, request.graph_generation)
 }
+
+/// Authoritative Stage B `requires-stage2` query over an in-memory snapshot
+/// via the active Stage 2 backend (reentrancy-safe inside Stage 2 callbacks).
+pub fn query_requires_stage2(files: &[(String, String)]) -> Result<Option<String>, QueryError> {
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut input = Vec::with_capacity(files.len() * 2);
+    for (key, source) in files {
+        input.push(key.clone());
+        input.push(source.clone());
+    }
+    match invoke_query("requires-stage2", input) {
+        Ok(reason) => Ok((!reason.is_empty()).then_some(reason)),
+        // `requires-stage2` writes an empty diagnostics file when no Stage 2
+        // feature is required; treat that specific case as `Ok(None)`.
+        Err(QueryError::Transport(msg))
+            if msg.contains("returned empty response")
+                || msg.contains("produced no response payload") =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}

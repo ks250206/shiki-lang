@@ -39,7 +39,6 @@ mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
 mod rewrite;
-#[cfg(not(target_family = "wasm"))]
 mod stage2_detect;
 #[cfg(not(target_family = "wasm"))]
 use shiki_compiler::stage2_query;
@@ -3283,6 +3282,17 @@ fn load_snapshot(
         {
             return Err(frontend::needs_distributed_cli(reason));
         }
+    }
+    #[cfg(target_family = "wasm")]
+    if let Some(reason) = inputs
+        .iter()
+        .find_map(|(_, s)| stage2_detect::stage0_only_reason(s, stage2_detect::Guidance::Syntax))
+    {
+        return Err(Diagnostic::new(
+            "SHK-B002",
+            Span::default(),
+            stage2_detect::playground_stage2_unsupported_message(reason),
+        ));
     }
     #[cfg(target_family = "wasm")]
     let mut bindings = Vec::<Diagnostic>::new();
