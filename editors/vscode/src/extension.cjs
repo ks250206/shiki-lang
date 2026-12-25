@@ -3,9 +3,75 @@ const { spawn } = require('node:child_process')
 const path = require('node:path')
 const { LanguageClient, TransportKind } = require('vscode-languageclient/node')
 
+const RELEASES_URL = 'https://github.com/ks250206/shiki-lang/releases'
+const ACTION_INSTALL_RELEASES = 'Install Shiki (Releases)'
+const ACTION_CONFIGURE_PATH = 'Configure shiki.executablePath'
+const LSP_DOCUMENT_SELECTOR = Object.freeze([
+  Object.freeze({ language: 'shiki', scheme: 'file' }),
+  Object.freeze({ language: 'shiki', scheme: 'untitled' }),
+])
+
 let client
 // One `shiki notebook serve` process per file and mode (ADR 0101).
 const servers = new Map()
+
+function errorText(error) {
+  if (typeof error === 'string') return error
+  if (error && typeof error.message === 'string') return error.message
+  return String(error ?? '')
+}
+
+function isMissingCliError(error) {
+  if (!error) return false
+  if (typeof error === 'object') {
+    if (error.code === 'ENOENT' || error.errno === -2) return true
+    if (error.cause && isMissingCliError(error.cause)) return true
+  }
+  const message = errorText(error)
+  return /\bENOENT\b|Launching server using command .* failed|not found|cannot find the file/i.test(message)
+}
+
+function formatMissingCliMessage(command, error) {
+  if (isMissingCliError(error)) {
+    return (
+      `Shiki CLI ("${command}") was not found. ` +
+      'Install Shiki via install.sh / install.ps1 or GitHub Releases, ' +
+      'or configure shiki.executablePath and reload the window.'
+    )
+  }
+  const detail = errorText(error).trim()
+  const suffix = detail ? `: ${detail}` : '.'
+  return (
+    `Failed to start the Shiki CLI ("${command}")${suffix} ` +
+    'Install Shiki via install.sh / install.ps1 or GitHub Releases, ' +
+    'or check shiki.executablePath and reload the window.'
+  )
+}
+
+function showCliErrorPrompt(command, error) {
+  const message = formatMissingCliMessage(command, error)
+  const choice = vscode.window.showErrorMessage(
+    message,
+    ACTION_INSTALL_RELEASES,
+    ACTION_CONFIGURE_PATH,
+  )
+  if (choice && typeof choice.then === 'function') {
+    return choice.then(selected => {
+      if (selected === ACTION_INSTALL_RELEASES) {
+        return vscode.env.openExternal(vscode.Uri.parse(RELEASES_URL))
+      }
+      if (selected === ACTION_CONFIGURE_PATH) {
+        return vscode.commands.executeCommand('workbench.action.openSettings', 'shiki.executablePath')
+      }
+      return undefined
+    }, () => undefined)
+  }
+  return Promise.resolve(undefined)
+}
+
+function resolveExecutablePath() {
+  return vscode.workspace.getConfiguration('shiki').get('executablePath', 'shiki')
+}
 
 function serve(command, file, app) {
   const key = file + (app ? '\0app' : '')
@@ -28,7 +94,7 @@ function serve(command, file, app) {
     child.on('error', reject)
     child.on('exit', code => {
       servers.delete(key)
-      reject(new Error(err.trim() || 'shiki notebook serve exited with ' + code))
+      reject(new Error(err.trim() || 'shiki notebook serve exited with code ' + code))
     })
   })
   servers.set(key, { child, url })
@@ -37,9 +103,15 @@ function serve(command, file, app) {
 }
 
 async function openNotebook(command, uri, app) {
+  if (vscode.workspace.isTrusted === false) {
+    vscode.window.showErrorMessage(
+      'Shiki Notebooks require a trusted workspace. Trust this workspace before running notebook code.',
+    )
+    return undefined
+  }
   const target = uri instanceof vscode.Uri ? uri : vscode.window.activeTextEditor?.document.uri
   if (!target || target.scheme !== 'file' || !target.fsPath.endsWith('.shiki')) {
-    vscode.window.showErrorMessage('Shiki のファイルを開いてから実行してください。')
+    vscode.window.showErrorMessage('Save or open a local .shiki file before opening a Shiki Notebook.')
     return undefined
   }
   const doc = vscode.workspace.textDocuments.find(d => d.uri.toString() === target.toString())
@@ -54,33 +126,43 @@ async function openNotebook(command, uri, app) {
     }
     return url
   } catch (error) {
-    vscode.window.showErrorMessage('Notebook を起動できません: ' + error.message)
+    if (isMissingCliError(error)) {
+      showCliErrorPrompt(command, error)
+    } else {
+      vscode.window.showErrorMessage('Failed to start Shiki Notebook: ' + errorText(error))
+    }
     return undefined
   }
 }
 
 exports.activate = async function (context) {
-  const command = vscode.workspace.getConfiguration('shiki').get('executablePath', 'shiki')
+  if (vscode.workspace.isTrusted === false) {
+    return
+  }
+  const command = resolveExecutablePath()
   context.subscriptions.push(
-    vscode.commands.registerCommand('shiki.openNotebook', uri => openNotebook(command, uri, false)),
-    vscode.commands.registerCommand('shiki.openNotebookApp', uri => openNotebook(command, uri, true)),
+    vscode.commands.registerCommand('shiki.openNotebook', uri => openNotebook(resolveExecutablePath(), uri, false)),
+    vscode.commands.registerCommand('shiki.openNotebookApp', uri => openNotebook(resolveExecutablePath(), uri, true)),
     vscode.commands.registerCommand('shiki.stopNotebooks', () => stopServers()),
     { dispose: stopServers },
   )
   client = new LanguageClient('shiki', 'Shiki', {
     command, args: ['lsp'], transport: TransportKind.stdio,
-  }, { documentSelector: [{language: 'shiki', scheme: 'file'}] })
+  }, { documentSelector: LSP_DOCUMENT_SELECTOR.map(entry => ({ ...entry })) })
   try {
     await client.start()
     context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('shiki-source', {
       async provideTextDocumentContent(uri) {
         const text = await client.sendRequest('shiki/source', { uri: uri.toString() })
-        if (typeof text !== 'string') throw new Error('依存を開いているプロジェクトとロックを確認してください。')
+        if (typeof text !== 'string') {
+          throw new Error('Could not load verified dependency source. Check the open Shiki project and lockfile.')
+        }
         return text
       },
     }))
   } catch (error) {
-    vscode.window.showErrorMessage('Shiki を起動できません。CLI のインストールと shiki.executablePath を確認してください。')
+    client = undefined
+    showCliErrorPrompt(command, error)
     throw error
   }
 }
@@ -92,5 +174,19 @@ function stopServers() {
 
 exports.deactivate = () => {
   stopServers()
-  return client?.stop()
+  const activeClient = client
+  client = undefined
+  return activeClient?.stop()
+}
+
+exports._testing = {
+  RELEASES_URL,
+  ACTION_INSTALL_RELEASES,
+  ACTION_CONFIGURE_PATH,
+  LSP_DOCUMENT_SELECTOR,
+  isMissingCliError,
+  formatMissingCliMessage,
+  showCliErrorPrompt,
+  openNotebook,
+  stopServers,
 }

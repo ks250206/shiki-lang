@@ -1111,6 +1111,60 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("gh release create", runs)
         self.assertIn("--verify-tag", runs)
 
+    def test_publish_extension_job_security_and_opt_in_registries(self):
+        self.assertIn("publish-extension", self.jobs)
+        ext = self.jobs["publish-extension"]
+        self.assertEqual(set(ext["needs"]), {"publish"})
+        self.assertNotIn("permissions", ext, "publish-extension must inherit top-level contents: read")
+
+        job_if = ext.get("if", "")
+        self.assertIn("github.event_name == 'push'", job_if)
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')", job_if)
+        self.assertIn("github.ref_protected == true", job_if)
+
+        steps = ext["steps"]
+        self.assertTrue(
+            any(s.get("with", {}).get("name") == "release-staged-bundle" for s in steps),
+            "publish-extension must download release-staged-bundle",
+        )
+        runs = "\n".join(s.get("run", "") for s in steps)
+        self.assertIn("sha256sum -c SHA256SUMS.txt", runs)
+
+        vsce_step = next(
+            (s for s in steps if (s.get("env") or {}).get("VSCE_PAT") == "${{ secrets.VSCE_PAT }}"),
+            None,
+        )
+        self.assertIsNotNone(vsce_step, "missing VSCE_PAT Marketplace publish step")
+        self.assertNotIn("continue-on-error", vsce_step)
+        vsce_run = vsce_step.get("run", "")
+        self.assertIn("skipping Visual Studio Marketplace", vsce_run)
+        self.assertIn("env -u VSCE_PAT npm ci --ignore-scripts", vsce_run)
+        self.assertIn("vsce publish", vsce_run)
+        self.assertIn("dist/release/shiki-lang.vsix", vsce_run)
+        self.assertNotIn("--pat", vsce_run, "VSCE_PAT must be read from env, not passed on CLI argv")
+
+        ovsx_step = next(
+            (s for s in steps if (s.get("env") or {}).get("OVSX_PAT") == "${{ secrets.OVSX_PAT }}"),
+            None,
+        )
+        self.assertIsNotNone(ovsx_step, "missing OVSX_PAT Open VSX publish step")
+        self.assertNotIn("continue-on-error", ovsx_step)
+        ovsx_run = ovsx_step.get("run", "")
+        self.assertIn("skipping Open VSX Registry", ovsx_run)
+        self.assertIn("env -u OVSX_PAT npm install", ovsx_run)
+        self.assertIn("ovsx@1.5.0", ovsx_run)
+        self.assertIn("--ignore-scripts", ovsx_run)
+        self.assertRegex(ovsx_run, r'ovsx"?\s+publish')
+        self.assertIn("dist/release/shiki-lang.vsix", ovsx_run)
+        self.assertNotIn("--pat", ovsx_run, "OVSX_PAT must be read from env, not passed on CLI argv")
+
+        # Both release.yml and ci.yml editor jobs must run unit tests before packaging.
+        ci = _load_yaml(WORKFLOWS_DIR / "ci.yml")
+        for label, editor_job in (("release.yml", self.jobs["editor"]), ("ci.yml", ci["jobs"]["editor"])):
+            editor_runs = "\n".join(s.get("run", "") for s in editor_job["steps"])
+            self.assertIn("npm run test:unit", editor_runs, label)
+            self.assertIn("npm run package", editor_runs, label)
+
     def test_tag_check_linux_glibc_bash_and_windows_offline_isolation(self):
         verify_runs = "\n".join(s.get("run", "") for s in self.jobs["verify-tag"]["steps"])
         self.assertIn("scripts/release_tag.py check", verify_runs)

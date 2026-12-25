@@ -1,11 +1,15 @@
 {
   "name": "shiki-lang",
   "displayName": "Shiki Language",
-  "description": "Diagnostics, types, navigation, completion, syntax highlighting and formatting for Shiki (式).",
+  "description": "Diagnostics, types, navigation, completion, syntax highlighting, formatting, and interactive notebooks for Shiki (式).",
   "version": "1.0.0",
   "publisher": "ks250206",
   "license": "MIT",
-  "private": true,
+  "homepage": "https://ks250206.github.io/shiki-lang/",
+  "bugs": {
+    "url": "https://github.com/ks250206/shiki-lang/issues"
+  },
+  "qna": "https://github.com/ks250206/shiki-lang/issues",
   "repository": {
     "type": "git",
     "url": "https://github.com/ks250206/shiki-lang.git",
@@ -18,6 +22,17 @@
     "Programming Languages",
     "Formatters"
   ],
+  "keywords": [
+    "shiki",
+    "language",
+    "lsp",
+    "formatter",
+    "notebook"
+  ],
+  "galleryBanner": {
+    "color": "#da3928",
+    "theme": "dark"
+  },
   "main": "./dist/extension.js",
   "activationEvents": [
     "onLanguage:shiki",
@@ -95,7 +110,7 @@
       "editor/title": [
         {
           "command": "shiki.openNotebook",
-          "when": "resourceLangId == shiki",
+          "when": "resourceLangId == shiki && resourceScheme == file",
           "group": "navigation"
         }
       ],
@@ -109,11 +124,11 @@
       "commandPalette": [
         {
           "command": "shiki.openNotebook",
-          "when": "editorLangId == shiki"
+          "when": "editorLangId == shiki && resourceScheme == file"
         },
         {
           "command": "shiki.openNotebookApp",
-          "when": "editorLangId == shiki"
+          "when": "editorLangId == shiki && resourceScheme == file"
         }
       ]
     }
@@ -122,6 +137,7 @@
     "build": "node scripts.mjs",
     "vscode:prepublish": "npm run build",
     "package": "vsce package --no-dependencies --out shiki-lang.vsix",
+    "test:unit": "node --test test/unit.test.cjs",
     "test": "node test/run.cjs"
   },
   "devDependencies": {
