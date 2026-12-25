@@ -237,7 +237,7 @@ Shiki のファイルはディレクトリ階層とドット区切りモジュ�
 | `shiki check [PATH] --profile strict` | 全関数の契約検証と証明書の厳格チェック |
 | `shiki prove [FILE]` | `requires` / `ensures` / `invariant` / `decreases` から VC を生成し Z3 / cvc5 で証明 |
 | `shiki kernel [FILE]` / `shiki model [JSON]` | 依存等式証明カーネルの検査・有限状態機械のモデル検査 |
-| `shiki test [PATH]` | `@test` 関数の実行（`--filter`, `--failed`, `-u`/`--update-snapshots`, `--watch`, `--timeout-ms`, `--coverage-lcov`, `--junit`, `--no-capture`） |
+| `shiki test [PATH]` | `@test` 関数の実行（`--filter`, `--failed`, `-u`/`--update-snapshots`, `--watch`, `--timeout-ms`, `--list`, `--junit`, `--no-capture`） |
 | `shiki debug [FILE] --interactive --break LINE` | ステップ実行デバッガ |
 | `shiki bench [FILE]` / `shiki profile [FILE]` | ベンチマーク計測・段階別ヒープ割り当てプロファイル |
 | `shiki compat` / `shiki abi` | Edition 2026 互換性検査・WASM/ネイティブ ABI 照合 |

@@ -651,7 +651,7 @@ fn declaration_start(p: Input, i: Int) -> Bool {
   }
   let keyword = ["@", "pub", "const", "ghost", "lemma", "async", "theorem", "axiom", "type", "newtype", "struct", "enum", "trait", "impl", "import"].contains(text)
   let effect = text == "effect" && next != "" && next.get(0).unwrap().is_uppercase()
-  keyword || text == "fn" && next != "(" || effect || text == "macro" && p.ts[i + 1].kind == Kind.Ident || text == "generator" && next == "fn" || text == "affine" && (next == "struct" || next == "enum")
+  keyword || text == "fn" && next != "(" || effect || text == "macro" && p.ts[i + 1].kind == Kind.Ident || text == "generator" && next == "fn" || text == "affine" && (next == "struct" || next == "enum") || text == "linear" && next == "struct"
 }
 
 fn decimal_nat(w: String) -> Bool {
@@ -3761,7 +3761,7 @@ fn prefix(p: Input, a: Int, b: Int) -> Prefix {
         visibility = Visibility.Package
         i = p.close[i] + 1
       }
-    } else if modifier(p.w[i]) && p.w[i + 1] != ":" {
+    } else if (modifier(p.w[i]) && p.w[i + 1] != ":") || (p.w[i] == "linear" && p.w[i + 1] == "struct") {
       if p.w[i] == "async" { asynchronous = true }
       if p.w[i] == "ghost" || p.w[i] == "lemma" || p.w[i] == "generator" { attrs = attrs.push(Attribute { span: span(p, i, i + 1), name: name(p, i), arguments: [] }) }
       i += 1
@@ -5351,7 +5351,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
             None => (),
           }
         }
-        structs = structs.push(ast.Struct { invariants: fs.invariants, affine: h.next > 0 && p.w[h.next - 1] == "affine", name: key, generics: params, fields: members, attributes: h.attrs, visibility })
+        structs = structs.push(ast.Struct { invariants: fs.invariants, affine: h.next > 0 && ["affine", "linear"].contains(p.w[h.next - 1]), name: key, generics: params, fields: members, attributes: h.attrs, visibility })
       },
       "Enum" => {
         let mut variants: Array[ast.Variant] = []

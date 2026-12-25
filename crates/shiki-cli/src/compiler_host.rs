@@ -5,6 +5,8 @@ use std::{fs, io, path::Path};
 mod frame;
 pub mod native;
 pub mod route;
+mod test_process;
+pub(crate) mod test_runner;
 use route::By;
 
 /// Tests break the result type of `main` with SHIKI_TEST_CORE_FAULT, to check
@@ -255,7 +257,7 @@ fn stage2_route_override(
         "external"
     };
     let args = embedded.unwrap_or_else(|| std::env::args().skip(1).collect());
-    let Some(command @ ("run" | "build" | "science")) =
+    let Some(command @ ("run" | "build" | "science" | "test")) =
         cmd_override.or_else(|| args.first().map(String::as_str))
     else {
         return;
@@ -1110,6 +1112,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                 Path::new(arg(2)?),
                 arg(3)?.as_bytes(),
                 args.get(4).copied().unwrap_or(""),
+                args.get(5).copied(),
             );
             vec![code.to_string(), String::new(), String::new()]
         }
@@ -1117,13 +1120,8 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0core-bench" => gpu::bench_service(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0gpu" => gpu_service(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0gpu-science" => science_service(&args[2..])?,
-        "Process.spawn" if matches!(arg(0)?, "\0jit" | "\0interpreter" | "\0test-core") => {
-            execute_core(
-                arg(2)?,
-                arg(3)? == "true",
-                arg(0)? == "\0jit",
-                arg(0)? != "\0test-core",
-            )?
+        "Process.spawn" if matches!(arg(0)?, "\0jit" | "\0interpreter") => {
+            execute_core(arg(2)?, arg(3)? == "true", arg(0)? == "\0jit")?
         }
         "Fs.list" => {
             let mut names = fs::read_dir(arg(0)?)?
@@ -1286,11 +1284,8 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             stage2_route(Some("native"), "core", None);
             live(command.args(&args[3..]))?
         }
-        "Process.spawn" if arg(0)? == "\0test" => {
-            let mut command = host_command(arg(2)?, "")?;
-            test_process(command.args(&args[3..]))?
-        }
-        "Process.spawn" if arg(0)? == "\0test-record" => record_test_failures(&args[2..])?,
+        "Process.spawn" if arg(0)? == "\0test-plan" => test_runner::select(&args[2..])?,
+        "Process.spawn" if arg(0)? == "\0test-run" => test_runner::run(arg(2)?, arg(3)?)?,
         "Process.spawn" => {
             let driver = match arg(0)? {
                 "cc" if cfg!(target_env = "msvc") => "clang",
@@ -1351,6 +1346,18 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             } else {
                 command.output()?
             };
+            if output.status.success()
+                && flags.starts_with(&["program.o", "runtime.o"])
+                && route::enabled()
+                && STAGE2_ARGS.with_borrow(|args| {
+                    args.as_ref().map_or_else(
+                        || std::env::args().nth(1).as_deref() == Some("test"),
+                        |args| args.first().is_some_and(|a| a == "test"),
+                    )
+                })
+            {
+                route::note("native-link", By::Stage2, serde_json::json!({}));
+            }
             vec![
                 output.status.code().unwrap_or(1).to_string(),
                 String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1912,12 +1919,7 @@ fn user_input(request: &str) -> io::Result<crate::Input> {
     Ok(input)
 }
 
-fn execute_core(
-    request: &str,
-    json: bool,
-    jit: bool,
-    record_route: bool,
-) -> io::Result<Vec<String>> {
+fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>> {
     let mut input = user_input(request)?;
     if let Err(errors) = crate::ir::verify(&input.core) {
         return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));
@@ -1949,9 +1951,7 @@ fn execute_core(
             .function("main")
             .or_else(|| code.function("@::main"))
             .ok_or_else(|| io::Error::other("missing main function"))?;
-        if record_route {
-            stage2_route(Some(target), "core", None);
-        }
+        stage2_route(Some(target), "core", None);
         Ok(match code.call(main, None) {
             Ok(_) => Ok(()),
             Err(d) => Err(failed(&d, &input.sources, json)),
@@ -1969,9 +1969,7 @@ fn execute_core(
                     .function("main")
                     .or_else(|| vm.function("@::main"))
                     .ok_or_else(|| io::Error::other("missing main function"))?;
-                if record_route {
-                    stage2_route(Some(target), "core", None);
-                }
+                stage2_route(Some(target), "core", None);
                 vm.run_entry(
                     main,
                     verified.program().functions[main.0].signature.item.span,
@@ -2389,145 +2387,6 @@ fn live(command: &mut std::process::Command) -> io::Result<Vec<String>> {
         .code()
         .unwrap_or(1);
     Ok(vec![code.to_string(), String::new(), String::new()])
-}
-
-fn test_process(command: &mut std::process::Command) -> io::Result<Vec<String>> {
-    use std::{
-        io::{Read, Seek},
-        process::Stdio,
-        time::{Duration, Instant},
-    };
-    // A pipe can fill before try_wait observes exit. Only failures need stderr.
-    let mut errors = tempfile::tempfile()?;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(errors.try_clone()?)
-        .spawn()?;
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            errors.rewind()?;
-            let mut bytes = Vec::new();
-            errors.read_to_end(&mut bytes)?;
-            return Ok(vec![
-                status.code().unwrap_or(1).to_string(),
-                String::new(),
-                String::from_utf8_lossy(&bytes).into_owned(),
-            ]);
-        }
-        if start.elapsed() >= Duration::from_secs(10) {
-            child.kill()?;
-            child.wait()?;
-            return Ok(vec![
-                "1".into(),
-                String::new(),
-                "test timed out after 10000 ms".into(),
-            ]);
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Update the failed-test record (`$SHIKI_TEST_CACHE/test-v1/<slot>.json`) for
-/// direct Stage 2 `shiki test` runs using the exact ADR 0087 schema and rules
-/// of `testing.rs::state::update`.
-fn record_test_failures(args: &[&str]) -> io::Result<Vec<String>> {
-    use sha2::{Digest, Sha256};
-    use std::{collections::BTreeSet, env, path::PathBuf};
-
-    let [entry_arg, json_arg, all_arg, passed_arg, failed_arg] = args else {
-        return Err(io::Error::other("invalid test record request"));
-    };
-    let json = *json_arg == "true";
-    let Some(base) = (match env::var_os("SHIKI_TEST_CACHE") {
-        Some(value) => Some(PathBuf::from(value)),
-        None => env::var_os(if cfg!(windows) {
-            "LOCALAPPDATA"
-        } else {
-            "XDG_CACHE_HOME"
-        })
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| env::home_dir().map(|p| p.join(".cache")))
-        .map(|p| p.join("shiki")),
-    })
-    .filter(|p| p.is_absolute()) else {
-        return Ok(status(true));
-    };
-    let entry_path = Path::new(entry_arg);
-    let canonical = match fs::canonicalize(entry_path) {
-        Ok(p) => p,
-        Err(_) => {
-            let Some(parent) = entry_path.parent().and_then(|p| fs::canonicalize(p).ok()) else {
-                return Ok(status(true));
-            };
-            let Some(name) = entry_path.file_name() else {
-                return Ok(status(true));
-            };
-            parent.join(name)
-        }
-    };
-    let entry = canonical.display().to_string();
-    let slot = Sha256::digest(entry.as_bytes())[0];
-    let path = base.join("test-v1").join(format!("{slot:02x}.json"));
-
-    let split_names = |text: &str| -> BTreeSet<String> {
-        text.lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    let all = split_names(all_arg);
-    let passed = split_names(passed_arg);
-    let failed_now = split_names(failed_arg);
-
-    let previous = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .filter(|v| v["schemaVersion"] == serde_json::json!(1) && v["entry"] == entry)
-        .and_then(|v| {
-            v["failed"].as_array().and_then(|arr| {
-                arr.iter()
-                    .map(|n| n.as_str().map(str::to_owned))
-                    .collect::<Option<BTreeSet<_>>>()
-            })
-        })
-        .unwrap_or_default();
-
-    let mut failed: BTreeSet<String> = previous.into_iter().filter(|n| all.contains(n)).collect();
-    for name in passed {
-        failed.remove(&name);
-    }
-    for name in failed_now {
-        failed.insert(name);
-    }
-
-    let payload = serde_json::json!({
-        "schemaVersion": 1,
-        "entry": entry,
-        "failed": failed,
-    })
-    .to_string();
-    let write_res = fs::create_dir_all(path.parent().expect("record directory")).and_then(|()| {
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let file = crate::output_file(dir, 0o666)?;
-        fs::write(file.path(), payload.as_bytes())?;
-        file.persist(&path).map_err(|e| e.error)?;
-        Ok(())
-    });
-    if let Err(e) = write_res {
-        let message = format!("could not record failed tests in {}: {e}", path.display());
-        if json {
-            eprintln!(
-                "{}",
-                serde_json::json!({"schemaVersion": 1, "severity": "warning", "message": message})
-            );
-        } else {
-            eprintln!("warning: {message}");
-        }
-    }
-    Ok(status(true))
 }
 
 fn status(ok: bool) -> Vec<String> {

@@ -42,6 +42,7 @@ mod stage2_detect;
 #[cfg(not(target_family = "wasm"))]
 use shiki_compiler::stage2_query;
 mod streams;
+mod test_report;
 mod testing;
 #[cfg(not(target_family = "wasm"))]
 mod wit_bindings;
@@ -351,7 +352,7 @@ impl Project {
 const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--stdin | --watch] [-- ARG...]
        shiki check [file.shiki|directory] [--all] [--watch] [--policy FILE] [--format json]
        shiki <run|test> [file.shiki|directory] [--format json]
-       shiki test [file.shiki|directory] [--no-dbg] [--filter TEXT] [--failed] [-u|--update-snapshots]
+       shiki test [file.shiki|directory] [--no-dbg] [--filter TEXT] [--list] [--failed] [-u|--update-snapshots]
                  [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE] [--no-capture]
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
        shiki <check|run|test|build> [file.shiki|directory] --profile typed|checked

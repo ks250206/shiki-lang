@@ -9976,6 +9976,10 @@ pub fn native_checked(c: infer.Checked, trace_files: Array[(String, String)]) ->
 // What `main` reaches, lowered with `chosen` and without compiler services.
 // The operation table holds only what `chosen` registers (ADR 0367).
 pub fn selected(c: infer.Checked, chosen: features.Features, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
+  reachable(selected_package(c, chosen, trace_files)?, "main")
+}
+
+pub fn selected_package(c: infer.Checked, chosen: features.Features, trace_files: Array[(String, String)]) -> Result[hir.Package, Problem] {
   let p = hir.selected(c, chosen)?
   let mut operations: Map[String, Int] = Map.new()
   // Keep IDs in the exact order emitted by instances, including the three
@@ -9997,7 +10001,7 @@ pub fn selected(c: infer.Checked, chosen: features.Features, trace_files: Array[
   }
   let table = shapes.Table { bootstrap: false, operations, ..p.table }
   let p = hir.with_table(p, table)
-  reachable(owners.sessions(hir.Package { trace_files, ..p }), "main")
+  Ok(owners.sessions(hir.Package { trace_files, ..p }))
 }
 
 pub fn selected_sources(sources: Array[(String, String)], chosen: features.Features) -> Result[ir.Program, Problem] {

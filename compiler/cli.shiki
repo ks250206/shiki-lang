@@ -366,11 +366,11 @@ async fn mark_no_handoff(pkg: Package) -> Unit effects { Async, FileSystem } {
   }
 }
 
-async fn host_conflict(pkg: Package, tasks: Bool, entry: String, json: Bool) -> Option[String] effects { Async, FileSystem } {
+async fn host_conflict(pkg: Package, tasks: Bool, tests: Bool, entry: String, json: Bool) -> Option[String] effects { Async, FileSystem } {
   if pkg.stage2_reason == "" {
     return None
   }
-  match host_requirement(pkg, tasks) {
+  match host_requirement(pkg, tasks, tests) {
     Some(d) => {
       let conflict = resolve.problem("SHK-B001", d.at, "package requires both Stage 2 (" + pkg.stage2_reason + ") and host-only feature '" + d.message + "', which cannot be combined")
       await note("unsupported:requirement", conflict, pkg)
@@ -439,7 +439,7 @@ fn stage2_syntax(source: String) -> Bool {
 // request a handoff. Native and Wasm lower `generator fn` (ADR 0351) and the
 // synchronization primitives (ADR 0352, ADR 0367) themselves: only `Simd` and
 // the stream of an async generator have no Core type.
-fn host_requirement(pkg: Package, tasks: Bool) -> Option[resolve.Problem] {
+fn host_requirement(pkg: Package, tasks: Bool, tests: Bool) -> Option[resolve.Problem] {
   let generators = pkg.host_syntax && !tasks
   let streams = pkg.host_syntax && tasks
   let mut used: Map[String, resolve.Loc] = Map.new()
@@ -457,7 +457,7 @@ fn host_requirement(pkg: Package, tasks: Bool) -> Option[resolve.Problem] {
       if token.kind == lexer.Kind.Trivia || token.kind == lexer.Kind.Newline { continue }
       let word = lexer.text(input.source, token)
       let at = resolve.Loc { file, start: token.start, end: token.end }
-      if previous == "@" && word == "describe" {
+      if !tests && previous == "@" && word == "describe" {
         return Some(resolve.problem("SHK-B001", at, "describe"))
       }
       if word == "generator" { signature = streams } else if word == "{" { signature = false }
@@ -530,8 +530,8 @@ async fn refused(d: resolve.Problem, pkg: Package, entry: String, json: Bool) ->
 
 // Host-only packages still need declaration binding and interpolation
 // before the frozen parser can lower stream cursors and sync operations.
-async fn extended_host(pkg: Package, tasks: Bool) -> Bool effects { Async, FileSystem } {
-  let d = match host_requirement(pkg, tasks) {
+async fn extended_host(pkg: Package, tasks: Bool, tests: Bool) -> Bool effects { Async, FileSystem } {
+  let d = match host_requirement(pkg, tasks, tests) {
     Some(d) => d,
     None => return false,
   }
@@ -894,13 +894,6 @@ pub fn error_text(args: Array[String], message: String) -> String {
   "{\"schemaVersion\":1,\"severity\":\"error\",\"code\":" + sourcemap.quote(code) + ",\"message\":" + sourcemap.quote(message) + "}"
 }
 
-async fn extended_test() -> Result[Unit, String] effects { Async, FileSystem } {
-  if (await Fs.read_text("\0host-backend")).is_ok() {
-    return Ok(())
-  }
-  Err("SHK-B001 unsupported test attribute/option in standalone compiler")
-}
-
 pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Process, Environment, Unsafe } {
   let action = raw[0]
   let mut args = [action]
@@ -912,8 +905,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut argv: Array[String] = []
   let mut webgpu = false
   let mut pipeline = ""
-  let mut extended = false
-  let mut timeout_test = false
+  let mut test_flags: Array[String] = []
   let mut for_host = ""
   let mut for_host_meta = ""
   let mut default_interpreter = false
@@ -953,11 +945,24 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       continue
     }
-    if action == "test" && (flag == "--timeout-ms" || flag.starts_with("--timeout-ms=")) {
-      extended = true
-      timeout_test = true
-      if flag == "--timeout-ms" { k += 1 }
-      continue
+    if action == "test" {
+      if ["--coverage", "--lcov", "--coverage-lcov"].contains(flag) || flag.starts_with("--coverage=") || flag.starts_with("--lcov=") || flag.starts_with("--coverage-lcov=") {
+        return Err("SHK-B001 " + flag + ": LCOV coverage is unavailable on the Stage 2 test runner; nothing was run")
+      }
+      if ["--list", "--failed", "--no-capture", "-u", "--update-snapshots"].contains(flag) {
+        test_flags = test_flags.push(flag)
+        continue
+      }
+      if flag == "--timeout-ms" || flag == "--junit" {
+        test_flags = test_flags.push(flag).push(raw.get(k).ok_or("error: missing value for " + flag)?)
+        k += 1
+        continue
+      }
+      if flag.starts_with("--timeout-ms=") || flag.starts_with("--junit=") {
+        let (key, value) = flag.split_once("=").unwrap()
+        test_flags = test_flags.push(key).push(value)
+        continue
+      }
     }
     if flag == "--" && action == "run" {
       argv = raw.iter().skip(k).collect()
@@ -1064,41 +1069,24 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       await gather(entry, Map.new().insert(entry, source), graph.roots, None, "", false, false, true)?
     } else {
       let graph = await packages.open(path, locked)?
-      await gather(graph.entry, Map.new(), graph.roots, None, "", false, false, true)?
+      await gather(graph.entry, Map.new(), graph.roots, None, "", false, action == "test", true)?
     }
     let package = confirm_stage2(package)
     await mark_no_handoff(package)
-    let mut host_attr = ""
-    if action == "test" {
-      for (_, source) in package.sources {
-        let attr = testing.host_attribute(source)
-        if attr != "" {
-          extended = true
-          if host_attr == "" { host_attr = attr }
-        }
-      }
-    }
     if package.stage2_reason != "" {
       if for_host != "" {
         return Err("SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
       }
       if targets == "native" {
-        if let Some(msg) = await host_conflict(package, false, path, json) {
+        if let Some(msg) = await host_conflict(package, false, action == "test", path, json) {
           return Err(msg)
         }
       }
-      if action == "test" && timeout_test {
-        return Err("SHK-B001 --timeout-ms is not supported for tests requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
-      }
-      if action == "test" && host_attr != "" {
-        return Err("SHK-B001 test attribute " + host_attr + " is not supported for packages requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
-      }
     }
-    if targets == "native" && package.stage2_reason == "" && (await extended_host(package, false)) {
+    if targets == "native" && package.stage2_reason == "" && (await extended_host(package, false, action == "test")) {
       return Ok(())
     }
-    // Tests lower once, without the build/run prelude retry. Include the
-    // collection and Result methods used by byte APIs and parallel kernels.
+    // Include collection and Result methods used by byte APIs and parallel kernels.
     let package = if package.sources.iter().any(fn(pair: (String, String)) { pair.0 == "std.octets" || testing.uses_parallel(pair.1) }) {
       let lib = ("<prelude>", await full_prelude()?)
       Package { sources: package.sources.push(lib), files: package.files.push(lib), ..package }
@@ -1114,30 +1102,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
     let package = confirm_stage2_checked(package, checked)
     await mark_no_handoff(package)
-    if action == "test" && host_attr == "" {
-      for md in checked.g.modules {
-        let attr = testing.host_attribute_in_program(md.program)
-        if attr != "" {
-          extended = true
-          host_attr = attr
-          break
-        }
-      }
-    }
     if package.stage2_reason != "" {
       if for_host != "" {
         return Err("SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
       }
       if targets == "native" {
-        if let Some(msg) = await host_conflict(package, false, path, json) {
+        if let Some(msg) = await host_conflict(package, false, action == "test", path, json) {
           return Err(msg)
         }
-      }
-      if action == "test" && timeout_test {
-        return Err("SHK-B001 --timeout-ms is not supported for tests requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
-      }
-      if action == "test" && host_attr != "" {
-        return Err("SHK-B001 test attribute " + host_attr + " is not supported for packages requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
       }
     }
     if for_host != "" {
@@ -1147,30 +1119,47 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if targets != "native" {
       return await testing.core_bench(checked, package.files, pattern, json, iterations, warmup, baseline, primary, has_tests, targets, path)
     }
-    if action == "test" && package.stage2_reason != "" {
-      let ok = match await testing.run_core(checked, package.files, pattern, json, primary, has_tests, if trace { package.trace_files } else { [] }, path) {
-        Ok(value) => value,
-        Err(message) => {
-          if message.contains("SHK-B001") && message.contains("unsupported Core ") {
+    if action == "test" {
+      let plan = testing.plan(checked, package.files, primary, has_tests, path)?
+      let selection = await Process.spawn("\0test-plan", [plan, json.to_string(), pattern.unwrap_or("")].concat(test_flags), "", [], "")?
+      if selection.code != 0 {
+        return Err(selection.stderr)
+      }
+      // Only preparation can retry with the full prelude. No result or
+      // reporter error can re-enter this block after a child starts.
+      let traces = if trace { package.trace_files } else { [] }
+      let dir = if selection.stdout == "" { "" } else { await Fs.create_temp_dir(".shiki")? }
+      let exe = dir + "/tests.exe"
+      defer {
+        if dir != "" {
+          let _ = await Fs.remove_temp(dir)
+        }
+      }
+      if selection.stdout != "" {
+        let roots = selection.stdout.split(",")
+        let request = match testing.dispatcher(checked, package.files, traces, roots) {
+          Ok(value) => value,
+          Err(d) => {
+            if d.code != "SHK-B001" || !d.message.contains("unsupported Core ") {
+              return Err(sourcemap.diagnostic(d, package.files, path, json))
+            }
             let lib = ("<prelude>", await full_prelude()?)
+            let files = package.files.push(lib)
             let (c2, _) = match await incremental.prepare(package.sources.push(lib), package.parsed, "") {
               Ok(pair) => pair,
-              Err(d) => return Err(sourcemap.diagnostic(d, package.files.push(lib), path, json)),
+              Err(problem) => return Err(sourcemap.diagnostic(problem, files, path, json)),
             }
-            await testing.run_core(c2, package.files.push(lib), pattern, json, primary, has_tests, if trace { package.trace_files } else { [] }, path)?
-          } else {
-            return Err(message)
-          }
-        },
+            testing.dispatcher(c2, files, traces, roots).map_err(fn(problem: resolve.Problem) { sourcemap.diagnostic(problem, files, path, json) })?
+          },
+        }
+        await link.build(request, ["link", exe, "cc", "host", dir + "/link", "test", selection.stderr])?
       }
-      if !ok { await Cli.exit(1) }
+      let result = await Process.spawn("\0test-run", [selection.stderr, exe], "", [], "")?
+      if result.code != 0 { await Cli.exit(1) }
       return Ok(())
     }
     await prepare_host(package.sources, check.hosted(normalized, checked))?
-    if extended {
-      return await extended_test()
-    }
-    let ok = match await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary, has_tests, if trace { package.trace_files } else { [] }, path) {
+    let ok = match await testing.native_bench(checked, package.files, pattern, json, iterations, warmup, baseline, primary, has_tests, if trace { package.trace_files } else { [] }, path) {
       Ok(value) => value,
       Err(message) => {
         if package.stage2_reason == "" && message.starts_with("SHK-B001 ") && message.contains("unsupported Core ") && (await Fs.read_text("\0host-backend")).is_ok() {
@@ -1452,19 +1441,19 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return await rejected(native_problem("--release requires an executable"), pkg, pipeline, out, emit, json)
   }
   if native {
-    if let Some(msg) = await host_conflict(pkg, true, entry, json) {
+    if let Some(msg) = await host_conflict(pkg, true, false, entry, json) {
       return Err(msg)
     }
-    if let Some(d) = host_requirement(pkg, true) {
+    if let Some(d) = host_requirement(pkg, true, false) {
       let _ = await translate_host(pkg.sources)?
       return await rejected(d, pkg, pipeline, out, emit, json)
     }
   }
   if !native && !device && !bootstrap {
-    if let Some(msg) = await host_conflict(pkg, wasi || backend == "wasm-gc", entry, json) {
+    if let Some(msg) = await host_conflict(pkg, wasi || backend == "wasm-gc", false, entry, json) {
       return Err(msg)
     }
-    if await extended_host(pkg, wasi || backend == "wasm-gc") {
+    if await extended_host(pkg, wasi || backend == "wasm-gc", false) {
       return Ok(())
     }
   }
@@ -1531,7 +1520,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       return Err("SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + pkg.stage2_reason + ")")
     }
     if !device && !bootstrap {
-      if let Some(msg) = await host_conflict(pkg, native || wasi || backend == "wasm-gc", entry, json) {
+      if let Some(msg) = await host_conflict(pkg, native || wasi || backend == "wasm-gc", false, entry, json) {
         return Err(msg)
       }
     }

@@ -4,6 +4,7 @@
 
 #[allow(dead_code)]
 mod lines;
+mod test_report;
 use lines::Lines;
 #[path = "backend/object/table.rs"]
 mod table;
@@ -155,9 +156,12 @@ fn emit(dir: &Path) -> Result<(), Failure> {
 }
 
 // Called with a borrowed HostText slice, never a path to an IR file.
-fn emit_binary(dir: &Path, data: &[u8], policy: &str) -> i64 {
+fn emit_binary(dir: &Path, data: &[u8], policy: &str, tests: Option<&str>) -> i64 {
     emit_status(dir, || {
-        let input = core_bin::decode(data).map_err(|e| (1, e.to_string()))?;
+        let mut input = core_bin::decode(data).map_err(|e| (1, e.to_string()))?;
+        if let Some(selection) = tests {
+            compiler_host::test_runner::install(&mut input.core, selection).map_err(|e| (3, e))?;
+        }
         if dir.join("capture").is_file() {
             write(
                 dir,
