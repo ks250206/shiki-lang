@@ -852,8 +852,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             vec![]
         }
-        "Fs.list" if arg(0)?.starts_with("\0graph:") => graph(&arg(0)?[7..], false)?,
-        "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true)?,
+        "Fs.list" if arg(0)?.starts_with("\0graph:") => graph(&arg(0)?[7..], false, false)?,
+        "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true, false)?,
+        "Fs.list" if arg(0)?.starts_with("\0graph-tests:") => graph(&arg(0)?[13..], false, true)?,
+        "Fs.list" if arg(0)?.starts_with("\0locked-tests:") => graph(&arg(0)?[14..], true, true)?,
         "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
@@ -1350,7 +1352,7 @@ pub unsafe extern "C" fn shiki_host_v1_float_text(
 
 // NUL-prefixed services are unreachable as filesystem paths or executable
 // names. They reuse the compiler-only vector ABI, including on Stage 1.
-fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
+fn graph(root: &str, locked: bool, include_tests: bool) -> io::Result<Vec<String>> {
     let embedded = STAGE2_ARGS.with(|slot| slot.borrow().is_some());
     let mut options = crate::package::Options {
         locked,
@@ -1372,7 +1374,7 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
         }
     }
     let path = Path::new(root);
-    let project = if path.is_file() {
+    let mut project = if path.is_file() {
         let file = path.canonicalize()?;
         let Some(dir) = file
             .ancestors()
@@ -1386,11 +1388,19 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
         crate::package::resolve(Some(path), &options, "check")
     }
     .map_err(|e| io::Error::other(format!("{}: {}", e.file.display(), e.message)))?;
+    let tests_dir = if include_tests && !path.is_file() {
+        crate::package::attach_integration_tests(&mut project).map(|(dir, _)| dir)
+    } else {
+        None
+    };
     let mut rows = vec![
         project.entry.display().to_string(),
         "src:".into(),
         project.packages[0].src.display().to_string(),
     ];
+    if let Some(dir) = tests_dir {
+        rows.extend(["tests:".into(), dir.display().to_string()]);
+    }
     for package in &project.packages {
         if package.registry && !(embedded && package.snapshot.is_some()) {
             return Err(io::Error::other("Stage 2 requires local path dependencies"));

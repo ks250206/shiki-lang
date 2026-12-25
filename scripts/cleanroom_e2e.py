@@ -157,6 +157,36 @@ def verify_calendar_dispatch(work, cli, run):
     require(domains == {"calendar"}, f"unexpected std.time provider dispatch: {sorted(domains)}")
 
 
+def verify_package_tests(work, cli, run):
+    pkg = work / "pkg-e2e"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "tests" / "nested").mkdir(parents=True)
+    (pkg / "shiki.toml").write_text(
+        '[package]\nname = "pkg-e2e"\nversion = "0.1.0"\nedition = "2026"\n\n[dependencies]\n',
+        encoding="utf-8")
+    (pkg / "src" / "lib.shiki").write_text(
+        "pub fn double(n: Int) -> Int { n * 2 }\n\n@test fn doubles() { assert double(21) == 42 }\n",
+        encoding="utf-8")
+    (pkg / "tests" / "integ.shiki").write_text(
+        "import pkg_e2e\n\n@test fn doubles_twice() { assert pkg_e2e.double(pkg_e2e.double(2)) == 8 }\n",
+        encoding="utf-8")
+    deep = pkg / "tests" / "nested" / "deep.shiki"
+    deep.write_text(
+        "import pkg_e2e as p\n\n@test fn deep_ok() { assert p.double(3) == 6 }\n",
+        encoding="utf-8")
+    run(cli, "check", pkg)
+    expected = ["lib.doubles", "tests.integ.doubles_twice", "tests.nested.deep.deep_ok"]
+    direct = json.loads(run(cli, "test", pkg, "--format=json").stderr)
+    require(direct["passed"] == 3 and [t["name"] for t in direct["tests"]] == expected,
+            f"unexpected cleanroom package test summary: {direct}")
+    junit = json.loads(run(cli, "test", pkg, "--junit", pkg / "report.xml", "--format=json").stderr)
+    require(junit["passed"] == 3 and [t["name"] for t in junit["tests"]] == expected,
+            f"unexpected cleanroom junit package test summary: {junit}")
+    deep.write_text('fn bad() -> Int { "nope" }\n', encoding="utf-8")
+    require(b"SHK-T001" in run(cli, "check", pkg, fails=True).stderr,
+            "cleanroom shiki check did not catch type error in tests/")
+
+
 def gpu_result(result, expected, disabled=False):
     if result.returncode == 0:
         require(not disabled, "GPU ran despite disabled adapter")
@@ -251,6 +281,7 @@ def exercise(work, cli, version):
     suite.write_text("@test fn works() { assert true }\n@bench fn add() { assert 1 + 1 == 2 }\n", encoding="utf-8")
     summary = json.loads(run(cli, "test", suite, "--format=json").stderr)
     require(summary["passed"] >= 1, summary)
+    verify_package_tests(work, cli, run)
     report = json.loads(run(cli, "bench", suite, "--iterations", "10", "--format=json").stdout)
     require(any(b["name"] == "add" and b["samples"] > 0 for b in report["benchmarks"]), report)
     messages = [

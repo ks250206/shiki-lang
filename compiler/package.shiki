@@ -8,13 +8,22 @@ pub struct Graph {
 }
 
 pub async fn open(path: String, locked: Bool) -> Result[Graph, String] effects { Async, FileSystem } {
+  await open_graph(path, locked, false)
+}
+
+pub async fn open_with_tests(path: String, locked: Bool) -> Result[Graph, String] effects { Async, FileSystem } {
+  await open_graph(path, locked, true)
+}
+
+async fn open_graph(path: String, locked: Bool, tests: Bool) -> Result[Graph, String] effects { Async, FileSystem } {
   let mut roots: Map[String, String] = Map.new()
   if path == "-" {
     return Ok(Graph { entry: path, roots })
   }
   let normal = path.replace("\\", "/")
   let dir = if normal == "shiki.toml" { "." } else if normal.ends_with("/shiki.toml") { normal.substring(0, normal.len() - 10).unwrap() } else { path }
-  let rows = await Fs.list(if locked { "\0locked:" + dir } else { "\0graph:" + dir })?
+  let prefix = if tests { if locked { "\0locked-tests:" } else { "\0graph-tests:" } } else if locked { "\0locked:" } else { "\0graph:" }
+  let rows = await Fs.list(prefix + dir)?
   let mut i = 1
   while i < rows.len() {
     if rows[i].starts_with("snapshot:") || rows[i].starts_with("pinned:") {

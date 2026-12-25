@@ -98,14 +98,26 @@ pub const PRELUDE: String = "std::wasmgc_prelude"
 // loader order, and a shared dependency contributes its declarations once.
 fn linked(g: resolve.Globals, home: Int, order: Array[Int]) -> Array[Int] {
   let mut result = order
-  for imp in g.modules[home].program.imports {
+  let md = g.modules[home]
+  for imp in md.program.imports {
+    let target = md.aliases.get(imp.alias.text).unwrap_or(imp.path)
     for dep in g.modules {
-      if dep.path == imp.path && !result.contains(dep.file) {
+      if dep.path == target && !result.contains(dep.file) {
         result = linked(g, dep.file, result)
       }
     }
   }
   if home == 0 { result } else { result.push(home) }
+}
+
+// Match Stage 0's merged module order: the entry first, then every
+// dependency in post-order. For a package without tests/, module 1 is the
+// package entry that Stage 0 loads as file 0.
+pub fn module_order(g: resolve.Globals, primary_first: Bool) -> Array[Int] {
+  let order = linked(g, 0, [0])
+  if primary_first && g.modules.len() > 1 {
+    [1].concat(order.iter().filter(fn(i: Int) { i != 0 && i != 1 }).collect())
+  } else { order }
 }
 
 pub fn package(c: infer.Checked, bootstrap: Bool) -> Result[Package, resolve.Problem] {

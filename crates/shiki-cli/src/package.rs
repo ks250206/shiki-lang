@@ -211,6 +211,84 @@ pub fn manifest_name(root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The `.shiki` files below `dir` in path order, without hidden
+/// directories and snapshot directories.
+pub fn shiki_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = vec![];
+    let mut pending = vec![dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && !name.starts_with('.') && name != "__snapshots__" {
+                pending.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "shiki") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The module that `file` below `dir` is, as an import names it
+/// (`account/deposit.shiki` is `account.deposit`), if its path spells one.
+pub fn module_name(dir: &Path, file: &Path) -> Option<String> {
+    let relative = file.strip_prefix(dir).unwrap_or(file).with_extension("");
+    let module = relative
+        .components()
+        .map(|c| c.as_os_str().to_str().unwrap_or("-"))
+        .collect::<Vec<_>>()
+        .join(".");
+    shiki_syntax::parse(&format!("import {module}"))
+        .ok()
+        .filter(|p| p.imports.len() == 1 && p.imports[0].path == module)
+        .map(|_| module)
+}
+
+/// Attach a root package's `tests/` directory beside `shiki.toml` as an
+/// internal package that depends on the root package under its manifest name
+/// (with `_` for `-`), returning `(tests_dir, modules)` when active (ADR 0131).
+pub fn attach_integration_tests(project: &mut Project) -> Option<(PathBuf, Vec<String>)> {
+    if project.loose || project.source.is_some() || project.packages[0].snapshot.is_some() {
+        return None;
+    }
+    let root = project.packages[0].src.parent()?;
+    if !root.join(MANIFEST).is_file() {
+        return None;
+    }
+    let dir = root.join("tests");
+    if !dir.is_dir() || project.packages[0].deps.contains_key("tests") {
+        return None;
+    }
+    let modules: Vec<String> = shiki_files(&dir)
+        .iter()
+        .filter_map(|file| module_name(&dir, file))
+        .collect();
+    let name = manifest_name(root)?;
+    if modules.is_empty() {
+        return None;
+    }
+    let id = project.packages.len();
+    let mut deps = project.packages[0].deps.clone();
+    deps.insert(name.replace('-', "_"), 0);
+    project.packages.push(super::Package {
+        src: dir.clone(),
+        deps,
+        snapshot: None,
+        registry: false,
+    });
+    project.packages[0].deps.insert("tests".to_owned(), id);
+    Some((dir, modules))
+}
+
 fn read_manifest(root: &Path) -> Result<DocumentMut> {
     let file = root.join(MANIFEST);
     let text =

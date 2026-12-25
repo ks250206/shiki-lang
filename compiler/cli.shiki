@@ -65,10 +65,12 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
   let mut files: Array[(String, String)] = []
   let mut trace_files: Array[(String, String)] = []
   let root = roots.get("src:").unwrap_or(sourcemap.parent(entry))
+  let tests_dir = roots.get("tests:").unwrap_or("")
   // The source directory of each package. Its index is the package id.
   let mut owners = [root]
   let mut pending = [("@", root)]
   let mut seen: Map[String, String] = Map.new()
+  let mut seen_files: Map[String, String] = Map.new()
   let mut host_syntax = false
   while !pending.is_empty() {
     let (key, owner) = pending.last().unwrap()
@@ -76,11 +78,15 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     let generated = contract != None && key.starts_with("wit.")
     let (dir, base) = if generated { ("", key.replace(".", "/")) } else { packages.module_base(roots, key, if bundled { "" } else { owner }) }
     pending = pending.iter().take(pending.len() - 1).collect()
-    if seen.get(key).unwrap_or(dir) != dir {
-      return Err("ambiguous module " + key)
+    let file_key = dir + "\0" + base
+    if key != "@" && !bundled && !generated && seen_files.contains_key(file_key) { continue }
+    let canonical = if key == "@" || bundled || generated { key } else if dir == root { base.replace("/", ".") } else if tests_dir != "" && dir == tests_dir { "tests." + base.replace("/", ".") } else { key }
+    if seen.get(canonical).unwrap_or(dir) != dir {
+      return Err("ambiguous module " + canonical)
     }
-    if !seen.contains_key(key) {
-      seen = seen.insert(key, dir)
+    if !seen.contains_key(canonical) {
+      seen = seen.insert(canonical, dir)
+      if key != "@" && !bundled && !generated { seen_files = seen_files.insert(file_key, canonical) }
       let mut path = entry
       let mut logical = entry.replace("\\", "/").split("/").last().unwrap()
       if bundled { logical = base + ".shiki";
@@ -101,12 +107,12 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       if bundled && source == "" { continue }
       let implicit = if wasm && !bundled { resolve.implicit_imports(source) } else { [] }
       if !bundled && !generated && !owners.contains(dir) { owners = owners.push(dir) }
-      let qualified = if !bundled && !generated && dir != root { key + "\0" + base.replace("/", ".") + "#" + owners.iter().position(fn(d: String) { d == dir }).unwrap().to_string() } else { key }
+      let qualified = if !bundled && !generated && dir != root { canonical + "\0" + base.replace("/", ".") + "#" + owners.iter().position(fn(d: String) { d == dir }).unwrap().to_string() } else { canonical }
       sources = sources.push((qualified, source))
       trace_files = trace_files.push((path, source))
       files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
       let digest = if cache { await incremental.source_key(qualified, source) } else { "" }
-      let saved = if implicit.is_empty() { await incremental.read("imports " + key, digest) } else { "" }
+      let saved = if implicit.is_empty() { await incremental.read("imports " + canonical, digest) } else { "" }
       let imports = if saved != "" {
         if saved.starts_with("host") { host_syntax = true }
         saved.split("\0").iter().skip(1).collect()
@@ -117,7 +123,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
             break
           } else { continue },
         }
-        parsed = parsed.insert(key, tree)
+        parsed = parsed.insert(canonical, tree)
         let paths = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
         let host = requires_host(tree)
         if host { host_syntax = true }
@@ -126,16 +132,38 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       }
       // The resolver appends the hidden import after the written ones.
       // Push it first on the DFS stack to keep source and module ids equal.
-      if key != resolve.EVENTS && resolve.uses_events(source) {
+      if canonical != resolve.EVENTS && resolve.uses_events(source) {
         pending = pending.push((resolve.EVENTS, dir))
       }
-      if key != "std.octets" && resolve.uses_octets(source) {
+      if canonical != "std.octets" && resolve.uses_octets(source) {
         pending = pending.push(("std.octets", dir))
       }
       if entry != "-" {
         let from = if generated { root } else { dir }
         for name in imports.iter().rev() { pending = pending.push((name, from)) }
       }
+    }
+  }
+  if tests_dir != "" && !sources.is_empty() {
+    let mut edges: Array[String] = []
+    for (from_idx, from_dir) in owners.iter().enumerate() {
+      let from_id = if from_idx == 0 { "" } else { from_idx.to_string() }
+      for (k, v) in roots.iter() {
+        if k == "src:" || k == "tests:" || k.starts_with("snapshot:") || k.starts_with("pinned:") { continue }
+        if k.starts_with(from_dir) {
+          let alias = k.substring(from_dir.len(), k.len()).unwrap()
+          if !alias.contains("/") {
+            if let Some(to_idx) = owners.iter().position(fn(d: String) { d == v }) {
+              let to_id = if to_idx == 0 { "" } else { to_idx.to_string() }
+              edges = edges.push(from_id + ":" + alias + "=" + to_id)
+            }
+          }
+        }
+      }
+    }
+    let edges = edges.sort_by_key(fn(x: String) { x })
+    if !edges.is_empty() {
+      sources[0] = ("@\0" + edges.join(","), sources[0].1)
     }
   }
   Ok(Package { sources, files, parsed, cache, host_syntax, trace_files })
@@ -265,7 +293,7 @@ fn host_requirement(pkg: Package, tasks: Bool) -> Option[resolve.Problem] {
     if name == "std.sync" && !tasks {
       return Some(resolve.problem("SHK-B001", resolve.Loc { file, start: 0, end: 0 }, "std.sync"))
     }
-    if !generators && !streams && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
+    if !generators && !streams && !(source.contains("@") && source.contains("describe")) && !names.iter().any(fn(n: String) { source.contains(n) }) { continue }
     let input = lexer.lex(source)
     let mut previous = ""
     let mut signature = false
@@ -273,6 +301,9 @@ fn host_requirement(pkg: Package, tasks: Bool) -> Option[resolve.Problem] {
       if token.kind == lexer.Kind.Trivia || token.kind == lexer.Kind.Newline { continue }
       let word = lexer.text(input.source, token)
       let at = resolve.Loc { file, start: token.start, end: token.end }
+      if previous == "@" && word == "describe" {
+        return Some(resolve.problem("SHK-B001", at, "describe"))
+      }
       if word == "generator" { signature = streams } else if word == "{" { signature = false }
       if signature && previous == "->" && (word == "Stream" || word == "AsyncStream") {
         return Some(resolve.problem("SHK-B001", at, word))
@@ -837,14 +868,17 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let meta = await Fs.metadata(path)?
     let manifest = path.replace("\\", "/").split("/").last().unwrap() == "shiki.toml"
     let mut primary = ""
+    let mut has_tests = false
     let package = if meta.kind == "directory" || manifest {
       let project = manifest || await Fs.exists(path + "/shiki.toml")?
-      let graph = if project { await packages.open(path, locked)? } else { packages.Graph { entry: path, roots: Map.new() } }
+      let graph = if project { await packages.open_with_tests(path, locked)? } else { packages.Graph { entry: path, roots: Map.new() } }
       let root = if project { sourcemap.parent(graph.entry) } else { path }
+      let tests_dir = if project { graph.roots.get("tests:").unwrap_or("") } else { "" }
+      has_tests = tests_dir != ""
       if project {
         primary = if await Fs.exists(root + "/main.shiki")? { "main.shiki" } else { "lib.shiki" }
       }
-      let source = await testing.directory(root, primary)?
+      let source = await testing.directory_with_tests(root, primary, tests_dir)?
       let entry = root + if project { "(directory)" } else { "/(directory)" }
       await gather(entry, Map.new().insert(entry, source), graph.roots, None, "", false, false, true)?
     } else {
@@ -877,13 +911,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       },
     }
     if targets != "native" {
-      return await testing.core_bench(checked, package.files, pattern, json, iterations, warmup, baseline, primary, targets, path)
+      return await testing.core_bench(checked, package.files, pattern, json, iterations, warmup, baseline, primary, has_tests, targets, path)
     }
     await prepare_host(package.sources, check.hosted(normalized, checked))?
     if extended {
       return await extended_test()
     }
-    let ok = match await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary, if trace { package.trace_files } else { [] }, path) {
+    let ok = match await testing.run(checked, package.files, action, pattern, json, iterations, warmup, baseline, primary, has_tests, if trace { package.trace_files } else { [] }, path) {
       Ok(value) => value,
       Err(message) => {
         if message.starts_with("SHK-B001 ") && message.contains("unsupported Core ") && (await Fs.read_text("\0host-backend")).is_ok() {
@@ -1049,7 +1083,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // `--webgpu` lowers like `--target gpu`. The Wasm library has no GPU calls.
   let gc = backend == "wasm-gc" && !webgpu
   let project = entry != "-" && !entry.ends_with(".shiki")
-  let graph = await packages.open(entry, locked)?
+  let graph = if project && action == "check" { await packages.open_with_tests(entry, locked)? } else { await packages.open(entry, locked)? }
   if !library && project && (action == "build" || action == "run") && !graph.entry.ends_with("main.shiki") {
     return Err("expected src/main.shiki")
   }
@@ -1069,7 +1103,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let shelf = if backend == "native" { "\0native:" } else if wasi { "\0wasi:" } else if gc { "\0wasm:" } else { "" }
   let pkg = if project && action == "check" {
     let root = sourcemap.parent(entry)
-    let source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
+    let tests_dir = graph.roots.get("tests:").unwrap_or("")
+    let source = await testing.directory_with_tests(root, entry.replace("\\", "/").split("/").last().unwrap(), tests_dir)?
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true)?
   } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
