@@ -1040,15 +1040,7 @@ fn main() effects {{ Console }} {{
 "
             ),
         );
-        case.prints_on(name, "main.shiki", "with\n83\n", &NOT_JS);
-        // JS Core has no methods with effects, whatever the trait.
-        let out = case.run(&["run", "--target", "js", "main.shiki"]);
-        assert!(!out.status.success(), "{name}: JS accepted");
-        assert!(
-            text(&out.stderr).contains("SHK-B001"),
-            "{name}: {}",
-            text(&out.stderr)
-        );
+        case.prints_file(name, "main.shiki", "with\n83\n");
     }
 }
 

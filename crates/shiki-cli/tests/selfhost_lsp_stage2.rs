@@ -868,3 +868,51 @@ fn negation_on_the_next_line_does_not_turn_a_reference_into_a_macro() {
     assert_eq!(refs.as_array().unwrap().len(), 2, "{refs}");
     c.finish();
 }
+
+#[test]
+fn effects_with_several_operations_name_their_members() {
+    let src = r#"/// One value.
+effect Store[T] {
+  fn get() -> T
+  fn put(v: T)
+}
+effect group All = { Console, Store[Int] }
+fn get() -> Int { 7 }
+fn work() effects { All } { Store[Int].put(Store[Int].get() + get()) }
+fn main() effects { Console } {
+  let r = Store[Int].handle(fn() effects { All } { work() }, { get: fn() { 1 }, put: fn(v: Int) { () } })
+  println(r)
+}
+"#;
+    let Some(mut c) = checked_client(src) else {
+        return;
+    };
+    for (at, to) in [
+        ("get() + get", "get() -> T"),
+        ("get()) }", "get() -> Int"),
+        ("put(Store", "put(v: T)"),
+        ("Store[Int] }", "Store[T]"),
+        ("All } {", "All = "),
+    ] {
+        let found = c.query("definition", src, at);
+        assert_eq!(found["range"]["start"], pos(src, to), "{at}: {found}");
+    }
+    for (at, text) in [
+        ("Store[Int].put", "effect Store[T]"),
+        ("Store[Int].put", "One value."),
+        ("All } {", "effect group All ="),
+        ("get() + get", "get: fn() -> T effects { Store[T] }"),
+    ] {
+        let hover = c.query("hover", src, at);
+        let value = hover["contents"]["value"].as_str().unwrap();
+        assert!(value.contains(text), "{at}: {value}");
+    }
+    let members = completion(&mut c, src, "put(Store");
+    assert_eq!(members, ["get", "put"]);
+    let names = completion(&mut c, src, "Store[Int].put");
+    assert!(
+        names.iter().any(|n| n == "All") && !names.iter().any(|n| n == "put"),
+        "{names:?}"
+    );
+    c.finish();
+}

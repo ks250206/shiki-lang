@@ -140,8 +140,15 @@ impl Analysis {
         let mut members = HashMap::new();
         let mut macros = HashMap::new();
         let mut macro_uses = BTreeSet::new();
+        let mut effect = "";
         for (i, s) in self.response.symbols.iter().enumerate() {
             let decl = s.selection_range;
+            // The operations of an effect with several members (ADR 0398)
+            // follow it. They are only named through it, `Store.get`.
+            if s.kind == "effect" {
+                effect = &s.name;
+            }
+            let member = s.kind == "operation" && !s.name.starts_with(char::is_uppercase);
             // A generated layout method can map to the record's name.
             if self.text(decl).is_none() || (s.kind == "method" && self.text(decl) != Some(&s.name))
             {
@@ -150,7 +157,10 @@ impl Analysis {
             index.symbols.entry(decl).or_insert(i);
             index.kinds.entry(decl).or_insert_with(|| s.kind.clone());
             index.targets.insert(decl, decl);
-            if !matches!(s.kind.as_str(), "variant" | "method") {
+            if member {
+                index.owners.insert(decl, effect.to_string());
+                members.insert((decl.file, effect, s.name.as_str()), decl);
+            } else if !matches!(s.kind.as_str(), "variant" | "method") {
                 names.insert((decl.file, s.name.as_str()), decl);
             }
         }
@@ -285,6 +295,7 @@ impl Analysis {
             let mut prev = "";
             let mut previous_site = entry(0, 0);
             let mut qualifier = entry(0, 0);
+            let mut opened = vec![];
             let mut stream = tokens.iter().filter(|t| t.2 != "comment").peekable();
             while let Some(&(start, end, ref kind)) = stream.next() {
                 let site = Loc {
@@ -338,7 +349,18 @@ impl Analysis {
                 if word == "." {
                     qualifier = previous_site;
                 }
-                previous_site = site;
+                // `Store[Int].get` names an operation of `Store`.
+                let mut whole = site;
+                if word == "[" {
+                    opened.push(previous_site);
+                } else if word == "]"
+                    && let Some(name) = opened.pop()
+                    && let Some(d) = index.targets.get(&name)
+                    && index.kinds.get(d).is_some_and(|k| k == "effect")
+                {
+                    whole = name;
+                }
+                previous_site = whole;
                 prev = word;
             }
         }
@@ -568,7 +590,8 @@ impl Analysis {
                         .join(", ");
                     format!("fn {name}.{}({args}) -> {}", self.text(site)?, call.ty)
                 }
-                "struct" | "enum" | "trait" | "type" | "const" | "newtype" => written(),
+                "struct" | "enum" | "trait" | "type" | "const" | "newtype" | "effect"
+                | "effect-group" => written(),
                 "variant" => format!("{}.{name}", self.index.owners.get(&decl)?),
                 "traitMethod" => {
                     let start = source[..decl.start].rfind("fn ").unwrap_or(decl.start);
@@ -712,7 +735,8 @@ impl Analysis {
                         }
                         "variant" => "enumMember",
                         "field" => "property",
-                        "trait" => "interface",
+                        "trait" | "effect" => "interface",
+                        "effect-group" => "type",
                         "traitMethod" | "method" | "associated" => "method",
                         "struct" | "newtype" => "struct",
                         "parameter" | "inferredClosure" | "closure" => "parameter",
@@ -917,6 +941,7 @@ impl Analysis {
                     continue;
                 }
                 let kind = match s.kind.as_str() {
+                    "operation" if self.index.owners.contains_key(&s.selection_range) => continue,
                     "function" | "operation" => 3,
                     "method" | "variant" => continue,
                     "const" => 21,
@@ -940,6 +965,7 @@ impl Analysis {
             let receiver = left.trim_end();
             let optional = receiver.ends_with('?');
             let end = receiver.trim_end_matches('?').trim_end().len();
+            let end = self.effect_name(end).unwrap_or(end);
             let name = text[..end]
                 .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
                 .next()
@@ -1005,6 +1031,24 @@ impl Analysis {
             }
         }
         Value::Array(items.into_values().collect())
+    }
+
+    // The end of `Store` for a receiver `Store[Int]` that names an effect.
+    fn effect_name(&self, end: usize) -> Option<usize> {
+        let text = self.request.modules[0].source.get(..end)?;
+        let mut depth = 0usize;
+        let open = text
+            .strip_suffix(']')?
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| {
+                depth += usize::from(c == ']');
+                let found = c == '[' && depth == 0;
+                depth -= usize::from(c == '[' && depth > 0);
+                found
+            })?;
+        let (_, decl) = self.resolve(open.0)?;
+        (self.kind(decl) == "effect").then_some(open.0)
     }
 
     fn members(
@@ -1114,7 +1158,7 @@ impl Analysis {
             }
             let item = match kind {
                 "variant" if implicit || static_access => 20,
-                "associated" if static_access => 3,
+                "associated" | "operation" if static_access => 3,
                 "field" if !static_access => 5,
                 "method" | "traitMethod" if !static_access => 2,
                 _ => continue,
