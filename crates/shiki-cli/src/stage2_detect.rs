@@ -503,7 +503,10 @@ pub fn stage_a_package_candidate(sources: &[(String, String)]) -> bool {
 /// sibling `tests/` modules, and transitive `[dependencies]` path dependencies.
 /// Used on Stage 0-only builds to detect Stage 2 syntax even in imported
 /// modules or dependencies.
-pub fn stage0_only_reason_for_path(entry: &Path) -> Option<(PathBuf, &'static str)> {
+pub fn stage0_only_reason_for_path(
+    entry: &Path,
+    include_tests: bool,
+) -> Option<(PathBuf, &'static str)> {
     let mut visited = BTreeSet::new();
     let mut visited_pkgs = BTreeSet::new();
     let mut queue = Vec::new();
@@ -513,7 +516,7 @@ pub fn stage0_only_reason_for_path(entry: &Path) -> Option<(PathBuf, &'static st
         let manifest = entry.join("shiki.toml");
         if manifest.is_file() {
             base_dir = entry.join("src");
-            collect_manifest_package(entry, true, &mut visited_pkgs, &mut queue);
+            collect_manifest_package(entry, include_tests, &mut visited_pkgs, &mut queue);
         } else {
             base_dir = entry.to_path_buf();
             collect_shiki_files(entry, &mut queue);
@@ -521,7 +524,7 @@ pub fn stage0_only_reason_for_path(entry: &Path) -> Option<(PathBuf, &'static st
     } else if entry.file_name().is_some_and(|n| n == "shiki.toml") {
         let root = entry.parent().unwrap_or_else(|| Path::new("."));
         base_dir = root.join("src");
-        collect_manifest_package(root, true, &mut visited_pkgs, &mut queue);
+        collect_manifest_package(root, include_tests, &mut visited_pkgs, &mut queue);
     } else if entry.is_file() {
         base_dir = entry
             .parent()

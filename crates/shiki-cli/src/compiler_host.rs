@@ -919,8 +919,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             vec![]
         }
-        "Fs.list" if arg(0)?.starts_with("\0graph:") => graph(&arg(0)?[7..], false)?,
-        "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true)?,
+        "Fs.list" if arg(0)?.starts_with("\0graph:") => graph(&arg(0)?[7..], false, false)?,
+        "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true, false)?,
+        "Fs.list" if arg(0)?.starts_with("\0graph-tests:") => graph(&arg(0)?[13..], false, true)?,
+        "Fs.list" if arg(0)?.starts_with("\0locked-tests:") => graph(&arg(0)?[14..], true, true)?,
         "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
@@ -1434,7 +1436,7 @@ pub unsafe extern "C" fn shiki_host_v1_float_text(
 
 // NUL-prefixed services are unreachable as filesystem paths or executable
 // names. They reuse the compiler-only vector ABI, including on Stage 1.
-fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
+fn graph(root: &str, locked: bool, include_tests: bool) -> io::Result<Vec<String>> {
     let embedded = STAGE2_ARGS.with(|slot| slot.borrow().is_some());
     let mut options = crate::package::Options {
         locked,
@@ -1475,26 +1477,29 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
         "src:".into(),
         project.packages[0].src.display().to_string(),
     ];
-    if let Some(pkg_root) = project.packages[0].src.parent() {
+    if include_tests && let Some(pkg_root) = project.packages[0].src.parent() {
         let tests_dir = pkg_root.join("tests");
         if tests_dir.is_dir() && !project.packages[0].deps.contains_key("tests") {
-            let src_base = project.packages[0]
-                .src
-                .display()
-                .to_string()
-                .replace('\\', "/");
+            let src_dir = &project.packages[0].src;
+            let src_base = src_dir.display().to_string().replace('\\', "/");
             let tests_str = tests_dir.display().to_string();
             let tests_base = tests_str.replace('\\', "/");
+            let mount_name =
+                if !src_dir.join("tests.shiki").is_file() && !src_dir.join("tests").is_dir() {
+                    "tests"
+                } else {
+                    "__shiki_tests"
+                };
             rows.extend([
                 "tests:".into(),
                 tests_str.clone(),
-                format!("{src_base}/tests"),
+                format!("{src_base}/{mount_name}"),
                 tests_str,
             ]);
             if let Some(pkg_name) = crate::package::manifest_name(pkg_root) {
                 rows.extend([
                     format!("{tests_base}/{}", pkg_name.replace('-', "_")),
-                    project.packages[0].src.display().to_string(),
+                    src_dir.display().to_string(),
                 ]);
             }
             for (dep_name, id) in &project.packages[0].deps {

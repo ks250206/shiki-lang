@@ -603,9 +603,10 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
                     "main.shiki"
                 }
             });
-            if let Some((file, reason)) =
-                crate::stage2_detect::stage0_only_reason_for_path(Path::new(entry))
-            {
+            if let Some((file, reason)) = crate::stage2_detect::stage0_only_reason_for_path(
+                Path::new(entry),
+                matches!(args.first()?.as_str(), "check" | "test"),
+            ) {
                 return Some(crate::report(
                     &file.display().to_string(),
                     "",
@@ -1024,6 +1025,10 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             check.insert(3, "--for-host-meta".into());
             check.insert(4, format!("{cmd}:{eff_target}"));
         }
+    } else if cmd != "check" && !path.ends_with(".shiki") {
+        let eff_target = target.unwrap_or(if cmd == "run" { "interpreter" } else { "wasm" });
+        check.insert(1, "--for-host-meta".into());
+        check.insert(2, format!("{cmd}:{eff_target}"));
     }
     if json {
         check.push("--format=json".into());

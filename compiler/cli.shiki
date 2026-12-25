@@ -104,6 +104,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
   let mut owners = [root]
   let mut pending = [("@", root)]
   let mut seen: Map[String, String] = Map.new()
+  let mut seen_paths: Map[String, Int] = Map.new()
   let mut host_syntax = false
   let mut stage2_reason = ""
   let mut has_dynamic = false
@@ -130,6 +131,17 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       } else if key != "@" {
         logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
         path = dir + logical
+        // Deduplicate physical source files across import aliases (e.g. `lib`
+        // and `<pkg_name>` from sibling `tests/`), keeping ADR 0131 single-load
+        // semantics so library tests never execute twice.
+        if let Some(existing_idx) = seen_paths.get(path) {
+          let (existing_key, existing_src) = sources[existing_idx]
+          let tag = "\0alias=" + key
+          if !existing_key.contains(tag) {
+            sources[existing_idx] = (existing_key + tag, existing_src)
+          }
+          continue
+        }
       }
       // Match the CLI's numeric snapshot, including the transitive
       // dependencies of std.signal and std.plot.export.
@@ -139,6 +151,9 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       let implicit = if wasm && !bundled { resolve.implicit_imports(source) } else { [] }
       if !bundled && !generated && !owners.contains(dir) { owners = owners.push(dir) }
       let qualified = if !bundled && !generated && dir != root { key + "\0" + base.replace("/", ".") + "#" + owners.iter().position(fn(d: String) { d == dir }).unwrap().to_string() } else { key }
+      if !bundled && !generated && key != "@" {
+        seen_paths = seen_paths.insert(path, sources.len())
+      }
       sources = sources.push((qualified, source))
       trace_files = trace_files.push((path, source))
       files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
@@ -982,18 +997,17 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let mut primary = ""
     let package = if meta.kind == "directory" || manifest {
       let project = manifest || await Fs.exists(path + "/shiki.toml")?
-      let graph = if project { await packages.open(path, locked)? } else { packages.Graph { entry: path, roots: Map.new() } }
+      let graph = if project { await packages.open_with(path, locked, action == "test")? } else { packages.Graph { entry: path, roots: Map.new() } }
       let root = if project { sourcemap.parent(graph.entry) } else { path }
       if project {
         primary = if await Fs.exists(root + "/main.shiki")? { "main.shiki" } else { "lib.shiki" }
       }
       let mut source = await testing.directory(root, primary)?
-      if project {
+      if project && action == "test" {
         if let Some(tests_root) = graph.roots.get("tests:") {
-          if !(await Fs.exists(root + "/tests.shiki")?) && !(await Fs.exists(root + "/tests")?) {
-            let tests_dir = tests_root.strip_suffix("/").unwrap_or(tests_root)
-            source += await testing.directory_prefixed(tests_dir, "tests.", 10000)?
-          }
+          let tests_dir = tests_root.strip_suffix("/").unwrap_or(tests_root)
+          let prefix_mod = if !(await Fs.exists(root + "/tests.shiki")?) && !(await Fs.exists(root + "/tests")?) { "tests." } else { "__shiki_tests." }
+          source += await testing.directory_prefixed(tests_dir, prefix_mod, 10000)?
         }
       }
       let entry = root + if project { "(directory)" } else { "/(directory)" }
@@ -1272,7 +1286,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // `--webgpu` lowers like `--target gpu`. The Wasm library has no GPU calls.
   let gc = backend == "wasm-gc" && !webgpu
   let project = entry != "-" && !entry.ends_with(".shiki")
-  let graph = await packages.open(entry, locked)?
+  // Only genuine package `check` (never `run`/`build`/`prove` or their
+  // `--for-host` preflights) includes sibling `tests/` modules.
+  let check_tests = project && action == "check" && (for_host_meta == "" || for_host_meta.starts_with("check:"))
+  let graph = await packages.open_with(entry, locked, check_tests)?
   if !library && project && (action == "build" || action == "run") && !graph.entry.ends_with("main.shiki") {
     return Err("expected src/main.shiki")
   }
@@ -1290,14 +1307,13 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // Where the bundled modules come from: compiled providers on Native and WASI,
   // and Shiki code above a JavaScript host on wasm-gc (ADR 0371).
   let shelf = if backend == "native" { "\0native:" } else if wasi { "\0wasi:" } else if gc { "\0wasm:" } else { "" }
-  let pkg = if project && action == "check" {
+  let pkg = if check_tests {
     let root = sourcemap.parent(entry)
     let mut source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
     if let Some(tests_root) = graph.roots.get("tests:") {
-      if !(await Fs.exists(root + "/tests.shiki")?) && !(await Fs.exists(root + "/tests")?) {
-        let tests_dir = tests_root.strip_suffix("/").unwrap_or(tests_root)
-        source += await testing.directory_prefixed(tests_dir, "tests.", 10000)?
-      }
+      let tests_dir = tests_root.strip_suffix("/").unwrap_or(tests_root)
+      let prefix_mod = if !(await Fs.exists(root + "/tests.shiki")?) && !(await Fs.exists(root + "/tests")?) { "tests." } else { "__shiki_tests." }
+      source += await testing.directory_prefixed(tests_dir, prefix_mod, 10000)?
     }
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true)?

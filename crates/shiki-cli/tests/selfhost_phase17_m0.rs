@@ -750,7 +750,7 @@ fn sibling_tests_dir_and_transitive_path_deps_trigger_requires_stage2() {
     .unwrap();
     fs::write(
         pkg_tests.join("src/lib.shiki"),
-        "pub fn seed() -> Int { 35 }\n",
+        "pub fn seed() -> Int { 35 }\n@test\nfn lib_unit_test() { assert seed() == 35 }\n",
     )
     .unwrap();
     fs::write(
@@ -762,7 +762,8 @@ fn sibling_tests_dir_and_transitive_path_deps_trigger_requires_stage2() {
     )
     .unwrap();
 
-    // `shiki test .` runs the integration test via execute_core.
+    // `shiki test .` runs BOTH the library test (strictly once, ADR 0131!) and
+    // the sibling `tests/` integration test via execute_core.
     let ok = run_stage2(&pkg_tests, &stage, &["test", "--format=json", "."]);
     assert!(
         ok.status.success(),
@@ -770,7 +771,33 @@ fn sibling_tests_dir_and_transitive_path_deps_trigger_requires_stage2() {
         String::from_utf8_lossy(&ok.stderr)
     );
     let report = parse_first_json(&String::from_utf8_lossy(&ok.stderr));
-    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(report["passed"], 2, "{report}");
+    let tests_list = report["tests"].as_array().expect("tests array");
+    assert_eq!(
+        tests_list.len(),
+        2,
+        "library test must not run twice: {report}"
+    );
+    let names: Vec<&str> = tests_list
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| n.ends_with("lib_unit_test"))
+            .count(),
+        1,
+        "lib_unit_test must execute strictly once: {names:?}"
+    );
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| n.ends_with("from_tests_dir"))
+            .count(),
+        1,
+        "from_tests_dir must execute strictly once: {names:?}"
+    );
 
     // `shiki test --junit` must stop BEFORE running any test!
     let refused = run_stage2(&pkg_tests, &stage, &["test", "--junit", "out.xml", "."]);
@@ -1152,5 +1179,128 @@ fn assist_json_guard_and_post_patch_recheck_and_comptime_derive() {
     assert!(
         stderr.contains("SHK-B001") && stderr.contains("non-F64 Quantity"),
         "expected SHK-B001 for @derive + Quantity[F32, Meter], got: {stderr}"
+    );
+}
+
+#[test]
+fn ordinary_run_and_build_ignore_sibling_tests_stage2_and_keep_src_tests_module() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 sibling tests isolation test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app_pkg");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(
+        app.join("shiki.toml"),
+        "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    // Ordinary `src/tests.shiki` imported by `src/main.shiki`.
+    fs::write(
+        app.join("src/tests.shiki"),
+        "module tests\npub fn answer() -> Int { 42 }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.shiki"),
+        "import tests\nfn main() effects { Console } { println(tests.answer()) }\n",
+    )
+    .unwrap();
+    // Sibling `tests/s2.shiki` uses Stage 2 syntax (`dyn Generic[Int]`).
+    fs::write(
+        app.join("tests/s2.shiki"),
+        format!(
+            "{DYN_GENERIC_LIB_ITEMS}@test\nfn s2_only_in_tests() {{ assert compute(35) == 42 }}\n",
+            DYN_GENERIC_LIB_ITEMS = DYN_GENERIC_LIB.strip_prefix("module dynlib\n").unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // 1. Ordinary `shiki run .`, `shiki run --pipeline legacy .`, and Stage 0-only
+    //    `shiki run .` must ALL succeed and import `src/tests.shiki` cleanly!
+    for args in [&["run", "."][..], &["run", "--pipeline", "legacy", "."][..]] {
+        let out = run_stage2(&app, &stage, args);
+        assert!(
+            out.status.success(),
+            "{args:?} must succeed (sibling tests/ must not poison run): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n", "{args:?}");
+    }
+    let s0_run = run_stage0(&app, &["run", "."]);
+    assert!(
+        s0_run.status.success(),
+        "Stage 0-only `shiki run .` must ignore sibling tests/: {}",
+        String::from_utf8_lossy(&s0_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&s0_run.stdout), "42\n");
+
+    // 2. Ordinary `shiki build` (and `--pipeline legacy`) must ALSO succeed!
+    for (out_file, args) in [
+        (
+            "out.js",
+            &["build", "--target", "js", ".", "-o", "out.js"][..],
+        ),
+        (
+            "out_legacy.js",
+            &[
+                "build",
+                "--target",
+                "js",
+                "--pipeline",
+                "legacy",
+                ".",
+                "-o",
+                "out_legacy.js",
+            ][..],
+        ),
+    ] {
+        let out = run_stage2(&app, &stage, args);
+        assert!(
+            out.status.success(),
+            "{args:?} must succeed (sibling tests/ must not poison build): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(app.join(out_file).is_file(), "{out_file} missing");
+    }
+
+    // 3. Meanwhile, `shiki check` and `shiki test` MUST detect `tests/s2.shiki`
+    //    as `requires_stage2` without shadowing `src/tests.shiki`!
+    let test_ok = run_stage2(&app, &stage, &["test", "--format=json", "."]);
+    assert!(
+        test_ok.status.success(),
+        "shiki test . should run tests/s2.shiki via execute_core: {}",
+        String::from_utf8_lossy(&test_ok.stderr)
+    );
+    let report = parse_first_json(&String::from_utf8_lossy(&test_ok.stderr));
+    assert_eq!(report["passed"], 1, "{report}");
+
+    let junit = run_stage2(&app, &stage, &["test", "--junit", "report.xml", "."]);
+    assert!(!junit.status.success());
+    let stderr = String::from_utf8_lossy(&junit.stderr);
+    assert!(
+        stderr.contains("SHK-B001") && stderr.contains("--junit"),
+        "shiki test --junit . must refuse sibling tests/ Stage 2: {stderr}"
+    );
+    assert!(!app.join("report.xml").exists());
+
+    let policy = app.join("policy.json");
+    fs::write(&policy, r#"{"schemaVersion":1,"allow":[]}"#).unwrap();
+    let check_refused = run_stage2(&app, &stage, &["check", "--policy", "policy.json", "."]);
+    assert!(!check_refused.status.success());
+    let stderr = String::from_utf8_lossy(&check_refused.stderr);
+    assert!(
+        stderr.contains("SHK-B001") && stderr.contains("--policy"),
+        "shiki check --policy . must refuse sibling tests/ Stage 2: {stderr}"
+    );
+
+    let s0_check = run_stage0(&app, &["check", "."]);
+    assert!(!s0_check.status.success());
+    assert!(
+        String::from_utf8_lossy(&s0_check.stderr).contains("SHK-B002"),
+        "Stage 0-only `shiki check .` must detect sibling tests/ Stage 2: {}",
+        String::from_utf8_lossy(&s0_check.stderr)
     );
 }
