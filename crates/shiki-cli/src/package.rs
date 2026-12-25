@@ -547,6 +547,15 @@ pub fn edit(
     if let Some(req) = version {
         graph::check_registry(&root, package_name.unwrap_or(alias), req, options)?;
     }
+    let added_local_summary = if let Some((dir, shown)) = added_local {
+        let dep_manifest = dir.join(MANIFEST);
+        let dep_doc = read_manifest(&dir)?;
+        let bundle = bundle::Bundle::local(&dir, dep_doc.to_string())?;
+        let effects = bundle.effects(&dep_manifest)?;
+        Some((dep_doc, shown, effects))
+    } else {
+        None
+    };
     // An existing lock follows the manifest, so the next plain command does
     // not fail with a stale lock.
     let relock = graph::Relock::prepare(&root, Some(&doc), options)?;
@@ -559,11 +568,7 @@ pub fn edit(
         None => {}
     }
 
-    if let Some((dir, shown)) = added_local
-        && let Ok(dep_doc) = read_manifest(&dir)
-        && let Ok(bundle) = bundle::Bundle::local(&dir, dep_doc.to_string())
-        && let Ok(effects) = bundle.effects(&dir.join(MANIFEST))
-    {
+    if let Some((dep_doc, shown, effects)) = added_local_summary {
         let name = dep_doc["package"]["name"].as_str().unwrap_or(alias);
         let ver = dep_doc["package"]["version"].as_str().unwrap_or("0.0.0");
         let permissions = git::declared_permissions(&dep_doc);

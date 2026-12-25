@@ -1583,7 +1583,7 @@ fn graph(root: &str, locked: bool, include_tests: bool) -> io::Result<Vec<String
         }
     }
     for package in &project.packages {
-        if package.registry && !(embedded && package.snapshot.is_some()) {
+        if package.registry && package.snapshot.is_none() {
             return Err(io::Error::other("Stage 2 requires local path dependencies"));
         }
         let base = package.src.display().to_string().replace('\\', "/");

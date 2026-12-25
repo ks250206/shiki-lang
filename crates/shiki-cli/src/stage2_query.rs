@@ -7,7 +7,7 @@
 //!   and `graphGeneration`.
 use crate::compiler_host;
 use serde::{Deserialize, Serialize};
-use std::{env, fmt, fs, path::Path, process::Command};
+use std::{collections::BTreeSet, env, fmt, fs, path::Path, process::Command};
 
 pub const QUERY_SCHEMA_VERSION: u32 = 1;
 
@@ -102,7 +102,7 @@ pub struct AnalysisDiagnostic {
     pub code: String,
     pub severity: String,
     pub message: String,
-    pub span: SourceLoc,
+    pub span: Option<SourceLoc>,
     pub related: Vec<RelatedSpan>,
     pub suggested_fixes: Vec<SuggestedFix>,
 }
@@ -139,8 +139,8 @@ pub struct AnalysisReferenceGroup {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AnalysisResponse {
     pub schema_version: u32,
-    pub document_version: u64,
-    pub graph_generation: u64,
+    pub document_version: i64,
+    pub graph_generation: i64,
     pub files: Vec<AnalysisFile>,
     pub diagnostics: Vec<AnalysisDiagnostic>,
     pub symbols: Vec<AnalysisSymbol>,
@@ -158,8 +158,8 @@ pub struct AnalysisModuleInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalysisRequest {
-    pub document_version: u64,
-    pub graph_generation: u64,
+    pub document_version: i64,
+    pub graph_generation: i64,
     pub modules: Vec<AnalysisModuleInput>,
 }
 
@@ -167,7 +167,8 @@ pub struct AnalysisRequest {
 pub enum QueryError {
     /// Stage 2 is unavailable (Stage 0-only build or `--frontend stage0`).
     Unavailable,
-    /// Stage 2 failed to run, returned invalid JSON, or returned an unsupported schemaVersion.
+    /// Stage 2 failed to run, returned invalid JSON, violated response invariants,
+    /// or returned an unsupported schemaVersion.
     Transport(String),
     /// Stage 2 parsed the request cleanly and reported a source error (fail-closed).
     Diagnostic {
@@ -262,17 +263,32 @@ fn invoke_query(command: &str, input: Vec<String>) -> Result<String, QueryError>
     Err(QueryError::Unavailable)
 }
 
-fn build_module_info_input(modules: &[(&str, &str)]) -> Vec<String> {
+fn build_module_info_input(modules: &[(&str, &str)]) -> Result<Vec<String>, QueryError> {
+    if modules.is_empty() {
+        return Err(QueryError::Transport(
+            "module-info request requires at least one module".into(),
+        ));
+    }
     let mut input = Vec::with_capacity(1 + modules.len() * 2);
     input.push(QUERY_SCHEMA_VERSION.to_string());
     for (path, source) in modules {
         input.push((*path).to_owned());
         input.push((*source).to_owned());
     }
-    input
+    Ok(input)
 }
 
-fn build_analysis_input(request: &AnalysisRequest) -> Vec<String> {
+fn build_analysis_input(request: &AnalysisRequest) -> Result<Vec<String>, QueryError> {
+    if request.modules.is_empty() {
+        return Err(QueryError::Transport(
+            "analysis request requires at least one module".into(),
+        ));
+    }
+    if request.document_version < 0 || request.graph_generation < 0 {
+        return Err(QueryError::Transport(
+            "analysis documentVersion and graphGeneration must be non-negative".into(),
+        ));
+    }
     let mut input = Vec::with_capacity(3 + request.modules.len() * 3);
     input.push(QUERY_SCHEMA_VERSION.to_string());
     input.push(request.document_version.to_string());
@@ -282,12 +298,13 @@ fn build_analysis_input(request: &AnalysisRequest) -> Vec<String> {
         input.push(module.path.clone());
         input.push(module.source.clone());
     }
-    input
+    Ok(input)
 }
 
-pub fn parse_module_info_response(raw: &str) -> Result<ModuleInfoResponse, QueryError> {
-    let response: ModuleInfoResponse = serde_json::from_str(raw)
-        .map_err(|e| QueryError::Transport(format!("invalid module-info JSON response: {e}")))?;
+fn validate_module_info_response(
+    response: ModuleInfoResponse,
+    requested_paths: Option<&[&str]>,
+) -> Result<ModuleInfoResponse, QueryError> {
     if response.schema_version != QUERY_SCHEMA_VERSION {
         return Err(QueryError::Transport(format!(
             "unsupported module-info schemaVersion {} (expected {QUERY_SCHEMA_VERSION})",
@@ -307,13 +324,75 @@ pub fn parse_module_info_response(raw: &str) -> Result<ModuleInfoResponse, Query
             )),
         };
     }
+    if response.error.is_some() {
+        return Err(QueryError::Transport(
+            "module-info response has ok=true with non-null error payload".into(),
+        ));
+    }
+    if response.modules.is_empty() {
+        return Err(QueryError::Transport(
+            "module-info response has ok=true with empty modules list".into(),
+        ));
+    }
+    let mut seen_paths = BTreeSet::new();
+    let mut expected_union = BTreeSet::new();
+    for entry in &response.modules {
+        if !seen_paths.insert(entry.path.as_str()) {
+            return Err(QueryError::Transport(format!(
+                "module-info response contains duplicate module entry {:?}",
+                entry.path
+            )));
+        }
+        for eff in &entry.declared_effects {
+            expected_union.insert(eff.as_str());
+        }
+    }
+    if let Some(requested) = requested_paths {
+        let requested_set: BTreeSet<&str> = requested.iter().copied().collect();
+        if response.modules.len() != requested.len() || seen_paths != requested_set {
+            return Err(QueryError::Transport(format!(
+                "module-info response module set mismatch: expected {} requested module(s), got {}",
+                requested.len(),
+                response.modules.len()
+            )));
+        }
+    }
+    let expected_effects: Vec<String> = expected_union.into_iter().map(str::to_owned).collect();
+    if response.declared_effects != expected_effects {
+        return Err(QueryError::Transport(format!(
+            "module-info top-level declaredEffects {:?} does not match per-module union {:?}",
+            response.declared_effects, expected_effects
+        )));
+    }
     Ok(response)
+}
+
+/// Strictly parse and validate a `module-info` JSON response against the requested module paths.
+pub fn parse_module_info_response_for(
+    raw: &str,
+    requested_paths: &[&str],
+) -> Result<ModuleInfoResponse, QueryError> {
+    if requested_paths.is_empty() {
+        return Err(QueryError::Transport(
+            "module-info request requires at least one module".into(),
+        ));
+    }
+    let response: ModuleInfoResponse = serde_json::from_str(raw)
+        .map_err(|e| QueryError::Transport(format!("invalid module-info JSON response: {e}")))?;
+    validate_module_info_response(response, Some(requested_paths))
+}
+
+/// Strictly parse and validate a standalone `module-info` JSON response.
+pub fn parse_module_info_response(raw: &str) -> Result<ModuleInfoResponse, QueryError> {
+    let response: ModuleInfoResponse = serde_json::from_str(raw)
+        .map_err(|e| QueryError::Transport(format!("invalid module-info JSON response: {e}")))?;
+    validate_module_info_response(response, None)
 }
 
 pub fn parse_analysis_response(
     raw: &str,
-    expected_doc_version: u64,
-    expected_graph_gen: u64,
+    expected_doc_version: i64,
+    expected_graph_gen: i64,
 ) -> Result<AnalysisResponse, QueryError> {
     let response: AnalysisResponse = serde_json::from_str(raw)
         .map_err(|e| QueryError::Transport(format!("invalid analysis JSON response: {e}")))?;
@@ -321,6 +400,12 @@ pub fn parse_analysis_response(
         return Err(QueryError::Transport(format!(
             "unsupported analysis schemaVersion {} (expected {QUERY_SCHEMA_VERSION})",
             response.schema_version
+        )));
+    }
+    if response.document_version < 0 || response.graph_generation < 0 {
+        return Err(QueryError::Transport(format!(
+            "analysis returned negative version metadata: doc={} graph={}",
+            response.document_version, response.graph_generation
         )));
     }
     if response.document_version != expected_doc_version
@@ -334,14 +419,32 @@ pub fn parse_analysis_response(
             response.graph_generation
         )));
     }
+    if response.files.is_empty() {
+        if let Some(d) = response.diagnostics.first() {
+            if d.span.is_some() {
+                return Err(QueryError::Transport(
+                    "analysis response emitted non-null diagnostic span with empty files list"
+                        .into(),
+                ));
+            }
+            return Err(QueryError::Transport(format!(
+                "analysis request failed ({}): {}",
+                d.code, d.message
+            )));
+        }
+        return Err(QueryError::Transport(
+            "analysis response returned empty files list".into(),
+        ));
+    }
     Ok(response)
 }
 
 /// Stage 1 versioned non-executing `module-info` query via the active Stage 2 backend.
 pub fn query_module_info(modules: &[(&str, &str)]) -> Result<ModuleInfoResponse, QueryError> {
-    let input = build_module_info_input(modules);
+    let input = build_module_info_input(modules)?;
+    let requested_paths: Vec<&str> = modules.iter().map(|(p, _)| *p).collect();
     let raw = invoke_query("module-info", input)?;
-    parse_module_info_response(&raw)
+    parse_module_info_response_for(&raw, &requested_paths)
 }
 
 /// Stage 1 versioned non-executing `module-info` query against an explicit Stage 2 binary.
@@ -349,14 +452,15 @@ pub fn query_module_info_with_binary(
     binary: &Path,
     modules: &[(&str, &str)],
 ) -> Result<ModuleInfoResponse, QueryError> {
-    let input = build_module_info_input(modules);
+    let input = build_module_info_input(modules)?;
+    let requested_paths: Vec<&str> = modules.iter().map(|(p, _)| *p).collect();
     let raw = invoke_subprocess(binary, "module-info", &input)?;
-    parse_module_info_response(&raw)
+    parse_module_info_response_for(&raw, &requested_paths)
 }
 
 /// Stage 2 versioned `analysis` query via the active Stage 2 backend.
 pub fn query_analysis(request: &AnalysisRequest) -> Result<AnalysisResponse, QueryError> {
-    let input = build_analysis_input(request);
+    let input = build_analysis_input(request)?;
     let raw = invoke_query("analysis", input)?;
     parse_analysis_response(&raw, request.document_version, request.graph_generation)
 }
@@ -366,7 +470,7 @@ pub fn query_analysis_with_binary(
     binary: &Path,
     request: &AnalysisRequest,
 ) -> Result<AnalysisResponse, QueryError> {
-    let input = build_analysis_input(request);
+    let input = build_analysis_input(request)?;
     let raw = invoke_subprocess(binary, "analysis", &input)?;
     parse_analysis_response(&raw, request.document_version, request.graph_generation)
 }

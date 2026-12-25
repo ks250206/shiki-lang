@@ -1,18 +1,20 @@
 //! Phase 17.1d regression and parity tests (ADR 0390, #732):
 //! - Stage 1 versioned non-executing `module-info` query API (`schemaVersion: 1`)
 //!   and `Bundle::effects` migration (path, git, registry, `lock`, `publish`,
-//!   `sbom`, `--locked --offline`).
-//! - Exact backward compatibility with `shiki_syntax::module_info` and existing
-//!   Edition 2026 `shiki.lock` files.
-//! - Non-executing guarantee (`comptime { 1 / 0 }` never executed).
-//! - Fail-closed behavior on broken sources (never silent `effects: []`) and
-//!   Stage 0-only build behavior (clear Stage 2 error on Phase 17 syntax while
-//!   Edition 2026 continues working).
+//!   `sbom`, `add --path`, `--locked --offline`).
+//! - Exact backward compatibility with `shiki_syntax::module_info` (including
+//!   multiline `effects`, doubly-nested functions, and `@describe` blocks) and
+//!   existing Edition 2026 `shiki.lock` files.
+//! - Non-executing guarantee (`comptime { 1 / 0 }` and invoked failing macro
+//!   never executed).
+//! - Strict fail-closed response validation, empty-request rejection, CLI exit
+//!   codes, and strict JSON stdout/stderr hygiene.
 //! - Stage 2 versioned `analysis` query API (`schemaVersion: 1`) with echoed
-//!   `documentVersion` / `graphGeneration`, `diagnostics` (`related` +
-//!   `suggestedFixes`), `symbols`, `types`, `references`, and exact
-//!   original-source UTF-8 byte spans through `dyn Generic[Int]` specialization,
-//!   macros, and `@derive`.
+//!   `documentVersion` / `graphGeneration`, request-vs-import file index
+//!   mapping, `diagnostics` (`related` + `suggestedFixes`), clean `symbols`
+//!   (no synthetic leaks, full `Method` range), `types` (restored `dyn Trait[...]`
+//!   names), `references`, and exact original-source UTF-8 byte spans through
+//!   `dyn Generic[Int]` specialization, macros, and `@derive`.
 #![cfg(not(target_family = "wasm"))]
 
 use serde_json::{Value, json};
@@ -49,6 +51,8 @@ fn shiki_cmd(dir: &Path, stage2: Option<&Path>) -> Command {
         "SHIKI_PIPELINE_TRACE",
         "SHIKI_STAGE2_BIN",
         "SHIKI_STAGE2_HANDOFF",
+        "SHIKI_STAGE2_OFFLINE",
+        "SHIKI_STAGE2_REGISTRY",
         "SHIKI_TEST_FORCE_LEGACY_FALLBACK",
         "SHIKI_REGISTRY",
     ] {
@@ -73,6 +77,23 @@ fn run_stage0(dir: &Path, args: &[&str]) -> Output {
     cmd.output().unwrap()
 }
 
+fn run_raw_query_cli(dir: &Path, stage: &Option<PathBuf>, cmd: &str, payload: &str) -> Output {
+    let mut child = shiki_cmd(dir, stage.as_deref())
+        .arg(cmd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 fn query_module_info_via_cli(
     dir: &Path,
     stage: &Option<PathBuf>,
@@ -86,26 +107,22 @@ fn query_module_info_via_cli(
         })).collect::<Vec<_>>(),
     })
     .to_string();
-    let mut child = shiki_cmd(dir, stage.as_deref())
-        .arg("module-info")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = run_raw_query_cli(dir, stage, "module-info", &payload);
     assert!(
         out.status.success(),
-        "shiki module-info failed: stderr={}",
+        "shiki module-info failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout).unwrap()
+    assert!(
+        out.stderr.is_empty(),
+        "shiki module-info polluted stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let _: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not clean JSON: {e}\n{stdout}"));
+    stdout
 }
 
 fn query_analysis_via_cli(
@@ -124,23 +141,16 @@ fn query_analysis_via_cli(
         })).collect::<Vec<_>>(),
     })
     .to_string();
-    let mut child = shiki_cmd(dir, stage.as_deref())
-        .arg("analysis")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = run_raw_query_cli(dir, stage, "analysis", &payload);
     assert!(
         out.status.success(),
-        "shiki analysis failed: stderr={}",
+        "shiki analysis failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "shiki analysis polluted stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
@@ -240,23 +250,170 @@ pub fn render_and_log(n: Int) -> String effects { Console, Network } {
 "#;
 
 #[test]
-fn query_response_parsers_fail_closed_on_bad_schema_or_errors() {
-    let bad_schema =
-        r#"{"schemaVersion":99,"ok":true,"modules":[],"declaredEffects":[],"error":null}"#;
+fn query_response_parsers_fail_closed_on_bad_schema_or_invariants() {
+    let mk_mod = |path: &str, effects: &[&str]| {
+        json!({
+            "path": path,
+            "moduleName": null,
+            "publicTypes": [],
+            "publicValues": [],
+            "publicMacros": [],
+            "types": [],
+            "values": [],
+            "macros": [],
+            "declaredEffects": effects,
+        })
+    };
+
+    // 1. Unsupported schemaVersion
+    let bad_schema = json!({
+        "schemaVersion": 99,
+        "ok": true,
+        "modules": [mk_mod("lib.shiki", &[])],
+        "declaredEffects": [],
+        "error": null,
+    })
+    .to_string();
     assert!(matches!(
-        stage2_query::parse_module_info_response(bad_schema),
+        stage2_query::parse_module_info_response_for(&bad_schema, &["lib.shiki"]),
         Err(QueryError::Transport(_))
     ));
 
+    // 2. Empty `modules: []` with `ok: true` MUST be rejected (never silently treated as pure!)
+    let empty_ok =
+        r#"{"schemaVersion":1,"ok":true,"modules":[],"declaredEffects":[],"error":null}"#;
+    assert!(matches!(
+        stage2_query::parse_module_info_response(empty_ok),
+        Err(QueryError::Transport(_))
+    ));
+    assert!(matches!(
+        stage2_query::parse_module_info_response_for(empty_ok, &["lib.shiki"]),
+        Err(QueryError::Transport(_))
+    ));
+
+    // 3. Missing requested module
+    let missing_mod = json!({
+        "schemaVersion": 1,
+        "ok": true,
+        "modules": [mk_mod("a.shiki", &["Console"])],
+        "declaredEffects": ["Console"],
+        "error": null,
+    })
+    .to_string();
+    assert!(matches!(
+        stage2_query::parse_module_info_response_for(&missing_mod, &["a.shiki", "b.shiki"]),
+        Err(QueryError::Transport(_))
+    ));
+
+    // 4. Extra unrequested module
+    let extra_mod = json!({
+        "schemaVersion": 1,
+        "ok": true,
+        "modules": [mk_mod("a.shiki", &[]), mk_mod("b.shiki", &[])],
+        "declaredEffects": [],
+        "error": null,
+    })
+    .to_string();
+    assert!(matches!(
+        stage2_query::parse_module_info_response_for(&extra_mod, &["a.shiki"]),
+        Err(QueryError::Transport(_))
+    ));
+
+    // 5. Duplicate module entry
+    let dup_mod = json!({
+        "schemaVersion": 1,
+        "ok": true,
+        "modules": [mk_mod("a.shiki", &[]), mk_mod("a.shiki", &[])],
+        "declaredEffects": [],
+        "error": null,
+    })
+    .to_string();
+    assert!(matches!(
+        stage2_query::parse_module_info_response_for(&dup_mod, &["a.shiki", "b.shiki"]),
+        Err(QueryError::Transport(_))
+    ));
+
+    // 6. Mismatched top-level `declaredEffects` union (dropped effect / unsorted / extra)
+    let dropped_eff = json!({
+        "schemaVersion": 1,
+        "ok": true,
+        "modules": [mk_mod("a.shiki", &["Network"]), mk_mod("b.shiki", &["Console"])],
+        "declaredEffects": ["Console"],
+        "error": null,
+    })
+    .to_string();
+    assert!(matches!(
+        stage2_query::parse_module_info_response_for(&dropped_eff, &["a.shiki", "b.shiki"]),
+        Err(QueryError::Transport(_))
+    ));
+    let unsorted_eff = json!({
+        "schemaVersion": 1,
+        "ok": true,
+        "modules": [mk_mod("a.shiki", &["Network"]), mk_mod("b.shiki", &["Console"])],
+        "declaredEffects": ["Network", "Console"],
+        "error": null,
+    })
+    .to_string();
+    assert!(matches!(
+        stage2_query::parse_module_info_response_for(&unsorted_eff, &["a.shiki", "b.shiki"]),
+        Err(QueryError::Transport(_))
+    ));
+
+    // 7. `ok`/`error` mismatch
+    let ok_with_err = json!({
+        "schemaVersion": 1,
+        "ok": true,
+        "modules": [mk_mod("lib.shiki", &[])],
+        "declaredEffects": [],
+        "error": {"path": "lib.shiki", "code": "SHK-P001", "message": "oops", "span": {"start": 0, "end": 1}},
+    })
+    .to_string();
+    assert!(matches!(
+        stage2_query::parse_module_info_response_for(&ok_with_err, &["lib.shiki"]),
+        Err(QueryError::Transport(_))
+    ));
+    let fail_without_err =
+        r#"{"schemaVersion":1,"ok":false,"modules":[],"declaredEffects":[],"error":null}"#;
+    assert!(matches!(
+        stage2_query::parse_module_info_response(fail_without_err),
+        Err(QueryError::Transport(_))
+    ));
+
+    // 8. Proper `ok: false` diagnostic payload
     let failed = r#"{"schemaVersion":1,"ok":false,"modules":[],"declaredEffects":[],"error":{"path":"lib.shiki","code":"SHK-P001","message":"expected '}'","span":{"start":3,"end":4}}}"#;
     assert!(matches!(
         stage2_query::parse_module_info_response(failed),
         Err(QueryError::Diagnostic { path, code, .. }) if path == "lib.shiki" && code == "SHK-P001"
     ));
 
-    let bad_analysis_ver = r#"{"schemaVersion":1,"documentVersion":2,"graphGeneration":9,"files":[],"diagnostics":[],"symbols":[],"types":[],"references":[]}"#;
+    // 9. Analysis version mismatch, negative version, and empty files list
+    let bad_analysis_ver = r#"{"schemaVersion":1,"documentVersion":2,"graphGeneration":9,"files":[{"file":0,"key":"@","path":"a.shiki"}],"diagnostics":[],"symbols":[],"types":[],"references":[]}"#;
     assert!(matches!(
         stage2_query::parse_analysis_response(bad_analysis_ver, 1, 9),
+        Err(QueryError::Transport(_))
+    ));
+    let neg_analysis_ver = r#"{"schemaVersion":1,"documentVersion":-1,"graphGeneration":0,"files":[{"file":0,"key":"@","path":"a.shiki"}],"diagnostics":[],"symbols":[],"types":[],"references":[]}"#;
+    assert!(matches!(
+        stage2_query::parse_analysis_response(neg_analysis_ver, -1, 0),
+        Err(QueryError::Transport(_))
+    ));
+    let empty_files_analysis = r#"{"schemaVersion":1,"documentVersion":1,"graphGeneration":1,"files":[],"diagnostics":[{"code":"SHK-B001","severity":"error","message":"empty","span":null,"related":[],"suggestedFixes":[]}],"symbols":[],"types":[],"references":[]}"#;
+    assert!(matches!(
+        stage2_query::parse_analysis_response(empty_files_analysis, 1, 1),
+        Err(QueryError::Transport(_))
+    ));
+
+    // 10. Empty requests rejected before invoking Stage 2
+    assert!(matches!(
+        stage2_query::query_module_info(&[]),
+        Err(QueryError::Transport(_))
+    ));
+    assert!(matches!(
+        stage2_query::query_analysis(&AnalysisRequest {
+            document_version: 0,
+            graph_generation: 0,
+            modules: vec![],
+        }),
         Err(QueryError::Transport(_))
     ));
 }
@@ -301,18 +458,63 @@ pub async fn fetch() -> Int effects { Async, Network } { 1 }
 "#
         .into(),
     ));
+    // P1 Finding 1a: multiline `effects\n{ ... }`
+    owned.push((
+        "multiline_effects.shiki".into(),
+        "module ml\npub fn log() effects\n{ Console }\n{\n  println(\"hello\")\n}\n".into(),
+    ));
+    // P1 Finding 1b: doubly-nested (and 3-deep) functions with effects
+    owned.push((
+        "doubly_nested.shiki".into(),
+        "module dn\npub fn outer() {\n  fn middle() {\n    fn inner() effects { Network } {\n      fn deep() effects { Clock } {}\n      deep()\n    }\n    inner()\n  }\n  middle()\n}\n".into(),
+    ));
+    // P1 Finding 1c: `@describe("group") { ... }` (including nested `@describe`)
+    owned.push((
+        "describe_group.shiki".into(),
+        r#"module dg
+@describe("outer") {
+  @test fn logs_stuff() effects { Console } {
+    println("hi")
+  }
+  @describe("inner") {
+    @test fn reads_fs() effects { FileSystem } {
+      ()
+    }
+  }
+}
+"#
+        .into(),
+    ));
+
     let refs: Vec<(&str, &str)> = owned
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_str()))
         .collect();
+    let req_paths: Vec<&str> = refs.iter().map(|(p, _)| *p).collect();
 
     let raw = query_module_info_via_cli(dir.path(), &stage, &refs);
-    let resp: ModuleInfoResponse = stage2_query::parse_module_info_response(&raw).unwrap();
+    let resp: ModuleInfoResponse =
+        stage2_query::parse_module_info_response_for(&raw, &req_paths).unwrap();
     assert_eq!(resp.schema_version, QUERY_SCHEMA_VERSION);
     assert!(resp.ok);
     assert_eq!(resp.modules.len(), refs.len());
 
-    // Also verify direct Rust typed bridge against standalone binary when provided.
+    // Verify specific edge-case extracted effects directly too.
+    let effects_of = |path: &str| -> Vec<String> {
+        resp.modules
+            .iter()
+            .find(|m| m.path == path)
+            .unwrap()
+            .declared_effects
+            .clone()
+    };
+    assert_eq!(effects_of("multiline_effects.shiki"), vec!["Console"]);
+    assert_eq!(effects_of("doubly_nested.shiki"), vec!["Clock", "Network"]);
+    assert_eq!(
+        effects_of("describe_group.shiki"),
+        vec!["Console", "FileSystem"]
+    );
+
     if let Some(bin) = &stage {
         let direct = stage2_query::query_module_info_with_binary(bin, &refs).unwrap();
         assert_eq!(direct, resp);
@@ -336,7 +538,7 @@ pub async fn fetch() -> Int effects { Async, Network } { 1 }
 }
 
 #[test]
-fn module_info_never_executes_user_comptime_or_macro_code() {
+fn module_info_never_executes_user_comptime_or_invoked_macro_code() {
     let Some(stage) = stage2_bin() else {
         eprintln!("skipping Stage 2 non-executing module-info test (no Stage 2 binary)");
         return;
@@ -349,14 +551,24 @@ pub macro boom(x: Int) -> Int {
   x
 }
 
-pub fn trigger() -> Int effects { Network, FileSystem } {
+pub fn call_boom() -> Int effects { Network } {
+  boom!(42)
+}
+
+pub fn trigger() -> Int effects { FileSystem } {
   comptime { 1 / 0 }
 }
 "#;
     let raw = query_module_info_via_cli(dir.path(), &stage, &[("lib.shiki", trap_lib)]);
-    let resp = stage2_query::parse_module_info_response(&raw).unwrap();
+    let resp = stage2_query::parse_module_info_response_for(&raw, &["lib.shiki"]).unwrap();
     assert!(resp.ok);
     assert_eq!(resp.declared_effects, vec!["FileSystem", "Network"]);
+    assert!(
+        resp.modules[0]
+            .public_values
+            .iter()
+            .any(|v| v.name == "call_boom" && v.kind == "function")
+    );
     assert!(
         resp.modules[0]
             .public_values
@@ -390,7 +602,6 @@ fn existing_edition_2026_lock_stays_100_percent_valid_under_locked_offline() {
         )],
     );
 
-    // 1. Lock using Stage 0 to simulate an existing Edition 2026 `shiki.lock`.
     let lock_s0 = run_stage0(&app_dir, &["lock"]);
     assert!(
         lock_s0.status.success(),
@@ -404,7 +615,6 @@ fn existing_edition_2026_lock_stays_100_percent_valid_under_locked_offline() {
         json!(["Console", "Environment"])
     );
 
-    // 2. Verify `--locked --offline` under Stage 0.
     let check_s0 = run_stage0(&app_dir, &["check", "--locked", "--offline"]);
     assert!(
         check_s0.status.success(),
@@ -412,7 +622,6 @@ fn existing_edition_2026_lock_stays_100_percent_valid_under_locked_offline() {
         String::from_utf8_lossy(&check_s0.stderr)
     );
 
-    // 3. Verify the exact same `shiki.lock` stays valid under Stage 2 (and re-locking is byte-identical).
     if let Some(stage) = stage2_bin() {
         let check_s2 = run_stage2(&app_dir, &stage, &["check", "--locked", "--offline"]);
         assert!(
@@ -452,15 +661,14 @@ fn phase17_library_path_registry_git_lock_publish_sbom_locked_offline() {
     let manifest = "[package]\nname = \"p17lib\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
     write_pkg(&lib_dir, manifest, &[("lib.shiki", PHASE17_LIB)]);
 
-    // Verify module-info directly recovers Show (even though specialize_objects elides supertrait generic traits)
-    // and also handles `const N` value expressions without executing user code.
     let const_n_src = "module const_n\npub fn vec_len[const N: Nat](v: Vector[Int, N]) -> Int effects { Clock } { let _ = v; N }\n";
     let raw = query_module_info_via_cli(
         dir.path(),
         &stage,
         &[("lib.shiki", PHASE17_LIB), ("const_n.shiki", const_n_src)],
     );
-    let info = stage2_query::parse_module_info_response(&raw).unwrap();
+    let info = stage2_query::parse_module_info_response_for(&raw, &["lib.shiki", "const_n.shiki"])
+        .unwrap();
     assert_eq!(info.declared_effects, vec!["Clock", "Console", "Network"]);
     let pub_type_names: BTreeSet<&str> = info.modules[0]
         .public_types
@@ -518,7 +726,7 @@ fn phase17_library_path_registry_git_lock_publish_sbom_locked_offline() {
         String::from_utf8_lossy(&check_locked.stderr)
     );
 
-    // B) Registry dependency: publish, lock --registry, sbom --locked --offline
+    // B) Registry dependency: publish, lock --registry, sbom & check --locked --offline (both Standalone AND Embedded Stage 2!)
     let reg_str = registry_dir.to_str().unwrap();
     let pub_out = run_stage2(&lib_dir, &stage, &["publish", "--registry", reg_str]);
     assert!(
@@ -557,20 +765,18 @@ fn phase17_library_path_registry_git_lock_publish_sbom_locked_offline() {
         "registry sbom failed: {}",
         String::from_utf8_lossy(&reg_sbom.stderr)
     );
-    if cfg!(shiki_embedded_stage2) {
-        let reg_check = run_stage2(
-            &reg_app,
-            &stage,
-            &["check", "--locked", "--offline", "--registry", reg_str],
-        );
-        assert!(
-            reg_check.status.success(),
-            "embedded Stage 2 registry check --locked --offline failed: {}",
-            String::from_utf8_lossy(&reg_check.stderr)
-        );
-    }
+    let reg_check = run_stage2(
+        &reg_app,
+        &stage,
+        &["check", "--locked", "--offline", "--registry", reg_str],
+    );
+    assert!(
+        reg_check.status.success(),
+        "registry check --locked --offline failed: {}",
+        String::from_utf8_lossy(&reg_check.stderr)
+    );
 
-    // C) Git dependency: init git repo, commit Phase 17 lib, lock, sbom --locked --offline
+    // C) Git dependency: init git repo, commit Phase 17 lib, lock, sbom & check --locked --offline (both Standalone AND Embedded Stage 2!)
     let git_repo = dir.path().join("p17git");
     write_pkg(&git_repo, manifest, &[("lib.shiki", PHASE17_LIB)]);
     git_cmd(&git_repo, &["init"]);
@@ -610,21 +816,20 @@ fn phase17_library_path_registry_git_lock_publish_sbom_locked_offline() {
         "git sbom failed: {}",
         String::from_utf8_lossy(&git_sbom.stderr)
     );
-    if cfg!(shiki_embedded_stage2) {
-        let git_check = run_stage2(&git_app, &stage, &["check", "--locked", "--offline"]);
-        assert!(
-            git_check.status.success(),
-            "embedded Stage 2 git check --locked --offline failed: {}",
-            String::from_utf8_lossy(&git_check.stderr)
-        );
-    }
+    let git_check = run_stage2(&git_app, &stage, &["check", "--locked", "--offline"]);
+    assert!(
+        git_check.status.success(),
+        "git check --locked --offline failed: {}",
+        String::from_utf8_lossy(&git_check.stderr)
+    );
 }
 
 #[test]
-fn bundle_effects_fails_closed_on_broken_source_never_pure() {
+fn bundle_effects_fails_closed_on_broken_source_and_shiki_add_does_not_mutate_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let broken_lib = dir.path().join("broken_lib");
     let app_dir = dir.path().join("app");
+    let add_app = dir.path().join("add_app");
     let reg_dir = dir.path().join("reg");
     write_pkg(
         &broken_lib,
@@ -636,8 +841,15 @@ fn bundle_effects_fails_closed_on_broken_source_never_pure() {
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nbroken_lib = { path = \"../broken_lib\" }\n",
         &[("main.shiki", "fn main() {}\n")],
     );
+    let initial_add_manifest =
+        "[package]\nname = \"add_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+    write_pkg(
+        &add_app,
+        initial_add_manifest,
+        &[("main.shiki", "fn main() {}\n")],
+    );
 
-    // Stage 0 must fail closed.
+    // Stage 0: publish, lock, and `shiki add --path` MUST fail closed without mutating shiki.toml.
     let pub_s0 = run_stage0(
         &broken_lib,
         &["publish", "--registry", reg_dir.to_str().unwrap()],
@@ -646,8 +858,18 @@ fn bundle_effects_fails_closed_on_broken_source_never_pure() {
     let lock_s0 = run_stage0(&app_dir, &["lock"]);
     assert!(!lock_s0.status.success(), "Stage 0 lock must fail closed");
     assert!(!app_dir.join("shiki.lock").exists());
+    let add_s0 = run_stage0(&add_app, &["add", "broken", "--path", "../broken_lib"]);
+    assert!(
+        !add_s0.status.success(),
+        "Stage 0 `shiki add --path` on broken lib must fail closed"
+    );
+    assert_eq!(
+        fs::read_to_string(add_app.join("shiki.toml")).unwrap(),
+        initial_add_manifest,
+        "Stage 0 `shiki add --path` must not mutate shiki.toml on Bundle::effects error"
+    );
 
-    // Stage 2 must ALSO fail closed (never silently emit empty/pure effects).
+    // Stage 2: publish, lock, `shiki add --path`, and CLI `module-info` MUST fail closed.
     if let Some(stage) = stage2_bin() {
         let pub_s2 = run_stage2(
             &broken_lib,
@@ -658,13 +880,112 @@ fn bundle_effects_fails_closed_on_broken_source_never_pure() {
         let lock_s2 = run_stage2(&app_dir, &stage, &["lock"]);
         assert!(!lock_s2.status.success(), "Stage 2 lock must fail closed");
         assert!(!app_dir.join("shiki.lock").exists());
+        let add_s2 = run_stage2(
+            &add_app,
+            &stage,
+            &["add", "broken", "--path", "../broken_lib"],
+        );
+        assert!(
+            !add_s2.status.success(),
+            "Stage 2 `shiki add --path` on broken lib must fail closed"
+        );
+        assert_eq!(
+            fs::read_to_string(add_app.join("shiki.toml")).unwrap(),
+            initial_add_manifest,
+            "Stage 2 `shiki add --path` must not mutate shiki.toml on Bundle::effects error"
+        );
 
-        let raw =
-            query_module_info_via_cli(dir.path(), &stage, &[("lib.shiki", "pub fn broken( {\n")]);
+        let payload = json!({
+            "schemaVersion": QUERY_SCHEMA_VERSION,
+            "modules": [{"path": "lib.shiki", "source": "pub fn broken( {\n"}],
+        })
+        .to_string();
+        let out = run_raw_query_cli(dir.path(), &stage, "module-info", &payload);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "CLI module-info on broken syntax must exit 1"
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "CLI module-info error must keep stderr empty: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
         assert!(matches!(
-            stage2_query::parse_module_info_response(&raw),
+            stage2_query::parse_module_info_response(&stdout),
             Err(QueryError::Diagnostic { path, .. }) if path == "lib.shiki"
         ));
+    }
+}
+
+#[test]
+fn cli_query_error_exit_codes_empty_modules_and_json_hygiene() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 CLI error contract test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // Test invalid JSON, missing schemaVersion, wrong schemaVersion, empty modules, negative versions.
+    let module_info_cases = [
+        "{not json",
+        r#"{"modules":[{"path":"a.shiki","source":"fn f() {}"}]}"#,
+        r#"{"schemaVersion":99,"modules":[{"path":"a.shiki","source":"fn f() {}"}]}"#,
+        r#"{"schemaVersion":1,"modules":[]}"#,
+    ];
+    for payload in module_info_cases {
+        let out = run_raw_query_cli(dir.path(), &stage, "module-info", payload);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit code 1 for module-info payload {payload}"
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "unexpected stderr for module-info payload {payload}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout is not clean JSON for {payload}: {e}\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(val["schemaVersion"], 1);
+        assert_eq!(val["ok"], false);
+        assert!(val["error"].is_object());
+    }
+
+    let analysis_cases = [
+        "{not json",
+        r#"{"documentVersion":1,"graphGeneration":2,"modules":[{"key":"@","path":"a.shiki","source":"fn f() {}"}]}"#,
+        r#"{"schemaVersion":99,"documentVersion":1,"graphGeneration":2,"modules":[{"key":"@","path":"a.shiki","source":"fn f() {}"}]}"#,
+        r#"{"schemaVersion":1,"documentVersion":-1,"graphGeneration":2,"modules":[{"key":"@","path":"a.shiki","source":"fn f() {}"}]}"#,
+        r#"{"schemaVersion":1,"documentVersion":1,"graphGeneration":-5,"modules":[{"key":"@","path":"a.shiki","source":"fn f() {}"}]}"#,
+        r#"{"schemaVersion":1,"documentVersion":3,"graphGeneration":4,"modules":[]}"#,
+    ];
+    for payload in analysis_cases {
+        let out = run_raw_query_cli(dir.path(), &stage, "analysis", payload);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit code 1 for analysis payload {payload}"
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "unexpected stderr for analysis payload {payload}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout is not clean JSON for {payload}: {e}\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(val["schemaVersion"], 1);
+        assert_eq!(val["files"], json!([]));
+        assert_eq!(val["diagnostics"][0]["span"], Value::Null);
     }
 }
 
@@ -685,7 +1006,6 @@ fn stage0_only_errors_clearly_on_phase17_syntax_and_keeps_edition2026_working() 
         &[("lib.shiki", EDITION_2026_LIB)],
     );
 
-    // Edition 2026 succeeds cleanly under Stage 0-only mode.
     let ed_pub = run_stage0(
         &ed_lib,
         &["publish", "--registry", reg_dir.to_str().unwrap()],
@@ -696,7 +1016,6 @@ fn stage0_only_errors_clearly_on_phase17_syntax_and_keeps_edition2026_working() 
         String::from_utf8_lossy(&ed_pub.stderr)
     );
 
-    // Phase 17 library fails clearly with a Stage 2 message under Stage 0-only mode.
     let p17_pub = run_stage0(
         &p17_lib,
         &["publish", "--registry", reg_dir.to_str().unwrap()],
@@ -708,7 +1027,6 @@ fn stage0_only_errors_clearly_on_phase17_syntax_and_keeps_edition2026_working() 
         "expected clear Stage 2 message in Stage 0-only publish error, got:\n{stderr}"
     );
 
-    // Direct CLI `module-info` / `analysis` on Stage 0-only mode emits SHK-B002.
     for cmd in ["module-info", "analysis"] {
         let out = run_stage0(dir.path(), &[cmd, "--format", "json"]);
         assert!(!out.status.success());
@@ -718,6 +1036,124 @@ fn stage0_only_errors_clearly_on_phase17_syntax_and_keeps_edition2026_working() 
             "expected SHK-B002 Stage 2 error for `shiki {cmd}` under Stage 0, got:\n{err}"
         );
     }
+}
+
+#[test]
+fn analysis_maps_file_indices_correctly_when_import_order_differs_from_request_order() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 analysis file-order test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // Request order is [@ (0), alpha (1), beta (2), unused (3)].
+    // Entry imports `beta` BEFORE `alpha`, so `resolve.load` assigns file 1 to `beta`
+    // and file 2 to `alpha` (and never loads `unused`).
+    // Deliberately make `alpha` very short and `beta` much longer with multibyte UTF-8
+    // so any swapped file index would misattribute file IDs or clamp byte offsets!
+    let entry_src =
+        "import beta\nimport alpha\npub fn run() -> Int {\n  beta.use_beta() + alpha.one()\n}\n";
+    let alpha_src = "module alpha\npub fn one() -> Int { 1 }\n";
+    let beta_src = "// 日本語の長いコメントで alpha.shiki よりバイト長を大きくする — マルチバイト境界検証用\nmodule beta\npub fn use_beta() -> Int {\n  let value = 42\n  valeu\n}\n";
+    let unused_src = "module unused\npub fn spare() -> Int { 9 }\n";
+
+    let req = AnalysisRequest {
+        document_version: 5,
+        graph_generation: 12,
+        modules: vec![
+            AnalysisModuleInput {
+                key: "@".into(),
+                path: "src/main.shiki".into(),
+                source: entry_src.into(),
+            },
+            AnalysisModuleInput {
+                key: "alpha".into(),
+                path: "src/alpha.shiki".into(),
+                source: alpha_src.into(),
+            },
+            AnalysisModuleInput {
+                key: "beta".into(),
+                path: "src/beta.shiki".into(),
+                source: beta_src.into(),
+            },
+            AnalysisModuleInput {
+                key: "unused".into(),
+                path: "src/unused.shiki".into(),
+                source: unused_src.into(),
+            },
+        ],
+    };
+    let resp = query_analysis_via_cli(dir.path(), &stage, &req);
+    assert_eq!(resp.files.len(), 4);
+
+    // 1. Diagnostic for `valeu` in `beta` MUST report file == 2 and slice "valeu" in `beta_src`!
+    let diag = resp
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "SHK-N001")
+        .expect("expected SHK-N001 for valeu in beta");
+    let dspan = diag.span.as_ref().expect("diagnostic must have span");
+    assert_eq!(
+        dspan.file, 2,
+        "diagnostic must point to request file 2 (beta)"
+    );
+    assert!(beta_src.is_char_boundary(dspan.start) && beta_src.is_char_boundary(dspan.end));
+    assert_eq!(&beta_src[dspan.start..dspan.end], "valeu");
+    assert!(
+        diag.suggested_fixes.iter().any(|f| {
+            f.edits.len() == 1
+                && f.edits[0].span.file == 2
+                && &beta_src[f.edits[0].span.start..f.edits[0].span.end] == "valeu"
+                && f.edits[0].replacement == "value"
+        }),
+        "suggestedFix must point to file 2 (beta), got {:?}",
+        diag.suggested_fixes
+    );
+
+    // 2. Symbols for `alpha` (1), `beta` (2), and `unused` (3) must all carry exact request file IDs.
+    let one_sym = resp.symbols.iter().find(|s| s.name == "one").expect("one");
+    assert_eq!(one_sym.file, 1);
+    assert_eq!(
+        &alpha_src[one_sym.selection_range.start..one_sym.selection_range.end],
+        "one"
+    );
+
+    let beta_sym = resp
+        .symbols
+        .iter()
+        .find(|s| s.name == "use_beta")
+        .expect("use_beta");
+    assert_eq!(beta_sym.file, 2);
+    assert_eq!(
+        &beta_src[beta_sym.selection_range.start..beta_sym.selection_range.end],
+        "use_beta"
+    );
+
+    let unused_sym = resp
+        .symbols
+        .iter()
+        .find(|s| s.name == "spare")
+        .expect("spare in unused module");
+    assert_eq!(unused_sym.file, 3);
+    assert_eq!(
+        &unused_src[unused_sym.selection_range.start..unused_sym.selection_range.end],
+        "spare"
+    );
+
+    // 3. Cross-module reference to `beta.use_beta` must map definition to file 2 and usage to file 0.
+    let beta_ref = resp
+        .references
+        .iter()
+        .find(|g| {
+            g.definition.file == 2 && &beta_src[g.definition.start..g.definition.end] == "use_beta"
+        })
+        .expect("reference group for beta.use_beta at file 2");
+    assert!(
+        beta_ref
+            .references
+            .iter()
+            .any(|r| { r.file == 0 && entry_src[r.start..r.end].contains("use_beta") })
+    );
 }
 
 #[test]
@@ -758,7 +1194,6 @@ fn analysis_query_returns_versioned_diagnostics_symbols_types_references_and_ori
     );
     assert_eq!(resp.files.len(), 2);
 
-    // Check symbols with original-source selectionRange & range.
     let compute_sym = resp
         .symbols
         .iter()
@@ -771,8 +1206,8 @@ fn analysis_query_returns_versioned_diagnostics_symbols_types_references_and_ori
         &main_src[compute_sym.selection_range.start..compute_sym.selection_range.end],
         "compute"
     );
-    assert!(compute_sym.range.start <= compute_sym.selection_range.start);
-    assert!(compute_sym.range.end >= compute_sym.selection_range.end);
+    assert!(compute_sym.range.start < compute_sym.selection_range.start);
+    assert!(compute_sym.range.end > compute_sym.selection_range.end);
 
     let add_one_sym = resp
         .symbols
@@ -784,7 +1219,6 @@ fn analysis_query_returns_versioned_diagnostics_symbols_types_references_and_ori
         "add_one"
     );
 
-    // Check resolved types at original-source byte ranges.
     assert!(
         resp.types.iter().any(|t| t.span.file == 0
             && &main_src[t.span.start..t.span.end] == "x"
@@ -796,7 +1230,6 @@ fn analysis_query_returns_versioned_diagnostics_symbols_types_references_and_ori
             && t.ty == "Int"
     }));
 
-    // Check cross-module reference: definition of `add_one` in file 1 -> usage in file 0.
     let add_one_refs = resp
         .references
         .iter()
@@ -811,7 +1244,6 @@ fn analysis_query_returns_versioned_diagnostics_symbols_types_references_and_ori
             .any(|r| { r.file == 0 && main_src[r.start..r.end].contains("add_one") })
     );
 
-    // Verify direct Rust typed bridge when standalone Stage 2 binary is present.
     if let Some(bin) = &stage {
         let direct = stage2_query::query_analysis_with_binary(bin, &req).unwrap();
         assert_eq!(direct, resp);
@@ -845,13 +1277,13 @@ pub fn missing_eff() {
     assert_eq!(diag_resp.document_version, 2);
     assert_eq!(diag_resp.graph_generation, 5);
 
-    // SHK-N001 with `related` (parameter `total`) + `suggestedFixes` (`Replace with 'total'`).
     let n001 = diag_resp
         .diagnostics
         .iter()
         .find(|d| d.code == "SHK-N001")
         .expect("SHK-N001 diagnostic");
-    assert_eq!(&diag_src[n001.span.start..n001.span.end], "totl");
+    let n001_span = n001.span.as_ref().unwrap();
+    assert_eq!(&diag_src[n001_span.start..n001_span.end], "totl");
     assert!(
         n001.related.iter().any(|r| {
             r.message.contains("total") && &diag_src[r.span.start..r.span.end] == "total"
@@ -870,24 +1302,23 @@ pub fn missing_eff() {
         n001.suggested_fixes
     );
 
-    // SHK-T015 with `suggestedFixes` (`let _ = `).
     let t015 = diag_resp
         .diagnostics
         .iter()
         .find(|d| d.code == "SHK-T015")
         .expect("SHK-T015 diagnostic");
-    assert_eq!(&diag_src[t015.span.start..t015.span.end], "xs.push(2)");
+    let t015_span = t015.span.as_ref().unwrap();
+    assert_eq!(&diag_src[t015_span.start..t015_span.end], "xs.push(2)");
     assert!(
         t015.suggested_fixes.iter().any(|f| {
             f.edits.len() == 1
-                && f.edits[0].span.start == t015.span.start
+                && f.edits[0].span.start == t015_span.start
                 && f.edits[0].replacement == "let _ = "
         }),
         "expected suggestedFix for SHK-T015, got {:?}",
         t015.suggested_fixes
     );
 
-    // SHK-E001 with `related` (enclosing fn `missing_eff`) + `suggestedFixes` (`effects { Console }`).
     let e001 = diag_resp
         .diagnostics
         .iter()
@@ -910,13 +1341,15 @@ pub fn missing_eff() {
         e001.suggested_fixes
     );
 
-    // 3. Original-source UTF-8 byte spans through `specialize` (`dyn Generic[Int]`), macro expansion, and `@derive`!
+    // 3. Original-source UTF-8 byte spans & P2 Finding 5 (no leaked synthetic symbols/types, full Method range)!
     let transform_src = r#"// 日本語コメントでマルチバイト UTF-8 を検証
 @derive(Display, Ord, Default)
 pub struct Point {
   pub x: Int,
   pub y: Int,
 }
+
+pub newtype Meters = Int
 
 macro double_it(v: Int) -> Int {
   v + v
@@ -946,6 +1379,20 @@ impl Show[Int] for Boxed {
   }
 }
 
+impl Boxed {
+  pub fn bump(self: Self) -> Int {
+    self.n + 1
+  }
+}
+
+pub fn outer_with_nested(x: Int) -> Int {
+  const LIMIT: Int = 7
+  fn inner(y: Int) -> Int {
+    y + LIMIT
+  }
+  inner(x)
+}
+
 pub fn run_dyn(s: dyn Show[Int]) -> Int {
   let b: dyn Base[Int] = s
   b.base(7)
@@ -969,10 +1416,34 @@ pub fn macro_err(a: Int) -> String {
     assert_eq!(tf_resp.document_version, 99);
     assert_eq!(tf_resp.graph_generation, 100);
 
-    // Every symbol must map to exact original-source UTF-8 slices without leaking synthetic names.
+    // Verify ZERO synthetic symbol leaks (`ShikiObjectInstance`, `outer$inner`, `LIMIT%0`, synthetic newtype `value`).
     for sym in &tf_resp.symbols {
-        assert!(!sym.name.starts_with("ShikiObjectInstance"));
-        assert!(!sym.name.contains("@default$"));
+        assert!(
+            !sym.name.starts_with("ShikiObjectInstance"),
+            "leaked ShikiObjectInstance symbol: {:?}",
+            sym
+        );
+        assert!(
+            !sym.name.contains('$'),
+            "leaked mangled nested function symbol: {:?}",
+            sym
+        );
+        assert!(
+            !sym.name.contains('%'),
+            "leaked mangled local const symbol: {:?}",
+            sym
+        );
+        assert_ne!(
+            sym.name, "value",
+            "leaked synthetic newtype `value` getter symbol: {:?}",
+            sym
+        );
+        if let Some(sig) = &sym.signature {
+            assert!(
+                !sig.contains("ShikiObjectInstance"),
+                "leaked ShikiObjectInstance in symbol signature: {sig}"
+            );
+        }
         assert!(
             transform_src.is_char_boundary(sym.selection_range.start)
                 && transform_src.is_char_boundary(sym.selection_range.end)
@@ -986,29 +1457,55 @@ pub fn macro_err(a: Int) -> String {
             "symbol selection_range must slice exact original source identifier"
         );
     }
-    let sym_names: BTreeSet<&str> = tf_resp.symbols.iter().map(|s| s.name.as_str()).collect();
-    for expected in ["Point", "Base", "Show", "Boxed", "run_dyn", "macro_err"] {
-        assert!(
-            sym_names.contains(expected),
-            "missing expected symbol {expected} in {sym_names:?}"
-        );
-    }
 
-    // Diagnostic from macro expansion must map back to original `double_it!(a)` call site!
-    let macro_diag = tf_resp
-        .diagnostics
+    // Verify `Meters` appears once with kind "newtype" (no duplicate synthetic constructor).
+    let meters_syms: Vec<_> = tf_resp
+        .symbols
         .iter()
-        .find(|d| d.code == "SHK-T001")
-        .expect("expected SHK-T001 from double_it! macro expansion");
-    let slice = &transform_src[macro_diag.span.start..macro_diag.span.end];
+        .filter(|s| s.name == "Meters")
+        .collect();
+    assert_eq!(
+        meters_syms.len(),
+        1,
+        "expected exactly 1 symbol for newtype Meters, got {:?}",
+        meters_syms
+    );
+    assert_eq!(meters_syms[0].kind, "newtype");
+
+    // Verify `bump` method `range` spans the full method declaration (strictly larger than `selectionRange`).
+    let bump_sym = tf_resp
+        .symbols
+        .iter()
+        .find(|s| s.name == "bump" && s.kind == "method")
+        .expect("bump method symbol");
     assert!(
-        slice.contains("double_it!") || slice == "a",
-        "expected macro diagnostic span to map to original call site, got {slice:?} ({:?})",
-        macro_diag.span
+        bump_sym.range.start < bump_sym.selection_range.start
+            && bump_sym.range.end > bump_sym.selection_range.end,
+        "expected full Method CST range for bump, got range={:?} selection={:?}",
+        bump_sym.range,
+        bump_sym.selection_range
     );
 
-    // All type spans and reference spans must be valid original-source UTF-8 slices.
+    // Verify `run_dyn` signature and `types` map `ShikiObjectInstance*` back to `dyn Show[Int]` / `dyn Base[Int]`.
+    let run_dyn_sym = tf_resp
+        .symbols
+        .iter()
+        .find(|s| s.name == "run_dyn")
+        .expect("run_dyn symbol");
+    assert!(
+        run_dyn_sym
+            .signature
+            .as_deref()
+            .is_some_and(|sig| sig.contains("dyn Show[Int]")),
+        "expected restored `dyn Show[Int]` in run_dyn signature, got {:?}",
+        run_dyn_sym.signature
+    );
     for ty in &tf_resp.types {
+        assert!(
+            !ty.ty.contains("ShikiObjectInstance"),
+            "leaked internal ShikiObjectInstance type name: {:?}",
+            ty
+        );
         assert!(
             transform_src.is_char_boundary(ty.span.start)
                 && transform_src.is_char_boundary(ty.span.end)
@@ -1017,6 +1514,29 @@ pub fn macro_err(a: Int) -> String {
             ty
         );
     }
+    assert!(
+        tf_resp.types.iter().any(|t| t.ty == "dyn Show[Int]"),
+        "expected restored `dyn Show[Int]` in types"
+    );
+    assert!(
+        tf_resp.types.iter().any(|t| t.ty == "dyn Base[Int]"),
+        "expected restored `dyn Base[Int]` in types"
+    );
+
+    // Diagnostic from macro expansion must map back to original `double_it!(a)` call site!
+    let macro_diag = tf_resp
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "SHK-T001")
+        .expect("expected SHK-T001 from double_it! macro expansion");
+    let mspan = macro_diag.span.as_ref().unwrap();
+    let slice = &transform_src[mspan.start..mspan.end];
+    assert!(
+        slice.contains("double_it!") || slice == "a",
+        "expected macro diagnostic span to map to original call site, got {slice:?} ({:?})",
+        mspan
+    );
+
     for group in &tf_resp.references {
         assert!(
             transform_src.is_char_boundary(group.definition.start)
