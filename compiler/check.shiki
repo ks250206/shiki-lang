@@ -78,7 +78,7 @@ pub fn placed(passes: Array[Array[origin.Piece]], at: Loc) -> Loc {
   Loc { file: at.file, start, end }
 }
 
-pub fn written(c: infer.Checked, p: Problem) -> Problem { Problem { at: written_at(c, p.at), ..p } }
+pub fn written(c: infer.Checked, p: Problem) -> Problem { Problem { at: written_at(c, p.at), related: p.related.map(fn(at: Loc) { written_at(c, at) }), ..p } }
 
 pub fn finish(special: Adapted, checked: infer.Checked) -> Result[(infer.Checked, Adapted), Problem] {
   // Each pass must consume the exact text used for its byte spans. Bind names

@@ -205,6 +205,15 @@ pub fn lexical_reason(source: String) -> String {
   let n = words.len()
   for i in 0..<n {
     let w = words[i]
+    if w == "derive" && i > 0 && words[i - 1] == "@" && i + 1 < n && words[i + 1] == "(" {
+      let mut j = i + 2
+      while j < n && words[j] != ")" {
+        if words[j] == "." {
+          return "typed derive template"
+        }
+        j += 1
+      }
+    }
     if w == "derive" && i + 2 < n && kinds[i + 1] == lexer.Kind.Ident && words[i + 2] == "for" {
       return "typed derive template"
     }

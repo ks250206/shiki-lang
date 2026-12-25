@@ -269,6 +269,8 @@ fn main() effects { Console } {
 
 公開した 2 つの宣言を `labels` モジュールに移すと、別のモジュールで `import labels.{Label}` と書いてトレイトとテンプレートを一緒に使えます。利用する型の後にテンプレートを定義しても構いません。ヘルパー関数はテンプレートの定義元で、受け手の型、フィールドの型、既定値は導出先で解決します。
 
+同名のトレイトは `import labels as l` と `@derive(l.Label)` で区別できます。ヘルパー呼び出しは引数をすべて位置順に指定します。名前付き引数と既定引数の省略は使えません。不変条件を持つ構造体や `where` 付きの newtype を作るには `try_from` を使います。
+
 - `T.name` は型名です。`comptime for f in T.fields` は構造体のフィールドを宣言順にたどります。`f.name`、`f.type`、`f.attributes` は文字列です。`f.get(self)` でフィールドの値を元の型のまま取り出せます。
 - `f.has_default` は既定値の宣言があるかを返します。`f.default` は宣言した式を使い、省略時にはフィールドの型の `Default` を使います。通常の `if` は両方の分岐が型検査を受けます。
 - `comptime for v in T.variants` は列挙型の各バリアントをたどります。`v.name`、`v.attributes`、入れ子の反復用の `v.fields` が使えます。該当しない一覧は空です。

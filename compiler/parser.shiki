@@ -4030,7 +4030,21 @@ fn prefix(p: Input, a: Int, b: Int) -> Prefix {
       i += 2
       let mut arguments: Array[Name] = []
       if i < b && p.w[i] == "(" {
-        arguments = words(p, i + 1, p.close[i])
+        if key.text == "derive" {
+          let mut j = i + 1
+          while j < p.close[i] {
+            if p.w[j] == "," || p.w[j] == "\n" { j += 1
+              continue
+            }
+            if j + 2 < p.close[i] && p.w[j + 1] == "." && ident(p, j) && ident(p, j + 2) {
+              arguments = arguments.push(Name { text: p.w[j] + "::" + p.w[j + 2], span: span(p, j, j + 3) })
+              j += 3
+            } else {
+              arguments = arguments.push(name(p, j))
+              j += 1
+            }
+          }
+        } else { arguments = words(p, i + 1, p.close[i]) }
         if key.text == "bits" {
           for j in 0..<arguments.len() {
             let token = p.ts[index(p, arguments[j].span.start)]

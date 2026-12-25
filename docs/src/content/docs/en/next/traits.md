@@ -120,6 +120,8 @@ fn main() effects { Console } {
 
 Put both public declarations in a module named `labels` and use `import labels.{Label}` to bring the trait and its template into another module. You can also write the template below the type that uses it. Helpers come from the template's module. The receiver, field types and defaults come from the annotated type.
 
+Use `import labels as l` and `@derive(l.Label)` to distinguish traits with the same name. Pass every helper argument explicitly in positional order. Templates reject named arguments and omitted defaults. Use `try_from` for structs with invariants and newtypes with a `where` refinement.
+
 - `T.name` gives the type name. `comptime for f in T.fields` visits struct fields in declaration order. Read `f.name`, `f.type` and `f.attributes` as strings. Use `f.get(self)` for the typed value.
 - `f.has_default` tells you whether the field declares a default. `f.default` uses that expression or falls back to the field type's `Default`. Both branches of an ordinary `if` undergo type checking.
 - `comptime for v in T.variants` visits enum variants. Each has `v.name`, `v.attributes` and a nested `v.fields` list. An inapplicable list is empty.

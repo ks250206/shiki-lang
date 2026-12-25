@@ -55,7 +55,7 @@ async fn interface(m: resolve.Module, source: String) -> String effects { Async,
   // source of their owner, including offsets and private nested helpers.
   // A template can reference private helpers. The ordered closure below
   // also covers imported helpers and the complete target declaration.
-  if !m.program.derivations.is_empty() || !m.program.expansions.is_empty() {
+  if !m.program.derivations.is_empty() || m.program.expansions.iter().any(fn(x: ast.Expansion) { x.home >= 0 }) {
     return await request(["key", "derive-source-v1", source])
   }
   if m.defines_macros {

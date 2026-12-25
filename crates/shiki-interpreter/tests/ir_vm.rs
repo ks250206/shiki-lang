@@ -82,16 +82,8 @@ fn agree(src: &str, f: &str, args: &[Literal], expr: &str) -> Literal {
 
 /// Stage 2 may lower a structural Ord to value.cmp directly. Neither
 /// alphabetical field storage nor tag spelling determines its order.
-#[test]
-fn value_cmp_uses_declaration_order_inside_generic_payloads() {
-    let mut program = lowered(
-        "struct Pair { z: Int, a: Int }
-         enum Choice[T] { Z, A(T) }
-         fn compare(x: Choice[Pair], y: Choice[Pair]) -> Int { 77 }
-         fn by_tag() -> Int { compare(Z, A(Pair { z: 1, a: 0 })) }
-         fn by_field() -> Int { compare(A(Pair { z: 0, a: 9 }), A(Pair { z: 1, a: 0 })) }
-         fn main() effects { Console } { println(by_tag()); println(by_field()) }",
-    );
+fn assert_declared_order(source: &str) {
+    let mut program = lowered(source);
     let compare = program
         .functions
         .iter_mut()
@@ -112,6 +104,30 @@ fn value_cmp_uses_declaration_order_inside_generic_payloads() {
         let result = vm.call(vm.function(name).unwrap(), &[]).unwrap();
         assert_eq!(result, Literal::Int(-1), "{name}");
     }
+}
+
+#[test]
+fn value_cmp_uses_declaration_order_inside_generic_payloads() {
+    assert_declared_order(
+        "struct Pair { z: Int, a: Int }
+         enum Choice[T] { Z, A(T) }
+         fn compare(x: Choice[Pair], y: Choice[Pair]) -> Int { 77 }
+         fn by_tag() -> Int { compare(Z, A(Pair { z: 1, a: 0 })) }
+         fn by_field() -> Int { compare(A(Pair { z: 0, a: 9 }), A(Pair { z: 1, a: 0 })) }
+         fn main() effects { Console } { println(by_tag()); println(by_field()) }",
+    );
+}
+
+#[test]
+fn value_cmp_uses_declaration_order_inside_slices() {
+    assert_declared_order(
+        "struct Pair { z: Int, a: Int }
+         enum Choice[T] { Z, A(T) }
+         fn compare(local x: Slice[Choice[Pair]], local y: Slice[Choice[Pair]]) -> Int { 77 }
+         fn by_tag() -> Int { compare([Z, A(Pair { z: 1, a: 0 })].as_slice(), [A(Pair { z: 1, a: 0 })].as_slice()) }
+         fn by_field() -> Int { compare([A(Pair { z: 0, a: 9 })].as_slice(), [A(Pair { z: 1, a: 0 })].as_slice()) }
+         fn main() effects { Console } { println(by_tag()); println(by_field()) }",
+    );
 }
 
 #[test]

@@ -11,6 +11,7 @@ import local as local_check
 import ast
 import comptime
 import codec
+import derive
 import ast.{Name, Span, Expr, ExprKind, Syntax, Statement, Pattern, TypeExpr, TypeKind, Visibility}
 import no_alloc
 import types
@@ -1666,6 +1667,9 @@ fn argument_plan(st: St, e: Expr, n: Name, home: Int, ps: Array[ast.Param], rece
   if count + offset > ps.len() {
     return Ok(None)
   }
+  if e.span.start >= derive.BASE {
+    return Err(fail(st, n.span, "SHK-T002", "derive helpers require explicit positional arguments; omitted defaults and named arguments are unsupported"))
+  }
   let mut slots: Array[Int] = []
   let mut values: Array[Span] = []
   let mut ids: Array[Int] = []
@@ -2648,7 +2652,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       return Ok((st, if fallible { Ty.TyResult(target, Ty.TyString) } else { target }))
     }
   }
-  if sig == None && (n.text == "format" || n.text == "@interpolate") {
+  if sig == None && (n.text == "format" || n.text == "#format" || n.text == "@interpolate") {
     if args.is_empty() { arity(st, n, 1, 0)? }
     let specs = match st.arena[args[0]].kind {
       Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(text))) if n.text == "@interpolate" => lexer.field_specs(text),
@@ -2697,7 +2701,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       diverges = diverges || t == Ty.TyNever
     }
     match kind_of(st, args[0]) {
-      Some(ExprKind.Lit(lexer.Literal.Text(text))) if n.text == "format" => check_template(st, text, args, classes)?,
+      Some(ExprKind.Lit(lexer.Literal.Text(text))) if n.text == "format" || n.text == "#format" => check_template(st, text, args, classes)?,
       _ => (),
     }
     return Ok((st, if diverges { Ty.TyNever } else { Ty.TyString }))
@@ -3601,7 +3605,7 @@ fn fixed_operator(t: Ty, name: String) -> Bool {
 }
 
 fn shown_trait(name: String, args: Array[Ty]) -> String {
-  let plain = name.replace("::", ".")
+  let plain = name.strip_prefix("#standard.").unwrap_or(name).replace("::", ".")
   if args.is_empty() { plain } else { plain + "[" + args.iter().map(fn(t: Ty) { types.show(t) }).collect().join(", ") + "]" }
 }
 
@@ -3838,12 +3842,13 @@ fn provided(st: St, t: Ty, name: String) -> Option[Ty] {
 }
 
 fn implemented(st: St, t: Ty, name: String) -> Bool {
+  let standard = name.starts_with("#standard.")
   let generic = match t { Ty.TyDyn(_) | Ty.TyParam(_) => true, _ => false }
   if generic {
     if candidates(st, t).contains(name) {
       return true
     }
-  } else {
+  } else if !standard {
     let found = resolve.choices(st.g, t, name)
     if !found.is_empty() {
       return found.iter().any(fn(c: resolve.Choice) { satisfied(st, c) })
@@ -3852,6 +3857,8 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
   if !resolve.traits(st.g, name).is_empty() {
     return false
   }
+  let identity = name
+  let name = name.strip_prefix("#standard.").unwrap_or(name)
   if name == "Send" || name == "Sync" {
     return transferable(st, t, name, [], false)
   }
@@ -3875,17 +3882,17 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
     Ty.TyUnit => structural,
     Ty.TyNamed("Quantity", _) | Ty.TyNamed("Complex", _) => comparable,
     Ty.TyNamed("Tensor", _) => name == "Display",
-    Ty.TyNamed(q, args) if tensor.is_sized(st.g, t) || q == "Soa" && args.len() == 1 => comparable && implemented(st, args[0], name),
-    Ty.TyNamed("std.order.Reverse", args) if name == "Ord" => implemented(st, args[0], name),
-    Ty.TyNamed(q, args) if q == types.TUPLE => structural && args.iter().all(fn(x: Ty) { implemented(st, x, name) }),
+    Ty.TyNamed(q, args) if tensor.is_sized(st.g, t) || q == "Soa" && args.len() == 1 => comparable && implemented(st, args[0], identity),
+    Ty.TyNamed("std.order.Reverse", args) if name == "Ord" => implemented(st, args[0], identity),
+    Ty.TyNamed(q, args) if q == types.TUPLE => structural && args.iter().all(fn(x: Ty) { implemented(st, x, identity) }),
     // An ordered key (ADR 0091).
-    Ty.TyNamed("std.order.Reverse", args) if name == "Ord" => implemented(st, args[0], name),
+    Ty.TyNamed("std.order.Reverse", args) if name == "Ord" => implemented(st, args[0], identity),
     Ty.TyNamed(q, _) if ["std.exact.BigInt", "std.exact.Decimal", "std.exact.Rational", "std.exact.BigFloat"].contains(q) => comparable,
-    Ty.TyArray(x) | Ty.TyOption(x) => name == "Default" || sequence && implemented(st, x, name),
-    Ty.TyResult(x, y) => sequence && implemented(st, x, name) && implemented(st, y, name),
-    Ty.TySet(x) => if name == "Default" { collection_key(st, x) } else { comparable && implemented(st, x, name) },
-    Ty.TyMap(x, y) => if name == "Default" { collection_key(st, x) } else { comparable && implemented(st, x, name) && implemented(st, y, name) },
-    Ty.TyDeque(x) | Ty.TySlice(x) | Ty.TyEnumMap(_, x) => comparable && implemented(st, x, name),
+    Ty.TyArray(x) | Ty.TyOption(x) => name == "Default" || sequence && implemented(st, x, identity),
+    Ty.TyResult(x, y) => sequence && implemented(st, x, identity) && implemented(st, y, identity),
+    Ty.TySet(x) => if name == "Default" { collection_key(st, x) } else { comparable && implemented(st, x, identity) },
+    Ty.TyMap(x, y) => if name == "Default" { collection_key(st, x) } else { comparable && implemented(st, x, identity) && implemented(st, y, identity) },
+    Ty.TyDeque(x) | Ty.TySlice(x) | Ty.TyEnumMap(_, x) => comparable && implemented(st, x, identity),
     Ty.TyEnumSet(_) => comparable,
     Ty.TyStrView => comparable || name == "Ord",
     Ty.TyIter(_) => name == "Display",
@@ -7704,6 +7711,20 @@ fn declared_objects(st: St) -> Result[Unit, Problem] {
       let parameters = [ast.TypeParam { equations: [], name: ast.Name { text: "Self", span: tr.name.span }, constant: false, bounds: [] }].concat(req.generics)
       prototype_objects(St { generics: outer.concat(own), bounds: all_bounds(tr.generics, []).concat(bounds_of(req)), parameters, caller: req.name.text, ..st }, req)?
     }
+fn unordered_float(t: Ty) -> Option[Ty] {
+  match t {
+    Ty.TyF64 | Ty.TyNarrow(_) => Some(t),
+    _ => {
+      for part in types.parts(t) {
+        if let Some(found) = unordered_float(part) {
+          return Some(found)
+        }
+      }
+      None
+    },
+  }
+}
+
 // Structural folds emit intrinsic comparisons and default calls. Check
 // their obligations under the impl bounds before checking method bodies.
 fn derived_fields(st: St, item: ast.Impl, written: TypeExpr) -> Result[Unit, Problem] {
@@ -7735,8 +7756,8 @@ fn derived_fields(st: St, item: ast.Impl, written: TypeExpr) -> Result[Unit, Pro
     if implemented(st, t, name) { continue }
     let field = if label == "@inner" { "its base type is " } else { "'" + label + "' has type " }
     let message = "cannot derive " + name + " for " + owner + ": " + field + types.show(t)
-    if name == "Ord" && match t { Ty.TyF64 | Ty.TyNarrow(_) => true, _ => false } {
-      return Err(fail(st, written.span, "SHK-T007", message + ", and " + types.show(t) + " has no total order; implement Ord by hand, comparing with `a.total_cmp(b)`"))
+    if let Some(float) = unordered_float(t) && name == "Ord" {
+      return Err(fail(st, written.span, "SHK-T007", message + ", and " + types.show(float) + " has no total order; implement Ord by hand, comparing with `a.total_cmp(b)`"))
     }
     return Err(fail(st, written.span, "SHK-T007", message + ", which does not implement " + name))
   }

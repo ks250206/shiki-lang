@@ -48,7 +48,7 @@ pub fn span_key(file: Int, start: Int, end: Int) -> Int {
   // ADR 0400 reserves the last eighth of the virtual position space.
   // Each method and each node gets its own start, independent of the
   // target span or the number of concrete uses of a generic type.
-  if start >= derive.BASE && start < derive.BASE + 65536 {
+  if start >= derive.BASE && start < derive.BASE + derive.SPACE {
     assert end >= start && end - start < 65536
     // Reserve payload tag 111 for derive (layout/comptime use 10,
     // parser uses 110). Retain ordering by expansion and then by node.
@@ -815,7 +815,7 @@ pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]
     let from_pkg = packages.get(path).unwrap_or("")
     let mut next: Array[String] = []
     // A module that does not parse is where `load` stops.
-    let parsed = match cached.get(path) { Some(tree) => Ok(tree), None => parser.parse_syntax(source) }
+    let parsed = match cached.get(path) { Some(tree) => Ok(tree), None => parser.parse_with(source, []) }
     if let Ok(tree) = parsed {
       trees = trees.insert(path, tree)
       for imp in tree.imports {
@@ -840,138 +840,9 @@ fn modules_are_ordered_like_the_loader_numbers_them() {
   assert load(sources).unwrap().iter().map(fn(m: Module) { m.path }).collect() == ["@", "a", "c", "b"]
 }
 
-fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(String, Loc)]) -> Result[Loader, Problem] {
-  if file >= 16384 || source.byte_len() >= 16777216 {
-    return Err(problem("SHK-B001", Loc { file, start: 0, end: 0 }, "source exceeds span key limits (16384 files, 16777215 bytes per file)"))
-  }
-  let parsed = match l.parsed.get(path) {
-    Some(tree) => tree,
-    None => match parser.parse_with(source, []) {
-      Ok(p) => p,
-      Err(d) => return Err(located(file, d)),
-    },
-  }
-  let program = if path != "std.octets" && uses_octets(source) && source_of(l, "std.octets").is_some() { with_octets(parsed) } else { parsed }
-  let program = if path != EVENTS && uses_events(source) && source_of(l, EVENTS).is_some() { with_events(program) } else { program }
-  let mut l = l
-  let ancestors = l.active
-  match expected {
-    Some((local, site)) => match program.module_name {
-      Some(name) => if name != local {
-        return Err(problem("SHK-I002", site, "module name does not match '" + local + "'"))
-      },
-      None => (),
-    },
-    None => match program.module_name {
-      Some(name) => { l = Loader { active: l.active.insert(name), ..l } },
-      None => (),
-    },
-  }
-  // `parser::imports`: `import geo.{A}` and `import geo.{B}` share one
-  // hidden alias; any other alias is written once.
-  let mut written: Set[String] = Set.new()
-  let mut hidden: Set[String] = Set.new()
-  for imp in program.imports {
-    if !imp.names.is_empty() && hidden.contains(imp.alias.text) { continue }
-    if written.contains(imp.alias.text) {
-      return Err(problem("SHK-N002", at(file, imp.alias.span), "duplicate import alias"))
-    }
-    written = written.insert(imp.alias.text)
-    if !imp.names.is_empty() { hidden = hidden.insert(imp.alias.text) }
-  }
-  let mut aliases: Map[String, String] = Map.new()
-  let mut selected: Map[String, String] = Map.new()
-  let mut reexports: Map[String, String] = Map.new()
-  let package = l.packages.get(path).unwrap_or("")
-  for imp in program.imports {
-    let site = at(file, imp.alias.span)
-    // Its packet functions trust the bundled modules to pass valid UTF-8.
-    // Other code only gets the Bytes and ByteBuf that with_octets adds.
-    if imp.path == "std.octets" && imp.alias.text != "#octets" && !path.starts_with("std.") {
-      return Err(problem("SHK-I002", site, "cannot import 'std.octets': not found"))
-    }
-    let target = match resolve_target(l.edges, l.by_pkg, package, imp.path) {
-      Some(t) => t,
-      None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
-    }
-    if l.active.contains(target) {
-      return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
-    }
-    if !l.ids.contains_key(target) {
-      if l.active.len() >= 64 {
-        return Err(problem("SHK-I003", site, "import depth limit exceeded"))
-      }
-      // A dependency submodule has a package-local header and a qualified
-      // import path. Keep both in the loader key, preserving source bytes.
-      let mut local = target
-      let mut dep_source = source_of(l, target)
-      if dep_source == None {
-        for (key, text) in l.sources {
-          if key.starts_with(target + "\0") {
-            // A root module can carry only `alias=` tags after its path.
-            let parts = key.split("\0")
-            if !parts[1].starts_with("alias=") { local = parts[1].split("#")[0] }
-            dep_source = Some(text)
-            break
-          }
-        }
-      }
-      let dep = match dep_source {
-        Some(s) => s,
-        None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
-      }
-      let id = l.modules.len()
-      l = Loader { modules: l.modules.push(None), active: l.active.insert(target), ids: l.ids.insert(target, id), ..l }
-      l = visit(l, dep, id, target, Some((local, site)))?
-      l = Loader { active: l.active.remove(target), ..l }
-    }
-    aliases = aliases.insert(imp.alias.text, target)
-    for n in imp.names {
-      // The portable std.bytes aliases name the same records and statics.
-      let home = if target == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { declaring_path(module_at(l, l.ids.get(target).unwrap()), n.text) }
-      selected = selected.insert(n.text, home)
-      if imp.visibility == Visibility.Public { reexports = reexports.insert(n.text, home) }
-    }
-  }
-  // Evaluate after visiting imports, retaining the original DFS file ids.
-  // A module exports only its own constants and explicit public re-exports.
-  let mut imports: Map[String, Option[comptime.Constant]] = Map.new()
-  let mut exports: Map[String, comptime.Constant] = Map.new()
-  let mut libraries: Map[String, comptime.Library] = Map.new()
-  let mut external: Set[String] = Set.new()
-  let mut internal: Set[String] = Set.new()
-  for imp in program.imports {
-    let target = resolve_target(l.edges, l.by_pkg, package, imp.path).unwrap()
-    let dep = module_at(l, l.ids.get(target).unwrap())
-    libraries = libraries.insert(imp.alias.text, l.libraries.get(target).unwrap())
-    if dep.package != package { external = external.insert(imp.alias.text) }
-    let constants = l.constants.get(target).unwrap()
-    for (name, value) in constants.iter() {
-      let visibility = dep.values.get(name)
-      let foreign = visibility == Some(Visibility.Package) && dep.package != package
-      let visible = if foreign || visibility == Some(Visibility.Private) { None } else { Some(value) }
-      let known = if imp.names.is_empty() { imp.alias.text + "::" + name } else { name }
-      if imp.names.is_empty() {
-        imports = imports.insert(known, visible)
-        if foreign { internal = internal.insert(known) }
-      } else if imp.names.iter().any(fn(n: Name) { n.text == name }) {
-        imports = imports.insert(known, visible)
-        if foreign { internal = internal.insert(known) }
-        if imp.visibility == Visibility.Public && visibility == Some(Visibility.Public) {
-          exports = exports.insert(name, value)
-        }
-      }
-    }
-  }
-  let evaluated = match comptime.evaluate_loaded(program, file, comptime.MacroImports { libraries, external, internal }, imports) {
-    Ok(e) => e,
-    Err(d) => {
-      let (owner, issue) = comptime.diagnostic_location(file, d)
-      return Err(located(owner, issue))
-    },
-  }
-  let defines_macros = !program.macros.is_empty()
-  let program = evaluated.program
+// Use the same two passes for the module and each isolated template arena.
+fn normalize_imports(l: Loader, file: Int, package: String, program: Program, imports: Map[String, String], selected: Map[String, String]) -> Result[(Array[ast.Expr], Map[String, String]), Problem] {
+  let mut aliases = imports
   // ADR 0119. Imported associated functions can look like methods or
   // built-in calls (e.g. a selected Watch.new). Only a method has a
   // receiver child. Keep the written owner for origin() to qualify.
@@ -1122,6 +993,152 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       _ => (),
     }
   }
+  Ok((arena, aliases))
+}
+
+fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(String, Loc)]) -> Result[Loader, Problem] {
+  if file >= 16384 || source.byte_len() >= 16777216 {
+    return Err(problem("SHK-B001", Loc { file, start: 0, end: 0 }, "source exceeds span key limits (16384 files, 16777215 bytes per file)"))
+  }
+  let parsed = match l.parsed.get(path) {
+    Some(tree) => tree,
+    None => match parser.parse_with(source, []) {
+      Ok(p) => p,
+      Err(d) => return Err(located(file, d)),
+    },
+  }
+  let program = if path != "std.octets" && uses_octets(source) && source_of(l, "std.octets").is_some() { with_octets(parsed) } else { parsed }
+  let program = if path != EVENTS && uses_events(source) && source_of(l, EVENTS).is_some() { with_events(program) } else { program }
+  let mut l = l
+  let ancestors = l.active
+  match expected {
+    Some((local, site)) => match program.module_name {
+      Some(name) => if name != local {
+        return Err(problem("SHK-I002", site, "module name does not match '" + local + "'"))
+      },
+      None => (),
+    },
+    None => match program.module_name {
+      Some(name) => { l = Loader { active: l.active.insert(name), ..l } },
+      None => (),
+    },
+  }
+  // `parser::imports`: `import geo.{A}` and `import geo.{B}` share one
+  // hidden alias; any other alias is written once.
+  let mut written: Set[String] = Set.new()
+  let mut hidden: Set[String] = Set.new()
+  for imp in program.imports {
+    if !imp.names.is_empty() && hidden.contains(imp.alias.text) { continue }
+    if written.contains(imp.alias.text) {
+      return Err(problem("SHK-N002", at(file, imp.alias.span), "duplicate import alias"))
+    }
+    written = written.insert(imp.alias.text)
+    if !imp.names.is_empty() { hidden = hidden.insert(imp.alias.text) }
+  }
+  let mut aliases: Map[String, String] = Map.new()
+  let mut selected: Map[String, String] = Map.new()
+  let mut reexports: Map[String, String] = Map.new()
+  let package = l.packages.get(path).unwrap_or("")
+  for imp in program.imports {
+    let site = at(file, imp.alias.span)
+    // Its packet functions trust the bundled modules to pass valid UTF-8.
+    // Other code only gets the Bytes and ByteBuf that with_octets adds.
+    if imp.path == "std.octets" && imp.alias.text != "#octets" && !path.starts_with("std.") {
+      return Err(problem("SHK-I002", site, "cannot import 'std.octets': not found"))
+    }
+    let target = match resolve_target(l.edges, l.by_pkg, package, imp.path) {
+      Some(t) => t,
+      None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
+    }
+    if l.active.contains(target) {
+      return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
+    }
+    if !l.ids.contains_key(target) {
+      if l.active.len() >= 64 {
+        return Err(problem("SHK-I003", site, "import depth limit exceeded"))
+      }
+      // A dependency submodule has a package-local header and a qualified
+      // import path. Keep both in the loader key, preserving source bytes.
+      let mut local = target
+      let mut dep_source = source_of(l, target)
+      if dep_source == None {
+        for (key, text) in l.sources {
+          if key.starts_with(target + "\0") {
+            // A root module can carry only `alias=` tags after its path.
+            let parts = key.split("\0")
+            if !parts[1].starts_with("alias=") { local = parts[1].split("#")[0] }
+            dep_source = Some(text)
+            break
+          }
+        }
+      }
+      let dep = match dep_source {
+        Some(s) => s,
+        None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
+      }
+      let id = l.modules.len()
+      l = Loader { modules: l.modules.push(None), active: l.active.insert(target), ids: l.ids.insert(target, id), ..l }
+      l = visit(l, dep, id, target, Some((local, site)))?
+      l = Loader { active: l.active.remove(target), ..l }
+    }
+    aliases = aliases.insert(imp.alias.text, target)
+    for n in imp.names {
+      // The portable std.bytes aliases name the same records and statics.
+      let home = if target == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { declaring_path(module_at(l, l.ids.get(target).unwrap()), n.text) }
+      selected = selected.insert(n.text, home)
+      if imp.visibility == Visibility.Public { reexports = reexports.insert(n.text, home) }
+    }
+  }
+  // Evaluate after visiting imports, retaining the original DFS file ids.
+  // A module exports only its own constants and explicit public re-exports.
+  let mut imports: Map[String, Option[comptime.Constant]] = Map.new()
+  let mut exports: Map[String, comptime.Constant] = Map.new()
+  let mut libraries: Map[String, comptime.Library] = Map.new()
+  let mut external: Set[String] = Set.new()
+  let mut internal: Set[String] = Set.new()
+  for imp in program.imports {
+    let target = resolve_target(l.edges, l.by_pkg, package, imp.path).unwrap()
+    let dep = module_at(l, l.ids.get(target).unwrap())
+    libraries = libraries.insert(imp.alias.text, l.libraries.get(target).unwrap())
+    if dep.package != package { external = external.insert(imp.alias.text) }
+    let constants = l.constants.get(target).unwrap()
+    for (name, value) in constants.iter() {
+      let visibility = dep.values.get(name)
+      let foreign = visibility == Some(Visibility.Package) && dep.package != package
+      let visible = if foreign || visibility == Some(Visibility.Private) { None } else { Some(value) }
+      let known = if imp.names.is_empty() { imp.alias.text + "::" + name } else { name }
+      if imp.names.is_empty() {
+        imports = imports.insert(known, visible)
+        if foreign { internal = internal.insert(known) }
+      } else if imp.names.iter().any(fn(n: Name) { n.text == name }) {
+        imports = imports.insert(known, visible)
+        if foreign { internal = internal.insert(known) }
+        if imp.visibility == Visibility.Public && visibility == Some(Visibility.Public) {
+          exports = exports.insert(name, value)
+        }
+      }
+    }
+  }
+  let evaluated = match comptime.evaluate_loaded(program, file, comptime.MacroImports { libraries, external, internal }, imports) {
+    Ok(e) => e,
+    Err(d) => {
+      let (owner, issue) = comptime.diagnostic_location(file, d)
+      return Err(located(owner, issue))
+    },
+  }
+  let defines_macros = !program.macros.is_empty()
+  let program = evaluated.program
+  let (arena, next_aliases) = normalize_imports(l, file, package, program, aliases, selected)?
+  aliases = next_aliases
+  let mut derivations = program.derivations
+  for i in 0..<derivations.len() {
+    let t = derivations[i]
+    let body = Program { functions: t.methods, impls: [], traits: [], consts: [], arena: t.arena, ..program }
+    let (nodes, updated) = normalize_imports(l, file, package, body, aliases, selected)?
+    aliases = updated
+    derivations[i] = ast.Derivation { arena: nodes, ..t }
+  }
+  let program = Program { derivations, ..program }
   let program = add_imported_witnesses(l, Program { arena, ..program }, aliases, selected)
   let (kinds, values) = declared(program)
   let prefix = if file == 0 { "" } else { path + "." }
@@ -1167,12 +1184,14 @@ fn derive_shape(p: Program, item: ast.Impl, builtin: Bool) -> derive.Shape {
   let raw = head(item.target)
   for r in p.structs {
     if r.name.text == raw {
-      return derive.Shape { key: r.name, fields: r.fields, variants: None, validated: !r.invariants.is_empty() }
+      let refined = !builtin && r.fields.len() == 1 && r.fields[0].name.text == "@inner" && p.functions.iter().any(fn(f: ast.Function) { f.signature.name.text == raw + "@try_from" && f.signature.name.span == r.name.span })
+      return derive.Shape { key: r.name, fields: r.fields, variants: None, validated: refined || !r.invariants.is_empty(), named_fields: Map.new() }
     }
   }
   for e in p.enums {
     if e.name.text != raw { continue }
-    let mut variants = e.variants
+    let variants = e.variants
+    let mut named_fields: Map[String, Array[ast.Field]] = Map.new()
     // A named payload has a private record in the executable AST. Reflect
     // its written fields, preserving the record for structural folds.
     if !builtin {
@@ -1180,11 +1199,11 @@ fn derive_shape(p: Program, item: ast.Impl, builtin: Bool) -> derive.Shape {
         let v = variants[j]
         if v.fields.len() != 1 || !v.fields[0].name.text.contains("@") { continue }
         for r in p.structs {
-          if r.name.text == v.fields[0].name.text { variants[j] = ast.Variant { fields: r.fields, ..v } }
+          if r.name.text == v.fields[0].name.text { named_fields = named_fields.insert(v.name.text, r.fields) }
         }
       }
     }
-    return derive.Shape { key: e.name, fields: [], variants: Some(variants), validated: false }
+    return derive.Shape { key: e.name, fields: [], variants: Some(variants), validated: false, named_fields }
   }
   panic("missing derive target")
 }
@@ -1199,8 +1218,13 @@ fn definition_scope(md: Module, home: Module) -> (Map[String, String], derive.Sc
     let prefix = "#derive" + home.file.to_string()
     aliases = aliases.insert(prefix, home.path)
     // Unbound names must not start resolving just because the caller has
-    // a homonym. Bind those spellings to the definition module as well.
-    for name in md.types.keys().chain(md.values.keys()).chain(md.selected.keys()) { names = names.insert(name, prefix + "::" + name) }
+    // a homonym. Keep built-ins distinct until the defining scope below
+    // overrides them with its own declarations and imports.
+    for name in md.types.keys().chain(md.values.keys()).chain(md.selected.keys()) {
+      if PRELUDE_TYPES.contains(name) { continue }
+      let identity = if name == "format" { "#format" } else if ["Display", "Eq", "Hash", "Ord", "Default", "Send", "Sync", "Parse", "Codec"].contains(name) { "#standard." + name } else { "#unbound:" + name }
+      names = names.insert(name, identity)
+    }
     for name in home.types.keys().chain(home.values.keys()) { names = names.insert(name, prefix + "::" + name) }
     for (name, path) in home.selected.iter() {
       let key = prefix + ":" + name
@@ -1242,6 +1266,7 @@ fn expand_derivations(l: Loader, md: Module) -> Result[Module, Problem] {
   }
   let mut standard: Array[ast.Derivation] = []
   let mut next = derive.BASE
+  let mut user_slots = 0
   let mut arena = p.arena
   let mut impls = p.impls
   let mut expansions = p.expansions
@@ -1257,9 +1282,9 @@ fn expand_derivations(l: Loader, md: Module) -> Result[Module, Problem] {
     if builtin && standard.is_empty() {
       standard = parser.parse_with(derive.STANDARD, []).unwrap().derivations
     }
-    let home = match md.selected.get(name) { Some(path) => module_at(l, l.ids.get(path).unwrap()), None => md }
+    let (home, raw) = if builtin { (md, name) } else { imported(l, md.aliases, md.selected, name).unwrap_or((md, name)) }
     let templates = if builtin { standard } else { home.program.derivations }
-    let template = templates.iter().find(fn(t: ast.Derivation) { t.name.text == name }).ok_or(problem("SHK-T007", site, "cannot derive '" + name + "'; no visible derive template"))?
+    let template = templates.iter().find(fn(t: ast.Derivation) { t.name.text == raw }).ok_or(problem("SHK-T007", site, "cannot derive '" + name + "'; no visible derive template"))?
     if home.file != md.file && !builtin {
       if let Some(reason) = hidden_name(home, template.visibility, md.package) {
         return Err(problem("SHK-N004", site, "derive template '" + name + "' is " + reason))
@@ -1275,7 +1300,8 @@ fn expand_derivations(l: Loader, md: Module) -> Result[Module, Problem] {
         return Err(Problem { code: d.code, at: site, related, message: d.message })
       },
     }
-    if out.next - derive.BASE > 65536 {
+    if !builtin { user_slots += out.next - next }
+    if user_slots > 65536 || out.next - derive.BASE > derive.SPACE {
       return Err(problem("SHK-T007", site, "derive module expansion budget exceeded"))
     }
     let mut methods = out.item.methods

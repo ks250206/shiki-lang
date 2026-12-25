@@ -209,6 +209,18 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
             }
         }
         if w == "derive"
+            && i > 0
+            && tokens[i - 1].text == "@"
+            && i + 1 < n
+            && tokens[i + 1].text == "("
+            && tokens[i + 2..]
+                .iter()
+                .take_while(|t| t.text != ")")
+                .any(|t| t.text == ".")
+        {
+            return Some("typed derive template");
+        }
+        if w == "derive"
             && i + 2 < n
             && tokens[i + 1].kind == Kind::Ident
             && tokens[i + 2].text == "for"

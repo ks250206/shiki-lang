@@ -377,6 +377,14 @@ fn declared_order<'a>(
             })
             .find(|o| o.is_ne())
             .unwrap_or_else(|| xs.len().cmp(&ys.len())),
+        (IrTy::Slice(elem), V::Slice(xs, _), V::Slice(ys, _)) => (0..xs.len().min(ys.len()))
+            .map(|i| {
+                crate::grow_stack(|| {
+                    declared_order(shapes, elem, bindings, &xs.item(i), &ys.item(i))
+                })
+            })
+            .find(|o| o.is_ne())
+            .unwrap_or_else(|| xs.len().cmp(&ys.len())),
         (IrTy::Adt(id, args), _, _) => crate::grow_stack(|| {
             let mut nested = bindings.to_vec();
             nested.push(args);

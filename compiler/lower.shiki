@@ -6285,7 +6285,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       return out
     }
   }
-  if target.is_none() && (n.text == "format" || n.text == "@interpolate") && !vs.is_empty() {
+  if target.is_none() && (n.text == "format" || n.text == "#format" || n.text == "@interpolate") && !vs.is_empty() {
     return formatted(cx, s, id, vs)
   }
   if target.is_none() && (n.text == "Console.capture" || n.text == "Console.handle") {
@@ -9722,7 +9722,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     // A lemma call is a proof step. Nothing of it runs (ADR 0089).
     ExprKind.Call(n) if cx.p.functions.get(callee(cx, n).unwrap_or(-1)).is_some_and(fn(f: resolve.FnSig) { f.function.is_lemma }) => return unit_value(initial, at),
     ExprKind.Call(n) if cx.p.table.language.diverging && ["panic", "todo", "unreachable"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => return stop(cx, initial, at, n.text, c),
-    ExprKind.Field(n) if n.text == "@inner" && cx.p.table.language.records => {
+    ExprKind.Field(n) if n.text == "@inner" && cx.p.table.language.records && at.start < derive.BASE => {
       // The getter's nodes share one span: take the types from its signature.
       let owner = mono.close(cx.p, parameter(cx, 0), at)?
       let i = field_index(cx, owner, n.text, at)?
@@ -10026,8 +10026,11 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       return construct(cx, state, at, owner, t, fields)
     },
     ExprKind.Record(ast.RecordKind.Validated, _, _, names) => {
-      // Without a predicate the constructor of a newtype cannot fail.
-      let ty = match cx.result { Ty.Adt(i, args) if Some(i) == cx.p.table.ids.get("Result") => args[0], t => t }
+      // Derive expressions have their own inferred types. The legacy
+      // try_from constructor shares one span with its predicate and Ok.
+      let ty = if at.start >= derive.BASE { t } else {
+        match cx.result { Ty.Adt(i, args) if Some(i) == cx.p.table.ids.get("Result") => args[0], result => result }
+      }
       let mut fields: Array[(Int, Int)] = []
       for i in 0..<vs.len() { fields = fields.push((field_index(cx, ty, names[i], at)?, vs[i])) }
       return emit(cx, s, at, ty, Op.Record(fields))
@@ -10857,7 +10860,7 @@ pub fn native_checked(c: infer.Checked, trace_files: Array[(String, String)]) ->
 // What `main` reaches, lowered with `chosen` and without compiler services.
 // The operation table holds only what `chosen` registers (ADR 0367).
 pub fn selected(c: infer.Checked, chosen: features.Features, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
-  reachable(selected_package(c, chosen, trace_files)?, "main")
+  selected_package(c, chosen, trace_files).and_then(fn(pkg: hir.Package) { reachable(pkg, "main") }).map_err(fn(d: Problem) { resolve.derive_problem(c.g.modules, d) })
 }
 
 pub fn selected_package(c: infer.Checked, chosen: features.Features, trace_files: Array[(String, String)]) -> Result[hir.Package, Problem] {
@@ -10923,6 +10926,10 @@ pub fn configured(sources: Array[(String, String)], bootstrap: Bool, trace_files
 }
 
 pub fn from_checked(c: infer.Checked, bootstrap: Bool, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
+  from_checked_inner(c, bootstrap, trace_files).map_err(fn(d: Problem) { resolve.derive_problem(c.g.modules, d) })
+}
+
+fn from_checked_inner(c: infer.Checked, bootstrap: Bool, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
   let p = hir.package(c, bootstrap)?
   core(hir.Package { trace_files, ..p })
 }
