@@ -1149,7 +1149,7 @@ fn main() effects { Console } {
 "#,
     );
     case.prints("modules", &source, "int!local!\ntrue\nt\n");
-    // The second run reads the module tables of the first (cache v3).
+    // The second run reads the module tables of the first.
     case.prints("cached modules", &source, "int!local!\ntrue\nt\n");
 
     for (name, item, expected) in [

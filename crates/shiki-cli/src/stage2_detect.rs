@@ -64,8 +64,9 @@ fn bounded(params: &[Vec<&TokenView<'_>>]) -> bool {
         .any(|p| p.len() > 1 && p[0].text != "const" && p[1].text == ":")
 }
 
-/// Bounds on the type parameters of a trait or of its methods, and impls of a
-/// trait for certain type arguments (ADR 0391). Stage 0 rejects each of them,
+/// Bounds on the type parameters of a trait or of its methods, impls of a trait
+/// for certain type arguments (ADR 0391), and supertraits with type arguments
+/// (ADR 0395). Stage 0 rejects each of them,
 /// so ordinary traits and impls never match. `at` is a `trait` or an `impl`.
 fn trait_requires_stage2(tokens: &[TokenView<'_>], at: usize) -> Option<&'static str> {
     let n = tokens.len();
@@ -81,6 +82,13 @@ fn trait_requires_stage2(tokens: &[TokenView<'_>], at: usize) -> Option<&'static
     }
     if own && bounded(&params) {
         return Some("bounded trait type parameter");
+    }
+    if own
+        && (j..n)
+            .take_while(|&k| !matches!(text(k), "{" | "trait" | "impl" | "fn" | "struct" | "enum"))
+            .any(|k| text(k) == "[")
+    {
+        return Some("supertrait with type arguments");
     }
     let mut target = false;
     while j < n && text(j) != "{" {
@@ -813,6 +821,27 @@ fn main() {
             lexical_requires_stage2("fn f(x: dyn Show[Int]) {}"),
             Some("generic trait object (dyn Generic[...])")
         );
+        assert_eq!(
+            lexical_requires_stage2("fn f(x: Array[dyn m.Conv[Int] + Send]) {}"),
+            Some("generic trait object (dyn Generic[...])")
+        );
+        for source in [
+            "trait Show[T]: Base[T] {}",
+            "trait IntSub: Named + m.Base[Int] {}",
+        ] {
+            assert_eq!(
+                lexical_requires_stage2(source),
+                Some("supertrait with type arguments")
+            );
+        }
+        // Each of these is Edition 2026.
+        for source in [
+            "trait Show: Base { fn show(self: Self) -> Array[Int] }",
+            "trait Show[T] { fn show(self: Self) -> T }",
+            "fn f(x: dyn Show + Send, y: Array[Int]) {}",
+        ] {
+            assert_eq!(lexical_requires_stage2(source), None);
+        }
         assert_eq!(
             lexical_requires_stage2("linear struct Handle { fd: Int }"),
             Some("linear type declaration")

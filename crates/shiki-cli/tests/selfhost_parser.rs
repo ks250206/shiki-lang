@@ -464,6 +464,14 @@ match fmt.format_source(s) {
                 ! SHK-P001 15 16 expected ','\n! SHK-P001 15 16 expected ','\n"
             }
             "impl[T] Foo.Bar[T] for (Int, T) {}" => "Type 16 17\nImpl 0 34\nProgram 0 34\nok\n",
+            // ADR 0395 accepts type arguments on the trait of an object and on
+            // a supertrait.
+            "trait T: A + B[Int] { fn f(self: Self) }" => {
+                "Type 15 18\nType 33 37\nTrait 0 40\nProgram 0 40\nok\n"
+            }
+            "fn f(x: dyn Show[Int]) {}" => {
+                "Type 17 20\nType 8 21\nBlock 23 25\nFunction 0 25\nProgram 0 25\nok\n"
+            }
             "trait T[U: Eq] {}" => "Trait 0 17\nProgram 0 17\nok\n",
             "impl Show for Box[Int] {}" => "Impl 0 25\nProgram 0 25\nok\n",
             "trait T { fn f[V: Eq](self: Self, x:) }" => {
