@@ -84,6 +84,21 @@ impl Case {
         self.prints_file(name, "main.shiki", expected);
     }
 
+    /// The interpreter prints `expected`, and so does the native program that
+    /// Stage 2 builds without the host.
+    fn prints_natively(&self, name: &str, source: &str, expected: &str) {
+        self.write("main.shiki", source);
+        let out = self.run(&["run", "main.shiki"]);
+        assert!(out.status.success(), "{name}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), expected, "{name}");
+        let build = ["build", "--target", "native", "--pipeline", "core"];
+        let out = self.run(&[&build[..], &["main.shiki", "-o", "app"]].concat());
+        assert!(out.status.success(), "{name}: {}", text(&out.stderr));
+        let out = Command::new(self.dir.path().join("app")).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), expected, "{name} native");
+    }
+
     fn prints_file(&self, name: &str, file: &str, expected: &str) {
         let mut targets: Vec<&[&str]> = vec![
             &["run"],
@@ -1300,6 +1315,221 @@ fn main() {}
     let out = case.run(&["run", "ordinary.shiki"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "true\n");
+}
+
+/// Two instances of a trait share a default body, whose types are recorded for
+/// the first one. Only a native build gives each impl a copy of the body, and
+/// lowering must not take the types of one instance for another.
+#[test]
+fn a_default_body_never_has_the_types_of_another_instance() {
+    let Some(case) = Case::new() else { return };
+    case.write(
+        "shared.shiki",
+        "struct P {}
+trait Pick[T] {
+  fn pick(self: Self, i: Int, d: T) -> (Int, T) { (i, d) }
+}
+impl Pick[Int] for P {}
+impl Pick[String] for P {}
+@test fn picks() { assert Pick[Int].pick(P {}, 0, 1) == (0, 1) && Pick[String].pick(P {}, 3, \"s\") == (3, \"s\") }
+fn main() effects { Console } {
+  println((Pick[Int].pick(P {}, 0, 1), Pick[String].pick(P {}, 3, \"s\")))
+}
+",
+    );
+    for target in ["interpreter", "native", "js", "wasm"] {
+        if target == "js" && Command::new("node").arg("--version").output().is_err() {
+            eprintln!("skipping JS (no node)");
+            continue;
+        }
+        let out = case.run(&["run", "--target", target, "shared.shiki"]);
+        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), "((0, 1), (3, \"s\"))\n", "{target}");
+    }
+    let out = case.run(&["test", "shared.shiki"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+/// A default body writes the type parameters of its trait, which are the types
+/// of the instance there, as in the signatures of the methods it calls
+/// (ADR 0161).
+#[test]
+fn a_default_body_writes_the_types_of_its_instance() {
+    let Some(case) = Case::new() else { return };
+    case.prints_natively(
+        "annotations",
+        r#"trait Pick[T] {
+  fn elems(self: Self) -> Array[T]
+  fn first(self: Self) -> Option[T] {
+    let xs: Array[T] = self.elems()
+    let keep = fn(x: T) -> Option[T] { Some(x) }
+    match xs.get(0) {
+      Some(v) => {
+        let w: T = v
+        keep(w)
+      },
+      None => None,
+    }
+  }
+  fn wrap[U](self: Self, x: U) -> (Array[U], Array[T]) {
+    let ys: Array[U] = [x]
+    let zs: Array[T] = self.elems()
+    (ys, zs)
+  }
+}
+trait Make[T] {
+  fn zero(self: Self) -> T {
+    let v: T = T.default()
+    v
+  }
+  fn reads(self: Self, s: String) -> Bool { match T.parse(s) { Ok(_) => true, Err(_) => false } }
+}
+struct P { x: Int }
+impl Pick[String] for P { fn elems(self: Self) -> Array[String] { [self.x.to_string()] } }
+impl Make[String] for P {}
+impl Make[Int] for P {}
+fn main() effects { Console } {
+  let p = P { x: 1 }
+  println((p.first(), p.wrap(1.5)))
+  println((Make[Int].zero(p), Make[String].zero(p), Make[Int].reads(p, "x"), Make[String].reads(p, "x")))
+}
+"#,
+        "(Some(\"1\"), ([1.5], [\"1\"]))\n(0, \"\", false, true)\n",
+    );
+}
+
+const CONV: &str = r#"trait Conv[T] {
+  fn conv(self: Self) -> T
+}
+trait Keep[T] {
+  fn keep(self: Self, x: T) -> T { x }
+}
+trait Swap[T] {
+  type Out
+  fn swap(self: Self, x: T) -> Self.Out
+}
+trait Pair[T] {
+  fn pair[U](self: Self, x: U) -> (T, U)
+}
+struct P { x: Int }
+impl Conv[Int] for P { fn conv(self: Self) -> Int { self.x } }
+impl Conv[String] for P { fn conv(self: Self) -> String { "s" } }
+impl Keep[Int] for P {}
+impl Keep[String] for P {}
+impl Swap[Int] for P {
+  type Out = Int
+  fn swap(self: Self, x: Int) -> Int { x + self.x }
+}
+impl Swap[String] for P {
+  type Out = String
+  fn swap(self: Self, x: String) -> String { x + "!" }
+}
+impl Pair[Int] for P { fn pair[U](self: Self, x: U) -> (Int, U) { (self.x, x) } }
+impl Pair[String] for P { fn pair[U](self: Self, x: U) -> (String, U) { ("p", x) } }
+"#;
+
+/// The expected type picks one of two instances, through a bound or on a
+/// value, also as the value of a block, a branch or an arm (ADR 0161).
+#[test]
+fn the_expected_type_picks_an_instance() {
+    let Some(case) = Case::new() else { return };
+    case.prints_natively(
+        "expected types",
+        &with(
+            CONV,
+            r#"trait Build[T] {
+  fn build(v: T) -> Self
+}
+impl Build[Int] for P { fn build(v: Int) -> Self { P { x: v } } }
+fn both[X: Conv[Int] + Conv[String]](x: X) -> (Int, String) {
+  let a: Int = x.conv()
+  let b: String = x.conv()
+  (a, b)
+}
+fn swapped[X: Swap[Int, Out = Int] + Swap[String, Out = String]](x: X) -> (Int, String) {
+  let a: Int = x.swap(1)
+  let b: String = x.swap("s")
+  (a, b)
+}
+fn paired[X: Pair[Int] + Pair[String]](x: X) -> (String, Bool) { x.pair(true) }
+fn branch(p: P, short: Bool) -> String { if short { p.keep("a") } else { p.keep("bb") } }
+fn arm(p: P, n: Int) -> Int {
+  match n {
+    0 => p.keep(5),
+    _ => p.conv(),
+  }
+}
+fn main() effects { Console } {
+  let p: P = P.build(2)
+  println((both(p), swapped(p), paired(p)))
+  println((branch(p, true), branch(p, false), arm(p, 0), arm(p, 1)))
+  let written: (String, Bool) = p.pair[Bool](true)
+  let inferred: (Int, Char) = p.pair('c')
+  println((written, inferred))
+}
+"#,
+        ),
+        "((2, \"s\"), (3, \"s!\"), (\"p\", true))\n(\"a\", \"bb\", 5, 2)\n((\"p\", true), (2, 'c'))\n",
+    );
+    for (name, rest, expected) in [
+        (
+            "no expected type",
+            "fn f[X: Conv[Int] + Conv[String]](x: X) -> Int { x.conv() + 1 }\nfn main() {}\n",
+            "ambiguous method 'conv' in trait bounds: Conv[Int] and Conv[String] each declare it",
+        ),
+        (
+            "no such result",
+            "fn f[X: Conv[Int] + Conv[String]](x: X) -> Bool { let y: Bool = x.conv()\n y }\nfn main() {}\n",
+            "ambiguous method 'conv' in trait bounds: Conv[Int] and Conv[String] each declare it",
+        ),
+        (
+            "equal associated types",
+            "fn f[X: Swap[Int, Out = Int] + Swap[String, Out = Int]](x: X) -> Int { x.swap(1) }\nfn main() {}\n",
+            "ambiguous method 'swap' in trait bounds: Swap[Int] and Swap[String] each declare it",
+        ),
+        (
+            "associated function",
+            "trait Make[T] { fn make(n: Int) -> Option[T] }
+fn f[X: Make[Int] + Make[String]](x: X) -> Option[String] { X.make(1) }
+fn main() {}
+",
+            "ambiguous associated function 'make' in trait bounds",
+        ),
+    ] {
+        case.rejects(name, &with(CONV, rest), &["error[SHK-T007]", expected]);
+    }
+}
+
+/// `T.default()` of a fixed-width or narrow number, also inside a derived
+/// Default. The Wasm targets rejected one.
+#[test]
+fn numbers_of_every_width_have_a_default() {
+    let Some(case) = Case::new() else { return };
+    let source = r#"@derive(Default)
+struct Pair[T] { a: T, b: T }
+@derive(Default)
+struct All { a: U8, b: I32, c: U64, d: F32, e: F16 }
+fn main() effects { Console } {
+  println((Pair[U8].default(), Pair[F32].default(), U64.default()))
+  println(All.default())
+}
+"#;
+    let expected = "(Pair { a: 0, b: 0 }, Pair { a: 0, b: 0 }, 0)
+All { a: 0, b: 0, c: 0, d: 0, e: 0 }
+";
+    case.prints_natively("defaults", source, expected);
+    for target in ["wasm", "wasip2", "wasm-gc"] {
+        let out = case.run(&[
+            "run",
+            "--target",
+            target,
+            "--pipeline",
+            "core",
+            "main.shiki",
+        ]);
+        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), expected, "{target}");
+    }
 }
 
 #[test]

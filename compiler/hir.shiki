@@ -110,7 +110,9 @@ pub struct Package {
   // What the uses of traits select, by the span of the method name.
   pub selections: Map[Int, resolve.Selection],
   pub traits: Array[ir.Named],
-  // The type arguments that only the effects of a callee name (ADR 0398).
+  // The type arguments that only the effects of a callee name (ADR 0398). At
+  // the declaration of a default method, those of the one instance of its trait
+  // that the types of the body describe.
   pub instances: Map[Int, Array[(String, types.Ty)]],
   pub coercions: Map[Int, (resolve.Loc, types.Ty, types.Ty)],
   // The methods in the table of each trait, inherited ones included.

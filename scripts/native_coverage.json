@@ -52,9 +52,9 @@
   "conformance/generic-traits.shiki#67bcca3481": {
    "status": "assigned_issue",
    "issue": "#591",
-   "reason": "a bound on two instances of one generic trait, each with its own associated type",
+   "reason": "a method of a trait object with a type parameter of its own",
    "outcome": "rejected",
-   "diagnostic": "SHK-B001 expected Int, found String"
+   "diagnostic": "SHK-B001 unsupported Core method fold"
   },
   "conformance/json-serde.shiki#f46cd5e487": {
    "status": "assigned_issue",

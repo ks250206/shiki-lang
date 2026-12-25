@@ -176,6 +176,8 @@ fn emit_binary(dir: &Path, data: &[u8], policy: &str, tests: Option<&str>) -> i6
                 return Err((3, "unsupported test emission (injected)".into()));
             }
             compiler_host::test_runner::install(&mut input.core, selection).map_err(|e| (3, e))?;
+            // A test program has no `main` until the dispatcher is installed.
+            compiler_host::test_fault("decoded-main-result", &mut input.core);
         }
         if dir.join("capture").is_file() {
             write(

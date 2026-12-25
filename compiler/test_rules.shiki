@@ -7,20 +7,67 @@ import resolve
 import types
 import types.{Ty}
 
-// Describe nodes are postorder, so prepend each enclosing scope.
-pub fn scope(tree: ast.Tree, start: Int) -> String {
-  let mut path = ""
-  for node in tree.nodes {
-    if node.kind == "Describe" && node.start < start && start < node.end {
-      for token in tree.input.tokens {
-        if token.start > node.start && token.kind == lexer.Kind.String {
-          if let Ok(lexer.Literal.Text(name)) = lexer.decode(tree.input.source, token, false) { path = name + "/" + path }
-          break
-        }
-      }
-    }
+// A @describe group. `outer` is the index of the enclosing group, or -1.
+pub struct Group { start: Int, end: Int, outer: Int, path: String }
+
+// The index of the first token that starts at or after `start`.
+fn from(tokens: Array[lexer.Token], start: Int) -> Int {
+  let mut low = 0
+  let mut high = tokens.len()
+  while low < high {
+    let middle = (low + high) / 2
+    if tokens[middle].start < start { low = middle + 1 } else { high = middle }
   }
-  path
+  low
+}
+
+// The groups of a module in source order. Build them once and look up each
+// declaration in them: a module can have as many tests as declarations.
+pub fn groups(tree: ast.Tree) -> Array[Group] {
+  let mut out: Array[Group] = []
+  let tokens = tree.input.tokens
+  let nodes = tree.nodes.iter().filter(fn(n: ast.Node) { n.kind == "Describe" }).collect()
+  for node in nodes.sort_by_key(fn(n: ast.Node) { n.start }) {
+    let outer = enclosing(out, out.len() - 1, node.start)
+    let mut path = if outer < 0 { "" } else { out[outer].path }
+    let mut i = from(tokens, node.start)
+    while i < tokens.len() && tokens[i].kind != lexer.Kind.String { i += 1 }
+    if i < tokens.len() {
+      if let Ok(lexer.Literal.Text(name)) = lexer.decode(tree.input.source, tokens[i], false) { path = path + name + "/" }
+    }
+    out = out.push(Group { start: node.start, end: node.end, outer, path })
+  }
+  out
+}
+
+fn enclosing(all: Array[Group], last: Int, start: Int) -> Int {
+  let mut i = last
+  while i >= 0 && start >= all[i].end { i = all[i].outer }
+  i
+}
+
+// The path of the groups around the declaration that starts at `start`.
+pub fn scope(all: Array[Group], start: Int) -> String {
+  let mut low = 0
+  let mut high = all.len()
+  while low < high {
+    let middle = (low + high) / 2
+    if all[middle].start < start { low = middle + 1 } else { high = middle }
+  }
+  let i = enclosing(all, low - 1, start)
+  if i < 0 { "" } else { all[i].path }
+}
+
+// The scopes whose hooks a declaration in `group` sees, from the outside.
+pub fn visible(group: String) -> Array[String] {
+  let parts = group.split("/")
+  let mut path = ""
+  let mut out = [path]
+  for part in parts[0..<parts.len() - 1] {
+    path = path + part + "/"
+    out = out.push(path)
+  }
+  out
 }
 
 // Split the outer case list only. A tuple or array is one literal argument.
@@ -29,8 +76,11 @@ pub fn parameters(tree: ast.Tree, attr: ast.Attribute) -> Array[String] {
   let mut start = -1
   let mut end = -1
   let mut values: Array[String] = []
-  for t in tree.input.tokens {
-    if t.start < attr.span.start || t.end > attr.span.end || t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline { continue }
+  let tokens = tree.input.tokens
+  for i in from(tokens, attr.span.start)..<tokens.len() {
+    let t = tokens[i]
+    if t.end > attr.span.end { break }
+    if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline { continue }
     let word = lexer.text(tree.input.source, t)
     if depth == 0 {
       if word == "[" { depth = 1 }
@@ -116,6 +166,7 @@ fn accepts(text: String, params: Array[Ty]) -> Bool {
 // A Unit setup leaves the enclosing fixture in place.
 pub fn validate(g: resolve.Globals, md: resolve.Module, rules: moves.Rules) -> Result[Unit, resolve.Problem] {
   let tree = md.program.cst
+  let all = groups(tree)
   let mut hooks: Set[String] = Set.new()
   let mut fixtures: Map[String, Ty] = Map.new()
   for f in md.program.functions {
@@ -123,7 +174,7 @@ pub fn validate(g: resolve.Globals, md: resolve.Module, rules: moves.Rules) -> R
       let role = attr.name.text
       if role != "before_each" && role != "after_each" { continue }
       let id = f.signature.name
-      let group = scope(tree, id.span.start)
+      let group = scope(all, id.span.start)
       let sig = g.functions.get(md.prefix + id.text).unwrap()
       if hooks.contains(role + group) {
         return Err(resolve.problem("SHK-T002", sig.decl, "duplicate @" + role + " in this scope"))
@@ -144,17 +195,14 @@ pub fn validate(g: resolve.Globals, md: resolve.Module, rules: moves.Rules) -> R
       if !["test", "before_each", "after_each"].contains(role) { continue }
       let id = f.signature.name
       let sig = g.functions.get(md.prefix + id.text).unwrap()
-      let group = scope(tree, id.span.start)
-      let mut best = -1
+      let group = scope(all, id.span.start)
       let mut params = sig.params
-      let mut fixture = Ty.TyUnit
-      for (path, t) in fixtures.iter() {
-        if path.len() > best && group.starts_with(path) && (role != "before_each" || path != group) {
-          best = path.len()
-          fixture = t
-        }
+      let mut nearest: Option[Ty] = None
+      for path in visible(group) {
+        if role == "before_each" && path == group { continue }
+        if let Some(t) = fixtures.get(path) { nearest = Some(t) }
       }
-      if best >= 0 {
+      if let Some(fixture) = nearest {
         if params.get(0) != Some(fixture) {
           return Err(resolve.problem("SHK-T002", sig.decl, "@" + role + " requires a fixture of type " + types.show(fixture) + " as its first parameter"))
         }

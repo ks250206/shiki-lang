@@ -5688,7 +5688,8 @@ fn default_value(cx: Context, s: State, at: ir.Span, result: types.Ty) -> Result
   match result {
     types.Ty.TyInt => Ok(Some(literal(s, at, lexer.Literal.Int(0))?)),
     types.Ty.TyF64 => Ok(Some(literal(s, at, lexer.Literal.Float(0.0))?)),
-    types.Ty.TyNarrow(_) if cx.p.table.native.numbers => Ok(Some(literal(s, at, lexer.Literal.Float(0.0))?)),
+    types.Ty.TyFixed(_) if cx.p.table.fixed => Ok(Some(numeric_init(cx, s, at, result, true)?)),
+    types.Ty.TyNarrow(_) if cx.p.table.fixed || cx.p.table.native.numbers => Ok(Some(numeric_init(cx, s, at, result, true)?)),
     _ if carried_width(cx, result).is_some() => Ok(Some(literal(s, at, lexer.Literal.Int(0))?)),
     _ if is_u64(cx, result) => Ok(Some(u64_literal(cx, s, at, "0")?)),
     types.Ty.TyBool => Ok(Some(literal(s, at, lexer.Literal.Bool(false))?)),
@@ -10163,6 +10164,13 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     return Err(hir.reject(at, "function modifier"))
   }
   let names = mono.parameters(f)
+  // Without a copy of the body for each instance (parser.instantiated), its
+  // types are those of one instance.
+  for (name, t) in p.instances.get(hir.key(at)).unwrap_or([]) {
+    if names.index_of(name).and_then(fn(i: Int) { job.args.get(i) }) != Some(t) {
+      return Err(hir.reject(at, "default body that several instances of its trait share"))
+    }
+  }
   let output = mono.instantiate(p, f.result, names, job.args)
   let result = mono.close(p, output, at)?
   let posts = src.postconditions.iter().filter(fn(id: Int) { !hir.erased(p, file, id) }).collect()

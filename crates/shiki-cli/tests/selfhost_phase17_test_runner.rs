@@ -152,7 +152,8 @@ fn one_link_distinct_children_and_capture() {
     assert_eq!(tests[0]["stdout"], "started-once\n");
     assert_eq!(tests[0]["stderr"], "pass err\n");
     assert_eq!(tests[1]["stdout"], "fail <out>\n");
-    assert!(tests[1]["stderr"].as_str().unwrap().contains("sentinel"));
+    // The diagnostic of the runtime is the failure, not output of the test.
+    assert_eq!(tests[1]["stderr"], "SHK-B001 unsupported Core sentinel\n");
     assert_eq!(tests[2]["stdout"], "still here\n");
     assert!(out.stdout.is_empty());
     let xml = fs::read_to_string(dir.join("results.xml")).unwrap();

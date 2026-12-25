@@ -220,6 +220,17 @@ fn snapshot(output: &mut Vec<u8>) -> Option<String> {
     Some(text)
 }
 
+/// How much of `stderr` the test wrote. On a trap the native runtime adds its
+/// JSON diagnostic as the last line, which the reports show as the failure.
+fn written(stderr: &[u8]) -> usize {
+    let text = stderr.strip_suffix(b"\n").unwrap_or(stderr);
+    let last = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    match serde_json::from_slice::<Value>(&text[last..]) {
+        Ok(v) if v["code"].is_string() && v["span"].is_object() => last,
+        _ => stderr.len(),
+    }
+}
+
 fn failed(case: &Case, code: &'static str, message: impl Into<String>) -> Failure {
     Failure {
         diagnostic: Diagnostic::new(code, case.span, message),
@@ -270,6 +281,7 @@ fn execute(
             .rev()
             .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
             .find(|v| v["code"].is_string() && v["message"].is_string());
+        child.stderr.truncate(written(&child.stderr));
         if let Some(v) = event {
             let code = v["code"]
                 .as_str()
@@ -334,22 +346,7 @@ fn execute(
 fn report(case: &Case, ran: &Ran, selection: &Selection) {
     if !selection.json && (ran.failure.is_some() || selection.options.no_capture) {
         let _ = io::stdout().write_all(&ran.output);
-        // The native runtime writes a final JSON diagnostic on traps.
-        // Text reports render it at the source location below.
-        let mut errors = ran.stderr.as_slice();
-        if ran.failure.is_some() {
-            let trimmed = errors.strip_suffix(b"\n").unwrap_or(errors);
-            let last = trimmed
-                .iter()
-                .rposition(|b| *b == b'\n')
-                .map_or(0, |i| i + 1);
-            if serde_json::from_slice::<Value>(&trimmed[last..])
-                .is_ok_and(|v| v["code"].is_string() && v["span"].is_object())
-            {
-                errors = &errors[..last];
-            }
-        }
-        let _ = io::stderr().write_all(errors);
+        let _ = io::stderr().write_all(&ran.stderr);
     }
     let Some(f) = &ran.failure else { return };
     let d = &f.diagnostic;
@@ -365,9 +362,6 @@ fn report(case: &Case, ran: &Ran, selection: &Selection) {
         ))
         .unwrap();
         event["test"] = json!(case.name);
-        event["id"] = json!(case.id);
-        event["stdout"] = json!(String::from_utf8_lossy(&ran.output));
-        event["stderr"] = json!(String::from_utf8_lossy(&ran.stderr));
         if let Some(index) = case.case {
             event["case"] = json!(index);
             event["arguments"] = json!(case.arguments);

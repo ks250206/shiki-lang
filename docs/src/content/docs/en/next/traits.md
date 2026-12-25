@@ -129,6 +129,8 @@ true
 - In `impl Holder[X] for P` and in a bound `H: Holder[X]`, `X` must implement `Eq`.
 - A method of an impl must not require more than the trait declares. It may require less.
 
+<span id="型引数ごとにトレイトを実装する"></span>
+
 ## Implementing a Trait for Certain Type Arguments
 
 `impl Tag for Box[Int]` implements a trait for one instance of a generic type. Patterns such as `Box[Array[T]]` and `Pair[A, A]` work too. A call selects the impl that matches the type of the value, and `self` in an inherited default body has that type.

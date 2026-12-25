@@ -56,13 +56,21 @@ pub fn plan(checked: infer.Checked, files: Array[(String, String)], primary: Str
     let m = checked.g.modules[home]
     let tree = m.program.cst
     let prefix = if strip && m.file == 1 { "" } else { m.prefix }
+    let groups = test_rules.groups(tree)
+    let mut fixtures: Set[String] = Set.new()
+    for f in m.program.functions {
+      let hook = f.signature.name
+      if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "before_each" }) && checked.g.functions.get(m.prefix + hook.text).unwrap().result != types.Ty.TyUnit {
+        fixtures = fixtures.insert(test_rules.scope(groups, hook.span.start))
+      }
+    }
     for f in m.program.functions {
       for attr in f.attributes {
         let role = attr.name.text
         if !["test", "before_each", "after_each"].contains(role) { continue }
         let id = f.signature.name
         let at = resolve.Loc { file: m.file, start: attr.span.start, end: attr.span.end }
-        let group = test_rules.scope(tree, id.span.start)
+        let group = test_rules.scope(groups, id.span.start)
         let loc = "\"span\":{\"file\":" + m.file.to_string() + ",\"start\":" + id.span.start.to_string() + ",\"end\":" + id.span.end.to_string() + "}"
         if role != "test" {
           hooks = hooks.push("{" + loc + ",\"role\":" + core_json.quote(role) + ",\"scope\":" + core_json.quote(group) + ",\"name\":" + core_json.quote(id.text) + "}")
@@ -109,10 +117,7 @@ pub fn plan(checked: infer.Checked, files: Array[(String, String)], primary: Str
         // one argument. A tuple passed as one value keeps its own delimiters.
         let mut single = false
         if !values.is_empty() {
-          let fixture = m.program.functions.iter().any(fn(h: ast.Function) {
-            let hook = h.signature.name
-            h.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "before_each" }) && group.starts_with(test_rules.scope(tree, hook.span.start)) && checked.g.functions.get(m.prefix + hook.text).unwrap().result != types.Ty.TyUnit
-          })
+          let fixture = test_rules.visible(group).iter().any(fn(path: String) { fixtures.contains(path) })
           single = f.signature.params.len() == (if fixture { 2 } else { 1 })
         }
         let count = if values.is_empty() { 1 } else { values.len() }
