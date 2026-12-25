@@ -1085,6 +1085,70 @@ fn ordinary_import_program_accepts_interpreter_args_and_watch_does_not_panic() {
     );
 }
 
+/// `comptime` alone sends a program to Stage 2 for confirmation, so Stage 2 has
+/// to read every condition that Stage 0 reads. It took the block after `r??`
+/// for the right operand of `??`.
+#[test]
+fn ordinary_comptime_program_keeps_double_try_before_a_block() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 double-try regression test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("app.shiki"),
+        r#"type Nested[T] = Result[Result[T, String], String]
+trait Answer { fn answer(self: Self) -> Int { comptime { 20 + 22 } } }
+struct Deep {}
+impl Answer for Deep {}
+fn pick(b: Nested[Bool], n: Nested[Int]) -> Result[Int, String] {
+  let x = if b?? { 1 } else { 0 }
+  let y = match n?? {
+    10 => 2,
+    _ => 3,
+  }
+  while b?? { break }
+  let z = Some(7) ?? { 8 }
+  Ok(x + y + z)
+}
+fn main() effects { Console } {
+  println((pick(Ok(Ok(true)), Ok(Ok(10))), pick(Ok(Err("no")), Ok(Ok(1))), Deep {}.answer()))
+}
+"#,
+    )
+    .unwrap();
+    let ok = |label: &str, out: Output| {
+        assert!(
+            out.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let expected = "(Ok(10), Err(\"no\"), 42)\n";
+    assert_eq!(
+        ok("stage0", run_stage0(dir.path(), &["run", "app.shiki"])),
+        expected
+    );
+    for args in [
+        &["run", "app.shiki"][..],
+        &["run", "app.shiki", "--pipeline", "legacy"],
+        &["run", "app.shiki", "--target", "wasm"],
+    ] {
+        assert_eq!(
+            ok(&args.join(" "), run_stage2(dir.path(), &stage, args)),
+            expected,
+            "{args:?}"
+        );
+    }
+    for args in [
+        &["check", "app.shiki"][..],
+        &["build", "app.shiki", "--target", "js", "-o", "app.mjs"],
+    ] {
+        ok(&args.join(" "), run_stage2(dir.path(), &stage, args));
+    }
+}
+
 #[test]
 fn wasm_preview1_refusal_never_falls_back_to_stage0_on_requires_stage2() {
     let Some(stage) = stage2_bin() else {

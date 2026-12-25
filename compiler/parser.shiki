@@ -292,7 +292,9 @@ fn subscript(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
   arguments(p, a, b, depth)
 }
 
-fn coalesce(p: Input, i: Int, b: Int) -> Bool {
+// `Parser::coalesce_ahead`. A condition's block is not a right operand
+// (`if x?? { 1 }`), so `{` starts one only where a record can.
+fn coalesce(p: Input, i: Int, b: Int, records: Bool) -> Bool {
   if i + 2 >= b || p.w[i + 1] != "?" || p.ts[i].end != p.ts[i + 1].start {
     return false
   }
@@ -308,7 +310,8 @@ fn coalesce(p: Input, i: Int, b: Int) -> Bool {
     },
     Kind.Int | Kind.Float | Kind.Char | Kind.String | Kind.FStart | Kind.FPlain => true,
     Kind.Symbol => match p.w[j] {
-      "!" | "~" | "{" => true,
+      "!" | "~" => true,
+      "{" => records,
       "(" | "[" => spaced || p.ts[j].start > p.ts[i + 1].end,
       "." => p.ts[j + 1].kind == Kind.Ident && p.ts[j + 1].start == p.ts[j].end && p.w[j + 1].get(0).unwrap().is_uppercase(),
       "-" => spaced || p.ts[j + 1].start == p.ts[j].end,
@@ -1655,7 +1658,7 @@ fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bo
     if op == "." && (i + 1 >= b || p.ts[i + 1].kind != Kind.Ident && p.ts[i + 1].kind != Kind.Int) {
       return Parsed { nodes: nodes.push(failure(p, i + 1, "expected identifier")), pos: i + 1 }
     }
-    let co = op == "?" && coalesce(p, i, b)
+    let co = op == "?" && coalesce(p, i, b, records)
     let prec = if co { 3 } else { power(op) }
     if prec < min { break }
     let mut tag = match op {
