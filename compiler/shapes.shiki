@@ -281,10 +281,11 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
 
 pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
   match t {
-    Ty.TyDyn(n) if table.traits.contains_key(n.split(" + ")[0]) => return Ok(ir.Ty.Dyn(table.traits.get(n.split(" + ")[0]).unwrap(), [])),
+    Ty.TyDyn(r) if table.traits.contains_key(r.name) => return Ok(ir.Ty.Dyn(table.traits.get(r.name).unwrap(), [])),
     Ty.TyInt => return Ok(ir.Ty.Int),
-    // Only checked Nat arguments have decimal type names. At this point
+    // Only checked Nat arguments have static integer values. At this point
     // jobs and concrete Tensor axes already retain their distinct values.
+    Ty.TyNat(_) => return Ok(ir.Ty.Int),
     Ty.TyOther(n) if n.to_int().is_some() => return Ok(ir.Ty.Int),
     Ty.TyUnit => return Ok(ir.Ty.Unit),
     Ty.TyBool => return Ok(ir.Ty.Bool),
@@ -316,7 +317,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
       for a in args[1..<args.len()] {
         // Core has no symbolic axes. A record or an enum is declared once
         // for all of its arguments, so its fields cannot depend on a Nat.
-        match types.show(a).to_int() {
+        match types.nat_value(a) {
           Some(n) => { axes = axes.push(n) },
           None => return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core " + types.show(t))),
         }

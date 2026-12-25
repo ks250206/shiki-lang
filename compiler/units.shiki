@@ -102,12 +102,56 @@ pub fn power(a: String, n: Int) -> String {
   canonical(powers(a).iter().map(fn(x: Int) { x * n }).collect())
 }
 
-pub fn quantity(dim: String) -> Ty { Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyOther(dim)]) }
+pub fn dimension(name: String) -> types.Dim {
+  let v = powers(name)
+  let scale = match name {
+    "Kelvin" => types.TempScale.Kelvin,
+    "Celsius" => types.TempScale.Celsius,
+    "Fahrenheit" => types.TempScale.Fahrenheit,
+    _ => types.TempScale.Linear,
+  }
+  types.Dim { name, kg: v[0], m: v[1], s: v[2], a: v[3], k: v[4], mol: v[5], cd: v[6], scale }
+}
+
+fn same_exponents(a: types.Dim, b: types.Dim) -> Bool {
+  a.kg == b.kg && a.m == b.m && a.s == b.s && a.a == b.a && a.k == b.k && a.mol == b.mol && a.cd == b.cd
+}
+
+pub fn combine_dim(a: types.Dim, op: String, b: types.Dim) -> Option[types.Dim] {
+  let sign = if op == "*" { 1 } else { -1 }
+  let v = [
+    a.kg + sign * b.kg,
+    a.m + sign * b.m,
+    a.s + sign * b.s,
+    a.a + sign * b.a,
+    a.k + sign * b.k,
+    a.mol + sign * b.mol,
+    a.cd + sign * b.cd,
+  ]
+  let name = canonical(v)
+  if name == "" { None } else {
+    Some(types.Dim { name, kg: v[0], m: v[1], s: v[2], a: v[3], k: v[4], mol: v[5], cd: v[6], scale: types.TempScale.Linear })
+  }
+}
+
+pub fn quantity(dim: String) -> Ty { Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(dimension(dim))]) }
+pub fn quantity_dim(d: types.Dim) -> Ty { Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(d)]) }
 pub fn complex(t: Ty) -> Ty { Ty.TyNamed("Complex", [t]) }
-pub fn dim(t: Ty) -> String {
+pub fn dim_of(t: Ty) -> Option[types.Dim] {
   match t {
-    Ty.TyNamed("Quantity", args) if args.len() == 2 => match args[1] { Ty.TyOther(d) => d, _ => "" },
-    _ => "",
+    Ty.TyNamed("Quantity", args) if args.len() == 2 => match args[1] {
+      Ty.TyDim(d) => Some(d),
+      Ty.TyOther(d) => Some(dimension(d)),
+      _ => None,
+    },
+    _ => None,
+  }
+}
+
+pub fn dim(t: Ty) -> String {
+  match dim_of(t) {
+    Some(d) => d.name,
+    None => "",
   }
 }
 
@@ -118,24 +162,28 @@ pub fn is_complex(t: Ty) -> Bool {
 fn component(t: Ty) -> Ty { if is_complex(t) { types.parts(t)[0] } else { t } }
 
 pub fn arithmetic(a: Ty, op: String, b: Ty) -> Result[Option[Ty], String] {
-  let x = dim(component(a))
-  let y = dim(component(b))
+  let dx = dim_of(component(a))
+  let dy = dim_of(component(b))
+  let x = match dx { Some(d) => d.name, None => "" }
+  let y = match dy { Some(d) => d.name, None => "" }
   let ca = is_complex(a)
   let cb = is_complex(b)
   if !ca && !cb && x != "" && y != "" && (op == "+" || op == "-") {
-    if absolute(x) && absolute(y) {
+    let lx = dx.unwrap()
+    let ry = dy.unwrap()
+    if lx.scale != types.TempScale.Linear && ry.scale != types.TempScale.Linear {
       if op == "+" {
         return Err("cannot add two temperatures (" + x + " + " + y + "); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit")
       }
       return Ok(Some(quantity("DeltaKelvin")))
     }
-    if x == "DeltaKelvin" && absolute(y) && op == "-" {
+    if x == "DeltaKelvin" && ry.scale != types.TempScale.Linear && op == "-" {
       return Err("cannot subtract a temperature from a temperature difference (DeltaKelvin - " + y + "); write temperature - difference")
     }
-    if x != y && powers(x) != powers(y) {
+    if x != y && !same_exponents(lx, ry) {
       return Err("incompatible quantities: " + x + " " + op + " " + y)
     }
-    return Ok(Some(if absolute(y) { b } else { a }))
+    return Ok(Some(if ry.scale != types.TempScale.Linear { b } else { a }))
   }
   if op == "*" || op == "/" {
     if b == Ty.TyF64 && (ca || x != "") {
@@ -148,11 +196,13 @@ pub fn arithmetic(a: Ty, op: String, b: Ty) -> Result[Option[Ty], String] {
       if x == "" && y == "" {
         return Ok(Some(complex(Ty.TyF64)))
       }
-      let d = combine(x, op, y)
-      if d == "" {
-        return Err("dimension exponent overflow")
+      let lx = match dx { Some(d) => d, None => dimension("One") }
+      let ry = match dy { Some(d) => d, None => dimension("One") }
+      let d = match combine_dim(lx, op, ry) {
+        Some(d) => d,
+        None => return Err("dimension exponent overflow"),
       }
-      return Ok(Some(if ca || cb { complex(quantity(d)) } else { quantity(d) }))
+      return Ok(Some(if ca || cb { complex(quantity_dim(d)) } else { quantity_dim(d) }))
     }
   }
   Ok(None)

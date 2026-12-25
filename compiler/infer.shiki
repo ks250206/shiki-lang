@@ -138,27 +138,27 @@ fn unify_in(st: St, expected: Ty, actual: Ty, s: Span, nested: Bool) -> Result[S
       for i in 0..<xs.len() { st = unify_in(st, xs[i], ys[i], s, true)? }
       return Ok(st)
     },
-    (Ty.TyDyn(name), Ty.TyDyn(other)) => {
-      let need = name.split(" + ")
-      let have = other.split(" + ")
-      if need[1..<need.len()].iter().all(fn(b: String) { have.contains(b) }) {
-        if need[0] == have[0] {
+    (Ty.TyDyn(need), Ty.TyDyn(have)) => {
+      if (!need.send || have.send) && (!need.sync || have.sync) {
+        if need.name == have.name {
           return Ok(st)
         }
-        if !nested && provides(st, Ty.TyDyn(have[0]), need[0]) {
-          return Ok(coercion(st, s, Ty.TyDyn(other), Ty.TyDyn(name)))
+        if !nested && provides(st, types.dyn_trait(have.name, false, false), need.name) {
+          return Ok(coercion(st, s, Ty.TyDyn(have), Ty.TyDyn(need)))
         }
       }
     },
-    (Ty.TyDyn(name), t) if t != Ty.TyNever && !types.has_var(t) => {
-      let bounds = name.split(" + ")
-      for i in 0..<bounds.len() {
-        let ok = if i == 0 { implemented(st, t, bounds[i]) } else { transferable(st, t, bounds[i], [], false) }
-        if !ok {
-          return Err(fail(st, s, "SHK-T007", types.show(t) + " does not implement " + bounds[i]))
-        }
+    (Ty.TyDyn(need), t) if t != Ty.TyNever && !types.has_var(t) => {
+      if !implemented(st, t, need.name) {
+        return Err(fail(st, s, "SHK-T007", types.show(t) + " does not implement " + need.name))
       }
-      return Ok(if nested { st } else { coercion(st, s, t, Ty.TyDyn(name)) })
+      if need.send && !transferable(st, t, "Send", [], false) {
+        return Err(fail(st, s, "SHK-T007", types.show(t) + " does not implement Send"))
+      }
+      if need.sync && !transferable(st, t, "Sync", [], false) {
+        return Err(fail(st, s, "SHK-T007", types.show(t) + " does not implement Sync"))
+      }
+      return Ok(if nested { st } else { coercion(st, s, t, Ty.TyDyn(need)) })
     },
     _ => (),
   }
@@ -280,11 +280,10 @@ fn directed(st: St, id: Int) -> Bool {
 
 // The parameter and the name of an associated type such as `T.Error`.
 fn item_of(t: Ty, generics: Array[String]) -> Option[(Int, String)] {
-  if let Ty.TyOther(path) = t {
-    if let Some((owner, item)) = path.split_once(".") {
-      for i in 0..<generics.len() { if generics[i] == owner {
+  if let Ty.TyProj(owner, item) = t {
+    for i in 0..<generics.len() {
+      if generics[i] == owner {
         return Some((i, item))
-      }
       }
     }
   }
@@ -321,7 +320,7 @@ fn item_result(st: St, sig: FnSig, actuals: Array[Ty], result: Ty, hint: Option[
           if b.param.text != sig.generics[i] || found != t || types.has_var(actual) { continue }
           let interface = resolve.canonical(st.g, sig.home, resolve.head(b.bound))
           found = if interface == "Parse" && item == "Error" { parse_error(st, actual)? } else { projection(st, actual, interface, item)? }
-          if let Ty.TyOther(_) = found {
+          if let Ty.TyProj(_, _) = found {
             if !matches_generic(actual) { found = t }
           }
         }
@@ -938,6 +937,13 @@ fn name_hint(st: St, target: String) -> String {
 }
 
 fn unknown_name(st: St, n: Name) -> Problem {
+  if !n.text.contains(".") && !n.text.contains("::") {
+    if let Some(q) = resolve.type_name(st.g, st.m, n.text) {
+      if q.contains(".") {
+        return fail(st, n.span, "SHK-N001", "unknown name '" + q + "'")
+      }
+    }
+  }
   let base = unknown(st, n)
   if n.text.contains(".") || n.text.contains("::") {
     return base
@@ -2324,11 +2330,9 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
                   _ => (),
                 }
               }
-              if result == Ty.TyOther(b.param.text + ".Output") && types.is_numeric(actual) { result = actual }
-              if let Ty.TyOther(path) = result {
-                if let Some((owner, item)) = path.split_once(".") {
-                  if owner == b.param.text { result = projection(st, actual, name, item)? }
-                }
+              if result == Ty.TyProj(b.param.text, "Output") && types.is_numeric(actual) { result = actual }
+              if let Ty.TyProj(owner, item) = result {
+                if owner == b.param.text { result = projection(st, actual, name, item)? }
               }
               let fixed = match actual {
                 Ty.TyFixed(w) => !s.asynchronous && (["Add", "Sub", "Mul", "Div", "Rem"].contains(name) || name == "Neg" && w.starts_with("I")),
@@ -2733,14 +2737,14 @@ fn projection(st: St, t: Ty, interface: String, item: String) -> Result[Ty, Prob
       }
     },
   }
-  Ok(Ty.TyOther(types.show(t) + "." + item))
+  Ok(Ty.TyProj(types.show(t), item))
 }
 
 // `text.parse[T]()` fails with the `Error` of the Parse impl of `T`.
 fn parse_error(st: St, target: Ty) -> Result[Ty, Problem] {
   match target {
     Ty.TyParam(_) => projection(st, target, "Parse", "Error"),
-    Ty.TyNamed(_, _) => match projection(st, target, "Parse", "Error")? { Ty.TyOther(_) => Ok(Ty.TyString), t => Ok(t) },
+    Ty.TyNamed(_, _) => match projection(st, target, "Parse", "Error")? { Ty.TyProj(_, _) => Ok(Ty.TyString), t => Ok(t) },
     _ => Ok(Ty.TyString),
   }
 }
@@ -3025,7 +3029,11 @@ fn provides(st: St, t: Ty, interface: String) -> Bool {
 fn candidates(st: St, t: Ty) -> Array[String] {
   let mut names: Array[String] = []
   match t {
-    Ty.TyDyn(n) => { names = n.split(" + ") },
+    Ty.TyDyn(r) => {
+      names = [r.name]
+      if r.send { names = names.push("Send") }
+      if r.sync { names = names.push("Sync") }
+    },
     Ty.TyParam(n) => {
       for b in st.bounds { if b.param.text == n { names = names.push(resolve.canonical(st.g, st.m, resolve.head(b.bound))) } }
     },
@@ -3156,9 +3164,9 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
   let bound = if marker == "Task" { "Send" } else { marker }
   match t {
     Ty.TyParam(_) => return marker == "Reusable" || template || provides(st, t, bound),
-    Ty.TyDyn(name) => return marker == "Reusable" || name.split(" + ").contains(bound),
+    Ty.TyDyn(r) => return marker == "Reusable" || r.name == bound || types.trait_has_marker(r, bound),
     Ty.TyFn(_, _, row) if marker == "Task" && row.callback => return true,
-    Ty.TyVar(_) | Ty.TyDeque(_) | Ty.TyHeap(_) | Ty.TyIter(_) | Ty.TySlice(_) | Ty.TyStrView | Ty.TyFn(_, _, _) | Ty.TyCell(_) | Ty.TyOther(_) => return false,
+    Ty.TyVar(_) | Ty.TyDeque(_) | Ty.TyHeap(_) | Ty.TyIter(_) | Ty.TySlice(_) | Ty.TyStrView | Ty.TyFn(_, _, _) | Ty.TyCell(_) | Ty.TyNat(_) | Ty.TyDim(_) | Ty.TyProj(_, _) | Ty.TyOther(_) => return false,
     Ty.TyNamed(q, args) => {
       // Numeric and tensor metadata are static. Sized collections and
       // Soa transfer only their elements, never their dimension arguments.
@@ -3502,7 +3510,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       let mut axes = [types.parts(t)[0]]
       for axis in st.arena[args[0]].children {
         match kind_of(st, axis) {
-          Some(ExprKind.Lit(lexer.Literal.Int(k))) => { axes = axes.push(Ty.TyOther(k.to_string())) },
+          Some(ExprKind.Lit(lexer.Literal.Int(k))) => { axes = axes.push(Ty.TyNat(k)) },
           _ => return Err(error),
         }
       }
@@ -4021,8 +4029,9 @@ fn array(st: St, items: Array[Int], hint: Option[Ty], site: Span) -> Out {
       let item = tensor.row(t)
       let mut st = st
       match axes[1] {
-        Ty.TyVar(_) => { st = unify_at(st, axes[1], Ty.TyOther(items.len().to_string()), site)? },
+        Ty.TyVar(_) => { st = unify_at(st, axes[1], Ty.TyNat(items.len()), site)? },
         Ty.TyParam(_) => return Err(fail(st, site, "SHK-T009", "an array literal has a known length, but " + types.show(t) + " has a symbolic one")),
+        Ty.TyNat(n) if n == items.len() => (),
         _ if types.show(axes[1]) != items.len().to_string() => return Err(fail(st, site, "SHK-T009", format("expected {} items for {}, found {}", types.show(axes[1]), types.show(t), items.len()))),
         _ => (),
       }
@@ -4115,7 +4124,7 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
   }
   if !negatable && provides(st, t, "Neg") {
     let result = projection(st, t, "Neg", "Output")?
-    let derived = !matches_generic(t) && result == Ty.TyOther(types.show(t) + ".Output")
+    let derived = !matches_generic(t) && result == Ty.TyProj(types.show(t), "Output")
     return Ok((witness(st, t, e.span.end), if derived { t } else { result }))
   }
   if !negatable {
@@ -4586,9 +4595,9 @@ fn widest(st: St, ts: Array[Ty]) -> Ty {
   let mut objects: Array[Ty] = []
   for t in ts {
     match res(st, t) {
-      Ty.TyDyn(n) => {
-        if !heads.contains(n.split(" + ")[0]) { heads = heads.push(n.split(" + ")[0]) }
-        objects = objects.push(Ty.TyDyn(n))
+      Ty.TyDyn(r) => {
+        if !heads.contains(r.name) { heads = heads.push(r.name) }
+        objects = objects.push(Ty.TyDyn(r))
       },
       Ty.TyNever => (),
       _ => return Ty.TyNever,
@@ -4599,10 +4608,10 @@ fn widest(st: St, ts: Array[Ty]) -> Ty {
   }
   for o in objects {
     let head = match o {
-      Ty.TyDyn(n) => n.split(" + ")[0],
+      Ty.TyDyn(r) => r.name,
       _ => "",
     }
-    if heads.iter().all(fn(h: String) { h == head || provides(st, Ty.TyDyn(h), head) }) {
+    if heads.iter().all(fn(h: String) { h == head || provides(st, types.dyn_trait(h, false, false), head) }) {
       return o
     }
   }
@@ -5472,9 +5481,7 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
   let (st, owner) = if args.is_empty() {
     record_instance(st, q)
   } else {
-    let mut lowered: Array[Ty] = []
-    for a in args { lowered = lowered.push(resolve.lower(st.g, st.m, st.generics, a)?) }
-    (st, Ty.TyNamed(q, lowered))
+    (st, resolve.lower(st.g, st.m, st.generics, TypeExpr { span: n.span, kind: TypeKind.Named(n, args) })?)
   }
   let mut st = st
   if let Ty.TyNamed(_, actual) = owner {
@@ -6188,13 +6195,13 @@ fn block(st: St, c: Array[Int], hint: Option[Ty], s: Span) -> Out {
     None => (st, Ty.TyUnit),
   }
   let st = leave(st, base)
-  if let Some(Ty.TyDyn(name)) = hint {
+  if let Some(Ty.TyDyn(target)) = hint {
     if !diverges && result != Ty.TyNever {
-      let t = Ty.TyDyn(name)
+      let t = Ty.TyDyn(target)
       // Concrete values enter the object at the tail expression. A
       // mismatch between two object types belongs to the whole block.
       let site = match (res(st, result), tail) {
-        (Ty.TyDyn(other), _) if other.split(" + ")[0] == name.split(" + ")[0] || !provides(st, Ty.TyDyn(other), name.split(" + ")[0]) => s,
+        (Ty.TyDyn(other), _) if other.name == target.name || !provides(st, types.dyn_trait(other.name, false, false), target.name) => s,
         (_, Some(id)) => st.arena[id].span,
         _ => s,
       }

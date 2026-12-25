@@ -4734,10 +4734,10 @@ pub struct Import {
 fn compute_section(section: String, names: Array[String]) -> Result[ir.Program, resolve.Problem] {
   let modules = resolve.load([("@", compute_host.source(section))])?
   let p = hir.portable_wasm(infer.check(resolve.globals(modules)?)?, false, features.none())?
-  let mut jobs: Array[mono.Job] = []
+  let mut jobs = mono.empty()
   for name in names {
     for i in 0..<p.roots {
-      if p.functions[i].function.signature.name.text == name { jobs = jobs.push(mono.Job { rows: [], declaration: None, lifted: None, source: i, args: [] }) }
+      if p.functions[i].function.signature.name.text == name { jobs = mono.push(jobs, mono.Job { rows: [], declaration: None, lifted: None, source: i, args: [] }) }
     }
   }
   lower.instances(p, jobs)

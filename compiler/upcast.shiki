@@ -6,7 +6,8 @@ import infer
 import lexer
 import origin
 import resolve
-import types.{Ty}
+import types
+import types.{Ty, TraitRef}
 
 // Reify a checked projection using ordinary implementations. The source
 // object stays intact and each target slot calls the corresponding method
@@ -57,15 +58,12 @@ fn spell(c: infer.Checked, s: Scope, q: String) -> (Scope, String) {
   (s, q)
 }
 
-fn spell_dyn(c: infer.Checked, s: Scope, bounds: String) -> (Scope, String) {
-  let mut scope = s
-  let mut out: Array[String] = []
-  for b in bounds.split(" + ") {
-    let (next, text) = spell(c, scope, b)
-    scope = next
-    out = out.push(text)
-  }
-  (scope, out.join(" + "))
+fn spell_dyn(c: infer.Checked, s: Scope, r: TraitRef) -> (Scope, String) {
+  let (scope, head) = spell(c, s, r.name)
+  let mut out = head
+  if r.send { out += " + Send" }
+  if r.sync { out += " + Sync" }
+  (scope, out)
 }
 
 fn written(t: TypeExpr) -> Array[Name] {
@@ -169,13 +167,13 @@ fn forward(c: infer.Checked, s: Scope, home: Int, src: lexer.Source, method: Pro
   (scope, signature + " { " + call + " }\n")
 }
 
-fn adapter(c: infer.Checked, files: Array[(String, String)], s: Scope, name: String, from: String, to: String) -> (Scope, String) {
+fn adapter(c: infer.Checked, files: Array[(String, String)], s: Scope, name: String, from: TraitRef, to: TraitRef) -> (Scope, String) {
   let (scope, source) = spell_dyn(c, s, from)
   let (scope, target) = spell_dyn(c, scope, to)
   let mut scope = scope
   let mut code = "\nstruct " + name + " { inner: dyn " + source + " }\n"
-  let available = family(c, from.split(" + ")[0])
-  for (q, home, tr) in family(c, to.split(" + ")[0]) {
+  let available = family(c, from.name)
+  for (q, home, tr) in family(c, to.name) {
     let src = lexer.source_of(files[c.g.modules[home].file].1)
     let (next, interface) = spell(c, scope, q)
     scope = next
@@ -239,6 +237,33 @@ fn import_site(source: String) -> Int {
   at
 }
 
+// Fast typed check: whether any coercion projects one `dyn` trait object to another.
+pub fn needs(c: infer.Checked) -> Bool {
+  for (_, (_, a, b)) in c.coercions.iter() {
+    match (a, b) {
+      (Ty.TyDyn(_), Ty.TyDyn(_)) => return true,
+      _ => (),
+    }
+  }
+  false
+}
+
+// Rewrite only the files that actually contain `dyn -> dyn` upcast coercions.
+pub fn changed(c: infer.Checked, files: Array[(String, String)]) -> Map[Int, String] {
+  let mut targets: Set[Int] = Set.new()
+  for (_, (site, a, b)) in c.coercions.iter() {
+    match (a, b) {
+      (Ty.TyDyn(_), Ty.TyDyn(_)) => { targets = targets.insert(site.file) },
+      _ => (),
+    }
+  }
+  let mut out: Map[Int, String] = Map.new()
+  for i in 0..<files.len() {
+    if targets.contains(i) { out = out.insert(i, elaborate(c, files, i)) }
+  }
+  out
+}
+
 // The result carries the marks of `origin`.
 pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) -> String {
   let source = files[file].1
@@ -262,7 +287,7 @@ pub fn elaborate(c: infer.Checked, files: Array[(String, String)], file: Int) ->
     if site.file != file { continue }
     match (a, b) {
       (Ty.TyDyn(from), Ty.TyDyn(to)) => {
-        let pair = from + ">" + to
+        let pair = types.show_trait_ref(from) + ">" + types.show_trait_ref(to)
         if !names.contains_key(pair) {
           let name = prefix + names.len().to_string()
           names = names.insert(pair, name)

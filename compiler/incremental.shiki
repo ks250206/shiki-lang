@@ -105,68 +105,148 @@ fn declarations(g: resolve.Globals) -> Declarations {
   Declarations { items, indices }
 }
 
-// Prefix syntax preserves TyParam vs TyNamed, the opaque TyOther spelling,
-// effect-row tails and callback bits that the diagnostic printer can lose.
+// Bump schema version whenever the serialized type/table layout changes so
+// older cache entries are never mis-decoded.
+pub const CACHE_SCHEMA_VERSION: String = "v2"
+const TABLE_HEADER: String = "shk-tbl-v2"
+
+// Prefix syntax preserves TyParam vs TyNamed, structured Nat/Dim/Proj/TraitRef,
+// residual TyOther spelling, effect-row tails and callback bits that the
+// diagnostic printer can lose.
 fn encode(t: Ty) -> String {
   match t {
     Ty.TyUnit => "u", Ty.TyNever => "n", Ty.TyInt => "i", Ty.TyBool => "b",
     Ty.TyF64 => "f", Ty.TyChar => "c", Ty.TyString => "s", Ty.TyStrView => "v",
     Ty.TyParam(n) => "p\0" + n, Ty.TyFixed(n) => "w\0" + n, Ty.TyNarrow(n) => "r\0" + n,
-    Ty.TyVar(n) => "x\0" + n.to_string(), Ty.TyOther(n) => "o\0" + n, Ty.TyDyn(n) => "d\0" + n,
+    Ty.TyVar(n) => "x\0" + n.to_string(),
+    Ty.TyNat(n) => "N\0" + n.to_string(),
+    Ty.TyDim(d) => ["D", d.name, d.kg.to_string(), d.m.to_string(), d.s.to_string(), d.a.to_string(), d.k.to_string(), d.mol.to_string(), d.cd.to_string(), ty.temp_scale_code(d.scale)].join("\0"),
+    Ty.TyProj(owner, item) => "P\0" + owner + "\0" + item,
+    Ty.TyDyn(r) => ["T", r.name, r.send.to_string(), r.sync.to_string()].join("\0"),
+    Ty.TyOther(n) => "o\0" + n,
     Ty.TyNamed(n, args) => ["a", n, args.len().to_string()].concat(args.iter().map(encode).collect()).join("\0"),
     Ty.TyFn(args, result, row) => ["F", row.callback.to_string(), row.tail.unwrap_or(""), row.labels.join(","), args.len().to_string()].concat(args.iter().map(encode).collect()).push(encode(result)).join("\0"),
     _ => ty.head(t) + "\0" + ty.parts(t).iter().map(encode).collect().join("\0"),
   }
 }
 
-fn decode(xs: Array[String], at: Int) -> (Ty, Int) {
+fn parse_bool(text: String) -> Option[Bool] {
+  match text {
+    "true" => Some(true),
+    "false" => Some(false),
+    _ => None,
+  }
+}
+
+fn decode(xs: Array[String], at: Int) -> Option[(Ty, Int)] {
+  if at < 0 || at >= xs.len() {
+    return None
+  }
   let tag = xs[at]
   let i = at + 1
-  let leaf = match tag {
-    "u" => Ty.TyUnit, "n" => Ty.TyNever, "i" => Ty.TyInt, "b" => Ty.TyBool,
-    "f" => Ty.TyF64, "c" => Ty.TyChar, "s" => Ty.TyString, "v" => Ty.TyStrView,
-    "p" => return (Ty.TyParam(xs[i]), i + 1), "w" => return (Ty.TyFixed(xs[i]), i + 1),
-    "r" => return (Ty.TyNarrow(xs[i]), i + 1), "x" => return (Ty.TyVar(xs[i].to_int().unwrap()), i + 1),
-    "o" => return (Ty.TyOther(xs[i]), i + 1), "d" => return (Ty.TyDyn(xs[i]), i + 1),
+  match tag {
+    "u" => Some((Ty.TyUnit, i)),
+    "n" => Some((Ty.TyNever, i)),
+    "i" => Some((Ty.TyInt, i)),
+    "b" => Some((Ty.TyBool, i)),
+    "f" => Some((Ty.TyF64, i)),
+    "c" => Some((Ty.TyChar, i)),
+    "s" => Some((Ty.TyString, i)),
+    "v" => Some((Ty.TyStrView, i)),
+    "p" => if i < xs.len() { Some((Ty.TyParam(xs[i]), i + 1)) } else { None },
+    "w" => if i < xs.len() { Some((Ty.TyFixed(xs[i]), i + 1)) } else { None },
+    "r" => if i < xs.len() { Some((Ty.TyNarrow(xs[i]), i + 1)) } else { None },
+    "x" => {
+      if i >= xs.len() {
+        return None
+      }
+      Some((Ty.TyVar(xs[i].to_int()?), i + 1))
+    },
+    "N" => {
+      if i >= xs.len() {
+        return None
+      }
+      Some((Ty.TyNat(xs[i].to_int()?), i + 1))
+    },
+    "D" => {
+      if i + 9 > xs.len() {
+        return None
+      }
+      let kg = xs[i + 1].to_int()?
+      let m = xs[i + 2].to_int()?
+      let s = xs[i + 3].to_int()?
+      let a = xs[i + 4].to_int()?
+      let k = xs[i + 5].to_int()?
+      let mol = xs[i + 6].to_int()?
+      let cd = xs[i + 7].to_int()?
+      let scale = ty.parse_temp_scale(xs[i + 8])?
+      Some((Ty.TyDim(ty.Dim { name: xs[i], kg, m, s, a, k, mol, cd, scale }), i + 9))
+    },
+    "P" => if i + 2 <= xs.len() { Some((Ty.TyProj(xs[i], xs[i + 1]), i + 2)) } else { None },
+    "T" => {
+      if i + 3 > xs.len() {
+        return None
+      }
+      let send = parse_bool(xs[i + 1])?
+      let sync = parse_bool(xs[i + 2])?
+      Some((ty.dyn_trait(xs[i], send, sync), i + 3))
+    },
+    "o" => if i < xs.len() { Some((Ty.TyOther(xs[i]), i + 1)) } else { None },
     "F" | "a" => {
       let mut pos = i + if tag == "F" { 3 } else { 1 }
-      let count = xs[pos].to_int().unwrap()
+      if pos >= xs.len() {
+        return None
+      }
+      let count = xs[pos].to_int()?
+      if count < 0 {
+        return None
+      }
       pos += 1
       let mut args: Array[Ty] = []
       for _ in 0..<count {
-        let (arg, end) = decode(xs, pos)
+        let (arg, end) = decode(xs, pos)?
         args = args.push(arg)
         pos = end
       }
       if tag == "a" {
-        return (Ty.TyNamed(xs[i], args), pos)
+        return Some((Ty.TyNamed(xs[i], args), pos))
       }
-      let (result, end) = decode(xs, pos)
-      let row = ty.Row { callback: xs[i] == "true", tail: if xs[i + 1] == "" { None } else { Some(xs[i + 1]) }, labels: if xs[i + 2] == "" { [] } else { xs[i + 2].split(",") } }
-      return (Ty.TyFn(args, result, row), end)
+      let callback = parse_bool(xs[i])?
+      let (result, end) = decode(xs, pos)?
+      let row = ty.Row {
+        callback,
+        tail: if xs[i + 1] == "" { None } else { Some(xs[i + 1]) },
+        labels: if xs[i + 2] == "" { [] } else { xs[i + 2].split(",") },
+      }
+      Some((Ty.TyFn(args, result, row), end))
     },
-    _ => {
-      let (a, next) = decode(xs, i)
+    "Array" | "Set" | "Deque" | "BinaryHeap" | "Slice" | "Iterator" | "Option" | "EnumSet" | "Cell" => {
+      let (a, next) = decode(xs, i)?
       let unary = match tag {
         "Array" => Ty.TyArray(a), "Set" => Ty.TySet(a), "Deque" => Ty.TyDeque(a),
         "BinaryHeap" => Ty.TyHeap(a), "Slice" => Ty.TySlice(a), "Iterator" => Ty.TyIter(a),
-        "Option" => Ty.TyOption(a), "EnumSet" => Ty.TyEnumSet(a), "Cell" => Ty.TyCell(a),
-        _ => {
-          let (b, end) = decode(xs, next)
-          let t = match tag { "Map" => Ty.TyMap(a, b), "Result" => Ty.TyResult(a, b), _ => Ty.TyEnumMap(a, b), }
-          return (t, end)
-        },
+        "Option" => Ty.TyOption(a), "EnumSet" => Ty.TyEnumSet(a), _ => Ty.TyCell(a),
       }
-      return (unary, next)
+      Some((unary, next))
     },
+    "Map" | "Result" | "EnumMap" => {
+      let (a, next) = decode(xs, i)?
+      let (b, end) = decode(xs, next)?
+      let binary = match tag {
+        "Map" => Ty.TyMap(a, b),
+        "Result" => Ty.TyResult(a, b),
+        _ => Ty.TyEnumMap(a, b),
+      }
+      Some((binary, end))
+    },
+    _ => None,
   }
-  (leaf, i)
 }
 
 struct Tables { defs: Array[(Loc, Loc)], types: Array[(Loc, Ty)] }
 
 fn pack(t: Tables, d: Declarations) -> String {
-  let mut parts = [t.defs.len().to_string()]
+  let mut parts = [TABLE_HEADER, t.defs.len().to_string()]
   for (site, target) in t.defs {
     parts = parts.push(site.start.to_string()).push(site.end.to_string())
     if site.file == target.file {
@@ -182,25 +262,44 @@ fn pack(t: Tables, d: Declarations) -> String {
   parts.join("\0")
 }
 
-fn unpack(file: Int, data: String, d: Declarations) -> Tables {
+fn unpack(file: Int, data: String, d: Declarations) -> Option[Tables] {
   let xs = data.split("\0")
+  if xs.len() < 2 || xs[0] != TABLE_HEADER {
+    return None
+  }
   let mut defs: Array[(Loc, Loc)] = []
   let mut types: Array[(Loc, Ty)] = []
-  let mut i = 1
-  for _ in 0..<xs[0].to_int().unwrap() {
-    let site = Loc { file, start: xs[i].to_int().unwrap(), end: xs[i + 1].to_int().unwrap() }
-    let last = xs[i + 3].to_int().unwrap()
-    let target = if xs[i + 2] == "ref" { d.items[last] } else { Loc { file, start: xs[i + 2].to_int().unwrap(), end: last } }
-    defs = defs.push((site, target))
+  let mut i = 2
+  let def_count = xs[1].to_int()?
+  if def_count < 0 || def_count > (xs.len() - i) / 4 {
+    return None
+  }
+  for _ in 0..<def_count {
+    let start = xs[i].to_int()?
+    let end = xs[i + 1].to_int()?
+    let last = xs[i + 3].to_int()?
+    let target = if xs[i + 2] == "ref" {
+      if last < 0 || last >= d.items.len() {
+        return None
+      }
+      d.items[last]
+    } else {
+      Loc { file, start: xs[i + 2].to_int()?, end: last }
+    }
+    defs = defs.push((Loc { file, start, end }, target))
     i += 4
   }
   while i < xs.len() {
-    let site = Loc { file, start: xs[i].to_int().unwrap(), end: xs[i + 1].to_int().unwrap() }
-    let (t, end) = decode(xs, i + 2)
-    types = types.push((site, t))
-    i = end
+    if i + 2 >= xs.len() {
+      return None
+    }
+    let start = xs[i].to_int()?
+    let end = xs[i + 1].to_int()?
+    let (t, next) = decode(xs, i + 2)?
+    types = types.push((Loc { file, start, end }, t))
+    i = next
   }
-  Tables { defs, types }
+  Some(Tables { defs, types })
 }
 
 // Specialized objects have a different coordinate system. Use the mapped
@@ -222,7 +321,7 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
   }
   // Global impl and method search can see modules outside the immediate
   // imports. Hash the ordered interface closure, including module identities.
-  let mut parts = ["key", "interfaces", scope]
+  let mut parts = ["key", "interfaces", CACHE_SCHEMA_VERSION, scope]
   for m in g.modules {
     let (name, source) = sources[m.file]
     if name.split("\0")[0] != m.path {
@@ -242,12 +341,12 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
   let mut saved: Array[String] = []
   let mut hits: Set[Int] = Set.new()
   for m in g.modules {
-    let key = await request(["key", "tables", context, m.path, sources[m.file].1])
+    let key = await request(["key", "tables", CACHE_SCHEMA_VERSION, context, m.path, sources[m.file].1])
     if key == "" {
       return infer.check(g)
     }
     let data = await read("module " + m.path, key)
-    if data != "" { hits = hits.insert(m.file) }
+    if data.starts_with(TABLE_HEADER + "\0") { hits = hits.insert(m.file) }
     keys = keys.push(key)
     saved = saved.push(data)
   }
@@ -270,7 +369,10 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
   for m in g.modules {
     let i = m.file
     if hits.contains(i) {
-      let restored = unpack(i, saved[i], d)
+      let restored = match unpack(i, saved[i], d) {
+        Some(t) => t,
+        None => return infer.check(g),
+      }
       defs = defs.concat(restored.defs)
       types = types.concat(restored.types)
     } else {
@@ -288,4 +390,59 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
     }
   }
   Ok(infer.Checked { defs, types, ..fresh })
+}
+
+@test
+fn cache_v2_roundtrips_structured_types_and_rejects_v1() {
+  let dim = ty.Dim { name: "MeterPerSecond", kg: 0, m: 1, s: -1, a: 0, k: 0, mol: 0, cd: 0, scale: ty.TempScale.Linear }
+  let celsius = ty.Dim { name: "Celsius", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: ty.TempScale.Celsius }
+  let samples: Array[Ty] = [
+    Ty.TyNat(42),
+    Ty.TyNamed("Tensor", [Ty.TyF64, Ty.TyNat(2), Ty.TyNat(3)]),
+    Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(dim)]),
+    Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(celsius)]),
+    Ty.TyProj("T", "Item"),
+    ty.dyn_trait("geo.Shape", true, false),
+    ty.dyn_trait("Display", true, true),
+    Ty.TyFn([Ty.TyInt], Ty.TyString, ty.Row { labels: ["Console"], tail: Some("e"), callback: true }),
+    Ty.TyOther("?"),
+  ]
+  for sample in samples {
+    let encoded = encode(sample)
+    let xs = encoded.split("\0")
+    let (decoded, end) = decode(xs, 0).unwrap()
+    assert decoded == sample && end == xs.len()
+  }
+  let loc0 = Loc { file: 0, start: 1, end: 5 }
+  let loc1 = Loc { file: 0, start: 6, end: 10 }
+  let decls = Declarations { items: [], indices: Map.new() }
+  let packed = pack(Tables { defs: [(loc0, loc1)], types: [(loc0, samples[0]), (loc1, samples[2])] }, decls)
+  assert packed.starts_with(TABLE_HEADER + "\0")
+  let restored = unpack(0, packed, decls).unwrap()
+  assert restored.defs == [(loc0, loc1)]
+  assert restored.types == [(loc0, samples[0]), (loc1, samples[2])]
+  // Legacy v1 and malformed/truncated v2 cache payloads must return None without panicking.
+  let malformed: Array[String] = [
+    "0\01\05\0o\0Meter",
+    [TABLE_HEADER, "1"].join("\0"),
+    [TABLE_HEADER, "-1"].join("\0"),
+    [TABLE_HEADER, "9223372036854775807"].join("\0"),
+    [TABLE_HEADER, "2305843009213693952"].join("\0"),
+    [TABLE_HEADER, "1", "0", "1", "ref", "0"].join("\0"),
+    [TABLE_HEADER, "1", "0", "1", "ref", "-1"].join("\0"),
+    [TABLE_HEADER, "1", "bad", "1", "0", "1"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "N", "notanint"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "BogusTag", "i", "i"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "D", "Meter", "0", "1", "0", "0", "0", "0", "0", "9"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "D", "Meter", "0", "1"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "T", "Show", "maybe", "false"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "T", "Show", "true", "bogus"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "F", "maybe", "", "", "0", "i"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "a", "Pair", "-1"].join("\0"),
+    [TABLE_HEADER, "0", "1", "5", "P", "T"].join("\0"),
+  ]
+  for bad in malformed {
+    assert unpack(0, bad, decls).is_none()
+  }
 }

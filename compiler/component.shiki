@@ -526,7 +526,7 @@ struct Node {
 struct Plan {
   // WIT-first rows belong to one pair of a Shiki type and a WIT type.
   exact: Bool,
-  jobs: Array[mono.Job],
+  jobs: mono.Queue,
   nodes: Array[Node],
   ids: Map[String, Int],
 }
@@ -710,7 +710,7 @@ fn grant_words(h: Host) -> Array[Int] {
 
 fn is_async(p: hir.Package) -> Set[Int] {
   let mut out: Set[Int] = Set.new()
-  for f in p.functions { if f.asynchronous { out = out.insert(hir.key(hir.span(f.decl.file, f.function.signature.name.span))) } }
+  for f in p.functions { if f.asynchronous { out = out.insert(hir.symbol_id(f.decl.file, f.function.signature.name.span).value) } }
   out
 }
 
@@ -769,7 +769,7 @@ fn qualified(p: hir.Package, program: ir.Program, exports: Array[Crossing]) -> R
       for inst in block.instructions {
         if let ir.Op.Call(ir.Callee.Direct(id), _, _) = inst.op {
           let callee = program.functions[id].signature.item
-          if tasks.contains(hir.key(callee.span)) && !found[id] {
+          if tasks.contains(hir.span_id(callee.span).value) && !found[id] {
             return Err(resolve.Problem { message: "cannot await " + callee.name + " in a component library: " + none + "it", ..hir.reject(inst.result.span, "") })
           }
         }
@@ -794,7 +794,7 @@ fn qualified(p: hir.Package, program: ir.Program, exports: Array[Crossing]) -> R
 // Only the imports in `linked` have a caller. The others leave no trace.
 fn bind(p: hir.Package, text: String, linked: Array[String]) -> Result[(Plan, Array[Crossing], Array[Crossing]), resolve.Problem] {
   let mut rows: Array[Layout] = []
-  let mut plan = Plan { exact: false, nodes: [], ids: Map.new(), jobs: [] }
+  let mut plan = Plan { exact: false, nodes: [], ids: Map.new(), jobs: mono.empty() }
   let mut exports: Array[Crossing] = []
   let mut imports: Array[Crossing] = []
   for line in text.split("\n") {
@@ -835,7 +835,7 @@ fn bind(p: hir.Package, text: String, linked: Array[String]) -> Result[(Plan, Ar
       for name in row[8].split(",") { slots = slots.push(slot(name)) }
     }
     let results = if row[7] == "-" { [] } else { [slot(row[7])] }
-    let crossing = Crossing { source, name: row[2], function, source_function: plan.jobs[function].source, slots, results, size: row[3].to_int().unwrap(), alignment: row[4].to_int().unwrap(), indirect: row[4] != "0", retptr: row[5] == "true", params, result }
+    let crossing = Crossing { source, name: row[2], function, source_function: plan.jobs.items[function].source, slots, results, size: row[3].to_int().unwrap(), alignment: row[4].to_int().unwrap(), indirect: row[4] != "0", retptr: row[5] == "true", params, result }
     if imported { imports = imports.push(crossing) } else { exports = exports.push(crossing) }
   }
   for (k, r) in p.resources.iter().enumerate() {
@@ -1660,7 +1660,7 @@ const SLOT_MARK: Int = 3
 const ENDING: Int = 1
 const MOVED: Int = 2
 
-fn resource(c: Context, start: Extra, p: hir.Package, r: hir.Resource, jobs: Array[mono.Job], intrinsic: Int) -> Result[(Extra, Handle), resolve.Problem] {
+fn resource(c: Context, start: Extra, p: hir.Package, r: hir.Resource, jobs: mono.Queue, intrinsic: Int) -> Result[(Extra, Handle), resolve.Problem] {
   let owner = wasmgc.index_of(c.table, mono.close(p, Ty.TyNamed(r.owner, []), ir.synthetic())?)
   let cell = wasmgc.index_of(c.table, mono.close(p, Ty.TyNamed(r.reference, []), ir.synthetic())?)
   let mut drop = -1

@@ -24,7 +24,9 @@ pub fn construct(text: String) -> Ty {
   let text = match text.split_once("].") { Some((base, _)) => base + "]", None => text }
   let parts = text.substring(7, text.len() - 1).unwrap().split(", ")
   let mut args = [types.named(parts[0], [])]
-  for i in 1..<parts.len() { args = args.push(Ty.TyOther(parts[i])) }
+  for i in 1..<parts.len() {
+    args = args.push(match parts[i].to_int() { Some(n) => Ty.TyNat(n), None => Ty.TyOther(parts[i]) })
+  }
   Ty.TyNamed("Tensor", args)
 }
 
@@ -45,7 +47,7 @@ pub fn matrix(a: Ty, name: String, b: Ty) -> Option[Ty] {
   if y.len() > 3 || y[1] != x[1] {
     return None
   }
-  if x[1] != x[2] && (name == "solve" || types.show(x[1]).to_int().unwrap_or(0) < types.show(x[2]).to_int().unwrap_or(1048577)) {
+  if x[1] != x[2] && (name == "solve" || types.nat_value(x[1]).unwrap_or(0) < types.nat_value(x[2]).unwrap_or(1048577)) {
     return None
   }
   y[1] = x[2]
@@ -62,8 +64,8 @@ pub fn factor(t: Ty, name: String) -> Option[Ty] {
     if name != "svd" {
       return None
     }
-    let m = types.show(a[1]).to_int()?
-    let n = types.show(a[2]).to_int()?
+    let m = types.nat_value(a[1])?
+    let n = types.nat_value(a[2])?
     if m > n { k = a[2] }
   }
   let v = Ty.TyNamed("Tensor", [a[0], k])
