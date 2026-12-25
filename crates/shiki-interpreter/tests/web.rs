@@ -2642,20 +2642,32 @@ async fn ok_handler(req: http.Request) -> Result[http.Response, String] effects 
   http.text(200, "ok:" + req.path)
 }
 
+async fn third_client(answered: Atomic[Int]) -> Result[Int, String] effects { Async, Network } {
+  let status = (await web.request("ADDR", http.get("/3")))?.status
+  await Atomic.store(answered, 1)?
+  Ok(status)
+}
+
+// The waiting client stays connected: one that gave up could still be accepted
+// later, and its lost answer would count as a failed request.
+async fn free_a_slot(client: HttpClient, answered: Atomic[Int]) -> Result[Int, String] effects { Async, Clock, Network } {
+  (await Task.sleep(300))?
+  let early = (await Atomic.load(answered))?
+  (await Http.disconnect(client))?
+  Ok(early)
+}
+
 async fn conn_limit_client() -> Result[Unit, String] effects { Async, Clock, Network } {
   let c1 = (await Http.connect("ADDR"))?
-  let r1 = (await web.send(c1, http.get("/1")))?
-  assert r1.status == 200
+  assert (await web.send(c1, http.get("/1")))?.status == 200
   let c2 = (await Http.connect("ADDR"))?
-  let r2 = (await web.send(c2, http.get("/2")))?
-  assert r2.status == 200
-  // 3rd concurrent connection cannot be served while c1 & c2 stay open.
-  let blocked = await Task.timeout(300, web.request("ADDR", http.get("/3")))
-  assert blocked.is_err()
-  // Disconnect c1 -> frees a connection slot -> 3rd client succeeds!
-  (await Http.disconnect(c1))?
-  let r3 = (await web.request("ADDR", http.get("/3")))?
-  assert r3.status == 200
+  assert (await web.send(c2, http.get("/2")))?.status == 200
+  // A 3rd connection is not served while c1 and c2 stay open, and is once
+  // c1 disconnects.
+  let answered = (await Atomic.new(0))?
+  let third = await Task.join(third_client(answered), free_a_slot(c1, answered))
+  assert third[0]? == 200
+  assert third[1]? == 0
   (await Http.disconnect(c2))?
   Ok(())
 }
@@ -2851,6 +2863,9 @@ import std.web
 
 async fn h2_burst_client() -> Result[Unit, String] effects { Async, Network } {
   let c = (await Http2.connect("localhost", "ADDR"))?
+  // The first answer brings the server's settings. A burst sent before them
+  // could open more streams than the server allows and have some refused.
+  assert (await web.send(c, http.get("/0")))?.status == 200
   let all = await Task.join(
     web.send(c, http.get("/1")),
     web.send(c, http.get("/2")),
@@ -2881,7 +2896,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console
     http.text(200, "ok")
   }
   let res = await Task.join(
-    web.serve_concurrent(server, handler, web.ServeOptions { count: 4, limit: 4, max_h2_streams: Some(2), .. }),
+    web.serve_concurrent(server, handler, web.ServeOptions { count: 5, limit: 4, max_h2_streams: Some(2), .. }),
     h2_burst_client(),
   )
   res[0]?

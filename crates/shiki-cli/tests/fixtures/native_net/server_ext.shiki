@@ -132,14 +132,30 @@ async fn tls_ws_and_h2_stream_limit(secure: String) -> Result[String, String] ef
   Ok("tls_h2_ws_ok")
 }
 
+async fn third_client(addr: String, answered: Atomic[Int]) -> Result[Int, String] effects { Async, Network } {
+  let status = (await web.request(addr, http.get("/3")))?.status
+  await Atomic.store(answered, 1)?
+  Ok(status)
+}
+
+// The waiting client stays connected: one that gave up could still be accepted
+// later, and its lost answer would count as a failed request.
+async fn free_a_slot(client: HttpClient, answered: Atomic[Int]) -> Result[Int, String] effects { Async, Clock, Network } {
+  (await Task.sleep(250))?
+  let early = (await Atomic.load(answered))?
+  (await Http.disconnect(client))?
+  Ok(early)
+}
+
 async fn conn_limit_client(addr: String) -> Result[Unit, String] effects { Async, Clock, Network } {
   let c1 = (await Http.connect(addr))?
   assert (await web.send(c1, http.get("/1")))?.status == 200
   let c2 = (await Http.connect(addr))?
   assert (await web.send(c2, http.get("/2")))?.status == 200
-  assert (await Task.timeout(250, web.request(addr, http.get("/3")))).is_err()
-  (await Http.disconnect(c1))?
-  assert (await web.request(addr, http.get("/3")))?.status == 200
+  let answered = (await Atomic.new(0))?
+  let third = await Task.join(third_client(addr, answered), free_a_slot(c1, answered))
+  assert third[0]? == 200
+  assert third[1]? == 0
   (await Http.disconnect(c2))?
   Ok(())
 }
