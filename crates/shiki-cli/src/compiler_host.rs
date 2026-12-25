@@ -100,6 +100,7 @@ thread_local! {
     static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, (String, String)>> = Default::default();
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STAGE2_NO_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn begin_preparation(input: Vec<String>) {
@@ -136,6 +137,7 @@ pub fn finish_preparation() -> String {
 pub fn set_stage2_args(args: Vec<String>) {
     native::take_rejection();
     HOST_REQUIRED.set(false);
+    STAGE2_NO_HANDOFF.set(false);
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = Some(args));
 }
 
@@ -165,6 +167,7 @@ fn cleanup_stage2_stale_wasm() {
 pub fn finish_stage2() -> bool {
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = None);
     STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = None);
+    STAGE2_NO_HANDOFF.set(false);
     HOST_REQUIRED.replace(false)
 }
 
@@ -179,8 +182,15 @@ fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 /// Record the route of the build or run that Stage 2 finished by itself.
-/// Its other commands have no route.
-fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
+/// Its other commands have no route unless an explicit command override is
+/// supplied (e.g. a `--pipeline legacy` preflight refusal).
+fn stage2_route_override(
+    cmd_override: Option<&str>,
+    target: Option<&str>,
+    requested_override: Option<&str>,
+    route: &str,
+    reason: Option<&str>,
+) {
     if !route::enabled() {
         return;
     }
@@ -191,11 +201,14 @@ fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
         "external"
     };
     let args = embedded.unwrap_or_else(|| std::env::args().skip(1).collect());
-    let Some(command @ ("run" | "build" | "science")) = args.first().map(String::as_str) else {
+    let Some(command @ ("run" | "build" | "science")) =
+        cmd_override.or_else(|| args.first().map(String::as_str))
+    else {
         return;
     };
     let default = std::env::var("SHIKI_PIPELINE").unwrap_or_default();
-    let requested = option(&args, "--pipeline")
+    let requested = requested_override
+        .or_else(|| option(&args, "--pipeline"))
         .or(Some(default.as_str()))
         .filter(|s| !s.is_empty())
         .unwrap_or("auto");
@@ -205,6 +218,10 @@ fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
     route::finish(Some(binary), command, target, requested, route, reason);
     // The standalone driver ends in C, without returning to the CLI.
     route::flush();
+}
+
+fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
+    stage2_route_override(None, target, None, route, reason);
 }
 
 fn stage2_unsupported(target: Option<&str>) {
@@ -854,6 +871,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             crate::incremental::options(&mut args);
             args
         }
+        "Fs.read_text" if arg(0)? == "\0host-backend" && STAGE2_NO_HANDOFF.get() => {
+            stage2_unsupported(None);
+            return Err(io::Error::other(
+                "package requires Stage 2; host fallback refused",
+            ));
+        }
         "Fs.read_text"
             if arg(0)? == "\0host-backend" && STAGE2_ARGS.with(|slot| slot.borrow().is_some()) =>
         {
@@ -1128,9 +1151,23 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             vec![]
         }
+        "Fs.write_text" if arg(0)? == "\0no-handoff" => {
+            STAGE2_NO_HANDOFF.set(!arg(1)?.is_empty());
+            vec![]
+        }
         "Fs.write_text" if arg(0)? == "\0legacy-unsupported" => {
-            let reason = Some("legacy_pipeline_unsupported");
-            stage2_route(Some(arg(1)?), "unsupported", reason);
+            let raw = arg(1)?;
+            let (cmd_override, target) = match raw.split_once(':') {
+                Some((c, t)) => (Some(c), t),
+                None => (None, raw),
+            };
+            stage2_route_override(
+                cmd_override,
+                Some(target),
+                Some("legacy"),
+                "unsupported",
+                Some("legacy_pipeline_unsupported"),
+            );
             vec![]
         }
         "Fs.write_text" if arg(0)?.starts_with("\0rejected:") => {
@@ -1438,6 +1475,36 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
         "src:".into(),
         project.packages[0].src.display().to_string(),
     ];
+    if let Some(pkg_root) = project.packages[0].src.parent() {
+        let tests_dir = pkg_root.join("tests");
+        if tests_dir.is_dir() && !project.packages[0].deps.contains_key("tests") {
+            let src_base = project.packages[0]
+                .src
+                .display()
+                .to_string()
+                .replace('\\', "/");
+            let tests_str = tests_dir.display().to_string();
+            let tests_base = tests_str.replace('\\', "/");
+            rows.extend([
+                "tests:".into(),
+                tests_str.clone(),
+                format!("{src_base}/tests"),
+                tests_str,
+            ]);
+            if let Some(pkg_name) = crate::package::manifest_name(pkg_root) {
+                rows.extend([
+                    format!("{tests_base}/{}", pkg_name.replace('-', "_")),
+                    project.packages[0].src.display().to_string(),
+                ]);
+            }
+            for (dep_name, id) in &project.packages[0].deps {
+                rows.extend([
+                    format!("{tests_base}/{dep_name}"),
+                    project.packages[*id].src.display().to_string(),
+                ]);
+            }
+        }
+    }
     for package in &project.packages {
         if package.registry && !(embedded && package.snapshot.is_some()) {
             return Err(io::Error::other("Stage 2 requires local path dependencies"));

@@ -11,6 +11,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
@@ -150,6 +151,11 @@ fn differential_five_diagnostics_match_stage0_and_stage2() {
             "fn f() effects { Console } {\n  let xs = [1]\n  let _ = xs.push(2)\n  println(\"ok\")\n}\nfn main() {}\n",
             "OK",
         ),
+        (
+            "t015_valid_console_capture",
+            "fn report() effects { Console } { println(\"hi\") }\nfn main() {\n  Console.capture(report)\n  ()\n}\n",
+            "OK",
+        ),
         // SHK-T016: local non-escape
         (
             "t016_return_local_param",
@@ -174,6 +180,11 @@ fn differential_five_diagnostics_match_stage0_and_stage2() {
         (
             "t016_async_local_param",
             "async fn bad(local v: StrView) -> Int effects { Async } { v.len() }\nfn main() {}\n",
+            "SHK-T016",
+        ),
+        (
+            "t016_handle_captures_local",
+            "effect Ask() -> StrView\nfn use_ask() -> StrView effects { Ask } { Ask() }\nfn leak(local v: StrView) -> StrView {\n  Ask.handle(use_ask, fn() -> StrView { v })\n}\nfn main() {}\n",
             "SHK-T016",
         ),
         (
@@ -396,7 +407,7 @@ fn requires_stage2_conflict_and_fail_closed_routing() {
         );
     }
 
-    // 2. `--pipeline legacy` with and without `SHIKI_PIPELINE_TRACE`
+    // 2. `--pipeline legacy` with mandatory `SHIKI_PIPELINE_TRACE` verification
     let trace = dir.path().join("trace.jsonl");
     let mut cmd = shiki_cmd(dir.path(), stage.as_deref());
     cmd.env("SHIKI_PIPELINE_TRACE", &trace)
@@ -408,12 +419,22 @@ fn requires_stage2_conflict_and_fail_closed_routing() {
         stderr.contains("SHK-B001") && stderr.contains("--pipeline legacy"),
         "{stderr}"
     );
-    if let Ok(trace_text) = fs::read_to_string(&trace)
-        && !trace_text.trim().is_empty()
-    {
-        let row: Value = serde_json::from_str(trace_text.lines().next().unwrap()).unwrap();
-        assert_eq!(row["actualRoute"], "unsupported", "{row}");
-    }
+    assert!(
+        trace.exists(),
+        "SHIKI_PIPELINE_TRACE file must be written on legacy refusal"
+    );
+    let trace_text = fs::read_to_string(&trace).unwrap();
+    let row: Value = serde_json::from_str(
+        trace_text
+            .lines()
+            .next()
+            .expect("SHIKI_PIPELINE_TRACE must contain at least one JSON line"),
+    )
+    .unwrap();
+    assert_eq!(row["command"], "run", "{row}");
+    assert_eq!(row["requestedPipeline"], "legacy", "{row}");
+    assert_eq!(row["actualRoute"], "unsupported", "{row}");
+    assert_eq!(row["reason"], "legacy_pipeline_unsupported", "{row}");
 
     // 3. `--policy` on default interpreter `run` must NOT fall back to Stage 0
     let out = run_stage2(
@@ -486,6 +507,7 @@ fn requires_stage2_test_host_only_options_stop_before_running_any_test() {
             &["test", "--timeout-ms", "1000", "suite.shiki"],
             "--timeout-ms",
         ),
+        (&["test", "--target", "jit", "suite.shiki"], "--target jit"),
     ];
     for (args, expected_flag) in cases {
         let out = run_stage2(dir.path(), &stage, args);
@@ -504,19 +526,41 @@ fn requires_stage2_test_host_only_options_stop_before_running_any_test() {
     assert!(!dir.path().join("report.xml").exists());
     assert!(!dir.path().join("cov.info").exists());
 
-    // Host-only `@before_each` attribute must also stop before running any test.
-    fs::write(
-        dir.path().join("hooks.shiki"),
-        "import dynlib\n@before_each\nfn setup() -> Int { 35 }\n@test\nfn check_hook(n: Int) { assert dynlib.compute(n) == 0 }\n",
-    )
-    .unwrap();
-    let out = run_stage2(dir.path(), &stage, &["test", "hooks.shiki"]);
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("SHK-B001") && stderr.contains("@before_each"),
-        "expected SHK-B001 naming @before_each, got: {stderr}"
-    );
+    // Host-only `@before_each`, `@after_each`, and `@test(...)` attributes paired
+    // directly with unspecialized `dyn Generic[Int]` in the SAME file must NEVER
+    // escape preflight.
+    let dyn_prefix = "trait Show[T] { fn show(self: Self) -> T }\nstruct Boxed { n: Int }\nimpl Show[Int] for Boxed { fn show(self: Self) -> Int { self.n } }\nfn use_dyn(s: dyn Show[Int]) -> Int { s.show() }\n";
+    let attr_cases: &[(&str, &str, &str)] = &[
+        (
+            "same_file_before_each.shiki",
+            "@before_each\nfn setup() -> Int { 35 }\n@test\nfn t(n: Int) { let d: dyn Show[Int] = Boxed { n }; assert use_dyn(d) == 0 }\n",
+            "@before_each",
+        ),
+        (
+            "same_file_after_each.shiki",
+            "@after_each\nfn cleanup() {}\n@test\nfn t() { let d: dyn Show[Int] = Boxed { n: 35 }; assert use_dyn(d) == 0 }\n",
+            "@after_each",
+        ),
+        (
+            "same_file_test_arg.shiki",
+            "@test(ignore)\nfn t() { let d: dyn Show[Int] = Boxed { n: 35 }; assert use_dyn(d) == 0 }\n",
+            "@test(...)",
+        ),
+    ];
+    for (file, body, expected_attr) in attr_cases {
+        fs::write(dir.path().join(file), format!("{dyn_prefix}{body}")).unwrap();
+        let out = run_stage2(dir.path(), &stage, &["test", file]);
+        assert!(!out.status.success(), "{file} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("SHK-R003"),
+            "{file}: test ran before preflight stopped it: {stderr}"
+        );
+        assert!(
+            stderr.contains("SHK-B001") && stderr.contains(expected_attr),
+            "{file}: expected SHK-B001 naming {expected_attr}, got: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -630,4 +674,483 @@ fn stage0_only_build_guides_user_to_distributed_stage2_cli() {
             "{file}: expected SHK-B002 distributed CLI guidance, got: {stderr}"
         );
     }
+}
+
+#[test]
+fn generic_trait_bounds_alignment_and_operator_bound_exclusion() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 generic trait bound test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // Established Edition 2026 operator bound `T: Add[T, Output = T]` must NOT
+    // be classified as `requires_stage2` (runs cleanly even under `--pipeline legacy`).
+    fs::write(
+        dir.path().join("op_bound.shiki"),
+        "fn add_twice[T: Add[T, Output = T]](a: T, b: T) -> T { a + b }\nfn main() effects { Console } { println(add_twice(20, 22)) }\n",
+    )
+    .unwrap();
+    let ok = run_stage2(
+        dir.path(),
+        &stage,
+        &["run", "--pipeline", "legacy", "op_bound.shiki"],
+    );
+    assert!(
+        ok.status.success(),
+        "Edition 2026 operator bound must NOT be refused as requires_stage2: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok.stdout), "42\n");
+
+    // Non-operator generic trait bound `X: Conv[T]` MUST be detected by BOTH
+    // Stage A and Stage B (refused by `--pipeline legacy`, `lint`, and Stage 0-only).
+    fs::write(
+        dir.path().join("gen_bound.shiki"),
+        "trait Conv[T] { fn conv(self: Self) -> T }\nfn convert[T, X: Conv[T]](x: X) -> T { x.conv() }\nfn main() {}\n",
+    )
+    .unwrap();
+    for args in [
+        &["run", "--pipeline", "legacy", "gen_bound.shiki"][..],
+        &["lint", "gen_bound.shiki"][..],
+    ] {
+        let out = run_stage2(dir.path(), &stage, args);
+        assert!(!out.status.success(), "{args:?} must fail on X: Conv[T]");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("SHK-B001") && stderr.contains("generic trait bound"),
+            "{args:?}: expected SHK-B001 generic trait bound, got: {stderr}"
+        );
+    }
+    let s0 = run_stage0(dir.path(), &["check", "gen_bound.shiki"]);
+    assert!(!s0.status.success());
+    let stderr = String::from_utf8_lossy(&s0.stderr);
+    assert!(
+        stderr.contains("SHK-B002") && stderr.contains("generic trait bound"),
+        "Stage 0-only must report SHK-B002 generic trait bound, got: {stderr}"
+    );
+}
+
+#[test]
+fn sibling_tests_dir_and_transitive_path_deps_trigger_requires_stage2() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 sibling tests / path deps test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Package where ONLY `tests/integration.shiki` uses a Stage 2 feature.
+    let pkg_tests = dir.path().join("pkg_tests");
+    fs::create_dir_all(pkg_tests.join("src")).unwrap();
+    fs::create_dir_all(pkg_tests.join("tests")).unwrap();
+    fs::write(
+        pkg_tests.join("shiki.toml"),
+        "[package]\nname = \"pkg_tests\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_tests.join("src/lib.shiki"),
+        "pub fn seed() -> Int { 35 }\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_tests.join("tests/integration.shiki"),
+        format!(
+            "import pkg_tests\n{DYN_GENERIC_LIB_ITEMS}@test\nfn from_tests_dir() {{ assert compute(pkg_tests.seed()) == 42 }}\n",
+            DYN_GENERIC_LIB_ITEMS = DYN_GENERIC_LIB.strip_prefix("module dynlib\n").unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // `shiki test .` runs the integration test via execute_core.
+    let ok = run_stage2(&pkg_tests, &stage, &["test", "--format=json", "."]);
+    assert!(
+        ok.status.success(),
+        "shiki test . with Stage 2 in tests/ failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let report = parse_first_json(&String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(report["passed"], 1, "{report}");
+
+    // `shiki test --junit` must stop BEFORE running any test!
+    let refused = run_stage2(&pkg_tests, &stage, &["test", "--junit", "out.xml", "."]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("SHK-B001") && stderr.contains("--junit"),
+        "expected SHK-B001 naming --junit for Stage 2 in tests/, got: {stderr}"
+    );
+    assert!(!pkg_tests.join("out.xml").exists());
+
+    // `shiki check --policy` (or `--pipeline legacy`) must detect Stage 2 in tests/!
+    let policy = pkg_tests.join("policy.json");
+    fs::write(&policy, r#"{"schemaVersion":1,"allow":[]}"#).unwrap();
+    let check_refused = run_stage2(
+        &pkg_tests,
+        &stage,
+        &["check", "--policy", "policy.json", "."],
+    );
+    assert!(!check_refused.status.success());
+    let stderr = String::from_utf8_lossy(&check_refused.stderr);
+    assert!(
+        stderr.contains("SHK-B001") && stderr.contains("--policy"),
+        "expected check --policy refusal for Stage 2 in tests/, got: {stderr}"
+    );
+
+    // Stage 0-only build on `.` reports SHK-B002.
+    let s0 = run_stage0(&pkg_tests, &["check", "."]);
+    assert!(!s0.status.success());
+    assert!(
+        String::from_utf8_lossy(&s0.stderr).contains("SHK-B002"),
+        "{}",
+        String::from_utf8_lossy(&s0.stderr)
+    );
+
+    // 2. Transitive path dependencies: root -> dep_a -> dep_b (only dep_b uses Stage 2).
+    let dep_b = dir.path().join("dep_b");
+    let dep_a = dir.path().join("dep_a");
+    let root = dir.path().join("root_pkg");
+    for p in [&dep_b, &dep_a, &root] {
+        fs::create_dir_all(p.join("src")).unwrap();
+    }
+    fs::write(
+        dep_b.join("shiki.toml"),
+        "[package]\nname = \"dep_b\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_b.join("src/lib.shiki"),
+        DYN_GENERIC_LIB.strip_prefix("module dynlib\n").unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dep_a.join("shiki.toml"),
+        "[package]\nname = \"dep_a\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep_b = { path = \"../dep_b\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_a.join("src/lib.shiki"),
+        "import dep_b\npub fn forward(n: Int) -> Int { dep_b.compute(n) }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("shiki.toml"),
+        "[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep_a = { path = \"../dep_a\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.shiki"),
+        "import dep_a\nfn main() effects { Console } { println(dep_a.forward(35)) }\n",
+    )
+    .unwrap();
+
+    let run_ok = run_stage2(&root, &stage, &["run", "."]);
+    assert!(
+        run_ok.status.success(),
+        "transitive dep run failed: {}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_ok.stdout), "42\n");
+
+    let legacy_dep = run_stage2(&root, &stage, &["run", "--pipeline", "legacy", "."]);
+    assert!(!legacy_dep.status.success());
+    assert!(
+        String::from_utf8_lossy(&legacy_dep.stderr).contains("SHK-B001"),
+        "{}",
+        String::from_utf8_lossy(&legacy_dep.stderr)
+    );
+
+    let lint_dep = run_stage2(&root, &stage, &["lint", "."]);
+    assert!(!lint_dep.status.success());
+    assert!(
+        String::from_utf8_lossy(&lint_dep.stderr).contains("SHK-B001"),
+        "{}",
+        String::from_utf8_lossy(&lint_dep.stderr)
+    );
+
+    let s0_dep = run_stage0(&root, &["check", "."]);
+    assert!(!s0_dep.status.success());
+    assert!(
+        String::from_utf8_lossy(&s0_dep.stderr).contains("SHK-B002"),
+        "Stage 0-only must detect transitive path dep Stage 2 syntax: {}",
+        String::from_utf8_lossy(&s0_dep.stderr)
+    );
+}
+
+#[test]
+fn ordinary_import_program_accepts_interpreter_args_and_watch_does_not_panic() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 args/watch regression test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Ordinary program with an import invoked with `-- hello` must work cleanly.
+    fs::write(
+        dir.path().join("helper.shiki"),
+        "module helper\npub fn greet(name: String) -> String { \"hello:\" + name }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app.shiki"),
+        "import helper\nasync fn main() -> Result[Unit, String] effects { Async, Console } {\n  let args = await Cli.args()?\n  println(helper.greet(args[0]))\n  Ok(())\n}\n",
+    )
+    .unwrap();
+    let out = run_stage2(dir.path(), &stage, &["run", "app.shiki", "--", "world"]);
+    assert!(
+        out.status.success(),
+        "ordinary `shiki run app.shiki -- world` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello:world\n");
+
+    // 2. `shiki test --watch` on a `requires_stage2` file must fail cleanly without
+    // panicking on `sources[0]` or hanging in watch mode.
+    fs::write(dir.path().join("dynlib.shiki"), DYN_GENERIC_LIB).unwrap();
+    fs::write(
+        dir.path().join("watched.shiki"),
+        "import dynlib\n@test\nfn t() { assert dynlib.compute(35) == 42 }\n",
+    )
+    .unwrap();
+    let watch = run_stage2(dir.path(), &stage, &["test", "--watch", "watched.shiki"]);
+    assert!(
+        !watch.status.success(),
+        "--watch must fail on requires_stage2"
+    );
+    let stderr = String::from_utf8_lossy(&watch.stderr);
+    assert!(
+        !stderr.contains("panicked") && stderr.contains("SHK-B001"),
+        "--watch should return clean SHK-B001 without panic, got: {stderr}"
+    );
+}
+
+#[test]
+fn wasm_preview1_refusal_never_falls_back_to_stage0_on_requires_stage2() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 wasm no-handoff test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("dynlib.shiki"), DYN_GENERIC_LIB).unwrap();
+    fs::write(
+        dir.path().join("net_dyn.shiki"),
+        "import dynlib\nasync fn main() -> Result[Unit, String] effects { Async, Network, Console } {\n  let _ = dynlib.compute(35)\n  let _ = await Http.get(\"127.0.0.1:80\", \"/\")?\n  Ok(())\n}\n",
+    )
+    .unwrap();
+    let out = run_stage2(
+        dir.path(),
+        &stage,
+        &[
+            "build",
+            "--target",
+            "wasm",
+            "net_dyn.shiki",
+            "-o",
+            "out.wasm",
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "wasm Preview 1 network build on requires_stage2 must fail closed"
+    );
+    assert!(
+        !dir.path().join("out.wasm").exists(),
+        "stale wasm artifact must not exist"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("wasip2") || stderr.contains("SHK-B001"),
+        "expected Preview 1 network refusal without Stage 0 fallback, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("SHK-P001"),
+        "must NEVER fall back to Stage 0 parser error (SHK-P001): {stderr}"
+    );
+}
+
+#[test]
+fn corrupted_and_obsolete_import_cache_headers_reparse_cleanly() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 import cache test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("dynlib.shiki"), DYN_GENERIC_LIB).unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        "import dynlib\nfn main() effects { Console } { println(dynlib.compute(35)) }\n",
+    )
+    .unwrap();
+
+    // Warm the cache first.
+    let ok = run_stage2(dir.path(), &stage, &["check", "main.shiki"]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Find all cached files under `dir/cache` containing `v2:` import headers.
+    // Incremental cache files store `[32-byte checksum][UTF-8 payload]`.
+    let mut cache_files = Vec::new();
+    let mut stack = vec![dir.path().join("cache")];
+    while let Some(cur) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&cur) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(bytes) = fs::read(&p)
+                    && bytes.len() > 32
+                    && bytes[32..].starts_with(b"v2:")
+                {
+                    cache_files.push(p);
+                }
+            }
+        }
+    }
+    assert!(
+        !cache_files.is_empty(),
+        "expected at least one v2: import cache entry in cache dir"
+    );
+
+    // Corrupt every import cache entry with valid-checksum obsolete v1 and
+    // truncated/malformed v2 headers so they pass integrity checks and exercise
+    // `cli.shiki::parse_import_cache` strict validation directly.
+    let write_framed = |path: &Path, payload: &str| {
+        let key = path.file_name().unwrap().to_str().unwrap().as_bytes();
+        let data = payload.as_bytes();
+        let mut h = Sha256::new();
+        h.update((key.len() as u64).to_le_bytes());
+        h.update(key);
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(data);
+        let mut out = h.finalize().to_vec();
+        out.extend_from_slice(data);
+        fs::write(path, out).unwrap();
+    };
+    for bad_header in [
+        "imports\0dynlib",
+        "host\0dynlib",
+        "v2:0:0",
+        "v2:bad:0:\0dynlib",
+    ] {
+        for p in &cache_files {
+            write_framed(p, bad_header);
+        }
+        let legacy = run_stage2(
+            dir.path(),
+            &stage,
+            &["run", "--pipeline", "legacy", "main.shiki"],
+        );
+        assert!(
+            !legacy.status.success(),
+            "corrupted cache '{bad_header}' must NOT hide requires_stage2!"
+        );
+        let stderr = String::from_utf8_lossy(&legacy.stderr);
+        assert!(
+            stderr.contains("SHK-B001") && stderr.contains("--pipeline legacy"),
+            "corrupted cache '{bad_header}' failed unexpectedly: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn assist_json_guard_and_post_patch_recheck_and_comptime_derive() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 assist/comptime/derive test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("dynlib.shiki"), DYN_GENERIC_LIB).unwrap();
+    fs::write(
+        dir.path().join("dyn_main.shiki"),
+        "import dynlib\nfn main() { let _ = dynlib.compute(1) }\n",
+    )
+    .unwrap();
+
+    // 1. `inspect --format=json` emits structured JSON error on `requires_stage2`.
+    let insp = run_stage2(
+        dir.path(),
+        &stage,
+        &["inspect", "--format=json", "dyn_main.shiki"],
+    );
+    assert!(!insp.status.success());
+    let j = parse_first_json(&String::from_utf8_lossy(&insp.stderr));
+    assert_eq!(j["schemaVersion"], 1, "{j}");
+    assert_eq!(j["severity"], "error", "{j}");
+    assert_eq!(j["code"], "SHK-B001", "{j}");
+
+    // 2. `patch` on an initially ordinary file that introduces `const N` in body
+    // MUST be rejected by post-patch `guard_unmigrated_sources`!
+    fs::write(
+        dir.path().join("hole_const.shiki"),
+        "fn len[const N: Nat](v: Vector[Int, N]) -> Int { ?body }\nfn main() {}\n",
+    )
+    .unwrap();
+    let inspected = run_stage2(dir.path(), &stage, &["inspect", "hole_const.shiki"]);
+    assert!(
+        inspected.status.success(),
+        "initial inspect of ordinary hole file should succeed: {}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
+    let desc: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    let rev = desc["revision"].as_str().unwrap();
+
+    let patch_const = serde_json::json!({
+        "schemaVersion": 1,
+        "revision": rev,
+        "hole": "body",
+        "replacement": "N"
+    });
+    fs::write(dir.path().join("patch_const.json"), patch_const.to_string()).unwrap();
+    let patched = run_stage2(
+        dir.path(),
+        &stage,
+        &["patch", "hole_const.shiki", "patch_const.json"],
+    );
+    assert!(
+        !patched.status.success(),
+        "patch introducing const N value expression must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&patched.stderr);
+    assert!(
+        stderr.contains("SHK-B001") && stderr.contains("const generic value expression"),
+        "expected SHK-B001 from post-patch recheck, got: {stderr}"
+    );
+
+    // 3. `comptime` and `@derive`-generated declarations triggering `requires_stage2`.
+    fs::write(
+        dir.path().join("comptime_s2.shiki"),
+        "fn len[const N: Nat](v: Vector[Int, N]) -> Int {\n  let offset = comptime { 1 + 2 }\n  N + offset\n}\nfn main() {}\n",
+    )
+    .unwrap();
+    let ct = run_stage2(
+        dir.path(),
+        &stage,
+        &["run", "--pipeline", "legacy", "comptime_s2.shiki"],
+    );
+    assert!(!ct.status.success());
+    assert!(
+        String::from_utf8_lossy(&ct.stderr).contains("SHK-B001"),
+        "{}",
+        String::from_utf8_lossy(&ct.stderr)
+    );
+
+    fs::write(
+        dir.path().join("derive_s2.shiki"),
+        "@derive(Eq)\nstruct Metric { v: Quantity[F32, Meter] }\nfn main() {}\n",
+    )
+    .unwrap();
+    let drv = run_stage2(
+        dir.path(),
+        &stage,
+        &["run", "--pipeline", "legacy", "derive_s2.shiki"],
+    );
+    assert!(!drv.status.success());
+    let stderr = String::from_utf8_lossy(&drv.stderr);
+    assert!(
+        stderr.contains("SHK-B001") && stderr.contains("non-F64 Quantity"),
+        "expected SHK-B001 for @derive + Quantity[F32, Meter], got: {stderr}"
+    );
 }

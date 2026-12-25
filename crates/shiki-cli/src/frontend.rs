@@ -1019,6 +1019,11 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     if !host_reasons.is_empty() {
         check.insert(1, "--for-host".into());
         check.insert(2, host_reasons.join(", "));
+        if matches!(cmd, "run" | "build") {
+            let eff_target = target.unwrap_or(if cmd == "run" { "interpreter" } else { "wasm" });
+            check.insert(3, "--for-host-meta".into());
+            check.insert(4, format!("{cmd}:{eff_target}"));
+        }
     }
     if json {
         check.push("--format=json".into());

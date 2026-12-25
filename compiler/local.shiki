@@ -406,6 +406,20 @@ fn walk_expr(w: Walk, arena: Array[Expr], id: Int) -> (Walk, Mode) {
       }
       None
     },
+    Syntax.Expr(ExprKind.Handle(_)) => {
+      let mut combined: Mode = None
+      for i in 1..<c.len() {
+        match arena[c[i]].kind {
+          Syntax.Annotation(_) => (),
+          _ => {
+            let (next, m) = walk_expr(w, arena, c[i])
+            w = next
+            combined = join(combined, m)
+          },
+        }
+      }
+      derived(combined)
+    },
     Syntax.Expr(ExprKind.Call(n)) => {
       let mut args: Array[Int] = []
       for child in c {

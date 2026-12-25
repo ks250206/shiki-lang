@@ -231,31 +231,36 @@ fn type_has_non_f64_quantity(t: TypeExpr) -> Bool {
   }
 }
 
+const OPERATOR_TRAITS: Array[String] = ["Add", "Sub", "Mul", "Div", "Rem"]
+
+fn type_mentions_param(t: TypeExpr, names: Set[String]) -> Bool {
+  match t.kind {
+    TypeKind.Named(n, args) => (args.is_empty() && names.contains(n.text)) || args.iter().any(fn(a: TypeExpr) { type_mentions_param(a, names) }),
+    TypeKind.Tuple(args) => args.iter().any(fn(a: TypeExpr) { type_mentions_param(a, names) }),
+    TypeKind.Function(ps, r, _, _) => ps.iter().any(fn(a: TypeExpr) { type_mentions_param(a, names) }) || type_mentions_param(r, names),
+    TypeKind.Projection(base, _) => names.contains(base.text),
+    _ => false,
+  }
+}
+
 fn bound_uses_generic_args(params: Array[TypeParam], bounds: Array[ast.WhereBound]) -> Bool {
+  let mut names: Set[String] = Set.new()
+  for p in params { names = names.insert(p.name.text) }
+  if names.is_empty() {
+    return false
+  }
   for g in params {
-    for b in g.bounds {
-      if let TypeKind.Named(_, args) = b.kind {
-        if !args.is_empty() {
-          for a in args {
-            if let TypeKind.Named(n, []) = a.kind {
-              if params.iter().any(fn(p: TypeParam) { p.name.text == n.text }) {
-                return true
-              }
-            }
-          }
-        }
+    for eq in g.equations {
+      if eq.item.text.starts_with("@") && !OPERATOR_TRAITS.contains(eq.interface.text) && type_mentions_param(eq.ty, names) {
+        return true
       }
     }
   }
   for b in bounds {
-    if let TypeKind.Named(_, args) = b.bound.kind {
-      if !args.is_empty() {
-        for a in args {
-          if let TypeKind.Named(n, []) = a.kind {
-            if params.iter().any(fn(p: TypeParam) { p.name.text == n.text }) {
-              return true
-            }
-          }
+    if let TypeKind.Named(iface, args) = b.bound.kind {
+      if !args.is_empty() && !OPERATOR_TRAITS.contains(iface.text) && !["Iterator", "IntoIterator", "Index", "Neg", "Error", "Codec"].contains(iface.text) {
+        if args.iter().any(fn(a: TypeExpr) { type_mentions_param(a, names) }) {
+          return true
         }
       }
     }

@@ -47,6 +47,38 @@ pub struct Package {
   pub trace_files: Array[(String, String)],
 }
 
+// Validate an import cache entry strictly against the `v2:` schema:
+// `v2:<host:0|1>:<dynamic:0|1>:<stage2_reason>\0<import1>\0...`
+// Obsolete (v1 / non-`v2:`) or malformed/truncated entries return `None`
+// so `gather` treats them as a cache miss and reparses cleanly (ADR 0389).
+fn parse_import_cache(saved: String) -> Option[(Bool, Bool, String, Array[String])] {
+  if saved == "" {
+    return None
+  }
+  let fields = saved.split("\0")
+  let header = fields[0]
+  let rest = match header.strip_prefix("v2:") {
+    Some(r) => r,
+    None => return None,
+  }
+  let parts = rest.split(":")
+  if parts.len() < 3 {
+    return None
+  }
+  let host = match parts[0] {
+    "0" => false,
+    "1" => true,
+    _ => return None,
+  }
+  let dyn_decl = match parts[1] {
+    "0" => false,
+    "1" => true,
+    _ => return None,
+  }
+  let reason = parts[2..<parts.len()].join(":")
+  Some((host, dyn_decl, reason, fields.iter().skip(1).collect()))
+}
+
 // Cache only module-local decisions. A declaration in a later module
 // can shadow a host type used by an earlier one.
 fn requires_host(tree: ast.Program) -> Bool {
@@ -112,37 +144,34 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
       let digest = if cache { await incremental.source_key(qualified, source) } else { "" }
       let saved = if implicit.is_empty() { await incremental.read("imports " + key, digest) } else { "" }
-      let imports = if saved != "" {
-        let fields = saved.split("\0")
-        let header = fields[0]
-        if let Some(rest) = header.strip_prefix("v2:") {
-          let parts = rest.split(":")
-          if parts.get(0) == Some("1") { host_syntax = true }
-          if parts.get(1) == Some("1") { has_dynamic = true }
-          let reason = if parts.len() > 2 { parts[2..<parts.len()].join(":") } else { "" }
+      let imports = match parse_import_cache(saved) {
+        Some((host, dyn_decl, reason, cached_imports)) => {
+          if host { host_syntax = true }
+          if dyn_decl { has_dynamic = true }
           if reason != "" && stage2_reason == "" { stage2_reason = reason }
-        } else if header.starts_with("host") { host_syntax = true }
-        fields.iter().skip(1).collect()
-      } else {
-        let lex_s2 = stage2_req.lexical_reason(source)
-        if lex_s2 != "" && stage2_reason == "" { stage2_reason = lex_s2 }
-        let tree = match parser.parse_with(parser.specialize_objects(source), implicit) {
-          Ok(t) => t,
-          Err(_) => if docs.is_empty() {
-            break
-          } else { continue },
-        }
-        parsed = parsed.insert(key, tree)
-        let paths = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
-        let host = requires_host(tree)
-        let s2 = if lex_s2 != "" { lex_s2 } else { stage2_req.program_reason(tree) }
-        let dyn_decl = stage2_req.has_dynamic_decls(tree)
-        if host { host_syntax = true }
-        if s2 != "" && stage2_reason == "" { stage2_reason = s2 }
-        if dyn_decl { has_dynamic = true }
-        let header = "v2:" + (if host { "1" } else { "0" }) + ":" + (if dyn_decl { "1" } else { "0" }) + ":" + s2
-        if cache && implicit.is_empty() { await incremental.write(digest, [header].concat(paths).join("\0")) }
-        paths
+          cached_imports
+        },
+        None => {
+          let lex_s2 = stage2_req.lexical_reason(source)
+          if lex_s2 != "" && stage2_reason == "" { stage2_reason = lex_s2 }
+          let tree = match parser.parse_with(parser.specialize_objects(source), implicit) {
+            Ok(t) => t,
+            Err(_) => if docs.is_empty() {
+              break
+            } else { continue },
+          }
+          parsed = parsed.insert(key, tree)
+          let paths = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
+          let host = requires_host(tree)
+          let s2 = if lex_s2 != "" { lex_s2 } else { stage2_req.program_reason(tree) }
+          let dyn_decl = stage2_req.has_dynamic_decls(tree)
+          if host { host_syntax = true }
+          if s2 != "" && stage2_reason == "" { stage2_reason = s2 }
+          if dyn_decl { has_dynamic = true }
+          let header = "v2:" + (if host { "1" } else { "0" }) + ":" + (if dyn_decl { "1" } else { "0" }) + ":" + s2
+          if cache && implicit.is_empty() { await incremental.write(digest, [header].concat(paths).join("\0")) }
+          paths
+        },
       }
       // The resolver appends the hidden import after the written ones.
       // Push it first on the DFS stack to keep source and module ids equal.
@@ -264,6 +293,12 @@ fn confirm_stage2_checked(pkg: Package, checked: infer.Checked) -> Package {
     return pkg
   }
   Package { stage2_reason: stage2_req.package_reason(pkg.sources, checked.g.modules), ..pkg }
+}
+
+async fn mark_no_handoff(pkg: Package) -> Unit effects { Async, FileSystem } {
+  if pkg.stage2_reason != "" {
+    let _ = await Fs.write_text("\0no-handoff", pkg.stage2_reason)
+  }
 }
 
 async fn host_conflict(pkg: Package, tasks: Bool, entry: String, json: Bool) -> Option[String] effects { Async, FileSystem } {
@@ -412,7 +447,7 @@ async fn resolved(pipeline: String) -> Result[String, String] effects { Async, F
 
 // Only Core generates this target. Record the refusal as the host does.
 async fn legacy_refused(action: String, target: String, webgpu: Bool) -> String effects { Async, FileSystem } {
-  let _ = await Fs.write_text("\0legacy-unsupported", target)
+  let _ = await Fs.write_text("\0legacy-unsupported", action + ":" + target)
   if webgpu {
     return "SHK-B001 --webgpu requires the core pipeline"
   }
@@ -811,6 +846,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut extended = false
   let mut timeout_test = false
   let mut for_host = ""
+  let mut for_host_meta = ""
   let mut default_interpreter = false
   let mut k = 1
   while k < raw.len() {
@@ -818,6 +854,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     k += 1
     if flag == "--for-host" {
       for_host = raw.get(k).ok_or("error: missing --for-host reason")?
+      k += 1
+      continue
+    }
+    if flag == "--for-host-meta" {
+      for_host_meta = raw.get(k).ok_or("error: missing --for-host-meta")?
       k += 1
       continue
     }
@@ -946,7 +987,15 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       if project {
         primary = if await Fs.exists(root + "/main.shiki")? { "main.shiki" } else { "lib.shiki" }
       }
-      let source = await testing.directory(root, primary)?
+      let mut source = await testing.directory(root, primary)?
+      if project {
+        if let Some(tests_root) = graph.roots.get("tests:") {
+          if !(await Fs.exists(root + "/tests.shiki")?) && !(await Fs.exists(root + "/tests")?) {
+            let tests_dir = tests_root.strip_suffix("/").unwrap_or(tests_root)
+            source += await testing.directory_prefixed(tests_dir, "tests.", 10000)?
+          }
+        }
+      }
       let entry = root + if project { "(directory)" } else { "/(directory)" }
       await gather(entry, Map.new().insert(entry, source), graph.roots, None, "", false, false, true)?
     } else {
@@ -954,6 +1003,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       await gather(graph.entry, Map.new(), graph.roots, None, "", false, false, true)?
     }
     let package = confirm_stage2(package)
+    await mark_no_handoff(package)
     let mut host_attr = ""
     if action == "test" {
       for (_, source) in package.sources {
@@ -999,6 +1049,17 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       },
     }
     let package = confirm_stage2_checked(package, checked)
+    await mark_no_handoff(package)
+    if action == "test" && host_attr == "" {
+      for md in checked.g.modules {
+        let attr = testing.host_attribute_in_program(md.program)
+        if attr != "" {
+          extended = true
+          host_attr = attr
+          break
+        }
+      }
+    }
     if package.stage2_reason != "" {
       if for_host != "" {
         return Err("SHK-B001 " + for_host + " is not supported for packages requiring Stage 2 (" + package.stage2_reason + "); nothing was run")
@@ -1196,7 +1257,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if !library && !wasi && !["native", "jit", "interpreter", "js", "wasm-gc", "gpu"].contains(backend) || (backend != "native" && (bootstrap || emit != "exe" || save != "")) || timeout < 0 || timeout > 4294967295 {
     return Err("error: invalid target, timeout or output options")
   }
-  if !wasi && !["native", "js"].contains(backend) && !argv.is_empty() {
+  if !default_interpreter && !wasi && !["native", "js"].contains(backend) && !argv.is_empty() {
     return Err("error: target does not accept arguments")
   }
   if has_policy {
@@ -1231,14 +1292,21 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let shelf = if backend == "native" { "\0native:" } else if wasi { "\0wasi:" } else if gc { "\0wasm:" } else { "" }
   let pkg = if project && action == "check" {
     let root = sourcemap.parent(entry)
-    let source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
+    let mut source = await testing.directory(root, entry.replace("\\", "/").split("/").last().unwrap())?
+    if let Some(tests_root) = graph.roots.get("tests:") {
+      if !(await Fs.exists(root + "/tests.shiki")?) && !(await Fs.exists(root + "/tests")?) {
+        let tests_dir = tests_root.strip_suffix("/").unwrap_or(tests_root)
+        source += await testing.directory_prefixed(tests_dir, "tests.", 10000)?
+      }
+    }
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true)?
   } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
   let pkg = confirm_stage2(pkg)
+  await mark_no_handoff(pkg)
   if pkg.stage2_reason != "" && for_host != "" {
     if for_host.contains("--pipeline legacy") {
-      let _ = await Fs.write_text("\0legacy-unsupported", backend)
+      let _ = await Fs.write_text("\0legacy-unsupported", if for_host_meta != "" { for_host_meta } else { action + ":" + backend })
     } else {
       await note("unsupported:check", resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, for_host), pkg)
     }
@@ -1308,7 +1376,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   if native && pipeline == "legacy" {
     if pkg.stage2_reason != "" {
-      let _ = await Fs.write_text("\0legacy-unsupported", "native")
+      let _ = await Fs.write_text("\0legacy-unsupported", "build:native")
       return Err("SHK-B001 --pipeline legacy is not supported for packages requiring Stage 2 (" + pkg.stage2_reason + ")")
     }
     if emit == "obj" {
@@ -1390,10 +1458,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     Some(c) => confirm_stage2_checked(pkg, c),
     None => pkg,
   }
+  await mark_no_handoff(pkg)
   if pkg.stage2_reason != "" {
     if for_host != "" {
       if for_host.contains("--pipeline legacy") {
-        let _ = await Fs.write_text("\0legacy-unsupported", backend)
+        let _ = await Fs.write_text("\0legacy-unsupported", if for_host_meta != "" { for_host_meta } else { action + ":" + backend })
       } else {
         await note("unsupported:check", resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, for_host), pkg)
       }
@@ -1407,6 +1476,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   if action == "run" && default_interpreter && pkg.stage2_reason == "" && (await Fs.read_text("\0host-backend")).is_ok() {
     return Ok(())
+  }
+  if default_interpreter && !argv.is_empty() {
+    if pkg.stage2_reason != "" {
+      return Err("SHK-B001 program arguments (-- ...) are not supported for packages requiring Stage 2 on the default interpreter yet; use --target native or --target js")
+    }
+    return Err("error: target does not accept arguments")
   }
   if has_policy { await service("\0policy", [if action == "check" { "check" } else { backend }, policy, json.to_string()])? }
   if !sample.is_empty() && wasi {

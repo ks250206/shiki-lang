@@ -18,6 +18,7 @@ fn located(names: &[String], error: Diagnostic) -> String {
 }
 
 pub(super) struct Snapshot {
+    cmd: String,
     names: Vec<String>,
     sources: BTreeMap<String, String>,
     holes: Vec<Hole>,
@@ -71,6 +72,7 @@ impl Snapshot {
         shiki_interpreter::c_import::prepare(&mut program);
         let holes = inspect(&program).map_err(|e| located(&names, e))?;
         Ok(Self {
+            cmd: cmd.to_owned(),
             names,
             sources,
             holes,
@@ -157,6 +159,18 @@ impl Snapshot {
             let expr = edit["replacement"]
                 .as_str()
                 .ok_or("SHK-H002 missing replacement")?;
+            if crate::frontend::primary() == "stage2" {
+                if let Some(reason) = crate::stage2_detect::stage_a_requires_stage2_source(expr) {
+                    return Err(format!(
+                        "error[SHK-B001]: `shiki {}` does not support packages requiring Stage 2 ({reason}) yet",
+                        self.cmd
+                    ));
+                }
+            } else if let Some(reason) = crate::stage2_detect::stage0_only_reason(expr) {
+                return Err(format!(
+                    "error[SHK-B002]: this package uses Stage 2 syntax ({reason}), which requires the distributed Shiki CLI built with Stage 2 (not a Stage 0-only build)"
+                ));
+            }
             let aliases = match imports.entry(file) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
@@ -181,6 +195,20 @@ impl Snapshot {
                 .unwrap()
                 .replace_range(span.start..span.end, &expr);
         }
+        let patched_inputs: Vec<(String, String)> = self
+            .names
+            .iter()
+            .filter_map(|name| {
+                let key = if name == ENTRY {
+                    "@".to_owned()
+                } else {
+                    name.clone()
+                };
+                self.sources.get(name).map(|text| (key, text.clone()))
+            })
+            .collect();
+        crate::frontend::guard_unmigrated_sources(&self.cmd, &patched_inputs, &[])
+            .map_err(diagnostic)?;
         let mut program = load(&self.sources[ENTRY], |name, _| {
             self.sources
                 .get(name)

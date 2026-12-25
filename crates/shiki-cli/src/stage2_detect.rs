@@ -317,10 +317,59 @@ fn type_has_non_f64_quantity(ty: &Type) -> bool {
     }
 }
 
+fn type_mentions_param(ty: &Type, params: &HashSet<&str>) -> bool {
+    match ty {
+        Type::Named(n, args) => {
+            (args.is_empty() && params.contains(n.text.as_str()))
+                || args.iter().any(|a| type_mentions_param(a, params))
+        }
+        Type::Function(ps, r, _) => {
+            ps.iter().any(|p| type_mentions_param(p, params)) || type_mentions_param(r, params)
+        }
+        Type::Tensor(_, dims, _) => dims.iter().any(|d| type_mentions_param(d, params)),
+        Type::Projection(n) => n
+            .text
+            .split('.')
+            .next()
+            .is_some_and(|base| params.contains(base)),
+        _ => false,
+    }
+}
+
+fn fn_uses_generic_trait_bound(f: &shiki_syntax::Function, outer: &[TypeParam]) -> bool {
+    if f.equations.is_empty() {
+        return false;
+    }
+    let params: HashSet<&str> = outer
+        .iter()
+        .chain(&f.generics)
+        .map(|g| g.name.text.as_str())
+        .collect();
+    if params.is_empty() {
+        return false;
+    }
+    // Positional type arguments of non-operator generic trait bounds (e.g.
+    // `X: Conv[T]`, `X: From[T]`) are encoded as `@0`, `@1`, ... equations in
+    // `shiki-syntax`. Established Edition 2026 operator bounds (`Add`, `Sub`,
+    // `Mul`, `Div`, `Rem`) and associated-type equalities (`Output = T`,
+    // `Item = T`) are NOT Stage 2-required (ADR 0149, ADR 0161, ADR 0389).
+    f.equations.iter().any(|eq| {
+        eq.item.text.starts_with('@')
+            && !matches!(
+                eq.interface.text.as_str(),
+                "Add" | "Sub" | "Mul" | "Div" | "Rem"
+            )
+            && type_mentions_param(&eq.ty, &params)
+    })
+}
+
 fn program_requires_stage2(program: &Program) -> Option<&'static str> {
     for f in &program.functions {
         if fn_uses_const_var(f, &[]) {
             return Some("const generic value expression");
+        }
+        if fn_uses_generic_trait_bound(f, &[]) {
+            return Some("generic trait bound");
         }
     }
     for i in &program.impls {
@@ -328,12 +377,18 @@ fn program_requires_stage2(program: &Program) -> Option<&'static str> {
             if fn_uses_const_var(m, &i.generics) {
                 return Some("const generic value expression");
             }
+            if fn_uses_generic_trait_bound(m, &i.generics) {
+                return Some("generic trait bound");
+            }
         }
     }
     for t in program.traits.iter().chain(&program.templates) {
         for d in &t.defaults {
             if fn_uses_const_var(d, &t.generics) {
                 return Some("const generic value expression");
+            }
+            if fn_uses_generic_trait_bound(d, &t.generics) {
+                return Some("generic trait bound");
             }
         }
     }
@@ -444,11 +499,13 @@ pub fn stage_a_package_candidate(sources: &[(String, String)]) -> bool {
 }
 
 /// Best-effort Stage A package-wide scan starting from a filesystem entry path
-/// (file, directory, or `shiki.toml`), traversing local relative imports.
+/// (file, directory, or `shiki.toml`), traversing local relative imports,
+/// sibling `tests/` modules, and transitive `[dependencies]` path dependencies.
 /// Used on Stage 0-only builds to detect Stage 2 syntax even in imported
 /// modules or dependencies.
 pub fn stage0_only_reason_for_path(entry: &Path) -> Option<(PathBuf, &'static str)> {
     let mut visited = BTreeSet::new();
+    let mut visited_pkgs = BTreeSet::new();
     let mut queue = Vec::new();
     let base_dir: PathBuf;
 
@@ -456,11 +513,7 @@ pub fn stage0_only_reason_for_path(entry: &Path) -> Option<(PathBuf, &'static st
         let manifest = entry.join("shiki.toml");
         if manifest.is_file() {
             base_dir = entry.join("src");
-            collect_shiki_files(&base_dir, &mut queue);
-            let tests_dir = entry.join("tests");
-            if tests_dir.is_dir() {
-                collect_shiki_files(&tests_dir, &mut queue);
-            }
+            collect_manifest_package(entry, true, &mut visited_pkgs, &mut queue);
         } else {
             base_dir = entry.to_path_buf();
             collect_shiki_files(entry, &mut queue);
@@ -468,11 +521,7 @@ pub fn stage0_only_reason_for_path(entry: &Path) -> Option<(PathBuf, &'static st
     } else if entry.file_name().is_some_and(|n| n == "shiki.toml") {
         let root = entry.parent().unwrap_or_else(|| Path::new("."));
         base_dir = root.join("src");
-        collect_shiki_files(&base_dir, &mut queue);
-        let tests_dir = root.join("tests");
-        if tests_dir.is_dir() {
-            collect_shiki_files(&tests_dir, &mut queue);
-        }
+        collect_manifest_package(root, true, &mut visited_pkgs, &mut queue);
     } else if entry.is_file() {
         base_dir = entry
             .parent()
@@ -480,6 +529,14 @@ pub fn stage0_only_reason_for_path(entry: &Path) -> Option<(PathBuf, &'static st
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
         queue.push(entry.to_path_buf());
+        if let Ok(canon) = fs::canonicalize(entry)
+            && let Some(pkg_root) = canon
+                .ancestors()
+                .skip(1)
+                .find(|d| d.join("shiki.toml").is_file() && canon.starts_with(d.join("src")))
+        {
+            collect_manifest_deps(pkg_root, &mut visited_pkgs, &mut queue);
+        }
     } else {
         return None;
     }
@@ -520,6 +577,55 @@ pub fn stage0_only_reason_for_path(entry: &Path) -> Option<(PathBuf, &'static st
         }
     }
     None
+}
+
+fn collect_manifest_package(
+    pkg_root: &Path,
+    include_tests: bool,
+    visited_pkgs: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    let key = fs::canonicalize(pkg_root).unwrap_or_else(|_| pkg_root.to_path_buf());
+    if !visited_pkgs.insert(key) {
+        return;
+    }
+    collect_shiki_files(&pkg_root.join("src"), out);
+    if include_tests {
+        let tests_dir = pkg_root.join("tests");
+        if tests_dir.is_dir() {
+            collect_shiki_files(&tests_dir, out);
+        }
+    }
+    collect_manifest_deps(pkg_root, visited_pkgs, out);
+}
+
+fn collect_manifest_deps(
+    pkg_root: &Path,
+    visited_pkgs: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    let manifest = pkg_root.join("shiki.toml");
+    let Ok(text) = fs::read_to_string(&manifest) else {
+        return;
+    };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return;
+    };
+    let Some(deps) = doc.get("dependencies").and_then(|v| v.as_table_like()) else {
+        return;
+    };
+    for (_, spec) in deps.iter() {
+        if let Some(rel) = spec
+            .as_table_like()
+            .and_then(|t| t.get("path"))
+            .and_then(|p| p.as_str())
+        {
+            let dep_dir = pkg_root.join(rel);
+            if dep_dir.join("shiki.toml").is_file() {
+                collect_manifest_package(&dep_dir, false, visited_pkgs, out);
+            }
+        }
+    }
 }
 
 fn collect_shiki_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -599,6 +705,45 @@ fn main() {
         assert_eq!(
             lexical_requires_stage2("fn f(x: Quantity[F32, Meter]) {}"),
             Some("non-F64 Quantity type")
+        );
+    }
+
+    #[test]
+    fn generic_trait_bounds_exclude_edition2026_operator_bounds() {
+        let op_bound = r#"
+fn add_twice[T: Add[T, Output = T]](a: T, b: T) -> T {
+  a + b
+}
+"#;
+        assert!(stage_a_requires_stage2_source(op_bound).is_none());
+        assert!(stage0_only_reason(op_bound).is_none());
+
+        let concrete_bound = r#"
+trait Conv[T] {
+  fn conv(self: Self) -> T
+}
+fn to_int[X: Conv[Int]](x: X) -> Int {
+  x.conv()
+}
+"#;
+        assert!(stage_a_requires_stage2_source(concrete_bound).is_none());
+
+        let generic_bound = r#"
+trait Conv[T] {
+  fn conv(self: Self) -> T
+}
+fn convert[T, X: Conv[T]](x: X) -> T {
+  x.conv()
+}
+"#;
+        assert!(needs_stage2_frontend(generic_bound));
+        assert_eq!(
+            stage_a_requires_stage2_source(generic_bound),
+            Some("generic trait bound")
+        );
+        assert_eq!(
+            stage0_only_reason(generic_bound),
+            Some("generic trait bound")
         );
     }
 }

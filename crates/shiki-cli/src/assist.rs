@@ -207,11 +207,39 @@ renderNotebook(document.getElementById("book"),{},renderBook);
     Ok(())
 }
 
+fn wants_json(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(i, arg)| {
+        arg == "--format=json"
+            || (arg == "--format" && args.get(i + 1).is_some_and(|v| v == "json"))
+    })
+}
+
+fn format_json_error(msg: &str) -> String {
+    if msg.trim_start().starts_with('{') {
+        return msg.to_owned();
+    }
+    let code = msg
+        .find("SHK-")
+        .and_then(|idx| msg.get(idx..idx + 8))
+        .unwrap_or("SHK-I001");
+    json!({
+        "schemaVersion": 1,
+        "severity": "error",
+        "code": code,
+        "message": msg,
+    })
+    .to_string()
+}
+
 pub fn command(args: &[String]) -> ExitCode {
     match run(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("{msg}");
+            if wants_json(args) {
+                eprintln!("{}", format_json_error(&msg));
+            } else {
+                eprintln!("{msg}");
+            }
             ExitCode::FAILURE
         }
     }

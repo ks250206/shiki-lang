@@ -1792,6 +1792,8 @@ fn operation(st: St, n: Name, args: Array[Int], handled: Bool) -> Out {
 }
 
 fn handler(st: St, n: Name, t: Ty, args: Array[Int]) -> Out {
+  // The handled effects still happen inside the call (mirrors Stage 0 effects.rs).
+  let st = St { performed: st.performed + 1, ..st }
   let (st, r) = fresh(st)
   let row = Row { tail: Some("e"), ..types.pure() }
   match t {
@@ -4165,6 +4167,7 @@ fn task(st: St, v: Int) -> Out {
   match kind_of(st, v) {
     Some(ExprKind.Method(_)) => return expr(st, v),
     Some(ExprKind.Handle(n)) => {
+      let st = St { performed: st.performed + 1, ..st }
       arity(st, n, 2, e.children.len() - 1)?
       let (next, op) = expr(st, e.children[0])?
       match op {
@@ -4188,6 +4191,7 @@ fn task(st: St, v: Int) -> Out {
         return Ok((st, Ty.TyResult(r, Ty.TyString)))
       }
       if n.text == "Console.capture" || n.text == "Console.handle" {
+        let st = St { performed: st.performed + 1, ..st }
         let capture = n.text == "Console.capture"
         arity(st, n, if capture { 1 } else { 2 }, args.len())?
         let inner = Row { labels: st.allowed.labels.push("Console"), ..st.allowed }
