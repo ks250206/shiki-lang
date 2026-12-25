@@ -11,17 +11,21 @@
 use crate::{Project, lines::Lines, package};
 use serde_json::{Map, Value, json};
 use shiki_compiler::{compiler_host, stage2_detect, stage2_query};
-use shiki_syntax::{Expr, ExprKind, Kind, Literal, Span, Statement};
+use shiki_syntax::{Expr, ExprKind, Kind, Literal, Span, Statement, TUPLE};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::OnceLock,
 };
 
 const POLICY_SCHEMA: u32 = 1;
 const VALID_TARGETS: &[&str] = &["interpreter", "native", "wasi", "wasm", "wasip2"];
+
+type PolicyError = (Option<String>, String);
+type ModuleEffects = (Option<String>, Vec<String>);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TargetKind {
@@ -116,6 +120,67 @@ impl TargetKind {
             ),
         }
     }
+
+    /// Operations that are statically unsupported on this target even when a
+    /// related policy grant (e.g. `files`) is present (`compiler/wasi_host.shiki`).
+    fn unsupported_operation_reason(self, op: &str, cap: &str) -> Option<String> {
+        if self.is_wasi_family() {
+            match op {
+                "Fs.read_at" | "Fs.seek" | "Fs.position" | "Fs.write_at" => {
+                    return Some("random file access is not implemented on WASI".to_owned());
+                }
+                "Process.run"
+                | "Process.spawn"
+                | "std.process.start"
+                | "std.process.run"
+                | "std.process.spawn"
+                | "std.process.checked"
+                | "std.process.wait"
+                | "std.process.try_wait"
+                | "std.process.kill" => {
+                    return Some("WASI cannot start a process".to_owned());
+                }
+                "Signal.listen" | "Signal.next" => {
+                    return Some("WASI delivers no signals".to_owned());
+                }
+                "Sys.hostname" => return Some("WASI has no host name".to_owned()),
+                "Sys.pid" => return Some("WASI has no process identifier".to_owned()),
+                "Sys.cwd" => {
+                    return Some(
+                        "WASI has no working directory; paths are relative to a granted root"
+                            .to_owned(),
+                    );
+                }
+                "Sys.home_dir" => return Some("WASI has no home directory".to_owned()),
+                "Sys.temp_dir" => {
+                    return Some(
+                        "WASI has no system temporary directory; use Fs.create_temp_dir with files.temp"
+                            .to_owned(),
+                    );
+                }
+                "Cli.read_frame" => {
+                    return Some("framed standard input is a compiler service".to_owned());
+                }
+                _ => {}
+            }
+        }
+        if !self.supports_capability(cap) {
+            if self.is_wasi_family()
+                && !self.is_wasip2()
+                && (cap.starts_with("network") || cap == "effect.Network")
+            {
+                return Some(format!(
+                    "{op} is not supported on target '{}'; network requires --target wasip2",
+                    self.as_str()
+                ));
+            }
+            return Some(format!(
+                "{op} is not supported on target '{}'",
+                self.as_str()
+            ));
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -148,17 +213,65 @@ impl Location {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct SpawnCallTarget {
+    program: Option<String>,
+    argv: Option<Vec<String>>,
+    stdin_nonempty: Option<bool>,
+    env: Option<BTreeMap<String, String>>,
+    cwd: Option<String>,
+}
+
+impl SpawnCallTarget {
+    fn is_fully_known(&self) -> bool {
+        self.argv.is_some()
+            && self.stdin_nonempty.is_some()
+            && self.env.is_some()
+            && self.cwd.is_some()
+    }
+
+    fn unknown_reason(&self) -> String {
+        let mut parts = Vec::new();
+        if self.argv.is_none() {
+            parts.push("argv");
+        }
+        if self.stdin_nonempty.is_none() {
+            parts.push("stdin");
+        }
+        if self.env.is_none() {
+            parts.push("env");
+        }
+        if self.cwd.is_none() {
+            parts.push("cwd");
+        }
+        format!("non-literal Process.spawn {}", parts.join(", "))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DnsCallTarget {
+    host: Option<String>,
+    port: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum TargetValue {
     None,
     Literal(String),
     Pair(String, String),
     Command(Vec<String>),
+    Spawn(SpawnCallTarget),
+    Dns(DnsCallTarget),
     Unknown { reason: String },
 }
 
 impl TargetValue {
     fn is_unknown(&self) -> bool {
-        matches!(self, Self::Unknown { .. })
+        match self {
+            Self::Unknown { .. } => true,
+            Self::Spawn(s) => !s.is_fully_known(),
+            Self::Dns(d) => d.host.is_none() || d.port.is_none(),
+            _ => false,
+        }
     }
 
     fn to_json(&self) -> Value {
@@ -171,6 +284,42 @@ impl TargetValue {
             Self::Command(argv) => {
                 json!({ "kind": "literal", "value": argv.join(" "), "argv": argv })
             }
+            Self::Spawn(s) => {
+                if s.is_fully_known() {
+                    let argv = s.argv.as_ref().unwrap();
+                    json!({
+                        "kind": "literal",
+                        "value": argv.join(" "),
+                        "argv": argv,
+                        "stdin": s.stdin_nonempty,
+                        "env": s.env,
+                        "cwd": s.cwd,
+                    })
+                } else {
+                    json!({
+                        "kind": "unknown",
+                        "reason": s.unknown_reason(),
+                        "argv": s.argv,
+                        "stdin": s.stdin_nonempty,
+                        "env": s.env,
+                        "cwd": s.cwd,
+                    })
+                }
+            }
+            Self::Dns(d) => match (&d.host, d.port) {
+                (Some(host), Some(port)) => {
+                    json!({ "kind": "literal", "value": format!("{host}:{port}"), "host": host, "port": port })
+                }
+                (Some(host), None) => {
+                    json!({ "kind": "unknown", "reason": "non-literal DNS port", "host": host })
+                }
+                (None, Some(port)) => {
+                    json!({ "kind": "unknown", "reason": "non-literal DNS hostname", "port": port })
+                }
+                (None, None) => {
+                    json!({ "kind": "unknown", "reason": "non-literal DNS hostname and port" })
+                }
+            },
             Self::Unknown { reason } => json!({ "kind": "unknown", "reason": reason }),
         }
     }
@@ -181,6 +330,19 @@ impl TargetValue {
             Self::Literal(v) => format!("{v:?}"),
             Self::Pair(a, b) => format!("{a:?} ({b:?})"),
             Self::Command(argv) => format!("{argv:?}"),
+            Self::Spawn(s) => {
+                if s.is_fully_known() {
+                    format!("{:?}", s.argv.as_ref().unwrap())
+                } else {
+                    format!("unknown ({})", s.unknown_reason())
+                }
+            }
+            Self::Dns(d) => match (&d.host, d.port) {
+                (Some(h), Some(p)) => format!("{h:?}:{p}"),
+                (Some(h), None) => format!("unknown ({h:?}, non-literal port)"),
+                (None, Some(p)) => format!("unknown (non-literal host, port {p})"),
+                (None, None) => "unknown (non-literal host and port)".to_owned(),
+            },
             Self::Unknown { reason } => format!("unknown ({reason})"),
         }
     }
@@ -201,6 +363,10 @@ struct ModuleReport {
     module_name: Option<String>,
     declared_effects: Vec<String>,
     is_dependency: bool,
+    /// True when this module uses `std.process.start/wait/try_wait/kill` whose
+    /// internal `\0process` handle declares `FileSystem` without requiring a
+    /// `files` grant (`host/jobs.rs:517`).
+    uses_process_start_handle: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -491,15 +657,22 @@ fn run_explain(args: &[String]) -> ExitCode {
         let unknowns: Vec<Value> = analysis
             .requirements
             .iter()
-            .filter_map(|r| match &r.target {
-                TargetValue::Unknown { reason } => Some(json!({
+            .filter_map(|r| {
+                let reason = match &r.target {
+                    TargetValue::Unknown { reason } => Some(reason.clone()),
+                    TargetValue::Spawn(s) if !s.is_fully_known() => Some(s.unknown_reason()),
+                    TargetValue::Dns(d) if d.host.is_none() || d.port.is_none() => {
+                        Some("non-literal DNS hostname or port".to_owned())
+                    }
+                    _ => None,
+                }?;
+                Some(json!({
                     "capability": r.capability,
                     "operation": r.operation,
                     "reason": reason,
                     "package": r.package,
                     "location": r.location.to_json(),
-                })),
-                _ => None,
+                }))
             })
             .collect();
         let deps = analysis
@@ -763,7 +936,7 @@ fn run_check(args: &[String]) -> ExitCode {
 fn open_policy_project(
     path: Option<&str>,
     opts: &package::Options,
-) -> Result<Project, (Option<String>, String)> {
+) -> Result<Project, PolicyError> {
     match path {
         Some(p)
             if Path::new(p).is_file()
@@ -807,11 +980,10 @@ fn package_label(project: &Project, id: usize) -> String {
     format!("dep#{id}")
 }
 
-fn collect_project_modules(
-    project: &Project,
-) -> Result<(String, Vec<ModuleSource>), (Option<String>, String)> {
+fn collect_project_modules(project: &Project) -> Result<(String, Vec<ModuleSource>), PolicyError> {
     let mut modules = Vec::new();
     let mut seen_keys = BTreeSet::new();
+    let mut used_paths = BTreeSet::new();
 
     let entry_display = project.entry.display().to_string();
 
@@ -819,39 +991,60 @@ fn collect_project_modules(
         let entry_src = fs::read_to_string(&project.entry)
             .map_err(|e| (Some(entry_display.clone()), e.to_string()))?;
         seen_keys.insert((0usize, entry_display.clone()));
+        used_paths.insert(entry_display.clone());
         modules.push(ModuleSource {
             package: "root".to_owned(),
             path: entry_display.clone(),
             source: entry_src.clone(),
             is_dependency: false,
         });
-        // Follow local non-stdlib imports transitively.
-        let mut pending: Vec<String> = crate::imports::parse_imports(&entry_src)
-            .unwrap_or_default()
+        // Follow local non-stdlib imports transitively. Fail closed on import
+        // parse errors or missing/unreadable imported modules!
+        let parsed = crate::imports::parse_imports(&entry_src).map_err(|d| {
+            (
+                Some(entry_display.clone()),
+                format!("failed to parse imports: {}", d.message),
+            )
+        })?;
+        let mut pending: Vec<(String, String)> = parsed
             .into_iter()
-            .map(|i| i.path)
+            .map(|i| (entry_display.clone(), i.path))
             .collect();
-        while let Some(imp) = pending.pop() {
-            if imp.starts_with("std.") {
-                continue;
-            }
+        while let Some((from_path, imp)) = pending.pop() {
             let (pkg_id, module) = project.resolve(0, &imp);
             let file_path = project.module_file(pkg_id, &module);
+            // Skip bundled stdlib modules unless overridden by a local file.
+            if imp.starts_with("std.")
+                && shiki_interpreter::standard_module(&imp).is_some()
+                && !file_path.exists()
+            {
+                continue;
+            }
             let key = (pkg_id, file_path.display().to_string());
             if !seen_keys.insert(key.clone()) {
                 continue;
             }
-            if let Ok(text) = fs::read_to_string(&file_path) {
-                if let Ok(nested) = crate::imports::parse_imports(&text) {
-                    pending.extend(nested.into_iter().map(|i| i.path));
-                }
-                modules.push(ModuleSource {
-                    package: package_label(project, pkg_id),
-                    path: key.1,
-                    source: text,
-                    is_dependency: pkg_id != 0,
-                });
-            }
+            let text = fs::read_to_string(&file_path).map_err(|e| {
+                let err = project.not_found(pkg_id, &module, &file_path, e);
+                (
+                    Some(from_path.clone()),
+                    format!("cannot read imported module '{imp}': {err}"),
+                )
+            })?;
+            let nested = crate::imports::parse_imports(&text).map_err(|d| {
+                (
+                    Some(key.1.clone()),
+                    format!("failed to parse imports: {}", d.message),
+                )
+            })?;
+            pending.extend(nested.into_iter().map(|i| (key.1.clone(), i.path)));
+            let unique_path = disambiguate_path(&mut used_paths, &key.1, pkg_id);
+            modules.push(ModuleSource {
+                package: package_label(project, pkg_id),
+                path: unique_path,
+                source: text,
+                is_dependency: pkg_id != 0,
+            });
         }
         return Ok((entry_display, modules));
     }
@@ -866,10 +1059,11 @@ fn collect_project_modules(
                 if !rel_key.ends_with(".shiki") {
                     continue;
                 }
-                let display = format!("{label}/{rel_key}");
-                if !seen_keys.insert((id, display.clone())) {
+                let raw_display = format!("{label}/{rel_key}");
+                if !seen_keys.insert((id, raw_display.clone())) {
                     continue;
                 }
+                let display = disambiguate_path(&mut used_paths, &raw_display, id);
                 modules.push(ModuleSource {
                     package: label.clone(),
                     path: display,
@@ -887,12 +1081,13 @@ fn collect_project_modules(
                 files.insert(0, project.entry.clone());
             }
             for file in files {
-                let display = file.display().to_string();
-                if !seen_keys.insert((id, display.clone())) {
+                let raw_display = file.display().to_string();
+                if !seen_keys.insert((id, raw_display.clone())) {
                     continue;
                 }
                 let text = fs::read_to_string(&file)
-                    .map_err(|e| (Some(display.clone()), e.to_string()))?;
+                    .map_err(|e| (Some(raw_display.clone()), e.to_string()))?;
+                let display = disambiguate_path(&mut used_paths, &raw_display, id);
                 modules.push(ModuleSource {
                     package: label.clone(),
                     path: display,
@@ -913,8 +1108,20 @@ fn collect_project_modules(
     Ok((entry_display, modules))
 }
 
-type PolicyError = (Option<String>, String);
-type ModuleEffects = (Option<String>, Vec<String>);
+/// Ensure every module sent to Stage 2 `module-info` has a unique path string,
+/// even when two locked packages share the same name/layout.
+fn disambiguate_path(used: &mut BTreeSet<String>, candidate: &str, pkg_id: usize) -> String {
+    if used.insert(candidate.to_owned()) {
+        return candidate.to_owned();
+    }
+    let mut attempt = format!("#{pkg_id}:{candidate}");
+    let mut n = 1usize;
+    while !used.insert(attempt.clone()) {
+        attempt = format!("#{pkg_id}_{n}:{candidate}");
+        n += 1;
+    }
+    attempt
+}
 
 fn query_declared_effects(modules: &[ModuleSource]) -> Result<Vec<ModuleEffects>, PolicyError> {
     let query_inputs: Vec<(&str, &str)> = modules
@@ -1002,7 +1209,7 @@ fn query_declared_effects(modules: &[ModuleSource]) -> Result<Vec<ModuleEffects>
 fn analyze_target(
     path: Option<&str>,
     opts: &package::Options,
-) -> Result<AnalysisResult, (Option<String>, String)> {
+) -> Result<AnalysisResult, PolicyError> {
     let project = open_policy_project(path, opts)?;
     let (entry, module_sources) = collect_project_modules(&project)?;
     let declared_per_module = query_declared_effects(&module_sources)?;
@@ -1015,25 +1222,35 @@ fn analyze_target(
         for eff in &declared_effects {
             all_effects.insert(eff.clone());
         }
-        extract_module_requirements(m, &mut requirements);
+        let uses_process_start_handle = extract_module_requirements(m, &mut requirements);
         module_reports.push(ModuleReport {
             package: m.package.clone(),
             path: m.path.clone(),
             module_name,
             declared_effects,
             is_dependency: m.is_dependency,
+            uses_process_start_handle,
         });
     }
 
     // Fail-closed: if any policy-gated effect is declared in the project or
-    // its dependencies without any direct host call observed anywhere in the
-    // resolved sources (e.g. via a stdlib wrapper like `std.web` or `std.fs`
-    // or a higher-order callback), emit an explicit `unknown`-target
-    // requirement so `explain` and `check` never miss it.
+    // its dependencies without any direct host call or resolved stdlib wrapper
+    // observed anywhere in the resolved sources (e.g. via a higher-order
+    // effectful callback), emit an explicit `unknown`-target requirement.
+    // Exception (ADR 0376, host/jobs.rs:517): `std.process.start/wait/try_wait/kill`
+    // declare `FileSystem` solely for an internal `\0process` handle that needs
+    // NO `files` grant!
     let observed_effects: BTreeSet<String> =
         requirements.iter().map(|r| r.effect.clone()).collect();
+    let any_process_start_handle = module_reports.iter().any(|m| m.uses_process_start_handle);
     for mr in &module_reports {
         for eff in &mr.declared_effects {
+            if eff == "FileSystem"
+                && !observed_effects.contains("FileSystem")
+                && any_process_start_handle
+            {
+                continue;
+            }
             if !observed_effects.contains(eff)
                 && let Some((cap, fields)) = fallback_effect_requirement(eff)
             {
@@ -1112,7 +1329,266 @@ fn fallback_effect_requirement(effect: &str) -> Option<(&'static str, &'static [
 }
 
 // ============================================================================
-// Static Host-Call Inspection (AST + Phase 17 Token Fallback)
+// Standard Library Import & Wrapper Resolution
+// ============================================================================
+
+#[derive(Default)]
+struct StdImports {
+    /// Local module alias -> standard module path (e.g. "fs" -> "std.fs").
+    aliases: BTreeMap<String, String>,
+    /// Braced imported function name -> (std module path, original function name).
+    items: BTreeMap<String, (String, String)>,
+}
+
+impl StdImports {
+    fn from_source(source: &str) -> Self {
+        let mut out = Self::default();
+        if let Ok(imports) = crate::imports::parse_imports(source) {
+            for imp in imports {
+                if !imp.path.starts_with("std.") {
+                    continue;
+                }
+                if imp.names.is_empty() {
+                    out.aliases.insert(imp.alias.text, imp.path);
+                } else {
+                    for name in imp.names {
+                        out.items
+                            .insert(name.text.clone(), (imp.path.clone(), name.text));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve_qualified(&self, alias: &str, member: &str) -> Option<(String, String)> {
+        let std_mod = self.aliases.get(alias)?;
+        Some((std_mod.clone(), member.to_owned()))
+    }
+
+    fn resolve_bare(&self, name: &str) -> Option<(String, String)> {
+        self.items.get(name).cloned()
+    }
+}
+
+type StdEffectsMap = BTreeMap<String, BTreeMap<String, Vec<String>>>;
+
+/// Inspect bundled `std/*.shiki` modules once to know the declared effects of
+/// any public stdlib function not already covered by our exact wrapper table.
+fn std_function_effects(std_mod: &str, func_name: &str) -> Vec<String> {
+    static CACHE: OnceLock<std::sync::Mutex<StdEffectsMap>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let funcs = guard.entry(std_mod.to_owned()).or_insert_with(|| {
+        let mut map = BTreeMap::new();
+        if let Some(src) = shiki_interpreter::standard_module(std_mod)
+            && let Ok(prog) = shiki_syntax::parse_syntax(src)
+        {
+            for f in prog.functions {
+                let effs: Vec<String> = f
+                    .effects
+                    .labels
+                    .into_iter()
+                    .filter(|e| shiki_syntax::EFFECTS.contains(&e.as_str()))
+                    .collect();
+                map.insert(f.name.text, effs);
+            }
+        }
+        map
+    });
+    funcs.get(func_name).cloned().unwrap_or_default()
+}
+
+/// Classification of a `std.*` wrapper call.
+enum StdWrapperMatch {
+    /// Maps directly to one or more exact host operation specs.
+    Exact(Vec<OpSpec>),
+    /// `std.process.start/wait/try_wait/kill`: uses `starts` grant and internal
+    /// `\0process` handle (never requires `files`).
+    ProcessStart { is_start: bool },
+    /// `std.process.checked(path, argv)`: tries `spawns`, falls back to `processes`.
+    ProcessChecked,
+    /// Unknown/generic effectful stdlib function -> emit effect-level unknown
+    /// requirements for each policy-gated effect it declares.
+    DeclaredEffects(Vec<String>),
+}
+
+fn classify_std_wrapper(std_mod: &str, func: &str) -> Option<StdWrapperMatch> {
+    use TargetExtractMode::*;
+    let exact_one = |spec: OpSpec| Some(StdWrapperMatch::Exact(vec![spec]));
+    match (std_mod, func) {
+        // std.fs wrappers
+        (
+            "std.fs",
+            "exists" | "metadata" | "is_file" | "is_dir" | "read_text" | "read_bytes" | "list"
+            | "open_lines" | "open_lines_with" | "read_all_lines" | "open_reader" | "read_csv",
+        ) => exact_one(OpSpec {
+            capability: "fs.read",
+            effect: "FileSystem",
+            policy_fields: &["files.allow:read", "read_root"],
+            target_mode: ArgString(0),
+        }),
+        (
+            "std.fs",
+            "write_text" | "write_bytes" | "create_dir" | "create_dir_all" | "create_writer",
+        ) => exact_one(OpSpec {
+            capability: "fs.create",
+            effect: "FileSystem",
+            policy_fields: &["files.allow:create", "create_root"],
+            target_mode: ArgString(0),
+        }),
+        (
+            "std.fs",
+            "remove" | "append_text" | "append_writer" | "replace_text" | "replace_bytes",
+        ) => exact_one(OpSpec {
+            capability: "fs.modify",
+            effect: "FileSystem",
+            policy_fields: &["files.allow:modify", "modify_root"],
+            target_mode: ArgString(0),
+        }),
+        ("std.fs", "rename") => exact_one(OpSpec {
+            capability: "fs.modify",
+            effect: "FileSystem",
+            policy_fields: &["files.allow:modify", "modify_root"],
+            target_mode: ArgPair(0, 1),
+        }),
+        ("std.fs", "create_temp_dir" | "create_temp_file" | "remove_temp") => exact_one(OpSpec {
+            capability: "fs.temp",
+            effect: "FileSystem",
+            policy_fields: &["files.temp", "files.allow:create", "files.allow:modify"],
+            target_mode: ArgString(0),
+        }),
+        ("std.fs", "next_line" | "close_lines") => exact_one(OpSpec {
+            capability: "fs.handle",
+            effect: "FileSystem",
+            policy_fields: &[],
+            target_mode: None,
+        }),
+
+        // std.process wrappers
+        ("std.process", "start") => Some(StdWrapperMatch::ProcessStart { is_start: true }),
+        ("std.process", "wait" | "try_wait" | "kill") => {
+            Some(StdWrapperMatch::ProcessStart { is_start: false })
+        }
+        ("std.process", "spawn") => exact_one(OpSpec {
+            capability: "process.spawn",
+            effect: "Process",
+            policy_fields: &["spawns"],
+            target_mode: ProcessSpawn,
+        }),
+        ("std.process", "run") => exact_one(OpSpec {
+            capability: "process.spawn",
+            effect: "Process",
+            policy_fields: &["spawns"],
+            target_mode: AlwaysUnknown("std.process.Command builder"),
+        }),
+        ("std.process", "checked") => Some(StdWrapperMatch::ProcessChecked),
+
+        // std.web wrappers
+        ("std.web", "request" | "request_stream") => exact_one(OpSpec {
+            capability: "network.connect",
+            effect: "Network",
+            policy_fields: &["network", "http"],
+            target_mode: ArgString(0),
+        }),
+        ("std.web", "https" | "https_stream") => exact_one(OpSpec {
+            capability: "network.tls",
+            effect: "Network",
+            policy_fields: &["network", "tls", "http"],
+            target_mode: ArgPair(0, 1),
+        }),
+        ("std.web", "http3") => exact_one(OpSpec {
+            capability: "network.http3",
+            effect: "Network",
+            policy_fields: &["http3", "network", "tls"],
+            target_mode: ArgPair(0, 1),
+        }),
+        ("std.web", "listen_stream") => exact_one(OpSpec {
+            capability: "network.listen",
+            effect: "Network",
+            policy_fields: &["listen"],
+            target_mode: ArgString(0),
+        }),
+        ("std.web", "listen_stream_tls") => exact_one(OpSpec {
+            capability: "network.tls_listen",
+            effect: "Network",
+            policy_fields: &["listen", "tls_listen"],
+            target_mode: ArgString(0),
+        }),
+        ("std.web", "serve_until_signal") => Some(StdWrapperMatch::Exact(vec![
+            OpSpec {
+                capability: "network.handle",
+                effect: "Network",
+                policy_fields: &[],
+                target_mode: None,
+            },
+            OpSpec {
+                capability: "signals",
+                effect: "Process",
+                policy_fields: &["signals"],
+                target_mode: None,
+            },
+        ])),
+        (
+            "std.web",
+            "send" | "accept" | "respond" | "serve" | "serve_async" | "serve_concurrent"
+            | "send_stream" | "start_upload" | "finish_upload" | "upload" | "abort_stream"
+            | "accept_stream" | "read_request" | "respond_stream" | "respond_whole"
+            | "respond_events" | "send_event",
+        ) => exact_one(OpSpec {
+            capability: "network.handle",
+            effect: "Network",
+            policy_fields: &[],
+            target_mode: None,
+        }),
+
+        // std.email wrappers
+        ("std.email", "send" | "send_raw") => exact_one(OpSpec {
+            capability: "network.smtp",
+            effect: "Network",
+            policy_fields: &["smtp", "network"],
+            target_mode: AlwaysUnknown("std.email.SmtpServer value"),
+        }),
+
+        // std.ulid & std.nanoid wrappers
+        ("std.ulid", "new" | "next_monotonic") => Some(StdWrapperMatch::Exact(vec![
+            OpSpec {
+                capability: "clock",
+                effect: "Clock",
+                policy_fields: &["clock"],
+                target_mode: None,
+            },
+            OpSpec {
+                capability: "random",
+                effect: "Random",
+                policy_fields: &["random"],
+                target_mode: None,
+            },
+        ])),
+        ("std.nanoid", "new" | "with_alphabet") => exact_one(OpSpec {
+            capability: "random",
+            effect: "Random",
+            policy_fields: &["random"],
+            target_mode: None,
+        }),
+
+        // Fallback: dynamically inspect bundled stdlib signature for policy-gated effects!
+        _ => {
+            let effs: Vec<String> = std_function_effects(std_mod, func)
+                .into_iter()
+                .filter(|e| fallback_effect_requirement(e).is_some())
+                .collect();
+            if effs.is_empty() {
+                Option::None
+            } else {
+                Some(StdWrapperMatch::DeclaredEffects(effs))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Static Host-Call Inspection (AST + Phase 17 Token Scanner)
 // ============================================================================
 
 struct OpSpec {
@@ -1128,8 +1604,11 @@ enum TargetExtractMode {
     ArgString(usize),
     ArgPair(usize, usize),
     ProcessArgv,
+    ProcessSpawn,
+    DnsResolve,
     StaticLiteral(&'static str),
     DbInStatement,
+    AlwaysUnknown(&'static str),
 }
 
 fn classify_host_operation(op: &str) -> Option<OpSpec> {
@@ -1284,14 +1763,14 @@ fn classify_host_operation(op: &str) -> Option<OpSpec> {
         "Http3.request" => OpSpec {
             capability: "network.http3",
             effect: "Network",
-            policy_fields: &["http3"],
+            policy_fields: &["http3", "network", "tls"],
             target_mode: ArgPair(0, 1),
         },
         "Dns.resolve" => OpSpec {
             capability: "network.dns",
             effect: "Network",
             policy_fields: &["dns", "network"],
-            target_mode: ArgString(0),
+            target_mode: DnsResolve,
         },
         "Http.listen" | "Http.stream_listen" | "Http.serve_once" | "WebSocket.accept" => OpSpec {
             capability: "network.listen",
@@ -1332,8 +1811,8 @@ fn classify_host_operation(op: &str) -> Option<OpSpec> {
         "Smtp.send" => OpSpec {
             capability: "network.smtp",
             effect: "Network",
-            policy_fields: &["smtp"],
-            target_mode: ArgString(0),
+            policy_fields: &["smtp", "network"],
+            target_mode: ArgPair(0, 1),
         },
         "Http.send"
         | "Http.protocol"
@@ -1382,7 +1861,7 @@ fn classify_host_operation(op: &str) -> Option<OpSpec> {
             target_mode: None,
         },
 
-        // Process & Signals
+        // Process & Signals (disjoint `processes` vs `spawns` per host/process.rs:1)
         "Process.run" => OpSpec {
             capability: "process.run",
             effect: "Process",
@@ -1392,14 +1871,8 @@ fn classify_host_operation(op: &str) -> Option<OpSpec> {
         "Process.spawn" => OpSpec {
             capability: "process.spawn",
             effect: "Process",
-            policy_fields: &["spawns", "processes"],
-            target_mode: ProcessArgv,
-        },
-        "Process.start" => OpSpec {
-            capability: "process.start",
-            effect: "Process",
-            policy_fields: &["starts"],
-            target_mode: ArgString(0),
+            policy_fields: &["spawns"],
+            target_mode: ProcessSpawn,
         },
         "Signal.listen" | "Signal.next" => OpSpec {
             capability: "signals",
@@ -1464,31 +1937,31 @@ fn classify_host_operation(op: &str) -> Option<OpSpec> {
         "Ai.generate" | "Ai.generate_int" | "Ai.chat" => OpSpec {
             capability: "ai.generate",
             effect: "LLM",
-            policy_fields: &["ai"],
+            policy_fields: &["ai", "network"],
             target_mode: None,
         },
         "Ai.embed" | "Ai.embed_batch" => OpSpec {
             capability: "ai.embed",
             effect: "LLM",
-            policy_fields: &["ai_embed"],
+            policy_fields: &["ai_embed", "network"],
             target_mode: None,
         },
         "Ai.rerank" => OpSpec {
             capability: "ai.rerank",
             effect: "LLM",
-            policy_fields: &["ai_rerank"],
+            policy_fields: &["ai_rerank", "network"],
             target_mode: None,
         },
         "Ai.stream" | "Ai.next" | "Ai.cancel" => OpSpec {
             capability: "ai.stream",
             effect: "LLM",
-            policy_fields: &["ai_stream"],
+            policy_fields: &["ai_stream", "network"],
             target_mode: None,
         },
         "Ai.tool" => OpSpec {
             capability: "ai.tools",
             effect: "LLM",
-            policy_fields: &["ai_tools"],
+            policy_fields: &["ai_tools", "network"],
             target_mode: ArgString(0),
         },
 
@@ -1530,6 +2003,7 @@ fn classify_host_operation(op: &str) -> Option<OpSpec> {
     })
 }
 
+/// Exact match with `crates/shiki-interpreter/src/check/effects.rs:7-25`.
 fn host_handler_substitutions(name: &str) -> Option<&'static [&'static str]> {
     match name {
         "Fs.handle_read" => Some(&["Fs.read_text"]),
@@ -1538,10 +2012,18 @@ fn host_handler_substitutions(name: &str) -> Option<&'static [&'static str]> {
         "Http.handle_request" => Some(&["Http.request"]),
         "Random.handle" => Some(&["Random.bytes", "Uuid.v4"]),
         "Clock.handle" => Some(&["Clock.now_millis", "Clock.monotonic_nanos", "Task.sleep"]),
-        "Db.handle" => Some(&["Db.query", "Db.execute", "Db.query_in", "Db.execute_in"]),
+        "Db.handle" => Some(&["Db"]),
         "Console.capture" | "Console.handle" => Some(&["println", "print", "eprintln"]),
         _ => None,
     }
+}
+
+fn handler_covers(active: &[&str], op: &str) -> bool {
+    active.contains(&op) || (active.contains(&"Db") && op.starts_with("Db.") && op != "Db.handle")
+}
+
+fn is_sync_console_handler(name: &str) -> bool {
+    matches!(name, "Console.capture" | "Console.handle")
 }
 
 fn make_location(path: &str, lines: &Lines<'_>, start: usize, end: usize) -> Location {
@@ -1556,17 +2038,27 @@ fn make_location(path: &str, lines: &Lines<'_>, start: usize, end: usize) -> Loc
     }
 }
 
-fn extract_module_requirements(module: &ModuleSource, out: &mut Vec<Requirement>) {
+/// Returns `true` if the module calls `std.process.start/wait/try_wait/kill`.
+fn extract_module_requirements(module: &ModuleSource, out: &mut Vec<Requirement>) -> bool {
     let lines = Lines::new(&module.source);
+    let std_imports = StdImports::from_source(&module.source);
+    let mut uses_process_start_handle = false;
+
     // Strictly non-executing parse (`parse_syntax` never evaluates comptime
     // blocks or expands macros). When Phase 17 syntax is present, Stage 2's
     // `module-info` has already validated the syntax, so we run our Phase-17
     // capable token scanner instead of failing or falling back to execution.
     if let Ok(program) = shiki_syntax::parse_syntax(&module.source) {
-        let mut active_handlers: Vec<&'static str> = Vec::new();
+        let mut ctx = ExtractCtx {
+            module,
+            lines: &lines,
+            std_imports: &std_imports,
+            out,
+            uses_process_start_handle: &mut uses_process_start_handle,
+        };
         for f in &program.functions {
             if f.extern_c {
-                out.push(Requirement {
+                ctx.out.push(Requirement {
                     capability: "unsafe.c_functions".to_owned(),
                     effect: "Unsafe".to_owned(),
                     operation: format!("extern \"C\" fn {}", f.name.text),
@@ -1583,21 +2075,38 @@ fn extract_module_requirements(module: &ModuleSource, out: &mut Vec<Requirement>
                 });
                 continue;
             }
-            walk_expr(&f.body, module, &lines, &mut active_handlers, out);
+            walk_expr(&f.body, &[], &mut ctx);
         }
         for imp in &program.impls {
             for m in &imp.methods {
-                walk_expr(&m.body, module, &lines, &mut active_handlers, out);
+                walk_expr(&m.body, &[], &mut ctx);
             }
         }
         for tr in program.traits.iter().chain(&program.templates) {
             for d in &tr.defaults {
-                walk_expr(&d.body, module, &lines, &mut active_handlers, out);
+                walk_expr(&d.body, &[], &mut ctx);
             }
         }
     } else {
-        scan_tokens_for_requirements(module, &lines, out);
+        let mut ctx = ExtractCtx {
+            module,
+            lines: &lines,
+            std_imports: &std_imports,
+            out,
+            uses_process_start_handle: &mut uses_process_start_handle,
+        };
+        scan_tokens_for_requirements(&mut ctx);
     }
+
+    uses_process_start_handle
+}
+
+struct ExtractCtx<'a> {
+    module: &'a ModuleSource,
+    lines: &'a Lines<'a>,
+    std_imports: &'a StdImports,
+    out: &'a mut Vec<Requirement>,
+    uses_process_start_handle: &'a mut bool,
 }
 
 fn expr_string_literal(e: &Expr) -> Option<String> {
@@ -1607,10 +2116,49 @@ fn expr_string_literal(e: &Expr) -> Option<String> {
     }
 }
 
+fn expr_int_literal(e: &Expr) -> Option<i64> {
+    match &e.kind {
+        ExprKind::Lit(Literal::Int(n)) => Some(*n),
+        ExprKind::Unary(op, inner) if op == "-" => {
+            expr_int_literal(inner).and_then(i64::checked_neg)
+        }
+        _ => None,
+    }
+}
+
+fn expr_string_array(e: &Expr) -> Option<Vec<String>> {
+    let ExprKind::Array(items) = &e.kind else {
+        return None;
+    };
+    items.iter().map(expr_string_literal).collect()
+}
+
+fn expr_env_pairs(e: &Expr) -> Option<BTreeMap<String, String>> {
+    let ExprKind::Array(items) = &e.kind else {
+        return None;
+    };
+    let mut map = BTreeMap::new();
+    for item in items {
+        let ExprKind::Call(callee, pair) = &item.kind else {
+            return None;
+        };
+        if callee.name.text != TUPLE || pair.len() != 2 {
+            return None;
+        }
+        let k = expr_string_literal(&pair[0])?;
+        let v = expr_string_literal(&pair[1])?;
+        map.insert(k, v);
+    }
+    Some(map)
+}
+
 fn extract_ast_target(mode: TargetExtractMode, args: &[Expr]) -> TargetValue {
     match mode {
         TargetExtractMode::None => TargetValue::None,
         TargetExtractMode::StaticLiteral(s) => TargetValue::Literal(s.to_owned()),
+        TargetExtractMode::AlwaysUnknown(reason) => TargetValue::Unknown {
+            reason: reason.to_owned(),
+        },
         TargetExtractMode::ArgString(idx) => match args.get(idx).and_then(expr_string_literal) {
             Some(s) => TargetValue::Literal(s),
             None => TargetValue::Unknown {
@@ -1634,116 +2182,306 @@ fn extract_ast_target(mode: TargetExtractMode, args: &[Expr]) -> TargetValue {
                 reason: "non-literal statement expression".to_owned(),
             },
         },
+        TargetExtractMode::DnsResolve => TargetValue::Dns(DnsCallTarget {
+            host: args.first().and_then(expr_string_literal),
+            port: args.get(1).and_then(expr_int_literal),
+        }),
         TargetExtractMode::ProcessArgv => {
             let Some(prog) = args.first().and_then(expr_string_literal) else {
                 return TargetValue::Unknown {
                     reason: "dynamic command program".to_owned(),
                 };
             };
-            let Some(Expr {
-                kind: ExprKind::Array(items),
-                ..
-            }) = args.get(1)
-            else {
+            let Some(rest) = args.get(1).and_then(expr_string_array) else {
                 return TargetValue::Unknown {
                     reason: "dynamic command arguments".to_owned(),
                 };
             };
-            let mut argv = vec![prog];
-            for item in items {
-                let Some(s) = expr_string_literal(item) else {
-                    return TargetValue::Unknown {
-                        reason: "dynamic command argument element".to_owned(),
-                    };
-                };
-                argv.push(s);
-            }
+            let mut argv = Vec::with_capacity(1 + rest.len());
+            argv.push(prog);
+            argv.extend(rest);
             TargetValue::Command(argv)
+        }
+        TargetExtractMode::ProcessSpawn => {
+            let program = args.first().and_then(expr_string_literal);
+            let argv = match (&program, args.get(1).and_then(expr_string_array)) {
+                (Some(p), Some(rest)) => {
+                    let mut full = Vec::with_capacity(1 + rest.len());
+                    full.push(p.clone());
+                    full.extend(rest);
+                    Some(full)
+                }
+                _ => None,
+            };
+            let stdin_nonempty = args
+                .get(2)
+                .and_then(expr_string_literal)
+                .map(|s| !s.is_empty());
+            let env = args.get(3).and_then(expr_env_pairs);
+            let cwd = args.get(4).and_then(expr_string_literal);
+            TargetValue::Spawn(SpawnCallTarget {
+                program,
+                argv,
+                stdin_nonempty,
+                env,
+                cwd,
+            })
         }
     }
 }
 
-fn record_ast_call(
+fn emit_std_wrapper_ast(
+    std_mod: &str,
+    func: &str,
+    span: Span,
+    args: &[Expr],
+    ctx: &mut ExtractCtx<'_>,
+) {
+    let Some(matched) = classify_std_wrapper(std_mod, func) else {
+        return;
+    };
+    let op_label = format!("{std_mod}.{func}");
+    let loc = make_location(&ctx.module.path, ctx.lines, span.start, span.end);
+    match matched {
+        StdWrapperMatch::Exact(specs) => {
+            for spec in specs {
+                let target = extract_ast_target(spec.target_mode, args);
+                ctx.out.push(Requirement {
+                    capability: spec.capability.to_owned(),
+                    effect: spec.effect.to_owned(),
+                    operation: op_label.clone(),
+                    policy_fields: spec.policy_fields.iter().map(|s| (*s).to_owned()).collect(),
+                    target,
+                    package: ctx.module.package.clone(),
+                    is_dependency: ctx.module.is_dependency,
+                    location: loc.clone(),
+                });
+            }
+        }
+        StdWrapperMatch::ProcessStart { is_start } => {
+            *ctx.uses_process_start_handle = true;
+            ctx.out.push(Requirement {
+                capability: if is_start {
+                    "process.start".to_owned()
+                } else {
+                    "process.start_handle".to_owned()
+                },
+                effect: "Process".to_owned(),
+                operation: op_label,
+                policy_fields: vec!["starts".to_owned()],
+                target: if is_start {
+                    TargetValue::Unknown {
+                        reason: "std.process.Command / Redirect value".to_owned(),
+                    }
+                } else {
+                    TargetValue::None
+                },
+                package: ctx.module.package.clone(),
+                is_dependency: ctx.module.is_dependency,
+                location: loc,
+            });
+        }
+        StdWrapperMatch::ProcessChecked => {
+            let target = extract_ast_target(TargetExtractMode::ProcessArgv, args);
+            ctx.out.push(Requirement {
+                capability: "process.checked".to_owned(),
+                effect: "Process".to_owned(),
+                operation: op_label,
+                policy_fields: vec!["spawns".to_owned(), "processes".to_owned()],
+                target,
+                package: ctx.module.package.clone(),
+                is_dependency: ctx.module.is_dependency,
+                location: loc,
+            });
+        }
+        StdWrapperMatch::DeclaredEffects(effs) => {
+            for eff in effs {
+                if let Some((cap, fields)) = fallback_effect_requirement(&eff) {
+                    ctx.out.push(Requirement {
+                        capability: cap.to_owned(),
+                        effect: eff,
+                        operation: op_label.clone(),
+                        policy_fields: fields.iter().map(|s| (*s).to_owned()).collect(),
+                        target: TargetValue::Unknown {
+                            reason: format!("std library wrapper call ({op_label})"),
+                        },
+                        package: ctx.module.package.clone(),
+                        is_dependency: ctx.module.is_dependency,
+                        location: loc.clone(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn record_ast_call_only(
     op_name: &str,
     span: Span,
     args: &[Expr],
-    module: &ModuleSource,
-    lines: &Lines<'_>,
-    active_handlers: &mut Vec<&'static str>,
-    out: &mut Vec<Requirement>,
-) -> bool {
-    if let Some(handled) = host_handler_substitutions(op_name) {
-        if let Some(first) = args.first() {
-            let prev_len = active_handlers.len();
-            active_handlers.extend_from_slice(handled);
-            walk_expr(first, module, lines, active_handlers, out);
-            active_handlers.truncate(prev_len);
-        }
-        for rest in args.iter().skip(1) {
-            walk_expr(rest, module, lines, active_handlers, out);
-        }
-        return true;
+    active_handlers: &[&str],
+    ctx: &mut ExtractCtx<'_>,
+) {
+    if handler_covers(active_handlers, op_name) {
+        return;
     }
-
-    if !active_handlers.contains(&op_name)
-        && let Some(spec) = classify_host_operation(op_name)
-    {
+    if let Some(spec) = classify_host_operation(op_name) {
         let target = extract_ast_target(spec.target_mode, args);
-        out.push(Requirement {
+        ctx.out.push(Requirement {
             capability: spec.capability.to_owned(),
             effect: spec.effect.to_owned(),
             operation: op_name.to_owned(),
             policy_fields: spec.policy_fields.iter().map(|s| (*s).to_owned()).collect(),
             target,
-            package: module.package.clone(),
-            is_dependency: module.is_dependency,
-            location: make_location(&module.path, lines, span.start, span.end),
+            package: ctx.module.package.clone(),
+            is_dependency: ctx.module.is_dependency,
+            location: make_location(&ctx.module.path, ctx.lines, span.start, span.end),
         });
+        return;
     }
-    false
+    if let Some((alias, member)) = op_name.split_once('.').or_else(|| op_name.split_once("::")) {
+        if let Some((std_mod, func)) = ctx.std_imports.resolve_qualified(alias, member) {
+            emit_std_wrapper_ast(&std_mod, &func, span, args, ctx);
+        }
+    } else if let Some((std_mod, func)) = ctx.std_imports.resolve_bare(op_name) {
+        emit_std_wrapper_ast(&std_mod, &func, span, args, ctx);
+    }
 }
 
-fn walk_expr(
-    e: &Expr,
-    module: &ModuleSource,
-    lines: &Lines<'_>,
-    active_handlers: &mut Vec<&'static str>,
-    out: &mut Vec<Requirement>,
-) {
+/// Walk the lazy task expression passed as arg 0 to an async host handler
+/// (`Fs.handle_read`, `Http.handle`, `Db.handle`, `Clock.handle`, `Random.handle`).
+///
+/// Matches `eval/tasks.rs` semantics:
+/// - Arguments to a call inside a handler are evaluated EAGERLY BEFORE the
+///   handler is installed, so they MUST be walked with empty `active_handlers`.
+/// - Only the lazy task call itself (and tasks directly composed through
+///   nested handlers, `Task.join`/`zip`/`select`, or arg 1 of `Task.timeout` /
+///   `Mutex.with` / `Semaphore.with` / `Http.while_open`) is discharged!
+fn walk_handled_task_expr(e: &Expr, active_handlers: &[&str], ctx: &mut ExtractCtx<'_>) {
+    let call_parts: Option<(String, &[Expr])> = match &e.kind {
+        ExprKind::Call(callee, args) => Some((callee.name.text.clone(), args.as_slice())),
+        ExprKind::Method(recv, method, args) => match &recv.kind {
+            ExprKind::Var(ns) => Some((format!("{}.{}", ns.text, method.text), args.as_slice())),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    if let Some((op_name, args)) = call_parts {
+        if let Some(more) = host_handler_substitutions(&op_name) {
+            let mut next: Vec<&str> = active_handlers.to_vec();
+            next.extend_from_slice(more);
+            if let Some(first) = args.first() {
+                if is_sync_console_handler(&op_name) {
+                    walk_sync_handler_thunk(first, &next, ctx);
+                } else {
+                    walk_handled_task_expr(first, &next, ctx);
+                }
+            }
+            for rest in args.iter().skip(1) {
+                walk_expr(rest, &[], ctx);
+            }
+            return;
+        }
+        if matches!(op_name.as_str(), "Task.join" | "Task.zip" | "Task.select") {
+            for arg in args {
+                walk_handled_task_expr(arg, active_handlers, ctx);
+            }
+            return;
+        }
+        if matches!(
+            op_name.as_str(),
+            "Task.timeout" | "Mutex.with" | "Semaphore.with" | "Http.while_open"
+        ) {
+            if let Some(first) = args.first() {
+                walk_expr(first, &[], ctx);
+            }
+            if let Some(second) = args.get(1) {
+                walk_handled_task_expr(second, active_handlers, ctx);
+            }
+            for extra in args.iter().skip(2) {
+                walk_expr(extra, &[], ctx);
+            }
+            return;
+        }
+        // Concrete call: only the call itself is subject to `active_handlers`;
+        // its arguments are evaluated eagerly BEFORE the handler runs!
+        record_ast_call_only(&op_name, e.span, args, active_handlers, ctx);
+        for arg in args {
+            walk_expr(arg, &[], ctx);
+        }
+        return;
+    }
+
+    // Anything else (blocks, awaits, variables, etc.) runs eagerly.
+    walk_expr(e, &[], ctx);
+}
+
+fn walk_sync_handler_thunk(e: &Expr, active_handlers: &[&str], ctx: &mut ExtractCtx<'_>) {
+    match &e.kind {
+        ExprKind::Closure(c) => walk_expr(&c.body, active_handlers, ctx),
+        _ => walk_expr(e, &[], ctx),
+    }
+}
+
+fn walk_expr(e: &Expr, sync_handlers: &[&str], ctx: &mut ExtractCtx<'_>) {
     use ExprKind::*;
     match &e.kind {
         Call(callee, args) => {
-            if record_ast_call(
-                &callee.name.text,
-                e.span,
-                args,
-                module,
-                lines,
-                active_handlers,
-                out,
-            ) {
+            let op_name = callee.name.text.as_str();
+            if let Some(handled) = host_handler_substitutions(op_name) {
+                if let Some(first) = args.first() {
+                    if is_sync_console_handler(op_name) {
+                        let mut next: Vec<&str> = sync_handlers.to_vec();
+                        next.extend_from_slice(handled);
+                        walk_sync_handler_thunk(first, &next, ctx);
+                    } else {
+                        walk_handled_task_expr(first, handled, ctx);
+                    }
+                }
+                for rest in args.iter().skip(1) {
+                    walk_expr(rest, sync_handlers, ctx);
+                }
                 return;
             }
+            record_ast_call_only(op_name, e.span, args, sync_handlers, ctx);
             for arg in args {
-                walk_expr(arg, module, lines, active_handlers, out);
+                walk_expr(arg, sync_handlers, ctx);
             }
         }
         Method(recv, method, args) => {
             if let Var(ns) = &recv.kind {
                 let op_name = format!("{}.{}", ns.text, method.text);
-                if record_ast_call(&op_name, e.span, args, module, lines, active_handlers, out) {
+                if let Some(handled) = host_handler_substitutions(&op_name) {
+                    if let Some(first) = args.first() {
+                        if is_sync_console_handler(&op_name) {
+                            let mut next: Vec<&str> = sync_handlers.to_vec();
+                            next.extend_from_slice(handled);
+                            walk_sync_handler_thunk(first, &next, ctx);
+                        } else {
+                            walk_handled_task_expr(first, handled, ctx);
+                        }
+                    }
+                    for rest in args.iter().skip(1) {
+                        walk_expr(rest, sync_handlers, ctx);
+                    }
                     return;
                 }
+                record_ast_call_only(&op_name, e.span, args, sync_handlers, ctx);
+                for arg in args {
+                    walk_expr(arg, sync_handlers, ctx);
+                }
+                return;
             }
-            walk_expr(recv, module, lines, active_handlers, out);
+            walk_expr(recv, sync_handlers, ctx);
             for arg in args {
-                walk_expr(arg, module, lines, active_handlers, out);
+                walk_expr(arg, sync_handlers, ctx);
             }
         }
         Apply(f, args) => {
-            walk_expr(f, module, lines, active_handlers, out);
+            walk_expr(f, sync_handlers, ctx);
             for arg in args {
-                walk_expr(arg, module, lines, active_handlers, out);
+                walk_expr(arg, sync_handlers, ctx);
             }
         }
         Block(stmts, tail) => {
@@ -1752,75 +2490,80 @@ fn walk_expr(
                     Statement::Assert(v)
                     | Statement::Bind(_, _, v)
                     | Statement::Let { value: v, .. }
-                    | Statement::Discard(v) => walk_expr(v, module, lines, active_handlers, out),
+                    | Statement::Discard(v) => walk_expr(v, sync_handlers, ctx),
                     Statement::Assign(_, path, _, v) => {
                         for step in path {
                             if let shiki_syntax::Place::Index(idx) = step {
-                                walk_expr(idx, module, lines, active_handlers, out);
+                                walk_expr(idx, sync_handlers, ctx);
                             }
                         }
-                        walk_expr(v, module, lines, active_handlers, out);
+                        walk_expr(v, sync_handlers, ctx);
                     }
                 }
             }
             if let Some(t) = tail {
-                walk_expr(t, module, lines, active_handlers, out);
+                walk_expr(t, sync_handlers, ctx);
             }
         }
         While(c, _, b) | For(_, c, _, b) => {
-            walk_expr(c, module, lines, active_handlers, out);
-            walk_expr(b, module, lines, active_handlers, out);
+            walk_expr(c, sync_handlers, ctx);
+            walk_expr(b, sync_handlers, ctx);
         }
         If(c, y, n) => {
-            walk_expr(c, module, lines, active_handlers, out);
-            walk_expr(y, module, lines, active_handlers, out);
+            walk_expr(c, sync_handlers, ctx);
+            walk_expr(y, sync_handlers, ctx);
             if let Some(n) = n {
-                walk_expr(n, module, lines, active_handlers, out);
+                walk_expr(n, sync_handlers, ctx);
             }
         }
         Match(v, arms) => {
-            walk_expr(v, module, lines, active_handlers, out);
+            walk_expr(v, sync_handlers, ctx);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    walk_expr(g, module, lines, active_handlers, out);
+                    walk_expr(g, sync_handlers, ctx);
                 }
-                walk_expr(&arm.body, module, lines, active_handlers, out);
+                walk_expr(&arm.body, sync_handlers, ctx);
             }
         }
         Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
             for (_, v) in fields {
-                walk_expr(v, module, lines, active_handlers, out);
+                walk_expr(v, sync_handlers, ctx);
             }
         }
         Update(_, fields, base) => {
             for (_, v) in fields {
-                walk_expr(v, module, lines, active_handlers, out);
+                walk_expr(v, sync_handlers, ctx);
             }
-            walk_expr(base, module, lines, active_handlers, out);
+            walk_expr(base, sync_handlers, ctx);
         }
         Array(items) => {
             for item in items {
-                walk_expr(item, module, lines, active_handlers, out);
+                walk_expr(item, sync_handlers, ctx);
             }
         }
         Index(x, y) | Binary(_, x, y) => {
-            walk_expr(x, module, lines, active_handlers, out);
-            walk_expr(y, module, lines, active_handlers, out);
+            walk_expr(x, sync_handlers, ctx);
+            walk_expr(y, sync_handlers, ctx);
         }
-        Closure(c) => walk_expr(&c.body, module, lines, active_handlers, out),
-        Quantifier(_, _, _, body) => walk_expr(body, module, lines, active_handlers, out),
+        Closure(c) => walk_expr(&c.body, sync_handlers, ctx),
+        Quantifier(_, _, _, body) => walk_expr(body, sync_handlers, ctx),
         Construct(_, x, _)
         | Unary(_, x)
         | Field(x, _)
         | Try(x)
         | Return(Some(x))
-        | Break(_, Some(x)) => walk_expr(x, module, lines, active_handlers, out),
+        | Break(_, Some(x)) => walk_expr(x, sync_handlers, ctx),
         Break(_, None) | Continue(_) | Lit(_) | Var(_) | Return(None) => {}
     }
 }
 
-// Phase 17 token-level call scanner (runs ONLY after Stage 2 `module-info` has
-// already validated the source syntax).
+// ============================================================================
+// Phase 17 Token-Level Call Scanner
+// Runs ONLY after Stage 2 `module-info` has already validated source syntax.
+// Handles `f"{...}"` interpolations, pipes with/without parens, `std.*`
+// wrappers, and eager-argument handler scoping!
+// ============================================================================
+
 #[derive(Clone)]
 struct Tok<'a> {
     token: shiki_syntax::Token,
@@ -1830,33 +2573,24 @@ struct Tok<'a> {
     text: &'a str,
 }
 
-fn scan_tokens_for_requirements(
-    module: &ModuleSource,
-    lines: &Lines<'_>,
-    out: &mut Vec<Requirement>,
-) {
-    let (raw_tokens, _) = shiki_syntax::lex_recovering(&module.source);
-    let tokens: Vec<Tok<'_>> = raw_tokens
+fn lex_code_slice(slice: &str, base_offset: usize) -> Vec<Tok<'_>> {
+    let (raw_tokens, _) = shiki_syntax::lex_recovering(slice);
+    raw_tokens
         .into_iter()
         .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof))
         .map(|t| Tok {
             token: t,
             kind: t.kind,
-            start: t.span.start,
-            end: t.span.end,
-            text: t.text(&module.source),
+            start: base_offset + t.span.start,
+            end: base_offset + t.span.end,
+            text: t.text(slice),
         })
-        .collect();
-    let mut active_handlers: Vec<&'static str> = Vec::new();
-    scan_token_range(
-        &tokens,
-        0,
-        tokens.len(),
-        module,
-        lines,
-        &mut active_handlers,
-        out,
-    );
+        .collect()
+}
+
+fn scan_tokens_for_requirements(ctx: &mut ExtractCtx<'_>) {
+    let tokens = lex_code_slice(&ctx.module.source, 0);
+    scan_token_range(&ctx.module.source, 0, &tokens, 0, tokens.len(), &[], ctx);
 }
 
 fn find_matching_delim(tokens: &[Tok<'_>], open_idx: usize, end: usize) -> Option<usize> {
@@ -1865,7 +2599,7 @@ fn find_matching_delim(tokens: &[Tok<'_>], open_idx: usize, end: usize) -> Optio
         "(" => ")",
         "[" => "]",
         "{" => "}",
-        _ => return Option::None,
+        _ => return None,
     };
     let mut depth = 0usize;
     for (idx, t) in tokens[open_idx..end].iter().enumerate() {
@@ -1906,8 +2640,80 @@ fn split_top_level_args(tokens: &[Tok<'_>], start: usize, end: usize) -> Vec<(us
     args
 }
 
+/// Scan an `f"..."` literal directly from `slice_source` starting at `f_rel_start`,
+/// handling nested `"..."` string literals and `{...}` braces inside interpolations
+/// (which Stage 0's lexer cannot tokenize as one string).
+/// Returns `(end_rel_byte, Vec<(full_byte_offset, expr_slice)>)`.
+fn scan_fstring_in_source(
+    slice_source: &str,
+    f_rel_start: usize,
+    base_offset: usize,
+) -> Option<(usize, Vec<(usize, &str)>)> {
+    let bytes = slice_source.as_bytes();
+    let quote_start = f_rel_start + 1;
+    if bytes.get(f_rel_start) != Some(&b'f') || bytes.get(quote_start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = quote_start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some((i + 1, out));
+        }
+        if bytes[i] == b'{' {
+            if bytes.get(i + 1) == Some(&b'{') {
+                i += 2;
+                continue;
+            }
+            let expr_start = i + 1;
+            let mut depth = 1usize;
+            let mut j = expr_start;
+            let mut in_str = false;
+            while j < bytes.len() && depth > 0 {
+                if in_str {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[j] == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match bytes[j] {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let expr_end = j - 1;
+                if expr_end > expr_start {
+                    out.push((
+                        base_offset + expr_start,
+                        &slice_source[expr_start..expr_end],
+                    ));
+                }
+                i = j;
+                continue;
+            } else {
+                // Unterminated interpolation
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn decode_plain_string_slice(
-    source: &str,
+    slice_source: &str,
     tokens: &[Tok<'_>],
     range: (usize, usize),
 ) -> Option<String> {
@@ -1918,55 +2724,173 @@ fn decode_plain_string_slice(
     if t.kind != Kind::String {
         return None;
     }
-    // Note: an f-string `f"..."` is lexed as `Ident("f")` followed by
-    // `String("\"...")` -> range length would be 2, so it is already rejected
-    // above and classified as `unknown`!
-    match shiki_syntax::decode_literal(t.token, source, false).ok()? {
+    match shiki_syntax::decode_literal(t.token, slice_source, false).ok()? {
         Literal::String(s) => Some(s.to_string()),
         _ => None,
     }
 }
 
+fn decode_int_slice(slice_source: &str, tokens: &[Tok<'_>], range: (usize, usize)) -> Option<i64> {
+    if range.1 == range.0 + 1 && tokens[range.0].kind == Kind::Int {
+        return match shiki_syntax::decode_literal(tokens[range.0].token, slice_source, false)
+            .ok()?
+        {
+            Literal::Int(n) => Some(n),
+            _ => None,
+        };
+    }
+    if range.1 == range.0 + 2
+        && tokens[range.0].text == "-"
+        && tokens[range.0 + 1].kind == Kind::Int
+    {
+        return match shiki_syntax::decode_literal(tokens[range.0 + 1].token, slice_source, true)
+            .ok()?
+        {
+            Literal::Int(n) => Some(n),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn decode_string_array_slice(
+    slice_source: &str,
+    tokens: &[Tok<'_>],
+    range: (usize, usize),
+) -> Option<Vec<String>> {
+    let (a_start, a_end) = range;
+    if a_end <= a_start + 1 || tokens[a_start].text != "[" || tokens[a_end - 1].text != "]" {
+        return None;
+    }
+    let elems = split_top_level_args(tokens, a_start + 1, a_end - 1);
+    elems
+        .into_iter()
+        .map(|r| decode_plain_string_slice(slice_source, tokens, r))
+        .collect()
+}
+
+fn decode_env_pairs_slice(
+    slice_source: &str,
+    tokens: &[Tok<'_>],
+    range: (usize, usize),
+) -> Option<BTreeMap<String, String>> {
+    let (a_start, a_end) = range;
+    if a_end <= a_start + 1 || tokens[a_start].text != "[" || tokens[a_end - 1].text != "]" {
+        return None;
+    }
+    let elems = split_top_level_args(tokens, a_start + 1, a_end - 1);
+    let mut map = BTreeMap::new();
+    for (p_s, p_e) in elems {
+        if p_e <= p_s + 1 || tokens[p_s].text != "(" || tokens[p_e - 1].text != ")" {
+            return None;
+        }
+        let pair = split_top_level_args(tokens, p_s + 1, p_e - 1);
+        if pair.len() != 2 {
+            return None;
+        }
+        let k = decode_plain_string_slice(slice_source, tokens, pair[0])?;
+        let v = decode_plain_string_slice(slice_source, tokens, pair[1])?;
+        map.insert(k, v);
+    }
+    Some(map)
+}
+
+fn is_fstring_slice(tokens: &[Tok<'_>], range: (usize, usize)) -> bool {
+    range.1 == range.0 + 2
+        && tokens[range.0].kind == Kind::Ident
+        && tokens[range.0].text == "f"
+        && tokens[range.0 + 1].kind == Kind::String
+        && tokens[range.0].end == tokens[range.0 + 1].start
+}
+
+/// Piped LHS range immediately preceding a `|>` token at `pipe_idx`.
+/// Returns `Some((s, e))` if the piped LHS is a single plain string literal or
+/// int literal; otherwise returns `None` (meaning dynamic/non-literal piped arg 0).
+fn piped_lhs_range(tokens: &[Tok<'_>], start: usize, pipe_idx: usize) -> Option<(usize, usize)> {
+    if pipe_idx <= start {
+        return None;
+    }
+    let prev = pipe_idx - 1;
+    // Check if the immediately preceding token is a standalone string/int literal
+    // (not an f-string `f"..."` and not part of a binary expression like `a + "b"`).
+    if matches!(tokens[prev].kind, Kind::String | Kind::Int) {
+        let is_fstring = prev > start
+            && tokens[prev - 1].kind == Kind::Ident
+            && tokens[prev - 1].text == "f"
+            && tokens[prev - 1].end == tokens[prev].start;
+        let preceded_by_expr_op = prev > start
+            && matches!(
+                tokens[prev - 1].text,
+                "+" | "-" | "*" | "/" | "%" | "." | "|>" | ")" | "]"
+            );
+        if !is_fstring && !preceded_by_expr_op {
+            return Some((prev, prev + 1));
+        }
+    }
+    None
+}
+
+enum TokenArg {
+    Slice((usize, usize)),
+    DynamicPipe,
+}
+
+fn token_arg_string(slice_source: &str, tokens: &[Tok<'_>], arg: &TokenArg) -> Option<String> {
+    match arg {
+        TokenArg::Slice(r) => decode_plain_string_slice(slice_source, tokens, *r),
+        TokenArg::DynamicPipe => None,
+    }
+}
+
+fn token_arg_int(slice_source: &str, tokens: &[Tok<'_>], arg: &TokenArg) -> Option<i64> {
+    match arg {
+        TokenArg::Slice(r) => decode_int_slice(slice_source, tokens, *r),
+        TokenArg::DynamicPipe => None,
+    }
+}
+
+fn token_arg_reason(tokens: &[Tok<'_>], arg: Option<&TokenArg>) -> &'static str {
+    match arg {
+        Some(TokenArg::DynamicPipe) => "non-literal piped expression",
+        Some(TokenArg::Slice(r)) if is_fstring_slice(tokens, *r) => {
+            "interpolated string (f\"...\")"
+        }
+        Some(_) => "non-literal expression",
+        None => "missing argument",
+    }
+}
+
 fn extract_token_target(
-    source: &str,
+    slice_source: &str,
     mode: TargetExtractMode,
     tokens: &[Tok<'_>],
-    args: &[(usize, usize)],
+    args: &[TokenArg],
 ) -> TargetValue {
     match mode {
         TargetExtractMode::None => TargetValue::None,
         TargetExtractMode::StaticLiteral(s) => TargetValue::Literal(s.to_owned()),
+        TargetExtractMode::AlwaysUnknown(reason) => TargetValue::Unknown {
+            reason: reason.to_owned(),
+        },
         TargetExtractMode::ArgString(idx) => {
-            let Some(&range) = args.get(idx) else {
-                return TargetValue::Unknown {
-                    reason: "missing argument".to_owned(),
-                };
-            };
-            if let Some(s) = decode_plain_string_slice(source, tokens, range) {
+            if let Some(s) = args
+                .get(idx)
+                .and_then(|a| token_arg_string(slice_source, tokens, a))
+            {
                 TargetValue::Literal(s)
             } else {
-                let reason = if range.1 == range.0 + 2
-                    && tokens[range.0].kind == Kind::Ident
-                    && tokens[range.0].text == "f"
-                    && tokens[range.0 + 1].kind == Kind::String
-                    && tokens[range.0].end == tokens[range.0 + 1].start
-                {
-                    "interpolated string (f\"...\")"
-                } else {
-                    "non-literal expression"
-                };
                 TargetValue::Unknown {
-                    reason: reason.to_owned(),
+                    reason: token_arg_reason(tokens, args.get(idx)).to_owned(),
                 }
             }
         }
         TargetExtractMode::ArgPair(i, j) => {
             let a = args
                 .get(i)
-                .and_then(|&r| decode_plain_string_slice(source, tokens, r));
+                .and_then(|x| token_arg_string(slice_source, tokens, x));
             let b = args
                 .get(j)
-                .and_then(|&r| decode_plain_string_slice(source, tokens, r));
+                .and_then(|x| token_arg_string(slice_source, tokens, x));
             match (a, b) {
                 (Some(a), Some(b)) => TargetValue::Pair(a, b),
                 _ => TargetValue::Unknown {
@@ -1977,7 +2901,7 @@ fn extract_token_target(
         TargetExtractMode::DbInStatement => {
             match args
                 .get(1)
-                .and_then(|&r| decode_plain_string_slice(source, tokens, r))
+                .and_then(|x| token_arg_string(slice_source, tokens, x))
             {
                 Some(stmt) => TargetValue::Pair("*".to_owned(), stmt),
                 None => TargetValue::Unknown {
@@ -1985,53 +2909,345 @@ fn extract_token_target(
                 },
             }
         }
+        TargetExtractMode::DnsResolve => TargetValue::Dns(DnsCallTarget {
+            host: args
+                .first()
+                .and_then(|x| token_arg_string(slice_source, tokens, x)),
+            port: args
+                .get(1)
+                .and_then(|x| token_arg_int(slice_source, tokens, x)),
+        }),
         TargetExtractMode::ProcessArgv => {
             let Some(prog) = args
                 .first()
-                .and_then(|&r| decode_plain_string_slice(source, tokens, r))
+                .and_then(|x| token_arg_string(slice_source, tokens, x))
             else {
                 return TargetValue::Unknown {
                     reason: "dynamic command program".to_owned(),
                 };
             };
-            let Some(&(a_start, a_end)) = args.get(1) else {
+            let Some(TokenArg::Slice(r)) = args.get(1) else {
                 return TargetValue::Unknown {
                     reason: "dynamic command arguments".to_owned(),
                 };
             };
-            if a_end <= a_start + 1 || tokens[a_start].text != "[" || tokens[a_end - 1].text != "]"
-            {
+            let Some(rest) = decode_string_array_slice(slice_source, tokens, *r) else {
                 return TargetValue::Unknown {
                     reason: "dynamic command arguments".to_owned(),
                 };
-            }
-            let elems = split_top_level_args(tokens, a_start + 1, a_end - 1);
-            let mut argv = vec![prog];
-            for elem in elems {
-                let Some(s) = decode_plain_string_slice(source, tokens, elem) else {
-                    return TargetValue::Unknown {
-                        reason: "dynamic command argument element".to_owned(),
-                    };
-                };
-                argv.push(s);
-            }
+            };
+            let mut argv = Vec::with_capacity(1 + rest.len());
+            argv.push(prog);
+            argv.extend(rest);
             TargetValue::Command(argv)
+        }
+        TargetExtractMode::ProcessSpawn => {
+            let program = args
+                .first()
+                .and_then(|x| token_arg_string(slice_source, tokens, x));
+            let argv = match (
+                &program,
+                args.get(1).and_then(|a| match a {
+                    TokenArg::Slice(r) => decode_string_array_slice(slice_source, tokens, *r),
+                    TokenArg::DynamicPipe => None,
+                }),
+            ) {
+                (Some(p), Some(rest)) => {
+                    let mut full = Vec::with_capacity(1 + rest.len());
+                    full.push(p.clone());
+                    full.extend(rest);
+                    Some(full)
+                }
+                _ => None,
+            };
+            let stdin_nonempty = args
+                .get(2)
+                .and_then(|x| token_arg_string(slice_source, tokens, x))
+                .map(|s| !s.is_empty());
+            let env = args.get(3).and_then(|a| match a {
+                TokenArg::Slice(r) => decode_env_pairs_slice(slice_source, tokens, *r),
+                TokenArg::DynamicPipe => None,
+            });
+            let cwd = args
+                .get(4)
+                .and_then(|x| token_arg_string(slice_source, tokens, x));
+            TargetValue::Spawn(SpawnCallTarget {
+                program,
+                argv,
+                stdin_nonempty,
+                env,
+                cwd,
+            })
         }
     }
 }
 
-fn scan_token_range(
+fn emit_token_call(
+    slice_source: &str,
+    op_name: &str,
+    span: (usize, usize),
+    tokens: &[Tok<'_>],
+    args: &[TokenArg],
+    active_handlers: &[&str],
+    ctx: &mut ExtractCtx<'_>,
+) {
+    if handler_covers(active_handlers, op_name) {
+        return;
+    }
+    let loc = make_location(&ctx.module.path, ctx.lines, span.0, span.1);
+    if let Some(spec) = classify_host_operation(op_name) {
+        let target = extract_token_target(slice_source, spec.target_mode, tokens, args);
+        ctx.out.push(Requirement {
+            capability: spec.capability.to_owned(),
+            effect: spec.effect.to_owned(),
+            operation: op_name.to_owned(),
+            policy_fields: spec.policy_fields.iter().map(|s| (*s).to_owned()).collect(),
+            target,
+            package: ctx.module.package.clone(),
+            is_dependency: ctx.module.is_dependency,
+            location: loc,
+        });
+        return;
+    }
+    let std_resolved = if let Some((alias, member)) = op_name.split_once('.') {
+        ctx.std_imports.resolve_qualified(alias, member)
+    } else {
+        ctx.std_imports.resolve_bare(op_name)
+    };
+    let Some((std_mod, func)) = std_resolved else {
+        return;
+    };
+    let Some(matched) = classify_std_wrapper(&std_mod, &func) else {
+        return;
+    };
+    let op_label = format!("{std_mod}.{func}");
+    match matched {
+        StdWrapperMatch::Exact(specs) => {
+            for spec in specs {
+                let target = extract_token_target(slice_source, spec.target_mode, tokens, args);
+                ctx.out.push(Requirement {
+                    capability: spec.capability.to_owned(),
+                    effect: spec.effect.to_owned(),
+                    operation: op_label.clone(),
+                    policy_fields: spec.policy_fields.iter().map(|s| (*s).to_owned()).collect(),
+                    target,
+                    package: ctx.module.package.clone(),
+                    is_dependency: ctx.module.is_dependency,
+                    location: loc.clone(),
+                });
+            }
+        }
+        StdWrapperMatch::ProcessStart { is_start } => {
+            *ctx.uses_process_start_handle = true;
+            ctx.out.push(Requirement {
+                capability: if is_start {
+                    "process.start".to_owned()
+                } else {
+                    "process.start_handle".to_owned()
+                },
+                effect: "Process".to_owned(),
+                operation: op_label,
+                policy_fields: vec!["starts".to_owned()],
+                target: if is_start {
+                    TargetValue::Unknown {
+                        reason: "std.process.Command / Redirect value".to_owned(),
+                    }
+                } else {
+                    TargetValue::None
+                },
+                package: ctx.module.package.clone(),
+                is_dependency: ctx.module.is_dependency,
+                location: loc,
+            });
+        }
+        StdWrapperMatch::ProcessChecked => {
+            let target =
+                extract_token_target(slice_source, TargetExtractMode::ProcessArgv, tokens, args);
+            ctx.out.push(Requirement {
+                capability: "process.checked".to_owned(),
+                effect: "Process".to_owned(),
+                operation: op_label,
+                policy_fields: vec!["spawns".to_owned(), "processes".to_owned()],
+                target,
+                package: ctx.module.package.clone(),
+                is_dependency: ctx.module.is_dependency,
+                location: loc,
+            });
+        }
+        StdWrapperMatch::DeclaredEffects(effs) => {
+            for eff in effs {
+                if let Some((cap, fields)) = fallback_effect_requirement(&eff) {
+                    ctx.out.push(Requirement {
+                        capability: cap.to_owned(),
+                        effect: eff,
+                        operation: op_label.clone(),
+                        policy_fields: fields.iter().map(|s| (*s).to_owned()).collect(),
+                        target: TargetValue::Unknown {
+                            reason: format!("std library wrapper call ({op_label})"),
+                        },
+                        package: ctx.module.package.clone(),
+                        is_dependency: ctx.module.is_dependency,
+                        location: loc.clone(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Inspect the lazy task slice passed as arg 0 to an async host handler in
+/// token-scanner mode: discharge only the outermost task call (or direct task
+/// combinator), never eagerly evaluated argument expressions!
+fn scan_handled_task_tokens(
+    slice_source: &str,
+    base_offset: usize,
     tokens: &[Tok<'_>],
     start: usize,
     end: usize,
-    module: &ModuleSource,
-    lines: &Lines<'_>,
-    active_handlers: &mut Vec<&'static str>,
-    out: &mut Vec<Requirement>,
+    active_handlers: &[&str],
+    ctx: &mut ExtractCtx<'_>,
+) {
+    if start >= end {
+        return;
+    }
+    if tokens[start].kind == Kind::Ident
+        && start + 2 < end
+        && tokens[start + 1].text == "."
+        && tokens[start + 2].kind == Kind::Ident
+    {
+        let op_name = format!("{}.{}", tokens[start].text, tokens[start + 2].text);
+        let mut open_idx = start + 3;
+        if open_idx < end
+            && tokens[open_idx].text == "["
+            && let Some(cb) = find_matching_delim(tokens, open_idx, end)
+        {
+            open_idx = cb + 1;
+        }
+        if open_idx < end
+            && tokens[open_idx].text == "("
+            && let Some(close_idx) = find_matching_delim(tokens, open_idx, end)
+            && close_idx + 1 == end
+        {
+            let raw_args = split_top_level_args(tokens, open_idx + 1, close_idx);
+            if let Some(more) = host_handler_substitutions(&op_name) {
+                let mut next: Vec<&str> = active_handlers.to_vec();
+                next.extend_from_slice(more);
+                if let Some(&(a_s, a_e)) = raw_args.first() {
+                    scan_handled_task_tokens(
+                        slice_source,
+                        base_offset,
+                        tokens,
+                        a_s,
+                        a_e,
+                        &next,
+                        ctx,
+                    );
+                }
+                for &(a_s, a_e) in raw_args.iter().skip(1) {
+                    scan_token_range(slice_source, base_offset, tokens, a_s, a_e, &[], ctx);
+                }
+                return;
+            }
+            if matches!(op_name.as_str(), "Task.join" | "Task.zip" | "Task.select") {
+                for &(a_s, a_e) in &raw_args {
+                    scan_handled_task_tokens(
+                        slice_source,
+                        base_offset,
+                        tokens,
+                        a_s,
+                        a_e,
+                        active_handlers,
+                        ctx,
+                    );
+                }
+                return;
+            }
+            if matches!(
+                op_name.as_str(),
+                "Task.timeout" | "Mutex.with" | "Semaphore.with" | "Http.while_open"
+            ) {
+                if let Some(&(a_s, a_e)) = raw_args.first() {
+                    scan_token_range(slice_source, base_offset, tokens, a_s, a_e, &[], ctx);
+                }
+                if let Some(&(a_s, a_e)) = raw_args.get(1) {
+                    scan_handled_task_tokens(
+                        slice_source,
+                        base_offset,
+                        tokens,
+                        a_s,
+                        a_e,
+                        active_handlers,
+                        ctx,
+                    );
+                }
+                for &(a_s, a_e) in raw_args.iter().skip(2) {
+                    scan_token_range(slice_source, base_offset, tokens, a_s, a_e, &[], ctx);
+                }
+                return;
+            }
+            // Concrete handled call: check call itself against `active_handlers`,
+            // then scan all argument expressions with EMPTY handlers (eager)!
+            let token_args: Vec<TokenArg> = raw_args.iter().copied().map(TokenArg::Slice).collect();
+            emit_token_call(
+                slice_source,
+                &op_name,
+                (tokens[start].start, tokens[close_idx].end),
+                tokens,
+                &token_args,
+                active_handlers,
+                ctx,
+            );
+            for &(a_s, a_e) in &raw_args {
+                scan_token_range(slice_source, base_offset, tokens, a_s, a_e, &[], ctx);
+            }
+            return;
+        }
+    }
+    // Anything else (e.g., `work(await Fs.read_text(...))` or `await ...`) runs eagerly.
+    scan_token_range(slice_source, base_offset, tokens, start, end, &[], ctx);
+}
+
+fn scan_token_range(
+    slice_source: &str,
+    base_offset: usize,
+    tokens: &[Tok<'_>],
+    start: usize,
+    end: usize,
+    sync_handlers: &[&str],
+    ctx: &mut ExtractCtx<'_>,
 ) {
     let mut i = start;
     while i < end {
-        // Detect `extern "C" fn NAME(...)`
+        // 1. Scan inside `f"{...}"` string interpolations directly from source
+        //    so nested `"..."` strings and `{...}` expressions such as
+        //    `f"{await Fs.read_text(\"inside.txt\")}"` are never missed!
+        if tokens[i].kind == Kind::Ident
+            && tokens[i].text == "f"
+            && let Some(f_rel_start) = tokens[i].start.checked_sub(base_offset)
+            && let Some((end_rel, interpolations)) =
+                scan_fstring_in_source(slice_source, f_rel_start, base_offset)
+        {
+            for (expr_offset, expr_slice) in interpolations {
+                let sub_tokens = lex_code_slice(expr_slice, expr_offset);
+                scan_token_range(
+                    expr_slice,
+                    expr_offset,
+                    &sub_tokens,
+                    0,
+                    sub_tokens.len(),
+                    sync_handlers,
+                    ctx,
+                );
+            }
+            let end_abs = base_offset + end_rel;
+            i += 1;
+            while i < end && tokens[i].start < end_abs {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 2. Detect `extern "C" fn NAME(...)`
         if tokens[i].kind == Kind::Ident
             && tokens[i].text == "extern"
             && i + 3 < end
@@ -2040,21 +3256,140 @@ fn scan_token_range(
             && tokens[i + 3].kind == Kind::Ident
         {
             let name = &tokens[i + 3];
-            out.push(Requirement {
+            ctx.out.push(Requirement {
                 capability: "unsafe.c_functions".to_owned(),
                 effect: "Unsafe".to_owned(),
                 operation: format!("extern \"C\" fn {}", name.text),
                 policy_fields: vec!["c_functions".to_owned()],
                 target: TargetValue::Literal(name.text.to_owned()),
-                package: module.package.clone(),
-                is_dependency: module.is_dependency,
-                location: make_location(&module.path, lines, name.start, name.end),
+                package: ctx.module.package.clone(),
+                is_dependency: ctx.module.is_dependency,
+                location: make_location(&ctx.module.path, ctx.lines, name.start, name.end),
             });
             i += 4;
             continue;
         }
 
-        // Detect `Ns.op(...)` or `Ns.op[...](...)`
+        // 3. Detect piped calls: `lhs |> Ns.op`, `lhs |> Ns.op(args...)`,
+        //    `lhs |> println`, `lhs |> std_fn(...)`
+        if tokens[i].text == "|>" && i + 1 < end {
+            let lhs_arg = match piped_lhs_range(tokens, start, i) {
+                Some(r) => TokenArg::Slice(r),
+                None => TokenArg::DynamicPipe,
+            };
+            let rhs = i + 1;
+            if tokens[rhs].kind == Kind::Ident
+                && rhs + 2 < end
+                && tokens[rhs + 1].text == "."
+                && tokens[rhs + 2].kind == Kind::Ident
+            {
+                let op_name = format!("{}.{}", tokens[rhs].text, tokens[rhs + 2].text);
+                let mut next_idx = rhs + 3;
+                if next_idx < end
+                    && tokens[next_idx].text == "["
+                    && let Some(cb) = find_matching_delim(tokens, next_idx, end)
+                {
+                    next_idx = cb + 1;
+                }
+                if next_idx < end
+                    && tokens[next_idx].text == "("
+                    && let Some(close_idx) = find_matching_delim(tokens, next_idx, end)
+                {
+                    let raw_args = split_top_level_args(tokens, next_idx + 1, close_idx);
+                    let mut all_args = Vec::with_capacity(1 + raw_args.len());
+                    all_args.push(lhs_arg);
+                    all_args.extend(raw_args.iter().copied().map(TokenArg::Slice));
+                    emit_token_call(
+                        slice_source,
+                        &op_name,
+                        (tokens[rhs].start, tokens[close_idx].end),
+                        tokens,
+                        &all_args,
+                        sync_handlers,
+                        ctx,
+                    );
+                    for &(a_s, a_e) in &raw_args {
+                        scan_token_range(
+                            slice_source,
+                            base_offset,
+                            tokens,
+                            a_s,
+                            a_e,
+                            sync_handlers,
+                            ctx,
+                        );
+                    }
+                    i = close_idx + 1;
+                    continue;
+                } else {
+                    // Pipe without parens: `path |> Fs.read_text`
+                    emit_token_call(
+                        slice_source,
+                        &op_name,
+                        (tokens[rhs].start, tokens[rhs + 2].end),
+                        tokens,
+                        &[lhs_arg],
+                        sync_handlers,
+                        ctx,
+                    );
+                    i = next_idx;
+                    continue;
+                }
+            } else if tokens[rhs].kind == Kind::Ident {
+                let op_name = tokens[rhs].text;
+                let is_known = matches!(op_name, "println" | "print" | "eprintln")
+                    || ctx.std_imports.resolve_bare(op_name).is_some();
+                if is_known {
+                    if rhs + 1 < end
+                        && tokens[rhs + 1].text == "("
+                        && let Some(close_idx) = find_matching_delim(tokens, rhs + 1, end)
+                    {
+                        let raw_args = split_top_level_args(tokens, rhs + 2, close_idx);
+                        let mut all_args = Vec::with_capacity(1 + raw_args.len());
+                        all_args.push(lhs_arg);
+                        all_args.extend(raw_args.iter().copied().map(TokenArg::Slice));
+                        emit_token_call(
+                            slice_source,
+                            op_name,
+                            (tokens[rhs].start, tokens[close_idx].end),
+                            tokens,
+                            &all_args,
+                            sync_handlers,
+                            ctx,
+                        );
+                        for &(a_s, a_e) in &raw_args {
+                            scan_token_range(
+                                slice_source,
+                                base_offset,
+                                tokens,
+                                a_s,
+                                a_e,
+                                sync_handlers,
+                                ctx,
+                            );
+                        }
+                        i = close_idx + 1;
+                        continue;
+                    } else {
+                        emit_token_call(
+                            slice_source,
+                            op_name,
+                            (tokens[rhs].start, tokens[rhs].end),
+                            tokens,
+                            &[lhs_arg],
+                            sync_handlers,
+                            ctx,
+                        );
+                        i = rhs + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // 4. Detect `Ns.op(...)` or `Ns.op[...](...)`
         if tokens[i].kind == Kind::Ident
             && i + 2 < end
             && tokens[i + 1].text == "."
@@ -2072,83 +3407,111 @@ fn scan_token_range(
                 && tokens[open_idx].text == "("
                 && let Some(close_idx) = find_matching_delim(tokens, open_idx, end)
             {
-                let args = split_top_level_args(tokens, open_idx + 1, close_idx);
+                let raw_args = split_top_level_args(tokens, open_idx + 1, close_idx);
                 if let Some(handled) = host_handler_substitutions(&op_name) {
-                    if let Some(&(a_s, a_e)) = args.first() {
-                        let prev = active_handlers.len();
-                        active_handlers.extend_from_slice(handled);
-                        scan_token_range(tokens, a_s, a_e, module, lines, active_handlers, out);
-                        active_handlers.truncate(prev);
+                    if let Some(&(a_s, a_e)) = raw_args.first() {
+                        if is_sync_console_handler(&op_name) {
+                            let mut next: Vec<&str> = sync_handlers.to_vec();
+                            next.extend_from_slice(handled);
+                            scan_token_range(
+                                slice_source,
+                                base_offset,
+                                tokens,
+                                a_s,
+                                a_e,
+                                &next,
+                                ctx,
+                            );
+                        } else {
+                            scan_handled_task_tokens(
+                                slice_source,
+                                base_offset,
+                                tokens,
+                                a_s,
+                                a_e,
+                                handled,
+                                ctx,
+                            );
+                        }
                     }
-                    for &(a_s, a_e) in args.iter().skip(1) {
-                        scan_token_range(tokens, a_s, a_e, module, lines, active_handlers, out);
+                    for &(a_s, a_e) in raw_args.iter().skip(1) {
+                        scan_token_range(
+                            slice_source,
+                            base_offset,
+                            tokens,
+                            a_s,
+                            a_e,
+                            sync_handlers,
+                            ctx,
+                        );
                     }
                     i = close_idx + 1;
                     continue;
                 }
-                if !active_handlers.contains(&op_name.as_str())
-                    && let Some(spec) = classify_host_operation(&op_name)
-                {
-                    let target =
-                        extract_token_target(&module.source, spec.target_mode, tokens, &args);
-                    out.push(Requirement {
-                        capability: spec.capability.to_owned(),
-                        effect: spec.effect.to_owned(),
-                        operation: op_name,
-                        policy_fields: spec.policy_fields.iter().map(|s| (*s).to_owned()).collect(),
-                        target,
-                        package: module.package.clone(),
-                        is_dependency: module.is_dependency,
-                        location: make_location(
-                            &module.path,
-                            lines,
-                            tokens[i].start,
-                            tokens[close_idx].end,
-                        ),
-                    });
-                }
-                for &(a_s, a_e) in &args {
-                    scan_token_range(tokens, a_s, a_e, module, lines, active_handlers, out);
+                let token_args: Vec<TokenArg> =
+                    raw_args.iter().copied().map(TokenArg::Slice).collect();
+                emit_token_call(
+                    slice_source,
+                    &op_name,
+                    (tokens[i].start, tokens[close_idx].end),
+                    tokens,
+                    &token_args,
+                    sync_handlers,
+                    ctx,
+                );
+                for &(a_s, a_e) in &raw_args {
+                    scan_token_range(
+                        slice_source,
+                        base_offset,
+                        tokens,
+                        a_s,
+                        a_e,
+                        sync_handlers,
+                        ctx,
+                    );
                 }
                 i = close_idx + 1;
                 continue;
             }
         }
 
-        // Detect bare console built-ins `println(...)`, `print(...)`, `eprintln(...)`
+        // 5. Detect bare console built-ins & braced `std.*` imports `fn_name(...)`
         if tokens[i].kind == Kind::Ident
-            && matches!(tokens[i].text, "println" | "print" | "eprintln")
             && (i == start || tokens[i - 1].text != ".")
             && i + 1 < end
             && tokens[i + 1].text == "("
             && let Some(close_idx) = find_matching_delim(tokens, i + 1, end)
         {
             let op_name = tokens[i].text;
-            let args = split_top_level_args(tokens, i + 2, close_idx);
-            if !active_handlers.contains(&op_name)
-                && let Some(spec) = classify_host_operation(op_name)
-            {
-                out.push(Requirement {
-                    capability: spec.capability.to_owned(),
-                    effect: spec.effect.to_owned(),
-                    operation: op_name.to_owned(),
-                    policy_fields: Vec::new(),
-                    target: TargetValue::None,
-                    package: module.package.clone(),
-                    is_dependency: module.is_dependency,
-                    location: make_location(
-                        &module.path,
-                        lines,
-                        tokens[i].start,
-                        tokens[close_idx].end,
-                    ),
-                });
+            let is_known = matches!(op_name, "println" | "print" | "eprintln")
+                || ctx.std_imports.resolve_bare(op_name).is_some();
+            if is_known {
+                let raw_args = split_top_level_args(tokens, i + 2, close_idx);
+                let token_args: Vec<TokenArg> =
+                    raw_args.iter().copied().map(TokenArg::Slice).collect();
+                emit_token_call(
+                    slice_source,
+                    op_name,
+                    (tokens[i].start, tokens[close_idx].end),
+                    tokens,
+                    &token_args,
+                    sync_handlers,
+                    ctx,
+                );
+                for &(a_s, a_e) in &raw_args {
+                    scan_token_range(
+                        slice_source,
+                        base_offset,
+                        tokens,
+                        a_s,
+                        a_e,
+                        sync_handlers,
+                        ctx,
+                    );
+                }
+                i = close_idx + 1;
+                continue;
             }
-            for &(a_s, a_e) in &args {
-                scan_token_range(tokens, a_s, a_e, module, lines, active_handlers, out);
-            }
-            i = close_idx + 1;
-            continue;
         }
 
         i += 1;
@@ -2158,6 +3521,51 @@ fn scan_token_range(
 // ============================================================================
 // Policy Inspection & Evaluation
 // ============================================================================
+
+#[derive(Clone, Debug)]
+struct SpawnGrant {
+    argv: Vec<String>,
+    stdin: bool,
+    env: BTreeMap<String, String>,
+    cwd: String,
+}
+
+#[derive(Clone, Debug)]
+enum StartItem {
+    Exact(String),
+    Within(String),
+}
+
+#[derive(Clone, Debug)]
+struct StartGrant {
+    argv: Vec<StartItem>,
+    #[allow(dead_code)]
+    env: BTreeMap<String, String>,
+    #[allow(dead_code)]
+    cwd: StartItem,
+    #[allow(dead_code)]
+    output: Option<String>,
+}
+
+impl StartGrant {
+    fn display_label(&self) -> String {
+        self.argv
+            .iter()
+            .map(|item| match item {
+                StartItem::Exact(s) => s.clone(),
+                StartItem::Within(d) => format!("{{within:{d}}}"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AiServiceGrant {
+    address: Option<String>,
+    tls_name: Option<String>,
+    tools: BTreeSet<String>,
+}
 
 #[derive(Default)]
 struct PolicyGrants {
@@ -2171,6 +3579,7 @@ struct PolicyGrants {
     clock: Option<bool>,
     random: bool,
     network: BTreeSet<String>,
+    network_ports: BTreeSet<u16>,
     http: BTreeSet<String>,
     tls: BTreeSet<(String, String)>,
     http3: BTreeSet<String>,
@@ -2181,20 +3590,20 @@ struct PolicyGrants {
     udp_binds: BTreeSet<String>,
     udp_peers: BTreeSet<String>,
     webrtc: BTreeSet<(String, String)>,
-    smtp: BTreeSet<String>,
+    smtp: BTreeSet<(String, String)>,
     processes: Vec<Vec<String>>,
-    spawns: Vec<String>,
-    starts: Vec<String>,
+    spawns: Vec<SpawnGrant>,
+    starts: Vec<StartGrant>,
     signals: BTreeSet<String>,
     sqlite: bool,
     database: bool,
     databases: BTreeMap<String, BTreeSet<String>>,
     event_store: bool,
-    ai: bool,
-    ai_embed: bool,
-    ai_rerank: bool,
-    ai_stream: bool,
-    ai_tools: bool,
+    ai: Option<AiServiceGrant>,
+    ai_embed: Option<AiServiceGrant>,
+    ai_rerank: Option<AiServiceGrant>,
+    ai_stream: Option<AiServiceGrant>,
+    ai_tools: Option<AiServiceGrant>,
     serial_ports: BTreeSet<String>,
     c_abs: bool,
     c_functions: BTreeSet<String>,
@@ -2205,6 +3614,51 @@ struct PolicyGrants {
 fn canonical_addr(s: &str) -> String {
     s.parse::<SocketAddr>()
         .map_or_else(|_| s.to_owned(), |a| a.to_string())
+}
+
+fn parse_start_item(val: &Value) -> Option<StartItem> {
+    if let Some(s) = val.as_str() {
+        return Some(StartItem::Exact(s.to_owned()));
+    }
+    if let Some(obj) = val.as_object()
+        && let Some(dir) = obj.get("within").and_then(Value::as_str)
+    {
+        return Some(StartItem::Within(dir.to_owned()));
+    }
+    None
+}
+
+fn parse_ai_service(val: &Value) -> Option<AiServiceGrant> {
+    let obj = val.as_object()?;
+    let address = obj
+        .get("address")
+        .and_then(Value::as_str)
+        .map(canonical_addr);
+    let tls_name = obj
+        .get("tls_name")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut tools = BTreeSet::new();
+    if let Some(tmap) = obj.get("tools").and_then(Value::as_object) {
+        for k in tmap.keys() {
+            tools.insert(k.clone());
+        }
+    } else if let Some(tarr) = obj.get("tools").and_then(Value::as_array) {
+        for item in tarr {
+            if let Some(name) = item
+                .as_object()
+                .and_then(|o| o.get("name"))
+                .and_then(Value::as_str)
+            {
+                tools.insert(name.to_owned());
+            }
+        }
+    }
+    Some(AiServiceGrant {
+        address,
+        tls_name,
+        tools,
+    })
 }
 
 impl PolicyGrants {
@@ -2256,7 +3710,12 @@ impl PolicyGrants {
         g.random = map.get("random").and_then(Value::as_bool).unwrap_or(false);
         if let Some(arr) = map.get("network").and_then(Value::as_array) {
             for s in arr.iter().filter_map(Value::as_str) {
-                g.network.insert(canonical_addr(s));
+                if let Ok(sock) = s.parse::<SocketAddr>() {
+                    g.network_ports.insert(sock.port());
+                    g.network.insert(sock.to_string());
+                } else {
+                    g.network.insert(s.to_owned());
+                }
             }
         }
         if let Some(arr) = map.get("http").and_then(Value::as_array) {
@@ -2332,11 +3791,11 @@ impl PolicyGrants {
         }
         if let Some(arr) = map.get("smtp").and_then(Value::as_array) {
             for item in arr.iter().filter_map(Value::as_object) {
-                if let Some(addr) = item.get("address").and_then(Value::as_str) {
-                    g.smtp.insert(canonical_addr(addr));
-                }
-                if let Some(name) = item.get("name").and_then(Value::as_str) {
-                    g.smtp.insert(name.to_owned());
+                if let (Some(name), Some(addr)) = (
+                    item.get("name").and_then(Value::as_str),
+                    item.get("address").and_then(Value::as_str),
+                ) {
+                    g.smtp.insert((name.to_owned(), canonical_addr(addr)));
                 }
             }
         }
@@ -2352,17 +3811,76 @@ impl PolicyGrants {
                 }
             }
         }
+        // Real `spawns` schema (`host/process.rs:11-20`): { argv, stdin, env, cwd }
         if let Some(arr) = map.get("spawns").and_then(Value::as_array) {
             for item in arr.iter().filter_map(Value::as_object) {
-                if let Some(prog) = item.get("program").and_then(Value::as_str) {
-                    g.spawns.push(prog.to_owned());
+                let argv: Vec<String> = item
+                    .get("argv")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let stdin = item.get("stdin").and_then(Value::as_bool).unwrap_or(false);
+                let mut env = BTreeMap::new();
+                if let Some(em) = item.get("env").and_then(Value::as_object) {
+                    for (k, v) in em {
+                        if let Some(vs) = v.as_str() {
+                            env.insert(k.clone(), vs.to_owned());
+                        }
+                    }
+                }
+                let cwd = item
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if !argv.is_empty() {
+                    g.spawns.push(SpawnGrant {
+                        argv,
+                        stdin,
+                        env,
+                        cwd,
+                    });
                 }
             }
         }
+        // Real `starts` schema (`host/jobs.rs:84-106`): { argv: [str|{within}], env, cwd, output, timeout_ms }
         if let Some(arr) = map.get("starts").and_then(Value::as_array) {
             for item in arr.iter().filter_map(Value::as_object) {
-                if let Some(prog) = item.get("program").and_then(Value::as_str) {
-                    g.starts.push(prog.to_owned());
+                let argv: Vec<StartItem> = item
+                    .get("argv")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(parse_start_item).collect())
+                    .unwrap_or_default();
+                let mut env = BTreeMap::new();
+                if let Some(em) = item.get("env").and_then(Value::as_object) {
+                    for (k, v) in em {
+                        if let Some(vs) = v.as_str() {
+                            env.insert(k.clone(), vs.to_owned());
+                        }
+                    }
+                }
+                let cwd = item
+                    .get("cwd")
+                    .and_then(parse_start_item)
+                    .unwrap_or_else(|| StartItem::Exact(String::new()));
+                let output = item
+                    .get("output")
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("within"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if !argv.is_empty() {
+                    g.starts.push(StartGrant {
+                        argv,
+                        env,
+                        cwd,
+                        output,
+                    });
                 }
             }
         }
@@ -2387,11 +3905,11 @@ impl PolicyGrants {
             }
         }
         g.event_store = map.get("event_store").is_some_and(|v| !v.is_null());
-        g.ai = map.get("ai").is_some_and(|v| !v.is_null());
-        g.ai_embed = map.get("ai_embed").is_some_and(|v| !v.is_null());
-        g.ai_rerank = map.get("ai_rerank").is_some_and(|v| !v.is_null());
-        g.ai_stream = map.get("ai_stream").is_some_and(|v| !v.is_null());
-        g.ai_tools = map.get("ai_tools").is_some_and(|v| !v.is_null());
+        g.ai = map.get("ai").and_then(parse_ai_service);
+        g.ai_embed = map.get("ai_embed").and_then(parse_ai_service);
+        g.ai_rerank = map.get("ai_rerank").and_then(parse_ai_service);
+        g.ai_stream = map.get("ai_stream").and_then(parse_ai_service);
+        g.ai_tools = map.get("ai_tools").and_then(parse_ai_service);
         if let Some(arr) = map.get("serial_ports").and_then(Value::as_array) {
             for s in arr.iter().filter_map(Value::as_str) {
                 g.serial_ports.insert(s.to_owned());
@@ -2461,6 +3979,7 @@ struct GrantUsage {
     random: bool,
     network_all: bool,
     network_addrs: BTreeSet<String>,
+    network_ports: BTreeSet<u16>,
     http_all: bool,
     http_hosts: BTreeSet<String>,
     tls_all: bool,
@@ -2477,10 +3996,12 @@ struct GrantUsage {
     tcp_listen_addrs: BTreeSet<String>,
     udp: bool,
     webrtc: bool,
-    smtp: bool,
+    smtp_all: bool,
+    smtp_endpoints: BTreeSet<(String, String)>,
     processes_all: bool,
     processes_exact: BTreeSet<Vec<String>>,
-    spawns: bool,
+    spawns_all: bool,
+    spawns_indices: BTreeSet<usize>,
     starts: bool,
     signals: bool,
     sqlite: bool,
@@ -2501,21 +4022,6 @@ struct GrantUsage {
     wit: bool,
     wit_modules_all: bool,
     wit_modules: BTreeSet<String>,
-}
-
-fn target_unsupported_note(target: TargetKind, cap: &str) -> String {
-    if !target.supports_capability(cap) {
-        if target.is_wasi_family() && !target.is_wasip2() && cap.starts_with("network") {
-            format!(
-                " (target '{}' does not support network; use --target wasip2)",
-                target.as_str()
-            )
-        } else {
-            format!(" (not supported on target '{}')", target.as_str())
-        }
-    } else {
-        String::new()
-    }
 }
 
 fn evaluate_policy(
@@ -2558,7 +4064,14 @@ fn evaluate_policy(
         };
 
     for req in &analysis.requirements {
-        let unsupported = target_unsupported_note(target, &req.capability);
+        // First, diagnose target-unsupported operations even when a matching
+        // grant exists in the policy file (e.g. `Fs.write_at` on WASI).
+        if let Some(reason) = target.unsupported_operation_reason(&req.operation, &req.capability) {
+            mark_used_for_unsupported(&mut usage, &req.capability);
+            push_err(errors, req, "target_unsupported_operation", reason);
+            continue;
+        }
+
         match req.capability.as_str() {
             "console" | "clock.sleep" => {}
             "fs.handle" => {
@@ -2677,7 +4190,8 @@ fn evaluate_policy(
                             unknowns,
                             req,
                             reason,
-                            "Env.get variable name is unknown statically; runtime enforces policy.environment allowlist fail-closed".to_owned(),
+                            "Env.get variable name is unknown statically; runtime enforces policy.environment allowlist fail-closed"
+                                .to_owned(),
                         );
                     }
                 }
@@ -2703,10 +4217,7 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!(
-                            "{} requires '{fact}' in policy.system{unsupported}",
-                            req.operation
-                        ),
+                        format!("{} requires '{fact}' in policy.system", req.operation),
                     );
                 }
             }
@@ -2747,15 +4258,13 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!(
-                            "{} requires a network grant in policy{unsupported}",
-                            req.operation
-                        ),
+                        format!("{} requires a network grant in policy", req.operation),
                     );
                 }
             }
             "network.connect" => {
-                let is_http_op = req.operation.starts_with("Http.");
+                let is_http_op =
+                    req.operation.starts_with("Http.") || req.operation.starts_with("std.web.");
                 match &req.target {
                     TargetValue::Literal(raw_addr) => {
                         let addr = canonical_addr(raw_addr);
@@ -2771,7 +4280,7 @@ fn evaluate_policy(
                                 req,
                                 "denied_target",
                                 format!(
-                                    "{} destination '{raw_addr}' is not granted in policy.network{unsupported}",
+                                    "{} destination '{raw_addr}' is not granted in policy.network",
                                     req.operation
                                 ),
                             );
@@ -2789,7 +4298,7 @@ fn evaluate_policy(
                                 errors,
                                 req,
                                 "missing_capability",
-                                format!("{} requires policy.network{unsupported}", req.operation),
+                                format!("{} requires policy.network", req.operation),
                             );
                         } else {
                             push_unknown(
@@ -2813,7 +4322,8 @@ fn evaluate_policy(
                     usage.tls_endpoints.insert((name.clone(), addr.clone()));
                     let via_http = target.is_wasip2()
                         && (req.operation.starts_with("Https.")
-                            || req.operation == "Http2.connect")
+                            || req.operation == "Http2.connect"
+                            || req.operation.starts_with("std.web."))
                         && grants
                             .http
                             .iter()
@@ -2828,7 +4338,7 @@ fn evaluate_policy(
                             req,
                             "denied_target",
                             format!(
-                                "{} endpoint '{name}' at '{raw_addr}' is not granted in policy.network + policy.tls{unsupported}",
+                                "{} endpoint '{name}' at '{raw_addr}' is not granted in policy.network + policy.tls",
                                 req.operation
                             ),
                         );
@@ -2845,10 +4355,7 @@ fn evaluate_policy(
                             errors,
                             req,
                             "missing_capability",
-                            format!(
-                                "{} requires policy.network and policy.tls{unsupported}",
-                                req.operation
-                            ),
+                            format!("{} requires policy.network and policy.tls", req.operation),
                         );
                     } else {
                         push_unknown(
@@ -2864,70 +4371,175 @@ fn evaluate_policy(
                 }
                 _ => {}
             },
+            // `host/network/http3.rs:12-18`: requires `network`, `http3`, AND `tls`!
             "network.http3" => match &req.target {
-                TargetValue::Pair(_, raw_addr) => {
+                TargetValue::Pair(name, raw_addr) => {
                     let addr = canonical_addr(raw_addr);
+                    usage.network_addrs.insert(addr.clone());
                     usage.http3_addrs.insert(addr.clone());
+                    usage.tls_endpoints.insert((name.clone(), addr.clone()));
+                    let mut missing = Vec::new();
+                    if !grants.network.contains(&addr) {
+                        missing.push("policy.network");
+                    }
                     if !grants.http3.contains(&addr) {
+                        missing.push("policy.http3");
+                    }
+                    if !grants.tls.contains(&(name.clone(), addr.clone())) {
+                        missing.push("policy.tls");
+                    }
+                    if !missing.is_empty() {
                         push_err(
                             errors,
                             req,
                             "denied_target",
                             format!(
-                                "Http3.request address '{raw_addr}' is not granted in policy.http3{unsupported}"
+                                "{} endpoint '{name}' at '{raw_addr}' is missing companion grant(s): {}",
+                                req.operation,
+                                missing.join(", ")
                             ),
                         );
                     }
                 }
                 TargetValue::Unknown { reason } => {
+                    usage.network_all = true;
                     usage.http3_all = true;
-                    if grants.http3.is_empty() {
+                    usage.tls_all = true;
+                    if grants.network.is_empty() || grants.http3.is_empty() || grants.tls.is_empty()
+                    {
                         push_err(
                             errors,
                             req,
                             "missing_capability",
-                            format!("Http3.request requires policy.http3{unsupported}"),
+                            format!(
+                                "{} requires policy.network, policy.http3, and policy.tls",
+                                req.operation
+                            ),
                         );
                     } else {
                         push_unknown(
                             unknowns,
                             req,
                             reason,
-                            "Http3.request destination is unknown statically; runtime enforces policy.http3 fail-closed".to_owned(),
+                            format!(
+                                "{} destination is unknown statically; runtime enforces policy.network, policy.http3, and policy.tls fail-closed",
+                                req.operation
+                            ),
                         );
                     }
                 }
                 _ => {}
             },
+            // `host/network.rs:55-60`: on interpreter/native, `Dns.resolve(host, port)`
+            // requires `host` in `dns` AND a companion `network` entry with matching `port`!
             "network.dns" => match &req.target {
-                TargetValue::Literal(host) => {
-                    usage.dns_names.insert(host.clone());
-                    if !grants.dns.contains(host) {
-                        push_err(
-                            errors,
+                TargetValue::Dns(dns_call) => {
+                    let needs_network_port = !target.is_wasip2();
+                    let mut denied = false;
+                    match &dns_call.host {
+                        Some(host) => {
+                            usage.dns_names.insert(host.clone());
+                            if !grants.dns.contains(host) {
+                                denied = true;
+                                push_err(
+                                    errors,
+                                    req,
+                                    "denied_target",
+                                    format!("DNS hostname '{host}' is not granted in policy.dns"),
+                                );
+                            }
+                        }
+                        None => {
+                            usage.dns_all = true;
+                            if grants.dns.is_empty() {
+                                denied = true;
+                                push_err(
+                                    errors,
+                                    req,
+                                    "missing_capability",
+                                    "Dns.resolve requires policy.dns".to_owned(),
+                                );
+                            }
+                        }
+                    }
+                    if needs_network_port {
+                        match dns_call.port {
+                            Some(p) if (1..=65535).contains(&p) => {
+                                let port = p as u16;
+                                usage.network_ports.insert(port);
+                                if !grants.network_ports.contains(&port) {
+                                    denied = true;
+                                    push_err(
+                                        errors,
+                                        req,
+                                        "denied_target",
+                                        format!(
+                                            "Dns.resolve on port {port} requires a companion address with port {port} in policy.network"
+                                        ),
+                                    );
+                                }
+                            }
+                            Some(bad) => {
+                                denied = true;
+                                push_err(
+                                    errors,
+                                    req,
+                                    "denied_target",
+                                    format!(
+                                        "Dns.resolve port {bad} is invalid (expected 1..=65535)"
+                                    ),
+                                );
+                            }
+                            None => {
+                                usage.network_all = true;
+                                if grants.network.is_empty() {
+                                    denied = true;
+                                    push_err(
+                                        errors,
+                                        req,
+                                        "missing_capability",
+                                        format!(
+                                            "Dns.resolve on target '{}' requires a companion policy.network grant",
+                                            target.as_str()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !denied
+                        && (dns_call.host.is_none()
+                            || (needs_network_port && dns_call.port.is_none()))
+                    {
+                        push_unknown(
+                            unknowns,
                             req,
-                            "denied_target",
-                            format!(
-                                "DNS hostname '{host}' is not granted in policy.dns{unsupported}"
-                            ),
+                            "non-literal DNS hostname or port",
+                            "Dns.resolve target is partially or fully unknown statically; runtime enforces policy.dns and policy.network fail-closed"
+                                .to_owned(),
                         );
                     }
                 }
                 TargetValue::Unknown { reason } => {
                     usage.dns_all = true;
-                    if grants.dns.is_empty() {
+                    if !target.is_wasip2() {
+                        usage.network_all = true;
+                    }
+                    if grants.dns.is_empty() || (!target.is_wasip2() && grants.network.is_empty()) {
                         push_err(
                             errors,
                             req,
                             "missing_capability",
-                            format!("Dns.resolve requires policy.dns{unsupported}"),
+                            "Dns.resolve requires policy.dns (and companion policy.network on native/interpreter)"
+                                .to_owned(),
                         );
                     } else {
                         push_unknown(
                             unknowns,
                             req,
                             reason,
-                            "Dns.resolve hostname is unknown statically; runtime enforces policy.dns fail-closed".to_owned(),
+                            "Dns.resolve target is unknown statically; runtime enforces policy.dns fail-closed"
+                                .to_owned(),
                         );
                     }
                 }
@@ -2943,7 +4555,7 @@ fn evaluate_policy(
                             req,
                             "denied_target",
                             format!(
-                                "{} listen address '{raw_addr}' is not granted in policy.listen{unsupported}",
+                                "{} listen address '{raw_addr}' is not granted in policy.listen",
                                 req.operation
                             ),
                         );
@@ -2956,7 +4568,7 @@ fn evaluate_policy(
                             errors,
                             req,
                             "missing_capability",
-                            format!("{} requires policy.listen{unsupported}", req.operation),
+                            format!("{} requires policy.listen", req.operation),
                         );
                     } else {
                         push_unknown(
@@ -2983,7 +4595,7 @@ fn evaluate_policy(
                             req,
                             "denied_target",
                             format!(
-                                "{} address '{raw_addr}' is not granted in policy.listen + policy.tls_listen{unsupported}",
+                                "{} address '{raw_addr}' is not granted in policy.listen + policy.tls_listen",
                                 req.operation
                             ),
                         );
@@ -2998,7 +4610,7 @@ fn evaluate_policy(
                             req,
                             "missing_capability",
                             format!(
-                                "{} requires policy.listen and policy.tls_listen{unsupported}",
+                                "{} requires policy.listen and policy.tls_listen",
                                 req.operation
                             ),
                         );
@@ -3026,7 +4638,7 @@ fn evaluate_policy(
                             req,
                             "denied_target",
                             format!(
-                                "Tcp.listen address '{raw_addr}' is not granted in policy.tcp_listen{unsupported}"
+                                "Tcp.listen address '{raw_addr}' is not granted in policy.tcp_listen"
                             ),
                         );
                     }
@@ -3038,14 +4650,15 @@ fn evaluate_policy(
                             errors,
                             req,
                             "missing_capability",
-                            format!("Tcp.listen requires policy.tcp_listen{unsupported}"),
+                            "Tcp.listen requires policy.tcp_listen".to_owned(),
                         );
                     } else {
                         push_unknown(
                             unknowns,
                             req,
                             reason,
-                            "Tcp.listen address is unknown statically; runtime enforces policy.tcp_listen fail-closed".to_owned(),
+                            "Tcp.listen address is unknown statically; runtime enforces policy.tcp_listen fail-closed"
+                                .to_owned(),
                         );
                     }
                 }
@@ -3067,7 +4680,7 @@ fn evaluate_policy(
                                 req,
                                 "denied_target",
                                 format!(
-                                    "{} address '{raw_addr}' is not granted in policy.udp{unsupported}",
+                                    "{} address '{raw_addr}' is not granted in policy.udp",
                                     req.operation
                                 ),
                             );
@@ -3079,7 +4692,7 @@ fn evaluate_policy(
                                 errors,
                                 req,
                                 "missing_capability",
-                                format!("{} requires policy.udp{unsupported}", req.operation),
+                                format!("{} requires policy.udp", req.operation),
                             );
                         } else {
                             push_unknown(
@@ -3107,7 +4720,7 @@ fn evaluate_policy(
                                 req,
                                 "denied_target",
                                 format!(
-                                    "{} address pair ({a}, {b}) is not granted in policy.webrtc{unsupported}",
+                                    "{} address pair ({a}, {b}) is not granted in policy.webrtc",
                                     req.operation
                                 ),
                             );
@@ -3119,7 +4732,7 @@ fn evaluate_policy(
                                 errors,
                                 req,
                                 "missing_capability",
-                                format!("{} requires policy.webrtc{unsupported}", req.operation),
+                                format!("{} requires policy.webrtc", req.operation),
                             );
                         } else {
                             push_unknown(
@@ -3136,36 +4749,83 @@ fn evaluate_policy(
                     _ => {}
                 }
             }
-            "network.smtp" => {
-                usage.smtp = true;
-                if grants.smtp.is_empty() {
-                    push_err(
-                        errors,
-                        req,
-                        "missing_capability",
-                        format!("Smtp.send requires policy.smtp{unsupported}"),
-                    );
-                } else if let TargetValue::Unknown { reason } = &req.target {
-                    push_unknown(
-                        unknowns,
-                        req,
-                        reason,
-                        "Smtp.send server is unknown statically; runtime enforces policy.smtp fail-closed".to_owned(),
-                    );
-                }
-            }
-            "process.run" => match &req.target {
-                TargetValue::Command(argv) => {
-                    usage.processes_exact.insert(argv.clone());
-                    if !grants.processes.contains(argv) {
+            // `host/network/smtp.rs:486-489`: requires matching (name, address) in `smtp`
+            // AND `address` in `network`!
+            "network.smtp" => match &req.target {
+                TargetValue::Pair(name, raw_addr) => {
+                    let addr = canonical_addr(raw_addr);
+                    usage.smtp_endpoints.insert((name.clone(), addr.clone()));
+                    usage.network_addrs.insert(addr.clone());
+                    let mut missing = Vec::new();
+                    if !grants.smtp.contains(&(name.clone(), addr.clone())) {
+                        missing.push("policy.smtp");
+                    }
+                    if !grants.network.contains(&addr) {
+                        missing.push("policy.network");
+                    }
+                    if !missing.is_empty() {
                         push_err(
                             errors,
                             req,
                             "denied_target",
                             format!(
-                                "Process.run command {argv:?} is not granted in policy.processes{unsupported}"
+                                "{} server '{name}' at '{raw_addr}' is missing grant(s): {}",
+                                req.operation,
+                                missing.join(", ")
                             ),
                         );
+                    }
+                }
+                TargetValue::Unknown { reason } => {
+                    usage.smtp_all = true;
+                    usage.network_all = true;
+                    if grants.smtp.is_empty() || grants.network.is_empty() {
+                        push_err(
+                            errors,
+                            req,
+                            "missing_capability",
+                            format!("{} requires policy.smtp and policy.network", req.operation),
+                        );
+                    } else {
+                        push_unknown(
+                            unknowns,
+                            req,
+                            reason,
+                            format!(
+                                "{} server is unknown statically; runtime enforces policy.smtp and policy.network fail-closed",
+                                req.operation
+                            ),
+                        );
+                    }
+                }
+                _ => {}
+            },
+            // `host/process.rs:62-64`: requires absolute program path + exact `processes` match
+            "process.run" => match &req.target {
+                TargetValue::Command(argv) => {
+                    if let Some(prog) = argv.first()
+                        && !Path::new(prog).is_absolute()
+                    {
+                        push_err(
+                            errors,
+                            req,
+                            "denied_target",
+                            format!(
+                                "Process.run requires an absolute program path, found '{prog}'"
+                            ),
+                        );
+                    } else {
+                        usage.processes_exact.insert(argv.clone());
+                        if !grants.processes.contains(argv) {
+                            push_err(
+                                errors,
+                                req,
+                                "denied_target",
+                                format!(
+                                    "Process.run command {argv:?} is not granted in policy.processes"
+                                ),
+                            );
+                        }
                     }
                 }
                 TargetValue::Unknown { reason } => {
@@ -3175,92 +4835,223 @@ fn evaluate_policy(
                             errors,
                             req,
                             "missing_capability",
-                            format!("Process.run requires policy.processes{unsupported}"),
+                            "Process.run requires policy.processes".to_owned(),
                         );
                     } else {
                         push_unknown(
                             unknowns,
                             req,
                             reason,
-                            "Process.run command/args are unknown statically; runtime enforces policy.processes fail-closed".to_owned(),
+                            "Process.run command/args are unknown statically; runtime enforces policy.processes fail-closed"
+                                .to_owned(),
                         );
                     }
                 }
                 _ => {}
             },
-            "process.spawn" => {
-                usage.spawns = true;
-                usage.processes_all = true;
-                match &req.target {
-                    TargetValue::Command(argv) => {
-                        let granted = grants.processes.contains(argv)
-                            || argv.first().is_some_and(|p| grants.spawns.contains(p));
-                        if !granted {
+            // `host/process.rs:1, 62-84`: `spawns` is strictly disjoint from `processes`,
+            // requires absolute program path (and absolute non-empty cwd), and matches
+            // full `(argv, stdin, env, cwd)`!
+            "process.spawn" => match &req.target {
+                TargetValue::Spawn(call) => {
+                    if let Some(prog) = &call.program
+                        && !Path::new(prog).is_absolute()
+                    {
+                        push_err(
+                            errors,
+                            req,
+                            "denied_target",
+                            format!(
+                                "{} requires an absolute program path, found '{prog}'",
+                                req.operation
+                            ),
+                        );
+                    } else if let Some(cwd) = &call.cwd
+                        && !cwd.is_empty()
+                        && !Path::new(cwd).is_absolute()
+                    {
+                        push_err(
+                            errors,
+                            req,
+                            "denied_target",
+                            format!(
+                                "{} cwd must be an absolute path, found '{cwd}'",
+                                req.operation
+                            ),
+                        );
+                    } else if call.is_fully_known() {
+                        let argv = call.argv.as_ref().unwrap();
+                        let stdin_nonempty = call.stdin_nonempty.unwrap();
+                        let env = call.env.as_ref().unwrap();
+                        let cwd = call.cwd.as_ref().unwrap();
+                        if let Some((idx, _)) = grants.spawns.iter().enumerate().find(|(_, g)| {
+                            &g.argv == argv
+                                && (!stdin_nonempty || g.stdin)
+                                && &g.env == env
+                                && &g.cwd == cwd
+                        }) {
+                            usage.spawns_indices.insert(idx);
+                        } else {
                             push_err(
                                 errors,
                                 req,
                                 "denied_target",
                                 format!(
-                                    "Process.spawn command {argv:?} is not granted in policy.spawns or policy.processes{unsupported}"
+                                    "{} call (argv={argv:?}, stdin={stdin_nonempty}, cwd={cwd:?}) is not granted in policy.spawns",
+                                    req.operation
                                 ),
                             );
                         }
-                    }
-                    TargetValue::Unknown { reason } => {
-                        if grants.spawns.is_empty() && grants.processes.is_empty() {
+                    } else {
+                        usage.spawns_all = true;
+                        // Even with partial unknowns, reject immediately if no spawn grant can possibly match!
+                        let possible = grants.spawns.iter().any(|g| {
+                            call.argv.as_ref().is_none_or(|a| &g.argv == a)
+                                && call.stdin_nonempty.is_none_or(|s| !s || g.stdin)
+                                && call.env.as_ref().is_none_or(|e| &g.env == e)
+                                && call.cwd.as_ref().is_none_or(|c| &g.cwd == c)
+                        });
+                        if grants.spawns.is_empty() {
                             push_err(
                                 errors,
                                 req,
                                 "missing_capability",
+                                format!("{} requires policy.spawns", req.operation),
+                            );
+                        } else if !possible {
+                            push_err(
+                                errors,
+                                req,
+                                "denied_target",
                                 format!(
-                                    "Process.spawn requires policy.spawns or policy.processes{unsupported}"
+                                    "{} known arguments do not match any grant in policy.spawns",
+                                    req.operation
                                 ),
                             );
                         } else {
                             push_unknown(
                                 unknowns,
                                 req,
-                                reason,
-                                "Process.spawn command/args are unknown statically; runtime enforces policy fail-closed".to_owned(),
+                                &call.unknown_reason(),
+                                format!(
+                                    "{} parameters are partially unknown statically; runtime enforces policy.spawns fail-closed",
+                                    req.operation
+                                ),
                             );
                         }
                     }
-                    _ => {}
                 }
-            }
+                TargetValue::Unknown { reason } => {
+                    usage.spawns_all = true;
+                    if grants.spawns.is_empty() {
+                        push_err(
+                            errors,
+                            req,
+                            "missing_capability",
+                            format!("{} requires policy.spawns", req.operation),
+                        );
+                    } else {
+                        push_unknown(
+                            unknowns,
+                            req,
+                            reason,
+                            format!(
+                                "{} command is unknown statically; runtime enforces policy.spawns fail-closed",
+                                req.operation
+                            ),
+                        );
+                    }
+                }
+                _ => {}
+            },
+            // `std.process.checked(path, argv)`: tries `spawns`, falls back to `processes`
+            "process.checked" => match &req.target {
+                TargetValue::Command(argv) => {
+                    if let Some(prog) = argv.first()
+                        && !Path::new(prog).is_absolute()
+                    {
+                        push_err(
+                            errors,
+                            req,
+                            "denied_target",
+                            format!(
+                                "std.process.checked requires an absolute program path, found '{prog}'"
+                            ),
+                        );
+                    } else {
+                        let spawn_match =
+                            grants.spawns.iter().enumerate().find(|(_, g)| {
+                                &g.argv == argv && g.env.is_empty() && g.cwd.is_empty()
+                            });
+                        if let Some((idx, _)) = spawn_match {
+                            usage.spawns_indices.insert(idx);
+                        } else if grants.processes.contains(argv) {
+                            usage.processes_exact.insert(argv.clone());
+                        } else {
+                            push_err(
+                                errors,
+                                req,
+                                "denied_target",
+                                format!(
+                                    "std.process.checked command {argv:?} is not granted in policy.spawns or policy.processes"
+                                ),
+                            );
+                        }
+                    }
+                }
+                TargetValue::Unknown { reason } => {
+                    usage.spawns_all = true;
+                    usage.processes_all = true;
+                    if grants.spawns.is_empty() && grants.processes.is_empty() {
+                        push_err(
+                            errors,
+                            req,
+                            "missing_capability",
+                            "std.process.checked requires policy.spawns or policy.processes"
+                                .to_owned(),
+                        );
+                    } else {
+                        push_unknown(
+                            unknowns,
+                            req,
+                            reason,
+                            "std.process.checked command is unknown statically; runtime enforces policy.spawns/processes fail-closed"
+                                .to_owned(),
+                        );
+                    }
+                }
+                _ => {}
+            },
             "process.start" => {
                 usage.starts = true;
-                match &req.target {
-                    TargetValue::Literal(prog) => {
-                        if !grants.starts.contains(prog) {
-                            push_err(
-                                errors,
-                                req,
-                                "denied_target",
-                                format!(
-                                    "Process.start program '{prog}' is not granted in policy.starts{unsupported}"
-                                ),
-                            );
-                        }
-                    }
-                    TargetValue::Unknown { reason } => {
-                        if grants.starts.is_empty() {
-                            push_err(
-                                errors,
-                                req,
-                                "missing_capability",
-                                format!("Process.start requires policy.starts{unsupported}"),
-                            );
-                        } else {
-                            push_unknown(
-                                unknowns,
-                                req,
-                                reason,
-                                "Process.start program is unknown statically; runtime enforces policy.starts fail-closed".to_owned(),
-                            );
-                        }
-                    }
-                    _ => {}
+                if grants.starts.is_empty() {
+                    push_err(
+                        errors,
+                        req,
+                        "missing_capability",
+                        format!("{} requires policy.starts", req.operation),
+                    );
+                } else if let TargetValue::Unknown { reason } = &req.target {
+                    push_unknown(
+                        unknowns,
+                        req,
+                        reason,
+                        format!(
+                            "{} command/output paths are unknown statically; runtime enforces policy.starts fail-closed",
+                            req.operation
+                        ),
+                    );
+                }
+            }
+            "process.start_handle" => {
+                usage.starts = true;
+                if grants.starts.is_empty() {
+                    push_err(
+                        errors,
+                        req,
+                        "missing_capability",
+                        format!("{} requires policy.starts", req.operation),
+                    );
                 }
             }
             "signals" => {
@@ -3270,7 +5061,7 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!("{} requires policy.signals{unsupported}", req.operation),
+                        format!("{} requires policy.signals", req.operation),
                     );
                 }
             }
@@ -3286,9 +5077,7 @@ fn evaluate_policy(
                             errors,
                             req,
                             "denied_target",
-                            format!(
-                                "database '{db}' is not granted in policy.databases{unsupported}"
-                            ),
+                            format!("database '{db}' is not granted in policy.databases"),
                         ),
                         Some(stmts) if !stmts.contains(stmt) => push_err(
                             errors,
@@ -3311,7 +5100,17 @@ fn evaluate_policy(
                             req,
                             "denied_target",
                             format!(
-                                "statement '{stmt}' is not approved for any database in policy.databases{unsupported}"
+                                "statement '{stmt}' is not approved for any database in policy.databases"
+                            ),
+                        );
+                    } else {
+                        push_unknown(
+                            unknowns,
+                            req,
+                            "dynamic transaction database handle",
+                            format!(
+                                "database handle for {} is unknown statically; runtime verifies statement '{stmt}' against the transaction's database fail-closed",
+                                req.operation
                             ),
                         );
                     }
@@ -3323,7 +5122,7 @@ fn evaluate_policy(
                             errors,
                             req,
                             "missing_capability",
-                            format!("{} requires policy.databases{unsupported}", req.operation),
+                            format!("{} requires policy.databases", req.operation),
                         );
                     } else {
                         push_unknown(
@@ -3347,9 +5146,7 @@ fn evaluate_policy(
                             errors,
                             req,
                             "denied_target",
-                            format!(
-                                "database '{db}' is not granted in policy.databases{unsupported}"
-                            ),
+                            format!("database '{db}' is not granted in policy.databases"),
                         );
                     }
                 }
@@ -3360,14 +5157,15 @@ fn evaluate_policy(
                             errors,
                             req,
                             "missing_capability",
-                            format!("Db.begin requires policy.databases{unsupported}"),
+                            "Db.begin requires policy.databases".to_owned(),
                         );
                     } else {
                         push_unknown(
                             unknowns,
                             req,
                             reason,
-                            "database name for Db.begin is unknown statically; runtime enforces policy.databases fail-closed".to_owned(),
+                            "database name for Db.begin is unknown statically; runtime enforces policy.databases fail-closed"
+                                .to_owned(),
                         );
                     }
                 }
@@ -3380,7 +5178,7 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!("{} requires policy.databases{unsupported}", req.operation),
+                        format!("{} requires policy.databases", req.operation),
                     );
                 }
             }
@@ -3391,10 +5189,7 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!(
-                            "{} requires 'sqlite: true' in policy{unsupported}",
-                            req.operation
-                        ),
+                        format!("{} requires 'sqlite: true' in policy", req.operation),
                     );
                 } else if let TargetValue::Unknown { reason } = &req.target {
                     push_unknown(
@@ -3415,7 +5210,7 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!("{} requires policy.database{unsupported}", req.operation),
+                        format!("{} requires policy.database", req.operation),
                     );
                 } else if let TargetValue::Unknown { reason } = &req.target {
                     push_unknown(
@@ -3436,63 +5231,102 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!("{} requires policy.event_store{unsupported}", req.operation),
+                        format!("{} requires policy.event_store", req.operation),
+                    );
+                } else if let TargetValue::Unknown { reason } = &req.target {
+                    push_unknown(
+                        unknowns,
+                        req,
+                        reason,
+                        format!(
+                            "stream/key target for {} is unknown statically; runtime enforces policy.event_store sandbox fail-closed",
+                            req.operation
+                        ),
                     );
                 }
             }
             "ai.generate" => {
                 usage.ai = true;
-                if !grants.ai {
-                    push_err(
-                        errors,
-                        req,
-                        "missing_capability",
-                        format!("{} requires policy.ai{unsupported}", req.operation),
-                    );
-                }
+                check_ai_service(
+                    req,
+                    "policy.ai",
+                    grants.ai.as_ref(),
+                    grants,
+                    &mut usage,
+                    errors,
+                );
             }
             "ai.embed" => {
                 usage.ai_embed = true;
-                if !grants.ai_embed {
-                    push_err(
-                        errors,
-                        req,
-                        "missing_capability",
-                        format!("{} requires policy.ai_embed{unsupported}", req.operation),
-                    );
-                }
+                check_ai_service(
+                    req,
+                    "policy.ai_embed",
+                    grants.ai_embed.as_ref(),
+                    grants,
+                    &mut usage,
+                    errors,
+                );
             }
             "ai.rerank" => {
                 usage.ai_rerank = true;
-                if !grants.ai_rerank {
-                    push_err(
-                        errors,
-                        req,
-                        "missing_capability",
-                        format!("{} requires policy.ai_rerank{unsupported}", req.operation),
-                    );
-                }
+                check_ai_service(
+                    req,
+                    "policy.ai_rerank",
+                    grants.ai_rerank.as_ref(),
+                    grants,
+                    &mut usage,
+                    errors,
+                );
             }
             "ai.stream" => {
                 usage.ai_stream = true;
-                if !grants.ai_stream {
-                    push_err(
-                        errors,
-                        req,
-                        "missing_capability",
-                        format!("{} requires policy.ai_stream{unsupported}", req.operation),
-                    );
-                }
+                check_ai_service(
+                    req,
+                    "policy.ai_stream",
+                    grants.ai_stream.as_ref(),
+                    grants,
+                    &mut usage,
+                    errors,
+                );
             }
             "ai.tools" => {
                 usage.ai_tools = true;
-                if !grants.ai_tools {
-                    push_err(
-                        errors,
-                        req,
-                        "missing_capability",
-                        format!("{} requires policy.ai_tools{unsupported}", req.operation),
-                    );
+                let ok = check_ai_service(
+                    req,
+                    "policy.ai_tools",
+                    grants.ai_tools.as_ref(),
+                    grants,
+                    &mut usage,
+                    errors,
+                );
+                if ok {
+                    match &req.target {
+                        TargetValue::Literal(tool_name) => {
+                            if let Some(svc) = &grants.ai_tools
+                                && !svc.tools.is_empty()
+                                && !svc.tools.contains(tool_name)
+                            {
+                                push_err(
+                                    errors,
+                                    req,
+                                    "denied_target",
+                                    format!(
+                                        "AI tool '{tool_name}' is not granted in policy.ai_tools.tools"
+                                    ),
+                                );
+                            }
+                        }
+                        TargetValue::Unknown { reason } => {
+                            push_unknown(
+                                unknowns,
+                                req,
+                                reason,
+                                "Ai.tool name is unknown statically; runtime enforces policy.ai_tools allowlist fail-closed"
+                                    .to_owned(),
+                            );
+                        }
+                        _ => {}
+                    }
                 }
             }
             "serial" => match &req.target {
@@ -3503,9 +5337,7 @@ fn evaluate_policy(
                             errors,
                             req,
                             "denied_target",
-                            format!(
-                                "serial port '{port}' is not granted in policy.serial_ports{unsupported}"
-                            ),
+                            format!("serial port '{port}' is not granted in policy.serial_ports"),
                         );
                     }
                 }
@@ -3516,10 +5348,7 @@ fn evaluate_policy(
                             errors,
                             req,
                             "missing_capability",
-                            format!(
-                                "{} requires policy.serial_ports{unsupported}",
-                                req.operation
-                            ),
+                            format!("{} requires policy.serial_ports", req.operation),
                         );
                     } else {
                         push_unknown(
@@ -3542,10 +5371,7 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!(
-                            "{} requires policy.serial_ports{unsupported}",
-                            req.operation
-                        ),
+                        format!("{} requires policy.serial_ports", req.operation),
                     );
                 }
             }
@@ -3556,7 +5382,7 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!("C.abs requires 'c_abs: true' in policy{unsupported}"),
+                        "C.abs requires 'c_abs: true' in policy".to_owned(),
                     );
                 }
             }
@@ -3568,9 +5394,7 @@ fn evaluate_policy(
                             errors,
                             req,
                             "denied_target",
-                            format!(
-                                "C function '{sym}' is not granted in policy.c_functions{unsupported}"
-                            ),
+                            format!("C function '{sym}' is not granted in policy.c_functions"),
                         );
                     }
                 }
@@ -3581,7 +5405,7 @@ fn evaluate_policy(
                             errors,
                             req,
                             "missing_capability",
-                            format!("{} requires policy.c_functions{unsupported}", req.operation),
+                            format!("{} requires policy.c_functions", req.operation),
                         );
                     } else {
                         push_unknown(
@@ -3602,9 +5426,7 @@ fn evaluate_policy(
                             errors,
                             req,
                             "denied_target",
-                            format!(
-                                "WIT module '{wmod}' is not granted in policy.wit_modules{unsupported}"
-                            ),
+                            format!("WIT module '{wmod}' is not granted in policy.wit_modules"),
                         );
                     }
                 }
@@ -3615,7 +5437,7 @@ fn evaluate_policy(
                             errors,
                             req,
                             "missing_capability",
-                            format!("{} requires policy.wit_modules{unsupported}", req.operation),
+                            format!("{} requires policy.wit_modules", req.operation),
                         );
                     } else {
                         push_unknown(
@@ -3638,11 +5460,11 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!("Wit.apply requires policy.wit{unsupported}"),
+                        "Wit.apply requires policy.wit".to_owned(),
                     );
                 }
             }
-            // Effect-only fallback requirements (e.g. stdlib wrappers / callbacks)
+            // Effect-only fallback requirements (e.g. generic stdlib wrappers / callbacks)
             "effect.FileSystem" => {
                 usage.fs_read = true;
                 usage.fs_create = true;
@@ -3660,7 +5482,8 @@ fn evaluate_policy(
                         unknowns,
                         req,
                         reason,
-                        "FileSystem effect is declared without statically resolved direct Fs.* calls; verify concrete paths and modes".to_owned(),
+                        "FileSystem operation target is unknown statically; verify concrete paths and modes"
+                            .to_owned(),
                     );
                 }
             }
@@ -3677,16 +5500,15 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!(
-                            "declared Network effect has no network grant in policy{unsupported}"
-                        ),
+                        "declared Network effect has no network grant in policy".to_owned(),
                     );
                 } else if let TargetValue::Unknown { reason } = &req.target {
                     push_unknown(
                         unknowns,
                         req,
                         reason,
-                        "Network effect is declared without statically resolved direct host calls; runtime enforces allowlist fail-closed".to_owned(),
+                        "Network operation target is unknown statically; runtime enforces allowlist fail-closed"
+                            .to_owned(),
                     );
                 }
             }
@@ -3706,13 +5528,14 @@ fn evaluate_policy(
                         unknowns,
                         req,
                         reason,
-                        "Environment effect is declared without statically resolved Env.*/Sys.* calls; runtime enforces allowlist fail-closed".to_owned(),
+                        "Environment operation target is unknown statically; runtime enforces allowlist fail-closed"
+                            .to_owned(),
                     );
                 }
             }
             "effect.Process" => {
                 usage.processes_all = true;
-                usage.spawns = true;
+                usage.spawns_all = true;
                 usage.starts = true;
                 usage.signals = true;
                 if grants.processes.is_empty()
@@ -3724,16 +5547,16 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!(
-                            "declared Process effect has no process or signal grant in policy{unsupported}"
-                        ),
+                        "declared Process effect has no process or signal grant in policy"
+                            .to_owned(),
                     );
                 } else if let TargetValue::Unknown { reason } = &req.target {
                     push_unknown(
                         unknowns,
                         req,
                         reason,
-                        "Process effect is declared without statically resolved Process.*/Signal.* calls".to_owned(),
+                        "Process operation target is unknown statically; runtime enforces allowlist fail-closed"
+                            .to_owned(),
                     );
                 }
             }
@@ -3754,6 +5577,13 @@ fn evaluate_policy(
                             target.as_str()
                         ),
                     );
+                } else if let TargetValue::Unknown { reason } = &req.target {
+                    push_unknown(
+                        unknowns,
+                        req,
+                        reason,
+                        "Clock effect operation is unknown statically".to_owned(),
+                    );
                 }
             }
             "effect.Random" => {
@@ -3764,6 +5594,13 @@ fn evaluate_policy(
                         req,
                         "missing_capability",
                         "declared Random effect requires 'random: true' in policy".to_owned(),
+                    );
+                } else if let TargetValue::Unknown { reason } = &req.target {
+                    push_unknown(
+                        unknowns,
+                        req,
+                        reason,
+                        "Random effect operation is unknown statically".to_owned(),
                     );
                 }
             }
@@ -3781,16 +5618,14 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!(
-                            "declared Database effect has no database grant in policy{unsupported}"
-                        ),
+                        "declared Database effect has no database grant in policy".to_owned(),
                     );
                 } else if let TargetValue::Unknown { reason } = &req.target {
                     push_unknown(
                         unknowns,
                         req,
                         reason,
-                        "Database effect is declared without statically resolved Db.*/Sql.* calls"
+                        "Database operation target is unknown statically; runtime enforces policy fail-closed"
                             .to_owned(),
                     );
                 }
@@ -3801,17 +5636,26 @@ fn evaluate_policy(
                 usage.ai_rerank = true;
                 usage.ai_stream = true;
                 usage.ai_tools = true;
-                if !(grants.ai
-                    || grants.ai_embed
-                    || grants.ai_rerank
-                    || grants.ai_stream
-                    || grants.ai_tools)
+                usage.network_all = true;
+                if grants.ai.is_none()
+                    && grants.ai_embed.is_none()
+                    && grants.ai_rerank.is_none()
+                    && grants.ai_stream.is_none()
+                    && grants.ai_tools.is_none()
                 {
                     push_err(
                         errors,
                         req,
                         "missing_capability",
-                        format!("declared LLM effect has no ai* grant in policy{unsupported}"),
+                        "declared LLM effect has no ai* grant in policy".to_owned(),
+                    );
+                } else if let TargetValue::Unknown { reason } = &req.target {
+                    push_unknown(
+                        unknowns,
+                        req,
+                        reason,
+                        "LLM operation target is unknown statically; runtime enforces ai* and network policy fail-closed"
+                            .to_owned(),
                     );
                 }
             }
@@ -3822,7 +5666,15 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!("declared Serial effect requires policy.serial_ports{unsupported}"),
+                        "declared Serial effect requires policy.serial_ports".to_owned(),
+                    );
+                } else if let TargetValue::Unknown { reason } = &req.target {
+                    push_unknown(
+                        unknowns,
+                        req,
+                        reason,
+                        "Serial port target is unknown statically; runtime enforces policy.serial_ports fail-closed"
+                            .to_owned(),
                     );
                 }
             }
@@ -3840,9 +5692,16 @@ fn evaluate_policy(
                         errors,
                         req,
                         "missing_capability",
-                        format!(
-                            "declared Unsafe effect has no c_abs/c_functions/wit grant in policy{unsupported}"
-                        ),
+                        "declared Unsafe effect has no c_abs/c_functions/wit grant in policy"
+                            .to_owned(),
+                    );
+                } else if let TargetValue::Unknown { reason } = &req.target {
+                    push_unknown(
+                        unknowns,
+                        req,
+                        reason,
+                        "Unsafe operation target is unknown statically; runtime enforces policy fail-closed"
+                            .to_owned(),
                     );
                 }
             }
@@ -3852,6 +5711,85 @@ fn evaluate_policy(
 
     // 3. Detect overly broad / unused / redundant policy grants.
     collect_unused_grants(grants, raw_map, &usage, target, unused_grants);
+}
+
+fn mark_used_for_unsupported(usage: &mut GrantUsage, cap: &str) {
+    match cap {
+        "fs.read" => usage.fs_read = true,
+        "fs.create" => usage.fs_create = true,
+        "fs.modify" => usage.fs_modify = true,
+        "fs.temp" => usage.fs_temp = true,
+        "process.run" => usage.processes_all = true,
+        "process.spawn" => usage.spawns_all = true,
+        "process.start" | "process.start_handle" => usage.starts = true,
+        "signals" => usage.signals = true,
+        "unsafe.c_abs" => usage.c_abs = true,
+        "unsafe.wit" => usage.wit_modules_all = true,
+        "unsafe.wit_apply" => usage.wit = true,
+        _ => {}
+    }
+}
+
+/// Verify an AI service grant AND its companion `policy.network` (and `policy.tls`
+/// when `tls_name` is set) grant per `host/ai.rs` and `host/ai/service.rs`.
+fn check_ai_service(
+    req: &Requirement,
+    field: &str,
+    service: Option<&AiServiceGrant>,
+    grants: &PolicyGrants,
+    usage: &mut GrantUsage,
+    errors: &mut Vec<CheckError>,
+) -> bool {
+    let Some(svc) = service else {
+        errors.push(CheckError {
+            kind: "missing_capability",
+            capability: Some(req.capability.clone()),
+            operation: Some(req.operation.clone()),
+            target: None,
+            message: format!("{} requires {field}", req.operation),
+            package: Some(req.package.clone()),
+            location: Some(req.location.clone()),
+        });
+        return false;
+    };
+    let mut ok = true;
+    if let Some(addr) = &svc.address {
+        usage.network_addrs.insert(addr.clone());
+        if !grants.network.contains(addr) {
+            ok = false;
+            errors.push(CheckError {
+                kind: "missing_capability",
+                capability: Some(req.capability.clone()),
+                operation: Some(req.operation.clone()),
+                target: Some(addr.clone()),
+                message: format!(
+                    "{} requires AI service address '{addr}' (from {field}) to also be granted in policy.network",
+                    req.operation
+                ),
+                package: Some(req.package.clone()),
+                location: Some(req.location.clone()),
+            });
+        }
+        if let Some(tls_name) = &svc.tls_name {
+            usage.tls_endpoints.insert((tls_name.clone(), addr.clone()));
+            if !grants.tls.contains(&(tls_name.clone(), addr.clone())) {
+                ok = false;
+                errors.push(CheckError {
+                    kind: "missing_capability",
+                    capability: Some(req.capability.clone()),
+                    operation: Some(req.operation.clone()),
+                    target: Some(format!("{tls_name}@{addr}")),
+                    message: format!(
+                        "{} requires TLS endpoint ('{tls_name}', '{addr}') (from {field}.tls_name) in policy.tls",
+                        req.operation
+                    ),
+                    package: Some(req.package.clone()),
+                    location: Some(req.location.clone()),
+                });
+            }
+        }
+    }
+    ok
 }
 
 fn check_fs_path(
@@ -4008,15 +5946,13 @@ fn collect_unused_grants(
     }
 
     // Network
-    if !usage.network_all
-        && !usage.ai
-        && !usage.ai_embed
-        && !usage.ai_rerank
-        && !usage.ai_stream
-        && !usage.ai_tools
-    {
+    if !usage.network_all {
         for addr in &grants.network {
-            if !usage.network_addrs.contains(addr) {
+            let port_used = addr
+                .parse::<SocketAddr>()
+                .ok()
+                .is_some_and(|sock| usage.network_ports.contains(&sock.port()));
+            if !usage.network_addrs.contains(addr) && !port_used {
                 push(
                     format!("network[{addr}]"),
                     "program does not connect to this address",
@@ -4100,11 +6036,18 @@ fn collect_unused_grants(
     if !grants.webrtc.is_empty() && !usage.webrtc {
         push("webrtc".into(), "program does not use WebRTC");
     }
-    if !grants.smtp.is_empty() && !usage.smtp {
-        push("smtp".into(), "program does not send SMTP mail");
+    if !usage.smtp_all {
+        for (name, addr) in &grants.smtp {
+            if !usage.smtp_endpoints.contains(&(name.clone(), addr.clone())) {
+                push(
+                    format!("smtp[{name}@{addr}]"),
+                    "program does not send SMTP mail through this server",
+                );
+            }
+        }
     }
 
-    // Processes & Signals
+    // Processes, Spawns, Starts & Signals
     if !usage.processes_all {
         for cmd in &grants.processes {
             if !usage.processes_exact.contains(cmd) {
@@ -4115,11 +6058,23 @@ fn collect_unused_grants(
             }
         }
     }
-    if !grants.spawns.is_empty() && !usage.spawns {
-        push("spawns".into(), "program does not call Process.spawn");
+    if !usage.spawns_all {
+        for (idx, sp) in grants.spawns.iter().enumerate() {
+            if !usage.spawns_indices.contains(&idx) {
+                push(
+                    format!("spawns[{}]", sp.argv.join(" ")),
+                    "program does not spawn this command",
+                );
+            }
+        }
     }
     if !grants.starts.is_empty() && !usage.starts {
-        push("starts".into(), "program does not call Process.start");
+        for st in &grants.starts {
+            push(
+                format!("starts[{}]", st.display_label()),
+                "program does not start this long-running process",
+            );
+        }
     }
     if !grants.signals.is_empty() && !usage.signals {
         push("signals".into(), "program does not intercept OS signals");
@@ -4157,19 +6112,19 @@ fn collect_unused_grants(
     }
 
     // AI
-    if grants.ai && !usage.ai {
+    if grants.ai.is_some() && !usage.ai {
         push("ai".into(), "program does not call Ai.generate/chat");
     }
-    if grants.ai_embed && !usage.ai_embed {
+    if grants.ai_embed.is_some() && !usage.ai_embed {
         push("ai_embed".into(), "program does not call Ai.embed*");
     }
-    if grants.ai_rerank && !usage.ai_rerank {
+    if grants.ai_rerank.is_some() && !usage.ai_rerank {
         push("ai_rerank".into(), "program does not call Ai.rerank");
     }
-    if grants.ai_stream && !usage.ai_stream {
+    if grants.ai_stream.is_some() && !usage.ai_stream {
         push("ai_stream".into(), "program does not call Ai.stream*");
     }
-    if grants.ai_tools && !usage.ai_tools {
+    if grants.ai_tools.is_some() && !usage.ai_tools {
         push("ai_tools".into(), "program does not call Ai.tool");
     }
 
@@ -4336,5 +6291,121 @@ fn print_check_text(
             unknowns.len(),
             unused_grants.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan_tokens_only(source: &str) -> Vec<Requirement> {
+        let module = ModuleSource {
+            package: "root".to_owned(),
+            path: "test.shiki".to_owned(),
+            source: source.to_owned(),
+            is_dependency: false,
+        };
+        let lines = Lines::new(&module.source);
+        let std_imports = StdImports::from_source(&module.source);
+        let mut out = Vec::new();
+        let mut uses_process_start_handle = false;
+        let mut ctx = ExtractCtx {
+            module: &module,
+            lines: &lines,
+            std_imports: &std_imports,
+            out: &mut out,
+            uses_process_start_handle: &mut uses_process_start_handle,
+        };
+        scan_tokens_for_requirements(&mut ctx);
+        out
+    }
+
+    #[test]
+    fn token_scanner_inspects_fstring_interpolations_and_pipes() {
+        let src = r#"linear struct Token { id: Int }
+
+async fn run_all(path: String, key: String, dyn_out: String) effects { Async, FileSystem, Environment } {
+  let _ = f"val={await Env.get(key)} and fixed={await Fs.read_text("inside.txt")}"
+  let _ = await (path |> Fs.read_text)
+  let _ = await ("fixed.txt" |> Fs.read_text)
+  let _ = await ("out.txt" |> Fs.write_text("data"))
+  let _ = await (dyn_out |> Fs.write_text("data"))
+}
+"#;
+        let reqs = scan_tokens_only(src);
+
+        // 1. Inside f"{...}" interpolation: Env.get(key) -> unknown, Fs.read_text("inside.txt") -> literal
+        assert!(
+            reqs.iter()
+                .any(|r| r.operation == "Env.get" && r.target.is_unknown()),
+            "expected unknown Env.get inside f-string interpolation: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| r.operation == "Fs.read_text"
+                && r.target == TargetValue::Literal("inside.txt".to_owned())),
+            "expected literal Fs.read_text inside f-string interpolation: {reqs:?}"
+        );
+
+        // 2. Pipe without parens: `path |> Fs.read_text` -> unknown, `"fixed.txt" |> Fs.read_text` -> literal
+        assert!(
+            reqs.iter()
+                .any(|r| r.operation == "Fs.read_text" && r.target.is_unknown()),
+            "expected unknown piped Fs.read_text without parens: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| r.operation == "Fs.read_text"
+                && r.target == TargetValue::Literal("fixed.txt".to_owned())),
+            "expected literal piped Fs.read_text without parens: {reqs:?}"
+        );
+
+        // 3. Pipe with args: `"out.txt" |> Fs.write_text("data")` -> path is "out.txt" (NOT "data"!),
+        //    and `dyn_out |> Fs.write_text("data")` -> path is unknown (NOT "data"!)
+        assert!(
+            reqs.iter().any(|r| r.operation == "Fs.write_text"
+                && r.target == TargetValue::Literal("out.txt".to_owned())),
+            "expected literal piped Fs.write_text path 'out.txt': {reqs:?}"
+        );
+        assert!(
+            reqs.iter()
+                .any(|r| r.operation == "Fs.write_text" && r.target.is_unknown()),
+            "expected unknown piped Fs.write_text when LHS is dynamic: {reqs:?}"
+        );
+        assert!(
+            !reqs.iter().any(|r| r.operation == "Fs.write_text"
+                && r.target == TargetValue::Literal("data".to_owned())),
+            "must never misread piped content arg 'data' as file path: {reqs:?}"
+        );
+    }
+
+    #[test]
+    fn token_scanner_does_not_discharge_eager_handler_arguments() {
+        let src = r#"async fn demo() effects { Async, FileSystem } {
+  let _ = await Fs.handle_read(Fs.read_text("mock.txt"), fake)
+  let _ = await Fs.handle_read(work(await Fs.read_text("secret.txt")?), fake)
+}
+"#;
+        let reqs = scan_tokens_only(src);
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| r.target == TargetValue::Literal("mock.txt".to_owned())),
+            "direct handled call must be discharged: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| r.operation == "Fs.read_text"
+                && r.target == TargetValue::Literal("secret.txt".to_owned())),
+            "eager argument inside handler must NOT be discharged: {reqs:?}"
+        );
+    }
+
+    #[test]
+    fn disambiguate_path_prevents_locked_package_collisions() {
+        let mut used = BTreeSet::new();
+        let a = disambiguate_path(&mut used, "util/lib.shiki", 1);
+        let b = disambiguate_path(&mut used, "util/lib.shiki", 2);
+        let c = disambiguate_path(&mut used, "util/lib.shiki", 2);
+        assert_eq!(a, "util/lib.shiki");
+        assert_eq!(b, "#2:util/lib.shiki");
+        assert_eq!(c, "#2_1:util/lib.shiki");
     }
 }

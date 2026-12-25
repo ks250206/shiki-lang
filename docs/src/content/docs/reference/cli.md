@@ -167,7 +167,8 @@ shiki cache clean --all           # 4 種類すべてのキャッシュを削除
 Capability ベースの `--policy` を実行前に安全に把握・検証するため、フェイルクローズの静的診断コマンドを提供します。接続先アドレス・ファイルパス・環境変数名・SQL 文などの具体値を静的解析から自動生成すると過剰許可につながるため、`policy init` は提供しません。
 
 - **`shiki policy explain [PATH] [--json|--format json]`**: Stage 2 の非実行 `module-info` クエリと静的ホスト呼び出し検査により、対象ソース・パッケージおよび解決済み依存パッケージの宣言エフェクトと必要な権限種別・呼び出し位置を一覧表示します。変数・文字列補間など静的に具体値を判定できない対象は推測せず、明示的に `unknown` として報告します。
-- **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]`**: `compiler_host.rs` が提供するターゲット別ポリシー検証器（`native` / `wasi`・`wasm`・`wasip2` / `interpreter`）をそのまま再利用してポリシーファイルを検証したうえで、不足権限・未許可の具体値（非ゼロ終了）・静的に確定できない `unknown` 対象（警告）・プログラムが使用しない過剰／未使用の許可（警告）を実行前に診断します。
+- **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]`**: `compiler_host.rs` が提供するターゲット別ポリシー検証器（`native` / `wasi`・`wasm`・`wasip2` / `interpreter`）をそのまま再利用してポリシーファイルを検証したうえで、不足権限・未許可の具体値・ターゲット未対応操作（非ゼロ終了）・静的に確定できない `unknown` 対象（警告）・プログラムが使用しない過剰／未使用の許可（警告）を実行前に診断します。
+- **JSON 出力先とハンドラ解析**: `--json` / `--format json` の診断レポート（`policy check` の検証失敗による終了コード 1 を含む）は標準出力に出力されます。CLI の引数エラー（終了コード 2）やソース読み込み・構文解析エラーの JSON は標準エラーに出力されます。ホストハンドラ解析は安全側（関数内解析）で行われ、ハンドラに渡す直接のタスク呼び出し（例: `Fs.handle_read(Fs.read_text(...), cb)` や `Db.handle(Db.begin(...), cb)`）のみを差し替え済みとみなし、先に評価される引数式や `Clock.handle(tick(), ...)` / `Db.handle(txn(), cb)` 内の別関数本体は保守的に要求権限として報告します。
 
 ```sh
 shiki policy explain app.shiki

@@ -676,11 +676,11 @@ fn check_reuses_compiler_host_target_validators() {
     // 2. WASI rejects `processes` (unknown field in WASI Grants)
     fs::write(
         d.join("proc.shiki"),
-        "async fn main() effects { Async, Process } {\n  let _ = await Process.run(\"echo\", [\"hi\"])\n}\n",
+        "async fn main() effects { Async, Process } {\n  let _ = await Process.run(\"/bin/echo\", [\"hi\"])\n}\n",
     )
     .unwrap();
     let proc_policy = d.join("proc.json");
-    fs::write(&proc_policy, r#"{"processes":[["echo","hi"]]}"#).unwrap();
+    fs::write(&proc_policy, r#"{"processes":[["/bin/echo","hi"]]}"#).unwrap();
 
     let out_wasi_proc = run(
         d,
@@ -1025,4 +1025,677 @@ async fn fetch_item(name: String) -> Result[String, String] effects { Async, Fil
         assert_eq!(vc["ok"], true, "{vc}");
         assert_eq!(vc["unknowns"].as_array().unwrap().len(), 1, "{vc}");
     }
+}
+
+#[test]
+fn check_enforces_spawns_schema_disjoint_from_processes_and_absolute_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    // 1. Process.spawn with exact argv, stdin, env, cwd matches real `spawns` schema
+    fs::write(
+        d.join("spawn.shiki"),
+        r#"async fn main() effects { Async, Process } {
+  let _ = await Process.spawn("/bin/cat", ["-n"], "hello", [("MODE", "fast")], "/tmp")
+}
+"#,
+    )
+    .unwrap();
+
+    // `processes` alone MUST NOT satisfy `Process.spawn` (disjoint!)
+    let procs_only = d.join("procs_only.json");
+    fs::write(&procs_only, r#"{"processes":[["/bin/cat","-n"]]}"#).unwrap();
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "spawn.shiki",
+            "--policy",
+            procs_only.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    let v = parse_json(&out.stdout);
+    assert_eq!(v["ok"], false, "{v}");
+
+    // `spawns` missing stdin:true MUST be denied because input "hello" is nonempty
+    let no_stdin = d.join("no_stdin.json");
+    fs::write(
+        &no_stdin,
+        r#"{"spawns":[{"argv":["/bin/cat","-n"],"stdin":false,"env":{"MODE":"fast"},"cwd":"/tmp"}]}"#,
+    )
+    .unwrap();
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "spawn.shiki",
+            "--policy",
+            no_stdin.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+
+    // Exact matching `spawns` grant PASSES with 0 unused grants!
+    let good_spawn = d.join("good_spawn.json");
+    fs::write(
+        &good_spawn,
+        r#"{"spawns":[{"argv":["/bin/cat","-n"],"stdin":true,"env":{"MODE":"fast"},"cwd":"/tmp"}]}"#,
+    )
+    .unwrap();
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "spawn.shiki",
+            "--policy",
+            good_spawn.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stdout));
+    let v = parse_json(&out.stdout);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["unusedGrants"].as_array().unwrap().len(), 0, "{v}");
+
+    // 2. Relative program path in `Process.run` is rejected even if listed in `processes`
+    fs::write(
+        d.join("rel_proc.shiki"),
+        "async fn main() effects { Async, Process } {\n  let _ = await Process.run(\"echo\", [\"hi\"])\n}\n",
+    )
+    .unwrap();
+    let rel_policy = d.join("rel_policy.json");
+    fs::write(&rel_policy, r#"{"processes":[["echo","hi"]]}"#).unwrap();
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "rel_proc.shiki",
+            "--policy",
+            rel_policy.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    let v = parse_json(&out.stdout);
+    assert!(
+        v["errors"].as_array().unwrap().iter().any(|e| e["message"]
+            .as_str()
+            .unwrap()
+            .contains("absolute program path")),
+        "{v}"
+    );
+}
+
+#[test]
+fn check_std_fs_wrapper_not_hidden_by_direct_fs_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::create_dir_all(d.join("data")).unwrap();
+
+    fs::write(
+        d.join("mixed_fs.shiki"),
+        r#"import std.fs as fs
+
+async fn main() effects { Async, FileSystem } {
+  let _ = await Fs.read_text("a.txt")
+  let _ = await fs.remove("b.txt")
+}
+"#,
+    )
+    .unwrap();
+
+    let read_only = d.join("read_only.json");
+    fs::write(&read_only, r#"{"files":{"root":"data","allow":["read"]}}"#).unwrap();
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "mixed_fs.shiki",
+            "--policy",
+            read_only.to_str().unwrap(),
+            "--target",
+            "native",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    let v = parse_json(&out.stdout);
+    assert!(
+        v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["capability"] == "fs.modify" && e["operation"] == "std.fs.remove"),
+        "{v}"
+    );
+}
+
+#[test]
+fn check_eager_handler_arguments_not_discharged_and_db_handle_covers_all_db_ops() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    // 1. Eager argument `Fs.read_text("secret.txt")` inside `Fs.handle_read(work(...), fake)`
+    //    MUST NOT be discharged!
+    fs::write(
+        d.join("eager_handler.shiki"),
+        r#"fn fake(p: String) -> Result[String, String] { Ok(p) }
+async fn work(s: String) -> Result[String, String] effects { Async, FileSystem } { Ok(s) }
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem } {
+  let _ = await Fs.handle_read(work(await Fs.read_text("secret.txt")?), fake)
+  Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let empty = d.join("empty.json");
+    fs::write(&empty, "{}").unwrap();
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "eager_handler.shiki",
+            "--policy",
+            empty.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    let v = parse_json(&out.stdout);
+    assert!(
+        v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["capability"] == "fs.read" && e["operation"] == "Fs.read_text"),
+        "{v}"
+    );
+
+    // 2. `Db.handle` discharges `Db.begin`, `Db.commit`, and `Db.rollback`
+    fs::write(
+        d.join("db_handled.shiki"),
+        r#"fn mock_db(op: String, db: String, stmt: String, params: Array[Option[String]]) -> Result[(Int, Array[String], Array[Array[Option[String]]]), String] {
+  Ok((0, [], []))
+}
+
+async fn main() effects { Async } {
+  let _ = await Db.handle(Db.begin("app"), mock_db)
+  let _ = await Db.handle(Db.commit(tx), mock_db)
+  let _ = await Db.handle(Db.rollback(tx), mock_db)
+}
+"#,
+    )
+    .unwrap();
+    let out = run(d, &["policy", "explain", "db_handled.shiki", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let v = parse_json(&out.stdout);
+    assert_eq!(v["requirements"].as_array().unwrap().len(), 0, "{v}");
+}
+
+#[test]
+fn check_companion_network_grants_for_smtp_http3_dns_and_ai() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+
+    // 1. SMTP requires matching (name, address) in `smtp` AND `address` in `network`
+    fs::write(
+        d.join("smtp.shiki"),
+        r#"async fn main() effects { Async, Network } {
+  let _ = await Smtp.send("mail.test", "127.0.0.1:2525", "a@test", ["b@test"], "hi")
+}
+"#,
+    )
+    .unwrap();
+    let smtp_no_net = d.join("smtp_no_net.json");
+    fs::write(
+        &smtp_no_net,
+        r#"{"smtp":[{"name":"mail.test","address":"127.0.0.1:2525","security":"none"}]}"#,
+    )
+    .unwrap();
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "smtp.shiki",
+            "--policy",
+            smtp_no_net.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    let v = parse_json(&out.stdout);
+    assert!(
+        v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["message"].as_str().unwrap().contains("policy.network")),
+        "{v}"
+    );
+
+    let smtp_good = d.join("smtp_good.json");
+    fs::write(
+        &smtp_good,
+        r#"{"network":["127.0.0.1:2525"],"smtp":[{"name":"mail.test","address":"127.0.0.1:2525","security":"none"}]}"#,
+    )
+    .unwrap();
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "smtp.shiki",
+            "--policy",
+            smtp_good.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stdout));
+
+    // 2. Http3.request requires `network` + `http3` + `tls`
+    fs::write(
+        d.join("h3.shiki"),
+        r#"async fn main() effects { Async, Network } {
+  let _ = await Http3.request("api.test", "127.0.0.1:4433", "GET", "/", [], [])
+}
+"#,
+    )
+    .unwrap();
+    let h3_missing = d.join("h3_missing.json");
+    fs::write(&h3_missing, r#"{"http3":["127.0.0.1:4433"]}"#).unwrap();
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "h3.shiki",
+            "--policy",
+            h3_missing.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    let v = parse_json(&out.stdout);
+    assert!(
+        v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["message"].as_str().unwrap().contains("policy.network")),
+        "{v}"
+    );
+
+    // 3. Dns.resolve requires companion `network` port on interpreter/native, not on wasip2
+    fs::write(
+        d.join("dns.shiki"),
+        "async fn main() effects { Async, Network } {\n  let _ = await Dns.resolve(\"example.com\", 443)\n}\n",
+    )
+    .unwrap();
+    let dns_only = d.join("dns_only.json");
+    fs::write(&dns_only, r#"{"dns":["example.com"]}"#).unwrap();
+    let out_interp = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "dns.shiki",
+            "--policy",
+            dns_only.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out_interp.status.code(),
+        Some(1),
+        "{}",
+        text(&out_interp.stdout)
+    );
+    let out_wasip2 = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "dns.shiki",
+            "--policy",
+            dns_only.to_str().unwrap(),
+            "--target",
+            "wasip2",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out_wasip2.status.code(),
+        Some(0),
+        "{}",
+        text(&out_wasip2.stdout)
+    );
+
+    let dns_with_net = d.join("dns_with_net.json");
+    fs::write(
+        &dns_with_net,
+        r#"{"dns":["example.com"],"network":["93.184.216.34:443"]}"#,
+    )
+    .unwrap();
+    let out_interp_ok = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "dns.shiki",
+            "--policy",
+            dns_with_net.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out_interp_ok.status.code(),
+        Some(0),
+        "{}",
+        text(&out_interp_ok.stdout)
+    );
+
+    // 4. AI service requires its address in `policy.network`
+    fs::write(
+        d.join("ai.shiki"),
+        "async fn main() effects { Async, LLM, Network } {\n  let _ = await Ai.embed(\"hello\")\n}\n",
+    )
+    .unwrap();
+    let ai_no_net = d.join("ai_no_net.json");
+    fs::write(
+        &ai_no_net,
+        r#"{"ai_embed":{"address":"127.0.0.1:11434","model":"embed-v1"}}"#,
+    )
+    .unwrap();
+    let out_ai_bad = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "ai.shiki",
+            "--policy",
+            ai_no_net.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out_ai_bad.status.code(),
+        Some(1),
+        "{}",
+        text(&out_ai_bad.stdout)
+    );
+    let ai_with_net = d.join("ai_with_net.json");
+    fs::write(
+        &ai_with_net,
+        r#"{"network":["127.0.0.1:11434"],"ai_embed":{"address":"127.0.0.1:11434","model":"embed-v1"}}"#,
+    )
+    .unwrap();
+    let out_ai_ok = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "ai.shiki",
+            "--policy",
+            ai_with_net.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out_ai_ok.status.code(),
+        Some(0),
+        "{}",
+        text(&out_ai_ok.stdout)
+    );
+}
+
+#[test]
+fn check_std_process_start_passes_with_starts_only_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::create_dir_all(d.join("runs")).unwrap();
+
+    fs::write(
+        d.join("simulate.shiki"),
+        r#"import std.process as process
+
+async fn simulate(dir: String) -> Result[Int, String] effects { Async, Clock, Console, FileSystem, Process } {
+  let command = process.command("/bin/sh").with_args(["simulate.sh", dir + "/input.txt"])
+  let child = await process.start(command, process.to_files(dir + "/out.log", dir + "/err.log"))?
+  while await child.try_wait()? == None {
+    println("running")
+    await Task.sleep(200)?
+  }
+  await child.wait()
+}
+"#,
+    )
+    .unwrap();
+
+    let host_json = d.join("host.json");
+    fs::write(
+        &host_json,
+        r#"{"starts":[{"argv":["/bin/sh","simulate.sh",{"within":"runs"}],"output":{"within":"runs"},"timeout_ms":86400000}]}"#,
+    )
+    .unwrap();
+
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "simulate.shiki",
+            "--policy",
+            host_json.to_str().unwrap(),
+            "--target",
+            "native",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "std.process.start must not falsely require files grant: stdout={} stderr={}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let v = parse_json(&out.stdout);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["errors"].as_array().unwrap().len(), 0, "{v}");
+    assert_eq!(v["unusedGrants"].as_array().unwrap().len(), 0, "{v}");
+}
+
+#[test]
+fn check_rejects_target_unsupported_operations_even_when_grant_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::create_dir_all(d.join("data")).unwrap();
+
+    fs::write(
+        d.join("rand_access.shiki"),
+        r#"async fn main() effects { Async, FileSystem } {
+  let w = await Fs.open_reader("a.txt")
+  let _ = await Fs.write_at(w, 0, [1, 2])
+}
+"#,
+    )
+    .unwrap();
+    let files_policy = d.join("files.json");
+    fs::write(
+        &files_policy,
+        r#"{"files":{"root":"data","allow":["read","modify"]}}"#,
+    )
+    .unwrap();
+
+    // Must FAIL on --target wasi even though `files` grants read + modify!
+    let out_wasi = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "rand_access.shiki",
+            "--policy",
+            files_policy.to_str().unwrap(),
+            "--target",
+            "wasi",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out_wasi.status.code(),
+        Some(1),
+        "{}",
+        text(&out_wasi.stdout)
+    );
+    let v = parse_json(&out_wasi.stdout);
+    assert!(
+        v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "target_unsupported_operation"
+                && e["operation"] == "Fs.write_at"),
+        "{v}"
+    );
+
+    // Same program & policy PASSES on --target native
+    let out_native = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "rand_access.shiki",
+            "--policy",
+            files_policy.to_str().unwrap(),
+            "--target",
+            "native",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out_native.status.code(),
+        Some(0),
+        "{}",
+        text(&out_native.stdout)
+    );
+}
+
+#[test]
+fn check_fails_closed_on_unresolved_import_and_preserves_unknowns_for_db_in_and_pipes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::create_dir_all(d.join("data")).unwrap();
+
+    // 1. Missing import in loose file fails closed with exit code 1 (not silent exit 0!)
+    fs::write(
+        d.join("missing_imp.shiki"),
+        "import does_not_exist\nfn main() {}\n",
+    )
+    .unwrap();
+    let out = run(d, &["policy", "explain", "missing_imp.shiki"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    assert!(
+        text(&out.stderr).contains("cannot read imported module"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // 2. `Db.query_in` with literal statement emits `unknown` in `check` (dynamic tx db handle)
+    fs::write(
+        d.join("db_in.shiki"),
+        r#"async fn run_in(tx: DbTransaction) effects { Async, Database } {
+  let _ = await Db.query_in(tx, "get_one", ())
+}
+"#,
+    )
+    .unwrap();
+    let db_policy = d.join("db.json");
+    fs::write(
+        &db_policy,
+        r#"{"databases":{"app":{"driver":"sqlite","path":"app.db","statements":{"get_one":"SELECT 1"}}}}"#,
+    )
+    .unwrap();
+    let out = run(
+        d,
+        &[
+            "policy",
+            "check",
+            "db_in.shiki",
+            "--policy",
+            db_policy.to_str().unwrap(),
+            "--target",
+            "interpreter",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stdout));
+    let v = parse_json(&out.stdout);
+    assert_eq!(v["unknowns"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["unknowns"][0]["operation"], "Db.query_in");
+
+    // 3. Piped calls (with & without args) preserve exact path vs content argument order
+    fs::write(
+        d.join("piped.shiki"),
+        r#"async fn pipe_ops(dyn_path: String) effects { Async, FileSystem } {
+  let _ = await (dyn_path |> Fs.read_text)
+  let _ = await ("out.txt" |> Fs.write_text("data"))
+  let _ = await (dyn_path |> Fs.write_text("data"))
+}
+"#,
+    )
+    .unwrap();
+    let out = run(d, &["policy", "explain", "piped.shiki", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let v = parse_json(&out.stdout);
+    let reqs = v["requirements"].as_array().unwrap();
+    assert!(
+        reqs.iter()
+            .any(|r| r["operation"] == "Fs.read_text" && r["target"]["kind"] == "unknown"),
+        "{v}"
+    );
+    assert!(
+        reqs.iter().any(|r| r["operation"] == "Fs.write_text"
+            && r["target"]["kind"] == "literal"
+            && r["target"]["value"] == "out.txt"),
+        "{v}"
+    );
+    assert!(
+        reqs.iter()
+            .any(|r| r["operation"] == "Fs.write_text" && r["target"]["kind"] == "unknown"),
+        "{v}"
+    );
 }
