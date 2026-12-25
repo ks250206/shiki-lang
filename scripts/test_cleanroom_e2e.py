@@ -101,30 +101,60 @@ class Cleanroom(unittest.TestCase):
 
     def test_verify_package_tests(self):
         calls = []
+        expected = [
+            "lib.doubles",
+            "tests.a.b.nested_first",
+            "tests.a.flat_second",
+            "tests.integ.doubles_twice",
+            "tests.root_case",
+            "tests.nested.deep.deep_ok",
+        ]
         summary = json.dumps({
             "schemaVersion": 1,
-            "passed": 3,
+            "passed": 6,
             "skipped": 0,
-            "tests": [
-                {"name": "lib.doubles", "status": "passed"},
-                {"name": "tests.integ.doubles_twice", "status": "passed"},
-                {"name": "tests.nested.deep.deep_ok", "status": "passed"},
-            ],
+            "tests": [{"name": name, "status": "passed"} for name in expected],
+        }).encode()
+        fail_summary = json.dumps({
+            "schemaVersion": 1,
+            "passed": 5,
+            "failed": 1,
+            "skipped": 0,
+            "failures": ["tests.nested.deep.deep_ok"],
+            "tests": [{"name": name, "status": "passed"} for name in expected],
+        }).encode()
+        rerun_summary = json.dumps({
+            "schemaVersion": 1,
+            "passed": 0,
+            "failed": 1,
+            "skipped": 5,
+            "failures": ["tests.nested.deep.deep_ok"],
+            "tests": [{"name": name, "status": "skipped"} for name in expected],
+        }).encode()
+        cleared_summary = json.dumps({
+            "schemaVersion": 1,
+            "passed": 0,
+            "skipped": 6,
+            "tests": [{"name": name, "status": "skipped"} for name in expected],
         }).encode()
 
         def fake_run(*args, fails=False):
             calls.append((args[1:], fails))
-            if fails:
+            if args[1] == "check" and fails:
                 return subprocess.CompletedProcess(args, 1, b"", b"deep.shiki:1:19: error[SHK-T001]: expected Int")
             if args[1] == "test":
-                return subprocess.CompletedProcess(args, 0, b"", summary)
+                if "--failed" in args:
+                    return subprocess.CompletedProcess(args, 1 if fails else 0, b"", rerun_summary if fails else cleared_summary)
+                return subprocess.CompletedProcess(args, 1 if fails else 0, b"", fail_summary if fails else summary)
             return subprocess.CompletedProcess(args, 0, b"", b"")
 
         verify_package_tests(self.work, self.work / EXE, fake_run)
-        self.assertEqual([c[0][0] for c in calls], ["check", "test", "test", "check"])
-        self.assertEqual([c[1] for c in calls], [False, False, False, True])
-        self.assertTrue((self.work / "pkg-e2e" / "tests" / "integ.shiki").is_file())
-        self.assertTrue((self.work / "pkg-e2e" / "tests" / "nested" / "deep.shiki").is_file())
+        self.assertEqual([c[0][0] for c in calls], ["check", "test", "test", "test", "test", "test", "test", "check"])
+        self.assertEqual([c[1] for c in calls], [False, False, False, True, True, False, False, True])
+        self.assertTrue((self.work / "pkg-dep" / "src" / "helper.shiki").is_file())
+        self.assertTrue((self.work / "pkg-e2e" / "tests" / "lib.shiki").is_file())
+        self.assertTrue((self.work / "pkg-e2e" / "tests" / "a" / "b.shiki").is_file())
+        self.assertTrue((self.work / "pkg-e2e" / "tests" / "a.shiki").is_file())
 
         bad_summary = json.dumps({
             "schemaVersion": 1,

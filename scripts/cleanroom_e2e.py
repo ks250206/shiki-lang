@@ -158,30 +158,75 @@ def verify_calendar_dispatch(work, cli, run):
 
 
 def verify_package_tests(work, cli, run):
+    dep = work / "pkg-dep"
+    (dep / "src").mkdir(parents=True)
+    (dep / "tests").mkdir(parents=True)
+    (dep / "shiki.toml").write_text(
+        '[package]\nname = "pkg-dep"\nversion = "0.1.0"\nedition = "2026"\n\n[dependencies]\n',
+        encoding="utf-8")
+    (dep / "src" / "helper.shiki").write_text(
+        "pub fn bias() -> Int { 7 }\n", encoding="utf-8")
+    (dep / "src" / "lib.shiki").write_text(
+        "import helper\n\npub fn add_bias(n: Int) -> Int { n + helper.bias() }\n", encoding="utf-8")
+    (dep / "tests" / "ignored.shiki").write_text(
+        "@test fn must_not_run() { assert false }\n", encoding="utf-8")
+
     pkg = work / "pkg-e2e"
     (pkg / "src").mkdir(parents=True)
+    (pkg / "tests" / "a").mkdir(parents=True)
     (pkg / "tests" / "nested").mkdir(parents=True)
     (pkg / "shiki.toml").write_text(
-        '[package]\nname = "pkg-e2e"\nversion = "0.1.0"\nedition = "2026"\n\n[dependencies]\n',
+        '[package]\nname = "pkg-e2e"\nversion = "0.1.0"\nedition = "2026"\n\n[dependencies]\npkg_dep = { path = "../pkg-dep" }\n',
         encoding="utf-8")
+    (pkg / "src" / "helper.shiki").write_text(
+        "pub fn bias() -> Int { 100 }\n", encoding="utf-8")
     (pkg / "src" / "lib.shiki").write_text(
         "pub fn double(n: Int) -> Int { n * 2 }\n\n@test fn doubles() { assert double(21) == 42 }\n",
         encoding="utf-8")
+    (pkg / "tests" / "a" / "b.shiki").write_text(
+        "import pkg_e2e\n\n@test fn nested_first() { assert pkg_e2e.double(1) == 2 }\n",
+        encoding="utf-8")
+    (pkg / "tests" / "a.shiki").write_text(
+        "import pkg_e2e\n\n@test fn flat_second() { assert pkg_e2e.double(2) == 4 }\n",
+        encoding="utf-8")
     (pkg / "tests" / "integ.shiki").write_text(
-        "import pkg_e2e\n\n@test fn doubles_twice() { assert pkg_e2e.double(pkg_e2e.double(2)) == 8 }\n",
+        "import pkg_e2e\nimport pkg_e2e.helper as h\nimport pkg_dep\n\n@test fn doubles_twice() { assert pkg_e2e.double(pkg_e2e.double(2)) + h.bias() + pkg_dep.add_bias(3) == 118 }\n",
+        encoding="utf-8")
+    (pkg / "tests" / "lib.shiki").write_text(
+        "import pkg_e2e\n\n@test fn root_case() { assert pkg_e2e.double(5) == 10 }\n",
         encoding="utf-8")
     deep = pkg / "tests" / "nested" / "deep.shiki"
-    deep.write_text(
-        "import pkg_e2e as p\n\n@test fn deep_ok() { assert p.double(3) == 6 }\n",
-        encoding="utf-8")
+    valid_deep = "import pkg_e2e as p\n\n@test fn deep_ok() { assert p.double(3) == 6 }\n"
+    deep.write_text(valid_deep, encoding="utf-8")
     run(cli, "check", pkg)
-    expected = ["lib.doubles", "tests.integ.doubles_twice", "tests.nested.deep.deep_ok"]
+    expected = [
+        "lib.doubles",
+        "tests.a.b.nested_first",
+        "tests.a.flat_second",
+        "tests.integ.doubles_twice",
+        "tests.root_case",
+        "tests.nested.deep.deep_ok",
+    ]
     direct = json.loads(run(cli, "test", pkg, "--format=json").stderr)
-    require(direct["passed"] == 3 and [t["name"] for t in direct["tests"]] == expected,
+    require(direct["passed"] == 6 and [t["name"] for t in direct["tests"]] == expected,
             f"unexpected cleanroom package test summary: {direct}")
     junit = json.loads(run(cli, "test", pkg, "--junit", pkg / "report.xml", "--format=json").stderr)
-    require(junit["passed"] == 3 and [t["name"] for t in junit["tests"]] == expected,
+    require(junit["passed"] == 6 and [t["name"] for t in junit["tests"]] == expected,
             f"unexpected cleanroom junit package test summary: {junit}")
+    # Direct failure must populate the failed-test record for immediate `--failed`.
+    deep.write_text("import pkg_e2e as p\n\n@test fn deep_ok() { assert p.double(3) == 7 }\n",
+                    encoding="utf-8")
+    fail_lines = [json.loads(line) for line in run(cli, "test", pkg, "--format=json", fails=True).stderr.splitlines() if line]
+    require(fail_lines[-1]["failed"] == 1 and fail_lines[-1]["failures"] == ["tests.nested.deep.deep_ok"],
+            f"unexpected direct failure summary: {fail_lines}")
+    rerun_lines = [json.loads(line) for line in run(cli, "test", pkg, "--failed", "--format=json", fails=True).stderr.splitlines() if line]
+    require(rerun_lines[-1]["failed"] == 1 and rerun_lines[-1]["skipped"] == 5 and rerun_lines[-1]["failures"] == ["tests.nested.deep.deep_ok"],
+            f"unexpected --failed rerun summary: {rerun_lines}")
+    deep.write_text(valid_deep, encoding="utf-8")
+    run(cli, "test", pkg, "--format=json")
+    cleared = json.loads(run(cli, "test", pkg, "--failed", "--format=json").stderr)
+    require(cleared["passed"] == 0 and cleared["skipped"] == 6,
+            f"expected cleared --failed record: {cleared}")
     deep.write_text('fn bad() -> Int { "nope" }\n', encoding="utf-8")
     require(b"SHK-T001" in run(cli, "check", pkg, fails=True).stderr,
             "cleanroom shiki check did not catch type error in tests/")

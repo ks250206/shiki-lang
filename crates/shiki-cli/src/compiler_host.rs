@@ -1147,6 +1147,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             let mut command = host_command(arg(2)?, "")?;
             test_process(command.args(&args[3..]))?
         }
+        "Process.spawn" if arg(0)? == "\0test-record" => record_test_failures(&args[2..])?,
         "Process.spawn" => {
             let driver = match arg(0)? {
                 "cc" if cfg!(target_env = "msvc") => "clang",
@@ -1487,11 +1488,39 @@ fn verify(args: &[&str]) -> io::Result<bool> {
         *source = crate::host_source::prepare_host(path, std::mem::take(source), false);
     }
     let mut ordered = vec![sources.first().ok_or_else(invalid)?.clone()];
+    let mut edges: std::collections::HashMap<(usize, &str), usize> = Default::default();
+    if let Some(rest) = keys
+        .first()
+        .and_then(|k| k.split_once('\0'))
+        .map(|(_, r)| r)
+    {
+        for item in rest.split(',') {
+            if let Some((lhs, rhs)) = item.split_once('=')
+                && let Some((from, alias)) = lhs.split_once(':')
+            {
+                let from_id = if from.is_empty() {
+                    0
+                } else {
+                    from.parse().map_err(|_| invalid())?
+                };
+                let to_id = if rhs.is_empty() {
+                    0
+                } else {
+                    rhs.parse().map_err(|_| invalid())?
+                };
+                edges.insert((from_id, alias), to_id);
+            }
+        }
+    }
     // A key of another package ends in `\0local#id`. Only the id tells which
     // modules share `pub(pkg)` names.
     let parts: Vec<(&str, usize, &str)> = keys
         .iter()
-        .map(|key| {
+        .enumerate()
+        .map(|(i, key)| {
+            if i == 0 {
+                return Ok(("@", 0, "@"));
+            }
             let Some((name, local)) = key.split_once('\0') else {
                 return Ok((*key, 0, *key));
             };
@@ -1502,7 +1531,14 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     let program = shiki_syntax::load_package_with(
         &sources[0].1,
         &[],
-        |_, name| {
+        |from, name| {
+            if !edges.is_empty() {
+                let (first, rest) = name.split_once('.').unwrap_or((name, "lib"));
+                if let Some(&to) = edges.get(&(from, first)) {
+                    return (to, rest.into());
+                }
+                return (from, name.into());
+            }
             parts
                 .iter()
                 .skip(1)
@@ -2120,6 +2156,107 @@ fn test_process(command: &mut std::process::Command) -> io::Result<Vec<String>> 
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Update the failed-test record (`$SHIKI_TEST_CACHE/test-v1/<slot>.json`) for
+/// direct Stage 2 `shiki test` runs using the exact ADR 0087 schema and rules
+/// of `testing.rs::state::update`.
+fn record_test_failures(args: &[&str]) -> io::Result<Vec<String>> {
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeSet, env, path::PathBuf};
+
+    let [entry_arg, json_arg, all_arg, passed_arg, failed_arg] = args else {
+        return Err(io::Error::other("invalid test record request"));
+    };
+    let json = *json_arg == "true";
+    let Some(base) = (match env::var_os("SHIKI_TEST_CACHE") {
+        Some(value) => Some(PathBuf::from(value)),
+        None => env::var_os(if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "XDG_CACHE_HOME"
+        })
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::home_dir().map(|p| p.join(".cache")))
+        .map(|p| p.join("shiki")),
+    })
+    .filter(|p| p.is_absolute()) else {
+        return Ok(status(true));
+    };
+    let entry_path = Path::new(entry_arg);
+    let canonical = match fs::canonicalize(entry_path) {
+        Ok(p) => p,
+        Err(_) => {
+            let Some(parent) = entry_path.parent().and_then(|p| fs::canonicalize(p).ok()) else {
+                return Ok(status(true));
+            };
+            let Some(name) = entry_path.file_name() else {
+                return Ok(status(true));
+            };
+            parent.join(name)
+        }
+    };
+    let entry = canonical.display().to_string();
+    let slot = Sha256::digest(entry.as_bytes())[0];
+    let path = base.join("test-v1").join(format!("{slot:02x}.json"));
+
+    let split_names = |text: &str| -> BTreeSet<String> {
+        text.lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let all = split_names(all_arg);
+    let passed = split_names(passed_arg);
+    let failed_now = split_names(failed_arg);
+
+    let previous = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v["schemaVersion"] == serde_json::json!(1) && v["entry"] == entry)
+        .and_then(|v| {
+            v["failed"].as_array().and_then(|arr| {
+                arr.iter()
+                    .map(|n| n.as_str().map(str::to_owned))
+                    .collect::<Option<BTreeSet<_>>>()
+            })
+        })
+        .unwrap_or_default();
+
+    let mut failed: BTreeSet<String> = previous.into_iter().filter(|n| all.contains(n)).collect();
+    for name in passed {
+        failed.remove(&name);
+    }
+    for name in failed_now {
+        failed.insert(name);
+    }
+
+    let payload = serde_json::json!({
+        "schemaVersion": 1,
+        "entry": entry,
+        "failed": failed,
+    })
+    .to_string();
+    let write_res = fs::create_dir_all(path.parent().expect("record directory")).and_then(|()| {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let file = crate::output_file(dir, 0o666)?;
+        fs::write(file.path(), payload.as_bytes())?;
+        file.persist(&path).map_err(|e| e.error)?;
+        Ok(())
+    });
+    if let Err(e) = write_res {
+        let message = format!("could not record failed tests in {}: {e}", path.display());
+        if json {
+            eprintln!(
+                "{}",
+                serde_json::json!({"schemaVersion": 1, "severity": "warning", "message": message})
+            );
+        } else {
+            eprintln!("warning: {message}");
+        }
+    }
+    Ok(status(true))
 }
 
 fn status(ok: bool) -> Vec<String> {

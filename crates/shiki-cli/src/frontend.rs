@@ -873,6 +873,13 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         return Some((direct, false));
     }
     let mut check = vec!["check".into(), path.into()];
+    if !matches!(cmd, "check" | "test" | "bench")
+        && !Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext == "shiki")
+    {
+        check.push("--no-tests".into());
+    }
     if json {
         check.push("--format=json".into());
     }
@@ -1140,6 +1147,41 @@ mod tests {
                 "--trust=x"
             ]
         );
+    }
+
+    #[test]
+    fn host_routed_package_preflight_excludes_tests_only_outside_check_test_bench() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path();
+        std::fs::write(
+            pkg.join("shiki.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let p = pkg.to_string_lossy();
+        let (args, preflight) = route(&format!("run --target interpreter {p}")).unwrap();
+        assert!(preflight);
+        assert_eq!(args, ["check", p.as_ref(), "--no-tests"]);
+        let (args, preflight) = route(&format!(
+            "build --target js --bindings typescript -o out {p}"
+        ))
+        .unwrap();
+        assert!(preflight);
+        assert_eq!(args, ["check", p.as_ref(), "--no-tests"]);
+        let (args, preflight) = request(
+            &["build".into(), p.as_ref().into()],
+            false,
+            Requested::Legacy,
+        )
+        .unwrap();
+        assert!(preflight);
+        assert_eq!(args, ["check", p.as_ref(), "--no-tests"]);
+        let (args, preflight) = route(&format!("prove --trust checked {p}")).unwrap();
+        assert!(preflight);
+        assert_eq!(args, ["check", p.as_ref(), "--no-tests"]);
+        let (args, preflight) = route(&format!("test --junit report.xml {p}")).unwrap();
+        assert!(preflight);
+        assert_eq!(args, ["check", p.as_ref()]);
     }
 
     #[test]

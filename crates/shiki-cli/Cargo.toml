@@ -443,3 +443,7 @@ path = "tests/webgpu_conformance.rs"
 [[test]]
 name = "selfhost_user_c"
 path = "tests/selfhost_user_c.rs"
+
+[[test]]
+name = "selfhost_tests_dir_parity"
+path = "tests/selfhost_tests_dir_parity.rs"

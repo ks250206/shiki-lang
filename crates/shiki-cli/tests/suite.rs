@@ -59,8 +59,6 @@ mod quick_wins_batch4;
 mod quick_wins_batch5;
 #[path = "runtime_crypto.rs"]
 mod runtime_crypto;
-#[path = "stage2_tests_dir_parity.rs"]
-mod stage2_tests_dir_parity;
 #[path = "stdlib_science_batch.rs"]
 mod stdlib_science_batch;
 #[path = "test_runner.rs"]

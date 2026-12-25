@@ -68,6 +68,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
   let tests_dir = roots.get("tests:").unwrap_or("")
   // The source directory of each package. Its index is the package id.
   let mut owners = [root]
+  let mut owner_names = [""]
   let mut pending = [("@", root)]
   let mut seen: Map[String, String] = Map.new()
   let mut seen_files: Map[String, String] = Map.new()
@@ -80,71 +81,93 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     pending = pending.iter().take(pending.len() - 1).collect()
     let file_key = dir + "\0" + base
     if key != "@" && !bundled && !generated && seen_files.contains_key(file_key) { continue }
-    let canonical = if key == "@" || bundled || generated { key } else if dir == root { base.replace("/", ".") } else if tests_dir != "" && dir == tests_dir { "tests." + base.replace("/", ".") } else { key }
+    let mut path = entry
+    let mut logical = entry.replace("\\", "/").split("/").last().unwrap()
+    if bundled {
+      if seen.contains_key(key) { continue }
+      logical = base + ".shiki"
+      path = logical
+    } else if generated {
+      if seen.contains_key(key) { continue }
+      // The host reports an import that the contract does not have.
+      if !contract.unwrap().contains_key(key) { continue }
+      logical = base + ".shiki"
+      path = logical
+    } else if key != "@" {
+      logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
+      path = dir + logical
+    }
+    // Match the CLI's numeric snapshot, including the transitive
+    // dependencies of std.signal and std.plot.export.
+    let facade = if providers != "" { providers } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
+    let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
+    if bundled && source == "" { continue }
+    let local = base.replace("/", ".")
+    let mut owner_id = 0
+    let mut pkg_name = ""
+    if !bundled && !generated {
+      match owners.iter().position(fn(d: String) { d == dir }) {
+        Some(idx) => {
+          owner_id = idx
+          pkg_name = owner_names[idx]
+        },
+        None => {
+          owner_id = owners.len()
+          let first = key.split(".")[0]
+          pkg_name = if tests_dir != "" && dir == tests_dir { "tests" } else if owner_names.contains(first) { "pkg" + owner_id.to_string() + "_" + first } else { first }
+          owners = owners.push(dir)
+          owner_names = owner_names.push(pkg_name)
+        },
+      }
+    }
+    let canonical = if key == "@" || bundled || generated { key } else if dir == root { local } else {
+      let cand = if local == "lib" { pkg_name } else { pkg_name + "." + local }
+      if seen.get(cand).unwrap_or(dir) != dir { "pkg" + owner_id.to_string() + "_" + pkg_name + "." + local } else { cand }
+    }
     if seen.get(canonical).unwrap_or(dir) != dir {
       return Err("ambiguous module " + canonical)
     }
-    if !seen.contains_key(canonical) {
-      seen = seen.insert(canonical, dir)
-      if key != "@" && !bundled && !generated { seen_files = seen_files.insert(file_key, canonical) }
-      let mut path = entry
-      let mut logical = entry.replace("\\", "/").split("/").last().unwrap()
-      if bundled { logical = base + ".shiki";
-        path = logical
-      } else if generated {
-        // The host reports an import that the contract does not have.
-        if !contract.unwrap().contains_key(key) { continue }
-        logical = base + ".shiki"
-        path = logical
-      } else if key != "@" {
-        logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else { continue }
-        path = dir + logical
+    if seen.contains_key(canonical) { continue }
+    seen = seen.insert(canonical, dir)
+    if key != "@" && !bundled && !generated { seen_files = seen_files.insert(file_key, canonical) }
+    let implicit = if wasm && !bundled { resolve.implicit_imports(source) } else { [] }
+    let qualified = if !bundled && !generated && dir != root { canonical + "\0" + local + "#" + owner_id.to_string() } else { canonical }
+    sources = sources.push((qualified, source))
+    trace_files = trace_files.push((path, source))
+    files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
+    let digest = if cache { await incremental.source_key(qualified, source) } else { "" }
+    let saved = if implicit.is_empty() { await incremental.read("imports " + canonical, digest) } else { "" }
+    let imports = if saved != "" {
+      if saved.starts_with("host") { host_syntax = true }
+      saved.split("\0").iter().skip(1).collect()
+    } else {
+      let tree = match parser.parse_with(parser.specialize_objects(source), implicit) {
+        Ok(t) => t,
+        Err(_) => if docs.is_empty() {
+          break
+        } else { continue },
       }
-      // Match the CLI's numeric snapshot, including the transitive
-      // dependencies of std.signal and std.plot.export.
-      let facade = if providers != "" { providers } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
-      let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
-      if bundled && source == "" { continue }
-      let implicit = if wasm && !bundled { resolve.implicit_imports(source) } else { [] }
-      if !bundled && !generated && !owners.contains(dir) { owners = owners.push(dir) }
-      let qualified = if !bundled && !generated && dir != root { canonical + "\0" + base.replace("/", ".") + "#" + owners.iter().position(fn(d: String) { d == dir }).unwrap().to_string() } else { canonical }
-      sources = sources.push((qualified, source))
-      trace_files = trace_files.push((path, source))
-      files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
-      let digest = if cache { await incremental.source_key(qualified, source) } else { "" }
-      let saved = if implicit.is_empty() { await incremental.read("imports " + canonical, digest) } else { "" }
-      let imports = if saved != "" {
-        if saved.starts_with("host") { host_syntax = true }
-        saved.split("\0").iter().skip(1).collect()
-      } else {
-        let tree = match parser.parse_with(parser.specialize_objects(source), implicit) {
-          Ok(t) => t,
-          Err(_) => if docs.is_empty() {
-            break
-          } else { continue },
-        }
-        parsed = parsed.insert(canonical, tree)
-        let paths = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
-        let host = requires_host(tree)
-        if host { host_syntax = true }
-        if cache && implicit.is_empty() { await incremental.write(digest, [if host { "host" } else { "imports" }].concat(paths).join("\0")) }
-        paths
-      }
-      // The resolver appends the hidden import after the written ones.
-      // Push it first on the DFS stack to keep source and module ids equal.
-      if canonical != resolve.EVENTS && resolve.uses_events(source) {
-        pending = pending.push((resolve.EVENTS, dir))
-      }
-      if canonical != "std.octets" && resolve.uses_octets(source) {
-        pending = pending.push(("std.octets", dir))
-      }
-      if entry != "-" {
-        let from = if generated { root } else { dir }
-        for name in imports.iter().rev() { pending = pending.push((name, from)) }
-      }
+      parsed = parsed.insert(canonical, tree)
+      let paths = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
+      let host = requires_host(tree)
+      if host { host_syntax = true }
+      if cache && implicit.is_empty() { await incremental.write(digest, [if host { "host" } else { "imports" }].concat(paths).join("\0")) }
+      paths
+    }
+    // The resolver appends the hidden import after the written ones.
+    // Push it first on the DFS stack to keep source and module ids equal.
+    if canonical != resolve.EVENTS && resolve.uses_events(source) {
+      pending = pending.push((resolve.EVENTS, dir))
+    }
+    if canonical != "std.octets" && resolve.uses_octets(source) {
+      pending = pending.push(("std.octets", dir))
+    }
+    if entry != "-" {
+      let from = if generated { root } else { dir }
+      for name in imports.iter().rev() { pending = pending.push((name, from)) }
     }
   }
-  if tests_dir != "" && !sources.is_empty() {
+  if owners.len() > 1 && !sources.is_empty() {
     let mut edges: Array[String] = []
     for (from_idx, from_dir) in owners.iter().enumerate() {
       let from_id = if from_idx == 0 { "" } else { from_idx.to_string() }
@@ -747,6 +770,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut policy = ""
   let mut has_policy = false
   let mut locked = false
+  let mut no_tests = false
   let mut argv: Array[String] = []
   let mut webgpu = false
   let mut pipeline = ""
@@ -781,7 +805,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if flag == "--" && action == "run" {
       argv = raw.iter().skip(k).collect()
       break
-    } else if flag == "--no-dbg" { trace = false } else if flag == "--locked" { locked = true } else if flag == "--policy" {
+    } else if flag == "--no-dbg" { trace = false } else if flag == "--locked" { locked = true } else if flag == "--no-tests" && action == "check" { no_tests = true } else if flag == "--policy" {
       if has_policy {
         return Err("error: duplicate --policy")
       }
@@ -1083,7 +1107,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // `--webgpu` lowers like `--target gpu`. The Wasm library has no GPU calls.
   let gc = backend == "wasm-gc" && !webgpu
   let project = entry != "-" && !entry.ends_with(".shiki")
-  let graph = if project && action == "check" { await packages.open_with_tests(entry, locked)? } else { await packages.open(entry, locked)? }
+  let check_package = project && action == "check" && !no_tests
+  let graph = if check_package { await packages.open_with_tests(entry, locked)? } else { await packages.open(entry, locked)? }
   if !library && project && (action == "build" || action == "run") && !graph.entry.ends_with("main.shiki") {
     return Err("expected src/main.shiki")
   }
@@ -1101,7 +1126,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // Where the bundled modules come from: compiled providers on Native and WASI,
   // and Shiki code above a JavaScript host on wasm-gc (ADR 0371).
   let shelf = if backend == "native" { "\0native:" } else if wasi { "\0wasi:" } else if gc { "\0wasm:" } else { "" }
-  let pkg = if project && action == "check" {
+  let pkg = if check_package {
     let root = sourcemap.parent(entry)
     let tests_dir = graph.roots.get("tests:").unwrap_or("")
     let source = await testing.directory_with_tests(root, entry.replace("\\", "/").split("/").last().unwrap(), tests_dir)?

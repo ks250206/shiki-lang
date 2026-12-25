@@ -1195,19 +1195,29 @@ pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program])
 
 @test
 fn integration_test_package_edges_resolve_root_and_sibling_modules() {
-  let root = ("@\0:tests=1,1:geo_lib=", "import lib as module0\nimport helper as module1\nimport tests.integ as module2\nimport tests.more.deep as module3\n")
+  let root = ("@\0:tests=1,1:geo_lib=", "import lib as module0\nimport helper as module1\nimport tests.integ as module2\nimport tests.more.deep as module3\nimport tests.lib as module4\n")
   let lib = ("lib", "module lib\npub fn double(n: Int) -> Int { n * 2 }\npub(pkg) fn secret() -> Int { 9 }\n")
   let helper = ("helper", "module helper\npub fn triple(n: Int) -> Int { n * 3 }\n")
   let integ = ("tests.integ\0integ#1", "import geo_lib\nimport geo_lib.helper as h\nimport more.deep\nfn ok() -> Int { geo_lib.double(h.triple(deep.seed())) }\n")
   let deep = ("tests.more.deep\0more.deep#1", "module more.deep\nimport geo_lib\npub fn seed() -> Int { geo_lib.double(1) }\n")
-  let modules = load([root, lib, helper, integ, deep]).unwrap()
-  assert modules.iter().map(fn(m: Module) { m.path }).collect() == ["@", "lib", "helper", "tests.integ", "tests.more.deep"]
+  let tests_lib = ("tests\0lib#1", "import geo_lib\nfn root_ok() -> Int { geo_lib.double(2) }\n")
+  let modules = load([root, lib, helper, integ, deep, tests_lib]).unwrap()
+  assert modules.iter().map(fn(m: Module) { m.path }).collect() == ["@", "lib", "helper", "tests.integ", "tests.more.deep", "tests"]
+  assert modules[5].prefix == "tests."
   // Integration tests cannot see pub(pkg) items in the root package.
   let hidden = ("tests.integ\0integ#1", "import geo_lib\nfn bad() -> Int { geo_lib.secret() }\n")
-  assert load([root, lib, helper, hidden, deep]).unwrap_err().code == "SHK-N004"
+  assert load([root, lib, helper, hidden, deep, tests_lib]).unwrap_err().code == "SHK-N004"
   // Integration tests cannot import root src/ modules without the package alias.
   let bare = ("tests.integ\0integ#1", "import helper\nfn bad() -> Int { helper.triple(1) }\n")
-  assert load([root, lib, helper, bare, deep]).unwrap_err().code == "SHK-I002"
+  assert load([root, lib, helper, bare, deep, tests_lib]).unwrap_err().code == "SHK-I002"
+  // Non-tests package graphs: `dep` and `dep.lib` share one module, and root
+  // `helper` coexists with `dep`'s internal `helper`.
+  let app = ("@\0:dep=1", "import helper\nimport dep as a\nimport dep.lib as b\nfn f() -> Int { helper.val() + a.val() + b.val() }\n")
+  let root_helper = ("helper", "pub fn val() -> Int { 1 }\n")
+  let dep_lib = ("dep\0lib#1", "import helper\npub fn val() -> Int { helper.val() + 10 }\n")
+  let dep_helper = ("dep.helper\0helper#1", "pub fn val() -> Int { 2 }\n")
+  let app_mods = load([app, root_helper, dep_lib, dep_helper]).unwrap()
+  assert app_mods.iter().map(fn(m: Module) { m.path }).collect() == ["@", "helper", "dep", "dep.helper"]
 }
 
 @test

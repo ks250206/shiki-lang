@@ -1,4 +1,5 @@
 //! Issue #739: Stage 2 direct `check` / `test` parity for package `tests/` integration tests.
+//! Registered as a `selfhost_*` test binary so CI `selfhost` shards execute it under Stage 2.
 #![cfg(not(target_family = "wasm"))]
 
 use serde_json::Value;
@@ -56,6 +57,14 @@ fn test_names(summary: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Set up a package workspace covering:
+/// - root `src/lib.shiki` + `src/helper.shiki`
+/// - path dependency `dep-util` whose `src/lib.shiki` imports its own `src/helper.shiki`
+///   (testing package-qualified canonical module identity without root/dep collision!)
+/// - `dep-util/tests/` containing failing & invalid files that must never run/check
+/// - root `tests/a/b.shiki`, `tests/a.shiki`, `tests/integ.shiki`, `tests/lib.shiki`,
+///   and `tests/nested/deep.shiki` (testing component-wise path sorting + `tests/lib.shiki`
+///   naming as `tests.<fn>`!)
 fn setup_workspace(root: &Path) -> (PathBuf, PathBuf) {
     let dep = root.join("dep-util");
     fs::create_dir_all(dep.join("src")).unwrap();
@@ -65,7 +74,17 @@ fn setup_workspace(root: &Path) -> (PathBuf, PathBuf) {
         "[package]\nname = \"dep-util\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n",
     )
     .unwrap();
-    fs::write(dep.join("src/lib.shiki"), "pub fn offset() -> Int { 10 }\n").unwrap();
+    // Dependency has its own `src/helper.shiki` with the same filename as root's `src/helper.shiki`.
+    fs::write(
+        dep.join("src/helper.shiki"),
+        "pub fn dep_bias() -> Int { 7 }\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.shiki"),
+        "import helper\n\npub fn offset() -> Int { 3 + helper.dep_bias() }\n",
+    )
+    .unwrap();
     // Dependency tests/ must never be checked or executed as root package tests.
     fs::write(
         dep.join("tests/dep_only.shiki"),
@@ -80,6 +99,7 @@ fn setup_workspace(root: &Path) -> (PathBuf, PathBuf) {
 
     let pkg = root.join("geo-lib");
     fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::create_dir_all(pkg.join("tests/a")).unwrap();
     fs::create_dir_all(pkg.join("tests/nested")).unwrap();
     fs::write(
         pkg.join("shiki.toml"),
@@ -96,9 +116,26 @@ fn setup_workspace(root: &Path) -> (PathBuf, PathBuf) {
         "import dep_util\n\npub fn shifted(n: Int) -> Int { n + dep_util.offset() }\n\n@test fn shifts() {\n  assert shifted(5) == 15\n}\n",
     )
     .unwrap();
+    // Component-wise ordering: `tests/a/b.shiki` MUST sort BEFORE `tests/a.shiki`.
+    fs::write(
+        pkg.join("tests/a/b.shiki"),
+        "import geo_lib\n\n@test fn nested_first() {\n  assert geo_lib.double(1) == 2\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("tests/a.shiki"),
+        "import geo_lib\n\n@test fn flat_second() {\n  assert geo_lib.double(2) == 4\n}\n",
+    )
+    .unwrap();
     fs::write(
         pkg.join("tests/integ.shiki"),
         "import geo_lib\nimport geo_lib.helper as h\nimport dep_util\n\n@test fn doubles_twice() {\n  assert geo_lib.double(geo_lib.double(1)) == 4\n}\n\n@test fn uses_helper_and_dep() {\n  assert h.shifted(dep_util.offset()) == 20\n}\n",
+    )
+    .unwrap();
+    // `tests/lib.shiki` must be named `tests.<fn>`, NOT `tests.lib.<fn>`.
+    fs::write(
+        pkg.join("tests/lib.shiki"),
+        "import geo_lib\n\n@test fn lib_root_case() {\n  assert geo_lib.double(5) == 10\n}\n",
     )
     .unwrap();
     fs::write(
@@ -120,13 +157,17 @@ fn package_tests_dir_check_and_test_mode_parity() {
     let expected_names = vec![
         "lib.doubles".to_owned(),
         "helper.shifts".to_owned(),
+        "tests.a.b.nested_first".to_owned(),
+        "tests.a.flat_second".to_owned(),
         "tests.integ.doubles_twice".to_owned(),
         "tests.integ.uses_helper_and_dep".to_owned(),
+        "tests.lib_root_case".to_owned(),
         "tests.nested.deep.nested_passes".to_owned(),
         "tests.nested.deep.nested_check".to_owned(),
     ];
 
-    // 1. `shiki check` succeeds on valid src/ + tests/ while ignoring dep-util/tests/.
+    // 1. `shiki check` succeeds on valid src/ + tests/ (with root & dep both having helper.shiki)
+    // while ignoring dep-util/tests/.
     let check_ok = run_cli(&pkg, &cache, &["check"], stage2.as_deref());
     assert!(
         check_ok.status.success(),
@@ -136,11 +177,11 @@ fn package_tests_dir_check_and_test_mode_parity() {
     );
 
     // 2. Default `shiki test`, `--junit`, `--coverage-lcov`, and `--failed` discover
-    // the exact same test list and count.
+    // the exact same test list, names, and component-wise order.
     let direct = run_cli(&pkg, &cache, &["test", "--format=json"], stage2.as_deref());
     assert!(direct.status.success(), "direct test failed: {direct:?}");
     let direct_json = json_summary(&direct);
-    assert_eq!(direct_json["passed"], 6, "{direct_json}");
+    assert_eq!(direct_json["passed"], 9, "{direct_json}");
     assert_eq!(test_names(&direct_json), expected_names);
 
     let junit_file = root.join("report.xml");
@@ -157,11 +198,11 @@ fn package_tests_dir_check_and_test_mode_parity() {
     );
     assert!(junit.status.success(), "junit test failed: {junit:?}");
     let junit_json = json_summary(&junit);
-    assert_eq!(junit_json["passed"], 6, "{junit_json}");
+    assert_eq!(junit_json["passed"], 9, "{junit_json}");
     assert_eq!(test_names(&junit_json), expected_names);
     let xml = fs::read_to_string(&junit_file).unwrap();
     assert!(
-        xml.contains("tests=\"6\" failures=\"0\""),
+        xml.contains("tests=\"9\" failures=\"0\""),
         "unexpected junit xml:\n{xml}"
     );
     assert!(
@@ -187,7 +228,7 @@ fn package_tests_dir_check_and_test_mode_parity() {
     );
     assert!(lcov.status.success(), "lcov test failed: {lcov:?}");
     let lcov_json = json_summary(&lcov);
-    assert_eq!(lcov_json["passed"], 6, "{lcov_json}");
+    assert_eq!(lcov_json["passed"], 9, "{lcov_json}");
     assert_eq!(test_names(&lcov_json), expected_names);
     let lcov_text = fs::read_to_string(&lcov_file).unwrap();
     assert!(
@@ -206,7 +247,7 @@ fn package_tests_dir_check_and_test_mode_parity() {
         "--failed test failed: {failed_empty:?}"
     );
     let failed_empty_json = json_summary(&failed_empty);
-    assert_eq!(failed_empty_json["skipped"], 6, "{failed_empty_json}");
+    assert_eq!(failed_empty_json["skipped"], 9, "{failed_empty_json}");
     assert_eq!(test_names(&failed_empty_json), expected_names);
 
     // Standalone Stage 2 binary (when available) also matches directly.
@@ -223,6 +264,7 @@ fn package_tests_dir_check_and_test_mode_parity() {
         let standalone_test = Command::new(bin)
             .args(["test", ".", "--format=json"])
             .current_dir(&pkg)
+            .env("SHIKI_TEST_CACHE", &cache)
             .output()
             .unwrap();
         assert!(
@@ -230,11 +272,14 @@ fn package_tests_dir_check_and_test_mode_parity() {
             "standalone Stage 2 test failed: {standalone_test:?}"
         );
         let standalone_json = json_summary(&standalone_test);
-        assert_eq!(standalone_json["passed"], 6, "{standalone_json}");
+        assert_eq!(standalone_json["passed"], 9, "{standalone_json}");
         assert_eq!(test_names(&standalone_json), expected_names);
     }
 
-    // 3. Failing integration test is reported identically and re-run by `--failed`.
+    // 3. Direct Stage 2 `shiki test` failure updates the failed-test record immediately:
+    // running `shiki test --failed` with a FRESH cache and NO `--junit` in between
+    // must re-run the exact failed test(s) under `tests/` and clear once fixed.
+    let fresh_cache = root.join("fresh-cache");
     let deep_path = pkg.join("tests/nested/deep.shiki");
     let valid_deep = fs::read_to_string(&deep_path).unwrap();
     fs::write(
@@ -243,10 +288,15 @@ fn package_tests_dir_check_and_test_mode_parity() {
     )
     .unwrap();
 
-    let direct_fail = run_cli(&pkg, &cache, &["test", "--format=json"], stage2.as_deref());
+    let direct_fail = run_cli(
+        &pkg,
+        &fresh_cache,
+        &["test", "--format=json"],
+        stage2.as_deref(),
+    );
     assert_eq!(direct_fail.status.code(), Some(1), "{direct_fail:?}");
     let direct_fail_json = json_summary(&direct_fail);
-    assert_eq!(direct_fail_json["passed"], 5, "{direct_fail_json}");
+    assert_eq!(direct_fail_json["passed"], 8, "{direct_fail_json}");
     assert_eq!(direct_fail_json["failed"], 1, "{direct_fail_json}");
     assert_eq!(
         direct_fail_json["failures"],
@@ -254,25 +304,10 @@ fn package_tests_dir_check_and_test_mode_parity() {
     );
     assert_eq!(test_names(&direct_fail_json), expected_names);
 
-    let junit_fail = run_cli(
-        &pkg,
-        &cache,
-        &[
-            "test",
-            "--junit",
-            root.join("fail.xml").to_str().unwrap(),
-            "--format=json",
-        ],
-        stage2.as_deref(),
-    );
-    assert_eq!(junit_fail.status.code(), Some(1), "{junit_fail:?}");
-    let junit_fail_json = json_summary(&junit_fail);
-    assert_eq!(junit_fail_json["failures"], direct_fail_json["failures"]);
-    assert_eq!(test_names(&junit_fail_json), expected_names);
-
+    // Immediately run `--failed` with NO `--junit` in between!
     let rerun_failed = run_cli(
         &pkg,
-        &cache,
+        &fresh_cache,
         &["test", "--failed", "--format=json"],
         stage2.as_deref(),
     );
@@ -280,12 +315,33 @@ fn package_tests_dir_check_and_test_mode_parity() {
     let rerun_failed_json = json_summary(&rerun_failed);
     assert_eq!(rerun_failed_json["passed"], 0, "{rerun_failed_json}");
     assert_eq!(rerun_failed_json["failed"], 1, "{rerun_failed_json}");
-    assert_eq!(rerun_failed_json["skipped"], 5, "{rerun_failed_json}");
+    assert_eq!(rerun_failed_json["skipped"], 8, "{rerun_failed_json}");
     assert_eq!(
         rerun_failed_json["failures"],
         serde_json::json!(["tests.nested.deep.nested_check"])
     );
     assert_eq!(test_names(&rerun_failed_json), expected_names);
+
+    // Fix the failure and run direct Stage 2 `shiki test` again -> clears failed record.
+    fs::write(&deep_path, &valid_deep).unwrap();
+    let direct_pass = run_cli(
+        &pkg,
+        &fresh_cache,
+        &["test", "--format=json"],
+        stage2.as_deref(),
+    );
+    assert!(direct_pass.status.success(), "{direct_pass:?}");
+    let after_clear = run_cli(
+        &pkg,
+        &fresh_cache,
+        &["test", "--failed", "--format=json"],
+        stage2.as_deref(),
+    );
+    assert!(after_clear.status.success(), "{after_clear:?}");
+    let after_clear_json = json_summary(&after_clear);
+    assert_eq!(after_clear_json["passed"], 0, "{after_clear_json}");
+    assert_eq!(after_clear_json["skipped"], 9, "{after_clear_json}");
+    assert_eq!(test_names(&after_clear_json), expected_names);
 
     // 4. `shiki check` catches type errors and pub(pkg) boundary violations in tests/.
     fs::write(&deep_path, "fn bad() -> Int { \"nope\" }\n").unwrap();
@@ -333,7 +389,7 @@ fn package_tests_dir_check_and_test_mode_parity() {
 }
 
 #[test]
-fn package_build_and_run_ignore_tests_directory() {
+fn package_build_and_run_ignore_tests_including_missing_imports() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let cache = root.join("cache");
@@ -350,10 +406,11 @@ fn package_build_and_run_ignore_tests_directory() {
         "fn main() effects { Console } {\n  println(\"ok\")\n}\n",
     )
     .unwrap();
-    // Broken integration test must fail `check` but must NOT break `build` or `run`.
+    // Non-fallbackable SHK-I002 in tests/ must fail `check` but must NOT break
+    // host-routed `run --target interpreter`, `run`, or `build` preflight!
     fs::write(
         app.join("tests/broken.shiki"),
-        "fn bad() -> Int { \"not an int\" }\n",
+        "import missing\n\n@test fn bad() { assert true }\n",
     )
     .unwrap();
 
@@ -362,8 +419,8 @@ fn package_build_and_run_ignore_tests_directory() {
     let check = run_cli(&app, &cache, &["check"], stage2.as_deref());
     assert!(!check.status.success(), "check must catch broken tests/");
     assert!(
-        String::from_utf8_lossy(&check.stderr).contains("SHK-T001"),
-        "{check:?}"
+        String::from_utf8_lossy(&check.stderr).contains("SHK-I002"),
+        "expected SHK-I002 from tests/broken.shiki: {check:?}"
     );
 
     let out_wasm = root.join("demo.wasm");
@@ -392,6 +449,139 @@ fn package_build_and_run_ignore_tests_directory() {
     );
     assert!(
         run.status.success() && run.stdout == b"ok\n",
-        "run should ignore tests/: {run:?}"
+        "host-routed run --target interpreter should ignore tests/: {run:?}"
     );
+
+    let run_default = run_cli(&app, &cache, &["run"], stage2.as_deref());
+    assert!(
+        run_default.status.success() && run_default.stdout == b"ok\n",
+        "default run should ignore tests/: {run_default:?}"
+    );
+}
+
+#[test]
+fn package_without_tests_deduplicates_dep_and_dep_lib_and_isolates_helpers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cache = root.join("cache");
+
+    let dep = root.join("dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("shiki.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/helper.shiki"),
+        "pub fn seed() -> Int { 20 }\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.shiki"),
+        "import helper\n\npub fn value() -> Int { helper.seed() + 1 }\n",
+    )
+    .unwrap();
+
+    let app = root.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("shiki.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/helper.shiki"),
+        "pub fn seed() -> Int { 100 }\n",
+    )
+    .unwrap();
+    // No tests/ directory! Imports both `dep as a` and `dep.lib as b` plus root's `helper`.
+    fs::write(
+        app.join("src/main.shiki"),
+        "import dep as a\nimport dep.lib as b\nimport helper\n\n@test fn aliases_and_helpers() {\n  assert a.value() + b.value() + helper.seed() == 142\n}\n\nfn main() effects { Console } {\n  println(a.value() + b.value() + helper.seed())\n}\n",
+    )
+    .unwrap();
+
+    let stage2 = external_stage2();
+
+    let check = run_cli(&app, &cache, &["check"], stage2.as_deref());
+    assert!(check.status.success(), "check failed: {check:?}");
+
+    let test = run_cli(&app, &cache, &["test", "--format=json"], stage2.as_deref());
+    assert!(test.status.success(), "test failed: {test:?}");
+    let summary = json_summary(&test);
+    assert_eq!(summary["passed"], 1, "{summary}");
+    assert_eq!(test_names(&summary), vec!["aliases_and_helpers".to_owned()]);
+
+    let run = run_cli(
+        &app,
+        &cache,
+        &["run", "--target", "interpreter"],
+        stage2.as_deref(),
+    );
+    assert!(
+        run.status.success() && run.stdout == b"142\n",
+        "run failed: {run:?}"
+    );
+
+    let out_js = root.join("app.mjs");
+    let build_js = run_cli(
+        &app,
+        &cache,
+        &["build", "--target", "js", "-o", out_js.to_str().unwrap()],
+        stage2.as_deref(),
+    );
+    assert!(
+        build_js.status.success() && out_js.is_file(),
+        "js build failed: {build_js:?}"
+    );
+
+    if cfg!(shiki_embedded_stage2) || stage2.is_some() {
+        let out_wasm = root.join("app.wasm");
+        let build = run_cli(
+            &app,
+            &cache,
+            &[
+                "build",
+                "--target",
+                "wasm",
+                "-o",
+                out_wasm.to_str().unwrap(),
+            ],
+            stage2.as_deref(),
+        );
+        assert!(
+            build.status.success() && out_wasm.is_file(),
+            "stage2 wasm build failed: {build:?}"
+        );
+    }
+
+    if let Some(bin) = stage2.as_deref() {
+        let standalone_check = Command::new(bin)
+            .args(["check", "."])
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(
+            standalone_check.status.success(),
+            "standalone check failed: {standalone_check:?}"
+        );
+        let standalone_wasm = root.join("standalone-app.wasm");
+        let standalone_build = Command::new(bin)
+            .args([
+                "build",
+                ".",
+                "--target",
+                "wasm",
+                "-o",
+                standalone_wasm.to_str().unwrap(),
+            ])
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(
+            standalone_build.status.success() && standalone_wasm.is_file(),
+            "standalone wasm build failed: {standalone_build:?}"
+        );
+    }
 }
