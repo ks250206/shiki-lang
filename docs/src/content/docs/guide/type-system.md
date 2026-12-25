@@ -118,6 +118,7 @@ fn main() effects { Console } {
 
 - `N` は単相化時に各具体値（`3`、`5` など）の整数リテラルへ直接置換されるため、実行時引数やクロージャ捕捉のオーバーヘッドは増えません。
 - `N` への代入（`N = 1`、`N += 1`）は読み取り専用のため `SHK-T004` で拒否されます。
+- 対象は自由関数、`impl[const N: Nat]` ブロック、および固有 `impl` メソッドです（`trait` 宣言・`trait` メソッドの `const N: Nat` は引き続き `SHK-P001` で未対応です）。
 - 同名のモジュール `const N` がある関数内では `const N: Nat` パラメータが優先され、関数内のローカル `let N = ...` は通常どおり `const N: Nat` を隠蔽します。
 
 [3 つの機能を合わせたサンプル](https://github.com/ks250206/shiki-lang/blob/main/examples/type_system.shiki)も参照してください。

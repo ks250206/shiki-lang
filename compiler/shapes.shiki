@@ -4,6 +4,7 @@ import ir
 import ast
 import types
 import units
+import tensor
 import types.{Ty}
 import resolve
 import features
@@ -45,23 +46,21 @@ fn heap_key(table: Table, t: Ty) -> String {
   match t { Ty.TyHeap(_) if table.fixed => "<prelude>.WgOrderHeap", _ => key(t) }
 }
 
-fn reserve(table: Table, t: Ty) -> Table {
+fn reserve(table: Table, g: resolve.Globals, t: Ty) -> Table {
   let mut table = table
   if let Ty.TyNamed("Tensor", _) = t {
     return table
   }
-  if let Ty.TyNamed("Vector", args) = t {
-    return if args.is_empty() { table } else { reserve(table, args[0]) }
-  }
-  if let Ty.TyNamed("Matrix", args) = t {
-    return if args.is_empty() { table } else { reserve(table, args[0]) }
+  if tensor.is_sized(g, t) {
+    let args = types.parts(t)
+    return if args.is_empty() { table } else { reserve(table, g, args[0]) }
   }
   if let Ty.TyFixed(w) = t {
     if table.fixed && w.ends_with("128") {
-      return reserve(table, types.tuple([Ty.TyInt, Ty.TyInt]))
+      return reserve(table, g, types.tuple([Ty.TyInt, Ty.TyInt]))
     }
   }
-  for a in types.parts(t) { table = reserve(table, a) }
+  for a in types.parts(t) { table = reserve(table, g, a) }
   let name = heap_key(table, t)
   let mut ids = table.ids
   if name != "" && name != ENUM_SET && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
@@ -318,8 +317,8 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     },
     Ty.TyF64 => return Ok(ir.Ty.F64),
     Ty.TyNever if table.language.diverging => return Ok(ir.Ty.Never),
-    Ty.TyNamed("Vector", args) if args.len() == 2 => return Ok(ir.Ty.Array(lower(table, args[0], generics, at)?)),
-    Ty.TyNamed("Matrix", args) if args.len() == 3 => return Ok(ir.Ty.Array(ir.Ty.Array(lower(table, args[0], generics, at)?))),
+    Ty.TyNamed("Vector", args) if args.len() == 2 && !table.ids.contains_key("Vector") => return Ok(ir.Ty.Array(lower(table, args[0], generics, at)?)),
+    Ty.TyNamed("Matrix", args) if args.len() == 3 && !table.ids.contains_key("Matrix") => return Ok(ir.Ty.Array(ir.Ty.Array(lower(table, args[0], generics, at)?))),
     Ty.TyNamed("Tensor", args) if types.shape_size(t) > 0 => {
       let mut axes: Array[Int] = []
       for a in args[1..<args.len()] {
@@ -536,22 +535,22 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
     for op in m.program.operations { operations = operations.insert(m.prefix + op.name.text, operations.len() + 3) }
   }
   table = Table { operations, ..table }
-  if library { table = reserve(table, types.tuple([Ty.TyInt, Ty.TyInt])) }
+  if library { table = reserve(table, g, types.tuple([Ty.TyInt, Ty.TyInt])) }
   if g.enums.contains_key("<prelude>.WgOr") {
     table = Table { ids: table.ids.insert("<prelude>.WgOr", table.ids.len()), ..table }
   }
   if g.records.contains_key(ENUM_SET) {
     table = Table { ids: table.ids.insert(ENUM_SET, table.ids.len()), ..table }
   }
-  if chosen.native.numbers && g.records.contains_key(U64) { table = reserve(table, Ty.TyNamed(U64, [])) }
+  if chosen.native.numbers && g.records.contains_key(U64) { table = reserve(table, g, Ty.TyNamed(U64, [])) }
   for home in order {
     let m = g.modules[home]
     for r in m.program.structs {
-      if !r.invariants.is_empty() { table = reserve(table, Ty.TyNamed(m.prefix + r.name.text, [])) }
+      if !r.invariants.is_empty() { table = reserve(table, g, Ty.TyNamed(m.prefix + r.name.text, [])) }
     }
   }
   for (_, t) in entries.sort_by_key(fn(x: (resolve.Loc, Ty)) { (x.0.file, x.0.start, x.0.end) }) {
-    table = reserve(table, t)
+    table = reserve(table, g, t)
   }
   // Exported types and the payloads of variants that the program never builds
   // need not have an expression of their own, but `declaration` lowers every
@@ -563,10 +562,10 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
       if seen.contains(name) { continue }
       seen = seen.insert(name)
       if let Some(r) = g.records.get(name) {
-        for f in r.fields { table = reserve(table, f.ty) }
+        for f in r.fields { table = reserve(table, g, f.ty) }
       } else if let Some(e) = g.enums.get(name) {
         for tag in e.tags {
-          for t in g.variants.get(name + "." + tag).unwrap().fields { table = reserve(table, t) }
+          for t in g.variants.get(name + "." + tag).unwrap().fields { table = reserve(table, g, t) }
         }
       }
     }
@@ -577,7 +576,7 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
   if library && !table.ids.contains_key("Result") {
     let mut guarded = false
     for name in table.ids { guarded = guarded || g.functions.contains_key(name + "@try_from") }
-    if guarded { table = reserve(table, Ty.TyResult(Ty.TyString, Ty.TyString)) }
+    if guarded { table = reserve(table, g, Ty.TyResult(Ty.TyString, Ty.TyString)) }
   }
   let mut names: Array[(String, Int)] = []
   for pair in table.ids.iter() { names = names.push(pair) }

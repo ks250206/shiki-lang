@@ -445,7 +445,7 @@ fn walk_expr(cx: Context, u: Item, arena: Array[Expr], id: Int, facts: Facts) ->
       let base = arena[c[0]]
       let allowed = match ty_at(cx, u.file, base.span) {
         Some(Ty.TyArray(_)) | Some(Ty.TySlice(_)) | Some(Ty.TyStrView) => true,
-        Some(t) => tensor.sized(t),
+        Some(t) => tensor.is_sized(cx.g, t),
         None => false,
       }
       if allowed {
@@ -568,7 +568,7 @@ fn walk_expr(cx: Context, u: Item, arena: Array[Expr], id: Int, facts: Facts) ->
         _ => {
           let ok = match ty_at(cx, u.file, it.span) {
             Some(Ty.TyArray(_)) | Some(Ty.TySlice(_)) | Some(Ty.TyStrView) => true,
-            Some(t) => tensor.sized(t),
+            Some(t) => tensor.is_sized(cx.g, t),
             None => false,
           }
           if ok {

@@ -317,17 +317,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
       let interface = resolve.canonical(c.g, home, resolve.interface_name(imp))
       let mut arguments: Array[types.Ty] = []
       if let Some(written) = imp.interface {
-        let iface_args = resolve.arguments(written)
-        let iface_params = match resolve.traits(c.g, interface).first() {
-          Some((_, tr)) => resolve.generic_names(tr.generics),
-          None => [],
-        }
-        let outer = resolve.generic_names(imp.generics)
-        for k in 0..<iface_args.len() {
-          let a = iface_args[k]
-          let is_const = k < iface_params.len() && iface_params[k].starts_with("$")
-          arguments = arguments.push(if is_const { resolve.axis(c.g, home, outer, a)? } else { resolve.lower(c.g, home, outer, a)? })
-        }
+        for a in resolve.arguments(written) { arguments = arguments.push(resolve.lower(c.g, home, resolve.generic_names(imp.generics), a)?) }
       }
       for f in imp.methods {
         let member = f.signature.name.text

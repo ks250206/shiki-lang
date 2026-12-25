@@ -97,6 +97,7 @@ fn ty_at(cx: Context, file: Int, s: Span) -> Option[Ty] {
 fn may_borrow(g: Globals, t: Ty, seen: Set[String]) -> Bool {
   match t {
     Ty.TyUnit | Ty.TyNever | Ty.TyInt | Ty.TyFixed(_) | Ty.TyNarrow(_) | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyString | Ty.TyEnumSet(_) | Ty.TyNat(_) | Ty.TyDim(_) | Ty.TyOther(_) => false,
+    Ty.TyParam(p) if p.starts_with("$") => false,
     Ty.TySlice(_) | Ty.TyStrView | Ty.TyIter(_) | Ty.TyFn(_, _, _) | Ty.TyParam(_) | Ty.TyProj(_, _) | Ty.TyVar(_) | Ty.TyDyn(_) | Ty.TyCell(_) => true,
     Ty.TyArray(a) | Ty.TySet(a) | Ty.TyDeque(a) | Ty.TyHeap(a) | Ty.TyOption(a) | Ty.TyEnumMap(_, a) => may_borrow(g, a, seen),
     Ty.TyMap(k, v) | Ty.TyResult(k, v) => may_borrow(g, k, seen) || may_borrow(g, v, seen),
@@ -104,7 +105,7 @@ fn may_borrow(g: Globals, t: Ty, seen: Set[String]) -> Bool {
       if units.dim(t) != "" || units.is_complex(t) || tensor.is_tensor(t) {
         return false
       }
-      if tensor.sized(t) {
+      if tensor.is_sized(g, t) {
         return args.first().is_some_and(fn(a: Ty) { may_borrow(g, a, seen) })
       }
       if args.iter().any(fn(a: Ty) { may_borrow(g, a, seen) }) {
@@ -740,6 +741,7 @@ fn param_names(s: Prototype) -> Array[String] {
 
 pub fn has_any(g: Globals) -> Bool {
   for md in g.modules {
+    if md.path == "<prelude>" { continue }
     for f in md.program.functions {
       if f.signature.params.iter().any(fn(p: ast.Param) { p.borrowed }) {
         return true
@@ -857,6 +859,7 @@ pub fn check(g: Globals, types_map: Map[Int, (Loc, Ty)], defs_map: Map[Int, (Loc
   let mut errors: Array[Problem] = []
   for m in 0..<g.modules.len() {
     let md = g.modules[m]
+    if md.path == "<prelude>" { continue }
     for f in md.program.functions {
       errors = errors.concat(check_function(cx, md.file, m, f, display(md.prefix + f.signature.name.text)))
     }
