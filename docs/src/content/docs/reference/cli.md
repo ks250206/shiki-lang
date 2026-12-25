@@ -82,8 +82,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki fmt --stdout file.shiki` / `shiki fmt -` | ファイルまたは標準入力の整形結果を標準出力に表示 |
 | `shiki repl` | [対話環境を起動](../../guide/tools/#対話環境で式を試す) |
 | `shiki lsp` | エディタ用の言語サーバーを標準入出力で起動 |
-| `shiki doctor` | 対応機能と C コンパイラ、Wasmtime、Node.js、Z3、cvc5、相互運用用の Rust ターゲットを確認します。 |
-| `shiki --version` | 処理系のバージョンを表示 |
+| `shiki doctor` | 対応機能、Stage 2 埋め込み状態（Stage 0 時は警告）、C コンパイラ、Wasmtime（51 以降）、Node.js（24.2 以降）、Z3、cvc5 を確認します。 |
+| `shiki --version [--verbose] [--format json\|--json]` | 処理系のバージョン（`--verbose` / `--json` でコミット SHA・Stage 2 埋め込み有無・実効 `primaryPipeline` も表示） |
 | `shiki --help` / `shiki help` | すべてのコマンドの使い方を表示 |
 | `shiki help COMMAND` / `shiki COMMAND --help` | そのコマンドの書式だけを表示（`-h` も同じ。`shiki run file.shiki -- --help` の `--` より後はプログラムの引数） |
 
@@ -402,7 +402,7 @@ shiki doctor --format json
 
 `--format json` の診断は `code`・`message`・`span`（`file`・`startByte`・`endByte`）に加えて、ソース上の位置を持つものには lint の JSON と同じ 1 から数える `line`・`column`・`endLine`・`endColumn` が入ります（形式は `specification/diagnostic.schema.json`）。テキストの診断は `file:line:column: error[CODE]: message` の 1 行で、標準エラーが端末のときはその下にソースの行と範囲を示す `^` を表示します。環境変数 `SHIKI_EXCERPT=1` で端末以外でも表示し、`SHIKI_EXCERPT=0` で端末でも表示しません。
 
-`shiki doctor --format json` は対応表の JSON に `environment` 配列を加えます。各要素の `name` はツール名、`status` は `found`・`missing`・`outdated`（`node` が 24.2 より古い場合）、`detail` は版または入手方法です。情報表示のみで、ツールがなくても終了コードは `0` です。`shiki prove` は Z3 が見つからないとき、`z3 not found on PATH; install Z3 (e.g. apt install z3)` のように入手方法を示します。
+`shiki doctor --format json` は対応表の JSON に `commit`、`stage2Embedded`、`primaryPipeline`、`warnings`（Stage 0 ビルド時は公式配布 CLI との違いを警告）と `environment` 配列を加えます。各要素の `name` はツール名、`status` は `found`・`missing`・`outdated`（`node` が 24.2 未満、または `wasmtime` が 51.0.0 未満の場合）・`unknown`（`wasmtime --version` の出力を解釈できない場合）、`detail` は版または入手方法です。情報表示のみで、ツールがなくても終了コードは `0` です。`shiki prove` は Z3 が見つからないとき、`z3 not found on PATH; install Z3 (e.g. apt install z3)` のように入手方法を示します。
 
 `--all --format json` は診断ごとに1行の JSON を標準エラーへ書きます。検査に成功すると診断は出ません。機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
 
@@ -416,7 +416,7 @@ shiki doctor --format json
 
 ## 使用中のコンパイラを確認する
 
-配布版の `shiki` は単一の実行ファイルに Stage 2 を組み込みます。`shiki doctor --format=json` または `shiki abi` の `primaryPipeline` で確認できます。通常の Cargo ビルドでは Stage 0 を使います。復旧時は `shiki --frontend stage0 check app.shiki` または `SHIKI_FRONTEND=stage0` を指定します。開発時は `SHIKI_STAGE2_BIN` で信頼できる外部 Stage 2 を選べます。
+配布版の `shiki` は単一の実行ファイルに Stage 2 を組み込みます。`shiki --version --verbose`、`shiki --version --json`、`shiki doctor --format=json`、または `shiki abi` の `stage2Embedded` / `primaryPipeline` で確認できます。通常の Cargo ビルドでは Stage 0 を使い、`shiki doctor` が配布版との違いを警告します。復旧時は `shiki --frontend stage0 check app.shiki` または `SHIKI_FRONTEND=stage0` を指定します。開発時は `SHIKI_STAGE2_BIN` で信頼できる外部 Stage 2 を選べます。
 
 Stage 2 がソースを検査した後、既定のインタープリター実行、パイプライン指定と記録、ポリシー、監視、厳密な証明、言語バインディング、拡張ランタイムは Rust の Host Bridge が担当します。この経路では Rust 側でも再検査することがあります。パッケージ編集、ノートブック、環境確認はホストが直接処理します。単体の Stage 2 は既定でネイティブ実行します。
 

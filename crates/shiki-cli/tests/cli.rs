@@ -1191,3 +1191,185 @@ fn runtime_trap_reports_backtrace_when_enabled() {
         String::from_utf8_lossy(&js_build.stderr)
     );
 }
+
+#[test]
+fn version_flag_preserves_plain_output_and_supports_verbose_and_json() {
+    let expected_plain = format!("shiki {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let out = shiki(&[flag]);
+        assert!(out.status.success(), "{flag}: {out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected_plain);
+        assert!(out.stderr.is_empty(), "{flag}: {:?}", out.stderr);
+    }
+
+    for args in [
+        &["--version", "--verbose"][..],
+        &["-V", "-v"],
+        &["--verbose", "--version"],
+    ] {
+        let out = shiki(args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.starts_with(&expected_plain), "{stdout}");
+        assert!(stdout.contains("commit: "), "{stdout}");
+        assert!(stdout.contains("stage2-embedded: false\n"), "{stdout}");
+        assert!(stdout.contains("primary-pipeline: stage0\n"), "{stdout}");
+        assert!(stdout.contains("target: "), "{stdout}");
+        assert!(out.stderr.is_empty(), "{args:?}: {:?}", out.stderr);
+    }
+
+    for args in [
+        &["--version", "--json"][..],
+        &["--version", "--verbose", "--json"],
+        &["--version", "--format", "json"],
+        &["--version", "--format=json"],
+        &["--version", "--verbose", "--format", "json"],
+        &["-V", "--json"],
+    ] {
+        let out = shiki(args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {:?}", out.stderr);
+        let meta: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
+        let commit = meta["commit"].as_str().unwrap();
+        assert!(!commit.is_empty(), "{meta}");
+        assert!(
+            commit == "unknown"
+                || (commit.len() == 40
+                    && commit
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+            "unexpected commit value: {commit}"
+        );
+        assert_eq!(meta["stage2Embedded"], false);
+        assert_eq!(meta["primaryPipeline"], "stage0");
+        assert!(
+            meta["target"].as_str().is_some_and(|t| !t.is_empty()),
+            "{meta}"
+        );
+    }
+
+    // --frontend stage0 combines cleanly with --version --json
+    let out = shiki(&["--frontend", "stage0", "--version", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let meta: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(meta["primaryPipeline"], "stage0");
+
+    // Invalid combinations exit with usage status 2
+    for invalid in [
+        &["--verbose"][..],
+        &["--json"],
+        &["--version", "check"],
+        &["--version", "--all"],
+        &["--version", "--watch"],
+    ] {
+        let out = shiki(invalid);
+        assert_eq!(out.status.code(), Some(2), "{invalid:?}: {out:?}");
+    }
+}
+
+#[test]
+fn doctor_warns_about_stage0_build_and_checks_wasmtime_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+
+    // Stage 0 warning in text and JSON
+    let text_out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .arg("doctor")
+        .env("PATH", &empty)
+        .output()
+        .unwrap();
+    assert!(text_out.status.success(), "{text_out:?}");
+    let stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert!(stdout.contains("stage2 embedded: false\n"), "{stdout}");
+    assert!(
+        stdout.contains("warning: Stage 0 build without embedded Stage 2 compiler"),
+        "{stdout}"
+    );
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["doctor", "--format", "json"])
+        .env("PATH", &empty)
+        .output()
+        .unwrap();
+    assert!(json_out.status.success(), "{json_out:?}");
+    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(report["stage2Embedded"], false);
+    assert_eq!(report["primaryPipeline"], "stage0");
+    assert!(
+        report["commit"].as_str().is_some_and(|c| !c.is_empty()),
+        "{report}"
+    );
+    let warnings = report["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("Stage 0 build"))),
+        "{report}"
+    );
+    let wasmtime = report["environment"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "wasmtime")
+        .unwrap();
+    assert_eq!(wasmtime["status"], "missing");
+    assert!(
+        wasmtime["detail"].as_str().unwrap().contains("51"),
+        "{wasmtime}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (case_dir, version_str, expected_status) in [
+            ("unknown", "wasmtime unknown", "unknown"),
+            (
+                "outdated-50",
+                "wasmtime 50.9.0 (old 2025-12-01)",
+                "outdated",
+            ),
+            (
+                "outdated-rc",
+                "wasmtime 51.0.0-rc.1 (pre 2026-01-01)",
+                "outdated",
+            ),
+            ("found-51", "wasmtime 51.0.0 (rel 2026-01-01)", "found"),
+            ("found-52", "wasmtime 52.0.0 (new 2026-06-01)", "found"),
+        ] {
+            let bin_dir = dir.path().join(case_dir);
+            fs::create_dir_all(&bin_dir).unwrap();
+            let shim = bin_dir.join("wasmtime");
+            fs::write(&shim, format!("#!/bin/sh\necho '{version_str}'\n")).unwrap();
+            let mut perms = fs::metadata(&shim).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&shim, perms).unwrap();
+
+            let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .args(["doctor", "--format", "json"])
+                .env("PATH", &bin_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{case_dir}: {out:?}");
+            let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let row = doc["environment"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "wasmtime")
+                .unwrap();
+            assert_eq!(row["status"], expected_status, "{case_dir}: {row}");
+            assert!(
+                row["detail"].as_str().unwrap().contains(version_str),
+                "{case_dir}: {row}"
+            );
+            if matches!(expected_status, "outdated" | "unknown") {
+                assert!(
+                    row["detail"].as_str().unwrap().contains("51.0.0"),
+                    "{case_dir}: {row}"
+                );
+            }
+        }
+    }
+}

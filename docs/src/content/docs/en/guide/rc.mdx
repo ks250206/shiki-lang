@@ -7,8 +7,83 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 
 Keep the CLI together with its `lib/shiki/` directory for standalone GPU builds. The archive includes the native and GPU providers. The CLI embeds the WASI runner and provider. See [target support](../../reference/targets/) for WASI 0.2, typed components and WebGPU.
 
-Download `0.9.0` from the [archive list](../../../guide/rc/) for Linux x86-64, macOS on Apple Silicon or Windows x64. Save the ZIP and its matching SHA-256 file together. On Linux, run `sha256sum -c shiki-*.zip.sha256` before extracting the archive into an empty directory.
+Download `0.9.0` from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) (recommended) or from the rolling [GitHub Pages archive list](../../../guide/rc/) for Linux x86-64 (glibc 2.39+ / Ubuntu 24.04 LTS+), macOS on Apple Silicon, or Windows x64. **Linux arm64 (`aarch64-unknown-linux-gnu`) is distributed via tagged GitHub Releases (`v*.*.*`)**, not the rolling Pages preview channel.
 
-Run `./shiki --version` in the extracted directory (use `.\shiki.exe --version` on Windows). Expect `shiki 0.9.0`. See [Edition compatibility](../../reference/compatibility/) for the review history.
+- **Tagged GitHub Releases (recommended)**: Published all-or-nothing only after all 4 native target builds (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`), offline cleanroom checks, Linux x86-64 & arm64 glibc checks, and the VS Code VSIX package succeed from a protected `v*.*.*` tag. Includes `SHA256SUMS.txt` and GitHub Artifact Attestations.
+- **Rolling GitHub Pages candidates**: Latest checked `main` snapshot built by `ci.yml`, covering 3 targets (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`; Linux arm64 is tagged-release only). Includes individual `.zip.sha256` files only — no immutable release tag or build-provenance attestation.
+
+## Official installers, GitHub Actions & Homebrew
+
+For tagged GitHub Releases, you can install without `sudo` or Administrator privileges using `install.sh` (`Linux x86-64 / arm64` & `macOS arm64`), `install.ps1` (`Windows x64`), or the `setup-shiki` composite action (`ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z`). Both installers verify SHA-256 against `SHA256SUMS.txt` before extraction and perform an atomic swap into a user-local directory (pass `--verify-attestation`, `-VerifyAttestation`, or `verify-attestation: 'true'` to also enforce `gh attestation verify`):
+
+```sh
+# Linux (x86-64 / arm64) / macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
+```
+
+```powershell
+# Windows (x64, PowerShell)
+irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+```
+
+**Homebrew (pending initial tap provisioning):** Once the maintainer provisions `ks250206/homebrew-tap` and `HOMEBREW_TAP_TOKEN` and publishes a tagged release to it (see [Maintainer release prerequisites](#maintainer-release-prerequisites) below), macOS (Apple Silicon) and Linux (x86-64 / arm64) users will also be able to install via:
+
+```sh
+# Available once ks250206/homebrew-tap is provisioned and populated
+brew install ks250206/tap/shiki
+```
+
+Until then, use `install.sh` or [GitHub Releases](https://github.com/ks250206/shiki-lang/releases). See [Project Setup & Complete Toolchain Guide](../getting-started/) for version pinning and a multi-target `setup-shiki` workflow example.
+
+## Verify downloads
+
+1. **Verify SHA-256 checksums (single-target download supported)** — Save your target archive and `SHA256SUMS.txt` (or its individual `.zip.sha256` file) in an empty directory. Because `SHA256SUMS.txt` lists all 4 native target ZIPs plus `shiki-lang.vsix`, filter the line for your downloaded file when you did not download every asset:
+   ```sh
+   # Linux x86-64 (single file from GitHub Releases SHA256SUMS.txt; replace X.Y.Z with the release version)
+   grep "shiki-X.Y.Z-x86_64-unknown-linux-gnu.zip" SHA256SUMS.txt | sha256sum -c -
+
+   # Linux arm64 (single file from GitHub Releases SHA256SUMS.txt)
+   grep "shiki-X.Y.Z-aarch64-unknown-linux-gnu.zip" SHA256SUMS.txt | sha256sum -c -
+
+   # macOS Apple Silicon (single file from GitHub Releases SHA256SUMS.txt)
+   grep "shiki-X.Y.Z-aarch64-apple-darwin.zip" SHA256SUMS.txt | shasum -a 256 -c -
+
+   # Individual .zip.sha256 file (works for both GitHub Releases and Pages candidates)
+   sha256sum -c shiki-*.zip.sha256
+   # or on macOS: shasum -a 256 -c shiki-*.zip.sha256
+   ```
+   On Windows PowerShell, compare `Get-FileHash .\shiki-X.Y.Z-x86_64-pc-windows-msvc.zip -Algorithm SHA256` against the matching entry in `SHA256SUMS.txt` or `.zip.sha256`.
+
+2. **Verify build provenance with GitHub Artifact Attestations (tagged GitHub Releases only)** — Tagged GitHub Release ZIPs and `shiki-lang.vsix` carry signed build provenance attestations (`actions/attest-build-provenance`). Verify each downloaded artifact individually with the [GitHub CLI (`gh`)](https://cli.github.com/), pinning the repository, signer workflow, and release tag (optionally add `--source-digest <40-hex-commit-sha>` to pin an exact commit):
+   ```sh
+   gh attestation verify shiki-X.Y.Z-x86_64-unknown-linux-gnu.zip \
+     --repo ks250206/shiki-lang \
+     --signer-workflow ks250206/shiki-lang/.github/workflows/release.yml \
+     --source-ref refs/tags/vX.Y.Z
+
+   gh attestation verify shiki-lang.vsix \
+     --repo ks250206/shiki-lang \
+     --signer-workflow ks250206/shiki-lang/.github/workflows/release.yml \
+     --source-ref refs/tags/vX.Y.Z
+   ```
+
+### Threat-model limits of SHA-256 alone
+
+SHA-256 checksums alone only detect accidental download corruption or changes relative to an independently trusted digest. If the download host or release storage were compromised, an attacker could replace both an archive and its `.sha256` / `SHA256SUMS.txt` file simultaneously. Always verify tagged GitHub Release artifacts with `gh attestation verify` (pinning `--signer-workflow` and `--source-ref`) so each artifact is cryptographically bound to the exact `ks250206/shiki-lang` release workflow run and source commit. Note that OS-level code signing (macOS notarization / Windows Authenticode) is still separate; stop immediately if checksum or attestation verification fails.
+
+## Inspect the extracted CLI
+
+Run `./shiki --version` in the extracted directory (use `.\shiki.exe --version` on Windows). Expect `shiki 0.9.0`. Use `./shiki --version --verbose` or `./shiki --version --json` to inspect the embedded commit SHA, `stage2Embedded: true`, and `primaryPipeline: "stage2"`, and run `./shiki doctor` to verify local toolchains (including Wasmtime 51+). See [Edition compatibility](../../reference/compatibility/) for the review history.
 
 ADR 0317 adopted SemVer 0.x. The milestones are `0.5.0 → 0.6.0 → 0.7.0 → 0.8.0 → 0.9.0` for Phases 6–11. Version 0.8.0 covered Phases 9 and 10. Phase 11 adds dense bytes, packed numeric arrays, scientific computing and publication graphics in 0.9.0.
+
+## Maintainer release prerequisites
+
+One-time repository configuration required for `release.yml`:
+
+1. **Protected `v*.*.*` tag ruleset (required for `publish`)**: Configure a GitHub repository ruleset protecting `v*.*.*` tags so `github.ref_protected == true` holds for release tags.
+2. **Homebrew tap auto-update (`publish-homebrew`, optional until provisioned)**: `release.yml` generates and syntax-checks `Formula/shiki.rb` (covering macOS arm64, Linux x86-64, and Linux arm64) during the read-only `stage` job, and updates the tap monotonically (serialized via `concurrency: publish-homebrew-tap`, never downgrading a newer SemVer formula) in `publish-homebrew` after `publish` succeeds on a protected `v*.*.*` tag push:
+   - Create the public GitHub repository `ks250206/homebrew-tap` (initialized with a `main` branch; `publish-homebrew` creates `Formula/shiki.rb` automatically).
+   - Create a fine-grained Personal Access Token scoped **only** to `ks250206/homebrew-tap` with **Contents: Read and write** permission.
+   - Add that token as the `HOMEBREW_TAP_TOKEN` repository secret in `ks250206/shiki-lang` (optionally set repository variable `HOMEBREW_TAP_REPO` to override the default `ks250206/homebrew-tap`).
+   - When `HOMEBREW_TAP_TOKEN` is not configured, `publish-homebrew` exits cleanly with a `::notice::` message without failing the release.

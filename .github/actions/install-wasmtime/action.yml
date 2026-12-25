@@ -22,13 +22,22 @@ runs:
 
         case "$RUNNER_OS" in
           Linux)
-            if [[ "$RUNNER_ARCH" != "X64" ]]; then
-              echo "Unsupported Linux architecture: $RUNNER_ARCH" >&2
-              exit 1
-            fi
-            name="wasmtime-v51.0.0-x86_64-linux"
-            ext="tar.xz"
-            expected="a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32"
+            case "$RUNNER_ARCH" in
+              X64)
+                name="wasmtime-v51.0.0-x86_64-linux"
+                ext="tar.xz"
+                expected="a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32"
+                ;;
+              ARM64)
+                name="wasmtime-v51.0.0-aarch64-linux"
+                ext="tar.xz"
+                expected="a263f34aefad1b24ba4d9ca635ddfea415f4acfe3f3f1bb6d4525c34fc6a7397"
+                ;;
+              *)
+                echo "Unsupported Linux architecture: $RUNNER_ARCH" >&2
+                exit 1
+                ;;
+            esac
             ;;
           macOS)
             if [[ "$RUNNER_ARCH" != "ARM64" ]]; then

@@ -21,20 +21,22 @@ Shiki（式）は、計算の前提をコードに書き、結果が意図した
 
 ## 処理系を用意する
 
-配布用の CLI を使う場合は [開発版 CLI を試す](../rc/) を参照してください。以下はソースからビルドする手順です。
-
-[安定版の Rust と Cargo](https://rustup.rs/)、Git、C コンパイラが必要です。macOS では Xcode Command Line Tools、Linux では GCC や Clang を使えます。
+通常利用では、[GitHub Releases](https://github.com/ks250206/shiki-lang/releases)（または [開発版 CLI を試す](../rc/)）から OS に合う配布 ZIP をダウンロード・検証して展開し、中の `shiki`（Windows は `shiki.exe`）に PATH を通してください。
 
 ```sh
-git clone https://github.com/ks250206/shiki-lang.git
-cd shiki-lang
-cargo install --locked --path crates/shiki-cli
-shiki --version
+shiki --version --verbose
+shiki doctor
 ```
 
-インストールせずに試す場合は、リポジトリのルートで `shiki` を `cargo run --` に置き換えてください。例えば `cargo run -- run examples/hello.shiki` で同梱のサンプルを実行できます。
-
 エディタで型を調べたり保存時に整形したりするには、[VS Code と開発ツール](../tools/)を設定します。
+
+### ソースからビルドする（開発者向け・Stage 0）
+
+:::caution[Stage 0 ビルドに関する注意]
+`SHIKI_STAGE2_DIR` を指定せずに `cargo install --locked --path crates/shiki-cli` を実行すると、Stage 2 を埋め込まない **Stage 0 ビルド** が入ります。公式配布 CLI とは挙動や対応パイプラインが異なるため（`shiki doctor` が警告を表示します）、コンパイラ開発以外の用途では上記の配布アーカイブを利用してください。
+:::
+
+[安定版の Rust と Cargo](https://rustup.rs/)、Git、C コンパイラを用意してソースから試す場合は、リポジトリのルートで `cargo run --locked -- run examples/hello.shiki` などを実行します。開発者向けに Stage 0 CLI を導入する場合のみ `cargo install --locked --path crates/shiki-cli` を使います。
 
 ## 文字を表示する
 

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from candidate import pack
 from cleanroom_e2e import (EXE, ROOT, RUST, WINDOWS, environment, frame, gpu_result, rust_free,
-                           unpack, verify_lsp)
+                           unpack, verify_lsp, verify_offline_isolation)
 
 
 class Cleanroom(unittest.TestCase):
@@ -56,13 +56,16 @@ class Cleanroom(unittest.TestCase):
         version = json.loads((ROOT / "capabilities.json").read_bytes())["version"]
         path = self.work / "candidate.zip"
         files = {EXE: b"binary"}
-        manifest = dict(version=version, target="host",
+        revision = "a" * 40
+        manifest = dict(version=version, target="host", revision=revision,
                         files={EXE: hashlib.sha256(files[EXE]).hexdigest()})
         files["manifest.json"] = json.dumps(manifest).encode()
         pack(path, files)
         with self.assertRaisesRegex(ValueError, "target"):
             unpack(path, self.work, "other")
-        cli, actual = unpack(path, self.work, None)
+        with self.assertRaisesRegex(ValueError, "revision"):
+            unpack(path, self.work, "host", revision="b" * 40)
+        cli, actual = unpack(path, self.work, None, revision=revision)
         self.assertEqual(cli.read_bytes(), files[EXE])
         self.assertEqual(actual, version)
         pack(path, {**files, EXE: b"broken"})
@@ -98,6 +101,45 @@ class Cleanroom(unittest.TestCase):
         caps["hoverProvider"] = False
         with self.assertRaisesRegex(ValueError, "hover"):
             verify_lsp(frame(dict(id=1, result=dict(capabilities=caps))) + shutdown)
+
+    def test_verify_offline_isolation(self):
+        env = {}
+        fake_node = self.work / ("node.exe" if WINDOWS else "node")
+        fake_node.write_bytes(b"node")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SHIKI_OFFLINE_VERIFY", None)
+            verify_offline_isolation(env, str(fake_node), self.work)
+
+        with patch.dict(os.environ, SHIKI_OFFLINE_VERIFY="1"), \
+                patch("cleanroom_e2e.socket.create_connection", side_effect=OSError("blocked")), \
+                patch("cleanroom_e2e.subprocess.run", return_value=subprocess.CompletedProcess([], 3)):
+            verify_offline_isolation(env, str(fake_node), self.work)
+        self.assertFalse((self.work / ("dynamic-offline-probe.exe" if WINDOWS else "dynamic-offline-probe")).exists())
+
+        fake_sock = type("Sock", (), {"close": lambda self: None})()
+        with patch.dict(os.environ, SHIKI_OFFLINE_VERIFY="1"), \
+                patch("cleanroom_e2e.socket.create_connection", return_value=fake_sock), \
+                self.assertRaisesRegex(ValueError, "Python opened an outbound connection"):
+            verify_offline_isolation(env, str(fake_node), self.work)
+
+        with patch.dict(os.environ, SHIKI_OFFLINE_VERIFY="1"), \
+                patch("cleanroom_e2e.socket.create_connection", side_effect=OSError("blocked")), \
+                patch("cleanroom_e2e.subprocess.run", return_value=subprocess.CompletedProcess([], 0)), \
+                self.assertRaisesRegex(ValueError, "Node opened an outbound connection"):
+            verify_offline_isolation(env, str(fake_node), self.work)
+
+        with patch.dict(os.environ, SHIKI_OFFLINE_VERIFY="1"), \
+                patch("cleanroom_e2e.socket.create_connection", side_effect=OSError("blocked")), \
+                patch(
+                    "cleanroom_e2e.subprocess.run",
+                    side_effect=[
+                        subprocess.CompletedProcess([], 3),
+                        subprocess.CompletedProcess([], 0),
+                    ],
+                ), \
+                self.assertRaisesRegex(ValueError, "dynamically created executable"):
+            verify_offline_isolation(env, str(fake_node), self.work)
+        self.assertFalse((self.work / ("dynamic-offline-probe.exe" if WINDOWS else "dynamic-offline-probe")).exists())
 
 
 if __name__ == "__main__":
