@@ -283,13 +283,14 @@ function Assert-SafeZipArchive {
                 throw "Duplicate archive member rejected: '$name'."
             }
 
-            # Reject Unix symlinks (0xA0000000) and non-regular/non-dir special modes when present.
-            $unixType = ([uint32]$entry.ExternalAttributes) -band [uint32]0xF0000000
-            if ($unixType -eq [uint32]0xA0000000) {
+            # Reject Unix symlinks (mode nibble 10 / 0xA) and non-regular/non-dir special modes
+            # without casting negative signed Int32 values to uint32 (bit 31 is set for regular files).
+            $unixType = ($entry.ExternalAttributes -shr 28) -band 15
+            if ($unixType -eq 10) {
                 throw "Symlink archive member rejected: '$name'."
             }
-            if ($unixType -ne [uint32]0 -and $unixType -ne [uint32]0x80000000 -and $unixType -ne [uint32]0x40000000) {
-                throw "Special file archive member rejected: '$name'."
+            if ($unixType -notin @(0, 4, 8)) {
+                throw "Special file archive member rejected: '$name' (mode type $unixType)."
             }
 
             if ($name -ceq "${prefix}shiki.exe") {

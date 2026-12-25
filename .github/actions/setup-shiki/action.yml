@@ -150,10 +150,10 @@ runs:
         Set-StrictMode -Version Latest
         $ErrorActionPreference = 'Stop'
 
-        if ($env:SHIKI_INPUT_VERIFY_ATTESTATION -notin @('true', 'false')) {
+        if ($env:SHIKI_INPUT_VERIFY_ATTESTATION -cnotin @('true', 'false')) {
           throw "Invalid verify-attestation input: '$env:SHIKI_INPUT_VERIFY_ATTESTATION' (expected 'true' or 'false')"
         }
-        if ($env:SHIKI_INPUT_CACHE -notin @('true', 'false')) {
+        if ($env:SHIKI_INPUT_CACHE -cnotin @('true', 'false')) {
           throw "Invalid cache input: '$env:SHIKI_INPUT_CACHE' (expected 'true' or 'false')"
         }
         if ($env:SHIKI_INPUT_REPO -cnotmatch '\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') {

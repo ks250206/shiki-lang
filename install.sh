@@ -476,14 +476,28 @@ PY
     unzip -Z "$_zip" > "$_meta_file" || die "failed to inspect ZIP metadata with unzip -Z"
 
     # Reject symlinks or special device/fifo/socket entries in zipinfo permissions column.
-    if awk '/^[lbcps][rwxstST-]{9}[ \t]/ { exit 1 } END { exit 0 }' "$_meta_file"; then
+    if awk '
+      BEGIN { bad = 0 }
+      {
+        first = substr($0, 1, 1)
+        if ((first == "l" || first == "b" || first == "c" || first == "p" || first == "s") \
+            && substr($0, 2, 9) ~ /^[rwxstST-]+$/ \
+            && substr($0, 11, 1) ~ /[ \t]/) {
+          bad = 1
+          exit 1
+        }
+      }
+      END {
+        if (bad) exit 1
+      }
+    ' "$_meta_file"; then
       :
     else
       die "archive contains disallowed symlink or special file entry"
     fi
 
     awk -v stem="$_stem" '
-      BEGIN { prefix = stem "/"; found_bin = 0; total = 0 }
+      BEGIN { prefix = stem "/"; found_bin = 0; total = 0; failed = 0 }
       {
         name = $0
         sub(/\r$/, "", name)
@@ -491,23 +505,27 @@ PY
         total++
         if (index(name, "\\") > 0 || substr(name, 1, 1) == "/") {
           print "unsafe archive member path: " name > "/dev/stderr"
+          failed = 1
           exit 1
         }
         n = split(name, parts, "/")
         for (i = 1; i <= n; i++) {
           if (parts[i] == ".." || parts[i] == ".") {
             print "archive member traversal rejected: " name > "/dev/stderr"
+            failed = 1
             exit 1
           }
         }
         if (name != stem && name != prefix && substr(name, 1, length(prefix)) != prefix) {
           print "unexpected archive root: " name > "/dev/stderr"
+          failed = 1
           exit 1
         }
         norm = name
         sub(/\/+$/, "", norm)
         if (norm in seen) {
           print "duplicate archive member: " name > "/dev/stderr"
+          failed = 1
           exit 1
         }
         seen[norm] = 1
@@ -516,6 +534,7 @@ PY
         }
       }
       END {
+        if (failed) exit 1
         if (total == 0 || found_bin != 1) {
           print "archive missing expected binary " prefix "shiki" > "/dev/stderr"
           exit 1

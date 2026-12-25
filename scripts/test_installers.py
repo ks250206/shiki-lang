@@ -604,12 +604,27 @@ class PosixInstallerTests(unittest.TestCase):
             ("v0.11.8", "duplicate archive member"),
         )
         # Test both with python3 validator AND with unzip -Z fallback (no python3 on PATH).
+        # Wrap unzip in unzip-only mode to prove extraction is NEVER invoked on rejected archives.
+        real_unzip = shutil.which("unzip")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            no_py_bin = _make_minimal_posix_bin(tmp_path / "no-py-bin", _CORE_POSIX_TOOLS, exclude=("python3",))
+            no_py_bin = _make_minimal_posix_bin(tmp_path / "no-py-bin", _CORE_POSIX_TOOLS, exclude=("python3", "unzip"))
+            extract_sentinel = tmp_path / "unzip-extracted.sentinel"
+            wrapped_unzip = no_py_bin / "unzip"
+            wrapped_unzip.write_text(
+                f"#!/bin/sh\n"
+                f'case "${{1:-}}" in\n'
+                f'  -Z*) exec "{real_unzip}" "$@" ;;\n'
+                f'  *) echo "$*" >> "{extract_sentinel}"; exec "{real_unzip}" "$@" ;;\n'
+                f"esac\n",
+                encoding="utf-8",
+            )
+            wrapped_unzip.chmod(0o755)
             for mode_name, path_val in (("with-python3", os.environ["PATH"]), ("unzip-only", str(no_py_bin))):
                 for ver, label in bad_cases:
                     with self.subTest(mode=mode_name, version=ver, case=label):
+                        if extract_sentinel.exists():
+                            extract_sentinel.unlink()
                         dest = tmp_path / f"dest-{mode_name}-{ver}"
                         res = self._run_installer(
                             ["--version", ver, "--base-url", self.mock.base_url, "--dir", str(dest), "--no-shim"],
@@ -617,6 +632,11 @@ class PosixInstallerTests(unittest.TestCase):
                         )
                         self.assertNotEqual(res.returncode, 0, f"{mode_name}/{label} unexpectedly succeeded")
                         self.assertFalse(dest.exists(), f"{mode_name}/{label} must not create install dir")
+                        if mode_name == "unzip-only":
+                            self.assertFalse(
+                                extract_sentinel.exists(),
+                                f"unzip extraction ran before pre-extraction validation rejected {label}",
+                            )
 
     def test_shasum_fallback_when_sha256sum_absent(self):
         if self.target is None:
@@ -826,8 +846,10 @@ class WindowsInstallerTests(unittest.TestCase):
         # Ownership marker & guard.
         self.assertIn(".shiki-managed", text)
         self.assertIn("Assert-SafeInstallDir", text)
-        # Archive pre-extraction inspection via ZipFile::OpenRead.
+        # Archive pre-extraction inspection via ZipFile::OpenRead without Int32->uint32 overflow.
         self.assertIn("[System.IO.Compression.ZipFile]::OpenRead($ArchivePath)", text)
+        self.assertIn("($entry.ExternalAttributes -shr 28) -band 15", text)
+        self.assertNotIn("[uint32]$entry.ExternalAttributes", text)
         self.assertLess(text.index("Assert-SafeZipArchive"), text.index("Expand-Archive"))
         # Strict trusted-origin credential scoping.
         self.assertIn("Test-TrustedGitHubOrigin", text)
@@ -838,6 +860,17 @@ class WindowsInstallerTests(unittest.TestCase):
         self.assertNotIn('"Machine"', text)
         # Strict anchored regex (\A...\z prevents .NET trailing-newline bypass).
         self.assertIn(r"\Av?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\z", text)
+        # Verify Windows synthetic ZIP has Unix regular-file high-bit external_attr (0o100755/0o100644 << 16).
+        win_zip_bytes = _build_synthetic_zip("0.10.0", "x86_64-pc-windows-msvc")
+        with zipfile.ZipFile(io.BytesIO(win_zip_bytes), "r") as zf:
+            exe_info = zf.getinfo("shiki-0.10.0-x86_64-pc-windows-msvc/shiki.exe")
+            mf_info = zf.getinfo("shiki-0.10.0-x86_64-pc-windows-msvc/manifest.json")
+            self.assertEqual(exe_info.external_attr, 0o100755 << 16)
+            self.assertEqual(mf_info.external_attr, 0o100644 << 16)
+            for attr in (exe_info.external_attr, mf_info.external_attr):
+                signed = attr - (1 << 32) if attr >= (1 << 31) else attr
+                self.assertLess(signed, 0)
+                self.assertEqual((signed >> 28) & 15, 8)
         # SHA-256 verification must occur BEFORE Expand-Archive.
         self.assertLess(text.index("Get-FileHash"), text.index("Expand-Archive"))
         # Transactional rollback state machine.
@@ -1032,6 +1065,12 @@ class SetupShikiActionTests(unittest.TestCase):
                 self.assertIn("env -u GITHUB_TOKEN -u GH_TOKEN", run)
                 self.assertIn("GITHUB_PATH", run)
                 self.assertIn("GITHUB_OUTPUT", run)
+            if step.get("id") == "prepare-windows":
+                self.assertEqual(step.get("shell"), "pwsh")
+                self.assertIn("$env:SHIKI_INPUT_VERIFY_ATTESTATION -cnotin @('true', 'false')", run)
+                self.assertIn("$env:SHIKI_INPUT_CACHE -cnotin @('true', 'false')", run)
+                self.assertNotIn("SHIKI_INPUT_VERIFY_ATTESTATION -notin", run)
+                self.assertNotIn("SHIKI_INPUT_CACHE -notin", run)
             if step.get("id") == "install-windows":
                 has_windows = True
                 self.assertEqual(step.get("shell"), "pwsh")
