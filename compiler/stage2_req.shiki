@@ -245,6 +245,9 @@ pub fn lexical_reason(source: String) -> String {
     if w == "linear" && i + 1 < n && ["struct", "enum", "type", "newtype", "fn"].contains(words[i + 1]) {
       return "linear type declaration"
     }
+    if w == "local" && i + 3 < n && words[i + 1] == "once" && kinds[i + 2] == lexer.Kind.Ident && words[i + 3] == ":" {
+      return "local once callback"
+    }
     if w == "effect" && i + 1 < n {
       let next = words.get(i + 2).unwrap_or("")
       // `effect group() -> Int` is an operation with an invalid name.
@@ -1154,10 +1157,290 @@ pub fn module_reason(source: String, tree: Option[Program]) -> String {
   if lex != "" {
     return lex
   }
-  match tree {
+  let found = match tree {
     Some(p) => program_reason(p),
     None => "",
   }
+  if found != "" { found } else { callback_reason([source]) }
+}
+
+// ---- callbacks that borrow a handle ----------------------------------------
+//
+// Stage 0 rejects every closure that uses an affine value, so a call that
+// gives one to a `local` callback needs Stage 2 (ADR 0405). The scan reads
+// tokens, like `tokens_borrow_in_callback` in
+// crates/shiki-cli/src/stage2_detect.rs, and must agree with it.
+
+struct Word { text: String, ident: Bool, inside: Array[String] }
+
+// The tokens of `source`. `inside` holds the names in an interpolated string.
+fn words_of(source: String) -> Array[Word] {
+  let lexed = lexer.lex(source)
+  let mut out: Array[Word] = []
+  let mut end = -1
+  for tok in lexed.tokens {
+    if tok.kind == lexer.Kind.Trivia || tok.kind == lexer.Kind.Newline || tok.kind == lexer.Kind.Eof { continue }
+    let text = lexer.text(lexed.source, tok)
+    let quoted = tok.kind == lexer.Kind.String && (text.starts_with("f") || tok.start == end && !out.is_empty() && out[out.len() - 1].text == "f")
+    out = out.push(Word { text, ident: tok.kind == lexer.Kind.Ident, inside: if quoted { interpolated(text) } else { [] } })
+    end = tok.end
+  }
+  out
+}
+
+fn interpolated(text: String) -> Array[String] {
+  let mut out: Array[String] = []
+  let mut depth = 0
+  let mut word = ""
+  let mut after = ' '
+  for c in text.chars() {
+    if c.is_alphanumeric() || c == '_' {
+      word += c.to_string()
+      continue
+    }
+    if word != "" && depth > 0 && after != '.' { out = out.push(word) }
+    word = ""
+    after = c
+    if c == '{' { depth += 1 }
+    if c == '}' && depth > 0 { depth -= 1 }
+  }
+  out
+}
+
+// The index after the delimiter that closes the one at `open`, up to `end`.
+fn closing(ws: Array[Word], open: Int, end: Int) -> Int {
+  let mut depth = 0
+  for i in open..<end {
+    match ws[i].text {
+      "(" | "[" | "{" => { depth += 1 },
+      ")" | "]" | "}" => {
+        depth -= 1
+        if depth <= 0 {
+          return i + 1
+        }
+      },
+      _ => (),
+    }
+  }
+  end
+}
+
+fn names_any(ws: Array[Word], start: Int, end: Int, names: Set[String]) -> Bool {
+  for i in start..<end {
+    if ws[i].ident && names.contains(ws[i].text) {
+      return true
+    }
+  }
+  false
+}
+
+// Whether a value named in `handles` is used in these tokens.
+fn mentions(ws: Array[Word], start: Int, end: Int, handles: Set[String]) -> Bool {
+  for i in start..<end {
+    if ws[i].inside.iter().any(fn(n: String) { handles.contains(n) }) {
+      return true
+    }
+    let field = i > 0 && ws[i - 1].text == "." || i + 1 < end && ws[i + 1].text == ":"
+    if ws[i].ident && !field && handles.contains(ws[i].text) {
+      return true
+    }
+  }
+  false
+}
+
+// The type names `affine` and `linear` declare, and the aliases of them.
+fn handle_types(files: Array[Array[Word]]) -> Set[String] {
+  let mut out: Set[String] = Set.new()
+  let mut aliases: Array[(String, Set[String])] = []
+  for ws in files {
+    let mut depth = 0
+    for i in 0..<ws.len() {
+      let w = ws[i].text
+      if w == "{" { depth += 1 }
+      if w == "}" { depth -= 1 }
+      if (w == "affine" || w == "linear") && i + 2 < ws.len() && (ws[i + 1].text == "struct" || ws[i + 1].text == "enum") { out = out.insert(ws[i + 2].text) }
+      if w == "type" && depth == 0 && i + 2 < ws.len() && ws[i + 1].ident {
+        let mut j = if ws[i + 2].text == "[" { closing(ws, i + 2, ws.len()) } else { i + 2 }
+        if j >= ws.len() || ws[j].text != "=" { continue }
+        j += 1
+        let mut used: Set[String] = Set.new()
+        while j < ws.len() && !["fn", "pub", "struct", "enum", "trait", "impl", "type", "import", "module", "affine", "linear", "const", "effect", "macro", "{", "}", ";", "async"].contains(ws[j].text) {
+          let next = if ["(", "["].contains(ws[j].text) { closing(ws, j, ws.len()) } else { j + 1 }
+          for k in j..<next { used = used.insert(ws[k].text) }
+          j = next
+        }
+        aliases = aliases.push((ws[i + 1].text, used))
+      }
+    }
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    for (name, used) in aliases {
+      if !out.contains(name) && out.iter().any(fn(t: String) { used.contains(t) }) {
+        out = out.insert(name)
+        changed = true
+      }
+    }
+  }
+  out
+}
+
+struct Item { name: String, params: Int, body: Int, end: Int, owner: Bool }
+
+// The functions and methods of a file. `owner` is whether the `impl` around
+// it is for a handle.
+fn items_of(ws: Array[Word], types: Set[String]) -> Array[Item] {
+  let mut out: Array[Item] = []
+  let mut owned = -1
+  let mut i = 0
+  while i + 2 < ws.len() {
+    if i >= owned { owned = -1 }
+    if ws[i].text == "impl" {
+      let mut j = i + 1
+      while j < ws.len() && ws[j].text != "{" { j += 1 }
+      owned = if names_any(ws, i, j, types) { closing(ws, j, ws.len()) } else { -1 }
+      i = j + 1
+      continue
+    }
+    if ws[i].text != "fn" || !ws[i + 1].ident {
+      i += 1
+      continue
+    }
+    let params = if ws[i + 2].text == "[" { closing(ws, i + 2, ws.len()) } else { i + 2 }
+    if params >= ws.len() || ws[params].text != "(" {
+      i += 1
+      continue
+    }
+    let mut body = closing(ws, params, ws.len())
+    while body < ws.len() && !["{", "}", "fn", ";"].contains(ws[body].text) {
+      if ws[body].text == "effects" && body + 1 < ws.len() && ws[body + 1].text == "{" { body = closing(ws, body + 1, ws.len()) } else { body += 1 }
+    }
+    let end = if body < ws.len() && ws[body].text == "{" { closing(ws, body, ws.len()) } else { body }
+    out = out.push(Item { name: ws[i + 1].text, params, body, end, owner: owned >= 0 })
+    i = if end > i { end } else { i + 1 }
+  }
+  out
+}
+
+// The parameters between `open` and its closer: the first token and the end.
+fn parameters(ws: Array[Word], open: Int) -> Array[(Int, Int)] {
+  let end = closing(ws, open, ws.len()) - 1
+  let mut out: Array[(Int, Int)] = []
+  let mut start = open + 1
+  let mut i = start
+  while i < end {
+    if ["(", "[", "{"].contains(ws[i].text) {
+      i = closing(ws, i, end)
+      continue
+    }
+    if ws[i].text == "," {
+      out = out.push((start, i))
+      start = i + 1
+    }
+    i += 1
+  }
+  if start < end { out = out.push((start, end)) }
+  out
+}
+
+pub fn callback_reason(sources: Array[String]) -> String {
+  let files = sources.iter().map(words_of).collect()
+  let types = handle_types(files)
+  if types.is_empty() {
+    return ""
+  }
+  let mut makers = types
+  let mut callbacks: Set[String] = Set.new()
+  for ws in files {
+    for f in items_of(ws, types) {
+      if names_any(ws, closing(ws, f.params, ws.len()), f.body, types) || f.owner && names_any(ws, closing(ws, f.params, ws.len()), f.body, Set.new().insert("Self")) { makers = makers.insert(f.name) }
+      for (start, end) in parameters(ws, f.params) {
+        if ws[start].text != "local" { continue }
+        for k in start..<end {
+          if ws[k].text == ":" && k + 1 < end && ws[k + 1].text == "fn" { callbacks = callbacks.insert(f.name) }
+        }
+      }
+    }
+  }
+  if callbacks.is_empty() {
+    return ""
+  }
+  for ws in files {
+    for f in items_of(ws, types) {
+      if borrows_in_callback(ws, f, types, makers, callbacks) {
+        return "non-escaping callback borrow"
+      }
+    }
+  }
+  ""
+}
+
+fn borrows_in_callback(ws: Array[Word], f: Item, types: Set[String], makers: Set[String], callbacks: Set[String]) -> Bool {
+  let mut handles: Set[String] = Set.new()
+  for (start, end) in parameters(ws, f.params) {
+    let mut k = start
+    while k < end && ws[k].text != ":" { k += 1 }
+    let name = ws[k - 1].text
+    if k == end && name == "self" && f.owner || k + 1 < end && ws[k + 1].text != "fn" && (names_any(ws, k, end, types) || f.owner && ws[k + 1].text == "Self") { handles = handles.insert(name) }
+  }
+  let mut i = f.body
+  while i < f.end {
+    if ws[i].text == "let" {
+      let mut eq = i + 1
+      while eq < f.end && ws[eq].text != "=" { eq += 1 }
+      let mut typed = eq
+      for k in i..<eq { if typed == eq && ws[k].text == ":" { typed = k } }
+      let mut k = eq + 1
+      while k < f.end && ["await", "("].contains(ws[k].text) { k += 1 }
+      let mut made = names_any(ws, typed, eq, types)
+      while k < f.end && ws[k].ident {
+        let last = k + 1 >= f.end || ws[k + 1].text != "."
+        if makers.contains(ws[k].text) || last && handles.contains(ws[k].text) { made = true }
+        if last { break }
+        k += 2
+      }
+      if made {
+        for k in i + 1..<typed {
+          if ws[k].ident && !["mut", "local"].contains(ws[k].text) { handles = handles.insert(ws[k].text) }
+        }
+      }
+      i = eq
+    } else if callbacks.contains(ws[i].text) {
+      // The arguments, and the rest of the block after `use p <- f(...)`.
+      let mut start = i
+      while start > f.body && !["{", "}", ";", "let", "=", "use"].contains(ws[start].text) { start -= 1 }
+      let bare = i + 1 >= f.end || ws[i + 1].text != "("
+      let mut rest = if bare { i + 1 } else { closing(ws, i + 1, f.end) }
+      if ws[start].text == "use" {
+        let mut known = handles
+        for k in start..<i { if ws[k].ident { known = known.remove(ws[k].text) } }
+        let from = rest
+        let mut depth = 0
+        while rest < f.end && depth >= 0 {
+          if ws[rest].text == "{" { depth += 1 }
+          if ws[rest].text == "}" { depth -= 1 }
+          rest += 1
+        }
+        if mentions(ws, from, rest, known) {
+          return true
+        }
+      } else if !bare {
+        for k in i + 1..<rest {
+          if ws[k].text != "fn" || k + 1 >= rest || ws[k + 1].text != "(" { continue }
+          let mut known = handles
+          for (a, _) in parameters(ws, k + 1) { known = known.remove(ws[a].text) }
+          let mut open = closing(ws, k + 1, rest)
+          while open < rest && ws[open].text != "{" { open += 1 }
+          if mentions(ws, open, closing(ws, open, rest), known) {
+            return true
+          }
+        }
+      }
+    }
+    i += 1
+  }
+  false
 }
 
 // Authoritative Stage B check over the full expanded package (including
@@ -1180,7 +1463,19 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
       return "local affine borrow"
     }
   }
-  ""
+  callback_reason(sources.iter().map(fn(s: (String, String)) { s.1 }).collect())
+}
+
+@test
+fn callback_borrows_agree_with_the_host() {
+  let handles = "affine struct Fd { id: Int }\nfn open(n: Int) -> Fd { Fd { id: n } }\nfn shut(f: Fd) -> Int { f.id }\nfn with(n: Int, local f: fn(Int) -> Int) -> Int { f(n) }\n"
+  let reason = fn(body: String) { callback_reason([handles, "fn main() { let fd = open(1)\n" + body + "\n}\n"]) }
+  for body in ["with(2, fn(x) { x + fd.id })", "use x <- with(2)\n x + fd.id", "let other = fd\n with(2, fn(x) { other.id })"] {
+    assert reason(body) == "non-escaping callback borrow"
+  }
+  for body in ["with(shut(fd), fn(x) { x })", "with(2, fn(fd) { fd })", "use fd <- with(2)\n fd", "with(2, fn(x) { \"fd.id\".len() })"] {
+    assert reason(body) == ""
+  }
 }
 
 @test

@@ -507,6 +507,73 @@ fn the_verifier_rejects_core_that_lets_a_local_view_escape() {
     verify(&p).unwrap();
 }
 
+/// Calling a `local` closure does not let it escape, but what it returns can
+/// still be borrowed (ADR 0405).
+#[test]
+fn a_local_closure_may_be_called_but_not_returned_through_its_result() {
+    let program = |result: IrTy, param: IrTy| {
+        let span = Span {
+            file: 0,
+            start: 0,
+            end: 1,
+        };
+        let named = |name: &str| Named {
+            name: name.into(),
+            span,
+        };
+        let function = IrTy::Function(
+            vec![param.clone()],
+            Box::new(result.clone()),
+            Effects::default(),
+        );
+        let params = [("f", function.clone()), ("xs", param.clone())];
+        let mut f = core::Function::new(Signature {
+            module: ModuleId(0),
+            item: named("f"),
+            params: params
+                .iter()
+                .map(|(name, ty)| Param {
+                    item: named(name),
+                    ty: ty.clone(),
+                    local: true,
+                })
+                .collect(),
+            result: result.clone(),
+            effects: Effects::default(),
+        });
+        let entry = f.block(span, [(span, function), (span, param)]);
+        let (callee, xs) = (f.param(entry, 0), f.param(entry, 1));
+        let r = f.emit(
+            entry,
+            span,
+            result,
+            Op::Call {
+                target: core::Callee::Closure(callee),
+                args: vec![xs],
+                effects: Effects::default(),
+            },
+        );
+        f.finish(entry, span, Exit::Return(r));
+        Program {
+            source_file_count: 1,
+            modules: vec![named("main")],
+            traits: vec![],
+            operations: vec![],
+            adts: vec![],
+            functions: vec![f],
+        }
+    };
+    let slice = IrTy::Slice(Box::new(IrTy::Int));
+    // f(n): Int
+    verify(&program(IrTy::Int, IrTy::Int)).unwrap();
+    // f(n) returns a capture that may be a view.
+    let returned = escapes(&program(slice.clone(), IrTy::Int));
+    assert_eq!(returned.len(), 1, "{returned:?}");
+    // f(xs) gives a borrowed view to code that is not checked here.
+    let passed = escapes(&program(IrTy::Int, slice));
+    assert_eq!(passed, vec![(Some(0), ValueId(1))]);
+}
+
 #[test]
 fn new_sequence_ops_are_type_checked_by_the_verifier() {
     let p = local_fn(IrTy::Int, |f, b, xs, span| {

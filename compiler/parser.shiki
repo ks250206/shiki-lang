@@ -711,7 +711,14 @@ fn declaration_start(p: Input, i: Int) -> Bool {
   }
   let keyword = ["@", "pub", "const", "ghost", "lemma", "async", "theorem", "axiom", "type", "newtype", "struct", "enum", "trait", "impl", "import"].contains(text)
   let effect = text == "effect" && next != "" && (next.get(0).unwrap().is_uppercase() || group_alias(p.ts, p.w, i))
-  keyword || text == "fn" && next != "(" || effect || text == "macro" && p.ts[i + 1].kind == Kind.Ident || text == "generator" && next == "fn" || text == "affine" && (next == "struct" || next == "enum") || text == "linear" && next == "struct"
+  keyword || text == "fn" && next != "(" || effect || text == "macro" && p.ts[i + 1].kind == Kind.Ident || text == "generator" && next == "fn" || handle_kind(p, i) != ""
+}
+
+// `affine` or `linear` before `struct` or `enum`. Both stay plain names
+// anywhere else.
+fn handle_kind(p: Input, i: Int) -> String {
+  let word = p.w[i]
+  if (word == "affine" || word == "linear") && (p.w[i + 1] == "struct" || p.w[i + 1] == "enum") { word } else { "" }
 }
 
 fn decimal_nat(w: String) -> Bool {
@@ -2226,7 +2233,7 @@ fn modifier(w: String) -> Bool {
 fn synchronize(p: Input, start: Int) -> Int {
   let mut i = start + 1
   // Recovery must not mistake an attribute for a template declaration.
-  while i < p.ts.len() - 1 && (declaration(p.w[i]) == "" || p.w[i] == "derive" && p.w[i - 1] == "@") && !modifier(p.w[i]) && p.w[i] != "@" { i += 1 }
+  while i < p.ts.len() - 1 && (declaration(p.w[i]) == "" || p.w[i] == "derive" && p.w[i - 1] == "@") && !modifier(p.w[i]) && handle_kind(p, i) == "" && p.w[i] != "@" { i += 1 }
   i
 }
 
@@ -2710,7 +2717,7 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
       continue
     }
     let start = i
-    if p.w[i] == "local" && p.w[i + 1] != ":" { i += 1 }
+    if p.w[i] == "local" && p.w[i + 1] != ":" { i += if once_at(p, i + 1, stop) { 2 } else { 1 } }
     if foreign && !ident(p, i) {
       return invalid(p, i, "expected identifier")
     }
@@ -4253,7 +4260,7 @@ fn prefix(p: Input, a: Int, b: Int) -> Prefix {
         visibility = Visibility.Package
         i = p.close[i] + 1
       }
-    } else if (modifier(p.w[i]) && p.w[i + 1] != ":") || (p.w[i] == "linear" && p.w[i + 1] == "struct") {
+    } else if modifier(p.w[i]) && p.w[i + 1] != ":" || handle_kind(p, i) == "linear" {
       if p.w[i] == "async" { asynchronous = true }
       if p.w[i] == "ghost" || p.w[i] == "lemma" || p.w[i] == "generator" { attrs = attrs.push(Attribute { span: span(p, i, i + 1), name: name(p, i), arguments: [] }) }
       i += 1
@@ -5459,7 +5466,6 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         let item = arena[children[j]]
         let start = index(p, item.span.start)
         if p.w[start] == "use" && item.children.len() == 1 && p.w[until(p, start + 1, b, ["<", "\n", ";"])] == "<" {
-          let callee = arena[item.children[0]]
           let rest = Span { start: item.span.end, end: n.span_end }
           let extent = Span { start: item.span.start, end: n.span_end }
           arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: children[j + 1..<children.len()] })
@@ -5469,17 +5475,9 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
           if !head.binds.is_empty() { arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: head.binds.push(tail) }) }
           let closure = arena.len()
           arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Closure(head.names, head.annotations, None, ast.no_effects(), false, true)), children: [if head.binds.is_empty() { tail } else { closure - 1 }] })
-          let mut args = callee.children
-          let mut found = false
-          for k in 0..<args.len() {
-            if match arena[args[k]].kind { Syntax.Expr(ExprKind.Var(key)) => key.text == "_", _ => false } {
-              args[k] = closure
-              found = true
-            }
-          }
-          if !found { args = args.push(closure) }
-          children = children[0..<j].push(arena.len())
-          arena = arena.push(Expr { span: extent, kind: callee.kind, children: args })
+          let bound = bind_continuation(arena, item.children[0], extent, closure)?
+          arena = bound.1
+          children = children[0..<j].push(bound.0)
           continue
         }
         if item.kind != Syntax.Stmt(Statement.LetElse) { continue }
@@ -5503,6 +5501,44 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
     arena = arena.push(Expr { kind, children, span: Span { start: n.start, end: n.span_end } })
   }
   Ok(arena)
+}
+
+// The call `callee` of `use p <- callee` takes `closure` as its last
+// argument, or in place of `_`. An outer `await` or `?` applies to the call.
+fn bind_continuation(arena: Array[Expr], callee: Int, extent: Span, closure: Int) -> Result[(Int, Array[Expr]), Diagnostic] {
+  let mut arena = arena
+  let node = arena[callee]
+  match node.kind {
+    Syntax.Expr(ExprKind.Try) | Syntax.Expr(ExprKind.Unary("await")) => {
+      // Types are keyed by span, so the inner call keeps its own.
+      let inner = bind_continuation(arena, node.children[0], arena[node.children[0]].span, closure)?
+      arena = inner.1
+      arena = arena.push(Expr { span: extent, kind: node.kind, children: [inner.0] })
+      return Ok((arena.len() - 1, arena))
+    },
+    _ => (),
+  }
+  let kind = match node.kind {
+    Syntax.Expr(ExprKind.Var(key)) => Syntax.Expr(ExprKind.Call(key)),
+    Syntax.Expr(ExprKind.Field(_)) => Syntax.Expr(ExprKind.Apply),
+    _ => node.kind,
+  }
+  let mut args = match node.kind {
+    Syntax.Expr(ExprKind.Field(_)) => [callee],
+    _ => node.children,
+  }
+  let mut slot = args.len()
+  for k in 0..<args.len() {
+    let hole = arena[args[k]]
+    if hole.kind != Syntax.Expr(ExprKind.Var(Name { text: "_", span: hole.span })) { continue }
+    if slot < args.len() {
+      return Err(Diagnostic { code: "SHK-P001", start: hole.span.start, end: hole.span.end, message: "use expression supports at most one '_' placeholder in the callee arguments" })
+    }
+    slot = k
+  }
+  if slot < args.len() { args[slot] = closure } else { args = args.push(closure) }
+  arena = arena.push(Expr { span: extent, kind, children: args })
+  Ok((arena.len() - 1, arena))
 }
 
 struct Method { signature: Prototype, implementation: Option[Function], next: Int, arena: Array[Expr] }
@@ -5554,6 +5590,10 @@ fn specialize_type(t: Option[TypeExpr], target: TypeExpr) -> Option[TypeExpr] {
   match t { Some(v) => Some(specialize(v, target)), None => None }
 }
 
+// `local once f: fn() -> R`: the callee calls `f` exactly once. `once` stays
+// a plain name when it is the parameter itself.
+fn once_at(p: Input, i: Int, end: Int) -> Bool { p.w[i] == "once" && i + 1 < end && ident(p, i + 1) }
+
 fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Result[Method, Diagnostic] {
   let mut arena = previous
   let key = head.next + 1
@@ -5566,7 +5606,8 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
     let end = until(p, i, p.close[params_start], [","])
     let borrowed = p.w[i] == "local" && i + 1 < end && p.w[i + 1] != ":"
     let mutable = p.w[i] == "mut"
-    if borrowed || mutable { i += 1 }
+    let once = borrowed && once_at(p, i + 1, end)
+    if borrowed || mutable { i += if once { 2 } else { 1 } }
     let colon = until(p, i, end, [":"])
     let eq = until(p, i, end, ["="])
     let annotation = if colon < eq { Some(ty(p, colon + 1, eq)) } else if p.w[i] == "self" {
@@ -5603,7 +5644,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
           arena = arena.push(Expr { span: n.span, kind: Syntax.Stmt(Statement.Let(n, false, true)), children: [arena.len() - 1] })
         }
       }
-      params = params.push(Param { name: key, borrowed, mutable, annotation, default_value })
+      params = params.push(Param { name: key, borrowed, once, mutable, annotation, default_value })
     }
     i = end + 1
   }
@@ -5889,11 +5930,13 @@ fn parse_mode(source: String, implicit: Array[(String, String)], standalone: Boo
           getter = Some(generated.getter)
           members = [ast.Field { name: Name { text: "@inner", span: key.span }, ty: base, visibility: Visibility.Private, attributes: [], default_value: None }]
         }
-        let is_affine = h.next > 0 && p.w[h.next - 1] == "affine"
+        let handle = if h.next > 0 { handle_kind(p, h.next - 1) } else { "" }
+        let is_affine = handle != ""
+        let is_linear = handle == "linear"
         if is_affine {
           for attr in h.attrs {
             if attr.name.text == "derive" {
-              return Err(Diagnostic { code: "SHK-T007", start: attr.name.span.start, end: attr.name.span.end, message: "@derive requires a copyable struct or enum, not an affine one" })
+              return Err(Diagnostic { code: "SHK-T007", start: attr.name.span.start, end: attr.name.span.end, message: "@derive requires a copyable struct or enum, not " + (if is_linear { "a linear" } else { "an affine" }) + " one" })
             }
           }
         }
@@ -5912,14 +5955,16 @@ fn parse_mode(source: String, implicit: Array[(String, String)], standalone: Boo
             None => (),
           }
         }
-        structs = structs.push(ast.Struct { invariants: fs.invariants, affine: is_affine, name: key, generics: params, fields: members, attributes: h.attrs, visibility })
+        structs = structs.push(ast.Struct { invariants: fs.invariants, affine: is_affine, linear: is_linear, name: key, generics: params, fields: members, attributes: h.attrs, visibility })
       },
       "Enum" => {
-        let is_affine = h.next > 0 && p.w[h.next - 1] == "affine"
+        let handle = if h.next > 0 { handle_kind(p, h.next - 1) } else { "" }
+        let is_affine = handle != ""
+        let is_linear = handle == "linear"
         if is_affine {
           for attr in h.attrs {
             if attr.name.text == "derive" {
-              return Err(Diagnostic { code: "SHK-T007", start: attr.name.span.start, end: attr.name.span.end, message: "@derive requires a copyable struct or enum, not an affine one" })
+              return Err(Diagnostic { code: "SHK-T007", start: attr.name.span.start, end: attr.name.span.end, message: "@derive requires a copyable struct or enum, not " + (if is_linear { "a linear" } else { "an affine" }) + " one" })
             }
           }
         }
@@ -5945,7 +5990,7 @@ fn parse_mode(source: String, implicit: Array[(String, String)], standalone: Boo
               let generated = derive.expand(derive.Generated { impls, arena }, payload, params, h.attrs, items, None, false, standard)?
               impls = generated.impls
               arena = generated.arena
-              structs = structs.push(ast.Struct { name: payload, generics: params, fields: items, attributes: [], visibility, affine: h.next > 0 && p.w[h.next - 1] == "affine", invariants: [] })
+              structs = structs.push(ast.Struct { name: payload, generics: params, fields: items, attributes: [], visibility, affine: is_affine, linear: is_linear, invariants: [] })
               let mut args: Array[TypeExpr] = []
               for g in params { args = args.push(TypeExpr { span: g.name.span, kind: TypeKind.Named(g.name, []) }) }
               let payload_ty = TypeExpr { span: payload.span, kind: TypeKind.Named(payload, args) }
@@ -5959,7 +6004,7 @@ fn parse_mode(source: String, implicit: Array[(String, String)], standalone: Boo
         let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, [], Some(variants), false, standard)?
         impls = generated.impls
         arena = generated.arena
-        enums = enums.push(ast.Enum { affine: h.next > 0 && p.w[h.next - 1] == "affine", name: key, generics: params, variants, attributes: h.attrs, visibility })
+        enums = enums.push(ast.Enum { affine: is_affine, linear: is_linear, name: key, generics: params, variants, attributes: h.attrs, visibility })
       },
       "Derive" => {
         let open = until(p, a, b, ["{"])
@@ -6382,7 +6427,7 @@ fn witness(g: TypeParam) -> Param {
   let key = Name { text: "@" + g.name.text, span: s }
   let text = Name { text: "String", span: s }
   let ty = TypeExpr { span: s, kind: TypeKind.Named(text, []) }
-  Param { name: key, annotation: Some(ty), borrowed: false, mutable: false, default_value: None }
+  Param { name: key, annotation: Some(ty), borrowed: false, once: false, mutable: false, default_value: None }
 }
 
 fn witnesses(fs: Array[Function], traits: Array[ast.Trait], inherent: Bool) -> Array[Function] {

@@ -675,6 +675,7 @@ fn witness_param(g: ast.TypeParam) -> ast.Param {
     name: Name { text: "@" + g.name.text, span: s },
     annotation: Some(TypeExpr { span: s, kind: TypeKind.Named(Name { text: "String", span: s }, []) }),
     borrowed: false,
+    once: false,
     mutable: false,
     default_value: None,
   }
@@ -3655,6 +3656,10 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
             let arg = f.signature.params[k]
             if req.params[k].borrowed && !arg.borrowed {
               return Err(problem("SHK-T016", at(md.file, arg.name.span), format("method '{0}.{1}' implements '{2}.{1}', whose parameter '{3}' is local, so it must be declared `local {3}` too", owner, member, name, arg.name.text)))
+            }
+            if req.params[k].once != arg.once {
+              let wanted = if req.params[k].once { "a `local once`" } else { "not a `once`" }
+              return Err(problem("SHK-T016", at(md.file, arg.name.span), format("method '{0}.{1}' implements '{2}.{1}', which declares parameter '{3}' as {4} callback; the declarations must agree", owner, member, name, arg.name.text, wanted)))
             }
           }
           let row = own_row(g, m, i, types.substitute_row(row_of(g, home, names.concat(own), req.effect_row)?, names, values))

@@ -31,6 +31,9 @@ fn verify_page(path: &Path, fence: &str) -> usize {
         if opener.split_whitespace().next() != Some(opener_tag.as_str()) {
             continue;
         }
+        // Stage 0 rejects these with SHK-B002. `selfhost_phase17_linear` in
+        // shiki-cli runs them through Stage 2 (ADR 0405).
+        let stage2 = opener.split_whitespace().any(|word| word == "stage2");
         let location = format!("{}:{}", path.display(), line + 1);
         let mut source = String::new();
         loop {
@@ -40,6 +43,9 @@ fn verify_page(path: &Path, fence: &str) -> usize {
             }
             source.push_str(s);
             source.push('\n');
+        }
+        if stage2 {
+            continue;
         }
         let mut program = load_extended(&source, |path| modules.get(path).cloned())
             .unwrap_or_else(|e| panic!("{location}: {e:?}"));

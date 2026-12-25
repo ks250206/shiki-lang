@@ -13,7 +13,7 @@ fn binding(s: Span, text: String, rhs: Int) -> Expr {
   Expr { span: s, kind: Syntax.Stmt(ast.Statement.Let(named(text, s), false, false)), children: [rhs] }
 }
 fn arg(s: Span, text: String, receiver: TypeExpr) -> Param {
-  Param { name: named(text, s), annotation: Some(receiver), borrowed: false, mutable: false, default_value: None }
+  Param { name: named(text, s), annotation: Some(receiver), borrowed: false, once: false, mutable: false, default_value: None }
 }
 
 // Construct the comparison from last field to first. Only evaluate the

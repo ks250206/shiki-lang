@@ -201,13 +201,13 @@ true
 - `let mut` でない、ループの外のハンドルは繰り返し部分で消費できません。各反復で新しく作ったものは使えます。`let mut` の変数は、上のように反復ごとに代入し直せば消費できます。
 - 配列、通常の構造体や列挙型、総称関数の型引数には複製可能な値が必要です。`affine struct Batch[T] { items: Array[T] }` のように配列を内包する場合も、`T` にハンドルを使えません。クロージャによる捕捉、契約やガードでの消費も検査します。
 
-値を使わず破棄することはできます。必ず閉じることや、別の接続が同じ装置を指していないことは保証しません。状態遷移を定義するモジュールの実装は別途検査してください。
+値を使わず破棄することはできます。必ず消費させるには、下の [`linear` 型](#必ず消費する-linear-型stage-2)を使います。ただし、別の接続が同じ装置を指していないことは保証しません。状態遷移を定義するモジュールの実装は別途検査してください。
 
 ## `affine struct` と `invariant` の併用（Stage 2）
 
 Stage 2 では、`affine struct` にも `invariant` を宣言できます。述語はコピー可能フィールドに対する純粋な観測式に限定され、非コピー（アフィン）フィールドの消費・参照やエフェクト呼び出しはコンパイル時に拒否されます（`SHK-T013` / `SHK-E001`）。
 
-```shiki
+```shiki stage2
 affine struct Session {
   id: Int,
   invariant id > 0,
@@ -223,6 +223,10 @@ fn main() effects { Console } {
   println(Session.try_from(0).is_err())
 }
 ```
+```text title="実行結果"
+42
+true
+```
 
 - `Session.try_from(...)` は各引数を所有権移動で受け取ります。検証に失敗して `Err` を返す場合でも、渡したアフィン引数はすでに消費済みとなり、呼び出し元では再利用できません。
 - `affine struct` の `invariant` および下記の `local` アフィン借用は Stage 2 専用機能であり、Stage 0 のみビルドでは `SHK-B002` で明示的に拒否されます（[ADR 0401](https://github.com/ks250206/shiki-lang/blob/main/specification/0401-affine-invariant-local-borrow-result-lint.md)）。
@@ -231,7 +235,7 @@ fn main() effects { Console } {
 
 直接呼び出しの同期関数・メソッドで引数を `local` にすると、アフィン値を移動（消費）せずに読み取り専用で借用できます。呼び出し元は所有権を保ったまま複数回観測し、最後に消費できます。
 
-```shiki
+```shiki stage2
 affine struct Session {
   id: Int,
   invariant id > 0,
@@ -248,7 +252,128 @@ fn main() effects { Console } {
   println(a + b + c)
 }
 ```
+```text title="実行結果"
+84
+```
 
 - 借用した `local` 引数からはコピー可能フィールドの読み取りと、別の直接同期 `local` 引数への転送だけが可能です。借用引数からの move、アフィンフィールドの取り出し、再代入、非 `local` 引数への転送、返却・脱出は `SHK-T013` / `SHK-T016`（および Core 検証器の `LocalEscape`）で拒否されます。
 - `inspect(s, consume(s))` や `pair(consume(s), s)` のように、同じ呼び出しの中で同じアフィン値を借用しつつ消費・変更する競合も拒否されます。
 - `async` 関数、`extern "C"` 関数、`@generator`、および `dyn` トレイトオブジェクト経由の呼び出しは対象外です。
+
+## コールバックと `use <-` の中で借用する（Stage 2）
+
+後続の処理をコールバックとして受け取る関数の中でも、外側のハンドルを使えます。引数の宣言が、コールバックの使われ方を約束します。
+
+| 引数の宣言 | 呼び出し側のクロージャができること |
+| --- | --- |
+| `f: fn(Int) -> Int` | 外側のハンドルは使えません。 |
+| `local f: fn(Int) -> Int` | 読み取り専用の借用ができます。何回呼ばれるかは決まっていません。 |
+| `local once f: fn() -> Int` | ちょうど 1 回呼ばれるので、消費もできます。 |
+
+次の例は、`each` の中でセッションを 2 回観測し、`run` の中で閉じます。
+
+```shiki stage2
+affine struct Session { id: Int }
+
+fn inspect(local s: Session) -> Int { s.id }
+fn close(s: Session) -> Int { s.id * 10 }
+
+fn each(n: Int, local f: fn(Int) -> Int) -> Int { f(n) + f(n + 1) }
+fn run(local once f: fn() -> Int) -> Int { f() }
+
+fn main() effects { Console } {
+  let s = Session { id: 7 }
+  let sum = {
+    use x <- each(1)
+    inspect(s) + x
+  }
+  println(sum)
+  let last = {
+    use <- run()
+    close(s)
+  }
+  println(last)
+}
+```
+```text title="実行結果"
+17
+70
+```
+
+- 借用した値は、`use` を含むブロックの後もそのまま使えます。`local once` のコールバックで消費した値は、呼び出しの後では使えません。
+- `local` の引数は、返却・格納・タスクへの受け渡しができないので、呼び出しが戻った後に呼ばれることはありません。違反は `SHK-T016` です。
+- `local once` を受け取る関数は、`?` や `return` を含むすべての経路で、引数をちょうど 1 回呼ぶか、別の `local once` 引数へ渡します。守らないと `SHK-T016` になります。
+- 直接呼び出しの引数に書いたクロージャか `use` だけが対象です。変数に入れたクロージャ、`async` 関数、`dyn` のメソッド、`extern "C"` 関数、`Console.capture` や `map` のような組み込み操作では、これまでどおり `SHK-T013` になります。
+
+## 必ず消費する `linear` 型（Stage 2）
+
+`affine struct` の値は、使わずに捨てることもできます。閉じ忘れやコミット忘れを見つけたいときは `linear struct` か `linear enum` にします。`linear` の値は、どの経路でもちょうど 1 回消費しなければなりません。
+
+```shiki stage2
+linear struct Tx { id: Int }
+
+fn begin(id: Int) -> Tx { Tx { id } }
+fn finish(tx: Tx) -> Unit effects { Console } {
+  let Tx { id } = tx
+  println(f"finish {id}")
+}
+fn rollback(tx: Tx) -> Unit effects { Console } {
+  let Tx { id } = tx
+  println(f"rollback {id}")
+}
+fn commit(tx: Tx) -> Int effects { Console } {
+  let Tx { id } = tx
+  println(f"commit {id}")
+  id
+}
+fn step(n: Int) -> Result[Int, String] {
+  if n > 0 { Ok(n) } else { Err("step failed") }
+}
+
+fn always(n: Int) -> Result[Int, String] effects { Console } {
+  let tx = begin(1)
+  defer { finish(tx) }
+  let a = step(n)?
+  Ok(a + tx.id)
+}
+
+fn transaction(n: Int) -> Result[Int, String] effects { Console } {
+  let tx = begin(2)
+  errdefer { rollback(tx) }
+  let _ = step(n)?
+  Ok(commit(tx))
+}
+
+fn main() effects { Console } {
+  println(always(1))
+  println(always(0))
+  println(transaction(1))
+  println(transaction(0))
+}
+```
+```text title="実行結果"
+finish 1
+Ok(2)
+finish 1
+Err("step failed")
+commit 2
+Ok(2)
+rollback 2
+Err("step failed")
+```
+
+`defer` はすべての脱出で、`errdefer` は `Err` を返す脱出と `?` で実行されます。型検査は経路ごとに、後始末と本体の消費を合わせて数えます。`transaction` は、成功すれば `commit`、失敗すれば `rollback` だけが `tx` を消費します。
+
+| 書き方 | 結果 |
+| --- | --- |
+| 使わないまま終わる、`let _ = tx`、`begin(1);`、`match` の `_` | `SHK-T013`。値を捨てています。 |
+| `if` の片方だけで消費する、消費する前に `?` や `return` で抜ける | `SHK-T013`。消費しない経路があります。 |
+| `errdefer` だけで消費して `Ok` を返す | `SHK-T013`。成功の経路で消費していません。 |
+| `defer` で消費する値を本体や `errdefer` でも消費する | `SHK-T013`。2 回消費しています。 |
+
+- 値を最後に消費するには `let Tx { id } = tx` か `match` で分解します。`tx.id` を読むだけでは消費になりません。
+- `linear` の値を含む `affine struct`・タプル・`Option`・`Result` も `linear` として扱います。通常の `struct` のフィールドには置けません。
+- `errdefer { rollback(tx) }` の後で、`Result` を返す `commit(tx)` をブロックの末尾に置くと拒否されます。`commit` が `Err` を返すと `rollback` が 2 回目の消費になるからです。失敗しうる `commit` では、`errdefer` の代わりに、途中の失敗を `match` で受けて `rollback(tx)` を呼びます。
+- 非同期タスクのキャンセルやトラップ（`panic` など）で中断した場合の消費は、この版では保証しません。
+
+`linear` 型とコールバックでの借用は Stage 2 専用です。Stage 0 のみのビルドでは `SHK-B002` で止まります。詳しくは [ADR 0405](https://github.com/ks250206/shiki-lang/blob/main/specification/0405-linear-types-and-non-escaping-use-borrow.md) を参照してください。

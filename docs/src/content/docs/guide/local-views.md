@@ -135,3 +135,7 @@ fn main() effects { Console } {
 ## `affine` 値の直接同期 `local` 借用（Stage 2）
 
 Stage 2 では、直接同期呼び出しの `local` 引数（`local s: Session` や `local self: Self`）を使って `affine` 構造体を消費せずに読み取り専用で借用できます。借用した引数からの move、非コピーフィールドの取り出し、再代入、非 `local` 引数への転送、脱出、および同一呼び出し内の借用・消費競合（`inspect(h, consume(h))` 等）は型検査と Core 検証器の両方で拒否されます。`async`・`extern`・`dyn` は対象外です。詳しくは [型で操作の順序を守る](../typestate/) および [ADR 0401](https://github.com/ks250206/shiki-lang/blob/main/specification/0401-affine-invariant-local-borrow-result-lint.md) を参照してください。
+
+## `local` のコールバックは外側のハンドルを借用できる（Stage 2）
+
+関数型の引数を `local f: fn(..) -> T` と宣言すると、「脱出せず、呼び出しの間だけ同期に呼ばれる」という約束になります。直接呼び出しに書いたクロージャと `use x <- f(..)` の後続は、外側の `affine`・`linear` 値を `local` 引数へ渡したり、コピー可能なフィールドを読んだりできます。消費もさせたい場合は、ちょうど 1 回呼ぶことを約束する `local once f: fn(..) -> T` にします。`async`・`dyn`・`extern "C"` のコールバックは対象外です。例と規則は [型で操作の順序を守る](../typestate/#コールバックと-use---の中で借用するstage-2) および [ADR 0405](https://github.com/ks250206/shiki-lang/blob/main/specification/0405-linear-types-and-non-escaping-use-borrow.md) を参照してください。

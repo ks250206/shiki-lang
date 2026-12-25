@@ -2441,10 +2441,13 @@ pub fn operands(op: ir.Op) -> Array[Int] {
   }
 }
 
-fn is_call(op: ir.Op) -> Bool {
+// The operands whose borrow the result can hold. A function cannot return a
+// `local` argument, but a closure can return what it captured (ADR 0405).
+fn sources(op: ir.Op) -> Array[Int] {
   match op {
-    ir.Op.Call(_, _, _) => true,
-    _ => false,
+    ir.Op.Call(ir.Callee.Closure(v), _, _) => [v],
+    ir.Op.Call(_, _, _) => [],
+    _ => operands(op),
   }
 }
 
@@ -2510,7 +2513,7 @@ fn escape(c: Check, b: Int, index: Int, v: Int, s: ir.Span) -> Violation {
 
 // `seq::local_escapes`: every place a value that may borrow from a `local`
 // parameter leaves the call, through a return, a parameter that is not
-// `local`, a function value, a dynamic method or an operation.
+// `local`, an argument of a function value, a dynamic method or an operation.
 fn local_escapes(c: Check) -> Array[Violation] {
   let f = c.function
   let p = c.program
@@ -2533,8 +2536,8 @@ fn local_escapes(c: Check) -> Array[Violation] {
     let before = set.len()
     for block in f.blocks {
       for inst in block.instructions {
-        if !is_call(inst.op) && may_borrow(c, inst.result.ty) {
-          for v in operands(inst.op) {
+        if may_borrow(c, inst.result.ty) {
+          for v in sources(inst.op) {
             if set.contains(v) {
               set = set.insert(inst.result.id)
             }
@@ -2568,6 +2571,10 @@ fn local_escapes(c: Check) -> Array[Violation] {
               leaving = leaving.push(arg)
             }
           }
+        },
+        // Calling a `local` function value only reads it.
+        ir.Op.Call(ir.Callee.Closure(_), args, _) => {
+          leaving = args
         },
         ir.Op.Call(_, _, _) => {
           leaving = operands(inst.op)
@@ -2872,4 +2879,18 @@ fn local_affine_record_cannot_escape_core_verifier() {
     ],
   }
   assert report_lines(cell_prog) == ["f0 - b0 i0 v1 @0:0..5 LocalEscape"]
+}
+
+// A `local` closure can be called, but what it returns may be a view that it
+// captured, and its arguments leave the call (ADR 0405).
+@test
+fn calling_a_local_closure_borrows_it() {
+  let report = fn(ty: String, arg: String, tail: String) {
+    let text = "shiki-core v1 sources 1\nmodule m0 \"main\" @0:0..0\nfn f0 m0 \"f\" @0:0..1 -> " + ty + " !{}\n  param 0 \"f\" @0:0..1: fn(" + arg + ") -> " + ty + " !{} local\n  param 1 \"x\" @0:0..1: " + arg + " local\n  b0 @0:0..1\n    v0: fn(" + arg + ") -> " + ty + " !{} = param @0:0..1\n    v1: " + arg + " = param @0:0..1\n    v2: " + ty + " = call closure v0(v1) !{} [trap] @0:0..1\n" + tail + "end f0\n"
+    report_lines(ir.read(text).unwrap())
+  }
+  let done = "    return v2 @0:0..1\n"
+  assert report("Int", "Int", done) == ["ok"]
+  assert report("Slice[Int]", "Int", done) == ["f0 - b0 i1 v2 @0:0..1 LocalEscape"]
+  assert report("Int", "Slice[Int]", done) == ["f0 - b0 i0 v1 @0:0..1 LocalEscape"]
 }

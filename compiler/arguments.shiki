@@ -259,6 +259,13 @@ fn reordered(call: infer.Arguments) -> Bool {
   false
 }
 
+// A closure literal does nothing until it is called, so it can stay where a
+// `local` parameter sees it and can lend it handles (ADR 0405).
+fn is_closure(ts: Array[lexer.Token], source: lexer.Source, at: Span) -> Bool {
+  let idx = token_at(ts, at.start)
+  idx < ts.len() && ts[idx].start == at.start && lexer.text(source, ts[idx]) == "fn"
+}
+
 fn is_simple_ident(ts: Array[lexer.Token], at: Span) -> Bool {
   let idx = token_at(ts, at.start)
   idx < ts.len() && ts[idx].kind == lexer.Kind.Ident && ts[idx].start == at.start && ts[idx].end == at.end
@@ -296,7 +303,7 @@ fn expand(input: Input, ts: Array[lexer.Token], call: infer.Arguments, open: Int
   for i in 0..<call.values.len() {
     let v = call.values[i]
     let value = render(input, v.start, v.end)
-    let borrow_inline = i < call.local_values.len() && call.local_values[i] && !pinned && is_simple_ident(ts, v)
+    let borrow_inline = i < call.local_values.len() && call.local_values[i] && !pinned && (is_simple_ident(ts, v) || is_closure(ts, input.source, v))
     if reorder && !borrow_inline {
       let name = prefix + values.len().to_string()
       before += "let " + name + " = " + value + "; "

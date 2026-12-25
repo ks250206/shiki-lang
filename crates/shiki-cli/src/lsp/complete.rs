@@ -418,6 +418,8 @@ pub(super) fn vocabulary(add: &mut impl FnMut(&str, u8)) {
         "return",
         "match",
         "affine",
+        "linear",
+        "once",
         "struct",
         "enum",
         "trait",

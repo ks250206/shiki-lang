@@ -196,7 +196,7 @@ pub fn nat_operators(t: TypeExpr) -> Int {
 pub const NAT_OPERATORS: Int = 64
 pub const NAT_TOO_LONG: String = "a const Nat expression has at most 64 operators"
 
-pub struct Param { pub name: Name, pub borrowed: Bool, pub mutable: Bool, pub annotation: Option[TypeExpr], pub default_value: Option[Int] }
+pub struct Param { pub name: Name, pub borrowed: Bool, pub once: Bool, pub mutable: Bool, pub annotation: Option[TypeExpr], pub default_value: Option[Int] }
 pub struct Prototype {
   pub attributes: Array[Attribute],
   pub no_alloc: Bool,
@@ -225,9 +225,10 @@ pub struct Function {
 pub struct Import { pub path: String, pub alias: Name, pub names: Array[Name], pub visibility: Visibility }
 pub struct TypeAlias { pub name: Name, pub generics: Array[TypeParam], pub target: TypeExpr, pub visibility: Visibility }
 pub struct Field { pub name: Name, pub ty: TypeExpr, pub visibility: Visibility, pub attributes: Array[Attribute], pub default_value: Option[Int] }
-pub struct Struct { pub invariants: Array[Int], pub affine: Bool, pub name: Name, pub generics: Array[TypeParam], pub fields: Array[Field], pub attributes: Array[Attribute], pub visibility: Visibility }
+// A `linear` type is `affine` as well: the later stages see one kind of handle.
+pub struct Struct { pub invariants: Array[Int], pub affine: Bool, pub linear: Bool, pub name: Name, pub generics: Array[TypeParam], pub fields: Array[Field], pub attributes: Array[Attribute], pub visibility: Visibility }
 pub struct Variant { pub name: Name, pub fields: Array[Field], pub attributes: Array[Attribute] }
-pub struct Enum { pub affine: Bool, pub name: Name, pub generics: Array[TypeParam], pub variants: Array[Variant], pub attributes: Array[Attribute], pub visibility: Visibility }
+pub struct Enum { pub affine: Bool, pub linear: Bool, pub name: Name, pub generics: Array[TypeParam], pub variants: Array[Variant], pub attributes: Array[Attribute], pub visibility: Visibility }
 pub struct Trait { pub name: Name, pub generics: Array[TypeParam], pub supers: Array[TypeExpr], pub associated: Array[Name], pub methods: Array[Prototype], pub defaults: Array[Function], pub visibility: Visibility }
 pub struct Impl {
   pub associated: Array[(Name, TypeExpr)], pub bounds: Array[WhereBound], pub generics: Array[TypeParam], pub target: TypeExpr, pub interface: Option[TypeExpr], pub methods: Array[Function], pub derived: Bool,
@@ -488,6 +489,7 @@ fn signature_lines(s: Prototype) -> Array[String] {
   for p in s.params {
     lines = lines.push(named("param", p.name) + " " + optional_type(p.annotation))
     if p.borrowed { lines = lines.push(format("local {}", i)) }
+    if p.once { lines = lines.push(format("once {}", i)) }
     i += 1
   }
   for n in s.nats { lines = lines.push(named("nat-bound", n.op) + type_list([n.left, n.right])) }
@@ -544,6 +546,7 @@ pub fn describe_program(program: Program) -> Array[String] {
     lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
     lines = lines.push(named("struct", item.name)).concat(generic_lines(item.generics))
     lines = lines.push(format("struct-flags {} {}", item.visibility == Visibility.Public, item.affine)).concat(bound_lines(item.generics, []))
+    if item.linear { lines = lines.push("linear") }
     match program.bitfields.get(item.name.text) {
       Some(layout) => {
         lines = lines.push(format("bitfield {} {}", layout.backing, layout.msb0))
@@ -557,6 +560,7 @@ pub fn describe_program(program: Program) -> Array[String] {
     lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
     lines = lines.push(named("enum", item.name)).concat(generic_lines(item.generics))
     lines = lines.push(format("enum-public {}", item.visibility == Visibility.Public))
+    if item.linear { lines = lines.push("linear") }
     for v in item.variants {
       let mut args: Array[TypeExpr] = []
       for f in v.fields { args = args.push(f.ty) }

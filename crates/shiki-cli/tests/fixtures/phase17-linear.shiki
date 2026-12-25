@@ -1,0 +1,149 @@
+linear struct Tx {
+  id: Int,
+  label: String,
+  invariant id > 0,
+}
+
+linear enum Slot[T] {
+  Full(T),
+  Note { text: String },
+  Empty,
+}
+
+affine struct Fd {
+  id: Int,
+}
+
+fn begin(id: Int) -> Tx { Tx { id, label: f"tx-{id}" } }
+
+fn finish(tx: Tx) -> Unit effects { Console } {
+  let Tx { id, label } = tx
+  println(f"finish {id} {label}")
+}
+
+fn rollback(tx: Tx) -> Unit effects { Console } {
+  let Tx { id, .. } = tx
+  println(f"rollback {id}")
+}
+
+fn commit(tx: Tx) -> Int effects { Console } {
+  let Tx { id, .. } = tx
+  println(f"commit {id}")
+  id * 10
+}
+
+fn step(n: Int) -> Result[Int, String] {
+  if n > 0 { Ok(n) } else { Err(f"step {n}") }
+}
+
+fn inspect(local tx: Tx) -> Int { tx.id + tx.label.len() }
+
+fn with_defer(id: Int, n: Int) -> Result[Int, String] effects { Console } {
+  let tx = begin(id)
+  defer { finish(tx) }
+  println(inspect(tx))
+  let a = step(n)?
+  let b = step(a - 1)?
+  Ok(a + b)
+}
+
+fn with_errdefer(id: Int, n: Int) -> Result[Int, String] effects { Console } {
+  let tx = begin(id)
+  errdefer { rollback(tx) }
+  let a = step(n)?
+  if a > 5 {
+    return Err("too big")
+  }
+  Ok(commit(tx) + a)
+}
+
+fn lifo(n: Int) -> Result[Int, String] effects { Console } {
+  let a = begin(1)
+  defer { finish(a) }
+  let b = begin(2)
+  errdefer { rollback(b) }
+  let c = begin(3)
+  defer { finish(c) }
+  let k = step(n)?
+  Ok(commit(b) + k)
+}
+
+fn loops() -> Int effects { Console } {
+  let mut total = 0
+  for i in 1..<6 {
+    let tx = begin(i)
+    if i == 2 {
+      rollback(tx)
+      continue
+    }
+    if i == 4 {
+      finish(tx)
+      break
+    }
+    total += commit(tx)
+  }
+  for i in 1..<4 {
+    let tx = begin(i + 10)
+    defer { finish(tx) }
+    if i == 1 { continue }
+    if i == 2 { break }
+    total += inspect(tx)
+  }
+  total
+}
+
+fn describe(s: Slot[Tx]) -> String effects { Console } {
+  match s {
+    Full(tx) => f"full {commit(tx)}",
+    Note { text } => text,
+    Empty => "empty",
+  }
+}
+
+fn twice(n: Int, local f: fn(Int) -> Int) -> Int { f(n) + f(n + 1) }
+fn once(n: Int, local once f: fn(Int) -> Int effects { Console }) -> Int effects { Console } { f(n) }
+fn forward(local once f: fn(Int) -> Int effects { Console }) -> Int effects { Console } { once(7, f) }
+fn peek(local fd: Fd) -> Int { fd.id }
+fn shut(fd: Fd) -> Int { fd.id }
+
+fn borrow_use() -> Int effects { Console } {
+  let tx = begin(20)
+  defer { finish(tx) }
+  let fd = Fd { id: 4 }
+  let r = {
+    use x <- twice(100)
+    inspect(tx) + peek(fd) + x
+  }
+  r + shut(fd)
+}
+
+fn consume_use(local outer: Tx) -> Int effects { Console } {
+  let tx = begin(30)
+  use x <- once(3)
+  commit(tx) + inspect(outer) + x
+}
+
+fn main() effects { Console } {
+  println(with_defer(1, 5).unwrap_or(-1))
+  println(with_defer(2, 1).unwrap_or(-1))
+  println(with_defer(3, 0).unwrap_or(-1))
+  println(with_errdefer(4, 1).unwrap_or(-1))
+  println(with_errdefer(5, 0).unwrap_or(-1))
+  println(with_errdefer(6, 9).unwrap_or(-1))
+  println(lifo(1).unwrap_or(-1))
+  println(lifo(0).unwrap_or(-1))
+  println(loops())
+  println(describe(Slot.Full(begin(9))))
+  println(describe(Slot.Note { text: "memo" }))
+  println(describe(Slot.Empty))
+  println(borrow_use())
+  let held = begin(40)
+  println(consume_use(held))
+  finish(held)
+  let moved = begin(50)
+  println(forward(fn(x) effects { Console } { commit(moved) + x }))
+  match Tx.try_from(0, "bad") {
+    Ok(tx) => finish(tx),
+    Err(e) => println(e),
+  }
+}

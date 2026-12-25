@@ -544,7 +544,7 @@ fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -> (St, T
     }
   }
   st = nat_call(st, sig, values, at)
-  if !st.affine.affine.is_empty() {
+  if st.affine.active {
     // The parameters of a method's own type belong to the receiver.
     // For the generated `@try_from` constructor of an affine struct, only type
     // parameters referenced by its invariant (recorded in `reused`) must be copyable.
@@ -4299,6 +4299,7 @@ fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod,
         }
       } else if !tr.generics.is_empty() {
         let sig = resolve.signature(st.g, home, name, names, body.unwrap())?
+        if st.affine.active { st.methods = st.methods.push((n.span, FnSig { generics: ["Self"], outer: 1, ..sig }, [t])) }
         let values = resolve.trait_arguments(c)
         if types.has_applied_row(Ty.TyFn(sig.params, sig.result, sig.row)) {
           let mut given = effect_arguments(st, n, sig, explicit)?
@@ -4369,7 +4370,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
     let builtin = match t { Ty.TyString | Ty.TyArray(_) | Ty.TySlice(_) | Ty.TyStrView => true, _ => false }
     if builtin {
       let ps = ["self", "start", "end"].iter().map(fn(text: String) {
-        ast.Param { name: Name { text, ..n }, annotation: None, default_value: None, borrowed: false, mutable: false }
+        ast.Param { name: Name { text, ..n }, annotation: None, default_value: None, borrowed: false, once: false, mutable: false }
       }).collect()
       return bind_arguments(st, e, n, st.m, ps, Some(base_span), types.function([Ty.TyInt, Ty.TyInt], Ty.TyOption(t)), args, [])
     }
@@ -6242,6 +6243,16 @@ fn unwrap_try(st: St, t: Ty, s: Span) -> Out {
   }
 }
 
+fn context_row(st: St, hint: Option[Ty]) -> Option[Row] {
+  match hint {
+    Some(h) => match res(st, h) {
+      Ty.TyFn(_, _, row) => Some(row),
+      _ => None,
+    },
+    None => None,
+  }
+}
+
 fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeExpr]], result: Option[TypeExpr], row: ast.Effects, asynchronous: Bool, from_use: Bool, body: Int, hint: Option[Ty]) -> Out {
   let base = depth(st)
   let outer_closures = st.closures
@@ -6293,11 +6304,17 @@ fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeEx
   let (outer_chain, outer_worker, outer_contract) = (st.chain, st.worker, st.contract)
   let (outer_allowed, outer_async) = (st.allowed, st.asynchronous)
   let row = if from_use {
-    let mut labels = st.allowed.labels
-    if let Some(Ty.TyFn(_, _, limit)) = hint {
-      for label in types.resolve_row(st.inf, limit).labels { if !labels.contains(label) { labels = labels.push(label) } }
+    // The expected callback type decides the effects; its row variable
+    // stands for those of the enclosing function.
+    match context_row(st, hint) {
+      Some(limit) if limit.tail == None => limit,
+      Some(limit) => {
+        let mut labels = st.allowed.labels
+        for label in limit.labels { if !labels.contains(label) { labels = labels.push(label) } }
+        Row { labels: labels.sorted(), ..st.allowed }
+      },
+      None => st.allowed,
     }
-    Row { labels: labels.sorted(), ..st.allowed }
   } else { types.substitute_row(resolve.row_of(st.g, st.m, st.generics, row)?, st.instance.0, st.instance.1) }
   let outer_base = st.async_base
   let st = St { async_base: if asynchronous { base } else { outer_base }, chain: false, worker: false, contract: false, allowed: row, asynchronous, result: expected, loops: [], item: None, ..st }
@@ -7564,11 +7581,14 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
     }
     st.selections = st.selections.insert(resolve.packed(u.at), (u.at, resolve.Selection { id: u.info.map(fn(info: resolve.ImplInfo) { info.id }), interface: u.interface, arguments, receiver, values }))
   }
-  if !st.affine.affine.is_empty() {
+  if st.affine.active {
     moves.signature(st.affine, sig)?
     for (at, t) in st.copied { moves.copyable(st.affine, loc(st, at), res(st, t), "generic function arguments must be copyable")? }
     for (at, callee, values) in st.methods {
-      if let Some(o) = moves.obligation(st.affine, loc(st, at), callee, values.iter().map(fn(t: Ty) { res(st, t) }).collect()) { st.obligations = st.obligations.push(o) }
+      if let Some(o) = moves.obligation(st.affine, loc(st, at), callee, values.iter().map(fn(t: Ty) { res(st, t) }).collect()) {
+        if o.linear.is_empty() && callee.generics[0] == "Self" { continue }
+        st.obligations = st.obligations.push(o)
+      }
     }
     for (_, (at, source, target)) in st.coercions.iter() {
       match target {
@@ -7775,14 +7795,17 @@ fn obligations(st: St) -> Result[Unit, Problem] {
   while i < queue.len() {
     let o = queue[i]
     i += 1
-    let key = resolve.packed(o.callee.decl).to_string() + " " + o.params.join(" ")
+    let key = resolve.packed(o.callee.decl).to_string() + " " + o.params.join(" ") + "/" + o.linear.join(" ")
     if seen.contains(key) { continue }
     seen = seen.insert(key)
     let mut params: Set[String] = Set.new()
     for name in o.params { params = params.insert(name) }
-    let affine = moves.Rules { params, ..st.affine }
+    let mut linear_params: Set[String] = Set.new()
+    for name in o.linear { linear_params = linear_params.insert(name) }
+    let affine = moves.Rules { params, linear_params, ..st.affine }
     match function(St { lenient: false, problems: [], obligations: [], warnings: [], all_warnings: [], affine, ..st }, o.callee) {
       Ok(done) => for inner in done.obligations { queue = queue.push(moves.Obligation { at: o.at, shown: o.shown, ..inner }) },
+      Err(inner) if !o.linear.is_empty() => return Err(resolve.problem("SHK-T013", o.at, format("{} cannot take a linear {}, because {}: {} is linear", display(o.callee.name).replace("::", "."), o.linear.join(", "), inner.message, o.shown))),
       Err(_) => return Err(resolve.problem("SHK-T013", o.at, format("{} requires a copyable {}: {} is affine", display(o.callee.name).replace("::", "."), o.params.join(", "), o.shown))),
     }
   }

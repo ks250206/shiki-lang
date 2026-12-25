@@ -305,3 +305,7 @@ fn main() effects { Console } {
 ```
 
 この例は `Int` だけを出力するので `--pipeline core` でも実行できます。`--pipeline core` は、この規則を脱出ごとに展開した Core IR として実行します（[ADR 0269](https://github.com/ks250206/shiki-lang/blob/main/specification/0269-unified-early-exits-cleanup-and-postconditions.md)）。トラップで実行する後始末は、ブロックごとのハンドラ（`unwind bN`）として明示されます。`shiki build file.shiki --target core-ir` で確認できます。
+
+## 後始末を忘れると型エラーにする（Stage 2）
+
+`linear struct` の値は、`defer`・`errdefer` を含むすべての経路でちょうど 1 回消費しなければなりません。`defer { finish(tx) }` はすべての脱出で、`errdefer { rollback(tx) }` は `Err` と `?` の脱出でだけ消費すると数えるので、成功の経路では `commit(tx)` が必要です。二重の消費や消費漏れは `SHK-T013` になります。タスクのキャンセルとトラップでの消費は保証しません。例は [必ず消費する `linear` 型](../typestate/#必ず消費する-linear-型stage-2)を参照してください。

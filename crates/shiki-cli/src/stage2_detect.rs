@@ -253,6 +253,14 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
         {
             return Some("linear type declaration");
         }
+        if w == "local"
+            && i + 3 < n
+            && tokens[i + 1].text == "once"
+            && tokens[i + 2].kind == Kind::Ident
+            && tokens[i + 3].text == ":"
+        {
+            return Some("local once callback");
+        }
         if w == "effect" && i + 1 < n {
             let next = tokens.get(i + 2).map_or("", |t| t.text);
             // `effect group() -> Int` is an operation with an invalid name.
@@ -1295,14 +1303,14 @@ pub fn seed_lint_compatible(source: &str) -> bool {
         .is_some_and(|p| !has_any_const_generic(&p) && program_requires_stage2(&p).is_none())
 }
 
-/// Token-based collection of `affine struct` / `affine enum` names and
+/// Token-based collection of affine and linear `struct` / `enum` names and
 /// transparent `type Alias = ...` declarations. Survives syntax that the
 /// frozen Stage 0 parser rejects (such as `f"..."` interpolations).
 fn collect_affine_names_tokens(tokens: &[TokenView<'_>], out: &mut HashSet<String>) {
     let n = tokens.len();
     for i in 0..n {
         if tokens[i].kind == Kind::Ident
-            && tokens[i].text == "affine"
+            && matches!(tokens[i].text, "affine" | "linear")
             && i + 2 < n
             && matches!(tokens[i + 1].text, "struct" | "enum")
             && tokens[i + 2].kind == Kind::Ident
@@ -1359,6 +1367,8 @@ fn collect_type_aliases_tokens(tokens: &[TokenView<'_>]) -> Vec<(String, Vec<Str
                                     | "import"
                                     | "module"
                                     | "affine"
+                                    | "linear"
+                                    | "async"
                                     | "const"
                                     | "effect"
                                     | "macro"
@@ -1517,6 +1527,311 @@ fn tokens_have_local_affine(tokens: &[TokenView<'_>], affines: &HashSet<String>)
     false
 }
 
+const CALLBACK_BORROW: &str = "non-escaping callback borrow";
+
+/// The index after the delimiter that closes the one at `open`, up to `end`.
+fn closing(ts: &[TokenView<'_>], open: usize, end: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, t) in ts.iter().enumerate().take(end).skip(open) {
+        match t.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    end
+}
+
+fn names_any(ts: &[TokenView<'_>], names: &HashSet<String>) -> bool {
+    ts.iter()
+        .any(|t| t.kind == Kind::Ident && names.contains(t.text))
+}
+
+/// The names in the `{...}` parts of an interpolated string.
+fn interpolated(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start, mut before) = (0usize, None, ' ');
+    for (i, c) in text.char_indices() {
+        if c.is_alphanumeric() || c == '_' {
+            start.get_or_insert(i);
+            continue;
+        }
+        if let Some(s) = start.take()
+            && depth > 0
+            && before != '.'
+        {
+            out.push(&text[s..i]);
+        }
+        before = c;
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether a value named in `handles` is used in `ts[start..end]`.
+fn mentions(ts: &[TokenView<'_>], start: usize, end: usize, handles: &HashSet<String>) -> bool {
+    (start..end).any(|i| {
+        let t = &ts[i];
+        let interpolates = t.kind == Kind::String
+            && (t.text.starts_with('f')
+                || i > 0 && ts[i - 1].text == "f" && ts[i - 1].end == t.start);
+        if interpolates && interpolated(t.text).iter().any(|n| handles.contains(*n)) {
+            return true;
+        }
+        let field = i > 0 && ts[i - 1].text == "." || i + 1 < end && ts[i + 1].text == ":";
+        t.kind == Kind::Ident && !field && handles.contains(t.text)
+    })
+}
+
+struct Item<'a> {
+    name: &'a str,
+    /// The index of `(`, of the body and after the body.
+    params: usize,
+    body: usize,
+    end: usize,
+    /// Whether the `impl` around it is for a handle.
+    owner: bool,
+}
+
+/// The functions and methods of a file.
+fn items_of<'a>(ts: &[TokenView<'a>], types: &HashSet<String>) -> Vec<Item<'a>> {
+    let n = ts.len();
+    let mut out = Vec::new();
+    let mut owned = 0;
+    let mut i = 0;
+    while i + 2 < n {
+        if ts[i].text == "impl" {
+            let mut j = i + 1;
+            while j < n && ts[j].text != "{" {
+                j += 1;
+            }
+            owned = if names_any(&ts[i..j], types) {
+                closing(ts, j, n)
+            } else {
+                0
+            };
+            i = j + 1;
+            continue;
+        }
+        let params = if ts[i + 2].text == "[" {
+            closing(ts, i + 2, n)
+        } else {
+            i + 2
+        };
+        if ts[i].text != "fn"
+            || ts[i + 1].kind != Kind::Ident
+            || params >= n
+            || ts[params].text != "("
+        {
+            i += 1;
+            continue;
+        }
+        let mut body = closing(ts, params, n);
+        while body < n && !matches!(ts[body].text, "{" | "}" | "fn" | ";") {
+            if ts[body].text == "effects" && body + 1 < n && ts[body + 1].text == "{" {
+                body = closing(ts, body + 1, n);
+            } else {
+                body += 1;
+            }
+        }
+        let end = if body < n && ts[body].text == "{" {
+            closing(ts, body, n)
+        } else {
+            body
+        };
+        out.push(Item {
+            name: ts[i + 1].text,
+            params,
+            body,
+            end,
+            owner: i < owned,
+        });
+        i = end.max(i + 1);
+    }
+    out
+}
+
+/// The ranges of the parameters after the `(` at `open`.
+fn parameters(ts: &[TokenView<'_>], open: usize) -> Vec<(usize, usize)> {
+    let end = closing(ts, open, ts.len()).saturating_sub(1);
+    let mut out = Vec::new();
+    let mut start = open + 1;
+    let mut i = start;
+    while i < end {
+        if matches!(ts[i].text, "(" | "[" | "{") {
+            i = closing(ts, i, end);
+            continue;
+        }
+        if ts[i].text == "," {
+            out.push((start, i));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < end {
+        out.push((start, end));
+    }
+    out
+}
+
+/// The first of `files` in which a call gives a `local` callback a closure, or
+/// the rest of the block after `use`, that uses an affine or linear value.
+/// Stage 0 rejects every such closure (ADR 0405). The scan reads tokens, so it
+/// also works on sources that Stage 0 cannot parse, and it agrees with
+/// `callback_reason` in compiler/stage2_req.shiki.
+fn tokens_borrow_in_callback(files: &[&[TokenView<'_>]]) -> Option<usize> {
+    let mut types = HashSet::new();
+    let mut aliases = Vec::new();
+    for ts in files {
+        collect_affine_names_tokens(ts, &mut types);
+        aliases.extend(collect_type_aliases_tokens(ts));
+    }
+    expand_affine_aliases(&aliases, &mut types);
+    if types.is_empty() {
+        return None;
+    }
+    // The functions that return a handle, and those that take a callback.
+    let mut makers = types.clone();
+    let mut callbacks = HashSet::new();
+    for ts in files {
+        for f in items_of(ts, &types) {
+            let result = &ts[closing(ts, f.params, ts.len()).min(f.body)..f.body];
+            if names_any(result, &types) || f.owner && result.iter().any(|t| t.text == "Self") {
+                makers.insert(f.name.to_owned());
+            }
+            for (start, end) in parameters(ts, f.params) {
+                if ts[start].text == "local"
+                    && ts[start..end]
+                        .windows(2)
+                        .any(|w| w[0].text == ":" && w[1].text == "fn")
+                {
+                    callbacks.insert(f.name.to_owned());
+                }
+            }
+        }
+    }
+    if callbacks.is_empty() {
+        return None;
+    }
+    files.iter().position(|ts| {
+        items_of(ts, &types)
+            .iter()
+            .any(|f| borrows_in_callback(ts, f, &types, &makers, &callbacks))
+    })
+}
+
+fn borrows_in_callback(
+    ts: &[TokenView<'_>],
+    f: &Item<'_>,
+    types: &HashSet<String>,
+    makers: &HashSet<String>,
+    callbacks: &HashSet<String>,
+) -> bool {
+    let mut handles: HashSet<String> = HashSet::new();
+    for (start, end) in parameters(ts, f.params) {
+        let k = (start..end).find(|&k| ts[k].text == ":").unwrap_or(end);
+        let name = ts[k - 1].text;
+        let handle = if k + 1 < end {
+            ts[k + 1].text != "fn"
+                && (names_any(&ts[k..end], types) || f.owner && ts[k + 1].text == "Self")
+        } else {
+            name == "self" && f.owner
+        };
+        if handle {
+            handles.insert(name.to_owned());
+        }
+    }
+    let mut i = f.body;
+    while i < f.end {
+        if ts[i].text == "let" {
+            let eq = (i..f.end).find(|&k| ts[k].text == "=").unwrap_or(f.end);
+            let typed = (i..eq).find(|&k| ts[k].text == ":").unwrap_or(eq);
+            let mut made = names_any(&ts[typed..eq], types);
+            let mut k = eq + 1;
+            while k < f.end && matches!(ts[k].text, "await" | "(") {
+                k += 1;
+            }
+            while k < f.end && ts[k].kind == Kind::Ident {
+                let last = k + 1 >= f.end || ts[k + 1].text != ".";
+                made |= makers.contains(ts[k].text) || last && handles.contains(ts[k].text);
+                if last {
+                    break;
+                }
+                k += 2;
+            }
+            if made {
+                for t in &ts[i + 1..typed] {
+                    if t.kind == Kind::Ident && !matches!(t.text, "mut" | "local") {
+                        handles.insert(t.text.to_owned());
+                    }
+                }
+            }
+            i = eq + 1;
+            continue;
+        }
+        if callbacks.contains(ts[i].text) {
+            // The arguments, and the rest of the block after `use p <- f(...)`.
+            let mut start = i;
+            while start > f.body && !matches!(ts[start].text, "{" | "}" | ";" | "let" | "=" | "use")
+            {
+                start -= 1;
+            }
+            let bare = i + 1 >= f.end || ts[i + 1].text != "(";
+            let rest = if bare {
+                i + 1
+            } else {
+                closing(ts, i + 1, f.end)
+            };
+            let mut known = handles.clone();
+            if ts[start].text == "use" {
+                for t in &ts[start..i] {
+                    known.remove(t.text);
+                }
+                let mut depth = 0isize;
+                let mut end = rest;
+                while end < f.end && depth >= 0 {
+                    match ts[end].text {
+                        "{" => depth += 1,
+                        "}" => depth -= 1,
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                if mentions(ts, rest, end, &known) {
+                    return true;
+                }
+            } else {
+                for k in i + 1..rest {
+                    if ts[k].text != "fn" || k + 1 >= rest || ts[k + 1].text != "(" {
+                        continue;
+                    }
+                    let mut known = known.clone();
+                    for (a, _) in parameters(ts, k + 1) {
+                        known.remove(ts[a].text);
+                    }
+                    let open = (closing(ts, k + 1, rest)..rest)
+                        .find(|&k| ts[k].text == "{")
+                        .unwrap_or(rest);
+                    if mentions(ts, open, closing(ts, open, rest), &known) {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Definitive Stage A `requires_stage2` reason on a single source file.
 pub fn stage_a_requires_stage2_source(source: &str) -> Option<&'static str> {
     let tokens = lex_code(source);
@@ -1524,7 +1839,8 @@ pub fn stage_a_requires_stage2_source(source: &str) -> Option<&'static str> {
         return Some(reason);
     }
     if let Ok(program) = shiki_syntax::parse_syntax(source) {
-        return program_requires_stage2(&program);
+        return program_requires_stage2(&program)
+            .or_else(|| tokens_borrow_in_callback(&[&tokens]).map(|_| CALLBACK_BORROW));
     }
     let mut affines = HashSet::new();
     collect_affine_names_tokens(&tokens, &mut affines);
@@ -1533,7 +1849,7 @@ pub fn stage_a_requires_stage2_source(source: &str) -> Option<&'static str> {
     if tokens_have_local_affine(&tokens, &affines) {
         return Some("local affine borrow");
     }
-    None
+    tokens_borrow_in_callback(&[&tokens]).map(|_| CALLBACK_BORROW)
 }
 
 /// Which lexical syntax that Stage 0 cannot parse earns the Stage 0-only
@@ -1557,7 +1873,8 @@ pub fn stage0_only_reason(source: &str, guidance: Guidance) -> Option<&'static s
         return Some(reason);
     }
     if let Ok(program) = shiki_syntax::parse_syntax(source) {
-        return program_requires_stage2(&program);
+        return program_requires_stage2(&program)
+            .or_else(|| tokens_borrow_in_callback(&[&tokens]).map(|_| CALLBACK_BORROW));
     }
     let mut affines = HashSet::new();
     collect_affine_names_tokens(&tokens, &mut affines);
@@ -1565,6 +1882,9 @@ pub fn stage0_only_reason(source: &str, guidance: Guidance) -> Option<&'static s
     expand_affine_aliases(&aliases, &mut affines);
     if tokens_have_local_affine(&tokens, &affines) {
         return Some("local affine borrow");
+    }
+    if tokens_borrow_in_callback(&[&tokens]).is_some() {
+        return Some(CALLBACK_BORROW);
     }
     match guidance {
         Guidance::Syntax => lexical_stage2_only_syntax(&tokens),
@@ -1602,7 +1922,8 @@ pub fn stage0_only_reason_for_sources(
             }
         }
     }
-    None
+    let files: Vec<&[TokenView<'_>]> = token_lists.iter().map(Vec::as_slice).collect();
+    tokens_borrow_in_callback(&files).map(|_| CALLBACK_BORROW)
 }
 
 /// Whether Stage A sees any `requires_stage2` candidate or macro/comptime/
@@ -1736,7 +2057,8 @@ pub fn stage0_only_reason_for_path(
             }
         }
     }
-    None
+    let files: Vec<&[TokenView<'_>]> = token_lists.iter().map(|(_, t)| t.as_slice()).collect();
+    tokens_borrow_in_callback(&files).map(|k| (token_lists[k].0.clone(), CALLBACK_BORROW))
 }
 
 fn collect_manifest_package(
@@ -2054,6 +2376,80 @@ fn main() {
             "// Vector[Int, N + 1]\nfn main() { let s = \"Vector[Int, 1 + 1] where N >= 1\" }",
         ] {
             assert_eq!(lexical_requires_stage2(src), None, "{src}");
+        }
+    }
+
+    #[test]
+    fn callback_borrows_need_stage2_and_plain_closures_do_not() {
+        const HANDLES: &str = "affine struct Fd { id: Int }\nfn open(n: Int) -> Fd { Fd { id: n } }\nfn shut(f: Fd) -> Int { f.id }\nfn with(n: Int, local f: fn(Int) -> Int) -> Int { f(n) }\n";
+        let reason = |body: &str| {
+            stage_a_requires_stage2_source(&format!("{HANDLES}fn main() {{\n{body}\n}}\n"))
+        };
+        for body in [
+            "let fd = open(1)\n  let n = with(2, fn(x) { x + fd.id })\n  let _ = shut(fd)",
+            "let fd = open(1)\n  let n = { use x <- with(2)\n x + fd.id }\n  let _ = shut(fd)",
+            "let fd = open(1)\n  let other = fd\n  let n = with(2, fn(x) { x + other.id })",
+        ] {
+            assert_eq!(reason(body), Some(CALLBACK_BORROW), "{body}");
+        }
+        for body in [
+            "let fd = open(1)\n  let n = with(2, fn(x) { x + 1 })\n  let _ = shut(fd)",
+            "let fd = open(1)\n  let n = with(shut(fd), fn(x) { x + 1 })",
+            // A parameter or a pattern of `use` hides the handle.
+            "let fd = open(1)\n  let _ = shut(fd)\n  let n = with(2, fn(fd) { fd + 1 })",
+            "let fd = open(1)\n  let _ = shut(fd)\n  use fd <- with(2)\n  fd + 1",
+            // Only the text of a string mentions it.
+            "let fd = open(1)\n  let _ = shut(fd)\n  let n = with(2, fn(x) { \"fd.id\".len() })",
+        ] {
+            assert_eq!(reason(body), None, "{body}");
+        }
+
+        // The declarations and the borrow can be in different modules.
+        let package_reason = |sources: &[(String, String)]| {
+            stage0_only_reason_for_sources(sources, Guidance::Syntax)
+        };
+        let package = |body: &str| {
+            [
+                (
+                    "handles",
+                    HANDLES
+                        .replace("affine", "pub affine")
+                        .replace("fn ", "pub fn "),
+                ),
+                (
+                    "main",
+                    format!("import handles\nfn main() {{\n{body}\n}}\n"),
+                ),
+            ]
+            .map(|(name, text)| (name.to_owned(), text))
+        };
+        assert_eq!(
+            package_reason(&package(
+                "let fd = handles.open(1)\n let _ = handles.with(2, fn(x) { x + fd.id })"
+            )),
+            Some(CALLBACK_BORROW)
+        );
+        assert_eq!(
+            package_reason(&package(
+                "let fd = handles.open(1)\n let _ = handles.with(2, fn(x) { x })"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn once_is_a_word_only_after_local_in_a_callback_parameter() {
+        assert_eq!(
+            stage_a_requires_stage2_source(
+                "fn with(local once f: fn() -> Int) -> Int { f() }\nfn main() {}\n"
+            ),
+            Some("local once callback")
+        );
+        for source in [
+            "fn with(local once: Array[Int]) -> Int { once.len() }\nfn main() {}\n",
+            "fn main() { let once = 1\n  let linear = once + 1\n  () }\n",
+        ] {
+            assert_eq!(stage_a_requires_stage2_source(source), None, "{source}");
         }
     }
 

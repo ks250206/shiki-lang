@@ -729,7 +729,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-T009" | "SHK-T010" => "Check tensor shape, precision and physical dimensions.",
         "SHK-T011" => "Check the field types accepted by this codec.",
         "SHK-T012" => "Use the checked constructor to enforce the record invariant.",
-        "SHK-T013" => "An affine value can only be moved once.",
+        "SHK-T013" => {
+            "An affine value can only be moved once. A linear value must be consumed exactly once on every path: pass it to its owner, destructure it, or schedule it with `defer`."
+        }
         "SHK-T014" => {
             "A @no_alloc function or one of its callees may allocate. Read the noted operation or call chain."
         }
@@ -1816,7 +1818,15 @@ fn apply_lint_config(found: &mut [Finding], config: &package::LintConfig) {
 
 #[cfg(not(target_family = "wasm"))]
 fn stage2_lint_supported_reason(message: &str) -> bool {
-    message.contains("affine struct with invariant") || message.contains("local affine borrow")
+    [
+        "affine struct with invariant",
+        "local affine borrow",
+        "linear type declaration",
+        "local once callback",
+        "non-escaping callback borrow",
+    ]
+    .iter()
+    .any(|reason| message.contains(reason))
 }
 
 #[cfg(not(target_family = "wasm"))]

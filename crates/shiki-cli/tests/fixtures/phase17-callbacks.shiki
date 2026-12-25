@@ -1,0 +1,64 @@
+linear struct Tok { name: String }
+affine struct Fd { path: String, tags: Array[String] }
+
+fn tok(n: Int) -> Tok { Tok { name: f"tok-{n}" } }
+fn close(t: Tok) -> String {
+  let Tok { name } = t;
+  name
+}
+fn peek(local t: Tok, n: Int) -> String { f"{t.name}/{n}" }
+
+impl Fd {
+  fn each(local self: Self, local f: fn(String) -> Unit effects { Console }) -> Int effects { Console } {
+    for t in self.tags { f(t) }
+    self.tags.len()
+  }
+}
+
+fn give(local once f: fn(Int) -> Result[String, String]) -> Result[String, String] { f(3) }
+fn bare(local f: fn(Int) -> String) -> String { f(1) + f(2) }
+fn mixed(n: Int, local f: fn(Int) -> String, m: Int) -> String { f(n) + f(m) }
+fn nest(local once f: fn() -> String) -> String { f() }
+
+fn guarded(n: Int) -> Result[String, String] {
+  let t = tok(n)
+  defer {
+    let _ = close(t)
+  }
+  let r = {
+    use k <- give()?
+    if k > n { Ok(peek(t, k)) } else { Err("small") }
+  }
+  Ok(r)
+}
+
+fn main() effects { Console } {
+  println(guarded(1))
+  println(guarded(9))
+  let t = tok(5)
+  println({
+    use x <- bare
+    peek(t, x)
+  })
+  println(mixed(m: 8, n: 7, f: fn(x) { peek(t, x) }))
+  println({
+    use <- nest()
+    use <- nest()
+    close(t) + "!"
+  })
+  let fd = Fd { path: "/tmp/x", tags: ["a", "b"] }
+  let n = {
+    use tag <- fd.each()
+    println(f"{fd.path}:{tag}")
+  }
+  println(n)
+  let many = tok(0)
+  let mut total = 0
+  for i in 0..<20000 {
+    total += { use x < -bare;
+      peek(many, x + i)
+    }.len()
+  }
+  println(total)
+  println(close(many))
+}

@@ -135,3 +135,75 @@ The example prints only `Int`s, so it also runs with `--pipeline core`, which ru
 ## Discarded `Result` Warning (`SHK-W011`)
 
 Silently discarding a `Result[T, E]` returned from an effectful call or user-defined function emits a Stage 2 lint warning **`SHK-W011`** (`unused_result`), aligned with `SHK-T015` for pure expressions. Handle the `Result` with `?`, `match`, or a binding, explicitly discard it with `let _ = ...` (or a `Unit`-returning helper such as `ignore(...)`), or suppress a specific statement with `// shiki-allow SHK-W011 <reason>` (or `[lint]` severity settings in `shiki.toml`). See [ADR 0401](https://github.com/ks250206/shiki-lang/blob/main/specification/0401-affine-invariant-local-borrow-result-lint.md).
+
+## `linear` Types: Cleanup You Cannot Forget (Stage 2)
+
+An `affine` value can be dropped without being used. A `linear struct` or `linear enum` value must be consumed exactly once on every path, so a forgotten commit or a handle that is never closed is a type error:
+
+```shiki stage2
+linear struct Tx { id: Int }
+
+fn begin(id: Int) -> Tx { Tx { id } }
+fn finish(tx: Tx) -> Unit effects { Console } {
+  let Tx { id } = tx
+  println(f"finish {id}")
+}
+fn rollback(tx: Tx) -> Unit effects { Console } {
+  let Tx { id } = tx
+  println(f"rollback {id}")
+}
+fn commit(tx: Tx) -> Int effects { Console } {
+  let Tx { id } = tx
+  println(f"commit {id}")
+  id
+}
+fn step(n: Int) -> Result[Int, String] {
+  if n > 0 { Ok(n) } else { Err("step failed") }
+}
+
+fn always(n: Int) -> Result[Int, String] effects { Console } {
+  let tx = begin(1)
+  defer { finish(tx) }
+  let a = step(n)?
+  Ok(a + tx.id)
+}
+
+fn transaction(n: Int) -> Result[Int, String] effects { Console } {
+  let tx = begin(2)
+  errdefer { rollback(tx) }
+  let _ = step(n)?
+  Ok(commit(tx))
+}
+
+fn main() effects { Console } {
+  println(always(1))
+  println(always(0))
+  println(transaction(1))
+  println(transaction(0))
+}
+```
+```text title="Output"
+finish 1
+Ok(2)
+finish 1
+Err("step failed")
+commit 2
+Ok(2)
+rollback 2
+Err("step failed")
+```
+
+The checker follows each exit and counts cleanups together with the body. `defer` consumes on every exit; `errdefer` consumes only when the exit is an `Err` or a failing `?`. In `transaction`, only `commit` consumes `tx` on success and only `rollback` on failure. These are all rejected with `SHK-T013`:
+
+- dropping a value: leaving the scope, `let _ = tx`, `begin(1);`, a `_` arm in `match`, or assigning over an unconsumed `let mut`
+- consuming in only one branch, or leaving with `?`, `return`, `break` or `continue` before the value is consumed
+- consuming only in `errdefer` when the function can return `Ok`
+- consuming twice: in `defer` and again in the body, or in both `defer` and `errdefer`
+
+Some details to know:
+
+- Destructuring (`let Tx { id } = tx`, or `match`) is what finally consumes a value. Reading `tx.id` does not.
+- An `affine struct`, tuple, `Option` or `Result` that contains a `linear` value is itself linear. A plain `struct` cannot hold one.
+- After `errdefer { rollback(tx) }`, a block cannot end with a `commit(tx)` that returns a `Result`: if it returned an `Err`, `rollback` would consume `tx` a second time. When a commit can fail, handle the earlier failures with `match` and call `rollback(tx)` there instead of using `errdefer`.
+- This version does not guarantee consumption when an async task is cancelled or a trap such as `panic` cuts the function short.
+- Stage 0-only builds stop with `SHK-B002`. See [ADR 0405](https://github.com/ks250206/shiki-lang/blob/main/specification/0405-linear-types-and-non-escaping-use-borrow.md).

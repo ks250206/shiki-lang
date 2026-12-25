@@ -108,7 +108,7 @@ impl Gen {
     let mut params: Array[Param] = []
     for (label, ty) in inputs {
       g = g.at(ty).at("type " + ty)
-      params = params.push(Param { name: name(label, g.pos(ty)), annotation: Some(g.ty(ty)), borrowed: false, mutable: false, default_value: None })
+      params = params.push(Param { name: name(label, g.pos(ty)), annotation: Some(g.ty(ty)), borrowed: false, once: false, mutable: false, default_value: None })
     }
     g = g.at("type " + result)
     if result == g.result_type() { g = g.at("type " + g.me()) }

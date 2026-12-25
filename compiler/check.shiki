@@ -508,6 +508,73 @@ fn local_affine_borrow_aliasing_and_scope() {
   assert check_package([("@", bad_async)]).unwrap_err().code == "SHK-T016"
 }
 
+// The linear rules of ADR 0405; tests/fixtures/phase17-linear.txt has them all.
+fn linear_verdict(body: String) -> String {
+  let base = "linear struct Tok { id: Int }\nfn close(t: Tok) -> Int { let Tok { id } = t; id }\nfn step(n: Int) -> Result[Int, String] { if n > 0 { Ok(n) } else { Err(\"bad\") } }\nfn any(local f: fn() -> Int) -> Int { f() }\nfn one(local once f: fn() -> Int) -> Int { f() }\nfn keep(f: fn() -> Int) -> Int { f() }\n"
+  match check_package([("@", base + "fn run(c: Bool) -> Result[Int, String] {\n  let t = Tok { id: 1 }\n" + body + "\n}\nfn main() {}\n")]) {
+    Ok(_) => "",
+    Err(p) => p.message,
+  }
+}
+
+@test
+fn linear_values_are_consumed_once_on_every_exit() {
+  for body in [
+    "Ok(close(t))",
+    "defer { let _ = close(t) }\n let a = step(1)?\n Ok(a + t.id)",
+    "errdefer { let _ = close(t) }\n let a = step(1)?\n Ok(close(t) + a)",
+    "if c { return Ok(close(t)) }\n let n = close(t)\n step(n)",
+    "for i in 0..<3 { let u = Tok { id: i }\n defer { let _ = close(u) }\n if c { break } }\n Ok(close(t))",
+  ] {
+    assert linear_verdict(body) == ""
+  }
+  for (body, expected) in [
+    ("Ok(1)", "'t' is not consumed when its scope ends"),
+    ("let _ = t\n Ok(1)", "`_` would drop"),
+    ("Tok { id: 2 }\n Ok(close(t))", "this statement drops"),
+    ("let a = step(1)?\n Ok(close(t) + a)", "not consumed before `?`"),
+    ("if c { return Ok(1) }\n Ok(close(t))", "not consumed before `return`"),
+    ("if c { let _ = close(t) }\n Ok(1)", "on only some of the paths through this `if`"),
+    ("errdefer { let _ = close(t) }\n Ok(1)", "`errdefer` runs only for an `Err`"),
+    ("defer { if c { let _ = close(t) } }\n Ok(1)", "on only some of the paths"),
+    ("defer { let _ = close(t) }\n Ok(close(t))", "consumed twice"),
+    ("defer { let _ = close(t) }\n errdefer { let _ = close(t) }\n Ok(1)", "consumed twice"),
+    ("errdefer { let _ = close(t) }\n let n = close(t)\n step(n)", "the value here can be an `Err`"),
+  ] {
+    assert linear_verdict(body).contains(expected)
+  }
+}
+
+@test
+fn callbacks_borrow_or_consume_outer_handles_by_contract() {
+  for body in [
+    "let n = any(fn() { t.id })\n Ok(close(t) + n)",
+    "let n = { use <- any()\n t.id }\n Ok(close(t) + n)",
+    "Ok(one(fn() { close(t) }))",
+    "let n = { use <- one()\n close(t) }\n Ok(n)",
+  ] {
+    assert linear_verdict(body) == ""
+  }
+  for (body, expected) in [
+    ("Ok(any(fn() { close(t) }))", "can run more than once or never"),
+    ("Ok(keep(fn() { close(t) }))", "closures cannot capture handles"),
+    ("let n = one(fn() { close(t) })\n Ok(close(t) + n)", "already moved"),
+    ("let n = one(fn() { t.id })\n Ok(n)", "'t' is not consumed"),
+  ] {
+    assert linear_verdict(body).contains(expected)
+  }
+  for (body, expected) in [
+    ("f() + f()", "it was already called"),
+    ("0", "it is not called"),
+    ("let g = f\n g()", "used as a value"),
+  ] {
+    let source = "fn one(local once f: fn() -> Int) -> Int { " + body + " }\nfn main() {}\n"
+    let problem = check_package([("@", source)]).unwrap_err()
+    assert problem.code == "SHK-T016"
+    assert problem.message.contains(expected)
+  }
+}
+
 @test
 fn stage2_emits_result_discard_warning() {
   let src = "fn pure_res(x: Int) -> Result[Int, String] { Ok(x) }\nfn eff_res(x: Int) -> Result[Unit, String] effects { Console } { println(x); Ok(()) }\nfn f() effects { Console } {\n  pure_res(1)\n  eff_res(2)\n  let _ = pure_res(3)\n  let _ = eff_res(4)\n}\n"

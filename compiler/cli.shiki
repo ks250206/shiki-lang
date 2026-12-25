@@ -208,7 +208,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         parsed = parsed.insert(canonical, tree)
         let paths = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
         let host = requires_host(tree)
-        let s2 = if lex_s2 != "" { lex_s2 } else { stage2_req.program_reason(tree) }
+        let s2 = stage2_req.module_reason(source, Some(tree))
         let dyn_decl = stage2_req.has_dynamic_decls(tree)
         if host { host_syntax = true }
         if s2 != "" && stage2_reason == "" { stage2_reason = s2 }
