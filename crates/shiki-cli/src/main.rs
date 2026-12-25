@@ -2999,11 +2999,15 @@ fn gather_analysis_modules(
         .rev()
         .map(|name| (0, name.clone()))
         .collect();
-    let mut package = 0;
+    let mut scan_idx = 0usize;
+    let mut packages = vec![0usize];
     loop {
-        let text = &inputs.last().unwrap().2;
-        if let Ok(imports) = crate::imports::parse_imports(text) {
-            pending.extend(imports.into_iter().rev().map(|i| (package, i.path)));
+        while scan_idx < inputs.len() {
+            let pkg = packages[scan_idx];
+            if let Ok(imports) = crate::imports::parse_imports(&inputs[scan_idx].2) {
+                pending.extend(imports.into_iter().rev().map(|i| (pkg, i.path)));
+            }
+            scan_idx += 1;
         }
         let Some((id, name, module)) =
             std::iter::from_fn(|| pending.pop()).find_map(|(from, name)| {
@@ -3024,8 +3028,15 @@ fn gather_analysis_modules(
             continue;
         }
         let path = project.module_file(id, &module);
-        let content = project.read_module(id, &module, || fs::read_to_string(&path));
-        let Ok(content) = content else { break };
+        let content = if module.starts_with("std.")
+            && !path.is_file()
+            && let Some(patched) = shiki_compiler::compiler_host::provider_source(&module)
+        {
+            Ok(patched.to_owned())
+        } else {
+            project.read_module(id, &module, || fs::read_to_string(&path))
+        };
+        let Ok(content) = content else { continue };
         let key = if id == 0 || name.starts_with("std.") {
             name
         } else {
@@ -3033,7 +3044,7 @@ fn gather_analysis_modules(
         };
         modules.insert((id, module), inputs.len());
         inputs.push((key, path.display().to_string(), content));
-        package = id;
+        packages.push(id);
     }
     inputs
         .into_iter()

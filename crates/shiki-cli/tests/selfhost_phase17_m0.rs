@@ -571,8 +571,6 @@ fn requires_stage2_unmigrated_subcommands_fail_closed() {
     .unwrap();
 
     for (cmd_name, args) in [
-        ("lint", &["lint", "main.shiki"][..]),
-        ("doc", &["doc", "main.shiki"][..]),
         ("debug", &["debug", "main.shiki"][..]),
         ("profile", &["profile", "main.shiki"][..]),
         ("fuzz", &["fuzz", "main.shiki"][..]),
@@ -590,6 +588,27 @@ fn requires_stage2_unmigrated_subcommands_fail_closed() {
             "{cmd_name}: expected SHK-B001 Stage 2 unsupported diagnostic, got: {stderr}"
         );
     }
+
+    // #733 (ADR 0407): `shiki lint` and `shiki doc` are migrated to Stage 2 and
+    // succeed cleanly on `requires_stage2` packages (no SHK-B001 rejection).
+    let lint_out = run_stage2(dir.path(), &stage, &["lint", "main.shiki"]);
+    assert!(
+        lint_out.status.success(),
+        "migrated `shiki lint` failed on requires_stage2 package:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lint_out.stdout),
+        String::from_utf8_lossy(&lint_out.stderr)
+    );
+    let doc_out = run_stage2(
+        dir.path(),
+        &stage,
+        &["doc", "--format=json", "dynlib.shiki"],
+    );
+    assert!(
+        doc_out.status.success(),
+        "migrated `shiki doc` failed on requires_stage2 package:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&doc_out.stdout),
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
 
     // `mcp` over JSON-RPC stdio (`shiki_inspect` and `shiki_patch`)
     let mut child = shiki_cmd(dir.path(), stage.as_deref())
@@ -826,7 +845,8 @@ fn generic_trait_bounds_alignment_and_operator_bound_exclusion() {
     assert_eq!(String::from_utf8_lossy(&ok.stdout), "42\n");
 
     // Non-operator generic trait bound `X: Conv[T]` MUST be detected by BOTH
-    // Stage A and Stage B (refused by `--pipeline legacy`, `lint`, and Stage 0-only).
+    // Stage A and Stage B (refused by `--pipeline legacy`, unmigrated `debug`,
+    // and Stage 0-only; migrated `lint` runs cleanly in Stage 2 without SHK-B001).
     fs::write(
         dir.path().join("gen_bound.shiki"),
         "trait Conv[T] { fn conv(self: Self) -> T }\nfn convert[T, X: Conv[T]](x: X) -> T { x.conv() }\nfn main() {}\n",
@@ -834,7 +854,7 @@ fn generic_trait_bounds_alignment_and_operator_bound_exclusion() {
     .unwrap();
     for args in [
         &["run", "--pipeline", "legacy", "gen_bound.shiki"][..],
-        &["lint", "gen_bound.shiki"][..],
+        &["debug", "gen_bound.shiki"][..],
     ] {
         let out = run_stage2(dir.path(), &stage, args);
         assert!(!out.status.success(), "{args:?} must fail on X: Conv[T]");
@@ -844,6 +864,12 @@ fn generic_trait_bounds_alignment_and_operator_bound_exclusion() {
             "{args:?}: expected SHK-B001 generic trait bound, got: {stderr}"
         );
     }
+    let lint_gen = run_stage2(dir.path(), &stage, &["lint", "gen_bound.shiki"]);
+    let lint_err = String::from_utf8_lossy(&lint_gen.stderr);
+    assert!(
+        !lint_err.contains("SHK-B001") && lint_err.contains("SHK-W006"),
+        "migrated `shiki lint` should analyze X: Conv[T] in Stage 2 without SHK-B001, got: {lint_err}"
+    );
     let s0 = run_stage0(dir.path(), &["check", "gen_bound.shiki"]);
     assert!(!s0.status.success());
     let stderr = String::from_utf8_lossy(&s0.stderr);
@@ -1004,11 +1030,12 @@ fn sibling_tests_dir_and_transitive_path_deps_trigger_requires_stage2() {
         String::from_utf8_lossy(&legacy_dep.stderr)
     );
 
+    // #733 (ADR 0407): `shiki lint` succeeds on transitive Stage 2 path deps.
     let lint_dep = run_stage2(&root, &stage, &["lint", "."]);
-    assert!(!lint_dep.status.success());
     assert!(
-        String::from_utf8_lossy(&lint_dep.stderr).contains("SHK-B001"),
-        "{}",
+        lint_dep.status.success(),
+        "expected Stage 2 `shiki lint` to succeed on transitive path dep:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lint_dep.stdout),
         String::from_utf8_lossy(&lint_dep.stderr)
     );
 

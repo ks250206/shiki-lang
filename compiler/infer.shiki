@@ -7687,7 +7687,10 @@ fn discarded_result(st: St, id: Int, ty: Ty) -> St {
     _ => return st,
   }
   let e = st.arena[id]
-  if e.span.start >= 2147483648 || st.erased_body || st.contract {
+  if st.erased_body || st.contract {
+    return st
+  }
+  if e.span.start >= 2147483648 && (st.caller.contains("@") || st.caller.contains("$")) {
     return st
   }
   let shown = types.show(ty)

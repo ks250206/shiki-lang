@@ -24,8 +24,8 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki test [PATH] [--list] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--junit FILE] [--no-capture]` | [List and run Stage 2 tests with snapshots and JUnit XML](../../guide/tools/#run-stage-2-tests-in-ci). LCOV requires `--frontend stage0 --coverage-lcov FILE` |
 | `shiki run PATH --target jit` / `shiki test [PATH] --target jit` | [Compile in-process with Cranelift and run](#cranelift-jit); the whole program is checked first, and anything unsupported exits with `SHK-B001` before it runs |
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
-| `shiki lint [PATH] [--fix]` | Static lint checks (`SHK-W001`–`W011`) and auto-formatting |
-| `shiki doc [PATH] [--format json]` | Generate Markdown/JSON API documentation (`pub` items & associated constants) |
+| `shiki lint [PATH] [--fix]` | Stage 2 static lint checks (`SHK-W001`–`W011`, including Phase 17 syntax, `// shiki-allow`, `[lint]` severity) and safe auto-fixes (`--fix` refuses non-exact/synthetic/transformed spans instead of corrupting source) |
+| `shiki doc [PATH] [--format json]` | Stage 2 query-backed Markdown/JSON API documentation (`pub` items, traits, effects, `invariant`/`requires`/`ensures` contracts, re-exports & associated constants) |
 | `shiki repl` / `shiki lsp` / `shiki mcp` | Interactive REPL, Language Server, and Model Context Protocol server |
 | `shiki notebook FILE [serve \| --html \| --ipynb]` | Reactive notebook execution & export |
 | `shiki prove FILE` / `shiki kernel FILE` / `shiki model JSON` | SMT verification (Z3/cvc5), equality proof kernel, finite-state model checker |

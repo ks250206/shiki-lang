@@ -1,0 +1,897 @@
+//! Phase 17.1e end-to-end regression suite for Stage 2 `shiki lint` and
+//! `shiki doc` (ADR 0407, #733):
+//! - Single Stage 2-backed distribution CLI runs `shiki fmt --check`,
+//!   `shiki lint` (all rules `W001`–`W011`, `--fix`, `// shiki-allow`,
+//!   `[lint]` severity), and `shiki doc` (Markdown & JSON) cleanly on a
+//!   Phase 17 library package (`affine struct ... invariant`, `local` borrow,
+//!   `const N: Nat`, generic traits, `dyn Generic[Int]`, `pub effect`,
+//!   `pub import`, `f"..."`, array spread).
+//! - Explicit negative regression tests proving `shiki lint --fix` refuses
+//!   to corrupt synthetic/macro-expanded/transformed spans while safely
+//!   fixing exact authored spans in the same file.
+//! - Stage 0-only fail-closed `SHK-B002` enforcement on Phase 17 packages for
+//!   both `shiki lint` and `shiki doc`.
+//! - Edition 2026 backward compatibility and workspace `--workspace` coverage.
+#![cfg(not(target_family = "wasm"))]
+
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+fn stage2_bin() -> Option<Option<PathBuf>> {
+    let found = if cfg!(shiki_embedded_stage2) {
+        Some(None)
+    } else {
+        std::env::var_os("SHIKI_TEST_STAGE2")
+            .or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"))
+            .map(|s| Some(fs::canonicalize(s).expect("Stage 2 binary path")))
+    };
+    if found.is_none() && std::env::var_os("SHIKI_REQUIRE_STAGE2_TESTS").is_some() {
+        panic!("SHIKI_REQUIRE_STAGE2_TESTS is set but no Stage 2 binary is configured");
+    }
+    found
+}
+
+fn shiki_cmd(dir: &Path, stage2: Option<&Path>) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    cmd.current_dir(dir)
+        .env("SHIKI_CACHE_DIR", dir.join("cache"));
+    for name in [
+        "SHIKI_NO_CACHE",
+        "SHIKI_FRONTEND",
+        "SHIKI_PIPELINE",
+        "SHIKI_PIPELINE_TRACE",
+        "SHIKI_STAGE2_BIN",
+        "SHIKI_STAGE2_HANDOFF",
+        "SHIKI_STAGE2_OFFLINE",
+        "SHIKI_STAGE2_REGISTRY",
+        "SHIKI_TEST_FORCE_LEGACY_FALLBACK",
+        "SHIKI_REGISTRY",
+    ] {
+        cmd.env_remove(name);
+    }
+    if let Some(bin) = stage2 {
+        cmd.env("SHIKI_STAGE2_BIN", bin);
+    }
+    cmd
+}
+
+fn run_stage2(dir: &Path, stage: &Option<PathBuf>, args: &[&str]) -> Output {
+    shiki_cmd(dir, stage.as_deref())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn run_stage0(dir: &Path, args: &[&str]) -> Output {
+    let mut cmd = shiki_cmd(dir, None);
+    cmd.env("SHIKI_FRONTEND", "stage0").args(args);
+    cmd.output().unwrap()
+}
+
+fn write_pkg(root: &Path, manifest: &str, files: &[(&str, &str)]) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("shiki.toml"), manifest).unwrap();
+    for (rel, body) in files {
+        let dest = root.join("src").join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(dest, body).unwrap();
+    }
+}
+
+const PHASE17_SESSION_MOD: &str = r#"module session
+
+/// An affine session with a checked invariant.
+pub affine struct Session {
+  pub id: Int,
+  secret: Int,
+  invariant id > 0,
+}
+
+/// Borrow a session without moving it.
+pub fn peek(local s: Session) -> Int
+  ensures result > 0
+{
+  s.id
+}
+
+/// Close and consume a session.
+pub fn close(s: Session) -> Int {
+  s.id + s.secret
+}
+"#;
+
+const PHASE17_TRAITS_MOD: &str = r#"module traits
+
+/// Base generic trait.
+pub trait Base[T] {
+  fn base(self: Self, v: T) -> T
+}
+
+/// Generic display trait.
+pub trait Show[T] {
+  fn show(self: Self) -> T
+}
+
+/// Boxed integer implementing Base[Int] and Show[Int].
+pub struct Boxed {
+  pub n: Int,
+}
+
+impl Base[Int] for Boxed {
+  fn base(self: Self, v: Int) -> Int {
+    self.n + v
+  }
+}
+
+impl Show[Int] for Boxed {
+  fn show(self: Self) -> Int {
+    self.n
+  }
+}
+
+/// Format a boxed value with string interpolation and array spread.
+pub fn render_boxed(b: Boxed) -> String effects { Console } {
+  let items = [1, ..[2, 3]]
+  let label = f"val={b.base(items.len())}:{b.show()}"
+  println(label)
+  label
+}
+"#;
+
+const PHASE17_LIB_MOD: &str = r#"module lib
+
+pub import session.{Session}
+pub import traits.{Show}
+import traits.{Boxed, render_boxed}
+
+/// Audit logging effect.
+pub effect Audit(tag: String) -> Unit
+
+/// Return the vector unchanged.
+pub fn vec_id[const N: Nat](v: Vector[Int, N]) -> Vector[Int, N] {
+  v
+}
+
+/// Render and log via Console.
+pub fn render(n: Int) -> String effects { Console } {
+  render_boxed(Boxed { n })
+}
+"#;
+
+#[test]
+fn phase17_library_package_end_to_end_fmt_lint_and_doc() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 Phase 17 lint/doc e2e test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("p17lib");
+    write_pkg(
+        &pkg,
+        "[package]\nname = \"p17lib\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        &[
+            ("lib.shiki", PHASE17_LIB_MOD),
+            ("session.shiki", PHASE17_SESSION_MOD),
+            ("traits.shiki", PHASE17_TRAITS_MOD),
+        ],
+    );
+
+    // Canonicalize formatting first so `fmt --check` and `lint` agree across formatter versions.
+    let fmt_write = run_stage2(&pkg, &stage, &["fmt", "."]);
+    assert!(
+        fmt_write.status.success(),
+        "shiki fmt failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&fmt_write.stdout),
+        String::from_utf8_lossy(&fmt_write.stderr)
+    );
+
+    // 1. `shiki fmt --check` passes cleanly on Phase 17 library package.
+    let fmt_check = run_stage2(&pkg, &stage, &["fmt", "--check", "."]);
+    assert!(
+        fmt_check.status.success(),
+        "shiki fmt --check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&fmt_check.stdout),
+        String::from_utf8_lossy(&fmt_check.stderr)
+    );
+
+    // 2. `shiki lint` passes cleanly with 0 warnings (no SHK-B001 rejection).
+    let lint_out = run_stage2(&pkg, &stage, &["lint", "--format", "json", "."]);
+    assert!(
+        lint_out.status.success(),
+        "shiki lint failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lint_out.stdout),
+        String::from_utf8_lossy(&lint_out.stderr)
+    );
+    let lint_json: Value = serde_json::from_slice(&lint_out.stdout).unwrap();
+    let files = lint_json["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{lint_json}");
+    for f in files {
+        assert_eq!(
+            f["diagnostics"].as_array().unwrap().len(),
+            0,
+            "unexpected lint diagnostics in {f}"
+        );
+    }
+
+    // 3. `shiki doc --format json` extracts Phase 17 public items, invariants, contracts, effects, traits, and re-exports.
+    let doc_json_out = run_stage2(&pkg, &stage, &["doc", "--format", "json", "."]);
+    assert!(
+        doc_json_out.status.success(),
+        "shiki doc --format json failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&doc_json_out.stdout),
+        String::from_utf8_lossy(&doc_json_out.stderr)
+    );
+    let doc_json: Value = serde_json::from_slice(&doc_json_out.stdout).unwrap();
+    assert_eq!(doc_json["schemaVersion"], 1);
+
+    let types = doc_json["types"].as_array().unwrap();
+    let session_ty = types
+        .iter()
+        .find(|t| t["name"] == "session.Session")
+        .unwrap_or_else(|| panic!("missing session.Session in {doc_json}"));
+    assert_eq!(session_ty["kind"], "struct");
+    assert_eq!(
+        session_ty["documentation"],
+        "An affine session with a checked invariant."
+    );
+    assert!(
+        session_ty["signature"]
+            .as_str()
+            .unwrap()
+            .contains("/* private fields */"),
+        "{session_ty}"
+    );
+    assert!(
+        !session_ty["signature"].as_str().unwrap().contains("secret"),
+        "private field leaked into doc signature: {session_ty}"
+    );
+    assert_eq!(
+        session_ty["invariants"],
+        serde_json::json!(["id > 0"]),
+        "{session_ty}"
+    );
+
+    let show_ty = types
+        .iter()
+        .find(|t| t["name"] == "traits.Show")
+        .unwrap_or_else(|| panic!("missing traits.Show generic trait in {doc_json}"));
+    assert_eq!(show_ty["kind"], "trait");
+    assert_eq!(show_ty["documentation"], "Generic display trait.");
+
+    let audit_ty = types
+        .iter()
+        .find(|t| t["name"] == "lib.Audit")
+        .unwrap_or_else(|| panic!("missing lib.Audit effect in {doc_json}"));
+    assert_eq!(audit_ty["kind"], "effect");
+
+    let funcs = doc_json["functions"].as_array().unwrap();
+    let peek_fn = funcs
+        .iter()
+        .find(|f| f["name"] == "session.peek")
+        .unwrap_or_else(|| panic!("missing session.peek in {doc_json}"));
+    assert_eq!(peek_fn["status"], "typed");
+    assert_eq!(peek_fn["ensures"], serde_json::json!(["result > 0"]));
+    assert!(
+        peek_fn["signature"]
+            .as_str()
+            .unwrap()
+            .contains("local s: Session"),
+        "{peek_fn}"
+    );
+
+    let vec_id_fn = funcs
+        .iter()
+        .find(|f| f["name"] == "lib.vec_id")
+        .unwrap_or_else(|| panic!("missing lib.vec_id in {doc_json}"));
+    assert!(
+        vec_id_fn["signature"]
+            .as_str()
+            .unwrap()
+            .contains("const N: Nat"),
+        "{vec_id_fn}"
+    );
+
+    let render_fn = funcs
+        .iter()
+        .find(|f| f["name"] == "lib.render")
+        .unwrap_or_else(|| panic!("missing lib.render in {doc_json}"));
+    assert_eq!(render_fn["effects"], serde_json::json!(["Console"]));
+
+    let reexports = doc_json["reexports"].as_array().unwrap();
+    assert!(
+        reexports
+            .iter()
+            .any(|r| r["name"] == "lib.Session" && r["declaredIn"] == "session"),
+        "expected lib.Session re-export: {reexports:?}"
+    );
+    assert!(
+        reexports
+            .iter()
+            .any(|r| r["name"] == "lib.Show" && r["declaredIn"] == "traits"),
+        "expected lib.Show re-export: {reexports:?}"
+    );
+
+    // 4. `shiki doc` Markdown output covers modules, invariants, contracts, traits, effects, and re-exports.
+    let doc_md_out = run_stage2(&pkg, &stage, &["doc", "."]);
+    assert!(
+        doc_md_out.status.success(),
+        "shiki doc Markdown failed:\nstderr={}",
+        String::from_utf8_lossy(&doc_md_out.stderr)
+    );
+    let md = String::from_utf8(doc_md_out.stdout).unwrap();
+    for needle in [
+        "# Shiki API",
+        "# Module `lib`",
+        "# Module `session`",
+        "# Module `traits`",
+        "## `session.Session`",
+        "Invariant  `id > 0`",
+        "## `session.peek`",
+        "Status  `typed`",
+        "## `traits.Show`",
+        "## `lib.vec_id`",
+        "## `lib.Audit`",
+        "Re-exported from `session`.",
+    ] {
+        assert!(md.contains(needle), "missing {needle:?} in Markdown:\n{md}");
+    }
+    assert!(
+        !md.contains("secret: Int"),
+        "private field leaked into Markdown:\n{md}"
+    );
+
+    // 5. Generic supertrait + `dyn Generic[Int]` also passes Stage 2 `shiki lint` and `shiki doc`.
+    let dyn_file = dir.path().join("dyn_generic.shiki");
+    fs::write(
+        &dyn_file,
+        "/// Base generic trait.\npub trait Base[T] {\n  fn base(self: Self, v: T) -> T\n}\n\n/// Generic subtrait.\npub trait Show[T]: Base[T] {\n  fn show(self: Self) -> T\n}\n\npub struct Boxed {\n  pub n: Int,\n}\n\nimpl Base[Int] for Boxed {\n  fn base(self: Self, v: Int) -> Int {\n    self.n + v\n  }\n}\n\nimpl Show[Int] for Boxed {\n  fn show(self: Self) -> Int {\n    self.n\n  }\n}\n\npub fn use_dyn(s: dyn Show[Int]) -> Int {\n  let b: dyn Base[Int] = s\n  b.base(1)\n}\n",
+    )
+    .unwrap();
+    let dyn_lint = run_stage2(dir.path(), &stage, &["lint", dyn_file.to_str().unwrap()]);
+    assert!(
+        dyn_lint.status.success(),
+        "shiki lint failed on dyn Generic[Int]:\n{}",
+        String::from_utf8_lossy(&dyn_lint.stderr)
+    );
+    let dyn_doc = run_stage2(
+        dir.path(),
+        &stage,
+        &["doc", "--format", "json", dyn_file.to_str().unwrap()],
+    );
+    assert!(
+        dyn_doc.status.success(),
+        "shiki doc failed on dyn Generic[Int]:\n{}",
+        String::from_utf8_lossy(&dyn_doc.stderr)
+    );
+    let dyn_doc_json: Value = serde_json::from_slice(&dyn_doc.stdout).unwrap();
+    let dyn_types = dyn_doc_json["types"].as_array().unwrap();
+    assert!(
+        dyn_types
+            .iter()
+            .any(|t| t["name"] == "Show" && t["kind"] == "trait"),
+        "expected Show trait in dyn Generic[Int] doc: {dyn_doc_json}"
+    );
+    let use_dyn_fn = dyn_doc_json["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "use_dyn")
+        .unwrap();
+    assert!(
+        use_dyn_fn["type"]
+            .as_str()
+            .unwrap()
+            .contains("dyn Show[Int]")
+            && !use_dyn_fn["type"]
+                .as_str()
+                .unwrap()
+                .contains("ShikiObjectInstance"),
+        "expected restored dyn Show[Int] type in doc JSON: {use_dyn_fn}"
+    );
+}
+
+#[test]
+fn stage2_lint_all_rules_suppression_config_and_valid_fix() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 lint rules test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("rules_pkg");
+    write_pkg(
+        &pkg,
+        "[package]\nname = \"rules_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[lint]\nSHK-W002 = \"allow\"\nunused_mut = \"warn\"\nunused_result = \"deny\"\n",
+        &[(
+            "main.shiki",
+            r#"import std.math
+
+affine struct Handle {
+  id: Int,
+  invariant id > 0,
+}
+
+fn dead_private() -> Int {
+  1
+}
+
+fn make_res(n: Int) -> Result[Int, String] {
+  Ok(n)
+}
+
+// shiki-allow SHK-W001 kept for ABI stability
+pub fn allowed_param(local h: Handle, kept: Int) -> Int {
+  h.id
+}
+
+pub fn check_rules(x: Int, unused_p: Int) -> Int {
+  let unused_v = 10
+  let mut never_mut = 20
+  let _ = never_mut
+  let msg = f"x={x}"
+  let _ = msg
+  make_res(1)
+  // shiki-allow SHK-W011 intentionally discarded
+  make_res(2)
+  return x
+  let dead = 3
+  dead
+}
+
+pub fn match_u8(v: U8) -> Int {
+  match v {
+    0..=255 => 1,
+    _ => 2,
+  }
+}
+
+pub fn bad_groups(xs: Array[(Int, Int)]) -> Map[Int, Array[(Int, Int)]] {
+  xs.iter().group_by_key(fn(p: (Int, Int)) { p.0 }).iter().to_map()
+}
+
+fn main() {
+  let _ = check_rules(1, 2)
+  let _ = match_u8(1)
+  let _ = bad_groups([(1, 2)])
+}
+// shiki-allow SHK-W003
+"#,
+        )],
+    );
+
+    let out = run_stage2(&pkg, &stage, &["lint", "--format", "json", "."]);
+    assert!(
+        !out.status.success(),
+        "expected lint failure on unsuppressed warnings"
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let file_rep = &report["files"][0];
+    let diags = file_rep["diagnostics"].as_array().unwrap();
+    let codes: Vec<&str> = diags.iter().map(|d| d["code"].as_str().unwrap()).collect();
+    for expected in [
+        "SHK-W001", "SHK-W003", "SHK-W004", "SHK-W005", "SHK-W006", "SHK-W007", "SHK-W008",
+        "SHK-W009", "SHK-W010", "SHK-W011",
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "expected {expected} in Stage 2 lint diagnostics, got: {report}"
+        );
+    }
+    // Check [lint] severities: SHK-W004 -> warning, SHK-W011 -> error
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["code"] == "SHK-W004" && d["severity"] == "warning"),
+        "{diags:?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["code"] == "SHK-W011" && d["severity"] == "error"),
+        "{diags:?}"
+    );
+    // Check `// shiki-allow` suppressions (both function-anchored SHK-W001 and statement SHK-W011)
+    let supp = file_rep["suppressed"].as_array().unwrap();
+    assert!(
+        supp.iter()
+            .any(|s| s["code"] == "SHK-W001" && s["reason"] == "kept for ABI stability"),
+        "expected suppressed SHK-W001 via anchor: {supp:?}"
+    );
+    assert!(
+        supp.iter()
+            .any(|s| s["code"] == "SHK-W011" && s["reason"] == "intentionally discarded"),
+        "expected suppressed SHK-W011: {supp:?}"
+    );
+
+    // Valid `--fix` on a Phase 17 file with exact authored spans + multibyte UTF-8 + `dyn Show[Int]`.
+    let fix_pkg = dir.path().join("fix_pkg");
+    write_pkg(
+        &fix_pkg,
+        "[package]\nname = \"fix_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        &[(
+            "main.shiki",
+            "// 日本語コメント ✨\nimport std.math\n\ntrait Show[T] {\n  fn show(self: Self) -> T\n}\n\nstruct Boxed { n: Int }\n\nimpl Show[Int] for Boxed {\n  fn show(self: Self) -> Int { self.n }\n}\n\nfn work() -> Result[Int, String] {\n  Ok(1)\n}\n\npub fn run(s: dyn Show[Int], unused_p: Int) -> Int {\n  let unused_v = 1\n  let mut never = s.show()\n  work()\n  never\n}\n\nfn main() {\n  let _ = run(Boxed { n: 7 }, 0)\n}\n",
+        )],
+    );
+    let fix_out = run_stage2(&fix_pkg, &stage, &["lint", "--fix", "."]);
+    assert!(
+        fix_out.status.success(),
+        "shiki lint --fix failed on valid Phase 17 exact spans:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&fix_out.stdout),
+        String::from_utf8_lossy(&fix_out.stderr)
+    );
+    let fixed = fs::read_to_string(fix_pkg.join("src/main.shiki")).unwrap();
+    assert!(!fixed.contains("import std.math"), "{fixed}");
+    assert!(fixed.contains("_unused_p: Int"), "{fixed}");
+    assert!(fixed.contains("let _unused_v = 1"), "{fixed}");
+    assert!(!fixed.contains("let mut never"), "{fixed}");
+    assert!(fixed.contains("let _ = work()"), "{fixed}");
+    assert!(fixed.contains("日本語コメント ✨"), "{fixed}");
+    assert!(fixed.contains("dyn Show[Int]"), "{fixed}");
+    let recheck = run_stage2(&fix_pkg, &stage, &["lint", "."]);
+    assert!(
+        recheck.status.success(),
+        "re-lint after --fix failed:\n{}",
+        String::from_utf8_lossy(&recheck.stderr)
+    );
+}
+
+#[test]
+fn lint_fix_refuses_to_corrupt_synthetic_and_transformed_spans_while_fixing_exact_spans() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 --fix safety refusal test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case 1: Real Stage 2 transformed span from specialized generic supertrait
+    // default method (`trait Show[T]: Base[T]` specialized for `dyn Show[Int]`).
+    // `fallible()` inside the specialized trait default method produces a
+    // `spanOrigin: "transformed"` SHK-W011 warning; `--fix` MUST refuse to
+    // rewrite/corrupt it and leave the file byte-for-byte intact while emitting
+    // a clear refusal note!
+    let only_transformed = dir.path().join("only_transformed.shiki");
+    let only_transformed_src = r#"fn fallible() -> Result[Int, String] {
+  Ok(1)
+}
+
+trait Base[T] {
+  fn base(self: Self, v: T) -> T
+}
+
+trait Show[T]: Base[T] {
+  fn show(self: Self, v: T) -> T {
+    fallible()
+    v
+  }
+}
+
+struct Boxed {}
+
+impl Base[Int] for Boxed {
+  fn base(self: Self, v: Int) -> Int {
+    v
+  }
+}
+
+impl Show[Int] for Boxed {}
+
+fn main() {
+  let d: dyn Show[Int] = Boxed {}
+  let _ = d.show(7)
+}
+"#;
+    fs::write(&only_transformed, only_transformed_src).unwrap();
+    let fix_only = run_stage2(
+        dir.path(),
+        &stage,
+        &["lint", "--fix", only_transformed.to_str().unwrap()],
+    );
+    assert!(
+        !fix_only.status.success(),
+        "expected lint --fix to fail because unfixable transformed SHK-W011 remains"
+    );
+    assert_eq!(
+        fs::read_to_string(&only_transformed).unwrap(),
+        only_transformed_src,
+        "shiki lint --fix MUST NOT corrupt or alter a file with only transformed-span warnings"
+    );
+    let only_stderr = String::from_utf8_lossy(&fix_only.stderr);
+    assert!(
+        only_stderr.contains("SHK-W011")
+            && only_stderr.contains("lint-fix-skipped")
+            && only_stderr.contains("transformed"),
+        "expected explicit transformed-span refusal note on stderr, got:\n{only_stderr}"
+    );
+
+    // Case 2: Mixed file with BOTH a transformed generic-trait SHK-W011 AND an
+    // exact authored SHK-W003 (`let unused_exact = 99`). `--fix` MUST safely
+    // fix `_unused_exact` while refusing the transformed SHK-W011 and keeping
+    // the resulting file valid!
+    let mixed = dir.path().join("mixed_spans.shiki");
+    let mixed_src = r#"fn fallible() -> Result[Int, String] {
+  Ok(1)
+}
+
+trait Base[T] {
+  fn base(self: Self, v: T) -> T
+}
+
+trait Show[T]: Base[T] {
+  fn show(self: Self, v: T) -> T {
+    fallible()
+    v
+  }
+}
+
+struct Boxed {}
+
+impl Base[Int] for Boxed {
+  fn base(self: Self, v: Int) -> Int {
+    v
+  }
+}
+
+impl Show[Int] for Boxed {}
+
+fn main() {
+  let unused_exact = 99
+  let d: dyn Show[Int] = Boxed {}
+  let _ = d.show(7)
+}
+"#;
+    fs::write(&mixed, mixed_src).unwrap();
+    let fix_mixed = run_stage2(
+        dir.path(),
+        &stage,
+        &["lint", "--fix", "--format", "json", mixed.to_str().unwrap()],
+    );
+    assert!(
+        !fix_mixed.status.success(),
+        "expected non-zero exit while transformed SHK-W011 remains unfixed"
+    );
+    let after_mixed = fs::read_to_string(&mixed).unwrap();
+    assert!(
+        after_mixed.contains("let _unused_exact = 99"),
+        "exact authored SHK-W003 should have been safely fixed:\n{after_mixed}"
+    );
+    assert!(
+        after_mixed.contains("    fallible()\n"),
+        "transformed trait default body must NOT be rewritten:\n{after_mixed}"
+    );
+    let mixed_json: Value = serde_json::from_slice(&fix_mixed.stdout).unwrap();
+    let skipped = mixed_json["skippedFixes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected skippedFixes in JSON report: {mixed_json}"));
+    assert!(
+        skipped.iter().any(|s| {
+            s["code"] == "SHK-W011" && s["reason"].as_str().unwrap_or("").contains("transformed")
+        }),
+        "expected SHK-W011 transformed refusal in skippedFixes: {mixed_json}"
+    );
+    let check_after = run_stage2(dir.path(), &stage, &["check", mixed.to_str().unwrap()]);
+    assert!(
+        check_after.status.success(),
+        "file became invalid after lint --fix:\n{}",
+        String::from_utf8_lossy(&check_after.stderr)
+    );
+
+    // Case 3: Synthetic/macro-expanded span refusal end-to-end via CLI:
+    // Verify that even if Stage 2 emits a `spanOrigin: "synthetic"` fix
+    // pointing inside `let x = wrap!(42)` (which would corrupt it into
+    // `let x = let _ = wrap!(42)`), `shiki lint --fix` refuses it without
+    // modifying the file and reports `skippedFixes`!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let synth_dir = dir.path().join("synth_guard");
+        fs::create_dir_all(&synth_dir).unwrap();
+        let synth_file = synth_dir.join("macro_case.shiki");
+        let synth_src = "fn main() {\n  let x = wrap!(42)\n  let _ = x\n}\n";
+        fs::write(&synth_file, synth_src).unwrap();
+        let wrap_start = synth_src.find("wrap!(42)").unwrap();
+        let wrap_end = wrap_start + "wrap!(42)".len();
+        let mock_resp = serde_json::json!({
+            "schemaVersion": 1,
+            "documentVersion": 0,
+            "graphGeneration": 0,
+            "files": [{"file": 0, "key": "@", "path": synth_file.display().to_string()}],
+            "diagnostics": [{
+                "code": "SHK-W011",
+                "severity": "warning",
+                "message": "discarded Result from macro expansion",
+                "span": {"file": 0, "start": wrap_start, "end": wrap_end},
+                "spanOrigin": "synthetic",
+                "related": [],
+                "suggestedFixes": [{
+                    "title": "Bind discarded Result with 'let _ = ...'",
+                    "edits": [{
+                        "span": {"file": 0, "start": wrap_start, "end": wrap_start},
+                        "replacement": "let _ = "
+                    }]
+                }]
+            }],
+            "symbols": [],
+            "types": [],
+            "references": []
+        })
+        .to_string();
+        let mock_payload = synth_dir.join("mock_resp.json");
+        fs::write(&mock_payload, &mock_resp).unwrap();
+        let mock_bin = synth_dir.join("mock_stage2.sh");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"analysis\" ]; then\n  cp '{}' \"${{SHIKI_STAGE2_HANDOFF}}.diagnostics\"\n  exit 0\nfi\nif [ \"$1\" = \"format-host\" ]; then\n  cp '{}' \"${{SHIKI_STAGE2_HANDOFF}}.diagnostics\"\n  exit 0\nfi\nexit 1\n",
+            mock_payload.display(),
+            synth_file.display()
+        );
+        fs::write(&mock_bin, script).unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = shiki_cmd(&synth_dir, Some(&mock_bin))
+            .args(["lint", "--fix", "--format", "json", "macro_case.shiki"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(
+            fs::read_to_string(&synth_file).unwrap(),
+            synth_src,
+            "shiki lint --fix MUST refuse synthetic-span edit without corrupting `let x = wrap!(42)`"
+        );
+        let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let skipped = rep["skippedFixes"].as_array().unwrap();
+        assert!(
+            skipped.iter().any(|s| {
+                s["code"] == "SHK-W011" && s["reason"].as_str().unwrap_or("").contains("synthetic")
+            }),
+            "expected synthetic refusal in skippedFixes: {rep}"
+        );
+    }
+}
+
+#[test]
+fn stage0_only_fails_closed_with_shk_b002_on_phase17_lint_and_doc() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("p17_stage0");
+    write_pkg(
+        &pkg,
+        "[package]\nname = \"p17_stage0\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        &[
+            ("lib.shiki", PHASE17_LIB_MOD),
+            ("session.shiki", PHASE17_SESSION_MOD),
+            ("traits.shiki", PHASE17_TRAITS_MOD),
+        ],
+    );
+
+    for args in [
+        &["lint", "."][..],
+        &["lint", "--format", "json", "."][..],
+        &["doc", "."][..],
+        &["doc", "--format", "json", "."][..],
+    ] {
+        let out = run_stage0(&pkg, args);
+        assert!(
+            !out.status.success(),
+            "Stage 0-only `{args:?}` unexpectedly succeeded on Phase 17 package"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("SHK-B002") && stderr.contains("distributed Shiki CLI"),
+            "Stage 0-only `{args:?}` must fail closed with SHK-B002, got:\n{stderr}"
+        );
+    }
+
+    // Standalone `linear` declaration also fails closed with SHK-B002 on Stage 0-only lint & doc.
+    let linear_file = dir.path().join("linear_demo.shiki");
+    fs::write(&linear_file, "pub linear struct Ticket { id: Int }\n").unwrap();
+    for cmd in ["lint", "doc"] {
+        let out = run_stage0(dir.path(), &[cmd, linear_file.to_str().unwrap()]);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("SHK-B002"),
+            "Stage 0-only `{cmd}` on linear struct must emit SHK-B002, got:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn stage2_edition2026_compat_and_workspace_lint_doc() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 Edition 2026 / workspace lint+doc test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("shiki.toml"),
+        "[workspace]\nmembers = [\"ed2026\", \"p17\"]\n",
+    )
+    .unwrap();
+    write_pkg(
+        &ws.join("ed2026"),
+        "[package]\nname = \"ed2026\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        &[(
+            "lib.shiki",
+            "/// A point.\npub struct Point {\n  pub x: Int,\n  y: Int,\n}\n\n/// Shape enum.\npub enum Shape {\n  /// A rectangle.\n  Rect { w: Int, h: Int },\n  Empty,\n}\n\n/// Constant limit.\npub const LIMIT: Int = 10\n\n/// Add two numbers.\npub fn add(a: Int, b: Int) -> Int\n  requires a >= 0\n  ensures result >= b\n{\n  a + b\n}\n",
+        )],
+    );
+    write_pkg(
+        &ws.join("p17"),
+        "[package]\nname = \"p17\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        &[("lib.shiki", PHASE17_SESSION_MOD)],
+    );
+
+    // Format workspace members first.
+    let fmt_out = run_stage2(&ws, &stage, &["fmt", "--workspace"]);
+    assert!(
+        fmt_out.status.success(),
+        "workspace fmt failed: {}",
+        String::from_utf8_lossy(&fmt_out.stderr)
+    );
+
+    // `shiki lint --workspace --format json` succeeds across both Edition 2026 and Phase 17 members.
+    let ws_lint = run_stage2(&ws, &stage, &["lint", "--workspace", "--format", "json"]);
+    assert!(
+        ws_lint.status.success(),
+        "workspace lint failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ws_lint.stdout),
+        String::from_utf8_lossy(&ws_lint.stderr)
+    );
+    let ws_lint_json: Value = serde_json::from_slice(&ws_lint.stdout).unwrap();
+    assert_eq!(ws_lint_json["status"], "ok");
+    assert_eq!(ws_lint_json["members"].as_array().unwrap().len(), 2);
+
+    // `shiki doc --workspace --format json` succeeds across both Edition 2026 and Phase 17 members.
+    let ws_doc = run_stage2(&ws, &stage, &["doc", "--workspace", "--format", "json"]);
+    assert!(
+        ws_doc.status.success(),
+        "workspace doc failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ws_doc.stdout),
+        String::from_utf8_lossy(&ws_doc.stderr)
+    );
+    let ws_doc_json: Value = serde_json::from_slice(&ws_doc.stdout).unwrap();
+    assert_eq!(ws_doc_json["status"], "ok");
+    let types = ws_doc_json["types"].as_array().unwrap();
+    assert!(
+        types.iter().any(|t| t["name"] == "Point"
+            && t["signature"]
+                .as_str()
+                .unwrap()
+                .contains("/* private fields */")),
+        "missing Edition 2026 Point: {ws_doc_json}"
+    );
+    assert!(
+        types
+            .iter()
+            .any(|t| t["name"] == "Shape.Rect" && t["kind"] == "variant"),
+        "missing Edition 2026 Shape.Rect variant: {ws_doc_json}"
+    );
+    assert!(
+        types
+            .iter()
+            .any(|t| t["name"] == "Session" && t["invariants"] == serde_json::json!(["id > 0"])),
+        "missing Phase 17 Session with invariant: {ws_doc_json}"
+    );
+    let consts = ws_doc_json["constants"].as_array().unwrap();
+    assert!(consts.iter().any(|c| c["name"] == "LIMIT"), "{ws_doc_json}");
+
+    // Bundled standard library `shiki doc std.plot.export` works on Stage 2 and hides private submodules.
+    let std_doc = run_stage2(dir.path(), &stage, &["doc", "std.plot.export"]);
+    assert!(
+        std_doc.status.success(),
+        "shiki doc std.plot.export failed:\n{}",
+        String::from_utf8_lossy(&std_doc.stderr)
+    );
+    let priv_doc = run_stage2(
+        dir.path(),
+        &stage,
+        &["doc", "std.plot.export.regular", "--format=json"],
+    );
+    assert!(!priv_doc.status.success());
+    assert!(String::from_utf8_lossy(&priv_doc.stderr).contains("SHK-I001"));
+}

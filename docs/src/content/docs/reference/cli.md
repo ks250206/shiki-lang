@@ -32,8 +32,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |
-| `shiki lint file.shiki` / `--fix` | [未使用の引数・ローカル変数・`import`、再代入されない `let mut`、整形を検査し、指定時に整形](../../guide/development/)。ディレクトリではすべてのモジュールを検査 |
-| `shiki doc file.shiki` | `pub` の関数・型・トレイト・定数の API と契約を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
+| `shiki lint file.shiki` / `--fix` | [Stage 2 の意味解析による lint 検査（`SHK-W001`〜`W011`、Phase 17 構文対応）と安全な自動修正](../../guide/development/)。マクロ展開や変換済みスパンは破損防止のため `--fix` を安全に拒否。ディレクトリではすべてのモジュールを検査 |
+| `shiki doc file.shiki` | Stage 2 問い合わせ API により `pub` な関数・型・トレイト・エフェクト・定数・再公開と契約（`requires` / `ensures` / `invariant`）を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
 | `shiki bench file.shiki --iterations 30` | `@bench` 関数ごとに平均・中央値・p95・秒間実行回数を計測。Rust 版では `@bench` がなければ main の実行時間を計測 |
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 5 例を計測](../../guide/profile/) |
 | `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |

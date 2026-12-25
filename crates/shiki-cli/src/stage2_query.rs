@@ -131,6 +131,10 @@ pub struct AnalysisDiagnostic {
     pub span: Option<SourceLoc>,
     pub related: Vec<RelatedSpan>,
     pub suggested_fixes: Vec<SuggestedFix>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<SourceLoc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_origin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,35 +165,74 @@ pub struct AnalysisReferenceGroup {
     pub references: Vec<SourceLoc>,
 }
 
-/// Optional worker data. All spans use the same original bytes as the
-/// public type and reference tables. Dependency tokens follow request order after the entry.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EditorData {
-    pub tokens: Vec<(usize, usize, String)>,
-    #[serde(default)]
-    pub dependencies: Vec<Vec<(usize, usize, String)>>,
-    pub facts: Vec<EditorFact>,
-    #[serde(default, rename = "defaultStructs")]
-    pub default_structs: Vec<DefaultStruct>,
-}
-
-/// A checked record literal with a bare spread. Field names refer to the
-/// nominal record declaration, independently of local shorthand bindings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DefaultStruct {
-    pub span: SourceLoc,
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocFunction {
+    pub name: String,
+    pub signature: String,
     #[serde(rename = "type")]
-    pub ty: String,
-    pub supplied: Vec<String>,
-    pub required: Vec<String>,
+    pub ty: Option<String>,
+    pub effects: Vec<String>,
+    pub effect_row: Option<String>,
+    pub documentation: String,
+    pub requires: Vec<String>,
+    pub ensures: Vec<String>,
+    pub decreases: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub visibility: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EditorFact {
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocType {
+    pub name: String,
     pub kind: String,
-    pub span: SourceLoc,
-    pub parent: SourceLoc,
-    pub detail: String,
+    pub signature: String,
+    pub documentation: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariants: Vec<String>,
+    #[serde(default)]
+    pub visibility: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocConstant {
+    pub name: String,
+    pub signature: String,
+    pub documentation: String,
+    #[serde(default)]
+    pub visibility: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocTheorem {
+    pub name: String,
+    pub file: usize,
+    pub axioms: Vec<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocReexport {
+    pub name: String,
+    pub from: String,
+    pub declared_in: String,
+    pub signature: String,
+    pub documentation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnalysisDocs {
+    pub functions: Vec<DocFunction>,
+    pub types: Vec<DocType>,
+    pub constants: Vec<DocConstant>,
+    pub theorems: Vec<DocTheorem>,
+    pub reexports: Vec<DocReexport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,7 +247,8 @@ pub struct AnalysisResponse {
     pub types: Vec<AnalysisType>,
     pub references: Vec<AnalysisReferenceGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub editor: Option<EditorData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs: Option<AnalysisDocs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
