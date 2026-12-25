@@ -122,6 +122,43 @@ fn validate_stage2_replacement(expr: &str) -> Result<()> {
     }
 }
 
+fn uses_octets(source: &str) -> bool {
+    if !source.contains("Bytes") && !source.contains("ByteBuf") {
+        return false;
+    }
+    let scrubbed = crate::imports::scrub_f_strings(source);
+    let (tokens, _) = shiki_syntax::lex_recovering(&scrubbed);
+    tokens
+        .into_iter()
+        .any(|t| t.kind == Kind::Ident && matches!(t.text(&scrubbed), "Bytes" | "ByteBuf"))
+}
+
+fn uses_events(source: &str) -> bool {
+    if !source.contains("Broadcast") {
+        return false;
+    }
+    let scrubbed = crate::imports::scrub_f_strings(source);
+    let (tokens, _) = shiki_syntax::lex_recovering(&scrubbed);
+    let mut prev = "";
+    let mut found = false;
+    for t in tokens {
+        if matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof) {
+            continue;
+        }
+        let word = t.text(&scrubbed);
+        if t.kind == Kind::Ident
+            && matches!(word, "Broadcast" | "BroadcastReceiver" | "BroadcastRecv")
+        {
+            if matches!(prev, "struct" | "enum" | "type") {
+                return false;
+            }
+            found = true;
+        }
+        prev = word;
+    }
+    found
+}
+
 #[derive(Clone)]
 struct HoleInfo {
     name: String,
@@ -134,12 +171,18 @@ pub(super) struct Snapshot {
     using_stage2: bool,
     names: Vec<String>,
     sources: BTreeMap<String, String>,
+    /// Stage 2 provider/extended text overrides for visible `std.*` modules.
+    analysis_overrides: BTreeMap<String, String>,
+    /// Hidden internal/provider support modules (`std.octets`, `std.sync_events`,
+    /// `std.wire`, `std.science`, etc.) required by Stage 2 `analysis` but kept
+    /// out of user-facing `revisions`.
+    hidden_modules: Vec<(String, String)>,
     holes: Vec<HoleInfo>,
 }
 
 impl Snapshot {
     fn build_analysis_request(&self, doc_version: i64, graph_gen: i64) -> AnalysisRequest {
-        let modules = self
+        let mut modules: Vec<AnalysisModuleInput> = self
             .names
             .iter()
             .map(|name| {
@@ -148,13 +191,25 @@ impl Snapshot {
                 } else {
                     name.clone()
                 };
+                let source = self
+                    .analysis_overrides
+                    .get(name)
+                    .unwrap_or(&self.sources[name])
+                    .clone();
                 AnalysisModuleInput {
                     key,
                     path: name.clone(),
-                    source: self.sources[name].clone(),
+                    source,
                 }
             })
             .collect();
+        for (name, source) in &self.hidden_modules {
+            modules.push(AnalysisModuleInput {
+                key: name.clone(),
+                path: name.clone(),
+                source: source.clone(),
+            });
+        }
         AnalysisRequest {
             document_version: doc_version,
             graph_generation: graph_gen,
@@ -169,31 +224,120 @@ impl Snapshot {
     ) -> Result<Self> {
         let mut names = vec![ENTRY.to_owned()];
         let mut sources = BTreeMap::from([(ENTRY.to_owned(), source.to_owned())]);
+        let mut analysis_overrides = BTreeMap::<String, String>::new();
+        let mut hidden_modules = Vec::<(String, String)>::new();
         let mut seen = BTreeSet::from([ENTRY.to_owned()]);
-        let mut pending: Vec<String> = crate::imports::parse_imports(source)
+        // LIFO stack matching `compiler/cli.shiki`'s `gather`: push hidden
+        // modules first so explicit imports are popped and made visible first.
+        let mut pending: Vec<(String, bool)> = Vec::new();
+        if uses_events(source) {
+            pending.push(("std.sync_events".into(), true));
+        }
+        if uses_octets(source) {
+            pending.push(("std.octets".into(), true));
+        }
+        for imp in crate::imports::parse_imports(source)
             .unwrap_or_default()
             .into_iter()
             .rev()
-            .map(|i| i.path)
-            .collect();
-        while let Some(module) = pending.pop() {
+        {
+            pending.push((imp.path, false));
+        }
+
+        while let Some((module, is_hidden)) = pending.pop() {
             if !seen.insert(module.clone()) {
                 continue;
             }
-            match with_standard_module(&module, read(&module)) {
-                Ok(text) => {
-                    if let Ok(more) = crate::imports::parse_imports(&text) {
-                        pending.extend(more.into_iter().rev().map(|i| i.path));
+            if !module.starts_with("std.") {
+                match read(&module) {
+                    Ok(text) => {
+                        if uses_events(&text) {
+                            pending.push(("std.sync_events".into(), true));
+                        }
+                        if uses_octets(&text) {
+                            pending.push(("std.octets".into(), true));
+                        }
+                        if let Ok(more) = crate::imports::parse_imports(&text) {
+                            pending.extend(more.into_iter().rev().map(|i| (i.path, false)));
+                        }
+                        names.push(module.clone());
+                        sources.insert(module, text);
                     }
-                    names.push(module.clone());
-                    sources.insert(module, text);
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        // Leave missing module omitted so Stage 2 `analysis` emits SHK-I002.
+                    }
+                    Err(err) => {
+                        return Err(format!("SHK-I002 at byte 0: {module}: {err}"));
+                    }
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    // Leave missing module omitted so Stage 2 `analysis` emits SHK-I002.
+                continue;
+            }
+
+            if !is_hidden {
+                match read(&module) {
+                    Ok(user_text) => {
+                        // Preserve local/MCP std.* override behavior (rejected downstream if invalid).
+                        if uses_events(&user_text) {
+                            pending.push(("std.sync_events".into(), true));
+                        }
+                        if uses_octets(&user_text) {
+                            pending.push(("std.octets".into(), true));
+                        }
+                        if let Ok(more) = crate::imports::parse_imports(&user_text) {
+                            pending.extend(more.into_iter().rev().map(|i| (i.path, false)));
+                        }
+                        names.push(module.clone());
+                        sources.insert(module, user_text);
+                        continue;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(format!("SHK-I002 at byte 0: {module}: {err}"));
+                    }
                 }
-                Err(err) => {
-                    return Err(format!("SHK-I002 at byte 0: {module}: {err}"));
+            }
+
+            let Some(stage2_text) = shiki_compiler::compiler_host::stage2_standard_module(&module)
+            else {
+                continue;
+            };
+            let orig_std = shiki_interpreter::standard_module(&module);
+            let orig_imports: BTreeSet<String> = orig_std
+                .and_then(|s| crate::imports::parse_imports(s).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|i| i.path)
+                .collect();
+
+            if module != "std.sync_events" && uses_events(&stage2_text) {
+                pending.push(("std.sync_events".into(), true));
+            }
+            if module != "std.octets" && uses_octets(&stage2_text) {
+                pending.push(("std.octets".into(), true));
+            }
+            if let Ok(more) = crate::imports::parse_imports(&stage2_text) {
+                for imp in more.into_iter().rev() {
+                    let child_hidden = is_hidden
+                        || matches!(
+                            imp.path.as_str(),
+                            "std.octets" | "std.wire" | "std.science" | "std.sync_events"
+                        )
+                        || !orig_imports.contains(&imp.path);
+                    pending.push((imp.path, child_hidden));
                 }
+            }
+
+            if is_hidden {
+                hidden_modules.push((module, stage2_text));
+            } else {
+                let rev_text = orig_std
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| stage2_text.clone());
+                if rev_text != stage2_text {
+                    analysis_overrides.insert(module.clone(), stage2_text);
+                }
+                names.push(module.clone());
+                sources.insert(module, rev_text);
             }
         }
 
@@ -202,6 +346,8 @@ impl Snapshot {
             using_stage2: true,
             names,
             sources,
+            analysis_overrides,
+            hidden_modules,
             holes: Vec::new(),
         };
         let request = snap.build_analysis_request(1, 1);
@@ -301,6 +447,8 @@ impl Snapshot {
             using_stage2: false,
             names,
             sources,
+            analysis_overrides: BTreeMap::new(),
+            hidden_modules: Vec::new(),
             holes,
         })
     }
@@ -400,9 +548,7 @@ impl Snapshot {
                     expr,
                     crate::stage2_detect::Guidance::Syntax,
                 ) {
-                    return Err(format!(
-                        "error[SHK-B002]: this package uses Stage 2 syntax ({reason}), which requires the distributed Shiki CLI built with Stage 2 (not a Stage 0-only build)"
-                    ));
+                    return Err(diagnostic(crate::frontend::needs_distributed_cli(reason)));
                 }
                 let aliases = match imports.entry(file) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),

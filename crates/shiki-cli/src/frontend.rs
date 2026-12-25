@@ -471,7 +471,7 @@ pub fn needs_distributed_cli(reason: &str) -> shiki_syntax::Diagnostic {
 }
 
 /// Guard unmigrated or host-only commands (`lint`, `doc`, `debug`, `profile`,
-/// `fuzz`, `mcp`, `inspect`, `patch`, `--watch`, `--all`, etc.) so a
+/// `fuzz`, `notebook`, `repl` evaluation, `--watch`, `--all`, etc.) so a
 /// `requires_stage2` package never falls through to the legacy Stage 0 checker.
 pub fn guard_unmigrated_sources(
     cmd: &str,
@@ -819,7 +819,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("module-info" | "analysis")
+        Some("module-info" | "analysis" | "requires-stage2")
     ) {
         #[cfg(shiki_embedded_stage2)]
         if let Some(marker) = env::var_os("SHIKI_STAGE2_HANDOFF")
@@ -843,8 +843,9 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
             shiki_compiler::compiler_host::begin_preparation(input);
             let status = embedded(args.to_vec()).unwrap_or(1);
             let out = shiki_compiler::compiler_host::finish_preparation();
+            let allow_empty = args.first().map(String::as_str) == Some("requires-stage2");
             if status == 0
-                && !out.is_empty()
+                && (!out.is_empty() || allow_empty)
                 && let Err(e) = std::fs::write(marker.with_extension("diagnostics"), out)
             {
                 eprintln!("cannot write Stage 2 query diagnostics: {e}");

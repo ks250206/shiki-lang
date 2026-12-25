@@ -2,7 +2,7 @@
 
 - **状態** 採択
 - **日付** 2026-12-26
-- **対象** [#735](https://github.com/ks250206/shiki-lang/issues/735)（親 Epic #717、依存 [ADR 0389](0389-requires-stage2-routing-and-diagnostics.md) / #718、[ADR 0390](0390-stage2-versioned-query-api-and-bundle-effects.md) / #732）。`crates/shiki-cli/src/` の `assist/snapshot.rs`、`assist.rs`、`compiler_host.rs`、`frontend.rs`、`stage2_detect.rs`、`stage2_query.rs`、`repl.rs`、`notebook.rs`、`notebook/serve.rs`、`main.rs`、`playground.rs`。
+- **対象** [#735](https://github.com/ks250206/shiki-lang/issues/735)（親 Epic #717、依存 [ADR 0389](0389-requires-stage2-routing-and-diagnostics.md) / #718、[ADR 0390](0390-stage2-versioned-query-api-and-bundle-effects.md) / #732）。`crates/shiki-cli/src/` の `assist/snapshot.rs`、`assist.rs`、`compiler_host.rs`、`frontend.rs`、`stage2_detect.rs`、`stage2_query.rs`、`repl.rs`、`notebook.rs`、`notebook/serve.rs`、`main.rs`。
 
 ## 背景
 
@@ -28,7 +28,7 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
 | `repl`（評価 / 宣言） | **段階移行中（fail-closed）** | `SHK-B001` で明示拒否（旧評価器へフォールバックしない） | Stage 2 構文は `SHK-B002` で停止 |
 | `prove`（検査＋VC 生成） | **Stage 2 検査統合＋VC 生成 fail-closed** | Stage 2 で型・構文・`SHK-H001` を権威検査後、`requires_stage2` の VC 生成は `SHK-B001` で明示停止 | Stage 2 構文は `SHK-B002` で停止 |
 | `notebook`（CLI / `--stdio` / `serve`） | **段階移行中（fail-closed）** | Stage A/B で検出し `SHK-B001` で明示拒否（旧評価器へフォールバックしない） | Stage 2 構文は `SHK-B002` で停止 |
-| `playground`（`shiki.wasm` / Wasm Notebook） | **Stage 0 Wasm ガード導入（fail-closed）** | —（ブラウザ Wasm は現在 Stage 0 ビルド） | Stage 2 構文は `SHK-B002` で明示拒否（黙って Stage 0 検査しない） |
+| `playground`（`shiki.wasm` / Wasm Notebook） | **Stage 0 Wasm ガード導入（Stage A 判定・fail-closed）** | —（ブラウザ Wasm は現在 Stage 0 ビルド） | Stage A 検出の Stage 2 構文は `SHK-B002` で明示拒否（マクロ/`comptime`/`@derive` 展開由来の検出にはネイティブ Stage B が必要） |
 | `debug` / `profile` / `fuzz` | **ADR 化＋fail-closed 維持** | Stage A/B で検出し `SHK-B001` で明示拒否 | Stage 2 構文は `SHK-B002` で停止 |
 
 ### 2. `mcp` / `inspect` / `patch` の Stage 2 `analysis` API 移行
@@ -53,7 +53,7 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
   - CLI 一括実行（`export`）・`--stdio`（`cells`）・`notebook serve`（`Session::execute`）・Wasm（`shiki_notebook_update`）のすべての入口に共通の `notebook::guard_sources` を配置し、`requires_stage2` / Stage 2 構文で旧評価器へフォールバックしない。
   - 将来段階では、セル依存グラフとキャッシュ無効化キーを `stage2_query::query_analysis` の `symbols` / `references` に移行し、各セルの純粋・承認済み実行を `execute_core`（Core VM / JIT）へ段階接続する。
 - **`playground`（ブラウザ Wasm）**:
-  - 現在の `shiki.wasm`（`wasm32-wasip1`）は Stage 0 Rust クレートのみをコンパイルして配信している。本 ADR では `stage2_detect` を `target_family = "wasm"` でも有効化し、`load_entry`（`shiki_run_poll` / `check` / `run`）と `shiki_notebook_update` で Stage 2 / Phase 17 構文を検出した際に `SHK-B002` で明示停止する。
+  - 現在の `shiki.wasm`（`wasm32-wasip1`）は Stage 0 Rust クレートのみをコンパイルして配信している。本 ADR では `stage2_detect` を `target_family = "wasm"` でも有効化し、`load_entry`（`shiki_run_poll` / `check` / `run`）と `shiki_notebook_update` で Stage A（字句＋AST）検出による Stage 2 / Phase 17 構文を `SHK-B002` で明示停止する（なお、マクロ・`comptime`・`@derive` 展開後に初めて現れる Stage 2 構文の検出はネイティブの Stage B 判定を要する）。
   - 次段階では、Stage 2 フロントエンド（`compiler/`）を Wasm（`wasm-gc` または WASI Preview 1/2 モジュール）としてビルドし、`docs/src/playground.worker.js` から Stage 2 `analysis` / Core Wasm 実行ワーカーとして読み込むことで、ブラウザ上でも Phase 17 構文の検査・実行・ノートブック評価を段階的に有効化する。
 
 ### 4. `debug` / `profile` / `fuzz` の Stage 2 Core 接続アーキテクチャと段階移行計画

@@ -331,7 +331,12 @@ impl fmt::Display for QueryError {
     }
 }
 
-fn invoke_subprocess(binary: &Path, command: &str, input: &[String]) -> Result<String, QueryError> {
+fn invoke_subprocess_raw(
+    binary: &Path,
+    command: &str,
+    input: &[String],
+    allow_empty: bool,
+) -> Result<String, QueryError> {
     let dir = tempfile::tempdir().map_err(|e| QueryError::Transport(e.to_string()))?;
     let marker = dir.path().join("query-handoff");
     let inputs_path = marker.with_extension("inputs");
@@ -355,12 +360,16 @@ fn invoke_subprocess(binary: &Path, command: &str, input: &[String]) -> Result<S
         }));
     }
     let diag_path = marker.with_extension("diagnostics");
-    let body = fs::read_to_string(&diag_path).map_err(|e| {
-        QueryError::Transport(format!(
-            "Stage 2 {command} produced no response payload: {e}"
-        ))
-    })?;
-    if body.is_empty() {
+    let body = match fs::read_to_string(&diag_path) {
+        Ok(body) => body,
+        Err(e) if allow_empty && e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(QueryError::Transport(format!(
+                "Stage 2 {command} produced no response payload: {e}"
+            )));
+        }
+    };
+    if body.is_empty() && !allow_empty {
         return Err(QueryError::Transport(format!(
             "Stage 2 {command} returned empty response"
         )));
@@ -368,25 +377,36 @@ fn invoke_subprocess(binary: &Path, command: &str, input: &[String]) -> Result<S
     Ok(body)
 }
 
-fn invoke_query(command: &str, input: Vec<String>) -> Result<String, QueryError> {
+fn invoke_subprocess(binary: &Path, command: &str, input: &[String]) -> Result<String, QueryError> {
+    invoke_subprocess_raw(binary, command, input, false)
+}
+
+fn invoke_query_raw(
+    command: &str,
+    input: Vec<String>,
+    allow_empty: bool,
+) -> Result<String, QueryError> {
     if compiler_host::stage0_forced() || env::var("SHIKI_FRONTEND").as_deref() == Ok("stage0") {
         return Err(QueryError::Unavailable);
     }
     if let Some(binary) = env::var_os("SHIKI_STAGE2_BIN") {
-        return invoke_subprocess(Path::new(&binary), command, &input);
+        return invoke_subprocess_raw(Path::new(&binary), command, &input, allow_empty);
     }
     if compiler_host::in_stage2_callback() {
         let exe = env::current_exe().map_err(|e| {
             QueryError::Transport(format!("cannot locate Stage 2 binary for {command}: {e}"))
         })?;
-        return invoke_subprocess(&exe, command, &input);
+        return invoke_subprocess_raw(&exe, command, &input, allow_empty);
     }
     if compiler_host::has_embedded_stage2() {
         compiler_host::begin_preparation(input);
         let status = compiler_host::invoke_embedded_stage2(vec![command.to_owned()]);
         let body = compiler_host::finish_preparation();
         return match status {
-            Some(Some(0)) if !body.is_empty() => Ok(body),
+            Some(Some(0)) if allow_empty || !body.is_empty() => Ok(body),
+            Some(Some(0)) => Err(QueryError::Transport(format!(
+                "embedded Stage 2 {command} returned empty response"
+            ))),
             Some(Some(code)) => Err(QueryError::Transport(format!(
                 "embedded Stage 2 {command} failed with exit status {code}"
             ))),
@@ -397,6 +417,10 @@ fn invoke_query(command: &str, input: Vec<String>) -> Result<String, QueryError>
         };
     }
     Err(QueryError::Unavailable)
+}
+
+fn invoke_query(command: &str, input: Vec<String>) -> Result<String, QueryError> {
+    invoke_query_raw(command, input, false)
 }
 
 /// The path of a request pair that names a dependency (`query.shiki`). A
@@ -640,6 +664,8 @@ pub fn query_analysis_with_binary(
 
 /// Authoritative Stage B `requires-stage2` query over an in-memory snapshot
 /// via the active Stage 2 backend (reentrancy-safe inside Stage 2 callbacks).
+/// Exit 0 with an empty diagnostics payload means no Stage 2 feature is needed;
+/// any transport/process failure is returned as `Err` so callers fail closed.
 pub fn query_requires_stage2(files: &[(String, String)]) -> Result<Option<String>, QueryError> {
     if files.is_empty() {
         return Ok(None);
@@ -649,16 +675,23 @@ pub fn query_requires_stage2(files: &[(String, String)]) -> Result<Option<String
         input.push(key.clone());
         input.push(source.clone());
     }
-    match invoke_query("requires-stage2", input) {
-        Ok(reason) => Ok((!reason.is_empty()).then_some(reason)),
-        // `requires-stage2` writes an empty diagnostics file when no Stage 2
-        // feature is required; treat that specific case as `Ok(None)`.
-        Err(QueryError::Transport(msg))
-            if msg.contains("returned empty response")
-                || msg.contains("produced no response payload") =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(err),
+    let reason = invoke_query_raw("requires-stage2", input, true)?;
+    Ok((!reason.is_empty()).then_some(reason))
+}
+
+/// Authoritative Stage B `requires-stage2` query against an explicit Stage 2 binary.
+pub fn query_requires_stage2_with_binary(
+    binary: &Path,
+    files: &[(String, String)],
+) -> Result<Option<String>, QueryError> {
+    if files.is_empty() {
+        return Ok(None);
     }
+    let mut input = Vec::with_capacity(files.len() * 2);
+    for (key, source) in files {
+        input.push(key.clone());
+        input.push(source.clone());
+    }
+    let reason = invoke_subprocess_raw(binary, "requires-stage2", &input, true)?;
+    Ok((!reason.is_empty()).then_some(reason))
 }

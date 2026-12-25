@@ -12,7 +12,10 @@
 #![cfg(not(target_family = "wasm"))]
 
 use serde_json::{Value, json};
-use shiki_compiler::stage2_detect::{self, Guidance};
+use shiki_compiler::{
+    stage2_detect::{self, Guidance},
+    stage2_query::{self, QueryError},
+};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -574,12 +577,14 @@ fn repl_type_query_uses_stage2_and_eval_fails_closed_without_stage0_fallback() {
         return;
     };
 
-    // Stage 2 `:type` works on Stage 2 syntax (including prior `let` bindings!).
+    // Stage 2 `:type` works on Stage 2 syntax (including prior `let` bindings,
+    // multi-statement `let x = 41; x + 1`, `ghost fn`, trailing line comments,
+    // and `Console` effects!).
     let ok = run_repl(
         dir.path(),
         stage.as_deref(),
         false,
-        "let x = 41\n:type [1, ..[2, 3]]\n:type f\"val={x + 1}\"\n:quit\n",
+        "let x = 41; x + 1\nghost fn spec_id(n: Int) -> Int { n }\nfn checked(n: Int) -> Int ensures result == spec_id(n) { n }\n:type [1, ..[2, 3]] // trailing note\n:type f\"val={x + 1}\"\n:type [checked(1), ..[2]]\n:type println(f\"hi\")\n:quit\n",
     );
     assert!(
         ok.status.success(),
@@ -587,12 +592,16 @@ fn repl_type_query_uses_stage2_and_eval_fails_closed_without_stage0_fallback() {
         String::from_utf8_lossy(&ok.stderr)
     );
     let lines: Vec<&str> = std::str::from_utf8(&ok.stdout).unwrap().lines().collect();
-    assert_eq!(lines, vec!["Array[Int]", "String"]);
+    assert_eq!(
+        lines,
+        vec!["42", "Array[Int]", "String", "Array[Int]", "Unit"]
+    );
 
-    // Stage 2 evaluation of `requires_stage2` / Stage 2 syntax fails closed with `SHK-B001`
-    // and NEVER silently falls back to Stage 0 `Session`.
+    // Stage 2 evaluation of `requires_stage2` / Stage 2 syntax (including `let r = { ... }`
+    // with nested `const N`) fails closed with `SHK-B001` and NEVER falls back to Stage 0.
     for input in [
         "fn len[const N: Nat](v: Vector[Int, N]) -> Int { N }\n:quit\n",
+        "let r = { fn f[const N: Nat](v: Vector[Int, N]) -> Int { N }; 1 }\n:quit\n",
         "linear struct Token { id: Int }\n:quit\n",
         "[1, ..[2, 3]]\n:quit\n",
     ] {
@@ -826,4 +835,273 @@ fn debug_profile_and_fuzz_fail_closed_without_stage0_fallback() {
             );
         }
     }
+}
+
+#[test]
+fn requires_stage2_handoff_and_registry_dependency_prove_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // A failing/missing Stage 2 binary MUST return `Err(QueryError::Transport)`
+    // and never be swallowed as `Ok(None)`.
+    let bogus = dir.path().join("no-such-stage2-binary");
+    assert!(matches!(
+        stage2_query::query_requires_stage2_with_binary(
+            &bogus,
+            &[("@".into(), "fn main() {}\n".into())]
+        ),
+        Err(QueryError::Transport(_))
+    ));
+
+    let Some(stage) = stage2_bin() else {
+        eprintln!(
+            "skipping Stage 2 requires-stage2 handoff & registry prove test (no Stage 2 binary)"
+        );
+        return;
+    };
+
+    // Exercise the `requires-stage2` handoff protocol directly against the active
+    // Stage 2 binary (standalone or embedded `shiki` binary): exit 0 with empty
+    // diagnostics -> `Ok(None)`, `requires_stage2` -> `Ok(Some(reason))`.
+    let handoff_bin = stage
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_shiki")));
+    let plain = stage2_query::query_requires_stage2_with_binary(
+        &handoff_bin,
+        &[(
+            "@".into(),
+            "fn add(a: Int, b: Int) -> Int { a + b }\n".into(),
+        )],
+    )
+    .expect("plain Edition 2026 requires-stage2 query must succeed with Ok(None)");
+    assert_eq!(plain, None);
+    let s2 = stage2_query::query_requires_stage2_with_binary(
+        &handoff_bin,
+        &[("@".into(), DYN_GENERIC_LIB.into())],
+    )
+    .expect("requires_stage2 query must report reason");
+    assert!(
+        s2.as_deref()
+            .is_some_and(|r| r.contains("generic trait object")),
+        "unexpected requires_stage2 reason: {s2:?}"
+    );
+
+    // Non-path (registry) dependency requiring Stage 2: local Stage A filesystem
+    // walk does NOT inspect registry tarballs, so `shiki prove` relies on Stage 2
+    // `\0prove` + Stage B backstop to fail closed with `SHK-B001`.
+    let reg_dir = dir.path().join("registry");
+    let lib_dir = dir.path().join("regdyn");
+    let app_dir = dir.path().join("app");
+    fs::create_dir_all(lib_dir.join("src")).unwrap();
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::write(
+        lib_dir.join("shiki.toml"),
+        "[package]\nname = \"regdyn\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(
+        lib_dir.join("src/lib.shiki"),
+        DYN_GENERIC_LIB.replace("module dynlib", "module lib"),
+    )
+    .unwrap();
+    let reg_str = reg_dir.to_str().unwrap();
+    let pub_out = run_stage2(&lib_dir, &stage, &["publish", "--registry", reg_str]);
+    assert!(
+        pub_out.status.success(),
+        "registry publish failed: {}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+
+    fs::write(
+        app_dir.join("shiki.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nregdyn = \"^0.1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src/main.shiki"),
+        "import regdyn\nfn inc(x: Int) -> Int\n  requires x < Int.MAX\n  ensures result > x\n{\n  let _ = regdyn.compute(x)\n  x + 1\n}\nfn main() {}\n",
+    )
+    .unwrap();
+    let lock_out = run_stage2(&app_dir, &stage, &["lock", "--registry", reg_str]);
+    assert!(
+        lock_out.status.success(),
+        "registry lock failed: {}",
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+
+    // Run `shiki prove --registry ...` on the package with the registry dependency.
+    let prove_out = run_stage2(
+        &app_dir,
+        &stage,
+        &["prove", "--registry", reg_str, "--format=json", "."],
+    );
+    assert!(
+        !prove_out.status.success(),
+        "prove on package with requires_stage2 registry dependency must fail closed"
+    );
+    let stdout = String::from_utf8_lossy(&prove_out.stdout);
+    let stderr = String::from_utf8_lossy(&prove_out.stderr);
+    assert!(
+        stderr.contains("SHK-B001") && stderr.contains("Stage 2"),
+        "expected SHK-B001 fail-closed for registry dep prove, got:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("\"status\":\"proven\"") && !stdout.contains("\"status\":\"typed\""),
+        "prove unexpectedly fell back to Stage 0 prover: {stdout}"
+    );
+}
+
+#[test]
+fn inspect_patch_and_mcp_support_stage2_stdlib_providers_and_hidden_modules() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 stdlib provider inspect/patch test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `std.text` (provider form + hidden `std.octets`/`std.wire`): inspect, patch, and MCP.
+    let text_src =
+        "import std.text\nfn norm(s: String) -> Result[String, String] { text.nfc(?input) }\n";
+    fs::write(dir.path().join("text_case.shiki"), text_src).unwrap();
+    let out = run_stage2(dir.path(), &stage, &["inspect", "text_case.shiki"]);
+    assert!(
+        out.status.success(),
+        "inspect failed on std.text: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let info: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["schemaVersion"], 2);
+    assert!(info["revisions"]["std.text"].is_string());
+    assert!(
+        info["revisions"].get("std.octets").is_none(),
+        "internal provider module std.octets must not leak into revisions: {info}"
+    );
+    assert_eq!(info["holes"][0]["name"], "input");
+    assert_eq!(info["holes"][0]["expectedType"], "String");
+
+    let text_patch = json!({
+        "schemaVersion": 2,
+        "revisions": info["revisions"],
+        "edits": [{
+            "file": ".",
+            "startByte": info["holes"][0]["startByte"],
+            "hole": "input",
+            "replacement": "s"
+        }]
+    });
+    fs::write(dir.path().join("text_patch.json"), text_patch.to_string()).unwrap();
+    let patched = run_stage2(
+        dir.path(),
+        &stage,
+        &["patch", "text_case.shiki", "text_patch.json"],
+    );
+    assert!(
+        patched.status.success(),
+        "patch failed on std.text: {}",
+        String::from_utf8_lossy(&patched.stderr)
+    );
+    let patched_json: Value = serde_json::from_slice(&patched.stdout).unwrap();
+    assert_eq!(
+        patched_json["sources"]["."],
+        text_src.replace("?input", "(s)")
+    );
+
+    // MCP `shiki_inspect` and `shiki_patch` on `std.text`.
+    let replies = run_stdio_session(
+        dir.path(),
+        stage.as_deref(),
+        false,
+        &["mcp", "--stdio"],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "shiki_inspect",
+                    "arguments": { "source": text_src }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "shiki_patch",
+                    "arguments": { "source": text_src, "patch": text_patch }
+                }
+            }),
+        ],
+    );
+    assert_eq!(replies[1]["result"]["isError"], false, "{replies:?}");
+    assert_eq!(replies[2]["result"]["isError"], false, "{replies:?}");
+
+    // 2. `std.cli`, `std.diag`, and `std.data` (all transitively import `std.text`).
+    for (name, src, expected_ty) in [
+        (
+            "cli_case.shiki",
+            "import std.cli\nfn tbl() -> Result[String, String] { cli.format_table([\"a\"], ?rows) }\n",
+            "Array[Array[String]]",
+        ),
+        (
+            "diag_case.shiki",
+            "import std.diag\nfn mk() -> Result[diag.Span, String] { diag.span(0, ?end) }\n",
+            "Int",
+        ),
+        (
+            "data_case.shiki",
+            "import std.data\nfn parse() -> Result[data.DataFrame, String] { data.read_csv(?csv) }\n",
+            "String",
+        ),
+    ] {
+        fs::write(dir.path().join(name), src).unwrap();
+        let res = run_stage2(dir.path(), &stage, &["inspect", name]);
+        assert!(
+            res.status.success(),
+            "inspect failed on {name}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(
+            parsed["holes"][0]["expectedType"], expected_ty,
+            "{name}: {parsed}"
+        );
+    }
+
+    // 3. Single-file `Bytes` / `ByteBuf` without explicit imports keeps `schemaVersion: 1`
+    //    (hidden `std.octets` resolves types without leaking into user-facing revisions).
+    let bytes_src = "fn extra_len(b: Bytes) -> Int { b.len() + ?delta }\n";
+    fs::write(dir.path().join("bytes_case.shiki"), bytes_src).unwrap();
+    let b_out = run_stage2(dir.path(), &stage, &["inspect", "bytes_case.shiki"]);
+    assert!(
+        b_out.status.success(),
+        "inspect failed on Bytes without import: {}",
+        String::from_utf8_lossy(&b_out.stderr)
+    );
+    let b_info: Value = serde_json::from_slice(&b_out.stdout).unwrap();
+    assert_eq!(b_info["schemaVersion"], 1, "{b_info}");
+    assert_eq!(b_info["holes"][0]["name"], "delta");
+    assert_eq!(b_info["holes"][0]["expectedType"], "Int");
+
+    let b_patch = json!({
+        "schemaVersion": 1,
+        "revision": b_info["revision"],
+        "hole": "delta",
+        "replacement": "1"
+    });
+    fs::write(dir.path().join("b_patch.json"), b_patch.to_string()).unwrap();
+    let b_patched = run_stage2(
+        dir.path(),
+        &stage,
+        &["patch", "bytes_case.shiki", "b_patch.json"],
+    );
+    assert!(
+        b_patched.status.success(),
+        "patch failed on Bytes without import: {}",
+        String::from_utf8_lossy(&b_patched.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(b_patched.stdout).unwrap(),
+        bytes_src.replace("?delta", "(1)")
+    );
 }

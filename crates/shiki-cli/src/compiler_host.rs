@@ -516,6 +516,22 @@ fn extended(key: &str) -> Option<String> {
     ))
 }
 
+/// Bundled standard module source for Stage 2 semantic queries (`analysis`),
+/// matching `compiler/cli.shiki`'s `gather` (`\0provider:` / `\0std:` + hidden
+/// `std.sync_events`).
+pub fn stage2_standard_module(key: &str) -> Option<String> {
+    if key == "std.sync_events" {
+        return Some(
+            "module std.sync_events\n\npub enum BroadcastRecv[T] { Item(T), Lagged(Int), Closed }\n"
+                .to_owned(),
+        );
+    }
+    native_source(key)
+        .or_else(|| provider_source(key))
+        .map(str::to_owned)
+        .or_else(|| extended(key))
+}
+
 macro_rules! patched {
     ($key:expr, $($argument:expr),* $(,)?) => {{
         static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1625,19 +1641,40 @@ mod builtin_args;
 #[allow(dead_code)]
 mod rewrite;
 
-fn prove_requires_stage2_reason(keyed: &[(String, String)]) -> Option<String> {
+fn prove_requires_stage2_reason(keyed: &[(String, String)]) -> Result<Option<String>, String> {
     if let Some(reason) = keyed
         .iter()
         .find_map(|(_, s)| crate::stage2_detect::stage_a_requires_stage2_source(s))
     {
-        return Some(reason.to_owned());
+        return Ok(Some(reason.to_owned()));
     }
-    if crate::stage2_detect::stage_a_package_candidate(keyed)
-        && let Ok(Some(reason)) = crate::stage2_query::query_requires_stage2(keyed)
-    {
-        return Some(reason);
+    if crate::stage2_detect::stage_a_package_candidate(keyed) {
+        match crate::stage2_query::query_requires_stage2(keyed) {
+            Ok(reason) => return Ok(reason),
+            Err(crate::stage2_query::QueryError::Unavailable)
+                if !in_stage2_callback()
+                    && !has_embedded_stage2()
+                    && std::env::var_os("SHIKI_STAGE2_BIN").is_none() =>
+            {
+                if let Some(reason) = keyed.iter().find_map(|(_, s)| {
+                    crate::stage2_detect::stage0_only_reason(
+                        s,
+                        crate::stage2_detect::Guidance::Syntax,
+                    )
+                }) {
+                    return Err(format!(
+                        "`shiki prove` VC generation requires Stage 2 ({reason}) and cannot fall back to Stage 0"
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "`shiki prove` Stage 2 requires-stage2 check failed ({err}); refusing to fall back to Stage 0"
+                ));
+            }
+        }
     }
-    None
+    Ok(None)
 }
 
 fn verify(args: &[&str]) -> io::Result<Vec<String>> {
@@ -1683,15 +1720,23 @@ fn verify(args: &[&str]) -> io::Result<Vec<String>> {
         .zip(&written)
         .map(|(k, (_, src))| ((*k).to_owned(), src.clone()))
         .collect();
-    if let Some(reason) = prove_requires_stage2_reason(&keyed_written) {
-        let d = shiki_syntax::Diagnostic::new(
-            "SHK-B001",
-            shiki_syntax::Span::default(),
-            format!(
-                "`shiki prove` VC generation does not support packages requiring Stage 2 ({reason}) yet"
-            ),
-        );
-        return Ok(failed(&d, &written, *json == "true"));
+    match prove_requires_stage2_reason(&keyed_written) {
+        Ok(Some(reason)) => {
+            let d = shiki_syntax::Diagnostic::new(
+                "SHK-B001",
+                shiki_syntax::Span::default(),
+                format!(
+                    "`shiki prove` VC generation does not support packages requiring Stage 2 ({reason}) yet"
+                ),
+            );
+            return Ok(failed(&d, &written, *json == "true"));
+        }
+        Err(message) => {
+            let d =
+                shiki_syntax::Diagnostic::new("SHK-B001", shiki_syntax::Span::default(), message);
+            return Ok(failed(&d, &written, *json == "true"));
+        }
+        Ok(None) => {}
     }
     let open = |(), module: &str| {
         let id = keys
