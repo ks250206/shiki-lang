@@ -557,9 +557,9 @@ pub fn auto_defaults(input: Generated, structs: Array[ast.Struct], traits: Array
 
 pub struct Wrapper { pub constructor: Function, pub getter: ast.Impl, pub arena: Array[Expr] }
 
-fn unary(key: Name, input: TypeExpr, output: TypeExpr, body: Int, visibility: ast.Visibility) -> Function {
+fn unary(key: Name, generics: Array[ast.TypeParam], input: TypeExpr, output: TypeExpr, body: Int, visibility: ast.Visibility) -> Function {
   let signature = Prototype { attributes: [], no_alloc: false,
-    name: key, generics: [], bounds: [], nats: [], params: [arg(key.span, "self", input)], result: Some(output),
+    name: key, generics, bounds: [], nats: [], params: [arg(key.span, "self", input)], result: Some(output),
     effect_row: ast.no_effects(), asynchronous: false,
   }
   Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body }
@@ -567,11 +567,13 @@ fn unary(key: Name, input: TypeExpr, output: TypeExpr, body: Int, visibility: as
 
 // The predicate retains its source span. Generated expressions use the
 // newtype's name so diagnostics lead back to the declaration.
-pub fn wrapper(previous: Array[Expr], key: Name, base: TypeExpr, predicate: Option[Int], visibility: ast.Visibility) -> Wrapper {
+pub fn wrapper(previous: Array[Expr], key: Name, generics: Array[ast.TypeParam], base: TypeExpr, predicate: Option[Int], visibility: ast.Visibility) -> Wrapper {
   let s = key.span
-  let receiver = plain(key)
+  let mut args: Array[TypeExpr] = []
+  for g in generics { args = args.push(plain(g.name)) }
+  let receiver = TypeExpr { span: s, kind: TypeKind.Named(key, args) }
   let mut arena = previous.push(variable(s, "self"))
-  arena = arena.push(value(s, ExprKind.Record(ast.RecordKind.Validated, [], key, ["@inner"]), [arena.len() - 1]))
+  arena = arena.push(value(s, ExprKind.Record(ast.RecordKind.Validated, args, key, ["@inner"]), [arena.len() - 1]))
   let mut ctor = key
   let mut result = receiver
   match predicate {
@@ -586,11 +588,11 @@ pub fn wrapper(previous: Array[Expr], key: Name, base: TypeExpr, predicate: Opti
     },
     None => (),
   }
-  let constructor = unary(ctor, base, result, arena.len() - 1, visibility)
+  let constructor = unary(ctor, generics, base, result, arena.len() - 1, visibility)
   arena = arena.push(variable(s, "self"))
   arena = arena.push(value(s, ExprKind.Field(named("@inner", s)), [arena.len() - 1]))
-  let get = unary(named("value", s), receiver, base, arena.len() - 1, visibility)
-  let getter = ast.Impl { associated: [], bounds: [], generics: [], target: receiver, interface: None, methods: [get], derived: false, inherited: [] }
+  let get = unary(named("value", s), [], receiver, base, arena.len() - 1, visibility)
+  let getter = ast.Impl { associated: [], bounds: [], generics, target: receiver, interface: None, methods: [get], derived: false, inherited: [] }
   Wrapper { constructor, getter, arena }
 }
 

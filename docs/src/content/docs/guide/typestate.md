@@ -394,3 +394,49 @@ Err("step failed")
 - 非同期タスクのキャンセルやトラップ（`panic` など）で中断した場合の消費は、この版では保証しません。
 
 `linear` 型とコールバックでの借用は Stage 2 専用です。Stage 0 のみのビルドでは `SHK-B002` で止まります。詳しくは [ADR 0405](https://github.com/ks250206/shiki-lang/blob/main/specification/0405-linear-types-and-non-escaping-use-borrow.md) を参照してください。
+
+## `affine newtype` / `linear newtype` と `Oneshot[T]`（Stage 2）
+
+単一の基底値に 1 回限り消費（`affine`）または厳密 1 回消費（`linear`）の名目ラッパを 1 行で定義したいときは `affine newtype` / `linear newtype` を使えます（`pub`、ジェネリクス、`where self ...` 述語と併用可能）。
+
+```shiki stage2
+pub affine newtype Nonce = String where self.len() > 0
+pub linear newtype Token[T] = T
+
+fn use_nonce(n: Nonce) -> String { n.value() }
+
+fn main() effects { Console } {
+  match Nonce.try_from("abc-123") {
+    Ok(n) => println(use_nonce(n)),
+    Err(e) => println(e),
+  }
+  let tok = Token(42)
+  println(tok.value())
+}
+```
+```text title="実行結果"
+abc-123
+42
+```
+
+- `where` なしはコンストラクタ `Token(v)`、`where` ありは `Nonce.try_from(v) -> Result[Nonce, String]` を自動生成します。
+- 自動生成される `.value()`（および `let Nonce(s) = n` のパターン分解）はレシーバを消費して中身を取り出します。2 回目の使用は `SHK-T013` となり、`linear newtype` では未消費破棄も `SHK-T013` で検出されます。
+
+局所的に既存の値を一時的なワンショット値にしたい場合は、標準の `Oneshot[T]`（`affine`）または `MustConsume[T]`（`linear`）をインポートなし（または `import std.oneshot`）で使えます。
+
+```shiki stage2
+fn main() effects { Console } {
+  let one = Oneshot(21).map(fn(x: Int) -> Int { x * 2 })
+  println(one.take())
+
+  let must = MustConsume("committed")
+  println(must.take())
+}
+```
+```text title="実行結果"
+42
+committed
+```
+
+- `Oneshot(v)` / `MustConsume(v)` で構築し、`.take()`（`.into_inner()` / `.value()` / パターン分解）で 1 回だけ消費します。`.map(f)` で中身を変換して新しいラッパへ引き継げます。
+- 既存の線形代数名前空間 `Linear.*` との衝突を避けるため、`linear` 版の名称は `MustConsume[T]` です。詳しくは [ADR 0409](https://github.com/ks250206/shiki-lang/blob/main/specification/0409-affine-linear-newtype-and-oneshot.md) を参照してください。

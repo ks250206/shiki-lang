@@ -1820,10 +1820,12 @@ fn apply_lint_config(found: &mut [Finding], config: &package::LintConfig) {
 fn stage2_lint_supported_reason(message: &str) -> bool {
     [
         "affine struct with invariant",
+        "affine newtype declaration",
         "local affine borrow",
         "linear type declaration",
         "local once callback",
         "non-escaping callback borrow",
+        "standard one-shot wrapper",
     ]
     .iter()
     .any(|reason| message.contains(reason))

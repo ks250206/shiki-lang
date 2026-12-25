@@ -25,6 +25,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `affine struct Token { id: Int }` | [一度だけ使える値](../../guide/typestate/) |
 | `affine enum Slot[T] { Full(T), Vacant }` | [ハンドルを格納する列挙型](../../guide/typestate/#ハンドルを入れ物ごと渡す) |
 | `linear struct Tx { id: Int }`、`linear enum` | [必ず 1 回消費する値](../../guide/typestate/#必ず消費する-linear-型stage-2)（Stage 2） |
+| `affine newtype Nonce = String where self.len() > 0`、`linear newtype Token[T] = T`、`Oneshot[T]`、`MustConsume[T]` | [1 回限り・厳密 1 回消費の newtype と標準ワンショット型](../../guide/typestate/#affine-newtype--linear-newtype-と-oneshottstage-2)（Stage 2） |
 | `fn run(local once f: fn() -> Int) -> Int` | [ちょうど 1 回呼ぶコールバック](../../guide/typestate/#コールバックと-use---の中で借用するstage-2)（Stage 2） |
 | `let mut s = session`、`s = send(s)?` | [ループでハンドルを更新する](../../guide/typestate/#ループでハンドルを更新する) |
 | `enum Color { Red, Green, Blue }` | 列挙型 |

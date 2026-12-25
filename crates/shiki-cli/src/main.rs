@@ -2249,6 +2249,10 @@ fn guard_watch_project(cmd: &str, project: &Project, json: bool) -> Option<ExitC
         else {
             break;
         };
+        if module == "std.oneshot" {
+            modules.insert((id, module), 0);
+            continue;
+        }
         let path = project.module_file(id, &module);
         let content = project.read_module(id, &module, || fs::read_to_string(&path));
         let Ok(content) = content else { break };
@@ -3015,6 +3019,10 @@ fn gather_analysis_modules(
         else {
             break;
         };
+        if module == "std.oneshot" {
+            modules.insert((id, module), 0);
+            continue;
+        }
         let path = project.module_file(id, &module);
         let content = project.read_module(id, &module, || fs::read_to_string(&path));
         let Ok(content) = content else { break };

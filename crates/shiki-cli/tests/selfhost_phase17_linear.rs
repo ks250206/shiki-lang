@@ -367,7 +367,7 @@ fn stage2_guide_examples_run_as_shown() {
             count += 1;
         }
     }
-    assert_eq!(count, 7);
+    assert_eq!(count, 11);
 }
 
 /// A linear type is `affine` in Core, so the verifiers track what a `local`

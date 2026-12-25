@@ -11,7 +11,7 @@ fn label(s: String) -> Bool {
 
 fn unary(s: String) -> Bool {
   label(s) || match s {
-    "" | "(" | "[" | "{" | "," | ";" | ":" | "=" | ".=" | "+" | "-" | "*" | "**" | "/" | "%" | "!" | "~" | "&&" | "||" | "|" | "&" | "^" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "<<" | ">>" | "+=" | "-=" | "*=" | "/=" | "%=" | ".." | "..<" | "..=" | "|>" | "=>" | "==>" | "::" | "if" | "while" | "break" | "return" | "yield" | "in" | "match" | "assert" | "requires" | "ensures" | "invariant" | "decreases" => true,
+    "" | "(" | "[" | "{" | "," | ";" | ":" | "=" | ".=" | "+" | "-" | "*" | "**" | "/" | "%" | "!" | "~" | "&&" | "||" | "|" | "&" | "^" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "<<" | ">>" | "+=" | "-=" | "*=" | "/=" | "%=" | ".." | "..<" | "..=" | "|>" | "=>" | "==>" | "::" | "if" | "while" | "break" | "return" | "yield" | "in" | "match" | "assert" | "where" | "requires" | "ensures" | "invariant" | "decreases" => true,
     _ => false,
   }
 }
@@ -49,7 +49,7 @@ fn space(p: String, w: String, prefix: Bool, binding: Bool, dots: Bool, infix: B
     ")" | "]" | "," | ";" | ":" | "?" | "..<" | "..=" => false,
     "(" | "[" => match p {
       ")" | "]" | "?" | "}" => false,
-      "let" | "for" | "if" | "while" | "in" | "break" | "return" | "yield" | "await" | "assert" | "match" | "requires" | "ensures" | "invariant" | "decreases" => true,
+      "let" | "for" | "if" | "while" | "in" | "break" | "return" | "yield" | "await" | "assert" | "match" | "where" | "requires" | "ensures" | "invariant" | "decreases" => true,
       _ => !(w == "[" && string_end(p)) && (infix || label(p) || !xid(p)),
     },
     _ => true,
@@ -366,4 +366,12 @@ fn argument_spacing() {
 fn async_generator_spacing() {
   let source = "async generator fn items() -> AsyncStream[Int] effects { Async } {\n  yield 1\n}\n"
   assert format_source(source).unwrap() == source
+}
+
+@test
+fn affine_and_linear_newtype_spacing() {
+  let src = "pub affine newtype Nonce=String where self.len()>0\npub linear newtype Token[T]=T\naffine newtype Neg=Int where -self>0 && (self<0)\n"
+  let formatted = format_source(src).unwrap()
+  assert formatted == "pub affine newtype Nonce = String where self.len() > 0\npub linear newtype Token[T] = T\naffine newtype Neg = Int where -self > 0 && (self < 0)\n"
+  assert format_source(formatted).unwrap() == formatted
 }

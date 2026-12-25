@@ -24,6 +24,7 @@ description: Concise grammar and construct reference for Shiki Edition 2026.
 - Non-escaping bindings: `fn len(local v: StrView) -> Int`, `let local w = v.trim()`, `let local mut rest = w` ([Zero-copy views and `local`](../../guide/local-views/))
 - Callback contracts (Stage 2): `local f: fn(Int) -> Int` may borrow outer handles, `local once f: fn() -> Int` runs exactly once and may consume them ([Borrowing in callbacks](../../guide/local-views/#borrowing-outer-handles-in-callbacks-and-use---stage-2))
 - Values that must be consumed exactly once (Stage 2): `linear struct Tx { id: Int }`, `linear enum` ([`linear` types](../../guide/errors/#linear-types-cleanup-you-cannot-forget-stage-2))
+- One-shot nominal wrappers and standard prelude wrappers (Stage 2): `affine newtype Nonce = String where self.len() > 0`, `linear newtype Token[T] = T`, `Oneshot[T]`, `MustConsume[T]` ([`affine newtype` and `Oneshot[T]`](../../guide/errors/#affine-newtype-linear-newtype-and-oneshott-stage-2))
 - Zero-copy views: `xs.as_slice()`, `xs.view(1, 3)` (`Slice[T]`), `s.as_view()`, `s.view(0, 5)` (`StrView`)
 - Branches: `if cond { a } else { b }`, `if let Some(v) = opt { ... }`, `let Some(v) = opt else { return }`
 - Simultaneous assignment: `(a, b) = (b, a)`, `(xs[i], xs[j]) = (xs[j], xs[i])` ([Array syntax](../../guide/values/#slices-spreads-and-swaps))

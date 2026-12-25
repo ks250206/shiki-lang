@@ -640,3 +640,53 @@ fn stage2_emits_result_discard_warning() {
   assert checked.warnings[0].code == "SHK-W011"
   assert checked.warnings[1].code == "SHK-W011"
 }
+
+@test
+fn affine_and_linear_newtype_rules() {
+  let ok_src = "pub affine newtype Nonce = String where self.len() > 0\npub linear newtype Token[T] = T\nfn peek(local n: Nonce) -> Int { 1 }\nfn forward(local n: Nonce) -> Int { peek(n) }\nfn run() -> Result[String, String] {\n  let n = Nonce.try_from(\"abc\")?\n  let a = peek(n)\n  let b = forward(n)\n  let s = n.value()\n  let t = Token(a + b)\n  let Token(v) = t\n  Ok(s + v.to_string())\n}\n"
+  assert check_package([("@", ok_src)]).is_ok()
+
+  // Double use of affine newtype (.value() twice or destructure then .value()).
+  let double_use = "affine newtype Nonce = String\nfn f() -> String { let n = Nonce(\"x\")\n let a = n.value()\n a + n.value() }\n"
+  assert check_package([("@", double_use)]).unwrap_err().code == "SHK-T013"
+
+  // Linear newtype unconsumed drop fails.
+  let linear_drop = "linear newtype Tok = Int\nfn f() -> Int { let t = Tok(1)\n 0 }\n"
+  assert check_package([("@", linear_drop)]).unwrap_err().code == "SHK-T013"
+
+  // Nominal separation between distinct affine/linear newtypes over same base.
+  let nominal = "affine newtype A = String\naffine newtype B = String\nfn take_b(b: B) -> String { b.value() }\nfn f() -> String { take_b(A(\"x\")) }\n"
+  assert check_package([("@", nominal)]).unwrap_err().code == "SHK-T001"
+
+  // Direct construction bypass of refined affine newtype is rejected.
+  let bypass = "affine newtype Nonce = String where self.len() > 0\nfn f() -> Nonce { Nonce(\"x\") }\n"
+  assert check_package([("@", bypass)]).unwrap_err().code == "SHK-N001"
+
+  // Moving out of borrowed `local` affine newtype via `.value()` fails.
+  let bad_borrow = "affine newtype Nonce = String\nfn f(local n: Nonce) -> String { n.value() }\n"
+  assert check_package([("@", bad_borrow)]).unwrap_err().code == "SHK-T013"
+
+  // `@derive` on affine/linear newtype fails with SHK-T007.
+  assert check_package([("@", "@derive(Eq)\naffine newtype A = Int\n")]).unwrap_err().code == "SHK-T007"
+  assert check_package([("@", "@derive(Eq)\nlinear newtype L = Int\n")]).unwrap_err().code == "SHK-T007"
+}
+
+@test
+fn oneshot_and_must_consume_prelude_rules() {
+  let ok_src = "fn f() -> (Int, String) {\n  let o = Oneshot(20).map(fn(x: Int) -> Int { x + 1 })\n  let a = o.take()\n  let o2 = Oneshot(1)\n  let Oneshot(b) = o2\n  let m = MustConsume(\"ok\").map(fn(s: String) -> String { s + \"!\" })\n  let c = m.into_inner()\n  (a + b, c)\n}\n"
+  assert check_package([("@", ok_src)]).is_ok()
+
+  // Second use of Oneshot fails with SHK-T013.
+  let double_oneshot = "fn f() -> Int { let o = Oneshot(1)\n o.take() + o.take() }\n"
+  assert check_package([("@", double_oneshot)]).unwrap_err().code == "SHK-T013"
+
+  // Unconsumed MustConsume fails with SHK-T013.
+  let dropped_must = "fn f() -> Int { let m = MustConsume(1)\n 0 }\n"
+  assert check_package([("@", dropped_must)]).unwrap_err().code == "SHK-T013"
+
+  // Wrapping a linear handle in Oneshot propagates linearity.
+  let wrap_linear = "linear newtype Handle = Int\nfn f() -> Int { let o = Oneshot(Handle(1))\n 0 }\n"
+  assert check_package([("@", wrap_linear)]).unwrap_err().code == "SHK-T013"
+  let wrap_linear_ok = "linear newtype Handle = Int\nfn f() -> Int { let o = Oneshot(Handle(1))\n o.take().value() }\n"
+  assert check_package([("@", wrap_linear_ok)]).is_ok()
+}

@@ -200,6 +200,21 @@ pub fn lexical_requires_stage2(source: &str) -> Option<&'static str> {
 
 fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static str> {
     let n = tokens.len();
+    let mut shadowed_oneshot = false;
+    let mut shadowed_must_consume = false;
+    for i in 0..n {
+        if matches!(
+            tokens[i].text,
+            "struct" | "enum" | "type" | "newtype" | "trait" | "fn" | "const" | "effect"
+        ) && i + 1 < n
+        {
+            match tokens[i + 1].text {
+                "Oneshot" => shadowed_oneshot = true,
+                "MustConsume" => shadowed_must_consume = true,
+                _ => {}
+            }
+        }
+    }
     for i in 0..n {
         let w = tokens[i].text;
         if w == "struct" && i + 2 < n {
@@ -262,6 +277,19 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
             )
         {
             return Some("linear type declaration");
+        }
+        if w == "affine" && i + 1 < n && tokens[i + 1].text == "newtype" {
+            return Some("affine newtype declaration");
+        }
+        if w == "std" && i + 2 < n && tokens[i + 1].text == "." && tokens[i + 2].text == "oneshot" {
+            return Some("standard one-shot wrapper");
+        }
+        if tokens[i].kind == Kind::Ident
+            && ((w == "Oneshot" && !shadowed_oneshot)
+                || (w == "MustConsume" && !shadowed_must_consume))
+            && (i == 0 || tokens[i - 1].text != ".")
+        {
+            return Some("standard one-shot wrapper");
         }
         if w == "local"
             && i + 3 < n
@@ -1322,7 +1350,7 @@ fn collect_affine_names_tokens(tokens: &[TokenView<'_>], out: &mut HashSet<Strin
         if tokens[i].kind == Kind::Ident
             && matches!(tokens[i].text, "affine" | "linear")
             && i + 2 < n
-            && matches!(tokens[i + 1].text, "struct" | "enum")
+            && matches!(tokens[i + 1].text, "struct" | "enum" | "newtype")
             && tokens[i + 2].kind == Kind::Ident
         {
             out.insert(tokens[i + 2].text.to_owned());
@@ -3113,5 +3141,51 @@ fn convert[T, X: Conv[T]](x: X) -> T {
             ),
             Some("local affine borrow")
         );
+    }
+
+    #[test]
+    fn affine_linear_newtype_and_oneshot_require_stage2() {
+        for (src, expected) in [
+            (
+                "pub affine newtype Nonce = String where self.len() > 0\nfn main() {}\n",
+                Some("affine newtype declaration"),
+            ),
+            (
+                "pub linear newtype Token[T] = T\nfn main() {}\n",
+                Some("linear type declaration"),
+            ),
+            (
+                "fn main() { let o = Oneshot(42)\n let _ = o.take() }\n",
+                Some("standard one-shot wrapper"),
+            ),
+            (
+                "fn main() { let m = MustConsume(42)\n let _ = m.take() }\n",
+                Some("standard one-shot wrapper"),
+            ),
+            (
+                "import std.oneshot\nfn main() { let o = oneshot.Oneshot(1)\n let _ = o.take() }\n",
+                Some("standard one-shot wrapper"),
+            ),
+            (
+                "// affine newtype Nonce = String\nfn main() { let _ = \"Oneshot MustConsume\" }\n",
+                None,
+            ),
+            (
+                "struct Oneshot { x: Int }\nfn main() { let o = Oneshot { x: 1 }\n let _ = o.x }\n",
+                None,
+            ),
+            (
+                "struct MustConsume { x: Int }\nfn main() { let m = MustConsume { x: 1 }\n let _ = m.x }\n",
+                None,
+            ),
+        ] {
+            assert_eq!(stage_a_requires_stage2_source(src), expected, "{src}");
+            assert_eq!(
+                stage0_only_reason(src, Guidance::FeaturesOnly),
+                expected,
+                "{src}"
+            );
+            assert_eq!(needs_stage2_frontend(src), expected.is_some(), "{src}");
+        }
     }
 }

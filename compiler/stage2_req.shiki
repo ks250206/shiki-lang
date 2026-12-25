@@ -207,6 +207,14 @@ pub fn lexical_reason(source: String) -> String {
     ends = ends.push(tok.end)
   }
   let n = words.len()
+  let mut shadowed_oneshot = false
+  let mut shadowed_must_consume = false
+  for i in 0..<n {
+    if ["struct", "enum", "type", "newtype", "trait", "fn", "const", "effect"].contains(words[i]) && i + 1 < n {
+      if words[i + 1] == "Oneshot" { shadowed_oneshot = true }
+      if words[i + 1] == "MustConsume" { shadowed_must_consume = true }
+    }
+  }
   for i in 0..<n {
     let w = words[i]
     if w == "derive" && i > 0 && words[i - 1] == "@" && i + 1 < n && words[i + 1] == "(" {
@@ -244,6 +252,15 @@ pub fn lexical_reason(source: String) -> String {
     }
     if w == "linear" && i + 1 < n && ["struct", "enum", "type", "newtype", "fn"].contains(words[i + 1]) {
       return "linear type declaration"
+    }
+    if w == "affine" && i + 1 < n && words[i + 1] == "newtype" {
+      return "affine newtype declaration"
+    }
+    if w == "std" && i + 2 < n && words[i + 1] == "." && words[i + 2] == "oneshot" {
+      return "standard one-shot wrapper"
+    }
+    if kinds[i] == lexer.Kind.Ident && (w == "Oneshot" && !shadowed_oneshot || w == "MustConsume" && !shadowed_must_consume) && (i == 0 || words[i - 1] != ".") {
+      return "standard one-shot wrapper"
     }
     if w == "local" && i + 3 < n && words[i + 1] == "once" && kinds[i + 2] == lexer.Kind.Ident && words[i + 3] == ":" {
       return "local once callback"
@@ -1261,7 +1278,7 @@ fn handle_types(files: Array[Array[Word]]) -> Set[String] {
       let w = ws[i].text
       if w == "{" { depth += 1 }
       if w == "}" { depth -= 1 }
-      if (w == "affine" || w == "linear") && i + 2 < ws.len() && (ws[i + 1].text == "struct" || ws[i + 1].text == "enum") { out = out.insert(ws[i + 2].text) }
+      if (w == "affine" || w == "linear") && i + 2 < ws.len() && ["struct", "enum", "newtype"].contains(ws[i + 1].text) { out = out.insert(ws[i + 2].text) }
       if w == "type" && depth == 0 && i + 2 < ws.len() && ws[i + 1].ident {
         let mut j = if ws[i + 2].text == "[" { closing(ws, i + 2, ws.len()) } else { i + 2 }
         if j >= ws.len() || ws[j].text != "=" { continue }
@@ -1883,4 +1900,16 @@ fn callback_borrows_follow_aliases_branches_and_scopes() {
   let user = fn(result: String) { "import types\nfn run(local f: types.Callback) -> Int { f() }\nfn main() { let fd = types.open(1)\n let _ = run(fn() { " + result + " })\n}\n" }
   assert callback_reason([types, user("fd.id")]) == "non-escaping callback borrow"
   assert callback_reason([types, user("1")]) == ""
+}
+
+@test
+fn affine_linear_newtype_and_oneshot_lexical_detection() {
+  assert lexical_reason("pub affine newtype Nonce = String where self.len() > 0\nfn main() {}\n") == "affine newtype declaration"
+  assert lexical_reason("pub linear newtype Token[T] = T\nfn main() {}\n") == "linear type declaration"
+  assert lexical_reason("fn main() { let o = Oneshot(42)\n let _ = o.take() }\n") == "standard one-shot wrapper"
+  assert lexical_reason("fn main() { let m = MustConsume(42)\n let _ = m.take() }\n") == "standard one-shot wrapper"
+  assert lexical_reason("import std.oneshot\nfn main() { let o = oneshot.Oneshot(1)\n let _ = o.take() }\n") == "standard one-shot wrapper"
+  assert lexical_reason("// affine newtype Nonce = String\nfn main() { let _ = \"Oneshot MustConsume\" }\n") == ""
+  assert lexical_reason("struct Oneshot { x: Int }\nfn main() { let o = Oneshot { x: 1 }\n let _ = o.x }\n") == ""
+  assert lexical_reason("struct MustConsume { x: Int }\nfn main() { let m = MustConsume { x: 1 }\n let _ = m.x }\n") == ""
 }

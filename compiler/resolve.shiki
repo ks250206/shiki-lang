@@ -477,6 +477,61 @@ fn with_events(program: Program) -> Program {
   Program { imports: program.imports.push(imp), ..program }
 }
 
+// ADR 0409. Standard one-shot wrappers `Oneshot[T]` (affine) and
+// `MustConsume[T]` (linear), available both in the Stage 2 prelude and via
+// `import std.oneshot`.
+pub const ONESHOT: String = "std.oneshot"
+pub const ONESHOT_SOURCE: String = "module std.oneshot\n\npub affine newtype Oneshot[T] = T\n\nimpl[T] Oneshot[T] {\n  pub fn take(self) -> T { self.value() }\n  pub fn into_inner(self) -> T { self.value() }\n  pub fn map[U](self, f: fn(T) -> U) -> Oneshot[U] { Oneshot(f(self.value())) }\n}\n\npub linear newtype MustConsume[T] = T\n\nimpl[T] MustConsume[T] {\n  pub fn take(self) -> T { self.value() }\n  pub fn into_inner(self) -> T { self.value() }\n  pub fn map[U](self, f: fn(T) -> U) -> MustConsume[U] { MustConsume(f(self.value())) }\n}\n"
+
+pub fn uses_oneshot(source: String) -> Bool {
+  if !source.contains("Oneshot") && !source.contains("MustConsume") {
+    return false
+  }
+  let input = lexer.lex(source)
+  let mut words: Array[String] = []
+  let mut idents: Array[Bool] = []
+  for t in input.tokens {
+    if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline || t.kind == lexer.Kind.Eof { continue }
+    words = words.push(lexer.text(input.source, t))
+    idents = idents.push(t.kind == lexer.Kind.Ident)
+  }
+  let mut shadowed_oneshot = false
+  let mut shadowed_must_consume = false
+  let n = words.len()
+  for i in 0..<n {
+    if ["struct", "enum", "type", "newtype", "trait", "fn", "const", "effect"].contains(words[i]) && i + 1 < n {
+      if words[i + 1] == "Oneshot" { shadowed_oneshot = true }
+      if words[i + 1] == "MustConsume" { shadowed_must_consume = true }
+    }
+  }
+  for i in 0..<n {
+    let w = words[i]
+    if idents[i] && (w == "Oneshot" && !shadowed_oneshot || w == "MustConsume" && !shadowed_must_consume) && (i == 0 || words[i - 1] != ".") {
+      return true
+    }
+  }
+  false
+}
+
+fn with_oneshot(program: Program) -> Program {
+  let (kinds, values) = declared(program)
+  let zero = Span { start: 0, end: 0 }
+  let mut names: Array[Name] = []
+  for text in ["Oneshot", "MustConsume"] {
+    let mut taken = kinds.contains_key(text) || values.contains_key(text)
+    for i in program.imports {
+      taken = taken || i.alias.text == text || i.path == ONESHOT && i.names.is_empty()
+      for n in i.names { taken = taken || n.text == text }
+    }
+    if !taken { names = names.push(Name { text, span: zero }) }
+  }
+  if names.is_empty() {
+    return program
+  }
+  let imp = ast.Import { path: ONESHOT, alias: Name { text: "#oneshot", span: zero }, names, visibility: Visibility.Private }
+  Program { imports: program.imports.push(imp), ..program }
+}
+
 fn rgb_fields(node: ast.Expr, fields: Name, keys: Array[String]) -> ast.Expr {
   ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, [], fields, keys)), ..node }
 }
@@ -795,6 +850,22 @@ fn imported_positional(l: Loader, aliases: Map[String, String], selected: Map[St
   None
 }
 
+fn imported_newtype(l: Loader, aliases: Map[String, String], selected: Map[String, String], text: String) -> Bool {
+  let (home, raw) = match imported(l, aliases, selected, text) {
+    Some(found) => found,
+    None => return false,
+  }
+  if raw.contains(".") {
+    return false
+  }
+  for s in home.program.structs {
+    if s.name.text == raw && s.fields.len() == 1 && s.fields[0].name.text == "@inner" {
+      return true
+    }
+  }
+  false
+}
+
 // Where a rewrite adds imports: after the written ones, or after the header.
 pub fn import_site(program: Program, input: lexer.Lexed) -> Int {
   let mut at = 0
@@ -856,6 +927,7 @@ pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]
     }
     if key != "std.octets" && uses_octets(source) { next = next.push("std.octets") }
     if key != EVENTS && uses_events(source) { next = next.push(EVENTS) }
+    if key != ONESHOT && uses_oneshot(source) { next = next.push(ONESHOT) }
     for target in next.iter().rev() {
       if let Some(n) = index.get(target) { pending = pending.push(n) }
     }
@@ -1020,6 +1092,16 @@ fn normalize_imports(l: Loader, file: Int, package: String, program: Program, im
           arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, [], n, [])), children: [], ..node }
         }
       },
+      Syntax.Pat(Pattern.Variant(n)) => {
+        if imported_newtype(l, aliases, selected, n.text) {
+          let mut keys: Array[String] = []
+          if !node.children.is_empty() {
+            keys = keys.push("@inner")
+            for k in 1..<node.children.len() { keys = keys.push(k.to_string()) }
+          }
+          arena[index] = ast.Expr { kind: Syntax.Pat(Pattern.Record(n, false, keys)), ..node }
+        }
+      },
       _ => (),
     }
   }
@@ -1039,6 +1121,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   }
   let program = if path != "std.octets" && uses_octets(source) && source_of(l, "std.octets").is_some() { with_octets(parsed) } else { parsed }
   let program = if path != EVENTS && uses_events(source) && source_of(l, EVENTS).is_some() { with_events(program) } else { program }
+  let program = if path != ONESHOT && uses_oneshot(source) && source_of(l, ONESHOT).is_some() { with_oneshot(program) } else { program }
   let mut l = l
   let ancestors = l.active
   match expected {
@@ -1861,6 +1944,11 @@ pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] 
 // name one package differently, so `path` does not identify it. Every
 // `\0alias=local#id` after it is another name of the same physical file.
 pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program]) -> Result[Array[Module], Problem] {
+  let mut sources = sources
+  let has_oneshot = sources.iter().any(fn(item: (String, String)) { item.0 == ONESHOT })
+  if !has_oneshot && sources.iter().any(fn(item: (String, String)) { uses_oneshot(item.1) || item.1.contains("std.oneshot") }) {
+    sources = sources.push((ONESHOT, ONESHOT_SOURCE))
+  }
   let (root_key, entry) = sources[0]
   let edges = parse_edges(root_key)
   let (packages, by_pkg) = build_package_tables(sources)

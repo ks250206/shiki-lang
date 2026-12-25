@@ -549,14 +549,19 @@ fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -> (St, T
   st = nat_call(st, sig, values, at)
   if st.affine.active {
     // The parameters of a method's own type belong to the receiver.
-    // For the generated `@try_from` constructor of an affine struct, only type
-    // parameters referenced by its invariant (recorded in `reused`) must be copyable.
-    let affine_try_from = match sig.name.strip_suffix("@try_from") {
+    // For the generated `@try_from` constructor of an affine struct/newtype,
+    // or the unrefined constructor of a generic affine/linear newtype, only
+    // type parameters recorded in `reused` must be copyable.
+    let affine_ctor = match sig.name.strip_suffix("@try_from") {
       Some(rec_name) if st.affine.affine.contains(rec_name) => Some(rec_name),
-      _ => None,
+      _ => if st.g.records.get(sig.name).is_some_and(fn(r: resolve.Record) { r.source.affine && r.fields.len() == 1 && r.fields[0].name == "@inner" }) {
+        Some(sig.name)
+      } else {
+        None
+      },
     }
     for i in sig.outer..<values.len() {
-      let needed = match affine_try_from {
+      let needed = match affine_ctor {
         Some(rec_name) => st.affine.reused.contains(moves.parameter(rec_name, i)),
         None => !sig.generics[i].starts_with("$"),
       }
@@ -6542,7 +6547,7 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
   }
   // A positional struct `P(a, b)` names its fields by the arguments; a
   // generated record has no field names in the source.
-  let positional = keys.iter().all(fn(k: String) { k.to_int() != None })
+  let positional = keys.iter().all(fn(k: String) { k == "@inner" || k.to_int() != None })
   let generated = !keys.is_empty() && e.span == st.arena[c[0]].span && st.caller == "default"
   let mut spans = if generated || form == ast.RecordKind.Validated { st.g.records.get(q).unwrap().fields.iter().map(fn(f: resolve.FieldInfo) { f.decl }).collect() } else if positional { c[0..<keys.len()].iter().map(fn(id: Int) { loc(st, st.arena[id].span) }).collect() } else { field_names(st, e.span) }
   while spans.len() < keys.len() { spans = spans.push(loc(st, n.span)) }
@@ -6871,7 +6876,7 @@ fn struct_pattern(st: St, e: Expr, n: Name, rest: Bool, keys: Array[String], c: 
 // The fields of a struct pattern against the record `q` of type `owner`.
 fn record_pattern(st: St, e: Expr, n: Name, q: String, rest: Bool, keys: Array[String], c: Array[Int], owner: Ty, names: Set[String]) -> Result[(St, Set[String]), Problem] {
   let owner = res(st, owner)
-  let positional = keys.iter().all(fn(k: String) { k.to_int() != None })
+  let positional = keys.iter().all(fn(k: String) { k == "@inner" || k.to_int() != None })
   let spans = if positional { c.iter().map(fn(id: Int) { loc(st, st.arena[id].span) }).collect() } else { field_names(st, Span { start: n.span.end, end: e.span.end }) }
   let mut st = st
   let mut names = names

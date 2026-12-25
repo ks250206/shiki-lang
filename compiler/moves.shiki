@@ -456,20 +456,39 @@ pub fn rules(g: Globals) -> Result[Rules, Problem] {
   }
   let (callees, trait_methods) = collect_callees(g)
   let mut out = Rules { active: true, strict: !linear.is_empty() || has_once(g), affine, linear, declared: linear, callees, trait_methods, ..none() }
-  // Fields referenced by an `affine struct` invariant must be copyable, so
-  // any generic type parameter appearing in those fields is marked reused.
+  // Fields referenced by an `affine struct` invariant (or `self` in a refined
+  // affine/linear newtype's `where` predicate) must be copyable, so any generic
+  // type parameter appearing in those fields is marked reused.
   for (name, r) in g.records.iter() {
-    if !r.source.affine || r.source.invariants.is_empty() || r.generics.is_empty() { continue }
+    if !r.source.affine || r.generics.is_empty() { continue }
     let arena = g.modules[r.home].program.arena
-    let mut referenced: Set[String] = Set.new()
-    for inv in r.source.invariants { referenced = invariant_refs(arena, inv, Set.new(), referenced) }
-    let mut found: Set[String] = Set.new()
-    for f in r.fields {
-      if referenced.contains(f.name) { found = reuse(out, f.ty, true, found) }
+    if !r.source.invariants.is_empty() {
+      let mut referenced: Set[String] = Set.new()
+      for inv in r.source.invariants { referenced = invariant_refs(arena, inv, Set.new(), referenced) }
+      let mut found: Set[String] = Set.new()
+      for f in r.fields {
+        if referenced.contains(f.name) { found = reuse(out, f.ty, true, found) }
+      }
+      for i in 0..<r.generics.len() {
+        if found.contains(r.generics[i]) {
+          out = Rules { reused: out.reused.insert(parameter(name, i)), ..out }
+        }
+      }
     }
-    for i in 0..<r.generics.len() {
-      if found.contains(r.generics[i]) {
-        out = Rules { reused: out.reused.insert(parameter(name, i)), ..out }
+    if r.fields.len() == 1 && r.fields[0].name == "@inner" {
+      if let Some(ctor) = g.functions.get(name + "@try_from") {
+        let body = arena[ctor.function.body]
+        if body.kind == Syntax.Expr(ExprKind.If) && !body.children.is_empty() {
+          let referenced = invariant_refs(arena, body.children[0], Set.new(), Set.new())
+          if referenced.contains("self") {
+            let found = reuse(out, r.fields[0].ty, true, Set.new())
+            for i in 0..<r.generics.len() {
+              if found.contains(r.generics[i]) {
+                out = Rules { reused: out.reused.insert(parameter(name, i)), ..out }
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -1730,6 +1749,18 @@ fn field_root(b: Body, id: Int) -> Option[Name] {
 fn field(b: Body, s: Flow, e: Expr, n: Name) -> Step {
   let base = e.children[0]
   let field_ty = typed(b, e.span)
+  // A newtype's synthetic `.value(self)` shares one span between `self` and
+  // `self.@inner`, so `typed(b, base)` holds the base type instead of `Self`.
+  // Unpacking `@inner` always consumes `self`.
+  if n.text == "@inner" {
+    if let Some(whole) = variable(b, base) {
+      let decl = declared(b, whole)
+      if let Some(level) = s.levels.get(decl) {
+        return take(b, s, whole, field_ty, decl, level)
+      }
+    }
+    return expr(b, s, base)
+  }
   if let Some(whole) = in_place(b, base, n, field_ty) {
     return read(b, s, whole, typed(b, whole.span), true)
   }

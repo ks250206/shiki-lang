@@ -2393,13 +2393,15 @@ fn callback(cx: Context, initial: State, id: Int) -> Result[(State, Callback), P
     return Ok((initial, Callback { id, whole, held, ..base }))
   }
   if let Syntax.Expr(ExprKind.Var(n)) = cx.arena[id].kind {
-    let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-    if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
-      let f = cx.p.functions[i]
-      let plain = target == Some(resolve.packed(f.decl)) && i < cx.p.roots && f.generics.is_empty() && f.row.tail.is_none()
-      if plain && !f.asynchronous && !f.function.extern_c && !hir.is_ghost(f.function) && !coerced(cx, id) {
-        let (jobs, job) = mono.request(initial.jobs, i, f, f.params, f.result, [], at)?
-        return Ok((State { jobs, ..initial }, Callback { job, row: mono.row(cx.p, f, jobs.items[job], at)?, ..base }))
+    if n.text != "self" {
+      let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+      if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
+        let f = cx.p.functions[i]
+        let plain = target == Some(resolve.packed(f.decl)) && i < cx.p.roots && f.generics.is_empty() && f.row.tail.is_none()
+        if plain && !f.asynchronous && !f.function.extern_c && !hir.is_ghost(f.function) && !coerced(cx, id) {
+          let (jobs, job) = mono.request(initial.jobs, i, f, f.params, f.result, [], at)?
+          return Ok((State { jobs, ..initial }, Callback { job, row: mono.row(cx.p, f, jobs.items[job], at)?, ..base }))
+        }
       }
     }
   }
@@ -9524,6 +9526,9 @@ fn generic_function(cx: Context, id: Int) -> Int {
     return -1
   }
   let n = match cx.arena[id].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return -1 }
+  if n.text == "self" {
+    return -1
+  }
   let source = cx.p.by_decl.get(cx.p.defs.get(hir.key(hir.span(cx.file, n.span))).unwrap_or(-1)).unwrap_or(-1)
   if source < 0 || cx.p.functions[source].generics.is_empty() || cx.p.functions[source].asynchronous { -1 } else { source }
 }
@@ -9573,7 +9578,7 @@ fn instance_value(cx: Context, s: State, id: Int, source: Int) -> Out {
 // used the written types.
 fn explicit_method(cx: Context, c: Array[Int]) -> Option[(ast.Name, Array[Int])] {
   let f = cx.arena[c[0]]
-  if f.kind != Syntax.Expr(ExprKind.Index) || cx.p.types.contains_key(hir.key(site(cx, c[0]))) {
+  if !(cx.p.table.language.members || cx.p.table.wasm || cx.p.table.language.effect_rows) || f.kind != Syntax.Expr(ExprKind.Index) || cx.p.types.contains_key(hir.key(site(cx, c[0]))) {
     return None
   }
   match cx.arena[f.children[0]].kind {
@@ -9665,9 +9670,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           return lift(cx, initial, id, mono.Target.Operation(op.id.index))
         }
       }
-      // The synthetic self parameter of a refinement has the same
+      // The synthetic self parameter of a refinement or newtype has the same
       // declaration span as its constructor. Prefer the lexical binding.
-      if (cx.p.table.library || cx.p.table.language.records || cx.p.table.wasm) && n.text == "self" {
+      if n.text == "self" {
         if let Ok(i) = lookup(cx, initial, n) {
           return Ok((owners.consume(initial, i, at), initial.locals[i].value))
         }
@@ -10191,8 +10196,10 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     // A bound or a trait object decides before any builtin or intrinsic
     // method that has the same name.
     ExprKind.Method(n) if bound_trait(cx, c[0], n.text) != "" || dynamic(cx, c[0], n.text, at)? => {
-      if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
-        return Ok(value)
+      if cx.p.table.language.members || cx.p.table.wasm || cx.p.table.language.effect_rows {
+        if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
+          return Ok(value)
+        }
       }
       return dispatch_in(cx, s, inferred(cx, c[0])?, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), vs, t, at)
     },
@@ -10264,8 +10271,10 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       // Only its field comparison intrinsic needs structural ordering.
       "@cmp" if vs.len() == 2 => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
       _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) || declared(cx, inferred(cx, c[0])?, n.text) => {
-        if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
-          return Ok(value)
+        if cx.p.table.language.members || cx.p.table.wasm || cx.p.table.language.effect_rows {
+          if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
+            return Ok(value)
+          }
         }
         return dispatch_in(cx, s, inferred(cx, c[0])?, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), vs, t, at)
       },
@@ -10333,8 +10342,10 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       "to_string" if inferred(cx, c[0])? == types.Ty.TyStrView => Op.Own(vs[0]),
       "to_string" => return value_text(cx, s, at, inferred(cx, c[0])?, vs[0]),
       _ => {
-        if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
-          return Ok(value)
+        if cx.p.table.language.members || cx.p.table.wasm || cx.p.table.language.effect_rows {
+          if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
+            return Ok(value)
+          }
         }
         return dispatch_in(cx, s, inferred(cx, c[0])?, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), vs, t, at)
       },
@@ -11197,4 +11208,12 @@ fn codec_discovery_skips_host_wrappers_before_generation() {
   let source = "struct Context { body: String }\nimpl Context { fn read[T: Codec](self: Self) -> Result[T, String] { Json.decode(self.body) } }\nasync fn main() effects { Async, Network, LLM } {\n  let text: Result[Int, String] = await Ai.generate(\"42\")\n  let number = await Rpc.call_int(\"example\", \"read\", [1])\n  let ctx = Context { body: \"42\" }\n  let value = ctx.read[Int]()\n}\n"
   let checked = check.check_package([("@", source)]).unwrap()
   assert codec_requests(checked, "run", []).unwrap() == [("@", "Json.decode", types.Ty.TyInt)]
+}
+
+@test
+fn generic_affine_linear_newtype_and_oneshot_lower_to_core() {
+  let src = "pub affine newtype Nonce = String where self.len() > 0\npub linear newtype Token[T] = T\nfn main() effects { Console } {\n  match Nonce.try_from(\"abc\") { Ok(n) => println(n.value()), Err(e) => println(e) }\n  let t = Token(42)\n  let Token(v) = t\n  let o = Oneshot(v).map(fn(x: Int) -> Int { x + 1 })\n  let m = MustConsume(o.take()).map(fn(x: Int) -> Int { x * 2 })\n  println(m.take())\n}\n"
+  assert !native_user([("@", src)], []).unwrap().functions.is_empty()
+  assert !selected_sources([("@", src)], features.wasm()).unwrap().functions.is_empty()
+  assert !selected_sources([("@", src)], features.js()).unwrap().functions.is_empty()
 }

@@ -223,3 +223,45 @@ Some details to know:
 - After `errdefer { rollback(tx) }`, a block cannot end with a `commit(tx)` that returns a `Result`: if it returned an `Err`, `rollback` would consume `tx` a second time. When a commit can fail, handle the earlier failures with `match` and call `rollback(tx)` there instead of using `errdefer`.
 - This version does not guarantee consumption when an async task is cancelled or a trap such as `panic` cuts the function short.
 - Stage 0-only builds stop with `SHK-B002`. See [ADR 0405](https://github.com/ks250206/shiki-lang/blob/main/specification/0405-linear-types-and-non-escaping-use-borrow.md).
+
+## `affine newtype`, `linear newtype`, and `Oneshot[T]` (Stage 2)
+
+For single-value nominal wrappers that obey `affine` (at most once) or `linear` (exactly once) ownership rules, write `affine newtype` or `linear newtype` (with optional `pub`, generics `[T]`, and `where self ...` predicates):
+
+```shiki stage2
+pub affine newtype Nonce = String where self.len() > 0
+pub linear newtype Token[T] = T
+
+fn main() effects { Console } {
+  match Nonce.try_from("abc-123") {
+    Ok(n) => println(n.value()),
+    Err(e) => println(e),
+  }
+  let tok = Token(42)
+  println(tok.value())
+}
+```
+```text title="Output"
+abc-123
+42
+```
+
+- Without `where`, the constructor `Token(v)` is generated; with `where`, only `Nonce.try_from(v) -> Result[Nonce, String]` is generated.
+- The generated `.value()` method (and pattern destructuring `let Nonce(s) = n`) consumes the wrapper and returns the inner value. Reusing it fails with `SHK-T013`, and dropping a `linear newtype` without consuming it also fails with `SHK-T013`.
+- For ad-hoc one-shot wrappers without declaring a new type, use the standard prelude types `Oneshot[T]` (`affine`) and `MustConsume[T]` (`linear`, also available via `import std.oneshot`):
+
+```shiki stage2
+fn main() effects { Console } {
+  let one = Oneshot(21).map(fn(x: Int) -> Int { x * 2 })
+  println(one.take())
+
+  let must = MustConsume("committed")
+  println(must.take())
+}
+```
+```text title="Output"
+42
+committed
+```
+
+- Construct with `Oneshot(v)` / `MustConsume(v)`, consume once with `.take()` (or `.into_inner()`, `.value()`, or `let Oneshot(x) = o`), or transform with `.map(f)`. The linear wrapper is named `MustConsume[T]` to avoid colliding with the built-in `Linear.*` linear algebra namespace. See [ADR 0409](https://github.com/ks250206/shiki-lang/blob/main/specification/0409-affine-linear-newtype-and-oneshot.md).
