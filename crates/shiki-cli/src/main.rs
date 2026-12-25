@@ -2295,8 +2295,8 @@ pub(crate) fn output_file(dir: &Path, mode: u32) -> io::Result<tempfile::NamedTe
 /// internal package that depends on the package itself under its name
 /// (with `_` for `-`), so `import geo` there is the package's entry module.
 /// The entry is then imported like any other module, once, instead of
-/// being the root file, and the test files are reached as `tests.FILE`, or as
-/// `__shiki_tests.FILE` beside a `tests` module in `src/`.
+/// being the root file, and the test files are reached as `tests.FILE`, or
+/// below another free name beside a `tests` module in `src/`.
 #[cfg(not(target_family = "wasm"))]
 fn integration_tests(project: &mut Project) {
     let Some(entry) = project
@@ -2307,7 +2307,9 @@ fn integration_tests(project: &mut Project) {
     else {
         return;
     };
-    let Some((_, modules)) = package::attach_integration_tests(project) else {
+    let Some(package::IntegrationTests { modules, .. }) =
+        package::attach_integration_tests(project)
+    else {
         return;
     };
     project.source = Some(format!("import {entry} as module0\n"));

@@ -1545,8 +1545,8 @@ fn graph(root: &str, locked: bool, include_tests: bool) -> io::Result<Vec<String
         crate::package::resolve(Some(path), &options, "check")
     }
     .map_err(|e| io::Error::other(format!("{}: {}", e.file.display(), e.message)))?;
-    let tests_dir = if include_tests && !path.is_file() {
-        crate::package::attach_integration_tests(&mut project).map(|(dir, _)| dir)
+    let tests = if include_tests && !path.is_file() {
+        crate::package::attach_integration_tests(&mut project)
     } else {
         None
     };
@@ -1555,8 +1555,13 @@ fn graph(root: &str, locked: bool, include_tests: bool) -> io::Result<Vec<String
         "src:".into(),
         project.packages[0].src.display().to_string(),
     ];
-    if let Some(dir) = tests_dir {
-        rows.extend(["tests:".into(), dir.display().to_string()]);
+    if let Some(tests) = tests {
+        rows.extend([
+            "tests:".into(),
+            tests.dir.display().to_string(),
+            "tests-mount:".into(),
+            tests.mount,
+        ]);
     }
     for package in &project.packages {
         if package.registry && package.snapshot.is_none() {

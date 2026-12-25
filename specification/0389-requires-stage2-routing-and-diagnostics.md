@@ -30,7 +30,7 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
   - `has_dynamic` が立つパッケージは `resolve.load_with` / `checked.g.modules` 展開後に必ずパッケージ全体を再検査して確定する。
   - インメモリ問い合わせ（`requires-stage2`）により、ホスト側コマンドからも同一の Stage B 判定を共有する。
 - **`tests/` の対象範囲**: 両段階とも、パッケージの `check` / `test` / `bench` では `tests/`（[ADR 0131](0131-package-test-coverage-and-test-names.md)）も検査する。`run` / `build` / `prove` の preflight はホストが `--no-tests` を付け、`tests/` を読み込まない。
-  - `tests/` は `tests` という名前の内部パッケージとして依存に加える。`src/` に `tests` モジュールがあるときは名前を `__shiki_tests` とし、互いに隠さない。
+  - `tests/` は `tests` という名前の内部パッケージとして依存に加える。`src/` に `tests` モジュールがあるときは、`__shiki_tests`、`__shiki_tests_1`、`__shiki_tests_2`… のうち `src/` のモジュールとも依存の別名とも重ならない最初の名前とし、互いに隠さない。名前はホストが決め、Stage 2 へ渡す（`Fs.list` の応答の `tests-mount:`）。
   - 物理的に同じファイルは、複数の名前で import されても 1 回だけ読み込む（モジュールのキーに `\0alias=<名前>#<パッケージ>` を付ける）。
 
 ### 2. 競合検出・fail-closed 経路・`execute_core` 実行

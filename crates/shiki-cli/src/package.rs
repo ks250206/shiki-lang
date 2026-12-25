@@ -253,13 +253,38 @@ pub fn module_name(dir: &Path, file: &Path) -> Option<String> {
         .map(|_| module)
 }
 
+/// The `tests/` directory of a root package, mounted by
+/// `attach_integration_tests`.
+// The CLI itself reads only `modules`; `compiler_host` passes on the rest.
+#[allow(dead_code)]
+pub struct IntegrationTests {
+    pub dir: PathBuf,
+    /// The name under which the root package imports the modules.
+    pub mount: String,
+    /// The modules, as the root package imports them (`MOUNT.FILE`).
+    pub modules: Vec<String>,
+}
+
+/// The first of `tests`, `__shiki_tests`, `__shiki_tests_1`, ... that names
+/// neither a module of `src` nor a dependency: a mount hides both (ADR 0389).
+fn tests_mount(src: &Path, deps: &BTreeMap<String, usize>) -> String {
+    let taken = |name: &String| {
+        deps.contains_key(name)
+            || src.join(format!("{name}.shiki")).exists()
+            || src.join(name).exists()
+    };
+    let numbered = (1..).map(|i| format!("__shiki_tests_{i}"));
+    ["tests".to_owned(), "__shiki_tests".to_owned()]
+        .into_iter()
+        .chain(numbered)
+        .find(|name| !taken(name))
+        .expect("a directory has finitely many names")
+}
+
 /// Attach a root package's `tests/` directory beside `shiki.toml` as an
 /// internal package that depends on the root package under its manifest name
-/// (with `_` for `-`), returning `(tests_dir, modules)` when active (ADR 0131).
-/// The root package imports the modules below `tests`, or below
-/// `__shiki_tests` when `src/` has its own `tests` module: neither may hide
-/// the other (ADR 0389).
-pub fn attach_integration_tests(project: &mut Project) -> Option<(PathBuf, Vec<String>)> {
+/// (with `_` for `-`), when active (ADR 0131).
+pub fn attach_integration_tests(project: &mut Project) -> Option<IntegrationTests> {
     if project.loose || project.source.is_some() || project.packages[0].snapshot.is_some() {
         return None;
     }
@@ -279,12 +304,7 @@ pub fn attach_integration_tests(project: &mut Project) -> Option<(PathBuf, Vec<S
     if modules.is_empty() {
         return None;
     }
-    let src = &project.packages[0].src;
-    let mount = if src.join("tests.shiki").is_file() || src.join("tests").is_dir() {
-        "__shiki_tests"
-    } else {
-        "tests"
-    };
+    let mount = tests_mount(&project.packages[0].src, &project.packages[0].deps);
     let modules = modules.iter().map(|m| format!("{mount}.{m}")).collect();
     let id = project.packages.len();
     let mut deps = project.packages[0].deps.clone();
@@ -295,8 +315,12 @@ pub fn attach_integration_tests(project: &mut Project) -> Option<(PathBuf, Vec<S
         snapshot: None,
         registry: false,
     });
-    project.packages[0].deps.insert(mount.to_owned(), id);
-    Some((dir, modules))
+    project.packages[0].deps.insert(mount.clone(), id);
+    Some(IntegrationTests {
+        dir,
+        mount,
+        modules,
+    })
 }
 
 fn read_manifest(root: &Path) -> Result<DocumentMut> {

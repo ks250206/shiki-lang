@@ -24,7 +24,7 @@ pub async fn open_with(path: String, locked: Bool, include_tests: Bool) -> Resul
   let rows = await Fs.list(prefix + dir)?
   let mut i = 1
   while i < rows.len() {
-    if rows[i].starts_with("snapshot:") || rows[i].starts_with("pinned:") {
+    if rows[i].starts_with("snapshot:") || rows[i].starts_with("pinned:") || rows[i] == "tests-mount:" {
       roots = roots.insert(rows[i], rows[i + 1])
       i += 2
       continue
@@ -39,12 +39,9 @@ pub async fn open_with(path: String, locked: Bool, include_tests: Bool) -> Resul
 }
 
 // The name under which the entry package imports its `tests/` modules, or ""
-// without them. The host mounts them as `__shiki_tests` when `src/` has its
-// own `tests` module, so neither hides the other (ADR 0389).
-pub fn tests_mount(roots: Map[String, String]) -> String {
-  let dir = roots.get("tests:").unwrap_or("")
-  if dir == "" { "" } else if roots.get(roots.get("src:").unwrap_or("") + "tests") == Some(dir) { "tests" } else { "__shiki_tests" }
-}
+// without them. The host chooses one that hides no module of `src/` and no
+// dependency (ADR 0389).
+pub fn tests_mount(roots: Map[String, String]) -> String { roots.get("tests-mount:").unwrap_or("") }
 
 pub fn module_base(roots: Map[String, String], key: String, base: String) -> (String, String) {
   let first = key.split(".")[0]

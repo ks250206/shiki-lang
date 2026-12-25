@@ -235,7 +235,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     for (from_idx, from_dir) in owners.iter().enumerate() {
       let from_id = if from_idx == 0 { "" } else { from_idx.to_string() }
       for (k, v) in roots.iter() {
-        if k == "src:" || k == "tests:" || k.starts_with("snapshot:") || k.starts_with("pinned:") { continue }
+        if k == "src:" || k == "tests:" || k == "tests-mount:" || k.starts_with("snapshot:") || k.starts_with("pinned:") { continue }
         if k.starts_with(from_dir) {
           let alias = k.substring(from_dir.len(), k.len()).unwrap()
           if !alias.contains("/") {

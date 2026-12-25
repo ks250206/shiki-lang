@@ -586,6 +586,103 @@ fn package_without_tests_deduplicates_dep_and_dep_lib_and_isolates_helpers() {
     }
 }
 
+/// The name under which `tests/` is mounted hides neither a module of `src/`
+/// nor a dependency (ADR 0389): every test runs exactly once.
+#[test]
+fn integration_tests_mount_hides_no_module_and_no_dependency() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let write = |file: &str, text: &str| {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    let manifest = |name: &str, deps: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n{deps}"
+        )
+    };
+    write("other/shiki.toml", &manifest("other", ""));
+    write("other/src/lib.shiki", "pub fn seven() -> Int { 7 }\n");
+    let stage2 = external_stage2();
+
+    // (package, other modules of src/, dependency, the mount)
+    let hidden = "pub fn five() -> Int { 5 }\n@test fn in_hidden() { assert five() == 5 }\n";
+    let other = "__shiki_tests = { path = \"../other\" }\n";
+    for (name, modules, deps, mount) in [
+        ("one", &[][..], "", "__shiki_tests"),
+        ("file", &["__shiki_tests.shiki"], "", "__shiki_tests_1"),
+        ("dir", &["__shiki_tests/lib.shiki"], "", "__shiki_tests_1"),
+        ("alias", &[], other, "__shiki_tests_1"),
+        ("both", &["__shiki_tests_1.shiki"], other, "__shiki_tests_2"),
+    ] {
+        write(&format!("{name}/shiki.toml"), &manifest(name, deps));
+        // The package itself uses what the mount could hide.
+        let mut lib = String::new();
+        let mut value = "2".to_owned();
+        let mut expected = Vec::new();
+        for file in modules {
+            write(&format!("{name}/src/{file}"), hidden);
+            let module = file.trim_end_matches(".shiki").replace('/', ".");
+            lib += &format!("import {module} as hidden\n");
+            value += " + hidden.five()";
+            expected.push(format!("{module}.in_hidden"));
+        }
+        if !deps.is_empty() {
+            lib += "import __shiki_tests as other\n";
+            value += " + other.seven()";
+        }
+        let total = 2 + 5 * modules.len() + if deps.is_empty() { 0 } else { 7 };
+        lib += &format!(
+            "pub fn total() -> Int {{ {value} }}\n@test fn in_lib() {{ assert total() == {total} }}\n"
+        );
+        write(&format!("{name}/src/lib.shiki"), &lib);
+        write(
+            &format!("{name}/src/tests.shiki"),
+            "@test fn in_tests() { assert 1 + 1 == 2 }\n",
+        );
+        write(
+            &format!("{name}/tests/lib.shiki"),
+            &format!("import {name}\n@test fn in_dir() {{ assert {name}.total() == {total} }}\n"),
+        );
+        write(
+            &format!("{name}/tests/more.shiki"),
+            "@test fn in_more() { assert true }\n",
+        );
+        // A module comes after its imports.
+        expected.push("lib.in_lib".into());
+        expected.push("tests.in_tests".into());
+        expected.push(format!("{mount}.in_dir"));
+        expected.push(format!("{mount}.more.in_more"));
+
+        let pkg = root.join(name);
+        let cache = root.join(format!("cache-{name}"));
+        let check = |what: &str, out: Output| {
+            assert!(out.status.success(), "{name} {what}: {out:?}");
+            let summary = json_summary(&out);
+            assert_eq!(
+                summary["passed"],
+                expected.len(),
+                "{name} {what}: {summary}"
+            );
+            assert_eq!(test_names(&summary), expected, "{name} {what}");
+        };
+        let out = run_cli(&pkg, &cache, &["check"], stage2.as_deref());
+        assert!(out.status.success(), "{name} check: {out:?}");
+        let args = ["test", "--format=json"];
+        check("test", run_cli(&pkg, &cache, &args, stage2.as_deref()));
+        let selected = [&args[..], &["--frontend", "stage0"]].concat();
+        check("stage0", run_cli(&pkg, &cache, &selected, None));
+        if let Some(bin) = stage2.as_deref() {
+            let mut cmd = Command::new(bin);
+            cmd.args(["test", ".", "--format=json"])
+                .current_dir(&pkg)
+                .env("SHIKI_TEST_CACHE", &cache);
+            check("standalone", cmd.output().unwrap());
+        }
+    }
+}
+
 #[test]
 fn single_file_test_failure_record_uses_full_path_without_collision() {
     let tmp = tempfile::tempdir().unwrap();
