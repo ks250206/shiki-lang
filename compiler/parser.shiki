@@ -3930,25 +3930,31 @@ fn generics(p: Input, open: Int) -> Array[TypeParam] {
     let mut j = i + 2
     while j < end {
       let stop = until(p, j, end, ["+"])
-      let interface = ty(p, j, stop)
-      bounds = bounds.push(interface)
+      let mut interface = ty(p, j, stop)
       let bracket = until(p, j, stop, ["["])
       if bracket < stop {
         let key = match interface.kind { TypeKind.Named(n, _) => n, _ => name(p, j) }
         let mut at = bracket + 1
         let mut ordinal = 0
+        // `Out = Int` constrains an associated type. It is no type argument.
+        let mut given: Array[TypeExpr] = []
         while at < p.close[bracket] {
           let next = until(p, at, p.close[bracket], [","])
           if at + 1 < next && p.w[at + 1] == "=" {
             equations = equations.push(ast.Equation { interface: key, item: name(p, at), ty: ty(p, at + 2, next) })
-          } else if !["Add", "Sub", "Mul", "Div", "Rem"].contains(key.text) {
-            let item = Name { text: "@" + ordinal.to_string(), span: span(p, at, next) }
-            equations = equations.push(ast.Equation { interface: key, item, ty: ty(p, at, next) })
-            ordinal += 1
+          } else {
+            given = given.push(ty(p, at, next))
+            if !["Add", "Sub", "Mul", "Div", "Rem"].contains(key.text) {
+              let item = Name { text: "@" + ordinal.to_string(), span: span(p, at, next) }
+              equations = equations.push(ast.Equation { interface: key, item, ty: ty(p, at, next) })
+              ordinal += 1
+            }
           }
           at = next + 1
         }
+        if let TypeKind.Named(n, _) = interface.kind { interface = TypeExpr { kind: TypeKind.Named(n, given), ..interface } }
       }
+      bounds = bounds.push(interface)
       j = stop + 1
     }
     if i < end { out = out.push(TypeParam { equations, name: name(p, i), constant, bounds }) }

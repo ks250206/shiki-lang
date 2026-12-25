@@ -352,6 +352,46 @@ fn main() effects { Console } {
     );
 }
 
+/// `Out = Int` in a bound constrains an associated type. It is no argument of
+/// the instance that `Swap[Int]` names.
+#[test]
+fn a_bound_with_an_associated_type_names_its_instance() {
+    let Some(case) = Case::new() else { return };
+    case.prints(
+        "equations",
+        r#"trait Swap[T] {
+  type Out
+  fn swap(self: Self, x: T) -> Self.Out
+}
+struct P { x: Int }
+struct Q { k: Int }
+impl Swap[Int] for P {
+  type Out = Int
+  fn swap(self: Self, x: Int) -> Int { x + self.x }
+}
+impl Swap[String] for P {
+  type Out = String
+  fn swap(self: Self, x: String) -> String { x + "!" }
+}
+trait Use {
+  fn both[X: Swap[Int, Out = Int]](self: Self, x: X) -> Int
+}
+impl Use for Q {
+  fn both[X: Swap[Int, Out = Int]](self: Self, x: X) -> Int { Swap[Int].swap(x, self.k) }
+}
+fn text[X: Swap[String, Out = String]](x: X) -> String { Swap[String].swap(x, "s") }
+fn pick[X: Swap[Int, Out = Int] + Swap[String, Out = String]](x: X) -> (Int, String) {
+  (Swap[Int].swap(x, 1), text(x))
+}
+fn main() effects { Console } {
+  println(Q { k: 40 }.both(P { x: 2 }))
+  println(pick(P { x: 2 }))
+}
+"#,
+        "42\n(3, \"s!\")\n",
+    );
+}
+
 #[test]
 fn one_type_can_implement_several_instances_of_a_trait() {
     let Some(case) = Case::new() else { return };

@@ -233,6 +233,11 @@ fn explicit_const_arguments_and_direct_dyn_dispatch() {
   // The kind `Nat` of a const parameter is not a trait bound of the impl.
   let ring = "trait Size { fn size(self: Self) -> Int }\nstruct Ring[const N: Nat] { step: Int }\nimpl[const N: Nat] Size for Ring[N] { fn size(self: Self) -> Int { N * self.step } }\n"
   assert describe(check_package([("@", ring + "fn f[X: Size](x: X) -> Int { x.size() }\nfn g(x: dyn Size) -> Int { x.size() }\nfn h(r: Ring[3]) -> Int { f(r) + g(r) }\n")])).iter().all(fn(line: String) { !line.starts_with("!") })
+  // `Out = Int` in a bound constrains an associated type. It is no argument.
+  let swap = "trait Swap[T] { type Out\n fn swap(self: Self, x: T) -> Self.Out }\n"
+  assert check_package([("@", swap + "fn f[X: Swap[Int, Out = Int] + Swap[String, Out = String]](x: X) -> Int { Swap[Int].swap(x, 1) }")]).is_ok()
+  let user = "trait Use { fn use_it[X: Swap[Int, Out = Int]](self: Self, x: X) -> Int }\nstruct Q {}\nimpl Use for Q { fn use_it[X: Swap[Int, Out = Int]](self: Self, x: X) -> Int { x.swap(1) } }"
+  assert check_package([("@", swap + user)]).is_ok()
   let generic = "trait Id { fn id[T](self: Self, x: T) -> T }"
   assert check_package([("@", generic + " fn f(v: dyn Id) -> Int { v.id(42) }")]).is_ok()
 }
