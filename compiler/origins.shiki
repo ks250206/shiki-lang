@@ -11,7 +11,6 @@ import ast
 import drafts
 import infer
 import ir
-import lexer
 import origin
 import resolve
 
@@ -111,37 +110,6 @@ fn trace_key(o: Origins, file: Int, n: ast.Name) -> Int {
   let at = home(o, file)
   let (start, end) = written(o, at, n.span.start, n.span.end)
   resolve.packed(resolve.Loc { file: at, start, end })
-}
-
-// Instances of a generic trait get new names before the parser labels the
-// traces of `texts`. Show the text of `sources` instead.
-pub fn spelled(o: Origins, modules: Array[resolve.Module], texts: Array[(String, String)], sources: Array[(String, String)]) -> Array[resolve.Module] {
-  let mut out = modules
-  for (m, md) in modules.iter().enumerate() {
-    if !o.rewrites.iter().any(fn(r: Map[Int, Array[drafts.Part]]) { r.contains_key(md.file) }) { continue }
-    let text = lexer.source_of(texts[md.file].1)
-    let source = lexer.source_of(sources[md.file].1)
-    let mut arena = md.program.arena
-    for (i, e) in md.program.arena.iter().enumerate() {
-      let n = match is_trace(e) { Some(n) => n, None => continue }
-      let mut suffix = ""
-      let mut label = ""
-      if !e.children.is_empty() {
-        let at = md.program.arena[e.children[0]].span
-        let (start, end) = written(o, md.file, at.start, at.end)
-        suffix = " " + lexer.excerpt(text, at.start, at.end) + " = "
-        label = " " + lexer.excerpt(source, start, end) + " = "
-      }
-      // The body of a macro of another module is not in this text.
-      if !n.text.ends_with("]" + suffix) { continue }
-      let (start, _) = written(o, md.file, n.span.start, n.span.end)
-      let line = lexer.excerpt(source, 0, start).split("\n").len()
-      let name = ast.Name { text: "$dbg:" + line.to_string() + "]" + label, ..n }
-      arena[i] = ast.Expr { kind: ast.Syntax.Expr(ast.ExprKind.Call(name)), ..e }
-    }
-    out[m] = resolve.Module { program: ast.Program { arena, ..md.program }, ..md }
-  }
-  out
 }
 
 // Remember the labels of every `dbg!` in `modules`.

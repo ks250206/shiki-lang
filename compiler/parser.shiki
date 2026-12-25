@@ -1097,8 +1097,13 @@ fn type_at(p: Input, a: Int, b: Int, depth: Int, position: String) -> Parsed {
         }
         i += 2
       }
+      // The arguments of a generic trait (ADR 0395). A marker takes none.
       if first && p.w[i] == "[" {
-        return invalid(p, i, format("a trait object of a generic trait (dyn {}[...]) is not supported yet; take a type parameter with the bound X: {}[...] instead (ADR 0161)", bound, bound))
+        nodes = type_list_nodes(p, i, depth)
+        if has_failure(nodes) {
+          return Parsed { nodes, pos: i }
+        }
+        i = closing(p, i) + 1
       }
       first = false
       if p.w[i] != "+" { break }
@@ -3219,6 +3224,14 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
         return bound
       }
       i = bound.pos
+      if p.w[i] == "[" {
+        let args = type_list_nodes(p, i, 0)
+        if has_failure(args) {
+          return Parsed { nodes: args, pos: i }
+        }
+        nodes = nodes.concat(args)
+        i = closing(p, i) + 1
+      }
       if p.w[i] != "+" { break }
     }
   }
@@ -3538,16 +3551,19 @@ fn ty(p: Input, a: Int, b: Int) -> TypeExpr {
     TypeKind.Tuple(types(p, i))
   } else if p.w[i] == "dyn" {
     // `dyn geo.Shape` names one trait, `geo::Shape`, like a named type.
-    let mut bounds: Array[Name] = []
+    let mut bounds: Array[TypeExpr] = []
     let mut j = i + 1
     while j < b {
       if p.ts[j].kind == Kind.Ident {
+        let mut key = name(p, j)
         if j + 2 < b && p.w[j + 1] == "." && p.ts[j + 2].kind == Kind.Ident {
-          bounds = bounds.push(Name { text: p.w[j] + "::" + p.w[j + 2], span: span(p, j, j + 3) })
+          key = Name { text: p.w[j] + "::" + p.w[j + 2], span: span(p, j, j + 3) }
           j += 2
-        } else { bounds = bounds.push(name(p, j)) }
-      }
-      j += 1
+        }
+        let (bound, next) = instance_of(p, key, j + 1, b)
+        bounds = bounds.push(bound)
+        j = next
+      } else { j += 1 }
     }
     TypeKind.Dyn(bounds)
   } else if p.ts[i].kind == Kind.Int { TypeKind.Const(first) }
@@ -3568,6 +3584,14 @@ fn ty(p: Input, a: Int, b: Int) -> TypeExpr {
     } else { TypeKind.Named(first, args) }
   }
   TypeExpr { span: span(p, i, b), kind }
+}
+
+// The trait `key` with the type arguments that start at `at`, if any, and
+// where they end.
+fn instance_of(p: Input, key: Name, at: Int, b: Int) -> (TypeExpr, Int) {
+  let more = at < b && p.w[at] == "[" && p.close[at] > at
+  let args: Array[TypeExpr] = if more { types(p, at) } else { [] }
+  (TypeExpr { span: key.span, kind: TypeKind.Named(key, args) }, if more { p.close[at] + 1 } else { at })
 }
 
 fn generics(p: Input, open: Int) -> Array[TypeParam] {
@@ -4915,6 +4939,11 @@ fn specialize(t: TypeExpr, target: TypeExpr) -> TypeExpr {
       for a in args { items = items.push(specialize(a, target)) }
       TypeExpr { kind: TypeKind.Function(items, specialize(result, target), row_spec, asynchronous), ..t }
     },
+    TypeKind.Dyn(args) => {
+      let mut items: Array[TypeExpr] = []
+      for a in args { items = items.push(specialize(a, target)) }
+      TypeExpr { kind: TypeKind.Dyn(items), ..t }
+    },
     _ => t,
   }
 }
@@ -5328,7 +5357,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
           }
         }
         if n.kind == "Trait" {
-          let mut supers: Array[Name] = []
+          let mut supers: Array[TypeExpr] = []
           let mut j = after
           while j < open {
             if p.w[j] == "[" && p.close[j] > j {
@@ -5337,8 +5366,9 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
             }
             if p.ts[j].kind == Kind.Ident {
               let end = path(p, j).pos
-              supers = supers.push(qualified(p, j, end))
-              j = end
+              let (parent, next) = instance_of(p, qualified(p, j, end), end, open)
+              supers = supers.push(parent)
+              j = next
               continue
             }
             j += 1
@@ -5415,8 +5445,8 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
   let lifted = lift(l, p, owners, arena)?
   arena = lifted.arena
   consts = consts.concat(lifted.consts)
-  let mut parents: Map[String, Array[Name]] = Map.new()
-  for t in traits { if !t.supers.is_empty() { parents = parents.insert(t.name.text, t.supers) } }
+  let mut parents: Map[String, ast.Trait] = Map.new()
+  for t in traits { if !t.supers.is_empty() { parents = parents.insert(t.name.text, t) } }
   let mut records: Map[String, Array[TypeParam]] = Map.new()
   for r in structs { if r.generics.iter().any(fn(g: TypeParam) { !g.bounds.is_empty() }) { records = records.insert(r.name.text, r.generics) } }
   for k in 0..<traits.len() {
@@ -5519,9 +5549,32 @@ fn inspect_comptime() {
   assert match inner.kind { Syntax.Expr(ExprKind.MacroCall(n)) => n.text == "m", _ => false }
 }
 
+// A supertrait of `item` for the type arguments `args` of `item`. A default
+// body names its own trait without arguments and keeps the parameters.
+fn supertrait(item: ast.Trait, parent: TypeExpr, args: Array[TypeExpr]) -> TypeExpr {
+  if args.is_empty() || args.len() != item.generics.len() {
+    return parent
+  }
+  replaced(parent, item.generics.iter().map(fn(g: TypeParam) { g.name.text }).collect(), args)
+}
+
+fn replaced(t: TypeExpr, names: Array[String], values: Array[TypeExpr]) -> TypeExpr {
+  let each = fn(items: Array[TypeExpr]) { items.iter().map(fn(a: TypeExpr) { replaced(a, names, values) }).collect() }
+  match t.kind {
+    TypeKind.Named(n, args) => match names.index_of(n.text) {
+      Some(i) if args.is_empty() => TypeExpr { span: t.span, ..values[i] },
+      _ => TypeExpr { kind: TypeKind.Named(n, each(args)), ..t },
+    },
+    TypeKind.Tuple(args) => TypeExpr { kind: TypeKind.Tuple(each(args)), ..t },
+    TypeKind.Function(args, result, effects_row, asynchronous) => TypeExpr { kind: TypeKind.Function(each(args), replaced(result, names, values), effects_row, asynchronous), ..t },
+    TypeKind.Dyn(args) => TypeExpr { kind: TypeKind.Dyn(each(args)), ..t },
+    _ => t,
+  }
+}
+
 // Struct bounds are inherited by parameter position. Expand supertraits
 // breadth-first and keep the declaration span of each inherited bound.
-fn expanded_bounds(params: Array[TypeParam], extra: Array[ast.WhereBound], record: Array[TypeParam], parents: Map[String, Array[Name]]) -> Array[ast.WhereBound] {
+fn expanded_bounds(params: Array[TypeParam], extra: Array[ast.WhereBound], record: Array[TypeParam], parents: Map[String, ast.Trait]) -> Array[ast.WhereBound] {
   if record.is_empty() && parents.is_empty() {
     return extra
   }
@@ -5535,15 +5588,15 @@ fn expanded_bounds(params: Array[TypeParam], extra: Array[ast.WhereBound], recor
   all = all.concat(extra)
   let mut seen: Set[(String, String)] = Set.new()
   for pair in all {
-    match pair.bound.kind { TypeKind.Named(n, _) => { seen = seen.insert((pair.param.text, n.text)) }, _ => () }
+    match pair.bound.kind { TypeKind.Named(_, _) => { seen = seen.insert((pair.param.text, ast.plain_type(pair.bound))) }, _ => () }
   }
   for j in 0..<record.len() {
     if j >= params.len() { break }
     let key = params[j].name
     for ty in record[j].bounds {
       match ty.kind {
-        TypeKind.Named(n, _) if !seen.contains((key.text, n.text)) => {
-          seen = seen.insert((key.text, n.text))
+        TypeKind.Named(_, _) if !seen.contains((key.text, ast.plain_type(ty))) => {
+          seen = seen.insert((key.text, ast.plain_type(ty)))
           all = all.push(ast.WhereBound { param: key, bound: ty })
         },
         _ => (),
@@ -5554,18 +5607,23 @@ fn expanded_bounds(params: Array[TypeParam], extra: Array[ast.WhereBound], recor
   while j < all.len() {
     let pair = all[j]
     j += 1
-    let names = match pair.bound.kind { TypeKind.Named(n, _) => parents.get(n.text).unwrap_or([]), _ => [] }
-    for n in names {
-      let key = (pair.param.text, n.text)
-      if seen.contains(key) { continue }
-      seen = seen.insert(key)
-      all = all.push(ast.WhereBound { param: pair.param, bound: TypeExpr { span: n.span, kind: TypeKind.Named(n, []) } })
+    let (head, args) = ast.trait_of(pair.bound)
+    // `trait A[T]: A[Array[T]]` has no end; `resolve` reports it.
+    if all.len() > 4096 { break }
+    if let Some(item) = parents.get(head.text) {
+      for parent in item.supers {
+        let bound = supertrait(item, parent, args)
+        let key = (pair.param.text, ast.plain_type(bound))
+        if seen.contains(key) { continue }
+        seen = seen.insert(key)
+        all = all.push(ast.WhereBound { param: pair.param, bound })
+      }
     }
   }
   all[start..<all.len()]
 }
 
-fn expand_methods(methods: Array[Function], record: Array[TypeParam], parents: Map[String, Array[Name]]) -> Array[Function] {
+fn expand_methods(methods: Array[Function], record: Array[TypeParam], parents: Map[String, ast.Trait]) -> Array[Function] {
   let mut output: Array[Function] = []
   for f in methods {
     let s = f.signature
@@ -5587,7 +5645,7 @@ fn static_traits(traits: Array[ast.Trait]) -> Set[String] {
     let before = seen.len()
     for t in traits {
       for parent in t.supers {
-        if seen.contains(parent.text) { seen = seen.insert(t.name.text) }
+        if seen.contains(ast.trait_of(parent).0.text) { seen = seen.insert(t.name.text) }
       }
     }
     if seen.len() == before { break }
@@ -5719,279 +5777,18 @@ fn pattern_sugar() {
   assert match inner.kind { Syntax.Expr(ExprKind.Match(items)) => items[1].implicit, _ => false }
 }
 
-// Instantiate closed trait-object heads before parsing the Stage 0 subset.
-// The key is a token sequence, so trivia cannot change type identity.
-// `from` and `to` are the bytes of its first use.
-struct Instance { head: String, args: Array[String], symbol: String, from: Int, to: Int }
-
-fn instance_args(p: Input, open: Int, bindings: Map[String, String]) -> Array[String] {
-  let mut args: Array[String] = []
-  let mut start = open + 1
-  while start < p.close[open] {
-    let end = until(p, start, p.close[open], [","])
-    let mut words: Array[String] = []
-    for j in start..<end { words = words.push(bindings.get(p.w[j]).unwrap_or(p.w[j])) }
-    args = args.push(words.join(" "))
-    start = end + 1
-  }
-  args
-}
-
 // The declared names of generic parameters, without their bounds:
 // `[T: Eq, const N: Int]` declares T and N.
 fn parameter_names(p: Input, open: Int) -> Array[String] {
   let mut out: Array[String] = []
-  for arg in instance_args(p, open, Map.new()) {
+  for (from, to) in segments(p, open) {
     let mut found = ""
-    for word in arg.split(" ") {
+    for word in p.w[from..<to] {
       if found == "" && word != "const" && word != "\n" && word != "" { found = word }
     }
     out = out.push(found)
   }
   out
-}
-
-// An instance that still names a generic parameter stays generic.
-fn closed(args: Array[String], open: Set[String]) -> Bool {
-  for arg in args {
-    for word in arg.split(" ") {
-      if open.contains(word) {
-        return false
-      }
-    }
-  }
-  true
-}
-
-fn instance_key(head: String, args: Array[String]) -> String {
-  let mut parts: Array[String] = [head.byte_len().to_string() + ":" + head]
-  for a in args { parts = parts.push(a.byte_len().to_string() + ":" + a) }
-  parts.join("|")
-}
-
-fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[String], bindings: Map[String, String], known: Array[Instance], known_index: Map[String, String], prefix: String, by: origin.Marks) -> (String, Array[Instance], Map[String, String], Array[(Int, Int, Int)]) {
-  let mut instances = known
-  let mut index = known_index
-  let mut sites: Array[(Int, Int, Int)] = []
-  let mut out = ""
-  let mut pos = p.ts[a].first
-  let mut start = p.ts[a].start
-  let mut i = a
-  while i < b {
-    let word = p.w[i]
-    let args = if names.contains(word) && p.w[i + 1] == "[" && p.close[i + 1] < b { instance_args(p, i + 1, bindings) } else { [] }
-    if !args.is_empty() && closed(args, open) {
-      let key = instance_key(word, args)
-      let symbol = match index.get(key) {
-        Some(existing) => existing,
-        None => {
-          let fresh = prefix + instances.len().to_string()
-          instances = instances.push(Instance { head: word, args, symbol: fresh, from: p.ts[i].start, to: p.ts[p.close[i + 1]].end })
-          index = index.insert(key, fresh)
-          fresh
-        },
-      }
-      out += origin.copied(by, start, lexer.slice(p.source.chars, pos, p.ts[i].first)) + origin.replaced(by, p.ts[i].start, p.ts[p.close[i + 1]].end, symbol)
-      sites = sites.push((p.ts[i].start, p.ts[p.close[i + 1]].end, symbol.byte_len()))
-      i = p.close[i + 1]
-      pos = p.ts[i].last
-      start = p.ts[i].end
-    } else if bindings.contains_key(word) {
-      out += origin.copied(by, start, lexer.slice(p.source.chars, pos, p.ts[i].first)) + origin.replaced(by, p.ts[i].start, p.ts[i].end, bindings.get(word).unwrap())
-      pos = p.ts[i].last
-      start = p.ts[i].end
-    }
-    i += 1
-  }
-  (out + origin.copied(by, start, lexer.slice(p.source.chars, pos, p.ts[b].first)), instances, index, sites)
-}
-
-pub fn specialize_objects(source: String) -> String { specialize_mapped(source).0 }
-
-// Map a byte offset of the specialized source back to the source as
-// written: each site is (start, end, length of its replacement). A site with a
-// negative length is text after the source, (start of its cause, offset,
-// -length).
-pub fn unspecialize(sites: Array[(Int, Int, Int)], at: Int, limit: Int) -> Int {
-  let mut delta = 0
-  for (a, b, n) in sites {
-    if n < 0 {
-      if at >= b && at < b - n {
-        return a
-      }
-      continue
-    }
-    if at < a + delta {
-      return at - delta
-    }
-    if at < a + delta + n {
-      return a
-    }
-    delta += n - (b - a)
-  }
-  if at - delta > limit { limit } else { at - delta }
-}
-
-pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) { specialize_with(source, origin.unmarked()) }
-
-// The specialized source with the marks of `origin`.
-pub fn specialize_marked(source: String) -> String { specialize_with(source, origin.marks(source)).0 }
-
-// Single-pass specialization returning marked text and shift sites only when changed.
-pub fn specialize_marked_mapped(source: String) -> Option[(String, Array[(Int, Int, Int)])] {
-  if !source.contains("dyn") || !source.contains("trait") || !source.contains("[") {
-    return None
-  }
-  let (marked, sites) = specialize_with(source, origin.marks(source))
-  if sites.is_empty() { None } else { Some((marked, sites)) }
-}
-
-// An instance has lost the type arguments of its trait. When the trait bounds
-// them, a function that is never called keeps the obligation: its bound names a
-// trait with the same parameters and, as arguments, those of the instance, so
-// the checker treats `impl Holder[No]` and `dyn Holder[No]` as any other use
-// of `Holder[No]` (ADR 0391). `carried` gives the name to show for it.
-fn obligation(inst: Instance, params: Array[(String, String)]) -> String {
-  if !params.iter().any(fn(e: (String, String)) { e.1 != "" }) {
-    return ""
-  }
-  let shown = params.iter().map(fn(e: (String, String)) { if e.1 == "" { e.0 } else { e.0 + ": " + e.1 } }).collect().join(", ")
-  let name = inst.symbol + CARRIER + inst.head
-  format("\ntrait {0}[{1}] {{}}\nfn {0}_use[ShikiHolder: {0}[{2}]]() {{}}\n", name, shown, inst.args.join(", "))
-}
-
-const CARRIER: String = "_of_"
-
-// The trait that a synthetic one of `obligation` stands for.
-pub fn carried(name: String) -> String {
-  match name.rsplit_once("ShikiObjectInstance") {
-    Some((_, rest)) => match rest.split_once(CARRIER) { Some((_, head)) => head, None => name },
-    None => name,
-  }
-}
-
-fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int, Int)]) {
-  let same = origin.copied(by, 0, source)
-  if !source.contains("dyn") || !source.contains("trait") || !source.contains("[") {
-    return (same, [])
-  }
-  let p = prepare(lexer.lex(source))
-  if !p.errors.is_empty() {
-    return (same, [])
-  }
-  // Only the generic traits a closed `dyn X[...]` reaches, through their
-  // supertraits, are instantiated, and only their closed instances are
-  // renamed. Other generic traits and their uses stay as written.
-  let mut templates: Map[String, (Int, Int)] = Map.new()
-  let mut heads: Array[String] = []
-  let mut open: Set[String] = Set.new()
-  let end = p.w.len() - 1
-  for i in 0..<end - 2 {
-    if p.w[i] == "trait" && p.w[i + 2] == "[" {
-      let body = until(p, p.close[i + 2] + 1, end, ["{"])
-      if body >= end {
-        return (same, [])
-      }
-      templates = templates.insert(p.w[i + 1], (i, p.close[body] + 1))
-    }
-    if p.w[i] == "dyn" && p.w[i + 2] == "[" && !heads.contains(p.w[i + 1]) { heads = heads.push(p.w[i + 1]) }
-    if ["fn", "struct", "enum", "trait", "type", "newtype"].contains(p.w[i]) && p.w[i + 2] == "[" {
-      for n in parameter_names(p, i + 2) { open = open.insert(n) }
-    }
-    if p.w[i] == "impl" && p.w[i + 1] == "[" {
-      for n in parameter_names(p, i + 1) { open = open.insert(n) }
-    }
-  }
-  let mut names: Set[String] = Set.new()
-  let mut index = 0
-  while index < heads.len() {
-    let head = heads[index]
-    if let Some((i, after)) = templates.get(head) {
-      names = names.insert(head)
-      for j in i + 2..<after - 1 {
-        if templates.contains_key(p.w[j]) && p.w[j + 1] == "[" && !heads.contains(p.w[j]) { heads = heads.push(p.w[j]) }
-      }
-    }
-    index += 1
-  }
-  if names.is_empty() {
-    return (same, [])
-  }
-  let mut prefix = "ShikiObjectInstance"
-  while source.contains(prefix) { prefix += "X" }
-  // A reached declaration the parser cannot take as written, with a
-  // supertrait, is dropped; its lines stay.
-  let mut out = origin.copied(by, 0, lexer.slice(p.source.chars, 0, p.ts[0].first))
-  let mut sites: Array[(Int, Int, Int)] = []
-  let mut instances: Array[Instance] = []
-  let mut inst_index: Map[String, String] = Map.new()
-  let mut pos = 0
-  for i in 0..<end - 2 {
-    if p.w[i] != "trait" || p.w[i + 2] != "[" || !names.contains(p.w[i + 1]) { continue }
-    let (_, after) = templates.get(p.w[i + 1]).unwrap()
-    if p.w[p.close[i + 2] + 1] != ":" { continue }
-    let start = if i > 0 && p.w[i - 1] == "pub" { i - 1 } else { i }
-    let (part, next, next_index, moved) = specialize_range(p, pos, start, names, open, Map.new(), instances, inst_index, prefix, by)
-    instances = next
-    inst_index = next_index
-    sites = sites.concat(moved)
-    let mut lines = ""
-    for ch in p.source.chars[p.ts[start].first..<p.ts[after].first] {
-      if ch == '\n' { lines += "\n" }
-    }
-    out += part + origin.replaced(by, p.ts[start].start, p.ts[after].start, lines)
-    sites = sites.push((p.ts[start].start, p.ts[after].start, lines.byte_len()))
-    pos = after
-  }
-  let (part, initial, initial_index, moved) = specialize_range(p, pos, end, names, open, Map.new(), instances, inst_index, prefix, by)
-  out += part
-  sites = sites.concat(moved)
-  instances = initial
-  inst_index = initial_index
-  let mut size = source.byte_len()
-  for (a, b, n) in sites { size += n - (b - a) }
-  let mut bodies = ""
-  index = 0
-  while index < instances.len() {
-    if index >= 1024 {
-      return (same, [])
-    }
-    let inst = instances[index]
-    let (i, after) = templates.get(inst.head).unwrap()
-    let params = parameter_names(p, i + 2)
-    if params.len() != inst.args.len() {
-      return (same, [])
-    }
-    let mut bindings: Map[String, String] = Map.new()
-    for j in 0..<params.len() { bindings = bindings.insert(params[j], inst.args[j]) }
-    let count = instances.len()
-    let mut bounds: Array[(String, String)] = []
-    for (from, to) in segments(p, i + 2) {
-      let first = nl(p, from)
-      if p.w[first] == "const" || p.w[first + 1] != ":" {
-        bounds = bounds.push((lexer.slice(p.source.chars, p.ts[from].first, p.ts[to - 1].last), ""))
-        continue
-      }
-      let (text, next, next_index, _) = specialize_range(p, first + 2, to, names, open, bindings, instances, inst_index, prefix, origin.unmarked())
-      instances = next
-      inst_index = next_index
-      bounds = bounds.push((p.w[first], text))
-    }
-    let owed = obligation(inst, bounds)
-    if owed != "" {
-      out += origin.replaced(by, inst.from, inst.to, owed)
-      sites = sites.push((inst.from, size, -owed.byte_len()))
-      size += owed.byte_len()
-    }
-    let (body, next, next_index, _) = specialize_range(p, p.close[i + 2] + 1, after, names, open, bindings, instances, inst_index, prefix, by)
-    instances = next
-    inst_index = next_index
-    // What an instance needs is needed where the instance is.
-    for k in count..<instances.len() { instances[k] = Instance { from: inst.from, to: inst.to, ..instances[k] } }
-    bodies += "\n" + (if i > 0 && p.w[i - 1] == "pub" { "pub " } else { "" }) + "trait " + inst.symbol + " " + body + "\n"
-    index += 1
-  }
-  (out + bodies, sites)
 }
 
 // ---- host source -----------------------------------------------------------
@@ -6521,8 +6318,8 @@ fn extended(source: String, impls: Array[ast.Impl]) -> (Array[ast.Impl], Array[(
   let replaced = impls.iter().filter(fn(i: ast.Impl) { !i.derived && i.target.span.start > own }).filter_map(fn(i: ast.Impl) { i.interface.map(fn(t: TypeExpr) { ast.type_text(t).split(" ")[1] }) }).collect()
   let mut out: Array[ast.Impl] = []
   let mut dropped: Array[(ast.Impl, Int)] = []
-  // A copy counts the impls before it. An offset would not survive the
-  // rewriting of trait objects (`specialize_with`).
+  // A copy counts the impls before it. An offset would not survive a later
+  // edit of the copied text.
   let written = impls.iter().filter(fn(i: ast.Impl) { !i.derived && i.interface != None }).map(fn(i: ast.Impl) { i.target.span.start }).collect().sorted()
   for item in impls {
     let at = item.target.span.start
@@ -6563,9 +6360,9 @@ fn default_bodies_and_blanket_impls_have_a_copy_for_each_instance() {
   assert written(map, 5, 9) == (5, 9) && instantiated(text) == text && authored(text) == source && authored("a\n") == "a\n"
   let blanket = "trait A { fn a(self: Self) -> Int }\ntrait B { fn b(self: Self) -> Int }\nimpl[T: A] B for T { fn b(self: Self) -> Int { self.a() } }\nimpl A for Int { fn a(self: Self) -> Int { self } }\nimpl A for Array[Int] { fn a(self: Self) -> Int { 0 } }\n"
   assert instantiated(blanket).contains("impl B for Int { fn b") && instantiated(blanket).contains("impl B for Array[Int] { fn b")
-  // A trait object renames `Get[Int]` before the parser reads the copies.
+  // A trait object leaves the copies as they are (ADR 0395).
   let object = source.replace("impl Get[S", "fn a(x: dyn Get[Int], y: dyn Get[Int]) {}\ntrait Set[T] { fn set(self: Self) -> T }\nimpl Get[S") + "impl Set[Int] for P { fn set(self: Self) -> Int { 1 } }\n"
-  let program = parse_syntax(specialize_objects(instantiated(object))).unwrap()
+  let program = parse_syntax(instantiated(object)).unwrap()
   assert program.impls.iter().map(fn(i: ast.Impl) { (i.methods.len(), i.inherited) }).collect() == [(2, ["all"]), (2, ["all"]), (1, [])]
 }
 
@@ -6621,26 +6418,17 @@ fn a_source_with_a_missing_token_gets_no_copy_and_no_trap() {
   }
 }
 
-// A bounded template leaves its obligation after the source, and each offset
-// of it maps to the `dyn` that needs it.
+// The parser keeps the arguments of the trait of an object and of each
+// supertrait, which replace the parameters of an inherited bound (ADR 0395).
 @test
-fn an_object_instance_keeps_the_bounds_of_its_trait() {
-  let source = "trait Holder[T: Eq] { fn holds(self: Self, x: T) -> Bool }\nstruct No { f: fn(Int) -> Int }\nfn f(h: dyn Holder[No]) {}\nfn main() {}\n"
-  let (text, sites) = specialize_mapped(source)
-  let owed = "trait ShikiObjectInstance0_of_Holder[T: Eq] {}\nfn ShikiObjectInstance0_of_Holder_use[ShikiHolder: ShikiObjectInstance0_of_Holder[No]]() {}\n"
-  assert text.contains(owed)
-  assert parse_syntax(text).is_ok()
-  let cause = source.split("dyn Holder").get(0).unwrap().byte_len()
-  let start = text.split(owed).get(0).unwrap().byte_len()
-  for k in 0..<owed.byte_len() {
-    let at = unspecialize(sites, start + k, source.byte_len())
-    assert at >= cause && at < cause + "dyn Holder[No]".byte_len()
-  }
-  for word in ["struct No", "fn main"] {
-    let there = text.split(word).get(0).unwrap().byte_len()
-    assert unspecialize(sites, there, source.byte_len()) == source.split(word).get(0).unwrap().byte_len()
-  }
-  assert carried("ShikiObjectInstance0_of_Holder") == "Holder" && carried("Holder") == "Holder"
-  // Without a bound there is nothing to keep.
-  assert !specialize_objects(source.replace("[T: Eq]", "[T]")).contains("_of_Holder")
+fn objects_and_supertraits_take_type_arguments() {
+  let source = "import m\ntrait Base[T] { fn base(self: Self) -> T }\ntrait Show[T]: Base[Array[T]] + m.Other[T, Int] { fn show(self: Self) -> T }\nfn f[X: Show[Bool]](x: X, y: dyn m.Conv[Int, dyn Base[X]] + Send + Sync) {}\n"
+  let program = parse_syntax(source).unwrap()
+  let spelled = fn(items: Array[TypeExpr]) { items.iter().map(ast.plain_type).collect() }
+  assert spelled(program.traits[1].supers) == ["Base[Array[T]]", "m::Other[T,Int]"]
+  let s = program.functions[0].signature
+  assert spelled(s.bounds.iter().map(fn(b: ast.WhereBound) { b.bound }).collect()) == ["Base[Array[Bool]]", "m::Other[Bool,Int]"]
+  assert ast.plain_type(s.params[1].annotation.unwrap()) == "dyn m::Conv[Int,dyn Base[X]]+Send+Sync"
+  assert parse_syntax("fn f(x: dyn Show[]) {}").is_err()
+  assert parse_syntax("trait A: B[ {}").is_err()
 }

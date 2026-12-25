@@ -169,7 +169,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         None => {
           let lex_s2 = stage2_req.lexical_reason(source)
           if lex_s2 != "" && stage2_reason == "" { stage2_reason = lex_s2 }
-          let tree = match parser.parse_with(parser.specialize_objects(source), implicit) {
+          let tree = match parser.parse_with(source, implicit) {
             Ok(t) => t,
             Err(_) => if docs.is_empty() {
               break
@@ -350,8 +350,8 @@ async fn register_host(sources: Array[(String, String)], adapted: check.Adapted)
 // diagnostic against a projected object or interpolated string would use
 // byte offsets in generated code. Keep the original location instead.
 fn stage2_syntax(source: String) -> Bool {
-  // The seed accepts ordinary trait objects. Only specialization rewrites them here.
-  if parser.specialize_objects(source) != source {
+  // The seed accepts ordinary trait objects, not those of a generic trait.
+  if stage2_req.generic_object(source) {
     return true
   }
   if parser.host_syntax(source).unwrap_or(source) != source {

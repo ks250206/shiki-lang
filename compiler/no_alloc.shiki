@@ -83,7 +83,7 @@ fn trait_method(g: Globals, interface: String, method: String) -> Option[(String
           }
         }
         for sup in tr.supers {
-          let q = resolve.canonical(g, home, sup.text)
+          let q = resolve.canonical(g, home, resolve.head(sup))
           stack = stack.push(q)
         }
       }

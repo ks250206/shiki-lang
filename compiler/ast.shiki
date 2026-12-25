@@ -168,7 +168,8 @@ pub enum TypeKind {
   Named(Name, Array[TypeExpr]),
   Tuple(Array[TypeExpr]),
   Function(Array[TypeExpr], TypeExpr, Effects, Bool),
-  Dyn(Array[Name]),
+  // The trait of an object with its arguments, then its marker traits.
+  Dyn(Array[TypeExpr]),
   Const(Name),
   Projection(Name, Name),
 }
@@ -203,7 +204,7 @@ pub struct Field { pub name: Name, pub ty: TypeExpr, pub visibility: Visibility,
 pub struct Struct { pub invariants: Array[Int], pub affine: Bool, pub name: Name, pub generics: Array[TypeParam], pub fields: Array[Field], pub attributes: Array[Attribute], pub visibility: Visibility }
 pub struct Variant { pub name: Name, pub fields: Array[Field], pub attributes: Array[Attribute] }
 pub struct Enum { pub affine: Bool, pub name: Name, pub generics: Array[TypeParam], pub variants: Array[Variant], pub attributes: Array[Attribute], pub visibility: Visibility }
-pub struct Trait { pub name: Name, pub generics: Array[TypeParam], pub supers: Array[Name], pub associated: Array[Name], pub methods: Array[Prototype], pub defaults: Array[Function], pub visibility: Visibility }
+pub struct Trait { pub name: Name, pub generics: Array[TypeParam], pub supers: Array[TypeExpr], pub associated: Array[Name], pub methods: Array[Prototype], pub defaults: Array[Function], pub visibility: Visibility }
 pub struct Impl {
   pub associated: Array[(Name, TypeExpr)], pub bounds: Array[WhereBound], pub generics: Array[TypeParam], pub target: TypeExpr, pub interface: Option[TypeExpr], pub methods: Array[Function], pub derived: Bool,
   // The methods that `parser.instantiated` copied from the trait's defaults.
@@ -292,6 +293,24 @@ fn type_list(items: Array[TypeExpr]) -> String {
   "[" + out.join(",") + "]"
 }
 
+// The name and arguments of the trait in a supertrait list or `dyn` type.
+pub fn trait_of(t: TypeExpr) -> (Name, Array[TypeExpr]) {
+  match t.kind { TypeKind.Named(n, args) => (n, args), _ => (Name { text: "", span: t.span }, []) }
+}
+
+// A type without its position, to compare what two places name.
+pub fn plain_type(t: TypeExpr) -> String {
+  let list = fn(items: Array[TypeExpr]) { items.iter().map(plain_type).collect().join(",") }
+  match t.kind {
+    TypeKind.Named(n, args) => n.text + (if args.is_empty() { "" } else { "[" + list(args) + "]" }),
+    TypeKind.Tuple(args) => "(" + list(args) + ")",
+    TypeKind.Const(n) => n.text,
+    TypeKind.Projection(a, b) => a.text + "." + b.text,
+    TypeKind.Function(params, result, row, asynchronous) => (if asynchronous { "async " } else { "" }) + "fn(" + list(params) + ")->" + plain_type(result) + "!" + row.labels.iter().map(fn(n: Name) { n.text }).collect().join(",") + (match row.tail { Some(n) => "|" + n.text, None => "" }),
+    TypeKind.Dyn(bounds) => "dyn " + bounds.iter().map(plain_type).collect().join("+"),
+  }
+}
+
 pub fn type_text(t: TypeExpr) -> String {
   match t.kind {
     TypeKind.Named(n, args) => {
@@ -315,7 +334,9 @@ pub fn type_text(t: TypeExpr) -> String {
     TypeKind.Function(params, result, row, asynchronous) => format("fn {}{}->{}!{}", asynchronous, type_list(params), type_text(result), effect_text(row)),
     TypeKind.Dyn(bounds) => {
       let mut names: Array[String] = []
-      for n in bounds { names = names.push(named("bound", n)) }
+      for t in bounds {
+        if let TypeKind.Named(n, args) = t.kind { names = names.push(named("bound", n) + (if args.is_empty() { "" } else { type_list(args) })) }
+      }
       "dyn " + names.join("+")
     },
   }
@@ -431,7 +452,9 @@ pub fn describe_program(program: Program) -> Array[String] {
   for item in program.traits {
     lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
     lines = lines.push(named("trait", item.name)).concat(generic_lines(item.generics))
-    for n in item.supers { lines = lines.push(named("super", n)) }
+    for t in item.supers {
+      if let TypeKind.Named(n, args) = t.kind { lines = lines.push(named("super", n) + (if args.is_empty() { "" } else { type_list(args) })) }
+    }
     for n in item.associated { lines = lines.push(named("associated", n)) }
     for m in item.methods { lines = lines.push(named(format("prototype {}", m.no_alloc), m.name)).concat(signature_lines(m)) }
     for m in item.defaults { lines = lines.push(named("default", m.signature.name)).concat(signature_lines(m.signature)) }

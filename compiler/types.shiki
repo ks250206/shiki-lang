@@ -27,8 +27,9 @@ pub struct Dim {
   pub scale: TempScale,
 }
 
-// Structured trait object reference: canonical head trait name plus Send/Sync markers.
-pub struct TraitRef { pub name: String, pub send: Bool, pub sync: Bool }
+// Structured trait object reference: canonical head trait name, the type
+// arguments of a generic trait (ADR 0395) and the Send/Sync markers.
+pub struct TraitRef { pub name: String, pub args: Array[Ty], pub send: Bool, pub sync: Bool }
 
 pub enum Ty {
   TyUnit,
@@ -77,12 +78,26 @@ pub fn tuple(items: Array[Ty]) -> Ty { Ty.TyNamed(TUPLE, items) }
 
 pub fn function(params: Array[Ty], result: Ty) -> Ty { Ty.TyFn(params, result, pure()) }
 
-pub fn trait_ref(name: String, send: Bool, sync: Bool) -> TraitRef { TraitRef { name, send, sync } }
+pub fn trait_ref(name: String, send: Bool, sync: Bool) -> TraitRef { TraitRef { name, args: [], send, sync } }
 
-pub fn dyn_trait(name: String, send: Bool, sync: Bool) -> Ty { Ty.TyDyn(TraitRef { name, send, sync }) }
+pub fn dyn_trait(name: String, send: Bool, sync: Bool) -> Ty { Ty.TyDyn(trait_ref(name, send, sync)) }
+
+// The object of the instance `args` of a trait, without markers.
+pub fn dyn_of(name: String, args: Array[Ty]) -> Ty { Ty.TyDyn(TraitRef { args, ..trait_ref(name, false, false) }) }
+
+// One instance of a trait as a program writes it, `Conv[Int]`.
+pub fn show_instance(name: String, args: Array[Ty]) -> String { if args.is_empty() { name } else { name + "[" + show_list(args) + "]" } }
+
+// The table key of an instance: the name alone for a trait without type
+// parameters. No trait name contains a zero byte.
+pub fn instance_key(name: String, args: Array[Ty]) -> String {
+  let mut out = name
+  for a in args { out += "\0" + key(a) }
+  out
+}
 
 pub fn show_trait_ref(r: TraitRef) -> String {
-  r.name + (if r.send { " + Send" } else { "" }) + (if r.sync { " + Sync" } else { "" })
+  show_instance(r.name, r.args) + (if r.send { " + Send" } else { "" }) + (if r.sync { " + Sync" } else { "" })
 }
 
 pub fn trait_has_marker(r: TraitRef, marker: String) -> Bool {
@@ -147,6 +162,12 @@ pub fn row_key(row: Row) -> String {
   cb + tail + row.labels.len().to_string() + "[" + parts.join(",") + "]"
 }
 
+fn keys(args: Array[Ty]) -> String {
+  let mut parts: Array[String] = []
+  for a in args { parts = parts.push(key(a)) }
+  args.len().to_string() + "(" + parts.join(",") + ")"
+}
+
 pub fn key(t: Ty) -> String {
   match t {
     Ty.TyUnit => "u",
@@ -161,15 +182,13 @@ pub fn key(t: Ty) -> String {
     Ty.TyNarrow(n) => "r" + seg(n),
     Ty.TyParam(n) => "p" + seg(n),
     Ty.TyVar(n) => "x" + n.to_string() + ";",
-    Ty.TyDyn(r) => "T" + seg(r.name) + (if r.send { "1" } else { "0" }) + (if r.sync { "1" } else { "0" }),
+    Ty.TyDyn(r) => (if r.args.is_empty() { "T" + seg(r.name) } else { "G" + seg(r.name) + keys(r.args) }) + (if r.send { "1" } else { "0" }) + (if r.sync { "1" } else { "0" }),
     Ty.TyNat(n) => "N" + n.to_string() + ";",
     Ty.TyDim(d) => "D" + seg(d.name) + d.kg.to_string() + "," + d.m.to_string() + "," + d.s.to_string() + "," + d.a.to_string() + "," + d.k.to_string() + "," + d.mol.to_string() + "," + d.cd.to_string() + "," + temp_scale_code(d.scale),
     Ty.TyProj(owner, item) => "P" + seg(owner) + seg(item),
     Ty.TyOther(n) => "o" + seg(n),
     Ty.TyNamed(n, args) => {
-      let mut parts: Array[String] = []
-      for a in args { parts = parts.push(key(a)) }
-      "a" + seg(n) + args.len().to_string() + "(" + parts.join(",") + ")"
+      "a" + seg(n) + keys(args)
     },
     Ty.TyArray(a) => "A(" + key(a) + ")",
     Ty.TySet(a) => "S(" + key(a) + ")",
@@ -273,6 +292,7 @@ pub fn parts(t: Ty) -> Array[Ty] {
     Ty.TyResult(a, e) => [a, e],
     Ty.TyEnumMap(k, v) => [k, v],
     Ty.TyFn(params, result, _) => params.push(result),
+    Ty.TyDyn(r) => r.args,
     _ => [],
   }
 }
@@ -294,6 +314,7 @@ pub fn rebuild(t: Ty, items: Array[Ty]) -> Ty {
     Ty.TyResult(_, _) => Ty.TyResult(items[0], items[1]),
     Ty.TyEnumMap(_, _) => Ty.TyEnumMap(items[0], items[1]),
     Ty.TyFn(_, _, row) => Ty.TyFn(items[0..<items.len() - 1], items[items.len() - 1], row),
+    Ty.TyDyn(r) => Ty.TyDyn(TraitRef { args: items, ..r }),
     _ => t,
   }
 }
@@ -454,6 +475,8 @@ pub fn head(t: Ty) -> String {
     Ty.TyResult(_, _) => "Result",
     Ty.TyEnumMap(_, _) => "EnumMap",
     Ty.TyFn(_, _, _) => "fn",
+    // The arguments are components: `dyn Conv[_]` and `dyn Conv[Int]` agree.
+    Ty.TyDyn(r) => "dyn " + show_trait_ref(TraitRef { args: [], ..r }),
     _ => show(t),
   }
 }
@@ -895,6 +918,17 @@ fn structured_nat_dim_proj_and_dyn() {
   assert show(dyn_trait("Show", true, true)) == "dyn Show + Send + Sync"
   assert trait_has_marker(trait_ref("Show", true, false), "Send")
   assert !trait_has_marker(trait_ref("Show", true, false), "Sync")
+  let conv = fn(t: Ty) { Ty.TyDyn(TraitRef { args: [t], ..trait_ref("m::Conv", true, false) }) }
+  assert show(conv(Ty.TyInt)) == "dyn m::Conv[Int] + Send"
+  assert key(conv(Ty.TyInt)) != key(conv(Ty.TyString))
+  assert key(conv(Ty.TyInt)) != key(dyn_trait("m::Conv", true, false))
+  assert substitute(conv(Ty.TyParam("T")), ["T"], [Ty.TyInt]) == conv(Ty.TyInt)
+  assert has_param(conv(Ty.TyParam("T")))
+  assert instance_key("Show", []) == "Show"
+  assert instance_key("Conv", [Ty.TyInt]) != instance_key("Conv", [Ty.TyString])
+  let (inf, x) = fresh(new_inf())
+  assert resolve(unify(inf, conv(x), conv(Ty.TyInt)).unwrap(), x) == Ty.TyInt
+  assert unify(inf, conv(Ty.TyString), conv(Ty.TyInt)).is_err()
   let c = Dim { name: "Celsius", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: TempScale.Celsius }
   let k = Dim { name: "Kelvin", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: TempScale.Kelvin }
   assert show(Ty.TyDim(c)) == "Kelvin"

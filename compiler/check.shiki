@@ -12,7 +12,6 @@ import arguments
 import ast
 import lexer
 import origin
-import origins as origin_map
 import parser
 import places
 import upcast
@@ -57,34 +56,8 @@ pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Adapt
 
 // `parsed` holds trees of `sources` by module path.
 pub fn prepare_with(sources: Array[(String, String)], parsed: Map[String, ast.Program]) -> Result[(infer.Checked, Adapted), Problem] {
-  let mut sites: Array[Array[(Int, Int, Int)]] = []
-  let mut unchanged_trees = parsed
-  let mut special_changes: Map[Int, String] = Map.new()
-  for (i, (key, text)) in sources.iter().enumerate() {
-    match parser.specialize_marked_mapped(text) {
-      Some((marked, moved)) => {
-        unchanged_trees = unchanged_trees.remove(key.split("\0")[0])
-        special_changes = special_changes.insert(i, marked)
-        sites = sites.push(moved)
-      },
-      None => { sites = sites.push([]) },
-    }
-  }
-  // Report a problem where the source as written has it.
-  let shifts = sites
-  let written = fn(p: Problem) {
-    if p.at.file < 0 || p.at.file >= shifts.len() || shifts[p.at.file].is_empty() { p } else {
-      let moved = shifts[p.at.file]
-      let limit = sources[p.at.file].1.byte_len()
-      Problem { at: Loc { file: p.at.file, start: parser.unspecialize(moved, p.at.start, limit), end: parser.unspecialize(moved, p.at.end, limit) }, ..p }
-    }
-  }
-  let special = adapt_changed(unchanged(sources), special_changes)
-  let specialized = special.files
-  let modules = resolve.load_with(specialized, unchanged_trees).map_err(written)?
-  let g = resolve.globals(origin_map.spelled(origin_map.from_adapted(special.origins), modules, specialized, sources)).map_err(written)?
-  let checked = infer.check(g).map_err(written)?
-  finish(special, checked)
+  let g = resolve.globals(resolve.load_with(sources, parsed)?)?
+  finish(unchanged(sources), infer.check(g)?)
 }
 
 // The position in the source as written of a span in the checked program.
@@ -179,35 +152,10 @@ fn binding_problem(p: Problem) -> Bool {
 pub fn hosted(files: Adapted, checked: infer.Checked) -> Adapted { adapt_changed(files, places.changed(files.files, checked)) }
 
 pub fn host_sources(sources: Array[(String, String)]) -> Adapted {
-  let mut sites: Array[Array[(Int, Int, Int)]] = []
-  let mut special_changes: Map[Int, String] = Map.new()
-  for (i, (_, text)) in sources.iter().enumerate() {
-    match parser.specialize_marked_mapped(text) {
-      Some((marked, moved)) => {
-        special_changes = special_changes.insert(i, marked)
-        sites = sites.push(moved)
-      },
-      None => { sites = sites.push([]) },
-    }
-  }
-  let special = adapt_changed(unchanged(sources), special_changes)
-  let files = special.files
-  let (c, errors) = match check_lenient(files) { Ok(pair) => pair, Err(_) => return special }
-  let mut problems: Array[Problem] = []
-  for p in errors {
-    if !binding_problem(p) { continue }
-    let i = p.at.file
-    let source = sources[i].1
-    if sites[i].is_empty() { problems = problems.push(p) } else {
-      let moved = sites[i]
-      let start = parser.unspecialize(moved, p.at.start, source.byte_len())
-      let end = parser.unspecialize(moved, p.at.end, source.byte_len())
-      problems = problems.push(Problem { at: Loc { file: i, start, end }, ..p })
-    }
-  }
-  let special = Adapted { problems, ..special }
-  let bound = adapt_changed(special, arguments.changed(files, c))
-  let checked = if bound.files == files { c } else {
+  let (c, errors) = match check_lenient(sources) { Ok(pair) => pair, Err(_) => return unchanged(sources) }
+  let special = Adapted { problems: errors.iter().filter(binding_problem).collect(), ..unchanged(sources) }
+  let bound = adapt_changed(special, arguments.changed(sources, c))
+  let checked = if bound.files == sources { c } else {
     match check_lenient(bound.files) { Ok((checked, _)) => checked, Err(_) => return bound }
   }
   let result = adapt_changed(bound, upcast.changed(checked, bound.files))
@@ -400,6 +348,14 @@ fn sync_handles_have_no_structural_equality() {
   let tree = "enum Tree[T] { Leaf(T), Branch(Array[Tree[T]]) }\nfn eq(t: Tree[Int]) -> Bool { t == t }"
   assert check_package([("@", tree)]).is_ok()
   assert check_package([("@", tree.replace("Tree[Int]", "Tree[Broadcast[Int]]"))]).unwrap_err().code == "SHK-T001"
+}
+
+@test
+fn an_upcast_adapter_is_not_a_copy_of_a_default_method() {
+  let source = "trait Get[T] { fn get(self: Self) -> T\n fn all(self: Self) -> Array[T] { [self.get()] } }\ntrait Two[T]: Get[T] {}\nstruct S {}\nimpl Get[Int] for S { fn get(self: Self) -> Int { 1 } }\nimpl Two[Int] for S {}\nfn up(x: dyn Two[Int]) -> dyn Get[Int] { x }\n"
+  let text = parser.instantiated(source)
+  assert text != source
+  assert prepare([("@", text)]).is_ok()
 }
 
 @test

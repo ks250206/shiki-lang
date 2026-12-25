@@ -445,10 +445,10 @@ fn module_has_static_trait(l: Loader, md: Module, raw: String, visited: Set[Stri
       }
     }
     for parent in tr.supers {
-      if module_has_static_trait(l, md, parent.text, seen) {
+      if module_has_static_trait(l, md, head(parent), seen) {
         return true
       }
-      if let Some((owner, name)) = imported(l, md.aliases, md.selected, parent.text) {
+      if let Some((owner, name)) = imported(l, md.aliases, md.selected, head(parent)) {
         if module_has_static_trait(l, owner, name, seen) {
           return true
         }
@@ -481,14 +481,14 @@ fn add_imported_witnesses(l: Loader, program: Program, aliases: Map[String, Stri
       if m.params.is_empty() || m.params[0].name.text != "self" { local_statics = local_statics.insert(tr.name.text) }
     }
     for parent in tr.supers {
-      if imports_static_trait(l, aliases, selected, parent.text) { local_statics = local_statics.insert(tr.name.text) }
+      if imports_static_trait(l, aliases, selected, head(parent)) { local_statics = local_statics.insert(tr.name.text) }
     }
   }
   loop {
     let before = local_statics.len()
     for tr in program.traits {
       for parent in tr.supers {
-        if local_statics.contains(parent.text) { local_statics = local_statics.insert(tr.name.text) }
+        if local_statics.contains(head(parent)) { local_statics = local_statics.insert(tr.name.text) }
       }
     }
     if local_statics.len() == before { break }
@@ -1031,6 +1031,10 @@ fn linked_type(l: Loader, file: Int, t: TypeExpr) -> Result[Unit, Problem] {
       linked_row(l, file, row)?
       linked_type(l, file, result)
     },
+    TypeKind.Dyn(bounds) => {
+      for b in bounds { linked_type(l, file, b)? }
+      Ok(())
+    },
     _ => Ok(()),
   }
 }
@@ -1311,6 +1315,7 @@ fn link(l: Loader, file: Int) -> Result[Unit, Problem] {
   for op in p.operations { linked_prototype(l, file, op)? }
   for c in p.consts { linked_type(l, file, c.ty)? }
   for t in p.traits {
+    for parent in t.supers { linked_type(l, file, parent)? }
     for req in t.methods { linked_prototype(l, file, req)? }
     for d in t.defaults { linked_function(l, file, p.arena, d)? }
   }
@@ -1683,7 +1688,9 @@ pub fn row_of(g: Globals, m: Int, e: ast.Effects) -> Row {
   Row { labels: labels.sorted(), tail, callback: false }
 }
 
-fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Option[String] {
+// `applied`: the object names an instance of a generic trait, whose table
+// holds no method with type parameters of its own (ADR 0395).
+fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String], applied: Bool) -> Option[String] {
   let q = canonical(g, m, text)
   if seen.contains(q) {
     return None
@@ -1706,7 +1713,7 @@ fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Optio
       }
       // Direct dyn calls erase method parameters (ADR 0162). A projected
       // supertrait needs a forwarding method, which cannot be generic (ADR 0322).
-      if !seen.is_empty() && !member.generics.is_empty() {
+      if (applied || !seen.is_empty()) && !member.generics.is_empty() {
         return Some("method '" + member.name.text + "' is generic")
       }
       for p in member.params[1..<member.params.len()] {
@@ -1724,8 +1731,12 @@ fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Optio
       }
     }
     for parent in t.supers {
-      if let Some(reason) = dyn_objection(g, home, parent.text, seen.push(q)) {
-        return Some("its supertrait " + canonical(g, home, parent.text).replace("::", ".") + " cannot: " + reason)
+      let shown = canonical(g, home, head(parent)).replace("::", ".")
+      if arguments(parent).iter().any(mentions_self) {
+        return Some("its supertrait " + shown + " takes Self as a type argument")
+      }
+      if let Some(reason) = dyn_objection(g, home, head(parent), seen.push(q), applied) {
+        return Some("its supertrait " + shown + " cannot: " + reason)
       }
     }
   }
@@ -1760,8 +1771,57 @@ fn mentions_self(t: TypeExpr) -> Bool {
     TypeKind.Projection(n, _) => n.text == "Self",
     TypeKind.Tuple(args) => args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
     TypeKind.Function(args, result, _, _) => mentions_self(result) || args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
+    TypeKind.Dyn(bounds) => bounds.iter().any(fn(b: TypeExpr) { mentions_self(b) }),
     _ => false,
   }
+}
+
+// The type arguments that a `dyn` type or a supertrait list gives the trait
+// `n`, one for each of its parameters.
+fn instance_arguments(g: Globals, m: Int, generics: Array[String], n: Name, args: Array[TypeExpr]) -> Result[Array[Ty], Problem] {
+  let declared = traits(g, canonical(g, m, n.text))
+  let names = match declared.get(0) { Some((_, tr)) => generic_names(tr.generics), None => [] }
+  if names.len() != args.len() {
+    let count = names.len().to_string() + (if names.len() == 1 { " type argument" } else { " type arguments" })
+    return Err(problem("SHK-T002", at(g.modules[m].file, n.span), "trait '" + n.text.replace("::", ".") + "' takes " + count + ", found " + args.len().to_string() + " (ADR 0395)"))
+  }
+  let mut out: Array[Ty] = []
+  for (i, a) in args.iter().enumerate() { out = out.push(if names[i].starts_with("$") { axis(g, m, generics, a)? } else { lower(g, m, generics, a)? }) }
+  Ok(out)
+}
+
+// The supertraits of one instance of a trait for the type `receiver`.
+pub fn parents(g: Globals, name: String, args: Array[Ty], receiver: Ty) -> Array[(String, Array[Ty])] {
+  let mut out: Array[(String, Array[Ty])] = []
+  for (home, tr) in traits(g, name) {
+    let names = ["Self"].concat(generic_names(tr.generics))
+    let values = [receiver].concat(args)
+    for parent in tr.supers {
+      let mut given: Array[Ty] = []
+      if !arguments(parent).is_empty() {
+        given = instance_arguments(g, home, names, ast.trait_of(parent).0, arguments(parent)).unwrap_or([])
+        // A default body names its own trait without arguments.
+        if values.len() == names.len() { given = given.iter().map(fn(t: Ty) { types.substitute(t, names, values) }).collect() }
+      }
+      out = out.push((canonical(g, home, head(parent)), given))
+    }
+  }
+  out
+}
+
+const ANCESTRY: Int = 256
+
+// An instance of a trait and all that it implies, nearest first. `coherence`
+// rejects a trait that implies ever larger instances of itself.
+pub fn ancestry(g: Globals, name: String, args: Array[Ty], receiver: Ty) -> Array[(String, Array[Ty])] {
+  let mut out = [(name, args)]
+  let mut i = 0
+  while i < out.len() && out.len() < ANCESTRY {
+    let (current, given) = out[i]
+    for parent in parents(g, current, given, receiver) { if !out.contains(parent) { out = out.push(parent) } }
+    i += 1
+  }
+  out
 }
 
 // `Globals::ty`: a written type in module `m` with the type parameters
@@ -1781,10 +1841,10 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
       Ok(Ty.TyFn(out, lower(g, m, generics, result)?, Row { callback: asynchronous, ..row }))
     },
     TypeKind.Dyn(bounds) => {
-      let n = bounds[0]
+      let (n, written_args) = ast.trait_of(bounds[0])
       let q = canonical(g, m, n.text)
       let (home, raw) = origin(g, m, n.text)
-      if let Some(reason) = dyn_objection(g, m, n.text, []) {
+      if let Some(reason) = dyn_objection(g, m, n.text, [], !written_args.is_empty()) {
         return Err(problem("SHK-T007", at(file, n.span), "trait '" + q + "' cannot be used as dyn " + q + ": " + reason))
       }
       let known = !traits_in(g, home, raw).is_empty()
@@ -1799,7 +1859,8 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
         return Err(problem("SHK-N001", at(file, n.span), "unknown trait '" + q + "'"))
       }
       let mut markers: Array[String] = []
-      for b in bounds[1..<bounds.len()] {
+      for bound in bounds[1..<bounds.len()] {
+        let b = ast.trait_of(bound).0
         if !["Send", "Sync"].contains(b.text) || !traits_in(g, m, b.text).is_empty() {
           return Err(problem("SHK-T007", at(file, b.span), "a trait object names one trait; only Send and Sync may follow it"))
         }
@@ -1808,7 +1869,14 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
         }
         markers = markers.push(b.text)
       }
-      Ok(types.dyn_trait(q, markers.contains("Send"), markers.contains("Sync")))
+      let args = instance_arguments(g, m, generics, n, written_args)?
+      // Each closed instance has its own table. A trait declaration leaves its
+      // parameters to the instances that it is used at (ADR 0395).
+      if args.iter().any(types.has_param) && !generics.contains("Self") {
+        let shown = types.show_instance(q, args).replace("::", ".")
+        return Err(problem("SHK-T007", at(file, n.span), "dyn " + shown + " needs closed type arguments, and a type parameter is not one; take a type parameter with the bound X: " + shown + " instead (ADR 0395)"))
+      }
+      Ok(Ty.TyDyn(types.TraitRef { args, ..types.trait_ref(q, markers.contains("Send"), markers.contains("Sync")) }))
     },
     TypeKind.Const(n) => Err(problem("SHK-T002", at(file, n.span), "expected a type, found Nat")),
     TypeKind.Projection(a, b) => Ok(Ty.TyProj(a.text, b.text)),
@@ -2101,6 +2169,13 @@ fn mentioned(t: TypeExpr) -> Array[String] {
       for a in params { out = out.concat(mentioned(a)) }
       out.concat(mentioned(result))
     },
+    TypeKind.Dyn(bounds) => {
+      let mut out: Array[String] = []
+      for b in bounds {
+        for a in arguments(b) { out = out.concat(mentioned(a)) }
+      }
+      out
+    },
     _ => [],
   }
 }
@@ -2165,6 +2240,7 @@ fn written(t: TypeExpr) -> String {
     TypeKind.Named(n, args) => if args.is_empty() { n.text } else { n.text + "[" + args.iter().map(written).collect().join(",") + "]" },
     TypeKind.Tuple(args) => types.TUPLE + "[" + args.iter().map(written).collect().join(",") + "]",
     TypeKind.Const(n) => n.text,
+    TypeKind.Dyn(_) => ast.plain_type(t),
     _ => ast.type_text(t),
   }
 }
@@ -2265,6 +2341,11 @@ pub fn choices(g: Globals, receiver: Ty, interface: String) -> Array[Choice] {
 // The impls of the trait for the instances of one type, named without its
 // arguments.
 pub fn implementers(g: Globals, constructor: String, interface: String) -> Array[ImplInfo] { g.impls.get(pair(constructor, interface)).unwrap_or([]) }
+
+// Every impl of a trait, for any type.
+pub fn implementing_all(g: Globals, interface: String) -> Array[ImplInfo] {
+  g.impls.entries().filter(fn(e: (String, Array[ImplInfo])) { e.0.ends_with("\0" + interface) }).map(fn(e: (String, Array[ImplInfo])) { e.1 }).collect().flatten()
+}
 
 // The method that an impl itself defines.
 pub fn method_of(g: Globals, info: ImplInfo, member: String) -> Option[FnSig] {
@@ -2563,15 +2644,11 @@ fn implied(g: Globals, m: Int, generics: Array[String], bounds: Array[ast.WhereB
   }
   let mut i = 0
   while i < out.len() {
-    let (name, _) = out[i]
+    let (name, args) = out[i]
     i += 1
-    let mut parents: Array[String] = if ["Ord", "Hash"].contains(name) { ["Eq"] } else { [] }
-    for (home, tr) in traits(g, name) {
-      for parent in tr.supers { parents = parents.push(canonical(g, home, parent.text)) }
-    }
-    for parent in parents {
-      if !out.iter().any(fn(b: (String, Array[Ty])) { b.0 == parent }) { out = out.push((parent, [])) }
-    }
+    let more = if ["Ord", "Hash"].contains(name) { [("Eq", [])] } else { parents(g, name, args, Ty.TyParam(param)) }
+    if out.len() >= ANCESTRY { break }
+    for parent in more { if !out.contains(parent) { out = out.push(parent) } }
   }
   Ok(out)
 }
@@ -2629,12 +2706,29 @@ fn method_bounds(g: Globals, m: Int, i: ast.Impl, home: Int, req: ast.Prototype,
   Ok(())
 }
 
+// Each supertrait names one instance, and no trait implies another instance
+// of itself: that would never end.
+fn supertrait_instances(g: Globals, m: Int, tr: ast.Trait) -> Result[Unit, Problem] {
+  let names = generic_names(tr.generics)
+  for parent in tr.supers {
+    let (n, args) = ast.trait_of(parent)
+    let _ = instance_arguments(g, m, ["Self"].concat(names), n, args)?
+  }
+  let own = names.iter().map(fn(n: String) { Ty.TyParam(n) }).collect()
+  let name = g.modules[m].prefix + tr.name.text
+  if ancestry(g, name, own, Ty.TyParam("Self")).iter().any(fn(e: (String, Array[Ty])) { e.0 == name && e.1 != own }) {
+    return Err(problem("SHK-T007", at(g.modules[m].file, tr.name.span), "trait '" + tr.name.text + "' is its own supertrait with other type arguments (ADR 0395)"))
+  }
+  Ok(())
+}
+
 fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
   let md = g.modules[m]
   for tr in md.program.traits {
     let mut members: Set[String] = Set.new()
     for item in tr.associated { members = unique(members, item.text, at(md.file, item.span))? }
     for req in tr.methods { members = unique(members, req.name.text, at(md.file, req.name.span))? }
+    supertrait_instances(g, m, tr)?
   }
   for (index, i) in md.program.impls.iter().enumerate() {
     let owner = canonical(g, m, head(i.target))
@@ -2648,12 +2742,11 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
     let info = match describe(g, m, index) { Ok(info) => Some(info), Err(_) => None }
     if let Some(info) = info { orphan(g, m, info)? }
     for (_, t) in traits_in(g, home, raw) {
-      for parent in t.supers {
-        let wanted = canonical(g, home, parent.text)
-        let found = match info { Some(info) => !choices(g, info.receiver, wanted).is_empty() || info.blanket && implied(g, m, info.generics, declared_bounds(i.generics, i.bounds), owner)?.iter().any(fn(b: (String, Array[Ty])) { b.0 == wanted }), None => implements(g, owner, wanted) }
+      for (wanted, args) in parents(g, name, match info { Some(info) => info.arguments, None => [] }, match info { Some(info) => info.receiver, None => Ty.TyOther(owner) }) {
+        let found = match info { Some(info) => choices(g, info.receiver, wanted).iter().any(fn(c: Choice) { args.is_empty() || trait_arguments(c) == args }) || info.blanket && implied(g, m, info.generics, declared_bounds(i.generics, i.bounds), owner)?.contains((wanted, args)), None => implements(g, owner, wanted) }
         if !found {
           let shown = match info { Some(info) if specialized(i) => types.show(info.receiver), _ => owner }
-          return Err(problem("SHK-T007", site, "implementing " + name + " for " + shown + " requires an implementation of its supertrait " + canonical(g, home, parent.text)))
+          return Err(problem("SHK-T007", site, "implementing " + name + " for " + shown + " requires an implementation of its supertrait " + types.show_instance(wanted, args)))
         }
       }
       for item in t.associated {

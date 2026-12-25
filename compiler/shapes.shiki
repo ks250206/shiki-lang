@@ -9,12 +9,18 @@ import resolve
 import features
 import wasi_host
 
-// `language`, `native` and `host` are what the target selected (ADR 0367).
+// `traits` numbers the declared traits by name, then each closed instance of a
+// generic trait by `types.instance_key`; `instances` lists the latter in their
+// order (ADR 0395). `language`, `native` and `host` are what the target selected (ADR 0367).
 // `bootstrap` adds the services of the compiler, `wasi` replaces them with
 // those of WASI, and `library` adds the value carriers of a component.
 // `wasm` is any Wasm target. `fixed`: the target carries fixed-width integers
 // and narrow floats, as the component library and every Wasm target do.
-pub struct Table { pub library: Bool, pub fixed: Bool, pub language: features.Language, pub native: features.Native, pub host: features.Host, pub wasi: Bool, pub wasm: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+pub struct Table { pub library: Bool, pub fixed: Bool, pub language: features.Language, pub native: features.Native, pub host: features.Host, pub wasi: Bool, pub wasm: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub instances: Array[types.TraitRef], pub objects: Objects, pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+
+// What `reserve` has met beside the instances: a trait object of a default body
+// that is still open, and one whose type arguments have no end.
+pub struct Objects { pub open: Bool, pub endless: Option[types.TraitRef] }
 
 // Declared by lower.ENUM_SET_PRELUDE, which only a library build links. Any
 // other program reports the type as unsupported.
@@ -45,6 +51,100 @@ fn heap_key(table: Table, t: Ty) -> String {
   match t { Ty.TyHeap(_) if table.fixed => "<prelude>.WgOrderHeap", _ => key(t) }
 }
 
+// A program has at most this many instances of generic traits, each with type
+// arguments of at most `WEIGHT` parts. Both end polymorphic recursion.
+const INSTANCES: Int = 1024
+const WEIGHT: Int = 256
+
+fn weight(t: Ty, limit: Int) -> Int {
+  let mut left = limit - 1
+  for a in types.parts(t) {
+    if left <= 0 { break }
+    left = weight(a, left)
+  }
+  left
+}
+
+// Give a closed instance of a generic trait its own trait number.
+fn instance(table: Table, r: types.TraitRef) -> Table {
+  if weight(Ty.TyDyn(r), WEIGHT) <= 0 {
+    return Table { objects: Objects { endless: Some(types.TraitRef { args: [], ..r }), ..table.objects }, ..table }
+  }
+  if r.args.iter().any(fn(a: Ty) { types.has_param(a) || types.has_var(a) }) {
+    return Table { objects: Objects { open: true, ..table.objects }, ..table }
+  }
+  let key = types.instance_key(r.name, r.args)
+  if table.traits.contains_key(key) {
+    return table
+  }
+  if table.instances.len() >= INSTANCES {
+    return Table { objects: Objects { endless: Some(types.TraitRef { args: [], ..r }), ..table.objects }, ..table }
+  }
+  Table { traits: table.traits.insert(key, table.traits.len()), instances: table.instances.push(types.TraitRef { send: false, sync: false, ..r }), ..table }
+}
+
+// A default body names objects with the parameters of its trait. Each impl
+// that inherits the body closes them.
+fn inherited(table: Table, g: resolve.Globals, entries: Array[(resolve.Loc, Ty)]) -> Table {
+  let mut table = table
+  for (home, m) in g.modules.iter().enumerate() {
+    for tr in m.program.traits {
+      let names = ["Self"].concat(resolve.generic_names(tr.generics))
+      for d in tr.defaults {
+        let end = m.program.arena[d.body].span.end
+        for (at, t) in entries {
+          if at.file != m.file || at.start < d.signature.name.span.start || at.end > end || !open_object(t) { continue }
+          for i in resolve.implementing_all(g, m.prefix + tr.name.text) {
+            let closed = types.substitute(t, names, [i.receiver].concat(i.arguments))
+            if names.len() == i.arguments.len() + 1 && !types.has_param(closed) { table = reserve(table, closed) }
+          }
+        }
+      }
+    }
+  }
+  table
+}
+
+fn open_object(t: Ty) -> Bool {
+  match t {
+    Ty.TyDyn(r) if !r.args.is_empty() => types.has_param(t),
+    _ => types.parts(t).iter().any(open_object),
+  }
+}
+
+// The slots of a trait with those that its supertraits give it, nearest first:
+// each method with the instance that declares it.
+pub struct Slot { pub method: ast.Prototype, pub name: String, pub home: Int, pub arguments: Array[Ty] }
+
+pub fn slots(g: resolve.Globals, order: Array[Int], name: String, args: Array[Ty], receiver: Ty) -> Array[Slot] {
+  let mut out: Array[Slot] = []
+  for (owner, arguments) in resolve.ancestry(g, name, args, receiver) {
+    for (home, tr) in resolve.traits(g, owner) {
+      if !order.contains(home) { continue }
+      for method in tr.methods { out = out.push(Slot { method, name: owner, home, arguments }) }
+    }
+  }
+  out
+}
+
+// A type in the signature of a slot, with the type arguments of its trait.
+pub fn slot_type(g: resolve.Globals, slot: Slot, receiver: Ty, t: ast.TypeExpr) -> Result[Ty, resolve.Problem] {
+  let names = ["Self"].concat(match resolve.traits(g, slot.name).get(0) { Some((_, tr)) => resolve.generic_names(tr.generics), None => [] })
+  Ok(types.substitute(resolve.lower(g, slot.home, names, t)?, names, [receiver].concat(slot.arguments)))
+}
+
+fn reserve_slots(table: Table, g: resolve.Globals, order: Array[Int], r: types.TraitRef) -> Result[Table, resolve.Problem] {
+  let mut table = table
+  let receiver = Ty.TyDyn(r)
+  for slot in slots(g, order, r.name, r.args, receiver) {
+    for p in slot.method.params[1..<slot.method.params.len()] {
+      if let Some(t) = p.annotation { table = reserve(table, slot_type(g, slot, receiver, t)?) }
+    }
+    if let Some(t) = slot.method.result { table = reserve(table, slot_type(g, slot, receiver, t)?) }
+  }
+  Ok(table)
+}
+
 fn reserve(table: Table, t: Ty) -> Table {
   let mut table = table
   if let Ty.TyNamed("Tensor", _) = t {
@@ -56,6 +156,9 @@ fn reserve(table: Table, t: Ty) -> Table {
     }
   }
   for a in types.parts(t) { table = reserve(table, a) }
+  if let Ty.TyDyn(r) = t {
+    return if r.args.is_empty() { table } else { instance(table, r) }
+  }
   let name = heap_key(table, t)
   let mut ids = table.ids
   if name != "" && name != ENUM_SET && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
@@ -281,7 +384,9 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
 
 pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
   match t {
-    Ty.TyDyn(r) if table.traits.contains_key(r.name) => return Ok(ir.Ty.Dyn(table.traits.get(r.name).unwrap(), [])),
+    Ty.TyDyn(r) => if let Some(id) = table.traits.get(types.instance_key(r.name, r.args)) {
+      return Ok(ir.Ty.Dyn(id, []))
+    },
     Ty.TyInt => return Ok(ir.Ty.Int),
     // Only checked Nat arguments have static integer values. At this point
     // jobs and concrete Tensor axes already retain their distinct values.
@@ -510,13 +615,13 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
 }
 
-pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: features.Features, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
+pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: features.Features, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)], coercions: Array[Ty]) -> Result[Table, resolve.Problem] {
   let mut traits: Map[String, Int] = Map.new()
   for home in order {
     let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
-  let mut table = Table { library, fixed: library || wasm, language: chosen.language, native: chosen.native, host: chosen.host, wasi, wasm, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
+  let mut table = Table { library, fixed: library || wasm, language: chosen.language, native: chosen.native, host: chosen.host, wasi, wasm, bootstrap, operations: Map.new(), traits, instances: [], objects: Objects { open: false, endless: None }, ids: Map.new(), items: [] }
   // Function types of fields take the numbers of this map, so it must already
   // be the final table. Native counts from the services of the compiler, not
   // from its own operations, and therefore rejects a field whose function
@@ -545,12 +650,16 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
   for (_, t) in entries.sort_by_key(fn(x: (resolve.Loc, Ty)) { (x.0.file, x.0.start, x.0.end) }) {
     table = reserve(table, t)
   }
+  for t in coercions { if let Ty.TyDyn(r) = t { if !r.args.is_empty() { table = reserve(table, t) } } }
+  if table.objects.open { table = inherited(table, g, entries) }
   // Exported types and the payloads of variants that the program never builds
   // need not have an expression of their own, but `declaration` lowers every
   // field. Close over field types before assigning shapes, preserving the
   // existing order of all expression types.
+  // The slots of an instance can name further types and instances.
   let mut seen: Set[String] = Set.new()
-  while seen.len() < table.ids.len() {
+  let mut done = 0
+  while seen.len() < table.ids.len() || done < table.instances.len() {
     for name in table.ids {
       if seen.contains(name) { continue }
       seen = seen.insert(name)
@@ -562,6 +671,14 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
         }
       }
     }
+    while done < table.instances.len() {
+      table = reserve_slots(table, g, order, table.instances[done])?
+      done += 1
+    }
+  }
+  if let Some(r) = table.objects.endless {
+    let at = match resolve.traits(g, r.name).get(0) { Some((home, tr)) => resolve.at(g.modules[home].file, tr.name.span), None => resolve.Loc { file: 0, start: 0, end: 0 } }
+    return Err(resolve.problem("SHK-B001", at, "the trait objects of '" + r.name.replace("::", ".") + "' need instances without end (ADR 0395)"))
   }
   // The component adapter calls the refinement constructors of exported
   // types, whose result may appear nowhere in the source. The new entry is

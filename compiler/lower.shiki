@@ -668,9 +668,9 @@ fn bound_trait(cx: Context, id: Int, name: String) -> String {
   }
   for q in bounds {
     if let Some(tr) = cx.p.table.traits.get(q) {
-      for (j, slot) in cx.p.slots[tr].iter().enumerate() {
-        if slot.name.text == name {
-          return cx.p.owners[tr][j].0
+      for slot in cx.p.slots[tr] {
+        if slot.method.name.text == name {
+          return slot.name
         }
       }
     }
@@ -685,7 +685,7 @@ fn dynamic(cx: Context, id: Int, name: String, at: ir.Span) -> Result[Bool, Prob
     _ => return Ok(false),
   }
   match mono.close(cx.p, inferred(cx, id)?, at)? {
-    Ty.Dyn(tr, _) => Ok(cx.p.slots[tr].iter().any(fn(m: ast.Prototype) { m.name.text == name })),
+    Ty.Dyn(tr, _) => Ok(cx.p.slots[tr].iter().any(fn(m: shapes.Slot) { m.method.name.text == name })),
     _ => Ok(false),
   }
 }
@@ -3755,30 +3755,21 @@ fn trait_receiver(cx: Context, c: Array[Int]) -> String {
 // type has an inherent one of the same name (ADR 0160).
 // The types that this bound gives the trait: `Conv[U8]` of `T: Conv[U8]`.
 fn bound_arguments(cx: Context, receiver: Int, member: String) -> Option[Array[types.Ty]] {
-  let (owner, bound) = declaring_bound(cx, receiver, member)?
-  let f = cx.p.functions[cx.source]
-  // An inherited method belongs to a trait without arguments.
-  if resolve.canonical(cx.p.g, f.home, resolve.head(bound)) != owner {
-    return None
-  }
-  let mut out: Array[types.Ty] = []
-  for a in resolve.arguments(bound) {
-    out = out.push(mono.instantiate(cx.p, resolve.lower(cx.p.g, f.home, f.generics, a).ok()?, cx.names, cx.args))
-  }
-  if out.is_empty() { None } else { Some(out) }
-}
-
-fn declaring_bound(cx: Context, receiver: Int, member: String) -> Option[(String, ast.TypeExpr)] {
   let name = match cx.p.types.get(hir.key(site(cx, receiver))) { Some(types.Ty.TyParam(n)) => n, _ => return None }
   let f = cx.p.functions[cx.source]
   for b in infer.bounds_of(f.function.signature) {
     if b.param.text != name { continue }
-    let index = match cx.p.table.traits.get(resolve.canonical(cx.p.g, f.home, resolve.head(b.bound))) { Some(i) => i, None => continue }
-    for j in 0..<cx.p.slots[index].len() {
-      let (owner, _) = cx.p.owners[index][j]
-      if cx.p.slots[index][j].name.text == member && cx.p.methods.iter().any(fn(m: hir.Method) { m.interface == owner && m.member == member }) {
-        return Some((owner, b.bound))
+    let q = resolve.canonical(cx.p.g, f.home, resolve.head(b.bound))
+    let index = match cx.p.table.traits.get(q) { Some(i) => i, None => continue }
+    for slot in cx.p.slots[index] {
+      if slot.method.name.text != member || !cx.p.methods.iter().any(fn(m: hir.Method) { m.interface == slot.name && m.member == member }) { continue }
+      let names = resolve.generic_names(resolve.traits(cx.p.g, q)[0].1.generics)
+      let mut given: Array[types.Ty] = []
+      for a in resolve.arguments(b.bound) { given = given.push(mono.instantiate(cx.p, resolve.lower(cx.p.g, f.home, f.generics, a).ok()?, cx.names, cx.args)) }
+      if slot.arguments.is_empty() || names.len() != given.len() {
+        return None
       }
+      return Some(slot.arguments.iter().map(fn(t: types.Ty) { types.substitute(t, names, given) }).collect())
     }
   }
   None
@@ -3860,15 +3851,20 @@ fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name,
 
 fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: String, pick: Pick, vs: Array[Int], t: Ty, at: ir.Span) -> Out {
   if let Ty.Dyn(tr, _) = mono.close(cx.p, receiver, at)? {
-    let slots = cx.p.slots[tr]
-    for j in 0..<slots.len() {
-      if slots[j].name.text != name || (owner != "" && cx.p.owners[tr][j].0 != owner) { continue }
+    // An object can have two instances of one supertrait (ADR 0395).
+    let instance = match pick.chosen {
+      Some(found) if !found.arguments.is_empty() => Some((found.interface, found.arguments.iter().map(fn(a: types.Ty) { mono.instantiate(cx.p, a, cx.names, cx.args) }).collect())),
+      _ => None,
+    }
+    for (j, slot) in cx.p.slots[tr].iter().enumerate() {
+      if slot.method.name.text != name || owner != "" && slot.name != owner { continue }
+      if instance.is_some_and(fn(want: (String, Array[types.Ty])) { want != (slot.name, slot.arguments) }) { continue }
       // Core borrows nothing across a dynamic call (ADR 0268).
-      if slots[j].params.iter().any(fn(a: ast.Param) { a.borrowed }) {
+      if slot.method.params.iter().any(fn(a: ast.Param) { a.borrowed }) {
         return Err(hir.reject(at, "dynamic method with a local parameter"))
       }
       let (next, first) = declarations(cx, s, tr, at)?
-      return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], shapes.row(cx.p.table, resolve.row_of(cx.p.g, cx.p.owners[tr][j].1, slots[j].effect_row), at)?))
+      return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], shapes.row(cx.p.table, resolve.row_of(cx.p.g, slot.home, slot.method.effect_row), at)?))
     }
     return Err(hir.reject(at, "dynamic method"))
   }
@@ -3876,6 +3872,22 @@ fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: S
   let job = next.jobs.items[index]
   let row = mono.row(cx.p, cx.p.functions[job.source], job.rows, at)?
   emit(cx, next, at, t, Op.Call(ir.Callee.Direct(index), vs, row))
+}
+
+// The method that fills a slot. The impl must be for the instance of the trait
+// that declares the slot, whichever other instances the type implements.
+fn implementation(cx: Context, s: State, receiver: types.Ty, slot: shapes.Slot, at: ir.Span) -> Result[(State, Int), Problem] {
+  let member = slot.method.name.text
+  if slot.arguments.is_empty() {
+    return method(cx, s, receiver, member, slot.name, any_method(), at)
+  }
+  let chosen = resolve.Selection { id: None, interface: slot.name, arguments: slot.arguments, receiver, values: [] }
+  if let Some((m, args)) = mono.selected(cx.p, chosen, member, [], []) {
+    if cx.p.functions[m.source].generics.len() == args.len() {
+      return instance(s, m.source, args, at)
+    }
+  }
+  Err(hir.reject(at, "method " + member + " of " + types.show_instance(slot.name, slot.arguments)))
 }
 
 fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
@@ -3891,8 +3903,7 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
       let mut next = start
       let mut methods: Array[Int] = []
       for slot in cx.p.slots[tr] {
-        let (owner, _) = cx.p.owners[tr][methods.len()]
-        let (state, i) = method(cx, next, receiver, slot.name.text, owner, any_method(), at)?
+        let (state, i) = implementation(cx, next, receiver, slot, at)?
         next = state
         methods = methods.push(i)
       }
@@ -3904,8 +3915,9 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
 }
 
 fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Problem] {
-  let proto = p.slots[tr][slot]
-  let (_, home) = p.owners[tr][slot]
+  let owner = p.slots[tr][slot]
+  let proto = owner.method
+  let home = owner.home
   let file = p.g.modules[home].file
   let at = hir.span(file, proto.name.span)
   let item = ir.Named { name: proto.name.text, span: at }
@@ -3916,10 +3928,10 @@ fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Proble
   let mut params: Array[ir.Param] = []
   for a in proto.params {
     let param = ir.Named { name: a.name.text, span: hir.span(file, a.name.span) }
-    let ty = if params.is_empty() { Ty.Dyn(tr, []) } else { mono.close(p, resolve.lower(p.g, home, [], a.annotation.unwrap())?, at)? }
+    let ty = if params.is_empty() { Ty.Dyn(tr, []) } else { mono.close(p, shapes.slot_type(p.g, owner, types.Ty.TyUnit, a.annotation.unwrap())?, at)? }
     params = params.push(ir.Param { item: param, ty, is_local: a.borrowed })
   }
-  let result = match proto.result { Some(r) => mono.close(p, resolve.lower(p.g, home, [], r)?, at)?, None => Ty.Unit }
+  let result = match proto.result { Some(r) => mono.close(p, shapes.slot_type(p.g, owner, types.Ty.TyUnit, r)?, at)?, None => Ty.Unit }
   let signature = ir.Signature { module_id: p.method_module, item, params, result, row: shapes.row(p.table, row, at)? }
   Ok(ir.Function { kind: ir.FunctionKind.Plain, captures: [], signature, blocks: [], declaration: Some((tr, slot)), instance: None })
 }
@@ -7362,7 +7374,7 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
       let receiver = inferred(cx, async_sm.values(cx.arena, id)[0])?
       if let Ty.Dyn(tr, _) = mono.close(cx.p, receiver, at)? {
         for slot in cx.p.slots[tr] {
-          if slot.name.text == n.text && slot.asynchronous {
+          if slot.method.name.text == n.text && slot.method.asynchronous {
             return Err(coro_reject(at, "dynamic async method"))
           }
         }

@@ -112,7 +112,7 @@ fn host_attribute_lexical(source: String) -> String {
 }
 
 pub fn host_attribute(source: String) -> String {
-  match parser.parse_syntax(parser.specialize_objects(source)) {
+  match parser.parse_syntax(source) {
     Ok(tree) => host_attribute_in_program(tree),
     Err(_) => host_attribute_lexical(source),
   }

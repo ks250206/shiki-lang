@@ -6,7 +6,6 @@ import ast
 import check
 import local as local_check
 import no_alloc
-import parser
 import infer
 import lexer
 import resolve
@@ -108,8 +107,8 @@ fn declarations(g: resolve.Globals) -> Declarations {
 
 // Bump schema version whenever the serialized type/table layout changes so
 // older cache entries are never mis-decoded.
-pub const CACHE_SCHEMA_VERSION: String = "v3"
-const TABLE_HEADER: String = "shk-tbl-v3"
+pub const CACHE_SCHEMA_VERSION: String = "v4"
+const TABLE_HEADER: String = "shk-tbl-v4"
 
 // Prefix syntax preserves TyParam vs TyNamed, structured Nat/Dim/Proj/TraitRef,
 // residual TyOther spelling, effect-row tails and callback bits that the
@@ -123,7 +122,7 @@ fn encode(t: Ty) -> String {
     Ty.TyNat(n) => "N\0" + n.to_string(),
     Ty.TyDim(d) => ["D", d.name, d.kg.to_string(), d.m.to_string(), d.s.to_string(), d.a.to_string(), d.k.to_string(), d.mol.to_string(), d.cd.to_string(), ty.temp_scale_code(d.scale)].join("\0"),
     Ty.TyProj(owner, item) => "P\0" + owner + "\0" + item,
-    Ty.TyDyn(r) => ["T", r.name, r.send.to_string(), r.sync.to_string()].join("\0"),
+    Ty.TyDyn(r) => ["T", r.name, r.send.to_string(), r.sync.to_string(), r.args.len().to_string()].concat(r.args.iter().map(encode).collect()).join("\0"),
     Ty.TyOther(n) => "o\0" + n,
     Ty.TyNamed(n, args) => ["a", n, args.len().to_string()].concat(args.iter().map(encode).collect()).join("\0"),
     Ty.TyFn(args, result, row) => ["F", row.callback.to_string(), row.tail.unwrap_or(""), row.labels.join(","), args.len().to_string()].concat(args.iter().map(encode).collect()).push(encode(result)).join("\0"),
@@ -185,12 +184,23 @@ fn decode(xs: Array[String], at: Int) -> Option[(Ty, Int)] {
     },
     "P" => if i + 2 <= xs.len() { Some((Ty.TyProj(xs[i], xs[i + 1]), i + 2)) } else { None },
     "T" => {
-      if i + 3 > xs.len() {
+      if i + 4 > xs.len() {
         return None
       }
       let send = parse_bool(xs[i + 1])?
       let sync = parse_bool(xs[i + 2])?
-      Some((ty.dyn_trait(xs[i], send, sync), i + 3))
+      let count = xs[i + 3].to_int()?
+      if count < 0 {
+        return None
+      }
+      let mut pos = i + 4
+      let mut args: Array[Ty] = []
+      for _ in 0..<count {
+        let (arg, end) = decode(xs, pos)?
+        args = args.push(arg)
+        pos = end
+      }
+      Some((Ty.TyDyn(ty.TraitRef { args, ..ty.trait_ref(xs[i], send, sync) }), pos))
     },
     "o" => if i < xs.len() { Some((Ty.TyOther(xs[i]), i + 1)) } else { None },
     "F" | "a" => {
@@ -358,14 +368,7 @@ fn unpack(file: Int, data: String, d: Declarations) -> Option[Tables] {
   Some(Tables { defs, selections, types })
 }
 
-// Specialized objects have a different coordinate system. Use the mapped
-// diagnostics and normalization of the full checker for those packages.
 pub async fn prepare(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[(infer.Checked, check.Adapted), resolve.Problem] effects { Async, Process } {
-  for (_, source) in sources {
-    if parser.specialize_objects(source) != source {
-      return check.prepare(sources)
-    }
-  }
   let c = await checked(sources, parsed, scope)?
   check.finish(check.unchanged(sources), c)
 }
@@ -455,7 +458,7 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
 }
 
 @test
-fn cache_v3_roundtrips_structured_types_and_rejects_older_tables() {
+fn cache_v4_roundtrips_structured_types_and_rejects_older_tables() {
   let dim = ty.Dim { name: "MeterPerSecond", kg: 0, m: 1, s: -1, a: 0, k: 0, mol: 0, cd: 0, scale: ty.TempScale.Linear }
   let celsius = ty.Dim { name: "Celsius", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: ty.TempScale.Celsius }
   let samples: Array[Ty] = [
@@ -466,6 +469,7 @@ fn cache_v3_roundtrips_structured_types_and_rejects_older_tables() {
     Ty.TyProj("T", "Item"),
     ty.dyn_trait("geo.Shape", true, false),
     ty.dyn_trait("Display", true, true),
+    Ty.TyDyn(ty.TraitRef { args: [Ty.TyInt, ty.dyn_of("m::Conv", [Ty.TyString])], ..ty.trait_ref("m::Pair", true, false) }),
     Ty.TyFn([Ty.TyInt], Ty.TyString, ty.Row { labels: ["Console"], tail: Some("e"), callback: true }),
     Ty.TyOther("?"),
   ]
@@ -505,14 +509,18 @@ fn cache_v3_roundtrips_structured_types_and_rejects_older_tables() {
     [TABLE_HEADER, "0", "0", "1", "5", "BogusTag", "i", "i"].join("\0"),
     [TABLE_HEADER, "0", "0", "1", "5", "D", "Meter", "0", "1", "0", "0", "0", "0", "0", "9"].join("\0"),
     [TABLE_HEADER, "0", "0", "1", "5", "D", "Meter", "0", "1"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "maybe", "false"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "bogus"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "maybe", "false", "0"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "bogus", "0"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "true"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "true", "-1"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "true", "1"].join("\0"),
     [TABLE_HEADER, "0", "0", "1", "5", "F", "maybe", "", "", "0", "i"].join("\0"),
     [TABLE_HEADER, "0", "0", "1", "5", "a", "Pair", "-1"].join("\0"),
     [TABLE_HEADER, "0", "0", "1", "5", "P", "T"].join("\0"),
     [TABLE_HEADER, "0", "1", "1", "5", "0", "1", "Tag", "i", "0", "1"].join("\0"),
     [TABLE_HEADER, "0", "9", "1", "5", "-", "-", "Tag", "i", "0", "0"].join("\0"),
     ["shk-tbl-v2", "0"].join("\0"),
+    ["shk-tbl-v3", "0", "0", "0"].join("\0"),
   ]
   for bad in malformed {
     assert unpack(0, bad, decls).is_none()
