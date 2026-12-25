@@ -33,6 +33,8 @@ mod playground;
 #[cfg(not(target_family = "wasm"))]
 mod plot_export;
 #[cfg(not(target_family = "wasm"))]
+mod policy_cli;
+#[cfg(not(target_family = "wasm"))]
 mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
@@ -125,7 +127,7 @@ impl Project {
             message: message.to_owned(),
             mandatory: false,
         };
-        if !matches!(cmd, "check" | "test" | "bench" | "prove") {
+        if !matches!(cmd, "check" | "test" | "bench" | "prove" | "policy") {
             return Err(error(dir, "directory has no shiki.toml; pass a file"));
         }
         let mut source = String::new();
@@ -398,8 +400,10 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki compat [--against FILE] [--format json]
        shiki cache info [--format json]
        shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]
+       shiki policy explain [file.shiki|directory] [--json|--format json]
+       shiki policy check [file.shiki|directory] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]
        Cache option for check/run/test/build/bench/lsp: --no-cache
-       Project options for check/run/test/build/prove/profile/sbom: --locked --offline --registry DIR
+       Project options for check/run/test/build/prove/profile/sbom/policy: --locked --offline --registry DIR
        Workspace options for fmt/check/lint/test/doc/build: --workspace -p|--package NAME
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
        shiki kernel FILE [--emit-certificate | --certificate JSON]
@@ -594,6 +598,12 @@ fn reject_unsupported_workspace_flags(argv: &[String]) -> Option<ExitCode> {
             if cmd == "cache" {
                 return Some(cache::usage_error(msg, cache::wants_json(before_sep)));
             }
+            if cmd == "policy" {
+                return Some(policy_cli::usage_error(
+                    msg,
+                    policy_cli::wants_json(before_sep),
+                ));
+            }
             return Some(usage_error_maybe_json(msg, json));
         }
         if shiki_compiler::incremental::takes_value(arg) && !arg.contains('=') {
@@ -662,6 +672,10 @@ fn command() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "cache") {
         return cache::command(&args.skip(1).collect::<Vec<_>>());
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if args.peek().is_some_and(|arg| arg == "policy") {
+        return policy_cli::command(&args.skip(1).collect::<Vec<_>>());
     }
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "wit-bindings") {
@@ -2581,6 +2595,7 @@ const COMMANDS: &[&str] = &[
     "abi",
     "compat",
     "cache",
+    "policy",
     "fmt",
     "kernel",
     "model",

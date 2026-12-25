@@ -535,3 +535,7 @@ path = "tests/selfhost_phase17_const_nat_arith.rs"
 [[test]]
 name = "selfhost_phase17_refinement_elision"
 path = "tests/selfhost_phase17_refinement_elision.rs"
+
+[[test]]
+name = "policy_cli"
+path = "tests/policy_cli.rs"

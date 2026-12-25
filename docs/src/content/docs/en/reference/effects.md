@@ -22,6 +22,18 @@ description: Built-in effects, mockable host handlers, and policy.json permissio
 | `Serial` | `Serial.*` | `"serial": [...]` |
 | `Ai` / `Llm` | `Ai.*` (remote calls) | `"ai": [...]` |
 
+## Inspecting and Checking Policies Before Execution
+
+Use `shiki policy explain` and `shiki policy check` to inspect required capabilities statically (without executing the program) and validate a `policy.json` against target-specific runtime rules before running:
+
+```sh
+shiki policy explain src/main.shiki --json
+shiki policy check src/main.shiki --policy policy.json --target native
+shiki policy check src/main.shiki --policy policy.json --target wasi
+```
+
+Operations with dynamically computed targets (such as non-literal paths, hosts, environment variable names, or SQL statements) are explicitly reported as `unknown` under Shiki's fail-closed model rather than guessed. See [CLI Commands & Diagnostics Reference](../cli/#policy-diagnostics-shiki-policy-explain--shiki-policy-check) for full options.
+
 ## Testing with Deterministic Handlers
 
 Host effects can be mocked cleanly in unit tests without touching real OS resources:

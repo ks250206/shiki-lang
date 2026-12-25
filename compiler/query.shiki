@@ -568,64 +568,7 @@ fn resolve_synthetic(entries: Array[(Span, Span)], start: Int, end: Int) -> (Int
   (s, e)
 }
 
-fn pass_exact(pieces: Array[origin.Piece], start: Int, end: Int) -> (Bool, Int, Int) {
-  let mut lo = 0
-  let mut hi = pieces.len()
-  while lo < hi {
-    let mid = (lo + hi) / 2
-    if pieces[mid].at + pieces[mid].len <= start { lo = mid + 1 } else { hi = mid }
-  }
-  if start == end {
-    if lo < pieces.len() {
-      let p = pieces[lo]
-      if p.kind == "c" && p.at <= start && start <= p.at + p.len {
-        let pos = p.from + (start - p.at)
-        return (true, pos, pos)
-      }
-    }
-    if lo > 0 {
-      let prev = pieces[lo - 1]
-      if prev.kind == "c" && prev.at + prev.len == start {
-        let pos = prev.from + prev.len
-        return (true, pos, pos)
-      }
-    }
-    return (false, start, end)
-  }
-  let mut cur_start = -1
-  let mut cur_end = -1
-  let mut i = lo
-  let mut covered = start
-  while i < pieces.len() && pieces[i].at < end {
-    let p = pieces[i]
-    i += 1
-    if p.kind != "c" {
-      return (false, start, end)
-    }
-    if p.at > covered {
-      return (false, start, end)
-    }
-    let a = p.from + (if start > p.at { start - p.at } else { 0 })
-    let seg_end = if end < p.at + p.len { end } else { p.at + p.len }
-    let b = p.from + (seg_end - p.at)
-    if cur_start < 0 {
-      cur_start = a
-      cur_end = b
-    } else if a != cur_end {
-      return (false, start, end)
-    } else {
-      cur_end = b
-    }
-    covered = seg_end
-  }
-  if cur_start < 0 || covered < end || (cur_end - cur_start) != (end - start) {
-    return (false, start, end)
-  }
-  (true, cur_start, cur_end)
-}
-
-
-// Map a resolved/specialized `Loc` back to original source byte offsets and
+// Map a resolved `Loc` back to original source byte offsets and
 // classify whether the span maps 1-to-1 to verbatim authored text (`"exact"`),
 // came from a synthetic/macro expansion (`"synthetic"`), or crossed a source
 // rewrite (`"transformed"`).

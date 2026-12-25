@@ -78,6 +78,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki compat --against edition.json` | 保存した基準との互換性を確認 |
 | `shiki cache info [--format json]` | ビルド・旧世代・依存（グローバルとワークスペース）・失敗テスト記録の各キャッシュのパス・件数・サイズを表示 |
 | `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | 既定では依存キャッシュを保持したまま、ビルド・旧世代・失敗テスト記録のキャッシュを安全に削除 |
+| `shiki policy explain [PATH] [--json\|--format json]` | 対象ソースおよび依存パッケージの宣言エフェクト・ホスト呼び出しを非実行で静的解析し、必要な権限種別と呼び出し位置を一覧表示（静的に確定できない具体値は `unknown` と明示） |
+| `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasi\|wasm\|wasip2] [--json\|--format json]` | ターゲット別の実行ポリシー検証器（Native / WASI / Interpreter）を再利用し、不足権限・拒否対象・ターゲット非互換・`unknown` 対象・未使用の過剰許可を実行前に診断 |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
 | `shiki <fmt\|check\|lint\|test\|doc\|build> [--workspace \| -p NAME]` | `[workspace]` のメンバーを依存順の決定的な順序で一括実行（各メンバーの `shiki.lock` を独立解決し、外部依存のバージョンずれを警告） |
 | `shiki test tests/` / `shiki check tests/` | `shiki.toml` のないディレクトリでは、その下のすべての `.shiki` ファイルを相対パスのモジュール（`account/deposit.shiki` は `account.deposit`）として検査・テスト。`run` はファイルの指定が必要 |
@@ -159,6 +161,21 @@ shiki cache clean --all           # 4 種類すべてのキャッシュを削除
 ```
 
 `shiki cache info` は未作成のディレクトリを作りません。`info`・`clean` ともにシンボリックリンク先を辿らず、キャッシュ外のファイルを誤って削除しないよう検査します。
+
+### ポリシー診断（`shiki policy explain` / `shiki policy check`）
+
+Capability ベースの `--policy` を実行前に安全に把握・検証するため、フェイルクローズの静的診断コマンドを提供します。接続先アドレス・ファイルパス・環境変数名・SQL 文などの具体値を静的解析から自動生成すると過剰許可につながるため、`policy init` は提供しません。
+
+- **`shiki policy explain [PATH] [--json|--format json]`**: Stage 2 の非実行 `module-info` クエリと静的ホスト呼び出し検査により、対象ソース・パッケージおよび解決済み依存パッケージの宣言エフェクトと必要な権限種別・呼び出し位置を一覧表示します。変数・文字列補間など静的に具体値を判定できない対象は推測せず、明示的に `unknown` として報告します。
+- **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]`**: `compiler_host.rs` が提供するターゲット別ポリシー検証器（`native` / `wasi`・`wasm`・`wasip2` / `interpreter`）をそのまま再利用してポリシーファイルを検証したうえで、不足権限・未許可の具体値（非ゼロ終了）・静的に確定できない `unknown` 対象（警告）・プログラムが使用しない過剰／未使用の許可（警告）を実行前に診断します。
+
+```sh
+shiki policy explain app.shiki
+shiki policy explain . --json
+shiki policy check app.shiki --policy policy.json --target native
+shiki policy check app.shiki --policy policy.json --target wasi --json
+shiki policy check . --policy policy.json --target interpreter --locked --offline
+```
 
 ### Stage 2 Unified CLI (ADR 0309)
 

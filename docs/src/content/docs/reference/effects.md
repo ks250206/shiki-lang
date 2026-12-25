@@ -53,6 +53,8 @@ Err("permission denied: Uuid.v4")
 2. `Random` を戻すと型検査を通過します。`shiki run uuid.shiki` だけで実行した結果が上の `Err` です。
 3. `{"random":true}` を `policy.json` に保存し、`shiki run uuid.shiki --policy policy.json` で実行すると、OS の乱数を使った UUID v4 が `Ok` に入ります。
 
+実行前に必要な権限やポリシーの過不足を確かめるには、`shiki policy explain` と `shiki policy check --policy policy.json --target <interpreter|native|wasi|wasip2>` を使います（[コマンドと診断](../cli/#ポリシー診断shiki-policy-explain--shiki-policy-check)）。静的に具体値を確定できないパスや接続先は推測せず `unknown` として報告されます。
+
 ## ハッシュと擬似乱数
 
 | 目的 | API | 使い方 |

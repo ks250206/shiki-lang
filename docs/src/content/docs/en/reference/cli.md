@@ -38,6 +38,8 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki compat [--against FILE]` / `shiki abi` | Edition 2026 compatibility & ABI verification |
 | `shiki cache info [--format json]` | Inspect build, legacy-generation, dependency (global & workspace), and failed-test cache paths, entry counts, and byte sizes |
 | `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | Safely clean build, legacy-generation, and failed-test caches while preserving offline dependencies by default |
+| `shiki policy explain [PATH] [--json\|--format json]` | Non-executing static inspection of required capabilities, call sites, and dependency effects (reports non-literal targets explicitly as `unknown`) |
+| `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasi\|wasm\|wasip2] [--json\|--format json]` | Validate a policy file before execution using target-specific validators (Native / WASI / Interpreter), reporting missing capabilities, target rejections, `unknown` targets, and unused grants |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
 
 ## Function benchmarks and Stage 1 tools
@@ -106,6 +108,21 @@ shiki cache clean --all           # removes all four cache categories
 ```
 
 `shiki cache info` never creates missing directories. Both `info` and `clean` check `symlink_metadata` and never follow symlinks outside the cache.
+
+### Policy Diagnostics (`shiki policy explain` / `shiki policy check`)
+
+Shiki provides fail-closed static policy inspection and pre-execution verification without auto-generating permissive allowlists (there is intentionally no `policy init` command):
+
+- **`shiki policy explain [PATH] [--json|--format json]`**: Uses the strictly non-executing Stage 2 `module-info` query and static host-call analysis across the target source/package and all resolved dependencies to list every required capability kind, declaring module, and call site. Any target value (URL/address, filesystem path, environment variable name, SQL statement, command arguments) that cannot be statically determined is explicitly reported as `unknown` rather than guessed.
+- **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]`**: Reuses the target-specific policy validators in `compiler_host.rs` (`native`, `wasi`/`wasm`/`wasip2`, and `interpreter`) to validate `FILE` before execution, diagnosing target-specific incompatibilities, missing capabilities or denied concrete targets (non-zero exit), statically `unknown` dynamic targets (fail-closed warning), and overly broad/unused grants in `FILE`.
+
+```sh
+shiki policy explain app.shiki
+shiki policy explain . --json
+shiki policy check app.shiki --policy policy.json --target native
+shiki policy check app.shiki --policy policy.json --target wasi --json
+shiki policy check . --policy policy.json --target interpreter --locked --offline
+```
 
 ### Stage 2 Unified CLI (ADR 0309)
 

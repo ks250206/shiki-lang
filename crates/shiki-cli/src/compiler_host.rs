@@ -1040,22 +1040,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Process.spawn" if arg(0)? == "\0policy" => {
             let (target, path, json) = (arg(2)?, arg(3)?, arg(4)?);
-            let check = match target {
-                "native" => policy::native_policy(path, "native-core"),
-                "wasm" | "wasip2" => wasi_policy::snapshot(path, target == "wasip2").map(drop),
-                _ => shiki_interpreter::Policy::load(path)
-                    .map(|_| ())
-                    .map_err(|e| {
-                        format!(
-                            "{}: {e}",
-                            if Path::new(path).is_file() {
-                                "invalid policy"
-                            } else {
-                                "cannot read policy"
-                            }
-                        )
-                    }),
-            };
+            let check = validate_policy_for_target(target, path);
             let mut result = status(check.is_ok());
             if let Err(e) = check {
                 result[2] = if json == "true" {
@@ -1817,6 +1802,28 @@ mod policy;
 pub mod wasi_policy;
 #[path = "backend/wasip2.rs"]
 mod wasip2;
+
+/// Validate a policy file against the exact target-specific runtime validator.
+/// Shared by Stage 2 `\0policy` checks and `shiki policy check`.
+pub fn validate_policy_for_target(target: &str, path: &str) -> Result<(), String> {
+    match target {
+        "native" => policy::native_policy(path, "native-core"),
+        "wasm" | "wasi" => wasi_policy::snapshot(path, false).map(drop),
+        "wasip2" => wasi_policy::snapshot(path, true).map(drop),
+        _ => shiki_interpreter::Policy::load(path)
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    if Path::new(path).is_file() {
+                        "invalid policy"
+                    } else {
+                        "cannot read policy"
+                    }
+                )
+            }),
+    }
+}
 
 fn diagnostic(
     code: &str,
