@@ -55,7 +55,7 @@ fn mcp(msg: Value, ready: &mut bool) -> Option<Value> {
             };
             let snapshot = || {
                 let mut files = modules(args)?;
-                Snapshot::open(src, |path| {
+                Snapshot::open_for("mcp", src, |path| {
                     files
                         .remove(path)
                         .ok_or_else(|| io::ErrorKind::NotFound.into())
@@ -112,9 +112,9 @@ fn serve(protocol: bool) -> Result<()> {
 
 fn run(args: &[&str]) -> Result<()> {
     let read = |path: &str| fs::read_to_string(path).map_err(|e| e.to_string());
-    let snapshot = |file: &str| {
+    let snapshot = |cmd: &str, file: &str| {
         let project = crate::Project::file(file);
-        Snapshot::open(&read(file)?, |module| {
+        Snapshot::open_for(cmd, &read(file)?, |module| {
             fs::read_to_string(project.module_file(0, module))
         })
     };
@@ -128,11 +128,11 @@ fn run(args: &[&str]) -> Result<()> {
         | ["inspect", file, "--format=json"]
         | ["inspect", "--format", "json", file]
         | ["inspect", "--format=json", file] => {
-            println!("{}", snapshot(file)?.describe())
+            println!("{}", snapshot("inspect", file)?.describe())
         }
         ["patch", file, change] => {
             let patch_doc = serde_json::from_str(&read(change)?).map_err(|e| e.to_string())?;
-            let result = snapshot(file)?.patch(&patch_doc)?;
+            let result = snapshot("patch", file)?.patch(&patch_doc)?;
             if let Some(text) = result["source"].as_str() {
                 print!("{text}");
             } else {
@@ -207,11 +207,39 @@ renderNotebook(document.getElementById("book"),{},renderBook);
     Ok(())
 }
 
+fn wants_json(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(i, arg)| {
+        arg == "--format=json"
+            || (arg == "--format" && args.get(i + 1).is_some_and(|v| v == "json"))
+    })
+}
+
+fn format_json_error(msg: &str) -> String {
+    if msg.trim_start().starts_with('{') {
+        return msg.to_owned();
+    }
+    let code = msg
+        .find("SHK-")
+        .and_then(|idx| msg.get(idx..idx + 8))
+        .unwrap_or("SHK-I001");
+    json!({
+        "schemaVersion": 1,
+        "severity": "error",
+        "code": code,
+        "message": msg,
+    })
+    .to_string()
+}
+
 pub fn command(args: &[String]) -> ExitCode {
     match run(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("{msg}");
+            if wants_json(args) {
+                eprintln!("{}", format_json_error(&msg));
+            } else {
+                eprintln!("{msg}");
+            }
             ExitCode::FAILURE
         }
     }

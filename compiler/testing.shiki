@@ -65,19 +65,61 @@ pub fn uses_parallel(source: String) -> Bool {
   false
 }
 
-pub fn needs_host(source: String) -> Bool {
-  let tree = match parser.parse_syntax(source) {
-    Ok(t) => t,
-    Err(_) => return false,
-  }
+pub fn host_attribute_in_program(tree: ast.Program) -> String {
   for f in tree.functions {
     for a in f.attributes {
-      if a.name.text == "before_each" || a.name.text == "after_each" || (a.name.text == "test" && a.span.end > a.name.span.end) {
-        return true
+      if a.name.text == "before_each" {
+        return "@before_each"
+      }
+      if a.name.text == "after_each" {
+        return "@after_each"
+      }
+      if a.name.text == "test" && a.span.end > a.name.span.end {
+        return "@test(...)"
       }
     }
   }
-  false
+  ""
+}
+
+fn host_attribute_lexical(source: String) -> String {
+  let lexed = lexer.lex(source)
+  let mut words: Array[String] = []
+  let mut kinds: Array[lexer.Kind] = []
+  for tok in lexed.tokens {
+    if tok.kind == lexer.Kind.Trivia || tok.kind == lexer.Kind.Eof {
+      continue
+    }
+    words = words.push(lexer.text(lexed.source, tok))
+    kinds = kinds.push(tok.kind)
+  }
+  let n = words.len()
+  for i in 0..<n {
+    if words[i] == "@" && i + 1 < n && kinds[i + 1] == lexer.Kind.Ident {
+      let name = words[i + 1]
+      if name == "before_each" {
+        return "@before_each"
+      }
+      if name == "after_each" {
+        return "@after_each"
+      }
+      if name == "test" && i + 2 < n && words[i + 2] == "(" {
+        return "@test(...)"
+      }
+    }
+  }
+  ""
+}
+
+pub fn host_attribute(source: String) -> String {
+  match parser.parse_syntax(parser.specialize_objects(source)) {
+    Ok(tree) => host_attribute_in_program(tree),
+    Err(_) => host_attribute_lexical(source),
+  }
+}
+
+pub fn needs_host(source: String) -> Bool {
+  host_attribute(source) != ""
 }
 
 pub fn wasi_bench(checked: infer.Checked, files: Array[(String, String)], name: String, warmup: Int, iterations: Int, disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {
@@ -129,10 +171,20 @@ pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], 
 }
 
 pub async fn run(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, trace_files: Array[(String, String)], entry: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
+  await run_mode(checked, files, action, pattern, json, iterations, warmup, baseline, primary, trace_files, entry, false)
+}
+
+// Run tests directly through the host's `execute_core` Core VM without falling
+// back to the Stage 0 checker or requiring a C toolchain (ADR 0389).
+pub async fn run_core(checked: infer.Checked, files: Array[(String, String)], pattern: Option[String], json: Bool, primary: String, trace_files: Array[(String, String)], entry: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
+  await run_mode(checked, files, "test", pattern, json, 0, 0, Map.new(), primary, trace_files, entry, true)
+}
+
+async fn run_mode(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, trace_files: Array[(String, String)], entry: String, use_core: Bool) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
   let p = match hir.package(checked, false) {
     Ok(value) => value,
     Err(d) => {
-      if d.code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {
+      if !use_core && d.code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {
         return Ok(true)
       }
       return Err(sourcemap.diagnostic(d, files, entry, json))
@@ -142,15 +194,17 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
   let program = match lower.core(hir.Package { trace_files, functions, ..p }) {
     Ok(value) => value,
     Err(d) => {
-      if d.code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {
+      if !use_core && d.code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {
         return Ok(true)
       }
       return Err(sourcemap.diagnostic(d, files, entry, json))
     },
   }
-  let dir = await Fs.create_temp_dir(".shiki")?
+  let dir = if use_core { "" } else { await Fs.create_temp_dir(".shiki")? }
   defer {
-    let _ = await Fs.remove_temp(dir)
+    if dir != "" {
+      let _ = await Fs.remove_temp(dir)
+    }
   }
   let exe = dir + "/case.exe"
   let mut started = false
@@ -171,16 +225,9 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
         let mut duration = ""
         if name.contains(pattern.unwrap_or("")) {
           let request = core_bin.request(harness(program, m.file, id.span.start), files, false)
-          if await link.build_or_handoff(request, ["link", exe, "cc", "host", dir + "/link", action, ""], !started)? {
-            return Ok(true)
-          }
-          // ADR 0310: handing off a later case would rerun earlier cases.
-          started = true
-          if action == "bench" {
-            rows = rows.push(await bench.measure(exe, name, json, iterations, warmup, baseline.get("native:" + name))?)
-          } else {
+          if use_core {
             let start = await Clock.monotonic_nanos()?
-            let result = await Process.spawn("\0test", if json { [exe, "--format=json"] } else { [exe] }, "", [], "")?
+            let result = await Process.spawn("\0test-core", [request, json.to_string()], "", [], "")?
             let elapsed = await Clock.monotonic_nanos()? - start
             duration = ",\"durationMs\":" + (elapsed.to_f64() / 1000000.0).to_string()
             if result.code == 0 {
@@ -192,6 +239,30 @@ pub async fn run(checked: infer.Checked, files: Array[(String, String)], action:
               if json {
                 await Cli.stderr(failure_json(name, result.code, result.stderr) + "\n")?
               } else { await Cli.stderr("test '" + name + "' failed\n" + result.stderr.trim() + "\n")? }
+            }
+          } else {
+            if await link.build_or_handoff(request, ["link", exe, "cc", "host", dir + "/link", action, ""], !started)? {
+              return Ok(true)
+            }
+            // ADR 0310: handing off a later case would rerun earlier cases.
+            started = true
+            if action == "bench" {
+              rows = rows.push(await bench.measure(exe, name, json, iterations, warmup, baseline.get("native:" + name))?)
+            } else {
+              let start = await Clock.monotonic_nanos()?
+              let result = await Process.spawn("\0test", if json { [exe, "--format=json"] } else { [exe] }, "", [], "")?
+              let elapsed = await Clock.monotonic_nanos()? - start
+              duration = ",\"durationMs\":" + (elapsed.to_f64() / 1000000.0).to_string()
+              if result.code == 0 {
+                passed += 1
+                status = "passed"
+              } else {
+                failures = failures.push(name)
+                status = "failed"
+                if json {
+                  await Cli.stderr(failure_json(name, result.code, result.stderr) + "\n")?
+                } else { await Cli.stderr("test '" + name + "' failed\n" + result.stderr.trim() + "\n")? }
+              }
             }
           }
         } else { skipped += 1 }
@@ -262,6 +333,41 @@ pub async fn directory(root: String, primary: String) -> Result[String, String] 
       return Err("invalid module filename")
     }
     source += line
+  }
+  Ok(source)
+}
+
+// Sibling `tests/` directory modules prefixed with `tests.` (ADR 0131, ADR 0389).
+// Returns "" when `root` has no valid `.shiki` module files.
+pub async fn directory_prefixed(root: String, prefix_mod: String, start_idx: Int) -> Result[String, String] effects { Async, FileSystem } {
+  let mut pending = [""]
+  let mut files: Array[String] = []
+  while !pending.is_empty() {
+    let prefix = pending.last().unwrap()
+    pending = pending.iter().take(pending.len() - 1).collect()
+    let names = await Fs.list(root + "/" + prefix)?
+    for name in names {
+      let relative = prefix + name
+      let meta = await Fs.metadata(root + "/" + relative)?
+      if meta.kind == "directory" && !name.starts_with(".") && name != "__snapshots__" {
+        pending = pending.push(relative + "/")
+      } else if meta.kind == "file" && name.ends_with(".shiki") { files = files.push(relative) }
+    }
+  }
+  if files.is_empty() {
+    return Ok("")
+  }
+  let mut source = ""
+  let sorted = files.sort_by_key(fn(x: String) { x })
+  for i in 0..<sorted.len() {
+    let cs = lexer.source_of(sorted[i]).chars
+    let suffix = if sorted[i].ends_with("/mod.shiki") { 10 } else { 6 }
+    let key = prefix_mod + lexer.slice(cs, 0, cs.len() - suffix).replace("/", ".")
+    let line = "import " + key + " as module" + (start_idx + i).to_string() + "\n"
+    match parser.parse_syntax(line) {
+      Ok(tree) if tree.imports.len() == 1 && tree.imports[0].path == key => { source += line },
+      _ => (),
+    }
   }
   Ok(source)
 }

@@ -35,6 +35,8 @@ mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
 mod rewrite;
+#[cfg(not(target_family = "wasm"))]
+mod stage2_detect;
 mod streams;
 mod testing;
 #[cfg(not(target_family = "wasm"))]
@@ -441,6 +443,13 @@ mod host_source;
 mod origin;
 use origin::Origin;
 static NO_DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+#[cfg(not(target_family = "wasm"))]
+static CURRENT_COMMAND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(not(target_family = "wasm"))]
+fn current_command() -> &'static str {
+    CURRENT_COMMAND.get().map_or("host", String::as_str)
+}
 
 fn main() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
@@ -544,6 +553,10 @@ fn command() -> ExitCode {
     }
     if let Some(code) = help(&argv) {
         return code;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(cmd) = argv.first() {
+        let _ = CURRENT_COMMAND.set(cmd.clone());
     }
     #[cfg(not(target_family = "wasm"))]
     {
@@ -1236,6 +1249,9 @@ fn command() -> ExitCode {
     };
     #[cfg(not(target_family = "wasm"))]
     if tests.watch {
+        if let Some(code) = guard_watch_project(cmd, &project, json) {
+            return code;
+        }
         let single = matches!(rest, [file] if !file.starts_with('-') && !Path::new(file).is_dir());
         drop(project);
         return testing::watch(json, || {
@@ -1697,8 +1713,64 @@ fn report_in(path: &str, lines: &Lines<'_>, d: Diagnostic, json: bool) -> ExitCo
 }
 
 fn report_with_sources(sources: &[(String, String)], d: Diagnostic, json: bool) -> ExitCode {
-    let (path, source) = &sources[d.span.file];
-    report_inner(path, &Lines::new(source), Some(sources), d, json)
+    if let Some((path, source)) = sources.get(d.span.file) {
+        report_inner(path, &Lines::new(source), Some(sources), d, json)
+    } else {
+        report_inner("<unknown>", &Lines::new(""), Some(sources), d, json)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn guard_watch_project(cmd: &str, project: &Project, json: bool) -> Option<ExitCode> {
+    let entry_path = project.entry.display().to_string();
+    let entry_source = match &project.source {
+        Some(text) => text.clone(),
+        None => fs::read_to_string(&project.entry).ok()?,
+    };
+    let mut inputs = vec![("@".to_owned(), entry_source.clone())];
+    let mut modules = BTreeMap::new();
+    let mut pending: Vec<_> = project
+        .extra
+        .iter()
+        .rev()
+        .map(|name| (0, name.clone()))
+        .collect();
+    let mut package = 0;
+    loop {
+        let text = &inputs.last().unwrap().1;
+        if let Ok(imports) = crate::imports::parse_imports(text) {
+            pending.extend(imports.into_iter().rev().map(|i| (package, i.path)));
+        }
+        let Some((id, name, module)) =
+            std::iter::from_fn(|| pending.pop()).find_map(|(from, name)| {
+                let (id, module) = project.resolve(from, &name);
+                if project
+                    .generated(id, &module)
+                    .is_some_and(|generated| !generated.contains_key(&module))
+                {
+                    return None;
+                }
+                (!modules.contains_key(&(id, module.clone()))).then_some((id, name, module))
+            })
+        else {
+            break;
+        };
+        let path = project.module_file(id, &module);
+        let content = project.read_module(id, &module, || fs::read_to_string(&path));
+        let Ok(content) = content else { break };
+        let key = if id == 0 || name.starts_with("std.") {
+            name
+        } else {
+            format!("{name}\0{module}#{id}")
+        };
+        modules.insert((id, module), inputs.len());
+        inputs.push((key, content));
+        package = id;
+    }
+    if let Err(d) = frontend::guard_unmigrated_sources(cmd, &inputs, &project.extra) {
+        return Some(report(&entry_path, &entry_source, d, json));
+    }
+    None
 }
 
 fn frame_location(
@@ -2523,6 +2595,23 @@ fn load_snapshot(
         paths.push(path.display().to_string());
         package = id;
     }
+    if let Some(r) = report.as_deref_mut() {
+        r.modules.push("@".into());
+        r.original.push((sources[0].0.clone(), source.clone()));
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if !frontend::handed_off() {
+        frontend::guard_unmigrated_sources(current_command(), &inputs, &project.extra)?;
+    } else if let Some(reason) = inputs
+        .iter()
+        .find_map(|(_, s)| stage2_detect::stage_a_requires_stage2_source(s))
+    {
+        return Err(Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            format!("package requires Stage 2 ({reason}) and cannot fall back to Stage 0"),
+        ));
+    }
     #[cfg(not(target_family = "wasm"))]
     let mut bindings = frontend::prepare_host(&inputs, &project.extra)?;
     // Preserve the original snapshot for the direct emitters. Project interpolations
@@ -2530,7 +2619,7 @@ fn load_snapshot(
     #[cfg(not(target_family = "wasm"))]
     if frontend::primary() == "stage0" {
         for (file, (_, text)) in inputs.iter().enumerate() {
-            if text.contains("f\"")
+            if stage2_detect::has_f_string(text)
                 && shiki_syntax::parse_syntax(text).is_err()
                 && let Some(cmd) = backend::source_emitter("emit-library-source")?
             {
@@ -2549,10 +2638,6 @@ fn load_snapshot(
     let mut bindings = Vec::<Diagnostic>::new();
     let mut ids = vec![None; inputs.len()];
     ids[0] = Some(0);
-    if let Some(r) = report.as_deref_mut() {
-        r.modules.push("@".into());
-        r.original.push((sources[0].0.clone(), source.clone()));
-    }
     // Whether `module`, imported by a module of `package`, exports the effect.
     let open = |package: usize, module: &str| {
         let key = project.resolve(package, module);
