@@ -820,19 +820,23 @@ pub fn interval_atan(lo: f64, hi: f64) -> Result<(f64, f64), &'static str> {
 
 // ---------- sin / cos (Payne-Hanek full-precision reduction) ----------
 
-/// Certified enclosure `[u_lo, u_hi] * 2^-200` of `u(x) = x * (2 / pi)`.
+/// Certified enclosure `[u_lo, u_hi] * 2^-200` of `u(x) = x * (2 / pi)` for
+/// every finite `f64` `x`. For `0 < |x| <= 2^-30`, `|u(x)| < 2^-30`, so
+/// `[0, 2^170]` (or `[-2^170, 0]`) is a sound enclosure at scale `2^200` and
+/// preserves all extremum checks (tiny endpoints are evaluated directly in
+/// `trig_point`).
 fn two_over_pi_scaled(x: f64) -> (BigInt, BigInt) {
     if x == 0.0 {
         return (BigInt::zero(), BigInt::zero());
     }
     let tiny = f64::from_bits((1023 - 30) << 52); // 2^-30
     if x.abs() <= tiny {
-        // Strictly inside (0, 2^-30) or (-2^-30, 0).
+        // Sound enclosure: 0 < x * (2/pi) < 2^-30 for 0 < x <= 2^-30.
         let bound = BigInt::one() << (TRIG_SCALE - 30);
         return if x > 0.0 {
-            (BigInt::one(), bound)
+            (BigInt::zero(), bound)
         } else {
-            (-bound, -BigInt::one())
+            (-bound, BigInt::zero())
         };
     }
     let (neg, m, e) = decompose(x);
@@ -1213,6 +1217,12 @@ mod tests {
         let (lo, hi) = interval_sin(-1e-100, 1e-100).unwrap();
         assert_eq!(lo, -1e-100);
         assert_eq!(hi, 1e-100);
+        // Verify two_over_pi_scaled returns a true mathematical enclosure for subnormals & tiny x
+        let tiny = f64::from_bits(1);
+        let (ulo, uhi) = two_over_pi_scaled(tiny);
+        assert!(ulo.is_zero() && uhi.is_positive());
+        let (ulo, uhi) = two_over_pi_scaled(-tiny);
+        assert!(ulo.is_negative() && uhi.is_zero());
         // Saturation >= 2*pi
         assert_eq!(interval_sin(0.0, 6.29), Ok((-1.0, 1.0)));
         assert_eq!(interval_cos(-10.0, 10.0), Ok((-1.0, 1.0)));

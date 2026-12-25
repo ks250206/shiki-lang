@@ -21,7 +21,7 @@ fn main() effects { Console } {
   let tiny = F64.from_bits(1)
   let huge = F64.from_bits(9218868437227405311) // F64.MAX
   // Kahan/Ng worst-case f64 near a multiple of pi/2: 6381956970095103 * 2^797
-  let kahan = F64.from_bits(8434005921772655455)
+  let kahan = F64.from_bits(8432616859780293119)
 
   // Set & unary ops
   show_iv("neg", a.neg())

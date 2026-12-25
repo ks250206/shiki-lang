@@ -784,8 +784,9 @@ function ivAtan(lo, hi) {
 function ivTwoOverPiScaled(x) {
   if (x === 0) return [0n, 0n];
   if (Math.abs(x) <= 2 ** -30) {
+    // Sound enclosure: 0 < |x * (2/pi)| < 2^-30 for 0 < |x| <= 2^-30.
     const bound = 1n << BigInt(IV_TRIG_SCALE - 30);
-    return x > 0 ? [1n, bound] : [-bound, -1n];
+    return x > 0 ? [0n, bound] : [-bound, 0n];
   }
   const [neg, m, e] = ivDecompose(x);
   const prodLo = m * IV_TWO_OVER_PI_1280;

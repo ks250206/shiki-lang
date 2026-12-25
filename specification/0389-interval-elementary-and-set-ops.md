@@ -25,7 +25,7 @@
 | `exp(self)` | `Result[Interval, String]` | 上端溢れは `Err("interval has no finite enclosure")` |
 | `ln(self)` | `Result[Interval, String]` | `lower <= 0` は `Err("ln of non-positive interval")` |
 | `sin(self)` / `cos(self)` | `Result[Interval, String]` | 高精度 $\pi$ 引数縮小＋区間内極値 $\pm 1$ の厳密包含、幅 $\ge 2\pi$ で `[-1.0, 1.0]` へ飽和、常に `[-1.0, 1.0]` にタイトにクランプ |
-| `atan(self)` | `Result[Interval, String]` | すべての有限区間で成功（$(-\pi/2, \pi/2)$ 内） |
+| `atan(self)` | `Result[Interval, String]` | すべての有限区間で成功（真の像は厳密に $(-\pi/2, \pi/2)$ に含まれ、外向き丸め後の `F64` 端点は大きな正負の引数で $\pm\mathrm{next\_up}(\mathrm{F64}(\pi/2))$（`0x3ff921fb54442d19`）に達しうる） |
 | `sinh(self)` / `cosh(self)` | `Result[Interval, String]` | `cosh` は `0` を跨ぐ区間で下端 `1.0` を保証。溢れは `Err("interval has no finite enclosure")` |
 | `powi(self, n: Int)` | `Result[Interval, String]` | `n == 0` は `[1.0, 1.0]`。偶数正冪で `0` を跨ぐと下端 `0.0`。`n < 0` かつ `0` を含む区間は `Err("negative power of interval containing zero")` |
 
