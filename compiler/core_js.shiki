@@ -11,6 +11,7 @@ module core_js
 
 import ir
 import core_opt
+import features
 import hir
 import infer
 import lower
@@ -22,6 +23,26 @@ import sourcemap
 
 // `core_trace.mjs`, shared by every frame.
 const TRACE: String = "function $trap(error, parent, name) {\n  const e = overflow(error);\n  if (e?.span && !e?.frames) {\n    e.frames = [[name, e.span.split(\":\").map(Number)]];\n    for (let c = parent; c.depth; c = c.parent)\n      e.frames.push([c.name, c.call.split(\":\").map(Number)]);\n  }\n  return e;\n}"
+
+// Synchronous user effect handler stack (ADR 0280, Issue #734).
+// Mirrors the WasmGC / Core VM active-flag linked list so nested handlers,
+// sibling visibility across paused bodies, forwarding to outer handlers,
+// defer/errdefer cleanups, and trap/cancellation unwinding all match exactly.
+const HANDLERS: String = "let $handlers = null;\nfunction $handle(ctx, op, body, handler) {\n  const prev = $handlers;\n  $handlers = { op, active: true, handler, next: prev };\n  try { return body(ctx); } finally { $handlers = prev; }\n}\nfunction $perform(ctx, op, name, span, ...args) {\n  for (let cur = $handlers; cur !== null; cur = cur.next) {\n    if (cur.op === op && cur.active) {\n      cur.active = false;\n      try { return cur.handler(ctx, ...args); } finally { cur.active = true; }\n    }\n  }\n  fail(span, \"SHK-E001\", \"unhandled operation \" + name);\n}"
+
+fn has_user_effects(p: ir.Program) -> Bool {
+  p.functions.iter().any(fn(f: ir.Function) {
+    f.blocks.iter().any(fn(b: ir.Block) {
+      b.instructions.iter().any(fn(i: ir.Instruction) {
+        match i.op {
+          ir.Op.Handle(_, _, _) => true,
+          ir.Op.Perform(id, _) => p.operations[id].signature.is_some(),
+          _ => false,
+        }
+      })
+    })
+  })
+}
 
 pub struct Unsupported {
   pub span: ir.Span,
@@ -130,7 +151,7 @@ pub fn check_portable_subset(p: ir.Program) -> Result[Unit, Unsupported] {
     for b in f.blocks {
       for i in b.instructions {
         let bad = match i.op {
-          ir.Op.Handle(_, _, _) => true,
+          ir.Op.Handle(id, _, _) => p.operations[id].signature.is_none(),
           ir.Op.Intrinsic(name, _) if name.starts_with("f64.") || name == "int.to_f64" => return Err(unsupported(i.result.span, "bootstrap numeric intrinsic")),
           ir.Op.Intrinsic(name, _) if name.starts_with("dense.") || ["array.flatten", "value.text", "value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => false,
           ir.Op.Intrinsic("char.is_xid_start", _) => false,
@@ -327,7 +348,12 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
   let s = site(span)
   let t = i.result.ty
   let text = match i.op {
-    ir.Op.Handle(_, _, _) => return Err(unsupported(span, "Core JS operation")),
+    ir.Op.Handle(id, body, handler) => {
+      if e.p.operations[id].signature.is_none() {
+        return Err(unsupported(span, "Core JS operation"))
+      }
+      "$handle(ctx," + ir.index_text(id) + "," + v(body) + "," + v(handler) + ")"
+    },
     ir.Op.Intrinsic("array.flatten", xs) => "flattenArrays([" + list(xs) + "]," + s + ")",
     ir.Op.Intrinsic("value.text", xs) => "display(" + v(xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
     ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(xs) + "]," + s + ")",
@@ -391,11 +417,16 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       call + "," + list(args) + ")"
     },
     ir.Op.Perform(id, args) => {
-      if e.p.operations[id].item.name == "$dbg" {
+      let op = e.p.operations[id]
+      if op.item.name == "$dbg" {
         let shape = if args.len() > 1 { "," + debug_shape(type_of(e, args[1])) } else { "" }
         return Ok("debugTrace(" + list(args) + shape + ")")
       }
-      let k = match console(e.p.operations[id].item.name) {
+      if op.signature.is_some() {
+        let rest = if args.is_empty() { "" } else { "," + list(args) }
+        return Ok("$perform(ctx," + ir.index_text(id) + "," + quote(op.item.name) + "," + s + rest + ")")
+      }
+      let k = match console(op.item.name) {
         Some(k) => k,
         None => return Err(unsupported(span, "non-Console operation")),
       }
@@ -509,6 +540,12 @@ fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
             },
             _ => {},
           }
+        },
+        ir.Op.Handle(_, _, _) => {
+          m = line(m, span, "ctx.call=" + site(span) + ";")
+        },
+        ir.Op.Perform(id, _) if e.p.operations[id].signature.is_some() => {
+          m = line(m, span, "ctx.call=" + site(span) + ";")
         },
         _ => {},
       }
@@ -759,7 +796,7 @@ pub fn generate_checked(checked: infer.Checked, files: Array[(String, String)], 
   if let Some(at) = is_async(checked) {
     return Err(reject(unsupported(at, "async function")))
   }
-  let pkg = hir.package(checked, false)?
+  let pkg = hir.selected(checked, features.js())?
   // A public JS entry may receive a larger argument than any local caller.
   let mut exports: Set[String] = Set.new()
   for k in 0..<pkg.roots {
@@ -944,6 +981,11 @@ pub fn preamble(p: ir.Program) -> Module {
   for text in TRACE.split("\n") {
     m = line(m, ir.synthetic(), text)
   }
+  if has_user_effects(p) {
+    for text in HANDLERS.split("\n") {
+      m = line(m, ir.synthetic(), text)
+    }
+  }
   for (id, a) in p.adts.iter().enumerate() {
     m = line(m, a.item.span, debug_adt(id, a))
   }
@@ -979,4 +1021,17 @@ pub fn preamble(p: ir.Program) -> Module {
     let expected = if disabled == "none" { (0, 0, 0) } else { (3, 2, 1) }
     assert (alloc, reads, switches) == expected
   }
+}
+
+@test fn emits_sync_user_effect_handlers() {
+  let src = "effect Ask(x: Int) -> Int\nfn body() -> Int effects { Ask } { Ask(1) + Ask(2) }\nfn main() effects { Console } { println(Ask.handle(body, fn(x: Int) { x * 10 })) }"
+  let sources = [("@", src)]
+  let (code, _) = generate(sources, sources, "main.mjs", 0, "").unwrap()
+  assert code.contains("function $handle(")
+  assert code.contains("function $perform(")
+  assert code.contains("$handle(ctx,")
+  assert code.contains("$perform(ctx,")
+  let plain_src = "fn main() effects { Console } { println(1) }"
+  let (plain, _) = generate([("@", plain_src)], [("@", plain_src)], "main.mjs", 0, "").unwrap()
+  assert !plain.contains("function $handle(")
 }
