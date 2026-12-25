@@ -457,6 +457,64 @@ fn main() effects {{ Console }} {{
     }
 }
 
+/// Only a trait that declares the associated type tells it: neither a
+/// supertrait nor another bound without one makes it ambiguous, and a trait
+/// hides the type of its supertrait.
+#[test]
+fn bounds_without_the_associated_type_do_not_make_it_ambiguous() {
+    let Some(case) = Case::new() else { return };
+    case.prints(
+        "supertrait",
+        r#"trait Named { fn name(self: Self) -> String }
+trait Swap[T]: Named {
+  type Out
+  fn swap(self: Self, x: T) -> Self.Out
+}
+trait Src {
+  type Item
+  fn get(self: Self) -> Self.Item
+}
+trait Sub: Src {
+  type Item
+  fn sub(self: Self) -> Self.Item
+}
+trait Use { fn go[X: Swap[Int, Out = Int]](self: Self, x: X) -> Int }
+struct P { x: Int }
+impl Named for P { fn name(self: Self) -> String { "p" } }
+impl Swap[Int] for P {
+  type Out = Int
+  fn swap(self: Self, x: Int) -> Int { x + self.x }
+}
+impl Src for P {
+  type Item = Int
+  fn get(self: Self) -> Int { self.x }
+}
+impl Sub for P {
+  type Item = String
+  fn sub(self: Self) -> String { "sub" }
+}
+impl Src for Int {
+  type Item = String
+  fn get(self: Self) -> String { "int" }
+}
+impl Use for P { fn go[X: Swap[Int, Out = Int]](self: Self, x: X) -> Int { Swap[Int].swap(x, self.x) } }
+fn f[X: Swap[Int, Out = Int]](x: X) -> Int { Swap[Int].swap(x, 1) }
+fn open[X: Named + Swap[Int]](x: X) -> X.Out { Swap[Int].swap(x, x.name().len()) }
+fn told[X: Swap[Int, Out = Int]](x: X) -> Int { open(x) + 1 }
+fn item[X: Display + Eq + Add + Src](x: X) -> X.Item { x.get() }
+fn text[X: Display + Eq + Add + Src[Item = String]](x: X) -> String { item(x) + "!" }
+fn hidden[X: Sub[Item = String] + Src[Item = Int]](x: X) -> (Int, String) { (x.get(), x.sub()) }
+fn main() effects { Console } {
+  let p = P { x: 2 }
+  println((f(p), told(p), p.go(p)))
+  println(text(3))
+  println(hidden(p))
+}
+"#,
+        "(3, 4, 4)\nint!\n(2, \"sub\")\n",
+    );
+}
+
 /// The type of a call must have the associated types that the bounds require.
 /// The bounds of a generic caller answer for its own parameters (ADR 0149).
 #[test]

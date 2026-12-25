@@ -270,6 +270,14 @@ fn associated_type_equations_hold_for_one_instance() {
   assert failure(open + "fn g[X: Swap[Int, Out = Int] + Swap[String]](x: X) -> Int { f(x, fn() { 1 }) }") == ""
   let user = "trait Use { fn f[X: Swap[Int, Out = Int] + Swap[String]](self: Self, x: X) }\nstruct Q {}\n"
   assert failure(user + "impl Use for Q { fn f[X: Swap[Int] + Swap[String, Out = Int]](self: Self, x: X) {} }").starts_with("SHK-T007 method 'f' requires X.Out = Int")
+  // A trait that does not declare the associated type says nothing about it.
+  let named = "trait Named { fn name(self: Self) -> String }\ntrait Sub[T]: Named { type Out\n fn sub(self: Self, x: T) -> Self.Out }\n"
+  assert failure(named + "fn f[X: Sub[Int, Out = Int]](x: X) -> Int { Sub[Int].sub(x, 1) }") == ""
+  assert failure(named + "fn f[X: Display + Named + Sub[Int]](x: X) -> X.Out { x.sub(1) }\nfn g[X: Display + Sub[Int, Out = Int]](x: X) -> Int { f(x) }") == ""
+  assert failure("fn f[X: Display[Out = Int]](x: X) {}") == "SHK-T007 Display has no associated type Out"
+  let both = "trait A { type Out\n fn a(self: Self) -> Self.Out }\ntrait B: A { type Out\n fn b(self: Self) -> Self.Out }\n"
+  assert failure(both + "fn f[X: B[Out = String] + A[Out = Int]](x: X) -> (Int, String) { (x.a(), x.b()) }") == ""
+  assert failure(both + "fn f[X: B](x: X) -> X.Out { x.b() }\nfn g[X: B[Out = String] + A[Out = Int]](x: X) -> String { f(x) }").starts_with("SHK-T007 ambiguous associated type 'Out' of X")
   // The bounds of a function with a generic effect hold like any other.
   let mark = "trait Mark[T] { fn mark(self: Self) -> T }\nimpl Mark[String] for P { fn mark(self: Self) -> String { \"s\" } }\neffect Trace[T] { fn trace(v: T) }\n"
   let need = mark + "fn need[X: Mark[Int]](x: X) effects { Trace[Int] } { Trace[Int].trace(x.mark()) }\nfn g() effects { Trace[Int] } { need(P {}) }\n"

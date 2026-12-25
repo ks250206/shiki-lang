@@ -354,7 +354,7 @@ fn item_result(st: St, at: Span, sig: FnSig, actuals: Array[Ty], result: Ty, hin
       return Ok((st, result))
     }
     let bounds = named_bounds(st, sig.home, bounds_of(sig.function.signature), sig.generics, actuals)
-    return Ok((st, known_item(st, at, bounds, sig.generics[i], actual, item)?.unwrap_or(result)))
+    return Ok((st, known_item(st, at, declaring(st, bounds, sig.generics[i], item), actual, item)?.unwrap_or(result)))
   }
   let own = types.parts(result)
   let mut st = st
@@ -551,12 +551,35 @@ fn item_instance(st: St, whole: Ty, names: Array[String], values: Array[Ty], bou
     for i in 0..<names.len() {
       if names[i] != owner { continue }
       let (next, value) = fresh(st)
-      let interfaces = bounds.iter().filter(fn(b: Bound) { b.param == owner }).collect()
-      st = St { items: next.items.push(Item { at, interfaces, owner: values[i], item, value }), ..next }
+      st = St { items: next.items.push(Item { at, interfaces: declaring(st, bounds, owner, item), owner: values[i], item, value }), ..next }
       known = known.insert(key, value)
     }
   }
   (st, types.substitute_items(whole, names, values, known))
+}
+
+// The bounds of the parameter whose traits declare the associated type. The
+// first bound of `Self` is its trait, which hides the type of a supertrait.
+fn declaring(st: St, bounds: Array[Bound], param: String, item: String) -> Array[Bound] {
+  let own = bounds.iter().filter(fn(b: Bound) { b.param == param }).collect()
+  if param == "Self" && !own.is_empty() && declares(st, own[0].interface, item) {
+    return [own[0]]
+  }
+  own.iter().filter(fn(b: Bound) { declares(st, b.interface, item) }).collect()
+}
+
+// Whether the trait itself, and not a supertrait, has the associated type.
+fn declares(st: St, interface: String, item: String) -> Bool {
+  let found = resolve.traits(st.g, interface)
+  if !found.is_empty() {
+    return found.iter().any(fn(e: (Int, ast.Trait)) { e.1.associated.iter().any(fn(n: Name) { n.text == item }) })
+  }
+  match item {
+    "Output" => interface == "Index" || OPERATORS.contains(interface),
+    "Item" => interface == "Iterator" || interface == "IntoIterator",
+    "Error" => interface == "Parse" || interface == "TryFrom",
+    _ => false,
+  }
 }
 
 // Give each associated type of a known owner its value, and compare those
@@ -573,7 +596,7 @@ fn settle(st: St) -> Result[St, Problem] {
     st = St { items: [], ..st }
     for i in items {
       let owner = res(st, i.owner)
-      match known_item(st, i.at, i.interfaces, i.interfaces.get(0).map(fn(b: Bound) { b.param }).unwrap_or(""), owner, i.item)? {
+      match known_item(st, i.at, i.interfaces, owner, i.item)? {
         Some(t) => { st = unify_at(st, i.value, t, i.at)? },
         None if types.has_var(owner) => { st = St { items: st.items.push(Item { owner, ..i }), ..st } },
         None => return Err(fail(st, i.at, "SHK-T007", types.show(owner) + " has no associated type '" + i.item + "'")),
@@ -608,15 +631,15 @@ fn equal(st: St, q: Equality) -> Result[St, Problem] {
   Err(fail(st, q.at, "SHK-T007", interface + "." + q.item + " of " + types.show(owner) + " is " + types.show(found) + ", but a bound requires " + bound))
 }
 
-// The associated type `item` that the bounds of the parameter give the type
-// for it. Instances of one trait can differ in it (ADR 0161).
-fn known_item(st: St, at: Span, bounds: Array[Bound], param: String, owner: Ty, item: String) -> Result[Option[Ty], Problem] {
+// The associated type `item` that `bounds`, whose traits declare it, give the
+// type for their parameter. Instances of one trait can differ in it (ADR 0161).
+fn known_item(st: St, at: Span, bounds: Array[Bound], owner: Ty, item: String) -> Result[Option[Ty], Problem] {
   let mut found: Array[(Ty, Bound)] = []
   if let Ty.TyVar(_) = owner {
     return Ok(None)
   }
   for b in bounds {
-    if b.param != param || !arithmetic(owner, b.interface) && !implemented(st, owner, b.interface) { continue }
+    if !arithmetic(owner, b.interface) && !implemented(st, owner, b.interface) { continue }
     let b = Bound { args: b.args.iter().map(fn(t: Ty) { res(st, t) }).collect(), ..b }
     let t = associated_type(st, owner, b.interface, b.args, item)?
     let known = match t { Ty.TyProj(name, _) => owner == Ty.TyParam(name) || types.show(owner) != name, _ => true }
@@ -630,9 +653,11 @@ fn known_item(st: St, at: Span, bounds: Array[Bound], param: String, owner: Ty, 
   Ok(found.get(0).map(fn(f: (Ty, Bound)) { f.0 }))
 }
 
+const OPERATORS: Array[String] = ["Add", "Sub", "Mul", "Div", "Rem", "Neg", "BitAnd", "BitOr", "BitXor", "Shl", "Shr"]
+
 // The operators of a built-in type need no impl and keep its type.
 fn arithmetic(t: Ty, interface: String) -> Bool {
-  ["Add", "Sub", "Mul", "Div", "Rem", "Neg", "BitAnd", "BitOr", "BitXor", "Shl", "Shr"].contains(interface) && (types.is_numeric(t) || t == Ty.TyString)
+  OPERATORS.contains(interface) && (types.is_numeric(t) || t == Ty.TyString)
 }
 
 fn associated_type(st: St, t: Ty, interface: String, args: Array[Ty], item: String) -> Result[Ty, Problem] {
@@ -7368,8 +7393,7 @@ fn equations(st: St) -> Result[Unit, Problem] {
   for p in st.parameters {
     for eq in p.equations {
       let interface = resolve.canonical(st.g, st.m, eq.interface.text)
-      let declared = resolve.traits(st.g, interface)
-      if eq.item.text.starts_with("@") || declared.is_empty() || declared.iter().any(fn(e: (Int, ast.Trait)) { e.1.associated.iter().any(fn(n: Name) { n.text == eq.item.text }) }) { continue }
+      if eq.item.text.starts_with("@") || declares(st, interface, eq.item.text) { continue }
       return Err(fail(st, eq.item.span, "SHK-T007", shown_trait(interface, given_types(st, eq.arguments)) + " has no associated type " + eq.item.text))
     }
   }
