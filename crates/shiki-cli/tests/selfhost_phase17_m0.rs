@@ -1266,6 +1266,24 @@ fn ordinary_run_and_build_ignore_sibling_tests_stage2_and_keep_src_tests_module(
         assert!(app.join(out_file).is_file(), "{out_file} missing");
     }
 
+    // 2b. `shiki prove --offline .` must also preserve command identity and
+    //     ignore sibling `tests/s2.shiki` during Stage 2 preflight!
+    let lock_out = run_stage2(&app, &stage, &["lock"]);
+    assert!(
+        lock_out.status.success(),
+        "`shiki lock` failed: {}",
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+    let prove_out = run_stage2(&app, &stage, &["prove", "--offline", "."]);
+    let prove_stdout = String::from_utf8_lossy(&prove_out.stdout);
+    let prove_stderr = String::from_utf8_lossy(&prove_out.stderr);
+    assert!(
+        prove_stdout.contains("tests::answer")
+            && !prove_stderr.contains("SHK-B001")
+            && !prove_stderr.contains("SHK-B002"),
+        "`shiki prove --offline .` must ignore sibling tests/ Stage 2 syntax and prove src/tests.shiki:\nstdout: {prove_stdout}\nstderr: {prove_stderr}"
+    );
+
     // 3. Meanwhile, `shiki check` and `shiki test` MUST detect `tests/s2.shiki`
     //    as `requires_stage2` without shadowing `src/tests.shiki`!
     let test_ok = run_stage2(&app, &stage, &["test", "--format=json", "."]);
