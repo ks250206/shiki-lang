@@ -90,6 +90,10 @@ impl Activity {
             ended: Notify::new(),
         })
     }
+    /// Reset the quiet timer when a handler accepts the request from the queue.
+    pub fn reset(&self) {
+        lock(&self.state).1 = Instant::now();
+    }
     /// A stream has one operation at a time, so one flag is enough.
     fn reading(&self) -> Reading<'_> {
         lock(&self.state).0 = true;
@@ -171,6 +175,68 @@ impl ServerLimits {
         })
     }
 
+    /// Validate requested options against policy caps before starting a
+    /// listener so no connection can be accepted under unconfigured defaults.
+    pub fn from_options(
+        limit: i64,
+        max_connections: i64,
+        max_h2_streams: i64,
+        response_timeout_ms: i64,
+        caps: ServerCaps,
+    ) -> Fallible<(Arc<Self>, usize)> {
+        let (handlers, conns, streams, timeout_ms) = Self::validate(
+            limit,
+            max_connections,
+            max_h2_streams,
+            response_timeout_ms,
+            caps,
+        )?;
+        let queue_cap = conns.max(handlers).clamp(32, 2048);
+        let limits = Arc::new(Self {
+            max_connections: AtomicUsize::new(conns),
+            max_h2_streams: AtomicUsize::new(streams),
+            max_handlers: AtomicUsize::new(handlers),
+            response_timeout_ms: AtomicU64::new(timeout_ms as u64),
+            inflight: AtomicUsize::new(0),
+            changed: Notify::new(),
+        });
+        Ok((limits, queue_cap))
+    }
+
+    fn validate(
+        limit: i64,
+        max_connections: i64,
+        max_h2_streams: i64,
+        response_timeout_ms: i64,
+        caps: ServerCaps,
+    ) -> Fallible<(usize, usize, usize, usize)> {
+        let handlers = usize::try_from(limit)
+            .ok()
+            .filter(|n| (1..=caps.max_handlers).contains(n))
+            .ok_or_else(|| format!("expected HTTP max handlers in 1..={}", caps.max_handlers))?;
+        let pick = |value: i64, cap: usize, what: &str| match usize::try_from(value) {
+            Ok(0) => Ok(cap),
+            Ok(n) if n <= cap => Ok(n),
+            _ => Err(format!("expected {what} in 1..={cap}")),
+        };
+        let conns = pick(
+            max_connections,
+            caps.max_connections,
+            "HTTP max connections",
+        )?;
+        let streams = pick(
+            max_h2_streams,
+            caps.max_h2_streams,
+            "HTTP/2 max concurrent streams",
+        )?;
+        let timeout_ms = pick(
+            response_timeout_ms,
+            caps.response_timeout_ms,
+            "HTTP response timeout (ms)",
+        )?;
+        Ok((handlers, conns, streams, timeout_ms))
+    }
+
     pub fn max_connections(&self) -> usize {
         self.max_connections.load(SeqCst)
     }
@@ -214,29 +280,12 @@ impl ServerLimits {
         response_timeout_ms: i64,
         caps: ServerCaps,
     ) -> Fallible<()> {
-        let handlers = usize::try_from(limit)
-            .ok()
-            .filter(|n| (1..=caps.max_handlers).contains(n))
-            .ok_or_else(|| format!("expected HTTP max handlers in 1..={}", caps.max_handlers))?;
-        let pick = |value: i64, cap: usize, what: &str| match usize::try_from(value) {
-            Ok(0) => Ok(cap),
-            Ok(n) if n <= cap => Ok(n),
-            _ => Err(format!("expected {what} in 1..={cap}")),
-        };
-        let conns = pick(
+        let (handlers, conns, streams, timeout_ms) = Self::validate(
+            limit,
             max_connections,
-            caps.max_connections,
-            "HTTP max connections",
-        )?;
-        let streams = pick(
             max_h2_streams,
-            caps.max_h2_streams,
-            "HTTP/2 max concurrent streams",
-        )?;
-        let timeout_ms = pick(
             response_timeout_ms,
-            caps.response_timeout_ms,
-            "HTTP response timeout (ms)",
+            caps,
         )?;
         self.max_handlers.store(handlers, SeqCst);
         self.max_connections.store(conns, SeqCst);

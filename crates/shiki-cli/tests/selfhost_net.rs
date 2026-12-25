@@ -1779,7 +1779,10 @@ fn http_server_extensions_match_the_interpreter() {
     fs::write(case.path("policy.json"), policy.to_string()).unwrap();
 
     let out = case.compare(&["main", &plain, &secure], || {});
-    assert_eq!(out, "peer_ok ws_ok\ntls_h2_ws_ok\nlimits_timeout_ok\n");
+    assert_eq!(
+        out,
+        "peer_ok ws_ok\ntls_h2_ws_ok\nlimits_timeout_ok\nlisten_with_queue_ok\n"
+    );
 
     // Second policy run on the SAME compiled native binary:
     // extended http_response_timeout_ms (3000) > timeout_ms (400).
@@ -1816,4 +1819,48 @@ fn http_server_extensions_match_the_interpreter() {
     };
     run_extended(&mut || case.interpreter(&["extended", &ext_addr]));
     run_extended(&mut || finish(spawn(case.native("app", 2, &["extended", &ext_addr]))));
+
+    // Third policy run on the SAME compiled native binary:
+    // non-power-of-two http_max_handlers=40 genuinely runs >=36 concurrent handlers (>32).
+    let hi_addr = address();
+    let hi_policy = json!({
+        "clock": true,
+        "listen": [&hi_addr],
+        "http_max_connections": 64,
+        "http_max_handlers": 40
+    });
+    fs::write(case.path("policy.json"), hi_policy.to_string()).unwrap();
+    let run_handlers40 = |run_cmd: &mut dyn FnMut() -> Output| {
+        let burst_addr = hi_addr.clone();
+        let burst = std::thread::spawn(move || {
+            loop {
+                if TcpStream::connect(&burst_addr).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let mut handles = Vec::new();
+            for i in 0..40 {
+                let target = burst_addr.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut s = TcpStream::connect(&target).unwrap();
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                    let req = format!(
+                        "GET /hold/{i} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                    );
+                    s.write_all(req.as_bytes()).unwrap();
+                    let mut resp = String::new();
+                    let _ = s.read_to_string(&mut resp);
+                    resp.starts_with("HTTP/1.1 200 OK")
+                }));
+            }
+            handles.into_iter().all(|h| h.join().unwrap())
+        });
+        let output = run_cmd();
+        assert!(burst.join().unwrap());
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(text(&output.stdout), "handlers_40_ok\n");
+    };
+    run_handlers40(&mut || case.interpreter(&["handlers40", &hi_addr]));
+    run_handlers40(&mut || finish(spawn(case.native("app", 4, &["handlers40", &hi_addr]))));
 }

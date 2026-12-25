@@ -240,7 +240,7 @@ use super::{
     Control, Policy,
     http_stream::{
         self, Activity, Body, Fallible, Guard, HttpStream, Input, Limits, Output, Queue,
-        ServerCaps, ServerLimits, Streams, Written, killable,
+        ServerLimits, Streams, Written, killable,
     },
     io,
     sync::handle,
@@ -541,7 +541,12 @@ impl Policy {
                 client.driver.abort();
                 Ok(unit)
             }
-            "Http.listen" | "Https.listen" | "Http.stream_listen" | "Https.stream_listen" => {
+            "Http.listen"
+            | "Https.listen"
+            | "Http.listen_with"
+            | "Https.listen_with"
+            | "Http.stream_listen"
+            | "Https.stream_listen" => {
                 let address = text(&args[0]).parse::<SocketAddr>()?;
                 let peers = self
                     .http_peers(address)
@@ -557,17 +562,40 @@ impl Policy {
                     Some(b) => (b.0, b.0),
                     None => (self.receive_limit.0, LIMIT),
                 };
-                let stream = match args {
-                    [_, limit, idle] => Some(self.stream_limits(limit, idle)?),
-                    _ => None,
+                let caps = self.http_server_caps();
+                let (server_limits, queue_cap) =
+                    if matches!(op, "Http.listen_with" | "Https.listen_with") {
+                        ServerLimits::from_options(
+                            args[1].integer(),
+                            args[2].integer(),
+                            args[3].integer(),
+                            args[4].integer(),
+                            caps,
+                        )?
+                    } else {
+                        let cap = caps.max_connections.max(caps.max_handlers).clamp(32, 2048);
+                        (ServerLimits::new(caps), cap)
+                    };
+                let stream = if matches!(op, "Http.stream_listen" | "Https.stream_listen") {
+                    Some(self.stream_limits(&args[1], &args[2])?)
+                } else {
+                    None
                 };
                 let limits = Accept {
                     limit,
                     stream,
                     deadline: self.timeout(),
                 };
-                let caps = self.http_server_caps();
-                let mut server = Server::listen(address, peers, tls, limits, caps).await?;
+                let mut server = Server::listen(
+                    address,
+                    peers,
+                    tls,
+                    limits,
+                    server_limits,
+                    queue_cap,
+                    caps.max_handlers,
+                )
+                .await?;
                 server.reply_limit = reply_limit;
                 Ok(Value::Handle("HttpServer", Arc::new(server)))
             }
@@ -712,6 +740,8 @@ pub(crate) fn operation(name: &str) -> Option<String> {
         match name {
             "std::web::native_remote_addr" => "Http.remote_addr",
             "std::web::native_server_configure" => "Http.configure_server",
+            "std::web::native_listen_with" => "Http.listen_with",
+            "std::web::native_listen_tls_with" => "Https.listen_with",
             "std::web::native_upgrade_websocket" => "Http.upgrade_websocket",
             _ => return None,
         }
@@ -932,6 +962,7 @@ struct Pending {
     has_body: bool,
     peer: SocketAddr,
     on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    accepted: oneshot::Sender<()>,
     reply: oneshot::Sender<Reply>,
 }
 
@@ -993,13 +1024,13 @@ impl Server {
         peers: super::network::Peers,
         tls: Option<TlsAcceptor>,
         limits: Accept,
-        caps: ServerCaps,
+        server_limits: Arc<ServerLimits>,
+        queue_cap: usize,
+        policy_max_handlers: usize,
     ) -> Result<Self> {
         let socket = TcpListener::bind(addr).await?;
-        let queue_cap = caps.max_connections.max(caps.max_handlers).clamp(32, 2048);
         let queue = Arc::new(Queue::<Pending>::with_capacity(queue_cap));
         let arrivals = queue.clone();
-        let server_limits = ServerLimits::new(caps);
         let driver_limits = server_limits.clone();
         let (shutdown, mut stop) = watch::channel(false);
         let (open, listening) = watch::channel(true);
@@ -1055,7 +1086,7 @@ impl Server {
             stop: Arc::default(),
             queue,
             limits: server_limits,
-            policy_max_handlers: caps.max_handlers,
+            policy_max_handlers,
             shutdown,
             hard,
             listening,
@@ -1127,6 +1158,9 @@ impl Server {
         if pending.reply.is_closed() {
             return Ok(None);
         }
+        // Signal that a handler accepted this exchange so the accept->respond
+        // response timeout starts now rather than while queued (ADR 0392).
+        let _ = pending.accepted.send(());
         let whole = match &pending.body {
             Content::Whole(data) if stream.is_none() => &data[..],
             _ => &[],
@@ -1292,7 +1326,8 @@ async fn dispatch(
         let has_body = !raw.is_empty();
         (Content::Whole(raw), has_body)
     };
-    let (reply, wait) = oneshot::channel();
+    let (reply, mut wait) = oneshot::channel();
+    let (accepted_tx, accepted_rx) = oneshot::channel();
     let event = Pending {
         version: parts.version,
         method: parts.method,
@@ -1302,12 +1337,26 @@ async fn dispatch(
         has_body,
         peer,
         on_upgrade,
+        accepted: accepted_tx,
         reply,
     };
     if !link.queue.push(event) {
         return error(503);
     }
+    // Wait until a handler dequeues the request; do not charge queue dwell
+    // time against the accept->respond response timeout (ADR 0392).
+    let accepted = tokio::select! {
+        biased;
+        reply = &mut wait => return reply.unwrap_or_else(|_| error(500)),
+        res = accepted_rx => res.is_ok(),
+    };
+    if !accepted {
+        return error(503);
+    }
     let response_timeout = link.limits.response_timeout();
+    if limits.stream.is_some() {
+        activity.reset();
+    }
     // A handler that is still reading its request is not late.
     tokio::select! {
         biased;

@@ -459,7 +459,18 @@ impl Vm<'_> {
             let depth = self.depth;
             let measures = self.measures.len();
             let saved_limit = self.control.task_limit;
-            self.control.task_limit = self.control.effective_task_limit().max(max_handlers);
+            // A binary tree of `avail` leaves has depth ceil(log2(avail)),
+            // requiring avail.next_power_of_two() * outer_product budget so
+            // non-power-of-two lane counts (e.g., 37 or 40) keep every lane
+            // without altering power-of-two defaults like 32.
+            let outer_product = self
+                .control
+                .groups
+                .iter()
+                .fold(1usize, |p, s| p.saturating_mul(s.width));
+            let avail = (max_handlers / outer_product).max(1);
+            let tree_budget = avail.next_power_of_two().saturating_mul(outer_product);
+            self.control.task_limit = self.control.effective_task_limit().max(tree_budget);
             let scope = crate::host::Scope::new(stop.clone(), 1);
             self.control.groups.push(scope.clone());
             let result = self.start(task);

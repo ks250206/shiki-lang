@@ -126,7 +126,18 @@ Configure upper bounds in `policy.json` and per-server settings in
 | `http_response_timeout_ms` | `timeout_ms` (`10000`) | `1..=600000` | `response_timeout_ms: Option[Int]` (`None` uses policy value) |
 
 Zero, negative, or over-cap values are rejected fail-closed rather than
-silently clamped.
+silently clamped. `web.listen_with` and `web.listen_tls_with` apply the
+validated limits before starting the accept loop so the very first connection
+observes them, and `response_timeout_ms` is measured from `accept` /
+`accept_stream` to `respond` rather than while queued.
+
+> **Migration note (`web.ServeOptions` struct literals)**: In Shiki, struct
+> literals with defaulted fields require a trailing `..` whenever optional
+> fields are omitted. Update existing two-field literals like
+> `web.ServeOptions { count: 0, limit: 4 }` to
+> `web.ServeOptions { count: 0, limit: 4, .. }` (or
+> `web.ServeOptions { limit: 4, ..web.serve_options() }`). Pure `http.Request`
+> is completely unchanged.
 
 ```shiki
 let server = (await web.listen_with("127.0.0.1:8080", web.ServeOptions {

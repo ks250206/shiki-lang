@@ -21,7 +21,7 @@ description: HTTP/1.1 と HTTP/2 のサーバーとクライアントを Shiki �
 
 ## 並行処理と本文の上限
 
-[並行サーバー](../../guide/http-server/)では `web.serve_concurrent(server, handler, options)` を使います。`await Http.worker_limit(server)` で現在のタスクから起動できるグループの最大幅を取得できます。`await Http.while_open(server, task)` は指定した非同期呼び出しをサーバーの終了時に中止し、正常時は `Ok(戻り値)`、終了時や並列数超過時は `Err` を返します。いずれも `Async` と `Network` が必要です。
+[並行サーバー](../../guide/http-server/)では `web.serve_concurrent(server, handler, options)` を使います。`web.ServeOptions` に省略可能な上限・タイムアウト設定が追加されたため、フィールドを省略する構造体リテラルには末尾の `..`（例: `web.ServeOptions { count: 0, limit: 4, .. }`）を付けてください（純粋な `http.Request` は変更なし）。`await Http.worker_limit(server)` で現在のタスクから起動できるグループの最大幅を取得できます。`await Http.while_open(server, task)` は指定した非同期呼び出しをサーバーの終了時に中止し、正常時は `Ok(戻り値)`、終了時や並列数超過時は `Err` を返します。いずれも `Async` と `Network` が必要です。
 
 ポリシーの `body_limit`（1 バイト〜1 MiB）は `Http.listen`・`Https.listen` で起動したサーバーの送受信と、HTTP/1.1・2・3 クライアントの要求本文に適用されます。クライアントの応答本文は `receive_limit` で制限します。
 

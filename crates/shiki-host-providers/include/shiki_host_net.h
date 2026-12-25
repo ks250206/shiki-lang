@@ -116,12 +116,12 @@ ShikiHostV2Begin shiki_host_v2_http_stream_end, shiki_host_v2_http_stream_abort;
 /* HTTP server extensions (ADR 0392): remote peer address, per-server limits
  * and timeout configuration, and same-port HTTP/1.1 -> WebSocket upgrade. */
 ShikiHostV2Begin shiki_host_v2_http_remote_addr, shiki_host_v2_http_configure_server;
-ShikiHostV2Begin shiki_host_v2_http_upgrade_websocket;
+ShikiHostV2Begin shiki_host_v2_http_listen_with, shiki_host_v2_http_upgrade_websocket;
 
 /* Feature `https`. */
 ShikiHostV2Begin shiki_host_v2_https_get, shiki_host_v2_https_request;
 ShikiHostV2Begin shiki_host_v2_https_connect, shiki_host_v2_https_listen;
-ShikiHostV2Begin shiki_host_v2_https_stream_listen;
+ShikiHostV2Begin shiki_host_v2_https_listen_with, shiki_host_v2_https_stream_listen;
 
 /* Feature `websocket`; the `_tls` operations also need `tls`. */
 ShikiHostV2Begin shiki_host_v2_websocket_exchange;

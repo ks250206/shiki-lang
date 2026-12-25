@@ -175,30 +175,18 @@ pub async fn configure_server(server: HttpServer, options: ServeOptions) -> Resu
   await native_server_configure(server, limit, max_conn, max_h2, resp_ms)
 }
 
-// Listen on plain HTTP and apply ServeOptions before accepting requests.
+// Listen on plain HTTP with ServeOptions applied before the accept loop
+// starts, so no connection can be accepted under unconfigured defaults.
 pub async fn listen_with(address: String, options: ServeOptions) -> Result[HttpServer, String] effects { Async, Network } {
   let (limit, max_conn, max_h2, resp_ms) = check_serve_options(options)?
-  let server = await Http.listen(address)?
-  match await native_server_configure(server, limit, max_conn, max_h2, resp_ms) {
-    Ok(()) => Ok(server),
-    Err(message) => {
-      let _ = await Http.close(server)
-      Err(message)
-    },
-  }
+  await native_listen_with(address, limit, max_conn, max_h2, resp_ms)
 }
 
-// Listen on HTTPS/TLS and apply ServeOptions before accepting requests.
+// Listen on HTTPS/TLS with ServeOptions applied before the accept loop
+// starts, so the first TLS/HTTP/2 connection observes the configured limits.
 pub async fn listen_tls_with(address: String, options: ServeOptions) -> Result[HttpServer, String] effects { Async, Network } {
   let (limit, max_conn, max_h2, resp_ms) = check_serve_options(options)?
-  let server = await Https.listen(address)?
-  match await native_server_configure(server, limit, max_conn, max_h2, resp_ms) {
-    Ok(()) => Ok(server),
-    Err(message) => {
-      let _ = await Http.close(server)
-      Err(message)
-    },
-  }
+  await native_listen_tls_with(address, limit, max_conn, max_h2, resp_ms)
 }
 
 // Return the remote peer address ("ip:port" or "[ipv6]:port") of an accepted
@@ -287,9 +275,21 @@ async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.
   Ok(first)
 }
 
-// Split only while the enclosing task groups leave room for both children.
+fn lane_count(options: ServeOptions, avail: Int) -> Int {
+  let want = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
+  if avail < 1 {
+    1
+  } else if want < avail {
+    want
+  } else {
+    avail
+  }
+}
+
+// Split into exactly `n` concurrent handler lanes (bounded once up front by
+// Http.worker_limit so non-power-of-two counts like 37 or 40 keep every lane).
 async fn lanes(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, count: Int, claimed: Atomic[Int], stopped: Atomic[Int], n: Int) -> Result[Option[String], String] effects { Async, Network | e } {
-  if n <= 1 || await Http.worker_limit(server)? < 2 {
+  if n <= 1 {
     return await lane(server, handle, count, claimed, stopped)
   }
   let half = n / 2
@@ -308,9 +308,10 @@ async fn lanes(server: HttpServer, handle: async fn(http.Request) -> Result[http
 // many requests.
 pub async fn serve_concurrent(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, options: ServeOptions) -> Result[Unit, String] effects { Async, Network | e } {
   await configure_server(server, options)?
+  let avail = await Http.worker_limit(server)?
   let claimed = await Atomic.new(0)?
   let stopped = await Atomic.new(0)?
-  let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
+  let n = lane_count(options, avail)
   let result = await Http.while_open(server, lanes(server, handle, options.count, claimed, stopped, n))?
   match result? {
     Some(message) => Err(message),
@@ -322,8 +323,9 @@ pub async fn serve_concurrent(server: HttpServer, handle: async fn(http.Request)
 // request count or because a stopped server has drained. Ok carries the first
 // handler failure, so a handler's message never reads as a server state.
 async fn serving(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, options: ServeOptions, stopped: Atomic[Int]) -> Result[Option[String], String] effects { Async, Network | e } {
+  let avail = await Http.worker_limit(server)?
   let claimed = await Atomic.new(0)?
-  let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
+  let n = lane_count(options, avail)
   (await Http.while_open(server, lanes(server, handle, options.count, claimed, stopped, n)))?
 }
 
@@ -413,6 +415,10 @@ fn server_ext_unavailable() -> String { "HTTP server extensions are not availabl
 async fn native_remote_addr(exchange: HttpExchange) -> Result[String, String] effects { Async, Network } { Err(server_ext_unavailable()) }
 
 async fn native_server_configure(server: HttpServer, limit: Int, max_connections: Int, max_h2_streams: Int, response_timeout_ms: Int) -> Result[Unit, String] effects { Async, Network } { Err(server_ext_unavailable()) }
+
+async fn native_listen_with(address: String, limit: Int, max_connections: Int, max_h2_streams: Int, response_timeout_ms: Int) -> Result[HttpServer, String] effects { Async, Network } { Err(server_ext_unavailable()) }
+
+async fn native_listen_tls_with(address: String, limit: Int, max_connections: Int, max_h2_streams: Int, response_timeout_ms: Int) -> Result[HttpServer, String] effects { Async, Network } { Err(server_ext_unavailable()) }
 
 async fn native_upgrade_websocket(exchange: HttpExchange, headers: Array[(String, String)]) -> Result[WebSocket, String] effects { Async, Network } { Err(server_ext_unavailable()) }
 
@@ -665,7 +671,7 @@ async fn stream_lane(server: HttpServer, handle: async fn(StreamIncoming) -> Res
 }
 
 async fn stream_lanes(server: HttpServer, handle: async fn(StreamIncoming) -> Result[Unit, String] effects { Async | e }, count: Int, claimed: Atomic[Int], stopped: Atomic[Int], n: Int) -> Result[Option[String], String] effects { Async, Network | e } {
-  if n <= 1 || await Http.worker_limit(server)? < 2 {
+  if n <= 1 {
     return await stream_lane(server, handle, count, claimed, stopped)
   }
   let half = n / 2
@@ -679,8 +685,9 @@ async fn stream_lanes(server: HttpServer, handle: async fn(StreamIncoming) -> Re
 }
 
 async fn stream_serving(server: HttpServer, handle: async fn(StreamIncoming) -> Result[Unit, String] effects { Async | e }, options: ServeOptions, stopped: Atomic[Int]) -> Result[Option[String], String] effects { Async, Network | e } {
+  let avail = await Http.worker_limit(server)?
   let claimed = await Atomic.new(0)?
-  let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
+  let n = lane_count(options, avail)
   (await Http.while_open(server, stream_lanes(server, handle, options.count, claimed, stopped, n)))?
 }
 

@@ -33,20 +33,24 @@ Following [ADR 0383](0383-http-streaming-and-sse.md), no builtin names are added
 to the frozen Stage 0 checker (`specification/stage0-seed.json`), and all Host
 ABI v2 additions are strictly additive with zero struct layout changes:
 
-- `std.web` declares three private transport functions whose fallback bodies
+- `std.web` declares five private transport functions whose fallback bodies
   return `Err("HTTP server extensions are not available on this target")` on
   targets without a server host:
   - `native_remote_addr(exchange: HttpExchange) -> Result[String, String]`
   - `native_server_configure(server: HttpServer, limit: Int, max_connections: Int, max_h2_streams: Int, response_timeout_ms: Int) -> Result[Unit, String]`
+  - `native_listen_with(address: String, limit: Int, max_connections: Int, max_h2_streams: Int, response_timeout_ms: Int) -> Result[HttpServer, String]`
+  - `native_listen_tls_with(address: String, limit: Int, max_connections: Int, max_h2_streams: Int, response_timeout_ms: Int) -> Result[HttpServer, String]`
   - `native_upgrade_websocket(exchange: HttpExchange, headers: Array[(String, String)]) -> Result[WebSocket, String]`
 - The reference interpreter (`crates/shiki-interpreter`) intercepts these names
-  and dispatches them to `Http.remote_addr`, `Http.configure_server`, and
-  `Http.upgrade_websocket`.
-- Native Core (`--pipeline core`) rewrites the calls in `std.web` to those three
-  `Http.*` operations, lowers them via `compiler/` and `native_codegen/net.rs`,
-  and binds them to three additive Host ABI v2 entry points:
+  and dispatches them to `Http.remote_addr`, `Http.configure_server`,
+  `Http.listen_with`, `Https.listen_with`, and `Http.upgrade_websocket`.
+- Native Core (`--pipeline core`) rewrites the calls in `std.web` to those five
+  operations, lowers them via `compiler/` and `native_codegen/net.rs`, and binds
+  them to five strictly additive Host ABI v2 entry points:
   - `shiki_host_v2_http_remote_addr`
   - `shiki_host_v2_http_configure_server`
+  - `shiki_host_v2_http_listen_with`
+  - `shiki_host_v2_https_listen_with`
   - `shiki_host_v2_http_upgrade_websocket`
 - Both runtimes compile the shared `http_stream.rs` validation and `ServerLimits`
   implementation so bounds, error messages, and RFC 6455 checks match verbatim.
@@ -143,20 +147,34 @@ pub struct ServeOptions {
 - `web.serve_concurrent`, `web.serve_until_signal`, `web.serve_stream`, and
   `web.serve_stream_until_signal` apply `options` to `server` via
   `web.configure_server(server, options)` before serving.
-- `web.configure_server(server, options)`, `web.listen_with(address, options)`,
-  and `web.listen_tls_with(address, options)` allow configuring servers used
-  with manual `web.accept` / `web.accept_stream` loops as well.
+- `web.listen_with(address, options)` and `web.listen_tls_with(address, options)`
+  validate options and install `ServerLimits` **before** binding the socket and
+  spawning the accept loop, so the very first TCP / TLS / HTTP/2 connection
+  observes the configured limits with no startup race. `web.configure_server`
+  remains available for servers created via `Http.listen` / `Https.listen`.
+- **Migration note (`ServeOptions` struct literals)**: Shiki struct literals
+  with defaulted fields require a trailing `..` whenever optional fields are
+  omitted. Existing two-field literals such as
+  `web.ServeOptions { count: 0, limit: 4 }` must add `..`
+  (`web.ServeOptions { count: 0, limit: 4, .. }` or
+  `web.ServeOptions { limit: 4, ..web.serve_options() }`). Pure `http.Request`
+  is unchanged and requires no migration.
 - In-flight request slot capacity (`max(64, max(conns, handlers, h2_streams) * 2)`)
   and pending accept queue capacity (`max(32, max(conns, handlers))`) scale with
   configured server limits while keeping exact historical defaults (`64` / `32`)
   when unspecified.
 - When `http_max_handlers > 32`, `Http.while_open` and `Http.worker_limit`
-  extend the server's structured worker budget up to `http_max_handlers` so more
-  than 32 concurrent handler lanes can run in parallel; when unspecified, the
-  budget remains `32`.
-- Request header and buffered body reads remain bounded by `timeout_ms`, while
-  the `accept` → `respond` wait is governed by `response_timeout_ms` (returning
-  `504 Gateway Timeout` on expiry and closing the exchange).
+  extend the server's structured worker budget up to `http_max_handlers` (with
+  power-of-two binary tree headroom inside `Http.while_open`), and `lanes` /
+  `stream_lanes` bound concurrency once up front and split `half = n / 2` /
+  `n - half` so non-power-of-two counts (such as 37 or 40) spawn every lane
+  without truncation. When unspecified, the default budget remains `32`.
+- Request header and buffered body reads remain bounded by `timeout_ms`. The
+  `response_timeout_ms` timer starts **after** `web.accept` / `web.accept_stream`
+  dequeues the exchange (signaled via a per-request acceptance channel), so
+  queue dwell time is not charged against `accept` → `respond`, while handler
+  delays past `response_timeout_ms` after acceptance return `504 Gateway Timeout`
+  and close the exchange.
 
 ## Targets
 

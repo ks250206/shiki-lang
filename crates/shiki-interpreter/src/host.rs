@@ -847,6 +847,8 @@ impl Policy {
             | "Http.disconnect"
             | "Http.listen"
             | "Https.listen"
+            | "Http.listen_with"
+            | "Https.listen_with"
             | "Http.accept"
             | "Http.respond"
             | "Http.close"

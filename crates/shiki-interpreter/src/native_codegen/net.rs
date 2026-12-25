@@ -79,6 +79,8 @@ pub const NET_HOST: &[(&str, &str, char, &str)] = &[
         'u',
         "http_configure_server",
     ),
+    ("Http.listen_with", "siiii", 'V', "http_listen_with"),
+    ("Https.listen_with", "siiii", 'V', "https_listen_with"),
     (
         "Http.upgrade_websocket",
         "Xh",

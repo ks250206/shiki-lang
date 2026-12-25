@@ -3,7 +3,7 @@ use crate::{
     host::{LIMIT, network::policy},
     http::{
         Answer, Body, Boxed, Client, Link, Secure, Sender, answer, body::Streams, get, listen,
-        outgoing, serve, target,
+        listen_with, outgoing, serve, target,
     },
     net::later,
     op::{Args, Error, Reply, Result, Work, entries},
@@ -100,6 +100,14 @@ fn listen_tls(args: &Args<'_>, op: &str) -> Result<Work> {
     listen(args, op, Some(Arc::new(Tls(tls))))
 }
 
+fn listen_tls_with(args: &Args<'_>, op: &str) -> Result<Work> {
+    let address = args.text(0)?.parse()?;
+    let denied = || -> Error { format!("permission denied: {op}").into() };
+    policy().http_peers(address).ok_or_else(denied)?;
+    let tls = acceptor(address, true).ok_or("permission denied: TLS listener")?;
+    listen_with(args, op, Some(Arc::new(Tls(tls))))
+}
+
 entries! {
     shiki_host_v2_https_get => |args| {
         let (endpoint, authority) = endpoint(args, "Https.get", false)?;
@@ -126,6 +134,7 @@ entries! {
         later(async move { Ok(Reply::handle(connect(endpoint, authority).await?)) })
     };
     shiki_host_v2_https_listen => |args| listen_tls(args, "Https.listen");
+    shiki_host_v2_https_listen_with => |args| listen_tls_with(args, "Https.listen_with");
     shiki_host_v2_https_stream_listen => |args| listen_tls(args, "Https.stream_listen");
 }
 

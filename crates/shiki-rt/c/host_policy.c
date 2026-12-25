@@ -233,6 +233,16 @@ static int policy_timeout(char **p, PolicyScope *scope, U max) {
 static int policy_receive_limit(char **p, PolicyScope *scope, U max) {
     return policy_number(p, max, &scope->policy->receive_limit);
 }
+static int policy_bound(char **p, PolicyScope *scope, U max) {
+    U value;
+    (void)scope;
+    return policy_number(p, max, &value);
+}
+static int policy_optional_bound(char **p, PolicyScope *scope, U max) {
+    *p += strspn(*p, " \n\r\t");
+    if (!strncmp(*p, "null", 4)) { *p += 4; return 1; }
+    return policy_bound(p, scope, max);
+}
 
 // A closed set of names, as one bit per position in `known`.
 static int policy_set(char **p, const char *const *known, U *out) {
@@ -630,10 +640,10 @@ static int policy_document(char **p, HostPolicy *policy) {
         {"body_limit", policy_provider, GRANT_COUNT | GRANT_OPTIONAL},
         {"stream_limit", policy_provider, GRANT_COUNT},
         {"idle_timeout_ms", policy_provider, GRANT_COUNT},
-        {"http_max_connections", policy_provider, GRANT_COUNT},
-        {"http_max_h2_streams", policy_provider, GRANT_COUNT},
-        {"http_max_handlers", policy_provider, GRANT_COUNT},
-        {"http_response_timeout_ms", policy_provider, GRANT_COUNT | GRANT_OPTIONAL},
+        {"http_max_connections", policy_bound, 1024},
+        {"http_max_h2_streams", policy_bound, 256},
+        {"http_max_handlers", policy_bound, 256},
+        {"http_response_timeout_ms", policy_optional_bound, 600000},
         {"sqlite", policy_provider, GRANT_FLAG},
         {"database", policy_provider, GRANT_OBJECT | GRANT_OPTIONAL},
         {"databases", policy_provider, GRANT_OBJECT},

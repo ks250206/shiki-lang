@@ -494,6 +494,7 @@ struct Pending {
     has_body: bool,
     peer: SocketAddr,
     on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    accepted: oneshot::Sender<()>,
     reply: oneshot::Sender<Response<Body>>,
 }
 
@@ -655,9 +656,49 @@ pub fn listen(args: &Args<'_>, op: &str, secure: Option<Arc<dyn Secure>>) -> Res
         .http_peers(address)
         .ok_or_else(|| format!("permission denied: {op}"))?;
     let stream = stream.transpose()?;
+    let caps = server_caps();
+    let queue_cap = caps.max_connections.max(caps.max_handlers).clamp(32, 2048);
+    let limits = ServerLimits::new(caps);
     later(async move {
         let socket = TcpListener::bind(address).await?;
-        Ok(Reply::handle(Server::start(socket, peers, secure, stream)))
+        Ok(Reply::handle(Server::start(
+            socket,
+            peers,
+            secure,
+            stream,
+            limits,
+            queue_cap,
+            caps.max_handlers,
+        )))
+    })
+}
+
+/// Bind an HTTP/HTTPS server with pre-validated `ServeOptions` applied before
+/// the accept loop begins accepting connections (ADR 0392).
+pub fn listen_with(args: &Args<'_>, op: &str, secure: Option<Arc<dyn Secure>>) -> Result<Work> {
+    let address: SocketAddr = args.text(0)?.parse()?;
+    let peers = policy()
+        .http_peers(address)
+        .ok_or_else(|| format!("permission denied: {op}"))?;
+    let caps = server_caps();
+    let (limits, queue_cap) = ServerLimits::from_options(
+        args.number(1)?,
+        args.number(2)?,
+        args.number(3)?,
+        args.number(4)?,
+        caps,
+    )?;
+    later(async move {
+        let socket = TcpListener::bind(address).await?;
+        Ok(Reply::handle(Server::start(
+            socket,
+            peers,
+            secure,
+            None,
+            limits,
+            queue_cap,
+            caps.max_handlers,
+        )))
     })
 }
 
@@ -667,11 +708,11 @@ impl Server {
         peers: Peers,
         secure: Option<Arc<dyn Secure>>,
         stream: Option<Limits>,
+        limits: Arc<ServerLimits>,
+        queue_cap: usize,
+        policy_max_handlers: usize,
     ) -> Self {
-        let caps = server_caps();
-        let queue_cap = caps.max_connections.max(caps.max_handlers).clamp(32, 2048);
         let queue = Arc::new(Queue::<Pending>::with_capacity(queue_cap));
-        let limits = ServerLimits::new(caps);
         let (shutdown, mut stop) = watch::channel(false);
         let (open, listening) = watch::channel(true);
         let inflight = Arc::<AtomicUsize>::default();
@@ -731,7 +772,7 @@ impl Server {
         Self {
             queue,
             limits,
-            policy_max_handlers: caps.max_handlers,
+            policy_max_handlers,
             stopped: AtomicBool::new(false),
             shutdown,
             hard,
@@ -755,6 +796,9 @@ impl Server {
         if item.reply.is_closed() {
             return None;
         }
+        // Signal acceptance so the accept->respond response timeout starts now
+        // rather than while queued (ADR 0392).
+        let _ = item.accepted.send(());
         // `dispatch` validated the headers and bounded the body.
         let mut reply = Reply::flag(true);
         match (item.body, stream) {
@@ -1023,7 +1067,8 @@ pub async fn dispatch(
         let has_body = !raw.is_empty();
         (Content::Whole(raw), has_body)
     };
-    let (reply, wait) = oneshot::channel();
+    let (reply, mut wait) = oneshot::channel();
+    let (accepted_tx, accepted_rx) = oneshot::channel();
     if !link.queue.push(Pending {
         version: parts.version,
         method: parts.method,
@@ -1033,11 +1078,25 @@ pub async fn dispatch(
         has_body,
         peer,
         on_upgrade,
+        accepted: accepted_tx,
         reply,
     }) {
         return error(503);
     }
+    // Wait until a handler dequeues the request; do not charge queue dwell
+    // time against the accept->respond response timeout (ADR 0392).
+    let accepted = tokio::select! {
+        biased;
+        reply = &mut wait => return reply.unwrap_or_else(|_| error(500)),
+        res = accepted_rx => res.is_ok(),
+    };
+    if !accepted {
+        return error(503);
+    }
     let response_timeout = link.limits.response_timeout();
+    if link.stream.is_some() {
+        activity.reset();
+    }
     // A handler that is still reading its request is not late.
     tokio::select! {
         biased;
@@ -1137,6 +1196,7 @@ entries! {
         Ok(Work::Ready(Reply::unit()))
     };
     shiki_host_v2_http_listen => |args| listen(args, "Http.listen", None);
+    shiki_host_v2_http_listen_with => |args| listen_with(args, "Http.listen_with", None);
     shiki_host_v2_http_accept => |args| {
         let server = args.resource::<Server>(0)?;
         // Under load the next request is usually queued already.
@@ -1319,6 +1379,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             for _ in 0..TASKS {
                 let (reply, wait) = oneshot::channel();
+                let (accepted_tx, _accepted_rx) = oneshot::channel();
                 assert!(server.queue.push(Pending {
                     version: hyper::Version::HTTP_11,
                     method: Method::GET,
@@ -1328,6 +1389,7 @@ mod tests {
                     has_body: false,
                     peer: "127.0.0.1:1234".parse().unwrap(),
                     on_upgrade: None,
+                    accepted: accepted_tx,
                     reply,
                 }));
                 replies.push(wait);

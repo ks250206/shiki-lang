@@ -811,6 +811,8 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                     "await native_server_configure(",
                     "await Http.configure_server("
                 ),
+                ("await native_listen_with(", "await Http.listen_with("),
+                ("await native_listen_tls_with(", "await Https.listen_with("),
                 (
                     "await native_upgrade_websocket(",
                     "await Http.upgrade_websocket("

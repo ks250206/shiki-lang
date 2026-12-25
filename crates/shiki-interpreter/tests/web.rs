@@ -2687,50 +2687,131 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console
     .replace("ADDR", &addr);
     assert_eq!(run(&src, &policy), "conn_limit_ok\n");
 
-    // 3. Raising http_max_handlers > 32 allows > 32 concurrent handlers.
+    // 3. Raising http_max_handlers to non-power-of-two 40 genuinely runs > 32
+    //    concurrent handlers in parallel (verifying binary splitting keeps all 40 lanes).
     let addr_hi = address();
     let policy_hi: Policy = serde_json::from_value(json!({
         "listen": [&addr_hi],
-        "network": [&addr_hi],
         "clock": true,
         "http_max_connections": 64,
-        "http_max_handlers": 80
+        "http_max_handlers": 40
     }))
     .unwrap();
+    let burst_addr = addr_hi.clone();
+    let burst_clients = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        // Wait for server to bind.
+        loop {
+            if std::net::TcpStream::connect(&burst_addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let mut handles = Vec::new();
+        for i in 0..40 {
+            let target = burst_addr.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(&target).unwrap();
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let req = format!(
+                    "GET /hold/{i} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                );
+                s.write_all(req.as_bytes()).unwrap();
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                resp.starts_with("HTTP/1.1 200 OK")
+            }));
+        }
+        handles.into_iter().all(|h| h.join().unwrap())
+    });
     let src_hi = r#"
 import std.http
 import std.web
 
-async fn fast_handler(req: http.Request) -> Result[http.Response, String] effects { Async } {
-  http.text(200, "hi")
-}
-
-async fn hi_client() -> Result[Unit, String] effects { Async, Network } {
-  let c = (await Http.connect("ADDR"))?
-  for _ in 0..<4 {
-    let r = (await web.send(c, http.get("/")))?
-    assert r.status == 200
+async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console } {
+  let active = (await Atomic.new(0))?
+  let peak = (await Atomic.new(0))?
+  let hold = async fn(req: http.Request) -> Result[http.Response, String] effects { Async, Clock } {
+    let cur = (await Atomic.fetch_add(active, 1))? + 1
+    let mut prev = (await Atomic.load(peak))?
+    while cur > prev {
+      let _ = await Atomic.compare_exchange(peak, prev, cur)?
+      prev = (await Atomic.load(peak))?
+    }
+    let mut waited = 0
+    while (await Atomic.load(peak))? < 36 && waited < 3000 {
+      (await Task.sleep(20))?
+      waited += 20
+    }
+    let _ = await Atomic.fetch_add(active, -1)?
+    http.text(200, "hi")
   }
-  (await Http.disconnect(c))?
-  Ok(())
-}
-
-async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
-  let server = (await Http.listen("ADDR"))?
+  let server = (await web.listen_with("ADDR", web.ServeOptions { count: 40, limit: 40, max_connections: Some(64), .. }))?
   defer { let _ = await Http.close(server) }
-  // 40 concurrent handler lanes (> old hardcoded 32) inside Task.join(width 2).
-  let res = await Task.join(
-    web.serve_concurrent(server, fast_handler, web.ServeOptions { count: 4, limit: 40, max_connections: Some(48), .. }),
-    hi_client(),
-  )
-  res[0]?
-  res[1]?
+  (await web.serve_concurrent(server, hold, web.ServeOptions { count: 40, limit: 40, max_connections: Some(64), .. }))?
+  let max_seen = (await Atomic.load(peak))?
+  assert max_seen >= 36
   println("handlers_40_ok")
   Ok(())
 }
 "#
     .replace("ADDR", &addr_hi);
     assert_eq!(run(&src_hi, &policy_hi), "handlers_40_ok\n");
+    assert!(burst_clients.join().unwrap());
+
+    // 3b. listen_with enforces max_connections from the very first connection
+    //     without any startup race, and invalid listen_with fails before binding.
+    let addr_lw = address();
+    let policy_lw: Policy = serde_json::from_value(json!({
+        "listen": [&addr_lw],
+        "network": [&addr_lw],
+        "clock": true,
+        "http_max_connections": 4
+    }))
+    .unwrap();
+    let src_lw = r#"
+import std.http
+import std.web
+
+async fn accept_two_no_reconfig(server: HttpServer) -> Result[Unit, String] effects { Async, Network } {
+  for _ in 0..<2 {
+    loop {
+      match await web.accept(server)? {
+        Some(item) => {
+          (await web.respond(item, http.text(200, "ok")?))?
+          break
+        },
+        None => (),
+      }
+    }
+  }
+  Ok(())
+}
+
+async fn first_conn_limit_client() -> Result[Unit, String] effects { Async, Clock, Network } {
+  let c1 = (await Http.connect("ADDR"))?
+  assert (await web.send(c1, http.get("/1")))?.status == 200
+  // max_connections=1 enforced immediately on the first connection without configure_server!
+  assert (await Task.timeout(250, web.request("ADDR", http.get("/2")))).is_err()
+  (await Http.disconnect(c1))?
+  assert (await web.request("ADDR", http.get("/2")))?.status == 200
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console } {
+  // Invalid options fail before binding so the address stays free.
+  assert (await web.listen_with("ADDR", web.ServeOptions { limit: 1, max_connections: Some(99), .. })).is_err()
+  let server = (await web.listen_with("ADDR", web.ServeOptions { limit: 1, max_connections: Some(1), .. }))?
+  defer { let _ = await Http.close(server) }
+  let res = await Task.join(accept_two_no_reconfig(server), first_conn_limit_client())
+  res[0]?
+  res[1]?
+  println("listen_with_no_race_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &addr_lw);
+    assert_eq!(run(&src_lw, &policy_lw), "listen_with_no_race_ok\n");
 
     // 4. Configurable HTTP/2 max_h2_streams = 2 caps concurrent streams on one H2 connection.
     let h2_addr = address();
@@ -2900,4 +2981,62 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console
     let raw_resp = raw_client.join().unwrap();
     assert!(raw_resp.starts_with("HTTP/1.1 200 OK"), "{raw_resp:?}");
     assert!(raw_resp.ends_with("extended-ok"), "{raw_resp:?}");
+
+    // 3. Queue dwell time before `accept` must NOT trigger `response_timeout_ms` (504),
+    //    while delaying AFTER `accept` beyond `response_timeout_ms` MUST return 504.
+    let q_addr = address();
+    let q_policy: Policy = serde_json::from_value(json!({
+        "listen": [&q_addr],
+        "network": [&q_addr],
+        "clock": true
+    }))
+    .unwrap();
+    let q_src = r#"
+import std.bytes
+import std.http
+import std.web
+
+async fn accept_one(server: HttpServer) -> Result[web.Incoming, String] effects { Async, Network } {
+  loop {
+    match await web.accept(server)? {
+      Some(item) => return Ok(item),
+      None => (),
+    }
+  }
+}
+
+async fn queued_then_slow_server(server: HttpServer) -> Result[Unit, String] effects { Async, Clock, Network } {
+  // Wait 500ms (> 250ms response_timeout_ms) BEFORE accepting the 1st request,
+  // then respond immediately after accepting -> must succeed with 200!
+  (await Task.sleep(500))?
+  let first = await accept_one(server)?
+  (await web.respond(first, http.text(200, "after-queue")?))?
+
+  // Accept 2nd request immediately, then sleep 500ms (> 250ms) -> must time out with 504!
+  let second = await accept_one(server)?
+  (await Task.sleep(500))?
+  assert (await web.respond(second, http.text(200, "too-late")?)).is_err()
+  Ok(())
+}
+
+async fn queued_then_slow_client() -> Result[Unit, String] effects { Async, Network } {
+  let r1 = (await web.request("ADDR", http.get("/queued")))?
+  assert r1.status == 200 && bytes.from_utf8(r1.body)? == "after-queue"
+  let r2 = (await web.request("ADDR", http.get("/after-accept")))?
+  assert r2.status == 504
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console } {
+  let server = (await web.listen_with("ADDR", web.ServeOptions { limit: 1, response_timeout_ms: Some(250), .. }))?
+  defer { let _ = await Http.close(server) }
+  let res = await Task.join(queued_then_slow_server(server), queued_then_slow_client())
+  res[0]?
+  res[1]?
+  println("queue_vs_accept_timeout_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &q_addr);
+    assert_eq!(run(&q_src, &q_policy), "queue_vs_accept_timeout_ok\n");
 }

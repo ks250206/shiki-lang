@@ -202,6 +202,89 @@ async fn extended_timeout(addr: String) -> Result[String, String] effects { Asyn
   Ok("extended_ok")
 }
 
+async fn queued_then_slow_server(server: HttpServer) -> Result[Unit, String] effects { Async, Clock, Network } {
+  // Dwell in queue for 500ms (> 250ms response_timeout_ms) before accept -> 200 OK.
+  (await Task.sleep(500))?
+  let first = await accept_one(server)?
+  (await web.respond(first, http.text(200, "after-queue")?))?
+
+  // Accept immediately, then delay 500ms (> 250ms) before respond -> 504 + Err on respond.
+  let second = await accept_one(server)?
+  (await Task.sleep(500))?
+  assert (await web.respond(second, http.text(200, "too-late")?)).is_err()
+  Ok(())
+}
+
+async fn queued_then_slow_client(addr: String) -> Result[Unit, String] effects { Async, Network } {
+  let r1 = (await web.request(addr, http.get("/queued")))?
+  assert r1.status == 200 && bytes.from_utf8(r1.body)? == "after-queue"
+  let r2 = (await web.request(addr, http.get("/after-accept")))?
+  assert r2.status == 504
+  Ok(())
+}
+
+async fn accept_two_no_reconfig(server: HttpServer) -> Result[Unit, String] effects { Async, Network } {
+  for _ in 0..<2 {
+    let item = await accept_one(server)?
+    (await web.respond(item, http.text(200, "ok")?))?
+  }
+  Ok(())
+}
+
+async fn listen_with_first_conn_client(addr: String) -> Result[Unit, String] effects { Async, Clock, Network } {
+  let c1 = (await Http.connect(addr))?
+  assert (await web.send(c1, http.get("/1")))?.status == 200
+  assert (await Task.timeout(250, web.request(addr, http.get("/2")))).is_err()
+  (await Http.disconnect(c1))?
+  assert (await web.request(addr, http.get("/2")))?.status == 200
+  Ok(())
+}
+
+async fn listen_with_and_queue_timeout(addr: String) -> Result[String, String] effects { Async, Clock, Network } {
+  // 1. listen_with enforces max_connections=1 from connection #1 without configure_server,
+  //    and invalid listen_with fails before binding.
+  assert (await web.listen_with(addr, web.ServeOptions { limit: 1, max_connections: Some(99), .. })).is_err()
+  let s1 = (await web.listen_with(addr, web.ServeOptions { limit: 1, max_connections: Some(1), .. }))?
+  let r1 = await Task.join(accept_two_no_reconfig(s1), listen_with_first_conn_client(addr))
+  (await Http.close(s1))?
+  r1[0]?
+  r1[1]?
+
+  // 2. response_timeout_ms starts after accept, not while queued.
+  let s2 = (await web.listen_with(addr, web.ServeOptions { limit: 1, response_timeout_ms: Some(250), .. }))?
+  defer { let _ = await Http.close(s2) }
+  let r2 = await Task.join(queued_then_slow_server(s2), queued_then_slow_client(addr))
+  r2[0]?
+  r2[1]?
+  Ok("listen_with_queue_ok")
+}
+
+async fn handlers_40_concurrent(addr: String) -> Result[String, String] effects { Async, Clock, Network } {
+  let active = (await Atomic.new(0))?
+  let peak = (await Atomic.new(0))?
+  let hold = async fn(req: http.Request) -> Result[http.Response, String] effects { Async, Clock } {
+    let cur = (await Atomic.fetch_add(active, 1))? + 1
+    let mut prev = (await Atomic.load(peak))?
+    while cur > prev {
+      let _ = await Atomic.compare_exchange(peak, prev, cur)?
+      prev = (await Atomic.load(peak))?
+    }
+    let mut waited = 0
+    while (await Atomic.load(peak))? < 36 && waited < 3000 {
+      (await Task.sleep(20))?
+      waited += 20
+    }
+    let _ = await Atomic.fetch_add(active, -1)?
+    http.text(200, "ok")
+  }
+  let server = (await web.listen_with(addr, web.ServeOptions { count: 40, limit: 40, max_connections: Some(64), .. }))?
+  defer { let _ = await Http.close(server) }
+  (await web.serve_concurrent(server, hold, web.ServeOptions { count: 40, limit: 40, max_connections: Some(64), .. }))?
+  let max_seen = (await Atomic.load(peak))?
+  assert max_seen >= 36
+  Ok("handlers_40_ok")
+}
+
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
   let args = (await Cli.args())?
   let mode = args[0]
@@ -209,8 +292,13 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network
     println(await extended_timeout(args[1])?)
     return Ok(())
   }
+  if mode == "handlers40" {
+    println(await handlers_40_concurrent(args[1])?)
+    return Ok(())
+  }
   println(await plain_ws_and_remote_addr(args[1])?)
   println(await tls_ws_and_h2_stream_limit(args[2])?)
   println(await limits_and_timeouts(args[1])?)
+  println(await listen_with_and_queue_timeout(args[1])?)
   Ok(())
 }
