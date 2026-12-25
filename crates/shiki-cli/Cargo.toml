@@ -365,6 +365,10 @@ name = "selfhost_effects"
 path = "tests/selfhost_effects.rs"
 
 [[test]]
+name = "selfhost_js_core_effects"
+path = "tests/selfhost_js_core_effects.rs"
+
+[[test]]
 name = "selfhost_features"
 path = "tests/selfhost_features.rs"
 

@@ -120,6 +120,20 @@ fn debug_adt(id: usize, adt: &ir::Adt) -> String {
     )
 }
 
+const HANDLERS: &str = "function $handle(ctx, op, span, body, handler) {\n  if (ctx.depth >= CALL_LIMIT && !body.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n  const state = ctx.task ?? ctx;\n  const prev = state.$handlers ?? null;\n  state.$handlers = { op, active: true, handler, next: prev };\n  try { return body(ctx); } finally { state.$handlers = prev; }\n}\nfunction $perform(ctx, op, name, span, ...args) {\n  const state = ctx.task ?? ctx;\n  for (let cur = state.$handlers ?? null; cur !== null; cur = cur.next) {\n    if (cur.op === op && cur.active) {\n      if (ctx.depth >= CALL_LIMIT && !cur.handler.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n      cur.active = false;\n      try { return cur.handler(ctx, ...args); } finally { cur.active = true; }\n    }\n  }\n  fail(span, \"SHK-E001\", \"unhandled operation \" + name);\n}";
+
+fn has_user_effects(p: &ir::Program<Function>) -> bool {
+    p.functions.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.instructions.iter().any(|i| match i.op {
+                Op::Handle(..) => true,
+                Op::Perform(id, _) => p.operations[id.0].signature.is_some(),
+                _ => false,
+            })
+        })
+    })
+}
+
 pub(super) fn emit(
     verified: &ir::Verified<'_>,
     ast: &Program,
@@ -138,6 +152,18 @@ pub(super) fn emit(
             },
             line,
         );
+    }
+    if has_user_effects(p) {
+        for line in HANDLERS.lines() {
+            m.line(
+                Span {
+                    start: Span::SYNTHETIC,
+                    end: Span::SYNTHETIC,
+                    file: 0,
+                },
+                line,
+            );
+        }
     }
     for (id, adt) in p.adts.iter().enumerate() {
         m.line(adt.item.span, debug_adt(id, adt));
@@ -248,18 +274,21 @@ impl Emitter<'_> {
             m.line(b.span, format!("case {n}: handler={handler};"));
             for i in &b.instructions {
                 let span = i.result.span;
-                if matches!(i.op, Op::Call { .. }) {
-                    m.line(span, format!("ctx.call={};", site(span)));
-                    // Indirect calls check depth before entering the closure.
-                    if matches!(
-                        i.op,
-                        Op::Call {
-                            target: Callee::Closure(_),
-                            ..
+                match &i.op {
+                    Op::Call { target, .. } => {
+                        m.line(span, format!("ctx.call={};", site(span)));
+                        // Indirect calls check depth before entering the closure.
+                        if matches!(target, Callee::Closure(_)) {
+                            m.line(span,"if (ctx.depth>=CALL_LIMIT) fail(ctx.call,'SHK-R005','call depth limit exceeded');");
                         }
-                    ) {
-                        m.line(span,"if (ctx.depth>=CALL_LIMIT) fail(ctx.call,'SHK-R005','call depth limit exceeded');");
                     }
+                    Op::Handle(..) => {
+                        m.line(span, format!("ctx.call={};", site(span)));
+                    }
+                    Op::Perform(id, _) if self.p.operations[id.0].signature.is_some() => {
+                        m.line(span, format!("ctx.call={};", site(span)));
+                    }
+                    _ => {}
                 }
                 m.line(span, format!("{}={};", v(i.result.id), self.expr(i)?));
             }
@@ -421,7 +450,16 @@ impl Emitter<'_> {
                     list(args)
                 )
             }
-            Op::Handle(..) | Op::Intrinsic(..) => {
+            Op::Handle(id, body, handler) => {
+                if self.p.operations[id.0].signature.is_none() {
+                    return Err(Unsupported {
+                        span,
+                        feature: "Core JS operation",
+                    });
+                }
+                format!("$handle(ctx,{},{s},{},{})", id.0, v(*body), v(*handler))
+            }
+            Op::Intrinsic(..) => {
                 return Err(Unsupported {
                     span,
                     feature: "Core JS operation",
@@ -496,6 +534,18 @@ impl Emitter<'_> {
                     .map(|x| format!(",{}", debug_shape(self.types[x])))
                     .unwrap_or_default();
                 format!("debugTrace({}{shape})", list(args))
+            }
+            Op::Perform(id, args) if self.p.operations[id.0].signature.is_some() => {
+                let rest = if args.is_empty() {
+                    String::new()
+                } else {
+                    format!(",{}", list(args))
+                };
+                format!(
+                    "$perform(ctx,{},{},{s}{rest})",
+                    id.0,
+                    quote(&self.p.operations[id.0].item.name)
+                )
             }
             Op::Perform(id, args) => {
                 let Some(k) = ir::CONSOLE
