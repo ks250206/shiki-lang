@@ -19,7 +19,7 @@ SPAN = {"file": "p.shiki", "startByte": 1, "endByte": 2}
 
 
 def report(target=None, sha256="ab" * 32, **fields):
-    return json.dumps({"abiVersion": 3, "backend": "native", "compilerVersion": "0.9.0", "features": [], "schemaVersion": 1,
+    return json.dumps({"abiVersion": 3, "backend": "native", "compilerVersion": "0.10.0", "features": [], "schemaVersion": 1,
                        "sha256": sha256, "target": target or nc.host_target(), **fields}) + "\n"
 
 

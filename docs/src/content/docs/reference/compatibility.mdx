@@ -5,9 +5,9 @@ description: v0.9 から移行する方法、言語の変更を検出する方�
 
 import Conformance from '../../../Conformance.astro'
 
-ADR 0317 で SemVer 0.x に移行しました。Phase 6〜11 のマイルストーンは `0.5.0 → 0.6.0 → 0.7.0 → 0.8.0 → 0.9.0` です。0.8.0 は Phase 9 と 10 に対応します。Phase 11 の 0.9.0 ではバイト列、数値配列、科学計算と論文図の出力を強化しました。
+ADR 0317 で SemVer 0.x に移行しました。Phase 6〜16 のマイルストーンは `0.5.0 → 0.6.0 → 0.7.0 → 0.8.0 → 0.9.0 → 0.10.0` です。0.8.0 は Phase 9・10 に、0.9.0 は Phase 11（バイト列、数値配列、科学計算、論文図出力）に対応します。0.10.0 は Phase 12〜16 に対応し、Stage 2 Core の最適化と並行機能（`Once`・`watch`・`broadcast`・`Channel(0)`）、自動 `wasip1` フォールバックを廃した WasmGC・WASI 0.2 の完全 AOT と 3 ターゲット Wasm ゲート、Web/Cloud 向け HTTP クライアント・SSE・`CookieJar`・ストリーミング、Atomistic Foundations（`extern "C"` 出力配列、`Tcp.listen`、`Wit.call` 予算制御、ストリーミング圧縮・アーカイブ、ランダムアクセス `File`）、および CI の 2.4 倍高速化を導入しました。
 
-Edition はソースコードに適用する言語規則の版です。処理系の版は `shiki --version` で確認できます。現在の [`0.9.0`](../../guide/rc/) は開発版です。
+Edition はソースコードに適用する言語規則の版です。処理系の版は `shiki --version` で確認できます。現在の [`0.10.0`](../../guide/rc/) は開発版です。
 
 Edition 2026 では非推奨の材料モジュール 5 件を引き続き利用できます。新規コードでは [shiki-ext/matlib](https://github.com/ks250206/shiki-ext/tree/main/matlib) を使います。`crystal`、`xps`、`eis`、`battery`、`spectroscopy` の接頭辞を `std.` から `matlib.` に変更し、単位やモデルの設定を確認してください。移行例は [ADR 0347](https://github.com/ks250206/shiki-lang/blob/main/specification/0347-materials-deprecation-and-shiki-ext-boundary.md) にあります。
 
