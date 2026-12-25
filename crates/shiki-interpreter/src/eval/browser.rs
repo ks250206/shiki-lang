@@ -370,7 +370,8 @@ impl<'a> Vm<'a> {
                         "SHK-B001",
                         span,
                         format!("{s} requires the native interpreter"),
-                    ));
+                    )
+                    .into());
                 }
                 s if crate::sync_api::operation(s).is_some() => portable::channel(
                     &crate::sync_api::operation(s).unwrap(),
