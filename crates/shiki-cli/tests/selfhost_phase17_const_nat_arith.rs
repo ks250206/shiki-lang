@@ -635,6 +635,12 @@ fn varying_nat_recursion_is_rejected_in_every_cycle() {
                 "SHK-T002",
                 MESSAGE,
             ),
+            // A constant is another Nat than the caller's.
+            (
+                "fn f[const N: Nat](n: Int) -> Int { if n == 0 { N } else { f[3](n - 1) } }\nfn main() {}\n",
+                "SHK-T002",
+                "changes its const Nat argument N to `3`",
+            ),
             // Exchanged parameters vary as well.
             (
                 "fn f[const N: Nat, const M: Nat](n: Int) -> Int { if n == 0 { N } else { f[M, N](n - 1) } }\nfn main() {}\n",
@@ -762,6 +768,26 @@ fn arithmetic_syntax_fails_closed_without_stage2() {
             );
         }
     }
+    // Constants alone and an imported function as a value.
+    fs::write(
+        dir.path().join("lib.shiki"),
+        "module lib\npub fn pick[const N: Nat]() -> Int { 0 }\n",
+    )
+    .unwrap();
+    for source in [
+        "const A: Int = 2\nconst B: Int = 3\nfn accept(v: Vector[Int, A + B]) {}\nfn main() {}\n",
+        "import lib.{pick}\nfn main() {\n  let g = pick[1 + 2]\n  let _ = g()\n}\n",
+    ] {
+        fs::write(dir.path().join("main.shiki"), source).unwrap();
+        let out = run_stage0(dir.path(), &["check", "main.shiki"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success()
+                && stderr.contains("SHK-B002")
+                && stderr.contains("const Nat arithmetic"),
+            "{source}\n{stderr}"
+        );
+    }
     // An index and a refinement look alike and stay on Stage 0.
     fs::write(
         dir.path().join("main.shiki"),
@@ -776,15 +802,241 @@ fn arithmetic_syntax_fails_closed_without_stage2() {
 fn legacy_pipeline_refuses_nat_arithmetic() {
     let Some(stage) = stage2_bin() else { return };
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("main.shiki"), ARITHMETIC).unwrap();
-    let out = run_stage2(
-        dir.path(),
-        &stage,
-        &["run", "--pipeline", "legacy", "main.shiki"],
+    fs::write(
+        dir.path().join("lib.shiki"),
+        "module lib\npub fn pick[const N: Nat]() -> Int { 0 }\n",
+    )
+    .unwrap();
+    for source in [
+        ARITHMETIC,
+        "const A: Int = 2\nconst B: Int = 3\nfn accept(v: Vector[Int, A + B]) {}\nfn main() {}\n",
+        "import lib.{pick}\nfn main() {\n  let g = pick[1 + 2]\n  let _ = g()\n}\n",
+    ] {
+        fs::write(dir.path().join("main.shiki"), source).unwrap();
+        let out = run_stage2(
+            dir.path(),
+            &stage,
+            &["run", "--pipeline", "legacy", "main.shiki"],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("SHK-B001") && stderr.contains("const Nat"),
+            "{source}\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn each_nat_obligation_is_checked_without_the_other_type_arguments() {
+    let shape = "fn mk[T, const N: Nat](v: Vector[Int, N], o: Array[Vector[Int, N - 1]]) -> Int where N >= 1 { o.len() }\nfn main() { let v: Vector[Int, 1] = [1]\n let a = mk(v, [])\n () }\n";
+    assert_rejected(
+        "check",
+        &[
+            // Nothing tells `T`, which must not hide `N = 1`.
+            (
+                "fn guarded[T, const N: Nat](v: Vector[Int, N]) -> Int where N >= 2 { N }\nfn main() { let v: Vector[Int, 1] = [1]\n let a = guarded(v)\n () }\n",
+                "SHK-T009",
+                "'guarded' requires `where N >= 2`, which N = 1 does not satisfy",
+            ),
+            (
+                "struct Q { n: Int }\nimpl Q { fn guarded[T, const N: Nat](self: Self, v: Vector[Int, N]) -> Int where N >= 2 { N } }\nfn main() { let v: Vector[Int, 1] = [1]\n let q = Q { n: 1 }\n let a = q.guarded(v)\n () }\n",
+                "SHK-T009",
+                "'Q.guarded' requires `where N >= 2`, which N = 1 does not satisfy",
+            ),
+            (shape, "SHK-T009", "Vector[Int, 0]"),
+            (
+                "fn guarded[T, const N: Nat]() -> Int where N >= 2 { N }\nfn main() { let a = guarded()\n () }\n",
+                "SHK-T003",
+                "that `where N >= 2` needs",
+            ),
+        ],
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
+}
+
+#[test]
+fn varying_nat_recursion_through_trait_dispatch_is_rejected() {
+    const STEP: &str = "trait Step {\n  fn step(self: Self, n: Int) -> Int\n  fn twice(self: Self, n: Int) -> Int { self.step(n) + 1 }\n}\nstruct B[const N: Nat] { n: Int }\n";
+    let program = |next: &str, method: &str, main: &str| {
+        format!(
+            "{STEP}impl[const N: Nat] Step for B[N] {{\n  fn step(self: Self, n: Int) -> Int {{\n    let b: {next} = B {{ n: 1 }}\n    if n == 0 {{ N }} else {{ relay([b], n - 1) }}\n  }}\n}}\nfn relay[T: Step](xs: Array[T], n: Int) -> Int {{ xs[0].{method}(n) }}\nfn main() effects {{ Console }} {{\n  let one: B[1] = B {{ n: 1 }}\n  let three: B[3] = B {{ n: 1 }}\n  println({main})\n}}\n"
+        )
+    };
+    let direct = program("B[N + 1]", "step", "one.step(3)");
+    let inherited = program("B[N + 1]", "twice", "one.twice(3)");
+    // B[3] exists before B[1] reaches it, so no new instance shows the change.
+    let known = program("B[3]", "step", "three.step(1) + one.step(3)");
+    assert_rejected(
+        "build",
+        &[
+            (&direct, "SHK-T002", "with `1` and again with `2`"),
+            (
+                &inherited,
+                "SHK-T002",
+                "this recursion changes a const Nat argument",
+            ),
+            (&known, "SHK-T002", "with `1` and again with `3`"),
+        ],
+    );
+    // The same Nat around the cycle, for two receivers of another Nat each.
+    let Some(stage) = stage2_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let same = program("B[N]", "twice", "relay([one], 2) * 100 + relay([three], 2)");
+    fs::write(dir.path().join("main.shiki"), same).unwrap();
+    verify_all_targets(dir.path(), &stage, "main.shiki", "406\n");
+}
+
+#[test]
+fn item_and_reshape_need_a_known_size() {
+    assert_rejected(
+        "check",
+        &[
+            (
+                "fn scalar[const N: Nat](x: Tensor[F64, N + 1]) -> F64 { x.item() }\nfn main() { let a = scalar[1](Tensor[F64, 2].ones())\n () }\n",
+                "SHK-T009",
+                "item needs a tensor whose dimensions are all known",
+            ),
+            (
+                "fn first[const N: Nat](x: Tensor[F64, N + 1]) -> Tensor[F64, 1] { x.reshape([1]) }\nfn main() { let a = first[1](Tensor[F64, 2].ones())\n () }\n",
+                "SHK-T009",
+                "reshape needs a tensor whose dimensions are all known",
+            ),
+            (
+                "fn scalar[const N: Nat](x: Tensor[F64, N]) -> F64 { x.item() }\nfn main() {}\n",
+                "SHK-T009",
+                "item needs a tensor whose dimensions are all known",
+            ),
+            (
+                "fn main() { let a = Tensor[F64, 2 + 1].zeros()\n () }\n",
+                "SHK-P001",
+                "a tensor constructor takes decimal dimensions",
+            ),
+        ],
+    );
+}
+
+/// Inference and specialization agree once other arguments leave one term.
+#[test]
+fn a_sum_with_one_open_term_is_inferred_in_any_order() {
+    let Some(stage) = stage2_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"fn f[const N: Nat, const M: Nat](a: Vector[Int, M], b: Vector[Int, N + M - 1]) -> Int where M >= 1 { N }
+fn g[const N: Nat, const M: Nat](b: Vector[Int, N + M - 1], a: Vector[Int, M]) -> Int where M >= 1 { N }
+struct Q { n: Int }
+impl Q {
+  fn chain[const N: Nat, const M: Nat, const K: Nat](self: Self, c: Vector[Int, N + M - 3], b: Vector[Int, M + K - 1], a: Vector[Int, K]) -> Int
+    where K >= 1, M >= 3
+  {
+    N * 100 + M * 10 + K
+  }
+}
+fn main() effects { Console } {
+  let a: Vector[Int, 1] = [1]
+  let b: Vector[Int, 3] = [1, 2, 3]
+  let q = Q { n: 1 }
+  println(format("{} {} {}", f(a, b), g(b, a), q.chain(b, b, a)))
+}
+"#,
+    )
+    .unwrap();
+    verify_all_targets(dir.path(), &stage, "main.shiki", "3 3 331\n");
+}
+
+#[test]
+fn the_operator_limit_counts_groups_on_every_path() {
+    let Some(stage) = stage2_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let ones = |n: usize| " + 1".repeat(n);
+    for (count, accepted) in [(64, true), (65, false)] {
+        let flat = format!("N{}", ones(count));
+        let grouped = format!("(N{}) + (1{})", ones(32), ones(count - 33));
+        for sum in [flat, grouped] {
+            assert_eq!(sum.matches('+').count(), count);
+            for source in [
+                format!(
+                    "fn f[const N: Nat](v: Vector[Int, {sum}]) -> Int {{ N }}\nfn main() {{}}\n"
+                ),
+                format!(
+                    "fn size[const N: Nat]() -> Int {{ N }}\nfn f[const N: Nat]() -> Int {{ size[{sum}]() }}\nfn main() {{}}\n"
+                ),
+                format!("fn f[const N: Nat]() -> Int where {sum} >= 1 {{ N }}\nfn main() {{}}\n"),
+            ] {
+                fs::write(dir.path().join("main.shiki"), &source).unwrap();
+                let out = run_stage2(dir.path(), &stage, &["check", "main.shiki"]);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.success(), accepted, "{source}\n{stderr}");
+                assert!(
+                    accepted
+                        || stderr.contains("SHK-P001") && stderr.contains("at most 64 operators"),
+                    "{source}\n{stderr}"
+                );
+            }
+        }
+    }
+}
+
+/// The function that a default value becomes keeps the `where` clause.
+#[test]
+fn default_arguments_keep_the_where_clause() {
+    let Some(stage) = stage2_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"fn size[const N: Nat]() -> Int { N }
+fn f[const N: Nat](x: Int = size[N - 1]()) -> Int where N >= 1 { x + N }
+fn g[const N: Nat](v: Vector[Int, N], x: Int = size[N - 1]()) -> Int where (N - 1) * 2 >= 0, N >= 1 { x + N * 10 }
+fn h[const K: Nat](v: Vector[Int, K + 1]) -> Int { g(v) }
+fn main() effects { Console } {
+  println(format("{} {} {} {}", f[3](5), g([1, 2, 3]), g([1, 2, 3], x: 9), h[2]([1, 2, 3])))
+}
+"#,
+    )
+    .unwrap();
+    verify_all_targets(dir.path(), &stage, "main.shiki", "8 32 39 32\n");
+}
+
+/// A cached caller must not outlive the `where` clause it was checked against.
+#[test]
+fn a_tighter_where_clause_invalidates_cached_callers() {
+    let Some(stage) = stage2_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    const LIB: &str = "module lib\nfn one() -> Int { 1 }\npub fn last[const N: Nat](v: Vector[Int, N]) -> Int where N >= 1 { v[N - one()] }\n";
+    fs::write(
+        dir.path().join("main.shiki"),
+        "import lib\nfn main() {\n  let v: Vector[Int, 3] = [1, 2, 3]\n  let _ = lib.last(v)\n}\n",
+    )
+    .unwrap();
+    let check = |source: &str| {
+        fs::write(dir.path().join("lib.shiki"), source).unwrap();
+        let out = shiki_cmd(dir.path(), stage.as_deref())
+            .env("SHIKI_CACHE_TRACE", "1")
+            .args(["check", "main.shiki"])
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (ok, log) = check(LIB);
+    assert!(ok && log.contains("cache miss module @ "), "{log}");
+    let (ok, log) = check(LIB);
+    assert!(ok && log.contains("cache hit graph check "), "{log}");
+    // A new body keeps the interface, so the caller itself is reused.
+    let (ok, log) = check(&LIB.replace("{ 1 }", "{ 2 - 1 }"));
     assert!(
-        !out.status.success() && stderr.contains("SHK-B001") && stderr.contains("const Nat"),
-        "{stderr}"
+        ok && log.contains("cache hit module @ ") && log.contains("cache miss module lib "),
+        "{log}"
+    );
+    // Only the clause of the import changes; the caller's text does not.
+    let (ok, log) = check(
+        &LIB.replace("N >= 1", "N >= 4")
+            .replace("{ 1 }", "{ 2 - 1 }"),
+    );
+    assert!(!ok && log.contains("cache miss module @ "), "{log}");
+    assert!(
+        log.contains("SHK-T009") && log.contains("requires `where N >= 4`, which N = 3"),
+        "{log}"
     );
 }

@@ -295,6 +295,8 @@ struct NatNames {
   generic: Set[String],
   functions: Set[String],
   imported: Set[String],
+  // Module constants.
+  constants: Set[String],
   // Locals, function parameters and module constants.
   values: Set[String],
   fields: Set[String],
@@ -327,6 +329,7 @@ fn nat_names(s: Scan) -> NatNames {
   let mut generic: Set[String] = Set.new()
   let mut functions: Set[String] = Set.new()
   let mut imported: Set[String] = Set.new()
+  let mut constants: Set[String] = Set.new()
   let mut values: Set[String] = Set.new()
   let mut fields: Set[String] = Set.new()
   let mut delimiters: Array[String] = []
@@ -363,10 +366,19 @@ fn nat_names(s: Scan) -> NatNames {
     if kinds[i] != lexer.Kind.Ident {
       continue
     }
+    // The parameters of a closure need no annotation.
+    if w == "fn" && next == "(" {
+      let mut j = i + 2
+      while j < n && words[j] != ")" {
+        if kinds[j] == lexer.Kind.Ident && (words[j - 1] == "(" || words[j - 1] == ",") { values = values.insert(words[j]) }
+        j += 1
+      }
+    }
     if prev == "const" && next == ":" && i >= 2 && (words[i - 2] == "[" || words[i - 2] == ",") {
       params = params.insert(w)
     } else if ["let", "mut", "for", "const"].contains(prev) {
       values = values.insert(w)
+      if prev == "const" { constants = constants.insert(w) }
     } else if next == ":" {
       if !delimiters.is_empty() && delimiters[delimiters.len() - 1] == "(" {
         values = values.insert(w)
@@ -387,26 +399,27 @@ fn nat_names(s: Scan) -> NatNames {
       }
     }
   }
-  NatNames { params, generic, functions, imported, values, fields }
+  NatNames { params, generic, functions, imported, constants, values, fields }
 }
 
-// Whether the brackets at `open` hold arithmetic that can only be on Nats, and
-// whether they hold more than one argument, which no index does.
-fn nat_argument(s: Scan, open: Int, close: Int, params: Set[String]) -> (Bool, Bool) {
+// Whether the brackets at `open` hold Nat arithmetic, and whether they hold
+// more than one argument, which no index does. Every operand must be a
+// decimal, a const parameter, a module constant or an imported name: `i + 1`
+// is an index and `m * s` a unit.
+fn nat_argument(s: Scan, open: Int, close: Int, names: NatNames) -> (Bool, Bool) {
   let words = s.words
   let kinds = s.kinds
   let mut found = false
   let mut several = false
   let mut brackets = 0
   let mut parens = 0
-  let mut linear = false
+  let mut operator = false
   let mut other = false
-  let mut param = false
-  let mut literal = false
   for k in (open + 1)..<close {
     let w = words[k]
     if w == "[" || w == "{" {
       brackets += 1
+      other = true
     } else if brackets > 0 {
       if w == "]" || w == "}" {
         brackets -= 1
@@ -418,27 +431,24 @@ fn nat_argument(s: Scan, open: Int, close: Int, params: Set[String]) -> (Bool, B
         parens -= 1
       }
     } else if w == "," && parens == 0 {
-      found = found || (param && (linear || other)) || (literal && linear && !other)
+      found = found || operator && !other
       several = several || k + 2 < close
-      linear = false
+      operator = false
       other = false
-      param = false
-      literal = false
-    } else if ["+", "-", "*", "/", "%", "^"].contains(w) {
+    } else if ["+", "-", "*", "/", "%"].contains(w) {
       if kinds[k - 1] == lexer.Kind.Ident || kinds[k - 1] == lexer.Kind.Int || words[k - 1] == ")" {
-        if w == "+" || w == "-" || w == "*" {
-          linear = true
-        } else {
-          other = true
-        }
+        operator = true
+      } else {
+        other = true
       }
-    } else if kinds[k] == lexer.Kind.Int {
-      literal = true
-    } else if kinds[k] == lexer.Kind.Ident && params.contains(w) {
-      param = true
+    } else if w != "." && kinds[k] != lexer.Kind.Int {
+      let known = words[k - 1] == "." || names.params.contains(w) || names.constants.contains(w) || names.imported.contains(w)
+      if kinds[k] != lexer.Kind.Ident || !known {
+        other = true
+      }
     }
   }
-  (found || (param && (linear || other)) || (literal && linear && !other), several)
+  (found || operator && !other, several)
 }
 
 // Whether the function header whose name is at `name` has a `where` clause that
@@ -513,7 +523,7 @@ fn nat_syntax(s: Scan) -> String {
       continue
     }
     let after = after_brackets(words, i)
-    let (found, several) = nat_argument(s, i, after - 1, names.params)
+    let (found, several) = nat_argument(s, i, after - 1, names)
     if !found {
       continue
     }
@@ -531,7 +541,8 @@ fn nat_syntax(s: Scan) -> String {
     } else if upper {
       names.generic.contains(name) || has_letter(name, false, true)
     } else {
-      names.functions.contains(name) || (called && names.imported.contains(name))
+      // A constant has an uppercase name, so this import is a function.
+      names.functions.contains(name) || names.imported.contains(name)
     }
     if certain {
       return "const Nat arithmetic"
@@ -1018,6 +1029,10 @@ fn nat_arithmetic_and_where_clauses_need_stage2() {
     "import a.m\nfn main() { let a = m.sz[1 + 2]() }",
     "impl B { fn go[const N: Nat](self) -> Int { 1 } }\nfn main() { let a = b.go[1 + 2]() }",
     "fn f[const N: Nat](v: Vector[Int, N * N]) -> Int { 1 }",
+    "const A: Int = 2\nconst B: Int = 3\nfn accept(v: Vector[Int, A + B]) {}",
+    "import lib\nfn accept(v: Vector[Int, lib.A + lib.B]) {}",
+    "import lib.{A}\nfn accept(v: Buf[A * A]) {}",
+    "import lib.{pick}\nfn main() { let g = pick[1 + 2] }",
     "fn main() { print(f\"a\") }\nfn f[const N: Nat](v: Vector[Int, N + 1]) -> Int { 1 }",
   ] {
     assert lexical_reason(source) == "const Nat arithmetic"
@@ -1032,6 +1047,9 @@ fn nat_arithmetic_and_where_clauses_need_stage2() {
   for source in [
     "fn main() { let a = xs[i + 1] }",
     "fn main() { let a = hs[i + 1](4) }",
+    "import lib.{row}\nfn f(i: Int) { let a = row[i + 1] }",
+    "import lib.{row}\nfn f(row: Array[Int]) { let a = row[0 + 1] }",
+    "import lib.{row}\nfn f() { let g = fn(row) { row[0 + 1] } }",
     "struct B { hs: Array[fn(Int) -> Int] }\nfn main() { let a = b.hs[i + 1](4) }",
     "const Table: Array[Int] = [1, 2]\nfn f() -> Int { Table[0 + 1] }",
     "const TABLE: Array[Int] = [1, 2]\nfn f() -> Int { TABLE[0 + 1] }",

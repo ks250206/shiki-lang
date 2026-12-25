@@ -750,8 +750,6 @@ fn nat_arithmetic(p: Input, a: Int, b: Int) -> Bool {
   operators > 0
 }
 
-const NAT_OPERATORS: Int = 64
-
 // One operand of Nat arithmetic: a decimal, a name or a group.
 fn read_nat_operand(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
   let i = nl(p, a)
@@ -759,7 +757,7 @@ fn read_nat_operand(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
     return invalid(p, i, "expected a decimal Nat or a const parameter")
   }
   if p.w[i] == "(" && p.close[i] > i {
-    let inner = read_nat(p, i + 1, p.close[i], depth + 1)
+    let inner = read_nat_sum(p, i + 1, p.close[i], depth + 1)
     if has_failure(inner.nodes) {
       return inner
     }
@@ -781,16 +779,29 @@ fn read_nat_operand(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
   Parsed { nodes: [], pos: if i + 2 < b && p.w[i + 1] == "." && ident(p, i + 2) { i + 3 } else { i + 1 } }
 }
 
-// Operands joined by `+ - * / %`. `nat_type` gives them their precedence.
+// A complete Nat expression. The limit counts the operators of its groups too.
 fn read_nat(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
+  let whole = read_nat_sum(p, a, b, depth)
+  if has_failure(whole.nodes) {
+    return whole
+  }
+  let mut operators = 0
+  for i in a..<whole.pos {
+    if ["+", "-", "*", "/", "%"].contains(p.w[i]) {
+      operators += 1
+      if operators > ast.NAT_OPERATORS {
+        return invalid(p, i, ast.NAT_TOO_LONG)
+      }
+    }
+  }
+  whole
+}
+
+// Operands joined by `+ - * / %`. `nat_type` gives them their precedence.
+fn read_nat_sum(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
   let start = nl(p, a)
   let mut operand = read_nat_operand(p, start, b, depth)
-  let mut operators = 0
   while !has_failure(operand.nodes) && operand.pos < b && ["+", "-", "*", "/", "%"].contains(p.w[operand.pos]) {
-    operators += 1
-    if operators > NAT_OPERATORS {
-      return invalid(p, operand.pos, "a const Nat expression has at most 64 operators")
-    }
     operand = read_nat_operand(p, operand.pos + 1, b, depth)
   }
   if has_failure(operand.nodes) {
@@ -1534,6 +1545,9 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
           return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", a, i) }], pos: a }
         }
         count *= n
+        if ["+", "-", "*", "/", "%"].contains(p.w[j + 1]) {
+          return invalid(p, j + 1, "a tensor constructor takes decimal dimensions; write the result, as in Tensor[F64, 3]")
+        }
         j += 2
       }
     }

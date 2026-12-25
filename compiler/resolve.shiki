@@ -2636,9 +2636,17 @@ fn nat_facts(g: Globals, m: Int, generics: Array[String], bounds: Array[ast.NatB
 }
 
 pub fn axis(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
+  // `f[N + 1](x)` parses as an index, whose length the parser does not limit.
+  if ast.nat_operators(t) > ast.NAT_OPERATORS {
+    return Err(problem("SHK-P001", at(g.modules[m].file, t.span), ast.NAT_TOO_LONG))
+  }
+  nat_term(g, m, generics, t)
+}
+
+fn nat_term(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
   let site = at(g.modules[m].file, t.span)
   match t.kind {
-    TypeKind.NatArith(op, a, b) => return nat_operation(g, site, op.text, axis(g, m, generics, a)?, axis(g, m, generics, b)?),
+    TypeKind.NatArith(op, a, b) => return nat_operation(g, site, op.text, nat_term(g, m, generics, a)?, nat_term(g, m, generics, b)?),
     TypeKind.Const(n) => {
       if !decimal_nat_text(n.text) {
         return Err(problem("SHK-T002", site, format("const Nat argument '{}' must be an unsigned decimal literal (0..=4294967295)", n.text)))

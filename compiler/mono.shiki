@@ -27,10 +27,124 @@ pub struct Queue {
   pub plain: Map[Int, Int],
   pub declarations: Map[Int, Int],
   pub lifted: Map[String, Int],
+  // ADR 0402: the instance being lowered, which instance requested each first,
+  // and, when the package has const parameters, every request.
+  current: Int,
+  parents: Array[Int],
+  nats: Bool,
+  links: Array[Link],
 }
 
+struct Link { from: Int, to: Int, at: ir.Span }
+
 pub fn empty() -> Queue {
-  Queue { codecs: None, items: [], index: Map.new(), plain: Map.new(), declarations: Map.new(), lifted: Map.new() }
+  Queue { codecs: None, items: [], index: Map.new(), plain: Map.new(), declarations: Map.new(), lifted: Map.new(), current: -1, parents: [], nats: false, links: [] }
+}
+
+// Follow recursion that changes a Nat if any function takes one. Without a
+// const parameter no instance can make a new Nat.
+pub fn guarded(jobs: Queue, p: hir.Package) -> Queue {
+  Queue { nats: p.functions.iter().any(fn(f: resolve.FnSig) { f.generics.iter().any(fn(n: String) { n.starts_with("$") }) }), ..jobs }
+}
+
+// The requests that follow come from the body of instance `current`.
+pub fn lowering(jobs: Queue, current: Int) -> Queue { Queue { current, ..jobs } }
+
+fn linked(jobs: Queue, to: Int, at: ir.Span) -> Queue {
+  if !jobs.nats || jobs.current < 0 {
+    return jobs
+  }
+  Queue { links: jobs.links.push(Link { from: jobs.current, to, at }), ..jobs }
+}
+
+fn without_nats(t: Ty) -> Ty {
+  match t {
+    Ty.TyNat(_) => Ty.TyNat(0),
+    _ => {
+      let items = types.parts(t)
+      if items.is_empty() { t } else { types.rebuild(t, items.iter().map(without_nats).collect()) }
+    },
+  }
+}
+
+// The first arguments of two instances that differ, when only Nats differ.
+fn nat_change(a: Array[Ty], b: Array[Ty]) -> Option[(Ty, Ty)] {
+  let mut found: Option[(Ty, Ty)] = None
+  if a.len() != b.len() {
+    return None
+  }
+  for i in 0..<a.len() {
+    if a[i] == b[i] { continue }
+    if without_nats(a[i]) != without_nats(b[i]) {
+      return None
+    }
+    if found.is_none() { found = Some((a[i], b[i])) }
+  }
+  found
+}
+
+fn varying(change: (Ty, Ty), at: ir.Span) -> resolve.Problem {
+  let (from, to) = change
+  resolve.problem("SHK-T002", resolve.Loc { file: at.file, start: at.start, end: at.end }, "this recursion changes a const Nat argument: it reaches the same function with `" + types.show(from) + "` and again with `" + types.show(to) + "`; each Nat is another instance, so a recursion cycle must keep them; pass a value that changes as an Int parameter")
+}
+
+// `infer.varying_recursion` cannot follow a call through a trait bound, an
+// operator or `dyn`: only specialization knows the receiver. An endless chain
+// of instances repeats a function with types that differ in Nats alone, so
+// looking at the chain of requests stops it at the first repetition.
+fn varying_chain(jobs: Queue, source: Int, values: Array[Ty], at: ir.Span) -> Result[Unit, resolve.Problem] {
+  let mut i = jobs.current
+  while i >= 0 {
+    let job = jobs.items[i]
+    if job.source == source && job.lifted.is_none() && job.declaration.is_none() {
+      if let Some(change) = nat_change(job.args, values) {
+        return Err(varying(change, at))
+      }
+    }
+    i = jobs.parents[i]
+  }
+  Ok(())
+}
+
+// The same rule over all requests once they are complete. It does not depend
+// on which of two instances was requested first. The index is the instance
+// whose body makes the request.
+pub fn varying_cycle(jobs: Queue) -> Option[(Int, resolve.Problem)] {
+  if !jobs.nats {
+    return None
+  }
+  let mut groups: Map[String, Array[Int]] = Map.new()
+  for (i, job) in jobs.items.iter().enumerate() {
+    if job.lifted.is_some() || job.declaration.is_some() || job.args.is_empty() { continue }
+    let key = job_key(job.source, job.args.iter().map(without_nats).collect(), [])
+    groups = groups.insert(key, groups.get(key).unwrap_or([]).push(i))
+  }
+  let mut next: Array[Array[Int]] = Array.filled(jobs.items.len(), [])
+  for (k, l) in jobs.links.iter().enumerate() { next[l.from] = next[l.from].push(k) }
+  for (start, job) in jobs.items.iter().enumerate() {
+    if job.lifted.is_some() || job.declaration.is_some() || job.args.is_empty() { continue }
+    let group = groups.get(job_key(job.source, job.args.iter().map(without_nats).collect(), [])).unwrap_or([])
+    if !group.iter().any(fn(i: Int) { nat_change(job.args, jobs.items[i].args).is_some() }) { continue }
+    let mut seen = Array.filled(jobs.items.len(), false)
+    seen[start] = true
+    let mut stack = [start]
+    while !stack.is_empty() {
+      let from = stack[stack.len() - 1]
+      stack = stack[0..<stack.len() - 1]
+      for k in next[from] {
+        let link = jobs.links[k]
+        if seen[link.to] { continue }
+        seen[link.to] = true
+        stack = stack.push(link.to)
+        if group.contains(link.to) {
+          if let Some(change) = nat_change(job.args, jobs.items[link.to].args) {
+            return Some((from, varying(change, link.at)))
+          }
+        }
+      }
+    }
+  }
+  None
 }
 
 fn target_key(target: Target) -> String {
@@ -56,8 +170,11 @@ fn job_key(source: Int, values: Array[Ty], rows: Array[types.Row]) -> String {
   source.to_string() + "|" + values.len().to_string() + "(" + vs.join(",") + ")|" + rows.len().to_string() + "[" + rs.join(",") + "]"
 }
 
-pub fn push(jobs: Queue, job: Job) -> Queue {
-  let id = jobs.items.len()
+pub fn push(jobs: Queue, job: Job) -> Queue { push_at(jobs, job, ir.synthetic()) }
+
+fn push_at(queue: Queue, job: Job, at: ir.Span) -> Queue {
+  let id = queue.items.len()
+  let jobs = linked(Queue { parents: queue.parents.push(queue.current), ..queue }, id, at)
   let items = jobs.items.push(job)
   if job.declaration.is_none() && job.lifted.is_none() {
     let key = job_key(job.source, job.args, job.rows)
@@ -230,6 +347,47 @@ fn bind(t: Ty, actual: Ty, env: Map[String, Ty]) -> Map[String, Ty] {
   out
 }
 
+fn sums(t: Ty, actual: Ty, out: Array[(Ty, Ty)]) -> Array[(Ty, Ty)] {
+  if types.is_nat_sum(t) {
+    return out.push((t, actual))
+  }
+  let ps = types.parts(t)
+  let xs = types.parts(actual)
+  let mut out = out
+  if ps.len() == xs.len() {
+    for i in 0..<ps.len() { out = sums(ps[i], xs[i], out) }
+  }
+  out
+}
+
+// Inference binds `N` from `N + M - 1` once `M` is known, so do the same with
+// the closed types here until no sum tells another parameter.
+fn bind_sums(f: resolve.FnSig, args: Array[Ty], result: Ty, env: Map[String, Ty]) -> Map[String, Ty] {
+  let mut found = sums(f.result, result, [])
+  for i in 0..<args.len() { found = sums(f.params[i], args[i], found) }
+  let mut env = env
+  let mut open = !found.is_empty()
+  while open {
+    open = false
+    for (sum, actual) in found {
+      let mut names: Array[String] = []
+      let mut values: Array[Ty] = []
+      for (name, value) in env.iter() {
+        names = names.push(name)
+        values = values.push(value)
+      }
+      match types.nat_remainder(types.substitute(sum, names, values), actual) {
+        Some((Ty.TyParam(name), value)) if !env.contains_key(name) => {
+          env = env.insert(name, value)
+          open = true
+        },
+        _ => (),
+      }
+    }
+  }
+  env
+}
+
 // Whether type arguments go beyond the limits that end polymorphic recursion.
 pub fn oversized(args: Array[Ty]) -> Bool { args.iter().any(fn(t: Ty) { measure(t, 1) > 256 }) }
 
@@ -259,7 +417,7 @@ pub fn request_within(jobs: Queue, source: Int, f: resolve.FnSig, outer: Array[T
   let names = parameters(f)
   for i in 0..<outer.len().min(names.len()) { env = env.insert(names[i], outer[i]) }
   for i in 0..<args.len() { env = bind(f.params[i], args[i], env) }
-  env = bind(f.result, result, env)
+  env = bind_sums(f, args, result, bind(f.result, result, env))
   for (name, t) in written { env = env.insert(name, t) }
   let mut values: Array[Ty] = []
   for name in names {
@@ -322,14 +480,15 @@ fn enqueue(jobs: Queue, source: Int, values: Array[Ty], rows: Array[types.Row], 
   let key = job_key(source, values, rows)
   if let Some(i) = jobs.index.get(key) {
     if jobs.items[i] == job {
-      return Ok((jobs, i))
+      return Ok((linked(jobs, i, at), i))
     }
   }
   let id = jobs.items.len()
   if id >= MAX_INSTANCES {
     return Err(hir.reject(at, "instance limit"))
   }
-  Ok((push(jobs, job), id))
+  if jobs.nats { varying_chain(jobs, source, values, at)? }
+  Ok((push_at(jobs, job, at), id))
 }
 
 pub fn row(p: hir.Package, f: resolve.FnSig, job: Job, at: ir.Span) -> Result[ir.Effects, resolve.Problem] { row_with(p, f, job.args, job.rows, at) }
@@ -427,4 +586,26 @@ fn const_nat_specializations_never_collide() {
   assert q4.items.len() == 3
   assert q4.items[i3].args == [Ty.TyNat(3)]
   assert q4.items[i5].args == [Ty.TyNat(5)]
+}
+
+@test
+fn recursion_that_changes_a_nat_ends_at_its_first_repetition() {
+  let at = ir.synthetic()
+  let b = fn(n: Int) { Ty.TyNamed("B", [Ty.TyNat(n)]) }
+  let from = fn(q: Queue, current: Int) { Queue { current, nats: true, ..q } }
+  let (q, step1) = request_instance(from(empty(), -1), 1, [Ty.TyNat(1)], at).unwrap()
+  let (q, relay1) = request_instance(from(q, step1), 2, [b(1)], at).unwrap()
+  // The same Nat closes a cycle, and another one from outside is no cycle.
+  let (q, again) = request_instance(from(q, relay1), 1, [Ty.TyNat(1)], at).unwrap()
+  assert again == step1
+  let (q, step5) = request_instance(from(q, -1), 1, [Ty.TyNat(5)], at).unwrap()
+  assert varying_cycle(q).is_none()
+  // A new instance is caught at once, and a known one when all are complete.
+  let e = request_instance(from(q, relay1), 1, [Ty.TyNat(2)], at).unwrap_err()
+  assert e.code == "SHK-T002" && e.message.contains("`1` and again with `2`")
+  let (q, known) = request_instance(from(q, relay1), 1, [Ty.TyNat(5)], at).unwrap()
+  assert known == step5 && varying_cycle(q).unwrap().1.code == "SHK-T002"
+  // Different types are no change of a Nat.
+  assert nat_change([b(1), Ty.TyInt], [b(2), Ty.TyString]) == None
+  assert nat_change([Ty.TyArray(b(1))], [b(1)]) == None
 }

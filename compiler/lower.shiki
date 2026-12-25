@@ -10676,7 +10676,7 @@ fn add_instance(p: hir.Package, label: String) -> Result[hir.Package, Problem] {
 
 pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, Problem] {
   let mut p = package
-  let mut jobs = roots
+  let mut jobs = mono.guarded(roots, p)
   if jobs.items.len() > mono.MAX_INSTANCES {
     return Err(hir.reject(ir.synthetic(), "instance limit"))
   }
@@ -10732,6 +10732,7 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
   let mut framed: Array[Int] = []
   let mut frames: Array[ir.Adt] = []
   while index < jobs.items.len() {
+    jobs = mono.lowering(jobs, index)
     match function(p, plan, jobs, index) {
       Ok((f, next, frame)) => {
         functions = functions.push(f)
@@ -10774,6 +10775,9 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
       message += "\n" + d.code + " " + resolve.key(d.at) + " " + d.message
     }
     return Err(Problem { message, ..errors[0] })
+  }
+  if let Some((caller, d)) = mono.varying_cycle(jobs) {
+    return Err(requested(p, jobs, functions, caller, d))
   }
   let known = p.table.effect_instances.len()
   let (next, listed, groups) = effect_operations(p, operations)?

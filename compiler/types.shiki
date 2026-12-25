@@ -1228,8 +1228,47 @@ fn failure(inf: Inf, code: String, left: Ty, right: Ty) -> Failure {
 
 pub fn unify(inf: Inf, expected: Ty, actual: Ty) -> Result[Inf, Mismatch] {
   match solve(Inf { bound: [], mark: inf.nats.len(), ..inf }, expected, actual) {
-    Ok(next) => Ok(next),
+    Ok(next) => Ok(settle_nats(next)),
     Err(f) => Err(f.mismatch),
+  }
+}
+
+// An equation that waited can leave one variable on its own once another
+// argument tells the rest: `N + M - 1 = 3` is `N = 3` after `M = 1`. This makes
+// the order of the arguments irrelevant.
+pub fn settle_nats(inf: Inf) -> Inf {
+  let mut inf = inf
+  let mut open = !inf.nats.is_empty()
+  while open {
+    open = false
+    for (left, right) in inf.nats {
+      let x = resolve(inf, left)
+      let y = resolve(inf, right)
+      if x == y { continue }
+      match (x, y) {
+        (Ty.TyVar(i), _) if !occurs(inf, i, y) => {
+          inf = assign(inf, i, y)
+          open = true
+        },
+        (_, Ty.TyVar(i)) if !occurs(inf, i, x) => {
+          inf = assign(inf, i, x)
+          open = true
+        },
+        _ => (),
+      }
+    }
+  }
+  inf
+}
+
+// `sum = value` for a value without unknowns, solved for the one atom that
+// `known` leaves open. Specialization uses it on what inference has proved.
+pub fn nat_remainder(sum: Ty, value: Ty) -> Option[(Ty, Ty)] {
+  match nat_sub(sum, value) {
+    Ty.TyNatLin(c, atoms, coefficients) if atoms.len() == 1 => if c % coefficients[0] == 0 { Some((atoms[0], Ty.TyNat(-(c / coefficients[0])))) } else { None },
+    // `N = 0` leaves the atom itself.
+    Ty.TyParam(n) => Some((Ty.TyParam(n), Ty.TyNat(0))),
+    _ => None,
   }
 }
 
@@ -1534,6 +1573,13 @@ pub fn is_fixed(name: String) -> Bool {
   ["I8", "I16", "I32", "I128", "U8", "U16", "U32", "U64", "U128"].contains(name)
 }
 
+// The number of elements when every axis is known. `shape_size` only gives the
+// least number, which is not the size of `Tensor[F64, N + 1]`.
+pub fn exact_size(t: Ty) -> Option[Int] {
+  let axes = parts(t)
+  if axes.len() < 2 || axes[1..<axes.len()].iter().any(fn(a: Ty) { nat_value(a) == None }) { None } else { Some(shape_size(t)) }
+}
+
 // Zero denotes an invalid shape. Symbolic axes have minimum size one.
 pub fn shape_size(t: Ty) -> Int {
   let a = parts(t)
@@ -1640,6 +1686,29 @@ fn a_closed_type_names_nothing_from_outside() {
   assert closed(tuple([Ty.TyParam("T"), Ty.TyInt]), ["Self", "T"])
   assert closed(Ty.TyFn([Ty.TyInt], Ty.TyInt, pure()), [])
   assert weight(tuple([Ty.TyInt, Ty.TyInt]), 4) == 1 && weight(tuple([Ty.TyInt, Ty.TyInt]), 3) == 0
+}
+
+@test
+fn waiting_nat_equations_settle_in_any_order() {
+  let (a, n) = fresh(new_inf())
+  let (b, m) = fresh(a)
+  let sum = nat_sub(nat_add(n, m), Ty.TyNat(1))
+  let first = unify(unify(b, sum, Ty.TyNat(3)).unwrap(), m, Ty.TyNat(1)).unwrap()
+  assert resolve(first, n) == Ty.TyNat(3)
+  let second = unify(unify(b, m, Ty.TyNat(1)).unwrap(), sum, Ty.TyNat(3)).unwrap()
+  assert resolve(second, n) == Ty.TyNat(3)
+  // One equation still does not tell two terms, nor `N` from `N + 1`.
+  assert resolve(unify(b, sum, Ty.TyNat(3)).unwrap(), n) == n
+  assert resolve(unify(b, nat_add(n, Ty.TyNat(1)), Ty.TyNat(5)).unwrap(), n) == n
+}
+
+@test
+fn exact_sizes_need_known_axes() {
+  let one = Ty.TyNat(1)
+  let grown = Ty.TyNamed("Tensor", [Ty.TyF64, nat_add(Ty.TyParam("$N"), one)])
+  assert shape_size(grown) == 1 && exact_size(grown) == None
+  assert exact_size(Ty.TyNamed("Tensor", [Ty.TyF64, one, one])) == Some(1)
+  assert exact_size(Ty.TyNamed("Tensor", [Ty.TyF64, Ty.TyNat(2), Ty.TyNat(3)])) == Some(6)
 }
 
 @test

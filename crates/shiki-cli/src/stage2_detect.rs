@@ -347,6 +347,8 @@ struct NatNames<'a> {
     /// Those of `generic` that are functions or methods.
     functions: HashSet<&'a str>,
     imported: HashSet<&'a str>,
+    /// Module constants.
+    constants: HashSet<&'a str>,
     /// Locals, function parameters and module constants.
     values: HashSet<&'a str>,
     fields: HashSet<&'a str>,
@@ -412,10 +414,23 @@ fn nat_names<'a>(tokens: &[TokenView<'a>]) -> NatNames<'a> {
         if tokens[i].kind != Kind::Ident {
             continue;
         }
+        // The parameters of a closure need no annotation.
+        if w == "fn" && next == "(" {
+            let mut j = i + 2;
+            while j < n && tokens[j].text != ")" {
+                if tokens[j].kind == Kind::Ident && matches!(tokens[j - 1].text, "(" | ",") {
+                    names.values.insert(tokens[j].text);
+                }
+                j += 1;
+            }
+        }
         if prev == "const" && next == ":" && i >= 2 && matches!(tokens[i - 2].text, "[" | ",") {
             names.params.insert(w);
         } else if matches!(prev, "let" | "mut" | "for" | "const") {
             names.values.insert(w);
+            if prev == "const" {
+                names.constants.insert(w);
+            }
         } else if next == ":" {
             if delimiters.last() == Some(&"(") {
                 names.values.insert(w);
@@ -438,8 +453,10 @@ fn nat_names<'a>(tokens: &[TokenView<'a>]) -> NatNames<'a> {
     names
 }
 
-/// Whether the brackets at `open` hold arithmetic that can only be on Nats, and
-/// whether they hold more than one argument, which no index does.
+/// Whether the brackets at `open` hold Nat arithmetic, and whether they hold
+/// more than one argument, which no index does. Every operand must be a
+/// decimal, a const parameter, a module constant or an imported name: `i + 1`
+/// is an index and `m * s` a unit.
 fn nat_argument(
     tokens: &[TokenView<'_>],
     open: usize,
@@ -448,37 +465,42 @@ fn nat_argument(
 ) -> (bool, bool) {
     let (mut found, mut several) = (false, false);
     let (mut brackets, mut parens) = (0usize, 0usize);
-    let (mut linear, mut other, mut param, mut literal) = (false, false, false, false);
+    let (mut operator, mut other) = (false, false);
     for k in open + 1..close {
         let t = &tokens[k];
         match t.text {
-            "[" | "{" => brackets += 1,
-            "]" | "}" if brackets > 0 => brackets -= 1,
+            "[" | "{" => {
+                brackets += 1;
+                other = true;
+            }
+            "]" | "}" => brackets = brackets.saturating_sub(1),
             _ if brackets > 0 => {}
             "(" => parens += 1,
             ")" => parens = parens.saturating_sub(1),
             "," if parens == 0 => {
-                found |= (param && (linear || other)) || (literal && linear && !other);
+                found |= operator && !other;
                 several |= k + 2 < close;
-                (linear, other, param, literal) = (false, false, false, false);
+                (operator, other) = (false, false);
             }
-            "+" | "-" | "*" | "/" | "%" | "^" => {
+            "+" | "-" | "*" | "/" | "%" => {
                 let left = &tokens[k - 1];
                 if matches!(left.kind, Kind::Ident | Kind::Int) || left.text == ")" {
-                    if matches!(t.text, "+" | "-" | "*") {
-                        linear = true;
-                    } else {
-                        other = true;
-                    }
+                    operator = true;
+                } else {
+                    other = true;
                 }
             }
-            _ if t.kind == Kind::Int => literal = true,
-            _ if t.kind == Kind::Ident && names.params.contains(t.text) => param = true,
-            _ => {}
+            "." => {}
+            _ if t.kind == Kind::Int => {}
+            _ if t.kind == Kind::Ident
+                && (tokens[k - 1].text == "."
+                    || names.params.contains(t.text)
+                    || names.constants.contains(t.text)
+                    || names.imported.contains(t.text)) => {}
+            _ => other = true,
         }
     }
-    found |= (param && (linear || other)) || (literal && linear && !other);
-    (found, several)
+    (found || operator && !other, several)
 }
 
 /// Whether the function header whose name is at `name` has a `where` clause
@@ -560,7 +582,8 @@ fn nat_syntax(tokens: &[TokenView<'_>]) -> Option<&'static str> {
         } else if upper {
             names.generic.contains(name) || name.contains(|c: char| c.is_ascii_lowercase())
         } else {
-            names.functions.contains(name) || (called && names.imported.contains(name))
+            // A constant has an uppercase name, so this import is a function.
+            names.functions.contains(name) || names.imported.contains(name)
         };
         if certain {
             return Some("const Nat arithmetic");
@@ -1577,6 +1600,10 @@ fn main() {
             "import a.m\nfn main() { let a = m.sz[1 + 2]() }",
             "impl B { fn go[const N: Nat](self) -> Int { 1 } }\nfn main() { let a = b.go[1 + 2]() }",
             "fn f[const N: Nat](v: Vector[Int, N * N]) -> Int { 1 }",
+            "const A: Int = 2\nconst B: Int = 3\nfn accept(v: Vector[Int, A + B]) {}",
+            "import lib\nfn accept(v: Vector[Int, lib.A + lib.B]) {}",
+            "import lib.{A}\nfn accept(v: Buf[A * A]) {}",
+            "import lib.{pick}\nfn main() { let g = pick[1 + 2] }",
             "fn main() { print(f\"a\") }\nfn f[const N: Nat](v: Vector[Int, N + 1]) -> Int { 1 }",
         ] {
             assert_eq!(
@@ -1605,6 +1632,9 @@ fn main() {
         for src in [
             "fn main() { let a = xs[i + 1] }",
             "fn main() { let a = hs[i + 1](4) }",
+            "import lib.{row}\nfn f(i: Int) { let a = row[i + 1] }",
+            "import lib.{row}\nfn f(row: Array[Int]) { let a = row[0 + 1] }",
+            "import lib.{row}\nfn f() { let g = fn(row) { row[0 + 1] } }",
             "struct B { hs: Array[fn(Int) -> Int] }\nfn main() { let a = b.hs[i + 1](4) }",
             "const Table: Array[Int] = [1, 2]\nfn f() -> Int { Table[0 + 1] }",
             "const TABLE: Array[Int] = [1, 2]\nfn f() -> Int { TABLE[0 + 1] }",

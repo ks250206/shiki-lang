@@ -184,6 +184,18 @@ pub enum TypeKind {
   // is any of `+ - * / %`; `resolve.axis` rejects what is not linear.
   NatArith(Name, TypeExpr, TypeExpr),
 }
+
+// The operators of one complete Nat expression, inside groups as well.
+pub fn nat_operators(t: TypeExpr) -> Int {
+  match t.kind {
+    TypeKind.NatArith(_, a, b) => 1 + nat_operators(a) + nat_operators(b),
+    _ => 0,
+  }
+}
+
+pub const NAT_OPERATORS: Int = 64
+pub const NAT_TOO_LONG: String = "a const Nat expression has at most 64 operators"
+
 pub struct Param { pub name: Name, pub borrowed: Bool, pub mutable: Bool, pub annotation: Option[TypeExpr], pub default_value: Option[Int] }
 pub struct Prototype {
   pub attributes: Array[Attribute],

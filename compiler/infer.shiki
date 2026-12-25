@@ -4380,6 +4380,9 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
     return Ok((st, if width == Ty.TyNever || pad == Ty.TyNever { Ty.TyNever } else { Ty.TyString }))
   }
   if tensor.is_tensor(t) {
+    if (n.text == "item" || n.text == "reshape") && types.exact_size(t) == None {
+      return Err(fail(st, n.span, "SHK-T009", n.text + " needs a tensor whose dimensions are all known, and " + types.show(t) + " has a symbolic one"))
+    }
     if n.text == "reshape" {
       arity(st, n, 1, args.len())?
       let error = fail(st, n.span, "SHK-T009", "reshape requires literal axes with the same element count")
@@ -4394,7 +4397,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
         }
       }
       let out = Ty.TyNamed("Tensor", axes)
-      if types.shape_size(out) == 0 || types.shape_size(out) != types.shape_size(t) {
+      if types.shape_size(out) == 0 || types.exact_size(out) != types.exact_size(t) {
         return Err(error)
       }
       let (st, _) = expect(st, args[0], Ty.TyArray(Ty.TyInt))?
@@ -7216,7 +7219,7 @@ fn nat_checks(st: St, sig: FnSig) -> Result[St, Problem] {
   if st.inf.nats.is_empty() && st.nat_calls.is_empty() {
     return Ok(st)
   }
-  let mut st = sited(st, sig.decl)
+  let mut st = sited(St { inf: types.settle_nats(st.inf), ..st }, sig.decl)
   for i in 0..<st.inf.nats.len() {
     let (left, right) = st.inf.nats[i]
     let x = res(st, left)
@@ -7239,10 +7242,15 @@ fn nat_checks(st: St, sig: FnSig) -> Result[St, Problem] {
       for i in 0..<names.len() { if names[i].starts_with("$") { given = given.push(args[i]) } }
       st.nat_edges = st.nat_edges.push(NatEdge { at, from: resolve.packed(sig.decl), to: resolve.packed(callee.decl), name: display(callee.name).replace("@", "."), source: nats(sig.generics), target: nats(names), args: given })
     }
-    if !takes_nat(callee) || args.iter().any(fn(t: Ty) { types.has_var(t) }) { continue }
+    if !takes_nat(callee) { continue }
+    // Each obligation needs only the Nats it names. A type or effect parameter
+    // that no argument tells must not hide it.
     let mut held = true
     for fact in callee.nats {
       let goal = types.substitute(fact, names, args)
+      if types.has_var(goal) {
+        return Err(resolve.problem("SHK-T003", at, "cannot infer the const generic arguments of '" + display(callee.name).replace("@", ".") + "' that `where " + types.show_fact(fact) + "` needs; provide them explicitly in brackets, e.g. `f[3](...)`"))
+      }
       if types.nat_proves(sig.nats, goal) { continue }
       let owner = "'" + display(callee.name).replace("@", ".") + "' requires `where " + types.show_fact(fact) + "`"
       let detail = match goal {
@@ -8256,6 +8264,9 @@ pub fn holds(g: Globals, c: resolve.Choice) -> Bool {
   all_bounds(i.generics, i.bounds).is_empty() || satisfied(blank(g, false, moves.none()), c)
 }
 
+fn declares_nat(p: ast.Program) -> Bool {
+  let constant = fn(params: Array[ast.TypeParam]) { params.iter().any(fn(g: ast.TypeParam) { g.constant }) }
+  p.functions.iter().any(fn(f: ast.Function) { constant(f.signature.generics) }) || p.impls.iter().any(fn(i: ast.Impl) { constant(i.generics) || i.methods.iter().any(fn(f: ast.Function) { constant(f.signature.generics) }) })
 }
 
 // Globals and package-wide checks always see the current graph. Only
@@ -8266,8 +8277,8 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
 
 fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
-  let mut st = blank(g, lenient, moves.rules(g)?)
   let g = Globals { nats: Some([]), ..g }
+  let mut st = blank(g, lenient, moves.rules(g)?)
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
@@ -8278,7 +8289,6 @@ fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, A
     if hits.contains(m) { continue }
     let prefix = g.modules[m].prefix
     let md = g.modules[m]
-    st = St { m, file: md.file, arena: md.program.arena, nat_module: declares_nat(md.program), ..st }
     st = St { nat_module: declares_nat(md.program), m, file: md.file, arena: md.program.arena, ..st }
     declared_objects(st)?
     for op in md.program.operations {
@@ -8439,4 +8449,15 @@ fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, A
   let mut selections: Array[(Loc, resolve.Selection)] = []
   for (_, found) in st.selections.iter() { selections = selections.push(found) }
   Ok((Checked { origins: [], reread: st.obligations.iter().map(fn(o: moves.Obligation) { o.at.file }).collect(), pattern_types: st.pattern_types, associated: st.associated, instances: st.instances, calls: st.calls, coercions: st.coercions, selections, g: Globals { nats: None, ..g }, defs, types: out }, problems.concat(st.problems)))
+}
+
+@test
+fn call_graph_components_group_mutual_calls() {
+  // 0 -> 1 -> 2 -> 0 is a cycle; 3 only calls into it, 4 only is called by it,
+  // and 5 calls itself.
+  let groups = components(6, [(0, 1), (1, 2), (2, 0), (3, 0), (2, 4), (5, 5)])
+  assert groups[0] == groups[1] && groups[1] == groups[2]
+  assert groups[3] != groups[0] && groups[4] != groups[0] && groups[5] != groups[0]
+  assert groups[3] != groups[4]
+  assert components(0, []) == []
 }

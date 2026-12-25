@@ -444,7 +444,13 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
           names = names.push(label + if bounds.is_empty() { "" } else { ": " + bounds.join(" + ") })
         }
         let params = if names.is_empty() { "" } else { "[" + names.join(", ") + "]" }
-        helpers += "\n" + if md.file == 0 { "fn " } else { "pub fn " } + prefix + infer.helper(md.file, p) + params + "() -> " + annotation + " { " + render(body, value.start, value.end) + " }\n"
+        // The value may need what the function's `where` clause promises.
+        let mut nats: Array[String] = []
+        for n in f.signature.nats {
+          nats = nats.push("(" + render(input, n.left.span.start, n.left.span.end) + ") " + n.op.text + " (" + render(input, n.right.span.start, n.right.span.end) + ")")
+        }
+        let promised = if nats.is_empty() { "" } else { " where " + nats.join(", ") }
+        helpers += "\n" + if md.file == 0 { "fn " } else { "pub fn " } + prefix + infer.helper(md.file, p) + params + "() -> " + annotation + promised + " { " + render(body, value.start, value.end) + " }\n"
         parameters = parameters.push(Edit { at: Span { start: ty.end, end: value.end }, text: "" })
       }
     }

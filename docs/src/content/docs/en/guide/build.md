@@ -126,7 +126,9 @@ These forms are rejected:
 
 - Products of two parameters such as `N * M`, and `/` or `%` (`SHK-T002`).
 - Solving a sum for its terms. Passing a value of length 5 as `Vector[Int, N + 1]` does not determine `N` (`SHK-T003`); write `f[4](v)`.
-- Changing a `const` argument on the way around a recursion. A call from `f[N]` that returns to `f[N - 1]` or `f[N + 1]` is `SHK-T002`, even through other functions. Recursion from `f[N]` to `f[N]` works. Pass a value that changes as an `Int` parameter.
+- `.item()` and `.reshape(…)` on a tensor with an unknown dimension, such as `Tensor[F64, N + 1]` (`SHK-T009`).
+- Arithmetic in a tensor constructor. Write `Tensor[F64, 3].zeros()`, not `Tensor[F64, 2 + 1].zeros()`.
+- Changing a `const` argument on the way around a recursion. A call from `f[N]` that returns to `f[N - 1]` or `f[N + 1]` is `SHK-T002`, even through other functions. If the call goes through a trait bound, `run` and `build` report it and `shiki check` does not. Recursion from `f[N]` to `f[N]` works. Pass a value that changes as an `Int` parameter.
 
 ### Bundling the interpreter is deprecated
 
