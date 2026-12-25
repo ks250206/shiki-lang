@@ -131,7 +131,7 @@ pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: 
       for f in fields { if f.default_value == None { all = false } }
       if interface.text != "Display" && !(interface.text == "Default" && all) {
         for g in params {
-          if !g.constant { bounds = bounds.push(ast.WhereBound { param: g.name, bound: plain(interface) }) }
+          if !g.constant { bounds = bounds.push(ast.WhereBound { param: g.name, bound: plain(interface), inherited: false }) }
         }
       }
       if interface.text == "Ord" || interface.text == "Default" {
@@ -180,7 +180,7 @@ pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: 
       } else if !["Eq", "Hash", "Display"].contains(interface.text) {
         return Err(lexer.Diagnostic { code: "SHK-T007", start: s.start, end: s.end, message: "cannot derive '" + interface.text + "'; @derive supports Eq, Hash, Ord, Default, Display" })
       }
-      impls = impls.push(ast.Impl { associated: [], target: receiver, interface: Some(plain(interface)), generics: params, bounds, methods, derived: true })
+      impls = impls.push(ast.Impl { associated: [], target: receiver, interface: Some(plain(interface)), generics: params, bounds, methods, derived: true, inherited: [] })
     }
   }
   Ok(Generated { arena, impls })
@@ -253,7 +253,7 @@ pub fn wrapper(previous: Array[Expr], key: Name, base: TypeExpr, predicate: Opti
   arena = arena.push(variable(s, "self"))
   arena = arena.push(value(s, ExprKind.Field(named("@inner", s)), [arena.len() - 1]))
   let get = unary(named("value", s), receiver, base, arena.len() - 1, visibility)
-  let getter = ast.Impl { associated: [], bounds: [], generics: [], target: receiver, interface: None, methods: [get], derived: false }
+  let getter = ast.Impl { associated: [], bounds: [], generics: [], target: receiver, interface: None, methods: [get], derived: false, inherited: [] }
   Wrapper { constructor, getter, arena }
 }
 
@@ -265,7 +265,7 @@ pub fn checked_record(previous: Array[Expr], key: Name, generics: Array[ast.Type
   let mut bounds: Array[ast.WhereBound] = []
   for g in generics {
     args = args.push(plain(g.name))
-    for bound in g.bounds { bounds = bounds.push(ast.WhereBound { param: g.name, bound }) }
+    for bound in g.bounds { bounds = bounds.push(ast.WhereBound { param: g.name, bound, inherited: false }) }
   }
   let receiver = TypeExpr { span: s, kind: TypeKind.Named(key, args) }
   let result = TypeExpr { span: s, kind: TypeKind.Named(named("Result", s), [receiver, plain(named("String", s))]) }

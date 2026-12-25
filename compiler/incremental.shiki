@@ -6,7 +6,6 @@ import ast
 import check
 import local as local_check
 import no_alloc
-import parser
 import infer
 import lexer
 import resolve
@@ -82,7 +81,8 @@ async fn interface(m: resolve.Module, source: String) -> String effects { Async,
 
 // References into a different file must survive a change in the length of
 // a preceding body. Refer to declarations by ordinal, never by old offset.
-struct Declarations { items: Array[Loc], indices: Map[Int, Int] }
+// `impls` counts the impls of each module, which an `ImplId` must respect.
+struct Declarations { items: Array[Loc], indices: Map[Int, Int], impls: Array[Int] }
 
 fn declarations(g: resolve.Globals) -> Declarations {
   let mut items: Array[Loc] = []
@@ -106,13 +106,13 @@ fn declarations(g: resolve.Globals) -> Declarations {
   }
   let mut indices: Map[Int, Int] = Map.new()
   for i in 0..<items.len() { indices = indices.insert(resolve.packed(items[i]), i) }
-  Declarations { items, indices }
+  Declarations { items, indices, impls: g.modules.iter().map(fn(m: resolve.Module) { m.program.impls.len() }).collect() }
 }
 
 // Bump schema version whenever the serialized type/table layout changes so
 // older cache entries are never mis-decoded.
-pub const CACHE_SCHEMA_VERSION: String = "v3"
-const TABLE_HEADER: String = "shk-tbl-v3"
+pub const CACHE_SCHEMA_VERSION: String = "v5"
+const TABLE_HEADER: String = "shk-tbl-v5"
 
 // Prefix syntax preserves TyParam vs TyNamed, structured Nat/Dim/Proj/TraitRef,
 // residual TyOther spelling, effect-row tails and callback bits that the
@@ -126,7 +126,7 @@ fn encode(t: Ty) -> String {
     Ty.TyNat(n) => "N\0" + n.to_string(),
     Ty.TyDim(d) => ["D", d.name, d.kg.to_string(), d.m.to_string(), d.s.to_string(), d.a.to_string(), d.k.to_string(), d.mol.to_string(), d.cd.to_string(), ty.temp_scale_code(d.scale)].join("\0"),
     Ty.TyProj(owner, item) => "P\0" + owner + "\0" + item,
-    Ty.TyDyn(r) => ["T", r.name, r.send.to_string(), r.sync.to_string()].join("\0"),
+    Ty.TyDyn(r) => ["T", r.name, r.send.to_string(), r.sync.to_string(), r.args.len().to_string()].concat(r.args.iter().map(encode).collect()).join("\0"),
     Ty.TyOther(n) => "o\0" + n,
     Ty.TyNamed(n, args) => ["a", n, args.len().to_string()].concat(args.iter().map(encode).collect()).join("\0"),
     Ty.TyFn(args, result, row) => ["F", row.callback.to_string(), row.tail.unwrap_or(""), row.labels.join("\n"), args.len().to_string()].concat(args.iter().map(encode).collect()).push(encode(result)).join("\0"),
@@ -188,12 +188,23 @@ fn decode(xs: Array[String], at: Int) -> Option[(Ty, Int)] {
     },
     "P" => if i + 2 <= xs.len() { Some((Ty.TyProj(xs[i], xs[i + 1]), i + 2)) } else { None },
     "T" => {
-      if i + 3 > xs.len() {
+      if i + 4 > xs.len() {
         return None
       }
       let send = parse_bool(xs[i + 1])?
       let sync = parse_bool(xs[i + 2])?
-      Some((ty.dyn_trait(xs[i], send, sync), i + 3))
+      let count = xs[i + 3].to_int()?
+      if count < 0 {
+        return None
+      }
+      let mut pos = i + 4
+      let mut args: Array[Ty] = []
+      for _ in 0..<count {
+        let (arg, end) = decode(xs, pos)?
+        args = args.push(arg)
+        pos = end
+      }
+      Some((Ty.TyDyn(ty.TraitRef { args, ..ty.trait_ref(xs[i], send, sync) }), pos))
     },
     "o" => if i < xs.len() { Some((Ty.TyOther(xs[i]), i + 1)) } else { None },
     "F" | "a" => {
@@ -247,10 +258,50 @@ fn decode(xs: Array[String], at: Int) -> Option[(Ty, Int)] {
   }
 }
 
-struct Tables { defs: Array[(Loc, Loc)], types: Array[(Loc, Ty)] }
+struct Tables { defs: Array[(Loc, Loc)], selections: Array[(Loc, resolve.Selection)], types: Array[(Loc, Ty)] }
+
+fn encode_all(ts: Array[Ty]) -> Array[String] { [ts.len().to_string()].concat(ts.iter().map(encode).collect()) }
+
+fn decode_all(xs: Array[String], at: Int) -> Option[(Array[Ty], Int)] {
+  let count = xs.get(at)?.to_int()?
+  if count < 0 || count > xs.len() - at {
+    return None
+  }
+  let mut out: Array[Ty] = []
+  let mut i = at + 1
+  for _ in 0..<count {
+    let (t, next) = decode(xs, i)?
+    out = out.push(t)
+    i = next
+  }
+  Some((out, i))
+}
+
+// ADR 0391. An impl by its module and its place there. The key of a table
+// covers the interfaces of every module, so both stay valid.
+fn encode_selection(chosen: resolve.Selection) -> Array[String] {
+  let id = match chosen.id { Some(id) => [id.home.to_string(), id.index.to_string()], None => ["-", "-"] }
+  id.push(chosen.interface).push(encode(chosen.receiver)).concat(encode_all(chosen.arguments)).concat(encode_all(chosen.values))
+}
+
+fn decode_selection(xs: Array[String], at: Int, d: Declarations) -> Option[(resolve.Selection, Int)] {
+  let id = if xs.get(at)? == "-" { None } else {
+    let home = xs[at].to_int()?
+    let index = xs.get(at + 1)?.to_int()?
+    if home < 0 || home >= d.impls.len() || index < 0 || index >= d.impls[home] {
+      return None
+    }
+    Some(resolve.ImplId { home, index })
+  }
+  let interface = xs.get(at + 2)?
+  let (receiver, i) = decode(xs, at + 3)?
+  let (arguments, i) = decode_all(xs, i)?
+  let (values, i) = decode_all(xs, i)?
+  Some((resolve.Selection { id, interface, arguments, receiver, values }, i))
+}
 
 fn pack(t: Tables, d: Declarations) -> String {
-  let mut parts = [TABLE_HEADER, t.defs.len().to_string()]
+  let mut parts = [TABLE_HEADER, t.defs.len().to_string(), t.selections.len().to_string()]
   for (site, target) in t.defs {
     parts = parts.push(site.start.to_string()).push(site.end.to_string())
     if site.file == target.file {
@@ -260,6 +311,9 @@ fn pack(t: Tables, d: Declarations) -> String {
       parts = parts.push("ref").push(index.to_string())
     }
   }
+  for (site, chosen) in t.selections {
+    parts = parts.push(site.start.to_string()).push(site.end.to_string()).concat(encode_selection(chosen))
+  }
   for (site, ty) in t.types {
     parts = parts.push(site.start.to_string()).push(site.end.to_string()).push(encode(ty))
   }
@@ -268,13 +322,14 @@ fn pack(t: Tables, d: Declarations) -> String {
 
 fn unpack(file: Int, data: String, d: Declarations) -> Option[Tables] {
   let xs = data.split("\0")
-  if xs.len() < 2 || xs[0] != TABLE_HEADER {
+  if xs.len() < 3 || xs[0] != TABLE_HEADER {
     return None
   }
   let mut defs: Array[(Loc, Loc)] = []
   let mut types: Array[(Loc, Ty)] = []
-  let mut i = 2
+  let mut i = 3
   let def_count = xs[1].to_int()?
+  let selection_count = xs[2].to_int()?
   if def_count < 0 || def_count > (xs.len() - i) / 4 {
     return None
   }
@@ -293,6 +348,17 @@ fn unpack(file: Int, data: String, d: Declarations) -> Option[Tables] {
     defs = defs.push((Loc { file, start, end }, target))
     i += 4
   }
+  if selection_count < 0 || selection_count > (xs.len() - i) / 8 {
+    return None
+  }
+  let mut selections: Array[(Loc, resolve.Selection)] = []
+  for _ in 0..<selection_count {
+    let start = xs.get(i)?.to_int()?
+    let end = xs.get(i + 1)?.to_int()?
+    let (chosen, next) = decode_selection(xs, i + 2, d)?
+    selections = selections.push((Loc { file, start, end }, chosen))
+    i = next
+  }
   while i < xs.len() {
     if i + 2 >= xs.len() {
       return None
@@ -303,17 +369,10 @@ fn unpack(file: Int, data: String, d: Declarations) -> Option[Tables] {
     types = types.push((Loc { file, start, end }, t))
     i = next
   }
-  Some(Tables { defs, types })
+  Some(Tables { defs, selections, types })
 }
 
-// Specialized objects have a different coordinate system. Use the mapped
-// diagnostics and normalization of the full checker for those packages.
 pub async fn prepare(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[(infer.Checked, check.Adapted), resolve.Problem] effects { Async, Process } {
-  for (_, source) in sources {
-    if parser.specialize_objects(source) != source {
-      return check.prepare(sources)
-    }
-  }
   let c = await checked(sources, parsed, scope)?
   check.finish(check.unchanged(sources), c)
 }
@@ -369,8 +428,10 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
   let mut types: Array[(Loc, Ty)] = []
   // Packed span order groups the fresh tables by file. Merge in the same
   // order as cold inference for deterministic HIR and LSP queries.
+  let mut selections: Array[(Loc, resolve.Selection)] = []
   let mut a = 0
   let mut b = 0
+  let mut c = 0
   for m in g.modules {
     let i = m.file
     if hits.contains(i) {
@@ -380,25 +441,29 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
       }
       defs = defs.concat(restored.defs)
       types = types.concat(restored.types)
+      selections = selections.concat(restored.selections)
     } else {
       let start_a = a
       let start_b = b
+      let start_c = c
       while a < fresh.defs.len() && fresh.defs[a].0.file == i { a += 1 }
       while b < fresh.types.len() && fresh.types[b].0.file == i { b += 1 }
-      let table = Tables { defs: fresh.defs[start_a..<a], types: fresh.types[start_b..<b] }
+      while c < fresh.selections.len() && fresh.selections[c].0.file == i { c += 1 }
+      let table = Tables { defs: fresh.defs[start_a..<a], selections: fresh.selections[start_c..<c], types: fresh.types[start_b..<b] }
       if !plans.contains(i) {
         let data = pack(table, d)
         if data != "" { await write(keys[i], data) }
       }
       defs = defs.concat(table.defs)
       types = types.concat(table.types)
+      selections = selections.concat(table.selections)
     }
   }
-  Ok(infer.Checked { defs, types, ..fresh })
+  Ok(infer.Checked { defs, types, selections, ..fresh })
 }
 
 @test
-fn cache_v2_roundtrips_structured_types_and_rejects_v1() {
+fn cache_v4_roundtrips_structured_types_and_rejects_older_tables() {
   let dim = ty.Dim { name: "MeterPerSecond", kg: 0, m: 1, s: -1, a: 0, k: 0, mol: 0, cd: 0, scale: ty.TempScale.Linear }
   let celsius = ty.Dim { name: "Celsius", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: ty.TempScale.Celsius }
   let samples: Array[Ty] = [
@@ -409,6 +474,7 @@ fn cache_v2_roundtrips_structured_types_and_rejects_v1() {
     Ty.TyProj("T", "Item"),
     ty.dyn_trait("geo.Shape", true, false),
     ty.dyn_trait("Display", true, true),
+    Ty.TyDyn(ty.TraitRef { args: [Ty.TyInt, ty.dyn_of("m::Conv", [Ty.TyString])], ..ty.trait_ref("m::Pair", true, false) }),
     Ty.TyFn([Ty.TyInt], Ty.TyString, ty.Row { labels: ["Console"], tail: Some("e"), callback: true }),
     Ty.TyOther("?"),
   ]
@@ -420,32 +486,46 @@ fn cache_v2_roundtrips_structured_types_and_rejects_v1() {
   }
   let loc0 = Loc { file: 0, start: 1, end: 5 }
   let loc1 = Loc { file: 0, start: 6, end: 10 }
-  let decls = Declarations { items: [], indices: Map.new() }
-  let packed = pack(Tables { defs: [(loc0, loc1)], types: [(loc0, samples[0]), (loc1, samples[2])] }, decls)
+  let decls = Declarations { items: [], indices: Map.new(), impls: [2] }
+  let selections = [
+    (loc0, resolve.Selection { id: Some(resolve.ImplId { home: 0, index: 1 }), interface: "Tag", arguments: [Ty.TyInt], receiver: Ty.TyNamed("Box", [Ty.TyInt]), values: [] }),
+    (loc1, resolve.Selection { id: None, interface: "Tag", arguments: [], receiver: Ty.TyParam("T"), values: [] }),
+  ]
+  let packed = pack(Tables { defs: [(loc0, loc1)], selections, types: [(loc0, samples[0]), (loc1, samples[2])] }, decls)
   assert packed.starts_with(TABLE_HEADER + "\0")
   let restored = unpack(0, packed, decls).unwrap()
   assert restored.defs == [(loc0, loc1)]
+  assert restored.selections == selections
+  // An impl that the module does not have.
+  assert unpack(0, packed, Declarations { impls: [1], ..decls }).is_none()
   assert restored.types == [(loc0, samples[0]), (loc1, samples[2])]
-  // Legacy v1 and malformed/truncated v2 cache payloads must return None without panicking.
+  // Older and malformed/truncated cache payloads must return None without panicking.
   let malformed: Array[String] = [
     "0\01\05\0o\0Meter",
-    [TABLE_HEADER, "1"].join("\0"),
-    [TABLE_HEADER, "-1"].join("\0"),
-    [TABLE_HEADER, "9223372036854775807"].join("\0"),
-    [TABLE_HEADER, "2305843009213693952"].join("\0"),
-    [TABLE_HEADER, "1", "0", "1", "ref", "0"].join("\0"),
-    [TABLE_HEADER, "1", "0", "1", "ref", "-1"].join("\0"),
-    [TABLE_HEADER, "1", "bad", "1", "0", "1"].join("\0"),
-    [TABLE_HEADER, "0", "1", "5"].join("\0"),
-    [TABLE_HEADER, "0", "1", "5", "N", "notanint"].join("\0"),
-    [TABLE_HEADER, "0", "1", "5", "BogusTag", "i", "i"].join("\0"),
-    [TABLE_HEADER, "0", "1", "5", "D", "Meter", "0", "1", "0", "0", "0", "0", "0", "9"].join("\0"),
-    [TABLE_HEADER, "0", "1", "5", "D", "Meter", "0", "1"].join("\0"),
-    [TABLE_HEADER, "0", "1", "5", "T", "Show", "maybe", "false"].join("\0"),
-    [TABLE_HEADER, "0", "1", "5", "T", "Show", "true", "bogus"].join("\0"),
-    [TABLE_HEADER, "0", "1", "5", "F", "maybe", "", "", "0", "i"].join("\0"),
-    [TABLE_HEADER, "0", "1", "5", "a", "Pair", "-1"].join("\0"),
-    [TABLE_HEADER, "0", "1", "5", "P", "T"].join("\0"),
+    [TABLE_HEADER, "1", "0"].join("\0"),
+    [TABLE_HEADER, "-1", "0"].join("\0"),
+    [TABLE_HEADER, "9223372036854775807", "0"].join("\0"),
+    [TABLE_HEADER, "2305843009213693952", "0"].join("\0"),
+    [TABLE_HEADER, "1", "0", "0", "1", "ref", "0"].join("\0"),
+    [TABLE_HEADER, "1", "0", "0", "1", "ref", "-1"].join("\0"),
+    [TABLE_HEADER, "1", "0", "bad", "1", "0", "1"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "N", "notanint"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "BogusTag", "i", "i"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "D", "Meter", "0", "1", "0", "0", "0", "0", "0", "9"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "D", "Meter", "0", "1"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "maybe", "false", "0"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "bogus", "0"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "true"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "true", "-1"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "true", "1"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "F", "maybe", "", "", "0", "i"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "a", "Pair", "-1"].join("\0"),
+    [TABLE_HEADER, "0", "0", "1", "5", "P", "T"].join("\0"),
+    [TABLE_HEADER, "0", "1", "1", "5", "0", "1", "Tag", "i", "0", "1"].join("\0"),
+    [TABLE_HEADER, "0", "9", "1", "5", "-", "-", "Tag", "i", "0", "0"].join("\0"),
+    ["shk-tbl-v2", "0"].join("\0"),
+    ["shk-tbl-v3", "0", "0", "0"].join("\0"),
   ]
   for bad in malformed {
     assert unpack(0, bad, decls).is_none()

@@ -6,6 +6,7 @@ import features
 import shapes
 import wasi_host
 import infer
+import stage2_req
 import resolve
 import types
 import ir
@@ -14,7 +15,19 @@ import ast
 // `arguments` are the source types that an impl gives its trait, over the
 // type parameters of the impl: `Conv[Int]` and `Conv[U8]` can have one Core
 // signature, so only the source types tell their methods apart.
-pub struct Method { pub owner: String, pub interface: String, pub member: String, pub source: Int, pub arguments: Array[types.Ty] }
+// A method of a trait impl has the id of the impl and the pattern of its
+// receiver over the type parameters `names` (ADR 0391). Without an id it is
+// inherent or, if `owner` is empty, a default of its trait.
+pub struct Method {
+  pub owner: String,
+  pub interface: String,
+  pub member: String,
+  pub source: Int,
+  pub arguments: Array[types.Ty],
+  pub id: Option[resolve.ImplId],
+  pub receiver: types.Ty,
+  pub names: Array[String],
+}
 // ADR 0364. A WIT resource. `owner` is the affine type that holds `own` and
 // `reference` is the type of its `handle`, which stands for `borrow`. `drop` is
 // the function that ends a value: the import of a foreign resource, or the
@@ -46,6 +59,33 @@ pub struct Ops {
   pub user_decls: Map[String, Int],
 }
 
+// The types that an impl method gives the type parameters of its impl for the
+// receiver `t`. None if the method belongs to no impl or not to one for `t`.
+pub fn applies(m: Method, t: types.Ty) -> Option[Array[types.Ty]] {
+  if m.id.is_none() {
+    return None
+  }
+  let (env, open) = types.matched(m.receiver, m.names, t, Map.new())?
+  if open { None } else { Some(m.names.iter().map(fn(n: String) { env.get(n).unwrap_or(types.Ty.TyUnit) }).collect()) }
+}
+
+// The method `member` of an impl, or the default that the impl inherits, with
+// its leading type arguments. `values` are those of the impl.
+pub fn implementation(p: Package, id: resolve.ImplId, member: String, values: Array[types.Ty], receiver: types.Ty) -> Option[(Method, Array[types.Ty])] {
+  if let Some(i) = p.by_impl.get(impl_key(id, member)) {
+    return Some((p.methods[i], values))
+  }
+  let interface = p.g.modules[id.home].program.impls[id.index]
+  let name = resolve.canonical(p.g, id.home, resolve.interface_name(interface))
+  let i = p.by_impl.get(default_key(name, member))?
+  let info = resolve.implementers(p.g, "*", name).concat(resolve.implementers(p.g, types.constructor(receiver), name)).iter().find(fn(it: resolve.ImplInfo) { it.id == id })?
+  Some((p.methods[i], [receiver].concat(resolve.trait_arguments(resolve.Choice { info, values, open: false }))))
+}
+
+fn impl_key(id: resolve.ImplId, member: String) -> String { id.home.to_string() + ":" + id.index.to_string() + ":" + member }
+
+fn default_key(interface: String, member: String) -> String { "default:" + interface + ":" + member }
+
 pub struct Package {
   pub trace_files: Array[(String, String)],
   pub g: resolve.Globals,
@@ -65,12 +105,16 @@ pub struct Package {
   pub interfaces: Array[String],
   pub method_module: Int,
   pub methods: Array[Method],
+  // The index in `methods` by impl and member, and of each default method.
+  pub by_impl: Map[String, Int],
+  // What the uses of traits select, by the span of the method name.
+  pub selections: Map[Int, resolve.Selection],
   pub traits: Array[ir.Named],
   // The type arguments that only the effects of a callee name (ADR 0398).
   pub instances: Map[Int, Array[(String, types.Ty)]],
   pub coercions: Map[Int, (resolve.Loc, types.Ty, types.Ty)],
-  pub owners: Array[Array[(String, Int)]],
-  pub slots: Array[Array[ast.Prototype]],
+  // The methods in the table of each trait, inherited ones included.
+  pub slots: Array[Array[shapes.Slot]],
   pub spans: Map[Int, ir.Span],
   pub table: shapes.Table,
   pub ops: Ops,
@@ -107,7 +151,7 @@ pub fn op_id(p: Package, name: String) -> Option[OpId] {
 }
 
 pub fn trait_id(p: Package, r: types.TraitRef) -> Option[TraitId] {
-  match p.table.traits.get(r.name) {
+  match p.table.traits.get(types.instance_key(r.name, r.args)) {
     Some(index) => Some(TraitId { index }),
     None => None,
   }
@@ -244,11 +288,12 @@ fn open_callbacks(f: resolve.FnSig) -> resolve.FnSig {
 }
 
 fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: features.Features) -> Result[Package, resolve.Problem] {
+  // A target can leave the member calls of ordinary programs to its other
+  // front end. A program that only Stage 2 accepts has no other (ADR 0391).
   // `let f = fire[Int]` may name the effects of `fire` only by the written
   // type argument (ADR 0398), so every target lowers such a function value.
-  let chosen = if c.g.groups.is_empty() { chosen } else {
-    features.Features { language: features.Language { members: true, ..chosen.language }, ..chosen }
-  }
+  let only = !chosen.language.members && (!c.g.groups.is_empty() || c.g.modules.iter().any(fn(m: resolve.Module) { stage2_req.program_reason(m.program) != "" }))
+  let chosen = if only { features.Features { language: features.Language { members: true, ..chosen.language }, ..chosen } } else { chosen }
   let mut functions: Array[resolve.FnSig] = []
   let mut modules: Array[ir.Named] = []
   let mut ids: Map[Int, Int] = Map.new()
@@ -302,36 +347,19 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
   let roots = functions.len()
   let mut methods: Array[Method] = []
   let mut traits: Array[ir.Named] = []
-  let mut owners: Array[Array[(String, Int)]] = []
-  let mut slots: Array[Array[ast.Prototype]] = []
+  let mut slots: Array[Array[shapes.Slot]] = []
   for home in order {
     let m = c.g.modules[home]
     for tr in m.program.traits {
       let name = shapes.qualified(c.g, home, tr.name.text)
       traits = traits.push(ir.Named { name, span: span(m.file, tr.name.span) })
-      // Keep each inherited declaration paired with its defining trait.
-      let mut family = [m.prefix + tr.name.text]
-      let mut methods: Array[ast.Prototype] = []
-      let mut origins: Array[(String, Int)] = []
-      let mut k = 0
-      while k < family.len() {
-        for (h, item) in resolve.traits(c.g, family[k]) {
-          if !order.contains(h) { continue }
-          for proto in item.methods {
-            methods = methods.push(proto)
-            origins = origins.push((family[k], h))
-          }
-          for parent in item.supers {
-            let q = resolve.canonical(c.g, h, parent.text)
-            if !family.contains(q) { family = family.push(q) }
-          }
-        }
-        k += 1
-      }
-      slots = slots.push(methods)
-      owners = owners.push(origins)
+      let own = resolve.generic_names(tr.generics).iter().map(fn(n: String) { types.Ty.TyParam(n) }).collect()
+      slots = slots.push(shapes.slots(c.g, order, m.prefix + tr.name.text, own, types.Ty.TyParam("Self")))
     }
-    for imp in m.program.impls {
+    for (index, imp) in m.program.impls.iter().enumerate() {
+      let id = if imp.interface == None { None } else { Some(resolve.ImplId { home, index }) }
+      let names = resolve.generic_names(imp.generics)
+      let receiver = if imp.interface == None { types.Ty.TyOther("Self") } else { resolve.lower(c.g, home, names, imp.target)? }
       let owner = resolve.canonical(c.g, home, resolve.head(imp.target))
       let interface = resolve.canonical(c.g, home, resolve.interface_name(imp))
       let mut arguments: Array[types.Ty] = []
@@ -343,7 +371,7 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
         let sig = c.g.methods.get(owner).unwrap().get(resolve.member_key(c.g, home, imp, member)).unwrap()
         let mut count = sig.params.len()
         while count > 0 && f.signature.params[count - 1].name.text.starts_with("@") { count -= 1 }
-        methods = methods.push(Method { owner, interface, member, source: functions.len(), arguments })
+        methods = methods.push(Method { owner, interface, member, source: functions.len(), arguments, id, receiver, names })
         functions = functions.push(resolve.FnSig { params: sig.params[0..<count], ..sig })
       }
     }
@@ -354,12 +382,13 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
       let interface = m.prefix + tr.name.text
       for d in tr.defaults {
         let member = d.signature.name.text
-        methods = methods.push(Method { owner: "", interface, member, source: functions.len(), arguments: [] })
-        // A body that names a parameter of its trait has a copy in each impl
-        // (parser.instantiated). No call reaches this one then.
+        methods = methods.push(Method { owner: "", interface, member, source: functions.len(), arguments: resolve.generic_names(tr.generics).iter().map(fn(n: String) { types.Ty.TyParam(n) }).collect(), id: None, receiver: types.Ty.TyParam("Self"), names: ["Self"] })
+        // An impl can have a copy of the body (parser.instantiated). No call
+        // reaches this one then. Any other call gives it the receiver and the
+        // arguments that the impl gives the trait.
         let outer = resolve.generic_names(tr.generics)
         let sig = resolve.signature(c.g, home, interface + "." + member, outer, d)?
-        functions = functions.push(resolve.FnSig { generics: sig.generics.iter().filter(fn(n: String) { !outer.contains(n) }).collect(), ..sig })
+        functions = functions.push(resolve.FnSig { generics: ["Self"].concat(outer).concat(sig.generics.iter().filter(fn(n: String) { n != "Self" && !outer.contains(n) }).collect()), ..sig })
       }
     }
   }
@@ -395,9 +424,21 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
     if !by_decl.contains_key(id) { by_decl = by_decl.insert(id, i) }
     if i < roots { by_name = by_name.insert(f.name, i) }
   }
-  let table = shapes.collect(bootstrap, wasi, library, wasm, chosen, c.g, order, ids, c.types)?
+  let mut by_impl: Map[String, Int] = Map.new()
+  for (i, m) in methods.iter().enumerate() {
+    if let Some(id) = m.id { by_impl = by_impl.insert(impl_key(id, m.member), i) } else if m.owner == "" { by_impl = by_impl.insert(default_key(m.interface, m.member), i) }
+  }
+  let mut selections: Map[Int, resolve.Selection] = Map.new()
+  for (l, chosen) in c.selections { selections = selections.insert(resolve.packed(l), chosen) }
+  let table = shapes.collect(bootstrap, wasi, library, wasm, chosen, c.g, order, ids, c.types, c.coercions.values().map(fn(e: (resolve.Loc, types.Ty, types.Ty)) { e.2 }).collect())?
+  // Each closed instance of a generic trait is a trait of its own to Core.
+  for r in table.instances {
+    let (home, tr) = resolve.traits(c.g, r.name)[0]
+    traits = traits.push(ir.Named { name: types.show_instance(shapes.qualified(c.g, home, tr.name.text), r.args), span: span(c.g.modules[home].file, tr.name.span) })
+    slots = slots.push(shapes.slots(c.g, order, r.name, r.args, types.Ty.TyDyn(r)))
+  }
   let ops = ops_for(table, c.g, order)
-  Ok(Package { stubs: [], resources: [], affine: Set.new(), interfaces: [], trace_files: [], coercions: c.coercions, instances: c.instances, owners, by_decl, by_name, g: c.g, order, roots, method_module, methods, traits, slots, spans, table, ops, functions, modules, ids, arenas, types: ts, defs: ds, associated: c.associated })
+  Ok(Package { stubs: [], resources: [], affine: Set.new(), interfaces: [], trace_files: [], coercions: c.coercions, instances: c.instances, by_decl, by_name, g: c.g, order, roots, method_module, methods, by_impl, selections, traits, slots, spans, table, ops, functions, modules, ids, arenas, types: ts, defs: ds, associated: c.associated })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

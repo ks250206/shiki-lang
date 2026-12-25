@@ -19,6 +19,7 @@ import tensor
 import types.{Ty, Row, Inf}
 import moves
 import test_rules
+import parser
 import resolve
 import signatures
 import suggest
@@ -75,6 +76,12 @@ pub struct St {
   // channels and mutexes, "Task" for the arguments and results of a child.
   pub messages: Array[(Span, Ty, String)],
   pub coercions: Map[Int, (Loc, Ty, Ty)],
+  // The uses of traits in this function, whose types can still be open, and
+  // the selections of all functions so far (ADR 0391).
+  pub uses: Array[Use],
+  pub selections: Map[Int, (Loc, resolve.Selection)],
+  // The bounds that the type arguments of calls must meet, once inferred.
+  pub demands: Array[(Span, Ty, String, Array[Ty])],
   pub pattern_types: Map[Int, Ty],
   pub pending: Array[(Loc, Ty)],
   pub hint: Option[Ty],
@@ -87,6 +94,9 @@ pub struct St {
   pub caller: String,
   pub bounds: Array[ast.WhereBound],
   pub parameters: Array[ast.TypeParam],
+  // In a default body, the trait and the arguments and receiver that the
+  // instance gives it. `self.m()` there is a method of this instance.
+  pub within: Option[(String, Array[Ty], Ty)],
   pub masked: Array[String],
   // The body of a `Task.all` worker closure, which is the task of one item.
   pub worker: Bool,
@@ -101,6 +111,8 @@ pub struct St {
   // The keys through which the receiver of `m[k] .= f()` reads a Map entry.
   pub entries: Array[Int],
 }
+
+struct Use { at: Loc, info: Option[resolve.ImplInfo], interface: String, arguments: Array[Ty], receiver: Ty }
 
 type Out = Result[(St, Ty), Problem]
 
@@ -152,17 +164,33 @@ fn unify_in(st: St, expected: Ty, actual: Ty, s: Span, nested: Bool) -> Result[S
     },
     (Ty.TyDyn(need), Ty.TyDyn(have)) => {
       if (!need.send || have.send) && (!need.sync || have.sync) {
-        if need.name == have.name {
+        if need.name == have.name && need.args == have.args {
           return Ok(st)
         }
-        if !nested && provides(st, types.dyn_trait(have.name, false, false), need.name) {
+        if need.name == have.name && (need.args.iter().any(types.has_var) || have.args.iter().any(types.has_var)) {
+          let mut st = st
+          for i in 0..<need.args.len() { st = unify_in(st, need.args[i], have.args[i], s, true)? }
+          return Ok(st)
+        }
+        if !nested && projects(st, have, need) {
           return Ok(coercion(st, s, Ty.TyDyn(have), Ty.TyDyn(need)))
         }
       }
     },
     (Ty.TyDyn(need), t) if t != Ty.TyNever && !types.has_var(t) => {
-      if !implemented(st, t, need.name) {
-        return Err(fail(st, s, "SHK-T007", types.show(t) + " does not implement " + need.name))
+      if need.args.iter().any(types.has_var) {
+        // The one impl of the trait gives the arguments that are still open.
+        let found = applicable(st, t, need.name)
+        if found.len() == 1 && resolve.trait_arguments(found[0]).len() == need.args.len() {
+          let given = resolve.trait_arguments(found[0])
+          let mut st = st
+          for i in 0..<given.len() { st = unify_in(st, need.args[i], given[i], s, true)? }
+          return unify_in(st, expected, actual, s, nested)
+        }
+        return Err(fail(st, s, "SHK-T007", types.show(t) + " needs a type annotation to become " + types.show(Ty.TyDyn(need))))
+      }
+      if !meets(st, t, need.name, need.args) {
+        return Err(fail(st, s, "SHK-T007", types.show(t) + " does not implement " + types.show_instance(need.name, need.args)))
       }
       if need.send && !transferable(st, t, "Send", [], false) {
         return Err(fail(st, s, "SHK-T007", types.show(t) + " does not implement Send"))
@@ -471,6 +499,7 @@ fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -> (St, T
   }
   let params = sig.params[0..<count].iter().map(fn(p: Ty) { types.substitute(p, sig.generics, values) }).collect()
   let result = types.substitute(sig.result, sig.generics, values)
+  let st = demand(st, at, sig.home, bounds_of(sig.function.signature), sig.generics, values, false)
   (st, Ty.TyFn(params, result, types.substitute_row(sig.row, sig.generics, values)), values)
 }
 
@@ -543,6 +572,33 @@ fn item_type(st: St, i: Item, owner: Ty) -> Result[Ty, Problem] {
     }
   }
   Err(fail(st, i.at, "SHK-T007", types.show(owner) + " has no associated type '" + i.item + "', which the effects here name"))
+}
+
+// Require the types that `values` give `names` to meet the bounds. Unless
+// `all`, only the traits that a module declares count: the callers check the
+// standard ones where the type of a parameter is the bounded one.
+fn demand(st: St, at: Span, home: Int, bounds: Array[ast.WhereBound], names: Array[String], values: Array[Ty], all: Bool) -> St {
+  let mut demands = st.demands
+  for b in bounds {
+    let name = resolve.canonical(st.g, home, resolve.head(b.bound))
+    if !all && (name == "Codec" || resolve.traits(st.g, name).is_empty()) { continue }
+    let index = match names.index_of(b.param.text) { Some(i) => i, None => continue }
+    let mut args: Array[Ty] = []
+    for a in resolve.arguments(b.bound) {
+      if let Ok(t) = resolve.lower(st.g, home, names, a) { args = args.push(types.substitute(t, names, values)) }
+    }
+    demands = demands.push((at, values[index], name, args))
+  }
+  St { demands, ..st }
+}
+
+// A generic type named without its arguments, which later uses determine.
+fn opened(st: St, t: Ty) -> (St, Ty) {
+  match t { Ty.TyNamed(q, []) if !st.g.parameters.get(q).unwrap_or([]).is_empty() => record_instance(st, q), _ => (st, t) }
+}
+
+fn uses_trait(st: St, s: Span, info: Option[resolve.ImplInfo], interface: String, arguments: Array[Ty], receiver: Ty) -> St {
+  St { uses: st.uses.push(Use { at: loc(st, s), info, interface, arguments, receiver }), ..st }
 }
 
 fn record_instance(st: St, name: String) -> (St, Ty) {
@@ -628,7 +684,7 @@ fn lower_arguments(st: St, owner: String, written: Array[TypeExpr], params: Arra
       out = out.push(resolve.axis(st.g, st.m, st.generics, t)?)
     } else {
       placeholder(st, owner, t)?
-      out = out.push(resolve.lower(st.g, st.m, st.generics, t)?)
+      out = out.push(annotated(st, t)?)
     }
   }
   Ok(out)
@@ -758,7 +814,7 @@ fn written_types(st: St, id: Int, params: Array[String]) -> Result[Array[TypeExp
 
 fn method_name_has_const_generic(st: St, member: String) -> Bool {
   for (_, table) in st.g.methods.iter() {
-    if let Some(sig) = standard_method(table, member) {
+    if let Some(sig) = table.get(member) {
       let recv_params = if sig.params.is_empty() { [] } else { params_of(sig.params[0]) }
       for g in sig.generics {
         if g.starts_with("$") && !recv_params.contains(g) {
@@ -792,9 +848,10 @@ fn explicit_method(st: St, e: Expr, hint: Option[Ty]) -> Result[Option[(St, Ty)]
   let mut has_const_params = false
   if params.is_empty() && method_name_has_const_generic(st, name.text) {
     if let Ok((st_recv, rty)) = expr(st, receiver) {
-      if let Ty.TyNamed(record, _) = res(st_recv, rty) {
+      let owner = res(st_recv, rty)
+      if let Ty.TyNamed(record, _) = owner {
         if let Some(table) = st.g.methods.get(record) {
-          if let Some(sig) = standard_method(table, name.text) {
+          if let Some(sig) = standard_method(st_recv, owner, table, name.text) {
             let recv_params = if sig.params.is_empty() { [] } else { params_of(sig.params[0]) }
             let mut own_params: Array[String] = []
             for g in sig.generics {
@@ -1156,7 +1213,7 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
       if !st.contract && !st.asserting || st.caller.ends_with("@try_from") {
         return Err(fail(st, e.span, "SHK-T005", "forall and exists are ghost expressions: use them only in requires, ensures, loop invariants and assert"))
       }
-      let t = resolve.lower(st.g, st.m, st.generics, annotation)?
+      let t = annotated(st, annotation)?
       if t != Ty.TyInt && t != Ty.TyBool {
         return Err(fail(st, key.span, "SHK-T001", "quantified variables must be Int or Bool"))
       }
@@ -1843,7 +1900,7 @@ fn stream_bound(st: St, name: String) -> Bool {
 // The effect that every operation on this handle needs, when it is a stream
 // of this kind: "Reader", "Writer" or "Stream" for either. "" is none.
 fn stream_effect(t: Ty, kind: String) -> Option[String] {
-  let (reader, writer, effect) = match trait_owner(t) {
+  let (reader, writer, effect) = match types.constructor(t) {
     "@host::FileReader" => (true, false, "FileSystem"),
     "@host::FileWriter" => (false, true, "FileSystem"),
     "@host::TcpStream" => (true, true, "Network"),
@@ -2172,12 +2229,12 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
     None => (),
   }
   if n.text == "@parse" && written.len() == 1 {
-    let target = resolve.lower(st.g, st.m, st.generics, written[0])?
+    let target = annotated(st, written[0])?
     return apply(st, n, types.function([Ty.TyString], Ty.TyResult(target, parse_error(st, target)?)), args, false)
   }
   if n.text == "@default" && written.len() == 1 {
     arity(st, n, 0, args.len())?
-    let t = resolve.lower(st.g, st.m, st.generics, written[0])?
+    let t = annotated(st, written[0])?
     return Ok((witness(st, t, e.span.end), t))
   }
   if ["Toml.encode", "Toml.decode", "Yaml.encode", "Yaml.decode", "Csv.encode", "Csv.decode", "Csv.encode_with", "Csv.decode_with", "Csv.encode_sorted", "Json.decode", "Json.decode_lenient", "Json.encode", "Json.encode_declared", "Json.encode_pretty"].contains(n.text) {
@@ -2413,6 +2470,7 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
       (None, _) => types.named(owner, []),
     }
     }
+    let (st, t) = opened(st, t)
     if implemented(st, t, "Default") {
       arity(st, n, 0, args.len())?
       return Ok((witness(st, t, e.span.end), t))
@@ -2427,10 +2485,14 @@ fn call(st: St, e: Expr, n: Name, children: Array[Int], hint: Option[Ty]) -> Out
   if sig == None && (fallible || n.text.ends_with("@from")) {
     let owner = n.text.substring(0, n.text.len() - if fallible { 9 } else { 5 }).unwrap()
     let target = match resolve.type_name(st.g, st.m, owner) { Some(q) => Ty.TyNamed(q, []), None => types.named(owner, []) }
+    let (st, target) = match hint {
+      Some(Ty.TyNamed(q, xs)) | Some(Ty.TyResult(Ty.TyNamed(q, xs), _)) if types.constructor(target) == q && types.parts(target).is_empty() => (st, Ty.TyNamed(q, xs)),
+      _ => (st, target),
+    }
     if args.len() == 1 && provides(st, target, if fallible { "TryFrom" } else { "From" }) {
       let (next, source) = expr(st, args[0])?
-      if conversion(next, target, source, fallible) {
-        return Ok((next, if fallible { Ty.TyResult(target, Ty.TyString) } else { target }))
+      if let Some(c) = conversion(next, target, source, fallible) {
+        return Ok((owed(next, n.span, c, target), if fallible { Ty.TyResult(target, Ty.TyString) } else { target }))
       }
     }
     if target == Ty.TyString && !fallible && args.len() == 1 {
@@ -2963,14 +3025,10 @@ fn projection(st: St, t: Ty, interface: String, item: String) -> Result[Ty, Prob
       }
     },
     _ => {
-      let args = types.parts(t)
-      for (home, i) in resolve.implementing(st.g, trait_owner(t), interface) {
-        for (name, ty) in i.associated {
-          if name.text != item { continue }
-          let names = i.generics.iter().map(fn(p: ast.TypeParam) { p.name.text }).collect()
-          if names.len() == args.len() {
-            return Ok(types.substitute(resolve.lower(st.g, home, names, ty)?, names, args))
-          }
+      for c in resolve.choices(st.g, t, interface) {
+        for (name, ty) in c.info.source.associated {
+          if name.text != item || c.open { continue }
+          return Ok(types.substitute(resolve.lower(st.g, c.info.id.home, c.info.generics, ty)?, c.info.generics, c.values))
         }
       }
     },
@@ -2992,10 +3050,11 @@ fn associated_call(st: St, e: Expr, owner: Name, q: String, n: Name, written: Ar
   let target = Ty.TyNamed(q, values)
   let key = q + "@" + n.text
   let mut found = st.g.functions.get(key)
+  let mut provider: Option[resolve.Choice] = None
   if found == None {
-    if let Some(table) = st.g.methods.get(q) {
-      for interface in resolve.providers(st.g, q, n.text) {
-        if let Some(sig) = table.get(interface + "@" + n.text) {
+    for interface in resolve.providers(st.g, q, n.text) {
+      for c in resolve.choices(st.g, target, interface) {
+        if let Some(sig) = resolve.method_of(st.g, c.info, n.text) {
           let ps = sig.function.signature.params
           if !ps.is_empty() && ps[0].name.text == "self" { continue }
           if interface == "Default" && n.text == "default" {
@@ -3005,8 +3064,13 @@ fn associated_call(st: St, e: Expr, owner: Name, q: String, n: Name, written: Ar
             }
             return Ok((witness(st, target, e.span.end), target))
           }
-          found = Some(sig)
-          break
+          if resolve.specialized(c.info.source) {
+            return static_call(st, e, n, c, sig, target, args, hint)
+          }
+          if found == None {
+            found = Some(sig)
+            provider = Some(c)
+          }
         }
       }
     }
@@ -3020,6 +3084,7 @@ fn associated_call(st: St, e: Expr, owner: Name, q: String, n: Name, written: Ar
   }
   let st = define(st, loc(st, n.span), sig.decl)
   let (st, ty, actuals) = explicit_call(st, Name { text: key, ..n }, sig, written)?
+  let st = match provider { Some(c) => promised(st, n.span, c, target, n.text, actuals), None => st }
   let (st, result) = declared_call(adopted(st, ty, hint), e, n, sig, None, ty, args, actuals)?
   let proto = sig.function.signature
   for b in bounds_of(proto) {
@@ -3035,6 +3100,16 @@ fn associated_call(st: St, e: Expr, owner: Name, q: String, n: Name, written: Ar
   }
   let associated = st.associated.insert(resolve.packed(loc(st, n.span)), written)
   Ok((St { associated, ..st }, result))
+}
+
+// `Box[Int].make()`: the receiver, not written arguments, gives the parameters
+// of a specialized impl their types.
+fn static_call(st: St, e: Expr, n: Name, c: resolve.Choice, sig: FnSig, target: Ty, args: Array[Int], hint: Option[Ty]) -> Out {
+  let st = define(st, loc(st, n.span), sig.decl)
+  let st = uses_trait(st, n.span, Some(c.info), c.info.interface, resolve.trait_arguments(c), target)
+  let (st, ty, actuals) = instance(owed(st, n.span, c, target), sig, c.values.iter().map(fn(t: Ty) { Some(t) }).collect(), n.span)
+  let st = promised(st, n.span, c, target, n.text, actuals)
+  declared_call(adopted(st, ty, hint), e, n, sig, None, ty, args, actuals)
 }
 
 // The trait of a call `Trait.method(receiver, ..)` when the name can mean
@@ -3102,10 +3177,11 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
           let written = written_types(st, parts[1], []).unwrap_or([])
           let (home, raw) = resolve.origin(st.g, st.m, owner.text)
           for (_, tr) in resolve.traits_in(st.g, home, raw) {
-            if written.len() != 1 || args.is_empty() { continue }
-            let arg = resolve.lower(st.g, st.m, st.generics, written[0])?
+            if written.is_empty() || args.is_empty() { continue }
+            let mut given: Array[Ty] = []
+            for t in written { given = given.push(annotated(st, t)?) }
             let (next, t) = expr(st, args[0])?
-            match trait_method(next, e, n, t, args[1..<args.len()], Some(st.g.modules[home].prefix + raw), Some(arg), None, hint)? { Some(found) => return Ok(found), None => () }
+            match trait_method(next, e, n, t, args[1..<args.len()], Some(st.g.modules[home].prefix + raw), Some(given), None, hint)? { Some(found) => return Ok(found), None => () }
           }
         },
         _ => (),
@@ -3141,7 +3217,8 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
           }
         }
         if let Some((home, tr, req)) = found {
-          let (next, sig) = method_signature(st, home, tr, req, t, 0, n, None)?
+          let (next, sig) = method_signature(st, home, tr, req, t, None, 0, n, None)?
+          let next = uses_trait(next, n.span, None, st.g.modules[home].prefix + tr.name.text, bound_arguments(st, t, st.g.modules[home].prefix + tr.name.text, None), t)
           return apply(witness(next, t, e.span.end), n, sig, args, true)
         }
       }
@@ -3156,10 +3233,34 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
       match st.g.methods.get(q) {
         Some(table) => {
           for name in resolve.providers(st.g, q, n.text) {
+            let special = resolve.implementers(st.g, q, name).iter().filter(fn(info: resolve.ImplInfo) { resolve.specialized(info.source) && resolve.method_of(st.g, info, n.text).is_some_and(fn(sig: FnSig) { sig.function.signature.params.is_empty() || sig.function.signature.params[0].name.text != "self" }) }).collect()
+            if !special.is_empty() {
+              // The expected type tells the impls of several instances apart.
+              let fitting = special.iter().filter(fn(info: resolve.ImplInfo) { special.len() == 1 || hint.is_some_and(fn(t: Ty) { types.overlapping([resolve.method_of(st.g, info, n.text).unwrap().result], info.generics, [res(st, t)], []) }) }).collect()
+              if fitting.len() != 1 {
+                let calls = special.iter().map(fn(info: resolve.ImplInfo) { types.show(info.receiver) + "." + n.text + "(...)" }).collect().sorted().join(" or ")
+                return Err(fail(st, n.span, "SHK-T007", "ambiguous function '" + n.text + "' of " + display(owner.text) + "; call it as " + calls + " (ADR 0391)"))
+              }
+              let info = fitting[0]
+              let mut next = st
+              let mut values: Array[Ty] = []
+              for _ in info.generics {
+                let (after, v) = fresh(next)
+                next = after
+                values = values.push(v)
+              }
+              return static_call(next, e, n, resolve.Choice { info, values, open: false }, resolve.method_of(st.g, info, n.text).unwrap(), types.substitute(info.receiver, info.generics, values), args, hint)
+            }
             match table.get(name + "@" + n.text) {
               Some(sig) => {
-                let (st, ty) = instantiate(define(st, loc(st, n.span), sig.decl), sig, n.span)
-                return apply(st, n, ty, args, true)
+                let (st, ty, actuals) = instance(define(st, loc(st, n.span), sig.decl), sig, [], n.span)
+                let mut next = st
+                if let Some(info) = resolve.implementers(st.g, q, name).iter().find(fn(info: resolve.ImplInfo) { resolve.method_of(st.g, info, n.text) == Some(sig) }) {
+                  let c = resolve.Choice { info, values: actuals[0..<info.generics.len()], open: false }
+                  let target = types.substitute(info.receiver, info.generics, c.values)
+                  next = promised(owed(next, n.span, c, target), n.span, c, target, n.text, actuals)
+                }
+                return apply(next, n, ty, args, true)
               },
               None => (),
             }
@@ -3245,23 +3346,100 @@ pub fn bounds_of(proto: ast.Prototype) -> Array[ast.WhereBound] {
 fn all_bounds(params: Array[ast.TypeParam], extra: Array[ast.WhereBound]) -> Array[ast.WhereBound] {
   let mut out: Array[ast.WhereBound] = []
   for g in params {
-    for b in g.bounds { out = out.push(ast.WhereBound { param: g.name, bound: b }) }
+    for b in g.bounds { out = out.push(ast.WhereBound { param: g.name, bound: b, inherited: false }) }
   }
   out.concat(extra)
-}
-
-pub fn trait_owner(t: Ty) -> String {
-  match t {
-    Ty.TyNamed(q, _) => q, Ty.TyArray(_) => "Array", Ty.TyOption(_) => "Option", Ty.TyResult(_, _) => "Result", Ty.TyMap(_, _) => "Map", Ty.TySet(_) => "Set", _ => types.show(t),
-  }
 }
 
 // Whether `candidates` has a trait, without a walk over all of them.
 fn provides(st: St, t: Ty, interface: String) -> Bool {
   match t {
     Ty.TyDyn(_) | Ty.TyParam(_) => candidates(st, t).contains(interface),
-    _ => resolve.implements(st.g, trait_owner(t), interface),
+    _ => !applicable(st, t, interface).is_empty(),
   }
+}
+
+// The impls of the trait for `t`. A blanket impl names no type, so its bounds
+// decide whether it is one.
+fn applicable(st: St, t: Ty, interface: String) -> Array[resolve.Choice] {
+  let found = resolve.choices(st.g, t, interface)
+  if found.iter().any(fn(c: resolve.Choice) { c.info.blanket }) { found.iter().filter(fn(c: resolve.Choice) { !c.info.blanket || satisfied(st, c) }).collect() } else { found }
+}
+
+// Whether the types that an impl gives its parameters meet its bounds. Each
+// is a part of the receiver, or the blanket impls form no cycle.
+fn satisfied(st: St, c: resolve.Choice) -> Bool {
+  let i = c.info.source
+  for b in all_bounds(i.generics, i.bounds) {
+    for (j, p) in i.generics.iter().enumerate() {
+      if p.name.text != b.param.text { continue }
+      let mut args: Array[Ty] = []
+      for a in resolve.arguments(b.bound) {
+        if let Ok(t) = resolve.lower(st.g, c.info.id.home, c.info.generics, a) { args = args.push(types.substitute(t, c.info.generics, c.values)) }
+      }
+      if !meets(st, c.values[j], resolve.canonical(st.g, c.info.id.home, resolve.head(b.bound)), args) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+// Whether the impl can apply to its type. `owed` settles what inference has
+// left open.
+fn possible(st: St, c: resolve.Choice) -> Bool {
+  !c.info.blanket && (c.open || c.values.iter().any(types.has_var)) || satisfied(st, c)
+}
+
+// The type must meet the bounds of the impl that a use of a trait selects:
+// a method, an inherited default, an operator or a conversion (ADR 0391).
+fn owed(st: St, at: Span, c: resolve.Choice, receiver: Ty) -> St {
+  if c.open {
+    return St { demands: st.demands.push((at, receiver, c.info.interface, [])), ..st }
+  }
+  let i = c.info.source
+  demand(st, at, c.info.id.home, all_bounds(i.generics, i.bounds), c.info.generics, c.values, true)
+}
+
+// The bounds that the trait declares for the type parameters of a method hold
+// at every call, even where the selected impl needs less (ADR 0391). `actuals`
+// are the types of the impl's method, whose last ones are the method's own.
+fn promised(st: St, at: Span, c: resolve.Choice, receiver: Ty, member: String, actuals: Array[Ty]) -> St {
+  for (home, tr) in resolve.traits(st.g, c.info.interface) {
+    for req in tr.methods {
+      let own = resolve.generic_names(req.generics)
+      if req.name.text != member || own.len() > actuals.len() { continue }
+      let names = ["Self"].concat(resolve.generic_names(tr.generics)).concat(own)
+      let values = [receiver].concat(resolve.trait_arguments(c)).concat(actuals[actuals.len() - own.len()..<actuals.len()])
+      if names.len() != values.len() { continue }
+      return demand(st, at, home, resolve.declared_bounds(req.generics, req.bounds), names, values, true)
+    }
+  }
+  st
+}
+
+// `implemented` with the type arguments of a trait that a module declares.
+fn meets(st: St, t: Ty, name: String, args: Array[Ty]) -> Bool {
+  if !implemented(st, t, name) {
+    return false
+  }
+  if args.is_empty() || resolve.traits(st.g, name).is_empty() || args.iter().any(types.has_var) {
+    return true
+  }
+  match t {
+    Ty.TyDyn(_) | Ty.TyParam(_) => instances(st, t).contains((name, args)),
+    _ => applicable(st, t, name).iter().any(fn(c: resolve.Choice) { resolve.trait_arguments(c) == args && satisfied(st, c) }),
+  }
+}
+
+// The operators of a fixed-width integer need no impl.
+fn fixed_operator(t: Ty, name: String) -> Bool {
+  match t { Ty.TyFixed(w) => ["Add", "Sub", "Mul", "Div", "Rem"].contains(name) || name == "Neg" && w.starts_with("I"), _ => false }
+}
+
+fn shown_trait(name: String, args: Array[Ty]) -> String {
+  let plain = name.replace("::", ".")
+  if args.is_empty() { plain } else { plain + "[" + args.iter().map(fn(t: Ty) { types.show(t) }).collect().join(", ") + "]" }
 }
 
 fn candidates(st: St, t: Ty) -> Array[String] {
@@ -3275,14 +3453,14 @@ fn candidates(st: St, t: Ty) -> Array[String] {
     Ty.TyParam(n) => {
       for b in st.bounds { if b.param.text == n { names = names.push(resolve.canonical(st.g, st.m, resolve.head(b.bound))) } }
     },
-    _ => return resolve.interfaces(st.g, trait_owner(t)),
+    _ => return resolve.interfaces(st.g, types.constructor(t)),
   }
   let mut index = 0
   while index < names.len() {
     if ["Ord", "Hash"].contains(names[index]) && !names.contains("Eq") { names = names.push("Eq") }
     for (home, tr) in resolve.traits(st.g, names[index]) {
       for parent in tr.supers {
-        let q = resolve.canonical(st.g, home, parent.text)
+        let q = resolve.canonical(st.g, home, resolve.head(parent))
         if !names.contains(q) { names = names.push(q) }
       }
     }
@@ -3291,11 +3469,39 @@ fn candidates(st: St, t: Ty) -> Array[String] {
   names
 }
 
+// The instances of traits that the bounds of a type parameter or the trait of
+// an object give a value, with the type arguments of each (ADR 0395).
+fn instances(st: St, t: Ty) -> Array[(String, Array[Ty])] {
+  let n = match t {
+    Ty.TyDyn(r) => return resolve.ancestry(st.g, r.name, r.args, t),
+    Ty.TyParam(n) => n,
+    _ => return [],
+  }
+  // A default body checked for one instance names its trait without arguments.
+  if let Some((name, values, receiver)) = st.within {
+    if receiver == t {
+      return resolve.ancestry(st.g, name, values, t)
+    }
+  }
+  let mut out: Array[(String, Array[Ty])] = []
+  for b in st.bounds {
+    if b.param.text != n { continue }
+    let args = resolve.arguments(b.bound).iter().map(fn(a: TypeExpr) { resolve.lower(st.g, st.m, st.generics, a).unwrap_or(Ty.TyOther("?")) }).collect()
+    for found in resolve.ancestry(st.g, resolve.canonical(st.g, st.m, resolve.head(b.bound)), args, t) { if !out.contains(found) { out = out.push(found) } }
+  }
+  out
+}
+
+// Whether an object of `have` has a table for the trait of `need` (ADR 0322).
+fn projects(st: St, have: types.TraitRef, need: types.TraitRef) -> Bool { instances(st, Ty.TyDyn(have)).contains((need.name, need.args)) }
+
 // The element or key type that a generic method constrains (ADR 0359).
 // Later uses can still determine it, so `finish_checked` checks it.
 fn require_item(st: St, n: Name, t: Ty, signature: Ty) -> St {
+  let key = match signature { Ty.TyFn(ps, _, _) if !ps.is_empty() => match ps[ps.len() - 1] { Ty.TyFn(_, k, _) => Some(k), _ => None }, _ => None }
   let required = match (t, n.text, signature) {
-    (Ty.TyArray(item), "sorted_desc", _) => Some((item, "Order")),
+    (Ty.TyArray(item), "sorted_desc" | "top_k" | "bottom_k" | "binary_search", _) | (Ty.TyIter(item), "top_k" | "bottom_k", _) => Some((item, "Order:" + n.text)),
+    (Ty.TyArray(_), "sort_by_key" | "top_k_by_key" | "bottom_k_by_key" | "binary_search_by_key", _) | (Ty.TyIter(_), "min_by_key" | "max_by_key" | "top_k_by_key" | "bottom_k_by_key", _) => key.map(fn(k: Ty) { (k, "Order:" + n.text) }),
     (Ty.TyArray(item), "sorted", _) | (Ty.TyArray(item), "is_sorted", _) | (Ty.TyIter(item), "min", _) | (Ty.TyIter(item), "max", _) => Some((item, "Bound")),
     (_, "group_by", Ty.TyFn(_, Ty.TyMap(key, _), _)) | (_, "to_map", Ty.TyFn(_, Ty.TyMap(key, _), _)) => Some((key, "Hash")),
     _ => None,
@@ -3344,11 +3550,11 @@ fn check_key(st: St, site: Span, t: Ty, kind: String) -> Result[Unit, Problem] {
     }
     return Err(fail(st, site, "SHK-T002", "expected a unit-only enum, found " + types.show(t)))
   }
-  if kind == "Order" {
-    if sortable(st, t) {
+  if let Some(method) = kind.strip_prefix("Order:") {
+    if sortable(st, t) || t == Ty.TyNever {
       return Ok(())
     }
-    return Err(fail(st, site, "SHK-T001", types.show(t) + " does not implement Ord, which 'sorted_desc' needs to compare its elements"))
+    return Err(fail(st, site, "SHK-T001", types.show(t) + " does not implement Ord, which '" + method + "' needs to compare its elements"))
   }
   // The method table already required a type with an `Ord` impl. Report the
   // bounds of that impl that its type arguments do not satisfy.
@@ -3469,31 +3675,16 @@ fn provided(st: St, t: Ty, name: String) -> Option[Ty] {
 }
 
 fn implemented(st: St, t: Ty, name: String) -> Bool {
-  if provides(st, t, name) {
-    let q = trait_owner(t)
-    let args = types.parts(t)
-    let nominal = match t { Ty.TyNamed(_, _) => true, _ => false }
-    if nominal || !args.is_empty() {
-      for (m, i) in resolve.implementing(st.g, q, name) {
-        // Each recursive obligation is on a strictly smaller type argument.
-        let mut satisfied = true
-        for b in all_bounds(i.generics, i.bounds) {
-          for j in 0..<i.generics.len() {
-            if i.generics[j].name.text != b.param.text { continue }
-            if j >= args.len() || !implemented(st, args[j], resolve.canonical(st.g, m, resolve.head(b.bound))) {
-              satisfied = false
-              break
-            }
-          }
-          if !satisfied { break }
-        }
-        if satisfied {
-          return true
-        }
-      }
-      return false
+  let generic = match t { Ty.TyDyn(_) | Ty.TyParam(_) => true, _ => false }
+  if generic {
+    if candidates(st, t).contains(name) {
+      return true
     }
-    return true
+  } else {
+    let found = resolve.choices(st.g, t, name)
+    if !found.is_empty() {
+      return found.iter().any(fn(c: resolve.Choice) { satisfied(st, c) })
+    }
   }
   if !resolve.traits(st.g, name).is_empty() {
     return false
@@ -3539,18 +3730,11 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
   }
 }
 
-fn method_signature(st: St, home: Int, tr: ast.Trait, req: ast.Prototype, t: Ty, skip: Int, n: Name, explicit: Option[Array[TypeExpr]]) -> Out {
+fn method_signature(st: St, home: Int, tr: ast.Trait, req: ast.Prototype, t: Ty, chosen: Option[Array[Ty]], skip: Int, n: Name, explicit: Option[Array[TypeExpr]]) -> Out {
   let mut st = st
   let names = ["Self"].concat(resolve.generic_names(tr.generics)).concat(resolve.generic_names(req.generics))
-  let mut values = [t]
-  for b in st.bounds {
-    if t != Ty.TyParam(b.param.text) || resolve.canonical(st.g, st.m, resolve.head(b.bound)) != st.g.modules[home].prefix + tr.name.text { continue }
-    for arg in resolve.arguments(b.bound) {
-      if values.len() > tr.generics.len() { break }
-      values = values.push(resolve.lower(st.g, st.m, st.generics, arg)?)
-    }
-    break
-  }
+  let given = bound_arguments(st, t, st.g.modules[home].prefix + tr.name.text, chosen)
+  let mut values = [t].concat(given[0..<given.len().min(tr.generics.len())])
   while values.len() < names.len() {
     let (next, v) = fresh(st)
     st = next
@@ -3566,21 +3750,22 @@ fn method_signature(st: St, home: Int, tr: ast.Trait, req: ast.Prototype, t: Ty,
   }
   if types.has_applied_row(whole) {
     let mut bounds = [("Self", st.g.modules[home].prefix + tr.name.text)]
-    for parent in tr.supers { bounds = bounds.push(("Self", resolve.canonical(st.g, home, parent.text))) }
+    for parent in tr.supers { bounds = bounds.push(("Self", resolve.canonical(st.g, home, resolve.head(parent)))) }
     for b in bounds_of(req) { bounds = bounds.push((b.param.text, resolve.canonical(st.g, home, resolve.head(b.bound)))) }
     // The receiver tells `Self` and the parameters of the trait.
     let first = tr.generics.len() + 1
-    let at = n.span
     if let Some(written) = explicit {
       if written.len() != req.generics.len() {
-        return Err(type_argument_count(st, at, "method '" + n.text + "'", req.generics.len(), written.len()))
+        return Err(type_argument_count(st, n.span, "method '" + n.text + "'", req.generics.len(), written.len()))
       }
-      for (i, given) in written_lowered(st, n.text, written)?.iter().enumerate() { values[first + i] = given }
+      for (i, given) in lower_arguments(st, n.text, written, resolve.generic_names(req.generics))?.iter().enumerate() { values[first + i] = given }
     }
-    st = St { named: named(st, whole, names[first..<names.len()], values[first..<values.len()], at), ..st }
-    let (next, signature) = row_instance(st, whole, names, values, bounds, at)
+    st = demand(st, n.span, home, resolve.declared_bounds(req.generics, req.bounds), names, values, true)
+    st = St { named: named(st, whole, names[first..<names.len()], values[first..<values.len()], n.span), ..st }
+    let (next, signature) = row_instance(st, whole, names, values, bounds, n.span)
     return Ok((settle(next)?, signature))
   }
+  st = demand(st, n.span, home, resolve.declared_bounds(req.generics, req.bounds), names, values, true)
   let mut ps: Array[Ty] = []
   for param in req.params[skip..<req.params.len()] {
     let annotation = param.annotation.unwrap()
@@ -3614,23 +3799,84 @@ fn effectful(t: TypeExpr) -> Bool {
 fn effect_arguments(st: St, n: Name, sig: FnSig, explicit: Option[Array[TypeExpr]]) -> Result[Array[Option[Ty]], Problem] {
   match explicit {
     Some(written) if types.has_applied_row(Ty.TyFn(sig.params, sig.result, sig.row)) => {
-      let own = sig.function.signature.generics.iter().filter(fn(p: ast.TypeParam) { p.name.text != "Self" }).map(fn(p: ast.TypeParam) { p.name.text }).collect()
+      let own = sig.function.signature.generics.iter().filter(fn(p: ast.TypeParam) { p.name.text != "Self" }).collect()
+      let own = resolve.generic_names(own)
       let first = sig.generics.len() - written.len()
       if first < 0 || !sig.generics[first..<sig.generics.len()].iter().all(fn(g: String) { own.contains(g) }) {
         return Err(fail(st, n.span, "SHK-T002", "method '" + n.text + "' does not take " + written.len().to_string() + " type argument(s) of its own; write all of them, or none to infer them"))
       }
       let mut out: Array[Option[Ty]] = []
       for _ in 0..<first { out = out.push(None) }
-      for t in written_lowered(st, n.text, written)? { out = out.push(Some(t)) }
+      for t in lower_arguments(st, n.text, written, sig.generics[first..<sig.generics.len()])? { out = out.push(Some(t)) }
       Ok(out)
     },
     _ => Ok([]),
   }
 }
 
+// The type arguments that a bound of the type parameter gives the trait. Two
+// bounds can name two instances: `chosen` tells which one a call means.
+fn bound_arguments(st: St, t: Ty, interface: String, chosen: Option[Array[Ty]]) -> Array[Ty] {
+  for (name, given) in instances(st, t) {
+    if name == interface && !given.is_empty() && (chosen == None || chosen == Some(given)) {
+      return given
+    }
+  }
+  own_arguments(st, t, interface)
+}
+
+// An object, or a parameter bounded by a subtrait, can have two instances of
+// one supertrait. A call must tell which one it means (ADR 0395).
+fn several(st: St, n: Name, t: Ty, interface: String) -> Option[Problem] {
+  let found = instances(st, t).iter().filter(fn(i: (String, Array[Ty])) { i.0 == interface && !i.1.is_empty() }).collect()
+  if found.len() < 2 {
+    return None
+  }
+  // The expected type selects between bounds that the source writes (ADR 0161).
+  if let Ty.TyParam(p) = t {
+    let written = st.bounds.iter().filter(fn(b: ast.WhereBound) { !b.inherited && b.param.text == p && resolve.canonical(st.g, st.m, resolve.head(b.bound)) == interface }).map(fn(b: ast.WhereBound) {
+      resolve.arguments(b.bound).iter().map(fn(a: TypeExpr) { resolve.lower(st.g, st.m, st.generics, a).unwrap_or(Ty.TyOther("?")) }).collect()
+    }).collect()
+    if found.iter().all(fn(i: (String, Array[Ty])) { written.contains(i.1) }) {
+      return None
+    }
+  }
+  let labels = found.iter().map(fn(i: (String, Array[Ty])) { shown_trait(i.0, i.1) }).collect().sorted()
+  let calls = labels.iter().map(fn(label: String) { label + "." + n.text + "(x)" }).collect().join(" or ")
+  Some(fail(st, n.span, "SHK-T007", format("ambiguous method '{}' on {}: {} each declare it; call it as {} (ADR 0395)", n.text, types.show(t), labels.join(" and "), calls)))
+}
+
+// `Pick[Bool].code(x)` where `x` has no such instance of the trait.
+fn no_instance(st: St, e: Expr, n: Name, t: Ty, name: String, chosen: Array[Ty]) -> Problem {
+  let label = shown_trait(name, chosen)
+  let known = st.g.impls.entries().any(fn(e: (String, Array[resolve.ImplInfo])) {
+    e.1.iter().any(fn(info: resolve.ImplInfo) { info.interface == name && types.overlapping(info.arguments, info.generics, chosen, []) })
+  })
+  if known { fail(st, n.span, "SHK-T007", format("{0} does not implement {1}, so {1}.{2} does not apply to it", types.show(t), label, n.text)) } else {
+    let head = st.arena[e.children[0]]
+    fail(st, if head.children.len() == 2 { st.arena[head.children[1]].span } else { n.span }, "SHK-T007", "no type implements " + label)
+  }
+}
+
+// The type arguments of the instance whose default body is checked.
+fn own_arguments(st: St, t: Ty, interface: String) -> Array[Ty] {
+  match st.within {
+    Some((name, values, receiver)) if name == interface && receiver == t => values,
+    _ => [],
+  }
+}
+
+// The trait whose default body is checked for the type `t`, if it declares
+// the method.
+fn own_trait(st: St, t: Ty, member: String) -> Option[String] {
+  let (name, _, receiver) = st.within?
+  let declares = resolve.traits(st.g, name).iter().any(fn(e: (Int, ast.Trait)) { e.1.methods.iter().any(fn(r: ast.Prototype) { r.name.text == member && !r.params.is_empty() }) })
+  if receiver == t && declares { Some(name) } else { None }
+}
+
 fn matches_generic(t: Ty) -> Bool { match t { Ty.TyParam(_) | Ty.TyDyn(_) => true, _ => false } }
 
-fn trait_method(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], wanted: Option[String], chosen: Option[Ty], explicit: Option[Array[TypeExpr]], hint: Option[Ty]) -> Result[Option[(St, Ty)], Problem] {
+fn trait_method(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], wanted: Option[String], chosen: Option[Array[Ty]], explicit: Option[Array[TypeExpr]], hint: Option[Ty]) -> Result[Option[(St, Ty)], Problem] {
   let receiver = Some(st.arena[e.children[if wanted == None { 0 } else { 1 }]].span)
   let mut matches: Array[String] = []
   for (home, tr) in resolve.declaring(st.g, n.text) {
@@ -3641,6 +3887,9 @@ fn trait_method(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], wanted: Optio
     return Ok(None)
   }
   matches = matches.sorted()
+  if wanted == None {
+    if let Some(own) = own_trait(st, t, n.text) { if matches.contains(own) { matches = [own] } }
+  }
   if matches.len() > 1 {
     return Err(fail(st, n.span, "SHK-T007", format("ambiguous method '{0}' on {1}: {2} and {3} each declare it; call it as {2}.{0}(x) or {3}.{0}(x) (ADR 0160)", n.text, types.show(t), matches[0], matches[1])))
   }
@@ -3650,85 +3899,133 @@ fn trait_method(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], wanted: Optio
     for req in tr.methods {
       if req.name.text != n.text || req.params.is_empty() { continue }
       let mut st = st
-      if !matches_generic(t) {
-        let owner = trait_owner(t)
-        let table = st.g.methods.get(owner).unwrap_or(Map.new())
-        let mut variants: Array[(String, FnSig)] = []
-        let mut fitting: Array[(String, FnSig)] = []
-        let mut results: Set[String] = Set.new()
-        for (m, i) in resolve.implementing(st.g, owner, name) {
-          if owner == types.TUPLE && i.generics.len() != types.parts(t).len() { continue }
-          let key = resolve.member_key(st.g, m, i, n.text)
-          let candidate = match table.get(key) { Some(sig) => sig, None => continue }
-          let mut labels: Array[String] = []
-          for a in resolve.arguments(i.interface.unwrap()) { labels = labels.push(types.show(resolve.lower(st.g, m, resolve.generic_names(i.generics), a)?)) }
-          let label = if labels.is_empty() { name } else { name + "[" + labels.join(", ") + "]" }
-          variants = variants.push((label, candidate))
-          results = results.insert(types.show(candidate.result))
-          // `Conv[Int].conv(x)` names the instance.
-          let fits = match chosen { Some(a) => label == name + "[" + types.show(a) + "]", None => hint == Some(candidate.result) }
-          if fits { fitting = fitting.push((label, candidate)) }
+      if matches_generic(t) {
+        let given = bound_arguments(st, t, name, chosen)
+        if let Some(a) = chosen {
+          if given != a {
+            return Err(no_instance(st, e, n, t, name, a))
+          }
+        } else if let Some(p) = several(st, n, t, name) {
+          return Err(p)
         }
-        if fitting.len() == 1 { variants = fitting }
+        st = uses_trait(st, n.span, None, name, given, t)
+      } else {
+        // `Conv[Int].conv(x)` names the instance. Whatever remains open of an
+        // instance can still become the one named.
+        let mut picks = applicable(st, t, name)
+        if let Some(a) = chosen {
+          picks = picks.iter().filter(fn(c: resolve.Choice) { if c.open { types.overlapping(c.info.arguments, c.info.generics, a, []) } else { resolve.trait_arguments(c) == a } }).collect()
+          if picks.is_empty() {
+            return Err(no_instance(st, e, n, t, name, a))
+          }
+        } else if picks.len() > 1 {
+          let given = own_arguments(st, t, name)
+          let own = picks.iter().filter(fn(c: resolve.Choice) { !given.is_empty() && resolve.trait_arguments(c) == given }).collect()
+          if own.len() == 1 { picks = own }
+        }
+        // An impl whose bounds the type does not meet is no candidate beside
+        // one that applies. Alone, it is what `owed` reports.
+        if picks.len() > 1 {
+          let left = picks.iter().filter(fn(c: resolve.Choice) { possible(st, c) }).collect()
+          if !left.is_empty() { picks = left }
+        }
+        let body = tr.defaults.iter().find(fn(d: ast.Function) { d.signature.name.text == n.text })
+        let names = resolve.generic_names(tr.generics)
+        // Each instance with the method of its impl, or the default it inherits.
+        let mut variants: Array[(String, Option[FnSig], Ty, resolve.Choice)] = []
+        for c in picks {
+          let values = resolve.trait_arguments(c)
+          let own = resolve.method_of(st.g, c.info, n.text)
+          let result = match (own, body) {
+            (Some(sig), _) => types.substitute(sig.result, c.info.generics, c.values),
+            (None, Some(d)) if values.len() == names.len() => types.substitute(resolve.signature(st.g, home, name, names, d)?.result, names.push("Self"), values.push(t)),
+            _ => continue,
+          }
+          variants = variants.push((shown_trait(name, values), own, result, c))
+        }
+        if variants.len() > 1 && tr.generics.is_empty() {
+          let found = variants.iter().map(fn(v: (String, Option[FnSig], Ty, resolve.Choice)) { types.show(v.3.info.receiver) }).collect().sorted()
+          return Err(fail(st, n.span, "SHK-T007", format("ambiguous method '{}' on {}: the implementations of {} for {} all match; add a type annotation (ADR 0391)", n.text, types.show(t), name, found.join(" and "))))
+        }
         if variants.len() > 1 {
-          let labels = variants.iter().map(fn(v: (String, FnSig)) { v.0 }).collect().sorted()
+          let mut fitting = variants.iter().filter(fn(v: (String, Option[FnSig], Ty, resolve.Choice)) { hint == Some(v.2) }).collect()
+          if fitting.is_empty() && variants.iter().all(fn(v: (String, Option[FnSig], Ty, resolve.Choice)) { v.1 == None }) {
+            if let Some(expected) = hint { fitting = variants.iter().filter(fn(v: (String, Option[FnSig], Ty, resolve.Choice)) { try_unify(st, expected, v.2).1 }).collect() }
+          }
+          if fitting.len() == 1 { variants = fitting }
+        }
+        if variants.len() > 1 {
+          let labels = variants.iter().map(fn(v: (String, Option[FnSig], Ty, resolve.Choice)) { v.0 }).collect().sorted()
           let calls = labels.iter().map(fn(label: String) { label + "." + n.text + "(x)" }).collect().join(" or ")
+          let results = variants.iter().map(fn(v: (String, Option[FnSig], Ty, resolve.Choice)) { types.show(v.2) }).collect().unique()
           let annotate = if results.len() == variants.len() { " or annotate the expected result type" } else { "" }
           return Err(fail(st, n.span, "SHK-T007", format("ambiguous method '{}' on {}: {} each declare it; call it as {}{} (ADR 0160)", n.text, types.show(t), labels.join(" and "), calls, annotate)))
         }
-        let nominal = match t { Ty.TyNamed(q, _) => q != types.TUPLE, _ => false }
-        if wanted == None || nominal {
-          let decl = if variants.is_empty() { resolve.at(md.file, req.name.span) } else { variants[0].1.decl }
-          // The first inherited body retains its declaration. Later
-          // specializations have synthetic spans in the linked program.
-          if variants.is_empty() && !tr.generics.is_empty() && tr.defaults.iter().any(fn(d: ast.Function) { d.signature.name.text == n.text }) {
-            let mut first = true
-            for instance in resolve.specializations(st.g, home, tr.name.text) {
-              if resolve.head(instance.target) != owner { continue }
-              let mut values: Array[Ty] = []
-              for a in resolve.arguments(instance.interface.unwrap()) { values = values.push(resolve.lower(st.g, home, resolve.generic_names(instance.generics), a)?) }
-              if values.len() != tr.generics.len() { continue }
-              let names = resolve.generic_names(tr.generics)
-              let sig = resolve.signature(st.g, home, name, names, tr.defaults.iter().find(fn(d: ast.Function) { d.signature.name.text == n.text }).unwrap())?
-              let result = types.substitute(sig.result, names, values)
-              let selected = if chosen != None { Some(values[0]) == chosen } else { match hint {
-                Some(expected) => if wanted != None { values[0] == expected } else { try_unify(st, expected, result).1 },
-                None => true,
-              }
-              }
-              if selected {
-                let ps = sig.params[1..<sig.params.len()].iter().map(fn(p: Ty) { types.substitute(p, names, values) }).collect()
-                let next = if first { define(st, loc(st, n.span), decl) } else { st }
-                if types.has_applied_row(Ty.TyFn(sig.params, sig.result, sig.row)) {
-                  let mut given = effect_arguments(st, n, sig, explicit)?
-                  while given.len() < sig.generics.len() { given = given.push(None) }
-                  for i in 0..<values.len() { given[i] = Some(values[i]) }
-                  given[values.len()] = Some(t)
-                  let (next, signature) = instantiate_with(next, sig, given, n.span)
-                  if let Ty.TyFn(ps, result, row) = signature {
-                    return Ok(Some(bind_arguments(settle(next)?, e, n, home, req.params, receiver, Ty.TyFn(ps[1..<ps.len()], result, row), args, [])?))
-                  }
-                }
-                return Ok(Some(bind_arguments(next, e, n, home, req.params, receiver, Ty.TyFn(ps, result, types.substitute_row(sig.row, names, values)), args, [])?))
-              }
-              first = false
+        if variants.len() == 1 {
+          let (_, own, _, found) = variants[0]
+          let mut c = found
+          if c.open {
+            // The one impl determines what is still open of the receiver.
+            let mut values: Array[Ty] = []
+            for _ in c.info.generics {
+              let (next, v) = fresh(st)
+              st = next
+              values = values.push(v)
+            }
+            st = unify_at(st, types.substitute(c.info.receiver, c.info.generics, values), t, n.span)?
+            c = resolve.Choice { info: c.info, values, open: false }
+            if let Some(a) = chosen {
+              for (k, given) in resolve.trait_arguments(c).iter().enumerate() { st = unify_at(st, a[k], given, n.span)? }
             }
           }
-          st = define(st, loc(st, n.span), decl)
-        }
-        if !variants.is_empty() && !tr.generics.is_empty() {
-          let candidate = variants[0].1
-          let (next, signature) = instantiate_with(st, candidate, effect_arguments(st, n, candidate, explicit)?, n.span)
-          match signature {
-            Ty.TyFn(ps, result, row) if !ps.is_empty() => {
-              let next = unify_at(next, ps[0], t, n.span)?
-              return Ok(Some(bind_arguments(next, e, n, home, req.params, receiver, Ty.TyFn(ps[1..<ps.len()], result, row), args, [])?))
-            },
-            _ => (),
+          let nominal = match t { Ty.TyNamed(q, _) => q != types.TUPLE, _ => false }
+          // The first inherited body retains its declaration. Later
+          // specializations have synthetic spans in the linked program.
+          let first = tr.generics.is_empty() || applicable(st, t, name).iter().find(fn(it: resolve.Choice) { resolve.method_of(st.g, it.info, n.text) == None }).map(fn(it: resolve.Choice) { it.info.id == c.info.id }).unwrap_or(true)
+          if (wanted == None || nominal) && (own.is_some() || first) {
+            st = define(st, loc(st, n.span), match own { Some(sig) => sig.decl, None => resolve.at(md.file, req.name.span) })
+          }
+          st = owed(uses_trait(st, n.span, Some(c.info), name, resolve.trait_arguments(c), t), n.span, c, t)
+          if let Some(candidate) = own {
+            if !tr.generics.is_empty() {
+              let (next, signature, actuals) = instance(st, candidate, effect_arguments(st, n, candidate, explicit)?, n.span)
+              let next = promised(next, n.span, c, t, n.text, actuals)
+              if let Ty.TyFn(ps, result, row) = signature {
+                if !ps.is_empty() {
+                  let next = unify_at(next, ps[0], t, n.span)?
+                  return Ok(Some(bind_arguments(next, e, n, home, req.params, receiver, Ty.TyFn(ps[1..<ps.len()], result, row), args, [])?))
+                }
+              }
+            }
+          } else if !tr.generics.is_empty() {
+            let sig = resolve.signature(st.g, home, name, names, body.unwrap())?
+            let values = resolve.trait_arguments(c)
+            if types.has_applied_row(Ty.TyFn(sig.params, sig.result, sig.row)) {
+              let mut given = effect_arguments(st, n, sig, explicit)?
+              while given.len() < sig.generics.len() { given = given.push(None) }
+              for (k, value) in values.push(t).iter().enumerate() { given[k] = Some(value) }
+              let (next, signature, actuals) = instance(st, sig, given, n.span)
+              let next = promised(next, n.span, c, t, n.text, actuals)
+              if let Ty.TyFn(ps, result, row) = signature {
+                return Ok(Some(bind_arguments(settle(next)?, e, n, home, req.params, receiver, Ty.TyFn(ps[1..<ps.len()], result, row), args, [])?))
+              }
+            }
+            let mut all = values.push(t)
+            let mut actuals: Array[Ty] = []
+            for _ in req.generics {
+              let (next, v) = fresh(st)
+              st = next
+              actuals = actuals.push(v)
+            }
+            all = all.concat(actuals)
+            let known = names.push("Self").concat(resolve.generic_names(req.generics))
+            let ps = sig.params[1..<req.params.len()].iter().map(fn(p: Ty) { types.substitute(p, known, all) }).collect()
+            st = promised(st, n.span, c, t, n.text, actuals)
+            return Ok(Some(bind_arguments(st, e, n, home, req.params, receiver, Ty.TyFn(ps, types.substitute(sig.result, known, all), types.substitute_row(sig.row, known, all)), args, [])?))
           }
         }
       }
-      let (next, sig) = method_signature(st, home, tr, req, t, 1, n, explicit)?
+      let (next, sig) = method_signature(st, home, tr, req, t, chosen, 1, n, explicit)?
       return Ok(Some(bind_arguments(next, e, n, home, req.params, receiver, sig, args, [])?))
     }
   }
@@ -3758,13 +4055,15 @@ pub fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
   }
 }
 
+const STANDARD: Array[String] = ["Error", "Iterator", "IntoIterator", "Index"]
+
 // An inherent method, or the method of a standard trait, which no module
 // declares.
-fn standard_method(table: Map[String, FnSig], name: String) -> Option[FnSig] {
+fn standard_method(st: St, t: Ty, table: Map[String, FnSig], name: String) -> Option[FnSig] {
   if table.contains_key(name) {
     return table.get(name)
   }
-  ["Error", "Iterator", "IntoIterator", "Index"].iter().find_map(fn(t: String) { table.get(t + "@" + name) })
+  STANDARD.iter().find_map(fn(interface: String) { resolve.choices(st.g, t, interface).iter().find_map(fn(c: resolve.Choice) { resolve.method_of(st.g, c.info, name) }) })
 }
 
 fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int], hint: Option[Ty], explicit: Option[Array[TypeExpr]]) -> Out {
@@ -4017,7 +4316,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
     match explicit {
       Some(ts) if ts.len() == 1 => {
         arity(st, n, 0, args.len())?
-        let target = resolve.lower(st.g, st.m, st.generics, ts[0])?
+        let target = annotated(st, ts[0])?
         return Ok((st, Ty.TyResult(target, parse_error(st, target)?)))
       },
       _ => (),
@@ -4051,7 +4350,10 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
   }
   if n.text == "into" && args.is_empty() {
     match hint {
-      Some(target) if types.is_numeric(target) && types.is_numeric(t) || conversion(st, target, t, false) => return Ok((st, target)),
+      Some(target) if types.is_numeric(target) && types.is_numeric(t) => return Ok((st, target)),
+      Some(target) => if let Some(c) = conversion(st, target, t, false) {
+        return Ok((owed(st, n.span, c, target), target))
+      },
       _ => (),
     }
   }
@@ -4060,8 +4362,8 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       if types.is_numeric(target) && types.is_numeric(t) {
         return Ok((st, Ty.TyResult(target, Ty.TyString)))
       }
-      if conversion(st, target, t, true) {
-        return Ok((st, Ty.TyResult(target, projection(st, target, "TryFrom", "Error")?)))
+      if let Some(c) = conversion(st, target, t, true) {
+        return Ok((owed(st, n.span, c, target), Ty.TyResult(target, projection(st, target, "TryFrom", "Error")?)))
       }
     }
   }
@@ -4078,7 +4380,8 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
     return apply(st, n, types.function([t], if n.text == "cmp" { Ty.TyInt } else { t }), args, true)
   }
 
-  let inherent = match t { Ty.TyNamed(q, _) => st.g.methods.get(q).unwrap_or(Map.new()).contains_key(n.text), _ => false }
+  // A default body calls the methods of its own trait.
+  let inherent = own_trait(st, t, n.text) == None && match t { Ty.TyNamed(q, _) => st.g.methods.get(q).unwrap_or(Map.new()).contains_key(n.text), _ => false }
   // The text of a builtin value is the builtin one, unless a bound decides.
   let text = n.text == "to_string" && args.is_empty() && match t {
     Ty.TyParam(_) | Ty.TyDyn(_) | Ty.TyNever => false,
@@ -4100,23 +4403,28 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       _ => (),
     }
   }
-  if !inherent && n.text == "to_string" && args.is_empty() && t != Ty.TyNever && !types.has_var(t) && !resolve.stream_handle(trait_owner(t)) {
+  if !inherent && n.text == "to_string" && args.is_empty() && t != Ty.TyNever && !types.has_var(t) && !resolve.stream_handle(types.constructor(t)) {
     return Ok((st, Ty.TyString))
   }
   match t {
     Ty.TyNamed(record, _) => if record != types.TUPLE && record != "Soa" {
       match st.g.methods.get(record) {
-        Some(table) => match standard_method(table, n.text) {
+        Some(table) => match standard_method(st, t, table, n.text) {
           Some(sig) => {
             if sig.visibility == ast.Visibility.Package && st.g.modules[sig.home].package != st.g.modules[st.m].package {
               return Err(fail(st, n.span, "SHK-N004", "method '" + n.text + "' is private"))
             }
-            let st = define(st, loc(st, n.span), sig.decl)
-            let (st, values) = match explicit {
+            let mut st = define(st, loc(st, n.span), sig.decl)
+            for interface in STANDARD {
+              for c in resolve.choices(st.g, t, interface) {
+                if resolve.method_of(st.g, c.info, n.text) == Some(sig) { st = owed(st, n.span, c, t) }
+              }
+            }
+            let (next, values) = match explicit {
               Some(written) => (St { associated: st.associated.insert(resolve.packed(loc(st, n.span)), written), ..st }, method_type_arguments(st, n, sig, written)?),
               None => (st, []),
             }
-            let (st, signature, actuals) = instance(st, sig, values, n.span)
+            let (st, signature, actuals) = instance(next, sig, values, n.span)
             let (params, result, row) = match signature {
               Ty.TyFn(ps, r, row) => (ps, r, row),
               _ => ([], Ty.TyUnit, types.pure()),
@@ -4309,7 +4617,7 @@ fn index(st: St, base: Int, at: Int) -> Out {
       if !operator_impls(st, "[]", other)?.is_empty() {
         let (st, i) = expr(st, at)?
         return match trait_operand(st, "[]", other, i)? {
-          Some((rhs, output)) => Ok((unify_at(st, rhs, i, st.arena[at].span)?, output)),
+          Some((rhs, output, c)) => Ok((unify_at(owed(st, st.arena[base].span, c, other), rhs, i, st.arena[at].span)?, output)),
           None => Err(fail(st, st.arena[at].span, "SHK-T007", types.show(other) + " does not implement Index[" + types.show(res(st, i)) + "]")),
         }
       }
@@ -4441,6 +4749,7 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
   }
   if !negatable && provides(st, t, "Neg") {
     let result = projection(st, t, "Neg", "Output")?
+    let st = if matches_generic(t) { st } else { match applicable(st, t, "Neg").get(0) { Some(c) => owed(st, e.span, c, t), None => st } }
     let derived = !matches_generic(t) && result == Ty.TyProj(types.show(t), "Output")
     return Ok((witness(st, t, e.span.end), if derived { t } else { result }))
   }
@@ -4556,7 +4865,7 @@ fn task(st: St, v: Int) -> Out {
             if !types.is_empty_row(resolve.row_of(st.g, st.m, st.generics, row)?) {
               return Err(fail(st, worker.span, "SHK-E002", "a Task.all worker closure has no effects clause: the effects of the task it names count for the caller"))
             }
-            let param = match annotations[0] { Some(t) => resolve.lower(st.g, st.m, st.generics, t)?, None => item }
+            let param = match annotations[0] { Some(t) => annotated(st, t)?, None => item }
             let st = unify_at(st, item, param, names[0].span)?
             let base = depth(st)
             let closures = st.closures
@@ -4589,7 +4898,7 @@ fn task(st: St, v: Int) -> Out {
             let (inner, out) = task(inner, job)?
             let inner = handed(inner, job, out, from)
             let next = leave(St { closures, worker: outer, ..inner }, base)
-            let next = match result { Some(r) => unify_at(next, resolve.lower(next.g, next.m, next.generics, r)?, out, block_node.span)?, None => next }
+            let next = match result { Some(r) => unify_at(next, annotated(next, r)?, out, block_node.span)?, None => next }
             let ty = Ty.TyFn([item], out, Row { callback: true, ..types.pure() })
             return Ok((note(next, loc(next, worker.span), ty), Ty.TyArray(out)))
           },
@@ -4646,7 +4955,7 @@ fn task(st: St, v: Int) -> Out {
       let dot = n.text.find(".").unwrap_or(0)
       if dot > 0 && signatures.subscription(n.text[0..<dot], n.text[dot + 1..<n.text.len()]) {
         let (st, payload) = if written.is_empty() { fresh(st) } else if written.len() == 1 {
-          (st, resolve.lower(st.g, st.m, st.generics, written[0])?)
+          (st, annotated(st, written[0])?)
         } else {
           return Err(fail(st, n.span, "SHK-T002", "expected one payload type"))
         }
@@ -4680,7 +4989,7 @@ fn task(st: St, v: Int) -> Out {
       }
       if n.text.starts_with("Channel.") || n.text.starts_with("Atomic.") || n.text == "Mutex.new" {
         let (st, payload) = if written.len() == 1 && ["Channel.try_send", "Channel.try_recv", "Channel.len", "Channel.is_closed", "Channel.select_from", "Channel.new", "Channel.select", "Atomic.new", "Mutex.new"].contains(n.text) {
-          (st, resolve.lower(st.g, st.m, st.generics, written[0])?)
+          (st, annotated(st, written[0])?)
         } else if !written.is_empty() {
           return Err(fail(st, n.span, "SHK-T002", "unexpected type arguments for this host task"))
         }
@@ -4913,13 +5222,13 @@ fn join(st: St, a: Ty, b: Ty, s: Span) -> Out {
 // can be projected to (ADR 0322), whichever branch comes first.
 // TyNever when the branches need no projection.
 fn widest(st: St, ts: Array[Ty]) -> Ty {
-  let mut heads: Array[String] = []
-  let mut objects: Array[Ty] = []
+  let mut heads: Array[types.TraitRef] = []
+  let mut objects: Array[types.TraitRef] = []
   for t in ts {
     match res(st, t) {
       Ty.TyDyn(r) => {
-        if !heads.contains(r.name) { heads = heads.push(r.name) }
-        objects = objects.push(Ty.TyDyn(r))
+        if !heads.iter().any(fn(h: types.TraitRef) { h.name == r.name && h.args == r.args }) { heads = heads.push(r) }
+        objects = objects.push(r)
       },
       Ty.TyNever => (),
       _ => return Ty.TyNever,
@@ -4929,12 +5238,8 @@ fn widest(st: St, ts: Array[Ty]) -> Ty {
     return Ty.TyNever
   }
   for o in objects {
-    let head = match o {
-      Ty.TyDyn(r) => r.name,
-      _ => "",
-    }
-    if heads.iter().all(fn(h: String) { h == head || provides(st, types.dyn_trait(h, false, false), head) }) {
-      return o
+    if heads.iter().all(fn(h: types.TraitRef) { projects(st, h, o) }) {
+      return Ty.TyDyn(o)
     }
   }
   Ty.TyNever
@@ -5093,21 +5398,21 @@ fn lift(st: St, op: String, x: Ty, y: Ty, site: Span) -> Out {
 }
 
 // The operand and result types of every impl of the operator `op` for `lhs`.
-fn operator_impls(st: St, op: String, lhs: Ty) -> Result[Array[(Ty, Ty)], Problem] {
+fn operator_impls(st: St, op: String, lhs: Ty) -> Result[Array[(Ty, Ty, resolve.Choice)], Problem] {
   let interface = operator_name(op)
-  let mut found: Array[(Ty, Ty)] = []
+  let mut found: Array[(Ty, Ty, resolve.Choice)] = []
   if !st.g.has_impls || interface == "" {
     return Ok(found)
   }
-  for (home, i) in resolve.implementations(st.g, trait_owner(lhs), interface) {
-    let names = resolve.generic_names(i.generics)
-    let values = types.parts(lhs)
-    if names.len() != values.len() { continue }
-    let args = resolve.arguments(i.interface.unwrap())
-    let rhs = if args.is_empty() { lhs } else { types.substitute(resolve.lower(st.g, home, names, args[0])?, names, values) }
-    for (key, ty) in i.associated {
+  // Without an impl that applies, `owed` names the bound that fails.
+  let all = resolve.choices(st.g, lhs, interface)
+  let left = all.iter().filter(fn(c: resolve.Choice) { possible(st, c) }).collect()
+  for c in if left.is_empty() { all } else { left } {
+    let given = resolve.trait_arguments(c)
+    let rhs = if given.is_empty() { lhs } else { given[0] }
+    for (key, ty) in c.info.source.associated {
       if key.text == "Output" {
-        found = found.push((rhs, types.substitute(resolve.lower(st.g, home, names, ty)?, names, values)))
+        found = found.push((rhs, types.substitute(resolve.lower(st.g, c.info.id.home, c.info.generics, ty)?, c.info.generics, c.values), c))
         break
       }
     }
@@ -5127,9 +5432,9 @@ fn by_trait(t: Ty) -> Bool {
 // The operand and the result of `a op b` by an operator trait: the impl whose
 // operand is exactly `b`. The caller unifies, so that nothing else holds its
 // state (ADR 0366).
-fn trait_operand(st: St, op: String, a: Ty, b: Ty) -> Result[Option[(Ty, Ty)], Problem] {
+fn trait_operand(st: St, op: String, a: Ty, b: Ty) -> Result[Option[(Ty, Ty, resolve.Choice)], Problem] {
   let exact = res(st, b)
-  Ok(operator_impls(st, op, res(st, a))?.iter().find(fn(i: (Ty, Ty)) { exact == i.0 || types.has_var(b) }))
+  Ok(operator_impls(st, op, res(st, a))?.iter().find(fn(i: (Ty, Ty, resolve.Choice)) { exact == i.0 || types.has_var(b) }))
 }
 
 fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
@@ -5275,8 +5580,8 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
     (st, a, b)
   }
   let interface = operator_name(op)
-  if let Some((rhs, output)) = trait_operand(st, op, a, b)? {
-    return Ok((unify_at(st, rhs, b, st.arena[right].span)?, output))
+  if let Some((rhs, output, c)) = trait_operand(st, op, a, b)? {
+    return Ok((unify_at(owed(st, st.arena[left].span, c, a), rhs, b, st.arena[right].span)?, output))
   }
   let x = res(st, a)
   let y = res(st, b)
@@ -5340,6 +5645,9 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
     return Ok((witness(st, t, st.arena[right].span.end), result))
   }
   let mut st = st
+  if ["<", "<=", ">", ">="].contains(op) && !comparable(t) && provides(st, t, "Ord") {
+    for c in applicable(st, t, "Ord") { st = owed(st, st.arena[left].span, c, t) }
+  }
   let result = match op {
     "==" | "!=" => {
       st.comparisons = st.comparisons.push((st.arena[left].span, t))
@@ -5536,20 +5844,10 @@ fn for_loop(st: St, c: Array[Int], spec: ast.LoopSpec, s: Span) -> Out {
   Ok((st, if source == Ty.TyNever { Ty.TyNever } else { Ty.TyUnit }))
 }
 
-fn conversion(st: St, target: Ty, source: Ty, fallible: Bool) -> Bool {
+fn conversion(st: St, target: Ty, source: Ty, fallible: Bool) -> Option[resolve.Choice] {
   let name = if fallible { "TryFrom" } else { "From" }
-  for (home, i) in resolve.implementations(st.g, types.show(res(st, target)), name) {
-    match i.interface {
-      Some(t) => match t.kind {
-        TypeKind.Named(_, args) if args.len() == 1 => if resolve.canonical(st.g, home, resolve.head(args[0])) == types.show(res(st, source)) {
-          return true
-        },
-        _ => (),
-      },
-      None => (),
-    }
-  }
-  false
+  let given = [res(st, source)]
+  resolve.choices(st.g, res(st, target), name).iter().find(fn(c: resolve.Choice) { resolve.trait_arguments(c) == given })
 }
 
 // Optional access skips the synthetic Try span. Ordinary propagation
@@ -5602,7 +5900,7 @@ fn unwrap_try(st: St, t: Ty, s: Span) -> Out {
   match (t, st.result) {
     (Ty.TyOption(inner), Ty.TyOption(_)) => Ok((st, inner)),
     (Ty.TyResult(inner, err), Ty.TyResult(_, outer)) => {
-      let st = if conversion(st, outer, err, false) { st } else { unify_at(st, outer, err, s)? }
+      let st = match conversion(st, outer, err, false) { Some(c) => owed(st, s, c, outer), None => unify_at(st, outer, err, s)? }
       Ok((st, inner))
     },
     _ => Err(fail(st, s, "SHK-T005", "'?' requires matching Option or Result types in a function body")),
@@ -5636,7 +5934,7 @@ fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeEx
   for i in 0..<names.len() {
     if names[i].text != "_" { seen = resolve.unique(seen, names[i].text, loc(st, names[i].span))? }
     let t = match annotations[i] {
-      Some(a) => resolve.lower(st.g, st.m, st.generics, a)?,
+      Some(a) => annotated(st, a)?,
       None => match context {
         Some((expected, _)) => expected[i],
         None => return Err(fail(st, names[i].span, "SHK-T003", format("cannot infer the type of closure parameter '{0}': nothing here expects a function type; annotate it, as in fn({0}: Int) {{ ... }}, or give the binding a function type, as in let f: fn(Int) -> Int = fn({0}) {{ ... }}", names[i].text))),
@@ -5646,7 +5944,7 @@ fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeEx
     params = params.push(t)
   }
   let (st, expected) = match result {
-    Some(a) => (st, resolve.lower(st.g, st.m, st.generics, a)?),
+    Some(a) => (st, annotated(st, a)?),
     None => match context {
       Some((_, r)) => (st, r),
       None => fresh(st),
@@ -5803,7 +6101,7 @@ fn record(st: St, e: Expr, form: ast.RecordKind, args: Array[TypeExpr], n: Name,
   let (st, owner) = if args.is_empty() {
     record_instance(st, q)
   } else {
-    (st, resolve.lower(st.g, st.m, st.generics, TypeExpr { span: n.span, kind: TypeKind.Named(n, args) })?)
+    (st, annotated(st, TypeExpr { span: n.span, kind: TypeKind.Named(n, args) })?)
   }
   let mut st = st
   if let Ty.TyNamed(_, actual) = owner {
@@ -6238,7 +6536,7 @@ fn statement(st: St, id: Int, stmt: Statement) -> Out {
           Syntax.Annotation(t) => t,
           _ => return Err(fail(st, e.span, "SHK-X000", "unexpected let")),
         }
-        let expected = resolve.lower(st.g, st.m, st.generics, annotation)?
+        let expected = annotated(st, annotation)?
         let (st, actual) = expect(st, c[1], expected)?
         return Ok((bind(st, n, expected, mutable), actual))
       }
@@ -6252,7 +6550,7 @@ fn statement(st: St, id: Int, stmt: Statement) -> Out {
           Syntax.Annotation(t) => t,
           _ => return Err(fail(st, e.span, "SHK-X000", "unexpected let")),
         }
-        let expected = resolve.lower(st.g, st.m, st.generics, annotation)?
+        let expected = annotated(st, annotation)?
         expect(st, value, expected)?
       } else {
         expr(st, value)?
@@ -6446,8 +6744,8 @@ fn assign(st: St, e: Expr, op: String) -> Out {
       return Ok((st, b))
     }
     return match trait_operand(st, op.replace("=", ""), resolved, b)? {
-      Some((rhs, result)) => {
-        let st = unify_at(st, rhs, b, st.arena[id].span)?
+      Some((rhs, result, c)) => {
+        let st = unify_at(owed(st, target.span, c, resolved), rhs, b, st.arena[id].span)?
         let st = unify_at(st, resolved, result, st.arena[id].span)?
         Ok((witness(st, resolved, st.arena[id].span.end), if diverges { Ty.TyNever } else { res(st, b) }))
       },
@@ -6530,7 +6828,7 @@ fn block(st: St, c: Array[Int], hint: Option[Ty], s: Span) -> Out {
       // Concrete values enter the object at the tail expression. A
       // mismatch between two object types belongs to the whole block.
       let site = match (res(st, result), tail) {
-        (Ty.TyDyn(other), _) if other.name == target.name || !provides(st, types.dyn_trait(other.name, false, false), target.name) => s,
+        (Ty.TyDyn(other), _) if other.name == target.name && other.args == target.args || !projects(st, other, target) => s,
         (_, Some(id)) => st.arena[id].span,
         _ => s,
       }
@@ -6712,6 +7010,25 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
     }
     for key in params_of(t) { st = witness(st, Ty.TyParam(key), n.span.end) }
   }
+  for (at, data, name, args) in st.demands {
+    let t = res(st, data)
+    if types.has_var(t) || fixed_operator(t, name) { continue }
+    let given = args.iter().map(fn(a: Ty) { res(st, a) }).collect()
+    if !meets(st, t, name, given) {
+      return Err(fail(st, at, "SHK-T007", types.show(t) + " does not implement " + shown_trait(name, given)))
+    }
+  }
+  for u in st.uses {
+    let receiver = res(st, u.receiver)
+    let mut arguments = u.arguments.iter().map(fn(t: Ty) { res(st, t) }).collect()
+    let mut values: Array[Ty] = []
+    if let Some(info) = u.info {
+      let env = match types.matched(info.receiver, info.generics, receiver, Map.new()) { Some((env, false)) => env, _ => continue }
+      values = info.generics.iter().map(fn(name: String) { env.get(name).unwrap_or(Ty.TyUnit) }).collect()
+      arguments = info.arguments.iter().map(fn(t: Ty) { types.substitute(t, info.generics, values) }).collect()
+    }
+    st.selections = st.selections.insert(resolve.packed(u.at), (u.at, resolve.Selection { id: u.info.map(fn(info: resolve.ImplInfo) { info.id }), interface: u.interface, arguments, receiver, values }))
+  }
   if !st.affine.affine.is_empty() {
     moves.signature(st.affine, sig)?
     for (at, t) in st.copied { moves.copyable(st.affine, loc(st, at), res(st, t), "generic function arguments must be copyable")? }
@@ -6733,7 +7050,7 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
   for h in st.holes {
     all_holes = all_holes.push(Hole { ty: res(st, h.ty), ..h })
   }
-  Ok(St { types: types_out, all_holes, holes: [], discards: [], keys: [], comparisons: [], pending: [], copied: [], const_args: [], methods: [], messages: [], named: [], ..st })
+  Ok(St { types: types_out, all_holes, holes: [], discards: [], keys: [], comparisons: [], uses: [], demands: [], pending: [], copied: [], const_args: [], methods: [], messages: [], named: [], ..st })
 }
 
 // Discarded values of expressions without effects (ADR 0122, SHK-T015).
@@ -6969,14 +7286,207 @@ fn c_signature(sig: FnSig) -> Bool {
   true
 }
 
+// The arguments that a bound or an impl gives a trait must meet the bounds of
+// the trait's own type parameters (ADR 0391).
+fn trait_parameters(st: St, written: TypeExpr) -> Result[Unit, Problem] {
+  let name = resolve.canonical(st.g, st.m, resolve.head(written))
+  let args = resolve.arguments(written)
+  if args.is_empty() {
+    return Ok(())
+  }
+  let mut values: Array[Ty] = []
+  if resolve.traits(st.g, name).iter().any(fn(e: (Int, ast.Trait)) { has_bounds(e.1.generics) }) {
+    for a in args { values = values.push(annotated(st, a)?) }
+  } else {
+    for a in args { objects(st, a)? }
+    return Ok(())
+  }
+  instance_bounds(st, name, values, args.iter().map(fn(a: TypeExpr) { a.span }).collect())
+}
+
+// `at` holds the place of each argument.
+fn instance_bounds(st: St, name: String, values: Array[Ty], at: Array[Span]) -> Result[Unit, Problem] {
+  for (home, tr) in resolve.traits(st.g, name) {
+    let names = resolve.generic_names(tr.generics)
+    if names.len() != values.len() { continue }
+    for (i, p) in tr.generics.iter().enumerate() {
+      for b in p.bounds {
+        let bound = resolve.canonical(st.g, home, resolve.head(b))
+        let mut given: Array[Ty] = []
+        for a in resolve.arguments(b) { given = given.push(types.substitute(resolve.lower(st.g, home, names, a)?, names, values)) }
+        if !fixed_operator(values[i], bound) && !meets(st, values[i], bound, given) {
+          return Err(fail(st, at[i], "SHK-T007", types.show(values[i]) + " does not implement " + shown_trait(bound, given) + ", which " + shown_trait(name, []) + " requires of its type parameter " + p.name.text + " (ADR 0391)"))
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+// A written type of the checked declaration or body, whose objects meet what
+// their traits require.
+fn annotated(st: St, t: TypeExpr) -> Result[Ty, Problem] {
+  let out = resolve.lower(st.g, st.m, st.generics, t)?
+  objects(st, t)?
+  Ok(out)
+}
+
+// The arguments of each `dyn Trait[..]` in a written type must meet the bounds
+// of the trait and of its supertraits, whether or not a value has the type
+// (ADR 0395).
+fn objects(st: St, t: TypeExpr) -> Result[Unit, Problem] {
+  match t.kind {
+    TypeKind.Named(_, args) | TypeKind.Tuple(args) => {
+      for a in args { objects(st, a)? }
+    },
+    TypeKind.Function(args, result, row, _) => {
+      for a in args.concat(row.arguments.flatten()) { objects(st, a)? }
+      objects(st, result)?
+    },
+    TypeKind.Dyn(bounds) => {
+      for a in resolve.arguments(bounds[0]) { objects(st, a)? }
+      let object = resolve.lower(st.g, st.m, st.generics, t)?
+      // An instance of a trait closes the parameters of the trait, but not
+      // those of one of its methods.
+      let own = resolve.generic_names(st.parameters)
+      if let Some(i) = own.index_of("Self") {
+        let method = own[i + 1..<own.len()]
+        if !types.closed(object, st.generics.iter().filter(fn(n: String) { !method.contains(n) }).collect()) {
+          return Err(fail(st, bounds[0].span, "SHK-T007", "method '" + st.caller + "' names an object with its own type parameter, which no instance of the trait closes (ADR 0395)"))
+        }
+      }
+      object_bounds(st, object, bounds[0].span)?
+    },
+    TypeKind.Const(_) | TypeKind.Projection(_, _) => (),
+  }
+  Ok(())
+}
+
+// The supertraits of an object can name further objects once its arguments
+// replace their parameters. Each of them meets the same bounds.
+fn object_bounds(st: St, object: Ty, at: Span) -> Result[Unit, Problem] {
+  let mut pending = outer_objects(object)
+  let mut seen: Set[String] = Set.new()
+  let mut i = 0
+  while i < pending.len() {
+    let r = pending[i]
+    i += 1
+    let key = types.instance_key(r.name, r.args)
+    if seen.contains(key) { continue }
+    if seen.len() >= ast.INSTANCES || types.weight(Ty.TyDyn(r), ast.WEIGHT) <= 0 {
+      return Err(fail(st, at, "SHK-B001", types.endless(r.name)))
+    }
+    seen = seen.insert(key)
+    for (name, values) in instances(st, Ty.TyDyn(r)) {
+      if values.is_empty() { continue }
+      instance_bounds(st, name, values, values.iter().map(fn(_: Ty) { at }).collect())?
+      for v in values { pending = pending.concat(outer_objects(v)) }
+    }
+  }
+  Ok(())
+}
+
+// The objects in a type, without those in the arguments of another.
+fn outer_objects(t: Ty) -> Array[types.TraitRef] {
+  if let Ty.TyDyn(r) = t {
+    return [r]
+  }
+  let mut out: Array[types.TraitRef] = []
+  for part in types.parts(t).concat(types.row_arguments(t)) { out = out.concat(outer_objects(part)) }
+  out
+}
+
+fn prototype_objects(st: St, f: ast.Prototype) -> Result[Unit, Problem] {
+  for p in f.params { if let Some(t) = p.annotation { objects(st, t)? } }
+  for t in f.effect_row.arguments.flatten() { objects(st, t)? }
+  match f.result { Some(t) => objects(st, t), None => Ok(()) }
+}
+
+// The objects in the declarations of a module other than its functions, which
+// `function` checks with their bounds.
+fn declared_objects(st: St) -> Result[Unit, Problem] {
+  let p = st.g.modules[st.m].program
+  let st = St { parameters: [], ..st }
+  for a in p.aliases { objects(St { generics: resolve.generic_names(a.generics), bounds: [], ..st }, a.target)? }
+  for c in p.consts { objects(St { generics: [], bounds: [], ..st }, c.ty)? }
+  for op in p.operations { prototype_objects(St { generics: [], bounds: [], ..st }, op)? }
+  for e in p.groups {
+    let st = St { generics: resolve.generic_names(e.generics), bounds: [], ..st }
+    for op in e.members { prototype_objects(st, op)? }
+    if let Some(row) = e.alias {
+      for t in row.arguments.flatten() { objects(st, t)? }
+    }
+  }
+  for s in p.structs {
+    for f in s.fields { objects(St { generics: resolve.generic_names(s.generics), bounds: all_bounds(s.generics, []), ..st }, f.ty)? }
+  }
+  for e in p.enums {
+    for v in e.variants {
+      for f in v.fields { objects(St { generics: resolve.generic_names(e.generics), bounds: all_bounds(e.generics, []), ..st }, f.ty)? }
+    }
+  }
+  for tr in p.traits {
+    let outer = ["Self"].concat(resolve.generic_names(tr.generics))
+    for req in tr.methods {
+      let own = resolve.generic_names(req.generics)
+      let parameters = [ast.TypeParam { equations: [], name: ast.Name { text: "Self", span: tr.name.span }, constant: false, bounds: [] }].concat(req.generics)
+      prototype_objects(St { generics: outer.concat(own), bounds: all_bounds(tr.generics, []).concat(bounds_of(req)), parameters, caller: req.name.text, ..st }, req)?
+    }
+  }
+  Ok(())
+}
+
+// An impl of a trait needs its supertraits for every type it covers: the
+// parent's impl must hold under the bounds of this one (ADR 0391).
+fn supertraits(st: St, i: ast.Impl, written: TypeExpr) -> Result[Unit, Problem] {
+  let name = resolve.canonical(st.g, st.m, resolve.head(written))
+  for (home, tr) in resolve.traits(st.g, name) {
+    if tr.supers.is_empty() { continue }
+    let receiver = resolve.lower(st.g, st.m, st.generics, i.target)?
+    let mut args: Array[Ty] = []
+    for a in resolve.arguments(written) { args = args.push(resolve.lower(st.g, st.m, st.generics, a)?) }
+    for (wanted, given) in resolve.parents(st.g, name, args, receiver) {
+      if !meets(st, receiver, wanted, given) {
+        let shown = if resolve.specialized(i) { types.show(receiver) } else { types.constructor(receiver) }
+        return Err(fail(st, written.span, "SHK-T007", "implementing " + name + " for " + shown + " requires an implementation of its supertrait " + types.show_instance(wanted, given)))
+      }
+    }
+  }
+  Ok(())
+}
+
+// What a default body that `i` inherits knows of its instance.
+fn inherited_instance(g: Globals, m: Int, i: ast.Impl) -> Option[(String, Array[Ty], Ty)] {
+  let written = i.interface?
+  let names = resolve.generic_names(i.generics)
+  let mut values: Array[Ty] = []
+  for a in resolve.arguments(written) { values = values.push(resolve.lower(g, m, names, a).ok()?) }
+  Some((resolve.canonical(g, m, resolve.head(written)), values, resolve.lower(g, m, names, i.target).ok()?))
+}
+
+fn has_bounds(params: Array[ast.TypeParam]) -> Bool { params.iter().any(fn(p: ast.TypeParam) { !p.bounds.is_empty() || !p.equations.is_empty() }) }
+
+// Check a default body once for every type that the declared bounds allow.
+fn default_body(st: St, tr: ast.Trait, d: ast.Function, sig: FnSig) -> Result[St, Problem] {
+  let written = tr.generics.iter().map(fn(p: ast.TypeParam) { TypeExpr { span: p.name.span, kind: TypeKind.Named(p.name, []) } }).collect()
+  let own = d.signature.generics.iter().map(fn(p: ast.TypeParam) {
+    if p.name.text == "Self" { ast.TypeParam { bounds: [TypeExpr { span: tr.name.span, kind: TypeKind.Named(tr.name, written) }], ..p } } else { p }
+  }).collect()
+  let signature = ast.Prototype { generics: tr.generics.concat(own), ..d.signature }
+  let next = function(St { lenient: false, ..st }, FnSig { function: ast.Function { signature, ..d }, ..sig })?
+  Ok(St { lenient: st.lenient, ..next })
+}
+
 fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let m = sig.home
   let md = st.g.modules[m]
   let f = sig.function
-  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], const_args: [], methods: [], messages: [], pending: [], named: [], items: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
+  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], const_args: [], methods: [], messages: [], uses: [], demands: [], pending: [], named: [], items: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
   let decl_row = Row { callback: sig.asynchronous && sig.name != md.prefix + f.signature.name.text, ..sig.row }
   let st = St { types: st.types.insert(resolve.packed(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
   let st = define(st, sig.decl, sig.decl)
+  for b in st.bounds { trait_parameters(st, b.bound)? }
+  prototype_objects(st, f.signature)?
   let mut st = st
   let params = f.signature.params
   // Check defaults before introducing any parameter bindings.
@@ -7051,7 +7561,7 @@ fn lenient_function(st: St, sig: FnSig) -> Result[St, Problem] {
 // `reread` are the files whose check also depends on the body of a method.
 // Checking can rewrite the sources, for example to fill in default arguments.
 // `origins` has the pieces of each file as `origin` writes them.
-pub struct Checked { pub origins: Array[String], pub reread: Array[Int], pub pattern_types: Map[Int, Ty], pub associated: Map[Int, Array[TypeExpr]], pub instances: Map[Int, Array[(String, Ty)]], pub calls: Array[Arguments], pub coercions: Map[Int, (Loc, Ty, Ty)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
+pub struct Checked { pub origins: Array[String], pub reread: Array[Int], pub pattern_types: Map[Int, Ty], pub associated: Map[Int, Array[TypeExpr]], pub instances: Map[Int, Array[(String, Ty)]], pub calls: Array[Arguments], pub coercions: Map[Int, (Loc, Ty, Ty)], pub selections: Array[(Loc, resolve.Selection)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
 
 pub fn check(g: Globals) -> Result[Checked, Problem] {
   let (c, problems) = check_all(g, false)?
@@ -7064,11 +7574,22 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
   check_missing(g, lenient, Set.new())
 }
 
+fn blank(g: Globals, lenient: Bool, affine: moves.Rules) -> St {
+  St { lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
+}
+
+// Whether the type of a closed choice meets the bounds of its impl. Code that
+// gives any type a text asks this before it calls a `Display` impl (ADR 0391).
+pub fn holds(g: Globals, c: resolve.Choice) -> Bool {
+  let i = c.info.source
+  all_bounds(i.generics, i.bounds).is_empty() || satisfied(blank(g, false, moves.none()), c)
+}
+
 // Globals and package-wide checks always see the current graph. Only
 // complete, previously successful module tables can skip body inference.
 pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
-  let mut st = St { lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], calls: [], coercions: Map.new(), g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine: moves.rules(g)?, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
+  let mut st = blank(g, lenient, moves.rules(g)?)
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
@@ -7080,6 +7601,7 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
     let prefix = g.modules[m].prefix
     let md = g.modules[m]
     st = St { m, file: md.file, arena: md.program.arena, ..st }
+    declared_objects(st)?
     for op in md.program.operations {
       let site = loc(st, op.name.span)
       st = define(st, site, site)
@@ -7102,7 +7624,11 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
         if names.is_empty() { st = function(st, sig)?
           continue
         }
-        // A default body is checked at each inherited specialization.
+        if has_bounds(tr.generics) || has_bounds(d.signature.generics[1..<d.signature.generics.len()]) || d.signature.bounds.iter().any(fn(b: ast.WhereBound) { b.param.text != "Self" }) {
+          st = default_body(st, tr, d, sig)?
+          continue
+        }
+        // Without bounds, a default body is checked at each inherited specialization.
         // Shared source spans describe the first instance.
         let mut first = true
         for instance in resolve.specializations(g, m, tr.name.text) {
@@ -7111,10 +7637,15 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
           for a in resolve.arguments(instance.interface.unwrap()) { values = values.push(resolve.lower(g, m, resolve.generic_names(instance.generics), a)?) }
           if values.len() != names.len() { continue }
           let params = sig.params.iter().map(fn(p: Ty) { types.substitute(p, names, values) }).collect()
-          let next = function(st, FnSig { params, result: types.substitute(sig.result, names, values), row: types.substitute_row(sig.row, names, values), ..sig })?
-          if first { st = next
+          let next = function(St { within: Some((prefix + tr.name.text, values, Ty.TyParam("Self"))), ..st }, FnSig { params, result: types.substitute(sig.result, names, values), row: types.substitute_row(sig.row, names, values), ..sig })?
+          if first { st = St { within: None, ..next }
             first = false
           }
+        }
+        // Only other modules implement the trait. Most bodies hold for every
+        // type; an instance of any other body has no types to lower.
+        if first {
+          if let Ok(next) = default_body(st, tr, d, sig) { st = next }
         }
       }
     }
@@ -7140,12 +7671,21 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
   for m in 0..<g.modules.len() {
     if hits.contains(m) { continue }
     for i in g.modules[m].program.impls {
+      if let Some(written) = i.interface {
+        let md = g.modules[m]
+        let header = St { m, file: md.file, generics: resolve.generic_names(i.generics), bounds: all_bounds(i.generics, i.bounds), parameters: [], ..st }
+        trait_parameters(header, written)?
+        objects(header, i.target)?
+        for (_, t) in i.associated { objects(header, t)? }
+        supertraits(header, i, written)?
+      }
       let owner = match i.target.kind {
         TypeKind.Named(n, _) => resolve.type_name(g, m, n.text).unwrap_or(n.text),
         _ => types.TUPLE,
       }
       for f in i.methods {
         let signature = g.methods.get(owner).unwrap().get(resolve.member_key(g, m, i, f.signature.name.text)).unwrap()
+        st.within = if i.inherited.contains(f.signature.name.text) { inherited_instance(g, m, i) } else { None }
         if !lenient {
           st = function(st, signature)?
           continue
@@ -7160,6 +7700,7 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
       }
     }
   }
+  st.within = None
   for md in g.modules {
     for r in md.program.structs {
       if r.invariants.is_empty() { continue }
@@ -7209,5 +7750,7 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
   for (_, d) in st.defs.iter() { defs = defs.push(d) }
   let mut out: Array[(Loc, Ty)] = []
   for (_, t) in st.types.iter() { out = out.push(t) }
-  Ok((Checked { origins: [], reread: st.obligations.iter().map(fn(o: moves.Obligation) { o.at.file }).collect(), pattern_types: st.pattern_types, associated: st.associated, instances: st.instances, calls: st.calls, coercions: st.coercions, g, defs, types: out }, problems.concat(st.problems)))
+  let mut selections: Array[(Loc, resolve.Selection)] = []
+  for (_, found) in st.selections.iter() { selections = selections.push(found) }
+  Ok((Checked { origins: [], reread: st.obligations.iter().map(fn(o: moves.Obligation) { o.at.file }).collect(), pattern_types: st.pattern_types, associated: st.associated, instances: st.instances, calls: st.calls, coercions: st.coercions, selections, g, defs, types: out }, problems.concat(st.problems)))
 }

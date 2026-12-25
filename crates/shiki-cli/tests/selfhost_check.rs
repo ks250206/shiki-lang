@@ -2324,7 +2324,8 @@ fn adversarial_traits_and_contracts() {
         "struct R { xs:Array[Int] = [1], invariant xs.len() > 1 }",
         "fn f[T:Eq](x:T) {}\nfn g[U:Ord](x:U) { f(x) }",
         "trait A { async fn f(self:Self) effects { Async } }\nstruct S {x:Int}\nimpl A for S { fn f(self:Self) {} }",
-        "trait A { fn f[T:Eq](self:Self,x:T) }\nstruct S {x:Int}\nimpl A for S { fn f[T](self:Self,x:T) {} }",
+        // Bounds of trait methods are in selfhost_phase17_traits.rs: only the
+        // self-hosted checker has them (ADR 0391).
         "struct V {x:Int}\nimpl Neg for V { type Output = Int\n fn neg(self:Self)->Int { 1 } }\nfn f(x:V)->Int { -x }",
         "trait Conv[T] { fn conv(self:Self)->T }\nimpl Conv[String] for Int { fn conv(self:Self)->String { \"a\" } }\nimpl Conv[F64] for Int { fn conv(self:Self)->F64 { 1.0 } }\nfn f() { let x = 1.conv() }",
         "trait Conv[T] { fn conv(self:Self)->T }\nimpl Conv[String] for Int { fn conv(self:Self)->String { \"a\" } }\nfn f()->Bool { 1.conv() }",

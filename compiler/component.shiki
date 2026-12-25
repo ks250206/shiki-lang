@@ -242,11 +242,6 @@ fn wit(g: resolve.Globals, initial: World, ty: Ty, depth: Int) -> Result[(World,
 // Parse only the built-in signatures used by this library. Keep source
 // mappings and the complete suggestion table on the diagnostic path.
 pub fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program]) -> Result[infer.Checked, resolve.Problem] {
-  for (_, source) in sources {
-    if parser.specialize_objects(source) != source {
-      return check.check_package(sources)
-    }
-  }
   let modules = resolve.load_with(sources, parsed)?
   let g = resolve.library_globals(modules)?
   match infer.check(g) {
@@ -259,7 +254,7 @@ pub fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program
 // has no type for one, so it fails there or at its first use. Name the
 // generator instead, unless the program has a syntax error.
 pub fn refused_generator(sources: Array[(String, String)], d: resolve.Problem) -> resolve.Problem {
-  if !sources.iter().any(fn(s: (String, String)) { s.1.contains("generator") }) || resolve.load(sources.iter().map(fn(s: (String, String)) { (s.0, parser.specialize_objects(s.1)) }).collect()).is_err() {
+  if !sources.iter().any(fn(s: (String, String)) { s.1.contains("generator") }) || resolve.load(sources).is_err() {
     return d
   }
   for (file, (_, source)) in sources.iter().enumerate() {

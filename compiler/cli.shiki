@@ -198,7 +198,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       None => {
         let lex_s2 = stage2_req.lexical_reason(source)
         if lex_s2 != "" && stage2_reason == "" { stage2_reason = lex_s2 }
-        let tree = match parser.parse_with(parser.specialize_objects(source), implicit) {
+        let tree = match parser.parse_with(source, implicit) {
           Ok(t) => t,
           Err(_) => if docs.is_empty() {
             break
@@ -400,8 +400,8 @@ async fn register_host(sources: Array[(String, String)], adapted: check.Adapted)
 // diagnostic against a projected object or interpolated string would use
 // byte offsets in generated code. Keep the original location instead.
 fn stage2_syntax(source: String) -> Bool {
-  // The seed accepts ordinary trait objects. Only specialization rewrites them here.
-  if parser.specialize_objects(source) != source {
+  // The seed accepts ordinary trait objects, not those of a generic trait.
+  if stage2_req.generic_object(source) {
     return true
   }
   if parser.host_syntax(source).unwrap_or(source) != source {
@@ -613,7 +613,7 @@ fn instantiated(pkg: Package) -> Package {
   let mut sources = pkg.sources
   let mut parsed = pkg.parsed
   for (i, (key, source)) in pkg.sources.iter().enumerate() {
-    let text = parser.instantiated(source)
+    let text = parser.with_copies(source, pkg.stage2_reason == "")
     if text == source { continue }
     sources[i] = (key, text)
     parsed = parsed.remove(key.split("\0")[0])
@@ -1488,7 +1488,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // host lowering at validation. Restore translations in each new process.
   let replay = saved.starts_with("host\0")
   let cached = if replay { saved.split_once("\0").unwrap().1 } else { saved }
-  let pkg = if native { instantiated(pkg) } else { pkg }
+  // Core lowering types an expression by its span, so a body that several
+  // types share needs a copy for each. The forms that only Stage 2 accepts
+  // (ADR 0391) need the copies on every target. There a blanket impl is
+  // selected like any other, and needs none.
+  let copied = native || pkg.stage2_reason != ""
+  let pkg = if copied { instantiated(pkg) } else { pkg }
   let mut translated = false
   let mut bound = pkg.sources
   // The way from the text that `checked` counts in to the files as written.
@@ -1511,7 +1516,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Some(checked)
       },
       Err(d) => {
-        let (d, pkg) = if native { authored(d, pkg) } else { (d, pkg) }
+        let (d, pkg) = if copied { authored(d, pkg) } else { (d, pkg) }
         if native && (d.code == "SHK-B001" || (await prepare_handoff(d, pkg))) {
           return await rejected(d, pkg, pipeline, out, emit, json)
         }
@@ -1799,7 +1804,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       Err(d) if bootstrap => return Err(sourcemap.diagnostic(d, files, entry, json)),
       Err(d) => {
         // ADR 0310: only before execution, never retry a user process.
-        let (d, pkg) = if native { authored(d, pkg) } else { (d, pkg) }
+        let (d, pkg) = if copied { authored(d, pkg) } else { (d, pkg) }
         if native && (d.code == "SHK-B001" || (await prepare_handoff(d, pkg))) {
           return await rejected(d, pkg, pipeline, out, emit, json)
         }
@@ -1824,7 +1829,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       return await service("\0webgpu", [backend, out, wasm_code.hex(bytes), host, json.to_string(), pipeline])
     }
-    let program = if native { authored_spans(program, pkg.sources) } else { program }
+    let program = if copied { authored_spans(program, pkg.sources) } else { program }
     let program = if backend == "gpu" { core_opt.gpu(program, disabled).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })? } else { program }
     request = if emit == "core" { "" } else if emit == "core-json" { core_json.request(program, files, bootstrap) } else { core_bin.request(program, files, bootstrap) }
     if backend == "gpu" {

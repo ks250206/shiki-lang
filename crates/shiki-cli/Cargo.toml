@@ -483,3 +483,11 @@ path = "tests/selfhost_phase17_test_runner.rs"
 [[test]]
 name = "selfhost_phase17_const_nat"
 path = "tests/selfhost_phase17_const_nat.rs"
+
+[[test]]
+name = "selfhost_phase17_traits"
+path = "tests/selfhost_phase17_traits.rs"
+
+[[test]]
+name = "selfhost_phase17_dyn_generic"
+path = "tests/selfhost_phase17_dyn_generic.rs"

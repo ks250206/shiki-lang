@@ -53,12 +53,122 @@ fn group_handler(words: Array[String], kinds: Array[lexer.Kind], i: Int) -> Bool
   false
 }
 
+// The tokens between the brackets that open at `open`, and where they close.
+fn bracketed(words: Array[String], open: Int) -> (Array[Array[Int]], Int) {
+  let mut parts: Array[Array[Int]] = []
+  let mut part: Array[Int] = []
+  let mut depth = 0
+  for i in open..<words.len() {
+    let w = words[i]
+    if ["]", ")", "}"].contains(w) {
+      depth -= 1
+      if depth == 0 {
+        return (if part.is_empty() { parts } else { parts.push(part) }, i)
+      }
+    }
+    if w == "," && depth == 1 {
+      parts = parts.push(part)
+      part = []
+    } else if depth > 0 { part = part.push(i) }
+    if ["[", "(", "{"].contains(w) { depth += 1 }
+  }
+  (parts, words.len())
+}
+
+fn bounded(words: Array[String], params: Array[Array[Int]]) -> Bool {
+  params.iter().any(fn(p: Array[Int]) { p.len() > 1 && words[p[0]] != "const" && words[p[1]] == ":" })
+}
+
+// Bounds on the type parameters of a trait or of its methods, and impls of a
+// trait for certain type arguments (ADR 0391), and supertraits with type
+// arguments (ADR 0395). `at` is a `trait` or an `impl`.
+fn trait_reason(words: Array[String], kinds: Array[lexer.Kind], at: Int) -> String {
+  let n = words.len()
+  let own = words[at] == "trait"
+  let mut j = if own { at + 2 } else { at + 1 }
+  let mut params: Array[Array[Int]] = []
+  if j < n && words[j] == "[" {
+    let (found, close) = bracketed(words, j)
+    params = found
+    j = close + 1
+  }
+  if own && bounded(words, params) {
+    return "bounded trait type parameter"
+  }
+  if own {
+    for k in j..<n {
+      if words[k] == "{" || ["trait", "impl", "fn", "struct", "enum"].contains(words[k]) { break }
+      if words[k] == "[" {
+        return "supertrait with type arguments"
+      }
+    }
+  }
+  let mut target = -1
+  while j < n && words[j] != "{" {
+    if ["trait", "impl", "fn", "struct", "enum"].contains(words[j]) {
+      return ""
+    }
+    if words[j] == "for" && !own {
+      target = j + 1
+      j = target
+      while j + 1 < n && kinds[j] == lexer.Kind.Ident && words[j + 1] == "." { j += 2 }
+      if j < n && kinds[j] == lexer.Kind.Ident { j += 1 }
+      if j < n && (words[j] == "[" || words[j] == "(") {
+        // `[,T]` leaves an empty part, which the parser reports.
+        let names = params.iter().map(fn(p: Array[Int]) { if p.is_empty() { "" } else if words[p[0]] == "const" && p.len() > 1 { words[p[1]] } else { words[p[0]] } }).collect()
+        let (args, close) = bracketed(words, j)
+        let written = args.iter().map(fn(a: Array[Int]) { if a.len() == 1 { words[a[0]] } else { "" } }).collect()
+        if close < n && !written.is_empty() && written != names {
+          return "specialized trait impl"
+        }
+        j = close
+      }
+    }
+    if j < n && words[j] == "[" { j = bracketed(words, j).1 }
+    j += 1
+  }
+  if j >= n || !own && target < 0 {
+    return ""
+  }
+  let end = bracketed(words, j).1
+  let mut depth = 0
+  for i in j..<end {
+    if words[i] == "{" { depth += 1 } else if words[i] == "}" { depth -= 1 }
+    if depth == 1 && words[i] == "fn" && i + 2 < end && kinds[i + 1] == lexer.Kind.Ident && words[i + 2] == "[" && bounded(words, bracketed(words, i + 2).0) {
+      return "bounded trait method type parameter"
+    }
+  }
+  ""
+}
+
+const GENERIC_OBJECT: String = "generic trait object (dyn Generic[...])"
+
+// Where the path at `i` ends, and whether type arguments follow it.
+fn applied(words: Array[String], kinds: Array[lexer.Kind], i: Int) -> (Int, Bool) {
+  let n = words.len()
+  if i >= n || kinds[i] != lexer.Kind.Ident {
+    return (i, false)
+  }
+  let mut j = i + 1
+  while j + 1 < n && words[j] == "." && kinds[j + 1] == lexer.Kind.Ident { j += 2 }
+  (j, j < n && words[j] == "[")
+}
+
+// Whether a source writes `dyn Generic[...]`, which Stage 0 cannot parse.
+pub fn generic_object(source: String) -> Bool {
+  if !source.contains("dyn") {
+    return false
+  }
+  let lexed = lexer.lex(source)
+  let tokens = lexed.tokens.iter().filter(fn(t: lexer.Token) { t.kind != lexer.Kind.Trivia && t.kind != lexer.Kind.Newline && t.kind != lexer.Kind.Eof }).collect()
+  let words = tokens.iter().map(fn(t: lexer.Token) { lexer.text(lexed.source, t) }).collect()
+  let kinds = tokens.iter().map(fn(t: lexer.Token) { t.kind }).collect()
+  words.iter().enumerate().any(fn(e: (Int, String)) { e.1 == "dyn" && applied(words, kinds, e.0 + 1).1 })
+}
+
 // Scan non-trivia tokens for lexical/syntactic constructs that require Stage 2
 // even before full parsing succeeds (e.g. Phase 17 syntax rejected by Stage 0).
 pub fn lexical_reason(source: String) -> String {
-  if parser.specialize_objects(source) != source {
-    return "generic trait object (dyn Generic[...])"
-  }
   let lexed = lexer.lex(source)
   let mut words: Array[String] = []
   let mut kinds: Array[lexer.Kind] = []
@@ -72,16 +182,13 @@ pub fn lexical_reason(source: String) -> String {
   let n = words.len()
   for i in 0..<n {
     let w = words[i]
-    if w == "dyn" {
-      let mut j = i + 1
-      if j < n && kinds[j] == lexer.Kind.Ident {
-        j += 1
-        while j + 1 < n && words[j] == "." && kinds[j + 1] == lexer.Kind.Ident {
-          j += 2
-        }
-        if j < n && words[j] == "[" {
-          return "generic trait object (dyn Generic[...])"
-        }
+    if w == "dyn" && applied(words, kinds, i + 1).1 {
+      return GENERIC_OBJECT
+    }
+    if w == "trait" || w == "impl" {
+      let found = trait_reason(words, kinds, i)
+      if found != "" {
+        return found
       }
     }
     if w == "linear" && i + 1 < n && ["struct", "enum", "type", "newtype", "fn"].contains(words[i + 1]) {
@@ -347,6 +454,13 @@ fn bound_uses_generic_args(params: Array[TypeParam], bounds: Array[ast.WhereBoun
   false
 }
 
+fn has_bounds(params: Array[TypeParam]) -> Bool { params.iter().any(fn(g: TypeParam) { !g.bounds.is_empty() || !g.equations.is_empty() }) }
+
+// The parser adds the type parameters of the impl or trait to its methods.
+fn own_bounds(params: Array[TypeParam], outer: Array[String]) -> Bool {
+  has_bounds(params.iter().filter(fn(g: TypeParam) { !outer.contains(g.name.text) }).collect())
+}
+
 // Inspect a parsed or macro-expanded AST for constructs requiring Stage 2.
 pub fn program_reason(p: Program) -> String {
   for s in p.structs {
@@ -383,26 +497,27 @@ pub fn program_reason(p: Program) -> String {
       }
     }
     if i.interface.is_some() {
-      if let TypeKind.Named(_, args) = i.target.kind {
-        if !args.is_empty() {
-          let mut names: Set[String] = Set.new()
-          for g in i.generics { names = names.insert(g.name.text) }
-          for arg in args {
-            let is_param = match arg.kind {
-              TypeKind.Named(n, []) => names.contains(n.text),
-              TypeKind.Const(n) => names.contains(n.text),
-              _ => false,
-            }
-            if !is_param {
-              return "specialized trait impl"
-            }
-          }
-        }
+      let args = match i.target.kind { TypeKind.Named(_, args) | TypeKind.Tuple(args) => args, _ => [] }
+      let written = args.iter().map(fn(a: TypeExpr) { match a.kind { TypeKind.Named(n, []) | TypeKind.Const(n) => n.text, _ => "" } }).collect()
+      if !args.is_empty() && written != i.generics.iter().map(fn(g: TypeParam) { g.name.text }).collect() {
+        return "specialized trait impl"
+      }
+      if i.methods.iter().any(fn(f: Function) { own_bounds(f.signature.generics, i.generics.iter().map(fn(g: TypeParam) { g.name.text }).collect()) }) {
+        return "bounded trait method type parameter"
       }
     }
   }
   for tr in p.traits {
     let outer = const_param_names(tr.generics)
+    if has_bounds(tr.generics) {
+      return "bounded trait type parameter"
+    }
+    if tr.supers.iter().any(fn(t: TypeExpr) { !resolve.arguments(t).is_empty() }) {
+      return "supertrait with type arguments"
+    }
+    if tr.methods.iter().any(fn(r: ast.Prototype) { own_bounds(r.generics, ["Self"]) }) {
+      return "bounded trait method type parameter"
+    }
     for d in tr.defaults {
       let found = fn_const_value_ref(p.arena, d, outer)
       if found != "" {
@@ -466,4 +581,54 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
     }
   }
   ""
+}
+
+@test
+fn trait_forms_of_adr_0391_need_stage_2() {
+  let of = fn(source: String) -> (String, String) {
+    (lexical_reason(source), match parser.parse_with(source, []) { Ok(p) => program_reason(p), Err(_) => "syntax" })
+  }
+  let both = fn(reason: String) { (reason, reason) }
+  let head = "trait Tag { fn tag(self: Self) -> String }\nstruct Box[T] { v: T }\nstruct Pair[A, B] { a: A, b: B }\n"
+  let body = " { fn tag(self: Self) -> String { \"\" } }\n"
+  for ordinary in ["impl[T] Tag for Box[T]", "impl[A, B] Tag for Pair[A, B]", "impl[T: Eq] Tag for Box[T]", "impl[T: Eq] Tag for T", "impl Tag for Int", "impl[A, B] Tag for (A, B)", "impl Box[Int]"] {
+    assert of(head + ordinary + body) == both("")
+  }
+  for special in ["impl Tag for Box[Int]", "impl[T] Tag for Box[Array[T]]", "impl[A, B] Tag for Pair[B, A]", "impl[A] Tag for Pair[A, A]", "impl[A] Tag for Pair[A, Int]", "impl Tag for (Int, Int)", "impl Tag for Array[Int]"] {
+    assert of(head + special + body) == both("specialized trait impl")
+  }
+  assert of("trait P[T: Eq] { fn p(self: Self) -> T }") == both("bounded trait type parameter")
+  assert of("trait P[T] { fn p(self: Self) -> T\n fn q[U: Eq](self: Self, u: U) -> U }") == both("bounded trait method type parameter")
+  assert of("trait P[T] { fn p(self: Self) -> T\n fn q[U](self: Self, u: U) -> U { u } }") == both("")
+  assert of("struct S {}\nimpl S { fn q[U: Eq](self: Self, u: U) -> U { u } }") == both("")
+  assert lexical_reason("// impl Tag for Box[Int]\nfn main() { let s = \"trait P[T: Eq]\" }") == ""
+  // A macro template counts once it is expanded.
+  assert lexical_reason("impl Tag for Box[Int] {") == "specialized trait impl"
+}
+
+@test
+fn closed_generic_trait_objects_need_stage_2() {
+  let conv = "trait Conv[T] { fn conv(self: Self) -> T }\n"
+  for used in ["fn f(x: dyn Conv[Int]) {}", "fn f(x: Array[dyn Conv[Int] + Send]) {}", "struct S { x: dyn m.Conv[Int] }"] {
+    assert generic_object(conv + used) && lexical_reason(conv + used) == GENERIC_OBJECT
+  }
+  for plain in ["fn f(x: dyn Show, y: Array[Int]) {}", "fn f(x: dyn m.Show + Send) {}", "// dyn Conv[Int]\nfn f() {}"] {
+    assert !generic_object(conv + plain) && lexical_reason(conv + plain) == ""
+  }
+  for header in ["trait Show[T]: Conv[T] {}", "trait IntShow: Conv[Int] {}", "trait IntShow: Eq + m.Conv[Int] {}"] {
+    let reason = "supertrait with type arguments"
+    assert lexical_reason(conv + header) == reason && program_reason(parser.parse_syntax("import m\n" + conv + header).unwrap()) == reason
+  }
+  assert lexical_reason("trait Show: Conv { fn show(self: Self) -> Array[Int] }") == ""
+}
+
+// A type parameter list with an empty part is an error that the parser
+// reports, so the detection must get past it.
+@test
+fn malformed_type_parameters_have_no_reason() {
+  let head = "trait Tag { fn tag(self: Self) -> String }\nstruct Box[T] { v: T }\n"
+  for source in ["impl[,T] Tag for Box[T] {}", "impl[T,,U] Tag for Box[T] {}", "impl[,] Tag for Box[T] {}", "impl[] Tag for Box[T] {}", "impl[: Eq] Tag for Box[T] {}", "trait P[,T] {}", "trait P[,] {}", "trait P { fn p[,U](self: Self) }"] {
+    let _ = lexical_reason(head + source)
+    assert parser.parse_with(head + source, []).is_err()
+  }
 }

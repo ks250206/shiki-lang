@@ -6,12 +6,12 @@ import ir
 import types
 import types.{Ty}
 import resolve
-import infer
 
 pub const MAX_INSTANCES: Int = 8192
 
 // `Task` is the task expression of a thunk (ADR 0352).
-pub enum Target { Lambda, Function(Int), Operation(Int), Task(Int) }
+// `Forward` is a slot of an object that another object wraps (ADR 0395).
+pub enum Target { Lambda, Function(Int), Operation(Int), Task(Int), Forward(Int, Int) }
 // `output` and `row` describe a thunk: the source type of its result and the
 // effects of the function that starts it.
 pub struct Lift { pub id: Int, pub target: Target, pub captures: Array[(Int, ir.Ty, ir.Span)], pub output: Ty, pub row: ir.Effects }
@@ -37,6 +37,7 @@ fn target_key(target: Target) -> String {
     Target.Function(i) => "F:" + i.to_string(),
     Target.Operation(i) => "O:" + i.to_string(),
     Target.Task(i) => "T:" + i.to_string(),
+    Target.Forward(tr, slot) => "D:" + tr.to_string() + ":" + slot.to_string(),
   }
 }
 
@@ -156,16 +157,13 @@ fn projected(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> 
 }
 
 fn associated(p: hir.Package, t: Ty, item: String) -> Option[Ty] {
-  let args = types.parts(t)
   let mut found: Option[Ty] = None
-  for home in 0..<p.g.modules.len() {
-    for i in p.g.modules[home].program.impls {
-      for (name, ty) in i.associated {
-        if name.text != item || resolve.canonical(p.g, home, resolve.head(i.target)) != infer.trait_owner(t) { continue }
-        let names = resolve.generic_names(i.generics)
-        if names.len() != args.len() { continue }
-        if let Ok(written) = resolve.lower(p.g, home, names, ty) {
-          let value = types.substitute(written, names, args)
+  for interface in resolve.interfaces_of(p.g, t) {
+    for c in resolve.choices(p.g, t, interface) {
+      for (name, ty) in c.info.source.associated {
+        if name.text != item { continue }
+        if let Ok(written) = resolve.lower(p.g, c.info.id.home, c.info.generics, ty) {
+          let value = types.substitute(written, c.info.generics, c.values)
           // Two impls of one trait can name different types.
           if found.is_some() && found != Some(value) {
             return None
@@ -180,6 +178,23 @@ fn associated(p: hir.Package, t: Ty, item: String) -> Option[Ty] {
   }
   // The operators of the built-in types keep their type.
   if item == "Output" && (types.is_numeric(t) || t == Ty.TyString) { Some(t) } else { None }
+}
+
+// A selection of the checker in one instance of the function that makes it:
+// the method with its leading type arguments. A bound names no impl, so the
+// closed receiver decides; coherence leaves at most one (ADR 0391).
+pub fn selected(p: hir.Package, chosen: resolve.Selection, member: String, names: Array[String], values: Array[Ty]) -> Option[(hir.Method, Array[Ty])] {
+  let closed = fn(ts: Array[Ty]) { ts.iter().map(fn(t: Ty) { instantiate(p, t, names, values) }).collect() }
+  let receiver = instantiate(p, chosen.receiver, names, values)
+  if let Some(id) = chosen.id {
+    return hir.implementation(p, id, member, closed(chosen.values), receiver)
+  }
+  let wanted = closed(chosen.arguments)
+  let found = resolve.choices(p.g, receiver, chosen.interface).iter().filter(fn(c: resolve.Choice) { wanted.is_empty() || resolve.trait_arguments(c) == wanted }).collect()
+  if found.len() != 1 {
+    return None
+  }
+  hir.implementation(p, found[0].info.id, member, found[0].values, receiver)
 }
 
 pub fn close(p: hir.Package, t: Ty, at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
@@ -226,15 +241,22 @@ fn measure(t: Ty, depth: Int) -> Int {
 
 // `written` are the type arguments that only the row of `f` names.
 pub fn request(jobs: Queue, source: Int, f: resolve.FnSig, args: Array[Ty], result: Ty, written: Array[(String, Ty)], at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
+  request_within(jobs, source, f, [], args, result, written, at)
+}
+
+// `outer` are the types of the leading parameters, which come from the impl.
+pub fn request_within(jobs: Queue, source: Int, f: resolve.FnSig, outer: Array[Ty], args: Array[Ty], result: Ty, written: Array[(String, Ty)], at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
   if args.len() != f.params.len() {
     return Err(hir.reject(at, "arity"))
   }
   let mut env: Map[String, Ty] = Map.new()
+  let names = parameters(f)
+  for i in 0..<outer.len().min(names.len()) { env = env.insert(names[i], outer[i]) }
   for i in 0..<args.len() { env = bind(f.params[i], args[i], env) }
   env = bind(f.result, result, env)
   for (name, t) in written { env = env.insert(name, t) }
   let mut values: Array[Ty] = []
-  for name in parameters(f) {
+  for name in names {
     let t = match env.get(name) {
       Some(t) => t,
       // `Box.of(x)` leaves the parameter of its impl open. No value has that

@@ -457,6 +457,30 @@ match fmt.format_source(s) {
                 "Type 8 12\nPrimary 25 27\nBlock 23 28\n\
                 Primary 14 28\nType 33 37\nPrimary 39 41\nBlock 37 42\nFunction 0 42\nProgram 0 42\nok\n"
             }
+            // ADR 0391 accepts bounds on trait and trait method parameters and
+            // concrete types in the target of a trait implementation.
+            "impl X for Y[1 + ] {}" => {
+                "Error 0 21\nProgram 0 21\n\
+                ! SHK-P001 15 16 expected ','\n! SHK-P001 15 16 expected ','\n"
+            }
+            "impl[T] Foo.Bar[T] for (Int, T) {}" => "Type 16 17\nImpl 0 34\nProgram 0 34\nok\n",
+            // ADR 0395 accepts type arguments on the trait of an object and on
+            // a supertrait.
+            "trait T: A + B[Int] { fn f(self: Self) }" => {
+                "Type 15 18\nType 33 37\nTrait 0 40\nProgram 0 40\nok\n"
+            }
+            "fn f(x: dyn Show[Int]) {}" => {
+                "Type 17 20\nType 8 21\nBlock 23 25\nFunction 0 25\nProgram 0 25\nok\n"
+            }
+            "trait T[U: Eq] {}" => "Trait 0 17\nProgram 0 17\nok\n",
+            "impl Show for Box[Int] {}" => "Impl 0 25\nProgram 0 25\nok\n",
+            "trait T { fn f[V: Eq](self: Self, x:) }" => {
+                "Error 0 39\nProgram 0 39\n\
+                ! SHK-P001 36 37 expected identifier\n! SHK-P001 36 37 expected identifier\n"
+            }
+            "impl[T] Show for Box[T] { fn f[U: Eq](self: Self) {} }" => {
+                "Type 44 48\nBlock 50 53\nMethod 26 53\nImpl 0 54\nProgram 0 54\nok\n"
+            }
             // ADR 0325 recognizes the modifier sequence and diagnoses the
             // missing stream result at the opening brace in both parser and fmt.
             "@bench async generator fn f() {}" => {

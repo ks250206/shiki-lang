@@ -34,6 +34,129 @@ fn lex_code(source: &str) -> Vec<TokenView<'_>> {
         .collect()
 }
 
+/// The comma-separated parts between the brackets that open at `open`, and the
+/// index of the bracket that closes them.
+fn bracketed<'t>(tokens: &'t [TokenView<'t>], open: usize) -> (Vec<Vec<&'t TokenView<'t>>>, usize) {
+    let (mut parts, mut part, mut depth) = (Vec::new(), Vec::new(), 0usize);
+    for (i, t) in tokens.iter().enumerate().skip(open) {
+        if matches!(t.text, "]" | ")" | "}") {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                if !part.is_empty() {
+                    parts.push(part);
+                }
+                return (parts, i);
+            }
+        }
+        if t.text == "," && depth == 1 {
+            parts.push(std::mem::take(&mut part));
+        } else if depth > 0 {
+            part.push(t);
+        }
+        if matches!(t.text, "[" | "(" | "{") {
+            depth += 1;
+        }
+    }
+    (parts, tokens.len())
+}
+
+fn bounded(params: &[Vec<&TokenView<'_>>]) -> bool {
+    params
+        .iter()
+        .any(|p| p.len() > 1 && p[0].text != "const" && p[1].text == ":")
+}
+
+/// Bounds on the type parameters of a trait or of its methods, impls of a trait
+/// for certain type arguments (ADR 0391), and supertraits with type arguments
+/// (ADR 0395). Stage 0 rejects each of them,
+/// so ordinary traits and impls never match. `at` is a `trait` or an `impl`.
+fn trait_requires_stage2(tokens: &[TokenView<'_>], at: usize) -> Option<&'static str> {
+    let n = tokens.len();
+    let text = |i: usize| tokens.get(i).map_or("", |t| t.text);
+    let ident = |i: usize| tokens.get(i).is_some_and(|t| t.kind == Kind::Ident);
+    let own = text(at) == "trait";
+    let mut j = if own { at + 2 } else { at + 1 };
+    let mut params = Vec::new();
+    if text(j) == "[" {
+        let (found, close) = bracketed(tokens, j);
+        params = found;
+        j = close + 1;
+    }
+    if own && bounded(&params) {
+        return Some("bounded trait type parameter");
+    }
+    if own
+        && (j..n)
+            .take_while(|&k| !matches!(text(k), "{" | "trait" | "impl" | "fn" | "struct" | "enum"))
+            .any(|k| text(k) == "[")
+    {
+        return Some("supertrait with type arguments");
+    }
+    let mut target = false;
+    while j < n && text(j) != "{" {
+        if matches!(text(j), "trait" | "impl" | "fn" | "struct" | "enum") {
+            return None;
+        }
+        if text(j) == "for" && !own {
+            target = true;
+            j += 1;
+            while ident(j) && text(j + 1) == "." {
+                j += 2;
+            }
+            if ident(j) {
+                j += 1;
+            }
+            if matches!(text(j), "[" | "(") {
+                let (args, close) = bracketed(tokens, j);
+                let name = |p: &Vec<&TokenView<'_>>| match p.as_slice() {
+                    [first, second, ..] if first.text == "const" => second.text.to_owned(),
+                    [first, ..] => first.text.to_owned(),
+                    [] => String::new(),
+                };
+                let names: Vec<_> = params.iter().map(name).collect();
+                let written: Vec<_> = args
+                    .iter()
+                    .map(|a| {
+                        if a.len() == 1 {
+                            a[0].text.to_owned()
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .collect();
+                if close < n && !written.is_empty() && written != names {
+                    return Some("specialized trait impl");
+                }
+                j = close;
+            }
+        }
+        if text(j) == "[" {
+            j = bracketed(tokens, j).1;
+        }
+        j += 1;
+    }
+    if j >= n || (!own && !target) {
+        return None;
+    }
+    let end = bracketed(tokens, j).1;
+    let mut depth = 0usize;
+    for i in j..end {
+        match text(i) {
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            "fn" if depth == 1
+                && ident(i + 1)
+                && text(i + 2) == "["
+                && bounded(&bracketed(tokens, i + 2).0) =>
+            {
+                return Some("bounded trait method type parameter");
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Lexical scan for constructs that definitively require Stage 2 (Phase 17
 /// A–G and closed generic `dyn Generic[...]`). Ignores comments and strings.
 #[cfg(test)]
@@ -57,6 +180,11 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
                     return Some("generic trait object (dyn Generic[...])");
                 }
             }
+        }
+        if matches!(w, "trait" | "impl")
+            && let Some(reason) = trait_requires_stage2(tokens, i)
+        {
+            return Some(reason);
         }
         if w == "linear"
             && i + 1 < n
@@ -1056,6 +1184,27 @@ fn main() {
             Some("generic trait object (dyn Generic[...])")
         );
         assert_eq!(
+            lexical_requires_stage2("fn f(x: Array[dyn m.Conv[Int] + Send]) {}"),
+            Some("generic trait object (dyn Generic[...])")
+        );
+        for source in [
+            "trait Show[T]: Base[T] {}",
+            "trait IntSub: Named + m.Base[Int] {}",
+        ] {
+            assert_eq!(
+                lexical_requires_stage2(source),
+                Some("supertrait with type arguments")
+            );
+        }
+        // Each of these is Edition 2026.
+        for source in [
+            "trait Show: Base { fn show(self: Self) -> Array[Int] }",
+            "trait Show[T] { fn show(self: Self) -> T }",
+            "fn f(x: dyn Show + Send, y: Array[Int]) {}",
+        ] {
+            assert_eq!(lexical_requires_stage2(source), None);
+        }
+        assert_eq!(
             lexical_requires_stage2("linear struct Handle { fd: Int }"),
             Some("linear type declaration")
         );
@@ -1140,5 +1289,120 @@ fn convert[T, X: Conv[T]](x: X) -> T {
             stage0_only_reason(generic_bound, Guidance::Syntax),
             Some("generic trait bound")
         );
+    }
+
+    /// The same sources as `malformed_type_parameters_have_no_reason` in
+    /// `compiler/stage2_req.shiki`.
+    #[test]
+    fn malformed_type_parameters_leave_the_error_to_the_parser() {
+        let head = "trait Tag { fn tag(self: Self) -> String }\nstruct Box[T] { v: T }\n";
+        for source in [
+            "impl[,T] Tag for Box[T] {}",
+            "impl[T,,U] Tag for Box[T] {}",
+            "impl[,] Tag for Box[T] {}",
+            "impl[] Tag for Box[T] {}",
+            "impl[: Eq] Tag for Box[T] {}",
+            "trait P[,T] {}",
+            "trait P[,] {}",
+            "trait P { fn p[,U](self: Self) }",
+        ] {
+            let src = format!("{head}{source}\nfn main() {{}}\n");
+            let _ = needs_stage2_frontend(&src);
+            let _ = stage_a_requires_stage2_source(&src);
+            assert!(shiki_syntax::parse_syntax(&src).is_err(), "{source}");
+        }
+    }
+
+    /// The same cases as `trait_forms_of_adr_0391_need_stage_2` in
+    /// `compiler/stage2_req.shiki`.
+    #[test]
+    fn trait_forms_of_adr_0391_need_stage_2() {
+        let head = "trait Tag { fn tag(self: Self) -> String }\nstruct Box[T] { v: T }\nstruct Pair[A, B] { a: A, b: B }\n";
+        let body = " { fn tag(self: Self) -> String { \"\" } }\n";
+        for ordinary in [
+            "impl[T] Tag for Box[T]",
+            "impl[A, B] Tag for Pair[A, B]",
+            "impl[T: Eq] Tag for Box[T]",
+            "impl[T: Eq] Tag for T",
+            "impl Tag for Int",
+            "impl[A, B] Tag for (A, B)",
+            "impl Box[Int]",
+        ] {
+            let src = format!("{head}{ordinary}{body}");
+            assert!(shiki_syntax::parse_syntax(&src).is_ok(), "{ordinary}");
+            assert!(!needs_stage2_frontend(&src), "{ordinary}");
+            assert_eq!(stage_a_requires_stage2_source(&src), None, "{ordinary}");
+            assert_eq!(stage0_only_reason(&src), None, "{ordinary}");
+        }
+        for special in [
+            "impl Tag for Box[Int]",
+            "impl[T] Tag for Box[Array[T]]",
+            "impl[A, B] Tag for Pair[B, A]",
+            "impl[A] Tag for Pair[A, A]",
+            "impl[A] Tag for Pair[A, Int]",
+            "impl Tag for (Int, Int)",
+            "impl Tag for Array[Int]",
+        ] {
+            let src = format!("{head}{special}{body}");
+            assert!(shiki_syntax::parse_syntax(&src).is_err(), "{special}");
+            assert!(needs_stage2_frontend(&src), "{special}");
+            assert_eq!(
+                stage_a_requires_stage2_source(&src),
+                Some("specialized trait impl"),
+                "{special}"
+            );
+        }
+        for (src, reason) in [
+            (
+                "trait P[T: Eq] { fn p(self: Self) -> T }",
+                Some("bounded trait type parameter"),
+            ),
+            (
+                "trait P[T] { fn p(self: Self) -> T\n fn q[U: Eq](self: Self, u: U) -> U }",
+                Some("bounded trait method type parameter"),
+            ),
+            (
+                "trait P[T] { fn p(self: Self) -> T\n fn q[U](self: Self, u: U) -> U { u } }",
+                None,
+            ),
+            (
+                "struct S {}\nimpl S { fn q[U: Eq](self: Self, u: U) -> U { u } }",
+                None,
+            ),
+            (
+                "// impl Tag for Box[Int]\nfn main() { let s = \"trait P[T: Eq]\" }",
+                None,
+            ),
+        ] {
+            assert_eq!(stage0_only_reason(src), reason, "{src}");
+            assert_eq!(shiki_syntax::parse_syntax(src).is_err(), reason.is_some());
+        }
+    }
+
+    /// Whatever Stage 0 parses keeps its routing.
+    #[test]
+    fn no_file_that_stage_0_parses_has_a_trait_form_of_adr_0391() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        for dir in ["compiler", "examples", "crates"] {
+            collect_shiki_files(&root.join(dir), &mut files);
+        }
+        assert!(files.len() > 100, "{}", files.len());
+        for file in files {
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let tokens = lex_code(&text);
+            let found = (0..tokens.len())
+                .filter(|i| matches!(tokens[*i].text, "trait" | "impl"))
+                .find_map(|i| trait_requires_stage2(&tokens, i));
+            if found.is_some() {
+                assert!(
+                    shiki_syntax::parse_syntax(&text).is_err(),
+                    "{}: {found:?}",
+                    file.display()
+                );
+            }
+        }
     }
 }

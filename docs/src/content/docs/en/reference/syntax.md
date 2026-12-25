@@ -12,8 +12,8 @@ description: Concise grammar and construct reference for Shiki Edition 2026.
 | Functions | `[pub \| pub(pkg)] [@no_alloc] [async] fn name[T: Bound]([local] x: T) -> R effects { ... } { ... }` |
 | Structs & Newtypes | `pub struct Point { pub x: F64 = 0.0, y: F64 }`, `pub newtype Port = Int where self >= 1 && self <= 65535` |
 | Enums | `pub enum Msg { Ping, Data(Array[U8]), Err { code: Int, text: String } }` |
-| Traits & Associated Consts | `pub trait Lim: Base { const MAX: Int; type Item; fn check(self: Self) -> Bool }` |
-| Impls & Blanket Impls | `impl Type { ... }`, `impl Trait for Type { ... }`, `impl[T: Show] Banner for T { ... }` |
+| Traits & Associated Consts | `pub trait Lim: Base { const MAX: Int; type Item; fn check(self: Self) -> Bool }`, `trait Holder[T: Eq] { fn map[U: Clone](self: Self, x: U) -> U }` |
+| Impls & Blanket Impls | `impl Type { ... }`, `impl Trait for Type { ... }`, `impl[T: Show] Banner for T { ... }`, `impl Show for Box[Int] { ... }` |
 | Constants & Macros | `pub const LIMIT: Int = 1024`, `pub(pkg) macro twice(x: Int) -> Int { x + x }` |
 | Effects & Contracts | `effect Log(msg: String)`, `requires cond`, `ensures cond`, `decreases expr`, `invariant cond` |
 | Tests | `@test fn my_test() { assert 1 + 1 == 2 }` |
