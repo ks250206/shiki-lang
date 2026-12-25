@@ -128,3 +128,33 @@ Methods that return an `Option` or an array (`get`, `find`, `split`, ...) still 
 ## Views on the Core Pipeline
 
 `shiki run --pipeline core` lowers arrays, strings and views of programs without output to Core IR, verifies them and then runs them. An escaping `local` view is stopped by the type checker (`SHK-T016`) first, so every pipeline reports the same diagnostic. The Core verifier also rejects IR that returns a value borrowed from a `local` parameter, or passes one to a parameter that is not `local`. Out of range, `view(lo, hi)` stops with `SHK-R007` "view lo..<hi out of bounds for length n" at the whole call. Positions count chars, so `"🍎式ABC".view(1, 3)` is `"式A"` (4 bytes). An element assignment `a[i] = v` defines an updated copy, so an alias or a view taken earlier keeps the old elements. Storage is copied only when it is shared. See [ADR 0268](https://github.com/ks250206/shiki-lang/blob/main/specification/0268-core-arrays-strings-and-views.md).
+
+## `affine + invariant` and Direct Synchronous `local` Borrows (Stage 2)
+
+With the Stage 2 compiler, `affine struct` declarations may include `invariant` clauses whose predicates purely observe copyable fields (consuming or referencing non-copy affine fields or performing effects inside an `invariant` is rejected with `SHK-T013` / `SHK-E001`). Calling `T.try_from(...)` always moves ownership of its affine arguments: on `Ok(v)` ownership transfers to `v`, and on `Err(msg)` the moved inputs are dropped and cannot be reused by the caller.
+
+Direct synchronous functions and methods may also take `affine` values by read-only non-moving `local` borrow (`local s: Session` or `local self: Self`), allowing multiple inspections before a final move/consume:
+
+```shiki
+affine struct Session {
+  id: Int,
+  invariant id > 0,
+}
+
+fn inspect(local s: Session) -> Int { s.id }
+fn consume(s: Session) -> Int { s.id * 10 }
+
+fn main() effects { Console } {
+  let s = Session { id: 7 }
+  let a = inspect(s)
+  let b = inspect(s)
+  let c = consume(s)
+  println(a + b + c)
+}
+```
+
+Borrow safety is enforced across the move checker (`SHK-T013`), local escape checker (`SHK-T016`), and Core IR verifier (`LocalEscape`):
+- Inside a callee, a borrowed `local` affine parameter may only have copyable fields read or be forwarded to another direct synchronous `local` parameter. Moving out of it, extracting owned (affine) fields, reassigning it, passing it to a non-`local` parameter, or returning/escaping it are all rejected.
+- Same-call borrow/consume aliasing conflicts such as `inspect(h, consume(h))` and `pair(consume(h), h)` are rejected.
+- Dynamic dispatch (`dyn`), `extern "C"` FFI functions, `@generator`, and `async` functions are excluded from non-moving affine borrows.
+- Stage 0-only builds fail closed with `SHK-B002` on `affine struct ... invariant` and `local` affine borrows. See [ADR 0401](https://github.com/ks250206/shiki-lang/blob/main/specification/0401-affine-invariant-local-borrow-result-lint.md).

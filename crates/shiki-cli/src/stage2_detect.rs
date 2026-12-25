@@ -1060,7 +1060,114 @@ fn fn_uses_generic_trait_bound(f: &shiki_syntax::Function, outer: &[TypeParam]) 
     })
 }
 
+fn type_mentions_affine(ty: &Type, affines: &HashSet<&str>) -> bool {
+    match ty {
+        Type::Named(n, args) => {
+            let short = n.text.rsplit(['.', ':']).next().unwrap_or(n.text.as_str());
+            if affines.contains(n.text.as_str()) || affines.contains(short) {
+                return true;
+            }
+            args.iter().any(|a| type_mentions_affine(a, affines))
+        }
+        Type::Function(ps, r, _) => {
+            ps.iter().any(|p| type_mentions_affine(p, affines)) || type_mentions_affine(r, affines)
+        }
+        Type::Tensor(_, dims, _) => dims.iter().any(|d| type_mentions_affine(d, affines)),
+        _ => false,
+    }
+}
+
+fn collect_affine_names<'a>(program: &'a Program, out: &mut HashSet<&'a str>) {
+    for s in &program.structs {
+        if s.affine {
+            out.insert(s.name.text.as_str());
+        }
+    }
+    for e in &program.enums {
+        if e.affine {
+            out.insert(e.name.text.as_str());
+        }
+    }
+}
+
+fn params_have_local_affine(
+    params: &[(shiki_syntax::Name, Type)],
+    is_local: impl Fn(usize) -> bool,
+    affines: &HashSet<&str>,
+    self_affine: bool,
+) -> bool {
+    if affines.is_empty() && !self_affine {
+        return false;
+    }
+    for (idx, (name, ty)) in params.iter().enumerate() {
+        if !is_local(idx) {
+            continue;
+        }
+        if self_affine && name.text == "self" {
+            return true;
+        }
+        if self_affine
+            && let Type::Named(n, _) = ty
+            && n.text == "Self"
+        {
+            return true;
+        }
+        if type_mentions_affine(ty, affines) {
+            return true;
+        }
+    }
+    false
+}
+
+fn program_has_local_affine(program: &Program, affines: &HashSet<&str>) -> bool {
+    if affines.is_empty() {
+        return false;
+    }
+    for f in &program.functions {
+        if params_have_local_affine(&f.params, |idx| f.is_local_param(idx), affines, false) {
+            return true;
+        }
+    }
+    for i in &program.impls {
+        let short = i
+            .target
+            .text
+            .rsplit(['.', ':'])
+            .next()
+            .unwrap_or(i.target.text.as_str());
+        let target_affine = affines.contains(i.target.text.as_str()) || affines.contains(short);
+        for m in &i.methods {
+            if params_have_local_affine(
+                &m.params,
+                |idx| m.is_local_param(idx),
+                affines,
+                target_affine,
+            ) {
+                return true;
+            }
+        }
+    }
+    for t in program.traits.iter().chain(&program.templates) {
+        for m in &t.methods {
+            if params_have_local_affine(&m.params, |idx| m.is_local_param(idx), affines, false) {
+                return true;
+            }
+        }
+        for d in &t.defaults {
+            if params_have_local_affine(&d.params, |idx| d.is_local_param(idx), affines, false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn program_requires_stage2(program: &Program) -> Option<&'static str> {
+    let mut affines = HashSet::new();
+    collect_affine_names(program, &mut affines);
+    if program_has_local_affine(program, &affines) {
+        return Some("local affine borrow");
+    }
     for f in &program.functions {
         if fn_uses_const_var(f, &[]) {
             return Some("const generic value expression");
@@ -1234,18 +1341,29 @@ pub fn stage0_only_reason(source: &str, guidance: Guidance) -> Option<&'static s
 /// `@derive` declaration across the given package sources, requiring Stage B
 /// confirmation from Stage 2.
 pub fn stage_a_package_candidate(sources: &[(String, String)]) -> bool {
-    sources.iter().any(|(_, text)| {
+    let mut any_affine = false;
+    let mut any_local = false;
+    for (_, text) in sources {
         let tokens = lex_code(text);
+        if tokens.iter().any(|t| t.text == "affine") {
+            any_affine = true;
+        }
+        if tokens.iter().any(|t| t.text == "local") {
+            any_local = true;
+        }
         if lexical_requires_stage2_tokens(&tokens).is_some() || has_dynamic_decl_tokens(&tokens) {
             return true;
         }
         match shiki_syntax::parse_syntax(text) {
-            Err(_) => true,
+            Err(_) => return true,
             Ok(program) => {
-                has_any_const_generic(&program) || program_requires_stage2(&program).is_some()
+                if has_any_const_generic(&program) || program_requires_stage2(&program).is_some() {
+                    return true;
+                }
             }
         }
-    })
+    }
+    any_affine && any_local
 }
 
 /// Best-effort Stage A package-wide scan starting from a filesystem entry path
@@ -1295,6 +1413,7 @@ pub fn stage0_only_reason_for_path(
         return None;
     }
 
+    let mut parsed_files: Vec<(PathBuf, Program)> = Vec::new();
     while let Some(path) = queue.pop() {
         let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if !visited.insert(key) {
@@ -1305,6 +1424,9 @@ pub fn stage0_only_reason_for_path(
         };
         if let Some(reason) = stage0_only_reason(&text, guidance) {
             return Some((path, reason));
+        }
+        if let Ok(program) = shiki_syntax::parse_syntax(&text) {
+            parsed_files.push((path.clone(), program));
         }
         if let Ok(imports) = crate::imports::parse_imports(&text) {
             let owner_dir = path
@@ -1327,6 +1449,17 @@ pub fn stage0_only_reason_for_path(
                         break;
                     }
                 }
+            }
+        }
+    }
+    let mut all_affines: HashSet<&str> = HashSet::new();
+    for (_, program) in &parsed_files {
+        collect_affine_names(program, &mut all_affines);
+    }
+    if !all_affines.is_empty() {
+        for (path, program) in &parsed_files {
+            if program_has_local_affine(program, &all_affines) {
+                return Some((path.clone(), "local affine borrow"));
             }
         }
     }
@@ -1838,5 +1971,41 @@ fn convert[T, X: Conv[T]](x: X) -> T {
                 );
             }
         }
+    }
+
+    #[test]
+    fn affine_invariant_and_local_affine_borrow_require_stage2() {
+        let inv = "affine struct Session { id: Int, invariant id > 0 }\nfn main() {}\n";
+        assert!(needs_stage2_frontend(inv));
+        assert_eq!(
+            stage_a_requires_stage2_source(inv),
+            Some("affine struct with invariant")
+        );
+        assert_eq!(
+            stage0_only_reason(inv, Guidance::FeaturesOnly),
+            Some("affine struct with invariant")
+        );
+
+        let local_borrow = "affine struct Session { id: Int }\nfn inspect(local s: Session) -> Int { s.id }\nfn main() {}\n";
+        assert!(needs_stage2_frontend(local_borrow));
+        assert_eq!(
+            stage_a_requires_stage2_source(local_borrow),
+            Some("local affine borrow")
+        );
+        assert_eq!(
+            stage0_only_reason(local_borrow, Guidance::FeaturesOnly),
+            Some("local affine borrow")
+        );
+
+        let local_self = "affine struct Session { id: Int }\nimpl Session { fn peek(local self: Self) -> Int { self.id } }\nfn main() {}\n";
+        assert_eq!(
+            stage_a_requires_stage2_source(local_self),
+            Some("local affine borrow")
+        );
+
+        // Non-affine local views remain Edition 2026 (do NOT require Stage 2).
+        let view = "fn head(local s: StrView) -> Int { s.len() }\nfn main() {}\n";
+        assert!(stage_a_requires_stage2_source(view).is_none());
+        assert!(stage0_only_reason(view, Guidance::FeaturesOnly).is_none());
     }
 }

@@ -159,6 +159,7 @@ pub struct Adt {
   pub item: Named,
   pub params: Array[Named],
   pub shape: Shape,
+  pub affine: Bool,
 }
 
 pub struct Param {
@@ -1443,9 +1444,10 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
       i += 1
     }
     let (item, i) = named(ts, i)?
-    done(ts, i)?
+    let affine = is_word(ts, i, "affine")
+    done(ts, if affine { i + 1 } else { i })?
     let shape = if head == "record" { Shape.Record([]) } else { Shape.Enum([]) }
-    r.adt = Some(Adt { module_id, item, params, shape })
+    r.adt = Some(Adt { module_id, item, params, shape, affine })
     return Ok(r)
   }
   if head == "variant" || head == "field" {

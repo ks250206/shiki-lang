@@ -477,6 +477,10 @@ name = "selfhost_phase17_query_api"
 path = "tests/selfhost_phase17_query_api.rs"
 
 [[test]]
+name = "selfhost_phase17_affine_borrow"
+path = "tests/selfhost_phase17_affine_borrow.rs"
+
+[[test]]
 name = "selfhost_tests_dir_parity"
 path = "tests/selfhost_tests_dir_parity.rs"
 

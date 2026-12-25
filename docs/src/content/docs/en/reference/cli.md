@@ -24,7 +24,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki test [PATH] [--list] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--junit FILE] [--no-capture]` | [List and run Stage 2 tests with snapshots and JUnit XML](../../guide/tools/#run-stage-2-tests-in-ci). LCOV requires `--frontend stage0 --coverage-lcov FILE` |
 | `shiki run PATH --target jit` / `shiki test [PATH] --target jit` | [Compile in-process with Cranelift and run](#cranelift-jit); the whole program is checked first, and anything unsupported exits with `SHK-B001` before it runs |
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
-| `shiki lint [PATH] [--fix]` | Static lint checks (`SHK-W001`–`W010`) and auto-formatting |
+| `shiki lint [PATH] [--fix]` | Static lint checks (`SHK-W001`–`W011`) and auto-formatting |
 | `shiki doc [PATH] [--format json]` | Generate Markdown/JSON API documentation (`pub` items & associated constants) |
 | `shiki repl` / `shiki lsp` / `shiki mcp` | Interactive REPL, Language Server, and Model Context Protocol server |
 | `shiki notebook FILE [serve \| --html \| --ipynb]` | Reactive notebook execution & export |
@@ -321,6 +321,7 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 | `SHK-B007` | Warning: a native or WASI Preview 1 (`--target wasm`, including omitted `--target`) build with the deprecated `--pipeline legacy` (or `SHIKI_PIPELINE=legacy`), which bundles the interpreter and source. See [Build](../../guide/build/#bundling-the-interpreter-is-deprecated) |
 | `SHK-B008` | `--explain` note: whether the runtime check of a `newtype` or `invariant` was removed, and why. See [Checks the compiler removes](../../guide/data/#checks-the-compiler-removes) |
 | `SHK-W001`–`W010` | `shiki lint` warnings |
+| `SHK-W001`–`W011` | `shiki lint` warnings (including Stage 2 discarded `Result` lint `SHK-W011` / `unused_result`) |
 
 ## Exit Codes & Environment Variables
 

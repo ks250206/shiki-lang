@@ -605,7 +605,7 @@ pub fn builtin(name: String) -> ir.Adt {
     params = params.push(generated("E"))
     variants = [ir.Variant { item: generated("Ok"), fields: [field("0", 0)] }, ir.Variant { item: generated("Err"), fields: [field("0", 1)] }]
   }
-  ir.Adt { module_id: 0, item: generated(name), params, shape: ir.Shape.Enum(variants) }
+  ir.Adt { module_id: 0, item: generated(name), params, shape: ir.Shape.Enum(variants), affine: false }
 }
 
 fn named(file: Int, n: ast.Name) -> ir.Named {
@@ -656,7 +656,7 @@ fn host_record(name: String) -> Array[(String, ir.Ty)] {
 
 fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: String) -> Result[ir.Adt, resolve.Problem] {
   if name == "$Cell" {
-    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("value", 0)]) })
+    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("value", 0)]), affine: false })
   }
   let mut fs: Array[ir.Field] = []
   for (field, ty) in host_record(name) {
@@ -664,15 +664,15 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
     fs = fs.push(ir.Field { item: generated(field), ty })
   }
   if !fs.is_empty() {
-    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [], shape: ir.Shape.Record(fs) })
+    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [], shape: ir.Shape.Record(fs), affine: false })
   }
   // Retain the unit in the shape of imported scientific records. Complex
   // quantities have record fields and cannot use packed F64 pair storage.
   if name.starts_with("@quantity:") {
-    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [], shape: ir.Shape.Record([ir.Field { item: generated("value"), ty: ir.Ty.F64 }]) })
+    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [], shape: ir.Shape.Record([ir.Field { item: generated("value"), ty: ir.Ty.F64 }]), affine: false })
   }
   if name == "@Complex" || name == "@ComplexQuantity" {
-    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("0", 0), field("1", 0)]) })
+    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [generated("T")], shape: ir.Shape.Record([field("0", 0), field("1", 0)]), affine: false })
   }
   if name == "Option" || name == "Result" {
     return Ok(builtin(name))
@@ -684,20 +684,16 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
       params = params.push(generated("T" + i.to_string()))
       fs = fs.push(field(i.to_string(), i))
     }
-    return Ok(ir.Adt { module_id: 0, item: generated(types.TUPLE), params, shape: ir.Shape.Record(fs) })
+    return Ok(ir.Adt { module_id: 0, item: generated(types.TUPLE), params, shape: ir.Shape.Record(fs), affine: false })
   }
   for i in 0..<g.modules.len() {
     let m = g.modules[i]
     let module_id = modules.get(m.file).unwrap_or(0)
     for r in m.program.structs {
       if m.prefix + r.name.text != name { continue }
-      // `moves` already checked every use; Core has no affine types.
-      if r.affine && !table.bootstrap && !table.library && !table.language.records {
-        return Err(resolve.problem("SHK-B001", resolve.Loc { file: m.file, start: r.name.span.start, end: r.name.span.end }, "unsupported Core record"))
-      }
       for a in r.generics { params = params.push(named(m.file, a.name)) }
       let fs = fields(table, g, i, resolve.generic_names(r.generics), r.fields)?
-      return Ok(ir.Adt { module_id, item: ir.Named { name: qualified(g, i, r.name.text), ..named(m.file, r.name) }, params, shape: ir.Shape.Record(fs) })
+      return Ok(ir.Adt { module_id, item: ir.Named { name: qualified(g, i, r.name.text), ..named(m.file, r.name) }, params, shape: ir.Shape.Record(fs), affine: r.affine })
     }
     for e in m.program.enums {
       if m.prefix + e.name.text != name { continue }
@@ -707,7 +703,7 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
         let fs = fields(table, g, i, resolve.generic_names(e.generics), v.fields)?
         vs = vs.push(ir.Variant { item: ir.Named { name: qualified(g, i, v.name.text), ..named(m.file, v.name) }, fields: fs })
       }
-      return Ok(ir.Adt { module_id, item: ir.Named { name: qualified(g, i, e.name.text), ..named(m.file, e.name) }, params, shape: ir.Shape.Enum(vs) })
+      return Ok(ir.Adt { module_id, item: ir.Named { name: qualified(g, i, e.name.text), ..named(m.file, e.name) }, params, shape: ir.Shape.Enum(vs), affine: e.affine })
     }
   }
   if name == "@Mutex" && g.records.contains_key("Mutex") {
@@ -720,7 +716,7 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
     let plain = name == "Mutex" || name == "Semaphore"
     let params = if plain { [] } else { [generated("T")] }
     let fs = if plain { [] } else { [field("value", 0)] }
-    return Ok(ir.Adt { module_id: 0, item: generated("@host::" + handle), params, shape: ir.Shape.Record(fs) })
+    return Ok(ir.Adt { module_id: 0, item: generated("@host::" + handle), params, shape: ir.Shape.Record(fs), affine: false })
   }
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
 }

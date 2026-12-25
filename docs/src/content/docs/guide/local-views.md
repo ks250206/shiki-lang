@@ -131,3 +131,7 @@ fn main() effects { Console } {
 ## Core の経路でのビュー
 
 `shiki run --pipeline core` は、出力を伴わないプログラムの配列・文字列・ビューを Core の中間表現に変換し、検証したうえで実行します。`local` の脱出は型検査（`SHK-T016`）で先に止まるため、どの経路を選んでも同じ診断になります。Core の検証器も、`local` の引数から借りた値を返したり、`local` でない引数に渡したりする中間表現を拒否します。`view(lo, hi)` は範囲外のとき `SHK-R007`「view lo..<hi out of bounds for length n」で止まり、位置は呼び出し全体です。位置は文字単位で数えるので、`"🍎式ABC".view(1, 3)` は `"式A"`（4 バイト）になります。詳しくは [ADR 0268](https://github.com/ks250206/shiki-lang/blob/main/specification/0268-core-arrays-strings-and-views.md) を参照してください。
+
+## `affine` 値の直接同期 `local` 借用（Stage 2）
+
+Stage 2 では、直接同期呼び出しの `local` 引数（`local s: Session` や `local self: Self`）を使って `affine` 構造体を消費せずに読み取り専用で借用できます。借用した引数からの move、非コピーフィールドの取り出し、再代入、非 `local` 引数への転送、脱出、および同一呼び出し内の借用・消費競合（`inspect(h, consume(h))` 等）は型検査と Core 検証器の両方で拒否されます。`async`・`extern`・`dyn` は対象外です。詳しくは [型で操作の順序を守る](../typestate/) および [ADR 0401](https://github.com/ks250206/shiki-lang/blob/main/specification/0401-affine-invariant-local-borrow-result-lint.md) を参照してください。

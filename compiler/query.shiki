@@ -873,7 +873,7 @@ fn extract_quoted_after(message: String, marker: String) -> Option[String] {
   if name.is_empty() { None } else { Some(name) }
 }
 
-fn enrich_diagnostic(p: Problem, sources: Array[(String, String)], modules: Array[Module], diag_mapper: SpanMapper, mod_mapper: SpanMapper) -> AnalysisDiag {
+fn enrich_diagnostic(p: Problem, severity: String, sources: Array[(String, String)], modules: Array[Module], diag_mapper: SpanMapper, mod_mapper: SpanMapper) -> AnalysisDiag {
   let span_opt = map_loc_opt(diag_mapper, p.at)
   let owner_file = match span_opt { Some(l) => l.file, None => -1 }
   let message = p.message
@@ -929,9 +929,12 @@ fn enrich_diagnostic(p: Problem, sources: Array[(String, String)], modules: Arra
       }
     }
 
-    // 4. SHK-T015 discarded pure value -> suggested `let _ = ` binding fix
+    // 4. SHK-T015 discarded pure value / SHK-W011 discarded Result -> suggested `let _ = ` binding fix
     if p.code == "SHK-T015" {
       fixes = fixes.push(SuggestedFix { title: "Bind discarded value with 'let _ = ...'", edits: [TextEdit { span: Loc { file: span.file, start: span.start, end: span.start }, replacement: "let _ = " }] })
+    }
+    if p.code == "SHK-W011" {
+      fixes = fixes.push(SuggestedFix { title: "Bind discarded Result with 'let _ = ...'", edits: [TextEdit { span: Loc { file: span.file, start: span.start, end: span.start }, replacement: "let _ = " }] })
     }
 
     // 5. SHK-E001 missing effect -> related enclosing function + suggested `effects { ... }` fix
@@ -958,7 +961,7 @@ fn enrich_diagnostic(p: Problem, sources: Array[(String, String)], modules: Arra
     }
   }
 
-  AnalysisDiag { code: p.code, severity: "error", message, span: span_opt, related, fixes }
+  AnalysisDiag { code: p.code, severity, message, span: span_opt, related, fixes }
 }
 
 fn diag_json(d: AnalysisDiag) -> String {
@@ -1386,7 +1389,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
         symbols = extract_symbols(sources, fallback_mods, req_mapper, None)
         // Primary diagnostic uses `order_mapper` (DFS -> request), while `fallback_mods`
         // declaration lookups (`related` / `suggestedFixes`) use `req_mapper` (request order).
-        diagnostics = diagnostics.push(enrich_diagnostic(p, sources, fallback_mods, order_mapper, req_mapper))
+        diagnostics = diagnostics.push(enrich_diagnostic(p, "error", sources, fallback_mods, order_mapper, req_mapper))
       },
       Ok(modules) => {
         let (fmap, loaded_req) = build_resolved_file_map(sources, modules)
@@ -1405,14 +1408,14 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
         match resolve.globals(modules) {
           Err(p) => {
             symbols = extract_symbols(sources, modules, mapper, None).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
-            diagnostics = diagnostics.push(enrich_diagnostic(p, sources, modules, mapper, mapper))
+            diagnostics = diagnostics.push(enrich_diagnostic(p, "error", sources, modules, mapper, mapper))
           },
           Ok(g) => {
             let hits = reusable(old, sources, g)
             match infer.check_missing(g, true, hits) {
               Err(p) => {
                 symbols = extract_symbols(sources, g.modules, mapper, None).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
-                diagnostics = diagnostics.push(enrich_diagnostic(p, sources, g.modules, mapper, mapper))
+                diagnostics = diagnostics.push(enrich_diagnostic(p, "error", sources, g.modules, mapper, mapper))
               },
               Ok((fresh, problems)) => {
                 let checked = restore(fresh, old, hits)
@@ -1422,7 +1425,17 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
                 }
                 symbols = extract_symbols(sources, checked.g.modules, mapper, Some(checked)).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
                 for p in problems {
-                  diagnostics = diagnostics.push(enrich_diagnostic(p, sources, checked.g.modules, mapper, mapper))
+                  diagnostics = diagnostics.push(enrich_diagnostic(p, "error", sources, checked.g.modules, mapper, mapper))
+                }
+                let mut seen_warnings: Set[String] = Set.new()
+                for w in checked.warnings {
+                  if let Some(mapped) = map_loc(mapper, w.at) {
+                    let dedup = w.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + w.message
+                    if !seen_warnings.contains(dedup) {
+                      seen_warnings = seen_warnings.insert(dedup)
+                      diagnostics = diagnostics.push(enrich_diagnostic(w, "warning", sources, checked.g.modules, mapper, mapper))
+                    }
+                  }
                 }
                 // Map resolved types to original-source byte spans, deduplicated and sorted.
                 let mut seen_types: Set[Int] = Set.new()

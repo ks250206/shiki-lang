@@ -131,3 +131,7 @@ fn main() effects { Console } {
 ```
 
 The example prints only `Int`s, so it also runs with `--pipeline core`, which runs these rules as Core IR with every exit expanded ([ADR 0269](https://github.com/ks250206/shiki-lang/blob/main/specification/0269-unified-early-exits-cleanup-and-postconditions.md)); the cleanups a trap runs are explicit per-block handlers (`unwind bN`), visible with `shiki build file.shiki --target core-ir`.
+
+## Discarded `Result` Warning (`SHK-W011`)
+
+Silently discarding a `Result[T, E]` returned from an effectful call or user-defined function emits a Stage 2 lint warning **`SHK-W011`** (`unused_result`), aligned with `SHK-T015` for pure expressions. Handle the `Result` with `?`, `match`, or a binding, explicitly discard it with `let _ = ...` (or a `Unit`-returning helper such as `ignore(...)`), or suppress a specific statement with `// shiki-allow SHK-W011 <reason>` (or `[lint]` severity settings in `shiki.toml`). See [ADR 0401](https://github.com/ks250206/shiki-lang/blob/main/specification/0401-affine-invariant-local-borrow-result-lint.md).

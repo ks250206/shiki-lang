@@ -53,6 +53,8 @@ pub struct St {
   pub holes: Array[Hole],
   pub all_holes: Array[Hole],
   pub discards: Array[Problem],
+  pub warnings: Array[Problem],
+  pub all_warnings: Array[Problem],
   pub performed: Int,
   pub associated: Map[Int, Array[TypeExpr]],
   // The type arguments that only the effects of a function name, by the site
@@ -6880,7 +6882,9 @@ fn statement(st: St, id: Int, stmt: Statement) -> Out {
     Statement.Discard => {
       let before = st.performed
       let (st, ty) = expr(st, c[0])?
+      let had_discard = st.discards.len()
       let st = if st.performed == before { discarded(st, c[0], ty) } else { st }
+      let st = if st.discards.len() == had_discard { discarded_result(st, c[0], ty) } else { st }
       Ok((st, ty))
     },
     Statement.Assert => {
@@ -7565,7 +7569,26 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
   for h in st.holes {
     all_holes = all_holes.push(Hole { ty: res(st, h.ty), ..h })
   }
-  Ok(St { nat_sites: [], nat_calls: [], types: types_out, all_holes, holes: [], discards: [], keys: [], comparisons: [], uses: [], demands: [], pending: [], copied: [], const_args: [], methods: [], messages: [], named: [], ..st })
+  let all_warnings = st.all_warnings.concat(st.warnings)
+  Ok(St { warnings: [], all_warnings, nat_sites: [], nat_calls: [], types: types_out, all_holes, holes: [], discards: [], keys: [], comparisons: [], uses: [], demands: [], pending: [], copied: [], const_args: [], methods: [], messages: [], named: [], ..st })
+}
+
+// Silently discarded Result values from effectful calls or user functions
+// (ADR 0401, SHK-W011). Pure non-user expressions already reported as SHK-T015
+// are skipped by the caller so each statement produces at most one diagnostic.
+fn discarded_result(st: St, id: Int, ty: Ty) -> St {
+  let ty = res(st, ty)
+  match ty {
+    Ty.TyResult(_, _) => (),
+    _ => return st,
+  }
+  let e = st.arena[id]
+  if e.span.start >= 2147483648 || st.erased_body || st.contract {
+    return st
+  }
+  let shown = types.show(ty)
+  let message = "the Result value of type " + shown + " is discarded; handle it with `?` or `match`, or write `let _ = ...` to discard it"
+  St { warnings: st.warnings.push(fail(st, e.span, "SHK-W011", message)), ..st }
 }
 
 // Discarded values of expressions without effects (ADR 0122, SHK-T015).
@@ -7742,7 +7765,7 @@ fn obligations(st: St) -> Result[Unit, Problem] {
     let mut params: Set[String] = Set.new()
     for name in o.params { params = params.insert(name) }
     let affine = moves.Rules { params, ..st.affine }
-    match function(St { lenient: false, problems: [], obligations: [], affine, ..st }, o.callee) {
+    match function(St { lenient: false, problems: [], obligations: [], warnings: [], all_warnings: [], affine, ..st }, o.callee) {
       Ok(done) => for inner in done.obligations { queue = queue.push(moves.Obligation { at: o.at, shown: o.shown, ..inner }) },
       Err(_) => return Err(resolve.problem("SHK-T013", o.at, format("{} requires a copyable {}: {} is affine", display(o.callee.name).replace("::", "."), o.params.join(", "), o.shown))),
     }
@@ -8159,7 +8182,7 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let f = sig.function
   // The facts of a `where` clause hold in the whole body (ADR 0402).
   let g = if st.g.nats == Some(sig.nats) { st.g } else { Globals { nats: Some(sig.nats), ..st.g } }
-  let st = St { g, nat_sites: [], nat_calls: [], m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], const_args: [], methods: [], messages: [], uses: [], demands: [], pending: [], named: [], items: [], equalities: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
+  let st = St { warnings: [], g, nat_sites: [], nat_calls: [], m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], const_args: [], methods: [], messages: [], uses: [], demands: [], pending: [], named: [], items: [], equalities: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
   let decl_row = Row { callback: sig.asynchronous && sig.name != md.prefix + f.signature.name.text, ..sig.row }
   let st = St { types: st.types.insert(resolve.packed(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
   let st = define(st, sig.decl, sig.decl)
@@ -8240,7 +8263,7 @@ fn lenient_function(st: St, sig: FnSig) -> Result[St, Problem] {
 // `reread` are the files whose check also depends on the body of a method.
 // Checking can rewrite the sources, for example to fill in default arguments.
 // `origins` has the pieces of each file as `origin` writes them.
-pub struct Checked { pub origins: Array[String], pub reread: Array[Int], pub pattern_types: Map[Int, Ty], pub associated: Map[Int, Array[TypeExpr]], pub instances: Map[Int, Array[(String, Ty)]], pub calls: Array[Arguments], pub coercions: Map[Int, (Loc, Ty, Ty)], pub selections: Array[(Loc, resolve.Selection)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
+pub struct Checked { pub warnings: Array[Problem], pub origins: Array[String], pub reread: Array[Int], pub pattern_types: Map[Int, Ty], pub associated: Map[Int, Array[TypeExpr]], pub instances: Map[Int, Array[(String, Ty)]], pub calls: Array[Arguments], pub coercions: Map[Int, (Loc, Ty, Ty)], pub selections: Array[(Loc, resolve.Selection)], pub g: Globals, pub defs: Array[(Loc, Loc)], pub types: Array[(Loc, Ty)] }
 
 pub fn check(g: Globals) -> Result[Checked, Problem] {
   let (c, problems) = check_all(g, false)?
@@ -8254,7 +8277,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
 }
 
 fn blank(g: Globals, lenient: Bool, affine: moves.Rules) -> St {
-  St { nat_module: false, nat_edges: [], nat_failures: [], nat_sites: [], nat_calls: [], lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], equalities: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], g, awaited: None, async_base: 0, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, instance: ([], []), masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
+  St { warnings: [], all_warnings: [], nat_module: false, nat_edges: [], nat_failures: [], nat_sites: [], nat_calls: [], lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], equalities: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], g, awaited: None, async_base: 0, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, instance: ([], []), masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
 }
 
 // Whether the type of a closed choice meets the bounds of its impl. Code that
@@ -8448,7 +8471,7 @@ fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, A
   for (_, t) in st.types.iter() { out = out.push(t) }
   let mut selections: Array[(Loc, resolve.Selection)] = []
   for (_, found) in st.selections.iter() { selections = selections.push(found) }
-  Ok((Checked { origins: [], reread: st.obligations.iter().map(fn(o: moves.Obligation) { o.at.file }).collect(), pattern_types: st.pattern_types, associated: st.associated, instances: st.instances, calls: st.calls, coercions: st.coercions, selections, g: Globals { nats: None, ..g }, defs, types: out }, problems.concat(st.problems)))
+  Ok((Checked { warnings: st.all_warnings, origins: [], reread: st.obligations.iter().map(fn(o: moves.Obligation) { o.at.file }).collect(), pattern_types: st.pattern_types, associated: st.associated, instances: st.instances, calls: st.calls, coercions: st.coercions, selections, g: Globals { nats: None, ..g }, defs, types: out }, problems.concat(st.problems)))
 }
 
 @test

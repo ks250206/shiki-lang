@@ -463,3 +463,56 @@ fn shared_handles_of_a_local_record_escape() {
     assert check_package([("@", field(ty))]).unwrap_err().code == "SHK-T016"
   }
 }
+
+@test
+fn affine_invariant_rules() {
+  // Valid affine + invariant (copyable field predicate) and local non-moving borrow.
+  let ok_src = "affine struct Session { id: Int, invariant id > 0 }\nfn inspect(local s: Session) -> Int { s.id }\nfn forward(local s: Session) -> Int { inspect(s) }\nfn consume(s: Session) -> Int { s.id }\nfn f() -> Int {\n  let s = Session { id: 7 }\n  let a = inspect(s)\n  let b = forward(s)\n  let c = consume(s)\n  a + b + c\n}\n"
+  assert check_package([("@", ok_src)]).is_ok()
+
+  // Reject non-copy (affine) field access inside affine struct invariant.
+  let bad_inv_move = "affine struct Tok { n: Int }\nfn eat(t: Tok) -> Bool { t.n > 0 }\naffine struct Bad { t: Tok, invariant eat(t) }\n"
+  assert check_package([("@", bad_inv_move)]).unwrap_err().code == "SHK-T013"
+  let bad_inv_field = "affine struct Tok { n: Int }\naffine struct Bad { t: Tok, invariant t.n > 0 }\n"
+  assert check_package([("@", bad_inv_field)]).unwrap_err().code == "SHK-T013"
+  let bad_inv_eff = "affine struct Bad { id: Int, invariant { println(id); id > 0 } }\n"
+  assert check_package([("@", bad_inv_eff)]).unwrap_err().code == "SHK-E001"
+}
+
+@test
+fn local_affine_borrow_rejections() {
+  // Reject moving, extracting owned field, reassigning, forwarding to owner, or returning borrowed local.
+  let base = "affine struct Tok { n: Int }\naffine struct Box { tok: Tok, id: Int }\nfn eat(b: Box) -> Int { b.id }\n"
+  for bad in [
+    "fn f(local b: Box) -> Int { let x = b\n eat(x) }\n",
+    "fn f(local b: Box) -> Tok { b.tok }\n",
+    "fn f(local b: Box) -> Box { b }\n",
+    "fn f(local b: Box) -> Int { eat(b) }\n",
+    "fn f(local b: Box, other: Box) -> Int { b = other\n b.id }\n",
+  ] {
+    assert check_package([("@", base + bad)]).is_err()
+  }
+}
+
+@test
+fn local_affine_borrow_aliasing_and_scope() {
+  // Reject same-call borrow/consume aliasing conflicts in both argument orders.
+  let alias_base = "affine struct S { id: Int }\nfn consume(s: S) -> Int { s.id }\nfn two_a(local s: S, n: Int) -> Int { s.id + n }\nfn two_b(n: Int, local s: S) -> Int { s.id + n }\n"
+  assert check_package([("@", alias_base + "fn f() -> Int { let s = S { id: 1 }\n two_a(s, consume(s)) }\n")]).unwrap_err().code == "SHK-T013"
+  assert check_package([("@", alias_base + "fn f() -> Int { let s = S { id: 1 }\n two_b(consume(s), s) }\n")]).unwrap_err().code == "SHK-T013"
+
+  // Reject dyn and async local affine borrows.
+  let bad_dyn = "affine struct S { id: Int }\ntrait View { fn peek(self: Self, local s: S) -> Int }\nstruct Impl {}\nimpl View for Impl { fn peek(self: Impl, local s: S) -> Int { s.id } }\nfn f(v: dyn View) -> Int { let s = S { id: 1 }\n v.peek(s) }\n"
+  assert check_package([("@", bad_dyn)]).is_err()
+  let bad_async = "affine struct S { id: Int }\nasync fn f(local s: S) -> Int effects { Async } { s.id }\n"
+  assert check_package([("@", bad_async)]).unwrap_err().code == "SHK-T016"
+}
+
+@test
+fn stage2_emits_result_discard_warning() {
+  let src = "fn pure_res(x: Int) -> Result[Int, String] { Ok(x) }\nfn eff_res(x: Int) -> Result[Unit, String] effects { Console } { println(x); Ok(()) }\nfn f() effects { Console } {\n  pure_res(1)\n  eff_res(2)\n  let _ = pure_res(3)\n  let _ = eff_res(4)\n}\n"
+  let checked = check_package([("@", src)]).unwrap()
+  assert checked.warnings.len() == 2
+  assert checked.warnings[0].code == "SHK-W011"
+  assert checked.warnings[1].code == "SHK-W011"
+}

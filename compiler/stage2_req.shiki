@@ -276,6 +276,22 @@ pub fn lexical_reason(source: String) -> String {
         return "user-defined unit dimension"
       }
     }
+    if w == "affine" && i + 1 < n && words[i + 1] == "struct" {
+      let mut j = i + 2
+      while j < n && words[j] != "{" && words[j] != ";" { j += 1 }
+      if j < n && words[j] == "{" {
+        let mut depth = 0
+        for k in j..<n {
+          if words[k] == "{" { depth += 1 }
+          else if words[k] == "}" {
+            depth -= 1
+            if depth <= 0 { break }
+          } else if words[k] == "invariant" && depth == 1 {
+            return "affine struct with invariant"
+          }
+        }
+      }
+    }
     if w == "Quantity" && i + 2 < n && words[i + 1] == "[" && ["F32", "F16", "BF16"].contains(words[i + 2]) {
       return "non-F64 Quantity type"
     }
@@ -808,11 +824,100 @@ fn has_bounds(params: Array[TypeParam]) -> Bool { params.iter().any(fn(g: TypePa
 fn own_bounds(params: Array[TypeParam], outer: Array[String]) -> Bool {
   has_bounds(params.iter().filter(fn(g: TypeParam) { !outer.contains(g.name.text) }).collect())
 }
+fn type_mentions_affine(t: TypeExpr, affines: Set[String]) -> Bool {
+  match t.kind {
+    TypeKind.Named(n, args) => {
+      let base = match n.text.rsplit_once(".") {
+        Some((_, short)) => short,
+        None => n.text,
+      }
+      if affines.contains(n.text) || affines.contains(base) {
+        return true
+      }
+      args.iter().any(fn(a: TypeExpr) { type_mentions_affine(a, affines) })
+    },
+    TypeKind.Tuple(args) => args.iter().any(fn(a: TypeExpr) { type_mentions_affine(a, affines) }),
+    TypeKind.Function(ps, r, _, _) => ps.iter().any(fn(a: TypeExpr) { type_mentions_affine(a, affines) }) || type_mentions_affine(r, affines),
+    _ => false,
+  }
+}
+
+fn program_affine_names(p: Program, out: Set[String]) -> Set[String] {
+  let mut out = out
+  for s in p.structs {
+    if s.affine { out = out.insert(s.name.text) }
+  }
+  for e in p.enums {
+    if e.affine { out = out.insert(e.name.text) }
+  }
+  out
+}
+
+fn proto_has_local_affine(sig: ast.Prototype, affines: Set[String], self_affine: Bool) -> Bool {
+  if affines.is_empty() && !self_affine {
+    return false
+  }
+  for param in sig.params {
+    if !param.borrowed { continue }
+    if self_affine && param.name.text == "self" {
+      return true
+    }
+    if let Some(t) = param.annotation {
+      if self_affine {
+        if let TypeKind.Named(n, _) = t.kind {
+          if n.text == "Self" {
+            return true
+          }
+        }
+      }
+      if type_mentions_affine(t, affines) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn program_has_local_affine(p: Program, affines: Set[String]) -> Bool {
+  if affines.is_empty() {
+    return false
+  }
+  for f in p.functions {
+    if proto_has_local_affine(f.signature, affines, false) {
+      return true
+    }
+  }
+  for i in p.impls {
+    let target_affine = type_mentions_affine(i.target, affines)
+    for m in i.methods {
+      if proto_has_local_affine(m.signature, affines, target_affine) {
+        return true
+      }
+    }
+  }
+  for tr in p.traits {
+    for m in tr.methods {
+      if proto_has_local_affine(m, affines, false) {
+        return true
+      }
+    }
+    for d in tr.defaults {
+      if proto_has_local_affine(d.signature, affines, false) {
+        return true
+      }
+    }
+  }
+  false
+}
 
 // Inspect a parsed or macro-expanded AST for constructs requiring Stage 2.
 pub fn program_reason(p: Program) -> String {
   if !p.derivations.is_empty() {
     return "typed derive template"
+}
+  let affines = program_affine_names(p, Set.new())
+  if program_has_local_affine(p, affines) {
+    return "local affine borrow"
   }
   for s in p.structs {
     if s.affine && !s.invariants.is_empty() {
@@ -950,10 +1055,17 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
       return lex
     }
   }
+  let mut all_affines: Set[String] = Set.new()
+  for md in modules {
+    all_affines = program_affine_names(md.program, all_affines)
+  }
   for md in modules {
     let ast_reason = program_reason(md.program)
     if ast_reason != "" {
       return ast_reason
+    }
+    if program_has_local_affine(md.program, all_affines) {
+      return "local affine borrow"
     }
   }
   ""

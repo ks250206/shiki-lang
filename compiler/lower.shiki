@@ -139,13 +139,11 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   }
   // Refinement constructors assign one synthetic span to the parameter,
   // checked record and Result arms. Use the signature for the outer nodes.
-  if cx.p.table.library || cx.p.table.language.records || cx.p.table.wasm {
-    let f = cx.p.functions[cx.source]
-    if f.name.ends_with("@try_from") && at.start == f.decl.start && at.end == f.decl.end {
-      match cx.arena[id].kind {
-        Syntax.Expr(ExprKind.If) | Syntax.Expr(ExprKind.Call(_)) => return Ok(mono.instantiate(cx.p, f.result, cx.names, cx.args)),
-        _ => {},
-      }
+  let f = cx.p.functions[cx.source]
+  if f.name.ends_with("@try_from") && at.start == f.decl.start && at.end == f.decl.end {
+    match cx.arena[id].kind {
+      Syntax.Expr(ExprKind.If) | Syntax.Expr(ExprKind.Call(_)) => return Ok(mono.instantiate(cx.p, f.result, cx.names, cx.args)),
+      _ => {},
     }
   }
   match cx.p.types.get(hir.key(at)) {
@@ -9237,7 +9235,7 @@ fn coroutine(cx0: Context, jobs: mono.Queue, index: Int, owner: Int, signature: 
     }
     variants = variants.push(ir.Variant { item: ir.Named { name: "S" + k.to_string(), span: point.span }, fields })
   }
-  let adt = ir.Adt { module_id: signature.module_id, item: ir.Named { name: name + "$frame", span: at }, params: [], shape: ir.Shape.Enum(variants) }
+  let adt = ir.Adt { module_id: signature.module_id, item: ir.Named { name: name + "$frame", span: at }, params: [], shape: ir.Shape.Enum(variants), affine: false }
   Ok((async_sm.renumber(pruned), end.jobs, Some((owner, adt))))
 }
 

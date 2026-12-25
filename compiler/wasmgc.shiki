@@ -6475,7 +6475,7 @@ fn check_messages(p: ir.Program, wasi: Bool, moved: Array[ir.Span]) -> Result[Un
     match t {
       // Without its type at run time, it cannot be measured.
       ir.Ty.Dyn(_, _) => "a trait object",
-      ir.Ty.Adt(a, _) if moved.contains(p.adts[a].item.span) => "an affine record",
+      ir.Ty.Adt(a, _) if (!wasi && p.adts[a].affine) || moved.contains(p.adts[a].item.span) => "an affine record",
       // The order of the keys needs `value.cmp` for strings.
       ir.Ty.Adt(_, args) if !wasi && tree_label(p, t) != "" && !args.is_empty() && inside(p, args[0], text) != "" => "a collection with String keys",
       _ => "",

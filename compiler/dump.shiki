@@ -60,7 +60,8 @@ fn adt(index: Int, a: ir.Adt) -> String {
     }
     params = " [" + ps.join(", ") + "]"
   }
-  let mut out = kind + " a" + ir.index_text(index) + " m" + ir.index_text(a.module_id) + params + " " + named(a.item) + "\n"
+  let suffix = if a.affine { " affine" } else { "" }
+  let mut out = kind + " a" + ir.index_text(index) + " m" + ir.index_text(a.module_id) + params + " " + named(a.item) + suffix + "\n"
   match a.shape {
     ir.Shape.Record(fs) => {
       out += fields("  ", fs)

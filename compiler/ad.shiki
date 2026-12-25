@@ -268,7 +268,7 @@ fn link_runtime(cx: Cx, at: ir.Span) -> Result[Cx, Failure] {
         ir.Shape.Enum(out)
       },
     }
-    all = all.push(ir.Adt { module_id: cx.module_id, item: ir.Named { name: MODULE + "::" + name, span: at }, params: a.params, shape })
+    all = all.push(ir.Adt { module_id: cx.module_id, item: ir.Named { name: MODULE + "::" + name, span: at }, params: a.params, shape, affine: a.affine })
   }
   let mut names: Array[String] = []
   for f in rt.functions { names = names.push(resolve_name(f.signature.item.name)) }

@@ -120,9 +120,15 @@ fn may_borrow(g: Globals, t: Ty, seen: Set[String]) -> Bool {
       }
       let seen = seen.insert(name)
       if let Some(r) = g.records.get(name) {
+        if r.source.affine {
+          return true
+        }
         return r.fields.iter().any(fn(f: resolve.FieldInfo) { may_borrow(g, f.ty, seen) })
       }
       if let Some(en) = g.enums.get(name) {
+        if en.source.affine {
+          return true
+        }
         return en.tags.iter().any(fn(tag: String) {
           match g.variants.get(name + "." + tag) {
             Some(v) => v.fields.iter().any(fn(ft: Ty) { may_borrow(g, ft, seen) }),
@@ -347,12 +353,33 @@ fn walk_closure(w: Walk, arena: Array[Expr], id: Int, names: Array[Name], items:
   (w, derived(join(captured, kept)))
 }
 
-fn check_arguments(w: Walk, arena: Array[Expr], callee: Callee, first: Int, args: Array[Int]) -> Walk {
+fn is_affine_ty(g: Globals, t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed(name, args) => if name == types.TUPLE {
+      args.iter().any(fn(a: Ty) { is_affine_ty(g, a) })
+    } else {
+      g.records.get(name).is_some_and(fn(r: resolve.Record) { r.source.affine }) || g.enums.get(name).is_some_and(fn(e: resolve.EnumInfo) { e.source.affine })
+    },
+    Ty.TyOption(a) => is_affine_ty(g, a),
+    Ty.TyResult(a, b) => is_affine_ty(g, a) || is_affine_ty(g, b),
+    _ => false,
+  }
+}
+
+fn check_arguments(w: Walk, arena: Array[Expr], callee: Callee, first: Int, args: Array[Int], dyn_call: Bool) -> Walk {
   let mut w = w
   for i in 0..<args.len() {
     let (next, m) = walk_expr(w, arena, args[i])
     w = next
     let p = first + i
+    if dyn_call && callee.local.contains(p) {
+      if let Some(t) = ty_at(w.cx, w.file, arena[args[i]].span) {
+        if is_affine_ty(w.cx.g, t) {
+          w = push_error(w, arena[args[i]].span, "cannot borrow affine value through dynamic dispatch '" + callee.shown + "': local affine borrows require a direct synchronous call")
+          continue
+        }
+      }
+    }
     if m.is_none() || callee.local.contains(p) { continue }
     let param = callee.params.get(p).unwrap_or("")
     w = handed(w, m, arena[args[i]].span, "parameter '" + param + "' of '" + callee.shown + "', which is not local; declare it `local " + param + "`")
@@ -439,7 +466,7 @@ fn walk_expr(w: Walk, arena: Array[Expr], id: Int) -> (Walk, Mode) {
       if let Some(d) = decl {
         let key = resolve.packed(d)
         if let Some(callee) = w.cx.callees.get(key) {
-          w = check_arguments(w, arena, callee, 0, args)
+          w = check_arguments(w, arena, callee, 0, args, false)
           None
         } else if w.cx.operations.contains(key) {
           for arg in args {
@@ -657,6 +684,10 @@ fn walk_method(w: Walk, arena: Array[Expr], e: Expr, base_id: Int, n: Name, args
       }
     }
   }
+  let is_dyn = match receiver {
+    Some(Ty.TyDyn(_)) => true,
+    _ => false,
+  }
   if let Some(c) = callee {
     if receiver.is_some() && has_self(c) {
       let (next, bm) = walk_expr(w, arena, base_id)
@@ -664,10 +695,10 @@ fn walk_method(w: Walk, arena: Array[Expr], e: Expr, base_id: Int, n: Name, args
       if bm.is_some() && !c.local.contains(0) {
         w = handed(w, bm, base.span, "'self' of '" + c.shown + "', which is not local; declare it `local self`")
       }
-      w = check_arguments(w, arena, c, 1, args)
+      w = check_arguments(w, arena, c, 1, args, is_dyn)
     } else {
       if receiver.is_some() { w = walk_expr(w, arena, base_id).0 }
-      w = check_arguments(w, arena, c, 0, args)
+      w = check_arguments(w, arena, c, 0, args, is_dyn)
     }
     return (w, None)
   }

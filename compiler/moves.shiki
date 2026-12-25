@@ -14,11 +14,18 @@ import types.{Ty}
 // a loop must assign a variable that an iteration moved. This is what makes
 // a message sent on a `Channel` unusable by its sender.
 
+pub struct Callee {
+  pub shown: String,
+  pub params: Array[String],
+  pub local: Array[Int],
+  pub sync_direct: Bool,
+}
+
 // The affine types of a program, and which of their parameters are stored
 // where the program can read them again, so they need a copyable argument.
 // `reused` holds `parameter(type, index)`. While a method is checked for a
 // call with affine type arguments, `params` are the parameters they stand for.
-pub struct Rules { pub affine: Set[String], pub reused: Set[String], pub params: Set[String] }
+pub struct Rules { pub affine: Set[String], pub reused: Set[String], pub params: Set[String], pub callees: Map[Int, Callee], pub trait_methods: Map[String, Array[Int]] }
 
 // A call at `at` whose `callee` must not copy values of its `params`.
 pub struct Obligation { pub at: Loc, pub callee: resolve.FnSig, pub params: Array[String], pub shown: String }
@@ -33,6 +40,12 @@ struct Body { rules: Rules, g: Globals, file: Int, arena: Array[Expr], types: Ma
 // loop or closure when its level is below the first one inside.
 struct Flow {
   moved: Set[Int],
+  // Borrowed `local` affine parameters (read-only; cannot be moved, reassigned,
+  // or have affine fields extracted).
+  borrowed: Set[Int],
+  // Bindings moved or reassigned within the current expression/call evaluation,
+  // used to reject same-call borrow/consume aliasing conflicts.
+  touched: Set[Int],
   // Bindings a deferred body consumes. An assignment does not free them.
   pending: Set[Int],
   live: Bool,
@@ -44,6 +57,7 @@ struct Flow {
   guarded: Int,
   repeated: Int,
   contract: Bool,
+  in_invariant: Bool,
   deferred: Bool,
   // In a generator, the bindings whose scope has ended and the number of
   // `yield`s passed.
@@ -53,7 +67,7 @@ struct Flow {
 
 type Step = Result[Flow, Problem]
 
-pub fn none() -> Rules { Rules { affine: Set.new(), reused: Set.new(), params: Set.new() } }
+pub fn none() -> Rules { Rules { affine: Set.new(), reused: Set.new(), params: Set.new(), callees: Map.new(), trait_methods: Map.new() } }
 
 // What a call of the method `f` with these type arguments asks of its body.
 pub fn obligation(r: Rules, at: Loc, f: resolve.FnSig, values: Array[Ty]) -> Option[Obligation] {
@@ -143,6 +157,67 @@ fn reuse(r: Rules, t: Ty, copied: Bool, found: Set[String]) -> Set[String] {
   }
 }
 
+fn local_param_indices(sig: ast.Prototype) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for i in 0..<sig.params.len() {
+    if sig.params[i].borrowed && !sig.params[i].mutable {
+      out = out.push(i)
+    }
+  }
+  out
+}
+
+fn callee_info(shown: String, f: ast.Function) -> Callee {
+  let is_gen = f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" })
+  let params = f.signature.params.iter().map(fn(p: ast.Param) { p.name.text }).collect()
+  Callee { shown, params, local: local_param_indices(f.signature), sync_direct: !f.signature.asynchronous && !f.extern_c && !is_gen }
+}
+
+fn collect_callees(g: Globals) -> (Map[Int, Callee], Map[String, Array[Int]]) {
+  let mut callees: Map[Int, Callee] = Map.new()
+  let mut trait_methods: Map[String, Array[Int]] = Map.new()
+  for md in g.modules {
+    for f in md.program.functions {
+      let k = resolve.packed(resolve.at(md.file, f.signature.name.span))
+      callees = callees.insert(k, callee_info(md.prefix + f.signature.name.text, f))
+    }
+    for i in md.program.impls {
+      for m in i.methods {
+        let k = resolve.packed(resolve.at(md.file, m.signature.name.span))
+        callees = callees.insert(k, callee_info(m.signature.name.text, m))
+      }
+    }
+    for tr in md.program.traits {
+      for m in tr.methods {
+        let k = resolve.packed(resolve.at(md.file, m.name.span))
+        let params = m.params.iter().map(fn(p: ast.Param) { p.name.text }).collect()
+        callees = callees.insert(k, Callee { shown: (md.prefix + tr.name.text).replace("::", ".") + "." + m.name.text, params, local: local_param_indices(m), sync_direct: false })
+        trait_methods = trait_methods.insert(m.name.text, trait_methods.get(m.name.text).unwrap_or([]).push(k))
+      }
+      for d in tr.defaults {
+        let k = resolve.packed(resolve.at(md.file, d.signature.name.span))
+        callees = callees.insert(k, callee_info((md.prefix + tr.name.text).replace("::", ".") + "." + d.signature.name.text, d))
+      }
+    }
+  }
+  (callees, trait_methods)
+}
+
+fn invariant_refs(arena: Array[Expr], id: Int, out: Set[String]) -> Set[String] {
+  if id < 0 || id >= arena.len() {
+    return out
+  }
+  let e = arena[id]
+  let mut out = out
+  if let Syntax.Expr(ExprKind.Var(n)) = e.kind {
+    out = out.insert(n.text)
+  }
+  for child in e.children {
+    out = invariant_refs(arena, child, out)
+  }
+  out
+}
+
 // Check the declarations of the program and collect its affine types.
 pub fn rules(g: Globals) -> Result[Rules, Problem] {
   let mut affine: Set[String] = Set.new()
@@ -155,7 +230,25 @@ pub fn rules(g: Globals) -> Result[Rules, Problem] {
   if affine.is_empty() {
     return Ok(none())
   }
-  let mut out = Rules { affine, reused: Set.new(), params: Set.new() }
+  let (callees, trait_methods) = collect_callees(g)
+  let mut out = Rules { affine, reused: Set.new(), params: Set.new(), callees, trait_methods }
+  // Fields referenced by an `affine struct` invariant must be copyable, so
+  // any generic type parameter appearing in those fields is marked reused.
+  for (name, r) in g.records.iter() {
+    if !r.source.affine || r.source.invariants.is_empty() || r.generics.is_empty() { continue }
+    let arena = g.modules[r.home].program.arena
+    let mut referenced: Set[String] = Set.new()
+    for inv in r.source.invariants { referenced = invariant_refs(arena, inv, referenced) }
+    let mut found: Set[String] = Set.new()
+    for f in r.fields {
+      if referenced.contains(f.name) { found = reuse(out, f.ty, true, found) }
+    }
+    for i in 0..<r.generics.len() {
+      if found.contains(r.generics[i]) {
+        out = Rules { reused: out.reused.insert(parameter(name, i)), ..out }
+      }
+    }
+  }
   // Restrictions propagate along forwarded parameters, also through
   // mutually recursive types.
   let mut changed = true
@@ -222,17 +315,39 @@ pub fn check(r: Rules, g: Globals, sig: resolve.FnSig, types_of: Map[Int, (Loc, 
   let md = g.modules[sig.home]
   let f = sig.function
   let b = Body { rules: r, g, file: md.file, arena: md.program.arena, types: types_of, defs, generator: !sig.asynchronous && f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" }) }
-  let mut s = Flow { moved: Set.new(), pending: Set.new(), live: true, locals: [], levels: Map.new(), loops: [], closure: 0, guarded: 0, repeated: 0, contract: true, deferred: false, closed: Set.new(), yields: 0 }
+  let mut s = Flow { moved: Set.new(), borrowed: Set.new(), touched: Set.new(), pending: Set.new(), live: true, locals: [], levels: Map.new(), loops: [], closure: 0, guarded: 0, repeated: 0, contract: true, in_invariant: false, deferred: false, closed: Set.new(), yields: 0 }
   for i in 0..<f.signature.params.len() {
     if b.generator && is_affine(r, sig.params[i]) {
       return Err(fail(b, f.signature.params[i].name.span, sig.params[i], "a generator cannot take a handle, because its iterator can run again"))
     }
   }
-  for p in f.signature.params { s = bind(b, s, p.name, p.mutable) }
+  for i in 0..<f.signature.params.len() {
+    let p = f.signature.params[i]
+    s = bind(b, s, p.name, p.mutable)
+    if p.borrowed && is_affine(r, sig.params[i]) {
+      if p.mutable {
+        return Err(fail(b, p.name.span, sig.params[i], "a local affine borrow parameter is read-only and cannot be mutable"))
+      }
+      s = Flow { borrowed: s.borrowed.insert(key(b, p.name.span)), ..s }
+    }
+  }
   for id in f.preconditions { s = expr(b, s, id)? }
   if let Some(id) = f.measure { s = expr(b, s, id)? }
   for id in f.postconditions { s = expr(b, s, id)? }
   if f.extern_c {
+    return Ok(())
+  }
+  let affine_invariant = match f.signature.name.text.strip_suffix("@try_from") {
+    Some(rec_name) => r.affine.contains(md.prefix + rec_name),
+    None => false,
+  }
+  if affine_invariant && b.arena[f.body].kind == Syntax.Expr(ExprKind.If) && b.arena[f.body].children.len() == 3 {
+    let c = b.arena[f.body].children
+    let cond = expr(b, Flow { contract: false, in_invariant: true, ..s }, c[0])?
+    let after_cond = Flow { in_invariant: false, ..cond }
+    let yes = expr(b, after_cond, c[1])?
+    let no = expr(b, Flow { moved: after_cond.moved, live: after_cond.live, ..yes }, c[2])?
+    let _ = join(no, yes.moved, yes.live)
     return Ok(())
   }
   let done = expr(b, Flow { contract: false, ..s }, f.body)?
@@ -269,10 +384,13 @@ fn declared(b: Body, n: Name) -> Int {
   }
 }
 
-// Read a variable: `peek` reads a part in place, otherwise it moves.
+// Read a variable: `peek` reads a part or borrows in place, otherwise it moves.
 fn read(b: Body, s: Flow, n: Name, t: Ty, peek: Bool) -> Step {
   if !is_affine(b.rules, t) {
     return Ok(s)
+  }
+  if s.in_invariant {
+    return Err(fail(b, n.span, t, "affine struct invariant may only inspect copyable fields"))
   }
   if s.contract && (n.text == "result" || s.levels.contains_key(declared(b, n))) {
     return Err(fail(b, n.span, t, "contracts cannot consume handles"))
@@ -288,6 +406,9 @@ fn read(b: Body, s: Flow, n: Name, t: Ty, peek: Bool) -> Step {
   if peek {
     return if s.moved.contains(decl) { Err(fail(b, n.span, t, "value already moved")) } else { Ok(s) }
   }
+  if s.borrowed.contains(decl) {
+    return Err(fail(b, n.span, t, "cannot move out of borrowed local '" + n.text + "'"))
+  }
   if level < s.guarded {
     return Err(fail(b, n.span, t, "a loop or guard cannot consume an outer handle"))
   }
@@ -297,7 +418,7 @@ fn read(b: Body, s: Flow, n: Name, t: Ty, peek: Bool) -> Step {
   if s.moved.contains(decl) {
     return Err(fail(b, n.span, t, "value already moved"))
   }
-  Ok(Flow { moved: s.moved.insert(decl), pending: if s.deferred { s.pending.insert(decl) } else { s.pending }, ..s })
+  Ok(Flow { moved: s.moved.insert(decl), touched: s.touched.insert(decl), pending: if s.deferred { s.pending.insert(decl) } else { s.pending }, ..s })
 }
 
 fn union(a: Set[Int], b: Set[Int]) -> Set[Int] {
@@ -449,11 +570,14 @@ fn assign(b: Body, s: Flow, e: Expr, op: String) -> Step {
     Some(n) => n,
     None => return Ok(s),
   }
-  if place == e.children[0] && op == "=" {
-    let decl = declared(b, n)
-    return Ok(if s.pending.contains(decl) { s } else { Flow { moved: s.moved.remove(decl), ..s } })
+  let decl = declared(b, n)
+  if s.borrowed.contains(decl) {
+    return Err(fail(b, e.span, typed(b, n.span), "cannot assign to borrowed local '" + n.text + "'"))
   }
-  read(b, s, n, typed(b, n.span), true)
+  if place == e.children[0] && op == "=" {
+    return Ok(if s.pending.contains(decl) { Flow { touched: s.touched.insert(decl), ..s } } else { Flow { moved: s.moved.remove(decl), touched: s.touched.insert(decl), ..s } })
+  }
+  read(b, Flow { touched: s.touched.insert(decl), ..s }, n, typed(b, n.span), true)
 }
 
 fn arms(b: Body, s: Flow, items: Array[ast.Arm]) -> Step {
@@ -523,6 +647,91 @@ fn all(b: Body, s: Flow, ids: Array[Int]) -> Step {
   Ok(s)
 }
 
+fn callee_at(b: Body, n: Name) -> Option[Callee] {
+  match b.defs.get(key(b, n.span)) {
+    Some((_, decl)) => b.rules.callees.get(resolve.packed(decl)),
+    None => None,
+  }
+}
+
+fn dyn_trait_callee(b: Body, recv_ty: Ty, n: Name) -> Option[Callee] {
+  if let Ty.TyDyn(iface) = recv_ty {
+    let pref = iface.name.replace("::", ".") + "."
+    if let Some(keys) = b.rules.trait_methods.get(n.text) {
+      for k in keys {
+        if let Some(c) = b.rules.callees.get(k) {
+          if c.shown.starts_with(pref) {
+            return Some(c)
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+fn value_children(b: Body, ids: Array[Int]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for i in ids {
+    match b.arena[i].kind {
+      Syntax.Annotation(_) => (),
+      _ => { out = out.push(i) },
+    }
+  }
+  out
+}
+
+// Evaluate call arguments with direct synchronous `local` non-moving borrows
+// and same-call borrow/consume aliasing rejection (ADR 0401).
+fn call_args(b: Body, s: Flow, callee: Option[Callee], first: Int, ids: Array[Int], receiver_is_dyn: Bool, callee_name: String) -> Step {
+  let outer_touched = s.touched
+  let mut cur = Flow { touched: Set.new(), ..s }
+  let mut call_borrows: Array[(Int, Span, Ty)] = []
+  let mut held = Ty.TyUnit
+  for (i, arg_id) in ids.iter().enumerate() {
+    let p = first + i
+    let is_local_param = match callee {
+      Some(c) => c.local.contains(p),
+      None => false,
+    }
+    let sync_direct = match callee {
+      Some(c) => c.sync_direct,
+      None => false,
+    }
+    let arg_ty = typed(b, b.arena[arg_id].span)
+    if receiver_is_dyn && is_local_param && is_affine(b.rules, arg_ty) {
+      return Err(fail(b, b.arena[arg_id].span, arg_ty, "cannot borrow affine value through dynamic dispatch ('" + callee_name + "'): local affine borrows require a direct synchronous call"))
+    }
+    if is_local_param && sync_direct && !receiver_is_dyn && !cur.deferred {
+      if let Some(vn) = variable(b, arg_id) {
+        if is_affine(b.rules, arg_ty) {
+          cur = read(b, cur, vn, arg_ty, true)?
+          let decl = declared(b, vn)
+          if decl >= 0 {
+            call_borrows = call_borrows.push((decl, vn.span, arg_ty))
+          }
+          if b.generator { held = arg_ty }
+          continue
+        }
+      }
+    }
+    let before = cur.yields
+    cur = expr(b, cur, arg_id)?
+    if b.generator {
+      if cur.yields > before && held != Ty.TyUnit {
+        return Err(fail(b, b.arena[arg_id].span, held, "an operand cannot wait for yield, because the iterator can run again"))
+      }
+      if is_affine(b.rules, arg_ty) { held = arg_ty }
+    }
+  }
+  for (decl, span, ty) in call_borrows {
+    if cur.moved.contains(decl) || cur.touched.contains(decl) {
+      return Err(fail(b, span, ty, "cannot borrow and move or mutate the same affine value in one call"))
+    }
+  }
+  Ok(Flow { touched: union(outer_touched, cur.touched), ..cur })
+}
+
 fn deferred(b: Body, s: Flow, id: Int) -> Step {
   let done = expr(b, Flow { deferred: true, loops: [], ..s }, id)?
   // Its assignments run only at the end of the block; its moves count
@@ -553,7 +762,15 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
     ExprKind.Var(n) => read(b, s, n, typed(b, e.span), false),
     ExprKind.Field(n) => match in_place(b, c[0], n, typed(b, e.span)) {
       Some(whole) => read(b, s, whole, typed(b, whole.span), true),
-      None => expr(b, s, c[0]),
+      None => {
+        let field_ty = typed(b, e.span)
+        if let Some(whole) = variable(b, c[0]) {
+          if s.borrowed.contains(declared(b, whole)) && is_affine(b.rules, field_ty) {
+            return Err(fail(b, e.span, field_ty, "cannot extract affine field '" + n.text + "' from borrowed local '" + whole.text + "'"))
+          }
+        }
+        expr(b, s, c[0])
+      },
     },
     // Only the type of the left operand is used.
     ExprKind.Binary("@like") | ExprKind.Binary("@index") => expr(b, s, c[1]),
@@ -588,14 +805,45 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
     ExprKind.While(spec) => repeat(b, s, e, spec, None),
     ExprKind.Loop(spec) => repeat(b, s, e, spec, None),
     ExprKind.Method(n) => {
-      let first = expr(b, s, c[0])?
+      let args = value_children(b, c[1..<c.len()])
+      let recv_ty_opt = match b.types.get(key(b, b.arena[c[0]].span)) {
+        Some((_, t)) => Some(t),
+        None => None,
+      }
+      let is_dyn = match recv_ty_opt {
+        Some(Ty.TyDyn(_)) => true,
+        _ => false,
+      }
+      let callee = match callee_at(b, n) {
+        Some(c) => Some(c),
+        None => match recv_ty_opt {
+          Some(rt) => dyn_trait_callee(b, rt, n),
+          None => None,
+        },
+      }
+      let takes_self = match callee {
+        Some(c) => c.params.first() == Some("self"),
+        None => false,
+      }
+      if recv_ty_opt.is_some() && takes_self {
+        let done = call_args(b, s, callee, 0, [c[0]].concat(args), is_dyn, n.text)?
+        let done = match (b.arena[c[0]].kind, typed(b, e.span)) {
+          (Syntax.Expr(ExprKind.Try), Ty.TyOption(_)) => {
+            let first = expr(b, s, c[0])?
+            join(done, first.moved, first.live)
+          },
+          _ => done,
+        }
+        return Ok(ended(b, done, e))
+      }
+      let first = if recv_ty_opt.is_some() { expr(b, s, c[0])? } else { s }
       if n.text == "filter" {
         match typed(b, b.arena[c[0]].span) {
           Ty.TyOption(t) if is_affine(b.rules, t) => return Err(fail(b, n.span, t, "Option.filter requires a reusable payload")),
           _ => (),
         }
       }
-      let done = all(b, first, c[1..<c.len()])?
+      let done = call_args(b, first, callee, 0, args, is_dyn, n.text)?
       if b.generator {
         let _ = all(b, s, c)?
       }
@@ -607,7 +855,9 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
       Ok(ended(b, done, e))
     },
     ExprKind.Call(n) => {
-      let done = all(b, s, c)?
+      let args = value_children(b, c)
+      let callee = callee_at(b, n)
+      let done = call_args(b, s, callee, 0, args, false, n.text)?
       if n.text == "Task.zip" {
         let t = typed(b, e.span)
         if is_affine(b.rules, t) {

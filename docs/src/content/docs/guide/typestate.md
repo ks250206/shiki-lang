@@ -202,3 +202,53 @@ true
 - 配列、通常の構造体や列挙型、総称関数の型引数には複製可能な値が必要です。`affine struct Batch[T] { items: Array[T] }` のように配列を内包する場合も、`T` にハンドルを使えません。クロージャによる捕捉、契約やガードでの消費も検査します。
 
 値を使わず破棄することはできます。必ず閉じることや、別の接続が同じ装置を指していないことは保証しません。状態遷移を定義するモジュールの実装は別途検査してください。
+
+## `affine struct` と `invariant` の併用（Stage 2）
+
+Stage 2 では、`affine struct` にも `invariant` を宣言できます。述語はコピー可能フィールドに対する純粋な観測式に限定され、非コピー（アフィン）フィールドの消費・参照やエフェクト呼び出しはコンパイル時に拒否されます（`SHK-T013` / `SHK-E001`）。
+
+```shiki
+affine struct Session {
+  id: Int,
+  invariant id > 0,
+}
+
+fn close(s: Session) -> Int { s.id }
+
+fn main() effects { Console } {
+  match Session.try_from(42) {
+    Ok(s) => println(close(s)),
+    Err(e) => println(e),
+  }
+  println(Session.try_from(0).is_err())
+}
+```
+
+- `Session.try_from(...)` は各引数を所有権移動で受け取ります。検証に失敗して `Err` を返す場合でも、渡したアフィン引数はすでに消費済みとなり、呼び出し元では再利用できません。
+- `affine struct` の `invariant` および下記の `local` アフィン借用は Stage 2 専用機能であり、Stage 0 のみビルドでは `SHK-B002` で明示的に拒否されます（[ADR 0401](https://github.com/ks250206/shiki-lang/blob/main/specification/0401-affine-invariant-local-borrow-result-lint.md)）。
+
+## `local` 引数による直接同期の非移動借用
+
+直接呼び出しの同期関数・メソッドで引数を `local` にすると、アフィン値を移動（消費）せずに読み取り専用で借用できます。呼び出し元は所有権を保ったまま複数回観測し、最後に消費できます。
+
+```shiki
+affine struct Session {
+  id: Int,
+  invariant id > 0,
+}
+
+fn inspect(local s: Session) -> Int { s.id }
+fn consume(s: Session) -> Int { s.id * 10 }
+
+fn main() effects { Console } {
+  let s = Session { id: 7 }
+  let a = inspect(s)
+  let b = inspect(s)
+  let c = consume(s)
+  println(a + b + c)
+}
+```
+
+- 借用した `local` 引数からはコピー可能フィールドの読み取りと、別の直接同期 `local` 引数への転送だけが可能です。借用引数からの move、アフィンフィールドの取り出し、再代入、非 `local` 引数への転送、返却・脱出は `SHK-T013` / `SHK-T016`（および Core 検証器の `LocalEscape`）で拒否されます。
+- `inspect(s, consume(s))` や `pair(consume(s), s)` のように、同じ呼び出しの中で同じアフィン値を借用しつつ消費・変更する競合も拒否されます。
+- `async` 関数、`extern "C"` 関数、`@generator`、および `dyn` トレイトオブジェクト経由の呼び出しは対象外です。

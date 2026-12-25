@@ -292,13 +292,21 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     for project in &projects {
         let mut sources = vec![(project.entry.display().to_string(), String::new())];
         let result = read_entry(project).and_then(|original| {
-            let program = load_entry(project, &mut sources, false, original.clone(), None)?;
+            let mut load_report = LoadReport::default();
+            let program = load_entry(
+                project,
+                &mut sources,
+                false,
+                original.clone(),
+                (cmd == "lint").then_some(&mut load_report),
+            )?;
             let checked = shiki_interpreter::check(&program)?;
             let src = &sources[0].1;
             match cmd.as_str() {
                 "lint" => lint(
                     project,
                     (src, &original),
+                    &load_report,
                     &program,
                     &checked,
                     &opts,
@@ -439,13 +447,21 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
         for project in &projects {
             let mut sources = vec![(project.entry.display().to_string(), String::new())];
             let result = read_entry(project).and_then(|original| {
-                let program = load_entry(project, &mut sources, false, original.clone(), None)?;
+                let mut load_report = LoadReport::default();
+                let program = load_entry(
+                    project,
+                    &mut sources,
+                    false,
+                    original.clone(),
+                    (cmd == "lint").then_some(&mut load_report),
+                )?;
                 let checked = shiki_interpreter::check(&program)?;
                 let src = &sources[0].1;
                 match cmd {
                     "lint" => lint(
                         project,
                         (src, &original),
+                        &load_report,
                         &program,
                         &checked,
                         opts,
@@ -760,10 +776,13 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-W006" => "Remove the private function that nothing calls, or prefix its name with _.",
         "SHK-W007" => "Remove the code after return, break, continue or panic; it never runs.",
         "SHK-W008" => {
-            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007, SHK-W009 or SHK-W010) and a reason on the line before the warning."
+            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007, SHK-W009 to SHK-W011) and a reason on the line before the warning."
         }
         "SHK-W010" => {
             "Use group_by(f) for a map of all elements by key, or sort by the key before group_by_key."
+        }
+        "SHK-W011" => {
+            "A Result return value was discarded. Handle it with `?` or `match`, bind it, or discard it explicitly with `let _ = ...`."
         }
         "SHK-W009" => {
             "Earlier integer ranges and literals already match every value; remove the arm, or merge it into them."
@@ -812,7 +831,7 @@ fn warning(lines: &super::Lines<'_>, span: Span, code: &str, message: String) ->
 /// The lint codes a `// shiki-allow` comment may name.
 pub(crate) const LINT_CODES: &[&str] = &[
     "SHK-W001", "SHK-W002", "SHK-W003", "SHK-W004", "SHK-W005", "SHK-W006", "SHK-W007", "SHK-W009",
-    "SHK-W010",
+    "SHK-W010", "SHK-W011",
 ];
 
 /// A `// shiki-allow` comment alone on its line: where it is, and the
@@ -1745,9 +1764,100 @@ fn apply_lint_config(found: &mut [Finding], config: &package::LintConfig) {
     }
 }
 
+/// Collect lint warnings emitted directly by Stage 2 (`analysis` query API).
+/// Rust handles only `// shiki-allow` suppression, `[lint]` severity config,
+/// and display — never lint rule detection logic (ADR 0401, #727 / #733).
+#[cfg(not(target_family = "wasm"))]
+fn stage2_warnings(report: &LoadReport, original: &str) -> Vec<Finding> {
+    if crate::frontend::primary() != "stage2" {
+        return vec![];
+    }
+    let modules: Vec<crate::stage2_query::AnalysisModuleInput> = report
+        .modules
+        .iter()
+        .zip(report.original.iter())
+        .map(
+            |(key, (path, source))| crate::stage2_query::AnalysisModuleInput {
+                key: key.clone(),
+                path: path.clone(),
+                source: source.clone(),
+            },
+        )
+        .collect();
+    if modules.is_empty() {
+        return vec![];
+    }
+    let req = crate::stage2_query::AnalysisRequest {
+        document_version: 0,
+        graph_generation: 0,
+        modules,
+    };
+    let Ok(resp) = crate::stage2_query::query_analysis(&req) else {
+        return vec![];
+    };
+    let ranges = line_ranges(original);
+    let list = suppressions(original);
+    let mut out = Vec::new();
+    for diag in resp.diagnostics {
+        if diag.severity != "warning" {
+            continue;
+        }
+        let Some(&code) = LINT_CODES.iter().find(|&&c| c == diag.code) else {
+            continue;
+        };
+        let Some(loc) = diag.span else {
+            continue;
+        };
+        if loc.file != 0 || loc.start > loc.end || loc.end > original.len() {
+            continue;
+        }
+        let span = Span {
+            file: 0,
+            start: loc.start,
+            end: loc.end,
+        };
+        let fix = diag
+            .suggested_fixes
+            .into_iter()
+            .next()
+            .map(|f| {
+                f.edits
+                    .into_iter()
+                    .filter(|e| {
+                        e.span.file == 0
+                            && e.span.start <= e.span.end
+                            && e.span.end <= original.len()
+                    })
+                    .map(|e| {
+                        (
+                            Span {
+                                file: 0,
+                                start: e.span.start,
+                                end: e.span.end,
+                            },
+                            e.replacement,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let suppressed = allowed(original, &ranges, &list, span, code).map(str::to_owned);
+        out.push(Finding {
+            anchor: span,
+            span,
+            code,
+            message: diag.message,
+            fix,
+            suppressed,
+        });
+    }
+    out
+}
+
 fn lint(
     project: &Project,
     (src, original): (&str, &str),
+    load_report: &LoadReport,
     p: &Program,
     checked: &Checked<'_>,
     o: &Options,
@@ -1760,9 +1870,19 @@ fn lint(
     // Line starts found once for every warning (ADR 0213).
     let lines = super::Lines::new(original);
     let mut found = findings(src, p, checked);
+    if original != src {
+        for f in &mut found {
+            f.span = host_source::original_span(src, original, f.span);
+        }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    found.extend(stage2_warnings(load_report, original));
+    #[cfg(target_family = "wasm")]
+    let _ = load_report;
+    found.sort_by_key(|f| f.span.start);
     apply_lint_config(&mut found, &project.lint);
     for f in &found {
-        let span = host_source::original_span(src, original, f.span);
+        let span = f.span;
         let mut record = warning(&lines, span, f.code, f.message.clone());
         if let Some(why) = &f.suppressed {
             record["reason"] = json!(why);
@@ -1816,9 +1936,14 @@ fn lint(
                 step
             };
             let mut check_files = vec![(path.display().to_string(), String::new())];
-            let Ok(fresh) =
-                super::load_source(project, &mut check_files, formatted_step, false, None)
-            else {
+            let mut step_report = LoadReport::default();
+            let Ok(fresh) = super::load_source(
+                project,
+                &mut check_files,
+                formatted_step,
+                false,
+                Some(&mut step_report),
+            ) else {
                 break;
             };
             let Ok(rechecked) = shiki_interpreter::check(&fresh) else {
@@ -1826,6 +1951,9 @@ fn lint(
             };
             current = check_files[0].1.clone();
             cur_found = findings(&current, &fresh, &rechecked);
+            #[cfg(not(target_family = "wasm"))]
+            cur_found.extend(stage2_warnings(&step_report, &current));
+            cur_found.sort_by_key(|f| f.span.start);
             apply_lint_config(&mut cur_found, &project.lint);
         }
         let next = if current != src {
@@ -1838,7 +1966,9 @@ fn lint(
         if next != src {
             // Check the complete replacement with the same package graph before writing.
             let mut again = vec![(path.display().to_string(), String::new())];
-            let fresh = super::load_source(project, &mut again, next, false, None)?;
+            let mut again_report = LoadReport::default();
+            let fresh =
+                super::load_source(project, &mut again, next, false, Some(&mut again_report))?;
             let rechecked = shiki_interpreter::check(&fresh)?;
             if path.is_symlink() || fs::read_to_string(path).as_deref().ok() != Some(src) {
                 return Err(Diagnostic::new(
@@ -1857,6 +1987,7 @@ fn lint(
             return lint(
                 project,
                 (&again[0].1, &again[0].1),
+                &again_report,
                 &fresh,
                 &rechecked,
                 &opts,

@@ -25,6 +25,7 @@ fn title(f: &Finding, text: &str) -> String {
     match f.code {
         "SHK-W004" => format!("Remove mut from '{name}'"),
         "SHK-W005" => "Remove the unused import".into(),
+        "SHK-W011" => "Bind discarded Result with 'let _ = ...'".into(),
         _ => match f.fix.first() {
             Some((_, insert)) if insert.starts_with(':') => {
                 format!("Ignore '{name}' with '{name}{insert}'")
