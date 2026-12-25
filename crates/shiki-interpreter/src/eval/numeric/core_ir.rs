@@ -163,7 +163,9 @@ enum Action {
         slot: usize,
     },
     Indirect(usize),
-    Handle(usize, usize, usize),
+    /// The first operation, the body, and one clause for each operation from
+    /// the first (ADR 0280, ADR 0398).
+    Handle(usize, usize, Vec<usize>),
     Perform(usize),
     Environment(usize),
     Capture(usize, usize),
@@ -499,7 +501,8 @@ impl CoreVm {
         struct Saved {
             // Only Handle installs a binding. Perform masks exactly one binding
             // until its handler returns or unwinds, including through cleanups.
-            binding: Option<(usize, u64)>,
+            // The binding of a group is one, so all its operations are masked.
+            binding: Option<Binding>,
             mask_distance: Option<usize>,
             active: bool,
             func: usize,
@@ -510,6 +513,20 @@ impl CoreVm {
             entered: Span,
             words: Vec<u64>,
             vals: Vec<Value>,
+        }
+        /// The clauses of the operations from `first` on.
+        struct Binding {
+            first: usize,
+            clause: u64,
+            rest: Box<[u64]>,
+        }
+        impl Binding {
+            fn clause(&self, op: usize) -> Option<u64> {
+                match op.checked_sub(self.first)? {
+                    0 => Some(self.clause),
+                    i => self.rest.get(i - 1).copied(),
+                }
+            }
         }
         fn pop(stack: &mut Vec<Saved>) -> Option<Saved> {
             let frame = stack.pop()?;
@@ -759,8 +776,8 @@ impl CoreVm {
                     let site = &f.calls[site as usize];
                     let mut binding = None;
                     let mut masked = None;
-                    let (target, env) = match site.action {
-                        Action::Environment(id) => {
+                    let (target, env) = match &site.action {
+                        &Action::Environment(id) => {
                             if site.args.is_empty() {
                                 words[site.ret] = id as u64;
                                 pc = resume;
@@ -794,7 +811,7 @@ impl CoreVm {
                             pc = resume;
                             continue 'run;
                         }
-                        Action::Capture(src, index) => {
+                        &Action::Capture(src, index) => {
                             match &arena.envs[words[src] as usize - base].1[index] {
                                 Field::Word(w) => words[site.ret] = *w,
                                 Field::Val(v) => vals[site.ret] = v.clone(),
@@ -803,22 +820,27 @@ impl CoreVm {
                             continue 'run;
                         }
                         Action::TailEnter => (cur, None),
-                        Action::Direct(id) => (id, None),
-                        Action::Dyn { table, slot } => {
+                        &Action::Direct(id) => (id, None),
+                        &Action::Dyn { table, slot } => {
                             (self.vtables[words[table] as usize][slot], None)
                         }
                         Action::Indirect(_) | Action::Handle(..) | Action::Perform(_) => {
-                            let handle = match site.action {
-                                Action::Indirect(src) => words[src],
-                                Action::Handle(op, body, h) => {
-                                    binding = Some((op, words[h]));
-                                    words[body]
+                            let handle = match &site.action {
+                                Action::Indirect(src) => words[*src],
+                                Action::Handle(first, body, clauses) => {
+                                    let clause = |v: &usize| words[*v];
+                                    binding = Some(Binding {
+                                        first: *first,
+                                        clause: clause(&clauses[0]),
+                                        rest: clauses[1..].iter().map(clause).collect(),
+                                    });
+                                    words[*body]
                                 }
-                                Action::Perform(op) => {
+                                &Action::Perform(op) => {
                                     let Some((index, handle)) =
                                         stack.iter().enumerate().rev().find_map(|(i, s)| {
-                                            let (id, h) = s.binding?;
-                                            (s.active && id == op).then_some((i, h))
+                                            let handle = s.binding.as_ref()?.clause(op)?;
+                                            s.active.then_some((i, handle))
                                         })
                                     else {
                                         let d = Diagnostic::new(
@@ -1210,7 +1232,18 @@ fn compile_fn(
                 c::Op::Closure(_, env) => out.code.push(Op::Copy(d, env.0)),
                 c::Op::Handle(op, body, h) => {
                     out.site(
-                        Action::Handle(op.0, body.0, h.0),
+                        Action::Handle(op.0, body.0, vec![h.0]),
+                        vec![],
+                        d,
+                        is_word(rty),
+                        pair[d],
+                        at,
+                    )?;
+                }
+                c::Op::HandleGroup(g, body, clauses) => {
+                    let clauses = clauses.iter().map(|(_, v)| v.0).collect();
+                    out.site(
+                        Action::Handle(p.groups[g.0].first.0, body.0, clauses),
                         vec![],
                         d,
                         is_word(rty),
@@ -1232,6 +1265,14 @@ fn compile_fn(
                             out.code.push(Op::Host(host));
                         }
                     }
+                }
+                // No handler can bind a host operation such as `$cell.get`.
+                // Refuse it here, so that the caller can choose another
+                // executor of the same Core.
+                c::Op::Perform(op, _)
+                    if console(p, *op).is_none() && p.operations[op.0].signature.is_none() =>
+                {
+                    return Err(unsupported(at, "host operation"));
                 }
                 c::Op::Perform(op, args) if console(p, *op).is_none() => {
                     out.site(

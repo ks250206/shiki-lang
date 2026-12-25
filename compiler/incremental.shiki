@@ -89,6 +89,10 @@ fn declarations(g: resolve.Globals) -> Declarations {
   for m in g.modules {
     for f in m.program.functions { items = items.push(resolve.at(m.file, f.signature.name.span)) }
     for op in m.program.operations { items = items.push(resolve.at(m.file, op.name.span)) }
+    for e in m.program.groups {
+      items = items.push(resolve.at(m.file, e.name.span))
+      for op in e.members { items = items.push(resolve.at(m.file, op.name.span)) }
+    }
     for r in m.program.structs {
       for field in r.fields { items = items.push(resolve.at(m.file, field.name.span)) }
     }
@@ -107,8 +111,8 @@ fn declarations(g: resolve.Globals) -> Declarations {
 
 // Bump schema version whenever the serialized type/table layout changes so
 // older cache entries are never mis-decoded.
-pub const CACHE_SCHEMA_VERSION: String = "v2"
-const TABLE_HEADER: String = "shk-tbl-v2"
+pub const CACHE_SCHEMA_VERSION: String = "v3"
+const TABLE_HEADER: String = "shk-tbl-v3"
 
 // Prefix syntax preserves TyParam vs TyNamed, structured Nat/Dim/Proj/TraitRef,
 // residual TyOther spelling, effect-row tails and callback bits that the
@@ -125,7 +129,7 @@ fn encode(t: Ty) -> String {
     Ty.TyDyn(r) => ["T", r.name, r.send.to_string(), r.sync.to_string()].join("\0"),
     Ty.TyOther(n) => "o\0" + n,
     Ty.TyNamed(n, args) => ["a", n, args.len().to_string()].concat(args.iter().map(encode).collect()).join("\0"),
-    Ty.TyFn(args, result, row) => ["F", row.callback.to_string(), row.tail.unwrap_or(""), row.labels.join(","), args.len().to_string()].concat(args.iter().map(encode).collect()).push(encode(result)).join("\0"),
+    Ty.TyFn(args, result, row) => ["F", row.callback.to_string(), row.tail.unwrap_or(""), row.labels.join("\n"), args.len().to_string()].concat(args.iter().map(encode).collect()).push(encode(result)).join("\0"),
     _ => ty.head(t) + "\0" + ty.parts(t).iter().map(encode).collect().join("\0"),
   }
 }
@@ -216,7 +220,7 @@ fn decode(xs: Array[String], at: Int) -> Option[(Ty, Int)] {
       let row = ty.Row {
         callback,
         tail: if xs[i + 1] == "" { None } else { Some(xs[i + 1]) },
-        labels: if xs[i + 2] == "" { [] } else { xs[i + 2].split(",") },
+        labels: if xs[i + 2] == "" { [] } else { xs[i + 2].split("\n") },
       }
       Some((Ty.TyFn(args, result, row), end))
     },
@@ -358,6 +362,7 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
   for (_, value) in fresh.coercions.iter() { plans = plans.insert(value.0.file) }
   for (key, _) in fresh.pattern_types.iter() { plans = plans.insert(key >> 49) }
   for (key, _) in fresh.associated.iter() { plans = plans.insert(key >> 49) }
+  for (key, _) in fresh.instances.iter() { plans = plans.insert(key >> 49) }
   for file in fresh.reread { plans = plans.insert(file) }
   let d = declarations(g)
   let mut defs: Array[(Loc, Loc)] = []

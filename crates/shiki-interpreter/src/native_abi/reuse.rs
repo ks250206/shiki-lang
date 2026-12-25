@@ -138,10 +138,10 @@ impl<'a> Shapes<'a> {
 fn suspends(operations: &[Operation], op: &Op) -> bool {
     let scoped = |id: &EffectOpId| {
         let op = &operations[id.0];
-        op.signature.is_some() && !op.item.name.starts_with("$c.")
+        op.handleable()
     };
     match op {
-        Op::Handle(..) => true,
+        Op::Handle(..) | Op::HandleGroup(..) => true,
         Op::Perform(id, _) => scoped(id),
         Op::Call { effects, .. } => effects.tail.is_some() || effects.operations.iter().any(scoped),
         _ => false,

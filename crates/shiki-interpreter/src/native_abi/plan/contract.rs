@@ -81,6 +81,7 @@ fn case(name: &'static str, f: Function, expected: &'static [usize], bytes: u64)
             operations: vec![],
             adts: vec![],
             functions: vec![f],
+            groups: vec![],
         },
     }
 }

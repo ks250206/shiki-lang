@@ -283,6 +283,7 @@ fn unused_semantic_traps_and_effects_are_preserved() {
         operations: vec![],
         adts: vec![],
         functions: vec![div_fn],
+        groups: vec![],
     };
     let div_v = verify(&div_prog).unwrap();
     let before_div_exe = compile(&div_v).unwrap();
@@ -357,6 +358,7 @@ fn unused_semantic_traps_and_effects_are_preserved() {
         }],
         adts: vec![],
         functions: vec![eff_callee, eff_caller],
+        groups: vec![],
     };
     let (opt_eff, eff_report) = optimize_program(&eff_prog, &OptConfig::default()).unwrap();
     verify(&opt_eff).unwrap();
@@ -462,6 +464,7 @@ fn untaken_branch_exceptions_are_never_preempted() {
         operations: vec![],
         adts: vec![],
         functions: vec![div_branch],
+        groups: vec![],
     };
     let (opt_div_branch, _) = optimize_program(&div_branch_prog, &OptConfig::default()).unwrap();
     let opt_div_branch_exe = compile(&verify(&opt_div_branch).unwrap()).unwrap();
@@ -683,6 +686,7 @@ fn dead_total_and_resource_allocations_are_eliminated_and_toggleable() {
             },
         ],
         functions: vec![lifted, kernel],
+        groups: vec![],
     };
 
     // With all passes enabled: every single unused Resource & Total op and both
@@ -794,6 +798,7 @@ fn all_sixteen_pass_combinations_preserve_verification_and_vm_equivalence() {
             operations: vec![],
             adts: vec![],
             functions: vec![f],
+            groups: vec![],
         }
     };
 
@@ -1025,6 +1030,7 @@ fn pass_disable_list_parsing_and_unverified_rejection() {
         operations: vec![],
         adts: vec![],
         functions: vec![bad_fn],
+        groups: vec![],
     };
     let violations = optimize_program(&bad_prog, &OptConfig::none()).unwrap_err();
     assert_eq!(violations.len(), 1);
@@ -1087,6 +1093,7 @@ fn switch_implicit_payload_params_survive_while_unused_explicit_args_are_pruned(
             ]),
         }],
         functions: vec![f],
+        groups: vec![],
     };
 
     let (opt_prog, report) = optimize_program(&prog, &OptConfig::default()).unwrap();
@@ -1238,6 +1245,7 @@ fn sccp_loop_induction_variable_is_not_misfolded() {
         operations: vec![],
         adts: vec![],
         functions: vec![f],
+        groups: vec![],
     };
 
     let while_src = "fn loop_to_ten() -> Int {\n  let mut i = 0\n  while i < 10 {\n    i = i + 1\n  }\n  i\n}\n";
@@ -1525,6 +1533,7 @@ fn repeated_read_elimination_ends_on_an_unreachable_cycle() {
             operations: vec![],
             adts: vec![],
             functions: vec![f],
+            groups: vec![],
         }
     };
     let config = OptConfig::all().disable(OptPass::UnreachableBlocks);

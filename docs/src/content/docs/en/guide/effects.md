@@ -127,3 +127,60 @@ This prints `handler done`, `body done`, then `13`. Only the selected binding is
 Returning a fallback with `return` still resumes the body. If the handler returns `Err`, the body can propagate it with `?`. A trap in the handler skips the rest of the body and runs cleanups in reverse registration order, from the handler through the body to its caller. An `errdefer` runs only when its scope exits with `Err` or a trap.
 
 See [ADR 0280](https://github.com/ks250206/shiki-lang/blob/main/specification/0280-effect-handler-suspension-cleanup-and-stack-switching.md) for the suspension and resumption rules.
+
+## Group related operations
+
+The syntax below needs the distributed CLI, which includes Stage 2.
+
+Operations that belong together, such as reading and writing a value, can form one effect. `Store[T]` takes a type argument, so `Store[Int]` and `Store[String]` are different effects.
+
+```text title="store.shiki"
+effect Store[T] {
+  fn get() -> T
+  fn put(v: T)
+}
+
+fn add(n: Int) -> Int effects { Store[Int] } {
+  Store[Int].put(Store[Int].get() + n)
+  Store[Int].get()
+}
+
+fn with_cell[R](start: Int, body: fn() -> R effects { Store[Int] | e }) -> R effects { State | e } {
+  let cell = Cell.new(start)
+  Store[Int].handle(body, {
+    get: fn() effects { State } { cell.get() },
+    put: fn(v: Int) effects { State } { cell.set(v) },
+  })
+}
+
+fn main() effects { Console, State } {
+  println(with_cell(40, fn() effects { Store[Int] } { add(2) }))
+}
+```
+
+```text title="Output"
+42
+```
+
+`Store[Int].handle` takes one clause for every operation. Leaving out `put`, or naming a clause twice, is an `SHK-E001` error. If your variables have the names of the operations, write `{ get, put }`.
+
+While a clause runs, the handler of the whole group is hidden. A call to `Store[Int].get()` inside the `put` clause reaches the `Store[Int]` handler outside, not the `get` clause beside it. Without an outer handler, the effect remains in the row up to `main`, and the program does not compile.
+
+Group handlers are synchronous only. An effect with one operation is written `effect Ask[T](prompt: String) -> T` and performed as `Ask[Int]("n")`.
+
+## Name a set of effects
+
+`effect group` gives a name to effects that you often declare together:
+
+```text
+effect group Audit = { Console, Store[Int] }
+
+fn audited(n: Int) -> Int effects { Audit } {
+  println(n)
+  add(n)
+}
+```
+
+The name does not survive in the type of `audited`: it declares `Console` and `Store[Int]`. `shiki.lock`, the SBOM and `shiki add` show the expanded names too, so a dependency that uses a group with `Network` is listed with `Network`.
+
+See [ADR 0398](https://github.com/ks250206/shiki-lang/blob/main/specification/0398-generic-effects-and-effect-groups.md) for the design.

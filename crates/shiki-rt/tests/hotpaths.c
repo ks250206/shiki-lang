@@ -17,10 +17,13 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #undef NDEBUG
 #include <assert.h>
 
+// The code of the one trap that a check expects next, or 0.
+static U expected_trap;
 U shiki_rt_trap(Context *ctx, const Trap *t) {
   (void)ctx;
-  (void)t;
-  abort();
+  if (!expected_trap || t->code != expected_trap) abort();
+  expected_trap = 0;
+  return 1;
 }
 
 static Slot bytes(Frame *f, const char *s, size_t n) {
@@ -834,6 +837,89 @@ static void effects(Context *ctx, Frame *root) {
   free(site);
 }
 
+// ADR 0398. One record binds a whole group. A clause sees neither its own
+// operation nor a sibling, but the clauses of the next record of the group.
+static void effect_groups(Context *ctx, Frame *root) {
+  Site params = {.imm = 12};
+  Frame *f = shiki_rt_frame(ctx, root, NULL, root->counts, &params);
+  assert(f);
+  Site *site = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  assert(site);
+  GroupEvidence outer, inner;
+  Evidence other, first, second;
+  const char *names[] = {"outer get", "outer put", "inner get", "inner put", "other"};
+  for (size_t i = 0; i < 5; i++) f->slots[i + 1] = text(f, names[i]);
+  // Slot 0 stands for each body. The operations 7 and 8 are the group.
+  site->n = 3;
+  site->imm = 7;
+  site->dst = 6;
+  site->ids[1] = 1;
+  site->ids[2] = 2;
+  assert(!shiki_rt_effect(ctx, f, site, &outer.e, 3));
+  // Generated code reads the operand slots from the site of each handler.
+  Site *nested = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  assert(nested);
+  memcpy(nested, site, sizeof(Site) + 3 * sizeof(U));
+  nested->ids[1] = 3;
+  nested->ids[2] = 4;
+  nested->dst = 7;
+  assert(!shiki_rt_effect(ctx, f, nested, &inner.e, 3));
+  Site *single = calloc(1, sizeof(Site) + 2 * sizeof(U));
+  assert(single);
+  single->n = 2;
+  single->imm = 9;
+  single->ids[1] = 5;
+  single->dst = 8;
+  assert(!shiki_rt_effect(ctx, f, single, &other, 0));
+  Site *perform = calloc(1, sizeof(Site) + sizeof("unhandled"));
+  assert(perform);
+  strcpy((char *)perform->ids, "unhandled");
+  for (int pass = 0; pass < 2; pass++) {
+    for (U k = 0; k < 2; k++) {
+      perform->imm = 7 + k;
+      perform->dst = 9;
+      assert(!shiki_rt_effect(ctx, f, perform, &first, 1));
+      assert(f->slots[9].owner == f->slots[3 + k].owner);
+      assert(f->slots[9].borrowed && inner.e.busy && !outer.e.busy);
+      // The sibling skips the inner record too.
+      perform->imm = 8 - k;
+      perform->dst = 10;
+      assert(!shiki_rt_effect(ctx, f, perform, &second, 1));
+      assert(f->slots[10].owner == f->slots[2 - k].owner && outer.e.busy);
+      // No third handler. The operations beside the range are not in it.
+      for (int64_t op = 6; op <= 10; op++) {
+        if (op == 9) continue;
+        Evidence none = {0};
+        perform->imm = op;
+        perform->dst = 11;
+        expected_trap = 11;
+        assert(shiki_rt_effect(ctx, f, perform, &none, 1));
+        assert(!expected_trap && !none.masked && !f->slots[11].owner);
+      }
+      perform->dst = 10;
+      assert(!shiki_rt_effect(ctx, f, perform, &second, 2));
+      assert(!outer.e.busy && inner.e.busy);
+      perform->dst = 9;
+      assert(!shiki_rt_effect(ctx, f, perform, &first, 2));
+      assert(!inner.e.busy);
+    }
+  }
+  perform->imm = 9;
+  assert(!shiki_rt_effect(ctx, f, perform, &first, 1));
+  assert(f->slots[9].owner == f->slots[5].owner && other.busy);
+  assert(!shiki_rt_effect(ctx, f, perform, &first, 2));
+  assert(!shiki_rt_effect(ctx, f, single, &other, 2));
+  assert(!shiki_rt_effect(ctx, f, nested, &inner.e, 2));
+  assert(!shiki_rt_effect(ctx, f, site, &outer.e, 2));
+  assert(!f->chunk->effects);
+  for (size_t i = 1; i <= 5; i++) release(f, &f->slots[i]);
+  shiki_rt_finish(f, root, NULL, NULL, UINT32_MAX, 0);
+  free(perform);
+  free(single);
+  free(nested);
+  free(site);
+}
+
 // ADR 0148. Cell.new builds a private `$Cell` record that counts as one
 // value level whatever its payload. Opcodes 256-258 get, set and take its
 // only field; replace and update are a take followed by a set.
@@ -920,6 +1006,7 @@ int main(void) {
   packed_simd(&ctx, root);
   columnar_views(root);
   effects(&ctx, root);
+  effect_groups(&ctx, root);
   cells(&ctx, root);
   dense_arrays(&ctx, root, INTEGER);
   dense_arrays(&ctx, root, BOOLEAN);

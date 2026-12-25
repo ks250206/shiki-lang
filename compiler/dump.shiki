@@ -27,6 +27,9 @@ pub fn core(p: ir.Program) -> String {
     }
     out += "effect e" + ir.index_text(i) + " " + quote(e.item.name) + sig + " " + span(e.item.span) + "\n"
   }
+  for (i, g) in p.groups.iter().enumerate() {
+    out += "group g" + ir.index_text(i) + " " + quote(g.item.name) + " e" + ir.index_text(g.first) + " " + g.count.to_string() + " " + span(g.item.span) + "\n"
+  }
   for (i, a) in p.adts.iter().enumerate() {
     out += adt(i, a)
   }
@@ -191,6 +194,7 @@ pub fn op(o: ir.Op) -> String {
       "call " + callee + "(" + values(args) + ") " + row(r)
     },
     ir.Op.Handle(e, body, handler) => "handle e" + ir.index_text(e) + "(" + v(body) + ", " + v(handler) + ")",
+    ir.Op.HandleGroup(g, body, clauses) => "handle_group g" + ir.index_text(g) + "(" + v(body) + clauses.iter().map(fn(c: (Int, Int)) { ", e" + ir.index_text(c.0) + " " + v(c.1) }).collect().join("") + ")",
     ir.Op.Perform(e, args) => "perform e" + ir.index_text(e) + "(" + values(args) + ")",
     ir.Op.Record(fs) => {
       let mut parts: Array[String] = []

@@ -617,6 +617,12 @@ pub(crate) fn visit_op_values(op: &Op, mut f: impl FnMut(ValueId)) {
             f(*a);
             f(*b);
         }
+        Op::HandleGroup(_, body, clauses) => {
+            f(*body);
+            for &(_, clause) in clauses {
+                f(clause);
+            }
+        }
         Op::Call {
             target,
             args,
@@ -694,6 +700,12 @@ pub(crate) fn visit_op_values_mut(op: &mut Op, mut f: impl FnMut(&mut ValueId)) 
         | Op::Concat(a, b) => {
             f(a);
             f(b);
+        }
+        Op::HandleGroup(_, body, clauses) => {
+            f(body);
+            for (_, clause) in clauses {
+                f(clause);
+            }
         }
         Op::Call {
             target,
@@ -904,6 +916,7 @@ pub(crate) fn clone_program(program: &Program<core::Function>) -> Program<core::
         operations: program.operations.clone(),
         adts: program.adts.iter().map(clone_adt).collect(),
         functions: program.functions.iter().map(clone_function).collect(),
+        groups: program.groups.clone(),
     }
 }
 
@@ -1038,6 +1051,7 @@ fn clone_op(op: &Op) -> Op {
             effects: effects.clone(),
         },
         Op::Handle(e, a, b) => Op::Handle(*e, *a, *b),
+        Op::HandleGroup(g, body, clauses) => Op::HandleGroup(*g, *body, clauses.clone()),
         Op::Intrinsic(i, args) => Op::Intrinsic(*i, args.clone()),
         Op::Perform(e, args) => Op::Perform(*e, args.clone()),
         Op::Record(fields) => Op::Record(fields.clone()),
@@ -1254,6 +1268,7 @@ mod tests {
                 },
             ],
             functions: vec![f],
+            groups: vec![],
         };
 
         let (opt_prog, report) = optimize_program(&prog, &OptConfig::default()).unwrap();

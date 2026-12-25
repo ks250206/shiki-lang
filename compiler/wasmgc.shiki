@@ -1271,7 +1271,9 @@ fn cell_op(start: Body, name: String, args: Array[Int], span: ir.Span) -> Body {
 // The installed handlers form a linked stack of GC entries, whose top is one
 // mutable global. An entry holds the operation, whether the entry is active,
 // the entry below it and what to call. Operation 0 is the console output of
-// `Console.capture` and `Console.handle`.
+// `Console.capture` and `Console.handle`. The one entry of an effect group
+// (ADR 0398) holds its first operation and a struct with a clause for each
+// operation, so hiding the entry hides the whole group.
 //
 // `Handle` pushes one entry and restores the previous top. `Perform` selects
 // the first active entry of its operation from the top, including entries of
@@ -1314,6 +1316,7 @@ fn performs(p: ir.Program, wanted: fn(ir.Operation) -> Bool) -> Bool {
         let found = match inst.op {
           ir.Op.Handle(id, _, _) => wanted(p.operations[id]),
           ir.Op.Perform(id, _) => wanted(p.operations[id]),
+          ir.Op.HandleGroup(g, _, _) => wanted(p.operations[p.groups[g].first]),
           _ => false,
         }
         if found {
@@ -1383,10 +1386,9 @@ fn scope_helper(b: Body, body: ir.Ty) -> (Body, Int) {
   named(b, name, next, id)
 }
 
-// Console.handle and every user operation.
-fn install(start: Body, op: Int, params: Array[ir.Ty], result: ir.Ty, body: Int, handler: Int, span: ir.Span) -> Body {
+// The function that calls a closure of type `ty` as the handler of `op`.
+fn handler_adapter(start: Body, op: Int, params: Array[ir.Ty], result: ir.Ty, ty: ir.Ty) -> (Body, Int, Int) {
   let (b, sig, closure) = handler_types(start, op, params, result)
-  let ty = local_ty(b, handler)
   let name = "handler.adapter " + op.to_string() + " " + key(ty)
   let (b, adapter) = match b.x.named.get(name) {
     Some(id) => (b, id),
@@ -1400,10 +1402,44 @@ fn install(start: Body, op: Int, params: Array[ir.Ty], result: ir.Ty, body: Int,
       named(b, name, Extra { declared: x.declared.push(id), ..x }, id)
     },
   }
+  (b, closure, adapter)
+}
+
+// Console.handle and every user operation.
+fn install(start: Body, op: Int, params: Array[ir.Ty], result: ir.Ty, body: Int, handler: Int, span: ir.Span) -> Body {
+  let (b, closure, adapter) = handler_adapter(start, op, params, result, local_ty(start, handler))
   let (b, scope) = scope_helper(b, local_ty(b, body))
   let framed = get(put(lifted_site(b, span), [call(runtime_index(b.x, FRAME)), DROP]), body)
   let target = get(put(framed, [i32c(op), ref_func(adapter)]), handler)
   put(target, [struct_new(closure), call(scope), i32c(-1), call(runtime_index(b.x, FRAME)), DROP])
+}
+
+// The struct that holds the clauses of a group with `count` operations.
+fn clauses_type(b: Body, count: Int) -> (Body, Int) {
+  let name = "handler.clauses " + count.to_string()
+  if let Some(id) = b.x.named.get(name) {
+    return (b, id)
+  }
+  let mut fields: Array[Val] = []
+  for _ in 0..<count { fields = fields.push(Val.AnyStruct) }
+  let (x, id) = add_type(b.x, enc_composite(record(fields)))
+  named(b, name, x, id)
+}
+
+fn install_group(start: Body, group: ir.Group, body: Int, clauses: Array[(Int, Int)], span: ir.Span) -> Body {
+  let mut b = start
+  let mut adapters: Array[(Int, Int)] = []
+  for (op, clause) in clauses {
+    let (params, result) = b.p.operations[op].signature.unwrap()
+    let (next, closure, adapter) = handler_adapter(b, op, params, result, local_ty(b, clause))
+    b = next
+    adapters = adapters.push((closure, adapter))
+  }
+  let (b, held) = clauses_type(b, group.count)
+  let (b, scope) = scope_helper(b, local_ty(b, body))
+  let mut out = put(get(put(lifted_site(b, span), [call(runtime_index(b.x, FRAME)), DROP]), body), [i32c(group.first)])
+  for (i, (closure, adapter)) in adapters.iter().enumerate() { out = put(get(put(out, [ref_func(adapter)]), clauses[i].1), [struct_new(closure)]) }
+  put(out, [struct_new(held), call(scope), i32c(-1), call(runtime_index(b.x, FRAME)), DROP])
 }
 
 // `(arguments, site) -> result`. The site reports a missing handler, which
@@ -1415,14 +1451,24 @@ fn perform_helper(start: Body, op: Int, params: Array[ir.Ty], result: ir.Ty) -> 
   }
   let (b, find) = find_handler(start)
   let (b, sig, closure) = handler_types(b, op, params, result)
+  // The verifier has checked that `op - first` is below the count of the
+  // group, and the cast checks that the entry holds that many clauses.
+  let (b, first, held) = match ir.group_of(b.p, op) {
+    Some(g) => {
+      let group = b.p.groups[g]
+      let (b, held) = clauses_type(b, group.count)
+      (b, group.first, flat([cast(held), read(held, op - group.first)]))
+    },
+    None => (b, op, []),
+  }
   let entry = b.x.handlers
   let missing = raw_get(params.len())
   let cur = raw_get(params.len() + 1)
   let mut inputs: Array[Val] = []
   for t in params { inputs = inputs.push(value_of(b.t, t)) }
   let (x, ty) = add_type(b.x, func_type(inputs.push(Val.I32), [value_of(b.t, result)]))
-  let target = flat([cur, read(entry, 3), cast(closure)])
-  let select = flat([i32c(op), call(find), ltee(params.len() + 1), IS_NULL, IF, missing, i64c(0), i64c(0), i64c(0), call(runtime_index(x, TRAP)), THROW0, END, cur, i32c(0), write(entry, 1)])
+  let target = flat([cur, read(entry, 3), held, cast(closure)])
+  let select = flat([i32c(first), call(find), ltee(params.len() + 1), IS_NULL, IF, missing, i64c(0), i64c(0), i64c(0), call(runtime_index(x, TRAP)), THROW0, END, cur, i32c(0), write(entry, 1)])
   let mut invoke = target.concat(read(closure, 1))
   for i in 0..<params.len() { invoke = invoke.concat(raw_get(i)) }
   invoke = flat([invoke, target, read(closure, 0), call_ref(sig)])
@@ -1851,6 +1897,7 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         None => return Err(unsupported(span, "effect")),
       }
     },
+    ir.Op.HandleGroup(g, body, clauses) => return Ok(install_group(b, b.p.groups[g], body, clauses, span)),
     ir.Op.Intrinsic(name, xs) => {
       if ir.iterator(name).is_some() {
         return iter_op(b, name, xs, span)
@@ -3892,6 +3939,7 @@ fn op_uses(o: ir.Op) -> Array[Int] {
     ir.Op.Index(x, y) => [x, y],
     ir.Op.Push(x, y) => [x, y],
     ir.Op.Handle(_, x, y) => [x, y],
+    ir.Op.HandleGroup(_, x, cs) => [x].concat(cs.iter().map(fn(c: (Int, Int)) { c.1 }).collect()),
     ir.Op.Concat(x, y) => [x, y],
     ir.Op.View(x, y, z) => [x, y, z],
     ir.Op.Update(x, y, z) => [x, y, z],
@@ -5494,7 +5542,7 @@ pub fn describe_core(p: ir.Program, wasi: Bool) -> String {
 // The type checker admits only these dtypes, so no source program reaches the
 // guard. It keeps a future one from borrowing the F64 kernels in silence.
 @test fn rejects_unknown_tensor_elements_with_a_position() {
-  let p = ir.Program { source_file_count: 1, modules: [], traits: [], operations: [], adts: [], functions: [] }
+  let p = ir.Program { source_file_count: 1, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
   let t = Table { byte_views: false, indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new(), lift_types: Map.new(), lifts: Map.new() }
   let span = ir.Span { file: 0, start: 4, end: 9 }
   for dtype in TENSOR_DTYPES {

@@ -41,6 +41,7 @@ pub fn operands(ids: Ids, op: Op) -> Op {
     },
     Op.Handle(h, b, c) => Op.Handle(h, value(ids, b), value(ids, c)),
     Op.Perform(h, xs) => Op.Perform(h, values(ids, xs)),
+    Op.HandleGroup(g, b, cs) => Op.HandleGroup(g, value(ids, b), cs.iter().map(fn(pair: (Int, Int)) { (pair.0, value(ids, pair.1)) }).collect()),
     Op.Record(fs) => Op.Record(fs.iter().map(fn(pair: (Int, Int)) { (pair.0, value(ids, pair.1)) }).collect()),
     Op.Field(a, k) => Op.Field(value(ids, a), k),
     Op.Variant(k, xs) => Op.Variant(k, values(ids, xs)),

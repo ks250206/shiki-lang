@@ -111,6 +111,7 @@ fn op(x: ir.Op) -> String {
     ir.Op.Call(a, b, c) => byte(9) + callee(a) + ints(b) + row(c),
     ir.Op.Handle(a, b, c) => byte(10) + num(a) + pair((b, c)),
     ir.Op.Perform(a, b) => byte(11) + num(a) + ints(b),
+    ir.Op.HandleGroup(a, b, c) => byte(31) + pair((a, b)) + num(c.len()) + c.iter().map(pair).collect().join(""),
     ir.Op.Record(a) => byte(12) + num(a.len()) + a.iter().map(pair).collect().join(""),
     ir.Op.Field(a, b) => byte(13) + pair((a, b)),
     ir.Op.Variant(a, b) => byte(14) + num(a) + ints(b),
@@ -187,6 +188,11 @@ pub fn request(p: ir.Program, sources: Array[(String, String)], bootstrap: Bool)
   for a in p.adts { chunks = chunks.push(adt(a)) }
   chunks = chunks.push(num(p.functions.len()))
   for f in p.functions { chunks = chunks.push(function(f)) }
+  // A section at the end that only a program with effect groups has.
+  if !p.groups.is_empty() {
+    chunks = chunks.push(num(p.groups.len()))
+    for g in p.groups { chunks = chunks.push(named(g.item)).push(pair((g.first, g.count))) }
+  }
   chunks.join("")
 }
 

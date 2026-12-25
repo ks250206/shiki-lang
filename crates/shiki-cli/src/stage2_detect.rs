@@ -68,12 +68,30 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
             return Some("linear type declaration");
         }
         if w == "effect" && i + 1 < n {
-            if tokens[i + 1].text == "group" {
+            let next = tokens.get(i + 2).map_or("", |t| t.text);
+            // `effect group() -> Int` is an operation with an invalid name.
+            if tokens[i + 1].text == "group" && next != "(" {
                 return Some("effect group declaration");
             }
-            if tokens[i + 1].kind == Kind::Ident && i + 2 < n && tokens[i + 2].text == "[" {
+            if tokens[i + 1].kind == Kind::Ident && next == "[" {
                 return Some("generic effect declaration");
             }
+            if tokens[i + 1].kind == Kind::Ident && next == "{" {
+                return Some("effect with several operations");
+            }
+        }
+        if w == "effects"
+            && i + 1 < n
+            && tokens[i + 1].text == "{"
+            && tokens[i + 1..]
+                .iter()
+                .take_while(|t| t.text != "}")
+                .any(|t| t.text == "[")
+        {
+            return Some("generic effect");
+        }
+        if w == "handle" && group_handler(tokens, i) {
+            return Some("effect group handler");
         }
         if w == "dimension" && i + 1 < n && tokens[i + 1].kind == Kind::Ident {
             let prev = i.checked_sub(1).map_or("", |k| tokens[k].text);
@@ -114,6 +132,50 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
         }
     }
     None
+}
+
+/// Whether the `handle` at `i` is `Store[Int].handle(...)`, or
+/// `Store.handle(body, { get: ... })` with named clauses (ADR 0398).
+fn group_handler(tokens: &[TokenView<'_>], i: usize) -> bool {
+    let text = |k: usize| tokens.get(k).map_or("", |t| t.text);
+    let effect =
+        |k: usize| tokens[k].kind == Kind::Ident && text(k).starts_with(|c: char| c.is_uppercase());
+    if i < 2 || text(i - 1) != "." || text(i + 1) != "(" {
+        return false;
+    }
+    if text(i - 2) == "]" {
+        let mut depth = 0usize;
+        for k in (0..=i - 2).rev() {
+            match text(k) {
+                "]" => depth += 1,
+                "[" => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return k > 0 && effect(k - 1);
+            }
+        }
+        return false;
+    }
+    if !effect(i - 2) {
+        return false;
+    }
+    let mut depth = 0usize;
+    for k in i + 1..tokens.len() {
+        match text(k) {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "," if depth == 1 && text(k + 1) == "{" => {
+                return tokens.get(k + 2).is_some_and(|t| t.kind == Kind::Ident)
+                    && matches!(text(k + 3), ":" | ",");
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+    }
+    false
 }
 
 /// Lexical scan for Stage 2-only syntax that Stage 0 cannot parse (used to
@@ -1005,6 +1067,36 @@ fn main() {
             lexical_requires_stage2("effect State[T] { fn get() -> T }"),
             Some("generic effect declaration")
         );
+        assert_eq!(
+            lexical_requires_stage2("effect Store { fn get() -> Int }"),
+            Some("effect with several operations")
+        );
+        assert_eq!(
+            lexical_requires_stage2("fn f() effects { Console, Store[Int] } {}"),
+            Some("generic effect")
+        );
+        for handler in [
+            "Store[Array[Int]].handle(body, clauses)",
+            "a.Store.handle(body(1, 2), { get: f })",
+            "Store.handle(fn() effects { Store } { 1 }, { get, put })",
+        ] {
+            assert_eq!(
+                lexical_requires_stage2(handler),
+                Some("effect group handler"),
+                "{handler}"
+            );
+        }
+        // Edition 2026 handlers, and a name that every stage rejects.
+        for source in [
+            "effect group(n: Int) -> Int",
+            "effect Ask() -> Int fn f() effects { Ask } { let xs = [1] }",
+            "Ask.handle(body, fn() { 1 })",
+            "Ask.handle(body, { answer })",
+            "handlers[0].handle(body, 1)",
+            "Router.handle",
+        ] {
+            assert_eq!(lexical_requires_stage2(source), None, "{source}");
+        }
         assert_eq!(
             lexical_requires_stage2("fn f(x: Quantity[F32, Meter]) {}"),
             Some("non-F64 Quantity type")

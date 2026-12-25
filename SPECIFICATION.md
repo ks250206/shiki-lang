@@ -78,7 +78,8 @@ name_list     = "{", ident, { ",", ident }, [ "," ], "}" ;
 path          = ident, { ".", ident } ;
 declaration   = { attribute }, [ "pub" ],
                 ( fn_decl | struct_decl | enum_decl | type_decl
-                | trait_decl | impl_decl | const_decl | theorem_decl ) ;
+                | trait_decl | impl_decl | const_decl | theorem_decl
+                | effect_decl ) ;
 attribute     = "@", ident, [ "(", args, ")" ] ;
 fn_decl       = [ "async" | "ghost" | "lemma" ], "fn", ident, [ generics ],
                 "(", [ params ], ")", [ "->", type ],
@@ -87,7 +88,14 @@ generics      = "[", generic, { ",", generic }, "]" ;
 generic       = ident, [ ":", type ] ;
 params        = param, { ",", param }, [ "," ] ;
 param         = [ "local" ], ( ident | single_pattern ), ":", type, [ "=", expr ] ;   (* local は文脈キーワード *)
-effect_clause = "effects", "{", [ path, { ",", path }, [ "|", ident ] ], "}" ;
+effect_clause = "effects", effect_row ;
+effect_row    = "{", [ effect_list | [ effect_list ], "|", ident ], "}" ;   (* { | e } は行変数だけ *)
+effect_list   = effect, { ",", effect }, [ "," ] ;
+effect        = path, [ "[", type, { ",", type }, "]" ] ;
+effect_decl   = "effect", ident, [ generics ], "(", [ params ], ")", [ "->", type ], sep
+              | "effect", ident, [ generics ], "{", operation, { sep, operation }, [ sep ], "}"
+              | "effect", "group", ident, [ generics ], "=", "{", effect_list, "}" ;   (* 静的別名 *)
+operation     = "fn", ident, "(", [ params ], ")", [ "->", type ] ;   (* 本体・エフェクト・契約・既定値は書けない *)
 contract      = ( "requires" | "ensures" | "decreases" ), expr, sep
               | "modifies", path, { ",", path }, sep ;
 struct_decl   = "struct", ident, [ generics ],
@@ -1065,6 +1073,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0389](specification/0389-requires-stage2-routing-and-diagnostics.md) | パッケージ全体の `requires_stage2` 二段階判定と Stage 2 診断抜け補完（小さい M0） |
 | [ADR 0394](specification/0394-const-nat-value-reference.md) | `const N: Nat` の関数本体内での読み取り専用 `Int` 値参照（Phase 17.2a / A1） |
 | [ADR 0390](specification/0390-stage2-versioned-query-api-and-bundle-effects.md) | Stage 2 の版管理された問い合わせ API（`module-info` / `analysis`）と `Bundle::effects` 移行 |
+| [ADR 0398](specification/0398-generic-effects-and-effect-groups.md) | ジェネリックエフェクトとエフェクトグループ（静的別名・単相化 ID・同期グループハンドラー） |
 | [ADR 0399](specification/0399-unified-test-plan-and-runner.md) | Stage 2 のテスト計画と結果形式、単一実行ファイルによるケースごとの隔離実行 |
 
 ## 15. 保留事項

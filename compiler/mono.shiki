@@ -150,7 +150,7 @@ fn projected(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> 
       if items.is_empty() {
         return t
       }
-      types.rebuild(t, items.iter().map(fn(x: Ty) { projected(p, x, names, values) }).collect())
+      types.with_row(types.rebuild(t, items.iter().map(fn(x: Ty) { projected(p, x, names, values) }).collect()), fn(x: Ty) { projected(p, x, names, values) })
     },
   }
 }
@@ -193,6 +193,16 @@ fn bind(t: Ty, actual: Ty, env: Map[String, Ty]) -> Map[String, Ty] {
   let ps = types.parts(t)
   let xs = types.parts(actual)
   let mut out = env
+  // The label of a callback can alone tell a type argument (ADR 0398).
+  if let (Ty.TyFn(_, _, limit), Ty.TyFn(_, _, row)) = (t, actual) {
+    for label in limit.labels {
+      let (name, args) = types.label_parts(label)
+      if args.is_empty() { continue }
+      let found = row.labels.iter().filter(fn(l: String) { types.applied(l) && types.label_parts(l).0 == name }).collect()
+      if found.len() != 1 { continue }
+      for (i, a) in types.label_parts(found[0]).1.iter().enumerate() { out = bind(args[i], a, out) }
+    }
+  }
   if ps.len() == xs.len() {
     for i in 0..<ps.len() { out = bind(ps[i], xs[i], out) }
   }
@@ -207,27 +217,29 @@ fn measure(t: Ty, depth: Int) -> Int {
     return 257
   }
   let mut size = 1
-  for a in types.parts(t) {
+  for a in types.parts(t).concat(types.row_arguments(t)) {
     size += measure(a, depth + 1)
     if size > 256 { break }
   }
   size
 }
 
-pub fn request(jobs: Queue, source: Int, f: resolve.FnSig, args: Array[Ty], result: Ty, at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
+// `written` are the type arguments that only the row of `f` names.
+pub fn request(jobs: Queue, source: Int, f: resolve.FnSig, args: Array[Ty], result: Ty, written: Array[(String, Ty)], at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
   if args.len() != f.params.len() {
     return Err(hir.reject(at, "arity"))
   }
   let mut env: Map[String, Ty] = Map.new()
   for i in 0..<args.len() { env = bind(f.params[i], args[i], env) }
   env = bind(f.result, result, env)
+  for (name, t) in written { env = env.insert(name, t) }
   let mut values: Array[Ty] = []
   for name in parameters(f) {
     let t = match env.get(name) {
       Some(t) => t,
       // `Box.of(x)` leaves the parameter of its impl open. No value has that
       // type if the signature does not name it, so any type will do.
-      None => if f.params.concat([f.result]).iter().any(fn(t: Ty) { types.substitute(t, [name], [Ty.TyUnit]) != t }) {
+      None => if f.params.concat([f.result, Ty.TyFn([], Ty.TyUnit, f.row)]).iter().any(fn(t: Ty) { types.substitute(t, [name], [Ty.TyUnit]) != t }) {
         return Err(hir.reject(at, "open instance"))
       } else { Ty.TyUnit },
     }
@@ -286,32 +298,37 @@ fn enqueue(jobs: Queue, source: Int, values: Array[Ty], rows: Array[types.Row], 
   Ok((push(jobs, job), id))
 }
 
-pub fn row(p: hir.Package, f: resolve.FnSig, rows: Array[types.Row], at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
+pub fn row(p: hir.Package, f: resolve.FnSig, job: Job, at: ir.Span) -> Result[ir.Effects, resolve.Problem] { row_with(p, f, job.args, job.rows, at) }
+
+pub fn row_with(p: hir.Package, f: resolve.FnSig, args: Array[Ty], rows: Array[types.Row], at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
   if f.asynchronous && !p.table.bootstrap && !p.table.language.coroutines && !shapes.hosted(p.table) {
     return Err(hir.reject(at, "effects"))
   }
   // An async function can await a synchronization primitive without
   // declaring Async, and its caller must allow the same operations.
   if f.row.tail.is_none() {
-    return shapes.row(p.table, if f.asynchronous { types.Row { callback: true, ..f.row } } else { f.row }, at)
+    let row = types.map_row(f.row, fn(t: Ty) { instantiate(p, t, parameters(f), args) })
+    return shapes.row(p.table, if f.asynchronous { types.Row { callback: true, ..row } } else { row }, at)
   }
   if rows.len() != f.params.len() {
     return Err(hir.reject(at, "open effect instance"))
   }
-  shapes.row(p.table, types.Row { labels: labels(f, rows), callback: f.asynchronous, ..types.pure() }, at)
+  shapes.row(p.table, types.Row { labels: labels(p, f, args, rows), callback: f.asynchronous, ..types.pure() }, at)
 }
 
 // The effects of an instance in the source language. The fixed labels on a
 // callback are discharged by the callee. Only additional labels instantiate
 // the common tail (see infer.apply).
-pub fn labels(f: resolve.FnSig, rows: Array[types.Row]) -> Array[String] {
-  let mut labels = f.row.labels
+pub fn labels(p: hir.Package, f: resolve.FnSig, args: Array[Ty], rows: Array[types.Row]) -> Array[String] {
+  let closed = fn(row: types.Row) { types.map_row(row, fn(t: Ty) { instantiate(p, t, parameters(f), args) }) }
+  let mut labels = closed(f.row).labels
   if f.row.tail.is_none() || rows.len() != f.params.len() {
     return labels
   }
   for (i, t) in f.params.iter().enumerate() {
     if let Ty.TyFn(_, _, limit) = t {
       if limit.tail == f.row.tail {
+        let limit = closed(limit)
         for label in rows[i].labels {
           if !limit.labels.contains(label) && !labels.contains(label) { labels = labels.push(label) }
         }

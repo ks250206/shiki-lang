@@ -40,6 +40,18 @@ pub fn dump_core(program: &Program<core::Function>) -> String {
             ),
         );
     }
+    for (i, g) in program.groups.iter().enumerate() {
+        line(
+            &mut out,
+            format_args!(
+                "group g{i} {} e{} {} {}",
+                quote(&g.item.name),
+                g.first.0,
+                g.count,
+                span(g.item.span)
+            ),
+        );
+    }
     for (i, adt) in program.adts.iter().enumerate() {
         dump_adt(&mut out, i, adt);
     }
@@ -259,6 +271,13 @@ fn op(op: &Op) -> String {
             format!("call {callee}({}) {}", values(args), effects(row))
         }
         Op::Handle(e, b, h) => format!("handle e{}(v{}, v{})", e.0, b.0, h.0),
+        Op::HandleGroup(g, body, clauses) => {
+            let clauses: String = clauses
+                .iter()
+                .map(|(e, v)| format!(", e{} v{}", e.0, v.0))
+                .collect();
+            format!("handle_group g{}(v{}{clauses})", g.0, body.0)
+        }
         Op::Perform(e, args) => format!("perform e{}({})", e.0, values(args)),
         Op::Record(fields) => {
             let fs: Vec<_> = fields

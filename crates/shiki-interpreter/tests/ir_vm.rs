@@ -340,6 +340,7 @@ fn block_arguments_are_parallel_copies() {
         operations: vec![],
         adts: vec![],
         functions: vec![f],
+        groups: vec![],
     };
     let exe = compile(&verify(&p).unwrap()).unwrap();
     // After one swap the header holds (y, x): b + 1 is x + 1.
@@ -447,6 +448,7 @@ fn unit_block_arguments_in_a_cyclic_swap_leave_int_registers_alone() {
         operations: vec![],
         adts: vec![],
         functions: vec![f],
+        groups: vec![],
     };
     let exe = compile(&verify(&p).unwrap()).unwrap();
     // Three swaps: (a, b) = (y, x), so 100 * y + x.

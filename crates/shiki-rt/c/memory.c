@@ -242,6 +242,16 @@ typedef struct Evidence {
   U operation, busy;
 } Evidence;
 typedef char check_evidence[sizeof(Evidence) == 32 ? 1 : -1];
+// ADR 0398. One record binds the operations of a whole effect group, so
+// `busy` hides all of them. Its handler is NULL. The clause of the operation
+// `e.operation + i` is `slots[clauses[i]]`, for `i < count`.
+typedef struct GroupEvidence {
+  Evidence e;
+  const Slot *slots;
+  const U *clauses;
+  size_t count;
+} GroupEvidence;
+typedef char check_group_evidence[sizeof(GroupEvidence) == 56 ? 1 : -1];
 typedef struct Chunk {
   Evidence *effects;
   struct Chunk *next;

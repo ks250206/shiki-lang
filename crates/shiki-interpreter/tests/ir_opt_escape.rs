@@ -348,6 +348,7 @@ fn unreachable_environment_does_not_violate_dominance_without_dce() {
         operations: vec![],
         adts: vec![],
         functions: vec![dead_lambda, unwind_lambda, caller],
+        groups: vec![],
     };
     verify(&prog).unwrap();
 
@@ -426,6 +427,7 @@ fn instance_types_referencing_environment_prevent_promotion() {
             operations: vec![],
             adts: vec![],
             functions: vec![lambda, spec, caller],
+            groups: vec![],
         };
         verify(&prog).unwrap();
 

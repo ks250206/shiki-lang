@@ -492,6 +492,7 @@ pub fn entered(g: Flow, function: Int, op: Op, ty: fn(Int) -> Ty) -> Array[Int] 
   let xs = match op {
     Op.Call(ir.Callee.Closure(f), _, _) => [f],
     Op.Handle(_, a, b) => [a, b],
+    Op.HandleGroup(_, a, cs) => [a].concat(cs.iter().map(fn(c: (Int, Int)) { c.1 }).collect()),
     Op.Perform(_, xs) => xs,
     Op.Intrinsic(_, xs) => xs,
     _ => [],

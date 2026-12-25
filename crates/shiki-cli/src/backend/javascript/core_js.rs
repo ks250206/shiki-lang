@@ -122,11 +122,14 @@ fn debug_adt(id: usize, adt: &ir::Adt) -> String {
 
 const HANDLERS: &str = "function $handle(ctx, op, span, body, handler) {\n  if (ctx.depth >= CALL_LIMIT && !body.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n  const state = ctx.task ?? ctx;\n  const prev = state.$handlers ?? null;\n  state.$handlers = { op, active: true, handler, next: prev };\n  try { return body(ctx); } finally { state.$handlers = prev; }\n}\nfunction $perform(ctx, op, name, span, ...args) {\n  const state = ctx.task ?? ctx;\n  for (let cur = state.$handlers ?? null; cur !== null; cur = cur.next) {\n    if (cur.op === op && cur.active) {\n      if (ctx.depth >= CALL_LIMIT && !cur.handler.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n      cur.active = false;\n      try { return cur.handler(ctx, ...args); } finally { cur.active = true; }\n    }\n  }\n  fail(span, \"SHK-E001\", \"unhandled operation \" + name);\n}";
 
+// Effect groups (ADR 0398), as `GROUPS` of `compiler/core_js.shiki`.
+const GROUPS: &str = "function $handleGroup(ctx, first, span, body, ...clauses) {\n  if (ctx.depth >= CALL_LIMIT && !body.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n  const state = ctx.task ?? ctx;\n  const prev = state.$handlers ?? null;\n  state.$handlers = { op: first, active: true, clauses, next: prev };\n  try { return body(ctx); } finally { state.$handlers = prev; }\n}\nfunction $performGroup(ctx, first, op, name, span, ...args) {\n  const state = ctx.task ?? ctx;\n  for (let cur = state.$handlers ?? null; cur !== null; cur = cur.next) {\n    if (cur.op === first && cur.active) {\n      const index = op - first;\n      if (!(index >= 0 && index < cur.clauses.length)) break;\n      const clause = cur.clauses[index];\n      if (ctx.depth >= CALL_LIMIT && !clause.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n      cur.active = false;\n      try { return clause(ctx, ...args); } finally { cur.active = true; }\n    }\n  }\n  fail(span, \"SHK-E001\", \"unhandled operation \" + name);\n}";
+
 fn has_user_effects(p: &ir::Program<Function>) -> bool {
     p.functions.iter().any(|f| {
         f.blocks.iter().any(|b| {
             b.instructions.iter().any(|i| match i.op {
-                Op::Handle(..) => true,
+                Op::Handle(..) | Op::HandleGroup(..) => true,
                 Op::Perform(id, _) => p.operations[id.0].signature.is_some(),
                 _ => false,
             })
@@ -154,7 +157,8 @@ pub(super) fn emit(
         );
     }
     if has_user_effects(p) {
-        for line in HANDLERS.lines() {
+        let groups = if p.groups.is_empty() { "" } else { GROUPS };
+        for line in HANDLERS.lines().chain(groups.lines()) {
             m.line(
                 Span {
                     start: Span::SYNTHETIC,
@@ -282,7 +286,7 @@ impl Emitter<'_> {
                             m.line(span,"if (ctx.depth>=CALL_LIMIT) fail(ctx.call,'SHK-R005','call depth limit exceeded');");
                         }
                     }
-                    Op::Handle(..) => {
+                    Op::Handle(..) | Op::HandleGroup(..) => {
                         m.line(span, format!("ctx.call={};", site(span)));
                     }
                     Op::Perform(id, _) if self.p.operations[id.0].signature.is_some() => {
@@ -459,6 +463,15 @@ impl Emitter<'_> {
                 }
                 format!("$handle(ctx,{},{s},{},{})", id.0, v(*body), v(*handler))
             }
+            Op::HandleGroup(group, body, clauses) => {
+                let clauses: Vec<_> = clauses.iter().map(|(_, clause)| *clause).collect();
+                format!(
+                    "$handleGroup(ctx,{},{s},{},{})",
+                    self.p.groups[group.0].first.0,
+                    v(*body),
+                    list(&clauses)
+                )
+            }
             Op::Intrinsic(..) => {
                 return Err(Unsupported {
                     span,
@@ -541,11 +554,14 @@ impl Emitter<'_> {
                 } else {
                     format!(",{}", list(args))
                 };
-                format!(
-                    "$perform(ctx,{},{},{s}{rest})",
-                    id.0,
-                    quote(&self.p.operations[id.0].item.name)
-                )
+                let name = quote(&self.p.operations[id.0].item.name);
+                match self.p.group_of(*id) {
+                    Some(group) => format!(
+                        "$performGroup(ctx,{},{},{name},{s}{rest})",
+                        self.p.groups[group.0].first.0, id.0
+                    ),
+                    None => format!("$perform(ctx,{},{name},{s}{rest})", id.0),
+                }
             }
             Op::Perform(id, args) => {
                 let Some(k) = ir::CONSOLE

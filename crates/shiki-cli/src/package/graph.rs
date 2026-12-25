@@ -1,6 +1,6 @@
 use super::{
     Dependency, LintConfig, MANIFEST, ManifestWarning, Project, Result,
-    bundle::{self, Bundle, LIMIT, digest, directory},
+    bundle::{self, Bundle, Declared, LIMIT, digest, directory},
     check_root_manifest_mandatory, dedup_warnings, error,
     git::{self, GitSelector, TrackMap},
     parse_manifest, root,
@@ -276,6 +276,7 @@ struct Graph<'a> {
     warnings: Vec<ManifestWarning>,
     packages: Vec<Package>,
     permissions: Vec<Vec<String>>,
+    declared: Vec<Declared>,
     old_lock_ids: Vec<Option<usize>>,
     ids: HashMap<Source, usize>,
     active: HashSet<usize>,
@@ -301,6 +302,7 @@ impl<'a> Graph<'a> {
             warnings: vec![],
             packages: vec![],
             permissions: vec![],
+            declared: vec![],
             old_lock_ids: vec![],
             ids: HashMap::new(),
             active: HashSet::new(),
@@ -978,10 +980,10 @@ impl<'a> Graph<'a> {
             && (self.updating
                 || self.pinned.is_some()
                 || matches!(&source, Source::Registry(_, _) | Source::Git(_)));
-        let effects = if snapshot {
-            bundle.effects(&file)?
+        let declared = if snapshot {
+            bundle.declared(&file)?
         } else {
-            Effects::new()
+            Declared::default()
         };
         let perms = git::declared_permissions(&doc);
         let (pin_git, pin_rev, pin_tag, pin_subdir) = match &source {
@@ -1007,10 +1009,11 @@ impl<'a> Graph<'a> {
                 .get("license")
                 .and_then(|x| x.as_str())
                 .map(str::to_owned),
-            effects,
+            effects: declared.effects.clone(),
             dependencies: BTreeMap::new(),
         });
         self.permissions.push(perms);
+        self.declared.push(declared);
         self.old_lock_ids.push(old_lock_id);
         self.packages.push(Package {
             src: dir.join("src"),
@@ -1109,7 +1112,61 @@ impl<'a> Graph<'a> {
         if let Some(k) = active_git_key {
             self.active_git_repos.remove(&k);
         }
+        if id == 0 {
+            self.expand_effects();
+        }
         Ok(id)
+    }
+
+    /// Add the effects behind the effect groups of other packages (ADR 0398).
+    /// Only a confirmed effect of its own adds nothing. Any other label that
+    /// no package of the graph explains stays visible, so that its user never
+    /// looks pure.
+    fn expand_effects(&mut self) {
+        for id in 0..self.packages.len() {
+            let mut seen = HashSet::new();
+            let effects = &mut self.next.packages[id].effects;
+            effects.extend(
+                self.declared[id]
+                    .unresolved
+                    .iter()
+                    .map(|l| bundle::unexpanded(l)),
+            );
+            let mut stack: Vec<_> = self.declared[id]
+                .foreign
+                .iter()
+                .map(|l| (id, l.clone()))
+                .collect();
+            while let Some((from, label)) = stack.pop() {
+                if !seen.insert((from, label.clone())) {
+                    continue;
+                }
+                let (module, name) = label.split_once("::").unwrap_or((&label, ""));
+                if module.starts_with("std.") {
+                    if !bundle::standard_effect(module, name) {
+                        effects.insert(bundle::unexpanded(&label));
+                    }
+                    continue;
+                }
+                let (alias, rest) = module.split_once('.').unwrap_or((module, "lib"));
+                let key = (rest.to_owned(), name.to_owned());
+                // Without a snapshot, `declared` knows neither kind.
+                let home = self.packages[from].deps.get(alias).copied();
+                let known = home.map(|home| (home, &self.declared[home]));
+                match known {
+                    Some((_, d)) if d.ordinary.contains(&key) => {}
+                    Some((home, d)) if d.groups.contains_key(&key) => {
+                        let group = &d.groups[&key];
+                        effects.extend(group.effects.iter().cloned());
+                        effects.extend(group.unresolved.iter().map(|l| bundle::unexpanded(l)));
+                        stack.extend(group.foreign.iter().map(|l| (home, l.clone())));
+                    }
+                    _ => {
+                        effects.insert(bundle::unexpanded(&label));
+                    }
+                }
+            }
+        }
     }
 }
 

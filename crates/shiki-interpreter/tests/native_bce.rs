@@ -291,6 +291,7 @@ fn program(name: &str, f: impl FnOnce(&mut core::Function)) -> Program<core::Fun
         operations: vec![],
         adts: vec![],
         functions: vec![function],
+        groups: vec![],
     }
 }
 
@@ -577,6 +578,7 @@ fn bytes_fixture(text: &str) -> Program<core::Function> {
         operations: vec![],
         adts: vec![],
         functions: vec![f, main],
+        groups: vec![],
     }
 }
 

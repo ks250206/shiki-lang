@@ -253,7 +253,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
             {
                 (Kind::Read, args.clone())
             }
-            Op::Handle(..) => (Kind::Read, seq::operands(&i.op)),
+            Op::Handle(..) | Op::HandleGroup(..) => (Kind::Read, seq::operands(&i.op)),
             Op::Intrinsic(..) => {
                 return Err(Unsupported {
                     span: i.result.span,
@@ -550,7 +550,7 @@ pub(super) fn read_only_params(f: &core::Function) -> Set {
                 Op::Length(v) | Op::ByteLength(v) | Op::Index(v, _) => {
                     read.insert(*v);
                 }
-                Op::Perform(..) | Op::Handle(..) => return Set::new(),
+                Op::Perform(..) | Op::Handle(..) | Op::HandleGroup(..) => return Set::new(),
                 op => {
                     for v in seq::operands(op) {
                         candidates.remove(&v);

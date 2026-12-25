@@ -161,7 +161,17 @@ fn forward(c: infer.Checked, s: Scope, home: Int, src: lexer.Source, method: Pro
     signature += " -> " + ty
   }
   if !method.effect_row.labels.is_empty() {
-    signature += " effects { " + method.effect_row.labels.iter().map(fn(n: Name) { n.text }).collect().join(", ") + " }"
+    let mut labels: Array[String] = []
+    for (i, n) in method.effect_row.labels.iter().enumerate() {
+      let mut args: Array[String] = []
+      for t in ast.label_arguments(method.effect_row, i) {
+        let (next, ty) = retype(c, scope, home, src, t)
+        scope = next
+        args = args.push(ty)
+      }
+      labels = labels.push(n.text + (if args.is_empty() { "" } else { "[" + args.join(", ") + "]" }))
+    }
+    signature += " effects { " + labels.join(", ") + " }"
   }
   let call = if qualifier == "" { "self.inner." + method.name.text + "(" + args.join(", ") + ")" } else { qualifier + "." + method.name.text + "(" + ["self.inner"].concat(args).join(", ") + ")" }
   (scope, signature + " { " + call + " }\n")
