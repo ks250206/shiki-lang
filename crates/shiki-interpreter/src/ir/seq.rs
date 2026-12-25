@@ -132,7 +132,7 @@ impl<'a> Borrows<'a> {
                     .map(|f| &f.ty)
                     .collect(),
             };
-            let mut direct = false;
+            let mut direct = adt.affine;
             for t in fields {
                 direct |= leaves(adts, t, &mut names);
             }
@@ -346,6 +346,12 @@ pub(super) fn local_escapes(
                 // Handle borrows both closures synchronously. A borrowed result
                 // inherits their origins in the fixed point above.
                 Op::Call { .. } | Op::Perform(..) => operands(&i.op).into_iter().for_each(leave),
+                // Storing a borrowed value into a mutable Cell escapes the local scope.
+                Op::Intrinsic(name, args) if name.name() == "component.cell.set" => {
+                    for &arg in args.iter().skip(1) {
+                        leave(arg);
+                    }
+                }
                 _ => {}
             }
         }

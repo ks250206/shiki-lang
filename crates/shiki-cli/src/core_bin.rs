@@ -298,4 +298,82 @@ mod tests {
             assert!(Reader { bytes, depth: 0 }.num().is_err());
         }
     }
+
+    #[test]
+    fn binary_wire_preserves_adt_affine_flag_for_rust_verifier() {
+        use shiki_interpreter::ir::{ViolationKind, verify};
+
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.push(s.len() as u8);
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn push_span(buf: &mut Vec<u8>) {
+            buf.extend_from_slice(&[0, 0, 0]);
+        }
+        fn push_named(buf: &mut Vec<u8>, s: &str) {
+            push_str(buf, s);
+            push_span(buf);
+        }
+
+        // Encode a minimal Core binary matching `compiler/core_bin.shiki`:
+        //   record a0 m0 "Session" affine { id: Int }
+        //   fn f0 m0 "leak"(local h: a0) -> a0 { return h }
+        let mut buf = b"SHKC\x01\x03\0\0\0\0".to_vec(); // magic, v1, abi 3, profile(0,0), target(0), 0 sources
+        // Core Program:
+        buf.push(1); // source_file_count = 1
+        // modules: [Named("main")]
+        buf.push(1);
+        push_named(&mut buf, "main");
+        buf.push(0); // traits
+        buf.push(0); // operations
+        // adts: [Adt { module: 0, item: "Session", params: [], shape: Record([Field("id", Int)]), affine: true }]
+        buf.push(1);
+        buf.push(0); // module_id = 0
+        push_named(&mut buf, "Session");
+        buf.push(0); // params len = 0
+        buf.push(0); // Shape::Record tag = 0
+        buf.push(1); // 1 field
+        push_named(&mut buf, "id");
+        buf.push(2); // IrTy::Int tag = 2
+        buf.push(1); // affine = true!
+        // functions: [leak(local h: a0) -> a0 { return v0 }]
+        buf.push(1);
+        // Signature:
+        buf.push(0); // module_id = 0
+        push_named(&mut buf, "leak");
+        buf.push(1); // 1 param
+        push_named(&mut buf, "h");
+        buf.extend_from_slice(&[8, 0, 0]); // IrTy::Adt(0, [])
+        buf.push(1); // local = true
+        buf.extend_from_slice(&[8, 0, 0]); // result = IrTy::Adt(0, [])
+        buf.extend_from_slice(&[0, 0]); // Effects { operations: [], tail: None }
+        buf.push(0); // provenance = None
+        buf.push(0); // FunctionKind::Plain = 0
+        buf.push(0); // declaration = None
+        // blocks: [b0(v0: a0) { return v0 }]
+        buf.push(1);
+        push_span(&mut buf);
+        buf.push(1); // 1 block param
+        buf.push(0); // id = 0
+        buf.extend_from_slice(&[8, 0, 0]); // ty = Adt(0, [])
+        push_span(&mut buf);
+        buf.push(0); // 0 instructions
+        buf.push(1); // terminator = Some(...)
+        push_span(&mut buf); // terminator.span
+        buf.push(0); // Exit::Return tag = 0
+        buf.push(0); // value = v0
+        buf.push(0); // unwind = None
+        buf.push(0); // instance = None
+        buf.push(0); // captures = []
+        buf.push(1); // next_value = 1
+
+        let decoded = decode(&buf).expect("valid Core binary with affine ADT");
+        assert!(decoded.core.adts[0].affine);
+        let err = verify(&decoded.core).expect_err("Rust verifier must reject local affine return");
+        assert!(
+            err.iter()
+                .any(|v| matches!(v.kind, ViolationKind::LocalEscape)),
+            "expected LocalEscape, got: {err:?}"
+        );
+    }
 }

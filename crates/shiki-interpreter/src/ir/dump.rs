@@ -82,10 +82,11 @@ fn dump_adt(out: &mut String, index: usize, adt: &Adt) {
             .collect();
         format!(" [{}]", ps.join(", "))
     };
+    let affine = if adt.affine { " affine" } else { "" };
     line(
         out,
         format_args!(
-            "{kind} a{index} m{}{params} {}",
+            "{kind} a{index} m{}{params} {}{affine}",
             adt.module.0,
             named(&adt.item)
         ),

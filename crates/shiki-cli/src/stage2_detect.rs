@@ -1295,6 +1295,228 @@ pub fn seed_lint_compatible(source: &str) -> bool {
         .is_some_and(|p| !has_any_const_generic(&p) && program_requires_stage2(&p).is_none())
 }
 
+/// Token-based collection of `affine struct` / `affine enum` names and
+/// transparent `type Alias = ...` declarations. Survives syntax that the
+/// frozen Stage 0 parser rejects (such as `f"..."` interpolations).
+fn collect_affine_names_tokens(tokens: &[TokenView<'_>], out: &mut HashSet<String>) {
+    let n = tokens.len();
+    for i in 0..n {
+        if tokens[i].kind == Kind::Ident
+            && tokens[i].text == "affine"
+            && i + 2 < n
+            && matches!(tokens[i + 1].text, "struct" | "enum")
+            && tokens[i + 2].kind == Kind::Ident
+        {
+            out.insert(tokens[i + 2].text.to_owned());
+        }
+    }
+}
+
+fn collect_type_aliases_tokens(tokens: &[TokenView<'_>]) -> Vec<(String, Vec<String>)> {
+    let n = tokens.len();
+    let mut out = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0;
+    while i < n {
+        match tokens[i].text {
+            "{" => brace_depth += 1,
+            "}" => brace_depth = brace_depth.saturating_sub(1),
+            "type" if brace_depth == 0 && i + 2 < n && tokens[i + 1].kind == Kind::Ident => {
+                let alias_name = tokens[i + 1].text.to_owned();
+                let mut j = i + 2;
+                if j < n && tokens[j].text == "[" {
+                    let mut bd = 0usize;
+                    while j < n {
+                        if tokens[j].text == "[" {
+                            bd += 1;
+                        } else if tokens[j].text == "]" {
+                            bd = bd.saturating_sub(1);
+                            if bd == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                }
+                if j < n && tokens[j].text == "=" {
+                    j += 1;
+                    let mut rhs = Vec::new();
+                    let mut paren = 0usize;
+                    let mut bracket = 0usize;
+                    while j < n {
+                        let t = tokens[j].text;
+                        if paren == 0
+                            && bracket == 0
+                            && matches!(
+                                t,
+                                "fn" | "pub"
+                                    | "struct"
+                                    | "enum"
+                                    | "trait"
+                                    | "impl"
+                                    | "type"
+                                    | "import"
+                                    | "module"
+                                    | "affine"
+                                    | "const"
+                                    | "effect"
+                                    | "macro"
+                                    | "{"
+                                    | "}"
+                                    | ";"
+                            )
+                        {
+                            break;
+                        }
+                        match t {
+                            "(" => paren += 1,
+                            ")" => paren = paren.saturating_sub(1),
+                            "[" => bracket += 1,
+                            "]" => bracket = bracket.saturating_sub(1),
+                            _ => {
+                                if tokens[j].kind == Kind::Ident {
+                                    rhs.push(t.to_owned());
+                                }
+                            }
+                        }
+                        j += 1;
+                    }
+                    out.push((alias_name, rhs));
+                    i = j;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+fn expand_affine_aliases(aliases: &[(String, Vec<String>)], affines: &mut HashSet<String>) {
+    loop {
+        let before = affines.len();
+        for (name, rhs) in aliases {
+            if !affines.contains(name) && rhs.iter().any(|id| affines.contains(id)) {
+                affines.insert(name.clone());
+            }
+        }
+        if affines.len() == before {
+            break;
+        }
+    }
+}
+
+/// Token-based scan for `local` parameters whose type mentions any name in
+/// `affines` (including qualified `handles.Handle` / `handles::Handle`,
+/// transparent aliases expanded into `affines`, and `local self` inside an
+/// `impl` for an affine target). Survives `f"..."` interpolations.
+fn tokens_have_local_affine(tokens: &[TokenView<'_>], affines: &HashSet<String>) -> bool {
+    if affines.is_empty() {
+        return false;
+    }
+    let n = tokens.len();
+    let mut i = 0;
+    let mut brace_depth = 0usize;
+    let mut impl_affine_depth: Option<usize> = None;
+    while i < n {
+        let t = tokens[i].text;
+        if t == "{" {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if t == "}" {
+            if impl_affine_depth == Some(brace_depth) {
+                impl_affine_depth = None;
+            }
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if t == "impl" && brace_depth == 0 {
+            let mut j = i + 1;
+            let mut target_affine = false;
+            while j < n && tokens[j].text != "{" {
+                if tokens[j].kind == Kind::Ident && affines.contains(tokens[j].text) {
+                    target_affine = true;
+                }
+                j += 1;
+            }
+            if j < n && tokens[j].text == "{" {
+                brace_depth += 1;
+                if target_affine {
+                    impl_affine_depth = Some(brace_depth);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        if t == "fn" {
+            let mut j = i + 1;
+            while j < n && tokens[j].text != "(" && tokens[j].text != "{" && tokens[j].text != ";" {
+                j += 1;
+            }
+            if j < n && tokens[j].text == "(" {
+                let mut depth = 0usize;
+                let mut k = j;
+                while k < n {
+                    if tokens[k].text == "(" {
+                        depth += 1;
+                    } else if tokens[k].text == ")" {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    } else if depth == 1 && tokens[k].text == "local" && k + 1 < n {
+                        let param_name = tokens[k + 1].text;
+                        if impl_affine_depth.is_some() && param_name == "self" {
+                            return true;
+                        }
+                        // Scan parameter type annotation up to `,` or `)` at depth 1.
+                        let mut p = k + 2;
+                        if p < n && tokens[p].text == ":" {
+                            p += 1;
+                            let mut inner_paren = 0usize;
+                            let mut inner_bracket = 0usize;
+                            while p < n {
+                                let pt = tokens[p].text;
+                                if inner_paren == 0
+                                    && inner_bracket == 0
+                                    && (pt == "," || pt == ")")
+                                {
+                                    break;
+                                }
+                                match pt {
+                                    "(" => inner_paren += 1,
+                                    ")" => inner_paren = inner_paren.saturating_sub(1),
+                                    "[" => inner_bracket += 1,
+                                    "]" => inner_bracket = inner_bracket.saturating_sub(1),
+                                    _ => {
+                                        if tokens[p].kind == Kind::Ident
+                                            && ((impl_affine_depth.is_some() && pt == "Self")
+                                                || affines.contains(pt))
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                                p += 1;
+                            }
+                        }
+                    }
+                    k += 1;
+                }
+                i = k + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Definitive Stage A `requires_stage2` reason on a single source file.
 pub fn stage_a_requires_stage2_source(source: &str) -> Option<&'static str> {
     let tokens = lex_code(source);
@@ -1303,6 +1525,13 @@ pub fn stage_a_requires_stage2_source(source: &str) -> Option<&'static str> {
     }
     if let Ok(program) = shiki_syntax::parse_syntax(source) {
         return program_requires_stage2(&program);
+    }
+    let mut affines = HashSet::new();
+    collect_affine_names_tokens(&tokens, &mut affines);
+    let aliases = collect_type_aliases_tokens(&tokens);
+    expand_affine_aliases(&aliases, &mut affines);
+    if tokens_have_local_affine(&tokens, &affines) {
+        return Some("local affine borrow");
     }
     None
 }
@@ -1330,11 +1559,50 @@ pub fn stage0_only_reason(source: &str, guidance: Guidance) -> Option<&'static s
     if let Ok(program) = shiki_syntax::parse_syntax(source) {
         return program_requires_stage2(&program);
     }
+    let mut affines = HashSet::new();
+    collect_affine_names_tokens(&tokens, &mut affines);
+    let aliases = collect_type_aliases_tokens(&tokens);
+    expand_affine_aliases(&aliases, &mut affines);
+    if tokens_have_local_affine(&tokens, &affines) {
+        return Some("local affine borrow");
+    }
     match guidance {
         Guidance::Syntax => lexical_stage2_only_syntax(&tokens),
         Guidance::ExceptFStrings if !has_f_string(source) => lexical_stage2_only_syntax(&tokens),
         Guidance::ExceptFStrings | Guidance::FeaturesOnly => None,
     }
+}
+
+/// Package-wide Stage 0-only classification across a slice of `(key, source)` pairs.
+/// Handles cross-module `local` affine borrows even when either the defining or
+/// importing module contains Stage 2 syntax such as `f"..."` interpolations.
+pub fn stage0_only_reason_for_sources(
+    sources: &[(String, String)],
+    guidance: Guidance,
+) -> Option<&'static str> {
+    for (_, s) in sources {
+        if let Some(reason) = stage0_only_reason(s, guidance) {
+            return Some(reason);
+        }
+    }
+    let mut all_affines: HashSet<String> = HashSet::new();
+    let mut all_aliases: Vec<(String, Vec<String>)> = Vec::new();
+    let mut token_lists: Vec<Vec<TokenView<'_>>> = Vec::with_capacity(sources.len());
+    for (_, s) in sources {
+        let tokens = lex_code(s);
+        collect_affine_names_tokens(&tokens, &mut all_affines);
+        all_aliases.extend(collect_type_aliases_tokens(&tokens));
+        token_lists.push(tokens);
+    }
+    expand_affine_aliases(&all_aliases, &mut all_affines);
+    if !all_affines.is_empty() {
+        for tokens in &token_lists {
+            if tokens_have_local_affine(tokens, &all_affines) {
+                return Some("local affine borrow");
+            }
+        }
+    }
+    None
 }
 
 /// Whether Stage A sees any `requires_stage2` candidate or macro/comptime/
@@ -1413,7 +1681,7 @@ pub fn stage0_only_reason_for_path(
         return None;
     }
 
-    let mut parsed_files: Vec<(PathBuf, Program)> = Vec::new();
+    let mut visited_files: Vec<(PathBuf, String)> = Vec::new();
     while let Some(path) = queue.pop() {
         let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if !visited.insert(key) {
@@ -1424,9 +1692,6 @@ pub fn stage0_only_reason_for_path(
         };
         if let Some(reason) = stage0_only_reason(&text, guidance) {
             return Some((path, reason));
-        }
-        if let Ok(program) = shiki_syntax::parse_syntax(&text) {
-            parsed_files.push((path.clone(), program));
         }
         if let Ok(imports) = crate::imports::parse_imports(&text) {
             let owner_dir = path
@@ -1451,14 +1716,22 @@ pub fn stage0_only_reason_for_path(
                 }
             }
         }
+        visited_files.push((path, text));
     }
-    let mut all_affines: HashSet<&str> = HashSet::new();
-    for (_, program) in &parsed_files {
-        collect_affine_names(program, &mut all_affines);
+    let mut all_affines: HashSet<String> = HashSet::new();
+    let mut all_aliases: Vec<(String, Vec<String>)> = Vec::new();
+    let mut token_lists: Vec<(PathBuf, Vec<TokenView<'_>>)> =
+        Vec::with_capacity(visited_files.len());
+    for (path, text) in &visited_files {
+        let tokens = lex_code(text);
+        collect_affine_names_tokens(&tokens, &mut all_affines);
+        all_aliases.extend(collect_type_aliases_tokens(&tokens));
+        token_lists.push((path.clone(), tokens));
     }
+    expand_affine_aliases(&all_aliases, &mut all_affines);
     if !all_affines.is_empty() {
-        for (path, program) in &parsed_files {
-            if program_has_local_affine(program, &all_affines) {
+        for (path, tokens) in &token_lists {
+            if tokens_have_local_affine(tokens, &all_affines) {
                 return Some((path.clone(), "local affine borrow"));
             }
         }
@@ -2007,5 +2280,20 @@ fn convert[T, X: Conv[T]](x: X) -> T {
         let view = "fn head(local s: StrView) -> Int { s.len() }\nfn main() {}\n";
         assert!(stage_a_requires_stage2_source(view).is_none());
         assert!(stage0_only_reason(view, Guidance::FeaturesOnly).is_none());
+
+        // Cross-module local affine borrow MUST be caught even when either module
+        // contains f-strings that prevent Stage 0 parsing (P1-5).
+        let handles_fstr = "module handles\npub affine struct Handle { pub id: Int }\npub fn tag(n: Int) -> String { f\"h-{n}\" }\n";
+        let main_fstr = "import handles\ntype H = handles.Handle\nfn peek(local h: H) -> Int { let _ = f\"{h.id}\"; h.id }\nfn main() {}\n";
+        assert_eq!(
+            stage0_only_reason_for_sources(
+                &[
+                    ("@".into(), main_fstr.into()),
+                    ("handles".into(), handles_fstr.into()),
+                ],
+                Guidance::FeaturesOnly
+            ),
+            Some("local affine borrow")
+        );
     }
 }

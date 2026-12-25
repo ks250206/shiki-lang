@@ -55,10 +55,40 @@ struct Callee {
   shown: String,
   params: Array[String],
   local: Array[Int],
+  has_receiver: Bool,
 }
 
 fn has_self(c: Callee) -> Bool {
-  c.params.first() == Some("self")
+  c.has_receiver
+}
+
+fn has_self_param(params: Array[ast.Param]) -> Bool {
+  for p in params {
+    if p.name.text.starts_with("@") { continue }
+    return p.name.text == "self"
+  }
+  false
+}
+
+fn trait_method_has_receiver(g: Globals, home: Int, iface: ast.TypeExpr, method_name: String) -> Option[Bool] {
+  if let ast.TypeKind.Named(n, _) = iface.kind {
+    let full = resolve.type_name(g, home, n.text).unwrap_or(n.text)
+    if let Some(decls) = g.traits.get(full) {
+      for (_, tr) in decls {
+        for req in tr.methods {
+          if req.name.text == method_name {
+            return Some(has_self_param(req.params))
+          }
+        }
+        for d in tr.defaults {
+          if d.signature.name.text == method_name {
+            return Some(has_self_param(d.signature.params))
+          }
+        }
+      }
+    }
+  }
+  None
 }
 
 struct Context {
@@ -366,23 +396,42 @@ fn is_affine_ty(g: Globals, t: Ty) -> Bool {
   }
 }
 
+fn unwrap_named_arg(arena: Array[Expr], id: Int) -> (Option[String], Int) {
+  let e = arena[id]
+  if let Syntax.Expr(ExprKind.Call(key)) = e.kind {
+    if key.text.starts_with("@argument:") && !e.children.is_empty() {
+      return (Some(key.text.substring(10, key.text.len()).unwrap()), e.children[0])
+    }
+  }
+  (None, id)
+}
+
 fn check_arguments(w: Walk, arena: Array[Expr], callee: Callee, first: Int, args: Array[Int], dyn_call: Bool) -> Walk {
   let mut w = w
   for i in 0..<args.len() {
-    let (next, m) = walk_expr(w, arena, args[i])
+    let (label, arg_id) = unwrap_named_arg(arena, args[i])
+    let (next, m) = walk_expr(w, arena, arg_id)
     w = next
-    let p = first + i
+    let mut p = first + i
+    if let Some(name) = label {
+      for idx in 0..<callee.params.len() {
+        if callee.params[idx] == name {
+          p = idx
+          break
+        }
+      }
+    }
     if dyn_call && callee.local.contains(p) {
-      if let Some(t) = ty_at(w.cx, w.file, arena[args[i]].span) {
+      if let Some(t) = ty_at(w.cx, w.file, arena[arg_id].span) {
         if is_affine_ty(w.cx.g, t) {
-          w = push_error(w, arena[args[i]].span, "cannot borrow affine value through dynamic dispatch '" + callee.shown + "': local affine borrows require a direct synchronous call")
+          w = push_error(w, arena[arg_id].span, "cannot borrow affine value through dynamic dispatch '" + callee.shown + "': local affine borrows require a direct synchronous call")
           continue
         }
       }
     }
     if m.is_none() || callee.local.contains(p) { continue }
     let param = callee.params.get(p).unwrap_or("")
-    w = handed(w, m, arena[args[i]].span, "parameter '" + param + "' of '" + callee.shown + "', which is not local; declare it `local " + param + "`")
+    w = handed(w, m, arena[arg_id].span, "parameter '" + param + "' of '" + callee.shown + "', which is not local; declare it `local " + param + "`")
   }
   w
 }
@@ -870,7 +919,7 @@ pub fn check(g: Globals, types_map: Map[Int, (Loc, Ty)], defs_map: Map[Int, (Loc
     }
     for f in md.program.functions {
       let key = resolve.packed(loc_of(md.file, f.signature.name.span))
-      callees = callees.insert(key, Callee { shown: display(md.prefix + f.signature.name.text), params: param_names(f.signature), local: local_indices(f.signature) })
+      callees = callees.insert(key, Callee { shown: display(md.prefix + f.signature.name.text), params: param_names(f.signature), local: local_indices(f.signature), has_receiver: false })
     }
     for i in md.program.impls {
       let owner = match i.target.kind {
@@ -879,18 +928,22 @@ pub fn check(g: Globals, types_map: Map[Int, (Loc, Ty)], defs_map: Map[Int, (Loc
       }
       for method in i.methods {
         let key = resolve.packed(loc_of(md.file, method.signature.name.span))
-        callees = callees.insert(key, Callee { shown: display(owner) + "." + method.signature.name.text, params: param_names(method.signature), local: local_indices(method.signature) })
+        let has_recv = match i.interface {
+          Some(iface) => trait_method_has_receiver(g, m, iface, method.signature.name.text).unwrap_or(has_self_param(method.signature.params)),
+          None => has_self_param(method.signature.params),
+        }
+        callees = callees.insert(key, Callee { shown: display(owner) + "." + method.signature.name.text, params: param_names(method.signature), local: local_indices(method.signature), has_receiver: has_recv })
       }
     }
     for tr in md.program.traits {
       for method in tr.methods {
         let key = resolve.packed(loc_of(md.file, method.name.span))
-        callees = callees.insert(key, Callee { shown: display(md.prefix + tr.name.text) + "." + method.name.text, params: param_names(method), local: local_indices(method) })
+        callees = callees.insert(key, Callee { shown: display(md.prefix + tr.name.text) + "." + method.name.text, params: param_names(method), local: local_indices(method), has_receiver: has_self_param(method.params) })
         trait_methods = trait_methods.insert(method.name.text, trait_methods.get(method.name.text).unwrap_or([]).push(key))
       }
       for d in tr.defaults {
         let key = resolve.packed(loc_of(md.file, d.signature.name.span))
-        callees = callees.insert(key, Callee { shown: display(md.prefix + tr.name.text) + "." + d.signature.name.text, params: param_names(d.signature), local: local_indices(d.signature) })
+        callees = callees.insert(key, Callee { shown: display(md.prefix + tr.name.text) + "." + d.signature.name.text, params: param_names(d.signature), local: local_indices(d.signature), has_receiver: has_self_param(d.signature.params) })
       }
     }
   }

@@ -935,6 +935,7 @@ fn clone_adt(adt: &Adt) -> Adt {
                     .collect(),
             ),
         },
+        affine: adt.affine,
     }
 }
 
@@ -1252,6 +1253,7 @@ mod tests {
                             ty: IrTy::Bool,
                         },
                     ]),
+                    affine: false,
                 },
                 Adt {
                     module: ModuleId(0),
@@ -1267,6 +1269,7 @@ mod tests {
                         ),
                         (named("None"), vec![]),
                     ]),
+                    affine: false,
                 },
             ],
             functions: vec![f],

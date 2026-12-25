@@ -363,6 +363,9 @@ pub fn read(text: &str) -> Program<Function> {
                 } else {
                     (vec![], x)
                 };
+                let (item, affine) = item
+                    .strip_suffix(" affine")
+                    .map_or((item, false), |rest| (rest, true));
                 p.adts.push(Adt {
                     module: ModuleId(idx(module)),
                     item: named(item),
@@ -372,6 +375,7 @@ pub fn read(text: &str) -> Program<Function> {
                     } else {
                         Shape::Record(vec![])
                     },
+                    affine,
                 });
             }
             "variant" => {

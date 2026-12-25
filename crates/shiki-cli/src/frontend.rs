@@ -445,7 +445,7 @@ fn ordinary_standalone(source: &str) -> bool {
 
 /// The Stage 0-only guidance of this run. A source tree or an embedded
 /// Stage 2 can rewrite `f"..."` before the frozen parser reads it (`load`).
-fn guidance() -> crate::stage2_detect::Guidance {
+pub fn guidance() -> crate::stage2_detect::Guidance {
     use crate::stage2_detect::Guidance;
     if stage0_selected() {
         Guidance::FeaturesOnly
@@ -487,9 +487,8 @@ pub fn guard_unmigrated_sources(
                 format!("`shiki {cmd}` does not support packages requiring Stage 2 ({reason}) yet"),
             ));
         }
-    } else if let Some(reason) = files
-        .iter()
-        .find_map(|(_, s)| crate::stage2_detect::stage0_only_reason(s, guidance()))
+    } else if let Some(reason) =
+        crate::stage2_detect::stage0_only_reason_for_sources(files, guidance())
     {
         return Err(needs_distributed_cli(reason));
     }

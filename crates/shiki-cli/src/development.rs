@@ -293,13 +293,34 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
         let mut sources = vec![(project.entry.display().to_string(), String::new())];
         let result = read_entry(project).and_then(|original| {
             let mut load_report = LoadReport::default();
-            let program = load_entry(
+            let loaded = load_entry(
                 project,
                 &mut sources,
                 false,
                 original.clone(),
                 (cmd == "lint").then_some(&mut load_report),
-            )?;
+            );
+            #[cfg(not(target_family = "wasm"))]
+            let program = match loaded {
+                Ok(p) => p,
+                Err(e)
+                    if cmd == "lint"
+                        && crate::frontend::primary() == "stage2"
+                        && e.code == "SHK-B001"
+                        && stage2_lint_supported_reason(&e.message) =>
+                {
+                    sources[0].1 = original.clone();
+                    return lint_stage2(
+                        project,
+                        &original,
+                        &opts,
+                        lint_json_dir.then_some(&mut lint_reports),
+                    );
+                }
+                Err(e) => return Err(e),
+            };
+            #[cfg(target_family = "wasm")]
+            let program = loaded?;
             let checked = shiki_interpreter::check(&program)?;
             let src = &sources[0].1;
             match cmd.as_str() {
@@ -1723,28 +1744,57 @@ pub(crate) fn apply_suppressions(src: &str, mut found: Vec<Finding>) -> Vec<Find
     found
 }
 
+fn valid_edit_span(src: &str, s: Span) -> bool {
+    s.file == 0
+        && !s.is_synthetic()
+        && s.start <= s.end
+        && s.end <= src.len()
+        && src.is_char_boundary(s.start)
+        && src.is_char_boundary(s.end)
+}
+
 /// Apply non-overlapping `Finding.fix` edits from unsuppressed findings (#405).
+/// Each finding's edit group is validated atomically (including UTF-8 char
+/// boundaries) and applied all-or-nothing so multi-edit fixes never apply
+/// partially or panic on multibyte UTF-8 text.
 fn apply_lint_fixes(src: &str, list: &[Finding]) -> String {
-    let mut edits: Vec<(Span, &str)> = list
-        .iter()
-        .filter(|f| f.suppressed.is_none())
-        .flat_map(|f| f.fix.iter().map(|(s, rep)| (*s, rep.as_str())))
-        .filter(|(s, _)| s.file == 0 && !s.is_synthetic() && s.start <= s.end && s.end <= src.len())
-        .collect();
-    if edits.is_empty() {
-        return src.to_owned();
-    }
-    edits.sort_by_key(|(s, rep)| (s.start, s.end, *rep));
-    edits.dedup();
-    let mut chosen: Vec<(Span, &str)> = Vec::new();
-    let mut cursor = 0usize;
-    for (s, rep) in edits {
-        if s.start < cursor {
+    let mut groups: Vec<Vec<(Span, &str)>> = Vec::new();
+    for f in list.iter().filter(|f| f.suppressed.is_none()) {
+        if f.fix.is_empty() || !f.fix.iter().all(|(s, _)| valid_edit_span(src, *s)) {
             continue;
         }
-        cursor = s.end;
-        chosen.push((s, rep));
+        let mut group: Vec<(Span, &str)> =
+            f.fix.iter().map(|(s, rep)| (*s, rep.as_str())).collect();
+        group.sort_by_key(|(s, rep)| (s.start, s.end, *rep));
+        group.dedup();
+        if group.windows(2).any(|w| w[1].0.start < w[0].0.end) {
+            continue;
+        }
+        groups.push(group);
     }
+    if groups.is_empty() {
+        return src.to_owned();
+    }
+    groups.sort_by_key(|g| (g[0].0.start, g[0].0.end));
+    let mut chosen: Vec<(Span, &str)> = Vec::new();
+    for group in groups {
+        let overlaps = group.iter().any(|(s, _)| {
+            chosen.iter().any(|(c, _)| {
+                if s.start == s.end && c.start == c.end {
+                    s.start == c.start
+                } else {
+                    s.start < c.end && c.start < s.end
+                }
+            })
+        });
+        if !overlaps {
+            chosen.extend(group);
+        }
+    }
+    if chosen.is_empty() {
+        return src.to_owned();
+    }
+    chosen.sort_by_key(|(s, rep)| (s.start, s.end, *rep));
     let mut out = String::with_capacity(src.len());
     let mut prev = 0usize;
     for (s, rep) in chosen {
@@ -1764,13 +1814,146 @@ fn apply_lint_config(found: &mut [Finding], config: &package::LintConfig) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn stage2_lint_supported_reason(message: &str) -> bool {
+    message.contains("affine struct with invariant") || message.contains("local affine borrow")
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn static_error_code(code: &str) -> &'static str {
+    match code {
+        "SHK-P001" => "SHK-P001",
+        "SHK-P002" => "SHK-P002",
+        "SHK-N001" => "SHK-N001",
+        "SHK-N002" => "SHK-N002",
+        "SHK-T001" => "SHK-T001",
+        "SHK-T002" => "SHK-T002",
+        "SHK-T003" => "SHK-T003",
+        "SHK-T007" => "SHK-T007",
+        "SHK-T010" => "SHK-T010",
+        "SHK-T013" => "SHK-T013",
+        "SHK-T015" => "SHK-T015",
+        "SHK-T016" => "SHK-T016",
+        "SHK-B001" => "SHK-B001",
+        "SHK-B002" => "SHK-B002",
+        _ => "SHK-T007",
+    }
+}
+
 /// Collect lint warnings emitted directly by Stage 2 (`analysis` query API).
 /// Rust handles only `// shiki-allow` suppression, `[lint]` severity config,
-/// and display — never lint rule detection logic (ADR 0401, #727 / #733).
+/// atomic UTF-8 fix span validation, and display — never lint rule detection
+/// logic (ADR 0401, #727 / #733).
 #[cfg(not(target_family = "wasm"))]
-fn stage2_warnings(report: &LoadReport, original: &str) -> Vec<Finding> {
+fn stage2_warnings_from_modules(
+    modules: Vec<crate::stage2_query::AnalysisModuleInput>,
+    original: &str,
+) -> Fallible<(Vec<Finding>, Option<Diagnostic>)> {
+    if modules.is_empty() {
+        return Ok((vec![], None));
+    }
+    let req = crate::stage2_query::AnalysisRequest {
+        document_version: 0,
+        graph_generation: 0,
+        modules,
+    };
+    let resp = crate::stage2_query::query_analysis(&req).map_err(|err| {
+        Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            format!("Stage 2 analysis query failed during `shiki lint`: {err}"),
+        )
+    })?;
+    let ranges = line_ranges(original);
+    let list = suppressions(original);
+    let mut out = Vec::new();
+    let mut first_error: Option<Diagnostic> = None;
+    for diag in resp.diagnostics {
+        if diag.severity == "error" {
+            if first_error.is_none() {
+                let span = diag
+                    .span
+                    .filter(|loc| {
+                        loc.file == 0
+                            && loc.start <= loc.end
+                            && loc.end <= original.len()
+                            && original.is_char_boundary(loc.start)
+                            && original.is_char_boundary(loc.end)
+                    })
+                    .map(|loc| Span {
+                        file: 0,
+                        start: loc.start,
+                        end: loc.end,
+                    })
+                    .unwrap_or_default();
+                let code = static_error_code(&diag.code);
+                let message = if code == diag.code {
+                    diag.message
+                } else {
+                    format!("{}: {}", diag.code, diag.message)
+                };
+                first_error = Some(Diagnostic::new(code, span, message));
+            }
+            continue;
+        }
+        if diag.severity != "warning" {
+            continue;
+        }
+        let Some(&code) = LINT_CODES.iter().find(|&&c| c == diag.code) else {
+            continue;
+        };
+        let Some(loc) = diag.span else {
+            continue;
+        };
+        if loc.file != 0
+            || loc.start > loc.end
+            || loc.end > original.len()
+            || !original.is_char_boundary(loc.start)
+            || !original.is_char_boundary(loc.end)
+        {
+            continue;
+        }
+        let span = Span {
+            file: 0,
+            start: loc.start,
+            end: loc.end,
+        };
+        let fix = diag
+            .suggested_fixes
+            .into_iter()
+            .find_map(|f| {
+                let mut edits = Vec::with_capacity(f.edits.len());
+                for e in f.edits {
+                    let s = Span {
+                        file: e.span.file,
+                        start: e.span.start,
+                        end: e.span.end,
+                    };
+                    if !valid_edit_span(original, s) {
+                        return None;
+                    }
+                    edits.push((s, e.replacement));
+                }
+                (!edits.is_empty()).then_some(edits)
+            })
+            .unwrap_or_default();
+        let suppressed = allowed(original, &ranges, &list, span, code).map(str::to_owned);
+        out.push(Finding {
+            anchor: span,
+            span,
+            code,
+            message: diag.message,
+            fix,
+            suppressed,
+        });
+    }
+    Ok((out, first_error))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn stage2_warnings(report: &LoadReport, original: &str) -> Fallible<Vec<Finding>> {
     if crate::frontend::primary() != "stage2" {
-        return vec![];
+        return Ok(vec![]);
     }
     let modules: Vec<crate::stage2_query::AnalysisModuleInput> = report
         .modules
@@ -1784,74 +1967,144 @@ fn stage2_warnings(report: &LoadReport, original: &str) -> Vec<Finding> {
             },
         )
         .collect();
-    if modules.is_empty() {
-        return vec![];
+    let (warnings, _) = stage2_warnings_from_modules(modules, original)?;
+    Ok(warnings)
+}
+
+/// Stage 2 analysis-backed lint route for packages whose syntax requires Stage 2
+/// (`affine struct ... invariant`, `local` affine borrows). Keeps all lint
+/// detection strictly in Stage 2 (ADR 0401, #727 / #733).
+#[cfg(not(target_family = "wasm"))]
+fn lint_stage2(
+    project: &Project,
+    original: &str,
+    o: &Options,
+    collect: Option<&mut Vec<serde_json::Value>>,
+) -> Fallible<bool> {
+    let path = &project.entry;
+    let entry_path = path.display().to_string();
+    let modules = super::gather_analysis_modules(project, &entry_path, original.to_owned());
+    let (mut found, first_err) = stage2_warnings_from_modules(modules, original)?;
+    if let Some(err) = first_err {
+        return Err(err);
     }
-    let req = crate::stage2_query::AnalysisRequest {
-        document_version: 0,
-        graph_generation: 0,
-        modules,
-    };
-    let Ok(resp) = crate::stage2_query::query_analysis(&req) else {
-        return vec![];
-    };
-    let ranges = line_ranges(original);
-    let list = suppressions(original);
-    let mut out = Vec::new();
-    for diag in resp.diagnostics {
-        if diag.severity != "warning" {
-            continue;
-        }
-        let Some(&code) = LINT_CODES.iter().find(|&&c| c == diag.code) else {
-            continue;
-        };
-        let Some(loc) = diag.span else {
-            continue;
-        };
-        if loc.file != 0 || loc.start > loc.end || loc.end > original.len() {
-            continue;
-        }
-        let span = Span {
-            file: 0,
-            start: loc.start,
-            end: loc.end,
-        };
-        let fix = diag
-            .suggested_fixes
-            .into_iter()
-            .next()
-            .map(|f| {
-                f.edits
-                    .into_iter()
-                    .filter(|e| {
-                        e.span.file == 0
-                            && e.span.start <= e.span.end
-                            && e.span.end <= original.len()
-                    })
-                    .map(|e| {
-                        (
-                            Span {
-                                file: 0,
-                                start: e.span.start,
-                                end: e.span.end,
-                            },
-                            e.replacement,
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let suppressed = allowed(original, &ranges, &list, span, code).map(str::to_owned);
-        out.push(Finding {
+    for (span, message) in suppressions(original)
+        .into_iter()
+        .filter_map(|s| Some((s.span, s.parsed.err()?)))
+    {
+        found.push(Finding {
             anchor: span,
             span,
-            code,
-            message: diag.message,
-            fix,
-            suppressed,
+            code: "SHK-W008",
+            message,
+            fix: vec![],
+            suppressed: None,
         });
     }
-    out
+    found.sort_by_key(|f| f.span.start);
+    apply_lint_config(&mut found, &project.lint);
+    if o.fix {
+        let mut current = original.to_owned();
+        let mut cur_found = found;
+        for _ in 0..8 {
+            let patched = apply_lint_fixes(&current, &cur_found);
+            if patched == current {
+                break;
+            }
+            let step_modules =
+                super::gather_analysis_modules(project, &entry_path, patched.clone());
+            let (mut next_found, step_err) = stage2_warnings_from_modules(step_modules, &patched)?;
+            if step_err.is_some() {
+                break;
+            }
+            next_found.sort_by_key(|f| f.span.start);
+            apply_lint_config(&mut next_found, &project.lint);
+            current = patched;
+            cur_found = next_found;
+        }
+        if current != original {
+            let check_modules =
+                super::gather_analysis_modules(project, &entry_path, current.clone());
+            let (_, check_err) = stage2_warnings_from_modules(check_modules, &current)?;
+            if let Some(err) = check_err {
+                return Err(err);
+            }
+            if path.is_symlink() || fs::read_to_string(path).as_deref().ok() != Some(original) {
+                return Err(Diagnostic::new(
+                    "SHK-I001",
+                    Span::default(),
+                    "refusing to edit a symlink or changed file",
+                ));
+            }
+            fs::write(path, &current)
+                .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
+            let opts = Options {
+                json: o.json,
+                ..Default::default()
+            };
+            return lint_stage2(project, &current, &opts, collect);
+        }
+        found = cur_found;
+    }
+    let lines = super::Lines::new(original);
+    let mut warnings = vec![];
+    let mut suppressed = vec![];
+    let mut has_failure = false;
+    for f in &found {
+        let span = f.span;
+        let mut record = warning(&lines, span, f.code, f.message.clone());
+        if let Some(why) = &f.suppressed {
+            record["reason"] = json!(why);
+            suppressed.push(record);
+        } else {
+            match project.lint.get(f.code) {
+                Some(package::LintSeverity::Allow) => {
+                    record["reason"] = json!("allowed by [lint] in shiki.toml");
+                    suppressed.push(record);
+                }
+                Some(package::LintSeverity::Warn) => {
+                    record["severity"] = json!("warning");
+                    warnings.push(record);
+                }
+                Some(package::LintSeverity::Deny) => {
+                    record["severity"] = json!("error");
+                    warnings.push(record);
+                    has_failure = true;
+                }
+                None => {
+                    warnings.push(record);
+                    has_failure = true;
+                }
+            }
+        }
+    }
+    if o.json {
+        let report = json!({"path":path,"diagnostics":warnings,"suppressed":suppressed});
+        if let Some(reports) = collect {
+            reports.push(report);
+        } else {
+            println!("{report}");
+        }
+    } else {
+        for w in &warnings {
+            let code = w["code"].as_str().unwrap();
+            let severity = w["severity"].as_str().unwrap_or("warning");
+            let span = Span {
+                file: 0,
+                start: w["span"]["startByte"].as_u64().unwrap_or(0) as usize,
+                end: w["span"]["endByte"].as_u64().unwrap_or(0) as usize,
+            };
+            let excerpt = super::excerpt_in(&lines, span);
+            eprint!(
+                "{}:{}:{}: {severity}[{code}]: {}\n{excerpt}",
+                path.display(),
+                w["line"],
+                w["column"],
+                w["message"].as_str().unwrap()
+            );
+        }
+    }
+    Ok(!has_failure)
 }
 
 fn lint(
@@ -1876,7 +2129,7 @@ fn lint(
         }
     }
     #[cfg(not(target_family = "wasm"))]
-    found.extend(stage2_warnings(load_report, original));
+    found.extend(stage2_warnings(load_report, original)?);
     #[cfg(target_family = "wasm")]
     let _ = load_report;
     found.sort_by_key(|f| f.span.start);
@@ -1952,7 +2205,7 @@ fn lint(
             current = check_files[0].1.clone();
             cur_found = findings(&current, &fresh, &rechecked);
             #[cfg(not(target_family = "wasm"))]
-            cur_found.extend(stage2_warnings(&step_report, &current));
+            cur_found.extend(stage2_warnings(&step_report, &current)?);
             cur_found.sort_by_key(|f| f.span.start);
             apply_lint_config(&mut cur_found, &project.lint);
         }

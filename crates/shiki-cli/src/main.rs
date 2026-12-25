@@ -2981,6 +2981,58 @@ impl LoadReport {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn gather_analysis_modules(
+    project: &Project,
+    entry_path: &str,
+    entry_source: String,
+) -> Vec<stage2_query::AnalysisModuleInput> {
+    let mut inputs = vec![("@".to_owned(), entry_path.to_owned(), entry_source)];
+    let mut modules = BTreeMap::new();
+    let mut pending: Vec<_> = project
+        .extra
+        .iter()
+        .rev()
+        .map(|name| (0, name.clone()))
+        .collect();
+    let mut package = 0;
+    loop {
+        let text = &inputs.last().unwrap().2;
+        if let Ok(imports) = crate::imports::parse_imports(text) {
+            pending.extend(imports.into_iter().rev().map(|i| (package, i.path)));
+        }
+        let Some((id, name, module)) =
+            std::iter::from_fn(|| pending.pop()).find_map(|(from, name)| {
+                let (id, module) = project.resolve(from, &name);
+                if project
+                    .generated(id, &module)
+                    .is_some_and(|generated| !generated.contains_key(&module))
+                {
+                    return None;
+                }
+                (!modules.contains_key(&(id, module.clone()))).then_some((id, name, module))
+            })
+        else {
+            break;
+        };
+        let path = project.module_file(id, &module);
+        let content = project.read_module(id, &module, || fs::read_to_string(&path));
+        let Ok(content) = content else { break };
+        let key = if id == 0 || name.starts_with("std.") {
+            name
+        } else {
+            format!("{name}\0{module}#{id}")
+        };
+        modules.insert((id, module), inputs.len());
+        inputs.push((key, path.display().to_string(), content));
+        package = id;
+    }
+    inputs
+        .into_iter()
+        .map(|(key, path, source)| stage2_query::AnalysisModuleInput { key, path, source })
+        .collect()
+}
+
 fn load_source(
     project: &Project,
     sources: &mut Vec<(String, String)>,
@@ -3073,7 +3125,9 @@ fn load_snapshot(
     // for the frozen parser only, using the same lexer as Stage 2.
     #[cfg(not(target_family = "wasm"))]
     if frontend::primary() == "stage0" {
-        for (file, (_, text)) in inputs.iter().enumerate() {
+        let mut projected_inputs: Vec<(String, String)> = Vec::with_capacity(inputs.len());
+        let mut any_projected = false;
+        for (file, (key, text)) in inputs.iter().enumerate() {
             if stage2_detect::has_f_string(text)
                 && shiki_syntax::parse_syntax(text).is_err()
                 && let Some(cmd) = backend::source_emitter("emit-library-source")?
@@ -3093,8 +3147,20 @@ fn load_snapshot(
                 if let Some(reason) = stage2_detect::stage_a_requires_stage2_source(plain) {
                     return Err(frontend::needs_distributed_cli(reason));
                 }
+                projected_inputs.push((key.clone(), plain.to_owned()));
+                any_projected = true;
                 shiki_compiler::compiler_host::register_source(text.clone(), translated);
+            } else {
+                projected_inputs.push((key.clone(), text.clone()));
             }
+        }
+        if any_projected
+            && let Some(reason) = stage2_detect::stage0_only_reason_for_sources(
+                &projected_inputs,
+                frontend::guidance(),
+            )
+        {
+            return Err(frontend::needs_distributed_cli(reason));
         }
     }
     #[cfg(target_family = "wasm")]

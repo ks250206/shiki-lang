@@ -2,7 +2,7 @@
 
 - **状態** 採択
 - **日付** 2026-12-26
-- **対象** [#727](https://github.com/ks250206/shiki-lang/issues/727)（親 Epic #717、依存 [ADR 0389](0389-requires-stage2-routing-and-diagnostics.md) / #718、関連 [ADR 0390](0390-stage2-versioned-query-api-and-bundle-effects.md) / #732、後続 #733）。Stage 2 コンパイラ（`compiler/moves.shiki`、`compiler/local.shiki`、`compiler/infer.shiki`、`compiler/query.shiki`、`compiler/verify.shiki`、`compiler/ir.shiki`、`compiler/dump.shiki`、`compiler/shapes.shiki`、`compiler/lower.shiki`、`compiler/wasmgc.shiki`、`compiler/stage2_req.shiki`）と Rust CLI 側（`crates/shiki-cli/src/stage2_detect.rs`、`crates/shiki-cli/src/development.rs`、`crates/shiki-cli/src/package/manifest.rs`、`crates/shiki-cli/src/lsp/actions.rs`）。
+- **対象** [#727](https://github.com/ks250206/shiki-lang/issues/727)（親 Epic #717、依存 [ADR 0389](0389-requires-stage2-routing-and-diagnostics.md) / #718、関連 [ADR 0390](0390-stage2-versioned-query-api-and-bundle-effects.md) / #732、後続 #733）。Stage 2 コンパイラ（`compiler/parser.shiki`、`compiler/moves.shiki`、`compiler/local.shiki`、`compiler/arguments.shiki`、`compiler/infer.shiki`、`compiler/query.shiki`、`compiler/verify.shiki`、`compiler/ir.shiki`、`compiler/dump.shiki`、`compiler/core_bin.shiki`、`compiler/core_json.shiki`、`compiler/shapes.shiki`、`compiler/lower.shiki`、`compiler/wasmgc.shiki`、`compiler/stage2_req.shiki`）と Rust 側（`crates/shiki-interpreter/src/ir/`、`crates/shiki-cli/src/stage2_detect.rs`、`crates/shiki-cli/src/development.rs`、`crates/shiki-cli/src/package/manifest.rs`、`crates/shiki-cli/src/frontend.rs`、`crates/shiki-cli/src/main.rs`）。
 
 ## 背景
 

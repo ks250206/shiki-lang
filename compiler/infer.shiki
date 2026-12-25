@@ -546,8 +546,18 @@ fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -> (St, T
   st = nat_call(st, sig, values, at)
   if !st.affine.affine.is_empty() {
     // The parameters of a method's own type belong to the receiver.
+    // For the generated `@try_from` constructor of an affine struct, only type
+    // parameters referenced by its invariant (recorded in `reused`) must be copyable.
+    let affine_try_from = match sig.name.strip_suffix("@try_from") {
+      Some(rec_name) if st.affine.affine.contains(rec_name) => Some(rec_name),
+      _ => None,
+    }
     for i in sig.outer..<values.len() {
-      if !sig.generics[i].starts_with("$") { st.copied = st.copied.push((at, values[i])) }
+      let needed = match affine_try_from {
+        Some(rec_name) => st.affine.reused.contains(moves.parameter(rec_name, i)),
+        None => !sig.generics[i].starts_with("$"),
+      }
+      if needed { st.copied = st.copied.push((at, values[i])) }
     }
     if sig.outer > 0 { st.methods = st.methods.push((at, sig, values)) }
   }
@@ -1666,7 +1676,9 @@ pub struct Arguments {
   pub home: Int,
   pub site: Loc,
   pub receiver: Option[Span],
+  pub local_receiver: Bool,
   pub values: Array[Span],
+  pub local_values: Array[Bool],
   pub slots: Array[Int],
   pub defaults: Array[String],
 }
@@ -1727,6 +1739,7 @@ fn argument_plan(st: St, e: Expr, n: Name, home: Int, ps: Array[ast.Param], rece
   }
   let mut slots: Array[Int] = []
   let mut values: Array[Span] = []
+  let mut local_values: Array[Bool] = []
   let mut ids: Array[Int] = []
   let mut defaults: Array[String] = []
   for i in 0..<count { slots = slots.push(-1) }
@@ -1755,6 +1768,8 @@ fn argument_plan(st: St, e: Expr, n: Name, home: Int, ps: Array[ast.Param], rece
     slots[slot] = j
     ids = ids.push(value)
     values = values.push(st.arena[value].span)
+    let p = ps[slot + offset]
+    local_values = local_values.push(p.borrowed && !p.mutable)
   }
   let mut ordered: Array[Int] = []
   for i in 0..<count {
@@ -1778,7 +1793,8 @@ fn argument_plan(st: St, e: Expr, n: Name, home: Int, ps: Array[ast.Param], rece
     } else { ordered = ordered.push(ids[slots[i]]) }
     defaults = defaults.push(fallback)
   }
-  let plan = Arguments { path: st.g.modules[home].path, home, name_end: n.span.end, site: loc(st, e.span), receiver, values, slots, defaults }
+  let local_receiver = receiver.is_some() && !ps.is_empty() && ps[0].borrowed && !ps[0].mutable
+  let plan = Arguments { path: st.g.modules[home].path, home, name_end: n.span.end, site: loc(st, e.span), receiver, local_receiver, values, local_values, slots, defaults }
   Ok(Some((plan, ordered)))
 }
 

@@ -5889,6 +5889,14 @@ fn parse_mode(source: String, implicit: Array[(String, String)], standalone: Boo
           getter = Some(generated.getter)
           members = [ast.Field { name: Name { text: "@inner", span: key.span }, ty: base, visibility: Visibility.Private, attributes: [], default_value: None }]
         }
+        let is_affine = h.next > 0 && p.w[h.next - 1] == "affine"
+        if is_affine {
+          for attr in h.attrs {
+            if attr.name.text == "derive" {
+              return Err(Diagnostic { code: "SHK-T007", start: attr.name.span.start, end: attr.name.span.end, message: "@derive requires a copyable struct or enum, not an affine one" })
+            }
+          }
+        }
         let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, members, None, !fs.invariants.is_empty(), standard)?
         impls = generated.impls
         arena = generated.arena
@@ -5904,9 +5912,17 @@ fn parse_mode(source: String, implicit: Array[(String, String)], standalone: Boo
             None => (),
           }
         }
-        structs = structs.push(ast.Struct { invariants: fs.invariants, affine: h.next > 0 && ["affine", "linear"].contains(p.w[h.next - 1]), name: key, generics: params, fields: members, attributes: h.attrs, visibility })
+        structs = structs.push(ast.Struct { invariants: fs.invariants, affine: is_affine, name: key, generics: params, fields: members, attributes: h.attrs, visibility })
       },
       "Enum" => {
+        let is_affine = h.next > 0 && p.w[h.next - 1] == "affine"
+        if is_affine {
+          for attr in h.attrs {
+            if attr.name.text == "derive" {
+              return Err(Diagnostic { code: "SHK-T007", start: attr.name.span.start, end: attr.name.span.end, message: "@derive requires a copyable struct or enum, not an affine one" })
+            }
+          }
+        }
         let mut variants: Array[ast.Variant] = []
         let open = until(p, after, b, ["{"])
         let mut i = open + 1

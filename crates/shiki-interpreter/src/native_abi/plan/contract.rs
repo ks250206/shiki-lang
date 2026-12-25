@@ -296,6 +296,7 @@ fn projected() -> Case {
             item: named("text"),
             ty: String,
         }]),
+        affine: false,
     });
     c
 }

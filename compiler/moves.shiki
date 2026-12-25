@@ -19,6 +19,7 @@ pub struct Callee {
   pub params: Array[String],
   pub local: Array[Int],
   pub sync_direct: Bool,
+  pub has_receiver: Bool,
 }
 
 // The affine types of a program, and which of their parameters are stored
@@ -82,7 +83,7 @@ pub fn obligation(r: Rules, at: Loc, f: resolve.FnSig, values: Array[Ty]) -> Opt
   if params.is_empty() { None } else { Some(Obligation { at, callee: f, params, shown }) }
 }
 
-fn parameter(name: String, index: Int) -> String { name + " " + index.to_string() }
+pub fn parameter(name: String, index: Int) -> String { name + " " + index.to_string() }
 
 pub fn is_affine(r: Rules, t: Ty) -> Bool {
   match t {
@@ -167,55 +168,142 @@ fn local_param_indices(sig: ast.Prototype) -> Array[Int] {
   out
 }
 
-fn callee_info(shown: String, f: ast.Function) -> Callee {
+fn has_self_param(params: Array[ast.Param]) -> Bool {
+  for p in params {
+    if p.name.text.starts_with("@") { continue }
+    return p.name.text == "self"
+  }
+  false
+}
+
+fn trait_method_has_receiver(g: Globals, home: Int, iface: ast.TypeExpr, method_name: String) -> Option[Bool] {
+  if let ast.TypeKind.Named(n, _) = iface.kind {
+    let full = resolve.type_name(g, home, n.text).unwrap_or(n.text)
+    if let Some(decls) = g.traits.get(full) {
+      for (_, tr) in decls {
+        for req in tr.methods {
+          if req.name.text == method_name {
+            return Some(has_self_param(req.params))
+          }
+        }
+        for d in tr.defaults {
+          if d.signature.name.text == method_name {
+            return Some(has_self_param(d.signature.params))
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+fn callee_info(shown: String, f: ast.Function, has_receiver: Bool) -> Callee {
   let is_gen = f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" })
   let params = f.signature.params.iter().map(fn(p: ast.Param) { p.name.text }).collect()
-  Callee { shown, params, local: local_param_indices(f.signature), sync_direct: !f.signature.asynchronous && !f.extern_c && !is_gen }
+  Callee { shown, params, local: local_param_indices(f.signature), sync_direct: !f.signature.asynchronous && !f.extern_c && !is_gen, has_receiver }
 }
 
 fn collect_callees(g: Globals) -> (Map[Int, Callee], Map[String, Array[Int]]) {
   let mut callees: Map[Int, Callee] = Map.new()
   let mut trait_methods: Map[String, Array[Int]] = Map.new()
-  for md in g.modules {
+  for home in 0..<g.modules.len() {
+    let md = g.modules[home]
     for f in md.program.functions {
       let k = resolve.packed(resolve.at(md.file, f.signature.name.span))
-      callees = callees.insert(k, callee_info(md.prefix + f.signature.name.text, f))
+      callees = callees.insert(k, callee_info(md.prefix + f.signature.name.text, f, false))
     }
     for i in md.program.impls {
       for m in i.methods {
         let k = resolve.packed(resolve.at(md.file, m.signature.name.span))
-        callees = callees.insert(k, callee_info(m.signature.name.text, m))
+        let has_recv = match i.interface {
+          Some(iface) => trait_method_has_receiver(g, home, iface, m.signature.name.text).unwrap_or(has_self_param(m.signature.params)),
+          None => has_self_param(m.signature.params),
+        }
+        callees = callees.insert(k, callee_info(m.signature.name.text, m, has_recv))
       }
     }
     for tr in md.program.traits {
       for m in tr.methods {
         let k = resolve.packed(resolve.at(md.file, m.name.span))
         let params = m.params.iter().map(fn(p: ast.Param) { p.name.text }).collect()
-        callees = callees.insert(k, Callee { shown: (md.prefix + tr.name.text).replace("::", ".") + "." + m.name.text, params, local: local_param_indices(m), sync_direct: false })
+        callees = callees.insert(k, Callee { shown: (md.prefix + tr.name.text).replace("::", ".") + "." + m.name.text, params, local: local_param_indices(m), sync_direct: false, has_receiver: has_self_param(m.params) })
         trait_methods = trait_methods.insert(m.name.text, trait_methods.get(m.name.text).unwrap_or([]).push(k))
       }
       for d in tr.defaults {
         let k = resolve.packed(resolve.at(md.file, d.signature.name.span))
-        callees = callees.insert(k, callee_info((md.prefix + tr.name.text).replace("::", ".") + "." + d.signature.name.text, d))
+        callees = callees.insert(k, callee_info((md.prefix + tr.name.text).replace("::", ".") + "." + d.signature.name.text, d, has_self_param(d.signature.params)))
       }
     }
   }
   (callees, trait_methods)
 }
 
-fn invariant_refs(arena: Array[Expr], id: Int, out: Set[String]) -> Set[String] {
+fn pat_bindings(arena: Array[Expr], id: Int, out: Set[String]) -> Set[String] {
   if id < 0 || id >= arena.len() {
     return out
   }
   let e = arena[id]
   let mut out = out
-  if let Syntax.Expr(ExprKind.Var(n)) = e.kind {
-    out = out.insert(n.text)
+  match e.kind {
+    Syntax.Pat(Pattern.Bind(n)) | Syntax.Pat(Pattern.At(n)) => { out = out.insert(n.text) },
+    _ => (),
   }
-  for child in e.children {
-    out = invariant_refs(arena, child, out)
-  }
+  for child in e.children { out = pat_bindings(arena, child, out) }
   out
+}
+
+fn invariant_refs(arena: Array[Expr], id: Int, shadowed: Set[String], out: Set[String]) -> Set[String] {
+  if id < 0 || id >= arena.len() {
+    return out
+  }
+  let e = arena[id]
+  match e.kind {
+    Syntax.Expr(ExprKind.Var(n)) => if !shadowed.contains(n.text) { out.insert(n.text) } else { out },
+    Syntax.Expr(ExprKind.Block) | Syntax.Expr(ExprKind.Comptime) => {
+      let mut inner = shadowed
+      let mut out = out
+      for child in e.children {
+        out = invariant_refs(arena, child, inner, out)
+        match arena[child].kind {
+          Syntax.Stmt(Statement.Let(n, _, _)) => { inner = inner.insert(n.text) },
+          Syntax.Stmt(Statement.Bind) if !arena[child].children.is_empty() => { inner = pat_bindings(arena, arena[child].children[0], inner) },
+          _ => (),
+        }
+      }
+      out
+    },
+    Syntax.Expr(ExprKind.Closure(names, _, _, _, _, _)) => {
+      let mut inner = shadowed
+      for n in names { inner = inner.insert(n.text) }
+      let mut out = out
+      for child in e.children { out = invariant_refs(arena, child, inner, out) }
+      out
+    },
+    Syntax.Expr(ExprKind.Match(items)) => {
+      let mut out = if !e.children.is_empty() { invariant_refs(arena, e.children[0], shadowed, out) } else { out }
+      for arm in items {
+        let inner = pat_bindings(arena, arm.pattern, shadowed)
+        if let Some(g) = arm.guard { out = invariant_refs(arena, g, inner, out) }
+        out = invariant_refs(arena, arm.body, inner, out)
+      }
+      out
+    },
+    Syntax.Expr(ExprKind.For(_)) if e.children.len() >= 2 => {
+      let mut out = invariant_refs(arena, e.children[1], shadowed, out)
+      let inner = pat_bindings(arena, e.children[0], shadowed)
+      for i in 2..<e.children.len() { out = invariant_refs(arena, e.children[i], inner, out) }
+      out
+    },
+    Syntax.Stmt(Statement.Let(_, _, _)) | Syntax.Stmt(Statement.Bind) => {
+      if !e.children.is_empty() { invariant_refs(arena, e.children[e.children.len() - 1], shadowed, out) } else { out }
+    },
+    Syntax.Annotation(_) => out,
+    _ => {
+      let mut out = out
+      for child in e.children { out = invariant_refs(arena, child, shadowed, out) }
+      out
+    },
+  }
 }
 
 // Check the declarations of the program and collect its affine types.
@@ -238,7 +326,7 @@ pub fn rules(g: Globals) -> Result[Rules, Problem] {
     if !r.source.affine || r.source.invariants.is_empty() || r.generics.is_empty() { continue }
     let arena = g.modules[r.home].program.arena
     let mut referenced: Set[String] = Set.new()
-    for inv in r.source.invariants { referenced = invariant_refs(arena, inv, referenced) }
+    for inv in r.source.invariants { referenced = invariant_refs(arena, inv, Set.new(), referenced) }
     let mut found: Set[String] = Set.new()
     for f in r.fields {
       if referenced.contains(f.name) { found = reuse(out, f.ty, true, found) }
@@ -681,6 +769,27 @@ fn value_children(b: Body, ids: Array[Int]) -> Array[Int] {
   out
 }
 
+fn unwrap_named_arg(b: Body, id: Int) -> (Option[String], Int) {
+  let e = b.arena[id]
+  if let Syntax.Expr(ExprKind.Call(key)) = e.kind {
+    if key.text.starts_with("@argument:") && !e.children.is_empty() {
+      return (Some(key.text.substring(10, key.text.len()).unwrap()), e.children[0])
+    }
+  }
+  (None, id)
+}
+
+fn param_slot(callee: Option[Callee], label: Option[String], fallback: Int) -> Int {
+  if let (Some(c), Some(name)) = (callee, label) {
+    for idx in 0..<c.params.len() {
+      if c.params[idx] == name {
+        return idx
+      }
+    }
+  }
+  fallback
+}
+
 // Evaluate call arguments with direct synchronous `local` non-moving borrows
 // and same-call borrow/consume aliasing rejection (ADR 0401).
 fn call_args(b: Body, s: Flow, callee: Option[Callee], first: Int, ids: Array[Int], receiver_is_dyn: Bool, callee_name: String) -> Step {
@@ -688,8 +797,9 @@ fn call_args(b: Body, s: Flow, callee: Option[Callee], first: Int, ids: Array[In
   let mut cur = Flow { touched: Set.new(), ..s }
   let mut call_borrows: Array[(Int, Span, Ty)] = []
   let mut held = Ty.TyUnit
-  for (i, arg_id) in ids.iter().enumerate() {
-    let p = first + i
+  for (i, raw_arg_id) in ids.iter().enumerate() {
+    let (label, arg_id) = unwrap_named_arg(b, raw_arg_id)
+    let p = param_slot(callee, label, first + i)
     let is_local_param = match callee {
       Some(c) => c.local.contains(p),
       None => false,
@@ -822,7 +932,7 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
         },
       }
       let takes_self = match callee {
-        Some(c) => c.params.first() == Some("self"),
+        Some(c) => c.has_receiver,
         None => false,
       }
       if recv_ty_opt.is_some() && takes_self {

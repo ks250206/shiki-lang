@@ -169,6 +169,7 @@ impl Adts<'_> {
                                     })
                                     .collect(),
                             ),
+                            affine: false,
                         },
                     )
                 };
@@ -273,6 +274,7 @@ impl Adts<'_> {
                     item: synthetic("value"),
                     ty: IrTy::F64,
                 }]),
+                affine: false,
             },
         )
     }
@@ -308,6 +310,7 @@ impl Adts<'_> {
                 item: synthetic(name),
                 params,
                 shape: Shape::Enum(variants),
+                affine: false,
             },
         )
     }
@@ -330,6 +333,7 @@ impl Adts<'_> {
                 item: synthetic(ast::TUPLE),
                 params: (0..arity).map(|i| synthetic(&format!("T{i}"))).collect(),
                 shape: Shape::Record(fields),
+                affine: false,
             },
         )
     }
@@ -366,6 +370,7 @@ impl Adts<'_> {
                     item: named(&s.name),
                     params: s.generics.iter().map(|t| named(&t.name)).collect(),
                     shape: Shape::Record(vec![]),
+                    affine: s.affine,
                 },
             );
             let types = g.records.get(name).ok_or(unsupported(span, "struct"))?;
@@ -392,6 +397,7 @@ impl Adts<'_> {
                     item: named(&e.name),
                     params: e.generics.iter().map(|t| named(&t.name)).collect(),
                     shape: Shape::Enum(vec![]),
+                    affine: e.affine,
                 },
             );
             let mut variants = vec![];

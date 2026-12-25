@@ -824,37 +824,96 @@ fn has_bounds(params: Array[TypeParam]) -> Bool { params.iter().any(fn(g: TypePa
 fn own_bounds(params: Array[TypeParam], outer: Array[String]) -> Bool {
   has_bounds(params.iter().filter(fn(g: TypeParam) { !outer.contains(g.name.text) }).collect())
 }
-fn type_mentions_affine(t: TypeExpr, affines: Set[String]) -> Bool {
-  match t.kind {
-    TypeKind.Named(n, args) => {
-      let base = match n.text.rsplit_once(".") {
-        Some((_, short)) => short,
-        None => n.text,
-      }
-      if affines.contains(n.text) || affines.contains(base) {
-        return true
-      }
-      args.iter().any(fn(a: TypeExpr) { type_mentions_affine(a, affines) })
-    },
-    TypeKind.Tuple(args) => args.iter().any(fn(a: TypeExpr) { type_mentions_affine(a, affines) }),
-    TypeKind.Function(ps, r, _, _) => ps.iter().any(fn(a: TypeExpr) { type_mentions_affine(a, affines) }) || type_mentions_affine(r, affines),
-    _ => false,
-  }
+struct TypeEnv {
+  prefixes: Array[String],
+  imports: Array[Array[ast.Import]],
+  affines: Set[String],
+  aliases: Map[String, (Int, TypeExpr)],
 }
 
-fn program_affine_names(p: Program, out: Set[String]) -> Set[String] {
-  let mut out = out
-  for s in p.structs {
-    if s.affine { out = out.insert(s.name.text) }
+fn import_prefix(path: String) -> String {
+  path.replace("::", ".") + "."
+}
+
+fn resolve_candidates(env: TypeEnv, md_idx: Int, raw: String) -> Array[String] {
+  let norm = raw.replace("::", ".")
+  let mut out: Array[String] = []
+  let prefix = env.prefixes[md_idx]
+  if let Some((head, rest)) = norm.split_once(".") {
+    for imp in env.imports[md_idx] {
+      let imp_alias = if imp.alias.text != "" { imp.alias.text } else { imp.path.split(".").last().unwrap_or(imp.path) }
+      if imp_alias == head || imp.path == head {
+        out = out.push(import_prefix(imp.path) + rest)
+      }
+    }
+    out = out.push(norm)
+    return out
   }
-  for e in p.enums {
-    if e.affine { out = out.insert(e.name.text) }
+  out = out.push(prefix + norm)
+  for imp in env.imports[md_idx] {
+    let pref = import_prefix(imp.path)
+    if imp.names.is_empty() {
+      if imp.alias.text == "*" {
+        out = out.push(pref + norm)
+      }
+    } else {
+      for nm in imp.names {
+        if nm.text == norm || nm.text == "*" {
+          out = out.push(pref + norm)
+        }
+      }
+    }
   }
   out
 }
 
-fn proto_has_local_affine(sig: ast.Prototype, affines: Set[String], self_affine: Bool) -> Bool {
-  if affines.is_empty() && !self_affine {
+fn type_mentions_affine(env: TypeEnv, md_idx: Int, t: TypeExpr, visiting: Set[String]) -> Bool {
+  match t.kind {
+    TypeKind.Named(n, args) => {
+      for cand in resolve_candidates(env, md_idx, n.text) {
+        if env.affines.contains(cand) {
+          return true
+        }
+        if !visiting.contains(cand) {
+          if let Some((alias_md, alias_ty)) = env.aliases.get(cand) {
+            if type_mentions_affine(env, alias_md, alias_ty, visiting.insert(cand)) {
+              return true
+            }
+          }
+        }
+      }
+      args.iter().any(fn(a: TypeExpr) { type_mentions_affine(env, md_idx, a, visiting) })
+    },
+    TypeKind.Tuple(args) => args.iter().any(fn(a: TypeExpr) { type_mentions_affine(env, md_idx, a, visiting) }),
+    TypeKind.Function(ps, r, _, _) => ps.iter().any(fn(a: TypeExpr) { type_mentions_affine(env, md_idx, a, visiting) }) || type_mentions_affine(env, md_idx, r, visiting),
+    _ => false,
+  }
+}
+
+fn build_type_env(programs: Array[(String, Program)]) -> TypeEnv {
+  let mut prefixes: Array[String] = []
+  let mut imports: Array[Array[ast.Import]] = []
+  let mut affines: Set[String] = Set.new()
+  let mut aliases: Map[String, (Int, TypeExpr)] = Map.new()
+  for idx in 0..<programs.len() {
+    let (prefix, p) = programs[idx]
+    prefixes = prefixes.push(prefix)
+    imports = imports.push(p.imports)
+    for s in p.structs {
+      if s.affine { affines = affines.insert(prefix + s.name.text) }
+    }
+    for e in p.enums {
+      if e.affine { affines = affines.insert(prefix + e.name.text) }
+    }
+    for a in p.aliases {
+      aliases = aliases.insert(prefix + a.name.text, (idx, a.target))
+    }
+  }
+  TypeEnv { prefixes, imports, affines, aliases }
+}
+
+fn proto_has_local_affine(env: TypeEnv, md_idx: Int, sig: ast.Prototype, self_affine: Bool) -> Bool {
+  if env.affines.is_empty() && !self_affine {
     return false
   }
   for param in sig.params {
@@ -870,7 +929,7 @@ fn proto_has_local_affine(sig: ast.Prototype, affines: Set[String], self_affine:
           }
         }
       }
-      if type_mentions_affine(t, affines) {
+      if type_mentions_affine(env, md_idx, t, Set.new()) {
         return true
       }
     }
@@ -878,31 +937,31 @@ fn proto_has_local_affine(sig: ast.Prototype, affines: Set[String], self_affine:
   false
 }
 
-fn program_has_local_affine(p: Program, affines: Set[String]) -> Bool {
-  if affines.is_empty() {
+fn program_has_local_affine(env: TypeEnv, md_idx: Int, p: Program) -> Bool {
+  if env.affines.is_empty() {
     return false
   }
   for f in p.functions {
-    if proto_has_local_affine(f.signature, affines, false) {
+    if proto_has_local_affine(env, md_idx, f.signature, false) {
       return true
     }
   }
   for i in p.impls {
-    let target_affine = type_mentions_affine(i.target, affines)
+    let target_affine = type_mentions_affine(env, md_idx, i.target, Set.new())
     for m in i.methods {
-      if proto_has_local_affine(m.signature, affines, target_affine) {
+      if proto_has_local_affine(env, md_idx, m.signature, target_affine) {
         return true
       }
     }
   }
   for tr in p.traits {
     for m in tr.methods {
-      if proto_has_local_affine(m, affines, false) {
+      if proto_has_local_affine(env, md_idx, m, false) {
         return true
       }
     }
     for d in tr.defaults {
-      if proto_has_local_affine(d.signature, affines, false) {
+      if proto_has_local_affine(env, md_idx, d.signature, false) {
         return true
       }
     }
@@ -915,8 +974,8 @@ pub fn program_reason(p: Program) -> String {
   if !p.derivations.is_empty() {
     return "typed derive template"
 }
-  let affines = program_affine_names(p, Set.new())
-  if program_has_local_affine(p, affines) {
+  let env = build_type_env([("", p)])
+  if program_has_local_affine(env, 0, p) {
     return "local affine borrow"
   }
   for s in p.structs {
@@ -1055,16 +1114,18 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
       return lex
     }
   }
-  let mut all_affines: Set[String] = Set.new()
+  let mut programs: Array[(String, Program)] = []
   for md in modules {
-    all_affines = program_affine_names(md.program, all_affines)
+    programs = programs.push((md.prefix.replace("::", "."), md.program))
   }
-  for md in modules {
+  let env = build_type_env(programs)
+  for idx in 0..<modules.len() {
+    let md = modules[idx]
     let ast_reason = program_reason(md.program)
     if ast_reason != "" {
       return ast_reason
     }
-    if program_has_local_affine(md.program, all_affines) {
+    if program_has_local_affine(env, idx, md.program) {
       return "local affine borrow"
     }
   }

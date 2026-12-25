@@ -674,6 +674,7 @@ fn dead_total_and_resource_allocations_are_eliminated_and_toggleable() {
                 item: named("Point", at(0, 1)),
                 params: vec![],
                 shape: Shape::Record(vec![field("x", IrTy::Int), field("y", IrTy::Bool)]),
+                affine: false,
             },
             Adt {
                 module: ModuleId(0),
@@ -683,6 +684,7 @@ fn dead_total_and_resource_allocations_are_eliminated_and_toggleable() {
                     (named("Some", at(0, 1)), vec![field("0", IrTy::Int)]),
                     (named("None", at(0, 1)), vec![]),
                 ]),
+                affine: false,
             },
         ],
         functions: vec![lifted, kernel],
@@ -1091,6 +1093,7 @@ fn switch_implicit_payload_params_survive_while_unused_explicit_args_are_pruned(
                 (named("Some", span), vec![field("0", IrTy::Int)]),
                 (named("None", span), vec![]),
             ]),
+            affine: false,
         }],
         functions: vec![f],
         groups: vec![],

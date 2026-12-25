@@ -7185,6 +7185,67 @@ fn owned_field(cx: Context, initial: State, base: Int, name: String, t: Ty, at: 
   Ok((owners.discard(cx.p, s, ty, v, "", at)?, part))
 }
 
+fn proto_local_flags(params: Array[ast.Param]) -> Array[Bool] {
+  let mut flags: Array[Bool] = []
+  for p in params {
+    if p.name.text.starts_with("@") { continue }
+    flags = flags.push(p.borrowed && !p.mutable)
+  }
+  flags
+}
+
+fn direct_local_params_by_decl(cx: Context, n: ast.Name) -> Array[Bool] {
+  let target = match cx.p.defs.get(hir.key(hir.span(cx.file, n.span))) {
+    Some(k) => k,
+    None => return [],
+  }
+  if let Some(i) = cx.p.by_decl.get(target) {
+    let f = cx.p.functions[i]
+    let is_gen = f.function.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" })
+    if f.asynchronous || f.function.extern_c || is_gen {
+      return []
+    }
+    return proto_local_flags(f.function.signature.params)
+  }
+  for md in cx.p.g.modules {
+    for tr in md.program.traits {
+      for m in tr.methods {
+        if hir.key(hir.span(md.file, m.name.span)) == target {
+          return if m.asynchronous { [] } else { proto_local_flags(m.params) }
+        }
+      }
+    }
+  }
+  []
+}
+
+fn direct_local_call_params(cx: Context, k: ExprKind, c: Array[Int], at: ir.Span) -> Array[Bool] {
+  if !owners.any(cx.p) {
+    return []
+  }
+  match k {
+    ExprKind.Call(n) if n.text != "@default" && !n.text.contains("@default$") => direct_local_params_by_decl(cx, n),
+    ExprKind.Method(n) => {
+      if !c.is_empty() && dynamic(cx, c[0], n.text, at).unwrap_or(false) {
+        return []
+      }
+      direct_local_params_by_decl(cx, n)
+    },
+    _ => [],
+  }
+}
+
+// Lower a call argument at a direct synchronous `local` parameter position
+// without consuming a local variable's ownership flag. Returns `(state, value, borrowed_var)`.
+fn lower_local_arg(cx: Context, s: State, child: Int) -> Result[(State, Int, Bool), Problem] {
+  if let Syntax.Expr(ExprKind.Var(vn)) = cx.arena[child].kind {
+    if let Ok(idx) = lookup(cx, s, vn) {
+      return Ok((s, s.locals[idx].value, true))
+    }
+  }
+  let (next, v) = expr(cx, s, child)?
+  Ok((next, v, false))
+}
 // The end of a call or another operation: its operands moved into it, and the
 // temporary values that they borrowed from end here.
 fn conclude(cx: Context, initial: State, done: (State, Int), at: ir.Span) -> Out {
@@ -7359,15 +7420,18 @@ fn lifted(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) -> Result[
 
 // The generated constructor shares its declaration span with several
 // synthetic expressions. Recover their types from the result signature.
-// Every way to build a record with an invariant checks it.
+// Every way to build a record with an invariant checks it, failing closed if
+// the constructor cannot be resolved (ADR 0401).
 fn construct(cx: Context, s: State, at: ir.Span, owner: types.Ty, t: Ty, fields: Array[(Int, Int)]) -> Out {
-  if let (types.Ty.TyNamed(q, args), true) = (owner, guarded(cx, owner)) {
-    if let Some(i) = cx.p.by_name.get(q + "@try_from") {
-      if let Ty.Adt(item, _) = t {
+  if guarded(cx, owner) {
+    if let (types.Ty.TyNamed(q, args), Ty.Adt(item, _)) = (owner, t) {
+      if let Some(i) = cx.p.by_name.get(q + "@try_from") {
         let (jobs, index) = mono.request_call(s.jobs, i, cx.p.functions[i], cx.p.functions[i].params, args, at)?
         return validate(cx, State { jobs, ..s }, at, t, fields, index, cx.p.table.items[item].item.name)
       }
+      return Err(hir.reject(at, "missing invariant constructor for " + q))
     }
+    return Err(hir.reject(at, "missing invariant constructor"))
   }
   emit(cx, s, at, t, Op.Record(fields))
 }
@@ -9699,17 +9763,24 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Method(n) if trait_receiver(cx, c) != "" => {
       let owner = trait_receiver(cx, c)
       let t = mono.close(cx.p, inferred(cx, id)?, at)?
+      let local_params = if owners.any(cx.p) { direct_local_params_by_decl(cx, n) } else { [] }
       let mut s = initial
       let mut vs: Array[Int] = []
       for child in c[1..<c.len()] {
-        let (next, v) = expr(cx, s, child)?
+        let is_local_arg = vs.len() < local_params.len() && local_params[vs.len()]
+        let (next, v, borrowed_var) = if is_local_arg { lower_local_arg(cx, s, child)? } else {
+          let (n2, v2) = expr(cx, s, child)?
+          (n2, v2, false)
+        }
         if next.current < 0 {
           return Ok((next, -1))
         }
-        if owners.strict(cx.p) && next.cleanups.len() > initial.cleanups.len() {
+        if !is_local_arg && owners.strict(cx.p) && next.cleanups.len() > initial.cleanups.len() {
           return Err(hir.reject(site(cx, child), "borrow of a temporary resource in this call; bind the owner first"))
         }
-        s = next
+        s = if is_local_arg && !borrowed_var {
+          owners.hold(cx.p, next, mono.close(cx.p, inferred(cx, child)?, at)?, v, "", site(cx, child))
+        } else { next }
         vs = vs.push(v)
       }
       if let Some(value) = generic_method(cx, s, id, c[1..<c.len()], n, owner, vs, t)? {
@@ -9732,14 +9803,21 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     },
     ExprKind.Method(n) if cx.p.table.language.members && static_owner(cx, initial, id, c[0], n).is_some() => {
       let owner = static_owner(cx, initial, id, c[0], n).unwrap()
+      let local_params = if owners.any(cx.p) { direct_local_params_by_decl(cx, n) } else { [] }
       let mut s = initial
       let mut vs: Array[Int] = []
       for child in c[1..<c.len()] {
-        let (next, v) = expr(cx, s, child)?
+        let is_local_arg = vs.len() < local_params.len() && local_params[vs.len()]
+        let (next, v, borrowed_var) = if is_local_arg { lower_local_arg(cx, s, child)? } else {
+          let (n2, v2) = expr(cx, s, child)?
+          (n2, v2, false)
+        }
         if next.current < 0 {
           return Ok((next, -1))
         }
-        s = next
+        s = if is_local_arg && !borrowed_var {
+          owners.hold(cx.p, next, mono.close(cx.p, inferred(cx, child)?, at)?, v, "", site(cx, child))
+        } else { next }
         vs = vs.push(v)
       }
       return conclude(cx, initial, dispatch_in(cx, s, owner, n.text, "", Pick { chosen: selection(cx, n), site: hir.key(hir.span(cx.file, n.span)), result: inferred(cx, id).ok(), ..any_method() }, vs, mono.close(cx.p, inferred(cx, id)?, at)?, at)?, at)
@@ -9825,9 +9903,14 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Record(ast.RecordKind.Struct, _, _, _) => guarded(cx, inferred(cx, id)?),
     _ => false,
   }
+  let local_params = direct_local_call_params(cx, k, c, at)
   for (place, child) in c.iter().enumerate() {
     if let Syntax.Annotation(_) = cx.arena[child].kind { continue }
-    let (next, v) = expr(cx, s, child)?
+    let is_local_arg = vs.len() < local_params.len() && local_params[vs.len()]
+    let (next, v, borrowed_var) = if is_local_arg { lower_local_arg(cx, s, child)? } else {
+      let (n2, v2) = expr(cx, s, child)?
+      (n2, v2, false)
+    }
     if next.current < 0 {
       return Ok((next, -1))
     }
@@ -9840,8 +9923,14 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     let (state, value) = if cx.p.coercions.contains_key(hir.key(site(cx, child))) { (next, v) } else { coerce(cx, next, child, v, target)? }
     s = state
     vs = vs.push(value)
-    // An operand waits for the later ones, and one of them can leave.
-    if owners.any(cx.p) && c[place + 1..<c.len()].iter().any(fn(later: Int) { exits(cx, later) }) {
+    if is_local_arg {
+      // A temporary resource borrowed by a `local` parameter is not adopted
+      // by the callee, so the caller drops it in `conclude` after the call.
+      if !borrowed_var {
+        s = owners.hold(cx.p, s, mono.close(cx.p, inferred(cx, child)?, at)?, value, "", site(cx, child))
+      }
+    } else if owners.any(cx.p) && c[place + 1..<c.len()].iter().any(fn(later: Int) { exits(cx, later) }) {
+      // An operand waits for the later ones, and one of them can leave.
       held = held.push(s.locals.len())
       s = owners.hold(cx.p, s, mono.close(cx.p, inferred(cx, child)?, at)?, value, "", site(cx, child))
     }
@@ -10041,36 +10130,8 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
         let (s, value) = emit(cx, s, at, record, Op.Record(fields))?
         return emit(cx, s, at, t, Op.Variant(tag, [value]))
       }
-      if cx.p.table.language.records || cx.p.table.wasm {
+      if cx.p.table.language.records || cx.p.table.wasm || guarded(cx, inferred(cx, id)?) {
         return construct(cx, s, at, inferred(cx, id)?, t, fields)
-      }
-      if let (Ty.Adt(index, _), true) = (t, guarded(cx, inferred(cx, id)?)) {
-        let name = cx.p.table.items[index].item.name
-        // The generated constructor sits at the type's own name. A `try_from`
-        // that the module wrote has another place and other parameters.
-        let item = cx.p.table.items[index].item.span
-        let constructor = fn(f: resolve.FnSig) { f.decl.file == item.file && f.decl.start == item.start && f.function.signature.name.text == name.split("::").last().unwrap() + "@try_from" }
-        for i in 0..<cx.p.roots {
-          if constructor(cx.p.functions[i]) {
-            if let Some(j) = mono.find_plain(s.jobs, i) {
-              return validate(cx, s, at, t, fields, j, name)
-            }
-          }
-        }
-        for i in 0..<s.jobs.items.len() {
-          let job = s.jobs.items[i]
-          if job.source >= 0 && job.lifted.is_none() && constructor(cx.p.functions[job.source]) {
-            return validate(cx, s, at, t, fields, i, name)
-          }
-        }
-        // Reach-order lowering (`reachable`) requests the constructor here.
-        for i in 0..<cx.p.roots {
-          if constructor(cx.p.functions[i]) && cx.p.functions[i].generics.is_empty() {
-            let job = mono.Job { rows: [], declaration: None, lifted: None, source: i, args: [] }
-            let idx = s.jobs.items.len()
-            return validate(cx, State { jobs: mono.push(s.jobs, job), ..s }, at, t, fields, idx, name)
-          }
-        }
       }
       return emit(cx, s, at, t, Op.Record(fields))
     },
@@ -10477,7 +10538,11 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   }
   for id in src.preconditions { if !hir.erased(p, file, id) { entry = contract(cx, entry, id, "precondition failed")? } }
   if owners.any(p) && !p.resources.iter().any(fn(r: hir.Resource) { r.drop == job.source }) {
-    for i in 0..<params.len() { entry = owners.adopt(p, entry, i, params[i].item.name, params[i].item.span) }
+    for i in 0..<params.len() {
+      if !params[i].is_local {
+        entry = owners.adopt(p, entry, i, params[i].item.name, params[i].item.span)
+      }
+    }
   }
   let (s, value) = expr(cx, entry, src.body)?
   let s = if owners.any(p) { unwind(cx, s, 0, false, closing(extent))? } else { s }
@@ -10921,6 +10986,51 @@ fn uses_trace(functions: Array[ir.Function], trace: Int) -> Bool {
     }
   }
   false
+}
+
+@test
+fn local_borrow_of_resource_owner_preserves_single_drop() {
+  let src = "struct ResRef { id: Int }\naffine struct Res { handle: ResRef }\nfn drop_res(r: Res) {}\nfn inspect(local r: Res) -> Int { r.handle.id }\nfn forward(local r: Res) -> Int { inspect(r) + inspect(r) }\nfn run(flag: Bool) -> Int {\n  let r = Res { handle: ResRef { id: 7 } }\n  let a = inspect(r)\n  let b = forward(r)\n  if flag { return a }\n  let c = inspect(Res { handle: ResRef { id: 9 } })\n  a + b + c\n}\nfn main() { let _ = run(false) }\n"
+  let checked = check.check_package([("@", src)]).unwrap()
+  let base = hir.selected(checked, features.native()).unwrap()
+  let drop_idx = base.by_name.get("drop_res").unwrap()
+  let owned = hir.own(base, [hir.Resource { defined: false, module_name: "@", name: "res", owner: "Res", reference: "ResRef", drop: drop_idx }])
+  let prog = core(owned).unwrap()
+  assert verify.verify(prog).is_empty()
+  let mut drop_id = -1
+  for (idx, f) in prog.functions.iter().enumerate() {
+    if f.signature.item.name == "drop_res" { drop_id = idx }
+  }
+  assert drop_id >= 0
+  let count_drops = fn(f: ir.Function) -> Int {
+    let mut n = 0
+    for b in f.blocks {
+      for i in b.instructions {
+        if let Op.Call(ir.Callee.Direct(callee), _, _) = i.op {
+          if callee == drop_id { n += 1 }
+        }
+      }
+    }
+    n
+  }
+  let mut saw_inspect = false
+  let mut saw_forward = false
+  let mut saw_run = false
+  for f in prog.functions {
+    if f.signature.item.name == "inspect" {
+      saw_inspect = true
+      assert count_drops(f) == 0
+    } else if f.signature.item.name == "forward" {
+      saw_forward = true
+      assert count_drops(f) == 0
+    } else if f.signature.item.name == "run" {
+      saw_run = true
+      // 1 drop for the early-return path of `r`, 1 drop for the temporary `Res{9}`,
+      // and 1 drop for the normal-exit path of `r` (zero drops inside `inspect`/`forward`).
+      assert count_drops(f) == 3
+    }
+  }
+  assert saw_inspect && saw_forward && saw_run
 }
 
 pub fn package(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {

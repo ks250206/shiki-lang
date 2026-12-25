@@ -198,6 +198,8 @@ pub struct Adt {
     pub item: Named,
     pub params: Vec<Named>,
     pub shape: Shape,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub affine: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]

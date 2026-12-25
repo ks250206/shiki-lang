@@ -2575,6 +2575,9 @@ fn local_escapes(c: Check) -> Array[Violation] {
         ir.Op.Perform(_, _) => {
           leaving = operands(inst.op)
         },
+        ir.Op.Intrinsic(name, args) if name == ir.CELL_SET => {
+          leaving = if args.len() > 1 { args[1..<args.len()] } else { [] }
+        },
         _ => {},
       }
       for v in leaving {
@@ -2818,4 +2821,55 @@ fn local_affine_record_cannot_escape_core_verifier() {
   assert report_lines(ir.read(bad_forward).unwrap()) == ["f1 - b0 i0 v0 @0:0..3 LocalEscape"]
   let good = header + "fn f0 m0 \"peek\" @0:0..4 -> Int !{}\n  param 0 \"h\" @0:0..1: a0 local\n  b0 @0:0..4\n    v0: a0 = param @0:0..1\n    v1: Int = field v0.0 [total] @0:0..4\n    return v1 @0:0..4\nend f0\nfn f1 m0 \"forward\" @0:0..7 -> Int !{}\n  param 0 \"h\" @0:0..1: a0 local\n  b0 @0:0..7\n    v0: a0 = param @0:0..1\n    v1: Int = call f0(v0) !{} [trap] @0:0..7\n    return v1 @0:0..7\nend f1\n"
   assert report_lines(ir.read(good).unwrap()) == ["ok"]
+  // In-memory Core IR test: `component.cell.set` is an escape sink for stored operands.
+  let sp = ir.Span { file: 0, start: 0, end: 5 }
+  let nm = fn(s: String) { ir.Named { name: s, span: sp } }
+  let session_ty = ir.Ty.Adt(0, [])
+  let cell_ty = ir.Ty.Adt(1, [session_ty])
+  let cell_prog = ir.Program {
+    source_file_count: 1,
+    modules: [nm("main")],
+    traits: [],
+    operations: [],
+    adts: [
+      ir.Adt { module_id: 0, item: nm("Session"), params: [], shape: ir.Shape.Record([ir.Field { item: nm("id"), ty: ir.Ty.Int }]), affine: true },
+      ir.Adt { module_id: 0, item: nm("Cell"), params: [nm("T")], shape: ir.Shape.Record([ir.Field { item: nm("value"), ty: ir.Ty.Param(0) }]), affine: false },
+    ],
+    functions: [
+      ir.Function {
+        kind: ir.FunctionKind.Plain,
+        instance: None,
+        declaration: None,
+        captures: [],
+        signature: ir.Signature {
+          module_id: 0,
+          item: nm("store"),
+          params: [
+            ir.Param { item: nm("c"), ty: cell_ty, is_local: false },
+            ir.Param { item: nm("h"), ty: session_ty, is_local: true },
+          ],
+          result: ir.Ty.Unit,
+          row: ir.pure(),
+        },
+        blocks: [
+          ir.Block {
+            span: sp,
+            params: [
+              ir.Definition { id: 0, ty: cell_ty, span: sp },
+              ir.Definition { id: 1, ty: session_ty, span: sp },
+            ],
+            instructions: [
+              ir.Instruction {
+                result: ir.Definition { id: 2, ty: ir.Ty.Unit, span: sp },
+                op: ir.Op.Intrinsic(ir.CELL_SET, [0, 1]),
+              },
+            ],
+            terminator: Some(ir.Terminator { span: sp, kind: ir.Exit.Return(2) }),
+            unwind: None,
+          },
+        ],
+      },
+    ],
+  }
+  assert report_lines(cell_prog) == ["f0 - b0 i0 v1 @0:0..5 LocalEscape"]
 }
