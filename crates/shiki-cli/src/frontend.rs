@@ -1109,6 +1109,11 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         return Some((check, true));
     }
     let mut check = vec!["check".into(), path.into()];
+    // A host run, build or proof does not load the sibling `tests/` of the
+    // package, so its preflight must not either.
+    let package = !Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext == "shiki");
     if !host_reasons.is_empty() {
         check.insert(1, "--for-host".into());
         check.insert(2, host_reasons.join(", "));
@@ -1117,10 +1122,13 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             check.insert(3, "--for-host-meta".into());
             check.insert(4, format!("{cmd}:{eff_target}"));
         }
-    } else if cmd != "check" && !path.ends_with(".shiki") {
+    } else if cmd != "check" && package {
         let eff_target = target.unwrap_or(if cmd == "run" { "interpreter" } else { "wasm" });
         check.insert(1, "--for-host-meta".into());
         check.insert(2, format!("{cmd}:{eff_target}"));
+    }
+    if !matches!(cmd, "check" | "test" | "bench") && package {
+        check.push("--no-tests".into());
     }
     if json {
         check.push("--format=json".into());
@@ -1380,6 +1388,7 @@ mod tests {
                 "--for-host-meta",
                 "prove:wasm",
                 pkg.as_str(),
+                "--no-tests",
             ]
         );
     }
@@ -1404,6 +1413,53 @@ mod tests {
                 "stage0",
                 "--trust=x"
             ]
+        );
+    }
+
+    #[test]
+    fn host_routed_package_preflight_excludes_tests_only_outside_check_test_bench() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path();
+        std::fs::write(
+            pkg.join("shiki.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let p = pkg.to_string_lossy();
+        let meta = |reason: &[&str]| [&["check"], reason, &[p.as_ref(), "--no-tests"]].concat();
+        let (args, preflight) = route(&format!("run --target interpreter {p}")).unwrap();
+        assert!(preflight);
+        assert_eq!(args, meta(&["--for-host-meta", "run:interpreter"]));
+        let (args, preflight) = route(&format!(
+            "build --target js --bindings typescript -o out {p}"
+        ))
+        .unwrap();
+        assert!(preflight);
+        assert_eq!(args, meta(&["--for-host-meta", "build:js"]));
+        let (args, preflight) = request(
+            &["build".into(), p.as_ref().into()],
+            false,
+            Requested::Legacy,
+        )
+        .unwrap();
+        assert!(preflight);
+        assert_eq!(
+            args,
+            meta(&[
+                "--for-host",
+                "--pipeline legacy",
+                "--for-host-meta",
+                "build:wasm"
+            ])
+        );
+        let (args, preflight) = route(&format!("prove --trust checked {p}")).unwrap();
+        assert!(preflight);
+        assert_eq!(args, meta(&["--for-host-meta", "prove:wasm"]));
+        let (args, preflight) = route(&format!("test --junit report.xml {p}")).unwrap();
+        assert!(preflight);
+        assert_eq!(
+            args,
+            ["test", "--for-host", "test option(s) --junit", p.as_ref()]
         );
     }
 

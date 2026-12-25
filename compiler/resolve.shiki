@@ -156,6 +156,10 @@ struct Loader {
   libraries: Map[String, comptime.Library],
   // The package id of every module outside the entry's package.
   packages: Map[String, String],
+  // Package dependency edges `from_pkg:alias -> to_pkg` encoded on `@`.
+  edges: Map[String, String],
+  // Canonical module path for each `(pkg, local)` pair in `sources`.
+  by_pkg: Map[String, String],
   parsed: Map[String, Program],
   constants: Map[String, Map[String, comptime.Constant]],
   sources: Array[(String, String)],
@@ -164,16 +168,60 @@ struct Loader {
   ids: Map[String, Int],
 }
 
-fn canonical_import_path(sources: Array[(String, String)], imp_path: String) -> String {
-  for (key, _) in sources {
-    let parts = key.split("\0")
-    for i in 1..<parts.len() {
-      if parts[i] == "alias=" + imp_path {
-        return parts[0]
+fn parse_edges(key: String) -> Map[String, String] {
+  let mut edges: Map[String, String] = Map.new()
+  if let Some((_, rest)) = key.split_once("\0") {
+    for item in rest.split(",") {
+      if let Some((lhs, rhs)) = item.split_once("=") {
+        edges = edges.insert(lhs, rhs)
       }
     }
   }
-  imp_path
+  edges
+}
+
+fn build_package_tables(sources: Array[(String, String)]) -> (Map[String, String], Map[String, String]) {
+  let mut packages: Map[String, String] = Map.new()
+  let mut by_pkg: Map[String, String] = Map.new()
+  for (i, (key, _)) in sources.iter().enumerate() {
+    if i == 0 { continue }
+    let parts = key.split("\0")
+    let path = parts[0]
+    let mut own = "\0" + path
+    for part in parts.iter().skip(1) {
+      if let Some(tag) = part.strip_prefix("alias=") {
+        // One physical file under a second name of `pkg\0local` (ADR 0131).
+        // The marked key also serves graphs without edges.
+        if let Some((local, id)) = tag.split_once("#") {
+          by_pkg = by_pkg.insert(id + "\0" + local, path)
+          by_pkg = by_pkg.insert("alias\0" + id + "\0" + local, path)
+        }
+      } else if let Some((local, id)) = part.split_once("#") {
+        packages = packages.insert(path, id)
+        own = id + "\0" + local
+      }
+    }
+    by_pkg = by_pkg.insert(own, path)
+  }
+  (packages, by_pkg)
+}
+
+fn resolve_target(edges: Map[String, String], by_pkg: Map[String, String], from_pkg: String, requested: String) -> Option[String] {
+  if requested.starts_with("std.") || requested.starts_with("wit.") || requested == "<prelude>" {
+    return Some(requested)
+  }
+  if edges.is_empty() {
+    return Some(by_pkg.get("alias\0" + from_pkg + "\0" + requested).unwrap_or(requested))
+  }
+  let (first, rest) = match requested.split_once(".") {
+    Some(parts) => parts,
+    None => (requested, "lib"),
+  }
+  let (target_pkg, target_local) = match edges.get(from_pkg + ":" + first) {
+    Some(to_pkg) => (to_pkg, rest),
+    None => (from_pkg, requested),
+  }
+  by_pkg.get(target_pkg + "\0" + target_local)
 }
 
 fn source_of(l: Loader, path: String) -> Option[String] {
@@ -552,15 +600,11 @@ pub fn import_site(program: Program, input: lexer.Lexed) -> Int {
 pub fn order(sources: Array[(String, String)]) -> (Array[Int], Map[String, Program]) {
   let mut trees: Map[String, Program] = Map.new()
   let mut index: Map[String, Int] = Map.new()
+  let edges = if sources.is_empty() { Map.new() } else { parse_edges(sources[0].0) }
+  let (packages, by_pkg) = build_package_tables(sources)
   for (i, (key, _)) in sources.iter().enumerate() {
-    let parts = key.split("\0")
-    let path = parts[0]
+    let path = key.split("\0")[0]
     if !index.contains_key(path) { index = index.insert(path, i) }
-    for k in 1..<parts.len() {
-      if let Some(alias) = parts[k].strip_prefix("alias=") {
-        if !index.contains_key(alias) { index = index.insert(alias, i) }
-      }
-    }
   }
   let mut out: Array[Int] = []
   let mut seen: Set[Int] = Set.new()
@@ -571,16 +615,22 @@ pub fn order(sources: Array[(String, String)]) -> (Array[Int], Map[String, Progr
     seen = seen.insert(i)
     out = out.push(i)
     let (key, source) = sources[i]
+    let path = key.split("\0")[0]
+    let from_pkg = packages.get(path).unwrap_or("")
     let mut next: Array[String] = []
     // A module that does not parse is where `load` stops.
     if let Ok(tree) = parser.parse_syntax(source) {
-      trees = trees.insert(key.split("\0")[0], tree)
-      next = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
+      trees = trees.insert(path, tree)
+      for imp in tree.imports {
+        if let Some(target) = resolve_target(edges, by_pkg, from_pkg, imp.path) {
+          next = next.push(target)
+        }
+      }
     }
     if key != "std.octets" && uses_octets(source) { next = next.push("std.octets") }
     if key != EVENTS && uses_events(source) { next = next.push(EVENTS) }
-    for path in next.iter().rev() {
-      if let Some(n) = index.get(path) { pending = pending.push(n) }
+    for target in next.iter().rev() {
+      if let Some(n) = index.get(target) { pending = pending.push(n) }
     }
   }
   (out, trees)
@@ -635,13 +685,17 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let mut aliases: Map[String, String] = Map.new()
   let mut selected: Map[String, String] = Map.new()
   let mut reexports: Map[String, String] = Map.new()
+  let package = l.packages.get(path).unwrap_or("")
   for imp in program.imports {
-    let target = canonical_import_path(l.sources, imp.path)
     let site = at(file, imp.alias.span)
     // Its packet functions trust the bundled modules to pass valid UTF-8.
     // Other code only gets the Bytes and ByteBuf that with_octets adds.
-    if target == "std.octets" && imp.alias.text != "#octets" && !path.starts_with("std.") {
+    if imp.path == "std.octets" && imp.alias.text != "#octets" && !path.starts_with("std.") {
       return Err(problem("SHK-I002", site, "cannot import 'std.octets': not found"))
+    }
+    let target = match resolve_target(l.edges, l.by_pkg, package, imp.path) {
+      Some(t) => t,
+      None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
     }
     if l.active.contains(target) {
       return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
@@ -657,10 +711,9 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       if dep_source == None {
         for (key, text) in l.sources {
           if key.starts_with(target + "\0") {
+            // A root module can carry only `alias=` tags after its path.
             let parts = key.split("\0")
-            if parts.len() > 1 && !parts[1].starts_with("alias=") {
-              local = parts[1].split("#")[0]
-            }
+            if !parts[1].starts_with("alias=") { local = parts[1].split("#")[0] }
             dep_source = Some(text)
             break
           }
@@ -690,9 +743,8 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let mut libraries: Map[String, comptime.Library] = Map.new()
   let mut external: Set[String] = Set.new()
   let mut internal: Set[String] = Set.new()
-  let package = l.packages.get(path).unwrap_or("")
   for imp in program.imports {
-    let target = canonical_import_path(l.sources, imp.path)
+    let target = resolve_target(l.edges, l.by_pkg, package, imp.path).unwrap()
     let dep = module_at(l, l.ids.get(target).unwrap())
     libraries = libraries.insert(imp.alias.text, l.libraries.get(target).unwrap())
     if dep.package != package { external = external.insert(imp.alias.text) }
@@ -1296,7 +1348,7 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
   let m = module_at(l, file)
   let mut seen: Set[String] = Set.new()
   for imp in m.program.imports {
-    let target = canonical_import_path(l.sources, imp.path)
+    let target = resolve_target(l.edges, l.by_pkg, m.package, imp.path).unwrap()
     let dep = module_at(l, l.ids.get(target).unwrap())
     for n in imp.names {
       let site = at(file, n.span)
@@ -1351,17 +1403,13 @@ pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] 
 
 // A key is `path`, or `path\0local#id` for a module of a dependency: `local`
 // is its name in its own package, and `id` that package. Two dependencies can
-// name one package differently, so `path` does not identify it.
+// name one package differently, so `path` does not identify it. Every
+// `\0alias=local#id` after it is another name of the same physical file.
 pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program]) -> Result[Array[Module], Problem] {
-  let (_, entry) = sources[0]
-  let mut packages: Map[String, String] = Map.new()
-  for (key, _) in sources {
-    let parts = key.split("\0")
-    if parts.len() > 1 && !parts[1].starts_with("alias=") {
-      if let Some((_, id)) = parts[1].split_once("#") { packages = packages.insert(parts[0], id) }
-    }
-  }
-  let l = Loader { parsed, sources, packages, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
+  let (root_key, entry) = sources[0]
+  let edges = parse_edges(root_key)
+  let (packages, by_pkg) = build_package_tables(sources)
+  let l = Loader { parsed, sources, packages, edges, by_pkg, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
   let mut l = visit(l, entry, 0, "@", None)?
   if let Some(prelude) = source_of(l, "<prelude>") {
     let id = l.modules.len()
@@ -1370,6 +1418,47 @@ pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program])
   let mut modules: Array[Module] = []
   for m in l.modules { modules = modules.push(m.unwrap()) }
   Ok(modules)
+}
+
+@test
+fn integration_test_package_edges_resolve_root_and_sibling_modules() {
+  let root = ("@\0:tests=1,1:geo_lib=", "import lib as module0\nimport helper as module1\nimport tests.integ as module2\nimport tests.more.deep as module3\nimport tests.lib as module4\n")
+  let lib = ("lib", "module lib\npub fn double(n: Int) -> Int { n * 2 }\npub(pkg) fn secret() -> Int { 9 }\n")
+  let helper = ("helper", "module helper\npub fn triple(n: Int) -> Int { n * 3 }\n")
+  let integ = ("tests.integ\0integ#1", "import geo_lib\nimport geo_lib.helper as h\nimport more.deep\nfn ok() -> Int { geo_lib.double(h.triple(deep.seed())) }\n")
+  let deep = ("tests.more.deep\0more.deep#1", "module more.deep\nimport geo_lib\npub fn seed() -> Int { geo_lib.double(1) }\n")
+  let tests_lib = ("tests\0lib#1", "import geo_lib\nfn root_ok() -> Int { geo_lib.double(2) }\n")
+  let modules = load([root, lib, helper, integ, deep, tests_lib]).unwrap()
+  assert modules.iter().map(fn(m: Module) { m.path }).collect() == ["@", "lib", "helper", "tests.integ", "tests.more.deep", "tests"]
+  assert modules[5].prefix == "tests."
+  // Integration tests cannot see pub(pkg) items in the root package.
+  let hidden = ("tests.integ\0integ#1", "import geo_lib\nfn bad() -> Int { geo_lib.secret() }\n")
+  assert load([root, lib, helper, hidden, deep, tests_lib]).unwrap_err().code == "SHK-N004"
+  // Integration tests cannot import root src/ modules without the package alias.
+  let bare = ("tests.integ\0integ#1", "import helper\nfn bad() -> Int { helper.triple(1) }\n")
+  assert load([root, lib, helper, bare, deep, tests_lib]).unwrap_err().code == "SHK-I002"
+  // Non-tests package graphs: `dep` and `dep.lib` share one module, and root
+  // `helper` coexists with `dep`'s internal `helper`.
+  let app = ("@\0:dep=1", "import helper\nimport dep as a\nimport dep.lib as b\nfn f() -> Int { helper.val() + a.val() + b.val() }\n")
+  let root_helper = ("helper", "pub fn val() -> Int { 1 }\n")
+  let dep_lib = ("dep\0lib#1", "import helper\npub fn val() -> Int { helper.val() + 10 }\n")
+  let dep_helper = ("dep.helper\0helper#1", "pub fn val() -> Int { 2 }\n")
+  let app_mods = load([app, root_helper, dep_lib, dep_helper]).unwrap()
+  assert app_mods.iter().map(fn(m: Module) { m.path }).collect() == ["@", "helper", "dep", "dep.helper"]
+}
+
+@test
+fn aliased_physical_modules_load_once() {
+  // `a` and `a.mod` both name `a/mod.shiki`, with and without package edges.
+  let entry = "import a\nimport a.mod as b\nfn f() -> Int { a.val() + b.val() }\n"
+  let a = "module a\npub fn val() -> Int { 1 }\n"
+  let sources = [("@", entry), ("a\0alias=a.mod#", a)]
+  assert load(sources).unwrap().iter().map(fn(m: Module) { m.path }).collect() == ["@", "a"]
+  assert order(sources).0 == [0, 1]
+  let dep = ("dep\0lib#1", "import a\nimport a.mod as b\npub fn f() -> Int { a.val() + b.val() }\n")
+  let linked = [("@\0:dep=1", "import dep\nimport a.mod as c\nfn g() -> Int { dep.f() + c.val() }\n"), dep, ("dep.a\0a#1\0alias=a.mod#1", a), ("a\0alias=a.mod#", a)]
+  assert load(linked).unwrap().iter().map(fn(m: Module) { m.path }).collect() == ["@", "dep", "dep.a", "a"]
+  assert order(linked).0 == [0, 1, 2, 3]
 }
 
 @test

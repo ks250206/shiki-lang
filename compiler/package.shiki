@@ -11,6 +11,8 @@ pub async fn open(path: String, locked: Bool) -> Result[Graph, String] effects {
   await open_with(path, locked, false)
 }
 
+// `include_tests` also mounts the sibling `tests/` of a package (ADR 0131).
+// Only `check`, `test` and `bench` do so.
 pub async fn open_with(path: String, locked: Bool, include_tests: Bool) -> Result[Graph, String] effects { Async, FileSystem } {
   let mut roots: Map[String, String] = Map.new()
   if path == "-" {
@@ -18,9 +20,7 @@ pub async fn open_with(path: String, locked: Bool, include_tests: Bool) -> Resul
   }
   let normal = path.replace("\\", "/")
   let dir = if normal == "shiki.toml" { "." } else if normal.ends_with("/shiki.toml") { normal.substring(0, normal.len() - 10).unwrap() } else { path }
-  let prefix = if include_tests {
-    if locked { "\0locked-tests:" } else { "\0graph-tests:" }
-  } else if locked { "\0locked:" } else { "\0graph:" }
+  let prefix = if include_tests { if locked { "\0locked-tests:" } else { "\0graph-tests:" } } else if locked { "\0locked:" } else { "\0graph:" }
   let rows = await Fs.list(prefix + dir)?
   let mut i = 1
   while i < rows.len() {
@@ -36,6 +36,14 @@ pub async fn open_with(path: String, locked: Bool, include_tests: Bool) -> Resul
     i += 2
   }
   Ok(Graph { entry: rows[0], roots })
+}
+
+// The name under which the entry package imports its `tests/` modules, or ""
+// without them. The host mounts them as `__shiki_tests` when `src/` has its
+// own `tests` module, so neither hides the other (ADR 0389).
+pub fn tests_mount(roots: Map[String, String]) -> String {
+  let dir = roots.get("tests:").unwrap_or("")
+  if dir == "" { "" } else if roots.get(roots.get("src:").unwrap_or("") + "tests") == Some(dir) { "tests" } else { "__shiki_tests" }
 }
 
 pub fn module_base(roots: Map[String, String], key: String, base: String) -> (String, String) {

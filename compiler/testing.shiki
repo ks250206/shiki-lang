@@ -141,7 +141,7 @@ pub fn wasi_bench(checked: infer.Checked, files: Array[(String, String)], name: 
 
 // CPU and GPU run the same reachable Core harness. Only the GPU accepts
 // device-specific rewrites. Keep guest output out of the sample protocol.
-pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, targets: String, entry: String) -> Result[Unit, String] effects { Async, Process, FileSystem, Console } {
+pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, has_tests: Bool, targets: String, entry: String) -> Result[Unit, String] effects { Async, Process, FileSystem, Console } {
   let p = hir.package(checked, false).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
   let functions = p.functions.iter().map(fn(f: resolve.FnSig) { resolve.FnSig { function: ast.Function { test: false, ..f.function }, ..f } }).collect()
   let cases = p.functions.iter().filter(fn(f: resolve.FnSig) { f.function.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "bench" }) }).collect()
@@ -150,7 +150,7 @@ pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], 
   for target in targets.split(",") {
     for f in if cases.is_empty() { p.functions.iter().filter(fn(g: resolve.FnSig) { g.home == 0 && g.function.signature.name.text == "main" }).collect() } else { cases } {
       let id = f.function.signature.name
-      let name = if cases.is_empty() || (primary != "" && f.home == 1) { id.text } else { f.name }
+      let name = if cases.is_empty() || (primary != "" && !has_tests && f.home == 1) { id.text } else { f.name }
       if !name.contains(pattern.unwrap_or("")) { continue }
       let body = lower.reachable(hir.Package { functions, ..p }, f.name).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, files, entry, json) })?
       let program = harness(body, f.decl.file, id.span.start)
@@ -170,17 +170,17 @@ pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], 
   Ok(())
 }
 
-pub async fn run(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, trace_files: Array[(String, String)], entry: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
-  await run_mode(checked, files, action, pattern, json, iterations, warmup, baseline, primary, trace_files, entry, false)
+pub async fn run(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, has_tests: Bool, trace_files: Array[(String, String)], entry: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
+  await run_mode(checked, files, action, pattern, json, iterations, warmup, baseline, primary, has_tests, trace_files, entry, false)
 }
 
 // Run tests directly through the host's `execute_core` Core VM without falling
 // back to the Stage 0 checker or requiring a C toolchain (ADR 0389).
-pub async fn run_core(checked: infer.Checked, files: Array[(String, String)], pattern: Option[String], json: Bool, primary: String, trace_files: Array[(String, String)], entry: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
-  await run_mode(checked, files, "test", pattern, json, 0, 0, Map.new(), primary, trace_files, entry, true)
+pub async fn run_core(checked: infer.Checked, files: Array[(String, String)], pattern: Option[String], json: Bool, primary: String, has_tests: Bool, trace_files: Array[(String, String)], entry: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
+  await run_mode(checked, files, "test", pattern, json, 0, 0, Map.new(), primary, has_tests, trace_files, entry, true)
 }
 
-async fn run_mode(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, trace_files: Array[(String, String)], entry: String, use_core: Bool) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
+async fn run_mode(checked: infer.Checked, files: Array[(String, String)], action: String, pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, has_tests: Bool, trace_files: Array[(String, String)], entry: String, use_core: Bool) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
   let p = match hir.package(checked, false) {
     Ok(value) => value,
     Err(d) => {
@@ -210,15 +210,20 @@ async fn run_mode(checked: infer.Checked, files: Array[(String, String)], action
   let mut started = false
   let mut passed = 0
   let mut skipped = 0
+  let mut all_names: Array[String] = []
+  let mut passed_names: Array[String] = []
   let mut failures: Array[String] = []
   let mut rows: Array[String] = []
-  for m in checked.g.modules {
+  let strip_primary = primary != "" && !has_tests
+  for home in hir.module_order(checked.g, strip_primary) {
+    let m = checked.g.modules[home]
     let (path, source) = files[m.file]
     let input = lexer.source_of(source)
     for f in m.program.functions {
       if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == action }) {
         let id = f.signature.name
-        let name = if primary != "" && path.ends_with("/" + primary) && m.file == 1 { id.text } else { m.prefix + id.text }
+        let name = if strip_primary && path.ends_with("/" + primary) && m.file == 1 { id.text } else { m.prefix + id.text }
+        if action == "test" { all_names = all_names.push(name) }
         let mut line = 1
         for i in 0..<input.chars.len() { if input.offsets[i] < id.span.start && input.chars[i] == '\n' { line += 1 } }
         let mut status = "skipped"
@@ -232,6 +237,7 @@ async fn run_mode(checked: infer.Checked, files: Array[(String, String)], action
             duration = ",\"durationMs\":" + (elapsed.to_f64() / 1000000.0).to_string()
             if result.code == 0 {
               passed += 1
+              passed_names = passed_names.push(name)
               status = "passed"
             } else {
               failures = failures.push(name)
@@ -255,6 +261,7 @@ async fn run_mode(checked: infer.Checked, files: Array[(String, String)], action
               duration = ",\"durationMs\":" + (elapsed.to_f64() / 1000000.0).to_string()
               if result.code == 0 {
                 passed += 1
+                passed_names = passed_names.push(name)
                 status = "passed"
               } else {
                 failures = failures.push(name)
@@ -280,6 +287,14 @@ async fn run_mode(checked: infer.Checked, files: Array[(String, String)], action
     }
     return Err(path + ":1:1: error[SHK-I001]: " + message)
   }
+  if action == "test" {
+    let record_entry = if primary != "" {
+      files[1].0
+    } else if files[0].0.ends_with("/(directory)") {
+      files[0].0
+    } else { entry }
+    let _ = await Process.spawn("\0test-record", [record_entry, json.to_string(), all_names.join("\n"), passed_names.join("\n"), failures.join("\n")], "", [], "")
+  }
   if action == "bench" {
     if json { println("{\"schemaVersion\":1,\"target\":\"native\",\"benchmarks\":[" + rows.join(",") + "]}") } else {
       println("target name iterations warmup samples minNs meanNs medianNs p95Ns maxNs opsPerSec delta")
@@ -299,22 +314,33 @@ async fn run_mode(checked: infer.Checked, files: Array[(String, String)], action
   Ok(failures.is_empty())
 }
 
-// Loose directories use the same synthetic entry and sorted paths as Stage 0.
-pub async fn directory(root: String, primary: String) -> Result[String, String] effects { Async, FileSystem } {
+async fn collect_files(root: String) -> Result[Array[String], String] effects { Async, FileSystem } {
+  let base = root.strip_suffix("/").unwrap_or(root)
   let mut pending = [""]
   let mut files: Array[String] = []
   while !pending.is_empty() {
     let prefix = pending.last().unwrap()
     pending = pending.iter().take(pending.len() - 1).collect()
-    let names = await Fs.list(root + "/" + prefix)?
+    let names = await Fs.list(base + "/" + prefix)?
     for name in names {
       let relative = prefix + name
-      let meta = await Fs.metadata(root + "/" + relative)?
+      let meta = await Fs.metadata(base + "/" + relative)?
       if meta.kind == "directory" && !name.starts_with(".") && name != "__snapshots__" {
         pending = pending.push(relative + "/")
       } else if meta.kind == "file" && name.ends_with(".shiki") { files = files.push(relative) }
     }
   }
+  Ok(files)
+}
+
+// Loose directories use the same synthetic entry and sorted paths as Stage 0.
+pub async fn directory(root: String, primary: String) -> Result[String, String] effects { Async, FileSystem } {
+  await directory_with_tests(root, primary, "", "")
+}
+
+// The modules of `tests_dir` follow, imported below the package name `mount`.
+pub async fn directory_with_tests(root: String, primary: String, tests_dir: String, mount: String) -> Result[String, String] effects { Async, FileSystem } {
+  let files = await collect_files(root)?
   if files.is_empty() {
     return Err("directory has no .shiki files")
   }
@@ -322,51 +348,33 @@ pub async fn directory(root: String, primary: String) -> Result[String, String] 
   if primary != "" && !files.contains(primary) {
     return Err("expected src/main.shiki or src/lib.shiki")
   }
-  let sorted = files.sort_by_key(fn(x: String) { if x == primary { "" } else { x } })
-  for i in 0..<sorted.len() {
-    let cs = lexer.source_of(sorted[i]).chars
-    let suffix = if sorted[i].ends_with("/mod.shiki") { 10 } else { 6 }
+  let sorted = files.sort_by_key(fn(x: String) { if x == primary { "" } else { x.replace("/", "\0") } })
+  let mut index = 0
+  for file in sorted {
+    let cs = lexer.source_of(file).chars
+    let suffix = if file.ends_with("/mod.shiki") { 10 } else { 6 }
     let key = lexer.slice(cs, 0, cs.len() - suffix).replace("/", ".")
-    let line = "import " + key + " as module" + i.to_string() + "\n"
-    let tree = parser.parse_syntax(line).map_err(fn(d) { ast.diagnostic(d) })?
-    if tree.imports.len() != 1 || tree.imports[0].path != key {
-      return Err("invalid module filename")
-    }
-    source += line
-  }
-  Ok(source)
-}
-
-// Sibling `tests/` directory modules prefixed with `tests.` (ADR 0131, ADR 0389).
-// Returns "" when `root` has no valid `.shiki` module files.
-pub async fn directory_prefixed(root: String, prefix_mod: String, start_idx: Int) -> Result[String, String] effects { Async, FileSystem } {
-  let mut pending = [""]
-  let mut files: Array[String] = []
-  while !pending.is_empty() {
-    let prefix = pending.last().unwrap()
-    pending = pending.iter().take(pending.len() - 1).collect()
-    let names = await Fs.list(root + "/" + prefix)?
-    for name in names {
-      let relative = prefix + name
-      let meta = await Fs.metadata(root + "/" + relative)?
-      if meta.kind == "directory" && !name.starts_with(".") && name != "__snapshots__" {
-        pending = pending.push(relative + "/")
-      } else if meta.kind == "file" && name.ends_with(".shiki") { files = files.push(relative) }
-    }
-  }
-  if files.is_empty() {
-    return Ok("")
-  }
-  let mut source = ""
-  let sorted = files.sort_by_key(fn(x: String) { x })
-  for i in 0..<sorted.len() {
-    let cs = lexer.source_of(sorted[i]).chars
-    let suffix = if sorted[i].ends_with("/mod.shiki") { 10 } else { 6 }
-    let key = prefix_mod + lexer.slice(cs, 0, cs.len() - suffix).replace("/", ".")
-    let line = "import " + key + " as module" + (start_idx + i).to_string() + "\n"
+    let line = "import " + key + " as module" + index.to_string() + "\n"
     match parser.parse_syntax(line) {
-      Ok(tree) if tree.imports.len() == 1 && tree.imports[0].path == key => { source += line },
+      Ok(tree) if tree.imports.len() == 1 && tree.imports[0].path == key => {
+        source += line
+        index += 1
+      },
+      Ok(_) if primary == "" => return Err("invalid module filename"),
+      Err(d) if primary == "" => return Err(ast.diagnostic(d)),
       _ => (),
+    }
+  }
+  if tests_dir != "" {
+    let test_files = (await collect_files(tests_dir)?).sort_by_key(fn(x: String) { x.replace("/", "\0") })
+    for file in test_files {
+      let cs = lexer.source_of(file).chars
+      let key = lexer.slice(cs, 0, cs.len() - 6).replace("/", ".")
+      let check_line = "import " + key + "\n"
+      if let Ok(tree) = parser.parse_syntax(check_line) && tree.imports.len() == 1 && tree.imports[0].path == key {
+        source += "import " + mount + "." + key + " as module" + index.to_string() + "\n"
+        index += 1
+      }
     }
   }
   Ok(source)

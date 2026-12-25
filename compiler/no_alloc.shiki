@@ -641,7 +641,7 @@ fn walk_method(cx: Context, u: Item, arena: Array[Expr], e: Expr, base_id: Int, 
       Some(("the type parameter " + display(param), found))
     },
     Some(Ty.TyDyn(interface)) => {
-      let head = interface.split(" + ")[0]
+      let head = interface.name
       let target = trait_owner.unwrap_or(head)
       Some(("the trait object dyn " + display(head), trait_method(cx.g, target, n.text)))
     },

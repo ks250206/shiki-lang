@@ -55,6 +55,8 @@ use std::{
 
 #[cfg(not(target_family = "wasm"))]
 mod package;
+#[cfg(not(target_family = "wasm"))]
+use package::shiki_files;
 
 struct Package {
     src: PathBuf,
@@ -112,8 +114,8 @@ impl Project {
             return Err(error(dir, "directory has no shiki.toml; pass a file"));
         }
         let mut source = String::new();
-        for (i, file) in shiki_files(dir).iter().enumerate() {
-            let Some(module) = module_name(dir, file) else {
+        for (i, file) in package::shiki_files(dir).iter().enumerate() {
+            let Some(module) = package::module_name(dir, file) else {
                 return Err(error(
                     file,
                     "the file name is not a module name; rename it or pass the file",
@@ -2267,34 +2269,6 @@ fn open_file(file: &str, options: &package::Options, cmd: &str) -> Result<Projec
     Ok(Project::file(file))
 }
 
-/// The `.shiki` files below `dir` in path order, without hidden
-/// directories and snapshot directories.
-#[cfg(not(target_family = "wasm"))]
-fn shiki_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files = vec![];
-    let mut pending = vec![dir.to_owned()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() && !name.starts_with('.') && name != "__snapshots__" {
-                pending.push(path);
-            } else if kind.is_file() && path.extension().is_some_and(|e| e == "shiki") {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
 /// A temporary file in `dir` that atomically replaces a build output. It
 /// gets the mode a newly created file gets (`mode` less the umask), not
 /// the owner-only 0600 of a temporary file, so the output can be served
@@ -2316,68 +2290,28 @@ pub(crate) fn output_file(dir: &Path, mode: u32) -> io::Result<tempfile::NamedTe
     builder.tempfile_in(dir)
 }
 
-/// The module that `file` below `dir` is, as an import names it
-/// (`account/deposit.shiki` is `account.deposit`), if its path spells one.
-#[cfg(not(target_family = "wasm"))]
-fn module_name(dir: &Path, file: &Path) -> Option<String> {
-    let relative = file.strip_prefix(dir).unwrap_or(file).with_extension("");
-    let module = relative
-        .components()
-        .map(|c| c.as_os_str().to_str().unwrap_or("-"))
-        .collect::<Vec<_>>()
-        .join(".");
-    shiki_syntax::parse(&format!("import {module}"))
-        .ok()
-        .filter(|p| p.imports.len() == 1 && p.imports[0].path == module)
-        .map(|_| module)
-}
-
 /// `check` and `test` of a package also load its integration tests: every
 /// module under `tests/` beside shiki.toml (ADR 0131). They live in an
 /// internal package that depends on the package itself under its name
 /// (with `_` for `-`), so `import geo` there is the package's entry module.
 /// The entry is then imported like any other module, once, instead of
-/// being the root file, and the test files are reached as `tests.FILE`.
+/// being the root file, and the test files are reached as `tests.FILE`, or as
+/// `__shiki_tests.FILE` beside a `tests` module in `src/`.
 #[cfg(not(target_family = "wasm"))]
 fn integration_tests(project: &mut Project) {
-    let Some(root) = project.package_root() else {
+    let Some(entry) = project
+        .entry
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+    else {
         return;
     };
-    let dir = root.join("tests");
-    if !dir.is_dir() || project.packages[0].deps.contains_key("tests") {
-        return;
-    }
-    let modules: Vec<String> = shiki_files(&dir)
-        .iter()
-        .filter_map(|file| module_name(&dir, file))
-        .collect();
-    let (Some(name), Some(entry)) = (
-        package::manifest_name(&root),
-        project
-            .entry
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::to_owned),
-    ) else {
+    let Some((_, modules)) = package::attach_integration_tests(project) else {
         return;
     };
-    if modules.is_empty() {
-        return;
-    }
-    let id = project.packages.len();
-    let mut deps = project.packages[0].deps.clone();
-    deps.insert(name.replace('-', "_"), 0);
-    project.packages.push(Package {
-        src: dir,
-        deps,
-        snapshot: None,
-        registry: false,
-    });
-    project.packages[0].deps.insert("tests".to_owned(), id);
     project.source = Some(format!("import {entry} as module0\n"));
-    project
-        .extra
-        .extend(modules.iter().map(|m| format!("tests.{m}")));
+    project.extra.extend(modules);
 }
 
 /// The project for a command's optional file or directory argument.
@@ -2399,10 +2333,10 @@ fn open_project(
     // module name cannot be imported and is left out.
     if matches!(cmd, "check" | "test" | "bench") {
         let src = project.packages[0].src.clone();
-        project.extra = shiki_files(&src)
+        project.extra = package::shiki_files(&src)
             .iter()
             .filter(|file| **file != project.entry)
-            .filter_map(|file| module_name(&src, file))
+            .filter_map(|file| package::module_name(&src, file))
             .collect();
         integration_tests(&mut project);
     }
