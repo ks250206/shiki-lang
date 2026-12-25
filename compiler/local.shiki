@@ -342,7 +342,8 @@ fn captured_mode(w: Walk, arena: Array[Expr], closure_id: Int) -> Mode {
     stack = stack[0..<last]
     let e = arena[id]
     match e.kind {
-      Syntax.Expr(ExprKind.Var(n)) => {
+      // The callee of `f()` is captured like `f`, as in `lower.free`.
+      Syntax.Expr(ExprKind.Var(n)) | Syntax.Expr(ExprKind.Call(n)) => {
         if let Some((_, decl)) = w.cx.defs.get(resolve.packed(loc_of(w.file, n.span))) {
           let key = resolve.packed(decl)
           if w.depths.get(key).is_some_and(fn(d: Int) { d < w.depth }) {

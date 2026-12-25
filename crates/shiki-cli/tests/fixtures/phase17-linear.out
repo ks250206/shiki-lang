@@ -40,3 +40,13 @@ finish 40 tx-40
 commit 50
 507
 Tx invariant failed
+commit 60
+600
+rollback 61
+-100
+rollback 62
+-101
+commit 70
+701
+rollback 71
+-1

@@ -576,6 +576,63 @@ fn callbacks_borrow_or_consume_outer_handles_by_contract() {
 }
 
 @test
+fn consumption_counts_only_what_runs() {
+  let extra = "\n}\nenum Status { Good, Err(Int) }\nfn late(local once f: fn() -> Int, n: Int) -> Int { f() + n }\nlemma fn note(n: Int) ensures true {}\n@ghost fn positive(n: Int) -> Bool { n > 0 }\n"
+  for (body, expected) in [
+    // A callback runs after the later arguments.
+    ("Ok(late(fn() { close(t) }, step(0)?))", "not consumed before `?`"),
+    ("errdefer { let _ = close(t) }\n Ok(late(fn() { close(t) }, step(0)?))", ""),
+    ("Ok(late(fn() { close(t) }, close(t)))", "by another argument of the same call"),
+    // Proofs are erased.
+    ("note(close(t))\n Ok(1)", "is erased"),
+    ("assert positive(close(t))\n Ok(1)", "is erased"),
+    ("note({ return Ok(1) })\n Ok(1)", "not consumed when its scope ends"),
+    ("note(t.id)\n Ok(close(t))", ""),
+    // An exit from a cleanup replaces the one that runs it.
+    ("errdefer { let _ = close(t) }\n defer { let _ = step(0)? }\n Ok(close(t))", "cannot leave a `defer`"),
+    ("defer { let _ = close(t) }\n errdefer { return Ok(1) }\n step(0)", "cannot leave a `defer`"),
+    // `?.` skips the call for None.
+    ("let _ = Some(t)?.end()\n Ok(close(t))", "`?.` skips the access"),
+  ] {
+    let found = linear_verdict(body + extra + "impl Tok { fn end(self: Tok) -> Int { close(self) } }\nfn other() -> Int {\n 0")
+    assert if expected == "" { found == "" } else { found.contains(expected) }
+  }
+  // ADR 0269: `errdefer` runs for every enum value named `Err`.
+  for (result, expected) in [("return s", "already consumed"), ("s", "can be an `Err`"), ("Status.Err(1)", "can be an `Err`"), ("Status.Good", "")] {
+    let found = linear_verdict("Ok(close(t))" + extra + "fn settle(s: Status) -> Status {\n let t = Tok { id: 1 }\n errdefer { let _ = close(t) }\n let _ = close(t)\n " + result)
+    assert if expected == "" { found == "" } else { found.contains(expected) }
+  }
+}
+
+@test
+fn trait_calls_recheck_the_implementation_for_linear_arguments() {
+  let extra = "\n}\nstruct S {}\naffine struct W[T] { v: T }\naffine struct X[T] { w: T }\ntrait Sink { fn discard[T](self: Self, x: T) -> Int }\nimpl Sink for S { fn discard[T](self: S, x: T) -> Int { 0 } }\ntrait Gone { fn gone(self: Self) -> Int }\nimpl[T] Gone for W[T] { fn gone(self: W[T]) -> Int { 0 } }\nimpl[T: Gone] Gone for X[T] { fn gone(self: X[T]) -> Int { let X { w } = self\n w.gone() } }\nimpl Gone for Tok { fn gone(self: Tok) -> Int { close(self)"
+  for body in ["S {}.discard(t)", "Sink.discard(S {}, t)"] {
+    assert linear_verdict("Ok(" + body + ")" + extra + " } }\nfn other() -> Int {\n 0") == "generic function arguments must be copyable: Tok is linear"
+  }
+  for body in ["W { v: t }.gone()", "Gone.gone(W { v: t })", "X { w: W { v: t } }.gone()"] {
+    assert linear_verdict("Ok(" + body + ")" + extra + " } }\nfn other() -> Int {\n 0").starts_with("W.gone cannot take a linear T")
+  }
+  assert linear_verdict("Ok(X { w: t }.gone())" + extra + " } }\nfn other() -> Int {\n 0") == ""
+}
+
+@test
+fn a_closure_that_calls_a_local_callback_cannot_escape() {
+  let verdict = fn(result: String, body: String) {
+    match check_package([("@", "fn keep(f: fn() -> Int) -> Int { f() }\nfn borrow(local f: fn() -> Int) -> Int { f() }\nfn leak(local f: fn() -> Int) -> " + result + " { " + body + " }\nfn main() {}\n")]) {
+      Ok(_) => "",
+      Err(p) => p.code,
+    }
+  }
+  for (result, body) in [("fn() -> Int", "fn() { f() }"), ("Int", "keep(fn() { f() })"), ("fn() -> Int", "fn() { let g = fn() { f() }\n g() }"), ("fn() -> Int", "fn() { borrow(fn() { f() }) }")] {
+    assert verdict(result, body) == "SHK-T016"
+  }
+  for body in ["borrow(fn() { f() })", "let g = fn() { f() }\n g()"] {
+    assert verdict("Int", body) == ""
+  }
+}
+
+@test
 fn stage2_emits_result_discard_warning() {
   let src = "fn pure_res(x: Int) -> Result[Int, String] { Ok(x) }\nfn eff_res(x: Int) -> Result[Unit, String] effects { Console } { println(x); Ok(()) }\nfn f() effects { Console } {\n  pure_res(1)\n  eff_res(2)\n  let _ = pure_res(3)\n  let _ = eff_res(4)\n}\n"
   let checked = check_package([("@", src)]).unwrap()

@@ -446,32 +446,15 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.
-pub fn is_ghost(f: ast.Function) -> Bool {
-  f.is_lemma || f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" || a.name.text == "lemma" })
-}
+pub fn is_ghost(f: ast.Function) -> Bool { resolve.is_ghost(f) }
 
 pub fn erased(p: Package, file: Int, id: Int) -> Bool {
-  let e = p.arenas.get(file).unwrap()[id]
-  let name = match e.kind {
-    ast.Syntax.Expr(ast.ExprKind.Quantifier(_, _, _)) => return true,
-    ast.Syntax.Expr(ast.ExprKind.Call(n)) => Some(n),
-    ast.Syntax.Expr(ast.ExprKind.Var(n)) => Some(n),
-    _ => None,
-  }
-  if let Some(n) = name {
-    if let Some(target) = def_at(p, file, n.span) {
-      if let Some(i) = p.by_decl.get(target.value) {
-        if is_ghost(p.functions[i].function) {
-          return true
-        }
-      }
+  resolve.erased(p.arenas.get(file).unwrap(), id, fn(n: ast.Name) {
+    match def_at(p, file, n.span) {
+      Some(target) => p.by_decl.get(target.value).is_some_and(fn(i: Int) { is_ghost(p.functions[i].function) }),
+      None => false,
     }
-  }
-  for child in e.children { if erased(p, file, child) {
-    return true
-  }
-  }
-  false
+  })
 }
 
 @test

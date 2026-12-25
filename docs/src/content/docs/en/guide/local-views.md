@@ -204,6 +204,8 @@ fn main() effects { Console } {
 
 - The caller keeps ownership of a borrowed handle and can use it after the block. A handle consumed in a `local once` callback is moved once the call returns.
 - A `local` parameter cannot be returned, stored or handed to a task, so nothing can call it after the function returns (`SHK-T016`).
-- A function with a `local once` parameter must call it exactly once on every path, including `?` and `return`, or pass it directly to another `local once` parameter. Anything else is `SHK-T016`.
+- A function with a `local once` parameter must call it exactly once on every path, including `?` and `return`, or pass it directly to another `local once` parameter. Anything else is `SHK-T016`. The parameter needs a name: `local once _` is rejected.
+- The callback runs after every argument is evaluated. If the `?` in `run(fn() { close(s) }, step()?)` leaves, `s` is not consumed, so a `linear` `s` is rejected there.
+- A closure cannot capture a value with a WIT resource yet (`SHK-B001`). Pass it as an argument.
 - Only a closure literal or `use` in a direct call to a synchronous function qualifies. Closures stored in variables, `async` functions, `dyn` methods, `extern "C"` functions and built-in operations such as `Console.capture` or `map` still reject captured handles with `SHK-T013`.
 - Stage 0-only builds stop with `SHK-B002`. See [ADR 0405](https://github.com/ks250206/shiki-lang/blob/main/specification/0405-linear-types-and-non-escaping-use-borrow.md).

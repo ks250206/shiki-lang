@@ -412,59 +412,105 @@ fn core_marks_linear_types_and_local_callbacks() {
     );
 }
 
+/// Writes `tokens.shiki` and checks `main.shiki`, which imports it. `expected`
+/// is a part of the error, if there is one. The result has the cache trace.
+fn cached_check(
+    dir: &Path,
+    stage: &Option<PathBuf>,
+    tokens: &str,
+    label: &str,
+    expected: Option<&str>,
+) -> String {
+    fs::write(dir.join("tokens.shiki"), tokens).unwrap();
+    let out = shiki_cmd(dir, stage.as_deref())
+        .env("SHIKI_CACHE_TRACE", "1")
+        .args(["check", "main.shiki"])
+        .output()
+        .unwrap();
+    let text = stderr(&out);
+    match expected {
+        None => assert!(out.status.success(), "{label}:\n{text}"),
+        Some(message) => assert!(
+            !out.status.success() && text.contains(message),
+            "{label}: expected {message:?}, got:\n{text}"
+        ),
+    }
+    text
+}
+
+/// Changing `affine` to `linear` in a module discards the cached result of a
+/// module that imports it. No `local` parameter is involved, so the trace can
+/// show the hit before the change as well as the miss after it.
 #[test]
-fn a_cached_package_sees_a_type_become_linear() {
+fn a_type_that_becomes_linear_misses_the_downstream_cache() {
     let Some(stage) = stage2_bin() else { return };
     let dir = tempfile::tempdir().unwrap();
-    let module = |keyword: &str, callback: &str| {
-        fs::write(
-            dir.path().join("tokens.shiki"),
-            format!(
-                "module tokens\npub {keyword} struct Tok {{ pub id: Int }}\npub fn make(n: Int) -> Tok {{ Tok {{ id: n }} }}\npub fn close(t: Tok) -> Int {{ let Tok {{ id }} = t; id }}\npub fn with({callback} f: fn(Int) -> Int) -> Int {{ f(2) }}\n"
-            ),
+    let tokens = |keyword: &str, id: &str| {
+        format!(
+            "module tokens\npub {keyword} struct Tok {{ pub id: Int }}\npub fn make(n: Int) -> Tok {{ Tok {{ id: {id} }} }}\n"
         )
-        .unwrap();
     };
-    let main = |body: &str| {
-        fs::write(
-            dir.path().join("main.shiki"),
-            format!("import tokens\nfn main() effects {{ Console }} {{\n{body}\n}}\n"),
-        )
-        .unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        "import tokens\nfn main() effects { Console } {\n  let t = tokens.make(1)\n  println(t.id)\n}\n",
+    )
+    .unwrap();
+    let check = |label: &str, tokens: String, expected: Option<&str>| {
+        cached_check(dir.path(), &stage, &tokens, label, expected)
     };
-    let check = || run_stage2(dir.path(), &stage, &["check", "main.shiki"]);
-    let expect = |label: &str, expected: Option<&str>| {
-        // The second run reads the cache the first one wrote.
-        for run in ["cold", "warm"] {
-            let out = check();
-            match expected {
-                None => assert!(out.status.success(), "{label} {run}:\n{}", stderr(&out)),
-                Some(code) => assert!(
-                    !out.status.success() && stderr(&out).contains(code),
-                    "{label} {run}: expected {code:?}, got:\n{}",
-                    stderr(&out)
-                ),
+
+    let cold = check("cold", tokens("affine", "n"), None);
+    assert!(cold.contains("miss module @"), "{cold}");
+    let warm = check("warm", tokens("affine", "n"), None);
+    assert!(warm.contains("hit graph check"), "{warm}");
+    // Another body keeps the interface, so `main` comes from the cache.
+    let body = check("body", tokens("affine", "n + 1"), None);
+    assert!(
+        body.contains("miss module tokens") && body.contains("hit module @"),
+        "{body}"
+    );
+    // The new keyword changes the interface: `main` is checked again and fails.
+    let linear = check(
+        "linear",
+        tokens("linear", "n + 1"),
+        Some("'t' is not consumed"),
+    );
+    assert!(
+        linear.contains("miss module @") && !linear.contains("hit module @"),
+        "{linear}"
+    );
+    let again = check("affine again", tokens("affine", "n + 1"), None);
+    assert!(again.contains("hit graph check"), "{again}");
+}
+
+/// A program with a `local` parameter is checked whole every time (ADR 0252),
+/// so a changed contract is seen without any module cache.
+#[test]
+fn a_changed_callback_contract_is_checked_again_in_full() {
+    let Some(stage) = stage2_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        "import tokens\nfn main() effects { Console } {\n  let t = tokens.make(1)\n  println(tokens.with(fn(x) { tokens.close(t) + x }))\n}\n",
+    )
+    .unwrap();
+    for (callback, expected) in [
+        ("local once", None),
+        ("local", Some("can run more than once or never")),
+        ("", Some("closures cannot capture handles")),
+        ("local once", None),
+    ] {
+        let tokens = format!(
+            "module tokens\npub linear struct Tok {{ pub id: Int }}\npub fn make(n: Int) -> Tok {{ Tok {{ id: n }} }}\npub fn close(t: Tok) -> Int {{ let Tok {{ id }} = t; id }}\npub fn with({callback} f: fn(Int) -> Int) -> Int {{ f(2) }}\n"
+        );
+        for run in ["first", "second"] {
+            let label = format!("{callback:?} {run}");
+            let trace = cached_check(dir.path(), &stage, &tokens, &label, expected);
+            if callback.starts_with("local") {
+                assert!(!trace.contains("hit module"), "{label}:\n{trace}");
             }
         }
-    };
-
-    main("  let t = tokens.make(1)\n  println(t.id)");
-    module("affine", "local");
-    expect("affine", None);
-    module("linear", "local");
-    expect("linear", Some("'t' is not consumed"));
-    module("affine", "local");
-    expect("affine again", None);
-
-    main("  let t = tokens.make(1)\n  println(tokens.with(fn(x) { tokens.close(t) + x }))");
-    module("linear", "local once");
-    expect("local once", None);
-    module("linear", "local");
-    expect("local", Some("can run more than once or never"));
-    module("linear", "");
-    expect("no contract", Some("closures cannot capture handles"));
-    module("linear", "local once");
-    expect("local once again", None);
+    }
 }
 
 /// `shiki lint` and `shiki test` read linear packages through Stage 2.

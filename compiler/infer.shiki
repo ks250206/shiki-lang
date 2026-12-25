@@ -94,6 +94,9 @@ pub struct St {
   // Calls of methods with the arguments of their type's own parameters, and
   // those among all functions so far whose arguments are affine.
   pub methods: Array[(Span, FnSig, Array[Ty])],
+  // The trait methods called through the bound of a type parameter: the
+  // parameter, the trait and the method.
+  pub dispatched: Array[(String, String, Name)],
   pub obligations: Array[moves.Obligation],
   // What reaches another task, once it is inferred: "Send" for the values of
   // channels and mutexes, "Task" for the arguments and results of a child.
@@ -2312,9 +2315,7 @@ fn handler(st: St, n: Name, t: Ty, args: Array[Int]) -> Out {
   }
 }
 
-fn erased(f: ast.Function) -> Bool {
-  f.is_lemma || f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" || a.name.text == "lemma" })
-}
+fn erased(f: ast.Function) -> Bool { resolve.is_ghost(f) }
 
 fn require_label(st: St, label: String, site: Span) -> Result[St, Problem] {
   let st = St { performed: st.performed + 1, ..st }
@@ -3451,7 +3452,7 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
           }
           let given = bound_arguments(st, t, interface, None)
           let (st, sig) = method_signature(st, home, tr, req, t, None, 0, n, None)?
-          let st = uses_trait(st, n.span, None, interface, given, t)
+          let st = bounded(inherited_call(uses_trait(st, n.span, None, interface, given, t), home, tr, n, t)?, t, interface, n)
           return apply(witness(st, t, e.span.end), n, sig, args, true)
         }
       }
@@ -3998,6 +3999,11 @@ fn method_signature(st: St, home: Int, tr: ast.Trait, req: ast.Prototype, t: Ty,
     }
   }
   st = demand(st, n.span, home, req.generics, resolve.declared_bounds(req.generics, req.bounds), names, values, true)
+  if st.affine.active {
+    for (i, p) in req.generics.iter().enumerate() {
+      if !p.constant { st.copied = st.copied.push((n.span, values[first + i])) }
+    }
+  }
   if performs { st = named(st, whole, names[first..<names.len()], values[first..<values.len()], n.span) }
   if types.items(whole).is_empty() {
     return Ok((st, types.substitute_items(whole, names, values, Map.new())))
@@ -4170,6 +4176,39 @@ fn trait_method(st: St, n: Name, t: Ty, wanted: Option[String]) -> Result[Option
   Ok(None)
 }
 
+fn bounded(st: St, t: Ty, interface: String, member: Name) -> St {
+  match t {
+    Ty.TyParam(param) if st.affine.active => St { dispatched: st.dispatched.push((param, interface, member)), ..st },
+    _ => st,
+  }
+}
+
+// `t` can run the default body of the trait method `n`, which has to consume
+// a linear `self` (ADR 0405). Inside another generic body it is not known
+// whether the type has its own method, so the default has to fit too.
+fn inherited_call(st: St, home: Int, tr: ast.Trait, n: Name, t: Ty) -> Result[St, Problem] {
+  if !st.affine.active {
+    return Ok(st)
+  }
+  let body = match tr.defaults.iter().find(fn(d: ast.Function) { d.signature.name.text == n.text }) {
+    Some(d) => d,
+    None => return Ok(st),
+  }
+  let names = resolve.generic_names(tr.generics)
+  let sig = resolve.signature(st.g, home, tr.name.text + "." + n.text, names, body)?
+  let mut values: Array[Ty] = []
+  for instance in resolve.specializations(st.g, home, tr.name.text) {
+    if !values.is_empty() || !matches_generic(t) && resolve.head(instance.target) != trait_owner(t) { continue }
+    for a in resolve.arguments(instance.interface.unwrap()) { values = values.push(resolve.lower(st.g, home, resolve.generic_names(instance.generics), a)?) }
+  }
+  if values.len() != names.len() {
+    return Ok(st)
+  }
+  let generics = ["Self"].concat(sig.generics.iter().filter(fn(g: String) { g != "Self" && !names.contains(g) }).collect())
+  let params = sig.params.iter().map(fn(p: Ty) { types.substitute(p, names, values) }).collect()
+  let callee = FnSig { generics, outer: 1, params, result: types.substitute(sig.result, names, values), ..sig }
+  Ok(St { methods: st.methods.push((n.span, callee, [t])), ..st })
+}
 fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod, wanted: Option[String], chosen: Option[Array[Ty]], explicit: Option[Array[TypeExpr]], hint: Option[Ty]) -> Out {
   let TraitMethod { home, interface: tr, required: req } = m
   if req.asynchronous && st.awaited != Some(n.span) {
@@ -4181,6 +4220,7 @@ fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod,
   let mut st = st
   let mut chosen = chosen
   if matches_generic(t) {
+    st = bounded(inherited_call(st, home, tr, n, t)?, t, name, n)
     if chosen == None {
       if let Some(p) = several(st, n, t, name) {
         return Err(p)
@@ -4287,6 +4327,7 @@ fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod,
       }
       st = owed(uses_trait(st, n.span, Some(c.info), name, resolve.trait_arguments(c), t), n.span, c, t)
       if let Some(candidate) = own {
+        st = implemented_by(st, candidate, t, n.span)
         if !tr.generics.is_empty() {
           let (next, signature, actuals) = instance(st, candidate, effect_arguments(st, n, candidate, explicit)?, n.span)
           let next = promised(next, n.span, c, t, n.text, actuals)
@@ -4299,7 +4340,7 @@ fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod,
         }
       } else if !tr.generics.is_empty() {
         let sig = resolve.signature(st.g, home, name, names, body.unwrap())?
-        if st.affine.active { st.methods = st.methods.push((n.span, FnSig { generics: ["Self"], outer: 1, ..sig }, [t])) }
+        st = inherited_call(st, home, tr, n, t)?
         let values = resolve.trait_arguments(c)
         if types.has_applied_row(Ty.TyFn(sig.params, sig.result, sig.row)) {
           let mut given = effect_arguments(st, n, sig, explicit)?
@@ -4328,6 +4369,33 @@ fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod,
   }
   let (next, sig) = method_signature(st, home, tr, req, t, chosen, 1, n, explicit)?
   bind_arguments(next, e, n, home, req.params, receiver, sig, args, [])
+}
+
+// A call that runs the trait method `f` for `t`: the implementation's own type
+// parameters are bound as in an inherent call, so its body has to be right for
+// an affine or linear one.
+fn implemented_by(st: St, f: FnSig, t: Ty, at: Span) -> St {
+  if !st.affine.active || f.outer == 0 || f.params.is_empty() {
+    return st
+  }
+  let (st, _, values) = instance(st, FnSig { generics: f.generics[0..<f.outer], ..f }, [], at)
+  try_unify(st, types.substitute(f.params[0], f.generics[0..<f.outer], values), t).0
+}
+
+// A body called the method `member` of `interface` through a bound, and the
+// bounded type parameter is `t` in this instance.
+fn dispatched_to(st: St, interface: String, member: Name, t: Ty) -> Result[St, Problem] {
+  let mut st = st
+  let table = st.g.methods.get(trait_owner(t)).unwrap_or(Map.new())
+  for (home, tr) in resolve.traits(st.g, interface) {
+    for (m, i) in resolve.implementing(st.g, trait_owner(t), interface) {
+      st = match table.get(resolve.member_key(st.g, m, i, member.text)) {
+        Some(f) => implemented_by(st, f, t, member.span),
+        None => inherited_call(st, home, tr, member, t)?,
+      }
+    }
+  }
+  Ok(st)
 }
 
 pub fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
@@ -7584,12 +7652,7 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
   if st.affine.active {
     moves.signature(st.affine, sig)?
     for (at, t) in st.copied { moves.copyable(st.affine, loc(st, at), res(st, t), "generic function arguments must be copyable")? }
-    for (at, callee, values) in st.methods {
-      if let Some(o) = moves.obligation(st.affine, loc(st, at), callee, values.iter().map(fn(t: Ty) { res(st, t) }).collect()) {
-        if o.linear.is_empty() && callee.generics[0] == "Self" { continue }
-        st.obligations = st.obligations.push(o)
-      }
-    }
+    st.obligations = st.obligations.concat(asked(st))
     for (_, (at, source, target)) in st.coercions.iter() {
       match target {
         Ty.TyDyn(_) => moves.copyable(st.affine, at, source, "a trait object cannot hold an affine value")?,
@@ -7788,6 +7851,25 @@ fn discarded(st: St, id: Int, ty: Ty) -> St {
 // Check each called method again with the parameters that have an affine
 // argument affine as well, and the methods it calls in turn. A method that
 // is already being checked adds nothing.
+// The type arguments of an obligation, which decide what its bounds stand
+// for. A recursion that nests them ever deeper stops at the limit.
+fn instance_name(values: Array[Ty]) -> String {
+  let text = values.iter().map(types.show).collect().join(", ")
+  if text.len() > 400 { "" } else { " " + text }
+}
+
+// What the calls in `st.methods` ask of the bodies they run.
+fn asked(st: St) -> Array[moves.Obligation] {
+  let mut out: Array[moves.Obligation] = []
+  for (at, callee, values) in st.methods {
+    if let Some(o) = moves.obligation(st.affine, loc(st, at), callee, values.iter().map(fn(t: Ty) { res(st, t) }).collect()) {
+      if o.linear.is_empty() && callee.generics[0] == "Self" { continue }
+      out = out.push(o)
+    }
+  }
+  out
+}
+
 fn obligations(st: St) -> Result[Unit, Problem] {
   let mut queue = st.obligations
   let mut seen: Set[String] = Set.new()
@@ -7795,7 +7877,7 @@ fn obligations(st: St) -> Result[Unit, Problem] {
   while i < queue.len() {
     let o = queue[i]
     i += 1
-    let key = resolve.packed(o.callee.decl).to_string() + " " + o.params.join(" ") + "/" + o.linear.join(" ")
+    let key = resolve.packed(o.callee.decl).to_string() + " " + o.params.join(" ") + "/" + o.linear.join(" ") + instance_name(o.values)
     if seen.contains(key) { continue }
     seen = seen.insert(key)
     let mut params: Set[String] = Set.new()
@@ -7804,7 +7886,21 @@ fn obligations(st: St) -> Result[Unit, Problem] {
     for name in o.linear { linear_params = linear_params.insert(name) }
     let affine = moves.Rules { params, linear_params, ..st.affine }
     match function(St { lenient: false, problems: [], obligations: [], warnings: [], all_warnings: [], affine, ..st }, o.callee) {
-      Ok(done) => for inner in done.obligations { queue = queue.push(moves.Obligation { at: o.at, shown: o.shown, ..inner }) },
+      Ok(done) => {
+        let names = o.callee.generics[0..<o.callee.outer]
+        let mut next = St { methods: [], ..st }
+        for (param, interface, member) in done.dispatched {
+          let t = match names.iter().position(fn(g: String) { g == param }) {
+            Some(i) => o.values[i],
+            None => continue,
+          }
+          if !matches_generic(t) && moves.is_affine(st.affine, t) { next = dispatched_to(next, interface, member, t)? }
+        }
+        for inner in done.obligations {
+          queue = queue.push(moves.Obligation { at: o.at, shown: o.shown, values: inner.values.iter().map(fn(t: Ty) { types.substitute(t, names, o.values) }).collect(), ..inner })
+        }
+        for inner in asked(next) { queue = queue.push(moves.Obligation { at: o.at, shown: o.shown, ..inner }) }
+      },
       Err(inner) if !o.linear.is_empty() => return Err(resolve.problem("SHK-T013", o.at, format("{} cannot take a linear {}, because {}: {} is linear", display(o.callee.name).replace("::", "."), o.linear.join(", "), inner.message, o.shown))),
       Err(_) => return Err(resolve.problem("SHK-T013", o.at, format("{} requires a copyable {}: {} is affine", display(o.callee.name).replace("::", "."), o.params.join(", "), o.shown))),
     }
@@ -8221,7 +8317,7 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let f = sig.function
   // The facts of a `where` clause hold in the whole body (ADR 0402).
   let g = if st.g.nats == Some(sig.nats) { st.g } else { Globals { nats: Some(sig.nats), ..st.g } }
-  let st = St { warnings: [], g, nat_sites: [], nat_calls: [], m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], const_args: [], methods: [], messages: [], uses: [], demands: [], pending: [], named: [], items: [], equalities: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
+  let st = St { dispatched: [], warnings: [], g, nat_sites: [], nat_calls: [], m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], const_args: [], methods: [], messages: [], uses: [], demands: [], pending: [], named: [], items: [], equalities: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
   let decl_row = Row { callback: sig.asynchronous && sig.name != md.prefix + f.signature.name.text, ..sig.row }
   let st = St { types: st.types.insert(resolve.packed(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
   let st = define(st, sig.decl, sig.decl)
@@ -8316,7 +8412,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
 }
 
 fn blank(g: Globals, lenient: Bool, affine: moves.Rules) -> St {
-  St { warnings: [], all_warnings: [], nat_module: false, nat_edges: [], nat_failures: [], nat_sites: [], nat_calls: [], lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], equalities: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], g, awaited: None, async_base: 0, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, instance: ([], []), masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
+  St { dispatched: [], warnings: [], all_warnings: [], nat_module: false, nat_edges: [], nat_failures: [], nat_sites: [], nat_calls: [], lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], equalities: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], g, awaited: None, async_base: 0, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, instance: ([], []), masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
 }
 
 // Whether the type of a closed choice meets the bounds of its impl. Code that

@@ -123,6 +123,37 @@ fn consume_use(local outer: Tx) -> Int effects { Console } {
   commit(tx) + inspect(outer) + x
 }
 
+// `errdefer` runs for every enum with an `Err` variant (ADR 0269).
+enum Status {
+  Good(Int),
+  Err(Int),
+}
+
+fn settle(id: Int, n: Int) -> Status effects { Console } {
+  let tx = begin(id)
+  errdefer { rollback(tx) }
+  if n < 0 {
+    return Status.Err(n)
+  }
+  if n == 0 { Status.Err(0) } else { Status.Good(commit(tx)) }
+}
+
+fn code(s: Status) -> Int {
+  match s {
+    Status.Good(n) => n,
+    Status.Err(n) => n - 100,
+  }
+}
+
+// The callback runs after `step(n)?`, so the exit still owns `tx`.
+fn after(local once f: fn() -> Int effects { Console }, n: Int) -> Int effects { Console } { f() + n }
+
+fn late(id: Int, n: Int) -> Result[Int, String] effects { Console } {
+  let tx = begin(id)
+  errdefer { rollback(tx) }
+  Ok(after(fn() effects { Console } { commit(tx) }, step(n)?))
+}
+
 fn main() effects { Console } {
   println(with_defer(1, 5).unwrap_or(-1))
   println(with_defer(2, 1).unwrap_or(-1))
@@ -146,4 +177,9 @@ fn main() effects { Console } {
     Ok(tx) => finish(tx),
     Err(e) => println(e),
   }
+  println(code(settle(60, 1)))
+  println(code(settle(61, 0)))
+  println(code(settle(62, -1)))
+  println(late(70, 1).unwrap_or(-1))
+  println(late(71, 0).unwrap_or(-1))
 }

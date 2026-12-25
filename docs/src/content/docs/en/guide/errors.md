@@ -95,10 +95,11 @@ Err("failed")
 
 - Falling out of a block runs its `defer`s, and its `errdefer`s only when the block's value is an `Err(...)`. An inner block that exited normally never runs its `errdefer`, even if the function later returns an `Err`.
 - `return v` and a `?` early return run the cleanups of every enclosing block of the function, the `errdefer`s when `v` is an `Err(...)`: `?` returning `None` runs none of them and `?` returning `Err(e)` always does.
+- `Err` is decided by the name of the variant. `errdefer` also runs for a value of your own enum if its variant is called `Err`.
 - `break` and `continue` run only the `defer`s of the blocks inside the loop they leave. A loop body's `defer` runs once per iteration (including `continue` and `break`); a function-level `defer` once when the function exits.
 - A trap (`SHK-R001` overflow, `SHK-R002` division by zero, ...) runs every `defer` and `errdefer` in effect in reverse registration order before it reaches the caller. If a cleanup traps while a trap is in flight, only that cleanup is cut short: the rest still run and the first trap is reported, with its original span and backtrace.
 - `requires` runs before the body; when it fails, no cleanup of the body runs and the call stops with `SHK-R004`. `ensures` runs after all of the body's cleanups, with `result` bound for every `return`, `?` and tail value.
-- A cleanup should not exit with `return`, `?`, or a `break`/`continue` to an outer loop. The checker accepts such a cleanup, but Core lowering rejects it as unsupported (ADR 0269): `--pipeline core` refuses the program and `shiki run --pipeline auto` runs it on the evaluator, whose behaviour for it is not specified. A native build stops with `SHK-B001` under `auto` too.
+- A cleanup should not exit with `return`, `?`, or a `break`/`continue` to an outer loop. The checker accepts such a cleanup, but Core lowering rejects it as unsupported (ADR 0269): `--pipeline core` refuses the program and `shiki run --pipeline auto` runs it on the evaluator, whose behaviour for it is not specified. A native build stops with `SHK-B001` under `auto` too. In a program with [`linear` types](#linear-types-cleanup-you-cannot-forget-stage-2) or `local once` callbacks, the checker rejects it with `SHK-T013`.
 
 ```shiki
 fn step(n: Int) -> Result[Int, Int] effects { Console } {
@@ -193,12 +194,27 @@ rollback 2
 Err("step failed")
 ```
 
-The checker follows each exit and counts cleanups together with the body. `defer` consumes on every exit; `errdefer` consumes only when the exit is an `Err` or a failing `?`. In `transaction`, only `commit` consumes `tx` on success and only `rollback` on failure. These are all rejected with `SHK-T013`:
+The checker follows each exit and counts cleanups together with the body. `defer` consumes on every exit. `errdefer` consumes only when the exit carries an `Err`:
+
+| Exit | `defer` | `errdefer` |
+| --- | --- | --- |
+| The block or `return` gives `Err(e)` | runs | runs |
+| `?` on a `Result` that is `Err(e)` | runs | runs |
+| The block or `return` gives `Ok(v)`, `Some(v)` or `None` | runs | does not run |
+| `?` on an `Option` that is `None` | runs | does not run |
+| `break` or `continue` | runs | does not run |
+
+`None` is not a failure for `errdefer`. In a function that returns an `Option`, a value that only `errdefer` consumes is still unconsumed when `?` leaves with `None`, so it is rejected. Use `defer` there.
+
+In `transaction`, only `commit` consumes `tx` on success and only `rollback` on failure. These are all rejected with `SHK-T013`:
 
 - dropping a value: leaving the scope, `let _ = tx`, `begin(1);`, a `_` arm in `match`, or assigning over an unconsumed `let mut`
 - consuming in only one branch, or leaving with `?`, `return`, `break` or `continue` before the value is consumed
 - consuming only in `errdefer` when the function can return `Ok`
 - consuming twice: in `defer` and again in the body, or in both `defer` and `errdefer`
+- leaving a `defer` or `errdefer` block with `return` or `?`, which would replace the exit that runs it
+- consuming inside a `lemma` call or an `assert` that uses a `@ghost` function, because those are erased and never run
+- consuming through `?.`, as in `Some(tx)?.close()`, because `None` skips the call; use `match`
 
 Some details to know:
 

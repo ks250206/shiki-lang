@@ -17,21 +17,31 @@ struct TokenView<'a> {
     kind: Kind,
     start: usize,
     end: usize,
+    /// Whether it is the first token of its line.
+    first: bool,
     text: &'a str,
 }
 
 fn lex_code(source: &str) -> Vec<TokenView<'_>> {
     let (tokens, _) = shiki_syntax::lex_recovering(source);
-    tokens
-        .into_iter()
-        .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof))
-        .map(|t| TokenView {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut first = true;
+    for t in tokens {
+        let text = t.text(source);
+        if matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof) {
+            first |= text.contains('\n');
+            continue;
+        }
+        out.push(TokenView {
             kind: t.kind,
             start: t.span.start,
             end: t.span.end,
-            text: t.text(source),
-        })
-        .collect()
+            first,
+            text,
+        });
+        first = false;
+    }
+    out
 }
 
 /// The comma-separated parts between the brackets that open at `open`, and the
@@ -1577,19 +1587,16 @@ fn interpolated(text: &str) -> Vec<&str> {
     out
 }
 
-/// Whether a value named in `handles` is used in `ts[start..end]`.
-fn mentions(ts: &[TokenView<'_>], start: usize, end: usize, handles: &HashSet<String>) -> bool {
-    (start..end).any(|i| {
-        let t = &ts[i];
-        let interpolates = t.kind == Kind::String
-            && (t.text.starts_with('f')
-                || i > 0 && ts[i - 1].text == "f" && ts[i - 1].end == t.start);
-        if interpolates && interpolated(t.text).iter().any(|n| handles.contains(*n)) {
-            return true;
-        }
-        let field = i > 0 && ts[i - 1].text == "." || i + 1 < end && ts[i + 1].text == ":";
-        t.kind == Kind::Ident && !field && handles.contains(t.text)
-    })
+/// Whether the token `i` uses a value named in `handles`.
+fn mentions(ts: &[TokenView<'_>], i: usize, handles: &HashSet<String>) -> bool {
+    let t = &ts[i];
+    let interpolates = t.kind == Kind::String
+        && (t.text.starts_with('f') || i > 0 && ts[i - 1].text == "f" && ts[i - 1].end == t.start);
+    if interpolates && interpolated(t.text).iter().any(|n| handles.contains(*n)) {
+        return true;
+    }
+    let field = i > 0 && ts[i - 1].text == "." || ts.get(i + 1).is_some_and(|n| n.text == ":");
+    t.kind == Kind::Ident && !field && handles.contains(t.text)
 }
 
 struct Item<'a> {
@@ -1683,6 +1690,40 @@ fn parameters(ts: &[TokenView<'_>], open: usize) -> Vec<(usize, usize)> {
     out
 }
 
+/// The names of the function types that `type` declares, given those known.
+fn callback_aliases(ts: &[TokenView<'_>], known: &mut HashSet<String>) {
+    let mut depth = 0usize;
+    for i in 0..ts.len() {
+        match ts[i].text {
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            "type" if depth == 0 && i + 2 < ts.len() && ts[i + 1].kind == Kind::Ident => {
+                let eq = if ts[i + 2].text == "[" {
+                    closing(ts, i + 2, ts.len())
+                } else {
+                    i + 2
+                };
+                if eq < ts.len() && ts[eq].text == "=" && is_callback(ts, eq + 1, ts.len(), known) {
+                    known.insert(ts[i + 1].text.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the type at `start` is a function type or names one of `aliases`.
+fn is_callback(ts: &[TokenView<'_>], start: usize, end: usize, aliases: &HashSet<String>) -> bool {
+    let mut k = start;
+    while k < end && ts[k].text == "(" {
+        k += 1;
+    }
+    while k + 2 < end && matches!(ts[k + 1].text, "." | "::") {
+        k += 2;
+    }
+    k < end && (ts[k].text == "fn" || aliases.contains(ts[k].text))
+}
+
 /// The first of `files` in which a call gives a `local` callback a closure, or
 /// the rest of the block after `use`, that uses an affine or linear value.
 /// Stage 0 rejects every such closure (ADR 0405). The scan reads tokens, so it
@@ -1699,6 +1740,16 @@ fn tokens_borrow_in_callback(files: &[&[TokenView<'_>]]) -> Option<usize> {
     if types.is_empty() {
         return None;
     }
+    let mut functions = HashSet::new();
+    loop {
+        let before = functions.len();
+        for ts in files {
+            callback_aliases(ts, &mut functions);
+        }
+        if functions.len() == before {
+            break;
+        }
+    }
     // The functions that return a handle, and those that take a callback.
     let mut makers = types.clone();
     let mut callbacks = HashSet::new();
@@ -1709,11 +1760,8 @@ fn tokens_borrow_in_callback(files: &[&[TokenView<'_>]]) -> Option<usize> {
                 makers.insert(f.name.to_owned());
             }
             for (start, end) in parameters(ts, f.params) {
-                if ts[start].text == "local"
-                    && ts[start..end]
-                        .windows(2)
-                        .any(|w| w[0].text == ":" && w[1].text == "fn")
-                {
+                let colon = (start..end).find(|&k| ts[k].text == ":").unwrap_or(end);
+                if ts[start].text == "local" && is_callback(ts, colon + 1, end, &functions) {
                     callbacks.insert(f.name.to_owned());
                 }
             }
@@ -1723,113 +1771,430 @@ fn tokens_borrow_in_callback(files: &[&[TokenView<'_>]]) -> Option<usize> {
         return None;
     }
     files.iter().position(|ts| {
-        items_of(ts, &types)
-            .iter()
-            .any(|f| borrows_in_callback(ts, f, &types, &makers, &callbacks))
+        let scan = Scan {
+            ts,
+            types: &types,
+            makers: &makers,
+            callbacks: &callbacks,
+        };
+        items_of(ts, &types).iter().any(|f| scan.item(f))
     })
 }
 
-fn borrows_in_callback(
-    ts: &[TokenView<'_>],
-    f: &Item<'_>,
-    types: &HashSet<String>,
-    makers: &HashSet<String>,
-    callbacks: &HashSet<String>,
-) -> bool {
-    let mut handles: HashSet<String> = HashSet::new();
-    for (start, end) in parameters(ts, f.params) {
-        let k = (start..end).find(|&k| ts[k].text == ":").unwrap_or(end);
-        let name = ts[k - 1].text;
-        let handle = if k + 1 < end {
-            ts[k + 1].text != "fn"
-                && (names_any(&ts[k..end], types) || f.owner && ts[k + 1].text == "Self")
-        } else {
-            name == "self" && f.owner
-        };
-        if handle {
-            handles.insert(name.to_owned());
+/// A walk over the scopes of a function body. `handles` are the names that
+/// hold a handle in the current scope.
+struct Scan<'a, 't> {
+    ts: &'a [TokenView<'t>],
+    types: &'a HashSet<String>,
+    makers: &'a HashSet<String>,
+    callbacks: &'a HashSet<String>,
+}
+
+/// The parts of a match arm: its pattern, its guard and its body.
+struct Arm {
+    pattern: (usize, usize),
+    guard: (usize, usize),
+    body: (usize, usize),
+}
+
+impl Scan<'_, '_> {
+    fn text(&self, i: usize) -> &str {
+        self.ts.get(i).map_or("", |t| t.text)
+    }
+
+    fn opens(&self, i: usize) -> bool {
+        matches!(self.text(i), "(" | "[" | "{")
+    }
+
+    /// The first token of `start..end` outside brackets for which `found`.
+    fn find(&self, start: usize, end: usize, found: impl Fn(&str) -> bool) -> usize {
+        let mut k = start;
+        while k < end {
+            if found(self.text(k)) {
+                return k;
+            }
+            k = if self.opens(k) {
+                closing(self.ts, k, end)
+            } else {
+                k + 1
+            };
+        }
+        end
+    }
+
+    /// The end of the statement or arm body at `start`.
+    fn statement(&self, start: usize, end: usize) -> usize {
+        let mut k = start;
+        while k < end {
+            if matches!(self.text(k), ";" | "," | "}" | ")" | "]") {
+                return k;
+            }
+            if k > start && self.ts[k].first && self.breaks(k) {
+                return k;
+            }
+            k = if self.opens(k) {
+                closing(self.ts, k, end)
+            } else {
+                k + 1
+            };
+        }
+        end
+    }
+
+    /// Whether the token `k`, the first of its line, starts a statement.
+    fn breaks(&self, k: usize) -> bool {
+        let ends = matches!(self.ts[k - 1].kind, Kind::Ident | Kind::String)
+            || matches!(self.text(k - 1), ")" | "]" | "}" | "?")
+            || self.text(k - 1).starts_with(|c: char| c.is_alphanumeric());
+        let goes_on = matches!(
+            self.text(k),
+            "." | "??"
+                | "?"
+                | "+"
+                | "*"
+                | "/"
+                | "%"
+                | "&&"
+                | "||"
+                | "=="
+                | "!="
+                | "<="
+                | ">="
+                | "<"
+                | ">"
+                | "|>"
+                | "else"
+                | "="
+        );
+        ends && !goes_on
+    }
+
+    fn item(&self, f: &Item<'_>) -> bool {
+        let ts = self.ts;
+        let mut handles: HashSet<String> = HashSet::new();
+        for (start, end) in parameters(ts, f.params) {
+            let k = (start..end).find(|&k| ts[k].text == ":").unwrap_or(end);
+            let name = ts[k - 1].text;
+            let handle = if k + 1 < end {
+                ts[k + 1].text != "fn"
+                    && (names_any(&ts[k..end], self.types) || f.owner && ts[k + 1].text == "Self")
+            } else {
+                name == "self" && f.owner
+            };
+            if handle {
+                handles.insert(name.to_owned());
+            }
+        }
+        f.body < f.end && self.block(f.body + 1, f.end - 1, handles, false)
+    }
+
+    /// Bind the names of the pattern `start..end`. They hide outer ones, and
+    /// hold a handle when `made`, except that the fields of a struct pattern
+    /// are taken as copyable. Inside a callback only outer names count.
+    fn bind(&self, start: usize, end: usize, made: bool, handles: &mut HashSet<String>) {
+        let mut braces = 0usize;
+        for k in start..end {
+            let t = &self.ts[k];
+            match t.text {
+                "{" => braces += 1,
+                "}" => braces = braces.saturating_sub(1),
+                _ => {}
+            }
+            let variant = t.text.starts_with(char::is_uppercase)
+                || matches!(self.text(k + 1), "(" | "." | "{")
+                || k > start && self.text(k - 1) == ".";
+            if t.kind != Kind::Ident
+                || variant
+                || matches!(t.text, "mut" | "local")
+                || braces > 0 && self.text(k + 1) == ":"
+            {
+                continue;
+            }
+            if made && braces == 0 {
+                handles.insert(t.text.to_owned());
+            } else {
+                handles.remove(t.text);
+            }
         }
     }
-    let mut i = f.body;
-    while i < f.end {
-        if ts[i].text == "let" {
-            let eq = (i..f.end).find(|&k| ts[k].text == "=").unwrap_or(f.end);
-            let typed = (i..eq).find(|&k| ts[k].text == ":").unwrap_or(eq);
-            let mut made = names_any(&ts[typed..eq], types);
-            let mut k = eq + 1;
-            while k < f.end && matches!(ts[k].text, "await" | "(") {
-                k += 1;
-            }
-            while k < f.end && ts[k].kind == Kind::Ident {
-                let last = k + 1 >= f.end || ts[k + 1].text != ".";
-                made |= makers.contains(ts[k].text) || last && handles.contains(ts[k].text);
-                if last {
-                    break;
+
+    /// The bindings after `let` at `k`, whose statement or condition ends at
+    /// `stop`.
+    fn bind_let(&self, k: usize, stop: usize, watch: bool, handles: &mut HashSet<String>) {
+        let eq = self.find(k, stop, |t| t == "=");
+        let typed = self.find(k, eq, |t| t == ":");
+        let made = !watch
+            && (names_any(&self.ts[typed..eq], self.types) || self.makes(eq + 1, stop, handles));
+        self.bind(k + 1, typed, made, handles);
+    }
+
+    /// Whether the block `start..end` calls a callback function with a closure
+    /// that uses one of `handles` or, when `watch`, uses one itself.
+    fn block(&self, start: usize, end: usize, handles: HashSet<String>, watch: bool) -> bool {
+        let mut handles = handles;
+        let mut k = start;
+        while k < end {
+            let stop = self.statement(k, end).max(k + 1);
+            match self.text(k) {
+                "let" => {
+                    let eq = self.find(k, stop, |t| t == "=");
+                    if self.expr(eq, stop, &handles, watch) {
+                        return true;
+                    }
+                    self.bind_let(k, stop, watch, &mut handles);
                 }
-                k += 2;
-            }
-            if made {
-                for t in &ts[i + 1..typed] {
-                    if t.kind == Kind::Ident && !matches!(t.text, "mut" | "local") {
-                        handles.insert(t.text.to_owned());
+                "use" => {
+                    let arrow = self.find(k, stop, |t| t == "<");
+                    if self.expr(arrow, stop, &handles, watch) {
+                        return true;
+                    }
+                    self.bind(k + 1, arrow, false, &mut handles);
+                    // The rest of the block is the callback of the call.
+                    let callback = !watch && {
+                        let open = self.find(arrow, stop, |t| t == "(");
+                        self.callbacks.contains(self.text(open.max(1) - 1))
+                    };
+                    if callback && self.block(stop, end, handles.clone(), true) {
+                        return true;
                     }
                 }
-            }
-            i = eq + 1;
-            continue;
-        }
-        if callbacks.contains(ts[i].text) {
-            // The arguments, and the rest of the block after `use p <- f(...)`.
-            let mut start = i;
-            while start > f.body && !matches!(ts[start].text, "{" | "}" | ";" | "let" | "=" | "use")
-            {
-                start -= 1;
-            }
-            let bare = i + 1 >= f.end || ts[i + 1].text != "(";
-            let rest = if bare {
-                i + 1
-            } else {
-                closing(ts, i + 1, f.end)
-            };
-            let mut known = handles.clone();
-            if ts[start].text == "use" {
-                for t in &ts[start..i] {
-                    known.remove(t.text);
-                }
-                let mut depth = 0isize;
-                let mut end = rest;
-                while end < f.end && depth >= 0 {
-                    match ts[end].text {
-                        "{" => depth += 1,
-                        "}" => depth -= 1,
-                        _ => {}
-                    }
-                    end += 1;
-                }
-                if mentions(ts, rest, end, &known) {
-                    return true;
-                }
-            } else {
-                for k in i + 1..rest {
-                    if ts[k].text != "fn" || k + 1 >= rest || ts[k + 1].text != "(" {
-                        continue;
-                    }
-                    let mut known = known.clone();
-                    for (a, _) in parameters(ts, k + 1) {
-                        known.remove(ts[a].text);
-                    }
-                    let open = (closing(ts, k + 1, rest)..rest)
-                        .find(|&k| ts[k].text == "{")
-                        .unwrap_or(rest);
-                    if mentions(ts, open, closing(ts, open, rest), &known) {
+                _ => {
+                    if self.expr(k, stop, &handles, watch) {
                         return true;
                     }
                 }
             }
+            k = stop;
         }
-        i += 1;
+        false
     }
-    false
+
+    /// `block` for an expression.
+    fn expr(&self, start: usize, end: usize, handles: &HashSet<String>, watch: bool) -> bool {
+        let ts = self.ts;
+        let mut i = start;
+        while i < end {
+            if watch && mentions(ts, i, handles) {
+                return true;
+            }
+            match self.text(i) {
+                "fn" => {
+                    let open = self.find(i, end, |t| t == "(");
+                    // A named function has none of the locals around it.
+                    let mut inner = if open == i + 1 {
+                        handles.clone()
+                    } else {
+                        HashSet::new()
+                    };
+                    for (a, b) in parameters(ts, open) {
+                        let colon = self.find(a, b, |t| t == ":");
+                        let made = !watch
+                            && self.text(colon + 1) != "fn"
+                            && names_any(&ts[colon..b], self.types);
+                        self.bind(a, colon, made, &mut inner);
+                    }
+                    let mut body = closing(ts, open, end);
+                    while body < end && self.text(body) != "{" {
+                        body += if self.text(body) == "effects" { 2 } else { 1 };
+                        if self.text(body.max(1) - 1) == "{" {
+                            body = closing(ts, body - 1, end);
+                        }
+                    }
+                    let after = closing(ts, body, end);
+                    if body < end && self.block(body + 1, after - 1, inner, watch) {
+                        return true;
+                    }
+                    i = after;
+                }
+                "if" | "while" | "for" => {
+                    let open = self.find(i, end, |t| t == "{");
+                    let after = closing(ts, open, end);
+                    let mut inner = handles.clone();
+                    if self.head(i, open, watch, &mut inner)
+                        || open < end && self.block(open + 1, after - 1, inner, watch)
+                    {
+                        return true;
+                    }
+                    i = after;
+                }
+                "match" => {
+                    let open = self.find(i, end, |t| t == "{");
+                    let after = closing(ts, open, end);
+                    if self.expr(i + 1, open, handles, watch) {
+                        return true;
+                    }
+                    let made = !watch && self.makes(i + 1, open, handles);
+                    for arm in self.arms(open, after) {
+                        let mut inner = handles.clone();
+                        self.bind(arm.pattern.0, arm.pattern.1, made, &mut inner);
+                        if self.expr(arm.guard.0, arm.guard.1, &inner, watch)
+                            || self.expr(arm.body.0, arm.body.1, &inner, watch)
+                        {
+                            return true;
+                        }
+                    }
+                    i = after;
+                }
+                "{" => {
+                    let after = closing(ts, i, end);
+                    if self.block(i + 1, after - 1, handles.clone(), watch) {
+                        return true;
+                    }
+                    i = after;
+                }
+                name => {
+                    if !watch && self.callbacks.contains(name) && self.text(i + 1) == "(" {
+                        for (a, b) in parameters(ts, i + 1) {
+                            let f = self.find(a, b, |t| t == "fn");
+                            if self.text(f + 1) == "(" && self.expr(f, b, handles, true) {
+                                return true;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        false
+    }
+
+    /// Bind what `if let`, `while let` or `for` at `start` binds in its block.
+    /// The result is that of `expr` for the condition.
+    fn head(&self, start: usize, open: usize, watch: bool, handles: &mut HashSet<String>) -> bool {
+        if self.text(start) == "for" {
+            let within = self.find(start, open, |t| t == "in");
+            let found = self.expr(within, open, handles, watch);
+            self.bind(start + 1, within, false, handles);
+            return found;
+        }
+        let mut k = start + 1;
+        while k < open {
+            let stop = self.find(k, open, |t| t == "&&");
+            let eq = if self.text(k) == "let" {
+                self.find(k, stop, |t| t == "=")
+            } else {
+                k
+            };
+            if self.expr(eq, stop, handles, watch) {
+                return true;
+            }
+            if self.text(k) == "let" {
+                self.bind_let(k, stop, watch, handles);
+            }
+            k = stop + 1;
+        }
+        false
+    }
+
+    /// The arms of the match whose braces are `open..after`.
+    fn arms(&self, open: usize, after: usize) -> Vec<Arm> {
+        let mut out = Vec::new();
+        let end = after.saturating_sub(1);
+        let mut k = open + 1;
+        while k < end {
+            let arrow = self.find(k, end, |t| t == "=>");
+            if arrow == end {
+                break;
+            }
+            let guard = self.find(k, arrow, |t| t == "if");
+            let stop = if self.text(arrow + 1) == "{" {
+                closing(self.ts, arrow + 1, end)
+            } else {
+                self.statement(arrow + 1, end)
+            };
+            out.push(Arm {
+                pattern: (k, guard),
+                guard: (guard, arrow),
+                body: (arrow + 1, stop),
+            });
+            k = (if self.text(stop) == "," {
+                stop + 1
+            } else {
+                stop
+            })
+            .max(arrow + 1);
+        }
+        out
+    }
+
+    /// Whether the value of the expression `start..end` is a handle.
+    fn makes(&self, start: usize, end: usize, handles: &HashSet<String>) -> bool {
+        let mut k = start;
+        while k < end && matches!(self.text(k), "await" | "(") {
+            k += 1;
+        }
+        match self.text(k) {
+            "if" => {
+                let open = self.find(k, end, |t| t == "{");
+                let after = closing(self.ts, open, end);
+                let mut inner = handles.clone();
+                self.head(k, open, false, &mut inner);
+                open < end
+                    && (self.block_makes(open + 1, after - 1, inner)
+                        || self.text(after) == "else" && self.makes(after + 1, end, handles))
+            }
+            "match" => {
+                let open = self.find(k, end, |t| t == "{");
+                let made = self.makes(k + 1, open, handles);
+                self.arms(open, closing(self.ts, open, end))
+                    .iter()
+                    .any(|arm| {
+                        let mut inner = handles.clone();
+                        self.bind(arm.pattern.0, arm.pattern.1, made, &mut inner);
+                        self.makes(arm.body.0, arm.body.1, &inner)
+                    })
+            }
+            "{" => self.block_makes(k + 1, closing(self.ts, k, end) - 1, handles.clone()),
+            _ => self.path_makes(k, end, handles),
+        }
+    }
+
+    fn block_makes(&self, start: usize, end: usize, handles: HashSet<String>) -> bool {
+        let mut handles = handles;
+        let mut last = end;
+        let mut k = start;
+        while k < end {
+            let stop = self.statement(k, end).max(k + 1);
+            if self.text(k) == "let" {
+                self.bind_let(k, stop, false, &mut handles);
+            }
+            if self.text(k) != ";" {
+                last = k;
+            }
+            k = stop;
+        }
+        self.makes(last, end, &handles)
+    }
+
+    /// `makes` for a chain of names, fields and calls, such as `m.open(1)?`.
+    fn path_makes(&self, start: usize, end: usize, handles: &HashSet<String>) -> bool {
+        let mut k = start;
+        let mut made = false;
+        while k < end && self.ts[k].kind == Kind::Ident {
+            let name = self.text(k);
+            let open = k + 1;
+            k = open;
+            if k < end && self.opens(k) && self.text(k) != "[" {
+                k = closing(self.ts, k, end);
+                made = match name {
+                    "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" => made,
+                    "Some" | "Ok" | "Err" => self.makes(open + 1, k - 1, handles),
+                    _ => self.makers.contains(name),
+                };
+            } else {
+                made = handles.contains(name);
+            }
+            while k < end && self.text(k) == "?" {
+                k += 1;
+            }
+            if k < end && self.text(k) == "." {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        made && (k >= end || matches!(self.text(k), ")" | "," | ";" | "else"))
+    }
 }
 
 /// Definitive Stage A `requires_stage2` reason on a single source file.
@@ -2435,6 +2800,63 @@ fn main() {
             )),
             None
         );
+    }
+
+    /// The same bodies as the test of this name in compiler/stage2_req.shiki.
+    #[test]
+    fn callback_borrows_follow_aliases_branches_and_scopes() {
+        const HANDLES: &str = "affine struct Fd { id: Int }\ntype Callback = fn() -> Int\ntype Again = Callback\ntype Count = Int\nfn open(n: Int) -> Fd { Fd { id: n } }\nfn shut(f: Fd) -> Int { f.id }\nfn with(n: Int, local f: fn(Int) -> Int) -> Int { f(n) }\nfn run(local f: Again) -> Int { f() }\nfn plain(local n: Count, f: fn(Int) -> Int) -> Int { f(n) }\n";
+        let reason = |body: &str| {
+            let main = format!("fn main() {{ let c = true\n let fd = open(1)\n{body}\n}}\n");
+            let sources = [("handles", HANDLES.to_owned()), ("main", main)]
+                .map(|(name, text)| (name.to_owned(), text));
+            stage0_only_reason_for_sources(&sources, Guidance::FeaturesOnly)
+        };
+        for body in [
+            "let h = if c { open(1) } else { open(2) }\n with(2, fn(x) { x + h.id })",
+            "let h = if c { fd } else if c { let o = open(2)\n o } else { panic(\"x\") }\n with(2, fn(x) { x + h.id })",
+            "let h = match c { true => open(1), false => { open(2) } }\n with(2, fn(x) { x + h.id })",
+            "let h = { let o = open(2)\n o }\n with(2, fn(x) { x + h.id })",
+            "{ let fd = 42\n with(fd, fn(x) { x }) }\n with(2, fn(x) { x + fd.id })",
+            "match Some(open(2)) { Some(h) => with(2, fn(x) { x + h.id }), None => 0 }",
+            "if let Some(h) = Some(fd) { with(2, fn(x) { x + h.id }) } else { 0 }",
+            "with(2, fn(x) { let y = x\n let fd = y + fd.id\n fd })",
+            "let fd = with(2, fn(x) { x + fd.id })",
+            "with(2, fn(x) { f\"{fd.id}\".len() })",
+            "with(1, fn(y) { with(2, fn(x) { x + fd.id }) })",
+            "run(fn() { fd.id })",
+            "use <- run()\n fd.id",
+        ] {
+            assert_eq!(reason(body), Some(CALLBACK_BORROW), "{body}");
+        }
+        for body in [
+            "let fd = 42\n with(2, fn(x) { x + fd })",
+            "let fd: Int = shut(fd)\n use x <- with(2)\n x + fd",
+            "with(2, fn(x) { let fd = x\n fd })",
+            "let n = if c { shut(open(1)) } else { 0 }\n with(2, fn(x) { x + n })",
+            "let n = match c { true => shut(open(1)), false => 0 }\n with(2, fn(x) { x + n })",
+            "let Fd { id } = fd\n with(2, fn(x) { x + id })",
+            "for fd in 0..<2 { let _ = with(2, fn(x) { x + fd })\n () }",
+            "match 3 { fd => with(2, fn(x) { x + fd }) }",
+            "with(2, fn(x) { match x { fd => fd } })",
+            "let n = fd.id\n run(fn() { n })",
+            "plain(2, fn(x) { x })",
+        ] {
+            assert_eq!(reason(body), None, "{body}");
+        }
+
+        // The alias can come from another module.
+        let imported = |result: &str| {
+            let user = format!(
+                "import types\nfn run(local f: types.Callback) -> Int {{ f() }}\nfn main() {{ let fd = types.open(1)\n let _ = run(fn() {{ {result} }})\n}}\n"
+            );
+            let types = "pub type Callback = fn() -> Int\npub affine struct Fd { id: Int }\npub fn open(n: Int) -> Fd { Fd { id: n } }\n";
+            let sources = [("types", types.to_owned()), ("main", user)]
+                .map(|(name, text)| (name.to_owned(), text));
+            stage0_only_reason_for_sources(&sources, Guidance::Syntax)
+        };
+        assert_eq!(imported("fd.id"), Some(CALLBACK_BORROW));
+        assert_eq!(imported("1"), None);
     }
 
     #[test]

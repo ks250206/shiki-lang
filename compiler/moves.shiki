@@ -28,6 +28,9 @@ pub struct Callee {
   pub sync_direct: Bool,
   pub asynchronous: Bool,
   pub has_receiver: Bool,
+  // A call of a lemma, and an `assert` that calls a ghost function, do not run.
+  pub erased: Bool,
+  pub specification: Bool,
 }
 
 // The affine types of a program, and which of their parameters are stored
@@ -38,6 +41,9 @@ pub struct Rules {
   // Whether the program has anything to check: an affine type or a
   // `local once` callback.
   pub active: Bool,
+  // Whether something must happen exactly once: a linear type or a
+  // `local once` callback.
+  pub strict: Bool,
   pub affine: Set[String],
   // The affine types that must be consumed: those declared `linear`, and
   // those that hold a linear value.
@@ -55,7 +61,7 @@ pub struct Rules {
 
 // A call at `at` whose `callee` must not copy values of its `params`, and
 // must consume those of its `linear` ones.
-pub struct Obligation { pub at: Loc, pub callee: resolve.FnSig, pub params: Array[String], pub linear: Array[String], pub shown: String }
+pub struct Obligation { pub at: Loc, pub callee: resolve.FnSig, pub params: Array[String], pub linear: Array[String], pub values: Array[Ty], pub shown: String }
 
 // `cleanups` and `held` are the numbers of those of `Flow` outside the loop.
 // `broke` holds the moves at each `break`.
@@ -117,6 +123,10 @@ struct Flow {
   cleanups: Array[Cleanup],
   // The first level inside the `defer` being checked.
   within: Int,
+  // Whether a `return` or `?` here leaves a `defer` or `errdefer` block.
+  leaving: Bool,
+  // The first level inside the erased proof being checked.
+  proof: Int,
   // Every binding read, to find what a closure borrows.
   peeked: Set[Int],
   // Linear operands that wait for a later one.
@@ -129,7 +139,7 @@ struct Flow {
 type Step = Result[Flow, Problem]
 
 pub fn none() -> Rules {
-  Rules { active: false, affine: Set.new(), linear: Set.new(), declared: Set.new(), reused: Set.new(), queued: Set.new(), params: Set.new(), linear_params: Set.new(), callees: Map.new(), trait_methods: Map.new() }
+  Rules { active: false, strict: false, affine: Set.new(), linear: Set.new(), declared: Set.new(), reused: Set.new(), queued: Set.new(), params: Set.new(), linear_params: Set.new(), callees: Map.new(), trait_methods: Map.new() }
 }
 
 // What a call of the method `f` with these type arguments asks of its body.
@@ -147,7 +157,7 @@ pub fn obligation(r: Rules, at: Loc, f: resolve.FnSig, values: Array[Ty]) -> Opt
       }
     }
   }
-  if params.is_empty() { None } else { Some(Obligation { at, callee: f, params, linear, shown }) }
+  if params.is_empty() { None } else { Some(Obligation { at, callee: f, params, linear, values: values[0..<f.outer], shown }) }
 }
 
 pub fn parameter(name: String, index: Int) -> String { name + " " + index.to_string() }
@@ -313,7 +323,7 @@ fn trait_method_has_receiver(g: Globals, home: Int, iface: ast.TypeExpr, method_
 fn callee_info(shown: String, f: ast.Function, has_receiver: Bool) -> Callee {
   let is_gen = f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" })
   let params = f.signature.params.iter().map(fn(p: ast.Param) { p.name.text }).collect()
-  Callee { shown, params, local: local_param_indices(f.signature), once: once_indices(f.signature.params), sync_direct: !f.signature.asynchronous && !f.extern_c && !is_gen, asynchronous: f.signature.asynchronous, has_receiver }
+  Callee { shown, params, local: local_param_indices(f.signature), once: once_indices(f.signature.params), sync_direct: !f.signature.asynchronous && !f.extern_c && !is_gen, asynchronous: f.signature.asynchronous, has_receiver, erased: f.is_lemma, specification: resolve.is_ghost(f) }
 }
 
 fn collect_callees(g: Globals) -> (Map[Int, Callee], Map[String, Array[Int]]) {
@@ -339,7 +349,7 @@ fn collect_callees(g: Globals) -> (Map[Int, Callee], Map[String, Array[Int]]) {
       for m in tr.methods {
         let k = resolve.packed(resolve.at(md.file, m.name.span))
         let params = m.params.iter().map(fn(p: ast.Param) { p.name.text }).collect()
-        callees = callees.insert(k, Callee { shown: (md.prefix + tr.name.text).replace("::", ".") + "." + m.name.text, params, local: local_param_indices(m), once: once_indices(m.params), sync_direct: false, asynchronous: m.asynchronous, has_receiver: has_self_param(m.params) })
+        callees = callees.insert(k, Callee { shown: (md.prefix + tr.name.text).replace("::", ".") + "." + m.name.text, params, local: local_param_indices(m), once: once_indices(m.params), sync_direct: false, asynchronous: m.asynchronous, has_receiver: has_self_param(m.params), erased: false, specification: false })
         trait_methods = trait_methods.insert(m.name.text, trait_methods.get(m.name.text).unwrap_or([]).push(k))
       }
       for d in tr.defaults {
@@ -445,7 +455,7 @@ pub fn rules(g: Globals) -> Result[Rules, Problem] {
     if e.source.linear { linear = linear.insert(name) }
   }
   let (callees, trait_methods) = collect_callees(g)
-  let mut out = Rules { active: true, affine, linear, declared: linear, callees, trait_methods, ..none() }
+  let mut out = Rules { active: true, strict: !linear.is_empty() || has_once(g), affine, linear, declared: linear, callees, trait_methods, ..none() }
   // Fields referenced by an `affine struct` invariant must be copyable, so
   // any generic type parameter appearing in those fields is marked reused.
   for (name, r) in g.records.iter() {
@@ -528,6 +538,10 @@ fn declaration(r: Rules, g: Globals, name: String, affine: Bool, reason: String)
 // Every function signature type, which a body need not mention.
 pub fn signature(r: Rules, f: resolve.FnSig) -> Result[Unit, Problem] {
   for i in once_indices(f.function.signature.params) {
+    let name = f.function.signature.params[i].name
+    if name.text == "_" {
+      return Err(resolve.problem("SHK-T016", Loc { file: f.decl.file, start: name.span.start, end: name.span.end }, "a `local once` callback must be called exactly once, so its parameter needs a name instead of `_`"))
+    }
     match f.params.get(i) {
       Some(Ty.TyFn(_, _, row)) if !row.callback => (),
       _ => return Err(resolve.problem("SHK-T016", Loc { file: f.decl.file, start: f.function.signature.params[i].name.span.start, end: f.function.signature.params[i].name.span.end }, "`once` applies to a parameter of a synchronous function type, such as `local once f: fn() -> Int`")),
@@ -554,7 +568,7 @@ pub fn check(r: Rules, g: Globals, sig: resolve.FnSig, types_of: Map[Int, (Loc, 
   let b = Body { generated: affine_invariant, rules: r, g, file: md.file, arena: md.program.arena, types: types_of, defs, generator: !sig.asynchronous && f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" }) }
   let mut s = Flow {
     moved: Set.new(), borrowed: Set.new(), touched: Set.new(), pending: Set.new(), live: true, locals: [], levels: Map.new(), loops: [], closure: 0, lent: 0, guarded: 0, repeated: 0, contract: true, in_invariant: false, deferred: false, closed: Set.new(), yields: 0,
-    owed: Set.new(), callbacks: Set.new(), cleanups: [], within: 0, peeked: Set.new(), held: [], frame: Frame { base: 0, cleanups: 0, held: 0, exits: [] }, awaited: -1,
+    owed: Set.new(), callbacks: Set.new(), cleanups: [], within: 0, leaving: false, proof: 0, peeked: Set.new(), held: [], frame: Frame { base: 0, cleanups: 0, held: 0, exits: [] }, awaited: -1,
   }
   for i in 0..<f.signature.params.len() {
     if b.generator && is_affine(r, sig.params[i]) {
@@ -706,6 +720,9 @@ fn take(b: Body, s: Flow, n: Name, t: Ty, decl: Int, level: Int) -> Step {
   if s.contract {
     return Err(refuse("contracts cannot consume handles", "a contract calls it"))
   }
+  if level < s.proof && s.owed.contains(decl) {
+    return Err(refuse("a lemma call or an `assert` with a ghost function is erased, so it cannot consume '" + n.text + "'", "a lemma call or an `assert` with a ghost function is erased, so the call in it does not run"))
+  }
   if level < s.lent {
     return Err(refuse("a `local` callback can run more than once or never, so it cannot consume '" + n.text + "'; it can borrow it, or the parameter can be declared `local once`", "the callback around this call can run more than once or never"))
   }
@@ -764,7 +781,8 @@ fn unwind(b: Body, s: Flow, p: Path, from: Int, base: Int, how: String) -> Resul
     moved = union(moved, c.uses)
   }
   for decl in s.owed {
-    if s.levels.get(decl).unwrap_or(-1) < base || moved.contains(decl) { continue }
+    // Something owed without a level is never out of the question.
+    if s.levels.get(decl).is_some_and(fn(level: Int) { level < base }) || moved.contains(decl) { continue }
     let when = if how == "" { "when its scope ends" } else { "before " + how }
     let hint = if s.cleanups[from..<s.cleanups.len()].iter().any(fn(c: Cleanup) { c.failing && c.uses.contains(decl) }) { "; `errdefer` runs only for an `Err`" } else { "" }
     let at = if how != "" || hint != "" { p.at } else { declaration_span(b, decl, p.at) }
@@ -790,6 +808,15 @@ fn quit(b: Body, s: Flow, paths: Array[Path], how: String) -> Step {
   Ok(Flow { frame: Frame { exits, ..s.frame }, ..s })
 }
 
+// A cleanup that leaves by itself would replace the exit whose paths `unwind`
+// follows, so the exactly-once rule does not allow it (ADR 0405).
+fn stays(b: Body, s: Flow, at: Span, how: String) -> Result[Unit, Problem] {
+  if s.leaving && s.live && b.rules.strict {
+    return Err(resolve.problem("SHK-T013", resolve.at(b.file, at), how + " cannot leave a `defer` or `errdefer` block in a program with `linear` types or `local once` callbacks, because it would replace the exit that runs the block; handle the failure inside the block"))
+  }
+  Ok(())
+}
+
 // An exit drops the operands that wait for it.
 fn dropped_operand(b: Body, s: Flow, from: Int, at: Span) -> Result[Unit, Problem] {
   if s.held.len() > from {
@@ -798,8 +825,35 @@ fn dropped_operand(b: Body, s: Flow, from: Int, at: Span) -> Result[Unit, Proble
   Ok(())
 }
 
-// The paths of an expression that is not split any further. A value of type
-// `Result` can be `Ok` or `Err` unless it is written as one.
+// Whether a value of `t` can be an `Err`, for which `errdefer` runs. `lower`
+// decides with the same `resolve.failure`.
+fn can_fail(b: Body, t: Ty) -> Bool {
+  match t {
+    // `T` can be a `Result` in an instance.
+    Ty.TyResult(_, _) | Ty.TyParam(_) => true,
+    Ty.TyNamed(q, _) => b.g.enums.get(q).is_some_and(fn(e: resolve.EnumInfo) { resolve.failure(e.tags).is_some() }),
+    _ => false,
+  }
+}
+
+// The variant that the expression `id` of type `t` writes, if it is one.
+fn written(b: Body, id: Int, t: Ty) -> Option[String] {
+  let e = b.arena[id]
+  let n = match e.kind {
+    Syntax.Expr(ExprKind.Call(n)) | Syntax.Expr(ExprKind.Var(n)) => n,
+    // `Status.Good` and `Status.Err(1)`, where a type is no value.
+    Syntax.Expr(ExprKind.Method(n)) | Syntax.Expr(ExprKind.Field(n)) if !b.types.contains_key(key(b, b.arena[e.children[0]].span)) => n,
+    _ => return None,
+  }
+  // Another name for a function or a variable says nothing.
+  if b.rules.callees.contains_key(declared(b, n)) || b.types.contains_key(declared(b, n)) || !constructs(b, t, last_name(n.text)) {
+    return None
+  }
+  Some(last_name(n.text))
+}
+
+// The paths of an expression that is not split any further. A value that can
+// be an `Err` takes both unless it is written as a variant.
 fn leaf(b: Body, s: Flow, id: Int) -> Array[Path] {
   if !s.live {
     return []
@@ -807,15 +861,13 @@ fn leaf(b: Body, s: Flow, id: Int) -> Array[Path] {
   let at = b.arena[id].span
   let plain = Path { moved: s.moved, failing: false, at }
   let failed = Path { moved: s.moved, failing: true, at }
-  match typed(b, at) {
-    Ty.TyResult(_, _) => match b.arena[id].kind {
-      Syntax.Expr(ExprKind.Call(n)) if n.text == "Ok" => [plain],
-      Syntax.Expr(ExprKind.Call(n)) if n.text == "Err" => [failed],
-      _ => [plain, failed],
-    },
-    // `T` can be a `Result` in an instance.
-    Ty.TyParam(_) => [plain, failed],
-    _ => [plain],
+  let t = typed(b, at)
+  if !can_fail(b, t) {
+    return [plain]
+  }
+  match written(b, id, t) {
+    Some(tag) => if resolve.failure([tag]).is_some() { [failed] } else { [plain] },
+    None => [plain, failed],
   }
 }
 
@@ -1175,11 +1227,13 @@ fn exit(b: Body, s: Flow, e: Expr, label: String, breaking: Bool) -> Step {
   for c in e.children { s = expr(b, s, c)? }
   let mut target = s.loops.len() - 1
   if !label.is_empty() {
+    target = -1
     for i in 0..<s.loops.len() {
       if s.loops[i].label == label { target = i }
     }
   }
   if target < 0 || !s.live {
+    if target < 0 { stays(b, s, e.span, if breaking { "`break`" } else { "`continue`" })? }
     return Ok(Flow { live: false, ..s })
   }
   let l = s.loops[target]
@@ -1425,7 +1479,7 @@ fn closure(b: Body, s: Flow, id: Int, contract: Contract) -> Result[(Flow, Set[I
   let level = s.locals.len()
   let kept = contract != Contract.Unknown
   let mut inner = Flow {
-    closure: if kept { s.closure } else { level }, lent: if contract == Contract.Any { level } else { s.lent }, loops: [], deferred: s.deferred && kept, contract: false, peeked: Set.new(), frame: Frame { base: level, cleanups: s.cleanups.len(), held: s.held.len(), exits: [] },
+    closure: if kept { s.closure } else { level }, lent: if contract == Contract.Any { level } else { s.lent }, loops: [], deferred: s.deferred && kept, leaving: false, contract: false, peeked: Set.new(), frame: Frame { base: level, cleanups: s.cleanups.len(), held: s.held.len(), exits: [] },
     ..s
   }
   for i in 0..<names.len() { inner = bind_value(b, inner, names[i], false, params.get(i).unwrap_or(Ty.TyUnit))? }
@@ -1453,17 +1507,51 @@ fn closure(b: Body, s: Flow, id: Int, contract: Contract) -> Result[(Flow, Set[I
   Ok((Flow { moved, touched: done.touched, pending: done.pending, peeked: union(s.peeked, done.peeked), ..after }, borrowed))
 }
 
+fn minus(a: Set[Int], b: Set[Int]) -> Set[Int] {
+  let mut out: Set[Int] = Set.new()
+  for d in a {
+    if !b.contains(d) { out = out.insert(d) }
+  }
+  out
+}
+
+fn conflict(b: Body, s: Flow, decl: Int, at: Span) -> Problem {
+  if s.owed.contains(decl) {
+    return broken(b, s, decl, at, "is consumed by this callback and by another argument of the same call", "it was already called")
+  }
+  fail(b, at, match b.types.get(decl) { Some((_, t)) => t, None => Ty.TyUnit }, "cannot move or assign an affine value in one call with a callback that consumes it")
+}
+
+// No argument can move or assign what an earlier callback consumes later.
+fn undisturbed(b: Body, s: Flow, promises: Array[(Set[Int], Span)]) -> Result[Unit, Problem] {
+  for (uses, at) in promises {
+    for decl in uses {
+      if s.touched.contains(decl) {
+        return Err(conflict(b, s, decl, at))
+      }
+    }
+  }
+  Ok(())
+}
+
 // Evaluate call arguments with direct synchronous `local` non-moving borrows
 // and same-call borrow/consume aliasing rejection (ADR 0401). A closure
-// literal can keep the contract of its parameter (ADR 0405).
+// literal can keep the contract of its parameter (ADR 0405). A callback runs
+// after every argument, so an exit in a later one finds nothing consumed.
 fn call_args(b: Body, s: Flow, callee: Option[Callee], first: Int, ids: Array[Int], receiver_is_dyn: Bool, callee_name: String) -> Step {
   let outer_touched = s.touched
   let waiting = s.held
   let mut cur = Flow { touched: Set.new(), ..s }
+  // What the callbacks consume when the call runs them, after every argument.
+  let mut promises: Array[(Set[Int], Span)] = []
+  let mut touched: Set[Int] = Set.new()
   let mut call_borrows: Array[(Int, Span, Ty)] = []
   let mut held = Ty.TyUnit
   for (i, raw_arg_id) in ids.iter().enumerate() {
     let (label, arg_id) = unwrap_named_arg(b, raw_arg_id)
+    undisturbed(b, cur, promises)?
+    touched = union(touched, cur.touched)
+    cur = Flow { touched: Set.new(), ..cur }
     let p = param_slot(callee, label, first + i)
     let is_local_param = match callee {
       Some(c) => c.local.contains(p),
@@ -1483,7 +1571,9 @@ fn call_args(b: Body, s: Flow, callee: Option[Callee], first: Int, ids: Array[In
       if let Some(vn) = variable(b, arg_id) {
         let decl = declared(b, vn)
         if keeps == Contract.Once && cur.callbacks.contains(decl) {
-          cur = take(b, cur, vn, arg_ty, decl, cur.levels.get(decl).unwrap_or(0))?
+          let next = take(b, cur, vn, arg_ty, decl, cur.levels.get(decl).unwrap_or(0))?
+          promises = promises.push((minus(next.moved, cur.moved), vn.span))
+          cur = Flow { peeked: next.peeked, ..cur }
           continue
         }
         if is_affine(b.rules, arg_ty) && (linear || !cur.deferred) {
@@ -1498,7 +1588,9 @@ fn call_args(b: Body, s: Flow, callee: Option[Callee], first: Int, ids: Array[In
       if is_plain_closure(b, arg_id) {
         let before = cur.yields
         let (next, borrowed) = closure(b, cur, arg_id, keeps)?
-        cur = Flow { yields: before, ..next }
+        let uses = minus(next.moved, cur.moved)
+        promises = promises.push((uses, b.arena[arg_id].span))
+        cur = Flow { yields: before, moved: cur.moved, pending: cur.pending, touched: minus(next.touched, uses), ..next }
         for decl in borrowed {
           call_borrows = call_borrows.push((decl, b.arena[arg_id].span, match b.types.get(decl) { Some((_, t)) => t, None => Ty.TyUnit }))
         }
@@ -1515,6 +1607,16 @@ fn call_args(b: Body, s: Flow, callee: Option[Callee], first: Int, ids: Array[In
         return Err(fail(b, b.arena[arg_id].span, held, "an operand cannot wait for yield, because the iterator can run again"))
       }
       if is_affine(b.rules, arg_ty) { held = arg_ty }
+    }
+  }
+  undisturbed(b, cur, promises)?
+  cur = Flow { touched: union(touched, cur.touched), ..cur }
+  for (uses, at) in promises {
+    for decl in uses {
+      if cur.moved.contains(decl) {
+        return Err(conflict(b, cur, decl, at))
+      }
+      cur = Flow { moved: cur.moved.insert(decl), touched: cur.touched.insert(decl), pending: if cur.deferred && !cur.owed.contains(decl) { cur.pending.insert(decl) } else { cur.pending }, ..cur }
     }
   }
   for (decl, span, ty) in call_borrows {
@@ -1595,7 +1697,7 @@ fn accepts(b: Body, s: Flow, id: Int, callee: Option[Callee], n: Name, receiver:
 // moved from here on. A linear value stays usable until the scope ends, and
 // `unwind` then runs the body once more on each path.
 fn deferred(b: Body, s: Flow, id: Int, failing: Bool, at: Span) -> Step {
-  let done = expr(b, Flow { deferred: true, within: s.locals.len(), loops: [], peeked: Set.new(), ..s }, id)?
+  let done = expr(b, Flow { deferred: true, within: s.locals.len(), leaving: true, loops: [], peeked: Set.new(), ..s }, id)?
   let t = typed(b, b.arena[id].span)
   if is_linear(b.rules, t) {
     return Err(fail(b, b.arena[id].span, t, "this block drops the linear value it ends with"))
@@ -1613,7 +1715,7 @@ fn deferred(b: Body, s: Flow, id: Int, failing: Bool, at: Span) -> Step {
     if done.moved.contains(d) && !s.moved.contains(d) { uses = uses.insert(d) }
   }
   let cleanups = if reads.is_empty() { s.cleanups } else { s.cleanups.push(Cleanup { failing, uses, reads, at }) }
-  Ok(Flow { moved, deferred: s.deferred, within: s.within, loops: s.loops, live: s.live, peeked: union(s.peeked, done.peeked), owed: s.owed, cleanups, ..done })
+  Ok(Flow { moved, deferred: s.deferred, within: s.within, leaving: s.leaving, loops: s.loops, live: s.live, peeked: union(s.peeked, done.peeked), owed: s.owed, cleanups, ..done })
 }
 
 // The variable that a chain of fields reads.
@@ -1656,6 +1758,47 @@ fn chained(b: Body, id: Int) -> Bool {
   }
 }
 
+// `a?.f(x)`. The receiver is evaluated once, and None skips the arguments.
+fn chain(b: Body, s: Flow, id: Int, n: Name, args: Array[Int]) -> Step {
+  let e = b.arena[id]
+  let base = e.children[0]
+  let inner = b.arena[base].children[0]
+  let whole = typed(b, b.arena[inner].span)
+  let receiver = match whole { Ty.TyOption(t) => t, _ => Ty.TyUnit }
+  let dynamic = match receiver { Ty.TyDyn(_) => true, _ => false }
+  let callee = match callee_at(b, n) {
+    Some(c) => Some(c),
+    None => dyn_trait_callee(b, receiver, n),
+  }
+  let takes_self = callee.is_some_and(fn(c: Callee) { c.has_receiver })
+  // `local self` borrows the payload of a variable. A linear one is refused.
+  let borrowed = match variable(b, inner) {
+    Some(v) if takes_self && contract(callee, 0, dynamic) != Contract.Unknown && is_affine(b.rules, whole) && !is_linear(b.rules, whole) => Some(v),
+    _ => None,
+  }
+  let first = match borrowed {
+    Some(v) => read(b, s, v, whole, true)?,
+    None => expr(b, s, base)?,
+  }
+  accepts(b, s, id, callee, n, None, args)?
+  match receiver {
+    Ty.TyOption(t) if n.text == "filter" && is_affine(b.rules, t) => return Err(fail(b, n.span, t, "Option.filter requires a reusable payload")),
+    _ => (),
+  }
+  let done = call_args(b, Flow { touched: Set.new(), ..first }, callee, if takes_self { 1 } else { 0 }, args, dynamic, n.text)?
+  if let Some(v) = borrowed {
+    let decl = declared(b, v)
+    if done.moved.contains(decl) || done.touched.contains(decl) {
+      return Err(fail(b, v.span, whole, "cannot borrow and move or mutate the same affine value in one call"))
+    }
+  }
+  if b.generator && borrowed == None {
+    let _ = all(b, s, e.children)?
+  }
+  if first.live && done.live { agree(b, done, [first.moved, done.moved], e.span, "`?.`")? }
+  Ok(join(Flow { touched: union(first.touched, done.touched), ..done }, first.moved, first.live))
+}
+
 fn expr(b: Body, s: Flow, id: Int) -> Step {
   let e = b.arena[id]
   let c = e.children
@@ -1682,6 +1825,7 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
         }
         Ok(done)
       },
+      Statement.Assert if resolve.erased(b.arena, c[0], fn(n: Name) { callee_at(b, n).is_some_and(fn(f: Callee) { f.specification }) }) => proved(b, s, fn(inner: Flow) { all(b, inner, c) }),
       _ => all(b, s, c),
     },
     Syntax.Expr(k) => k,
@@ -1731,6 +1875,7 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
     },
     ExprKind.Return => {
       let (done, paths) = if c.is_empty() { (s, if s.live { [Path { moved: s.moved, failing: false, at: e.span }] } else { [] }) } else { tail(b, s, c[0])? }
+      stays(b, done, e.span, "`return`")?
       Ok(Flow { live: false, ..quit(b, done, paths, "`return`")? })
     },
     ExprKind.Try => {
@@ -1745,6 +1890,7 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
       if !done.live {
         return Ok(done)
       }
+      stays(b, done, e.span, "`?`")?
       let failing = match t {
         Ty.TyResult(_, _) => true,
         _ => false,
@@ -1759,6 +1905,9 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
     ExprKind.Loop(spec) => repeat(b, s, e, spec, None),
     ExprKind.Method(n) => {
       let args = value_children(b, c[1..<c.len()])
+      if chained(b, c[0]) {
+        return Ok(ended(b, chain(b, s, id, n, args)?, e))
+      }
       let recv_ty_opt = match b.types.get(key(b, b.arena[c[0]].span)) {
         Some((_, t)) => Some(t),
         None => None,
@@ -1780,16 +1929,7 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
       }
       accepts(b, s, id, callee, n, if recv_ty_opt.is_some() { Some(c[0]) } else { None }, args)?
       if recv_ty_opt.is_some() && takes_self {
-        let done = call_args(b, s, callee, 0, [c[0]].concat(args), is_dyn, n.text)?
-        let done = match (b.arena[c[0]].kind, typed(b, e.span)) {
-          (Syntax.Expr(ExprKind.Try), Ty.TyOption(_)) => {
-            let first = expr(b, s, c[0])?
-            if chained(b, c[0]) { agree(b, done, [first.moved, done.moved], e.span, "`?.`")? }
-            join(done, first.moved, first.live)
-          },
-          _ => done,
-        }
-        return Ok(ended(b, done, e))
+        return Ok(ended(b, call_args(b, s, callee, 0, [c[0]].concat(args), is_dyn, n.text)?, e))
       }
       let first = if recv_ty_opt.is_some() { expr(b, s, c[0])? } else { s }
       if n.text == "filter" {
@@ -1804,16 +1944,9 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
       if b.generator {
         let _ = all(b, s, c)?
       }
-      // `a?.f(x)` skips its arguments for None.
-      let done = match (b.arena[c[0]].kind, typed(b, e.span)) {
-        (Syntax.Expr(ExprKind.Try), Ty.TyOption(_)) => {
-          if chained(b, c[0]) { agree(b, done, [first.moved, done.moved], e.span, "`?.`")? }
-          join(done, first.moved, first.live)
-        },
-        _ => done,
-      }
       Ok(ended(b, done, e))
     },
+    ExprKind.Call(n) if callee_at(b, n).is_some_and(fn(f: Callee) { f.erased }) => proved(b, s, fn(inner: Flow) { call_args(b, inner, callee_at(b, n), 0, value_children(b, c), false, n.text) }),
     ExprKind.Call(n) => {
       let args = value_children(b, c)
       let callee = callee_at(b, n)
@@ -1859,6 +1992,16 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
       Ok(ended(b, done, e))
     },
   }
+}
+
+// Expressions that `lower` leaves out, because they only state a proof (ADR
+// 0089). They can read a linear value but not consume it, and an exit in them
+// does not happen.
+fn proved(b: Body, s: Flow, check: fn(Flow) -> Step) -> Step {
+  let level = s.locals.len()
+  let done = check(Flow { proof: level, loops: [], leaving: false, frame: Frame { base: level, cleanups: s.cleanups.len(), held: s.held.len(), exits: [] }, ..s })?
+  // The checker still counts an affine value that a proof names as moved.
+  Ok(close(b, Flow { locals: done.locals, levels: done.levels, closed: done.closed, peeked: union(s.peeked, done.peeked), yields: done.yields, moved: union(s.moved, done.moved), touched: done.touched, pending: done.pending, ..s }, level))
 }
 
 // `n(...)` consumes `n` when it is a `local once` callback.

@@ -75,6 +75,29 @@ fn packed_spans_keep_generated_positions_distinct() {
 pub fn packed(l: Loc) -> Int { span_key(l.file, l.start, l.end) }
 
 pub fn problem(code: String, at: Loc, message: String) -> Problem { Problem { code, at, message, related: None } }
+// The variant of these names whose value runs `errdefer` when a block or
+// function ends with it. ADR 0269 counts every enum that has an `Err`, not
+// only `Result`. `lower` and `moves` both ask here.
+pub fn failure(variants: Array[String]) -> Option[Int] {
+  variants.iter().position(fn(name: String) { name.replace("::", ".").replace("@", ".").split(".").last() == Some("Err") })
+}
+
+pub fn is_ghost(f: ast.Function) -> Bool {
+  f.is_lemma || f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" || a.name.text == "lemma" })
+}
+
+// Whether the clause `id` states a proof that is not run: it has a quantifier
+// or names a function that `proof` accepts. `lower` leaves it out, so `moves`
+// lets it consume nothing.
+pub fn erased(arena: Array[ast.Expr], id: Int, proof: fn(ast.Name) -> Bool) -> Bool {
+  let named = match arena[id].kind {
+    ast.Syntax.Expr(ast.ExprKind.Quantifier(_, _, _)) => return true,
+    ast.Syntax.Expr(ast.ExprKind.Call(n)) | ast.Syntax.Expr(ast.ExprKind.Var(n)) => proof(n),
+    _ => false,
+  }
+  named || arena[id].children.iter().any(fn(child: Int) { erased(arena, child, proof) })
+}
+
 
 pub struct Module {
   pub file: Int,

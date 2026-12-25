@@ -651,7 +651,7 @@ fn main() { let _ = close(some(1).unwrap()); let r = some(2).ok_or("x"); match r
 === n_lin_err_ok | SHK-T013 'ok' could drop a linear value without consuming it; use match
 fn main() { let r: Result[Int, Tok] = Err(mk(1)); let o = r.ok(); let _ = o; () }
 
-=== n_chain | SHK-T013 linear value 'o' is not consumed when its scope ends
+=== n_chain | SHK-T013 `?.` skips the access for None, so use match to consume a linear value
 impl Tok { fn end(self) -> Int { close(self) } }
 fn main() { let o = some(1); let n = o?.end(); let _ = n; () }
 
@@ -793,7 +793,7 @@ fn main() { let r: Result[Int, String] = Err("e"); let _ = f(r); () }
 fn f[T](x: T) -> T { let t = make_tok(1); defer { let _ = close(t) }; x }
 fn main() { let r: Result[Int, String] = Err("e"); let _ = f(r); () }
 
-=== n_cleanup_try | SHK-T013 linear value 't' is not consumed before `?` leaves
+=== n_cleanup_try | SHK-T013 `?` cannot leave a `defer` or `errdefer` block
 fn f() -> Result[Int, String] { let t = make_tok(1); defer { let _ = step(0)?; let _ = close(t) }; Ok(1) }
 fn main() { let _ = f(); () }
 
@@ -909,3 +909,505 @@ trait Gone { fn a(self: Self) -> Int { let n = self.peek(); self.fin() + n }
 impl Gone for Tok { fn peek(local self: Tok) -> Int { self.id }
  fn fin(self: Tok) -> Int { close(self) } }
 fn main() { let _ = make_tok(1).a(); () }
+
+=== PRELUDE
+linear struct Tok { id: Int }
+fn make_tok(n: Int) -> Tok { Tok { id: n } }
+fn close(t: Tok) -> Int { let Tok { id } = t; id }
+fn inspect(local t: Tok) -> Int { t.id }
+fn step(n: Int) -> Result[Int, String] { if n > 0 { Ok(n) } else { Err("bad") } }
+fn some(n: Int) -> Option[Int] { if n > 0 { Some(n) } else { None } }
+fn invoke(local once f: fn() -> Int, n: Int) -> Int { f() + n }
+fn once(local once f: fn() -> Int) -> Int { f() }
+fn two(local once f: fn() -> Int, local once g: fn() -> Int) -> Int { f() + g() }
+fn both(local once f: fn() -> Int, t: Tok) -> Int { f() + close(t) }
+fn peeks(local once f: fn() -> Int, local t: Tok) -> Int { f() + inspect(t) }
+lemma fn note(n: Int) ensures true {}
+@ghost fn positive(n: Int) -> Bool { n > 0 }
+
+=== n_late_try | SHK-T013 linear value 't' is not consumed before `?` leaves
+fn run() -> Result[Int, String] { let t = make_tok(1); Ok(invoke(fn() { close(t) }, step(0)?)) }
+fn main() { let _ = run(); () }
+
+=== n_late_forward_try | SHK-T016 callback 'f' is `local once` and must be called exactly once, but it is not called before `?` leaves
+fn run(local once f: fn() -> Int) -> Result[Int, String] { Ok(invoke(f, step(0)?)) }
+fn main() { let _ = run(fn() { 1 }); () }
+
+=== n_late_return | SHK-T013 linear value 't' is not consumed before `return`
+fn run(c: Bool) -> Int { let t = make_tok(1); invoke(fn() { close(t) }, if c { return 0 } else { 1 }) }
+fn main() { let _ = run(true); () }
+
+=== n_late_break | SHK-T013 linear value 't' is not consumed when its scope ends
+fn main() { let mut t = make_tok(1); loop { let _ = invoke(fn() { close(t) }, if true { break } else { 1 }); t = make_tok(2) }; () }
+
+=== n_late_use | SHK-T013 linear value 't' is not consumed before `?` leaves
+fn place(n: Int, local once f: fn(Int) -> Int, m: Int) -> Int { f(n) + m }
+fn run() -> Result[Int, String] { let t = make_tok(1); let n = { use x <- place(1, _, step(0)?); x + close(t) }; Ok(n) }
+fn main() { let _ = run(); () }
+
+=== p_late_covered | OK
+fn run() -> Result[Int, String] { let t = make_tok(1); errdefer { let _ = close(t) }; Ok(invoke(fn() { close(t) }, step(0)?)) }
+fn main() { let _ = run(); () }
+
+=== p_late_before | OK
+fn run() -> Result[Int, String] { let n = step(1)?; let t = make_tok(1); Ok(invoke(fn() { close(t) }, n)) }
+fn main() { let _ = run(); () }
+
+=== n_late_move | SHK-T013 linear value 't' is consumed by this callback and by another argument of the same call
+fn main() { let t = make_tok(1); let _ = both(fn() { close(t) }, t); () }
+
+=== n_late_call | SHK-T013 linear value 't' is consumed by this callback and by another argument of the same call
+fn main() { let t = make_tok(1); let _ = invoke(fn() { close(t) }, close(t)); () }
+
+=== n_late_borrow | SHK-T013 cannot borrow and move or mutate the same affine value in one call
+fn main() { let t = make_tok(1); let _ = peeks(fn() { close(t) }, t); () }
+
+=== p_late_read | OK
+fn main() { let t = make_tok(1); let _ = invoke(fn() { close(t) }, inspect(t)); () }
+
+=== n_late_twice | SHK-T013 linear value 't' is consumed by this callback and by another argument of the same call
+fn main() { let t = make_tok(1); let _ = two(fn() { close(t) }, fn() { close(t) }); () }
+
+=== n_late_forward_twice | SHK-T016 callback 'f' is `local once` and must be called exactly once, but it was already called
+fn run(local once f: fn() -> Int) -> Int { two(f, f) }
+fn main() { let _ = run(fn() { 1 }); () }
+
+=== n_late_forward_called | SHK-T016 callback 'f' is `local once` and must be called exactly once, but it was already called
+fn run(local once f: fn() -> Int) -> Int { invoke(f, f()) }
+fn main() { let _ = run(fn() { 1 }); () }
+
+=== n_late_method | SHK-T013 linear value 't' is not consumed before `?` leaves
+struct S {}
+impl S { fn go(self: S, local once f: fn() -> Int, n: Int) -> Int { f() + n } }
+fn run() -> Result[Int, String] { let t = make_tok(1); Ok(S {}.go(fn() { close(t) }, step(0)?)) }
+fn main() { let _ = run(); () }
+
+=== n_late_named | SHK-T013 linear value 't' is not consumed before `?` leaves
+fn run() -> Result[Int, String] { let t = make_tok(1); Ok(invoke(f: fn() { close(t) }, n: step(0)?)) }
+fn main() { let _ = run(); () }
+
+=== n_late_arg | SHK-T016 callback 'f' is `local once` and must be called exactly once, but it is not called before `?` leaves
+fn run(local once f: fn(Int) -> Int) -> Result[Int, String] { Ok(f(step(0)?)) }
+fn main() { let _ = run(fn(n) { n }); () }
+
+=== p_late_done_first | OK
+fn add(a: Int, b: Int) -> Int { a + b }
+fn run() -> Result[Int, String] { let t = make_tok(1); Ok(add(invoke(fn() { close(t) }, 1), step(0)?)) }
+fn main() { let _ = run(); () }
+
+=== n_late_borrower | SHK-T013 cannot borrow and move or mutate the same affine value in one call
+fn mixed(local once f: fn() -> Int, local g: fn() -> Int) -> Int { g() + f() }
+fn main() { let t = make_tok(1); let _ = mixed(fn() { close(t) }, fn() { inspect(t) }); () }
+
+=== n_late_nested | SHK-T013 linear value 't' is consumed on only some of the paths through this callback
+fn run(c: Bool) -> Int { let t = make_tok(1); once(fn() { invoke(fn() { close(t) }, if c { return 1 } else { 2 }) }) }
+fn main() { let _ = run(true); () }
+
+=== p_late_affine | OK
+affine struct Fd { n: Int }
+fn eat(f: Fd) -> Int { f.n }
+fn run() -> Result[Int, String] { let h = Fd { n: 1 }; Ok(invoke(fn() { eat(h) }, step(0)?)) }
+fn main() { let _ = run(); () }
+
+=== n_late_affine_after | SHK-T013 value already moved
+affine struct Fd { n: Int }
+fn eat(f: Fd) -> Int { f.n }
+fn main() { let h = Fd { n: 1 }; let _ = invoke(fn() { eat(h) }, 1); let _ = eat(h); () }
+
+=== n_late_affine_twice | SHK-T013 cannot move or assign an affine value in one call with a callback that consumes it
+affine struct Fd { n: Int }
+fn eat(f: Fd) -> Int { f.n }
+fn main() { let h = Fd { n: 1 }; let _ = two(fn() { eat(h) }, fn() { eat(h) }); () }
+
+=== p_late_deferred | OK
+fn main() { let t = make_tok(1); defer { let _ = invoke(fn() { close(t) }, 2) }; () }
+
+=== n_late_deferred_after | SHK-T013 linear value 't' is consumed twice, because the `defer` above already consumes it
+fn main() { let t = make_tok(1); defer { let _ = invoke(fn() { close(t) }, 2) }; let _ = close(t); () }
+
+=== n_chain_method | SHK-T013 `?.` skips the access for None, so use match to consume a linear value
+fn Tok_end(t: Tok) -> Int { close(t) }
+trait End { fn end(self: Self) -> Int }
+impl End for Tok { fn end(self: Tok) -> Int { close(self) } }
+fn main() { let t = make_tok(1); let _ = Some(t)?.end(); let _ = close(t); () }
+
+=== n_chain_inherent | SHK-T013 `?.` skips the access for None, so use match to consume a linear value
+impl Tok { fn end(self: Tok) -> Int { close(self) } }
+fn main() { let t = make_tok(1); let _ = Some(t)?.end(); let _ = close(t); () }
+
+=== n_chain_arg | SHK-T013 linear value 't' is consumed on only some of the paths through `?.`
+struct P { n: Int }
+impl P { fn eat(self: P, t: Tok) -> Int { self.n + close(t) } }
+fn main() { let t = make_tok(1); let _ = Some(P { n: 1 })?.eat(t); () }
+
+=== p_chain_borrow | OK
+struct P { n: Int }
+impl P { fn see(self: P, local t: Tok) -> Int { self.n + inspect(t) } }
+fn main() { let t = make_tok(1); let _ = Some(P { n: 1 })?.see(t); let _ = close(t); () }
+
+=== n_chain_early | SHK-T013 linear value 't' is not consumed before `?` leaves
+struct P { n: Int }
+impl P { fn see(self: P) -> Int { self.n } }
+fn mk(n: Int) -> Option[P] { Some(P { n }) }
+fn run() -> Result[Int, String] { let t = make_tok(1); let _ = mk(step(0)?)?.see(); Ok(close(t)) }
+fn main() { let _ = run(); () }
+
+=== n_chain_callback | SHK-T016 callback 'f' is `local once` and must be called exactly once, but it was already called
+struct P { n: Int }
+impl P { fn see(self: P) -> Int { self.n } }
+fn mk(n: Int) -> Option[P] { Some(P { n }) }
+fn run(local once f: fn() -> Int) -> Int { let _ = mk(f())?.see(); f() }
+fn main() { let _ = run(fn() { 1 }); () }
+
+=== n_chain_nested_chain | SHK-T013 `?.` skips the access for None, so use match to consume a linear value
+affine struct W { v: Tok }
+impl W { fn out(self: W) -> Tok { let W { v } = self; v } }
+impl Tok { fn end(self: Tok) -> Int { close(self) } }
+fn main() { let _ = Some(W { v: make_tok(1) })?.out()?.end(); () }
+
+=== n_chain_field | SHK-T013 `?.` skips the access for None, so use match to consume a linear value
+fn main() { let t = make_tok(1); let _ = Some(t)?.id; () }
+
+=== p_chain_affine_borrow | OK
+affine struct Fd { n: Int }
+impl Fd { fn see(local self: Fd) -> Int { self.n } }
+fn eat(f: Fd) -> Int { f.n }
+fn main() { let h = Some(Fd { n: 1 }); let _ = h?.see(); let _ = h?.see(); match h { Some(f) => { let _ = eat(f) }, None => () } }
+
+=== n_chain_affine_moved | SHK-T013 value already moved
+affine struct Fd { n: Int }
+impl Fd { fn eat(self: Fd) -> Int { self.n } }
+fn main() { let h = Fd { n: 1 }; let _ = Some(h)?.eat(); let _ = h.eat(); () }
+
+=== p_chain_real_try | OK
+impl Tok { fn end(self: Tok) -> Int { close(self) } }
+fn get() -> Option[Tok] { Some(make_tok(1)) }
+fn run() -> Option[Int] { let n = get()?.end(); Some(n) }
+fn main() { let _ = run(); () }
+
+=== n_trait_method_generic | SHK-T013 generic function arguments must be copyable
+struct S {}
+trait Sink { fn discard[T](self: Self, x: T) -> Int }
+impl Sink for S { fn discard[T](self: S, x: T) -> Int { 0 } }
+fn main() { let t = make_tok(1); let _ = S {}.discard(t); () }
+
+=== n_trait_qualified | SHK-T013 generic function arguments must be copyable
+struct S {}
+trait Sink { fn discard[T](self: Self, x: T) -> Int }
+impl Sink for S { fn discard[T](self: S, x: T) -> Int { 0 } }
+fn main() { let t = make_tok(1); let _ = Sink.discard(S {}, t); () }
+
+=== n_trait_abstract | SHK-T013 generic function arguments must be copyable
+trait Sink { fn discard[T](self: Self, x: T) -> Int }
+fn go[S: Sink](s: S) -> Int { let t = make_tok(1); s.discard(t) }
+fn main() { () }
+
+=== n_trait_impl | SHK-T013 W.gone cannot take a linear T, because linear value 'self' is not consumed when its scope ends: W[T] is linear
+affine struct W[T] { v: T }
+trait Gone { fn gone(self: Self) -> Int }
+impl[T] Gone for W[T] { fn gone(self: W[T]) -> Int { 0 } }
+fn main() { let t = make_tok(1); let _ = W { v: t }.gone(); () }
+
+=== n_trait_impl_path | SHK-T013 W.gone cannot take a linear T, because linear value 'self' is not consumed when its scope ends: W[T] is linear
+affine struct W[T] { v: T }
+trait Gone { fn gone(self: Self) -> Int }
+impl[T] Gone for W[T] { fn gone(self: W[T]) -> Int { 0 } }
+fn main() { let t = make_tok(1); let _ = Gone.gone(W { v: t }); () }
+
+=== p_trait_impl_ok | OK
+affine struct W[T] { v: T }
+trait Give[A] { fn give(self: Self) -> A }
+impl[T] Give[T] for W[T] { fn give(self: W[T]) -> T { let W { v } = self; v } }
+fn main() { let t = make_tok(1); let u: Tok = W { v: t }.give(); let _ = close(u); () }
+
+=== n_trait_impl_bound | SHK-T013 W.gone cannot take a linear T, because linear value 'self' is not consumed when its scope ends: W[T] is linear
+affine struct W[T] { v: T }
+affine struct X[T] { w: T }
+trait Gone { fn gone(self: Self) -> Int }
+impl[T] Gone for W[T] { fn gone(self: W[T]) -> Int { 0 } }
+impl[T: Gone] Gone for X[T] { fn gone(self: X[T]) -> Int { let X { w } = self; w.gone() } }
+fn main() { let t = make_tok(1); let _ = X { w: W { v: t } }.gone(); () }
+
+=== n_trait_impl_bound_inherent | SHK-T013 W.gone cannot take a linear T, because linear value 'self' is not consumed when its scope ends: W[T] is linear
+affine struct W[T] { v: T }
+affine struct X[T] { w: T }
+trait Gone { fn gone(self: Self) -> Int }
+impl[T] Gone for W[T] { fn gone(self: W[T]) -> Int { 0 } }
+impl[T: Gone] X[T] { fn away(self: X[T]) -> Int { let X { w } = self; w.gone() } }
+fn main() { let t = make_tok(1); let _ = X { w: W { v: t } }.away(); () }
+
+=== p_trait_impl_bound_ok | OK
+affine struct W[T] { v: T }
+affine struct X[T] { w: T }
+trait Gone { fn gone(self: Self) -> Int }
+impl Gone for Tok { fn gone(self: Tok) -> Int { close(self) } }
+impl[T: Gone] Gone for W[T] { fn gone(self: W[T]) -> Int { let W { v } = self; v.gone() } }
+impl[T: Gone] Gone for X[T] { fn gone(self: X[T]) -> Int { let X { w } = self; w.gone() } }
+fn main() { let t = make_tok(1); let _ = X { w: W { v: t } }.gone(); () }
+
+=== n_trait_default_dispatch | SHK-T013 W.gone cannot take a linear T, because linear value 'self' is not consumed when its scope ends: W[T] is linear
+affine struct W[T] { v: T }
+trait Gone { fn gone(self: Self) -> Int; fn away(self: Self) -> Int { self.gone() } }
+impl[T] Gone for W[T] { fn gone(self: W[T]) -> Int { 0 } }
+fn main() { let t = make_tok(1); let _ = W { v: t }.away(); () }
+
+=== p_trait_unused_method_ok | OK
+affine struct W[T] { v: T }
+trait Gone { fn gone(self: Self) -> Int; fn keep(self: Self) -> Self; fn away(self: Self) -> Self { self.keep() } }
+impl[T] Gone for W[T] { fn gone(self: W[T]) -> Int { 0 }; fn keep(self: W[T]) -> W[T] { self } }
+fn main() { let t = make_tok(1); let W { v } = W { v: t }.away(); let _ = close(v); () }
+
+=== n_trait_affine_generic | SHK-T013 W.twice requires a copyable T
+affine struct Fd { n: Int }
+affine struct W[T] { v: T }
+trait Twice { fn twice(self: Self) -> Int }
+fn eat(f: Fd) -> Int { f.n }
+impl[T] Twice for W[T] { fn twice(self: W[T]) -> Int { let W { v } = self; let a = v; let b = v; 0 } }
+fn main() { let _ = W { v: Fd { n: 1 } }.twice(); () }
+
+=== n_trait_bound_static | SHK-T013 X.away cannot take a linear T, because 'gone' could drop a linear value without consuming it: T is linear
+affine struct W[T] { v: T }
+affine struct X[T] { w: T }
+trait Gone { fn gone(self: Self) -> Int }
+impl[T] Gone for W[T] { fn gone(self: W[T]) -> Int { 0 } }
+impl[T: Gone] X[T] { fn away(self: X[T]) -> Int { let X { w } = self; T.gone(w) } }
+fn main() { let t = make_tok(1); let _ = X { w: W { v: t } }.away(); () }
+
+=== n_trait_display | SHK-T013 'to_string' could drop a linear value without consuming it; use match
+affine struct W[T] { v: T }
+impl[T] Display for W[T] { fn to_string(self: W[T]) -> String { "x" } }
+fn main() { let _ = W { v: make_tok(1) }.to_string(); () }
+
+=== n_trait_display_f | SHK-T013 '@interpolate' could drop a linear value without consuming it
+affine struct W[T] { v: T }
+impl[T] Display for W[T] { fn to_string(self: W[T]) -> String { "x" } }
+fn main() { let w = W { v: make_tok(1) }; let s = f"{w}"; () }
+
+=== n_trait_display_print | SHK-T013 'println' could drop a linear value without consuming it
+affine struct W[T] { v: T }
+impl[T] Display for W[T] { fn to_string(self: W[T]) -> String { "x" } }
+fn main() effects { Console } { println(W { v: make_tok(1) }) }
+
+=== n_trait_add | SHK-T013 this operation would drop a linear value without consuming it
+affine struct W[T] { v: T }
+impl[T] Add for W[T] { fn add(self: W[T], other: W[T]) -> W[T] { self } }
+fn main() { let W { v } = W { v: make_tok(1) } + W { v: make_tok(2) }; let _ = close(v); () }
+
+=== n_trait_eq | SHK-T013 this operation would drop a linear value without consuming it
+affine struct W[T] { v: T }
+impl[T] Eq for W[T] { fn eq(self: W[T], other: W[T]) -> Bool { true } }
+fn main() { let _ = W { v: make_tok(1) } == W { v: make_tok(2) }; () }
+
+=== n_trait_value | SHK-T013 W.gone cannot take a linear T, because linear value 'self' is not consumed when its scope ends: W[T] is linear
+affine struct W[T] { v: T }
+trait Gone { fn gone(self: Self) -> Int }
+impl[T] Gone for W[T] { fn gone(self: W[T]) -> Int { 0 } }
+fn ap(f: fn(W[Tok]) -> Int) -> Int { f(W { v: make_tok(1) }) }
+fn main() { let _ = ap(fn(w) { Gone.gone(w) }); () }
+
+=== n_trait_option_owner | SHK-T013 Option.gone cannot take a linear T, because linear value 'self' is not consumed when its scope ends: Option[T] is linear
+trait Gone { fn gone(self: Self) -> Int }
+impl[T] Gone for Option[T] { fn gone(self: Option[T]) -> Int { 0 } }
+fn main() { let _ = Some(make_tok(1)).gone(); () }
+
+=== n_trait_super | SHK-T013 W.gone cannot take a linear T, because linear value 'self' is not consumed when its scope ends: W[T] is linear
+affine struct W[T] { v: T }
+affine struct X[T] { w: T }
+trait Gone { fn gone(self: Self) -> Int }
+trait More: Gone { fn more(self: Self) -> Int }
+impl[T] Gone for W[T] { fn gone(self: W[T]) -> Int { 0 } }
+impl[T] More for W[T] { fn more(self: W[T]) -> Int { self.gone() } }
+impl[T: More] X[T] { fn away(self: X[T]) -> Int { let X { w } = self; w.gone() } }
+fn main() { let _ = X { w: W { v: make_tok(1) } }.away(); () }
+
+=== p_trait_recursive | OK
+affine struct W[T] { v: T }
+trait Gone { fn gone(self: Self) -> Int }
+impl Gone for Tok { fn gone(self: Tok) -> Int { close(self) } }
+impl[T: Gone] Gone for W[T] { fn gone(self: W[T]) -> Int { let W { v } = self; if true { v.gone() } else { W { v: v }.gone() } } }
+fn main() { let _ = W { v: make_tok(1) }.gone(); () }
+
+=== n_trait_growing | SHK-T013 W.gone cannot take a linear T, because linear value 'self' is not consumed when its scope ends: W[T] is linear
+affine struct W[T] { v: T }
+trait Gone { fn gone(self: Self, n: Int) -> Int }
+impl[T] Gone for W[T] { fn gone(self: W[T], n: Int) -> Int { if n > 0 { W { v: self }.gone(n - 1) } else { 0 } } }
+fn main() { let _ = W { v: make_tok(1) }.gone(3); () }
+
+=== p_trait_growing_ok | OK
+affine struct W[T] { v: T }
+trait Gone { fn gone(self: Self, n: Int) -> Self }
+impl[T] Gone for W[T] { fn gone(self: W[T], n: Int) -> W[T] { if n > 0 { let W { v } = W { v: self }.gone(n - 1); v } else { self } } }
+fn main() { let W { v } = W { v: make_tok(1) }.gone(3); let _ = close(v); () }
+
+=== n_once_unnamed | SHK-T016 a `local once` callback must be called exactly once, so its parameter needs a name instead of `_`
+fn ignore(local once _: fn() -> Int) -> Int { 0 }
+fn main() { let t = make_tok(1); let _ = ignore(fn() { close(t) }); () }
+
+=== n_erased_lemma | SHK-T013 a lemma call or an `assert` with a ghost function is erased, so it cannot consume 't'
+fn main() { let t = make_tok(1); note(close(t)); () }
+
+=== n_erased_lemma_callback | SHK-T016 callback 'f' is `local once` and must be called exactly once, but a lemma call or an `assert` with a ghost function is erased, so the call in it does not run
+fn run(local once f: fn() -> Int) -> Int { note(f()); 0 }
+fn main() { let _ = run(fn() { 1 }); () }
+
+=== n_erased_assert | SHK-T013 a lemma call or an `assert` with a ghost function is erased, so it cannot consume 't'
+fn main() { let t = make_tok(1); assert positive(close(t)); () }
+
+=== n_erased_assert_part | SHK-T013 a lemma call or an `assert` with a ghost function is erased, so it cannot consume 't'
+fn main() { let t = make_tok(1); assert 1 == 1 && positive(close(t)); () }
+
+=== p_erased_assert_plain | OK
+fn main() { let t = make_tok(1); assert close(t) == 1; () }
+
+=== p_erased_read | OK
+fn main() { let t = make_tok(1); note(t.id); assert positive(t.id); let _ = close(t); () }
+
+=== n_erased_exit | SHK-T013 linear value 't' is not consumed when its scope ends
+fn run() -> Int { let t = make_tok(1); note({ return 1 }); 0 }
+fn main() { let _ = run(); () }
+
+=== n_erased_panic | SHK-T013 linear value 't' is not consumed when its scope ends
+fn run() -> Int { let t = make_tok(1); note(panic("x")); 0 }
+fn main() { let _ = run(); () }
+
+=== n_erased_twice | SHK-T013 a lemma call or an `assert` with a ghost function is erased, so it cannot consume 't'
+fn main() { let t = make_tok(1); note(close(t)); let _ = close(t); () }
+
+=== n_erased_forall | SHK-T013 a lemma call or an `assert` with a ghost function is erased, so it cannot consume 't'
+fn main() { let t = make_tok(1); assert forall i: Int :: i == i && close(t) == 1; () }
+
+=== n_erased_nested_call | SHK-T013 a lemma call or an `assert` with a ghost function is erased, so it cannot consume 't'
+fn main() { let t = make_tok(1); note(invoke(fn() { close(t) }, 2)); () }
+
+=== p_erased_inner_value | OK
+fn main() { note({ let t = make_tok(1); close(t) }); () }
+
+=== n_erased_lemma_param | SHK-T013 linear value 't' is not consumed when its scope ends
+lemma fn about(t: Tok) ensures true {}
+fn main() { let t = make_tok(1); about(t); () }
+
+=== p_erased_lemma_local | OK
+lemma fn about(local t: Tok) ensures true {}
+fn main() { let t = make_tok(1); about(t); let _ = close(t); () }
+
+=== n_err_enum_tail | SHK-T013 linear value 't' is already consumed when the `errdefer` uses it; the value here can be an `Err`, for which `errdefer` runs
+enum Status { Good, Err(Int) }
+fn run(s: Status) -> Status { let t = make_tok(1); errdefer { let _ = close(t) }; let _ = close(t); s }
+fn main() { let _ = run(Status.Good); () }
+
+=== n_err_enum_return | SHK-T013 linear value 't' is already consumed when the `errdefer` uses it
+enum Status { Good, Err(Int) }
+fn run(s: Status) -> Status { let t = make_tok(1); errdefer { let _ = close(t) }; let _ = close(t); return s }
+fn main() { let _ = run(Status.Good); () }
+
+=== n_err_enum_err | SHK-T013 linear value 't' is already consumed when the `errdefer` uses it; the value here can be an `Err`, for which `errdefer` runs
+enum Status { Good, Err(Int) }
+fn run() -> Status { let t = make_tok(1); errdefer { let _ = close(t) }; let _ = close(t); Status.Err(1) }
+fn main() { let _ = run(); () }
+
+=== p_err_enum_err_covered | OK
+enum Status { Good, Err(Int) }
+fn run(c: Bool) -> Status { let t = make_tok(1); errdefer { let _ = close(t) }; if c { return Status.Err(1) }; let _ = close(t); Status.Good }
+fn main() { let _ = run(true); () }
+
+=== p_err_enum_plain_enum | OK
+enum Status { Good, Bad(Int) }
+fn run(s: Status) -> Status { let t = make_tok(1); errdefer { let _ = close(t) }; let _ = close(t); s }
+fn main() { let _ = run(Status.Good); () }
+
+=== p_err_enum_shorthand | OK
+enum Status { Good, Err(Int) }
+fn run(c: Bool) -> Status { let t = make_tok(1); errdefer { let _ = close(t) }; if c { return .Err(1) }; let _ = close(t); .Good }
+fn main() { let _ = run(true); () }
+
+=== n_err_enum_block | SHK-T013 linear value 't' is already consumed when the `errdefer` uses it; the value here can be an `Err`, for which `errdefer` runs
+enum Status { Good, Err(Int) }
+fn run(s: Status) -> Int { let r = { let t = make_tok(1); errdefer { let _ = close(t) }; let _ = close(t); s }; match r { Status.Good => 0, Status.Err(n) => n } }
+fn main() { let _ = run(Status.Good); () }
+
+=== n_err_enum_function | SHK-T013 linear value 't' is already consumed when the `errdefer` uses it; the value here can be an `Err`, for which `errdefer` runs
+enum Status { Good, Err(Int) }
+fn mk(n: Int) -> Status { if n > 0 { Status.Good } else { Status.Err(n) } }
+fn run() -> Status { let t = make_tok(1); errdefer { let _ = close(t) }; let _ = close(t); mk(0) }
+fn main() { let _ = run(); () }
+
+=== n_err_enum_generic_enum | SHK-T013 linear value 't' is already consumed when the `errdefer` uses it; the value here can be an `Err`, for which `errdefer` runs
+enum R[T] { Good(T), Err(Int) }
+fn run(r: R[Int]) -> R[Int] { let t = make_tok(1); errdefer { let _ = close(t) }; let _ = close(t); r }
+fn main() { let _ = run(R.Good(1)); () }
+
+=== p_err_enum_generic_good | OK
+enum R[T] { Good(T), Err(Int) }
+fn run() -> R[Int] { let t = make_tok(1); errdefer { let _ = close(t) }; R.Good(close(t)) }
+fn main() { let _ = run(); () }
+
+=== n_err_enum_payload | SHK-T013 linear value 't' is not consumed when its scope ends; `errdefer` runs only for an `Err`
+enum R { Good(Int), Err(Int) }
+fn run() -> R { let t = make_tok(1); errdefer { let _ = close(t) }; R.Good(1) }
+fn main() { let _ = run(); () }
+
+=== n_err_enum_record | SHK-T013 linear value 't' is already consumed when the `errdefer` uses it; the value here can be an `Err`, for which `errdefer` runs
+enum R { Good, Err { code: Int } }
+fn run() -> R { let t = make_tok(1); errdefer { let _ = close(t) }; let _ = close(t); R.Err { code: 1 } }
+fn main() { let _ = run(); () }
+
+=== n_cleanup_exit_defer_try | SHK-T013 `?` cannot leave a `defer` or `errdefer` block in a program with `linear` types or `local once` callbacks, because it would replace the exit that runs the block; handle the failure inside the block
+fn run() -> Result[Int, String] { let t = make_tok(1); errdefer { let _ = close(t) }; defer { let _ = step(0)? }; Ok(close(t)) }
+fn main() { let _ = run(); () }
+
+=== n_cleanup_exit_errdefer_return | SHK-T013 `return` cannot leave a `defer` or `errdefer` block in a program with `linear` types or `local once` callbacks, because it would replace the exit that runs the block; handle the failure inside the block
+fn run() -> Result[Int, String] { let t = make_tok(1); defer { let _ = close(t) }; errdefer { return Ok(1) }; step(0) }
+fn main() { let _ = run(); () }
+
+=== n_cleanup_exit_replaced | SHK-T013 `return` cannot leave a `defer` or `errdefer` block in a program with `linear` types or `local once` callbacks, because it would replace the exit that runs the block; handle the failure inside the block
+fn run() -> Result[Tok, String] { defer { return Err("x") }; Ok(make_tok(1)) }
+fn main() { match run() { Ok(t) => { let _ = close(t) }, Err(_) => () } }
+
+=== p_cleanup_exit_inner_loop | OK
+fn main() { let t = make_tok(1); defer { for i in 0..<3 { if i == 1 { break }; if i == 0 { continue } }; let _ = close(t) }; () }
+
+=== p_cleanup_exit_inner_closure | OK
+fn run(f: fn(Int) -> Int) -> Int { f(1) }
+fn main() { let t = make_tok(1); defer { let _ = run(fn(n) { if n > 0 { return 1 }; 2 }); let _ = close(t) }; () }
+
+=== n_cleanup_exit_nested_defer | SHK-T013 `return` cannot leave a `defer` or `errdefer` block in a program with `linear` types or `local once` callbacks, because it would replace the exit that runs the block; handle the failure inside the block
+fn run() -> Int { let t = make_tok(1); defer { defer { return 1 }; let _ = close(t) }; 2 }
+fn main() { let _ = run(); () }
+
+=== n_cleanup_exit_if | SHK-T013 `return` cannot leave a `defer` or `errdefer` block in a program with `linear` types or `local once` callbacks, because it would replace the exit that runs the block; handle the failure inside the block
+fn run(c: Bool) -> Int { let t = make_tok(1); defer { if c { return 1 }; let _ = close(t) }; 2 }
+fn main() { let _ = run(true); () }
+
+=== n_cleanup_exit_option | SHK-T013 `?` cannot leave a `defer` or `errdefer` block in a program with `linear` types or `local once` callbacks, because it would replace the exit that runs the block; handle the failure inside the block
+fn run() -> Option[Int] { let t = make_tok(1); defer { let _ = some(0)?; let _ = close(t) }; Some(2) }
+fn main() { let _ = run(); () }
+
+=== p_cleanup_exit_callback | OK
+fn run() -> Int { let t = make_tok(1); defer { let _ = once(fn() { if true { return 1 }; 2 }); let _ = close(t) }; 2 }
+fn main() { let _ = run(); () }
+
+=== n_capture_direct | SHK-T016 a value borrowed from local 'f' cannot be returned from 'leak': a local value must not outlive the call
+fn leak(local f: fn() -> Int) -> fn() -> Int { fn() { f() } }
+fn main() { () }
+
+=== n_capture_forward | SHK-T016 a value borrowed from local 'f' is passed to parameter 'f' of 'keep', which is not local; declare it `local f`
+fn keep(f: fn() -> Int) -> Int { f() }
+fn leak(local f: fn() -> Int) -> Int { keep(fn() { f() }) }
+fn main() { () }
+
+=== n_capture_nested | SHK-T016 a value borrowed from local 'f' cannot be returned from 'leak': a local value must not outlive the call
+fn leak(local f: fn() -> Int) -> fn() -> Int { fn() { let g = fn() { f() }; g() } }
+fn main() { () }
+
+=== n_capture_nested_direct | SHK-T016 a value borrowed from local 'f' cannot be returned from 'leak': a local value must not outlive the call
+fn leak(local f: fn() -> Int) -> fn() -> Int { fn() { once(fn() { f() }) } }
+fn main() { () }
+
+=== p_capture_local_ok | OK
+fn run(local g: fn() -> Int) -> Int { g() }
+fn fine(local f: fn() -> Int) -> Int { run(fn() { f() }) + run(f) }
+fn main() { let _ = fine(fn() { 1 }); () }
+
+=== p_capture_called_ok | OK
+fn fine(local f: fn() -> Int) -> Int { let g = fn() { f() }; g() }
+fn main() { let _ = fine(fn() { 1 }); () }

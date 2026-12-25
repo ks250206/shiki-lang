@@ -1097,8 +1097,19 @@ fn check_clauses(cx: Context, initial: State, k: Clauses) -> Result[State, Probl
   Ok(State { current: again + 1, locals: s.locals, ..end })
 }
 
+// The variant of `ty` for which `errdefer` runs.
+fn failure(cx: Context, ty: Ty) -> Option[Int] {
+  match ty {
+    Ty.Adt(index, _) => match cx.p.table.items[index].shape {
+      ir.Shape.Enum(vs) => resolve.failure(vs.iter().map(fn(v: ir.Variant) { v.item.name }).collect()),
+      _ => None,
+    },
+    _ => None,
+  }
+}
+
 fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, scope: ir.Span, value: Int, ty: Ty) -> Result[State, Problem] {
-  let tag = variant(cx, ty, "Err")
+  let tag = failure(cx, ty)
   if tag.is_none() || !initial.cleanups[depth..<initial.cleanups.len()].iter().any(fn(c: (Int, Bool, Int)) { c.1 }) {
     return unwind(cx, initial, depth, false, scope)
   }
@@ -7340,6 +7351,11 @@ fn lift(cx: Context, s: State, id: Int, target: mono.Target) -> Out {
     for i in free(cx, s, id, []) {
       let l = s.locals[i]
       let span = match cx.p.spans.get(l.key) { Some(span) => span, None => return Err(hir.reject(at, "capture")) }
+      // The environment would share the value with its owner, and both would
+      // drop it when the closure passes it on (ADR 0405).
+      if owners.holds(cx.p, l.ty) {
+        return Err(hir.reject(at, "closure that captures a value with a WIT resource; pass the value as an argument"))
+      }
       captures = captures.push((l.key, l.ty, span))
       values = values.push(l.value)
     }
@@ -11065,6 +11081,45 @@ fn local_borrow_of_resource_owner_preserves_single_drop() {
     }
   }
   assert saw_inspect && saw_forward && saw_run && saw_fn_item && saw_make_dyn
+}
+
+// A closure cannot share an owner with its environment, whether it consumes
+// the value or borrows it. Passing the value keeps one drop on every path.
+@test
+fn captured_resource_owner_is_refused_and_a_passed_one_drops_once() {
+  let declarations = "struct ResRef { id: Int }\naffine struct Res { handle: ResRef }\nfn drop_res(r: Res) {}\nfn take(r: Res) -> Int { r.handle.id }\nfn inspect(local r: Res) -> Int { r.handle.id }\nfn once(local once f: fn() -> Int) -> Int { f() }\nfn many(local f: fn() -> Int) -> Int { f() }\nfn give(r: Res, local f: fn(Res) -> Int) -> Int { f(r) }\n"
+  let lowered = fn(body: String) {
+    let checked = check.check_package([("@", declarations + "fn run() -> Int {\n  let r = Res { handle: ResRef { id: 7 } }\n  " + body + "\n}\nfn main() { let _ = run() }\n")]).unwrap()
+    let base = hir.selected(checked, features.native()).unwrap()
+    let drop_idx = base.by_name.get("drop_res").unwrap()
+    core(hir.own(base, [hir.Resource { defined: false, module_name: "@", name: "res", owner: "Res", reference: "ResRef", drop: drop_idx }]))
+  }
+  for body in ["once(fn() { take(r) })", "{ use <- once()\n take(r) }", "many(fn() { inspect(r) })", "once(fn() { once(fn() { take(r) }) })"] {
+    match lowered(body) {
+      Ok(_) => panic("captured: " + body),
+      Err(d) => {
+        assert d.code == "SHK-B001"
+        assert d.message.contains("closure that captures a value with a WIT resource")
+      },
+    }
+  }
+  let prog = lowered("give(r, fn(x) { take(x) })").unwrap()
+  assert verify.verify(prog).is_empty()
+  let drop_id = prog.functions.iter().position(fn(f: ir.Function) { f.signature.item.name == "drop_res" }).unwrap()
+  let mut drops: Array[(String, Int)] = []
+  for f in prog.functions {
+    let mut n = 0
+    for b in f.blocks {
+      for i in b.instructions {
+        if let Op.Call(ir.Callee.Direct(callee), _, _) = i.op {
+          if callee == drop_id { n += 1 }
+        }
+      }
+    }
+    if n > 0 { drops = drops.push((f.signature.item.name, n)) }
+  }
+  // Only `take`, the last owner, drops the value.
+  assert drops == [("take", 1)]
 }
 
 pub fn package(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {
