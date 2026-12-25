@@ -49,8 +49,8 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
   - **`local.shiki`（`SHK-T016`）**:
     - `may_borrow` が `r.source.affine` および `en.source.affine` を `true` として追跡し、借用されたアフィン値（およびそれを包む値）の返却・非 `local` 引数への受け渡し・非 `local` 変数への格納・エフェクト/クロージャ経由の脱出を拒否する。
   - **`verify.shiki` / Core IR（`ViolationKind.LocalEscape`）**:
-    - `ir.Adt` に `pub affine: Bool` を持たせ（`shiki-core v1` の省略可能な `affine` 接尾辞として往復可能、非アフィン ADT の既存テキスト形式および `core_bin` / `core_json` ワイヤ形式は完全互換）、`shapes.shiki` で構造体・列挙型の `affine` 属性を伝達する。
-    - `verify.shiki` の `borrow_summary` が `adt.affine` を初期種として不動点伝播することで、`affine struct Session { id: Int }` のような構造体に対しても Core 検証器が `LocalEscape` を強制する。
+    - `ir.Adt` に `pub affine: Bool` を持たせ、`shapes.shiki` で構造体・列挙型の `affine` 属性を伝達する。`shiki-core v1` テキスト形式（省略可能な末尾 `affine` 接尾辞）および `core_json`（`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`）は非アフィン ADT について後方互換であり、Stage 2 と Rust CLI 間で同期される `core_bin` ワイヤ形式（`compiler/core_bin.shiki` / `crates/shiki-cli/src/core_bin.rs`）は各 `ir::Adt` 末尾に 1 バイトの `flag(x.affine)` フィールドを追加する。
+    - `verify.shiki` の `borrow_summary` および Rust Core 検証器 `crates/shiki-interpreter/src/ir/seq.rs` の `Borrows::new` が `adt.affine` を初期種として不動点伝播し、さらに双方の `local_escapes` が `component.cell.set` の格納先オペランドを脱出シンクとして検査することで、`affine struct Session { id: Int }` を含む構造体に対しても Core 検証器が `LocalEscape` を強制する。
     - `shapes.shiki` で WasmGC / JS Core を含む全ターゲットへのアフィン構造体降格を許可しつつ、`wasmgc.shiki` の `check_messages` が `(!wasi && p.adts[a].affine)` を維持することで既存の `wasm-gc` チャネル送信制限との後方互換を保つ。
 
 ### 3. Stage 2 発出 `Result` 破棄 lint（`SHK-W011`）とツールチェーン境界

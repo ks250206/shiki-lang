@@ -1401,4 +1401,64 @@ fn main() effects { Console } {
     );
     assert_eq!(String::from_utf8_lossy(&cross_out.stdout), "42\n");
     assert_direct_stage2_core_trace(&cross_trace, "cross_stage_b", "run", "interpreter");
+
+    // Round 2 Fix 1: Stage B dependency-package `local` affine borrow detection.
+    // `dep/src/lib.shiki` imports package-local `helper` (`dep.helper.Handle`) and
+    // declares `pub fn peek(local h: helper.Handle) -> Int`. Stage B MUST classify
+    // the package as `requires_stage2` (`local affine borrow`), so `--pipeline legacy`
+    // refuses with SHK-B001 while direct Stage 2 Core executes cleanly.
+    let dep_root = dir.path().join("dep_pkg_stage_b");
+    let dep_dir = dep_root.join("dep");
+    let app_dir = dep_root.join("app");
+    fs::create_dir_all(dep_dir.join("src")).unwrap();
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::write(
+        dep_dir.join("shiki.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_dir.join("src/helper.shiki"),
+        "module helper\npub affine struct Handle { pub id: Int }\npub fn open(id: Int) -> Handle { Handle { id } }\npub fn close(h: Handle) -> Int { h.id }\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_dir.join("src/lib.shiki"),
+        "module lib\nimport helper\npub fn make(id: Int) -> helper.Handle { helper.open(id) }\npub fn peek(local h: helper.Handle) -> Int { h.id }\npub fn finish(h: helper.Handle) -> Int { helper.close(h) }\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("shiki.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src/main.shiki"),
+        "import dep\nfn main() effects { Console } {\n  let h = dep.make(21)\n  println(dep.peek(h) + dep.finish(h))\n}\n",
+    )
+    .unwrap();
+    let dep_trace = dep_root.join("trace_dep.jsonl");
+    let dep_run = shiki_cmd(&app_dir, stage.as_deref())
+        .env("SHIKI_PIPELINE_TRACE", &dep_trace)
+        .args(["run", "."])
+        .output()
+        .unwrap();
+    assert!(
+        dep_run.status.success(),
+        "dependency-package local affine borrow run failed:\n{}",
+        String::from_utf8_lossy(&dep_run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&dep_run.stdout), "42\n");
+    assert_direct_stage2_core_trace(&dep_trace, "dep_pkg_stage_b", "run", "interpreter");
+
+    let dep_legacy = run_stage2(&app_dir, &stage, &["run", "--pipeline", "legacy", "."]);
+    assert!(
+        !dep_legacy.status.success(),
+        "dependency-package local affine borrow must fail on --pipeline legacy"
+    );
+    let dep_legacy_err = String::from_utf8_lossy(&dep_legacy.stderr);
+    assert!(
+        dep_legacy_err.contains("SHK-B001") && dep_legacy_err.contains("local affine borrow"),
+        "expected SHK-B001 local affine borrow on dep --pipeline legacy, got:\n{dep_legacy_err}"
+    );
 }

@@ -7236,11 +7236,17 @@ fn direct_local_call_params(cx: Context, k: ExprKind, c: Array[Int], at: ir.Span
 }
 
 // Lower a call argument at a direct synchronous `local` parameter position
-// without consuming a local variable's ownership flag. Returns `(state, value, borrowed_var)`.
+// without consuming a local variable's ownership flag. Only bypass `expr` when
+// the local owns a resource and carries no recorded coercion (so coercions
+// such as `Point -> dyn Display` still run). Returns `(state, value, borrowed_var)`.
 fn lower_local_arg(cx: Context, s: State, child: Int) -> Result[(State, Int, Bool), Problem] {
   if let Syntax.Expr(ExprKind.Var(vn)) = cx.arena[child].kind {
-    if let Ok(idx) = lookup(cx, s, vn) {
-      return Ok((s, s.locals[idx].value, true))
+    if !cx.p.coercions.contains_key(hir.key(site(cx, child))) {
+      if let Ok(idx) = lookup(cx, s, vn) {
+        if owners.holds(cx.p, s.locals[idx].ty) {
+          return Ok((s, s.locals[idx].value, true))
+        }
+      }
     }
   }
   let (next, v) = expr(cx, s, child)?
@@ -7386,9 +7392,24 @@ fn lifted(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) -> Result[
   }
   let output = match raw_fn { types.Ty.TyFn(_, r, _) => r, _ => cx.output }
   let child = Context { result, output, posts: [], co: None, row, ..cx }
-  // The wrapper of a function item only passes its arguments on.
+  // A lambda adopts all its parameters. A `<function item>` wrapper passes
+  // non-local parameters on to the callee, but must adopt any argument bound
+  // to an `is_local` callee parameter (since indirect calls move the resource
+  // out of the caller while the callee does not adopt `is_local` parameters).
   if lambda && owners.any(cx.p) {
     for i in 0..<inputs.len() { s = owners.adopt(cx.p, s, i, params[i + 1].item.name, params[i + 1].item.span) }
+  } else if !lambda && owners.any(cx.p) {
+    if let mono.Target.Function(f) = info.target {
+      let job = s.jobs.items[f]
+      if job.source >= 0 && job.lifted.is_none() {
+        let flags = proto_local_flags(cx.p.functions[job.source].function.signature.params)
+        for i in 0..<inputs.len() {
+          if i < flags.len() && flags[i] {
+            s = owners.adopt(cx.p, s, i, params[i + 1].item.name, params[i + 1].item.span)
+          }
+        }
+      }
+    }
   }
   let (next, v) = match info.target {
     mono.Target.Operation(op) => emit(child, s, at, result, Op.Perform(op, args))?,
@@ -10990,7 +11011,7 @@ fn uses_trace(functions: Array[ir.Function], trace: Int) -> Bool {
 
 @test
 fn local_borrow_of_resource_owner_preserves_single_drop() {
-  let src = "struct ResRef { id: Int }\naffine struct Res { handle: ResRef }\nfn drop_res(r: Res) {}\nfn inspect(local r: Res) -> Int { r.handle.id }\nfn forward(local r: Res) -> Int { inspect(r) + inspect(r) }\nfn run(flag: Bool) -> Int {\n  let r = Res { handle: ResRef { id: 7 } }\n  let a = inspect(r)\n  let b = forward(r)\n  if flag { return a }\n  let c = inspect(Res { handle: ResRef { id: 9 } })\n  a + b + c\n}\nfn main() { let _ = run(false) }\n"
+  let src = "struct ResRef { id: Int }\naffine struct Res { handle: ResRef }\nstruct Point { x: Int }\ntrait Showable { fn label(self: Self) -> Int }\nimpl Showable for Point { fn label(self: Point) -> Int { self.x } }\nfn show(local v: dyn Showable) -> Int { let _ = v\n 1 }\nfn drop_res(r: Res) {}\nfn inspect(local r: Res) -> Int { r.handle.id }\nfn forward(local r: Res) -> Int { inspect(r) + inspect(r) }\nfn run(flag: Bool) -> Int {\n  let p = Point { x: 3 }\n  let s = show(p)\n  let r = Res { handle: ResRef { id: 7 } }\n  let a = inspect(r)\n  let b = forward(r)\n  if flag { return a + s }\n  let c = inspect(Res { handle: ResRef { id: 9 } })\n  let f = inspect\n  let d = f(Res { handle: ResRef { id: 11 } })\n  a + b + c + d + s\n}\nfn main() { let _ = run(false) }\n"
   let checked = check.check_package([("@", src)]).unwrap()
   let base = hir.selected(checked, features.native()).unwrap()
   let drop_idx = base.by_name.get("drop_res").unwrap()
@@ -11016,6 +11037,8 @@ fn local_borrow_of_resource_owner_preserves_single_drop() {
   let mut saw_inspect = false
   let mut saw_forward = false
   let mut saw_run = false
+  let mut saw_fn_item = false
+  let mut saw_make_dyn = false
   for f in prog.functions {
     if f.signature.item.name == "inspect" {
       saw_inspect = true
@@ -11023,14 +11046,25 @@ fn local_borrow_of_resource_owner_preserves_single_drop() {
     } else if f.signature.item.name == "forward" {
       saw_forward = true
       assert count_drops(f) == 0
+    } else if f.signature.item.name == "<function item>" {
+      saw_fn_item = true
+      // `<function item>` wrapper adopts the moved resource passed to `inspect`'s
+      // `is_local` parameter and drops it exactly once after the call returns.
+      assert count_drops(f) == 1
     } else if f.signature.item.name == "run" {
       saw_run = true
+      for b in f.blocks {
+        for i in b.instructions {
+          if let Op.MakeDyn(_, _) = i.op { saw_make_dyn = true }
+        }
+      }
       // 1 drop for the early-return path of `r`, 1 drop for the temporary `Res{9}`,
-      // and 1 drop for the normal-exit path of `r` (zero drops inside `inspect`/`forward`).
+      // and 1 drop for the normal-exit path of `r` (zero drops inside `inspect`/`forward`;
+      // `Res{11}` is moved into `<function item>` and dropped there).
       assert count_drops(f) == 3
     }
   }
-  assert saw_inspect && saw_forward && saw_run
+  assert saw_inspect && saw_forward && saw_run && saw_fn_item && saw_make_dyn
 }
 
 pub fn package(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {

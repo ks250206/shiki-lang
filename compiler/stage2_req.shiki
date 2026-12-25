@@ -826,6 +826,10 @@ fn own_bounds(params: Array[TypeParam], outer: Array[String]) -> Bool {
 }
 struct TypeEnv {
   prefixes: Array[String],
+  by_path: Map[String, Int],
+  mod_aliases: Array[Map[String, String]],
+  mod_selected: Array[Map[String, String]],
+  mod_reexports: Array[Map[String, String]],
   imports: Array[Array[ast.Import]],
   affines: Set[String],
   aliases: Map[String, (Int, TypeExpr)],
@@ -835,11 +839,26 @@ fn import_prefix(path: String) -> String {
   path.replace("::", ".") + "."
 }
 
+fn prefix_for_path(env: TypeEnv, path: String) -> String {
+  if let Some(i) = env.by_path.get(path) {
+    return env.prefixes[i]
+  }
+  if path == "@" { "" } else { import_prefix(path) }
+}
+
 fn resolve_candidates(env: TypeEnv, md_idx: Int, raw: String) -> Array[String] {
   let norm = raw.replace("::", ".")
   let mut out: Array[String] = []
   let prefix = env.prefixes[md_idx]
   if let Some((head, rest)) = norm.split_once(".") {
+    if let Some(target_path) = env.mod_aliases[md_idx].get(head) {
+      if let Some(dep_idx) = env.by_path.get(target_path) {
+        if let Some(decl_path) = env.mod_reexports[dep_idx].get(rest) {
+          out = out.push(prefix_for_path(env, decl_path) + rest)
+        }
+      }
+      out = out.push(prefix_for_path(env, target_path) + rest)
+    }
     for imp in env.imports[md_idx] {
       let imp_alias = if imp.alias.text != "" { imp.alias.text } else { imp.path.split(".").last().unwrap_or(imp.path) }
       if imp_alias == head || imp.path == head {
@@ -848,6 +867,9 @@ fn resolve_candidates(env: TypeEnv, md_idx: Int, raw: String) -> Array[String] {
     }
     out = out.push(norm)
     return out
+  }
+  if let Some(decl_path) = env.mod_selected[md_idx].get(norm) {
+    out = out.push(prefix_for_path(env, decl_path) + norm)
   }
   out = out.push(prefix + norm)
   for imp in env.imports[md_idx] {
@@ -890,26 +912,59 @@ fn type_mentions_affine(env: TypeEnv, md_idx: Int, t: TypeExpr, visiting: Set[St
   }
 }
 
-fn build_type_env(programs: Array[(String, Program)]) -> TypeEnv {
+fn build_type_env_single(p: Program) -> TypeEnv {
+  let mut affines: Set[String] = Set.new()
+  let mut aliases: Map[String, (Int, TypeExpr)] = Map.new()
+  for s in p.structs {
+    if s.affine { affines = affines.insert(s.name.text) }
+  }
+  for e in p.enums {
+    if e.affine { affines = affines.insert(e.name.text) }
+  }
+  for a in p.aliases {
+    aliases = aliases.insert(a.name.text, (0, a.target))
+  }
+  TypeEnv {
+    prefixes: [""],
+    by_path: Map.new().insert("@", 0),
+    mod_aliases: [Map.new()],
+    mod_selected: [Map.new()],
+    mod_reexports: [Map.new()],
+    imports: [p.imports],
+    affines,
+    aliases,
+  }
+}
+
+fn build_type_env_modules(modules: Array[resolve.Module]) -> TypeEnv {
   let mut prefixes: Array[String] = []
+  let mut by_path: Map[String, Int] = Map.new()
+  let mut mod_aliases: Array[Map[String, String]] = []
+  let mut mod_selected: Array[Map[String, String]] = []
+  let mut mod_reexports: Array[Map[String, String]] = []
   let mut imports: Array[Array[ast.Import]] = []
   let mut affines: Set[String] = Set.new()
   let mut aliases: Map[String, (Int, TypeExpr)] = Map.new()
-  for idx in 0..<programs.len() {
-    let (prefix, p) = programs[idx]
+  for idx in 0..<modules.len() {
+    let md = modules[idx]
+    let prefix = md.prefix.replace("::", ".")
     prefixes = prefixes.push(prefix)
-    imports = imports.push(p.imports)
-    for s in p.structs {
+    by_path = by_path.insert(md.path, idx)
+    mod_aliases = mod_aliases.push(md.aliases)
+    mod_selected = mod_selected.push(md.selected)
+    mod_reexports = mod_reexports.push(md.reexports)
+    imports = imports.push(md.program.imports)
+    for s in md.program.structs {
       if s.affine { affines = affines.insert(prefix + s.name.text) }
     }
-    for e in p.enums {
+    for e in md.program.enums {
       if e.affine { affines = affines.insert(prefix + e.name.text) }
     }
-    for a in p.aliases {
+    for a in md.program.aliases {
       aliases = aliases.insert(prefix + a.name.text, (idx, a.target))
     }
   }
-  TypeEnv { prefixes, imports, affines, aliases }
+  TypeEnv { prefixes, by_path, mod_aliases, mod_selected, mod_reexports, imports, affines, aliases }
 }
 
 fn proto_has_local_affine(env: TypeEnv, md_idx: Int, sig: ast.Prototype, self_affine: Bool) -> Bool {
@@ -974,7 +1029,7 @@ pub fn program_reason(p: Program) -> String {
   if !p.derivations.is_empty() {
     return "typed derive template"
 }
-  let env = build_type_env([("", p)])
+  let env = build_type_env_single(p)
   if program_has_local_affine(env, 0, p) {
     return "local affine borrow"
   }
@@ -1114,11 +1169,7 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
       return lex
     }
   }
-  let mut programs: Array[(String, Program)] = []
-  for md in modules {
-    programs = programs.push((md.prefix.replace("::", "."), md.program))
-  }
-  let env = build_type_env(programs)
+  let env = build_type_env_modules(modules)
   for idx in 0..<modules.len() {
     let md = modules[idx]
     let ast_reason = program_reason(md.program)
