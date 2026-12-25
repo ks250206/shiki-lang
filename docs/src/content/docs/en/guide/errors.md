@@ -264,4 +264,4 @@ fn main() effects { Console } {
 committed
 ```
 
-- Construct with `Oneshot(v)` / `MustConsume(v)`, consume once with `.take()` (or `.into_inner()`, `.value()`, or `let Oneshot(x) = o`), or transform with `.map(f)`. The linear wrapper is named `MustConsume[T]` to avoid colliding with the built-in `Linear.*` linear algebra namespace. See [ADR 0409](https://github.com/ks250206/shiki-lang/blob/main/specification/0409-affine-linear-newtype-and-oneshot.md).
+- Construct with `Oneshot(v)` / `MustConsume(v)`, consume once with `.take()` (or `.into_inner()`, `.value()`, or `let Oneshot(x) = o`), or transform with `.map(f)` (takes a pure function `f: fn(T) -> U` with a copyable return type `U`). The linear wrapper is named `MustConsume[T]` to avoid colliding with the built-in `Linear.*` linear algebra namespace. See [ADR 0409](https://github.com/ks250206/shiki-lang/blob/main/specification/0409-affine-linear-newtype-and-oneshot.md).

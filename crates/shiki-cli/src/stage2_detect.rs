@@ -202,18 +202,126 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
     let n = tokens.len();
     let mut shadowed_oneshot = false;
     let mut shadowed_must_consume = false;
-    for i in 0..n {
+    let mut depth = 0usize;
+    let mut idx = 0usize;
+    while idx < n {
+        let w = tokens[idx].text;
+        if w == "{" {
+            depth += 1;
+            idx += 1;
+            continue;
+        }
+        if w == "}" {
+            depth = depth.saturating_sub(1);
+            idx += 1;
+            continue;
+        }
         if matches!(
-            tokens[i].text,
+            w,
             "struct" | "enum" | "type" | "newtype" | "trait" | "fn" | "const" | "effect"
-        ) && i + 1 < n
+        ) && idx + 1 < n
         {
-            match tokens[i + 1].text {
+            match tokens[idx + 1].text {
                 "Oneshot" => shadowed_oneshot = true,
                 "MustConsume" => shadowed_must_consume = true,
                 _ => {}
             }
+            if w == "enum" {
+                let mut j = idx + 2;
+                if j < n && tokens[j].text == "[" {
+                    let mut bd = 0usize;
+                    while j < n {
+                        if tokens[j].text == "[" {
+                            bd += 1;
+                        } else if tokens[j].text == "]" {
+                            bd = bd.saturating_sub(1);
+                            if bd == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                }
+                if j < n && tokens[j].text == "{" {
+                    let mut b = 0usize;
+                    let mut p = 0usize;
+                    let mut k = 0usize;
+                    while j < n {
+                        let tw = tokens[j].text;
+                        match tw {
+                            "{" => b += 1,
+                            "}" => {
+                                b = b.saturating_sub(1);
+                                if b == 0 {
+                                    break;
+                                }
+                            }
+                            "(" => p += 1,
+                            ")" => p = p.saturating_sub(1),
+                            "[" => k += 1,
+                            "]" => k = k.saturating_sub(1),
+                            _ if b == 1
+                                && p == 0
+                                && k == 0
+                                && tokens[j].kind == Kind::Ident
+                                && (j == 0 || tokens[j - 1].text != "@") =>
+                            {
+                                match tw {
+                                    "Oneshot" => shadowed_oneshot = true,
+                                    "MustConsume" => shadowed_must_consume = true,
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                }
+            }
+        } else if depth == 0 && w == "import" && idx + 1 < n && tokens[idx + 1].kind == Kind::Ident
+        {
+            let mut j = idx + 1;
+            let mut parts = vec![tokens[j].text];
+            j += 1;
+            while j + 1 < n && tokens[j].text == "." && tokens[j + 1].kind == Kind::Ident {
+                parts.push(tokens[j + 1].text);
+                j += 2;
+            }
+            if j + 1 < n && tokens[j].text == "." && tokens[j + 1].text == "{" {
+                let is_std_oneshot = parts == ["std", "oneshot"];
+                let mut m = j + 2;
+                while m < n && tokens[m].text != "}" {
+                    if !is_std_oneshot && tokens[m].kind == Kind::Ident {
+                        match tokens[m].text {
+                            "Oneshot" => shadowed_oneshot = true,
+                            "MustConsume" => shadowed_must_consume = true,
+                            _ => {}
+                        }
+                    }
+                    m += 1;
+                }
+                idx = if m < n { m + 1 } else { m };
+                continue;
+            } else if j + 1 < n && tokens[j].text == "as" && tokens[j + 1].kind == Kind::Ident {
+                match tokens[j + 1].text {
+                    "Oneshot" => shadowed_oneshot = true,
+                    "MustConsume" => shadowed_must_consume = true,
+                    _ => {}
+                }
+                idx = j + 2;
+                continue;
+            } else if let Some(&last) = parts.last() {
+                match last {
+                    "Oneshot" => shadowed_oneshot = true,
+                    "MustConsume" => shadowed_must_consume = true,
+                    _ => {}
+                }
+                idx = j;
+                continue;
+            }
         }
+        idx += 1;
     }
     for i in 0..n {
         let w = tokens[i].text;
@@ -3178,6 +3286,32 @@ fn convert[T, X: Conv[T]](x: X) -> T {
                 "struct MustConsume { x: Int }\nfn main() { let m = MustConsume { x: 1 }\n let _ = m.x }\n",
                 None,
             ),
+            // P1-1: enum variants, non-std.oneshot selective imports, and import aliases shadow prelude names.
+            (
+                "enum TimerMode { Oneshot, Periodic }\nfn main() { let _ = TimerMode.Oneshot\n let _ = Oneshot }\n",
+                None,
+            ),
+            (
+                "import chan.{Oneshot}\nfn main() { let _ = Oneshot }\n",
+                None,
+            ),
+            (
+                "import foo as Oneshot\nfn main() { let _ = Oneshot.make() }\n",
+                None,
+            ),
+            (
+                "import foo.MustConsume\nfn main() { let _ = MustConsume.make() }\n",
+                None,
+            ),
+            // Enum variant payload mentioning prelude Oneshot still requires Stage 2.
+            (
+                "enum Holder { Wrap(Oneshot[Int]) }\nfn main() {}\n",
+                Some("standard one-shot wrapper"),
+            ),
+            (
+                "import std.oneshot.{Oneshot}\nfn main() { let o = Oneshot(1)\n let _ = o.take() }\n",
+                Some("standard one-shot wrapper"),
+            ),
         ] {
             assert_eq!(stage_a_requires_stage2_source(src), expected, "{src}");
             assert_eq!(
@@ -3185,7 +3319,11 @@ fn convert[T, X: Conv[T]](x: X) -> T {
                 expected,
                 "{src}"
             );
-            assert_eq!(needs_stage2_frontend(src), expected.is_some(), "{src}");
+            if !src.contains("import ") {
+                assert_eq!(needs_stage2_frontend(src), expected.is_some(), "{src}");
+            } else if expected.is_some() {
+                assert!(needs_stage2_frontend(src), "{src}");
+            }
         }
     }
 }

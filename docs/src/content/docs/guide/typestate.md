@@ -438,5 +438,5 @@ fn main() effects { Console } {
 committed
 ```
 
-- `Oneshot(v)` / `MustConsume(v)` で構築し、`.take()`（`.into_inner()` / `.value()` / パターン分解）で 1 回だけ消費します。`.map(f)` で中身を変換して新しいラッパへ引き継げます。
+- `Oneshot(v)` / `MustConsume(v)` で構築し、`.take()`（`.into_inner()` / `.value()` / パターン分解）で 1 回だけ消費します。`.map(f)` は純粋関数 `f: fn(T) -> U`（コピー可能な戻り値型 `U`）で中身を変換して新しいラッパへ引き継ぎます。
 - 既存の線形代数名前空間 `Linear.*` との衝突を避けるため、`linear` 版の名称は `MustConsume[T]` です。詳しくは [ADR 0409](https://github.com/ks250206/shiki-lang/blob/main/specification/0409-affine-linear-newtype-and-oneshot.md) を参照してください。

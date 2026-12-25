@@ -2,7 +2,7 @@
 
 - **状態** 採択
 - **日付** 2026-12-26
-- **対象** [#761](https://github.com/ks250206/shiki-lang/issues/761)（依存 [ADR 0401](0401-affine-invariant-local-borrow-result-lint.md) / #727、[ADR 0405](0405-linear-types-and-non-escaping-use-borrow.md) / #728、[ADR 0389](0389-requires-stage2-routing-and-diagnostics.md) / #718）。Stage 2 コンパイラ（`compiler/parser.shiki`、`compiler/derive.shiki`、`compiler/resolve.shiki`、`compiler/infer.shiki`、`compiler/moves.shiki`、`compiler/format.shiki`、`compiler/stage2_req.shiki`、`compiler/cli.shiki`）と Rust 側（`crates/shiki-cli/src/stage2_detect.rs`、`crates/shiki-cli/src/development.rs`、`crates/shiki-cli/src/main.rs`）。
+- **対象** [#761](https://github.com/ks250206/shiki-lang/issues/761)（依存 [ADR 0401](0401-affine-invariant-local-borrow-result-lint.md) / #727、[ADR 0405](0405-linear-types-and-non-escaping-use-borrow.md) / #728、[ADR 0389](0389-requires-stage2-routing-and-diagnostics.md) / #718）。Stage 2 コンパイラ（`compiler/parser.shiki`、`compiler/derive.shiki`、`compiler/resolve.shiki`、`compiler/infer.shiki`、`compiler/moves.shiki`、`compiler/lower.shiki`、`compiler/format.shiki`、`compiler/stage2_req.shiki`、`compiler/cli.shiki`）と Rust 側（`crates/shiki-cli/src/stage2_detect.rs`、`crates/shiki-cli/src/development.rs`、`crates/shiki-cli/src/main.rs`）。
 
 ## 背景
 
@@ -64,9 +64,10 @@ impl[T] MustConsume[T] {
 
 - **`Oneshot[T]`（`affine`）**:
   - `Oneshot(v)` で構築し、`.take()` / `.into_inner()` / `.value()` / パターン分解 `let Oneshot(v) = o` のいずれかで 1 回だけ消費して中身を取り出す。2 回目の使用は `SHK-T013` となる。使わずに破棄することは許される。
-  - `.map(f)` は `self` を消費して中身を変換し、新しい `Oneshot[U]` を返す。
+  - `.map(f)` は `self` を消費して純粋関数 `f: fn(T) -> U` で中身を変換し、新しい `Oneshot[U]` を返す（`U` はメソッド固有の型引数のためコピー可能な型を必要とする。非コピー型へ変換したい場合は `.take()` で取り出して新しいラッパを構築する）。
 - **`MustConsume[T]`（`linear`）の採用と命名根拠**:
-  - `#761` で検討事項となっていた `linear` 版ラッパについては、使い忘れ禁止（コミット・ACK・ワンタイムトークンの必須消費）の需要が明確であり、同じ `std.oneshot` モジュールに最小限の対称 API（`MustConsume(v)`、`take`、`into_inner`、`value`、`map`）として同梱することが最も簡潔で有用と判断した。
+  - `#761` で検討事項となっていた `linear` 版ラッパについては、使い忘れ禁止（コミット・ACK・ワンタイムトークンの必須消費）の需要が明確であり、同じ `std.oneshot` モジュールに最小限の対称 API（`MustConsume(v)`、`take`、`into_inner`、`value`、`map`；`.map(f)` は同様に純粋関数 `f: fn(T) -> U` とコピー可能な戻り値型 `U` を要求）として同梱することが最も簡潔で有用と判断した。
+  - `Oneshot[T]` のみを使用し `MustConsume[T]` を参照しないプログラムでは、`moves.Rules.strict`（[ADR 0405](0405-linear-types-and-non-escaping-use-borrow.md) の `defer`/`errdefer` 内 `return`/`?` 禁止）は有効化しない。
   - 名称を `Linear[T]` ではなく **`MustConsume[T]`** とした理由: Shiki には既に線形代数組み込み名前空間 **`Linear`**（`Linear.eig`、`Linear.svd`、`Linear.solve` 等、`compiler/parser.shiki` の `builtin_owner` および `std.linalg` / `std.sparse` / `std.pde` で広く使用）および `TempScale.Linear` / `FillPaint.Linear` が存在する。`Linear[T]` をプレリュードへ導入すると既存の線形代数 API と名前衝突するため、ゼロ衝突かつ意図が明確な `MustConsume[T]` を採用した。
 
 ### 3. Stage 2 ルーティングと Stage 0 凍結維持
@@ -77,7 +78,7 @@ impl[T] MustConsume[T] {
   - `std.oneshot` のインポート、またはローカル定義でシャドウされていない `Oneshot` / `MustConsume` 識別子の使用 → `standard one-shot wrapper`
 - `collect_affine_names_tokens`（Stage A）および `handle_types`（Stage B）に `newtype` を含め、`affine newtype` / `linear newtype` を含むモジュール跨ぎの `local` 借用やコールバック借用も一貫して検出する。
 - `crates/shiki-cli/src/development.rs` の `stage2_lint_supported_reason` に上記理由を追加し、`shiki lint` も Stage 2 で処理できるようにする。
-- Stage 0 の 33 凍結ファイル（`crates/shiki-syntax/src/link.rs` 等を含む）には一切変更を加えず、`resolve.ONESHOT_SOURCE` を `compiler/resolve.shiki` と `compiler/cli.shiki` から供給する（`std.sync_events` と同じパターン）。
+- Stage 0 の 33 凍結ファイル（`crates/shiki-syntax/src/link.rs`・`crates/shiki-syntax/src/format.rs` 等を含む）には一切変更を加えず、`resolve.ONESHOT_SOURCE` を `compiler/resolve.shiki` と `compiler/cli.shiki` から供給する（`std.sync_events` と同じパターン）。なお、Stage 2 フォーマッタ（`compiler/format.shiki`）では `where (a && b)` および `where -self > 0` の空白整形を改善しており、凍結された Stage 0 フォーマッタには反映していない。
 
 ## 検討した代替案
 

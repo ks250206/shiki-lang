@@ -483,6 +483,26 @@ fn with_events(program: Program) -> Program {
 pub const ONESHOT: String = "std.oneshot"
 pub const ONESHOT_SOURCE: String = "module std.oneshot\n\npub affine newtype Oneshot[T] = T\n\nimpl[T] Oneshot[T] {\n  pub fn take(self) -> T { self.value() }\n  pub fn into_inner(self) -> T { self.value() }\n  pub fn map[U](self, f: fn(T) -> U) -> Oneshot[U] { Oneshot(f(self.value())) }\n}\n\npub linear newtype MustConsume[T] = T\n\nimpl[T] MustConsume[T] {\n  pub fn take(self) -> T { self.value() }\n  pub fn into_inner(self) -> T { self.value() }\n  pub fn map[U](self, f: fn(T) -> U) -> MustConsume[U] { MustConsume(f(self.value())) }\n}\n"
 
+// Whether `source` imports `std.oneshot` explicitly (ignoring comments/strings).
+pub fn imports_oneshot(source: String) -> Bool {
+  if !source.contains("std") || !source.contains("oneshot") {
+    return false
+  }
+  let input = lexer.lex(source)
+  let mut words: Array[String] = []
+  for t in input.tokens {
+    if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline || t.kind == lexer.Kind.Eof { continue }
+    words = words.push(lexer.text(input.source, t))
+  }
+  let n = words.len()
+  for i in 0..<n {
+    if words[i] == "std" && i + 2 < n && words[i + 1] == "." && words[i + 2] == "oneshot" {
+      return true
+    }
+  }
+  false
+}
+
 pub fn uses_oneshot(source: String) -> Bool {
   if !source.contains("Oneshot") && !source.contains("MustConsume") {
     return false
@@ -498,15 +518,99 @@ pub fn uses_oneshot(source: String) -> Bool {
   let mut shadowed_oneshot = false
   let mut shadowed_must_consume = false
   let n = words.len()
-  for i in 0..<n {
-    if ["struct", "enum", "type", "newtype", "trait", "fn", "const", "effect"].contains(words[i]) && i + 1 < n {
+  let mut depth = 0
+  let mut i = 0
+  while i < n {
+    let w = words[i]
+    if w == "{" { depth += 1;
+      i += 1;
+      continue
+    }
+    if w == "}" { if depth > 0 { depth -= 1 };
+      i += 1;
+      continue
+    }
+    if ["struct", "enum", "type", "newtype", "trait", "fn", "const", "effect"].contains(w) && i + 1 < n {
       if words[i + 1] == "Oneshot" { shadowed_oneshot = true }
       if words[i + 1] == "MustConsume" { shadowed_must_consume = true }
+      // Scan enum body at brace depth 1 for variant declarations that shadow
+      // `Oneshot` / `MustConsume` (e.g. `enum TimerMode { Oneshot, Periodic }`),
+      // while ignoring payload types inside `(...)` or `{ ... }`.
+      if w == "enum" {
+        let mut j = i + 2
+        if j < n && words[j] == "[" {
+          let mut bd = 0
+          while j < n {
+            if words[j] == "[" { bd += 1 }
+            else if words[j] == "]" {
+              bd -= 1
+              if bd <= 0 { j += 1;
+                break
+              }
+            }
+            j += 1
+          }
+        }
+        if j < n && words[j] == "{" {
+          let mut b = 0
+          let mut p = 0
+          let mut k = 0
+          while j < n {
+            let tw = words[j]
+            if tw == "{" { b += 1 }
+            else if tw == "}" {
+              b -= 1
+              if b <= 0 { break }
+            } else if tw == "(" { p += 1 }
+            else if tw == ")" { if p > 0 { p -= 1 } }
+            else if tw == "[" { k += 1 }
+            else if tw == "]" { if k > 0 { k -= 1 } }
+            else if b == 1 && p == 0 && k == 0 && idents[j] && (j == 0 || words[j - 1] != "@") {
+              if tw == "Oneshot" { shadowed_oneshot = true }
+              if tw == "MustConsume" { shadowed_must_consume = true }
+            }
+            j += 1
+          }
+        }
+      }
+    } else if depth == 0 && w == "import" && i + 1 < n && idents[i + 1] {
+      let mut j = i + 1
+      let mut parts: Array[String] = [words[j]]
+      j += 1
+      while j + 1 < n && words[j] == "." && idents[j + 1] {
+        parts = parts.push(words[j + 1])
+        j += 2
+      }
+      if j + 1 < n && words[j] == "." && words[j + 1] == "{" {
+        let is_std_oneshot = parts.len() == 2 && parts[0] == "std" && parts[1] == "oneshot"
+        let mut m = j + 2
+        while m < n && words[m] != "}" {
+          if !is_std_oneshot && idents[m] {
+            if words[m] == "Oneshot" { shadowed_oneshot = true }
+            if words[m] == "MustConsume" { shadowed_must_consume = true }
+          }
+          m += 1
+        }
+        i = if m < n { m + 1 } else { m }
+        continue
+      } else if j + 1 < n && words[j] == "as" && idents[j + 1] {
+        if words[j + 1] == "Oneshot" { shadowed_oneshot = true }
+        if words[j + 1] == "MustConsume" { shadowed_must_consume = true }
+        i = j + 2
+        continue
+      } else if !parts.is_empty() {
+        let last = parts[parts.len() - 1]
+        if last == "Oneshot" { shadowed_oneshot = true }
+        if last == "MustConsume" { shadowed_must_consume = true }
+        i = j
+        continue
+      }
     }
+    i += 1
   }
-  for i in 0..<n {
-    let w = words[i]
-    if idents[i] && (w == "Oneshot" && !shadowed_oneshot || w == "MustConsume" && !shadowed_must_consume) && (i == 0 || words[i - 1] != ".") {
+  for k in 0..<n {
+    let w = words[k]
+    if idents[k] && (w == "Oneshot" && !shadowed_oneshot || w == "MustConsume" && !shadowed_must_consume) && (k == 0 || words[k - 1] != ".") {
       return true
     }
   }
@@ -520,16 +624,21 @@ fn with_oneshot(program: Program) -> Program {
   for text in ["Oneshot", "MustConsume"] {
     let mut taken = kinds.contains_key(text) || values.contains_key(text)
     for i in program.imports {
-      taken = taken || i.alias.text == text || i.path == ONESHOT && i.names.is_empty()
+      taken = taken || i.alias.text == text
       for n in i.names { taken = taken || n.text == text }
     }
     if !taken { names = names.push(Name { text, span: zero }) }
   }
-  if names.is_empty() {
-    return program
-  }
   let imp = ast.Import { path: ONESHOT, alias: Name { text: "#oneshot", span: zero }, names, visibility: Visibility.Private }
   Program { imports: program.imports.push(imp), ..program }
+}
+
+pub fn with_builtin_sources(sources: Array[(String, String)]) -> Array[(String, String)] {
+  let has_oneshot = sources.iter().any(fn(item: (String, String)) { item.0 == ONESHOT })
+  if !has_oneshot && sources.iter().any(fn(item: (String, String)) { uses_oneshot(item.1) || imports_oneshot(item.1) }) {
+    return sources.push((ONESHOT, ONESHOT_SOURCE))
+  }
+  sources
 }
 
 fn rgb_fields(node: ast.Expr, fields: Name, keys: Array[String]) -> ast.Expr {
@@ -895,6 +1004,7 @@ pub fn order(sources: Array[(String, String)]) -> (Array[Int], Map[String, Progr
 }
 
 pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]) -> (Array[Int], Map[String, Program]) {
+  let sources = with_builtin_sources(sources)
   let mut trees: Map[String, Program] = Map.new()
   let mut index: Map[String, Int] = Map.new()
   let edges = if sources.is_empty() { Map.new() } else { parse_edges(sources[0].0) }
@@ -1106,6 +1216,31 @@ fn normalize_imports(l: Loader, file: Int, package: String, program: Program, im
     }
   }
   Ok((arena, aliases))
+}
+
+@test
+fn oneshot_shadowing_and_file_order_alignment() {
+  // P1-1: enum variants, non-std.oneshot selective imports, and aliases shadow prelude names.
+  assert !uses_oneshot("enum TimerMode { Oneshot, Periodic }\nfn f() -> TimerMode { Oneshot }\n")
+  assert !uses_oneshot("import chan.{Oneshot}\nfn f() { let _ = Oneshot }\n")
+  assert !uses_oneshot("import foo as Oneshot\nfn f() { let _ = Oneshot.x }\n")
+  assert !uses_oneshot("import foo.MustConsume\nfn f() { let _ = MustConsume.x }\n")
+  assert uses_oneshot("enum Holder { Wrap(Oneshot[Int]) }\n")
+  assert uses_oneshot("import std.oneshot\nfn f() -> Int { Oneshot(1).take() }\n")
+  assert imports_oneshot("import std.oneshot\nfn f() -> Int { oneshot.Oneshot(1).take() }\n")
+
+  // P2-4 & P2-5: order() and load() agree on module numbering when Broadcast
+  // (EVENTS) and Oneshot (ONESHOT) coexist or when an imported module uses Oneshot.
+  let both_sources = [("@", "fn f(r: BroadcastRecv[Int]) -> Int { let o = Oneshot(1)\n match r { Item(x) => x + o.take(), _ => o.take() } }\n"), (EVENTS, EVENTS_SOURCE), (ONESHOT, ONESHOT_SOURCE)]
+  let (ord, _) = order(both_sources)
+  assert ord == [0, 1, 2]
+  assert load(both_sources).unwrap().iter().map(fn(m: Module) { m.path }).collect() == ["@", EVENTS, ONESHOT]
+
+  let multi = [("@", "import a\nimport b\nfn f() -> Int { a.get() + b.get() }\n"), ("a", "module a\npub fn get() -> Int { Oneshot(1).take() }\n"), ("b", "module b\npub fn get() -> Int { 2 }\n")]
+  let (mord, _) = order(multi)
+  // `with_builtin_sources` appends ONESHOT at index 3; DFS visits @(0), a(1), ONESHOT(3), b(2).
+  assert mord == [0, 1, 3, 2]
+  assert load(multi).unwrap().iter().map(fn(m: Module) { m.path }).collect() == ["@", "a", ONESHOT, "b"]
 }
 
 fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(String, Loc)]) -> Result[Loader, Problem] {
@@ -1944,11 +2079,7 @@ pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] 
 // name one package differently, so `path` does not identify it. Every
 // `\0alias=local#id` after it is another name of the same physical file.
 pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program]) -> Result[Array[Module], Problem] {
-  let mut sources = sources
-  let has_oneshot = sources.iter().any(fn(item: (String, String)) { item.0 == ONESHOT })
-  if !has_oneshot && sources.iter().any(fn(item: (String, String)) { uses_oneshot(item.1) || item.1.contains("std.oneshot") }) {
-    sources = sources.push((ONESHOT, ONESHOT_SOURCE))
-  }
+  let sources = with_builtin_sources(sources)
   let (root_key, entry) = sources[0]
   let edges = parse_edges(root_key)
   let (packages, by_pkg) = build_package_tables(sources)

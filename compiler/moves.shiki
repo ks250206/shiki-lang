@@ -429,6 +429,69 @@ fn invariant_refs(arena: Array[Expr], id: Int, shadowed: Set[String], out: Set[S
   }
 }
 
+fn names_must_consume(text: String) -> Bool {
+  text == "MustConsume" || text.ends_with("::MustConsume") || text.ends_with(".MustConsume")
+}
+
+fn type_uses_must_consume(t: ast.TypeExpr) -> Bool {
+  match t.kind {
+    ast.TypeKind.Named(n, args) => names_must_consume(n.text) || args.iter().any(type_uses_must_consume),
+    ast.TypeKind.Tuple(args) => args.iter().any(type_uses_must_consume),
+    ast.TypeKind.Function(ps, r, _, _) => ps.iter().any(type_uses_must_consume) || type_uses_must_consume(r),
+    _ => false,
+  }
+}
+
+fn proto_uses_must_consume(sig: ast.Prototype) -> Bool {
+  sig.params.iter().any(fn(p: ast.Param) { p.annotation.is_some_and(type_uses_must_consume) }) || sig.result.is_some_and(type_uses_must_consume)
+}
+
+fn program_uses_must_consume(p: ast.Program) -> Bool {
+  for s in p.structs {
+    if s.fields.iter().any(fn(f: ast.Field) { type_uses_must_consume(f.ty) }) {
+      return true
+    }
+  }
+  for e in p.enums {
+    for v in e.variants {
+      if v.fields.iter().any(fn(f: ast.Field) { type_uses_must_consume(f.ty) }) {
+        return true
+      }
+    }
+  }
+  for a in p.aliases {
+    if type_uses_must_consume(a.target) {
+      return true
+    }
+  }
+  for f in p.functions {
+    if proto_uses_must_consume(f.signature) {
+      return true
+    }
+  }
+  for i in p.impls {
+    if type_uses_must_consume(i.target) || i.methods.iter().any(fn(m: ast.Function) { proto_uses_must_consume(m.signature) }) {
+      return true
+    }
+  }
+  for tr in p.traits {
+    if tr.methods.iter().any(proto_uses_must_consume) || tr.defaults.iter().any(fn(d: ast.Function) { proto_uses_must_consume(d.signature) }) {
+      return true
+    }
+  }
+  for node in p.arena {
+    let hit = match node.kind {
+      Syntax.Expr(ExprKind.Var(n)) | Syntax.Expr(ExprKind.Call(n)) | Syntax.Expr(ExprKind.Record(_, _, n, _)) | Syntax.Pat(Pattern.Record(n, _, _)) | Syntax.Pat(Pattern.Variant(n)) => names_must_consume(n.text),
+      Syntax.Annotation(t) => type_uses_must_consume(t),
+      _ => false,
+    }
+    if hit {
+      return true
+    }
+  }
+  false
+}
+
 fn has_once(g: Globals) -> Bool {
   g.modules.iter().any(fn(md: resolve.Module) {
     md.program.functions.iter().any(fn(f: ast.Function) { !once_indices(f.signature.params).is_empty() }) || md.program.impls.iter().any(fn(i: ast.Impl) { i.methods.iter().any(fn(m: ast.Function) { !once_indices(m.signature.params).is_empty() }) }) || md.program.traits.iter().any(fn(t: ast.Trait) { t.defaults.iter().any(fn(d: ast.Function) { !once_indices(d.signature.params).is_empty() }) })
@@ -454,8 +517,16 @@ pub fn rules(g: Globals) -> Result[Rules, Problem] {
   for (name, e) in g.enums.iter() {
     if e.source.linear { linear = linear.insert(name) }
   }
+  let builtin_linear = resolve.ONESHOT + ".MustConsume"
+  let mut has_user_linear = false
+  for name in linear {
+    if name != builtin_linear { has_user_linear = true }
+  }
+  if !has_user_linear && linear.contains(builtin_linear) {
+    has_user_linear = g.modules.iter().any(fn(md: resolve.Module) { md.path != resolve.ONESHOT && program_uses_must_consume(md.program) })
+  }
   let (callees, trait_methods) = collect_callees(g)
-  let mut out = Rules { active: true, strict: !linear.is_empty() || has_once(g), affine, linear, declared: linear, callees, trait_methods, ..none() }
+  let mut out = Rules { active: true, strict: has_user_linear || has_once(g), affine, linear, declared: linear, callees, trait_methods, ..none() }
   // Fields referenced by an `affine struct` invariant (or `self` in a refined
   // affine/linear newtype's `where` predicate) must be copyable, so any generic
   // type parameter appearing in those fields is marked reused.
@@ -1686,7 +1757,7 @@ fn accepts(b: Body, s: Flow, id: Int, callee: Option[Callee], n: Name, receiver:
         return Err(resolve.problem("SHK-T013", resolve.at(b.file, at), "a task that uses a linear value must be awaited where it is called, because a task can be dropped: " + types.show(t) + " holds a linear value"))
       }
     }
-    if c.shown.ends_with("@try_from") {
+    if n.text.ends_with("@try_from") || c.shown.ends_with("@try_from") {
       if let Some((at, t)) = found {
         return Err(fail(b, at, t, "`try_from` would drop this linear field when the invariant fails"))
       }
@@ -1863,12 +1934,25 @@ fn expr(b: Body, s: Flow, id: Int) -> Step {
   }
   match k {
     ExprKind.Var(n) => {
-      if let Some(callee) = callee_at(b, n) {
-        if let Ty.TyFn(ps, _, _) = typed(b, e.span) {
+      if let Ty.TyFn(ps, _, _) = typed(b, e.span) {
+        if let Some(callee) = callee_at(b, n) {
           for i in callee.local {
             match ps.get(i) {
               Some(t) if is_linear(b.rules, t) => return Err(fail(b, e.span, t, "'" + n.text + "' only borrows its `local` parameter, so as a function value it would drop a linear argument")),
               _ => (),
+            }
+          }
+          if n.text.ends_with("@try_from") || callee.shown.ends_with("@try_from") {
+            for t in ps {
+              if is_linear(b.rules, t) {
+                return Err(fail(b, e.span, t, "`try_from` would drop this linear field when the invariant fails"))
+              }
+            }
+          }
+        } else if n.text.ends_with("@try_from") {
+          for t in ps {
+            if is_linear(b.rules, t) {
+              return Err(fail(b, e.span, t, "`try_from` would drop this linear field when the invariant fails"))
             }
           }
         }

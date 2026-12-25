@@ -452,6 +452,21 @@ fn main() {
         "@derive(Eq)\nlinear newtype L = Int\nfn main() {}\n",
         Some(("SHK-T007", "copyable")),
     );
+
+    // Negative (P2-2): `try_from` used as a first-class function value cannot drop a linear arg.
+    check_case(
+        dir.path(),
+        &stage,
+        "n_try_from_fn_value_linear",
+        r#"
+linear struct Tx { id: Int }
+const OPEN: Bool = false
+linear newtype Gate = Tx where OPEN
+fn f(tx: Tx) -> Option[Result[Gate, String]] { Some(tx).map(Gate.try_from) }
+fn main() {}
+"#,
+        Some(("SHK-T013", "try_from")),
+    );
 }
 
 #[test]
@@ -566,6 +581,36 @@ fn main() {
         "n_oneshot_wrapping_linear_drop",
         "linear newtype Ticket = Int\nfn main() {\n  let o = Oneshot(Ticket(1))\n  ()\n}\n",
         Some(("SHK-T013", "not consumed when its scope ends")),
+    );
+
+    // Regression (P2-1): using only Oneshot does NOT turn on linear-only `strict` defer rules.
+    check_case(
+        dir.path(),
+        &stage,
+        "p_oneshot_without_strict_defer",
+        r#"
+fn f() -> Int {
+  let o = Oneshot(1)
+  defer { return 2 }
+  o.take()
+}
+fn main() { let _ = f() }
+"#,
+        None,
+    );
+    check_case(
+        dir.path(),
+        &stage,
+        "n_must_consume_enforces_strict_defer",
+        r#"
+fn f() -> Int {
+  let m = MustConsume(1)
+  defer { return 2 }
+  m.take()
+}
+fn main() { let _ = f() }
+"#,
+        Some(("SHK-T013", "cannot leave a `defer`")),
     );
 }
 
@@ -828,8 +873,173 @@ fn fmt_and_lint_support_affine_linear_newtype_and_oneshot() {
     let src = "pub affine newtype Nonce = String where self.len() > 0\npub linear newtype Token[T] = T\n\nfn main() {\n  let o = Oneshot(1)\n  let _ = o.take()\n  let t = Token(2)\n  let _ = t.value()\n  Nonce.try_from(\"a\")\n  ()\n}\n";
     fs::write(dir.path().join("fmt_lint.shiki"), src).unwrap();
 
+    let fmt = run_stage2(dir.path(), &stage, &["fmt", "--check", "fmt_lint.shiki"]);
+    assert!(fmt.status.success(), "fmt --check:\n{}", stderr(&fmt));
+
     let lint = run_stage2(dir.path(), &stage, &["lint", "fmt_lint.shiki"]);
     let text = format!("{}{}", stdout(&lint), stderr(&lint));
     assert!(text.contains("SHK-W011"), "{text}");
     assert!(!text.contains("SHK-B"), "{text}");
+}
+
+#[test]
+fn explicit_std_oneshot_import_and_shadowing_and_file_alignment() {
+    let Some(stage) = stage2_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+
+    // P2-3: explicit `import std.oneshot` runs both unqualified prelude names
+    // and module-qualified names.
+    fs::write(
+        dir.path().join("explicit_exec.shiki"),
+        r#"import std.oneshot
+
+fn main() effects { Console } {
+  let a = Oneshot(10).take()
+  let b = oneshot.Oneshot(20).take()
+  let c = MustConsume(30).take()
+  let d = oneshot.MustConsume(40).take()
+  println(a + b + c + d)
+}
+"#,
+    )
+    .unwrap();
+    let exec = run_stage2(dir.path(), &stage, &["run", "explicit_exec.shiki"]);
+    assert!(exec.status.success(), "{}", stderr(&exec));
+    assert_eq!(stdout(&exec), "100\n");
+
+    // P1-1: user enum variant `Oneshot` compiles cleanly on Stage 0 without false SHK-B002.
+    fs::write(
+        dir.path().join("timer_mode.shiki"),
+        "enum TimerMode { Oneshot, Periodic }\nfn main() effects { Console } {\n  let m = TimerMode.Oneshot\n  println(match m { Oneshot => 1, Periodic => 2 })\n}\n",
+    )
+    .unwrap();
+    let s0 = run_stage0(dir.path(), &["run", "timer_mode.shiki"]);
+    assert!(s0.status.success(), "stage0 timer_mode:\n{}", stderr(&s0));
+    assert_eq!(stdout(&s0), "1\n");
+
+    // P2-4: Broadcast + Oneshot in one program keeps file IDs aligned.
+    fs::write(
+        dir.path().join("both.shiki"),
+        "fn inspect(r: BroadcastRecv[Int]) -> Int {\n  let o = Oneshot(5)\n  match r { Item(n) => n + o.take(), Lagged(k) => k + o.take(), Closed => o.take() }\n}\nfn main() effects { Console } {\n  println(inspect(BroadcastRecv.Item(7)))\n}\n",
+    )
+    .unwrap();
+    let both = run_stage2(dir.path(), &stage, &["run", "both.shiki"]);
+    assert!(both.status.success(), "{}", stderr(&both));
+    assert_eq!(stdout(&both), "12\n");
+
+    // P2-4 & P2-5: multi-module package where module `a` uses Oneshot and
+    // module `b` has a load error maps the error to `b.shiki` in both `check`
+    // and the Stage 2 `analysis` query API (`order_mapper`).
+    let qdir = tempfile::tempdir().unwrap();
+    let a_src = "module a\npub fn get() -> Int { Oneshot(1).take() }\n";
+    let b_src = "module b\nimport nonexistent_module_xyz\npub fn get() -> Int { 2 }\n";
+    let main_src = "import a\nimport b\nfn main() { let _ = a.get() + b.get() }\n";
+    fs::write(qdir.path().join("a.shiki"), a_src).unwrap();
+    fs::write(qdir.path().join("b.shiki"), b_src).unwrap();
+    fs::write(qdir.path().join("main.shiki"), main_src).unwrap();
+
+    let check_err = run_stage2(qdir.path(), &stage, &["check", "main.shiki"]);
+    let check_out = stderr(&check_err);
+    assert!(!check_err.status.success(), "{check_out}");
+    assert!(
+        check_out.contains("b.shiki") && check_out.contains("SHK-I002"),
+        "expected b.shiki SHK-I002, got:\n{check_out}"
+    );
+
+    let payload = serde_json::json!({
+        "schemaVersion": 1,
+        "documentVersion": 1,
+        "graphGeneration": 1,
+        "modules": [
+            { "key": "@", "path": "main.shiki", "source": main_src },
+            { "key": "a", "path": "a.shiki", "source": a_src },
+            { "key": "b", "path": "b.shiki", "source": b_src },
+        ]
+    })
+    .to_string();
+    let mut query_cmd = shiki_cmd(qdir.path(), stage.as_deref());
+    query_cmd
+        .args(["analysis"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = query_cmd.spawn().unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+    }
+    let query_out = child.wait_with_output().unwrap();
+    assert!(
+        query_out.status.success(),
+        "query analysis failed:\n{}",
+        stderr(&query_out)
+    );
+    let resp: Value = serde_json::from_str(&stdout(&query_out)).unwrap();
+    let diag = resp["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "SHK-I002")
+        .unwrap_or_else(|| panic!("expected SHK-I002 diagnostic, got: {resp}"));
+    assert_eq!(
+        diag["span"]["file"], 2,
+        "expected SHK-I002 span mapped to b.shiki (file 2), got: {diag}"
+    );
+}
+
+#[test]
+fn pub_pkg_affine_newtype_visibility_across_packages() {
+    let Some(stage) = stage2_bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let dep = dir.path().join("dep_pkg");
+    let app = dir.path().join("app_pkg");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+
+    fs::write(
+        dep.join("shiki.toml"),
+        "[package]\nname = \"dep_pkg\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/secret.shiki"),
+        "module secret\npub(pkg) affine newtype PkgNonce = Int\npub(pkg) linear newtype PkgTok = Int where self > 0\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.shiki"),
+        "module lib\nimport secret\npub fn internal_ok() -> Result[Int, String] {\n  let n = secret.PkgNonce(7)\n  let t = secret.PkgTok.try_from(3)?\n  Ok(n.value() + t.value())\n}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        app.join("shiki.toml"),
+        "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_pkg = { path = \"../dep_pkg\" }\n",
+    )
+    .unwrap();
+
+    // Positive: calling dep_pkg's pub function that uses pub(pkg) affine/linear newtypes internally.
+    fs::write(
+        app.join("src/main.shiki"),
+        "import dep_pkg\nfn main() effects { Console } { println(dep_pkg.internal_ok()) }\n",
+    )
+    .unwrap();
+    let ok = run_stage2(&app, &stage, &["run", "src/main.shiki"]);
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    assert_eq!(stdout(&ok), "Ok(10)\n");
+
+    // Negative: external package cannot construct dep_pkg's pub(pkg) affine newtype.
+    fs::write(
+        app.join("src/main.shiki"),
+        "import dep_pkg.secret\nfn main() { let _ = secret.PkgNonce(1) }\n",
+    )
+    .unwrap();
+    let bad = run_stage2(&app, &stage, &["check", "src/main.shiki"]);
+    assert!(!bad.status.success(), "expected pub(pkg) SHK-N004");
+    assert!(stderr(&bad).contains("SHK-N004"), "{}", stderr(&bad));
 }

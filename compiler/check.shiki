@@ -689,4 +689,18 @@ fn oneshot_and_must_consume_prelude_rules() {
   assert check_package([("@", wrap_linear)]).unwrap_err().code == "SHK-T013"
   let wrap_linear_ok = "linear newtype Handle = Int\nfn f() -> Int { let o = Oneshot(Handle(1))\n o.take().value() }\n"
   assert check_package([("@", wrap_linear_ok)]).is_ok()
+
+  // P2-1: using only Oneshot must NOT activate linear-only `strict` defer restrictions.
+  let oneshot_defer = "fn f() -> Int {\n  let o = Oneshot(1)\n  defer { return 2 }\n  o.take()\n}\n"
+  assert check_package([("@", oneshot_defer)]).is_ok()
+  let must_defer = "fn f() -> Int {\n  let m = MustConsume(1)\n  defer { return 2 }\n  m.take()\n}\n"
+  assert check_package([("@", must_defer)]).unwrap_err().code == "SHK-T013"
+
+  // P2-2: `try_from` as a first-class function value cannot drop a linear parameter.
+  let try_from_fn_val = "linear struct Tx { id: Int }\nconst OPEN: Bool = false\nlinear newtype Gate = Tx where OPEN\nfn f(tx: Tx) -> Option[Result[Gate, String]] { Some(tx).map(Gate.try_from) }\n"
+  assert check_package([("@", try_from_fn_val)]).unwrap_err().code == "SHK-T013"
+
+  // P2-3: explicit `import std.oneshot` keeps unqualified prelude names usable too.
+  let explicit_and_unqualified = "import std.oneshot\nfn f() -> Int {\n  let a = Oneshot(1).take()\n  let b = oneshot.Oneshot(2).take()\n  let c = MustConsume(3).take()\n  let d = oneshot.MustConsume(4).take()\n  a + b + c + d\n}\n"
+  assert check_package([("@", explicit_and_unqualified)]).is_ok()
 }

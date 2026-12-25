@@ -207,14 +207,6 @@ pub fn lexical_reason(source: String) -> String {
     ends = ends.push(tok.end)
   }
   let n = words.len()
-  let mut shadowed_oneshot = false
-  let mut shadowed_must_consume = false
-  for i in 0..<n {
-    if ["struct", "enum", "type", "newtype", "trait", "fn", "const", "effect"].contains(words[i]) && i + 1 < n {
-      if words[i + 1] == "Oneshot" { shadowed_oneshot = true }
-      if words[i + 1] == "MustConsume" { shadowed_must_consume = true }
-    }
-  }
   for i in 0..<n {
     let w = words[i]
     if w == "derive" && i > 0 && words[i - 1] == "@" && i + 1 < n && words[i + 1] == "(" {
@@ -257,9 +249,6 @@ pub fn lexical_reason(source: String) -> String {
       return "affine newtype declaration"
     }
     if w == "std" && i + 2 < n && words[i + 1] == "." && words[i + 2] == "oneshot" {
-      return "standard one-shot wrapper"
-    }
-    if kinds[i] == lexer.Kind.Ident && (w == "Oneshot" && !shadowed_oneshot || w == "MustConsume" && !shadowed_must_consume) && (i == 0 || words[i - 1] != ".") {
       return "standard one-shot wrapper"
     }
     if w == "local" && i + 3 < n && words[i + 1] == "once" && kinds[i + 2] == lexer.Kind.Ident && words[i + 3] == ":" {
@@ -316,6 +305,7 @@ pub fn lexical_reason(source: String) -> String {
       return "non-F64 Quantity type"
     }
   }
+  if resolve.uses_oneshot(source) { return "standard one-shot wrapper" }
   nat_syntax(Scan { words, kinds, starts, ends })
 }
 
@@ -1912,4 +1902,12 @@ fn affine_linear_newtype_and_oneshot_lexical_detection() {
   assert lexical_reason("// affine newtype Nonce = String\nfn main() { let _ = \"Oneshot MustConsume\" }\n") == ""
   assert lexical_reason("struct Oneshot { x: Int }\nfn main() { let o = Oneshot { x: 1 }\n let _ = o.x }\n") == ""
   assert lexical_reason("struct MustConsume { x: Int }\nfn main() { let m = MustConsume { x: 1 }\n let _ = m.x }\n") == ""
+  // P1-1: enum variants, non-std.oneshot selective imports, and import aliases shadow prelude names.
+  assert lexical_reason("enum TimerMode { Oneshot, Periodic }\nfn main() { let _ = TimerMode.Oneshot\n let _ = Oneshot }\n") == ""
+  assert lexical_reason("import chan.{Oneshot}\nfn main() { let _ = Oneshot }\n") == ""
+  assert lexical_reason("import foo as Oneshot\nfn main() { let _ = Oneshot.make() }\n") == ""
+  assert lexical_reason("import foo.MustConsume\nfn main() { let _ = MustConsume.make() }\n") == ""
+  // Enum variant payload mentioning prelude Oneshot still requires Stage 2.
+  assert lexical_reason("enum Holder { Wrap(Oneshot[Int]) }\nfn main() {}\n") == "standard one-shot wrapper"
+  assert lexical_reason("import std.oneshot.{Oneshot}\nfn main() { let o = Oneshot(1)\n let _ = o.take() }\n") == "standard one-shot wrapper"
 }
