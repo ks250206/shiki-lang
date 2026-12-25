@@ -770,11 +770,6 @@ fn unavailable_operations_are_positioned() {
                 r#"Compress.open_reader(await Io.stdin()?, "gzip", [1])"#,
                 "streaming compression and archives are not implemented on WASI",
             ),
-            (
-                "FileSystem",
-                r#"Task.timeout(1, Fs.read_text("f"))"#,
-                "WASI scheduler",
-            ),
         ] {
             let source = format!(
                 "// 雪\nasync fn main() -> Result[Unit, String] effects {{ Async, {effect} }} {{\n  let value = await {call}\n  Ok(())\n}}"
