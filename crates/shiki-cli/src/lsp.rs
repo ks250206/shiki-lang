@@ -16,6 +16,7 @@ mod analysis;
 mod complete;
 mod editor;
 mod navigate;
+mod scoped_imports;
 mod semantic;
 mod symbols;
 mod transport;

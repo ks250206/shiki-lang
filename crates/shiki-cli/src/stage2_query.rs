@@ -136,10 +136,12 @@ pub struct AnalysisReferenceGroup {
 }
 
 /// Optional worker data. All spans use the same original bytes as the
-/// public type and reference tables. Tokens cover the entry module only.
+/// public type and reference tables. Dependency tokens follow request order after the entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorData {
     pub tokens: Vec<(usize, usize, String)>,
+    #[serde(default)]
+    pub dependencies: Vec<Vec<(usize, usize, String)>>,
     pub facts: Vec<EditorFact>,
 }
 

@@ -288,6 +288,52 @@ fn closure_hints_and_incomplete_receiver_completions() {
     c.finish();
 }
 
+// A telemetry module with independently typed channels, calibration,
+// trait dispatch, loops and aggregation, plus the same Phase 17 probes.
+fn telemetry(source: &str) -> String {
+    let mut program = format!("{source}\npub trait Reading {{ fn scaled(self: Self) -> Int }}\n");
+    for channel in [
+        "Temperature",
+        "Pressure",
+        "Humidity",
+        "Altitude",
+        "Velocity",
+        "Voltage",
+        "Current",
+        "Power",
+        "Frequency",
+        "Distance",
+    ] {
+        let name = channel.to_lowercase();
+        program.push_str(&format!(
+            r#"
+pub struct {channel} {{
+  pub raw: Int,
+  pub offset: Int,
+  pub scale: Int,
+}}
+
+impl Reading for {channel} {{
+  fn scaled(self: Self) -> Int {{
+    (self.raw + self.offset) * self.scale
+  }}
+}}
+
+pub fn {name}_above(samples: Array[{channel}], threshold: Int) -> Int {{
+  let mut count = 0
+  for sample in samples {{
+    let reading = sample.scaled()
+    if reading > threshold {{ count = count + 1 }}
+  }}
+  count
+}}
+"#
+        ));
+    }
+    assert!(program.lines().count() >= 200);
+    program
+}
+
 /// Measure a complete editor cycle including diagnostics and six sequential
 /// interactive round trips. Separately gate the interactive part of each cycle.
 #[test]
@@ -295,9 +341,15 @@ fn closure_hints_and_incomplete_receiver_completions() {
 fn semantic_latency() {
     const N: usize = 20;
     let binary = stage2().expect("set SHIKI_TEST_STAGE2");
-    let mut totals: [Vec<Duration>; 4] = Default::default();
-    let mut interactive: [Vec<Duration>; 4] = Default::default();
+    let mut totals: [Vec<Duration>; 5] = Default::default();
+    let mut interactive: [Vec<Duration>; 5] = Default::default();
     let source = format!("import std.math\n{PHASE17}\npub fn pi() -> F64 {{ math.pi() + 1.0 }}\n");
+    let large = telemetry(&source);
+    println!(
+        "telemetry lines={} bytes={}",
+        large.lines().count(),
+        large.len()
+    );
     for _ in 0..N {
         let mut c = Client::defaults(&binary);
         let main = c.uri.clone();
@@ -346,8 +398,17 @@ fn semantic_latency() {
             totals[workload].push(start.elapsed());
         }
         c.finish();
+        let mut c = Client::defaults(&binary);
+        let start = Instant::now();
+        c.open(&large);
+        assert_eq!(c.report(1)["diagnostics"], json!([]));
+        let queries = Instant::now();
+        c.check_features(&large, "value}");
+        interactive[4].push(queries.elapsed());
+        totals[4].push(start.elapsed());
+        c.finish();
     }
-    for (i, name) in ["cold", "warm", "burst24", "documents4"]
+    for (i, name) in ["cold", "warm", "burst24", "documents4", "telemetry"]
         .into_iter()
         .enumerate()
     {
@@ -424,5 +485,310 @@ fn phase17_scopes_lints_and_range_filtering() {
     let reply = c.next();
     assert_eq!(reply["result"].as_array().unwrap().len(), 1, "{reply}");
     assert_eq!(reply["result"][0]["label"], ": Array[Int]");
+    c.finish();
+}
+
+fn completion(c: &mut Client, src: &str, at: &str) -> Vec<String> {
+    c.query("completion", src, at)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["label"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn checked_client(src: &str) -> Option<Client> {
+    let mut c = Client::defaults(&stage2()?);
+    c.open(src);
+    let report = c.report(1);
+    for d in report["diagnostics"].as_array().unwrap() {
+        assert!(d["severity"] != 1 && d["code"] != "SHK-W001", "{d}");
+    }
+    Some(c)
+}
+
+#[test]
+fn lowered_parameters_do_not_leak_names_or_shift_argument_hints() {
+    let src = r#"extern "C" fn identity(n: Int) -> Int effects { Unsafe }
+struct P { x: Int }
+impl P { fn bump(mut self: Self) -> Int { self.x = self.x + 1; self.x } }
+fn bump(mut n: Int, by: Int) -> Int { n = n + by; n }
+fn pair((x, y): (Int, Int)) -> Int { x + y }
+fn main() { let _ = [1, ..[2]]; let a = bump(1,2); let b = pair((1,2)); let _ = P { x:a+b }.bump() }"#;
+    let Some(mut c) = checked_client(src) else {
+        return;
+    };
+    for (at, name) in [("n = n", "n"), ("self.x =", "self"), ("x + y", "x")] {
+        let items = completion(&mut c, src, at);
+        assert!(items.iter().any(|s| s == name), "{name}: {items:?}");
+        assert!(
+            !items
+                .iter()
+                .any(|s| s.contains("mut ") || s.contains("param$") || s.contains("x, y"))
+        );
+    }
+    let hints = c.query("inlayHint", src, "");
+    let params: Vec<_> = hints
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["kind"] == 2)
+        .map(|h| (&h["label"], &h["position"]))
+        .collect();
+    assert_eq!(params, [(&json!("by:"), &pos(src, "2); let b"))]);
+    c.finish();
+}
+
+#[test]
+fn generated_members_preserve_record_identity_and_fields() {
+    let src = r#"newtype Id = Int
+struct R { x: Int, invariant x > 0 }
+@bitfield(U16Be, msb0)
+struct Ctl { @bits(4) offset: U8, syn: Bool }
+@packet
+struct Header { tag: U8 }
+fn main() {
+  let _ = [1, ..[2]]
+  let a = Id(1)
+  let _ = a.value()
+  let r = R {x: 1}
+  let _ = r.x
+  let _ = R.try_from(1)
+  let c = Ctl.from_bits(4096u16).unwrap()
+  let _ = c.to_bits()
+  let h = Header { tag: 1u8 }
+  let _ = h.to_bytes()
+}"#;
+    let Some(mut c) = checked_client(src) else {
+        return;
+    };
+    for (at, header) in [
+        ("Id(1)", "newtype Id"),
+        ("R.try_from", "struct R"),
+        ("Ctl.from_bits", "struct Ctl"),
+        ("Header { tag: 1", "struct Header"),
+    ] {
+        let hover = c.query("hover", src, at);
+        assert!(
+            hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .starts_with(header),
+            "{hover}"
+        );
+    }
+    for (at, name) in [
+        ("value()", "value"),
+        ("x\n  let _ = R", "x"),
+        ("try_from(", "try_from"),
+        ("to_bits()", "to_bits"),
+        ("to_bits()", "with_syn"),
+        ("to_bytes()", "to_bytes"),
+    ] {
+        let items = completion(&mut c, src, at);
+        assert!(items.iter().any(|s| s == name), "{name}: {items:?}");
+    }
+    c.finish();
+}
+
+#[test]
+fn hints_skip_type_arguments_named_arguments_and_shorthand() {
+    let src = r#"fn pair[A,B](left: A, right: B) -> (A,B) { (left,right) }
+fn address(host: String, port: Int = 80) -> String { host + port.to_string() }
+fn main() {
+  let host = "x"
+  let _ = pair[String,Int]("x",1)
+  let _ = address(host, port: 8080)
+  let _ = address(host:)
+  let _ = address(port: 90, host: "y")
+}"#;
+    let Some(mut c) = checked_client(src) else {
+        return;
+    };
+    let hints = c.query("inlayHint", src, "");
+    let params: Vec<_> = hints
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["kind"] == 2)
+        .map(|h| json!([h["label"], h["position"]]))
+        .collect();
+    assert_eq!(
+        params,
+        [
+            json!(["left:", pos(src, "\"x\",1")]),
+            json!(["right:", pos(src, "1)\n")])
+        ]
+    );
+    c.finish();
+}
+
+#[test]
+fn folded_macro_and_function_have_distinct_declarations_and_references() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    locked_project(c.dir.path());
+    let library = "pub macro twice(n:Int)->Int { n*2 }\npub fn twice(x:Int)->Int{x}";
+    fs::write(c.dir.path().join("src/sizes.shiki"), library).unwrap();
+    let src = "import sizes as m\nfn main() { let x=comptime { m.twice!(2) }; let y=m.twice!(x); assert m.twice(y)==8 }";
+    c.open(src);
+    assert_eq!(c.report(1)["diagnostics"], json!([]));
+    let lib = c.uri.replace("main.shiki", "sizes.shiki");
+    for at in ["twice!(2)", "twice!(x)", "twice(y)"] {
+        let decl = c.query("definition", src, at);
+        assert_eq!(decl["uri"], lib);
+        let is_macro = at.contains('!');
+        assert_eq!(
+            decl["range"]["start"],
+            pos(library, if is_macro { "twice(n" } else { "twice(x" })
+        );
+        let refs = c.query("references", src, at);
+        assert_eq!(
+            refs.as_array().unwrap().len(),
+            if is_macro { 3 } else { 2 },
+            "{refs}"
+        );
+    }
+    assert_eq!(completion(&mut c, src, "twice!(2)"), ["twice", "twice!"]);
+    c.finish();
+}
+
+#[test]
+fn incomplete_expressions_keep_scoped_names_and_close_calls_at_cursor() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    for (index, tail) in ["let y = ", "if p", "match p"].into_iter().enumerate() {
+        let src = format!(
+            "struct Point {{ x: Int }}\nfn run(param: Int) {{ let p = [param, ..[2]]; {tail}\n}}"
+        );
+        let version = index as i64 + 1;
+        if index == 0 {
+            c.open(&src);
+        } else {
+            c.change(version, &src);
+        }
+        c.report(version);
+        let items = completion(&mut c, &src, "\n}");
+        for name in ["run", "Point", "p", "param"] {
+            assert!(items.iter().any(|s| s == name), "{tail} {name}: {items:?}");
+        }
+    }
+    let src = "enum Shape { Circle(Int), Square(Int) }\nfn area(s: Shape) -> Int { match s { Shape.Circle(r) => r, Shape.Square(q) => q } }\nfn main() effects { Console } {\n  println(area(Shape.\n  println(1)\n}\n";
+    c.change(4, src);
+    c.report(4);
+    assert_eq!(
+        completion(&mut c, src, "\n  println(1)"),
+        ["Circle", "Square"]
+    );
+    c.finish();
+}
+
+#[test]
+fn bindings_are_visible_only_in_their_own_block_or_arm() {
+    let src = r#"pub fn test(xs: Array[Int], opt: Option[Int]) -> Int {
+ for i in xs { assert i >= 0 }
+ if let Some(z) = opt { assert z >= 0 }
+ let (x, y) = (1, 2)
+ match opt { Some(v) => v + x, None => y }
+}"#;
+    let Some(mut c) = checked_client(src) else {
+        return;
+    };
+    for (at, name) in [
+        ("i >=", "i"),
+        ("z >=", "z"),
+        ("v + x", "v"),
+        ("v + x", "x"),
+        ("y }", "y"),
+    ] {
+        let items = completion(&mut c, src, at);
+        assert!(items.iter().any(|s| s == name), "{name}: {items:?}");
+    }
+    let items = completion(&mut c, src, "y }");
+    assert!(!items.iter().any(|s| matches!(s.as_str(), "i" | "z" | "v")));
+    c.finish();
+}
+
+#[test]
+fn labels_and_trait_prototypes_are_not_item_references() {
+    let src = "fn size() -> Int { 3 }\nfn f(size: Int) -> Int { size }\ntrait Shape { fn resize(self: Self, size: Int) -> Int }\nfn main() { assert f(size: 3) == size() }";
+    let Some(mut c) = checked_client(src) else {
+        return;
+    };
+    let refs = c.query("references", src, "size() ->");
+    assert_eq!(refs.as_array().unwrap().len(), 2, "{refs}");
+    assert_eq!(refs[1]["range"]["start"], pos(src, "size() }"));
+    for at in ["size: 3", "size: Int) -> Int }"] {
+        assert!(c.query("definition", src, at).is_null());
+    }
+    c.finish();
+}
+
+#[test]
+fn trait_defaults_marker_bounds_and_instantiated_fields() {
+    let src = r#"trait Read {
+ fn get(self: Self) -> Int
+ fn twice(self: Self) -> Int { let v = self.get(); v + v }
+}
+struct P { x: Int }
+impl Read for P { fn get(self: Self) -> Int { self.x } }
+struct Box[T] { value: T }
+fn main() {
+ let p = P { x: 1 }
+ let _ = p.twice()
+ let d: dyn Read + Send = p
+ let _ = d.get()
+ let b = Box { value: 42 }
+ let _ = b.value
+}"#;
+    let Some(mut c) = checked_client(src) else {
+        return;
+    };
+    for (at, name) in [
+        ("twice()", "twice"),
+        ("get()\n let b", "get"),
+        ("v + v", "v"),
+    ] {
+        let items = completion(&mut c, src, at);
+        assert!(items.iter().any(|s| s == name), "{name}: {items:?}");
+    }
+    assert_eq!(
+        c.query("definition", src, "get()\n let b")["range"]["start"],
+        pos(src, "get(self")
+    );
+    let fields = c.query("completion", src, "value\n}");
+    assert_eq!(fields[0]["detail"], "Int", "{fields}");
+    c.finish();
+}
+
+#[test]
+fn loaded_importer_contributes_references_without_opening_it() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    locked_project(c.dir.path());
+    fs::write(
+        c.dir.path().join("src/leaf.shiki"),
+        "pub fn size() -> Int { 3 }\n",
+    )
+    .unwrap();
+    fs::write(
+        c.dir.path().join("src/mid.shiki"),
+        "import leaf\npub fn read() -> Int { leaf.size() }\n",
+    )
+    .unwrap();
+    let src = "import mid\nimport leaf\nfn main() { assert mid.read() == leaf.size() }\n";
+    c.open(src);
+    assert_eq!(c.report(1)["diagnostics"], json!([]));
+    let refs = c.query("references", src, "size()");
+    assert_eq!(refs.as_array().unwrap().len(), 3, "{refs}");
+    for file in ["main", "mid", "leaf"] {
+        assert!(
+            refs.as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["uri"] == c.uri.replace("main.shiki", &format!("{file}.shiki"))),
+            "{refs}"
+        );
+    }
     c.finish();
 }

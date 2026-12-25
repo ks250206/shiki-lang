@@ -946,13 +946,48 @@ fn fact(mapper: SpanMapper, file: Int, kind: String, span: Span, parent: Span, d
   "{\"kind\":" + quote(kind) + ",\"span\":" + opt_loc_json(Some(at)) + ",\"parent\":" + opt_loc_json(Some(owner)) + ",\"detail\":" + quote(detail) + "}"
 }
 
-fn editor_facts(modules: Array[Module], mapper: SpanMapper) -> String {
+fn pattern_facts(out: Array[String], mapper: SpanMapper, file: Int, arena: Array[Expr], id: Int, scope: Span) -> Array[String] {
+  let mut result = out
+  let node = arena[id]
+  match node.kind {
+    Syntax.Pat(ast.Pattern.Bind(n)) | Syntax.Pat(ast.Pattern.At(n)) => {
+      result = result.push(fact(mapper, file, "pattern", n.span, scope, ""))
+    },
+    Syntax.Pat(_) => (),
+    _ => return result,
+  }
+  for child in node.children { result = pattern_facts(result, mapper, file, arena, child, scope) }
+  result
+}
+
+// Only positional value arguments occupy hint slots. The parser encodes
+// named arguments (including shorthand) as calls to @argument:name.
+fn argument_facts(out: Array[String], mapper: SpanMapper, file: Int, arena: Array[Expr], children: Array[Int], callee: Span) -> Array[String] {
+  let mut result = out
+  for id in children {
+    let child = arena[id]
+    match child.kind {
+      Syntax.Annotation(_) => continue,
+      Syntax.Expr(ExprKind.Call(key)) if key.text.starts_with("@argument:") => continue,
+      _ => { result = result.push(fact(mapper, file, "argument", child.span, callee, "")) },
+    }
+  }
+  result
+}
+
+fn editor_facts(modules: Array[Module], mapper: SpanMapper, trees: Map[String, Program]) -> String {
   let mut out: Array[String] = []
   for md in modules {
-    let p = md.program
+    // Expansion discards macros and folds their calls. Keep the original
+    // lexical scopes and use sites, even when checking succeeded.
+    let p = trees.get(md.path).unwrap_or(md.program)
     let file = md.file
+    let mut records: Set[(Int, Int)] = Set.new()
     for s in p.structs {
+      records = records.insert((s.name.span.start, s.name.span.end))
+      for g in s.generics { out = out.push(fact(mapper, file, "generic", g.name.span, s.name.span, "")) }
       for f in s.fields {
+        if f.name.text.starts_with("@") { continue }
         out = out.push(fact(mapper, file, "field", f.name.span, s.name.span, visibility_name(f.visibility)))
         out = out.push(fact(mapper, file, "annotation", f.ty.span, f.name.span, ""))
       }
@@ -960,40 +995,78 @@ fn editor_facts(modules: Array[Module], mapper: SpanMapper) -> String {
     for en in p.enums {
       for v in en.variants { out = out.push(fact(mapper, file, "variant", v.name.span, en.name.span, "")) }
     }
+    let mut functions = p.functions
     for tr in p.traits {
       for m in tr.methods { out = out.push(fact(mapper, file, "traitMethod", m.name.span, tr.name.span, "")) }
+      for m in tr.defaults {
+        out = out.push(fact(mapper, file, "defaultMethod", m.signature.name.span, tr.name.span, ""))
+      }
+      functions = functions.concat(tr.defaults)
     }
     for m in p.macros {
       out = out.push(fact(mapper, file, "macro", m.signature.name.span, m.signature.name.span, visibility_name(m.visibility)))
     }
-    let mut functions = p.functions
     for imp in p.impls {
       if imp.derived { continue }
-      functions = functions.concat(imp.methods)
+      if let Some(tr) = imp.interface {
+        out = out.push(fact(mapper, file, "implements", tr.span, imp.target.span, resolve.interface_name(imp)))
+      }
       for m in imp.methods {
-        out = out.push(fact(mapper, file, "method", m.signature.name.span, imp.target.span, resolve.interface_name(imp)))
+        let key = m.signature.name
+        if key.span.start >= SYNTHETIC || records.contains((key.span.start, key.span.end)) {
+          // No declaration site exists. Only advertise the member, never
+          // turn its type's span into a method or a self parameter.
+          out = out.push(fact(mapper, file, "generatedMethod", imp.target.span, imp.target.span, key.text))
+          continue
+        }
+        functions = functions.push(m)
+        out = out.push(fact(mapper, file, "method", key.span, imp.target.span, resolve.interface_name(imp)))
       }
     }
     for f in functions {
       let name = f.signature.name.span
-      if f.signature.name.text.contains("@") {
-        let owner = f.signature.name.text.split("@")[0]
-        out = out.push(fact(mapper, file, "associated", name, name, owner))
+      let key = f.signature.name.text
+      if f.extern_c || key.contains("$") { continue }
+      if name.start >= SYNTHETIC || records.contains((name.start, name.end)) {
+        if key.contains("@") {
+          let parts = key.split("@")
+          for s in p.structs {
+            if s.name.text == parts[0] {
+              out = out.push(fact(mapper, file, "generatedAssociated", s.name.span, s.name.span, parts[1]))
+            }
+          }
+        }
+        continue
       }
+      if key.contains("@") {
+        out = out.push(fact(mapper, file, "associated", name, name, key.split("@")[0]))
+      }
+      let mut slot = 0
       for a in f.signature.params {
-        out = out.push(fact(mapper, file, "parameter", a.name.span, name, ""))
-        if let Some(ty) = a.annotation { out = out.push(fact(mapper, file, "annotation", ty.span, a.name.span, "")) }
+        if !a.mutable && !a.name.text.starts_with("param$") && a.name.span.start < SYNTHETIC {
+          out = out.push(fact(mapper, file, "parameter", a.name.span, name, slot.to_string()))
+          if let Some(ty) = a.annotation { out = out.push(fact(mapper, file, "annotation", ty.span, a.name.span, "")) }
+        }
+        if a.name.text != "self" { slot = slot + 1 }
       }
+      if f.body >= 0 { out = out.push(fact(mapper, file, "body", p.arena[f.body].span, name, "")) }
       for id in f.preconditions { out = out.push(fact(mapper, file, "requires", p.arena[id].span, name, "")) }
       for id in f.postconditions { out = out.push(fact(mapper, file, "ensures", p.arena[id].span, name, "")) }
       if let Some(id) = f.measure { out = out.push(fact(mapper, file, "decreases", p.arena[id].span, name, "")) }
     }
-    if map_file(mapper, file) != 0 { continue }
     for e in p.arena {
+      if e.span.start >= SYNTHETIC || records.contains((e.span.start, e.span.end)) { continue }
+      if let Syntax.Expr(ExprKind.MacroCall(n)) = e.kind {
+        out = out.push(fact(mapper, file, "macroUse", n.span, n.span, n.text))
+      }
+      if map_file(mapper, file) != 0 { continue }
       match e.kind {
         Syntax.Expr(ExprKind.Block) => {
           for id in e.children {
             let stmt = p.arena[id]
+            if stmt.kind == Syntax.Stmt(Statement.Bind) && !stmt.children.is_empty() {
+              out = pattern_facts(out, mapper, file, p.arena, stmt.children[0], e.span)
+            }
             if let Syntax.Stmt(Statement.Let(n, _, _)) = stmt.kind {
               out = out.push(fact(mapper, file, "local", n.span, e.span, ""))
               for child in stmt.children {
@@ -1010,11 +1083,21 @@ fn editor_facts(modules: Array[Module], mapper: SpanMapper) -> String {
             out = out.push(fact(mapper, file, kind, names[i].span, e.span, ""))
           }
         },
-        Syntax.Expr(ExprKind.Call(n)) => {
-          for id in e.children { out = out.push(fact(mapper, file, "argument", p.arena[id].span, n.span, "")) }
+        Syntax.Expr(ExprKind.For(_)) => {
+          out = pattern_facts(out, mapper, file, p.arena, e.children[0], p.arena[e.children.last().unwrap()].span)
+        },
+        Syntax.Expr(ExprKind.Match(arms)) => {
+          for arm in arms {
+            let body = p.arena[arm.body].span
+            let start = match arm.guard { Some(id) => p.arena[id].span.start, None => body.start }
+            out = pattern_facts(out, mapper, file, p.arena, arm.pattern, Span { start, end: body.end })
+          }
+        },
+        Syntax.Expr(ExprKind.Call(n)) if !n.text.starts_with("@") => {
+          out = argument_facts(out, mapper, file, p.arena, e.children, n.span)
         },
         Syntax.Expr(ExprKind.Method(n)) => {
-          for i in 1..<e.children.len() { out = out.push(fact(mapper, file, "argument", p.arena[e.children[i]].span, n.span, "")) }
+          out = argument_facts(out, mapper, file, p.arena, e.children[1..<e.children.len()], n.span)
         },
         _ => (),
       }
@@ -1170,7 +1253,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
   let mut facts = "[]"
   if syntax_broken {
     let fallback_mods = parse_fallback_modules(specialized, Set.new())
-    if editor { facts = editor_facts(fallback_mods, req_mapper) }
+    if editor { facts = editor_facts(fallback_mods, req_mapper, Map.new()) }
     symbols = extract_symbols(sources, specialized, fallback_mods, req_mapper, None, tables)
   } else {
     let (load_order, trees) = resolve.order_with(specialized, cached)
@@ -1178,7 +1261,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
     match resolve.load_with(specialized, trees) {
       Err(p) => {
         let fallback_mods = parse_fallback_modules(specialized, Set.new())
-        if editor { facts = editor_facts(fallback_mods, req_mapper) }
+        if editor { facts = editor_facts(fallback_mods, req_mapper, Map.new()) }
         symbols = extract_symbols(sources, specialized, fallback_mods, req_mapper, None, tables)
         // Primary diagnostic uses `order_mapper` (DFS -> request), while `fallback_mods`
         // declaration lookups (`related` / `suggestedFixes`) use `req_mapper` (request order).
@@ -1197,7 +1280,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
         let mapper = SpanMapper { limits, passes, synthetics: mod_synthetics, file_map: fmap }
         let unused_mods = parse_fallback_modules(specialized, loaded_req)
         let unused_syms = extract_symbols(sources, specialized, unused_mods, req_mapper, None, tables)
-        if editor { facts = editor_facts(modules, mapper) }
+        if editor { facts = editor_facts(modules, mapper, trees) }
         match resolve.globals(modules) {
           Err(p) => {
             symbols = extract_symbols(sources, specialized, modules, mapper, None, tables).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
@@ -1284,7 +1367,11 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
     "{\"definition\":" + loc_json(group.0.file, group.0.start, group.0.end) + ",\"references\":" + uses + "}"
   }).collect())
 
-  let extra = if editor { ",\"editor\":{\"tokens\":" + editor_tokens(sources[0].1) + ",\"facts\":" + facts + "}" } else { "" }
+  let extra = if editor {
+    let mut dependencies: Array[String] = []
+    for i in 1..<sources.len() { dependencies = dependencies.push(editor_tokens(sources[i].1)) }
+    ",\"editor\":{\"tokens\":" + editor_tokens(sources[0].1) + ",\"dependencies\":" + list(dependencies) + ",\"facts\":" + facts + "}"
+  } else { "" }
   (true, "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json + extra + "}", saved)
 }
 

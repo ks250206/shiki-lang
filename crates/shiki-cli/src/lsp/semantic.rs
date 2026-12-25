@@ -16,7 +16,7 @@ fn entry(start: usize, end: usize) -> Loc {
 fn base(ty: &str) -> &str {
     ty.trim()
         .trim_start_matches("dyn ")
-        .split('[')
+        .split(['[', '+'])
         .next()
         .unwrap_or_default()
         .trim()
@@ -24,6 +24,46 @@ fn base(ty: &str) -> &str {
 
 fn plain(ty: &str) -> &str {
     base(ty).rsplit([':', '.']).next().unwrap_or_default()
+}
+
+// Split only top-level arguments, e.g. Box[Map[K, V], (X, Y)].
+fn type_arguments(ty: &str) -> Vec<&str> {
+    let Some(inner) = ty.split_once('[').and_then(|(_, t)| t.strip_suffix(']')) else {
+        return vec![];
+    };
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut args = vec![];
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                args.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => (),
+        }
+    }
+    args.push(inner[start..].trim());
+    args
+}
+
+fn substitute(ty: &str, params: &HashMap<&str, &str>) -> String {
+    let mut out = String::new();
+    let mut start = 0;
+    for (i, c) in ty
+        .char_indices()
+        .filter(|(_, c)| !c.is_alphanumeric() && *c != '_')
+    {
+        let word = &ty[start..i];
+        out.push_str(params.get(word).copied().unwrap_or(word));
+        out.push(c);
+        start = i + c.len_utf8();
+    }
+    let word = &ty[start..];
+    out.push_str(params.get(word).copied().unwrap_or(word));
+    out
 }
 
 #[derive(Default)]
@@ -34,7 +74,8 @@ pub(super) struct Index {
     modules: HashMap<String, usize>,
     selected: HashMap<String, Loc>,
     annotations: HashMap<Loc, Loc>,
-    parameters: HashMap<Loc, Vec<Loc>>,
+    parameters: HashMap<Loc, BTreeMap<usize, Loc>>,
+    bodies: HashMap<Loc, Loc>,
     owners: HashMap<Loc, String>,
     symbols: HashMap<Loc, usize>,
 }
@@ -97,13 +138,17 @@ impl Analysis {
         let mut index = Index::default();
         let mut names = HashMap::new();
         let mut members = HashMap::new();
+        let mut macros = HashMap::new();
+        let mut macro_uses = BTreeSet::new();
         for (i, s) in self.response.symbols.iter().enumerate() {
             let decl = s.selection_range;
-            if self.text(decl).is_none() {
+            // A generated layout method can map to the record's name.
+            if self.text(decl).is_none() || (s.kind == "method" && self.text(decl) != Some(&s.name))
+            {
                 continue;
             }
-            index.symbols.insert(decl, i);
-            index.kinds.insert(decl, s.kind.clone());
+            index.symbols.entry(decl).or_insert(i);
+            index.kinds.entry(decl).or_insert_with(|| s.kind.clone());
             index.targets.insert(decl, decl);
             if !matches!(s.kind.as_str(), "variant" | "method") {
                 names.insert((decl.file, s.name.as_str()), decl);
@@ -121,7 +166,21 @@ impl Analysis {
                     index.annotations.insert(f.parent, f.span);
                     continue;
                 }
-                "parameter" => index.parameters.entry(f.parent).or_default().push(f.span),
+                "body" => {
+                    index.bodies.insert(f.parent, f.span);
+                    continue;
+                }
+                "macroUse" => {
+                    macro_uses.insert(self.name_site(f.span));
+                    continue;
+                }
+                "parameter" => {
+                    if name != "self" && !index.symbols.contains_key(&f.span) {
+                        let params = index.parameters.entry(f.parent).or_default();
+                        let slot = f.detail.parse().unwrap_or(params.len());
+                        params.insert(slot, f.span);
+                    }
+                }
                 "field" | "method" | "variant" | "traitMethod" | "associated" => {
                     let owner = if f.kind == "associated" {
                         &f.detail
@@ -136,14 +195,18 @@ impl Analysis {
                     index.owners.insert(f.span, plain(owner).to_string());
                     members.insert((f.span.file, plain(owner), name), f.span);
                 }
-                "macro" => {
-                    names.insert((f.span.file, name), f.span);
+                "generatedMethod" | "generatedAssociated" => {
+                    members.insert((f.span.file, parent, f.detail.as_str()), f.parent);
+                    continue;
                 }
-                "local" | "closure" | "inferredClosure" => (),
+                "macro" => {
+                    macros.insert((f.span.file, name), f.span);
+                }
+                "local" | "pattern" | "closure" | "inferredClosure" => (),
                 _ => continue,
             }
             index.targets.insert(f.span, f.span);
-            index.kinds.insert(f.span, f.kind.clone());
+            index.kinds.entry(f.span).or_insert_with(|| f.kind.clone());
         }
         for (i, t) in self.response.types.iter().enumerate() {
             index.types.insert(t.span, i);
@@ -159,45 +222,45 @@ impl Analysis {
                 }
             }
         }
-        let text = &self.request.modules[0].source;
+        let mut aliases = HashMap::new();
         let mut exports = HashMap::new();
-        let module = |path: &str| {
-            self.request.modules.iter().position(|m| {
-                m.key
-                    .split('\0')
-                    .any(|k| k.strip_prefix("alias=").unwrap_or(k) == path)
-            })
-        };
         for (i, m) in self.request.modules.iter().enumerate() {
             if !m.source.contains("import") {
                 continue;
             }
             for import in crate::imports::parse_imports(&m.source).unwrap_or_default() {
-                let Some(file) = module(&import.path) else {
+                let Some(file) = scoped_imports::resolve(&self.request.modules, i, &import.path)
+                else {
                     continue;
                 };
-                if i == 0 && import.names.is_empty() {
-                    index.modules.insert(import.alias.text, file);
+                if import.names.is_empty() {
+                    if i == 0 {
+                        index.modules.insert(import.alias.text.clone(), file);
+                    }
+                    aliases.insert((i, import.alias.text), file);
                 }
                 for n in import.names {
-                    if i == 0 || n.public {
-                        exports.insert((i, n.text), file);
-                    }
+                    exports.insert((i, n.text), (file, n.public));
                 }
             }
         }
-        let exported = |mut file, word: &str| {
-            for _ in 0..=self.request.modules.len() {
-                if let Some(&d) = names.get(&(file, word)) {
+        let exported = |mut file, word: &str, is_macro: bool| {
+            let table = if is_macro { &macros } else { &names };
+            for depth in 0..=self.request.modules.len() {
+                if let Some(&d) = table.get(&(file, word)) {
                     return Some(d);
                 }
-                file = *exports.get(&(file, word.to_owned()))?;
+                let &(next, public) = exports.get(&(file, word.to_owned()))?;
+                if depth > 0 && !public {
+                    return None;
+                }
+                file = next;
             }
             None
         };
         for (file, name) in exports.keys() {
             if *file == 0
-                && let Some(d) = exported(0, name)
+                && let Some(d) = exported(0, name, false)
             {
                 index.selected.insert(name.clone(), d);
             }
@@ -205,52 +268,78 @@ impl Analysis {
         // Types, folded constants and enum constructors do not necessarily
         // enter infer.defs. Resolve them from the worker's declaration table,
         // respecting explicit imports and already resolved shadowing locals.
-        let mut prev = "";
-        let mut previous_site = entry(0, 0);
-        let mut qualifier = entry(0, 0);
-        for (start, end, kind) in self.tokens() {
-            if kind == "comment" {
-                continue;
-            }
-            let site = entry(*start, *end);
-            let Some(word) = text.get(*start..*end) else {
+        for (current, m) in self.request.modules.iter().enumerate() {
+            let tokens = if current == 0 {
+                self.tokens()
+            } else if let Some(tokens) = self
+                .response
+                .editor
+                .as_ref()
+                .and_then(|e| e.dependencies.get(current - 1))
+            {
+                tokens
+            } else {
                 continue;
             };
-            if kind == "identifier" && !index.targets.contains_key(&site) {
-                let decl = if prev == "." {
-                    let target = index.targets.get(&qualifier);
-                    if let Some(d) = target.filter(|d| d.start == d.end) {
-                        exported(d.file, word)
-                    } else {
-                        // Dynamic dispatch has no concrete implementation
-                        // target in infer.defs. Follow the receiver's trait.
-                        let receiver = index.types.get(&qualifier).map_or_else(
-                            || self.text(qualifier).unwrap_or_default(),
-                            |&i| plain(&self.response.types[i].ty),
-                        );
-                        let file = exported(0, receiver)
-                            .or(target.copied())
-                            .map_or(0, |d| d.file);
-                        members.get(&(file, receiver, word)).copied()
-                    }
-                } else if let Some(&file) = index.modules.get(word) {
-                    Some(Loc {
-                        file,
-                        start: 0,
-                        end: 0,
-                    })
-                } else {
-                    exported(0, word)
+            let text = &m.source;
+            let mut prev = "";
+            let mut previous_site = entry(0, 0);
+            let mut qualifier = entry(0, 0);
+            let mut stream = tokens.iter().filter(|t| t.2 != "comment").peekable();
+            while let Some(&(start, end, ref kind)) = stream.next() {
+                let site = Loc {
+                    file: current,
+                    start,
+                    end,
                 };
-                if let Some(d) = decl {
-                    index.targets.insert(site, d);
+                let Some(word) = text.get(start..end) else {
+                    continue;
+                };
+                let next = stream.peek().and_then(|t| text.get(t.0..t.1));
+                let label = next == Some(":") && matches!(prev, "{" | "," | "(");
+                let is_macro = macro_uses.contains(&site) || next == Some("!");
+                if kind == "identifier"
+                    && !label
+                    && (is_macro || !index.targets.contains_key(&site))
+                {
+                    let decl = if prev == "." {
+                        let target = index.targets.get(&qualifier);
+                        if let Some(d) = target.filter(|d| d.start == d.end) {
+                            exported(d.file, word, is_macro)
+                        } else {
+                            // Dynamic dispatch has no concrete implementation target.
+                            let receiver = index.types.get(&qualifier).map_or_else(
+                                || self.text(qualifier).unwrap_or_default(),
+                                |&i| plain(&self.response.types[i].ty),
+                            );
+                            let file = exported(current, receiver, false)
+                                .or(target.copied())
+                                .map_or(current, |d| d.file);
+                            members.get(&(file, receiver, word)).copied()
+                        }
+                    } else if is_macro {
+                        exported(current, word, true)
+                    } else if let Some(&file) = aliases.get(&(current, word.to_owned())) {
+                        Some(Loc {
+                            file,
+                            start: 0,
+                            end: 0,
+                        })
+                    } else {
+                        exported(current, word, false)
+                    };
+                    if let Some(d) = decl {
+                        index.targets.insert(site, d);
+                    } else if is_macro {
+                        index.targets.remove(&site);
+                    }
                 }
+                if word == "." {
+                    qualifier = previous_site;
+                }
+                previous_site = site;
+                prev = word;
             }
-            if word == "." {
-                qualifier = previous_site;
-            }
-            previous_site = site;
-            prev = word;
         }
         index
     }
@@ -280,6 +369,7 @@ impl Analysis {
         if include {
             found.push(self.definition(decl)?);
         }
+        let mut seen = BTreeSet::new();
         for root in roots.values() {
             let Some(file) = root.request.modules.iter().position(|m| &m.path == uri) else {
                 continue;
@@ -295,19 +385,148 @@ impl Analysis {
                     }
                 }
             }
-            let lines = Positions::new(&root.request.modules[0].source);
-            for (&site, d) in root.index.targets.iter().take_while(|(s, _)| s.file == 0) {
-                if site != target && targets.contains(d) && root.text(site).is_some() {
+            let mut positions = HashMap::new();
+            for (&site, d) in &root.index.targets {
+                if site == target || !targets.contains(d) || root.text(site).is_none() {
+                    continue;
+                }
+                let module = &root.request.modules[site.file];
+                if seen.insert((&module.path, site.start, site.end)) {
+                    let lines = positions
+                        .entry(site.file)
+                        .or_insert_with(|| Positions::new(&module.source));
                     let range = lines.range(Span {
-                        file: 0,
+                        file: site.file,
                         start: site.start,
                         end: site.end,
                     });
-                    found.push(json!({"uri":root.request.modules[0].path,"range":range}));
+                    found.push(json!({"uri":module.path,"range":range}));
                 }
             }
         }
         Some(Value::Array(found))
+    }
+
+    // ADR 0111. Inference resolves the supplied fields of a default
+    // literal but does not check omitted fields until lowering. Use those
+    // resolved identities and the declaration annotations, without lowering.
+    pub(super) fn missing_defaults(&self) -> Vec<shiki_compiler::stage2_query::AnalysisDiagnostic> {
+        let mut errors = vec![];
+        let text = &self.request.modules[0].source;
+        if !text.contains("..") || !self.response.diagnostics.is_empty() {
+            return errors;
+        }
+        let mut braces = vec![];
+        let mut prev = "";
+        for &(s, e, ref kind) in self.tokens() {
+            if kind == "comment" {
+                continue;
+            }
+            let Some(word) = text.get(s..e) else { continue };
+            match word {
+                "{" => braces.push((s, BTreeSet::new())),
+                "}" => {
+                    let Some((open, fields)) = braces.pop() else {
+                        continue;
+                    };
+                    if prev != ".." {
+                        continue;
+                    }
+                    let Some(t) = self.response.types.iter().find(|t| {
+                        t.span.file == 0
+                            && t.span.end == e
+                            && t.span.start < open
+                            && self.text(t.span).is_some_and(|s| !s.starts_with('{'))
+                    }) else {
+                        continue;
+                    };
+                    let Some(&record) = self
+                        .index
+                        .targets
+                        .get(&entry(t.span.start, text[..open].trim_end().len()))
+                    else {
+                        continue;
+                    };
+                    if self.kind(record) != "struct" {
+                        continue;
+                    }
+                    for f in self
+                        .facts()
+                        .iter()
+                        .filter(|f| f.kind == "field" && f.parent == record)
+                    {
+                        let Some(ty) = self.index.annotations.get(&f.span) else {
+                            continue;
+                        };
+                        let source = &self.request.modules[ty.file].source;
+                        if fields.contains(&f.span)
+                            || source[ty.end..].trim_start().starts_with('=')
+                        {
+                            continue;
+                        }
+                        let name = self.text(f.span).unwrap_or_default();
+                        errors.push(shiki_compiler::stage2_query::AnalysisDiagnostic {
+                            severity: "error".into(),
+                            code: "SHK-T002".into(),
+                            message: format!(
+                                "missing required field '{name}' of {} (no default value declared)",
+                                t.ty
+                            ),
+                            span: Some(t.span),
+                            related: vec![],
+                            suggested_fixes: vec![],
+                        });
+                        break;
+                    }
+                }
+                _ if let Some((_, fields)) = braces.last_mut()
+                    && matches!(prev, "{" | ",")
+                    && let Some(&decl) = self.index.targets.get(&entry(s, e)) =>
+                {
+                    fields.insert(decl);
+                }
+                _ => (),
+            }
+            if word != "," || prev != ".." {
+                prev = word;
+            }
+        }
+        errors
+    }
+
+    // A syntax error in a later item prevents the parser from expanding
+    // layouts. Ask the same worker for independent errors in prior records.
+    pub(super) fn layout_prefix(&self) -> Option<usize> {
+        let text = &self.request.modules[0].source;
+        if !text.contains("@bitfield") && !text.contains("@packet") {
+            return None;
+        }
+        let error = self
+            .response
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "SHK-P001")
+            .filter_map(|d| d.span.filter(|s| s.file == 0))
+            .map(|s| s.start)
+            .min()?;
+        let mut depth = 0usize;
+        let mut record = false;
+        let mut end = None;
+        for &(s, e, _) in self.tokens().iter().take_while(|t| t.0 < error) {
+            match text.get(s..e)? {
+                "struct" if depth == 0 => record = true,
+                "{" => depth += 1,
+                "}" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && record {
+                        end = Some(e);
+                        record = false;
+                    }
+                }
+                _ => (),
+            }
+        }
+        end
     }
 
     pub(super) fn binding_lints(&self) -> Vec<crate::development::Finding> {
@@ -363,7 +582,7 @@ impl Analysis {
             let kind = self.kind(decl);
             let symbol = self.symbol(decl);
             let written = || {
-                let start = symbol.map_or(decl.start, |s| s.range.start.min(decl.start));
+                let start = decl.start;
                 let line = source[..start].rfind('\n').map_or(0, |p| p + 1);
                 let header = source[line..]
                     .split(['\n', '{'])
@@ -377,6 +596,35 @@ impl Analysis {
                 }
             };
             let label = match kind {
+                "function" if !self.response.diagnostics.is_empty() => written(),
+                "struct" | "newtype"
+                    if self.facts().iter().any(|f| {
+                        f.parent == decl
+                            && matches!(f.kind.as_str(), "generatedMethod" | "generatedAssociated")
+                            && self.text(site) == Some(&f.detail)
+                    }) =>
+                {
+                    // The generated declaration has no source signature. Use
+                    // the inferred argument and result types of this call.
+                    let call = self
+                        .response
+                        .types
+                        .iter()
+                        .filter(|t| {
+                            t.span.file == site.file
+                                && t.span.start <= site.start
+                                && site.end < t.span.end
+                        })
+                        .min_by_key(|t| t.span.end - t.span.start)?;
+                    let args = self
+                        .facts()
+                        .iter()
+                        .filter(|f| f.kind == "argument" && self.name_site(f.parent) == site)
+                        .filter_map(|f| self.ty(f.span))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("fn {name}.{}({args}) -> {}", self.text(site)?, call.ty)
+                }
                 "struct" | "enum" | "trait" | "type" | "const" | "newtype" => written(),
                 "variant" => format!("{}.{name}", self.index.owners.get(&decl)?),
                 "traitMethod" => {
@@ -473,11 +721,7 @@ impl Analysis {
                         continue;
                     };
                     let index = arguments.entry(key).or_default();
-                    let param = params
-                        .iter()
-                        .filter_map(|&s| self.text(s))
-                        .filter(|n| *n != "self")
-                        .nth(*index);
+                    let param = params.get(index).and_then(|&s| self.text(s));
                     *index += 1;
                     if let Some(name) = param
                         && !name.starts_with('_')
@@ -588,9 +832,9 @@ impl Analysis {
         }
     }
 
-    // Syntax recovery intentionally does not typecheck a broken graph.
-    // For completion alone, blank the unfinished selector without moving
-    // any existing offsets and close outstanding delimiters at EOF.
+    // Blank the unfinished selector, preserving receiver offsets. Match
+    // existing closers first. An unmatched call inside a block must end at
+    // the cursor, before the next statement or the block's closing brace.
     pub(super) fn repair(&self, params: &Value) -> Option<String> {
         if self.response.diagnostics.is_empty() {
             return None;
@@ -599,7 +843,7 @@ impl Analysis {
         let at = offset(text, &params["position"])?;
         let mut source = text.clone();
         let prefix = text[..at].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
-        if let Some(left) = prefix.strip_suffix('.') {
+        if let Some(left) = prefix.strip_suffix('.').filter(|s| !s.ends_with('.')) {
             let end = text.len()
                 - text[at..]
                     .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
@@ -607,26 +851,115 @@ impl Analysis {
             let start = left.strip_suffix('?').unwrap_or(left).len();
             source.replace_range(start..end, &" ".repeat(end - start));
         }
-        let mut close = vec![];
+        let mut stack = vec![];
+        let mut missing = String::new();
         for &(s, e, ref kind) in self.tokens() {
             if kind != "symbol" {
                 continue;
             }
             match text.get(s..e)? {
-                "(" => close.push(')'),
-                "[" => close.push(']'),
-                "{" => close.push('}'),
-                ")" | "]" | "}" => {
-                    close.pop();
+                "(" => stack.push((s, ')')),
+                "[" => stack.push((s, ']')),
+                "{" => stack.push((s, '}')),
+                close @ (")" | "]" | "}") => {
+                    let Some(index) = stack.iter().rposition(|&(_, c)| close.starts_with(c)) else {
+                        continue;
+                    };
+                    for (open, c) in stack.drain(index + 1..).rev() {
+                        if open < at && at <= s && c != '}' {
+                            missing.push(c);
+                        }
+                    }
+                    stack.pop();
                 }
                 _ => (),
             }
         }
-        if !close.is_empty() {
+        while let Some(&(open, c)) = stack.last() {
+            if open >= at || c == '}' {
+                break;
+            }
+            missing.push(c);
+            stack.pop();
+        }
+        source.insert_str(at, &missing);
+        if !stack.is_empty() {
             source.push('\n');
-            source.extend(close.into_iter().rev());
+            source.extend(stack.into_iter().rev().map(|(_, c)| c));
         }
         (source != *text).then_some(source)
+    }
+
+    // A failing parse can omit the entire entry from the declaration
+    // table. Recover names from Stage 2 tokens in the active scopes only.
+    fn lexical_names(&self, at: usize, add: &mut impl FnMut(&str, u8)) {
+        let words: Vec<_> = self
+            .tokens()
+            .iter()
+            .filter(|t| t.2 != "comment")
+            .filter_map(|(s, e, k)| Some((*s, self.text(entry(*s, *e))?, k.as_str())))
+            .collect();
+        let mut scopes = vec![vec![]];
+        let mut params = vec![];
+        let mut signature = false;
+        let mut depth = 0usize;
+        let mut braces = 0usize;
+        for (i, &(start, word, _)) in words.iter().enumerate() {
+            let next = |n: usize| words.get(i + n).map(|t| t.1);
+            if braces == 0
+                && matches!(
+                    word,
+                    "fn" | "struct" | "enum" | "newtype" | "trait" | "type" | "const"
+                )
+                && let Some(&(_, label, "identifier")) = words.get(i + 1)
+            {
+                add(
+                    label,
+                    match word {
+                        "fn" => 3,
+                        "const" => 21,
+                        _ => 7,
+                    },
+                );
+            }
+            match word {
+                "{" => braces += 1,
+                "}" => braces = braces.saturating_sub(1),
+                _ => (),
+            }
+            if start >= at {
+                continue;
+            }
+            match word {
+                "fn" => {
+                    signature = true;
+                    params.clear();
+                }
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                "{" => {
+                    scopes.push(std::mem::take(&mut params));
+                    signature = false;
+                }
+                "}" if scopes.len() > 1 => {
+                    scopes.pop();
+                }
+                "let" | "for" => {
+                    let skip = 1 + usize::from(next(1) == Some("mut"));
+                    if let Some(&(s, name, "identifier")) = words.get(i + skip)
+                        && name != "_"
+                        && s + name.len() <= at
+                    {
+                        scopes.last_mut().unwrap().push(name);
+                    }
+                }
+                _ if signature && depth == 1 && next(1) == Some(":") => params.push(word),
+                _ => (),
+            }
+        }
+        for name in scopes.into_iter().flatten() {
+            add(name, 6);
+        }
     }
 
     pub(super) fn completions(&self, text: &str, at: usize, snippets: bool) -> Value {
@@ -660,7 +993,7 @@ impl Analysis {
                 }
             }
         };
-        if let Some(left) = prefix.strip_suffix('.') {
+        if let Some(left) = prefix.strip_suffix('.').filter(|s| !s.ends_with('.')) {
             let receiver = left.trim_end();
             let optional = receiver.ends_with('?');
             let end = receiver.trim_end_matches('?').trim_end().len();
@@ -679,6 +1012,11 @@ impl Analysis {
             }
         } else {
             module(0);
+            if !self.response.symbols.iter().any(|s| s.file == 0)
+                && !self.response.diagnostics.is_empty()
+            {
+                self.lexical_names(at, &mut add);
+            }
             complete::vocabulary(&mut add);
             add("dyn", 14);
             add("Nat", 7);
@@ -694,8 +1032,13 @@ impl Analysis {
                 .filter(|f| f.span.file == 0 && f.span.end <= at)
             {
                 let scope = match f.kind.as_str() {
-                    "parameter" => self.symbol(f.parent).map(|s| s.range),
-                    "local" | "closure" | "inferredClosure" => Some(f.parent),
+                    "parameter" => self
+                        .index
+                        .bodies
+                        .get(&f.parent)
+                        .copied()
+                        .or_else(|| self.symbol(f.parent).map(|s| s.range)),
+                    "local" | "pattern" | "closure" | "inferredClosure" => Some(f.parent),
                     _ => None,
                 };
                 if scope.is_some_and(|s| s.start <= at && at < s.end)
@@ -780,6 +1123,37 @@ impl Analysis {
                     .map(|_| 0)
             })
         };
+        let applies = |span: Loc| file.is_none_or(|i| i == span.file);
+        for f in self
+            .facts()
+            .iter()
+            .filter(|f| applies(f.parent) && self.text(f.parent).is_some_and(|n| plain(n) == owner))
+        {
+            match f.kind.as_str() {
+                "generatedAssociated" if static_access => add(&f.detail, 3, None),
+                "generatedMethod" if !static_access => add(&f.detail, 2, None),
+                "implements" if !static_access => {
+                    for method in self.facts().iter().filter(|m| {
+                        m.kind == "defaultMethod" && self.text(m.parent) == Some(plain(&f.detail))
+                    }) {
+                        if let Some(word) = self.text(method.span) {
+                            add(word, 2, self.ty(method.span));
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        let generics = self
+            .facts()
+            .iter()
+            .filter(|f| {
+                f.kind == "generic" && applies(f.parent) && self.text(f.parent) == Some(owner)
+            })
+            .filter_map(|f| self.text(f.span));
+        let substitutions: HashMap<_, _> = generics
+            .zip(type_arguments(ty.unwrap_or_default()))
+            .collect();
         for (&span, parent) in &self.index.owners {
             let kind = self.kind(span);
             let implicit = name.is_empty() && ty.is_none() && kind == "variant";
@@ -803,7 +1177,11 @@ impl Analysis {
                 _ => continue,
             };
             if let Some(word) = self.text(span) {
-                add(word, item, self.ty(span));
+                let detail = self.ty(span);
+                let concrete = detail
+                    .filter(|_| kind == "field" && !substitutions.is_empty())
+                    .map(|t| substitute(t, &substitutions));
+                add(word, item, concrete.as_deref().or(detail));
             }
         }
         if ty.is_none() && file.is_none() && !name.is_empty() {
