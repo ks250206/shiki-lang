@@ -1332,7 +1332,11 @@ fn convert[T, X: Conv[T]](x: X) -> T {
             assert!(shiki_syntax::parse_syntax(&src).is_ok(), "{ordinary}");
             assert!(!needs_stage2_frontend(&src), "{ordinary}");
             assert_eq!(stage_a_requires_stage2_source(&src), None, "{ordinary}");
-            assert_eq!(stage0_only_reason(&src), None, "{ordinary}");
+            assert_eq!(
+                stage0_only_reason(&src, Guidance::Syntax),
+                None,
+                "{ordinary}"
+            );
         }
         for special in [
             "impl Tag for Box[Int]",
@@ -1374,7 +1378,7 @@ fn convert[T, X: Conv[T]](x: X) -> T {
                 None,
             ),
         ] {
-            assert_eq!(stage0_only_reason(src), reason, "{src}");
+            assert_eq!(stage0_only_reason(src, Guidance::Syntax), reason, "{src}");
             assert_eq!(shiki_syntax::parse_syntax(src).is_err(), reason.is_some());
         }
     }
