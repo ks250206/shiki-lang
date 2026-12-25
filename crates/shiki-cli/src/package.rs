@@ -226,6 +226,23 @@ pub fn manifest_name(root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Validate mandatory root manifest rules (such as `[package].shiki` and
+/// `[lint]` severity syntax) even if lockfile or dependency resolution failed
+/// earlier. Non-mandatory errors are ignored so caller error/fallback behavior
+/// is preserved.
+pub(super) fn check_root_manifest_mandatory(root: &Path) -> Result<()> {
+    let file = root.join(MANIFEST);
+    let Ok(doc) = read_manifest(root) else {
+        return Ok(());
+    };
+    if let Err(err) = manifest::validate_manifest(&doc, &file, &manifest::current_cli_version())
+        && err.mandatory
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn read_manifest(root: &Path) -> Result<DocumentMut> {
     let file = root.join(MANIFEST);
     let text =

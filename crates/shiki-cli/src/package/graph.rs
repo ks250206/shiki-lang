@@ -1,7 +1,7 @@
 use super::{
     Dependency, LintConfig, MANIFEST, ManifestWarning, Project, Result,
     bundle::{self, Bundle, LIMIT, digest, directory},
-    dedup_warnings, error,
+    check_root_manifest_mandatory, dedup_warnings, error,
     git::{self, GitSelector, TrackMap},
     parse_manifest, root,
 };
@@ -1128,8 +1128,16 @@ fn resolve_with_entry(
                     );
                     resolve_root(root, entry_override, options, cmd)
                 }
-                _ => Err(e),
+                Err(relock_err) if relock_err.mandatory => Err(relock_err),
+                _ => {
+                    check_root_manifest_mandatory(root)?;
+                    Err(e)
+                }
             }
+        }
+        Err(e) if !e.mandatory => {
+            check_root_manifest_mandatory(root)?;
+            Err(e)
         }
         result => result,
     }

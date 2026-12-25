@@ -721,3 +721,65 @@ fn registry_add_displays_declared_permissions_metadata_only_disclaimer() {
         "{stdout}"
     );
 }
+
+#[test]
+fn stale_lock_still_enforces_mandatory_manifest_validation_on_single_file_run() {
+    let dir = tempdir().unwrap();
+    let app = dir.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("shiki.toml"),
+        "[package]\nname = \"locked_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    // Import-free entry file so standalone fallback would trigger if mandatory flag were lost.
+    fs::write(
+        app.join("src/main.shiki"),
+        "fn main() effects { Console } { println(\"ok\") }\n",
+    )
+    .unwrap();
+
+    // Create a valid shiki.lock first.
+    let lock_out = shiki(&app, &["lock"]);
+    assert!(
+        lock_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+    assert!(app.join("shiki.lock").is_file());
+
+    // Edit shiki.toml to require an unsatisfied Shiki version (making shiki.lock stale).
+    fs::write(
+        app.join("shiki.toml"),
+        "[package]\nname = \"locked_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nshiki = \">=99.0\"\n",
+    )
+    .unwrap();
+
+    let cli_ver = env!("CARGO_PKG_VERSION");
+    for args in [
+        &["run", "src/main.shiki"][..],
+        &["check", "src/main.shiki"][..],
+        &["run", "--locked"][..],
+        &["run", "--offline"][..],
+    ] {
+        let out = shiki(&app, args);
+        assert!(
+            !out.status.success(),
+            "{args:?} must fail with SHK-I004 even with stale shiki.lock"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("SHK-I004"), "{args:?}: {err}");
+        assert!(err.contains("locked_app"), "{args:?}: {err}");
+        assert!(err.contains(">=99.0"), "{args:?}: {err}");
+        assert!(err.contains(cli_ver), "{args:?}: {err}");
+    }
+
+    // Even with a corrupted shiki.lock, single-file `shiki run src/main.shiki` still enforces package.shiki.
+    fs::write(app.join("shiki.lock"), "{corrupt").unwrap();
+    let corrupt_out = shiki(&app, &["run", "src/main.shiki"]);
+    assert!(!corrupt_out.status.success());
+    let corrupt_err = String::from_utf8_lossy(&corrupt_out.stderr);
+    assert!(corrupt_err.contains("SHK-I004"), "{corrupt_err}");
+    assert!(corrupt_err.contains(">=99.0"), "{corrupt_err}");
+    assert!(corrupt_err.contains(cli_ver), "{corrupt_err}");
+}
