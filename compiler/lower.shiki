@@ -4163,9 +4163,41 @@ fn bound_arguments(cx: Context, receiver: Int, member: String) -> Option[Array[t
   None
 }
 
+// The trait that declares an associated function `name` called on a type
+// parameter (`T.label(...)`) or `Self` (`Self.label(...)`), or "".
+fn static_bound_trait(cx: Context, owner: Int, name: String) -> String {
+  let param = match cx.arena[owner].kind {
+    Syntax.Expr(ExprKind.Var(n)) => n.text,
+    _ => return "",
+  }
+  if !cx.names.contains(param) && param != "Self" {
+    return ""
+  }
+  let f = cx.p.functions[cx.source]
+  let mut bounds: Array[String] = []
+  for b in infer.bounds_of(f.function.signature) {
+    if b.param.text == param { bounds = bounds.push(resolve.canonical(cx.p.g, f.home, resolve.head(b.bound))) }
+  }
+  if param == "Self" && cx.source >= cx.p.roots {
+    let m = cx.p.methods[cx.source - cx.p.roots]
+    if m.interface != "" { bounds = bounds.push(m.interface) }
+  }
+  for q in bounds {
+    if let Some(tr) = cx.p.table.traits.get(q) {
+      for (j, slot) in cx.p.slots[tr].iter().enumerate() {
+        if slot.name.text == name && (slot.params.is_empty() || slot.params[0].name.text != "self") {
+          return cx.p.owners[tr][j].0
+        }
+      }
+    }
+  }
+  ""
+}
+
 // The type that `Owner.member(...)` or `T.member(...)` names, when `member` is
 // a trait function without a receiver.
-fn static_owner(cx: Context, s: State, id: Int, owner: Int, member: ast.Name) -> Option[types.Ty] {
+fn static_owner(cx: Context, s: State, id: Int, c: Array[Int], member: ast.Name) -> Option[types.Ty] {
+  let owner = c[0]
   // `Box[Int].make()` of a specialized impl.
   if let Some(chosen) = selection(cx, member) {
     if chosen.id.is_some_and(fn(it: resolve.ImplId) { static_member(cx.p, it, member.text) }) {
@@ -4201,9 +4233,16 @@ fn static_owner(cx: Context, s: State, id: Int, owner: Int, member: ast.Name) ->
     return None
   }
   match inferred(cx, id) {
-    Ok(types.Ty.TyNamed(r, args)) if r == q => Some(types.Ty.TyNamed(q, args)),
-    _ => Some(types.Ty.TyNamed(q, [])),
+    Ok(types.Ty.TyNamed(r, args)) if r == q => return Some(types.Ty.TyNamed(q, args)),
+    _ => (),
   }
+  for child in c[1..<c.len()] {
+    match inferred(cx, child) {
+      Ok(types.Ty.TyNamed(r, args)) if r == q => return Some(types.Ty.TyNamed(q, args)),
+      _ => (),
+    }
+  }
+  Some(types.Ty.TyNamed(q, []))
 }
 
 // Whether the impl defines `member` as a function without a receiver.
@@ -9959,11 +9998,13 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return emit(cx, s, at, cx.result, Op.Field(v, i))
     },
-    ExprKind.Method(n) if cx.p.table.language.members && static_owner(cx, initial, id, c[0], n).is_some() => {
-      let owner = static_owner(cx, initial, id, c[0], n).unwrap()
+    ExprKind.Method(n) if cx.p.table.language.members && static_owner(cx, initial, id, c, n).is_some() => {
+      let owner = static_owner(cx, initial, id, c, n).unwrap()
+      let wanted = static_bound_trait(cx, c[0], n.text)
       let local_params = if owners.any(cx.p) { direct_local_params_by_decl(cx, n) } else { [] }
       let mut s = initial
       let mut vs: Array[Int] = []
+      let mut given: Array[types.Ty] = []
       for child in c[1..<c.len()] {
         let is_local_arg = vs.len() < local_params.len() && local_params[vs.len()]
         let (next, v, borrowed_var) = if is_local_arg { lower_local_arg(cx, s, child)? } else {
@@ -9977,8 +10018,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           owners.hold(cx.p, next, mono.close(cx.p, inferred(cx, child)?, at)?, v, "", site(cx, child))
         } else { next }
         vs = vs.push(v)
+        given = given.push(inferred(cx, child).unwrap_or(types.Ty.TyOther("?")))
       }
-      return conclude(cx, initial, dispatch_in(cx, s, owner, n.text, "", Pick { chosen: selection(cx, n), site: hir.key(hir.span(cx.file, n.span)), result: inferred(cx, id).ok(), ..any_method() }, vs, mono.close(cx.p, inferred(cx, id)?, at)?, at)?, at)
+      return conclude(cx, initial, dispatch_in(cx, s, owner, n.text, wanted, Pick { chosen: selection(cx, n), site: hir.key(hir.span(cx.file, n.span)), given, result: inferred(cx, id).ok(), ..any_method() }, vs, mono.close(cx.p, inferred(cx, id)?, at)?, at)?, at)
     },
     ExprKind.Method(_) if pushes_scalar(cx, id) && pushes_scalar(cx, c[0]) => return push_chain(cx, initial, id),
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
@@ -11341,4 +11383,23 @@ fn quantity_display_retains_the_receiver() {
   let program = native_user([("@", src), ("<prelude>", lib)], []).unwrap()
   assert program.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@quantity:Meter" })
   assert program.functions.iter().any(fn(f: ir.Function) { f.declaration != None })
+}
+
+@test
+fn trait_associated_functions_in_wasm_and_js_profiles() {
+  let src = "trait Label {\n  fn tag() -> String\n  fn label(value: Self) -> String\n  fn summary(self: Self) -> String { Self.tag() + \":\" + Self.label(self) }\n}\nstruct User { name: String }\nstruct Box[T] { inner: T }\nimpl User {\n  fn label(self: Self) -> String { \"inherent:\" + self.name }\n}\nimpl Label for User {\n  fn tag() -> String { \"user\" }\n  fn label(value: Self) -> String { value.name }\n}\nimpl[T: Label] Label for Box[T] {\n  fn tag() -> String { \"box<\" + T.tag() + \">\" }\n  fn label(value: Self) -> String { T.label(value.inner) }\n}\nfn render[T: Label](value: T) -> String { T.tag() + \"=\" + T.label(value) }\nfn main() effects { Console } {\n  let u = User { name: \"Alice\" }\n  println(render(u))\n  println(User.label(u))\n  println(u.summary())\n  println(Box.label(Box { inner: u }))\n}\n"
+  let checked = check.check_package([("@", src)]).unwrap()
+  let wasm_prog = core(hir.portable_wasm(checked, true, features.wasm()).unwrap()).unwrap()
+  assert !wasm_prog.functions.is_empty()
+  let js_prog = core(hir.selected(checked, features.js()).unwrap()).unwrap()
+  assert !js_prog.functions.is_empty()
+  // Bootstrap / `features.none()` stays strict and rejects `members` constructs.
+  match core(hir.selected(checked, features.none()).unwrap()) {
+    Err(d) => {
+      assert d.code == "SHK-B001" && d.message.contains("unsupported Core binding")
+    },
+    Ok(_) => {
+      assert false
+    },
+  }
 }
