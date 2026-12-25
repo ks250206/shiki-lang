@@ -1536,7 +1536,7 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
       i = after
       special = if i < b && p.w[i] == "(" { "Call " + path.text } else { "Qualified" }
     }
-    if after > i && after < b && (records && p.w[after] == "{" || p.w[after] == "!" || p.w[after] == "[" && p.close[after] + 1 < b && (p.w[p.close[after] + 1] == "(" || records && p.w[p.close[after] + 1] == "{")) { i = after }
+    if !p.locals.contains(w) && after > i && after < b && (records && p.w[after] == "{" || p.w[after] == "!" || p.w[after] == "[" && p.close[after] + 1 < b && (p.w[p.close[after] + 1] == "(" || records && p.w[p.close[after] + 1] == "{")) { i = after }
     let generic_record = records && p.w[i] == "[" && p.close[i] + 1 < b && p.w[p.close[i] + 1] == "{" && p.w[i - 1].get(0).unwrap().is_uppercase()
     if generic_record {
       for t in type_list_nodes(p, i, depth) { nodes = nodes.push(Node { tag: "CST", ..t }) }
@@ -1606,6 +1606,9 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
         }
         i = stop + 1
       }
+    }
+    if i > a + 1 && special == "" {
+      special = "Qualified"
     }
   }
   if (i == a + 1 || special == "MacroCall" || special.starts_with("Call ") || p.w[a + 1] == "[") && (p.ts[a].kind == Kind.Ident || w == ".") && i < b && p.w[i] == "(" && p.close[i] > i && p.close[i] < b {

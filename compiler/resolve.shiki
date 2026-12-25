@@ -1928,12 +1928,21 @@ fn checked_shape(t: Ty, site: Loc) -> Result[Ty, Problem] {
   Ok(t)
 }
 
+fn decimal_nat_text(w: String) -> Bool {
+  !w.is_empty() && w.chars().all(fn(c: Char) { c >= '0' && c <= '9' })
+}
+
 pub fn axis(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
   let site = at(g.modules[m].file, t.span)
   match t.kind {
-    TypeKind.Const(n) => return match n.text.to_int() {
-      Some(v) => Ok(Ty.TyNat(v)),
-      None => Ok(Ty.TyOther(n.text)),
+    TypeKind.Const(n) => {
+      if !decimal_nat_text(n.text) {
+        return Err(problem("SHK-T002", site, format("const Nat argument '{}' must be an unsigned decimal literal (0..=4294967295)", n.text)))
+      }
+      return match n.text.to_int() {
+        Some(v) if v >= 0 && v <= 4294967295 => Ok(Ty.TyNat(v)),
+        _ => Err(problem("SHK-T002", site, format("const Nat argument '{}' is out of range (expected 0..=4294967295)", n.text))),
+      }
     },
     TypeKind.Named(n, args) if args.is_empty() => {
       if generics.contains("$" + n.text) {

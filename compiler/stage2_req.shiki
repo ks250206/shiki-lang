@@ -97,6 +97,12 @@ fn find_const_var_in(arena: Array[Expr], id: Int, consts: Set[String], shadowed:
       }
       return ""
     },
+    Syntax.Pat(Pattern.Variant(n)) if e.children.is_empty() => {
+      if consts.contains(n.text) {
+        return n.text
+      }
+      return ""
+    },
     Syntax.Expr(ExprKind.Block) | Syntax.Expr(ExprKind.Comptime) => {
       let mut inner = shadowed
       for child in e.children {
@@ -123,6 +129,16 @@ fn find_const_var_in(arena: Array[Expr], id: Int, consts: Set[String], shadowed:
       }
       return ""
     },
+    Syntax.Expr(ExprKind.Quantifier(_, n, _)) => {
+      let inner = shadowed.insert(n.text)
+      for child in e.children {
+        let found = find_const_var_in(arena, child, consts, inner)
+        if found != "" {
+          return found
+        }
+      }
+      return ""
+    },
     Syntax.Expr(ExprKind.Match(arms)) => {
       if !e.children.is_empty() {
         let found = find_const_var_in(arena, e.children[0], consts, shadowed)
@@ -131,6 +147,10 @@ fn find_const_var_in(arena: Array[Expr], id: Int, consts: Set[String], shadowed:
         }
       }
       for arm in arms {
+        let pat_found = find_const_var_in(arena, arm.pattern, consts, shadowed)
+        if pat_found != "" {
+          return pat_found
+        }
         let inner = pat_bindings(arena, arm.pattern, shadowed)
         if let Some(g) = arm.guard {
           let found = find_const_var_in(arena, g, consts, inner)

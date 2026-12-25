@@ -4,7 +4,9 @@
 //! All checks operate on lexed tokens (ignoring comments and string literals)
 //! and parsed ASTs rather than ad-hoc substring heuristics like
 //! `text.contains("dyn")`.
-use shiki_syntax::{Expr, ExprKind, Kind, Place, Program, Statement, Type, TypeParam};
+use shiki_syntax::{
+    Expr, ExprKind, Kind, PatKind, Pattern, Place, Program, Statement, Type, TypeParam,
+};
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
@@ -270,12 +272,179 @@ fn has_any_const_generic(program: &Program) -> bool {
         })
 }
 
-fn expr_uses_const_var(e: &Expr, consts: &HashSet<&str>) -> bool {
-    e.any(&mut |node| matches!(&node.kind, ExprKind::Var(n) if consts.contains(n.text.as_str())))
+fn pat_bindings<'a>(p: &'a Pattern, out: &mut HashSet<&'a str>) {
+    for n in p.bindings() {
+        out.insert(n.text.as_str());
+    }
+}
+
+fn pat_uses_const_var<'a>(p: &'a Pattern, consts: &HashSet<&'a str>) -> bool {
+    use PatKind::*;
+    match &p.kind {
+        Variant(n, args) => {
+            (args.is_empty() && consts.contains(n.text.as_str()))
+                || args.iter().any(|a| pat_uses_const_var(a, consts))
+        }
+        Or(alts) => alts.iter().any(|a| pat_uses_const_var(a, consts)),
+        Struct(_, fields, _) => fields.iter().any(|(_, f)| pat_uses_const_var(f, consts)),
+        Range(lo, hi, _) => pat_uses_const_var(lo, consts) || pat_uses_const_var(hi, consts),
+        Slice(before, rest, after) => {
+            before.iter().any(|p| pat_uses_const_var(p, consts))
+                || rest
+                    .as_deref()
+                    .is_some_and(|p| pat_uses_const_var(p, consts))
+                || after.iter().any(|p| pat_uses_const_var(p, consts))
+        }
+        StrPrefix(_, p) | At(_, p) => pat_uses_const_var(p, consts),
+        Wild | Bind(_) | Lit(_) => false,
+    }
+}
+
+fn expr_uses_const_var<'a>(
+    e: &'a Expr,
+    consts: &HashSet<&'a str>,
+    shadowed: &HashSet<&'a str>,
+) -> bool {
+    use ExprKind::*;
+    match &e.kind {
+        Var(n) => consts.contains(n.text.as_str()) && !shadowed.contains(n.text.as_str()),
+        Block(stmts, tail) => {
+            let mut inner = shadowed.clone();
+            for s in stmts {
+                match s {
+                    Statement::Assert(v) | Statement::Discard(v) => {
+                        if expr_uses_const_var(v, consts, &inner) {
+                            return true;
+                        }
+                    }
+                    Statement::Let { name, value, .. } => {
+                        if expr_uses_const_var(value, consts, &inner) {
+                            return true;
+                        }
+                        inner.insert(name.text.as_str());
+                    }
+                    Statement::Bind(pat, _, value) => {
+                        if expr_uses_const_var(value, consts, &inner) {
+                            return true;
+                        }
+                        pat_bindings(pat, &mut inner);
+                    }
+                    Statement::Assign(target, path, _, value) => {
+                        if consts.contains(target.text.as_str())
+                            && !inner.contains(target.text.as_str())
+                        {
+                            return true;
+                        }
+                        for step in path {
+                            if let Place::Index(idx) = step
+                                && expr_uses_const_var(idx, consts, &inner)
+                            {
+                                return true;
+                            }
+                        }
+                        if expr_uses_const_var(value, consts, &inner) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            tail.as_deref()
+                .is_some_and(|t| expr_uses_const_var(t, consts, &inner))
+        }
+        Closure(c) => {
+            let mut inner = shadowed.clone();
+            for (p, _) in &c.params {
+                inner.insert(p.text.as_str());
+            }
+            expr_uses_const_var(&c.body, consts, &inner)
+        }
+        Match(v, arms) => {
+            if expr_uses_const_var(v, consts, shadowed) {
+                return true;
+            }
+            arms.iter().any(|arm| {
+                if pat_uses_const_var(&arm.pattern, consts) {
+                    return true;
+                }
+                let mut inner = shadowed.clone();
+                pat_bindings(&arm.pattern, &mut inner);
+                arm.guard
+                    .as_ref()
+                    .is_some_and(|g| expr_uses_const_var(g, consts, &inner))
+                    || expr_uses_const_var(&arm.body, consts, &inner)
+            })
+        }
+        For(pat, iter, spec, body) => {
+            if expr_uses_const_var(iter, consts, shadowed) {
+                return true;
+            }
+            let mut inner = shadowed.clone();
+            pat_bindings(pat, &mut inner);
+            spec.invariants
+                .iter()
+                .any(|inv| expr_uses_const_var(inv, consts, &inner))
+                || spec
+                    .decreases
+                    .as_ref()
+                    .is_some_and(|d| expr_uses_const_var(d, consts, &inner))
+                || expr_uses_const_var(body, consts, &inner)
+        }
+        While(cond, spec, body) => {
+            expr_uses_const_var(cond, consts, shadowed)
+                || spec
+                    .invariants
+                    .iter()
+                    .any(|inv| expr_uses_const_var(inv, consts, shadowed))
+                || spec
+                    .decreases
+                    .as_ref()
+                    .is_some_and(|d| expr_uses_const_var(d, consts, shadowed))
+                || expr_uses_const_var(body, consts, shadowed)
+        }
+        If(c, y, n) => {
+            expr_uses_const_var(c, consts, shadowed)
+                || expr_uses_const_var(y, consts, shadowed)
+                || n.as_deref()
+                    .is_some_and(|e| expr_uses_const_var(e, consts, shadowed))
+        }
+        Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => fields
+            .iter()
+            .any(|(_, v)| expr_uses_const_var(v, consts, shadowed)),
+        Update(_, fields, base) => {
+            fields
+                .iter()
+                .any(|(_, v)| expr_uses_const_var(v, consts, shadowed))
+                || expr_uses_const_var(base, consts, shadowed)
+        }
+        Call(_, args) | Array(args) => args
+            .iter()
+            .any(|a| expr_uses_const_var(a, consts, shadowed)),
+        Method(v, _, args) | Apply(v, args) => {
+            expr_uses_const_var(v, consts, shadowed)
+                || args
+                    .iter()
+                    .any(|a| expr_uses_const_var(a, consts, shadowed))
+        }
+        Index(x, y) | Binary(_, x, y) => {
+            expr_uses_const_var(x, consts, shadowed) || expr_uses_const_var(y, consts, shadowed)
+        }
+        Quantifier(_, name, _, body) => {
+            let mut inner = shadowed.clone();
+            inner.insert(name.text.as_str());
+            expr_uses_const_var(body, consts, &inner)
+        }
+        Construct(_, x, _)
+        | Unary(_, x)
+        | Field(x, _)
+        | Try(x)
+        | Return(Some(x))
+        | Break(_, Some(x)) => expr_uses_const_var(x, consts, shadowed),
+        Break(_, None) | Continue(_) | Lit(_) | Return(None) => false,
+    }
 }
 
 fn fn_uses_const_var(f: &shiki_syntax::Function, outer: &[TypeParam]) -> bool {
-    let mut consts: HashSet<&str> = outer
+    let consts: HashSet<&str> = outer
         .iter()
         .chain(&f.generics)
         .filter(|g| g.constant)
@@ -284,18 +453,26 @@ fn fn_uses_const_var(f: &shiki_syntax::Function, outer: &[TypeParam]) -> bool {
     if consts.is_empty() {
         return false;
     }
+    let mut shadowed: HashSet<&str> = HashSet::new();
     for (p, _) in &f.params {
-        consts.remove(p.text.as_str());
+        shadowed.insert(p.text.as_str());
     }
-    if consts.is_empty() {
-        return false;
-    }
-    f.requires
+    if f.requires
         .iter()
-        .chain(&f.ensures)
         .chain(&f.decreases)
-        .any(|e| expr_uses_const_var(e, &consts))
-        || expr_uses_const_var(&f.body, &consts)
+        .any(|e| expr_uses_const_var(e, &consts, &shadowed))
+    {
+        return true;
+    }
+    let mut post_shadowed = shadowed.clone();
+    post_shadowed.insert("result");
+    if f.ensures
+        .iter()
+        .any(|e| expr_uses_const_var(e, &consts, &post_shadowed))
+    {
+        return true;
+    }
+    expr_uses_const_var(&f.body, &consts, &shadowed)
 }
 
 fn type_has_non_f64_quantity(ty: &Type) -> bool {
@@ -770,6 +947,35 @@ fn main() {
             stage_a_requires_stage2_source(src),
             Some("const generic value expression")
         );
+        // Assigning to const N is also detected as a const generic value reference.
+        let assign_src = "fn bad[const N: Nat]() { N = 1 }\n";
+        assert_eq!(
+            stage_a_requires_stage2_source(assign_src),
+            Some("const generic value expression")
+        );
+        // Shadowed local `let N = 1; N` does NOT trigger requires_stage2.
+        let shadowed_src = "fn f[const N: Nat](v: Vector[Int, N]) -> Int { let N = 1\n N }\n";
+        assert!(stage_a_requires_stage2_source(shadowed_src).is_none());
+        // Quantifier shadowing parity: `forall N: Int :: N == N` shadows N,
+        // whereas `forall x: Int :: x < N` references const N.
+        let q_shadowed = "fn f[const N: Nat](v: Vector[Int, N]) -> Int\n  requires forall N: Int :: N == N\n{ v.len() }\n";
+        assert!(stage_a_requires_stage2_source(q_shadowed).is_none());
+        let q_free = "fn f[const N: Nat](v: Vector[Int, N]) -> Int\n  requires forall x: Int :: x < N\n{ v.len() }\n";
+        assert_eq!(
+            stage_a_requires_stage2_source(q_free),
+            Some("const generic value expression")
+        );
+        // Pattern-position reference to an in-scope `const N: Nat` must route
+        // to Stage 2 so Stage 0 never silently substitutes a module `const N`.
+        let pat_const = "const N: Int = 999\nfn f[const N: Nat](x: Int) -> Int { match x { N => 1, _ => 0 } }\n";
+        assert_eq!(
+            stage_a_requires_stage2_source(pat_const),
+            Some("const generic value expression")
+        );
+        // ADR 0099 constant pattern for an ordinary local is unaffected.
+        let adr0099 =
+            "const K: Int = 7\nfn f(x: Int) -> Int { let K = 99\n match x { K => 1, _ => 0 } }\n";
+        assert!(stage_a_requires_stage2_source(adr0099).is_none());
     }
 
     #[test]

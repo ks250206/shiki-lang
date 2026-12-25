@@ -299,6 +299,12 @@ pub enum FunctionKind {
 
 // Provenance of a monomorphized function: the HIR function and its type
 // arguments (ADR 0265).
+//
+// Invariant (ADR 0394): `types` is metadata only and erases every `const N: Nat`
+// argument to `Ty.Int`. Monomorphization deduplication MUST NEVER key on
+// `Instance.types` (where `f[3]` and `f[5]` both produce `[Ty.Int]`);
+// deduplication keys solely on `mono.Queue` (`types.key`, where `TyNat(n)` is
+// injective).
 pub struct Instance {
   pub source: Int,
   pub types: Array[Ty],

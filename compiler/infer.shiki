@@ -56,6 +56,7 @@ pub struct St {
   // The affine types, and the type arguments a generic call may copy.
   pub affine: moves.Rules,
   pub copied: Array[(Span, Ty)],
+  pub const_args: Array[(Span, Ty)],
   // Calls of methods with the arguments of their type's own parameters, and
   // those among all functions so far whose arguments are affine.
   pub methods: Array[(Span, FnSig, Array[Ty])],
@@ -227,7 +228,7 @@ fn converted_target(st: St, t: Ty) -> Bool {
 fn literal_target(st: St, t: Ty) -> Bool {
   match follow(st, t) {
     Ty.TyFixed(_) => true,
-    Ty.TyArray(item) => tensor.sized(follow(st, item)) || literal_target(st, item),
+    Ty.TyArray(item) => tensor.is_sized(st.g, follow(st, item)) || literal_target(st, item),
     Ty.TyOption(item) => fixed_payload(st, item),
     Ty.TyResult(a, b) => fixed_payload(st, a) || fixed_payload(st, b),
     Ty.TyNamed(_, items) => items.iter().any(fn(i: Ty) { fixed_payload(st, i) }),
@@ -256,7 +257,7 @@ fn enum_collection(st: St, t: Ty) -> Bool {
 }
 
 fn set_hint(st: St, expected: Ty) -> St {
-  let keep = tensor.sized(expected) || mentions_dyn(st, expected) || callback_target(st, expected) || enum_collection(st, expected) || enum_target(st, expected) || literal_target(st, expected) || converted_target(st, expected)
+  let keep = tensor.is_sized(st.g, expected) || mentions_dyn(st, expected) || callback_target(st, expected) || enum_collection(st, expected) || enum_target(st, expected) || literal_target(st, expected) || converted_target(st, expected)
   St { hint: if keep { Some(res(st, expected)) } else { None }, ..st }
 }
 
@@ -440,12 +441,14 @@ fn instance(st: St, sig: FnSig, explicit: Array[Option[Ty]], at: Span) -> (St, T
         values = values.push(v)
       },
     }
+    if sig.generics[i].starts_with("$") {
+      st.const_args = st.const_args.push((at, values[i]))
+    }
   }
   if !st.affine.affine.is_empty() {
     // The parameters of a method's own type belong to the receiver.
-    let own = sig.function.signature.generics
     for i in sig.outer..<values.len() {
-      if !own.iter().any(fn(p: ast.TypeParam) { p.constant && p.name.text == sig.generics[i] }) { st.copied = st.copied.push((at, values[i])) }
+      if !sig.generics[i].starts_with("$") { st.copied = st.copied.push((at, values[i])) }
     }
     if sig.outer > 0 { st.methods = st.methods.push((at, sig, values)) }
   }
@@ -589,8 +592,22 @@ fn written_type(st: St, id: Int, constant: Bool) -> Option[TypeExpr] {
     raw.chars().first().is_some_and(fn(c: Char) { c.is_uppercase() })
   }
   match kind_of(st, id) {
-    Some(ExprKind.Lit(lexer.Literal.Int(v))) if constant && v >= 0 && v <= 4294967295 => Some(TypeExpr { span: e.span, kind: TypeKind.Const(Name { text: v.to_string(), span: e.span }) }),
-    Some(ExprKind.Var(n)) => if typed(n) { Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, []) }) } else { None },
+    Some(ExprKind.Lit(lexer.Literal.Int(v))) if constant => {
+      let src = st.g.modules[st.m].program.cst.input.source
+      let limit = if src.offsets.is_empty() { 0 } else { src.offsets[src.offsets.len() - 1] }
+      let raw = if e.span.start >= 0 && e.span.end <= limit && e.span.start < e.span.end {
+        lexer.excerpt(src, e.span.start, e.span.end)
+      } else {
+        v.to_string()
+      }
+      let numeric_token = match raw.chars().first() {
+        Some(c) => (c >= '0' && c <= '9') || c == '-',
+        None => false,
+      }
+      let text = if numeric_token { raw } else { v.to_string() }
+      Some(TypeExpr { span: e.span, kind: TypeKind.Const(Name { text, span: e.span }) })
+    },
+    Some(ExprKind.Var(n)) => if typed(n) || (constant && st.generics.contains("$" + n.text)) { Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, []) }) } else { None },
     Some(ExprKind.Index) => match kind_of(st, e.children[0]) {
       Some(ExprKind.Var(n)) => if typed(n) {
         match written_types(st, e.children[1], type_parameters(st, n.text)) {
@@ -653,6 +670,20 @@ fn written_types(st: St, id: Int, params: Array[String]) -> Result[Array[TypeExp
   Ok(out)
 }
 
+fn method_name_has_const_generic(st: St, member: String) -> Bool {
+  for (_, table) in st.g.methods.iter() {
+    if let Some(sig) = standard_method(table, member) {
+      let recv_params = if sig.params.is_empty() { [] } else { params_of(sig.params[0]) }
+      for g in sig.generics {
+        if g.starts_with("$") && !recv_params.contains(g) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
 // `explicit_method`: `b.map[String](f)` (ADR 0150), or `None` for any
 // other call of an indexed value.
 fn explicit_method(st: St, e: Expr, hint: Option[Ty]) -> Result[Option[(St, Ty)], Problem] {
@@ -668,24 +699,48 @@ fn explicit_method(st: St, e: Expr, hint: Option[Ty]) -> Result[Option[(St, Ty)]
   }
   let index = f.children[1]
   let receiver = st.arena[f.children[0]].children[0]
-  let params = match kind_of(st, receiver) {
+  let mut params = match kind_of(st, receiver) {
     Some(ExprKind.Var(n)) if n.text == "Simd" && find_local(st, n.text) == None && resolve.type_name(st.g, st.m, n.text) == None => type_parameters(st, n.text),
     _ => [],
+  }
+  let mut has_const_params = false
+  if params.is_empty() && method_name_has_const_generic(st, name.text) {
+    if let Ok((st_recv, rty)) = expr(st, receiver) {
+      if let Ty.TyNamed(record, _) = res(st_recv, rty) {
+        if let Some(table) = st.g.methods.get(record) {
+          if let Some(sig) = standard_method(table, name.text) {
+            let recv_params = if sig.params.is_empty() { [] } else { params_of(sig.params[0]) }
+            let mut own_params: Array[String] = []
+            for g in sig.generics {
+              if !recv_params.contains(g) { own_params = own_params.push(g) }
+            }
+            if own_params.iter().any(fn(g: String) { g.starts_with("$") }) {
+              params = own_params
+              has_const_params = true
+            }
+          }
+        }
+      }
+    }
   }
   let written = match written_types(st, index, params) {
     Ok(w) => w,
     Err(_) => return Ok(None),
   }
-  for t in written {
+  for (i, t) in written.iter().enumerate() {
+    let is_const_slot = params.get(i).unwrap_or("").starts_with("$")
     match t.kind {
-      TypeKind.Named(n, _) => if find_local(st, n.text) != None {
-        return Ok(None)
+      TypeKind.Named(n, _) => if let Some(level) = find_local(st, n.text) {
+        let const_param_ref = is_const_slot && st.locals[level].decl.start < 0 && st.generics.contains("$" + n.text)
+        if !const_param_ref {
+          return Ok(None)
+        }
       },
       _ => (),
     }
   }
   // `m.table[Red](x)` indexes an EnumMap by a variant.
-  if !is_type_list(st, index) && resolve.lower(st.g, st.m, st.generics, written[0]).is_err() {
+  if !is_type_list(st, index) && !has_const_params && resolve.lower(st.g, st.m, st.generics, written[0]).is_err() {
     return Ok(None)
   }
   let (st, t) = method_with(st, e, name, receiver, c[1..<c.len()], hint, Some(written))?
@@ -694,7 +749,7 @@ fn explicit_method(st: St, e: Expr, hint: Option[Ty]) -> Result[Option[(St, Ty)]
 
 fn invalid(st: St, s: Span, op: String, t: Ty) -> Problem {
   let hint = match t {
-    Ty.TyNamed(q, _) if q != types.TUPLE && !scientific(t) && !tensor.sized(t) && operator_name(op) != "" => "; implement " + operator_name(op) + " for " + types.show(t),
+    Ty.TyNamed(q, _) if q != types.TUPLE && !scientific(t) && !tensor.is_sized(st.g, t) && operator_name(op) != "" => "; implement " + operator_name(op) + " for " + types.show(t),
     _ => "",
   }
   fail(st, s, "SHK-T001", "operator '" + op + "' is not defined for " + types.show(t) + hint)
@@ -2685,7 +2740,8 @@ fn method_type_arguments(st: St, n: Name, sig: FnSig, written: Array[TypeExpr]) 
     }
     return Err(fail(st, n.span, "SHK-T002", message))
   }
-  let lowered = written_lowered(st, n.text, written)?
+  let own_params: Array[String] = own.iter().map(fn(i: Int) { sig.generics[i] }).collect()
+  let lowered = lower_arguments(st, n.text, written, own_params)?
   let mut out: Array[Option[Ty]] = []
   for i in 0..<sig.generics.len() {
     let mut given: Option[Ty] = None
@@ -3178,7 +3234,7 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
       if ["Quantity", "Complex", "Tensor"].contains(q) {
         return true
       }
-      if tensor.sized(t) || q == "Soa" && args.len() == 1 {
+      if tensor.is_sized(st.g, t) || q == "Soa" && args.len() == 1 {
         return transferable(st, args[0], marker, seen, template)
       }
       if ["Mutex", "Channel", "Atomic"].contains(q) {
@@ -3288,7 +3344,7 @@ fn implemented(st: St, t: Ty, name: String) -> Bool {
     Ty.TyUnit => structural,
     Ty.TyNamed("Quantity", _) | Ty.TyNamed("Complex", _) => comparable,
     Ty.TyNamed("Tensor", _) => name == "Display",
-    Ty.TyNamed(q, args) if tensor.sized(t) || q == "Soa" && args.len() == 1 => comparable && implemented(st, args[0], name),
+    Ty.TyNamed(q, args) if tensor.is_sized(st.g, t) || q == "Soa" && args.len() == 1 => comparable && implemented(st, args[0], name),
     Ty.TyNamed("std.order.Reverse", args) if name == "Ord" => implemented(st, args[0], name),
     Ty.TyNamed(q, args) if q == types.TUPLE => structural && args.iter().all(fn(x: Ty) { implemented(st, x, name) }),
     // An ordered key (ADR 0091).
@@ -3545,7 +3601,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       return Err(fail(st, n.span, "SHK-T009", n.text + " incompatible matrix shape: " + types.show(t)))
     }
   }
-  if tensor.sized(t) {
+  if tensor.is_sized(st.g, t) {
     let x = types.parts(t)
     if ["dot", "matmul", "mul_vec"].contains(n.text) {
       arity(st, n, 1, args.len())?
@@ -3555,7 +3611,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       }
       let y = types.parts(res(st, other))
       let bad = fail(st, st.arena[args[0]].span, "SHK-T009", n.text + " shape mismatch: " + types.show(t) + " and " + types.show(other))
-      if !tensor.sized(other) || (x.len() == 2) != (n.text == "dot") || (y.len() == 3) != (n.text == "matmul") {
+      if !tensor.is_sized(st.g, other) || (x.len() == 2) != (n.text == "dot") || (y.len() == 3) != (n.text == "matmul") {
         return Err(bad)
       }
       let st = match unify_at(st, x[x.len() - 1], y[1], n.span) { Ok(next) => next, Err(_) => return Err(bad) }
@@ -3577,7 +3633,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       let _ = lift(st, "+", x[0], x[0], n.span)?
     }
   }
-  if let Some(sig) = tensor.method(t, n.text) {
+  if let Some(sig) = tensor.method_for(st.g, t, n.text) {
     return apply(st, n, sig, args, true)
   }
   let dim = units.dim(t)
@@ -3816,9 +3872,9 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
               return Err(fail(st, n.span, "SHK-N004", "method '" + n.text + "' is private"))
             }
             let st = define(st, loc(st, n.span), sig.decl)
-            let values = match explicit {
-              Some(written) => method_type_arguments(st, n, sig, written)?,
-              None => [],
+            let (st, values) = match explicit {
+              Some(written) => (St { associated: st.associated.insert(resolve.packed(loc(st, n.span)), written), ..st }, method_type_arguments(st, n, sig, written)?),
+              None => (st, []),
             }
             let (st, signature, actuals) = instance(st, sig, values, n.span)
             let (params, result, row) = match signature {
@@ -3834,7 +3890,7 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
         },
         None => (),
       }
-      if scientific(t) || tensor.sized(t) || resolve.stream_handle(record) {
+      if scientific(t) || tensor.is_sized(st.g, t) || resolve.stream_handle(record) {
         return Err(unknown_method(st, n, t))
       }
       let field = match field_type(st, t, n) {
@@ -3939,7 +3995,9 @@ fn generic_value(st: St, base: Int, at: Int) -> Result[Option[(St, Ty)], Problem
   if written.len() != count {
     return Err(type_argument_count(st, st.arena[at].span, owner, count, written.len()))
   }
+  let saved_const = st.const_args.len()
   let (st, generic) = expr(st, base)?
+  let st = St { const_args: st.const_args[0..<saved_const], ..st }
   let values = lower_arguments(st, owner, written, sig.generics)?
   let (st, instance) = instantiate_with(st, sig, values.iter().map(fn(t: Ty) { Some(t) }).collect(), st.arena[at].span)
   let st = unify_at(st, instance, generic, st.arena[at].span)?
@@ -3959,7 +4017,7 @@ fn index(st: St, base: Int, at: Int) -> Out {
   }
   let (st, t) = expr(st, base)?
   match res(st, t) {
-    v if tensor.sized(v) => {
+    v if tensor.is_sized(st.g, v) => {
       let (st, i) = expect(st, at, Ty.TyInt)?
       Ok((st, if i == Ty.TyNever { Ty.TyNever } else { tensor.row(v) }))
     },
@@ -4024,7 +4082,7 @@ fn spread(st: St, id: Int, element: Ty) -> Out {
 
 fn array(st: St, items: Array[Int], hint: Option[Ty], site: Span) -> Out {
   if let Some(t) = hint {
-    if tensor.sized(t) {
+    if tensor.is_sized(st.g, t) {
       for i in items {
         if is_spread(st, i) {
           return Err(fail(st, st.arena[i].span, "SHK-T009", "an array literal with a spread has no static length, but " + types.show(t) + " has one"))
@@ -4034,7 +4092,12 @@ fn array(st: St, items: Array[Int], hint: Option[Ty], site: Span) -> Out {
       let item = tensor.row(t)
       let mut st = st
       match axes[1] {
-        Ty.TyVar(_) => { st = unify_at(st, axes[1], Ty.TyNat(items.len()), site)? },
+        Ty.TyVar(_) => {
+          if items.is_empty() {
+            return Err(fail(st, site, "SHK-T009", "expected positive dimensions and at most 1048576 elements"))
+          }
+          st = unify_at(st, axes[1], Ty.TyNat(items.len()), site)?
+        },
         Ty.TyParam(_) => return Err(fail(st, site, "SHK-T009", "an array literal has a known length, but " + types.show(t) + " has a symbolic one")),
         Ty.TyNat(n) if n == items.len() => (),
         _ if types.show(axes[1]) != items.len().to_string() => return Err(fail(st, site, "SHK-T009", format("expected {} items for {}, found {}", types.show(axes[1]), types.show(t), items.len()))),
@@ -4116,7 +4179,7 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
   }
   let (st, t) = expr(st, v)?
   let mut leaf = t
-  while tensor.container(leaf) { leaf = types.parts(leaf)[0] }
+  while tensor.is_container(st.g, leaf) { leaf = types.parts(leaf)[0] }
   let negatable = match leaf {
     Ty.TyInt => true,
     Ty.TyF64 => true,
@@ -4666,7 +4729,7 @@ fn equatable(st: St, t: Ty) -> Bool {
     i += 1
     match item {
       Ty.TyDyn(_) | Ty.TyFn(_, _, _) | Ty.TyIter(_) | Ty.TyHeap(_) | Ty.TyCell(_) => return false,
-      Ty.TyParam(_) if !inside && !implemented(st, item, "Eq") => return false,
+      Ty.TyParam(p) if !inside && !p.starts_with("$") && !implemented(st, item, "Eq") => return false,
       _ => (),
     }
     for p in types.parts(item) { pending = pending.push((p, inside)) }
@@ -4728,7 +4791,7 @@ fn quantity_power(st: St, d: String, id: Int) -> Result[Ty, Problem] {
 }
 
 fn shaped_operand(st: St, id: Int, other: Ty, hint: Option[Ty]) -> Out {
-  if tensor.sized(other) && is_array_literal(st, id) {
+  if tensor.is_sized(st.g, other) && is_array_literal(st, id) {
     let (st, item) = fresh(st)
     let mut axes = types.parts(other)
     axes[0] = item
@@ -4738,14 +4801,14 @@ fn shaped_operand(st: St, id: Int, other: Ty, hint: Option[Ty]) -> Out {
 }
 
 fn lift(st: St, op: String, x: Ty, y: Ty, site: Span) -> Out {
-  let a = tensor.container(x)
-  let b = tensor.container(y)
+  let a = tensor.is_container(st.g, x)
+  let b = tensor.is_container(st.g, y)
   if a || b {
     let t = if a { x } else { y }
     let mut parts = types.parts(t)
     let mut st = st
     if a && b {
-      if tensor.sized(x) != tensor.sized(y) {
+      if tensor.is_sized(st.g, x) != tensor.is_sized(st.g, y) {
         return Err(fail(st, site, "SHK-T001", format("operator '{}' mixes {} and {}; convert the vector or matrix with to_array()", op, types.show(x), types.show(y))))
       }
       let right = types.parts(y)
@@ -4963,7 +5026,7 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
   }
   let x = res(st, a)
   let y = res(st, b)
-  if ["+", "-", "*", "/", "<", "<=", ">", ">="].contains(op) && (tensor.container(x) || tensor.container(y)) && x != Ty.TyNever && y != Ty.TyNever {
+  if ["+", "-", "*", "/", "<", "<=", ">", ">="].contains(op) && (tensor.is_container(st.g, x) || tensor.is_container(st.g, y)) && x != Ty.TyNever && y != Ty.TyNever {
     return lift(st, op, x, y, st.arena[right].span)
   }
   if scientific(x) || scientific(y) {
@@ -5990,11 +6053,18 @@ fn assign(st: St, e: Expr, op: String) -> Out {
   }
   if !mutable {
     // `target` means its innermost local, inside the closure or not.
-    let outer = match (st.closures.last(), find_local(st, target.text)) {
-      (Some(base), Some(level)) => level < base && st.locals[level].mutable,
+    let level = find_local(st, target.text)
+    let is_const_param = match level {
+      Some(idx) => st.locals[idx].decl.start < 0 && st.generics.contains("$" + target.text),
+      None => false,
+    }
+    let outer = match (st.closures.last(), level) {
+      (Some(base), Some(idx)) => idx < base && st.locals[idx].mutable,
       _ => false,
     }
-    let message = if outer {
+    let message = if is_const_param {
+      format("const generic parameter '{}' is read-only and cannot be assigned to", target.text)
+    } else if outer {
       format("a closure captures '{0}' by value when it is created, so it cannot assign to it; return the new value from the closure and assign it outside (`{0} = f({0})`), use a for loop, or share the value through a Cell (`let {0} = Cell.new(...)`, effect State)", target.text)
     } else {
       format("'{0}' is immutable; declare it with `let mut {0} = ...` to assign to it (for a parameter, shadow it with `let mut {0} = {0}`)", target.text)
@@ -6019,7 +6089,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
     }
     current = match st.arena[p].kind {
       Syntax.PlaceIndex => match current {
-        v if tensor.sized(v) => {
+        v if tensor.is_sized(st.g, v) => {
           let (next, i) = expect(st, st.arena[p].children[1], Ty.TyInt)?
           st = next
           diverges = diverges || i == Ty.TyNever
@@ -6100,7 +6170,7 @@ fn assign(st: St, e: Expr, op: String) -> Out {
     }
   }
   let resolved = res(st, current)
-  if tensor.container(resolved) && ["+=", "-=", "*=", "/="].contains(op) {
+  if tensor.is_container(st.g, resolved) && ["+=", "-=", "*=", "/="].contains(op) {
     let id = c[c.len() - 1]
     let st = note(st, loc(st, target.span), resolved)
     let (st, b) = shaped_operand(st, id, resolved, None)?
@@ -6252,6 +6322,9 @@ fn validate_type(st: St, l: Loc, t: Ty) -> Result[Unit, Problem] {
   if let Ty.TyNamed(q, args) = t {
     if q == "Soa" && args.len() == 1 { resolve.soa_row(st.g, l, args[0])? }
   }
+  if (tensor.is_sized(st.g, t) || tensor.is_tensor(t)) && !types.has_var(t) && !types.has_param(t) && types.shape_size(t) == 0 {
+    return Err(resolve.problem("SHK-T009", l, "expected " + (if tensor.is_tensor(t) { "1–8 " } else { "" }) + "positive dimensions and at most 1048576 elements"))
+  }
   for x in types.parts(t) { validate_type(st, l, x)? }
   Ok(())
 }
@@ -6312,6 +6385,16 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
       if first.is_none() || l.start < first.unwrap().at.start { first = Some(p) }
     }
     types_out = types_out.insert(resolve.packed(l), (l, t))
+  }
+  for (site, v) in st.const_args {
+    if types.has_var(res(st, v)) {
+      let l = loc(st, site)
+      let p = resolve.problem("SHK-T003", l, "cannot infer const generic argument; provide it explicitly in brackets, e.g. `f[3](...)`")
+      first = match first {
+        Some(f) => if l.start < f.at.start || l.start == f.at.start && l.end < f.at.end { Some(p) } else { Some(f) },
+        None => Some(p),
+      }
+    }
   }
   if let Some(p) = first {
     return Err(p)
@@ -6381,7 +6464,7 @@ fn finish_checked(st: St, sig: FnSig) -> Result[St, Problem] {
   for h in st.holes {
     all_holes = all_holes.push(Hole { ty: res(st, h.ty), ..h })
   }
-  Ok(St { types: types_out, all_holes, holes: [], discards: [], keys: [], comparisons: [], pending: [], copied: [], methods: [], messages: [], ..st })
+  Ok(St { types: types_out, all_holes, holes: [], discards: [], keys: [], comparisons: [], pending: [], copied: [], const_args: [], methods: [], messages: [], ..st })
 }
 
 // Discarded values of expressions without effects (ADR 0122, SHK-T015).
@@ -6621,7 +6704,7 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let m = sig.home
   let md = st.g.modules[m]
   let f = sig.function
-  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], methods: [], messages: [], pending: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
+  let st = St { m, file: md.file, arena: md.program.arena, inf: types.new_inf(), holes: [], discards: [], performed: 0, locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], copied: [], const_args: [], methods: [], messages: [], pending: [], hint: None, result: sig.result, generics: sig.generics, loops: [], asynchronous: sig.asynchronous, worker: false, allowed: sig.row, caller: f.signature.name.text, bounds: bounds_of(f.signature), parameters: f.signature.generics, masked: [], contract: true, erased_body: erased(f), item: None, ..st }
   let decl_row = Row { callback: sig.asynchronous && sig.name != md.prefix + f.signature.name.text, ..sig.row }
   let st = St { types: st.types.insert(resolve.packed(sig.decl), (sig.decl, Ty.TyFn(sig.params, sig.result, decl_row))), ..st }
   let st = define(st, sig.decl, sig.decl)
@@ -6633,6 +6716,14 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
       let pure = St { allowed: types.pure(), asynchronous: false, result: sig.params[i], contract: false, ..st }
       let (next, _) = expect(pure, id, sig.params[i])?
       st = St { allowed: sig.row, asynchronous: sig.asynchronous, result: sig.result, contract: true, ..next }
+    }
+  }
+  // Bind `const N: Nat` generic parameters (both enclosing impl and own)
+  // as read-only `Int` values before runtime parameters so parameters and
+  // locals shadow them lexically while they shadow module-level `const N` (ADR 0394).
+  for g in sig.generics {
+    if let Some(name) = g.strip_prefix("$") {
+      st = enter(st, name, Ty.TyInt, false, Loc { start: -1, ..sig.decl })
     }
   }
   for i in 0..<params.len() { st = bind(st, params[i].name, sig.params[i], params[i].mutable) }
@@ -6708,7 +6799,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
 // complete, previously successful module tables can skip body inference.
 pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
-  let mut st = St { lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), calls: [], coercions: Map.new(), g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine: moves.rules(g)?, copied: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
+  let mut st = St { lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), calls: [], coercions: Map.new(), g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine: moves.rules(g)?, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {
