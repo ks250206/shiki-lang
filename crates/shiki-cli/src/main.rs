@@ -37,6 +37,8 @@ mod repl;
 mod rewrite;
 #[cfg(not(target_family = "wasm"))]
 mod stage2_detect;
+#[cfg(not(target_family = "wasm"))]
+use shiki_compiler::stage2_query;
 mod streams;
 mod testing;
 #[cfg(not(target_family = "wasm"))]
@@ -560,6 +562,9 @@ fn command() -> ExitCode {
     }
     #[cfg(not(target_family = "wasm"))]
     {
+        #[cfg(shiki_embedded_stage2)]
+        shiki_compiler::compiler_host::register_embedded_stage2(frontend::embedded_entry);
+        shiki_compiler::compiler_host::set_stage0_forced(frontend::primary() == "stage0");
         frontend::normalize(&mut argv);
         shiki_compiler::incremental::options(&mut argv);
     }

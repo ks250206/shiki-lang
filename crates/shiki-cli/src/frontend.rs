@@ -245,6 +245,11 @@ pub fn primary() -> &'static str {
 }
 
 #[cfg(shiki_embedded_stage2)]
+pub fn embedded_entry(args: Vec<String>) -> Option<u8> {
+    embedded(args)
+}
+
+#[cfg(shiki_embedded_stage2)]
 fn embedded(args: Vec<String>) -> Option<u8> {
     use shiki_compiler::compiler_host::*;
     unsafe extern "C" {
@@ -281,6 +286,18 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
             let mut cmd = std::process::Command::new(binary);
             if shiki_compiler::incremental::disabled() {
                 cmd.env("SHIKI_NO_CACHE", "1");
+            }
+            let (graph_offline, graph_registry) =
+                shiki_compiler::compiler_host::stage2_graph_options();
+            if graph_offline {
+                cmd.env("SHIKI_STAGE2_OFFLINE", "1");
+            } else {
+                cmd.env_remove("SHIKI_STAGE2_OFFLINE");
+            }
+            if let Some(reg) = graph_registry {
+                cmd.env("SHIKI_STAGE2_REGISTRY", reg);
+            } else {
+                cmd.env_remove("SHIKI_STAGE2_REGISTRY");
             }
             let status = cmd
                 .args(args)
@@ -571,6 +588,21 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
                 json,
             ));
         }
+        if matches!(args.first()?.as_str(), "module-info" | "analysis") {
+            return Some(crate::report(
+                &args[0],
+                "",
+                shiki_syntax::Diagnostic::new(
+                    "SHK-B002",
+                    shiki_syntax::Span::default(),
+                    format!(
+                        "`shiki {}` requires the distributed Shiki CLI built with Stage 2 (not a Stage 0-only build)",
+                        args[0]
+                    ),
+                ),
+                json,
+            ));
+        }
         if matches!(
             args.first()?.as_str(),
             "run"
@@ -622,6 +654,43 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
             }
         }
         return None;
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("module-info" | "analysis")
+    ) {
+        #[cfg(shiki_embedded_stage2)]
+        if let Some(marker) = env::var_os("SHIKI_STAGE2_HANDOFF")
+            && env::var_os("SHIKI_STAGE2_BIN").is_none()
+        {
+            let marker = Path::new(&marker);
+            let inputs_path = marker.with_extension("inputs");
+            let input: Vec<String> = if inputs_path.is_file() {
+                match std::fs::read(&inputs_path)
+                    .and_then(|b| serde_json::from_slice(&b).map_err(std::io::Error::other))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("invalid Stage 2 query inputs: {e}");
+                        return Some(ExitCode::FAILURE);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            shiki_compiler::compiler_host::begin_preparation(input);
+            let status = embedded(args.to_vec()).unwrap_or(1);
+            let out = shiki_compiler::compiler_host::finish_preparation();
+            if status == 0
+                && !out.is_empty()
+                && let Err(e) = std::fs::write(marker.with_extension("diagnostics"), out)
+            {
+                eprintln!("cannot write Stage 2 query diagnostics: {e}");
+                return Some(ExitCode::FAILURE);
+            }
+            return Some(ExitCode::from(status));
+        }
+        return invoke(args.to_vec());
     }
     #[cfg(shiki_embedded_stage2)]
     if args.first().is_some_and(|s| {
@@ -758,11 +827,18 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         }
         return result;
     }
+    let graph_offline = flags.iter().any(|s| s == "--offline");
+    let graph_registry = flags
+        .windows(2)
+        .find(|a| a[0] == "--registry")
+        .map(|a| std::path::PathBuf::from(&a[1]));
+    shiki_compiler::compiler_host::set_stage2_graph_options(graph_offline, graph_registry);
     shiki_compiler::compiler_host::set_stage2_stale_wasm(
         stale_wasm_build_target(args, !preflight).map(|(dest, _)| dest),
     );
     let result = invoke(request);
     shiki_compiler::compiler_host::set_stage2_stale_wasm(None);
+    shiki_compiler::compiler_host::set_stage2_graph_options(false, None);
     if preflight {
         let failed = result.filter(|code| *code != ExitCode::SUCCESS);
         if failed.is_none() {
@@ -843,6 +919,8 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             // pipeline still need the host's usage error.
             "--pipeline" if routed => (),
             "--pipeline" | "--release" | "--explain" => native_options = true,
+            "--offline" if cmd == "check" => (),
+            "--registry" if cmd == "check" => (),
             "--offline" | "-u" | "--update-snapshots" | "--no-capture" | "--failed" => {
                 host = true;
                 if cmd == "test" {
@@ -995,7 +1073,21 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         return Some((direct, false));
     }
     if !host {
-        let mut direct = args.to_vec();
+        let mut direct: Vec<String> = Vec::with_capacity(args.len());
+        let mut iter = args.iter();
+        if let Some(first) = iter.next() {
+            direct.push(first.clone());
+        }
+        while let Some(arg) = iter.next() {
+            if cmd == "check" && arg == "--offline" {
+                continue;
+            }
+            if cmd == "check" && arg == "--registry" {
+                let _ = iter.next();
+                continue;
+            }
+            direct.push(arg.clone());
+        }
         if entry.is_none() {
             direct.insert(1, path.into());
         }

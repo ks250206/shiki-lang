@@ -1,0 +1,967 @@
+module query
+
+// Versioned Stage 2 query API (ADR 0390, #732):
+//   - `module-info` (schemaVersion 1): non-executing static extraction of
+//     public symbols and declared effects for `Bundle::effects` and tooling.
+//   - `analysis` (schemaVersion 1): structured diagnostics (with `related`
+//     spans and `suggestedFixes`), symbols, types, and references mapped back
+//     to original-source UTF-8 byte ranges with `documentVersion` and
+//     `graphGeneration`.
+
+import ast
+import ast.{Expr, ExprKind, Function, Program, Span, Statement, Syntax, Visibility}
+import check
+import core_json
+import infer
+import lexer
+import origin
+import parser
+import resolve
+import resolve.{Loc, Module, Problem}
+import types
+import wire_json as serde
+import wire_json.{Value}
+
+const SCHEMA_VERSION: Int = 1
+const SYNTHETIC: Int = 2147483648
+
+fn quote(s: String) -> String { core_json.quote(s) }
+fn list(xs: Array[String]) -> String { "[" + xs.join(",") + "]" }
+fn field(v: Value, key: String) -> Value { v.get(key).unwrap_or(Value.Null) }
+fn sorted_set(s: Set[String]) -> Array[String] { s.iter().collect().sorted() }
+
+fn is_public(v: Visibility) -> Bool {
+  match v {
+    Visibility.Public => true,
+    _ => false,
+  }
+}
+
+fn visibility_name(v: Visibility) -> String {
+  match v {
+    Visibility.Public => "public",
+    Visibility.Package => "package",
+    Visibility.Private => "private",
+  }
+}
+
+fn span_json(start: Int, end: Int) -> String {
+  "{\"start\":" + start.to_string() + ",\"end\":" + end.to_string() + "}"
+}
+
+fn loc_json(file: Int, start: Int, end: Int) -> String {
+  "{\"file\":" + file.to_string() + ",\"start\":" + start.to_string() + ",\"end\":" + end.to_string() + "}"
+}
+
+fn clamp_range(start: Int, end: Int, limit: Int) -> (Int, Int) {
+  let s = if start < 0 { 0 } else if start > limit { limit } else { start }
+  let e = if end < s { s } else if end > limit { limit } else { end }
+  (s, e)
+}
+
+fn unspecialize_range(sites: Array[(Int, Int, Int)], start: Int, end: Int, limit: Int) -> (Int, Int) {
+  if sites.is_empty() {
+    return clamp_range(start, end, limit)
+  }
+  let s = parser.unspecialize(sites, start, limit)
+  let e = parser.unspecialize(sites, end, limit)
+  clamp_range(s, e, limit)
+}
+
+// Recover generic trait declarations that `parser.specialize_objects` elided
+// (e.g. generic traits with supertraits or bounded parameters) using lexed
+// tokens so `publicTypes` and `symbols` retain their original-source spans.
+fn original_traits(source: String) -> Array[(String, Bool, Int, Int, Int, Int)] {
+  let lexed = lexer.lex(source)
+  let mut toks: Array[lexer.Token] = []
+  for tok in lexed.tokens {
+    if tok.kind == lexer.Kind.Trivia || tok.kind == lexer.Kind.Newline || tok.kind == lexer.Kind.Eof {
+      continue
+    }
+    toks = toks.push(tok)
+  }
+  let mut out: Array[(String, Bool, Int, Int, Int, Int)] = []
+  let n = toks.len()
+  for i in 0..<n {
+    if lexer.text(lexed.source, toks[i]) != "trait" { continue }
+    if i + 1 >= n || toks[i + 1].kind != lexer.Kind.Ident { continue }
+    let name_tok = toks[i + 1]
+    let name = lexer.text(lexed.source, name_tok)
+    let pub_decl = i > 0 && lexer.text(lexed.source, toks[i - 1]) == "pub"
+    let decl_start = if pub_decl { toks[i - 1].start } else { toks[i].start }
+    let mut decl_end = name_tok.end
+    let mut j = i + 2
+    let mut depth = 0
+    while j < n {
+      let w = lexer.text(lexed.source, toks[j])
+      if w == "{" {
+        depth += 1
+      } else if w == "}" {
+        depth -= 1
+        if depth <= 0 {
+          decl_end = toks[j].end
+          break
+        }
+      }
+      j += 1
+    }
+    out = out.push((name, pub_decl, decl_start, decl_end, name_tok.start, name_tok.end))
+  }
+  out
+}
+
+fn strip_variant_scope(name: String) -> String {
+  match name.split_once("@") {
+    Some((_, raw)) => raw,
+    None => name,
+  }
+}
+
+fn item_json(name: String, kind: String, start: Int, end: Int) -> String {
+  "{\"name\":" + quote(name) + ",\"kind\":" + quote(kind) + ",\"span\":" + span_json(start, end) + "}"
+}
+
+fn module_info_error(path: String, code: String, message: String, start: Int, end: Int) -> String {
+  "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"ok\":false,\"modules\":[],\"declaredEffects\":[],\"error\":{\"path\":" + quote(path) + ",\"code\":" + quote(code) + ",\"message\":" + quote(message) + ",\"span\":" + span_json(start, end) + "}}"
+}
+
+// Stage 1: non-executing module-info extraction over one or more modules.
+// Never invokes comptime evaluation, macro expansion, or user code execution.
+pub fn module_info(entries: Array[(String, String)]) -> String {
+  let mut all_effects: Set[String] = Set.new()
+  let mut rendered_modules: Array[String] = []
+  for (path, source) in entries {
+    let limit = source.byte_len()
+    let (specialized, sites) = parser.specialize_mapped(source)
+    let program = match parser.parse_syntax(specialized) {
+      Ok(p) => p,
+      Err(d) => {
+        let (s, e) = unspecialize_range(sites, d.start, d.end, limit)
+        return module_info_error(path, d.code, d.message, s, e)
+      },
+    }
+    let mut pub_types: Array[String] = []
+    let mut pub_values: Array[String] = []
+    let mut pub_macros: Array[String] = []
+    let mut type_names: Array[String] = []
+    let mut value_names: Array[String] = []
+    let mut macro_names: Array[String] = []
+    let mut seen_traits: Set[String] = Set.new()
+    let mut mod_effects: Set[String] = Set.new()
+
+    for s in program.structs {
+      if s.name.text.contains("@") { continue }
+      type_names = type_names.push(s.name.text)
+      if is_public(s.visibility) {
+        let (a, b) = unspecialize_range(sites, s.name.span.start, s.name.span.end, limit)
+        pub_types = pub_types.push(item_json(s.name.text, "struct", a, b))
+      }
+    }
+    for en in program.enums {
+      type_names = type_names.push(en.name.text)
+      if is_public(en.visibility) {
+        let (a, b) = unspecialize_range(sites, en.name.span.start, en.name.span.end, limit)
+        pub_types = pub_types.push(item_json(en.name.text, "enum", a, b))
+      }
+      for v in en.variants {
+        let raw = strip_variant_scope(v.name.text)
+        value_names = value_names.push(raw)
+        if is_public(en.visibility) {
+          let (a, b) = unspecialize_range(sites, v.name.span.start, v.name.span.end, limit)
+          pub_values = pub_values.push(item_json(raw, "variant", a, b))
+        }
+      }
+    }
+    for tr in program.traits {
+      if tr.name.text.starts_with("ShikiObjectInstance") { continue }
+      seen_traits = seen_traits.insert(tr.name.text)
+      type_names = type_names.push(tr.name.text)
+      if is_public(tr.visibility) {
+        let (a, b) = unspecialize_range(sites, tr.name.span.start, tr.name.span.end, limit)
+        pub_types = pub_types.push(item_json(tr.name.text, "trait", a, b))
+      }
+    }
+    if specialized != source {
+      for (tname, is_pub, _, _, ns, ne) in original_traits(source) {
+        if seen_traits.contains(tname) { continue }
+        seen_traits = seen_traits.insert(tname)
+        type_names = type_names.push(tname)
+        if is_pub {
+          pub_types = pub_types.push(item_json(tname, "trait", ns, ne))
+        }
+      }
+    }
+    for al in program.aliases {
+      type_names = type_names.push(al.name.text)
+      if is_public(al.visibility) {
+        let (a, b) = unspecialize_range(sites, al.name.span.start, al.name.span.end, limit)
+        pub_types = pub_types.push(item_json(al.name.text, "type", a, b))
+      }
+    }
+    for f in program.functions {
+      for label in f.signature.effect_row.labels {
+        mod_effects = mod_effects.insert(label.text)
+        all_effects = all_effects.insert(label.text)
+      }
+      if f.signature.name.text.contains("@default$") || f.signature.name.text.contains("@") {
+        continue
+      }
+      value_names = value_names.push(f.signature.name.text)
+      if is_public(f.visibility) {
+        let (a, b) = unspecialize_range(sites, f.signature.name.span.start, f.signature.name.span.end, limit)
+        pub_values = pub_values.push(item_json(f.signature.name.text, "function", a, b))
+      }
+    }
+    for imp in program.impls {
+      for m in imp.methods {
+        for label in m.signature.effect_row.labels {
+          mod_effects = mod_effects.insert(label.text)
+          all_effects = all_effects.insert(label.text)
+        }
+      }
+    }
+    for op in program.operations {
+      value_names = value_names.push(op.name.text)
+      let vis = program.effect_visibility.get(op.name.text).unwrap_or(Visibility.Private)
+      if is_public(vis) {
+        let (a, b) = unspecialize_range(sites, op.name.span.start, op.name.span.end, limit)
+        pub_values = pub_values.push(item_json(op.name.text, "operation", a, b))
+      }
+    }
+    for c in program.consts {
+      value_names = value_names.push(c.name.text)
+      if is_public(c.visibility) {
+        let (a, b) = unspecialize_range(sites, c.name.span.start, c.name.span.end, limit)
+        pub_values = pub_values.push(item_json(c.name.text, "const", a, b))
+      }
+    }
+    for imp in program.imports {
+      if is_public(imp.visibility) {
+        for n in imp.names {
+          let (a, b) = unspecialize_range(sites, n.span.start, n.span.end, limit)
+          pub_values = pub_values.push(item_json(n.text, "reexport", a, b))
+        }
+      }
+    }
+    for m in program.macros {
+      macro_names = macro_names.push(m.signature.name.text)
+      if is_public(m.visibility) {
+        let (a, b) = unspecialize_range(sites, m.signature.name.span.start, m.signature.name.span.end, limit)
+        pub_macros = pub_macros.push(item_json(m.signature.name.text, "macro", a, b))
+      }
+    }
+
+    let mod_name = match program.module_name {
+      Some(m) => quote(m),
+      None => "null",
+    }
+    let effects_json = list(sorted_set(mod_effects).iter().map(quote).collect())
+    let entry_json = "{\"path\":" + quote(path) + ",\"moduleName\":" + mod_name + ",\"publicTypes\":" + list(pub_types) + ",\"publicValues\":" + list(pub_values) + ",\"publicMacros\":" + list(pub_macros) + ",\"types\":" + list(type_names.iter().map(quote).collect()) + ",\"values\":" + list(value_names.iter().map(quote).collect()) + ",\"macros\":" + list(macro_names.iter().map(quote).collect()) + ",\"declaredEffects\":" + effects_json + "}"
+    rendered_modules = rendered_modules.push(entry_json)
+  }
+  let all_effects_json = list(sorted_set(all_effects).iter().map(quote).collect())
+  "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"ok\":true,\"modules\":" + list(rendered_modules) + ",\"declaredEffects\":" + all_effects_json + ",\"error\":null}"
+}
+
+pub async fn module_info_request() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let input = await Fs.list("\0host-input")?
+  if !input.is_empty() {
+    if input[0] != SCHEMA_VERSION.to_string() || (input.len() - 1) % 2 != 0 {
+      return await Fs.write_text("\0host-diagnostics", module_info_error("", "SHK-B001", "unsupported module-info request schemaVersion", 0, 0))
+    }
+    let mut entries: Array[(String, String)] = []
+    for i in 0..<((input.len() - 1) / 2) {
+      entries = entries.push((input[1 + 2 * i], input[2 + 2 * i]))
+    }
+    return await Fs.write_text("\0host-diagnostics", module_info(entries))
+  }
+  let body = await Cli.stdin()?
+  let req = match serde.parse_json(body) {
+    Ok(v) => v,
+    Err(reason) => {
+      print(module_info_error("", "SHK-B001", "invalid module-info JSON request: " + reason, 0, 0))
+      return Ok(())
+    },
+  }
+  let version = field(req, "schemaVersion").as_int().unwrap_or(0)
+  if version != SCHEMA_VERSION {
+    print(module_info_error("", "SHK-B001", "unsupported module-info schemaVersion: " + version.to_string(), 0, 0))
+    return Ok(())
+  }
+  let mods = match field(req, "modules").as_array() {
+    Some(xs) => xs,
+    None => {
+      print(module_info_error("", "SHK-B001", "missing 'modules' array in module-info request", 0, 0))
+      return Ok(())
+    },
+  }
+  let mut entries: Array[(String, String)] = []
+  for item in mods {
+    let path = field(item, "path").as_string().unwrap_or("")
+    let source = match field(item, "source").as_string() {
+      Some(s) => s,
+      None => {
+        print(module_info_error(path, "SHK-B001", "missing 'source' string in module-info request", 0, 0))
+        return Ok(())
+      },
+    }
+    entries = entries.push((path, source))
+  }
+  print(module_info(entries))
+  Ok(())
+}
+
+// ---- Stage 2: versioned `analysis` query API -------------------------------
+
+struct SpanMapper {
+  limits: Array[Int],
+  passes: Array[Array[Array[origin.Piece]]],
+  synthetics: Array[Array[(Span, Span)]],
+}
+
+fn resolve_synthetic(entries: Array[(Span, Span)], start: Int, end: Int) -> (Int, Int) {
+  let mut s = start
+  let mut e = end
+  let mut step = 0
+  while s >= SYNTHETIC && step < 16 {
+    let mut moved = false
+    for (range, orig) in entries {
+      if range.start <= s && s < range.end {
+        s = orig.start
+        e = orig.end
+        moved = true
+        break
+      }
+    }
+    if !moved { break }
+    step += 1
+  }
+  (s, e)
+}
+
+fn map_loc(m: SpanMapper, loc: Loc) -> Option[Loc] {
+  if loc.file < 0 || loc.file >= m.limits.len() {
+    return None
+  }
+  let (mut s, mut e) = (loc.start, loc.end)
+  if s >= SYNTHETIC && loc.file < m.synthetics.len() {
+    let resolved = resolve_synthetic(m.synthetics[loc.file], s, e)
+    s = resolved.0
+    e = resolved.1
+  }
+  if s < 0 || s >= SYNTHETIC || e < 0 || e >= SYNTHETIC {
+    return None
+  }
+  if loc.file < m.passes.len() && !m.passes[loc.file].is_empty() {
+    let placed = origin.written(m.passes[loc.file], s, e)
+    s = placed.0
+    e = placed.1
+  }
+  let (cs, ce) = clamp_range(s, e, m.limits[loc.file])
+  Some(Loc { file: loc.file, start: cs, end: ce })
+}
+
+fn map_loc_or_zero(m: SpanMapper, loc: Loc) -> Loc {
+  match map_loc(m, loc) {
+    Some(l) => l,
+    None => Loc { file: if loc.file >= 0 && loc.file < m.limits.len() { loc.file } else { 0 }, start: 0, end: 0 },
+  }
+}
+
+struct RelatedSpan {
+  message: String,
+  span: Loc,
+}
+
+struct TextEdit {
+  span: Loc,
+  replacement: String,
+}
+
+struct SuggestedFix {
+  title: String,
+  edits: Array[TextEdit],
+}
+
+struct AnalysisDiag {
+  code: String,
+  severity: String,
+  message: String,
+  span: Loc,
+  related: Array[RelatedSpan],
+  fixes: Array[SuggestedFix],
+}
+
+struct AnalysisSymbol {
+  name: String,
+  kind: String,
+  visibility: String,
+  file: Int,
+  range: Loc,
+  selection: Loc,
+  signature: String,
+  effect_labels: Array[String],
+}
+
+fn decl_range_from_cst(p: Program, kind: String, name_span: Span) -> (Int, Int) {
+  let mut best_start = name_span.start
+  let mut best_end = name_span.end
+  let mut best_len = 2147483647
+  for n in p.cst.nodes {
+    if n.kind == kind && n.start <= name_span.start && name_span.end <= n.end {
+      let width = n.end - n.start
+      if width < best_len {
+        best_len = width
+        best_start = n.start
+        best_end = n.end
+      }
+    }
+  }
+  (best_start, best_end)
+}
+
+fn fn_effects(f: Function) -> Array[String] {
+  let mut out: Set[String] = Set.new()
+  for label in f.signature.effect_row.labels { out = out.insert(label.text) }
+  sorted_set(out)
+}
+
+fn extract_symbols(sources: Array[(String, String)], specialized: Array[(String, String)], modules: Array[Module], mapper: SpanMapper, checked: Option[infer.Checked]) -> Array[AnalysisSymbol] {
+  let mut syms: Array[AnalysisSymbol] = []
+  let mut type_by_loc: Map[Int, String] = Map.new()
+  if let Some(c) = checked {
+    for (at, ty) in c.types {
+      if at.file >= 0 && at.file < sources.len() && at.start >= 0 && at.start < SYNTHETIC && at.end < SYNTHETIC {
+        type_by_loc = type_by_loc.insert(resolve.packed(at), types.show(ty))
+      }
+    }
+  }
+  for md in modules {
+    if md.file < 0 || md.file >= sources.len() { continue }
+    let p = md.program
+    let mut seen_traits: Set[String] = Set.new()
+
+    for f in p.functions {
+      if f.signature.name.text.contains("@default$") || f.signature.name.text.contains("@") { continue }
+      let raw_sel = resolve.at(md.file, f.signature.name.span)
+      let sel = match map_loc(mapper, raw_sel) { Some(l) => l, None => continue }
+      let (rs, re) = decl_range_from_cst(p, "Function", f.signature.name.span)
+      let range = match map_loc(mapper, Loc { file: md.file, start: rs, end: re }) { Some(l) => l, None => sel }
+      let sig_text = type_by_loc.get(resolve.packed(raw_sel)).unwrap_or("")
+      syms = syms.push(AnalysisSymbol { name: f.signature.name.text, kind: "function", visibility: visibility_name(f.visibility), file: md.file, range, selection: sel, signature: sig_text, effect_labels: fn_effects(f) })
+    }
+    for s in p.structs {
+      if s.name.text.contains("@") { continue }
+      let sel = match map_loc(mapper, resolve.at(md.file, s.name.span)) { Some(l) => l, None => continue }
+      let (rs, re) = decl_range_from_cst(p, "Struct", s.name.span)
+      let range = match map_loc(mapper, Loc { file: md.file, start: rs, end: re }) { Some(l) => l, None => sel }
+      syms = syms.push(AnalysisSymbol { name: s.name.text, kind: "struct", visibility: visibility_name(s.visibility), file: md.file, range, selection: sel, signature: "", effect_labels: [] })
+    }
+    for en in p.enums {
+      let sel = match map_loc(mapper, resolve.at(md.file, en.name.span)) { Some(l) => l, None => continue }
+      let (rs, re) = decl_range_from_cst(p, "Enum", en.name.span)
+      let range = match map_loc(mapper, Loc { file: md.file, start: rs, end: re }) { Some(l) => l, None => sel }
+      syms = syms.push(AnalysisSymbol { name: en.name.text, kind: "enum", visibility: visibility_name(en.visibility), file: md.file, range, selection: sel, signature: "", effect_labels: [] })
+      for v in en.variants {
+        let vsel = match map_loc(mapper, resolve.at(md.file, v.name.span)) { Some(l) => l, None => continue }
+        syms = syms.push(AnalysisSymbol { name: strip_variant_scope(v.name.text), kind: "variant", visibility: visibility_name(en.visibility), file: md.file, range: vsel, selection: vsel, signature: "", effect_labels: [] })
+      }
+    }
+    for tr in p.traits {
+      if tr.name.text.starts_with("ShikiObjectInstance") { continue }
+      seen_traits = seen_traits.insert(tr.name.text)
+      let sel = match map_loc(mapper, resolve.at(md.file, tr.name.span)) { Some(l) => l, None => continue }
+      let (rs, re) = decl_range_from_cst(p, "Trait", tr.name.span)
+      let range = match map_loc(mapper, Loc { file: md.file, start: rs, end: re }) { Some(l) => l, None => sel }
+      syms = syms.push(AnalysisSymbol { name: tr.name.text, kind: "trait", visibility: visibility_name(tr.visibility), file: md.file, range, selection: sel, signature: "", effect_labels: [] })
+    }
+    if specialized[md.file].1 != sources[md.file].1 {
+      for (tname, is_pub, ds, de, ns, ne) in original_traits(sources[md.file].1) {
+        if seen_traits.contains(tname) { continue }
+        seen_traits = seen_traits.insert(tname)
+        syms = syms.push(AnalysisSymbol { name: tname, kind: "trait", visibility: if is_pub { "public" } else { "private" }, file: md.file, range: Loc { file: md.file, start: ds, end: de }, selection: Loc { file: md.file, start: ns, end: ne }, signature: "", effect_labels: [] })
+      }
+    }
+    for al in p.aliases {
+      let sel = match map_loc(mapper, resolve.at(md.file, al.name.span)) { Some(l) => l, None => continue }
+      let (rs, re) = decl_range_from_cst(p, "TypeAlias", al.name.span)
+      let range = match map_loc(mapper, Loc { file: md.file, start: rs, end: re }) { Some(l) => l, None => sel }
+      syms = syms.push(AnalysisSymbol { name: al.name.text, kind: "type", visibility: visibility_name(al.visibility), file: md.file, range, selection: sel, signature: "", effect_labels: [] })
+    }
+    for c in p.consts {
+      let raw_sel = resolve.at(md.file, c.name.span)
+      let sel = match map_loc(mapper, raw_sel) { Some(l) => l, None => continue }
+      let (rs, re) = decl_range_from_cst(p, "Const", c.name.span)
+      let range = match map_loc(mapper, Loc { file: md.file, start: rs, end: re }) { Some(l) => l, None => sel }
+      let sig_text = type_by_loc.get(resolve.packed(raw_sel)).unwrap_or("")
+      syms = syms.push(AnalysisSymbol { name: c.name.text, kind: "const", visibility: visibility_name(c.visibility), file: md.file, range, selection: sel, signature: sig_text, effect_labels: [] })
+    }
+    for op in p.operations {
+      let raw_sel = resolve.at(md.file, op.name.span)
+      let sel = match map_loc(mapper, raw_sel) { Some(l) => l, None => continue }
+      let vis = p.effect_visibility.get(op.name.text).unwrap_or(Visibility.Private)
+      let sig_text = type_by_loc.get(resolve.packed(raw_sel)).unwrap_or("")
+      syms = syms.push(AnalysisSymbol { name: op.name.text, kind: "operation", visibility: visibility_name(vis), file: md.file, range: sel, selection: sel, signature: sig_text, effect_labels: [] })
+    }
+    for imp in p.impls {
+      if imp.derived { continue }
+      for m in imp.methods {
+        let raw_sel = resolve.at(md.file, m.signature.name.span)
+        let sel = match map_loc(mapper, raw_sel) { Some(l) => l, None => continue }
+        let (rs, re) = decl_range_from_cst(p, "Function", m.signature.name.span)
+        let range = match map_loc(mapper, Loc { file: md.file, start: rs, end: re }) { Some(l) => l, None => sel }
+        let sig_text = type_by_loc.get(resolve.packed(raw_sel)).unwrap_or("")
+        syms = syms.push(AnalysisSymbol { name: m.signature.name.text, kind: "method", visibility: visibility_name(m.visibility), file: md.file, range, selection: sel, signature: sig_text, effect_labels: fn_effects(m) })
+      }
+    }
+  }
+  syms.sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
+}
+
+fn find_enclosing_function(modules: Array[Module], mapper: SpanMapper, at: Loc) -> Option[(Function, Loc, Loc)] {
+  for md in modules {
+    if md.file != at.file { continue }
+    for f in md.program.functions {
+      if f.signature.name.text.contains("@") { continue }
+      let (rs, re) = decl_range_from_cst(md.program, "Function", f.signature.name.span)
+      let range = match map_loc(mapper, Loc { file: md.file, start: rs, end: re }) { Some(l) => l, None => continue }
+      let sel = match map_loc(mapper, resolve.at(md.file, f.signature.name.span)) { Some(l) => l, None => continue }
+      if range.start <= at.start && at.end <= range.end {
+        return Some((f, range, sel))
+      }
+    }
+    for imp in md.program.impls {
+      if imp.derived { continue }
+      for m in imp.methods {
+        let (rs, re) = decl_range_from_cst(md.program, "Function", m.signature.name.span)
+        let range = match map_loc(mapper, Loc { file: md.file, start: rs, end: re }) { Some(l) => l, None => continue }
+        let sel = match map_loc(mapper, resolve.at(md.file, m.signature.name.span)) { Some(l) => l, None => continue }
+        if range.start <= at.start && at.end <= range.end {
+          return Some((m, range, sel))
+        }
+      }
+    }
+  }
+  None
+}
+
+fn find_named_decl_in_modules(modules: Array[Module], mapper: SpanMapper, mod_path: String, target_name: String) -> Option[(Loc, Loc)] {
+  for md in modules {
+    if mod_path != "" && md.path != mod_path { continue }
+    for f in md.program.functions {
+      if f.signature.name.text == target_name {
+        let sel = map_loc(mapper, resolve.at(md.file, f.signature.name.span))?
+        let (rs, re) = decl_range_from_cst(md.program, "Function", f.signature.name.span)
+        let range = map_loc(mapper, Loc { file: md.file, start: rs, end: re }).unwrap_or(sel)
+        return Some((range, sel))
+      }
+    }
+    for s in md.program.structs {
+      if s.name.text == target_name {
+        let sel = map_loc(mapper, resolve.at(md.file, s.name.span))?
+        let (rs, re) = decl_range_from_cst(md.program, "Struct", s.name.span)
+        let range = map_loc(mapper, Loc { file: md.file, start: rs, end: re }).unwrap_or(sel)
+        return Some((range, sel))
+      }
+    }
+    for en in md.program.enums {
+      if en.name.text == target_name {
+        let sel = map_loc(mapper, resolve.at(md.file, en.name.span))?
+        let (rs, re) = decl_range_from_cst(md.program, "Enum", en.name.span)
+        let range = map_loc(mapper, Loc { file: md.file, start: rs, end: re }).unwrap_or(sel)
+        return Some((range, sel))
+      }
+    }
+    for tr in md.program.traits {
+      if tr.name.text == target_name {
+        let sel = map_loc(mapper, resolve.at(md.file, tr.name.span))?
+        let (rs, re) = decl_range_from_cst(md.program, "Trait", tr.name.span)
+        let range = map_loc(mapper, Loc { file: md.file, start: rs, end: re }).unwrap_or(sel)
+        return Some((range, sel))
+      }
+    }
+    for c in md.program.consts {
+      if c.name.text == target_name {
+        let sel = map_loc(mapper, resolve.at(md.file, c.name.span))?
+        let (rs, re) = decl_range_from_cst(md.program, "Const", c.name.span)
+        let range = map_loc(mapper, Loc { file: md.file, start: rs, end: re }).unwrap_or(sel)
+        return Some((range, sel))
+      }
+    }
+  }
+  None
+}
+
+fn find_local_decl_for_name(f: Function, file: Int, mapper: SpanMapper, target_name: String) -> Option[Loc] {
+  for p in f.signature.params {
+    if p.name.text == target_name {
+      return map_loc(mapper, resolve.at(file, p.name.span))
+    }
+  }
+  None
+}
+
+fn find_body_brace(source: String, start: Int, end: Int) -> Option[Int] {
+  let lexed = lexer.lex(source)
+  for tok in lexed.tokens {
+    if tok.start >= start && tok.end <= end && lexer.text(lexed.source, tok) == "{" {
+      return Some(tok.start)
+    }
+  }
+  None
+}
+
+fn extract_quoted_after(message: String, marker: String) -> Option[String] {
+  let (_, after) = message.split_once(marker)?
+  let (name, _) = after.split_once("'")?
+  if name.is_empty() { None } else { Some(name) }
+}
+
+fn enrich_diagnostic(p: Problem, sources: Array[(String, String)], modules: Array[Module], mapper: SpanMapper) -> AnalysisDiag {
+  let span = map_loc_or_zero(mapper, p.at)
+  let mut related: Array[RelatedSpan] = []
+  let mut fixes: Array[SuggestedFix] = []
+
+  // 1. `; did you mean 'X'?` -> suggested replacement fix + related definition span
+  if let Some(suggestion) = extract_quoted_after(p.message, "; did you mean '") {
+    fixes = fixes.push(SuggestedFix { title: "Replace with '" + suggestion + "'", edits: [TextEdit { span, replacement: suggestion }] })
+    let mut found_def: Option[Loc] = None
+    if let Some((prefix, member)) = suggestion.split_once(".") {
+      if let Some((_, sel)) = find_named_decl_in_modules(modules, mapper, prefix, member) {
+        found_def = Some(sel)
+      }
+    } else {
+      if let Some((enc_fn, _, _)) = find_enclosing_function(modules, mapper, span) {
+        found_def = find_local_decl_for_name(enc_fn, span.file, mapper, suggestion)
+      }
+      if found_def.is_none() {
+        if let Some((_, sel)) = find_named_decl_in_modules(modules, mapper, "", suggestion) {
+          found_def = Some(sel)
+        }
+      }
+    }
+    if let Some(def_loc) = found_def {
+      related = related.push(RelatedSpan { message: "defined here as '" + suggestion + "'", span: def_loc })
+    }
+  }
+
+  // 2. SHK-N004 private item -> related declaration + suggested `pub ` fix
+  if p.code == "SHK-N004" && p.message.ends_with(" is private") {
+    if let Some(qualified) = extract_quoted_after(p.message, "'") {
+      let (mod_path, member) = match qualified.split_once(".") {
+        Some((a, b)) => (a, b),
+        None => ("", qualified),
+      }
+      if let Some((range, sel)) = find_named_decl_in_modules(modules, mapper, mod_path, member) {
+        related = related.push(RelatedSpan { message: "'" + qualified + "' is declared private here", span: sel })
+        fixes = fixes.push(SuggestedFix { title: "Make '" + member + "' public", edits: [TextEdit { span: Loc { file: range.file, start: range.start, end: range.start }, replacement: "pub " }] })
+      }
+    }
+  }
+
+  // 3. SHK-N002 duplicate declaration -> related first declaration span
+  if p.code == "SHK-N002" {
+    if let Some(dup_name) = extract_quoted_after(p.message, "'") {
+      if let Some((_, sel)) = find_named_decl_in_modules(modules, mapper, "", dup_name) {
+        if sel != span {
+          related = related.push(RelatedSpan { message: "first declared here", span: sel })
+        }
+      }
+    }
+  }
+
+  // 4. SHK-T015 discarded pure value -> suggested `let _ = ` binding fix
+  if p.code == "SHK-T015" {
+    fixes = fixes.push(SuggestedFix { title: "Bind discarded value with 'let _ = ...'", edits: [TextEdit { span: Loc { file: span.file, start: span.start, end: span.start }, replacement: "let _ = " }] })
+  }
+
+  // 5. SHK-E001 missing effect -> related enclosing function + suggested `effects { ... }` fix
+  if p.code == "SHK-E001" {
+    if let Some((enc_fn, range, sel)) = find_enclosing_function(modules, mapper, span) {
+      related = related.push(RelatedSpan { message: "effect required by function '" + enc_fn.signature.name.text + "'", span: sel })
+      if let Some((_, rest)) = p.message.split_once("call requires the ") {
+        if let Some((eff, _)) = rest.split_once(" effect") {
+          if enc_fn.signature.effect_row.labels.is_empty() && span.file < sources.len() {
+            if let Some(brace) = find_body_brace(sources[span.file].1, sel.end, range.end) {
+              fixes = fixes.push(SuggestedFix { title: "Add 'effects { " + eff + " }' to '" + enc_fn.signature.name.text + "'", edits: [TextEdit { span: Loc { file: span.file, start: brace, end: brace }, replacement: "effects { " + eff + " } " }] })
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 6. SHK-H001 typed hole -> related enclosing function
+  if p.code == "SHK-H001" {
+    if let Some((enc_fn, _, sel)) = find_enclosing_function(modules, mapper, span) {
+      related = related.push(RelatedSpan { message: "in function '" + enc_fn.signature.name.text + "'", span: sel })
+    }
+  }
+
+  AnalysisDiag { code: p.code, severity: "error", message: p.message, span, related, fixes }
+}
+
+fn diag_json(d: AnalysisDiag) -> String {
+  let rels = list(d.related.iter().map(fn(r: RelatedSpan) {
+    "{\"message\":" + quote(r.message) + ",\"span\":" + loc_json(r.span.file, r.span.start, r.span.end) + "}"
+  }).collect())
+  let fixes = list(d.fixes.iter().map(fn(f: SuggestedFix) {
+    let edits = list(f.edits.iter().map(fn(e: TextEdit) {
+      "{\"span\":" + loc_json(e.span.file, e.span.start, e.span.end) + ",\"replacement\":" + quote(e.replacement) + "}"
+    }).collect())
+    "{\"title\":" + quote(f.title) + ",\"edits\":" + edits + "}"
+  }).collect())
+  "{\"code\":" + quote(d.code) + ",\"severity\":" + quote(d.severity) + ",\"message\":" + quote(d.message) + ",\"span\":" + loc_json(d.span.file, d.span.start, d.span.end) + ",\"related\":" + rels + ",\"suggestedFixes\":" + fixes + "}"
+}
+
+fn symbol_json(s: AnalysisSymbol) -> String {
+  let sig = if s.signature == "" { "null" } else { quote(s.signature) }
+  let effs = list(s.effect_labels.iter().map(quote).collect())
+  "{\"name\":" + quote(s.name) + ",\"kind\":" + quote(s.kind) + ",\"visibility\":" + quote(s.visibility) + ",\"file\":" + s.file.to_string() + ",\"range\":" + loc_json(s.range.file, s.range.start, s.range.end) + ",\"selectionRange\":" + loc_json(s.selection.file, s.selection.start, s.selection.end) + ",\"signature\":" + sig + ",\"effects\":" + effs + "}"
+}
+
+fn parse_fallback_modules(specialized: Array[(String, String)]) -> Array[Module] {
+  let mut mods: Array[Module] = []
+  for (i, (key, code)) in specialized.iter().enumerate() {
+    if let Ok(program) = parser.parse_syntax(code) {
+      mods = mods.push(Module { file: i, path: key, prefix: if key == "@" { "" } else { key + "." }, program, defines_macros: !program.macros.is_empty(), aliases: Map.new(), selected: Map.new(), reexports: Map.new(), package: "", types: Map.new(), values: Map.new() })
+    }
+  }
+  mods
+}
+
+// Stage 2: versioned full semantic analysis over an in-memory module snapshot.
+pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)]) -> String {
+  let mut sources: Array[(String, String)] = []
+  let mut paths: Array[String] = []
+  let mut limits: Array[Int] = []
+  for (key, path, source) in entries {
+    sources = sources.push((key, source))
+    paths = paths.push(path)
+    limits = limits.push(source.byte_len())
+  }
+
+  let mut specialized: Array[(String, String)] = []
+  let mut passes: Array[Array[Array[origin.Piece]]] = []
+  for (key, source) in sources {
+    let (code, _) = parser.specialize_mapped(source)
+    let marked = parser.specialize_marked(source)
+    let (plain, pieces) = origin.collect(source, marked)
+    specialized = specialized.push((key, code))
+    passes = passes.push(if plain == source { [] } else { origin.passes(pieces) })
+  }
+
+  let mut synthetics: Array[Array[(Span, Span)]] = []
+  for _ in 0..<sources.len() { synthetics = synthetics.push([]) }
+  let base_mapper = SpanMapper { limits, passes, synthetics }
+
+  let mut diagnostics: Array[AnalysisDiag] = []
+  let mut syntax_broken = false
+  for (i, (_, code)) in specialized.iter().enumerate() {
+    let tree = parser.parse_recovering(code)
+    for d in tree.input.diagnostics.concat(tree.diagnostics) {
+      syntax_broken = true
+      let loc = map_loc_or_zero(base_mapper, Loc { file: i, start: d.start, end: d.end })
+      diagnostics = diagnostics.push(AnalysisDiag { code: d.code, severity: "error", message: d.message, span: loc, related: [], fixes: [] })
+    }
+  }
+
+  let mut symbols: Array[AnalysisSymbol] = []
+  let mut type_entries: Array[(Loc, String)] = []
+  let mut ref_groups: Array[(Loc, Array[Loc])] = []
+
+  if syntax_broken {
+    let fallback_mods = parse_fallback_modules(specialized)
+    symbols = extract_symbols(sources, specialized, fallback_mods, base_mapper, None)
+  } else {
+    match resolve.load(specialized) {
+      Err(p) => {
+        let fallback_mods = parse_fallback_modules(specialized)
+        symbols = extract_symbols(sources, specialized, fallback_mods, base_mapper, None)
+        diagnostics = diagnostics.push(enrich_diagnostic(p, sources, fallback_mods, base_mapper))
+      },
+      Ok(modules) => {
+        let mut mod_synthetics: Array[Array[(Span, Span)]] = []
+        for _ in 0..<sources.len() { mod_synthetics = mod_synthetics.push([]) }
+        for md in modules {
+          if md.file >= 0 && md.file < sources.len() {
+            mod_synthetics[md.file] = md.program.synthetic
+          }
+        }
+        let mapper = SpanMapper { limits, passes, synthetics: mod_synthetics }
+        match resolve.globals(modules) {
+          Err(p) => {
+            symbols = extract_symbols(sources, specialized, modules, mapper, None)
+            diagnostics = diagnostics.push(enrich_diagnostic(p, sources, modules, mapper))
+          },
+          Ok(g) => {
+            match infer.check_all(g, true) {
+              Err(p) => {
+                symbols = extract_symbols(sources, specialized, g.modules, mapper, None)
+                diagnostics = diagnostics.push(enrich_diagnostic(p, sources, g.modules, mapper))
+              },
+              Ok((checked, problems)) => {
+                symbols = extract_symbols(sources, specialized, checked.g.modules, mapper, Some(checked))
+                for p in problems {
+                  diagnostics = diagnostics.push(enrich_diagnostic(p, sources, checked.g.modules, mapper))
+                }
+                // Map resolved types to original-source byte spans, deduplicated and sorted.
+                let mut seen_types: Set[Int] = Set.new()
+                for (at, ty) in checked.types {
+                  if at.file < 0 || at.file >= sources.len() || at.start < 0 || at.start >= SYNTHETIC || at.end >= SYNTHETIC {
+                    continue
+                  }
+                  if let Some(mapped) = map_loc(mapper, at) {
+                    let k = resolve.packed(mapped)
+                    if !seen_types.contains(k) {
+                      seen_types = seen_types.insert(k)
+                      type_entries = type_entries.push((mapped, types.show(ty)))
+                    }
+                  }
+                }
+                type_entries = type_entries.sort_by_key(fn(item: (Loc, String)) { (item.0.file, item.0.start, item.0.end, item.1) })
+
+                // Map references (definition -> usage sites) to original-source byte spans.
+                let mut defs_order: Array[Loc] = []
+                let mut refs_by_def: Map[Int, Array[Loc]] = Map.new()
+                let mut seen_def_keys: Set[Int] = Set.new()
+                for (site, target) in checked.defs {
+                  if site.file < 0 || site.file >= sources.len() || target.file < 0 || target.file >= sources.len() {
+                    continue
+                  }
+                  if site.start < 0 || site.start >= SYNTHETIC || site.end >= SYNTHETIC || target.start < 0 || target.start >= SYNTHETIC || target.end >= SYNTHETIC {
+                    continue
+                  }
+                  let mapped_site = match map_loc(mapper, site) { Some(l) => l, None => continue }
+                  let mapped_target = match map_loc(mapper, target) { Some(l) => l, None => continue }
+                  let dk = resolve.packed(mapped_target)
+                  if !seen_def_keys.contains(dk) {
+                    seen_def_keys = seen_def_keys.insert(dk)
+                    defs_order = defs_order.push(mapped_target)
+                  }
+                  if mapped_site != mapped_target {
+                    let existing = refs_by_def.get(dk).unwrap_or([])
+                    if !existing.contains(mapped_site) {
+                      refs_by_def = refs_by_def.insert(dk, existing.push(mapped_site))
+                    }
+                  }
+                }
+                for def_loc in defs_order.sort_by_key(fn(l: Loc) { (l.file, l.start, l.end) }) {
+                  let dk = resolve.packed(def_loc)
+                  let sites = refs_by_def.get(dk).unwrap_or([]).sort_by_key(fn(l: Loc) { (l.file, l.start, l.end) })
+                  ref_groups = ref_groups.push((def_loc, sites))
+                }
+              },
+            }
+          },
+        }
+      },
+    }
+  }
+
+  let mut files_json: Array[String] = []
+  for (i, (key, _)) in sources.iter().enumerate() {
+    files_json = files_json.push("{\"file\":" + i.to_string() + ",\"key\":" + quote(key) + ",\"path\":" + quote(paths[i]) + "}")
+  }
+  let diags_json = list(diagnostics.iter().map(diag_json).collect())
+  let syms_json = list(symbols.iter().map(symbol_json).collect())
+  let types_json = list(type_entries.iter().map(fn(item: (Loc, String)) {
+    "{\"span\":" + loc_json(item.0.file, item.0.start, item.0.end) + ",\"type\":" + quote(item.1) + "}"
+  }).collect())
+  let refs_json = list(ref_groups.iter().map(fn(group: (Loc, Array[Loc])) {
+    let uses = list(group.1.iter().map(fn(u: Loc) { loc_json(u.file, u.start, u.end) }).collect())
+    "{\"definition\":" + loc_json(group.0.file, group.0.start, group.0.end) + ",\"references\":" + uses + "}"
+  }).collect())
+
+  "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json + "}"
+}
+
+fn analysis_error_json(doc_version: Int, graph_gen: Int, message: String) -> String {
+  let diag = AnalysisDiag { code: "SHK-B001", severity: "error", message, span: Loc { file: 0, start: 0, end: 0 }, related: [], fixes: [] }
+  "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":[],\"diagnostics\":[" + diag_json(diag) + "],\"symbols\":[],\"types\":[],\"references\":[]}"
+}
+
+pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let input = await Fs.list("\0host-input")?
+  if !input.is_empty() {
+    if input.len() < 3 || input[0] != SCHEMA_VERSION.to_string() || (input.len() - 3) % 3 != 0 {
+      return await Fs.write_text("\0host-diagnostics", analysis_error_json(0, 0, "unsupported analysis request schemaVersion or arity"))
+    }
+    let doc_version = input[1].to_int().unwrap_or(0)
+    let graph_gen = input[2].to_int().unwrap_or(0)
+    let mut entries: Array[(String, String, String)] = []
+    for i in 0..<((input.len() - 3) / 3) {
+      entries = entries.push((input[3 + 3 * i], input[4 + 3 * i], input[5 + 3 * i]))
+    }
+    return await Fs.write_text("\0host-diagnostics", analysis(doc_version, graph_gen, entries))
+  }
+  let body = await Cli.stdin()?
+  let req = match serde.parse_json(body) {
+    Ok(v) => v,
+    Err(reason) => {
+      print(analysis_error_json(0, 0, "invalid analysis JSON request: " + reason))
+      return Ok(())
+    },
+  }
+  let version = field(req, "schemaVersion").as_int().unwrap_or(0)
+  let doc_version = field(req, "documentVersion").as_int().unwrap_or(0)
+  let graph_gen = field(req, "graphGeneration").as_int().unwrap_or(0)
+  if version != SCHEMA_VERSION {
+    print(analysis_error_json(doc_version, graph_gen, "unsupported analysis schemaVersion: " + version.to_string()))
+    return Ok(())
+  }
+  let mods = match field(req, "modules").as_array() {
+    Some(xs) => xs,
+    None => {
+      print(analysis_error_json(doc_version, graph_gen, "missing 'modules' array in analysis request"))
+      return Ok(())
+    },
+  }
+  let mut entries: Array[(String, String, String)] = []
+  for item in mods {
+    let key = field(item, "key").as_string().unwrap_or("@")
+    let path = field(item, "path").as_string().unwrap_or(key)
+    let source = match field(item, "source").as_string() {
+      Some(s) => s,
+      None => {
+        print(analysis_error_json(doc_version, graph_gen, "missing 'source' string in analysis request"))
+        return Ok(())
+      },
+    }
+    entries = entries.push((key, path, source))
+  }
+  print(analysis(doc_version, graph_gen, entries))
+  Ok(())
+}
+
+@test
+fn module_info_extracts_effects_and_public_symbols() {
+  let src = "module demo\npub struct Point { pub x: Int }\npub fn greet() effects { Console } { println(\"hi\") }\nfn helper() effects { FileSystem } { () }\n"
+  let json = module_info([("lib.shiki", src)])
+  let parsed = serde.parse_json(json).unwrap()
+  assert field(parsed, "schemaVersion").as_int() == Some(1)
+  assert json.contains("\"ok\":true")
+  assert json.contains("\"Console\"")
+  assert json.contains("\"FileSystem\"")
+  assert json.contains("\"Point\"")
+  assert json.contains("\"greet\"")
+}
+
+@test
+fn module_info_fails_closed_on_syntax_error() {
+  let json = module_info([("bad.shiki", "fn broken( {")])
+  assert json.contains("\"ok\":false")
+  assert json.contains("\"error\":{")
+}
+
+@test
+fn analysis_returns_versioned_metadata_and_fixes() {
+  let src = "pub fn compute(total: Int) -> Int {\n  totl\n}\n"
+  let json = analysis(7, 42, [("@", "main.shiki", src)])
+  assert json.contains("\"schemaVersion\":1")
+  assert json.contains("\"documentVersion\":7")
+  assert json.contains("\"graphGeneration\":42")
+  assert json.contains("\"SHK-N001\"")
+  assert json.contains("Replace with 'total'")
+  assert json.contains("defined here as 'total'")
+}

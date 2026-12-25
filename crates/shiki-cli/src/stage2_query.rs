@@ -1,0 +1,372 @@
+//! Versioned Stage 2 query API host bridge (ADR 0390, #732):
+//! - Stage 1 (`module-info`, schemaVersion 1): non-executing static extraction
+//!   of public symbols and declared effects for `Bundle::effects` and tooling.
+//! - Stage 2 (`analysis`, schemaVersion 1): structured diagnostics (with
+//!   `related` spans and `suggestedFixes`), symbols, types, and references
+//!   mapped back to original-source UTF-8 byte ranges with `documentVersion`
+//!   and `graphGeneration`.
+use crate::compiler_host;
+use serde::{Deserialize, Serialize};
+use std::{env, fmt, fs, path::Path, process::Command};
+
+pub const QUERY_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ByteSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleInfoSymbol {
+    pub name: String,
+    pub kind: String,
+    pub span: ByteSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModuleInfoEntry {
+    pub path: String,
+    pub module_name: Option<String>,
+    pub public_types: Vec<ModuleInfoSymbol>,
+    pub public_values: Vec<ModuleInfoSymbol>,
+    pub public_macros: Vec<ModuleInfoSymbol>,
+    pub types: Vec<String>,
+    pub values: Vec<String>,
+    pub macros: Vec<String>,
+    pub declared_effects: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleInfoError {
+    pub path: String,
+    pub code: String,
+    pub message: String,
+    pub span: ByteSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModuleInfoResponse {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub modules: Vec<ModuleInfoEntry>,
+    pub declared_effects: Vec<String>,
+    pub error: Option<ModuleInfoError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceLoc {
+    pub file: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisFile {
+    pub file: usize,
+    pub key: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelatedSpan {
+    pub message: String,
+    pub span: SourceLoc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextEdit {
+    pub span: SourceLoc,
+    pub replacement: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuggestedFix {
+    pub title: String,
+    pub edits: Vec<TextEdit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnalysisDiagnostic {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+    pub span: SourceLoc,
+    pub related: Vec<RelatedSpan>,
+    pub suggested_fixes: Vec<SuggestedFix>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnalysisSymbol {
+    pub name: String,
+    pub kind: String,
+    pub visibility: String,
+    pub file: usize,
+    pub range: SourceLoc,
+    pub selection_range: SourceLoc,
+    pub signature: Option<String>,
+    pub effects: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisType {
+    pub span: SourceLoc,
+    #[serde(rename = "type")]
+    pub ty: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisReferenceGroup {
+    pub definition: SourceLoc,
+    pub references: Vec<SourceLoc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnalysisResponse {
+    pub schema_version: u32,
+    pub document_version: u64,
+    pub graph_generation: u64,
+    pub files: Vec<AnalysisFile>,
+    pub diagnostics: Vec<AnalysisDiagnostic>,
+    pub symbols: Vec<AnalysisSymbol>,
+    pub types: Vec<AnalysisType>,
+    pub references: Vec<AnalysisReferenceGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisModuleInput {
+    pub key: String,
+    pub path: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisRequest {
+    pub document_version: u64,
+    pub graph_generation: u64,
+    pub modules: Vec<AnalysisModuleInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryError {
+    /// Stage 2 is unavailable (Stage 0-only build or `--frontend stage0`).
+    Unavailable,
+    /// Stage 2 failed to run, returned invalid JSON, or returned an unsupported schemaVersion.
+    Transport(String),
+    /// Stage 2 parsed the request cleanly and reported a source error (fail-closed).
+    Diagnostic {
+        path: String,
+        code: String,
+        message: String,
+        span: ByteSpan,
+    },
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable => write!(f, "Stage 2 query backend is unavailable"),
+            Self::Transport(msg) => write!(f, "{msg}"),
+            Self::Diagnostic { path, message, .. } => {
+                if path.is_empty() {
+                    write!(f, "{message}")
+                } else {
+                    write!(f, "{path}: {message}")
+                }
+            }
+        }
+    }
+}
+
+fn invoke_subprocess(binary: &Path, command: &str, input: &[String]) -> Result<String, QueryError> {
+    let dir = tempfile::tempdir().map_err(|e| QueryError::Transport(e.to_string()))?;
+    let marker = dir.path().join("query-handoff");
+    let inputs_path = marker.with_extension("inputs");
+    let encoded = serde_json::to_vec(input).map_err(|e| QueryError::Transport(e.to_string()))?;
+    fs::write(&inputs_path, encoded).map_err(|e| QueryError::Transport(e.to_string()))?;
+    let mut cmd = Command::new(binary);
+    cmd.arg(command)
+        .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_FRONTEND")
+        .env("SHIKI_STAGE2_HANDOFF", &marker);
+    let output = cmd
+        .output()
+        .map_err(|e| QueryError::Transport(format!("cannot start Stage 2 {command}: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(QueryError::Transport(if detail.is_empty() {
+            format!("Stage 2 {command} exited with status {}", output.status)
+        } else {
+            format!("Stage 2 {command} failed: {detail}")
+        }));
+    }
+    let diag_path = marker.with_extension("diagnostics");
+    let body = fs::read_to_string(&diag_path).map_err(|e| {
+        QueryError::Transport(format!(
+            "Stage 2 {command} produced no response payload: {e}"
+        ))
+    })?;
+    if body.is_empty() {
+        return Err(QueryError::Transport(format!(
+            "Stage 2 {command} returned empty response"
+        )));
+    }
+    Ok(body)
+}
+
+fn invoke_query(command: &str, input: Vec<String>) -> Result<String, QueryError> {
+    if compiler_host::stage0_forced() || env::var("SHIKI_FRONTEND").as_deref() == Ok("stage0") {
+        return Err(QueryError::Unavailable);
+    }
+    if let Some(binary) = env::var_os("SHIKI_STAGE2_BIN") {
+        return invoke_subprocess(Path::new(&binary), command, &input);
+    }
+    if compiler_host::in_stage2_callback() {
+        let exe = env::current_exe().map_err(|e| {
+            QueryError::Transport(format!("cannot locate Stage 2 binary for {command}: {e}"))
+        })?;
+        return invoke_subprocess(&exe, command, &input);
+    }
+    if compiler_host::has_embedded_stage2() {
+        compiler_host::begin_preparation(input);
+        let status = compiler_host::invoke_embedded_stage2(vec![command.to_owned()]);
+        let body = compiler_host::finish_preparation();
+        return match status {
+            Some(Some(0)) if !body.is_empty() => Ok(body),
+            Some(Some(code)) => Err(QueryError::Transport(format!(
+                "embedded Stage 2 {command} failed with exit status {code}"
+            ))),
+            Some(None) => Err(QueryError::Transport(format!(
+                "embedded Stage 2 {command} unexpectedly requested host handoff"
+            ))),
+            None => Err(QueryError::Unavailable),
+        };
+    }
+    Err(QueryError::Unavailable)
+}
+
+fn build_module_info_input(modules: &[(&str, &str)]) -> Vec<String> {
+    let mut input = Vec::with_capacity(1 + modules.len() * 2);
+    input.push(QUERY_SCHEMA_VERSION.to_string());
+    for (path, source) in modules {
+        input.push((*path).to_owned());
+        input.push((*source).to_owned());
+    }
+    input
+}
+
+fn build_analysis_input(request: &AnalysisRequest) -> Vec<String> {
+    let mut input = Vec::with_capacity(3 + request.modules.len() * 3);
+    input.push(QUERY_SCHEMA_VERSION.to_string());
+    input.push(request.document_version.to_string());
+    input.push(request.graph_generation.to_string());
+    for module in &request.modules {
+        input.push(module.key.clone());
+        input.push(module.path.clone());
+        input.push(module.source.clone());
+    }
+    input
+}
+
+pub fn parse_module_info_response(raw: &str) -> Result<ModuleInfoResponse, QueryError> {
+    let response: ModuleInfoResponse = serde_json::from_str(raw)
+        .map_err(|e| QueryError::Transport(format!("invalid module-info JSON response: {e}")))?;
+    if response.schema_version != QUERY_SCHEMA_VERSION {
+        return Err(QueryError::Transport(format!(
+            "unsupported module-info schemaVersion {} (expected {QUERY_SCHEMA_VERSION})",
+            response.schema_version
+        )));
+    }
+    if !response.ok {
+        return match response.error {
+            Some(err) => Err(QueryError::Diagnostic {
+                path: err.path,
+                code: err.code,
+                message: err.message,
+                span: err.span,
+            }),
+            None => Err(QueryError::Transport(
+                "module-info query failed without diagnostic payload".into(),
+            )),
+        };
+    }
+    Ok(response)
+}
+
+pub fn parse_analysis_response(
+    raw: &str,
+    expected_doc_version: u64,
+    expected_graph_gen: u64,
+) -> Result<AnalysisResponse, QueryError> {
+    let response: AnalysisResponse = serde_json::from_str(raw)
+        .map_err(|e| QueryError::Transport(format!("invalid analysis JSON response: {e}")))?;
+    if response.schema_version != QUERY_SCHEMA_VERSION {
+        return Err(QueryError::Transport(format!(
+            "unsupported analysis schemaVersion {} (expected {QUERY_SCHEMA_VERSION})",
+            response.schema_version
+        )));
+    }
+    if response.document_version != expected_doc_version
+        || response.graph_generation != expected_graph_gen
+    {
+        return Err(QueryError::Transport(format!(
+            "analysis version mismatch: expected doc={} graph={}, found doc={} graph={}",
+            expected_doc_version,
+            expected_graph_gen,
+            response.document_version,
+            response.graph_generation
+        )));
+    }
+    Ok(response)
+}
+
+/// Stage 1 versioned non-executing `module-info` query via the active Stage 2 backend.
+pub fn query_module_info(modules: &[(&str, &str)]) -> Result<ModuleInfoResponse, QueryError> {
+    let input = build_module_info_input(modules);
+    let raw = invoke_query("module-info", input)?;
+    parse_module_info_response(&raw)
+}
+
+/// Stage 1 versioned non-executing `module-info` query against an explicit Stage 2 binary.
+pub fn query_module_info_with_binary(
+    binary: &Path,
+    modules: &[(&str, &str)],
+) -> Result<ModuleInfoResponse, QueryError> {
+    let input = build_module_info_input(modules);
+    let raw = invoke_subprocess(binary, "module-info", &input)?;
+    parse_module_info_response(&raw)
+}
+
+/// Stage 2 versioned `analysis` query via the active Stage 2 backend.
+pub fn query_analysis(request: &AnalysisRequest) -> Result<AnalysisResponse, QueryError> {
+    let input = build_analysis_input(request);
+    let raw = invoke_query("analysis", input)?;
+    parse_analysis_response(&raw, request.document_version, request.graph_generation)
+}
+
+/// Stage 2 versioned `analysis` query against an explicit Stage 2 binary.
+pub fn query_analysis_with_binary(
+    binary: &Path,
+    request: &AnalysisRequest,
+) -> Result<AnalysisResponse, QueryError> {
+    let input = build_analysis_input(request);
+    let raw = invoke_subprocess(binary, "analysis", &input)?;
+    parse_analysis_response(&raw, request.document_version, request.graph_generation)
+}

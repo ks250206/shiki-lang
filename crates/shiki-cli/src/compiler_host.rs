@@ -93,14 +93,60 @@ pub fn wasm_stack_args() -> [&'static str; 3] {
 }
 
 // Requests run serially on the CLI's large-stack worker.
+type EmbeddedStage2Invoker = fn(Vec<String>) -> Option<u8>;
+static EMBEDDED_STAGE2_INVOKER: std::sync::OnceLock<EmbeddedStage2Invoker> =
+    std::sync::OnceLock::new();
+static STAGE0_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn register_embedded_stage2(invoker: EmbeddedStage2Invoker) {
+    let _ = EMBEDDED_STAGE2_INVOKER.set(invoker);
+}
+
+pub fn has_embedded_stage2() -> bool {
+    EMBEDDED_STAGE2_INVOKER.get().is_some()
+}
+
+pub fn invoke_embedded_stage2(args: Vec<String>) -> Option<Option<u8>> {
+    EMBEDDED_STAGE2_INVOKER.get().map(|f| f(args))
+}
+
+pub fn set_stage0_forced(forced: bool) {
+    STAGE0_FORCED.store(forced, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn stage0_forced() -> bool {
+    STAGE0_FORCED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 thread_local! {
     static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     static STAGE2_STALE_WASM: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    static STAGE2_GRAPH_OPTIONS: std::cell::RefCell<(bool, Option<std::path::PathBuf>)> = const { std::cell::RefCell::new((false, None)) };
+    static STAGE2_CALLBACK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOST_INPUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, (String, String)>> = Default::default();
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STAGE2_NO_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn in_stage2_callback() -> bool {
+    STAGE2_CALLBACK_DEPTH.get() > 0
+}
+
+struct CallbackDepthGuard;
+
+impl CallbackDepthGuard {
+    fn enter() -> Self {
+        STAGE2_CALLBACK_DEPTH.set(STAGE2_CALLBACK_DEPTH.get() + 1);
+        Self
+    }
+}
+
+impl Drop for CallbackDepthGuard {
+    fn drop(&mut self) {
+        STAGE2_CALLBACK_DEPTH.set(STAGE2_CALLBACK_DEPTH.get().saturating_sub(1));
+    }
 }
 
 pub fn begin_preparation(input: Vec<String>) {
@@ -143,6 +189,14 @@ pub fn set_stage2_args(args: Vec<String>) {
 
 /// Register a validated candidate stale Wasm build artifact path for cleanup if
 /// embedded Stage 2 exits early via `Cli.exit(1)` (ADR 0373).
+pub fn set_stage2_graph_options(offline: bool, registry: Option<std::path::PathBuf>) {
+    STAGE2_GRAPH_OPTIONS.with(|slot| *slot.borrow_mut() = (offline, registry));
+}
+
+pub fn stage2_graph_options() -> (bool, Option<std::path::PathBuf>) {
+    STAGE2_GRAPH_OPTIONS.with_borrow(Clone::clone)
+}
+
 pub fn set_stage2_stale_wasm(dest: Option<std::path::PathBuf>) {
     STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = dest);
 }
@@ -904,7 +958,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             if let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF")
                 && STAGE2_ARGS.with_borrow(Option::is_none)
             {
-                serde_json::from_slice(&fs::read(Path::new(&marker).with_extension("inputs"))?)?
+                let inputs = Path::new(&marker).with_extension("inputs");
+                if inputs.is_file() {
+                    serde_json::from_slice(&fs::read(inputs)?)?
+                } else {
+                    Vec::new()
+                }
             } else {
                 HOST_INPUT.take()
             }
@@ -1337,6 +1396,7 @@ pub unsafe extern "C" fn shiki_host_v1_invoke(
     write: unsafe extern "C" fn(*mut std::ffi::c_void, u32, *const Text, usize) -> u32,
 ) -> u32 {
     std::panic::catch_unwind(|| {
+        let _guard = CallbackDepthGuard::enter();
         // SAFETY: the trusted compiler marshaller supplies borrowed slices.
         let result = (|| unsafe {
             let args = std::slice::from_raw_parts(argv, argc)
@@ -1438,24 +1498,36 @@ pub unsafe extern "C" fn shiki_host_v1_float_text(
 // names. They reuse the compiler-only vector ABI, including on Stage 1.
 fn graph(root: &str, locked: bool, include_tests: bool) -> io::Result<Vec<String>> {
     let embedded = STAGE2_ARGS.with(|slot| slot.borrow().is_some());
+    let (graph_offline, graph_registry) = stage2_graph_options();
     let mut options = crate::package::Options {
         locked,
-        ..Default::default()
+        offline: graph_offline || std::env::var("SHIKI_STAGE2_OFFLINE").as_deref() == Ok("1"),
+        registry: graph_registry.or_else(|| {
+            std::env::var_os("SHIKI_STAGE2_REGISTRY")
+                .filter(|v| !v.is_empty())
+                .map(Into::into)
+        }),
     };
     if embedded {
         let mut args = std::env::args().skip(1).take_while(|a| a != "--");
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--offline" => options.offline = true,
-                "--registry" => options.registry = args.next().map(Into::into),
+                "--registry" => {
+                    if options.registry.is_none() {
+                        options.registry = args.next().map(Into::into);
+                    } else {
+                        args.next();
+                    }
+                }
                 _ => (),
             }
         }
-        if options.registry.is_none() && !options.offline {
-            options.registry = std::env::var_os("SHIKI_REGISTRY")
-                .filter(|v| !v.is_empty())
-                .map(Into::into);
-        }
+    }
+    if options.registry.is_none() && !options.offline {
+        options.registry = std::env::var_os("SHIKI_REGISTRY")
+            .filter(|v| !v.is_empty())
+            .map(Into::into);
     }
     let path = Path::new(root);
     let project = if path.is_file() {
