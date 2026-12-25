@@ -370,11 +370,16 @@ async fn handle(item: web.StreamIncoming) -> Result[Unit, String] effects { Asyn
 > **移行メモ（`web.ServeOptions` 構造体リテラル）**: Shiki の既定値付き構造体リテラルは、省略するフィールドがある場合に末尾の `..` が必要です。従来の 2 フィールド表記（`web.ServeOptions { count: 0, limit: 4 }`）は `web.ServeOptions { count: 0, limit: 4, .. }`（または `web.ServeOptions { limit: 4, ..web.serve_options() }`）のように `..` を付けてください。純粋な `http.Request` 構造体は変更されていないため移行は不要です。
 
 ```shiki
-let server = (await web.listen_with("127.0.0.1:8080", web.ServeOptions {
-  count: 0,
-  limit: 16,
-  max_connections: Some(64),
-  max_h2_streams: Some(32),
-  response_timeout_ms: Some(30000),
-}))?
+import std.web
+
+async fn open() -> Result[HttpServer, String] effects { Async, Network } {
+  let options = web.ServeOptions {
+    count: 0,
+    limit: 16,
+    max_connections: Some(64),
+    max_h2_streams: Some(32),
+    response_timeout_ms: Some(30000),
+  }
+  await web.listen_with("127.0.0.1:8080", options)
+}
 ```

@@ -140,13 +140,18 @@ observes them, and `response_timeout_ms` is measured from `accept` /
 > is completely unchanged.
 
 ```shiki
-let server = (await web.listen_with("127.0.0.1:8080", web.ServeOptions {
-  count: 0,
-  limit: 16,
-  max_connections: Some(64),
-  max_h2_streams: Some(32),
-  response_timeout_ms: Some(30000),
-}))?
+import std.web
+
+async fn open() -> Result[HttpServer, String] effects { Async, Network } {
+  let options = web.ServeOptions {
+    count: 0,
+    limit: 16,
+    max_connections: Some(64),
+    max_h2_streams: Some(32),
+    response_timeout_ms: Some(30000),
+  }
+  await web.listen_with("127.0.0.1:8080", options)
+}
 ```
 
 ```json title="policy.json"

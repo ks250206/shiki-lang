@@ -22,7 +22,7 @@ With no Stage 2 compiler, or with `shiki lsp --stdio --frontend stage0`, the ser
 
 ## Try the Stage 2 features
 
-```shiki
+```text title="editor.shiki"
 /// Count the entries.
 fn count(items: Array[Int]) -> Int { items.len() }
 
