@@ -206,7 +206,7 @@ false
 - `dyn Source[Int]` and `dyn Source[String]` are different types. An object converts to its supertraits with the arguments filled in: `dyn Sensor[Int]` becomes `dyn Source[Int]` or `dyn Named`, never `dyn Source[String]` (`SHK-T001`).
 - The arguments must meet the bounds of the trait. `dyn Source[X]` is `SHK-T007` when `X` does not implement `Eq`.
 - `+ Send` and `+ Sync` work as for other objects: `dyn Source[Int] + Send` accepts only a value that is `Send`.
-- The arguments must be closed. Inside `fn f[T]`, write a bound such as `S: Source[T]` instead of `dyn Source[T]`.
+- The arguments must be closed. Inside `fn f[T]`, write a bound such as `S: Source[T]` instead of `dyn Source[T]`. An associated type of a parameter, as in `dyn Source[S.Item]`, is not closed either.
 - A generic trait whose methods have type parameters of their own, return `Self`, or that has an associated type cannot be an object (`SHK-T007`).
 - If an object has two instances of one supertrait, name the one you mean: `Source[Int].next(x)`.
 

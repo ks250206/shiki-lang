@@ -183,6 +183,8 @@ pub struct Globals {
   pub consts: Map[String, Ty],
   // The count of type parameters of every declared struct, enum and alias.
   pub parameters: Map[String, Array[String]],
+  // The aliases whose targets `lower` is inside.
+  pub expanding: Array[String],
 }
 
 // ------------------------------------------------------------- loading
@@ -1809,14 +1811,12 @@ pub fn parents(g: Globals, name: String, args: Array[Ty], receiver: Ty) -> Array
   out
 }
 
-const ANCESTRY: Int = 256
-
-// An instance of a trait and all that it implies, nearest first. `coherence`
-// rejects a trait that implies ever larger instances of itself.
+// An instance of a trait and all that it implies, nearest first. There are at
+// most `ast.ANCESTRY` of them: `supertrait_instances` has rejected the others.
 pub fn ancestry(g: Globals, name: String, args: Array[Ty], receiver: Ty) -> Array[(String, Array[Ty])] {
   let mut out = [(name, args)]
   let mut i = 0
-  while i < out.len() && out.len() < ANCESTRY {
+  while i < out.len() {
     let (current, given) = out[i]
     for parent in parents(g, current, given, receiver) { if !out.contains(parent) { out = out.push(parent) } }
     i += 1
@@ -1872,9 +1872,10 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
       let args = instance_arguments(g, m, generics, n, written_args)?
       // Each closed instance has its own table. A trait declaration leaves its
       // parameters to the instances that it is used at (ADR 0395).
-      if args.iter().any(types.has_param) && !generics.contains("Self") {
+      let known: Array[String] = if generics.contains("Self") { generics } else { [] }
+      if !args.iter().all(fn(a: Ty) { types.closed(a, known) }) {
         let shown = types.show_instance(q, args).replace("::", ".")
-        return Err(problem("SHK-T007", at(file, n.span), "dyn " + shown + " needs closed type arguments, and a type parameter is not one; take a type parameter with the bound X: " + shown + " instead (ADR 0395)"))
+        return Err(problem("SHK-T007", at(file, n.span), "dyn " + shown + " needs closed type arguments, and " + (if args.iter().any(types.has_param) { "a type parameter" } else { "an associated type or open effect row" }) + " is not one; take a type parameter with the bound X: " + shown + " instead (ADR 0395)"))
       }
       Ok(Ty.TyDyn(types.TraitRef { args, ..types.trait_ref(q, markers.contains("Send"), markers.contains("Sync")) }))
     },
@@ -1907,7 +1908,10 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
           }
           match g.aliases.get(q) {
             Some(alias) => {
-              let target = lower(g, alias.home, alias.generics, alias.target)?
+              if g.expanding.len() >= 64 || g.expanding.contains(q) {
+                return Err(problem("SHK-T002", at(file, n.span), "cyclic or deeply nested type alias"))
+              }
+              let target = lower(Globals { expanding: g.expanding.push(q), ..g }, alias.home, alias.generics, alias.target)?
               return checked_shape(types.substitute(target, alias.generics, lowered), at(file, n.span))
             },
             None => (),
@@ -2169,6 +2173,11 @@ fn mentioned(t: TypeExpr) -> Array[String] {
       for a in params { out = out.concat(mentioned(a)) }
       out.concat(mentioned(result))
     },
+    TypeKind.Tuple(items) => {
+      let mut out: Array[String] = []
+      for a in items { out = out.concat(mentioned(a)) }
+      out
+    },
     TypeKind.Dyn(bounds) => {
       let mut out: Array[String] = []
       for b in bounds {
@@ -2176,7 +2185,7 @@ fn mentioned(t: TypeExpr) -> Array[String] {
       }
       out
     },
-    _ => [],
+    TypeKind.Const(_) | TypeKind.Projection(_, _) => [],
   }
 }
 
@@ -2647,7 +2656,6 @@ fn implied(g: Globals, m: Int, generics: Array[String], bounds: Array[ast.WhereB
     let (name, args) = out[i]
     i += 1
     let more = if ["Ord", "Hash"].contains(name) { [("Eq", [])] } else { parents(g, name, args, Ty.TyParam(param)) }
-    if out.len() >= ANCESTRY { break }
     for parent in more { if !out.contains(parent) { out = out.push(parent) } }
   }
   Ok(out)
@@ -2656,7 +2664,7 @@ fn implied(g: Globals, m: Int, generics: Array[String], bounds: Array[ast.WhereB
 pub fn declared_bounds(params: Array[ast.TypeParam], extra: Array[ast.WhereBound]) -> Array[ast.WhereBound] {
   let mut out: Array[ast.WhereBound] = []
   for g in params {
-    for b in g.bounds { out = out.push(ast.WhereBound { param: g.name, bound: b }) }
+    for b in g.bounds { out = out.push(ast.WhereBound { param: g.name, bound: b, inherited: false }) }
   }
   out.concat(extra)
 }
@@ -2707,19 +2715,54 @@ fn method_bounds(g: Globals, m: Int, i: ast.Impl, home: Int, req: ast.Prototype,
 }
 
 // Each supertrait names one instance, and no trait implies another instance
-// of itself: that would never end.
-fn supertrait_instances(g: Globals, m: Int, tr: ast.Trait) -> Result[Unit, Problem] {
-  let names = generic_names(tr.generics)
-  for parent in tr.supers {
-    let (n, args) = ast.trait_of(parent)
-    let _ = instance_arguments(g, m, ["Self"].concat(names), n, args)?
+// of itself: that would never end. Whoever lists supertraits later relies on
+// this pass, so it runs over every module before any of them.
+fn supertrait_instances(g: Globals) -> Result[Unit, Problem] {
+  for (m, md) in g.modules.iter().enumerate() {
+    for tr in md.program.traits {
+      let names = generic_names(tr.generics)
+      for parent in tr.supers {
+        let (n, args) = ast.trait_of(parent)
+        let _ = instance_arguments(g, m, ["Self"].concat(names), n, args)?
+      }
+    }
   }
-  let own = names.iter().map(fn(n: String) { Ty.TyParam(n) }).collect()
-  let name = g.modules[m].prefix + tr.name.text
-  if ancestry(g, name, own, Ty.TyParam("Self")).iter().any(fn(e: (String, Array[Ty])) { e.0 == name && e.1 != own }) {
-    return Err(problem("SHK-T007", at(g.modules[m].file, tr.name.span), "trait '" + tr.name.text + "' is its own supertrait with other type arguments (ADR 0395)"))
+  let mut large: Option[Problem] = None
+  for md in g.modules {
+    for tr in md.program.traits {
+      if tr.supers.is_empty() { continue }
+      match ancestry_fault(g, md.prefix + tr.name.text, generic_names(tr.generics).iter().map(fn(n: String) { Ty.TyParam(n) }).collect()) {
+        AncestryFault.Cycle => return Err(problem("SHK-T007", at(md.file, tr.name.span), "trait '" + tr.name.text + "' is its own supertrait with other type arguments (ADR 0395)")),
+        AncestryFault.Large => if large == None { large = Some(problem("SHK-T007", at(md.file, tr.name.span), format("the supertraits of trait '{}' exceed the limit of {} instances with at most {} type names each (ADR 0395)", tr.name.text, ast.ANCESTRY, ast.WEIGHT))) },
+        AncestryFault.Fine => (),
+      }
+    }
   }
-  Ok(())
+  match large { Some(p) => Err(p), None => Ok(()) }
+}
+
+enum AncestryFault { Fine, Cycle, Large }
+
+// Lists the supertraits of a trait for its own parameters `own` and stops at
+// the first instance that `supertrait_instances` rejects.
+fn ancestry_fault(g: Globals, name: String, own: Array[Ty]) -> AncestryFault {
+  let mut out = [(name, own)]
+  let mut i = 0
+  while i < out.len() {
+    let (current, given) = out[i]
+    i += 1
+    for parent in parents(g, current, given, Ty.TyParam("Self")) {
+      if out.contains(parent) { continue }
+      if parent.0 == name {
+        return AncestryFault.Cycle
+      }
+      if out.len() >= ast.ANCESTRY || types.weight(Ty.TyNamed(parent.0, parent.1), ast.WEIGHT) <= 0 {
+        return AncestryFault.Large
+      }
+      out = out.push(parent)
+    }
+  }
+  AncestryFault.Fine
 }
 
 fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
@@ -2728,7 +2771,6 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
     let mut members: Set[String] = Set.new()
     for item in tr.associated { members = unique(members, item.text, at(md.file, item.span))? }
     for req in tr.methods { members = unique(members, req.name.text, at(md.file, req.name.span))? }
-    supertrait_instances(g, m, tr)?
   }
   for (index, i) in md.program.impls.iter().enumerate() {
     let owner = canonical(g, m, head(i.target))
@@ -2856,7 +2898,7 @@ pub fn library_globals(modules: Array[Module]) -> Result[Globals, Problem] {
 
 fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[Globals, Problem] {
   let (builtins, statics) = builtin_table(used)
-  let mut g = Globals { impls: Map.new(), modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
+  let mut g = Globals { impls: Map.new(), modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new(), expanding: [] }
   g = implementation_tables(g)
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()
@@ -2935,6 +2977,7 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       g.enums = g.enums.insert(name, EnumInfo { source: e, name, generics, tags, home: m })
     }
   }
+  supertrait_instances(g)?
   g = impl_table(g)?
   for m in 0..<count {
     let md = g.modules[m]

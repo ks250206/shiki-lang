@@ -161,7 +161,8 @@ pub enum Visibility { Private, Package, Public }
 pub struct Attribute { pub span: Span, pub name: Name, pub arguments: Array[Name] }
 pub struct Equation { pub interface: Name, pub item: Name, pub ty: TypeExpr }
 pub struct TypeParam { pub equations: Array[Equation], pub name: Name, pub constant: Bool, pub bounds: Array[TypeExpr] }
-pub struct WhereBound { pub param: Name, pub bound: TypeExpr }
+// `inherited`: a supertrait of a bound that the source writes (ADR 0395).
+pub struct WhereBound { pub param: Name, pub bound: TypeExpr, pub inherited: Bool }
 pub struct Effects { pub labels: Array[Name], pub tail: Option[Name] }
 pub struct TypeExpr { pub span: Span, pub kind: TypeKind }
 pub enum TypeKind {
@@ -311,6 +312,29 @@ pub fn plain_type(t: TypeExpr) -> String {
   }
 }
 
+// The limits of generic trait objects (ADR 0395). A trait implies at most
+// `ANCESTRY` instances of traits, and a program has at most `INSTANCES` closed
+// ones, each with type arguments of at most `WEIGHT` parts. They end recursion
+// that would give a trait ever larger arguments.
+pub const ANCESTRY: Int = 256
+pub const INSTANCES: Int = 1024
+pub const WEIGHT: Int = 256
+
+// `limit` less the names and types that `t` consists of; zero once they reach it.
+pub fn type_weight(t: TypeExpr, limit: Int) -> Int {
+  let mut left = limit - 1
+  let items = match t.kind {
+    TypeKind.Named(_, args) | TypeKind.Tuple(args) | TypeKind.Dyn(args) => args,
+    TypeKind.Function(args, result, _, _) => args.push(result),
+    TypeKind.Const(_) | TypeKind.Projection(_, _) => [],
+  }
+  for item in items {
+    if left <= 0 { break }
+    left = type_weight(item, left)
+  }
+  left
+}
+
 pub fn type_text(t: TypeExpr) -> String {
   match t.kind {
     TypeKind.Named(n, args) => {
@@ -357,7 +381,7 @@ fn bound_lines(params: Array[TypeParam], extra: Array[WhereBound]) -> Array[Stri
   let mut bounds: Array[WhereBound] = []
   for g in params {
     if !g.constant {
-      for t in g.bounds { bounds = bounds.push(WhereBound { param: g.name, bound: t }) }
+      for t in g.bounds { bounds = bounds.push(WhereBound { param: g.name, bound: t, inherited: false }) }
     }
   }
   for item in bounds.concat(extra) {

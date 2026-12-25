@@ -333,6 +333,30 @@ pub fn has_param(t: Ty) -> Bool {
   }
 }
 
+// Whether a type is the same wherever it is used: without an inference
+// variable, an associated type of a parameter or an open effect row, and
+// without a type parameter other than those in `known` (ADR 0395).
+pub fn closed(t: Ty, known: Array[String]) -> Bool {
+  match t {
+    Ty.TyParam(n) => known.contains(n),
+    Ty.TyVar(_) | Ty.TyProj(_, _) => false,
+    Ty.TyFn(_, _, row) if row.tail != None => false,
+    _ => parts(t).iter().all(fn(p: Ty) { closed(p, known) }),
+  }
+}
+
+// `limit` less the parts of `t`; zero once they reach it.
+pub fn weight(t: Ty, limit: Int) -> Int {
+  let mut left = limit - 1
+  for a in parts(t) {
+    if left <= 0 { break }
+    left = weight(a, left)
+  }
+  left
+}
+
+pub fn endless(name: String) -> String { "the trait objects of '" + name.replace("::", ".") + "' need instances without end (ADR 0395)" }
+
 // Replace type parameters by name.
 pub fn substitute(t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
   match t {
@@ -938,4 +962,17 @@ fn structured_nat_dim_proj_and_dyn() {
   assert key(Ty.TyProj("T", "Item")) != key(Ty.TyOther("T.Item"))
   assert shape_size(Ty.TyNamed("Tensor", [Ty.TyF64, Ty.TyNat(2), Ty.TyNat(3)])) == 6
   assert shape_size(Ty.TyNamed("Vector", [Ty.TyF64, Ty.TyNat(0)])) == 0
+}
+
+@test
+fn a_closed_type_names_nothing_from_outside() {
+  let open_row = Ty.TyFn([], Ty.TyInt, Row { labels: [], tail: Some("E"), callback: false })
+  for t in [Ty.TyParam("T"), Ty.TyVar(1), Ty.TyProj("S", "Item"), open_row] {
+    for nested in [t, Ty.TyOption(t), tuple([Ty.TyInt, t]), Ty.TyDyn(TraitRef { args: [t], ..trait_ref("Get", false, false) })] {
+      assert !closed(nested, ["S", "E"])
+    }
+  }
+  assert closed(tuple([Ty.TyParam("T"), Ty.TyInt]), ["Self", "T"])
+  assert closed(Ty.TyFn([Ty.TyInt], Ty.TyInt, pure()), [])
+  assert weight(tuple([Ty.TyInt, Ty.TyInt]), 4) == 1 && weight(tuple([Ty.TyInt, Ty.TyInt]), 3) == 0
 }

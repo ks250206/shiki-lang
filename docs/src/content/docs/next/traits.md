@@ -952,7 +952,7 @@ false
 - `dyn Source[Int]` と `dyn Source[String]` は別の型です。親トレイトへは、型引数を当てはめた形で変換できます。`dyn Sensor[Int]` は `dyn Source[Int]` や `dyn Named` になりますが、`dyn Source[String]` にはなりません（`SHK-T001`）。
 - 型引数はトレイトの制約を満たす必要があります。`Eq` を実装しない `X` では、`dyn Source[X]` は `SHK-T007` です。
 - `+ Send` と `+ Sync` はほかのオブジェクトと同じです。`dyn Source[Int] + Send` には `Send` を満たす値だけを入れられます。
-- 型引数には決まった型だけを書けます。`fn f[T]` の中では、`dyn Source[T]` の代わりに制約 `S: Source[T]` を使います。
+- 型引数には決まった型だけを書けます。`fn f[T]` の中では、`dyn Source[T]` の代わりに制約 `S: Source[T]` を使います。`dyn Source[S.Item]` のようなパラメータの関連型も書けません。
 - メソッド自身が型引数を持つもの、`Self` を返すもの、関連型を持つものは、型引数を持つトレイトでも `dyn` にできません（`SHK-T007`）。
 - 1 つのオブジェクトが同じ親トレイトの 2 つの具体化を持つときは、`Source[Int].next(x)` のように指定して呼びます。
 

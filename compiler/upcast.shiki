@@ -29,6 +29,9 @@ fn module_of(c: infer.Checked, file: Int) -> Int {
   0
 }
 
+// Whether module `m` itself declares a type, trait or effect of this name.
+fn declares(c: infer.Checked, m: Int, raw: String) -> Bool { c.g.modules[m].types.contains_key(raw) || resolve.operation(c.g, m, raw).is_some() }
+
 // How module `s.m` writes the declaration the checker calls `q`.
 fn spell(c: infer.Checked, s: Scope, q: String) -> (Scope, String) {
   let here = c.g.modules[s.m]
@@ -36,11 +39,11 @@ fn spell(c: infer.Checked, s: Scope, q: String) -> (Scope, String) {
     let md = c.g.modules[h]
     if !q.starts_with(md.prefix) { continue }
     let raw = q.substring(md.prefix.len(), q.len()).unwrap()
-    if !md.types.contains_key(raw) { continue }
+    if !declares(c, h, raw) { continue }
     if h == s.m {
       return (s, raw)
     }
-    if here.selected.get(raw) == Some(md.path) && !here.types.contains_key(raw) {
+    if here.selected.get(raw) == Some(md.path) && !declares(c, s.m, raw) {
       return (s, raw)
     }
     for (alias, path) in here.aliases.entries() {
@@ -102,14 +105,8 @@ fn spell_type(c: infer.Checked, s: Scope, t: Ty) -> (Scope, String) {
       let (scope, texts) = spell_types(c, s, params)
       let (scope, last) = spell_type(c, scope, result)
       let nested = match result { Ty.TyFn(_, _, r) => !types.is_empty_row(r), _ => false }
-      let mut scope = scope
-      let mut labels: Array[String] = []
-      for label in row.labels {
-        let (next, text) = spell(c, scope, label)
-        scope = next
-        labels = labels.push(text)
-      }
-      (scope, (if row.callback { "async " } else { "" }) + "fn(" + texts.join(", ") + ") -> " + (if nested { "(" + last + ")" } else { last }) + types.show_row(types.Row { labels, ..row }))
+      let (scope, performed) = spell_row(c, scope, row)
+      (scope, (if row.callback { "async " } else { "" }) + "fn(" + texts.join(", ") + ") -> " + (if nested { "(" + last + ")" } else { last }) + performed)
     },
     _ if items.is_empty() => (s, types.show(t)),
     _ => {
@@ -117,6 +114,18 @@ fn spell_type(c: infer.Checked, s: Scope, t: Ty) -> (Scope, String) {
       (scope, types.head(t) + "[" + texts.join(", ") + "]")
     },
   }
+}
+
+// An effect row, with the effects that a module declares spelled like types.
+fn spell_row(c: infer.Checked, s: Scope, row: types.Row) -> (Scope, String) {
+  let mut scope = s
+  let mut labels: Array[String] = []
+  for label in row.labels {
+    let (next, text) = if parser.builtin_effect(label) { (scope, label) } else { spell(c, scope, label) }
+    scope = next
+    labels = labels.push(text)
+  }
+  (scope, types.show_row(types.Row { labels, ..row }))
 }
 
 fn spell_dyn(c: infer.Checked, s: Scope, r: TraitRef) -> (Scope, String) {
@@ -224,16 +233,15 @@ fn forward(c: infer.Checked, s: Scope, owner: Table, src: lexer.Source, method: 
       args = args.push(arg)
     }
   }
-  let mut signature = "fn " + method.name.text + "(" + params.join(", ") + ")"
+  let mut signature = (if method.asynchronous { "async " } else { "" }) + "fn " + method.name.text + "(" + params.join(", ") + ")"
   if let Some(t) = method.result {
     let (next, ty) = slot_type(c, scope, owner, src, t)
     scope = next
     signature += " -> " + ty
   }
-  if !method.effect_row.labels.is_empty() {
-    signature += " effects { " + method.effect_row.labels.iter().map(fn(n: Name) { n.text }).collect().join(", ") + " }"
-  }
-  let call = if qualifier == "" { "self.inner." + method.name.text + "(" + args.join(", ") + ")" } else { qualifier + "." + method.name.text + "(" + ["self.inner"].concat(args).join(", ") + ")" }
+  let (scope, performed) = spell_row(c, scope, resolve.row_of(c.g, owner.home, method.effect_row))
+  signature += performed
+  let call = (if method.asynchronous { "await " } else { "" }) + if qualifier == "" { "self.inner." + method.name.text + "(" + args.join(", ") + ")" } else { qualifier + "." + method.name.text + "(" + ["self.inner"].concat(args).join(", ") + ")" }
   (scope, signature + " { " + call + " }\n")
 }
 

@@ -3568,7 +3568,7 @@ fn ty(p: Input, a: Int, b: Int) -> TypeExpr {
     TypeKind.Dyn(bounds)
   } else if p.ts[i].kind == Kind.Int { TypeKind.Const(first) }
   else if i + 2 < b && p.w[i + 1] == "." {
-    if first.text.get(0).unwrap().is_lowercase() {
+    if p.aliases.contains(first.text) || first.text.get(0).unwrap().is_lowercase() {
       let key = Name { text: first.text + "::" + p.w[i + 2], span: span(p, i, i + 3) }
       let args: Array[TypeExpr] = if i + 3 < b && p.w[i + 3] == "[" { types(p, i + 3) } else { [] }
       TypeKind.Named(key, args)
@@ -4603,7 +4603,7 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         if open == a + 2 {
           let key = Name { text: "." + p.w[a + 1], span: span(p, a, open) }
           kind = if n.tag == "Record" { Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, [], key, field_keys(p, a, b))) } else { Syntax.Pat(Pattern.Record(key, rest, field_keys(p, a, b))) }
-        } else if p.w[open - 3].get(0).unwrap().is_uppercase() {
+        } else if p.w[open - 3].get(0).unwrap().is_uppercase() && !(open - 3 == a && p.aliases.contains(p.w[a])) {
           let variant = qualified(p, a, open)
           let payload = Name { text: qualified(p, a, open - 2).text + "@" + p.w[open - 1], span: variant.span }
           let inner = if n.tag == "Record" { Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, [], payload, field_keys(p, a, b))) } else { Syntax.Pat(Pattern.Record(payload, rest, field_keys(p, a, b))) }
@@ -5030,7 +5030,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
       i = clause.pos
     } else if i + 2 < b && p.w[i + 1] == ":" {
       let stop = until(p, i + 2, b, [",", "{", "\n"])
-      bounds = bounds.push(ast.WhereBound { param: name(p, i), bound: ty(p, i + 2, stop) })
+      bounds = bounds.push(ast.WhereBound { param: name(p, i), bound: ty(p, i + 2, stop), inherited: false })
       i = stop
     } else if w == "fn" || w == "type" || w == "@" || w == "pub" || w == "async" { break }
     else { i = p.close[i] + 1 }
@@ -5447,6 +5447,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
   consts = consts.concat(lifted.consts)
   let mut parents: Map[String, ast.Trait] = Map.new()
   for t in traits { if !t.supers.is_empty() { parents = parents.insert(t.name.text, t) } }
+  parents = bounded(parents)
   let mut records: Map[String, Array[TypeParam]] = Map.new()
   for r in structs { if r.generics.iter().any(fn(g: TypeParam) { !g.bounds.is_empty() }) { records = records.insert(r.name.text, r.generics) } }
   for k in 0..<traits.len() {
@@ -5572,6 +5573,45 @@ fn replaced(t: TypeExpr, names: Array[String], values: Array[TypeExpr]) -> TypeE
   }
 }
 
+// The traits whose supertraits a bound can list: at most `ANCESTRY` instances
+// of at most `WEIGHT` parts, and no other instance of the trait itself. The
+// others keep their bounds as written, and `resolve` reports them (ADR 0395).
+fn bounded(parents: Map[String, ast.Trait]) -> Map[String, ast.Trait] {
+  let mut out: Map[String, ast.Trait] = Map.new()
+  for (name, item) in parents.entries() {
+    let own = item.generics.iter().map(fn(g: TypeParam) { TypeExpr { span: g.name.span, kind: TypeKind.Named(g.name, []) } }).collect()
+    if ends(parents, TypeExpr { span: item.name.span, kind: TypeKind.Named(item.name, own) }) { out = out.insert(name, item) }
+  }
+  out
+}
+
+fn ends(parents: Map[String, ast.Trait], root: TypeExpr) -> Bool {
+  let name = ast.trait_of(root).0.text
+  let mut all = [root]
+  let mut seen: Set[String] = Set.new().insert(ast.plain_type(root))
+  let mut j = 0
+  while j < all.len() {
+    let (head, args) = ast.trait_of(all[j])
+    j += 1
+    if let Some(item) = parents.get(head.text) {
+      for parent in item.supers {
+        let bound = supertrait(item, parent, args)
+        if ast.type_weight(bound, ast.WEIGHT) <= 0 {
+          return false
+        }
+        let key = ast.plain_type(bound)
+        if seen.contains(key) { continue }
+        if ast.trait_of(bound).0.text == name || all.len() >= ast.ANCESTRY {
+          return false
+        }
+        seen = seen.insert(key)
+        all = all.push(bound)
+      }
+    }
+  }
+  true
+}
+
 // Struct bounds are inherited by parameter position. Expand supertraits
 // breadth-first and keep the declaration span of each inherited bound.
 fn expanded_bounds(params: Array[TypeParam], extra: Array[ast.WhereBound], record: Array[TypeParam], parents: Map[String, ast.Trait]) -> Array[ast.WhereBound] {
@@ -5581,7 +5621,7 @@ fn expanded_bounds(params: Array[TypeParam], extra: Array[ast.WhereBound], recor
   let mut all: Array[ast.WhereBound] = []
   for g in params {
     if !g.constant {
-      for t in g.bounds { all = all.push(ast.WhereBound { param: g.name, bound: t }) }
+      for t in g.bounds { all = all.push(ast.WhereBound { param: g.name, bound: t, inherited: false }) }
     }
   }
   let start = all.len()
@@ -5597,7 +5637,7 @@ fn expanded_bounds(params: Array[TypeParam], extra: Array[ast.WhereBound], recor
       match ty.kind {
         TypeKind.Named(_, _) if !seen.contains((key.text, ast.plain_type(ty))) => {
           seen = seen.insert((key.text, ast.plain_type(ty)))
-          all = all.push(ast.WhereBound { param: key, bound: ty })
+          all = all.push(ast.WhereBound { param: key, bound: ty, inherited: false })
         },
         _ => (),
       }
@@ -5608,15 +5648,13 @@ fn expanded_bounds(params: Array[TypeParam], extra: Array[ast.WhereBound], recor
     let pair = all[j]
     j += 1
     let (head, args) = ast.trait_of(pair.bound)
-    // `trait A[T]: A[Array[T]]` has no end; `resolve` reports it.
-    if all.len() > 4096 { break }
     if let Some(item) = parents.get(head.text) {
       for parent in item.supers {
         let bound = supertrait(item, parent, args)
         let key = (pair.param.text, ast.plain_type(bound))
         if seen.contains(key) { continue }
         seen = seen.insert(key)
-        all = all.push(ast.WhereBound { param: pair.param, bound })
+        all = all.push(ast.WhereBound { param: pair.param, bound, inherited: true })
       }
     }
   }
@@ -6431,4 +6469,26 @@ fn objects_and_supertraits_take_type_arguments() {
   assert ast.plain_type(s.params[1].annotation.unwrap()) == "dyn m::Conv[Int,dyn Base[X]]+Send+Sync"
   assert parse_syntax("fn f(x: dyn Show[]) {}").is_err()
   assert parse_syntax("trait A: B[ {}").is_err()
+}
+
+// A trait that implies ever larger instances keeps the bounds as written.
+@test
+fn endless_supertraits_are_not_expanded() {
+  let bounds = fn(source: String) { parse_syntax(source).unwrap().functions[0].signature.bounds.iter().map(fn(b: ast.WhereBound) { ast.plain_type(b.bound) }).collect() }
+  assert bounds("trait Bad[T]: Bad[(T, T)] {}\nfn f[X: Bad[Int]](x: X) {}\n").is_empty()
+  assert bounds("trait P[T]: Q[(T, T)] {}\ntrait Q[T]: P[(T, T)] {}\nfn f[X: P[Int]](x: X) {}\n").is_empty()
+  assert bounds("trait P[T]: Q[(T, T)] {}\ntrait Q[T] {}\nfn f[X: P[Int]](x: X) {}\n") == ["Q[(Int,Int)]"]
+  let mut chain = "trait A0[T] {}\n"
+  for i in 1..<13 { chain += "trait A" + i.to_string() + "[T]: A" + (i - 1).to_string() + "[(T, T, T, T)] {}\n" }
+  assert bounds(chain + "fn f[X: A12[Int]](x: X) {}\n").is_empty()
+}
+
+// `M.Wrap` names a type of the module, whatever the case of its alias, and
+// `S.Item` an associated type.
+@test
+fn an_import_alias_owns_a_dotted_type() {
+  let types_of = fn(source: String) { parse_syntax(source).unwrap().functions[0].signature.params.iter().map(fn(p: Param) { ast.plain_type(p.annotation.unwrap()) }).collect() }
+  let source = "import m as M\nfn f[S: M.Source](x: dyn M.Conv[M.Wrap[Int]], y: M.Wrap[S.Item], z: S.Item) {}\n"
+  assert types_of(source) == ["dyn M::Conv[M::Wrap[Int]]", "M::Wrap[S.Item]", "S.Item"]
+  assert types_of(source.replace("M", "k")) == ["dyn k::Conv[k::Wrap[Int]]", "k::Wrap[S.Item]", "S.Item"]
 }

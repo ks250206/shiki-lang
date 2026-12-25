@@ -3894,8 +3894,12 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
   if let Ty.Dyn(tr, _) = ty {
     let receiver = inferred(cx, id)?
     let at = site(cx, id)
-    if mono.close(cx.p, receiver, at)? == ty {
+    let source = mono.close(cx.p, receiver, at)?
+    if source == ty {
       return Ok((s, v))
+    }
+    if let Ty.Dyn(from, _) = source {
+      return project(cx, s, id, v, from, tr)
     }
     for (_, index) in cx.p.table.traits.entries() {
       if index != tr { continue }
@@ -3912,6 +3916,64 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
     return Err(hir.reject(at, "trait"))
   }
   Ok((s, v))
+}
+
+// A type parameter that stands for an object of `from` becomes one of `tr`.
+// `upcast` rewrites the conversions that the source names; this one appears
+// only in an instance. Core makes an object of a concrete value, so the value
+// is an array that holds the first object, and each method calls through it.
+fn project(cx: Context, s: State, id: Int, v: Int, from: Int, tr: Int) -> Out {
+  let at = site(cx, id)
+  let (s, _) = declarations(cx, s, tr, at)?
+  let mut jobs = s.jobs
+  let mut methods: Array[Int] = []
+  for slot in cx.p.slots[tr] {
+    let mut found = -1
+    for (j, have) in cx.p.slots[from].iter().enumerate() {
+      if have.method.name.text == slot.method.name.text && have.name == slot.name && have.arguments == slot.arguments { found = j }
+    }
+    if found < 0 {
+      return Err(hir.reject(at, "method " + slot.method.name.text + " of " + types.show_instance(slot.name, slot.arguments)))
+    }
+    let target = mono.Target.Forward(from, found)
+    if let Some(i) = mono.find_lifted(jobs, target) {
+      methods = methods.push(i)
+      continue
+    }
+    let info = mono.Lift { id, target, captures: [], output: types.Ty.TyUnit, row: ir.pure() }
+    let (next, i) = mono.push_checked(jobs, mono.Job { rows: cx.rows, declaration: None, source: cx.source, args: cx.args, lifted: Some(info) }, at)?
+    jobs = next
+    methods = methods.push(i)
+  }
+  let (s, held) = emit(cx, State { jobs, ..s }, at, Ty.Array(Ty.Dyn(from, [])), Op.Array([v]))?
+  emit(cx, s, at, Ty.Dyn(tr, []), Op.MakeDyn(held, methods))
+}
+
+// The method of `project` that calls a slot of the object it holds.
+fn forwarder(p: hir.Package, jobs: mono.Queue, tr: Int, slot: Int) -> Result[(ir.Function, mono.Queue), Problem] {
+  let like = declaration(p, tr, slot)?
+  let at = like.signature.item.span
+  // Core borrows nothing across a dynamic call (ADR 0268).
+  if like.signature.params.iter().any(fn(a: ir.Param) { a.is_local }) {
+    return Err(hir.reject(at, "dynamic method with a local parameter"))
+  }
+  let object = Ty.Dyn(tr, [])
+  let mut params: Array[ir.Param] = []
+  let mut defs: Array[ir.Definition] = []
+  let mut args: Array[Int] = []
+  for (i, a) in like.signature.params.iter().enumerate() {
+    let ty = if i == 0 { Ty.Array(object) } else { a.ty }
+    params = params.push(ir.Param { ty, ..a })
+    defs = defs.push(ir.Definition { id: i, ty, span: a.item.span })
+    if i > 0 { args = args.push(i) }
+  }
+  let (jobs, first) = mono.request_declarations(jobs, tr, p.slots[tr].len(), at)?
+  let start = State { coroutine: false, points: [], ret: -1, cleanups: [], handlers: [], jobs, blocks: [], current: 0, next: 0, locals: [], loops: [], known: Map.new(), owned: Map.new(), sites: [] }
+  let (s, zero) = int_value(cfg.block(start, at, defs), at, 0)
+  let (s, held) = cfg.emit(s, at, object, Op.Index(0, zero))
+  let (s, value) = cfg.emit(s, at, like.signature.result, Op.Call(ir.Callee.Dyn(held, first + slot), args, like.signature.row))
+  let end = cfg.finish(s, at, Exit.Return(value))
+  Ok((ir.Function { signature: ir.Signature { params, ..like.signature }, declaration: None, blocks: end.blocks, ..like }, end.jobs))
 }
 
 fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Problem] {
@@ -9712,6 +9774,10 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   let mut marker = 0
   let mut owner = index
   if let Some(info) = job.lifted {
+    if let mono.Target.Forward(tr, slot) = info.target {
+      let (lowered, next) = forwarder(p, jobs, tr, slot)?
+      return Ok((lowered, next, None))
+    }
     if info.id == ENTRY {
       return entry_function(cx, jobs, index, info)
     }

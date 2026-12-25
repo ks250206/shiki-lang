@@ -131,7 +131,7 @@ pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: 
       for f in fields { if f.default_value == None { all = false } }
       if interface.text != "Display" && !(interface.text == "Default" && all) {
         for g in params {
-          if !g.constant { bounds = bounds.push(ast.WhereBound { param: g.name, bound: plain(interface) }) }
+          if !g.constant { bounds = bounds.push(ast.WhereBound { param: g.name, bound: plain(interface), inherited: false }) }
         }
       }
       if interface.text == "Ord" || interface.text == "Default" {
@@ -265,7 +265,7 @@ pub fn checked_record(previous: Array[Expr], key: Name, generics: Array[ast.Type
   let mut bounds: Array[ast.WhereBound] = []
   for g in generics {
     args = args.push(plain(g.name))
-    for bound in g.bounds { bounds = bounds.push(ast.WhereBound { param: g.name, bound }) }
+    for bound in g.bounds { bounds = bounds.push(ast.WhereBound { param: g.name, bound, inherited: false }) }
   }
   let receiver = TypeExpr { span: s, kind: TypeKind.Named(key, args) }
   let result = TypeExpr { span: s, kind: TypeKind.Named(named("Result", s), [receiver, plain(named("String", s))]) }

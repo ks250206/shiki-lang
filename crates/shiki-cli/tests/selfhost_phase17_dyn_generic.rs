@@ -52,6 +52,12 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+const NOT_JS: [&[&str]; 3] = [
+    &["run"],
+    &["run", "--target", "native", "--pipeline", "core"],
+    &["run", "--target", "wasm-gc"],
+];
+
 struct Case {
     dir: tempfile::TempDir,
     stage: Option<PathBuf>,
@@ -87,16 +93,16 @@ impl Case {
     }
 
     fn prints_file(&self, name: &str, file: &str, expected: &str) {
-        let mut targets: Vec<&[&str]> = vec![
-            &["run"],
-            &["run", "--target", "native", "--pipeline", "core"],
-            &["run", "--target", "wasm-gc"],
-        ];
+        let mut targets = NOT_JS.to_vec();
         if Command::new("node").arg("--version").output().is_ok() {
             targets.push(&["run", "--target", "js"]);
         } else {
             eprintln!("{name}: skipping JS Core (no node)");
         }
+        self.prints_on(name, file, expected, &targets);
+    }
+
+    fn prints_on(&self, name: &str, file: &str, expected: &str, targets: &[&[&str]]) {
         for args in targets {
             let mut args = args.to_vec();
             args.push(file);
@@ -623,6 +629,579 @@ fn main() effects { Console } {
 ",
         "xx\n[1, 2]\n1\n",
     );
+}
+
+#[test]
+fn an_alias_that_contains_itself_is_rejected() {
+    let Some(case) = Case::new() else { return };
+    let get = "trait Get[T] { fn get(self: Self) -> T }\n";
+    for (name, aliases) in [
+        ("tuple", "type Loop = dyn Get[(Int, Loop)]"),
+        (
+            "mutual",
+            "type A = dyn Get[(Int, B)]\ntype B = Option[(A, Int)]",
+        ),
+        ("function", "type F = dyn Get[fn((Int, F)) -> Int]"),
+        ("no object", "type P = (Int, P)"),
+    ] {
+        case.rejects(
+            name,
+            &format!("{get}{aliases}\nfn main() {{}}\n"),
+            &["SHK-T002", "cyclic or deeply nested type alias"],
+        );
+    }
+    // One alias may occur many times.
+    case.prints(
+        "shared alias",
+        &format!(
+            "{get}type Pair[T] = (T, T)
+type Deep = dyn Get[Pair[Pair[Int]]]
+struct S {{}}
+impl Get[((Int, Int), (Int, Int))] for S {{ fn get(self: Self) -> Pair[Pair[Int]] {{ ((1, 2), (3, 4)) }} }}
+fn main() effects {{ Console }} {{ let d: Deep = S {{}}\n println(d.get()) }}
+"
+        ),
+        "((1, 2), (3, 4))\n",
+    );
+}
+
+#[test]
+fn supertraits_without_end_are_rejected() {
+    let Some(case) = Case::new() else { return };
+    let own = "is its own supertrait with other type arguments";
+    let chain: String = (1..=12)
+        .map(|i| format!("trait A{i}[T]: A{}[(T, T, T, T)] {{}}\n", i - 1))
+        .collect();
+    let wide: String = (0..300)
+        .map(|i| format!("trait W{i}: Get[W{i}S] {{}}\nstruct W{i}S {{}}\n"))
+        .collect();
+    let all: Vec<String> = (0..300).map(|i| format!("W{i}")).collect();
+    for (name, traits, bound, expected) in [
+        (
+            "direct",
+            "trait Bad[T]: Bad[(T, T)] {}".to_owned(),
+            "Bad[Int]",
+            format!("trait 'Bad' {own}"),
+        ),
+        (
+            "mutual",
+            "trait P[T]: Q[(T, T)] {}\ntrait Q[T]: P[(T, T)] {}".to_owned(),
+            "P[Int]",
+            format!("trait 'P' {own}"),
+        ),
+        // The first trait only reaches the cycle.
+        (
+            "through another trait",
+            "trait R: P[Int] {}\ntrait P[T]: P[Array[T]] {}".to_owned(),
+            "R",
+            format!("trait 'P' {own}"),
+        ),
+        (
+            "ever larger arguments",
+            format!("trait A0[T] {{}}\n{chain}"),
+            "A12[Int]",
+            "the supertraits of trait 'A4' exceed the limit of 256 instances".to_owned(),
+        ),
+        (
+            "too many",
+            format!(
+                "trait Get[T] {{}}\n{wide}trait All: {} {{}}",
+                all.join(" + ")
+            ),
+            "All",
+            "the supertraits of trait 'All' exceed the limit of 256 instances".to_owned(),
+        ),
+    ] {
+        case.rejects(
+            name,
+            &format!("{traits}\nfn f[X: {bound}](x: X) {{}}\nfn main() {{}}\n"),
+            &["SHK-T007", &expected],
+        );
+    }
+    // The parser expands no bound of an imported trait.
+    case.write(
+        "m.shiki",
+        "module m\npub trait P[T]: Q[(T, T)] {}\npub trait Q[T]: P[(T, T)] {}\n",
+    );
+    case.rejects(
+        "imported",
+        "import m\nfn f(x: dyn m.P[Int]) {}\nfn main() {}\n",
+        &["SHK-T007", &format!("trait 'P' {own}")],
+    );
+}
+
+/// The supertraits of an object that takes no arguments can have some, and
+/// can name further objects.
+#[test]
+fn a_plain_child_holds_the_bounds_of_its_generic_parents() {
+    let Some(case) = Case::new() else { return };
+    let head = "trait Holder[T: Eq] { fn item(self: Self) -> T }
+trait Text[T: Codec] { fn text(self: Self) -> T }
+trait Get[T] { fn get(self: Self) -> T }
+struct No { v: Int }
+";
+    let eq = "No does not implement Eq, which Holder requires";
+    let codec = "Set[Int] does not implement Codec, which Text requires";
+    for (name, child, object, owed) in [
+        ("Eq", "trait Child: Holder[No] {}", "Child", eq),
+        ("Codec", "trait Child: Text[Set[Int]] {}", "Child", codec),
+        (
+            "grandchild",
+            "trait Mid: Holder[No] {}\ntrait Child: Mid {}",
+            "Child",
+            eq,
+        ),
+        (
+            "object in an argument",
+            "trait Child: Get[Option[dyn Holder[No]]] {}",
+            "Child",
+            eq,
+        ),
+        (
+            "object with a replaced parameter",
+            "trait Child[T]: Get[dyn Holder[T]] {}",
+            "Child[No]",
+            eq,
+        ),
+    ] {
+        case.rejects(
+            name,
+            &format!("{head}{child}\nfn f(x: dyn {object}) {{}}\nfn main() {{}}\n"),
+            &["SHK-T007", owed],
+        );
+    }
+    case.rejects(
+        "objects without end",
+        "trait Get[T] { fn get(self: Self) -> T }
+trait P[T]: Get[dyn P[Option[T]]] {}
+fn f(x: dyn P[Int]) {}
+fn main() {}
+",
+        &["SHK-B001", "'P' need instances without end"],
+    );
+    case.prints(
+        "bounds that hold",
+        &with(
+            head,
+            "trait Child: Holder[Int] + Text[Array[Int]] {}
+struct S {}
+impl Holder[Int] for S { fn item(self: Self) -> Int { 4 } }
+impl Text[Array[Int]] for S { fn text(self: Self) -> Array[Int] { [5] } }
+impl Child for S {}
+fn f(x: dyn Child) -> Int { x.item() + x.text()[0] }
+fn main() effects { Console } { println(f(S {})) }
+",
+        ),
+        "9\n",
+    );
+}
+
+#[test]
+fn an_object_names_nothing_that_its_user_chooses() {
+    let Some(case) = Case::new() else { return };
+    let head = "trait Get[T] { fn get(self: Self) -> T }
+trait Source { type Item
+ fn source(self: Self) -> Self.Item }
+struct S {}
+";
+    let closed =
+        "needs closed type arguments, and an associated type or open effect row is not one";
+    let own = "method 'm' names an object with its own type parameter";
+    for (name, source, expected) in [
+        (
+            "projection",
+            "fn f[X: Source](x: dyn Get[Option[X.Item]]) {}",
+            closed,
+        ),
+        (
+            "projection in a field",
+            "struct B[X: Source] { x: X\n get: Array[dyn Get[X.Item]] }",
+            closed,
+        ),
+        (
+            "projection of Self",
+            "trait D { type Item\n fn m(self: Self) -> Option[dyn Get[Self.Item]] { None } }",
+            closed,
+        ),
+        (
+            "parameter of a method",
+            "trait D[T] { fn m[U](self: Self, u: U, d: dyn Get[(T, U)]) -> Int }",
+            own,
+        ),
+        (
+            "parameter in a default body",
+            "trait D[T] { fn m[U](self: Self, u: U) -> Int { let x: Option[dyn Get[U]] = None\n 1 } }
+impl D[Int] for S {}",
+            own,
+        ),
+        (
+            "parameter in the default body of a plain trait",
+            "trait D { fn m[U](self: Self, u: U) -> Int { let x: Option[dyn Get[U]] = None\n 1 } }",
+            own,
+        ),
+    ] {
+        case.rejects(
+            name,
+            &format!("{head}{source}\nfn main() {{}}\n"),
+            &["SHK-T007", expected],
+        );
+    }
+    // Each instance closes the parameters of the trait, and Self.
+    case.prints(
+        "parameters of the trait",
+        &with(
+            head,
+            "trait D[T] { fn m(self: Self, x: T) -> Int { let d: Option[dyn Get[(Int, T)]] = None
+ if d.is_none() { 1 } else { 2 } } }
+impl D[Int] for S {}
+fn main() effects { Console } { println(S {}.m(3)) }
+",
+        ),
+        "1\n",
+    );
+    case.prints(
+        "Self",
+        &with(
+            head,
+            "trait D { fn m(self: Self) -> Int { let d: Option[dyn Get[Self]] = None
+ if d.is_none() { 1 } else { 2 } } }
+impl D for S {}
+fn main() effects { Console } { println(S {}.m()) }
+",
+        ),
+        "1\n",
+    );
+}
+
+#[test]
+fn the_case_of_an_import_alias_changes_nothing() {
+    let Some(case) = Case::new() else { return };
+    case.write(
+        "m.shiki",
+        "module m
+pub trait Conv[T] { fn conv(self: Self, x: T) -> T }
+pub struct Wrap[T] { pub v: T }
+pub enum Light { On(Int), Off }
+",
+    );
+    for alias in ["M", "k"] {
+        case.prints(
+            alias,
+            &"import m as M
+struct S {}
+struct Field { d: Array[dyn M.Conv[M.Wrap[Int]]] }
+impl M.Conv[M.Wrap[Int]] for S { fn conv(self: Self, x: M.Wrap[Int]) -> M.Wrap[Int] { M.Wrap { v: x.v + 1 } } }
+fn f(d: dyn M.Conv[M.Wrap[Int]], w: M.Wrap[Int]) -> Int { d.conv(w).v }
+fn g(x: Option[M.Light]) -> Int { match x { Some(M.On(n)) => n, Some(M.Light.Off) => 0, None => 9 } }
+fn main() effects { Console } {
+  let field = Field { d: [S {}] }
+  println(f(field.d[0], M.Wrap { v: 2 }))
+  println([g(Some(M.On(7))), g(Some(M.Light.Off)), g(None)])
+}
+"
+            .replace("M.", &format!("{alias}."))
+            .replace("as M", &format!("as {alias}")),
+            "3\n[7, 0, 9]\n",
+        );
+        for (from, to) in [
+            ("dyn M.Conv[M.Wrap[Int]]", "dyn M.Conv[M.Wrap[String]]"),
+            ("M.Wrap[Int]", "M.Wrap[String]"),
+        ] {
+            case.rejects(
+                to,
+                &format!("import m as M\nfn wrong(x: {from}) -> {to} {{ x }}\nfn main() {{}}\n")
+                    .replace("M.", &format!("{alias}."))
+                    .replace("as M", &format!("as {alias}")),
+                &["SHK-T001", "expected"],
+            );
+        }
+    }
+}
+
+/// A type parameter that stands for an object becomes another object only in
+/// an instance, after the source has been checked.
+#[test]
+fn a_bounded_parameter_that_is_an_object_converts() {
+    let Some(case) = Case::new() else { return };
+    case.prints(
+        "erase",
+        "trait Get[T] { fn get(self: Self) -> T }
+trait Sub[T]: Get[T] {}
+struct S { v: Int }
+impl Get[Int] for S { fn get(self: Self) -> Int { self.v } }
+impl Sub[Int] for S {}
+fn erase[H: Get[Int]](x: H) -> dyn Get[Int] { x }
+fn main() effects { Console } {
+  let d: dyn Sub[Int] = S { v: 3 }
+  println(erase(d).get())
+  println(erase(S { v: 4 }).get())
+  println(erase(erase(d)).get())
+}
+",
+        "3\n4\n3\n",
+    );
+    case.prints(
+        "several methods, instances and containers",
+        "trait Named { fn name(self: Self) -> String }
+trait Get[T] {
+  fn get(self: Self) -> T
+  fn put(self: Self, x: T) -> T
+}
+trait Sub[T]: Named + Get[T] + Get[String] {}
+trait Low[T]: Sub[T] {}
+struct S { v: Array[Int] }
+struct Hold[H] { h: H }
+impl Named for S { fn name(self: Self) -> String { \"S\" } }
+impl Get[Array[Int]] for S {
+  fn get(self: Self) -> Array[Int] { self.v }
+  fn put(self: Self, x: Array[Int]) -> Array[Int] { self.v.concat(x) }
+}
+impl Get[String] for S {
+  fn get(self: Self) -> String { \"s\" }
+  fn put(self: Self, x: String) -> String { x + \"!\" }
+}
+impl Sub[Array[Int]] for S {}
+impl Low[Array[Int]] for S {}
+fn sub[H: Sub[Array[Int]]](x: H) -> dyn Sub[Array[Int]] { x }
+fn numbers[H: Get[Array[Int]]](x: H) -> Option[dyn Get[Array[Int]]] { Some(x) }
+fn texts[H: Get[String]](xs: Array[H]) -> Array[dyn Get[String]] { xs.iter().map(fn(x: H) -> dyn Get[String] { x }).collect() }
+fn named[H: Named](x: Hold[H]) -> dyn Named { x.h }
+fn main() effects { Console } {
+  let d: dyn Low[Array[Int]] + Send + Sync = S { v: [1, 2] }
+  println(numbers(d).unwrap().put([3]))
+  println(numbers(sub(d)).unwrap().get())
+  println(sub(d).name() + named(Hold { h: d }).name())
+  for t in texts([d, S { v: [] }]) { println(t.put(t.get())) }
+}
+",
+        "[1, 2, 3]\n[1, 2]\nSS\ns!\ns!\n",
+    );
+    case.prints(
+        "plain traits next to a generic one",
+        "trait Get { fn get(self: Self) -> Int }
+trait Sub: Get {}
+trait Other[T] { fn other(self: Self) -> T }
+struct S { v: Int }
+impl Get for S { fn get(self: Self) -> Int { self.v } }
+impl Sub for S {}
+impl Other[Int] for S { fn other(self: Self) -> Int { 1 } }
+fn erase[H: Get](x: H) -> dyn Get { x }
+fn main() effects { Console } {
+  let d: dyn Sub = S { v: 3 }
+  let o: dyn Other[Int] = S { v: 0 }
+  println(erase(d).get() + o.other())
+}
+",
+        "4\n",
+    );
+}
+
+#[test]
+fn a_conversion_keeps_the_effects_of_another_module() {
+    let Some(case) = Case::new() else { return };
+    case.write(
+        "m.shiki",
+        "module m
+pub effect Ask() -> Int
+pub trait Base[T] { fn ask(self: Self, x: T) -> T effects { Ask }
+ fn with(self: Self, f: fn() -> T effects { Ask }) -> T effects { Ask, Console } }
+pub trait Kid[T]: Base[T] {}
+",
+    );
+    let head = "import m as lib
+effect Ask() -> String
+struct S {}
+impl lib.Base[Int] for S {
+  fn ask(self: Self, x: Int) -> Int effects { lib.Ask } { x + lib.Ask() }
+  fn with(self: Self, f: fn() -> Int effects { lib.Ask }) -> Int effects { lib.Ask, Console } { println(\"with\")
+ f() }
+}
+impl lib.Kid[Int] for S {}
+fn both(d: dyn lib.Base[Int]) -> Int effects { lib.Ask, Console } { d.ask(1) + d.with(fn() effects { lib.Ask } { lib.Ask() }) }
+";
+    for (name, up) in [
+        (
+            "source",
+            "fn up(x: dyn lib.Kid[Int]) -> dyn lib.Base[Int] { x }",
+        ),
+        (
+            "instance",
+            "fn up[H: lib.Base[Int]](x: H) -> dyn lib.Base[Int] { x }",
+        ),
+    ] {
+        case.write(
+            "main.shiki",
+            &format!(
+                "{head}{up}
+fn main() effects {{ Console }} {{
+  let d: dyn lib.Kid[Int] = S {{}}
+  println(lib.Ask.handle(fn() effects {{ lib.Ask, Console }} {{ both(up(d)) }}, fn() -> Int {{ 41 }}))
+}}
+"
+            ),
+        );
+        case.prints_on(name, "main.shiki", "with\n83\n", &NOT_JS);
+        // JS Core has no methods with effects, whatever the trait.
+        let out = case.run(&["run", "--target", "js", "main.shiki"]);
+        assert!(!out.status.success(), "{name}: JS accepted");
+        assert!(
+            text(&out.stderr).contains("SHK-B001"),
+            "{name}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+/// Core has no async method of an object (ADR 0352), so a conversion must not
+/// turn one into a synchronous method.
+#[test]
+fn a_conversion_keeps_async_methods() {
+    let Some(case) = Case::new() else { return };
+    case.write(
+        "m.shiki",
+        "module m
+pub trait Job[T] { async fn go(self: Self, x: T) -> T effects { Async } }
+pub trait Kid[T]: Job[T] {}
+",
+    );
+    let head = "import m
+struct S {}
+impl m.Job[Int] for S { async fn go(self: Self, x: Int) -> Int effects { Async } { x } }
+impl m.Kid[Int] for S {}
+";
+    for (name, up) in [
+        ("source", "fn up(x: dyn m.Kid[Int]) -> dyn m.Job[Int] { x }"),
+        (
+            "instance",
+            "fn up[H: m.Job[Int]](x: H) -> dyn m.Job[Int] { x }",
+        ),
+    ] {
+        case.write(
+            "main.shiki",
+            &format!(
+                "{head}{up}
+async fn main() effects {{ Console, Async }} {{
+  let d: dyn m.Kid[Int] = S {{}}
+  println(await up(d).go(4))
+}}
+"
+            ),
+        );
+        let out = case.run(&["check", "main.shiki"]);
+        assert!(out.status.success(), "{name}: {}", text(&out.stderr));
+        for args in NOT_JS {
+            let out = case.run(&[args, &["main.shiki"]].concat());
+            let stderr = text(&out.stderr);
+            assert!(!out.status.success(), "{name} {args:?}: accepted");
+            assert!(
+                stderr.contains("SHK-B001") && !stderr.contains("SHK-T007"),
+                "{name} {args:?}: {stderr}"
+            );
+        }
+    }
+    // Stage 0 runs async methods of objects that are not generic.
+    case.write(
+        "main.shiki",
+        "trait Job { async fn go(self: Self, x: Int) -> Int effects { Async } }
+trait Kid: Job {}
+struct S {}
+impl Job for S { async fn go(self: Self, x: Int) -> Int effects { Async } { x } }
+impl Kid for S {}
+fn up(x: dyn Kid) -> dyn Job { x }
+async fn main() effects { Console, Async } { println(await up(S {}).go(4)) }
+",
+    );
+    let out = case.run(&["run", "main.shiki"]);
+    assert_eq!(text(&out.stdout), "4\n", "{}", text(&out.stderr));
+}
+
+/// The parser lists the supertraits of a trait in the same file as bounds, and
+/// the checker those of an imported one. Both must find two instances.
+#[test]
+fn an_inherited_instance_is_ambiguous_wherever_it_is_declared() {
+    let Some(case) = Case::new() else { return };
+    let traits = "trait Pick[T] { fn code(self: Self) -> Int }
+trait Both: Pick[Int] + Pick[String] {}
+trait Left: Pick[Int] {}
+trait Right: Pick[String] {}
+trait Again: Pick[Int] {}
+";
+    case.write(
+        "m.shiki",
+        &format!("module m\n{}", traits.replace("trait ", "pub trait ")),
+    );
+    for (head, at) in [(traits, ""), ("import m\n", "m.")] {
+        for bounds in [
+            format!("{at}Both"),
+            format!("{at}Left + {at}Right"),
+            format!("{at}Both + {at}Pick[Int]"),
+        ] {
+            case.rejects(
+                &bounds,
+                &format!(
+                    "{head}fn read[X: {bounds}](x: X) -> Int {{ x.code() }}\nfn main() {{}}\n"
+                ),
+                &[
+                    "SHK-T007",
+                    "ambiguous method 'code' on X",
+                    &format!("call it as {at}Pick[Int].code(x) or {at}Pick[String].code(x)"),
+                ],
+            );
+        }
+        case.prints(
+            "named or single",
+            &format!(
+                "{head}struct S {{}}
+impl {at}Pick[Int] for S {{ fn code(self: Self) -> Int {{ 1 }} }}
+impl {at}Pick[String] for S {{ fn code(self: Self) -> Int {{ 2 }} }}
+impl {at}Both for S {{}}
+impl {at}Left for S {{}}
+impl {at}Again for S {{}}
+fn named[X: {at}Both](x: X) -> Int {{ {at}Pick[Int].code(x) * 10 + {at}Pick[String].code(x) }}
+fn single[X: {at}Left + {at}Again](x: X) -> Int {{ x.code() }}
+fn main() effects {{ Console }} {{ println([named(S {{}}), single(S {{}})]) }}
+"
+            ),
+            "[12, 1]\n",
+        );
+    }
+}
+
+/// The module tables in the cache belong to one version of each module.
+#[test]
+fn a_change_of_an_imported_trait_or_object_invalidates_the_cache() {
+    let Some(case) = Case::new() else { return };
+    let library = "module m
+pub trait Get[T] { fn get(self: Self) -> T }
+pub trait Child: Get[No] {}
+pub struct No { pub v: Int }
+pub fn read(d: dyn Get[Int]) -> Int { d.get() }
+";
+    let main = "import m
+struct S {}
+impl m.Get[m.No] for S { fn get(self: Self) -> m.No { m.No { v: 1 } } }
+impl m.Child for S {}
+impl m.Get[Int] for S { fn get(self: Self) -> Int { 2 } }
+fn child(d: dyn m.Child) -> Int { d.get().v }
+fn main() effects { Console } { println(child(S {}) + m.read(S {})) }
+";
+    let bound = library.replace("Get[T] {", "Get[T: Eq] {");
+    let argument = library.replace(
+        "d: dyn Get[Int]) -> Int { d.get() }",
+        "d: dyn Get[String]) -> Int { d.get().len() }",
+    );
+    for (changed, expected) in [
+        (&bound, "No does not implement Eq"),
+        (&argument, "S does not implement m.Get[String]"),
+    ] {
+        assert_ne!(changed, library);
+        case.write("m.shiki", library);
+        case.prints("before", main, "3\n");
+        case.write("m.shiki", changed);
+        case.rejects("after", main, &["SHK-T007", expected]);
+    }
+    case.write("m.shiki", library);
+    case.prints("restored", main, "3\n");
 }
 
 /// The Core IR, its verifier and every backend see an ordinary trait: the

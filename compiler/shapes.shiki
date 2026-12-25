@@ -51,33 +51,19 @@ fn heap_key(table: Table, t: Ty) -> String {
   match t { Ty.TyHeap(_) if table.fixed => "<prelude>.WgOrderHeap", _ => key(t) }
 }
 
-// A program has at most this many instances of generic traits, each with type
-// arguments of at most `WEIGHT` parts. Both end polymorphic recursion.
-const INSTANCES: Int = 1024
-const WEIGHT: Int = 256
-
-fn weight(t: Ty, limit: Int) -> Int {
-  let mut left = limit - 1
-  for a in types.parts(t) {
-    if left <= 0 { break }
-    left = weight(a, left)
-  }
-  left
-}
-
 // Give a closed instance of a generic trait its own trait number.
 fn instance(table: Table, r: types.TraitRef) -> Table {
-  if weight(Ty.TyDyn(r), WEIGHT) <= 0 {
+  if types.weight(Ty.TyDyn(r), ast.WEIGHT) <= 0 {
     return Table { objects: Objects { endless: Some(types.TraitRef { args: [], ..r }), ..table.objects }, ..table }
   }
-  if r.args.iter().any(fn(a: Ty) { types.has_param(a) || types.has_var(a) }) {
+  if !types.closed(Ty.TyDyn(r), []) {
     return Table { objects: Objects { open: true, ..table.objects }, ..table }
   }
   let key = types.instance_key(r.name, r.args)
   if table.traits.contains_key(key) {
     return table
   }
-  if table.instances.len() >= INSTANCES {
+  if table.instances.len() >= ast.INSTANCES {
     return Table { objects: Objects { endless: Some(types.TraitRef { args: [], ..r }), ..table.objects }, ..table }
   }
   Table { traits: table.traits.insert(key, table.traits.len()), instances: table.instances.push(types.TraitRef { send: false, sync: false, ..r }), ..table }
@@ -96,7 +82,7 @@ fn inherited(table: Table, g: resolve.Globals, entries: Array[(resolve.Loc, Ty)]
           if at.file != m.file || at.start < d.signature.name.span.start || at.end > end || !open_object(t) { continue }
           for i in resolve.implementing_all(g, m.prefix + tr.name.text) {
             let closed = types.substitute(t, names, [i.receiver].concat(i.arguments))
-            if names.len() == i.arguments.len() + 1 && !types.has_param(closed) { table = reserve(table, closed) }
+            if names.len() == i.arguments.len() + 1 && types.closed(closed, []) { table = reserve(table, closed) }
           }
         }
       }
@@ -107,7 +93,7 @@ fn inherited(table: Table, g: resolve.Globals, entries: Array[(resolve.Loc, Ty)]
 
 fn open_object(t: Ty) -> Bool {
   match t {
-    Ty.TyDyn(r) if !r.args.is_empty() => types.has_param(t),
+    Ty.TyDyn(r) if !r.args.is_empty() => !types.closed(t, []),
     _ => types.parts(t).iter().any(open_object),
   }
 }
@@ -678,7 +664,7 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
   }
   if let Some(r) = table.objects.endless {
     let at = match resolve.traits(g, r.name).get(0) { Some((home, tr)) => resolve.at(g.modules[home].file, tr.name.span), None => resolve.Loc { file: 0, start: 0, end: 0 } }
-    return Err(resolve.problem("SHK-B001", at, "the trait objects of '" + r.name.replace("::", ".") + "' need instances without end (ADR 0395)"))
+    return Err(resolve.problem("SHK-B001", at, types.endless(r.name)))
   }
   // The component adapter calls the refinement constructors of exported
   // types, whose result may appear nowhere in the source. The new entry is

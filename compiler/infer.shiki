@@ -3107,7 +3107,7 @@ pub fn bounds_of(proto: ast.Prototype) -> Array[ast.WhereBound] {
 fn all_bounds(params: Array[ast.TypeParam], extra: Array[ast.WhereBound]) -> Array[ast.WhereBound] {
   let mut out: Array[ast.WhereBound] = []
   for g in params {
-    for b in g.bounds { out = out.push(ast.WhereBound { param: g.name, bound: b }) }
+    for b in g.bounds { out = out.push(ast.WhereBound { param: g.name, bound: b, inherited: false }) }
   }
   out.concat(extra)
 }
@@ -3535,14 +3535,20 @@ fn bound_arguments(st: St, t: Ty, interface: String, chosen: Option[Array[Ty]]) 
 // An object, or a parameter bounded by a subtrait, can have two instances of
 // one supertrait. A call must tell which one it means (ADR 0395).
 fn several(st: St, n: Name, t: Ty, interface: String) -> Option[Problem] {
-  let direct = match t { Ty.TyParam(p) => st.bounds.iter().any(fn(b: ast.WhereBound) { b.param.text == p && resolve.canonical(st.g, st.m, resolve.head(b.bound)) == interface && !resolve.arguments(b.bound).is_empty() }), _ => false }
-  if direct {
+  let found = instances(st, t).iter().filter(fn(i: (String, Array[Ty])) { i.0 == interface && !i.1.is_empty() }).collect()
+  if found.len() < 2 {
     return None
   }
-  let labels = instances(st, t).iter().filter(fn(i: (String, Array[Ty])) { i.0 == interface && !i.1.is_empty() }).map(fn(i: (String, Array[Ty])) { shown_trait(i.0, i.1) }).collect().sorted()
-  if labels.len() < 2 {
-    return None
+  // The expected type selects between bounds that the source writes (ADR 0161).
+  if let Ty.TyParam(p) = t {
+    let written = st.bounds.iter().filter(fn(b: ast.WhereBound) { !b.inherited && b.param.text == p && resolve.canonical(st.g, st.m, resolve.head(b.bound)) == interface }).map(fn(b: ast.WhereBound) {
+      resolve.arguments(b.bound).iter().map(fn(a: TypeExpr) { resolve.lower(st.g, st.m, st.generics, a).unwrap_or(Ty.TyOther("?")) }).collect()
+    }).collect()
+    if found.iter().all(fn(i: (String, Array[Ty])) { written.contains(i.1) }) {
+      return None
+    }
   }
+  let labels = found.iter().map(fn(i: (String, Array[Ty])) { shown_trait(i.0, i.1) }).collect().sorted()
   let calls = labels.iter().map(fn(label: String) { label + "." + n.text + "(x)" }).collect().join(" or ")
   Some(fail(st, n.span, "SHK-T007", format("ambiguous method '{}' on {}: {} each declare it; call it as {} (ADR 0395)", n.text, types.show(t), labels.join(" and "), calls)))
 }
@@ -6978,41 +6984,56 @@ fn objects(st: St, t: TypeExpr) -> Result[Unit, Problem] {
       objects(st, result)?
     },
     TypeKind.Dyn(bounds) => {
-      let args = resolve.arguments(bounds[0])
-      if args.is_empty() {
-        return Ok(())
+      for a in resolve.arguments(bounds[0]) { objects(st, a)? }
+      let object = resolve.lower(st.g, st.m, st.generics, t)?
+      // An instance of a trait closes the parameters of the trait, but not
+      // those of one of its methods.
+      let own = resolve.generic_names(st.parameters)
+      if let Some(i) = own.index_of("Self") {
+        let method = own[i + 1..<own.len()]
+        if !types.closed(object, st.generics.iter().filter(fn(n: String) { !method.contains(n) }).collect()) {
+          return Err(fail(st, bounds[0].span, "SHK-T007", "method '" + st.caller + "' names an object with its own type parameter, which no instance of the trait closes (ADR 0395)"))
+        }
       }
-      for a in args { objects(st, a)? }
-      if let Ty.TyDyn(r) = resolve.lower(st.g, st.m, st.generics, t)? {
-        for (name, values) in instances(st, Ty.TyDyn(r)) { instance_bounds(st, name, values, values.iter().map(fn(_: Ty) { bounds[0].span }).collect())? }
-      }
+      object_bounds(st, object, bounds[0].span)?
     },
-    _ => (),
+    TypeKind.Const(_) | TypeKind.Projection(_, _) => (),
   }
   Ok(())
 }
 
-// The first object in a type whose trait arguments name one of `own`.
-fn opens(t: TypeExpr, own: Array[String]) -> Option[Span] {
-  let first = fn(items: Array[TypeExpr]) { items.iter().filter_map(fn(a: TypeExpr) { opens(a, own) }).collect().get(0) }
-  match t.kind {
-    TypeKind.Named(_, args) | TypeKind.Tuple(args) => first(args),
-    TypeKind.Function(args, result, _, _) => first(args.push(result)),
-    TypeKind.Dyn(bounds) => {
-      let args = resolve.arguments(bounds[0])
-      if args.iter().any(fn(a: TypeExpr) { names_one(a, own) }) { Some(bounds[0].span) } else { None }
-    },
-    _ => None,
+// The supertraits of an object can name further objects once its arguments
+// replace their parameters. Each of them meets the same bounds.
+fn object_bounds(st: St, object: Ty, at: Span) -> Result[Unit, Problem] {
+  let mut pending = outer_objects(object)
+  let mut seen: Set[String] = Set.new()
+  let mut i = 0
+  while i < pending.len() {
+    let r = pending[i]
+    i += 1
+    let key = types.instance_key(r.name, r.args)
+    if seen.contains(key) { continue }
+    if seen.len() >= ast.INSTANCES || types.weight(Ty.TyDyn(r), ast.WEIGHT) <= 0 {
+      return Err(fail(st, at, "SHK-B001", types.endless(r.name)))
+    }
+    seen = seen.insert(key)
+    for (name, values) in instances(st, Ty.TyDyn(r)) {
+      if values.is_empty() { continue }
+      instance_bounds(st, name, values, values.iter().map(fn(_: Ty) { at }).collect())?
+      for v in values { pending = pending.concat(outer_objects(v)) }
+    }
   }
+  Ok(())
 }
 
-fn names_one(t: TypeExpr, own: Array[String]) -> Bool {
-  match t.kind {
-    TypeKind.Named(n, args) => args.is_empty() && own.contains(n.text) || args.iter().any(fn(a: TypeExpr) { names_one(a, own) }),
-    TypeKind.Tuple(args) | TypeKind.Dyn(args) => args.iter().any(fn(a: TypeExpr) { names_one(a, own) }),
-    TypeKind.Function(args, result, _, _) => names_one(result, own) || args.iter().any(fn(a: TypeExpr) { names_one(a, own) }),
-    _ => false,
+// The objects in a type, without those in the arguments of another.
+fn outer_objects(t: Ty) -> Array[types.TraitRef] {
+  if let Ty.TyDyn(r) = t {
+    return [r]
   }
+  let mut out: Array[types.TraitRef] = []
+  for part in types.parts(t) { out = out.concat(outer_objects(part)) }
+  out
 }
 
 fn prototype_objects(st: St, f: ast.Prototype) -> Result[Unit, Problem] {
@@ -7024,6 +7045,7 @@ fn prototype_objects(st: St, f: ast.Prototype) -> Result[Unit, Problem] {
 // `function` checks with their bounds.
 fn declared_objects(st: St) -> Result[Unit, Problem] {
   let p = st.g.modules[st.m].program
+  let st = St { parameters: [], ..st }
   for a in p.aliases { objects(St { generics: resolve.generic_names(a.generics), bounds: [], ..st }, a.target)? }
   for c in p.consts { objects(St { generics: [], bounds: [], ..st }, c.ty)? }
   for op in p.operations { prototype_objects(St { generics: [], bounds: [], ..st }, op)? }
@@ -7039,12 +7061,8 @@ fn declared_objects(st: St) -> Result[Unit, Problem] {
     let outer = ["Self"].concat(resolve.generic_names(tr.generics))
     for req in tr.methods {
       let own = resolve.generic_names(req.generics)
-      prototype_objects(St { generics: outer.concat(own), bounds: all_bounds(tr.generics, []).concat(bounds_of(req)), ..st }, req)?
-      // No instance of the trait closes a parameter of the method.
-      let written = req.params.iter().filter_map(fn(p: ast.Param) { p.annotation }).collect().concat(match req.result { Some(t) => [t], None => [] })
-      if let Some(at) = written.iter().filter_map(fn(t: TypeExpr) { opens(t, own) }).collect().get(0) {
-        return Err(fail(st, at, "SHK-T007", "method '" + req.name.text + "' names an object with its own type parameter, which no instance of the trait closes (ADR 0395)"))
-      }
+      let parameters = [ast.TypeParam { equations: [], name: ast.Name { text: "Self", span: tr.name.span }, constant: false, bounds: [] }].concat(req.generics)
+      prototype_objects(St { generics: outer.concat(own), bounds: all_bounds(tr.generics, []).concat(bounds_of(req)), parameters, caller: req.name.text, ..st }, req)?
     }
   }
   Ok(())
@@ -7276,7 +7294,7 @@ pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Check
     for i in g.modules[m].program.impls {
       if let Some(written) = i.interface {
         let md = g.modules[m]
-        let header = St { m, file: md.file, generics: resolve.generic_names(i.generics), bounds: all_bounds(i.generics, i.bounds), ..st }
+        let header = St { m, file: md.file, generics: resolve.generic_names(i.generics), bounds: all_bounds(i.generics, i.bounds), parameters: [], ..st }
         trait_parameters(header, written)?
         objects(header, i.target)?
         for (_, t) in i.associated { objects(header, t)? }
