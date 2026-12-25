@@ -1,7 +1,7 @@
 //! Single owner of document generations, client requests, and the child.
 //! All publications happen here, after the last freshness check.
 use super::{
-    transport::{Analysis, Event, Worker},
+    transport::{Analysis, Event, Packet, Worker},
     *,
 };
 use lsp_server::Request;
@@ -26,6 +26,7 @@ struct Active {
     path: PathBuf,
     deadline: Instant,
     obsolete: bool,
+    deadline_queued: bool,
 }
 
 pub(super) struct Queue {
@@ -39,6 +40,7 @@ pub(super) struct Queue {
     // All documents may depend on the changed overlay. Publish the graph
     // atomically so errors in closed imports are also cleared correctly.
     due: Option<Instant>,
+    publishing: bool,
     pending: BTreeSet<PathBuf>,
     results: BTreeMap<PathBuf, Box<Analysis>>,
     errors: BTreeMap<String, Vec<Value>>,
@@ -72,6 +74,7 @@ impl Queue {
             queries: VecDeque::new(),
             answering: None,
             due: None,
+            publishing: false,
             pending: BTreeSet::new(),
             results: BTreeMap::new(),
             errors: BTreeMap::new(),
@@ -96,8 +99,59 @@ impl Queue {
             .map(|m| m.source.as_str())
     }
 
-    pub fn shutdown(&mut self, output: &mut impl Write) -> io::Result<()> {
-        self.reject(-32800, "server shutting down", output)
+    // Clients may pipeline didOpen, shutdown and exit. Finish an outstanding
+    // diagnostic batch without waiting a full watchdog interval for a hang.
+    pub fn shutdown(
+        &mut self,
+        state: &mut Server,
+        rx: &mpsc::Receiver<Event>,
+        deferred: &mut VecDeque<Event>,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        self.reject(-32800, "server shutting down", output)?;
+        let stop = Instant::now() + Duration::from_secs(2);
+        while (self.due.is_some() || self.publishing)
+            && Instant::now() < stop
+            && self.failures.len() < LIMIT
+        {
+            let until = self.drive(state, output)?.unwrap_or(stop).min(stop);
+            if self.due.is_none() && !self.publishing {
+                break;
+            }
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(Event::Diagnostics(generation, messages)) => {
+                    self.publish(generation, messages, state, output)?
+                }
+                Ok(Event::Reply(id, result)) => self.reply(id, result, state, output)?,
+                Ok(Event::Deadline(id))
+                    if self
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.id == id && !a.obsolete) =>
+                {
+                    break;
+                }
+                Ok(Event::Deadline(id)) => self.expire(id, output)?,
+                Ok(input @ Event::Input(_)) => deferred.push_back(input),
+                Ok(Event::Answer(..)) | Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(())
+    }
+
+    pub fn publish(
+        &mut self,
+        generation: i64,
+        messages: BTreeMap<String, Vec<Value>>,
+        state: &mut Server,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        if self.generation == generation {
+            self.publishing = false;
+            state.publish_messages(messages, output)?;
+        }
+        Ok(())
     }
 
     pub fn answer(
@@ -134,6 +188,7 @@ impl Queue {
             ))
             .write(output)?;
             if self.active.as_ref().is_some_and(|a| a.path == path)
+                && !self.pending.contains(&path)
                 && !self.queries.iter().any(|(p, _)| *p == path)
             {
                 self.supersede();
@@ -159,6 +214,7 @@ impl Queue {
         self.generation += 1;
         self.reject(-32801, "document graph changed", output)?;
         self.supersede();
+        self.publishing = false;
         self.results.clear();
         self.errors.clear();
         self.pending = state.docs.keys().cloned().collect();
@@ -173,9 +229,19 @@ impl Queue {
         Ok(())
     }
 
+    pub fn expire(&mut self, id: i64, output: &mut impl Write) -> io::Result<()> {
+        if self.active.as_ref().is_some_and(|a| a.id == id) {
+            self.failed("response timeout", output)?;
+        }
+        Ok(())
+    }
+
     fn failed(&mut self, reason: &str, output: &mut impl Write) -> io::Result<()> {
         self.worker.take();
-        let obsolete = self.active.take().is_some_and(|a| a.obsolete);
+        if self.active.take().is_some_and(|a| a.obsolete) {
+            // Deliberately retiring superseded work is normal while typing.
+            return Ok(());
+        }
         let now = Instant::now();
         self.failures.retain(|t| now.duration_since(*t) < WINDOW);
         self.failures.push_back(now);
@@ -183,7 +249,7 @@ impl Queue {
         let status = if open {
             "circuit open for 30s or until save/reload"
         } else {
-            "restarting on next request"
+            "retrying diagnostics"
         };
         let message = format!("Shiki analysis worker: {reason} ({status})");
         Message::Notification(Notification::new(
@@ -191,10 +257,10 @@ impl Queue {
             json!({"type":1,"message":message}),
         ))
         .write(output)?;
-        if open || !obsolete {
-            self.reject(-32803, &message, output)?;
-            self.due = None;
-            self.pending.clear();
+        self.reject(-32803, &message, output)?;
+        // Keep unfinished roots, including through the breaker cooldown.
+        if !self.pending.is_empty() {
+            self.due = Some(now + Duration::from_millis(250));
         }
         Ok(())
     }
@@ -244,16 +310,18 @@ impl Queue {
                 self.reject(-32803, "analysis worker circuit open", output)?;
                 return Ok(self.due.map(|_| self.failures[0] + WINDOW));
             }
-            if let Some(active) = &self.active
+            if let Some(active) = &mut self.active
                 && now >= active.deadline
             {
-                let reason = if active.obsolete {
-                    "cancel timeout"
-                } else {
-                    "response timeout"
-                };
-                self.failed(reason, output)?;
-                continue;
+                // Place expiry behind any reply already received during a
+                // synchronous editor handler, preserving FIFO edit order.
+                if !active.deadline_queued {
+                    self.events
+                        .send(Event::Deadline(active.id))
+                        .map_err(|_| io::Error::other("LSP event loop closed"))?;
+                    active.deadline_queued = true;
+                }
+                return Ok(None);
             }
             if self.answering.is_some() {
                 return Ok(self.active.as_ref().map(|a| a.deadline));
@@ -261,11 +329,21 @@ impl Queue {
             let path = if let Some((path, req)) = self.queries.front() {
                 if self.results.contains_key(path) || self.errors.contains_key(&uri(path)) {
                     let response = match self.results.get(path) {
-                        Some(result) => match result.answer(req, state.markdown) {
+                        Some(result) => match result.answer(req, state) {
                             Some(answer) => Response::new_ok(req.id.clone(), answer),
                             None => state.request(req.id.clone(), &req.method, &req.params),
                         },
-                        None => Response::new_ok(req.id.clone(), Value::Null),
+                        None => {
+                            let error = &self.errors[&uri(path)][0];
+                            Response::new_err(
+                                req.id.clone(),
+                                -32803,
+                                error["message"]
+                                    .as_str()
+                                    .unwrap_or("invalid analysis snapshot")
+                                    .to_owned(),
+                            )
+                        }
                     };
                     // A Rust editor adapter (e.g. completion in incomplete
                     // code) can take time. Process edits and cancellations
@@ -283,11 +361,16 @@ impl Queue {
             } else if self.due.is_some_and(|due| due <= now) {
                 let Some(path) = self.pending.first() else {
                     let mut messages = std::mem::take(&mut self.errors);
-                    for analysis in self.results.values() {
-                        analysis.diagnostics(&mut messages);
+                    for (path, analysis) in &self.results {
+                        state.worker_diagnostics(path, analysis, &mut messages);
                     }
                     self.due = None;
-                    state.publish_messages(messages, output)?;
+                    // Linting can take time. Observe edits queued during it
+                    // before publishing this generation.
+                    self.publishing = true;
+                    self.events
+                        .send(Event::Diagnostics(self.generation, messages))
+                        .map_err(|_| io::Error::other("LSP event loop closed"))?;
                     continue;
                 };
                 path.clone()
@@ -297,24 +380,29 @@ impl Queue {
             if let Some(active) = &self.active {
                 return Ok(Some(active.deadline));
             }
-            let request = match state.snapshot(&path, self.generation) {
+            self.serial += 1;
+            let packet = state
+                .snapshot(&path, self.generation)
+                .map_err(|msg| ("SHK-I004", msg))
+                .and_then(|req| Packet::new(self.serial, req).map_err(|msg| ("SHK-B001", msg)));
+            let request = match packet {
                 Ok(req) => req,
-                Err(message) => {
+                Err((code, message)) => {
                     self.pending.remove(&path);
                     self.errors.insert(
                         uri(&path),
-                        vec![json!({"source":"Shiki","code":"SHK-I004","severity":1,
+                        vec![json!({"source":"Shiki","code":code,"severity":1,
                         "message":message,"range":range("", Span::default())})],
                     );
                     continue;
                 }
             };
-            self.serial += 1;
             self.active = Some(Active {
                 id: self.serial,
                 path,
                 deadline: Instant::now() + self.timeout,
                 obsolete: false,
+                deadline_queued: false,
             });
             if self.worker.is_none() {
                 match Worker::start(self.events.clone()) {
@@ -328,6 +416,89 @@ impl Queue {
             if let Err(e) = self.worker.as_ref().unwrap().send(self.serial, request) {
                 self.failed(&e.to_string(), output)?;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(text: String) -> (Server, PathBuf) {
+        let mut state = Server::default();
+        let path = virtual_path("untitled:queue-test.shiki");
+        state
+            .docs
+            .insert(path.clone(), Document { text, version: 1 });
+        (state, path)
+    }
+
+    #[test]
+    fn a_reply_queued_during_a_slow_handler_precedes_expiry() {
+        let (mut state, path) = document("fn main() {}".into());
+        let (tx, rx) = mpsc::channel();
+        let mut queue = Queue::new(tx.clone());
+        let mut output = vec![];
+        queue
+            .update(&state, "textDocument/didOpen", &mut output)
+            .unwrap();
+        let request = state.snapshot(&path, queue.generation).unwrap();
+        let response = serde_json::from_value(json!({
+            "schemaVersion":1,"documentVersion":1,"graphGeneration":queue.generation,
+            "files":[{"file":0,"key":"@","path":uri(&path)}],
+            "diagnostics":[],"symbols":[],"types":[],"references":[]
+        }))
+        .unwrap();
+        queue.active = Some(Active {
+            id: 1,
+            path: path.clone(),
+            deadline: Instant::now() + Duration::from_secs(10),
+            obsolete: false,
+            deadline_queued: false,
+        });
+        tx.send(Event::Reply(
+            1,
+            Ok(Box::new(Analysis { request, response })),
+        ))
+        .unwrap();
+        // Simulate returning from a synchronous editor handler after the
+        // watchdog interval, without a timing-dependent thread sleep.
+        queue.active.as_mut().unwrap().deadline = Instant::now();
+        queue.drive(&mut state, &mut output).unwrap();
+        let Event::Reply(id, result) = rx.try_recv().unwrap() else {
+            panic!("expiry overtook reply")
+        };
+        queue.reply(id, result, &state, &mut output).unwrap();
+        let Event::Deadline(id) = rx.try_recv().unwrap() else {
+            panic!("missing deadline")
+        };
+        queue.expire(id, &mut output).unwrap();
+        assert!(queue.results.contains_key(&path));
+        assert!(queue.failures.is_empty() && output.is_empty());
+    }
+
+    #[test]
+    fn oversized_snapshot_is_a_local_diagnostic_not_a_crash() {
+        // Escaped control characters expand to six bytes apiece on the wire.
+        let (mut state, path) = document(format!("// {}", "\u{1}".repeat(3 << 20)));
+        let (tx, rx) = mpsc::channel();
+        let mut queue = Queue::new(tx);
+        let mut output = vec![];
+        for _ in 0..LIMIT {
+            queue
+                .update(&state, "textDocument/didOpen", &mut output)
+                .unwrap();
+            queue.drive(&mut state, &mut output).unwrap();
+            let Event::Diagnostics(generation, messages) = rx.try_recv().unwrap() else {
+                panic!("missing diagnostic")
+            };
+            let error = &messages[&uri(&path)][0];
+            assert_eq!(error["code"], "SHK-B001");
+            assert!(error["message"].as_str().unwrap().contains("16 MiB"));
+            queue
+                .publish(generation, messages, &mut state, &mut output)
+                .unwrap();
+            assert!(queue.failures.is_empty() && queue.worker.is_none());
         }
     }
 }

@@ -64,7 +64,14 @@ fn main() {
             process::id()
         )
         .unwrap();
-        if body.contains("crash") {
+        if body.contains("crash")
+            || (body.contains("fail-once")
+                && OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open("failed")
+                    .is_ok())
+        {
             process::exit(7);
         }
         if body.contains("hang") {
@@ -76,8 +83,13 @@ fn main() {
         let id = id + i64::from(body.contains("wrong-id"));
         let version = version + i64::from(body.contains("wrong-version"));
         let generation = generation + i64::from(body.contains("wrong-graph"));
+        let diagnostics = if body.contains("spanless") {
+            r#"[{"code":"SHK-X001","severity":"error","message":"spanless","span":null,"related":[],"suggestedFixes":[]},{"code":"SHK-X002","severity":"error","message":"unmapped","span":{"file":7,"start":0,"end":1},"related":[],"suggestedFixes":[]}]"#
+        } else {
+            "[]"
+        };
         let reply = format!(
-            r#"{{"requestId":{id},"result":{{"schemaVersion":1,"documentVersion":{version},"graphGeneration":{generation},"files":[{{"file":0,"key":"@","path":"{path}"}}],"diagnostics":[],"symbols":[],"types":[],"references":[]}}}}"#
+            r#"{{"requestId":{id},"result":{{"schemaVersion":1,"documentVersion":{version},"graphGeneration":{generation},"files":[{{"file":0,"key":"@","path":"{path}"}}],"diagnostics":{diagnostics},"symbols":[],"types":[],"references":[]}}}}"#
         );
         print!("Content-Length: {}\r\n\r\n{reply}", reply.len());
         io::stdout().flush().unwrap();

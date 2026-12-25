@@ -1254,6 +1254,20 @@ fn request_entries(req: Value) -> Result[Array[(String, String, String)], String
   Ok(entries)
 }
 
+// The resolver addresses trees by import path. A snapshot with two
+// package identities for that path cannot safely share the resolver map.
+fn worker_analysis(version: Int, generation: Int, entries: Array[(String, String, String)], old: Snapshot) -> (Bool, String, Snapshot) {
+  let mut paths: Set[String] = Set.new()
+  for (key, _, _) in entries {
+    let path = key.split("\0")[0]
+    if paths.contains(path) {
+      return (false, analysis_error_json(version, generation, "ambiguous module key: " + path), cold())
+    }
+    paths = paths.insert(path)
+  }
+  analyze(version, generation, entries, old)
+}
+
 // Only the parent reads files and resolves packages. Invalid host frames
 // end this worker, never the LSP. Retain at most eight recent roots.
 pub async fn worker() -> Result[Unit, String] effects { Async, Console } {
@@ -1274,7 +1288,7 @@ pub async fn worker() -> Result[Unit, String] effects { Async, Console } {
     for item in recent {
       if !entries.is_empty() && item.path == entries[0].1 { old = item } else { keep = keep.push(item) }
     }
-    let (_, result, saved) = analyze(version, generation, entries, old)
+    let (_, result, saved) = worker_analysis(version, generation, entries, old)
     if saved.checked.is_some() {
       if keep.len() >= 8 { keep = keep[1..<keep.len()] }
       recent = keep.push(saved)

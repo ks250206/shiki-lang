@@ -18,6 +18,63 @@ fn bundled(name: &str) -> Option<String> {
 }
 
 impl Server {
+    // The worker has already resolved the current overlay graph. Check its
+    // identity before starting host preparation (which may itself need a
+    // standalone Stage 2 query), including the package's lint policy.
+    fn lint_key(&self, path: &Path, request: &AnalysisRequest) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if shiki_compiler::incremental::disabled() {
+            return None;
+        }
+        let project = self.project(path).ok()?;
+        if !project.extra.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        for module in &request.modules {
+            for field in [&module.key, &module.path, &module.source] {
+                hash.update(field.len().to_le_bytes());
+                hash.update(field.as_bytes());
+            }
+        }
+        hash.update(format!("{:?}", project.lint.rules));
+        Some(format!("{:x}", hash.finalize()))
+    }
+
+    pub(super) fn worker_diagnostics(
+        &mut self,
+        path: &Path,
+        analysis: &Analysis,
+        messages: &mut BTreeMap<String, Vec<Value>>,
+    ) {
+        analysis.diagnostics(messages);
+        if analysis
+            .response
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == "error")
+        {
+            return;
+        }
+        let key = self.lint_key(path, &analysis.request);
+        let list = messages.entry(uri(path)).or_default();
+        if let Some((previous, diagnostics)) = self.checks.get(path)
+            && key.as_ref() == Some(previous)
+        {
+            list.extend_from_slice(diagnostics);
+            return;
+        }
+        let start = list.len();
+        let lines = Positions::new(&self.docs[path].text);
+        for (finding, severity) in self.lint(path) {
+            list.push(actions::diagnostic(&lines, &finding, severity));
+        }
+        if let Some(key) = key {
+            self.checks
+                .insert(path.to_owned(), (key, list[start..].to_vec()));
+        }
+    }
+
     pub(super) fn snapshot(
         &self,
         entry: &Path,
@@ -126,9 +183,16 @@ impl Analysis {
 
     pub fn diagnostics(&self, out: &mut BTreeMap<String, Vec<Value>>) {
         for d in &self.response.diagnostics {
-            let Some((path, range)) = d.span.as_ref().and_then(|s| self.location(s)) else {
-                continue;
-            };
+            let (path, range) = d
+                .span
+                .as_ref()
+                .and_then(|s| self.location(s))
+                .unwrap_or_else(|| {
+                    (
+                        self.request.modules[0].path.as_str(),
+                        range("", Span::default()),
+                    )
+                });
             let item = json!({"source":"Shiki","code":d.code,"message":d.message,"range":range,
                 "severity":if d.severity=="warning" {2} else {1}});
             let list = out.entry(path.into()).or_default();
@@ -138,7 +202,7 @@ impl Analysis {
         }
     }
 
-    pub fn answer(&self, req: &lsp_server::Request, markdown: bool) -> Option<Value> {
+    pub fn answer(&self, req: &lsp_server::Request, state: &Server) -> Option<Value> {
         let text = &self.request.modules[0].source;
         let at = offset(text, &req.params["position"])?;
         if req.method == "textDocument/completion" {
@@ -186,6 +250,25 @@ impl Analysis {
             let (uri, range) = self.location(&target?.definition)?;
             return Some(json!({"uri":uri,"range":range}));
         }
+        // A call expression's type is the return type, not the function
+        // signature. Combine the worker's declaration with the editor's
+        // doc comments and contracts. Keep inferred spans for locals.
+        if let Some(group) = target
+            && let Some(symbol) = self
+                .response
+                .symbols
+                .iter()
+                .find(|s| s.selection_range == group.definition)
+        {
+            let signature = symbol
+                .signature
+                .as_ref()
+                .map(|ty| format!("{}: {ty}", symbol.name));
+            if let Some(hover) = state.query(&req.method, &req.params, signature.as_deref()) {
+                return Some(hover);
+            }
+        }
+        let markdown = state.markdown;
         let ty = self
             .response
             .types

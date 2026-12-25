@@ -14,6 +14,8 @@ pub(super) enum Event {
     Input(io::Result<Option<Vec<u8>>>),
     Reply(i64, io::Result<Box<Analysis>>),
     Answer(i64, Response),
+    Deadline(i64),
+    Diagnostics(i64, BTreeMap<String, Vec<Value>>),
 }
 
 pub(super) struct Analysis {
@@ -21,9 +23,38 @@ pub(super) struct Analysis {
     pub response: AnalysisResponse,
 }
 
+pub(super) struct Packet {
+    request: AnalysisRequest,
+    body: Vec<u8>,
+}
+
+impl Packet {
+    pub fn new(id: i64, request: AnalysisRequest) -> Result<Self, String> {
+        // The host frame reader caps the encoded payload, including JSON
+        // escapes. Reject it locally before starting or touching a child.
+        let mut names = std::collections::BTreeSet::new();
+        for m in &request.modules {
+            let name = m.key.split('\0').next().unwrap();
+            if !names.insert(name) {
+                return Err(format!("ambiguous module key: {name}"));
+            }
+        }
+        let body = serde_json::to_vec(&json!({
+            "schemaVersion":stage2_query::QUERY_SCHEMA_VERSION, "requestId":id,
+            "documentVersion":request.document_version, "graphGeneration":request.graph_generation,
+            "modules":request.modules,
+        }))
+        .map_err(|e| e.to_string())?;
+        if body.len() > 16 << 20 {
+            return Err("analysis snapshot exceeds 16 MiB".into());
+        }
+        Ok(Self { request, body })
+    }
+}
+
 pub(super) struct Worker {
     child: Child,
-    requests: Option<mpsc::Sender<(i64, AnalysisRequest)>>,
+    requests: Option<mpsc::Sender<(i64, Packet)>>,
     pipes: Option<thread::JoinHandle<()>>,
 }
 
@@ -65,7 +96,7 @@ impl Worker {
         Ok(worker)
     }
 
-    pub fn send(&self, id: i64, request: AnalysisRequest) -> io::Result<()> {
+    pub fn send(&self, id: i64, request: Packet) -> io::Result<()> {
         self.requests
             .as_ref()
             .unwrap()
@@ -101,18 +132,10 @@ impl Drop for Worker {
 
 fn exchange(
     id: i64,
-    request: AnalysisRequest,
+    Packet { request, body }: Packet,
     input: &mut impl Write,
     output: &mut impl io::BufRead,
 ) -> io::Result<Box<Analysis>> {
-    let body = serde_json::to_vec(&json!({
-        "schemaVersion":stage2_query::QUERY_SCHEMA_VERSION, "requestId":id,
-        "documentVersion":request.document_version, "graphGeneration":request.graph_generation,
-        "modules":request.modules,
-    }))?;
-    if body.len() > 16 << 20 {
-        return Err(io::Error::other("analysis snapshot exceeds 16 MiB"));
-    }
     write!(input, "Content-Length: {}\r\n\r\n", body.len())?;
     input.write_all(&body)?;
     input.flush()?;

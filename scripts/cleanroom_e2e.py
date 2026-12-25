@@ -1,6 +1,7 @@
 """Exercise the shipped CLI outside the checkout. See ADR 0315."""
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -129,21 +131,77 @@ def frame(message):
     return f"Content-Length: {len(body)}\r\n\r\n".encode() + body
 
 
+LSP_URI = "untitled:cleanroom.shiki"
+
+
+def read_lsp(stream):
+    header = stream.readline()
+    require(header.lower().startswith(b"content-length:"), "missing LSP frame")
+    size = int(header.split(b":", 1)[1])
+    require(size > 0 and stream.readline() == b"\r\n", "invalid LSP header")
+    data = stream.read(size)
+    require(len(data) == size, "invalid LSP frame")
+    return json.loads(data)
+
+
 def verify_lsp(data):
+    stream = io.BytesIO(data)
+    replies = []
+    while stream.tell() < len(data):
+        replies.append(read_lsp(stream))
+    verify_lsp_replies(replies)
+
+
+def verify_lsp_replies(replies):
     results = {}
-    while data:
-        headers, data = data.split(b"\r\n\r\n", 1)
-        size = int(next(h.split(b":")[1] for h in headers.splitlines()
-                        if h.lower().startswith(b"content-length:")))
-        require(0 < size <= len(data), "invalid LSP frame")
-        msg = json.loads(data[:size])
-        data = data[size:]
+    published = False
+    for msg in replies:
         if "result" in msg:
             results[msg["id"]] = msg["result"]
+        if msg.get("method") == "textDocument/publishDiagnostics":
+            params = msg["params"]
+            require(params["uri"] == LSP_URI and params["version"] == 1
+                    and any(d["code"] == "SHK-T001" for d in params["diagnostics"]),
+                    f"unexpected LSP diagnostics: {params}")
+            published = True
     caps = results[1]["capabilities"]
     for name in ("hover", "definition", "completion", "documentFormatting"):
         require(caps.get(name + "Provider") not in (None, False), name)
+    require(published, "missing LSP diagnostics")
     require(results[2] is None, "shutdown failed")
+
+
+def check_lsp(cli, work, env):
+    messages = [
+        dict(id=1, method="initialize", params={"capabilities": {}}),
+        dict(method="initialized", params={}),
+        dict(method="textDocument/didOpen", params=dict(textDocument=dict(
+            uri=LSP_URI, languageId="shiki", version=1, text="fn main() { let x: Int = true }"))),
+    ]
+    # Keep stdin open until the packaged worker has actually answered.
+    with subprocess.Popen([cli, "lsp", "--stdio"], cwd=work, env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        watchdog = threading.Timer(30, child.kill)
+        watchdog.start()
+        try:
+            child.stdin.write(b"".join(map(frame, messages)))
+            child.stdin.flush()
+            replies = []
+            while True:
+                msg = read_lsp(child.stdout)
+                replies.append(msg)
+                require(msg.get("method") != "window/logMessage", f"LSP worker failed: {msg}")
+                if msg.get("method") == "textDocument/publishDiagnostics":
+                    break
+            child.stdin.write(frame(dict(id=2, method="shutdown")) + frame(dict(method="exit")))
+            child.stdin.close()
+            replies.append(read_lsp(child.stdout))
+            require(child.wait() == 0, "LSP failed")
+            verify_lsp_replies(replies)
+        finally:
+            watchdog.cancel()
+            if child.poll() is None:
+                child.kill()
 
 
 def verify_calendar_dispatch(work, cli, run):
@@ -319,11 +377,7 @@ def exercise(work, cli, version, revision=None):
     require(summary["passed"] >= 1, summary)
     report = json.loads(run(cli, "bench", suite, "--iterations", "10", "--format=json").stdout)
     require(any(b["name"] == "add" and b["samples"] > 0 for b in report["benchmarks"]), report)
-    messages = [
-        dict(id=1, method="initialize", params={"capabilities": {}}),
-        dict(method="initialized", params={}), dict(id=2, method="shutdown"), dict(method="exit"),
-    ]
-    verify_lsp(run(cli, "lsp", "--stdio", stdin=b"".join(map(frame, messages))).stdout)
+    check_lsp(cli, work, env)
 
     node = shutil.which("node", path=env["PATH"])
     wasmtime = shutil.which("wasmtime", path=env["PATH"])

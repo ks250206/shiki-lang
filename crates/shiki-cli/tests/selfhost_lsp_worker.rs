@@ -63,6 +63,12 @@ impl Drop for Client {
 
 impl Client {
     fn new(binary: Option<&Path>, debounce: u64, grace: u64) -> Self {
+        Self::configured(binary, Some((debounce, grace)))
+    }
+    fn defaults(binary: &Path) -> Self {
+        Self::configured(Some(binary), None)
+    }
+    fn configured(binary: Option<&Path>, settings: Option<(u64, u64)>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mock = root.join(format!("mock{}", env::consts::EXE_SUFFIX));
@@ -76,17 +82,22 @@ impl Client {
                     .success()
             );
         }
-        let mut child = Command::new(CLI)
-            .args(["lsp", "--stdio"])
+        let mut cmd = Command::new(CLI);
+        cmd.args(["lsp", "--stdio"])
             .current_dir(root)
             .env_remove("SHIKI_FRONTEND")
             .env("SHIKI_STAGE2_BIN", binary.unwrap_or(&mock))
-            .env("SHIKI_LSP_DEBOUNCE_MS", debounce.to_string())
-            .env("SHIKI_LSP_CANCEL_MS", grace.to_string())
-            .env(
-                "SHIKI_LSP_TIMEOUT_MS",
-                if binary.is_some() { "10000" } else { "1200" },
-            )
+            .env_remove("SHIKI_LSP_DEBOUNCE_MS")
+            .env_remove("SHIKI_LSP_CANCEL_MS")
+            .env_remove("SHIKI_LSP_TIMEOUT_MS");
+        if let Some((debounce, grace)) = settings {
+            cmd.env("SHIKI_LSP_DEBOUNCE_MS", debounce.to_string())
+                .env("SHIKI_LSP_CANCEL_MS", grace.to_string());
+            if binary.is_none() {
+                cmd.env("SHIKI_LSP_TIMEOUT_MS", "1200");
+            }
+        }
+        let mut child = cmd
             .env("SHIKI_CACHE_DIR", root.join("cache"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -216,20 +227,23 @@ fn burst_and_obsolete_reply_share_a_worker_without_stale_publications() {
 }
 
 #[test]
-fn last_interactive_cancellation_stops_a_hung_worker() {
-    let mut c = Client::new(None, 500, 30);
-    c.open("fn main() {}");
-    c.report(1);
-    c.change(2, "// hang");
-    c.request(7, "hover", 0, 0);
-    c.requests(2);
-    c.send(json!({"method":"$/cancelRequest","params":{"id":7}}));
-    let msg = c.next();
-    assert_eq!(msg["id"], 7);
-    assert_eq!(msg["error"]["code"], -32800);
-    c.log("cancel timeout");
-    c.change(3, "fn main() {}");
-    c.report(3);
+fn cancelled_hovers_do_not_interrupt_shared_diagnostics() {
+    let mut c = Client::new(None, 0, 30);
+    c.open("// late");
+    for id in 1..=4 {
+        if id > 1 {
+            c.change(id, "// late");
+        }
+        c.requests(id as usize);
+        c.request(id, "hover", 0, 0);
+        c.send(json!({"method":"$/cancelRequest","params":{"id":id}}));
+        let msg = c.next();
+        assert_eq!(msg["id"], id);
+        assert_eq!(msg["error"]["code"], -32800);
+        c.report(id);
+    }
+    let calls = c.requests(4);
+    assert!(calls.iter().all(|call| call[0] == calls[0][0]));
     c.finish();
 }
 
@@ -237,19 +251,59 @@ fn last_interactive_cancellation_stops_a_hung_worker() {
 fn watchdog_kills_hung_and_superseded_work_then_restarts() {
     let mut c = Client::new(None, 0, 30);
     c.open("// hang");
-    c.requests(1);
-    c.change(2, "fn main() {}");
-    c.log("cancel timeout");
-    c.report(2);
-    c.change(3, "// hang");
+    for version in 2..=5 {
+        c.requests(version - 1);
+        c.change(
+            version as i64,
+            if version < 5 {
+                "// hang"
+            } else {
+                "fn main() {}"
+            },
+        );
+    }
+    c.report(5);
+    assert!(
+        c.requests(5)
+            .windows(2)
+            .all(|pair| pair[0][0] != pair[1][0])
+    );
+    c.change(6, "// hang");
     c.log("response timeout");
-    c.change(4, "fn main() {}");
-    c.report(4);
-    let calls = c.requests(4);
+    c.change(7, "fn main() {}");
+    c.report(7);
+    let calls = c.requests(7);
+    assert_ne!(calls[5][0], calls[6][0]);
+    c.change(8, "// hang");
+    c.requests(8);
+    let start = Instant::now();
+    c.finish();
+    assert!(start.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn diagnostics_retry_after_a_crash_without_another_edit() {
+    let mut c = Client::new(None, 0, 30);
+    c.open("// fail-once");
+    c.log("retrying diagnostics");
+    c.report(1);
+    let calls = c.requests(2);
     assert_ne!(calls[0][0], calls[1][0]);
-    assert_ne!(calls[2][0], calls[3][0]);
-    c.change(5, "// hang");
-    c.requests(5);
+    c.finish();
+}
+
+#[test]
+fn spanless_and_unmapped_errors_attach_to_entry() {
+    let mut c = Client::new(None, 0, 30);
+    c.open("// spanless");
+    let report = c.report(1);
+    assert_eq!(report["uri"], c.uri);
+    let errors = report["diagnostics"].as_array().unwrap();
+    assert_eq!(errors.len(), 2);
+    for error in errors {
+        let zero = json!({"line":0,"character":0});
+        assert_eq!(error["range"], json!({"start":zero,"end":zero}));
+    }
     c.finish();
 }
 
@@ -274,6 +328,10 @@ fn locked_project(root: &Path) -> PathBuf {
     )
     .unwrap();
     fs::write(root.join("src/main.shiki"), "fn main() {}\n").unwrap();
+    lock_project(root)
+}
+
+fn lock_project(root: &Path) -> PathBuf {
     assert!(
         Command::new(CLI)
             .current_dir(root)
@@ -355,6 +413,25 @@ fn real_worker_reuses_stdlib_and_matches_cold_results() {
         result["files"][0]["path"] = json!("main");
         results.push(result);
     }
+    let collision = json!({"schemaVersion":1,"requestId":4,"documentVersion":3,"graphGeneration":3,"modules":[
+        {"key":"@","path":"main","source":"import helper\nfn main() {}"},
+        {"key":"helper","path":"a","source":"pub fn f() -> Int { 1 }"},
+        {"key":"helper\0helper#1","path":"b","source":"pub fn g() -> Bool { false }"}]});
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&frame(&collision))
+        .unwrap();
+    let rejected = read(&mut out).unwrap();
+    assert_eq!(rejected["result"]["files"], json!([]));
+    assert!(
+        rejected["result"]["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous module key"),
+        "{rejected}"
+    );
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     assert_eq!(results[1], results[2]);
@@ -373,7 +450,7 @@ fn real_worker_uses_overlays_utf16_and_read_only_resolution() {
         .to_string();
     c.send(json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":lib,"text":"pub fn value() -> Int { 42 }\n","version":1}}}));
     c.report(1);
-    let prefix = "fn main() { let x = \"🍎\"; let y = helper.";
+    let prefix = "fn main() { let _ = \"🍎\"; let y = helper.";
     c.open(&format!(
         "import helper\n{prefix}value(); assert y == 42 }}"
     ));
@@ -409,6 +486,100 @@ fn real_worker_uses_overlays_utf16_and_read_only_resolution() {
     c.finish();
 }
 
+#[test]
+fn real_worker_preserves_lints_and_declaration_hover() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    locked_project(c.dir.path());
+    let text = "/// Twice the input.\nfn twice(n: Int) -> Int\n  requires n >= 0\n{ n * 2 }\nfn main() { let z = twice(1) }\n";
+    c.open(text);
+    let report = c.report(1);
+    let warning = &report["diagnostics"][0];
+    assert_eq!(warning["code"], "SHK-W003", "{report}");
+    assert_eq!(warning["severity"], 2);
+    c.request(1, "hover", 4, 21);
+    let msg = c.next();
+    let hover = msg["result"]["contents"]["value"].as_str().unwrap();
+    for part in [
+        "twice: fn(Int) -> Int",
+        "Twice the input.",
+        "requires n >= 0",
+    ] {
+        assert!(hover.contains(part), "{msg}");
+    }
+    let manifest = c.dir.path().join("shiki.toml");
+    let initial = fs::read_to_string(&manifest).unwrap();
+    for rule in ["deny", "allow"] {
+        fs::write(
+            &manifest,
+            format!("{initial}\n[lint]\nSHK-W003 = \"{rule}\"\n"),
+        )
+        .unwrap();
+        // A manifest change invalidates the lock. Only the fixture may update it.
+        lock_project(c.dir.path());
+        c.save();
+        let report = c.report(1);
+        if rule == "deny" {
+            assert_eq!(report["diagnostics"][0]["code"], "SHK-W003", "{report}");
+            assert_eq!(report["diagnostics"][0]["severity"], 1, "{report}");
+        } else {
+            assert_eq!(report["diagnostics"], json!([]));
+        }
+    }
+    c.finish();
+}
+
+#[test]
+fn real_worker_internal_queries_do_not_inherit_blocked_lsp_stdin() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    // Stage 0 cannot parse array spread. Keep the client's pipe open
+    // throughout prepare-host and format-host, including on Windows.
+    c.open("pub fn spread(xs:Array[Int])->Array[Int]{[1,..xs]}\n");
+    assert_eq!(c.report(1)["diagnostics"], json!([]));
+    c.request(1, "formatting", 0, 0);
+    let msg = c.next();
+    assert!(
+        msg["result"][0]["newText"]
+            .as_str()
+            .is_some_and(|s| s.contains("..xs")),
+        "{msg}"
+    );
+    c.finish();
+}
+
+#[test]
+fn real_worker_flushes_diagnostics_before_pipelined_shutdown() {
+    let Some(binary) = stage2() else { return };
+    for (uri, source, expected) in [
+        (
+            "file:///std-test.shiki",
+            "import std.math\nfn main() { assert math.pi() > 3.0 }",
+            None,
+        ),
+        (
+            "untitled:invalid.shiki",
+            "fn main() { let x: Int = true }",
+            Some("SHK-T001"),
+        ),
+    ] {
+        let mut c = Client::defaults(&binary);
+        c.uri = uri.to_owned();
+        c.open(source);
+        c.send(json!({"method":"shutdown","id":99,"params":null}));
+        c.send(json!({"method":"exit"}));
+        c.child.stdin.take();
+        let report = c.report(1);
+        assert_eq!(report["uri"], uri);
+        match expected {
+            Some(code) => assert_eq!(report["diagnostics"][0]["code"], code, "{report}"),
+            None => assert_eq!(report["diagnostics"], json!([]), "{report}"),
+        }
+        assert_eq!(c.next()["id"], 99);
+        assert!(c.child.wait().unwrap().success());
+    }
+}
+
 /// Wall time from writing the first notification to receiving the last
 /// matching publishDiagnostics, including worker spawn and edit debounce.
 /// Run in release mode, one test thread, on an otherwise idle machine.
@@ -422,7 +593,7 @@ fn lsp_latency() {
     let mut burst = vec![];
     let mut multi = vec![];
     for _ in 0..N {
-        let mut c = Client::new(Some(&binary), 75, 500);
+        let mut c = Client::defaults(&binary);
         let start = Instant::now();
         c.open(SOURCE);
         assert_eq!(c.report(1)["diagnostics"], json!([]));

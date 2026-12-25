@@ -104,9 +104,16 @@ fn file(params: &Value) -> Option<PathBuf> {
     if url.scheme() != "file" {
         return Some(virtual_path(text));
     }
-    url.to_file_path()
+    let path = url
+        .to_file_path()
         .ok()
-        .filter(|path| path.is_absolute() && path.to_str().is_some())
+        .filter(|path| path.is_absolute() && path.to_str().is_some());
+    // A Unix file URI from a remote editor has no drive on Windows.
+    // Analyze the overlay without guessing a local directory for imports.
+    if cfg!(windows) && path.is_none() && url.host_str().is_none() {
+        return Some(virtual_path(text));
+    }
+    path
 }
 fn uri(path: &Path) -> String {
     if let Some(uri) = VIRTUAL
@@ -236,7 +243,7 @@ impl Server {
             | "textDocument/references"
             | "textDocument/definition"
             | "textDocument/formatting"
-            | "textDocument/completion" => self.query(method, params).unwrap_or(Value::Null),
+            | "textDocument/completion" => self.query(method, params, None).unwrap_or(Value::Null),
             _ => {
                 return Response::new_err(id, -32601, format!("unknown method {method}"));
             }
@@ -488,7 +495,7 @@ impl Server {
         }
         true
     }
-    fn query(&self, method: &str, p: &Value) -> Option<Value> {
+    fn query(&self, method: &str, p: &Value, signature: Option<&str>) -> Option<Value> {
         if method == "shiki/source" {
             // Only return verified modules reachable from an open document. Never
             // interpret a client-supplied virtual URI as a filesystem path.
@@ -603,7 +610,7 @@ impl Server {
                 }
                 Some(Value::Array(found))
             }
-            "textDocument/hover" => self.hover(&index, cursor, resolved),
+            "textDocument/hover" => self.hover(&index, cursor, resolved, signature),
             _ => None,
         }
     }
@@ -616,6 +623,7 @@ impl Server {
         index: &navigate::Index<'_>,
         cursor: usize,
         resolved: Option<(Span, Span)>,
+        signature: Option<&str>,
     ) -> Option<Value> {
         let loaded = index.loaded;
         let typed = index.checked.and_then(|c| c.symbol_at(0, cursor));
@@ -642,6 +650,11 @@ impl Server {
                     )
                 );
                 let label = match ty {
+                    _ if let Some(signature) = signature
+                        && item == Some(navigate::Item::Function) =>
+                    {
+                        signature.to_owned()
+                    }
                     Some(ty) if !declared => match loaded.slice(decl) {
                         Some(name) if !decl.is_synthetic() => format!("{name}: {ty}"),
                         _ => ty.to_string(),
@@ -758,13 +771,16 @@ fn protocol() -> io::Result<()> {
     let mut state = Server::default();
     let mut initialized = false;
     let mut shutdown = false;
+    let mut deferred = std::collections::VecDeque::new();
     loop {
         let deadline = match &mut queue {
             Some(q) => q.drive(&mut state, &mut output)?,
             None => None,
         };
         output.flush()?;
-        let event = if let Some(deadline) = deadline {
+        let event = if let Some(event) = deferred.pop_front() {
+            event
+        } else if let Some(deadline) = deadline {
             match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
                 Ok(e) => e,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -782,6 +798,18 @@ fn protocol() -> io::Result<()> {
             Event::Reply(id, result) => {
                 if let Some(q) = &mut queue {
                     q.reply(id, result, &state, &mut output)?;
+                }
+                continue;
+            }
+            Event::Diagnostics(generation, messages) => {
+                if let Some(q) = &mut queue {
+                    q.publish(generation, messages, &mut state, &mut output)?;
+                }
+                continue;
+            }
+            Event::Deadline(id) => {
+                if let Some(q) = &mut queue {
+                    q.expire(id, &mut output)?;
                 }
                 continue;
             }
@@ -823,7 +851,7 @@ fn protocol() -> io::Result<()> {
                     "shutdown" => {
                         shutdown = true;
                         if let Some(mut q) = queue.take() {
-                            q.shutdown(&mut output)?;
+                            q.shutdown(&mut state, &rx, &mut deferred, &mut output)?;
                         }
                         Response::new_ok(req.id, Value::Null)
                     }
