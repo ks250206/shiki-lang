@@ -2350,7 +2350,7 @@ fn read_fields(p: Input, open: Int, variants: Bool, layout: String) -> Parsed {
 // types. Only function bounds may include associated-type equations.
 fn read_generics(p: Input, open: Int, kind: String) -> Parsed {
   let stop = p.close[open]
-  let bounded = ["Struct", "Impl", "Function"].contains(kind)
+  let bounded = ["Struct", "Impl", "Function", "Trait"].contains(kind)
   let mut nodes: Array[Node] = []
   let mut i = open + 1
   if i == stop {
@@ -2380,7 +2380,7 @@ fn read_generics(p: Input, open: Int, kind: String) -> Parsed {
         i += 1
         while i + 1 < stop && p.w[i] == "." && ident(p, i + 1) { i += 2 }
         if p.w[i] == "[" {
-          if kind != "Function" {
+          if kind != "Function" && kind != "Trait" {
             return invalid(p, i, format("a bound with type arguments ('{}[...]') is supported on functions only (ADR 0149)", p.w[i - 1]))
           }
           let end = p.close[i]
@@ -2646,11 +2646,6 @@ fn read_members(p: Input, open: Int, prototype: Bool, outer: Array[String], inte
       if prototype && !own.is_empty() {
         let end = p.close[key + 1] + 1
         for g in own {
-          if !g.constant && !g.bounds.is_empty() {
-            return Parsed { nodes: nodes.push(late(p, "SHK-P001", index(p, g.name.span.start), end, "a type parameter of the trait method '" + p.w[key] + "' takes no bound yet; put the bound on a generic function outside the trait (ADR 0162)")), pos: end }
-          }
-        }
-        for g in own {
           if g.constant || g.name.text == "Self" || outer.contains(g.name.text) {
             return Parsed { nodes: nodes.push(late(p, "SHK-P001", index(p, g.name.span.start), end, "a trait method's type parameter is a type with a name of its own, other than Self and the trait's parameters (ADR 0162)")), pos: end }
           }
@@ -2664,9 +2659,6 @@ fn read_members(p: Input, open: Int, prototype: Bool, outer: Array[String], inte
       }
       }
       if !prototype {
-        if interface && own.iter().any(fn(g: TypeParam) { !g.constant && !g.bounds.is_empty() }) {
-          return Parsed { nodes: nodes.push(late(p, "SHK-T007", key, i, "declare bounds on the impl")), pos: i }
-        }
         for g in own {
           if outer.contains(g.name.text) {
             let hint = if interface { "rename the impl's, as in impl[" + g.name.text + "2]" } else { "rename it, as in fn " + p.w[key] + "[" + g.name.text + "2](...)" }
@@ -2910,6 +2902,42 @@ fn path(p: Input, i: Int) -> Parsed {
   Parsed { nodes: [], pos: j }
 }
 
+struct Arguments { nodes: Array[Node], arguments: Array[String], pos: Int }
+
+// The arguments of an impl target, `[T, Int]` or `(T, Int)`, as text.
+fn target_arguments(p: Input, open: Int) -> Arguments {
+  let stop = closing(p, open)
+  let mut arguments: Array[String] = []
+  let mut nodes: Array[Node] = []
+  let end = if p.w[open] == "(" { ")" } else { "]" }
+  let mut i = open + 1
+  while !(i == stop && p.w[i] == end) {
+    let next = if ident(p, i) && (i + 1 == stop || p.w[i + 1] == ",") { Parsed { nodes: [], pos: i + 1 } } else { read_type(p, i, stop, 0) }
+    nodes = nodes.concat(next.nodes)
+    if has_failure(next.nodes) {
+      return Arguments { nodes, arguments, pos: next.pos }
+    }
+    arguments = arguments.push(sliced(p, i, next.pos))
+    i = next.pos
+    if i == stop && p.w[i] == end { break }
+    if p.w[i] != "," {
+      return Arguments { nodes: nodes.push(failure(p, i, "expected ','")), arguments, pos: i }
+    }
+    i += 1
+  }
+  Arguments { nodes, arguments, pos: stop + 1 }
+}
+
+// Whether the target of a trait impl at `at` is a pattern other than the type
+// applied to the parameters `declared` of the impl, in order (ADR 0391).
+fn patterned(p: Input, declared: Array[TypeParam], at: Int) -> Bool {
+  let open = if p.w[at] == "(" { at } else { path(p, at).pos }
+  if p.w[open] != "[" && p.w[open] != "(" {
+    return false
+  }
+  target_arguments(p, open).arguments != declared.iter().map(fn(g: TypeParam) { g.name.text }).collect()
+}
+
 fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
   let kind = declaration(p.w[h.next])
   let mut nodes: Array[Node] = []
@@ -2960,21 +2988,13 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
       i += 1
       let target_at = i
       if p.w[i] == "(" {
-        let stop = closing(p, i)
-        i += 1
-        while !(i == stop && p.w[i] == ")") {
-          if !ident(p, i) {
-            return Parsed { nodes: nodes.push(failure(p, i, "expected identifier")), pos: i }
-          }
-          arguments = arguments.push(p.w[i])
-          i += 1
-          if i == stop && p.w[i] == ")" { break }
-          if p.w[i] != "," {
-            return Parsed { nodes: nodes.push(failure(p, i, "expected ','")), pos: i }
-          }
-          i += 1
+        let list = target_arguments(p, i)
+        nodes = nodes.concat(list.nodes)
+        if has_failure(list.nodes) {
+          return Parsed { nodes, pos: list.pos }
         }
-        i = stop + 1
+        arguments = list.arguments
+        i = list.pos
         if arguments.len() < 2 {
           return Parsed { nodes: nodes.push(failure(p, i, "expected at least two tuple elements")), pos: i }
         }
@@ -2994,21 +3014,13 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
           if p.w[i + 1] == "]" {
             return Parsed { nodes: nodes.push(failure(p, i + 1, "expected receiver argument")), pos: i + 1 }
           }
-          let stop = closing(p, i)
-          i += 1
-          while !(i == stop && p.w[i] == "]") {
-            if !ident(p, i) {
-              return Parsed { nodes: nodes.push(failure(p, i, "expected identifier")), pos: i }
-            }
-            arguments = arguments.push(p.w[i])
-            i += 1
-            if i == stop && p.w[i] == "]" { break }
-            if p.w[i] != "," {
-              return Parsed { nodes: nodes.push(failure(p, i, "expected ','")), pos: i }
-            }
-            i += 1
+          let list = target_arguments(p, i)
+          nodes = nodes.concat(list.nodes)
+          if has_failure(list.nodes) {
+            return Parsed { nodes, pos: list.pos }
           }
-          i = stop + 1
+          arguments = list.arguments
+          i = list.pos
         }
       }
     } else {
@@ -3030,21 +3042,12 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
         if names.contains(target) && !arguments.is_empty() {
           return impl_failure(p, at, end, "type parameter '" + target + "' cannot take type arguments")
         }
-        if interface && arguments.iter().any(fn(a: String) { !names.contains(a) }) {
-          let letters = ["T", "U", "V", "W"]
-          let mut general: Array[String] = []
-          for k in 0..<arguments.len() { general = general.push(if k < 4 { letters[k] } else { "T" + k.to_string() }) }
-          let given = arguments.join(", ")
-          let list = general.join(", ")
-          let tuple = target == "@tuple"
-          let builtin = tuple || ["Array", "Option", "Set", "Map", "Result"].contains(target)
-          let shown = if tuple { "(" + given + ")" } else { target + "[" + given + "]" }
-          let wanted = if tuple { "(" + list + ")" } else { target + "[" + list + "]" }
-          let inherent = if builtin { "" } else { ", or put the methods in an inherent impl " + target + "[...] { ... }" }
-          let trait_name = path_text(p, first_at, first.pos)
-          return impl_failure(p, at, end, "a trait is implemented for every instance of a generic type, not for one such as " + shown + "; write impl[" + list + "] " + trait_name + " for " + wanted + inherent + " (ADR 0162)")
+        // The arguments of a trait impl are patterns (ADR 0391): any type, as
+        // long as the receiver determines every type parameter of the impl.
+        let determined = interface && !arguments.is_empty() && names.iter().all(fn(name: String) { p.w[target_from..<i].contains(name) })
+        if !determined {
+          return impl_failure(p, at, end, "impl target must use each declared type parameter in order")
         }
-        return impl_failure(p, at, end, "impl target must use each declared type parameter in order")
       }
     }
     i = nl(p, i)
@@ -3155,17 +3158,11 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
     return Parsed { nodes, pos: i }
   }
   if p.w[i] == "[" && kind == "Trait" {
-    let declared = read_generics(p, i, "Struct")
-    if !declared.nodes.is_empty() {
+    let declared = read_generics(p, i, "Trait")
+    if has_failure(declared.nodes) {
       return declared
     }
     let end = declared.pos
-    for g in generics(p, i) {
-      if !g.constant && !g.bounds.is_empty() {
-        let at = index(p, g.bounds[0].span.start)
-        return Parsed { nodes: nodes.push(late(p, "SHK-P001", at, end, "a type parameter of a trait takes no bound; put the bound on the functions that need it (ADR 0161)")), pos: end }
-      }
-    }
     for g in generics(p, i) {
       if g.constant || g.name.text == "Self" {
         return Parsed { nodes: nodes.push(late(p, "SHK-P001", index(p, g.name.span.start), end, "a trait's type parameters are types, other than Self (ADR 0161)")), pos: end }
@@ -3174,9 +3171,10 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
   }
   if p.w[i] == "[" && kind != "Const" {
     let params = read_generics(p, i, kind)
-    if !params.nodes.is_empty() {
+    if has_failure(params.nodes) {
       return params
     }
+    nodes = nodes.concat(params.nodes)
     i = params.pos
   }
   if kind == "Const" {
@@ -3231,7 +3229,8 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
   if kind == "Trait" {
     let at = h.next + 2
     let outer: Array[String] = if p.w[at] == "[" { generics(p, at).iter().map(fn(g: TypeParam) { g.name.text }).collect() } else { [] }
-    return read_members(p, i, true, outer, true)
+    let items = read_members(p, i, true, outer, true)
+    return Parsed { nodes: nodes.concat(items.nodes), pos: items.pos }
   }
   let mut layout = ""
   for attr in h.attrs { if attr.name.text == "bitfield" || attr.name.text == "packet" { layout = attr.name.text } }
@@ -5306,9 +5305,10 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
             let owner = if n.kind == "Trait" { "" } else if split < open { p.w[split + 1] } else { p.w[start] }
             let target_at = if split < open { split + 1 } else { start }
             let mut owner_args: Array[TypeExpr] = []
-            if p.w[a] == "[" {
+            let pattern = n.kind == "Impl" && split < open && patterned(p, generics(p, a), target_at)
+            if p.w[a] == "[" && !pattern {
               for g in generics(p, a) { owner_args = owner_args.push(TypeExpr { span: g.name.span, kind: TypeKind.Named(g.name, []) }) }
-            } else if p.w[target_at + 1] == "[" { owner_args = types(p, target_at + 1) }
+            } else if p.w[path(p, target_at).pos] == "[" { owner_args = types(p, path(p, target_at).pos) }
             let m = method(l, Input { owner, owner_args, ..p }, member, p.close[open], arena)?
             arena = m.arena
             methods = methods.push(m.signature)
@@ -5357,13 +5357,17 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
           let mut target = ty(p, if split < open { split + 1 } else { start }, open)
           let inherited = generics(p, a)
           let mut declared = inherited
+          let pattern = split < open && patterned(p, inherited, split + 1)
           match target.kind {
+            TypeKind.Tuple(args) if pattern => {
+              target = TypeExpr { kind: TypeKind.Named(Name { text: "@tuple", span: target.span }, args), ..target }
+            },
             TypeKind.Tuple(_) => {
               let mut actual: Array[TypeExpr] = []
               for g in inherited { actual = actual.push(TypeExpr { kind: TypeKind.Named(g.name, []), span: g.name.span }) }
               target = TypeExpr { kind: TypeKind.Named(Name { text: "@tuple", span: target.span }, actual), ..target }
             },
-            TypeKind.Named(owner, args) if !args.is_empty() => {
+            TypeKind.Named(owner, args) if !args.is_empty() && !pattern => {
               if inherited.is_empty() && interface == None {
                 for k in 0..<args.len() {
                   declared = declared.push(TypeParam { equations: [], name: Name { text: "%S" + k.to_string(), span: owner.span }, constant: false, bounds: [] })
@@ -5391,7 +5395,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
             if hoisted { functions = functions.push(m) }
             else { retained = retained.push(m) }
           }
-          impls = impls.push(ast.Impl { associated: definitions, bounds: [], generics: declared, target, interface, methods: retained, derived: false })
+          impls = impls.push(ast.Impl { associated: definitions, bounds: [], generics: declared, target, interface, methods: retained, derived: false, inherited: [] })
         }
       },
       "Theorem" => {
@@ -5404,7 +5408,8 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
   }
   let generated = derive.auto_defaults(derive.Generated { arena, impls }, structs, traits)?
   arena = generated.arena
-  impls = extended(source, generated.impls)
+  let (kept_impls, replaced) = extended(source, generated.impls)
+  impls = kept_impls
   let mut owners = functions
   for item in impls { if !item.derived { owners = owners.concat(item.methods) } }
   let lifted = lift(l, p, owners, arena)?
@@ -5470,7 +5475,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
   for i in 0..<p.ts.len() {
     if p.ts[i].kind == Kind.Int && p.w[i].ends_with("i64") { suffixed = suffixed.push(name(p, i).span) }
   }
-  Ok(Program { suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, functions, macros, operations, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
+  Ok(Program { suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, replaced, functions, macros, operations, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
 }
 
 // Default expressions are evaluated at construction time. A private function
@@ -5881,8 +5886,8 @@ fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int
   }
   let mut prefix = "ShikiObjectInstance"
   while source.contains(prefix) { prefix += "X" }
-  // A reached declaration the parser cannot take as written, with a bound
-  // on a parameter or a supertrait, is dropped; its lines stay.
+  // A reached declaration the parser cannot take as written, with a
+  // supertrait, is dropped; its lines stay.
   let mut out = origin.copied(by, 0, lexer.slice(p.source.chars, 0, p.ts[0].first))
   let mut sites: Array[(Int, Int, Int)] = []
   let mut instances: Array[Instance] = []
@@ -5891,8 +5896,7 @@ fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int
   for i in 0..<end - 2 {
     if p.w[i] != "trait" || p.w[i + 2] != "[" || !names.contains(p.w[i + 1]) { continue }
     let (_, after) = templates.get(p.w[i + 1]).unwrap()
-    let bounded = instance_args(p, i + 2, Map.new()).iter().any(fn(a: String) { a.contains(":") })
-    if !bounded && p.w[p.close[i + 2] + 1] != ":" { continue }
+    if p.w[p.close[i + 2] + 1] != ":" { continue }
     let start = if i > 0 && p.w[i - 1] == "pub" { i - 1 } else { i }
     let (part, next, next_index, moved) = specialize_range(p, pos, start, names, open, Map.new(), instances, inst_index, prefix, by)
     instances = next
@@ -6151,7 +6155,7 @@ fn use_binds_every_parameter() {
 // two instances of a generic trait. Write a copy of the default body for each
 // of them, and an impl of its own for each type a blanket impl covers. The
 // copies follow the module, so no offset of the source changes. The line
-// before each names the impl it extends (0 for an impl of its own), which
+// before each counts to the impl it extends (0 for an impl of its own), which
 // `extended` reads, and where each part of its text was written (`copies`).
 const COPY: String = "//\u{FDD3}"
 
@@ -6328,6 +6332,8 @@ fn blankets(p: Input) -> String {
   out
 }
 
+fn bounded_params(p: Input, open: Int) -> Bool { list_of(p, open).iter().any(fn(r: (Int, Int)) { p.w[r.0..<r.1].contains(":") }) }
+
 // `outer` are the copies which the source already has.
 fn defaults(p: Input, outer: Array[Piece]) -> String {
   let sites = implementations(p)
@@ -6335,9 +6341,9 @@ fn defaults(p: Input, outer: Array[Piece]) -> String {
   let mut out = ""
   // `Error.source`, the only default method of a standard trait.
   if p.w.contains("source") && !p.w.iter().enumerate().any(fn(e: (Int, String)) { e.1 == "trait" && e.0 < end && p.w[e.0 + 1] == "Error" }) {
-    for s in sites {
+    for (k, s) in sites.iter().enumerate() {
       if p.w[s.interface] == "Error" && s.interface + 2 == s.target && !s.methods.contains("source") {
-        out += copy(p.ts[s.start].start + 1, [kept(p, s.start, s.open), inserted(" { fn source(self: Self) -> Option[String] { None } }\n", p.ts[s.start].start)], outer)
+        out += copy(k + 1, [kept(p, s.start, s.open), inserted(" { fn source(self: Self) -> Option[String] { None } }\n", p.ts[s.start].start)], outer)
       }
     }
   }
@@ -6346,21 +6352,23 @@ fn defaults(p: Input, outer: Array[Piece]) -> String {
     if p.w[i] == "trait" && i + 2 < end && p.w[i + 2] == "[" {
       let open = until(p, p.close[i + 2] + 1, end, ["{"])
       let params = parameter_names(p, i + 2)
-      let users = sites.iter().filter(fn(s: Site) { p.w[s.interface] == p.w[i + 1] && p.w[s.interface + 1] == "[" }).collect()
+      let users = sites.iter().enumerate().filter(fn(e: (Int, Site)) { p.w[e.1.interface] == p.w[i + 1] && p.w[e.1.interface + 1] == "[" }).collect()
       for (start, after) in members(p, open) {
         // A body follows the signature and its effects.
         let last = after - 1
         if p.w[last] != "}" || p.w[p.open[last] - 1] == "effects" { continue }
-        let heirs = users.iter().filter(fn(s: Site) { !s.methods.contains(p.w[start + 1]) }).collect()
+        // Such a body is checked once under its bounds, and lowered from there.
+        if bounded_params(p, i + 2) || p.w[start + 2] == "[" && bounded_params(p, start + 2) { continue }
+        let heirs = users.iter().filter(fn(e: (Int, Site)) { !e.1.methods.contains(p.w[start + 1]) }).collect()
         if heirs.len() < 2 && !p.w[start..<after].iter().any(fn(w: String) { params.contains(w) }) { continue }
-        for s in heirs {
+        for (k, s) in heirs {
           let args = list_of(p, s.interface + 1)
           if args.len() != params.len() { continue }
           let mut types: Map[String, String] = Map.new()
           for k in 0..<params.len() { types = types.insert(params[k], sliced(p, args[k].0, args[k].1)) }
           if let Some(body) = retyped(p, start, after, types) {
             let at = p.ts[start].start
-            out += copy(p.ts[s.start].start + 1, [kept(p, s.start, s.open), inserted(" { ", at)].concat(body).push(inserted(" }\n", at)), outer)
+            out += copy(k + 1, [kept(p, s.start, s.open), inserted(" { ", at)].concat(body).push(inserted(" }\n", at)), outer)
           }
         }
       }
@@ -6371,7 +6379,10 @@ fn defaults(p: Input, outer: Array[Piece]) -> String {
   out
 }
 
-pub fn instantiated(source: String) -> String {
+pub fn instantiated(source: String) -> String { with_copies(source, true) }
+
+// `types` tells whether a blanket impl gets a copy for each type.
+pub fn with_copies(source: String, types: Bool) -> String {
   if !source.contains("trait") && !source.contains(".source(") || !source.contains("impl") || source.contains(COPY) {
     return source
   }
@@ -6379,7 +6390,7 @@ pub fn instantiated(source: String) -> String {
   if !p.errors.is_empty() {
     return source
   }
-  let extra = blankets(p)
+  let extra = if types { blankets(p) } else { "" }
   if extra == "" {
     return source + defaults(p, [])
   }
@@ -6438,9 +6449,9 @@ pub fn written(map: Array[Piece], start: Int, end: Int) -> (Int, Int) {
 }
 
 // Move each copied default method to the impl that inherits it.
-fn extended(source: String, impls: Array[ast.Impl]) -> Array[ast.Impl] {
+fn extended(source: String, impls: Array[ast.Impl]) -> (Array[ast.Impl], Array[(ast.Impl, Int)]) {
   if !source.contains(COPY) {
-    return impls
+    return (impls, [])
   }
   let mut lines: Array[(Int, Int)] = []
   let mut end = 0
@@ -6452,10 +6463,17 @@ fn extended(source: String, impls: Array[ast.Impl]) -> Array[ast.Impl] {
   let own = lines.iter().filter(fn(l: (Int, Int)) { l.1 == 0 }).map(fn(l: (Int, Int)) { l.0 }).collect().get(0).unwrap_or(end)
   let replaced = impls.iter().filter(fn(i: ast.Impl) { !i.derived && i.target.span.start > own }).filter_map(fn(i: ast.Impl) { i.interface.map(fn(t: TypeExpr) { ast.type_text(t).split(" ")[1] }) }).collect()
   let mut out: Array[ast.Impl] = []
+  let mut dropped: Array[(ast.Impl, Int)] = []
+  // A copy counts the impls before it. An offset would not survive the
+  // rewriting of trait objects (`specialize_with`).
+  let written = impls.iter().filter(fn(i: ast.Impl) { !i.derived && i.interface != None }).map(fn(i: ast.Impl) { i.target.span.start }).collect().sorted()
   for item in impls {
     let at = item.target.span.start
     let blanket = match item.target.kind { TypeKind.Named(n, _) => item.generics.iter().any(fn(g: TypeParam) { g.name.text == n.text }), _ => false }
-    if blanket && at < own && item.interface.is_some_and(fn(t: TypeExpr) { replaced.contains(ast.type_text(t).split(" ")[1]) }) { continue }
+    if blanket && at < own && item.interface.is_some_and(fn(t: TypeExpr) { replaced.contains(ast.type_text(t).split(" ")[1]) }) {
+      dropped = dropped.push((item, own))
+      continue
+    }
     let mut owner = 0
     if item.interface != None && !item.derived {
       for (start, target) in lines {
@@ -6466,14 +6484,11 @@ fn extended(source: String, impls: Array[ast.Impl]) -> Array[ast.Impl] {
       out = out.push(item)
       continue
     }
-    let mut best = -1
-    for (i, other) in out.iter().enumerate() {
-      let start = other.target.span.start
-      if !other.derived && other.interface != None && start >= owner && (best < 0 || start < out[best].target.span.start) { best = i }
-    }
-    if best >= 0 { out[best] = ast.Impl { methods: out[best].methods.concat(item.methods), ..out[best] } }
+    let start = written.get(owner - 1)
+    let best = out.iter().position(fn(i: ast.Impl) { !i.derived && i.interface != None && Some(i.target.span.start) == start }).unwrap_or(-1)
+    if best >= 0 { out[best] = ast.Impl { methods: out[best].methods.concat(item.methods), inherited: out[best].inherited.concat(item.methods.iter().map(fn(f: ast.Function) { f.signature.name.text }).collect()), ..out[best] } }
   }
-  out
+  (out, dropped)
 }
 
 @test
@@ -6491,6 +6506,10 @@ fn default_bodies_and_blanket_impls_have_a_copy_for_each_instance() {
   assert written(map, 5, 9) == (5, 9) && instantiated(text) == text && authored(text) == source && authored("a\n") == "a\n"
   let blanket = "trait A { fn a(self: Self) -> Int }\ntrait B { fn b(self: Self) -> Int }\nimpl[T: A] B for T { fn b(self: Self) -> Int { self.a() } }\nimpl A for Int { fn a(self: Self) -> Int { self } }\nimpl A for Array[Int] { fn a(self: Self) -> Int { 0 } }\n"
   assert instantiated(blanket).contains("impl B for Int { fn b") && instantiated(blanket).contains("impl B for Array[Int] { fn b")
+  // A trait object renames `Get[Int]` before the parser reads the copies.
+  let object = source.replace("impl Get[S", "fn a(x: dyn Get[Int], y: dyn Get[Int]) {}\ntrait Set[T] { fn set(self: Self) -> T }\nimpl Get[S") + "impl Set[Int] for P { fn set(self: Self) -> Int { 1 } }\n"
+  let program = parse_syntax(specialize_objects(instantiated(object))).unwrap()
+  assert program.impls.iter().map(fn(i: ast.Impl) { (i.methods.len(), i.inherited) }).collect() == [(2, ["all"]), (2, ["all"]), (1, [])]
 }
 
 // The names q0, q1, ... stand in the default bodies and blanket impls. Each

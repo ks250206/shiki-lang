@@ -857,6 +857,9 @@ pub fn check(g: Globals, types_map: Map[Int, (Loc, Ty)], defs_map: Map[Int, (Loc
   let mut errors: Array[Problem] = []
   for m in 0..<g.modules.len() {
     let md = g.modules[m]
+    // The compiler links the prelude itself. Its generic slice helpers copy
+    // elements out of `local` slices, which no program may do for any type.
+    if md.path == "<prelude>" { continue }
     for f in md.program.functions {
       errors = errors.concat(check_function(cx, md.file, m, f, display(md.prefix + f.signature.name.text)))
     }

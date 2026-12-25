@@ -458,6 +458,117 @@ pub fn head(t: Ty) -> String {
   }
 }
 
+// The constructor of a type, under which the trait impls of its instances are
+// listed. It narrows a search; only `matched` decides whether an impl applies.
+pub fn constructor(t: Ty) -> String { match t { Ty.TyNamed(q, _) => q, _ => head(t) } }
+
+// Match the pattern of an impl against a type (ADR 0391). `names` are the type
+// parameters of the impl; the parameters of `actual` stand for themselves.
+// `env` gives the types they have so far. The flag is set when an inference
+// variable leaves the answer open.
+pub fn matched(pattern: Ty, names: Array[String], actual: Ty, env: Map[String, Ty]) -> Option[(Map[String, Ty], Bool)] {
+  if let Ty.TyParam(n) = pattern {
+    if names.contains(n) {
+      return match env.get(n) {
+        None => Some((env.insert(n, actual), false)),
+        Some(t) if t == actual => Some((env, false)),
+        Some(t) => if has_var(t) || has_var(actual) { Some((env, true)) } else { None },
+      }
+    }
+  }
+  if let Ty.TyVar(_) = actual {
+    return Some((env, true))
+  }
+  let ps = parts(pattern)
+  let xs = parts(actual)
+  if ps.is_empty() || ps.len() != xs.len() {
+    return if pattern == actual { Some((env, false)) } else { None }
+  }
+  if rebuild(pattern, xs) != actual {
+    return None
+  }
+  let mut env = env
+  let mut open = false
+  for i in 0..<ps.len() {
+    let (next, more) = matched(ps[i], names, xs[i], env)?
+    env = next
+    open = open || more
+  }
+  Some((env, open))
+}
+
+// Whether some types make the two patterns equal. The parameters of one are
+// distinct from those of the other. A projection can be any type.
+pub fn overlapping(left: Array[Ty], left_names: Array[String], right: Array[Ty], right_names: Array[String]) -> Bool {
+  if left.len() != right.len() {
+    return false
+  }
+  let mut inf = new_inf()
+  let mut left_vars: Array[Ty] = []
+  for _ in left_names {
+    let (next, v) = fresh(inf)
+    inf = next
+    left_vars = left_vars.push(v)
+  }
+  let mut right_vars: Array[Ty] = []
+  for _ in right_names {
+    let (next, v) = fresh(inf)
+    inf = next
+    right_vars = right_vars.push(v)
+  }
+  for i in 0..<left.len() {
+    let (after, a) = opened(inf, substitute(left[i], left_names, left_vars))
+    let (last, b) = opened(after, substitute(right[i], right_names, right_vars))
+    let (next, same) = try_unify(last, a, b)
+    if !same {
+      return false
+    }
+    inf = next
+  }
+  true
+}
+
+fn opened(inf: Inf, t: Ty) -> (Inf, Ty) {
+  if let Ty.TyProj(_, _) = t {
+    return fresh(inf)
+  }
+  let items = parts(t)
+  if items.is_empty() {
+    return (inf, t)
+  }
+  let mut inf = inf
+  let mut out: Array[Ty] = []
+  for item in items {
+    let (next, x) = opened(inf, item)
+    inf = next
+    out = out.push(x)
+  }
+  (inf, rebuild(t, out))
+}
+
+@test
+fn impl_patterns_match_and_overlap() {
+  let boxed = fn(t: Ty) { Ty.TyNamed("Box", [t]) }
+  let pair = fn(a: Ty, b: Ty) { Ty.TyNamed("Pair", [a, b]) }
+  let t = Ty.TyParam("T")
+  let u = Ty.TyParam("U")
+  assert matched(boxed(Ty.TyInt), [], boxed(Ty.TyInt), Map.new()) == Some((Map.new(), false))
+  assert matched(boxed(Ty.TyInt), [], boxed(Ty.TyString), Map.new()) == None
+  // A parameter of the caller is no parameter of the impl.
+  assert matched(boxed(Ty.TyInt), [], boxed(t), Map.new()) == None
+  assert matched(boxed(Ty.TyInt), [], boxed(Ty.TyVar(0)), Map.new()) == Some((Map.new(), true))
+  assert matched(pair(u, t), ["T", "U"], pair(Ty.TyInt, Ty.TyArray(t)), Map.new()) == Some((Map.new().insert("U", Ty.TyInt).insert("T", Ty.TyArray(t)), false))
+  assert matched(pair(t, t), ["T"], pair(Ty.TyInt, Ty.TyBool), Map.new()) == None
+  assert !overlapping([boxed(Ty.TyInt)], [], [boxed(Ty.TyString)], [])
+  assert overlapping([boxed(t)], ["T"], [boxed(Ty.TyInt)], [])
+  assert overlapping([t], ["T"], [boxed(Ty.TyInt)], [])
+  assert overlapping([pair(t, Ty.TyInt)], ["T"], [pair(Ty.TyInt, t)], ["T"])
+  assert !overlapping([pair(t, t)], ["T"], [pair(Ty.TyInt, Ty.TyBool)], [])
+  assert !overlapping([t, boxed(t)], ["T"], [Ty.TyInt, boxed(Ty.TyBool)], [])
+  // No finite type is both `T` and `Box[T]`.
+  assert !overlapping([pair(t, t)], ["T"], [pair(u, boxed(u))], ["U"])
+}
+
 // A unification failure: its code and message.
 pub struct Mismatch { pub code: String, pub message: String }
 

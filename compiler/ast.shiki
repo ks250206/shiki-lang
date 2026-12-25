@@ -204,7 +204,11 @@ pub struct Struct { pub invariants: Array[Int], pub affine: Bool, pub name: Name
 pub struct Variant { pub name: Name, pub fields: Array[Field], pub attributes: Array[Attribute] }
 pub struct Enum { pub affine: Bool, pub name: Name, pub generics: Array[TypeParam], pub variants: Array[Variant], pub attributes: Array[Attribute], pub visibility: Visibility }
 pub struct Trait { pub name: Name, pub generics: Array[TypeParam], pub supers: Array[Name], pub associated: Array[Name], pub methods: Array[Prototype], pub defaults: Array[Function], pub visibility: Visibility }
-pub struct Impl { pub associated: Array[(Name, TypeExpr)], pub bounds: Array[WhereBound], pub generics: Array[TypeParam], pub target: TypeExpr, pub interface: Option[TypeExpr], pub methods: Array[Function], pub derived: Bool }
+pub struct Impl {
+  pub associated: Array[(Name, TypeExpr)], pub bounds: Array[WhereBound], pub generics: Array[TypeParam], pub target: TypeExpr, pub interface: Option[TypeExpr], pub methods: Array[Function], pub derived: Bool,
+  // The methods that `parser.instantiated` copied from the trait's defaults.
+  pub inherited: Array[String],
+}
 pub struct Const { pub name: Name, pub ty: TypeExpr, pub value: Int, pub visibility: Visibility }
 pub struct Theorem { pub name: Name, pub proposition: Array[Name], pub tactics: Array[Name] }
 
@@ -255,6 +259,9 @@ pub struct Program {
   pub traits: Array[Trait],
   pub templates: Array[Trait],
   pub impls: Array[Impl],
+  // Blanket impls that the copies of `parser.instantiated` replace, each with
+  // the byte offset at which its copies begin. Coherence still counts them.
+  pub replaced: Array[(Impl, Int)],
   pub functions: Array[Function],
   pub macros: Array[Function],
   pub operations: Array[Prototype],
