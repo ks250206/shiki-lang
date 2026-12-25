@@ -1149,6 +1149,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("github.event_name == 'push'", hb_if)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", hb_if)
         self.assertIn("github.ref_protected == true", hb_if)
+        hb_concurrency = hb.get("concurrency")
+        self.assertIsInstance(hb_concurrency, dict, "publish-homebrew must declare cross-tag concurrency")
+        self.assertEqual(hb_concurrency.get("group"), "publish-homebrew-tap")
+        self.assertIs(hb_concurrency.get("cancel-in-progress"), False)
 
         checkout_steps = [s for s in hb["steps"] if s.get("uses", "").startswith("actions/checkout@")]
         self.assertEqual(len(checkout_steps), 1)
@@ -1163,6 +1167,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("::notice::", run)
         self.assertIn("scripts/homebrew_formula.py", run)
         self.assertIn("--check", run)
+        self.assertIn("--update-existing", run)
+        self.assertIn("skipped_*", run)
         self.assertIn("GIT_ASKPASS", run)
         self.assertIn("GIT_TERMINAL_PROMPT=0", run)
         self.assertNotIn("${HOMEBREW_TAP_TOKEN}@", run)

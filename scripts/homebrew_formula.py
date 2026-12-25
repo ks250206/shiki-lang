@@ -1,4 +1,4 @@
-"""Generate and verify the official Homebrew Formula/shiki.rb from SHA256SUMS.txt."""
+"""Generate, verify, and monotonically update Formula/shiki.rb from SHA256SUMS.txt."""
 
 import argparse
 import re
@@ -7,6 +7,13 @@ from pathlib import Path
 
 DEFAULT_REPO = "ks250206/shiki-lang"
 TAG_RE = re.compile(r"^v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))$")
+SEMVER_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
+NUMERIC_ID_RE = re.compile(r"^[0-9]+$")
+FORMULA_VERSION_RE = re.compile(r'^[ \t]*version[ \t]+["\']([^"\']+)["\'][ \t]*$', re.M)
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -20,6 +27,107 @@ HOMEBREW_TARGETS = (
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def parse_semver(version):
+    """Parse a SemVer 2.0.0 version string into (major, minor, patch, prerelease_tuple)."""
+    require(isinstance(version, str) and bool(version), "version must be a non-empty string")
+    match = SEMVER_RE.fullmatch(version)
+    require(match is not None, f"invalid SemVer 2.0.0 version {version!r}")
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    raw_pre = match.group(4)
+    if raw_pre is None:
+        prerelease = None
+    else:
+        parts = []
+        for ident in raw_pre.split("."):
+            if NUMERIC_ID_RE.fullmatch(ident):
+                require(
+                    ident == "0" or not ident.startswith("0"),
+                    f"invalid SemVer 2.0.0 prerelease identifier {ident!r} in {version!r}",
+                )
+                parts.append((0, int(ident)))
+            else:
+                parts.append((1, ident))
+        prerelease = tuple(parts)
+    return major, minor, patch, prerelease
+
+
+def compare_semver(left, right):
+    """Compare two SemVer 2.0.0 versions per SemVer §11, returning -1, 0, or 1."""
+    lmaj, lmin, lpat, lpre = parse_semver(left)
+    rmaj, rmin, rpat, rpre = parse_semver(right)
+    if (lmaj, lmin, lpat) != (rmaj, rmin, rpat):
+        return -1 if (lmaj, lmin, lpat) < (rmaj, rmin, rpat) else 1
+    if lpre is None and rpre is None:
+        return 0
+    if lpre is None:
+        return 1
+    if rpre is None:
+        return -1
+    for l_item, r_item in zip(lpre, rpre):
+        if l_item != r_item:
+            return -1 if l_item < r_item else 1
+    if len(lpre) != len(rpre):
+        return -1 if len(lpre) < len(rpre) else 1
+    return 0
+
+
+def extract_formula_version(text):
+    """Extract and validate the single `version "..."` declaration from a Homebrew formula."""
+    require(isinstance(text, str) and bool(text.strip()), "existing Homebrew formula is empty")
+    matches = FORMULA_VERSION_RE.findall(text)
+    require(
+        len(matches) == 1,
+        f"expected exactly one version declaration in existing formula, found {len(matches)}",
+    )
+    version = matches[0]
+    parse_semver(version)
+    return version
+
+
+def update_formula_monotonic(target_path, incoming_version, incoming_content):
+    """Conditionally write Formula/shiki.rb without allowing downgrades or prerelease overrides.
+
+    Returns (status, detail) where status is one of:
+    - "updated": formula was created or updated to a newer (or refreshed identical) version
+    - "skipped_downgrade": existing version is newer than incoming_version (file untouched)
+    - "skipped_prerelease": incoming prerelease cannot replace an existing stable release (file untouched)
+    - "skipped_identical": existing version and file contents are already identical (file untouched)
+    """
+    target_path = Path(target_path)
+    _, _, _, incoming_pre = parse_semver(incoming_version)
+    require(isinstance(incoming_content, str) and bool(incoming_content), "incoming formula content is empty")
+
+    if not target_path.exists():
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(incoming_content, encoding="utf-8")
+        return "updated", f"created {target_path} for version {incoming_version}"
+
+    existing_content = target_path.read_text(encoding="utf-8")
+    existing_version = extract_formula_version(existing_content)
+    _, _, _, existing_pre = parse_semver(existing_version)
+
+    if incoming_pre is not None and existing_pre is None:
+        return (
+            "skipped_prerelease",
+            f"refusing to replace stable formula version {existing_version} with prerelease {incoming_version}",
+        )
+
+    cmp = compare_semver(incoming_version, existing_version)
+    if cmp < 0:
+        return (
+            "skipped_downgrade",
+            f"existing formula version {existing_version} is newer than incoming {incoming_version}",
+        )
+    if cmp == 0 and existing_content == incoming_content:
+        return (
+            "skipped_identical",
+            f"formula already up to date for version {incoming_version}",
+        )
+
+    target_path.write_text(incoming_content, encoding="utf-8")
+    return "updated", f"updated {target_path} from {existing_version} to {incoming_version}"
 
 
 def validate_tag(tag):
@@ -155,16 +263,27 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--output", type=Path, help="Write generated Formula/shiki.rb to this path")
     mode.add_argument("--check", type=Path, help="Verify an existing shiki.rb matches the generated output exactly")
+    mode.add_argument(
+        "--update-existing",
+        type=Path,
+        help="Monotonically update an existing tap Formula/shiki.rb only if missing or newer (SemVer 2.0.0)",
+    )
     args = parser.parse_args(argv)
 
     require(args.checksums.is_file(), f"missing checksums file: {args.checksums}")
     checksums = parse_sha256sums(args.checksums.read_text(encoding="utf-8"))
+    _, version = validate_tag(args.tag)
     rendered = render_formula(args.tag, checksums, repo=args.repo)
 
     if args.check:
         require(args.check.is_file(), f"missing formula file to verify: {args.check}")
         actual = args.check.read_text(encoding="utf-8")
         require(actual == rendered, f"{args.check} does not match expected Homebrew formula for {args.tag}")
+        return 0
+
+    if args.update_existing:
+        status, detail = update_formula_monotonic(args.update_existing, version, rendered)
+        print(f"{status}: {detail}")
         return 0
 
     if args.output:

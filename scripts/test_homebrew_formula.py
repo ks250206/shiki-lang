@@ -1,11 +1,13 @@
 """Unit and Ruby syntax tests for scripts/homebrew_formula.py."""
 
 import hashlib
+import io
 import json
 import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import homebrew_formula as hf
@@ -223,6 +225,101 @@ class HomebrewFormulaTests(unittest.TestCase):
             if ruby:
                 res = subprocess.run([ruby, "-c", str(formula_path)], capture_output=True, text=True, timeout=15)
                 self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_semver_precedence_and_validation(self):
+        ordered = [
+            "0.10.0",
+            "0.11.0-1",
+            "0.11.0-alpha",
+            "0.11.0-alpha.1",
+            "0.11.0-alpha.beta",
+            "0.11.0-beta",
+            "0.11.0-beta.2",
+            "0.11.0-beta.11",
+            "0.11.0-rc.1",
+            "0.11.0",
+            "0.11.1",
+            "0.12.0-rc.1",
+            "0.12.0",
+        ]
+        for i in range(len(ordered)):
+            self.assertEqual(hf.compare_semver(ordered[i], ordered[i]), 0)
+            for j in range(i + 1, len(ordered)):
+                self.assertEqual(hf.compare_semver(ordered[i], ordered[j]), -1, (ordered[i], ordered[j]))
+                self.assertEqual(hf.compare_semver(ordered[j], ordered[i]), 1, (ordered[j], ordered[i]))
+        self.assertEqual(hf.compare_semver("0.11.0+build.1", "0.11.0+build.2"), 0)
+        for bad in ("", "0.11", "0.011.0", "0.11.0-01", "v0.11.0", "0.11.0-"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                hf.parse_semver(bad)
+
+    def test_monotonic_update_handles_missing_newer_identical_downgrade_and_prerelease(self):
+        sums_0110 = hf.parse_sha256sums(_sample_checksums_text("0.11.0"))
+        sums_0111 = hf.parse_sha256sums(_sample_checksums_text("0.11.1"))
+        sums_0100 = hf.parse_sha256sums(_sample_checksums_text("0.10.0"))
+        formula_0110 = hf.render_formula("v0.11.0", sums_0110)
+        formula_0111 = hf.render_formula("v0.11.1", sums_0111)
+        formula_0100 = hf.render_formula("v0.10.0", sums_0100)
+        formula_0110_rc1 = formula_0110.replace('version "0.11.0"', 'version "0.11.0-rc.1"')
+        formula_0120_rc1 = formula_0110.replace('version "0.11.0"', 'version "0.12.0-rc.1"')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            formula_path = Path(tmp) / "Formula" / "shiki.rb"
+
+            # 1. Missing existing formula -> creates/writes it.
+            status, _ = hf.update_formula_monotonic(formula_path, "0.11.0", formula_0110)
+            self.assertEqual(status, "updated")
+            self.assertEqual(formula_path.read_text(encoding="utf-8"), formula_0110)
+
+            # 2. Identical version & identical content -> no-op skip.
+            status, _ = hf.update_formula_monotonic(formula_path, "0.11.0", formula_0110)
+            self.assertEqual(status, "skipped_identical")
+            self.assertEqual(formula_path.read_text(encoding="utf-8"), formula_0110)
+
+            # 3. Newer incoming version (0.11.0 -> 0.11.1) -> updates.
+            status, _ = hf.update_formula_monotonic(formula_path, "0.11.1", formula_0111)
+            self.assertEqual(status, "updated")
+            self.assertEqual(formula_path.read_text(encoding="utf-8"), formula_0111)
+
+            # 4. Older incoming version (0.11.1 present, incoming 0.11.0 or 0.10.0) -> skips & leaves untouched.
+            for older_ver, older_body in (("0.11.0", formula_0110), ("0.10.0", formula_0100)):
+                with self.subTest(older=older_ver):
+                    status, _ = hf.update_formula_monotonic(formula_path, older_ver, older_body)
+                    self.assertEqual(status, "skipped_downgrade")
+                    self.assertEqual(formula_path.read_text(encoding="utf-8"), formula_0111)
+
+            # 5. Pre-release cannot replace a stable release (same base OR higher base).
+            formula_path.write_text(formula_0110, encoding="utf-8")
+            for pre_ver, pre_body in (("0.11.0-rc.1", formula_0110_rc1), ("0.12.0-rc.1", formula_0120_rc1)):
+                with self.subTest(prerelease=pre_ver):
+                    status, _ = hf.update_formula_monotonic(formula_path, pre_ver, pre_body)
+                    self.assertEqual(status, "skipped_prerelease")
+                    self.assertEqual(formula_path.read_text(encoding="utf-8"), formula_0110)
+
+            # 6. Pre-release present (0.11.0-rc.1), incoming stable 0.11.0 -> updates!
+            formula_path.write_text(formula_0110_rc1, encoding="utf-8")
+            status, _ = hf.update_formula_monotonic(formula_path, "0.11.0", formula_0110)
+            self.assertEqual(status, "updated")
+            self.assertEqual(formula_path.read_text(encoding="utf-8"), formula_0110)
+
+            # 7. CLI --update-existing skips downgrade cleanly (exit 0) and preserves newer formula.
+            sums_file_0110 = Path(tmp) / "SHA256SUMS-0.11.0.txt"
+            sums_file_0110.write_text(_sample_checksums_text("0.11.0"), encoding="utf-8")
+            sums_file_0111 = Path(tmp) / "SHA256SUMS-0.11.1.txt"
+            sums_file_0111.write_text(_sample_checksums_text("0.11.1"), encoding="utf-8")
+
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = hf.main(["--tag", "v0.11.1", "--checksums", str(sums_file_0111), "--update-existing", str(formula_path)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_buf.getvalue().startswith("updated:"))
+            self.assertEqual(formula_path.read_text(encoding="utf-8"), formula_0111)
+
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = hf.main(["--tag", "v0.11.0", "--checksums", str(sums_file_0110), "--update-existing", str(formula_path)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_buf.getvalue().startswith("skipped_downgrade:"))
+            self.assertEqual(formula_path.read_text(encoding="utf-8"), formula_0111)
 
 
 if __name__ == "__main__":

@@ -677,12 +677,16 @@ jobs:
 
   # Opt-in, secret-gated minimal-privilege Homebrew tap update job.
   # Runs ONLY after `publish` succeeds on a protected v*.*.* tag push.
+  # Serialized across all tags via job-level concurrency and guarded against SemVer downgrades.
   publish-homebrew:
     needs: [publish]
     if: >-
       github.event_name == 'push'
       && startsWith(github.ref, 'refs/tags/v')
       && github.ref_protected == true
+    concurrency:
+      group: publish-homebrew-tap
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -748,8 +752,23 @@ jobs:
           export GIT_TERMINAL_PROMPT=0
           export GIT_ASKPASS="$askpass"
           git clone --depth 1 "https://github.com/${HOMEBREW_TAP_REPO}.git" "$work/tap"
-          mkdir -p "$work/tap/Formula"
-          cp dist/homebrew/Formula/shiki.rb "$work/tap/Formula/shiki.rb"
+          update_status="$(python3 -B scripts/homebrew_formula.py \
+            --tag "$RELEASE_TAG" \
+            --checksums dist/release/SHA256SUMS.txt \
+            --update-existing "$work/tap/Formula/shiki.rb")"
+          case "$update_status" in
+            skipped_*)
+              echo "::notice::Homebrew tap update skipped (${HOMEBREW_TAP_REPO}): ${update_status}"
+              exit 0
+              ;;
+            updated:*)
+              echo "Homebrew tap formula update: ${update_status}"
+              ;;
+            *)
+              echo "Unexpected homebrew_formula.py --update-existing output: ${update_status}" >&2
+              exit 1
+              ;;
+          esac
 
           cd "$work/tap"
           if git diff --quiet -- Formula/shiki.rb && [[ -z "$(git ls-files --others --exclude-standard -- Formula/shiki.rb)" ]]; then

@@ -12,7 +12,7 @@ Shiki is an experimental statically typed, expression-oriented, general-purpose 
 
 ## Edition 2026
 
-[Download **0.9.0** and verify its SHA-256 and provenance attestation](https://ks250206.github.io/shiki-lang/guide/rc/) or get tagged releases from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) for Linux x86-64 / arm64 (glibc 2.39+), macOS on Apple Silicon, or Windows x64. The official release archive includes the Stage 2 embedded CLI, native/GPU providers, and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
+[Download **0.9.0** and verify its SHA-256 and provenance attestation](https://ks250206.github.io/shiki-lang/guide/rc/) or get tagged releases from [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) for Linux x86-64 / arm64 (glibc 2.39+; Linux arm64 is distributed via tagged GitHub Releases), macOS on Apple Silicon, or Windows x64. The official release archive includes the Stage 2 embedded CLI, native/GPU providers, and runnable examples. See [how the archives are checked](specification/0014-release-candidate.md) and the [security policy](SECURITY.md).
 
 Once the ZIP and local dependencies are in place, you can build and run Shiki programs offline without an internet connection or a Rust toolchain (`rustc`, `cargo`, `rustup`). This covers Native, JIT (run only), WASI, WasmGC and JS. The release includes extended standard library providers and typed Serde for Native and WASI. Native linking needs a C toolchain and system SDK. Install Wasmtime 51 for `shiki run --target wasm` and Node.js 24+ for JS and WasmGC.
 
@@ -69,18 +69,17 @@ Browse the [standard library reference](https://ks250206.github.io/shiki-lang/re
 
 ## Try Shiki
 
-For everyday use, install the prebuilt Stage 2 CLI for Linux x86-64 / arm64 (`aarch64-unknown-linux-gnu`), macOS (Apple Silicon), or Windows x64 without `sudo` or Administrator privileges. You can install via Homebrew or the official installers (which verify the archive's SHA-256 checksum against `SHA256SUMS.txt` and validate archive entries before extracting, then atomically swap into the user-local directory: `~/.local/share/shiki` on Linux/macOS, `%LOCALAPPDATA%\Shiki\toolchain` on Windows):
+For everyday use, install the prebuilt Stage 2 CLI for Linux x86-64 / arm64 (`aarch64-unknown-linux-gnu`, distributed via tagged GitHub Releases), macOS (Apple Silicon), or Windows x64 without `sudo` or Administrator privileges. Both official installers verify the archive's SHA-256 checksum against `SHA256SUMS.txt` and validate archive entries before extracting, then atomically swap into the user-local directory (`~/.local/share/shiki` on Linux/macOS, `%LOCALAPPDATA%\Shiki\toolchain` on Windows):
 
 ~~~sh
-# Homebrew (macOS Apple Silicon / Linux x86-64 & arm64)
-brew install ks250206/tap/shiki
-
 # Linux (x86-64 / arm64) / macOS (Apple Silicon)
 curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
 
 # Pin a published release tag (replace vX.Y.Z) and verify GitHub Artifact Attestation (requires `gh`)
 curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version vX.Y.Z --verify-attestation
 ~~~
+
+> **Homebrew (pending initial tap provisioning):** Once the `ks250206/homebrew-tap` repository is provisioned and the first tagged release publishes to it, macOS (Apple Silicon) and Linux (x86-64 / arm64) users will also be able to install via `brew install ks250206/tap/shiki`. Use `install.sh` or [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) in the meantime.
 
 ~~~powershell
 # Windows (x64, PowerShell)

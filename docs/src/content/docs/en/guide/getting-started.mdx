@@ -13,20 +13,11 @@ This guide walks through installing Shiki, creating a project, managing dependen
 
 <Steps>
 
-1. **Install the Shiki CLI (recommended: Homebrew / official installer / `setup-shiki` / GitHub Releases)**
+1. **Install the Shiki CLI (recommended: official installer / `setup-shiki` / GitHub Releases)**
 
-   Official release binaries target Linux x86-64 (`x86_64-unknown-linux-gnu`), Linux arm64 (`aarch64-unknown-linux-gnu`), macOS Apple Silicon (`aarch64-apple-darwin`), and Windows x64 (`x86_64-pc-windows-msvc`). The official installers (`install.sh` / `install.ps1`) require no `sudo` or Administrator privileges, verify the archive's SHA-256 digest against `SHA256SUMS.txt` before extracting (fail-closed), and atomically swap the bundle into a user-local directory.
+   Tagged GitHub Releases (`v*.*.*`) publish prebuilt Stage 2 binaries for all 4 native targets: Linux x86-64 (`x86_64-unknown-linux-gnu`), Linux arm64 (`aarch64-unknown-linux-gnu`), macOS Apple Silicon (`aarch64-apple-darwin`), and Windows x64 (`x86_64-pc-windows-msvc`). Note that the rolling GitHub Pages preview channel covers 3 targets (Linux x86-64, macOS arm64, Windows x64), while **Linux arm64 (`aarch64-unknown-linux-gnu`) is distributed via tagged GitHub Releases (`v*.*.*`)**. The official installers (`install.sh` / `install.ps1`) require no `sudo` or Administrator privileges, verify the archive's SHA-256 digest against `SHA256SUMS.txt` before extracting (fail-closed), and atomically swap the bundle into a user-local directory.
 
    <Tabs>
-     <TabItem label="Homebrew (macOS / Linux)">
-       ```sh
-       # macOS (Apple Silicon) and Linux (x86-64 / arm64)
-       brew install ks250206/tap/shiki
-
-       # Upgrade to the latest tagged release
-       brew upgrade shiki
-       ```
-     </TabItem>
      <TabItem label="Linux / macOS (install.sh)">
        ```sh
        # Install the latest release for Linux (x86-64 / arm64) or macOS (Apple Silicon)
@@ -73,6 +64,19 @@ This guide walks through installing Shiki, creating a project, managing dependen
              - run: shiki fmt --check .
              - run: shiki check
              - run: shiki test
+       ```
+     </TabItem>
+     <TabItem label="Homebrew (pending tap setup)">
+       <Aside type="note" title="Pending initial Homebrew tap provisioning">
+         Homebrew installation will become available once the maintainer provisions the `ks250206/homebrew-tap` repository and `HOMEBREW_TAP_TOKEN` secret and publishes a tagged release to it. Use `install.sh` or [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) in the meantime (see [Try the development CLI](../rc/) for maintainer tap setup details).
+       </Aside>
+
+       ```sh
+       # Available once ks250206/homebrew-tap is provisioned and populated (macOS Apple Silicon / Linux x86-64 & arm64)
+       brew install ks250206/tap/shiki
+
+       # Upgrade to the latest tagged release
+       brew upgrade shiki
        ```
      </TabItem>
      <TabItem label="Manual archive">
