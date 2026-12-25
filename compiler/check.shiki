@@ -442,3 +442,16 @@ fn the_escape_check_covers_the_program_and_not_the_prelude() {
     assert prepare([("@", source + entry.1), prelude]).unwrap_err().code == "SHK-T016"
   }
 }
+
+// A shared handle outlives the scope that uses it (ADR 0252), so its value
+// escapes unless what it holds can borrow.
+@test
+fn shared_handles_of_a_local_record_escape() {
+  let field = fn(ty: String) { "struct R { h: " + ty + " }\nfn take(local r: R) -> " + ty + " { r.h }\nfn main() {}\n" }
+  for ty in ["Cell[Array[String]]", "Channel[String]", "Mutex[Int]", "Atomic", "Atomic[Int]", "Soa[P]"] {
+    assert check_package([("@", "struct P { x: Int }\n" + field(ty))]).is_ok()
+  }
+  for ty in ["Mutex", "fn() -> Int"] {
+    assert check_package([("@", field(ty))]).unwrap_err().code == "SHK-T016"
+  }
+}
