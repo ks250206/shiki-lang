@@ -188,7 +188,7 @@ impl Lock {
             "metadata":{"component":root},"components":components,"dependencies":edges})
     }
 
-    fn check_update(&self, next: &Self, path: &Path) -> Result<()> {
+    fn check_update(&self, next: &Self, path: &Path, json: bool) -> Result<()> {
         for pin in next.packages.iter().skip(1) {
             let mut added = pin.effects.clone();
             if pin.source == "git" {
@@ -238,7 +238,7 @@ impl Lock {
                     added.retain(|e| !old.effects.contains(e));
                 }
             }
-            if !added.is_empty() {
+            if !json && !added.is_empty() {
                 eprintln!(
                     "warning: {} {} declares additional effects: {added:?}",
                     pin.name, pin.version
@@ -405,7 +405,7 @@ impl<'a> Graph<'a> {
             }
         }
 
-        let mut best: Option<(Version, String)> = None;
+        let mut best: Option<(Version, String, PathBuf, String)> = None;
         let mut entries = 0usize;
         for entry in fs::read_dir(&cache).map_err(|e| error(&cache, e))? {
             entries += 1;
@@ -444,22 +444,25 @@ impl<'a> Graph<'a> {
             if bundle.encode(&path).ok().as_deref() != Some(bytes.as_slice()) {
                 continue;
             }
-            let Ok((doc, _)) = bundle::registry_manifest(&bundle.manifest, &path) else {
+            let Ok(doc) = bundle.manifest.parse::<DocumentMut>() else {
                 continue;
             };
-            let pkg = &doc["package"];
-            if pkg["name"].as_str() != Some(name) {
+            let Some(pkg) = doc.get("package").and_then(|item| item.as_table_like()) else {
+                continue;
+            };
+            if pkg.get("name").and_then(|v| v.as_str()) != Some(name) {
                 continue;
             }
-            let Some(ver) = pkg["version"]
-                .as_str()
+            let Some(ver) = pkg
+                .get("version")
+                .and_then(|v| v.as_str())
                 .and_then(|s| Version::parse(s).ok())
                 .filter(|v| v.build.is_empty() && req.matches(v))
             else {
                 continue;
             };
             match &best {
-                Some((best_ver, best_hash)) if *best_ver == ver && *best_hash != hash => {
+                Some((best_ver, best_hash, _, _)) if *best_ver == ver && *best_hash != hash => {
                     return Err(error(
                         &cache,
                         format!(
@@ -467,14 +470,18 @@ impl<'a> Graph<'a> {
                         ),
                     ));
                 }
-                Some((best_ver, _)) if ver <= *best_ver => {}
-                _ => best = Some((ver, hash)),
+                Some((best_ver, _, _, _)) if ver <= *best_ver => {}
+                _ => best = Some((ver, hash, path, bundle.manifest)),
             }
         }
 
-        let Some((ver, hash)) = best else {
+        let Some((ver, hash, path, manifest)) = best else {
             return Err(missing());
         };
+        // Validate the highest matching candidate's manifest (including mandatory
+        // `[package].shiki` toolchain requirements) after SemVer selection so
+        // incompatibilities are surfaced rather than skipped or masked by older versions.
+        bundle::registry_manifest(&manifest, &path)?;
         self.cached_registry_hashes
             .insert((name.to_owned(), ver.clone()), hash);
         Ok((ver, None))
@@ -1201,7 +1208,7 @@ pub(super) fn prepare_add_git(
         };
 
     if can_lock && let Some(old) = &previous {
-        old.check_update(&graph.next, &lock_path)?;
+        old.check_update(&graph.next, &lock_path, options.json)?;
     }
 
     let added_id = *graph.packages[0]
@@ -1271,7 +1278,7 @@ impl Relock {
             Err(e) => return Err(e),
         }
         if !options.is_read_only() {
-            previous.check_update(&graph.next, &path)?;
+            previous.check_update(&graph.next, &path, options.json)?;
         }
         let next = graph.next;
         let packages = graph.packages;
@@ -1571,7 +1578,7 @@ fn resolve_root(
     let entry = resolve_entry(&graph.packages[0].src, entry_override)?;
     if updating {
         if let Some(old) = &previous {
-            old.check_update(&graph.next, &path)?;
+            old.check_update(&graph.next, &path, options.json)?;
         }
         graph.next.write(&path)?;
         println!("{}", path.display());
@@ -1884,5 +1891,149 @@ mod tests {
             fs::metadata(&lock_path).unwrap().modified().unwrap(),
             old_mtime
         );
+    }
+
+    fn write_cached_bundle(
+        cache_dir: &Path,
+        staging_root: &Path,
+        name: &str,
+        version: &str,
+        shiki_req: Option<&str>,
+        body: &str,
+    ) -> PathBuf {
+        let pkg_dir = staging_root.join(format!("{name}-{version}"));
+        fs::create_dir_all(pkg_dir.join("src")).unwrap();
+        let shiki_line = shiki_req
+            .map(|req| format!("shiki = \"{req}\"\n"))
+            .unwrap_or_default();
+        let manifest = format!(
+            "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2026\"\n{shiki_line}"
+        );
+        fs::write(pkg_dir.join(MANIFEST), &manifest).unwrap();
+        fs::write(pkg_dir.join("src/lib.shiki"), body).unwrap();
+        let bundle = Bundle::local(&pkg_dir, manifest).unwrap();
+        let bytes = bundle.encode(&pkg_dir.join(MANIFEST)).unwrap();
+        let hash = digest(&bytes);
+        fs::create_dir_all(cache_dir).unwrap();
+        let dest = cache_dir.join(format!("{hash}.json"));
+        fs::write(&dest, bytes).unwrap();
+        dest
+    }
+
+    #[test]
+    fn open_readonly_surfaces_mandatory_shiki_version_error_for_single_cached_dep_without_lockfile()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_pkg(
+            &root.join("app"),
+            "app",
+            "math = \"^1.0\"\n",
+            false,
+            "import math\nfn main() { let _ = math.double(2) }\n",
+        );
+        let app = root.join("app");
+        let cache = app.join(".shiki/cache");
+        write_cached_bundle(
+            &cache,
+            &root.join("stage"),
+            "math",
+            "1.0.0",
+            Some(">=99.0"),
+            "pub fn double(n: Int) -> Int { n * 2 }\n",
+        );
+
+        let err = open_readonly(Some(&app)).err().unwrap();
+        assert!(
+            err.mandatory,
+            "expected mandatory error, got: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("requires Shiki >=99.0"),
+            "expected mandatory toolchain requirement error, got: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("not cached locally"),
+            "must not mask mandatory manifest error as cache miss: {}",
+            err.message
+        );
+        assert!(!app.join("shiki.lock").exists());
+    }
+
+    #[test]
+    fn open_readonly_surfaces_mandatory_shiki_version_error_for_highest_matching_cached_dep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_pkg(
+            &root.join("app"),
+            "app",
+            "math = \"^1.0\"\n",
+            false,
+            "import math\nfn main() { let _ = math.double(2) }\n",
+        );
+        let app = root.join("app");
+        let cache = app.join(".shiki/cache");
+        let stage = root.join("stage");
+
+        // Older compatible matching version (1.0.0)
+        write_cached_bundle(
+            &cache,
+            &stage,
+            "math",
+            "1.0.0",
+            None,
+            "pub fn double(n: Int) -> Int { n * 2 }\n",
+        );
+        // Newer matching incompatible version (1.2.0 requiring Shiki >=99.0)
+        let newer_path = write_cached_bundle(
+            &cache,
+            &stage,
+            "math",
+            "1.2.0",
+            Some(">=99.0"),
+            "pub fn double(n: Int) -> Int { n * 2 }\n",
+        );
+        // Unrelated package & non-matching major version (both incompatible) + corrupt cache file
+        write_cached_bundle(
+            &cache,
+            &stage,
+            "other",
+            "2.0.0",
+            Some(">=99.0"),
+            "pub fn nope() -> Int { 1 }\n",
+        );
+        write_cached_bundle(
+            &cache,
+            &stage,
+            "math",
+            "2.0.0",
+            Some(">=99.0"),
+            "pub fn double(n: Int) -> Int { n * 2 }\n",
+        );
+        fs::write(cache.join(format!("{}.json", "a".repeat(64))), b"not json").unwrap();
+
+        // Must surface the mandatory toolchain error for highest matching candidate 1.2.0
+        // instead of silently falling back to 1.0.0.
+        let err = open_readonly(Some(&app)).err().unwrap();
+        assert!(
+            err.mandatory,
+            "expected mandatory error, got: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("requires Shiki >=99.0"),
+            "expected mandatory toolchain requirement error for 1.2.0, got: {}",
+            err.message
+        );
+        assert!(!app.join("shiki.lock").exists());
+
+        // Removing the incompatible 1.2.0 bundle leaves only compatible 1.0.0 matching `^1.0`;
+        // unrelated/non-matching incompatible entries and corrupt cache files are skipped cleanly.
+        fs::remove_file(newer_path).unwrap();
+        let project = open_readonly(Some(&app)).unwrap();
+        assert_eq!(project.packages.len(), 2);
+        assert!(!app.join("shiki.lock").exists());
     }
 }

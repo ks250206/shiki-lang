@@ -178,7 +178,7 @@ enum ComponentCheck {
 
 /// Pre-scan argv to determine whether the caller asked for JSON output so even
 /// usage errors (exit code 2) emit valid structured JSON without plain text.
-fn wants_json(args: &[String]) -> bool {
+pub(crate) fn wants_json(args: &[String]) -> bool {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--format=json" {
@@ -189,6 +189,10 @@ fn wants_json(args: &[String]) -> bool {
         }
     }
     false
+}
+
+pub(crate) fn usage_error(message: &str, json_mode: bool) -> ExitCode {
+    cache_usage_error(message, json_mode)
 }
 
 fn cache_usage_error(message: &str, json_mode: bool) -> ExitCode {

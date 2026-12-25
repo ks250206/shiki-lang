@@ -917,6 +917,10 @@ fn cache_help_and_usage_errors_return_expected_exit_codes() {
         &["cache", "clean", "extra"][..],
         &["cache", "clean", "--format", "xml"][..],
         &["cache", "clean", "--deps", "--deps"][..],
+        &["cache", "--workspace"][..],
+        &["cache", "info", "--workspace"][..],
+        &["cache", "clean", "-p", "foo"][..],
+        &["cache", "clean", "--package=foo"][..],
     ] {
         let out = shiki_with_cache(tmp.path(), &cache, args);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
@@ -945,6 +949,12 @@ fn cache_help_and_usage_errors_return_expected_exit_codes() {
         &["cache", "clean", "--format=json", "--deps", "--deps"][..],
         &["cache", "clean", "--format", "json", "--format", "json"][..],
         &["cache", "clean", "--format", "json", "extra"][..],
+        &["cache", "--workspace", "--format", "json"][..],
+        &["cache", "info", "--workspace", "--format", "json"][..],
+        &["cache", "info", "--format=json", "--workspace"][..],
+        &["cache", "clean", "-p", "foo", "--format", "json"][..],
+        &["cache", "clean", "--format=json", "-p=foo"][..],
+        &["cache", "clean", "--package", "foo", "--format", "json"][..],
     ] {
         let out = shiki_with_cache(tmp.path(), &cache, args);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");

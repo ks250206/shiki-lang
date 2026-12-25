@@ -1841,3 +1841,69 @@ sys.exit(2)
             .is_empty()
     );
 }
+
+#[test]
+fn workspace_check_json_suppresses_additional_effect_warning_on_path_dep_refresh() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("shiki.toml"),
+        "[workspace]\nmembers = [\"lib-a\", \"app-b\"]\n",
+    )
+    .unwrap();
+
+    create_lib_member(
+        &ws,
+        "lib-a",
+        "lib-a",
+        "",
+        "pub fn greet() -> Int {\n  42\n}\n",
+    );
+    create_app_member(
+        &ws,
+        "app-b",
+        "app-b",
+        "\n[dependencies]\nlib_a = { path = \"../lib-a\" }\n",
+        "import lib_a\n\nfn main() effects { Console } {\n  let _ = lib_a.greet()\n}\n",
+    );
+
+    // Pin initial lockfile where `lib-a` is pure (no declared effects).
+    let lock_out = shiki(&ws.join("app-b"), &["lock"]);
+    assert!(lock_out.status.success(), "{}", text(&lock_out.stderr));
+    let initial_lock = fs::read_to_string(ws.join("app-b/shiki.lock")).unwrap();
+    assert!(!initial_lock.contains("Console"), "{initial_lock}");
+
+    // Give `lib-a` a new `Console` effect so refreshing `app-b/shiki.lock` triggers
+    // `check_update`'s additional-effects check.
+    fs::write(
+        ws.join("lib-a/src/lib.shiki"),
+        "pub fn greet() -> Int effects { Console } {\n  println(\"hi\")\n  42\n}\n",
+    )
+    .unwrap();
+
+    // `shiki check --workspace --format json` must emit a single valid JSON document on
+    // stdout and keep stderr completely empty (no plain-text additional-effect warning
+    // or lock-refresh note).
+    let out = shiki(&ws, &["check", "--workspace", "--format", "json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        out.stderr.is_empty(),
+        "check --workspace --format json stderr must be empty even when a path dep gains an effect, got: {}",
+        text(&out.stderr)
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout must be a single valid JSON document ({e}): {}",
+            text(&out.stdout)
+        )
+    });
+    assert_eq!(val["command"], "check");
+    assert_eq!(val["workspace"], true);
+    assert_eq!(val["status"], "ok");
+    assert_eq!(val["members"].as_array().unwrap().len(), 2);
+
+    // Confirm the lockfile actually refreshed with the newly gained effect.
+    let updated_lock = fs::read_to_string(ws.join("app-b/shiki.lock")).unwrap();
+    assert!(updated_lock.contains("Console"), "{updated_lock}");
+}

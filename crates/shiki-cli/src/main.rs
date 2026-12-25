@@ -574,10 +574,11 @@ fn reject_unsupported_workspace_flags(argv: &[String]) -> Option<ExitCode> {
             || arg.starts_with("-p=")
             || (cmd != "add" && (arg == "--package" || arg.starts_with("--package=")));
         if is_ws_flag {
-            return Some(usage_error_maybe_json(
-                "--workspace and -p/--package are supported by fmt, check, lint, test, doc, and build",
-                json,
-            ));
+            let msg = "--workspace and -p/--package are supported by fmt, check, lint, test, doc, and build";
+            if cmd == "cache" {
+                return Some(cache::usage_error(msg, cache::wants_json(before_sep)));
+            }
+            return Some(usage_error_maybe_json(msg, json));
         }
         if shiki_compiler::incremental::takes_value(arg) && !arg.contains('=') {
             i += 2;
