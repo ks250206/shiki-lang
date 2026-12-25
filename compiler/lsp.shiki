@@ -215,7 +215,7 @@ async fn publish(docs: Map[String, String], versions: Map[String, Int], previous
     if !messages.contains_key(path) { messages = messages.insert(path, []) }
     let pkg = match await cli.overlay(path, docs) {
       Ok(p) => p,
-      Err(_) => cli.Package { host_syntax: false, trace_files: [], parsed: Map.new(), cache: false, files: [(path, source)], sources: [("@", source)] },
+      Err(_) => cli.Package { host_syntax: false, stage2_reason: "", has_dynamic: false, trace_files: [], parsed: Map.new(), cache: false, files: [(path, source)], sources: [("@", source)] },
     }
     let mut broken = false
     for (file, body) in pkg.files {

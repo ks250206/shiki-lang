@@ -224,37 +224,8 @@ pub fn large_wasi_body(program: &shiki_syntax::Program) -> Option<shiki_syntax::
     program.functions.iter().find(large).map(|f| f.name.span)
 }
 
-// Only Stage 2 knows element updates of a Map (ADR 0355). Whether a place
-// names a Map needs types, so ask it about any indexed place. The source need
-// not mention the type: `xs.iter().counts()` makes a Map.
-fn updates_maps(text: &str, program: &shiki_syntax::Program) -> bool {
-    use shiki_syntax::{ExprKind, Place, Statement};
-    // The other names are helpers of the host. Only Stage 2 rewrites use them.
-    if ["update_or", "__key", "__value", "__entry", "__seed"]
-        .iter()
-        .any(|s| text.contains(s))
-    {
-        return true;
-    }
-    let indexed = |e: &shiki_syntax::Expr| {
-        matches!(&e.kind, ExprKind::Block(statements, _) if statements.iter().any(|s| {
-            matches!(s, Statement::Assign(_, path, ..)
-                if path.iter().any(|p| matches!(p, Place::Index(_))))
-        }))
-    };
-    let defaults =
-        |t: &'_ shiki_syntax::Trait| t.defaults.iter().any(|f| f.body.any(&mut |e| indexed(e)));
-    program
-        .functions
-        .iter()
-        .chain(program.impls.iter().flat_map(|i| &i.methods))
-        .any(|f| f.body.any(&mut |e| indexed(e)))
-        || program
-            .traits
-            .iter()
-            .chain(&program.templates)
-            .any(defaults)
-}
+// Move `updates_maps` to `crate::stage2_detect` so lexical/syntactic detection
+// is centralized and never uses raw substring checks like `text.contains("dyn")`.
 
 fn stage0_requested(args: impl Iterator<Item = String>) -> bool {
     let mut args = args.take_while(|s| s != "--");
@@ -271,6 +242,11 @@ pub fn primary() -> &'static str {
     } else {
         "stage0"
     }
+}
+
+#[cfg(shiki_embedded_stage2)]
+pub fn embedded_entry(args: Vec<String>) -> Option<u8> {
+    embedded(args)
 }
 
 #[cfg(shiki_embedded_stage2)]
@@ -310,6 +286,18 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
             let mut cmd = std::process::Command::new(binary);
             if shiki_compiler::incremental::disabled() {
                 cmd.env("SHIKI_NO_CACHE", "1");
+            }
+            let (graph_offline, graph_registry) =
+                shiki_compiler::compiler_host::stage2_graph_options();
+            if graph_offline {
+                cmd.env("SHIKI_STAGE2_OFFLINE", "1");
+            } else {
+                cmd.env_remove("SHIKI_STAGE2_OFFLINE");
+            }
+            if let Some(reg) = graph_registry {
+                cmd.env("SHIKI_STAGE2_REGISTRY", reg);
+            } else {
+                cmd.env_remove("SHIKI_STAGE2_REGISTRY");
             }
             let status = cmd
                 .args(args)
@@ -354,25 +342,7 @@ pub fn format_host(source: &str) -> Option<String> {
     (result == Some(ExitCode::SUCCESS) && !text.is_empty()).then_some(text)
 }
 
-// Run the same Stage 2 source passes for commands owned by the host.
-// Never reuse a prior request: an imported default can change even when
-// the caller's bytes (the translation lookup key) have not.
-pub fn prepare_host(
-    files: &[(String, String)],
-    extra: &[String],
-) -> shiki_syntax::Fallible<Vec<shiki_syntax::Diagnostic>> {
-    use shiki_compiler::compiler_host;
-    use shiki_syntax::{Diagnostic, Span};
-    let needed = primary() == "stage2"
-        && files.iter().any(|(_, s)| {
-            s.contains("f\"")
-                || s.contains("dyn")
-                || shiki_syntax::parse_syntax(s).map_or(true, |p| updates_maps(s, &p))
-        });
-    if !needed {
-        compiler_host::begin_preparation(Vec::new());
-        return Ok(Vec::new());
-    }
+fn build_preparation_input(files: &[(String, String)], extra: &[String]) -> Vec<String> {
     let mut input: Vec<_> = files
         .iter()
         .flat_map(|(key, text)| [key.clone(), text.clone()])
@@ -380,7 +350,7 @@ pub fn prepare_host(
     // Like the directory driver, import otherwise unreachable package
     // modules through a virtual root. Visit the real entry first, keeping
     // the host's file order and every byte of the original documents.
-    if !extra.is_empty() {
+    if !extra.is_empty() && !files.is_empty() {
         let source = &files[0].1;
         let tokens = shiki_syntax::lex_recovering(source).0;
         let mut words = tokens
@@ -407,6 +377,82 @@ pub fn prepare_host(
         input[0] = entry;
         input.splice(..0, ["@".into(), root]);
     }
+    input
+}
+
+/// Authoritative Stage B `requires_stage2` query over an in-memory package
+/// snapshot (imports, dependencies, macro expansions and generated
+/// declarations, ADR 0389). Skips invoking Stage 2 when Stage A detects no
+/// candidate or dynamic declaration.
+pub fn requires_stage2_query(files: &[(String, String)], extra: &[String]) -> Option<String> {
+    use shiki_compiler::compiler_host;
+    if primary() != "stage2" || !crate::stage2_detect::stage_a_package_candidate(files) {
+        return None;
+    }
+    let input = build_preparation_input(files, extra);
+    compiler_host::begin_preparation(input);
+    let result = invoke(vec!["requires-stage2".into()]);
+    let reason = compiler_host::finish_preparation();
+    if result == Some(ExitCode::SUCCESS) {
+        (!reason.is_empty()).then_some(reason)
+    } else {
+        files
+            .iter()
+            .find_map(|(_, s)| crate::stage2_detect::stage_a_requires_stage2_source(s))
+            .map(str::to_owned)
+    }
+}
+
+/// Guard unmigrated or host-only commands (`lint`, `doc`, `debug`, `profile`,
+/// `fuzz`, `mcp`, `inspect`, `patch`, `--watch`, `--all`, etc.) so a
+/// `requires_stage2` package never falls through to the legacy Stage 0 checker.
+pub fn guard_unmigrated_sources(
+    cmd: &str,
+    files: &[(String, String)],
+    extra: &[String],
+) -> shiki_syntax::Fallible<()> {
+    use shiki_syntax::{Diagnostic, Span};
+    if primary() == "stage2" {
+        if let Some(reason) = requires_stage2_query(files, extra) {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                format!("`shiki {cmd}` does not support packages requiring Stage 2 ({reason}) yet"),
+            ));
+        }
+    } else if let Some(reason) = files
+        .iter()
+        .find_map(|(_, s)| crate::stage2_detect::stage0_only_reason(s))
+    {
+        return Err(Diagnostic::new(
+            "SHK-B002",
+            Span::default(),
+            format!(
+                "this package uses Stage 2 syntax ({reason}), which requires the distributed Shiki CLI built with Stage 2 (not a Stage 0-only build)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+// Run the same Stage 2 source passes for commands owned by the host.
+// Never reuse a prior request: an imported default can change even when
+// the caller's bytes (the translation lookup key) have not.
+pub fn prepare_host(
+    files: &[(String, String)],
+    extra: &[String],
+) -> shiki_syntax::Fallible<Vec<shiki_syntax::Diagnostic>> {
+    use shiki_compiler::compiler_host;
+    use shiki_syntax::{Diagnostic, Span};
+    let needed = primary() == "stage2"
+        && files
+            .iter()
+            .any(|(_, s)| crate::stage2_detect::needs_host_preparation(s));
+    if !needed {
+        compiler_host::begin_preparation(Vec::new());
+        return Ok(Vec::new());
+    }
+    let input = build_preparation_input(files, extra);
     compiler_host::begin_preparation(input);
     let result = invoke(vec!["prepare-host".into()]);
     let messages = compiler_host::finish_preparation();
@@ -628,6 +674,8 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     let flags = args.split(|s| s == "--").next()?;
     let webgpu = flags.iter().any(|s| s == "--webgpu");
     if primary() != "stage2" {
+        let json = flags.windows(2).any(|a| a == ["--format", "json"])
+            || flags.iter().any(|a| a == "--format=json");
         if webgpu && matches!(args.first()?.as_str(), "run" | "build") {
             return Some(crate::report(
                 "webgpu",
@@ -637,10 +685,112 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
                     shiki_syntax::Span::default(),
                     "--webgpu requires a Stage 2 compiler. For CPU execution omit --webgpu or use --target interpreter.",
                 ),
-                flags.windows(2).any(|a| a == ["--format", "json"]),
+                json,
             ));
         }
+        if matches!(args.first()?.as_str(), "module-info" | "analysis") {
+            return Some(crate::report(
+                &args[0],
+                "",
+                shiki_syntax::Diagnostic::new(
+                    "SHK-B002",
+                    shiki_syntax::Span::default(),
+                    format!(
+                        "`shiki {}` requires the distributed Shiki CLI built with Stage 2 (not a Stage 0-only build)",
+                        args[0]
+                    ),
+                ),
+                json,
+            ));
+        }
+        if matches!(
+            args.first()?.as_str(),
+            "run"
+                | "build"
+                | "check"
+                | "test"
+                | "bench"
+                | "prove"
+                | "lint"
+                | "doc"
+                | "debug"
+                | "profile"
+                | "fuzz"
+                | "inspect"
+                | "patch"
+        ) {
+            let mut iter = flags.iter().skip(1);
+            let mut entry: Option<&str> = None;
+            while let Some(arg) = iter.next() {
+                if takes_value(arg) {
+                    iter.next();
+                } else if !arg.starts_with('-') && entry.is_none() {
+                    entry = Some(arg.as_str());
+                }
+            }
+            let entry = entry.unwrap_or_else(|| {
+                if Path::new("shiki.toml").exists() {
+                    "."
+                } else {
+                    "main.shiki"
+                }
+            });
+            if let Some((file, reason)) = crate::stage2_detect::stage0_only_reason_for_path(
+                Path::new(entry),
+                matches!(args.first()?.as_str(), "check" | "test"),
+            ) {
+                return Some(crate::report(
+                    &file.display().to_string(),
+                    "",
+                    shiki_syntax::Diagnostic::new(
+                        "SHK-B002",
+                        shiki_syntax::Span::default(),
+                        format!(
+                            "this package uses Stage 2 syntax ({reason}), which requires the distributed Shiki CLI built with Stage 2 (not a Stage 0-only build)"
+                        ),
+                    ),
+                    json,
+                ));
+            }
+        }
         return None;
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("module-info" | "analysis")
+    ) {
+        #[cfg(shiki_embedded_stage2)]
+        if let Some(marker) = env::var_os("SHIKI_STAGE2_HANDOFF")
+            && env::var_os("SHIKI_STAGE2_BIN").is_none()
+        {
+            let marker = Path::new(&marker);
+            let inputs_path = marker.with_extension("inputs");
+            let input: Vec<String> = if inputs_path.is_file() {
+                match std::fs::read(&inputs_path)
+                    .and_then(|b| serde_json::from_slice(&b).map_err(std::io::Error::other))
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("invalid Stage 2 query inputs: {e}");
+                        return Some(ExitCode::FAILURE);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            shiki_compiler::compiler_host::begin_preparation(input);
+            let status = embedded(args.to_vec()).unwrap_or(1);
+            let out = shiki_compiler::compiler_host::finish_preparation();
+            if status == 0
+                && !out.is_empty()
+                && let Err(e) = std::fs::write(marker.with_extension("diagnostics"), out)
+            {
+                eprintln!("cannot write Stage 2 query diagnostics: {e}");
+                return Some(ExitCode::FAILURE);
+            }
+            return Some(ExitCode::from(status));
+        }
+        return invoke(args.to_vec());
     }
     #[cfg(shiki_embedded_stage2)]
     if args.first().is_some_and(|s| is_internal_stage2_command(s)) {
@@ -772,15 +922,24 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         }
         return result;
     }
+    let graph_offline = flags.iter().any(|s| s == "--offline");
+    let graph_registry = flags
+        .windows(2)
+        .find(|a| a[0] == "--registry")
+        .map(|a| std::path::PathBuf::from(&a[1]));
+    shiki_compiler::compiler_host::set_stage2_graph_options(graph_offline, graph_registry);
     shiki_compiler::compiler_host::set_stage2_stale_wasm(
         stale_wasm_build_target(args, !preflight).map(|(dest, _)| dest),
     );
     let result = invoke(request);
     shiki_compiler::compiler_host::set_stage2_stale_wasm(None);
+    shiki_compiler::compiler_host::set_stage2_graph_options(false, None);
     if preflight {
-        // The check is not an attempt to build. The host starts afresh.
-        crate::pipeline::route::discard();
         let failed = result.filter(|code| *code != ExitCode::SUCCESS);
+        if failed.is_none() {
+            // The check is not an attempt to build. The host starts afresh.
+            crate::pipeline::route::discard();
+        }
         if let Some(code) = failed
             && code != ExitCode::from(2)
         {
@@ -815,7 +974,13 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     let mut entry = None;
     let mut json = false;
     let mut policy = false;
+    let mut timeout = false;
     let mut native_options = false;
+    let mut test_host_flags: Vec<String> = Vec::new();
+    let mut host_reasons: Vec<String> = Vec::new();
+    if host {
+        host_reasons.push("legacy fallback".into());
+    }
     let (mut wit, mut world) = (0, 0);
     let routed = matches!(cmd, "run" | "build");
     let mut iter = flags.iter();
@@ -840,17 +1005,32 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             }
             "--target" => target = Some(value),
             "--format" => json = value == "json",
-            "--no-dbg" | "--locked" | "--sourcemap" | "-o" | "--filter" | "--timeout-ms"
-            | "--cc" | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix"
-            | "--iterations" | "--warmup" | "--baseline" => (),
+            "--timeout-ms" => timeout = true,
+            "--no-dbg" | "--locked" | "--sourcemap" | "-o" | "--filter" | "--cc"
+            | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix" | "--iterations"
+            | "--warmup" | "--baseline" => (),
             "--suite" | "--all" | "--watch" | "--workspace" | "-p" | "--package" => return None,
             // Stage 2 compiles for both auto and core. Commands without a
             // pipeline still need the host's usage error.
             "--pipeline" if routed => (),
             "--pipeline" | "--release" | "--explain" => native_options = true,
-            "--offline" | "-u" | "--update-snapshots" | "--no-capture" | "--failed"
-            | "--proof-terms" | "--emit-lean" | "--emit-certificate" => host = true,
-            s if takes_value(s) => host = true,
+            "--offline" if cmd == "check" => (),
+            "--registry" if cmd == "check" => (),
+            "--offline" | "-u" | "--update-snapshots" | "--no-capture" | "--failed" => {
+                host = true;
+                if cmd == "test" {
+                    test_host_flags.push(flag.clone());
+                } else if flag == "--offline" {
+                    host_reasons.push("--offline".into());
+                }
+            }
+            "--proof-terms" | "--emit-lean" | "--emit-certificate" => host = true,
+            s if takes_value(s) => {
+                host = true;
+                if cmd == "test" {
+                    test_host_flags.push(s.to_owned());
+                }
+            }
             s if s.starts_with('-') => return None,
             s if entry.is_none() => entry = Some(s),
             _ => return None,
@@ -868,11 +1048,28 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         target = Some("wasm");
     }
     let native_build = cmd == "build" && target == Some("native");
+    if pipeline == Requested::Legacy && !native_build {
+        host_reasons.push("--pipeline legacy".into());
+    }
     host |= (native_options || pipeline == Requested::Legacy) && !native_build;
-    host |= policy
+    let host_policy = policy
         && !(matches!(target, Some("wasm" | "wasip2"))
             || wit > 0
             || matches!(cmd, "run" | "build") && target == Some("native"));
+    if host_policy {
+        host_reasons.push("--policy".into());
+    }
+    host |= host_policy;
+    if cmd == "run" && timeout && target != Some("wasip2") {
+        host = true;
+        host_reasons.push("--timeout-ms".into());
+    }
+    if cmd == "test"
+        && let Some(t) = target
+    {
+        test_host_flags.push(format!("--target {t}"));
+    }
+    let default_run = cmd == "run" && matches!(target, None | Some("interpreter")) && !host;
     // The distributed run command defaults to the interpreter.
     host |= matches!((cmd, target), ("run", None) | ("test", Some(_)))
         || !(cmd == "build" && matches!(target, Some("wit" | "component" | "browser")))
@@ -914,6 +1111,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             && flags.len() == args.len() - 1
             && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 50_000)
             && let Ok(text) = std::fs::read_to_string(path)
+            && !crate::stage2_detect::needs_stage2_frontend(&text)
             && let Ok(program) = shiki_syntax::parse_syntax(&text)
             && let Some(span) = large_wasi_body(&program)
         {
@@ -940,42 +1138,93 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             && Path::new(path).is_file()
         {
             let source = std::fs::read_to_string(path).unwrap_or_default();
-            let imports = crate::imports::parse_imports(&source).unwrap_or_default();
-            // Keep parallel programs on the embedded compiler's Core route.
-            // This is only a routing hint. Both checkers resolve the receiver.
-            if !source.contains("par_")
-                && !source.contains("Parallel")
-                && (target == Some("js")
-                    || !imports
-                        .iter()
-                        .any(|i| shiki_compiler::compiler_host::provider_source(&i.path).is_some()))
-            {
-                host = true;
+            if !crate::stage2_detect::needs_stage2_frontend(&source) {
+                let imports = crate::imports::parse_imports(&source).unwrap_or_default();
+                // Keep parallel programs on the embedded compiler's Core route.
+                // This is only a routing hint. Both checkers resolve the receiver.
+                if !source.contains("par_")
+                    && !source.contains("Parallel")
+                    && (target == Some("js")
+                        || !imports.iter().any(|i| {
+                            shiki_compiler::compiler_host::provider_source(&i.path).is_some()
+                        }))
+                {
+                    host = true;
+                }
             }
         }
         // Keep Phase 7's fast path for ordinary, standalone Stage 0 input.
-        // Any import can supply defaults or a derived trait.
+        // Stage A lexical/syntactic detection ensures `const N`, imports,
+        // macros, `linear`, `dyn`, Map updates, etc. never bypass Stage 2.
         if host
             && Path::new(path).is_file()
             && let Ok(text) = std::fs::read_to_string(path)
-            && !text.contains("dyn")
-            && !text.contains("f\"")
-            && !text.contains("import")
-            // The seed knows neither form of Deque.from (ADR 0359).
-            && !text.contains("Deque.from")
-            && shiki_syntax::parse_syntax(&text).is_ok_and(|p| !updates_maps(&text, &p))
+            && !crate::stage2_detect::needs_stage2_frontend(&text)
         {
             return None;
         }
     }
-    if !host {
+    // Route Stage A candidate default `shiki run` through Stage 2 so
+    // `requires_stage2` packages execute via `execute_core` while ordinary
+    // packages hand off to the host interpreter.
+    if default_run {
         let mut direct = args.to_vec();
+        if entry.is_none() {
+            direct.insert(1, path.into());
+        }
+        direct.insert(1, "--default-interpreter".into());
+        return Some((direct, false));
+    }
+    if !host {
+        let mut direct: Vec<String> = Vec::with_capacity(args.len());
+        let mut iter = args.iter();
+        if let Some(first) = iter.next() {
+            direct.push(first.clone());
+        }
+        while let Some(arg) = iter.next() {
+            if cmd == "check" && arg == "--offline" {
+                continue;
+            }
+            if cmd == "check" && arg == "--registry" {
+                let _ = iter.next();
+                continue;
+            }
+            direct.push(arg.clone());
+        }
         if entry.is_none() {
             direct.insert(1, path.into());
         }
         return Some((direct, false));
     }
+    if cmd == "test" && !test_host_flags.is_empty() {
+        let mut check = vec![
+            "test".into(),
+            "--for-host".into(),
+            format!("test option(s) {}", test_host_flags.join(", ")),
+            path.into(),
+        ];
+        if json {
+            check.push("--format=json".into());
+        }
+        if flags.iter().any(|s| s == "--locked") {
+            check.push("--locked".into());
+        }
+        return Some((check, true));
+    }
     let mut check = vec!["check".into(), path.into()];
+    if !host_reasons.is_empty() {
+        check.insert(1, "--for-host".into());
+        check.insert(2, host_reasons.join(", "));
+        if matches!(cmd, "run" | "build" | "prove") {
+            let eff_target = target.unwrap_or(if cmd == "run" { "interpreter" } else { "wasm" });
+            check.insert(3, "--for-host-meta".into());
+            check.insert(4, format!("{cmd}:{eff_target}"));
+        }
+    } else if cmd != "check" && !path.ends_with(".shiki") {
+        let eff_target = target.unwrap_or(if cmd == "run" { "interpreter" } else { "wasm" });
+        check.insert(1, "--for-host-meta".into());
+        check.insert(2, format!("{cmd}:{eff_target}"));
+    }
     if json {
         check.push("--format=json".into());
     }
@@ -1220,6 +1469,22 @@ mod tests {
                 assert_eq!(args, ["check", "file.shiki"]);
             }
         }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shiki.toml"), "").unwrap();
+        let pkg = dir.path().display().to_string();
+        let (args, preflight) = route(&format!("prove --offline {pkg}")).unwrap();
+        assert!(preflight);
+        assert_eq!(
+            args,
+            [
+                "check",
+                "--for-host",
+                "--offline",
+                "--for-host-meta",
+                "prove:wasm",
+                pkg.as_str(),
+            ]
+        );
     }
 
     #[test]

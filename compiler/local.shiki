@@ -1,0 +1,883 @@
+module local
+
+// Non-escaping `local` bindings (ADR 0252, SHK-T016), mirroring
+// `crates/shiki-interpreter/src/check/local.rs`.
+
+import ast
+import ast.{Expr, ExprKind, Function, Name, Pattern, Prototype, Span, Statement, Syntax}
+import resolve
+import resolve.{Globals, Loc, Problem}
+import tensor
+import types
+import types.{Ty}
+import units
+
+struct Origin {
+  region: Int,
+  name: String,
+  direct: Bool,
+}
+
+type Mode = Option[Origin]
+
+fn local_mode(region: Int, name: String) -> Mode {
+  Some(Origin { region, name, direct: true })
+}
+
+fn join(a: Mode, b: Mode) -> Mode {
+  match (a, b) {
+    (Some(x), Some(y)) => Some(if y.region > x.region { y } else { x }),
+    (Some(x), None) => Some(x),
+    (None, y) => y,
+  }
+}
+
+fn derived(m: Mode) -> Mode {
+  match m {
+    Some(o) => Some(Origin { direct: false, ..o }),
+    None => None,
+  }
+}
+
+fn subject(m: Mode) -> String {
+  match m {
+    Some(o) if o.direct => "local '" + o.name + "'",
+    Some(o) => "a value borrowed from local '" + o.name + "'",
+    None => "a value",
+  }
+}
+
+fn display(text: String) -> String { text.replace("::", ".") }
+
+fn loc_of(file: Int, s: Span) -> Loc { Loc { file, start: s.start, end: s.end } }
+
+struct Callee {
+  shown: String,
+  params: Array[String],
+  local: Array[Int],
+}
+
+fn has_self(c: Callee) -> Bool {
+  c.params.first() == Some("self")
+}
+
+struct Context {
+  g: Globals,
+  types: Map[Int, (Loc, Ty)],
+  defs: Map[Int, (Loc, Loc)],
+  callees: Map[Int, Callee],
+  trait_methods: Map[String, Array[Int]],
+  operations: Set[Int],
+}
+
+struct Walk {
+  cx: Context,
+  file: Int,
+  home: Int,
+  shown: String,
+  modes: Map[Int, Mode],
+  depths: Map[Int, Int],
+  depth: Int,
+  frames: Array[Int],
+  loops: Array[(Int, Mode)],
+  errors: Array[Problem],
+}
+
+fn push_error(w: Walk, s: Span, message: String) -> Walk {
+  Walk { errors: w.errors.push(resolve.problem("SHK-T016", loc_of(w.file, s), message)), ..w }
+}
+
+fn ty_at(cx: Context, file: Int, s: Span) -> Option[Ty] {
+  match cx.types.get(resolve.packed(loc_of(file, s))) {
+    Some((_, t)) => Some(t),
+    None => None,
+  }
+}
+
+fn may_borrow(g: Globals, t: Ty, seen: Set[String]) -> Bool {
+  match t {
+    Ty.TyUnit | Ty.TyNever | Ty.TyInt | Ty.TyFixed(_) | Ty.TyNarrow(_) | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyString | Ty.TyEnumSet(_) | Ty.TyOther(_) => false,
+    Ty.TySlice(_) | Ty.TyStrView | Ty.TyIter(_) | Ty.TyFn(_, _, _) | Ty.TyParam(_) | Ty.TyVar(_) | Ty.TyDyn(_) | Ty.TyCell(_) => true,
+    Ty.TyArray(a) | Ty.TySet(a) | Ty.TyDeque(a) | Ty.TyHeap(a) | Ty.TyOption(a) | Ty.TyEnumMap(_, a) => may_borrow(g, a, seen),
+    Ty.TyMap(k, v) | Ty.TyResult(k, v) => may_borrow(g, k, seen) || may_borrow(g, v, seen),
+    Ty.TyNamed(name, args) => {
+      if units.dim(t) != "" || units.is_complex(t) || tensor.is_tensor(t) {
+        return false
+      }
+      if tensor.sized(t) {
+        return args.first().is_some_and(fn(a: Ty) { may_borrow(g, a, seen) })
+      }
+      if args.iter().any(fn(a: Ty) { may_borrow(g, a, seen) }) {
+        return true
+      }
+      if name == types.TUPLE || ["Duration", "Instant", "Ordering"].contains(name) {
+        return false
+      }
+      if seen.contains(name) {
+        return false
+      }
+      let seen = seen.insert(name)
+      if let Some(r) = g.records.get(name) {
+        return r.fields.iter().any(fn(f: resolve.FieldInfo) { may_borrow(g, f.ty, seen) })
+      }
+      if let Some(en) = g.enums.get(name) {
+        return en.tags.iter().any(fn(tag: String) {
+          match g.variants.get(name + "." + tag) {
+            Some(v) => v.fields.iter().any(fn(ft: Ty) { may_borrow(g, ft, seen) }),
+            None => false,
+          }
+        })
+      }
+      true
+    },
+  }
+}
+
+fn typed_mode(w: Walk, s: Span, m: Mode) -> Mode {
+  match ty_at(w.cx, w.file, s) {
+    Some(t) if !may_borrow(w.cx.g, t, Set.new()) => None,
+    _ => m,
+  }
+}
+
+fn bind_var(w: Walk, n: Name, m: Mode) -> Walk {
+  let key = resolve.packed(loc_of(w.file, n.span))
+  let depths = w.depths.insert(key, w.depth)
+  let m = typed_mode(w, n.span, m)
+  let modes = if m.is_some() { w.modes.insert(key, m) } else { w.modes.remove(key) }
+  Walk { depths, modes, ..w }
+}
+
+fn bind_pat(w: Walk, arena: Array[Expr], id: Int, m: Mode) -> Walk {
+  let e = arena[id]
+  let mut w = w
+  match e.kind {
+    Syntax.Pat(Pattern.Bind(n)) => bind_var(w, n, derived(m)),
+    Syntax.Pat(Pattern.At(n)) => {
+      w = bind_var(w, n, derived(m))
+      for child in e.children { w = bind_pat(w, arena, child, m) }
+      w
+    },
+    Syntax.Pat(Pattern.Slice(before, rest, after)) => {
+      for b in before { w = bind_pat(w, arena, b, m) }
+      if let Some(r) = rest { w = bind_pat(w, arena, r, m) }
+      for a in after { w = bind_pat(w, arena, a, m) }
+      w
+    },
+    Syntax.Pat(Pattern.Variant(_)) | Syntax.Pat(Pattern.Record(_, _, _)) | Syntax.Pat(Pattern.Or) | Syntax.Pat(Pattern.Tuple) | Syntax.Pat(Pattern.StrPrefix(_)) => {
+      for child in e.children { w = bind_pat(w, arena, child, m) }
+      w
+    },
+    _ => w,
+  }
+}
+
+fn returned(w: Walk, s: Span, m: Mode) -> Walk {
+  let region = match m {
+    Some(o) => o.region,
+    None => return w,
+  }
+  match w.frames.last() {
+    Some(fdepth) if region < fdepth => w,
+    Some(_) => push_error(w, s, subject(m) + " cannot be returned from this closure: the closure declares it"),
+    None => push_error(w, s, subject(m) + " cannot be returned from '" + w.shown + "': a local value must not outlive the call"),
+  }
+}
+
+fn handed(w: Walk, m: Mode, s: Span, to: String) -> Walk {
+  if m.is_some() { push_error(w, s, subject(m) + " is passed to " + to) } else { w }
+}
+
+fn store(w: Walk, target: Name, m: Mode, s: Span) -> Walk {
+  let origin = match m {
+    Some(o) => o,
+    None => return w,
+  }
+  let held = match w.cx.defs.get(resolve.packed(loc_of(w.file, target.span))) {
+    Some((_, decl)) => match w.modes.get(resolve.packed(decl)) {
+      Some(Some(o)) => Some(o.region),
+      _ => None,
+    },
+    None => None,
+  }
+  match held {
+    Some(region) if origin.region <= region => w,
+    Some(_) => push_error(w, s, subject(m) + " cannot be stored in '" + target.text + "', which outlives '" + origin.name + "'"),
+    None => push_error(w, s, subject(m) + " cannot be stored in '" + target.text + "', which is not local; declare it with `let local mut " + target.text + "`"),
+  }
+}
+
+fn walk_block(w: Walk, arena: Array[Expr], children: Array[Int], exits: Bool) -> (Walk, Mode) {
+  let mut w = Walk { depth: w.depth + 1, ..w }
+  let mut tail: Option[Int] = None
+  for id in children {
+    match arena[id].kind {
+      Syntax.Stmt(_) => { w = walk_stmt(w, arena, id) },
+      _ => { tail = Some(id) },
+    }
+  }
+  let (w, result) = match tail {
+    Some(t) => {
+      let (mut w, m) = walk_expr(w, arena, t)
+      if exits {
+        if let Some(o) = m {
+          if o.region >= w.depth {
+            w = push_error(w, arena[t].span, subject(m) + " escapes the block that declares '" + o.name + "'")
+          }
+        }
+      }
+      (w, m)
+    },
+    None => (w, None),
+  }
+  (Walk { depth: w.depth - 1, ..w }, result)
+}
+
+fn walk_body(w: Walk, arena: Array[Expr], body_id: Int) -> (Walk, Mode) {
+  match arena[body_id].kind {
+    Syntax.Expr(ExprKind.Block) => walk_block(w, arena, arena[body_id].children, false),
+    _ => walk_expr(w, arena, body_id),
+  }
+}
+
+fn walk_stmt(w: Walk, arena: Array[Expr], id: Int) -> Walk {
+  let e = arena[id]
+  let c = e.children
+  match e.kind {
+    Syntax.Stmt(Statement.Bind) => {
+      let (w, m) = walk_expr(w, arena, c[c.len() - 1])
+      bind_pat(w, arena, c[0], m)
+    },
+    Syntax.Stmt(Statement.Let(n, borrowed, _)) => {
+      let (w, m) = walk_expr(w, arena, c[c.len() - 1])
+      let next = if borrowed {
+        match m {
+          None => local_mode(w.depth, n.text),
+          Some(o) => Some(Origin { direct: true, name: n.text, ..o }),
+        }
+      } else { m }
+      bind_var(w, n, next)
+    },
+    Syntax.Stmt(Statement.Assign(_)) => {
+      let mut w = w
+      let mut root = c[0]
+      let mut indices: Array[Int] = []
+      loop {
+        match arena[root].kind {
+          Syntax.PlaceIndex => {
+            indices = indices.push(arena[root].children[1])
+            root = arena[root].children[0]
+          },
+          Syntax.PlaceField(_) => { root = arena[root].children[0] },
+          _ => break,
+        }
+      }
+      for i in 0..<indices.len() {
+        let (next, _) = walk_expr(w, arena, indices[indices.len() - 1 - i])
+        w = next
+      }
+      let val_id = c[c.len() - 1]
+      let (w, m) = walk_expr(w, arena, val_id)
+      match arena[root].kind {
+        Syntax.Expr(ExprKind.Var(target)) => store(w, target, m, arena[val_id].span),
+        _ => w,
+      }
+    },
+    Syntax.Stmt(Statement.Assert) | Syntax.Stmt(Statement.Discard) => walk_expr(w, arena, c[0]).0,
+    Syntax.Stmt(Statement.Defer(_)) => walk_expr(w, arena, c[0]).0,
+    Syntax.Stmt(Statement.Yield) => {
+      let (w, m) = walk_expr(w, arena, c[0])
+      handed(w, m, arena[c[0]].span, "the generator's consumer by yield, which may keep it")
+    },
+    _ => w,
+  }
+}
+
+fn captured_mode(w: Walk, arena: Array[Expr], closure_id: Int) -> Mode {
+  let mut found: Mode = None
+  let mut stack = arena[closure_id].children
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let id = stack[last]
+    stack = stack[0..<last]
+    let e = arena[id]
+    match e.kind {
+      Syntax.Expr(ExprKind.Var(n)) => {
+        if let Some((_, decl)) = w.cx.defs.get(resolve.packed(loc_of(w.file, n.span))) {
+          let key = resolve.packed(decl)
+          if w.depths.get(key).is_some_and(fn(d: Int) { d < w.depth }) {
+            if let Some(m) = w.modes.get(key) {
+              found = join(found, m)
+            }
+          }
+        }
+      },
+      _ => (),
+    }
+    for child in e.children { stack = stack.push(child) }
+  }
+  found
+}
+
+fn walk_closure(w: Walk, arena: Array[Expr], id: Int, names: Array[Name], items: Mode) -> (Walk, Mode) {
+  let body_id = arena[id].children[arena[id].children.len() - 1]
+  let depth = w.depth + 1
+  let mut w = Walk { depth, frames: w.frames.push(depth), ..w }
+  for n in names {
+    if items.is_some() {
+      w = bind_var(w, n, derived(items))
+    } else {
+      let key = resolve.packed(loc_of(w.file, n.span))
+      w = Walk { depths: w.depths.insert(key, depth), modes: w.modes.remove(key), ..w }
+    }
+  }
+  let captured = captured_mode(w, arena, id)
+  let (w, result) = walk_body(w, arena, body_id)
+  let w = returned(w, arena[body_id].span, result)
+  let frames = w.frames[0..<w.frames.len() - 1]
+  let w = Walk { depth: depth - 1, frames, ..w }
+  let kept = match result {
+    Some(o) if o.region <= w.depth => result,
+    _ => None,
+  }
+  (w, derived(join(captured, kept)))
+}
+
+fn check_arguments(w: Walk, arena: Array[Expr], callee: Callee, first: Int, args: Array[Int]) -> Walk {
+  let mut w = w
+  for i in 0..<args.len() {
+    let (next, m) = walk_expr(w, arena, args[i])
+    w = next
+    let p = first + i
+    if m.is_none() || callee.local.contains(p) { continue }
+    let param = callee.params.get(p).unwrap_or("")
+    w = handed(w, m, arena[args[i]].span, "parameter '" + param + "' of '" + callee.shown + "', which is not local; declare it `local " + param + "`")
+  }
+  w
+}
+
+fn walk_expr(w: Walk, arena: Array[Expr], id: Int) -> (Walk, Mode) {
+  let e = arena[id]
+  let c = e.children
+  let mut w = w
+  let mode: Mode = match e.kind {
+    Syntax.Expr(ExprKind.Lit(_)) | Syntax.Expr(ExprKind.Continue) | Syntax.Expr(ExprKind.Quantifier(_, _, _)) | Syntax.Expr(ExprKind.Unit) => None,
+    Syntax.Expr(ExprKind.Construct(_, _)) => {
+      if !c.is_empty() { w = walk_expr(w, arena, c[0]).0 }
+      None
+    },
+    Syntax.Expr(ExprKind.Var(n)) => {
+      match w.cx.defs.get(resolve.packed(loc_of(w.file, n.span))) {
+        Some((_, decl)) => w.modes.get(resolve.packed(decl)).unwrap_or(None),
+        None => None,
+      }
+    },
+    Syntax.Expr(ExprKind.Break) | Syntax.Expr(ExprKind.LabeledExit("break", _)) => {
+      if !c.is_empty() {
+        let (next, m) = walk_expr(w, arena, c[0])
+        w = next
+        if !w.loops.is_empty() {
+          let last = w.loops.len() - 1
+          let (outside, prev) = w.loops[last]
+          if let Some(o) = m {
+            if o.region > outside {
+              w = push_error(w, arena[c[0]].span, subject(m) + " escapes the loop, out of the block that declares '" + o.name + "'")
+            }
+          }
+          let mut loops = w.loops
+          loops[last] = (outside, join(prev, m))
+          w = Walk { loops, ..w }
+        }
+      }
+      None
+    },
+    Syntax.Expr(ExprKind.LabeledExit(_, _)) => None,
+    Syntax.Expr(ExprKind.Return) => {
+      if !c.is_empty() {
+        let (next, m) = walk_expr(w, arena, c[0])
+        w = returned(next, arena[c[0]].span, m)
+      }
+      None
+    },
+    Syntax.Expr(ExprKind.Perform(n)) => {
+      for arg in c {
+        let (next, m) = walk_expr(w, arena, arg)
+        w = handed(next, m, arena[arg].span, "effect operation '" + display(n.text) + "', whose handler may keep it")
+      }
+      None
+    },
+    Syntax.Expr(ExprKind.Handle(_)) => {
+      let mut combined: Mode = None
+      for i in 1..<c.len() {
+        match arena[c[i]].kind {
+          Syntax.Annotation(_) => (),
+          _ => {
+            let (next, m) = walk_expr(w, arena, c[i])
+            w = next
+            combined = join(combined, m)
+          },
+        }
+      }
+      derived(combined)
+    },
+    Syntax.Expr(ExprKind.Call(n)) => {
+      let mut args: Array[Int] = []
+      for child in c {
+        match arena[child].kind {
+          Syntax.Annotation(_) => (),
+          _ => { args = args.push(child) },
+        }
+      }
+      let decl = match w.cx.defs.get(resolve.packed(loc_of(w.file, n.span))) {
+        Some((_, d)) => Some(d),
+        None => None,
+      }
+      if let Some(d) = decl {
+        let key = resolve.packed(d)
+        if let Some(callee) = w.cx.callees.get(key) {
+          w = check_arguments(w, arena, callee, 0, args)
+          None
+        } else if w.cx.operations.contains(key) {
+          for arg in args {
+            let (next, m) = walk_expr(w, arena, arg)
+            w = handed(next, m, arena[arg].span, "effect operation '" + display(n.text) + "', whose handler may keep it")
+          }
+          None
+        } else {
+          let callee_mode = w.modes.get(key).unwrap_or(None)
+          for arg in args {
+            let (next, m) = walk_expr(w, arena, arg)
+            w = handed(next, m, arena[arg].span, "the function value '" + n.text + "', which cannot promise to keep it local")
+          }
+          derived(callee_mode)
+        }
+      } else {
+        let mut combined: Mode = None
+        for arg in args {
+          let (next, m) = walk_expr(w, arena, arg)
+          w = next
+          combined = join(combined, m)
+        }
+        derived(combined)
+      }
+    },
+    Syntax.Expr(ExprKind.Apply) => {
+      let (next, callee_mode) = walk_expr(w, arena, c[0])
+      w = next
+      for i in 1..<c.len() {
+        let (next, m) = walk_expr(w, arena, c[i])
+        w = handed(next, m, arena[c[i]].span, "a function value, which cannot promise to keep it local")
+      }
+      derived(callee_mode)
+    },
+    Syntax.Expr(ExprKind.Closure(names, _, _, _, _, _)) => {
+      let (next, m) = walk_closure(w, arena, id, names, None)
+      w = next
+      m
+    },
+    Syntax.Expr(ExprKind.Array) | Syntax.Expr(ExprKind.Tuple) => {
+      let mut combined: Mode = None
+      for item in c {
+        let (next, m) = walk_expr(w, arena, item)
+        w = next
+        combined = join(combined, m)
+      }
+      derived(combined)
+    },
+    Syntax.Expr(ExprKind.Index) => {
+      let (next, bm) = walk_expr(w, arena, c[0])
+      let (next, _) = walk_expr(next, arena, c[1])
+      w = next
+      derived(bm)
+    },
+    Syntax.Expr(ExprKind.Method(n)) => {
+      let base_id = c[0]
+      let mut args: Array[Int] = []
+      for i in 1..<c.len() {
+        match arena[c[i]].kind {
+          Syntax.Annotation(_) => (),
+          _ => { args = args.push(c[i]) },
+        }
+      }
+      let (next, m) = walk_method(w, arena, e, base_id, n, args)
+      w = next
+      m
+    },
+    Syntax.Expr(ExprKind.Record(_, _, _, _)) => {
+      let mut combined: Mode = None
+      for child in c {
+        match arena[child].kind {
+          Syntax.Annotation(_) => (),
+          _ => {
+            let (next, m) = walk_expr(w, arena, child)
+            w = next
+            combined = join(combined, m)
+          },
+        }
+      }
+      derived(combined)
+    },
+    Syntax.Expr(ExprKind.Field(_)) => {
+      let (next, m) = walk_expr(w, arena, c[0])
+      w = next
+      derived(m)
+    },
+    Syntax.Expr(ExprKind.Unary(op)) => {
+      let (next, m) = walk_expr(w, arena, c[0])
+      w = next
+      if op == "yield" {
+        w = handed(w, m, arena[c[0]].span, "the generator's consumer by yield, which may keep it")
+        None
+      } else if op == "await" { None } else { m }
+    },
+    Syntax.Expr(ExprKind.Binary(_)) => {
+      let (next, a) = walk_expr(w, arena, c[0])
+      let (next, b) = walk_expr(next, arena, c[1])
+      w = next
+      join(a, b)
+    },
+    Syntax.Expr(ExprKind.Block) | Syntax.Expr(ExprKind.Comptime) => {
+      let (next, m) = walk_block(w, arena, c, true)
+      w = next
+      m
+    },
+    Syntax.Expr(ExprKind.If) => {
+      let (next, _) = walk_expr(w, arena, c[0])
+      let (next, then_m) = walk_expr(next, arena, c[1])
+      if c.len() > 2 {
+        let (next, else_m) = walk_expr(next, arena, c[2])
+        w = next
+        join(then_m, else_m)
+      } else {
+        w = next
+        then_m
+      }
+    },
+    Syntax.Expr(ExprKind.While(_)) => {
+      let body_idx = c.len() - 1
+      for i in 1..<body_idx { w = walk_expr(w, arena, c[i]).0 }
+      w = Walk { loops: w.loops.push((w.depth, None)), ..w }
+      w = walk_expr(w, arena, c[0]).0
+      w = walk_expr(w, arena, c[body_idx]).0
+      let last = w.loops.len() - 1
+      let res_m = w.loops[last].1
+      w = Walk { loops: w.loops[0..<last], ..w }
+      res_m
+    },
+    Syntax.Expr(ExprKind.Loop(_)) => {
+      let body_idx = c.len() - 1
+      for i in 0..<body_idx { w = walk_expr(w, arena, c[i]).0 }
+      w = Walk { loops: w.loops.push((w.depth, None)), ..w }
+      w = walk_expr(w, arena, c[body_idx]).0
+      let last = w.loops.len() - 1
+      let res_m = w.loops[last].1
+      w = Walk { loops: w.loops[0..<last], ..w }
+      res_m
+    },
+    Syntax.Expr(ExprKind.For(_)) => {
+      let pat_id = c[0]
+      let iter_id = c[1]
+      let body_idx = c.len() - 1
+      let (next, items) = walk_expr(w, arena, iter_id)
+      w = next
+      for i in 2..<body_idx { w = walk_expr(w, arena, c[i]).0 }
+      w = Walk { loops: w.loops.push((w.depth, None)), depth: w.depth + 1, ..w }
+      w = bind_pat(w, arena, pat_id, items)
+      w = walk_expr(w, arena, c[body_idx]).0
+      let last = w.loops.len() - 1
+      let res_m = w.loops[last].1
+      w = Walk { depth: w.depth - 1, loops: w.loops[0..<last], ..w }
+      res_m
+    },
+    Syntax.Expr(ExprKind.Match(arms)) => {
+      let (next, scrutinee) = walk_expr(w, arena, c[0])
+      w = next
+      let mut result: Mode = None
+      for arm in arms {
+        w = Walk { depth: w.depth + 1, ..w }
+        w = bind_pat(w, arena, arm.pattern, scrutinee)
+        if let Some(g) = arm.guard { w = walk_expr(w, arena, g).0 }
+        let (next, bm) = walk_expr(w, arena, arm.body)
+        w = Walk { depth: next.depth - 1, ..next }
+        result = join(result, bm)
+      }
+      result
+    },
+    Syntax.Expr(ExprKind.Try) => {
+      let (next, m) = walk_expr(w, arena, c[0])
+      w = next
+      let err_borrows = match ty_at(w.cx, w.file, arena[c[0]].span) {
+        Some(Ty.TyResult(_, err)) => may_borrow(w.cx.g, err, Set.new()),
+        _ => false,
+      }
+      if err_borrows && m.is_some() {
+        let to = if w.frames.is_empty() { "'" + w.shown + "'" } else { "this closure" }
+        w = push_error(w, e.span, "the error of `?` holds " + subject(m) + " and would be returned from " + to)
+      }
+      derived(m)
+    },
+    _ => None,
+  }
+  (w, typed_mode(w, e.span, mode))
+}
+
+fn walk_method(w: Walk, arena: Array[Expr], e: Expr, base_id: Int, n: Name, args: Array[Int]) -> (Walk, Mode) {
+  let mut w = w
+  let base = arena[base_id]
+  let receiver = ty_at(w.cx, w.file, base.span)
+  let decl = match w.cx.defs.get(resolve.packed(loc_of(w.file, n.span))) {
+    Some((_, d)) => Some(resolve.packed(d)),
+    None => None,
+  }
+  let mut callee: Option[Callee] = match decl {
+    Some(k) => w.cx.callees.get(k),
+    None => None,
+  }
+  let is_abstract = match receiver {
+    Some(Ty.TyParam(_)) | Some(Ty.TyDyn(_)) => true,
+    _ => false,
+  }
+  if callee.is_none() && is_abstract {
+    if let Some(keys) = w.cx.trait_methods.get(n.text) {
+      let target_trait = match receiver {
+        Some(Ty.TyDyn(iface)) => Some(display(iface.split(" + ")[0]) + "."),
+        _ => None,
+      }
+      for k in keys {
+        if let Some(c) = w.cx.callees.get(k) {
+          if match target_trait { None => true, Some(pref) => c.shown.starts_with(pref) } {
+            callee = Some(c)
+            break
+          }
+        }
+      }
+    }
+  }
+  if let Some(c) = callee {
+    if receiver.is_some() && has_self(c) {
+      let (next, bm) = walk_expr(w, arena, base_id)
+      w = next
+      if bm.is_some() && !c.local.contains(0) {
+        w = handed(w, bm, base.span, "'self' of '" + c.shown + "', which is not local; declare it `local self`")
+      }
+      w = check_arguments(w, arena, c, 1, args)
+    } else {
+      if receiver.is_some() { w = walk_expr(w, arena, base_id).0 }
+      w = check_arguments(w, arena, c, 0, args)
+    }
+    return (w, None)
+  }
+  if is_abstract {
+    let (next, mut m) = walk_expr(w, arena, base_id)
+    w = next
+    for arg in args {
+      let (next, am) = walk_expr(w, arena, arg)
+      w = next
+      m = join(m, am)
+    }
+    w = handed(w, m, e.span, "'" + n.text + "', which is not known to keep it local")
+    return (w, None)
+  }
+  if let Some(Ty.TyNamed(record, _)) = receiver {
+    if let Some(r) = w.cx.g.records.get(record) {
+      if r.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == n.text }) {
+        let (next, cm) = walk_expr(w, arena, base_id)
+        w = next
+        for arg in args {
+          let (next, am) = walk_expr(w, arena, arg)
+          w = handed(next, am, arena[arg].span, "the function in field '" + n.text + "', which cannot promise to keep it local")
+        }
+        return (w, derived(cm))
+      }
+    }
+  }
+  let (next, base_mode) = if receiver.is_some() { walk_expr(w, arena, base_id) } else { (w, None) }
+  w = next
+  if let Some(Ty.TyCell(_)) = receiver {
+    let shown = types.show(receiver.unwrap())
+    for arg in args {
+      let (next, am) = walk_expr(w, arena, arg)
+      w = handed(next, am, arena[arg].span, "'" + n.text + "' of a " + shown + ", which may keep it")
+    }
+    return (w, derived(base_mode))
+  }
+  let mut mode = base_mode
+  for arg in args {
+    match arena[arg].kind {
+      Syntax.Expr(ExprKind.Closure(names, _, _, _, _, _)) if base_mode.is_some() => {
+        let (next, am) = walk_closure(w, arena, arg, names, base_mode)
+        w = next
+        mode = join(mode, am)
+      },
+      _ => {
+        let (next, am) = walk_expr(w, arena, arg)
+        w = next
+        if base_mode.is_some() {
+          if let Some(Ty.TyFn(ps, _, _)) = ty_at(w.cx, w.file, arena[arg].span) {
+            if ps.iter().any(fn(p: Ty) { may_borrow(w.cx.g, p, Set.new()) }) {
+              w = handed(w, base_mode, arena[arg].span, "the function value given to '" + n.text + "', which cannot promise to keep it local")
+            }
+          }
+        }
+        mode = join(mode, am)
+      },
+    }
+  }
+  (w, derived(mode))
+}
+
+fn local_indices(s: Prototype) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for i in 0..<s.params.len() {
+    if s.params[i].borrowed { out = out.push(i) }
+  }
+  out
+}
+
+fn param_names(s: Prototype) -> Array[String] {
+  s.params.iter().map(fn(p: ast.Param) { p.name.text }).collect()
+}
+
+pub fn has_any(g: Globals) -> Bool {
+  for md in g.modules {
+    for f in md.program.functions {
+      if f.signature.params.iter().any(fn(p: ast.Param) { p.borrowed }) {
+        return true
+      }
+    }
+    for i in md.program.impls {
+      for m in i.methods {
+        if m.signature.params.iter().any(fn(p: ast.Param) { p.borrowed }) {
+          return true
+        }
+      }
+    }
+    for t in md.program.traits {
+      for m in t.methods {
+        if m.params.iter().any(fn(p: ast.Param) { p.borrowed }) {
+          return true
+        }
+      }
+      for d in t.defaults {
+        if d.signature.params.iter().any(fn(p: ast.Param) { p.borrowed }) {
+          return true
+        }
+      }
+    }
+    for e in md.program.arena {
+      if let Syntax.Stmt(Statement.Let(_, true, _)) = e.kind {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn check_function(cx: Context, file: Int, home: Int, f: Function, shown: String) -> Array[Problem] {
+  let mut errors: Array[Problem] = []
+  let generator = f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" })
+  let kind = if f.signature.asynchronous { Some("async function") } else if generator { Some("generator") } else if f.extern_c { Some("foreign function") } else { None }
+  if let Some(k) = kind {
+    let what = if generator { "generator" } else if f.extern_c { "foreign code" } else { "task" }
+    for p in f.signature.params {
+      if p.borrowed {
+        errors = errors.push(resolve.problem("SHK-T016", loc_of(file, p.name.span), "parameter '" + p.name.text + "' of " + k + " '" + shown + "' cannot be local: the " + what + " outlives the call"))
+      }
+    }
+  }
+  let is_ghost = f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" })
+  if is_ghost || f.extern_c || f.body < 0 {
+    return errors
+  }
+  let arena = cx.g.modules[home].program.arena
+  let mut w = Walk { cx, file, home, shown, modes: Map.new(), depths: Map.new(), depth: 0, frames: [], loops: [], errors }
+  for p in f.signature.params {
+    let key = resolve.packed(loc_of(file, p.name.span))
+    w = Walk { depths: w.depths.insert(key, 0), ..w }
+    if p.borrowed {
+      w = Walk { modes: w.modes.insert(key, local_mode(0, p.name.text)), ..w }
+    }
+  }
+  let (w, result) = walk_body(w, arena, f.body)
+  let leave_span = match arena[f.body].kind {
+    Syntax.Expr(ExprKind.Block) => {
+      let c = arena[f.body].children
+      if !c.is_empty() {
+        match arena[c[c.len() - 1]].kind {
+          Syntax.Stmt(_) => arena[f.body].span,
+          _ => arena[c[c.len() - 1]].span,
+        }
+      } else { arena[f.body].span }
+    },
+    _ => arena[f.body].span,
+  }
+  let w = returned(w, leave_span, result)
+  w.errors
+}
+
+pub fn check(g: Globals, types_map: Map[Int, (Loc, Ty)], defs_map: Map[Int, (Loc, Loc)]) -> Result[Unit, Problem] {
+  if !has_any(g) {
+    return Ok(())
+  }
+  let mut callees: Map[Int, Callee] = Map.new()
+  let mut trait_methods: Map[String, Array[Int]] = Map.new()
+  let mut operations: Set[Int] = Set.new()
+  for m in 0..<g.modules.len() {
+    let md = g.modules[m]
+    for op in md.program.operations {
+      operations = operations.insert(resolve.packed(loc_of(md.file, op.name.span)))
+    }
+    for f in md.program.functions {
+      let key = resolve.packed(loc_of(md.file, f.signature.name.span))
+      callees = callees.insert(key, Callee { shown: display(md.prefix + f.signature.name.text), params: param_names(f.signature), local: local_indices(f.signature) })
+    }
+    for i in md.program.impls {
+      let owner = match i.target.kind {
+        ast.TypeKind.Named(n, _) => resolve.type_name(g, m, n.text).unwrap_or(n.text),
+        _ => types.TUPLE,
+      }
+      for method in i.methods {
+        let key = resolve.packed(loc_of(md.file, method.signature.name.span))
+        callees = callees.insert(key, Callee { shown: display(owner) + "." + method.signature.name.text, params: param_names(method.signature), local: local_indices(method.signature) })
+      }
+    }
+    for tr in md.program.traits {
+      for method in tr.methods {
+        let key = resolve.packed(loc_of(md.file, method.name.span))
+        callees = callees.insert(key, Callee { shown: display(md.prefix + tr.name.text) + "." + method.name.text, params: param_names(method), local: local_indices(method) })
+        trait_methods = trait_methods.insert(method.name.text, trait_methods.get(method.name.text).unwrap_or([]).push(key))
+      }
+      for d in tr.defaults {
+        let key = resolve.packed(loc_of(md.file, d.signature.name.span))
+        callees = callees.insert(key, Callee { shown: display(md.prefix + tr.name.text) + "." + d.signature.name.text, params: param_names(d.signature), local: local_indices(d.signature) })
+      }
+    }
+  }
+  let cx = Context { g, types: types_map, defs: defs_map, callees, trait_methods, operations }
+  let mut errors: Array[Problem] = []
+  for m in 0..<g.modules.len() {
+    let md = g.modules[m]
+    for f in md.program.functions {
+      errors = errors.concat(check_function(cx, md.file, m, f, display(md.prefix + f.signature.name.text)))
+    }
+    for i in md.program.impls {
+      let owner = match i.target.kind {
+        ast.TypeKind.Named(n, _) => resolve.type_name(g, m, n.text).unwrap_or(n.text),
+        _ => types.TUPLE,
+      }
+      for method in i.methods {
+        errors = errors.concat(check_function(cx, md.file, m, method, display(owner) + "." + method.signature.name.text))
+      }
+    }
+    for tr in md.program.traits {
+      for d in tr.defaults {
+        errors = errors.concat(check_function(cx, md.file, m, d, display(md.prefix + tr.name.text) + "." + d.signature.name.text))
+      }
+    }
+  }
+  if !errors.is_empty() {
+    let sorted = errors.sort_by_key(fn(p: Problem) { (p.at.file, p.at.start, p.at.end) })
+    return Err(sorted[0])
+  }
+  Ok(())
+}
