@@ -25,8 +25,6 @@ mod files;
 mod git_dependencies;
 #[path = "images.rs"]
 mod images;
-#[path = "js_core_effects.rs"]
-mod js_core_effects;
 #[path = "kernel.rs"]
 mod kernel;
 #[path = "lang_js_dx_batch.rs"]

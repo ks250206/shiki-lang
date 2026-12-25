@@ -25,10 +25,11 @@ import sourcemap
 const TRACE: String = "function $trap(error, parent, name) {\n  const e = overflow(error);\n  if (e?.span && !e?.frames) {\n    e.frames = [[name, e.span.split(\":\").map(Number)]];\n    for (let c = parent; c.depth; c = c.parent)\n      e.frames.push([c.name, c.call.split(\":\").map(Number)]);\n  }\n  return e;\n}"
 
 // Synchronous user effect handler stack (ADR 0280, Issue #734).
-// Mirrors the WasmGC / Core VM active-flag linked list so nested handlers,
-// sibling visibility across paused bodies, forwarding to outer handlers,
-// defer/errdefer cleanups, and trap/cancellation unwinding all match exactly.
-const HANDLERS: String = "let $handlers = null;\nfunction $handle(ctx, op, body, handler) {\n  const prev = $handlers;\n  $handlers = { op, active: true, handler, next: prev };\n  try { return body(ctx); } finally { $handlers = prev; }\n}\nfunction $perform(ctx, op, name, span, ...args) {\n  for (let cur = $handlers; cur !== null; cur = cur.next) {\n    if (cur.op === op && cur.active) {\n      cur.active = false;\n      try { return cur.handler(ctx, ...args); } finally { cur.active = true; }\n    }\n  }\n  fail(span, \"SHK-E001\", \"unhandled operation \" + name);\n}"
+// Mirrors the WasmGC / Core VM active-flag linked list, stored per execution
+// root (`ctx.task ?? ctx`) so independent ESM exports never leak handlers
+// across re-entrant callbacks, and preserves closure vs named-function
+// CALL_LIMIT span attribution (`!fn.name`).
+const HANDLERS: String = "function $handle(ctx, op, span, body, handler) {\n  if (ctx.depth >= CALL_LIMIT && !body.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n  const state = ctx.task ?? ctx;\n  const prev = state.$handlers ?? null;\n  state.$handlers = { op, active: true, handler, next: prev };\n  try { return body(ctx); } finally { state.$handlers = prev; }\n}\nfunction $perform(ctx, op, name, span, ...args) {\n  const state = ctx.task ?? ctx;\n  for (let cur = state.$handlers ?? null; cur !== null; cur = cur.next) {\n    if (cur.op === op && cur.active) {\n      if (ctx.depth >= CALL_LIMIT && !cur.handler.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n      cur.active = false;\n      try { return cur.handler(ctx, ...args); } finally { cur.active = true; }\n    }\n  }\n  fail(span, \"SHK-E001\", \"unhandled operation \" + name);\n}"
 
 fn has_user_effects(p: ir.Program) -> Bool {
   p.functions.iter().any(fn(f: ir.Function) {
@@ -352,7 +353,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       if e.p.operations[id].signature.is_none() {
         return Err(unsupported(span, "Core JS operation"))
       }
-      "$handle(ctx," + ir.index_text(id) + "," + v(body) + "," + v(handler) + ")"
+      "$handle(ctx," + ir.index_text(id) + "," + s + "," + v(body) + "," + v(handler) + ")"
     },
     ir.Op.Intrinsic("array.flatten", xs) => "flattenArrays([" + list(xs) + "]," + s + ")",
     ir.Op.Intrinsic("value.text", xs) => "display(" + v(xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
@@ -1029,6 +1030,8 @@ pub fn preamble(p: ir.Program) -> Module {
   let (code, _) = generate(sources, sources, "main.mjs", 0, "").unwrap()
   assert code.contains("function $handle(")
   assert code.contains("function $perform(")
+  assert code.contains("const state = ctx.task ?? ctx;")
+  assert !code.contains("let $handlers")
   assert code.contains("$handle(ctx,")
   assert code.contains("$perform(ctx,")
   let plain_src = "fn main() effects { Console } { println(1) }"

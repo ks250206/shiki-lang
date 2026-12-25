@@ -120,7 +120,7 @@ fn debug_adt(id: usize, adt: &ir::Adt) -> String {
     )
 }
 
-const HANDLERS: &str = "let $handlers = null;\nfunction $handle(ctx, op, body, handler) {\n  const prev = $handlers;\n  $handlers = { op, active: true, handler, next: prev };\n  try { return body(ctx); } finally { $handlers = prev; }\n}\nfunction $perform(ctx, op, name, span, ...args) {\n  for (let cur = $handlers; cur !== null; cur = cur.next) {\n    if (cur.op === op && cur.active) {\n      cur.active = false;\n      try { return cur.handler(ctx, ...args); } finally { cur.active = true; }\n    }\n  }\n  fail(span, \"SHK-E001\", \"unhandled operation \" + name);\n}";
+const HANDLERS: &str = "function $handle(ctx, op, span, body, handler) {\n  if (ctx.depth >= CALL_LIMIT && !body.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n  const state = ctx.task ?? ctx;\n  const prev = state.$handlers ?? null;\n  state.$handlers = { op, active: true, handler, next: prev };\n  try { return body(ctx); } finally { state.$handlers = prev; }\n}\nfunction $perform(ctx, op, name, span, ...args) {\n  const state = ctx.task ?? ctx;\n  for (let cur = state.$handlers ?? null; cur !== null; cur = cur.next) {\n    if (cur.op === op && cur.active) {\n      if (ctx.depth >= CALL_LIMIT && !cur.handler.name) fail(span, \"SHK-R005\", \"call depth limit exceeded\");\n      cur.active = false;\n      try { return cur.handler(ctx, ...args); } finally { cur.active = true; }\n    }\n  }\n  fail(span, \"SHK-E001\", \"unhandled operation \" + name);\n}";
 
 fn has_user_effects(p: &ir::Program<Function>) -> bool {
     p.functions.iter().any(|f| {
@@ -457,7 +457,7 @@ impl Emitter<'_> {
                         feature: "Core JS operation",
                     });
                 }
-                format!("$handle(ctx,{},{},{})", id.0, v(*body), v(*handler))
+                format!("$handle(ctx,{},{s},{},{})", id.0, v(*body), v(*handler))
             }
             Op::Intrinsic(..) => {
                 return Err(Unsupported {
