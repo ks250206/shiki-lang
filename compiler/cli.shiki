@@ -927,7 +927,8 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     }
     requests = found.map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, pkg.files, entry, json) })?
   }
-  for _ in 0..<4 {
+  let mut converged = false
+  for _ in 0..<16 {
     let (next_sources, parts, entries) = native_formats.specialize(cur_checked, cur_sources, requests)
     if !requests.is_empty() {
       codec_entries = entries
@@ -958,7 +959,10 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     // paths, including for --explain with --no-dbg.
     let (order, trees) = resolve.order(sources)
     let ordered = order.iter().map(fn(i: Int) { sources[i] }).collect()
-    if ordered == cur_sources { break }
+    if ordered == cur_sources {
+      converged = true
+      break
+    }
     changed = true
     let mut homes: Array[Int] = []
     for i in order {
@@ -975,6 +979,10 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     rewritten = origins.then(rewritten, origins.from_adapted(adapted.origins))
     cur_checked = origins.checked(rewritten, next)
     cur_sources = adapted.files
+  }
+  if !converged {
+    let limit_problem = resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "codec generic specialization did not converge (polymorphic recursion or specialization limit exceeded)")
+    return Err(sourcemap.diagnostic(limit_problem, files, entry, json))
   }
   let pkg = if changed { Package { sources: cur_sources, files, trace_files: traces, parsed: Map.new(), ..pkg } } else { pkg }
   Ok(Specialized { pkg, checked: cur_checked, rewritten, entries: codec_entries, changed })
