@@ -6,6 +6,9 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "support/normalization.rs"]
+mod normalization;
+
 fn cli(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_shiki"))
         .current_dir(dir)
@@ -509,7 +512,7 @@ fn format_grows_a_text_in_linear_time() {
         "fn main() effects { Console } {
   let mut s = \"\"
   for i in 0..<12000 {
-    s = format(\"{}{}\", s, \"abcdefghi\\u{E9}\")
+    s = format(\"{}{}\", s, \"abcdefghi\u{E9}\")
   }
   println((s.len(), s.byte_len()))
 }
@@ -2867,4 +2870,150 @@ fn main() effects { Console } {
     let expected = success(cli(dir, &["run", direct_path, "--target", "interpreter"]));
     let actual = success(cli(dir, &["run", direct_path, "--target", "js"]));
     assert_eq!(actual, expected);
+}
+
+/// ADR 0385. The engine has its own tables. The stability policy of Unicode
+/// fixes the result for characters that its version has assigned.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn normalization_matches_the_interpreter() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let fixture = include_str!("fixtures/native_basic/normalization.shiki");
+    fs::write(dir.join("forms.shiki"), fixture).unwrap();
+    assert_eq!(
+        success(cli(dir, &["run", "forms.shiki", "--target", "js"])),
+        success(cli(dir, &["run", "forms.shiki"]))
+    );
+
+    let rows = normalization::rows();
+    fs::write(dir.join("rows.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
+    let known = node(
+        dir,
+        r#"import fs from "node:fs";
+const rows = JSON.parse(fs.readFileSync("rows.json", "utf8"));
+console.log(JSON.stringify(rows.map(row => !/\p{Cn}/u.test(row.join("")))));"#,
+    );
+    let known: Vec<bool> = serde_json::from_str(&known).unwrap();
+    let rows: Vec<_> = rows
+        .into_iter()
+        .zip(known)
+        .filter_map(|(row, known)| known.then_some(row))
+        .collect();
+    assert!(rows.len() > 8000, "{}", rows.len());
+    fs::write(dir.join("rows.shiki"), normalization::program(&rows)).unwrap();
+    assert_eq!(
+        success(cli(dir, &["run", "rows.shiki", "--target", "js"])),
+        "0\n"
+    );
+}
+
+/// The chunks of `runtime.mjs` against the engine's own `normalize`. Chunks of
+/// one unit try every place in the official rows where a text can be cut.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn normalization_in_chunks_matches_the_whole_text() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let rows = normalization::rows();
+    fs::write(dir.join("rows.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
+    let runtime = include_str!("../src/backend/javascript/runtime.mjs");
+    let start = runtime.find("const NORMAL_FORMS").unwrap();
+    let end = runtime.find("// ADR 0342. A builder owns").unwrap();
+    fs::write(dir.join("part.js"), &runtime[start..end]).unwrap();
+    assert_eq!(
+        node(
+            dir,
+            r#"import fs from "node:fs";
+const part = fs.readFileSync("part.js", "utf8"), chunk = "NORMAL_CHUNK = 8192";
+const load = n => new Function(part.replace(chunk, "NORMAL_CHUNK = " + n)
+  + "return { normalized, isNormalized, exchangePacket };")();
+if (!part.includes(chunk)) throw new Error("no chunk size");
+const rows = JSON.parse(fs.readFileSync("rows.json", "utf8"));
+const forms = ["NFC", "NFD", "NFKC", "NFKD"];
+let wrong = 0;
+const check = (js, s) => {
+  for (const form of forms) {
+    const whole = s.normalize(form);
+    if (js.normalized(s, form) !== whole || js.isNormalized(s, form) !== (whole === s)) wrong++;
+  }
+};
+for (const size of [1, 2]) for (const row of rows) for (const s of new Set(row)) check(sized(size), s);
+function sized(size) { return (sized[size] ??= load(size)); }
+for (let i = 0; i < rows.length; i += 700)
+  for (let c = 0; c < 5; c++) {
+    const joined = rows.slice(i, i + 700).map(row => row[c]).join("");
+    for (const size of [7, 8192]) check(sized(size), joined);
+  }
+// Kirat Rai vowels compose backwards but are no marks. The parity of a run
+// decides its result, as with the Jamo of Hangul.
+const hard = ["\u{16d63}", "\u{16d67}", "\u{16d68}", "\u{16d69}", "\u1100", "\u1161", "\u11a8",
+  "\uac00", "\u314f", "\uff9e", "\u0e33", "a", "\u0327", "\u0301", "\u0344", "\u{1d15e}", "\ufdfa"];
+let seed = 7;
+const random = n => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n;
+for (let i = 0; i < 20000; i++) {
+  let s = "";
+  for (let n = random(12) + 1; n--;) s += hard[random(hard.length)];
+  check(sized(1 + i % 3), s);
+}
+
+const js = load(8192);
+// A conversion stops at the limit instead of building 11.5 MB.
+const normalize = String.prototype.normalize;
+let built = 0;
+String.prototype.normalize = function (form) {
+  const text = normalize.call(this, form);
+  built += text.length;
+  return text;
+};
+if (js.normalized("\ufdfa".repeat(349525), "NFKD") !== null || built > 2_000_000) wrong++;
+String.prototype.normalize = normalize;
+// The normal forms of these are longer than a string can be.
+for (const s of ["\ufdfa".repeat(1 << 25), "\u0344".repeat(1 << 28), "a" + "\u0344".repeat(1 << 28)])
+  if (js.isNormalized(s, "NFKD")) wrong++;
+if (js.isNormalized("a" + "\u0323".repeat(100_000) + "\u0301", "NFC")) wrong++;
+if (!js.isNormalized("q" + "\u0323".repeat(100_000) + "\u0301", "NFC")) wrong++;
+
+// The packets that shiki-providers refuses.
+const packet = (...fields) => Uint8Array.from(fields.flatMap(f => {
+  const data = typeof f === "string" ? [...new TextEncoder().encode(f)] : f;
+  return [data.length & 255, data.length >> 8, 0, 0, ...data];
+}));
+const good = packet("unicode", "normalize", "NFKC", "①");
+if (js.exchangePacket(good).join() !== "0,49") wrong++;
+const refused = [packet("unicode", "normalize", "NFKC"), packet("unicode", "normalize", "NFKC", "a", ""),
+  packet("unicode", "normalize", "nfkc", "a"), packet("unicode", "casefold", "NFKC", "a"),
+  packet("unicode", "normalize", "NFKC", [255]), Uint8Array.of(...good, 0)];
+for (let n = 0; n < good.length; n++) refused.push(good.subarray(0, n));
+for (const p of refused) if (js.exchangePacket(p).join() !== "1") wrong++;
+console.log(wrong);"#,
+        )
+        .trim(),
+        "0"
+    );
+}
+
+/// The same limits in a program: an early `Err`, and a check that answers for
+/// a text whose normal form the engine cannot build.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn normalization_of_a_growing_text_is_bounded() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let source = r#"import std.text
+
+fn main() effects { Console } {
+  let s = "\u{FDFA}"
+  println(text.nfkd(s.repeat(349525)))
+  println(text.nfkd(s.repeat(31775)).map(fn(t) { t.byte_len() }))
+  println(text.nfd(s.repeat(349525)).map(fn(t) { t.byte_len() }))
+  let huge = Array.filled(128, s.repeat(262144)).join("")
+  println((text.is_nfkd(huge), text.is_nfkc(huge), text.is_nfd(huge), text.is_nfc(huge)))
+}
+"#;
+    fs::write(dir.join("grow.shiki"), source).unwrap();
+    assert_eq!(
+        success(cli(dir, &["run", "grow.shiki", "--target", "js"])),
+        "Err(\"normalization input or output exceeds 1 MiB\")\nOk(1048575)\nOk(1048575)\n(false, false, true, true)\n"
+    );
 }

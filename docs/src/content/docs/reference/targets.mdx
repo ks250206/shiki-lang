@@ -121,7 +121,7 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 `--target wasm-gc`、`wasm`、`wasip2` は、`F16`・`BF16`・`F32`・`F64` の CPU テンソルを直接生成します。構築、四則演算とスカラーとの演算、`map`、活性化関数、集約、`softmax`、行列積、`solve`、`least_squares` の結果は、インタプリタとビット単位で一致します。例外は NaN のビット列だけです。NaN になる演算の結果はどのターゲットでも NaN ですが、その符号とペイロードは Wasm エンジンが決めます。要素を移すだけの操作と、`F16`・`BF16` への丸めは、元の NaN のビット列を保ちます。各演算は `F64` で計算し、要素を格納するときに一度だけ丸めます。`sum()` などの集約は `F32` テンソルでも `F64` を返し、途中では丸めません。
 
-行列分解（`inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`）、CSV、自動微分は未対応で、該当箇所を示す `SHK-B001` になります。`--target wasm` は `--pipeline core` を付けないかぎり、これらを使うプログラムにインタプリタを同梱します。対応表は [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照してください。
+行列分解（`inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`）など未対応の演算は、該当箇所を示す `SHK-B001` になります。`--target wasm` でも自動的なインタプリタ同梱は行いません（移行用に同梱が必要な場合のみ `--pipeline legacy` を明示してください。`SHK-B007` の非推奨警告が出ます）。対応表は [ADR 0338](https://github.com/ks250206/shiki-lang/blob/main/specification/0338-core-ir-tensor-autodiff-and-stage2-gpu.md) を参照してください。
 
 ## Wasm の標準ライブラリ
 
@@ -129,14 +129,7 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 文字列処理、数学関数、列指向データなど大半の計算はモジュールの中で行います。`wasm` と `wasip2` は、残りの処理に必要な provider だけをモジュールに含めます。`wasm-gc` は `shiki:compress` や `shiki:crypto` のように、使う機能だけをホストから取り込みます。圧縮、暗号、画像、ハッシュなどに渡せるデータは 1 回の呼び出しにつき 16 MiB までです。ネイティブの `std.compress` は 64 MiB まで扱えます。
 
-次の機能は `--pipeline core` を付けると該当箇所を示す `SHK-B001` になります。
-
-- 型付きの `Json`・`Csv`・`Toml`・`Yaml`
-- `Linear.*`・`Cnn.*`・`Ai.*`・`Eis.*`・`Plot.*`・`Safetensors.*` の組み込み操作
-- `ad.*` の自動微分
-- `newtype`、ジェネレータ、ビットフィールド
-
-`wasm-gc` と `wasip2` では常に `SHK-B001` です。`wasm` は `--pipeline core` を付けないかぎりインタプリタを同梱します。
+直接生成の対象外となる機能（例: ネイティブ専用の組み込み操作や `Simd`、`extern "C"`、SQLite 等）は、`wasm-gc`・`wasm`・`wasip2` のいずれでも `--pipeline auto`・`--pipeline core` を問わず該当箇所を示す `SHK-B001` で失敗します。`--target wasm` でも自動的なインタプリタ同梱は行いません。移行用に同梱が必要な場合のみ `--target wasm --pipeline legacy` を明示してください（毎回 `SHK-B007` の非推奨警告が出ます）。開発中の実行には `shiki run` を使用してください。
 
 これらのターゲットの `push` と `collect` は、1 要素を加えるたびに配列をコピーします。時間は要素数の 2 乗に比例し、30 万個の整数で数秒かかります。
 
@@ -215,8 +208,8 @@ Epic #455 では各バックエンドを共有 Core IR 経路へ順次移行し�
 
 | 指定 | 動作 | 記録される `actualRoute` |
 | :--- | :--- | :--- |
-| `--pipeline auto`（既定） | Core IR 経路が接続済みならそれを使い、未接続・未対応なら旧経路で実行。`build --target native` だけは旧経路へ戻らず `SHK-B001` で終了（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)） | `core` または `legacy_fallback`（`reason` 付き）。`build --target native` は `core` または `unsupported` |
-| `--pipeline legacy` | 既存の評価器・コード生成器で実行。`build --target native` では非推奨で、警告 `SHK-B007` を表示 | `legacy` |
+| `--pipeline auto`（既定） | Core IR 経路が接続済みならそれを使い、未接続・未対応なら旧経路で実行。`build --target native`（[ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md)）および `build --target wasm`（`--target` 省略時を含む、[ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)）は旧経路へ戻らず `SHK-B001` で終了 | `core` または `legacy_fallback`（`reason` 付き）。`build --target native`・`build --target wasm` は `core` または `unsupported` |
+| `--pipeline legacy` | 既存の評価器・コード生成器で実行。`build --target native`・`build --target wasm` では非推奨で、警告 `SHK-B007` を表示 | `legacy` |
 | `--pipeline core` | Core IR 経路のみ。未対応ならプログラムの副作用より前に `SHK-B001` で終了し、旧経路へは戻らない | `core` または `unsupported` |
 
 `SHIKI_PIPELINE=auto|core|legacy` でも指定でき、`--pipeline` が優先されます。`SHIKI_PIPELINE_TRACE=<path>` を設定すると、実際に動いた評価器・コード生成器の入口から 1 行の JSON（`target`、`requestedPipeline`、`actualRoute`、`reason`）がそのファイルへ追記されます。標準出力・標準エラー・`--format=json` の診断は変わりません。記録の有無や `--pipeline core` の指定によって、コンパイルに使うフロントエンドが変わることもありません。
@@ -250,6 +243,7 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ✅ | ✅ (`shiki:formats`) | ✅ | ✅ | ❌ (`formats`) |
 | `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ⚠️（暦計算） | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo 機能) |
+| Unicode 正規化 (`text.nfc` など) | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (実行環境の Unicode の版) | ✅ | ❌ |
 | `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️（`Random.bytes` 以外） | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
 | `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ❌ | ✅ | ❌ (Cargo 機能) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |

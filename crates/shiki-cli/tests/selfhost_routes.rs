@@ -219,11 +219,15 @@ fn check_events(row: &Value, build: &Build) {
     }
     let route = row["actualRoute"].as_str().unwrap();
     assert_eq!(route == "legacy_fallback", names.contains(&"fallback"));
-    // `auto` may also send a program to a runner that then refuses it.
+    // Explicit `legacy` (or a forced fallback) may send a program to a runner
+    // that then refuses it.
     let refused = list
         .last()
         .is_some_and(|e| e["event"] == "host_rejected" && e["phase"] == "bundle");
-    assert!(!refused || route == "legacy_fallback", "{row}");
+    assert!(
+        !refused || matches!(route, "legacy" | "legacy_fallback"),
+        "{row}"
+    );
     assert_eq!(
         route == "unsupported" || refused,
         build.status != Some(0),
@@ -268,7 +272,7 @@ fn compare_modes(name: &str, target: &str) -> Option<(Build, Value)> {
     let (default, row) = lab.build(target, &[]);
     assert!(default == auto.0, "{name} {target}: default is not auto");
     assert_eq!(row, auto.1);
-    if target == "native" {
+    if matches!(target, "native" | "wasm") {
         assert_ne!(auto.1["actualRoute"], "legacy_fallback", "{}", auto.1);
     }
     if target == "native" && auto.1["actualRoute"] == "unsupported" {
@@ -753,8 +757,9 @@ fn stage2_link_steps_are_events() {
     assert_eq!(adapter["world"], "command");
 }
 
-/// `auto` permits bundling, but the runner may refuse the program as well.
-/// Every refusal is listed, and nothing is reported as published.
+/// Preview 1 no longer falls back automatically (ADR 0373): `auto` refuses
+/// `http.shiki` with `SHK-B001`, while explicit `--pipeline legacy` still
+/// reaches the bundle checker (and fails there because `http.shiki` has no `main`).
 #[test]
 fn a_refused_bundle_is_the_last_event() {
     // A request handler needs a network, and the runner needs a `main`.
@@ -764,24 +769,17 @@ fn a_refused_bundle_is_the_last_event() {
     assert_eq!((build.status, &build.artifact), (Some(1), &None));
     assert_eq!(
         events(&row),
-        [
-            "stage2_rejected",
-            "handoff",
-            "host_rejected",
-            "fallback",
-            "host_rejected"
-        ],
+        ["stage2_rejected", "handoff", "host_rejected"],
         "{row}"
     );
-    let last = &row["events"][4];
-    assert_eq!(last["phase"], "bundle");
-    assert!(
-        build.stderr.contains(last["feature"].as_str().unwrap()),
-        "{row} {}",
-        build.stderr
-    );
     assert_eq!(row["feature"], row["events"][0]["feature"]);
-    assert_eq!(row["actualRoute"], "legacy_fallback");
+    assert_eq!(row["actualRoute"], "unsupported");
+
+    let (legacy, row) = lab.build("wasm", &["--pipeline", "legacy"]);
+    assert_eq!((legacy.status, &legacy.artifact), (Some(1), &None));
+    assert_eq!(events(&row), ["host_rejected"], "{row}");
+    assert_eq!(row["events"][0]["phase"], "bundle");
+    assert_eq!(row["actualRoute"], "legacy");
 }
 
 /// The environment selects a pipeline exactly as the flag does.
@@ -803,6 +801,15 @@ fn environment_and_flag_select_the_same_route() {
         assert_eq!(build.status, Some(0), "{}", build.stderr);
         assert_eq!(row["actualRoute"], pipeline);
         assert_eq!(build.size() > BUNDLE, pipeline == "legacy");
+        if pipeline == "legacy" {
+            assert!(
+                build.stderr.starts_with("warning[SHK-B007]: "),
+                "{}",
+                build.stderr
+            );
+        } else {
+            assert_eq!(build.stderr, "");
+        }
     }
     for (extra, env) in [
         (&["--pipeline", "fast"][..], &[][..]),
@@ -826,16 +833,11 @@ const ASYNC_HANDOFF: &str = "async generator fn count() -> AsyncStream[Int] effe
 fn a_handoff_keeps_the_first_reason_and_the_final_route() {
     let Some(lab) = Lab::new(HANDOFF) else { return };
     let (auto, row) = lab.build("wasm", &[]);
-    assert_eq!(auto.status, Some(0), "{}", auto.stderr);
+    assert_eq!((auto.status, &auto.artifact), (Some(1), &None));
+    assert!(auto.stderr.contains("SHK-B001"), "{}", auto.stderr);
     assert_eq!(
         events(&row),
-        [
-            "stage2_rejected",
-            "handoff",
-            "host_rejected",
-            "fallback",
-            "output"
-        ],
+        ["stage2_rejected", "handoff", "host_rejected"],
         "{row}"
     );
     let first = event(&row, "stage2_rejected");
@@ -848,14 +850,9 @@ fn a_handoff_keeps_the_first_reason_and_the_final_route() {
     );
     assert_eq!((&first["line"], &first["column"]), (&json!(2), &json!(11)));
     assert_eq!(event(&row, "handoff")["to"], "host");
-    let fallback = event(&row, "fallback");
-    assert_eq!(fallback["to"], "bundled_runner");
-    assert_eq!(fallback["permittedBy"], "auto");
-    assert_eq!(event(&row, "output")["artifact"], "bundled_runner");
     assert_eq!(row["frontend"], "stage2");
-    assert_eq!(row["actualRoute"], "legacy_fallback");
+    assert_eq!(row["actualRoute"], "unsupported");
     assert_eq!(row["reason"], "core_unsupported");
-    assert!(auto.size() > BUNDLE);
 
     let (core, row) = lab.build("wasm", &["--pipeline", "core"]);
     assert_eq!(core.status, Some(1));
@@ -868,6 +865,18 @@ fn a_handoff_keeps_the_first_reason_and_the_final_route() {
     assert_eq!(row["feature"], "Simd");
     assert_eq!(row["actualRoute"], "unsupported");
     assert_eq!(row["frontend"], "stage2");
+
+    // Explicit `--pipeline legacy` still bundles with a deprecation warning.
+    let (legacy, row) = lab.build("wasm", &["--pipeline", "legacy"]);
+    assert_eq!(legacy.status, Some(0), "{}", legacy.stderr);
+    assert!(
+        legacy.stderr.starts_with("warning[SHK-B007]: "),
+        "{}",
+        legacy.stderr
+    );
+    assert_eq!(row["actualRoute"], "legacy");
+    assert_eq!(event(&row, "output")["artifact"], "bundled_runner");
+    assert!(legacy.size() > BUNDLE);
 }
 
 /// A checker error selects no backend, whoever reports it.
@@ -968,8 +977,8 @@ fn a_rejected_module_is_never_published_and_is_recorded_once() {
             assert!(build.size() < BUNDLE);
         }
     }
-    // For a program with imports, `core` generates the module again (ADR
-    // 0358). `auto` bundles the interpreter, which can run this program.
+    // For a program with imports, both `auto` and `core` regenerate directly
+    // instead of bundling the interpreter (ADR 0373).
     fs::write(
         lab.dir.path().join("dep.shiki"),
         "module dep\npub fn text() -> String { \"dep\" }\n",
@@ -983,21 +992,16 @@ fn a_rejected_module_is_never_published_and_is_recorded_once() {
     for pipeline in ["auto", "core"] {
         poison(&lab, "wasm", pipeline);
         let (build, row) = lab.build("wasm", &["--pipeline", pipeline]);
-        let mut expected = vec!["validator_rejected", "handoff"];
-        if pipeline == "auto" {
-            expected.extend(["host_rejected", "fallback"]);
-        }
-        expected.push("output");
-        assert_eq!(events(&row), expected, "{row}");
+        assert_eq!(build.status, Some(0), "{pipeline}: {}", build.stderr);
+        assert_eq!(
+            events(&row),
+            ["validator_rejected", "handoff", "output"],
+            "{row}"
+        );
         assert_eq!(row["feature"], event(&row, "validator_rejected")["feature"]);
-        let (route, artifact) = if pipeline == "auto" {
-            ("legacy_fallback", "bundled_runner")
-        } else {
-            ("core", "direct")
-        };
-        assert_eq!(row["actualRoute"], route);
-        assert_eq!(event(&row, "output")["artifact"], artifact);
-        assert_eq!(build.size() > BUNDLE, pipeline == "auto");
+        assert_eq!(row["actualRoute"], "core");
+        assert_eq!(event(&row, "output")["artifact"], "direct");
+        assert!(build.size() < BUNDLE);
     }
 }
 
@@ -1012,12 +1016,12 @@ fn large_program() -> String {
 fn check_large(lab: &Lab, extra: &[&str], frontend: &str) {
     let source = fs::read_to_string(lab.dir.path().join("main.shiki")).unwrap();
     let (build, row) = lab.build("wasm", extra);
-    assert_eq!(build.status, Some(0), "{}", build.stderr);
+    assert_eq!((build.status, &build.artifact), (Some(1), &None));
+    assert!(build.stderr.contains("SHK-B001"), "{}", build.stderr);
     let mut expected = vec!["large_function"];
     if frontend == "stage2" {
-        expected.push("handoff");
+        expected.extend(["handoff", "host_rejected"]);
     }
-    expected.extend(["fallback", "output"]);
     assert_eq!(events(&row), expected, "{row}");
     let first = event(&row, "large_function");
     assert_eq!(
@@ -1030,10 +1034,8 @@ fn check_large(lab: &Lab, extra: &[&str], frontend: &str) {
         json!({"file": "main.shiki", "startByte": at, "endByte": at + 5})
     );
     assert_eq!(row["frontend"], frontend);
-    assert_eq!(row["actualRoute"], "legacy_fallback");
-    assert_eq!(event(&row, "fallback")["permittedBy"], "auto");
-    assert_eq!(event(&row, "output")["artifact"], "bundled_runner");
-    assert!(build.size() > BUNDLE);
+    assert_eq!(row["actualRoute"], "unsupported");
+    assert_eq!(row["reason"], "core_unsupported");
 }
 
 /// Only an embedded compiler routes by size before Stage 2 sees the program.

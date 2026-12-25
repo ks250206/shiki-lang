@@ -1,0 +1,59 @@
+// The optimizers from before ADR 0374. existing.stdout holds the bits that
+// the source of commit a176732f printed.
+import std.optimize as opt
+
+fn bits(xs: Array[F64]) -> String { xs.iter().map(fn(v: F64) { v.to_bits().to_string() }).collect().join(" ") }
+
+fn show(name: String, r: Result[opt.OptResult, String]) effects { Console } {
+  match r {
+    Ok(o) => println(name + ": " + bits(o.x) + " | " + bits([o.value]) + " | " + o.iterations.to_string()),
+    Err(e) => println(name + ": " + e),
+  }
+}
+
+fn rosenbrock(x: Array[F64]) -> F64 {
+  let a = 1.0 - x[0]
+  let b = x[1] - x[0] * x[0]
+  a * a + 100.0 * b * b
+}
+
+fn rosenbrock_grad(x: Array[F64]) -> Array[F64] {
+  let a = 1.0 - x[0]
+  let b = x[1] - x[0] * x[0]
+  [-2.0 * a - 400.0 * x[0] * b, 200.0 * b]
+}
+
+fn quartic(x: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for v in x { s += v * v * v * v - 3.0 * v * v + v }
+  s
+}
+
+fn quartic_grad(x: Array[F64]) -> Array[F64] { x.iter().map(fn(v: F64) { 4.0 * v * v * v - 6.0 * v + 1.0 }).collect() }
+
+fn main() effects { Console } {
+  let inf = 1.0 / 0.0
+  let opts = opt.default_lbfgsb_options()
+  let short = opt.LbfgsbOptions.try_from(1e-8, 4, 3).unwrap()
+  show("bfgs", opt.bfgs(rosenbrock, [-1.2, 1.0], opt.MinimizeOptions { tol: 1e-8, max_iter: 500 }))
+  show("bfgs quartic", opt.bfgs(quartic, [0.9, -2.0, 4.0], opt.MinimizeOptions { tol: 1e-8, max_iter: 500 }))
+  show("bfgs limit", opt.bfgs(rosenbrock, [-1.2, 1.0], opt.MinimizeOptions { tol: 1e-8, max_iter: 3 }))
+  for (name, lo, hi) in [("free", -inf, inf), ("box", -1.5, 0.8), ("half", 0.5, inf)] {
+    for x0 in [[-1.2, 1.0], [0.6, 0.7], [30.0, -4.0]] {
+      let lower = [lo, lo]
+      let upper = [hi, hi]
+      show("lbfgsb " + name, opt.lbfgsb(rosenbrock, x0, lower, upper, opts))
+      show("with_grad " + name, opt.lbfgsb_with_grad(rosenbrock, rosenbrock_grad, x0, lower, upper, opts))
+      show("quartic " + name, opt.lbfgsb_with_grad(quartic, quartic_grad, x0, lower, upper, opts))
+      show("limit " + name, opt.lbfgsb_with_grad(rosenbrock, rosenbrock_grad, x0, lower, upper, short))
+    }
+  }
+  show("log", opt.lbfgsb_with_grad(fn(x: Array[F64]) { 2.0 * x[0] - x[0].ln() }, fn(x: Array[F64]) { [2.0 - 1.0 / x[0]] }, [5.0], [-inf], [inf], opts))
+  show("nan", opt.lbfgsb(fn(x: Array[F64]) { x[0].ln() }, [-1.0], [-inf], [inf], opts))
+  show("bounds", opt.lbfgsb(rosenbrock, [0.0, 0.0], [1.0, 1.0], [0.0, 0.0], opts))
+  show("gradient", opt.lbfgsb_with_grad(rosenbrock, fn(x: Array[F64]) { [x[0]] }, [0.0, 0.0], [-1.0, -1.0], [1.0, 1.0], opts))
+  match opt.minimize_constrained(rosenbrock, [], [fn(x: Array[F64]) { x[0] + x[1] - 1.0 }], [0.0, 0.0], [-2.0, -2.0], [2.0, 2.0], opt.default_constrained_options()) {
+    Ok(r) => println("constrained: " + bits(r.x) + " | " + bits(r.ineq_multipliers) + " | " + r.iterations.to_string()),
+    Err(e) => println("constrained: " + e),
+  }
+}

@@ -247,6 +247,7 @@ class Negative(unittest.TestCase):
 
     def test_incomplete_intentional_unsupported(self):
         item = self.manifest["inputs"][0]
+        self.write(item["path"], "async fn main() effects { Async, Network } { let _ = await Tcp.connect(\"127.0.0.1:80\") }\n")
         item["unsupported"] = {"wasm": dict(UNSUPPORTED)}
         self.assertEqual(self.check(), [])
         self.assertEqual(len(matrix.UNSUPPORTED_FIELDS), 7)
@@ -274,6 +275,7 @@ class Negative(unittest.TestCase):
 
     def test_a_probe_that_cannot_run_anywhere(self):
         probe = self.manifest["inputs"][2]
+        self.write(probe["path"], 'import std.url\n\nfn main() effects { Console } { println(url.parse("a")); let _ = Tcp.connect("127.0.0.1:80") }\n')
         probe["unsupported"] = {"wasm": dict(UNSUPPORTED)}
         self.assertEqual(self.check(), [])
         probe["unsupported"] = {t: {**UNSUPPORTED, "target": t} for t in matrix.COMMAND_TARGETS}
@@ -1263,6 +1265,262 @@ class Evaluation(unittest.TestCase):
                       "results": [{"id": "x"}, {"id": "y"}]}
             runner.write_report(report, path)
             self.assertEqual(json.loads(path.read_text("utf-8")), report)
+
+
+class Phase15NoFallbackAndAntiShrinkage(unittest.TestCase):
+    """ADR 0373 (#653): denominator floor and zero automatic fallback checks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.manifest = matrix.load(matrix.ROOT / matrix.MANIFEST)
+
+    def test_committed_manifest_meets_denominator_floors(self):
+        self.assertEqual(matrix.check_denominators(self.manifest), [])
+
+    def test_denominator_shrinkage_is_detected(self):
+        shrunk = copy.deepcopy(self.manifest)
+        # Drop one required_ok command input.
+        idx = next(i for i, item in enumerate(shrunk["inputs"])
+                   if item["category"] == "required_ok" and item["mode"] == "command" and not item.get("unsupported"))
+        shrunk["inputs"].pop(idx)
+        problems = matrix.check_denominators(shrunk)
+        for target in ("wasm-gc", "wasm", "wasip2:cli"):
+            self.assertTrue(
+                any(f"denominator shrinkage on {target}: required_ok" in p for p in problems),
+                problems,
+            )
+
+    def test_reclassifying_required_input_to_unsupported_shrinks_denominator(self):
+        shrunk = copy.deepcopy(self.manifest)
+        item = next(i for i in shrunk["inputs"]
+                    if i["category"] == "required_ok" and i["mode"] == "command" and not i.get("unsupported"))
+        item["unsupported"] = {"wasm": dict(UNSUPPORTED)}
+        problems = matrix.check_denominators(shrunk)
+        self.assertTrue(
+            any("denominator shrinkage on wasm: required_ok" in p for p in problems),
+            problems,
+        )
+
+    def test_runtime_error_denominator_shrinkage_is_detected(self):
+        shrunk = copy.deepcopy(self.manifest)
+        idx = next(i for i, item in enumerate(shrunk["inputs"])
+                   if item["category"] == "required_runtime_error" and item["mode"] == "command"
+                   and not item.get("unsupported"))
+        shrunk["inputs"].pop(idx)
+        problems = matrix.check_denominators(shrunk)
+        self.assertTrue(
+            any("denominator shrinkage on wasm: required_runtime_error" in p for p in problems),
+            problems,
+        )
+
+    def test_allowed_unsupported_missing_adr_file_is_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "specification").mkdir()
+            problems = matrix.check_denominators(self.manifest, root=root)
+            self.assertTrue(any("references missing ADR" in p for p in problems), problems)
+
+    def test_check_no_fallback_rejects_any_legacy_fallback_or_bundle(self):
+        clean_report = {
+            "results": [
+                {"id": "a@wasm", "target": "wasm", "category": "required_ok", "build": built("wasm")},
+                {"id": "b@wasip2:cli", "target": "wasip2:cli", "category": "required_ok", "build": built("wasip2:cli")},
+            ]
+        }
+        self.assertEqual(matrix.check_no_fallback(clean_report), [])
+
+        for bad_build in (
+            bundled(),
+            built("wasm", bundled=True),
+            built("wasm", route=route(target="wasm", actualRoute="legacy_fallback",
+                                      events=[{"event": "fallback", "by": "host", "to": "bundled_runner", "permittedBy": "auto"}])),
+        ):
+            bad_report = {
+                "results": [
+                    {"id": "a@wasm", "target": "wasm", "category": "required_ok", "build": bad_build}
+                ]
+            }
+            problems = matrix.check_no_fallback(bad_report)
+            self.assertTrue(
+                any("automatic fallback detected on wasm (required_ok)" in p for p in problems),
+                problems,
+            )
+
+    def test_reclassification_swap_keeps_count_but_is_caught_by_pin(self):
+        """Reclassifying one required entry while adding another keeps aggregate totals flat,
+        yet the pinned required-entry table MUST detect the swap (B5)."""
+        swapped = copy.deepcopy(self.manifest)
+        target_item = next(i for i in swapped["inputs"]
+                           if i["category"] == "required_ok" and i["mode"] == "command" and not i.get("unsupported"))
+        target_item["unsupported"] = {"wasm": dict(UNSUPPORTED)}
+        # Add a synthetic replacement input to keep the aggregate wasm required_ok count >= floor.
+        swapped["inputs"].append({
+            "path": "examples/synthetic_replacement.shiki",
+            "category": "required_ok",
+            "mode": "command",
+        })
+        problems = matrix.check_denominators(swapped)
+        self.assertTrue(
+            any("pinned required entry reclassified:" in p and target_item["path"] in p for p in problems),
+            problems,
+        )
+
+    def test_grant_and_form_changes_on_pinned_entries_are_detected(self):
+        """Weakening grants or changing mode on a pinned required entry MUST fail (B5)."""
+        altered = copy.deepcopy(self.manifest)
+        granted = next(i for i in altered["inputs"]
+                       if i["category"] == "required_ok" and i.get("grants") and not i.get("unsupported"))
+        granted["grants"] = {}
+        problems = matrix.check_denominators(altered)
+        self.assertTrue(
+            any("pinned required entry grants changed:" in p and granted["path"] in p for p in problems),
+            problems,
+        )
+
+        morphed = copy.deepcopy(self.manifest)
+        cmd_item = next(i for i in morphed["inputs"]
+                        if i["category"] == "required_ok" and i["mode"] == "command" and not i.get("unsupported"))
+        cmd_item["mode"] = "http"
+        problems = matrix.check_denominators(morphed)
+        self.assertTrue(
+            any("pinned required entry removed:" in p and cmd_item["path"] in p for p in problems),
+            problems,
+        )
+
+    def test_mismatched_unsupported_claim_is_detected(self):
+        """Claiming an unsupported operation not referenced in the input or its imports MUST fail (B5)."""
+        fake = copy.deepcopy(self.manifest)
+        plain = next(i for i in fake["inputs"]
+                     if i["path"] == "examples/hello.shiki")
+        plain["unsupported"] = {"wasm": dict(UNSUPPORTED)}
+        problems = matrix.check_manifest(fake)
+        self.assertTrue(
+            any("examples/hello.shiki" in p and "not referenced by the input or its imports" in p for p in problems),
+            problems,
+        )
+
+    def test_shard_parsing_slicing_and_combine_validation(self):
+        self.assertEqual(matrix.parse_shard("2/4"), (2, 4))
+        for bad in ("0/4", "5/4", "1/0", "abc", ""):
+            with self.assertRaises(ValueError):
+                matrix.parse_shard(bad)
+        items = list(range(10))
+        combined = [x for k in range(1, 5) for x in matrix.shard_slice(items, (k, 4))]
+        self.assertEqual(sorted(combined), items)
+        # Missing shard is caught by combine_shards.
+        _, problems = matrix.combine_shards(self.manifest, [
+            {"shard": {"index": 1, "total": 2}, "environment": {}, "probes": [], "references": {}, "results": []}
+        ])
+        self.assertTrue(any("missing shards [2] of 2" in p for p in problems), problems)
+
+    def test_wasm_matrix_gate_detects_regressions_and_allows_improvements(self):
+        import wasm_matrix_gate as gate
+        baseline = {
+            "results": [
+                {"id": "a@wasm", "status": "pass", "reason": None},
+                {"id": "b@wasm", "status": "gap", "reason": "unsupported Core Foo"},
+            ]
+        }
+        # Same pass set + an improvement passes.
+        improved = {
+            "results": [
+                {"id": "a@wasm", "status": "pass", "reason": None},
+                {"id": "b@wasm", "status": "pass", "reason": None},
+            ]
+        }
+        self.assertEqual(gate.check_regressions(improved, baseline), [])
+
+        # Regressing a baseline-passing entry is caught.
+        regressed = {
+            "results": [
+                {"id": "a@wasm", "status": "gap", "reason": "broken"},
+                {"id": "b@wasm", "status": "pass", "reason": None},
+            ]
+        }
+        problems = gate.check_regressions(regressed, baseline)
+        self.assertTrue(any("regression: a@wasm" in p for p in problems), problems)
+
+        # Dropping a baseline-passing entry is caught.
+        dropped = {"results": [{"id": "b@wasm", "status": "pass", "reason": None}]}
+        problems = gate.check_regressions(dropped, baseline)
+        self.assertTrue(any("baseline passing entry missing: a@wasm" in p for p in problems), problems)
+
+    def test_wasm_matrix_gate_shard_environment_kernel_tolerance_and_strict_toolchains(self):
+        import wasm_matrix_gate as gate
+
+        base_env = {
+            "baseSha": "a" * 40,
+            "mergedSha": "a" * 40,
+            "measuredSha": "a" * 40,
+            "compilerTree": {"compiler": "b" * 40, "crates": "c" * 40},
+            "cliSha256": "1" * 64,
+            "harnessSha256": matrix.harness_digests(),
+            "stage2": {"mode": "embedded", "programObjectSha256": "2" * 64},
+            "node": "v24.11.0",
+            "wasmtime": "wasmtime 52.0.0 (78604e5c0 2026-12-21)",
+            "z3": "Z3 version 4.15.4 - 64 bit",
+            "flags": {"build": ["--pipeline", "auto"]},
+            "limitsSeconds": {"build": 180, "run": 60},
+            "platform": "Linux 6.11.0-1018-azure x86_64",
+        }
+        # Different VM kernel patch on same OS + arch must normalize identically.
+        other_kernel = {**base_env, "platform": "Linux 6.14.0-1017-azure x86_64"}
+        self.assertEqual(gate.diff_shard_environments(base_env, other_kernel), [])
+
+        # Different OS or architecture must still fail naming `platform`.
+        other_arch = {**base_env, "platform": "Linux 6.14.0-1017-azure aarch64"}
+        self.assertEqual(gate.diff_shard_environments(base_env, other_arch), ["platform"])
+        other_os = {**base_env, "platform": "Darwin 24.3.0 x86_64"}
+        self.assertEqual(gate.diff_shard_environments(base_env, other_os), ["platform"])
+
+        # End-to-end combine on a tiny 2-shard manifest: kernel patch difference passes cleanly.
+        baseline_report = matrix.load(matrix.ROOT / matrix.REPORT)
+        all_entries = list(matrix.entries(self.manifest))
+        all_probes = [w for w in self.manifest["std"] if w["class"] == "public"]
+        results_by_id = {r["id"]: r for r in baseline_report["results"]}
+        probes_by_mod = {p["module"]: p for p in baseline_report["probes"]}
+
+        def make_shard(idx, total, env):
+            sliced_entries = matrix.shard_slice(all_entries, (idx, total))
+            sliced_probes = matrix.shard_slice(all_probes, (idx, total))
+            ref_ids = {matrix.input_id(e["item"]) for e in sliced_entries}
+            return {
+                "schemaVersion": 1,
+                "shard": {"index": idx, "total": total},
+                "environment": env,
+                "classes": baseline_report["classes"],
+                "probes": [probes_by_mod[w["module"]] for w in sliced_probes],
+                "references": {k: baseline_report["references"][k] for k in sorted(ref_ids)},
+                "results": [results_by_id[e["id"]] for e in sliced_entries],
+            }
+
+        shard1_env = dict(baseline_report["environment"], platform="Linux 6.11.0-1018-azure x86_64")
+        shard2_env = dict(baseline_report["environment"], platform="Linux 6.14.0-1017-azure x86_64")
+        combined, problems = gate.combine_shards(
+            self.manifest,
+            [make_shard(1, 2, shard1_env), make_shard(2, 2, shard2_env)],
+        )
+        self.assertIsNotNone(combined)
+        self.assertEqual(problems, [])
+
+        # Real toolchain mismatches (wasmtime, node, cliSha256) must fail and name the differing field.
+        for field, bad_val in (
+            ("wasmtime", "wasmtime 51.0.0 (deadbeef 2026-01-01)"),
+            ("node", "v22.0.0"),
+            ("cliSha256", "0" * 64),
+        ):
+            bad_env = {**shard1_env, field: bad_val}
+            _, bad_problems = gate.combine_shards(
+                self.manifest,
+                [make_shard(1, 2, shard1_env), make_shard(2, 2, bad_env)],
+            )
+            self.assertTrue(
+                any(
+                    "shard 2/2 environment differs from shard 1" in p and field in p
+                    for p in bad_problems
+                ),
+                f"expected mismatch naming {field!r}, got: {bad_problems}",
+            )
 
 
 if __name__ == "__main__":

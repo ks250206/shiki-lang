@@ -99,6 +99,8 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 ## HDF5 に保存して読み戻す
 
+一般の HDF5 ファイルを読むだけなら、Python は不要です。[科学データの形式](../scientific-formats/#hdf5-を読む)を参照してください。ここでは、等間隔の信号を h5py で書き込みます。
+
 `std.hdf5` はネイティブ CLI で `scripts/hdf5.py` を起動し、h5py を使って等間隔の `Signal[F64]` を保存します。`examples/hdf5.shiki` は単位に `µV` を使い、読み戻した信号と元の信号が等しいことを検査します。
 
 リポジトリ直下で次のコマンドを実行します。専用のディレクトリを作り、書き込みと読み込みに使う 2 つのコマンドを引数まで指定して許可します。

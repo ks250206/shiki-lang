@@ -593,6 +593,10 @@ impl Vm<'_> {
         // Output streams in argument order while the tasks run (ADR 0166).
         let relay = Relay::new(width, capture_cap);
         let relay = &relay;
+        let parent_chain = crate::host::current_task_chain();
+        let chains: Vec<Vec<u64>> = (0..width)
+            .map(|_| crate::host::child_task_chain(&parent_chain))
+            .collect();
         let run = |i: usize, t, out: &mut dyn Write| {
             let scope = crate::host::Scope::new(stop.clone(), width);
             let mut control = control.clone();
@@ -620,8 +624,11 @@ impl Vm<'_> {
                 fuel: None,
                 call_stack: call_stack.clone(),
             };
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.start(t)))
-                .unwrap_or_else(|_| Err(error()));
+            let chain = &chains[i];
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::host::with_task_chain(chain, || vm.start(t))
+            }))
+            .unwrap_or_else(|_| Err(error()));
             if res.is_ok() {
                 scope.leave();
             }

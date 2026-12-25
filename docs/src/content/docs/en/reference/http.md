@@ -5,8 +5,8 @@ description: Pure HTTP helpers (std.http), persistent servers & clients (std.web
 
 ## Module Split
 
-- **[`std.http`](../std/http/) (Pure)**: Request/Response construction, headers, status codes, JSON/HTML/redirect builders, query/cookie/form decoding, flat async routing (`try_route_async`, `try_route_params_async`, `matches`, `path_only`), and fallible middleware (`Middleware`, `try_wrap_async`, `pass`, `keep`).
-- **[`std.web`](../std/web/) (Host Network)**: Persistent HTTP/1.1 & HTTP/2 servers and clients (CLI interpreter and Native with `--policy`). Bodies are buffered, or [streamed](../../guide/http-streaming/) with server-sent events on top.
+- **[`std.http`](../std/http/) (Pure)**: Request/Response construction, headers, status codes, JSON/HTML/redirect builders, query/cookie/form decoding, in-memory `CookieJar` & RFC 9110 `parse_http_date`, flat async routing (`try_route_async`, `try_route_params_async`, `matches`, `path_only`), and fallible middleware (`Middleware`, `try_wrap_async`, `pass`, `keep`).
+- **[`std.web`](../std/web/) (Host Network)**: Persistent HTTP/1.1 & HTTP/2 servers and clients (`web.request`, `web.https`, `web.send`), [streamed bodies](../../guide/http-streaming/) with server-sent events, plus the configurable HTTP client (`web.client`, `web.ClientOptions`, `web.fetch`, `web.client_request`, `web.client_https`) with opt-in redirects, gzip auto-decompression, cookie jar, and explicit HTTP proxy (Interpreter & Native Core `--pipeline core` + `--policy`).
 - **[`std.net`](../std/net/) (Host Network)**: Policy-gated DNS resolution, TCP streams, TLS, and WebSocket connections (CLI interpreter + `--policy`).
 - **[`std.url`](../std/url/) / [`std.mime`](../std/mime/) / [`std.ip`](../std/ip/) / [`std.cache`](../std/cache/) / [`std.session`](../std/session/)**: Supporting web primitives.
 
@@ -114,6 +114,38 @@ Listening needs a grant in `tcp_listen`, which is separate from `listen` for HTT
 - `Tcp.close(l)` closes only the listener. Waiting accepts end with `Err("listener closed")` and accepted streams stay usable. Listeners and streams that are not closed explicitly close with their last reference.
 
 The interpreter and `--target native --pipeline core` support TCP servers. Other targets fail to build with `SHK-B001`. The connection is not encrypted, so use it on trusted networks. [ADR 0377](https://github.com/ks250206/shiki-lang/blob/main/specification/0377-tcp-server-listen-accept.md) has the complete rules.
+
+## Configurable HTTP Client
+
+`web.request`, `web.https`, and `web.send` remain single-round-trip low-level operations with no automatic redirects, decompression, cookies, or proxy handling. For higher-level client workflows, construct a `web.Client` with `web.ClientOptions` where each capability is independent and disabled by default ([ADR 0384](https://github.com/ks250206/shiki-lang/blob/main/specification/0384-http-client-extensions.md)):
+
+```shiki
+import std.bytes
+import std.http
+import std.web
+
+async fn fetch_example() -> Result[String, String] effects { Async, Clock, Network } {
+  let c = web.client(web.ClientOptions {
+    max_redirects: 5,
+    auto_decompress: true,
+    max_response_bytes: 65536,
+    use_cookies: true,
+    proxy: None,
+  })?
+  let first = await web.fetch(c, "https://localhost:8443/login", http.post("/").with_text_body("u=a")?)?
+  let second = await web.fetch(first.client, "https://localhost:8443/me", http.get("/"))?
+  bytes.from_utf8(second.response.body)
+}
+```
+
+| Capability | Option (default) | Behavior & Security Invariants |
+| --- | --- | --- |
+| Redirects | `max_redirects: Int` (`0`, range `0..=20`) | Follows `301`/`302` (`POST` -> `GET`, drops body), `303` (non-`GET`/`HEAD` -> `GET`, drops body), and `307`/`308` (preserves method and body). Re-checks every hop against `Policy` (`network`/`tls`/`dns`), preserves the URL authority in `Host` for direct HTTP, strips `Authorization`, `Proxy-Authorization`, `Cookie`, and `Host` on cross-origin hops, rejects `https` -> `http` downgrades, and returns `Err` on loops or exceeding `max_redirects`. |
+| Auto-decompression | `auto_decompress: Bool` (`false`), `max_response_bytes: Int` (`65536`, range `1..=524288`) | Sends `Accept-Encoding: gzip` when not set by caller and decodes `Content-Encoding: gzip` / `x-gzip`. Enforces `max_response_bytes` on the **decompressed** output so small compressed responses expanding past the cap fail cleanly without OOM. |
+| Cookie Jar | `use_cookies: Bool` (`false`), pure `http.CookieJar` | Honors `Domain`, `Path`, `Secure`, `Max-Age`, and `Expires` (and returns updated state in `FetchResult.client`), refreshing the clock per hop on `fetch`/`client_request`/`client_https`. Without a public suffix list, `Domain` is restricted strictly to the issuing host; `__Host-` requires an explicit `Path=/`. Combined outgoing `Cookie` headers are capped at 8,192 bytes. Use `*_at(..., now_ms)` variants for deterministic single-timestamp tests without `Clock`. |
+| HTTP Proxy | `proxy: Option[String]` (`None`) | Explicit `http://host:port` only; **never** reads `HTTP_PROXY` / `HTTPS_PROXY` environment variables. Authorizes **both** the proxy endpoint (`network`/`dns`) and every target destination hop (`dns` + `network`, rejecting bare numeric IPs) against `Policy`. Plaintext HTTP proxies reject `https://` targets rather than falling back to cleartext. |
+
+All four capabilities produce identical outputs and errors on both the reference Interpreter and Native Core (`shiki build --target native --pipeline core`).
 
 ## WASI 0.2 HTTP handlers
 

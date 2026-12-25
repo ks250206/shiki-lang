@@ -20,6 +20,36 @@ pub(super) struct Grant {
     cwd: String,
 }
 
+/// The variables a program asks for, without a duplicate.
+pub(super) fn environment(pairs: &Value) -> Result<BTreeMap<String, String>> {
+    let mut env = BTreeMap::new();
+    for pair in array(pairs) {
+        let Value::Variant(_, fields, _) = pair else {
+            unreachable!("checked pair")
+        };
+        let (key, value) = (text(&fields[0]), text(&fields[1]));
+        if key.is_empty()
+            || key.contains(['=', '\0'])
+            || value.contains('\0')
+            || env.insert(key.to_owned(), value.to_owned()).is_some()
+        {
+            return Err("invalid or duplicate environment variable".into());
+        }
+    }
+    Ok(env)
+}
+
+/// A `ProcessOutput`.
+pub(super) fn output(code: i32, out: String, err: String) -> Result<Value> {
+    let fields = [
+        ("code".into(), int(code.into())),
+        ("stdout".into(), string(out)),
+        ("stderr".into(), string(err)),
+    ];
+    Value::record(crate::types::PROCESS_OUTPUT, fields.into(), Span::default())
+        .map_err(|e| e.message.into())
+}
+
 impl Policy {
     pub(super) async fn process(&self, ctrl: &Control, name: &str, a: &[Value]) -> Result<Value> {
         let path = text(&a[0]);
@@ -43,20 +73,7 @@ impl Policy {
             if input.len() > LIMIT {
                 return Err("input exceeds 64 KiB".into());
             }
-            let mut env = BTreeMap::new();
-            for pair in array(&a[3]) {
-                let Value::Variant(_, fields, _) = pair else {
-                    unreachable!("checked pair")
-                };
-                let (key, value) = (text(&fields[0]), text(&fields[1]));
-                if key.is_empty()
-                    || key.contains(['=', '\0'])
-                    || value.contains('\0')
-                    || env.insert(key.to_owned(), value.to_owned()).is_some()
-                {
-                    return Err("invalid or duplicate environment variable".into());
-                }
-            }
+            let env = environment(&a[3])?;
             let cwd = text(&a[4]);
             if (!cwd.is_empty() && !Path::new(cwd).is_absolute())
                 || !self.spawns.iter().any(|grant| {
@@ -137,11 +154,7 @@ impl Policy {
                     return Ok(string(out));
                 }
                 let code = status.code().ok_or("process terminated without exit code")?;
-                Value::record(crate::types::PROCESS_OUTPUT, [
-                    ("code".into(),int(code.into())),
-                    ("stdout".into(),string(out)),
-                    ("stderr".into(),string(err)),
-                ].into(), Span::default()).map_err(|e| e.message.into())
+                output(code, out, err)
             } => result
         };
         if result.is_err() {

@@ -1283,3 +1283,468 @@ async fn main() -> Result[Unit, String] effects { Async, Network } {
         assert!(size < limit << 20, "{name}: {size}");
     }
 }
+
+fn serve_raw_http(
+    handler: impl Fn(&str, &[(String, String)], &[u8]) -> Vec<u8> + Send + Sync + 'static,
+) -> String {
+    let handler = std::sync::Arc::new(handler);
+    serve(move |mut stream| {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let request_line = lines.next().unwrap_or("").to_owned();
+        let mut headers = Vec::new();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let k_low = k.trim().to_ascii_lowercase();
+                let v_trim = v.trim().to_owned();
+                if k_low == "content-length" {
+                    content_len = v_trim.parse().unwrap_or(0);
+                }
+                headers.push((k_low, v_trim));
+            }
+        }
+        let mut body = buf[head_end + 4..].to_vec();
+        while body.len() < content_len {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+            }
+        }
+        body.truncate(content_len);
+        let reply = handler(&request_line, &headers, &body);
+        let _ = stream.write_all(&reply);
+        let _ = stream.flush();
+    })
+}
+
+fn spawn_tls_http_server(cert_der: Vec<u8>, key_der: Vec<u8>, plain_addr: String) -> String {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let config = std::sync::Arc::new(
+        tokio_rustls::rustls::ServerConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+        )
+        .unwrap(),
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let config = config.clone();
+            let plain_addr = plain_addr.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let Ok(conn) = tokio_rustls::rustls::ServerConnection::new(config) else {
+                    return;
+                };
+                let mut tls = tokio_rustls::rustls::StreamOwned::new(conn, stream);
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    match tls.read(&mut tmp) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let mut lines = head.split("\r\n");
+                let req_line = lines.next().unwrap_or("");
+                let target = req_line.split_whitespace().nth(1).unwrap_or("");
+                let cookie = lines
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("cookie").then(|| v.trim())
+                    })
+                    .unwrap_or("none");
+                let reply = match target {
+                    "/downgrade" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{plain_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    "/login" => "HTTP/1.1 302 Found\r\nLocation: /me\r\nSet-Cookie: s=topsecret; Path=/; Secure; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                    "/me" => {
+                        let body = format!("me:{cookie}");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                };
+                let _ = tls.write_all(reply.as_bytes());
+                let _ = tls.flush();
+            });
+        }
+    });
+    addr
+}
+
+#[test]
+fn http_client_extensions_match_the_interpreter() {
+    // RFC 1952 gzip of b"hello-gzip" (30 bytes) and b"Z" * 65536 (97 bytes).
+    const HELLO_GZ: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 203, 72, 205, 201, 201, 215, 77, 175, 202, 44, 0, 0,
+        168, 174, 66, 39, 10, 0, 0, 0,
+    ];
+    const BOMB_GZ: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 129, 0, 0, 0, 0, 128, 32, 207, 253, 65, 22,
+        169, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 106, 142, 132, 137, 244, 0, 0, 1, 0,
+    ];
+    let hello_gz = HELLO_GZ.to_vec();
+    let bomb_gz = BOMB_GZ.to_vec();
+
+    let addr_b = serve_raw_http(|req_line, headers, body| {
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let host = headers
+            .iter()
+            .find(|(k, _)| k == "host")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        if target == "/big" {
+            let big = "R".repeat(2048);
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big}",
+                big.len()
+            )
+            .into_bytes();
+        }
+        if target == "/echo" {
+            let payload = format!("host={host} len={}", body.len());
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+            .into_bytes();
+        }
+        let auth = headers
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        let pauth = headers
+            .iter()
+            .find(|(k, _)| k == "proxy-authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        let cookie = headers
+            .iter()
+            .find(|(k, _)| k == "cookie")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        let payload = format!(
+            "{method} {target} host={host} auth={auth} pauth={pauth} cookie={cookie} body={}",
+            String::from_utf8_lossy(body)
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+        .into_bytes()
+    });
+    let port_b = addr_b.rsplit_once(':').unwrap().1.to_owned();
+
+    let denied_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let denied_hits_c = denied_hits.clone();
+    let addr_denied = serve_raw_http(move |_, _, _| {
+        denied_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nNOPE".to_vec()
+    });
+
+    let blocked_proxy_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let blocked_proxy_hits_c = blocked_proxy_hits.clone();
+    let blocked_proxy = serve_raw_http(move |_, _, _| {
+        blocked_proxy_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nNOPE".to_vec()
+    });
+
+    let port_b_for_proxy = port_b.clone();
+    let proxy_addr = serve_raw_http(move |req_line, headers, _| {
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let host = headers
+            .iter()
+            .find(|(k, _)| k == "host")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        let cookie = headers
+            .iter()
+            .find(|(k, _)| k == "cookie")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        if target.ends_with("/redir-denied") {
+            return format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://denied.invalid:{port_b_for_proxy}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+        }
+        if target.ends_with("/not-modified") {
+            return b"HTTP/1.1 304 Not Modified\r\nContent-Length: 123\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n".to_vec();
+        }
+        if target.ends_with("/te-stacked") {
+            return b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec();
+        }
+        let chunk = format!("{method} {target} host={host} cookie={cookie}");
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nSet-Cookie: px=1; Path=/\r\nConnection: close\r\n\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+            chunk.len()
+        )
+        .into_bytes()
+    });
+
+    let addr_b_c = addr_b.clone();
+    let addr_denied_c = addr_denied.clone();
+    let port_b_for_a = port_b.clone();
+    let addr_a = serve_raw_http(move |req_line, headers, body| {
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let auth = headers
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        let cookie = headers
+            .iter()
+            .find(|(k, _)| k == "cookie")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        let ct = headers
+            .iter()
+            .find(|(k, _)| k == "content-type")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("none");
+        match target {
+            "/r302" => b"HTTP/1.1 302 Found\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/r301" => b"HTTP/1.1 301 Moved Permanently\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/r303" => b"HTTP/1.1 303 See Other\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/r307" => b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/r308" => b"HTTP/1.1 308 Permanent Redirect\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/cross" => format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{addr_b_c}/land\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ).into_bytes(),
+            "/cross-dns" => format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port_b_for_a}/via-dns\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ).into_bytes(),
+            "/to-denied" => format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{addr_denied_c}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ).into_bytes(),
+            "/to-denied-dns" => format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://denied.invalid:{port_b_for_a}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ).into_bytes(),
+            "/space-loc" => b"HTTP/1.1 302 Found\r\nLocation: /a b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/loop-a" => b"HTTP/1.1 302 Found\r\nLocation: /loop-b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/loop-b" => b"HTTP/1.1 302 Found\r\nLocation: /loop-a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/chain-1" => b"HTTP/1.1 302 Found\r\nLocation: /chain-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/chain-2" => b"HTTP/1.1 302 Found\r\nLocation: /chain-3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/chain-3" => b"HTTP/1.1 302 Found\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/gz" => {
+                let mut r = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    hello_gz.len()
+                )
+                .into_bytes();
+                r.extend_from_slice(&hello_gz);
+                r
+            }
+            "/bomb" => {
+                let mut r = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bomb_gz.len()
+                )
+                .into_bytes();
+                r.extend_from_slice(&bomb_gz);
+                r
+            }
+            _ => {
+                let payload = format!(
+                    "{method} {target} auth={auth} cookie={cookie} ct={ct} body={}",
+                    String::from_utf8_lossy(body)
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+                .into_bytes()
+            }
+        }
+    });
+
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let tls_addr = spawn_tls_http_server(
+        cert.der().to_vec(),
+        signing_key.serialize_der(),
+        addr_b.clone(),
+    );
+
+    let policy = json!({
+        "clock": true,
+        "network": [&addr_a, &addr_b, &tls_addr, &proxy_addr],
+        "dns": ["localhost"],
+        "tls": [{"address": &tls_addr, "name": "localhost", "ca_der": cert.der().as_ref()}],
+    });
+    let case = Case::new(fixture!("http_client"), &policy);
+
+    // Run both Interpreter AND Native Core with HTTP_PROXY/HTTPS_PROXY set in env
+    // to prove env vars are NEVER implicitly read!
+    let args = [
+        addr_a.as_str(),
+        addr_b.as_str(),
+        addr_denied.as_str(),
+        tls_addr.as_str(),
+        proxy_addr.as_str(),
+        blocked_proxy.as_str(),
+        port_b.as_str(),
+    ];
+    let env_proxy = format!("http://{blocked_proxy}");
+    let mut interp_cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    interp_cmd
+        .current_dir(&case.dir)
+        .args(["run", "main.shiki", "--policy", "policy.json", "--"])
+        .args(args)
+        .env("HTTP_PROXY", &env_proxy)
+        .env("HTTPS_PROXY", &env_proxy)
+        .env("http_proxy", &env_proxy)
+        .env("https_proxy", &env_proxy);
+    let expected = finish(spawn(interp_cmd));
+    assert!(
+        expected.status.success(),
+        "interpreter failed: {expected:?}"
+    );
+    let expected_out = text(&expected.stdout);
+
+    case.build("app", None);
+    let mut runs = vec![("app", 1), ("app", 4)];
+    if let Some(cc) = sanitizer(case.dir.path()) {
+        case.build("app-san", Some(&cc));
+        runs.push(("app-san", 4));
+    }
+    for (exe, workers) in runs {
+        let mut cmd = case.native(exe, workers, &args);
+        cmd.env("HTTP_PROXY", &env_proxy)
+            .env("HTTPS_PROXY", &env_proxy)
+            .env("http_proxy", &env_proxy)
+            .env("https_proxy", &env_proxy);
+        let o = finish(spawn(cmd));
+        let label = format!("{exe}, {workers} workers: {o:?}");
+        assert_eq!(text(&o.stdout), expected_out, "{label}");
+        assert_eq!(o.status.code(), expected.status.code(), "{label}");
+        balanced(&text(&o.stderr));
+    }
+
+    let cross_expected =
+        format!("cross:GET /land host={addr_b} auth=none pauth=none cookie=none body=\n");
+    let dns_expected = format!(
+        "dns:GET /via-dns host=localhost:{port_b} auth=none pauth=none cookie=none body=\n"
+    );
+    let vhost_expected =
+        format!("vhost:GET /app host=localhost:{port_b} auth=none pauth=none cookie=none body=\n");
+    let proxy1_expected = format!(
+        "proxy1:GET http://localhost:{port_b}/chunked host=localhost:{port_b} cookie=none\n"
+    );
+    let proxy2_expected = format!(
+        "proxy2:GET http://localhost:{port_b}/chunked host=localhost:{port_b} cookie=px=1\n"
+    );
+    let direct_expected = format!(
+        "direct_env_ignored:GET /direct host={addr_b} auth=none pauth=none cookie=none body=\n"
+    );
+    for line in [
+        "default:302 0\n",
+        "same:GET /done auth=Bearer tok cookie=k=1 ct=none body=\n",
+        cross_expected.as_str(),
+        dns_expected.as_str(),
+        vhost_expected.as_str(),
+        "301:GET /done auth=none cookie=none ct=none body=\n",
+        "303:GET /done auth=none cookie=none ct=none body=\n",
+        "307:POST /done auth=none cookie=none ct=text/plain; charset=utf-8 body=keep7\n",
+        "308:POST /done auth=none cookie=none ct=text/plain; charset=utf-8 body=keep8\n",
+        "denied_net:true\n",
+        "denied_dns:true\n",
+        "space_loc:true\n",
+        "loop:Err(\"redirect loop detected\")\n",
+        "max:Err(\"too many redirects\")\n",
+        "downgrade:Err(\"refusing HTTPS to HTTP downgrade redirect\")\n",
+        "tls_cookie:me:s=topsecret\n",
+        "secure_http:None\n",
+        "secure_https:Some(\"s=topsecret\")\n",
+        "gz:hello-gzip ce=none\n",
+        "bomb:Err(\"decompressed data exceeds limit\")\n",
+        "jar_app:Some(\"a=1\")\n",
+        "jar_app_tls:Some(\"a=1; seq=1\")\n",
+        "jar_apple:None\n",
+        "jar_expired:None\n",
+        "bogus_date:true\n",
+        "cookie_cap:Err(\"Cookie header exceeds 8192 bytes\")\n",
+        proxy1_expected.as_str(),
+        proxy2_expected.as_str(),
+        "proxy_redir_denied:true\n",
+        "proxy_304:304 0 123\n",
+        "proxy_te_stacked:true\n",
+        "proxy_https:Err(\"HTTPS via HTTP proxy (CONNECT tunnel) is not supported\")\n",
+        "proxy_denied:Err(\"permission denied: Tcp.connect\")\n",
+        direct_expected.as_str(),
+    ] {
+        assert!(
+            expected_out.contains(line),
+            "missing {line:?} in:\n{expected_out}"
+        );
+    }
+    assert_eq!(denied_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        blocked_proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    // Second policy run on the SAME compiled binary: non-default body_limit & receive_limit
+    // must apply identically to hostname URLs (http://localhost:<port>) and numeric IP URLs!
+    let limits_policy = json!({
+        "network": [&addr_b],
+        "dns": ["localhost"],
+        "body_limit": 1024,
+        "receive_limit": 1024,
+    });
+    fs::write(case.path("policy.json"), limits_policy.to_string()).unwrap();
+    let limits_args = [
+        addr_a.as_str(),
+        addr_b.as_str(),
+        addr_denied.as_str(),
+        tls_addr.as_str(),
+        proxy_addr.as_str(),
+        blocked_proxy.as_str(),
+        port_b.as_str(),
+        "limits",
+    ];
+    let limits_out = case.compare(&limits_args, || {});
+    assert_eq!(
+        limits_out,
+        format!(
+            "limits_small:host=localhost:{port_b} len=512\nlimits_post_eq:true true\nlimits_recv_eq:true true\n"
+        )
+    );
+}

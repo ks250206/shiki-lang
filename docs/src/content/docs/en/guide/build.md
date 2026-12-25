@@ -17,11 +17,10 @@ The release CLI uses the self-hosted Stage 2 compiler for native builds. For dev
 └─ shiki build (Stage 2)
    ├─ Core IR
    │  ├─ native  → Cranelift → object + shiki-rt → executable
-   │  ├─ wasm    → WASI Preview 1 module
+   │  ├─ wasm    → WASI Preview 1 module (default)
    │  ├─ wasip2  → WASI Preview 2 component
    │  └─ wasm-gc → WasmGC module + ES host
-   ├─ js → transpile → standalone ES module (+ optional WebGPU)
-   └─ fallback (wasm only) → runner + source
+   └─ js → transpile → standalone ES module (+ optional WebGPU)
 ```
 
 For native AOT, the system linker combines Cranelift objects with the C99 runtime `shiki-rt`. When a program needs extended standard library providers, the CLI links `libshiki_providers.a` on Unix or `shiki_providers.lib` on MSVC. For direct Preview 1 output it links the `shiki_providers.wasm` reactor into the module as needed. These [prebuilt providers](https://github.com/ks250206/shiki-lang/blob/main/specification/0313-prebuilt-stdlib-provider-archives.md) ship with the CLI. Direct Preview 1 modules require Wasmtime 51+ with GC, function references and exceptions enabled.
@@ -54,22 +53,22 @@ Native builds use the Stage 2 checker. It reports most errors as `shiki check` d
 
 Keep using `shiki run` and `shiki test` for development runs and `@test` functions. Both use the reference interpreter, so they also accept programs that report `SHK-B001`. `shiki prove` checks proofs with a solver such as Z3 and does not run the program.
 
-For Preview 1 modules (`--target wasm`), `auto` bundles the [ADR 0314 runner](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md) when a program is outside the range of the direct emitter. `core` rejects that fallback and `legacy` explicitly selects the runner.
+For Preview 1 modules (`--target wasm`, as well as `shiki build` when `--target` is omitted), `auto` also emits direct Wasm only and never falls back automatically to bundling the interpreter ([ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)). Unsupported features and single functions exceeding 50,000 expressions fail cleanly with a positioned `SHK-B001` and leave no stale previous `.wasm` artifact behind. `core` names the same direct route explicitly, while only explicit `--pipeline legacy` bundles the [ADR 0314 runner](https://github.com/ks250206/shiki-lang/blob/main/specification/0314-zero-runtime-cargo-rustc-build-pipeline.md).
 
 Native Core specializes functions with explicit `const N: Nat` arguments and keeps distinct tensor dimensions. For `a ?? b`, it evaluates `a` once and runs `b` only for `None`. If both operands have type `Option[Int]`, the result keeps that type. If `a` is `Some(None)` of type `Option[Option[Int]]` and `b` has type `Option[Int]`, the result is `None` and `b` does not run. String prefixes, structs and named enum variants can be matched with guards. A false guard continues at the next arm without evaluating the subject again.
 
-The Preview 1 runner uses `shiki.wasm`. Before packaging, `check_bundle(wasm=true)` rejects reachable host calls such as `Fs`, `Http` and `Sql` that the program does not handle itself. Direct Preview 1 output can use granted directories. [Preview 2 and WasmGC](../../reference/targets/) are AOT-only and have no runner fallback.
+The explicit `--pipeline legacy` Preview 1 runner uses `shiki.wasm`. Before packaging, `check_bundle(wasm=true)` rejects reachable host calls such as `Fs`, `Http` and `Sql` that the program does not handle itself. Direct Preview 1 output can use granted directories. [Preview 2 and WasmGC](../../reference/targets/) are AOT-only and reject `--pipeline legacy`.
 
-When distributing a runner bundle, remember that it contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. Use `--pipeline core` to restrict a Preview 1 build to direct output. Host restrictions still apply. For WASI 0.2 commands use `--target wasip2`. To expose pure public functions as a typed library use `--target component`. Both use direct code generation.
+When distributing a runner bundle created with explicit `--pipeline legacy`, remember that it contains **source text and diagnostic paths**. You can move it without the project directory. The WASI snapshot is limited to 16 MiB including its length. Running a direct Preview 1 module requires Wasmtime 51+ with GC, function references and exceptions enabled (`wasmtime run -W gc=y,function-references=y,exceptions=y app.wasm`). For WASI 0.2 commands use `--target wasip2`. To expose pure public functions as a typed library use `--target component`. Both use direct code generation.
 
 ### Bundling the interpreter is deprecated
 
-`shiki build --target native --pipeline legacy` packs the interpreter and your source text into one executable, as earlier versions did. The next version will remove it, so every such build prints the warning `SHK-B007`. The same applies when `SHIKI_PIPELINE=legacy` is set.
+`shiki build --target native --pipeline legacy` and `shiki build --target wasm --pipeline legacy` (including omitted `--target`) pack the interpreter and your source text into one artifact, as earlier versions did. Because bundling is scheduled for removal, every such build prints the warning `SHK-B007` to stderr. The same applies when `SHIKI_PIPELINE=legacy` is set ([ADR 0368](https://github.com/ks250206/shiki-lang/blob/main/specification/0368-native-aot-default-no-fallback.md), [ADR 0373](https://github.com/ks250206/shiki-lang/blob/main/specification/0373-phase15-no-wasip1-fallback.md)).
 
 If a build now stops with `SHK-B001`:
 
-1. Replace the feature at the reported position with a supported one. For example, use `Int` or the `BigInt` of `std.exact` instead of `I128`, and `Set` instead of `EnumSet`.
-2. If you do not need to distribute the program, run it with `shiki run`.
+1. Replace or migrate the feature at the reported position: e.g., use `Int` or `std.exact` `BigInt` instead of `I128` on native, switch WASI networking programs from `--target wasm` to `--target wasip2`, or split functions exceeding 50,000 expressions into smaller helpers or external data.
+2. If you do not need to distribute the program, run it with `shiki run` (`shiki run`, `shiki test`, and `shiki prove` are unchanged).
 3. Only if you cannot change the program yet, add `--pipeline legacy` and [open an issue](https://github.com/ks250206/shiki-lang/issues) for the feature you need.
 
 Native and bundled executables both accept `--policy FILE`, `--format=json` and program arguments after `--`.
@@ -240,6 +239,7 @@ The run writes `data/report.txt` and removes the temporary directory on exit.
 | `file_limit` | Maximum bytes for one read or write, 4 MiB by default |
 | `environment` | Variable names visible to `Env.get` and `Env.list` |
 | `processes`, `spawns` | `Process.run` and `Process.spawn`. The full argument list, environment, working directory and use of standard input must match |
+| `starts` | [`start` of `std.process`](../process/): grants per directory, output to files and deadlines of up to 7 days |
 | `timeout_ms` | Time to wait for a child process, and the longest `Task.sleep` if it exceeds 10 seconds |
 | `system`, `signals` | Individual `Sys.*` facts, and signals delivered after `Signal.listen` |
 | `random` | `Random.bytes` and the generators of `std.uuid`, `std.ulid` and `std.nanoid` |
@@ -253,7 +253,7 @@ Copies of a handle such as `FileReader`, `FileWriter` or `FileLines` share one p
 - Environment variables, OS randomness, child processes, `Sys.*`, `Signal.*` and `Fs` operations other than reading files require Linux or macOS. Windows builds report `SHK-B001`.
 - `Cli.stdin`, `Cli.read_frame`, `cli.parse`, `Fs.lines` with an encoding, `std.sys.with_temp_dir` and test handlers are not available. With `--pipeline core` they report `SHK-B001`.
 - Native file operations never follow symbolic links. `cpu_count` is the number of usable CPUs and ignores cgroup quotas.
-- `std.parquet`, `std.netcdf`, `std.tiff`, `std.zarr` and `std.random` compute through the prebuilt providers. `std.columnar` and `std.hdf5` still run their Python scripts as child processes.
+- `std.parquet`, `std.netcdf`, `std.tiff`, `std.zarr` and `std.random` compute through the prebuilt providers. So do `inspect` and `decode` of `std.hdf5`. `std.columnar` and the `Bridge` of `std.hdf5` still run their Python scripts as child processes.
 
 ## Native servers and databases
 

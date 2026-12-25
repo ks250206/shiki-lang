@@ -11,10 +11,13 @@ const PT: f64 = 72.0 / 25.4;
 const INK: &str = "#202020";
 /// Figure JSON and plot input size in bytes (32 MiB; SVG output may be 4x).
 const LIMIT: usize = 32 * 1024 * 1024;
-/// Points in one series (ADR 0134).
-pub(crate) const POINTS: usize = 65_536;
+/// Points in one series (ADR 0388).
+pub(crate) const POINTS: usize = 262_144;
+/// Points in one panel, its inset included. std.plot counts the samples
+/// before it cuts them. This bounds what is left, whatever the caller sent.
+const PANEL_POINTS: usize = 2_097_152;
 /// Series in one panel.
-const SERIES: usize = 12;
+const SERIES: usize = 128;
 
 #[derive(Deserialize)]
 struct Article {
@@ -77,6 +80,16 @@ struct Series {
     x_unit: String,
     y_unit: String,
     edges: Vec<f64>,
+    /// Gaps or clipping apply (ADR 0388). std.plot has already cut x and y to
+    /// the visible points, possibly none, and paths holds the polylines.
+    #[serde(default)]
+    open: bool,
+    #[serde(default)]
+    paths: Vec<[Vec<f64>; 2]>,
+    /// Bars may start at a limit when the axis excludes zero. Gaps alone do
+    /// not set this.
+    #[serde(default)]
+    clip: bool,
 }
 #[derive(Deserialize)]
 struct Field {
@@ -593,7 +606,7 @@ impl Chart<'_> {
                 "series '{name}': units must be at most 80 characters without control characters"
             ));
         }
-        if !(1..=POINTS).contains(&n) {
+        if n > POINTS || (n == 0 && !s.open) {
             return Err(format!(
                 "series '{name}' has {n} points; a series holds 1 to {POINTS} points"
             ));
@@ -660,7 +673,10 @@ impl Chart<'_> {
                 "series '{name}': a band needs a line or scatter series of at least 2 points with increasing x"
             ));
         }
-        if hist && (s.edges.len() != n + 1 || s.edges.windows(2).any(|pair| pair[0] >= pair[1])) {
+        if hist
+            && n > 0
+            && (s.edges.len() != n + 1 || s.edges.windows(2).any(|pair| pair[0] >= pair[1]))
+        {
             return Err(format!(
                 "series '{name}': a histogram needs {} increasing bin edges",
                 n + 1
@@ -688,6 +704,13 @@ impl Chart<'_> {
                 s.x[i], s.y[i]
             )
         };
+        // A clipped axis can exclude zero. Its bars then start at the limit.
+        let zero = if bars && s.clip {
+            0f64.max(axis.low.min(axis.high))
+                .min(axis.low.max(axis.high))
+        } else {
+            0.
+        };
         for i in 0..n {
             let mut xi = px(s.x[i]).map_err(|e| outside(i, e))?;
             let yi = py(s.y[i]).map_err(|e| outside(i, e))?;
@@ -699,7 +722,7 @@ impl Chart<'_> {
                     (xi - self.size * 0.6, self.size * 1.2 / count)
                 };
                 xi = left + (slot + 0.5) * step;
-                write_rect(&mut marks, xi - step * 0.45, yi, step * 0.9, py(0.)? - yi);
+                write_rect(&mut marks, xi - step * 0.45, yi, step * 0.9, py(zero)? - yi);
             } else {
                 let op = if i == 0 { 'M' } else { 'L' };
                 write!(line, "{op}{xi:.3} {yi:.3}").unwrap();
@@ -722,6 +745,22 @@ impl Chart<'_> {
                     for cap in [hi, lo] {
                         write!(limits, "M{:.3} {cap:.3}H{:.3}", xi - radius, xi + radius).unwrap();
                     }
+                }
+            }
+        }
+        if s.open {
+            // A segment that enters and leaves the frame adds two vertices.
+            if s.paths.iter().map(|[xs, _]| xs.len()).sum::<usize>() > 2 * POINTS {
+                return Err(format!("series '{name}': too many polyline points"));
+            }
+            line.clear();
+            for [xs, ys] in &s.paths {
+                if xs.len() != ys.len() {
+                    return Err(format!("series '{name}': invalid polyline"));
+                }
+                for (i, (&u, &v)) in xs.iter().zip(ys).enumerate() {
+                    let op = if i == 0 { 'M' } else { 'L' };
+                    write!(line, "{op}{:.3} {:.3}", px(u)?, py(v)?).unwrap();
                 }
             }
         }
@@ -959,6 +998,12 @@ fn paper(input: &str) -> Data<String> {
         if !label(&tile.label) {
             return Err("invalid panel label".into());
         }
+        let held = |a: &Axes| a.traces.iter().map(|t| t.data.x.len()).sum::<usize>();
+        if held(&tile.axes) + tile.inset.as_ref().map_or(0, held) > PANEL_POINTS {
+            return Err(format!(
+                "a panel holds at most {PANEL_POINTS} points in total"
+            ));
+        }
         let x = (i % cols) as f64 * cell_w;
         let y = top + (i / cols) as f64 * cell_h;
         let caption = if tile.label.is_empty() {
@@ -1028,4 +1073,50 @@ pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
         render_plot_json(input).map(|t| t.0)
     };
     result(out.map(string), span)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn series(n: usize, extra: &str) -> String {
+        let v = vec!["1.5"; n].join(",");
+        format!(
+            r#"{{"data":{{"name":"s","kind":"KIND","x":[{v}],"y":[{v}],"x_unit":"","y_unit":"","edges":[]{extra}}},"bounds":"none","lower":[],"upper":[],"right":false,"width":0.8,"marker":"circle","dash":"solid"}}"#
+        )
+    }
+
+    fn axes(traces: &str) -> String {
+        let axis = r#"{"label":"a","low":1,"high":2,"intervals":2}"#;
+        format!(
+            r#"{{"x":{axis},"y":{axis},"right":null,"log_x":false,"log_y":false,"traces":[{traces}],"field":null}}"#
+        )
+    }
+
+    fn figure(main: &str, inset: &str) -> Data<String> {
+        paper(&format!(
+            r##"{{"title":"","style":{{"width_mm":89,"height_mm":65,"font":"Arial","pt":7,"columns":1,"palette":["#000000"],"legend":"none","inward":true,"minor":1}},"panels":[{{"axes":{},"label":"","inset":{inset}}}]}}"##,
+            axes(main)
+        ))
+    }
+
+    #[test]
+    fn a_panel_total_includes_its_inset() {
+        // Eight full series fill a panel. One more point in the inset fails.
+        let full = vec![series(POINTS, ""); 8]
+            .join(",")
+            .replace("KIND", "scatter");
+        let one = series(1, "").replace("KIND", "scatter");
+        let error = "a panel holds at most 2097152 points in total";
+        assert_eq!(figure(&full, &axes(&one)).unwrap_err(), error);
+        assert_eq!(figure(&format!("{full},{one}"), "null").unwrap_err(), error);
+        assert!(figure(&one, &axes(&one)).is_ok());
+    }
+
+    #[test]
+    fn only_the_clip_flag_moves_the_bar_baseline() {
+        let bar = |extra| series(1, extra).replace("KIND", "bar");
+        assert!(figure(&bar(r#","open":true"#), "null").is_err());
+        assert!(figure(&bar(r#","open":true,"clip":true"#), "null").is_ok());
+    }
 }

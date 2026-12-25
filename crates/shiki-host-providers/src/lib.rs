@@ -923,8 +923,10 @@ pub unsafe extern "C" fn shiki_host_v2_gate_new(
         let result = with(|state| {
             let handle = state.insert(Body::Gate {
                 permits,
+                capacity: permits,
                 waiting: VecDeque::new(),
                 state: None,
+                holders: Default::default(),
             });
             if let Some(first) = &first {
                 match state.accept(handle, first) {

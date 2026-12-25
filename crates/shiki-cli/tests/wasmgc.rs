@@ -175,6 +175,7 @@ fn build_and_refuse_before_effects() {
             .unwrap();
         }
         for cmd in ["run", "build"] {
+            fs::write(&dest, &bytes).unwrap();
             let trace = dir.path().join(format!("{pipeline}-{cmd}"));
             let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
                 .env_remove("SHIKI_PIPELINE")
@@ -194,7 +195,12 @@ fn build_and_refuse_before_effects() {
                 serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
             assert_eq!(route["actualRoute"], "unsupported");
             assert_eq!(route["reason"], "core_unsupported");
-            assert_eq!(fs::read(&dest).unwrap(), bytes);
+            if cmd == "build" {
+                // ADR 0373: a failing Wasm build removes a stale previous `.wasm` artifact.
+                assert!(!dest.exists(), "{pipeline}: stale wasm output remained");
+            } else {
+                assert_eq!(fs::read(&dest).unwrap(), bytes);
+            }
         }
     }
 }
@@ -359,7 +365,15 @@ fn forced_legacy_env_only_affects_core_pipeline() {
         assert_eq!(route["requestedPipeline"], "core");
         assert_eq!(route["actualRoute"], "unsupported");
         assert_eq!(route["reason"], "core_unsupported");
-        assert_eq!(fs::read(&dest).unwrap(), saved);
+        if cmd == "build" {
+            // ADR 0373: a failing Wasm build removes a stale previous `.wasm` artifact.
+            assert!(
+                !dest.exists(),
+                "stale wasm output remained after core build"
+            );
+        } else {
+            assert_eq!(fs::read(&dest).unwrap(), saved);
+        }
     }
 }
 

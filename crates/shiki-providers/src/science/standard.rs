@@ -15,6 +15,8 @@ pub(super) mod discrete;
 pub(super) mod eis;
 #[path = "../../../shiki-interpreter/src/standard/evolution.rs"]
 mod evolution;
+#[path = "../../../shiki-interpreter/src/standard/hdf5.rs"]
+pub(super) mod hdf5;
 #[path = "../../../shiki-interpreter/src/standard/netcdf.rs"]
 pub(super) mod netcdf;
 #[path = "../../../shiki-interpreter/src/standard/onnx.rs"]

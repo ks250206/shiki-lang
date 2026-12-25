@@ -53,8 +53,19 @@ fn payload(args: &Args<'_>, i: usize, limit: usize) -> Result<Bytes> {
     Ok(Bytes::copy_from_slice(args.bytes(i)?))
 }
 
+fn validate_host_header(val: &[u8]) -> Result<HeaderValue> {
+    if val.is_empty() || val.len() > 1024 || val.iter().any(|&b| b <= 0x20 || b == 0x7f) {
+        return Err("invalid Host header".into());
+    }
+    Ok(HeaderValue::from_bytes(val)?)
+}
+
 /// Names and values in turn.
 fn headers(args: &Args<'_>, i: usize) -> Result<HeaderMap> {
+    headers_with_host(args, i, false)
+}
+
+fn headers_with_host(args: &Args<'_>, i: usize, allow_host: bool) -> Result<HeaderMap> {
     let items = args.items(i)?;
     if items.len() > 200 {
         return Err("too many HTTP headers".into());
@@ -67,11 +78,20 @@ fn headers(args: &Args<'_>, i: usize) -> Result<HeaderMap> {
             return Err("HTTP headers exceed 64 KiB".into());
         }
         let name = HeaderName::from_bytes(pair[0])?;
+        if name.as_str() == "host" {
+            if !allow_host {
+                return Err("reserved HTTP header".into());
+            }
+            if output.contains_key(HOST) {
+                return Err("duplicate Host header".into());
+            }
+            output.insert(HOST, validate_host_header(pair[1])?);
+            continue;
+        }
         // The transport owns the destination, frame boundaries and upgrades.
         if matches!(
             name.as_str(),
-            "host"
-                | "content-length"
+            "content-length"
                 | "transfer-encoding"
                 | "connection"
                 | "proxy-connection"
@@ -109,12 +129,33 @@ fn supported(method: &str) -> bool {
 /// Method, target, headers and body of `args[at..]`. HTTP/2 and later name
 /// the whole URI and HTTP/1.1 only its path.
 pub fn outgoing(args: &Args<'_>, at: usize, authority: &str, h2: bool) -> Result<Request<Body>> {
-    Ok(message(args, at, authority, h2)?.map(Body::from))
+    outgoing_with_host(args, at, authority, h2, false)
+}
+
+fn outgoing_with_host(
+    args: &Args<'_>,
+    at: usize,
+    authority: &str,
+    h2: bool,
+    allow_host: bool,
+) -> Result<Request<Body>> {
+    Ok(message_with_host(args, at, authority, h2, allow_host)?.map(Body::from))
 }
 
 pub fn message(args: &Args<'_>, at: usize, authority: &str, h2: bool) -> Result<Request<Bytes>> {
-    let body = || payload(args, at + 3, policy().send_limit());
-    build(args, at, authority, h2, body)
+    message_with_host(args, at, authority, h2, false)
+}
+
+fn message_with_host(
+    args: &Args<'_>,
+    at: usize,
+    authority: &str,
+    h2: bool,
+    allow_host: bool,
+) -> Result<Request<Bytes>> {
+    build(args, at, authority, h2, allow_host, || {
+        payload(args, at + 3, policy().send_limit())
+    })
 }
 
 fn build<B>(
@@ -122,6 +163,7 @@ fn build<B>(
     at: usize,
     authority: &str,
     h2: bool,
+    allow_host: bool,
     body: impl FnOnce() -> Result<B>,
 ) -> Result<Request<B>> {
     let path = args.text(at + 1)?;
@@ -140,8 +182,8 @@ fn build<B>(
         .method(method)
         .uri(target.build()?)
         .body(body()?)?;
-    *request.headers_mut() = headers(args, at + 2)?;
-    if !h2 {
+    *request.headers_mut() = headers_with_host(args, at + 2, allow_host && !h2)?;
+    if !h2 && !request.headers().contains_key(HOST) {
         let host = HeaderValue::from_str(authority)?;
         request.headers_mut().insert(HOST, host);
     }
@@ -178,6 +220,7 @@ pub struct Client {
     driver: AbortHandle,
     closed: AtomicBool,
     authority: String,
+    allow_host: bool,
 }
 
 impl Drop for Client {
@@ -193,6 +236,7 @@ impl Client {
             driver,
             closed: AtomicBool::new(false),
             authority,
+            allow_host: false,
         }
     }
 
@@ -204,6 +248,11 @@ impl Client {
         let driver = tokio::spawn(killable(connection)).abort_handle();
         let sender = Box::new(One(AsyncMutex::new(sender)));
         Ok(Self::new(sender, driver, authority))
+    }
+
+    fn with_allow_host(mut self) -> Self {
+        self.allow_host = true;
+        self
     }
 
     pub fn protocol(&self) -> &'static str {
@@ -908,7 +957,7 @@ entries! {
     shiki_host_v2_http_request => |args| {
         let target = policy().target("Http.request", args.text(0)?)?;
         let authority = target.to_string();
-        let request = outgoing(args, 1, &authority, false)?;
+        let request = outgoing_with_host(args, 1, &authority, false, true)?;
         later(async move {
             let stream = TcpStream::connect(target).await?;
             Client::handshake(Box::new(stream), authority).await?.send(request).await
@@ -918,13 +967,16 @@ entries! {
         let target = policy().target("Http.connect", args.text(0)?)?;
         later(async move {
             let stream = TcpStream::connect(target).await?;
-            let client = Client::handshake(Box::new(stream), target.to_string()).await?;
+            let client = Client::handshake(Box::new(stream), target.to_string())
+                .await?
+                .with_allow_host();
             Ok(Reply::handle(client))
         })
     };
     shiki_host_v2_http_send => |args| {
         let client = args.resource::<Client>(0)?;
-        let request = outgoing(args, 1, &client.authority, client.whole_uri()?)?;
+        let h2 = client.whole_uri()?;
+        let request = outgoing_with_host(args, 1, &client.authority, h2, client.allow_host && !h2)?;
         later(async move { client.send(request).await })
     };
     shiki_host_v2_http_protocol => |args| {
@@ -1008,7 +1060,7 @@ entries! {
         let client = args.resource::<Client>(0)?;
         let limits = stream_limits(args, 4)?;
         let (output, body) = body::channel(limits, None, None);
-        let request = build(args, 1, &client.authority, client.whole_uri()?, || {
+        let request = build(args, 1, &client.authority, client.whole_uri()?, false, || {
             body::streams_body(args.text(1)?)?;
             Ok(body)
         })?;

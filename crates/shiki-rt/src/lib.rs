@@ -88,6 +88,15 @@ pub mod io {
             include_str!("../c/parallel.c")
         )
     }
+    /// The child processes of ADR 0376 with external names, for the
+    /// interpreter. Empty where the target is Windows.
+    pub const fn jobs_source() -> &'static str {
+        concat!(
+            "#if defined(__APPLE__)\n#define _DARWIN_C_SOURCE 1\n#endif\n",
+            "#define _POSIX_C_SOURCE 200809L\n#define SHIKI_JOBS_API\n",
+            include_str!("../c/jobs.c")
+        )
+    }
     pub const fn c_runtime_source() -> &'static str {
         concat!(
             // Darwin hides _SC_NPROCESSORS_ONLN in strict POSIX mode, including
@@ -97,6 +106,7 @@ pub mod io {
             values!(),
             include_str!("../c/startup.c"),
             include_str!("../c/host_policy.c"),
+            include_str!("../c/jobs.c"),
             include_str!("../c/host_resources.c"),
             include_str!("../c/host_files.c"),
             include_str!("../c/host_process.c"),

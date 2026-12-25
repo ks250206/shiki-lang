@@ -46,6 +46,11 @@ static void host_pipes(int change) {
     host_unlock();
 }
 #endif
+// Child handles of std.process. A program without processes has none.
+#if defined(SHIKI_HOST_PROCESS) && !defined(_WIN32)
+#define SHIKI_JOBS
+enum { JOB_NONE, JOB_READY, JOB_USED };
+#endif
 static HostPolicy grants;
 #define HOST_CHUNK 65536u
 enum { HOST_OK = 0, HOST_INVALID = 3 };
@@ -66,6 +71,10 @@ typedef struct {
     U delimiter;    // CSV dialect and the number of records returned
     unsigned char quote;
     size_t records;
+#ifdef SHIKI_JOBS
+    int started;    // a child handle: JOB_NONE, JOB_READY or JOB_USED
+    Job *job;       // its child, once started
+#endif
 } Resource;
 static struct {
     Resource **rows;   // each at an address of its own, which never changes
@@ -76,6 +85,10 @@ static struct {
 // The text of this thread's last failure. The operation copies it into a
 // String before it ends.
 static SHIKI_TLS char *host_message;
+// shiki_rt_poll reports a cancellation once. An operation that takes it while
+// it waits leaves it here, and host_answer unwinds instead of returning.
+static SHIKI_TLS int host_stopped;
+static int host_poll(Context *ctx) { return host_stopped || (host_stopped = shiki_rt_poll(ctx) != 0); }
 static const char *host_error(const char *format, ...) {
     va_list args, again;
     va_start(args, format);
@@ -298,6 +311,9 @@ static const char *writer_spill(Resource *r, size_t limit);
 // trap or exit unwinds. The row's next handle has another generation.
 static void host_drop(uint64_t handle) {
     Resource *r;
+#ifdef SHIKI_JOBS
+    Job *job = NULL;
+#endif
     host_lock();
     if (host_lookup(handle, &r) != HOST_OK) goto done;
     if (r->kind == FILE_WRITER && r->state == STREAM_OPEN) {
@@ -310,6 +326,10 @@ static void host_drop(uint64_t handle) {
         host_message = message;
     }
     stream_end(r, STREAM_CLOSED);
+#ifdef SHIKI_JOBS
+    job = r->job;
+    r->job = NULL;
+#endif
     r->live = 0;
     ++resources.dropped;
     if (r->generation == UINT32_MAX) goto done; // retire the row
@@ -318,6 +338,10 @@ static void host_drop(uint64_t handle) {
     resources.free = (U)handle;
 done:
     host_unlock();
+#ifdef SHIKI_JOBS
+    // No other value holds the handle, so nothing else uses this job.
+    if (job) shiki_job_free(job);
+#endif
 }
 
 // Reserve `n` more bytes after `end`, reclaiming the consumed prefix.
@@ -836,6 +860,9 @@ static void resources_finish(int counted) {
         fprintf(stderr, "host_open_count=%zu host_drop_count=%zu\n", resources.opened, resources.dropped);
     for (U i = 0; i < resources.n; ++i) {
         stream_end(resources.rows[i], STREAM_CLOSED);
+#ifdef SHIKI_JOBS
+        if (resources.rows[i]->job) shiki_job_free(resources.rows[i]->job);
+#endif
         free(resources.rows[i]);
     }
     free(resources.rows);

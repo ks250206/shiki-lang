@@ -45,6 +45,8 @@ mod phase0_combinators;
 mod phase0_ergonomics;
 #[path = "pipeline_fallback.rs"]
 mod pipeline_fallback;
+#[path = "process_start.rs"]
+mod process_start;
 #[path = "quick_wins_batch1.rs"]
 mod quick_wins_batch1;
 #[path = "quick_wins_batch2.rs"]

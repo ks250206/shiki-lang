@@ -47,6 +47,9 @@ static int load_grants(FILE *file, const char *path) {
 #endif
             for (int root = 0; ok && root < ROOTS; ++root)
                 ok = !grants.root[root] || policy_root(path, root);
+#ifndef _WIN32
+            ok = ok && policy_scopes(path);
+#endif
             fclose(file);
             return ok;
         }
@@ -308,6 +311,9 @@ static const char *op_stream(HostCall *c) {
     Resource *r;
     const char *error = "stream closed";
     int kind = -1, direct = 0;
+#ifdef SHIKI_JOBS
+    if (host_is_job(c->a[0])) return host_job(c->ctx, c->f, c->name, c->a[0], &c->out);
+#endif
     host_lock();
     if (host_lookup((uint64_t)c->a[0].owner->fields[0].word, &r) == HOST_OK) {
         // The argument keeps the row alive after the lock is released.
@@ -346,6 +352,13 @@ static const char *op_random_access(HostCall *c) {
 
 static const char *op_read(HostCall *c) {
     return host_file(c->ctx, c->f, c->name, READ_ROOT, c->a, &c->out);
+}
+static const char *op_open_reader(HostCall *c) {
+#ifdef SHIKI_JOBS
+    // std.process: an empty child handle, which gives access to nothing.
+    if (same_job(c->a[0], "\0process", 8)) return host_job_open(c->f, &c->out);
+#endif
+    return host_granted(READ_ROOT) ? op_read(c) : host_error("permission denied: %s", c->name);
 }
 
 #ifndef _WIN32
@@ -535,6 +548,8 @@ static const char *op_system(HostCall *c) {
 }
 #if defined(SHIKI_HOST_PROCESS) && !defined(_WIN32)
 static const char *op_process(HostCall *c) {
+    if (!strcmp(c->name, "Process.spawn") && same_job(c->a[0], "\0start", 6))
+        return host_job_start(c->f, c->a, &c->out);
     return host_process(c->ctx, c->f, c->name, c->a, &c->out);
 }
 static const char *op_signal(HostCall *c) { return host_signal(c->ctx, c->f, c->name, &c->out); }
@@ -580,7 +595,7 @@ static const struct {
     {"Fs.exists", "s", READ, op_read},
     {"Fs.read_text", "s", READ, op_read},
     {"Fs.read_bytes", "s", READ, op_read},
-    {"Fs.open_reader", "s", READ, op_read},
+    {"Fs.open_reader", "s", SELF, op_open_reader},
     {"Fs.lines", "s", READ, op_read},
     {"Fs.csv", "scc", READ, op_read},
 #ifndef _WIN32
@@ -649,7 +664,8 @@ static int host_accepts(char kind, Slot v) {
 // End an operation: the value or the error in the shape its site expects.
 // `error` may be the text of host_error. Takes ownership of `v`.
 static U host_answer(Context *ctx, Frame *f, const Site *s, Slot v, const char *error) {
-    int stopped = shiki_rt_poll(ctx) != 0, copied = 1;
+    int stopped = host_poll(ctx), copied = 1;
+    host_stopped = 0;
     if (stopped || error) release(f, &v);
     if (error && !stopped)
         copied = strcmp(error, "allocation failed") && host_bytes(f, &v, TEXT, error, strlen(error));

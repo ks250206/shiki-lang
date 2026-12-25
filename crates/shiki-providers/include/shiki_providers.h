@@ -30,6 +30,7 @@ ShikiProviderCall shiki_provider_v1_exact;
 ShikiProviderCall shiki_provider_v1_formats;
 ShikiProviderCall shiki_provider_v1_binary;
 ShikiProviderCall shiki_provider_v1_science;
+ShikiProviderCall shiki_provider_v1_unicode;
 
 /* Streams that wrap another stream (ADR 0382). A handle keeps only the state
  * of the codec or archive. Several threads may call it at the same time, but

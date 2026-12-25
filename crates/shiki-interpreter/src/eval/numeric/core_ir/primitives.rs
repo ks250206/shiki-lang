@@ -9,7 +9,6 @@ pub(super) fn supported(op: N) -> bool {
     !matches!(
         op,
         ProviderCall
-            | DenseExchange
             | CryptoExec
             | CryptoBytes
             | CryptoError
@@ -40,6 +39,13 @@ pub(super) fn run(
     let text = |x: String| V::Lit(L::String(x.into()));
     let bad = || Diagnostic::new("SHK-R008", span, "invalid Core primitive argument");
     let name = op.name();
+    if op == DenseExchange {
+        let V::Array(crate::array::Buffer::Bytes(packet), _) = &args[0] else {
+            return Err(bad());
+        };
+        let reply = crate::standard::normalization_packet(packet.bytes());
+        return Ok(crate::bytes::dense(reply));
+    }
     if name.starts_with("dense.") {
         return crate::bytes::run(name, args, span);
     }

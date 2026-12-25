@@ -648,7 +648,7 @@ class Reports(unittest.TestCase):
         except ImportError:
             return
         self.assertIn("measure", yaml.safe_load(weekly)["jobs"])
-        steps = yaml.safe_load(ci)["jobs"]["selfhost-bootstrap"]["steps"]
+        steps = yaml.safe_load(ci)["jobs"]["native-baseline"]["steps"]
         self.assertTrue(any("bench_regression.py check" in step.get("run", "") for step in steps))
 
     def test_every_check_starts_without_a_cache(self):

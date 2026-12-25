@@ -62,15 +62,26 @@ fn dispatch(bytes: &[u8], out: &mut Buffer) -> Option<u32> {
             return None;
         }
         Some(match domain {
+            #[cfg(feature = "crypto")]
             b"crypto" => shiki_provider_v1_crypto,
+            #[cfg(feature = "calendar")]
             b"calendar" => shiki_provider_v1_calendar,
+            #[cfg(feature = "pattern")]
             b"pattern" => shiki_provider_v1_pattern,
+            #[cfg(feature = "formats")]
             b"formats" => shiki_provider_v1_formats,
+            #[cfg(feature = "compress")]
             b"compress" => shiki_provider_v1_compress,
+            #[cfg(feature = "binary")]
             b"binary" => shiki_provider_v1_binary,
+            #[cfg(feature = "raster")]
             b"raster" => shiki_provider_v1_raster,
+            #[cfg(feature = "exact")]
             b"exact" => shiki_provider_v1_exact,
+            #[cfg(feature = "science")]
             b"science" => shiki_provider_v1_science,
+            #[cfg(feature = "unicode")]
+            b"unicode" => shiki_provider_v1_unicode,
             _ => return None,
         })
     })?;
@@ -120,7 +131,18 @@ macro_rules! packet {
         }
     };
 }
-#[cfg(not(target_os = "wasi"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    feature = "crypto",
+    feature = "pattern",
+    feature = "formats",
+    feature = "calendar",
+    feature = "compress",
+    feature = "raster",
+    feature = "exact",
+    feature = "binary",
+    feature = "science"
+))]
 mod native {
     use super::*;
     packet!(
@@ -169,6 +191,12 @@ mod native {
         shiki_provider_v1_science
     );
 }
+#[cfg(all(not(target_os = "wasi"), feature = "unicode"))]
+packet!(
+    shiki_provider_v1_packet_unicode,
+    b"unicode",
+    shiki_provider_v1_unicode
+);
 /// # Safety
 /// Consume exactly one input allocated by shiki_provider_v1_alloc. Return a
 /// descriptor whose first two words are the output slice, followed by status.
@@ -212,6 +240,26 @@ mod tests {
         data
     }
 
+    #[cfg(feature = "unicode")]
+    #[test]
+    fn the_unicode_domain_stands_alone() {
+        let mut out = Buffer {
+            data: ptr::null_mut(),
+            len: 0,
+        };
+        let data = packet(&[b"unicode", b"normalize", b"NFKC", "①".as_bytes()]);
+        for end in 0..data.len() {
+            assert_ne!(dispatch(&data[..end], &mut out), Some(0));
+        }
+        assert_eq!(dispatch(&data, &mut out), Some(0));
+        // SAFETY: a successful call owns its nonempty output until free.
+        unsafe {
+            assert_eq!(slice::from_raw_parts(out.data, out.len), b"1");
+            shiki_provider_v1_free(&mut out);
+        }
+    }
+
+    #[cfg(feature = "crypto")]
     #[test]
     fn rejects_truncated_and_unknown_fields() {
         let mut out = Buffer {
@@ -228,6 +276,7 @@ mod tests {
         assert_eq!(dispatch(&[255; 4], &mut out), None);
     }
 
+    #[cfg(feature = "formats")]
     #[test]
     fn formats_share_one_canonical_representation() {
         for (kind, input) in [("json", r#"{"a":1}"#), ("toml", "a = 1"), ("yaml", "a: 1")] {

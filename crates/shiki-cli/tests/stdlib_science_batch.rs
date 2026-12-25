@@ -512,3 +512,110 @@ fn main() -> Result[Unit, String] effects { Console } {
     assert_eq!(run_ok(rfft_src, None), "ok\n");
     assert_eq!(run_ok(rfft_src, Some("native")), "ok\n");
 }
+
+fn repo_fixture(path: &str, target: &[&str]) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests")
+        .join(path);
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .arg("run")
+        .arg(&path)
+        .args(target)
+        .arg("--no-cache")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{target:?} {}:\n{}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+const INTERPRETER: &[&str] = &["--target", "interpreter"];
+const NATIVE_CORE: &[&str] = &["--target", "native", "--pipeline", "core"];
+
+#[test]
+fn symmetric_and_hermitian_eigensolvers_match_jacobi_695() {
+    for target in [INTERPRETER, NATIVE_CORE] {
+        assert_eq!(repo_fixture("science-core/eigen.shiki", target), "ok\n");
+    }
+}
+
+#[test]
+fn eigensolver_bits_agree_between_interpreter_and_native_core_695() {
+    let src = r#"
+import std.linalg
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let n = 12
+  let mut re = Array.filled(n * n, 0.0)
+  let mut im = Array.filled(n * n, 0.0)
+  for i in 0..<n {
+    for j in 0..=i {
+      let x = 1.0 / (i + j + 1).to_f64()
+      let y = if i == j { 0.0 } else { 1.0 / (i - j + 2).to_f64() }
+      re[i * n + j] = x
+      re[j * n + i] = x
+      im[i * n + j] = y
+      im[j * n + i] = -y
+    }
+  }
+  let a = linalg.from_flat(n, n, re)?
+  let h = linalg.complex_from_real_imag(a, linalg.from_flat(n, n, im)?)?
+  let e = linalg.eigh(a)?
+  println((e.values, e.vectors.to_flat(), e.iterations))
+  println(linalg.eigvalsh(a)?)
+  let c = linalg.eigh_complex(h)?
+  println((c.values, c.vectors.raw_re(), c.vectors.raw_im(), c.iterations))
+  println(linalg.eigvalsh_complex(h)?)
+  Ok(())
+}
+"#;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("bits.shiki");
+    fs::write(&path, src).unwrap();
+    let path = path.to_str().unwrap();
+    let interpreted = repo_fixture(path, INTERPRETER);
+    assert_eq!(interpreted.lines().count(), 4);
+    assert_eq!(interpreted, repo_fixture(path, NATIVE_CORE));
+}
+
+#[test]
+fn plate_sans_exports_uppercase_greek_698() {
+    let interpreted = repo_fixture("plot-scene/greek.shiki", INTERPRETER);
+    assert!(interpreted.ends_with("ok\n"));
+    // Export needs the host codecs, which Stage 0 has no Core lowering for.
+    // With SHIKI_STAGE2_BIN or an embedded Stage 2 this is the Native Core route.
+    let native = repo_fixture("plot-scene/greek.shiki", &["--target", "native"]);
+    assert_eq!(interpreted, native);
+}
+
+#[test]
+fn plot_fonts_metrics_styles_and_fallback_710() {
+    let interpreted = repo_fixture("plot-scene/fonts.shiki", INTERPRETER);
+    assert!(interpreted.ends_with("ok\n"));
+    // The same route as the Greek fixture above.
+    let native = repo_fixture("plot-scene/fonts.shiki", &["--target", "native"]);
+    assert_eq!(interpreted, native);
+}
+
+#[test]
+fn plot_clips_rgba_cmyk_and_compression_711_713() {
+    let interpreted = repo_fixture("plot-scene/clip_rgba_cmyk.shiki", INTERPRETER);
+    assert!(interpreted.ends_with("ok\n"));
+    let native = repo_fixture("plot-scene/clip_rgba_cmyk.shiki", &["--target", "native"]);
+    assert_eq!(interpreted, native);
+}
+
+#[test]
+fn plot_bezier_patterns_gradients_and_transforms_712() {
+    let interpreted = repo_fixture("plot-scene/bezier_patterns_gradients.shiki", INTERPRETER);
+    assert!(interpreted.ends_with("ok\n"));
+    let native = repo_fixture(
+        "plot-scene/bezier_patterns_gradients.shiki",
+        &["--target", "native"],
+    );
+    assert_eq!(interpreted, native);
+}

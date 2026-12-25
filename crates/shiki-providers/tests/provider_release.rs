@@ -154,8 +154,26 @@ fn repeated_calls_release_all_temporaries() {
         0
     );
     assert_eq!(
+        invoke(
+            shiki_provider_v1_crypto,
+            &[b"hmac_sha256_verify", b"\x01", b"", &[0u8; 32]]
+        ),
+        0
+    );
+    assert_eq!(
+        invoke(
+            shiki_provider_v1_crypto,
+            &[b"hmac_sha256_verify", b"\x01", b"", &[0u8; 31]]
+        ),
+        1
+    );
+    assert_eq!(
         invoke(shiki_provider_v1_pattern, &[b"is_match", b"a+", b"aaa"]),
         0
+    );
+    assert_eq!(
+        invoke(shiki_provider_v1_pattern, &[b"is_match", b"[", b"x"]),
+        1
     );
     assert_eq!(
         invoke(shiki_provider_v1_binary, &[b"decode", b"base64", b"hello"]),
@@ -166,8 +184,19 @@ fn repeated_calls_release_all_temporaries() {
         0
     );
     assert_eq!(
+        invoke(
+            shiki_provider_v1_compress,
+            &[b"gzip_decompress", b"bad", b"1"]
+        ),
+        1
+    );
+    assert_eq!(
         invoke(shiki_provider_v1_exact, &[b"add", b"bigint", b"1", b"2"]),
         0
+    );
+    assert_eq!(
+        invoke(shiki_provider_v1_exact, &[b"div", b"bigint", b"1", b"0"]),
+        1
     );
     assert_eq!(
         invoke(

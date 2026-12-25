@@ -758,7 +758,7 @@ fn a_permit_is_exclusive_and_returns_on_every_path() {
 }
 
 #[test]
-fn waiting_for_a_lock_this_task_holds_is_a_deadlock() {
+fn waiting_for_a_lock_this_task_holds_is_reentrant() {
     let s = session(2);
     let m = gate(1);
     let text = std::sync::Arc::new(Mutex::new(String::new()));
@@ -778,7 +778,7 @@ fn waiting_for_a_lock_this_task_holds_is_a_deadlock() {
         VALUE
     });
     assert_eq!(group(&s, GUARD, 1, 0, m, &[again]).0, 0);
-    assert!(text.lock().unwrap().starts_with("deadlock"));
+    assert_eq!(*text.lock().unwrap(), "semaphore: re-entrant acquire");
     s.close(&[m]);
 }
 

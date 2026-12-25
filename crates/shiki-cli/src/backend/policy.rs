@@ -26,6 +26,7 @@ pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
             "signals",
             "processes",
             "spawns",
+            "starts",
             "receive_limit",
             "network",
             "listen",

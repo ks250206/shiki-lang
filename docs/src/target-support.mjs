@@ -133,7 +133,7 @@ function sciFormatModule(feat = 'compress, files', extra = {}) {
   return {
     interpreter: full('完全対応（メモリ内デコード/エンコード・ファイル入出力は --policy 要）', 'Full support (in-memory codecs; file I/O requires --policy)'),
     native: full(`完全対応（ファイル入出力は --policy・同梱: ${feat}）`, `Full support (file I/O needs --policy; bundled: ${feat})`),
-    wasm: partial(`一部対応（メモリ内デコード/エンコードのみ・ファイル I/O は非対応）`, `Partial (in-memory codecs only; host file I/O unavailable in WASI)`),
+    wasm: partial('一部対応（WASI P1 はメモリ内デコード/エンコードのみ。P1 のファイル I/O は --policy で使えるが、これらのコーデックと同じプログラムでは使えない）', 'Partial (WASI P1: in-memory codecs only. P1 file I/O works with --policy, but not in one program with these codecs)'),
     wasm_gc: WASM_GC_NO,
     js: no('未対応（SciFormat 組み込みは JS ターゲット未実装）', 'Unsupported (SciFormat builtins are not lowered to JS)'),
     playground: partial('一部対応（メモリ内デコード/エンコードのみ・ホスト FS なし）', 'Partial (in-memory codecs only; no host filesystem)'),
@@ -182,7 +182,7 @@ const MODULE_OVERRIDES = {
   uncertain: bundledPortable(),
   optimize: bundledPortable(),
   linalg: bundledPortable({
-    js: full('完全対応（Linear.svd / Linear.eig は JS linalg.mjs で実装）', 'Full support (Linear.svd / Linear.eig implemented in JS linalg.mjs)'),
+    js: full('完全対応（Linear.svd / Linear.eig は JS linalg.mjs で実装。eigh / eigh_complex 系は全ターゲット共通の Shiki 実装）', 'Full support (Linear.svd / Linear.eig implemented in JS linalg.mjs; eigh / eigh_complex and their eigenvalue-only forms are the same Shiki code on every target)'),
   }),
   numpy: bundledPortable({
     js: full('完全対応（Linear.solve / Linear.least_squares は JS linalg.mjs で実装）', 'Full support (Linear.solve / Linear.least_squares implemented in JS linalg.mjs)'),
@@ -215,6 +215,16 @@ const MODULE_OVERRIDES = {
   url: purePortable(),
   webformat: purePortable({
     interpreter: full('完全対応（Shiki 実装。`WebFormat.*` は暗黙に import）', 'Full support (Shiki implementation; `WebFormat.*` imports it implicitly)'),
+  }),
+  // Only the eight normalization functions need a provider (ADR 0385).
+  text: purePortable({
+    interpreter: full('完全対応（正規化の表は Unicode 18.0.0）', 'Full support (normalization uses Unicode 18.0.0 tables)'),
+    native: full('完全対応（正規化は同梱の unicode プロバイダ・Unicode 18.0.0）', 'Full support (normalization uses the bundled unicode provider, Unicode 18.0.0)'),
+    wasm: full('完全対応（正規化を呼ぶ場合だけプロバイダを同梱・Unicode 18.0.0）', 'Full support (bundles the provider only for programs that normalize; Unicode 18.0.0)'),
+    js: full('完全対応（正規化は実行環境の Unicode の版に従い、新しい文字の結果が異なる場合あり）', 'Full support (normalization follows the Unicode version of the JS runtime, so newer characters can differ)'),
+    wasm_gc: partial('一部対応（`natural_compare`・`display_width` など、ホスト呼び出しのない関数。正規化は SHK-B001）', 'Partial (functions without host calls, such as natural_compare and display_width; normalization reports SHK-B001)'),
+    playground: full('完全対応（正規化の表は Unicode 18.0.0）', 'Full support (normalization uses Unicode 18.0.0 tables)'),
+    browser: partial('一部対応（ホスト呼び出しのない Core と WIT 境界型。正規化は非対応）', 'Partial (freestanding Core and WIT boundary types; no normalization)'),
   }),
   // Ident is std.ident, Shiki with no Cargo feature; uuid_name hashes with Digest.
   ident: purePortable({
@@ -396,7 +406,10 @@ const MODULE_OVERRIDES = {
   }),
   sql: cliOnlyModule('SQLite / PostgreSQL (--policy databases)', 'SQLite / PostgreSQL (--policy databases)'),
   net: cliOnlyModule('DNS / TCP / TLS / WebSocket (--policy network/dns)', 'DNS / TCP / TLS / WebSocket (--policy network/dns)'),
-  process: cliOnlyModule('外部プロセス起動 (--policy spawns)', 'Subprocess spawning (--policy spawns)'),
+  process: cliOnlyModule('外部プロセスの起動と監視 (--policy spawns/starts)', 'Subprocess spawning and monitoring (--policy spawns/starts)', {
+    interpreter: full('完全対応（起動・監視・停止は --policy spawns/starts 要。start は Linux / macOS のみ）', 'Full support (requires --policy spawns/starts; start needs Linux or macOS)'),
+    native: full('完全対応（Linux / macOS・--pipeline core、--policy spawns/starts 要）', 'Full support (Linux and macOS with --pipeline core; requires --policy spawns/starts)'),
+  }),
   io: cliOnlyModule('ストリーム I/O・標準入出力 (--policy files)', 'Streaming I/O & stdio (--policy files)', {
     native: full('完全対応（ファイルと標準入出力。read_at・seek・position を含む。--policy 必須）', 'Full support (files and stdio, including read_at, seek and position; requires --policy)'),
     wasm: partial('一部対応（直接出力のストリームのみ。read_at・seek・position は未実装）', 'Partial (streams on the direct backend; no read_at, seek or position)'),
@@ -405,10 +418,15 @@ const MODULE_OVERRIDES = {
   sys: cliOnlyModule('システム情報・シグナル・一時ファイル (--policy system/signals/files)', 'System info, signals & temp files (--policy system/signals/files)', {
     browser: NO_CARGO_LIB('files'),
   }),
-  web: cliOnlyModule('HTTP/1.1・HTTP/2・HTTP/3 サーバ/クライアント (--policy listen/network)', 'HTTP/1.1, HTTP/2 & HTTP/3 servers/clients (--policy listen/network)', {
-    native: partial('一部対応（--pipeline core。HTTP/1.1・HTTP/2 の本文のストリーミングを含む）', 'Partial (--pipeline core, including streamed HTTP/1.1 and HTTP/2 bodies)'),
-    browser: NO_CARGO_LIB('binary, files'),
-  }),
+  web: {
+    interpreter: full('完全対応（HTTP/1.1・HTTP/2 サーバ/クライアント、本文ストリーミング・SSE、設定付きクライアント: リダイレクト・gzip 自動展開・Cookie・明示的プロキシ。HTTP/3 は http3 機能有効時のみ。--policy 要）', 'Full support (HTTP/1.1 & HTTP/2 servers/clients, streamed bodies & SSE, configurable client with redirects, gzip auto-decompress, cookies & explicit proxy; HTTP/3 behind the `http3` Cargo feature; requires --policy)'),
+    native: full('完全対応（--pipeline core で単体実行ファイルに対応。HTTP/1.1・HTTP/2 の本文ストリーミング・SSE を含む。HTTP/3 は http3 機能有効時のみ。--policy 要。gzip 自動展開は同梱: compress）', 'Full support (standalone binary via --pipeline core, including streamed HTTP/1.1 and HTTP/2 bodies & SSE; HTTP/3 behind the `http3` Cargo feature; requires --policy; gzip auto-decompress bundles compress)'),
+    wasm: no('未対応（ホスト I/O・外部接続は WASI 非対応）', 'Unsupported (host I/O & network unavailable in WASI)'),
+    wasm_gc: WASM_GC_NO,
+    js: no('未対応（JS ターゲットでは利用不可）', 'Unsupported on the JS target'),
+    playground: no('未対応（ブラウザ Playground にはホスト権限なし）', 'Unsupported (no host capabilities in Playground)'),
+    browser: NO_CARGO_LIB('binary, compress, files'),
+  },
   email: {
     interpreter: full('完全対応（MIME メッセージ構築は純粋、SMTP 送信は --policy smtp 要）', 'Full support (MIME builder is pure; SMTP delivery requires --policy smtp)'),
     native: partial('一部対応（純粋メッセージ構築のみ。SMTP 送信は CLI 専用・同梱: binary）', 'Partial (pure MIME builder only; SMTP delivery is CLI-only; bundled: binary)'),
@@ -421,8 +439,10 @@ const MODULE_OVERRIDES = {
   columnar: cliOnlyModule('Parquet / Arrow / DuckDB 連携 (--policy files/spawns)', 'Parquet / Arrow / DuckDB bridge (--policy files/spawns)', {
     browser: NO_CARGO_LIB('compress, files'),
   }),
-  hdf5: cliOnlyModule('HDF5 読み書き (--policy files/spawns)', 'HDF5 read/write (--policy files/spawns)', {
-    browser: NO_CARGO_LIB('calendar, files'),
+  // Reading is a SciFormat codec. Only the h5py Bridge starts a process.
+  hdf5: sciFormatModule('compress, calendar, files', {
+    interpreter: full('完全対応（読み込みは Python 不要・ファイル入力は --policy。Bridge の書き込みは Python と spawns の許可が必要）', 'Full support (reading needs no Python; file input requires --policy; Bridge writes need Python and a spawns grant)'),
+    native: partial('一部対応（読み込みは完全対応・ファイル入力は --policy。Bridge は Linux・macOS のみ・同梱: compress, calendar, files）', 'Partial (reading is fully supported; file input needs --policy; the Bridge needs Linux or macOS; bundled: compress, calendar, files)'),
   }),
 
   // ---- Industrial protocols (pure codecs + mocks vs live TCP/Serial) ----
@@ -462,6 +482,7 @@ const COMMAND_MODULES = {
   io: partial('一部対応（ファイルと標準入出力のストリーム。read_at・seek・position は未実装）', 'Partial (file and standard streams; no read_at, seek or position)'),
   env: partial('一部対応（許可した名前の Env.get）', 'Partial (Env.get for granted names)'),
   cli: partial('一部対応（Cli.args・stdin・stderr・exit）', 'Partial (Cli.args, stdin, stderr and exit)'),
+  text: partial('一部対応（直接出力できる Core 演算と、同梱プロバイダによる正規化。Unicode 18.0.0）', 'Partial (directly supported Core operations, and normalization with the bundled provider, Unicode 18.0.0)'),
 }
 
 export function moduleTargetSupport(slug) {
