@@ -2503,10 +2503,15 @@ fn settle_alias(s: Settled, m: Int, text: String, active: Array[String]) -> Resu
   let md = s.g.modules[home]
   for a in md.program.aliases {
     if md.prefix + a.name.text != name { continue }
+    let deep = problem("SHK-T002", at(md.file, a.name.span), "cyclic or deeply nested type alias")
     if active.len() >= ALIAS_DEPTH || active.contains(name) {
-      return Err(problem("SHK-T002", at(md.file, a.name.span), "cyclic or deeply nested type alias"))
+      return Err(deep)
     }
     let (s, below) = settle_type(s, home, a.target, active.push(name))?
+    // The aliases below may be settled already, so `active` is not enough.
+    if below >= ALIAS_DEPTH {
+      return Err(deep)
+    }
     let _ = lower(s.g, home, generic_names(a.generics), a.target)?
     return Ok((Settled { done: s.done.insert(name, below + 1), ..s }, below + 1))
   }

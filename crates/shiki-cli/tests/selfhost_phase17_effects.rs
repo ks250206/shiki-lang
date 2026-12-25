@@ -1081,6 +1081,82 @@ fn an_unknown_effect_stays_in_the_lock() {
     );
 }
 
+/// A row inside a type argument of an effect counts too, so neither a cycle
+/// nor `Network` can hide there.
+#[test]
+fn effects_inside_type_arguments_are_never_pure() {
+    let Some(stage) = stage2_bin() else { return };
+    let stage = stage.as_deref();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let library = "pub effect Store[T] {\n  fn get() -> T\n}\npub effect group Loop = { Store[fn() -> Int effects { Loop }] }\npub type Task = fn() -> Int effects { FileSystem }\npub effect group Hidden = { Store[fn() -> Int effects { Network }], Store[Task] }\n";
+    package(&dir.join("dep"), "dep", "", &[("lib.shiki", library)]);
+    let deps = "dep = { path = \"../dep\" }\n";
+    let own = format!("{library}pub fn f() effects {{ Loop }} {{}}\n");
+    let uses = |row: &str| format!("import dep\npub fn f() effects {{ {row} }} {{}}\n");
+    for (name, source, expected) in [
+        ("own", own, json!(["unexpanded lib::Loop"])),
+        ("cyclic", uses("dep.Loop"), json!(["unexpanded lib::Loop"])),
+        (
+            "hidden",
+            uses("dep.Hidden"),
+            json!(["FileSystem", "Network"]),
+        ),
+        (
+            "direct",
+            uses("dep.Store[fn() -> Int effects { Clock, dep.Hidden }]"),
+            json!(["Clock", "FileSystem", "Network"]),
+        ),
+    ] {
+        package(&dir.join(name), name, deps, &[("lib.shiki", &source)]);
+        let app = dir.join(format!("{name}-app"));
+        let needs = format!("{name} = {{ path = \"../{name}\" }}\n");
+        package(&app, "app", &needs, &[("main.shiki", "fn main() {}\n")]);
+        assert_eq!(locked_effects(&app, stage, name), expected, "{name}");
+        let labels: Vec<_> = expected.as_array().unwrap().iter().collect();
+        let labels: Vec<_> = labels.iter().map(|l| l.as_str().unwrap()).collect();
+        let declared = declared_in_sbom(&app, stage);
+        assert!(
+            declared.iter().any(|d| d.contains(&labels.join(","))),
+            "{name}: {declared:?}"
+        );
+    }
+    let fresh = dir.join("fresh");
+    package(&fresh, "fresh", "", &[("main.shiki", "fn main() {}\n")]);
+    let text = succeeds(&fresh, stage, &["add", "own", "--path", "../own"]);
+    assert!(text.contains("unexpanded lib::Loop"), "{text}");
+    assert!(!text.contains("none (pure)"), "{text}");
+}
+
+/// The limit holds in either order of declaration, so also where the aliases
+/// below are settled already.
+#[test]
+fn type_aliases_nest_at_most_64_levels() {
+    let Some(stage) = stage2_bin() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (levels, reversed) in [(64, false), (64, true), (65, false), (65, true)] {
+        let mut lines = vec!["type A0 = fn() -> Int effects { Store[Int] }".to_owned()];
+        lines.extend((1..levels).map(|i| format!("type A{i} = A{}", i - 1)));
+        if reversed {
+            lines.reverse();
+        }
+        let source = with_store(&format!(
+            "{}\nfn f(g: A{}) -> Int effects {{ Store[Int] }} {{ g() }}\nfn main() {{}}\n",
+            lines.join("\n"),
+            levels - 1
+        ));
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let out = run(dir, stage.as_deref(), &["check", "main.shiki"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), levels == 64, "{reversed}: {stderr}");
+        if levels > 64 {
+            let message = "SHK-T002]: cyclic or deeply nested type alias";
+            assert!(stderr.contains(message), "{reversed}: {stderr}");
+        }
+    }
+}
+
 /// Without Stage 2 the effect of a dependency may still be a group.
 #[test]
 fn stage0_metadata_keeps_what_it_cannot_explain() {

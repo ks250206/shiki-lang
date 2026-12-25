@@ -207,14 +207,7 @@ fn expand_new(meta: Metadata, m: Int, text: String, key: String, active: Array[S
     None => {
       if let Some(e) = p.groups.iter().find(fn(e: ast.EffectGroup) { e.name.text == text }) {
         let row = match e.alias { Some(row) => row, None => return (meta, plain(text)) }
-        let mut meta = meta
-        let mut out = unexplained()
-        for l in row.labels {
-          let (next, part) = expand(meta, m, l.text, active)
-          meta = Metadata { work: next.work + part.labels.len(), ..next }
-          out = joined(out, part)
-        }
-        return (meta, out)
+        return expand_row(meta, m, row, active)
       }
       if p.operations.iter().any(fn(op: ast.Prototype) { op.name.text == text }) {
         return (meta, plain(text))
@@ -225,16 +218,93 @@ fn expand_new(meta: Metadata, m: Int, text: String, key: String, active: Array[S
       }
     },
   }
-  // As in `resolve.resolve_target`: the standard modules come first, then
-  // the dependencies of the manifest, then the modules of the package.
-  let first = match from.split_once(".") { Some((alias, _)) => alias, None => from }
-  if !from.starts_with("std.") && !from.starts_with("wit.") && !meta.dependencies.contains(first) {
-    // A chain of re-exports may lead on to another module.
-    if let Some(home) = meta.modules.get(from) {
-      return expand(meta, home, raw, active)
+  // A chain of re-exports may lead on to another module.
+  match local_module(meta, from) {
+    Some(home) => expand(meta, home, raw, active),
+    None => (meta, Expanded { foreign: Set.new().insert(from + "::" + raw), ..plain(text) }),
+  }
+}
+
+// As in `resolve.resolve_target`: the standard modules come first, then the
+// dependencies of the manifest, then the modules of the package.
+fn local_module(meta: Metadata, path: String) -> Option[Int] {
+  let first = match path.split_once(".") { Some((alias, _)) => alias, None => path }
+  if path.starts_with("std.") || path.starts_with("wit.") || meta.dependencies.contains(first) { None } else { meta.modules.get(path) }
+}
+
+// The labels of a row, and the effects that their type arguments name: a
+// group must not look pure because its row is inside `Store[fn() -> ...]`.
+fn expand_row(meta: Metadata, m: Int, row: ast.Effects, active: Array[String]) -> (Metadata, Expanded) {
+  let mut meta = meta
+  let mut out = unexplained()
+  for i in 0..<row.labels.len() {
+    let (next, part) = expand(meta, m, row.labels[i].text, active)
+    let (next, inner) = expand_types(next, m, ast.label_arguments(row, i), active)
+    meta = Metadata { work: next.work + part.labels.len() + inner.labels.len(), ..next }
+    out = joined(out, joined(part, inner))
+  }
+  (meta, out)
+}
+
+fn expand_types(meta: Metadata, m: Int, items: Array[ast.TypeExpr], active: Array[String]) -> (Metadata, Expanded) {
+  let mut meta = meta
+  let mut out = unexplained()
+  for t in items {
+    let (next, part) = match t.kind {
+      ast.TypeKind.Named(n, args) => {
+        let (next, target) = expand_alias(meta, m, n.text, active)
+        let (next, inner) = expand_types(next, m, args, active)
+        (next, joined(target, inner))
+      },
+      ast.TypeKind.Tuple(items) => expand_types(meta, m, items, active),
+      ast.TypeKind.Function(params, result, row, _) => {
+        let (next, inner) = expand_types(meta, m, params.push(result), active)
+        let (next, performed) = expand_row(next, m, row, active)
+        (next, joined(inner, performed))
+      },
+      _ => (meta, unexplained()),
+    }
+    meta = next
+    out = joined(out, part)
+  }
+  (meta, out)
+}
+
+// The effects in the target of the type alias that `text` names in `m`. Any
+// other type names none. The limits are those of `expand`.
+fn expand_alias(meta: Metadata, m: Int, text: String, active: Array[String]) -> (Metadata, Expanded) {
+  let p = meta.programs[m]
+  let name = meta.names[m] + "::" + text
+  let alias = p.aliases.iter().find(fn(a: ast.TypeAlias) { a.name.text == text })
+  let mut home = m
+  let mut raw = text
+  if alias.is_none() {
+    let found = match text.split_once("::") {
+      Some((owner, item)) => {
+        raw = item
+        p.imports.iter().find(fn(i: ast.Import) { i.alias.text == owner })
+      },
+      None => p.imports.iter().find(fn(i: ast.Import) { i.names.iter().any(fn(n: Name) { n.text == text }) }),
+    }
+    home = match found { Some(i) => local_module(meta, i.path).unwrap_or(-1), None => -1 }
+    if home < 0 {
+      return (meta, unexplained())
     }
   }
-  (meta, Expanded { foreign: Set.new().insert(from + "::" + raw), ..plain(text) })
+  // Types and effects have names of their own.
+  let key = "type " + name
+  if let Some(found) = meta.done.get(key) {
+    return (meta, found)
+  }
+  if active.contains(key) || active.len() >= EXPANSION_DEPTH || meta.work > EXPANSION_WORK {
+    return (meta, Expanded { unresolved: Set.new().insert(name), ..unexplained() })
+  }
+  let (next, found) = match alias {
+    Some(a) => expand_types(meta, m, [a.target], active.push(key)),
+    None => expand_alias(meta, home, raw, active.push(key)),
+  }
+  let work = next.work + 1 + found.labels.len() + found.foreign.len() + found.unresolved.len()
+  (Metadata { done: next.done.insert(key, found), work, ..next }, found)
 }
 
 // Stage 1: non-executing module-info extraction over one or more modules.
@@ -278,7 +348,7 @@ pub fn module_info(entries: Array[(String, String)], dependencies: Array[String]
     let mut seen_traits: Set[String] = Set.new()
     let mut mod_effects: Set[String] = Set.new()
     let mut declared = unexplained()
-    let mut labels: Array[Name] = []
+    let mut rows: Array[ast.Effects] = []
 
     for s in program.structs {
       if s.name.text.contains("@") { continue }
@@ -331,7 +401,7 @@ pub fn module_info(entries: Array[(String, String)], dependencies: Array[String]
       }
     }
     for f in program.functions {
-      labels = labels.concat(f.signature.effect_row.labels)
+      rows = rows.push(f.signature.effect_row)
       if f.signature.name.text.contains("@default$") || f.signature.name.text.contains("@") || f.signature.name.text.contains("$") {
         continue
       }
@@ -343,16 +413,16 @@ pub fn module_info(entries: Array[(String, String)], dependencies: Array[String]
     }
     for imp in program.impls {
       for m in imp.methods {
-        labels = labels.concat(m.signature.effect_row.labels)
+        rows = rows.push(m.signature.effect_row)
       }
     }
     // The body of a trait method runs in this package. A method without one
     // runs nothing here: the package that implements it declares its effects.
     for tr in program.traits {
-      for d in tr.defaults { labels = labels.concat(d.signature.effect_row.labels) }
+      for d in tr.defaults { rows = rows.push(d.signature.effect_row) }
     }
-    for label in sorted_set(name_set(labels.iter().map(fn(n: Name) { n.text }).collect())) {
-      let (next, found) = expand(meta, index, label, [])
+    for row in rows {
+      let (next, found) = expand_row(meta, index, row, [])
       meta = next
       declared = joined(declared, found)
     }
@@ -1441,6 +1511,27 @@ fn module_info_keeps_what_it_cannot_explain() {
   let mut deep = "pub effect group G0 = { Network }\n"
   for i in 1..<100 { deep += "pub effect group G" + i.to_string() + " = { G" + (i - 1).to_string() + " }\n" }
   assert !listed_in(metadata([("lib.shiki", deep + "pub fn f() effects { G99 } {}\n")], [])[0], "unresolvedEffects").is_empty()
+}
+
+@test
+fn module_info_reads_effects_inside_type_arguments() {
+  let store = "pub effect Store[T] {\n  fn get() -> T\n}\n"
+  let found = fn(body: String) {
+    let types = "pub type Task = fn() -> Int effects { Process }\npub type Same = Task\n"
+    let info = metadata([("lib.shiki", "import t\nimport t.{Same}\nimport dep\n" + store + body), ("t.shiki", types)], ["dep"])[0]
+    (listed_in(info, "declaredEffects"), listed_in(info, "foreignEffects"), listed_in(info, "unresolvedEffects"))
+  }
+  assert found("effect group Loop = { Store[fn() -> Int effects { Loop }] }\npub fn f() effects { Loop } {}\n") == (["Loop", "Store"], [], ["lib::Loop"])
+  assert found("effect group Hidden = { Store[(Int, Array[fn() -> Int effects { Network }])] }\npub fn f() effects { Hidden } {}\n") == (["Network", "Store"], [], [])
+  // In a row itself, for a parameter of a group, and through type aliases.
+  assert found("pub fn f() effects { Store[fn(fn() -> Int effects { Clock }) -> Int effects { dep.Net }] } {}\n") == (["Clock", "Store", "dep::Net"], ["dep::Net"], [])
+  assert found("effect group Kept[T] = { Store[T] }\npub fn f() effects { Kept[fn() -> Int effects { Network }] } {}\n") == (["Network", "Store"], [], [])
+  assert found("type Go = fn() -> Same effects { Clock }\npub fn f() effects { Store[Go] } {}\npub fn g() effects { Store[t.Same] } {}\n") == (["Clock", "Process", "Store"], [], [])
+  assert found("type F = fn() -> Int effects { L }\neffect group L = { Store[F] }\npub fn f() effects { L } {}\n").2 == ["lib::L"]
+  assert found("type A = Array[B]\ntype B = Array[A]\npub fn f() effects { Store[A] } {}\n") == (["Store"], [], ["lib::A"])
+  let mut deep = "effect group G0 = { Network }\n"
+  for i in 1..<100 { deep += "effect group G" + i.to_string() + " = { Store[fn() -> Int effects { G" + (i - 1).to_string() + " }] }\n" }
+  assert !found(deep + "pub fn f() effects { G99 } {}\n").2.is_empty()
 }
 
 @test
