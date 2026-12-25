@@ -1,4 +1,6 @@
-#ifdef SHIKI_PROVIDERS
+#ifdef SHIKI_STREAMS
+typedef ShikiProviderBuffer ProviderBuffer;
+#elif defined(SHIKI_PROVIDERS)
 typedef struct { unsigned char *data; size_t len; } ProviderBuffer;
 extern void shiki_provider_v1_free(ProviderBuffer *);
 #endif
@@ -182,9 +184,13 @@ static int show_exact(Sink *file, Slot field) {
     return 1;
   }
 #ifdef SHIKI_EXACT
+#ifdef SHIKI_STREAMS
+  typedef ShikiProviderInput Input;
+#else
   typedef struct { const void *data; size_t len; } Input;
+#endif
   extern U shiki_provider_v1_exact(const Input *, size_t, ProviderBuffer *);
-  Input args[] = {{"format", 6}, {"bigint-le", 9}, {raw.ptr, raw.u.len}};
+  Input args[] = {{(const void *)"format", 6}, {(const void *)"bigint-le", 9}, {raw.ptr, raw.u.len}};
   ProviderBuffer out = {0};
   if (shiki_provider_v1_exact(args, 3, &out)) return 0;
   write_bytes(file, out.data, out.len);

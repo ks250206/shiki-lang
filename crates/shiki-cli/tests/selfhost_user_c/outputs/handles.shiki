@@ -1,0 +1,50 @@
+import std.ffi as ffi
+
+extern "C" fn potential_new(k: F64, handle: ffi.Out[Int]) -> (ffi.CInt, Array[Int]) effects { Unsafe }
+extern "C" fn potential_eval(handle: Int, x: Array[F64], f: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+extern "C" fn potential_free(handle: Int) -> ffi.CInt effects { Unsafe }
+extern "C" fn potential_live() -> Int effects { Unsafe }
+
+// The cleanup runs at the end, after an error and after a cancellation.
+async fn forces(k: F64, x: Array[F64], n: Int, ms: Int) -> Result[Array[F64], String] effects { Async, Unsafe, Clock } {
+  let handle = ffi.success(await potential_new(k, ffi.out(1))?)?
+  let p = handle[0]
+  defer {
+    let _ = await potential_free(p)
+  }
+  let f = ffi.success(await potential_eval(p, x, ffi.out(n))?)?
+  if ms > 0 { await Task.sleep(ms)? }
+  Ok(f)
+}
+
+// `close` consumes the wrapper, so releasing twice does not compile.
+affine struct Potential { handle: Int }
+
+async fn open(k: F64) -> Result[Potential, String] effects { Async, Unsafe } {
+  let handle = ffi.success(await potential_new(k, ffi.out(1))?)?
+  Ok(Potential { handle: handle[0] })
+}
+
+async fn close(p: Potential) -> Result[Int, String] effects { Async, Unsafe } {
+  let Potential { handle } = p
+  Ok((await potential_free(handle)?).value)
+}
+
+async fn main() effects { Async, Unsafe, Clock, Console } {
+  let x = [1.0, -0.5]
+  println(await forces(2.0, x, 2, 0))
+  println(await potential_live())
+  println(await forces(2.0, x, 3, 0))
+  println(await potential_live())
+  println(await forces(-1.0, x, 2, 0))
+  println(await Task.timeout(5, forces(2.0, x, 2, 5000)))
+  println(await potential_live())
+  match await open(1.0) {
+    Ok(p) => {
+      println(await potential_live())
+      println(await close(p))
+    },
+    Err(e) => println(e),
+  }
+  println(await potential_live())
+}

@@ -92,12 +92,12 @@ ADR 0283's `frame`, `trap` and `print` stay. `print` gains these kinds:
 | 7 | `F64` with op `0` display (`{}`), `1` exponent (`{:e}`), `2 + n` fixed (`{:.n}`), `32` quantity magnitude (`{:e}` outside 1e-6..1e9), `64 + n` exponent fixed (`{:.ne}`) |
 | 8 | `Char`, quoted when op is 1 |
 | 9 | start a capture of the output |
-| 10 | uppercase (op 0) or lowercase (op 1) everything since the last capture start |
+| 10 | unused; `math` ops 34 and 35 convert case |
 | 11 | take the captured text as the computed trap text |
 
 Two imports are optional. The emitter imports each one only when some instruction needs it:
 
-- `math(i32 op, f64 a, f64 b) -> f64`. Ops 0–3 are rem, pow, atan2 and hypot. Ops 4–17 are sin, cos, tan, asin, acos, atan, exp, ln, log10, log2, sinh, cosh, tanh and cbrt. Op 32 parses the captured text as Rust's `str::parse::<f64>` (NaN on failure). Op 33 says whether that text parses. Ops 64–69 give the Unicode properties whitespace, alphabetic, numeric, alphanumeric, uppercase and lowercase of the scalar `a`. The runner's transcendentals are the `fmath` port the JavaScript backend already uses for parity with the interpreter.
+- `math(i32 op, f64 a, f64 b) -> f64`. Ops 0–3 are rem, pow, atan2 and hypot. Ops 4–17 are sin, cos, tan, asin, acos, atan, exp, ln, log10, log2, sinh, cosh, tanh and cbrt. Op 32 parses the captured text as Rust's `str::parse::<f64>` (NaN on failure). Op 33 says whether that text parses. Ops 34 and 35 convert the captured text to upper and lower case. They answer 1 when the result would be over 1 MiB, after recording the text of the trap that the module raises next ([ADR 0354](0354-linear-string-positions-and-accumulation.md)). Ops 64–69 give the Unicode properties whitespace, alphabetic, numeric, alphanumeric, uppercase and lowercase of the scalar `a`. The runner's transcendentals are the `fmath` port the JavaScript backend already uses for parity with the interpreter.
 - `take(i32 i) -> i32`. With `i = -1` it takes the captured text, ends the capture and returns the text's UTF-8 length. With `i >= 0` it returns byte `i` of that text. `F64` text, `str.upper`/`str.lower` and `value.text` build strings this way.
 
 Imports precede defined functions, so the used host functions take the first indices. An unreachable stub body fills each unused slot after them, which keeps the five host slots and every later index fixed. Basic `F64` arithmetic, `sqrt`, rounding, min/max, `powi`, comparisons and conversions are native Wasm instructions and need no import. Display text follows Rust's `{}`, the shortest round-trip digits; when two shortest decimals are equally close, Rust takes the larger and ECMAScript the even last digit, so the loader corrects the tie as the JavaScript runtime's `shortest` does (`1000000000000000.25` prints `1000000000000000.3`). Fixed and exponent-fixed text uses exact BigInt decimal expansion with round-half-even, so it matches Rust's formatting.

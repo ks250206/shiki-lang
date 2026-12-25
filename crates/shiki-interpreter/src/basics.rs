@@ -4,6 +4,14 @@ use crate::value::Value as V;
 use shiki_syntax::{Diagnostic, Fallible, Literal as L, Span};
 
 const LIMIT: usize = 1_048_576;
+/// The largest output of a replacement or a case conversion: 16 MiB, as the
+/// other text operations whose output follows their input (ADR 0221), and
+/// 1 MiB on wasm.
+const TEXT_LIMIT: usize = if cfg!(target_family = "wasm") {
+    1 << 20
+} else {
+    16 << 20
+};
 /// The longest array `Array.filled` and `Array.from_fn` make (ADR 0221):
 /// 2^24 elements, the bytes of the largest byte array of the standard
 /// library (`standard::BYTE_LIMIT`).
@@ -13,6 +21,70 @@ fn invalid(span: Span, msg: &str) -> Diagnostic {
 }
 fn text(s: String) -> V {
     V::Lit(L::String(s.into()))
+}
+/// `String.op` would make, or made, `size` bytes, over `TEXT_LIMIT`. Every
+/// target words it alike.
+fn too_large(op: &str, size: u128, span: Span) -> Diagnostic {
+    invalid(
+        span,
+        &format!(
+            "String.{op} output is {size} bytes, over the limit of {TEXT_LIMIT} bytes ({} MiB)",
+            TEXT_LIMIT >> 20
+        ),
+    )
+}
+
+/// `s.to_upper()` and `s.to_lower()`.
+pub(crate) fn case_mapping(s: &str, op: &str, span: Span) -> Fallible<String> {
+    let check = |size: usize| {
+        if size > TEXT_LIMIT {
+            return Err(too_large(op, size as u128, span));
+        }
+        Ok(())
+    };
+    let ascii = s.is_ascii();
+    if ascii {
+        check(s.len())?;
+    }
+    let out = match (op == "to_upper", ascii) {
+        (true, true) => s.to_ascii_uppercase(),
+        (true, false) => s.to_uppercase(),
+        (false, true) => s.to_ascii_lowercase(),
+        (false, false) => s.to_lowercase(),
+    };
+    check(out.len())?;
+    Ok(out)
+}
+
+/// The bytes of a text of `len` bytes after `count` replacements of `from`
+/// bytes by `to`. The product can pass 32 bits on wasm, and 64 elsewhere.
+fn replaced_size(len: usize, count: usize, from: usize, to: usize) -> u128 {
+    let [len, count, from, to] = [len, count, from, to].map(|n| n as u128);
+    len - count * from + count * to
+}
+
+/// `s` with the first `limit` matches of `from` replaced by `to`.
+fn replaced(s: &str, from: &str, to: &str, limit: usize, op: &str, span: Span) -> Fallible<String> {
+    // Only a failure counts the remaining matches.
+    let size = || {
+        let count = s.match_indices(from).take(limit).count();
+        replaced_size(s.len(), count, from.len(), to.len())
+    };
+    let mut out = String::with_capacity(s.len().min(TEXT_LIMIT));
+    let mut end = 0;
+    for (i, part) in s.match_indices(from).take(limit) {
+        if i - end + to.len() > TEXT_LIMIT - out.len() {
+            return Err(too_large(op, size(), span));
+        }
+        out.push_str(&s[end..i]);
+        out.push_str(to);
+        end = i + part.len();
+    }
+    if s.len() - end > TEXT_LIMIT - out.len() {
+        return Err(too_large(op, size(), span));
+    }
+    out.push_str(&s[end..]);
+    Ok(out)
 }
 
 pub(super) fn integer(x: i64, op: &str, args: &[V], span: Span) -> Fallible<V> {
@@ -759,49 +831,15 @@ pub(super) fn string(s: &str, op: &str, args: &[V], span: Span) -> Fallible<V> {
         "split_whitespace" => {
             return V::array(s.split_whitespace().map(|w| text(w.into())).collect(), span);
         }
-        "to_upper" => {
-            if s.is_ascii() {
-                if s.len() > LIMIT {
-                    return Err(too_long());
-                }
-                return Ok(text(s.to_ascii_uppercase()));
-            }
-            s.to_uppercase()
-        }
-        "to_lower" => {
-            if s.is_ascii() {
-                if s.len() > LIMIT {
-                    return Err(too_long());
-                }
-                return Ok(text(s.to_ascii_lowercase()));
-            }
-            s.to_lowercase()
-        }
+        "to_upper" | "to_lower" => return Ok(text(case_mapping(s, op, span)?)),
         "replace" | "replacen" => {
-            let (from, to) = (text_arg(args), text_arg(&args[1..]));
             let limit = if op == "replacen" {
                 count_limit(args[2].integer(), op, span)?
             } else {
                 usize::MAX
             };
-            let mut matches = s.match_indices(from).take(limit);
-            let Some((first_i, first_part)) = matches.next() else {
-                if s.len() > LIMIT {
-                    return Err(too_long());
-                }
-                return Ok(text(s.to_owned()));
-            };
-            let mut out = String::with_capacity(s.len().min(LIMIT));
-            append(&mut out, &s[..first_i]).ok_or_else(too_long)?;
-            append(&mut out, to).ok_or_else(too_long)?;
-            let mut end = first_i + first_part.len();
-            for (i, part) in matches {
-                append(&mut out, &s[end..i]).ok_or_else(too_long)?;
-                append(&mut out, to).ok_or_else(too_long)?;
-                end = i + part.len();
-            }
-            append(&mut out, &s[end..]).ok_or_else(too_long)?;
-            out
+            let (from, to) = (text_arg(args), text_arg(&args[1..]));
+            return Ok(text(replaced(s, from, to, limit, op, span)?));
         }
         "repeat" => {
             let n = count()?;
@@ -1047,4 +1085,29 @@ pub fn static_builtin<M: crate::operations::Operations>(
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_size_does_not_overflow() {
+        assert_eq!(replaced_size(65_536, 65_536, 1, 65_536), 1 << 32);
+        assert_eq!(replaced_size(10, 2, 3, 1), 6);
+        let n = 100_000_001;
+        assert_eq!(replaced_size(n, n, 1, n), 10_000_000_200_000_001);
+        let max = usize::MAX;
+        assert_eq!(
+            replaced_size(max, max, 1, max),
+            (max as u128) * (max as u128)
+        );
+        let error = too_large("replace", u128::MAX, Span::default());
+        assert_eq!(error.code, "SHK-R007");
+        assert!(
+            error
+                .message
+                .contains(&format!("output is {} bytes", u128::MAX))
+        );
+    }
 }

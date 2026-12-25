@@ -1,12 +1,12 @@
 ---
 title: 実行環境・ターゲット対応マトリクス
-description: Shiki の全実行環境（インタプリタ・ネイティブ AOT・WASM WASI P1・WASI 0.2・GPU・WebGPU・Wasm-GC・JavaScript/TS・ブラウザ/Component・FFI）の対応範囲、ホスト権限、スタック上限、全 110 標準モジュールの対応表。
+description: Shiki の全実行環境（インタプリタ・ネイティブ AOT・WASM WASI P1・WASI 0.2・GPU・WebGPU・Wasm-GC・JavaScript/TS・ブラウザ/Component・FFI）の対応範囲、ホスト権限、スタック上限、全 111 標準モジュールの対応表。
 ---
 
 import { Aside } from '@astrojs/starlight/components'
 import TargetMatrix from '../../../TargetMatrix.astro'
 
-Shiki は単一のソースコードから複数の実行環境へ出力できます。このページでは各ターゲットの仕様・制限、ホスト機能の対応状況、および **全 110 標準モジュール** の詳細な対応マトリクスをまとめています。
+Shiki は単一のソースコードから複数の実行環境へ出力できます。このページでは各ターゲットの仕様・制限、ホスト機能の対応状況、および **全 111 標準モジュール** の詳細な対応マトリクスをまとめています。
 
 ## ターゲット概要
 
@@ -248,13 +248,20 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Plot` / `Image` / `Compress` / `SciFormat` (メモリ内) | ✅ | ✅ | ✅ | ⚠️ | ⚠️ | ❌ | ✅ | ❌ (Cargo 機能) |
 | `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
 | `FileSystem` (`Fs.*`, `std.fs`, ファイル `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ⚠️ (Node.js 基本) | ❌ | ❌ |
+| ファイルの位置指定（`io.read_at`・`io.seek`・`io.position`・`fs.write_at`） | ✅ (`--policy`) | ✅ (`--policy`、Windows は表の下を参照) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| ストリームの圧縮とアーカイブ（`compress.gzip_reader`・`archive.tar_reader` など） | ✅ | ✅ (Windows は表の下を参照) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ |
 | `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
 | `cli.parse` / `Cli.read_line` | ✅ | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ⚠️ (`Cli.read_line`) | ❌ | ❌ | ❌ | ❌ |
 | `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Udp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ⚠️ (HTTP, TCP, UDP, DNS) | ❌ | ⚠️ (`Http.get` のみ) | ❌ | ❌ |
+| TCP サーバー（`Tcp.listen`、`Tcp.accept`、`Tcp.read_exact`） | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ⚠️ ([Stage 2、Linux・macOS](../../guide/build/#ホスト操作とポリシー)) | ⚠️ (`Sys.platform`) | ⚠️ (`Sys.platform`) | ❌ | ❌ | ❌ | ❌ |
+| `extern "C"` の関数呼び出し（[出力配列、8 引数まで](../../guide/async/#c-関数を宣言する)） | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ⚠️ ([Stage 2](../../guide/build/#ネイティブのサーバーとデータベース)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Wit.call`（[モジュールごとの上限](../../guide/wit/#上限)） | ✅ (`--policy`) | ✅ (`--policy`、[使える型は一部](../../guide/wit/#ネイティブのプログラムから呼び出す)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+
+Windows の Native Core はファイルの読み取りにだけ対応します。`fs.write_at` を含む `Fs` の書き込みは、`--pipeline core` とオブジェクトファイルの出力では `SHK-B001` になります。インタプリタと、インタプリタを同梱するビルド（`--pipeline legacy`、または `auto` が切り替えた場合）では使えます。 ストリームの圧縮とアーカイブも同じで、ファイルの読み取りだけができます。
 
 ネイティブ AOT を Core 経路でビルドすると、`Task` の子は複数のスレッドで並行して動きます。`Watch`・`Broadcast`・`std.sync`・`std.retry` も同じ経路に対応し、`Simd` と `Stream`・`AsyncStream` を返すジェネレータには対応しません。ワーカー数の上限と残る制限は[非同期のガイド](../../guide/async/#native-の-core-パイプラインで実行する)にまとめています。
 
@@ -298,7 +305,7 @@ fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, St
 
 JIT と Wasm-GC は Core IR だけを使うため、スカラーの `F32` や固定幅整数と同じく `SHK-B001` になります。整数レーンのトラップ位置は、レーン演算を定義する `<simd>` の行で報告されます。呼び出し元はバックトレースに表示されます。
 
-## 全 109 標準モジュールのターゲット対応表
+## 全 116 標準モジュールのターゲット対応表
 
 各モジュール名をクリックすると、型定義・フィールド表・メソッドシグネチャ・コード例・ターゲット詳細を含む個別リファレンスページが開きます。
 

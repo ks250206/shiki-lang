@@ -286,7 +286,9 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
         (7, message)
     })?;
     let mut dispatch = String::new();
-    let mut needs_archive = !adapter.is_empty();
+    // ADR 0382. The codecs of wrapped streams live in the provider archive.
+    let streams = host.is_none() && native_codegen::uses_streams(&input.core);
+    let mut needs_archive = streams || !adapter.is_empty();
     if providers {
         let domains = input.core.provider_domains();
         dispatch.push_str("\nstatic U shiki_provider_v1_packet(const unsigned char *p, size_t n, ProviderBuffer *out) {\n");
@@ -305,18 +307,6 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
         if !needs_archive {
             dispatch.push_str("void shiki_provider_v1_free(ProviderBuffer *out) { (void)out; }\n");
         }
-    }
-    if needs_archive {
-        let archive = provider_link::native().map_err(|e| (5, e.to_string()))?;
-        write(
-            dir,
-            if target == "msvc" {
-                "providers.lib"
-            } else {
-                "providers.a"
-            },
-            &archive,
-        )?;
     }
     let main_result = input.core.functions.iter().find_map(|f| {
         let sig = &f.signature;
@@ -356,6 +346,15 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
     }
     if let Some((defines, _)) = &net {
         prefix.push_str(defines);
+    }
+    if streams {
+        prefix.push_str("#define SHIKI_STREAMS 1\n");
+        source = source
+            .replacen("#include <shiki_providers.h>", PROVIDERS_HEADER, 1)
+            .into();
+    }
+    if needs_archive {
+        stage_archive(dir, target, "providers", provider_link::native())?;
     }
     if tasks || net.is_some() {
         source = source
@@ -399,6 +398,7 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
 }
 
 const NET_HEADER: &str = include_str!("../../shiki-host-providers/include/shiki_host_net.h");
+const PROVIDERS_HEADER: &str = include_str!("../../shiki-providers/include/shiki_providers.h");
 const TASKS_HEADER: &str = include_str!("../../shiki-host-providers/include/shiki_host_tasks.h");
 
 fn stage_archive(

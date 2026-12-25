@@ -626,7 +626,7 @@ fn without(text: String, own: String) -> String {
 pub fn wasm_library(prelude: (String, String), sources: Array[(String, String)], wasi: Bool, whole: Bool) -> (String, String) {
   let own = compute_prelude.source(sources, wasi)
   let basic = without(prelude.1, own)
-  ("<prelude>", without(prelude.0, own) + (if whole { basic } else { reachable(basic, sources, own) }) + "\n" + own)
+  ("<prelude>", wasmgc.limited_prelude(without(prelude.0, own)) + (if whole { basic } else { reachable(basic, sources, own) }) + "\n" + own)
 }
 
 // `linked` for a Wasm program.
@@ -1110,12 +1110,12 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           // Try the collection primitives first. Other methods can still
           // require the full prelude, including its formatting extension.
           let iter = d.message.starts_with("unsupported Core Iterator[") || d.message == "unsupported Core method iter"
-          let small = ("<prelude>", await Fs.read_text(if iter { "\0iterator-prelude" } else { "\0library-prelude" })?)
+          let small = ("<prelude>", wasmgc.limited_prelude(await Fs.read_text(if iter { "\0iterator-prelude" } else { "\0library-prelude" })?))
           if let Ok(c) = component.checked(pkg.sources.push(small), pkg.parsed) {
             result = component.generate(c, layout)
           }
           if result.is_err() {
-            let prelude = ("<prelude>", await full_prelude()?)
+            let prelude = ("<prelude>", wasmgc.limited_prelude(await full_prelude()?))
             let c = check.check_package(pkg.sources.push(prelude)).map_err(fn(e: resolve.Problem) { sourcemap.diagnostic(e, pkg.files, entry, json) })?
             result = component.generate(c, layout)
           }
@@ -1123,7 +1123,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       if let Err(d) = result {
         if needs_enum_sets(d) {
-          let prelude = ("<prelude>", await full_prelude()? + "\n" + lower.ENUM_SET_PRELUDE)
+          let prelude = ("<prelude>", wasmgc.limited_prelude(await full_prelude()?) + "\n" + lower.ENUM_SET_PRELUDE)
           let c = check.check_package(pkg.sources.push(prelude)).map_err(fn(e: resolve.Problem) { sourcemap.diagnostic(e, pkg.files, entry, json) })?
           result = component.generate(c, layout)
         }
@@ -1312,6 +1312,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = wasm_library((shared, basic), pkg.sources, wasi, false)
       Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
     } else {
+      let shared = if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }
       Package { sources: pkg.sources.push(("<prelude>", shared + reachable(basic, pkg.sources, ""))), files: pkg.files.push(("<prelude>", shared + basic)), ..pkg }
     }
   } else if !bootstrap && pkg.sources.iter().any(fn(pair: (String, String)) { testing.uses_parallel(pair.1) }) {
@@ -1419,7 +1420,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       // The words of a refusal do not always tell that the prelude would
       // help, so native code always tries it before it gives up.
       Err(d) if needs_prelude(d) || direct && d.code == "SHK-B001" && initial.sources.len() == pkg.sources.len() => {
-        let prelude = await prelude_parts()?
+        let (shared, basic) = await prelude_parts()?
+        let prelude = (if backend == "wasm-gc" { wasmgc.limited_prelude(shared) } else { shared }, basic)
         files = pkg.files.push(("<prelude>", prelude.0 + prelude.1))
         let base = before
         let listed = origins.listing(before, trace_files)

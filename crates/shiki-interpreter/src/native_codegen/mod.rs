@@ -1,4 +1,5 @@
 //! Shared Core → CLIF translation (ADRs 0273 and 0277).
+use crate::c_import as c;
 use crate::{
     ir::{
         self, IrTy, Unsupported,
@@ -35,7 +36,7 @@ fn optimize_native(
     ir::opt::verify_native(core, &config).map_err(|e| Unsupported::unverified(&e))
 }
 
-pub use emit::slots::{Exclusion, SlotStats};
+pub use emit::slots::{Exclusion, SlotStats, record_descriptor};
 
 mod ad;
 mod columnar;
@@ -206,10 +207,30 @@ pub const COMPILER_HOST: &[&str] = &[
 
 /// Validate the full shape before using this operation to generate a C
 /// prototype. The IR verifier already checks each Perform against it.
-pub fn c_import<'a>(p: &ir::Program<ir::core::Function>, op: &'a ir::Operation) -> Option<&'a str> {
-    fn scalar(t: &IrTy) -> bool {
-        matches!(t, IrTy::Int | IrTy::F64 | IrTy::F32 | IrTy::Bool)
-    }
+pub fn c_import<'a>(
+    p: &ir::Program<ir::core::Function>,
+    op: &'a ir::Operation,
+) -> Option<(&'a str, Vec<c::Param>, c::Scalar)> {
+    // The declaration of a type with one Int field, or none.
+    let holder = |id: &ir::AdtId, name: &str| {
+        let adt = p.adts.get(id.0)?;
+        matches!(&adt.shape, ir::Shape::Record(fields)
+            if c::is_ffi(&adt.item.name, name) && matches!(fields.as_slice(), [f] if f.ty == IrTy::Int))
+        .then_some(())
+    };
+    let element = |t: &IrTy| {
+        Some(match t {
+            IrTy::Int => c::Scalar::Int,
+            IrTy::F64 => c::Scalar::F64,
+            IrTy::F32 => c::Scalar::F32,
+            IrTy::Bool => c::Scalar::Bool,
+            _ => return None,
+        })
+    };
+    let scalar = |t: &IrTy| match t {
+        IrTy::Adt(id, args) if args.is_empty() => holder(id, "CInt").map(|()| c::Scalar::CInt),
+        _ => element(t),
+    };
     let name = op.item.name.strip_prefix("$c.")?.rsplit('.').next()?;
     let (params, IrTy::Adt(id, types)) = op.signature.as_ref()? else {
         return None;
@@ -224,7 +245,7 @@ pub fn c_import<'a>(p: &ir::Program<ir::core::Function>, op: &'a ir::Operation) 
     if name.is_empty()
         || name == "main"
         || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        || params.len() > 2
+        || params.len() > c::MAX_PARAMS
         || adt.item.name != "Result"
         || variants.len() != 2
         || variants.iter().enumerate().any(|(k, (v, fields))| {
@@ -235,12 +256,44 @@ pub fn c_import<'a>(p: &ir::Program<ir::core::Function>, op: &'a ir::Operation) 
     {
         return None;
     }
-    (scalar(ok)
-        && params.iter().all(|t| match t {
-            IrTy::Array(element) => scalar(element),
-            _ => scalar(t),
-        }))
-    .then_some(name)
+    let params = params
+        .iter()
+        .map(|t| match t {
+            IrTy::Array(t) => element(t).map(c::Param::Array),
+            IrTy::Adt(id, args) if args.len() == 1 => {
+                holder(id, "Out")?;
+                element(&args[0]).map(c::Param::Out)
+            }
+            _ => scalar(t).map(c::Param::Scalar),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let outputs: Vec<_> = params
+        .iter()
+        .filter_map(|p| match p {
+            c::Param::Out(t) => Some(*t),
+            _ => None,
+        })
+        .collect();
+    let result = if outputs.is_empty() {
+        scalar(ok)?
+    } else {
+        // A tuple of the C result and one array for each output.
+        let IrTy::Adt(id, fields) = ok else {
+            return None;
+        };
+        let (first, arrays) = fields.split_first()?;
+        let same = arrays.iter().map(|t| match t {
+            IrTy::Array(t) => element(t),
+            _ => None,
+        });
+        if p.adts.get(id.0)?.item.name != shiki_syntax::TUPLE
+            || !same.eq(outputs.into_iter().map(Some))
+        {
+            return None;
+        }
+        scalar(first)?
+    };
+    Some((name, params, result))
 }
 
 /// Standalone objects have their own host. Never resolve these names
@@ -275,11 +328,20 @@ pub const USER_HOST: &[&str] = &[
     "Fs.rename",
     "Fs.append_text",
     "Fs.append_writer",
+    "Fs.read_at",
+    "Fs.seek",
+    "Fs.position",
+    "Fs.write_at",
     "Fs.replace_text",
     "Fs.replace_bytes",
     "Fs.create_temp_dir",
     "Fs.create_temp_file",
     "Fs.remove_temp",
+    "Compress.open_reader",
+    "Compress.open_writer",
+    "Compress.finish",
+    "Compress.read_frame",
+    "Compress.write_frame",
     "Io.stdin",
     "Io.stdout",
     "Io.stderr",
@@ -394,6 +456,9 @@ fn posix_host(name: &str) -> bool {
                 | "csv"
                 | "next_record"
                 | "close_records"
+                | "read_at"
+                | "seek"
+                | "position"
         ),
         _ => false,
     }
@@ -411,6 +476,11 @@ pub fn uses_process(core: &ir::Program<ir::core::Function>) -> bool {
 /// the client of the component helper (ADR 0365).
 pub fn uses_wit(core: &ir::Program<ir::core::Function>) -> bool {
     performs(core, |name| name.starts_with("Wit."))
+}
+
+/// Whether the runtime must include wrapped streams and their codecs.
+pub fn uses_streams(core: &ir::Program<ir::core::Function>) -> bool {
+    performs(core, crate::sync_api::stream_operation)
 }
 
 fn performs(core: &ir::Program<ir::core::Function>, mut wanted: impl FnMut(&str) -> bool) -> bool {
@@ -472,6 +542,10 @@ fn host_result(core: &ir::Program<ir::core::Function>, name: &str, n: usize, ty:
         "Cli.read_line" | "Sys.home_dir" => (0, option(ok, &text)),
         "Env.get" | "Fs.next" | "Io.read_line" => (1, option(ok, &text)),
         "Fs.read_bytes" | "Random.bytes" | "Io.contents" => (1, bytes(ok)),
+        "Fs.read_at" => (3, bytes(ok)),
+        "Fs.seek" => (3, *ok == IrTy::Int),
+        "Fs.position" => (1, *ok == IrTy::Int),
+        "Fs.write_at" => (3, *ok == IrTy::Unit),
         "Io.read" => (2, option(ok, &bytes)),
         "Io.read_until" => (3, option(ok, &bytes)),
         "Fs.next_record" => (
@@ -493,6 +567,21 @@ fn host_result(core: &ir::Program<ir::core::Function>, name: &str, n: usize, ty:
         "Io.write" | "Fs.write_text" | "Fs.write_bytes" | "Fs.replace_text"
         | "Fs.replace_bytes" | "Fs.append_text" | "Fs.rename" => (2, *ok == IrTy::Unit),
         "Cli.progress" => (3, *ok == IrTy::Unit),
+        // The result is the type of the handle inside.
+        "Compress.open_reader" => (
+            3,
+            ["FileReader", "ByteBuffer", "Stdin", "TcpStream"]
+                .into_iter()
+                .any(handle),
+        ),
+        "Compress.open_writer" => (
+            3,
+            ["FileWriter", "ByteBuffer", "Stdout", "Stderr", "TcpStream"]
+                .into_iter()
+                .any(handle),
+        ),
+        "Compress.finish" => (1, *ok == IrTy::Unit),
+        "Compress.read_frame" | "Compress.write_frame" => (3, bytes(ok)),
         "Fs.open_reader" => (1, handle("FileReader")),
         "Fs.create_writer" | "Fs.append_writer" => (1, handle("FileWriter")),
         "Fs.lines" => (1, handle("FileLines")),

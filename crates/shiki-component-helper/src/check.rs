@@ -1,6 +1,6 @@
 //! The structural check of ADR 0364 section 7. It runs before compilation and
 //! rejects every form it does not know.
-use crate::{Failure, Limits, fail};
+use crate::{Failure, Limits, fail, wire};
 use wasmparser::{
     CanonicalFunction, Parser, Payload, TypeRef, Validator, WasmFeatures,
     component_types::{ComponentAnyTypeId, ComponentEntityType, ComponentInstanceTypeId},
@@ -26,14 +26,7 @@ pub fn check(bytes: &[u8], limits: &Limits) -> Result<(), Failure> {
 
 fn check_with(bytes: &[u8], limits: &Limits, features: WasmFeatures) -> Result<(), Failure> {
     if bytes.len() > limits.module_bytes {
-        return fail(
-            "module-size",
-            format!(
-                "WIT component has {} bytes, and the limit is {}",
-                bytes.len(),
-                limits.module_bytes
-            ),
-        );
+        return fail("module-size", wire::module_too_large(limits.module_bytes));
     }
     if !Parser::is_component(bytes) {
         return fail("invalid", "expected a WIT component, not a core module");

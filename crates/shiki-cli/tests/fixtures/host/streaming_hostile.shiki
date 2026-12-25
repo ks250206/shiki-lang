@@ -1,0 +1,256 @@
+// Streams at their end, inside a mutex, and archives that are damaged, made to
+// mislead a reader or as large as the writer can make them (ADR 0382). It runs
+// twice: the second policy allows only 4 KiB in one file operation.
+import std.archive as archive
+import std.bytes as bytes
+import std.compress as compress
+import std.hash as hash
+import std.io as io
+
+fn noise(n: Int) -> Array[Int] {
+  let mut state = 7
+  let mut out: Array[Int] = []
+  for _ in 0..<n {
+    state = (state * 1664525 + 1013904223) & 4294967295
+    out = out.push(state >> 24)
+  }
+  out
+}
+
+async fn create(path: String) -> Result[FileWriter, String] effects { Async, FileSystem } {
+  let _ = await Fs.remove(path)
+  await Fs.create_writer(path)
+}
+
+fn show[T](r: Result[T, String]) -> String {
+  match r { Ok(_) => "Ok", Err(e) => "Err " + e }
+}
+
+// Every operation keeps the type of its result after the end of the stream.
+async fn ends() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let f = await create("end.gz")?
+  let w = await compress.gzip_writer(f)?
+  await Io.write(w, "x")?
+  await compress.finish(w)?
+  await Io.close(f)?
+  let r = await compress.gzip_reader(await Fs.open_reader("end.gz")?, 1)?
+  println(await Io.read(r, 9))
+  println(await Io.read(r, 9))
+  println(await io.position(r))
+  println(await io.seek(r, io.SeekFrom.Start(0)))
+  println(await io.read_at(r, 0, 1))
+  println(await Io.read(r, 0))
+  println(await io.read_line(r))
+  println(await Io.read_until(r, 10, 100))
+
+  let r = await compress.deflate_reader(await io.from_bytes(compress.deflate_compress([])?)?, 1)?
+  println(await Io.read(r, 1))
+  println(await Io.write(r, "x"))
+  println(await Io.flush(r))
+  println(await compress.finish(r))
+  println(await Io.contents(r))
+  println(await Io.read(r, 1))
+  println(await Io.close(r))
+  println(await Io.read(r, 1))
+  Ok(())
+}
+
+// A mutex carries a wrapped stream like any other value.
+async fn locked() -> Result[Unit, String] effects { Async, Console } {
+  let m = await Mutex.new(await compress.gzip_writer(await Io.stdout()?)?)?
+  println(await Mutex.with(m, fn(w: Stdout) { (w, 7) }))
+  let b = await Io.buffer()?
+  let m = await Mutex.new(await compress.zlib_writer(b)?)?
+  let w = await Mutex.with(m, fn(w: ByteBuffer) { (w, w) })?
+  await Io.write(w, "locked")?
+  await compress.finish(w)?
+  println(bytes.from_utf8(compress.zlib_decompress(await Io.contents(b)?)?))
+  Ok(())
+}
+
+fn limits(n: Int, each: Int, total: Int) -> archive.StreamLimits {
+  archive.StreamLimits { max_entries: n, max_entry_bytes: each, max_total_bytes: total }
+}
+
+async fn drain[R: Reader](r: R) -> (Array[Int], String) effects { Async } {
+  let mut out: Array[Int] = []
+  while true {
+    match await Io.read(r, 100000) {
+      Ok(Some(data)) => { out = out.concat(data) }
+      Ok(None) => return (out, "end"),
+      Err(e) => return (out, e),
+    }
+  }
+  (out, "")
+}
+
+async fn zip_list(data: Array[Int], l: archive.StreamLimits) -> Result[Array[String], String] effects { Async, FileSystem } {
+  let _ = await Fs.remove("list.zip")
+  await Fs.write_bytes("list.zip", data)?
+  let z = await archive.zip_reader(await Fs.open_reader("list.zip")?, l)?
+  let mut out: Array[String] = []
+  for e in z.entries {
+    let (body, end) = match await archive.zip_open(z, e) { Ok(r) => await drain(r), Err(m) => ([], "open: " + m) }
+    out = out.push(format("{} {} {}", e.name, body.len(), end))
+  }
+  Ok(out)
+}
+
+// One record of a zip archive with fields of any value. `at` replaces the
+// offset in the directory, and `after` follows the payload.
+struct Raw { name: String, local: Int, central: Int, method: Int, packed: Array[Int], size: Int, crc: Int, extra: Int, after: Array[Int], at: Int }
+
+fn raw(name: String, method: Int, packed: Array[Int], data: Array[Int]) -> Result[Raw, String] {
+  Ok(Raw { name: name, local: 0, central: 0, method: method, packed: packed, size: data.len(), crc: hash.crc32(data)?, extra: 0, after: [], at: -1 })
+}
+
+fn u16(n: Int) -> Array[Int] { [n & 255, n >> 8 & 255] }
+fn u32(n: Int) -> Array[Int] { u16(n & 65535).concat(u16(n >> 16)) }
+
+fn sums(r: Raw) -> Array[Int] { u32(r.crc).concat(u32(r.packed.len())).concat(u32(r.size)) }
+
+// `count`, `size` and `offset` replace the fields of the end record.
+fn build_with(records: Array[Raw], count: Int, size: Int, offset: Int) -> Result[Array[Int], String] {
+  let mut out: Array[Int] = []
+  let mut directory: Array[Int] = []
+  for r in records {
+    let name = bytes.utf8(r.name)?
+    let at = if r.at < 0 { out.len() } else { r.at }
+    let known = if (r.local & 8) == 0 { sums(r) } else { u32(0).concat(u32(0)).concat(u32(0)) }
+    out = out.concat([80, 75, 3, 4, 20, 0]).concat(u16(r.local)).concat(u16(r.method)).concat(u32(0)).concat(known)
+    out = out.concat(u16(name.len())).concat(u16(r.extra)).concat(name).concat(noise(r.extra)).concat(r.packed).concat(r.after)
+    directory = directory.concat([80, 75, 1, 2, 20, 0, 20, 0]).concat(u16(r.central)).concat(u16(r.method)).concat(u32(0)).concat(sums(r))
+    directory = directory.concat(u16(name.len())).concat(u32(0)).concat(u32(0)).concat(u32(0)).concat(u32(at)).concat(name)
+  }
+  let n = if count < 0 { records.len() } else { count }
+  let bytes = if size < 0 { directory.len() } else { size }
+  let start = if offset < 0 { out.len() } else { offset }
+  Ok(out.concat(directory).concat([80, 75, 5, 6, 0, 0, 0, 0]).concat(u16(n)).concat(u16(n)).concat(u32(bytes)).concat(u32(start)).concat([0, 0]))
+}
+
+fn build(records: Array[Raw]) -> Result[Array[Int], String] { build_with(records, -1, -1, -1) }
+
+async fn hostile_zips() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let wide = limits(10, 100000, 200000)
+  let text = bytes.utf8("some text some text some text")?
+  let packed = compress.deflate_compress(text)?
+  let a = raw("a", 8, packed, text)?
+  let b = raw("b", 0, text, text)?
+  println(await zip_list(build([a, b])?, wide))
+
+  // An entry that declares no data has none, and otherwise no byte too many.
+  let empty = raw("zero", 8, compress.deflate_compress([65])?, [])?
+  println(await zip_list(build([empty])?, limits(1, 0, 0)))
+  println(await zip_list(build([Raw { size: 28, ..a }])?, limits(1, 28, 28)))
+  println(await zip_list(build([Raw { size: 30, ..a }])?, wide))
+
+  // Data descriptors: with and without a signature, missing and wrong.
+  let after = Raw { local: 8, central: 8, ..a }
+  let signed = [80, 75, 7, 8].concat(sums(a))
+  println(await zip_list(build([Raw { after: signed, ..after }, b])?, wide))
+  println(await zip_list(build([Raw { after: sums(a), ..after }, b])?, wide))
+  println(await zip_list(build([after, b])?, wide))
+  println(await zip_list(build([after])?, wide))
+  for i in [4, 8, 12] {
+    let mut bad = signed
+    bad[i] = bad[i] ^ 1
+    println(await zip_list(build([Raw { after: bad, ..after }, b])?, wide))
+  }
+
+  // Flags, in either header or in both.
+  for flag in [1, 32, 64, 8192, 8] {
+    println(await zip_list(build([Raw { local: flag, ..a }])?, wide))
+    println(await zip_list(build([Raw { central: flag, ..a }])?, wide))
+  }
+  println(await zip_list(build([Raw { local: 32, central: 32, ..a }])?, wide))
+
+  // The same data twice, and records that reach into the next one.
+  println(await zip_list(build([a, Raw { at: 0, ..a }])?, wide))
+  println(await zip_list(build([a, Raw { at: 5, ..a }])?, wide))
+  println(await zip_list(build([Raw { at: 0, ..b }, Raw { at: 0, ..raw("d/", 0, [], [])? }])?, wide))
+  let hidden = build([Raw { packed: [], size: 0, crc: 0, extra: 20, ..b }, a])?
+  println(await zip_list(hidden, wide))
+  // The extra field of the first record now covers the start of the second.
+  let mut longer = hidden
+  longer[28] = 40
+  println(await zip_list(longer, wide))
+
+  // The end record of a ZIP64 archive.
+  println(await zip_list(build_with([a], 65535, -1, -1)?, wide))
+  println(await zip_list(build_with([a], -1, 4294967295, -1)?, wide))
+  println(await zip_list(build_with([a], -1, -1, 4294967295)?, wide))
+
+  // Bytes after the end of the compressed data.
+  println(await zip_list(build([Raw { packed: packed.concat([0, 0]), ..a }])?, wide))
+  println(await zip_list(build([raw("zero", 8, compress.deflate_compress([])?.concat([1]), [])?])?, wide))
+  Ok(())
+}
+
+async fn write_large(data: Array[Int]) -> Result[Unit, String] effects { Async, FileSystem } {
+  let f = await Fs.create_writer("large.zip")?
+  let z = await archive.zip_writer(f)?
+  let w = await archive.zip_create(z, archive.zip_header("noise"))?
+  await Io.write(w, data)?
+  for i in 0..<100 { await archive.zip_add(z, archive.entry(format("dir/entry-{}", i), [i])?)? }
+  await archive.zip_finish(z)?
+  await Io.close(f)
+}
+
+// The directory and an entry are larger than one file operation may be. The
+// second run reads the archive of the first one.
+async fn small_operations() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let data = noise(9000)
+  if !await Fs.exists("large.zip")? { await write_large(data)? }
+  let z = await archive.zip_reader(await Fs.open_reader("large.zip")?, limits(101, 9000, 9100))?
+  println(z.entries.len())
+  let mut sum = 0
+  for (i, e) in z.entries.iter().enumerate() {
+    let (body, end) = await drain(await archive.zip_open(z, e)?)
+    if i == 0 { println(body == data) } else { sum += body[0] }
+    if end != "end" { println(end) }
+  }
+  println(sum)
+  Ok(())
+}
+
+// The longest paths need the most space around an entry.
+async fn long_paths() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  let path = "p".repeat(4094)
+  let f = await create("long.tgz")?
+  let t = await archive.tar_gz_writer(f)?
+  for i in 10..<40 { await archive.tar_add(t, archive.entry(path + i.to_string(), [])?)? }
+  await archive.tar_finish(t)?
+  await Io.close(f)?
+  let t = await archive.tar_gz_reader(await Fs.open_reader("long.tgz")?, limits(30, 0, 0))?
+  let mut n = 0
+  while let Some(e) = await archive.tar_next(t)? { n += e.name.len() }
+  println(n)
+  Ok(())
+}
+
+// A flush passes on what an entry holds back.
+async fn flushes() -> Result[Unit, String] effects { Async, Console } {
+  let b = await Io.buffer()?
+  let z = await archive.zip_writer(b)?
+  let first = await archive.zip_create(z, archive.zip_header("a"))?
+  await Io.write(first, "flushed")?
+  let before = (await Io.contents(b)?).len()
+  await Io.flush(first)?
+  println((await Io.contents(b)?).len() > before + 7)
+  await Io.write(first, " and more")?
+  await archive.zip_add(z, archive.entry("b", [1])?)?
+  println(await Io.flush(first))
+  await archive.zip_finish(z)?
+  for e in archive.from_zip(await Io.contents(b)?, archive.default_extract_options())? { println(e.data) }
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
+  println(show(await ends()))
+  println(show(await locked()))
+  println(show(await hostile_zips()))
+  println(show(await small_operations()))
+  println(show(await long_paths()))
+  println(show(await flushes()))
+  Ok(())
+}

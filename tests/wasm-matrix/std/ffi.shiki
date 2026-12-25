@@ -1,0 +1,10 @@
+import std.ffi
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let ok = ffi.success((ffi.int(0), 42))?
+  let err = ffi.success((ffi.int(7), 0))
+  let _buf: ffi.Out[Int] = ffi.out(4)
+  println(ok)
+  println(err)
+  Ok(())
+}

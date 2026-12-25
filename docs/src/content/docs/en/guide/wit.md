@@ -554,10 +554,9 @@ Copy `shiki-component-helper` (`shiki-component-helper.exe` on Windows) from `cr
 | --- | --- |
 | `engine` | `"wasmi"` (default) or `"wasmtime"`. Neither replaces the other after a failure. |
 | `helper` | Absolute path of the program, if it is not beside `shiki` or the native program. Shiki does not search `PATH`. The path must not contain `..`. A symbolic link is followed. |
-| `fuel` | Fuel for each call, 10 million by default and at most 100 billion. A loop of a million steps already needs more than the default. |
 | `max_sessions`, `max_resources` | Limits for [sessions](#keep-resources-between-calls), 0 by default |
 
-`helper`, `fuel`, `max_sessions` and `max_resources` are only valid with `"wasmtime"`. The generated module, its effects and the result types are the same for both engines. If the program is missing, the call returns an `Err` with the path.
+`helper`, `max_sessions` and `max_resources` are only valid with `"wasmtime"`. The [limits of a module](#limits) are valid with both engines. The generated module, its effects and the result types are the same for both engines. If the program is missing, the call returns an `Err` with the path.
 
 Before a call, Shiki compares the function and all its types in the component with the `.wit` file. Interface names must match exactly, including the version: a grant for `acme:store/kv@1.0.0#get` does not call `@1.2.0`. A component that imports a function or a resource is rejected. Imports that only name types are allowed.
 
@@ -615,19 +614,60 @@ A session from `session_open` closes when the variable that owns it goes out of 
 - **End of a resource**: Unlike in a component, an owner that goes out of scope in the calling program is not dropped at once. Call `meter_counter_drop`, or let the session do it. Closing a session, a cancellation between calls and the end of the program drop what is left, newest first. Dropping needs no entry in `exports`.
 - **Errors**: Resources that were dropped or moved, belong to another session or have another type return an `Err` before the guest runs, and the session stays open. If the guest traps, runs out of fuel or time, or is cancelled, the session closes, and later calls return `WIT session is closed`. No destructor runs after a trap.
 - **One call at a time**: A second call in the same session returns an `Err` while the first one runs. Different sessions are independent.
-- **Limits per call**: `fuel` and `timeout_ms` apply to each call, and to closing as a whole.
+- **Limits per call**: `fuel`, `transfer_limit` and `timeout_ms` apply to each call, and `fuel` and `timeout_ms` also to closing as a whole. `memory_limit` applies to the session, because its memory stays.
 
 ### Limits
 
-These limits apply to Wasmi. The table below lists the differences with Wasmtime.
+An entry in `wit_modules` can raise or lower four limits. They apply to each call of this module, also in a session, and to no other entry:
 
-Each call creates a new guest instance. Start functions and host imports are not allowed. A definition can be up to 64 KiB, including all files of its directory, with 256 exported functions and 64 parameters per function. Counting the innermost type, types can nest up to 20 levels in a parameter and 21 in a result. Expanding the parameter and result types of all exported functions in a file can produce up to 2,048 nodes. Each use of a type counts again, including the types inside it. Types that no exported function uses do not count. A module can be up to 4 MiB and guest memory up to 32 MiB. Variable-length data is limited to 64 KiB for input and 64 KiB for output. Each call has a budget of 10 million fuel.
+| Key | Limits | Default | Maximum |
+| --- | --- | --- | --- |
+| `memory_limit` | Bytes of guest memory. With Wasmtime also of the Wasm GC heap. | 33,554,432 (32 MiB) | 268,435,456 (256 MiB) |
+| `fuel` | Work of the guest in one call. A loop of a million steps can need more than the default. | 10,000,000 | 100,000,000,000 |
+| `transfer_limit` | Bytes of all arguments, and separately of the result | 65,536 (64 KiB) | 8,388,608 (8 MiB) |
+| `module_limit` | Bytes of the `.wasm` file | 4,194,304 (4 MiB), with Wasmtime 1,048,576 (1 MiB) | 16,777,216 (16 MiB) |
+
+Each value is a whole number from 1 to the maximum. With any other value, a program that calls a WIT function does not start. An omitted key or `null` means the default.
+
+A `list<f64>` needs 8 bytes for each number, so 10,000 atoms with three coordinates need 240,000 bytes in each direction. This entry leaves room for four times as many:
+
+```json title="policy.json"
+{
+  "wit_modules": {
+    "acme:md/forces": {
+      "interface": "forces.wit",
+      "module": "forces.wasm",
+      "exports": ["scale"],
+      "memory_limit": 67108864,
+      "fuel": 1000000000,
+      "transfer_limit": 1048576
+    }
+  }
+}
+```
+
+The guest needs memory for the arguments, the result and its own work, so raise `memory_limit` together with `transfer_limit`. `timeout_ms` still ends a call that has fuel left, and it includes compiling a large module.
+
+The error of a call names the limit that it reached, with the same text in the interpreter and in native programs:
+
+| Limit | Error |
+| --- | --- |
+| `fuel` | `WIT guest used up its fuel of 10000000` |
+| `memory_limit` | `WIT guest exceeded its memory limit of 33554432 bytes (refused growth to 33619968 bytes): …` |
+| `transfer_limit`, arguments | `WIT input exceeds its transfer limit of 65536 bytes` |
+| `transfer_limit`, result | `WIT output exceeds its transfer limit of 65536 bytes` |
+| `module_limit` | `WIT module exceeds its module limit of 4194304 bytes` |
+
+The text after the memory limit is the reason that the guest stopped, and it depends on the engine. A guest that handles the refused growth itself does not fail.
+
+The remaining limits are fixed. Those in the next paragraph apply to Wasmi, and the table below lists the differences with Wasmtime.
+
+Each call creates a new guest instance. Start functions and host imports are not allowed. A definition can be up to 64 KiB, including all files of its directory, with 256 exported functions and 64 parameters per function. Counting the innermost type, types can nest up to 20 levels in a parameter and 21 in a result. Expanding the parameter and result types of all exported functions in a file can produce up to 2,048 nodes. Each use of a type counts again, including the types inside it. Types that no exported function uses do not count. `transfer_limit` counts only variable-length data, which is the text and the contents of lists.
 
 | | Wasmtime |
 | --- | --- |
-| Component | 1 MiB |
-| Linear memory, and the Wasm GC heap | 32 MiB for each memory and for the heap, 64 MiB together |
+| Linear memory, and the Wasm GC heap | `memory_limit` for each memory and for the heap. Together they can have up to 32 MiB more, but not more than twice `memory_limit`. |
 | Instances, memories and tables of a component | 32, 8 and 8 |
-| Data | 64 KiB for all arguments and for the result. Numbers and other fixed-size values count too. |
+| Data | `transfer_limit` also counts numbers and other fixed-size values, and 8 bytes for each string and list |
 | Memory of the helper process | 512 MiB. On macOS it covers the memory for checking and compiling, but not the guest memory and Wasm GC heap in the row above or the compiled code. |
 | Time | `timeout_ms` of the policy |

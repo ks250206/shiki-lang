@@ -119,7 +119,7 @@ static void handles(void) {
     assert(host_lookup(first + (UINT64_C(1) << 32), &r) == HOST_INVALID);
     number(1, 1048576);
     cancel = 1;
-    assert(perform("Io.read", 2) && !lseek(fd, 0, SEEK_CUR));
+    assert(perform("Io.read", 2) && !r->position && !r->end);
     cancel = 0;
     Slot option = ok("Io.read", 2);
     assert(frame->slots[OUT].owner->layout == PAYLOAD_INLINE);
@@ -296,6 +296,109 @@ static void files(void) {
     set(0, TEXT, "tmp//area/./t1/");
     ok("Fs.remove_temp", 1);
     err("Fs.remove_temp", 1, "expected a path returned by Fs.create_temp_dir or Fs.create_temp_file");
+}
+
+static void seek_to(const char *origin, int64_t offset, int64_t position) {
+    set(1, TEXT, origin);
+    number(2, offset);
+    assert(ok("Fs.seek", 3).word == position);
+}
+static int read_bytes(int64_t offset, int64_t n, const char *expected) {
+    number(1, offset);
+    number(2, n);
+    Slot v = ok("Fs.read_at", 3);
+    return v.kind == BYTE_ARRAY && v.u.len == strlen(expected) && !memcmp(v.ptr, expected, v.u.len);
+}
+// Positions of a file (ADR 0381). The limit is 32 bytes and the file is larger
+// than the read-ahead buffer.
+static void random_access(void) {
+    static const char before[] = "position is before the start of the file";
+    static const char past[] = "position is past the end of the file";
+    const int64_t size = INT64_C(5) << 30; // sparse, and past any 32-bit offset
+    int fd = open("large", O_WRONLY | O_CREAT | O_EXCL, 0666);
+    assert(fd >= 0 && pwrite(fd, "one\ntwo\n", 8, 0) == 8);
+    assert(pwrite(fd, "tail", 4, size-4) == 4 && !close(fd));
+    set(0, TEXT, "large");
+    ok("Fs.open_reader", 1);
+    keep(0);
+    Resource *r;
+    assert(host_lookup((uint64_t)frame->slots[0].owner->fields[0].word, &r) == HOST_OK);
+    assert(is_text(ok("Io.read_line", 1), "one"));
+    assert(ok("Fs.position", 1).word == 4 && r->position == 65536);
+    assert(read_bytes(size-4, 32, "tail") && read_bytes(size, 1, "") && read_bytes(0, 3, "one"));
+    assert(ok("Fs.position", 1).word == 4 && is_text(ok("Io.read_line", 1), "two"));
+    number(1, -1);
+    number(2, 1);
+    err("Fs.read_at", 3, before);
+    number(1, size+1);
+    err("Fs.read_at", 3, past);
+    number(1, INT64_MAX);
+    err("Fs.read_at", 3, past);
+    number(2, 0);
+    err("Fs.read_at", 3, "expected a read size of 1..32");
+    number(2, 33);
+    err("Fs.read_at", 3, "expected a read size of 1..32");
+
+    // A failed seek changes nothing. A successful one drops what was read
+    // ahead, also when it goes backwards or stays.
+    static const struct { const char *origin; int64_t offset; const char *error; } wrong[] = {
+        {"start", -1, before}, {"start", INT64_MIN, before}, {"current", -9, before},
+        {"end", INT64_MIN, before}, {"end", 1, past}, {"current", INT64_MAX, past},
+        {"end", INT64_MAX, past}, {"END", 0, "expected a seek origin of start, current or end"}
+    };
+    for (size_t i = 0; i < sizeof wrong / sizeof *wrong; ++i) {
+        set(1, TEXT, wrong[i].origin);
+        number(2, wrong[i].offset);
+        err("Fs.seek", 3, wrong[i].error);
+        assert(ok("Fs.position", 1).word == 8 && r->end);
+    }
+    seek_to("current", -4, 4);
+    assert(!r->end);
+    fd = open("large", O_WRONLY);
+    assert(fd >= 0 && pwrite(fd, "TWO", 3, 4) == 3 && !close(fd));
+    assert(is_text(ok("Io.read_line", 1), "TWO"));
+    seek_to("end", -4, size-4);
+    number(1, 9);
+    assert(ok("Io.read", 2).owner && !ok("Io.read", 2).owner && r->state == STREAM_END);
+    assert(ok("Fs.position", 1).word == size && r->fd >= 0 && read_bytes(4, 3, "TWO"));
+    seek_to("start", 0, 0);
+    assert(is_text(ok("Io.read_line", 1), "one"));
+    seek_to("end", 0, size);
+    assert(!ok("Io.read_line", 1).owner);
+    ok("Io.close", 1);
+    err("Fs.position", 1, "stream closed");
+    err("Fs.seek", 3, "stream closed");
+    number(1, 0);
+    err("Fs.read_at", 3, "stream closed");
+
+    // Bytes inside the file ignore its size. Growth does not.
+    set(0, TEXT, "large");
+    number(1, size-4);
+    set(2, BYTE_ARRAY, "TAIL");
+    ok("Fs.write_at", 3);
+    number(1, size-3);
+    err("Fs.write_at", 3, "file would exceed 32 bytes");
+    number(1, size+1);
+    err("Fs.write_at", 3, past);
+    number(1, -1);
+    err("Fs.write_at", 3, before);
+    set(2, BYTE_ARRAY, "123456789012345678901234567890123");
+    err("Fs.write_at", 3, "byte limit exceeded");
+    struct stat st;
+    assert(!stat("large", &st) && st.st_size == size && !unlink("large"));
+    set(2, BYTE_ARRAY, "x");
+    number(1, 0);
+    err("Fs.write_at", 3, "file not found: large");
+    assert(stat("large", &st));
+    set(0, TEXT, "dir");
+    err("Fs.write_at", 3, "expected a regular file");
+    set(0, TEXT, ".");
+    err("Fs.write_at", 3, "cannot modify the granted root");
+    set(0, TEXT, "b");
+    number(1, 3);
+    ok("Fs.write_at", 3);
+    Slot bytes = ok("Fs.read_bytes", 1);
+    assert(bytes.u.len == 4 && !memcmp(bytes.ptr, "\0\001\377x", 4));
 }
 
 static void facts(void) {
@@ -691,6 +794,10 @@ static void c_imports(void) {
         "\"total\":{\"library\":\"fixture.so\",\"params\":[\"Array[F64]\",\"F64\"],\"result\":\"F64\"}},"
         "\"system\":[\"pid\"]}"));
     assert(grants.clock_allowed && grants.facts == 4);
+    // ADR 0375. The element limit is optional and bounded.
+    assert(accepts(
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[\"Out[F64]\"],"
+        "\"result\":\"CInt\",\"array_limit\":16777216}}}"));
     static const char *const invalid[] = {
         "{\"c_functions\":[]}",
         "{\"c_functions\":{\"f\":{}}}",
@@ -702,6 +809,10 @@ static void c_imports(void) {
         "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":\"Int\",\"result\":\"Int\"}}}",
         "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[\"Int\",1],\"result\":\"Int\"}}}",
         "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":false}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":\"Int\",\"array_limit\":0}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":\"Int\",\"array_limit\":16777217}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"result\":\"Int\",\"array_limit\":-1}}}",
+        "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[],\"array_limit\":1}}}",
         "{\"files\":{\"root\":\".\",\"allow\":[\"read\"],\"c_functions\":{}}}",
     };
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) assert(!accepts(invalid[i]));
@@ -723,7 +834,7 @@ int main(int argc, char **argv) {
         "{\"create_root\":\"missing\"}", "{\"random\":1}", "{\"random\":true,\"random\":true}",
         "{\"system\":[\"uptime\"]}", "{\"signals\":[\"hangup\",\"hangup\"]}", "{\"spawns\":[{}]}",
         "{\"spawns\":[{\"argv\":[\"/a\"],\"shell\":true}]}", "{\"processes\":[\"/a\"]}",
-        "{\"receive_limit\":524289}", "{\"receive_limit\":4294967297}", "{\"timeout_ms\":0}", "{\"http4\":[]}", "{\"http3\":{}}", "{\"smtp\":null}",
+        "{\"receive_limit\":524289}", "{\"receive_limit\":4294967297}", "{\"timeout_ms\":0}", "{\"stream_limit\":1.5}", "{\"idle_timeout_ms\":\"1\"}", "{\"http4\":[]}", "{\"http3\":{}}", "{\"smtp\":null}",
         "{\"event_store\":[]}", "{\"ai\":[]}", "{\"body_limit\":1.5}", "{\"ai\":{\"a\":-1}}",
         "{\"network\":{}}", "{\"network\":[1", "{\"network\":null}", "{\"network\":[],\"network\":[]}",
         "{\"sqlite\":1}", "{\"databases\":[]}", "{\"body_limit\":\"1\"}", "{\"body_limit\":01}", "{\"processes\":[[\"/a\"]", "[]", ""
@@ -733,7 +844,7 @@ int main(int argc, char **argv) {
     host_finish();
     // The host provider reads these grants. Here only their shape matters.
     assert(accepts("{\"network\":[\"127.0.0.1:1\"],\"udp\":[{\"bind\":\"127.0.0.1:0\",\"peers\":[]}],"
-                   "\"sqlite\":true,\"body_limit\":null,\"databases\":{\"a\":{\"rows\":1}},\"database\":null}"));
+                   "\"sqlite\":true,\"body_limit\":null,\"stream_limit\":1073741824,\"idle_timeout_ms\":1,\"databases\":{\"a\":{\"rows\":1}},\"database\":null}"));
     host_finish();
     assert(accepts("{\"http3\":[],\"webrtc\":[],\"smtp\":[],\"serial_ports\":[\"/dev/a\"],\"event_store\":\"a.db\","
                    "\"ai\":null,\"ai_embed\":{},\"ai_rerank\":{},\"ai_stream\":{},\"ai_tools\":{\"a\":[-1.5e+3,0.5]}}"));
@@ -755,6 +866,8 @@ int main(int argc, char **argv) {
     host_finish();
     assert(accepts(policy));
     files();
+    for (int i = 0; i <= OUT; ++i) release(frame, &frame->slots[i]);
+    random_access();
     for (int i = 0; i <= OUT; ++i) release(frame, &frame->slots[i]);
     facts();
     for (int i = 0; i <= OUT; ++i) release(frame, &frame->slots[i]);

@@ -3,7 +3,7 @@
 use shiki_component_helper::{
     Bounds, Call, ENGINE, Failure, Options, Runtime, Session, process,
     wasmtime::component::Component,
-    wire::{self, PROTOCOL},
+    wire::{self, Limits, PROTOCOL},
 };
 use std::{collections::HashMap, io, sync::mpsc, time::Duration};
 
@@ -33,6 +33,18 @@ fn number(field: Option<&Vec<u8>>) -> Result<u64, Failure> {
         .ok_or_else(|| protocol("expected a number"))
 }
 
+/// The parent has checked the policy, and this helper does not rely on that.
+fn limit(field: Option<&Vec<u8>>, max: usize) -> Result<usize, Failure> {
+    within(field, max as u64, "limit").map(|n| n as usize)
+}
+
+fn within(field: Option<&Vec<u8>>, max: u64, what: &str) -> Result<u64, Failure> {
+    match number(field)? {
+        n if (1..=max).contains(&n) => Ok(n),
+        _ => Err(protocol(&format!("{what} out of range"))),
+    }
+}
+
 fn text(field: Option<&Vec<u8>>) -> Result<&str, Failure> {
     field
         .and_then(|f| std::str::from_utf8(f).ok())
@@ -40,12 +52,15 @@ fn text(field: Option<&Vec<u8>>) -> Result<&str, Failure> {
 }
 
 struct Loaded {
+    /// With the limits of the policy entry.
+    runtime: Runtime,
     component: Component,
     exports: Vec<String>,
 }
 
 /// With the exports that the policy grants.
 struct Open {
+    runtime: Runtime,
     session: Session,
     exports: Vec<String>,
 }
@@ -69,7 +84,7 @@ impl Served {
         self.last = call;
         Ok(Bounds {
             number: call,
-            fuel: number(f.get(at + 1))?,
+            fuel: within(f.get(at + 1), wire::MAX_FUEL, "fuel")?,
             timeout: Duration::from_micros(number(f.get(at + 2))?),
         })
     }
@@ -150,9 +165,21 @@ fn answer(runtime: &Runtime, served: &mut Served, f: &[Vec<u8>]) -> Result<Vec<V
         Some(b"load") => {
             let id = number(f.get(1))?;
             let exports = text(f.get(2))?.lines().map(String::from).collect();
-            let bytes = f.get(3).ok_or_else(|| protocol("missing component"))?;
+            let max = Limits::MAX;
+            let limits = Limits {
+                memory: limit(f.get(3), max.memory)?,
+                transfer: limit(f.get(4), max.transfer)?,
+                module: limit(f.get(5), max.module)?,
+            };
+            let bytes = f.get(6).ok_or_else(|| protocol("missing component"))?;
+            let runtime = runtime.with_limits(limits);
             let component = runtime.compile(bytes)?;
-            served.loaded.insert(id, Loaded { component, exports });
+            let loaded = Loaded {
+                runtime,
+                component,
+                exports,
+            };
+            served.loaded.insert(id, loaded);
             Ok(vec![])
         }
         Some(b"call") => {
@@ -167,18 +194,23 @@ fn answer(runtime: &Runtime, served: &mut Served, f: &[Vec<u8>]) -> Result<Vec<V
                 fuel: bounds.fuel,
                 timeout: bounds.timeout,
             };
-            Ok(vec![runtime.call(&entry.component, request).result?])
+            Ok(vec![entry.runtime.call(&entry.component, request).result?])
         }
         Some(b"open") => {
             let bounds = served.bounds(f, 2)?;
             if served.open.is_some() {
                 return Err(protocol("a session is open"));
             }
-            let limit = u32::try_from(number(f.get(5))?).map_err(|_| protocol("limit"))?;
+            let resources = limit(f.get(5), wire::MAX_RESOURCES)?;
             let entry = served.component(f.get(1))?;
-            let session = runtime.open(&entry.component, limit as usize, bounds)?;
-            let exports = entry.exports.clone();
-            served.open = Some(Open { session, exports });
+            let runtime = &entry.runtime;
+            let session = runtime.open(&entry.component, resources, bounds)?;
+            let open = Open {
+                runtime: runtime.clone(),
+                session,
+                exports: entry.exports.clone(),
+            };
+            served.open = Some(open);
             Ok(vec![])
         }
         Some(b"enter") => {
@@ -192,7 +224,7 @@ fn answer(runtime: &Runtime, served: &mut Served, f: &[Vec<u8>]) -> Result<Vec<V
                 granted(&open.exports, export)?;
             }
             let args = f.get(5).ok_or_else(|| protocol("missing arguments"))?;
-            let result = runtime.enter(&mut open.session, export, args, bounds);
+            let result = open.runtime.enter(&mut open.session, export, args, bounds);
             if result
                 .as_ref()
                 .map_or_else(|e| e.kind == wire::REFUSED, |_| true)
@@ -204,7 +236,7 @@ fn answer(runtime: &Runtime, served: &mut Served, f: &[Vec<u8>]) -> Result<Vec<V
         Some(b"close") => {
             let bounds = served.bounds(f, 1)?;
             let open = served.open.take().ok_or_else(|| protocol("no session"))?;
-            runtime.close(open.session, bounds)?;
+            open.runtime.close(open.session, bounds)?;
             Ok(vec![])
         }
         _ => Err(protocol("unknown request")),

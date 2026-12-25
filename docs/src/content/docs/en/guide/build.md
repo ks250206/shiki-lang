@@ -244,7 +244,7 @@ The run writes `data/report.txt` and removes the temporary directory on exit.
 | `system`, `signals` | Individual `Sys.*` facts, and signals delivered after `Signal.listen` |
 | `random` | `Random.bytes` and the generators of `std.uuid`, `std.ulid` and `std.nanoid` |
 | `clock` | `false` rejects clock reads |
-| `c_functions` | Calls to [`extern "C"` functions](../async/) |
+| `c_functions` | Calls to [`extern "C"` functions](../async/). `array_limit` caps the array elements per function |
 
 Relative paths start at the directory of the policy file. An unknown key or invalid value stops the program with status 2 before `main` starts.
 
@@ -318,9 +318,11 @@ Without a policy `Http.listen` returns `Err("permission denied: Http.listen")` a
 | --- | --- |
 | `network` | Peers as `IP:port` for `Tcp`, `Http` and `WebSocket` clients |
 | `listen`, `http_clients` | Addresses to listen on, and the clients they accept |
+| `tcp_listen` | Addresses for `Tcp.listen`, the clients they accept and the number of open connections |
 | `tls`, `tls_listen` | Name and certificate of a TLS peer, certificate and key of a server |
 | `dns`, `udp` | Names to look up. UDP addresses and their peers |
 | `body_limit`, `receive_limit`, `timeout_ms` | Maximum size of a sent and a received body, and the time for one operation |
+| `stream_limit`, `idle_timeout_ms` | Total size of a [streamed HTTP body](../http-streaming/), and the wait for its next bytes |
 | `sqlite`, `database` | In-memory queries and the registered operations of `Sql` |
 | `databases` | Connections and statements of `Db` |
 | `http3` | QUIC addresses for `Http3`, together with `network` and `tls` |

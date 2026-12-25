@@ -31,6 +31,7 @@
     "std.exact": "crates/shiki-cli/tests/fixtures/native_basic/exact.shiki",
     "std.expr": "tests/native-std/expr.shiki",
     "std.fft": "tests/science/fft.shiki",
+    "std.ffi": "tests/wasm-matrix/std/ffi.shiki",
     "std.fs": "tests/native-std/host.shiki",
     "std.fsm": "crates/shiki-cli/tests/wasmgc/std/fsm.shiki",
     "std.geo": "tests/native-std/geo.shiki",

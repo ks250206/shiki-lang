@@ -88,6 +88,10 @@ shiki run client.shiki --policy client.json
 - `Http.serve_once(address, handler)` は `Result[Unit, String]` を返します。入力と出力の本文は各 64 KiB までです。未対応のメソッドは 405、UTF-8 として読めない本文は 400、入力の上限超過は 413、出力の上限超過は 500 になります。これらは処理系が選ぶステータスです。関数から `"404"` を返しても 200 の本文にその文字列が入ります。
 - `Rpc.call` と `Rpc.call_int` は [JSON-RPC 専用の POST](../../guide/async/) です。メソッド名と整数配列を渡し、応答の ID、形式と結果の型を検査します。`Rpc.call_json` は JSON に変換できるレコードや配列も受け取ります。
 
+## ストリーミング
+
+`std.web` の `send_stream`・`upload`・`listen_stream`・`respond_stream` などは、本文を `TcpStream` として少しずつ読み書きします。HTTP/1.1 と HTTP/2 の両方で使え、許可は `network`・`listen`・`tls`・`tls_listen` のままです。本文の合計は `stream_limit`、データが途切れてよい時間は `idle_timeout_ms` で決まります。使い方は[HTTP のストリーミングと SSE](../../guide/http-streaming/)を参照してください。
+
 ## TLS、DNS とソケット
 
 | 呼び出し | `Ok` に入る値 | 必要な許可 |
@@ -107,7 +111,11 @@ shiki run client.shiki --policy client.json
 | `Tcp.recv(stream, n)`、`Tcp.next(chunks)` | `Option[Array[Int]]`。最大 `n` バイト | 許可済みの接続 |
 | `Tcp.recv_text(stream, n)` | `Option[String]`。最大 `n` バイトの UTF-8 | 許可済みの接続 |
 | `Tcp.read(stream, n)` | 最大 `n` バイトの `Array[Int]`。空なら EOF | 許可済みの接続 |
+| `Tcp.read_exact(stream, n)` | ちょうど `n` バイトの `Array[Int]`。先に終われば `Err` | 許可済みの接続 |
 | `Tcp.write(stream, bytes)`、`Tcp.close(stream)` | `Unit` | 許可済みの接続 |
+| `Tcp.listen(address)` | `TcpListener`。[TCP サーバー](../../guide/concurrency/#tcp-サーバーを作る) | `tcp_listen` |
+| `Tcp.accept(listener)` | `TcpStream`。次の接続 | 許可済みの待ち受け |
+| `Tcp.local_address(listener)`、`Tcp.close(listener)` | `String`、`Unit` | 許可済みの待ち受け |
 | `Udp.bind(address)` | `UdpSocket` | `udp` の `bind` と完全に一致するアドレス |
 | `Udp.send_to(socket, address, data)` | `Unit`。1 データグラム 65,507 バイトまで | そのソケットの `peers` |
 | `Udp.recv_from(socket)`、`Udp.recv_from(socket, n)` | `(String, Array[Int])`。送信元とデータ | そのソケットの `peers` からのデータグラムだけを返す |

@@ -4273,6 +4273,54 @@ fn number_read(cx: Context, s: State, id: Int, inner: types.Ty, parse: Bool, val
 // The heaps of the Wasm prelude also order items without a key.
 fn heap_method(cx: Context, member: String) -> String { (if cx.p.table.fixed { "orderheap_" } else { "binaryheap_" }) + member }
 
+// Whether `id` is the built-in `xs.push(v)` of an item without parts.
+fn pushes_scalar(cx: Context, id: Int) -> Bool {
+  let c = cx.arena[id].children
+  match cx.arena[id].kind {
+    Syntax.Expr(ExprKind.Method(n)) if n.text == "push" && c.len() == 2 && !coerced(cx, id) && !coerced(cx, c[1]) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => (),
+    _ => return false,
+  }
+  match (inferred(cx, c[0]), inferred(cx, c[1])) {
+    (Ok(types.Ty.TyArray(item)), Ok(value)) => item == value && !has_prelude_method(cx, types.Ty.TyArray(item), "push") && [types.Ty.TyInt, types.Ty.TyF64, types.Ty.TyBool, types.Ty.TyChar, types.Ty.TyString].contains(value),
+    _ => false,
+  }
+}
+
+// `xs.push(a).push(b)`: evaluate every item, then push them. A later item can
+// read `xs`, so pushing in between would copy the whole array each time
+// (#689). These items have no depth to check, so no push traps and the order
+// does not show.
+fn push_chain(cx: Context, initial: State, id: Int) -> Out {
+  let mut calls: Array[Int] = []
+  let mut base = id
+  while pushes_scalar(cx, base) {
+    calls = calls.push(base)
+    base = cx.arena[base].children[0]
+  }
+  let (start, receiver) = expr(cx, initial, base)?
+  let mut s = start
+  let mut items: Array[Int] = []
+  for i in 0..<calls.len() {
+    if s.current < 0 {
+      return Ok((s, -1))
+    }
+    let (next, v) = expr(cx, s, cx.arena[calls[calls.len() - 1 - i]].children[1])?
+    s = next
+    items = items.push(v)
+  }
+  if s.current < 0 {
+    return Ok((s, -1))
+  }
+  let mut out = receiver
+  for (i, v) in items.iter().enumerate() {
+    let call = calls[calls.len() - 1 - i]
+    let at = site(cx, call)
+    let (next, grown) = emit(cx, s, at, mono.close(cx.p, inferred(cx, call)?, at)?, Op.Push(out, v))?
+    s = next
+    out = grown
+  }
+  Ok((s, out))
+}
 fn has_prelude_method(cx: Context, t: types.Ty, member: String) -> Bool {
   // The `u64_` functions take the record of a native program, and an Int in the
   // prelude of a Wasm program. A library has a U64 as an Int, but no functions.
@@ -5435,6 +5483,23 @@ fn fixed_words(cx: Context, s: State, at: ir.Span, op: String, source: types.Ty,
   }
   let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(63)))
   emit(cx, s, at, Ty.Int, Op.Intrinsic("int.shr", [vs[0], n]))
+}
+
+// Case conversion on Wasm records the SHK-R007 message and returns "" when
+// a non-empty input would exceed 1 MiB (ADR 0354). Trap at the call site.
+fn wasm_case(cx: Context, s: State, at: ir.Span, t: Ty, op: String, vs: Array[Int]) -> Out {
+  let (s, v) = emit(cx, s, at, t, Op.Intrinsic(op, vs))?
+  let (s, zero) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(0)))
+  let (s, src_len) = cfg.emit(s, at, Ty.Int, Op.ByteLength(vs[0]))
+  let (s, out_len) = cfg.emit(s, at, Ty.Int, Op.ByteLength(v))
+  let (s, empty) = cfg.emit(s, at, Ty.Bool, Op.Compare("eq", out_len, zero))
+  let check = s.blocks.len()
+  let done = check + 1
+  let s = cfg.finish(cfg.block(cfg.block(s, at, []), at, []), at, Exit.Branch(empty, cfg.plain(check), cfg.plain(done)))
+  let (c, nonempty) = cfg.emit(State { current: check, ..s }, at, Ty.Bool, Op.Compare("gt", src_len, zero))
+  let c = trap_if(cx, c, at, nonempty, "SHK-R012", "computed")?
+  let end = cfg.finish(c, at, Exit.Jump(cfg.plain(done)))
+  Ok((State { current: done, locals: s.locals, cleanups: s.cleanups, ..end }, v))
 }
 
 // The limit of a string operation that can grow its receiver.
@@ -9060,6 +9125,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return conclude(cx, initial, dispatch_in(cx, s, owner, n.text, "", Pick { site: hir.key(hir.span(cx.file, n.span)), result: inferred(cx, id).ok(), ..any_method() }, vs, mono.close(cx.p, inferred(cx, id)?, at)?, at)?, at)
     },
+    ExprKind.Method(_) if pushes_scalar(cx, id) && pushes_scalar(cx, c[0]) => return push_chain(cx, initial, id),
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
     ExprKind.If => return branch(cx, initial, id, c, ""),
     ExprKind.Binary("in") if cx.p.table.language.collections => return membership(cx, initial, id, c[0], c[1]),
@@ -9500,11 +9566,6 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
         return emit(cx, s, at, t, Op.Intrinsic("int.bit_xor", [word, mask]))
       },
       "repeat" if cx.p.by_name.contains_key("<prelude>.string_repeated") && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => return prelude_apply(cx, s, at, "string_repeated", [types.Ty.TyString, types.Ty.TyInt], vs, types.Ty.TyString),
-      "replace" if cx.p.table.fixed && cx.p.by_name.contains_key("<prelude>.string_replacen") && has_prelude_method(cx, inferred(cx, c[0])?, n.text) => {
-        let (str, int) = (types.Ty.TyString, types.Ty.TyInt)
-        let (s, all) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(Int.MAX)))
-        return prelude_apply(cx, s, at, "string_replacen", [str, str, str, int], vs.push(all), str)
-      },
       // The conversion is idempotent. Mark the result as widened
       // without adding an instruction to the Core wire protocol.
       "to_f64" if inferred(cx, c[0])? == types.Ty.TyNarrow("F32") => Op.Intrinsic("f64.to_f32", vs),
@@ -9530,7 +9591,7 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       "push" if vs.len() == 2 => Op.Push(vs[0], vs[1]),
       "view" if vs.len() == 3 => Op.View(vs[0], vs[1], vs[2]),
       "to_array" => Op.Own(vs[0]),
-      "to_upper" | "to_uppercase" | "to_lower" if cx.p.table.fixed && inferred(cx, c[0])? == types.Ty.TyString => return wasm_bounded(cx, emit(cx, s, at, t, Op.Intrinsic(if n.text == "to_lower" { "str.lower" } else { "str.upper" }, vs))?, at),
+      "to_upper" | "to_uppercase" | "to_lower" if cx.p.table.fixed && inferred(cx, c[0])? == types.Ty.TyString => return wasm_case(cx, s, at, t, if n.text == "to_lower" { "str.lower" } else { "str.upper" }, vs),
       "to_upper" | "to_uppercase" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.upper", vs),
       "to_lower" if inferred(cx, c[0])? == types.Ty.TyString => Op.Intrinsic("str.lower", vs),
       "to_int" if inferred(cx, c[0])? == types.Ty.TyChar => Op.Intrinsic("char.code", vs),

@@ -245,7 +245,7 @@ Ok(())
 | `system`、`signals` | `Sys.*` の項目と、`Signal.listen` で受け取るシグナル |
 | `random` | `Random.bytes`、`std.uuid`・`std.ulid`・`std.nanoid` の生成関数 |
 | `clock` | `false` で時刻の読み取りを拒否 |
-| `c_functions` | [`extern "C"` の関数](../async/)の呼び出し |
+| `c_functions` | [`extern "C"` の関数](../async/)の呼び出し。配列の要素数の上限は関数ごとに `array_limit` で指定 |
 
 相対パスはポリシーファイルのあるディレクトリが基準です。未知のキーや不正な値があると、プログラムを始めずに終了コード 2 で止まります。
 
@@ -319,9 +319,11 @@ shiki build server.shiki --target native --pipeline core -o server
 | --- | --- |
 | `network` | 接続先の `IP:ポート`。`Tcp`、`Http`、`WebSocket` のクライアント |
 | `listen`、`http_clients` | 待ち受けるアドレスと、接続を受け付けるクライアントの範囲 |
+| `tcp_listen` | `Tcp.listen` で待ち受けるアドレス、クライアントの範囲、同時接続数 |
 | `tls`、`tls_listen` | TLS で接続する相手の名前と証明書、サーバーの証明書と鍵 |
 | `dns`、`udp` | 調べてよい名前。UDP で使うアドレスと相手 |
 | `body_limit`、`receive_limit`、`timeout_ms` | 送信する本文と受信する本文の上限、1 回の操作の待ち時間 |
+| `stream_limit`、`idle_timeout_ms` | [ストリーミングする HTTP の本文](../http-streaming/)の合計サイズ、次のデータを待つ時間 |
 | `sqlite`、`database` | `Sql` のメモリ内の問い合わせ、登録した操作 |
 | `databases` | `Db` の接続先と文 |
 | `http3` | `Http3` で接続する QUIC のアドレス。`network` と `tls` にも同じ相手が必要 |

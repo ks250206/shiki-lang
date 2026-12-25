@@ -1824,3 +1824,23 @@ fn copied_array_constant_elements_keep_their_own_use() {
     );
     assert_eq!(d.span.start, source.find("B) }").unwrap(), "{d:?}");
 }
+
+// ADR 0375. The REPL calls the frozen checker with its own module layout.
+#[test]
+fn repl_checks_c_declarations() {
+    let mut repl = shiki_interpreter::Session::default();
+    let mut submit = |input: &str| repl.submit(input, false, &mut vec![]);
+    for bad in [
+        r#"extern "C" fn bad(x: String) -> Int effects { Unsafe }"#,
+        r#"extern "C" fn bad(x: Int) -> Array[Int] effects { Unsafe }"#,
+    ] {
+        assert_eq!(submit(bad).unwrap_err().code, "SHK-T011", "{bad}");
+    }
+    // A rejected declaration is not kept, and a valid one is accepted.
+    assert_eq!(submit("1 + 1").unwrap().as_deref(), Some("2"));
+    submit(r#"extern "C" fn good(a: Int, b: Int, c: Array[F64]) -> Int effects { Unsafe }"#)
+        .unwrap();
+    let bad = r#"extern "C" fn worse(x: String) -> Int effects { Unsafe }"#;
+    assert_eq!(submit(bad).unwrap_err().code, "SHK-T011");
+    assert_eq!(submit("2 + 2").unwrap().as_deref(), Some("4"));
+}

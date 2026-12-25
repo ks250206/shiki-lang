@@ -61,6 +61,8 @@ mod quick_wins_batch5;
 mod runtime_crypto;
 #[path = "stdlib_science_batch.rs"]
 mod stdlib_science_batch;
+#[path = "tcp_server.rs"]
+mod tcp_server;
 #[path = "test_runner.rs"]
 mod test_runner;
 #[path = "tooling.rs"]

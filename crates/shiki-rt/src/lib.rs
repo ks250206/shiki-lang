@@ -113,7 +113,8 @@ pub mod io {
             include_str!("../c/host_ops.c"),
             include_str!("../c/parallel.c"),
             include_str!("../c/tasks.c"),
-            include_str!("../c/host_net.c")
+            include_str!("../c/host_net.c"),
+            include_str!("../c/host_streams.c")
         )
     }
 }

@@ -1531,6 +1531,14 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Http.disconnect" => ("Network", "fn(HttpClient) -> Unit"),
     "Http.send" => ("Network", "fn(HttpClient, String, String, Array[(String, String)], Array[Int]) -> (Int, Array[(String, String)], Array[Int])"),
     "Http.listen" | "Https.listen" => ("Network", "fn(String) -> HttpServer"),
+    "Http.stream_send" => ("Network", "fn(HttpClient, String, String, Array[(String, String)], Array[Int], Int, Int) -> (Int, Array[(String, String)], TcpStream)"),
+    "Http.stream_start" => ("Network", "fn(HttpClient, String, String, Array[(String, String)], Int, Int) -> TcpStream"),
+    "Http.stream_finish" => ("Network", "fn(TcpStream) -> (Int, Array[(String, String)], TcpStream)"),
+    "Http.stream_listen" | "Https.stream_listen" => ("Network", "fn(String, Int, Int) -> HttpServer"),
+    "Http.stream_accept" => ("Network", "fn(HttpServer) -> Option[(HttpExchange, String, String, Array[(String, String)], TcpStream)]"),
+    "Http.stream_respond" => ("Network", "fn(HttpExchange, Int, Array[(String, String)], Int, Int) -> TcpStream"),
+    "Http.stream_end" => ("Network", "fn(HttpExchange, Int) -> Unit"),
+    "Http.stream_abort" => ("Network", "fn(TcpStream) -> Unit"),
     "Http.accept" => ("Network", "fn(HttpServer) -> Option[(HttpExchange, String, String, Array[(String, String)], Array[Int])]"),
     "Http.respond" => ("Network", "fn(HttpExchange, Int, Array[(String, String)], Array[Int]) -> Unit"),
     "Http.close" | "Http.shutdown" => ("Network", "fn(HttpServer) -> Unit"),
@@ -1552,6 +1560,10 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Tcp.chunks" => ("Network", "fn(TcpStream, Int) -> TcpChunks"),
     "Tcp.next" => ("Network", "fn(TcpChunks) -> Option[Array[Int]]"),
     "Tcp.close" => ("Network", "fn(TcpStream) -> Unit"),
+    "Tcp.listen" => ("Network", "fn(String) -> TcpListener"),
+    "Tcp.accept" => ("Network", "fn(TcpListener) -> TcpStream"),
+    "Tcp.local_address" => ("Network", "fn(TcpListener) -> String"),
+    "Tcp.read_exact" => ("Network", "fn(TcpStream, Int) -> Array[Int]"),
     "WebSocket.connect" | "WebSocket.accept" | "WebSocket.accept_tls" => ("Network", "fn(String, String) -> WebSocket"),
     "WebSocket.connect_tls" => ("Network", "fn(String, String, String) -> WebSocket"),
     "WebSocket.recv" => ("Network", "fn(WebSocket) -> Option[(String, Array[Int])]"),
@@ -1579,6 +1591,10 @@ fn host_signature(name: String) -> Option[(String, Ty)] {
     "Fs.close_records" => ("FileSystem", "fn(CsvRecords) -> Unit"),
     "Fs.open_reader" => ("FileSystem", "fn(String) -> FileReader"),
     "Fs.create_writer" | "Fs.append_writer" => ("FileSystem", "fn(String) -> FileWriter"),
+    "Fs.read_at" => ("FileSystem", "fn(FileReader, Int, Int) -> Array[Int]"),
+    "Fs.seek" => ("FileSystem", "fn(FileReader, String, Int) -> Int"),
+    "Fs.position" => ("FileSystem", "fn(FileReader) -> Int"),
+    "Fs.write_at" => ("FileSystem", "fn(String, Int, Array[Int]) -> Unit"),
     "Fs.lines" => ("FileSystem", "fn(String) -> FileLines"),
     "Fs.next" => ("FileSystem", "fn(FileLines) -> Option[String]"),
     "Fs.close" => ("FileSystem", "fn(FileLines) -> Unit"),
@@ -1702,6 +1718,10 @@ fn stream_operation(name: String) -> (String, Int) {
     "Io.write" => ("Writer", 2),
     "Io.flush" => ("Writer", 1),
     "Io.close" => ("Stream", 1),
+    // ADR 0382. A wrapped stream has the type of the one inside it.
+    "Compress.open_reader" | "Compress.read_frame" => ("Reader", 3),
+    "Compress.open_writer" | "Compress.write_frame" => ("Writer", 3),
+    "Compress.finish" => ("Writer", 1),
     _ => ("", 0),
   }
 }
@@ -1712,6 +1732,10 @@ fn stream_task(st: St, n: Name, args: Array[Int]) -> Out {
   let (st, handle) = expr(st, args[0])?
   let mut st = st
   for arg in args[1..<count] {
+    if n.text.starts_with("Compress.") {
+      st = expect(st, arg, if arg == args[1] { Ty.TyString } else { Ty.TyArray(Ty.TyInt) })?.0
+      continue
+    }
     let (next, t) = expr(st, arg)?
     // Io.write takes UTF-8 text or bytes.
     st = if n.text != "Io.write" { unify_at(next, Ty.TyInt, t, next.arena[arg].span)? } else if res(next, t) == Ty.TyString { next } else { unify_at(next, Ty.TyArray(Ty.TyInt), t, next.arena[arg].span)? }
@@ -1724,6 +1748,8 @@ fn stream_task(st: St, n: Name, args: Array[Int]) -> Out {
   let output = match n.text {
     "Io.read" | "Io.read_until" => Ty.TyOption(Ty.TyArray(Ty.TyInt)),
     "Io.read_line" => Ty.TyOption(Ty.TyString),
+    "Compress.open_reader" | "Compress.open_writer" => res(st, t),
+    "Compress.read_frame" | "Compress.write_frame" => Ty.TyArray(Ty.TyInt),
     _ => Ty.TyUnit,
   }
   Ok((st, Ty.TyResult(output, Ty.TyString)))
@@ -3154,7 +3180,7 @@ fn transferable(st: St, t: Ty, marker: String, seen: Array[String], template: Bo
         }
         return true
       }
-      return resolve.subscription_handle(q) || resolve.stream_handle(q) || ["Semaphore", "@host::AiStream", "@host::TcpStream", "@host::TcpChunks", "@host::HttpClient", "@host::HttpServer", "@host::HttpExchange", "@host::WebSocket", "@host::WebSocketMessages", "@host::FileMetadata", "@host::ProcessOutput", "@host::Platform", "@host::UdpSocket"].contains(q)
+      return resolve.subscription_handle(q) || resolve.stream_handle(q) || ["Semaphore", "@host::AiStream", "@host::TcpStream", "@host::TcpChunks", "@host::TcpListener", "@host::HttpClient", "@host::HttpServer", "@host::HttpExchange", "@host::WebSocket", "@host::WebSocketMessages", "@host::FileMetadata", "@host::ProcessOutput", "@host::Platform", "@host::UdpSocket"].contains(q)
     },
     _ => (),
   }
@@ -4387,6 +4413,14 @@ fn task(st: St, v: Int) -> Out {
         let (st, t) = expr(st, data)?
         let st = if res(st, t) == Ty.TyString { st } else { unify_at(st, Ty.TyArray(Ty.TyInt), t, st.arena[data].span)? }
         return Ok((st, Ty.TyResult(Ty.TyUnit, Ty.TyString)))
+      }
+      if n.text == "Tcp.close" && args.len() == 1 {
+        // A stream or a listener (ADR 0377).
+        require_label(st, "Network", n.span)?
+        let (next, t) = expr(st, args[0])?
+        let listener = types.named("TcpListener", [])
+        let next = if [listener, Ty.TyNever].contains(res(next, t)) { next } else { unify_at(next, types.named("TcpStream", []), t, next.arena[args[0]].span)? }
+        return Ok((next, Ty.TyResult(Ty.TyUnit, Ty.TyString)))
       }
       if ["Ai.generate", "Ai.chat", "Ai.tool", "Rpc.call", "Rpc.call_json"].contains(n.text) {
         require_label(st, "Network", n.span)?
@@ -6330,6 +6364,58 @@ fn obligations(st: St) -> Result[Unit, Problem] {
   Ok(())
 }
 
+// ADR 0375. Elements of a C array have one contiguous layout on both sides.
+fn c_element(t: Ty) -> Bool { [Ty.TyInt, Ty.TyBool, Ty.TyF64, Ty.TyNarrow("F32")].contains(t) }
+
+fn c_scalar(t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed(n, _) => n == "std.ffi.CInt",
+    _ => c_element(t),
+  }
+}
+
+// Whether the resolved types of an `extern "C"` declaration have a C
+// prototype. The host repeats the rule for the interpreter (c_import.rs).
+fn c_signature(sig: FnSig) -> Bool {
+  if sig.params.len() > 8 {
+    return false
+  }
+  let mut outputs: Array[Ty] = []
+  for t in sig.params {
+    let valid = match t {
+      Ty.TyArray(a) => c_element(a),
+      Ty.TyNamed("std.ffi.Out", args) => {
+        outputs = outputs.concat(args)
+        args.iter().all(fn(a: Ty) { c_element(a) })
+      },
+      _ => c_scalar(t),
+    }
+    if !valid {
+      return false
+    }
+  }
+  let result = match sig.result {
+    Ty.TyResult(t, Ty.TyString) => t,
+    _ => return false,
+  }
+  if outputs.is_empty() {
+    return c_scalar(result)
+  }
+  let fields = match result {
+    Ty.TyNamed(n, args) if n == types.TUPLE => args,
+    _ => return false,
+  }
+  if fields.len() != outputs.len() + 1 || !c_scalar(fields[0]) {
+    return false
+  }
+  for i in 0..<outputs.len() {
+    if fields[i + 1] != Ty.TyArray(outputs[i]) {
+      return false
+    }
+  }
+  true
+}
+
 fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   let m = sig.home
   let md = st.g.modules[m]
@@ -6351,10 +6437,8 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
   for i in 0..<params.len() { st = bind(st, params[i].name, sig.params[i], params[i].mutable) }
   if f.extern_c {
     let name = f.signature.name
-    let scalar = fn(t: Ty) { [Ty.TyInt, Ty.TyBool, Ty.TyF64, Ty.TyNarrow("F32")].contains(t) }
-    let valid = match sig.result { Ty.TyResult(t, Ty.TyString) => scalar(t), _ => false }
-    if name.text == "main" || name.text.byte_len() != name.text.len() || !valid || sig.params.len() > 2 || !sig.params.iter().all(fn(t: Ty) { match t { Ty.TyArray(a) => scalar(a), _ => scalar(t) } }) {
-      return Err(fail(st, name.span, "SHK-T011", "extern C expects an ASCII name, up to two Int, Bool, F32, F64 or array parameters and a scalar return"))
+    if name.text == "main" || name.text.byte_len() != name.text.len() || !c_signature(sig) {
+      return Err(fail(st, name.span, "SHK-T011", "extern C expects an ASCII name, up to eight Int, CInt, Bool, F32, F64, array or Out parameters and a scalar return, or (scalar, arrays...) with one array for each Out parameter"))
     }
     return finish(st, sig)
   }

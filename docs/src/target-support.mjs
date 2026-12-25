@@ -121,6 +121,13 @@ function cargoFeatureModule(feat, extra = {}) {
   }
 }
 
+/** std.compress and std.archive: the streaming functions (ADR 0382) need the interpreter, bundled or not, or Native Core. */
+const STREAMS = {
+  native: full('完全対応（ストリームは --pipeline core。--pipeline legacy ではファイルを使うプログラムのみ。Windows の Native Core はファイルの読み取りのみ・同梱: binary, compress）', 'Full support (streams with --pipeline core, or with --pipeline legacy in programs that use files; Native Core on Windows only reads files; bundled: binary, compress)'),
+  wasm: partial('一部対応（一括処理のみ。gzip_reader などのストリームは未実装。WASI P1・同梱: binary, compress）', 'Partial (buffered functions only, no streams such as gzip_reader; WASI P1; bundled: binary, compress)'),
+  playground: partial('一部対応（一括処理のみ。ストリームは未実装）', 'Partial (buffered functions only, no streams)'),
+}
+
 /** Scientific/data module combining in-memory codecs (Cargo compress/sciformat + files) with file helpers. */
 function sciFormatModule(feat = 'compress, files', extra = {}) {
   return {
@@ -264,10 +271,12 @@ const MODULE_OVERRIDES = {
     js: no('未対応（Uuid.* 組み込みは JS ターゲット未実装）', 'Unsupported (Uuid.* builtins are not lowered to JS)'),
   }),
   compress: cargoFeatureModule('binary, compress', {
+    ...STREAMS,
     js: no('未対応（Compress.* 組み込みは JS ターゲット未実装）', 'Unsupported (Compress.* builtins are not lowered to JS)'),
   }),
   archive: cargoFeatureModule('binary, compress', {
-    js: partial('一部対応（非圧縮 tar は動作。tar.gz の Compress.* は JS 未実装）', 'Partial (uncompressed tar works; tar.gz Compress.* builtins unsupported on JS)'),
+    ...STREAMS,
+    js: partial('一部対応（一括処理の非圧縮 tar は動作。tar.gz の Compress.* とストリームは JS 未実装）', 'Partial (buffered uncompressed tar works; tar.gz Compress.* builtins and streams are unsupported on JS)'),
   }),
   regex: cargoFeatureModule('pattern'),
   exact: cargoFeatureModule('exact'),
@@ -355,10 +364,10 @@ const MODULE_OVERRIDES = {
   // ---- Filesystem & Environment ----
   fs: {
     interpreter: full('完全対応（--policy の files 権限必須）', 'Full support (requires files grant in --policy)'),
-    native: full('完全対応（--policy 必須・同梱: files）', 'Full support (requires --policy & bundled: files)'),
-    wasm: partial('一部対応（直接出力で許可したルートのみ）', 'Partial (granted roots on the direct backend)'),
+    native: full('完全対応（--policy 必須・同梱: files。Windows の Native Core は読み取りのみで、Fs.write_at などの書き込みは SHK-B001。--pipeline legacy では可）', 'Full support (requires --policy & bundled: files; on Windows, Native Core only reads and rejects writes such as Fs.write_at with SHK-B001, while --pipeline legacy runs them)'),
+    wasm: partial('一部対応（直接出力で許可したルートのみ。Fs.write_at は未実装）', 'Partial (granted roots on the direct backend; no Fs.write_at)'),
     wasm_gc: WASM_GC_NO,
-    js: partial('一部対応（Node.js で Fs.read_text/write_text/list/create_dir 等のみ。Fs.exists/glob 等は未実装）', 'Partial (Node.js basic Fs.read/write/list/create_dir only; Fs.exists/glob unsupported)'),
+    js: partial('一部対応（Node.js で Fs.read_text/write_text/list/create_dir 等のみ。Fs.exists/glob/write_at 等は未実装）', 'Partial (Node.js basic Fs.read/write/list/create_dir only; Fs.exists/glob/write_at unsupported)'),
     playground: no('未対応（ブラウザ Playground にはホスト FS なし）', 'Unsupported (no host filesystem in Playground)'),
     browser: NO_CARGO_LIB('files'),
   },
@@ -391,6 +400,10 @@ const MODULE_OVERRIDES = {
     playground: partial('一部対応（eventstore.project のみ利用可）', 'Partial (pure eventstore.project only)'),
     browser: partial('一部対応（eventstore.project のみライブラリ出力可）', 'Partial (pure eventstore.project exportable)'),
   },
+  // `extern "C"` calls (ADR 0375).
+  ffi: cliOnlyModule('C 関数の呼び出し (--policy c_functions)', 'C function calls (--policy c_functions)', {
+    native: full('完全対応（64 ビット版。c_functions の許可が必須）', 'Full support (64-bit targets, requires a c_functions grant)'),
+  }),
   sql: cliOnlyModule('SQLite / PostgreSQL (--policy databases)', 'SQLite / PostgreSQL (--policy databases)'),
   net: cliOnlyModule('DNS / TCP / TLS / WebSocket (--policy network/dns)', 'DNS / TCP / TLS / WebSocket (--policy network/dns)'),
   process: cliOnlyModule('外部プロセスの起動と監視 (--policy spawns/starts)', 'Subprocess spawning and monitoring (--policy spawns/starts)', {
@@ -398,14 +411,16 @@ const MODULE_OVERRIDES = {
     native: full('完全対応（Linux / macOS・--pipeline core、--policy spawns/starts 要）', 'Full support (Linux and macOS with --pipeline core; requires --policy spawns/starts)'),
   }),
   io: cliOnlyModule('ストリーム I/O・標準入出力 (--policy files)', 'Streaming I/O & stdio (--policy files)', {
+    native: full('完全対応（ファイルと標準入出力。read_at・seek・position を含む。--policy 必須）', 'Full support (files and stdio, including read_at, seek and position; requires --policy)'),
+    wasm: partial('一部対応（直接出力のストリームのみ。read_at・seek・position は未実装）', 'Partial (streams on the direct backend; no read_at, seek or position)'),
     browser: NO_CARGO_LIB('binary, files'),
   }),
   sys: cliOnlyModule('システム情報・シグナル・一時ファイル (--policy system/signals/files)', 'System info, signals & temp files (--policy system/signals/files)', {
     browser: NO_CARGO_LIB('files'),
   }),
   web: {
-    interpreter: full('完全対応（HTTP/1.1・HTTP/2 サーバ/クライアント、設定付きクライアント: リダイレクト・gzip 自動展開・Cookie・明示的プロキシ。HTTP/3 は http3 機能有効時のみ。--policy 要）', 'Full support (HTTP/1.1 & HTTP/2 servers/clients, configurable client with redirects, gzip auto-decompress, cookies & explicit proxy; HTTP/3 behind the `http3` Cargo feature; requires --policy)'),
-    native: full('完全対応（--pipeline core で単体実行ファイルに対応。HTTP/3 は http3 機能有効時のみ。--policy 要。gzip 自動展開は同梱: compress）', 'Full support (standalone binary via --pipeline core; HTTP/3 behind the `http3` Cargo feature; requires --policy; gzip auto-decompress bundles compress)'),
+    interpreter: full('完全対応（HTTP/1.1・HTTP/2 サーバ/クライアント、本文ストリーミング・SSE、設定付きクライアント: リダイレクト・gzip 自動展開・Cookie・明示的プロキシ。HTTP/3 は http3 機能有効時のみ。--policy 要）', 'Full support (HTTP/1.1 & HTTP/2 servers/clients, streamed bodies & SSE, configurable client with redirects, gzip auto-decompress, cookies & explicit proxy; HTTP/3 behind the `http3` Cargo feature; requires --policy)'),
+    native: full('完全対応（--pipeline core で単体実行ファイルに対応。HTTP/1.1・HTTP/2 の本文ストリーミング・SSE を含む。HTTP/3 は http3 機能有効時のみ。--policy 要。gzip 自動展開は同梱: compress）', 'Full support (standalone binary via --pipeline core, including streamed HTTP/1.1 and HTTP/2 bodies & SSE; HTTP/3 behind the `http3` Cargo feature; requires --policy; gzip auto-decompress bundles compress)'),
     wasm: no('未対応（ホスト I/O・外部接続は WASI 非対応）', 'Unsupported (host I/O & network unavailable in WASI)'),
     wasm_gc: WASM_GC_NO,
     js: no('未対応（JS ターゲットでは利用不可）', 'Unsupported on the JS target'),
@@ -461,8 +476,10 @@ const CORE_NOT = no('未対応（直接生成できない操作に依存）', 'U
 const DIRECT_WASI = partial('一部対応（直接出力できる Core 演算）', 'Partial (directly supported Core operations)')
 const COMMAND_MODULES = {
   net: no('std.net の代わりに Dns.resolve、Tcp.exchange、Udp の組み込み操作を直接呼び出します', 'Use the Dns.resolve, Tcp.exchange and Udp builtins directly. The std.net wrappers are unavailable.'),
+  web: no('std.web はコマンド・ハンドラー出力では使えません。HTTP 本文のストリーミングは #649 で扱います', 'std.web is unavailable in command and handler output. Streamed HTTP bodies are tracked in #649.'),
   http: partial('一部対応（Request・Response・ヘッダー・HTTP ハンドラー）', 'Partial (Request, Response, headers and HTTP handlers)'),
-  fs: partial('一部対応（許可したルートで読み取り・新規作成・一覧・移動・削除）', 'Partial (read, create, list, rename and remove under granted roots)'),
+  fs: partial('一部対応（許可したルートで読み取り・新規作成・一覧・移動・削除。write_at は未実装）', 'Partial (read, create, list, rename and remove under granted roots; no write_at)'),
+  io: partial('一部対応（ファイルと標準入出力のストリーム。read_at・seek・position は未実装）', 'Partial (file and standard streams; no read_at, seek or position)'),
   env: partial('一部対応（許可した名前の Env.get）', 'Partial (Env.get for granted names)'),
   cli: partial('一部対応（Cli.args・stdin・stderr・exit）', 'Partial (Cli.args, stdin, stderr and exit)'),
   text: partial('一部対応（直接出力できる Core 演算と、同梱プロバイダによる正規化。Unicode 18.0.0）', 'Partial (directly supported Core operations, and normalization with the bundled provider, Unicode 18.0.0)'),

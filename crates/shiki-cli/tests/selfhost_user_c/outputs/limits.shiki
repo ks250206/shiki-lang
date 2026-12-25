@@ -1,0 +1,18 @@
+import std.ffi as ffi
+
+extern "C" fn forces(x: Array[F64], out: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+
+async fn attempt(inputs: Int, outputs: Int) -> String effects { Async, Unsafe } {
+  match await forces(Array.filled(inputs, 1.0), ffi.out(outputs)) {
+    Ok((status, out)) => "status " + status.value.to_string() + ", length " + out.len().to_string(),
+    Err(e) => e,
+  }
+}
+
+async fn main() effects { Async, Unsafe, Console } {
+  println(await attempt(4, 4))
+  println(await attempt(5, 1))
+  println(await attempt(1, 5))
+  println(await attempt(65536, 65536))
+  println(await attempt(70000, 70000))
+}

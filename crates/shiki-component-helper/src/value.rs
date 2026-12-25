@@ -1,9 +1,13 @@
 //! Values between the wire and Wasmtime, and what they count towards the
-//! 64 KiB of ADR 0365: canonical bytes without alignment padding. Text and
+//! `transfer_limit` (ADR 0365): canonical bytes without alignment padding. Text and
 //! lists cost 8 for pointer and length plus their contents. A discriminant
 //! costs 1, 2 or 4 by the number of cases, `flags` as much by the number of
 //! labels, and a payload what is present. A resource costs 4.
-use crate::{Failure, session::Resources, wire};
+use crate::{
+    Failure,
+    session::Resources,
+    wire::{self, Side},
+};
 use std::{cell::OnceCell, collections::HashMap};
 use wasmtime::component::{ResourceAny, Type, Val};
 
@@ -47,15 +51,27 @@ fn flags(labels: usize) -> usize {
     }
 }
 
-/// What is left of the 64 KiB.
-pub struct Budget(pub usize);
+/// What is left of the `transfer_limit` of one side.
+pub struct Budget {
+    left: usize,
+    side: Side,
+    limit: usize,
+}
 
 impl Budget {
+    pub fn new(side: Side, limit: usize) -> Self {
+        Self {
+            left: limit,
+            side,
+            limit,
+        }
+    }
+
     fn spend(&mut self, n: usize) -> Result<(), Failure> {
-        self.0 = self
-            .0
+        self.left = self
+            .left
             .checked_sub(n)
-            .ok_or_else(|| Failure::new("data", wire::TOO_MUCH_DATA))?;
+            .ok_or_else(|| Failure::new("data", wire::too_much_data(self.side, self.limit)))?;
         Ok(())
     }
 }

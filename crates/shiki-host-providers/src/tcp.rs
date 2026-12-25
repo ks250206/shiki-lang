@@ -1,7 +1,10 @@
 //! `Tcp`, and `Io` on its streams. A plain stream reads and writes at the
 //! same time through separate locks; a TLS session does one thing at a time.
 use crate::{
-    host::{LIMIT, network::policy},
+    host::{
+        LIMIT,
+        network::{TCP_EXACT, policy},
+    },
     net::{Transport, later, read_text},
     op::{Args, Reply, Result, Work, entries},
 };
@@ -15,7 +18,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit},
 };
 
 pub struct Session {
@@ -23,9 +26,33 @@ pub struct Session {
     reader: Reader,
 }
 
+/// A connected socket. One from `Tcp.accept` counts for its listener until it
+/// closes (ADR 0377). An operation in progress shares the socket but not the
+/// slot, so a close frees the slot without waiting for that operation to end.
+pub struct Open {
+    socket: Arc<TcpStream>,
+    _slot: Option<OwnedSemaphorePermit>,
+}
+
+/// A byte stream that another protocol puts behind the same operations. Only
+/// that protocol's module names one, so a program without it links none.
+pub trait Duplex: Send + Sync {
+    /// At most `size` bytes. Empty at the end.
+    fn read(&self, size: usize) -> Boxed<'_, Vec<u8>>;
+    fn scan(&self, delimiter: u8, cap: usize) -> Boxed<'_, Scan>;
+    fn write(&self, data: Vec<u8>) -> Boxed<'_, ()>;
+    fn flush(&self) -> Boxed<'_, ()>;
+    fn close(&self) -> Boxed<'_, ()>;
+    fn abort(&self);
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+pub type Boxed<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
 pub enum Stream {
+    /// Bounded by its own idle timeout, not by the policy's `timeout_ms`.
+    Body(Box<dyn Duplex>),
     Plain {
-        socket: Mutex<Option<Arc<TcpStream>>>,
+        socket: Mutex<Option<Open>>,
         reader: AsyncMutex<Reader>,
         writer: AsyncMutex<()>,
     },
@@ -46,7 +73,7 @@ pub struct Reader {
     eof: bool,
 }
 
-enum Scan {
+pub enum Scan {
     Found(Vec<u8>),
     End(Vec<u8>),
     Full,
@@ -141,6 +168,29 @@ impl Reader {
         Ok(Some(data))
     }
 
+    /// Exactly `count` bytes in reads of at most `limit`. Memory grows with
+    /// what arrives, not with the count, which often comes from the peer.
+    async fn exact(
+        &mut self,
+        socket: &mut (impl AsyncRead + Unpin + ?Sized),
+        count: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let ready = count.min(self.pending.len());
+        let mut out: Vec<u8> = self.pending.drain(..ready).collect();
+        while out.len() < count {
+            let missing = (count - out.len()).min(limit);
+            out.reserve(missing);
+            let mut source = (&mut *socket).take(missing as u64);
+            if self.eof || source.read_buf(&mut out).await? == 0 {
+                self.eof = true;
+                let got = out.len();
+                return Err(format!("unexpected end of stream: {got} of {count} bytes").into());
+            }
+        }
+        Ok(out)
+    }
+
     /// Through `delimiter`, without returning more than `cap` bytes.
     async fn scan(
         &mut self,
@@ -183,9 +233,13 @@ impl Stream {
         })))
     }
 
-    fn plain(socket: TcpStream) -> Self {
+    /// `slot` is that of an accepted connection.
+    pub fn plain(socket: TcpStream, slot: Option<OwnedSemaphorePermit>) -> Self {
         Self::Plain {
-            socket: Mutex::new(Some(Arc::new(socket))),
+            socket: Mutex::new(Some(Open {
+                socket: Arc::new(socket),
+                _slot: slot,
+            })),
             reader: AsyncMutex::default(),
             writer: AsyncMutex::default(),
         }
@@ -195,14 +249,18 @@ impl Stream {
     fn close(&self) -> Result<()> {
         match self {
             Self::Plain { socket, .. } => {
-                let taken = socket.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some(socket) = taken {
-                    let _ = socket2::SockRef::from(&*socket).shutdown(Shutdown::Both);
+                // Shut down and free the slot before the lock: another close
+                // that finds the stream closed may return at once.
+                let mut socket = socket.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(open) = &*socket {
+                    let _ = socket2::SockRef::from(&*open.socket).shutdown(Shutdown::Both);
                 }
+                *socket = None;
             }
             Self::Tls(slot) => {
                 slot.try_lock().map_err(|_| "TCP stream busy")?.take();
             }
+            Self::Body(body) => body.abort(),
         }
         Ok(())
     }
@@ -211,6 +269,7 @@ impl Stream {
     fn check(&self) -> Result<()> {
         match self {
             Self::Plain { .. } => self.half().map(drop),
+            Self::Body(_) => Err(FOREIGN.into()),
             Self::Tls(slot) => match &*slot.try_lock().map_err(|_| "TCP stream busy")? {
                 Some(_) => Ok(()),
                 None => Err("stream closed".into()),
@@ -220,11 +279,26 @@ impl Stream {
 
     fn half(&self) -> Result<Half> {
         let Self::Plain { socket, .. } = self else {
-            return Err("stream closed".into());
+            return Err(FOREIGN.into());
         };
         let socket = socket.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(Half(socket.as_ref().ok_or("stream closed")?.clone()))
+        Ok(Half(socket.as_ref().ok_or("stream closed")?.socket.clone()))
     }
+}
+
+const FOREIGN: &str = "use Io on an HTTP stream";
+
+/// The operations of `Io` on another protocol's stream.
+fn duplex(
+    stream: Arc<Stream>,
+    work: impl for<'a> FnOnce(&'a dyn Duplex) -> Boxed<'a, Reply> + Send + 'static,
+) -> Result<Work> {
+    Work::later(async move {
+        match &*stream {
+            Stream::Body(body) => work(&**body).await,
+            _ => Err(FOREIGN.into()),
+        }
+    })
 }
 
 /// Closes a plain stream when an operation fails or is dropped halfway: its
@@ -249,8 +323,14 @@ fn outgoing(args: &Args<'_>, i: usize) -> Result<Vec<u8>> {
 fn send(args: &Args<'_>) -> Result<Work> {
     let stream = args.resource::<Stream>(0)?;
     let data = outgoing(args, 1)?;
+    if matches!(&*stream, Stream::Body(_)) {
+        return duplex(stream, |body| {
+            Box::pin(async move { body.write(data).await.map(|()| Reply::unit()) })
+        });
+    }
     later(async move {
         match &*stream {
+            Stream::Body(_) => return Err(FOREIGN.into()),
             Stream::Plain { writer, .. } => {
                 let _writer = writer.try_lock().map_err(|_| "TCP writer busy")?;
                 let mut socket = stream.half()?;
@@ -272,6 +352,11 @@ fn send(args: &Args<'_>) -> Result<Work> {
 
 fn flush(args: &Args<'_>) -> Result<Work> {
     let stream = args.resource::<Stream>(0)?;
+    if matches!(&*stream, Stream::Body(_)) {
+        return duplex(stream, |body| {
+            Box::pin(async move { body.flush().await.map(|()| Reply::unit()) })
+        });
+    }
     later(async move {
         let Stream::Tls(slot) = &*stream else {
             return stream.check().map(|()| Reply::unit());
@@ -298,6 +383,7 @@ fn read(stream: Arc<Stream>, size: usize, kind: Read) -> Result<Work> {
     let utf8 = kind == Read::Text;
     later(async move {
         let data = match &*stream {
+            Stream::Body(_) => return Err(FOREIGN.into()),
             Stream::Plain { reader, .. } => {
                 let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
                 let mut socket = stream.half()?;
@@ -351,6 +437,48 @@ fn size(args: &Args<'_>, i: usize) -> Result<usize> {
         .ok_or_else(|| format!("expected a read size of 1..{limit}").into())
 }
 
+/// `Tcp.read_exact` (ADR 0377). Bytes of an incomplete read are lost, so it
+/// closes the connection unless every byte arrived.
+fn exact(args: &Args<'_>) -> Result<Work> {
+    let stream = args.resource::<Stream>(0)?;
+    if matches!(&*stream, Stream::Body(_)) {
+        return Err(FOREIGN.into());
+    }
+    let count = usize::try_from(args.number(1)?)
+        .ok()
+        .filter(|n| *n <= TCP_EXACT)
+        .ok_or_else(|| format!("expected a byte count of 0..{TCP_EXACT}"))?;
+    if count == 0 {
+        // Nothing to wait for, whatever the state of the stream.
+        return Ok(Work::Ready(Reply::body(vec![])));
+    }
+    let limit = policy().receive_limit();
+    later(async move {
+        let data = match &*stream {
+            Stream::Body(_) => return Err(FOREIGN.into()),
+            Stream::Plain { reader, .. } => {
+                let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
+                let mut socket = stream.half()?;
+                let mut close = Close(Some(&stream));
+                let data = reader.exact(&mut socket, count, limit).await?;
+                close.0 = None;
+                data
+            }
+            Stream::Tls(slot) => {
+                let mut slot = slot.try_lock().map_err(|_| "TCP stream busy")?;
+                let mut session = slot.take().ok_or("stream closed")?;
+                let data = session
+                    .reader
+                    .exact(&mut *session.socket, count, limit)
+                    .await?;
+                *slot = Some(session);
+                data
+            }
+        };
+        Ok(Reply::body(data))
+    })
+}
+
 /// `Io.read_until`, or `Io.read_line` without a delimiter.
 fn scan(args: &Args<'_>) -> Result<Work> {
     let stream = args.resource::<Stream>(0)?;
@@ -365,9 +493,21 @@ fn scan(args: &Args<'_>) -> Result<Work> {
             size(args, 2)?,
         )
     };
+    if matches!(&*stream, Stream::Body(_)) {
+        return duplex(stream, move |body| {
+            Box::pin(async move {
+                let data = finish(body.scan(delimiter, cap).await?, line, limit, cap);
+                if data.is_err() {
+                    body.abort();
+                }
+                Ok(data?.map_or_else(Reply::unit, Reply::body))
+            })
+        });
+    }
     later(async move {
         // A failure of any kind closes the connection (ADR 0082).
         let data = match &*stream {
+            Stream::Body(_) => return Err(FOREIGN.into()),
             Stream::Plain { reader, .. } => {
                 let mut reader = reader.try_lock().map_err(|_| "TCP reader busy")?;
                 let mut socket = stream.half()?;
@@ -432,10 +572,14 @@ entries! {
     shiki_host_v2_tcp_connect => |args| {
         let target = policy().target("Tcp.connect", args.text(0)?)?;
         later(async move {
-            Ok(Reply::handle(Stream::plain(TcpStream::connect(target).await?)))
+            Ok(Reply::handle(Stream::plain(
+                TcpStream::connect(target).await?,
+                None,
+            )))
         })
     };
     shiki_host_v2_tcp_read => |args| read(args.resource(0)?, size(args, 1)?, Read::Raw);
+    shiki_host_v2_tcp_read_exact => exact;
     shiki_host_v2_tcp_recv => |args| read(args.resource(0)?, size(args, 1)?, Read::Bytes);
     shiki_host_v2_tcp_recv_text => |args| read(args.resource(0)?, size(args, 1)?, Read::Text);
     shiki_host_v2_tcp_send => send;
@@ -450,14 +594,124 @@ entries! {
         read(chunks.stream.clone(), chunks.size, Read::Bytes)
     };
     shiki_host_v2_tcp_close => |args| {
-        args.resource::<Stream>(0)?.close()?;
+        let stream = args.resource::<Stream>(0)?;
+        if matches!(&*stream, Stream::Body(_)) {
+            return duplex(stream, |body| {
+                Box::pin(async move { body.close().await.map(|()| Reply::unit()) })
+            });
+        }
+        stream.close()?;
         Ok(Work::Ready(Reply::unit()))
     };
     shiki_host_v2_io_read => |args| {
         let size = usize::try_from(args.number(1)?).ok().filter(|&n| n >= 1);
         let size = size.ok_or("expected a positive read size")?;
-        read(args.resource(0)?, size.min(policy().receive_limit()), Read::Bytes)
+        let size = size.min(policy().receive_limit());
+        let stream = args.resource::<Stream>(0)?;
+        if matches!(&*stream, Stream::Body(_)) {
+            return duplex(stream, move |body| {
+                Box::pin(async move {
+                    let data = body.read(size).await?;
+                    Ok(if data.is_empty() { Reply::unit() } else { Reply::body(data) })
+                })
+            });
+        }
+        read(stream, size, Read::Bytes)
     };
     shiki_host_v2_io_scan => scan;
     shiki_host_v2_io_flush => flush;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fills each read and records how much it asked for.
+    struct Source(Vec<usize>);
+
+    impl AsyncRead for Source {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = buf.remaining();
+            buf.put_slice(&vec![7; n]);
+            self.0.push(n);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn an_exact_read_receives_at_most_the_limit_at_once() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (count, limit, reads) in [
+            (10, 4, &[4, 4, 2][..]),
+            (4, 4, &[4]),
+            (100_000, 524_288, &[100_000]),
+        ] {
+            let mut source = Source(vec![]);
+            let data = runtime.block_on(Reader::default().exact(&mut source, count, limit));
+            assert_eq!(data.unwrap(), vec![7; count]);
+            assert_eq!(source.0, reads);
+        }
+    }
+
+    /// Deterministic: the operation in progress never runs again.
+    #[test]
+    fn a_close_frees_the_slot_of_a_socket_in_use() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = TcpStream::connect(listener.local_addr().unwrap());
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let slot = slots.clone().try_acquire_owned().unwrap();
+            let stream = Stream::plain(socket.await.unwrap(), Some(slot));
+            let half = stream.half().unwrap();
+            assert_eq!(slots.available_permits(), 0);
+            stream.close().unwrap();
+            assert_eq!(slots.available_permits(), 1);
+            stream.close().unwrap();
+            drop((half, stream));
+            assert_eq!(slots.available_permits(), 1);
+        });
+    }
+
+    /// Of two closes at once, one finds the stream closed already. It must not
+    /// return before the other has freed the slot.
+    #[test]
+    fn every_close_returns_with_the_slot_free() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        for _ in 0..1000 {
+            let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let _peer = listener.accept().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let slot = slots.clone().try_acquire_owned().unwrap();
+            let stream = Stream::plain(TcpStream::from_std(socket).unwrap(), Some(slot));
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                // An operation that ends halfway, and `Tcp.close`.
+                scope.spawn(|| {
+                    let close = Close(Some(&stream));
+                    start.wait();
+                    drop(close);
+                    assert_eq!(slots.available_permits(), 1);
+                });
+                start.wait();
+                stream.close().unwrap();
+                assert_eq!(slots.available_permits(), 1);
+            });
+        }
+    }
 }

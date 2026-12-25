@@ -108,9 +108,9 @@ class Repository(unittest.TestCase):
         self.assertEqual(matrix.check_manifest(self.manifest), [])
 
     def test_every_standard_module_has_one_class(self):
-        self.assertEqual(len(self.std), 123)
+        self.assertEqual(len(self.std), 124)
         count = {c: sum(r["class"] == c for r in self.std.values()) for c in matrix.STD_CLASSES}
-        self.assertEqual(count, {"public": 111, "internal": 10, "proof_only": 2})
+        self.assertEqual(count, {"public": 112, "internal": 10, "proof_only": 2})
 
     def test_proof_only_inputs(self):
         proofs = {i for i, v in self.inputs.items() if v["category"] == "proof_only"}

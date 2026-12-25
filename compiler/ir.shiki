@@ -370,7 +370,9 @@ pub fn behavior(op: Op) -> Behavior {
     Op.MakeDyn(_, _) => Behavior.Resource,
     // `trap.text` records the text of the trap that follows it.
     Op.Intrinsic(name, _) => {
-      if name.starts_with("component.") {
+      // A case conversion over the text limit is SHK-R007 (ADR 0354), also
+      // when its result is unused.
+      if name.starts_with("component.") || name == "str.upper" || name == "str.lower" {
         return Behavior.Trap
       }
       if name == "trap.text" || iterator(name).is_some() || scientific(name).is_some() {
@@ -633,6 +635,7 @@ fn compute_intrinsic(op: String) -> Option[(Array[String], String, Bool)] {
     "from_bits" => Some((["Int"], "F64", false)),
     "isqrt" | "ilog2" | "ilog10" | "clz" => Some((["Int"], "Int", false)),
     "abs_diff" | "gcd" | "lcm" | "ushr" | "add" | "sub" | "mul" => Some((["Int", "Int"], "Int", false)),
+    "eq_ignore_case" => Some((["String", "String"], "Bool", false)),
     _ => None,
   }
 }

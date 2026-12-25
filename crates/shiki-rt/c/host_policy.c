@@ -458,18 +458,25 @@ static int policy_text(char **p, PolicyScope *scope, U arg) {
     (void)scope; (void)arg;
     return policy_string(p) != NULL;
 }
+static int policy_array_limit(char **p, PolicyScope *scope, U max) {
+    U limit;
+    (void)scope;
+    return policy_number(p, max, &limit);
+}
 static int policy_grants(char **p, PolicyScope *scope, U arg) {
     (void)arg;
     static const PolicyField fields[] = {
         {"library", policy_text, 0}, {"params", policy_params, 0},
-        {"result", policy_text, 0}, {NULL, NULL, 0}
+        {"result", policy_text, 0},
+        {"array_limit", policy_array_limit, 1u << 24}, // optional, ADR 0375
+        {NULL, NULL, 0}
     };
     if (!policy_take(p, '{')) return 0;
     if (policy_take(p, '}')) return 1;
     do {
         uint64_t seen;
         if (!policy_string(p) || !policy_take(p, ':') ||
-            !policy_fields(p, scope, fields, &seen) || seen != 7) return 0;
+            !policy_fields(p, scope, fields, &seen) || (seen & 7) != 7) return 0;
     } while (policy_take(p, ','));
     return policy_take(p, '}');
 }
@@ -522,6 +529,9 @@ static int policy_provider(char **p, PolicyScope *scope, U arg) {
 }
 
 #ifdef SHIKI_WIT
+// The bytes of arguments that decide every call, by the highest transfer_limit
+// of the policy. raw_bytes in data.rs of shiki-wit is the same.
+static size_t wit_raw = 1 << 20;
 // Check the shape of the WIT grants only. The component provider reads them
 // from the document again and also checks what depends on the engine
 // (ADR 0365).
@@ -543,6 +553,20 @@ static int policy_fuel(char **p, PolicyScope *scope, U arg) {
     for (int i = 0; i < 12 && **p >= '0' && **p <= '9'; ++i) fuel = fuel*10 + (uint64_t)(*(*p)++ - '0');
     return fuel <= UINT64_C(100000000000);
 }
+static int policy_wit_bytes(char **p, PolicyScope *scope, U arg) {
+    (void)scope;
+    U n;
+    return policy_null(p) || policy_number(p, arg, &n);
+}
+static int policy_wit_transfer(char **p, PolicyScope *scope, U arg) {
+    (void)scope;
+    U n;
+    if (policy_null(p)) return 1;
+    if (!policy_number(p, arg, &n)) return 0;
+    size_t raw = 4*(size_t)n + 768*1024;
+    if (raw > wit_raw) wit_raw = raw;
+    return 1;
+}
 static int policy_wit_limit(char **p, PolicyScope *scope, U arg) {
     (void)scope;
     U limit;
@@ -560,6 +584,9 @@ static int policy_wit_modules(char **p, PolicyScope *scope, U arg) {
         {"interface", policy_text, 0}, {"module", policy_text, 0},
         {"exports", policy_params, 0}, {"engine", policy_engine, 0},
         {"helper", policy_helper, 0}, {"fuel", policy_fuel, 0},
+        {"memory_limit", policy_wit_bytes, 256*MIB},
+        {"transfer_limit", policy_wit_transfer, 8*MIB},
+        {"module_limit", policy_wit_bytes, 16*MIB},
         {"max_sessions", policy_wit_limit, 32}, {"max_resources", policy_wit_limit, 65535},
         {NULL, NULL, 0}
     };
@@ -595,11 +622,14 @@ static int policy_document(char **p, HostPolicy *policy) {
         {"network", policy_provider, GRANT_LIST},
         {"listen", policy_provider, GRANT_LIST},
         {"http_clients", policy_provider, GRANT_LIST},
+        {"tcp_listen", policy_provider, GRANT_LIST},
         {"tls", policy_provider, GRANT_LIST},
         {"tls_listen", policy_provider, GRANT_LIST},
         {"dns", policy_provider, GRANT_LIST},
         {"udp", policy_provider, GRANT_LIST},
         {"body_limit", policy_provider, GRANT_COUNT | GRANT_OPTIONAL},
+        {"stream_limit", policy_provider, GRANT_COUNT},
+        {"idle_timeout_ms", policy_provider, GRANT_COUNT},
         {"sqlite", policy_provider, GRANT_FLAG},
         {"database", policy_provider, GRANT_OBJECT | GRANT_OPTIONAL},
         {"databases", policy_provider, GRANT_OBJECT},

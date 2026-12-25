@@ -1162,7 +1162,7 @@ fn dead_functions(p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
         if n.public
             || f.test
             || f.ghost
-            || f.extern_c
+            || shiki_interpreter::is_c_import(f)
             || n.span.file != 0
             || n.span.is_synthetic()
             || n.span.start >= n.span.end

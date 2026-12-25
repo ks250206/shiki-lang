@@ -1558,6 +1558,7 @@ fn permission_hint(message: &str) -> Option<&'static str> {
         }
         "Env" => "pass --policy FILE with environment",
         "Process" => "pass --policy FILE with processes",
+        "Tcp" if operation.starts_with("Tcp.listen") => "pass --policy FILE with tcp_listen",
         "Http" | "Tcp" | "Udp" | "Dns" | "HTTP" | "TLS" | "WebSocket" | "Http3" => {
             "pass --policy FILE with network"
         }
@@ -1572,7 +1573,11 @@ fn bundled_module(path: &str, source: &str) -> Option<&'static str> {
         return None;
     }
     shiki_interpreter::all_standard_modules()
-        .find(|(_, text)| *text == source)
+        .find(|(name, text)| {
+            source.strip_prefix(text).is_some_and(|rest| {
+                rest.is_empty() || shiki_interpreter::standard_extension(name) == Some(rest)
+            })
+        })
         .map(|(name, _)| name)
 }
 
@@ -2390,6 +2395,8 @@ fn adapt_text(
 #[derive(Default)]
 struct LoadReport {
     native: bool,
+    // Whether to link the prelude with the limits of Wasm.
+    wasm: bool,
     // Import keys in linker file order, including package-local names.
     modules: Vec<String>,
     library: Option<Vec<(String, String)>>,
@@ -2601,11 +2608,15 @@ fn load_snapshot(
         |package, module, id| {
             if prelude && package == 0 && module == prelude::MODULE {
                 debug_assert_eq!(id, sources.len());
+                let mut text = prelude::stage0().to_owned();
                 if let Some(r) = report.as_deref_mut() {
                     r.modules.push(module.into());
+                    if r.wasm {
+                        text = prelude::stage0_wasm();
+                    }
                 }
-                sources.push((format!("<{module}>"), prelude::stage0().into()));
-                return Ok(prelude::stage0().into());
+                sources.push((format!("<{module}>"), text.clone()));
+                return Ok(text);
             }
             let path = project.module_file(package, module);
             let mut content = if let Some(&index) = modules.get(&(package, module.to_owned())) {
@@ -2616,11 +2627,11 @@ fn load_snapshot(
                     .read_module(package, module, || read(&path))
                     .map_err(|e| project.not_found(package, module, &path, e))?
             };
-            let standard = shiki_interpreter::standard_module(module) == Some(content.as_str());
-            // The frozen syntax library must also load std.sync on its own.
-            // Link the wrappers that require the extended prelude here.
-            if standard && module == "std.sync" {
-                content.push_str(include_str!("sync_extensions.shiki.in"));
+            let bundled = shiki_interpreter::standard_module(module) == Some(content.as_str());
+            // The frozen syntax library must also load these modules on its
+            // own. Link the wrappers that require the extended prelude here.
+            if bundled && let Some(extension) = shiki_interpreter::standard_extension(module) {
+                content.push_str(extension);
             }
             if let Some(r) = report.as_deref_mut() {
                 r.modules.push(
@@ -2629,7 +2640,7 @@ fn load_snapshot(
                         .map_or_else(|| module.to_owned(), |&i| inputs[i].0.clone()),
                 );
                 #[cfg(not(target_family = "wasm"))]
-                if project.packages[package].registry || standard {
+                if project.packages[package].registry || bundled {
                     r.virtual_files.insert(id);
                 }
                 r.original
@@ -2694,6 +2705,8 @@ fn load_snapshot(
             sources[file].1 = kernels;
         }
     }
+    // Last, since it needs a program that passes the check (ADR 0377).
+    shiki_interpreter::sync_api::resolve_closes(&mut program);
     Ok(program)
 }
 
@@ -2742,6 +2755,7 @@ fn execute(
     let mut diagnostics = LoadReport {
         native: matches!(target, Some("native" | "jit"))
             && pipeline::requested() != pipeline::Requested::Legacy,
+        wasm: wasmgc,
         library: library.then(Vec::new),
         ..Default::default()
     };

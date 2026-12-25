@@ -28,6 +28,11 @@ begins!(
     shiki_host_v2_tcp_recv,
     shiki_host_v2_tcp_send,
     shiki_host_v2_tcp_close,
+    shiki_host_v2_tcp_listen,
+    shiki_host_v2_tcp_accept,
+    shiki_host_v2_tcp_address,
+    shiki_host_v2_tcp_unlisten,
+    shiki_host_v2_tcp_read_exact,
     shiki_host_v2_http_listen,
     shiki_host_v2_http_get,
     shiki_host_v2_http_request,
@@ -46,7 +51,10 @@ fn granted() -> (MutexGuard<'static, ()>, &'static TcpListener, String) {
     let peer = PEER.get_or_init(|| {
         let peer = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = peer.local_addr().unwrap();
-        let json = format!(r#"{{"network":["{address}"],"timeout_ms":300,"clock":true}}"#);
+        let json = format!(
+            r#"{{"network":["{address}"],"timeout_ms":300,"clock":true,"tcp_listen":[
+                {{"address":"127.0.0.1:0","max_connections":2}},{{"address":"0.0.0.0:0"}}]}}"#
+        );
         let mut error = NONE;
         let load = |error: &mut Text| unsafe {
             shiki_host_v2_net_policy(raw(json.as_bytes()), raw(b"."), error)
@@ -84,6 +92,12 @@ fn only_granted_peers_are_reached() {
             "Http.get",
         ),
         (shiki_host_v2_http_listen, vec![address()], "Http.listen"),
+        (shiki_host_v2_tcp_listen, vec![address()], "Tcp.listen"),
+        (
+            shiki_host_v2_tcp_listen,
+            vec![text(b"0.0.0.0:0")],
+            "Tcp.listen",
+        ),
         (
             shiki_host_v2_dns_resolve,
             vec![text(b"localhost"), number(9)],
@@ -153,6 +167,148 @@ fn the_last_release_closes_and_a_stale_handle_fails() {
     let closed = call(shiki_host_v2_tcp_recv, &[handle(next)]);
     assert_eq!(closed, Err("stream closed".into()));
     assert_eq!(unsafe { shiki_host_v2_resource_release(next) }, OK);
+    assert_eq!(live(), (0, 0));
+}
+
+/// A listener and the address that the system chose.
+fn listen() -> (u64, String) {
+    let made = call(shiki_host_v2_tcp_listen, &[text(b"127.0.0.1:0")]).unwrap();
+    let at = call(shiki_host_v2_tcp_address, &[handle(made.handle)]).unwrap();
+    (made.handle, String::from_utf8(at.body).unwrap())
+}
+
+fn release(resource: u64) {
+    assert_eq!(unsafe { shiki_host_v2_resource_release(resource) }, OK);
+}
+
+#[test]
+fn a_listener_accepts_and_reads_exact_counts() {
+    let (_turn, _, _) = granted();
+    let (listener, at) = listen();
+    let mut peer = TcpStream::connect(&at).unwrap();
+    let stream = call(shiki_host_v2_tcp_accept, &[handle(listener)]);
+    let stream = stream.unwrap().handle;
+    let read = |count| {
+        call(
+            shiki_host_v2_tcp_read_exact,
+            &[handle(stream), number(count)],
+        )
+    };
+    let writer = std::thread::spawn(move || {
+        for byte in 0..6 {
+            peer.write_all(&[byte]).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        peer
+    });
+    assert_eq!(read(4).unwrap().body, [0, 1, 2, 3]);
+    assert!(read(0).unwrap().body.is_empty());
+    for count in [-1, 16_777_217] {
+        let range = Err("expected a byte count of 0..16777216".into());
+        assert_eq!(read(count), range);
+    }
+    drop(writer.join().unwrap());
+    let end = Err("unexpected end of stream: 2 of 3 bytes".into());
+    assert_eq!(read(3), end);
+    assert_eq!(read(1), Err("stream closed".into()));
+    release(stream);
+    release(listener);
+    assert!(TcpStream::connect(&at).is_err());
+    assert_eq!(live(), (0, 0));
+}
+
+#[test]
+fn a_close_frees_the_place_of_a_stream_that_is_read() {
+    let (_turn, _, _) = granted();
+    let (listener, at) = listen();
+    let _peers = [(); 3].map(|()| TcpStream::connect(&at).unwrap());
+    let accept = || call(shiki_host_v2_tcp_accept, &[handle(listener)]);
+    let [one, two] = [(); 2].map(|()| accept().unwrap().handle);
+    let read = |stream, count| {
+        let args = [handle(stream), number(count)];
+        call(shiki_host_v2_tcp_read_exact, &args)
+    };
+    let full = Err("TCP connection limit exceeded".into());
+    let three = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| read(one, 8));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(read(one, 1), Err("TCP reader busy".into()));
+        assert!(read(one, 0).unwrap().body.is_empty());
+        assert_eq!(accept(), full);
+        call(shiki_host_v2_tcp_close, &[handle(one)]).unwrap();
+        let three = accept().unwrap().handle;
+        let end = Err("unexpected end of stream: 0 of 8 bytes".into());
+        assert_eq!(reader.join().unwrap(), end);
+        three
+    });
+    // The end of the read freed no second place.
+    assert_eq!(accept(), full);
+    assert!(read(one, 0).unwrap().body.is_empty());
+    assert_eq!(read(one, 1), Err("stream closed".into()));
+    assert!(read(one, -1).unwrap_err().starts_with("expected a byte"));
+    [one, two, three, listener].into_iter().for_each(release);
+    assert_eq!(live(), (0, 0));
+}
+
+#[test]
+fn a_dropped_accept_loses_neither_the_listener_nor_a_client() {
+    let (_turn, _, _) = granted();
+    let (listener, at) = listen();
+    let accept = || call(shiki_host_v2_tcp_accept, &[handle(listener)]);
+    drop(start(shiki_host_v2_tcp_accept, &[handle(listener)]));
+    assert_eq!(accept(), Err("timeout or cancellation".into()));
+    // Two places: a stream keeps its place until it closes or is released.
+    let _peers = [(); 3].map(|()| TcpStream::connect(&at).unwrap());
+    let [one, two] = [(); 2].map(|()| accept().unwrap().handle);
+    let full = || Err("TCP connection limit exceeded".into());
+    assert_eq!(accept(), full());
+    call(shiki_host_v2_tcp_close, &[handle(one)]).unwrap();
+    let three = accept().unwrap().handle;
+    assert_eq!(accept(), full());
+    // A close frees the address at once and leaves the streams.
+    call(shiki_host_v2_tcp_unlisten, &[handle(listener)]).unwrap();
+    call(shiki_host_v2_tcp_unlisten, &[handle(listener)]).unwrap();
+    assert_eq!(accept(), Err("listener closed".into()));
+    TcpListener::bind(&at).unwrap();
+    call(shiki_host_v2_tcp_send, &[handle(two), text(b"x")]).unwrap();
+    [one, two, three, listener].into_iter().for_each(release);
+    assert_eq!(live(), (0, 0));
+}
+
+#[test]
+fn open_listeners_are_limited() {
+    let (_turn, _, _) = granted();
+    let open: Vec<_> = (0..16).map(|_| listen().0).collect();
+    let more = || call(shiki_host_v2_tcp_listen, &[text(b"127.0.0.1:0")]);
+    assert_eq!(more(), Err("TCP listener limit exceeded".into()));
+    release(open[0]);
+    call(shiki_host_v2_tcp_unlisten, &[handle(open[1])]).unwrap();
+    let [a, b] = [(); 2].map(|()| more().unwrap().handle);
+    assert_eq!(more(), Err("TCP listener limit exceeded".into()));
+    open[1..].iter().copied().chain([a, b]).for_each(release);
+    assert_eq!(live(), (0, 0));
+}
+
+#[test]
+fn every_close_of_a_listener_returns_with_its_place_free() {
+    let (_turn, _, _) = granted();
+    let open: Vec<_> = (0..15).map(|_| listen().0).collect();
+    for _ in 0..1000 {
+        let (last, _) = listen();
+        let start = std::sync::Barrier::new(2);
+        let close = || {
+            start.wait();
+            call(shiki_host_v2_tcp_unlisten, &[handle(last)]).unwrap();
+        };
+        let next = std::thread::scope(|scope| {
+            scope.spawn(close);
+            close();
+            call(shiki_host_v2_tcp_listen, &[text(b"127.0.0.1:0")])
+        });
+        release(next.unwrap().handle);
+        release(last);
+    }
+    open.into_iter().for_each(release);
     assert_eq!(live(), (0, 0));
 }
 

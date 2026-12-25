@@ -87,6 +87,10 @@ ShikiHostV2Begin shiki_host_v2_tcp_exchange, shiki_host_v2_tcp_connect;
 ShikiHostV2Begin shiki_host_v2_tcp_read, shiki_host_v2_tcp_recv, shiki_host_v2_tcp_recv_text;
 ShikiHostV2Begin shiki_host_v2_tcp_send, shiki_host_v2_tcp_close;
 ShikiHostV2Begin shiki_host_v2_tcp_chunks, shiki_host_v2_tcp_next;
+ShikiHostV2Begin shiki_host_v2_tcp_read_exact;
+/* A TCP listener (ADR 0377). tcp_unlisten closes it. */
+ShikiHostV2Begin shiki_host_v2_tcp_listen, shiki_host_v2_tcp_accept;
+ShikiHostV2Begin shiki_host_v2_tcp_address, shiki_host_v2_tcp_unlisten;
 /* `Io` on a TCP stream. io_scan reads a line, or through a delimiter. */
 ShikiHostV2Begin shiki_host_v2_io_read, shiki_host_v2_io_scan, shiki_host_v2_io_flush;
 ShikiHostV2Begin shiki_host_v2_udp_bind, shiki_host_v2_udp_send, shiki_host_v2_udp_receive;
@@ -103,10 +107,17 @@ ShikiHostV2Begin shiki_host_v2_http_protocol, shiki_host_v2_http_disconnect;
 ShikiHostV2Begin shiki_host_v2_http_listen, shiki_host_v2_http_accept, shiki_host_v2_http_respond;
 ShikiHostV2Begin shiki_host_v2_http_close, shiki_host_v2_http_shutdown, shiki_host_v2_http_drain;
 ShikiHostV2Begin shiki_host_v2_http_worker_limit, shiki_host_v2_http_scope;
+/* Streamed bodies (ADR 0383), which the Io entries read and write as any TCP
+ * stream. http_stream_accept answers its second handle in `number`. */
+ShikiHostV2Begin shiki_host_v2_http_stream_send, shiki_host_v2_http_stream_start;
+ShikiHostV2Begin shiki_host_v2_http_stream_finish, shiki_host_v2_http_stream_listen;
+ShikiHostV2Begin shiki_host_v2_http_stream_accept, shiki_host_v2_http_stream_respond;
+ShikiHostV2Begin shiki_host_v2_http_stream_end, shiki_host_v2_http_stream_abort;
 
 /* Feature `https`. */
 ShikiHostV2Begin shiki_host_v2_https_get, shiki_host_v2_https_request;
 ShikiHostV2Begin shiki_host_v2_https_connect, shiki_host_v2_https_listen;
+ShikiHostV2Begin shiki_host_v2_https_stream_listen;
 
 /* Feature `websocket`; the `_tls` operations also need `tls`. */
 ShikiHostV2Begin shiki_host_v2_websocket_exchange;

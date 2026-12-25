@@ -7351,6 +7351,21 @@
       "grants": {},
       "mode": "command"
     },
+    "tests/wasm-matrix/std/ffi.shiki@wasip2:cli": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/wasm-matrix/std/ffi.shiki@wasm": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/wasm-matrix/std/ffi.shiki@wasm-gc": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
     "tests/wasm-matrix/std/fs.shiki@wasip2:cli": {
       "category": "required_ok",
       "grants": {
@@ -8023,5 +8038,6 @@
       "grants": {},
       "mode": "command"
     }
-  }
+  },
+  "schemaVersion": 1
 }

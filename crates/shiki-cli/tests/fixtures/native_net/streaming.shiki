@@ -1,0 +1,330 @@
+module main
+import std.bytes
+import std.http
+import std.io
+import std.web
+
+// ADR 0383 over HTTP/1.1 and HTTP/2. Arguments: an address for each, and a
+// file of 3 MiB.
+struct Peers {
+  // From the client to a handler that waits, and back when an upload is here.
+  gate: Channel[Int],
+  arrived: Channel[Int],
+  seen: Channel[String],
+}
+
+fn options(limit: Int, idle_ms: Int) -> web.StreamOptions {
+  web.StreamOptions { limit: limit, idle_ms: idle_ms }
+}
+
+// The size of a body whose bytes count up from 0 to 250, without holding it.
+async fn measure[R: Reader](body: R) -> Result[Int, String] effects { Async } {
+  let mut size = 0
+  loop {
+    match await Io.read(body, 16384)? {
+      None => return Ok(size),
+      Some(data) => {
+        let last = size + data.len() - 1
+        if data[0] != size % 251 || data[data.len() - 1] != last % 251 {
+          return Err("changed after " + size.to_string())
+        }
+        size = last + 1
+      },
+    }
+  }
+}
+
+async fn endless(body: TcpStream) -> String effects { Async, Network } {
+  let block = Array.filled(65536, 120)
+  loop {
+    match await Io.write(body, block) {
+      Ok(()) => (),
+      Err(message) => return message,
+    }
+  }
+}
+
+async fn handle(item: web.StreamIncoming, peers: Peers, file: String) -> Result[Unit, String] effects { Async, FileSystem, Network } {
+  let plain = [("content-type", "text/plain")]
+  match item.path {
+    "/file" => {
+      let out = await web.respond_stream(item, 200, plain, web.stream_options())?
+      let source = await Fs.open_reader(file)?
+      let size = await io.copy(source, out, 8388608)?
+      (await Io.close(source))?
+      await Io.close(out)
+    },
+    "/upload" => {
+      let size = await measure(item.body)?
+      await web.respond_whole(item, http.text(200, "received " + size.to_string())?)
+    },
+    "/echo" => {
+      let req = await web.read_request(item, 1000)?
+      await web.respond_whole(item, http.Response { status: 200, headers: [("x-method", req.method)], body: req.body })
+    },
+    "/events" => {
+      let out = await web.respond_events(item, web.stream_options())?
+      for i in 0..<3 {
+        await web.send_event(out, http.ServerEvent { event: "tick", data: "line " + i.to_string() + "\nmore", id: i.to_string(), .. })?
+        // The client answers each event before it gets the next one.
+        let _ = await Channel.recv(peers.gate)?
+      }
+      (await Io.write(out, http.format_comment("done")?))?
+      await Io.close(out)
+    },
+    "/lines" => {
+      let out = await web.respond_stream(item, 200, plain, web.stream_options())?
+      (await Io.write(out, "one\r\ntw"))?
+      (await Io.flush(out))?
+      (await Io.write(out, "o\n\nlast"))?
+      await Io.close(out)
+    },
+    "/broken" => {
+      let out = await web.respond_stream(item, 200, plain, web.stream_options())?
+      (await Io.write(out, "partial"))?
+      let _ = await Channel.recv(peers.gate)?
+      // This use keeps the writer until the client has the first part. Native
+      // Core drops a value after its last use, and a reset may overtake data.
+      (await Io.flush(out))?
+      Err("handler failed")
+    },
+    "/dropped" => {
+      let out = await web.respond_stream(item, 200, plain, web.stream_options())?
+      (await Io.write(out, "partial"))?
+      let _ = await Channel.recv(peers.gate)?
+      await web.abort_stream(out)
+    },
+    "/early" => Err("handler failed"),
+    "/silent" => Ok(()),
+    "/quiet" => {
+      let out = await web.respond_stream(item, 200, plain, web.stream_options())?
+      (await Io.write(out, "a"))?
+      let _ = await Channel.recv(peers.gate)?
+      // The client may be gone. This keeps the writer as in /broken.
+      let _ = await Io.close(out)
+      Ok(())
+    },
+    "/slow" => {
+      let out = await web.respond_stream(item, 200, plain, options(0, 300))?
+      let message = await endless(out)
+      (await Channel.send(peers.seen, message))?
+      Err(message)
+    },
+    "/capped" => {
+      let out = await web.respond_stream(item, 200, plain, options(10, 0))?
+      (await Io.write(out, "12345"))?
+      let _ = await Channel.recv(peers.gate)?
+      let over = await Io.write(out, "678901")
+      (await Channel.send(peers.seen, over.err().unwrap_or("written")))?
+      (await Channel.send(peers.seen, (await Io.write(out, "6")).err().unwrap_or("written")))?
+      Ok(())
+    },
+    "/request" => {
+      await Channel.send(peers.arrived, 1)?
+      let read = await io.read_to_end(item.body, 100)
+      (await Channel.send(peers.seen, read.err().unwrap_or("complete")))?
+      Ok(())
+    },
+    "/refused" => {
+      let status = await web.respond_stream(item, 204, [], web.stream_options())
+      let header = await web.respond_stream(item, 200, [("content-length", "1")], web.stream_options())
+      let limit = await web.respond_stream(item, 200, [], options(5000000000, 0))
+      let idle = await web.respond_stream(item, 200, [], options(0, -1))
+      let mut all = ""
+      for r in [status, header, limit, idle] { all = all + r.err().unwrap_or("accepted") + "; " }
+      (await web.respond_whole(item, http.text(200, all)?))?
+      let twice = await web.respond_stream(item, 200, [], web.stream_options())
+      await Channel.send(peers.seen, twice.err().unwrap_or("accepted"))
+    },
+    _ => await web.respond_whole(item, http.StatusNotFound.empty()),
+  }
+}
+
+struct Target {
+  secure: Bool,
+  address: String,
+}
+
+async fn open(at: Target) -> Result[HttpClient, String] effects { Async, Network } {
+  if at.secure { await Https.connect("localhost", at.address) } else { await Http.connect(at.address) }
+}
+
+async fn get(at: Target, path: String, options: web.StreamOptions) -> Result[web.StreamResponse, String] effects { Async, Network } {
+  await web.send_stream(await open(at)?, http.get(path), options)
+}
+
+async fn whole(reply: web.StreamResponse) -> Result[String, String] effects { Async, Network } {
+  let data = await io.read_to_end(reply.body, 100000)?
+  Ok(reply.status.to_string() + " " + bytes.from_utf8(data)?)
+}
+
+// Everything up to a failure, and the failure.
+async fn until_error(body: TcpStream) -> String effects { Async, Network } {
+  let mut size = 0
+  loop {
+    match await Io.read(body, 65536) {
+      Ok(Some(data)) => { size += data.len() },
+      Ok(None) => return size.to_string() + " and the end",
+      Err(message) => return size.to_string() + " then " + message,
+    }
+  }
+}
+
+async fn transfers(at: Target, file: String) -> Result[Array[String], String] effects { Async, FileSystem, Network } {
+  let client = await open(at)?
+  let down = await web.send_stream(client, http.get("/file"), web.stream_options())?
+  let size = await measure(down.body)?
+  let source = await Fs.open_reader(file)?
+  // The finished connection takes the next request.
+  let up = await web.upload(client, "POST", "/upload", [("x-a", "1")], source, web.stream_options())?
+  let sent = await whole(up)?
+  let body = await web.start_upload(client, "PUT", "/echo", [], web.stream_options())?
+  (await Io.write(body, "by "))?
+  (await Io.write(body, [104, 97, 110, 100]))?
+  (await Io.close(body))?
+  let echoed = await web.finish_upload(body)?
+  let method = echoed.header("X-Method").unwrap_or("")
+  let text = await whole(echoed)?
+  let lines = await get(at, "/lines", web.stream_options())?
+  Ok([await Http.protocol(client)?, size.to_string(), down.header("content-type").unwrap_or(""), sent, method + " " + text, (await io.read_lines(lines.body, 10)?).to_string()])
+}
+
+async fn events(at: Target, peers: Peers) -> Result[Array[String], String] effects { Async, Network } {
+  let reply = await get(at, "/events", web.stream_options())?
+  let mut out = [reply.header("content-type").unwrap_or("")]
+  let mut source = web.event_source(reply.body)
+  loop {
+    match await web.next_event(source)? {
+      None => return Ok(out.push("end after " + source.last_event_id())),
+      Some((event, next)) => {
+        out = out.push(event.event + "/" + event.id + "/" + event.data.replace("\n", "|"))
+        source = next
+        (await Channel.send(peers.gate, 1))?
+      },
+    }
+  }
+}
+
+async fn failures(at: Target, peers: Peers) -> Result[Array[String], String] effects { Async, Clock, Network } {
+  let mut out: Array[String] = []
+  for path in ["/broken", "/dropped"] {
+    let reply = await get(at, path, web.stream_options())?
+    let first = await Io.read(reply.body, 100)?
+    (await Channel.send(peers.gate, 1))?
+    out = out.push(reply.status.to_string() + " " + first.unwrap_or([]).len().to_string() + " " + await until_error(reply.body) + ", " + (await Io.read(reply.body, 1)).err().unwrap_or("open"))
+  }
+  for path in ["/early", "/silent", "/missing", "/refused"] {
+    out = out.push(await whole(await get(at, path, web.stream_options())?)?)
+  }
+  out = out.push(await Channel.recv(peers.seen)?.unwrap_or(""))
+  let small = await get(at, "/file", options(100000, 0))?
+  out = out.push(await until_error(small.body))
+  let quiet = await get(at, "/quiet", options(0, 200))?
+  out = out.push(await until_error(quiet.body))
+  (await Channel.send(peers.gate, 1))?
+  let capped = await get(at, "/capped", web.stream_options())?
+  let _ = await Io.read(capped.body, 100)?
+  (await Channel.send(peers.gate, 1))?
+  out = out.push(await until_error(capped.body))
+  out = out.push(await Channel.recv(peers.seen)?.unwrap_or(""))
+  out = out.push(await Channel.recv(peers.seen)?.unwrap_or(""))
+  // A peer that stops reading: the server waits for the idle timeout and
+  // then resets what it began.
+  let slow = await get(at, "/slow", web.stream_options())?
+  out = out.push(await Channel.recv(peers.seen)?.unwrap_or(""))
+  out = out.push((await until_error(slow.body)).ends_with("interrupted").to_string())
+  // A cancelled read gives up the stream.
+  let held = await get(at, "/quiet", web.stream_options())?
+  let _ = await Io.read(held.body, 100)?
+  let timed = await Task.timeout(100, Io.read(held.body, 100))
+  out = out.push(timed.is_ok().to_string() + " " + (await Io.read(held.body, 1)).err().unwrap_or("open"))
+  (await Channel.send(peers.gate, 1))?
+  // An upload that ends early never looks complete. The server tells when
+  // the request is there: a reset can overtake one that is still queued.
+  let part = await web.start_upload(await open(at)?, "POST", "/request", [], web.stream_options())?
+  (await Io.write(part, "partial"))?
+  let _ = await Channel.recv(peers.arrived)?
+  (await web.abort_stream(part))?
+  out = out.push(await Channel.recv(peers.seen)?.unwrap_or(""))
+  out = out.push((await web.finish_upload(part)).err().unwrap_or("finished"))
+  let bounded = await web.start_upload(await open(at)?, "POST", "/request", [], options(4, 0))?
+  let _ = await Channel.recv(peers.arrived)?
+  out = out.push((await Io.write(bounded, "12345")).err().unwrap_or("written"))
+  out = out.push(await Channel.recv(peers.seen)?.unwrap_or(""))
+  Ok(out)
+}
+
+async fn reuse(at: Target) -> Result[Array[String], String] effects { Async, Clock, Network } {
+  let client = await open(at)?
+  let unread = await web.send_stream(client, http.get("/file"), web.stream_options())?
+  let _ = await Io.read(unread.body, 10)?
+  let direction = (await Io.write(unread.body, "x")).err().unwrap_or("written")
+  let raw = (await Tcp.recv(unread.body, 10)).err().unwrap_or("received")
+  (await Io.close(unread.body))?
+  (await Io.close(unread.body))?
+  (await Task.sleep(100))?
+  let next = match await web.send_stream(client, http.get("/lines"), web.stream_options()) {
+    Ok(reply) => reply.status.to_string(),
+    Err(_) => "connection closed",
+  }
+  let head = await web.send_stream(await open(at)?, http.Request { method: "HEAD", path: "/lines", headers: [], body: [] }, web.stream_options())?
+  Ok([direction, raw, next, await whole(head)?])
+}
+
+async fn begin(server: HttpServer) -> Result[TcpStream, String] effects { Async, Network } {
+  loop {
+    match await web.accept_stream(server)? {
+      None => (),
+      Some(item) => {
+        let out = await web.respond_stream(item, 200, [], web.stream_options())?
+        (await Io.write(out, "a"))?
+        return Ok(out)
+      },
+    }
+  }
+}
+
+// What the server still sends counts for Http.drain. This server receives
+// whole requests and streams only its answers.
+async fn draining(address: String) -> Result[Array[String], String] effects { Async, Network } {
+  let server = await Http.listen(address)?
+  let (got, began) = await Task.zip(get(Target { secure: false, address: address }, "/", web.stream_options()), begin(server))
+  let reply = got?
+  let out = began?
+  (await Http.shutdown(server))?
+  let early = await Http.drain(server, 50)?
+  (await Io.write(out, "b"))?
+  (await Io.close(out))?
+  let text = await whole(reply)?
+  let late = await Http.drain(server, 5000)?
+  (await Http.close(server))?
+  Ok([early.to_string(), text, late.to_string()])
+}
+
+async fn script(at: Target, server: HttpServer, peers: Peers, file: String) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Network } {
+  println(await transfers(at, file))
+  println(await events(at, peers))
+  println(await failures(at, peers))
+  println(await reuse(at))
+  println((await web.accept(server)).err())
+  await Http.close(server)
+}
+
+async fn run(at: Target, file: String) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Network } {
+  let peers = Peers { gate: await Channel.new[Int](1)?, arrived: await Channel.new[Int](1)?, seen: await Channel.new[String](4)? }
+  let server = if at.secure { await web.listen_stream_tls(at.address, web.stream_options())? } else { await web.listen_stream(at.address, web.stream_options())? }
+  let (_, done) = await Task.zip(
+    web.serve_stream(server, async fn(item: web.StreamIncoming) -> Result[Unit, String] effects { Async, FileSystem, Network } {
+      await handle(item, peers, file)
+    }, web.serve_options()),
+    script(at, server, peers, file),
+  )
+  done
+}
+
+async fn main() -> Unit effects { Async, Clock, Console, FileSystem, Network } {
+  let args = (await Cli.args()).unwrap_or([])
+  println(await run(Target { secure: false, address: args[0] }, args[2]))
+  println(await run(Target { secure: true, address: args[1] }, args[2]))
+  println(await draining(args[0]))
+}

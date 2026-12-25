@@ -1057,7 +1057,7 @@ fn variant_name(p: &Program<Function>, id: ir::AdtId, tag: usize) -> &[u8] {
 
 /// The display name of a record, then the storage index and name of each
 /// field, sorted by name.
-fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
+pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     let mut data = Vec::new();
     let full = adt.item.name.as_str();
     let name = full.rsplit("::").next().unwrap_or(full);

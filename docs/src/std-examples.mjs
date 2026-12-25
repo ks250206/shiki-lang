@@ -712,6 +712,22 @@ fn main() effects { Console } {
     output: `[0, 0.5, 1]`,
     runnable: true,
   }],
+  ffi: [{
+    title: 'C 関数の出力配列と状態コード（CLI 実行）',
+    titleEn: 'Output array and status of a C function (CLI only)',
+    code: `import std.ffi as ffi
+
+extern "C" fn forces(x: Array[F64], out: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+
+async fn main() -> Result[Unit, String] effects { Async, Unsafe, Console } {
+  let x = [1.5, -2.0]
+  let f = ffi.success(await forces(x, ffi.out(x.len()))?)?
+  println(f)
+  Ok(())
+}`,
+    output: null,
+    runnable: false,
+  }],
   integrate: [{
     title: '多項式のガウス求積',
     titleEn: 'Integrate a polynomial by Gaussian quadrature',
@@ -1391,6 +1407,24 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
   let addrs = (await net.dns_resolve("example.com", 443))?
   println(addrs)
   Ok(())
+}`,
+      output: null,
+      runnable: false,
+    },
+  ],
+  web: [
+    {
+      title: '応答を受け取りながらファイルに保存する（CLI 実行）',
+      titleEn: 'Save a response to a file while it arrives (CLI)',
+      code: `import std.http
+import std.io
+import std.web
+
+async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem, Network } {
+  let reply = await web.request_stream("127.0.0.1:8080", http.get("/big.bin"), web.stream_options())?
+  let file = await Fs.create_writer("copy.bin")?
+  println(await io.copy(reply.body, file, 67108864)?)
+  await Io.close(file)
 }`,
       output: null,
       runnable: false,

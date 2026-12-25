@@ -5,6 +5,7 @@ use crate::codec::Dialect;
 use crate::standard::{self, TextEncoding};
 use cap_std::fs::{Dir, File, Metadata, OpenOptions};
 use std::{
+    ffi::OsStr,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
@@ -140,6 +141,33 @@ fn inspect(dir: &Dir, path: &Path) -> std::io::Result<Metadata> {
     } else {
         dir.symlink_metadata(path)
     }
+}
+
+/// The metadata of a component of a path that may not pass through a symbolic
+/// link. `directory` tells whether the path needs a directory here.
+fn unlinked(dir: &Dir, name: &OsStr, directory: bool) -> std::io::Result<Metadata> {
+    let meta = dir.symlink_metadata(name)?;
+    if !directory || meta.is_dir() {
+        Ok(meta)
+    } else if meta.is_symlink() {
+        Err(ErrorKind::PermissionDenied.into())
+    } else {
+        Err(ErrorKind::NotADirectory.into())
+    }
+}
+
+/// Open the directory of the last component without passing through a link,
+/// like the native runtime (ADR 0381). Each directory is opened from the one
+/// before it, so a link that replaces one meanwhile cannot lead out of it.
+fn unlinked_parent(dir: &Dir, path: &Path) -> std::io::Result<Dir> {
+    let mut dir = dir.try_clone()?;
+    for part in path.parent().into_iter().flat_map(Path::components) {
+        if let Component::Normal(name) = part {
+            unlinked(&dir, name, true)?;
+            dir = dir.open_dir(name)?;
+        }
+    }
+    Ok(dir)
 }
 
 /// The directory in which the last component is looked up must exist.
@@ -756,6 +784,9 @@ impl Files {
         if matches!(name, "Fs.next_record" | "Fs.close_records") {
             return Records::call(name, &args[0], limit);
         }
+        if matches!(name, "Fs.read_at" | "Fs.seek" | "Fs.position") {
+            return super::io::random_access(name, args, limit.min(standard::BYTE_LIMIT));
+        }
         if matches!(name, "Fs.replace_text" | "Fs.replace_bytes") {
             let path = relative(text(&args[0]))?;
             let contents = if name == "Fs.replace_text" {
@@ -774,7 +805,9 @@ impl Files {
         let dir = match name {
             "Fs.lines" | "Fs.csv" | "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.exists"
             | "Fs.metadata" | "Fs.open_reader" => &self.read,
-            "Fs.remove" | "Fs.rename" | "Fs.append_text" | "Fs.append_writer" => &self.modify,
+            "Fs.remove" | "Fs.rename" | "Fs.append_text" | "Fs.append_writer" | "Fs.write_at" => {
+                &self.modify
+            }
             "Fs.create_dir" | "Fs.write_text" | "Fs.write_bytes" | "Fs.create_writer" => {
                 &self.create
             }
@@ -867,6 +900,24 @@ impl Files {
                     return Err("expected a regular file".into());
                 }
                 return Ok(super::io::Writer::handle(file, true, limit));
+            }
+            "Fs.write_at" => {
+                let data = standard::bytes(&args[2])?;
+                if data.len() > limit {
+                    return Err("byte limit exceeded".into());
+                }
+                let Some(leaf) = path.file_name() else {
+                    return Err("cannot modify the granted root".into());
+                };
+                let dir = unlinked_parent(dir, path)?;
+                if !unlinked(&dir, leaf, asks_directory(path))?.is_file() {
+                    return Err("expected a regular file".into());
+                }
+                let file = dir.open_with(leaf, OpenOptions::new().write(true))?;
+                if !file.metadata()?.is_file() {
+                    return Err("expected a regular file".into());
+                }
+                super::io::write_at(file, args[1].integer(), &data, limit)?;
             }
             "Fs.create_writer" => {
                 let file = create_file(dir, path)?;

@@ -1,0 +1,126 @@
+module main
+
+// What a TCP server refuses, and what ends its waits (#686). Arguments: a
+// granted address, one that only HTTP and `network` may use, one on every
+// interface without its clients, one that another process holds, one for a
+// single connection, and one whose clients come from another network.
+// A native program closes a socket after its last use, the interpreter at the
+// end of its scope. The calls of Tcp.close keep the peers open in both.
+async fn never() -> Result[TcpStream, String] effects { Async, Clock } {
+  await Task.sleep(30)?
+  Err("the timer won")
+}
+
+async fn close_later(l: TcpListener) -> Result[Unit, String] effects { Async, Clock, Network } {
+  await Task.sleep(30)?
+  await Tcp.close(l)
+}
+
+async fn policy(args: Array[String]) -> Result[Unit, String] effects { Async, Console, Network } {
+  println(format("{}", (await Tcp.listen(args[1])).err()))
+  println(format("{}", (await Tcp.listen(args[2])).err()))
+  println(format("{}", (await Tcp.listen("[::1]:0")).err()))
+  println(format("{}", (await Tcp.listen("localhost:0")).err()))
+  println(format("{}", (await Tcp.listen(args[3])).err()))
+  // A grant to listen does not permit a connection.
+  println(format("{}", (await Tcp.connect(args[0])).err()))
+  println((await Http.listen(args[0])).is_err())
+  Ok(())
+}
+
+// A wait that ends early leaves the listener open.
+async fn waits(l: TcpListener, address: String) -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  println(format("{}", (await Task.timeout(30, Tcp.accept(l))).err()))
+  let (winner, result) = await Task.select(Tcp.accept(l), never())
+  println(format("{} {}", winner, result.err()))
+  println(format("{}", (await Tcp.accept(l)).err()))
+  let (a, b) = await Task.zip(Tcp.accept(l), Tcp.connect(address))
+  let (a, b) = (a?, b?)
+  println(format("{}", await Tcp.read_exact(a, -1)))
+  println(format("{}", await Tcp.read_exact(a, 16777217)))
+  // The peer sends less than announced and waits, or leaves.
+  (await Tcp.write(b, [1, 2, 3]))?
+  println(format("{}", await Task.timeout(30, Tcp.read_exact(a, 8))))
+  println(format("{}", await Tcp.recv(a)))
+  (await Tcp.close(b))?
+  let (a, b) = await Task.zip(Tcp.accept(l), Tcp.connect(address))
+  let (a, b) = (a?, b?)
+  (await Tcp.write(b, [1, 2, 3]))?
+  (await Tcp.close(b))?
+  println(format("{}", await Tcp.read_exact(a, 8)))
+  println(format("{}", await Tcp.read_exact(a, 1)))
+  let (a, b) = await Task.zip(Tcp.accept(l), Tcp.connect(address))
+  let (a, b) = (a?, b?)
+  println(format("{}", await Tcp.read_exact(a, 1)))
+  println(format("{}", (await Tcp.close(b)).is_ok()))
+  // A close ends the waits of the other tasks.
+  let (left, right, closed) = await Task.zip(Tcp.accept(l), Tcp.accept(l), close_later(l))
+  println(format("{} {} {}", left.err(), right.err(), closed))
+  Ok(())
+}
+
+async fn limits(one: String, foreign: String) -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let l = await Tcp.listen(one)?
+  let (a, _) = await Task.zip(Tcp.accept(l), Tcp.connect(one))
+  let a = a?
+  println(format("{}", (await Tcp.accept(l)).err()))
+  (await Tcp.close(a))?
+  let (b, _) = await Task.zip(Tcp.accept(l), Tcp.connect(one))
+  println(b.is_ok())
+  let f = await Tcp.listen(foreign)?
+  let c = await Tcp.connect(foreign)?
+  println(format("{}", (await Task.timeout(50, Tcp.accept(f))).err()))
+  println((await Tcp.read_exact(c, 1)).is_err())
+  let mut open = [await Tcp.listen("127.0.0.1:0")?]
+  loop {
+    match await Tcp.listen("127.0.0.1:0") {
+      Ok(next) => { open = open.push(next) },
+      Err(e) => {
+        println(format("{} {}", open.len(), e))
+        break
+      },
+    }
+  }
+  (await Tcp.close(open[0]))?
+  println((await Tcp.listen("127.0.0.1:0")).is_ok())
+  (await Tcp.close(l))?
+  await Tcp.close(f)
+}
+
+// Neither closes what it opened.
+async fn abandoned(address: String) -> Result[Unit, String] effects { Async, Network } {
+  let l = await Tcp.listen(address)?
+  let _ = await Tcp.accept(l)?
+  Ok(())
+}
+
+async fn cut(address: String) -> Result[Array[Int], String] effects { Async, Network } {
+  let l = await Tcp.listen(address)?
+  let (a, b) = await Task.zip(Tcp.accept(l), Tcp.connect(address))
+  let (a, b) = (a?, b?)
+  (await Tcp.write(b, [1]))?
+  let read = await Tcp.read_exact(a, 2)
+  (await Tcp.close(b))?
+  read
+}
+
+// More rounds than a process may have open files on most systems. A listener
+// that stays open keeps its address and its place among the 16.
+async fn rounds(address: String) -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let mut wrong = 0
+  for _ in 0..<300 {
+    if (await Task.timeout(1, abandoned(address))) != Err("timeout") { wrong += 1 }
+    if (await Task.timeout(3, cut(address))) != Err("timeout") { wrong += 1 }
+  }
+  println(format("wrong {}", wrong))
+  let l = await Tcp.listen(address)?
+  await Tcp.close(l)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let args = await Cli.args()?
+  (await policy(args))?
+  (await waits(await Tcp.listen(args[4])?, args[4]))?
+  (await limits(args[5], args[6]))?
+  await rounds(args[4])
+}

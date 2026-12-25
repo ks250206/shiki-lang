@@ -78,6 +78,7 @@ export default defineConfig({
             'guide/serial',
             'guide/concurrency',
             'guide/http-server',
+            'guide/http-streaming',
             'guide/web-apps',
             'guide/websocket',
             'guide/email',

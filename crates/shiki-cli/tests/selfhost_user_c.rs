@@ -2,6 +2,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "selfhost_link/capture.rs"]
 mod capture;
+#[path = "selfhost_user_c/outputs.rs"]
+mod outputs;
 #[path = "selfhost/stage1.rs"]
 mod stage1;
 use serde_json::Value;
@@ -112,7 +114,9 @@ fn balanced(cmd: &mut Command) -> Vec<u8> {
     let output = cmd.env("SHIKI_NATIVE_COUNTS", "1").output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let counts = String::from_utf8(output.stderr).unwrap();
-    let (alloc, free) = counts.lines().next().unwrap().split_once(' ').unwrap();
+    // A task runtime prints its own counts first.
+    let line = counts.lines().find(|l| l.starts_with("alloc_count="));
+    let (alloc, free) = line.unwrap().split_once(' ').unwrap();
     assert_eq!(
         alloc.strip_prefix("alloc_count="),
         free.strip_prefix("free_count="),
@@ -302,7 +306,11 @@ fn declarations_and_calls_match_seed_diagnostics() {
         ("-> Int", "-> U64", "SHK-T011"),
         ("-> Int", "-> Unit", "SHK-T011"),
         ("-> Int", "-> Array[Int]", "SHK-T011"),
-        ("x: Int", "x: Int, y: Int, z: Int", "SHK-T011"),
+        (
+            "x: Int",
+            "a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int",
+            "SHK-T011",
+        ),
         ("\"C\"", "\"stdcall\"", "SHK-P001"),
         ("x: Int", "x: Int, ...", "SHK-P001"),
         ("x: Int", "(a,b): Int", "SHK-P001"),

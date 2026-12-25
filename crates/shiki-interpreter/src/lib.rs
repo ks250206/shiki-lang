@@ -6,8 +6,10 @@ mod array;
 mod autodiff;
 mod basics;
 mod bulk;
+pub mod c_import;
 mod check;
 mod task_lowering;
+pub use c_import::is_c_import;
 pub use task_lowering::prepare_host;
 /// Operations bound by a task handler, in callback argument order.
 pub fn host_operations(name: &str) -> Option<&'static [&'static str]> {
@@ -22,7 +24,8 @@ mod cursor;
 mod eval;
 mod extra_std;
 pub use extra_std::{
-    EXTRA_STANDARD_MODULES, all_standard_modules, standard_module, with_standard_module,
+    EXTRA_STANDARD_MODULES, all_standard_modules, standard_extension, standard_module,
+    with_standard_module,
 };
 
 /// The Stage 0 adapter wraps a trace in an identity block with a fresh
@@ -99,9 +102,9 @@ mod types;
 mod uniqueness;
 pub use uniqueness::{CopyNote, CopyReason};
 
-pub use check::{Checked, Hole, handler_shape, inspect, worker_body};
+pub use check::{Checked, Hole, handler_shape, worker_body};
 pub use method_checks::explain_map_loops;
-pub use parallel_check::{check, collect_diagnostics, diagnostics};
+pub use parallel_check::{check, collect_diagnostics, diagnostics, inspect};
 pub use types::{Markers, Ty, display_name};
 mod graph;
 mod linear;

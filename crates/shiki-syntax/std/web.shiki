@@ -3,6 +3,7 @@ module std.web
 import std.bytes
 import std.compress
 import std.http
+import std.io
 import std.url
 
 pub struct Incoming {
@@ -256,6 +257,335 @@ pub async fn serve_until_signal(server: HttpServer, handle: async fn(http.Reques
   let stopped = await Atomic.new(0)?
   (await Signal.listen())?
   let (_, outcome) = await Task.select(serving(server, handle, options, stopped), stopping(server, grace_ms, stopped))
+  let closed = await Http.close(server)
+  let number = await Atomic.load(stopped)?
+  let failure = outcome?
+  closed?
+  match failure {
+    Some(message) => Err(message),
+    None => Ok(if number == 2 { Some("interrupt") } else if number == 15 { Some("terminate") } else { None }),
+  }
+}
+
+// ---- streamed bodies and server-sent events (ADR 0383) ----
+
+// The transport of the functions below. The interpreter and Native Core put
+// their HTTP host in place of these bodies, which are what is left on a
+// target without one.
+fn unavailable() -> String { "streaming HTTP is not available on this target" }
+
+async fn native_stream_send(client: HttpClient, method: String, path: String, headers: Array[(String, String)], body: Array[Int], limit: Int, idle_ms: Int) -> Result[(Int, Array[(String, String)], TcpStream), String] effects { Async, Network } { Err(unavailable()) }
+
+async fn native_stream_start(client: HttpClient, method: String, path: String, headers: Array[(String, String)], limit: Int, idle_ms: Int) -> Result[TcpStream, String] effects { Async, Network } { Err(unavailable()) }
+
+async fn native_stream_finish(body: TcpStream) -> Result[(Int, Array[(String, String)], TcpStream), String] effects { Async, Network } { Err(unavailable()) }
+
+async fn native_stream_listen(address: String, limit: Int, idle_ms: Int) -> Result[HttpServer, String] effects { Async, Network } { Err(unavailable()) }
+
+async fn native_stream_listen_tls(address: String, limit: Int, idle_ms: Int) -> Result[HttpServer, String] effects { Async, Network } { Err(unavailable()) }
+
+async fn native_stream_accept(server: HttpServer) -> Result[Option[(HttpExchange, String, String, Array[(String, String)], TcpStream)], String] effects { Async, Network } { Err(unavailable()) }
+
+async fn native_stream_respond(exchange: HttpExchange, status: Int, headers: Array[(String, String)], limit: Int, idle_ms: Int) -> Result[TcpStream, String] effects { Async, Network } { Err(unavailable()) }
+
+async fn native_stream_end(exchange: HttpExchange, complete: Int) -> Result[Unit, String] effects { Async, Network } { Err(unavailable()) }
+
+async fn native_stream_abort(body: TcpStream) -> Result[Unit, String] effects { Async, Network } { Err(unavailable()) }
+
+// The bounds of one streamed body. limit is its size in bytes and idle_ms the
+// longest wait for one step of it: for the next bytes to arrive, or for the
+// peer to take more. 0 stands for the policy's stream_limit and
+// idle_timeout_ms, which are also the largest values.
+pub struct StreamOptions {
+  pub limit: Int = 0,
+  pub idle_ms: Int = 0,
+}
+
+pub fn stream_options() -> StreamOptions {
+  StreamOptions { .. }
+}
+
+// A response whose body is still arriving. Read it with `Io` or std.io until
+// None. Io.close, or dropping it, gives up the rest: that ends the connection
+// of HTTP/1.1, and only this stream of HTTP/2.
+pub struct StreamResponse {
+  pub status: Int,
+  pub headers: Array[(String, String)],
+  pub body: TcpStream,
+}
+
+impl StreamResponse {
+  pub fn header(self: Self, name: String) -> Option[String] { http.header(self.headers, name) }
+}
+
+// Send a request and return as soon as the status and headers of its
+// response are here.
+pub async fn send_stream(client: HttpClient, req: http.Request, options: StreamOptions) -> Result[StreamResponse, String] effects { Async, Network } {
+  let (status, headers, body) = await native_stream_send(client, req.method, req.path, req.headers, req.body, options.limit, options.idle_ms)?
+  Ok(StreamResponse { status: status, headers: headers, body: body })
+}
+
+pub async fn request_stream(address: String, req: http.Request, options: StreamOptions) -> Result[StreamResponse, String] effects { Async, Network } {
+  await send_stream(await Http.connect(address)?, req, options)
+}
+
+pub async fn https_stream(name: String, address: String, req: http.Request, options: StreamOptions) -> Result[StreamResponse, String] effects { Async, Network } {
+  await send_stream(await Https.connect(name, address)?, req, options)
+}
+
+// Send the head of a request and return the writer of its body. finish_upload
+// ends the body and waits for the response. A writer that is dropped before
+// that resets the request. A GET or HEAD request cannot stream a body.
+// The response can be read only after finish_upload. A server that sends a
+// large one while the upload still runs waits, and so does the upload once the
+// server no longer reads.
+pub async fn start_upload(client: HttpClient, method: String, path: String, headers: Array[(String, String)], options: StreamOptions) -> Result[TcpStream, String] effects { Async, Network } {
+  await native_stream_start(client, method, path, headers, options.limit, options.idle_ms)
+}
+
+pub async fn finish_upload(body: TcpStream) -> Result[StreamResponse, String] effects { Async, Network } {
+  let (status, headers, rest) = await native_stream_finish(body)?
+  Ok(StreamResponse { status: status, headers: headers, body: rest })
+}
+
+// Send everything `source` holds as the body of a request. A source that
+// fails resets the request. A server may answer without reading the rest;
+// that answer is returned if it still arrives.
+pub async fn upload[R: Reader](client: HttpClient, method: String, path: String, headers: Array[(String, String)], source: R, options: StreamOptions) -> Result[StreamResponse, String] effects { Async, Network } {
+  let body = await start_upload(client, method, path, headers, options)?
+  loop {
+    match await Io.read(source, 16384) {
+      Ok(Some(data)) => match await Io.write(body, data) {
+        Ok(()) => (),
+        Err(message) => return match await finish_upload(body) {
+          Ok(reply) => Ok(reply),
+          Err(_) => Err(message),
+        },
+      },
+      Ok(None) => return await finish_upload(body),
+      Err(message) => {
+        await native_stream_abort(body)?
+        return Err(message)
+      }
+    }
+  }
+}
+
+// Give up a streamed body at once, in either direction and also while another
+// task uses it. An unfinished message is reset, so its receiver never takes
+// it for a complete one.
+pub async fn abort_stream(body: TcpStream) -> Result[Unit, String] effects { Async, Network } {
+  await native_stream_abort(body)
+}
+
+// A server that hands out each request when its headers are here. Accept from
+// it with accept_stream or the serve_stream functions.
+pub async fn listen_stream(address: String, options: StreamOptions) -> Result[HttpServer, String] effects { Async, Network } {
+  await native_stream_listen(address, options.limit, options.idle_ms)
+}
+
+pub async fn listen_stream_tls(address: String, options: StreamOptions) -> Result[HttpServer, String] effects { Async, Network } {
+  await native_stream_listen_tls(address, options.limit, options.idle_ms)
+}
+
+pub struct StreamIncoming {
+  pub exchange: HttpExchange,
+  pub method: String,
+  pub path: String,
+  pub headers: Array[(String, String)],
+  pub body: TcpStream,
+}
+
+impl StreamIncoming {
+  pub fn header(self: Self, name: String) -> Option[String] { http.header(self.headers, name) }
+}
+
+// The next request, or None after a second without one. A server from
+// Http.listen works as well: its requests are complete already, and only the
+// responses are streamed.
+pub async fn accept_stream(server: HttpServer) -> Result[Option[StreamIncoming], String] effects { Async, Network } {
+  match await native_stream_accept(server)? {
+    None => Ok(None),
+    Some(parts) => {
+      let (exchange, method, path, headers, body) = parts
+      Ok(Some(StreamIncoming { exchange: exchange, method: method, path: path, headers: headers, body: body }))
+    },
+  }
+}
+
+// The whole request, for a handler that needs no streaming.
+pub async fn read_request(item: StreamIncoming, limit: Int) -> Result[http.Request, String] effects { Async, Network } {
+  let body = await io.read_to_end(item.body, limit)?
+  Ok(http.Request { method: item.method, path: item.path, headers: item.headers, body: body })
+}
+
+// Send the status and headers now and return the writer of the body. Io.close
+// completes the response, and nothing else does. A writer that is dropped
+// before that resets it, also while `item` is still in use: the status has
+// left, so a later failure cannot become a 500.
+pub async fn respond_stream(item: StreamIncoming, status: Int, headers: Array[(String, String)], options: StreamOptions) -> Result[TcpStream, String] effects { Async, Network } {
+  await native_stream_respond(item.exchange, status, headers, options.limit, options.idle_ms)
+}
+
+// Answer with a complete response.
+pub async fn respond_whole(item: StreamIncoming, reply: http.Response) -> Result[Unit, String] effects { Async, Network } {
+  await Http.respond(item.exchange, reply.status, reply.headers, reply.body)
+}
+
+// Answer with server-sent events. Write them with send_event.
+pub async fn respond_events(item: StreamIncoming, options: StreamOptions) -> Result[TcpStream, String] effects { Async, Network } {
+  await respond_stream(item, 200, [("content-type", "text/event-stream"), ("cache-control", "no-cache")], options)
+}
+
+pub async fn send_event(body: TcpStream, item: http.ServerEvent) -> Result[Unit, String] effects { Async, Network } {
+  let text = http.format_event(item)?
+  // One write takes 64 KiB. A character has at most four bytes.
+  let mut rest = text
+  while rest.byte_len() > 65536 {
+    await Io.write(body, rest.substring(0, 16384).unwrap_or(""))?
+    rest = rest.substring(16384, rest.len()).unwrap_or("")
+  }
+  (await Io.write(body, rest))?
+  await Io.flush(body)
+}
+
+// The events of a response, read one at a time.
+pub struct EventSource {
+  pub body: TcpStream,
+  parser: http.EventParser,
+  ready: Array[http.ServerEvent],
+  at: Int,
+  last: String,
+}
+
+// Events of up to 64 KiB. event_source_limit takes another bound.
+pub fn event_source(body: TcpStream) -> EventSource {
+  event_source_limit(body, 65536)
+}
+
+pub fn event_source_limit(body: TcpStream, limit: Int) -> EventSource {
+  EventSource { body: body, parser: http.event_parser(limit), ready: [], at: 0, last: "" }
+}
+
+impl EventSource {
+  // The value for a Last-Event-ID header when the stream is opened again: the
+  // id in force at the event that next_event returned last. Events that have
+  // arrived but were not returned yet do not count, so none is skipped.
+  pub fn last_event_id(self: Self) -> String { self.last }
+}
+
+// The next event as soon as it is complete, and the source for the one after
+// it. None is the end of the response.
+pub async fn next_event(source: EventSource) -> Result[Option[(http.ServerEvent, EventSource)], String] effects { Async, Network } {
+  let mut now = source
+  while now.at >= now.ready.len() {
+    match await Io.read(now.body, 4096)? {
+      None => return Ok(None),
+      Some(chunk) => {
+        let (parser, ready) = http.parse_events(now.parser, chunk)?
+        now = EventSource { body: now.body, parser: parser, ready: ready, at: 0, last: now.last }
+      },
+    }
+  }
+  let item = now.ready[now.at]
+  Ok(Some((item, EventSource { at: now.at + 1, last: item.id, ..now })))
+}
+
+// The end of a handler. A response that is still open is reset, and a request
+// without one is answered with 500. A handler that returns Ok and left its
+// response unfinished has failed as well, unless it called abort_stream.
+async fn conclude(item: StreamIncoming, outcome: Result[Unit, String]) -> Option[String] effects { Async, Network } {
+  let ended = await native_stream_end(item.exchange, if outcome.is_ok() { 1 } else { 0 })
+  match outcome {
+    Err(message) => Some(message),
+    Ok(()) => match ended {
+      Ok(()) => None,
+      Err(message) => Some(message),
+    },
+  }
+}
+
+// `lane` and `lanes` for streamed requests.
+async fn stream_lane(server: HttpServer, handle: async fn(StreamIncoming) -> Result[Unit, String] effects { Async | e }, count: Int, claimed: Atomic[Int], stopped: Atomic[Int]) -> Result[Option[String], String] effects { Async, Network | e } {
+  let mut first: Option[String] = None
+  while true {
+    if count > 0 {
+      let slot = await Atomic.fetch_add(claimed, 1)?
+      if slot >= count {
+        return Ok(first)
+      }
+    }
+    let mut served = false
+    while !served {
+      match await accept_stream(server) {
+        Ok(Some(item)) => {
+          let outcome = await handle(item)
+          let failure = await conclude(item, outcome)
+          if first.is_none() { first = failure }
+          served = true
+        },
+        Ok(None) => (),
+        Err(message) => {
+          if await Atomic.load(stopped)? != 0 {
+            return Ok(first)
+          }
+          return Err(message)
+        },
+      }
+    }
+  }
+  Ok(first)
+}
+
+async fn stream_lanes(server: HttpServer, handle: async fn(StreamIncoming) -> Result[Unit, String] effects { Async | e }, count: Int, claimed: Atomic[Int], stopped: Atomic[Int], n: Int) -> Result[Option[String], String] effects { Async, Network | e } {
+  if n <= 1 || await Http.worker_limit(server)? < 2 {
+    return await stream_lane(server, handle, count, claimed, stopped)
+  }
+  let half = n / 2
+  let both = await Task.join(stream_lanes(server, handle, count, claimed, stopped, half), stream_lanes(server, handle, count, claimed, stopped, n - half))
+  let mut first: Option[String] = None
+  for result in both {
+    let found = result?
+    if first.is_none() { first = found }
+  }
+  Ok(first)
+}
+
+async fn stream_serving(server: HttpServer, handle: async fn(StreamIncoming) -> Result[Unit, String] effects { Async | e }, options: ServeOptions, stopped: Atomic[Int]) -> Result[Option[String], String] effects { Async, Network | e } {
+  let claimed = await Atomic.new(0)?
+  let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
+  (await Http.while_open(server, stream_lanes(server, handle, options.count, claimed, stopped, n)))?
+}
+
+// serve_concurrent for handlers that read and answer the request themselves.
+// A handler completes a streamed response with Io.close. One that returns
+// before that resets it.
+pub async fn serve_stream(server: HttpServer, handle: async fn(StreamIncoming) -> Result[Unit, String] effects { Async | e }, options: ServeOptions) -> Result[Unit, String] effects { Async, Network | e } {
+  if options.count < 0 || options.limit < 1 || options.limit > 32 {
+    return Err("invalid serve options: count must be >= 0 and limit in 1..32")
+  }
+  let stopped = await Atomic.new(0)?
+  match await stream_serving(server, handle, options, stopped)? {
+    Some(message) => Err(message),
+    None => Ok(()),
+  }
+}
+
+// serve_until_signal for the same handlers. A streamed response counts as
+// unanswered until its last byte has left, so the grace period covers it.
+pub async fn serve_stream_until_signal(server: HttpServer, handle: async fn(StreamIncoming) -> Result[Unit, String] effects { Async | e }, options: ServeOptions, grace_ms: Int) -> Result[Option[String], String] effects { Async, Clock, Network, Process | e } {
+  defer {
+    let _ = await Http.close(server)
+  }
+  if grace_ms < 0 || grace_ms > 600000 {
+    return Err("grace_ms must be in 0..600000")
+  }
+  if options.count < 0 || options.limit < 1 || options.limit > 32 {
+    return Err("invalid serve options: count must be >= 0 and limit in 1..32")
+  }
+  let stopped = await Atomic.new(0)?
+  (await Signal.listen())?
+  let (_, outcome) = await Task.select(stream_serving(server, handle, options, stopped), stopping(server, grace_ms, stopped))
   let closed = await Http.close(server)
   let number = await Atomic.load(stopped)?
   let failure = outcome?

@@ -1,0 +1,20 @@
+import std.ffi as ffi
+
+extern "C" fn forces(x: Array[F64], out: ffi.Out[F64]) -> (ffi.CInt, Array[F64]) effects { Unsafe }
+
+// Holds the arrays of finished calls across a suspension that the deadline ends.
+async fn relax(x: Array[F64]) -> Result[Array[F64], String] effects { Async, Unsafe, Clock } {
+  let first = ffi.success(await forces(x, ffi.out(x.len()))?)?
+  let second = await forces(first, ffi.out(x.len()))?
+  await Task.sleep(5000)?
+  ffi.success(second)
+}
+
+fn total(x: Array[F64]) -> F64 { x.iter().fold(0.0, fn(a, b) { a + b }) }
+
+async fn main() effects { Async, Unsafe, Clock, Console } {
+  let x = Array.filled(3000, 0.5)
+  println((await Task.timeout(5, relax(x))).map(fn(r) { r.map(fn(f) { f.len() }) }))
+  println(total(x))
+  println(ffi.success((await forces(x, ffi.out(3000))).unwrap_or((ffi.int(1), []))).map(fn(f) { total(f) }))
+}

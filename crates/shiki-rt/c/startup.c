@@ -84,6 +84,7 @@ static SHIKI_TLS U callers[DEPTH], ticks;
 static U timeout_ms, entry;
 static clock_t started;
 U shiki_rt_poll(Context *);
+#define NO_FRAME UINT32_MAX // a poll that enters no function
 static int json, trace, full;
 static SHIKI_TLS int failed;
 static const char *str(U offset) { return (const char *)&table + offset; }
@@ -260,9 +261,11 @@ static void emit_failure(void) {
     free(pending.message);
 }
 
+static U poll_call(Context *, U);
+
 U shiki_rt_enter(Context *ctx, U id) {
     if (!ctx->depth) entry = id;
-    if (shiki_rt_poll(ctx)) return 1;
+    if (poll_call(ctx, id)) return 1;
     if (ctx->depth == DEPTH && !strcmp(str(table.rows[id].name), "<closure>"))
         return fail(ctx->user, DEPTH, ctx->frame, &table.rows[ctx->frame], "SHK-R005", "call depth limit exceeded", 25);
     if (ctx->depth) callers[ctx->depth - 1] = ctx->frame;
@@ -280,10 +283,19 @@ static U interrupted(Context *ctx, const char *text) {
     return fail(ctx->user, 1, entry, &table.rows[entry], "SHK-R009", text, strlen(text));
 }
 
-U shiki_rt_poll(Context *ctx) {
+// A helper of std.ffi is no cancellation point. It sits between a C call that
+// created an object and the `defer` that releases it (ADR 0375).
+#ifdef SHIKI_TASKS
+static int bridges_c(U callee) {
+    return callee != NO_FRAME && !strncmp(str(table.rows[callee].name), "std.ffi.", 8);
+}
+#endif
+
+static U poll_call(Context *ctx, U callee) {
     if (ctx->cancel && requested(ctx->cancel)) return interrupted(ctx, "cancelled");
 #ifdef SHIKI_TASKS
-    if (task_cancel && !task_resuming && !failed && consume(task_cancel)) {
+    if (task_cancel && !task_resuming && !failed && requested(task_cancel) &&
+        !bridges_c(callee) && consume(task_cancel)) {
         task_stopped = 1;
         return interrupted(ctx, "task cancelled");
     }
@@ -296,6 +308,8 @@ U shiki_rt_poll(Context *ctx) {
     }
     return 0;
 }
+
+U shiki_rt_poll(Context *ctx) { return poll_call(ctx, NO_FRAME); }
 
 void shiki_rt_leave(Context *ctx, U previous) {
     --ctx->depth;

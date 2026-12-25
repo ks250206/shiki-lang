@@ -152,13 +152,13 @@ function webIntrinsic(ctx, name, args, span, spec) {
       return binary(a, {add:"+", sub:"-", mul:"*", div:"/", rem:"%"}[op], b, 0, span);
     case "char.code": return BigInt(a.codePointAt(0));
     case "char.from": return String.fromCodePoint(Number(a));
-    case "str.byte": return BigInt(new TextEncoder().encode(a)[Number(b)]);
+    case "str.byte": return BigInt(utf8Bytes(a)[Number(b)]);
     case "str.bytes": case "str.from_bytes": {
-      const bytes = b === undefined ? Uint8Array.from(a, Number) : new TextEncoder().encode(a).subarray(Number(b), Number(c));
+      const bytes = b === undefined ? Uint8Array.from(a, Number) : utf8Bytes(a).subarray(Number(b), Number(c));
       return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     }
-    case "str.upper": return a.toUpperCase();
-    case "str.lower": return a.toLowerCase();
+    case "str.upper": return mapCase(a, "to_upper", span);
+    case "str.lower": return mapCase(a, "to_lower", span);
     default:
       if (group === "char") return charMethod(a, op, args.slice(1), span);
       if (group === "f64") return method(ctx, a, op, args.slice(1), 0, span);

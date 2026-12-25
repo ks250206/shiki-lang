@@ -229,6 +229,9 @@ enum Op {
     CheckV(u32, u32, Span),
     StoreV(u32, u32, Slot, bool, Span),
     PushV(u32, Slot, bool, Span),
+    /// Whether an array can hold the value: the depth check of `PushV`, for
+    /// an item pushed only after later arguments (`xs.push(a).push(b)`).
+    CheckItem(u32, Span),
     /// A field: copied, moved out of a moved record (`into_field`) or
     /// taken at its last use (`take_field`, ADR 0228).
     Field(Slot, u32, u32, Access),
@@ -726,6 +729,9 @@ fn value_op(
             let item = get(w, a, v, s, take);
             v[d as usize].grow_in_place("push", item, span)?;
         }
+        CheckItem(s, span) => {
+            Value::depth(std::iter::once(&v[s as usize]), span)?;
+        }
         LoadField(d, s, i, f, span) => {
             let Value::Array(xs, _) = &v[s as usize] else {
                 unreachable!("typed array")
@@ -984,11 +990,10 @@ fn execute_ops_from(
             }
             View(..) | MapGet(..) | MapInsert(..) | CopyV(..) | TakeV(..) | ReleaseV(..)
             | LenV(..) | LoadV(..) | LoadField(..) | CheckV(..) | StoreV(..) | PushV(..)
-            | Field(..) | SetField(..) | CheckPlace(..) | ReadPlace(..) | WritePlace(..)
-            | PushPlace(..) | Make(..) | TagIs(..) | Payload(..) | EqV(..) | StrAdd(..)
-            | StrGetUnwrap(..) | CharToStr(..) | StrLen(..) | CoreSeq(..) | CoreXid(..) => {
-                value_op(op, w, a, v, t)?
-            }
+            | CheckItem(..) | Field(..) | SetField(..) | CheckPlace(..) | ReadPlace(..)
+            | WritePlace(..) | PushPlace(..) | Make(..) | TagIs(..) | Payload(..) | EqV(..)
+            | StrAdd(..) | StrGetUnwrap(..) | CharToStr(..) | StrLen(..) | CoreSeq(..)
+            | CoreXid(..) => value_op(op, w, a, v, t)?,
             StrNextChar(c_reg, off_reg, s_reg, exit) => {
                 let Value::Lit(Literal::String(ref text)) = v[s_reg as usize] else {
                     unreachable!("typed String")
@@ -3071,41 +3076,14 @@ impl<'e> Compiler<'e> {
                 let d = self.lookup(n)?;
                 self.writable(d)?;
                 let item = self.expr(&args[0])?;
-                if let Val(id) = d.ty {
-                    let Shape::List(t) = self.shapes[id as usize] else {
-                        return self.type_reject();
-                    };
-                    if self.join(t, item.ty) != Some(t) {
-                        return self.type_reject();
-                    }
-                    let slot = self.slot(item)?;
-                    let take = self.temp(item);
-                    self.emit(Op::PushV(d.id as u32, slot, take, rhs.span));
-                    return Some(());
-                }
-                let Scalar(item_k) = item.ty else {
-                    return self.type_reject();
-                };
-                match d.ty {
-                    Array(k) if k == item_k => {}
-                    EmptyArray => {
-                        let new_ty = Array(item_k);
-                        if let Some((_, reg)) = self
-                            .captures
-                            .iter_mut()
-                            .find(|(_, r)| r.id == d.id && r.ty == EmptyArray)
-                        {
-                            reg.ty = new_ty;
-                        }
-                        for (_, r) in &mut self.locals {
-                            if r.id == d.id && r.ty == EmptyArray {
-                                r.ty = new_ty;
-                            }
-                        }
-                    }
-                    _ => return self.type_reject(),
-                }
-                self.emit(Op::Push(d.id, item.id));
+                self.push_item(n, item, rhs.span)?;
+            }
+            Statement::Assign(n, path, op, rhs)
+                if op == "="
+                    && path.is_empty()
+                    && let Some(items) = self.push_chain(n, rhs) =>
+            {
+                self.push_items(n, &items)?;
             }
             Statement::Assign(n, path, op, rhs) => {
                 if let Some((root, rest)) = self.place_root(n, path)? {
@@ -3146,6 +3124,91 @@ impl<'e> Compiler<'e> {
             Statement::Discard(e) => self.statement_expr(e)?,
             _ => return None,
         }
+        Some(())
+    }
+    /// The pushed items of `n.push(a).push(b)..`, each with its call, when
+    /// there are two or more and none of them can assign a local (#689).
+    fn push_chain(&self, n: &Name, rhs: &'e Expr) -> Option<Vec<(&'e Expr, &'e Expr)>> {
+        let mut items = vec![];
+        let mut call = rhs;
+        while let ExprKind::Method(base, method, args) = &call.kind {
+            let [item] = &args[..] else { return None };
+            if method.text != "push" || !super::cannot_assign(item) || self.rewritten(call) {
+                return None;
+            }
+            items.push((item, call));
+            call = base;
+        }
+        if items.len() < 2 || !matches!(&call.kind, ExprKind::Var(v) if v.text == n.text) {
+            return None;
+        }
+        items.reverse();
+        Some(items)
+    }
+    /// `n = n.push(a).push(b)..`: every item is evaluated and checked in
+    /// source order while `n` keeps its old value, which later items can
+    /// read; then all are appended to its own storage. No push can trap, so
+    /// a trap in an item leaves `n` unchanged (#689).
+    fn push_items(&mut self, n: &'e Name, items: &[(&'e Expr, &'e Expr)]) -> Option<()> {
+        let d = self.lookup(n)?;
+        self.writable(d)?;
+        let mark = self.pending.len();
+        // The move analysis sees the last read of the old value in the
+        // items: keep that value, and the items already evaluated.
+        self.hold(d);
+        let mut regs = Vec::with_capacity(items.len());
+        for (item, call) in items {
+            let r = self.expr(item)?;
+            if matches!(r.ty, Val(_)) {
+                self.emit(Op::CheckItem(r.id as u32, call.span));
+            }
+            self.hold(r);
+            regs.push((r, call.span));
+        }
+        self.pending.truncate(mark);
+        for (r, span) in regs {
+            self.push_item(n, r, span)?;
+        }
+        Some(())
+    }
+    /// Append register `item` to the array variable `n`.
+    fn push_item(&mut self, n: &'e Name, item: Reg, span: Span) -> Option<()> {
+        let d = self.lookup(n)?;
+        if let Val(id) = d.ty {
+            let Shape::List(t) = self.shapes[id as usize] else {
+                return self.type_reject();
+            };
+            if self.join(t, item.ty) != Some(t) {
+                return self.type_reject();
+            }
+            let slot = self.slot(item)?;
+            let take = self.temp(item);
+            self.emit(Op::PushV(d.id as u32, slot, take, span));
+            return Some(());
+        }
+        let Scalar(item_k) = item.ty else {
+            return self.type_reject();
+        };
+        match d.ty {
+            Array(k) if k == item_k => {}
+            EmptyArray => {
+                let new_ty = Array(item_k);
+                if let Some((_, reg)) = self
+                    .captures
+                    .iter_mut()
+                    .find(|(_, r)| r.id == d.id && r.ty == EmptyArray)
+                {
+                    reg.ty = new_ty;
+                }
+                for (_, r) in &mut self.locals {
+                    if r.id == d.id && r.ty == EmptyArray {
+                        r.ty = new_ty;
+                    }
+                }
+            }
+            _ => return self.type_reject(),
+        }
+        self.emit(Op::Push(d.id, item.id));
         Some(())
     }
     /// The value register an assignment to `n` with `path` writes, and
@@ -7061,5 +7124,73 @@ fn main() -> Result[Unit, String] {
             assert_eq!(compiled.1, evaluated.1, "{body}");
             assert_eq!((compiled.2, evaluated.2), (1, 0), "{body}");
         }
+    }
+
+    /// The output or trap of a loop, compiled and by the evaluator.
+    fn compiled_and_interpreted(before: &str, body: &str, after: &str) {
+        let run = |rejected: &str| {
+            TEMPLATES.with(|c| c.set(0));
+            let (out, error, _) = compiles_or_traps(&format!(
+                "struct P {{ n: Int, m: Int }}\nfn main() effects {{ Console }} {{\n{before}\nfor i in 0..<6 {{\n{body}\n{rejected}}}\n{after}\n}}\n"
+            ));
+            let error = error.map(|d| (d.code, d.message.to_string(), d.span));
+            (out, error, TEMPLATES.with(Cell::get))
+        };
+        let compiled = run("");
+        let evaluated = run("if i < 0 { println(\"never\") }");
+        assert_eq!(
+            (&compiled.0, &compiled.1),
+            (&evaluated.0, &evaluated.1),
+            "{body}"
+        );
+        assert_eq!((compiled.2, evaluated.2), (1, 0), "{body}");
+    }
+
+    #[test]
+    fn chained_pushes_compile_like_the_evaluator() {
+        let ints = "let mut xs: Array[Int] = []";
+        for (before, body) in [
+            (ints, "xs = xs.push(i).push(i * 10)"),
+            (ints, "xs = xs.push(i).push(i + 1).push(i + 2)"),
+            // Every item sees the array before the statement.
+            (ints, "xs = xs.push(xs.len()).push(xs.len())"),
+            (
+                "let mut xs = [7]",
+                "xs = xs.push(xs[xs.len() - 1] + 1).push(xs[0]).push(xs.len())",
+            ),
+            ("let mut xs = [1.5]", "xs = xs.push(xs[i]).push(0.5)"),
+            // Another name of the array keeps its value.
+            (
+                "let a = [1, 2]\nlet mut xs = a",
+                "xs = xs.push(a.len()).push(i)",
+            ),
+            // Items that are not scalars, moved and shared.
+            (
+                "let p = P { n: 1, m: 2 }\nlet mut xs = [p]",
+                "xs = xs.push(p).push(P { n: i, m: xs.len() }).push(p)",
+            ),
+            (
+                "let mut xs = [P { n: 0, m: 0 }]",
+                "xs = xs.push(xs[i]).push(P { n: xs.len(), m: i }).push(xs[xs.len() - 1])",
+            ),
+            // A trap in the first, the second and the last item.
+            (ints, "xs = xs.push(10 / (i - 3)).push(1)"),
+            (ints, "xs = xs.push(1).push(10 / (i - 3))"),
+            (
+                "let mut xs = [1]",
+                "xs = xs.push(1).push(2).push(xs[xs.len() + i - 4])",
+            ),
+            (
+                "let mut xs = [1]",
+                "xs = xs.push(1 / (i - 2)).push(xs[i + 5])",
+            ),
+        ] {
+            compiled_and_interpreted(before, body, "println(xs)");
+        }
+        compiled_and_interpreted(
+            "let a = [1, 2]\nlet mut xs = a\nlet mut n = 0",
+            "xs = xs.push(i).push(i)\nlet b = xs\nxs = xs.push(b.len()).push(xs.len())\nn += b.len()",
+            "println((a, xs, n))",
+        );
     }
 }

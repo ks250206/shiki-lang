@@ -1,0 +1,51 @@
+
+// Streaming compression (ADR 0382). These functions wrap a Reader or Writer
+// in another one of the same type, so it works with every `Io` operation and
+// with std.io, and needs the same effect as the handle inside it. The data is
+// never held in memory as a whole.
+//
+// A decompressing reader delivers at most `max_total_bytes` bytes and then
+// fails. The limit may exceed the 16 MiB of the buffered functions. Truncated
+// or corrupt input is an error once the bytes before it have been read, so
+// only a read that returned None proves the data complete.
+
+// Concatenated gzip members are one stream, as in `gzip_decompress`.
+pub async fn gzip_reader[R: Reader](r: R, max_total_bytes: Int) -> Result[R, String] effects { Async } {
+  await Compress.open_reader(r, "gzip", [max_total_bytes])
+}
+
+pub async fn zstd_reader[R: Reader](r: R, max_total_bytes: Int) -> Result[R, String] effects { Async } {
+  await Compress.open_reader(r, "zstd", [max_total_bytes])
+}
+
+pub async fn zlib_reader[R: Reader](r: R, max_total_bytes: Int) -> Result[R, String] effects { Async } {
+  await Compress.open_reader(r, "zlib", [max_total_bytes])
+}
+
+pub async fn deflate_reader[R: Reader](r: R, max_total_bytes: Int) -> Result[R, String] effects { Async } {
+  await Compress.open_reader(r, "deflate", [max_total_bytes])
+}
+
+// A compressing writer is only complete after `finish`. Dropped, closed or
+// cancelled before, it leaves a stream that every reader rejects.
+pub async fn gzip_writer[W: Writer](w: W) -> Result[W, String] effects { Async } {
+  await Compress.open_writer(w, "gzip", [])
+}
+
+pub async fn zstd_writer[W: Writer](w: W) -> Result[W, String] effects { Async } {
+  await Compress.open_writer(w, "zstd", [])
+}
+
+pub async fn zlib_writer[W: Writer](w: W) -> Result[W, String] effects { Async } {
+  await Compress.open_writer(w, "zlib", [])
+}
+
+pub async fn deflate_writer[W: Writer](w: W) -> Result[W, String] effects { Async } {
+  await Compress.open_writer(w, "deflate", [])
+}
+
+// Write the end of the compressed stream and flush the writer inside, which
+// stays open. The compressing writer takes no more data.
+pub async fn finish[W: Writer](w: W) -> Result[Unit, String] effects { Async } {
+  await Compress.finish(w)
+}

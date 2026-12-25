@@ -703,10 +703,7 @@ xéé|xyz|xyz|🌸🌸🌸🌸🌸🌸🌸x
 #[test]
 fn padding_limits() {
     let cli = Cli::new();
-    let mut targets = vec!["interpreter", "native", "js", "wasm-gc"];
-    if Command::new("wasmtime").arg("--version").output().is_ok() {
-        targets.push("wasip2");
-    }
+    let targets = targets();
     for call in [
         "pad_start(Int.MIN, ' ')",
         "pad_end(Int.MIN, ' ')",
@@ -730,6 +727,458 @@ fn padding_limits() {
             );
         }
     }
+}
+
+fn targets() -> Vec<&'static str> {
+    let mut targets = vec!["interpreter", "native", "js", "wasm-gc"];
+    if Command::new("wasmtime").arg("--version").output().is_ok() {
+        targets.push("wasip2");
+    }
+    targets
+}
+
+/// `xs = xs.push(a).push(b)` equals one push at a time, with the items
+/// evaluated first and in order (#689).
+#[test]
+fn chained_pushes() {
+    let cli = Cli::new();
+    cli.agree(
+        r#"fn seen(xs: Array[Int], name: String) -> Int effects { Console } {
+  println(f"{name} {xs.len()}")
+  xs.len()
+}
+fn until(limit: Int) -> Array[Int] {
+  let mut xs: Array[Int] = []
+  for i in 0..<9 { xs = xs.push(i).push(if i == limit { return xs } else { i * 10 }) }
+  xs
+}"#,
+        r#"  let a = [1, 2]
+  let mut two = a
+  for i in 0..<3 { two = two.push(i).push(i * 10) }
+  println((a, two))
+  let mut three: Array[String] = []
+  let word = "w"
+  for i in 0..<2 { three = three.push(word).push(f"{word}{i}").push(word) }
+  println((three, word))
+  let mut own: Array[Int] = []
+  for _ in 0..<3 { own = own.push(own.len()).push(own.len()) }
+  println(own)
+  let kept = own
+  own = own.push(own[0] - 1).push(own[own.len() - 1]).push(kept.len())
+  println((kept.len(), own))
+  own = own.push(seen(own, "first")).push(seen(own, "second"))
+  println(own)
+  println(until(2))
+  let mut mixed = [1]
+  let mut nest = [[1]]
+  for i in 0..<3 {
+    nest = nest.push([i]).push([nest.len()])
+    println(mixed)
+    mixed = mixed.push({ mixed = [7]; i }).push(if i == 2 { break } else { mixed.len() }).push(3)
+  }
+  println((mixed, nest))"#,
+        "([1, 2], [1, 2, 0, 0, 1, 10, 2, 20])\n\
+         ([\"w\", \"w0\", \"w\", \"w\", \"w1\", \"w\"], \"w\")\n\
+         [0, 0, 2, 2, 4, 4]\n\
+         (6, [0, 0, 2, 2, 4, 4, -1, 4, 6])\n\
+         first 9\nsecond 9\n\
+         [0, 0, 2, 2, 4, 4, -1, 4, 6, 9, 9]\n\
+         [0, 0, 1, 10]\n\
+         [1]\n[1, 0, 1, 3]\n[1, 0, 1, 3, 1, 1, 3]\n\
+         ([7], [[1], [0], [1], [1], [3], [2], [5]])\n",
+    );
+    // Copying the array in every round would take minutes. An async `main`
+    // runs in the evaluator: the Core VM of ADR 0263, which runs the simplest
+    // programs, copies an array carried around a loop for any push.
+    cli.source(
+        "async fn main() -> Unit effects { Console, Async } {\n  let mut xs: Array[Int] = []\n  for _ in 0..<500000 { xs = xs.push(xs.len()).push(xs.len()) }\n  println(xs.len())\n}\n",
+    );
+    for target in ["interpreter", "native"] {
+        let out = cli.finish(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), "1000000\n", "{target}");
+    }
+    // A trap in any item stops at that item, before a later one.
+    // Both of the last two items trap in the third round.
+    for (items, code) in [
+        (".push(6 / (i - 2)).push([1][i / 2])", "SHK-R002"),
+        (".push(i).push(6 / (i - 2)).push([1][i / 2])", "SHK-R002"),
+        (".push(i).push(xs[xs.len() - 3 + i * 2])", "SHK-R007"),
+    ] {
+        cli.source(&format!(
+            "fn main() effects {{ Console }} {{\n  let mut xs = [1, 2, 3]\n  println(xs)\n  for i in 0..<4 {{ xs = xs{items} }}\n  println(xs)\n}}\n"
+        ));
+        let mut site = None;
+        for target in targets() {
+            let out = cli.run(&["run", "main.shiki", "--target", target]);
+            let error = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(!out.status.success(), "{target}: {items}");
+            assert_eq!(text_of(&out.stdout), "[1, 2, 3]\n", "{target}: {items}");
+            assert!(error.contains(code), "{target}: {items}: {error}");
+            let at = error
+                .split_once("main.shiki:")
+                .map(|(_, rest)| rest.split(": ").next().unwrap().to_owned());
+            assert_eq!(*site.get_or_insert(at.clone()), at, "{target}: {error}");
+        }
+    }
+}
+
+/// One replacement or case conversion makes up to 16 MiB, and one
+/// replacement up to 1 MiB on Wasm. The error names the operation and both
+/// sizes on every target (#691).
+#[test]
+fn text_mapping_limits() {
+    let cli = Cli::new();
+    let mapped = |call: &str, mib: usize| {
+        cli.source(&format!(
+            r#"fn main() effects {{ Console }} {{
+  let mb = "0123456789abcdef".repeat(65536)
+  let mut text = ""
+  for _ in 0..<{mib} {{ text = text + mb }}
+  println("before")
+  println({call}.byte_len())
+}}
+"#
+        ));
+    };
+    let over = |op: &str, size: usize, limit: usize| {
+        format!(
+            "String.{op} output is {size} bytes, over the limit of {limit} bytes ({} MiB)",
+            limit >> 20
+        )
+    };
+    let fails = |target: &str, call: &str, message: &str| {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}: {call}");
+        assert_eq!(text_of(&out.stdout), "before\n", "{target}: {call}");
+        assert!(
+            error.contains("SHK-R007") && error.contains(message),
+            "{target}: {call}: {error}"
+        );
+    };
+
+    // The program of #691: a 1.1 MB text without a match.
+    cli.source(
+        r#"fn main() effects { Console } {
+  let line = "0123456789abcdef".repeat(64) + "\n"
+  let mut parts: Array[String] = []
+  for i in 0..<1100 { parts = parts.push(line) }
+  let text = parts.join("")
+  println("before")
+  println(text.replace("\r", "").len())
+}
+"#,
+    );
+    let size = 1100 * 1025;
+    for target in targets() {
+        if target.starts_with("wasm") || target == "wasip2" {
+            fails(target, "repro", &over("replace", size, 1 << 20));
+        } else {
+            let out = cli.run(&["run", "main.shiki", "--target", target]);
+            assert_eq!(text(out), format!("before\n{size}\n"), "{target}");
+        }
+    }
+
+    const MIB: usize = 1 << 20;
+    // The Core prelude is slow on JavaScript when a text has many matches, so
+    // that target replaces few.
+    for (call, op, size) in [
+        (r#""a".replace("a", text)"#, "replace", 16 * MIB),
+        (r#""ab".replace("a", text)"#, "replace", 16 * MIB + 1),
+        ("text.to_upper()", "to_upper", 16 * MIB),
+        (r#"(text + "é").to_lower()"#, "to_lower", 16 * MIB + 2),
+    ] {
+        mapped(call, 16);
+        if size > 16 * MIB {
+            fails("js", call, &over(op, size, 16 * MIB));
+        } else {
+            let out = cli.run(&["run", "main.shiki", "--target", "js"]);
+            assert_eq!(text(out), format!("before\n{size}\n"), "{call}");
+        }
+    }
+    for target in ["interpreter", "native"] {
+        for (call, size) in [
+            (r#"text.replace("0", "1")"#, 16 * MIB),
+            (r#"text.replace("01", "")"#, 14 * MIB),
+            ("text.to_upper()", 16 * MIB),
+            ("text.to_lower()", 16 * MIB),
+        ] {
+            mapped(call, 16);
+            let out = cli.run(&["run", "main.shiki", "--target", target]);
+            assert_eq!(text(out), format!("before\n{size}\n"), "{target}: {call}");
+        }
+        for (call, op, size) in [
+            (r#"text.replace("0", "00")"#, "replace", 17 * MIB),
+            (r#"(text + "a").replace("0", "1")"#, "replace", 16 * MIB + 1),
+            (r#"text.replace("", "a")"#, "replace", 32 * MIB + 1),
+            (r#"(text + "a").to_upper()"#, "to_upper", 16 * MIB + 1),
+            (r#"(text + "é").to_lower()"#, "to_lower", 16 * MIB + 2),
+        ] {
+            mapped(call, 16);
+            fails(target, call, &over(op, size, 16 * MIB));
+        }
+    }
+    for target in targets() {
+        if !target.starts_with("wasm") && target != "wasip2" {
+            continue;
+        }
+        let call = r#"text.replace("0", "1")"#;
+        mapped(call, 1);
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), format!("before\n{MIB}\n"), "{target}");
+        let call = r#"(text + "a").replace("0", "1")"#;
+        mapped(call, 1);
+        fails(target, call, &over("replace", MIB + 1, MIB));
+        // A program with float arrays takes another prelude, also over WASI.
+        cli.source(
+            r#"fn main() effects { Console } {
+  let samples: Array[F32] = [1.0f32]
+  let mb = "0123456789abcdef".repeat(65536)
+  println("before")
+  println("ab".replace("a", mb).byte_len() + samples.len())
+}
+"#,
+        );
+        fails(target, "Array[F32]", &over("replace", MIB + 1, MIB));
+        mapped("text.to_upper()", 1);
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), format!("before\n{MIB}\n"), "{target}");
+        for (call, op, size) in [
+            (r#"(text + "a").to_upper()"#, "to_upper", MIB + 1),
+            (r#"(text + "é").to_lower()"#, "to_lower", MIB + 2),
+            // Each "ŉ" has two bytes and becomes "ʼN", which has three.
+            (r#""ŉ".repeat(400000).to_upper()"#, "to_upper", 1200000),
+        ] {
+            mapped(call, 1);
+            fails(target, call, &over(op, size, MIB));
+        }
+    }
+}
+
+/// `String.replacen` enforces the 16 MiB native/interpreter limit and 1 MiB
+/// Wasm limit before allocating, respecting the requested match count.
+#[test]
+fn replacen_respects_count_and_target_limits() {
+    const MIB: usize = 1 << 20;
+    let cli = Cli::new();
+    let over = |size: u64, limit: usize| {
+        format!(
+            "String.replacen output is {size} bytes, over the limit of {limit} bytes ({} MiB)",
+            limit >> 20
+        )
+    };
+    let program = |mib: usize, call: &str| {
+        cli.source(&format!(
+            r#"fn main() effects {{ Console }} {{
+  let mb = "0123456789abcdef".repeat(65536)
+  let mut text = ""
+  for _ in 0..<{mib} {{ text = text + mb }}
+  println("before")
+  println({call}.byte_len())
+}}
+"#
+        ));
+    };
+    for target in ["interpreter", "native"] {
+        for (mib, call, expected) in [
+            (2, r#"text.replacen("0", "1", 5)"#, 2 * MIB),
+            (16, r#"text.replacen("0", "1", 5)"#, 16 * MIB),
+            (16, r#"text.replacen("0", "00", 0)"#, 16 * MIB),
+        ] {
+            program(mib, call);
+            let out = cli.run(&["run", "main.shiki", "--target", target]);
+            assert_eq!(
+                text(out),
+                format!("before\n{expected}\n"),
+                "{target}: {call}"
+            );
+        }
+        program(16, r#"text.replacen("0", "00", 1)"#);
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}: replacen +1");
+        assert_eq!(text_of(&out.stdout), "before\n", "{target}: replacen +1");
+        assert!(
+            error.contains("SHK-R007") && error.contains(&over((16 * MIB + 1) as u64, 16 * MIB)),
+            "{target}: {error}"
+        );
+        // Pre-allocation check rejects huge expansions (> 32-bit) without OOM.
+        cli.source(
+            r#"fn main() effects { Console } {
+  let s = "a".repeat(65536)
+  println("before")
+  println(s.replacen("a", s, 65536).byte_len())
+}
+"#,
+        );
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}: huge replacen");
+        assert_eq!(text_of(&out.stdout), "before\n", "{target}: huge replacen");
+        assert!(
+            error.contains("SHK-R007") && error.contains(&over(1u64 << 32, 16 * MIB)),
+            "{target}: {error}"
+        );
+    }
+    for target in targets() {
+        if !target.starts_with("wasm") && target != "wasip2" {
+            continue;
+        }
+        program(1, r#"text.replacen("0", "1", 5)"#);
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), format!("before\n{MIB}\n"), "{target}");
+        program(1, r#"text.replacen("0", "00", 1)"#);
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}: wasm replacen +1");
+        assert_eq!(text_of(&out.stdout), "before\n", "{target}");
+        assert!(
+            error.contains("SHK-R007") && error.contains(&over((MIB + 1) as u64, MIB)),
+            "{target}: {error}"
+        );
+    }
+}
+
+/// `String.eq_ignore_case` matches interpreter semantics on strings larger
+/// than 1 MiB without returning a false positive or leaving a stale diagnostic.
+#[test]
+fn eq_ignore_case_handles_oversized_strings_without_stale_diagnostics() {
+    let cli = Cli::new();
+    cli.source(
+        r#"fn main() effects { Console } {
+  let half_a = "a".repeat(600000)
+  let half_b = "b".repeat(600000)
+  let half_u = "A".repeat(600000)
+  let a = half_a + half_a
+  let b = half_b + half_b
+  let u = half_u + half_u
+  println(a.eq_ignore_case(b))
+  println(a.eq_ignore_case(u))
+  println(("é" + a).eq_ignore_case("é" + b))
+  println(("É" + a).eq_ignore_case("é" + u))
+  println((a + "İ").eq_ignore_case(u + "i\u{0307}"))
+  println((a + "İ").eq_ignore_case(u + "i"))
+  println((a + " ΟΔΥΣΣΕΥΣ").eq_ignore_case(u + " οδυσσευς"))
+  println((a + "\u{212A}").eq_ignore_case(u + "k"))
+}
+"#,
+    );
+    let expected = "false\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\n";
+    for target in targets() {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), expected, "{target}");
+    }
+    // Verify no stale diagnostic is recorded when comparing oversized strings.
+    cli.source(
+        r#"fn main() effects { Console } {
+  let half_a = "a".repeat(600000)
+  let half_b = "b".repeat(600000)
+  let a = half_a + half_a
+  let b = half_b + half_b
+  println(a.eq_ignore_case(b))
+  panic("clean")
+}
+"#,
+    );
+    for target in targets() {
+        let out = cli.run(&["run", "main.shiki", "--target", target]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target}");
+        assert_eq!(text_of(&out.stdout), "false\n", "{target}");
+        assert!(
+            error.contains("clean") && !error.contains("SHK-R007") && !error.contains("to_lower"),
+            "{target}: {error}"
+        );
+    }
+}
+
+/// An unused conversion over the limit fails too, and a failed replacement
+/// reports a size of more than 32 bits, at the same position on every target.
+#[test]
+fn text_limits_hold_for_unused_and_huge_results() {
+    let cli = Cli::new();
+    for (doublings, body, op, size) in [
+        (
+            24,
+            r#"let _ = (s + "a").to_upper()"#,
+            "to_upper",
+            16777217usize,
+        ),
+        (24, r#"let _ = (s + "a").to_lower()"#, "to_lower", 16777217),
+        (
+            16,
+            r#"println(s.replace("a", s).len())"#,
+            "replace",
+            1 << 32,
+        ),
+    ] {
+        cli.source(&format!(
+            "fn double(s: String, n: Int) -> String {{ if n == 0 {{ s }} else {{ double(s + s, n - 1) }} }}\nfn main() effects {{ Console }} {{\n  let s = double(\"a\", {doublings})\n  {body}\n  println(\"after\")\n}}\n"
+        ));
+        for target in targets() {
+            let out = cli.finish(&["run", "main.shiki", "--target", target]);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{target}: {body}");
+            assert_eq!(text_of(&out.stdout), "", "{target}: {body}");
+            assert!(
+                error.contains("main.shiki:4:")
+                    && error.contains(&format!(
+                        "String.{op} output is {size} bytes, over the limit of"
+                    )),
+                "{target}: {body}: {error}"
+            );
+        }
+    }
+}
+
+/// Both hosts of `--webgpu` check a case conversion and a replacement, each
+/// with the limit of its target.
+#[test]
+fn webgpu_hosts_check_text_limits() {
+    const MIB: usize = 1 << 20;
+    let cli = Cli::new();
+    let adapter = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/webgpu/adapter.mjs");
+    let adapter = url::Url::from_file_path(adapter).unwrap();
+    for (target, limit) in [("js", 16 * MIB), ("wasm-gc", MIB)] {
+        for (call, op, size) in [
+            ("s.to_upper()", "to_upper", limit),
+            (r#"(s + "a").to_upper()"#, "to_upper", limit + 1),
+            (r#"(s + "é").to_lower()"#, "to_lower", limit + 2),
+            (r#""ab".replace("a", s)"#, "replace", limit + 1),
+        ] {
+            cli.source(&format!(
+                r#"fn main() effects {{ Console }} {{
+  let mut s = "a"
+  while s.byte_len() < {limit} {{ s = s + s }}
+  println("before")
+  println({call}.byte_len())
+}}
+"#
+            ));
+            let out = cli
+                .command(&["run", "main.shiki", "--target", target, "--webgpu"])
+                .env("NODE_OPTIONS", format!("--import={adapter}"))
+                .env("SHIKI_TEST_WEBGPU", "text")
+                .output()
+                .unwrap();
+            if size == limit {
+                assert_eq!(text(out), format!("before\n{size}\n"), "{target}");
+                continue;
+            }
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{target}: {call}");
+            assert_eq!(text_of(&out.stdout), "before\n", "{target}: {call}");
+            let message = format!(
+                "SHK-R007]: String.{op} output is {size} bytes, over the limit of {limit} bytes ({} MiB)",
+                limit / MIB
+            );
+            assert!(error.contains(&message), "{target}: {call}: {error}");
+        }
+    }
+}
+
+fn text_of(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace("\r\n", "\n")
 }
 
 /// The rendering of interpolated fields never changes the public `.format()`.

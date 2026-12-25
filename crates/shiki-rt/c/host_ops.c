@@ -341,6 +341,15 @@ static const char *op_cursor(HostCall *c) {
     return error;
 }
 
+static const char *op_random_access(HostCall *c) {
+    Resource *r;
+    host_lock();
+    const char *error = host_lookup((uint64_t)c->a[0].owner->fields[0].word, &r) == HOST_OK
+        ? reader_random(c->f, r, c->name, c->a[1], c->a[2], &c->out) : "stream closed";
+    host_unlock();
+    return error;
+}
+
 static const char *op_read(HostCall *c) {
     return host_file(c->ctx, c->f, c->name, READ_ROOT, c->a, &c->out);
 }
@@ -550,7 +559,7 @@ static const char *op_signal(HostCall *c) { return host_signal(c->ctx, c->f, c->
 // The operations of a standalone program. `grant` is checked before the
 // arguments are read, `SELF` operations check a finer grant themselves.
 // Argument kinds: s String, i Int, c Char, a Array, d String or Array[Int],
-// h stream handle, l line cursor, r record cursor.
+// h stream handle, f file reader, l line cursor, r record cursor.
 enum { FREE, SELF, CLOCK, RANDOM, READ, CREATE, MODIFY };
 static const struct {
     const char *name, *args;
@@ -580,6 +589,9 @@ static const struct {
     {"Fs.close", "l", FREE, op_cursor},
     {"Fs.next_record", "r", FREE, op_cursor},
     {"Fs.close_records", "r", FREE, op_cursor},
+    {"Fs.read_at", "fii", FREE, op_random_access},
+    {"Fs.seek", "fsi", FREE, op_random_access},
+    {"Fs.position", "f", FREE, op_random_access},
     {"Fs.exists", "s", READ, op_read},
     {"Fs.read_text", "s", READ, op_read},
     {"Fs.read_bytes", "s", READ, op_read},
@@ -597,6 +609,7 @@ static const struct {
     {"Fs.rename", "ss", MODIFY, op_modify},
     {"Fs.append_text", "ss", MODIFY, op_modify},
     {"Fs.append_writer", "s", MODIFY, op_modify},
+    {"Fs.write_at", "sia", MODIFY, op_modify},
     {"Fs.replace_text", "ss", SELF, op_modify},
     {"Fs.replace_bytes", "sa", SELF, op_modify},
     {"Fs.create_temp_dir", "s", SELF, op_temporary},
@@ -641,6 +654,7 @@ static int host_accepts(char kind, Slot v) {
     case 'a': return array;
     case 'd': return array || v.kind == TEXT;
     case 'h': return handle >= FILE_READER && handle <= STDERR_STREAM;
+    case 'f': return handle == FILE_READER;
     case 'l': return handle == FILE_LINES;
     case 'r': return handle == CSV_RECORDS;
     default: return 0;
@@ -673,7 +687,13 @@ oom:
 }
 #ifdef SHIKI_NET
 // Returns -1 for an operation of another module.
-static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name, Slot a);
+static int net_perform(Context *ctx, Frame *f, const Site *s, const char *name);
+#endif
+#ifdef SHIKI_STREAMS
+static int stream_wrapped(Slot v) {
+    return v.kind == RECORD && v.owner && stream_owned(v.owner);
+}
+static int stream_perform(Context *ctx, Frame *f, const Site *s, const char *name);
 #endif
 
 U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
@@ -687,8 +707,12 @@ U shiki_rt_perform(Context *ctx, Frame *f, const Site *s) {
         host_unlock();
         return 1; // Take the normal unwind edge to release frames and handles.
     }
+#ifdef SHIKI_STREAMS
+    int streamed = stream_perform(ctx, f, s, name);
+    if (streamed >= 0) return (U)streamed;
+#endif
 #ifdef SHIKI_NET
-    int answered = net_perform(ctx, f, s, name, a);
+    int answered = net_perform(ctx, f, s, name);
     if (answered >= 0) return (U)answered;
 #endif
     size_t op = 0, count = sizeof host_table / sizeof *host_table;

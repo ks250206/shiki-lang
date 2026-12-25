@@ -1,0 +1,119 @@
+module main
+
+import std.io
+import std.net
+
+// A TCP server and its client in one program (#686). Arguments: an address
+// that the policy grants for both, and the same for a second listener.
+fn prefix(n: Int) -> Array[Int] {
+  [n / 16777216, n / 65536 % 256, n / 256 % 256, n % 256]
+}
+
+fn length(head: Array[Int]) -> Int {
+  head.iter().fold(0, fn(n: Int, b: Int) { n * 256 + b })
+}
+
+fn message(n: Int, seed: Int) -> Array[Int] {
+  (0..<n).map(fn(i: Int) { (i * 7 + seed) % 256 }).collect()
+}
+
+async fn receive(s: TcpStream) -> Result[Array[Int], String] effects { Async, Network } {
+  let head = await Tcp.read_exact(s, 4)?
+  await Tcp.read_exact(s, length(head))
+}
+
+async fn send(s: TcpStream, body: Array[Int]) -> Result[Unit, String] effects { Async, Network } {
+  await Tcp.write(s, prefix(body.len()))?
+  let mut at = 0
+  while at < body.len() {
+    let end = if at + 60000 < body.len() { at + 60000 } else { body.len() }
+    (await Tcp.write(s, body[at..<end]))?
+    at = end
+  }
+  Ok(())
+}
+
+// Every message in pieces that do not match its parts, with pauses.
+async fn trickle(s: TcpStream, body: Array[Int], step: Int) -> Result[Unit, String] effects { Async, Clock, Network } {
+  let data = prefix(body.len()).concat(body)
+  let mut at = 0
+  while at < data.len() {
+    let end = if at + step < data.len() { at + step } else { data.len() }
+    (await Tcp.write(s, data[at..<end]))?
+    await Task.sleep(2)?
+    at = end
+  }
+  Ok(())
+}
+
+// Answers each message with its bytes in reverse, until the peer closes.
+async fn serve(l: TcpListener) -> Result[Int, String] effects { Async, Clock, Network } {
+  let s = await Tcp.accept(l)?
+  let mut count = 0
+  loop {
+    match await receive(s) {
+      Ok(body) => {
+        let back = body.reverse()
+        if body.len() < 100 { await trickle(s, back, 3)? } else { await send(s, back)? }
+        count += 1
+      },
+      Err(e) => {
+        await Tcp.close(s)?
+        return if e == "unexpected end of stream: 0 of 4 bytes" { Ok(count) } else { Err(e) }
+      },
+    }
+  }
+}
+
+async fn client(address: String) -> Result[Int, String] effects { Async, Clock, Network } {
+  let s = await Tcp.connect(address)?
+  let mut same = 0
+  for (n, step) in [(0, 1), (1, 1), (40, 1), (90, 7)] {
+    let body = message(n, n)
+    (await trickle(s, body, step))?
+    if (await receive(s)?) == body.reverse() { same += 1 }
+  }
+  // More than one read of the policy's receive_limit.
+  let large = message(300000, 5)
+  (await send(s, large))?
+  if (await receive(s)?) == large.reverse() { same += 1 }
+  (await Tcp.close(s))?
+  Ok(same)
+}
+
+async fn helpers(address: String) -> Result[String, String] effects { Async, Clock, Console, Network } {
+  let l = await net.tcp_listen(address)?
+  let port = await net.tcp_local_port(l)?
+  println((await net.tcp_local_address(l)?) == address && address.ends_with(":" + port.to_string()))
+  let (left, right) = await Task.zip(net.tcp_connect(address), net.tcp_accept(l))
+  let (a, b) = (left?, right?)
+  // Text, lines and chunks work on an accepted stream as on any other.
+  (await Io.write(b, "hello\nabcdefgh"))?
+  println(format("{}", await Io.read_line(a)?))
+  println(format("{}", await net.tcp_read_exact(a, 2)?))
+  println(format("{}", await io.read_exact(a, 2)?))
+  println(format("{}", await net.tcp_recv_text(a, 100)?))
+  // Closing the listener keeps the streams, and frees the address.
+  (await net.tcp_close_listener(l))?
+  (await net.tcp_close_listener(l))?
+  println(format("{}", (await Tcp.accept(l)).err()))
+  println(format("{}", await Tcp.local_address(l)))
+  let again = await Tcp.listen(address)?
+  (await Tcp.close(again))?
+  (await Tcp.write(a, [1, 2, 3]))?
+  println(format("{}", await Tcp.read_exact(b, 3)?))
+  let buffer = await io.from_bytes([1, 2, 3])?
+  println(format("{}", await io.read_exact(buffer, 0)))
+  println(format("{}", await io.read_exact(buffer, -1)))
+  println(format("{}", await io.read_exact(buffer, 4)))
+  Ok("done")
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network } {
+  let args = await Cli.args()?
+  let l = await Tcp.listen(args[0])?
+  println(format("{}", await Task.zip(serve(l), client(args[0]))))
+  (await Tcp.close(l))?
+  println(format("{}", await helpers(args[1])))
+  Ok(())
+}

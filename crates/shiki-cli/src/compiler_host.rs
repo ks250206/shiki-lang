@@ -408,13 +408,39 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
                 ));
             }
             let edits: Vec<_> = edits.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-            patched(key, "import std.wire\n", &edits, PACKED_CODEC)
+            format!(
+                "{}{}",
+                patched(key, "import std.wire\n", &edits, PACKED_CODEC),
+                shiki_interpreter::standard_extension(key).unwrap()
+            )
         })),
-        "std.compress" | "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.image"
-        | "std.netcdf" | "std.parquet" | "std.random" | "std.regex" | "std.tiff" | "std.time"
-        | "std.zarr" => shiki_interpreter::standard_module(key),
+        "std.compress" => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| extended(key).unwrap()))
+        }
+        "std.archive" => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| extended(key).unwrap()))
+        }
+        "std.fs" => {
+            static SOURCE: Slot = Slot::new();
+            Some(SOURCE.get_or_init(|| extended(key).unwrap()))
+        }
+        "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.image" | "std.netcdf"
+        | "std.parquet" | "std.random" | "std.regex" | "std.tiff" | "std.time" | "std.zarr" => {
+            shiki_interpreter::standard_module(key)
+        }
         _ => provider_source(key).or_else(|| shiki_interpreter::standard_module(key)),
     }
+}
+
+/// A bundled module with the wrappers that need the extended prelude.
+fn extended(key: &str) -> Option<String> {
+    let extension = shiki_interpreter::standard_extension(key).unwrap_or_default();
+    Some(format!(
+        "{}{extension}",
+        shiki_interpreter::standard_module(key)?
+    ))
 }
 
 macro_rules! patched {
@@ -587,7 +613,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             key,
             "import std.bytes as native_text\n",
             &[("Bytes.", "native_text.")],
-            "",
+            shiki_interpreter::standard_extension(key).unwrap(),
         ),
         "std.otp" => patched!(key, "", &[("Bytes.", "bytes.")], ""),
         "std.webformat" => patched!(
@@ -628,7 +654,13 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                 format!("{}{algorithms}", include_str!("providers/bytes.shiki"))
             })
         }
-        "std.compress" => include_str!("providers/compress.shiki"),
+        "std.compress" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| {
+                let extension = shiki_interpreter::standard_extension(key).unwrap();
+                format!("{}{extension}", include_str!("providers/compress.shiki"))
+            })
+        }
         "std.crypto" => include_str!("providers/crypto.shiki"),
         "std.exact" => include_str!("providers/exact.shiki"),
         "std.hash" => patched!(
@@ -747,13 +779,12 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
         // The wrappers that need the extended prelude (ADR 0326).
         "std.sync" => {
             static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            SOURCE.get_or_init(|| {
-                format!(
-                    "{}{}",
-                    shiki_interpreter::standard_module("std.sync").unwrap(),
-                    include_str!("sync_extensions.shiki.in")
-                )
-            })
+            SOURCE.get_or_init(|| extended(key).unwrap())
+        }
+        // The wrappers of a TCP listener (ADR 0377).
+        "std.net" => {
+            static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            SOURCE.get_or_init(|| extended(key).unwrap())
         }
         "std.text" => patched!(
             key,
@@ -765,6 +796,19 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             include_str!("providers/text.shiki"),
         ),
         "std.time" => patched!(key, SCIENCE, &[("Calendar.", "science.calendar_")], ""),
+        // The transport functions of ADR 0383 are host operations here.
+        "std.web" => patched!(
+            key,
+            "",
+            &[
+                (
+                    "await native_stream_listen_tls(",
+                    "await Https.stream_listen("
+                ),
+                ("await native_stream_", "await Http.stream_"),
+            ],
+            "",
+        ),
         "std.wire" => include_str!("providers/wire.shiki"),
         _ => return None,
     })
@@ -868,9 +912,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             };
             vec![
                 facade(key)
-                    .or_else(|| shiki_interpreter::standard_module(key))
-                    .unwrap_or_default()
-                    .into(),
+                    .map(Into::into)
+                    .or_else(|| extended(key))
+                    .unwrap_or_default(),
             ]
         }
         // Every target of Stage 2 takes the provider form of std.text. Its
@@ -885,11 +929,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.read_text" if arg(0)?.starts_with("\0wasi:") => {
             vec![wasm_source(&arg(0)?[6..], true).unwrap_or_default().into()]
         }
-        "Fs.read_text" if arg(0)?.starts_with("\0std:") => vec![
-            shiki_interpreter::standard_module(&arg(0)?[5..])
-                .unwrap_or_default()
-                .into(),
-        ],
+        "Fs.read_text" if arg(0)?.starts_with("\0std:") => {
+            vec![extended(&arg(0)?[5..]).unwrap_or_default()]
+        }
         "Fs.read_text" if arg(0)?.starts_with("\0target:") => {
             let src = Path::new(&arg(0)?[8..]);
             let root = src
@@ -2177,6 +2219,7 @@ mod tests {
         "std.linalg",
         "std.ml",
         "std.nanoid",
+        "std.net",
         "std.netcdf",
         "std.nn",
         "std.numpy",
@@ -2197,6 +2240,7 @@ mod tests {
         "std.ulid",
         "std.url",
         "std.uuid",
+        "std.web",
         "std.webformat",
         "std.zarr",
     ];

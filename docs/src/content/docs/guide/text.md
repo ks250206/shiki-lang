@@ -134,7 +134,7 @@ fn main() effects { Console } { println(binary(10)) }
 1010
 ```
 
-`repeat`、`pad_start` など回数や幅を指定して長い文字列を作る操作には、結果の大きさに [1 MiB の上限](../basics-formatting/)があります。`+`、`f"..."`、`join` にこの上限はありません。
+`repeat`、`pad_start` など回数や幅を指定して長い文字列を作る操作には、結果の大きさに [1 MiB の上限](../basics-formatting/)があります。`replace`、`replacen`、`to_upper`、`to_lower` の上限は 16 MiB です（Wasm では 1 MiB）。`+`、`f"..."`、`join` にこの上限はありません。
 
 ## 表記の違いをそろえる
 
