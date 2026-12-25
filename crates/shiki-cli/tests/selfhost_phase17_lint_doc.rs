@@ -1278,6 +1278,8 @@ fn stage2_hidden_prelude_paired_imports_and_reexported_effects() {
 
 #[test]
 fn stage2_doc_succeeds_for_every_public_std_module() {
+    use std::collections::{BTreeMap, BTreeSet};
+
     let Some(stage) = stage2_bin() else {
         eprintln!("skipping Stage 2 all-public-std doc test (no Stage 2 binary)");
         return;
@@ -1292,6 +1294,129 @@ fn stage2_doc_succeeds_for_every_public_std_module() {
         "expected full stdlib catalog, found {}",
         public_mods.len()
     );
+
+    let canonical_surface = |module: &str| {
+        let mut src = shiki_interpreter::standard_module(module)
+            .unwrap()
+            .to_owned();
+        if let Some(ext) = shiki_interpreter::standard_extension(module) {
+            src.push_str(ext);
+        }
+        let p = shiki_syntax::parse(&src).unwrap_or_else(|e| panic!("parse {module}: {e:?}"));
+        let mut types: BTreeMap<String, String> = BTreeMap::new();
+        let mut consts: BTreeSet<String> = BTreeSet::new();
+        let mut fns: BTreeSet<String> = BTreeSet::new();
+        let mut reexports: BTreeSet<String> = BTreeSet::new();
+
+        let public_types: BTreeSet<&str> = p
+            .structs
+            .iter()
+            .filter(|s| s.name.public && !s.name.text.contains('@'))
+            .map(|s| s.name.text.as_str())
+            .chain(
+                p.enums
+                    .iter()
+                    .filter(|e| e.name.public)
+                    .map(|e| e.name.text.as_str()),
+            )
+            .collect();
+
+        for s in &p.structs {
+            if s.name.span.is_synthetic() {
+                continue;
+            }
+            if let Some((owner, tag)) = s.name.text.split_once('@') {
+                if public_types.contains(owner) {
+                    types.insert(format!("{owner}.{tag}"), "variant".to_owned());
+                }
+            } else if s.name.public {
+                types.insert(s.name.text.clone(), "struct".to_owned());
+            }
+        }
+        for e in &p.enums {
+            if e.name.public && !e.name.span.is_synthetic() {
+                types.insert(e.name.text.clone(), "enum".to_owned());
+            }
+        }
+        for t in p.declared_traits() {
+            if t.name.public && !t.name.span.is_synthetic() {
+                types.insert(t.name.text.clone(), "trait".to_owned());
+            }
+        }
+        for a in &p.aliases {
+            if a.name.public && !a.name.span.is_synthetic() {
+                types.insert(a.name.text.clone(), "type".to_owned());
+            }
+        }
+        for op in &p.operations {
+            if op.name.public && !op.name.span.is_synthetic() {
+                types.insert(op.name.text.clone(), "effect".to_owned());
+            }
+        }
+        for c in &p.consts {
+            if c.name.public && !c.name.span.is_synthetic() {
+                consts.insert(c.name.text.clone());
+            }
+        }
+        let all_fns = p
+            .functions
+            .iter()
+            .filter(|f| !f.name.text.contains("@default$"))
+            .map(|f| (None, f))
+            .chain(
+                p.impls
+                    .iter()
+                    .filter(|i| !i.derived)
+                    .flat_map(|i| i.methods.iter().map(move |f| (Some(i.target.span), f))),
+            )
+            .filter(|(_, f)| {
+                !f.test
+                    && f.name.span.file == 0
+                    && !f.name.span.is_synthetic()
+                    && f.name.span.start < f.name.span.end
+                    && f.body.span.start >= f.name.span.end
+            });
+        for (owner, f) in all_fns {
+            let unqualified = f.name.text.rsplit("::").next().unwrap_or(&f.name.text);
+            let assoc_owner = unqualified.split_once('@').map(|(o, _)| o);
+            let is_pub = match owner {
+                None if assoc_owner.is_some() => {
+                    f.name.public && assoc_owner.is_some_and(|o| public_types.contains(o))
+                }
+                None => f.name.public,
+                Some(target) => {
+                    public_types.contains(&src[target.start..target.end])
+                        && (f.name.public
+                            || p.impls.iter().any(|i| {
+                                i.interface.is_some()
+                                    && i.methods.iter().any(|m| m.name.span == f.name.span)
+                            }))
+                }
+            };
+            if !is_pub {
+                continue;
+            }
+            let short = &src[f.name.span.start..f.name.span.end];
+            let name = match (owner, assoc_owner) {
+                (Some(target), _) => format!("{}.{short}", &src[target.start..target.end]),
+                (None, Some(o)) => format!("{o}.{short}"),
+                (None, None) => short.to_owned(),
+            };
+            if f.name.text.starts_with("@const#") || f.name.text.contains("@@const#") {
+                consts.insert(name);
+            } else {
+                fns.insert(name);
+            }
+        }
+        for imp in &p.imports {
+            for n in &imp.names {
+                if n.public {
+                    reexports.insert(n.text.clone());
+                }
+            }
+        }
+        (types, consts, fns, reexports)
+    };
 
     let mut failures = Vec::new();
     for module in &public_mods {
@@ -1315,24 +1440,88 @@ fn stage2_doc_succeeds_for_every_public_std_module() {
                 json["schemaVersion"]
             ));
         }
-        // Ensure internal provider helpers do not leak into patched stdlib docs.
-        if *module == "std.csv" {
-            let fns = json["functions"].as_array().unwrap();
-            if fns.iter().any(|f| {
-                let n = f["name"].as_str().unwrap_or("");
-                n.starts_with("native_") || n.starts_with("csv_")
-            }) {
-                failures.push(format!("std.csv leaked internal provider helpers: {json}"));
-            }
+
+        let (exp_types, exp_consts, exp_fns, exp_reexports) = canonical_surface(module);
+        let got_types: BTreeMap<String, String> = json["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["name"].as_str().unwrap().to_owned(),
+                    t["kind"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        let got_consts: BTreeSet<String> = json["constants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_owned())
+            .collect();
+        let got_fns: BTreeSet<String> = json["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_owned())
+            .collect();
+        let got_reexports: BTreeSet<String> = json["reexports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_owned())
+            .collect();
+
+        if got_types != exp_types {
+            failures.push(format!(
+                "{module}: types mismatch\n  expected={exp_types:?}\n  got={got_types:?}"
+            ));
         }
-        if *module == "std.serde" {
-            let fns = json["functions"].as_array().unwrap();
-            if fns
-                .iter()
-                .any(|f| f["name"].as_str().unwrap_or("").starts_with("native_"))
+        if got_consts != exp_consts {
+            failures.push(format!(
+                "{module}: constants mismatch\n  expected={exp_consts:?}\n  got={got_consts:?}"
+            ));
+        }
+        if got_fns != exp_fns {
+            let missing: Vec<_> = exp_fns.difference(&got_fns).collect();
+            let extra: Vec<_> = got_fns.difference(&exp_fns).collect();
+            failures.push(format!(
+                "{module}: functions mismatch\n  missing={missing:?}\n  extra={extra:?}"
+            ));
+        }
+        if got_reexports != exp_reexports {
+            failures.push(format!(
+                "{module}: reexports mismatch\n  expected={exp_reexports:?}\n  got={got_reexports:?}"
+            ));
+        }
+
+        // Explicitly verify `std.bytes` exposes `Bytes`/`ByteBuf` as structs
+        // and all 33+ public methods (excluding `std.octets`'s extra
+        // `Bytes.from_utf8` spelling).
+        if *module == "std.bytes" {
+            if got_types.get("Bytes").map(String::as_str) != Some("struct")
+                || got_types.get("ByteBuf").map(String::as_str) != Some("struct")
             {
                 failures.push(format!(
-                    "std.serde leaked internal provider helpers: {json}"
+                    "std.bytes must document Bytes/ByteBuf as struct, got: {got_types:?}"
+                ));
+            }
+            let byte_methods = got_fns
+                .iter()
+                .filter(|n| n.starts_with("Bytes.") || n.starts_with("ByteBuf."))
+                .count();
+            if byte_methods < 33 {
+                failures.push(format!(
+                    "std.bytes expected >= 33 Bytes/ByteBuf methods, got {byte_methods}"
+                ));
+            }
+            if !got_fns.contains("Bytes.from_text")
+                || !got_fns.contains("Bytes.len")
+                || !got_fns.contains("ByteBuf.with_capacity")
+                || got_fns.contains("Bytes.from_utf8")
+            {
+                failures.push(format!(
+                    "std.bytes Bytes/ByteBuf method set wrong: {got_fns:?}"
                 ));
             }
         }

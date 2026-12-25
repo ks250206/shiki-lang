@@ -2256,6 +2256,7 @@ fn extract_top_level_proofs_masked(src: &str) -> Option<String> {
                 | "pkg"
                 | "fn"
                 | "async"
+                | "generator"
                 | "ghost"
                 | "lemma"
                 | "affine"
@@ -2394,16 +2395,17 @@ fn verify_stage2_proofs(
 
 #[cfg(not(target_family = "wasm"))]
 struct CanonicalStdSurface {
-    types: std::collections::HashMap<String, (String, String)>,
+    types: std::collections::HashMap<String, (&'static str, String, String)>,
     constants: std::collections::HashMap<String, (String, String)>,
     functions: std::collections::HashMap<String, (String, String)>,
     reexports: std::collections::HashSet<String>,
 }
 
-/// Extract the canonical public API surface (signatures and doc comments) of a
-/// bundled `std.*` module so Stage 2 `shiki doc std.*` can type-check against
-/// `provider_source`/`native_source` without leaking internal provider helpers
-/// (`native_*`, `csv_*`, etc.) or patched field types into generated docs.
+/// Extract the canonical public API surface (kinds, signatures, and doc
+/// comments) of a bundled `std.*` module so Stage 2 `shiki doc std.*` can
+/// type-check against `provider_source`/`native_source` without leaking
+/// internal provider helpers (`native_*`, `csv_*`, etc.) or dropping canonical
+/// public items.
 #[cfg(not(target_family = "wasm"))]
 fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
     let p = shiki_syntax::parse(src).ok()?;
@@ -2445,7 +2447,7 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
             } else {
                 String::new()
             };
-            types_map.insert(format!("{owner}.{tag}"), (sig, comments));
+            types_map.insert(format!("{owner}.{tag}"), ("variant", sig, comments));
             continue;
         }
         if !s.name.public {
@@ -2457,7 +2459,7 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
             declaration_with(src, &tokens, s.name.span).to_owned()
         };
         let comments = doc_comment_with(src, &ranges, s.name.span);
-        types_map.insert(s.name.text.clone(), (sig, comments));
+        types_map.insert(s.name.text.clone(), ("struct", sig, comments));
     }
     for e in &p.enums {
         if !e.name.public || e.name.span.is_synthetic() {
@@ -2466,6 +2468,7 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
         types_map.insert(
             e.name.text.clone(),
             (
+                "enum",
                 declaration_with(src, &tokens, e.name.span).to_owned(),
                 doc_comment_with(src, &ranges, e.name.span),
             ),
@@ -2478,6 +2481,7 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
         types_map.insert(
             t.name.text.clone(),
             (
+                "trait",
                 declaration_with(src, &tokens, t.name.span).to_owned(),
                 doc_comment_with(src, &ranges, t.name.span),
             ),
@@ -2490,6 +2494,7 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
         types_map.insert(
             a.name.text.clone(),
             (
+                "type",
                 declaration_with(src, &tokens, a.name.span).to_owned(),
                 doc_comment_with(src, &ranges, a.name.span),
             ),
@@ -2502,6 +2507,7 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
         types_map.insert(
             op.name.text.clone(),
             (
+                "effect",
                 declaration_with(src, &tokens, op.name.span).to_owned(),
                 doc_comment_with(src, &ranges, op.name.span),
             ),
@@ -2519,7 +2525,7 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
             ),
         );
     }
-    for (owner, f) in source_functions(&p) {
+    for (owner, f) in source_functions(&p).filter(|(_, f)| !f.test) {
         let assoc_owner = unqualified(&f.name.text).split_once('@').map(|(o, _)| o);
         let is_pub = match owner {
             None if assoc_owner.is_some() => {
@@ -2584,16 +2590,101 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
     })
 }
 
+/// Merge `Bytes` and `ByteBuf` structs and their public methods from hidden
+/// `std.octets` into `std.bytes` docs before canonical alignment (P1-1:
+/// `providers/bytes.shiki` aliases `Bytes`/`ByteBuf` to `std.octets` and cuts
+/// off the shared byte prelude).
+#[cfg(not(target_family = "wasm"))]
+fn merge_std_bytes_octets_docs(
+    stage2_docs: &mut crate::stage2_query::AnalysisDocs,
+) -> Fallible<()> {
+    let octets_src =
+        shiki_compiler::compiler_host::provider_source("std.octets").ok_or_else(|| {
+            Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "missing bundled `std.octets` provider source during `shiki doc std.bytes`",
+            )
+        })?;
+    let req = crate::stage2_query::AnalysisRequest {
+        document_version: 0,
+        graph_generation: 0,
+        modules: vec![crate::stage2_query::AnalysisModuleInput {
+            key: "std.octets".to_owned(),
+            path: "<std.octets>".to_owned(),
+            source: octets_src.to_owned(),
+        }],
+    };
+    let resp = crate::stage2_query::query_analysis(&req).map_err(|err| {
+        Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            format!(
+                "Stage 2 analysis query failed for `std.octets` during `shiki doc std.bytes`: {err}"
+            ),
+        )
+    })?;
+    let octets_sources = vec![("<std.octets>".to_owned(), octets_src.to_owned())];
+    if let Some(err) = first_stage2_error(&resp.diagnostics, &octets_sources) {
+        return Err(err);
+    }
+    let octets_docs = resp.docs.ok_or_else(|| {
+        Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            "Stage 2 analysis response omitted `docs` payload for `std.octets`",
+        )
+    })?;
+    // Replace the `pub type Bytes/ByteBuf = octets.*` alias entries with the
+    // real `struct` entries from `std.octets`.
+    stage2_docs
+        .types
+        .retain(|t| t.name != "Bytes" && t.name != "ByteBuf");
+    for ty in octets_docs.types {
+        if ty.name == "Bytes" || ty.name == "ByteBuf" {
+            stage2_docs.types.push(ty);
+        }
+    }
+    let existing_fns: std::collections::HashSet<String> = stage2_docs
+        .functions
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    for mut f in octets_docs.functions {
+        if !(f.name.starts_with("Bytes.") || f.name.starts_with("ByteBuf.")) {
+            continue;
+        }
+        // `std.octets` adds `Bytes.from_utf8` as an extra spelling not in
+        // canonical `std/bytes.shiki`.
+        if f.name == "Bytes.from_utf8" || existing_fns.contains(&f.name) {
+            continue;
+        }
+        if let Some(ty) = &mut f.ty {
+            *ty = ty
+                .replace("std.octets.Bytes", "Bytes")
+                .replace("std.octets.ByteBuf", "ByteBuf");
+        }
+        stage2_docs.functions.push(f);
+    }
+    Ok(())
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn align_std_docs_with_canonical(
+    module_name: &str,
     stage2_docs: &mut crate::stage2_query::AnalysisDocs,
     canonical_src: &str,
-) {
-    let Some(surface) = canonical_std_surface(canonical_src) else {
-        return;
-    };
+) -> Fallible<()> {
+    let surface = canonical_std_surface(canonical_src).ok_or_else(|| {
+        Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            format!("failed to parse canonical surface for `{module_name}` during `shiki doc`"),
+        )
+    })?;
     stage2_docs.types.retain_mut(|t| {
-        if let Some((sig, doc)) = surface.types.get(&t.name) {
+        if let Some((kind, sig, doc)) = surface.types.get(&t.name) {
+            t.kind = (*kind).to_owned();
             t.signature = sig.clone();
             t.documentation = doc.clone();
             true
@@ -2622,6 +2713,61 @@ fn align_std_docs_with_canonical(
     stage2_docs
         .reexports
         .retain(|r| surface.reexports.contains(&r.name));
+
+    // Fail closed if any canonical public item/method is missing after alignment.
+    let mut missing = Vec::new();
+    let got_types: std::collections::HashMap<&str, &str> = stage2_docs
+        .types
+        .iter()
+        .map(|t| (t.name.as_str(), t.kind.as_str()))
+        .collect();
+    for (name, (kind, _, _)) in &surface.types {
+        if got_types.get(name.as_str()) != Some(kind) {
+            missing.push(format!("type {name} ({kind})"));
+        }
+    }
+    let got_consts: std::collections::HashSet<&str> = stage2_docs
+        .constants
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    for name in surface.constants.keys() {
+        if !got_consts.contains(name.as_str()) {
+            missing.push(format!("const {name}"));
+        }
+    }
+    let got_fns: std::collections::HashSet<&str> = stage2_docs
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    for name in surface.functions.keys() {
+        if !got_fns.contains(name.as_str()) {
+            missing.push(format!("fn {name}"));
+        }
+    }
+    let got_reexports: std::collections::HashSet<&str> = stage2_docs
+        .reexports
+        .iter()
+        .map(|r| r.name.as_str())
+        .collect();
+    for name in &surface.reexports {
+        if !got_reexports.contains(name.as_str()) {
+            missing.push(format!("reexport {name}"));
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        return Err(Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            format!(
+                "Stage 2 `shiki doc {module_name}` omitted canonical public item(s): {}",
+                missing.join(", ")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -3028,7 +3174,10 @@ fn doc_stage2(
         })
         .collect();
     if patched_std {
-        align_std_docs_with_canonical(&mut stage2_docs, original);
+        if entry_path == "std.bytes" {
+            merge_std_bytes_octets_docs(&mut stage2_docs)?;
+        }
+        align_std_docs_with_canonical(&entry_path, &mut stage2_docs, original)?;
     }
     docs.add_stage2(stage2_docs, module);
     Ok(true)
