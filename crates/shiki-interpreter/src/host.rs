@@ -25,7 +25,7 @@ mod system;
 pub(crate) use sync::{Cell, child_task_chain, current_task_chain, with_task_chain};
 mod web;
 pub(crate) use system::requeue as requeue_signal;
-pub(crate) use web::{operation as web_operation, server_stop};
+pub(crate) use web::{operation as web_operation, server_max_handlers, server_stop};
 mod webrtc;
 mod websocket;
 pub(crate) mod wit;
@@ -120,6 +120,14 @@ pub struct Policy {
     stream_limit: Bound<{ 64 << 20 }, { 1 << 30 }>,
     /// The longest wait for one step of a streamed HTTP body.
     idle_timeout_ms: Bound<30_000, 600_000>,
+    /// Max concurrent TCP connections per HTTP/HTTPS server (ADR 0392).
+    http_max_connections: Bound<32, 1024>,
+    /// Max concurrent HTTP/2 streams per connection (ADR 0392).
+    http_max_h2_streams: Bound<16, 256>,
+    /// Max concurrent handler tasks per HTTP serving loop (ADR 0392).
+    http_max_handlers: Bound<32, 256>,
+    /// Max accept-to-respond deadline in ms (ADR 0392). Defaults to timeout_ms.
+    http_response_timeout_ms: Option<Bound<10_000, 600_000>>,
     sqlite: bool,
     event_store: Option<PathBuf>,
     database: Option<database::Database>,
@@ -161,6 +169,8 @@ pub(super) struct Control {
     /// Runnable-task accounting for deadlock detection and the policy's
     /// wait limit for Channel, Mutex, Semaphore and Task.sleep (ADR 0136).
     pub waits: Arc<Waits>,
+    /// Task group worker budget; 0 selects crate::check::MAX_TASKS (32).
+    pub task_limit: usize,
 }
 
 /// A task group around the current task, or the wait for a server.
@@ -414,10 +424,18 @@ impl Control {
         self.deadlines.iter().any(|d| matches!(d.end, End::Real(_)))
     }
 
+    pub fn effective_task_limit(&self) -> usize {
+        if self.task_limit == 0 {
+            crate::check::MAX_TASKS
+        } else {
+            self.task_limit
+        }
+    }
+
     pub fn worker_limit(&self) -> usize {
         self.groups
             .iter()
-            .fold(crate::check::MAX_TASKS, |remaining, scope| {
+            .fold(self.effective_task_limit(), |remaining, scope| {
                 remaining / scope.width
             })
     }
@@ -737,6 +755,18 @@ impl Policy {
         Duration::from_millis(self.timeout_ms.0 as u64)
     }
 
+    pub(super) fn http_server_caps(&self) -> http_stream::ServerCaps {
+        http_stream::ServerCaps {
+            max_connections: self.http_max_connections.0,
+            max_h2_streams: self.http_max_h2_streams.0,
+            max_handlers: self.http_max_handlers.0,
+            response_timeout_ms: self
+                .http_response_timeout_ms
+                .as_ref()
+                .map_or(self.timeout_ms.0, |b| b.0),
+        }
+    }
+
     /// The longest Task.sleep and the longest wait for a channel or lock:
     /// `timeout_ms`, but never below the historical 10 seconds (ADR 0136).
     pub(crate) fn wait_limit(&self) -> Duration {
@@ -800,12 +830,36 @@ impl Policy {
                 if server_stop(&a[0]).get().is_some() {
                     return Err("HTTP server closed".into());
                 }
-                return Ok(int(ctrl.worker_limit() as i64));
+                // Report the server's configured handler budget, never the
+                // internal power-of-two binary-tree headroom in `ctrl.task_limit`,
+                // so Interpreter and Native Core agree verbatim (ADR 0392).
+                let base = server_max_handlers(&a[0]);
+                let limit = ctrl
+                    .groups
+                    .iter()
+                    .fold(base, |remaining, scope| remaining / scope.width);
+                return Ok(int(limit as i64));
             }
-            "Http.request" | "Https.request" | "Http.connect" | "Https.connect"
-            | "Http2.connect" | "Http.send" | "Http.protocol" | "Http.disconnect"
-            | "Http.listen" | "Https.listen" | "Http.accept" | "Http.respond" | "Http.close"
-            | "Http.shutdown" | "Http.drain" => {
+            "Http.request"
+            | "Https.request"
+            | "Http.connect"
+            | "Https.connect"
+            | "Http2.connect"
+            | "Http.send"
+            | "Http.protocol"
+            | "Http.disconnect"
+            | "Http.listen"
+            | "Https.listen"
+            | "Http.listen_with"
+            | "Https.listen_with"
+            | "Http.accept"
+            | "Http.respond"
+            | "Http.close"
+            | "Http.shutdown"
+            | "Http.drain"
+            | "Http.remote_addr"
+            | "Http.configure_server"
+            | "Http.upgrade_websocket" => {
                 return self.web_call(ctrl, name, a);
             }
             _ if name.starts_with("Http.stream_") || name == "Https.stream_listen" => {

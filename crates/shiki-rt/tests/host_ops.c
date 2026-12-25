@@ -837,7 +837,17 @@ int main(int argc, char **argv) {
         "{\"receive_limit\":524289}", "{\"receive_limit\":4294967297}", "{\"timeout_ms\":0}", "{\"stream_limit\":1.5}", "{\"idle_timeout_ms\":\"1\"}", "{\"http4\":[]}", "{\"http3\":{}}", "{\"smtp\":null}",
         "{\"event_store\":[]}", "{\"ai\":[]}", "{\"body_limit\":1.5}", "{\"ai\":{\"a\":-1}}",
         "{\"network\":{}}", "{\"network\":[1", "{\"network\":null}", "{\"network\":[],\"network\":[]}",
-        "{\"sqlite\":1}", "{\"databases\":[]}", "{\"body_limit\":\"1\"}", "{\"body_limit\":01}", "{\"processes\":[[\"/a\"]", "[]", ""
+        "{\"sqlite\":1}", "{\"databases\":[]}", "{\"body_limit\":\"1\"}", "{\"body_limit\":01}", "{\"processes\":[[\"/a\"]", "[]", "",
+        "{\"http_max_connections\":0}", "{\"http_max_connections\":1025}", "{\"http_max_connections\":-1}",
+        "{\"http_max_connections\":1.5}", "{\"http_max_connections\":\"1\"}", "{\"http_max_connections\":01}",
+        "{\"http_max_connections\":null}",
+        "{\"http_max_h2_streams\":0}", "{\"http_max_h2_streams\":257}", "{\"http_max_h2_streams\":-1}",
+        "{\"http_max_h2_streams\":1.5}", "{\"http_max_h2_streams\":null}",
+        "{\"http_max_handlers\":0}", "{\"http_max_handlers\":257}", "{\"http_max_handlers\":-1}",
+        "{\"http_max_handlers\":1.5}", "{\"http_max_handlers\":null}",
+        "{\"http_response_timeout_ms\":0}", "{\"http_response_timeout_ms\":600001}", "{\"http_response_timeout_ms\":-1}",
+        "{\"http_response_timeout_ms\":1.5}", "{\"http_response_timeout_ms\":\"1\"}", "{\"http_response_timeout_ms\":01}",
+        "{\"http_response_timeout_ms\":nullify}"
     };
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) assert(!accepts(invalid[i]));
     assert(accepts("{\"spawns\":[],\"processes\":[],\"environment\":[],\"system\":[],\"signals\":[]}"));
@@ -848,6 +858,13 @@ int main(int argc, char **argv) {
     host_finish();
     assert(accepts("{\"http3\":[],\"webrtc\":[],\"smtp\":[],\"serial_ports\":[\"/dev/a\"],\"event_store\":\"a.db\","
                    "\"ai\":null,\"ai_embed\":{},\"ai_rerank\":{},\"ai_stream\":{},\"ai_tools\":{\"a\":[-1.5e+3,0.5]}}"));
+    host_finish();
+    // ADR 0392 HTTP server limit and timeout bounds (edges and optional null).
+    assert(accepts("{\"http_max_connections\":1,\"http_max_h2_streams\":1,\"http_max_handlers\":1,\"http_response_timeout_ms\":1}"));
+    host_finish();
+    assert(accepts("{\"http_max_connections\":1024,\"http_max_h2_streams\":256,\"http_max_handlers\":256,\"http_response_timeout_ms\":600000}"));
+    host_finish();
+    assert(accepts("{\"http_response_timeout_ms\":null}"));
     host_finish();
     // A directory of a start grant must exist, and only a value may vary.
     assert(!accepts(policy) && !mkdir("jobs", 0777));

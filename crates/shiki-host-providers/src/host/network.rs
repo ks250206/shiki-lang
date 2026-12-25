@@ -43,6 +43,10 @@ pub(crate) struct Policy {
     body_limit: Option<Bound<LIMIT, 1_048_576>>,
     stream_limit: Bound<{ 64 << 20 }, { 1 << 30 }>,
     idle_timeout_ms: Bound<30_000, 600_000>,
+    http_max_connections: Bound<32, 1024>,
+    http_max_h2_streams: Bound<16, 256>,
+    http_max_handlers: Bound<32, 256>,
+    http_response_timeout_ms: Option<Bound<10_000, 600_000>>,
 }
 
 pub(crate) static POLICY: OnceLock<Policy> = OnceLock::new();
@@ -73,6 +77,24 @@ impl Policy {
     #[cfg(feature = "http")]
     pub fn stream_limits(&self) -> (usize, usize) {
         (self.stream_limit.0, self.idle_timeout_ms.0)
+    }
+    /// Max concurrent TCP connections per HTTP/HTTPS server (ADR 0392).
+    pub fn http_max_connections(&self) -> usize {
+        self.http_max_connections.0
+    }
+    /// Max concurrent HTTP/2 streams per connection (ADR 0392).
+    pub fn http_max_h2_streams(&self) -> usize {
+        self.http_max_h2_streams.0
+    }
+    /// Max concurrent handler tasks per HTTP serving loop (ADR 0392).
+    pub fn http_max_handlers(&self) -> usize {
+        self.http_max_handlers.0
+    }
+    /// Max accept-to-respond deadline in ms (ADR 0392). Defaults to timeout_ms.
+    pub fn http_response_timeout_ms(&self) -> usize {
+        self.http_response_timeout_ms
+            .as_ref()
+            .map_or(self.timeout_ms.0, |b| b.0)
     }
     /// A granted destination, parsed from the program's text.
     pub fn target(&self, op: &str, address: &str) -> Result<SocketAddr> {

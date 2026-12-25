@@ -106,9 +106,23 @@ pub(super) async fn exchange(
     Err("expected WebSocket text".into())
 }
 
+enum WsRuntime {
+    Owned(Runtime),
+    Shared(&'static Runtime),
+}
+
+impl WsRuntime {
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        match self {
+            Self::Owned(rt) => rt.block_on(future),
+            Self::Shared(rt) => rt.block_on(future),
+        }
+    }
+}
+
 struct Session {
     socket: Socket,
-    runtime: Runtime,
+    runtime: WsRuntime,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -125,6 +139,46 @@ struct Connection {
 }
 
 impl Policy {
+    pub(super) fn acquire_websocket_slot(&self) -> Result<OwnedSemaphorePermit> {
+        let cap = crate::check::MAX_TASKS.max(self.http_max_connections.0);
+        self.websocket_slots
+            .get_or_init(|| Arc::new(Semaphore::new(cap)))
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "WebSocket connection limit exceeded".into())
+    }
+
+    /// Wrap an upgraded HTTP/1.1 connection as a standard WebSocket handle
+    /// sharing the HTTP host's Tokio runtime (ADR 0392).
+    pub(super) async fn websocket_from_upgraded(
+        &self,
+        upgraded: hyper::upgrade::Upgraded,
+        slot: OwnedSemaphorePermit,
+        runtime: &'static Runtime,
+    ) -> Value {
+        let stream: Box<dyn Transport> = Box::new(hyper_util::rt::TokioIo::new(upgraded));
+        let socket = WebSocketStream::from_raw_socket(
+            stream,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            config(self.receive_limit.0),
+        )
+        .await;
+        Value::Handle(
+            "WebSocket",
+            Arc::new(Connection {
+                state: Mutex::new(State {
+                    session: Some(Session {
+                        socket,
+                        runtime: WsRuntime::Shared(runtime),
+                        _slot: slot,
+                    }),
+                    eof: false,
+                }),
+                cancel: Notify::new(),
+            }),
+        )
+    }
+
     pub(super) fn websocket_op(&self, ctrl: &Control, op: &str, args: &[Value]) -> Result<Value> {
         if matches!(
             op,
@@ -133,12 +187,7 @@ impl Policy {
                 | "WebSocket.accept"
                 | "WebSocket.accept_tls"
         ) {
-            let slot = self
-                .websocket_slots
-                .get_or_init(|| Arc::new(Semaphore::new(crate::check::MAX_TASKS)))
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| "WebSocket connection limit exceeded")?;
+            let slot = self.acquire_websocket_slot()?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -155,7 +204,7 @@ impl Policy {
                     state: Mutex::new(State {
                         session: Some(Session {
                             socket,
-                            runtime,
+                            runtime: WsRuntime::Owned(runtime),
                             _slot: slot,
                         }),
                         eof: false,

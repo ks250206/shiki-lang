@@ -121,3 +121,27 @@ async fn accept_chat() -> Result[WebSocket, String] effects { Async, Network } {
 ```sh
 cargo test --locked -p shiki-interpreter --test websocket durable_tls_pair
 ```
+
+## HTTP サーバーと同一ポートで共存させる
+
+`WebSocket.accept` は 1 回の呼び出しで 1 接続だけを受け付けます。通常の HTTP ルートと複数の WebSocket 接続を同じポートで扱うには、`Http.listen` / `Https.listen`（または `web.listen_stream` / `web.listen_stream_tls`）と `web.upgrade_websocket` / `web.upgrade_stream_websocket` を使います（[ADR 0392](https://github.com/ks250206/shiki-lang/blob/main/specification/0392-http-server-extensions.md)）。
+
+```shiki
+import std.http
+import std.web
+
+async fn handle(item: web.StreamIncoming) -> Result[Unit, String] effects { Async, Network } {
+  if item.path == "/ws" && item.is_websocket_upgrade() {
+    let ws = (await web.upgrade_stream_websocket(item))?
+    while let Some(text) = (await WebSocket.recv_text(ws))? {
+      (await WebSocket.send_text(ws, "echo:" + text))?
+    }
+    return await WebSocket.close(ws)
+  }
+  await web.respond_whole(item, http.text(200, "ok")?)
+}
+```
+
+- アップグレード後の戻り値は `WebSocket.accept` と同じ `WebSocket` ハンドルなので、`WebSocket.send_text`・`send_binary`・`recv`・`messages`・`close` をそのまま使えます。
+- 追加ヘッダー（例: `Sec-WebSocket-Protocol`）を返したい場合は `web.upgrade_websocket_with_headers` / `web.upgrade_stream_websocket_with_headers` を使います。`Connection`・`Upgrade`・`Sec-WebSocket-Accept` など転送制御ヘッダーはホストが管理するため上書きできません。
+- 権限は HTTP サーバー側の `listen`・`http_clients`・`tls_listen` を継承し、WebSocket の同時接続上限は `max(32, http_max_connections)` が適用されます。HTTPS サーバーで HTTP/2 として接続された要求はアップグレードを拒否し、ALPN で HTTP/1.1 を選んだ `wss://` クライアントをアップグレードします。

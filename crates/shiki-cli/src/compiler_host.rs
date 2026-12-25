@@ -867,7 +867,7 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
             include_str!("providers/text.shiki"),
         ),
         "std.time" => patched!(key, SCIENCE, &[("Calendar.", "science.calendar_")], ""),
-        // The transport functions of ADR 0383 are host operations here.
+        // The transport functions of ADR 0383 and ADR 0392 are host operations here.
         "std.web" => patched!(
             key,
             "",
@@ -877,6 +877,17 @@ pub fn provider_source(key: &str) -> Option<&'static str> {
                     "await Https.stream_listen("
                 ),
                 ("await native_stream_", "await Http.stream_"),
+                ("await native_remote_addr(", "await Http.remote_addr("),
+                (
+                    "await native_server_configure(",
+                    "await Http.configure_server("
+                ),
+                ("await native_listen_with(", "await Http.listen_with("),
+                ("await native_listen_tls_with(", "await Https.listen_with("),
+                (
+                    "await native_upgrade_websocket(",
+                    "await Http.upgrade_websocket("
+                ),
             ],
             "",
         ),

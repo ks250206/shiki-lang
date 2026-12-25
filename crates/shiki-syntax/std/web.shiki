@@ -9,6 +9,13 @@ import std.url
 pub struct Incoming {
   pub exchange: HttpExchange,
   pub request: http.Request,
+  pub remote_addr: String = "",
+}
+
+impl Incoming {
+  pub fn is_websocket_upgrade(self: Self) -> Bool {
+    is_websocket_upgrade(self.request)
+  }
 }
 
 pub async fn request(address: String, req: http.Request) -> Result[http.Response, String] effects { Async, Network } {
@@ -37,8 +44,9 @@ pub async fn accept(server: HttpServer) -> Result[Option[Incoming], String] effe
     None => Ok(None),
     Some(parts) => {
       let (exchange, method, path, headers, body) = parts
+      let peer = await native_remote_addr(exchange)?
       let req = http.Request { method: method, path: path, headers: headers, body: body }
-      Ok(Some(Incoming { exchange: exchange, request: req }))
+      Ok(Some(Incoming { exchange: exchange, request: req, remote_addr: peer }))
     },
   }
 }
@@ -116,16 +124,115 @@ pub async fn serve_async(server: HttpServer, handle: async fn(http.Request) -> R
   }
 }
 
-// Settings for serve_concurrent (ADR 0069). count is the number of requests
-// to serve (0 serves until the server closes); limit is how many handlers may
-// run at the same time (1..32, the task limit of one structured group).
+// Settings for serve_concurrent, serve_until_signal, serve_stream,
+// serve_stream_until_signal, and configure_server (ADR 0069, ADR 0392).
+// - count: requests to serve (0 serves until the server closes)
+// - limit: max concurrent handlers (1..=policy http_max_handlers, default 8)
+// - max_connections: optional cap on concurrent TCP connections (None = policy default 32)
+// - max_h2_streams: optional cap on HTTP/2 concurrent streams (None = policy default 16)
+// - response_timeout_ms: optional accept->respond timeout in ms (None = policy default 10000)
 pub struct ServeOptions {
-  pub count: Int,
-  pub limit: Int,
+  pub count: Int = 0,
+  pub limit: Int = 8,
+  pub max_connections: Option[Int] = None,
+  pub max_h2_streams: Option[Int] = None,
+  pub response_timeout_ms: Option[Int] = None,
 }
 
 pub fn serve_options() -> ServeOptions {
-  ServeOptions { count: 0, limit: 8 }
+  ServeOptions { .. }
+}
+
+fn check_positive_option(value: Option[Int], name: String) -> Result[Int, String] {
+  match value {
+    None => Ok(0),
+    Some(n) => {
+      if n < 1 {
+        return Err(name + " must be >= 1")
+      }
+      Ok(n)
+    },
+  }
+}
+
+fn check_serve_options(options: ServeOptions) -> Result[(Int, Int, Int, Int), String] {
+  if options.count < 0 {
+    return Err("invalid serve options: count must be >= 0")
+  }
+  if options.limit < 1 {
+    return Err("invalid serve options: limit must be >= 1")
+  }
+  let max_conn = check_positive_option(options.max_connections, "max_connections")?
+  let max_h2 = check_positive_option(options.max_h2_streams, "max_h2_streams")?
+  let resp_ms = check_positive_option(options.response_timeout_ms, "response_timeout_ms")?
+  Ok((options.limit, max_conn, max_h2, resp_ms))
+}
+
+// Apply ServeOptions limits and response timeout to an HttpServer, validated
+// fail-closed against policy upper bounds (ADR 0392).
+pub async fn configure_server(server: HttpServer, options: ServeOptions) -> Result[Unit, String] effects { Async, Network } {
+  let (limit, max_conn, max_h2, resp_ms) = check_serve_options(options)?
+  await native_server_configure(server, limit, max_conn, max_h2, resp_ms)
+}
+
+// Listen on plain HTTP with ServeOptions applied before the accept loop
+// starts, so no connection can be accepted under unconfigured defaults.
+pub async fn listen_with(address: String, options: ServeOptions) -> Result[HttpServer, String] effects { Async, Network } {
+  let (limit, max_conn, max_h2, resp_ms) = check_serve_options(options)?
+  await native_listen_with(address, limit, max_conn, max_h2, resp_ms)
+}
+
+// Listen on HTTPS/TLS with ServeOptions applied before the accept loop
+// starts, so the first TLS/HTTP/2 connection observes the configured limits.
+pub async fn listen_tls_with(address: String, options: ServeOptions) -> Result[HttpServer, String] effects { Async, Network } {
+  let (limit, max_conn, max_h2, resp_ms) = check_serve_options(options)?
+  await native_listen_tls_with(address, limit, max_conn, max_h2, resp_ms)
+}
+
+// Return the remote peer address ("ip:port" or "[ipv6]:port") of an accepted
+// HTTP exchange (ADR 0392).
+pub async fn remote_addr(exchange: HttpExchange) -> Result[String, String] effects { Async, Network } {
+  await native_remote_addr(exchange)
+}
+
+fn has_header_token(headers: Array[(String, String)], name: String, token: String) -> Bool {
+  let wanted = web_ascii_lower(token)
+  for value in http.header_values(headers, name) {
+    for part in value.split(",") {
+      if web_ascii_lower(part.trim()) == wanted {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn check_websocket_upgrade_request(method: String, headers: Array[(String, String)]) -> Bool {
+  method == "GET" && has_header_token(headers, "upgrade", "websocket") && has_header_token(headers, "connection", "upgrade")
+}
+
+// Whether an incoming HTTP request carries WebSocket upgrade headers
+// (GET + Upgrade: websocket + Connection: Upgrade).
+pub fn is_websocket_upgrade(req: http.Request) -> Bool {
+  check_websocket_upgrade_request(req.method, req.headers)
+}
+
+// Validate an RFC 6455 HTTP/1.1 WebSocket upgrade request, send 101 Switching
+// Protocols, and return a standard WebSocket handle on the same connection.
+pub async fn upgrade_websocket(item: Incoming) -> Result[WebSocket, String] effects { Async, Network } {
+  await native_upgrade_websocket(item.exchange, [])
+}
+
+pub async fn upgrade_websocket_with_headers(item: Incoming, headers: Array[(String, String)]) -> Result[WebSocket, String] effects { Async, Network } {
+  await native_upgrade_websocket(item.exchange, headers)
+}
+
+pub async fn upgrade_stream_websocket(item: StreamIncoming) -> Result[WebSocket, String] effects { Async, Network } {
+  await native_upgrade_websocket(item.exchange, [])
+}
+
+pub async fn upgrade_stream_websocket_with_headers(item: StreamIncoming, headers: Array[(String, String)]) -> Result[WebSocket, String] effects { Async, Network } {
+  await native_upgrade_websocket(item.exchange, headers)
 }
 
 // One lane: claim a request slot, then accept, handle and answer one request,
@@ -168,9 +275,21 @@ async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.
   Ok(first)
 }
 
-// Split only while the enclosing task groups leave room for both children.
+fn lane_count(options: ServeOptions, avail: Int) -> Int {
+  let want = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
+  if avail < 1 {
+    1
+  } else if want < avail {
+    want
+  } else {
+    avail
+  }
+}
+
+// Split into exactly `n` concurrent handler lanes (bounded once up front by
+// Http.worker_limit so non-power-of-two counts like 37 or 40 keep every lane).
 async fn lanes(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, count: Int, claimed: Atomic[Int], stopped: Atomic[Int], n: Int) -> Result[Option[String], String] effects { Async, Network | e } {
-  if n <= 1 || await Http.worker_limit(server)? < 2 {
+  if n <= 1 {
     return await lane(server, handle, count, claimed, stopped)
   }
   let half = n / 2
@@ -188,12 +307,11 @@ async fn lanes(server: HttpServer, handle: async fn(http.Request) -> Result[http
 // serving continues; with a positive count, a failure is returned after that
 // many requests.
 pub async fn serve_concurrent(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, options: ServeOptions) -> Result[Unit, String] effects { Async, Network | e } {
-  if options.count < 0 || options.limit < 1 || options.limit > 32 {
-    return Err("invalid serve options: count must be >= 0 and limit in 1..32")
-  }
+  await configure_server(server, options)?
+  let avail = await Http.worker_limit(server)?
   let claimed = await Atomic.new(0)?
   let stopped = await Atomic.new(0)?
-  let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
+  let n = lane_count(options, avail)
   let result = await Http.while_open(server, lanes(server, handle, options.count, claimed, stopped, n))?
   match result? {
     Some(message) => Err(message),
@@ -205,8 +323,9 @@ pub async fn serve_concurrent(server: HttpServer, handle: async fn(http.Request)
 // request count or because a stopped server has drained. Ok carries the first
 // handler failure, so a handler's message never reads as a server state.
 async fn serving(server: HttpServer, handle: async fn(http.Request) -> Result[http.Response, String] effects { Async | e }, options: ServeOptions, stopped: Atomic[Int]) -> Result[Option[String], String] effects { Async, Network | e } {
+  let avail = await Http.worker_limit(server)?
   let claimed = await Atomic.new(0)?
-  let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
+  let n = lane_count(options, avail)
   (await Http.while_open(server, lanes(server, handle, options.count, claimed, stopped, n)))?
 }
 
@@ -251,9 +370,7 @@ pub async fn serve_until_signal(server: HttpServer, handle: async fn(http.Reques
   if grace_ms < 0 || grace_ms > 600000 {
     return Err("grace_ms must be in 0..600000")
   }
-  if options.count < 0 || options.limit < 1 || options.limit > 32 {
-    return Err("invalid serve options: count must be >= 0 and limit in 1..32")
-  }
+  await configure_server(server, options)?
   let stopped = await Atomic.new(0)?
   (await Signal.listen())?
   let (_, outcome) = await Task.select(serving(server, handle, options, stopped), stopping(server, grace_ms, stopped))
@@ -291,6 +408,19 @@ async fn native_stream_respond(exchange: HttpExchange, status: Int, headers: Arr
 async fn native_stream_end(exchange: HttpExchange, complete: Int) -> Result[Unit, String] effects { Async, Network } { Err(unavailable()) }
 
 async fn native_stream_abort(body: TcpStream) -> Result[Unit, String] effects { Async, Network } { Err(unavailable()) }
+
+// Transport functions for HTTP server extensions (ADR 0392).
+fn server_ext_unavailable() -> String { "HTTP server extensions are not available on this target" }
+
+async fn native_remote_addr(exchange: HttpExchange) -> Result[String, String] effects { Async, Network } { Err(server_ext_unavailable()) }
+
+async fn native_server_configure(server: HttpServer, limit: Int, max_connections: Int, max_h2_streams: Int, response_timeout_ms: Int) -> Result[Unit, String] effects { Async, Network } { Err(server_ext_unavailable()) }
+
+async fn native_listen_with(address: String, limit: Int, max_connections: Int, max_h2_streams: Int, response_timeout_ms: Int) -> Result[HttpServer, String] effects { Async, Network } { Err(server_ext_unavailable()) }
+
+async fn native_listen_tls_with(address: String, limit: Int, max_connections: Int, max_h2_streams: Int, response_timeout_ms: Int) -> Result[HttpServer, String] effects { Async, Network } { Err(server_ext_unavailable()) }
+
+async fn native_upgrade_websocket(exchange: HttpExchange, headers: Array[(String, String)]) -> Result[WebSocket, String] effects { Async, Network } { Err(server_ext_unavailable()) }
 
 // The bounds of one streamed body. limit is its size in bytes and idle_ms the
 // longest wait for one step of it: for the next bytes to arrive, or for the
@@ -394,10 +524,12 @@ pub struct StreamIncoming {
   pub path: String,
   pub headers: Array[(String, String)],
   pub body: TcpStream,
+  pub remote_addr: String = "",
 }
 
 impl StreamIncoming {
   pub fn header(self: Self, name: String) -> Option[String] { http.header(self.headers, name) }
+  pub fn is_websocket_upgrade(self: Self) -> Bool { check_websocket_upgrade_request(self.method, self.headers) }
 }
 
 // The next request, or None after a second without one. A server from
@@ -408,7 +540,8 @@ pub async fn accept_stream(server: HttpServer) -> Result[Option[StreamIncoming],
     None => Ok(None),
     Some(parts) => {
       let (exchange, method, path, headers, body) = parts
-      Ok(Some(StreamIncoming { exchange: exchange, method: method, path: path, headers: headers, body: body }))
+      let peer = await native_remote_addr(exchange)?
+      Ok(Some(StreamIncoming { exchange: exchange, method: method, path: path, headers: headers, body: body, remote_addr: peer }))
     },
   }
 }
@@ -538,7 +671,7 @@ async fn stream_lane(server: HttpServer, handle: async fn(StreamIncoming) -> Res
 }
 
 async fn stream_lanes(server: HttpServer, handle: async fn(StreamIncoming) -> Result[Unit, String] effects { Async | e }, count: Int, claimed: Atomic[Int], stopped: Atomic[Int], n: Int) -> Result[Option[String], String] effects { Async, Network | e } {
-  if n <= 1 || await Http.worker_limit(server)? < 2 {
+  if n <= 1 {
     return await stream_lane(server, handle, count, claimed, stopped)
   }
   let half = n / 2
@@ -552,8 +685,9 @@ async fn stream_lanes(server: HttpServer, handle: async fn(StreamIncoming) -> Re
 }
 
 async fn stream_serving(server: HttpServer, handle: async fn(StreamIncoming) -> Result[Unit, String] effects { Async | e }, options: ServeOptions, stopped: Atomic[Int]) -> Result[Option[String], String] effects { Async, Network | e } {
+  let avail = await Http.worker_limit(server)?
   let claimed = await Atomic.new(0)?
-  let n = if options.count > 0 && options.count < options.limit { options.count } else { options.limit }
+  let n = lane_count(options, avail)
   (await Http.while_open(server, stream_lanes(server, handle, options.count, claimed, stopped, n)))?
 }
 
@@ -561,9 +695,7 @@ async fn stream_serving(server: HttpServer, handle: async fn(StreamIncoming) -> 
 // A handler completes a streamed response with Io.close. One that returns
 // before that resets it.
 pub async fn serve_stream(server: HttpServer, handle: async fn(StreamIncoming) -> Result[Unit, String] effects { Async | e }, options: ServeOptions) -> Result[Unit, String] effects { Async, Network | e } {
-  if options.count < 0 || options.limit < 1 || options.limit > 32 {
-    return Err("invalid serve options: count must be >= 0 and limit in 1..32")
-  }
+  await configure_server(server, options)?
   let stopped = await Atomic.new(0)?
   match await stream_serving(server, handle, options, stopped)? {
     Some(message) => Err(message),
@@ -580,9 +712,7 @@ pub async fn serve_stream_until_signal(server: HttpServer, handle: async fn(Stre
   if grace_ms < 0 || grace_ms > 600000 {
     return Err("grace_ms must be in 0..600000")
   }
-  if options.count < 0 || options.limit < 1 || options.limit > 32 {
-    return Err("invalid serve options: count must be >= 0 and limit in 1..32")
-  }
+  await configure_server(server, options)?
   let stopped = await Atomic.new(0)?
   (await Signal.listen())?
   let (_, outcome) = await Task.select(stream_serving(server, handle, options, stopped), stopping(server, grace_ms, stopped))
