@@ -57,12 +57,7 @@ fn runtime_error(stderr: &str) -> Option<Diagnostic> {
         .unwrap_or(stderr)
         .split_once(": error[")?;
     let (code, msg) = rest.split_once("]: ")?;
-    let code = [
-        "SHK-B001", "SHK-E001", "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005",
-        "SHK-R006", "SHK-R007", "SHK-R008", "SHK-R009", "SHK-R011", "SHK-R012",
-    ]
-    .into_iter()
-    .find(|x| *x == code)?;
+    let code = shiki_compiler::runtime_code(code)?;
     // Core appends bounded frames to the raw position field. Names may
     // contain module separators, so split only the three numeric fields.
     let mut parts = position.split('|');

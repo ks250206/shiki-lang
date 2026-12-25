@@ -53,13 +53,14 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
 | `shiki run file.shiki --target jit` / `shiki test file.shiki --target jit` | [Cranelift でプロセス内にコンパイルして実行](#cranelift-jit)。全体を実行前に判定し、範囲外なら何も実行せずに `SHK-B001` |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行。テストが 1 つも無ければ `no tests found` と表示（終了コード 0） |
+| `shiki test --list` | Stage 2 のケース一覧を実行せずに表示 |
 | `shiki test --filter TEXT` / `--failed` | [名前に `TEXT` を含むテスト、前回失敗したテストだけを実行](../../guide/contracts/#テストを選んで実行する) |
 | `shiki test --no-capture` | 成功したテストの出力も表示（既定では失敗したテストの出力だけを表示） |
 | `shiki test -u` / `--update-snapshots` | [一致しないスナップショットを書き換える](../../guide/contracts/#スナップショットテスト) |
 | `shiki test --timeout-ms N` | [各テストと前後処理の実行時間の上限を変える（既定は 10000 ms）](../../guide/contracts/#非同期テストとタイムアウト) |
 | `shiki test --watch` | ファイルの変更を監視してテストを再実行 |
 | `shiki check --watch` / `shiki run --watch` | 変更のたびに検査（成功すると `checked FILE`）またはインタプリタでの実行をやり直す。`--target` で別の実行先を選んだ `run` と `--stdin` には使えない |
-| `shiki test --coverage-lcov FILE` / `--junit FILE` | [行カバレッジを LCOV、結果を JUnit XML に書き出す](../../guide/contracts/#カバレッジと-ci-向けの出力) |
+| `shiki test --frontend stage0 --coverage-lcov FILE` / `--junit FILE` | [行カバレッジを LCOV、結果を JUnit XML に書き出す](../../guide/contracts/#カバレッジと-ci-向けの出力) |
 | `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](../../next/packages/)。足りない親ディレクトリも作成。パッケージ名は英字で始め、英数字・`-`・`_` を使う |
 | `shiki init [--name NAME]` | 現在のディレクトリを初期化。ディレクトリ名がパッケージ名に使えないときは `--name` で指定。`src/lib.shiki` だけがあればライブラリとして初期化 |
 | `shiki add numbers --path ../numbers` | ローカル依存を登録（`shiki.lock` があれば更新） |

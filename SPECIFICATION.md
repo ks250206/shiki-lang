@@ -1064,6 +1064,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | --- | --- |
 | [ADR 0389](specification/0389-requires-stage2-routing-and-diagnostics.md) | パッケージ全体の `requires_stage2` 二段階判定と Stage 2 診断抜け補完（小さい M0） |
 | [ADR 0390](specification/0390-stage2-versioned-query-api-and-bundle-effects.md) | Stage 2 の版管理された問い合わせ API（`module-info` / `analysis`）と `Bundle::effects` 移行 |
+| [ADR 0399](specification/0399-unified-test-plan-and-runner.md) | Stage 2 のテスト計画と結果形式、単一実行ファイルによるケースごとの隔離実行 |
 
 ## 15. 保留事項
 

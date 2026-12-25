@@ -1,0 +1,194 @@
+module test_rules
+
+import ast
+import lexer
+import moves
+import resolve
+import types
+import types.{Ty}
+
+// Describe nodes are postorder, so prepend each enclosing scope.
+pub fn scope(tree: ast.Tree, start: Int) -> String {
+  let mut path = ""
+  for node in tree.nodes {
+    if node.kind == "Describe" && node.start < start && start < node.end {
+      for token in tree.input.tokens {
+        if token.start > node.start && token.kind == lexer.Kind.String {
+          if let Ok(lexer.Literal.Text(name)) = lexer.decode(tree.input.source, token, false) { path = name + "/" + path }
+          break
+        }
+      }
+    }
+  }
+  path
+}
+
+// Split the outer case list only. A tuple or array is one literal argument.
+pub fn parameters(tree: ast.Tree, attr: ast.Attribute) -> Array[String] {
+  let mut depth = 0
+  let mut start = -1
+  let mut end = -1
+  let mut values: Array[String] = []
+  for t in tree.input.tokens {
+    if t.start < attr.span.start || t.end > attr.span.end || t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline { continue }
+    let word = lexer.text(tree.input.source, t)
+    if depth == 0 {
+      if word == "[" { depth = 1 }
+      continue
+    }
+    if depth == 1 && (word == "," || word == "]") {
+      if start >= 0 { values = values.push(lexer.excerpt(tree.input.source, start, end)) }
+      if word == "]" { break }
+      start = -1
+      continue
+    }
+    if start < 0 { start = t.start }
+    end = t.end
+    if word == "(" || word == "[" { depth += 1 }
+    if word == ")" || word == "]" { depth -= 1 }
+  }
+  values
+}
+
+// Return the next token after one literal of the expected type.
+fn literal(input: lexer.Lexed, pos: Int, ty: Ty, depth: Int) -> Option[Int] {
+  if depth > 64 {
+    return None
+  }
+  let token = input.tokens.get(pos)?
+  let word = lexer.text(input.source, token)
+  if word == "(" || word == "[" {
+    let tuple = word == "("
+    let end = if tuple { ")" } else { "]" }
+    let items = match ty {
+      Ty.TyNamed(n, ts) if tuple && n == types.TUPLE => ts,
+      Ty.TyArray(t) if !tuple => [t],
+      _ => return None,
+    }
+    let mut i = pos + 1
+    let mut count = 0
+    while lexer.text(input.source, input.tokens.get(i)?) != end {
+      i = literal(input, i, items.get(if tuple { count } else { 0 })?, depth + 1)?
+      count += 1
+      if lexer.text(input.source, input.tokens.get(i)?) != "," { break }
+      i += 1
+    }
+    if lexer.text(input.source, input.tokens.get(i)?) != end || (tuple && count != items.len()) {
+      return None
+    }
+    return Some(i + 1)
+  }
+  let negative = word == "-"
+  let i = if negative { pos + 1 } else { pos }
+  let value = input.tokens.get(i)?
+  if negative && value.kind != lexer.Kind.Int && value.kind != lexer.Kind.Float {
+    return None
+  }
+  if value.kind == lexer.Kind.Ident && word != "true" && word != "false" {
+    return None
+  }
+  if ![lexer.Kind.Ident, lexer.Kind.Int, lexer.Kind.Float, lexer.Kind.Char, lexer.Kind.String].contains(value.kind) {
+    return None
+  }
+  let decoded = match lexer.decode(input.source, value, negative) { Ok(v) => v, Err(_) => return None, }
+  let actual = match decoded {
+    lexer.Literal.Int(_) => Ty.TyInt,
+    lexer.Literal.Float(_) => Ty.TyF64,
+    lexer.Literal.Character(_) => Ty.TyChar,
+    lexer.Literal.Text(_) => Ty.TyString,
+    lexer.Literal.Bool(_) => Ty.TyBool,
+    _ => return None,
+  }
+  if ty == actual { Some(i + 1) } else { None }
+}
+
+fn accepts(text: String, params: Array[Ty]) -> Bool {
+  if params.is_empty() {
+    return false
+  }
+  let input = lexer.lex(text)
+  let tokens = input.tokens.iter().filter(fn(t: lexer.Token) { t.kind != lexer.Kind.Trivia && t.kind != lexer.Kind.Newline && t.kind != lexer.Kind.Eof }).collect()
+  let ty = if params.len() == 1 { params[0] } else { types.tuple(params) }
+  literal(lexer.Lexed { tokens, ..input }, 0, ty, 0) == Some(tokens.len())
+}
+
+// Hooks are visible throughout their group, including earlier declarations.
+// A Unit setup leaves the enclosing fixture in place.
+pub fn validate(g: resolve.Globals, md: resolve.Module, rules: moves.Rules) -> Result[Unit, resolve.Problem] {
+  let tree = md.program.cst
+  let mut hooks: Set[String] = Set.new()
+  let mut fixtures: Map[String, Ty] = Map.new()
+  for f in md.program.functions {
+    for attr in f.attributes {
+      let role = attr.name.text
+      if role != "before_each" && role != "after_each" { continue }
+      let id = f.signature.name
+      let group = scope(tree, id.span.start)
+      let sig = g.functions.get(md.prefix + id.text).unwrap()
+      if hooks.contains(role + group) {
+        return Err(resolve.problem("SHK-T002", sig.decl, "duplicate @" + role + " in this scope"))
+      }
+      hooks = hooks.insert(role + group)
+      if role == "before_each" && sig.result != Ty.TyUnit {
+        moves.copyable(rules, sig.decl, sig.result, "a @before_each fixture is shared by every test of its scope")?
+        fixtures = fixtures.insert(group, sig.result)
+      }
+      if role == "after_each" && sig.result != Ty.TyUnit {
+        return Err(resolve.problem("SHK-T002", sig.decl, "@after_each must return Unit"))
+      }
+    }
+  }
+  for f in md.program.functions {
+    for attr in f.attributes {
+      let role = attr.name.text
+      if !["test", "before_each", "after_each"].contains(role) { continue }
+      let id = f.signature.name
+      let sig = g.functions.get(md.prefix + id.text).unwrap()
+      let group = scope(tree, id.span.start)
+      let mut best = -1
+      let mut params = sig.params
+      let mut fixture = Ty.TyUnit
+      for (path, t) in fixtures.iter() {
+        if path.len() > best && group.starts_with(path) && (role != "before_each" || path != group) {
+          best = path.len()
+          fixture = t
+        }
+      }
+      if best >= 0 {
+        if params.get(0) != Some(fixture) {
+          return Err(resolve.problem("SHK-T002", sig.decl, "@" + role + " requires a fixture of type " + types.show(fixture) + " as its first parameter"))
+        }
+        params = params.iter().skip(1).collect()
+      }
+      if role != "test" {
+        if !params.is_empty() {
+          return Err(resolve.problem("SHK-T002", sig.decl, "@" + role + " has unexpected parameters"))
+        }
+        continue
+      }
+      let snapshot = attr.arguments.iter().any(fn(a: ast.Name) { a.text == "snapshot" })
+      let valid = match sig.result { Ty.TyUnit | Ty.TyOption(Ty.TyUnit) | Ty.TyResult(Ty.TyUnit, _) => true, _ => false }
+      if snapshot && sig.result != Ty.TyString {
+        return Err(resolve.problem("SHK-T002", sig.decl, "@test(snapshot) must return the snapshot String"))
+      }
+      let cases = attr.arguments.iter().any(fn(a: ast.Name) { a.text == "cases" })
+      if (!snapshot && !valid) || (!cases && !params.is_empty()) {
+        let detail = if params.is_empty() { "this one returns " + types.show(sig.result) } else { "parameters receive case values with @test(cases = [...]) or the fixture of an enclosing @before_each" }
+        return Err(resolve.problem("SHK-T002", sig.decl, "@test requires a parameterless function that returns Unit, Result[Unit, E] or Option[Unit]; " + detail))
+      }
+      if cases {
+        let at = resolve.Loc { file: md.file, start: attr.span.start, end: attr.span.end }
+        let values = parameters(tree, attr)
+        if values.is_empty() {
+          return Err(resolve.problem("SHK-T002", at, "@test expects nonempty cases"))
+        }
+        for value in values {
+          if !accepts(value, params) {
+            return Err(resolve.problem("SHK-T002", at, "@test case " + value + " does not match the parameters"))
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}

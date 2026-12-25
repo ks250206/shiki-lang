@@ -21,7 +21,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki build PATH --target TARGET [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, WasmGC, JS/TS, Browser, Component, WIT, Core IR, or Python/Rust/C# FFI |
 | `shiki build app.shiki --target component --wit FILE.wit\|directory [--world NAME]` | [Build a component for an existing WIT](../../guide/wit/#build-a-component-for-an-existing-wit). Use `--world` if there are several worlds. Imported functions can be called if they only use numbers, `bool` and `char` |
 | `shiki wit-bindings FILE.wit\|directory [--world NAME] [-o FILE.shiki]` | [Generate typed calls from WIT](../../guide/wit/) on standard output or in a new file |
-| `shiki test [PATH] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--coverage-lcov FILE] [--junit FILE] [--no-capture]` | Run `@test` functions with snapshots, LCOV coverage, and JUnit XML |
+| `shiki test [PATH] [--list] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--junit FILE] [--no-capture]` | [List and run Stage 2 tests with snapshots and JUnit XML](../../guide/tools/#run-stage-2-tests-in-ci). LCOV requires `--frontend stage0 --coverage-lcov FILE` |
 | `shiki run PATH --target jit` / `shiki test [PATH] --target jit` | [Compile in-process with Cranelift and run](#cranelift-jit); the whole program is checked first, and anything unsupported exits with `SHK-B001` before it runs |
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
 | `shiki lint [PATH] [--fix]` | Static lint checks (`SHK-W001`–`W010`) and auto-formatting |

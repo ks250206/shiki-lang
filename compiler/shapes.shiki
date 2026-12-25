@@ -382,7 +382,7 @@ fn generated(name: String) -> ir.Named { ir.Named { name, span: ir.synthetic() }
 
 fn field(name: String, i: Int) -> ir.Field { ir.Field { item: generated(name), ty: ir.Ty.Param(i) } }
 
-fn builtin(name: String) -> ir.Adt {
+pub fn builtin(name: String) -> ir.Adt {
   let mut params = [generated("T")]
   let mut variants: Array[ir.Variant] = []
   if name == "Option" {

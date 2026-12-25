@@ -89,7 +89,8 @@ async fn invoke(source: String, args: Array[String], located: Bool, policy: Stri
     await shiki_emit_v1(scalars(dir))
   } else {
     if args.len() >= 9 && args[7] != "" { await Fs.write_text(dir + "/capture", "")? }
-    let output = await Process.spawn("\0emit-bin", [dir, source, policy], "", [], "")?
+    let request = if mode == "test" { [dir, source, policy, args[6]] } else { [dir, source, policy] }
+    let output = await Process.spawn("\0emit-bin", request, "", [], "")?
     Ok(output.code)
   }
   match result {

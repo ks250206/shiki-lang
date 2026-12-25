@@ -220,6 +220,8 @@ fn package_tests_dir_check_and_test_mode_parity() {
         &cache,
         &[
             "test",
+            "--frontend",
+            "stage0", // Only the interpreter supplies line probes (ADR 0399).
             "--coverage-lcov",
             lcov_file.to_str().unwrap(),
             "--format=json",

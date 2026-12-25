@@ -1265,6 +1265,10 @@ fn clear_readonly_regular_file(path: &Path) {
     }
     let mut perms = meta.permissions();
     if perms.readonly() {
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows read-only attribute"
+        )]
         perms.set_readonly(false);
         let _ = fs::set_permissions(path, perms);
     }
@@ -1284,6 +1288,7 @@ fn unlink_symlink_only(path: &Path) -> io::Result<RemoveOutcome> {
                 Err(e) => Err(e),
             }
         }
+        #[cfg(not(windows))]
         Err(e) => Err(e),
     }
 }

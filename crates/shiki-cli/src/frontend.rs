@@ -1037,7 +1037,9 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     while let Some(flag) = iter.next() {
         let value = if takes_value(flag) {
             iter.next()
-                .filter(|v| !v.is_empty() && !v.starts_with('-'))?
+                .filter(|v| {
+                    (!v.is_empty() || (cmd == "test" && flag == "--filter")) && !v.starts_with('-')
+                })?
                 .as_str()
         } else {
             ""
@@ -1066,6 +1068,12 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             "--pipeline" | "--release" | "--explain" => native_options = true,
             "--offline" if cmd == "check" => (),
             "--registry" if cmd == "check" => (),
+            "--list" | "--failed" | "--no-capture" | "-u" | "--update-snapshots" | "--junit"
+            | "--coverage-lcov"
+                if cmd == "test" => {}
+            s if cmd == "test" && matches!(s.split('=').next(), Some("--coverage" | "--lcov")) => {
+                return Some((args.to_vec(), false));
+            }
             "--offline" | "-u" | "--update-snapshots" | "--no-capture" | "--failed" => {
                 host = true;
                 if cmd == "test" {
@@ -1636,11 +1644,8 @@ mod tests {
         assert!(preflight);
         assert_eq!(args, meta(&["--for-host-meta", "prove:wasm"]));
         let (args, preflight) = route(&format!("test --junit report.xml {p}")).unwrap();
-        assert!(preflight);
-        assert_eq!(
-            args,
-            ["test", "--for-host", "test option(s) --junit", p.as_ref()]
-        );
+        assert!(!preflight);
+        assert_eq!(args, ["test", "--junit", "report.xml", p.as_ref()]);
     }
 
     #[test]

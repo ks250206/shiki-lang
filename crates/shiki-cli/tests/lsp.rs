@@ -2052,6 +2052,10 @@ fn make_writable(path: &std::path::Path) {
     }
     #[cfg(not(unix))]
     {
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "non-Unix read-only attribute"
+        )]
         perms.set_readonly(false);
     }
     std::fs::set_permissions(path, perms).unwrap();
