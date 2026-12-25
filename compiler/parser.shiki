@@ -3513,18 +3513,20 @@ fn until(p: Input, a: Int, b: Int, stops: Array[String]) -> Int {
 fn row(p: Input, i: Int) -> Effects {
   let mut labels: Array[Name] = []
   let mut tail: Option[Name] = None
-  let open = nl(p, i + 1)
-  if p.w[i] == "effects" && p.w[open] == "{" {
-    let end = p.close[open]
-    let bar = until(p, open + 1, end, ["|"])
-    let mut j = open + 1
-    while j < bar {
-      let first = name(p, j)
-      let qualified = j + 2 < bar && p.w[j + 1] == "." && p.aliases.contains(first.text)
-      if !sep(first.text) { labels = labels.push(if qualified { Name { text: first.text + "::" + p.w[j + 2], span: span(p, j, j + 3) } } else { first }) }
-      j += if qualified { 3 } else { 1 }
+  if i >= 0 && i < p.w.len() && p.w[i] == "effects" && i + 1 < p.w.len() {
+    let open = nl(p, i + 1)
+    if open < p.w.len() && p.w[open] == "{" {
+      let end = p.close[open]
+      let bar = until(p, open + 1, end, ["|"])
+      let mut j = open + 1
+      while j < bar {
+        let first = name(p, j)
+        let qualified = j + 2 < bar && p.w[j + 1] == "." && p.aliases.contains(first.text)
+        if !sep(first.text) { labels = labels.push(if qualified { Name { text: first.text + "::" + p.w[j + 2], span: span(p, j, j + 3) } } else { first }) }
+        j += if qualified { 3 } else { 1 }
+      }
+      if bar + 1 < end { tail = Some(name(p, bar + 1)) }
     }
-    if bar + 1 < end { tail = Some(name(p, bar + 1)) }
   }
   Effects { labels, tail }
 }
@@ -5082,7 +5084,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
       let start = nl(p, i + 1)
       i = until(p, start, b, ["effects", "requires", "ensures", "decreases", "where", "{", "\n", ";"])
       result = Some(ty(p, start, i))
-    } else if w == "effects" && p.w[nl(p, i + 1)] == "{" {
+    } else if w == "effects" && i + 1 < p.w.len() && p.w[nl(p, i + 1)] == "{" {
       let open = nl(p, i + 1)
       effect_row = row(p, i)
       i = p.close[open] + 1

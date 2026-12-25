@@ -485,6 +485,8 @@ pub async fn fetch() -> Int effects { Async, Network } { 1 }
 "#
         .into(),
     ));
+    // Round 2 P1 #1: function type at EOF with no trailing newline (`row()` bounds check)
+    owned.push(("fn_type_eof.shiki".into(), "type F = fn(Int) -> Int".into()));
 
     let refs: Vec<(&str, &str)> = owned
         .iter()
@@ -961,6 +963,8 @@ fn cli_query_error_exit_codes_empty_modules_and_json_hygiene() {
         "{not json",
         r#"{"documentVersion":1,"graphGeneration":2,"modules":[{"key":"@","path":"a.shiki","source":"fn f() {}"}]}"#,
         r#"{"schemaVersion":99,"documentVersion":1,"graphGeneration":2,"modules":[{"key":"@","path":"a.shiki","source":"fn f() {}"}]}"#,
+        r#"{"schemaVersion":1,"graphGeneration":2,"modules":[{"key":"@","path":"a.shiki","source":"fn f() {}"}]}"#,
+        r#"{"schemaVersion":1,"documentVersion":1,"modules":[{"key":"@","path":"a.shiki","source":"fn f() {}"}]}"#,
         r#"{"schemaVersion":1,"documentVersion":-1,"graphGeneration":2,"modules":[{"key":"@","path":"a.shiki","source":"fn f() {}"}]}"#,
         r#"{"schemaVersion":1,"documentVersion":1,"graphGeneration":-5,"modules":[{"key":"@","path":"a.shiki","source":"fn f() {}"}]}"#,
         r#"{"schemaVersion":1,"documentVersion":3,"graphGeneration":4,"modules":[]}"#,
@@ -1153,6 +1157,182 @@ fn analysis_maps_file_indices_correctly_when_import_order_differs_from_request_o
             .references
             .iter()
             .any(|r| { r.file == 0 && entry_src[r.start..r.end].contains("use_beta") })
+    );
+
+    // 4. Round 2 P1 #2: `resolve.load` failure (`SHK-N004` via selective import of private `beta.hidden`)
+    // when request order is `[@, alpha, beta]` and import order is `beta, alpha`:
+    // both primary diagnostic AND `related` / `suggestedFixes` (`pub `) must target `beta` (file 2), NOT `alpha` (file 1)!
+    let load_fail_entry =
+        "import beta.{hidden}\nimport alpha\npub fn main_fn() -> Int { hidden() + alpha.one() }\n";
+    let load_fail_beta =
+        "// 日本語コメント — beta のみにある非公開関数\nmodule beta\nfn hidden() -> Int { 7 }\n";
+    let load_fail_req = AnalysisRequest {
+        document_version: 6,
+        graph_generation: 13,
+        modules: vec![
+            AnalysisModuleInput {
+                key: "@".into(),
+                path: "src/main.shiki".into(),
+                source: load_fail_entry.into(),
+            },
+            AnalysisModuleInput {
+                key: "alpha".into(),
+                path: "src/alpha.shiki".into(),
+                source: alpha_src.into(),
+            },
+            AnalysisModuleInput {
+                key: "beta".into(),
+                path: "src/beta.shiki".into(),
+                source: load_fail_beta.into(),
+            },
+        ],
+    };
+    let load_fail_resp = query_analysis_via_cli(dir.path(), &stage, &load_fail_req);
+    let n004 = load_fail_resp
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "SHK-N004")
+        .expect("expected SHK-N004 on resolve.load failure for private beta.hidden");
+    let n004_span = n004.span.as_ref().expect("SHK-N004 span");
+    assert_eq!(n004_span.file, 0);
+    assert_eq!(&load_fail_entry[n004_span.start..n004_span.end], "hidden");
+    assert!(
+        n004.related.iter().any(|r| {
+            r.span.file == 2
+                && load_fail_beta.is_char_boundary(r.span.start)
+                && load_fail_beta.is_char_boundary(r.span.end)
+                && &load_fail_beta[r.span.start..r.span.end] == "hidden"
+        }),
+        "expected SHK-N004 related span to target beta (file 2), got {:?}",
+        n004.related
+    );
+    assert!(
+        n004.suggested_fixes.iter().any(|f| {
+            f.edits.len() == 1
+                && f.edits[0].span.file == 2
+                && f.edits[0].replacement == "pub "
+                && load_fail_beta[f.edits[0].span.start..].starts_with("fn hidden")
+        }),
+        "expected SHK-N004 suggestedFix to insert `pub ` before `fn hidden` in beta (file 2), got {:?}",
+        n004.suggested_fixes
+    );
+}
+
+#[test]
+fn analysis_restores_per_module_specialized_trait_names_without_collision() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 per-module specialization test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+
+    // Round 2 P2 #3: Two modules each specialize their own generic trait object
+    // (both receive `ShikiObjectInstance0` independently during per-file specialization).
+    // Verify `moda` restores `dyn Show[Int]` and `modb` restores `dyn Display[String]`!
+    let moda_src = r#"module moda
+pub trait Show[T] {
+  fn show(self: Self) -> T
+}
+pub struct NumBox { pub v: Int }
+impl Show[Int] for NumBox {
+  fn show(self: Self) -> Int { self.v }
+}
+pub fn use_show(s: dyn Show[Int]) -> Int {
+  s.show()
+}
+"#;
+    let modb_src = r#"module modb
+pub trait Display[T] {
+  fn display(self: Self) -> T
+}
+pub struct StrBox { pub s: String }
+impl Display[String] for StrBox {
+  fn display(self: Self) -> String { self.s }
+}
+pub fn use_display(d: dyn Display[String]) -> String {
+  d.display()
+}
+"#;
+    let main_src = r#"import moda
+import modb
+pub fn run() -> Int {
+  let n = moda.use_show(moda.NumBox { v: 1 })
+  let _ = modb.use_display(modb.StrBox { s: "ok" })
+  n
+}
+"#;
+    let req = AnalysisRequest {
+        document_version: 21,
+        graph_generation: 34,
+        modules: vec![
+            AnalysisModuleInput {
+                key: "@".into(),
+                path: "src/main.shiki".into(),
+                source: main_src.into(),
+            },
+            AnalysisModuleInput {
+                key: "moda".into(),
+                path: "src/moda.shiki".into(),
+                source: moda_src.into(),
+            },
+            AnalysisModuleInput {
+                key: "modb".into(),
+                path: "src/modb.shiki".into(),
+                source: modb_src.into(),
+            },
+        ],
+    };
+    let resp = query_analysis_via_cli(dir.path(), &stage, &req);
+    assert!(
+        resp.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        resp.diagnostics
+    );
+
+    let show_sym = resp
+        .symbols
+        .iter()
+        .find(|s| s.name == "use_show" && s.file == 1)
+        .expect("moda.use_show symbol");
+    let show_sig = show_sym.signature.as_deref().unwrap_or("");
+    assert!(
+        show_sig.contains("Show[Int]")
+            && !show_sig.contains("Display[String]")
+            && !show_sig.contains("ShikiObjectInstance"),
+        "moda.use_show signature must restore Show[Int], got: {show_sig}"
+    );
+
+    let display_sym = resp
+        .symbols
+        .iter()
+        .find(|s| s.name == "use_display" && s.file == 2)
+        .expect("modb.use_display symbol");
+    let display_sig = display_sym.signature.as_deref().unwrap_or("");
+    assert!(
+        display_sig.contains("Display[String]")
+            && !display_sig.contains("Show[Int]")
+            && !display_sig.contains("ShikiObjectInstance"),
+        "modb.use_display signature must restore Display[String], got: {display_sig}"
+    );
+
+    for ty in &resp.types {
+        assert!(
+            !ty.ty.contains("ShikiObjectInstance"),
+            "leaked internal ShikiObjectInstance in type: {:?}",
+            ty
+        );
+    }
+    assert!(
+        resp.types.iter().any(|t| {
+            t.span.file == 1 && t.ty.contains("Show[Int]") && !t.ty.contains("Display[String]")
+        }),
+        "expected Show[Int] in moda (file 1) types"
+    );
+    assert!(
+        resp.types.iter().any(|t| {
+            t.span.file == 2 && t.ty.contains("Display[String]") && !t.ty.contains("Show[Int]")
+        }),
+        "expected Display[String] in modb (file 2) types"
     );
 }
 

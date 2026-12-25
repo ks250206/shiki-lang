@@ -31,7 +31,7 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
 
 ### 2. 第 2 段 `analysis`（`schemaVersion: 1`）
 
-- `compiler/query.shiki` に `analysis` を追加し、インメモリ複数モジュールスナップショット（`schemaVersion: 1`、非負 64 ビット整数の `documentVersion`・`graphGeneration`、1 件以上の `modules: [{ key, path, source }]`）に対して構文回復・名前解決・寛容型検査（`infer.check_all(g, true)`）を実行して版管理 JSON を返す。
+- `compiler/query.shiki` に `analysis` を追加し、インメモリ複数モジュールスナップショット（必須フィールド: `schemaVersion: 1`、非負 64 ビット整数の `documentVersion`・`graphGeneration`、1 件以上の `modules: [{ key, path, source }]`。いずれかが欠落・不正な場合は fail-closed エラー）に対して構文回復・名前解決・寛容型検査（`infer.check_all(g, true)`）を実行して版管理 JSON を返す。
 - 応答フィールド:
   - `schemaVersion`（`1`）、`documentVersion`（要求値をそのまま返却）、`graphGeneration`（要求値をそのまま返却）、`files`
   - `diagnostics`: `code`、`severity`、`message`、元ソース `span`（`files: []` の要求エラー時は `null`、決して存在しない `file: 0` を返さない）、`related`（定義箇所・先行宣言・所属関数等の関連スパン）、`suggestedFixes`（`"did you mean"` 置換、`pub ` 追加、`let _ = ` 束縛、`effects { ... }` 付与などの元ソース編集案）
@@ -39,16 +39,16 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
   - `types`: 元ソース UTF-8 バイト範囲ごとの解決済み型文字列
   - `references`: 定義スパン（`definition`）から参照スパン一覧（`references`）への対応
 - **ファイル番号対応と元ソース UTF-8 バイト範囲への逆写像**:
-  - `resolve.load` の DFS import 順ファイル番号を要求配列 `modules` の添字へ明示的に逆写像（`file_map`）し、要求順と import 順が異なる場合や未使用モジュールを含む場合でも診断・参照・修正・シンボルが常に正しい要求ファイル番号と元ソースバイト範囲を指すようにする。
+  - `resolve.load` の DFS import 順ファイル番号を要求配列 `modules` の添字へ明示的に逆写像（`file_map`）し、`resolve.load` 失敗時も一次診断には DFS→要求写像、フォールバック宣言探索（`related` / `suggestedFixes`）には要求順恒等写像を用いることで、要求順と import 順が異なる場合や未使用モジュールを含む場合でも診断・参照・修正・シンボルが常に正しい要求ファイル番号と元ソースバイト範囲を指すようにする。
   - `program.synthetic`（マクロ展開・`comptime` 生成ノード）および `origin.written`（`parser.specialize_marked` による `dyn Generic[...]` 特殊化変換）の双方を経由してすべての範囲を元ソースの UTF-8 バイトオフセットへ復元する。
-  - 内部生成型名 `ShikiObjectInstance*` は型表示・シグネチャ上で元の記述型名（例: `dyn Show[Int]`）へ復元し、ネスト関数のマングル名（`outer$inner`）・局所定数（`NAME%0`）・`newtype` の合成コンストラクタ／`value` ゲッター・`@derive` 由来メソッドはシンボル一覧から除外する。
+  - 内部生成型名 `ShikiObjectInstance*` はファイル単位の置換表とモジュール修飾置換表により衝突なく元の記述型名（例: `dyn Show[Int]`・`dyn Display[String]`）へ復元し、ネスト関数のマングル名（`outer$inner`）・局所定数（`NAME%0`）・`newtype` の合成コンストラクタ／`value` ゲッター・`@derive` 由来メソッドはシンボル一覧から除外する。
 
 ### 3. CLI 標準入出力モードの終了コード規約
 
 - `shiki module-info` / `shiki analysis` を標準入出力 JSON モードで実行した場合、標準出力には常に単一の有効な JSON オブジェクトのみを出力し、標準エラーへ余分な平文を混在させない。
 - 終了コード:
   - `0`: `module-info` で `ok: true` の応答、または `analysis` で有効な要求に対する解析応答（利用者コードの診断有無を問わない）。
-  - `1`: 無効な JSON、未対応／欠落 `schemaVersion`、不正な `documentVersion`/`graphGeneration`、空の `modules: []`、または `module-info` の `ok: false`（構造化 JSON エラーを標準出力へ出力した上で終了）。Stage 0 のみビルドでは `SHK-B002` を出力して終了する。
+  - `1`: 無効な JSON、未対応／欠落 `schemaVersion`、欠落／不正な `documentVersion`・`graphGeneration`、空の `modules: []`、または `module-info` の `ok: false`（構造化 JSON エラーを標準出力へ出力した上で終了）。Stage 0 のみビルドでは `SHK-B002` を出力して終了する。
 
 ## 検証
 
