@@ -137,8 +137,8 @@ pub fn values(arena: Array[ast.Expr], id: Int) -> Array[Int] {
 fn callees(p: hir.Package, file: Int, arena: Array[ast.Expr], id: Int) -> Array[Int] {
   match arena[id].kind {
     Syntax.Expr(ExprKind.Call(n)) => {
-      let target = p.defs.get(hir.key(hir.span(file, n.span)))
-      match p.by_decl.get(target.unwrap_or(-1)) {
+      let target = match hir.def_at(p, file, n.span) { Some(id) => id.value, None => -1 }
+      match p.by_decl.get(target) {
         Some(i) => if p.functions[i].asynchronous { [i] } else { [] },
         None => [],
       }
@@ -233,7 +233,7 @@ pub fn names(p: hir.Package, f: resolve.FnSig) -> Map[Int, String] {
   let file = f.decl.file
   let mut out: Map[Int, String] = Map.new()
   for a in f.function.signature.params {
-    out = out.insert(hir.key(hir.span(file, a.name.span)), a.name.text)
+    out = out.insert(hir.symbol_id(file, a.name.span).value, a.name.text)
   }
   let arena = match p.arenas.get(file) {
     Some(a) => a,
@@ -241,8 +241,8 @@ pub fn names(p: hir.Package, f: resolve.FnSig) -> Map[Int, String] {
   }
   for n in nodes(arena, f.function.body) {
     match arena[n].kind {
-      Syntax.Stmt(Statement.Let(name, _, _)) => { out = out.insert(hir.key(hir.span(file, name.span)), name.text) },
-      Syntax.Pat(ast.Pattern.Bind(name)) => { out = out.insert(hir.key(hir.span(file, name.span)), name.text) },
+      Syntax.Stmt(Statement.Let(name, _, _)) => { out = out.insert(hir.symbol_id(file, name.span).value, name.text) },
+      Syntax.Pat(ast.Pattern.Bind(name)) => { out = out.insert(hir.symbol_id(file, name.span).value, name.text) },
       _ => {},
     }
   }

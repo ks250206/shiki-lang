@@ -17,6 +17,102 @@ pub enum Target { Lambda, Function(Int), Operation(Int), Task(Int) }
 pub struct Lift { pub id: Int, pub target: Target, pub captures: Array[(Int, ir.Ty, ir.Span)], pub output: Ty, pub row: ir.Effects }
 pub struct Job { pub rows: Array[types.Row], pub declaration: Option[(Int, Int)], pub lifted: Option[Lift], pub source: Int, pub args: Array[Ty] }
 
+// Deterministic specialization queue: `items` keeps the exact append-only
+// emission order (0, 1, 2, ...), while side indices answer lookups in O(1).
+pub struct Queue {
+  pub items: Array[Job],
+  pub index: Map[String, Int],
+  pub plain: Map[Int, Int],
+  pub declarations: Map[Int, Int],
+  pub lifted: Map[String, Int],
+}
+
+pub fn empty() -> Queue {
+  Queue { items: [], index: Map.new(), plain: Map.new(), declarations: Map.new(), lifted: Map.new() }
+}
+
+fn target_key(target: Target) -> String {
+  match target {
+    Target.Lambda => "L",
+    Target.Function(i) => "F:" + i.to_string(),
+    Target.Operation(i) => "O:" + i.to_string(),
+    Target.Task(i) => "T:" + i.to_string(),
+  }
+}
+
+fn job_key(source: Int, values: Array[Ty], rows: Array[types.Row]) -> String {
+  let mut vs: Array[String] = []
+  for t in values { vs = vs.push(types.key(t)) }
+  let mut rs: Array[String] = []
+  for r in rows { rs = rs.push(types.row_key(r)) }
+  source.to_string() + "|" + values.len().to_string() + "(" + vs.join(",") + ")|" + rows.len().to_string() + "[" + rs.join(",") + "]"
+}
+
+pub fn push(jobs: Queue, job: Job) -> Queue {
+  let id = jobs.items.len()
+  let items = jobs.items.push(job)
+  if job.declaration.is_none() && job.lifted.is_none() {
+    let key = job_key(job.source, job.args, job.rows)
+    let index = if jobs.index.contains_key(key) { jobs.index } else { jobs.index.insert(key, id) }
+    let plain = if job.args.is_empty() && !jobs.plain.contains_key(job.source) { jobs.plain.insert(job.source, id) } else { jobs.plain }
+    return Queue { items, index, plain, ..jobs }
+  }
+  if let Some((tr, slot)) = job.declaration {
+    let declarations = if slot == 0 && !jobs.declarations.contains_key(tr) { jobs.declarations.insert(tr, id) } else { jobs.declarations }
+    return Queue { items, declarations, ..jobs }
+  }
+  let mut lifted = jobs.lifted
+  if let Some(info) = job.lifted {
+    let tk = target_key(info.target)
+    if info.target != Target.Lambda && info.id >= 0 {
+      let lk = "L:" + tk
+      if !lifted.contains_key(lk) { lifted = lifted.insert(lk, id) }
+    }
+    if let Target.Function(owner) = info.target {
+      let hk = "H:" + info.id.to_string() + ":" + owner.to_string()
+      if !lifted.contains_key(hk) { lifted = lifted.insert(hk, id) }
+    }
+    let uk = "U:" + tk + ":" + types.key(info.output)
+    lifted = lifted.insert(uk, id)
+  }
+  Queue { items, lifted, ..jobs }
+}
+
+pub fn push_checked(jobs: Queue, job: Job, at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
+  let id = jobs.items.len()
+  if id >= MAX_INSTANCES {
+    return Err(hir.reject(at, "instance limit"))
+  }
+  Ok((push(jobs, job), id))
+}
+
+pub fn find_plain(jobs: Queue, source: Int) -> Option[Int] { jobs.plain.get(source) }
+
+pub fn find_lifted(jobs: Queue, target: Target) -> Option[Int] { jobs.lifted.get("L:" + target_key(target)) }
+
+pub fn find_helper(jobs: Queue, marker: Int, owner: Int) -> Option[Int] {
+  jobs.lifted.get("H:" + marker.to_string() + ":" + owner.to_string())
+}
+
+pub fn find_unfold(jobs: Queue, target: Target, step: Ty) -> Option[Int] {
+  jobs.lifted.get("U:" + target_key(target) + ":" + types.key(step))
+}
+
+pub fn request_declarations(jobs: Queue, tr: Int, count: Int, at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
+  if let Some(first) = jobs.declarations.get(tr) {
+    return Ok((jobs, first))
+  }
+  let first = jobs.items.len()
+  if first + count > MAX_INSTANCES {
+    return Err(hir.reject(at, "instance limit"))
+  }
+  let mut out = jobs
+  for slot in 0..<count {
+    out = push(out, Job { rows: [], declaration: Some((tr, slot)), source: -1, lifted: None, args: [] })
+  }
+  Ok((out, first))
+}
+
 // `types.substitute` for an instance: `S.Item` is the associated type of the
 // impl that the argument for S has.
 pub fn instantiate(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
@@ -26,6 +122,14 @@ pub fn instantiate(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty
 
 fn projected(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
   match t {
+    Ty.TyProj(base, item) => {
+      for i in 0..<names.len() {
+        if names[i] == base {
+          return associated(p, values[i], item).unwrap_or(t)
+        }
+      }
+      t
+    },
     Ty.TyOther(text) => {
       if let Some((base, item)) = text.rsplit_once(".") {
         for i in 0..<names.len() { if names[i] == base {
@@ -105,7 +209,7 @@ fn measure(t: Ty, depth: Int) -> Int {
   size
 }
 
-pub fn request(jobs: Array[Job], source: Int, f: resolve.FnSig, args: Array[Ty], result: Ty, at: ir.Span) -> Result[(Array[Job], Int), resolve.Problem] {
+pub fn request(jobs: Queue, source: Int, f: resolve.FnSig, args: Array[Ty], result: Ty, at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
   if args.len() != f.params.len() {
     return Err(hir.reject(at, "arity"))
   }
@@ -136,7 +240,7 @@ pub fn parameters(f: resolve.FnSig) -> Array[String] {
   f.generics.iter().filter(fn(n: String) { Some(n) != f.row.tail }).collect()
 }
 
-pub fn request_call(jobs: Array[Job], source: Int, f: resolve.FnSig, args: Array[Ty], values: Array[Ty], at: ir.Span) -> Result[(Array[Job], Int), resolve.Problem] {
+pub fn request_call(jobs: Queue, source: Int, f: resolve.FnSig, args: Array[Ty], values: Array[Ty], at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
   let mut rows: Array[types.Row] = []
   if f.row.tail.is_some() {
     if args.len() != f.params.len() || values.len() != parameters(f).len() {
@@ -155,23 +259,26 @@ pub fn request_call(jobs: Array[Job], source: Int, f: resolve.FnSig, args: Array
   enqueue(jobs, source, values, rows, at)
 }
 
-pub fn request_instance(jobs: Array[Job], source: Int, values: Array[Ty], at: ir.Span) -> Result[(Array[Job], Int), resolve.Problem] {
+pub fn request_instance(jobs: Queue, source: Int, values: Array[Ty], at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
   enqueue(jobs, source, values, [], at)
 }
 
-fn enqueue(jobs: Array[Job], source: Int, values: Array[Ty], rows: Array[types.Row], at: ir.Span) -> Result[(Array[Job], Int), resolve.Problem] {
+fn enqueue(jobs: Queue, source: Int, values: Array[Ty], rows: Array[types.Row], at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
   if oversized(values) {
     return Err(hir.reject(at, "type limit"))
   }
   let job = Job { rows, declaration: None, lifted: None, source, args: values }
-  for i in 0..<jobs.len() { if jobs[i] == job {
-    return Ok((jobs, i))
+  let key = job_key(source, values, rows)
+  if let Some(i) = jobs.index.get(key) {
+    if jobs.items[i] == job {
+      return Ok((jobs, i))
+    }
   }
-  }
-  if jobs.len() >= MAX_INSTANCES {
+  let id = jobs.items.len()
+  if id >= MAX_INSTANCES {
     return Err(hir.reject(at, "instance limit"))
   }
-  Ok((jobs.push(job), jobs.len()))
+  Ok((push(jobs, job), id))
 }
 
 pub fn row(p: hir.Package, f: resolve.FnSig, rows: Array[types.Row], at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
@@ -207,4 +314,44 @@ pub fn labels(f: resolve.FnSig, rows: Array[types.Row]) -> Array[String] {
     }
   }
   labels
+}
+
+@test
+fn indexed_queue_preserves_deterministic_order_and_scales() {
+  let at = ir.synthetic()
+  let mut q = empty()
+  // Distinct specializations keep exact append order and deduplicate hits.
+  let (q1, a) = request_instance(q, 1, [Ty.TyInt], at).unwrap()
+  let (q2, b) = request_instance(q1, 1, [Ty.TyString], at).unwrap()
+  let (q3, a2) = request_instance(q2, 1, [Ty.TyInt], at).unwrap()
+  let (q4, c) = enqueue(q3, 1, [Ty.TyInt], [types.Row { labels: ["Console"], tail: None, callback: false }], at).unwrap()
+  let (q5, c2) = enqueue(q4, 1, [Ty.TyInt], [types.Row { labels: ["Console"], tail: None, callback: false }], at).unwrap()
+  assert a == 0 && b == 1 && a2 == 0 && c == 2 && c2 == 2
+  assert q5.items.len() == 3
+  assert q5.items[0].args == [Ty.TyInt]
+  assert q5.items[1].args == [Ty.TyString]
+  assert q5.items[2].rows.len() == 1
+  // Trait declarations, plain lookups, and lifted helpers stay indexed.
+  let (q6, d0) = request_declarations(q5, 4, 3, at).unwrap()
+  let (q7, d1) = request_declarations(q6, 4, 3, at).unwrap()
+  assert d0 == 3 && d1 == 3 && q7.items.len() == 6
+  let (q8, p0) = request_instance(q7, 9, [], at).unwrap()
+  assert find_plain(q8, 9) == Some(p0)
+  // Large fan-out exercises O(1) indexed lookups over many distinct jobs.
+  q = q8
+  let start = q.items.len()
+  for i in 0..<400 {
+    let arg = Ty.TyNamed("T" + i.to_string(), [Ty.TyInt])
+    let (next, idx) = request_instance(q, 20 + (i % 7), [arg], at).unwrap()
+    assert idx == start + i
+    q = next
+  }
+  assert q.items.len() == start + 400
+  for i in 0..<400 {
+    let arg = Ty.TyNamed("T" + i.to_string(), [Ty.TyInt])
+    let (next, idx) = request_instance(q, 20 + (i % 7), [arg], at).unwrap()
+    assert idx == start + i
+    q = next
+  }
+  assert q.items.len() == start + 400
 }

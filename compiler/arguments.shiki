@@ -452,20 +452,76 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
   render(replace_all(input, parameters), 0, text.byte_len()) + helpers
 }
 
-// The rewritten modules with the marks of `origin`.
-pub fn marked(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
-  let mut out = sources.iter().map(fn(s: (String, String)) { (s.0, origin.copied(origin.marks(s.1), 0, s.1)) }).collect()
+fn module_needs(md: resolve.Module, has_calls: Bool) -> Bool {
+  if has_calls {
+    return true
+  }
+  for e in md.program.arena {
+    if let ast.Syntax.Expr(ast.ExprKind.Call(n)) = e.kind {
+      if n.text.starts_with("@argument:") && !e.children.is_empty() {
+        return true
+      }
+    }
+  }
+  for f in md.program.functions {
+    for p in f.signature.params {
+      if p.default_value != None || p.name.text == "self" && p.annotation != None && p.annotation.unwrap().span.start == p.name.span.end {
+        return true
+      }
+    }
+  }
+  for item in md.program.impls {
+    for f in item.methods {
+      for p in f.signature.params {
+        if p.default_value != None || p.name.text == "self" && p.annotation != None && p.annotation.unwrap().span.start == p.name.span.end {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+// Fast typed AST check: whether any module needs argument/default elaboration.
+pub fn needs(checked: infer.Checked) -> Bool {
+  if !checked.calls.is_empty() {
+    return true
+  }
+  for md in checked.g.modules {
+    if module_needs(md, false) {
+      return true
+    }
+  }
+  false
+}
+
+// Only rewrite modules that actually have named/default calls or shorthand self.
+pub fn changed(sources: Array[(String, String)], checked: infer.Checked) -> Map[Int, String] {
+  let mut edits: Map[Int, String] = Map.new()
+  if !needs(checked) {
+    return edits
+  }
   let mut prefix = "__shikiArg"
   while sources.iter().any(fn(s: (String, String)) { s.1.contains(prefix) }) { prefix += "_" }
   for md in checked.g.modules {
     let calls = checked.calls.iter().filter(fn(c: infer.Arguments) { c.site.file == md.file }).collect()
+    if !module_needs(md, !calls.is_empty()) { continue }
     for i in 0..<sources.len() {
       let (key, text) = sources[i]
       if i == 0 && md.file == 0 || key == md.path || key.starts_with(md.path + "\0") {
-        out[i] = (key, translate(text, md, calls, prefix, origin.marks(text)))
+        edits = edits.insert(i, translate(text, md, calls, prefix, origin.marks(text)))
         break
       }
     }
+  }
+  edits
+}
+
+// The rewritten modules with the marks of `origin`.
+pub fn marked(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
+  let mut out = sources.iter().map(fn(s: (String, String)) { (s.0, origin.copied(origin.marks(s.1), 0, s.1)) }).collect()
+  for (i, text) in changed(sources, checked).iter() {
+    out[i] = (sources[i].0, text)
   }
   out
 }

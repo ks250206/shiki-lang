@@ -374,6 +374,145 @@ fn imports_effect(l: Loader, aliases: Map[String, String], selected: Map[String,
   imported(l, aliases, selected, text).is_some_and(fn(found: (Module, String)) { found.0.program.effect_visibility.contains_key(found.1) })
 }
 
+// `geo.Pt` when module `geo` (or a `pub import` target) declares a positional
+// or unit struct (`struct Pt(Int, Int)` or `struct U`): matches `link::Scope::positional`.
+fn imports_static_trait(l: Loader, aliases: Map[String, String], selected: Map[String, String], text: String) -> Bool {
+  let (home, raw) = match imported(l, aliases, selected, text) {
+    Some(found) => found,
+    None => return false,
+  }
+  module_has_static_trait(l, home, raw, Set.new())
+}
+
+fn module_has_static_trait(l: Loader, md: Module, raw: String, visited: Set[String]) -> Bool {
+  let key = md.path + "::" + raw
+  if visited.contains(key) {
+    return false
+  }
+  let seen = visited.insert(key)
+  for tr in md.program.traits {
+    if tr.name.text != raw { continue }
+    for m in tr.methods {
+      if m.params.is_empty() || m.params[0].name.text != "self" {
+        return true
+      }
+    }
+    for parent in tr.supers {
+      if module_has_static_trait(l, md, parent.text, seen) {
+        return true
+      }
+      if let Some((owner, name)) = imported(l, md.aliases, md.selected, parent.text) {
+        if module_has_static_trait(l, owner, name, seen) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fn witness_param(g: ast.TypeParam) -> ast.Param {
+  let s = g.name.span
+  ast.Param {
+    name: Name { text: "@" + g.name.text, span: s },
+    annotation: Some(TypeExpr { span: s, kind: TypeKind.Named(Name { text: "String", span: s }, []) }),
+    borrowed: false,
+    mutable: false,
+    default_value: None,
+  }
+}
+
+fn has_witness(params: Array[ast.Param], name: String) -> Bool {
+  let key = "@" + name
+  params.iter().any(fn(p: ast.Param) { p.name.text == key })
+}
+
+fn add_imported_witnesses(l: Loader, program: Program, aliases: Map[String, String], selected: Map[String, String]) -> Program {
+  let mut local_statics: Set[String] = Set.new()
+  for tr in program.traits {
+    for m in tr.methods {
+      if m.params.is_empty() || m.params[0].name.text != "self" { local_statics = local_statics.insert(tr.name.text) }
+    }
+    for parent in tr.supers {
+      if imports_static_trait(l, aliases, selected, parent.text) { local_statics = local_statics.insert(tr.name.text) }
+    }
+  }
+  loop {
+    let before = local_statics.len()
+    for tr in program.traits {
+      for parent in tr.supers {
+        if local_statics.contains(parent.text) { local_statics = local_statics.insert(tr.name.text) }
+      }
+    }
+    if local_statics.len() == before { break }
+  }
+  let needs = fn(key: String) -> Bool {
+    local_statics.contains(key) || imports_static_trait(l, aliases, selected, key)
+  }
+  let add_to = fn(f: ast.Function) -> ast.Function {
+    if f.extern_c {
+      return f
+    }
+    let s = f.signature
+    let mut params = s.params
+    for g in s.generics {
+      if g.constant || has_witness(params, g.name.text) { continue }
+      let mut bounds = g.bounds
+      for item in s.bounds { if item.param.text == g.name.text { bounds = bounds.push(item.bound) } }
+      for bound in bounds {
+        let key = match bound.kind { TypeKind.Named(n, _) => n.text, _ => "" }
+        if needs(key) {
+          params = params.push(witness_param(g))
+          break
+        }
+      }
+    }
+    ast.Function { signature: ast.Prototype { params, ..s }, ..f }
+  }
+  let functions = program.functions.iter().map(add_to).collect()
+  let mut impls: Array[ast.Impl] = []
+  for imp in program.impls {
+    if imp.interface.is_none() {
+      let methods = imp.methods.iter().map(add_to).collect()
+      impls = impls.push(ast.Impl { methods, ..imp })
+      continue
+    }
+    let iface = match imp.interface.unwrap().kind { TypeKind.Named(n, _) => n.text, _ => "" }
+    if !needs(iface) {
+      impls = impls.push(imp)
+      continue
+    }
+    let mut methods: Array[ast.Function] = []
+    for m in imp.methods {
+      let s = m.signature
+      if !s.params.is_empty() && s.params[0].name.text == "self" {
+        methods = methods.push(m)
+        continue
+      }
+      let mut params = s.params
+      for g in imp.generics {
+        if !g.constant && !has_witness(params, g.name.text) { params = params.push(witness_param(g)) }
+      }
+      methods = methods.push(ast.Function { signature: ast.Prototype { params, ..s }, ..m })
+    }
+    impls = impls.push(ast.Impl { methods, ..imp })
+  }
+  Program { functions, impls, ..program }
+}
+
+fn imported_positional(l: Loader, aliases: Map[String, String], selected: Map[String, String], text: String) -> Option[Int] {
+  let (home, raw) = imported(l, aliases, selected, text)?
+  if raw.contains(".") || home.values.contains_key(raw) {
+    return None
+  }
+  for s in home.program.structs {
+    if s.name.text == raw && (s.fields.is_empty() || s.fields[0].name.text == "0") {
+      return Some(s.fields.len())
+    }
+  }
+  None
+}
+
 // Where a rewrite adds imports: after the written ones, or after the header.
 pub fn import_site(program: Program, input: lexer.Lexed) -> Int {
   let mut at = 0
@@ -566,6 +705,29 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   // receiver child. Keep the written owner for origin() to qualify.
   let mut arena = program.arena
   let captured = local_callees(program, aliases, selected)
+  // Mark AST subtrees that appear in written type-argument positions (e.g.
+  // `Box[lib.Item].of(...)`) so a 0-field unit struct is not rewritten into a
+  // value constructor there.
+  let mut type_arg_nodes: Set[Int] = Set.new()
+  for e in arena {
+    let is_index = e.kind == Syntax.Expr(ExprKind.Index) && !e.children.is_empty() && match arena[e.children[0]].kind {
+      Syntax.Expr(ExprKind.Var(n)) => n.text.split("::").last().unwrap_or("").chars().first().is_some_and(fn(c: Char) { c.is_ascii_uppercase() }),
+      _ => false,
+    }
+    let is_type_call = match e.kind {
+      Syntax.Expr(ExprKind.Call(n)) if ["@dyn", "@type_list", "@type_arguments"].contains(n.text) => true,
+      _ => false,
+    }
+    if is_index || is_type_call {
+      let mut stack = if is_index { e.children[1..<e.children.len()] } else { e.children }
+      while let Some(cid) = stack.last() {
+        stack = stack[0..<stack.len() - 1]
+        if type_arg_nodes.contains(cid) { continue }
+        type_arg_nodes = type_arg_nodes.insert(cid)
+        stack = stack.concat(arena[cid].children)
+      }
+    }
+  }
   for index in 0..<program.arena.len() {
     let node = program.arena[index]
     // Edition 2026 Image literals omit the new metadata. The adapter
@@ -599,6 +761,36 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
           arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Method(name)), children: [child].concat(node.children), ..node }
         }
       }
+      continue
+    }
+    // Imported positional or unit struct (`shapes.Pt(1, 2)`, `Pt(1, 2)`, `shapes.U`).
+    let positional = match node.kind {
+      Syntax.Expr(ExprKind.Call(n)) => match imported_positional(l, aliases, selected, n.text) {
+        Some(count) if count > 0 || node.children.is_empty() => Some((n, true)),
+        _ => None,
+      },
+      Syntax.Expr(ExprKind.Var(n)) if !type_arg_nodes.contains(index) => match imported_positional(l, aliases, selected, n.text) {
+        Some(0) => Some((n, false)),
+        _ => None,
+      },
+      _ => None,
+    }
+    if let Some((n, call)) = positional {
+      let mut type_args: Array[TypeExpr] = []
+      let mut values: Array[Int] = []
+      let mut keys: Array[String] = []
+      if call {
+        for child in node.children {
+          match arena[child].kind {
+            Syntax.Annotation(t) => { type_args = type_args.push(t) },
+            _ => {
+              keys = keys.push(values.len().to_string())
+              values = values.push(child)
+            },
+          }
+        }
+      }
+      arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, type_args, n, keys)), children: values, ..node }
       continue
     }
     // `Ask(1)`, `a.Ask(1)` and `Ask.handle(...)` of an imported effect.
@@ -643,7 +835,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Call(callee)), children: node.children[first..<node.children.len()], ..node }
     }
   }
-  let program = Program { arena, ..program }
+  let program = add_imported_witnesses(l, Program { arena, ..program }, aliases, selected)
   let (kinds, values) = declared(program)
   let prefix = if file == 0 { "" } else { path + "." }
   let md = Module { file, path, prefix, program, defines_macros, aliases, selected, reexports, package, types: kinds, values }
@@ -964,6 +1156,7 @@ fn linked_function(l: Loader, file: Int, arena: Array[ast.Expr], f: ast.Function
 fn callee(arena: Array[ast.Expr], e: ast.Expr) -> String {
   let text = match e.kind {
     Syntax.Expr(ExprKind.Call(n)) => n.text,
+    Syntax.Expr(ExprKind.Var(n)) => n.text,
     Syntax.Expr(ExprKind.Method(_)) => match arena[e.children[0]].kind {
       Syntax.Expr(ExprKind.Var(v)) => v.text,
       _ => return "",
@@ -1536,10 +1729,10 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
         }
         markers = markers.push(b.text)
       }
-      Ok(Ty.TyDyn(q + (if markers.contains("Send") { " + Send" } else { "" }) + (if markers.contains("Sync") { " + Sync" } else { "" })))
+      Ok(types.dyn_trait(q, markers.contains("Send"), markers.contains("Sync")))
     },
     TypeKind.Const(n) => Err(problem("SHK-T002", at(file, n.span), "expected a type, found Nat")),
-    TypeKind.Projection(a, b) => Ok(Ty.TyOther(a.text + "." + b.text)),
+    TypeKind.Projection(a, b) => Ok(Ty.TyProj(a.text, b.text)),
     TypeKind.Named(n, args) => {
       let text = n.text
       if generics.contains("$" + text) {
@@ -1600,7 +1793,10 @@ fn checked_shape(t: Ty, site: Loc) -> Result[Ty, Problem] {
 pub fn axis(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
   let site = at(g.modules[m].file, t.span)
   match t.kind {
-    TypeKind.Const(n) => return Ok(Ty.TyOther(n.text)),
+    TypeKind.Const(n) => return match n.text.to_int() {
+      Some(v) => Ok(Ty.TyNat(v)),
+      None => Ok(Ty.TyOther(n.text)),
+    },
     TypeKind.Named(n, args) if args.is_empty() => {
       if generics.contains("$" + n.text) {
         return Ok(Ty.TyParam("$" + n.text))
@@ -1611,7 +1807,7 @@ pub fn axis(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[
           if md.prefix + c.name.text != key { continue }
           if let Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(v))) = md.program.arena[c.value].kind {
             if v >= 0 && v <= 4294967295 {
-              return Ok(Ty.TyOther(v.to_string()))
+              return Ok(Ty.TyNat(v))
             }
             return Err(problem("SHK-T002", site, format("const '{}' has value {}, expected a non-negative Nat up to 4294967295", n.text, v)))
           }
@@ -1990,7 +2186,7 @@ pub fn arguments(t: TypeExpr) -> Array[TypeExpr] {
 
 fn associated_type(g: Globals, m: Int, i: ast.Impl, t: Ty) -> Result[Ty, Problem] {
   for (key, ty) in i.associated {
-    if t == Ty.TyOther("Self." + key.text) {
+    if t == Ty.TyProj("Self", key.text) {
       return lower(g, m, generic_names(i.generics), ty)
     }
   }

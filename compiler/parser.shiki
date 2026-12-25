@@ -5717,8 +5717,15 @@ fn closed(args: Array[String], open: Set[String]) -> Bool {
   true
 }
 
-fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[String], bindings: Map[String, String], known: Array[Instance], prefix: String, by: origin.Marks) -> (String, Array[Instance], Array[(Int, Int, Int)]) {
+fn instance_key(head: String, args: Array[String]) -> String {
+  let mut parts: Array[String] = [head.byte_len().to_string() + ":" + head]
+  for a in args { parts = parts.push(a.byte_len().to_string() + ":" + a) }
+  parts.join("|")
+}
+
+fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[String], bindings: Map[String, String], known: Array[Instance], known_index: Map[String, String], prefix: String, by: origin.Marks) -> (String, Array[Instance], Map[String, String], Array[(Int, Int, Int)]) {
   let mut instances = known
+  let mut index = known_index
   let mut sites: Array[(Int, Int, Int)] = []
   let mut out = ""
   let mut pos = p.ts[a].first
@@ -5728,13 +5735,15 @@ fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[Stri
     let word = p.w[i]
     let args = if names.contains(word) && p.w[i + 1] == "[" && p.close[i + 1] < b { instance_args(p, i + 1, bindings) } else { [] }
     if !args.is_empty() && closed(args, open) {
-      let mut symbol = ""
-      for inst in instances {
-        if inst.head == word && inst.args == args { symbol = inst.symbol }
-      }
-      if symbol == "" {
-        symbol = prefix + instances.len().to_string()
-        instances = instances.push(Instance { head: word, args, symbol })
+      let key = instance_key(word, args)
+      let symbol = match index.get(key) {
+        Some(existing) => existing,
+        None => {
+          let fresh = prefix + instances.len().to_string()
+          instances = instances.push(Instance { head: word, args, symbol: fresh })
+          index = index.insert(key, fresh)
+          fresh
+        },
       }
       out += origin.copied(by, start, lexer.slice(p.source.chars, pos, p.ts[i].first)) + origin.replaced(by, p.ts[i].start, p.ts[p.close[i + 1]].end, symbol)
       sites = sites.push((p.ts[i].start, p.ts[p.close[i + 1]].end, symbol.byte_len()))
@@ -5748,7 +5757,7 @@ fn specialize_range(p: Input, a: Int, b: Int, names: Set[String], open: Set[Stri
     }
     i += 1
   }
-  (out + origin.copied(by, start, lexer.slice(p.source.chars, pos, p.ts[b].first)), instances, sites)
+  (out + origin.copied(by, start, lexer.slice(p.source.chars, pos, p.ts[b].first)), instances, index, sites)
 }
 
 pub fn specialize_objects(source: String) -> String { specialize_mapped(source).0 }
@@ -5773,6 +5782,15 @@ pub fn specialize_mapped(source: String) -> (String, Array[(Int, Int, Int)]) { s
 
 // The specialized source with the marks of `origin`.
 pub fn specialize_marked(source: String) -> String { specialize_with(source, origin.marks(source)).0 }
+
+// Single-pass specialization returning marked text and shift sites only when changed.
+pub fn specialize_marked_mapped(source: String) -> Option[(String, Array[(Int, Int, Int)])] {
+  if !source.contains("dyn") || !source.contains("trait") || !source.contains("[") {
+    return None
+  }
+  let (marked, sites) = specialize_with(source, origin.marks(source))
+  if sites.is_empty() { None } else { Some((marked, sites)) }
+}
 
 fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int, Int)]) {
   let same = origin.copied(by, 0, source)
@@ -5828,6 +5846,7 @@ fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int
   let mut out = origin.copied(by, 0, lexer.slice(p.source.chars, 0, p.ts[0].first))
   let mut sites: Array[(Int, Int, Int)] = []
   let mut instances: Array[Instance] = []
+  let mut inst_index: Map[String, String] = Map.new()
   let mut pos = 0
   for i in 0..<end - 2 {
     if p.w[i] != "trait" || p.w[i + 2] != "[" || !names.contains(p.w[i + 1]) { continue }
@@ -5835,8 +5854,9 @@ fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int
     let bounded = instance_args(p, i + 2, Map.new()).iter().any(fn(a: String) { a.contains(":") })
     if !bounded && p.w[p.close[i + 2] + 1] != ":" { continue }
     let start = if i > 0 && p.w[i - 1] == "pub" { i - 1 } else { i }
-    let (part, next, moved) = specialize_range(p, pos, start, names, open, Map.new(), instances, prefix, by)
+    let (part, next, next_index, moved) = specialize_range(p, pos, start, names, open, Map.new(), instances, inst_index, prefix, by)
     instances = next
+    inst_index = next_index
     sites = sites.concat(moved)
     let mut lines = ""
     for ch in p.source.chars[p.ts[start].first..<p.ts[after].first] {
@@ -5846,10 +5866,11 @@ fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int
     sites = sites.push((p.ts[start].start, p.ts[after].start, lines.byte_len()))
     pos = after
   }
-  let (part, initial, moved) = specialize_range(p, pos, end, names, open, Map.new(), instances, prefix, by)
+  let (part, initial, initial_index, moved) = specialize_range(p, pos, end, names, open, Map.new(), instances, inst_index, prefix, by)
   out += part
   sites = sites.concat(moved)
   instances = initial
+  inst_index = initial_index
   index = 0
   while index < instances.len() {
     if index >= 1024 {
@@ -5863,8 +5884,9 @@ fn specialize_with(source: String, by: origin.Marks) -> (String, Array[(Int, Int
     }
     let mut bindings: Map[String, String] = Map.new()
     for j in 0..<params.len() { bindings = bindings.insert(params[j], inst.args[j]) }
-    let (body, next, _) = specialize_range(p, p.close[i + 2] + 1, after, names, open, bindings, instances, prefix, by)
+    let (body, next, next_index, _) = specialize_range(p, p.close[i + 2] + 1, after, names, open, bindings, instances, inst_index, prefix, by)
     instances = next
+    inst_index = next_index
     out += "\n" + (if i > 0 && p.w[i - 1] == "pub" { "pub " } else { "" }) + "trait " + inst.symbol + " " + body + "\n"
     index += 1
   }

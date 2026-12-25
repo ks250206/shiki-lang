@@ -36,9 +36,14 @@ fn escape(at: Loc, t: Ty, reason: String) -> Problem {
   resolve.problem("SHK-T016", at, reason + ": a borrowed resource (" + name + ") can only be an argument or the receiver of a call")
 }
 
-fn typed(b: Body, id: Int) -> Ty { b.p.types.get(hir.key(hir.span(b.file, b.arena[id].span))).unwrap_or(Ty.TyUnit) }
+fn typed(b: Body, id: Int) -> Ty { hir.type_at(b.p, b.file, b.arena[id].span).unwrap_or(Ty.TyUnit) }
 
-fn declared(b: Body, n: ast.Name) -> Int { b.p.defs.get(hir.key(hir.span(b.file, n.span))).unwrap_or(-1) }
+fn declared(b: Body, n: ast.Name) -> Int {
+  match hir.def_at(b.p, b.file, n.span) {
+    Some(id) => id.value,
+    None => -1,
+  }
+}
 
 fn variable(b: Body, id: Int) -> Option[ast.Name] {
   match b.arena[id].kind {
@@ -109,7 +114,7 @@ pub fn check(p: hir.Package) -> Result[Unit, Problem] {
       if mentions(p, t) && !borrowed(p, t) {
         return Err(escape(resolve.at(at.file, name.span), t, "a parameter cannot contain this value"))
       }
-      params = params.push(hir.key(hir.span(at.file, name.span)))
+      params = params.push(hir.symbol_id(at.file, name.span).value)
     }
     if f.function.extern_c { continue }
     let mut home = 0
@@ -154,7 +159,7 @@ fn walk(b: Body, params: Array[Int], id: Int, used: Bool) -> Result[Unit, Proble
   }
   match k {
     ExprKind.Closure(names, _, _, _, _, _) => {
-      let inner = names.iter().map(fn(n: ast.Name) { hir.key(hir.span(b.file, n.span)) }).collect()
+      let inner = names.iter().map(fn(n: ast.Name) { hir.symbol_id(b.file, n.span).value }).collect()
       walk(b, inner, e.children[e.children.len() - 1], false)
     },
     ExprKind.Field(_) => walk(b, params, e.children[0], true),

@@ -12,6 +12,8 @@
 mod literal;
 #[path = "selfhost/program.rs"]
 mod program;
+#[path = "selfhost/stage1.rs"]
+mod stage1;
 use program::{root, shiki_files, shiki_string};
 use shiki_syntax::Span;
 
@@ -3036,4 +3038,364 @@ fn host_handles() {
     }
     let cases: Vec<&str> = cases.iter().map(String::as_str).collect();
     assert_same(&cases);
+}
+
+/// Issue #719. Differential checks covering multi-module `import` graphs,
+/// aliases (`import m as a`), selective imports, single- and multi-hop
+/// `pub import` re-exports, visibility/cycle diagnostics, and repository
+/// multi-module examples.
+#[test]
+fn multi_module_imports_aliases_and_reexports() {
+    let leaf = r#"module leaf
+pub struct Item { pub v: Int }
+pub enum Kind { Alpha, Beta(Int) }
+pub trait Scale { fn scale(self: Self, k: Int) -> Int }
+impl Scale for Item {
+  fn scale(self: Self, k: Int) -> Int { self.v * k }
+}
+pub const BASE: Int = 10
+fn secret() -> Int { 1 }
+pub fn make(v: Int) -> Item { Item { v: v + secret() } }
+"#;
+    let mid = r#"module mid
+pub import leaf.{Item, Kind, Scale, BASE, make}
+pub fn doubled(x: Item) -> Int { x.scale(2) + BASE }
+"#;
+    let facade = r#"module facade
+pub import mid.{Item, Kind, Scale, BASE, make, doubled}
+pub fn summary(k: Kind) -> Int {
+  match k {
+    Kind.Alpha => BASE,
+    Kind.Beta(n) => doubled(make(n)),
+  }
+}
+"#;
+    let shared = r#"module shared
+pub struct Tag { pub id: Int }
+pub fn tag(id: Int) -> Tag { Tag { id } }
+"#;
+    let left = r#"module left
+import shared as s
+pub fn from_left(n: Int) -> s.Tag { s.tag(n + 1) }
+"#;
+    let right = r#"module right
+import shared.{Tag, tag}
+pub fn from_right(t: Tag) -> Tag { tag(t.id * 2) }
+"#;
+
+    let mut names: Vec<String> = Vec::new();
+    let mut packages: Vec<Package> = Vec::new();
+    let mut push = |name: &str, pkg: Package| {
+        names.push(name.to_owned());
+        packages.push(pkg);
+    };
+
+    // Transitive multi-hop `pub import` with alias + selective imports and type identity.
+    push(
+        "transitive pub import + alias + selective",
+        vec![
+            (
+                "@".into(),
+                r#"import facade as f
+import facade.{Item, Kind, Scale, BASE, make}
+import leaf as raw
+
+fn apply[T: Scale](x: T) -> Int { x.scale(3) }
+
+fn main() effects { Console } {
+  let a: raw.Item = make(4)
+  let b: f.Item = a
+  let k: f.Kind = Kind.Beta(b.v)
+  println(apply(b) + f.summary(k) + BASE + f.doubled(a))
+}
+"#
+                .into(),
+            ),
+            ("facade".into(), facade.into()),
+            ("mid".into(), mid.into()),
+            ("leaf".into(), leaf.into()),
+        ],
+    );
+
+    // Diamond dependency graph (`@ -> left & right -> shared`) with mixed alias and selective imports.
+    push(
+        "diamond import graph",
+        vec![
+            (
+                "@".into(),
+                r#"import left as l
+import right
+import shared.{Tag}
+
+fn main() effects { Console } {
+  let t: Tag = right.from_right(l.from_left(5))
+  println(t.id)
+}
+"#
+                .into(),
+            ),
+            ("left".into(), left.into()),
+            ("right".into(), right.into()),
+            ("shared".into(), shared.into()),
+        ],
+    );
+
+    // Nested dotted module paths with aliases and selective imports.
+    push(
+        "nested dotted module alias + selective",
+        vec![
+            (
+                "@".into(),
+                r#"import math.geometry as geo
+import math.geometry.{Point, norm2}
+
+fn main() effects { Console } {
+  let p = geo.Point.new(3, 4)
+  let q: Point = p
+  println(geo.norm2(q) + norm2(p))
+}
+"#
+                .into(),
+            ),
+            (
+                "math.geometry".into(),
+                include_str!("../../../examples/modules/math/geometry.shiki").into(),
+            ),
+        ],
+    );
+
+    // Repository multi-module example: `examples/modules`.
+    push(
+        "examples/modules",
+        vec![
+            (
+                "@".into(),
+                include_str!("../../../examples/modules/main.shiki").into(),
+            ),
+            (
+                "math.geometry".into(),
+                include_str!("../../../examples/modules/math/geometry.shiki").into(),
+            ),
+        ],
+    );
+
+    // Repository multi-module example: `examples/reexports`.
+    push(
+        "examples/reexports",
+        vec![
+            (
+                "@".into(),
+                include_str!("../../../examples/reexports/main.shiki").into(),
+            ),
+            (
+                "shapes".into(),
+                include_str!("../../../examples/reexports/shapes.shiki").into(),
+            ),
+            (
+                "shapes.core".into(),
+                include_str!("../../../examples/reexports/shapes/core.shiki").into(),
+            ),
+        ],
+    );
+
+    // Negative cases: private re-export, unknown re-export, duplicate re-export, cycle, alias conflict.
+    for (label, pkg) in [
+        (
+            "pub import private item",
+            vec![
+                ("@".into(), "import bad\nfn main() {}\n".into()),
+                (
+                    "bad".into(),
+                    "module bad\npub import leaf.{secret}\n".into(),
+                ),
+                ("leaf".into(), leaf.into()),
+            ],
+        ),
+        (
+            "pub import missing item",
+            vec![
+                ("@".into(), "import bad\nfn main() {}\n".into()),
+                (
+                    "bad".into(),
+                    "module bad\npub import leaf.{Missing}\n".into(),
+                ),
+                ("leaf".into(), leaf.into()),
+            ],
+        ),
+        (
+            "pub import duplicate item",
+            vec![
+                ("@".into(), "import bad\nfn main() {}\n".into()),
+                (
+                    "bad".into(),
+                    "module bad\npub import leaf.{Item, Item}\n".into(),
+                ),
+                ("leaf".into(), leaf.into()),
+            ],
+        ),
+        (
+            "pub import cycle",
+            vec![
+                ("@".into(), "import a\nfn main() {}\n".into()),
+                ("a".into(), "module a\npub import b.{x}\n".into()),
+                ("b".into(), "module b\npub import a.{x}\n".into()),
+            ],
+        ),
+        (
+            "import alias conflicts with fn",
+            vec![
+                (
+                    "@".into(),
+                    "import leaf as box\nfn box() -> Int { 1 }\nfn main() {}\n".into(),
+                ),
+                ("leaf".into(), leaf.into()),
+            ],
+        ),
+    ] {
+        assert!(reference(&pkg).starts_with("! "), "{label}");
+        push(label, pkg);
+    }
+
+    let failures = compare(&names, &packages);
+    assert!(
+        failures.is_empty(),
+        "{}",
+        failures
+            .iter()
+            .map(|(_, f)| f.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// Issue #719. Multi-module incremental/import cache reuse comparing Stage 0
+/// against Stage 2 across cold run, warm cache hit, body-only edit reuse
+/// (decoding cached structured Nat/Dim/TraitRef tables), interface-change
+/// invalidation, and revert.
+#[test]
+fn multi_module_import_cache_reuse_matches_stage0() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path();
+    let stage_tmp = tempfile::tempdir().unwrap();
+    let stage2 = if let Some(exe) = std::env::var_os("SHIKI_TEST_STAGE2") {
+        std::fs::canonicalize(exe).unwrap()
+    } else {
+        let path = stage_tmp.path().join("stage1.exe");
+        stage1::build(&path);
+        path
+    };
+
+    let leaf_v1 = r#"module leaf
+pub struct Metric { pub n: Int }
+pub trait Score { fn score(self: Self) -> Int }
+impl Score for Metric {
+  fn score(self: Self) -> Int { self.n }
+}
+fn internal_bias() -> Int { 3 }
+pub fn scale(m: Metric) -> Int { m.n + internal_bias() }
+pub fn step(d: Quantity[F64, Meter], v: Vector[F64, 2]) -> F64 { d.value() + v.len().to_f64() }
+pub fn read_score(x: dyn Score) -> Int { x.score() }
+pub fn coerce_score(m: Metric) -> Int { read_score(m) }
+"#;
+    let facade_src = r#"module facade
+pub import leaf.{Metric, Score, scale, step, read_score, coerce_score}
+pub fn combine(m: Metric) -> Int { scale(m) + coerce_score(m) }
+pub fn inspect(x: dyn Score) -> Int { read_score(x) }
+"#;
+    let main_src = r#"module main
+import facade as f
+import facade.{Metric, Score, scale, step}
+
+fn show_score(x: dyn Score) -> Int { f.inspect(x) }
+
+fn main() effects { Console } {
+  let m = Metric { n: 7 }
+  let d = Quantity[F64, Meter](2.5)
+  let v: Vector[F64, 2] = [1.0, 2.0]
+  println(f.combine(m) + scale(m))
+  println(step(d, v))
+}
+"#;
+
+    std::fs::write(root_dir.join("leaf.shiki"), leaf_v1).unwrap();
+    std::fs::write(root_dir.join("facade.shiki"), facade_src).unwrap();
+    std::fs::write(root_dir.join("main.shiki"), main_src).unwrap();
+
+    let cache_dir = root_dir.join("cache");
+    let run_stage0 = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(root_dir)
+            .env("SHIKI_FRONTEND", "stage0")
+            .env_remove("SHIKI_STAGE2_BIN")
+            .args(["check", "main.shiki"])
+            .output()
+            .unwrap()
+    };
+    let run_stage2 = || {
+        std::process::Command::new(&stage2)
+            .current_dir(root_dir)
+            .env("SHIKI_CACHE_DIR", &cache_dir)
+            .env_remove("SHIKI_NO_CACHE")
+            .env_remove("SHIKI_STAGE2_HANDOFF")
+            .env_remove("SHIKI_PIPELINE")
+            .env("SHIKI_CACHE_TRACE", "1")
+            .args(["check", "main.shiki"])
+            .output()
+            .unwrap()
+    };
+
+    // 1. Cold run: Stage 2 matches Stage 0 and populates the cache.
+    let s0_cold = run_stage0();
+    let s2_cold = run_stage2();
+    assert!(s0_cold.status.success(), "{s0_cold:?}");
+    assert!(s2_cold.status.success(), "{s2_cold:?}");
+    let cold_trace = String::from_utf8_lossy(&s2_cold.stderr);
+    assert!(cold_trace.contains("miss graph check"), "{cold_trace}");
+    assert!(cold_trace.contains("miss module leaf"), "{cold_trace}");
+
+    // 2. Warm cache run: hits the graph cache and still matches Stage 0.
+    let s2_warm = run_stage2();
+    assert!(s2_warm.status.success(), "{s2_warm:?}");
+    let warm_trace = String::from_utf8_lossy(&s2_warm.stderr);
+    assert!(warm_trace.contains("hit graph check"), "{warm_trace}");
+
+    // 3. Body-only edit in `leaf.shiki`: reuses cached `@` and `facade` module tables
+    //    (decoding cached structured Nat/Dim/TraitRef types via cache schema v2).
+    let leaf_body_edit = leaf_v1.replace("{ 3 }", "{ 4200 }");
+    std::fs::write(root_dir.join("leaf.shiki"), &leaf_body_edit).unwrap();
+    let s0_body = run_stage0();
+    let s2_body = run_stage2();
+    assert!(s0_body.status.success(), "{s0_body:?}");
+    assert!(s2_body.status.success(), "{s2_body:?}");
+    let body_trace = String::from_utf8_lossy(&s2_body.stderr);
+    assert!(
+        body_trace.contains("hit module @ ")
+            && body_trace.contains("hit module facade ")
+            && body_trace.contains("miss module leaf "),
+        "{body_trace}"
+    );
+
+    // 4. Interface-breaking edit in `leaf.shiki`: both Stage 0 and Stage 2 reject with SHK-T001.
+    let leaf_bad = leaf_v1.replace(
+        "pub fn scale(m: Metric) -> Int { m.n + internal_bias() }",
+        "pub fn scale(m: Metric) -> String { \"bad\" }",
+    );
+    std::fs::write(root_dir.join("leaf.shiki"), &leaf_bad).unwrap();
+    let s0_bad = run_stage0();
+    let s2_bad = run_stage2();
+    assert!(!s0_bad.status.success(), "{s0_bad:?}");
+    assert!(!s2_bad.status.success(), "{s2_bad:?}");
+    let s0_err = String::from_utf8_lossy(&s0_bad.stderr);
+    let s2_err = String::from_utf8_lossy(&s2_bad.stderr);
+    assert!(s0_err.contains("SHK-T001"), "{s0_err}");
+    assert!(s2_err.contains("SHK-T001"), "{s2_err}");
+
+    // 5. Revert to original `leaf.shiki`: warm graph cache hits again and matches Stage 0.
+    std::fs::write(root_dir.join("leaf.shiki"), leaf_v1).unwrap();
+    let s0_revert = run_stage0();
+    let s2_revert = run_stage2();
+    assert!(s0_revert.status.success(), "{s0_revert:?}");
+    assert!(s2_revert.status.success(), "{s2_revert:?}");
+    let revert_trace = String::from_utf8_lossy(&s2_revert.stderr);
+    assert!(revert_trace.contains("hit graph check"), "{revert_trace}");
 }
