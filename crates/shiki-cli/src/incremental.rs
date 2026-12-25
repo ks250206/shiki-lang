@@ -75,11 +75,13 @@ pub fn options(args: &mut Vec<String>) {
     }
 }
 
+pub const CACHE_DIR: &str = "stage2-v1";
+
 fn root() -> Option<PathBuf> {
     if disabled() {
         return None;
     }
-    crate::runtime_cache::directory("stage2-v1")
+    crate::runtime_cache::directory(CACHE_DIR)
 }
 
 fn field(h: &mut Sha256, bytes: &[u8]) {

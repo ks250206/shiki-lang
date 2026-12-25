@@ -56,16 +56,24 @@ fn field(h: &mut Sha256, data: &[u8]) {
     h.update(data);
 }
 
+pub const RUNTIME_CACHE_DIR: &str = "dev-rt-v1";
+pub const RUNTIME_LOCKS_DIR: &str = "runtime-locks";
+
+/// Resolve the build cache base directory without creating directories or
+/// consulting `SHIKI_NO_CACHE`. Returns `None` when disabled by a relative
+/// path (such as `off`) or when no user cache directory is available.
+pub fn resolved_base_dir() -> Option<PathBuf> {
+    let base = env::var_os("SHIKI_CACHE_DIR")
+        .map(PathBuf::from)
+        .or_else(base_directory)?;
+    base.is_absolute().then_some(base)
+}
+
 pub(crate) fn directory(name: &str) -> Option<PathBuf> {
     if crate::incremental::disabled() {
         return None;
     }
-    let base = env::var_os("SHIKI_CACHE_DIR")
-        .map(PathBuf::from)
-        .or_else(base_directory)?;
-    if !base.is_absolute() {
-        return None;
-    }
+    let base = resolved_base_dir()?;
     create_private(&base)?;
     let root = base.join(name);
     if !private(&base) {
@@ -80,7 +88,7 @@ pub(crate) fn directory(name: &str) -> Option<PathBuf> {
 }
 
 fn entry(command: &Command, dir: &Path) -> Option<PathBuf> {
-    let root = directory("dev-rt-v1")?;
+    let root = directory(RUNTIME_CACHE_DIR)?;
     let cc = Path::new(command.get_program());
     let driver = if cc.components().count() > 1 {
         cc.to_owned()
@@ -198,7 +206,7 @@ pub fn compile(command: &mut Command, dir: &Path) -> io::Result<Option<Output>> 
     let Some(path) = entry(command, dir) else {
         return command.output().map(Some);
     };
-    let locks = path.parent().unwrap().with_file_name("runtime-locks");
+    let locks = path.parent().unwrap().with_file_name(RUNTIME_LOCKS_DIR);
     if create_private(&locks).is_none() || !private(&locks) {
         return command.output().map(Some);
     }

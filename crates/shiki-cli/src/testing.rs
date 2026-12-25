@@ -1000,6 +1000,34 @@ fn lcov(
     out
 }
 
+/// Active failed-test record subdirectory name inside the test cache base.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const CACHE_DIR: &str = "test-v1";
+
+/// Resolve the failed-test cache base directory without creating directories.
+/// Checks `SHIKI_TEST_CACHE`, then `SHIKI_CACHE_DIR` (if non-empty), then
+/// `LOCALAPPDATA` (Windows) / `XDG_CACHE_HOME` (Unix), then `~/.cache`.
+/// A relative value such as `off` disables the record.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn cache_base() -> Option<PathBuf> {
+    let base = match std::env::var_os("SHIKI_TEST_CACHE") {
+        Some(value) => PathBuf::from(value),
+        None => match std::env::var_os("SHIKI_CACHE_DIR").filter(|v| !v.is_empty()) {
+            Some(value) => PathBuf::from(value),
+            None => std::env::var_os(if cfg!(windows) {
+                "LOCALAPPDATA"
+            } else {
+                "XDG_CACHE_HOME"
+            })
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::home_dir().map(|p| p.join(".cache")))?
+            .join("shiki"),
+        },
+    };
+    base.is_absolute().then_some(base)
+}
+
 /// The failed-test record behind `--failed`: JSON in the user cache, never
 /// beside the sources. Like the native build cache it has 256 slots chosen
 /// by the entry path's SHA-256; a collision evicts the other entry's record.
@@ -1012,7 +1040,7 @@ mod state {
     use shiki_syntax::{Diagnostic, Fallible, Span};
     use std::{
         collections::BTreeSet,
-        env, fs,
+        fs,
         path::{Path, PathBuf},
     };
 
@@ -1021,24 +1049,11 @@ mod state {
         entry: String,
     }
 
-    /// `$SHIKI_TEST_CACHE/test-v1`, else `shiki/test-v1` in the user cache
-    /// directory. A relative value such as `off` disables the record.
+    /// `$SHIKI_TEST_CACHE/test-v1`, `$SHIKI_CACHE_DIR/test-v1`, else
+    /// `shiki/test-v1` in the user cache directory. A relative value such as
+    /// `off` disables the record.
     pub fn path(entry: &Path) -> Option<Record> {
-        let base = match env::var_os("SHIKI_TEST_CACHE") {
-            Some(value) => PathBuf::from(value),
-            None => env::var_os(if cfg!(windows) {
-                "LOCALAPPDATA"
-            } else {
-                "XDG_CACHE_HOME"
-            })
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| env::home_dir().map(|p| p.join(".cache")))?
-            .join("shiki"),
-        };
-        if !base.is_absolute() {
-            return None;
-        }
+        let base = super::cache_base()?;
         // A directory without shiki.toml has no entry file: its record is
         // keyed by the directory, through a name no file has
         // (`DIR/(directory)`).
@@ -1052,7 +1067,7 @@ mod state {
         .to_string();
         let slot = Sha256::digest(entry.as_bytes())[0];
         Some(Record {
-            path: base.join("test-v1").join(format!("{slot:02x}.json")),
+            path: base.join(super::CACHE_DIR).join(format!("{slot:02x}.json")),
             entry,
         })
     }

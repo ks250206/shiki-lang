@@ -34,6 +34,8 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki add` / `remove` / `lock` / `update` / `publish` / `mirror` / `sbom` | Dependency, lockfile, registry, and CycloneDX SBOM management |
 | `shiki doctor [--format json]` | List enabled features and external toolchain availability |
 | `shiki compat [--against FILE]` / `shiki abi` | Edition 2026 compatibility & ABI verification |
+| `shiki cache info [--format json]` | Inspect build, legacy-generation, dependency (global & workspace), and failed-test cache paths, entry counts, and byte sizes |
+| `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | Safely clean build, legacy-generation, and failed-test caches while preserving offline dependencies by default |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
 
 ## Function benchmarks and Stage 1 tools
@@ -79,6 +81,29 @@ The Stage 2 driver reuses module types and resolved references for `check`, `bui
 - Set `SHIKI_CACHE_TRACE=1` for `hit` and `miss` records on stderr. A graph hit skips individual module lookups.
 - Set `SHIKI_CACHE_DIR` to an absolute directory only you can write. The defaults are `SHIKI_BUILD_CACHE`, then the user cache. Keep the `stage2-v1` subdirectory private because entries can contain source text. Remove it while the compiler is idle to rebuild the cache.
 - `--save-temps` and `--policy` bypass the incremental cache. A normal user capture may still reuse the C runtime. Compilation continues if storage is unavailable. The public `--emit core` and `--emit core-json` formats are unchanged.
+
+### Cache Management (`shiki cache`)
+
+Shiki separates caches into four categories so you can reclaim disk space without breaking offline builds (`--offline` / `--locked`):
+
+- **Build cache**: active incremental compilation cache (`stage2-v1`) and C99 runtime object cache (`dev-rt-v1`, `runtime-locks`).
+- **Legacy generations**: obsolete versioned cache directories no longer referenced by the current toolchain (such as `cargo-v1`, `runtime-v1`, `native-v1`, or older `stage2-v*` / `dev-rt-v*` / `test-v*` generations).
+- **Dependency cache**: global Git bare mirrors and verified bundles (`$SHIKI_CACHE_DIR/git` or `~/.shiki/cache/git`) and, when inside a package, workspace registry bundles (`.shiki/cache`).
+- **Failed-test records**: state files used by `shiki test --failed` (`test-v1`).
+
+```sh
+shiki cache info
+shiki cache info --format json
+shiki cache clean --dry-run
+shiki cache clean                 # removes build, legacy, and failed-test caches; preserves dependencies
+shiki cache clean --legacy        # removes only obsolete legacy generations
+shiki cache clean --build         # removes active build cache and legacy generations
+shiki cache clean --failed-tests  # removes only failed-test records
+shiki cache clean --deps          # removes global and workspace dependency caches
+shiki cache clean --all           # removes all four cache categories
+```
+
+`shiki cache info` never creates missing directories. Both `info` and `clean` check `symlink_metadata` and never follow symlinks outside the cache.
 
 ### Stage 2 Unified CLI (ADR 0309)
 
@@ -302,7 +327,8 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 - `SHIKI_JIT_TIMINGS=<path>` / `SHIKI_JIT_ITERATIONS=N`: append separated frontend, lowering, Cranelift and execution timings of `--target jit` runs, and repeat `main` N times for warm timings.
 - `SHIKI_BUILD_CACHE=/abs/path|off`: configure or disable native AOT build caching.
 - `SHIKI_REGISTRY=<url-or-path>`: default package registry when `--registry` is omitted.
-- `SHIKI_CACHE_DIR=/abs/path`: cache directory for Git dependencies and downloaded archives.
+- `SHIKI_CACHE_DIR=/abs/path`: unified cache root for incremental/runtime builds, Git dependencies, and failed-test records (when `SHIKI_TEST_CACHE` is unset).
+- `SHIKI_TEST_CACHE=/abs/path|off`: configure or disable `shiki test --failed` records.
 - `SHIKI_LEAN=<path>`: path to the `lean` executable for Lean-assisted proofs.
 
 ## Which compiler runs?

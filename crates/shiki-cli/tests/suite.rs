@@ -3,6 +3,8 @@
 
 #[path = "assist.rs"]
 mod assist;
+#[path = "cache.rs"]
+mod cache;
 #[path = "cli.rs"]
 mod cli;
 #[path = "cli_tools.rs"]
