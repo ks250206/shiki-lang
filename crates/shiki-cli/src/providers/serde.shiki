@@ -1203,7 +1203,11 @@ fn jx_string(c: JsonCursor, st: Int) -> Result[(Int, String), (Int, Int, String)
   jx_quoted(c, next)
 }
 fn jx_quantity(c: JsonCursor, st: Int, dim: String) -> Result[(Int, F64), (Int, Int, String)] {
-  let (c, x) = j_quantity(j_at(c, st), dim)?
+  let (c, x) = j_quantity_with(j_at(c, st), dim, false)?
+  Ok((j_state(c), x))
+}
+fn jx_domain_quantity(c: JsonCursor, st: Int, expected_unit: String) -> Result[(Int, F64), (Int, Int, String)] {
+  let (c, x) = j_quantity_with(j_at(c, st), expected_unit, true)?
   Ok((j_state(c), x))
 }
 fn jx_quoted(c: JsonCursor, st: Int) -> Result[(Int, String), (Int, Int, String)] {
@@ -1897,6 +1901,14 @@ pub fn native_parse_unit(raw: String) -> Result[(String, F64, F64), String] {
 }
 
 pub fn native_parse_quantity(text: String, expected_dim: String, decimal: Char) -> Result[F64, String] {
+  native_parse_quantity_with(text, expected_dim, decimal, false)
+}
+
+pub fn native_parse_domain_quantity(text: String, expected_unit: String, decimal: Char) -> Result[F64, String] {
+  native_parse_quantity_with(text, expected_unit, decimal, true)
+}
+
+fn native_parse_quantity_with(text: String, expected_dim: String, decimal: Char, domain: Bool) -> Result[F64, String] {
   let trimmed = text.trim()
   let cs: Array[Char] = trimmed.chars().collect()
   let mut split = -1
@@ -1926,6 +1938,12 @@ pub fn native_parse_quantity(text: String, expected_dim: String, decimal: Char) 
     Some(n) if n.is_finite() => n,
     _ => return Err("expected finite F64"),
   }
+  if domain {
+    if unit_str != expected_dim {
+      return Err("unit dimension mismatch: expected " + expected_dim + ", got " + unit_str)
+    }
+    return Ok(raw)
+  }
   let (dim, sc, off) = native_parse_unit(unit_str)?
   if dim != expected_dim {
     return Err("unit dimension mismatch: expected " + expected_dim + ", got " + dim)
@@ -1937,7 +1955,7 @@ pub fn native_parse_quantity(text: String, expected_dim: String, decimal: Char) 
   Ok(si)
 }
 
-fn j_quantity(c: JsonCursor, expected_dim: String) -> Result[(JsonCursor, F64), (Int, Int, String)] {
+fn j_quantity_with(c: JsonCursor, expected_dim: String, domain: Bool) -> Result[(JsonCursor, F64), (Int, Int, String)] {
   let c = j_space(j_count(c)?)
   let b = j_peek(c)
   if b == 123 {
@@ -1981,6 +1999,13 @@ fn j_quantity(c: JsonCursor, expected_dim: String) -> Result[(JsonCursor, F64), 
     }
     let raw = match val { Some(x) => x, None => return Err((cur.pos, cur.remaining, "missing field value")) }
     let us = match unit_s { Some(s) => s, None => return Err((cur.pos, cur.remaining, "missing field unit")) }
+    if domain {
+      let trimmed = us.trim()
+      if trimmed != expected_dim {
+        return Err((cur.pos, cur.remaining, "unit dimension mismatch: expected " + expected_dim + ", got " + trimmed))
+      }
+      return Ok((cur, raw))
+    }
     let (dim, sc, off) = match native_parse_unit(us) {
       Ok(p) => p,
       Err(e) => return Err((cur.pos, cur.remaining, e)),
@@ -1996,7 +2021,7 @@ fn j_quantity(c: JsonCursor, expected_dim: String) -> Result[(JsonCursor, F64), 
   }
   if b == 34 {
     let (after, text) = j_quoted_raw(c)?
-    match native_parse_quantity(text, expected_dim, '.') {
+    match native_parse_quantity_with(text, expected_dim, '.', domain) {
       Ok(si) => return Ok((after, si)),
       Err(e) => return Err((after.pos, after.remaining, e)),
     }
@@ -2178,6 +2203,14 @@ pub fn v_f64(v: Value, rem: Int, toml: Bool) -> Result[F64, (Int, String)] {
 }
 
 pub fn v_quantity(v: Value, rem: Int, expected_dim: String, toml: Bool) -> Result[F64, (Int, String)] {
+  v_quantity_with(v, rem, expected_dim, toml, false)
+}
+
+pub fn v_domain_quantity(v: Value, rem: Int, expected_unit: String, toml: Bool) -> Result[F64, (Int, String)] {
+  v_quantity_with(v, rem, expected_unit, toml, true)
+}
+
+fn v_quantity_with(v: Value, rem: Int, expected_dim: String, toml: Bool, domain: Bool) -> Result[F64, (Int, String)] {
   match v {
     Value.Object(pairs) => {
       let mut val: Option[Value] = None
@@ -2202,6 +2235,13 @@ pub fn v_quantity(v: Value, rem: Int, expected_dim: String, toml: Bool) -> Resul
         Some(_) => return Err((rem, "unit: expected string")),
         None => return Err((rem, "missing field unit")),
       }
+      if domain {
+        let trimmed = unit_s.trim()
+        if trimmed != expected_dim {
+          return Err((rem, "unit dimension mismatch: expected " + expected_dim + ", got " + trimmed))
+        }
+        return Ok(raw)
+      }
       let (dim, sc, off) = match native_parse_unit(unit_s) { Ok(p) => p, Err(e) => return Err((rem, e)) }
       if dim != expected_dim {
         return Err((rem, "unit dimension mismatch: expected " + expected_dim + ", got " + dim))
@@ -2212,7 +2252,7 @@ pub fn v_quantity(v: Value, rem: Int, expected_dim: String, toml: Bool) -> Resul
       }
       Ok(si)
     },
-    Value.Text(s) => match native_parse_quantity(s, expected_dim, '.') { Ok(si) => Ok(si), Err(e) => Err((rem, e)) },
+    Value.Text(s) => match native_parse_quantity_with(s, expected_dim, '.', domain) { Ok(si) => Ok(si), Err(e) => Err((rem, e)) },
     _ => Err((rem, if toml { "expected quantity table {\"value\", \"unit\"} or string" } else { "expected quantity object {\"value\", \"unit\"} or string" })),
   }
 }

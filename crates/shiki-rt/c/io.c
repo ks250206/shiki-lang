@@ -396,8 +396,12 @@ static int show(Sink *file, Slot root) {
                         decimal_text(logical_field(logical_field(v, i), 0).word,
                                      text, sizeof text, 0, 0));
           }
-          put_string(") ", file);
-          put_string(strchr(part.owner->descriptor, ':') + 1, file);
+          const char *qdim = strchr(part.owner->descriptor, ':') + 1;
+          put_byte(')', file);
+          if (qdim[0]) {
+            put_byte(' ', file);
+            put_string(qdim, file);
+          }
           if (!top) {
             free(stack);
             return 1;

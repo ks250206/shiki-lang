@@ -334,12 +334,13 @@ impl Body<'_> {
                 let base = idx();
                 let (kind, label) = self.collection(*a).unwrap();
                 let name = &self.p.adts[a.0].item.name;
+                let is_f32 = name.starts_with(ir::QUANTITY_F32);
                 if let Some(unit) = name
                     .strip_prefix(ir::QUANTITY)
                     .or_else(|| name.strip_prefix(ir::QUANTITY_F32))
                 {
                     o.extend([
-                        I32Const(intrinsic::F64_MAGNITUDE),
+                        I32Const(if is_f32 { -1 } else { intrinsic::F64_MAGNITUDE }),
                         I32Const(intrinsic::KIND_F64),
                         LocalGet(0),
                         read(base, 1),

@@ -361,6 +361,11 @@ pub fn is_complex(t: Ty) -> Bool {
 
 fn component(t: Ty) -> Ty { if is_complex(t) { types.parts(t)[0] } else { t } }
 
+fn component_scalar(t: Ty) -> Ty {
+  let c = component(t)
+  if dim_of(c) != None { scalar(c) } else if valid_scalar(c) { c } else { Ty.TyF64 }
+}
+
 pub fn arithmetic(a: Ty, op: String, b: Ty) -> Result[Option[Ty], String] {
   let dx = dim_of(component(a))
   let dy = dim_of(component(b))
@@ -391,6 +396,9 @@ pub fn arithmetic(a: Ty, op: String, b: Ty) -> Result[Option[Ty], String] {
     return Ok(Some(if ry.scale != TempScale.Linear { b } else { a }))
   }
   if op == "*" || op == "/" {
+    if (ca || cb || x != "" || y != "") && (ca || x != "" || valid_scalar(a)) && (cb || y != "" || valid_scalar(b)) && component_scalar(a) != component_scalar(b) {
+      return Err("cannot mix " + types.show(a) + " and " + types.show(b))
+    }
     if !ca && !cb && x != "" && valid_scalar(b) {
       if b != scalar(a) {
         return Err("cannot mix " + types.show(a) + " and " + types.show(b))
@@ -673,5 +681,17 @@ fn checked_sparse_dimensions_and_f32_quantities() {
   assert arithmetic(q32, "+", q64).is_err()
   assert arithmetic(q32, "*", q64).is_err()
   assert arithmetic(q32, "*", Ty.TyF64).is_err()
+  let z_m = complex(q64)
+  let z_f = complex(Ty.TyF64)
+  assert arithmetic(z_m, "*", s32).is_err()
+  assert arithmetic(s32, "*", z_m).is_err()
+  assert arithmetic(z_m, "/", s32).is_err()
+  assert arithmetic(s32, "/", z_m).is_err()
+  assert arithmetic(z_f, "*", s32).is_err()
+  assert arithmetic(s32, "*", z_f).is_err()
+  assert arithmetic(z_f, "/", s32).is_err()
+  assert arithmetic(s32, "/", z_f).is_err()
+  assert arithmetic(z_f, "*", Ty.TyNarrow("F32")).is_err()
+  assert arithmetic(Ty.TyNarrow("F32"), "*", z_f).is_err()
   assert quantity_of(Ty.TyInt, "Meter").is_err()
 }

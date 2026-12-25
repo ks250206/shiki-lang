@@ -1617,6 +1617,19 @@ impl Value {
                     }
                     return Ok(());
                 }
+                if name.as_ref() == "@ComplexQuantity"
+                    && let Some(Self::Record(rn, rf, _)) = fields.get("0")
+                    && let Some(Self::Record(_, imf, _)) = fields.get("1")
+                    && let Some(unit) = rn.strip_prefix(QUANTITY)
+                    && let Some(re) = rf.get("value").and_then(Self::float)
+                    && let Some(im) = imf.get("value").and_then(Self::float)
+                {
+                    write!(f, "Complex({re}, {im})")?;
+                    if !unit.is_empty() {
+                        write!(f, " {unit}")?;
+                    }
+                    return Ok(());
+                }
                 let name = name.rsplit("::").next().unwrap();
                 let name = name.rsplit('@').next().unwrap();
                 // A newtype shows as its constructor call: `Id(3)` (ADR 0124).

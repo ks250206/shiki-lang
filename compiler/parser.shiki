@@ -1149,10 +1149,10 @@ fn define_unit(p: Input, sites: Map[String, Int], i: Int, active: Array[String])
   if p.w[i + 1] == ":" {
     let eq = until(p, i + 2, line_end, ["="])
     let (table, dim_expected, dim_scale) = resolve_unit_expr(p, sites, key, i, active, i + 2, eq, false)?
+    if dim_scale != 1.0 {
+      return Err(unit_error(p, i + 2, "expected a dimension without scale factor, or use '=' to define a scaled unit"))
+    }
     if eq == line_end {
-      if dim_scale != 1.0 {
-        return Err(unit_error(p, i + 2, "expected a dimension without scale factor, or use '=' to define a scaled unit"))
-      }
       return Ok(table.insert(key, ast.UnitAlias { name: name(p, i), dimension: dim_expected, scale: 1.0, visibility: Visibility.Private }))
     }
     let (table, rhs_dim, rhs_scale) = resolve_unit_expr(Input { measures: table, ..p }, sites, key, i, active, eq + 1, line_end, true)?

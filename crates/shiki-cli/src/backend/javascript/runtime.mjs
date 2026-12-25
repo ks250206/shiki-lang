@@ -1727,6 +1727,13 @@ function showValue(out, value, shape) {
   if (value.complex) {
     return out.push("Complex(" + numberText(value.re) + ", " + numberText(value.im) + ")" + (value.unit !== undefined ? " " + value.unit : ""));
   }
+  if (value.name === "@ComplexQuantity") {
+    const p0 = value.fields["0"], p1 = value.fields["1"];
+    if (p0?.name?.startsWith("@quantity:") && p1?.name?.startsWith("@quantity:")) {
+      const unit = p0.name.slice(10);
+      return out.push("Complex(" + numberText(p0.fields.value) + ", " + numberText(p1.fields.value) + ")" + (unit ? " " + unit : ""));
+    }
+  }
   // A Core quantity retains its single-field record and canonical SI/domain name.
   const coreQuantityF32 = value.name?.startsWith("@quantity_f32:");
   const coreQuantity = coreQuantityF32 || value.name?.startsWith("@quantity:");

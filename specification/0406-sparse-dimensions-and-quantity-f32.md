@@ -37,7 +37,7 @@ unit rate = USD / Hour
 
 - `[pub | pub(pkg)] dimension Name`: 宣言モジュールに固有の公称基本次元を導入する。完全修飾次元 ID は `<module_path>::<Name>`（エントリモジュールでは `@::<Name>`）であり、尺度 1.0 の基本単位としてもそのまま利用できる。
 - `[pub | pub(pkg)] unit Name: DimExpr`: 既存の次元式（尺度 1.0、オフセットなし）に対する基本単位を宣言する。
-- `[pub | pub(pkg)] unit Name: DimExpr = [正の有限リテラル *] UnitExpr`: 右辺の単位式が `DimExpr` と同一の次元であることを検査し、線形換算単位を宣言する。次元が一致しない場合は `SHK-T010` とする。
+- `[pub | pub(pkg)] unit Name: DimExpr = [正の有限リテラル *] UnitExpr`: `DimExpr` は倍率 1.0 の次元式であることを要求し（`unit x: km = ...` のように倍率を持つ単位式は拒否する）、右辺の単位式が `DimExpr` と同一の次元であることを検査して線形換算単位を宣言する。次元が一致しない場合は `SHK-T010` とする。
 - `[pub | pub(pkg)] unit Name = [正の有限リテラル *] UnitExpr`: ADR 0403 の単位別名構文をそのままユーザー定義基本次元・SI 合成次元にも拡張する。
 - 異なるモジュールで同名の基本次元（例: `a` の `pub dimension Token` と `b` の `pub dimension Token`）を宣言しても、完全修飾 ID（`a::Token` と `b::Token`）が異なるため絶対に単一化しない。一方、同じモジュールを別名インポート（`fin.USD`）と選択インポート（`USD`）で参照した場合は同一の完全修飾 ID を共有するため単一化する。
 - `pub`、`pub(pkg)`、非公開の可視性と `pub import` による再公開は通常の宣言規則に従う。組み込み SI 単位・予約記号・SI 接頭辞・既存宣言・インポート名との衝突、循環参照、深さ上限超過（96）はエラーとする。
@@ -71,6 +71,6 @@ Core VM、Native Core、WasmGC、JS Core の 4 バックエンド間でビット
    - `.value()` は格納済みの `F32` 値をそのまま返す（丸めなし）。
    - `.to(U)` は格納値を `F64` へ拡幅し、`(x_f64 - offset_f64) / scale_f64` を計算した後、一度だけ `round_f32` した `F32` を返す。`.in_<prefix>()` も同様に `round_f32(x_f64 / factor_f64)` を返す。
    - `.format_unit(U, digits)` は `.to(U)` と同一の丸め済み `F32` 値を `F64` に厳密拡幅して既存の有効数字整形器へ渡す。
-5. **表示（`Display`、`to_string`、`println`、`dyn Display`）と JSON / CSV**:
-   - `Display` は `F32` の最短 10 進表現（`Dtype::F32.shortest` 相当）を用い、絶対値が `(0, 1e-6)` または `[1e9, inf)` の有限値を指数表記にする。無次元 `One` は単位名を付けない。
-   - JSON / CSV エンコードは `F32` の最短 10 進表現を書き出し（`@serde(unit = ...)` 指定時は換算後に `round_f32` した値を使用）、デコード時は SI 値を `round_f32` して有限性を検査する。
+5. **表示（`Display`、`to_string`、`println`、`dyn Display`）と JSON / TOML / YAML / CSV**:
+   - `Display` は `F32` の最短 10 進表現（`Dtype::F32.shortest` 相当）を用い、絶対値が `(0, 1e-6)` または `[1e9, inf)` の有限値を指数表記にする。無次元 `One` は単位名を付けない。`Complex[Quantity[F64, D]]` も 4 バックエンド共通で `units.display_dim` を用いた `Complex(re, im) <display_dim>` 形式で表示する。
+   - 静的生成コーデック（JSON / TOML / YAML / CSV）は静的コーデック生成を有効とするダイレクトターゲット（`native`、`wasi`、`wasm-gc`）で動作する（`interpreter` と `js` は静的コーデック生成パスを持たない）。`Quantity[F32, U]` のエンコードは `F32` の最短 10 進表現を書き出し（`@serde(unit = ...)` 指定時は換算後に `round_f32` した値を使用）、デコード時は SI 値を `round_f32` して有限性を検査する。ユーザー定義基本次元を含む `Quantity` は正規表示ラベル（例: `Pixel`、`finance.Currency`、`s^-1 finance.Currency`）でエンコード・デコードし、生成コード内の次元型表記には呼び出しモジュールから可視な `dimension` または倍率 1.0 の `unit` のみを参照する。

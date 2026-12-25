@@ -764,3 +764,189 @@ fn main() -> Result[Unit, String] effects { Console } {
         assert_eq!(direct(dir, target, "none").stdout, stage0_codec, "{target}");
     }
 }
+
+#[test]
+fn complex_and_quantity_f32_mixing_rejected_without_ice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    if stage2(dir).is_none() {
+        return;
+    }
+    let cases = [
+        (
+            "z_mul_q32",
+            "fn main() {\n  let z = Complex(Quantity[F64, Meter](1.0), Quantity[F64, Meter](2.0))\n  let q = Quantity[F32, Second](3.0f32)\n  let _ = z * q\n}\n",
+        ),
+        (
+            "q32_mul_z",
+            "fn main() {\n  let z = Complex(Quantity[F64, Meter](1.0), Quantity[F64, Meter](2.0))\n  let q = Quantity[F32, Second](3.0f32)\n  let _ = q * z\n}\n",
+        ),
+        (
+            "z_div_q32",
+            "fn main() {\n  let z = Complex(Quantity[F64, Meter](1.0), Quantity[F64, Meter](2.0))\n  let q = Quantity[F32, Second](3.0f32)\n  let _ = z / q\n}\n",
+        ),
+        (
+            "q32_div_z",
+            "fn main() {\n  let z = Complex(Quantity[F64, Meter](1.0), Quantity[F64, Meter](2.0))\n  let q = Quantity[F32, Second](3.0f32)\n  let _ = q / z\n}\n",
+        ),
+        (
+            "complex_f64_mul_q32",
+            "fn main() {\n  let z = Complex(1.0, 2.0)\n  let q = Quantity[F32, Meter](3.0f32)\n  let _ = z * q\n}\n",
+        ),
+        (
+            "array_lift_complex_mul_q32",
+            "fn main() {\n  let zs = [Complex(Quantity[F64, Meter](1.0), Quantity[F64, Meter](2.0))]\n  let q = Quantity[F32, Second](3.0f32)\n  let _ = zs * q\n}\n",
+        ),
+        (
+            "vector_lift_complex_mul_q32",
+            "fn main() {\n  let v: Vector[Complex[Quantity[F64, Meter]], 2] = [Complex(Quantity[F64, Meter](1.0), Quantity[F64, Meter](0.0)), Complex(Quantity[F64, Meter](0.0), Quantity[F64, Meter](1.0))]\n  let q = Quantity[F32, Second](2.0f32)\n  let _ = v * q\n}\n",
+        ),
+    ];
+    for (name, src) in cases {
+        let sub = dir.join(name);
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("main.shiki"), src).unwrap();
+        let out = stage2(&sub)
+            .unwrap()
+            .args(["check", "main.shiki"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{name} should fail");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("SHK-T010"), "{name}: {err}");
+        assert!(err.contains("cannot mix"), "{name}: {err}");
+    }
+}
+
+#[test]
+fn complex_user_dimension_display_parity_across_four_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    if stage2(dir).is_none() {
+        return;
+    }
+    fs::write(
+        dir.join("finance.shiki"),
+        "module finance\npub dimension Currency\npub unit USD: Currency\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"import finance as fin
+dimension Pixel
+unit px: Pixel
+
+fn main() effects { Console } {
+  let zp = Complex(Quantity[F64, px](1.0), Quantity[F64, px](2.0))
+  let zc = Complex(Quantity[F64, fin.USD](3.0), Quantity[F64, fin.USD](-4.0))
+  println(zp)
+  println(zc)
+}
+"#,
+    )
+    .unwrap();
+    let expected = b"Complex(1, 2) Pixel\nComplex(3, -4) finance.Currency\n";
+    for target in ["interpreter", "native", "wasm-gc", "js"] {
+        assert_eq!(direct(dir, target, "none").stdout, expected, "{target}");
+    }
+}
+
+#[test]
+fn user_dimension_codecs_roundtrip_and_visibility_across_codec_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    if stage2(dir).is_none() {
+        return;
+    }
+    fs::write(
+        dir.join("finance.shiki"),
+        "module finance\npub dimension Currency\npub unit USD: Currency\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("secret.shiki"),
+        "module secret\ndimension Ledger\npub unit Entry: Ledger\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"import finance.{USD}
+import secret as sec
+dimension Pixel
+unit px: Pixel
+
+struct Receipt {
+  width: Quantity[F32, px],
+  total: Quantity[F64, USD],
+  rate: Quantity[F64, USD / Second],
+  entry: Quantity[F64, sec.Entry],
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let r = Receipt {
+    width: Quantity[F32, px](16.5f32),
+    total: Quantity[F64, USD](42.25),
+    rate: Quantity[F64, USD / Second](2.5),
+    entry: Quantity[F64, sec.Entry](7.0),
+  }
+  let js = Json.encode(r)?
+  println(js)
+  let r2 = Json.decode[Receipt](js)?
+  println(r2.width)
+  println(r2.total)
+  println(r2.rate)
+  println(r2.entry)
+  let bad = Json.decode[Receipt](js.replace("finance.Currency", "Pixel"))
+  println(bad.is_err())
+  let csv = Csv.encode([r])?
+  println(csv.trim())
+  let rows = Csv.decode[Receipt](csv)?
+  println(rows[0].width)
+  println(rows[0].total)
+  println(rows[0].entry)
+  Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let first = direct(dir, "native", "none").stdout;
+    let text = String::from_utf8(first.clone()).unwrap();
+    assert!(text.contains("\"unit\":\"Pixel\""), "{text}");
+    assert!(text.contains("\"unit\":\"finance.Currency\""), "{text}");
+    assert!(
+        text.contains("\"unit\":\"s^-1 finance.Currency^1\""),
+        "{text}"
+    );
+    assert!(text.contains("\"unit\":\"secret.Ledger\""), "{text}");
+    assert!(text.contains("16.5 Pixel\n"), "{text}");
+    assert!(text.contains("42.25 finance.Currency\n"), "{text}");
+    assert!(text.contains("7 secret.Ledger\n"), "{text}");
+    assert!(text.contains("true\n"), "{text}");
+    assert_eq!(direct(dir, "wasm-gc", "none").stdout, first);
+}
+
+#[test]
+fn scaled_dim_expr_before_equals_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    if stage2(dir).is_none() {
+        return;
+    }
+    fs::write(
+        dir.join("main.shiki"),
+        "unit km = 1000 * Meter\nunit bad: km = 3 * Meter\nfn main() {}\n",
+    )
+    .unwrap();
+    let out = stage2(dir)
+        .unwrap()
+        .args(["check", "main.shiki"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("SHK-T010"), "{err}");
+    assert!(
+        err.contains("expected a dimension without scale factor"),
+        "{err}"
+    );
+}
