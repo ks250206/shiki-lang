@@ -658,7 +658,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.sql, std.db | typed parameters、transaction、SQLite と PostgreSQL の driver、構造化した `DbError`（[ADR 0102](specification/0102-database-trait-and-drivers.md)） |
 | std.math, std.units, std.stats | 数値、単位（ファイルの単位文字列の解析と Quantity への変換、[ADR 0100](specification/0100-scientific-and-binary-formats.md)）、統計（確率分布トレイト・検定・多重比較・KDE・ブートストラップ・MCMC、[ADR 0096](specification/0096-stats-distributions-and-tests.md)）、整数論（冪剰余・逆元・素因数分解・篩、[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)） |
 | std.proof.int, std.proof.array | `shiki prove` が証明した整数と配列の補題・ghost fn（[ADR 0094](specification/0094-verified-stdlib-contracts.md)） |
-| std.exact, std.numeric | 多倍長数の演算子と表示、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・範囲付き非線形最小二乗と共分散（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
+| std.exact, std.numeric | 多倍長数の演算子と表示、外向き丸めの区間の初等関数と集合演算（[ADR 0391](specification/0391-interval-elementary-and-set-ops.md)）、補間・積分（適応型 Gauss–Kronrod、無限区間）・常微分方程式・範囲付き非線形最小二乗と共分散（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
 | std.tensor, std.simd, std.linalg, std.sparse, std.pde | Tensor、SIMD、線形代数（対称・エルミート行列の昇順の固有値〔[ADR 0380](specification/0380-symmetric-and-hermitian-eigensolvers.md)〕、非対称固有値・SVD・擬似逆行列・ランク・条件数）、疎行列（反復法と fill-in 削減付き疎直接 Cholesky/LU）、PDE 直接・反復解法・ステンシル・風上移流（[ADR 0090](specification/0090-fast-closures-and-stencils.md)、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)） |
 | std.optimize, std.gp, std.signal | 最適化（L-BFGS-B・制約付き最適化を含む、[ADR 0097](specification/0097-linalg-sparse-direct-and-constrained-opt.md)。段階実行は [ADR 0374](specification/0374-optimize-stateful-step.md)）、ガウス過程回帰・ベイズ最適化、信号処理、画像の平滑化と連結成分のラベル付け |
 | std.geometry | 2 次元・3 次元の凸包、回転行列、四元数、剛体変換 |
@@ -1057,6 +1057,13 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | --- | --- |
 | [ADR 0387](specification/0387-plot-export-fonts-and-primitives.md) | `std.plot.export` の文字列の実測・複数書体・代替書体 |
 | [ADR 0388](specification/0388-plot-accessors-limits-mathtext-preview.md) | 作図の読み出し・上限・欠損とクリップ・数式ラベル・対話プレビューの設計 |
+
+### Phase 17 基盤（#717）の設計記録
+
+| ADR | 項目 |
+| --- | --- |
+| [ADR 0389](specification/0389-requires-stage2-routing-and-diagnostics.md) | パッケージ全体の `requires_stage2` 二段階判定と Stage 2 診断抜け補完（小さい M0） |
+| [ADR 0390](specification/0390-stage2-versioned-query-api-and-bundle-effects.md) | Stage 2 の版管理された問い合わせ API（`module-info` / `analysis`）と `Bundle::effects` 移行 |
 
 ## 15. 保留事項
 

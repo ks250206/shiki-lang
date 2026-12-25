@@ -362,9 +362,13 @@ impl Refinements {
             return None;
         }
         // The key of a dependency's module also has its name in the package.
-        let mut found = files
-            .iter()
-            .filter(|(key, _)| key.split('\0').next() == Some(REFINED));
+        let mut found = files.iter().filter(|(key, _)| {
+            let (head, tail) = key.split_once('\0').unwrap_or((key, ""));
+            head == REFINED
+                || tail
+                    .split_once('#')
+                    .is_some_and(|(local, _)| local == REFINED)
+        });
         let own = |(key, text): &(&str, &str)| *key == REFINED && *text == self.text;
         // The frontend reports a missing module.
         let first = found.next()?;

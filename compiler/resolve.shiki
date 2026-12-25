@@ -156,12 +156,72 @@ struct Loader {
   libraries: Map[String, comptime.Library],
   // The package id of every module outside the entry's package.
   packages: Map[String, String],
+  // Package dependency edges `from_pkg:alias -> to_pkg` encoded on `@`.
+  edges: Map[String, String],
+  // Canonical module path for each `(pkg, local)` pair in `sources`.
+  by_pkg: Map[String, String],
   parsed: Map[String, Program],
   constants: Map[String, Map[String, comptime.Constant]],
   sources: Array[(String, String)],
   modules: Array[Option[Module]],
   active: Set[String],
   ids: Map[String, Int],
+}
+
+fn parse_edges(key: String) -> Map[String, String] {
+  let mut edges: Map[String, String] = Map.new()
+  if let Some((_, rest)) = key.split_once("\0") {
+    for item in rest.split(",") {
+      if let Some((lhs, rhs)) = item.split_once("=") {
+        edges = edges.insert(lhs, rhs)
+      }
+    }
+  }
+  edges
+}
+
+fn build_package_tables(sources: Array[(String, String)]) -> (Map[String, String], Map[String, String]) {
+  let mut packages: Map[String, String] = Map.new()
+  let mut by_pkg: Map[String, String] = Map.new()
+  for (i, (key, _)) in sources.iter().enumerate() {
+    if i == 0 { continue }
+    let parts = key.split("\0")
+    let path = parts[0]
+    let mut own = "\0" + path
+    for part in parts.iter().skip(1) {
+      if let Some(tag) = part.strip_prefix("alias=") {
+        // One physical file under a second name of `pkg\0local` (ADR 0131).
+        // The marked key also serves graphs without edges.
+        if let Some((local, id)) = tag.split_once("#") {
+          by_pkg = by_pkg.insert(id + "\0" + local, path)
+          by_pkg = by_pkg.insert("alias\0" + id + "\0" + local, path)
+        }
+      } else if let Some((local, id)) = part.split_once("#") {
+        packages = packages.insert(path, id)
+        own = id + "\0" + local
+      }
+    }
+    by_pkg = by_pkg.insert(own, path)
+  }
+  (packages, by_pkg)
+}
+
+fn resolve_target(edges: Map[String, String], by_pkg: Map[String, String], from_pkg: String, requested: String) -> Option[String] {
+  if requested.starts_with("std.") || requested.starts_with("wit.") || requested == "<prelude>" {
+    return Some(requested)
+  }
+  if edges.is_empty() {
+    return Some(by_pkg.get("alias\0" + from_pkg + "\0" + requested).unwrap_or(requested))
+  }
+  let (first, rest) = match requested.split_once(".") {
+    Some(parts) => parts,
+    None => (requested, "lib"),
+  }
+  let (target_pkg, target_local) = match edges.get(from_pkg + ":" + first) {
+    Some(to_pkg) => (to_pkg, rest),
+    None => (from_pkg, requested),
+  }
+  by_pkg.get(target_pkg + "\0" + target_local)
 }
 
 fn source_of(l: Loader, path: String) -> Option[String] {
@@ -374,6 +434,145 @@ fn imports_effect(l: Loader, aliases: Map[String, String], selected: Map[String,
   imported(l, aliases, selected, text).is_some_and(fn(found: (Module, String)) { found.0.program.effect_visibility.contains_key(found.1) })
 }
 
+// `geo.Pt` when module `geo` (or a `pub import` target) declares a positional
+// or unit struct (`struct Pt(Int, Int)` or `struct U`): matches `link::Scope::positional`.
+fn imports_static_trait(l: Loader, aliases: Map[String, String], selected: Map[String, String], text: String) -> Bool {
+  let (home, raw) = match imported(l, aliases, selected, text) {
+    Some(found) => found,
+    None => return false,
+  }
+  module_has_static_trait(l, home, raw, Set.new())
+}
+
+fn module_has_static_trait(l: Loader, md: Module, raw: String, visited: Set[String]) -> Bool {
+  let key = md.path + "::" + raw
+  if visited.contains(key) {
+    return false
+  }
+  let seen = visited.insert(key)
+  for tr in md.program.traits {
+    if tr.name.text != raw { continue }
+    for m in tr.methods {
+      if m.params.is_empty() || m.params[0].name.text != "self" {
+        return true
+      }
+    }
+    for parent in tr.supers {
+      if module_has_static_trait(l, md, parent.text, seen) {
+        return true
+      }
+      if let Some((owner, name)) = imported(l, md.aliases, md.selected, parent.text) {
+        if module_has_static_trait(l, owner, name, seen) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fn witness_param(g: ast.TypeParam) -> ast.Param {
+  let s = g.name.span
+  ast.Param {
+    name: Name { text: "@" + g.name.text, span: s },
+    annotation: Some(TypeExpr { span: s, kind: TypeKind.Named(Name { text: "String", span: s }, []) }),
+    borrowed: false,
+    mutable: false,
+    default_value: None,
+  }
+}
+
+fn has_witness(params: Array[ast.Param], name: String) -> Bool {
+  let key = "@" + name
+  params.iter().any(fn(p: ast.Param) { p.name.text == key })
+}
+
+fn add_imported_witnesses(l: Loader, program: Program, aliases: Map[String, String], selected: Map[String, String]) -> Program {
+  let mut local_statics: Set[String] = Set.new()
+  for tr in program.traits {
+    for m in tr.methods {
+      if m.params.is_empty() || m.params[0].name.text != "self" { local_statics = local_statics.insert(tr.name.text) }
+    }
+    for parent in tr.supers {
+      if imports_static_trait(l, aliases, selected, parent.text) { local_statics = local_statics.insert(tr.name.text) }
+    }
+  }
+  loop {
+    let before = local_statics.len()
+    for tr in program.traits {
+      for parent in tr.supers {
+        if local_statics.contains(parent.text) { local_statics = local_statics.insert(tr.name.text) }
+      }
+    }
+    if local_statics.len() == before { break }
+  }
+  let needs = fn(key: String) -> Bool {
+    local_statics.contains(key) || imports_static_trait(l, aliases, selected, key)
+  }
+  let add_to = fn(f: ast.Function) -> ast.Function {
+    if f.extern_c {
+      return f
+    }
+    let s = f.signature
+    let mut params = s.params
+    for g in s.generics {
+      if g.constant || has_witness(params, g.name.text) { continue }
+      let mut bounds = g.bounds
+      for item in s.bounds { if item.param.text == g.name.text { bounds = bounds.push(item.bound) } }
+      for bound in bounds {
+        let key = match bound.kind { TypeKind.Named(n, _) => n.text, _ => "" }
+        if needs(key) {
+          params = params.push(witness_param(g))
+          break
+        }
+      }
+    }
+    ast.Function { signature: ast.Prototype { params, ..s }, ..f }
+  }
+  let functions = program.functions.iter().map(add_to).collect()
+  let mut impls: Array[ast.Impl] = []
+  for imp in program.impls {
+    if imp.interface.is_none() {
+      let methods = imp.methods.iter().map(add_to).collect()
+      impls = impls.push(ast.Impl { methods, ..imp })
+      continue
+    }
+    let iface = match imp.interface.unwrap().kind { TypeKind.Named(n, _) => n.text, _ => "" }
+    if !needs(iface) {
+      impls = impls.push(imp)
+      continue
+    }
+    let mut methods: Array[ast.Function] = []
+    for m in imp.methods {
+      let s = m.signature
+      if !s.params.is_empty() && s.params[0].name.text == "self" {
+        methods = methods.push(m)
+        continue
+      }
+      let mut params = s.params
+      for g in imp.generics {
+        if !g.constant && !has_witness(params, g.name.text) { params = params.push(witness_param(g)) }
+      }
+      methods = methods.push(ast.Function { signature: ast.Prototype { params, ..s }, ..m })
+    }
+    impls = impls.push(ast.Impl { methods, ..imp })
+  }
+  Program { functions, impls, ..program }
+}
+
+fn imported_positional(l: Loader, aliases: Map[String, String], selected: Map[String, String], text: String) -> Option[Int] {
+  let (home, raw) = imported(l, aliases, selected, text)?
+  if raw.contains(".") || home.values.contains_key(raw) {
+    return None
+  }
+  for s in home.program.structs {
+    if s.name.text == raw && (s.fields.is_empty() || s.fields[0].name.text == "0") {
+      return Some(s.fields.len())
+    }
+  }
+  None
+}
+
 // Where a rewrite adds imports: after the written ones, or after the header.
 pub fn import_site(program: Program, input: lexer.Lexed) -> Int {
   let mut at = 0
@@ -401,6 +600,8 @@ pub fn import_site(program: Program, input: lexer.Lexed) -> Int {
 pub fn order(sources: Array[(String, String)]) -> (Array[Int], Map[String, Program]) {
   let mut trees: Map[String, Program] = Map.new()
   let mut index: Map[String, Int] = Map.new()
+  let edges = if sources.is_empty() { Map.new() } else { parse_edges(sources[0].0) }
+  let (packages, by_pkg) = build_package_tables(sources)
   for (i, (key, _)) in sources.iter().enumerate() {
     let path = key.split("\0")[0]
     if !index.contains_key(path) { index = index.insert(path, i) }
@@ -414,16 +615,22 @@ pub fn order(sources: Array[(String, String)]) -> (Array[Int], Map[String, Progr
     seen = seen.insert(i)
     out = out.push(i)
     let (key, source) = sources[i]
+    let path = key.split("\0")[0]
+    let from_pkg = packages.get(path).unwrap_or("")
     let mut next: Array[String] = []
     // A module that does not parse is where `load` stops.
     if let Ok(tree) = parser.parse_syntax(source) {
-      trees = trees.insert(key.split("\0")[0], tree)
-      next = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
+      trees = trees.insert(path, tree)
+      for imp in tree.imports {
+        if let Some(target) = resolve_target(edges, by_pkg, from_pkg, imp.path) {
+          next = next.push(target)
+        }
+      }
     }
     if key != "std.octets" && uses_octets(source) { next = next.push("std.octets") }
     if key != EVENTS && uses_events(source) { next = next.push(EVENTS) }
-    for path in next.iter().rev() {
-      if let Some(n) = index.get(path) { pending = pending.push(n) }
+    for target in next.iter().rev() {
+      if let Some(n) = index.get(target) { pending = pending.push(n) }
     }
   }
   (out, trees)
@@ -478,6 +685,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let mut aliases: Map[String, String] = Map.new()
   let mut selected: Map[String, String] = Map.new()
   let mut reexports: Map[String, String] = Map.new()
+  let package = l.packages.get(path).unwrap_or("")
   for imp in program.imports {
     let site = at(file, imp.alias.span)
     // Its packet functions trust the bundled modules to pass valid UTF-8.
@@ -485,21 +693,27 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     if imp.path == "std.octets" && imp.alias.text != "#octets" && !path.starts_with("std.") {
       return Err(problem("SHK-I002", site, "cannot import 'std.octets': not found"))
     }
-    if l.active.contains(imp.path) {
+    let target = match resolve_target(l.edges, l.by_pkg, package, imp.path) {
+      Some(t) => t,
+      None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
+    }
+    if l.active.contains(target) {
       return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
     }
-    if !l.ids.contains_key(imp.path) {
+    if !l.ids.contains_key(target) {
       if l.active.len() >= 64 {
         return Err(problem("SHK-I003", site, "import depth limit exceeded"))
       }
       // A dependency submodule has a package-local header and a qualified
       // import path. Keep both in the loader key, preserving source bytes.
-      let mut local = imp.path
-      let mut dep_source = source_of(l, imp.path)
+      let mut local = target
+      let mut dep_source = source_of(l, target)
       if dep_source == None {
         for (key, text) in l.sources {
-          if key.starts_with(imp.path + "\0") {
-            local = key.split("\0")[1].split("#")[0]
+          if key.starts_with(target + "\0") {
+            // A root module can carry only `alias=` tags after its path.
+            let parts = key.split("\0")
+            if !parts[1].starts_with("alias=") { local = parts[1].split("#")[0] }
             dep_source = Some(text)
             break
           }
@@ -510,14 +724,14 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
         None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
       }
       let id = l.modules.len()
-      l = Loader { modules: l.modules.push(None), active: l.active.insert(imp.path), ids: l.ids.insert(imp.path, id), ..l }
-      l = visit(l, dep, id, imp.path, Some((local, site)))?
-      l = Loader { active: l.active.remove(imp.path), ..l }
+      l = Loader { modules: l.modules.push(None), active: l.active.insert(target), ids: l.ids.insert(target, id), ..l }
+      l = visit(l, dep, id, target, Some((local, site)))?
+      l = Loader { active: l.active.remove(target), ..l }
     }
-    aliases = aliases.insert(imp.alias.text, imp.path)
+    aliases = aliases.insert(imp.alias.text, target)
     for n in imp.names {
       // The portable std.bytes aliases name the same records and statics.
-      let home = if imp.path == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { declaring_path(module_at(l, l.ids.get(imp.path).unwrap()), n.text) }
+      let home = if target == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { declaring_path(module_at(l, l.ids.get(target).unwrap()), n.text) }
       selected = selected.insert(n.text, home)
       if imp.visibility == Visibility.Public { reexports = reexports.insert(n.text, home) }
     }
@@ -529,12 +743,12 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let mut libraries: Map[String, comptime.Library] = Map.new()
   let mut external: Set[String] = Set.new()
   let mut internal: Set[String] = Set.new()
-  let package = l.packages.get(path).unwrap_or("")
   for imp in program.imports {
-    let dep = module_at(l, l.ids.get(imp.path).unwrap())
-    libraries = libraries.insert(imp.alias.text, l.libraries.get(imp.path).unwrap())
+    let target = resolve_target(l.edges, l.by_pkg, package, imp.path).unwrap()
+    let dep = module_at(l, l.ids.get(target).unwrap())
+    libraries = libraries.insert(imp.alias.text, l.libraries.get(target).unwrap())
     if dep.package != package { external = external.insert(imp.alias.text) }
-    let constants = l.constants.get(imp.path).unwrap()
+    let constants = l.constants.get(target).unwrap()
     for (name, value) in constants.iter() {
       let visibility = dep.values.get(name)
       let foreign = visibility == Some(Visibility.Package) && dep.package != package
@@ -566,6 +780,10 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   // receiver child. Keep the written owner for origin() to qualify.
   let mut arena = program.arena
   let captured = local_callees(program, aliases, selected)
+  // Pass 1: resolve Image adapters, shadowed locals, imported effects, and
+  // imported associated-function calls first so type-position receivers (such
+  // as `U` in `U.code()`) are preserved before bare unit-struct value rewrites.
+  let mut type_position_nodes: Set[Int] = Set.new()
   for index in 0..<program.arena.len() {
     let node = program.arena[index]
     // Edition 2026 Image literals omit the new metadata. The adapter
@@ -603,14 +821,15 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     }
     // `Ask(1)`, `a.Ask(1)` and `Ask.handle(...)` of an imported effect.
     let performed = match node.kind {
-      Syntax.Expr(ExprKind.Call(n)) if imports_effect(l, aliases, selected, n.text) => Some(ExprKind.Perform(n)),
+      Syntax.Expr(ExprKind.Call(n)) if imports_effect(l, aliases, selected, n.text) => Some((ExprKind.Perform(n), false)),
       Syntax.Expr(ExprKind.Method(n)) if n.text == "handle" => match arena[node.children[0]].kind {
-        Syntax.Expr(ExprKind.Var(v)) if imports_effect(l, aliases, selected, v.text) => Some(ExprKind.Handle(n)),
+        Syntax.Expr(ExprKind.Var(v)) if imports_effect(l, aliases, selected, v.text) => Some((ExprKind.Handle(n), true)),
         _ => None,
       },
       _ => None,
     }
-    if let Some(kind) = performed {
+    if let Some((kind, consumed_receiver)) = performed {
+      if consumed_receiver { type_position_nodes = type_position_nodes.insert(node.children[0]) }
       arena[index] = ast.Expr { kind: Syntax.Expr(kind), ..node }
       continue
     }
@@ -639,11 +858,69 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
         }
       }
       if octet { aliases = aliases.insert("#octets", "std.octets") }
+      if first == 1 { type_position_nodes = type_position_nodes.insert(node.children[0]) }
       let callee = Name { text: (if octet { "#octets::" + raw } else { owner }) + "@" + method, span: site }
       arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Call(callee)), children: node.children[first..<node.children.len()], ..node }
     }
   }
-  let program = Program { arena, ..program }
+  // Mark AST subtrees that appear in written type-argument or type-receiver
+  // positions (e.g. `Box[lib.Item].of(...)`, `lib.Marker[Int].of(...)`) so a
+  // 0-field unit struct is not rewritten into a value constructor there.
+  for e in arena {
+    let is_index = e.kind == Syntax.Expr(ExprKind.Index) && !e.children.is_empty() && match arena[e.children[0]].kind {
+      Syntax.Expr(ExprKind.Var(n)) => n.text.split("::").last().unwrap_or("").chars().first().is_some_and(fn(c: Char) { c.is_ascii_uppercase() }),
+      _ => false,
+    }
+    let is_type_call = match e.kind {
+      Syntax.Expr(ExprKind.Call(n)) if ["@dyn", "@type_list", "@type_arguments"].contains(n.text) => true,
+      _ => false,
+    }
+    if is_index || is_type_call {
+      if is_index { type_position_nodes = type_position_nodes.insert(e.children[0]) }
+      let mut stack = if is_index { e.children[1..<e.children.len()] } else { e.children }
+      while let Some(cid) = stack.last() {
+        stack = stack[0..<stack.len() - 1]
+        if type_position_nodes.contains(cid) { continue }
+        type_position_nodes = type_position_nodes.insert(cid)
+        stack = stack.concat(arena[cid].children)
+      }
+    }
+  }
+  // Pass 2: rewrite imported positional and unit structs (`shapes.Pt(1, 2)`,
+  // `Marker[Int]()`, `shapes.U`) into Record nodes after associated calls and
+  // type-position receivers have been resolved.
+  for index in 0..<arena.len() {
+    if captured.contains_key(index) { continue }
+    let node = arena[index]
+    match node.kind {
+      Syntax.Expr(ExprKind.Call(n)) => {
+        if let Some(count) = imported_positional(l, aliases, selected, n.text) {
+          let mut type_args: Array[TypeExpr] = []
+          let mut values: Array[Int] = []
+          let mut keys: Array[String] = []
+          for child in node.children {
+            match arena[child].kind {
+              Syntax.Annotation(t) => { type_args = type_args.push(t) },
+              _ => {
+                keys = keys.push(values.len().to_string())
+                values = values.push(child)
+              },
+            }
+          }
+          if count > 0 || values.is_empty() {
+            arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, type_args, n, keys)), children: values, ..node }
+          }
+        }
+      },
+      Syntax.Expr(ExprKind.Var(n)) if !type_position_nodes.contains(index) => {
+        if imported_positional(l, aliases, selected, n.text) == Some(0) {
+          arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, [], n, [])), children: [], ..node }
+        }
+      },
+      _ => (),
+    }
+  }
+  let program = add_imported_witnesses(l, Program { arena, ..program }, aliases, selected)
   let (kinds, values) = declared(program)
   let prefix = if file == 0 { "" } else { path + "." }
   let md = Module { file, path, prefix, program, defines_macros, aliases, selected, reexports, package, types: kinds, values }
@@ -923,6 +1200,15 @@ fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: 
     _ => (),
   }
   let c = e.children
+  if e.kind == Syntax.Expr(ExprKind.Index) && c.len() == 2 {
+    if let Syntax.Expr(ExprKind.Var(n)) = arena[c[0]].kind {
+      if type_receiver(l, file, locals, n) {
+        linked(l, file, n, "type")?
+        linked_argument(l, file, arena, c[1])?
+        return Ok(())
+      }
+    }
+  }
   if let Syntax.Expr(ExprKind.Method(_)) = e.kind {
     let base = arena[c[0]]
     // Both dm.Left.tag(x) and dm.Box[T].make(x) name a type.
@@ -964,6 +1250,7 @@ fn linked_function(l: Loader, file: Int, arena: Array[ast.Expr], f: ast.Function
 fn callee(arena: Array[ast.Expr], e: ast.Expr) -> String {
   let text = match e.kind {
     Syntax.Expr(ExprKind.Call(n)) => n.text,
+    Syntax.Expr(ExprKind.Var(n)) => n.text,
     Syntax.Expr(ExprKind.Method(_)) => match arena[e.children[0]].kind {
       Syntax.Expr(ExprKind.Var(v)) => v.text,
       _ => return "",
@@ -1061,7 +1348,8 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
   let m = module_at(l, file)
   let mut seen: Set[String] = Set.new()
   for imp in m.program.imports {
-    let dep = module_at(l, l.ids.get(imp.path).unwrap())
+    let target = resolve_target(l.edges, l.by_pkg, m.package, imp.path).unwrap()
+    let dep = module_at(l, l.ids.get(target).unwrap())
     for n in imp.names {
       let site = at(file, n.span)
       if m.types.contains_key(n.text) || m.values.contains_key(n.text) || seen.contains(n.text) {
@@ -1070,7 +1358,7 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
       seen = seen.insert(n.text)
       let home = module_at(l, l.ids.get(declaring_path(dep, n.text)).unwrap())
       let visible = [home.types.get(n.text), home.values.get(n.text)]
-      let vis = comptime.macro_visibility(l.libraries.get(imp.path).unwrap(), n.text)
+      let vis = comptime.macro_visibility(l.libraries.get(target).unwrap(), n.text)
       if vis.is_some() && imp.visibility == Visibility.Public && visible[0] == None && visible[1] == None {
         return Err(problem("SHK-P001", site, "`pub import` cannot re-export the macro '" + n.text + "'; importers import it from " + imp.path + " itself"))
       }
@@ -1115,16 +1403,13 @@ pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] 
 
 // A key is `path`, or `path\0local#id` for a module of a dependency: `local`
 // is its name in its own package, and `id` that package. Two dependencies can
-// name one package differently, so `path` does not identify it.
+// name one package differently, so `path` does not identify it. Every
+// `\0alias=local#id` after it is another name of the same physical file.
 pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program]) -> Result[Array[Module], Problem] {
-  let (_, entry) = sources[0]
-  let mut packages: Map[String, String] = Map.new()
-  for (key, _) in sources {
-    if let Some((path, local)) = key.split_once("\0") {
-      if let Some((_, id)) = local.split_once("#") { packages = packages.insert(path, id) }
-    }
-  }
-  let l = Loader { parsed, sources, packages, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
+  let (root_key, entry) = sources[0]
+  let edges = parse_edges(root_key)
+  let (packages, by_pkg) = build_package_tables(sources)
+  let l = Loader { parsed, sources, packages, edges, by_pkg, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
   let mut l = visit(l, entry, 0, "@", None)?
   if let Some(prelude) = source_of(l, "<prelude>") {
     let id = l.modules.len()
@@ -1133,6 +1418,47 @@ pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program])
   let mut modules: Array[Module] = []
   for m in l.modules { modules = modules.push(m.unwrap()) }
   Ok(modules)
+}
+
+@test
+fn integration_test_package_edges_resolve_root_and_sibling_modules() {
+  let root = ("@\0:tests=1,1:geo_lib=", "import lib as module0\nimport helper as module1\nimport tests.integ as module2\nimport tests.more.deep as module3\nimport tests.lib as module4\n")
+  let lib = ("lib", "module lib\npub fn double(n: Int) -> Int { n * 2 }\npub(pkg) fn secret() -> Int { 9 }\n")
+  let helper = ("helper", "module helper\npub fn triple(n: Int) -> Int { n * 3 }\n")
+  let integ = ("tests.integ\0integ#1", "import geo_lib\nimport geo_lib.helper as h\nimport more.deep\nfn ok() -> Int { geo_lib.double(h.triple(deep.seed())) }\n")
+  let deep = ("tests.more.deep\0more.deep#1", "module more.deep\nimport geo_lib\npub fn seed() -> Int { geo_lib.double(1) }\n")
+  let tests_lib = ("tests\0lib#1", "import geo_lib\nfn root_ok() -> Int { geo_lib.double(2) }\n")
+  let modules = load([root, lib, helper, integ, deep, tests_lib]).unwrap()
+  assert modules.iter().map(fn(m: Module) { m.path }).collect() == ["@", "lib", "helper", "tests.integ", "tests.more.deep", "tests"]
+  assert modules[5].prefix == "tests."
+  // Integration tests cannot see pub(pkg) items in the root package.
+  let hidden = ("tests.integ\0integ#1", "import geo_lib\nfn bad() -> Int { geo_lib.secret() }\n")
+  assert load([root, lib, helper, hidden, deep, tests_lib]).unwrap_err().code == "SHK-N004"
+  // Integration tests cannot import root src/ modules without the package alias.
+  let bare = ("tests.integ\0integ#1", "import helper\nfn bad() -> Int { helper.triple(1) }\n")
+  assert load([root, lib, helper, bare, deep, tests_lib]).unwrap_err().code == "SHK-I002"
+  // Non-tests package graphs: `dep` and `dep.lib` share one module, and root
+  // `helper` coexists with `dep`'s internal `helper`.
+  let app = ("@\0:dep=1", "import helper\nimport dep as a\nimport dep.lib as b\nfn f() -> Int { helper.val() + a.val() + b.val() }\n")
+  let root_helper = ("helper", "pub fn val() -> Int { 1 }\n")
+  let dep_lib = ("dep\0lib#1", "import helper\npub fn val() -> Int { helper.val() + 10 }\n")
+  let dep_helper = ("dep.helper\0helper#1", "pub fn val() -> Int { 2 }\n")
+  let app_mods = load([app, root_helper, dep_lib, dep_helper]).unwrap()
+  assert app_mods.iter().map(fn(m: Module) { m.path }).collect() == ["@", "helper", "dep", "dep.helper"]
+}
+
+@test
+fn aliased_physical_modules_load_once() {
+  // `a` and `a.mod` both name `a/mod.shiki`, with and without package edges.
+  let entry = "import a\nimport a.mod as b\nfn f() -> Int { a.val() + b.val() }\n"
+  let a = "module a\npub fn val() -> Int { 1 }\n"
+  let sources = [("@", entry), ("a\0alias=a.mod#", a)]
+  assert load(sources).unwrap().iter().map(fn(m: Module) { m.path }).collect() == ["@", "a"]
+  assert order(sources).0 == [0, 1]
+  let dep = ("dep\0lib#1", "import a\nimport a.mod as b\npub fn f() -> Int { a.val() + b.val() }\n")
+  let linked = [("@\0:dep=1", "import dep\nimport a.mod as c\nfn g() -> Int { dep.f() + c.val() }\n"), dep, ("dep.a\0a#1\0alias=a.mod#1", a), ("a\0alias=a.mod#", a)]
+  assert load(linked).unwrap().iter().map(fn(m: Module) { m.path }).collect() == ["@", "dep", "dep.a", "a"]
+  assert order(linked).0 == [0, 1, 2, 3]
 }
 
 @test
@@ -1536,10 +1862,10 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
         }
         markers = markers.push(b.text)
       }
-      Ok(Ty.TyDyn(q + (if markers.contains("Send") { " + Send" } else { "" }) + (if markers.contains("Sync") { " + Sync" } else { "" })))
+      Ok(types.dyn_trait(q, markers.contains("Send"), markers.contains("Sync")))
     },
     TypeKind.Const(n) => Err(problem("SHK-T002", at(file, n.span), "expected a type, found Nat")),
-    TypeKind.Projection(a, b) => Ok(Ty.TyOther(a.text + "." + b.text)),
+    TypeKind.Projection(a, b) => Ok(Ty.TyProj(a.text, b.text)),
     TypeKind.Named(n, args) => {
       let text = n.text
       if generics.contains("$" + text) {
@@ -1559,7 +1885,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
           // its arguments (`Globals::lower_type`).
           let params = g.parameters.get(q).unwrap_or([])
           if params.len() != args.len() {
-            return Err(argument_count(at(file, n.span), text))
+            return Err(problem("SHK-T002", at(file, n.span), "wrong number of type arguments for " + q.replace(".", "::")))
           }
           let mut lowered: Array[Ty] = []
           for i in 0..<args.len() {
@@ -1600,7 +1926,10 @@ fn checked_shape(t: Ty, site: Loc) -> Result[Ty, Problem] {
 pub fn axis(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
   let site = at(g.modules[m].file, t.span)
   match t.kind {
-    TypeKind.Const(n) => return Ok(Ty.TyOther(n.text)),
+    TypeKind.Const(n) => return match n.text.to_int() {
+      Some(v) => Ok(Ty.TyNat(v)),
+      None => Ok(Ty.TyOther(n.text)),
+    },
     TypeKind.Named(n, args) if args.is_empty() => {
       if generics.contains("$" + n.text) {
         return Ok(Ty.TyParam("$" + n.text))
@@ -1611,7 +1940,7 @@ pub fn axis(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[
           if md.prefix + c.name.text != key { continue }
           if let Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(v))) = md.program.arena[c.value].kind {
             if v >= 0 && v <= 4294967295 {
-              return Ok(Ty.TyOther(v.to_string()))
+              return Ok(Ty.TyNat(v))
             }
             return Err(problem("SHK-T002", site, format("const '{}' has value {}, expected a non-negative Nat up to 4294967295", n.text, v)))
           }
@@ -1990,7 +2319,7 @@ pub fn arguments(t: TypeExpr) -> Array[TypeExpr] {
 
 fn associated_type(g: Globals, m: Int, i: ast.Impl, t: Ty) -> Result[Ty, Problem] {
   for (key, ty) in i.associated {
-    if t == Ty.TyOther("Self." + key.text) {
+    if t == Ty.TyProj("Self", key.text) {
       return lower(g, m, generic_names(i.generics), ty)
     }
   }
@@ -2214,6 +2543,13 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       let mut tags: Array[String] = []
       for v in e.variants {
         values = unique(values, md.prefix + v.name.text, at(file, v.name.span))?
+        let short = match v.name.text.rfind("@") {
+          Some(i) => v.name.text.substring(i + 1, v.name.text.len()).unwrap(),
+          None => v.name.text,
+        }
+        if !short.chars().first().is_some_and(fn(c: Char) { c.is_uppercase() }) {
+          return Err(problem("SHK-N003", at(file, v.name.span), "variant name must start with an uppercase letter"))
+        }
         let mut fields: Array[Ty] = []
         for f in v.fields { fields = fields.push(lower(g, m, generics, f.ty)?) }
         tags = tags.push(v.name.text)

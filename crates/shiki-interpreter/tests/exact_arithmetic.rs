@@ -649,3 +649,85 @@ fn main() effects { Console } {
 "#;
     assert_eq!(run(source).unwrap(), "ok\n");
 }
+
+#[test]
+fn interval_elementary_and_set_ops() {
+    verify(
+        r#"
+  // Unary & set operations
+  let a = e.interval(-2.0, 3.0)?
+  let b = e.interval(1.0, 5.0)?
+  let c = e.interval(3.0, 4.0)?
+  let d = e.interval(4.0, 6.0)?
+  assert a.neg() == e.interval(-3.0, 2.0)?
+  assert e.interval(0.0, 0.0)?.neg().lower().to_bits() == 0
+  assert a.abs() == e.interval(0.0, 3.0)?
+  assert e.interval(-5.0, -2.0)?.abs() == e.interval(2.0, 5.0)?
+  assert b.abs() == b
+  assert a.sqr()? == e.interval(0.0, 9.0)?
+  assert a.hull(b) == e.interval(-2.0, 5.0)?
+  assert a.intersect(b) == Some(e.interval(1.0, 3.0)?)
+  assert a.intersect(c) == Some(e.interval(3.0, 3.0)?)
+  assert a.intersect(d) == None
+  assert a.overlaps(b) && a.overlaps(c) && !a.overlaps(d)
+  assert e.interval(1.0, 2.0)?.subset_of(a) && !b.subset_of(a)
+
+  // sqrt
+  assert e.interval(0.0, 0.0)?.sqrt()? == e.interval(0.0, 0.0)?
+  assert e.interval(4.0, 9.0)?.sqrt()? == e.interval(2.0, 3.0)?
+  let r2 = e.interval(2.0, 2.0)?.sqrt()?
+  assert r2.lower() < r2.upper() && r2.lower() * r2.lower() < 2.0 && r2.upper() * r2.upper() > 2.0
+  assert e.interval(-1.0, 2.0)?.sqrt() == Err("sqrt of negative interval")
+
+  // exp & ln
+  assert e.interval(0.0, 0.0)?.exp()? == e.interval(1.0, 1.0)?
+  assert e.interval(1.0, 1.0)?.ln()? == e.interval(0.0, 0.0)?
+  let ex = e.interval(-1.5, 2.5)?.exp()?
+  let roundtrip = ex.ln()?
+  assert e.interval(-1.5, 2.5)?.subset_of(roundtrip)
+  assert e.interval(710.0, 710.0)?.exp() == Err("interval has no finite enclosure")
+  assert e.interval(0.0, 1.0)?.ln() == Err("ln of non-positive interval")
+  assert e.interval(-2.0, 1.0)?.ln() == Err("ln of non-positive interval")
+
+  // sin & cos (extrema, saturation, huge argument Payne-Hanek)
+  assert e.interval(0.0, 0.0)?.sin()? == e.interval(0.0, 0.0)?
+  assert e.interval(0.0, 0.0)?.cos()? == e.interval(1.0, 1.0)?
+  let s_peak = e.interval(0.0, 2.0)?.sin()?
+  assert s_peak.lower() == 0.0 && s_peak.upper() == 1.0
+  let c_trough = e.interval(3.0, 3.2)?.cos()?
+  assert c_trough.lower() == -1.0 && c_trough.upper() <= 1.0
+  assert e.interval(0.0, 7.0)?.sin()? == e.interval(-1.0, 1.0)?
+  assert e.interval(0.0, 7.0)?.cos()? == e.interval(-1.0, 1.0)?
+  let huge = e.interval(1.0e100, 1.0e100)?
+  let hs = huge.sin()?
+  let hc = huge.cos()?
+  assert hs.sqr()?.add(hc.sqr()?)?.contains(1.0)
+
+  // atan
+  assert e.interval(0.0, 0.0)?.atan()? == e.interval(0.0, 0.0)?
+  let a1 = e.interval(1.0, 1.0)?.atan()?
+  assert a1.lower() < a1.upper() && a1.contains(0.7853981633974483)
+
+  // sinh & cosh
+  assert e.interval(0.0, 0.0)?.sinh()? == e.interval(0.0, 0.0)?
+  assert e.interval(0.0, 0.0)?.cosh()? == e.interval(1.0, 1.0)?
+  let ch = e.interval(-2.0, 1.0)?.cosh()?
+  assert ch.lower() == 1.0 && ch.upper() > 3.76
+  assert e.interval(710.0, 710.0)?.sinh().is_ok()
+  assert e.interval(711.0, 711.0)?.sinh() == Err("interval has no finite enclosure")
+  assert e.interval(-711.0, 0.0)?.cosh() == Err("interval has no finite enclosure")
+
+  // powi
+  assert a.powi(0)? == e.interval(1.0, 1.0)?
+  assert a.powi(1)? == a
+  assert a.powi(2)? == e.interval(0.0, 9.0)?
+  assert a.powi(3)? == e.interval(-8.0, 27.0)?
+  assert a.powi(4)? == e.interval(0.0, 81.0)?
+  assert a.powi(-1) == Err("negative power of interval containing zero")
+  assert e.interval(2.0, 4.0)?.powi(-2)? == e.interval(0.0625, 0.25)?
+  assert e.interval(-4.0, -2.0)?.powi(-3)? == e.interval(-0.125, -0.015625)?
+  assert e.interval(1.0, 1.0)?.powi(Int.MIN)? == e.interval(1.0, 1.0)?
+  assert e.interval(-1.0, -1.0)?.powi(Int.MIN)? == e.interval(1.0, 1.0)?
+"#,
+    );
+}

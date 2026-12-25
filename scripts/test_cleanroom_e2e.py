@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from candidate import pack
 from cleanroom_e2e import (EXE, ROOT, RUST, WINDOWS, environment, frame, gpu_result, rust_free,
-                           unpack, verify_lsp, verify_offline_isolation)
+                           unpack, verify_lsp, verify_offline_isolation, verify_package_tests)
 
 
 class Cleanroom(unittest.TestCase):
@@ -101,6 +101,80 @@ class Cleanroom(unittest.TestCase):
         caps["hoverProvider"] = False
         with self.assertRaisesRegex(ValueError, "hover"):
             verify_lsp(frame(dict(id=1, result=dict(capabilities=caps))) + shutdown)
+
+    def test_verify_package_tests(self):
+        calls = []
+        expected = [
+            "lib.doubles",
+            "tests.a.b.nested_first",
+            "tests.a.flat_second",
+            "tests.integ.doubles_twice",
+            "tests.root_case",
+            "tests.nested.deep.deep_ok",
+        ]
+        summary = json.dumps({
+            "schemaVersion": 1,
+            "passed": 6,
+            "skipped": 0,
+            "tests": [{"name": name, "status": "passed"} for name in expected],
+        }).encode()
+        fail_summary = json.dumps({
+            "schemaVersion": 1,
+            "passed": 5,
+            "failed": 1,
+            "skipped": 0,
+            "failures": ["tests.nested.deep.deep_ok"],
+            "tests": [{"name": name, "status": "passed"} for name in expected],
+        }).encode()
+        rerun_summary = json.dumps({
+            "schemaVersion": 1,
+            "passed": 0,
+            "failed": 1,
+            "skipped": 5,
+            "failures": ["tests.nested.deep.deep_ok"],
+            "tests": [{"name": name, "status": "skipped"} for name in expected],
+        }).encode()
+        cleared_summary = json.dumps({
+            "schemaVersion": 1,
+            "passed": 0,
+            "skipped": 6,
+            "tests": [{"name": name, "status": "skipped"} for name in expected],
+        }).encode()
+
+        def fake_run(*args, fails=False):
+            calls.append((args[1:], fails))
+            if args[1] == "check" and fails:
+                return subprocess.CompletedProcess(args, 1, b"", b"deep.shiki:1:19: error[SHK-T001]: expected Int")
+            if args[1] == "test":
+                if "--failed" in args:
+                    return subprocess.CompletedProcess(args, 1 if fails else 0, b"", rerun_summary if fails else cleared_summary)
+                return subprocess.CompletedProcess(args, 1 if fails else 0, b"", fail_summary if fails else summary)
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+
+        verify_package_tests(self.work, self.work / EXE, fake_run)
+        self.assertEqual([c[0][0] for c in calls], ["check", "test", "test", "test", "test", "test", "test", "check"])
+        self.assertEqual([c[1] for c in calls], [False, False, False, True, True, False, False, True])
+        self.assertTrue((self.work / "pkg-dep" / "src" / "helper.shiki").is_file())
+        self.assertTrue((self.work / "pkg-e2e" / "tests" / "lib.shiki").is_file())
+        self.assertTrue((self.work / "pkg-e2e" / "tests" / "a" / "b.shiki").is_file())
+        self.assertTrue((self.work / "pkg-e2e" / "tests" / "a.shiki").is_file())
+
+        bad_summary = json.dumps({
+            "schemaVersion": 1,
+            "passed": 1,
+            "skipped": 0,
+            "tests": [{"name": "lib.doubles", "status": "passed"}],
+        }).encode()
+        work2 = self.work / "mismatch"
+        work2.mkdir()
+        with self.assertRaisesRegex(ValueError, "unexpected cleanroom package test summary"):
+            verify_package_tests(
+                work2,
+                work2 / EXE,
+                lambda *args, fails=False: subprocess.CompletedProcess(
+                    args, 0, b"", bad_summary if args[1] == "test" else b""
+                ),
+            )
 
     def test_verify_offline_isolation(self):
         env = {}

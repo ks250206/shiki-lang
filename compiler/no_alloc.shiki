@@ -1,0 +1,880 @@
+module no_alloc
+
+// Allocation-free functions (ADR 0106, SHK-T014), mirroring
+// `crates/shiki-interpreter/src/check/no_alloc.rs`.
+
+import ast
+import ast.{Expr, ExprKind, Function, Name, Pattern, Prototype, Span, Statement, Syntax}
+import lexer
+import resolve
+import resolve.{Globals, Loc, Problem}
+import tensor
+import types
+import types.{Ty}
+import units
+
+fn scalar(t: Ty) -> Bool {
+  match t {
+    Ty.TyInt | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyUnit | Ty.TyNever | Ty.TyFixed(_) | Ty.TyNarrow(_) => true,
+    _ => units.dim(t) != "",
+  }
+}
+
+fn is_read(method: String) -> Bool {
+  ["len", "is_empty", "is_some", "is_none", "is_ok", "is_err", "byte_len"].contains(method)
+}
+
+fn view_method(receiver: Ty, method: String) -> Bool {
+  match receiver {
+    Ty.TyArray(_) => ["as_slice", "view"].contains(method),
+    Ty.TyString => ["as_view", "view"].contains(method),
+    Ty.TySlice(_) => ["as_slice", "view", "contains", "starts_with", "ends_with"].contains(method),
+    Ty.TyStrView => ["as_view", "view", "trim", "trim_start", "trim_end", "contains", "starts_with", "ends_with"].contains(method),
+    _ => false,
+  }
+}
+
+fn display(text: String) -> String { text.replace("::", ".") }
+
+struct Item {
+  file: Int,
+  home: Int,
+  function: Function,
+  shown: String,
+  interface: Option[String],
+}
+
+struct Facts {
+  local: Option[(Loc, String)],
+  calls: Array[(Loc, Int)],
+}
+
+struct Context {
+  g: Globals,
+  units: Array[Item],
+  fn_by_decl: Map[Int, Int],
+  method_by_decl: Map[Int, Int],
+  operations: Set[Int],
+  types: Map[Int, (Loc, Ty)],
+  defs: Map[Int, (Loc, Loc)],
+  coercions: Map[Int, (Loc, Ty, Ty)],
+}
+
+fn loc_of(file: Int, s: Span) -> Loc { Loc { file, start: s.start, end: s.end } }
+
+fn loc_le(a: Loc, b: Loc) -> Bool {
+  a.file < b.file || a.file == b.file && (a.start < b.start || a.start == b.start && a.end <= b.end)
+}
+
+fn trait_method(g: Globals, interface: String, method: String) -> Option[(String, Prototype)] {
+  let mut stack = [interface]
+  let mut seen: Set[String] = Set.new()
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let name = stack[last]
+    stack = stack[0..<last]
+    if seen.contains(name) { continue }
+    seen = seen.insert(name)
+    if let Some(entries) = g.traits.get(name) {
+      for (home, tr) in entries {
+        for m in tr.methods {
+          if m.name.text == method {
+            return Some((name, m))
+          }
+        }
+        for sup in tr.supers {
+          let q = resolve.canonical(g, home, sup.text)
+          stack = stack.push(q)
+        }
+      }
+    }
+  }
+  None
+}
+
+fn is_ghost_fn(f: Function) -> Bool {
+  f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" })
+}
+
+fn is_lemma_fn(f: Function) -> Bool {
+  f.is_lemma || f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "lemma" })
+}
+
+fn is_generator_fn(f: Function) -> Bool {
+  f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" })
+}
+
+fn uses_ghost_call(cx: Context, file: Int, arena: Array[Expr], id: Int) -> Bool {
+  let mut stack = [id]
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let cur = stack[last]
+    stack = stack[0..<last]
+    let e = arena[cur]
+    match e.kind {
+      Syntax.Expr(ExprKind.Call(n)) => {
+        if let Some((_, decl)) = cx.defs.get(resolve.packed(loc_of(file, n.span))) {
+          if let Some(j) = cx.fn_by_decl.get(resolve.packed(decl)) {
+            if is_ghost_fn(cx.units[j].function) {
+              return true
+            }
+          }
+        }
+      },
+      _ => (),
+    }
+    for child in e.children { stack = stack.push(child) }
+  }
+  false
+}
+
+fn ty_at(cx: Context, file: Int, s: Span) -> Option[Ty] {
+  match cx.types.get(resolve.packed(loc_of(file, s))) {
+    Some((_, t)) => Some(t),
+    None => None,
+  }
+}
+
+fn is_scalar_at(cx: Context, file: Int, s: Span) -> Bool {
+  match ty_at(cx, file, s) {
+    Some(t) => scalar(t),
+    None => false,
+  }
+}
+
+fn shown_at(cx: Context, file: Int, s: Span) -> String {
+  match ty_at(cx, file, s) {
+    Some(t) => types.show(t),
+    None => "value",
+  }
+}
+
+fn fail_facts(facts: Facts, at: Loc, why: String) -> Facts {
+  match facts.local {
+    Some(_) => facts,
+    None => Facts { local: Some((at, why)), ..facts },
+  }
+}
+
+fn walk_pattern(cx: Context, u: Item, arena: Array[Expr], id: Int, facts: Facts) -> Facts {
+  if facts.local.is_some() {
+    return facts
+  }
+  let e = arena[id]
+  let mut facts = facts
+  match e.kind {
+    Syntax.Pat(Pattern.StrPrefix(_)) => {
+      if !e.children.is_empty() {
+        let rest = arena[e.children[0]]
+        if rest.kind != Syntax.Pat(Pattern.Wild) {
+          return fail_facts(facts, loc_of(u.file, rest.span), "binding a string prefix rest pattern allocates a new String")
+        }
+        return walk_pattern(cx, u, arena, e.children[0], facts)
+      }
+    },
+    Syntax.Pat(Pattern.Slice(before, rest, after)) => {
+      for b in before { facts = walk_pattern(cx, u, arena, b, facts) }
+      if let Some(r) = rest {
+        let rn = arena[r]
+        if rn.kind != Syntax.Pat(Pattern.Wild) {
+          return fail_facts(facts, loc_of(u.file, rn.span), "binding a slice rest pattern allocates a new Array")
+        }
+      }
+      for a in after { facts = walk_pattern(cx, u, arena, a, facts) }
+      return facts
+    },
+    Syntax.Pat(Pattern.Variant(_)) | Syntax.Pat(Pattern.Record(_, _, _)) | Syntax.Pat(Pattern.Or) | Syntax.Pat(Pattern.At(_)) | Syntax.Pat(Pattern.Tuple) => {
+      for child in e.children { facts = walk_pattern(cx, u, arena, child, facts) }
+    },
+    _ => (),
+  }
+  facts
+}
+
+fn closure_captures(cx: Context, file: Int, arena: Array[Expr], closure_id: Int) -> Array[String] {
+  let cspan = arena[closure_id].span
+  let mut names: Set[String] = Set.new()
+  let mut stack = arena[closure_id].children
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let id = stack[last]
+    stack = stack[0..<last]
+    let e = arena[id]
+    match e.kind {
+      Syntax.Expr(ExprKind.Var(n)) => {
+        if let Some((_, decl)) = cx.defs.get(resolve.packed(loc_of(file, n.span))) {
+          let key = resolve.packed(decl)
+          if decl.file == file && (decl.start < cspan.start || decl.start >= cspan.end) && !cx.fn_by_decl.contains_key(key) && !cx.method_by_decl.contains_key(key) && !cx.operations.contains(key) {
+            names = names.insert(n.text)
+          }
+        }
+      },
+      _ => (),
+    }
+    for child in e.children { stack = stack.push(child) }
+  }
+  let mut out: Array[String] = []
+  for n in names { out = out.push(n) }
+  out.sorted()
+}
+
+fn plain_comparable(t: Ty) -> Bool {
+  match t {
+    Ty.TyString | Ty.TyStrView => true,
+    Ty.TySlice(item) => scalar(item),
+    other => scalar(other),
+  }
+}
+
+fn standard_trait_binary(cx: Context, file: Int, op: String, a: Expr, b: Expr, e: Expr) -> Bool {
+  if ["&&", "||", "==>", "..<", "..="].contains(op) {
+    return false
+  }
+  match (ty_at(cx, file, a.span), ty_at(cx, file, b.span)) {
+    (Some(Ty.TyNamed(q, _)), _) if q != types.TUPLE && units.dim(Ty.TyNamed(q, [])) == "" => true,
+    (_, Some(Ty.TyNamed(q, _))) if q != types.TUPLE && units.dim(Ty.TyNamed(q, [])) == "" => true,
+    (Some(Ty.TyParam(_)), _) | (_, Some(Ty.TyParam(_))) => true,
+    _ => false,
+  }
+}
+
+fn walk_stmt(cx: Context, u: Item, arena: Array[Expr], id: Int, facts: Facts) -> Facts {
+  if facts.local.is_some() {
+    return facts
+  }
+  let e = arena[id]
+  let c = e.children
+  match e.kind {
+    Syntax.Stmt(Statement.Bind) => {
+      let value = c[c.len() - 1]
+      let facts = walk_expr(cx, u, arena, value, facts)
+      walk_pattern(cx, u, arena, c[0], facts)
+    },
+    Syntax.Stmt(Statement.Let(_, _, _)) => walk_expr(cx, u, arena, c[c.len() - 1], facts),
+    Syntax.Stmt(Statement.Discard) => walk_expr(cx, u, arena, c[0], facts),
+    Syntax.Stmt(Statement.Assert) => {
+      if uses_ghost_call(cx, u.file, arena, c[0]) { facts } else { walk_expr(cx, u, arena, c[0], facts) }
+    },
+    Syntax.Stmt(Statement.Defer(err)) => {
+      let op = if err { "errdefer" } else { "defer" }
+      fail_facts(facts, loc_of(u.file, e.span), op + " allocates its cleanup closure")
+    },
+    Syntax.Stmt(Statement.Yield) => fail_facts(facts, loc_of(u.file, e.span), "yield suspends a generator"),
+    Syntax.Stmt(Statement.Assign(op)) => {
+      let mut root = c[0]
+      let mut first_place: Option[Syntax] = None
+      loop {
+        match arena[root].kind {
+          Syntax.PlaceField(_) | Syntax.PlaceIndex => {
+            first_place = Some(arena[root].kind)
+            root = arena[root].children[0]
+          },
+          _ => break,
+        }
+      }
+      let target = match arena[root].kind {
+        Syntax.Expr(ExprKind.Var(n)) => n,
+        _ => Name { text: "", span: arena[root].span },
+      }
+      if let Some(place) = first_place {
+        let what = match place {
+          Syntax.PlaceIndex => "an element",
+          _ => "a field",
+        }
+        return fail_facts(facts, loc_of(u.file, target.span), "writing " + what + " of '" + target.text + "' copies the value first if it is shared (copy-on-write)")
+      }
+      let val = c[c.len() - 1]
+      let val_span = arena[val].span
+      if op != "=" {
+        let target_non_scalar = match ty_at(cx, u.file, target.span) {
+          Some(t) => !scalar(t),
+          None => false,
+        }
+        if !is_scalar_at(cx, u.file, val_span) || target_non_scalar {
+          let ty = if target_non_scalar { shown_at(cx, u.file, target.span) } else { shown_at(cx, u.file, val_span) }
+          return fail_facts(facts, loc_of(u.file, val_span), "'" + op + "' on " + ty + " builds a new " + ty)
+        }
+      }
+      walk_expr(cx, u, arena, val, facts)
+    },
+    _ => facts,
+  }
+}
+
+fn find_param_bound(cx: Context, u: Item, param: String, method: String) -> Option[(String, Prototype)] {
+  for g in u.function.signature.generics {
+    if g.name.text == param {
+      for b in g.bounds {
+        let q = resolve.canonical(cx.g, u.home, resolve.head(b))
+        if let Some(found) = trait_method(cx.g, q, method) {
+          return Some(found)
+        }
+      }
+    }
+  }
+  for b in u.function.signature.bounds {
+    if b.param.text == param {
+      let q = resolve.canonical(cx.g, u.home, resolve.head(b.bound))
+      if let Some(found) = trait_method(cx.g, q, method) {
+        return Some(found)
+      }
+    }
+  }
+  None
+}
+
+fn walk_expr(cx: Context, u: Item, arena: Array[Expr], id: Int, facts: Facts) -> Facts {
+  if facts.local.is_some() {
+    return facts
+  }
+  let e = arena[id]
+  let c = e.children
+  let mut facts = facts
+  match e.kind {
+    Syntax.Stmt(_) => return walk_stmt(cx, u, arena, id, facts),
+    Syntax.Expr(ExprKind.Break) | Syntax.Expr(ExprKind.Return) | Syntax.Expr(ExprKind.LabeledExit(_, _)) => {
+      if !c.is_empty() { facts = walk_expr(cx, u, arena, c[0], facts) }
+    },
+    Syntax.Expr(ExprKind.Continue) | Syntax.Expr(ExprKind.Quantifier(_, _, _)) | Syntax.Expr(ExprKind.Unit) => (),
+    Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(_))) => {
+      return fail_facts(facts, loc_of(u.file, e.span), "a string literal allocates a new String")
+    },
+    Syntax.Expr(ExprKind.Lit(_)) => (),
+    Syntax.Expr(ExprKind.Construct(_, _)) => {
+      if is_scalar_at(cx, u.file, e.span) {
+        if !c.is_empty() { facts = walk_expr(cx, u, arena, c[0], facts) }
+      } else {
+        return fail_facts(facts, loc_of(u.file, e.span), "constructing a " + shown_at(cx, u.file, e.span) + " value allocates")
+      }
+    },
+    Syntax.Expr(ExprKind.Var(n)) => {
+      let is_fn_ty = match ty_at(cx, u.file, e.span) {
+        Some(Ty.TyFn(_, _, _)) => true,
+        _ => false,
+      }
+      match cx.defs.get(resolve.packed(loc_of(u.file, n.span))) {
+        Some((_, decl)) => {
+          let key = resolve.packed(decl)
+          if is_fn_ty && cx.fn_by_decl.contains_key(key) {
+            return fail_facts(facts, loc_of(u.file, e.span), "using function '" + display(n.text) + "' as a value allocates a function value")
+          }
+          if is_fn_ty && cx.operations.contains(key) {
+            return fail_facts(facts, loc_of(u.file, e.span), "using effect operation '" + display(n.text) + "' as a value allocates a function value")
+          }
+        },
+        None => {
+          if !is_scalar_at(cx, u.file, e.span) {
+            return fail_facts(facts, loc_of(u.file, e.span), "constructing '" + display(n.text) + "' (" + shown_at(cx, u.file, e.span) + ") allocates")
+          }
+        },
+      }
+    },
+    Syntax.Expr(ExprKind.Perform(n)) => {
+      return fail_facts(facts, loc_of(u.file, n.span), "effect operation '" + display(n.text) + "' runs a handler that cannot be verified")
+    },
+    Syntax.Expr(ExprKind.Call(n)) => {
+      let mut args: Array[Int] = []
+      for child in c {
+        match arena[child].kind {
+          Syntax.Annotation(_) => (),
+          _ => { args = args.push(child) },
+        }
+      }
+      let shown = display(n.text)
+      match cx.defs.get(resolve.packed(loc_of(u.file, n.span))) {
+        Some((_, decl)) => {
+          let key = resolve.packed(decl)
+          if let Some(j) = cx.fn_by_decl.get(key) {
+            let callee = cx.units[j].function
+            if is_lemma_fn(callee) || is_ghost_fn(callee) {
+              return facts
+            }
+            facts = Facts { calls: facts.calls.push((loc_of(u.file, n.span), j)), ..facts }
+            for arg in args { facts = walk_expr(cx, u, arena, arg, facts) }
+          } else if cx.operations.contains(key) {
+            return fail_facts(facts, loc_of(u.file, n.span), "effect operation '" + shown + "' runs a handler that cannot be verified")
+          } else {
+            return fail_facts(facts, loc_of(u.file, n.span), "calling the function value '" + shown + "' is an indirect call whose target cannot be verified")
+          }
+        },
+        None => {
+          let last = n.text.split(".").last().unwrap_or(n.text)
+          let last = last.split("::").last().unwrap_or(last)
+          let q = resolve.value_name(cx.g, u.home, n.text)
+          let variant = ["Some", "None", "Ok", "Err"].contains(last) || cx.g.variants.contains_key(q) || cx.g.variants.contains_key(n.text)
+          let why = if n.text == types.TUPLE {
+            "constructing a tuple allocates"
+          } else if variant {
+            "constructing the enum variant '" + shown + "' allocates its payload"
+          } else if last.chars().first().is_some_and(fn(ch: Char) { ch.is_uppercase() }) {
+            "constructing '" + shown + "' allocates"
+          } else if ["print", "println", "eprintln"].contains(n.text) {
+            "'" + shown + "' performs host I/O"
+          } else if n.text == "format" {
+            "format builds a new String"
+          } else {
+            match ty_at(cx, u.file, e.span) {
+              Some(Ty.TyString) => "'" + shown + "' builds a new String",
+              Some(Ty.TyArray(_)) => "'" + shown + "' builds a new Array",
+              _ => "the builtin '" + shown + "' is not known to be allocation-free",
+            }
+          }
+          return fail_facts(facts, loc_of(u.file, n.span), why)
+        },
+      }
+    },
+    Syntax.Expr(ExprKind.Tuple) => {
+      return fail_facts(facts, loc_of(u.file, e.span), "constructing a tuple allocates")
+    },
+    Syntax.Expr(ExprKind.Apply) => {
+      return fail_facts(facts, loc_of(u.file, e.span), "calling a function value is an indirect call whose target cannot be verified")
+    },
+    Syntax.Expr(ExprKind.Closure(_, _, _, _, _, _)) => {
+      let captured = closure_captures(cx, u.file, arena, id)
+      let why = if captured.is_empty() {
+        "creating a closure allocates its environment"
+      } else {
+        "creating a closure allocates its environment, capturing " + captured.iter().map(fn(x: String) { "'" + x + "'" }).collect().join(", ")
+      }
+      return fail_facts(facts, loc_of(u.file, e.span), why)
+    },
+    Syntax.Expr(ExprKind.Array) => {
+      return fail_facts(facts, loc_of(u.file, e.span), "an array literal allocates a new Array")
+    },
+    Syntax.Expr(ExprKind.Index) => {
+      let base = arena[c[0]]
+      let allowed = match ty_at(cx, u.file, base.span) {
+        Some(Ty.TyArray(_)) | Some(Ty.TySlice(_)) | Some(Ty.TyStrView) => true,
+        Some(t) => tensor.sized(t),
+        None => false,
+      }
+      if allowed {
+        facts = walk_expr(cx, u, arena, c[0], facts)
+        facts = walk_expr(cx, u, arena, c[1], facts)
+      } else {
+        return fail_facts(facts, loc_of(u.file, e.span), "indexing " + shown_at(cx, u.file, base.span) + " is not known to be allocation-free; only Array, Vector, Slice or StrView elements can be read")
+      }
+    },
+    Syntax.Expr(ExprKind.Handle(n)) => {
+      return fail_facts(facts, loc_of(u.file, n.span), "the builtin method 'value." + n.text + "' is not known to be allocation-free")
+    },
+    Syntax.Expr(ExprKind.Method(n)) => {
+      let base_id = c[0]
+      let base = arena[base_id]
+      let mut args: Array[Int] = []
+      for i in 1..<c.len() {
+        match arena[c[i]].kind {
+          Syntax.Annotation(_) => (),
+          _ => { args = args.push(c[i]) },
+        }
+      }
+      facts = walk_method(cx, u, arena, e, base_id, base, n, args, facts)
+    },
+    Syntax.Expr(ExprKind.Record(_, _, n, _)) => {
+      return fail_facts(facts, loc_of(u.file, e.span), "constructing the record '" + display(n.text) + "' allocates")
+    },
+    Syntax.Expr(ExprKind.Field(_)) => {
+      facts = walk_expr(cx, u, arena, c[0], facts)
+    },
+    Syntax.Expr(ExprKind.Unary(op)) => {
+      if op == "await" {
+        return fail_facts(facts, loc_of(u.file, e.span), "await suspends into an allocated task")
+      }
+      if op == "defer" || op == "errdefer" {
+        return fail_facts(facts, loc_of(u.file, e.span), op + " allocates its cleanup closure")
+      }
+      if op == "yield" {
+        return fail_facts(facts, loc_of(u.file, e.span), "yield suspends a generator")
+      }
+      let operand = c[0]
+      if is_scalar_at(cx, u.file, e.span) && is_scalar_at(cx, u.file, arena[operand].span) {
+        facts = walk_expr(cx, u, arena, operand, facts)
+      } else {
+        return fail_facts(facts, loc_of(u.file, e.span), "'" + op + "' builds a new " + shown_at(cx, u.file, e.span))
+      }
+    },
+    Syntax.Expr(ExprKind.Binary(op)) => {
+      let a = c[0]
+      let b = c[1]
+      if op == "..<" || op == "..=" {
+        return fail_facts(facts, loc_of(u.file, e.span), "a range outside a for loop header allocates an iterator")
+      }
+      if op == "&&" || op == "||" || op == "==>" {
+        facts = walk_expr(cx, u, arena, a, facts)
+        facts = walk_expr(cx, u, arena, b, facts)
+      } else if ["==", "!=", "<", "<=", ">", ">="].contains(op) {
+        let a_ok = match ty_at(cx, u.file, arena[a].span) { Some(t) => plain_comparable(t), None => false }
+        let b_ok = match ty_at(cx, u.file, arena[b].span) { Some(t) => plain_comparable(t), None => false }
+        if !(a_ok && b_ok) {
+          let why = if standard_trait_binary(cx, u.file, op, arena[a], arena[b], e) {
+            "a standard-trait operation calls a user implementation that is not known to be allocation-free"
+          } else {
+            "comparing " + shown_at(cx, u.file, arena[a].span) + " values is not known to be allocation-free"
+          }
+          return fail_facts(facts, loc_of(u.file, e.span), why)
+        }
+        facts = walk_expr(cx, u, arena, a, facts)
+        facts = walk_expr(cx, u, arena, b, facts)
+      } else if is_scalar_at(cx, u.file, e.span) && is_scalar_at(cx, u.file, arena[a].span) && is_scalar_at(cx, u.file, arena[b].span) {
+        facts = walk_expr(cx, u, arena, a, facts)
+        facts = walk_expr(cx, u, arena, b, facts)
+      } else {
+        let why = if ty_at(cx, u.file, e.span) == Some(Ty.TyString) {
+          "string concatenation allocates a new String"
+        } else if standard_trait_binary(cx, u.file, op, arena[a], arena[b], e) {
+          "a standard-trait operation calls a user implementation that is not known to be allocation-free"
+        } else {
+          "'" + op + "' builds a new " + shown_at(cx, u.file, e.span)
+        }
+        return fail_facts(facts, loc_of(u.file, e.span), why)
+      }
+    },
+    Syntax.Expr(ExprKind.Block) | Syntax.Expr(ExprKind.Comptime) => {
+      for child in c { facts = walk_expr(cx, u, arena, child, facts) }
+    },
+    Syntax.Expr(ExprKind.If) => {
+      for child in c { facts = walk_expr(cx, u, arena, child, facts) }
+    },
+    Syntax.Expr(ExprKind.While(spec)) => {
+      let body_idx = c.len() - 1
+      for i in 1..<body_idx {
+        if !uses_ghost_call(cx, u.file, arena, c[i]) { facts = walk_expr(cx, u, arena, c[i], facts) }
+      }
+      facts = walk_expr(cx, u, arena, c[0], facts)
+      facts = walk_expr(cx, u, arena, c[body_idx], facts)
+      let _ = spec
+    },
+    Syntax.Expr(ExprKind.Loop(spec)) => {
+      let body_idx = c.len() - 1
+      for i in 0..<body_idx {
+        if !uses_ghost_call(cx, u.file, arena, c[i]) { facts = walk_expr(cx, u, arena, c[i], facts) }
+      }
+      facts = walk_expr(cx, u, arena, c[body_idx], facts)
+      let _ = spec
+    },
+    Syntax.Expr(ExprKind.For(spec)) => {
+      let pat_id = c[0]
+      let iter_id = c[1]
+      let body_idx = c.len() - 1
+      for i in 2..<body_idx {
+        if !uses_ghost_call(cx, u.file, arena, c[i]) { facts = walk_expr(cx, u, arena, c[i], facts) }
+      }
+      let it = arena[iter_id]
+      match it.kind {
+        Syntax.Expr(ExprKind.Binary(op)) if op == "..<" || op == "..=" => {
+          facts = walk_expr(cx, u, arena, it.children[0], facts)
+          facts = walk_expr(cx, u, arena, it.children[1], facts)
+        },
+        _ => {
+          let ok = match ty_at(cx, u.file, it.span) {
+            Some(Ty.TyArray(_)) | Some(Ty.TySlice(_)) | Some(Ty.TyStrView) => true,
+            Some(t) => tensor.sized(t),
+            None => false,
+          }
+          if ok {
+            facts = walk_expr(cx, u, arena, iter_id, facts)
+          } else {
+            return fail_facts(facts, loc_of(u.file, it.span), "iterating " + shown_at(cx, u.file, it.span) + " allocates an iterator; loop over a range, an Array or a view")
+          }
+        },
+      }
+      facts = walk_pattern(cx, u, arena, pat_id, facts)
+      facts = walk_expr(cx, u, arena, c[body_idx], facts)
+      let _ = spec
+    },
+    Syntax.Expr(ExprKind.Match(arms)) => {
+      facts = walk_expr(cx, u, arena, c[0], facts)
+      for arm in arms {
+        facts = walk_pattern(cx, u, arena, arm.pattern, facts)
+        if let Some(g) = arm.guard { facts = walk_expr(cx, u, arena, g, facts) }
+        facts = walk_expr(cx, u, arena, arm.body, facts)
+      }
+    },
+    Syntax.Expr(ExprKind.Try) => {
+      facts = walk_expr(cx, u, arena, c[0], facts)
+    },
+    _ => (),
+  }
+  if facts.local.is_none() {
+    if let Some((_, source, target)) = cx.coercions.get(resolve.packed(loc_of(u.file, e.span))) {
+      if let Ty.TyDyn(_) = target {
+        facts = fail_facts(facts, loc_of(u.file, e.span), "converting " + types.show(source) + " to the trait object " + types.show(target) + " boxes the value")
+      }
+    }
+  }
+  facts
+}
+
+fn walk_method(cx: Context, u: Item, arena: Array[Expr], e: Expr, base_id: Int, base: Expr, n: Name, args: Array[Int], facts: Facts) -> Facts {
+  let mut facts = facts
+  if let Some((_, decl)) = cx.defs.get(resolve.packed(loc_of(u.file, n.span))) {
+    if let Some(j) = cx.method_by_decl.get(resolve.packed(decl)) {
+      if ty_at(cx, u.file, base.span).is_some() {
+        facts = walk_expr(cx, u, arena, base_id, facts)
+      }
+      facts = Facts { calls: facts.calls.push((loc_of(u.file, n.span), j)), ..facts }
+      for arg in args { facts = walk_expr(cx, u, arena, arg, facts) }
+      return facts
+    }
+  }
+  let receiver = ty_at(cx, u.file, base.span)
+  if receiver.is_some() {
+    facts = walk_expr(cx, u, arena, base_id, facts)
+    if facts.local.is_some() {
+      return facts
+    }
+  }
+  let dispatch = match (receiver, args.first()) {
+    (None, Some(first)) => ty_at(cx, u.file, arena[first].span),
+    _ => receiver,
+  }
+  let trait_owner = match base.kind {
+    Syntax.Expr(ExprKind.Var(v)) if receiver.is_none() => Some(resolve.canonical(cx.g, u.home, v.text)),
+    _ => None,
+  }
+  let through = match dispatch {
+    Some(Ty.TyParam(param)) => {
+      let found = match trait_owner {
+        Some(t) => trait_method(cx.g, t, n.text),
+        None => find_param_bound(cx, u, param, n.text),
+      }
+      Some(("the type parameter " + display(param), found))
+    },
+    Some(Ty.TyDyn(interface)) => {
+      let head = interface.name
+      let target = trait_owner.unwrap_or(head)
+      Some(("the trait object dyn " + display(head), trait_method(cx.g, target, n.text)))
+    },
+    _ => None,
+  }
+  if let Some((via, found)) = through {
+    match found {
+      Some((_, m)) if m.no_alloc => {
+        for arg in args { facts = walk_expr(cx, u, arena, arg, facts) }
+        return facts
+      },
+      Some((interface, _)) => return fail_facts(facts, loc_of(u.file, n.span), "calling '" + n.text + "' through " + via + " dispatches to an implementation chosen at run time; mark '" + display(interface) + "." + n.text + "' @no_alloc in the trait"),
+      None => return fail_facts(facts, loc_of(u.file, n.span), "calling '" + n.text + "' through " + via + " cannot be verified"),
+    }
+  }
+  if let Some(Ty.TyNamed(record, _)) = receiver {
+    if let Some(r) = cx.g.records.get(record) {
+      if r.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == n.text }) {
+        return fail_facts(facts, loc_of(u.file, n.span), "calling the function stored in field '" + n.text + "' is an indirect call whose target cannot be verified")
+      }
+    }
+  }
+  let result_scalar = is_scalar_at(cx, u.file, e.span)
+  let args_scalar = args.iter().all(fn(a: Int) { is_scalar_at(cx, u.file, arena[a].span) })
+  let allowed = match receiver {
+    Some(t) if scalar(t) => result_scalar && args_scalar,
+    Some(_) if n.text == "unwrap_or" => result_scalar && args_scalar,
+    Some(t) if view_method(t, n.text) => true,
+    Some(_) => is_read(n.text) && args.is_empty() && result_scalar,
+    None => match base.kind {
+      Syntax.Expr(ExprKind.Var(ns)) if ["Int", "F64", "I64", "Bool", "Char"].contains(ns.text) => result_scalar && args_scalar,
+      _ => false,
+    },
+  }
+  if allowed {
+    for arg in args { facts = walk_expr(cx, u, arena, arg, facts) }
+    return facts
+  }
+  let owner = match receiver {
+    Some(t) => types.show(t),
+    None => match base.kind {
+      Syntax.Expr(ExprKind.Var(ns)) => display(ns.text),
+      _ => "value",
+    },
+  }
+  let why = match ty_at(cx, u.file, e.span) {
+    Some(t) if match t { Ty.TyString | Ty.TyArray(_) | Ty.TyMap(_, _) | Ty.TySet(_) | Ty.TyIter(_) => true, _ => false } => "'" + owner + "." + n.text + "' builds a new " + types.show(t),
+    Some(t) if match t { Ty.TyOption(_) | Ty.TyResult(_, _) => true, _ => false } => "'" + owner + "." + n.text + "' returns a new " + types.show(t) + ", whose variant allocates",
+    _ => "the builtin method '" + owner + "." + n.text + "' is not known to be allocation-free",
+  }
+  fail_facts(facts, loc_of(u.file, n.span), why)
+}
+
+fn collect_facts(cx: Context, i: Int) -> Facts {
+  let u = cx.units[i]
+  let f = u.function
+  let mut facts = Facts { local: None, calls: [] }
+  if f.extern_c {
+    return fail_facts(facts, loc_of(u.file, f.signature.name.span), "a foreign C function cannot be verified")
+  }
+  if f.signature.asynchronous {
+    return fail_facts(facts, loc_of(u.file, f.signature.name.span), "an async function allocates its task")
+  }
+  if is_generator_fn(f) {
+    return fail_facts(facts, loc_of(u.file, f.signature.name.span), "a generator allocates its suspended state")
+  }
+  if is_ghost_fn(f) {
+    return facts
+  }
+  let arena = cx.g.modules[u.home].program.arena
+  for pre in f.preconditions {
+    if !uses_ghost_call(cx, u.file, arena, pre) { facts = walk_expr(cx, u, arena, pre, facts) }
+  }
+  for post in f.postconditions {
+    if !uses_ghost_call(cx, u.file, arena, post) { facts = walk_expr(cx, u, arena, post, facts) }
+  }
+  if let Some(m) = f.measure {
+    if !uses_ghost_call(cx, u.file, arena, m) { facts = walk_expr(cx, u, arena, m, facts) }
+  }
+  if f.body >= 0 {
+    facts = walk_expr(cx, u, arena, f.body, facts)
+  }
+  facts
+}
+
+pub fn has_any(g: Globals) -> Bool {
+  for md in g.modules {
+    for f in md.program.functions { if f.no_alloc {
+      return true
+    }
+    }
+    for i in md.program.impls {
+      for m in i.methods { if m.no_alloc {
+        return true
+      }
+      }
+    }
+    for t in md.program.traits {
+      for m in t.methods { if m.no_alloc {
+        return true
+      }
+      }
+      for d in t.defaults { if d.no_alloc {
+        return true
+      }
+      }
+    }
+  }
+  false
+}
+
+pub fn check(g: Globals, types_map: Map[Int, (Loc, Ty)], defs_map: Map[Int, (Loc, Loc)], coercions: Map[Int, (Loc, Ty, Ty)]) -> Result[Unit, Problem] {
+  if !has_any(g) {
+    return Ok(())
+  }
+  let mut items: Array[Item] = []
+  let mut fn_by_decl: Map[Int, Int] = Map.new()
+  let mut method_by_decl: Map[Int, Int] = Map.new()
+  let mut operations: Set[Int] = Set.new()
+  for m in 0..<g.modules.len() {
+    let md = g.modules[m]
+    for op in md.program.operations {
+      operations = operations.insert(resolve.packed(loc_of(md.file, op.name.span)))
+    }
+    for f in md.program.functions {
+      let idx = items.len()
+      fn_by_decl = fn_by_decl.insert(resolve.packed(loc_of(md.file, f.signature.name.span)), idx)
+      items = items.push(Item { file: md.file, home: m, function: f, shown: display(md.prefix + f.signature.name.text), interface: None })
+    }
+    for i in md.program.impls {
+      let owner = match i.target.kind {
+        ast.TypeKind.Named(n, _) => resolve.type_name(g, m, n.text).unwrap_or(n.text),
+        _ => types.TUPLE,
+      }
+      let iface = match i.interface {
+        Some(t) => Some(resolve.canonical(g, m, resolve.head(t))),
+        None => None,
+      }
+      for method in i.methods {
+        let idx = items.len()
+        method_by_decl = method_by_decl.insert(resolve.packed(loc_of(md.file, method.signature.name.span)), idx)
+        items = items.push(Item { file: md.file, home: m, function: method, shown: display(owner) + "." + method.signature.name.text, interface: iface })
+      }
+    }
+    for tr in md.program.traits {
+      for d in tr.defaults {
+        let idx = items.len()
+        method_by_decl = method_by_decl.insert(resolve.packed(loc_of(md.file, d.signature.name.span)), idx)
+        items = items.push(Item { file: md.file, home: m, function: d, shown: display(md.prefix + tr.name.text) + "." + d.signature.name.text, interface: None })
+      }
+    }
+  }
+  let cx = Context { g, units: items, fn_by_decl, method_by_decl, operations, types: types_map, defs: defs_map, coercions }
+  let mut errors: Array[Problem] = []
+  let mut roots: Array[Int] = []
+  for i in 0..<cx.units.len() {
+    let u = cx.units[i]
+    let f = u.function
+    if let Some(iface) = u.interface {
+      if let Some((_, req)) = trait_method(g, iface, f.signature.name.text) {
+        if req.no_alloc && !f.no_alloc {
+          errors = errors.push(resolve.problem("SHK-T014", loc_of(u.file, f.signature.name.span), "method '" + u.shown + "' implements @no_alloc trait method '" + display(iface) + "." + f.signature.name.text + "', so it must be marked @no_alloc"))
+        }
+      }
+    }
+    if f.no_alloc { roots = roots.push(i) }
+  }
+  let mut facts: Map[Int, Facts] = Map.new()
+  let mut todo = roots
+  while !todo.is_empty() {
+    let last = todo.len() - 1
+    let i = todo[last]
+    todo = todo[0..<last]
+    if facts.contains_key(i) { continue }
+    let found = collect_facts(cx, i)
+    for (_, j) in found.calls { todo = todo.push(j) }
+    facts = facts.insert(i, found)
+  }
+  let mut allocating: Map[Int, (String, Array[Int])] = Map.new()
+  let mut order: Array[Int] = []
+  for (i, f) in facts.iter() {
+    order = order.push(i)
+    if let Some((_, why)) = f.local {
+      allocating = allocating.insert(i, (why, [i]))
+    }
+  }
+  order = order.sorted()
+  let mut changed = true
+  while changed {
+    changed = false
+    for i in order {
+      if allocating.contains_key(i) { continue }
+      let f = facts.get(i).unwrap()
+      for (_, j) in f.calls {
+        if let Some((why, chain)) = allocating.get(j) {
+          allocating = allocating.insert(i, (why, [i].concat(chain)))
+          changed = true
+          break
+        }
+      }
+    }
+  }
+  for i in roots {
+    let u = cx.units[i]
+    let found = facts.get(i).unwrap()
+    let mut first_call: Option[(Loc, Int)] = None
+    for (at, j) in found.calls {
+      if allocating.contains_key(j) {
+        first_call = Some((at, j))
+        break
+      }
+    }
+    let emit_local = match (found.local, first_call) {
+      (Some((ls, _)), Some((cs, _))) => loc_le(ls, cs),
+      (Some(_), None) => true,
+      (None, _) => false,
+    }
+    if emit_local {
+      let (at, why) = found.local.unwrap()
+      errors = errors.push(resolve.problem("SHK-T014", at, "@no_alloc function '" + u.shown + "' may allocate: " + why))
+      continue
+    }
+    if let Some((at, callee)) = first_call {
+      let (why, chain) = allocating.get(callee).unwrap()
+      let via = if chain.len() > 1 {
+        " (through " + chain.iter().map(fn(k: Int) { "'" + cx.units[k].shown + "'" }).collect().join(" -> ") + ")"
+      } else { "" }
+      errors = errors.push(resolve.problem("SHK-T014", at, "@no_alloc function '" + u.shown + "' calls '" + cx.units[callee].shown + "', which may allocate" + via + ": " + why))
+    }
+  }
+  if !errors.is_empty() {
+    let sorted = errors.sort_by_key(fn(p: Problem) { (p.at.file, p.at.start, p.at.end) })
+    return Err(sorted[0])
+  }
+  Ok(())
+}

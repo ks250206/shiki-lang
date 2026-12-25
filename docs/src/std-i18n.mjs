@@ -74,7 +74,7 @@ export const MODULE_DESCRIPTIONS_EN = {
   battery: 'Deprecated. Retained in Edition 2026. Use matlib.battery in shiki-ext/matlib for new code. Compute charge/discharge capacity and energy from irregularly sampled current–voltage measurements.',
   eis: 'Deprecated. Retained in Edition 2026. Use matlib.eis in shiki-ext/matlib for new code. Unit-typed electrochemical impedance spectroscopy (Nyquist/Bode) and equivalent-circuit fitting with residuals and standard errors.',
   env: 'Policy-gated environment variable lookup (`Ok(None)` when allowed but unset; `Err` when disallowed) and listing.',
-  exact: 'Arbitrary-precision BigInt, exact Rational, Decimal, configurable-precision BigFloat, and Interval arithmetic.',
+  exact: 'Arbitrary-precision BigInt, exact Rational, Decimal, configurable-precision BigFloat, and Interval arithmetic with outward-rounded elementary functions (sqrt, exp, ln, sin, cos, atan, sinh, cosh, powi, sqr) and interval set operations.',
   hash: 'SHA-2, SHA-3, BLAKE3, xxHash, SipHash, legacy MD5/SHA-1 digests, streaming Hasher, and HMAC.',
   hdf5: 'Read HDF5 groups, attributes and numeric or text datasets (gzip, shuffle) without Python. Writing a uniformly sampled signal uses policy-permitted Python + h5py.',
   i18n: 'Locale negotiation, pluralized message catalogs, and region-aware number, currency, and date formatting.',

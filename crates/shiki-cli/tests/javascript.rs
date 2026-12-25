@@ -3017,3 +3017,28 @@ fn main() effects { Console } {
         "Err(\"normalization input or output exceeds 1 MiB\")\nOk(1048575)\nOk(1048575)\n(false, false, true, true)\n"
     );
 }
+
+#[test]
+fn interval_elementary_matches_interpreter() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(
+        dir.join("interval_elementary.shiki"),
+        include_str!("fixtures/wasm_compute/interval_elementary.shiki"),
+    )
+    .unwrap();
+    let expected = success(cli(
+        dir,
+        &[
+            "run",
+            "interval_elementary.shiki",
+            "--target",
+            "interpreter",
+        ],
+    ));
+    let actual = success(cli(
+        dir,
+        &["run", "interval_elementary.shiki", "--target", "js"],
+    ));
+    assert_eq!(actual, expected);
+}

@@ -1,0 +1,834 @@
+//! Stage A (entry) conservative lexical and syntactic detection for Stage 2
+//! routing and `requires_stage2` (ADR 0389).
+//!
+//! All checks operate on lexed tokens (ignoring comments and string literals)
+//! and parsed ASTs rather than ad-hoc substring heuristics like
+//! `text.contains("dyn")`.
+use shiki_syntax::{Expr, ExprKind, Kind, Place, Program, Statement, Type, TypeParam};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+struct TokenView<'a> {
+    kind: Kind,
+    start: usize,
+    end: usize,
+    text: &'a str,
+}
+
+fn lex_code(source: &str) -> Vec<TokenView<'_>> {
+    let (tokens, _) = shiki_syntax::lex_recovering(source);
+    tokens
+        .into_iter()
+        .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof))
+        .map(|t| TokenView {
+            kind: t.kind,
+            start: t.span.start,
+            end: t.span.end,
+            text: t.text(source),
+        })
+        .collect()
+}
+
+/// Lexical scan for constructs that definitively require Stage 2 (Phase 17
+/// A–G and closed generic `dyn Generic[...]`). Ignores comments and strings.
+#[cfg(test)]
+pub fn lexical_requires_stage2(source: &str) -> Option<&'static str> {
+    let tokens = lex_code(source);
+    lexical_requires_stage2_tokens(&tokens)
+}
+
+fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static str> {
+    let n = tokens.len();
+    for i in 0..n {
+        let w = tokens[i].text;
+        if w == "dyn" {
+            let mut j = i + 1;
+            if j < n && tokens[j].kind == Kind::Ident {
+                j += 1;
+                while j + 1 < n && tokens[j].text == "." && tokens[j + 1].kind == Kind::Ident {
+                    j += 2;
+                }
+                if j < n && tokens[j].text == "[" {
+                    return Some("generic trait object (dyn Generic[...])");
+                }
+            }
+        }
+        if w == "linear"
+            && i + 1 < n
+            && matches!(
+                tokens[i + 1].text,
+                "struct" | "enum" | "type" | "newtype" | "fn"
+            )
+        {
+            return Some("linear type declaration");
+        }
+        if w == "effect" && i + 1 < n {
+            if tokens[i + 1].text == "group" {
+                return Some("effect group declaration");
+            }
+            if tokens[i + 1].kind == Kind::Ident && i + 2 < n && tokens[i + 2].text == "[" {
+                return Some("generic effect declaration");
+            }
+        }
+        if w == "dimension" && i + 1 < n && tokens[i + 1].kind == Kind::Ident {
+            let prev = i.checked_sub(1).map_or("", |k| tokens[k].text);
+            if matches!(prev, "" | "pub" | "}" | ";") {
+                return Some("user-defined unit dimension");
+            }
+        }
+        if w == "affine" && i + 1 < n && tokens[i + 1].text == "struct" {
+            let mut j = i + 2;
+            while j < n && tokens[j].text != "{" && tokens[j].text != ";" {
+                j += 1;
+            }
+            if j < n && tokens[j].text == "{" {
+                let mut depth = 0usize;
+                for tok in &tokens[j..] {
+                    match tok.text {
+                        "{" => depth += 1,
+                        "}" => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        "invariant" if depth == 1 => {
+                            return Some("affine struct with invariant");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if w == "Quantity"
+            && i + 2 < n
+            && tokens[i + 1].text == "["
+            && matches!(tokens[i + 2].text, "F32" | "F16" | "BF16")
+        {
+            return Some("non-F64 Quantity type");
+        }
+    }
+    None
+}
+
+/// Lexical scan for Stage 2-only syntax that Stage 0 cannot parse (used to
+/// give a helpful diagnostic on Stage 0-only builds without misclassifying
+/// ordinary syntax errors).
+fn lexical_stage2_only_syntax(tokens: &[TokenView<'_>]) -> Option<&'static str> {
+    let n = tokens.len();
+    let mut delimiters: Vec<&str> = Vec::new();
+    for i in 0..n {
+        let t = &tokens[i];
+        match t.text {
+            "[" | "{" | "(" => delimiters.push(t.text),
+            "]" | "}" | ")" => {
+                delimiters.pop();
+            }
+            _ => {}
+        }
+        if t.kind == Kind::Ident
+            && t.text == "f"
+            && i + 1 < n
+            && tokens[i + 1].kind == Kind::String
+            && t.end == tokens[i + 1].start
+        {
+            return Some("string interpolation (f\"...\")");
+        }
+        if t.text == ".."
+            && delimiters.last() == Some(&"[")
+            && ((i > 0 && matches!(tokens[i - 1].text, "[" | ","))
+                || (i + 1 < n && tokens[i + 1].text == "]"))
+        {
+            return Some("array spread syntax");
+        }
+        if t.text == ".=" {
+            return Some("in-place method assignment (.=)");
+        }
+        if t.kind == Kind::Ident
+            && t.text == "Deque"
+            && i + 2 < n
+            && tokens[i + 1].text == "."
+            && tokens[i + 2].kind == Kind::Ident
+            && tokens[i + 2].text == "from"
+        {
+            return Some("Deque.from");
+        }
+    }
+    None
+}
+
+fn has_dyn_keyword(tokens: &[TokenView<'_>]) -> bool {
+    tokens.iter().any(|t| t.text == "dyn")
+}
+
+fn has_deque_from(tokens: &[TokenView<'_>]) -> bool {
+    tokens.windows(3).any(|w| {
+        w[0].kind == Kind::Ident
+            && w[0].text == "Deque"
+            && w[1].text == "."
+            && w[2].kind == Kind::Ident
+            && w[2].text == "from"
+    })
+}
+
+fn has_dynamic_decl_tokens(tokens: &[TokenView<'_>]) -> bool {
+    let n = tokens.len();
+    for i in 0..n {
+        let t = &tokens[i];
+        if t.text == "macro" || t.text == "comptime" {
+            return true;
+        }
+        if t.text == "@" && i + 1 < n && tokens[i + 1].text == "derive" {
+            return true;
+        }
+        if t.kind == Kind::Ident
+            && t.text != "dbg"
+            && i + 2 < n
+            && tokens[i + 1].text == "!"
+            && tokens[i + 2].text == "("
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_map_helper_ident(tokens: &[TokenView<'_>]) -> bool {
+    tokens.iter().any(|t| {
+        t.kind == Kind::Ident
+            && matches!(
+                t.text,
+                "update_or" | "__key" | "__value" | "__entry" | "__seed"
+            )
+    })
+}
+
+/// Only Stage 2 knows element updates of a Map (ADR 0355). Checked via lexed
+/// identifiers and AST indexed assignments (never raw substrings).
+fn updates_maps(tokens: &[TokenView<'_>], program: &Program) -> bool {
+    if has_map_helper_ident(tokens) {
+        return true;
+    }
+    let indexed = |e: &Expr| {
+        matches!(&e.kind, ExprKind::Block(statements, _) if statements.iter().any(|s| {
+            matches!(s, Statement::Assign(_, path, ..)
+                if path.iter().any(|p| matches!(p, Place::Index(_))))
+        }))
+    };
+    let defaults =
+        |t: &shiki_syntax::Trait| t.defaults.iter().any(|f| f.body.any(&mut |e| indexed(e)));
+    program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| &i.methods))
+        .any(|f| f.body.any(&mut |e| indexed(e)))
+        || program
+            .traits
+            .iter()
+            .chain(&program.templates)
+            .any(defaults)
+}
+
+fn has_const_generic_params(params: &[TypeParam]) -> bool {
+    params.iter().any(|g| g.constant)
+}
+
+fn has_any_const_generic(program: &Program) -> bool {
+    program
+        .functions
+        .iter()
+        .any(|f| has_const_generic_params(&f.generics))
+        || program
+            .structs
+            .iter()
+            .any(|s| has_const_generic_params(&s.generics))
+        || program
+            .enums
+            .iter()
+            .any(|e| has_const_generic_params(&e.generics))
+        || program
+            .aliases
+            .iter()
+            .any(|a| has_const_generic_params(&a.generics))
+        || program.traits.iter().chain(&program.templates).any(|t| {
+            has_const_generic_params(&t.generics)
+                || t.methods
+                    .iter()
+                    .any(|m| has_const_generic_params(&m.generics))
+                || t.defaults
+                    .iter()
+                    .any(|d| has_const_generic_params(&d.generics))
+        })
+        || program.impls.iter().any(|i| {
+            has_const_generic_params(&i.generics)
+                || i.methods
+                    .iter()
+                    .any(|m| has_const_generic_params(&m.generics))
+        })
+}
+
+fn expr_uses_const_var(e: &Expr, consts: &HashSet<&str>) -> bool {
+    e.any(&mut |node| matches!(&node.kind, ExprKind::Var(n) if consts.contains(n.text.as_str())))
+}
+
+fn fn_uses_const_var(f: &shiki_syntax::Function, outer: &[TypeParam]) -> bool {
+    let mut consts: HashSet<&str> = outer
+        .iter()
+        .chain(&f.generics)
+        .filter(|g| g.constant)
+        .map(|g| g.name.text.as_str())
+        .collect();
+    if consts.is_empty() {
+        return false;
+    }
+    for (p, _) in &f.params {
+        consts.remove(p.text.as_str());
+    }
+    if consts.is_empty() {
+        return false;
+    }
+    f.requires
+        .iter()
+        .chain(&f.ensures)
+        .chain(&f.decreases)
+        .any(|e| expr_uses_const_var(e, &consts))
+        || expr_uses_const_var(&f.body, &consts)
+}
+
+fn type_has_non_f64_quantity(ty: &Type) -> bool {
+    match ty {
+        Type::Named(n, args) => {
+            if n.text == "Quantity"
+                && args.len() == 2
+                && matches!(&args[0], Type::Named(s, a) if a.is_empty() && matches!(s.text.as_str(), "F32" | "F16" | "BF16"))
+            {
+                return true;
+            }
+            args.iter().any(type_has_non_f64_quantity)
+        }
+        Type::Function(ps, r, _) => {
+            ps.iter().any(type_has_non_f64_quantity) || type_has_non_f64_quantity(r)
+        }
+        Type::Tensor(_, dims, _) => dims.iter().any(type_has_non_f64_quantity),
+        _ => false,
+    }
+}
+
+fn type_mentions_param(ty: &Type, params: &HashSet<&str>) -> bool {
+    match ty {
+        Type::Named(n, args) => {
+            (args.is_empty() && params.contains(n.text.as_str()))
+                || args.iter().any(|a| type_mentions_param(a, params))
+        }
+        Type::Function(ps, r, _) => {
+            ps.iter().any(|p| type_mentions_param(p, params)) || type_mentions_param(r, params)
+        }
+        Type::Tensor(_, dims, _) => dims.iter().any(|d| type_mentions_param(d, params)),
+        Type::Projection(n) => n
+            .text
+            .split('.')
+            .next()
+            .is_some_and(|base| params.contains(base)),
+        _ => false,
+    }
+}
+
+fn fn_uses_generic_trait_bound(f: &shiki_syntax::Function, outer: &[TypeParam]) -> bool {
+    if f.equations.is_empty() {
+        return false;
+    }
+    let params: HashSet<&str> = outer
+        .iter()
+        .chain(&f.generics)
+        .map(|g| g.name.text.as_str())
+        .collect();
+    if params.is_empty() {
+        return false;
+    }
+    // Positional type arguments of non-operator generic trait bounds (e.g.
+    // `X: Conv[T]`, `X: From[T]`) are encoded as `@0`, `@1`, ... equations in
+    // `shiki-syntax`. Established Edition 2026 operator bounds (`Add`, `Sub`,
+    // `Mul`, `Div`, `Rem`) and associated-type equalities (`Output = T`,
+    // `Item = T`) are NOT Stage 2-required (ADR 0149, ADR 0161, ADR 0389).
+    f.equations.iter().any(|eq| {
+        eq.item.text.starts_with('@')
+            && !matches!(
+                eq.interface.text.as_str(),
+                "Add" | "Sub" | "Mul" | "Div" | "Rem"
+            )
+            && type_mentions_param(&eq.ty, &params)
+    })
+}
+
+fn program_requires_stage2(program: &Program) -> Option<&'static str> {
+    for f in &program.functions {
+        if fn_uses_const_var(f, &[]) {
+            return Some("const generic value expression");
+        }
+        if fn_uses_generic_trait_bound(f, &[]) {
+            return Some("generic trait bound");
+        }
+    }
+    for i in &program.impls {
+        for m in &i.methods {
+            if fn_uses_const_var(m, &i.generics) {
+                return Some("const generic value expression");
+            }
+            if fn_uses_generic_trait_bound(m, &i.generics) {
+                return Some("generic trait bound");
+            }
+        }
+    }
+    for t in program.traits.iter().chain(&program.templates) {
+        for d in &t.defaults {
+            if fn_uses_const_var(d, &t.generics) {
+                return Some("const generic value expression");
+            }
+            if fn_uses_generic_trait_bound(d, &t.generics) {
+                return Some("generic trait bound");
+            }
+        }
+    }
+    for s in &program.structs {
+        if s.fields.iter().any(|(_, t)| type_has_non_f64_quantity(t)) {
+            return Some("non-F64 Quantity type");
+        }
+    }
+    None
+}
+
+/// Stage A entry check for `frontend.rs` fast path and `prepare_host`.
+///
+/// Returns `false` only for ordinary standalone Stage 0 single-file sources,
+/// preserving zero Stage 2 startup overhead for ordinary `shiki run`.
+/// Returns `true` whenever imports, macros, `const` generic parameters,
+/// Stage 2 translations, or any Phase 17 syntax candidate are present.
+#[cfg(test)]
+pub fn needs_stage2_frontend(source: &str) -> bool {
+    standalone_need(source) != StandaloneNeed::Nothing
+}
+
+/// What Stage A knows about a standalone file.
+#[cfg(any(shiki_embedded_stage2, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StandaloneNeed {
+    /// Ordinary Stage 0 input.
+    Nothing,
+    /// Ordinary as written, but a macro, `comptime`, `@derive` or a `const`
+    /// parameter can expand to a Stage 2 feature. Only Stage B can tell.
+    Confirmation,
+    /// The frozen seed cannot take the file, or not alone.
+    Stage2,
+}
+
+#[cfg(any(shiki_embedded_stage2, test))]
+pub fn standalone_need(source: &str) -> StandaloneNeed {
+    let tokens = lex_code(source);
+    if lexical_requires_stage2_tokens(&tokens).is_some()
+        || lexical_stage2_only_syntax(&tokens).is_some()
+        || has_dyn_keyword(&tokens)
+        || has_deque_from(&tokens)
+    {
+        return StandaloneNeed::Stage2;
+    }
+    match shiki_syntax::parse_syntax(source) {
+        Err(_) => StandaloneNeed::Stage2,
+        Ok(program)
+            if !program.imports.is_empty()
+                || updates_maps(&tokens, &program)
+                || program_requires_stage2(&program).is_some() =>
+        {
+            StandaloneNeed::Stage2
+        }
+        Ok(program) if has_dynamic_decl_tokens(&tokens) || has_any_const_generic(&program) => {
+            StandaloneNeed::Confirmation
+        }
+        Ok(_) => StandaloneNeed::Nothing,
+    }
+}
+
+/// Whether `source` contains an actual `f"..."` interpolation token pair
+/// (not a substring like `"of "` inside an ordinary string or comment).
+pub fn has_f_string(source: &str) -> bool {
+    let tokens = lex_code(source);
+    tokens.windows(2).any(|w| {
+        w[0].kind == Kind::Ident
+            && w[0].text == "f"
+            && w[1].kind == Kind::String
+            && w[0].end == w[1].start
+    })
+}
+
+/// Stage A check for `prepare_host` on an already-gathered package snapshot.
+/// Uses lexed tokens and parsed ASTs (no `text.contains("dyn")`).
+pub fn needs_host_preparation(source: &str) -> bool {
+    let tokens = lex_code(source);
+    if lexical_requires_stage2_tokens(&tokens).is_some()
+        || lexical_stage2_only_syntax(&tokens).is_some()
+        || has_dyn_keyword(&tokens)
+        || has_deque_from(&tokens)
+    {
+        return true;
+    }
+    shiki_syntax::parse_syntax(source).map_or(true, |p| updates_maps(&tokens, &p))
+}
+
+/// Definitive Stage A `requires_stage2` reason on a single source file.
+pub fn stage_a_requires_stage2_source(source: &str) -> Option<&'static str> {
+    let tokens = lex_code(source);
+    if let Some(reason) = lexical_requires_stage2_tokens(&tokens) {
+        return Some(reason);
+    }
+    if let Ok(program) = shiki_syntax::parse_syntax(source) {
+        return program_requires_stage2(&program);
+    }
+    None
+}
+
+/// Which lexical syntax that Stage 0 cannot parse earns the Stage 0-only
+/// guidance. `requires_stage2` features always do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Guidance {
+    /// All of it: this build has no Stage 2.
+    Syntax,
+    /// All but a source with `f"..."`, which the host rewrites for Stage 0.
+    ExceptFStrings,
+    /// None: the user selected Stage 0, whose parser reports it (ADR 0359).
+    FeaturesOnly,
+}
+
+/// Stage 0-only build diagnostic check: returns a Stage 2 reason if the source
+/// uses `requires_stage2` features or Stage 2-only syntax that Stage 0 cannot
+/// parse, without misclassifying genuine syntax errors.
+pub fn stage0_only_reason(source: &str, guidance: Guidance) -> Option<&'static str> {
+    let tokens = lex_code(source);
+    if let Some(reason) = lexical_requires_stage2_tokens(&tokens) {
+        return Some(reason);
+    }
+    if let Ok(program) = shiki_syntax::parse_syntax(source) {
+        return program_requires_stage2(&program);
+    }
+    match guidance {
+        Guidance::Syntax => lexical_stage2_only_syntax(&tokens),
+        Guidance::ExceptFStrings if !has_f_string(source) => lexical_stage2_only_syntax(&tokens),
+        Guidance::ExceptFStrings | Guidance::FeaturesOnly => None,
+    }
+}
+
+/// Whether Stage A sees any `requires_stage2` candidate or macro/comptime/
+/// `@derive` declaration across the given package sources, requiring Stage B
+/// confirmation from Stage 2.
+pub fn stage_a_package_candidate(sources: &[(String, String)]) -> bool {
+    sources.iter().any(|(_, text)| {
+        let tokens = lex_code(text);
+        if lexical_requires_stage2_tokens(&tokens).is_some() || has_dynamic_decl_tokens(&tokens) {
+            return true;
+        }
+        match shiki_syntax::parse_syntax(text) {
+            Err(_) => true,
+            Ok(program) => {
+                has_any_const_generic(&program) || program_requires_stage2(&program).is_some()
+            }
+        }
+    })
+}
+
+/// Best-effort Stage A package-wide scan starting from a filesystem entry path
+/// (file, directory, or `shiki.toml`), traversing local relative imports,
+/// sibling `tests/` modules, and transitive `[dependencies]` path dependencies.
+/// Used on Stage 0-only builds to detect Stage 2 syntax even in imported
+/// modules or dependencies.
+pub fn stage0_only_reason_for_path(
+    entry: &Path,
+    include_tests: bool,
+    guidance: Guidance,
+) -> Option<(PathBuf, &'static str)> {
+    let mut visited = BTreeSet::new();
+    let mut visited_pkgs = BTreeSet::new();
+    let mut queue = Vec::new();
+    let base_dir: PathBuf;
+
+    if entry.is_dir() {
+        let manifest = entry.join("shiki.toml");
+        if manifest.is_file() {
+            base_dir = entry.join("src");
+            collect_manifest_package(entry, include_tests, &mut visited_pkgs, &mut queue);
+        } else {
+            base_dir = entry.to_path_buf();
+            collect_shiki_files(entry, &mut queue);
+        }
+    } else if entry.file_name().is_some_and(|n| n == "shiki.toml") {
+        let root = entry.parent().unwrap_or_else(|| Path::new("."));
+        base_dir = root.join("src");
+        collect_manifest_package(root, include_tests, &mut visited_pkgs, &mut queue);
+    } else if entry.is_file() {
+        base_dir = entry
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        queue.push(entry.to_path_buf());
+        if let Ok(canon) = fs::canonicalize(entry)
+            && let Some(pkg_root) = canon
+                .ancestors()
+                .skip(1)
+                .find(|d| d.join("shiki.toml").is_file() && canon.starts_with(d.join("src")))
+        {
+            collect_manifest_deps(pkg_root, &mut visited_pkgs, &mut queue);
+        }
+    } else {
+        return None;
+    }
+
+    while let Some(path) = queue.pop() {
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !visited.insert(key) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(reason) = stage0_only_reason(&text, guidance) {
+            return Some((path, reason));
+        }
+        if let Ok(imports) = crate::imports::parse_imports(&text) {
+            let owner_dir = path
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(&base_dir);
+            for imp in imports {
+                if imp.path.starts_with("std.") {
+                    continue;
+                }
+                let rel = imp.path.replace('.', "/");
+                for root in [owner_dir, base_dir.as_path()] {
+                    let file_cand = root.join(format!("{rel}.shiki"));
+                    let mod_cand = root.join(&rel).join("mod.shiki");
+                    if file_cand.is_file() {
+                        queue.push(file_cand);
+                        break;
+                    } else if mod_cand.is_file() {
+                        queue.push(mod_cand);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_manifest_package(
+    pkg_root: &Path,
+    include_tests: bool,
+    visited_pkgs: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    let key = fs::canonicalize(pkg_root).unwrap_or_else(|_| pkg_root.to_path_buf());
+    if !visited_pkgs.insert(key) {
+        return;
+    }
+    collect_shiki_files(&pkg_root.join("src"), out);
+    if include_tests {
+        let tests_dir = pkg_root.join("tests");
+        if tests_dir.is_dir() {
+            collect_shiki_files(&tests_dir, out);
+        }
+    }
+    collect_manifest_deps(pkg_root, visited_pkgs, out);
+}
+
+fn collect_manifest_deps(
+    pkg_root: &Path,
+    visited_pkgs: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    let manifest = pkg_root.join("shiki.toml");
+    let Ok(text) = fs::read_to_string(&manifest) else {
+        return;
+    };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return;
+    };
+    let Some(deps) = doc.get("dependencies").and_then(|v| v.as_table_like()) else {
+        return;
+    };
+    for (_, spec) in deps.iter() {
+        if let Some(rel) = spec
+            .as_table_like()
+            .and_then(|t| t.get("path"))
+            .and_then(|p| p.as_str())
+        {
+            let dep_dir = pkg_root.join(rel);
+            if dep_dir.join("shiki.toml").is_file() {
+                collect_manifest_package(&dep_dir, false, visited_pkgs, out);
+            }
+        }
+    }
+}
+
+fn collect_shiki_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if !name.starts_with('.') && name != "__snapshots__" && name != "target" {
+                collect_shiki_files(&path, out);
+            }
+        } else if path.extension().is_some_and(|e| e == "shiki") {
+            out.push(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comments_and_strings_do_not_trigger_stage2_candidates() {
+        let plain = r#"
+// dyn Generic[Int] linear struct effect group Deque.from f"hi"
+fn main() {
+  let dynamic = "dyn linear struct f\"hello\" Deque.from update_or"
+  let x = 1 + 2
+  ()
+}
+"#;
+        assert!(!needs_stage2_frontend(plain));
+
+        // Only what these generate can need Stage 2, so Stage B confirms.
+        for source in [
+            "fn main() { let _ = comptime { 1 + 2 } }",
+            "@derive(Ord) struct S { n: Int } fn main() {}",
+            "macro twice(x: Int) -> Int { x + x } fn main() { let _ = twice!(2) }",
+            "fn first[const N: Nat](v: Vector[Int, N]) -> Int { v[0] } fn main() {}",
+        ] {
+            assert_eq!(
+                standalone_need(source),
+                StandaloneNeed::Confirmation,
+                "{source}"
+            );
+        }
+        assert_eq!(
+            standalone_need("import a fn main() { let _ = comptime { 1 } }"),
+            StandaloneNeed::Stage2
+        );
+        assert!(stage_a_requires_stage2_source(plain).is_none());
+        assert!(stage0_only_reason(plain, Guidance::Syntax).is_none());
+    }
+
+    #[test]
+    fn guidance_leaves_projected_and_selected_stage0_syntax_alone() {
+        let text = "fn main() effects { Console } { let n = 1\n  println(f\"{n}\") }\n";
+        assert_eq!(
+            stage0_only_reason(text, Guidance::Syntax),
+            Some("string interpolation (f\"...\")")
+        );
+        assert!(stage0_only_reason(text, Guidance::ExceptFStrings).is_none());
+        let spread = "fn main() { let xs = [1]\n  let _ = [0, ..xs] }\n";
+        assert_eq!(
+            stage0_only_reason(spread, Guidance::ExceptFStrings),
+            Some("array spread syntax")
+        );
+        assert!(stage0_only_reason(spread, Guidance::FeaturesOnly).is_none());
+        let linear = format!("linear struct Token {{ id: Int }}\n{text}");
+        assert_eq!(
+            stage0_only_reason(&linear, Guidance::ExceptFStrings),
+            Some("linear type declaration")
+        );
+        assert_eq!(
+            stage0_only_reason(&linear, Guidance::FeaturesOnly),
+            Some("linear type declaration")
+        );
+    }
+
+    #[test]
+    fn const_generic_value_expression_never_bypasses_stage2() {
+        let src = "fn len[const N: Nat](v: Vector[Int, N]) -> Int { N }\n";
+        assert!(needs_stage2_frontend(src));
+        assert_eq!(
+            stage_a_requires_stage2_source(src),
+            Some("const generic value expression")
+        );
+    }
+
+    #[test]
+    fn edition_2026_const_generic_type_only_is_stage_a_candidate_but_not_requires_stage2() {
+        let src = "fn add[const N: Nat](a: Vector[F64, N], b: Vector[F64, N]) -> Vector[F64, N] { a + b }\n";
+        // Conservative Stage A sends it to Stage 2 rather than bypassing...
+        assert!(needs_stage2_frontend(src));
+        // ...while Stage A's definitive check does NOT falsely reject Edition 2026!
+        assert!(stage_a_requires_stage2_source(src).is_none());
+    }
+
+    #[test]
+    fn phase17_lexical_constructs_detected() {
+        assert_eq!(
+            lexical_requires_stage2("fn f(x: dyn Show[Int]) {}"),
+            Some("generic trait object (dyn Generic[...])")
+        );
+        assert_eq!(
+            lexical_requires_stage2("linear struct Handle { fd: Int }"),
+            Some("linear type declaration")
+        );
+        assert_eq!(
+            lexical_requires_stage2("effect group Net { Network, Clock }"),
+            Some("effect group declaration")
+        );
+        assert_eq!(
+            lexical_requires_stage2("effect State[T] { fn get() -> T }"),
+            Some("generic effect declaration")
+        );
+        assert_eq!(
+            lexical_requires_stage2("fn f(x: Quantity[F32, Meter]) {}"),
+            Some("non-F64 Quantity type")
+        );
+    }
+
+    #[test]
+    fn generic_trait_bounds_exclude_edition2026_operator_bounds() {
+        let op_bound = r#"
+fn add_twice[T: Add[T, Output = T]](a: T, b: T) -> T {
+  a + b
+}
+"#;
+        assert!(stage_a_requires_stage2_source(op_bound).is_none());
+        assert!(stage0_only_reason(op_bound, Guidance::Syntax).is_none());
+
+        let concrete_bound = r#"
+trait Conv[T] {
+  fn conv(self: Self) -> T
+}
+fn to_int[X: Conv[Int]](x: X) -> Int {
+  x.conv()
+}
+"#;
+        assert!(stage_a_requires_stage2_source(concrete_bound).is_none());
+
+        let generic_bound = r#"
+trait Conv[T] {
+  fn conv(self: Self) -> T
+}
+fn convert[T, X: Conv[T]](x: X) -> T {
+  x.conv()
+}
+"#;
+        assert!(needs_stage2_frontend(generic_bound));
+        assert_eq!(
+            stage_a_requires_stage2_source(generic_bound),
+            Some("generic trait bound")
+        );
+        assert_eq!(
+            stage0_only_reason(generic_bound, Guidance::Syntax),
+            Some("generic trait bound")
+        );
+    }
+}

@@ -203,18 +203,6 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core dynamic async method in a coroutine"
   },
-  "guide/contracts.md#0e5f7318d7": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "@describe test groups: the self-hosted parser does not know them",
-   "outcome": "mismatch",
-   "diagnostic": "check: SHK-P001 expected a function, struct, enum, trait, impl or const declaration",
-   "native": {
-    "exit": 1,
-    "stdout": "",
-    "stderr": "{\"code\":\"SHK-P001\",\"column\":22,\"endColumn\":23,\"endLine\":7,\"line\":7,\"message\":\"expected a function, struct, enum, trait, impl or const declaration\",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":149,\"file\":\"example_main.shiki\",\"startByte\":148},\"suggestedFixes\":[]}\n"
-   }
-  },
   "guide/database.md#3671add622": {
    "status": "assigned_issue",
    "issue": "#590",

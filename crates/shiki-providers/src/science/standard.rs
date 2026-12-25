@@ -53,6 +53,8 @@ wasm_only! {
     "../../../shiki-interpreter/src/standard/pattern.rs" pattern
 }
 #[cfg(any(target_family = "wasm", test))]
+use crate::interval_math;
+#[cfg(any(target_family = "wasm", test))]
 use common::fixed_bytes;
 use common::{BYTE_LIMIT, Data, array, array_slice, bytes, int, result, string, text};
 const PLAYGROUND: bool = false;

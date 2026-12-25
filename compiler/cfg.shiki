@@ -23,7 +23,7 @@ pub struct State {
   pub cleanups: Array[(Int, Bool, Int)],
   // A handler for each cleanup stack and the bindings that it reads.
   pub handlers: Array[(Array[(Int, Bool, Int)], Array[(Int, Int)], Int)],
-  pub jobs: Array[mono.Job],
+  pub jobs: mono.Queue,
   pub blocks: Array[ir.Block],
   pub current: Int,
   pub next: Int,

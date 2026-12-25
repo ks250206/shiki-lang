@@ -93,13 +93,60 @@ pub fn wasm_stack_args() -> [&'static str; 3] {
 }
 
 // Requests run serially on the CLI's large-stack worker.
+type EmbeddedStage2Invoker = fn(Vec<String>) -> Option<u8>;
+static EMBEDDED_STAGE2_INVOKER: std::sync::OnceLock<EmbeddedStage2Invoker> =
+    std::sync::OnceLock::new();
+static STAGE0_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn register_embedded_stage2(invoker: EmbeddedStage2Invoker) {
+    let _ = EMBEDDED_STAGE2_INVOKER.set(invoker);
+}
+
+pub fn has_embedded_stage2() -> bool {
+    EMBEDDED_STAGE2_INVOKER.get().is_some()
+}
+
+pub fn invoke_embedded_stage2(args: Vec<String>) -> Option<Option<u8>> {
+    EMBEDDED_STAGE2_INVOKER.get().map(|f| f(args))
+}
+
+pub fn set_stage0_forced(forced: bool) {
+    STAGE0_FORCED.store(forced, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn stage0_forced() -> bool {
+    STAGE0_FORCED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 thread_local! {
     static STAGE2_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     static STAGE2_STALE_WASM: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    static STAGE2_GRAPH_OPTIONS: std::cell::RefCell<(bool, Option<std::path::PathBuf>)> = const { std::cell::RefCell::new((false, None)) };
+    static STAGE2_CALLBACK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOST_INPUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static HOST_DIAGNOSTICS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static TRANSLATIONS: std::cell::RefCell<std::collections::HashMap<String, (String, String)>> = Default::default();
     static HOST_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STAGE2_NO_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn in_stage2_callback() -> bool {
+    STAGE2_CALLBACK_DEPTH.get() > 0
+}
+
+struct CallbackDepthGuard;
+
+impl CallbackDepthGuard {
+    fn enter() -> Self {
+        STAGE2_CALLBACK_DEPTH.set(STAGE2_CALLBACK_DEPTH.get() + 1);
+        Self
+    }
+}
+
+impl Drop for CallbackDepthGuard {
+    fn drop(&mut self) {
+        STAGE2_CALLBACK_DEPTH.set(STAGE2_CALLBACK_DEPTH.get().saturating_sub(1));
+    }
 }
 
 pub fn begin_preparation(input: Vec<String>) {
@@ -136,11 +183,20 @@ pub fn finish_preparation() -> String {
 pub fn set_stage2_args(args: Vec<String>) {
     native::take_rejection();
     HOST_REQUIRED.set(false);
+    STAGE2_NO_HANDOFF.set(false);
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = Some(args));
 }
 
 /// Register a validated candidate stale Wasm build artifact path for cleanup if
 /// embedded Stage 2 exits early via `Cli.exit(1)` (ADR 0373).
+pub fn set_stage2_graph_options(offline: bool, registry: Option<std::path::PathBuf>) {
+    STAGE2_GRAPH_OPTIONS.with(|slot| *slot.borrow_mut() = (offline, registry));
+}
+
+pub fn stage2_graph_options() -> (bool, Option<std::path::PathBuf>) {
+    STAGE2_GRAPH_OPTIONS.with_borrow(Clone::clone)
+}
+
 pub fn set_stage2_stale_wasm(dest: Option<std::path::PathBuf>) {
     STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = dest);
 }
@@ -165,6 +221,7 @@ fn cleanup_stage2_stale_wasm() {
 pub fn finish_stage2() -> bool {
     STAGE2_ARGS.with(|slot| *slot.borrow_mut() = None);
     STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = None);
+    STAGE2_NO_HANDOFF.set(false);
     HOST_REQUIRED.replace(false)
 }
 
@@ -179,8 +236,15 @@ fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 /// Record the route of the build or run that Stage 2 finished by itself.
-/// Its other commands have no route.
-fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
+/// Its other commands have no route unless an explicit command override is
+/// supplied (e.g. a `--pipeline legacy` preflight refusal).
+fn stage2_route_override(
+    cmd_override: Option<&str>,
+    target: Option<&str>,
+    requested_override: Option<&str>,
+    route: &str,
+    reason: Option<&str>,
+) {
     if !route::enabled() {
         return;
     }
@@ -191,11 +255,14 @@ fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
         "external"
     };
     let args = embedded.unwrap_or_else(|| std::env::args().skip(1).collect());
-    let Some(command @ ("run" | "build" | "science")) = args.first().map(String::as_str) else {
+    let Some(command @ ("run" | "build" | "science")) =
+        cmd_override.or_else(|| args.first().map(String::as_str))
+    else {
         return;
     };
     let default = std::env::var("SHIKI_PIPELINE").unwrap_or_default();
-    let requested = option(&args, "--pipeline")
+    let requested = requested_override
+        .or_else(|| option(&args, "--pipeline"))
         .or(Some(default.as_str()))
         .filter(|s| !s.is_empty())
         .unwrap_or("auto");
@@ -205,6 +272,10 @@ fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
     route::finish(Some(binary), command, target, requested, route, reason);
     // The standalone driver ends in C, without returning to the CLI.
     route::flush();
+}
+
+fn stage2_route(target: Option<&str>, route: &str, reason: Option<&str>) {
+    stage2_route_override(None, target, None, route, reason);
 }
 
 fn stage2_unsupported(target: Option<&str>) {
@@ -854,6 +925,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             crate::incremental::options(&mut args);
             args
         }
+        "Fs.read_text" if arg(0)? == "\0host-backend" && STAGE2_NO_HANDOFF.get() => {
+            stage2_unsupported(None);
+            return Err(io::Error::other(
+                "package requires Stage 2; host fallback refused",
+            ));
+        }
         "Fs.read_text"
             if arg(0)? == "\0host-backend" && STAGE2_ARGS.with(|slot| slot.borrow().is_some()) =>
         {
@@ -881,7 +958,12 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             if let Some(marker) = std::env::var_os("SHIKI_STAGE2_HANDOFF")
                 && STAGE2_ARGS.with_borrow(Option::is_none)
             {
-                serde_json::from_slice(&fs::read(Path::new(&marker).with_extension("inputs"))?)?
+                let inputs = Path::new(&marker).with_extension("inputs");
+                if inputs.is_file() {
+                    serde_json::from_slice(&fs::read(inputs)?)?
+                } else {
+                    Vec::new()
+                }
             } else {
                 HOST_INPUT.take()
             }
@@ -896,8 +978,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             vec![]
         }
-        "Fs.list" if arg(0)?.starts_with("\0graph:") => graph(&arg(0)?[7..], false)?,
-        "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true)?,
+        "Fs.list" if arg(0)?.starts_with("\0graph:") => graph(&arg(0)?[7..], false, false)?,
+        "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true, false)?,
+        "Fs.list" if arg(0)?.starts_with("\0graph-tests:") => graph(&arg(0)?[13..], false, true)?,
+        "Fs.list" if arg(0)?.starts_with("\0locked-tests:") => graph(&arg(0)?[14..], true, true)?,
         "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
@@ -1033,8 +1117,13 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0core-bench" => gpu::bench_service(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0gpu" => gpu_service(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0gpu-science" => science_service(&args[2..])?,
-        "Process.spawn" if matches!(arg(0)?, "\0jit" | "\0interpreter") => {
-            execute_core(arg(2)?, arg(3)? == "true", arg(0)? == "\0jit")?
+        "Process.spawn" if matches!(arg(0)?, "\0jit" | "\0interpreter" | "\0test-core") => {
+            execute_core(
+                arg(2)?,
+                arg(3)? == "true",
+                arg(0)? == "\0jit",
+                arg(0)? != "\0test-core",
+            )?
         }
         "Fs.list" => {
             let mut names = fs::read_dir(arg(0)?)?
@@ -1123,9 +1212,23 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             vec![]
         }
+        "Fs.write_text" if arg(0)? == "\0no-handoff" => {
+            STAGE2_NO_HANDOFF.set(!arg(1)?.is_empty());
+            vec![]
+        }
         "Fs.write_text" if arg(0)? == "\0legacy-unsupported" => {
-            let reason = Some("legacy_pipeline_unsupported");
-            stage2_route(Some(arg(1)?), "unsupported", reason);
+            let raw = arg(1)?;
+            let (cmd_override, target) = match raw.split_once(':') {
+                Some((c, t)) => (Some(c), t),
+                None => (None, raw),
+            };
+            stage2_route_override(
+                cmd_override,
+                Some(target),
+                Some("legacy"),
+                "unsupported",
+                Some("legacy_pipeline_unsupported"),
+            );
             vec![]
         }
         "Fs.write_text" if arg(0)?.starts_with("\0rejected:") => {
@@ -1187,6 +1290,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             let mut command = host_command(arg(2)?, "")?;
             test_process(command.args(&args[3..]))?
         }
+        "Process.spawn" if arg(0)? == "\0test-record" => record_test_failures(&args[2..])?,
         "Process.spawn" => {
             let driver = match arg(0)? {
                 "cc" if cfg!(target_env = "msvc") => "clang",
@@ -1293,6 +1397,7 @@ pub unsafe extern "C" fn shiki_host_v1_invoke(
     write: unsafe extern "C" fn(*mut std::ffi::c_void, u32, *const Text, usize) -> u32,
 ) -> u32 {
     std::panic::catch_unwind(|| {
+        let _guard = CallbackDepthGuard::enter();
         // SAFETY: the trusted compiler marshaller supplies borrowed slices.
         let result = (|| unsafe {
             let args = std::slice::from_raw_parts(argv, argc)
@@ -1416,10 +1521,17 @@ fn wants_json_args() -> bool {
 
 // NUL-prefixed services are unreachable as filesystem paths or executable
 // names. They reuse the compiler-only vector ABI, including on Stage 1.
-fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
+fn graph(root: &str, locked: bool, include_tests: bool) -> io::Result<Vec<String>> {
     let embedded = STAGE2_ARGS.with(|slot| slot.borrow().is_some());
+    let (graph_offline, graph_registry) = stage2_graph_options();
     let mut options = crate::package::Options {
         locked,
+        offline: graph_offline || std::env::var("SHIKI_STAGE2_OFFLINE").as_deref() == Ok("1"),
+        registry: graph_registry.or_else(|| {
+            std::env::var_os("SHIKI_STAGE2_REGISTRY")
+                .filter(|v| !v.is_empty())
+                .map(Into::into)
+        }),
         ..Default::default()
     };
     if embedded {
@@ -1427,18 +1539,24 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--offline" => options.offline = true,
-                "--registry" => options.registry = args.next().map(Into::into),
+                "--registry" => {
+                    if options.registry.is_none() {
+                        options.registry = args.next().map(Into::into);
+                    } else {
+                        args.next();
+                    }
+                }
                 _ => (),
             }
         }
-        if options.registry.is_none() && !options.offline {
-            options.registry = std::env::var_os("SHIKI_REGISTRY")
-                .filter(|v| !v.is_empty())
-                .map(Into::into);
-        }
+    }
+    if options.registry.is_none() && !options.offline {
+        options.registry = std::env::var_os("SHIKI_REGISTRY")
+            .filter(|v| !v.is_empty())
+            .map(Into::into);
     }
     let path = Path::new(root);
-    let project = if path.is_file() {
+    let mut project = if path.is_file() {
         let file = path.canonicalize()?;
         let Some(dir) = file
             .ancestors()
@@ -1453,13 +1571,26 @@ fn graph(root: &str, locked: bool) -> io::Result<Vec<String>> {
     }
     .map_err(|e| io::Error::other(format!("SHK-I004 {}: {}", e.file.display(), e.message)))?;
     crate::package::emit_warnings(&project.warnings, wants_json_args());
+    let tests = if include_tests && !path.is_file() {
+        crate::package::attach_integration_tests(&mut project)
+    } else {
+        None
+    };
     let mut rows = vec![
         project.entry.display().to_string(),
         "src:".into(),
         project.packages[0].src.display().to_string(),
     ];
+    if let Some(tests) = tests {
+        rows.extend([
+            "tests:".into(),
+            tests.dir.display().to_string(),
+            "tests-mount:".into(),
+            tests.mount,
+        ]);
+    }
     for package in &project.packages {
-        if package.registry && !(embedded && package.snapshot.is_some()) {
+        if package.registry && package.snapshot.is_none() {
             return Err(io::Error::other("Stage 2 requires local path dependencies"));
         }
         let base = package.src.display().to_string().replace('\\', "/");
@@ -1544,27 +1675,97 @@ fn verify(args: &[&str]) -> io::Result<bool> {
         *source = crate::host_source::prepare_host(path, std::mem::take(source), false);
     }
     let mut ordered = vec![sources.first().ok_or_else(invalid)?.clone()];
+    let mut edges: std::collections::HashMap<(usize, &str), usize> = Default::default();
+    if let Some(rest) = keys
+        .first()
+        .and_then(|k| k.split_once('\0'))
+        .map(|(_, r)| r)
+    {
+        for item in rest.split(',') {
+            if let Some((lhs, rhs)) = item.split_once('=')
+                && let Some((from, alias)) = lhs.split_once(':')
+            {
+                let from_id = if from.is_empty() {
+                    0
+                } else {
+                    from.parse().map_err(|_| invalid())?
+                };
+                let to_id = if rhs.is_empty() {
+                    0
+                } else {
+                    rhs.parse().map_err(|_| invalid())?
+                };
+                edges.insert((from_id, alias), to_id);
+            }
+        }
+    }
     // A key of another package ends in `\0local#id`. Only the id tells which
     // modules share `pub(pkg)` names.
     let parts: Vec<(&str, usize, &str)> = keys
         .iter()
-        .map(|key| {
-            let Some((name, local)) = key.split_once('\0') else {
-                return Ok((*key, 0, *key));
-            };
-            let (local, id) = local.split_once('#').ok_or_else(invalid)?;
-            Ok((name, id.parse().map_err(|_| invalid())?, local))
+        .enumerate()
+        .map(|(i, key)| {
+            if i == 0 {
+                return Ok(("@", 0, "@"));
+            }
+            let mut tags = key.split('\0');
+            let name = tags.next().unwrap_or_default();
+            match tags.next() {
+                Some(own) if !own.starts_with("alias=") => {
+                    let (local, id) = own.split_once('#').ok_or_else(invalid)?;
+                    Ok((name, id.parse().map_err(|_| invalid())?, local))
+                }
+                _ => Ok((name, 0, name)),
+            }
         })
         .collect::<io::Result<_>>()?;
+    // Stage 2 loads a physical file once. Every `\0alias=local#id` after its
+    // key is another name of that module.
+    let mut aliases: std::collections::HashMap<(usize, &str), usize> = Default::default();
+    for (i, key) in keys.iter().enumerate().skip(1) {
+        for tag in key.split('\0').filter_map(|t| t.strip_prefix("alias=")) {
+            let (local, id) = tag.split_once('#').ok_or_else(invalid)?;
+            let id = if id.is_empty() {
+                0
+            } else {
+                id.parse().map_err(|_| invalid())?
+            };
+            aliases.insert((id, local), i);
+        }
+    }
+    let locate = |from: usize, name: &str| -> (usize, String) {
+        if !edges.is_empty() {
+            let (first, rest) = name.split_once('.').unwrap_or((name, "lib"));
+            if let Some(&to) = edges.get(&(from, first)) {
+                return (to, rest.into());
+            }
+            if parts.iter().any(|part| part.1 == from && part.2 == name) {
+                return (from, name.into());
+            }
+            if (name.starts_with("std.")
+                || name.starts_with("wit.")
+                || shiki_interpreter::standard_module(name).is_some())
+                && parts.iter().any(|part| part.1 == 0 && part.2 == name)
+            {
+                return (0, name.into());
+            }
+            return (from, name.into());
+        }
+        parts
+            .iter()
+            .skip(1)
+            .find(|part| part.0 == name)
+            .map_or_else(|| (0, name.into()), |part| (part.1, part.2.into()))
+    };
     let program = shiki_syntax::load_package_with(
         &sources[0].1,
         &[],
-        |_, name| {
-            parts
-                .iter()
-                .skip(1)
-                .find(|part| part.0 == name)
-                .map_or_else(|| (0, name.into()), |part| (part.1, part.2.into()))
+        |from, name| {
+            let (package, local) = locate(from, name);
+            match aliases.get(&(package, local.as_str())) {
+                Some(&i) => (parts[i].1, parts[i].2.into()),
+                None => (package, local),
+            }
         },
         |package, name, _| {
             let id = parts
@@ -1711,7 +1912,12 @@ fn user_input(request: &str) -> io::Result<crate::Input> {
     Ok(input)
 }
 
-fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>> {
+fn execute_core(
+    request: &str,
+    json: bool,
+    jit: bool,
+    record_route: bool,
+) -> io::Result<Vec<String>> {
     let mut input = user_input(request)?;
     if let Err(errors) = crate::ir::verify(&input.core) {
         return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));
@@ -1725,12 +1931,12 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
         }
     };
     let target = if jit { "jit" } else { "interpreter" };
-    let outcome = if jit {
+    let run_jit = |verified: &crate::ir::Verified<'_>| -> io::Result<Result<(), Vec<String>>> {
         use shiki_interpreter::native_codegen::jit::{self, Rejection};
-        let code = match jit::compile_verified(&verified) {
+        let code = match jit::compile_verified(verified) {
             Ok(code) => code,
             Err(Rejection::Unsupported(u)) => {
-                return Ok(refused(target, &u, &input.sources, json));
+                return Ok(Err(refused(target, &u, &input.sources, json)));
             }
             Err(e) => {
                 let message = format!("JIT: {e:?}");
@@ -1743,22 +1949,42 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
             .function("main")
             .or_else(|| code.function("@::main"))
             .ok_or_else(|| io::Error::other("missing main function"))?;
-        stage2_route(Some(target), "core", None);
-        code.call(main, None).map(|_| ())
+        if record_route {
+            stage2_route(Some(target), "core", None);
+        }
+        Ok(match code.call(main, None) {
+            Ok(_) => Ok(()),
+            Err(d) => Err(failed(&d, &input.sources, json)),
+        })
+    };
+    let outcome = if jit {
+        match run_jit(&verified)? {
+            Ok(()) => Ok(()),
+            Err(out) => return Ok(out),
+        }
     } else {
-        let vm = match crate::ir::compile_with_config(&verified, &config) {
-            Ok(vm) => vm,
-            Err(u) => return Ok(refused(target, &u, &input.sources, json)),
-        };
-        let main = vm
-            .function("main")
-            .or_else(|| vm.function("@::main"))
-            .ok_or_else(|| io::Error::other("missing main function"))?;
-        stage2_route(Some(target), "core", None);
-        vm.run_entry(
-            main,
-            verified.program().functions[main.0].signature.item.span,
-        )
+        match crate::ir::compile_with_config(&verified, &config) {
+            Ok(vm) => {
+                let main = vm
+                    .function("main")
+                    .or_else(|| vm.function("@::main"))
+                    .ok_or_else(|| io::Error::other("missing main function"))?;
+                if record_route {
+                    stage2_route(Some(target), "core", None);
+                }
+                vm.run_entry(
+                    main,
+                    verified.program().functions[main.0].signature.item.span,
+                )
+            }
+            // CoreVm only supports a subset of verified Core (e.g. scalar
+            // MakeDyn). Fall through to in-process Core JIT on the same
+            // verified Core IR before refusing (never back to Stage 0).
+            Err(_) => match run_jit(&verified)? {
+                Ok(()) => Ok(()),
+                Err(out) => return Ok(out),
+            },
+        }
     };
     Ok(match outcome {
         Err(d) => failed(&d, &input.sources, json),
@@ -2122,6 +2348,30 @@ fn trap_reports_use_the_nearest_known_position() {
     );
     assert!(trap_text(&[], &files, false).is_err());
 }
+
+#[test]
+fn verify_resolves_bundled_stdlib_imported_by_dependency() {
+    let std_math = shiki_interpreter::standard_module("std.math").unwrap();
+    let entry = "import dep\n\ntheorem trivial_ok(n: Nat): n == n by { simp }\n\nfn main() { let _ = dep.area(2.0) }\n";
+    let dep = "import std.math\n\npub fn area(r: F64) -> F64 { math.pi() * r * r }\n";
+    let args = [
+        "1000",
+        "false",
+        "area",
+        "",
+        "@\0:dep=1",
+        "src/main.shiki",
+        entry,
+        "dep\0lib#1",
+        "dep/src/lib.shiki",
+        dep,
+        "std.math",
+        "std/math.shiki",
+        std_math,
+    ];
+    let ok = verify(&args).expect("verify should resolve std.math imported by dependency");
+    assert!(ok);
+}
 fn digit(b: u8) -> io::Result<u32> {
     (b as char)
         .to_digit(16)
@@ -2177,6 +2427,107 @@ fn test_process(command: &mut std::process::Command) -> io::Result<Vec<String>> 
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Update the failed-test record (`$SHIKI_TEST_CACHE/test-v1/<slot>.json`) for
+/// direct Stage 2 `shiki test` runs using the exact ADR 0087 schema and rules
+/// of `testing.rs::state::update`.
+fn record_test_failures(args: &[&str]) -> io::Result<Vec<String>> {
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeSet, env, path::PathBuf};
+
+    let [entry_arg, json_arg, all_arg, passed_arg, failed_arg] = args else {
+        return Err(io::Error::other("invalid test record request"));
+    };
+    let json = *json_arg == "true";
+    let Some(base) = (match env::var_os("SHIKI_TEST_CACHE") {
+        Some(value) => Some(PathBuf::from(value)),
+        None => env::var_os(if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "XDG_CACHE_HOME"
+        })
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::home_dir().map(|p| p.join(".cache")))
+        .map(|p| p.join("shiki")),
+    })
+    .filter(|p| p.is_absolute()) else {
+        return Ok(status(true));
+    };
+    let entry_path = Path::new(entry_arg);
+    let canonical = match fs::canonicalize(entry_path) {
+        Ok(p) => p,
+        Err(_) => {
+            let Some(parent) = entry_path.parent().and_then(|p| fs::canonicalize(p).ok()) else {
+                return Ok(status(true));
+            };
+            let Some(name) = entry_path.file_name() else {
+                return Ok(status(true));
+            };
+            parent.join(name)
+        }
+    };
+    let entry = canonical.display().to_string();
+    let slot = Sha256::digest(entry.as_bytes())[0];
+    let path = base.join("test-v1").join(format!("{slot:02x}.json"));
+
+    let split_names = |text: &str| -> BTreeSet<String> {
+        text.lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let all = split_names(all_arg);
+    let passed = split_names(passed_arg);
+    let failed_now = split_names(failed_arg);
+
+    let previous = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v["schemaVersion"] == serde_json::json!(1) && v["entry"] == entry)
+        .and_then(|v| {
+            v["failed"].as_array().and_then(|arr| {
+                arr.iter()
+                    .map(|n| n.as_str().map(str::to_owned))
+                    .collect::<Option<BTreeSet<_>>>()
+            })
+        })
+        .unwrap_or_default();
+
+    let mut failed: BTreeSet<String> = previous.into_iter().filter(|n| all.contains(n)).collect();
+    for name in passed {
+        failed.remove(&name);
+    }
+    for name in failed_now {
+        failed.insert(name);
+    }
+
+    let payload = serde_json::json!({
+        "schemaVersion": 1,
+        "entry": entry,
+        "failed": failed,
+    })
+    .to_string();
+    let write_res = fs::create_dir_all(path.parent().expect("record directory")).and_then(|()| {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let file = crate::output_file(dir, 0o666)?;
+        fs::write(file.path(), payload.as_bytes())?;
+        file.persist(&path).map_err(|e| e.error)?;
+        Ok(())
+    });
+    if let Err(e) = write_res {
+        let message = format!("could not record failed tests in {}: {e}", path.display());
+        if json {
+            eprintln!(
+                "{}",
+                serde_json::json!({"schemaVersion": 1, "severity": "warning", "message": message})
+            );
+        } else {
+            eprintln!("warning: {message}");
+        }
+    }
+    Ok(status(true))
 }
 
 fn status(ok: bool) -> Vec<String> {

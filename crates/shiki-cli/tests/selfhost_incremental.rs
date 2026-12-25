@@ -193,7 +193,7 @@ fn capture_matches_public_dumps() {
     // the binary bridge, including a capture of a scalar computed by the caller.
     fs::write(
         dir.join("main.shiki"),
-        "import dep\nfn main() effects { Console } { let n = dep.answer(); let ys = [1, 2].par_map(fn(x) { x + n }); dbg!(ys); println(n) }\n",
+        "import dep\nfn main() effects { Console } { let n = dep.answer(); let ys = [1, 2].par_map(fn(x) { x + n }); let _ = dbg!(ys); println(n) }\n",
     )
     .unwrap();
     fs::write(dir.join("dep.shiki"),"module dep\npub fn answer() -> Int { let s = \"式🙂\\0\"; let a = -9223372036854775808; let b = 1.25; let c = '🙂'; 7 }\n").unwrap();
@@ -299,7 +299,7 @@ fn default_arguments_and_unused_traces_survive_partial_rechecks() {
     let dir = tmp.path();
     fs::write(
         dir.join("main.shiki"),
-        "import dep\nfn main() effects { Console } { let x = dep.answer(); dbg!(x); println(x) }\n",
+        "import dep\nfn main() effects { Console } { let x = dep.answer(); let _ = dbg!(x); println(x) }\n",
     )
     .unwrap();
     let run = |disabled: bool, value: i32| {

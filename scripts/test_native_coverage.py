@@ -292,7 +292,7 @@ class Classification(unittest.TestCase):
     def test_the_reviewed_number_of_gaps(self):
         """ADR 0368 lists them. Another number is a decision."""
         outcomes = Counter(e["outcome"] for e in nc.load_manifest(nc.MANIFEST)["examples"].values())
-        self.assertEqual(outcomes, {"rejected": 57, "mismatch": 1})
+        self.assertEqual(outcomes, {"rejected": 57})
 
     def test_records_are_complete_and_unique(self):
         chosen = [example(HELLO, "a.md"), example(HELLO, "b.md")]

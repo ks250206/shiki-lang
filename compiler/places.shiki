@@ -175,11 +175,33 @@ fn translate(text: String, md: resolve.Module, tables: Tables, prefix: String, b
   arguments.render(input, 0, text.byte_len())
 }
 
-// `checked` must describe exactly these sources. Its types decide which
-// places name a Map: the source need not mention the type. The result
-// carries the marks of `origin`.
-pub fn marked(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
-  let mut out = sources.iter().map(fn(s: (String, String)) { (s.0, origin.copied(origin.marks(s.1), 0, s.1)) }).collect()
+fn has_candidates(arena: Array[ast.Expr]) -> Bool {
+  for e in arena {
+    match e.kind {
+      Syntax.Stmt(Statement.Assign(_)) if !arena[e.children[0]].children.is_empty() => return true,
+      Syntax.Expr(ExprKind.Method(n)) if n.text == "update_or" && e.children.len() == 4 => return true,
+      _ => (),
+    }
+  }
+  false
+}
+
+// Fast typed AST check: whether any module has candidate place/map updates.
+pub fn needs(checked: infer.Checked) -> Bool {
+  for md in checked.g.modules {
+    if has_candidates(md.program.arena) {
+      return true
+    }
+  }
+  false
+}
+
+// Rewrite only modules with candidate place/map updates.
+pub fn changed(sources: Array[(String, String)], checked: infer.Checked) -> Map[Int, String] {
+  let mut edits: Map[Int, String] = Map.new()
+  if !needs(checked) {
+    return edits
+  }
   let mut prefix = "__shikiMap"
   while sources.iter().any(fn(s: (String, String)) { s.1.contains(prefix) }) { prefix += "_" }
   let mut maps: Set[Int] = Set.new()
@@ -187,13 +209,25 @@ pub fn marked(sources: Array[(String, String)], checked: infer.Checked) -> Array
     if let Ty.TyMap(_, _) = t { maps = maps.insert(resolve.span_key(at.file, at.start, at.end)) }
   }
   for md in checked.g.modules {
+    if !has_candidates(md.program.arena) { continue }
     for i in 0..<sources.len() {
       let (key, text) = sources[i]
       if i == 0 && md.file == 0 || key == md.path || key.starts_with(md.path + "\0") {
-        out[i] = (key, translate(text, md, Tables { file: md.file, maps }, prefix, origin.marks(text)))
+        edits = edits.insert(i, translate(text, md, Tables { file: md.file, maps }, prefix, origin.marks(text)))
         break
       }
     }
+  }
+  edits
+}
+
+// `checked` must describe exactly these sources. Its types decide which
+// places name a Map: the source need not mention the type. The result
+// carries the marks of `origin`.
+pub fn marked(sources: Array[(String, String)], checked: infer.Checked) -> Array[(String, String)] {
+  let mut out = sources.iter().map(fn(s: (String, String)) { (s.0, origin.copied(origin.marks(s.1), 0, s.1)) }).collect()
+  for (i, text) in changed(sources, checked).iter() {
+    out[i] = (sources[i].0, text)
   }
   out
 }

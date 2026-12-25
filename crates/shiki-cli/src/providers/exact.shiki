@@ -398,4 +398,93 @@ impl Interval {
   pub fn div(self: Self, other: Self) -> Result[Self, String] {
     bounds("div", [self.low, self.high, other.low, other.high])
   }
+
+  pub fn neg(self: Self) -> Self {
+    let lo = if self.high == 0.0 { 0.0 } else { -self.high }
+    let hi = if self.low == 0.0 { 0.0 } else { -self.low }
+    Interval { low: lo, high: hi }
+  }
+
+  pub fn abs(self: Self) -> Self {
+    if self.low >= 0.0 {
+      self
+    } else if self.high <= 0.0 {
+      self.neg()
+    } else {
+      let a = -self.low
+      let hi = if a > self.high { a } else { self.high }
+      Interval { low: 0.0, high: hi }
+    }
+  }
+
+  pub fn sqr(self: Self) -> Result[Self, String] {
+    bounds("sqr", [self.low, self.high])
+  }
+
+  pub fn hull(self: Self, other: Self) -> Self {
+    let lo = if self.low < other.low { self.low } else { other.low }
+    let hi = if self.high > other.high { self.high } else { other.high }
+    Interval { low: lo, high: hi }
+  }
+
+  pub fn intersect(self: Self, other: Self) -> Option[Self] {
+    let lo = if self.low > other.low { self.low } else { other.low }
+    let hi = if self.high < other.high { self.high } else { other.high }
+    if lo <= hi {
+      Some(Interval { low: lo, high: hi })
+    } else {
+      None
+    }
+  }
+
+  pub fn overlaps(self: Self, other: Self) -> Bool {
+    self.low <= other.high && other.low <= self.high
+  }
+
+  pub fn subset_of(self: Self, other: Self) -> Bool {
+    other.low <= self.low && self.high <= other.high
+  }
+
+  pub fn sqrt(self: Self) -> Result[Self, String] {
+    bounds("sqrt", [self.low, self.high])
+  }
+
+  pub fn exp(self: Self) -> Result[Self, String] {
+    bounds("exp", [self.low, self.high])
+  }
+
+  pub fn ln(self: Self) -> Result[Self, String] {
+    bounds("ln", [self.low, self.high])
+  }
+
+  pub fn sin(self: Self) -> Result[Self, String] {
+    bounds("sin", [self.low, self.high])
+  }
+
+  pub fn cos(self: Self) -> Result[Self, String] {
+    bounds("cos", [self.low, self.high])
+  }
+
+  pub fn atan(self: Self) -> Result[Self, String] {
+    bounds("atan", [self.low, self.high])
+  }
+
+  pub fn sinh(self: Self) -> Result[Self, String] {
+    bounds("sinh", [self.low, self.high])
+  }
+
+  pub fn cosh(self: Self) -> Result[Self, String] {
+    bounds("cosh", [self.low, self.high])
+  }
+
+  pub fn powi(self: Self, n: Int) -> Result[Self, String] {
+    let args = [
+      Bytes.from_utf8("interval-bits"),
+      Bytes.from_utf8(wire.to_word(self.low).to_string()),
+      Bytes.from_utf8(wire.to_word(self.high).to_string()),
+      Bytes.from_utf8(n.to_string()),
+    ]
+    let (low, high) = call("powi", args)?.split_once(",").unwrap()
+    Ok(Interval { low: wire.from_word(low.to_int().unwrap()), high: wire.from_word(high.to_int().unwrap()) })
+  }
 }

@@ -244,6 +244,8 @@ SHIKI_DATA_THREADS=2 python3 -B scripts/bench_external.py --external PATH/TO/ben
 - 誤りを見つけず、ビルドが成功する: `builtin_trait_indistinct`、`derive_ord_float`、`discarded_push`、`no_alloc_callee`、`no_alloc_concat`。Stage 2 が最後まで変換するので、Stage 0 の検査は動かない。`shiki check` は 5 件とも報告する。
 - 診断が違う: `hole`、`unknown_label`。どちらもビルドは止まる。
 
+**追記（v0.11.0、#718、[ADR 0389](0389-requires-stage2-routing-and-diagnostics.md)）**: `discarded_push`、`no_alloc_callee`、`no_alloc_concat`、`hole` は Stage 2 も同じ診断を出すようになり、`gaps` から外した。残りは `builtin_trait_indistinct`、`derive_ord_float`、`unknown_label` の 3 件で、86 件のうち 83 件が一致する。`@describe` のテストグループを使う文書の例（`guide/contracts.md`）も Stage 2 の検査を通るので、`scripts/native_coverage.json` から外した。
+
 この検査の対象の外でも、Stage 2 の次の違いを見つけた。どれも変更前からあり、この ADR では直さない。
 
 - `0.1f16`・`2.0bf16` のリテラルを変換できない（`to_f16()` は使える）。

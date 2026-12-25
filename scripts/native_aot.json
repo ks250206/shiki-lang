@@ -241,54 +241,6 @@
         "stderr": ""
       }
     },
-    "diagnostics/discarded_push.shiki": {
-      "status": "assigned_issue",
-      "issue": "#591",
-      "reason": "the Stage 2 checker does not report a discarded result",
-      "outcome": "mismatch",
-      "diagnostic": "auto: built",
-      "native": {
-        "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.10.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
-        "stderr": ""
-      }
-    },
-    "diagnostics/hole.shiki": {
-      "status": "assigned_issue",
-      "issue": "#591",
-      "reason": "the self-hosted parser does not know typed holes",
-      "outcome": "mismatch",
-      "diagnostic": "auto: SHK-P001 expected expression",
-      "native": {
-        "exit": 1,
-        "stdout": "",
-        "stderr": "{\"code\":\"SHK-P001\",\"column\":32,\"endColumn\":33,\"endLine\":2,\"line\":2,\"message\":\"expected expression\",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":44,\"file\":\"hole.shiki\",\"startByte\":43},\"suggestedFixes\":[]}\n"
-      }
-    },
-    "diagnostics/no_alloc_callee.shiki": {
-      "status": "assigned_issue",
-      "issue": "#591",
-      "reason": "the Stage 2 checker does not check @no_alloc",
-      "outcome": "mismatch",
-      "diagnostic": "auto: built",
-      "native": {
-        "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.10.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
-        "stderr": ""
-      }
-    },
-    "diagnostics/no_alloc_concat.shiki": {
-      "status": "assigned_issue",
-      "issue": "#591",
-      "reason": "the Stage 2 checker does not check @no_alloc",
-      "outcome": "mismatch",
-      "diagnostic": "auto: built",
-      "native": {
-        "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.10.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
-        "stderr": ""
-      }
-    },
     "diagnostics/unknown_label.shiki": {
       "status": "assigned_issue",
       "issue": "#591",

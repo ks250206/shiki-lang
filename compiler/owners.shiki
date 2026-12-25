@@ -280,7 +280,9 @@ fn drop_value(p: hir.Package, initial: State, ty: Ty, value: Int, at: ir.Span, d
     if source == hir.SESSION {
       let (s, handle) = cfg.emit(initial, at, members(p, ty)[0][0], Op.Field(value, 0))
       let (s, id) = cfg.emit(s, at, Ty.Int, Op.Field(handle, 0))
-      let end = p.table.operations.get("Wit.end").ok_or(hir.reject(at, "session"))?
+      let end = if p.ops.wit_end >= 0 { p.ops.wit_end } else {
+        return Err(hir.reject(at, "session"))
+      }
       return Ok(cfg.emit(s, at, Ty.Unit, Op.Perform(end, [id])).0)
     }
     if source < 0 {

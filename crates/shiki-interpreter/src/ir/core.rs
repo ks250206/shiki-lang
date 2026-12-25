@@ -513,7 +513,17 @@ fn check_backend<const NATIVE: bool, const JS: bool>(
                         feature: "bootstrap numeric intrinsic",
                     });
                 }
-                if (!NATIVE && matches!(i.op, Op::Handle(..)))
+                let disallowed_handle = match i.op {
+                    Op::Handle(id, _, _) => {
+                        !NATIVE
+                            && !(JS
+                                && p.operations
+                                    .get(id.0)
+                                    .is_some_and(|op| op.signature.is_some()))
+                    }
+                    _ => false,
+                };
+                if disallowed_handle
                     || matches!(i.op,Op::Intrinsic(op,_) if op.scientific() && !(NATIVE && op.name().starts_with("tensor.")))
                     || (!NATIVE
                         && matches!(i.op, Op::Intrinsic(op, _) if op.xid_bit().is_none() && !(JS && op.js_byte_helper())))

@@ -10,6 +10,26 @@ module types
 // the async callback convention.
 pub struct Row { pub labels: Array[String], pub tail: Option[String], pub callback: Bool }
 
+// Temperature scale of an SI dimension (Kelvin/Celsius/Fahrenheit are absolute;
+// Celsius and Fahrenheit display as Kelvin while preserving scaling diagnostics).
+pub enum TempScale { Linear, Kelvin, Celsius, Fahrenheit }
+
+// Canonical SI physical dimension with exponents in kg, m, s, A, K, mol, cd order.
+pub struct Dim {
+  pub name: String,
+  pub kg: Int,
+  pub m: Int,
+  pub s: Int,
+  pub a: Int,
+  pub k: Int,
+  pub mol: Int,
+  pub cd: Int,
+  pub scale: TempScale,
+}
+
+// Structured trait object reference: canonical head trait name plus Send/Sync markers.
+pub struct TraitRef { pub name: String, pub send: Bool, pub sync: Bool }
+
 pub enum Ty {
   TyUnit,
   TyNever,
@@ -38,8 +58,14 @@ pub enum Ty {
   TyEnumMap(Ty, Ty),
   TyFn(Array[Ty], Ty, Row),
   TyVar(Int),
-  TyDyn(String),
-  // Atomic display text, including canonical SI dimensions and Nat literals.
+  TyDyn(TraitRef),
+  // Static non-negative integer dimension / const Nat argument.
+  TyNat(Int),
+  // Canonical SI physical dimension.
+  TyDim(Dim),
+  // Associated type projection (`owner.item`).
+  TyProj(String, String),
+  // Residual opaque display text (placeholders and unparsed generic method-table text).
   TyOther(String),
 }
 
@@ -50,6 +76,45 @@ pub fn pure() -> Row { Row { labels: [], tail: None, callback: false } }
 pub fn tuple(items: Array[Ty]) -> Ty { Ty.TyNamed(TUPLE, items) }
 
 pub fn function(params: Array[Ty], result: Ty) -> Ty { Ty.TyFn(params, result, pure()) }
+
+pub fn trait_ref(name: String, send: Bool, sync: Bool) -> TraitRef { TraitRef { name, send, sync } }
+
+pub fn dyn_trait(name: String, send: Bool, sync: Bool) -> Ty { Ty.TyDyn(TraitRef { name, send, sync }) }
+
+pub fn show_trait_ref(r: TraitRef) -> String {
+  r.name + (if r.send { " + Send" } else { "" }) + (if r.sync { " + Sync" } else { "" })
+}
+
+pub fn trait_has_marker(r: TraitRef, marker: String) -> Bool {
+  marker == "Send" && r.send || marker == "Sync" && r.sync
+}
+
+pub fn nat_value(t: Ty) -> Option[Int] {
+  match t {
+    Ty.TyNat(n) => Some(n),
+    Ty.TyOther(text) => text.to_int(),
+    _ => None,
+  }
+}
+
+pub fn temp_scale_code(s: TempScale) -> String {
+  match s {
+    TempScale.Linear => "0",
+    TempScale.Kelvin => "1",
+    TempScale.Celsius => "2",
+    TempScale.Fahrenheit => "3",
+  }
+}
+
+pub fn parse_temp_scale(code: String) -> Option[TempScale] {
+  match code {
+    "0" => Some(TempScale.Linear),
+    "1" => Some(TempScale.Kelvin),
+    "2" => Some(TempScale.Celsius),
+    "3" => Some(TempScale.Fahrenheit),
+    _ => None,
+  }
+}
 
 pub fn is_empty_row(row: Row) -> Bool { row.labels.is_empty() && row.tail == None }
 
@@ -66,6 +131,64 @@ pub fn show_row(row: Row) -> String {
     None => (),
   }
   out + " }"
+}
+
+fn seg(text: String) -> String { text.byte_len().to_string() + ":" + text }
+
+// Injective canonical key for effect rows and types (used by indexed job tables).
+pub fn row_key(row: Row) -> String {
+  let cb = if row.callback { "1" } else { "0" }
+  let tail = match row.tail {
+    Some(name) => "1:" + seg(name),
+    None => "0",
+  }
+  let mut parts: Array[String] = []
+  for l in row.labels { parts = parts.push(seg(l)) }
+  cb + tail + row.labels.len().to_string() + "[" + parts.join(",") + "]"
+}
+
+pub fn key(t: Ty) -> String {
+  match t {
+    Ty.TyUnit => "u",
+    Ty.TyNever => "n",
+    Ty.TyInt => "i",
+    Ty.TyF64 => "f",
+    Ty.TyBool => "b",
+    Ty.TyChar => "c",
+    Ty.TyString => "s",
+    Ty.TyStrView => "v",
+    Ty.TyFixed(n) => "w" + seg(n),
+    Ty.TyNarrow(n) => "r" + seg(n),
+    Ty.TyParam(n) => "p" + seg(n),
+    Ty.TyVar(n) => "x" + n.to_string() + ";",
+    Ty.TyDyn(r) => "T" + seg(r.name) + (if r.send { "1" } else { "0" }) + (if r.sync { "1" } else { "0" }),
+    Ty.TyNat(n) => "N" + n.to_string() + ";",
+    Ty.TyDim(d) => "D" + seg(d.name) + d.kg.to_string() + "," + d.m.to_string() + "," + d.s.to_string() + "," + d.a.to_string() + "," + d.k.to_string() + "," + d.mol.to_string() + "," + d.cd.to_string() + "," + temp_scale_code(d.scale),
+    Ty.TyProj(owner, item) => "P" + seg(owner) + seg(item),
+    Ty.TyOther(n) => "o" + seg(n),
+    Ty.TyNamed(n, args) => {
+      let mut parts: Array[String] = []
+      for a in args { parts = parts.push(key(a)) }
+      "a" + seg(n) + args.len().to_string() + "(" + parts.join(",") + ")"
+    },
+    Ty.TyArray(a) => "A(" + key(a) + ")",
+    Ty.TySet(a) => "S(" + key(a) + ")",
+    Ty.TyDeque(a) => "Q(" + key(a) + ")",
+    Ty.TyHeap(a) => "H(" + key(a) + ")",
+    Ty.TySlice(a) => "L(" + key(a) + ")",
+    Ty.TyIter(a) => "I(" + key(a) + ")",
+    Ty.TyOption(a) => "O(" + key(a) + ")",
+    Ty.TyEnumSet(a) => "E(" + key(a) + ")",
+    Ty.TyCell(a) => "C(" + key(a) + ")",
+    Ty.TyMap(k, v) => "M(" + key(k) + "," + key(v) + ")",
+    Ty.TyResult(a, e) => "R(" + key(a) + "," + key(e) + ")",
+    Ty.TyEnumMap(k, v) => "K(" + key(k) + "," + key(v) + ")",
+    Ty.TyFn(params, result, row) => {
+      let mut parts: Array[String] = []
+      for p in params { parts = parts.push(key(p)) }
+      "F" + params.len().to_string() + "(" + parts.join(",") + "->" + key(result) + "|" + row_key(row) + ")"
+    },
+  }
 }
 
 fn show_list(items: Array[Ty]) -> String {
@@ -121,7 +244,13 @@ pub fn show(t: Ty) -> String {
       }
     },
     Ty.TyVar(_) => "_",
-    Ty.TyDyn(n) => "dyn " + n,
+    Ty.TyDyn(r) => "dyn " + show_trait_ref(r),
+    Ty.TyNat(n) => n.to_string(),
+    Ty.TyDim(d) => match d.scale {
+      TempScale.Celsius | TempScale.Fahrenheit => "Kelvin",
+      _ => d.name,
+    },
+    Ty.TyProj(owner, item) => owner + "." + item,
     Ty.TyOther("Celsius") | Ty.TyOther("Fahrenheit") => "Kelvin",
     Ty.TyOther(text) => text,
   }
@@ -424,6 +553,7 @@ fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Failure] {
       if head(left) == "named Vector" || head(left) == "named Matrix" {
         for i in 1..<xs.len() {
           match (follow(inf, xs[i]), follow(inf, ys[i])) {
+            (Ty.TyNat(m), Ty.TyNat(n)) if m != n => return Err(failure(inf, "SHK-T009", left, right)),
             (Ty.TyOther(m), Ty.TyOther(n)) if m != n => return Err(failure(inf, "SHK-T009", left, right)),
             _ => (),
           }
@@ -617,7 +747,7 @@ pub fn shape_size(t: Ty) -> Int {
   }
   let mut count = 1
   for i in 1..<a.len() {
-    let n = show(a[i]).to_int().unwrap_or(1)
+    let n = nat_value(a[i]).unwrap_or(1)
     if n <= 0 || n > 1048576 / count {
       return 0
     }
@@ -643,4 +773,24 @@ fn unifies_and_checks_occurrence() {
   assert unify(c, y, Ty.TyArray(y)).is_err()
   let e = unify(c, Ty.TyOption(x), Ty.TyOption(Ty.TyString)).unwrap_err()
   assert e.message == "expected Int, found String"
+}
+
+@test
+fn structured_nat_dim_proj_and_dyn() {
+  assert show(Ty.TyNat(4)) == "4"
+  assert nat_value(Ty.TyNat(4)) == Some(4)
+  assert show(Ty.TyProj("T", "Item")) == "T.Item"
+  assert show(dyn_trait("Show", true, false)) == "dyn Show + Send"
+  assert show(dyn_trait("Show", true, true)) == "dyn Show + Send + Sync"
+  assert trait_has_marker(trait_ref("Show", true, false), "Send")
+  assert !trait_has_marker(trait_ref("Show", true, false), "Sync")
+  let c = Dim { name: "Celsius", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: TempScale.Celsius }
+  let k = Dim { name: "Kelvin", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: TempScale.Kelvin }
+  assert show(Ty.TyDim(c)) == "Kelvin"
+  assert show(Ty.TyDim(k)) == "Kelvin"
+  assert key(Ty.TyDim(c)) != key(Ty.TyDim(k))
+  assert key(Ty.TyNat(2)) != key(Ty.TyOther("2"))
+  assert key(Ty.TyProj("T", "Item")) != key(Ty.TyOther("T.Item"))
+  assert shape_size(Ty.TyNamed("Tensor", [Ty.TyF64, Ty.TyNat(2), Ty.TyNat(3)])) == 6
+  assert shape_size(Ty.TyNamed("Vector", [Ty.TyF64, Ty.TyNat(0)])) == 0
 }
