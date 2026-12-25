@@ -593,8 +593,108 @@ pub fn debug_options(args: &mut Vec<String>) {
     let _ = crate::NO_DBG.set(off || explicit);
 }
 
+/// Internal embedded Stage 2 emitter commands invoked by `backend::source_emitter`
+/// (which accept their own boolean `--package` flag, not the CLI workspace selector).
+pub(crate) fn is_internal_stage2_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "emit-wasi" | "emit-wit" | "emit-outline" | "emit-component" | "emit-library-source"
+    )
+}
+
+/// Whether `args` targets a workspace (via explicit `--workspace` / `-p` /
+/// `--package`, or an implicit virtual `[workspace]` root), so direct Stage 2
+/// single-package dispatch must defer to the host workspace batch runner.
+pub fn is_workspace_invocation(args: &[String]) -> bool {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return false;
+    };
+    if is_internal_stage2_command(cmd) {
+        return false;
+    }
+    let Some(flags) = args[1..].split(|s| s == "--").next() else {
+        return false;
+    };
+    let mut entry: Option<&str> = None;
+    let mut i = 0;
+    while i < flags.len() {
+        let arg = flags[i].as_str();
+        if arg == "--workspace"
+            || arg == "-p"
+            || arg.starts_with("-p=")
+            || (cmd != "add" && (arg == "--package" || arg.starts_with("--package=")))
+        {
+            return true;
+        }
+        if takes_value(arg) && !arg.contains('=') {
+            i += 2;
+            continue;
+        }
+        if !arg.starts_with('-') && entry.is_none() {
+            entry = Some(arg);
+        }
+        i += 1;
+    }
+    if !matches!(cmd, "fmt" | "check" | "lint" | "test" | "doc" | "build") {
+        return false;
+    }
+    match entry {
+        None => crate::package::workspace::is_in_virtual_workspace(None),
+        Some(path) => {
+            Path::new(path).is_dir()
+                && crate::package::workspace::is_virtual_workspace_dir(Path::new(path))
+        }
+    }
+}
+
+/// Dispatch a single workspace member GPU/WebGPU build through Stage 2 when
+/// Stage 2 is the active primary frontend.
+pub fn dispatch_member_gpu_build(
+    member_dir: &Path,
+    target: Option<&str>,
+    webgpu: bool,
+    output: Option<&str>,
+    pipeline_flag: Option<&str>,
+    locked: bool,
+    json: bool,
+) -> Option<ExitCode> {
+    if primary() != "stage2" {
+        return None;
+    }
+    let mut args = vec![
+        "build".to_owned(),
+        member_dir.to_string_lossy().into_owned(),
+    ];
+    if let Some(t) = target {
+        args.push("--target".into());
+        args.push(t.to_owned());
+    }
+    if webgpu {
+        args.push("--webgpu".into());
+    }
+    if let Some(out) = output {
+        args.push("-o".into());
+        args.push(out.to_owned());
+    }
+    if let Some(p) = pipeline_flag {
+        args.push("--pipeline".into());
+        args.push(p.to_owned());
+    }
+    if locked {
+        args.push("--locked".into());
+    }
+    if json {
+        args.push("--format".into());
+        args.push("json".into());
+    }
+    dispatch(&args)
+}
+
 pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     STAGE2_HANDOFF_RECORDED.store(false, Ordering::SeqCst);
+    if is_workspace_invocation(args) {
+        return None;
+    }
     let flags = args.split(|s| s == "--").next()?;
     let webgpu = flags.iter().any(|s| s == "--webgpu");
     if primary() != "stage2" {
@@ -712,12 +812,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         return invoke(args.to_vec());
     }
     #[cfg(shiki_embedded_stage2)]
-    if args.first().is_some_and(|s| {
-        matches!(
-            s.as_str(),
-            "emit-wasi" | "emit-wit" | "emit-outline" | "emit-component" | "emit-library-source"
-        )
-    }) {
+    if args.first().is_some_and(|s| is_internal_stage2_command(s)) {
         return embedded(args.to_vec()).map(ExitCode::from);
     }
     // GPU has its own verified Core service. Trace collection must not
@@ -933,7 +1028,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             "--no-dbg" | "--locked" | "--sourcemap" | "-o" | "--filter" | "--cc"
             | "--save-temps" | "--emit" | "--target-env" | "--staging-prefix" | "--iterations"
             | "--warmup" | "--baseline" => (),
-            "--suite" | "--all" | "--watch" => return None,
+            "--suite" | "--all" | "--watch" | "--workspace" | "-p" | "--package" => return None,
             // Stage 2 compiles for both auto and core. Commands without a
             // pipeline still need the host's usage error.
             "--pipeline" if routed => (),
@@ -1012,6 +1107,14 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         && Path::new(path).is_dir()
         && !Path::new(path).join("shiki.toml").exists()
     {
+        return None;
+    }
+    if Path::new(path).is_dir()
+        && crate::package::workspace::is_virtual_workspace_dir(Path::new(path))
+    {
+        return None;
+    }
+    if entry.is_none() && crate::package::workspace::is_in_virtual_workspace(None) {
         return None;
     }
     // Native builds always use the Stage 2 package driver. Some run and
@@ -1507,6 +1610,53 @@ mod tests {
             args,
             ["test", "--for-host", "test option(s) --junit", p.as_ref()]
         );
+    }
+
+    #[test]
+    fn workspace_gpu_and_webgpu_defer_to_host_routing() {
+        for line in [
+            "build --workspace --target gpu",
+            "build --workspace --target js --webgpu",
+            "build -p pkg-a --target gpu",
+            "build --package=pkg-a --target wasm-gc --webgpu",
+            "run --workspace --target gpu",
+        ] {
+            let mut args = line.split_whitespace().map(String::from).collect();
+            normalize(&mut args);
+            assert!(is_workspace_invocation(&args), "{line}");
+            assert_eq!(dispatch(&args), None, "{line}");
+        }
+        // Virtual workspace directory also defers to host routing before GPU dispatch.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("shiki.toml"),
+            "[workspace]\nmembers = [\"a\"]\n",
+        )
+        .unwrap();
+        let args = vec![
+            "build".into(),
+            dir.path().to_string_lossy().into_owned(),
+            "--target".into(),
+            "gpu".into(),
+        ];
+        assert!(is_workspace_invocation(&args));
+        assert_eq!(dispatch(&args), None);
+    }
+
+    #[test]
+    fn internal_stage2_emit_commands_never_trigger_workspace_routing() {
+        for line in [
+            "emit-wasi --preview1 --package",
+            "emit-wasi --package --gc",
+            "emit-wasi --package --core",
+            "emit-wit --package",
+            "emit-outline --package",
+            "emit-component --package",
+            "emit-library-source --package",
+        ] {
+            let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+            assert!(!is_workspace_invocation(&args), "{line}");
+        }
     }
 
     #[test]

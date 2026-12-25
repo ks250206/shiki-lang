@@ -392,9 +392,13 @@ pub fn compile(
         })?;
         if !run {
             if json && target == "wasip2" {
-                print!("{}", status[1]);
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&status[1]) {
+                    crate::emit_build_json(val);
+                } else {
+                    print!("{}", status[1]);
+                }
             } else if json {
-                println!("{}", metadata(&dest, target)?);
+                crate::emit_build_json(metadata(&dest, target)?);
             } else {
                 println!("{path}");
             }

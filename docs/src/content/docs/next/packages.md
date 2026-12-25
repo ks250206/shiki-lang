@@ -95,3 +95,43 @@ import geo_lib
 - `shiki remove numbers` はマニフェストの登録を削除し、`Removed numbers` と表示します。ライブラリのファイルは残ります。アプリ側の `import` と関数の呼び出しも忘れずに整理してください。
 
 無効なマニフェストや依存の循環は `SHK-I004` で報告されます。特定の版を共有する方法は [依存の固定とオフライン実行](../../guide/distribution/) を参照してください。
+
+## マニフェストの検証・最小 Shiki バージョン・`[lint]`・`[capabilities]`
+
+- **未知のセクション・キーの検証**: `shiki.toml` の未知のトップレベルセクション（例: `[dev-dependencies]`）や `[package]`・`[workspace]`・`[build]`・`[capabilities]`・`[permissions]`・`[lint]` 内の未知のキーは、マニフェストのパスとセクション・キー名を含む警告として標準エラーに出力されます（`--format json` 時は JSON 出力を汚さないよう抑制）。一方、`[dependencies]` エントリ内の未知のフィールドや競合するセレクタは [ADR 0098](https://github.com/ks250206/shiki-lang/blob/main/specification/0098-git-dependencies.md) に従い `SHK-I004` エラーとして拒否されます。
+- **最小 Shiki バージョン宣言（`[package].shiki`）**: `[package]` に `shiki = ">=0.11"` のような SemVer 条件を書くと、実行中の `shiki` CLI が条件を満たさない場合にパッケージ名・要求条件・現在の CLI バージョンを示してエラー（`SHK-I004`）で停止します。
+- **`[lint]` によるルール別重大度設定**: `[lint]` にルールコード（`SHK-W001`〜`SHK-W010`）またはルール名（`unused_parameter`、`formatting`、`unused_variable`、`unused_mut`、`unused_import`、`dead_function`、`unreachable_code`、`invalid_allow`、`unreachable_arm`、`lost_groups`）をキーとして `"allow"`（抑制）・`"warn"`（警告出力のみで終了コード 0）・`"deny"`（エラー出力で終了コード 1）を指定できます。
+- **`[capabilities]` / `[permissions]` は自己申告メタデータ専用**: マニフェスト内の `[capabilities]` や `[permissions]` は `shiki add` での確認用に表示される**自己申告のメタデータのみ**であり、**実行時権限を一切付与しません**。ファイル・ネットワーク・データベース・プロセスなどの実行時権限は、必ず `--policy`（[エフェクト・権限リファレンス](../../reference/effects/)）で明示的に許可してください。
+
+## ワークスペース一括実行（`[workspace]`）
+
+リポジトリルートの `shiki.toml` に `[workspace]` と `members` を記述すると、複数パッケージをまとめて検査・整形・テスト・ビルドできます。`[package]` を持たない仮想ワークスペースルートと、`[package]` を併記したハイブリッドルートの両方に対応します。
+
+```toml title="shiki.toml"
+[workspace]
+members = ["libs/core-lib", "apps/cli-app"]
+```
+
+```sh
+shiki fmt --workspace --check
+shiki check --workspace --locked --offline
+shiki lint --workspace --fix
+shiki test --workspace
+shiki doc --workspace --format json
+shiki build --workspace --target js
+
+# 特定メンバーのみ実行（複数指定・カンマ区切り可）
+shiki test -p core-lib
+shiki check -p core-lib -p cli-app
+shiki check --workspace -p core-lib       # --workspace と -p の併用時は指定メンバーに絞り込む
+shiki check --workspace ./path/to/ws      # DIRECTORY からワークスペースを探索する
+```
+
+- **対応コマンドと既定動作**: `fmt`・`check`・`lint`・`test`・`doc`・`build` の 6 コマンドが `--workspace` および `-p <member>` / `--package <member>` に対応します。仮想ワークスペースルートでパスを省略して実行すると、既定でワークスペース全体を実行します。非対応コマンドへの `--workspace` / `-p` 指定は終了コード 2 で拒否されます。
+- **フラグとパスの組み合わせ規則**:
+  - `--workspace -p a`（または `--workspace --package=a`）: ワークスペースモードで対象をメンバー `a` に絞り込みます。
+  - `--workspace DIRECTORY` / `-p a DIRECTORY`: `DIRECTORY`（およびその親ディレクトリ）からワークスペースルートを探索します。
+  - 明示的なファイルパスとの併用（例: `shiki check --workspace src/main.shiki`）は終了コード 2 で拒否されます。
+  - 複数メンバー選択時は単一ファイル出力オプション（`build` の `-o`、`test` の `--junit`・`--coverage-lcov`）を終了コード 2 で拒否します（`-p <member>` で 1 メンバーのみ選択した場合は利用可能です）。
+- **決定的な実行順序と厳格な検証**: メンバー間のパス依存を解析して依存先→依存元のトポロジカル順（同順位はパッケージ名・正規化相対パスの辞書順）で実行します。空の `members = []`（ハイブリッドルート含む）・ワークスペース外へのパス脱出（`..` やシンボリックリンク）・重複パス・パッケージ名衝突・ネストした `[workspace]`・直接および間接のメンバー間循環依存はエラーで拒否されます。
+- **メンバーごとの独立 `shiki.lock` とバージョンずれ警告**: 各メンバーはそれぞれ独立した `shiki.lock`（スキーマ 1）を保持し、`--locked`・`--offline` などのフラグは選択された全メンバーに伝播します。`--format json` 時は 6 コマンドすべてが標準出力に単一の有効な JSON ドキュメントを出力し、標準エラーを汚しません。複数メンバーが同じ外部依存（レジストリまたは Git）を異なるバージョン・コミット SHA の集合へ解決している場合は（既存の `shiki.lock` またはロック未作成メンバーの非永続解決を通じて）、標準エラー（`--format json` 時は `versionDrift` フィールド）に明確な警告を出力します。

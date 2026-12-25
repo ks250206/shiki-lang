@@ -13,16 +13,88 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
 <Steps>
 
-1. **Shiki CLI をインストールする**
+1. **Shiki CLI をインストールする（推奨: 公式インストーラー / `setup-shiki` / GitHub Releases）**
 
-   配布アーカイブを使う場合は [開発版 CLI を試す](../rc/) を参照してください。ソースからビルドする場合は Rust（安定版）・Git・C コンパイラ（Linux は GCC/Clang、macOS は Xcode CLT、Windows は MSVC）を用意して次を実行します。
+   タグ付き GitHub Releases（`v*.*.*`）では Linux x86-64（`x86_64-unknown-linux-gnu`）・Linux arm64（`aarch64-unknown-linux-gnu`）・macOS Apple Silicon（`aarch64-apple-darwin`）・Windows x64（`x86_64-pc-windows-msvc`）の 4 ターゲット向けバイナリを配布しています。ローリング開発版（GitHub Pages 一覧）の対象は 3 ターゲット（Linux x86-64・macOS arm64・Windows x64）であり、**Linux arm64（`aarch64-unknown-linux-gnu`）はタグ付き GitHub Releases（`v*.*.*`）で配布されます**。公式インストーラー（`install.sh` / `install.ps1`）は `sudo` や管理者権限を必要とせず、展開前に `SHA256SUMS.txt` で SHA-256 を必須検証したうえでユーザーローカルのディレクトリへアトミックに導入します。
+
+   <Tabs>
+     <TabItem label="Linux / macOS (install.sh)">
+       ```sh
+       # Linux (x86-64 / arm64) または macOS (Apple Silicon) の最新リリースを導入
+       # 既定: ~/.local/share/shiki + ~/.local/bin/shiki
+       curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
+
+       # 版の固定（vX.Y.Z を公開済みタグに置換）・インストール先指定・来歴証明検証（gh が必要）
+       curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- \
+         --version vX.Y.Z \
+         --dir "$HOME/.local/share/shiki" \
+         --verify-attestation
+       ```
+     </TabItem>
+     <TabItem label="Windows PowerShell (install.ps1)">
+       ```powershell
+       # 最新リリースを導入（既定: %LOCALAPPDATA%\Shiki\toolchain、ユーザー PATH を自動更新）
+       irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+
+       # 版の固定（vX.Y.Z を公開済みタグに置換）・PATH 変更なし・来歴証明検証（gh が必要）
+       $env:SHIKI_VERSION = "vX.Y.Z"
+       $env:SHIKI_NO_MODIFY_PATH = "1"
+       $env:SHIKI_VERIFY_ATTESTATION = "1"
+       irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+       ```
+     </TabItem>
+     <TabItem label="GitHub Actions (setup-shiki)">
+       外部リポジトリ（`shiki-ext` やアプリ/ライブラリのリポジトリ）の CI で 4 ターゲット（Linux x86-64 / arm64・macOS Apple Silicon・Windows x64）に Shiki CLI を導入するワークフロー例です（アクション参照 `@vX.Y.Z` と CLI の `version` は公開済みリリースタグに置換してください。最新版を追従する場合は `@main` と `version: latest` を指定します）。
+
+       ```yaml title=".github/workflows/ci.yml"
+       name: Shiki CI
+       on: [push, pull_request]
+       jobs:
+         test:
+           strategy:
+             matrix:
+               os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+           runs-on: ${{ matrix.os }}
+           steps:
+             - uses: actions/checkout@v4
+             - uses: ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z
+               with:
+                 version: vX.Y.Z
+                 verify-attestation: 'true'
+             - run: shiki fmt --check .
+             - run: shiki check
+             - run: shiki test
+       ```
+     </TabItem>
+     <TabItem label="Homebrew（tap 公開準備中）">
+       <Aside type="note" title="Homebrew tap 初期セットアップ準備中">
+         Homebrew からの導入は、メンテナーが `ks250206/homebrew-tap` リポジトリと `HOMEBREW_TAP_TOKEN` シークレットを用意し最初のタグ付きリリースを公開した後に利用可能になります。それまでは `install.sh` または [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) を使用してください（メンテナー向け設定手順は [開発版 CLI を試す](../rc/) を参照）。
+       </Aside>
+
+       ```sh
+       # ks250206/homebrew-tap 公開後に利用可能（macOS Apple Silicon / Linux x86-64・arm64）
+       brew install ks250206/tap/shiki
+
+       # 最新リリースへの更新
+       brew upgrade shiki
+       ```
+     </TabItem>
+     <TabItem label="手動ダウンロード">
+       [GitHub Releases](https://github.com/ks250206/shiki-lang/releases)（または [開発版 CLI を試す](../rc/)）から OS・アーキテクチャに合う配布 ZIP を入手し、SHA-256 と来歴証明（`gh attestation verify`）を検証して展開し、展開したディレクトリに PATH を通します。
+     </TabItem>
+   </Tabs>
+
+   導入後、次を実行して動作を確認してください。
 
    ```sh
-   git clone https://github.com/ks250206/shiki-lang.git
-   cd shiki-lang
-   cargo install --locked --path crates/shiki-cli
-   shiki --version
+   shiki --version --verbose
    ```
+
+   `stage2-embedded: true` および `primary-pipeline: stage2` が表示されることを確認してください。
+
+   <Aside type="caution" title="開発者向け: ソースからのビルド（Stage 0）">
+     コンパイラ開発のためにソースからビルドする場合のみ、安定版 Rust・Git・C コンパイラを用意して `cargo install --locked --path crates/shiki-cli` を実行できます。ただし `SHIKI_STAGE2_DIR` なしの `cargo install` は Stage 2 を埋め込まない **Stage 0 ビルド** となり、公式配布 CLI とは異なります（`shiki doctor` が警告を表示します）。通常利用では上記の配布アーカイブを使用してください。
+   </Aside>
 
 2. **外部ツールと対応機能を確認する（`shiki doctor`）**
 
@@ -31,7 +103,7 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
    shiki doctor --format json
    ```
 
-   `shiki doctor` は組み込み機能と、各ターゲットに必要な外部ツールの有無を一覧表示します。
+   `shiki doctor` は組み込み機能・Stage 2 埋め込み状態（Stage 0 ビルド時は警告）と、各ターゲットに必要な外部ツール（Wasmtime 51 以降・Node.js 24.2 以降など）の有無を一覧表示します。
 
    | ツール / ターゲット | 用途 | 導入例 |
    | :--- | :--- | :--- |
@@ -88,6 +160,8 @@ name = "my-app"
 version = "0.1.0"
 edition = "2026"
 license = "MIT"
+# 任意: 必要な Shiki ツールチェーンの最小バージョン（SemVer 条件）
+shiki = ">=0.9"
 
 [dependencies]
 # ローカルパス依存（エイリアスは識別子として有効な名前を使用）
@@ -96,7 +170,14 @@ mylib = { path = "../my-lib" }
 utils = { git = "github.com/owner/shiki-utils", tag = "v1.0.0" }
 # ハイフン付きパッケージをレジストリから導入する場合は alias = { package = "...", version = "..." }
 stats_extra = { package = "stats-extra", version = "^0.2" }
+
+[lint]
+# 任意: ルールごとの重大度（"allow" / "warn" / "deny"）
+unused_variable = "warn"
+SHK-W004 = "deny"
 ```
+
+> **注意（`[capabilities]` / `[permissions]`）**: `shiki.toml` の `[capabilities]` や `[permissions]` は `shiki add` 時に確認用として表示される**自己申告のメタデータ専用**であり、**実行時権限を一切付与しません**。実際のホストアクセス制御は常に `--policy` によってのみ強制されます。未知のセクションやキーは警告として通知されます。
 
 依存操作コマンド:
 
@@ -111,7 +192,13 @@ shiki lock --registry ./store
 shiki run --locked
 shiki run --offline
 shiki sbom --offline
+
+# 複数パッケージのワークスペース一括実行（[workspace] members = [...]）
+shiki check --workspace --locked --offline
+shiki test -p core-lib -p cli-app
 ```
+
+複数パッケージを管理する場合はルート `shiki.toml` に `[workspace]`（`members = ["libs/core-lib", "apps/cli-app"]`）を記述し、`fmt`・`check`・`lint`・`test`・`doc`・`build` で `--workspace` / `-p <member>` を利用できます。各メンバーは独立した `shiki.lock` を保持し、依存順の決定的な順序で実行され、メンバー間で外部依存のバージョンや Git コミットにずれがある場合は警告が表示されます（詳細: [ローカルパッケージ](../../next/packages/#ワークスペース一括実行workspace)）。
 
 ## モジュール構成と可視性（`pub` / `pub(pkg)` / 非公開）
 

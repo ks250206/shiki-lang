@@ -3,6 +3,8 @@
 
 #[path = "assist.rs"]
 mod assist;
+#[path = "cache.rs"]
+mod cache;
 #[path = "cli.rs"]
 mod cli;
 #[path = "cli_tools.rs"]
@@ -35,6 +37,8 @@ mod layouts;
 mod local_packages;
 #[path = "local_views.rs"]
 mod local_views;
+#[path = "manifest_lint_caps.rs"]
+mod manifest_lint_caps;
 #[path = "native_fastpath.rs"]
 mod native_fastpath;
 #[path = "notebook.rs"]
@@ -71,6 +75,8 @@ mod tooling;
 mod webformat_shiki;
 #[path = "wit_bindings.rs"]
 mod wit_bindings;
+#[path = "workspace_batch.rs"]
+mod workspace_batch;
 
 #[test]
 fn every_test_file_is_registered() {

@@ -8,7 +8,7 @@ Shiki は科学・工学・検証可能な計算のための、静的型付き�
 
 ## まず動かす
 
-[0.10.0 のダウンロードと SHA-256 の確認](https://ks250206.github.io/shiki-lang/guide/rc/)から Linux x86-64、Apple Silicon 搭載の macOS、Windows x64 向けの CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
+[0.10.0 のダウンロードと SHA-256・来歴証明の確認](https://ks250206.github.io/shiki-lang/guide/rc/)、またはタグ付きリリースの [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) から Linux x86-64・arm64（glibc 2.39 以降、Linux arm64 はタグ付き GitHub Releases で配布）、Apple Silicon 搭載の macOS、Windows x64 向けの Stage 2 組み込み済み CLI とサンプルを入手できます。[配布物の検査](specification/0014-release-candidate.md)と[セキュリティ方針](SECURITY.md)も参照してください。
 
 配布 ZIP と依存パッケージを手元に用意すれば、インターネット接続も Rust ツールチェーン（`rustc`、`cargo`、`rustup`）も不要です。Native・JIT（実行のみ）・WASI・WasmGC・JS をオフラインでビルド・実行できます。Native と WASI では拡張標準ライブラリと型付き Serde も利用できます。 Native のリンクには C ツールチェーンと OS の SDK、`shiki run --target wasm` には Wasmtime 51、JS と WasmGC の実行には Node.js 24 以上を用意してください。
 
@@ -18,16 +18,57 @@ fn main() effects { Console } {
 }
 ~~~
 
-ソースから試すには安定版 Rust、Cargo と C ツールチェーンを用意し、リポジトリのルートで次を実行します。
+公式インストーラーを使うと、`sudo` や管理者権限なしでユーザーローカルに Stage 2 組み込み済み CLI を導入できます（Linux x86-64 / arm64・macOS Apple Silicon・Windows x64 対応。Linux arm64 はタグ付き GitHub Releases 経由で配布されます。展開前に `SHA256SUMS.txt` で SHA-256 とアーカイブ内容を検証し、一時ディレクトリからアトミックに入れ替えます。既定の導入先は Linux/macOS が `~/.local/share/shiki`、Windows が `%LOCALAPPDATA%\Shiki\toolchain` です）。
+
+~~~sh
+# Linux (x86-64 / arm64) / macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh
+
+# 公開済みリリースタグ（vX.Y.Z を置換）の固定 + GitHub Artifact Attestation 検証（`gh` が必要）
+curl -fsSL https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.sh | sh -s -- --version vX.Y.Z --verify-attestation
+~~~
+
+> **Homebrew（tap 初期セットアップ準備中）:** メンテナーが `ks250206/homebrew-tap` リポジトリとシークレットを用意し最初のタグ付きリリースを公開すると、macOS（Apple Silicon）および Linux（x86-64 / arm64）で `brew install ks250206/tap/shiki` が利用可能になります。それまでは上記の `install.sh` または [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) を使用してください。
+
+~~~powershell
+# Windows (x64, PowerShell)
+irm https://raw.githubusercontent.com/ks250206/shiki-lang/main/install.ps1 | iex
+~~~
+
+GitHub Actions（Linux・macOS・Windows）では公式の `setup-shiki` コンポジットアクションを利用できます（アクション参照と導入する CLI の `version` はそれぞれ指定でき、`vX.Y.Z` を公開済みリリースタグに置換するか、`@main` と `version: latest` を使います）。
+
+~~~yaml
+- uses: ks250206/shiki-lang/.github/actions/setup-shiki@vX.Y.Z
+  with:
+    version: vX.Y.Z
+    verify-attestation: 'true'
+~~~
+
+導入後は、同梱サンプルをインストール先（既定: `~/.local/share/shiki`、Windows は `%LOCALAPPDATA%\Shiki\toolchain`、`SHIKI_INSTALL_DIR` で変更可）から直接実行できます。
+
+~~~sh
+shiki --version --verbose
+shiki doctor
+shiki run ~/.local/share/shiki/examples/hello.shiki
+shiki run ~/.local/share/shiki/examples/factorial.shiki
+shiki test ~/.local/share/shiki/examples/factorial.shiki
+~~~
+
+最初の例は `Hello, Shiki!`、次の例は `3628800` を表示します。最後の行は独立した `@test` 関数を実行します。
+
+### ソースからビルドする（開発者向け・Stage 0）
+
+> **注意:** `SHIKI_STAGE2_DIR` を指定せずに `cargo run` や `cargo install --locked --path crates/shiki-cli` でビルドしたバイナリは、Stage 2 コンパイラを埋め込まない **Stage 0 ビルド** であり、公式配布 CLI とは構成が異なります（`shiki doctor` が警告を表示します）。通常利用では [GitHub Releases](https://github.com/ks250206/shiki-lang/releases) の配布アーカイブを使用してください。
+
+コンパイラ開発やソースからの検証では、安定版 Rust、Cargo、C ツールチェーンを用意してリポジトリのルートで次を実行します。
 
 ~~~sh
 cargo run --locked -- run examples/hello.shiki
 cargo run --locked -- run examples/factorial.shiki
 cargo run --locked -- test examples/factorial.shiki
+# 開発者向け（Stage 0 のみ、Stage 2 未埋め込み）:
 cargo install --locked --path crates/shiki-cli
 ~~~
-
-最初の例は `Hello, Shiki!`、次の例は `3628800` を表示します。3行目は独立した `@test` 関数を実行します。
 
 ブラウザでも [電圧と電流から電力を求める](https://ks250206.github.io/shiki-lang/playground/?example=power)、[U8 と BF16 の精度を試す](https://ks250206.github.io/shiki-lang/playground/?example=precision)、[循環するグラフをたどる](https://ks250206.github.io/shiki-lang/playground/?example=cycles) の各例を実行できます。
 

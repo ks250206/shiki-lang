@@ -672,16 +672,16 @@ pub const DEPRECATED_WASM: &str = "--pipeline legacy is deprecated for --target 
 #[cfg(not(target_family = "wasm"))]
 pub fn warn_deprecated_wasm_legacy(json: bool) {
     if json {
-        eprintln!(
-            "{}",
-            json!({
-                "schemaVersion": 1,
-                "severity": "warning",
-                "code": "SHK-B007",
-                "message": DEPRECATED_WASM,
-                "suggestedFixes": [],
-            })
-        );
+        let val = json!({
+            "schemaVersion": 1,
+            "severity": "warning",
+            "code": "SHK-B007",
+            "message": DEPRECATED_WASM,
+            "suggestedFixes": [],
+        });
+        if !crate::json_capture::push_diagnostic(val.clone()) {
+            eprintln!("{val}");
+        }
     } else {
         eprintln!("warning[SHK-B007]: {DEPRECATED_WASM}");
     }

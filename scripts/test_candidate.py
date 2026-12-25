@@ -9,9 +9,9 @@ import zipfile
 from pathlib import Path
 from unittest.mock import call, patch
 
-from candidate import (CLI_BIN_ARGS, CLI_GPU_BRIDGE_PACKAGES, EXE, NATIVE_PROVIDER_PACKAGES, build,
-                       main, notices, pack, prepare_stage2, reuse_stage2, smoke, stage_prepared,
-                       stage_wasi, target_dependencies, unpack)
+from candidate import (CLI_BIN_ARGS, CLI_GPU_BRIDGE_PACKAGES, EXE, NATIVE_PROVIDER_PACKAGES, ROOT,
+                       SAMPLES, build, main, notices, pack, prepare_stage2, reuse_stage2, smoke,
+                       stage_prepared, stage_wasi, target_dependencies, unpack)
 
 
 class CandidateTest(unittest.TestCase):
@@ -120,7 +120,16 @@ class CandidateTest(unittest.TestCase):
             if command == "abi":
                 return json.dumps({"primaryPipeline": "stage2",
                                    "targets": {"native": "host"}, "compilerVersion": "1"})
-            return {"--version": "shiki 1", "doctor": '{"version":"1","primaryPipeline":"stage2"}',
+            if command == "--version" and args == ("--json",):
+                return json.dumps({
+                    "version": "1",
+                    "commit": "rev",
+                    "stage2Embedded": True,
+                    "primaryPipeline": "stage2",
+                    "target": "host",
+                })
+            return {"--version": "shiki 1",
+                    "doctor": '{"version":"1","primaryPipeline":"stage2","stage2Embedded":true,"warnings":[]}',
                     "--frontend": '{"primaryPipeline":"stage0"}', "compat": '{"compatible":true}',
                     "build": "shiki-core"}.get(command, "")
 
@@ -156,6 +165,10 @@ class CandidateTest(unittest.TestCase):
             unpack(self.zip, self.files, self.work)
         self.assertFalse((self.work / EXE).exists())
 
+    def test_quickstart_hello_example_is_packaged(self):
+        self.assertIn("examples/hello.shiki", SAMPLES)
+        self.assertTrue((ROOT / "examples/hello.shiki").is_file())
+
 
 class Stage2Test(unittest.TestCase):
     def setUp(self):
@@ -186,7 +199,7 @@ class Stage2Test(unittest.TestCase):
         prepare.assert_called_once()
         self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()},
                          {**self.native, "core.json": self.core.read_bytes(), "target": b"linux",
-                          "host": self.host.encode()})
+                          "host": self.host.encode(), "revision": b"revision"})
 
     @patch("sys.stderr")
     def test_reuse_flags_require_target(self, stderr):
@@ -203,14 +216,16 @@ class Stage2Test(unittest.TestCase):
 
     @patch("candidate.emit_stage2")
     def test_reuse_matching_target_without_building(self, emit):
-        for platform, host, label in (("linux", self.host, "linux"), ("darwin", "aarch64-apple-darwin", "macos"),
+        for platform, host, label in (("linux", self.host, "linux"),
+                                      ("linux", "aarch64-unknown-linux-gnu", "linux"),
+                                      ("darwin", "aarch64-apple-darwin", "macos"),
                                       ("win32", "x86_64-pc-windows-msvc", "msvc"),
                                       ("win32", "x86_64-pc-windows-gnu", "mingw")):
             with self.subTest(host=host), patch("sys.platform", platform):
                 (self.bundle / "target").write_bytes(label.encode())
                 (self.bundle / "host").write_bytes(host.encode())
-                output = reuse_stage2(self.bundle, self.root / label, self.target, host)
-                self.assertEqual(output, self.root / label / "stage2/artifacts")
+                output = reuse_stage2(self.bundle, self.root / f"{label}-{host}", self.target, host)
+                self.assertEqual(output, self.root / f"{label}-{host}" / "stage2/artifacts")
                 self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, self.native)
         emit.assert_not_called()
 
@@ -277,6 +292,20 @@ class Stage2Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "program.o"):
             reuse_stage2(self.bundle, self.root / "retry", self.target, self.host)
 
+    @patch("candidate.emit_stage2")
+    def test_reuse_stage2_rejects_missing_or_mismatched_revision(self, emit):
+        with self.assertRaisesRegex(ValueError, "missing or empty Stage 2 bundle revision"):
+            reuse_stage2(self.bundle, self.root / "missing", self.target, self.host, revision="expected-sha")
+        (self.bundle / "revision").write_text("stale-sha", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Stage 2 bundle revision mismatch"):
+            reuse_stage2(self.bundle, self.root / "stale", self.target, self.host, revision="expected-sha")
+        emit.assert_not_called()
+        (self.bundle / "revision").write_text("expected-sha", encoding="utf-8")
+        with patch("sys.platform", "linux"):
+            output = reuse_stage2(self.bundle, self.root / "ok", self.target, self.host, revision="expected-sha")
+        self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, self.native)
+        emit.assert_not_called()
+
 
 class WasiTest(unittest.TestCase):
     def setUp(self):
@@ -299,6 +328,7 @@ class WasiTest(unittest.TestCase):
         for name, data in self.modules.items():
             (self.bundle / name).write_bytes(data)
         (self.bundle / "wasi-packages.json").write_text(json.dumps([self.record]), encoding="utf-8")
+        (self.bundle / "revision").write_text("revision", encoding="utf-8")
 
     @patch("candidate.cargo_artifacts")
     @patch("candidate.run")
@@ -326,6 +356,7 @@ class WasiTest(unittest.TestCase):
         self.assertEqual(json.loads((self.bundle / "wasi-packages.json").read_bytes()), [self.record, runner])
         for name, data in self.modules.items():
             self.assertEqual((self.bundle / name).read_bytes(), data)
+        self.assertEqual((self.bundle / "revision").read_text(encoding="utf-8"), "revision")
 
     def prepare_checkout(self):
         (self.target / "release").mkdir(parents=True)
@@ -454,6 +485,7 @@ class WasiTest(unittest.TestCase):
             call(*CLI_GPU_BRIDGE_PACKAGES, "--lib"),
         ])
         self.assertEqual((prepared / "host").read_text(encoding="utf-8"), "host")
+        self.assertEqual((prepared / "revision").read_text(encoding="utf-8"), "revision")
         self.assertEqual((prepared / bridge_name).read_bytes(), b"bridge-so")
         self.assertEqual(json.loads((prepared / "native-packages.json").read_bytes()), [self.record])
 
@@ -538,6 +570,21 @@ class WasiTest(unittest.TestCase):
         (prepared / bridge_name).write_bytes(b"bridge")
         with self.assertRaisesRegex(ValueError, "native provider archive"):
             stage_prepared(prepared, self.root / "out", "host", {})
+        with self.assertRaisesRegex(ValueError, "missing or empty prepared bundle revision"):
+            stage_prepared(prepared, self.root / "out", "host", {}, revision="expected-sha")
+        (prepared / "revision").write_text("other-sha", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "prepared bundle revision mismatch"):
+            stage_prepared(prepared, self.root / "out", "host", {}, revision="expected-sha")
+
+    def test_stage_wasi_rejects_missing_or_mismatched_revision(self):
+        self.write_bundle()
+        (self.bundle / "revision").unlink()
+        with self.assertRaisesRegex(ValueError, "missing or empty WASI bundle revision"):
+            stage_wasi(self.bundle, self.release, {}, revision="expected-sha")
+        (self.bundle / "revision").write_text("other-sha", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "WASI bundle revision mismatch"):
+            stage_wasi(self.bundle, self.release, {}, revision="expected-sha")
+        self.assertFalse(self.release.exists())
 
     def test_rejects_incomplete_or_unmatched_bundle_before_staging(self):
         self.write_bundle()

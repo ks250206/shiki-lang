@@ -1,0 +1,841 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify all 4 native target release artifacts without publishing a GitHub Release
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      tag: ${{ steps.tag.outputs.tag }}
+      should_publish: ${{ steps.tag.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - id: tag
+        name: Validate release tag and workspace version
+        env:
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_EVENT: ${{ github.event_name }}
+        run: python3 -B scripts/release_tag.py check --ref "$RELEASE_REF" --event "$RELEASE_EVENT" --github-output "$GITHUB_OUTPUT"
+      - name: Run release guardrail checks
+        run: |
+          python3 -B scripts/test_version_sync.py
+          python3 -B scripts/test_candidate.py
+          python3 -B scripts/test_cleanroom_e2e.py
+          python3 -B scripts/test_ci_workflow.py
+          python3 -B scripts/test_installers.py
+          python3 -B scripts/test_homebrew_formula.py
+          python3 scripts/check_stage0_freeze.py
+
+  wasi-artifacts:
+    needs: [verify-tag]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-wasip1
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-wasi
+          cache-bin: false
+          save-if: false
+      - run: python3 scripts/candidate.py --export-wasi-dir dist/wasi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-wasi-artifacts
+          path: dist/wasi/*
+          retention-days: 1
+          if-no-files-found: error
+
+  selfhost-bootstrap:
+    needs: [verify-tag]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-release
+          cache-bin: false
+          save-if: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - run: |
+          ulimit -s 65536 || true
+          python3 scripts/selfhost_bootstrap.py --release --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro --keep-stage2-artifacts dist/stage2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-stage2-artifacts
+          path: dist/stage2
+          retention-days: 1
+          if-no-files-found: error
+
+  editor:
+    needs: [verify-tag]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+      - run: npm ci
+      - run: npm run test:unit
+      - run: npm run package
+      - run: git diff --exit-code -- syntaxes
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-vscode
+          path: editors/vscode/shiki-lang.vsix
+          retention-days: 1
+          if-no-files-found: error
+
+  build-linux:
+    needs: [verify-tag, wasi-artifacts, selfhost-bootstrap]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal --component rust-docs
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-release
+          cache-bin: false
+          save-if: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-wasi-artifacts
+          path: dist/wasi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-stage2-artifacts
+          path: dist/stage2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/install-wasmtime
+      - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python3 scripts/candidate.py --target x86_64-unknown-linux-gnu --wasi-dir dist/wasi --stage2-dir dist/stage2
+      - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
+      - name: Verify Linux release ZIP offline in empty network namespace
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            env PATH="$PATH" SHIKI_REQUIRE_GPU=1 SHIKI_OFFLINE_VERIFY=1 /usr/bin/python3 scripts/cleanroom_e2e.py \
+            --zip target/candidate/shiki-*.zip \
+            --target x86_64-unknown-linux-gnu \
+            --revision "$RELEASE_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-cli-x86_64-unknown-linux-gnu
+          path: target/candidate
+          retention-days: 1
+          if-no-files-found: error
+
+  # Verify the Linux release ZIP on the minimum supported glibc baseline (Ubuntu 24.04 / glibc 2.39)
+  # inside a clean container without Rust/Cargo: CLI startup, metadata, and Native AOT link smoke test.
+  verify-linux-glibc:
+    needs: [verify-tag, build-linux]
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-cli-x86_64-unknown-linux-gnu
+          path: dist/linux
+      - name: Verify minimum glibc compatibility, CLI startup, and Native AOT link
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-tag.outputs.version }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends unzip gcc libc6-dev binutils python3
+          ldd --version | head -n 1
+          command -v rustc && exit 1 || true
+          command -v cargo && exit 1 || true
+
+          work="$(mktemp -d /tmp/shiki-glibc.XXXXXX)"
+          trap 'rm -rf "$work"' EXIT
+          unzip -q dist/linux/shiki-*.zip -d "$work"
+          cli="$(find "$work" -maxdepth 2 -type f -name shiki)"
+          test -x "$cli"
+
+          python3 - "$cli" "$EXPECTED_VERSION" "$EXPECTED_SHA" <<'PY'
+          import json, re, subprocess, sys
+
+          cli, version, sha = sys.argv[1:4]
+          syms = subprocess.check_output(["readelf", "--version-info", "-W", cli], text=True)
+          versions = [tuple(map(int, m.split("."))) for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", syms)]
+          assert versions, "no GLIBC symbol versions found"
+          max_glibc = max(versions)
+          print("max required GLIBC:", ".".join(map(str, max_glibc)))
+          assert max_glibc <= (2, 39), f"requires glibc > 2.39: {max_glibc}"
+
+          plain = subprocess.check_output([cli, "--version"], text=True)
+          assert plain == f"shiki {version}\n", plain
+
+          verbose = subprocess.check_output([cli, "--version", "--verbose"], text=True)
+          assert f"commit: {sha}\n" in verbose, verbose
+          assert "stage2-embedded: true\n" in verbose, verbose
+          assert "primary-pipeline: stage2\n" in verbose, verbose
+
+          meta = json.loads(subprocess.check_output([cli, "--version", "--json"], text=True))
+          assert meta["version"] == version, meta
+          assert meta["commit"] == sha, meta
+          assert meta["target"] == "x86_64-unknown-linux-gnu", meta
+          assert meta["stage2Embedded"] is True, meta
+          assert meta["primaryPipeline"] == "stage2", meta
+
+          doctor = json.loads(subprocess.check_output([cli, "doctor", "--format=json"], text=True))
+          assert doctor["stage2Embedded"] is True, doctor
+          assert doctor["primaryPipeline"] == "stage2", doctor
+          assert not doctor.get("warnings"), doctor
+          PY
+
+          cat <<'EOF' > "$work/smoke.shiki"
+          fn main() effects { Console } {
+            println("glibc-aot-ok")
+          }
+          EOF
+          "$cli" build "$work/smoke.shiki" --target native -o "$work/smoke-bin"
+          out="$("$work/smoke-bin")"
+          test "$out" = "glibc-aot-ok"
+
+  build-linux-arm64:
+    needs: [verify-tag, wasi-artifacts, selfhost-bootstrap]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal --component rust-docs
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-arm64-release
+          cache-bin: false
+          save-if: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-wasi-artifacts
+          path: dist/wasi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-stage2-artifacts
+          path: dist/stage2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/install-wasmtime
+      - run: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 python3 scripts/candidate.py --target aarch64-unknown-linux-gnu --wasi-dir dist/wasi --stage2-dir dist/stage2
+      - run: sudo apt-get update -qq && sudo apt-get install -y mesa-vulkan-drivers
+      - name: Verify Linux arm64 release ZIP offline in empty network namespace
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            env PATH="$PATH" SHIKI_REQUIRE_GPU=1 SHIKI_OFFLINE_VERIFY=1 /usr/bin/python3 scripts/cleanroom_e2e.py \
+            --zip target/candidate/shiki-*.zip \
+            --target aarch64-unknown-linux-gnu \
+            --revision "$RELEASE_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-cli-aarch64-unknown-linux-gnu
+          path: target/candidate
+          retention-days: 1
+          if-no-files-found: error
+
+  # Verify the Linux arm64 release ZIP on the minimum supported glibc baseline (Ubuntu 24.04 / glibc 2.39)
+  # inside a clean container without Rust/Cargo: CLI startup, metadata, and Native AOT link smoke test.
+  verify-linux-arm64-glibc:
+    needs: [verify-tag, build-linux-arm64]
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ubuntu:24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-cli-aarch64-unknown-linux-gnu
+          path: dist/linux-arm64
+      - name: Verify minimum glibc compatibility, CLI startup, and Native AOT link (arm64)
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-tag.outputs.version }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends unzip gcc libc6-dev binutils python3
+          ldd --version | head -n 1
+          command -v rustc && exit 1 || true
+          command -v cargo && exit 1 || true
+
+          work="$(mktemp -d /tmp/shiki-glibc-arm64.XXXXXX)"
+          trap 'rm -rf "$work"' EXIT
+          unzip -q dist/linux-arm64/shiki-*.zip -d "$work"
+          cli="$(find "$work" -maxdepth 2 -type f -name shiki)"
+          test -x "$cli"
+
+          python3 - "$cli" "$EXPECTED_VERSION" "$EXPECTED_SHA" <<'PY'
+          import json, re, subprocess, sys
+
+          cli, version, sha = sys.argv[1:4]
+          syms = subprocess.check_output(["readelf", "--version-info", "-W", cli], text=True)
+          versions = [tuple(map(int, m.split("."))) for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", syms)]
+          assert versions, "no GLIBC symbol versions found"
+          max_glibc = max(versions)
+          print("max required GLIBC:", ".".join(map(str, max_glibc)))
+          assert max_glibc <= (2, 39), f"requires glibc > 2.39: {max_glibc}"
+
+          plain = subprocess.check_output([cli, "--version"], text=True)
+          assert plain == f"shiki {version}\n", plain
+
+          verbose = subprocess.check_output([cli, "--version", "--verbose"], text=True)
+          assert f"commit: {sha}\n" in verbose, verbose
+          assert "stage2-embedded: true\n" in verbose, verbose
+          assert "primary-pipeline: stage2\n" in verbose, verbose
+
+          meta = json.loads(subprocess.check_output([cli, "--version", "--json"], text=True))
+          assert meta["version"] == version, meta
+          assert meta["commit"] == sha, meta
+          assert meta["target"] == "aarch64-unknown-linux-gnu", meta
+          assert meta["stage2Embedded"] is True, meta
+          assert meta["primaryPipeline"] == "stage2", meta
+
+          doctor = json.loads(subprocess.check_output([cli, "doctor", "--format=json"], text=True))
+          assert doctor["stage2Embedded"] is True, doctor
+          assert doctor["primaryPipeline"] == "stage2", doctor
+          assert not doctor.get("warnings"), doctor
+          PY
+
+          cat <<'EOF' > "$work/smoke.shiki"
+          fn main() effects { Console } {
+            println("glibc-arm64-aot-ok")
+          }
+          EOF
+          "$cli" build "$work/smoke.shiki" --target native -o "$work/smoke-bin"
+          out="$("$work/smoke-bin")"
+          test "$out" = "glibc-arm64-aot-ok"
+
+  build-macos:
+    needs: [verify-tag, wasi-artifacts, selfhost-bootstrap]
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: mac-release
+          cache-bin: false
+          save-if: false
+      - run: rustup component add rust-docs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-wasi-artifacts
+          path: dist/wasi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-stage2-artifacts
+          path: dist/stage2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/install-wasmtime
+      - run: python3 scripts/candidate.py --target aarch64-apple-darwin --wasi-dir dist/wasi --stage2-dir dist/stage2
+      - name: Verify macOS release ZIP offline under sandbox-exec
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+          SHIKI_OFFLINE_VERIFY: '1'
+        run: |
+          sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+            python3 scripts/cleanroom_e2e.py \
+            --zip target/candidate/shiki-*.zip \
+            --target aarch64-apple-darwin \
+            --revision "$RELEASE_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-cli-aarch64-apple-darwin
+          path: target/candidate
+          retention-days: 1
+          if-no-files-found: error
+
+  prepare-windows:
+    needs: [verify-tag]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: win-release
+          cache-bin: false
+          save-if: false
+      - run: python scripts/candidate.py --prepare --target x86_64-pc-windows-msvc --output dist/prepared
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-prepared-x86_64-pc-windows-msvc
+          path: dist/prepared
+          retention-days: 1
+          if-no-files-found: error
+
+  build-windows:
+    needs: [verify-tag, wasi-artifacts, selfhost-bootstrap, prepare-windows]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 256
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: win-release
+          cache-bin: false
+          save-if: false
+      - run: rustup component add rust-docs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-wasi-artifacts
+          path: dist/wasi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-stage2-artifacts
+          path: dist/stage2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-prepared-x86_64-pc-windows-msvc
+          path: dist/prepared
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/install-wasmtime
+      - run: python scripts/candidate.py --target x86_64-pc-windows-msvc --wasi-dir dist/wasi --stage2-dir dist/stage2 --prepared-dir dist/prepared
+      - name: Verify Windows release ZIP offline without Rust or outbound network
+        shell: pwsh
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+          SHIKI_OFFLINE_VERIFY: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = (Get-Item target\candidate\shiki-*.zip).FullName
+          $work = Join-Path $env:RUNNER_TEMP "shiki-win-cleanroom-$env:GITHUB_RUN_ID"
+          if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+          New-Item -ItemType Directory -Path $work | Out-Null
+
+          $runnerProgs = @(
+            Get-Process -ErrorAction SilentlyContinue |
+              Where-Object {
+                $_.ProcessName -in @('Runner.Worker', 'Runner.Listener', 'Runner.PluginHost') -and $_.Path
+              } |
+              Select-Object -ExpandProperty Path -Unique
+          )
+          if ($runnerProgs.Count -eq 0) {
+            throw "Could not locate GitHub Actions Runner agent binaries for firewall allowlist"
+          }
+
+          $savedProfiles = @(
+            Get-NetFirewallProfile -Name Domain,Public,Private | ForEach-Object {
+              [PSCustomObject]@{
+                Name = $_.Name
+                Enabled = $_.Enabled
+                DefaultOutboundAction = $_.DefaultOutboundAction
+              }
+            }
+          )
+          $rulePrefix = "ShikiCleanroomOffline-$env:GITHUB_RUN_ID"
+          try {
+            New-NetFirewallRule `
+              -DisplayName "$rulePrefix-Loopback" `
+              -Direction Outbound `
+              -Action Allow `
+              -RemoteAddress @('127.0.0.0/8', '::1') `
+              -Profile Any | Out-Null
+
+            $idx = 0
+            foreach ($prog in $runnerProgs) {
+              $idx += 1
+              New-NetFirewallRule `
+                -DisplayName "$rulePrefix-Runner-$idx" `
+                -Direction Outbound `
+                -Action Allow `
+                -Program $prog `
+                -Profile Any | Out-Null
+            }
+
+            Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True -DefaultOutboundAction Block
+            python scripts/cleanroom_e2e.py --zip $zip --target x86_64-pc-windows-msvc --revision $env:RELEASE_SHA --work-dir $work
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            foreach ($p in $savedProfiles) {
+              Set-NetFirewallProfile `
+                -Name $p.Name `
+                -Enabled $p.Enabled `
+                -DefaultOutboundAction $p.DefaultOutboundAction `
+                -ErrorAction SilentlyContinue
+            }
+            Get-NetFirewallRule -DisplayName "$rulePrefix-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+            Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-cli-x86_64-pc-windows-msvc
+          path: target/candidate
+          retention-days: 1
+          if-no-files-found: error
+
+  # Read-only staging job: runs on both tag pushes and workflow_dispatch dry-runs
+  # ONLY after all 4 native target builds, cleanroom checks, Linux glibc checks, and VSIX succeed.
+  stage:
+    needs:
+      - verify-tag
+      - editor
+      - build-linux
+      - verify-linux-glibc
+      - build-linux-arm64
+      - verify-linux-arm64-glibc
+      - build-macos
+      - build-windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-cli-*
+          merge-multiple: true
+          path: dist/candidates
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-vscode
+          path: dist/vscode
+      - name: Verify and stage all 4 native archives, VSIX, and SHA256SUMS.txt
+        env:
+          RELEASE_VERSION: ${{ needs.verify-tag.outputs.version }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          python3 -B scripts/release_tag.py stage \
+            --candidates-dir dist/candidates \
+            --vsix dist/vscode/shiki-lang.vsix \
+            --output-dir dist/release \
+            --version "$RELEASE_VERSION" \
+            --revision "$RELEASE_SHA"
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+      - name: Generate and syntax-check Homebrew formula
+        env:
+          RELEASE_TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          python3 -B scripts/homebrew_formula.py \
+            --tag "$RELEASE_TAG" \
+            --checksums dist/release/SHA256SUMS.txt \
+            --output dist/homebrew/Formula/shiki.rb
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist/homebrew/Formula/shiki.rb
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-staged-bundle
+          path: dist/release
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-homebrew-formula
+          path: dist/homebrew
+          retention-days: 1
+          if-no-files-found: error
+
+  # Privileged publish job: runs ONLY on protected v*.*.* tag pushes (never workflow_dispatch)
+  # after read-only staging and all 4 native target + glibc + VSIX verifications have succeeded.
+  publish:
+    needs:
+      - verify-tag
+      - editor
+      - build-linux
+      - verify-linux-glibc
+      - build-linux-arm64
+      - verify-linux-arm64-glibc
+      - build-macos
+      - build-windows
+      - stage
+    if: >-
+      github.event_name == 'push'
+      && startsWith(github.ref, 'refs/tags/v')
+      && github.ref_protected == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ needs.verify-tag.outputs.tag }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-staged-bundle
+          path: dist/release
+      - name: Re-verify staged checksums and remote tag commit identity
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+          peeled="$(git ls-remote origin "refs/tags/${TAG}^{}" | awk '{print $1}')"
+          direct="$(git ls-remote origin "refs/tags/${TAG}" | awk '{print $1}')"
+          resolved="${peeled:-$direct}"
+          if [[ -z "$resolved" || "$resolved" != "$EXPECTED_SHA" ]]; then
+            echo "Remote tag refs/tags/${TAG} resolved to '${resolved:-<missing>}', expected '${EXPECTED_SHA}'" >&2
+            exit 1
+          fi
+      - name: Attest build provenance for release archives and VSIX
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/release/shiki-*.zip
+            dist/release/shiki-lang.vsix
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/release/* \
+            --verify-tag \
+            --title "Shiki $TAG" \
+            --generate-notes
+
+  # Opt-in, secret-gated minimal-privilege Homebrew tap update job.
+  # Runs ONLY after `publish` succeeds on a protected v*.*.* tag push.
+  # Serialized across all tags via job-level concurrency and guarded against SemVer downgrades.
+  publish-homebrew:
+    needs: [publish]
+    if: >-
+      github.event_name == 'push'
+      && startsWith(github.ref, 'refs/tags/v')
+      && github.ref_protected == true
+    concurrency:
+      group: publish-homebrew-tap
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-staged-bundle
+          path: dist/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-homebrew-formula
+          path: dist/homebrew
+      - name: Update Homebrew tap Formula/shiki.rb
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'ks250206/homebrew-tap' }}
+          RELEASE_TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update for ${RELEASE_TAG}."
+            exit 0
+          fi
+
+          if [[ ! "$HOMEBREW_TAP_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "Invalid HOMEBREW_TAP_REPO: '$HOMEBREW_TAP_REPO'" >&2
+            exit 1
+          fi
+          tap_owner="${HOMEBREW_TAP_REPO%%/*}"
+          tap_name="${HOMEBREW_TAP_REPO#*/}"
+          if [[ "$tap_owner" == "." || "$tap_owner" == ".." || "$tap_name" == "." || "$tap_name" == ".." ]]; then
+            echo "Invalid HOMEBREW_TAP_REPO: '$HOMEBREW_TAP_REPO'" >&2
+            exit 1
+          fi
+
+          python3 -B scripts/homebrew_formula.py \
+            --tag "$RELEASE_TAG" \
+            --checksums dist/release/SHA256SUMS.txt \
+            --check dist/homebrew/Formula/shiki.rb
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist/homebrew/Formula/shiki.rb
+          fi
+
+          work="$(mktemp -d "${RUNNER_TEMP}/homebrew-tap.XXXXXX")"
+          askpass="$(mktemp "${RUNNER_TEMP}/git-askpass.XXXXXX")"
+          trap 'rm -rf "$work" "$askpass"' EXIT
+          chmod 700 "$askpass"
+          cat <<'EOF' > "$askpass"
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *Password*) printf '%s\n' "$HOMEBREW_TAP_TOKEN" ;;
+          esac
+          EOF
+
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_ASKPASS="$askpass"
+          git clone --depth 1 "https://github.com/${HOMEBREW_TAP_REPO}.git" "$work/tap"
+          update_status="$(python3 -B scripts/homebrew_formula.py \
+            --tag "$RELEASE_TAG" \
+            --checksums dist/release/SHA256SUMS.txt \
+            --update-existing "$work/tap/Formula/shiki.rb")"
+          case "$update_status" in
+            skipped_*)
+              echo "::notice::Homebrew tap update skipped (${HOMEBREW_TAP_REPO}): ${update_status}"
+              exit 0
+              ;;
+            updated:*)
+              echo "Homebrew tap formula update: ${update_status}"
+              ;;
+            *)
+              echo "Unexpected homebrew_formula.py --update-existing output: ${update_status}" >&2
+              exit 1
+              ;;
+          esac
+
+          cd "$work/tap"
+          if git diff --quiet -- Formula/shiki.rb && [[ -z "$(git ls-files --others --exclude-standard -- Formula/shiki.rb)" ]]; then
+            echo "::notice::Formula/shiki.rb in ${HOMEBREW_TAP_REPO} is already up to date for ${RELEASE_TAG}."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/shiki.rb
+          git commit -m "shiki ${RELEASE_TAG}"
+          git push origin HEAD
+
+  # Minimal-privilege extension registry publish job: runs ONLY after the
+  # protected-tag GitHub Release succeeds. Inherits top-level `contents: read`
+  # permissions (no repo-write, id-token, or attestation permissions).
+  # Each registry is opt-in via VSCE_PAT / OVSX_PAT and skips cleanly with a
+  # notice when its secret is not configured.
+  publish-extension:
+    needs:
+      - publish
+    if: >-
+      github.event_name == 'push'
+      && startsWith(github.ref, 'refs/tags/v')
+      && github.ref_protected == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-staged-bundle
+          path: dist/release
+      - name: Re-verify staged VSIX checksum
+        run: |
+          set -euo pipefail
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+      - name: Install lockfile-pinned publishing CLIs without credentials
+        working-directory: editors/vscode
+        run: npm ci --ignore-scripts
+      - name: Publish VSIX to Visual Studio Marketplace
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${VSCE_PAT:-}" ]]; then
+            echo "::notice::VSCE_PAT is not configured; skipping Visual Studio Marketplace publish."
+            exit 0
+          fi
+          editors/vscode/node_modules/.bin/vsce publish \
+            --packagePath dist/release/shiki-lang.vsix \
+            --skip-duplicate
+      - name: Publish VSIX to Open VSX Registry
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${OVSX_PAT:-}" ]]; then
+            echo "::notice::OVSX_PAT is not configured; skipping Open VSX Registry publish."
+            exit 0
+          fi
+          editors/vscode/node_modules/.bin/ovsx publish \
+            --packagePath dist/release/shiki-lang.vsix \
+            --skip-duplicate

@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
 import zipfile
@@ -101,13 +102,14 @@ def environment(work):
     return env
 
 
-def unpack(path, work, target):
+def unpack(path, work, target, revision=None):
     version = json.loads((ROOT / "capabilities.json").read_bytes())["version"]
     with zipfile.ZipFile(path) as archive:
         prefix = path.stem + "/"
         manifest = json.loads(archive.read(prefix + "manifest.json"))
         require(manifest["version"] == version, "wrong release")
         require(not target or manifest["target"] == target, "wrong target")
+        require(not revision or manifest.get("revision") == revision, "wrong revision")
         files = manifest["files"]
         require(sorted(archive.namelist()) == sorted(prefix + f for f in [*files, "manifest.json"]),
                 "unexpected ZIP contents")
@@ -282,7 +284,43 @@ def verify_gpu(work, cli, env):
         print("GPU native: adapter unavailable, verified SHK-B002", flush=True)
 
 
-def exercise(work, cli, version):
+def verify_offline_isolation(env, node, work=None):
+    """When SHIKI_OFFLINE_VERIFY=1, assert outbound non-loopback TCP fails for Python, Node, and dynamic binaries."""
+    if os.environ.get("SHIKI_OFFLINE_VERIFY") != "1":
+        return
+    try:
+        sock = socket.create_connection(("1.1.1.1", 443), timeout=2.0)
+    except OSError:
+        pass
+    else:
+        sock.close()
+        raise ValueError("offline isolation breach: Python opened an outbound connection to 1.1.1.1:443")
+
+    probe = (
+        "const net = require('node:net');"
+        "const s = net.connect({host:'1.1.1.1', port:443});"
+        "const t = setTimeout(() => { s.destroy(); process.exit(2); }, 2000);"
+        "s.on('connect', () => { clearTimeout(t); s.destroy(); process.exit(0); });"
+        "s.on('error', () => { clearTimeout(t); process.exit(3); });"
+    )
+    result = subprocess.run([node, "-e", probe], env=env, capture_output=True, timeout=10)
+    require(result.returncode != 0, "offline isolation breach: Node opened an outbound connection to 1.1.1.1:443")
+
+    if work is not None:
+        dynamic_probe = Path(work) / ("dynamic-offline-probe.exe" if WINDOWS else "dynamic-offline-probe")
+        shutil.copy2(Path(node).resolve(), dynamic_probe)
+        try:
+            dynamic_probe.chmod(0o755)
+            dyn_result = subprocess.run([dynamic_probe, "-e", probe], env=env, capture_output=True, timeout=10)
+            require(
+                dyn_result.returncode != 0,
+                "offline isolation breach: dynamically created executable opened an outbound connection to 1.1.1.1:443",
+            )
+        finally:
+            dynamic_probe.unlink(missing_ok=True)
+
+
+def exercise(work, cli, version, revision=None):
     env = environment(work)
 
     def run(*args, stdin=b"", fails=False):
@@ -300,6 +338,34 @@ def exercise(work, cli, version):
     manifest = json.loads((cli.parent / "manifest.json").read_bytes())
     require(abi["primaryPipeline"] == "stage2" and abi["targets"]["native"] == manifest["target"],
             "wrong embedded compiler")
+    expected_revision = revision or manifest.get("revision")
+    version_meta = json.loads(run(cli, "--version", "--json").stdout)
+    require(
+        version_meta["version"] == version
+        and version_meta["stage2Embedded"] is True
+        and version_meta["primaryPipeline"] == "stage2"
+        and version_meta["target"] == manifest["target"]
+        and (not expected_revision or version_meta["commit"] == expected_revision),
+        f"wrong version metadata: {version_meta}",
+    )
+    verbose_text = run(cli, "--version", "--verbose").stdout.decode().replace("\r\n", "\n")
+    require(
+        verbose_text.startswith(f"shiki {version}\n")
+        and "stage2-embedded: true\n" in verbose_text
+        and "primary-pipeline: stage2\n" in verbose_text,
+        f"wrong verbose version: {verbose_text!r}",
+    )
+    doctor = json.loads(run(cli, "doctor", "--format=json").stdout)
+    require(
+        doctor["version"] == version
+        and doctor["stage2Embedded"] is True
+        and doctor["primaryPipeline"] == "stage2"
+        and not doctor.get("warnings"),
+        f"unexpected doctor output: {doctor}",
+    )
+    wasmtime_row = next((t for t in doctor["environment"] if t["name"] == "wasmtime"), None)
+    require(wasmtime_row is not None and wasmtime_row["status"] == "found",
+            f"expected Wasmtime >= 51 in cleanroom: {wasmtime_row}")
     inventory = json.loads((cli.parent / "dependencies.json").read_bytes())
     notices = (cli.parent / "THIRD-PARTY.txt").read_text(encoding="utf-8")
     for name in ("providers", "host_providers", "gpu"):
@@ -338,6 +404,8 @@ def exercise(work, cli, version):
     node = shutil.which("node", path=env["PATH"])
     wasmtime = shutil.which("wasmtime", path=env["PATH"])
     require(node and wasmtime, "Node 24+ and Wasmtime are required for shiki run")
+    verify_offline_isolation(env, node, work)
+    expect("Hello, Shiki!\n", cli, "run", cli.parent / "examples/hello.shiki")
     expect("42\n", cli, "run", sample, "--target", "jit")
     policy = work / "policy.json"
     policy.write_text(json.dumps(dict(read_root=".", environment=["SHIKI_MODE"], clock=True)), encoding="utf-8")
@@ -397,14 +465,24 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--zip", type=Path, required=True)
     parser.add_argument("--target")
+    parser.add_argument("--revision", help="require manifest.json and CLI commit to match this SHA")
+    parser.add_argument("--work-dir", type=Path,
+                        help="optional pre-created empty cleanroom directory outside the checkout")
     args = parser.parse_args()
-    base = Path(tempfile.gettempdir()).resolve()
-    if base.is_relative_to(ROOT):
-        base = ROOT.parent
-    with tempfile.TemporaryDirectory(prefix="shiki offline ", dir=base, ignore_cleanup_errors=True) as tmp:
-        work = Path(tmp).resolve()
+    if args.work_dir:
+        work = args.work_dir.resolve()
         require(not work.is_relative_to(ROOT), "temporary directory inside checkout")
-        exercise(work, *unpack(args.zip, work, args.target))
+        work.mkdir(parents=True, exist_ok=True)
+        require(not any(work.iterdir()), f"cleanroom work directory is not empty: {work}")
+        exercise(work, *unpack(args.zip, work, args.target, args.revision), revision=args.revision)
+    else:
+        base = Path(tempfile.gettempdir()).resolve()
+        if base.is_relative_to(ROOT):
+            base = ROOT.parent
+        with tempfile.TemporaryDirectory(prefix="shiki offline ", dir=base, ignore_cleanup_errors=True) as tmp:
+            work = Path(tmp).resolve()
+            require(not work.is_relative_to(ROOT), "temporary directory inside checkout")
+            exercise(work, *unpack(args.zip, work, args.target, args.revision), revision=args.revision)
     print("Cleanroom passed")
 
 

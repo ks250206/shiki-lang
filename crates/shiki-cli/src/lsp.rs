@@ -43,6 +43,7 @@ type Sources = Vec<(String, String)>;
 struct Loaded {
     files: Sources,
     report: crate::LoadReport,
+    lint: package::LintConfig,
 }
 
 impl Loaded {
@@ -252,7 +253,7 @@ impl Server {
         }
         for dir in entry.ancestors().skip(1) {
             if dir.join("shiki.toml").is_file() && entry.starts_with(dir.join("src")) {
-                let mut project = package::open(Some(dir))?;
+                let mut project = package::open_readonly(Some(dir))?;
                 project.entry = entry.to_owned();
                 return Ok(project);
             }
@@ -265,7 +266,11 @@ impl Server {
     /// Load `source` as the text of `entry`. Replaces what `loaded` holds.
     fn program_source(&self, entry: &Path, source: &str, loaded: &mut Loaded) -> Fallible<Program> {
         *loaded = Loaded::default();
-        let Loaded { files, report } = loaded;
+        let Loaded {
+            files,
+            report,
+            lint,
+        } = loaded;
         files.push((uri(entry), source.to_owned()));
         let project = self.project(entry).map_err(|e| {
             Diagnostic::new(
@@ -274,6 +279,7 @@ impl Server {
                 format!("{}: {}", e.file.display(), e.message),
             )
         })?;
+        *lint = project.lint.clone();
         let result = crate::load_snapshot(
             &project,
             files,
@@ -308,12 +314,17 @@ impl Server {
             messages.entry(uri(path)).or_default();
             let mut loaded = Loaded::default();
             let result = self.program(path, &mut loaded);
-            let Loaded { mut files, report } = loaded;
+            let Loaded {
+                mut files,
+                report,
+                lint: lint_config,
+            } = loaded;
+            let lint_key = format!("{:?}", lint_config.rules);
             let key = if result.is_ok()
                 && report.bindings.is_empty()
                 && !shiki_compiler::incremental::disabled()
             {
-                let mut fields = vec!["editor"];
+                let mut fields = vec!["editor", lint_key.as_str()];
                 for (name, source) in &report.original {
                     fields.extend([name.as_str(), source.as_str()]);
                 }
@@ -339,9 +350,17 @@ impl Server {
                 let start = list.len();
                 let lines = Positions::new(&doc.text);
                 for mut f in crate::development::findings(&files[0].1, program, &checked) {
-                    if f.suppressed.is_none() {
+                    if f.suppressed.is_none()
+                        && lint_config.get(f.code) != Some(package::LintSeverity::Allow)
+                    {
+                        let severity =
+                            if lint_config.get(f.code) == Some(package::LintSeverity::Deny) {
+                                1
+                            } else {
+                                2
+                            };
                         f.span = report.closest_span(&files, f.span);
-                        list.push(actions::diagnostic(&lines, &f));
+                        list.push(actions::diagnostic(&lines, &f, severity));
                     }
                 }
                 if let Some(key) = key {

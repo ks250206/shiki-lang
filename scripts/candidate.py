@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "shiki.exe" if os.name == "nt" else "shiki"
-SAMPLES = ("examples/database/main.shiki", "examples/database/policy.json", "examples/database/schema.sql",
+SAMPLES = ("examples/hello.shiki", "examples/database/main.shiki", "examples/database/policy.json", "examples/database/schema.sql",
            "examples/ai-services.shiki", "examples/ai-services-policy.json", "examples/gpu_inference.shiki",
            "examples/interop/csharp/Calibration.csproj", "examples/interop/csharp/Program.cs",
            "examples/bigfloat.shiki", "examples/timeseries.shiki", "examples/hdf5.shiki", "scripts/hdf5.py",
@@ -80,11 +80,26 @@ CLI_GPU_BRIDGE_PACKAGES = ("shiki-gpu", "-p", "shiki-cli", "--features", "shiki-
 CLI_BIN_ARGS = ("shiki-cli", "--bin", "shiki", "--features", "gpu")
 PACKAGE_FIELDS = ("name", "version", "source")
 STAGE2_NATIVE = ("program.o", "runtime.c", "compiler_host.c")
+REVISION_FILE = "revision"
 
 
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def write_revision(directory, revision):
+    require(isinstance(revision, str) and bool(revision.strip()), "missing checkout revision")
+    (directory / REVISION_FILE).write_text(revision.strip(), encoding="utf-8")
+
+
+def verify_revision(directory, expected, label):
+    if expected is None:
+        return
+    path = directory / REVISION_FILE
+    require(nonempty(path), f"missing or empty {label} revision: {path}")
+    actual = path.read_text(encoding="utf-8").strip()
+    require(actual == expected, f"{label} revision mismatch: expected {expected}, got {actual}")
 
 
 def sha(data):
@@ -132,7 +147,9 @@ def copy_wasi(source, destination):
         shutil.copyfile(source / name, destination / name)
 
 
-def export_wasi(release, directory):
+def export_wasi(release, directory, revision=None):
+    if revision is None:
+        revision = run("git", "rev-parse", "HEAD").strip()
     ids = build_wasi()
     packages = cargo_packages()
     # Workspace IDs contain absolute checkout paths. Only external crates need notices.
@@ -140,6 +157,7 @@ def export_wasi(release, directory):
                for pid in sorted(ids) if packages[pid]["source"] is not None]
     copy_wasi(release, directory)
     (directory / WASI_PACKAGES).write_bytes(encode(records))
+    write_revision(directory, revision)
 
 
 def provider_archive_name(name, host):
@@ -192,7 +210,8 @@ def resolve_package_records(records_path, packages, label, fetch_target=None):
     return ids
 
 
-def stage_wasi(directory, release, packages):
+def stage_wasi(directory, release, packages, revision=None):
+    verify_revision(directory, revision, "WASI bundle")
     for name in (*WASI_MODULES, WASI_PACKAGES):
         path = directory / name
         require(path.is_file() and path.stat().st_size, f"missing or empty WASI artifact: {path}")
@@ -201,7 +220,9 @@ def stage_wasi(directory, release, packages):
     return ids
 
 
-def export_prepared(target_dir, host, directory):
+def export_prepared(target_dir, host, directory, revision=None):
+    if revision is None:
+        revision = run("git", "rev-parse", "HEAD").strip()
     ids = build_native_deps()
     packages = cargo_packages()
     records = [{key: packages[pid][key] for key in PACKAGE_FIELDS}
@@ -225,9 +246,11 @@ def export_prepared(target_dir, host, directory):
             shutil.copyfile(implib, directory / implib.name)
     (directory / "host").write_text(host, encoding="utf-8")
     (directory / NATIVE_PACKAGES).write_bytes(encode(records))
+    write_revision(directory, revision)
 
 
-def stage_prepared(directory, providers_release, host, packages):
+def stage_prepared(directory, providers_release, host, packages, revision=None):
+    verify_revision(directory, revision, "prepared bundle")
     host_file = directory / "host"
     require(nonempty(host_file) and host_file.read_text(encoding="utf-8").strip() == host,
             f"prepared bundle host mismatch: {host_file}")
@@ -381,13 +404,28 @@ def unpack(path, files, work):
             dest.chmod(mode & 0o777)
 
 
-def smoke(work, version, target):
+def smoke(work, version, target, revision=None):
     def cli(*args):
         return run(work / EXE, *args, cwd=work)
 
     require(cli("--version").strip() == f"shiki {version}", "wrong CLI version")
+    version_meta = json.loads(cli("--version", "--json"))
+    require(
+        version_meta["version"] == version
+        and version_meta["stage2Embedded"] is True
+        and version_meta["primaryPipeline"] == "stage2"
+        and version_meta["target"] == target
+        and (revision is None or version_meta["commit"] == revision),
+        f"version metadata mismatch: {version_meta}",
+    )
     doctor = json.loads(cli("doctor", "--format=json"))
-    require(doctor["version"] == version and doctor["primaryPipeline"] == "stage2", "doctor mismatch")
+    require(
+        doctor["version"] == version
+        and doctor["primaryPipeline"] == "stage2"
+        and doctor.get("stage2Embedded") is True
+        and not doctor.get("warnings"),
+        "doctor mismatch",
+    )
     require(json.loads(cli("--frontend", "stage0", "abi"))["primaryPipeline"] == "stage0",
             "bootstrap recovery unavailable")
     abi = json.loads(cli("abi"))
@@ -430,6 +468,7 @@ def smoke(work, version, target):
         "examples/plot/publication.shiki",
     ]
     runs = [
+        ("examples/hello.shiki", "Hello, Shiki!\n"),
         ("examples/current-ramp.shiki", "2.00 µA/s\n6.00 µC\n"),
         ("examples/imported-macro/main.shiki", "40\n8\n7\n"),
         ("examples/gpu_inference.shiki", "16\n式言語。\n式言語。\n"),
@@ -562,7 +601,9 @@ def nonempty(path):
     return path.is_file() and path.stat().st_size > 0
 
 
-def export_stage2(directory):
+def export_stage2(directory, revision=None):
+    if revision is None:
+        revision = run("git", "rev-parse", "HEAD").strip()
     with tempfile.TemporaryDirectory(prefix="shiki-bootstrap-") as tmp:
         artifacts = prepare_stage2(Path(tmp))
         directory.mkdir(parents=True, exist_ok=True)
@@ -571,6 +612,7 @@ def export_stage2(directory):
             shutil.copyfile(artifacts / name, directory / name)
         # The bridge's target label alone does not distinguish CPU architectures.
         (directory / "host").write_text(rust_host(), encoding="utf-8")
+        write_revision(directory, revision)
 
 
 def emit_stage2(artifacts, target_dir, bridge=None):
@@ -615,7 +657,8 @@ def validate_stage2_core(core):
             "expected compiler-bootstrap core.json with host_abi 1")
 
 
-def reuse_stage2(directory, work, target_dir, host, bridge=None):
+def reuse_stage2(directory, work, target_dir, host, bridge=None, revision=None):
+    verify_revision(directory, revision, "Stage 2 bundle")
     core = directory / "core.json"
     validate_stage2_core(core)
     if host.endswith("-msvc"):
@@ -670,19 +713,19 @@ def main():
     os.environ.pop("SHIKI_STAGE2_DIR", None)
     os.environ.pop("SHIKI_PROVIDERS_DIR", None)
     if args.export_stage2_dir:
-        export_stage2(args.export_stage2_dir)
+        export_stage2(args.export_stage2_dir, revision=revision)
         return
     target_dir = Path(json.loads(run("cargo", "metadata", "--locked", "--no-deps",
                                      "--format-version", "1"))["target_directory"])
     release = target_dir / "wasm32-wasip1/release"
     if args.export_wasi_dir:
-        export_wasi(release, args.export_wasi_dir)
+        export_wasi(release, args.export_wasi_dir, revision=revision)
         return
 
     host = rust_host()
     require(host == args.target, f"expected {args.target}, got {host}")
     if args.prepare:
-        export_prepared(target_dir, host, args.output)
+        export_prepared(target_dir, host, args.output, revision=revision)
         return
 
     version = json.loads((ROOT / "capabilities.json").read_bytes())["version"]
@@ -697,18 +740,19 @@ def main():
             providers_root = tmp_path / "providers"
             wasi_release = providers_root / "wasm32-wasip1/release"
             if wasi_dir:
-                provider_ids = stage_wasi(Path(wasi_dir), wasi_release, packages)
+                provider_ids = stage_wasi(Path(wasi_dir), wasi_release, packages, revision=revision)
             else:
                 provider_ids = build_wasi()
                 copy_wasi(release, wasi_release)
             native_files, native_ids, bridge = stage_prepared(
-                Path(prepared_dir), providers_root / "release", host, packages
+                Path(prepared_dir), providers_root / "release", host, packages, revision=revision
             )
             provider_ids.update(native_ids)
             files.update(native_files)
             providers_dir = providers_root
         else:
-            provider_ids = stage_wasi(Path(wasi_dir), release, packages) if wasi_dir else build_wasi()
+            provider_ids = (stage_wasi(Path(wasi_dir), release, packages, revision=revision)
+                            if wasi_dir else build_wasi())
             provider_ids.update(build_native_deps())
             for name in NATIVE_PROVIDERS:
                 archive, data = read_native_archive(target_dir / "release", name, host)
@@ -717,7 +761,8 @@ def main():
             bridge = candidate_bridge if nonempty(candidate_bridge) else None
             providers_dir = target_dir
 
-        artifacts = (reuse_stage2(Path(stage2_dir), tmp_path, target_dir, host, bridge=bridge)
+        artifacts = (reuse_stage2(Path(stage2_dir), tmp_path, target_dir, host,
+                                  bridge=bridge, revision=revision)
                      if stage2_dir else prepare_stage2(tmp_path))
         os.environ["SHIKI_PROVIDERS_DIR"] = str(providers_dir)
         os.environ["SHIKI_STAGE2_DIR"] = str(artifacts)
@@ -737,7 +782,7 @@ def main():
     pack(path, files)
     with tempfile.TemporaryDirectory(prefix="shiki rc ") as tmp:
         unpack(path, files, Path(tmp))
-        smoke(Path(tmp), version, host)
+        smoke(Path(tmp), version, host, revision=revision)
     checksum = sha(path.read_bytes())
     path.with_suffix(".zip.sha256").write_bytes(f"{checksum}  {path.name}\n".encode())
     path.with_suffix(".json").write_bytes(encode({

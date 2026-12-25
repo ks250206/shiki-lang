@@ -2006,3 +2006,1097 @@ fn imported_names_keep_positions_in_every_answer() {
         json!({"start":loc(&wrong,"nope"),"end":loc_at(&wrong,"nope",4)})
     );
 }
+
+fn session_with_env(messages: Vec<Value>, envs: &[(&str, &std::path::Path)]) -> Vec<Value> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    cmd.args(["lsp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for mut msg in messages {
+        msg["jsonrpc"] = json!("2.0");
+        let body = msg.to_string();
+        write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+    }
+    drop(stdin);
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut answers = vec![];
+    while let Some(msg) = Message::read(&mut stdout).unwrap() {
+        answers.push(serde_json::to_value(msg).unwrap());
+    }
+    assert!(child.wait().unwrap().success());
+    answers
+}
+
+fn set_old_mtime(path: &std::path::Path) -> std::time::SystemTime {
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    std::fs::metadata(path).unwrap().modified().unwrap()
+}
+
+fn make_writable(path: &std::path::Path) {
+    let mut perms = path.metadata().unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(perms.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        perms.set_readonly(false);
+    }
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+fn backdate_tree(root: &std::path::Path) {
+    if !root.exists() {
+        return;
+    }
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                // Temporarily make owner-writable if git created read-only pack/object files (0444).
+                let orig_perms = meta.permissions();
+                if orig_perms.readonly() {
+                    make_writable(&path);
+                }
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+                if orig_perms.readonly() {
+                    std::fs::set_permissions(&path, orig_perms).unwrap();
+                }
+            }
+        }
+    }
+}
+
+type TreeSnapshot =
+    std::collections::BTreeMap<std::path::PathBuf, (Option<Vec<u8>>, std::time::SystemTime)>;
+
+fn snapshot_tree(root: &std::path::Path) -> TreeSnapshot {
+    let mut out = TreeSnapshot::new();
+    if !root.exists() {
+        return out;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            let meta = path.symlink_metadata().unwrap();
+            let mtime = meta.modified().unwrap();
+            if meta.is_dir() {
+                out.insert(rel, (None, mtime));
+                stack.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                out.insert(rel, (Some(bytes), mtime));
+            }
+        }
+    }
+    out
+}
+
+fn assert_clean_diagnostics(responses: &[Value], uri: &str, expected_min: usize) {
+    let reports: Vec<_> = responses
+        .iter()
+        .filter(|r| r["method"] == "textDocument/publishDiagnostics" && r["params"]["uri"] == uri)
+        .collect();
+    assert!(
+        reports.len() >= expected_min,
+        "expected at least {expected_min} publishDiagnostics notification(s) for {uri}, got {}",
+        reports.len()
+    );
+    for report in reports {
+        assert_eq!(errors(report), Vec::<Value>::new(), "{report}");
+    }
+}
+
+fn error_diagnostics(responses: &[Value], uri: &str) -> Vec<Value> {
+    let reports: Vec<_> = responses
+        .iter()
+        .filter(|r| r["method"] == "textDocument/publishDiagnostics" && r["params"]["uri"] == uri)
+        .collect();
+    assert!(
+        !reports.is_empty(),
+        "expected publishDiagnostics notification for {uri}"
+    );
+    errors(reports[0])
+}
+
+struct LoopbackGuard {
+    addr: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<std::net::TcpListener>>,
+}
+
+impl LoopbackGuard {
+    fn start() -> Self {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let connected = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let conn_c = Arc::clone(&connected);
+        let handle = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                while listener.accept().is_ok() {
+                    conn_c.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            while listener.accept().is_ok() {
+                conn_c.store(true, Ordering::SeqCst);
+            }
+            listener
+        });
+        Self {
+            addr,
+            stop,
+            connected,
+            handle: Some(handle),
+        }
+    }
+
+    fn assert_zero_connections(mut self) {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let listener = handle.join().unwrap();
+            while listener.accept().is_ok() {
+                self.connected.store(true, Ordering::SeqCst);
+            }
+        }
+        assert!(
+            !self.connected.load(Ordering::SeqCst),
+            "LSP attempted network I/O"
+        );
+    }
+}
+
+fn run_git_fixture(cwd: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn lsp_never_rewrites_lockfile_on_open_change_save_with_stale_path_or_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for args in [&["new", "lib", "--lib"][..], &["new", "app"]] {
+        assert!(
+            Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let app = root.join("app");
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(["add", "plib", "--path", "../lib"])
+            .current_dir(&app)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(["lock"])
+            .current_dir(&app)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let lock_path = app.join("shiki.lock");
+    let original_lock = std::fs::read(&lock_path).unwrap();
+
+    // Edit the local path dependency so `app/shiki.lock` is stale for path deps.
+    let lib_src = root.join("lib/src/lib.shiki");
+    std::fs::write(
+        &lib_src,
+        "pub fn double(n: Int) -> Int { n * 2 }\npub fn triple(n: Int) -> Int { n * 3 }\n",
+    )
+    .unwrap();
+    let old_mtime = set_old_mtime(&lock_path);
+
+    let main_path = app.join("src/main.shiki");
+    let src_v1 = "import plib\nfn main() {\n  let x = plib.triple(2)\n}\n";
+    let src_v2 = "import plib\nfn main() {\n  let x = plib.double(2) + plib.triple(3)\n}\n";
+    std::fs::write(&main_path, src_v1).unwrap();
+    let main_uri = Url::from_file_path(&main_path).unwrap().to_string();
+
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main_uri,"text":src_v1,"version":1}}}),
+        json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":main_uri},"position":loc(src_v1,"x =")}}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":main_uri,"version":2},"contentChanges":[{"text":src_v2}]}}),
+        json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":main_uri}}}),
+        json!({"id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":main_uri},"position":loc(src_v2,"x =")}}),
+        json!({"id":4,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+
+    let result = |id: i32| &responses.iter().find(|r| r["id"] == id).unwrap()["result"];
+    assert_eq!(result(2)["contents"]["value"], "x: Int");
+    assert_eq!(result(3)["contents"]["value"], "x: Int");
+    assert_clean_diagnostics(&responses, &main_uri, 3);
+
+    // Both exact bytes AND older mtime of shiki.lock must be completely unchanged.
+    assert_eq!(std::fs::read(&lock_path).unwrap(), original_lock);
+    assert_eq!(
+        std::fs::metadata(&lock_path).unwrap().modified().unwrap(),
+        old_mtime
+    );
+
+    // Existing CLI `--locked` still detects the stale lockfile (proving LSP did not rewrite it).
+    let locked_check = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["check", "--locked"])
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert!(!locked_check.status.success());
+    assert!(
+        String::from_utf8_lossy(&locked_check.stderr).contains("run shiki lock"),
+        "{}",
+        String::from_utf8_lossy(&locked_check.stderr)
+    );
+
+    // Now make root `shiki.toml` stale against `shiki.lock`: LSP must report SHK-I004
+    // cleanly without touching `shiki.lock`.
+    let manifest_path = app.join("shiki.toml");
+    let mut manifest = std::fs::read_to_string(&manifest_path).unwrap();
+    manifest.push_str("# edited manifest\n");
+    std::fs::write(&manifest_path, manifest).unwrap();
+    let stale_responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main_uri,"text":src_v1,"version":1}}}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":main_uri,"version":2},"contentChanges":[{"text":src_v2}]}}),
+        json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":main_uri}}}),
+        json!({"id":2,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let errs = error_diagnostics(&stale_responses, &main_uri);
+    assert!(!errs.is_empty(), "expected stale lock diagnostic");
+    assert_eq!(errs[0]["code"], "SHK-I004");
+    assert!(
+        errs[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("run shiki lock"),
+        "{errs:?}"
+    );
+    assert_eq!(std::fs::read(&lock_path).unwrap(), original_lock);
+    assert_eq!(
+        std::fs::metadata(&lock_path).unwrap().modified().unwrap(),
+        old_mtime
+    );
+}
+
+#[test]
+fn lsp_analyzes_package_with_transitive_path_deps_without_creating_lockfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for args in [
+        &["new", "leaf", "--lib"][..],
+        &["new", "mid", "--lib"],
+        &["new", "app"],
+    ] {
+        assert!(
+            Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mid = root.join("mid");
+    let app = root.join("app");
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(["add", "leaf", "--path", "../leaf"])
+            .current_dir(&mid)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(
+        mid.join("src/lib.shiki"),
+        "import leaf\npub fn quad(n: Int) -> Int { leaf.double(leaf.double(n)) }\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(["add", "mid", "--path", "../mid"])
+            .current_dir(&app)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!app.join("shiki.lock").exists());
+
+    let main_path = app.join("src/main.shiki");
+    let mid_path = mid.join("src/lib.shiki");
+    let src = "import mid\nfn main() {\n  let x = mid.quad(21)\n}\n";
+    std::fs::write(&main_path, src).unwrap();
+    let main_uri = Url::from_file_path(&main_path).unwrap().to_string();
+    let mid_uri = Url::from_file_path(mid_path.canonicalize().unwrap())
+        .unwrap()
+        .to_string();
+
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main_uri,"text":src,"version":1}}}),
+        json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":main_uri},"position":loc(src,"x =")}}),
+        json!({"id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":main_uri},"position":loc(src,"quad")}}),
+        json!({"id":4,"method":"textDocument/completion","params":{"textDocument":{"uri":main_uri},"position":loc(src,"quad")}}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":main_uri,"version":2},"contentChanges":[{"text":"import mid\nfn main() {\n  let y = mid.quad(10)\n}\n"}]}}),
+        json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":main_uri}}}),
+        json!({"id":5,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+
+    let result = |id: i32| &responses.iter().find(|r| r["id"] == id).unwrap()["result"];
+    assert_eq!(result(2)["contents"]["value"], "x: Int");
+    assert_eq!(result(3)["uri"], mid_uri);
+    assert!(
+        result(4)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["label"] == "quad"),
+        "{}",
+        result(4)
+    );
+    assert_clean_diagnostics(&responses, &main_uri, 3);
+    for pkg in ["app", "mid", "leaf"] {
+        assert!(!root.join(pkg).join("shiki.lock").exists());
+        assert!(!root.join(pkg).join(".shiki").exists());
+    }
+}
+
+#[test]
+fn lsp_never_accesses_network_or_mutates_cache_for_uncached_dependencies() {
+    use sha2::{Digest, Sha256};
+
+    let guard = LoopbackGuard::start();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let empty_cache = root.join("empty-cache");
+    std::fs::create_dir_all(&empty_cache).unwrap();
+
+    // Case 1: Package WITH shiki.lock pinning an uncached HTTP Git dependency.
+    let app_locked = root.join("app_locked");
+    std::fs::create_dir_all(app_locked.join("src")).unwrap();
+    let git_url = format!("http://{}/owner/repo", guard.addr);
+    let manifest_text = format!(
+        "[package]\nname = \"app_locked\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nrem = {{ git = \"{git_url}\", tag = \"v1.0.0\" }}\n"
+    );
+    std::fs::write(app_locked.join("shiki.toml"), &manifest_text).unwrap();
+    let manifest_sha = format!("{:x}", Sha256::digest(manifest_text.as_bytes()));
+    let lock_json = json!({
+        "schemaVersion": 1,
+        "abiVersion": 3,
+        "packages": [
+            {
+                "name": "app_locked",
+                "version": "0.1.0",
+                "source": "root",
+                "sha256": manifest_sha,
+                "license": null,
+                "effects": [],
+                "dependencies": { "rem": 1 }
+            },
+            {
+                "name": "repo",
+                "version": "1.0.0",
+                "source": "git",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "git": git_url,
+                "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "tag": "v1.0.0",
+                "license": null,
+                "effects": [],
+                "dependencies": {}
+            }
+        ]
+    });
+    let lock_path = app_locked.join("shiki.lock");
+    std::fs::write(&lock_path, serde_json::to_vec_pretty(&lock_json).unwrap()).unwrap();
+    let original_lock = std::fs::read(&lock_path).unwrap();
+    let old_mtime = set_old_mtime(&lock_path);
+
+    let main_path = app_locked.join("src/main.shiki");
+    let src = "import rem\nfn main() { let _ = rem.val() }\n";
+    std::fs::write(&main_path, src).unwrap();
+    let main_uri = Url::from_file_path(&main_path).unwrap().to_string();
+
+    let responses = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main_uri,"text":src,"version":1}}}),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":main_uri,"version":2},"contentChanges":[{"text":"import rem\nfn main() { let x = rem.val() }\n"}]}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":main_uri}}}),
+            json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":main_uri},"position":{"line":1,"character":16}}}),
+            json!({"id":3,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[("SHIKI_CACHE_DIR", &empty_cache)],
+    );
+    let errs = error_diagnostics(&responses, &main_uri);
+    assert!(!errs.is_empty(), "expected uncached git diagnostic");
+    assert_eq!(errs[0]["code"], "SHK-I004");
+    let msg = errs[0]["message"].as_str().unwrap();
+    assert!(msg.contains("not cached locally"), "{msg}");
+    assert!(msg.contains("read-only analysis"), "{msg}");
+    assert_eq!(std::fs::read(&lock_path).unwrap(), original_lock);
+    assert_eq!(
+        std::fs::metadata(&lock_path).unwrap().modified().unwrap(),
+        old_mtime
+    );
+    assert_eq!(std::fs::read_dir(&empty_cache).unwrap().count(), 0);
+
+    // Case 2: Package WITHOUT shiki.lock referencing a floating Git branch.
+    let app_unlocked = root.join("app_unlocked");
+    std::fs::create_dir_all(app_unlocked.join("src")).unwrap();
+    std::fs::write(
+        app_unlocked.join("shiki.toml"),
+        format!(
+            "[package]\nname = \"app_unlocked\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nrem = {{ git = \"{git_url}\", branch = \"main\" }}\n"
+        ),
+    )
+    .unwrap();
+    let main2 = app_unlocked.join("src/main.shiki");
+    std::fs::write(&main2, src).unwrap();
+    let main2_uri = Url::from_file_path(&main2).unwrap().to_string();
+
+    let responses2 = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main2_uri,"text":src,"version":1}}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":main2_uri}}}),
+            json!({"id":2,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[("SHIKI_CACHE_DIR", &empty_cache)],
+    );
+    let errs2 = error_diagnostics(&responses2, &main2_uri);
+    assert!(!errs2.is_empty());
+    assert_eq!(errs2[0]["code"], "SHK-I004");
+    assert!(
+        errs2[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be uniquely identified without shiki.lock"),
+        "{errs2:?}"
+    );
+    assert!(!app_unlocked.join("shiki.lock").exists());
+    assert_eq!(std::fs::read_dir(&empty_cache).unwrap().count(), 0);
+
+    // Case 3: Stale path dependency (alphabetically first) + uncached pinned Git dependency
+    // (alphabetically second) must propagate the specific missing-cache diagnostic!
+    let stale_lib = root.join("a_stale_lib");
+    std::fs::create_dir_all(stale_lib.join("src")).unwrap();
+    let stale_lib_manifest =
+        "[package]\nname = \"a_stale_lib\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+    std::fs::write(stale_lib.join("shiki.toml"), stale_lib_manifest).unwrap();
+    std::fs::write(
+        stale_lib.join("src/lib.shiki"),
+        "pub fn one() -> Int { 1 }\n",
+    )
+    .unwrap();
+
+    let app_mixed = root.join("app_mixed");
+    std::fs::create_dir_all(app_mixed.join("src")).unwrap();
+    let mixed_manifest = format!(
+        "[package]\nname = \"app_mixed\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\na_lib = {{ path = \"../a_stale_lib\" }}\nz_git = {{ git = \"{git_url}\", tag = \"v1.0.0\" }}\n"
+    );
+    std::fs::write(app_mixed.join("shiki.toml"), &mixed_manifest).unwrap();
+    let mixed_manifest_sha = format!("{:x}", Sha256::digest(mixed_manifest.as_bytes()));
+    let mixed_lock_json = json!({
+        "schemaVersion": 1,
+        "abiVersion": 3,
+        "packages": [
+            {
+                "name": "app_mixed",
+                "version": "0.1.0",
+                "source": "root",
+                "sha256": mixed_manifest_sha,
+                "license": null,
+                "effects": [],
+                "dependencies": { "a_lib": 1, "z_git": 2 }
+            },
+            {
+                "name": "a_stale_lib",
+                "version": "0.1.0",
+                "source": "path",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "license": null,
+                "effects": [],
+                "dependencies": {}
+            },
+            {
+                "name": "repo",
+                "version": "1.0.0",
+                "source": "git",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "git": git_url,
+                "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "tag": "v1.0.0",
+                "license": null,
+                "effects": [],
+                "dependencies": {}
+            }
+        ]
+    });
+    let mixed_lock_path = app_mixed.join("shiki.lock");
+    std::fs::write(
+        &mixed_lock_path,
+        serde_json::to_vec_pretty(&mixed_lock_json).unwrap(),
+    )
+    .unwrap();
+    let mixed_lock_bytes = std::fs::read(&mixed_lock_path).unwrap();
+    let mixed_lock_mtime = set_old_mtime(&mixed_lock_path);
+    let mixed_main = app_mixed.join("src/main.shiki");
+    let mixed_src = "import a_lib\nimport z_git\nfn main() { let _ = a_lib.one() + z_git.val() }\n";
+    std::fs::write(&mixed_main, mixed_src).unwrap();
+    let mixed_uri = Url::from_file_path(&mixed_main).unwrap().to_string();
+
+    let mixed_resp = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":mixed_uri,"text":mixed_src,"version":1}}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":mixed_uri}}}),
+            json!({"id":2,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[("SHIKI_CACHE_DIR", &empty_cache)],
+    );
+    let mixed_errs = error_diagnostics(&mixed_resp, &mixed_uri);
+    assert!(!mixed_errs.is_empty());
+    assert_eq!(mixed_errs[0]["code"], "SHK-I004");
+    assert!(
+        mixed_errs[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not cached locally"),
+        "expected specific missing-cache error, got: {mixed_errs:?}"
+    );
+    assert_eq!(std::fs::read(&mixed_lock_path).unwrap(), mixed_lock_bytes);
+    assert_eq!(
+        std::fs::metadata(&mixed_lock_path)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        mixed_lock_mtime
+    );
+    assert_eq!(std::fs::read_dir(&empty_cache).unwrap().count(), 0);
+
+    // Join & drain the TCP listener thread BEFORE asserting zero network connections!
+    guard.assert_zero_connections();
+
+    // Case 4: Real local file:// Git repo — cached (bundle & mirror-only), lockless cached,
+    // and uncached (refusing fetch even from reachable local file:// repo).
+    let bare = root.join("dep.git");
+    let work = root.join("dep_work");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    run_git_fixture(&bare, &["init", "--bare", "-q"]);
+    run_git_fixture(&work, &["init", "-q"]);
+    std::fs::write(
+        work.join("shiki.toml"),
+        "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("src/lib.shiki"),
+        "pub fn answer() -> Int { 42 }\n",
+    )
+    .unwrap();
+    run_git_fixture(&work, &["add", "."]);
+    run_git_fixture(&work, &["commit", "-q", "-m", "v1"]);
+    let dep_commit = run_git_fixture(&work, &["rev-parse", "HEAD"]);
+    run_git_fixture(&work, &["tag", "-a", "v1.0.0", "-m", "v1"]);
+    let bare_url = Url::from_file_path(&bare).unwrap().to_string();
+    run_git_fixture(
+        &work,
+        &["push", "-q", &bare_url, "HEAD:refs/heads/main", "--tags"],
+    );
+
+    let populated_cache = root.join("populated-cache");
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(["new", "gitapp"])
+            .env("SHIKI_CACHE_DIR", &populated_cache)
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let gitapp = root.join("gitapp");
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(["add", "dep", "--git", &bare_url, "--tag", "v1.0.0"])
+            .env("SHIKI_CACHE_DIR", &populated_cache)
+            .current_dir(&gitapp)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let git_lock = gitapp.join("shiki.lock");
+    let git_lock_bytes = std::fs::read(&git_lock).unwrap();
+    let git_lock_mtime = set_old_mtime(&git_lock);
+    let git_main = gitapp.join("src/main.shiki");
+    let git_src = "import dep\nfn main() {\n  let v = dep.answer()\n}\n";
+    std::fs::write(&git_main, git_src).unwrap();
+    let git_main_uri = Url::from_file_path(&git_main).unwrap().to_string();
+
+    // 4a: Cached pinned Git dependency analyzes cleanly with zero writes to lockfile or cache.
+    backdate_tree(&populated_cache);
+    let cache_before = snapshot_tree(&populated_cache);
+    let cached_resp = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":git_main_uri,"text":git_src,"version":1}}}),
+            json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":git_main_uri},"position":loc(git_src,"v =")}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":git_main_uri}}}),
+            json!({"id":3,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[("SHIKI_CACHE_DIR", &populated_cache)],
+    );
+    let hover = &cached_resp.iter().find(|r| r["id"] == 2).unwrap()["result"];
+    assert_eq!(hover["contents"]["value"], "v: Int");
+    assert_clean_diagnostics(&cached_resp, &git_main_uri, 2);
+    assert_eq!(std::fs::read(&git_lock).unwrap(), git_lock_bytes);
+    assert_eq!(
+        std::fs::metadata(&git_lock).unwrap().modified().unwrap(),
+        git_lock_mtime
+    );
+    assert_eq!(snapshot_tree(&populated_cache), cache_before);
+
+    // 4b: Mirror-only Git resolution (remove verified JSON bundle cache, keep only bare mirror).
+    // Also set inherited GIT_TRACE to prove read-only git commands strip trace env vars.
+    std::fs::remove_dir_all(populated_cache.join("git/bundles")).unwrap();
+    backdate_tree(&populated_cache);
+    let mirror_cache_before = snapshot_tree(&populated_cache);
+    let trace_file = root.join("git-trace-should-not-exist.log");
+    let mirror_resp = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":git_main_uri,"text":git_src,"version":1}}}),
+            json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":git_main_uri},"position":loc(git_src,"v =")}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":git_main_uri}}}),
+            json!({"id":3,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[
+            ("SHIKI_CACHE_DIR", &populated_cache),
+            ("GIT_TRACE", &trace_file),
+            ("GIT_TRACE2", &trace_file),
+            ("GIT_TRACE_REFS", &trace_file),
+        ],
+    );
+    let mirror_hover = &mirror_resp.iter().find(|r| r["id"] == 2).unwrap()["result"];
+    assert_eq!(mirror_hover["contents"]["value"], "v: Int");
+    assert_clean_diagnostics(&mirror_resp, &git_main_uri, 2);
+    assert!(!populated_cache.join("git/bundles").exists());
+    assert!(!trace_file.exists(), "inherited GIT_TRACE* wrote a file");
+    assert_eq!(snapshot_tree(&populated_cache), mirror_cache_before);
+    assert_eq!(std::fs::read(&git_lock).unwrap(), git_lock_bytes);
+    assert_eq!(
+        std::fs::metadata(&git_lock).unwrap().modified().unwrap(),
+        git_lock_mtime
+    );
+
+    // 4c: Lockless cached Git dependency (remove shiki.lock after cache was populated).
+    // Both tag-based (already in gitapp/shiki.toml) and exact rev-based resolve read-only!
+    std::fs::remove_file(&git_lock).unwrap();
+    let lockless_tag_resp = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":git_main_uri,"text":git_src,"version":1}}}),
+            json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":git_main_uri},"position":loc(git_src,"v =")}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":git_main_uri}}}),
+            json!({"id":3,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[
+            ("SHIKI_CACHE_DIR", &populated_cache),
+            ("GIT_TRACE_REFS", &trace_file),
+        ],
+    );
+    let tag_hover = &lockless_tag_resp.iter().find(|r| r["id"] == 2).unwrap()["result"];
+    assert_eq!(tag_hover["contents"]["value"], "v: Int");
+    assert_clean_diagnostics(&lockless_tag_resp, &git_main_uri, 2);
+    assert!(!git_lock.exists());
+    assert!(
+        !trace_file.exists(),
+        "inherited GIT_TRACE_REFS wrote a file"
+    );
+    assert_eq!(snapshot_tree(&populated_cache), mirror_cache_before);
+
+    // Also verify lockless exact-rev Git resolution with zero writes.
+    std::fs::write(
+        gitapp.join("shiki.toml"),
+        format!(
+            "[package]\nname = \"gitapp\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep = {{ git = \"{bare_url}\", rev = \"{dep_commit}\" }}\n"
+        ),
+    )
+    .unwrap();
+    let lockless_rev_resp = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":git_main_uri,"text":git_src,"version":1}}}),
+            json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":git_main_uri},"position":loc(git_src,"v =")}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":git_main_uri}}}),
+            json!({"id":3,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[("SHIKI_CACHE_DIR", &populated_cache)],
+    );
+    let rev_hover = &lockless_rev_resp.iter().find(|r| r["id"] == 2).unwrap()["result"];
+    assert_eq!(rev_hover["contents"]["value"], "v: Int");
+    assert_clean_diagnostics(&lockless_rev_resp, &git_main_uri, 2);
+    assert!(!git_lock.exists());
+    assert_eq!(snapshot_tree(&populated_cache), mirror_cache_before);
+
+    // Restore original shiki.toml + shiki.lock for 4d (uncached check).
+    std::fs::write(
+        gitapp.join("shiki.toml"),
+        format!(
+            "[package]\nname = \"gitapp\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep = {{ git = \"{bare_url}\", tag = \"v1.0.0\" }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(&git_lock, &git_lock_bytes).unwrap();
+    let git_lock_mtime = set_old_mtime(&git_lock);
+
+    // 4d: With empty cache, even a reachable local file:// bare repo must NOT be fetched by LSP.
+    let uncached_resp = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":git_main_uri,"text":git_src,"version":1}}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":git_main_uri}}}),
+            json!({"id":2,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[("SHIKI_CACHE_DIR", &empty_cache)],
+    );
+    let uncached_errs = error_diagnostics(&uncached_resp, &git_main_uri);
+    assert!(!uncached_errs.is_empty());
+    assert_eq!(uncached_errs[0]["code"], "SHK-I004");
+    assert!(
+        uncached_errs[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not cached locally"),
+        "{uncached_errs:?}"
+    );
+    assert_eq!(std::fs::read_dir(&empty_cache).unwrap().count(), 0);
+    assert_eq!(std::fs::read(&git_lock).unwrap(), git_lock_bytes);
+    assert_eq!(
+        std::fs::metadata(&git_lock).unwrap().modified().unwrap(),
+        git_lock_mtime
+    );
+
+    // Case 5: Incomplete / partial promisor bare mirror must fail cleanly with ZERO network
+    // fetches and ZERO filesystem writes.
+    let promisor_guard = LoopbackGuard::start();
+    let promisor_url = format!("http://{}/owner/partial", promisor_guard.addr);
+    let promisor_cache = root.join("promisor-cache");
+    let promisor_repo_hash = format!("{:x}", Sha256::digest(promisor_url.as_bytes()));
+    let promisor_bare = promisor_cache
+        .join("git/repos")
+        .join(format!("{promisor_repo_hash}.git"));
+    std::fs::create_dir_all(promisor_bare.parent().unwrap()).unwrap();
+    run_git_fixture(
+        root,
+        &[
+            "clone",
+            "--bare",
+            "-q",
+            &bare_url,
+            promisor_bare.to_str().unwrap(),
+        ],
+    );
+    // Unpack any packfiles into loose objects and delete the blob for `src/lib.shiki`
+    // while configuring a promisor remote pointing at `promisor_guard`.
+    let pack_dir = promisor_bare.join("objects/pack");
+    if pack_dir.is_dir() {
+        let mut packs = Vec::new();
+        for entry in std::fs::read_dir(&pack_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "pack") {
+                packs.push(std::fs::read(&path).unwrap());
+            }
+        }
+        for entry in std::fs::read_dir(&pack_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                make_writable(&path);
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        for pack_bytes in packs {
+            let mut child = Command::new("git")
+                .arg("-C")
+                .arg(&promisor_bare)
+                .arg("unpack-objects")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&pack_bytes).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "unpack-objects failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    let lib_blob_oid = run_git_fixture(
+        &promisor_bare,
+        &["rev-parse", &format!("{dep_commit}:src/lib.shiki")],
+    );
+    let blob_path = promisor_bare
+        .join("objects")
+        .join(&lib_blob_oid[..2])
+        .join(&lib_blob_oid[2..]);
+    make_writable(&blob_path);
+    std::fs::remove_file(&blob_path).unwrap();
+
+    run_git_fixture(
+        &promisor_bare,
+        &["config", "core.repositoryformatversion", "1"],
+    );
+    run_git_fixture(
+        &promisor_bare,
+        &["config", "extensions.partialClone", "origin"],
+    );
+    run_git_fixture(
+        &promisor_bare,
+        &["config", "remote.origin.url", &promisor_url],
+    );
+    run_git_fixture(
+        &promisor_bare,
+        &["config", "remote.origin.promisor", "true"],
+    );
+
+    let promisor_app = root.join("promisor_app");
+    std::fs::create_dir_all(promisor_app.join("src")).unwrap();
+    let promisor_manifest = format!(
+        "[package]\nname = \"promisor_app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep = {{ git = \"{promisor_url}\", rev = \"{dep_commit}\" }}\n"
+    );
+    std::fs::write(promisor_app.join("shiki.toml"), &promisor_manifest).unwrap();
+    let promisor_main = promisor_app.join("src/main.shiki");
+    std::fs::write(&promisor_main, git_src).unwrap();
+    let promisor_main_uri = Url::from_file_path(&promisor_main).unwrap().to_string();
+
+    backdate_tree(&promisor_cache);
+    let promisor_cache_before = snapshot_tree(&promisor_cache);
+    let promisor_trace = root.join("git-trace-promisor.log");
+    let promisor_resp = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":promisor_main_uri,"text":git_src,"version":1}}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":promisor_main_uri}}}),
+            json!({"id":2,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[
+            ("SHIKI_CACHE_DIR", &promisor_cache),
+            ("GIT_TRACE", &promisor_trace),
+        ],
+    );
+    promisor_guard.assert_zero_connections();
+    let promisor_errs = error_diagnostics(&promisor_resp, &promisor_main_uri);
+    assert!(!promisor_errs.is_empty());
+    assert_eq!(promisor_errs[0]["code"], "SHK-I004");
+    assert!(!promisor_trace.exists());
+    assert!(!promisor_app.join("shiki.lock").exists());
+    assert_eq!(snapshot_tree(&promisor_cache), promisor_cache_before);
+
+    // Case 6: Registry dependency — cached (with lock AND lockless) succeeds with zero writes;
+    // uncached must NOT recreate `.shiki/cache` even if SHIKI_REGISTRY is set.
+    for args in [
+        &["new", "regmath", "--lib"][..],
+        &["new", "regapp"],
+        &["publish", "regmath", "--registry", "regstore"],
+    ] {
+        assert!(
+            Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let regapp = root.join("regapp");
+    let regstore = root.join("regstore");
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args([
+                "add",
+                "regmath",
+                "--version",
+                "^0.1",
+                "--registry",
+                "../regstore"
+            ])
+            .current_dir(&regapp)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(["lock", "--registry", "../regstore"])
+            .current_dir(&regapp)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let reg_lock = regapp.join("shiki.lock");
+    let reg_lock_bytes = std::fs::read(&reg_lock).unwrap();
+    let reg_lock_mtime = set_old_mtime(&reg_lock);
+    let reg_main = regapp.join("src/main.shiki");
+    let reg_src = "import regmath\nfn main() {\n  let x = regmath.double(2)\n}\n";
+    std::fs::write(&reg_main, reg_src).unwrap();
+    let reg_main_uri = Url::from_file_path(&reg_main).unwrap().to_string();
+
+    // 6a: Cached registry dependency WITH shiki.lock analyzes cleanly with zero writes.
+    backdate_tree(&regapp.join(".shiki"));
+    let reg_cache_before = snapshot_tree(&regapp.join(".shiki"));
+    let reg_cached_resp = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":reg_main_uri,"text":reg_src,"version":1}}}),
+            json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":reg_main_uri},"position":loc(reg_src,"x =")}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":reg_main_uri}}}),
+            json!({"id":3,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[],
+    );
+    let reg_hover = &reg_cached_resp.iter().find(|r| r["id"] == 2).unwrap()["result"];
+    assert_eq!(reg_hover["contents"]["value"], "x: Int");
+    assert_clean_diagnostics(&reg_cached_resp, &reg_main_uri, 2);
+    assert_eq!(std::fs::read(&reg_lock).unwrap(), reg_lock_bytes);
+    assert_eq!(
+        std::fs::metadata(&reg_lock).unwrap().modified().unwrap(),
+        reg_lock_mtime
+    );
+    assert_eq!(snapshot_tree(&regapp.join(".shiki")), reg_cache_before);
+
+    // 6b: Lockless cached registry dependency (remove shiki.lock, keep .shiki/cache).
+    std::fs::remove_file(&reg_lock).unwrap();
+    let reg_lockless_resp = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":reg_main_uri,"text":reg_src,"version":1}}}),
+            json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":reg_main_uri},"position":loc(reg_src,"x =")}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":reg_main_uri}}}),
+            json!({"id":3,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[],
+    );
+    let reg_lockless_hover = &reg_lockless_resp.iter().find(|r| r["id"] == 2).unwrap()["result"];
+    assert_eq!(reg_lockless_hover["contents"]["value"], "x: Int");
+    assert_clean_diagnostics(&reg_lockless_resp, &reg_main_uri, 2);
+    assert!(!reg_lock.exists());
+    assert_eq!(snapshot_tree(&regapp.join(".shiki")), reg_cache_before);
+
+    // 6c: Restore shiki.lock and evict `.shiki/cache` — uncached pinned registry dep must NOT
+    // recreate `.shiki` even when SHIKI_REGISTRY is set.
+    std::fs::write(&reg_lock, &reg_lock_bytes).unwrap();
+    let reg_lock_mtime = set_old_mtime(&reg_lock);
+    std::fs::remove_dir_all(regapp.join(".shiki")).unwrap();
+    let reg_resp = session_with_env(
+        vec![
+            json!({"id":1,"method":"initialize","params":{}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":reg_main_uri,"text":reg_src,"version":1}}}),
+            json!({"method":"textDocument/didSave","params":{"textDocument":{"uri":reg_main_uri}}}),
+            json!({"id":2,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+        &[("SHIKI_REGISTRY", &regstore)],
+    );
+    let reg_errs = error_diagnostics(&reg_resp, &reg_main_uri);
+    assert!(!reg_errs.is_empty());
+    assert_eq!(reg_errs[0]["code"], "SHK-I004");
+    assert!(
+        reg_errs[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not cached locally"),
+        "{reg_errs:?}"
+    );
+    assert!(!regapp.join(".shiki").exists());
+    assert_eq!(std::fs::read(&reg_lock).unwrap(), reg_lock_bytes);
+    assert_eq!(
+        std::fs::metadata(&reg_lock).unwrap().modified().unwrap(),
+        reg_lock_mtime
+    );
+}

@@ -133,7 +133,7 @@ pub(super) fn emit(
         return Ok(Ok(()));
     }
     if let Some(v) = record {
-        println!("{v}");
+        crate::emit_build_json(v);
     } else {
         println!("{}", path.display());
     }
