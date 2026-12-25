@@ -465,6 +465,8 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
   Ok(ir.Effects { operations: ops, tail: None })
 }
 
+pub const QUANTITY_DISPLAY: String = "<prelude>.WgQuantityDisplay"
+
 // The limits that a type only meets once its Nats are known (ADR 0402). A
 // generic body passed inference with symbolic dimensions.
 fn checked_nats(table: Table, t: Ty, at: ir.Span) -> Result[Unit, resolve.Problem] {
@@ -482,6 +484,7 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     Ty.TyDyn(r) => if let Some(id) = table.traits.get(types.instance_key(r.name, r.args)) {
       return Ok(ir.Ty.Dyn(id, []))
     },
+    Ty.TyDyn(r) if r.name == "Display" && table.traits.contains_key(QUANTITY_DISPLAY) => return Ok(ir.Ty.Dyn(table.traits.get(QUANTITY_DISPLAY).unwrap(), [])),
     Ty.TyInt => return Ok(ir.Ty.Int),
     // Only checked Nat arguments have static integer values. At this point
     // jobs and concrete Tensor axes already retain their distinct values.

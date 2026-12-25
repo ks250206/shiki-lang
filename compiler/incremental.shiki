@@ -427,6 +427,13 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
       return infer.check(g)
     }
     parts = parts.push(name).push(digest)
+    // Also fingerprint the resolved public surface. A local alias can depend
+    // on a private or imported unit whose scale changed in another file.
+    for u in m.program.unit_aliases {
+      if u.visibility != ast.Visibility.Private {
+        parts = parts.push("unit").push(u.name.text).push(u.dimension).push(u.scale.to_bits().to_string())
+      }
+    }
   }
   let context = await request(parts)
   if context == "" {

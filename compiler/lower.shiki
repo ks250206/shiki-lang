@@ -815,7 +815,7 @@ fn place_type(cx: Context, t: Ty, operand: types.Ty, at: ir.Span) -> Result[type
       let name = cx.p.table.items[k].item.name
       if name == "@Complex" { units.complex(types.Ty.TyF64) } else if name.starts_with("@quantity:") {
         let dim = name[10..<name.len()]
-        units.quantity(if dim == "" { "One" } else { dim })
+        units.quantity(if dim == "" { "One" } else { dim }).map_err(fn(msg) { hir.reject(at, msg) })?
       } else {
         let mut found = types.Ty.TyNever
         for (q, i) in cx.p.table.ids.entries() {
@@ -4263,6 +4263,13 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
     for (_, index) in cx.p.table.traits.entries() {
       if index != tr { continue }
       let (start, _) = declarations(cx, s, tr, at)?
+      // A built-in Display has no source impl. Specialize its slot for the
+      // original record so MakeDyn retains the same concrete receiver.
+      if cx.p.table.traits.get(shapes.QUANTITY_DISPLAY) == Some(tr) && units.dim(receiver) != "" {
+        let source = cx.p.by_name.get("<prelude>.quantity_display").ok_or(hir.reject(at, "prelude quantity display"))?
+        let (next, i) = instance(start, source, [receiver], at)?
+        return emit(cx, next, at, ty, Op.MakeDyn(v, [i]))
+      }
       let mut next = start
       let mut methods: Array[Int] = []
       for slot in cx.p.slots[tr] {
@@ -5116,6 +5123,13 @@ pub fn closing_rev[T](it: WgIter[T]) -> WgIter[T] {
   }
   """
 
+// A single Display slot for boxed SI values. The implementation uses the
+// target's usual renderer after dynamic dispatch, including on WasmGC.
+pub const QUANTITY_PRELUDE: String = r"""
+  pub trait WgQuantityDisplay { fn to_string(self: Self) -> String }
+  pub fn quantity_display[T](x: T) -> String { intrinsic_value_text(x) }
+  """
+
 // ADR 0364. An EnumSet is the ordered tree of a Set. Variants compare in
 // declaration order. Linked only after a library needs it, so the output of
 // every other program stays the same.
@@ -5785,6 +5799,11 @@ fn default_value(cx: Context, s: State, at: ir.Span, result: types.Ty) -> Result
 // The text of a value whose own type implements Display, or renders itself.
 // Only the outermost value uses its `to_string` (ADR 0104).
 fn displayed(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Result[Option[(State, Int)], Problem] {
+  if let types.Ty.TyDyn(r) = t {
+    if r.name == "Display" && !cx.p.table.traits.contains_key(r.name) {
+      return Ok(Some(dispatch_in(cx, s, t, "to_string", shapes.QUANTITY_DISPLAY, any_method(), [value], Ty.String, at)?))
+    }
+  }
   if t == types.Ty.TyNamed("std.octets.Bytes", []) {
     return Ok(Some(dispatch(cx, s, t, "render", [value], Ty.String, at)?))
   }
@@ -11216,4 +11235,13 @@ fn generic_affine_linear_newtype_and_oneshot_lower_to_core() {
   assert !native_user([("@", src)], []).unwrap().functions.is_empty()
   assert !selected_sources([("@", src)], features.wasm()).unwrap().functions.is_empty()
   assert !selected_sources([("@", src)], features.js()).unwrap().functions.is_empty()
+}
+
+@test
+fn quantity_display_retains_the_receiver() {
+  let lib = "pub fn intrinsic_value_text[T](x: T) -> String { \"\" }\n" + QUANTITY_PRELUDE
+  let src = "unit km = 1000 * Meter\nfn show(x: dyn Display) effects { Console } { println(x) }\nfn main() effects { Console } { show(Quantity[F64, km](1.0)) }"
+  let program = native_user([("@", src), ("<prelude>", lib)], []).unwrap()
+  assert program.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@quantity:Meter" })
+  assert program.functions.iter().any(fn(f: ir.Function) { f.declaration != None })
 }

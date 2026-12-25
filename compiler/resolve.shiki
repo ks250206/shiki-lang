@@ -1026,7 +1026,7 @@ pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]
     let from_pkg = packages.get(path).unwrap_or("")
     let mut next: Array[String] = []
     // A module that does not parse is where `load` stops.
-    let parsed = match cached.get(path) { Some(tree) => Ok(tree), None => parser.parse_with(source, []) }
+    let parsed = match cached.get(path) { Some(tree) => Ok(tree), None => parser.discover(source, []) }
     if let Ok(tree) = parsed {
       trees = trees.insert(path, tree)
       for imp in tree.imports {
@@ -1249,7 +1249,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   }
   let parsed = match l.parsed.get(path) {
     Some(tree) => tree,
-    None => match parser.parse_with(source, []) {
+    None => match parser.discover(source, []) {
       Ok(p) => p,
       Err(d) => return Err(located(file, d)),
     },
@@ -1335,6 +1335,49 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       let home = if target == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { declaring_path(module_at(l, l.ids.get(target).unwrap()), n.text) }
       selected = selected.insert(n.text, home)
       if imp.visibility == Visibility.Public { reexports = reexports.insert(n.text, home) }
+    }
+  }
+  // Unit scales are needed when lowering the syntax of constructors and
+  // conversion methods, including methods whose argument parsed as a value.
+  let mut measures: Map[String, ast.UnitAlias] = Map.new()
+  for imp in program.imports {
+    let dep = module_at(l, l.ids.get(aliases.get(imp.alias.text).unwrap()).unwrap())
+    let mut available = dep.program.unit_aliases
+    for (key, owner) in dep.reexports.iter() {
+      let home = module_at(l, l.ids.get(owner).unwrap())
+      for u in home.program.unit_aliases { if u.name.text == key { available = available.push(u) } }
+    }
+    for u in available {
+      let key = u.name.text
+      let qualified = imp.names.is_empty()
+      if !qualified && !imp.names.iter().any(fn(n: Name) { n.text == key }) { continue }
+      if let Some(reason) = hidden_name(dep, u.visibility, package) {
+        if qualified { continue }
+        return Err(problem("SHK-N004", at(file, imp.alias.span), "'" + imp.path + "." + key + "' is " + reason))
+      }
+      measures = measures.insert(if qualified { imp.alias.text + "." + key } else { key }, u)
+    }
+  }
+  let program = if program.deferred_units || !measures.is_empty() {
+    let mut implicit: Array[(String, String)] = []
+    for imp in parsed.imports {
+      if imp.alias.span.end == 0 { implicit = implicit.push((imp.alias.text, imp.path)) }
+    }
+    let full = match parser.parse_units(source, implicit, measures) { Ok(tree) => tree, Err(d) => return Err(located(file, d)) }
+    Program { imports: program.imports, ..full }
+  } else { program }
+  if !program.unit_aliases.is_empty() || !measures.is_empty() {
+    let mut taken = written
+    for n in declared_names(program) {
+      taken = taken.insert(n.text)
+      if measures.contains_key(n.text) {
+        return Err(problem("SHK-N002", at(file, n.span), "declaration conflicts with imported SI unit '" + n.text + "'"))
+      }
+    }
+    for u in program.unit_aliases {
+      if taken.contains(u.name.text) || PRELUDE_TYPES.contains(u.name.text) || program.macros.iter().any(fn(f: ast.Function) { f.signature.name.text == u.name.text }) {
+        return Err(problem("SHK-N002", at(file, u.name.span), "conflicting SI unit declaration '" + u.name.text + "'"))
+      }
     }
   }
   // Evaluate after visiting imports, retaining the original DFS file ids.
@@ -2030,7 +2073,10 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
       }
       seen = seen.insert(n.text)
       let home = module_at(l, l.ids.get(declaring_path(dep, n.text)).unwrap())
-      let visible = [home.types.get(n.text), home.values.get(n.text)]
+      let mut visible = [home.types.get(n.text), home.values.get(n.text)]
+      for u in home.program.unit_aliases {
+        if u.name.text == n.text { visible = visible.push(Some(u.visibility)) }
+      }
       let vis = comptime.macro_visibility(l.libraries.get(target).unwrap(), n.text)
       if vis.is_some() && imp.visibility == Visibility.Public && visible[0] == None && visible[1] == None {
         return Err(problem("SHK-P001", site, "`pub import` cannot re-export the macro '" + n.text + "'; importers import it from " + imp.path + " itself"))
@@ -2042,7 +2088,7 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
       if vis == Some(Visibility.Private) {
         return Err(problem("SHK-N004", site, "'" + imp.path + "." + n.text + "' is private"))
       }
-      if visible[0] == None && visible[1] == None {
+      if visible.len() == 2 && visible[0] == None && visible[1] == None {
         return Err(problem("SHK-N001", site, "unknown name '" + imp.path + "." + n.text + "'"))
       }
       let mut reason: Option[String] = None
@@ -2998,7 +3044,7 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
     return if count == 0 { Ok(Ty.TyStrView) } else { Err(problem("SHK-T002", site, "StrView takes no type arguments")) }
   }
   if text == "Quantity" && count == 2 {
-    return Ok(units.quantity(head(args[1])))
+    return units.quantity(head(args[1])).map_err(fn(msg) { problem("SHK-T010", site, msg) })
   }
   if text == "Vector" && count != 2 {
     return Err(problem("SHK-T002", site, "Vector expects an element type and a length: Vector[T, N]"))

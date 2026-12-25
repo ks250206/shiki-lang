@@ -35,6 +35,38 @@ fn main() effects { Console } {
 
 同じ次元の量どうしの比のような無次元量（`One`）は、単位を付けずに数値だけを表示します。`Quantity[F64, Meter](3.0) / Quantity[F64, Meter](2.0)` は `1.5` と表示されます。
 
+## Stage 2 で換算単位を宣言する
+
+`unit` で既存の単位式に名前と倍率を付けます。たとえば `measures.shiki` に次の宣言を書きます。
+
+```text
+module measures
+pub unit km = 1000 * Meter
+pub unit ms = Milli[Second]
+pub unit kWh = Kilo[Watt] * Hour
+```
+
+モジュールに別名を付けても、使う単位だけを取り込んでもかまいません。`format_unit` は宣言した名前を単位記号として使います。
+
+```text
+import measures as u
+import measures.{ms}
+unit route = u.km
+
+fn main() effects { Console } {
+  let d = Quantity[F64, route](2.5)
+  println(d)
+  println(d.format_unit(u.km, 3))
+  println(d / Quantity[F64, ms](500.0))
+}
+```
+
+順に `2500 Meter`、`2.50 km`、`5000 MeterPerSecond` と表示します。構築時に一度だけ倍率を掛けます。型注釈では次元を検査します。`d.value()` は SI 単位の値を、`d.to(u.km)` はキロメートルでの値を、それぞれ `F64` で返します。
+
+使える基本次元は SI の 7 つです。倍率を明記する場合は正の有限な数値リテラルを使います。`eV`、`Angstrom`、`bar` は組み込みです。名前の重複、循環参照、独自のオフセット、摂氏や華氏の別名はエラーです。温度差には `DeltaKelvin` を使います。未知の次元は 0 乗する場合もコンパイル時に `SHK-T010` になります。無次元は `One` と書きます。Stage 0 専用 CLI では、取り込み先も含めて単位宣言があると `SHK-B002` になります。
+
+Native Core で局所的な計算を 10 万回繰り返す実験では、逃避解析を無効にすると一時的な物理量の割り当てが 40 万回、有効にすると 0 回でした。出力はどちらも `1250087500` です。`Option`、クロージャ、`dyn Display` などを通じて外に渡る物理量は従来の表現を保ちます。
+
 ## 電池の比容量とイオン伝導度
 
 `Quantity[F64, Milli[Ampere]](2.5)` は 2.5 mA を表します。入力時に A に換算するため、`.value()` は `0.0025` を返します。型注釈の `Milli[Ampere]` と `Ampere` は同じ次元で、代入によって値が再度換算されることはありません。

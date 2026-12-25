@@ -279,6 +279,9 @@ pub fn lexical_reason(source: String) -> String {
     if w == "handle" && group_handler(words, kinds, i) {
       return "effect group handler"
     }
+    if w == "unit" && i + 2 < n && kinds[i + 1] == lexer.Kind.Ident && words[i + 2] == "=" {
+      return "user-defined SI unit"
+    }
     if w == "dimension" && i + 1 < n && kinds[i + 1] == lexer.Kind.Ident {
       let prev = if i > 0 { words[i - 1] } else { "" }
       if prev == "" || prev == "pub" || prev == "}" || prev == ";" {
@@ -1042,6 +1045,9 @@ pub fn program_reason(p: Program) -> String {
   let env = build_type_env_single(p)
   if program_has_local_affine(env, 0, p) {
     return "local affine borrow"
+  }
+  if !p.unit_aliases.is_empty() {
+    return "user-defined SI unit"
   }
   for s in p.structs {
     if s.affine && !s.invariants.is_empty() {

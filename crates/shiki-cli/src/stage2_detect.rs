@@ -433,6 +433,13 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
         if w == "handle" && group_handler(tokens, i) {
             return Some("effect group handler");
         }
+        if w == "unit"
+            && i + 2 < n
+            && tokens[i + 1].kind == Kind::Ident
+            && tokens[i + 2].text == "="
+        {
+            return Some("user-defined SI unit");
+        }
         if w == "dimension" && i + 1 < n && tokens[i + 1].kind == Kind::Ident {
             let prev = i.checked_sub(1).map_or("", |k| tokens[k].text);
             if matches!(prev, "" | "pub" | "}" | ";") {

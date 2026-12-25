@@ -753,7 +753,9 @@ pub fn emit(pkg: hir.Package, p: ir.Program) -> Result[Module, Unsupported] {
       })
     })
   })
-  if !numeric && !p.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@Complex" }) {
+  // Quantity constructors and conversions use the numeric runtime even
+  // when the program contains no other scientific scalar.
+  if !numeric && !p.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@Complex" || a.item.name.starts_with("@quantity:") }) {
     check_assertions(p)?
     check_portable_subset(p)?
   }

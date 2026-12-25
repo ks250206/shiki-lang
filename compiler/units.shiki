@@ -40,21 +40,41 @@ pub fn scaling_error(d: String) -> String {
   "a " + d + " temperature cannot be multiplied, divided or raised to a power, because 0 " + d + " is not absolute zero; convert it to Kelvin first (let t: Quantity[F64, Kelvin] = ...), or use Delta" + d + " for a temperature difference"
 }
 
-fn powers(name: String) -> Array[Int] {
+// Only One or a checked cancellation can denote the zero vector. Internal
+// compound names contain a nonempty list of distinct SI base^exponent terms.
+fn powers(name: String) -> Result[Array[Int], String] {
   for (key, v) in dimensions() {
     if key == name || key == "DeltaKelvin" && absolute(name) {
-      return v
+      return Ok(v)
     }
+  }
+  let invalid = "unknown SI dimension '" + name + "'"
+  if name == "" {
+    return Err(invalid)
   }
   let mut out = [0, 0, 0, 0, 0, 0, 0]
   for part in name.split(" ") {
-    if let Some((base, n)) = part.split_once("^") {
-      for i in 0..<BASE.len() {
-        if BASE[i] == base { out[i] = n.to_int().unwrap_or(0) }
-      }
+    let (base, raw) = part.split_once("^").ok_or(invalid)?
+    let i = BASE.iter().position(fn(key: String) { key == base }).ok_or(invalid)?
+    let n = raw.to_int().ok_or(invalid)?
+    if out[i] != 0 || n == 0 || n < -32768 || n > 32767 || raw != n.to_string() {
+      return Err(invalid)
     }
+    out[i] = n
   }
-  out
+  Ok(out)
+}
+
+@test
+fn checked_si_dimensions() {
+  assert powers("One").unwrap() == [0, 0, 0, 0, 0, 0, 0]
+  assert powers("kg^1 m^-3").unwrap() == [1, -3, 0, 0, 0, 0, 0]
+  assert combine("Meter", "/", "Meter").unwrap() == "One"
+  for d in ["", "Unknown", "m^1 x^2", "m^bad", "kg^0", "s^1 s^2", "m^32768"] {
+    assert powers(d).is_err()
+    assert power(d, 1).is_err()
+    assert quantity(d).is_err()
+  }
 }
 
 fn canonical(v: Array[Int]) -> String {
@@ -73,11 +93,11 @@ fn canonical(v: Array[Int]) -> String {
   terms.join(" ")
 }
 
-pub fn combine(a: String, op: String, b: String) -> String {
-  let mut x = powers(a)
-  let y = powers(b)
+pub fn combine(a: String, op: String, b: String) -> Result[String, String] {
+  let mut x = powers(a)?
+  let y = powers(b)?
   for i in 0..<7 { x[i] += if op == "*" { y[i] } else { -y[i] } }
-  canonical(x)
+  Ok(canonical(x))
 }
 
 pub fn scale_power(scale: F64, n: Int) -> F64 {
@@ -92,25 +112,26 @@ pub fn scale_power(scale: F64, n: Int) -> F64 {
   if n < 0 { 1.0 / out } else { out }
 }
 
-pub fn power(a: String, n: Int) -> String {
+pub fn power(a: String, n: Int) -> Result[String, String] {
+  let v = powers(a)?
   if n == 1 {
-    return a
+    return Ok(a)
   }
   if n < -32768 || n > 32767 {
-    return ""
+    return Ok("")
   }
-  canonical(powers(a).iter().map(fn(x: Int) { x * n }).collect())
+  Ok(canonical(v.iter().map(fn(x: Int) { x * n }).collect()))
 }
 
-pub fn dimension(name: String) -> types.Dim {
-  let v = powers(name)
+fn dimension(name: String) -> Result[types.Dim, String] {
+  let v = powers(name)?
   let scale = match name {
     "Kelvin" => types.TempScale.Kelvin,
     "Celsius" => types.TempScale.Celsius,
     "Fahrenheit" => types.TempScale.Fahrenheit,
     _ => types.TempScale.Linear,
   }
-  types.Dim { name, kg: v[0], m: v[1], s: v[2], a: v[3], k: v[4], mol: v[5], cd: v[6], scale }
+  Ok(types.Dim { name, kg: v[0], m: v[1], s: v[2], a: v[3], k: v[4], mol: v[5], cd: v[6], scale })
 }
 
 fn same_exponents(a: types.Dim, b: types.Dim) -> Bool {
@@ -134,14 +155,14 @@ pub fn combine_dim(a: types.Dim, op: String, b: types.Dim) -> Option[types.Dim] 
   }
 }
 
-pub fn quantity(dim: String) -> Ty { Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(dimension(dim))]) }
+pub fn quantity(dim: String) -> Result[Ty, String] { Ok(quantity_dim(dimension(dim)?)) }
 pub fn quantity_dim(d: types.Dim) -> Ty { Ty.TyNamed("Quantity", [Ty.TyF64, Ty.TyDim(d)]) }
 pub fn complex(t: Ty) -> Ty { Ty.TyNamed("Complex", [t]) }
 pub fn dim_of(t: Ty) -> Option[types.Dim] {
   match t {
     Ty.TyNamed("Quantity", args) if args.len() == 2 => match args[1] {
       Ty.TyDim(d) => Some(d),
-      Ty.TyOther(d) => Some(dimension(d)),
+      Ty.TyOther(d) => match dimension(d) { Ok(v) => Some(v), Err(_) => None },
       _ => None,
     },
     _ => None,
@@ -175,7 +196,7 @@ pub fn arithmetic(a: Ty, op: String, b: Ty) -> Result[Option[Ty], String] {
       if op == "+" {
         return Err("cannot add two temperatures (" + x + " + " + y + "); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit")
       }
-      return Ok(Some(quantity("DeltaKelvin")))
+      return Ok(Some(quantity("DeltaKelvin")?))
     }
     if x == "DeltaKelvin" && ry.scale != types.TempScale.Linear && op == "-" {
       return Err("cannot subtract a temperature from a temperature difference (DeltaKelvin - " + y + "); write temperature - difference")
@@ -196,8 +217,8 @@ pub fn arithmetic(a: Ty, op: String, b: Ty) -> Result[Option[Ty], String] {
       if x == "" && y == "" {
         return Ok(Some(complex(Ty.TyF64)))
       }
-      let lx = match dx { Some(d) => d, None => dimension("One") }
-      let ry = match dy { Some(d) => d, None => dimension("One") }
+      let lx = match dx { Some(d) => d, None => dimension("One")? }
+      let ry = match dy { Some(d) => d, None => dimension("One")? }
       let d = match combine_dim(lx, op, ry) {
         Some(d) => d,
         None => return Err("dimension exponent overflow"),
@@ -249,12 +270,12 @@ pub fn method(t: Ty, name: String) -> Option[Ty] {
   }
 }
 
-pub fn sqrt_dimension(d: String) -> String {
-  let v = powers(d)
+pub fn sqrt_dimension(d: String) -> Result[String, String] {
+  let v = powers(d)?
   if v.iter().any(fn(x: Int) { x % 2 != 0 }) {
-    return ""
+    return Ok("")
   }
-  canonical(v.iter().map(fn(x: Int) { x / 2 }).collect())
+  Ok(canonical(v.iter().map(fn(x: Int) { x / 2 }).collect()))
 }
 
 // Prefix factors and unit aliases mirror shiki_syntax::parser::units.

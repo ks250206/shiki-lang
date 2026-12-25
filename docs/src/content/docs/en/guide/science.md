@@ -29,6 +29,38 @@ fn main() effects { Console } {
 true
 ```
 
+### Declaring a unit in Stage 2
+
+A unit declaration gives a name to a linear conversion. For example, put the following in `measures.shiki`.
+
+```text
+module measures
+pub unit km = 1000 * Meter
+pub unit ms = Milli[Second]
+pub unit kWh = Kilo[Watt] * Hour
+```
+
+Import a module under a short name or select individual units. The declaration name supplies the symbol for `format_unit`.
+
+```text
+import measures as u
+import measures.{ms}
+unit route = u.km
+
+fn main() effects { Console } {
+  let d = Quantity[F64, route](2.5)
+  println(d)
+  println(d.format_unit(u.km, 3))
+  println(d / Quantity[F64, ms](500.0))
+}
+```
+
+The three lines are `2500 Meter`, `2.50 km` and `5000 MeterPerSecond`. Construction multiplies by the scale once. An annotation checks the dimension. Use `d.value()` for the SI magnitude and `d.to(u.km)` for the number of kilometres. Both return an `F64`.
+
+The seven SI axes stay fixed. Use a finite, positive literal for the optional multiplier. Built-ins such as `eV`, `Angstrom` and `bar` are already available. Duplicate names, cycles, custom offsets and aliases of Celsius or Fahrenheit are errors. Use `DeltaKelvin` for temperature differences. Unknown dimensions now fail at compile time (`SHK-T010`), even before raising them to power zero. Use `One` for a dimensionless quantity. A Stage 0-only CLI reports `SHK-B002` for declarations, including imported ones.
+
+In the Native Core experiment, 100,000 loop iterations used 400,000 temporary boxes with escape analysis disabled and zero with it enabled. Both runs printed `1250087500`. The compiler keeps the existing representation when a quantity escapes, for example through `Option`, a closure or `dyn Display`.
+
 ## Reverse-Mode Automatic Differentiation
 
 Compute exact gradients, value-and-gradient pairs, second derivatives, and Hessian-vector products on `F64`, `Array[F64]`, and `Tensor`:

@@ -465,6 +465,10 @@ name = "selfhost_phase17_derive_templates"
 path = "tests/selfhost_phase17_derive_templates.rs"
 
 [[test]]
+name = "selfhost_phase17_units"
+path = "tests/selfhost_phase17_units.rs"
+
+[[test]]
 name = "selfhost_phase17_m0"
 path = "tests/selfhost_phase17_m0.rs"
 

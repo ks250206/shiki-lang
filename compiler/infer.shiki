@@ -1445,7 +1445,7 @@ fn infer_kind(st: St, id: Int, e: Expr, k: ExprKind, hint: Option[Ty]) -> Out {
           return Err(fail(st, e.span, "SHK-T009", "CSV requires a rank-2 tensor"))
         }
         let (st, _) = expect(st, input, Ty.TyF64)?
-        return Ok((st, units.quantity(text.substring(14, text.len() - 1).unwrap())))
+        return Ok((st, units.quantity(text.substring(14, text.len() - 1).unwrap()).map_err(fn(msg) { fail(st, e.span, "SHK-T010", msg) })?))
       }
       let t = tensor.construct(text)
       let size = types.shape_size(t)
@@ -4555,11 +4555,11 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       if units.shifted(dim) {
         return Err(fail(st, n.span, "SHK-T010", units.scaling_error(dim)))
       }
-      let d = units.sqrt_dimension(dim)
+      let d = units.sqrt_dimension(dim).map_err(fn(msg) { fail(st, n.span, "SHK-T010", msg) })?
       if d == "" {
         return Err(fail(st, n.span, "SHK-T010", "quantity sqrt requires even unit exponents"))
       }
-      return apply(st, n, types.function([], units.quantity(d)), args, true)
+      return apply(st, n, types.function([], units.quantity(d).map_err(fn(msg) { fail(st, n.span, "SHK-T010", msg) })?), args, true)
     }
     if n.text == "pow" || n.text == "powi" {
       arity(st, n, 1, args.len())?
@@ -5750,9 +5750,9 @@ fn quantity_power(st: St, d: String, id: Int) -> Result[Ty, Problem] {
     return Err(fail(st, st.arena[id].span, "SHK-T010", units.scaling_error(d)))
   }
   if let Some(ExprKind.Lit(lexer.Literal.Int(n))) = kind_of(st, id) {
-    let out = units.power(d, n)
+    let out = units.power(d, n).map_err(fn(msg) { fail(st, st.arena[id].span, "SHK-T010", msg) })?
     if out != "" {
-      return Ok(units.quantity(out))
+      return units.quantity(out).map_err(fn(msg) { fail(st, st.arena[id].span, "SHK-T010", msg) })
     }
   }
   Err(fail(st, st.arena[id].span, "SHK-T010", "quantity power requires a literal integer and dimensions within the signed 16-bit range"))
