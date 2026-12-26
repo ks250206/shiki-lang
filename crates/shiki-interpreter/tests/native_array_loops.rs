@@ -1034,7 +1034,7 @@ fn main() {{ assert sum([1],[2],[3],[4]) == 70 }}
     );
     let clif = parity(&src);
     let sum = clif.split("\n}").next().unwrap();
-    assert_eq!(sum.matches("uload16").count(), (7 + 6) * 4, "{sum}");
+    assert_eq!(stride_loads(sum), (7 + 6) * 4, "{sum}");
 }
 
 #[test]

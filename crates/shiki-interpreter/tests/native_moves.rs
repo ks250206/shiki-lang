@@ -499,8 +499,36 @@ fn main() {
     }
     assert c.nodes[0].next == -1 && c.nodes[0].key == "item_127"
 }"#;
-    for src in [matrix, lu, maze, cache] {
-        let (on, off, trap) = compare("row_and_guarded_field_updates_remove_repeated_copies", src);
+    let test = "row_and_guarded_field_updates_remove_repeated_copies";
+    // Fused concatenation counts the shared literal prefix as CoW (#804).
+    // Measure it in isolation so even one extra row copy fails the cache test.
+    let (prefix, generic_prefix, trap) = compare(
+        test,
+        r#"fn main() {
+            let mut key = ""
+            for i in 0..<128 { key = "item_" + i.to_string() }
+            assert key == "item_127"
+        }"#,
+    );
+    assert_eq!(trap, None);
+    assert_eq!(prefix, generic_prefix);
+    assert_eq!(
+        prefix,
+        Copies {
+            count: 128,
+            bytes: 128 * "item_".len()
+        }
+    );
+    let (on, off, trap) = compare(test, cache);
+    assert_eq!(trap, None);
+    assert_eq!(on, prefix);
+    assert!(
+        off.count >= prefix.count + 100 && off.bytes > prefix.bytes,
+        "{off:?}"
+    );
+
+    for src in [matrix, lu, maze] {
+        let (on, off, trap) = compare(test, src);
         assert_eq!(trap, None);
         assert!(off.count >= 100, "{off:?}\n{src}");
         assert!(
