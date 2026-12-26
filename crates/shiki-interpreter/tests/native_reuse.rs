@@ -156,9 +156,10 @@ fn a_unique_tree_is_rebuilt_in_place() {
         "{TREE}\nfn main() {{ let t = bump(bump(build(0, 100), 1), 2)\n assert sum(t) == 5250 }}"
     );
     let [off, on] = run("a_unique_tree_is_rebuilt_in_place", &src, None);
-    // 100 nodes and 101 leaves, rebuilt twice without one new allocation.
-    assert_eq!(off.alloc_count, 3 * 201);
-    assert_eq!((on.alloc_count, on.reuse_hit_count), (201, 402));
+    // Rebuild 100 nodes twice. The 101 leaves have static storage.
+    assert_eq!(off.alloc_count, 3 * 100);
+    assert_eq!((on.alloc_count, on.reuse_hit_count), (100, 200));
+    assert_eq!(on.reuse_incompatible_count, 202);
     assert_eq!(on.reuse_candidate_count, 402);
     // The children move out instead of being retained and released.
     assert!(on.retain_count < off.retain_count, "{on:?} {off:?}");
@@ -171,7 +172,8 @@ fn a_shared_tree_is_never_changed() {
     );
     let [off, on] = run("a_shared_tree_is_never_changed", &src, None);
     assert_eq!((on.alloc_count, on.reuse_hit_count), (off.alloc_count, 0));
-    assert_eq!(on.reuse_shared_count, 201);
+    assert_eq!(on.reuse_shared_count, 100);
+    assert_eq!(on.reuse_incompatible_count, 101);
     assert_eq!(on.retain_count, off.retain_count);
 }
 
@@ -191,7 +193,7 @@ fn main() {{
     let [_, on] = run("sharing_is_decided_per_node", &src, None);
     assert_eq!(
         (on.reuse_hit_count, on.reuse_shared_count),
-        (2, 7),
+        (1, 3),
         "{on:?}"
     );
 }
@@ -241,7 +243,8 @@ fn main() {{
     // `balance` builds each node in its scrutinee tuple or in a matched
     // child. `ins` hands the children to that call and has no constructor on
     // the way, so those candidates are freed.
-    assert_eq!(on.reuse_shared_count + on.reuse_incompatible_count, 0);
+    assert_eq!(on.reuse_shared_count, 0);
+    assert_eq!(on.reuse_incompatible_count, 300); // one immortal E per insertion
     assert!(on.reuse_hit_count > on.reuse_abandoned_count, "{on:?}");
     assert!(
         on.alloc_count * 100 < off.alloc_count * 55,

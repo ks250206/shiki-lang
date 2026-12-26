@@ -352,6 +352,7 @@ static int task_open(Context *ctx) {
     host_clock(1, &origin);
 #endif
     if (workers > 64) workers = 64;
+    start_workers(); // executor_open may immediately start callback threads.
     if (shiki_host_v2_check_abi(SHIKI_HOST_V2_ABI_VERSION) ||
         shiki_host_v2_executor_open(&callbacks, (uint32_t)workers, &root_task.id))
         return 0;

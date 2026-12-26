@@ -37,6 +37,8 @@ static size_t spawned, joined, most_leased;
 static size_t data_leased;
 static int test_pthread_create(pthread_t *t, const pthread_attr_t *a,
                                void *(*fn)(void *), void *arg) {
+  extern unsigned int shiki_rt_workers_started;
+  assert(__atomic_load_n(&shiki_rt_workers_started, __ATOMIC_ACQUIRE) == 1);
   unsigned index = __atomic_fetch_add(&spawn_index, 1, __ATOMIC_RELAXED);
   if (index < 64 && (spawn_fail_mask >> index) & 1) return EAGAIN;
   size_t leased = __atomic_load_n(&data_leased, __ATOMIC_RELAXED);
@@ -846,6 +848,7 @@ static void contention(Frame *f) {
       data_limit = limit;
       data_polling = tasks;
       most_leased = 0;
+      start_workers();
       for (int i = 0; i < 4; ++i) assert(!(pthread_create)(&t[i], NULL, client, &xs));
       for (int i = 0; i < 4; ++i) assert(!(pthread_join)(t[i], NULL));
       assert(most_leased < limit && most_leased <= 4 - tasks && !data_leased);
@@ -865,6 +868,7 @@ int main(void) {
   data_grain = 1; // Split at once.
   assert(data_width() <= CPUS);
   data_limit = CPUS;
+  assert(!workers_started());
   representations(root);
   kernels();
   updates(root);
@@ -875,6 +879,7 @@ int main(void) {
   joins(root);
   measured(root);
   nesting(root);
+  assert(workers_started());
   contention(root);
   shiki_rt_finish(root, NULL, NULL, NULL, UINT32_MAX, 0);
   printf("alloc_count=%zu free_count=%zu retain_count=%zu release_count=%zu\n",

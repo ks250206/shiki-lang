@@ -499,8 +499,8 @@ fn main() effects { Console } {
         .unwrap()
         .1;
     assert!(
-        // A wrapper built in the storage of a dead one (#617) is still boxed.
-        disabled.alloc_count + disabled.reuse_hit_count >= 250,
+        // Nonempty wrappers include reused boxes (#617). None is static.
+        disabled.alloc_count + disabled.reuse_hit_count == 239,
         "boxed baseline must allocate Option/Result wrappers, got {disabled:?}"
     );
     assert_eq!(
@@ -568,15 +568,15 @@ fn main() effects { Console } {
         .find(|(c, _)| c.option_repr && !c.simd)
         .unwrap()
         .1;
-    // Only the setup values (`"式"`, `"ネイティブ"`, `words`, `nums`, `"ok"`, `[7, 8]`,
-    // `pair`, plus the final printed 2-element array) allocate when `option-repr` is on!
+    // Only words, nums, [7, 8], pair and the final printed array allocate.
     assert_eq!(
-        enabled.alloc_count, 8,
+        enabled.alloc_count, 5,
         "NicheOption must allocate 0 outer Option boxes across all 120 loop lookups + 6 prints"
     );
     assert!(
-        disabled.alloc_count >= enabled.alloc_count + 120,
-        "disabled option-repr should allocate >= 120 extra Option boxes: disabled={disabled:?}, enabled={enabled:?}"
+        // 27 + 20 + 10 successful lookups in the loop, plus three outside.
+        disabled.alloc_count == enabled.alloc_count + 60,
+        "only Some needs a box: disabled={disabled:?}, enabled={enabled:?}"
     );
 }
 
@@ -688,10 +688,9 @@ fn main() effects { Console } {
         .find(|(c, _)| c.option_repr && !c.simd)
         .unwrap()
         .1;
-    // All 25 `Ok(i * 3)` iterations + `run_job(4, 5)` do 0 Result allocations;
-    // only string literals ("defer-job" x2, "non-positive" x1, "errdefer-job" x1) allocate!
-    assert_eq!(enabled.alloc_count, 4);
-    assert!(disabled.alloc_count >= 30);
+    // The error and cleanup literals also use static owners.
+    assert_eq!(enabled.alloc_count, 0);
+    assert!(disabled.alloc_count + disabled.reuse_hit_count >= 30);
 }
 
 #[test]
@@ -1660,8 +1659,41 @@ fn main() effects {{ Console }} {{
         let err = run_interpreter(&src).1.unwrap_err();
         assert_eq!(err.span.start, src.find(expr).unwrap());
         for (_, counts) in assert_differential_all_configs(&src) {
-            assert!(counts.alloc_count >= 2);
+            assert_eq!(counts.alloc_count, 1); // xs only
             assert_eq!(counts.alloc_count, counts.free_count);
         }
     }
+}
+
+#[test]
+fn static_owners_are_non_null_and_survive_cow() {
+    let literals = r#"
+enum Tree { Leaf, Node(Int) }
+fn leaf() -> Tree { Leaf }
+fn main() effects { Console } {
+    println(leaf())
+    println("")
+    println("a雪b")
+    println("longer than an inline text allocation")
+}
+"#;
+    for (_, c) in assert_differential_all_configs(literals) {
+        assert_eq!((c.alloc_count, c.retain_count, c.release_count), (0, 0, 0));
+    }
+    let cow = r#"
+enum Tree { Leaf, Node(Int) }
+fn append(mut s: String) -> String { s += "!"
+    s }
+fn main() effects { Console } {
+    let x = "a雪b"
+    let strings: Array[Option[String]] = [Some(""), Some(x), None]
+    let trees: Array[Option[Tree]] = [Some(Leaf), None]
+    println(strings)
+    println(trees)
+    println(append(x))
+    println(x)
+    println(strings)
+}
+"#;
+    assert_differential_all_configs(cow);
 }

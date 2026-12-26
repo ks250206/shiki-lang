@@ -501,7 +501,13 @@ fn rc_load_matches_worker_configuration() {
                 .unwrap()
                 .clif;
         assert!(code.contains("+64"), "{code}");
-        assert_eq!(code.contains("atomic_load"), import.is_some(), "{code}");
+        assert_eq!(
+            m.get_name("shiki_rt_workers_started").is_some(),
+            import.is_some()
+        );
+        for load in ["atomic_load.i32", "atomic_load.i64"] {
+            assert_eq!(code.contains(load), import.is_some(), "{code}");
+        }
     }
     assert!(native_codegen::parallel_execution(false, false, true));
     assert!(native_codegen::TASK_HOST.contains(&"Channel.new"));
@@ -746,7 +752,7 @@ fn finite_slot_loop_observes_deadline_before_a_later_trap() {
 }
 
 #[test]
-fn narrow_f64_updates_fall_back_on_every_iteration() {
+fn exactly_representable_f64_updates_use_the_wide_loop() {
     let run = |first: &str, expected: &str| {
         let src = format!(
             r#"fn main() {{
@@ -768,11 +774,8 @@ fn narrow_f64_updates_fall_back_on_every_iteration() {
         assert_eq!(counts.alloc_count, counts.free_count);
         counts.opcode_count
     };
-    // Each result remains exactly representable in four bytes. Only the
-    // wide control can skip the four runtime Update operations.
-    let narrow = run("1.0", "1.5");
-    let wide = run("0.1", "0.6");
-    assert_eq!(narrow, wide + 4);
+    // Even when every value fits in binary32, both use the same 8 B lanes.
+    assert_eq!(run("1.0", "1.5"), run("0.1", "0.6"));
 }
 
 #[test]
@@ -803,4 +806,20 @@ fn two_versions_recheck_sharing_on_every_inner_loop_entry() {
         .unwrap();
     assert_eq!(counts.cow_count, 3);
     assert_eq!(counts.alloc_count, counts.free_count);
+}
+
+#[test]
+fn arithmetic_chain_normalizes_only_at_the_return_boundary() {
+    let clif = parity(
+        r#"
+fn chain(x: F64) -> F64 { ((x + 1.0) * x - x).sqrt() / x }
+fn main() { assert chain(0.0).is_nan() }
+"#,
+    );
+    let body = clif.split("\n}").next().unwrap();
+    assert_eq!(body.matches("fcmp uno").count(), 1, "{body}");
+    assert!(
+        body.find("fdiv").unwrap() < body.find("fcmp uno").unwrap(),
+        "{body}"
+    );
 }

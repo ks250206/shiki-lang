@@ -311,7 +311,12 @@ fn phase_1c_diagnostics_and_release_counts() {
             }
             assert_eq!(counts.len(), 2, "{path:?}");
             assert_eq!(counts[0], counts[1], "{path:?}");
-            assert!(counts[0] > 0);
+            if path.ends_with("bounds.shiki") {
+                // A literal and its borrowed view need no heap owner.
+                assert_eq!(counts[0], 0);
+            } else {
+                assert!(counts[0] > 0, "{path:?}");
+            }
             assert_eq!(stderrs[0], stderrs[1], "{path:?} json={json}");
         }
     }

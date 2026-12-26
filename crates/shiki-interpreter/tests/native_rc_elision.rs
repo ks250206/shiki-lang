@@ -453,7 +453,7 @@ fn switch_selector_and_payload_move_together() {
 #[test]
 fn defer_scope_keeps_in_place_reuse() {
     let counts = jit_counts(include_str!("rc/defer_loop.shiki"));
-    assert_eq!((counts.alloc_count, counts.retain_count), (3, 0));
+    assert_eq!((counts.alloc_count, counts.retain_count), (2, 0));
     let plan = plan_of(include_str!("rc/defer_loop.shiki"));
     assert!(plan.functions[0].blocks.iter().any(|b| {
         b.unwind.is_some()
@@ -468,7 +468,7 @@ fn defer_scope_keeps_in_place_reuse() {
 #[test]
 fn move_then_trap_through_handlers() {
     let counts = jit_counts(include_str!("rc/defer_trap.shiki"));
-    assert_eq!(counts.retain_count, 1);
+    assert_eq!(counts.retain_count, 0); // keep[0] is immortal
 }
 
 fn calls(plan: &abi::Plan) -> Vec<&abi::Step> {

@@ -284,9 +284,9 @@ static void seq_append(Frame *f, Header *h, size_t at, Slot src) {
   if (f->counts) f->counts->copy_bytes += n * h->stride;
 }
 
-/* Packed sources already prove the fits_narrow round trip. Different F64
-   widths widen once. Other mixed layouts go through logical Slots,
-   including AD values whose inner word identifies a tape entry. */
+/* A binary32 tensor view mixed with wide F64 widens once. Other mixed
+   layouts go through logical Slots, including AD values whose inner word
+   identifies a tape entry. */
 static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
   if ((a.kind != ARRAY && a.kind != BYTE_ARRAY) ||
       (b.kind != ARRAY && b.kind != BYTE_ARRAY)) return 0;

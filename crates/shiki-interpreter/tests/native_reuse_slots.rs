@@ -221,8 +221,9 @@ fn main() effects {{ Console }} {{
 }}\n"
     ));
     assert_eq!(tokens(&run.counts), [10, 9, 1, 0, 0]);
-    // The last push shares `p`: it copies the array and the text.
-    assert_eq!(run.counts.cow_count, 2);
+    // The initial append copies the static "a". The last push shares p
+    // and copies both the array and the text.
+    assert_eq!(run.counts.cow_count, 3);
     slots_are_shared(&run, "push");
 }
 

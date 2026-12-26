@@ -80,6 +80,8 @@ static size_t scalar_at(const unsigned char *p, size_t len, size_t index) {
 // short view that starts beyond the prefix is left to a direct scan.
 #define TEXT_BLOCK ((size_t)256)
 static int text_ascii(Header *h, size_t base, size_t n, size_t len) {
+  // Literal headers have a complete prefix, no writable cache.
+  if (immortal(h)) return base + n <= h->ascii_prefix;
   size_t prefix = text_load(&h->ascii_prefix), end = base + n;
   if (end <= prefix) return 1;
   if (base > prefix && len <= TEXT_BLOCK) return 0;
@@ -101,6 +103,7 @@ typedef struct {
 // Complete blocks up to byte `end`. Returns NULL when memory is short: the
 // caller then scans, and no text operation gains a new failure.
 static TextIndex *text_index(Header *h, size_t end) {
+  if (immortal(h)) return NULL;
 #if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
   TextIndex *t = _InterlockedCompareExchangePointer((void *volatile *)&h->pending, NULL, NULL);
 #elif defined(SHIKI_PARALLEL)
@@ -160,7 +163,8 @@ static size_t text_select(const Header *h, TextIndex *t, size_t base, size_t end
                           rank - text_load(&t->marks[lo]));
 }
 static size_t text_base(Slot v) {
-  return (size_t)((const char *)v.ptr - (const char *)v.owner->fields);
+  const void *base = immortal(v.owner) ? (const void *)(v.owner + 1) : v.owner->fields;
+  return (size_t)((const char *)v.ptr - (const char *)base);
 }
 
 static size_t length(Slot v) {
@@ -219,7 +223,7 @@ static int text_range(Slot v, int64_t start, int64_t end, size_t *from, size_t *
 // still share it, as do all parts of an allocation up to 4 KiB. A part
 // therefore retains at most 4 KiB or 64 times its own length.
 static int text_detached(Slot v) {
-  return v.owner && v.owner->capacity > 4096 && v.u.len < v.owner->capacity / 64;
+  return v.owner && !immortal(v.owner) && v.owner->capacity > 4096 && v.u.len < v.owner->capacity / 64;
 }
 static int copy_text_part(Frame *f, Slot v, Slot *out) {
   Header *h = allocate_text(f, v.u.len);

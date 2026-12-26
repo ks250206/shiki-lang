@@ -1488,12 +1488,15 @@ impl Direct<'_> {
                     }
                     ("ln", Ty::F64) => format!("fmath::log({})", self.expr(a)?),
                     ("value", q) if unit(q).is_some() => self.expr(a)?,
+                    ("sqrt", Ty::F64) => format!(
+                        "{{let r=({}).sqrt();if r.is_nan(){{f64::from_bits(0x7ff8_0000_0000_0000)}}else{{r}}}}",
+                        self.expr(a)?
+                    ),
                     ("abs" | "sqrt" | "is_finite", q) if unit(q).is_some() => {
                         format!("({}).{}()", self.expr(a)?, name.text)
                     }
                     (
-                        "abs" | "sqrt" | "round" | "floor" | "ceil" | "trunc" | "signum"
-                        | "is_finite",
+                        "abs" | "round" | "floor" | "ceil" | "trunc" | "signum" | "is_finite",
                         Ty::F64,
                     ) => {
                         format!("({}).{}()", self.expr(a)?, name.text)

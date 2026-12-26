@@ -123,9 +123,90 @@ pub(super) fn inlined(
         }
 }
 
+fn arithmetic(op: Intrinsic) -> bool {
+    use Intrinsic::*;
+    matches!(op, F64Add | F64Sub | F64Mul | F64Div | F64Sqrt)
+}
+
+/// NaNs in these registers can only be arithmetic NaNs. Carry them through
+/// loops initialized with numeric constants. At a merge with an arbitrary
+/// input (including from_bits or a projected payload), clean only the
+/// arithmetic predecessor. This keeps the raw input bit-exact even on a
+/// zero-trip loop. Never mark the entry parameters of a tail-recursive call.
+pub(super) fn deferred(f: &Function) -> BTreeSet<ValueId> {
+    let mut pending = BTreeSet::new();
+    let mut finite = BTreeSet::new();
+    for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+        match i.op {
+            Op::Intrinsic(op, _) if arithmetic(op) => {
+                pending.insert(i.result.id);
+            }
+            Op::Literal(Literal::F64(bits)) if !f64::from_bits(bits).is_nan() => {
+                finite.insert(i.result.id);
+            }
+            _ => {}
+        }
+    }
+    if pending.is_empty() {
+        return pending;
+    }
+    let mut users = BTreeMap::<_, Vec<_>>::new();
+    let mut reject = vec![];
+    for block in f.blocks.iter().skip(1) {
+        for d in &block.params {
+            if d.ty == IrTy::F64 {
+                pending.insert(d.id);
+            }
+        }
+    }
+    for block in &f.blocks {
+        for edge in ir::opt::cse::edges(&block.terminator.as_ref().unwrap().kind) {
+            let params = &f.blocks[edge.target.0].params;
+            let (payload, args) = params.split_at(params.len() - edge.args.len());
+            reject.extend(payload.iter().map(|d| d.id));
+            for (d, &v) in args.iter().zip(&edge.args) {
+                if pending.contains(&d.id) && !finite.contains(&v) {
+                    if pending.contains(&v) {
+                        users.entry(v).or_default().push(d.id);
+                    } else {
+                        reject.push(d.id);
+                    }
+                }
+            }
+        }
+    }
+    while let Some(id) = reject.pop() {
+        if pending.remove(&id)
+            && let Some(next) = users.remove(&id)
+        {
+            reject.extend(next);
+        }
+    }
+    pending
+}
+
 impl<M: Module> Slots<'_, '_, M> {
-    pub(super) fn read(&mut self, id: ValueId) -> Value {
+    fn raw(&mut self, id: ValueId) -> Value {
         self.body.b.use_var(self.regs[&id].var)
+    }
+
+    // All reads except further arithmetic and proven SSA transfers observe
+    // canonical bits. This includes spills, dense stores and direct calls.
+    pub(super) fn read(&mut self, id: ValueId) -> Value {
+        let value = self.raw(id);
+        if self.deferred.contains(&id) {
+            canonical_nan(&mut self.body.b, value)
+        } else {
+            value
+        }
+    }
+
+    pub(super) fn edge_value(&mut self, dst: ValueId, src: ValueId) -> Value {
+        if self.deferred.contains(&dst) {
+            self.raw(src)
+        } else {
+            self.read(src)
+        }
     }
 
     pub(super) fn define(&mut self, id: ValueId, value: Value) {
@@ -322,7 +403,11 @@ impl<M: Module> Slots<'_, '_, M> {
         if !self.regs.contains_key(&first) {
             return None;
         }
-        let x = self.read(first);
+        let x = if arithmetic(op) {
+            self.raw(first)
+        } else {
+            self.read(first)
+        };
         let b = &mut self.body.b;
         Some(match op {
             CharCode => x,
@@ -347,16 +432,10 @@ impl<M: Module> Slots<'_, '_, M> {
                     IntBitAnd => b.ins().band(x, y),
                     IntBitOr => b.ins().bor(x, y),
                     IntBitXor => b.ins().bxor(x, y),
-                    F64Add | F64Sub | F64Mul | F64Div => {
-                        let r = match op {
-                            F64Add => b.ins().fadd(x, y),
-                            F64Sub => b.ins().fsub(x, y),
-                            F64Mul => b.ins().fmul(x, y),
-                            F64Div => b.ins().fdiv(x, y),
-                            _ => unreachable!(),
-                        };
-                        canonical_nan(b, r)
-                    }
+                    F64Add => b.ins().fadd(x, y),
+                    F64Sub => b.ins().fsub(x, y),
+                    F64Mul => b.ins().fmul(x, y),
+                    F64Div => b.ins().fdiv(x, y),
                     _ => return None,
                 }
             }
@@ -420,8 +499,25 @@ impl<M: Module> Slots<'_, '_, M> {
         let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
         let base = b.ins().load(I64, flags, owner, FIELDS);
         let full = b.ins().icmp(IntCC::Equal, data, base);
-        let strong = if self.body.rt.parallel {
-            b.ins().atomic_load(I64, flags, owner)
+        let strong = if let Some(flag) = self.body.rt.worker_flag {
+            // Same one-way publication as memory.c. No flag import at all
+            // for programs which cannot start workers (#767).
+            let global = self.body.m.declare_data_in_func(flag, b.func);
+            let addr = b.ins().symbol_value(I64, global);
+            let started = b.ins().atomic_load(I32, flags, addr);
+            let serial = b.create_block();
+            let shared = b.create_block();
+            let join = b.create_block();
+            let count = b.append_block_param(join, I64);
+            b.ins().brif(started, shared, &[], serial, &[]);
+            b.switch_to_block(serial);
+            let plain = b.ins().load(I64, flags, owner, 0);
+            b.ins().jump(join, &[plain.into()]);
+            b.switch_to_block(shared);
+            let atomic = b.ins().atomic_load(I64, flags, owner);
+            b.ins().jump(join, &[atomic.into()]);
+            b.switch_to_block(join);
+            count
         } else {
             b.ins().load(I64, flags, owner, 0)
         };

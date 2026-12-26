@@ -207,6 +207,26 @@ static void flat_depths(Frame *f) {
   release(f, &root);
 }
 
+static void nan_keys(Frame *f) {
+  Slot raw = {.kind = FLOAT64, .word = INT64_C(0x7ff0000000000042)};
+  Slot sum = {.kind = FLOAT64, .word = rt_number(f->counts, 66, raw.word, 0, 0, NULL, 0)};
+  assert(sum.word == INT64_C(0x7ff8000000000000));
+  uint64_t a, b;
+  assert(hash_key(NULL, raw, &a) && hash_key(NULL, sum, &b) && a == b);
+  for (int set = 0; set <= 1; ++set) {
+    Slot root = {0}, v, value = set ? (Slot){.kind = BOOLEAN, .word = 1} : number(42);
+    change(f, &root, raw, value, 0);
+    change(f, &root, sum, value, 0);
+    raw.word ^= INT64_MIN;
+    assert(tree_size(root) == 1 && get_tree(f, &root, 0, raw, 32, &v) == 1 && v.word);
+    assert(project(v, 0).word == value.word);
+    release(f, &v);
+    change(f, &root, raw, number(0), 1);
+    assert(!tree_size(root));
+    release(f, &root);
+  }
+}
+
 static void flat_tracking(Frame *f) {
   Slot root = {0}, v;
   Slot real = {.kind = FLOAT64}, tracked = {.kind = FLOAT64, .inner = 17, .word = INT64_MIN};
@@ -390,6 +410,7 @@ static void parallel_maps(void) {
   for (int i = 0; i < 1024; ++i) change(&local, &root, number(i), number(i), 0);
   for (int i = 0; i < 4; ++i) {
     pins[i] = retain(&local, root);
+    start_workers();
     assert(!pthread_create(&threads[i], NULL, map_worker, &pins[i]));
   }
   for (int i = 0; i < 4; ++i) assert(!pthread_join(threads[i], NULL));
@@ -1243,6 +1264,7 @@ int main(void) {
   flat_cycles(root);
   flat_owners(root);
   flat_depths(root);
+  nan_keys(root);
   flat_tracking(root);
   persistent_maps(root);
   map_collisions(root);
