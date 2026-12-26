@@ -15,11 +15,15 @@ This suite records what Stage 2 generates for `wasm-gc`, `wasm` (WASI Preview 1)
 | `numeric` | `F64` and checked `Int` loop | direct | direct | direct |
 | `strings` | build, split and scan text | direct | direct | direct |
 | `adt` | recursive enums and matching | direct | direct | direct |
+| `tak` | recursive calls | direct | direct | direct |
+| `map` | insert, lookup and update | direct | direct | direct |
+| `bigint` | multiply-add with std.exact.BigInt | direct | direct | direct |
+| `db` | std.data inner join and grouped sum | direct | direct | direct |
 | `async_direct` | `await` without suspension | direct | direct | direct |
 | `async_tasks` | `Task.join`, `sleep`, `timeout`, `defer` | direct | direct | direct |
 | `http` | request handler | refused | refused by design | direct |
 
-“Direct” means Stage 2 published the module. On `wasm-gc` the Node harness grants `async` and awaits `host.main()` for each sample. The sleep and timeout in `async_tasks` use host timers. Its output must match the interpreter in argument order.
+“Direct” means Stage 2 published the module. On `wasm-gc` the Node harness grants `async` and `clock` and awaits `host.main()` for each sample. The sleep and timeout in `async_tasks` use host timers. Its output must match the interpreter in argument order.
 
 `http` on `wasip2` is a `wasi:http` proxy component. [#649](https://github.com/ks250206/shiki-lang/issues/649) will let other tasks, deadlines and cancellation progress while it waits. Preview 1 has no network, and the `wasm-gc` JavaScript host has no request handler.
 
@@ -41,6 +45,22 @@ python3 -B scripts/bench_wasm.py --json wasm.json --markdown wasm.md
 ```
 
 `SHIKI_STAGE2_BIN` with a standalone Stage 2 also works. A development build without Stage 2 is refused. `--case` limits the cases, and `--compare old.json` adds the change from an earlier report. Reports from another operating system, CPU, engine version or setting are declared incompatible. Another system release, a missing case or a different number of samples is listed with the comparison.
+
+## Cross-target measurements
+
+Use the same CLI as above, plus Go, a C compiler and GNU time at `/usr/bin/time` on Linux. WASI `bigint` needs the exact-domain provider. The runner probes Wasmtime with `-C collector=copying` and `drc` and reports the reason for any unavailable setting.
+
+```sh
+python3 -B scripts/bench_wasm_cross.py --json target/cross.json --markdown target/cross.md
+python3 -B scripts/bench_wasm_cross.py --case tak --case map --case bigint --case db
+# benchmarks-shiki @ 5c9e6c6
+python3 -B scripts/bench_wasm_cross.py --external ../benchmarks-shiki \
+  --rounds 1 --warmup 1 --iterations 2 --json target/external.json
+```
+
+The four new cases also check [Go and JS references](references/) against the interpreter. External mode checks every V8 call using the clean pinned checkout’s normalizer and expected files. It lists `1brc` (filesystem access) and `pidigits` (known timeout, #807) as skipped.
+
+The local suite defaults to three rounds with two warmups after the first call and five measured repeats. External mode defaults to one round, one warmup and two repeats. The report separates median cold, first-run and steady times, peak RSS, module bytes and host bytes. See [ADR 0435](../../specification/0435-wasm-cross-target-benchmark-harness.md) for measurement boundaries, results and collector guidance.
 
 ## The check
 

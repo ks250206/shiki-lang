@@ -15,11 +15,15 @@ Stage 2 が `wasm-gc`、`wasm`（WASI Preview 1）、`wasip2` 向けに生成す
 | `numeric` | `F64` と検査付き `Int` のループ | 直接生成 | 直接生成 | 直接生成 |
 | `strings` | 文字列の連結、分割、走査 | 直接生成 | 直接生成 | 直接生成 |
 | `adt` | 再帰する列挙型とパターン照合 | 直接生成 | 直接生成 | 直接生成 |
+| `tak` | 再帰呼び出し | 直接生成 | 直接生成 | 直接生成 |
+| `map` | 挿入・検索・更新 | 直接生成 | 直接生成 | 直接生成 |
+| `bigint` | std.exact.BigInt の積和 | 直接生成 | 直接生成 | 直接生成 |
+| `db` | std.data の内部結合とグループ別の合計 | 直接生成 | 直接生成 | 直接生成 |
 | `async_direct` | 中断しない `await` | 直接生成 | 直接生成 | 直接生成 |
 | `async_tasks` | `Task.join`、`sleep`、`timeout`、`defer` | 直接生成 | 直接生成 | 直接生成 |
 | `http` | リクエストハンドラー | 拒否 | 仕様により拒否 | 直接生成 |
 
-「直接生成」は、Stage 2 自身がモジュールを出力したことを表します。`wasm-gc` の Node ハーネスは `async` を許可し、計測ごとに `await host.main()` を実行します。`async_tasks` のスリープと期限はホストのタイマーを使い、出力は引数順でインタプリタと一致する必要があります。
+「直接生成」は、Stage 2 自身がモジュールを出力したことを表します。`wasm-gc` の Node ハーネスは `async` と `clock` を許可し、計測ごとに `await host.main()` を実行します。`async_tasks` のスリープと期限はホストのタイマーを使い、出力は引数順でインタプリタと一致する必要があります。
 
 `wasip2` の `http` は `wasi:http` のプロキシコンポーネントです。待機中に他のタスク、期限、取り消しを進める対応は [#649](https://github.com/ks250206/shiki-lang/issues/649) で行います。Preview 1 にはネットワークがなく、`wasm-gc` の JavaScript ホストにはリクエストハンドラーがありません。
 
@@ -41,6 +45,22 @@ python3 -B scripts/bench_wasm.py --json wasm.json --markdown wasm.md
 ```
 
 `SHIKI_STAGE2_BIN` に単体の Stage 2 を指定しても動きます。Stage 2 のない開発ビルドは拒否します。`--case` で例を絞り、`--compare old.json` で以前の記録との差を加えます。OS、CPU、エンジンの版、設定が異なる記録は「比較できない」と表示します。OS のリリースの違い、片方にない例、サンプル数の違いは、比較の結果に書き添えます。
+
+## 横並び計測
+
+上記と同じ CLI に加え、Go、C コンパイラ、Linux では GNU time（`/usr/bin/time`）を使います。WASI の `bigint` には exact 専用プロバイダが必要です。Wasmtime の `-C collector=copying` と `drc` は起動時に検査し、使えない設定には理由を記録します。
+
+```sh
+python3 -B scripts/bench_wasm_cross.py --json target/cross.json --markdown target/cross.md
+python3 -B scripts/bench_wasm_cross.py --case tak --case map --case bigint --case db
+# benchmarks-shiki @ 5c9e6c6
+python3 -B scripts/bench_wasm_cross.py --external ../benchmarks-shiki \
+  --rounds 1 --warmup 1 --iterations 2 --json target/external.json
+```
+
+新しい 4 件は Go・JS の[参照実装](references/)も同じインタプリタ出力と照合します。外部ベンチは指定したリビジョンの正規化処理と期待値を使い、V8 で全呼び出しを検証します。`1brc` はファイルアクセス、`pidigits` は既知のタイムアウト（#807）のため除外します。
+
+既定ではローカルのベンチを 3 ラウンド実行し、初回の後に 2 回のウォームアップと 5 回の計測を行います。外部ベンチは 1 ラウンド、ウォームアップ 1 回、計測 2 回です。起動時間・初回・定常時の中央値、ピーク RSS、モジュールとホストのサイズを分けて表示します。計測区間、実測値、GC の推奨設定は [ADR 0435](../../specification/0435-wasm-cross-target-benchmark-harness.md) を参照してください。
 
 ## 検査の内容
 

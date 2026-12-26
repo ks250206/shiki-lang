@@ -1,0 +1,2687 @@
+{
+  "schemaVersion": 1,
+  "provenance": {
+    "gitSha": "f90260366c544800be32d7e016310a5d1d2753e8",
+    "gitDirty": true,
+    "compilerSha": "f90260366c544800be32d7e016310a5d1d2753e8",
+    "compilerParents": [
+      "1f2750ae7e89c265659195dbef7f9a40a8fea83f"
+    ],
+    "measuredAt": "2026-12-26T16:31:35Z",
+    "platform": "Linux-7.0.0-56-generic-x86_64-with-glibc2.43",
+    "arch": "x86_64",
+    "cpu": "AMD Ryzen 9 9955HX 16-Core Processor",
+    "cores": 32,
+    "loadAverage": [
+      9.35546875,
+      6.81640625,
+      4.435546875
+    ],
+    "python": "3.14.4",
+    "zlib": "1.3.1",
+    "harnessSha256": {
+      "bench_wasm.py": "39c508ffd18079c77256fa8bab56ffd0b7366efd2f447fe1a1f53d89b2e20a0a",
+      "bench_wasm.mjs": "b65aa271e1c5365437a8a6c198d02f7c2c07ab670aa15eb85f275f5b6c2d8daa",
+      "wasm_sections.py": "d36e02c22e54974c4b7211ee73a5b63dcf0e204e003f5110df968e8bffd3b3a7",
+      "native_measure.py": "6561ff4159a68185ad547664fdecc33f95e927c52d6a6cc817858d25dd51170d",
+      "bench_wasm_cross.py": "38b41eb1f67934a4b71804c9e503c1749c478549109f16112a8f0e02a336ef30",
+      "main.go": "f19ac2ccf1de5cb1aa71ddc8a7eea69159635d28d86a1ba89169a9481a34e3e2",
+      "main.mjs": "44396a9a042994bd70328011e697902dcd8301ac39b5084e4451979106b54835"
+    },
+    "cliSha256": "d4227708d0ba53cb8b1b8aded4bb13a040028134c20780cd5169ad0b7fe7aa8e",
+    "stage2Sha256": "a94764335b0d37100bbd1c24aee807af9d96357a9cb381eae1a105d04996bb90",
+    "environment": {
+      "CARGO_BUILD_JOBS": "8",
+      "RAYON_NUM_THREADS": "4",
+      "SHIKI_DATA_THREADS": "4"
+    },
+    "engines": {
+      "wasmtime": {
+        "version": "wasmtime 52.0.1 (f2806c6e8 2026-12-22)",
+        "compile": [
+          "-W",
+          "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608"
+        ],
+        "run": [
+          "-C",
+          "cache=n",
+          "-W",
+          "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608"
+        ],
+        "precompiled": [
+          "--allow-precompiled",
+          "-W",
+          "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608"
+        ],
+        "serve": [
+          "--addr",
+          "127.0.0.1:0",
+          "-S",
+          "cli=n"
+        ]
+      },
+      "node": {
+        "version": "26.15.1",
+        "v8": "14.6.202.34-node.59",
+        "run": [],
+        "compile": [
+          "--no-wasm-lazy-compilation"
+        ],
+        "hostSha256": "210271e934404b3347d026abdefa39ebfa16a84cb1cda624a5f7e48c0dd5cb90"
+      }
+    }
+  },
+  "rows": [
+    {
+      "case": "hello",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 456,
+      "hostBytes": 946429,
+      "outputSha256": "b9c93797d6c93865ca3c5d117710201fe647983c3d556bfe036f94d97c80a424",
+      "cold": {
+        "samplesNs": [37282815, 42765284, 37702555],
+        "iterations": 3,
+        "medianNs": 37702555,
+        "minNs": 37282815,
+        "maxNs": 42765284,
+        "p95Ns": 42765284,
+        "iqrNs": 2741234.5
+      },
+      "firstRun": {
+        "samplesNs": [209924, 212550, 242526],
+        "iterations": 3,
+        "medianNs": 212550,
+        "minNs": 209924,
+        "maxNs": 242526,
+        "p95Ns": 242526,
+        "iqrNs": 16301.0
+      },
+      "steady": {
+        "samplesNs": [4238, 3717, 5991, 5130, 9919, 3998, 3697, 6733, 5480, 13926, 5320, 4338, 7885, 6523, 14147],
+        "iterations": 15,
+        "medianNs": 5480,
+        "minNs": 3697,
+        "maxNs": 14147,
+        "p95Ns": 14147,
+        "iqrNs": 3021.0
+      },
+      "peakRssBytes": 73908224,
+      "outputVerified": true
+    },
+    {
+      "case": "hello",
+      "target": "wasm",
+      "collector": "copying",
+      "moduleBytes": 4401,
+      "hostBytes": 0,
+      "outputSha256": "b9c93797d6c93865ca3c5d117710201fe647983c3d556bfe036f94d97c80a424",
+      "cold": {
+        "samplesNs": [5697714, 4420492, 5435441],
+        "iterations": 3,
+        "medianNs": 5435441,
+        "minNs": 4420492,
+        "maxNs": 5697714,
+        "p95Ns": 5697714,
+        "iqrNs": 638611.0
+      },
+      "firstRun": {
+        "samplesNs": [32832, 44073, 35867],
+        "iterations": 3,
+        "medianNs": 35867,
+        "minNs": 32832,
+        "maxNs": 44073,
+        "p95Ns": 44073,
+        "iqrNs": 5620.5
+      },
+      "steady": {
+        "samplesNs": [1102, 1072, 1092, 1102, 1152, 1232, 1152, 1102, 1072, 1092, 922, 822, 822, 812, 822],
+        "iterations": 15,
+        "medianNs": 1092,
+        "minNs": 812,
+        "maxNs": 1232,
+        "p95Ns": 1232,
+        "iqrNs": 230.0
+      },
+      "peakRssBytes": 34156544,
+      "outputVerified": true
+    },
+    {
+      "case": "hello",
+      "target": "wasm",
+      "collector": "drc",
+      "moduleBytes": 4401,
+      "hostBytes": 0,
+      "outputSha256": "b9c93797d6c93865ca3c5d117710201fe647983c3d556bfe036f94d97c80a424",
+      "cold": {
+        "samplesNs": [4472160, 4284366, 4696141],
+        "iterations": 3,
+        "medianNs": 4472160,
+        "minNs": 4284366,
+        "maxNs": 4696141,
+        "p95Ns": 4696141,
+        "iqrNs": 205887.5
+      },
+      "firstRun": {
+        "samplesNs": [30517, 27352, 31459],
+        "iterations": 3,
+        "medianNs": 30517,
+        "minNs": 27352,
+        "maxNs": 31459,
+        "p95Ns": 31459,
+        "iqrNs": 2053.5
+      },
+      "steady": {
+        "samplesNs": [891, 892, 922, 842, 892, 952, 892, 872, 871, 871, 882, 852, 862, 842, 922],
+        "iterations": 15,
+        "medianNs": 882,
+        "minNs": 842,
+        "maxNs": 952,
+        "p95Ns": 952,
+        "iqrNs": 25.5
+      },
+      "peakRssBytes": 34402304,
+      "outputVerified": true
+    },
+    {
+      "case": "hello",
+      "target": "wasip2",
+      "collector": "copying",
+      "moduleBytes": 9719,
+      "hostBytes": 0,
+      "outputSha256": "b9c93797d6c93865ca3c5d117710201fe647983c3d556bfe036f94d97c80a424",
+      "cold": {
+        "samplesNs": [6600422, 6763407, 6671435],
+        "iterations": 3,
+        "medianNs": 6671435,
+        "minNs": 6600422,
+        "maxNs": 6763407,
+        "p95Ns": 6763407,
+        "iqrNs": 81492.5
+      },
+      "firstRun": {
+        "samplesNs": [34085, 28754, 35867],
+        "iterations": 3,
+        "medianNs": 34085,
+        "minNs": 28754,
+        "maxNs": 35867,
+        "p95Ns": 35867,
+        "iqrNs": 3556.5
+      },
+      "steady": {
+        "samplesNs": [1102, 1092, 1142, 1082, 1082, 1142, 1142, 1142, 1152, 1133, 1102, 1072, 1102, 1112, 1102],
+        "iterations": 15,
+        "medianNs": 1102,
+        "minNs": 1072,
+        "maxNs": 1152,
+        "p95Ns": 1152,
+        "iqrNs": 45.0
+      },
+      "peakRssBytes": 36626432,
+      "outputVerified": true
+    },
+    {
+      "case": "hello",
+      "target": "wasip2",
+      "collector": "drc",
+      "moduleBytes": 9719,
+      "hostBytes": 0,
+      "outputSha256": "b9c93797d6c93865ca3c5d117710201fe647983c3d556bfe036f94d97c80a424",
+      "cold": {
+        "samplesNs": [7207092, 8202353, 6583850],
+        "iterations": 3,
+        "medianNs": 7207092,
+        "minNs": 6583850,
+        "maxNs": 8202353,
+        "p95Ns": 8202353,
+        "iqrNs": 809251.5
+      },
+      "firstRun": {
+        "samplesNs": [52289, 32301, 35586],
+        "iterations": 3,
+        "medianNs": 35586,
+        "minNs": 32301,
+        "maxNs": 52289,
+        "p95Ns": 52289,
+        "iqrNs": 9994.0
+      },
+      "steady": {
+        "samplesNs": [1092, 1112, 1082, 1112, 1093, 1172, 1122, 1102, 1082, 1142, 1152, 1062, 1172, 1163, 1183],
+        "iterations": 15,
+        "medianNs": 1112,
+        "minNs": 1062,
+        "maxNs": 1183,
+        "p95Ns": 1183,
+        "iqrNs": 65.0
+      },
+      "peakRssBytes": 36212736,
+      "outputVerified": true
+    },
+    {
+      "case": "hello",
+      "target": "native",
+      "collector": null,
+      "moduleBytes": 556632,
+      "hostBytes": 0,
+      "outputSha256": "b9c93797d6c93865ca3c5d117710201fe647983c3d556bfe036f94d97c80a424",
+      "cold": {
+        "samplesNs": [859486, 419689, 583027],
+        "iterations": 3,
+        "medianNs": 583027,
+        "minNs": 419689,
+        "maxNs": 859486,
+        "p95Ns": 859486,
+        "iqrNs": 219898.5
+      },
+      "firstRun": {
+        "samplesNs": [27732, 22312, 23605],
+        "iterations": 3,
+        "medianNs": 23605,
+        "minNs": 22312,
+        "maxNs": 27732,
+        "p95Ns": 27732,
+        "iqrNs": 2710.0
+      },
+      "steady": {
+        "samplesNs": [511, 521, 511, 511, 511, 521, 501, 511, 501, 511, 521, 501, 501, 511, 521],
+        "iterations": 15,
+        "medianNs": 511,
+        "minNs": 501,
+        "maxNs": 521,
+        "p95Ns": 521,
+        "iqrNs": 10.0
+      },
+      "peakRssBytes": 2260992,
+      "outputVerified": true
+    },
+    {
+      "case": "numeric",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 1177,
+      "hostBytes": 946429,
+      "outputSha256": "cde8ccb9aff39b625f885253858e23491ad97030c68e69aa864e1dca1daa9f7d",
+      "cold": {
+        "samplesNs": [42156720, 38054106, 44075177],
+        "iterations": 3,
+        "medianNs": 42156720,
+        "minNs": 38054106,
+        "maxNs": 44075177,
+        "p95Ns": 44075177,
+        "iqrNs": 3010535.5
+      },
+      "firstRun": {
+        "samplesNs": [2210106, 2206078, 2187744],
+        "iterations": 3,
+        "medianNs": 2206078,
+        "minNs": 2187744,
+        "maxNs": 2210106,
+        "p95Ns": 2210106,
+        "iqrNs": 11181.0
+      },
+      "steady": {
+        "samplesNs": [780497, 788693, 797871, 786199, 791879, 781360, 796919, 804292, 800195, 806066, 715445, 721527, 723851, 715616, 728770],
+        "iterations": 15,
+        "medianNs": 786199,
+        "minNs": 715445,
+        "maxNs": 806066,
+        "p95Ns": 806066,
+        "iqrNs": 71084.5
+      },
+      "peakRssBytes": 76017664,
+      "outputVerified": true
+    },
+    {
+      "case": "numeric",
+      "target": "wasm",
+      "collector": "copying",
+      "moduleBytes": 6982,
+      "hostBytes": 0,
+      "outputSha256": "cde8ccb9aff39b625f885253858e23491ad97030c68e69aa864e1dca1daa9f7d",
+      "cold": {
+        "samplesNs": [6839341, 6313041, 10135678],
+        "iterations": 3,
+        "medianNs": 6839341,
+        "minNs": 6313041,
+        "maxNs": 10135678,
+        "p95Ns": 10135678,
+        "iqrNs": 1911318.5
+      },
+      "firstRun": {
+        "samplesNs": [797840, 792329, 774637],
+        "iterations": 3,
+        "medianNs": 792329,
+        "minNs": 774637,
+        "maxNs": 797840,
+        "p95Ns": 797840,
+        "iqrNs": 11601.5
+      },
+      "steady": {
+        "samplesNs": [786339, 791058, 790176, 790025, 784736, 792029, 782481, 782051, 778114, 791098, 763916, 782501, 768916, 770970, 765389],
+        "iterations": 15,
+        "medianNs": 782501,
+        "minNs": 763916,
+        "maxNs": 792029,
+        "p95Ns": 792029,
+        "iqrNs": 15558.5
+      },
+      "peakRssBytes": 34824192,
+      "outputVerified": true
+    },
+    {
+      "case": "numeric",
+      "target": "wasm",
+      "collector": "drc",
+      "moduleBytes": 6982,
+      "hostBytes": 0,
+      "outputSha256": "cde8ccb9aff39b625f885253858e23491ad97030c68e69aa864e1dca1daa9f7d",
+      "cold": {
+        "samplesNs": [6036531, 5726599, 5913259],
+        "iterations": 3,
+        "medianNs": 5913259,
+        "minNs": 5726599,
+        "maxNs": 6036531,
+        "p95Ns": 6036531,
+        "iqrNs": 154966.0
+      },
+      "firstRun": {
+        "samplesNs": [794895, 736465, 774076],
+        "iterations": 3,
+        "medianNs": 774076,
+        "minNs": 736465,
+        "maxNs": 794895,
+        "p95Ns": 794895,
+        "iqrNs": 29215.0
+      },
+      "steady": {
+        "samplesNs": [783824, 780076, 806547, 792320, 796668, 726045, 728389, 727929, 732508, 751884, 779746, 774907, 770689, 783002, 783734],
+        "iterations": 15,
+        "medianNs": 779746,
+        "minNs": 726045,
+        "maxNs": 806547,
+        "p95Ns": 806547,
+        "iqrNs": 41583.0
+      },
+      "peakRssBytes": 34963456,
+      "outputVerified": true
+    },
+    {
+      "case": "numeric",
+      "target": "wasip2",
+      "collector": "copying",
+      "moduleBytes": 12300,
+      "hostBytes": 0,
+      "outputSha256": "cde8ccb9aff39b625f885253858e23491ad97030c68e69aa864e1dca1daa9f7d",
+      "cold": {
+        "samplesNs": [7143492, 6750794, 7203916],
+        "iterations": 3,
+        "medianNs": 7143492,
+        "minNs": 6750794,
+        "maxNs": 7203916,
+        "p95Ns": 7203916,
+        "iqrNs": 226561.0
+      },
+      "firstRun": {
+        "samplesNs": [804724, 794183, 796197],
+        "iterations": 3,
+        "medianNs": 796197,
+        "minNs": 794183,
+        "maxNs": 804724,
+        "p95Ns": 804724,
+        "iqrNs": 5270.5
+      },
+      "steady": {
+        "samplesNs": [1215305, 810524, 803331, 814051, 807839, 755560, 755039, 755490, 747135, 749389, 796357, 774115, 787030, 795305, 769397],
+        "iterations": 15,
+        "medianNs": 787030,
+        "minNs": 747135,
+        "maxNs": 1215305,
+        "p95Ns": 1215305,
+        "iqrNs": 50060.0
+      },
+      "peakRssBytes": 37064704,
+      "outputVerified": true
+    },
+    {
+      "case": "numeric",
+      "target": "wasip2",
+      "collector": "drc",
+      "moduleBytes": 12300,
+      "hostBytes": 0,
+      "outputSha256": "cde8ccb9aff39b625f885253858e23491ad97030c68e69aa864e1dca1daa9f7d",
+      "cold": {
+        "samplesNs": [6939930, 6719044, 6814223],
+        "iterations": 3,
+        "medianNs": 6814223,
+        "minNs": 6719044,
+        "maxNs": 6939930,
+        "p95Ns": 6939930,
+        "iqrNs": 110443.0
+      },
+      "firstRun": {
+        "samplesNs": [778173, 780748, 777673],
+        "iterations": 3,
+        "medianNs": 778173,
+        "minNs": 777673,
+        "maxNs": 780748,
+        "p95Ns": 780748,
+        "iqrNs": 1537.5
+      },
+      "steady": {
+        "samplesNs": [781369, 775158, 773835, 776289, 793502, 774346, 773945, 779315, 785817, 772643, 767142, 786088, 779887, 779536, 771060],
+        "iterations": 15,
+        "medianNs": 776289,
+        "minNs": 767142,
+        "maxNs": 793502,
+        "p95Ns": 793502,
+        "iqrNs": 6738.0
+      },
+      "peakRssBytes": 37191680,
+      "outputVerified": true
+    },
+    {
+      "case": "numeric",
+      "target": "native",
+      "collector": null,
+      "moduleBytes": 564864,
+      "hostBytes": 0,
+      "outputSha256": "cde8ccb9aff39b625f885253858e23491ad97030c68e69aa864e1dca1daa9f7d",
+      "cold": {
+        "samplesNs": [1482037, 1294033, 1383682],
+        "iterations": 3,
+        "medianNs": 1383682,
+        "minNs": 1294033,
+        "maxNs": 1482037,
+        "p95Ns": 1482037,
+        "iqrNs": 94002.0
+      },
+      "firstRun": {
+        "samplesNs": [943173, 939957, 934397],
+        "iterations": 3,
+        "medianNs": 939957,
+        "minNs": 934397,
+        "maxNs": 943173,
+        "p95Ns": 943173,
+        "iqrNs": 4388.0
+      },
+      "steady": {
+        "samplesNs": [934848, 934697, 931362, 936911, 949345, 952300, 932093, 932523, 930730, 949806, 943154, 930400, 951860, 941350, 935600],
+        "iterations": 15,
+        "medianNs": 935600,
+        "minNs": 930400,
+        "maxNs": 952300,
+        "p95Ns": 952300,
+        "iqrNs": 13941.5
+      },
+      "peakRssBytes": 2531328,
+      "outputVerified": true
+    },
+    {
+      "case": "strings",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 7380,
+      "hostBytes": 946429,
+      "outputSha256": "3c34c3717324ada72c8bda9d165b0458478a3a2c3e747025c7f1d846db44939f",
+      "cold": {
+        "samplesNs": [38266064, 33522274, 42098380],
+        "iterations": 3,
+        "medianNs": 38266064,
+        "minNs": 33522274,
+        "maxNs": 42098380,
+        "p95Ns": 42098380,
+        "iqrNs": 4288053.0
+      },
+      "firstRun": {
+        "samplesNs": [1402588, 1521661, 1786279],
+        "iterations": 3,
+        "medianNs": 1521661,
+        "minNs": 1402588,
+        "maxNs": 1786279,
+        "p95Ns": 1786279,
+        "iqrNs": 191845.5
+      },
+      "steady": {
+        "samplesNs": [347814, 302438, 283082, 261011, 268084, 311826, 276069, 250561, 261542, 286299, 519536, 288963, 247365, 264277, 286739],
+        "iterations": 15,
+        "medianNs": 283082,
+        "minNs": 247365,
+        "maxNs": 519536,
+        "p95Ns": 519536,
+        "iqrNs": 32791.0
+      },
+      "peakRssBytes": 75522048,
+      "outputVerified": true
+    },
+    {
+      "case": "strings",
+      "target": "wasm",
+      "collector": "copying",
+      "moduleBytes": 21441,
+      "hostBytes": 0,
+      "outputSha256": "3c34c3717324ada72c8bda9d165b0458478a3a2c3e747025c7f1d846db44939f",
+      "cold": {
+        "samplesNs": [9956431, 8140177, 8344491],
+        "iterations": 3,
+        "medianNs": 8344491,
+        "minNs": 8140177,
+        "maxNs": 9956431,
+        "p95Ns": 9956431,
+        "iqrNs": 908127.0
+      },
+      "firstRun": {
+        "samplesNs": [115949, 109947, 115578],
+        "iterations": 3,
+        "medianNs": 115578,
+        "minNs": 109947,
+        "maxNs": 115949,
+        "p95Ns": 115949,
+        "iqrNs": 3001.0
+      },
+      "steady": {
+        "samplesNs": [85310, 84990, 85070, 83567, 86573, 79379, 78868, 78909, 77746, 80271, 85251, 84780, 84860, 83647, 86382],
+        "iterations": 15,
+        "medianNs": 84780,
+        "minNs": 77746,
+        "maxNs": 86573,
+        "p95Ns": 86573,
+        "iqrNs": 5335.5
+      },
+      "peakRssBytes": 37937152,
+      "outputVerified": true
+    },
+    {
+      "case": "strings",
+      "target": "wasm",
+      "collector": "drc",
+      "moduleBytes": 21441,
+      "hostBytes": 0,
+      "outputSha256": "3c34c3717324ada72c8bda9d165b0458478a3a2c3e747025c7f1d846db44939f",
+      "cold": {
+        "samplesNs": [8838710, 7902379, 7631831],
+        "iterations": 3,
+        "medianNs": 7902379,
+        "minNs": 7631831,
+        "maxNs": 8838710,
+        "p95Ns": 8838710,
+        "iqrNs": 603439.5
+      },
+      "firstRun": {
+        "samplesNs": [215836, 216608, 210075],
+        "iterations": 3,
+        "medianNs": 215836,
+        "minNs": 210075,
+        "maxNs": 216608,
+        "p95Ns": 216608,
+        "iqrNs": 3266.5
+      },
+      "steady": {
+        "samplesNs": [313810, 265008, 261241, 258236, 264858, 263876, 269436, 259598, 255621, 254629, 275889, 261511, 258175, 255941, 268916],
+        "iterations": 15,
+        "medianNs": 261511,
+        "minNs": 254629,
+        "maxNs": 313810,
+        "p95Ns": 313810,
+        "iqrNs": 8756.5
+      },
+      "peakRssBytes": 37359616,
+      "outputVerified": true
+    },
+    {
+      "case": "strings",
+      "target": "wasip2",
+      "collector": "copying",
+      "moduleBytes": 26760,
+      "hostBytes": 0,
+      "outputSha256": "3c34c3717324ada72c8bda9d165b0458478a3a2c3e747025c7f1d846db44939f",
+      "cold": {
+        "samplesNs": [10306390, 9885419, 10291251],
+        "iterations": 3,
+        "medianNs": 10291251,
+        "minNs": 9885419,
+        "maxNs": 10306390,
+        "p95Ns": 10306390,
+        "iqrNs": 210485.5
+      },
+      "firstRun": {
+        "samplesNs": [115827, 122981, 114174],
+        "iterations": 3,
+        "medianNs": 115827,
+        "minNs": 114174,
+        "maxNs": 122981,
+        "p95Ns": 122981,
+        "iqrNs": 4403.5
+      },
+      "steady": {
+        "samplesNs": [85821, 85250, 85701, 83818, 86984, 84709, 84298, 84388, 83096, 85872, 84970, 93265, 84439, 82775, 85901],
+        "iterations": 15,
+        "medianNs": 84970,
+        "minNs": 82775,
+        "maxNs": 93265,
+        "p95Ns": 93265,
+        "iqrNs": 1503.5
+      },
+      "peakRssBytes": 40292352,
+      "outputVerified": true
+    },
+    {
+      "case": "strings",
+      "target": "wasip2",
+      "collector": "drc",
+      "moduleBytes": 26760,
+      "hostBytes": 0,
+      "outputSha256": "3c34c3717324ada72c8bda9d165b0458478a3a2c3e747025c7f1d846db44939f",
+      "cold": {
+        "samplesNs": [10094050, 9336296, 9740225],
+        "iterations": 3,
+        "medianNs": 9740225,
+        "minNs": 9336296,
+        "maxNs": 10094050,
+        "p95Ns": 10094050,
+        "iqrNs": 378877.0
+      },
+      "firstRun": {
+        "samplesNs": [207550, 224752, 278404],
+        "iterations": 3,
+        "medianNs": 224752,
+        "minNs": 207550,
+        "maxNs": 278404,
+        "p95Ns": 278404,
+        "iqrNs": 35427.0
+      },
+      "steady": {
+        "samplesNs": [265850, 254699, 251883, 249429, 250861, 275628, 282962, 264577, 261692, 272833, 254398, 253476, 247606, 262794, 247816],
+        "iterations": 15,
+        "medianNs": 254699,
+        "minNs": 247606,
+        "maxNs": 282962,
+        "p95Ns": 282962,
+        "iqrNs": 13841.5
+      },
+      "peakRssBytes": 39063552,
+      "outputVerified": true
+    },
+    {
+      "case": "strings",
+      "target": "native",
+      "collector": null,
+      "moduleBytes": 589752,
+      "hostBytes": 0,
+      "outputSha256": "3c34c3717324ada72c8bda9d165b0458478a3a2c3e747025c7f1d846db44939f",
+      "cold": {
+        "samplesNs": [723911, 632880, 753336],
+        "iterations": 3,
+        "medianNs": 723911,
+        "minNs": 632880,
+        "maxNs": 753336,
+        "p95Ns": 753336,
+        "iqrNs": 60228.0
+      },
+      "firstRun": {
+        "samplesNs": [263375, 257013, 276099],
+        "iterations": 3,
+        "medianNs": 263375,
+        "minNs": 257013,
+        "maxNs": 276099,
+        "p95Ns": 276099,
+        "iqrNs": 9543.0
+      },
+      "steady": {
+        "samplesNs": [230463, 224372, 225234, 224281, 227268, 226425, 225104, 225063, 223851, 231786, 225484, 223941, 227849, 224001, 223600],
+        "iterations": 15,
+        "medianNs": 225104,
+        "minNs": 223600,
+        "maxNs": 231786,
+        "p95Ns": 231786,
+        "iqrNs": 2705.5
+      },
+      "peakRssBytes": 2838528,
+      "outputVerified": true
+    },
+    {
+      "case": "adt",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 9536,
+      "hostBytes": 946429,
+      "outputSha256": "f0832c25de852bf12d63d76bca35e1f600e18957dd2c716cd171f309248de60e",
+      "cold": {
+        "samplesNs": [33553153, 43413473, 33723252],
+        "iterations": 3,
+        "medianNs": 33723252,
+        "minNs": 33553153,
+        "maxNs": 43413473,
+        "p95Ns": 43413473,
+        "iqrNs": 4930160.0
+      },
+      "firstRun": {
+        "samplesNs": [1601492, 1814863, 1509599],
+        "iterations": 3,
+        "medianNs": 1601492,
+        "minNs": 1509599,
+        "maxNs": 1814863,
+        "p95Ns": 1814863,
+        "iqrNs": 152632.0
+      },
+      "steady": {
+        "samplesNs": [829109, 445217, 631908, 429097, 437032, 1106301, 475444, 441801, 623592, 426902, 1006572, 452962, 643310, 436451, 438995],
+        "iterations": 15,
+        "medianNs": 452962,
+        "minNs": 426902,
+        "maxNs": 1106301,
+        "p95Ns": 1106301,
+        "iqrNs": 199595.5
+      },
+      "peakRssBytes": 77418496,
+      "outputVerified": true
+    },
+    {
+      "case": "adt",
+      "target": "wasm",
+      "collector": "copying",
+      "moduleBytes": 30837,
+      "hostBytes": 0,
+      "outputSha256": "f0832c25de852bf12d63d76bca35e1f600e18957dd2c716cd171f309248de60e",
+      "cold": {
+        "samplesNs": [10582298, 9811429, 10735968],
+        "iterations": 3,
+        "medianNs": 10582298,
+        "minNs": 9811429,
+        "maxNs": 10735968,
+        "p95Ns": 10735968,
+        "iqrNs": 462269.5
+      },
+      "firstRun": {
+        "samplesNs": [501944, 529635, 526871],
+        "iterations": 3,
+        "medianNs": 526871,
+        "minNs": 501944,
+        "maxNs": 529635,
+        "p95Ns": 529635,
+        "iqrNs": 13845.5
+      },
+      "steady": {
+        "samplesNs": [354958, 188104, 177705, 206298, 219603, 336603, 190268, 180109, 210866, 221085, 329339, 186742, 175420, 206940, 219433],
+        "iterations": 15,
+        "medianNs": 206940,
+        "minNs": 175420,
+        "maxNs": 354958,
+        "p95Ns": 354958,
+        "iqrNs": 32921.0
+      },
+      "peakRssBytes": 40361984,
+      "outputVerified": true
+    },
+    {
+      "case": "adt",
+      "target": "wasm",
+      "collector": "drc",
+      "moduleBytes": 30837,
+      "hostBytes": 0,
+      "outputSha256": "f0832c25de852bf12d63d76bca35e1f600e18957dd2c716cd171f309248de60e",
+      "cold": {
+        "samplesNs": [15277828, 16239757, 15271817],
+        "iterations": 3,
+        "medianNs": 15277828,
+        "minNs": 15271817,
+        "maxNs": 16239757,
+        "p95Ns": 16239757,
+        "iqrNs": 483970.0
+      },
+      "firstRun": {
+        "samplesNs": [3988430, 4040628, 3971027],
+        "iterations": 3,
+        "medianNs": 3988430,
+        "minNs": 3971027,
+        "maxNs": 4040628,
+        "p95Ns": 4040628,
+        "iqrNs": 34800.5
+      },
+      "steady": {
+        "samplesNs": [4355711, 4049595, 4409521, 4179469, 4006043, 4411946, 4235986, 4251594, 4167968, 4093638, 4360479, 4145234, 4085162, 4078679, 4016773],
+        "iterations": 15,
+        "medianNs": 4167968,
+        "minNs": 4006043,
+        "maxNs": 4411946,
+        "p95Ns": 4411946,
+        "iqrNs": 221732.0
+      },
+      "peakRssBytes": 40013824,
+      "outputVerified": true
+    },
+    {
+      "case": "adt",
+      "target": "wasip2",
+      "collector": "copying",
+      "moduleBytes": 36156,
+      "hostBytes": 0,
+      "outputSha256": "f0832c25de852bf12d63d76bca35e1f600e18957dd2c716cd171f309248de60e",
+      "cold": {
+        "samplesNs": [12406429, 10848479, 10765563],
+        "iterations": 3,
+        "medianNs": 10848479,
+        "minNs": 10765563,
+        "maxNs": 12406429,
+        "p95Ns": 12406429,
+        "iqrNs": 820433.0
+      },
+      "firstRun": {
+        "samplesNs": [520578, 577546, 518455],
+        "iterations": 3,
+        "medianNs": 520578,
+        "minNs": 518455,
+        "maxNs": 577546,
+        "p95Ns": 577546,
+        "iqrNs": 29545.5
+      },
+      "steady": {
+        "samplesNs": [325101, 191410, 180459, 204304, 229311, 366990, 195257, 186581, 209674, 228460, 331904, 190909, 188435, 204454, 222518],
+        "iterations": 15,
+        "medianNs": 204454,
+        "minNs": 180459,
+        "maxNs": 366990,
+        "p95Ns": 366990,
+        "iqrNs": 37726.0
+      },
+      "peakRssBytes": 42409984,
+      "outputVerified": true
+    },
+    {
+      "case": "adt",
+      "target": "wasip2",
+      "collector": "drc",
+      "moduleBytes": 36156,
+      "hostBytes": 0,
+      "outputSha256": "f0832c25de852bf12d63d76bca35e1f600e18957dd2c716cd171f309248de60e",
+      "cold": {
+        "samplesNs": [19363260, 17089154, 15825938],
+        "iterations": 3,
+        "medianNs": 17089154,
+        "minNs": 15825938,
+        "maxNs": 19363260,
+        "p95Ns": 19363260,
+        "iqrNs": 1768661.0
+      },
+      "firstRun": {
+        "samplesNs": [4210858, 4081404, 4188736],
+        "iterations": 3,
+        "medianNs": 4188736,
+        "minNs": 4081404,
+        "maxNs": 4210858,
+        "p95Ns": 4210858,
+        "iqrNs": 64727.0
+      },
+      "steady": {
+        "samplesNs": [4630748, 4173688, 4671545, 4277824, 4137400, 4606341, 3960277, 4230745, 4326786, 4277303, 4476217, 4141428, 4427615, 5312920, 4113395],
+        "iterations": 15,
+        "medianNs": 4277824,
+        "minNs": 3960277,
+        "maxNs": 5312920,
+        "p95Ns": 5312920,
+        "iqrNs": 383721.0
+      },
+      "peakRssBytes": 42360832,
+      "outputVerified": true
+    },
+    {
+      "case": "adt",
+      "target": "native",
+      "collector": null,
+      "moduleBytes": 581352,
+      "hostBytes": 0,
+      "outputSha256": "f0832c25de852bf12d63d76bca35e1f600e18957dd2c716cd171f309248de60e",
+      "cold": {
+        "samplesNs": [3012395, 2748598, 3054554],
+        "iterations": 3,
+        "medianNs": 3012395,
+        "minNs": 2748598,
+        "maxNs": 3054554,
+        "p95Ns": 3054554,
+        "iqrNs": 152978.0
+      },
+      "firstRun": {
+        "samplesNs": [2457441, 2602934, 2458253],
+        "iterations": 3,
+        "medianNs": 2458253,
+        "minNs": 2457441,
+        "maxNs": 2602934,
+        "p95Ns": 2602934,
+        "iqrNs": 72746.5
+      },
+      "steady": {
+        "samplesNs": [2255130, 2228290, 2224382, 2306046, 2268786, 2477839, 2373112, 2377080, 2369976, 2364887, 2260450, 2247857, 2275659, 2302409, 2296137],
+        "iterations": 15,
+        "medianNs": 2296137,
+        "minNs": 2224382,
+        "maxNs": 2477839,
+        "p95Ns": 2477839,
+        "iqrNs": 109641.5
+      },
+      "peakRssBytes": 3604480,
+      "outputVerified": true
+    },
+    {
+      "case": "tak",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 1198,
+      "hostBytes": 946429,
+      "outputSha256": "10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58",
+      "cold": {
+        "samplesNs": [35567280, 38204940, 40232913],
+        "iterations": 3,
+        "medianNs": 38204940,
+        "minNs": 35567280,
+        "maxNs": 40232913,
+        "p95Ns": 40232913,
+        "iqrNs": 2332816.5
+      },
+      "firstRun": {
+        "samplesNs": [2691752, 2746815, 2651486],
+        "iterations": 3,
+        "medianNs": 2691752,
+        "minNs": 2651486,
+        "maxNs": 2746815,
+        "p95Ns": 2746815,
+        "iqrNs": 47664.5
+      },
+      "steady": {
+        "samplesNs": [1832606, 1837685, 1833597, 1827296, 1831674, 1957000, 1963151, 1965035, 1954936, 1959354, 1840211, 1845931, 1871669, 1839769, 1853966],
+        "iterations": 15,
+        "medianNs": 1845931,
+        "minNs": 1827296,
+        "maxNs": 1965035,
+        "p95Ns": 1965035,
+        "iqrNs": 120327.0
+      },
+      "peakRssBytes": 75939840,
+      "outputVerified": true
+    },
+    {
+      "case": "tak",
+      "target": "wasm",
+      "collector": "copying",
+      "moduleBytes": 6991,
+      "hostBytes": 0,
+      "outputSha256": "10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58",
+      "cold": {
+        "samplesNs": [6835674, 5350551, 7107615],
+        "iterations": 3,
+        "medianNs": 6835674,
+        "minNs": 5350551,
+        "maxNs": 7107615,
+        "p95Ns": 7107615,
+        "iqrNs": 878532.0
+      },
+      "firstRun": {
+        "samplesNs": [355609, 352453, 330621],
+        "iterations": 3,
+        "medianNs": 352453,
+        "minNs": 330621,
+        "maxNs": 355609,
+        "p95Ns": 355609,
+        "iqrNs": 12494.0
+      },
+      "steady": {
+        "samplesNs": [336904, 329831, 329730, 336282, 328297, 352193, 347764, 348545, 352613, 348565, 312487, 307027, 308871, 313560, 308801],
+        "iterations": 15,
+        "medianNs": 329831,
+        "minNs": 307027,
+        "maxNs": 352613,
+        "p95Ns": 352613,
+        "iqrNs": 35131.0
+      },
+      "peakRssBytes": 34844672,
+      "outputVerified": true
+    },
+    {
+      "case": "tak",
+      "target": "wasm",
+      "collector": "drc",
+      "moduleBytes": 6991,
+      "hostBytes": 0,
+      "outputSha256": "10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58",
+      "cold": {
+        "samplesNs": [5460768, 5525860, 5504611],
+        "iterations": 3,
+        "medianNs": 5504611,
+        "minNs": 5460768,
+        "maxNs": 5525860,
+        "p95Ns": 5525860,
+        "iqrNs": 32546.0
+      },
+      "firstRun": {
+        "samplesNs": [329420, 336413, 362632],
+        "iterations": 3,
+        "medianNs": 336413,
+        "minNs": 329420,
+        "maxNs": 362632,
+        "p95Ns": 362632,
+        "iqrNs": 16606.0
+      },
+      "steady": {
+        "samplesNs": [329269, 337114, 329299, 329089, 338767, 339579, 329690, 329740, 339388, 329520, 344548, 344547, 361119, 328879, 329540],
+        "iterations": 15,
+        "medianNs": 329740,
+        "minNs": 328879,
+        "maxNs": 361119,
+        "p95Ns": 361119,
+        "iqrNs": 10074.0
+      },
+      "peakRssBytes": 35434496,
+      "outputVerified": true
+    },
+    {
+      "case": "tak",
+      "target": "wasip2",
+      "collector": "copying",
+      "moduleBytes": 12309,
+      "hostBytes": 0,
+      "outputSha256": "10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58",
+      "cold": {
+        "samplesNs": [7107925, 6686994, 7011684],
+        "iterations": 3,
+        "medianNs": 7011684,
+        "minNs": 6686994,
+        "maxNs": 7107925,
+        "p95Ns": 7107925,
+        "iqrNs": 210465.5
+      },
+      "firstRun": {
+        "samplesNs": [349808, 317697, 329991],
+        "iterations": 3,
+        "medianNs": 329991,
+        "minNs": 317697,
+        "maxNs": 349808,
+        "p95Ns": 349808,
+        "iqrNs": 16055.5
+      },
+      "steady": {
+        "samplesNs": [335060, 329820, 328187, 337034, 328127, 313149, 309121, 307108, 312858, 308811, 328288, 341953, 330131, 328257, 340029],
+        "iterations": 15,
+        "medianNs": 328257,
+        "minNs": 307108,
+        "maxNs": 341953,
+        "p95Ns": 341953,
+        "iqrNs": 19592.0
+      },
+      "peakRssBytes": 36683776,
+      "outputVerified": true
+    },
+    {
+      "case": "tak",
+      "target": "wasip2",
+      "collector": "drc",
+      "moduleBytes": 12309,
+      "hostBytes": 0,
+      "outputSha256": "10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58",
+      "cold": {
+        "samplesNs": [6308102, 7630318, 6811007],
+        "iterations": 3,
+        "medianNs": 6811007,
+        "minNs": 6308102,
+        "maxNs": 7630318,
+        "p95Ns": 7630318,
+        "iqrNs": 661108.0
+      },
+      "firstRun": {
+        "samplesNs": [371078, 375646, 347524],
+        "iterations": 3,
+        "medianNs": 371078,
+        "minNs": 347524,
+        "maxNs": 375646,
+        "p95Ns": 375646,
+        "iqrNs": 14061.0
+      },
+      "steady": {
+        "samplesNs": [369905, 383721, 369926, 369605, 384423, 373884, 368784, 384784, 369424, 369455, 344849, 344889, 361680, 345099, 345109],
+        "iterations": 15,
+        "medianNs": 369455,
+        "minNs": 344849,
+        "maxNs": 384784,
+        "p95Ns": 384784,
+        "iqrNs": 18510.5
+      },
+      "peakRssBytes": 36839424,
+      "outputVerified": true
+    },
+    {
+      "case": "tak",
+      "target": "native",
+      "collector": null,
+      "moduleBytes": 564896,
+      "hostBytes": 0,
+      "outputSha256": "10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58",
+      "cold": {
+        "samplesNs": [629123, 799464, 641126],
+        "iterations": 3,
+        "medianNs": 641126,
+        "minNs": 629123,
+        "maxNs": 799464,
+        "p95Ns": 799464,
+        "iqrNs": 85170.5
+      },
+      "firstRun": {
+        "samplesNs": [212139, 212620, 212460],
+        "iterations": 3,
+        "medianNs": 212460,
+        "minNs": 212139,
+        "maxNs": 212620,
+        "p95Ns": 212620,
+        "iqrNs": 240.5
+      },
+      "steady": {
+        "samplesNs": [209904, 209765, 209965, 215034, 209905, 209885, 212950, 216948, 212820, 215655, 197030, 195818, 195918, 208191, 197020],
+        "iterations": 15,
+        "medianNs": 209904,
+        "minNs": 195818,
+        "maxNs": 216948,
+        "p95Ns": 216948,
+        "iqrNs": 10274.5
+      },
+      "peakRssBytes": 2572288,
+      "outputVerified": true
+    },
+    {
+      "case": "tak",
+      "target": "go",
+      "collector": null,
+      "moduleBytes": 2607316,
+      "hostBytes": 0,
+      "outputSha256": "10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58",
+      "cold": {
+        "samplesNs": [1028073, 1085310, 944827],
+        "iterations": 3,
+        "medianNs": 1028073,
+        "minNs": 944827,
+        "maxNs": 1085310,
+        "p95Ns": 1085310,
+        "iqrNs": 70241.5
+      },
+      "firstRun": {
+        "samplesNs": [61485, 60444, 57779],
+        "iterations": 3,
+        "medianNs": 60444,
+        "minNs": 57779,
+        "maxNs": 61485,
+        "p95Ns": 61485,
+        "iqrNs": 1853.0
+      },
+      "steady": {
+        "samplesNs": [59121, 59071, 59131, 59081, 59111, 59121, 59091, 59121, 59121, 59111, 55364, 55364, 55334, 55354, 55324],
+        "iterations": 15,
+        "medianNs": 59091,
+        "minNs": 55324,
+        "maxNs": 59131,
+        "p95Ns": 59131,
+        "iqrNs": 3757.0
+      },
+      "peakRssBytes": 2461696,
+      "outputVerified": true
+    },
+    {
+      "case": "tak",
+      "target": "js",
+      "collector": null,
+      "moduleBytes": 1460,
+      "hostBytes": 0,
+      "outputSha256": "10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58",
+      "cold": {
+        "samplesNs": [14588682, 15945103, 14398444],
+        "iterations": 3,
+        "medianNs": 14588682,
+        "minNs": 14398444,
+        "maxNs": 15945103,
+        "p95Ns": 15945103,
+        "iqrNs": 773329.5
+      },
+      "firstRun": {
+        "samplesNs": [354607, 347854, 334179],
+        "iterations": 3,
+        "medianNs": 347854,
+        "minNs": 334179,
+        "maxNs": 354607,
+        "p95Ns": 354607,
+        "iqrNs": 10214.0
+      },
+      "steady": {
+        "samplesNs": [125837, 121709, 124374, 124995, 123422, 119495, 126007, 119665, 118873, 141346, 114846, 116349, 123362, 111079, 111029],
+        "iterations": 15,
+        "medianNs": 121709,
+        "minNs": 111029,
+        "maxNs": 141346,
+        "p95Ns": 141346,
+        "iqrNs": 7073.5
+      },
+      "peakRssBytes": 64028672,
+      "outputVerified": true
+    },
+    {
+      "case": "map",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 10261,
+      "hostBytes": 946429,
+      "outputSha256": "1832d3d189c44dd1442f8e7ebb50b390ed8bdb69bd7c4729c184a478bffd7ca3",
+      "cold": {
+        "samplesNs": [39971672, 45450203, 45495147],
+        "iterations": 3,
+        "medianNs": 45450203,
+        "minNs": 39971672,
+        "maxNs": 45495147,
+        "p95Ns": 45495147,
+        "iqrNs": 2761737.5
+      },
+      "firstRun": {
+        "samplesNs": [7695351, 7402179, 8085934],
+        "iterations": 3,
+        "medianNs": 7695351,
+        "minNs": 7402179,
+        "maxNs": 8085934,
+        "p95Ns": 8085934,
+        "iqrNs": 341877.5
+      },
+      "steady": {
+        "samplesNs": [5084691, 4589510, 4558872, 4535899, 4422035, 4544405, 4437254, 4377310, 4441562, 4473632, 4509309, 4408379, 4450399, 4398931, 4380687],
+        "iterations": 15,
+        "medianNs": 4450399,
+        "minNs": 4377310,
+        "maxNs": 5084691,
+        "p95Ns": 5084691,
+        "iqrNs": 124945.0
+      },
+      "peakRssBytes": 79056896,
+      "outputVerified": true
+    },
+    {
+      "case": "map",
+      "target": "wasm",
+      "collector": "copying",
+      "moduleBytes": 28331,
+      "hostBytes": 0,
+      "outputSha256": "1832d3d189c44dd1442f8e7ebb50b390ed8bdb69bd7c4729c184a478bffd7ca3",
+      "cold": {
+        "samplesNs": [13571479, 13428481, 13878387],
+        "iterations": 3,
+        "medianNs": 13571479,
+        "minNs": 13428481,
+        "maxNs": 13878387,
+        "p95Ns": 13878387,
+        "iqrNs": 224953.0
+      },
+      "firstRun": {
+        "samplesNs": [2940760, 2982809, 2975114],
+        "iterations": 3,
+        "medianNs": 2975114,
+        "minNs": 2940760,
+        "maxNs": 2982809,
+        "p95Ns": 2982809,
+        "iqrNs": 21024.5
+      },
+      "steady": {
+        "samplesNs": [2583899, 2566856, 2571305, 2581855, 2568449, 2783675, 2751995, 2761873, 2745733, 2750833, 2590421, 2584991, 2590722, 2586303, 2599899],
+        "iterations": 15,
+        "medianNs": 2590421,
+        "minNs": 2566856,
+        "maxNs": 2783675,
+        "p95Ns": 2783675,
+        "iqrNs": 165406.0
+      },
+      "peakRssBytes": 38813696,
+      "outputVerified": true
+    },
+    {
+      "case": "map",
+      "target": "wasm",
+      "collector": "drc",
+      "moduleBytes": 28331,
+      "hostBytes": 0,
+      "outputSha256": "1832d3d189c44dd1442f8e7ebb50b390ed8bdb69bd7c4729c184a478bffd7ca3",
+      "cold": {
+        "samplesNs": [37931415, 37566379, 37483463],
+        "iterations": 3,
+        "medianNs": 37566379,
+        "minNs": 37483463,
+        "maxNs": 37931415,
+        "p95Ns": 37931415,
+        "iqrNs": 223976.0
+      },
+      "firstRun": {
+        "samplesNs": [21398788, 20588304, 21054140],
+        "iterations": 3,
+        "medianNs": 21054140,
+        "minNs": 20588304,
+        "maxNs": 21398788,
+        "p95Ns": 21398788,
+        "iqrNs": 405242.0
+      },
+      "steady": {
+        "samplesNs": [21013282, 20860405, 20994437, 20982676, 20908075, 20643457, 20638217, 20691918, 20767981, 20714912, 20794491, 20644680, 20680206, 20778892, 20758003],
+        "iterations": 15,
+        "medianNs": 20767981,
+        "minNs": 20638217,
+        "maxNs": 21013282,
+        "p95Ns": 21013282,
+        "iqrNs": 198178.0
+      },
+      "peakRssBytes": 41275392,
+      "outputVerified": true
+    },
+    {
+      "case": "map",
+      "target": "wasip2",
+      "collector": "copying",
+      "moduleBytes": 33650,
+      "hostBytes": 0,
+      "outputSha256": "1832d3d189c44dd1442f8e7ebb50b390ed8bdb69bd7c4729c184a478bffd7ca3",
+      "cold": {
+        "samplesNs": [14393274, 15129068, 14209860],
+        "iterations": 3,
+        "medianNs": 14393274,
+        "minNs": 14209860,
+        "maxNs": 15129068,
+        "p95Ns": 15129068,
+        "iqrNs": 459604.0
+      },
+      "firstRun": {
+        "samplesNs": [2962211, 2798763, 3024437],
+        "iterations": 3,
+        "medianNs": 2962211,
+        "minNs": 2798763,
+        "maxNs": 3024437,
+        "p95Ns": 3024437,
+        "iqrNs": 112837.0
+      },
+      "steady": {
+        "samplesNs": [2604518, 2588027, 2606130, 2608755, 2597334, 2600870, 2598726, 2642729, 2751985, 2632630, 2806407, 2866169, 2808551, 2800866, 2812568],
+        "iterations": 15,
+        "medianNs": 2632630,
+        "minNs": 2588027,
+        "maxNs": 2866169,
+        "p95Ns": 2866169,
+        "iqrNs": 200942.5
+      },
+      "peakRssBytes": 41271296,
+      "outputVerified": true
+    },
+    {
+      "case": "map",
+      "target": "wasip2",
+      "collector": "drc",
+      "moduleBytes": 33650,
+      "hostBytes": 0,
+      "outputSha256": "1832d3d189c44dd1442f8e7ebb50b390ed8bdb69bd7c4729c184a478bffd7ca3",
+      "cold": {
+        "samplesNs": [40806121, 39779610, 38975078],
+        "iterations": 3,
+        "medianNs": 39779610,
+        "minNs": 38975078,
+        "maxNs": 40806121,
+        "p95Ns": 40806121,
+        "iqrNs": 915521.5
+      },
+      "firstRun": {
+        "samplesNs": [22019795, 20761840, 22250740],
+        "iterations": 3,
+        "medianNs": 22019795,
+        "minNs": 20761840,
+        "maxNs": 22250740,
+        "p95Ns": 22250740,
+        "iqrNs": 744450.0
+      },
+      "steady": {
+        "samplesNs": [21726424, 21621948, 21633619, 21718879, 21669898, 21033000, 21043119, 21076001, 21155791, 21155521, 21134130, 21055883, 21105797, 21351117, 21088374],
+        "iterations": 15,
+        "medianNs": 21155521,
+        "minNs": 21033000,
+        "maxNs": 21726424,
+        "p95Ns": 21726424,
+        "iqrNs": 545596.0
+      },
+      "peakRssBytes": 43511808,
+      "outputVerified": true
+    },
+    {
+      "case": "map",
+      "target": "native",
+      "collector": null,
+      "moduleBytes": 593960,
+      "hostBytes": 0,
+      "outputSha256": "1832d3d189c44dd1442f8e7ebb50b390ed8bdb69bd7c4729c184a478bffd7ca3",
+      "cold": {
+        "samplesNs": [1638171, 1533854, 1699456],
+        "iterations": 3,
+        "medianNs": 1638171,
+        "minNs": 1533854,
+        "maxNs": 1699456,
+        "p95Ns": 1699456,
+        "iqrNs": 82801.0
+      },
+      "firstRun": {
+        "samplesNs": [1146175, 1178536, 1149622],
+        "iterations": 3,
+        "medianNs": 1149622,
+        "minNs": 1146175,
+        "maxNs": 1178536,
+        "p95Ns": 1178536,
+        "iqrNs": 16180.5
+      },
+      "steady": {
+        "samplesNs": [1104036, 1072146, 1035037, 1029887, 1029385, 1126548, 1124495, 1128893, 1126959, 1158499, 1104888, 1128762, 1142488, 1115458, 1109356],
+        "iterations": 15,
+        "medianNs": 1115458,
+        "minNs": 1029385,
+        "maxNs": 1158499,
+        "p95Ns": 1158499,
+        "iqrNs": 39769.5
+      },
+      "peakRssBytes": 2543616,
+      "outputVerified": true
+    },
+    {
+      "case": "map",
+      "target": "go",
+      "collector": null,
+      "moduleBytes": 2607316,
+      "hostBytes": 0,
+      "outputSha256": "1832d3d189c44dd1442f8e7ebb50b390ed8bdb69bd7c4729c184a478bffd7ca3",
+      "cold": {
+        "samplesNs": [988158, 883782, 1002956],
+        "iterations": 3,
+        "medianNs": 988158,
+        "minNs": 883782,
+        "maxNs": 1002956,
+        "p95Ns": 1002956,
+        "iqrNs": 59587.0
+      },
+      "firstRun": {
+        "samplesNs": [85391, 73989, 80200],
+        "iterations": 3,
+        "medianNs": 80200,
+        "minNs": 73989,
+        "maxNs": 85391,
+        "p95Ns": 85391,
+        "iqrNs": 5701.0
+      },
+      "steady": {
+        "samplesNs": [85200, 70332, 70863, 70442, 71805, 65714, 67627, 68870, 68709, 70502, 65975, 77015, 71795, 69691, 84368],
+        "iterations": 15,
+        "medianNs": 70442,
+        "minNs": 65714,
+        "maxNs": 85200,
+        "p95Ns": 85200,
+        "iqrNs": 3010.5
+      },
+      "peakRssBytes": 2461696,
+      "outputVerified": true
+    },
+    {
+      "case": "map",
+      "target": "js",
+      "collector": null,
+      "moduleBytes": 1460,
+      "hostBytes": 0,
+      "outputSha256": "1832d3d189c44dd1442f8e7ebb50b390ed8bdb69bd7c4729c184a478bffd7ca3",
+      "cold": {
+        "samplesNs": [13673061, 13150779, 13914695],
+        "iterations": 3,
+        "medianNs": 13673061,
+        "minNs": 13150779,
+        "maxNs": 13914695,
+        "p95Ns": 13914695,
+        "iqrNs": 381958.0
+      },
+      "firstRun": {
+        "samplesNs": [384113, 273464, 284696],
+        "iterations": 3,
+        "medianNs": 284696,
+        "minNs": 273464,
+        "maxNs": 384113,
+        "p95Ns": 384113,
+        "iqrNs": 55324.5
+      },
+      "steady": {
+        "samplesNs": [105589, 124044, 89919, 74440, 68329, 86562, 118713, 108203, 74881, 71445, 127811, 115758, 99087, 76454, 72647],
+        "iterations": 15,
+        "medianNs": 89919,
+        "minNs": 68329,
+        "maxNs": 127811,
+        "p95Ns": 127811,
+        "iqrNs": 37320.0
+      },
+      "peakRssBytes": 58245120,
+      "outputVerified": true
+    },
+    {
+      "case": "bigint",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 16995,
+      "hostBytes": 946429,
+      "outputSha256": "4fcedbafe1753c2dcd0dcfcbd7137601b598a556b8cfcc7c416bc8c021cbde7a",
+      "cold": {
+        "samplesNs": [47375283, 44992302, 44516358],
+        "iterations": 3,
+        "medianNs": 44992302,
+        "minNs": 44516358,
+        "maxNs": 47375283,
+        "p95Ns": 47375283,
+        "iqrNs": 1429462.5
+      },
+      "firstRun": {
+        "samplesNs": [10451383, 10465529, 10561910],
+        "iterations": 3,
+        "medianNs": 10465529,
+        "minNs": 10451383,
+        "maxNs": 10561910,
+        "p95Ns": 10561910,
+        "iqrNs": 55263.5
+      },
+      "steady": {
+        "samplesNs": [6958284, 6385437, 6244863, 6778076, 6657419, 6999010, 7041961, 7143863, 6993460, 6763768, 7844700, 7417237, 6479434, 6858276, 6392541],
+        "iterations": 15,
+        "medianNs": 6858276,
+        "minNs": 6244863,
+        "maxNs": 7844700,
+        "p95Ns": 7844700,
+        "iqrNs": 452059.0
+      },
+      "peakRssBytes": 79962112,
+      "outputVerified": true
+    },
+    {
+      "case": "bigint",
+      "target": "wasm",
+      "collector": "copying",
+      "moduleBytes": 448463,
+      "hostBytes": 0,
+      "outputSha256": "4fcedbafe1753c2dcd0dcfcbd7137601b598a556b8cfcc7c416bc8c021cbde7a",
+      "cold": {
+        "samplesNs": [75764174, 73860946, 75580960],
+        "iterations": 3,
+        "medianNs": 75580960,
+        "minNs": 73860946,
+        "maxNs": 75764174,
+        "p95Ns": 75764174,
+        "iqrNs": 951614.0
+      },
+      "firstRun": {
+        "samplesNs": [588627, 582465, 593005],
+        "iterations": 3,
+        "medianNs": 588627,
+        "minNs": 582465,
+        "maxNs": 593005,
+        "p95Ns": 593005,
+        "iqrNs": 5270.0
+      },
+      "steady": {
+        "samplesNs": [540126, 534365, 538703, 534925, 541669, 539805, 538874, 539595, 541809, 537982, 547540, 541569, 546127, 542280, 545836],
+        "iterations": 15,
+        "medianNs": 540126,
+        "minNs": 534365,
+        "maxNs": 547540,
+        "p95Ns": 547540,
+        "iqrNs": 3256.0
+      },
+      "peakRssBytes": 56090624,
+      "outputVerified": true
+    },
+    {
+      "case": "bigint",
+      "target": "wasm",
+      "collector": "drc",
+      "moduleBytes": 448463,
+      "hostBytes": 0,
+      "outputSha256": "4fcedbafe1753c2dcd0dcfcbd7137601b598a556b8cfcc7c416bc8c021cbde7a",
+      "cold": {
+        "samplesNs": [75566653, 79064110, 76707428],
+        "iterations": 3,
+        "medianNs": 76707428,
+        "minNs": 75566653,
+        "maxNs": 79064110,
+        "p95Ns": 79064110,
+        "iqrNs": 1748728.5
+      },
+      "firstRun": {
+        "samplesNs": [1882159, 1763937, 1774827],
+        "iterations": 3,
+        "medianNs": 1774827,
+        "minNs": 1763937,
+        "maxNs": 1882159,
+        "p95Ns": 1882159,
+        "iqrNs": 59111.0
+      },
+      "steady": {
+        "samplesNs": [1672885, 1792680, 1795265, 1785558, 1764648, 1561246, 1674579, 1624254, 1659650, 1639202, 1573359, 1688936, 2590932, 1680710, 1665451],
+        "iterations": 15,
+        "medianNs": 1674579,
+        "minNs": 1561246,
+        "maxNs": 2590932,
+        "p95Ns": 2590932,
+        "iqrNs": 125677.0
+      },
+      "peakRssBytes": 58318848,
+      "outputVerified": true
+    },
+    {
+      "case": "bigint",
+      "target": "wasip2",
+      "collector": "copying",
+      "moduleBytes": 453782,
+      "hostBytes": 0,
+      "outputSha256": "4fcedbafe1753c2dcd0dcfcbd7137601b598a556b8cfcc7c416bc8c021cbde7a",
+      "cold": {
+        "samplesNs": [74887977, 75856688, 74235530],
+        "iterations": 3,
+        "medianNs": 74887977,
+        "minNs": 74235530,
+        "maxNs": 75856688,
+        "p95Ns": 75856688,
+        "iqrNs": 810579.0
+      },
+      "firstRun": {
+        "samplesNs": [584760, 588717, 590490],
+        "iterations": 3,
+        "medianNs": 588717,
+        "minNs": 584760,
+        "maxNs": 590490,
+        "p95Ns": 590490,
+        "iqrNs": 2865.0
+      },
+      "steady": {
+        "samplesNs": [541509, 545706, 541779, 543753, 539525, 540697, 541559, 540858, 543232, 540536, 544113, 544734, 548411, 541959, 545676],
+        "iterations": 15,
+        "medianNs": 541959,
+        "minNs": 539525,
+        "maxNs": 548411,
+        "p95Ns": 548411,
+        "iqrNs": 3240.0
+      },
+      "peakRssBytes": 58052608,
+      "outputVerified": true
+    },
+    {
+      "case": "bigint",
+      "target": "wasip2",
+      "collector": "drc",
+      "moduleBytes": 453782,
+      "hostBytes": 0,
+      "outputSha256": "4fcedbafe1753c2dcd0dcfcbd7137601b598a556b8cfcc7c416bc8c021cbde7a",
+      "cold": {
+        "samplesNs": [76324278, 83610970, 79726045],
+        "iterations": 3,
+        "medianNs": 79726045,
+        "minNs": 76324278,
+        "maxNs": 83610970,
+        "p95Ns": 83610970,
+        "iqrNs": 3643346.0
+      },
+      "firstRun": {
+        "samplesNs": [2218942, 1856231, 1800956],
+        "iterations": 3,
+        "medianNs": 1856231,
+        "minNs": 1800956,
+        "maxNs": 2218942,
+        "p95Ns": 2218942,
+        "iqrNs": 208993.0
+      },
+      "steady": {
+        "samplesNs": [1614225, 1726126, 1674308, 2168928, 1716066, 1649312, 1738910, 1708212, 1805445, 1747907, 1625577, 1728951, 1704496, 1778654, 1741033],
+        "iterations": 15,
+        "medianNs": 1726126,
+        "minNs": 1614225,
+        "maxNs": 2168928,
+        "p95Ns": 2168928,
+        "iqrNs": 55068.0
+      },
+      "peakRssBytes": 60936192,
+      "outputVerified": true
+    },
+    {
+      "case": "bigint",
+      "target": "native",
+      "collector": null,
+      "moduleBytes": 5749776,
+      "hostBytes": 0,
+      "outputSha256": "4fcedbafe1753c2dcd0dcfcbd7137601b598a556b8cfcc7c416bc8c021cbde7a",
+      "cold": {
+        "samplesNs": [1047379, 816605, 974773],
+        "iterations": 3,
+        "medianNs": 974773,
+        "minNs": 816605,
+        "maxNs": 1047379,
+        "p95Ns": 1047379,
+        "iqrNs": 115387.0
+      },
+      "firstRun": {
+        "samplesNs": [379654, 370848, 369765],
+        "iterations": 3,
+        "medianNs": 370848,
+        "minNs": 369765,
+        "maxNs": 379654,
+        "p95Ns": 379654,
+        "iqrNs": 4944.5
+      },
+      "steady": {
+        "samplesNs": [321855, 323679, 320913, 322937, 327716, 315693, 320803, 315733, 314722, 331022, 310163, 313419, 307688, 310073, 305294],
+        "iterations": 15,
+        "medianNs": 315733,
+        "minNs": 305294,
+        "maxNs": 331022,
+        "p95Ns": 331022,
+        "iqrNs": 10605.0
+      },
+      "peakRssBytes": 3403776,
+      "outputVerified": true
+    },
+    {
+      "case": "bigint",
+      "target": "go",
+      "collector": null,
+      "moduleBytes": 2607316,
+      "hostBytes": 0,
+      "outputSha256": "4fcedbafe1753c2dcd0dcfcbd7137601b598a556b8cfcc7c416bc8c021cbde7a",
+      "cold": {
+        "samplesNs": [912866, 1021841, 982136],
+        "iterations": 3,
+        "medianNs": 982136,
+        "minNs": 912866,
+        "maxNs": 1021841,
+        "p95Ns": 1021841,
+        "iqrNs": 54487.5
+      },
+      "firstRun": {
+        "samplesNs": [25308, 26059, 26340],
+        "iterations": 3,
+        "medianNs": 26059,
+        "minNs": 25308,
+        "maxNs": 26340,
+        "p95Ns": 26340,
+        "iqrNs": 516.0
+      },
+      "steady": {
+        "samplesNs": [5761, 5711, 5751, 5701, 5651, 5720, 5660, 5701, 5631, 5711, 5931, 5650, 5700, 5671, 5631],
+        "iterations": 15,
+        "medianNs": 5701,
+        "minNs": 5631,
+        "maxNs": 5931,
+        "p95Ns": 5931,
+        "iqrNs": 60.0
+      },
+      "peakRssBytes": 2461696,
+      "outputVerified": true
+    },
+    {
+      "case": "bigint",
+      "target": "js",
+      "collector": null,
+      "moduleBytes": 1460,
+      "hostBytes": 0,
+      "outputSha256": "4fcedbafe1753c2dcd0dcfcbd7137601b598a556b8cfcc7c416bc8c021cbde7a",
+      "cold": {
+        "samplesNs": [14501118, 12480048, 12845324],
+        "iterations": 3,
+        "medianNs": 12845324,
+        "minNs": 12480048,
+        "maxNs": 14501118,
+        "p95Ns": 14501118,
+        "iqrNs": 1010535.0
+      },
+      "firstRun": {
+        "samplesNs": [79670, 77907, 77075],
+        "iterations": 3,
+        "medianNs": 77907,
+        "minNs": 77075,
+        "maxNs": 79670,
+        "p95Ns": 79670,
+        "iqrNs": 1297.5
+      },
+      "steady": {
+        "samplesNs": [28123, 54122, 26460, 34855, 23774, 27672, 47650, 27201, 35066, 24907, 28063, 46337, 24637, 30988, 26681],
+        "iterations": 15,
+        "medianNs": 28063,
+        "minNs": 23774,
+        "maxNs": 54122,
+        "p95Ns": 54122,
+        "iqrNs": 8390.0
+      },
+      "peakRssBytes": 58109952,
+      "outputVerified": true
+    },
+    {
+      "case": "db",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 136653,
+      "hostBytes": 946429,
+      "outputSha256": "4ba1ba3b1855bc54b6e9dc559dc561d3070f268f3e471f0055df97357365cce6",
+      "cold": {
+        "samplesNs": [42282156, 43040913, 43629420],
+        "iterations": 3,
+        "medianNs": 43040913,
+        "minNs": 42282156,
+        "maxNs": 43629420,
+        "p95Ns": 43629420,
+        "iqrNs": 673632.0
+      },
+      "firstRun": {
+        "samplesNs": [4553432, 4239702, 4569462],
+        "iterations": 3,
+        "medianNs": 4553432,
+        "minNs": 4239702,
+        "maxNs": 4569462,
+        "p95Ns": 4569462,
+        "iqrNs": 164880.0
+      },
+      "steady": {
+        "samplesNs": [1502375, 1382690, 1580692, 1462190, 1256503, 1565063, 1421613, 1439937, 1496975, 1358564, 1826124, 1569321, 1316836, 1504659, 1474031],
+        "iterations": 15,
+        "medianNs": 1474031,
+        "minNs": 1256503,
+        "maxNs": 1826124,
+        "p95Ns": 1826124,
+        "iqrNs": 132709.5
+      },
+      "peakRssBytes": 78786560,
+      "outputVerified": true
+    },
+    {
+      "case": "db",
+      "target": "wasm",
+      "collector": "copying",
+      "moduleBytes": 383299,
+      "hostBytes": 0,
+      "outputSha256": "4ba1ba3b1855bc54b6e9dc559dc561d3070f268f3e471f0055df97357365cce6",
+      "cold": {
+        "samplesNs": [137158048, 131885614, 139747627],
+        "iterations": 3,
+        "medianNs": 137158048,
+        "minNs": 131885614,
+        "maxNs": 139747627,
+        "p95Ns": 139747627,
+        "iqrNs": 3931006.5
+      },
+      "firstRun": {
+        "samplesNs": [1022733, 1029136, 972188],
+        "iterations": 3,
+        "medianNs": 1022733,
+        "minNs": 972188,
+        "maxNs": 1029136,
+        "p95Ns": 1029136,
+        "iqrNs": 28474.0
+      },
+      "steady": {
+        "samplesNs": [700767, 709323, 690748, 693023, 695808, 699154, 695908, 693725, 698103, 694876, 682584, 679889, 696770, 676823, 677884],
+        "iterations": 15,
+        "medianNs": 694876,
+        "minNs": 676823,
+        "maxNs": 709323,
+        "p95Ns": 709323,
+        "iqrNs": 10770.5
+      },
+      "peakRssBytes": 85127168,
+      "outputVerified": true
+    },
+    {
+      "case": "db",
+      "target": "wasm",
+      "collector": "drc",
+      "moduleBytes": 383299,
+      "hostBytes": 0,
+      "outputSha256": "4ba1ba3b1855bc54b6e9dc559dc561d3070f268f3e471f0055df97357365cce6",
+      "cold": {
+        "samplesNs": [169345983, 167385236, 190087054],
+        "iterations": 3,
+        "medianNs": 169345983,
+        "minNs": 167385236,
+        "maxNs": 190087054,
+        "p95Ns": 190087054,
+        "iqrNs": 11350909.0
+      },
+      "firstRun": {
+        "samplesNs": [3574782, 3354448, 3200538],
+        "iterations": 3,
+        "medianNs": 3354448,
+        "minNs": 3200538,
+        "maxNs": 3574782,
+        "p95Ns": 3574782,
+        "iqrNs": 187122.0
+      },
+      "steady": {
+        "samplesNs": [3565294, 3631799, 3538644, 3769158, 3585623, 3366580, 3381468, 3383432, 3542682, 3409651, 3666665, 3213502, 3164220, 3347615, 3751734],
+        "iterations": 15,
+        "medianNs": 3538644,
+        "minNs": 3164220,
+        "maxNs": 3769158,
+        "p95Ns": 3769158,
+        "iqrNs": 234687.0
+      },
+      "peakRssBytes": 102596608,
+      "outputVerified": true
+    },
+    {
+      "case": "db",
+      "target": "wasip2",
+      "collector": "copying",
+      "moduleBytes": 388618,
+      "hostBytes": 0,
+      "outputSha256": "4ba1ba3b1855bc54b6e9dc559dc561d3070f268f3e471f0055df97357365cce6",
+      "cold": {
+        "samplesNs": [128965032, 111897810, 120944611],
+        "iterations": 3,
+        "medianNs": 120944611,
+        "minNs": 111897810,
+        "maxNs": 128965032,
+        "p95Ns": 128965032,
+        "iqrNs": 8533611.0
+      },
+      "firstRun": {
+        "samplesNs": [1081333, 1033253, 1018245],
+        "iterations": 3,
+        "medianNs": 1033253,
+        "minNs": 1018245,
+        "maxNs": 1081333,
+        "p95Ns": 1081333,
+        "iqrNs": 31544.0
+      },
+      "steady": {
+        "samplesNs": [713011, 712871, 711658, 706960, 708802, 722168, 714373, 715085, 719332, 716938, 693945, 685299, 687323, 689125, 687423],
+        "iterations": 15,
+        "medianNs": 711658,
+        "minNs": 685299,
+        "maxNs": 722168,
+        "p95Ns": 722168,
+        "iqrNs": 23194.0
+      },
+      "peakRssBytes": 86175744,
+      "outputVerified": true
+    },
+    {
+      "case": "db",
+      "target": "wasip2",
+      "collector": "drc",
+      "moduleBytes": 388618,
+      "hostBytes": 0,
+      "outputSha256": "4ba1ba3b1855bc54b6e9dc559dc561d3070f268f3e471f0055df97357365cce6",
+      "cold": {
+        "samplesNs": [173800209, 175850263, 166271953],
+        "iterations": 3,
+        "medianNs": 173800209,
+        "minNs": 166271953,
+        "maxNs": 175850263,
+        "p95Ns": 175850263,
+        "iqrNs": 4789155.0
+      },
+      "firstRun": {
+        "samplesNs": [3427355, 3419650, 3484853],
+        "iterations": 3,
+        "medianNs": 3427355,
+        "minNs": 3419650,
+        "maxNs": 3484853,
+        "p95Ns": 3484853,
+        "iqrNs": 32601.5
+      },
+      "steady": {
+        "samplesNs": [4005071, 3472279, 3428086, 4112002, 3449436, 3419861, 3438285, 3381679, 3527683, 3394913, 3415553, 3452291, 3414852, 3540096, 3431002],
+        "iterations": 15,
+        "medianNs": 3438285,
+        "minNs": 3381679,
+        "maxNs": 4112002,
+        "p95Ns": 4112002,
+        "iqrNs": 82274.0
+      },
+      "peakRssBytes": 101937152,
+      "outputVerified": true
+    },
+    {
+      "case": "db",
+      "target": "native",
+      "collector": null,
+      "moduleBytes": 1034360,
+      "hostBytes": 0,
+      "outputSha256": "4ba1ba3b1855bc54b6e9dc559dc561d3070f268f3e471f0055df97357365cce6",
+      "cold": {
+        "samplesNs": [1070362, 996193, 1084870],
+        "iterations": 3,
+        "medianNs": 1070362,
+        "minNs": 996193,
+        "maxNs": 1084870,
+        "p95Ns": 1084870,
+        "iqrNs": 44338.5
+      },
+      "firstRun": {
+        "samplesNs": [534655, 536279, 543302],
+        "iterations": 3,
+        "medianNs": 536279,
+        "minNs": 534655,
+        "maxNs": 543302,
+        "p95Ns": 543302,
+        "iqrNs": 4323.5
+      },
+      "steady": {
+        "samplesNs": [453883, 449896, 450528, 495511, 466257, 457080, 461097, 456458, 470144, 464864, 449455, 454835, 448714, 496233, 472038],
+        "iterations": 15,
+        "medianNs": 457080,
+        "minNs": 448714,
+        "maxNs": 496233,
+        "p95Ns": 496233,
+        "iqrNs": 15995.0
+      },
+      "peakRssBytes": 3305472,
+      "outputVerified": true
+    },
+    {
+      "case": "db",
+      "target": "go",
+      "collector": null,
+      "moduleBytes": 2607316,
+      "hostBytes": 0,
+      "outputSha256": "4ba1ba3b1855bc54b6e9dc559dc561d3070f268f3e471f0055df97357365cce6",
+      "cold": {
+        "samplesNs": [884323, 935268, 926532],
+        "iterations": 3,
+        "medianNs": 926532,
+        "minNs": 884323,
+        "maxNs": 935268,
+        "p95Ns": 935268,
+        "iqrNs": 25472.5
+      },
+      "firstRun": {
+        "samplesNs": [37711, 46898, 43191],
+        "iterations": 3,
+        "medianNs": 43191,
+        "minNs": 37711,
+        "maxNs": 46898,
+        "p95Ns": 46898,
+        "iqrNs": 4593.5
+      },
+      "steady": {
+        "samplesNs": [29796, 28143, 26279, 24866, 30668, 27953, 26891, 27782, 26540, 31740, 29184, 28113, 27782, 26590, 30577],
+        "iterations": 15,
+        "medianNs": 27953,
+        "minNs": 24866,
+        "maxNs": 31740,
+        "p95Ns": 31740,
+        "iqrNs": 2749.5
+      },
+      "peakRssBytes": 2461696,
+      "outputVerified": true
+    },
+    {
+      "case": "db",
+      "target": "js",
+      "collector": null,
+      "moduleBytes": 1460,
+      "hostBytes": 0,
+      "outputSha256": "4ba1ba3b1855bc54b6e9dc559dc561d3070f268f3e471f0055df97357365cce6",
+      "cold": {
+        "samplesNs": [16981782, 16949441, 17864552],
+        "iterations": 3,
+        "medianNs": 16981782,
+        "minNs": 16949441,
+        "maxNs": 17864552,
+        "p95Ns": 17864552,
+        "iqrNs": 457555.5
+      },
+      "firstRun": {
+        "samplesNs": [1799173, 1107422, 1201720],
+        "iterations": 3,
+        "medianNs": 1201720,
+        "minNs": 1107422,
+        "maxNs": 1799173,
+        "p95Ns": 1799173,
+        "iqrNs": 345875.5
+      },
+      "steady": {
+        "samplesNs": [478029, 424468, 374854, 331513, 3319993, 439025, 520979, 310453, 316996, 229341, 394542, 432964, 414149, 375917, 143790],
+        "iterations": 15,
+        "medianNs": 394542,
+        "minNs": 143790,
+        "maxNs": 3319993,
+        "p95Ns": 3319993,
+        "iqrNs": 111740.0
+      },
+      "peakRssBytes": 60243968,
+      "outputVerified": true
+    },
+    {
+      "case": "async_direct",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 1127,
+      "hostBytes": 946429,
+      "outputSha256": "d3db82fb957901a4dcd59a96ef9a7db240416d657d8623bf5094d6eac3d15669",
+      "cold": {
+        "samplesNs": [36080916, 38472713, 38836938],
+        "iterations": 3,
+        "medianNs": 38472713,
+        "minNs": 36080916,
+        "maxNs": 38836938,
+        "p95Ns": 38836938,
+        "iqrNs": 1378011.0
+      },
+      "firstRun": {
+        "samplesNs": [3689487, 3763648, 4469083],
+        "iterations": 3,
+        "medianNs": 3763648,
+        "minNs": 3689487,
+        "maxNs": 4469083,
+        "p95Ns": 4469083,
+        "iqrNs": 389798.0
+      },
+      "steady": {
+        "samplesNs": [2613765, 2629965, 2648740, 2629895, 2615718, 2617121, 2734752, 3181572, 2589489, 3222129, 2620297, 2622201, 2619937, 2616429, 2618473],
+        "iterations": 15,
+        "medianNs": 2620297,
+        "minNs": 2589489,
+        "maxNs": 3222129,
+        "p95Ns": 3222129,
+        "iqrNs": 22577.5
+      },
+      "peakRssBytes": 74981376,
+      "outputVerified": true
+    },
+    {
+      "case": "async_direct",
+      "target": "wasm",
+      "collector": "copying",
+      "moduleBytes": 7097,
+      "hostBytes": 0,
+      "outputSha256": "d3db82fb957901a4dcd59a96ef9a7db240416d657d8623bf5094d6eac3d15669",
+      "cold": {
+        "samplesNs": [8048845, 5484693, 8250494],
+        "iterations": 3,
+        "medianNs": 8048845,
+        "minNs": 5484693,
+        "maxNs": 8250494,
+        "p95Ns": 8250494,
+        "iqrNs": 1382900.5
+      },
+      "firstRun": {
+        "samplesNs": [865497, 864686, 858845],
+        "iterations": 3,
+        "medianNs": 864686,
+        "minNs": 858845,
+        "maxNs": 865497,
+        "p95Ns": 865497,
+        "iqrNs": 3326.0
+      },
+      "steady": {
+        "samplesNs": [918186, 807088, 808040, 811366, 808240, 868483, 876729, 859947, 868303, 869886, 884723, 869014, 853505, 861740, 860368],
+        "iterations": 15,
+        "medianNs": 861740,
+        "minNs": 807088,
+        "maxNs": 918186,
+        "p95Ns": 918186,
+        "iqrNs": 37014.5
+      },
+      "peakRssBytes": 34893824,
+      "outputVerified": true
+    },
+    {
+      "case": "async_direct",
+      "target": "wasm",
+      "collector": "drc",
+      "moduleBytes": 7097,
+      "hostBytes": 0,
+      "outputSha256": "d3db82fb957901a4dcd59a96ef9a7db240416d657d8623bf5094d6eac3d15669",
+      "cold": {
+        "samplesNs": [6657128, 6327648, 5780309],
+        "iterations": 3,
+        "medianNs": 6327648,
+        "minNs": 5780309,
+        "maxNs": 6657128,
+        "p95Ns": 6657128,
+        "iqrNs": 438409.5
+      },
+      "firstRun": {
+        "samplesNs": [811195, 819330, 851241],
+        "iterations": 3,
+        "medianNs": 819330,
+        "minNs": 811195,
+        "maxNs": 851241,
+        "p95Ns": 851241,
+        "iqrNs": 20023.0
+      },
+      "steady": {
+        "samplesNs": [846482, 808451, 832285, 841843, 809041, 828799, 844658, 835722, 841432, 834289, 859155, 808761, 807398, 798932, 831814],
+        "iterations": 15,
+        "medianNs": 832285,
+        "minNs": 798932,
+        "maxNs": 859155,
+        "p95Ns": 859155,
+        "iqrNs": 32736.5
+      },
+      "peakRssBytes": 35217408,
+      "outputVerified": true
+    },
+    {
+      "case": "async_direct",
+      "target": "wasip2",
+      "collector": "copying",
+      "moduleBytes": 12415,
+      "hostBytes": 0,
+      "outputSha256": "d3db82fb957901a4dcd59a96ef9a7db240416d657d8623bf5094d6eac3d15669",
+      "cold": {
+        "samplesNs": [7636519, 7411887, 7108467],
+        "iterations": 3,
+        "medianNs": 7411887,
+        "minNs": 7108467,
+        "maxNs": 7636519,
+        "p95Ns": 7636519,
+        "iqrNs": 264026.0
+      },
+      "firstRun": {
+        "samplesNs": [860768, 803671, 830382],
+        "iterations": 3,
+        "medianNs": 830382,
+        "minNs": 803671,
+        "maxNs": 860768,
+        "p95Ns": 860768,
+        "iqrNs": 28548.5
+      },
+      "steady": {
+        "samplesNs": [884433, 893320, 893591, 814041, 805224, 831784, 828578, 833187, 836553, 836763, 828107, 831524, 826705, 823719, 840811],
+        "iterations": 15,
+        "medianNs": 831784,
+        "minNs": 805224,
+        "maxNs": 893591,
+        "p95Ns": 893591,
+        "iqrNs": 11381.0
+      },
+      "peakRssBytes": 37031936,
+      "outputVerified": true
+    },
+    {
+      "case": "async_direct",
+      "target": "wasip2",
+      "collector": "drc",
+      "moduleBytes": 12415,
+      "hostBytes": 0,
+      "outputSha256": "d3db82fb957901a4dcd59a96ef9a7db240416d657d8623bf5094d6eac3d15669",
+      "cold": {
+        "samplesNs": [7290869, 7187185, 6767265],
+        "iterations": 3,
+        "medianNs": 7187185,
+        "minNs": 6767265,
+        "maxNs": 7290869,
+        "p95Ns": 7290869,
+        "iqrNs": 261802.0
+      },
+      "firstRun": {
+        "samplesNs": [840892, 885024, 896195],
+        "iterations": 3,
+        "medianNs": 885024,
+        "minNs": 840892,
+        "maxNs": 896195,
+        "p95Ns": 896195,
+        "iqrNs": 27651.5
+      },
+      "steady": {
+        "samplesNs": [828087, 921723, 829830, 1681391, 930941, 892658, 890995, 889563, 888922, 891726, 891046, 884643, 893089, 889603, 891015],
+        "iterations": 15,
+        "medianNs": 891015,
+        "minNs": 828087,
+        "maxNs": 1681391,
+        "p95Ns": 1681391,
+        "iqrNs": 3631.0
+      },
+      "peakRssBytes": 36802560,
+      "outputVerified": true
+    },
+    {
+      "case": "async_direct",
+      "target": "native",
+      "collector": null,
+      "moduleBytes": 564928,
+      "hostBytes": 0,
+      "outputSha256": "d3db82fb957901a4dcd59a96ef9a7db240416d657d8623bf5094d6eac3d15669",
+      "cold": {
+        "samplesNs": [1174198, 957340, 1019397],
+        "iterations": 3,
+        "medianNs": 1019397,
+        "minNs": 957340,
+        "maxNs": 1174198,
+        "p95Ns": 1174198,
+        "iqrNs": 108429.0
+      },
+      "firstRun": {
+        "samplesNs": [568760, 573789, 575171],
+        "iterations": 3,
+        "medianNs": 573789,
+        "minNs": 568760,
+        "maxNs": 575171,
+        "p95Ns": 575171,
+        "iqrNs": 3205.5
+      },
+      "steady": {
+        "samplesNs": [571525, 577616, 568248, 575031, 568479, 566385, 579289, 567618, 580001, 571435, 590701, 569251, 893229, 582445, 569081],
+        "iterations": 15,
+        "medianNs": 571525,
+        "minNs": 566385,
+        "maxNs": 893229,
+        "p95Ns": 893229,
+        "iqrNs": 10865.0
+      },
+      "peakRssBytes": 2547712,
+      "outputVerified": true
+    },
+    {
+      "case": "async_tasks",
+      "target": "wasm-gc",
+      "collector": null,
+      "moduleBytes": 12947,
+      "hostBytes": 946429,
+      "outputSha256": "8d763d70ad8d797d25f306f8f7efd5aa2bfb51d16e19dbcdcd1f51563c18310d",
+      "cold": {
+        "samplesNs": [61302371, 61948717, 60312059],
+        "iterations": 3,
+        "medianNs": 61302371,
+        "minNs": 60312059,
+        "maxNs": 61948717,
+        "p95Ns": 61948717,
+        "iqrNs": 818329.0
+      },
+      "firstRun": {
+        "samplesNs": [27821465, 27203713, 27649882],
+        "iterations": 3,
+        "medianNs": 27649882,
+        "minNs": 27203713,
+        "maxNs": 27821465,
+        "p95Ns": 27821465,
+        "iqrNs": 308876.0
+      },
+      "steady": {
+        "samplesNs": [25407606, 26910842, 27036559, 28054572, 27201690, 25607291, 25514446, 25675079, 25548050, 25498998, 25607522, 25612190, 25576243, 25430819, 25637037],
+        "iterations": 15,
+        "medianNs": 25607522,
+        "minNs": 25407606,
+        "maxNs": 28054572,
+        "p95Ns": 28054572,
+        "iqrNs": 761712.5
+      },
+      "peakRssBytes": 75321344,
+      "outputVerified": true
+    },
+    {
+      "case": "async_tasks",
+      "target": "wasm",
+      "collector": "copying",
+      "moduleBytes": 38183,
+      "hostBytes": 0,
+      "outputSha256": "8d763d70ad8d797d25f306f8f7efd5aa2bfb51d16e19dbcdcd1f51563c18310d",
+      "cold": {
+        "samplesNs": [16928060, 14972274, 16330136],
+        "iterations": 3,
+        "medianNs": 16330136,
+        "minNs": 14972274,
+        "maxNs": 16928060,
+        "p95Ns": 16928060,
+        "iqrNs": 977893.0
+      },
+      "firstRun": {
+        "samplesNs": [41188, 43462, 50756],
+        "iterations": 3,
+        "medianNs": 43462,
+        "minNs": 41188,
+        "maxNs": 50756,
+        "p95Ns": 50756,
+        "iqrNs": 4784.0
+      },
+      "steady": {
+        "samplesNs": [4649, 3757, 3727, 4479, 3677, 4749, 3737, 3727, 4328, 3657, 4328, 3456, 3467, 4238, 3466],
+        "iterations": 15,
+        "medianNs": 3737,
+        "minNs": 3456,
+        "maxNs": 4749,
+        "p95Ns": 4749,
+        "iqrNs": 661.0
+      },
+      "peakRssBytes": 41082880,
+      "outputVerified": true
+    },
+    {
+      "case": "async_tasks",
+      "target": "wasm",
+      "collector": "drc",
+      "moduleBytes": 38183,
+      "hostBytes": 0,
+      "outputSha256": "8d763d70ad8d797d25f306f8f7efd5aa2bfb51d16e19dbcdcd1f51563c18310d",
+      "cold": {
+        "samplesNs": [26255941, 24595058, 26541939],
+        "iterations": 3,
+        "medianNs": 26255941,
+        "minNs": 24595058,
+        "maxNs": 26541939,
+        "p95Ns": 26541939,
+        "iqrNs": 973440.5
+      },
+      "firstRun": {
+        "samplesNs": [48962, 48711, 55234],
+        "iterations": 3,
+        "medianNs": 48962,
+        "minNs": 48711,
+        "maxNs": 55234,
+        "p95Ns": 55234,
+        "iqrNs": 3261.5
+      },
+      "steady": {
+        "samplesNs": [5109, 4378, 5079, 4418, 5030, 5189, 4358, 5000, 4339, 5300, 4518, 4077, 4528, 4048, 4509],
+        "iterations": 15,
+        "medianNs": 4518,
+        "minNs": 4048,
+        "maxNs": 5300,
+        "p95Ns": 5300,
+        "iqrNs": 686.5
+      },
+      "peakRssBytes": 44740608,
+      "outputVerified": true
+    },
+    {
+      "case": "async_tasks",
+      "target": "wasip2",
+      "collector": "copying",
+      "moduleBytes": 43502,
+      "hostBytes": 0,
+      "outputSha256": "8d763d70ad8d797d25f306f8f7efd5aa2bfb51d16e19dbcdcd1f51563c18310d",
+      "cold": {
+        "samplesNs": [17168944, 16306843, 14862477],
+        "iterations": 3,
+        "medianNs": 16306843,
+        "minNs": 14862477,
+        "maxNs": 17168944,
+        "p95Ns": 17168944,
+        "iqrNs": 1153233.5
+      },
+      "firstRun": {
+        "samplesNs": [54833, 47729, 47960],
+        "iterations": 3,
+        "medianNs": 47960,
+        "minNs": 47729,
+        "maxNs": 54833,
+        "p95Ns": 54833,
+        "iqrNs": 3552.0
+      },
+      "steady": {
+        "samplesNs": [5390, 4568, 4629, 5601, 4568, 4979, 4258, 4278, 5029, 4198, 5461, 4689, 4659, 5360, 4659],
+        "iterations": 15,
+        "medianNs": 4659,
+        "minNs": 4198,
+        "maxNs": 5601,
+        "p95Ns": 5601,
+        "iqrNs": 626.5
+      },
+      "peakRssBytes": 42708992,
+      "outputVerified": true
+    },
+    {
+      "case": "async_tasks",
+      "target": "wasip2",
+      "collector": "drc",
+      "moduleBytes": 43502,
+      "hostBytes": 0,
+      "outputSha256": "8d763d70ad8d797d25f306f8f7efd5aa2bfb51d16e19dbcdcd1f51563c18310d",
+      "cold": {
+        "samplesNs": [26558891, 29408259, 27076654],
+        "iterations": 3,
+        "medianNs": 27076654,
+        "minNs": 26558891,
+        "maxNs": 29408259,
+        "p95Ns": 29408259,
+        "iqrNs": 1424684.0
+      },
+      "firstRun": {
+        "samplesNs": [52269, 46738, 42089],
+        "iterations": 3,
+        "medianNs": 46738,
+        "minNs": 42089,
+        "maxNs": 52269,
+        "p95Ns": 52269,
+        "iqrNs": 5090.0
+      },
+      "steady": {
+        "samplesNs": [5461, 4880, 5641, 4909, 5420, 6161, 5430, 6112, 5300, 6171, 6011, 5360, 5991, 5190, 5931],
+        "iterations": 15,
+        "medianNs": 5461,
+        "minNs": 4880,
+        "maxNs": 6171,
+        "p95Ns": 6171,
+        "iqrNs": 671.0
+      },
+      "peakRssBytes": 46465024,
+      "outputVerified": true
+    },
+    {
+      "case": "async_tasks",
+      "target": "native",
+      "collector": null,
+      "moduleBytes": 5721712,
+      "hostBytes": 0,
+      "outputSha256": "8d763d70ad8d797d25f306f8f7efd5aa2bfb51d16e19dbcdcd1f51563c18310d",
+      "cold": {
+        "samplesNs": [26234551, 27448343, 26346922],
+        "iterations": 3,
+        "medianNs": 26346922,
+        "minNs": 26234551,
+        "maxNs": 27448343,
+        "p95Ns": 27448343,
+        "iqrNs": 606896.0
+      },
+      "firstRun": {
+        "samplesNs": [25241854, 25183424, 25204664],
+        "iterations": 3,
+        "medianNs": 25204664,
+        "minNs": 25183424,
+        "maxNs": 25241854,
+        "p95Ns": 25241854,
+        "iqrNs": 29215.0
+      },
+      "steady": {
+        "samplesNs": [26050986, 25964734, 25802368, 25348264, 25206848, 25855437, 25741824, 25234781, 25200186, 25199424, 25844788, 25792550, 25836092, 25439416, 25797519],
+        "iterations": 15,
+        "medianNs": 25792550,
+        "minNs": 25199424,
+        "maxNs": 26050986,
+        "p95Ns": 26050986,
+        "iqrNs": 548917.5
+      },
+      "peakRssBytes": 3702784,
+      "outputVerified": true
+    },
+    {
+      "case": "http",
+      "target": "wasip2",
+      "collector": "copying",
+      "moduleBytes": 26716,
+      "hostBytes": 0,
+      "outputSha256": "0b4b07eb489da8eaf6e4ee416b7d50bbb3e865818d40492c9f3cc7027e729ad8",
+      "cold": {
+        "samplesNs": [14900929, 12845304, 16112097],
+        "iterations": 3,
+        "medianNs": 14900929,
+        "minNs": 12845304,
+        "maxNs": 16112097,
+        "p95Ns": 16112097,
+        "iqrNs": 1633396.5
+      },
+      "firstRun": {
+        "samplesNs": [1325713, 566826, 500090],
+        "iterations": 3,
+        "medianNs": 566826,
+        "minNs": 500090,
+        "maxNs": 1325713,
+        "p95Ns": 1325713,
+        "iqrNs": 412811.5
+      },
+      "steady": {
+        "samplesNs": [64692, 62187, 62538, 70843, 60814, 66925, 63089, 73949, 65594, 60825, 68790, 62608, 61326, 56115, 59793],
+        "iterations": 15,
+        "medianNs": 62608,
+        "minNs": 56115,
+        "maxNs": 73949,
+        "p95Ns": 73949,
+        "iqrNs": 5184.0
+      },
+      "peakRssBytes": 40497152,
+      "outputVerified": true
+    },
+    {
+      "case": "http",
+      "target": "wasip2",
+      "collector": "drc",
+      "moduleBytes": 26716,
+      "hostBytes": 0,
+      "outputSha256": "0b4b07eb489da8eaf6e4ee416b7d50bbb3e865818d40492c9f3cc7027e729ad8",
+      "cold": {
+        "samplesNs": [12818163, 12509412, 12304186],
+        "iterations": 3,
+        "medianNs": 12509412,
+        "minNs": 12304186,
+        "maxNs": 12818163,
+        "p95Ns": 12818163,
+        "iqrNs": 256988.5
+      },
+      "firstRun": {
+        "samplesNs": [733279, 624725, 490773],
+        "iterations": 3,
+        "medianNs": 624725,
+        "minNs": 490773,
+        "maxNs": 733279,
+        "p95Ns": 733279,
+        "iqrNs": 121253.0
+      },
+      "steady": {
+        "samplesNs": [70222, 79620, 67647, 60254, 59592, 63259, 61236, 61545, 63009, 60624, 69701, 62337, 63710, 67938, 62417],
+        "iterations": 15,
+        "medianNs": 63009,
+        "minNs": 59592,
+        "maxNs": 79620,
+        "p95Ns": 79620,
+        "iqrNs": 6402.0
+      },
+      "peakRssBytes": 39956480,
+      "outputVerified": true
+    }
+  ],
+  "skips": {},
+  "inputs": {
+    "hello": "32a502d4660469305ef33dd766adf27b1f2f8f86394f7dfe3499551192aeb602",
+    "numeric": "f4c6ceb4d004d2bde8013ebe6d4d2dd913b554a97fed91576d907e9b8689c891",
+    "strings": "57340a98dfe197b2eead0668573975cc45e78184a7f6bade5f02b0ac95ec649a",
+    "adt": "3a6c14d0711e9b75e7706d1738f70a0193a10dfe4392d3739c30e1ba2765e708",
+    "tak": "226e899becf8d2314591d7be2aec4ff5bb3e069ce3a91cfa123c3c6162f6f3db",
+    "map": "df6076429f0b97a7d005b7bb5ec00025f8d614986f414d5584eefe90fd39201a",
+    "bigint": "62371b226d050447dc0cd9ca2fb35a5ed0b2d5c19d36967a09fd22cdf9e8e6d4",
+    "db": "ceb849caa9f7e71258aa898ecbd515d93dbebc9424241ad1441d4e3d87b14535",
+    "async_direct": "3ceec4bb40c658dcf1870fb7526a25c9f93ddfc67338e054060a384356bb0682",
+    "async_tasks": "196e589ddc3d7b0fee90584551ae5954574a918edb1d0ae1c1aff9bd2884756d",
+    "http": "fee21fad3829c2d2d93ff5b80d0a27876b1899457b0f11e64438e77ee9038890"
+  },
+  "settings": {
+    "rounds": 3,
+    "warmup": 2,
+    "iterations": 5
+  },
+  "missingCollectors": {},
+  "go": "go version go1.27.5 linux/amd64"
+}

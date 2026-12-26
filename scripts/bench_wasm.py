@@ -41,6 +41,10 @@ CASES = {
     "numeric": dict(domain="numeric", timed=True),
     "strings": dict(domain="strings", timed=True),
     "adt": dict(domain="adt", timed=True),
+    "tak": dict(domain="recursion", timed=True),
+    "map": dict(domain="map", timed=True),
+    "bigint": dict(domain="bigint", timed=True),
+    "db": dict(domain="data", timed=True),
     "async_direct": dict(domain="async", timed=True),
     "async_tasks": dict(domain="async", timed=False),
     "http": dict(domain="http", timed=True, proxy=True),
@@ -114,11 +118,13 @@ def stats(samples):
 # --- Compiler, route and size (deterministic) ---------------------------------------------------
 
 
-def compile_case(cli, name, source, target, pipeline, folder):
+def compile_case(cli, name, source, target, pipeline, folder, siblings=()):
     """Build in a private folder under a fixed file name: neither the path nor
     a cache entry may reach the artifact."""
     folder.mkdir(parents=True)
     (folder / f"{name}.shiki").write_text(source, encoding="utf-8")
+    for path in siblings:
+        (folder / path.name).write_bytes(path.read_bytes())
     out, trace = folder / "out.wasm", folder / "trace.jsonl"
     env = clean_env(SHIKI_PIPELINE_TRACE=str(trace), SHIKI_CACHE_DIR=str(folder / "cache"))
     cwd = str(folder)
@@ -126,9 +132,10 @@ def compile_case(cli, name, source, target, pipeline, folder):
     result, wall, rss = command(["/usr/bin/env", "-C", cwd, cli, "build", f"{name}.shiki", "--target", target,
                                  "--pipeline", pipeline, "--no-cache", "-o", "out.wasm"], env)
     files = {p.name for p in folder.iterdir()} - {f"{name}.shiki", "trace.jsonl", "cache"}
+    files.difference_update(p.name for p in siblings)
     return dict(result=result, out=out, trace=trace, wallNs=wall, rss=rss, target=target, pipeline=pipeline,
                 source=source, input=f"{name}.shiki", files=sorted(files),
-                world="proxy" if CASES[name].get("proxy") else "command")
+                world="proxy" if CASES.get(name, {}).get("proxy") else "command")
 
 
 def read_trace(build):
@@ -621,11 +628,11 @@ def stamped(args):
 
 
 @contextlib.contextmanager
-def server(artifact, precompiled=False):
+def server(artifact, precompiled=False, collector=None):
     """`wasmtime serve` on a free port. Yields a dict that gets `rss` at the
     end. The server may print its address and nothing else."""
     args = ["wasmtime", "serve", *SERVE_FLAGS, *(["--allow-precompiled"] if precompiled else ["-C", "cache=n"]),
-            *WASM_FLAGS, str(artifact)]
+            *(["-C", f"collector={collector}"] if collector else []), *WASM_FLAGS, str(artifact)]
     with tempfile.TemporaryFile() as output:
         start = time.monotonic_ns()
         try:

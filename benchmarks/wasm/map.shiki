@@ -1,0 +1,15 @@
+// Every pass visits all keys in a different order from insertion.
+fn work() -> Int {
+  let mut values: Map[Int, Int] = Map.new()
+  for i in 0..<1024 { values = values.insert(i, i * 3) }
+  for i in 0..<4096 {
+    let key = (i * 73) % 1024
+    let old = values.get(key).unwrap()
+    values = values.insert(key, old + i % 17)
+  }
+  let mut checksum = 0
+  for i in 0..<1024 { checksum += (i + 1) * values.get(i).unwrap() }
+  checksum
+}
+
+fn main() effects { Console } { println(work()) }

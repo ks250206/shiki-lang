@@ -1,0 +1,22 @@
+// Join facts to a dimension, group the joined rows and sum their values.
+import std.data as data
+
+fn work() -> Int {
+  let facts = data.frame([
+    data.Ints(data.series("id", Array.from_fn(2048, fn(i: Int) { i % 64 }))),
+    data.Ints(data.series("value", Array.from_fn(2048, fn(i: Int) { i % 97 }))),
+  ]).unwrap()
+  let dim = data.frame([
+    data.Ints(data.series("id", Array.from_fn(64, fn(i: Int) { i }))),
+    data.Ints(data.series("bucket", Array.from_fn(64, fn(i: Int) { i % 11 }))),
+  ]).unwrap()
+  let joined = facts.inner_join(dim, "id").unwrap()
+  let sums = joined.group_by("bucket").unwrap().sum("value").unwrap()
+  let keys = sums.int_values("bucket").unwrap()
+  let values = sums.int_values("value").unwrap()
+  let mut checksum = 0
+  for i in 0..<keys.len() { checksum += (keys[i] + 1) * values[i] }
+  checksum
+}
+
+fn main() effects { Console } { println(work()) }
