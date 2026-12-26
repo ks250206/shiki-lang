@@ -2,19 +2,24 @@
 //! from navigation, never from matching the spelling of a token.
 use super::*;
 
-pub(super) fn highlights(text: &str, sites: impl Iterator<Item = (Span, bool)>) -> Value {
+pub(super) fn highlights(
+    text: &str,
+    assignable: bool,
+    sites: impl Iterator<Item = (Span, bool)>,
+) -> Value {
     let lines = Positions::new(text);
     let tokens = tokens(text);
     let mut found = BTreeMap::new();
     for (site, declaration) in sites.filter(|(s, _)| s.file == 0) {
         let next = tokens.partition_point(|t| t.span.start < site.end);
         let write = declaration
-            || tokens.get(next).is_some_and(|t| {
-                matches!(
-                    t.text(text),
-                    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
-                )
-            });
+            || assignable
+                && tokens.get(next).is_some_and(|t| {
+                    matches!(
+                        t.text(text),
+                        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+                    )
+                });
         found.insert(
             site,
             json!({"range":lines.range(site),"kind":if write {3} else {2}}),
@@ -44,7 +49,8 @@ pub(super) fn folds(text: &str) -> Value {
     let mut imports = None;
     let mut comments = None;
     let mut importing = false;
-    for t in shiki_syntax::lex_recovering(&crate::imports::scrub_f_strings(text)).0 {
+    let tokens = shiki_syntax::lex_recovering(&crate::imports::scrub_f_strings(text)).0;
+    for (i, t) in tokens.iter().enumerate() {
         let word = t.text(text);
         let start = line(t.span.start);
         if t.kind == Kind::Newline || (t.kind == Kind::Trivia && word.trim().is_empty()) {
@@ -87,7 +93,15 @@ pub(super) fn folds(text: &str) -> Value {
                 if let Some(first) = braces.pop()
                     && !importing
                 {
-                    add(first, start, "region");
+                    // Keep a following `else` visible in line-only clients.
+                    let trailing = tokens[i + 1..]
+                        .iter()
+                        .find(|t| t.kind != Kind::Trivia)
+                        .is_some_and(|t| {
+                            !matches!(t.kind, Kind::Newline | Kind::Eof)
+                                && line(t.span.start) == start
+                        });
+                    add(first, start.saturating_sub(usize::from(trailing)), "region");
                 }
             }
             _ => {}
@@ -133,8 +147,12 @@ impl Server {
                 "SHK-B005 · {} copies '{}': {reason}",
                 note.update, note.variable
             );
+            // LSP CodeLens ranges must span a single line.
+            let end = text[at.start..at.end]
+                .find(['\r', '\n'])
+                .map_or(at.end, |n| at.start + n);
             lenses.push(json!({
-                "range": lines.range(at),
+                "range": lines.range(Span { end, ..at }),
                 "command": {"title": title, "command":"shiki.explainCopy", "arguments":[title]},
                 "data": {"reason": note.reason.kind()}
             }));
@@ -186,6 +204,18 @@ pub(super) fn seed_implementations(index: &navigate::Index<'_>, decl: Span) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folding_keeps_else_visible_but_includes_trailing_comments() {
+        let text = "if ready {\n  run()\n} /* otherwise */ else {\n  wait()\n} // done\n";
+        assert_eq!(
+            folds(text),
+            json!([
+                {"startLine":0,"endLine":1,"kind":"region"},
+                {"startLine":2,"endLine":4,"kind":"region"}
+            ])
+        );
+    }
 
     #[test]
     fn folding_separates_imports_and_comments_from_nested_regions() {

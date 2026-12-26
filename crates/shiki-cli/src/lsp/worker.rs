@@ -131,6 +131,7 @@ pub(super) struct Queue {
     events: mpsc::Sender<Event>,
     worker: Option<Worker>,
     lookup: Option<Worker>,
+    lookup_failures: BTreeSet<PathBuf>,
     active: Option<Active>,
     serial: i64,
     generation: i64,
@@ -175,6 +176,7 @@ impl Queue {
             events,
             worker: None,
             lookup: None,
+            lookup_failures: BTreeSet::new(),
             active: None,
             serial: 0,
             generation: 0,
@@ -333,6 +335,7 @@ impl Queue {
         output: &mut impl Write,
     ) -> io::Result<()> {
         self.generation += 1;
+        self.lookup_failures.clear();
         self.reject(-32801, "document graph changed", output)?;
         self.supersede();
         self.publishing = false;
@@ -364,10 +367,33 @@ impl Queue {
         Ok(())
     }
 
+    // Keep the optional projection out of the diagnostics circuit breaker.
+    // Retry each failed root only after a graph change, logging once per generation.
+    fn lookup_failed(
+        failures: &mut BTreeSet<PathBuf>,
+        path: &Path,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        let first = failures.is_empty();
+        failures.insert(path.to_owned());
+        if first {
+            let message = "Shiki analysis.lookup failed. Using editor information until the next document update.";
+            Message::Notification(Notification::new(
+                "window/logMessage".into(),
+                json!({"type":2,"message":message}),
+            ))
+            .write(output)?;
+        }
+        Ok(())
+    }
+
     fn failed(&mut self, reason: &str, output: &mut impl Write) -> io::Result<()> {
         if self.lookup.take().is_some() {
-            // An optional projection cannot trip the diagnostics breaker.
-            self.active.take();
+            if let Some(active) = self.active.take()
+                && !active.obsolete
+            {
+                Self::lookup_failed(&mut self.lookup_failures, &active.path, output)?;
+            }
             return Ok(());
         }
         self.worker.take();
@@ -421,13 +447,18 @@ impl Queue {
         }
         if self.lookup.take().is_some() {
             let active = self.active.take().unwrap();
-            if !active.obsolete
-                && let Ok(mut projection) = reply
+            if active.obsolete {
+                return Ok(());
+            }
+            if let Ok(mut projection) = reply
+                && let Some(lookup) = projection.response.lookup.take()
                 && projection.request.graph_generation == self.generation
                 && let Some(analysis) = self.results.get_mut(&active.path)
                 && analysis.request == projection.request
             {
-                analysis.response.lookup = projection.response.lookup.take();
+                analysis.response.lookup = Some(lookup);
+            } else {
+                Self::lookup_failed(&mut self.lookup_failures, &active.path, output)?;
             }
             return Ok(());
         }
@@ -532,6 +563,7 @@ impl Queue {
                     if let Some(result) = self.results.get(path)
                         && let Some(work) = &mut self.work
                         && !work.lookup_attempted
+                        && !self.lookup_failures.contains(path)
                         && let Some(name) = result.lookup_name(req)
                     {
                         if let Some(active) = &self.active {
@@ -550,12 +582,13 @@ impl Queue {
                                 candidate: false,
                                 trial: false,
                                 path: path.clone(),
-                                deadline: now + self.timeout,
+                                deadline: now + self.timeout.min(Duration::from_millis(750)),
                                 obsolete: false,
                                 deadline_queued: false,
                             });
                             return Ok(self.active.as_ref().map(|a| a.deadline));
                         }
+                        Self::lookup_failed(&mut self.lookup_failures, path, output)?;
                     }
                     let response = match self.results.get(path) {
                         Some(result)

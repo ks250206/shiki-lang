@@ -83,6 +83,21 @@ impl Client {
                     .unwrap()
                     .success()
             );
+            // First launch of a freshly linked executable can be slow on
+            // macOS. Exercise startup before the short fault-injection
+            // deadlines, with EOF so the mock cannot record a request.
+            #[cfg(target_os = "macos")]
+            assert!(
+                Command::new(&mock)
+                    .args(["analysis", "--worker"])
+                    .current_dir(root)
+                    .env("SHIKI_STAGE2_OFFLINE", "1")
+                    .env("SHIKI_NO_CACHE", "1")
+                    .stdin(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let mut cmd = Command::new(CLI);
         cmd.args(["lsp", "--stdio"])

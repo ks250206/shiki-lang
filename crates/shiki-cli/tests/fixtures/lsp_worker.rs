@@ -1,5 +1,5 @@
 //! Tiny std-only fault injector compiled into a temporary directory by the
-//! integration test. The fixture uses single-file, URL-safe test snapshots.
+//! integration test. The fixture uses URL-safe test snapshots.
 use std::{
     fs::OpenOptions,
     io::{self, BufRead, Read, Write},
@@ -19,6 +19,18 @@ fn number(body: &str, key: &str) -> i64 {
 }
 
 fn main() {
+    if std::env::args().skip(1).eq(["analysis"]) {
+        writeln!(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("lookups")
+                .unwrap(),
+            "lookup"
+        )
+        .unwrap();
+        process::exit(7);
+    }
     assert_eq!(
         std::env::args().skip(1).collect::<Vec<_>>(),
         ["analysis", "--worker"]
@@ -47,13 +59,28 @@ fn main() {
         let id = number(&body, "requestId");
         let version = number(&body, "documentVersion");
         let generation = number(&body, "graphGeneration");
-        let path = body
-            .split_once("\"path\":\"")
-            .unwrap()
-            .1
-            .split('"')
-            .next()
-            .unwrap();
+        // Fixture keys and URIs contain no quotes. Quoted names inside
+        // source strings are JSON-escaped and cannot match these prefixes.
+        let values = |prefix: &str| {
+            body.split(prefix)
+                .skip(1)
+                .map(|s| s.split('"').next().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let files = values("\"key\":\"")
+            .into_iter()
+            .zip(values("\"path\":\""))
+            .enumerate()
+            .map(|(file, (key, path))| {
+                format!(r#"{{"file":{file},"key":"{key}","path":"{path}"}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let symbols = if body.contains("struct Boxed") {
+            r#"[{"name":"Boxed","kind":"struct","visibility":"public","file":0,"range":{"file":0,"start":0,"end":15},"selectionRange":{"file":0,"start":7,"end":12},"signature":null,"effects":[]}]"#
+        } else {
+            "[]"
+        };
         writeln!(
             OpenOptions::new()
                 .create(true)
@@ -91,7 +118,7 @@ fn main() {
             "[]"
         };
         let reply = format!(
-            r#"{{"requestId":{id},"result":{{"schemaVersion":1,"documentVersion":{version},"graphGeneration":{generation},"files":[{{"file":0,"key":"@","path":"{path}"}}],"diagnostics":{diagnostics},"symbols":[],"types":[],"references":[]}}}}"#
+            r#"{{"requestId":{id},"result":{{"schemaVersion":1,"documentVersion":{version},"graphGeneration":{generation},"files":[{files}],"diagnostics":{diagnostics},"symbols":{symbols},"types":[],"references":[]}}}}"#
         );
         print!("Content-Length: {}\r\n\r\n{reply}", reply.len());
         io::stdout().flush().unwrap();

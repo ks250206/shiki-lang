@@ -815,6 +815,10 @@ impl Analysis {
                     });
                 Some(structure::highlights(
                     &self.request.modules[0].source,
+                    matches!(
+                        self.kind(decl),
+                        "local" | "parameter" | "field" | "pattern" | "closure" | "inferredClosure"
+                    ),
                     sites,
                 ))
             }

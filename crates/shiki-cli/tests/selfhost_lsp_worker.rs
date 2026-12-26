@@ -3,6 +3,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 include!("support/lsp_client.rs");
+include!("support/lsp_telemetry.rs");
 
 impl Client {
     fn new(binary: Option<&Path>, debounce: u64, grace: u64) -> Self {
@@ -479,26 +480,102 @@ fn lsp_latency() {
 }
 
 #[test]
+fn punctuation_triggers_only_attribute_completion_without_dispatching_analysis() {
+    let mut c = Client::new(None, 60_000, 500);
+    c.open("fn main() {}");
+    c.report(1);
+    for (version, text) in (2..).zip(["f(", "f(a,", "n @", "@derive(", "@derive(Eq,", "@"]) {
+        c.change(version, text);
+        c.send(
+            json!({"id":version,"method":"textDocument/completion","params":{
+                "context":{"triggerKind":2,"triggerCharacter":text.chars().last().unwrap()},
+                "textDocument":{"uri":c.uri},"position":{"line":0,"character":text.len()}
+            }}),
+        );
+        let msg = c.next();
+        assert_eq!(msg["id"], version, "{msg}");
+        if text.starts_with('@') {
+            assert!(
+                !msg["result"].as_array().unwrap().is_empty(),
+                "{text}: {msg}"
+            );
+        } else {
+            assert_eq!(msg["result"], json!([]), "{text}: {msg}");
+        }
+    }
+    c.requests(1);
+    c.finish();
+}
+
+#[test]
+fn failed_lookup_falls_back_once_per_generation() {
+    let mut c = Client::new(None, 0, 500);
+    c.open("struct Boxed {}");
+    c.report(1);
+    for id in [1, 2, 3] {
+        if id == 3 {
+            c.save();
+            c.report(1);
+        }
+        c.request(id, "hover", 0, 8);
+        if id != 2 {
+            c.log("analysis.lookup");
+        }
+        let msg = c.next();
+        assert_eq!(msg["id"], id, "{msg}");
+        assert!(msg["result"].to_string().contains("Boxed"), "{msg}");
+    }
+    assert_eq!(
+        fs::read_to_string(c.dir.path().join("lookups"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    c.requests(1);
+    c.finish();
+}
+
+#[test]
 fn four_roots_dispatch_only_the_changed_graph() {
     let mut c = Client::new(None, 0, 500);
+    locked_project(c.dir.path());
     let main = c.uri.clone();
-    for n in 0..4 {
-        c.uri = main.replace("main.shiki", &format!("root{n}.shiki"));
-        c.open("fn main() {}");
-        for _ in 0..=n {
+    let files = telemetry_modules();
+    for (name, text) in &files {
+        fs::write(c.dir.path().join(format!("src/{name}.shiki")), text).unwrap();
+    }
+    let source = telemetry("import filter\npub fn result() -> F64 { filter.sample() + 1.0 }");
+    c.open(&source);
+    c.report(1);
+    for (n, (name, text)) in files.iter().enumerate() {
+        c.uri = main.replace("main.shiki", &format!("{name}.shiki"));
+        c.open(text);
+        for _ in 0..n + 2 {
             c.report(1);
         }
     }
     c.requests(4);
-    c.change(2, "fn main() { assert true }");
-    for _ in 0..4 {
-        assert_eq!(c.next()["method"], "textDocument/publishDiagnostics");
-    }
+    let check = |c: &Client, count| {
+        for _ in 0..4 {
+            let msg = c.next();
+            assert_eq!(msg["method"], "textDocument/publishDiagnostics", "{msg}");
+        }
+        c.requests(count);
+    };
+    c.uri = main.clone();
+    c.change(2, &source.replace("1.0", "2.0"));
+    check(&c, 5);
     c.save();
-    for _ in 0..4 {
-        assert_eq!(c.next()["method"], "textDocument/publishDiagnostics");
-    }
-    assert_eq!(c.requests(5)[4][2], 2);
+    check(&c, 5);
+    c.uri = main.replace("main.shiki", "filter.shiki");
+    c.change(2, &files[1].1.replace("2.0", "3.0"));
+    check(&c, 7); // filter and main
+    c.uri = main.replace("main.shiki", "sensor.shiki");
+    c.change(2, &files[0].1.replace("math.pi()", "math.pi() + 1.0"));
+    check(&c, 11); // both direct callers and transitive main
+    c.send(json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":c.uri}}}));
+    check(&c, 14); // three importers revert to disk, sensor diagnostics cleared
     c.finish();
 }
 

@@ -66,6 +66,7 @@ function loadExtensionWithMocks(options = {}) {
         assert.equal(section, 'shiki')
         return {
           get(key, fallback) {
+            if (key === 'cowCodeLens') return options.cowCodeLens ?? fallback
             if (key === 'executablePath') return executablePath
             if (key === 'notebook.openInBrowser') return openInBrowser
             return fallback
@@ -255,6 +256,7 @@ test('activate configures LSP for both file and untitled buffers while preservin
     args: ['lsp'],
     transport: 'stdio',
   })
+  assert.deepEqual(lc.clientOptions.initializationOptions, { cowCodeLens: false })
   assert.deepEqual(lc.clientOptions.documentSelector, [
     { language: 'shiki', scheme: 'file' },
     { language: 'shiki', scheme: 'untitled' },
@@ -272,6 +274,17 @@ test('activate configures LSP for both file and untitled buffers while preservin
 
   await ext.deactivate()
   assert.equal(lc.stopped, true)
+})
+
+test('shiki.cowCodeLens is opt-in and forwarded at initialization', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'))
+  const setting = pkg.contributes.configuration.properties['shiki.cowCodeLens']
+  assert.equal(setting.type, 'boolean')
+  assert.equal(setting.default, false)
+  const { ext, state } = loadExtensionWithMocks({ cowCodeLens: true })
+  await ext.activate({ subscriptions: [] })
+  assert.deepEqual(state.languageClients[0].clientOptions.initializationOptions, { cowCodeLens: true })
+  await ext.deactivate()
 })
 
 test('Workspace Trust: untrusted workspace refuses LSP spawn and Notebook execution', async () => {

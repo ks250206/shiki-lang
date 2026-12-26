@@ -2,6 +2,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 include!("support/lsp_client.rs");
+include!("support/lsp_telemetry.rs");
 
 const EDITION: &str = "/// Add one.\nfn inc(n: Int) -> Int\n  requires n >= 0\n{ n + 1 }\nfn main() { let value = inc(41); assert value == 42 }\n";
 const PHASE17: &str = r#"pub fn vec_id[const N: Nat](v: Vector[Int, N]) -> Vector[Int, N] { v }
@@ -296,52 +297,6 @@ fn closure_hints_and_incomplete_receiver_completions() {
     let msg = c.next();
     assert_eq!(msg["result"][0]["label"], "x", "{msg}");
     c.finish();
-}
-
-// A telemetry module with independently typed channels, calibration,
-// trait dispatch, loops and aggregation, plus the same Phase 17 probes.
-fn telemetry(source: &str) -> String {
-    let mut program = format!("{source}\npub trait Reading {{ fn scaled(self: Self) -> Int }}\n");
-    for channel in [
-        "Temperature",
-        "Pressure",
-        "Humidity",
-        "Altitude",
-        "Velocity",
-        "Voltage",
-        "Current",
-        "Power",
-        "Frequency",
-        "Distance",
-    ] {
-        let name = channel.to_lowercase();
-        program.push_str(&format!(
-            r#"
-pub struct {channel} {{
-  pub raw: Int,
-  pub offset: Int,
-  pub scale: Int,
-}}
-
-impl Reading for {channel} {{
-  fn scaled(self: Self) -> Int {{
-    (self.raw + self.offset) * self.scale
-  }}
-}}
-
-pub fn {name}_above(samples: Array[{channel}], threshold: Int) -> Int {{
-  let mut count = 0
-  for sample in samples {{
-    let reading = sample.scaled()
-    if reading > threshold {{ count = count + 1 }}
-  }}
-  count
-}}
-"#
-        ));
-    }
-    assert!(program.lines().count() >= 200);
-    program
 }
 
 /// Measure a complete editor cycle including diagnostics and six sequential
@@ -926,26 +881,21 @@ fn package_latency() {
     let binary = stage2().expect("set SHIKI_TEST_STAGE2");
     let mut c = Client::defaults(&binary);
     locked_project(c.dir.path());
-    let files = [
-        (
-            "sensor",
-            "import std.math\npub fn read() -> F64 { math.pi() }\n",
-        ),
-        (
-            "filter",
-            "import sensor\npub fn sample() -> F64 { sensor.read() * 2.0 }\n",
-        ),
-        (
-            "dashboard",
-            "import sensor\npub fn reading() -> F64 { sensor.read() }\n",
-        ),
-    ];
-    for (name, text) in files {
+    let files = telemetry_modules();
+    for (name, text) in &files {
         fs::write(c.dir.path().join(format!("src/{name}.shiki")), text).unwrap();
     }
     let main = c.uri.clone();
-    let source =
-        format!("import filter\n{PHASE17}\npub fn result() -> F64 {{ filter.sample() + 1.0 }}\n");
+    let source = telemetry(&format!(
+        "import filter\n{PHASE17}\npub fn result() -> F64 {{ filter.sample() + 1.0 }}\n"
+    ));
+    println!(
+        "main={} lines, modules={:?}",
+        source.lines().count(),
+        files
+            .each_ref()
+            .map(|(name, text)| (name, text.lines().count()))
+    );
     c.open(&source);
     assert_eq!(c.report(1)["diagnostics"], json!([]));
     let mut uris = std::collections::BTreeSet::from([main.clone()]);
@@ -953,7 +903,7 @@ fn package_latency() {
     let mut measurements = vec![];
     for documents in [1, 4] {
         if documents == 4 {
-            for (name, text) in files {
+            for (name, text) in &files {
                 c.uri = main.replace("main.shiki", &format!("{name}.shiki"));
                 uris.insert(c.uri.clone());
                 c.open(text);
@@ -997,11 +947,35 @@ fn package_latency() {
     }
     c.finish();
     for (documents, edit, p95) in measurements {
-        let budget = if edit { 250.0 } else { 150.0 };
+        // ADR 0434 includes the 75 ms edit debounce and the full import graph.
+        let budget = if edit { 300.0 } else { 150.0 };
         assert!(
             p95 <= budget,
             "documents={documents} edit={edit} p95={p95:.2}ms exceeds {budget}ms"
         );
+    }
+}
+
+#[test]
+fn type_annotations_and_variant_patterns_are_reads_before_equals() {
+    let Some(binary) = stage2() else { return };
+    let source = "struct Point { x: Int }\nenum Color { Red, Blue }\nfn main() {\n let p: Point = Point { x: 1 }\n let c = Color.Red\n if let Color.Red = c { assert p.x == 1 }\n}";
+    for seed in [true, false] {
+        let mut c = Client::configured(Some(&binary), None, seed);
+        c.open(source);
+        assert_eq!(c.report(1)["diagnostics"], json!([]));
+        for name in ["Point =", "Red ="] {
+            let sites = c.query("documentHighlight", source, name);
+            assert!(
+                sites
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|h| h["range"]["start"] == pos(source, name) && h["kind"] == 2),
+                "seed={seed} {name}: {sites}"
+            );
+        }
+        c.finish();
     }
 }
 
@@ -1208,8 +1182,7 @@ fn main() { let a = A { x: 1 }; assert a.label() == 1 }"#;
 #[test]
 fn copy_lenses_are_opt_in_and_point_to_the_actual_update() {
     let Some(binary) = stage2() else { return };
-    let source =
-        "fn main() {\n let xs = [1]\n let ys = xs.push(2)\n assert xs.len() + ys.len() == 3\n}";
+    let source = "fn main() {\n let xs = [1]\n let ys = xs.push(\n   2\n )\n assert xs.len() + ys.len() == 3\n}";
     for enabled in [false, true] {
         let mut c = Client::initialize(
             Some(&binary),
@@ -1227,10 +1200,11 @@ fn copy_lenses_are_opt_in_and_point_to_the_actual_update() {
         );
         if enabled {
             assert_eq!(lenses[0]["range"]["start"]["line"], 2);
+            assert_eq!(lenses[0]["range"]["end"]["line"], 2);
             assert_eq!(lenses[0]["data"]["reason"], "used-later");
             let title = lenses[0]["command"]["title"].as_str().unwrap();
             assert!(
-                title.contains("SHK-B005") && title.contains("line 4"),
+                title.contains("SHK-B005") && title.contains("line 6"),
                 "{title}"
             );
             c.send(

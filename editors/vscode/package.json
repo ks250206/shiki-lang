@@ -75,6 +75,11 @@
           "scope": "machine",
           "description": "Shiki CLI executable on PATH or an absolute path. Reload the window after changing this setting."
         },
+        "shiki.cowCodeLens": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show SHK-B005 copy-on-write reasons above updates. Reload the window after changing this setting."
+        },
         "shiki.notebook.openInBrowser": {
           "type": "boolean",
           "default": false,

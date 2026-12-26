@@ -28,6 +28,7 @@ Official Visual Studio Code extension for [Shiki (式)](https://ks250206.github.
 | Setting | Default | Description |
 | --- | --- | --- |
 | `shiki.executablePath` | `"shiki"` | `shiki` CLI executable name on `PATH` or absolute path. Reload the window after changing. |
+| `shiki.cowCodeLens` | `false` | Show SHK-B005 copy-on-write reasons above updates. Reload the window after changing. |
 | `shiki.notebook.openInBrowser` | `false` | Open `Shiki: Open Notebook` in the system browser instead of Simple Browser. |
 
 See the [official tooling guide](https://ks250206.github.io/shiki-lang/guide/tools/) for more details.

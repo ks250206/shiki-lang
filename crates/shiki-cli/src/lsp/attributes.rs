@@ -11,6 +11,11 @@ const ATTRIBUTES: &[&str] = &[
     "bench",
     "budget",
     "test",
+    "before_each",
+    "after_each",
+    "describe",
+    "command",
+    "bits",
     "serde",
     "json",
     "csv",
@@ -116,8 +121,27 @@ fn dotted(tokens: &[Token], text: &str) -> String {
     tokens.iter().map(|t| t.text(text)).collect()
 }
 
+pub(super) fn triggered(state: &Server, params: &Value) -> Option<Value> {
+    let path = file(params)?;
+    let text = &state.docs.get(&path)?.text;
+    let at = offset(text, &params["position"])?;
+    assist(text, at, "textDocument/completion", || {
+        Some(state.snapshot(&path, 0).ok()?.modules)
+    })
+}
+
 pub(super) fn request(modules: &[AnalysisModuleInput], at: usize, method: &str) -> Option<Value> {
-    let text = &modules.first()?.source;
+    assist(&modules.first()?.source, at, method, || Some(modules))
+}
+
+// Resolve imports lazily. An earlier attribute in the same file must not
+// turn ordinary call punctuation into a synchronous graph load.
+fn assist<M: AsRef<[AnalysisModuleInput]>>(
+    text: &str,
+    at: usize,
+    method: &str,
+    load: impl FnOnce() -> Option<M>,
+) -> Option<Value> {
     if !matches!(
         method,
         "textDocument/completion" | "textDocument/definition" | "textDocument/hover"
@@ -128,6 +152,13 @@ pub(super) fn request(modules: &[AnalysisModuleInput], at: usize, method: &str) 
     let tokens = structure::tokens(text);
     let before = tokens.partition_point(|t| t.span.start < at);
     let start = tokens[..before].iter().rposition(|t| t.text(text) == "@")?;
+    // In a pattern such as `whole @ Some(x)`, @ binds a name.
+    if let Some(previous) = tokens[..start].last()
+        && previous.kind == Kind::Ident
+        && !text[previous.span.end..tokens[start].span.start].contains(['\r', '\n'])
+    {
+        return None;
+    }
     let attr = &tokens[start..];
     let prefix = &attr[..before - start];
     let completion = method == "textDocument/completion";
@@ -154,6 +185,8 @@ pub(super) fn request(modules: &[AnalysisModuleInput], at: usize, method: &str) 
         return None;
     }
     let field = prefix[1].text(text) == "attr";
+    let modules = load()?;
+    let modules = modules.as_ref();
     let visible = templates(modules);
     let first = args.iter().position(|t| t.text(text) == ",");
     let current = args
@@ -243,6 +276,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_call_triggers_skip_import_resolution() {
+        for suffix in ["f(", "f(a,", "whole @ So", "n @"] {
+            let text = format!("@derive(Eq)\nstruct A {{}}\nfn main() {{ {suffix}");
+            let result = assist(
+                &text,
+                text.len(),
+                "textDocument/completion",
+                || -> Option<Vec<AnalysisModuleInput>> {
+                    panic!("unexpected graph load for {suffix}")
+                },
+            );
+            assert!(result.is_none());
+        }
+    }
+
+    #[test]
     fn incomplete_attributes_only_offer_visible_templates() {
         let module = |key: &str, text: &str| AnalysisModuleInput {
             key: key.into(),
@@ -254,6 +303,11 @@ mod tests {
             "pub derive Label for T {}\nderive Private for T {}\npub derive Unselected for T {}",
         );
         for (suffix, wanted) in [
+            ("@before", "before_each"),
+            ("@after", "after_each"),
+            ("@des", "describe"),
+            ("@com", "command"),
+            ("@bit", "bits"),
             ("@derive(", "Label"),
             ("@derive(Eq, Lo", "Local"),
             ("@attr(Local, re", "rename"),

@@ -14,7 +14,18 @@ exports.run = async () => {
     const cli = path.resolve(__dirname, '../../../target/debug', binary)
     await fs.access(cli)
     await vscode.workspace.getConfiguration('shiki').update('executablePath', cli, vscode.ConfigurationTarget.Global)
-    await fs.writeFile(file, 'fn double(n:Int)->Int{n*2}\nfn main(){let x=double(21)}\n')
+    await vscode.workspace.getConfiguration('shiki').update('cowCodeLens', true, vscode.ConfigurationTarget.Global)
+    await fs.writeFile(file, [
+      'fn double(n:Int)->Int{n*2}',
+      'fn main(){let x=double(21)',
+      ' let xs = [x]',
+      ' let ys = xs.push(',
+      '   2',
+      ' )',
+      ' assert xs.len() + ys.len() == 3',
+      '}',
+      '',
+    ].join('\n'))
     const doc = await vscode.workspace.openTextDocument(file)
     assert.equal(doc.languageId, 'shiki')
     const editor = await vscode.window.showTextDocument(doc)
@@ -27,6 +38,11 @@ exports.run = async () => {
     assert.match(hover[0].contents[0].value, /Int/)
     const completions = await query('CompletionItem', new vscode.Position(1, 10))
     assert.ok(completions.items.some(item => item.label === 'double'))
+    const lenses = await vscode.commands.executeCommand('vscode.executeCodeLensProvider', doc.uri)
+    const copy = lenses.find(lens => lens.command?.title.includes('SHK-B005'))
+    assert.ok(copy)
+    assert.equal(copy.range.start.line, 3)
+    assert.equal(copy.range.end.line, 3)
     const idx = doc.getText().indexOf('21')
     await editor.edit(e => e.replace(new vscode.Range(doc.positionAt(idx), doc.positionAt(idx + 2)), 'false'))
     for (let i = 0; i < 60 && !vscode.languages.getDiagnostics(doc.uri).length; i++) await wait(100)

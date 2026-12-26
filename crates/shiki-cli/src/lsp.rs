@@ -683,7 +683,11 @@ impl Server {
                 let sites = std::iter::once(decl)
                     .chain(index.uses(decl))
                     .filter_map(|s| Some((loaded.written(s)?, s == decl)));
-                Some(structure::highlights(text, sites))
+                // Local and parameter bindings are absent from the item index.
+                let assignable = index
+                    .decl(decl)
+                    .is_none_or(|d| d.item == navigate::Item::Field);
+                Some(structure::highlights(text, assignable, sites))
             }
             "textDocument/implementation" => Some(Value::Array(
                 structure::seed_implementations(&index, resolved?.1)
@@ -970,6 +974,19 @@ fn protocol() -> io::Result<()> {
                             .write(&mut output)?;
                         }
                         Response::new_ok(req.id, Value::Null)
+                    }
+                    // These triggers are exclusively for attributes. An ordinary call
+                    // must neither open global completions nor flush the edit debounce.
+                    "textDocument/completion"
+                        if matches!(
+                            req.params["context"]["triggerCharacter"].as_str(),
+                            Some("(" | "," | "@")
+                        ) =>
+                    {
+                        Response::new_ok(
+                            req.id,
+                            attributes::triggered(&state, &req.params).unwrap_or_else(|| json!([])),
+                        )
                     }
                     "shiki/source"
                         if let Some(q) = &queue

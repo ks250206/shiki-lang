@@ -195,6 +195,7 @@ exports.activate = async function (context) {
     return
   }
   const command = resolveExecutablePath()
+  const cowCodeLens = vscode.workspace.getConfiguration('shiki').get('cowCodeLens', false)
   context.subscriptions.push(
     vscode.commands.registerCommand('shiki.openNotebook', uri => openNotebook(resolveExecutablePath(), uri, false)),
     vscode.commands.registerCommand('shiki.openNotebookApp', uri => openNotebook(resolveExecutablePath(), uri, true)),
@@ -207,6 +208,7 @@ exports.activate = async function (context) {
   client = new LanguageClient('shiki', 'Shiki', {
     command, args: ['lsp'], transport: TransportKind.stdio,
   }, {
+    initializationOptions: { cowCodeLens },
     documentSelector: LSP_DOCUMENT_SELECTOR.map(entry => ({ ...entry })),
     errorHandler: createBoundedErrorHandler(resolveExecutablePath),
     initializationFailedHandler(error) {
