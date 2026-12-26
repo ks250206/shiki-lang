@@ -17,7 +17,7 @@ Shiki は単一のソースコードから複数の実行環境へ出力でき�
 | **Cranelift JIT** | `shiki run` / `shiki test` の `--target jit` | プロセス内の機械語 | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 複合値、ビュー、クロージャ、Console、属性なしテストを含む Core IR。範囲外は実行前に `SHK-B001`（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)） |
 | **WASM (WASI P1)** | `--target wasm` | 単一の `.wasm` | Wasmtime 51 以降 | 直接出力には GC・関数参照・例外が必要。`shiki.wasm` 同梱版は Node WASI でも動作。直接出力では許可したディレクトリ・環境変数を利用できます。 |
 | **WASI 0.2 コンポーネント** | `--target wasip2` | 単一の `.wasm` コンポーネント | Wasmtime 51 以降 | AOT 専用。コマンドや HTTP ハンドラーで許可された `wasi:http`・`wasi:sockets` を利用できます。 |
-| **Wasm-GC** | `--target wasm-gc` | AOT 専用、`.wasm` + ES ホスト（`host.mjs`） | Node.js 24+, モダンブラウザ, Cloudflare Workers, Deno, Bun | 実験的対応。Core のスカラー・`F64`・`Char`・ADT・配列・文字列・ビュー・クロージャ・`dyn`・契約・後始末・Console、`wasm:js-string`（ON / 自動ポリフィル / UTF-8 橋渡し OFF）、機能別権限付き `Json`・`Regex`・`Crypto` ホスト境界。計算だけの標準モジュールは[下記](#wasm-の標準ライブラリ)のとおり対応（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)） |
+| **Wasm-GC** | `--target wasm-gc` | `.wasm`（AOT 専用）、実行時に `host.mjs` を使用 | Node.js 24+, モダンブラウザ, Cloudflare Workers, Deno, Bun | 実験的対応。Core のスカラー・`F64`・`Char`・ADT・配列・文字列・ビュー・クロージャ・`dyn`・契約・後始末・Console・Clock・非同期エントリ・UTF-8 文字列、機能別権限付き `Json`・`Regex`・`Crypto` ホスト境界。計算だけの標準モジュールは[下記](#wasm-の標準ライブラリ)のとおり対応（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)） |
 | **JavaScript / TS** | `--target js` (`--bindings typescript`) | 単体の ES モジュール（`.mjs`）、任意で `.d.ts` | Node.js 24.2+, Deno, Bun, ブラウザ | 計算・`Json`/`Csv`/`Toml`/`Yaml`・`exact`・`regex`・`time`・`hash`・`crypto`・`Channel`/`Mutex`/`Semaphore`/`Atomic`・Node.js 基本 `Fs`/`Http.get`/`Cli.args` に対応 |
 | **[GPU](#gpu)** | `--target gpu` | Core VM / 単体実行ファイル | Metal、Vulkan、DX12 | GPU 対応 CLI。単体ビルドには事前ビルド済みプロバイダが必要 |
 | **[WebGPU](#webgpu)** | `--target js --webgpu` / `--target wasm-gc --webgpu` | ES モジュール / Wasm-GC + ES ホスト | WebGPU・モジュール Worker・共有メモリ | Stage 2 の Tensor・逆伝播・推論 |
@@ -133,7 +133,11 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 直接生成の対象外となる機能（例: ネイティブ専用の組み込み操作や `Simd`、`extern "C"`、SQLite 等）は、`wasm-gc`・`wasm`・`wasip2` のいずれでも `--pipeline auto`・`--pipeline core` を問わず該当箇所を示す `SHK-B001` で失敗します。`--target wasm` でも自動的なインタプリタ同梱は行いません。移行用に同梱が必要な場合のみ `--target wasm --pipeline legacy` を明示してください（毎回 `SHK-B007` の非推奨警告が出ます）。開発中の実行には `shiki run` を使用してください。
 
-これらのターゲットの `push` と `collect` は、1 要素を加えるたびに配列をコピーします。時間は要素数の 2 乗に比例し、30 万個の整数で数秒かかります。
+最適化により `push`・`extend`・`concat`・添字への代入で同じバッファを再利用できます。借用した配列は初回にコピーし、要素数 2²⁴ までは容量を倍増させます。この範囲でバッファを単独で使い続ければ、1 要素の追加は償却 O(1) です。途中の値をすべて残すと、必要な記憶容量は要素数の 2 乗に比例する場合があります。文字列の `join` は完成時のサイズを計算してから領域を確保します。
+
+最適化したプログラムの `char_offset` は、先頭から ASCII が続く長さを文字列ごとに記録します。リテラルではコンパイル時、計算で作った文字列では最初に範囲内の位置を調べるときに求めます。以後、この区間の末尾までは O(1) でバイト位置が分かります。その先は最初の非 ASCII 文字から UTF-8 を走査します。コンポーネントライブラリにはこの情報を付けません（[ADR 0427](https://github.com/ks250206/shiki-lang/blob/main/specification/0427-wasm-linear-array-growth-and-char-offset.md)）。
+
+両 WASI ターゲットは `std.exact.BigInt` をバイト列に詰めて exact provider に渡します。符号付き 64 ビットに収まる値は 10 進 ASCII、それより大きい値は符号とリトルエンディアンの 64 ビット語列で表します。`wasm-gc` の JavaScript ホストは引き続き文字列で受け渡します（[ADR 0431](https://github.com/ks250206/shiki-lang/blob/main/specification/0431-bigint-direct-abi-and-wasi-transfer.md)）。
 
 演算ごとの実装場所は [ADR 0357](https://github.com/ks250206/shiki-lang/blob/main/specification/0357-wasm-compute-provider-policy.md) にあります。
 
@@ -313,7 +317,7 @@ fn verify_bearer(json: String, token: String, now: Int) -> Result[jwt.Claims, St
 
 ## 組み込み型（全 29 型）の対応
 
-`Array`、`Iterator`、`String`、`Char`、`Map`、`Set`、`Deque`、`BinaryHeap`、`EnumMap`、`EnumSet`、`Option`、`Result`、`Bool`、`Cell`、`Int`、`F64`、`F32`、`F16`、`BF16`、`Tensor`、固定幅整数（`I8`〜`I128`, `U8`〜`U128`）の全 29 組み込み型と 978 組み込みメソッドは、インタプリタとフルランタイムを使うターゲットで利用できます（`Tensor` の一部 CNN/FFT 操作のみ JS 未対応）。`wasm-gc` では `Int`・`Bool`・`F64`・`Char`・`String`・`Array`・`Option`・`Result`・`Map`・`Set`・`Deque`・`BinaryHeap`・`Iterator` を組み込みプレリュードで扱い（イテレータはインタプリタと同じく遅延評価です）、`std.geometry`・`std.graph`・`std.units`・`std.fsm`・`std.markdown` に加え、機能別権限付きの `shiki:json`・`shiki:regex`・`shiki:crypto` ホスト境界と `wasm:js-string`（ON / 自動ポリフィル / UTF-8 橋渡し OFF）経由で無変更の `std.schema`・`std.serde`・`std.regex`・`std.crypto` を実行できます（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)）。なお `wasm-gc` の `Regex` はホスト JS の `RegExp` を使うバックトラック実行であり、信頼できないパターンに対して Rust `regex` のような線形時間最悪計算量保証は共有しません。
+`Array`、`Iterator`、`String`、`Char`、`Map`、`Set`、`Deque`、`BinaryHeap`、`EnumMap`、`EnumSet`、`Option`、`Result`、`Bool`、`Cell`、`Int`、`F64`、`F32`、`F16`、`BF16`、`Tensor`、固定幅整数（`I8`〜`I128`, `U8`〜`U128`）の全 29 組み込み型と 978 組み込みメソッドは、インタプリタとフルランタイムを使うターゲットで利用できます（`Tensor` の一部 CNN/FFT 操作のみ JS 未対応）。`wasm-gc` では `Int`・`Bool`・`F64`・`Char`・`String`・`Array`・`Option`・`Result`・`Map`・`Set`・`Deque`・`BinaryHeap`・`Iterator` を組み込みプレリュードで扱い（イテレータはインタプリタと同じく遅延評価です）、`std.geometry`・`std.graph`・`std.units`・`std.fsm`・`std.markdown` に加え、機能別権限付きの `shiki:json`・`shiki:regex`・`shiki:crypto` ホスト境界（Stage 2 の直接生成では UTF-8 で文字列を転送）を経由して無変更の `std.schema`・`std.serde`・`std.regex`・`std.crypto` を実行できます（[ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md)・[ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)）。なお `wasm-gc` の `Regex` はホスト JS の `RegExp` を使うバックトラック実行であり、信頼できないパターンに対して Rust `regex` のような線形時間最悪計算量保証は共有しません。
 
 ## 明示 SIMD（`Simd[T, N]`）の対応
 

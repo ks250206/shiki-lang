@@ -19,7 +19,7 @@ The release CLI uses the self-hosted Stage 2 compiler for native builds. For dev
    │  ├─ native  → Cranelift → object + shiki-rt → executable
    │  ├─ wasm    → WASI Preview 1 module (default)
    │  ├─ wasip2  → WASI Preview 2 component
-   │  └─ wasm-gc → WasmGC module + ES host
+   │  └─ wasm-gc → WasmGC module
    └─ js → transpile → standalone ES module (+ optional WebGPU)
 ```
 
@@ -418,7 +418,9 @@ wasmtime run -W gc=y,function-references=y,exceptions=y hello.wasm
 
 For deep recursion, raise the engine stack and state it to the module: add `max-wasm-stack=268435456` to `-W` and pass `--env SHIKI_WASM_STACK=268435456`. See [Wasm engines and stacks](../../reference/targets/#wasm-engines-and-stacks).
 
-Neither target installs dependencies during a user build. The direct backends support a subset of the standard library. Typed JSON, TOML and YAML codecs and some asynchronous operations still produce a compiler diagnostic.
+Direct Wasm builds generate typed JSON, CSV, TOML and YAML codecs. To build a `wasi:http` handler, select `wasip2`.
+
+For `wasm`, `wasip2` and `wasm-gc`, Stage 2 reads the current sources on every build. A matching graph entry skips code generation and compute library checking. Preview 2 still assembles the component. Set `SHIKI_CACHE_TRACE=1` to see hits and misses. Use `--no-cache` to reproduce the same bytes without reading or writing the cache. See [incremental builds](../../reference/cli/#incremental-builds).
 
 ## Where updates copy
 
@@ -430,10 +432,15 @@ array or a `Map`: `s = St { xs: s.xs.push(i), ..s }`, `grid[r][c] = v`,
 variable still holds the value, or when a `defer` or an effect handler can read the
 value from before the update. `shiki build --explain` lists copies as `SHK-B005`
 and removed type checks as [`SHK-B008`](../data/#checks-the-compiler-removes).
-JavaScript and WasmGC output copies the array on each `push`, so growing one long
-array takes quadratic time there. Update a `Cell` with
+JavaScript Core can still copy the array on each `push`. Update a `Cell` with
 `c.update(fn(xs) { xs.push(x) })`: `c.set(c.get().push(x))` copies. See
 [ADR 0348](https://github.com/ks250206/shiki-lang/blob/main/specification/0348-liveness-and-ownership.md).
+
+On `wasm`, `wasip2` and `wasm-gc`, a loop such as `xs = xs.push(x)` can reuse
+a buffer when the previous value is dead. With `array-growth` enabled, each
+push then takes amortized O(1) time up to 2²⁴ elements. Keeping a snapshot
+or view can force another copy. Repeated appends above that limit allocate
+the exact length each time. See [Wasm collections and strings](../../reference/targets/#standard-library-on-wasm).
 
 ## Native ABI under development
 
@@ -455,17 +462,19 @@ shiki build scalar.shiki --target wasm-gc -o scalar.wasm
 shiki run scalar.shiki --target wasm-gc --pipeline core
 ```
 
-The program prints `42`. Build directly encodes verified Core and validates the binary. Run executes through a portable, zero-Node-API ES module host (`shiki:host` plus capability-gated `shiki:json`, `shiki:regex`, and `shiki:crypto`) that works in Node.js 24+, modern browsers, Cloudflare Workers, Deno, and Bun. Neither command requires rustc or WASI. The module exports `main`, and `main() -> Result[T, E]` or `Option[T]` returning `Err`/`None` reports `SHK-R011` (exit code `1`) matching the interpreter.
+The program prints `42`. The compiler encodes verified Core directly. The WebAssembly engine validates the module when it loads it. Run executes through a portable, zero-Node-API ES module host (`shiki:host` plus capability-gated `shiki:json`, `shiki:regex`, and `shiki:crypto`) that works in Node.js 24+, modern browsers, Cloudflare Workers, Deno, and Bun. Neither command requires rustc or WASI. The module exports `main`, and `main() -> Result[T, E]` or `Option[T]` returning `Err`/`None` reports `SHK-R011` (exit code `1`) matching the interpreter.
 
-Verified Core supports checked integers (including bitwise operations), `F64`, `Char`, booleans, Unit, loops, recursion, contracts, structs, tuples, enums (including Option and Result), guarded matches, arrays, UTF-8 strings, views, closures, `dyn` calls, cleanup handlers and Console. Updates preserve existing aliases and views. String ranges count Unicode scalars. For `--target wasm-gc` only, `run` and `build` link a built-in prelude implementing `Map`, `Set`, `Deque`, `BinaryHeap`, iterators, ranges, units of measure, `Bytes.utf8`/`from_utf8`, string/number/collection methods, and the `Json`/`Regex`/`Crypto` host boundaries. Unmodified programs using `std.geometry`, `std.graph`, `std.units`, `std.fsm`, `std.markdown`, `std.schema`, `std.serde` (dynamic `Value`), `std.regex`, and `std.crypto` therefore run with the same output and diagnostics as the interpreter ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)):
+Verified Core supports checked integers (including bitwise operations), `F64`, `Char`, booleans, Unit, loops, recursion, contracts, structs, tuples, enums (including Option and Result), guarded matches, arrays, UTF-8 strings, views, closures, `dyn` calls, cleanup handlers and Console. Updates preserve existing aliases and views. String ranges count Unicode scalars. On all three Wasm targets, `run` and `build` link a built-in prelude implementing `Map`, `Set`, `Deque`, `BinaryHeap`, iterators, ranges, units of measure, `Bytes.utf8`/`from_utf8`, string/number/collection methods, and the `Json`/`Regex`/`Crypto` host boundaries. Unmodified programs using `std.geometry`, `std.graph`, `std.units`, `std.fsm`, `std.markdown`, `std.schema`, `std.serde` (dynamic `Value`), `std.regex`, and `std.crypto` therefore run with the same output and diagnostics as the interpreter ([ADR 0288](https://github.com/ks250206/shiki-lang/blob/main/specification/0288-wasmgc-pure-standard-library.md), [ADR 0290](https://github.com/ks250206/shiki-lang/blob/main/specification/0290-wasmgc-browser-and-edge-host-interop.md)):
 
 ```sh
 shiki run examples/units.shiki --target wasm-gc
 ```
 
+A regular `wasm-gc` build writes the module alone. The CLI supplies `host.mjs` at run time. In an async function with `Async` and `Clock`, use `await Clock.monotonic_nanos()?` for elapsed time. An embedded host needs explicit permissions. See [WasmGC clocks and async programs](../../reference/targets/#wasmgc-clocks-and-async-programs).
+
 Automatic differentiation (`grad`, `value_and_grad`, `hvp` and `second_derivative`) compiles directly to `wasm-gc`, `wasm` and `wasip2`. A differentiated function can use `F64` and `F32` or `F64` tensors. `solve`, `least_squares` and F16 or BF16 tensors in it stop the build with `SHK-B001`. Tensor operations outside of a derivative follow the support of the target ([ADR 0370](https://github.com/ks250206/shiki-lang/blob/main/specification/0370-wasm-automatic-differentiation.md)).
 
-Only what `main` reaches must be supported. When strings cross the host boundary, builds default to `wasm:js-string` builtins (with an automatic JS polyfill fallback on runtimes without `{ builtins: ["js-string"] }`), and `SHIKI_WASMGC_JS_STRING=off` emits a pure UTF-8 byte bridge with zero `wasm:js-string` imports. `shiki:host.math`, `shiki:json`, `shiki:regex`, `shiki:crypto`, and `shiki:formats` are imported only when reached, and denying a required capability fails deterministically with `SHK-B002` before `main` runs. Note that `Regex` on `wasm-gc` delegates to host JS `RegExp` for fast-path patterns, which uses backtracking execution and does not share Rust `regex`'s linear-time worst-case complexity guarantee on untrusted patterns. Typed `Json`, `Csv`, `Toml`, and `Yaml` codecs are generated per type; only `Toml` and `Yaml` use `shiki:formats`, for their grammar ([ADR 0371](https://github.com/ks250206/shiki-lang/blob/main/specification/0371-wasm-static-codecs.md)). Unsupported features such as OS I/O are rejected before execution with `SHK-B001`. There is no legacy route. Choose distinct output names when building both WASI and WasmGC because both default to `.wasm`.
+Only what `main` reaches must be supported. The direct Stage 2 emitter uses a portable UTF-8 bridge. For modules that import `wasm:js-string`, the host detects native support and supplies a JavaScript polyfill if necessary. `shiki:host.math`, `shiki:json`, `shiki:regex`, `shiki:crypto`, and `shiki:formats` are imported only when reached, and denying a required capability fails deterministically with `SHK-B002` before `main` runs. Note that `Regex` on `wasm-gc` delegates to host JS `RegExp` for fast-path patterns, which uses backtracking execution and does not share Rust `regex`'s linear-time worst-case complexity guarantee on untrusted patterns. Typed `Json`, `Csv`, `Toml`, and `Yaml` codecs are generated per type; only `Toml` and `Yaml` use `shiki:formats`, for their grammar ([ADR 0371](https://github.com/ks250206/shiki-lang/blob/main/specification/0371-wasm-static-codecs.md)). Unsupported features such as OS I/O are rejected before execution with `SHK-B001`. There is no legacy route. Choose distinct output names when building both WASI and WasmGC because both default to `.wasm`.
 
 ## Which compiler runs?
 

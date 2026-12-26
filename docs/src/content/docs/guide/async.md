@@ -428,11 +428,9 @@ shiki run examples/concurrency.shiki --pipeline core
 shiki run examples/concurrency.shiki --target wasm-gc
 ```
 
-直線的な async 関数を最大32フレーム、補助スロット128個まで展開します。直接の await、join、select、timeout と、容量が整数リテラルの Channel.new（1〜1024、`?` で展開）、send、recv、close が対象です。子の起動は構造化された呼び出しに含まれ、独立した Task.spawn はありません。空のキューに相手が待っている場合はバッファを経由せず、両者を一度に再開可能にします。容量0の作成は Core VM では対象外で、通常のインタープリター・Native・JavaScript・`wasm-gc`・`wasm`・`wasip2` では送信側と受信側が揃ったときに値を渡します。キャンセルは未確定の待機を取り消し、登録済みの defer と errdefer を逆順に実行します。
+Core VM は直線的な非同期関数を最大 32 フレーム、補助スロット 128 個に展開します。チャネルの容量は 1〜1024 の整数リテラルで指定します（[ADR 0289](https://github.com/ks250206/shiki-lang/blob/main/specification/0289-async-await-and-channel-state-machines.md)）。全タスクが待機すると論理時計が次の期限に進みます。WasmGC では容量 0 のチャネルで送信側と受信側が揃ったときに値を渡せます。タスクをキャンセルすると、未確定の待機を取り消し、登録済みの後始末を逆順に実行します。
 
-Core VM と WasmGC では、閉じたタスクの木に収まる期限の入れ子と、容量やチャネルの組がコンパイル時に決まる同期操作を使えます。論理時計は全員が待つと次の期限に進みます。動的なホスト効果の差し替えやストリームの再開には通常の CLI を使います。
-
-実時間が必要な場合は通常のインタープリター（auto）を使ってください。対応外の構文は明示的な Core と WasmGC では実行前に拒否します。詳細は [ADR 0289](https://github.com/ks250206/shiki-lang/blob/main/specification/0289-async-await-and-channel-state-machines.md) を参照してください。
+`wasm-gc` の `await Task.sleep(n)?` はホストのタイマーを待ちます。期限だけなら論理時計をすぐに進められます。環境を問わずスリープするには名前付きの非同期関数を直接呼びます。非同期クロージャーや関数値の中で待機するには JSPI が必要です。時計を読むには `Async` と `Clock` を宣言します。詳しくは [WasmGC の時計と非同期処理](../../reference/targets/#wasmgc-の時計と非同期処理) を参照してください。
 
 ## Native の Core パイプラインで実行する
 

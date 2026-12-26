@@ -289,7 +289,24 @@ pub(super) fn measure_key<T>(make: impl FnOnce() -> T) -> T {
     result
 }
 
+// The graph stores the unlinked core module, then an empty source map.
+// Reject obsolete records before the driver's split or the host decoder.
+fn valid_wasm_graph(data: &str) -> bool {
+    let data = data.strip_prefix("host\0").unwrap_or(data);
+    data.strip_suffix('\0').is_some_and(|hex| {
+        hex.starts_with("0061736d01000000")
+            && hex.len().is_multiple_of(2)
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
 pub(super) fn read(kind: &str, key: &str) -> Option<String> {
+    let wasm = matches!(kind, "graph build wasm" | "graph run wasm");
+    let kind = if wasm {
+        kind.trim_end_matches(" wasm")
+    } else {
+        kind
+    };
     let start = enabled().then(Instant::now);
     let data = super::load(key);
     let elapsed = start.map(|t| t.elapsed());
@@ -299,7 +316,9 @@ pub(super) fn read(kind: &str, key: &str) -> Option<String> {
     let data = data.and_then(|data| {
         if data.is_empty() {
             Err("empty")
-        } else if kind == "graph check" && !matches!(data.as_str(), "ok" | "host\0ok") {
+        } else if wasm && !valid_wasm_graph(&data)
+            || kind == "graph check" && !matches!(data.as_str(), "ok" | "host\0ok")
+        {
             Err("schema")
         } else {
             Ok(data)
