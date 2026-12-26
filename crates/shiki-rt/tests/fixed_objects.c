@@ -402,7 +402,10 @@ static void accounting(void) {
   assert(!run(&ctx, f, site(1, 2, ids, NULL, "R", 0), RECORD));
   assert(!run(&ctx, f, site(2, 2, ids, NULL, "", 0), ARRAY));
   assert(c.alloc_count == 3 && c.inline_count == 1);
-  assert(DELTA(c, malloc_count) == c.alloc_count && c.calloc_count == c.alloc_count - c.inline_count);
+  assert(DELTA(c, malloc_count) + c.calloc_count == 2 * c.alloc_count - c.inline_count);
+  // Three owners and the fully written text payload use malloc. Only
+  // the array's Slot payload needs calloc.
+  assert(DELTA(c, malloc_count) == 4 && c.calloc_count == 1);
   finish(f);
   assert(c.free_count == 3);
 }

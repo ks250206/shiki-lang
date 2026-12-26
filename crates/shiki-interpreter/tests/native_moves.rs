@@ -570,3 +570,46 @@ fn main() effects {{ Console }} {{ fail([[1], [2]], 1) }}"#
         }
     }
 }
+
+#[test]
+fn merged_row_update_traps_and_defers_with_the_original_parent() {
+    use ir::core::Op;
+
+    child();
+    let src = r#"
+fn replace(mut g: Array[Array[Int]], k: Int) effects { Console } {
+    defer { println(g) }
+    let row = g[0]
+    g[k] = row
+}
+fn main() effects { Console } { replace([[1], [2]], 2) }
+"#;
+    // The valid row read lets CSE run. Only Update should check k,
+    // so an earlier Index cannot mask a missing check on the write.
+    let mut program = core(src);
+    let verified = ir::opt::verify_aot(&mut program, &ir::opt::OptConfig::default()).unwrap();
+    let (block, update) = verified
+        .program()
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .find_map(|b| {
+            b.instructions
+                .iter()
+                .find(|i| matches!(i.op, Op::Update { .. }))
+                .map(|i| (b, i))
+        })
+        .unwrap();
+    assert!(block.unwind.is_some());
+    assert!(
+        !block
+            .instructions
+            .iter()
+            .any(|i| matches!(i.op, Op::Index(..)) && i.result.span == update.result.span)
+    );
+    let (_, trap) = run(
+        "merged_row_update_traps_and_defers_with_the_original_parent",
+        src,
+    );
+    assert!(trap.unwrap().starts_with("SHK-R007 "));
+}

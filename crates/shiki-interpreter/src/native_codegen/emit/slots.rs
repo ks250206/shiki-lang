@@ -2157,6 +2157,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     s.direct_call(callee, &call, inst, step, failure, wrapper)?;
                     if layout.is_some() {
                         s.release_last(inst, step);
+                    } else {
+                        s.transfer(&[], &[], 0, unread, &[], &[])?;
                     }
                     continue;
                 }
