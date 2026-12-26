@@ -44,9 +44,19 @@ its top-level functions, keeps potential method overloads and implicit
 helpers, then follows transitive references. Only sealed library text is
 eligible. Retained definitions keep their original order, byte positions
 and line numbers. The smaller package must check and generate successfully.
-On a refusal or unavailable host service the previous attempts still run
-and supply diagnostics. The numeric path that needs a prelude from its
-first check retains its existing selection.
+Assertions, arithmetic operators, indexing, collection iteration and
+formatting can call helpers that have no matching method in user source.
+The selector keeps those implicit roots whenever present. A test scans
+[lowering](../compiler/lower.shiki) for literal prelude lookups, including
+optional branches where missing a helper could silently change the result.
+
+The selector cannot infer every dynamically constructed name, such as
+a conversion between two numeric widths, or every helper introduced by
+a rewrite. If selection is unavailable or the smaller program fails to
+check or generate, the driver retries the original target library with
+the reachable basic functions, then with all basic functions. The original
+attempts supply the final diagnostic. The numeric path that needs a
+prelude from its first check retains its existing selection.
 
 [Incremental checking](../compiler/incremental.shiki) stores type tables
 for the selected prelude under the same interface and declaration rules
@@ -98,24 +108,29 @@ used a new process with pipeline and cache tracing. Cold means a fresh
 The OS file cache was left alone. Times include process startup and output
 publication. Values are median wall milliseconds over three pairs, rounded
 to the nearest millisecond. The base was `f9026036`.
+The updated measurements include the expanded set of implicit roots.
+They predate the final aliases for sorting, iterator limits and FFT calls.
+Concurrent builds on the shared machine can affect these timings.
 
 | Input | Target | Cold before | Cold after | Warm before | Warm after |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [strings](../benchmarks/wasm/strings.shiki) | wasm | 2,381 | 368 | 141 | 94 |
-| strings | wasip2 | 2,317 | 374 | 134 | 97 |
-| strings | wasm-gc | 2,323 | 365 | 130 | 95 |
-| [http](../benchmarks/wasm/http.shiki) | wasip2 | 4,258 | 2,769 | 508 | 105 |
-| compute | wasm | 2,483 | 467 | 124 | 95 |
-| compute | wasip2 | 2,433 | 463 | 134 | 97 |
-| compute | wasm-gc | 2,445 | 440 | 130 | 94 |
+| [strings](../benchmarks/wasm/strings.shiki) | wasm | 2,381 | 723 | 141 | 109 |
+| strings | wasip2 | 2,317 | 770 | 134 | 120 |
+| strings | wasm-gc | 2,323 | 799 | 130 | 124 |
+| [http](../benchmarks/wasm/http.shiki) | wasip2 | 4,258 | 3,728 | 508 | 138 |
+| compute | wasm | 2,483 | 1,345 | 124 | 119 |
+| compute | wasip2 | 2,433 | 921 | 134 | 116 |
+| compute | wasm-gc | 2,445 | 908 | 130 | 110 |
 
 The compute probe was `fn main() effects { Console } { println((0.5).exp_m1()) }`.
 The HTTP proxy requires Preview 2. Single cold/warm attempts on Preview 1
-returned `SHK-B001` in 8,439/4,747 ms before and 7,367/4,982 ms after.
-WasmGC rejected the missing program root with the same diagnostic code
-in 2,208/2,182 ms before and 2,128/1,752 ms after. Neither produces a
-module or a successful graph entry. A failed smaller attempt adds work
-when the original diagnostic must be recovered.
+returned `SHK-B001` in 8,439/4,747 ms before and 10,734/6,047 ms after.
+Preview 1 writes the guest graph entry before the linker rejects the
+network imports. A hit reuses the guest and repeats that check, producing
+the same diagnostic bytes as `--no-cache`. WasmGC rejected the missing
+program root with the same diagnostic code in 2,208/2,182 ms before and
+4,087/2,925 ms after. It fails during generation, before writing a guest
+graph entry. Neither target publishes an output file.
 
 All seven emitted modules matched byte for byte across revisions, cold
 and warm runs and an additional `--no-cache` invocation. For `strings`
@@ -128,7 +143,9 @@ The Stage 2 capture contained 6,566 Core functions (limit 8,192).
 The [integration tests](../crates/shiki-cli/tests/selfhost_incremental.rs)
 use separate processes to check concurrent Preview 2 publication, graph
 and prelude reuse, corruption recovery, source and flag changes, cache
-location and bypass. The [unit tests](../crates/shiki-cli/src/incremental.rs)
+location and bypass. They also compare the selected prelude with the
+original retry on an uncached build and check exact Preview 1 link
+diagnostics. The [unit tests](../crates/shiki-cli/src/incremental.rs)
 change the version and both producer files independently.
 
 ## Documentation

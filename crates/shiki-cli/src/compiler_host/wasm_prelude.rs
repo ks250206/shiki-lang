@@ -8,23 +8,116 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
+// Lowering can introduce these names without a corresponding method in
+// the source. A missing optional helper can change which branch is taken,
+// even when the smaller program still checks. Keep these roots independent
+// of the source scan. Only functions present in this target are retained.
+fn implicit(name: &str) -> bool {
+    match name {
+        // Operators, conversions, assertions and ordering.
+        "assertion_message"
+        | "int_pow"
+        | "int_min"
+        | "unsigned_shifted"
+        | "complex_add"
+        | "complex_sub"
+        | "complex_mul"
+        | "complex_divide"
+        | "complex_neg"
+        | "complex_abs"
+        | "exact_neg"
+        | "exact_unwrap"
+        | "converted"
+        | "converted_checked"
+        | "string_to_char"
+        | "string_to_int"
+        | "string_to_f64"
+        | "number_parse"
+        | "number_try_from"
+        | "order_of"
+        | "order_fields"
+        | "total_order"
+        | "derived_order"
+        | "array_order"
+        | "option_order"
+        | "canonical_key_order"
+        | "array_key_order"
+        | "text_hash"
+        | "int_hash" => true,
+        // Collection literals, indexing, membership and iteration.
+        "map_new"
+        | "set_new"
+        | "map_get"
+        | "map_entry"
+        | "map_insert"
+        | "map_items"
+        | "set_to_array"
+        | "map_contains_key"
+        | "set_contains"
+        | "array_contains"
+        | "string_contains"
+        | "map_for_items"
+        | "map_value_items"
+        | "set_for_items"
+        | "deque_for_items"
+        | "binaryheap_for_items"
+        | "orderheap_for_items"
+        | "enumset_from_array"
+        | "enumset_items"
+        | "strview_chars"
+        | "strview_at"
+        | "iter_pull"
+        | "iter_unfold"
+        | "iter_length"
+        | "closing_end"
+        | "range_exclusive"
+        | "range_inclusive"
+        | "char_range"
+        | "u64_range"
+        | "closed_shift"
+        | "closed_end"
+        | "closed_full"
+        | "closed_skip"
+        | "window_count"
+        | "window_items"
+        | "window_zip" => true,
+        // String interpolation, formatting and implicit display.
+        "string_bounded"
+        | "string_repeated"
+        | "string_pad_start"
+        | "string_pad_end"
+        | "quantity_display"
+        | "quantity_format"
+        | "quantity_f32_text"
+        | "quantity_text"
+        | "format_float"
+        | "wasm_format_int"
+        | "wasm_format_text"
+        | "format_checked"
+        | "format_group"
+        | "format_zero"
+        | "format_debug"
+        | "format_int"
+        | "format_text"
+        | "format_f64"
+        | "int_to_string_radix"
+        | "half_text"
+        | "text_option"
+        | "text_result"
+        | "text_array"
+        | "text_map"
+        | "text_set"
+        | "text_deque"
+        | "text_heap"
+        | "text_named" => true,
+        _ => false,
+    }
+}
+
 // A method may be specialized by receiver, argument type or failure mode.
 // For example, "join" can select array_join_text, "sum" iter_sum_whole.
-// Keep the helpers tested by name in lower.shiki even for implicit calls.
 fn root(name: &str, used: &HashSet<&str>) -> bool {
-    if matches!(
-        name,
-        "order_of"
-            | "format_zero"
-            | "string_bounded"
-            | "string_repeated"
-            | "quantity_display"
-            | "total_order"
-            | "iter_pull"
-            | "range_exclusive"
-            | "range_inclusive"
-    ) || name.starts_with("std_")
-    {
+    if implicit(name) || name.starts_with("std_") {
         return true;
     }
     let Some((_, member)) = name.split_once('_') else {
@@ -34,6 +127,13 @@ fn root(name: &str, used: &HashSet<&str>) -> bool {
     used.contains(member)
         || checked.is_some_and(|base| used.contains(base))
         || name == "iter_collect_strings" && used.contains("collect_string")
+        || name == "sort_between" && used.contains("sort_by")
+        || name == "skip_count" && used.contains("skip")
+        || name == "take_count" && used.contains("take")
+        || matches!(name, "complex_real_fft" | "complex_f32_fft")
+            && ["fft", "ifft", "rfft"]
+                .iter()
+                .any(|method| used.contains(method))
         || member.rsplit_once('_').is_some_and(|(base, _)| {
             used.contains(base)
                 && matches!(
@@ -55,6 +155,13 @@ fn root(name: &str, used: &HashSet<&str>) -> bool {
 }
 
 pub(super) fn select(library: &str, sources: &[&str]) -> Option<String> {
+    // Exercise the original retry as an independent test oracle. A forced
+    // retry can neither read nor populate the graph or module caches.
+    if crate::incremental::disabled()
+        && std::env::var("SHIKI_TEST_WASM_FULL_PRELUDE").as_deref() == Ok("1")
+    {
+        return None;
+    }
     let used: HashSet<_> = sources.iter().flat_map(|s| words(s)).collect();
     // A generated width can start immediately after another function's
     // closing brace. Use token spans, including an optional pub, so a
@@ -132,6 +239,84 @@ pub(super) fn select(library: &str, sources: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowering_keeps_every_optional_prelude_helper() {
+        // Inspect tokens so comments, wrapping and whitespace cannot defeat
+        // the guard. Member-derived lookups have no fixed helper name.
+        let lower = include_str!("../../../../compiler/lower.shiki");
+        let tokens: Vec<_> = shiki_syntax::lex(lower)
+            .unwrap()
+            .into_iter()
+            .filter(|t| {
+                !matches!(
+                    t.kind,
+                    shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
+                )
+            })
+            .map(|t| t.text(lower))
+            .collect();
+        let mut checked = HashSet::new();
+        for chunk in tokens.windows(7) {
+            let ["by_name", ".", "contains_key" | "get", "(", arg, op, tail] = *chunk else {
+                continue;
+            };
+            let name = match (arg, op, tail) {
+                ("owner" | "prefix", "+", suffix) => suffix.strip_prefix("\"."),
+                (_, ")", _) => arg.strip_prefix("\"<prelude>."),
+                _ => None,
+            };
+            if let Some(name) = name.and_then(|s| s.strip_suffix('"')) {
+                assert!(root(name, &HashSet::new()), "missing root for {name}");
+                checked.insert(name);
+            }
+        }
+        // Exercise both kinds of lookup even if the lowering idiom changes.
+        for name in [
+            "assertion_message",
+            "enumset_from_array",
+            "quantity_display",
+        ] {
+            assert!(checked.contains(name), "missed lookup of {name}");
+        }
+    }
+
+    #[test]
+    fn implicit_calls_need_no_source_method() {
+        let helpers = [
+            "assertion_message",
+            "int_pow",
+            "map_get",
+            "map_entry",
+            "map_insert",
+            "map_for_items",
+            "set_for_items",
+            "format_float",
+            "wasm_format_int",
+            "format_checked",
+        ];
+        let library: String = helpers
+            .iter()
+            .map(|name| format!("fn {name}() {{}}\n"))
+            .collect();
+        assert_eq!(
+            select(&library, &["assert m[k] == 2 ** 3"]).unwrap(),
+            library
+        );
+    }
+
+    #[test]
+    fn method_names_can_change_in_lowering() {
+        for (method, helper) in [
+            ("sort_by", "sort_between"),
+            ("skip", "skip_count"),
+            ("take", "take_count"),
+            ("fft", "complex_real_fft"),
+            ("rfft", "complex_f32_fft"),
+        ] {
+            assert!(root(helper, &HashSet::from([method])), "{helper}");
+        }
+    }
 
     #[test]
     fn adjacent_definitions_modifiers_and_trait_methods() {
