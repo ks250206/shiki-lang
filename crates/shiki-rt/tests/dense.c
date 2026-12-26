@@ -662,6 +662,13 @@ static void moves(Context *ctx, Frame *f) {
 }
 
 int main(void) {
+  for (size_t i = 0; i < COUNT(specials); ++i) {
+    double x = number(specials[i]);
+    uint64_t expected = isnan(x) ? UINT64_C(0x7ff8000000000000) : specials[i];
+    CHECK(fmBits(canonical_nan(x)) == expected);
+    if (isnan(x) || x < 0)
+      CHECK(fmBits(canonical_nan(sqrt(x))) == UINT64_C(0x7ff8000000000000));
+  }
   Context ctx = {0};
   Counts counts = {0};
   Site params = {.imm = 4};

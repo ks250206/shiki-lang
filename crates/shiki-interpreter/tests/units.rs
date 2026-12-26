@@ -175,6 +175,7 @@ fn main() effects { Console } {
   let b = Quantity[F64, SquareMeter](1.0)
   println(a.value().to_bits())
   println((-a).value().to_bits())
+  println(n.sqrt().to_bits())
   println(a.sqrt().value().to_bits())
   println((a + b).value().to_bits())
   println((a - b).value().to_bits())
@@ -190,7 +191,7 @@ fn main() effects { Console } {
         run(src).unwrap(),
         format!(
             "18444492273895866368\n{}",
-            "9221120237041090560\n".repeat(10)
+            "9221120237041090560\n".repeat(11)
         )
     );
 
@@ -199,6 +200,6 @@ fn main() effects { Console } {
     let direct = src.replace(".to_bits()", "");
     let program = load(&direct, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
     let (code, _) = check(&program).unwrap().lower_native().unwrap();
-    // The initial division, the square root and eight binary operations.
-    assert_eq!(code.matches("bulk::canon_nan(").count(), 10);
+    // The initial division, both square roots and eight binary operations.
+    assert_eq!(code.matches("bulk::canon_nan(").count(), 11);
 }

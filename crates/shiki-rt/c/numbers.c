@@ -1154,7 +1154,11 @@ static double narrow_number(double a, int precision, int emax) {
 }
 
 static double canonical_nan(double v) {
-  return isnan(v) ? fmWords(0x7ff80000, 0) : v;
+  uint64_t bits = fmBits(v);
+  if ((bits & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000))
+    bits = UINT64_C(0x7ff8000000000000);
+  memcpy(&v, &bits, sizeof bits);
+  return v;
 }
 
 /* Views need a terminator even when their owner has more bytes.

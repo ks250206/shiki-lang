@@ -1202,16 +1202,7 @@ fn execute_ops_from(
             NeF64(d, x, y) => w[d] = u64::from(f(w[x]) != f(w[y])),
             NegF64(d, x) => w[d] = w[x] ^ (1u64 << 63),
             AbsF64(d, x) => w[d] = f(w[x]).abs().to_bits(),
-            SqrtF64(d, x) => {
-                // Select the observable bits, as for the binary operations.
-                // Optimized floating-point selection can retain a NaN's sign.
-                let bits = f(w[x]).sqrt().to_bits();
-                w[d] = if bits & i64::MAX as u64 > f64::INFINITY.to_bits() {
-                    0x7ff8_0000_0000_0000
-                } else {
-                    bits
-                };
-            }
+            SqrtF64(d, x) => w[d] = crate::bulk::canon_nan(f(w[x]).sqrt()).to_bits(),
             SinF64(d, x) => w[d] = crate::fmath::sin(f(w[x])).to_bits(),
             CosF64(d, x) => w[d] = crate::fmath::cos(f(w[x])).to_bits(),
             ExpF64(d, x) => w[d] = crate::fmath::exp(f(w[x])).to_bits(),

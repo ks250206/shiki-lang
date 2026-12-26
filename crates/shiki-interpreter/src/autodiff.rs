@@ -215,8 +215,8 @@ pub(super) fn function(op: &str, v: &V) -> V {
         _ => unreachable!("checked F64 method"),
     };
     let V::Tracked(_, index) = v else {
-        return float(if op == "sqrt" && y.is_nan() {
-            f64::from_bits(0x7ff8_0000_0000_0000)
+        return float(if op == "sqrt" {
+            crate::bulk::canon_nan(y)
         } else {
             y
         });

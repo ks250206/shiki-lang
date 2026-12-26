@@ -631,9 +631,7 @@ fn scalar_op(ty: Scalar, op: &str, a: &str, b: &str, s: Span) -> Option<String> 
             format!("({{let a={a};let b={b};a{op}b}})")
         }
         (Scalar::Float, "+" | "-" | "*" | "/" | "%") => {
-            format!(
-                "({{let a={a};let b={b};let r=a{op}b;if r.is_nan(){{f64::from_bits(0x7ff8_0000_0000_0000)}}else{{r}}}})"
-            )
+            format!("({{let a={a};let b={b};bulk::canon_nan(a{op}b)}})")
         }
         (Scalar::Float, "**") => format!("fmath::pow({a},{b})"),
         (Scalar::Int, _) => {
@@ -3362,7 +3360,7 @@ impl Lower<'_> {
                     && !self.checked.globals.identities.contains_key(&n.span) =>
             {
                 let f = match n.text.as_str() {
-                    "sqrt" => "(|x:f64| {let r=x.sqrt();if r.is_nan(){f64::from_bits(0x7ff8_0000_0000_0000)}else{r}})".into(),
+                    "sqrt" => "(|x:f64| bulk::canon_nan(x.sqrt()))".into(),
                     "abs" | "floor" | "ceil" | "round" | "trunc" | "signum" => {
                         format!("f64::{}", n.text)
                     }
