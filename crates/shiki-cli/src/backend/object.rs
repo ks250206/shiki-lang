@@ -112,13 +112,45 @@ pub(super) fn emit(
     Ok(Ok(()))
 }
 
+// user_c::stage writes compiler switches and staged relative names.
+// Preserve first-use order and resolve only filenames against the
+// staging directory so a relative CC still works.
+fn user_c_flags(dir: &Path, object_only: bool) -> Fallible<Vec<std::ffi::OsString>> {
+    let flags = match fs::read_to_string(dir.join("user-c.flags")) {
+        Ok(flags) => flags,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(io(e)),
+    };
+    if object_only {
+        return Err(Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            "extern C requires executable output",
+        ));
+    }
+    Ok(flags
+        .split_ascii_whitespace()
+        .map(|flag| {
+            if flag.starts_with('-') {
+                flag.into()
+            } else {
+                dir.join(flag).into_os_string()
+            }
+        })
+        .collect())
+}
+
 pub(super) enum Program<'a> {
     Seed {
         bytes: Vec<u8>,
         parallel: bool,
         prefix: &'static str,
     },
-    Package(&'a str),
+    Package {
+        request: &'a str,
+        sources: &'a [(String, String)],
+        policy: &'a str,
+    },
 }
 
 pub(super) fn publish(
@@ -148,16 +180,21 @@ pub(super) fn publish(
             fs::write(&obj, bytes).map_err(io)?;
             (parallel, Some(prefix))
         }
-        Program::Package(request) => {
-            shiki_compiler::compiler_host::emit_user_package(dir.path(), request)
-                .map_err(|message| Diagnostic::new("SHK-B001", Span::default(), message))?;
+        Program::Package {
+            request,
+            sources,
+            policy,
+        } => {
+            shiki_compiler::compiler_host::emit_user_package(dir.path(), request, policy, sources)?;
             (dir.path().join("parallel").exists(), None)
         }
     };
+    let object_only = shiki_compiler::compiler_host::native::object_output(&path);
+    let flags = user_c_flags(dir.path(), object_only)?;
     if quiet {
         pipeline::enter_direct("run", "native");
     }
-    let artifact = if shiki_compiler::compiler_host::native::object_output(&path) {
+    let artifact = if object_only {
         obj
     } else {
         let cc = std::env::var_os("CC")
@@ -191,7 +228,7 @@ pub(super) fn publish(
         if cfg!(target_env = "msvc") {
             cmd.arg("-Wl,/STACK:16777216");
         }
-        cmd.arg(obj).arg(rt).args(&archives);
+        cmd.arg(obj).arg(rt).args(flags).args(&archives);
         // Keep archive order and platform libraries in sync with compiler/link.shiki.
         if !archives.is_empty() {
             if cfg!(target_env = "msvc") {
@@ -242,6 +279,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn staged_c_flags_preserve_order_and_require_an_executable() {
+        let tmp = tempfile::Builder::new()
+            .prefix("staged c ")
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path();
+        let file = dir.join("user-c.flags");
+        assert!(user_c_flags(dir, true).unwrap().is_empty());
+        fs::write(&file, "").unwrap();
+        assert_eq!(user_c_flags(dir, true).unwrap_err().code, "SHK-B001");
+        fs::write(file, "-std=c99 -O3 user_c_imports.c user-c-1.a user-c-0.a").unwrap();
+        assert_eq!(
+            user_c_flags(dir, false).unwrap(),
+            [
+                std::ffi::OsString::from("-std=c99"),
+                "-O3".into(),
+                dir.join("user_c_imports.c").into_os_string(),
+                dir.join("user-c-1.a").into_os_string(),
+                dir.join("user-c-0.a").into_os_string(),
+            ]
+        );
+    }
+
+    #[test]
     #[cfg(not(shiki_embedded_stage2))]
     fn dev_linker_runs_resolved_plot_package() {
         // A unit-test executable cannot act as the source emitter itself.
@@ -257,7 +318,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("plot.exe");
         publish(
-            Program::Package(&request),
+            Program::Package {
+                request: &request,
+                sources: &sources,
+                policy: "",
+            },
             dir.path().join("main.shiki"),
             exe.to_str(),
             false,

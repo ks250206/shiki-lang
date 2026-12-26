@@ -421,7 +421,13 @@ pub fn compile(
     if modules.iter().any(|m| m == "std.plot.export") {
         let request = package_core(sources, modules)?;
         object::publish(
-            object::Program::Package(&request),
+            object::Program::Package {
+                request: &request,
+                sources,
+                // A run grants dynamic imports to the executable. Only
+                // build --policy authorizes static archives at link time.
+                policy: if run { "" } else { policy.unwrap_or_default() },
+            },
             input.to_owned(),
             destination,
             json,

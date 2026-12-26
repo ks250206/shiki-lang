@@ -117,6 +117,8 @@ fn main() effects { Console } {
 true
 ```
 
-Effect-free programs within the Core-supported subset run on the Core pipeline (`shiki run --pipeline core`, ADR 0266): each `match`, `is` and `let ... else` becomes a decision tree in Core IR. An enum is tested by one `switch` whose case blocks receive the payload as block parameters, structs and tuples are only read field by field, and `Bool` and integer literals are branches. `shiki build <file> --target core-ir` prints the tree. Or-patterns, ranges, `name @ pattern`, slices and string patterns are not lowered yet; on `--pipeline auto` such programs keep running on the evaluator.
+Within the supported subset, `shiki run --pipeline core` lowers `match`, `is` and `let ... else` to decision trees in Core IR (ADRs 0266 and 0428). An enum is tested by one `switch` whose case blocks receive the payload as block parameters, structs and tuples are only read field by field, and `Bool` and integer literals are branches.
+
+You can nest or-patterns such as `Some(1 | 2) | None`. Each alternative must bind the same names with the same types. The first matching alternative supplies the bindings for the guard. If the guard is false, execution continues with the next arm. Use `shiki build <file> --target core-ir` to inspect the tree. For patterns outside the Core subset, including ranges, `name @ pattern`, slices and string prefixes, `--pipeline auto` can use the evaluator.
 
 For full operator precedence and grammar details, see [Syntax Quick Reference](../../reference/syntax/).

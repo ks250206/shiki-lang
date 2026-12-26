@@ -2012,19 +2012,69 @@ pub fn user_core(request: &str) -> io::Result<Result<UserCore, shiki_syntax::Dia
 
 /// Send a resolved package through the same ABI checks, operation policy,
 /// verification and runtime staging as a direct Stage 2 user build.
-pub fn emit_user_package(dir: &Path, request: &str) -> Result<(), String> {
-    let input = user_input(request).map_err(|e| e.to_string())?;
-    crate::emit_input(dir, input, "").map_err(|(_, message)| message)
+pub fn emit_user_package(
+    dir: &Path,
+    request: &str,
+    policy: &str,
+    sources: &[(String, String)],
+) -> shiki_syntax::Fallible<()> {
+    let input = decode_user(request).map_err(|e| package_failure(e, Default::default()))?;
+    emit_user_input(dir, input, policy, sources)
+}
+
+// Match compiler/link.shiki's failure and code_of. In particular a
+// verifier error must never be eligible for an unsupported-code retry.
+fn package_failure(
+    (status, message): crate::Failure,
+    span: shiki_syntax::Span,
+) -> shiki_syntax::Diagnostic {
+    let code = match status {
+        crate::INVALID => crate::ir::INTERNAL,
+        1 | 3 => "SHK-B001",
+        _ => "SHK-B002",
+    };
+    shiki_syntax::Diagnostic::new(code, span, message)
+}
+
+fn emit_user_input(
+    dir: &Path,
+    input: crate::Input,
+    policy: &str,
+    sources: &[(String, String)],
+) -> shiki_syntax::Fallible<()> {
+    use shiki_syntax::Span;
+    // Facade substitution and implicit imports change the Core file order.
+    let files: Vec<_> = input
+        .sources
+        .iter()
+        .map(|source| sources.iter().position(|s| s == source))
+        .collect();
+    let mut span = Span::default();
+    crate::emit_input_at(dir, input, policy, |at| {
+        if let Some(&Some(file)) = files.get(at.file) {
+            span = Span { file, ..at };
+        }
+    })
+    .map_err(|e| package_failure(e, span))
 }
 
 fn user_input(request: &str) -> io::Result<crate::Input> {
-    let input = crate::core_bin::decode(request.as_bytes()).map_err(io::Error::other)?;
+    decode_user(request).map_err(|(_, message)| io::Error::other(message))
+}
+
+fn decode_user(request: &str) -> Result<crate::Input, crate::Failure> {
+    let input = crate::core_bin::decode(request.as_bytes()).map_err(|e| (1, e.to_string()))?;
     if !shiki_rt::check_abi(input.abi)
         || input.host_abi.is_some()
         || !matches!(input.profile, crate::Profile::User)
-        || input.sources.len() != input.core.source_file_count
     {
-        return Err(io::Error::other("invalid Core request"));
+        return Err((4, "invalid Core request".into()));
+    }
+    if input.sources.len() != input.core.source_file_count {
+        return Err((
+            crate::INVALID,
+            "sources length differs from source_file_count".into(),
+        ));
     }
     Ok(input)
 }
@@ -2552,6 +2602,40 @@ pub fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
 mod tests {
     use shiki_syntax::{EffectRow, Function, Name, Prototype, Type, TypeParam};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn package_verifier_failure_preserves_code_and_source_location() {
+        use crate::ir;
+        let source = "fn main() { () }";
+        let ast = shiki_syntax::parse(source).unwrap();
+        let checked = shiki_interpreter::check(&ast).unwrap();
+        let mut core = ir::lower_checked_to_core(&checked).unwrap();
+        core.functions[0].signature.result = ir::IrTy::Bool;
+        let expected = ir::internal(&ir::verify(&core).err().unwrap());
+        let sources = [
+            ("other.shiki".into(), String::new()),
+            ("main.shiki".into(), source.into()),
+        ];
+        let input = crate::Input {
+            abi: shiki_rt::SHIKI_RT_ABI_VERSION,
+            profile: crate::Profile::User,
+            host_abi: None,
+            _optimization: Default::default(),
+            sources: vec![sources[1].clone()],
+            core,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let error = super::emit_user_input(dir.path(), input, "", &sources).unwrap_err();
+        assert_eq!(error.code, "SHK-B006");
+        assert_eq!(
+            error.span,
+            shiki_syntax::Span {
+                file: 1,
+                ..expected.span
+            }
+        );
+        assert!(!dir.path().join("program.o").exists());
+    }
 
     /// The standard modules that Native Core replaces. A module missing here
     /// or without a provider fails the audit instead of being skipped.

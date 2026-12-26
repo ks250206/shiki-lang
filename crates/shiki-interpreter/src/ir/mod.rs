@@ -23,6 +23,8 @@ mod run;
 pub mod seq;
 mod verify;
 pub use dump::{CORE_DUMP_HEADER, dump_core, ty as dump_ty};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use lower::lower_tests;
 pub use lower::{
     CONSOLE, Extensions, lower_checked_to_core, lower_checked_to_core_with, lower_to_core,
     lower_to_hir, lower_to_hir_with, lower_to_hir_with_traits,

@@ -81,13 +81,21 @@ impl Deadline {
 
 /// Lower, verify and compile `checked` for this process. Nothing runs.
 pub fn compile(checked: &Checked<'_>) -> Result<Jit, Rejection> {
-    let config = NativeOptConfig::from_env().map_err(|_| {
+    compile_with_config(checked, ambient_config()?)
+}
+
+/// Compile the test plan without making an unrelated main a root.
+pub fn compile_tests(checked: &Checked<'_>) -> Result<Jit, Rejection> {
+    compile_checked(checked, ambient_config()?, true)
+}
+
+fn ambient_config() -> Result<NativeOptConfig, Rejection> {
+    NativeOptConfig::from_env().map_err(|_| {
         Rejection::Unsupported(Unsupported {
             span: Span::default(),
             feature: "invalid SHIKI_NATIVE_OPT_DISABLE",
         })
-    })?;
-    compile_with_config(checked, config)
+    })
 }
 
 /// [`compile`] with an explicit [`NativeOptConfig`].
@@ -95,9 +103,18 @@ pub fn compile_with_config(
     checked: &Checked<'_>,
     config: NativeOptConfig,
 ) -> Result<Jit, Rejection> {
+    compile_checked(checked, config, false)
+}
+
+fn compile_checked(
+    checked: &Checked<'_>,
+    config: NativeOptConfig,
+    tests: bool,
+) -> Result<Jit, Rejection> {
     compile_checked_internal(
         checked,
         config,
+        tests,
         if config.simd {
             emit::slots::LoopMode::SimdI64x2
         } else {
@@ -120,6 +137,7 @@ pub fn compile_with_scalar_clif_loop(
             simd: false,
             ..NativeOptConfig::default()
         },
+        false,
         emit::slots::LoopMode::ScalarClif,
     )
 }
@@ -127,11 +145,16 @@ pub fn compile_with_scalar_clif_loop(
 fn compile_checked_internal(
     checked: &Checked<'_>,
     config: NativeOptConfig,
+    tests: bool,
     loop_mode: emit::slots::LoopMode,
 ) -> Result<Jit, Rejection> {
     let started = Instant::now();
-    let mut core = ir::lower_checked_to_core_with(checked, Extensions::NATIVE)
-        .map_err(Rejection::Unsupported)?;
+    let mut core = if tests {
+        ir::lower_tests(checked)
+    } else {
+        ir::lower_checked_to_core_with(checked, Extensions::NATIVE)
+    }
+    .map_err(Rejection::Unsupported)?;
     let verified = super::optimize_native(&mut core).map_err(Rejection::Unsupported)?;
     let lower = started.elapsed();
     let mut jit = compile_verified_internal(&verified, config, loop_mode, None)?;
@@ -767,12 +790,41 @@ extern "C" fn shiki_jit_packet(data: *const u8, len: usize, out: &mut ProviderBu
     // SAFETY: the slot runtime borrows the input for this synchronous call
     // and initializes a disjoint, empty output descriptor.
     let input = unsafe { std::slice::from_raw_parts(data, len) };
-    let Ok(Some(bytes)) = std::panic::catch_unwind(|| crate::standard::jit_packet(input)) else {
-        return 1;
+    provider_reply(out, || crate::standard::jit_packet(input))
+}
+
+fn provider_reply(
+    out: &mut ProviderBuffer,
+    run: impl FnOnce() -> Option<Vec<u8>> + std::panic::UnwindSafe,
+) -> u32 {
+    let bytes = match std::panic::catch_unwind(run) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return 1,
+        Err(payload) => {
+            // Match the provider ABI even for a payload whose Drop panics.
+            std::mem::forget(payload);
+            return 2;
+        }
     };
     out.len = bytes.len();
     out.data = Box::into_raw(bytes.into_boxed_slice()).cast();
     0
+}
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn jit_provider_distinguishes_invalid_packets_from_panics() {
+    let mut out = ProviderBuffer {
+        data: std::ptr::null_mut(),
+        len: 0,
+    };
+    assert_eq!(provider_reply(&mut out, || None), 1);
+    assert_eq!(provider_reply(&mut out, || panic!("provider panic")), 2);
+    assert!(out.data.is_null());
+    assert_eq!(provider_reply(&mut out, || Some(vec![1])), 0);
+    assert_eq!(out.len, 1);
+    shiki_jit_packet_free(&mut out);
+    assert!(out.data.is_null());
 }
 
 #[unsafe(no_mangle)]
