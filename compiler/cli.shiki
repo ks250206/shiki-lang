@@ -1655,6 +1655,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let cached = if replay { saved.split_once("\0").unwrap().1 } else { saved }
   if report && cached != "" && !replay {
     await incremental.skipped("module", "graph_hit", pkg.sources.len())
+    // The graph does not say which rewrites would run. Count one bypass.
+    await incremental.skipped("adapted", "graph_hit", 1)
   }
   // Core lowering types an expression by its span, so a body that several
   // types share needs a copy for each. The forms that only Stage 2 accepts

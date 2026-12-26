@@ -2440,6 +2440,8 @@ pub fn type_name(g: Globals, m: Int, text: String) -> Option[String] {
 }
 
 // The checker's name of a function or constructor written in `m`.
+// The raw fallback can resolve to file 0 in any module. Consequently
+// incremental.shiki includes the entry surface in every module key.
 pub fn value_name(g: Globals, m: Int, text: String) -> String {
   let (owner, raw) = origin(g, m, text)
   let prefix = g.modules[owner].prefix

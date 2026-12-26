@@ -8485,7 +8485,7 @@ fn declares_nat(p: ast.Program) -> Bool {
 // Globals and package-wide checks always see the current graph. Only
 // complete, previously successful module tables can skip body inference.
 pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
-  check_bodies(g, lenient, hits, []).map_err(fn(d: Problem) { resolve.derive_problem(g.modules, d) })
+  check_bodies(g, lenient, hits, [], body_rules(g)?).map_err(fn(d: Problem) { resolve.derive_problem(g.modules, d) })
 }
 
 // Successful body inference for one file. Restore these at the boundary
@@ -8505,15 +8505,20 @@ pub fn empty_tables() -> Tables {
   Tables { defs: [], types: [], selections: [], calls: [], coercions: [], patterns: [], associated: [], instances: [] }
 }
 
-pub fn check_cached(g: Globals, hits: Set[Int], tables: Array[Tables]) -> Result[Checked, Problem] {
-  let (checked, _) = check_bodies(g, false, hits, tables).map_err(fn(d: Problem) { resolve.derive_problem(g.modules, d) })?
+// Incremental lookup needs the same package-wide rules as body inference.
+pub fn body_rules(g: Globals) -> Result[moves.Rules, Problem] {
+  moves.rules(Globals { nats: Some([]), ..g }).map_err(fn(d: Problem) { resolve.derive_problem(g.modules, d) })
+}
+
+pub fn check_cached(g: Globals, hits: Set[Int], tables: Array[Tables], rules: moves.Rules) -> Result[Checked, Problem] {
+  let (checked, _) = check_bodies(g, false, hits, tables, rules).map_err(fn(d: Problem) { resolve.derive_problem(g.modules, d) })?
   Ok(checked)
 }
 
-fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int], tables: Array[Tables]) -> Result[(Checked, Array[Problem]), Problem] {
+fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int], tables: Array[Tables], rules: moves.Rules) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
   let g = Globals { nats: Some([]), ..g }
-  let mut st = blank(g, lenient, moves.rules(g)?)
+  let mut st = blank(g, lenient, rules)
   codec.declarations(g, fn(t: Ty) { implemented(st, t, "Default") })?
   // Field declarations resolve to themselves.
   for (_, r) in g.records.iter() {

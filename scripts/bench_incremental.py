@@ -168,7 +168,10 @@ def report_package(compiler, work, modules, command):
         raise ValueError("unexpected incremental report counts")
     for row in (warm, recovered):
         if command == "check":
-            if row["module"]["reasons"]["not_queried"]["graph_hit"] != modules:
+            if (
+                row["module"]["reasons"]["not_queried"]["graph_hit"] != modules
+                or row["adapted"]["reasons"]["not_queried"]["graph_hit"] != 1
+            ):
                 raise ValueError("expected a graph hit to bypass module checks")
         elif row["module"]["hit"] != modules:
             raise ValueError("expected all test modules to hit")
@@ -314,7 +317,10 @@ fn main() effects { Console } { println(value()) }
         if legacy_run:
             continue
         if phase == "unchanged" and command == "run":
-            if row["module"]["reasons"]["not_queried"]["graph_hit"] != total:
+            if (
+                row["module"]["reasons"]["not_queried"]["graph_hit"] != total
+                or row["adapted"]["reasons"]["not_queried"]["graph_hit"] != 1
+            ):
                 raise ValueError("expected a native graph hit")
             continue
         misses = dict(cold=total, unchanged=0, body=1, public=total - modules + 2)[phase]

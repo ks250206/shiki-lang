@@ -674,8 +674,22 @@ async fn checked(g: resolve.Globals, sources: Array[(String, String)], scope: St
       templates = templates.push(m.file)
     }
   }
+  // A MustConsume use in any body can change how every defer is checked.
+  if report { await phase("typecheck") }
+  let rules = infer.body_rules(g)
+  if report { await phase("") }
+  let rules = match rules {
+    Ok(r) => r,
+    Err(d) => {
+      if report { await skipped(stage, "check_failed", g.modules.len()) }
+      return Err(d)
+    },
+  }
+  parts = parts.push(rules.strict.to_string())
   let exact = reachable(g, paths, templates)
-  let common = reachable(g, paths, shared.concat(templates))
+  // Bare names can bind to file 0 even without an import (value_name).
+  // Share its surface without making all of its imports global roots.
+  let common = reachable(g, paths, shared.concat(templates)).insert(0)
   let mut digests: Array[String] = []
   for m in g.modules {
     let source = sources[m.file].1
@@ -741,7 +755,7 @@ async fn checked(g: resolve.Globals, sources: Array[(String, String)], scope: St
     if report { await phase("") }
   }
   if report { await phase("typecheck") }
-  let checked = match infer.check_cached(g, hits, tables) {
+  let checked = match infer.check_cached(g, hits, tables, rules) {
     Ok(c) => c,
     Err(d) => {
       if report {
@@ -757,7 +771,37 @@ async fn checked(g: resolve.Globals, sources: Array[(String, String)], scope: St
 }
 
 async fn store(c: infer.Checked, d: Declarations, keys: Array[String], hits: Set[Int], stage: String, report: Bool) -> Unit effects { Async, Process } {
-  // Packed span order groups these tables by file.
+  // Group the unsorted tables once, preserving the order within each file.
+  // Restored files already have their own complete entries.
+  let mut calls: Array[Array[infer.Arguments]] = Array.filled(keys.len(), [])
+  let mut coercions: Array[Array[(Loc, Ty, Ty)]] = Array.filled(keys.len(), [])
+  let mut patterns: Array[Array[(Int, Ty)]] = Array.filled(keys.len(), [])
+  let mut associated: Array[Array[(Int, Array[ast.TypeExpr])]] = Array.filled(keys.len(), [])
+  let mut instances: Array[Array[(Int, Array[(String, Ty)])]] = Array.filled(keys.len(), [])
+  for call in c.calls {
+    let i = call.site.file
+    if !hits.contains(i) { calls[i] = calls[i].push(call) }
+  }
+  for (_, entry) in c.coercions.iter() {
+    let i = entry.0.file
+    if !hits.contains(i) { coercions[i] = coercions[i].push(entry) }
+  }
+  for (key, ty) in c.pattern_types.iter() {
+    let i = key >> 49
+    if !hits.contains(i) { patterns[i] = patterns[i].push((key, ty)) }
+  }
+  for (key, args) in c.associated.iter() {
+    let i = key >> 49
+    if !hits.contains(i) { associated[i] = associated[i].push((key, args)) }
+  }
+  for (key, values) in c.instances.iter() {
+    let i = key >> 49
+    if !hits.contains(i) { instances[i] = instances[i].push((key, values)) }
+  }
+  let mut skip = Array.filled(keys.len(), "")
+  for w in c.warnings { skip[w.at.file] = "warnings" }
+  for i in c.reread { skip[i] = "reread" }
+  // Packed span order already groups definitions, types and selections.
   let mut a = 0
   let mut b = 0
   let mut k = 0
@@ -769,16 +813,14 @@ async fn store(c: infer.Checked, d: Declarations, keys: Array[String], hits: Set
     while b < c.types.len() && c.types[b].0.file == i { b += 1 }
     while k < c.selections.len() && c.selections[k].0.file == i { k += 1 }
     if hits.contains(i) { continue }
-    if c.reread.contains(i) || c.warnings.iter().any(fn(w: resolve.Problem) { w.at.file == i }) {
-      if report { await store_skipped(stage, if c.reread.contains(i) { "reread" } else { "warnings" }, 1) }
+    if skip[i] != "" {
+      if report { await store_skipped(stage, skip[i], 1) }
       continue
     }
-    let mut t = Tables { defs: c.defs[start_a..<a], types: c.types[start_b..<b], selections: c.selections[start_k..<k], ..infer.empty_tables() }
-    for call in c.calls { if call.site.file == i { t.calls = t.calls.push(call) } }
-    for (_, entry) in c.coercions.iter() { if entry.0.file == i { t.coercions = t.coercions.push(entry) } }
-    for (key, ty) in c.pattern_types.iter() { if key >> 49 == i { t.patterns = t.patterns.push((key, ty)) } }
-    for (key, args) in c.associated.iter() { if key >> 49 == i { t.associated = t.associated.push((key, args)) } }
-    for (key, values) in c.instances.iter() { if key >> 49 == i { t.instances = t.instances.push((key, values)) } }
+    let t = Tables {
+      defs: c.defs[start_a..<a], types: c.types[start_b..<b], selections: c.selections[start_k..<k],
+      calls: calls[i], coercions: coercions[i], patterns: patterns[i], associated: associated[i], instances: instances[i],
+    }
     let data = pack(t, d)
     if data != "" { await write(keys[i], data) } else if report {
       await store_skipped(stage, "declaration_reference", 1)

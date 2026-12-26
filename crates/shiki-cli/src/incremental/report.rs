@@ -192,6 +192,8 @@ impl Report {
     fn emit(mut self) {
         self.phase("");
         let s = &mut self.summary;
+        // Adaptation is optional. The driver reports one graph_hit when it
+        // bypasses the entire stage. A check needing no rewrites leaves it zero.
         for stage in [&mut s.import, &mut s.graph, &mut s.module] {
             if stage.queried() + stage.not_queried == 0 {
                 stage.skip("not_reached", 1);
