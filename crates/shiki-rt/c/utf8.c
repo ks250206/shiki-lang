@@ -238,3 +238,18 @@ static int text_part(Frame *f, Slot a, size_t from, size_t to, Slot *out) {
   }
   return copy_text_part(f, v, out);
 }
+
+// A temporary Option[String] for a map key. Use the same scalar boundaries
+// as string_substring, including end == length and an empty suffix. Only
+// the probe may keep a short view of a large buffer; upsert_text applies
+// text_part before publishing a new key.
+static Slot substring_key(Frame *f, Slot text, int64_t start, int64_t end) {
+  size_t lo, hi, count;
+  if (!text_range(text, start, end, &lo, &hi, &count)) return (Slot){.kind = NICHE_OPT};
+  Slot v = retain(f, text);
+  v.kind = NICHE_OPT;
+  v.inner = TEXT;
+  v.ptr = (const char *)text.ptr + lo;
+  v.u.len = hi - lo;
+  return v;
+}

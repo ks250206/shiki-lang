@@ -489,6 +489,13 @@ fn reuse_tokens_under_thread_sanitizers() {
         &tsan,
         &[("TSAN_OPTIONS", "halt_on_error=1")],
     );
+    c_harness("tests/hotpaths.c", "maps-parallel-asan", &asan, &[]);
+    c_harness(
+        "tests/hotpaths.c",
+        "maps-parallel-tsan",
+        &tsan,
+        &[("TSAN_OPTIONS", "halt_on_error=1")],
+    );
     c_harness("tests/moves.c", "moves-parallel-asan", &asan, &[]);
     c_harness(
         "tests/moves.c",

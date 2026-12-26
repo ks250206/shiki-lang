@@ -130,6 +130,76 @@ fn sequences_and_parsing_match_the_interpreter() {
     compare_programs(fixtures!["arrays", "collections", "flat_maps", "parse"]);
 }
 
+#[test]
+fn map_probes_preserve_effects_snapshots_and_derivatives() {
+    compare_programs(fixtures!["map_probes"]);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("bounds.shiki"),
+        r#"fn main() effects { Console } {
+      let m: Map[String, Int] = Map.new()
+      println(m.get("雪🙂".substring(0, 3).unwrap()))
+    }"#,
+    )
+    .unwrap();
+    let expected = interpreter(dir, "bounds", &[]);
+    assert!(text(&expected.stderr).contains("called unwrap on None"));
+    let exe = build(dir, "bounds");
+    same(
+        "bounds",
+        &run(Command::new(exe).current_dir(dir)),
+        &expected,
+    );
+}
+
+#[test]
+fn existing_map_updates_allocate_no_frames_or_objects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let program = include_str!("../../../benchmarks/collections/map_accumulate.shiki");
+    let measure = |name: &str, source: &str| {
+        fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
+        let exe = build(dir, name);
+        let o = run(Command::new(exe).env("SHIKI_NATIVE_COUNTS", "full"));
+        assert!(o.status.success(), "{o:?}");
+        let stderr = text(&o.stderr);
+        let count = |field: &str| {
+            stderr
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix(field))
+                .unwrap_or_else(|| panic!("missing {field} in {stderr}"))
+                .parse::<u64>()
+                .unwrap()
+        };
+        assert_eq!(count("alloc_count="), count("free_count="));
+        (
+            text(&o.stdout),
+            count("alloc_count="),
+            count("frame_count="),
+        )
+    };
+    let (_, allocs, frames) = measure("initial", &program.replace("400000", "997"));
+    let (answer, total, calls) = measure("updates", program);
+    assert_eq!(answer.trim(), "575828121");
+    assert_eq!((total, calls), (allocs, frames));
+    // The first pass creates eight detached keys. Every later substring
+    // and every hit must cost zero additional allocated objects or frames.
+    let keys = r#"fn main() effects { Console } {
+      let s = "ACGTGATT".repeat(2048)
+      let mut m: Map[String, Int] = Map.new()
+      for i in 0..<8000 {
+        let k = s.substring(i, i+6).unwrap()
+        m = m.insert(k, m.get(k).unwrap_or(0) + 1)
+      }
+      println(m.get("ACGTGA"))
+    }"#;
+    let (_, allocs, frames) = measure("keys", &keys.replace("8000", "8"));
+    let (answer, total, calls) = measure("views", keys);
+    assert_eq!(answer.trim(), "Some(1000)");
+    assert_eq!((total, calls), (allocs, frames));
+}
+
 fn compare_programs(programs: &[(&str, &str)]) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

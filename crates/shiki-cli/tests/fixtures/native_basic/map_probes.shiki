@@ -1,0 +1,53 @@
+// Key evaluation is left to right. Identical calls can return different keys.
+fn next(counter: Cell[Int]) -> Int effects { State } {
+  let k = counter.get()
+  counter.set(k + 1)
+  k
+}
+
+fn objective(x: F64) -> F64 {
+  let mut m: Map[Int, F64] = Map.new()
+  m = m.insert(1, 0.0)
+  m = m.insert(1, m.get(1).unwrap_or(0.0) + x)
+  m = m.upsert(1, 0.0, fn(v: F64) { v * x })
+  let old = m
+  m = m.insert(1, m.get(1).unwrap_or(0.0) * x)
+  old.get(1).unwrap_or(0.0) + m.get(1).unwrap_or(0.0)
+}
+
+fn main() effects { State, Console } {
+  let calls = Cell.new(0)
+  let mut m: Map[Int, Int] = Map.new()
+  m = m.insert(0, 50).insert(1, 7)
+  m = m.insert(next(calls), m.get(next(calls)).unwrap_or(20) + next(calls))
+  println((calls.get(), m))
+  let before = m
+  m = m.insert(3, m.get(3).unwrap_or(-1) + 4)
+  m = m.insert(1, m.get(1).unwrap_or(-1) + 4)
+  let bump = fn(v: Int) effects { State } { v + next(calls) }
+  m = m.update(20, bump).upsert(20, 5, bump).update(20, bump).upsert(3, 9, bump)
+  println((calls.get(), before, m, before.remove(-1)))
+  let text = "ab雪🙂".repeat(4096)
+  let mut counts: Map[String, Int] = Map.new()
+  for i in 0..<32 {
+    let key = text.substring(i, i + 2).unwrap()
+    counts = counts.insert(key, counts.get(key).unwrap_or(0) + 1)
+  }
+  let original = counts
+  counts = counts.upsert(text.substring(2, 4).unwrap(), 0, fn(v: Int) { v * 2 })
+  counts = counts.insert(text.substring(16384, 16384).unwrap(), 42)
+  println((original, counts, counts.get(text.substring(2, 4).unwrap())))
+  for end in [-1, 0, 1, 2, 4, 16384, 16385] {
+    match text.substring(1, end) {
+      Some(k) => println(counts.get(k)),
+      None => println("out of bounds"),
+    }
+  }
+  // The view also escapes as a value, so it requires ordinary detachment.
+  let mut escaped: Map[String, String] = Map.new()
+  let k = text.substring(2, 4).unwrap()
+  escaped = escaped.insert(k, k)
+  println(escaped)
+  println(3.0.grad(objective))
+  println(3.0.hvp(objective, 2.0))
+}

@@ -1142,6 +1142,73 @@ static void cells(Context *ctx, Frame *f) {
   free(s);
 }
 
+// The low eleven bits select the same bucket through the last resize.
+static void bounded_probes(Frame *f) {
+  Slot root = {0}, result;
+  int64_t keys[FLAT_PROBES + 1], k = 1;
+  for (int i = 0; i <= FLAT_PROBES; ++i) {
+    while ((mix_word((uint64_t)k) & 2047) != 2047) ++k;
+    keys[i] = k++;
+    if (i == FLAT_PROBES) {
+      Table *t = (Table *)root.owner;
+      assert(flat_of(t) && !flat_base(t));
+      assert(flat_empty(flat_of(t), 2047) == SIZE_MAX);
+      Slot snapshot = retain(f, root);
+      size_t before = f->counts->alloc_count;
+      assert(edit_tree(f, root, 1, number(keys[i]), number(0), 1, &result) == 1);
+      assert(result.owner == snapshot.owner && !flat_base(t) && before == f->counts->alloc_count);
+      release(f, &snapshot);
+      release(f, &result);
+    }
+    change(f, &root, number(keys[i]), number(i), 0);
+  }
+  assert(!flat_of((Table *)root.owner));
+  for (int i = 0; i <= FLAT_PROBES; ++i) {
+    assert(get_tree(f, &root, 0, number(keys[i]), 32, &result) == 1);
+    assert(result.word && project(result, 0).word == i);
+  }
+  release(f, &root);
+}
+
+static void substring_probes(Frame *f) {
+  char data[8192];
+  memset(data, 'A', sizeof data);
+  memcpy(data + 5, "雪🙂", 7);
+  Slot src = bytes(f, data, sizeof data);
+  assert(!substring_key(f, src, -1, 3).owner);
+  assert(!substring_key(f, src, 7, 6).owner);
+  assert(!substring_key(f, src, 0, 8188).owner);
+  Slot end = substring_key(f, src, 8187, 8187);
+  assert(end.owner == src.owner && !end.u.len);
+  release(f, &end);
+  Slot root = {0}, out, probe = {0}, got;
+  for (int i = 0; i < 2; ++i) {
+    int start = i ? 5 : 0;
+    size_t before = f->counts->alloc_count;
+    Slot part = substring_key(f, src, start, start + 2);
+    Slot key = project(part, 0);
+    assert(key.owner == src.owner && key.u.len == (i ? 7u : 2u));
+    assert(!memcmp(key.ptr, i ? "雪🙂" : "AA", key.u.len));
+    assert(src.owner->ascii_prefix <= 5);
+    assert(get_probed(f, &root, 0, key, 32, &probe, &got) == 1 && !got.word);
+    assert(f->counts->alloc_count == before);
+    assert(edit_probed(f, root, 1, key, number(i), 0, &probe, &out) == 1);
+    release(f, &root);
+    root = take(&out);
+    assert(prepare_order(f->counts, root));
+    assert(ordered_field(root, tree_order(root)[i], 0).owner != src.owner);
+    before = f->counts->alloc_count;
+    assert(get_probed(f, &root, 0, key, 32, &probe, &got) == 1 && got.word);
+    assert(edit_probed(f, root, 1, key, number(i+1), 0, &probe, &out) == 1);
+    assert(out.owner == root.owner && f->counts->alloc_count == before);
+    release(f, &out);
+    release(f, &part);
+    assert(unique(src.owner));
+  }
+  release(f, &src);
+  release(f, &root);
+}
+
 static void hash_views(void) {
   unsigned char data[33];
   for (size_t i = 0; i < sizeof data; ++i) data[i] = (unsigned char)i;
@@ -1171,6 +1238,8 @@ int main(void) {
   Site params = {.imm = 4};
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
   maps(root);
+  bounded_probes(root);
+  substring_probes(root);
   flat_cycles(root);
   flat_owners(root);
   flat_depths(root);

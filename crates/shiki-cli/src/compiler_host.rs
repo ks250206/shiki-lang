@@ -411,8 +411,8 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
                     "csv_in_record(csv_read_record(b, pos, delim, 34, width, rem), rec_num)?",
                 ),
                 (
-                    "csv_read_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { \"CSV record \" + index.to_string() + \": \" + e })?",
-                    "csv_in_record(csv_read_record(b, pos, delim, q_byte, 65536, rem), index)?",
+                    "csv_typed_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { \"CSV record \" + index.to_string() + \": \" + e })?",
+                    "csv_in_record(csv_typed_record(b, pos, delim, q_byte, 65536, rem), index)?",
                 ),
             ];
             if wasi {

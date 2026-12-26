@@ -1037,13 +1037,39 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     // As with shiki_rt_frame, the callee consumes every transferred slot.
     const unsigned char *transfer = (const unsigned char *)data;
     int ok = 1;
-    switch (s->imm) {
+    int kernel = (int)(s->imm & 255);
+    size_t scratch = (size_t)s->imm >> 8;
+    Slot *probe = scratch ? &r[scratch - 1] : NULL;
+    switch (kernel) {
     case 1: case 2:
-      ok = edit_tree(f, a, transfer[0] == 1, b, c, s->imm == 2, out);
+      ok = edit_tree(f, a, transfer[0] == 1, b, c, kernel == 2, out);
       break;
     case 3: *out = (Slot){.kind = INTEGER, .word = (int64_t)tree_size(a)}; break;
     case 4: *out = (Slot){.kind = INTEGER, .word = char_offset(a, y)}; break;
-    default: ok = get_tree(f, &r[s->ids[0]], taken, b, (int)s->imm, out); break;
+    case 5: case 7: case 8: case 9:
+      ok = edit_collection(f, a, transfer[0] == 1, b, c, kernel, probe, out);
+      break;
+    case 10: // Non-escaping substring key. Retain the source until the last probe.
+      *out = substring_key(f, a, y, c.word);
+      break;
+    case 11: // The substring's option_unwrap. Keep the caller's WgFail edge.
+      if (a.owner) {
+        *out = retain(f, a);
+        out->kind = NICHE_OK;
+        out->word = 0;
+      } else {
+        static const char message[] = "SHK-R003 called unwrap on None";
+        Slot text = {.kind = TEXT, .ptr = message, .u.len = sizeof message - 1};
+        if (!(ok = copy_text_part(f, text, out))) break;
+        out->inner = TEXT;
+        out->kind = NICHE_ERR;
+        out->word = 1;
+      }
+      break;
+    default:
+      ok = probe ? get_probed(f, &r[s->ids[0]], taken, b, kernel, probe, out)
+                 : get_tree(f, &r[s->ids[0]], taken, b, kernel, out);
+      break;
     }
     for (size_t i = 0; i < n; ++i)
       if (transfer[i] == 1) release(f, &r[s->ids[i]]);

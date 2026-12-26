@@ -67,12 +67,14 @@ fn csv_match_bytes(b: octets.Bytes, pos: Int, pat: octets.Bytes) -> Bool {
 
 // Parse one RFC 4180 record starting at byte offset `start`.
 // Returns (cells, next_byte_offset, remaining_budget).
-fn csv_read_record(b: octets.Bytes, start: Int, delim: octets.Bytes, q_byte: Int, max_cols: Int, remaining: Int) -> Result[(Array[(String, Bool)], Int, Int), String] {
+// Construct the requested cell representation during the scan. Typed
+// codecs use the quote flag, while records and columns need only presence.
+fn csv_scan_record[T](b: octets.Bytes, start: Int, delim: octets.Bytes, q_byte: Int, max_cols: Int, remaining: Int, cell: fn(String, Bool) -> T) -> Result[(Array[T], Int, Int), String] {
   let len = b.len()
   let dlen = delim.len()
   let d0 = delim.at(0)
   let mut i = start
-  let mut row: Array[(String, Bool)] = []
+  let mut row: Array[T] = []
   let mut rem = remaining
   loop {
     if row.len() == max_cols {
@@ -140,13 +142,13 @@ fn csv_read_record(b: octets.Bytes, start: Int, delim: octets.Bytes, q_byte: Int
         value = b.slice(seg_start, i).unwrap().to_utf8().unwrap()
       }
     }
-    row = row.push((value, quoted))
+    row = row.push(cell(value, quoted))
     if i >= len { break }
-    if csv_match_bytes(b, i, delim) {
+    let c = b.at(i)
+    if c == d0 && (dlen == 1 || csv_match_bytes(b, i, delim)) {
       i += dlen
       continue
     }
-    let c = b.at(i)
     if c == 13 {
       if i + 1 >= len || b.at(i + 1) != 10 {
         return Err("expected LF after CR")
@@ -163,12 +165,14 @@ fn csv_read_record(b: octets.Bytes, start: Int, delim: octets.Bytes, q_byte: Int
   Ok((row, i, rem))
 }
 
-fn csv_cells_option(row: Array[(String, Bool)]) -> Array[Option[String]] {
-  let mut out: Array[Option[String]] = []
-  for (text, quoted) in row {
-    out = out.push(if quoted || !text.is_empty() { Some(text) } else { None })
-  }
-  out
+fn csv_read_record(b: octets.Bytes, start: Int, delim: octets.Bytes, q_byte: Int, max_cols: Int, remaining: Int) -> Result[(Array[Option[String]], Int, Int), String] {
+  csv_scan_record(b, start, delim, q_byte, max_cols, remaining, fn(text: String, quoted: Bool) {
+    if quoted || text.byte_len() != 0 { Some(text) } else { None }
+  })
+}
+
+fn csv_typed_record(b: octets.Bytes, start: Int, delim: octets.Bytes, q_byte: Int, max_cols: Int, remaining: Int) -> Result[(Array[(String, Bool)], Int, Int), String] {
+  csv_scan_record(b, start, delim, q_byte, max_cols, remaining, fn(text: String, quoted: Bool) { (text, quoted) })
 }
 
 fn csv_skip_bom(b: octets.Bytes) -> Int {
@@ -189,7 +193,7 @@ pub fn native_records(text: String, opts: Options) -> Result[Array[Array[Option[
   while csv_more_records(b, pos) {
     let idx = rows.len() + 1
     let (row, next, left) = csv_read_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { "CSV record " + idx.to_string() + ": " + e })?
-    rows = rows.push(csv_cells_option(row))
+    rows = rows.push(row)
     pos = next
     rem = left
   }
@@ -207,7 +211,7 @@ pub fn native_record_at_bytes(b: octets.Bytes, pos: Int, opts: Options) -> Resul
   let delim = octets.Bytes.from_utf8(opts.delimiter.to_string())
   let q_byte = opts.quote.to_int()
   let (row, next, _) = csv_read_record(b, pos, delim, q_byte, 65536, 1000000000)?
-  Ok(Some((csv_cells_option(row), next)))
+  Ok(Some((row, next)))
 }
 
 pub fn native_record_at(text: String, at: Int, opts: Options) -> Result[Option[(Array[Option[String]], Int)], String] {
@@ -261,7 +265,8 @@ pub fn native_columns(text: String, delimiter: Char) -> Result[Array[(String, Ar
   rem = left_h
   let mut names: Array[String] = []
   let mut seen: Set[String] = Set.new()
-  for (name, _) in hrow {
+  for cell in hrow {
+    let name = cell.unwrap_or("")
     if name.is_empty() || seen.contains(name) {
       return Err("CSV headers must be nonempty and unique")
     }
@@ -279,9 +284,7 @@ pub fn native_columns(text: String, delimiter: Char) -> Result[Array[(String, Ar
       return Err("CSV record " + rec_num.to_string() + ": expected " + width.to_string() + " columns, found " + cells.len().to_string())
     }
     for j in 0..<width {
-      let (text, quoted) = cells[j]
-      let opt = if quoted || !text.is_empty() { Some(text) } else { None }
-      cols[j] = cols[j].push(opt)
+      cols[j] = cols[j].push(cells[j])
     }
     pos = next
     rem = left
@@ -309,7 +312,7 @@ pub fn csv_read_table(text: String, opts: Options) -> Result[(Option[Array[Strin
     if pos >= b.len() {
       return Err("missing CSV header")
     }
-    let (hcells, next, left) = csv_read_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { "CSV header: " + e })?
+    let (hcells, next, left) = csv_typed_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { "CSV header: " + e })?
     let mut names: Array[String] = []
     for (s, _) in hcells { names = names.push(s) }
     header = Some(names)
@@ -319,7 +322,7 @@ pub fn csv_read_table(text: String, opts: Options) -> Result[(Option[Array[Strin
   }
   let mut rows: Array[Array[(String, Bool)]] = []
   while csv_more_records(b, pos) {
-    let (cells, next, left) = csv_read_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { "CSV record " + index.to_string() + ": " + e })?
+    let (cells, next, left) = csv_typed_record(b, pos, delim, q_byte, 65536, rem).map_err(fn(e: String) { "CSV record " + index.to_string() + ": " + e })?
     rows = rows.push(cells)
     pos = next
     rem = left

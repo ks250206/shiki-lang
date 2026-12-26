@@ -208,11 +208,16 @@ static Flat *flat_alloc(Counts *counts, size_t cap, U keys, U values) {
 
 static unsigned char h2(uint64_t hash) { return (unsigned char)(hash >> 57); }
 
-// Stop only on an empty bucket. Reusing the first tombstone before checking
-// the rest of the cluster would insert duplicate keys.
+// Never place an entry at displacement >= this limit, even while rebuilding.
+// A lookup can then report a miss at the bound without mutating a snapshot.
+// A writer that runs out of probes switches to the persistent trie.
+enum { FLAT_PROBES = 1024 };
+
+// Reusing the first tombstone before checking the rest of the cluster
+// would insert duplicate keys.
 static int flat_find(Counts *counts, Flat *a, uint64_t hash, const Slot *key, size_t *at) {
   size_t mask = a->capacity - 1, deleted = SIZE_MAX;
-  for (size_t i = hash & mask;; i = (i + 1) & mask) {
+  for (size_t i = hash & mask, n = 0; n < FLAT_PROBES; i = (i + 1) & mask, ++n) {
     unsigned char c = a->ctrl[i];
     if (c == FLAT_EMPTY) {
       *at = deleted == SIZE_MAX ? i : deleted;
@@ -230,11 +235,14 @@ static int flat_find(Counts *counts, Flat *a, uint64_t hash, const Slot *key, si
     *at = i;
     return 1;
   }
+  *at = SIZE_MAX;
+  return 0;
 }
 static size_t flat_empty(Flat *a, uint64_t hash) {
   size_t mask = a->capacity - 1, i = hash & mask;
-  while (a->ctrl[i] < FLAT_EMPTY) i = (i + 1) & mask;
-  return i;
+  for (size_t n = 0; n < FLAT_PROBES; ++n, i = (i + 1) & mask)
+    if (a->ctrl[i] >= FLAT_EMPTY) return i;
+  return SIZE_MAX;
 }
 static void flat_insert(Flat *a, size_t i, uint64_t hash, Slot key) {
   a->used += a->ctrl[i] == FLAT_EMPTY;
@@ -298,7 +306,7 @@ static void flat_depth(Table *t, Depths *d, U prev, U next) {
 // Rehash moves ownership. Preserve bucket numbers when only widening a
 // column, so a cached order survives a value replacement.
 static MAP_RARE Flat *flat_rebuild(Counts *counts, Flat *a, size_t cap, U keys, U values,
-                          int rehash) {
+                          int rehash, int *overflow) {
   Flat *b = flat_alloc(counts, cap, keys, values);
   if (!b) return NULL;
   if (!a) return b;
@@ -313,6 +321,11 @@ static MAP_RARE Flat *flat_rebuild(Counts *counts, Flat *a, size_t cap, U keys, 
     }
     uint64_t hash = a->hashes[i];
     size_t j = rehash ? flat_empty(b, hash) : i;
+    if (j == SIZE_MAX) {
+      *overflow = 1;
+      free(b); // Entries and depths still belong to a.
+      return NULL;
+    }
     flat_insert(b, j, hash, flat_read(a->keys, i));
     flat_write(b->values, j, flat_read(a->values, i));
     if (counts) counts->copy_bytes += flat_width(keys) + flat_width(values);
@@ -325,13 +338,17 @@ static void invalidate_order(Table *t) {
   t->order = NULL;
 }
 
+// A probe lives in a non-owning scratch Slot in the caller's frame. The
+// emitter proves the same SSA map and key reach the write. No bucket pointer
+// survives a call. Sharing and publication are checked again at the write.
 static int flat_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
-                     int remove) {
+                     int remove, const Slot *probe) {
   Flat *a = flat_of(t);
-  size_t i = 0;
-  int found = a ? flat_find(f->counts, a, hash, &key, &i) : 0;
+  size_t i = probe ? probe->u.len : 0;
+  int found = probe ? (int)probe->inner : a ? flat_find(f->counts, a, hash, &key, &i) : 0;
   if (found < 0) return 0;
   if (remove && !found) return 1;
+  if (i == SIZE_MAX) return -1;
   // The common scalar overwrite changes no ownership, order or depth.
   if (found && !remove && a->values.kind != FLAT_SLOT &&
       a->values.kind == flat_kind(value, 0)) {
@@ -372,11 +389,16 @@ static int flat_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
     cap *= 2;
   }
   if (rehash || keys != a->keys.kind || values != a->values.kind) {
-    Flat *b = flat_rebuild(f->counts, a, cap, keys, values, rehash);
-    if (!b) { free(grown); return 0; }
+    int overflow = 0;
+    Flat *b = flat_rebuild(f->counts, a, cap, keys, values, rehash, &overflow);
+    if (!b) { free(grown); return -overflow; }
+    if (rehash && (i = flat_empty(b, hash)) == SIZE_MAX) {
+      free(b);
+      free(grown);
+      return -1;
+    }
     free(a);
     t->trie.ptr = a = b;
-    if (rehash) i = flat_empty(a, hash);
   }
   if (grown) { free(d); a->depths = grown; }
   if (!found) {
@@ -816,7 +838,7 @@ static MAP_RARE int promote_flat(Frame *f, Flat *a, size_t n, Slot *base) {
 #undef MAP_RARE
 
 static int edit_hashed(Frame *f, Slot root, int consume, uint64_t hash, Slot key,
-                       Slot value, int remove, Slot *out) {
+                       Slot value, int remove, const Slot *probe, Slot *out) {
   if (remove && !tree_size(root)) { *out = retain(f, root); return 1; }
   if (!remove && depth(value) >= SHIKI_VALUE_DEPTH) return -1;
   Table *old = hashed(root) && !root.ptr ? (Table *)root.owner : NULL;
@@ -824,11 +846,23 @@ static int edit_hashed(Frame *f, Slot root, int consume, uint64_t hash, Slot key
   int reuse = old && consume && sole(&root);
   Header *base = a ? flat_base(old) : NULL;
   if (base) reuse = 0;
+  if (remove && a && !reuse) {
+    size_t at;
+    int found = flat_find(f->counts, a, hash, &key, &at);
+    if (found < 0) return 0;
+    if (!found) { *out = retain(f, root); return 1; }
+  }
+  if (a && reuse) {
+    int ok = flat_edit(f, old, hash, key, value, remove, probe);
+    if (!ok) return 0;
+    if (ok > 0) { *out = retain(f, table_root(old)); return 1; }
+    reuse = 0; // Displacement limit. Promote the unchanged table below.
+  }
   Table *t = reuse ? old : new_table(f);
   if (!t) return 0;
   Slot built = {0};
-  if ((a && reuse) || (!hashed(root) && !root.word)) {
-    if (!flat_edit(f, t, hash, key, value, remove)) goto fail;
+  if (!hashed(root) && !root.word) {
+    if (flat_edit(f, t, hash, key, value, remove, NULL) != 1) goto fail;
   } else {
     if (!reuse && old) {
       t->count = old->count;
@@ -877,13 +911,14 @@ static int sole_path(Table *t, uint64_t hash) {
 // needs only ptr and len, so a parser can pass a byte slice without an owner
 // and reuse its hash for a subsequent edit.
 static int find_hashed(Counts *counts, const Slot *root, uint64_t hash, const Slot *key,
-                       int taken, Slot *value, Slot **entry) {
+                       int taken, Slot *value, Slot **entry, size_t *bucket) {
   if (hashed(*root) && !root->ptr) {
     Table *t = (Table *)root->owner;
     Flat *a = flat_of(t);
     size_t at;
     if (a) {
       int found = flat_find(counts, a, hash, key, &at);
+      if (found >= 0 && bucket) *bucket = at;
       if (found != 1) return found;
       *value = flat_read(a->values, at);
       if (taken && value->owner && unique(&t->h) && !flat_base(t))
@@ -912,34 +947,45 @@ static int find_hashed(Counts *counts, const Slot *root, uint64_t hash, const Sl
 // A byte view into source text may pin a large buffer. Only a fresh key
 // needs text_part's retention policy. A hit keeps the original stored key.
 static int upsert_text(Frame *f, Slot root, int consume, uint64_t hash,
-                       Slot view, Slot value, Slot *out) {
+                       Slot view, Slot value, const Slot *probe, Slot *out) {
   if (depth(value) >= SHIKI_VALUE_DEPTH) return -1;
   Slot ignored, *entry = NULL;
-  int found = find_hashed(f->counts, &root, hash, &view, 0, &ignored, &entry);
-  if (found < 0) return 0;
-  if (found) return edit_hashed(f, root, consume, hash, view, value, 0, out);
+  Slot local = {0};
+  if (!probe) {
+    int found = find_hashed(f->counts, &root, hash, &view, 0, &ignored, &entry, &local.u.len);
+    if (found < 0) return 0;
+    local.inner = (U)found;
+    probe = &local;
+  }
+  if (probe->inner) return edit_hashed(f, root, consume, hash, view, value, 0, probe, out);
   Slot owned;
   if (view.owner) {
     if (!text_part(f, view, 0, view.u.len, &owned)) return 0;
   } else if (!copy_text_part(f, view, &owned)) return 0;
-  int ok = edit_hashed(f, root, consume, hash, owned, value, 0, out);
+  int ok = edit_hashed(f, root, consume, hash, owned, value, 0, probe, out);
   release(f, &owned);
   return ok;
 }
 
+static int edit_probed(Frame *f, Slot root, int consume, Slot key, Slot value,
+                       int remove, const Slot *probe, Slot *out) {
+  uint64_t hash;
+  if (probe) hash = (uint64_t)probe->word;
+  else if (!hash_key(f->counts, key, &hash)) return 0;
+  if (!remove && key.kind == TEXT && (key.owner || key.borrowed))
+    return upsert_text(f, root, consume, hash, key, value, probe, out);
+  return edit_hashed(f, root, consume, hash, key, value, remove, probe, out);
+}
+
 static int edit_tree(Frame *f, Slot root, int consume, Slot key, Slot value,
                      int remove, Slot *out) {
-  uint64_t hash;
-  if (!hash_key(f->counts, key, &hash)) return 0;
-  if (!remove && key.kind == TEXT && (text_detached(key) || (!key.owner && key.borrowed)))
-    return upsert_text(f, root, consume, hash, key, value, out);
-  return edit_hashed(f, root, consume, hash, key, value, remove, out);
+  return edit_probed(f, root, consume, key, value, remove, NULL, out);
 }
 
 // `repr` + 64 reads through the record of a Map instead of its tree. With
 // `taken`, the plan writes this key back next: move the value out of the leaf
 // if the source is the only way to reach it (#659).
-static int get_tree(Frame *f, Slot *source, int taken, Slot key, int repr, Slot *out) {
+static int get_probed(Frame *f, Slot *source, int taken, Slot key, int repr, Slot *probe, Slot *out) {
   Slot value = {0}, root = *source, *entry = NULL;
   taken = taken && sole(source);
   if (repr >= 64) {
@@ -948,8 +994,13 @@ static int get_tree(Frame *f, Slot *source, int taken, Slot key, int repr, Slot 
     root = source->owner->fields[0];
   }
   uint64_t hash = 0;
-  if (hashed(root) && !root.ptr && !hash_key(f->counts, key, &hash)) return 0;
-  int found = find_hashed(f->counts, &root, hash, &key, taken, &value, &entry);
+  if ((probe || (hashed(root) && !root.ptr)) && !hash_key(f->counts, key, &hash)) return 0;
+  int found = find_hashed(f->counts, &root, hash, &key, taken, &value, &entry,
+                          probe ? &probe->u.len : NULL);
+  if (probe) {
+    probe->word = (int64_t)hash;
+    probe->inner = found == 1;
+  }
   if (found < 0) return 0;
   if (depth(value) >= SHIKI_VALUE_DEPTH) return -1;
   const char *name = found ? "Some" : "None";
@@ -970,6 +1021,38 @@ static int get_tree(Frame *f, Slot *source, int taken, Slot key, int repr, Slot 
     if (found) h->fields[0] = entry ? vacate(entry) : retain(f, value);
     *out = (Slot){.kind = VARIANT, .word = found, .owner = h,
                   .ptr = h->fields, .u.len = found};
+  }
+  return 1;
+}
+
+static int get_tree(Frame *f, Slot *source, int taken, Slot key, int repr, Slot *out) {
+  return get_probed(f, source, taken, key, repr, NULL, out);
+}
+
+// WgMap and WgSet have a single root field. Reuse the record only when
+// the caller transferred its last reference. The table can still be shared.
+static int edit_collection(Frame *f, Slot map, int consume, Slot key, Slot value,
+                           int op, const Slot *probe, Slot *out) {
+  int reuse = consume && sole(&map) && fixed_slots(&map);
+  Slot root;
+  if (op == 9) value = (Slot){.kind = BOOLEAN, .word = 1};
+  int ok = edit_probed(f, map.owner->fields[0], reuse, key, value, op == 8, probe, &root);
+  if (ok != 1) return ok;
+  Header *h = reuse ? map.owner : allocate_fixed(f, 1);
+  if (!h) { release(f, &root); return 0; }
+  if (reuse) release(f, &h->fields[0]);
+  h->descriptor = map.owner->descriptor;
+  h->tag = map.owner->tag;
+  h->depth = depth(root) + 1;
+  h->len = 1;
+  h->fields[0] = root;
+  *out = reuse ? retain(f, map) :
+      (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .word = map.word, .u.len = 1};
+  if (op == 7) {
+    // WgOk(map) projects the existing record via the result niche.
+    out->inner = RECORD;
+    out->kind = NICHE_OK;
+    out->word = 0;
   }
   return 1;
 }

@@ -14,6 +14,7 @@ mod direct;
 mod early;
 mod flow;
 mod map;
+mod probes;
 mod project;
 mod scalar;
 mod version;
@@ -1139,11 +1140,30 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
         _ => None,
     };
     if is_map(p, root) {
-        // A call would hand the record to a frame of its own, and only the
-        // caller's slot shows whether the entry can move out.
-        return ((name, args.len()) == ("map_get", 2))
-            .then(get)?
-            .map(|k| k + THROUGH_MAP);
+        return Some(match (name, args.len()) {
+            ("map_get", 2) => get()? + THROUGH_MAP,
+            ("map_put", 3) if *root == sig.result => 5,
+            ("map_insert", 3)
+                if matches!(&sig.result, IrTy::Adt(id, args)
+                if matches!(p.adts[id.0].item.name.as_str(), "<prelude>::WgOr" | "std::wasmgc_prelude::WgOr")
+                    && matches!(args.as_slice(), [ty] if ty == root)) =>
+            {
+                7
+            }
+            ("map_remove", 2) if *root == sig.result => 8,
+            _ => return None,
+        });
+    }
+    if matches!(root, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
+        "<prelude>::WgSet" | "std::wasmgc_prelude::WgSet"))
+        && *root == sig.result
+        && args.len() == 2
+    {
+        return match name {
+            "set_insert" => Some(9),
+            "set_remove" => Some(8),
+            _ => None,
+        };
     }
     if !is_tree(p, root) {
         return None;
@@ -1347,6 +1367,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         early::plan(f, plan)
     };
+    let probes = probes::Probes::analyze(p, f, plan, evidence.is_none());
     let facts = Facts {
         f,
         plan,
@@ -1357,7 +1378,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         comparisons: &comparisons,
         routes: &routes,
         handlers: &handlers,
-        scratch: evidence.is_some().then_some(scratch),
+        scratch: (evidence.is_some() || !probes.paired.is_empty()).then_some(scratch),
     };
     // The differentiation adapters and the fused compiler insertion access
     // their parameter Slots outside the Core instructions. They are tiny.
@@ -1737,7 +1758,17 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         .collect()
                 };
                 let kernel = match target {
-                    Callee::Direct(id) => prelude_kernel(p, &p.functions[id.0], plan.values[&d.id]),
+                    Callee::Direct(id) => probes.slices.get(&d.id).copied().or_else(|| {
+                        prelude_kernel(p, &p.functions[id.0], plan.values[&d.id]).map(|op| {
+                            // Low byte is the kernel. Above it, a one-based
+                            // scratch index for a statically paired get/edit.
+                            if probes.paired.contains(&d.id) {
+                                op | ((i64::from(s.map.slot(scratch).0) + 1) << 8)
+                            } else {
+                                op
+                            }
+                        })
+                    }),
                     _ => None,
                 };
                 let spec = s.site(
