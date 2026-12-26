@@ -16,6 +16,16 @@ pub fn sized(t: Ty) -> Bool {
   match t { Ty.TyNamed("Vector", a) => a.len() == 2, Ty.TyNamed("Matrix", a) => a.len() == 3, _ => false }
 }
 
+// ADR 0107: user-defined `Vector` / `Matrix` types take precedence over the
+// built-in sized containers across checking, shape collection, and lowering.
+pub fn is_sized(g: resolve.Globals, t: Ty) -> Bool {
+  match t {
+    Ty.TyNamed("Vector", a) if a.len() == 2 => !g.records.contains_key("Vector") && !g.enums.contains_key("Vector"),
+    Ty.TyNamed("Matrix", a) if a.len() == 3 => !g.records.contains_key("Matrix") && !g.enums.contains_key("Matrix"),
+    _ => false,
+  }
+}
+
 pub fn constructor(text: String) -> String {
   match text.split_once("].") { Some((_, member)) => member, None => "from_array" }
 }
@@ -84,6 +94,15 @@ pub fn row(t: Ty) -> Ty {
 }
 
 pub fn container(t: Ty) -> Bool { match t { Ty.TyArray(_) => true, _ => sized(t) } }
+
+pub fn is_container(g: resolve.Globals, t: Ty) -> Bool { match t { Ty.TyArray(_) => true, _ => is_sized(g, t) } }
+
+pub fn method_for(g: resolve.Globals, t: Ty, name: String) -> Option[Ty] {
+  if sized(t) && !is_sized(g, t) {
+    return None
+  }
+  method(t, name)
+}
 
 pub fn method(t: Ty, name: String) -> Option[Ty] {
   if sized(t) {

@@ -3,7 +3,7 @@
 //!   `SHK-T016`, `SHK-H001`, `SHK-N003`)
 //! - Two-stage package-wide `requires_stage2` detection (single-file `const N`,
 //!   imports, macro expansion, import cache persistence)
-//! - Routing `requires_stage2` `shiki run` and `shiki test` through `execute_core`
+//! - Routing `requires_stage2` `shiki run` through Core and tests through the native dispatcher
 //! - Fail-closed conflict & routing guarantees (`requires_stage2 && requires_host`,
 //!   `--pipeline legacy`, `--policy`, trace, `--timeout-ms`, host-only `test`
 //!   options before running any test, unmigrated subcommands `lint`/`doc`/
@@ -252,14 +252,14 @@ fn differential_five_diagnostics_match_stage0_and_stage2() {
 }
 
 #[test]
-fn requires_stage2_run_and_test_execute_via_execute_core() {
+fn requires_stage2_run_and_test_execute_without_stage0() {
     let Some(stage) = stage2_bin() else {
         eprintln!("skipping Stage 2 execute_core test (no Stage 2 binary)");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Single-file `requires_stage2` `shiki run` -> executes via execute_core.
+    // 1. Single-file `requires_stage2` `shiki run` -> executes via Stage 2.
     fs::write(dir.path().join("main.shiki"), DYN_GENERIC_RUN).unwrap();
     let out = run_stage2(dir.path(), &stage, &["run", "main.shiki"]);
     assert!(
@@ -286,7 +286,7 @@ fn requires_stage2_run_and_test_execute_via_execute_core() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n", "{pass}");
     }
 
-    // 3. `shiki test` on `requires_stage2` package runs via execute_core (passing + failing).
+    // 3. `shiki test` on `requires_stage2` package uses the dispatcher (passing + failing).
     fs::write(
         dir.path().join("test_ok.shiki"),
         "import dynlib\n@test\nfn check_dyn() { assert dynlib.compute(35) == 42 }\n",
@@ -491,21 +491,9 @@ fn requires_stage2_test_host_only_options_stop_before_running_any_test() {
     .unwrap();
 
     let cases: &[(&[&str], &str)] = &[
-        (&["test", "--junit", "report.xml", "suite.shiki"], "--junit"),
         (
             &["test", "--coverage-lcov", "cov.info", "suite.shiki"],
             "--coverage-lcov",
-        ),
-        (&["test", "-u", "suite.shiki"], "-u"),
-        (
-            &["test", "--update-snapshots", "suite.shiki"],
-            "--update-snapshots",
-        ),
-        (&["test", "--failed", "suite.shiki"], "--failed"),
-        (&["test", "--no-capture", "suite.shiki"], "--no-capture"),
-        (
-            &["test", "--timeout-ms", "1000", "suite.shiki"],
-            "--timeout-ms",
         ),
         (&["test", "--target", "jit", "suite.shiki"], "--target jit"),
     ];
@@ -526,9 +514,7 @@ fn requires_stage2_test_host_only_options_stop_before_running_any_test() {
     assert!(!dir.path().join("report.xml").exists());
     assert!(!dir.path().join("cov.info").exists());
 
-    // Host-only `@before_each`, `@after_each`, and `@test(...)` attributes paired
-    // directly with unspecialized `dyn Generic[Int]` in the SAME file must NEVER
-    // escape preflight.
+    // Fixtures now execute, while ignored cases are listed and skipped.
     let dyn_prefix = "trait Show[T] { fn show(self: Self) -> T }\nstruct Boxed { n: Int }\nimpl Show[Int] for Boxed { fn show(self: Self) -> Int { self.n } }\nfn use_dyn(s: dyn Show[Int]) -> Int { s.show() }\n";
     let attr_cases: &[(&str, &str, &str)] = &[
         (
@@ -550,16 +536,18 @@ fn requires_stage2_test_host_only_options_stop_before_running_any_test() {
     for (file, body, expected_attr) in attr_cases {
         fs::write(dir.path().join(file), format!("{dyn_prefix}{body}")).unwrap();
         let out = run_stage2(dir.path(), &stage, &["test", file]);
-        assert!(!out.status.success(), "{file} must fail");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !stderr.contains("SHK-R003"),
-            "{file}: test ran before preflight stopped it: {stderr}"
-        );
-        assert!(
-            stderr.contains("SHK-B001") && stderr.contains(expected_attr),
-            "{file}: expected SHK-B001 naming {expected_attr}, got: {stderr}"
-        );
+        if *expected_attr == "@test(...)" {
+            assert!(
+                out.status.success() && stderr.contains("1 skipped"),
+                "{stderr}"
+            );
+        } else {
+            assert!(
+                !out.status.success() && stderr.contains("SHK-R003"),
+                "{stderr}"
+            );
+        }
     }
 }
 
@@ -897,7 +885,7 @@ fn sibling_tests_dir_and_transitive_path_deps_trigger_requires_stage2() {
     .unwrap();
 
     // `shiki test .` runs BOTH the library test (strictly once, ADR 0131!) and
-    // the sibling `tests/` integration test via execute_core.
+    // the sibling `tests/` integration test via Stage 2.
     let ok = run_stage2(&pkg_tests, &stage, &["test", "--format=json", "."]);
     assert!(
         ok.status.success(),
@@ -933,15 +921,10 @@ fn sibling_tests_dir_and_transitive_path_deps_trigger_requires_stage2() {
         "from_tests_dir must execute strictly once: {names:?}"
     );
 
-    // `shiki test --junit` must stop BEFORE running any test!
-    let refused = run_stage2(&pkg_tests, &stage, &["test", "--junit", "out.xml", "."]);
-    assert!(!refused.status.success());
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(
-        stderr.contains("SHK-B001") && stderr.contains("--junit"),
-        "expected SHK-B001 naming --junit for Stage 2 in tests/, got: {stderr}"
-    );
-    assert!(!pkg_tests.join("out.xml").exists());
+    let junit = run_stage2(&pkg_tests, &stage, &["test", "--junit", "out.xml", "."]);
+    assert!(junit.status.success(), "{junit:?}");
+    let xml = fs::read_to_string(pkg_tests.join("out.xml")).unwrap();
+    assert!(xml.contains("lib_unit_test") && xml.contains("from_tests_dir"));
 
     // `shiki check --policy` (or `--pipeline legacy`) must detect Stage 2 in tests/!
     let policy = pkg_tests.join("policy.json");
@@ -1547,20 +1530,19 @@ fn ordinary_run_and_build_ignore_sibling_tests_stage2_and_keep_src_tests_module(
     let test_ok = run_stage2(&app, &stage, &["test", "--format=json", "."]);
     assert!(
         test_ok.status.success(),
-        "shiki test . should run tests/s2.shiki via execute_core: {}",
+        "shiki test . should run tests/s2.shiki via Stage 2: {}",
         String::from_utf8_lossy(&test_ok.stderr)
     );
     let report = parse_first_json(&String::from_utf8_lossy(&test_ok.stderr));
     assert_eq!(report["passed"], 1, "{report}");
 
     let junit = run_stage2(&app, &stage, &["test", "--junit", "report.xml", "."]);
-    assert!(!junit.status.success());
-    let stderr = String::from_utf8_lossy(&junit.stderr);
+    assert!(junit.status.success(), "{junit:?}");
     assert!(
-        stderr.contains("SHK-B001") && stderr.contains("--junit"),
-        "shiki test --junit . must refuse sibling tests/ Stage 2: {stderr}"
+        fs::read_to_string(app.join("report.xml"))
+            .unwrap()
+            .contains("s2_only_in_tests")
     );
-    assert!(!app.join("report.xml").exists());
 
     let policy = app.join("policy.json");
     fs::write(&policy, r#"{"schemaVersion":1,"allow":[]}"#).unwrap();

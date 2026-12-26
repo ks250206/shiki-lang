@@ -97,6 +97,8 @@ fn ty_at(cx: Context, file: Int, s: Span) -> Option[Ty] {
 fn may_borrow(g: Globals, t: Ty, seen: Set[String]) -> Bool {
   match t {
     Ty.TyUnit | Ty.TyNever | Ty.TyInt | Ty.TyFixed(_) | Ty.TyNarrow(_) | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyString | Ty.TyEnumSet(_) | Ty.TyNat(_) | Ty.TyDim(_) | Ty.TyOther(_) => false,
+    // The value of a `const N: Nat` parameter is a plain Int.
+    Ty.TyParam(p) if p.starts_with("$") => false,
     Ty.TySlice(_) | Ty.TyStrView | Ty.TyIter(_) | Ty.TyFn(_, _, _) | Ty.TyParam(_) | Ty.TyVar(_) | Ty.TyDyn(_) | Ty.TyProj(_, _) => true,
     // A shared cell keeps what it holds alive, so only that can borrow.
     Ty.TyCell(a) | Ty.TyArray(a) | Ty.TySet(a) | Ty.TyDeque(a) | Ty.TyHeap(a) | Ty.TyOption(a) | Ty.TyEnumMap(_, a) => may_borrow(g, a, seen),
@@ -105,7 +107,7 @@ fn may_borrow(g: Globals, t: Ty, seen: Set[String]) -> Bool {
       if units.dim(t) != "" || units.is_complex(t) || tensor.is_tensor(t) {
         return false
       }
-      if tensor.sized(t) {
+      if tensor.is_sized(g, t) {
         return args.first().is_some_and(fn(a: Ty) { may_borrow(g, a, seen) })
       }
       if args.iter().any(fn(a: Ty) { may_borrow(g, a, seen) }) {

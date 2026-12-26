@@ -452,15 +452,30 @@ impl Vm<'_> {
         {
             let server = self.expr(&args[0], env)?;
             let stop = crate::host::server_stop(&server);
+            let max_handlers = crate::host::server_max_handlers(&server);
             let task = self.prepare(&args[1], env)?;
             // A width-one cancellation scope is shared by all nested workers.
             // Unlike Task.select it does not consume an extra worker.
             let depth = self.depth;
             let measures = self.measures.len();
+            let saved_limit = self.control.task_limit;
+            // A binary tree of `avail` leaves has depth ceil(log2(avail)),
+            // requiring avail.next_power_of_two() * outer_product budget so
+            // non-power-of-two lane counts (e.g., 37 or 40) keep every lane
+            // without altering power-of-two defaults like 32.
+            let outer_product = self
+                .control
+                .groups
+                .iter()
+                .fold(1usize, |p, s| p.saturating_mul(s.width));
+            let avail = (max_handlers / outer_product).max(1);
+            let tree_budget = avail.next_power_of_two().saturating_mul(outer_product);
+            self.control.task_limit = self.control.effective_task_limit().max(tree_budget);
             let scope = crate::host::Scope::new(stop.clone(), 1);
             self.control.groups.push(scope.clone());
             let result = self.start(task);
             self.control.groups.pop();
+            self.control.task_limit = saved_limit;
             if result.is_ok() {
                 scope.leave();
             }

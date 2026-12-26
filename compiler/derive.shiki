@@ -131,7 +131,7 @@ pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: 
       for f in fields { if f.default_value == None { all = false } }
       if interface.text != "Display" && !(interface.text == "Default" && all) {
         for g in params {
-          if !g.constant { bounds = bounds.push(ast.WhereBound { param: g.name, bound: plain(interface) }) }
+          if !g.constant { bounds = bounds.push(ast.WhereBound { param: g.name, bound: plain(interface), inherited: false }) }
         }
       }
       if interface.text == "Ord" || interface.text == "Default" {
@@ -174,13 +174,13 @@ pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: 
         }
         let signature = Prototype { attributes: [], no_alloc: false,
           name: named(if order { "cmp" } else { "default" }, s), generics: params, params: inputs,
-          result: Some(result), effect_row: ast.Effects { labels: [], tail: None }, bounds, asynchronous: false,
+          result: Some(result), effect_row: ast.no_effects(), bounds, asynchronous: false,
         }
         methods = methods.push(Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility: ast.Visibility.Private, attributes: [], preconditions: [], postconditions: [], measure: None, body: arena.len() - 1 })
       } else if !["Eq", "Hash", "Display"].contains(interface.text) {
         return Err(lexer.Diagnostic { code: "SHK-T007", start: s.start, end: s.end, message: "cannot derive '" + interface.text + "'; @derive supports Eq, Hash, Ord, Default, Display" })
       }
-      impls = impls.push(ast.Impl { associated: [], target: receiver, interface: Some(plain(interface)), generics: params, bounds, methods, derived: true })
+      impls = impls.push(ast.Impl { associated: [], target: receiver, interface: Some(plain(interface)), generics: params, bounds, methods, derived: true, inherited: [] })
     }
   }
   Ok(Generated { arena, impls })
@@ -223,7 +223,7 @@ pub struct Wrapper { pub constructor: Function, pub getter: ast.Impl, pub arena:
 fn unary(key: Name, input: TypeExpr, output: TypeExpr, body: Int, visibility: ast.Visibility) -> Function {
   let signature = Prototype { attributes: [], no_alloc: false,
     name: key, generics: [], bounds: [], params: [arg(key.span, "self", input)], result: Some(output),
-    effect_row: ast.Effects { labels: [], tail: None }, asynchronous: false,
+    effect_row: ast.no_effects(), asynchronous: false,
   }
   Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body }
 }
@@ -253,7 +253,7 @@ pub fn wrapper(previous: Array[Expr], key: Name, base: TypeExpr, predicate: Opti
   arena = arena.push(variable(s, "self"))
   arena = arena.push(value(s, ExprKind.Field(named("@inner", s)), [arena.len() - 1]))
   let get = unary(named("value", s), receiver, base, arena.len() - 1, visibility)
-  let getter = ast.Impl { associated: [], bounds: [], generics: [], target: receiver, interface: None, methods: [get], derived: false }
+  let getter = ast.Impl { associated: [], bounds: [], generics: [], target: receiver, interface: None, methods: [get], derived: false, inherited: [] }
   Wrapper { constructor, getter, arena }
 }
 
@@ -265,7 +265,7 @@ pub fn checked_record(previous: Array[Expr], key: Name, generics: Array[ast.Type
   let mut bounds: Array[ast.WhereBound] = []
   for g in generics {
     args = args.push(plain(g.name))
-    for bound in g.bounds { bounds = bounds.push(ast.WhereBound { param: g.name, bound }) }
+    for bound in g.bounds { bounds = bounds.push(ast.WhereBound { param: g.name, bound, inherited: false }) }
   }
   let receiver = TypeExpr { span: s, kind: TypeKind.Named(key, args) }
   let result = TypeExpr { span: s, kind: TypeKind.Named(named("Result", s), [receiver, plain(named("String", s))]) }
@@ -285,7 +285,7 @@ pub fn checked_record(previous: Array[Expr], key: Name, generics: Array[ast.Type
   arena = arena.push(value(s, ExprKind.If, [predicate, record + 1, record + 3]))
   let signature = Prototype { attributes: [], no_alloc: false,
     name: named(key.text + "@try_from", s), generics, bounds, params: inputs, result: Some(result),
-    effect_row: ast.Effects { labels: [], tail: None }, asynchronous: false,
+    effect_row: ast.no_effects(), asynchronous: false,
   }
   let constructor = Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body: arena.len() - 1 }
   Checked { constructor, arena }

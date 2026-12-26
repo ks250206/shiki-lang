@@ -1197,6 +1197,7 @@ pub(super) fn lower_hir(
             traits: traits.traits.iter().map(|t| t.item.clone()).collect(),
             adts: adts.into_inner().adts,
             operations: operations.into_inner(),
+            groups: vec![],
         },
         traits,
         deferred,

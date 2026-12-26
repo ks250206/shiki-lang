@@ -37,7 +37,33 @@ pub struct ModuleInfoEntry {
     pub types: Vec<String>,
     pub values: Vec<String>,
     pub macros: Vec<String>,
+    /// Effect groups are expanded (ADR 0398), so a group of `Network` lists
+    /// `Network`.
     pub declared_effects: Vec<String>,
+    /// Declared effects `module::Name` that the request has no module for.
+    /// Each may be an effect group of another package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_effects: Vec<String>,
+    /// Declared effects `module::Name` that no module of the request explains,
+    /// such as a group that names itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_effects: Vec<String>,
+    /// The public effects that are no group. Whoever performs one handles it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ordinary_effects: Vec<String>,
+    /// The public effect groups, and the exports that may be one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effect_groups: Vec<ModuleInfoEffectGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModuleInfoEffectGroup {
+    pub name: String,
+    pub effects: Vec<String>,
+    pub foreign_effects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_effects: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +85,7 @@ pub struct ModuleInfoResponse {
     pub error: Option<ModuleInfoError>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceLoc {
     pub file: usize,
@@ -135,6 +161,37 @@ pub struct AnalysisReferenceGroup {
     pub references: Vec<SourceLoc>,
 }
 
+/// Optional worker data. All spans use the same original bytes as the
+/// public type and reference tables. Dependency tokens follow request order after the entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorData {
+    pub tokens: Vec<(usize, usize, String)>,
+    #[serde(default)]
+    pub dependencies: Vec<Vec<(usize, usize, String)>>,
+    pub facts: Vec<EditorFact>,
+    #[serde(default, rename = "defaultStructs")]
+    pub default_structs: Vec<DefaultStruct>,
+}
+
+/// A checked record literal with a bare spread. Field names refer to the
+/// nominal record declaration, independently of local shorthand bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultStruct {
+    pub span: SourceLoc,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub supplied: Vec<String>,
+    pub required: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorFact {
+    pub kind: String,
+    pub span: SourceLoc,
+    pub parent: SourceLoc,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AnalysisResponse {
@@ -146,6 +203,8 @@ pub struct AnalysisResponse {
     pub symbols: Vec<AnalysisSymbol>,
     pub types: Vec<AnalysisType>,
     pub references: Vec<AnalysisReferenceGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorData>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,14 +322,26 @@ fn invoke_query(command: &str, input: Vec<String>) -> Result<String, QueryError>
     Err(QueryError::Unavailable)
 }
 
-fn build_module_info_input(modules: &[(&str, &str)]) -> Result<Vec<String>, QueryError> {
+/// The path of a request pair that names a dependency (`query.shiki`). A
+/// Stage 2 that does not know it answers with one module too many, which
+/// `validate_module_info_response` refuses.
+const DEPENDENCY: &str = "\0dependency";
+
+fn build_module_info_input(
+    modules: &[(&str, &str)],
+    dependencies: &[&str],
+) -> Result<Vec<String>, QueryError> {
     if modules.is_empty() {
         return Err(QueryError::Transport(
             "module-info request requires at least one module".into(),
         ));
     }
-    let mut input = Vec::with_capacity(1 + modules.len() * 2);
+    let mut input = Vec::with_capacity(1 + (modules.len() + dependencies.len()) * 2);
     input.push(QUERY_SCHEMA_VERSION.to_string());
+    for name in dependencies {
+        input.push(DEPENDENCY.to_owned());
+        input.push((*name).to_owned());
+    }
     for (path, source) in modules {
         input.push((*path).to_owned());
         input.push((*source).to_owned());
@@ -396,6 +467,15 @@ pub fn parse_analysis_response(
 ) -> Result<AnalysisResponse, QueryError> {
     let response: AnalysisResponse = serde_json::from_str(raw)
         .map_err(|e| QueryError::Transport(format!("invalid analysis JSON response: {e}")))?;
+    validate_analysis_response(response, expected_doc_version, expected_graph_gen)
+}
+
+/// The worker envelope and the single-shot CLI share the same invariants.
+pub fn validate_analysis_response(
+    response: AnalysisResponse,
+    expected_doc_version: i64,
+    expected_graph_gen: i64,
+) -> Result<AnalysisResponse, QueryError> {
     if response.schema_version != QUERY_SCHEMA_VERSION {
         return Err(QueryError::Transport(format!(
             "unsupported analysis schemaVersion {} (expected {QUERY_SCHEMA_VERSION})",
@@ -440,8 +520,13 @@ pub fn parse_analysis_response(
 }
 
 /// Stage 1 versioned non-executing `module-info` query via the active Stage 2 backend.
-pub fn query_module_info(modules: &[(&str, &str)]) -> Result<ModuleInfoResponse, QueryError> {
-    let input = build_module_info_input(modules)?;
+/// `dependencies` are the names of the manifest's dependencies, which an
+/// import means even where a module of the request has the same name.
+pub fn query_module_info(
+    modules: &[(&str, &str)],
+    dependencies: &[&str],
+) -> Result<ModuleInfoResponse, QueryError> {
+    let input = build_module_info_input(modules, dependencies)?;
     let requested_paths: Vec<&str> = modules.iter().map(|(p, _)| *p).collect();
     let raw = invoke_query("module-info", input)?;
     parse_module_info_response_for(&raw, &requested_paths)
@@ -451,8 +536,9 @@ pub fn query_module_info(modules: &[(&str, &str)]) -> Result<ModuleInfoResponse,
 pub fn query_module_info_with_binary(
     binary: &Path,
     modules: &[(&str, &str)],
+    dependencies: &[&str],
 ) -> Result<ModuleInfoResponse, QueryError> {
-    let input = build_module_info_input(modules)?;
+    let input = build_module_info_input(modules, dependencies)?;
     let requested_paths: Vec<&str> = modules.iter().map(|(p, _)| *p).collect();
     let raw = invoke_subprocess(binary, "module-info", &input)?;
     parse_module_info_response_for(&raw, &requested_paths)

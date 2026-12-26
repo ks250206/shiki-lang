@@ -110,8 +110,43 @@ pub struct Alias { pub generics: Array[String], pub target: TypeExpr, pub home: 
 // A built-in method: the receiver pattern and the signature.
 pub struct Builtin { pub receiver: Ty, pub signature: Ty }
 
+// ADR 0393. A trait impl by its module and its place among the impls there.
+pub struct ImplId { pub home: Int, pub index: Int }
+
+// What an impl declares: the trait with its type arguments and the pattern of
+// its receiver, over the type parameters `generics`. The receiver of a blanket
+// impl is one of them.
+pub struct ImplInfo {
+  pub id: ImplId,
+  pub source: ast.Impl,
+  pub interface: String,
+  pub arguments: Array[Ty],
+  pub receiver: Ty,
+  pub generics: Array[String],
+  pub blanket: Bool,
+}
+
+// An impl that applies to a type, with a type for each of its parameters. The
+// choice is open while an inference variable could still exclude the impl.
+pub struct Choice { pub info: ImplInfo, pub values: Array[Ty], pub open: Bool }
+
+// The implementation that a call or a static use of a trait means: the impl
+// with a type for each of its parameters, or no impl where a bound of a type
+// parameter provides the trait. Core instantiates the types and, without an
+// impl, selects one for the closed receiver (ADR 0393).
+pub struct Selection {
+  pub id: Option[ImplId],
+  pub interface: String,
+  pub arguments: Array[Ty],
+  pub receiver: Ty,
+  pub values: Array[Ty],
+}
+
 pub struct Globals {
   pub modules: Array[Module],
+  // Every trait impl, by `pair` of the constructor of its receiver (`*` for a
+  // blanket impl) and the full name of its trait. See `choices`.
+  pub impls: Map[String, Array[ImplInfo]],
   pub has_traits: Bool,
   pub has_impls: Bool,
   // The tables below answer from one pass over the declarations what each
@@ -135,6 +170,11 @@ pub struct Globals {
   pub instances: Map[String, Array[ast.Impl]],
   // The effect operations of each module. See `operation`.
   pub operations: Map[String, ast.Prototype],
+  // The effect groups and generic effects of each module. See `group`.
+  pub groups: Map[String, ast.EffectGroup],
+  // The labels that each effect group stands for, in terms of its own type
+  // parameters. `settle_group` fills it once, dependencies first.
+  pub expansions: Map[String, Array[String]],
   pub functions: Map[String, FnSig],
   pub records: Map[String, Record],
   pub enums: Map[String, EnumInfo],
@@ -148,6 +188,8 @@ pub struct Globals {
   pub consts: Map[String, Ty],
   // The count of type parameters of every declared struct, enum and alias.
   pub parameters: Map[String, Array[String]],
+  // The aliases whose targets `lower` is inside.
+  pub expanding: Array[String],
 }
 
 // ------------------------------------------------------------- loading
@@ -251,6 +293,7 @@ fn declared_names(p: Program) -> Array[Name] {
   }
   for c in p.consts { out = out.push(c.name) }
   for op in p.operations { out = out.push(op.name) }
+  for e in p.groups { out = out.push(e.name) }
   out
 }
 
@@ -434,6 +477,144 @@ fn imports_effect(l: Loader, aliases: Map[String, String], selected: Map[String,
   imported(l, aliases, selected, text).is_some_and(fn(found: (Module, String)) { found.0.program.effect_visibility.contains_key(found.1) })
 }
 
+// ADR 0398. The effect group or generic effect that `text` names.
+fn group_named(l: Loader, program: Program, aliases: Map[String, String], selected: Map[String, String], text: String) -> Option[ast.EffectGroup] {
+  let declares = fn(p: Program, raw: String) {
+    let mut found: Option[ast.EffectGroup] = None
+    for e in p.groups { if e.name.text == raw { found = Some(e) } }
+    found
+  }
+  match imported(l, aliases, selected, text) {
+    Some((home, raw)) => declares(home.program, raw),
+    None => declares(program, text),
+  }
+}
+
+// The type that an expression in brackets spells, as in `Store[Array[Int]]`.
+fn spelled_type(arena: Array[ast.Expr], id: Int, inner: Bool) -> Option[TypeExpr] {
+  let e = arena[id]
+  let typed = fn(n: Name) { n.text.split("::").last().unwrap().chars().first().is_some_and(fn(c: Char) { c.is_uppercase() }) }
+  match e.kind {
+    Syntax.Annotation(t) => Some(t),
+    Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(v))) if inner => Some(TypeExpr { span: e.span, kind: TypeKind.Const(Name { text: v.to_string(), span: e.span }) }),
+    Syntax.Expr(ExprKind.Var(n)) if typed(n) => Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, []) }),
+    Syntax.Expr(ExprKind.Index) => match arena[e.children[0]].kind {
+      Syntax.Expr(ExprKind.Var(n)) if typed(n) => match spelled_types(arena, e.children[1], true) {
+        Ok(args) => Some(TypeExpr { span: e.span, kind: TypeKind.Named(n, args) }),
+        Err(_) => None,
+      },
+      _ => None,
+    },
+    Syntax.Expr(ExprKind.Tuple) if e.children.len() > 1 => {
+      let mut items: Array[TypeExpr] = []
+      for c in e.children { items = items.push(spelled_type(arena, c, false)?) }
+      Some(TypeExpr { span: e.span, kind: TypeKind.Tuple(items) })
+    },
+    _ => None,
+  }
+}
+
+// The types of a bracket, or the first expression that spells none.
+fn spelled_types(arena: Array[ast.Expr], id: Int, inner: Bool) -> Result[Array[TypeExpr], Int] {
+  let items = match arena[id].kind {
+    Syntax.Expr(ExprKind.Call(n)) if n.text == "@type_arguments" => arena[id].children,
+    _ => [id],
+  }
+  let mut out: Array[TypeExpr] = []
+  for c in items { out = out.push(match spelled_type(arena, c, inner) { Some(t) => t, None => return Err(c) }) }
+  Ok(out)
+}
+
+fn suggestion(word: String, known: Array[String]) -> String {
+  match suggest.closest(word, known) { Some(c) => "; did you mean '" + c + "'?", None => "" }
+}
+
+// `Store[Int].get()` performs `Store.get`, `Store[Int].handle(body, clauses)`
+// handles the effect, and `Ask[Int]()` performs a generic operation. Their
+// first children are the written type arguments, for a handler after the
+// effect itself.
+fn group_use(l: Loader, file: Int, program: Program, aliases: Map[String, String], selected: Map[String, String], arena: Array[ast.Expr], index: Int) -> Result[Option[Array[ast.Expr]], Problem] {
+  let node = arena[index]
+  let c = node.children
+  let (callee, method) = match node.kind {
+    Syntax.Expr(ExprKind.Call(n)) => (n, false),
+    Syntax.Expr(ExprKind.Perform(n)) => (n, false),
+    Syntax.Expr(ExprKind.Method(n)) => (n, true),
+    Syntax.Expr(ExprKind.Handle(n)) => (n, true),
+    _ => return Ok(None),
+  }
+  let receiver = if method { arena[c[0]] } else { node }
+  let (owner, bracket) = if !method {
+    (Name { text: callee.text.split_once(".").unwrap_or((callee.text, "")).0, ..callee }, None)
+  } else {
+    match receiver.kind {
+      Syntax.Expr(ExprKind.Var(n)) => (n, None),
+      Syntax.Expr(ExprKind.Index) => match arena[receiver.children[0]].kind {
+        Syntax.Expr(ExprKind.Var(n)) => (n, Some(receiver.children[1])),
+        _ => return Ok(None),
+      },
+      _ => return Ok(None),
+    }
+  }
+  let found = match group_named(l, program, aliases, selected, owner.text) { Some(e) => e, None => return Ok(None) }
+  let shown = owner.text.replace("::", ".")
+  let site = at(file, callee.span)
+  if found.alias.is_some() {
+    return Err(problem("SHK-E001", site, "effect group '" + shown + "' only names other effects; perform or handle one of them"))
+  }
+  let mut out = arena
+  let mut written: Array[Int] = []
+  if let Some(id) = bracket {
+    let args = match spelled_types(arena, id, false) {
+      Ok(args) => args,
+      Err(bad) => return Err(problem("SHK-T002", at(file, arena[bad].span), "expected a type argument of effect '" + shown + "'")),
+    }
+    for t in args {
+      written = written.push(out.len())
+      out = out.push(ast.Expr { span: t.span, kind: Syntax.Annotation(t), children: [] })
+    }
+  }
+  let rest = if method { c[1..<c.len()] } else { c }
+  let member = if method { callee.text } else { callee.text.split_once(".").unwrap_or(("", "")).1 }
+  if member == "handle" && method {
+    let mut rest = rest
+    if !found.single && rest.len() == 2 {
+      // `{ get }` and `{}` are blocks to the parser.
+      let block = out[rest[1]]
+      let keys = match block.kind {
+        Syntax.Expr(ExprKind.Block) if block.children.is_empty() => Some([]),
+        Syntax.Expr(ExprKind.Block) if block.children.len() == 1 => match out[block.children[0]].kind {
+          Syntax.Expr(ExprKind.Var(n)) => Some([n.text]),
+          _ => None,
+        },
+        _ => None,
+      }
+      if let Some(keys) = keys { out[rest[1]] = ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, [], Name { text: ast.CLAUSES, span: block.span }, keys)), ..block } }
+    }
+    let effect = out.len()
+    out = out.push(ast.Expr { span: owner.span, kind: Syntax.Expr(ExprKind.Var(owner)), children: [] })
+    out[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Handle(callee)), children: [effect].concat(written).concat(rest), ..node }
+    return Ok(Some(out))
+  }
+  let known: Array[String] = found.members.iter().map(fn(p: ast.Prototype) { p.name.text }).collect()
+  let name = if found.single {
+    if !member.is_empty() {
+      return Err(problem("SHK-E001", site, "effect '" + shown + "' is one operation; perform it as " + shown + "[...](...)"))
+    }
+    owner
+  } else {
+    if member.is_empty() {
+      return Err(problem("SHK-E001", site, "effect '" + shown + "' has several operations; perform one of them: " + known.iter().map(fn(k: String) { shown + "." + k }).collect().join(", ")))
+    }
+    if !known.contains(member) {
+      return Err(problem("SHK-E001", site, "effect '" + shown + "' has no operation '" + member + "'" + suggestion(member, known)))
+    }
+    Name { text: owner.text + "." + member, span: Span { start: owner.span.start, end: callee.span.end } }
+  }
+  out[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Perform(name)), children: written.concat(rest), ..node }
+  Ok(Some(out))
+}
+
 // `geo.Pt` when module `geo` (or a `pub import` target) declares a positional
 // or unit struct (`struct Pt(Int, Int)` or `struct U`): matches `link::Scope::positional`.
 fn imports_static_trait(l: Loader, aliases: Map[String, String], selected: Map[String, String], text: String) -> Bool {
@@ -458,10 +639,10 @@ fn module_has_static_trait(l: Loader, md: Module, raw: String, visited: Set[Stri
       }
     }
     for parent in tr.supers {
-      if module_has_static_trait(l, md, parent.text, seen) {
+      if module_has_static_trait(l, md, head(parent), seen) {
         return true
       }
-      if let Some((owner, name)) = imported(l, md.aliases, md.selected, parent.text) {
+      if let Some((owner, name)) = imported(l, md.aliases, md.selected, head(parent)) {
         if module_has_static_trait(l, owner, name, seen) {
           return true
         }
@@ -494,14 +675,14 @@ fn add_imported_witnesses(l: Loader, program: Program, aliases: Map[String, Stri
       if m.params.is_empty() || m.params[0].name.text != "self" { local_statics = local_statics.insert(tr.name.text) }
     }
     for parent in tr.supers {
-      if imports_static_trait(l, aliases, selected, parent.text) { local_statics = local_statics.insert(tr.name.text) }
+      if imports_static_trait(l, aliases, selected, head(parent)) { local_statics = local_statics.insert(tr.name.text) }
     }
   }
   loop {
     let before = local_statics.len()
     for tr in program.traits {
       for parent in tr.supers {
-        if local_statics.contains(parent.text) { local_statics = local_statics.insert(tr.name.text) }
+        if local_statics.contains(head(parent)) { local_statics = local_statics.insert(tr.name.text) }
       }
     }
     if local_statics.len() == before { break }
@@ -598,6 +779,10 @@ pub fn import_site(program: Program, input: lexer.Lexed) -> Int {
 // The order in which `load` numbers the modules that the entry reaches, and
 // their trees for `load_with`.
 pub fn order(sources: Array[(String, String)]) -> (Array[Int], Map[String, Program]) {
+  order_with(sources, Map.new())
+}
+
+pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]) -> (Array[Int], Map[String, Program]) {
   let mut trees: Map[String, Program] = Map.new()
   let mut index: Map[String, Int] = Map.new()
   let edges = if sources.is_empty() { Map.new() } else { parse_edges(sources[0].0) }
@@ -619,7 +804,8 @@ pub fn order(sources: Array[(String, String)]) -> (Array[Int], Map[String, Progr
     let from_pkg = packages.get(path).unwrap_or("")
     let mut next: Array[String] = []
     // A module that does not parse is where `load` stops.
-    if let Ok(tree) = parser.parse_syntax(source) {
+    let parsed = match cached.get(path) { Some(tree) => Ok(tree), None => parser.parse_syntax(source) }
+    if let Ok(tree) = parsed {
       trees = trees.insert(path, tree)
       for imp in tree.imports {
         if let Some(target) = resolve_target(edges, by_pkg, from_pkg, imp.path) {
@@ -819,6 +1005,11 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
       }
       continue
     }
+    if let Some(next) = group_use(l, file, program, aliases, selected, arena, index)? {
+      if let Syntax.Expr(ExprKind.Handle(_)) = next[index].kind { type_position_nodes = type_position_nodes.insert(next[index].children[0]) }
+      arena = next
+      continue
+    }
     // `Ask(1)`, `a.Ask(1)` and `Ask.handle(...)` of an imported effect.
     let performed = match node.kind {
       Syntax.Expr(ExprKind.Call(n)) if imports_effect(l, aliases, selected, n.text) => Some((ExprKind.Perform(n), false)),
@@ -1011,7 +1202,10 @@ fn linked(l: Loader, file: Int, n: Name, kind: String) -> Result[Unit, Problem] 
 fn linked_row(l: Loader, file: Int, row: ast.Effects) -> Result[Unit, Problem] {
   let m = module_at(l, file)
   let mut seen: Set[String] = Set.new()
-  for n in row.labels {
+  for i in 0..<row.labels.len() {
+    let n = row.labels[i]
+    let args = ast.label_arguments(row, i)
+    for t in args { linked_type(l, file, t)? }
     let mut key = n.text
     if !parser.builtin_effect(n.text) && !m.program.effect_visibility.contains_key(n.text) {
       if n.text.contains("::") { linked(l, file, n, "effect")? }
@@ -1024,7 +1218,8 @@ fn linked_row(l: Loader, file: Int, row: ast.Effects) -> Result[Unit, Problem] {
         },
       }
     }
-    if seen.contains(key) {
+    // Two instances of one generic effect are compared by their types later.
+    if args.is_empty() && seen.contains(key) {
       return Err(problem("SHK-E001", at(file, n.span), "duplicate effect"))
     }
     seen = seen.insert(key)
@@ -1047,6 +1242,10 @@ fn linked_type(l: Loader, file: Int, t: TypeExpr) -> Result[Unit, Problem] {
       for a in params { linked_type(l, file, a)? }
       linked_row(l, file, row)?
       linked_type(l, file, result)
+    },
+    TypeKind.Dyn(bounds) => {
+      for b in bounds { linked_type(l, file, b)? }
+      Ok(())
     },
     _ => Ok(()),
   }
@@ -1174,7 +1373,7 @@ fn linked_node(l: Loader, file: Int, arena: Array[ast.Expr], root: Int, locals: 
   match e.kind {
     Syntax.Expr(ExprKind.Var(n)) => if !shadowed_alias(locals, n) { linked(l, file, n, "value")? },
     Syntax.Expr(ExprKind.Call(n)) => if !shadowed_alias(locals, n) { linked(l, file, n, "value")? },
-    Syntax.Expr(ExprKind.Perform(n)) => linked(l, file, n, "value")?,
+    Syntax.Expr(ExprKind.Perform(n)) => linked(l, file, Name { text: owner_of(n.text), ..n }, "value")?,
     Syntax.Expr(ExprKind.Record(_, args, n, _)) => {
       linked(l, file, n, "type")?
       for a in args { linked_type(l, file, a)? }
@@ -1326,8 +1525,13 @@ fn link(l: Loader, file: Int) -> Result[Unit, Problem] {
   }
   for a in p.aliases { linked_type(l, file, a.target)? }
   for op in p.operations { linked_prototype(l, file, op)? }
+  for e in p.groups {
+    for op in e.members { linked_prototype(l, file, op)? }
+    if let Some(row) = e.alias { linked_row(l, file, row)? }
+  }
   for c in p.consts { linked_type(l, file, c.ty)? }
   for t in p.traits {
+    for parent in t.supers { linked_type(l, file, parent)? }
     for req in t.methods { linked_prototype(l, file, req)? }
     for d in t.defaults { linked_function(l, file, p.arena, d)? }
   }
@@ -1718,26 +1922,161 @@ pub fn effect_of(g: Globals, m: Int, text: String) -> Option[(Int, ast.Prototype
   match operation(g, home, raw) { Some(op) => Some((home, op)), None => None }
 }
 
-// A label is named after the declaration, like a type, so that `Ask`,
-// `a.Ask` and the `Ask` of the module `a` itself are one effect.
-fn effect_label(g: Globals, m: Int, text: String) -> String {
-  if parser.builtin_effect(text) {
-    return text
+// The module that declares the group or generic effect that `text`, or the
+// owner of the operation `text`, names in `m` (ADR 0398).
+pub fn group_of(g: Globals, m: Int, text: String) -> Option[(Int, ast.EffectGroup)] {
+  if g.groups.is_empty() {
+    return None
   }
-  match effect_of(g, m, text) { Some((home, op)) => g.modules[home].prefix + op.name.text, None => text }
+  let (home, raw) = origin(g, m, owner_of(text))
+  match group(g, home, raw) { Some(e) => Some((home, e)), None => None }
 }
 
-pub fn row_of(g: Globals, m: Int, e: ast.Effects) -> Row {
+// The written type arguments of the effect `n`. They are never inferred.
+pub fn effect_arguments(g: Globals, m: Int, generics: Array[String], n: Name, params: Int, written: Array[TypeExpr]) -> Result[Array[Ty], Problem] {
+  let site = at(g.modules[m].file, n.span)
+  if params != written.len() {
+    let name = owner_of(n.text).replace("::", ".")
+    return Err(problem("SHK-T002", site, if params == 0 { "effect '" + name + "' has no type parameters; remove the type arguments" } else { format("effect '{}' takes {} type argument{}, found {}", name, params, if params == 1 { "" } else { "s" }, written.len()) }))
+  }
+  let mut out: Array[Ty] = []
+  for t in written {
+    if let TypeKind.Named(hole, _) = t.kind {
+      if hole.text == "_" {
+        return Err(problem("SHK-T002", at(g.modules[m].file, t.span), "`_` cannot stand for a type argument of an effect"))
+      }
+    }
+    let argument = lower(g, m, generics, t)?
+    // An instance is told by its type arguments, so each has to be a known
+    // type or an associated type of a parameter in scope.
+    if let Some(text) = foreign_projection(argument, generics) {
+      return Err(problem("SHK-N001", at(g.modules[m].file, t.span), "unknown type '" + text + "' in a type argument of an effect; an associated type needs a type parameter, as in S.Item"))
+    }
+    out = out.push(argument)
+  }
+  Ok(out)
+}
+
+// An associated type in `t` that belongs to no type parameter.
+fn foreign_projection(t: Ty, generics: Array[String]) -> Option[String] {
+  if let Ty.TyProj(owner, _) = t {
+    return if owner == "Self" || generics.contains(owner) { None } else { Some(types.show(t)) }
+  }
+  for part in types.parts(t).concat(types.row_arguments(t)) {
+    if let Some(text) = foreign_projection(part, generics) {
+      return Some(text)
+    }
+  }
+  None
+}
+
+// Rows and their labels stay below these limits, whatever the groups that
+// they name multiply to.
+const MAX_LABELS: Int = 1024
+const MAX_LABEL_TEXT: Int = 65536
+
+fn bounded_labels(labels: Array[String], site: Loc) -> Result[Array[String], Problem] {
+  let out = types.label_set(labels)
+  let mut size = 0
+  for l in out { size += l.byte_len() }
+  if out.len() > MAX_LABELS || size > MAX_LABEL_TEXT {
+    return Err(too_many_labels(site))
+  }
+  Ok(out)
+}
+
+fn too_many_labels(site: Loc) -> Problem {
+  problem("SHK-E001", site, "the effect groups here stand for too many or too large effects")
+}
+
+// The labels of one written effect. A label is named after the declaration,
+// like a type, so that `Ask`, `a.Ask` and the `Ask` of the module `a` itself
+// are one effect. An effect group stands for the effects it names.
+fn effect_labels(g: Globals, m: Int, generics: Array[String], n: Name, written: Array[TypeExpr]) -> Result[Array[String], Problem] {
+  if parser.builtin_effect(n.text) {
+    let _ = effect_arguments(g, m, generics, n, 0, written)?
+    return Ok([n.text])
+  }
+  let (home, e) = match group_of(g, m, n.text) {
+    Some(found) => found,
+    None => {
+      let _ = effect_arguments(g, m, generics, n, 0, written)?
+      return Ok([match effect_of(g, m, n.text) { Some((home, op)) => g.modules[home].prefix + op.name.text, None => n.text }])
+    },
+  }
+  let args = effect_arguments(g, m, generics, n, e.generics.len(), written)?
+  let name = g.modules[home].prefix + e.name.text
+  if e.alias.is_none() {
+    return Ok([types.effect_label(name, args)])
+  }
+  match g.expansions.get(name) {
+    Some(labels) => {
+      let site = at(g.modules[m].file, n.span)
+      let params = generic_names(e.generics)
+      if types.substituted_size(labels, params, args) > MAX_LABEL_TEXT {
+        return Err(too_many_labels(site))
+      }
+      bounded_labels(types.substitute_row(Row { labels, ..types.pure() }, params, args).labels, site)
+    },
+    None => Err(problem("SHK-E001", at(g.modules[home].file, e.name.span), "effect group '" + e.name.text + "' names itself")),
+  }
+}
+
+pub fn row_of(g: Globals, m: Int, generics: Array[String], e: ast.Effects) -> Result[Row, Problem] {
   let mut labels: Array[String] = []
-  for n in e.labels { labels = labels.push(effect_label(g, m, n.text)) }
+  for i in 0..<e.labels.len() {
+    labels = labels.concat(effect_labels(g, m, generics, e.labels[i], ast.label_arguments(e, i))?)
+    if labels.len() > MAX_LABELS { labels = bounded_labels(labels, at(g.modules[m].file, e.labels[i].span))? }
+  }
   let tail = match e.tail {
     Some(n) => Some(n.text),
     None => None,
   }
-  Row { labels: labels.sorted(), tail, callback: false }
+  Ok(Row { labels: types.label_set(labels), tail, callback: false })
 }
 
-fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Option[String] {
+// The type of the operation `op` of the group `e` with the type arguments
+// `args`. Performing it performs the whole effect.
+pub fn member_type(g: Globals, home: Int, e: ast.EffectGroup, op: ast.Prototype, args: Array[Ty]) -> Result[Ty, Problem] {
+  let generics = generic_names(e.generics)
+  let mut params: Array[Ty] = []
+  for p in op.params { params = params.push(lower(g, home, generics, p.annotation.unwrap())?) }
+  let result = match op.result { Some(t) => lower(g, home, generics, t)?, None => Ty.TyUnit }
+  let row = Row { labels: [types.effect_label(g.modules[home].prefix + e.name.text, args)], ..types.pure() }
+  let params = params.iter().map(fn(t: Ty) { types.substitute(t, generics, args) }).collect()
+  Ok(Ty.TyFn(params, types.substitute(result, generics, args), row))
+}
+
+// The declarations of effect groups: distinct names and parameters, and
+// known types. `settle_group` has checked that aliases end.
+fn check_groups(g: Globals, m: Int, names: Set[String]) -> Result[Unit, Problem] {
+  let md = g.modules[m]
+  if md.program.groups.is_empty() {
+    return Ok(())
+  }
+  let mut seen: Set[String] = Set.new()
+  for op in md.program.operations { seen = seen.insert(op.name.text) }
+  for e in md.program.groups {
+    let site = at(md.file, e.name.span)
+    seen = unique(seen, e.name.text, site)?
+    if names.contains(md.prefix + e.name.text) || parser.builtin_effect(e.name.text) {
+      return Err(problem("SHK-N002", site, "'" + e.name.text + "' is already declared"))
+    }
+    check_generics(g, m, names, e.generics)?
+    let params = generic_names(e.generics)
+    let args = params.iter().map(fn(p: String) { Ty.TyParam(p) }).collect()
+    for op in e.members {
+      let mut taken: Set[String] = Set.new()
+      for p in op.params { if p.name.text != "_" { taken = unique(taken, p.name.text, at(md.file, p.name.span))? } }
+      let _ = member_type(g, m, e, op, args)?
+    }
+  }
+  Ok(())
+}
+
+// `applied`: the object names an instance of a generic trait, whose table
+// holds no method with type parameters of its own (ADR 0395).
+fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String], applied: Bool) -> Option[String] {
   let q = canonical(g, m, text)
   if seen.contains(q) {
     return None
@@ -1760,7 +2099,7 @@ fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Optio
       }
       // Direct dyn calls erase method parameters (ADR 0162). A projected
       // supertrait needs a forwarding method, which cannot be generic (ADR 0322).
-      if !seen.is_empty() && !member.generics.is_empty() {
+      if (applied || !seen.is_empty()) && !member.generics.is_empty() {
         return Some("method '" + member.name.text + "' is generic")
       }
       for p in member.params[1..<member.params.len()] {
@@ -1776,10 +2115,17 @@ fn dyn_objection(g: Globals, m: Int, text: String, seen: Array[String]) -> Optio
         },
         None => (),
       }
+      if member.effect_row.arguments.flatten().iter().any(mentions_self) {
+        return Some("an effect of method '" + member.name.text + "' names Self")
+      }
     }
     for parent in t.supers {
-      if let Some(reason) = dyn_objection(g, home, parent.text, seen.push(q)) {
-        return Some("its supertrait " + canonical(g, home, parent.text).replace("::", ".") + " cannot: " + reason)
+      let shown = canonical(g, home, head(parent)).replace("::", ".")
+      if arguments(parent).iter().any(mentions_self) {
+        return Some("its supertrait " + shown + " takes Self as a type argument")
+      }
+      if let Some(reason) = dyn_objection(g, home, head(parent), seen.push(q), applied) {
+        return Some("its supertrait " + shown + " cannot: " + reason)
       }
     }
   }
@@ -1813,9 +2159,56 @@ fn mentions_self(t: TypeExpr) -> Bool {
     TypeKind.Named(n, args) => n.text == "Self" || args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
     TypeKind.Projection(n, _) => n.text == "Self",
     TypeKind.Tuple(args) => args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
-    TypeKind.Function(args, result, _, _) => mentions_self(result) || args.iter().any(fn(a: TypeExpr) { mentions_self(a) }),
+    TypeKind.Function(args, result, row, _) => mentions_self(result) || args.concat(row.arguments.flatten()).iter().any(fn(a: TypeExpr) { mentions_self(a) }),
+    TypeKind.Dyn(bounds) => bounds.iter().any(fn(b: TypeExpr) { mentions_self(b) }),
     _ => false,
   }
+}
+
+// The type arguments that a `dyn` type or a supertrait list gives the trait
+// `n`, one for each of its parameters.
+fn instance_arguments(g: Globals, m: Int, generics: Array[String], n: Name, args: Array[TypeExpr]) -> Result[Array[Ty], Problem] {
+  let declared = traits(g, canonical(g, m, n.text))
+  let names = match declared.get(0) { Some((_, tr)) => generic_names(tr.generics), None => [] }
+  if names.len() != args.len() {
+    let count = names.len().to_string() + (if names.len() == 1 { " type argument" } else { " type arguments" })
+    return Err(problem("SHK-T002", at(g.modules[m].file, n.span), "trait '" + n.text.replace("::", ".") + "' takes " + count + ", found " + args.len().to_string() + " (ADR 0395)"))
+  }
+  let mut out: Array[Ty] = []
+  for (i, a) in args.iter().enumerate() { out = out.push(if names[i].starts_with("$") { axis(g, m, generics, a)? } else { lower(g, m, generics, a)? }) }
+  Ok(out)
+}
+
+// The supertraits of one instance of a trait for the type `receiver`.
+pub fn parents(g: Globals, name: String, args: Array[Ty], receiver: Ty) -> Array[(String, Array[Ty])] {
+  let mut out: Array[(String, Array[Ty])] = []
+  for (home, tr) in traits(g, name) {
+    let names = ["Self"].concat(generic_names(tr.generics))
+    let values = [receiver].concat(args)
+    for parent in tr.supers {
+      let mut given: Array[Ty] = []
+      if !arguments(parent).is_empty() {
+        given = instance_arguments(g, home, names, ast.trait_of(parent).0, arguments(parent)).unwrap_or([])
+        // A default body names its own trait without arguments.
+        if values.len() == names.len() { given = given.iter().map(fn(t: Ty) { types.substitute(t, names, values) }).collect() }
+      }
+      out = out.push((canonical(g, home, head(parent)), given))
+    }
+  }
+  out
+}
+
+// An instance of a trait and all that it implies, nearest first. There are at
+// most `ast.ANCESTRY` of them: `supertrait_instances` has rejected the others.
+pub fn ancestry(g: Globals, name: String, args: Array[Ty], receiver: Ty) -> Array[(String, Array[Ty])] {
+  let mut out = [(name, args)]
+  let mut i = 0
+  while i < out.len() {
+    let (current, given) = out[i]
+    for parent in parents(g, current, given, receiver) { if !out.contains(parent) { out = out.push(parent) } }
+    i += 1
+  }
+  out
 }
 
 // `Globals::ty`: a written type in module `m` with the type parameters
@@ -1831,14 +2224,14 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
     TypeKind.Function(params, result, eff, asynchronous) => {
       let mut out: Array[Ty] = []
       for i in params { out = out.push(lower(g, m, generics, i)?) }
-      let row = row_of(g, m, eff)
+      let row = row_of(g, m, generics, eff)?
       Ok(Ty.TyFn(out, lower(g, m, generics, result)?, Row { callback: asynchronous, ..row }))
     },
     TypeKind.Dyn(bounds) => {
-      let n = bounds[0]
+      let (n, written_args) = ast.trait_of(bounds[0])
       let q = canonical(g, m, n.text)
       let (home, raw) = origin(g, m, n.text)
-      if let Some(reason) = dyn_objection(g, m, n.text, []) {
+      if let Some(reason) = dyn_objection(g, m, n.text, [], !written_args.is_empty()) {
         return Err(problem("SHK-T007", at(file, n.span), "trait '" + q + "' cannot be used as dyn " + q + ": " + reason))
       }
       let known = !traits_in(g, home, raw).is_empty()
@@ -1853,7 +2246,8 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
         return Err(problem("SHK-N001", at(file, n.span), "unknown trait '" + q + "'"))
       }
       let mut markers: Array[String] = []
-      for b in bounds[1..<bounds.len()] {
+      for bound in bounds[1..<bounds.len()] {
+        let b = ast.trait_of(bound).0
         if !["Send", "Sync"].contains(b.text) || !traits_in(g, m, b.text).is_empty() {
           return Err(problem("SHK-T007", at(file, b.span), "a trait object names one trait; only Send and Sync may follow it"))
         }
@@ -1862,12 +2256,26 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
         }
         markers = markers.push(b.text)
       }
-      Ok(types.dyn_trait(q, markers.contains("Send"), markers.contains("Sync")))
+      let args = instance_arguments(g, m, generics, n, written_args)?
+      // Each closed instance has its own table. A trait declaration leaves its
+      // parameters to the instances that it is used at (ADR 0395).
+      let known: Array[String] = if generics.contains("Self") { generics } else { [] }
+      if !args.iter().all(fn(a: Ty) { types.closed(a, known) }) {
+        let shown = types.show_instance(q, args).replace("::", ".")
+        return Err(problem("SHK-T007", at(file, n.span), "dyn " + shown + " needs closed type arguments, and " + (if args.iter().any(types.has_param) { "a type parameter" } else { "an associated type or open effect row" }) + " is not one; take a type parameter with the bound X: " + shown + " instead (ADR 0395)"))
+      }
+      Ok(Ty.TyDyn(types.TraitRef { args, ..types.trait_ref(q, markers.contains("Send"), markers.contains("Sync")) }))
     },
     TypeKind.Const(n) => Err(problem("SHK-T002", at(file, n.span), "expected a type, found Nat")),
     TypeKind.Projection(a, b) => Ok(Ty.TyProj(a.text, b.text)),
     TypeKind.Named(n, args) => {
       let text = n.text
+      // An expression spells the associated type `S.Item` as a dotted name.
+      if let Some((owner, item)) = text.split_once(".") {
+        if args.is_empty() && !text.contains("::") && (owner == "Self" || generics.contains(owner)) {
+          return Ok(Ty.TyProj(owner, item))
+        }
+      }
       if generics.contains("$" + text) {
         return Err(problem("SHK-T002", at(file, n.span), "const parameter is not a type"))
       }
@@ -1893,7 +2301,10 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
           }
           match g.aliases.get(q) {
             Some(alias) => {
-              let target = lower(g, alias.home, alias.generics, alias.target)?
+              if g.expanding.len() >= 64 || g.expanding.contains(q) {
+                return Err(problem("SHK-T002", at(file, n.span), "cyclic or deeply nested type alias"))
+              }
+              let target = lower(Globals { expanding: g.expanding.push(q), ..g }, alias.home, alias.generics, alias.target)?
               return checked_shape(types.substitute(target, alias.generics, lowered), at(file, n.span))
             },
             None => (),
@@ -1923,12 +2334,21 @@ fn checked_shape(t: Ty, site: Loc) -> Result[Ty, Problem] {
   Ok(t)
 }
 
+fn decimal_nat_text(w: String) -> Bool {
+  !w.is_empty() && w.chars().all(fn(c: Char) { c >= '0' && c <= '9' })
+}
+
 pub fn axis(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
   let site = at(g.modules[m].file, t.span)
   match t.kind {
-    TypeKind.Const(n) => return match n.text.to_int() {
-      Some(v) => Ok(Ty.TyNat(v)),
-      None => Ok(Ty.TyOther(n.text)),
+    TypeKind.Const(n) => {
+      if !decimal_nat_text(n.text) {
+        return Err(problem("SHK-T002", site, format("const Nat argument '{}' must be an unsigned decimal literal (0..=4294967295)", n.text)))
+      }
+      return match n.text.to_int() {
+        Some(v) if v >= 0 && v <= 4294967295 => Ok(Ty.TyNat(v)),
+        _ => Err(problem("SHK-T002", site, format("const Nat argument '{}' is out of range (expected 0..=4294967295)", n.text))),
+      }
     },
     TypeKind.Named(n, args) if args.is_empty() => {
       if generics.contains("$" + n.text) {
@@ -2098,7 +2518,7 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
     Some(t) => lower(g, m, generics, t)?,
     None => Ty.TyUnit,
   }
-  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(g, m, s.effect_row), asynchronous: s.asynchronous, visibility: f.visibility, function: f })
+  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(g, m, generics, s.effect_row)?, asynchronous: s.asynchronous, visibility: f.visibility, function: f })
 }
 
 // The built-in method table, by method name, and the static functions.
@@ -2142,52 +2562,118 @@ pub fn unique(seen: Set[String], name: String, site: Loc) -> Result[Set[String],
   Ok(seen.insert(name))
 }
 
-// The named types that a written type mentions, in order.
-fn mentioned(t: TypeExpr) -> Array[String] {
+// Type aliases and effect groups can name each other: a group in the row of a
+// function type, and a type as the argument of an effect. `done` has every
+// alias that ends, with the depth of the aliases below it.
+struct Settled { g: Globals, done: Map[String, Int] }
+
+const ALIAS_DEPTH: Int = 64
+
+fn settle_types(s: Settled, m: Int, items: Array[TypeExpr], active: Array[String]) -> Result[(Settled, Int), Problem] {
+  let mut s = s
+  let mut depth = 0
+  for t in items {
+    let (next, below) = settle_type(s, m, t, active)?
+    s = next
+    depth = depth.max(below)
+  }
+  Ok((s, depth))
+}
+
+// Settle the aliases that a written type mentions, in order.
+fn settle_type(s: Settled, m: Int, t: TypeExpr, active: Array[String]) -> Result[(Settled, Int), Problem] {
   match t.kind {
     TypeKind.Named(n, args) => {
-      let mut out = [n.text]
-      for a in args { out = out.concat(mentioned(a)) }
-      out
+      let (s, depth) = settle_alias(s, m, n.text, active)?
+      let (s, below) = settle_types(s, m, args, active)?
+      Ok((s, depth.max(below)))
     },
-    TypeKind.Function(params, result, _, _) => {
-      let mut out: Array[String] = []
-      for a in params { out = out.concat(mentioned(a)) }
-      out.concat(mentioned(result))
+    TypeKind.Tuple(items) => settle_types(s, m, items, active),
+    TypeKind.Function(params, result, row, _) => {
+      let (s, depth) = settle_types(s, m, params.push(result), active)?
+      let (s, below) = settle_row(s, m, row, active)?
+      Ok((s, depth.max(below)))
     },
-    _ => [],
+    TypeKind.Dyn(bounds) => {
+      let mut args: Array[TypeExpr] = []
+      for b in bounds { args = args.concat(arguments(b)) }
+      settle_types(s, m, args, active)
+    },
+    TypeKind.Const(_) | TypeKind.Projection(_, _) => Ok((s, 0)),
   }
+}
+
+fn settle_row(s: Settled, m: Int, row: ast.Effects, active: Array[String]) -> Result[(Settled, Int), Problem] {
+  let mut s = s
+  let mut depth = 0
+  for i in 0..<row.labels.len() {
+    let (next, below) = settle_types(s, m, ast.label_arguments(row, i), active)?
+    s = next
+    depth = depth.max(below)
+    if let Some((home, e)) = group_of(s.g, m, row.labels[i].text) {
+      if e.alias.is_some() {
+        let (next, below) = settle_group(s, home, e, active)?
+        s = next
+        depth = depth.max(below)
+      }
+    }
+  }
+  Ok((s, depth))
 }
 
 // `Globals::collect_aliases`: an alias may name other aliases, but not
 // itself, through at most 64 of them; then its target must lower.
-fn check_alias(g: Globals, m: Int, a: ast.TypeAlias, active: Array[String], done: Set[String]) -> Result[Set[String], Problem] {
-  let md = g.modules[m]
-  let name = md.prefix + a.name.text
-  if done.contains(name) {
-    return Ok(done)
+fn settle_alias(s: Settled, m: Int, text: String, active: Array[String]) -> Result[(Settled, Int), Problem] {
+  let name = match type_name(s.g, m, text) { Some(q) => q, None => return Ok((s, 0)) }
+  let home = match s.g.aliases.get(name) { Some(a) => a.home, None => return Ok((s, 0)) }
+  if let Some(depth) = s.done.get(name) {
+    return Ok((s, depth))
   }
-  if active.len() >= 64 || active.contains(name) {
-    return Err(problem("SHK-T002", at(md.file, a.name.span), "cyclic or deeply nested type alias"))
-  }
-  let active = active.push(name)
-  let mut done = done
-  for dep in mentioned(a.target) {
-    match type_name(g, m, dep) {
-      Some(q) => match g.aliases.get(q) {
-        Some(inner) => {
-          let home = g.modules[inner.home]
-          for b in home.program.aliases {
-            if home.prefix + b.name.text == q { done = check_alias(g, inner.home, b, active, done)? }
-          }
-        },
-        None => (),
-      },
-      None => (),
+  let md = s.g.modules[home]
+  for a in md.program.aliases {
+    if md.prefix + a.name.text != name { continue }
+    let deep = problem("SHK-T002", at(md.file, a.name.span), "cyclic or deeply nested type alias")
+    if active.len() >= ALIAS_DEPTH || active.contains(name) {
+      return Err(deep)
     }
+    let (s, below) = settle_type(s, home, a.target, active.push(name))?
+    // The aliases below may be settled already, so `active` is not enough.
+    if below >= ALIAS_DEPTH {
+      return Err(deep)
+    }
+    let _ = lower(s.g, home, generic_names(a.generics), a.target)?
+    return Ok((Settled { done: s.done.insert(name, below + 1), ..s }, below + 1))
   }
-  let _ = lower(g, m, generic_names(a.generics), a.target)?
-  Ok(done.insert(name))
+  Ok((s, 0))
+}
+
+// ADR 0398. The labels of a group, once those of every group that it names
+// are known. So a group that many others name is expanded once.
+fn settle_group(s: Settled, home: Int, e: ast.EffectGroup, active: Array[String]) -> Result[(Settled, Int), Problem] {
+  let md = s.g.modules[home]
+  // `=` keeps the names of groups apart from those of types.
+  let name = md.prefix + e.name.text
+  let key = "=" + name
+  if let Some(depth) = s.done.get(key) {
+    return Ok((s, depth))
+  }
+  let site = at(md.file, e.name.span)
+  if active.contains(key) {
+    return Err(problem("SHK-E001", site, "effect group '" + e.name.text + "' names itself"))
+  }
+  let deep = problem("SHK-E001", site, "effect group '" + e.name.text + "' names other groups more than " + ALIAS_DEPTH.to_string() + " levels deep")
+  if active.len() >= ALIAS_DEPTH {
+    return Err(deep)
+  }
+  let row = e.alias.unwrap()
+  let (s, below) = settle_row(s, home, row, active.push(key))?
+  if below >= ALIAS_DEPTH {
+    return Err(deep)
+  }
+  let mut labels: Array[String] = []
+  for i in 0..<row.labels.len() { labels = bounded_labels(labels.concat(effect_labels(s.g, home, generic_names(e.generics), row.labels[i], ast.label_arguments(row, i))?), site)? }
+  let g = Globals { expansions: s.g.expansions.insert(name, labels), ..s.g }
+  Ok((Settled { g, done: s.done.insert(key, below + 1) }, below + 1))
 }
 
 // The type parameters of a declaration are distinct and shadow no type.
@@ -2213,18 +2699,54 @@ pub fn interface_name(i: ast.Impl) -> String {
   match i.interface { Some(t) => head(t), None => "" }
 }
 
+// A written type without its spans. It only has to differ where the types do.
+fn written(t: TypeExpr) -> String {
+  match t.kind {
+    TypeKind.Named(n, args) => if args.is_empty() { n.text } else { n.text + "[" + args.iter().map(written).collect().join(",") + "]" },
+    TypeKind.Tuple(args) => types.TUPLE + "[" + args.iter().map(written).collect().join(",") + "]",
+    TypeKind.Const(n) => n.text,
+    TypeKind.Dyn(_) => ast.plain_type(t),
+    _ => ast.type_text(t),
+  }
+}
+
+// Whether the receiver is a pattern other than the type applied to the
+// parameters of the impl, in order (ADR 0393).
+pub fn specialized(i: ast.Impl) -> Bool {
+  let args = arguments(i.target)
+  if i.interface == None || args.is_empty() {
+    return false
+  }
+  if args.len() != i.generics.len() {
+    return true
+  }
+  for k in 0..<args.len() {
+    let same = match args[k].kind {
+      TypeKind.Named(n, xs) => xs.is_empty() && n.text == i.generics[k].name.text,
+      TypeKind.Const(n) => n.text == i.generics[k].name.text,
+      _ => false,
+    }
+    if !same {
+      return true
+    }
+  }
+  false
+}
+
 fn implementation_key(g: Globals, m: Int, i: ast.Impl) -> String {
   let mut key = canonical(g, m, interface_name(i))
   match i.interface {
     Some(t) => match t.kind {
       TypeKind.Named(_, args) => {
-        for a in args { key += "#" + head(a) }
+        for a in args { key += "#" + written(a) }
       },
       _ => (),
     },
     None => (),
   }
-  if head(i.target) == types.TUPLE { key += "#" + i.generics.len().to_string() }
+  if head(i.target) == types.TUPLE { key += "#" + arguments(i.target).len().to_string() }
+  // The impls for two instances of a type have the methods of one trait.
+  if specialized(i) { key += "|" + m.to_string() + ":" + i.target.span.start.to_string() }
   key
 }
 
@@ -2237,6 +2759,15 @@ pub fn canonical(g: Globals, m: Int, raw: String) -> String {
 }
 
 pub fn interfaces(g: Globals, owner: String) -> Array[String] { g.interfaces.get(owner).unwrap_or([]) }
+
+// The traits with an impl that applies to `t`, blanket impls included.
+pub fn interfaces_of(g: Globals, t: Ty) -> Array[String] {
+  let mut out: Array[String] = []
+  for name in interfaces(g, types.constructor(t)).concat(interfaces(g, BLANKET)) {
+    if !out.contains(name) && !choices(g, t, name).is_empty() { out = out.push(name) }
+  }
+  out
+}
 
 // The implementations for a type of the trait that their module writes as
 // `interface`, which names a built-in trait.
@@ -2252,6 +2783,80 @@ pub fn declaring(g: Globals, method: String) -> Array[(Int, ast.Trait)] { g.decl
 
 fn pair(owner: String, name: String) -> String { owner + "\0" + name }
 
+const BLANKET: String = "*"
+
+// The impls of a trait that could apply to a type with this constructor.
+fn candidates(g: Globals, constructor: String, interface: String) -> Array[ImplInfo] {
+  let own = g.impls.get(pair(constructor, interface)).unwrap_or([])
+  match g.impls.get(pair(BLANKET, interface)) { Some(all) => own.concat(all), None => own }
+}
+
+// The impls of the trait whose receiver pattern matches `receiver`, in the
+// order of their declaration. The bounds of an impl are not part of the match.
+pub fn choices(g: Globals, receiver: Ty, interface: String) -> Array[Choice] {
+  let mut out: Array[Choice] = []
+  for info in candidates(g, types.constructor(receiver), interface) {
+    if let Some((env, open)) = types.matched(info.receiver, info.generics, receiver, Map.new()) {
+      out = out.push(Choice { info, values: info.generics.iter().map(fn(n: String) { env.get(n).unwrap_or(Ty.TyOther("_")) }).collect(), open })
+    }
+  }
+  out
+}
+
+// The impls of the trait for the instances of one type, named without its
+// arguments.
+pub fn implementers(g: Globals, constructor: String, interface: String) -> Array[ImplInfo] { g.impls.get(pair(constructor, interface)).unwrap_or([]) }
+
+// Every impl of a trait, for any type.
+pub fn implementing_all(g: Globals, interface: String) -> Array[ImplInfo] {
+  g.impls.entries().filter(fn(e: (String, Array[ImplInfo])) { e.0.ends_with("\0" + interface) }).map(fn(e: (String, Array[ImplInfo])) { e.1 }).collect().flatten()
+}
+
+// The method that an impl itself defines.
+pub fn method_of(g: Globals, info: ImplInfo, member: String) -> Option[FnSig] {
+  let home = info.id.home
+  let table = g.methods.get(canonical(g, home, head(info.source.target)))?
+  table.get(member_key(g, home, info.source, member))
+}
+
+// The type arguments that an impl gives its trait, for one type.
+pub fn trait_arguments(c: Choice) -> Array[Ty] {
+  c.info.arguments.iter().map(fn(a: Ty) { types.substitute(a, c.info.generics, c.values) }).collect()
+}
+
+fn describe(g: Globals, m: Int, index: Int) -> Result[ImplInfo, Problem] {
+  let i = g.modules[m].program.impls[index]
+  let generics = generic_names(i.generics)
+  let mut args: Array[Ty] = []
+  if let Some(t) = i.interface {
+    for a in arguments(t) { args = args.push(lower(g, m, generics, a)?) }
+  }
+  let receiver = lower(g, m, generics, i.target)?
+  let blanket = match receiver { Ty.TyParam(_) => true, _ => false }
+  Ok(ImplInfo { id: ImplId { home: m, index }, source: i, interface: canonical(g, m, interface_name(i)), arguments: args, receiver, generics, blanket })
+}
+
+fn impl_table(g: Globals) -> Result[Globals, Problem] {
+  let mut table: Map[String, Array[ImplInfo]] = Map.new()
+  let mut names = g.interfaces
+  for m in 0..<g.modules.len() {
+    for (index, i) in g.modules[m].program.impls.iter().enumerate() {
+      if i.interface == None { continue }
+      // `coherence` reports what is wrong with the other impls.
+      let info = match describe(g, m, index) {
+        Ok(info) => info,
+        Err(p) => if specialized(i) {
+          return Err(p)
+        } else { continue },
+      }
+      let constructor = if info.blanket { BLANKET } else { types.constructor(info.receiver) }
+      if info.blanket { names = grouped(names, BLANKET, info.interface) }
+      table = grouped(table, pair(constructor, info.interface), info)
+    }
+  }
+  Ok(Globals { impls: table, interfaces: names, ..g })
+}
+
 // The traits of a full name, and those that module `home` declares as `raw`.
 pub fn traits(g: Globals, name: String) -> Array[(Int, ast.Trait)] { g.traits.get(name).unwrap_or([]) }
 
@@ -2262,6 +2867,8 @@ pub fn specializations(g: Globals, home: Int, raw: String) -> Array[ast.Impl] { 
 
 // The effect operation that module `home` declares as `raw`.
 pub fn operation(g: Globals, home: Int, raw: String) -> Option[ast.Prototype] { g.operations.get(instance_key(home, raw)) }
+
+pub fn group(g: Globals, home: Int, raw: String) -> Option[ast.EffectGroup] { g.groups.get(instance_key(home, raw)) }
 
 fn instance_key(home: Int, raw: String) -> String { home.to_string() + "@" + raw }
 
@@ -2276,6 +2883,7 @@ fn implementation_tables(g: Globals) -> Globals {
   let mut traits: Map[String, Array[(Int, ast.Trait)]] = Map.new()
   let mut instances: Map[String, Array[ast.Impl]] = Map.new()
   let mut operations: Map[String, ast.Prototype] = Map.new()
+  let mut groups: Map[String, ast.EffectGroup] = Map.new()
   for m in 0..<g.modules.len() {
     let md = g.modules[m]
     for t in md.program.traits {
@@ -2291,6 +2899,7 @@ fn implementation_tables(g: Globals) -> Globals {
       let key = instance_key(m, op.name.text)
       if !operations.contains_key(key) { operations = operations.insert(key, op) }
     }
+    for e in md.program.groups { groups = groups.insert(instance_key(m, e.name.text), e) }
     for i in md.program.impls {
       if i.interface == None { continue }
       let owner = canonical(g, m, head(i.target))
@@ -2302,7 +2911,7 @@ fn implementation_tables(g: Globals) -> Globals {
       instances = grouped(instances, instance_key(m, interface_name(i)), i)
     }
   }
-  Globals { implementations: items, interfaces: names, implementing, providers, declaring, traits, instances, operations, ..g }
+  Globals { implementations: items, interfaces: names, implementing, providers, declaring, traits, instances, operations, groups, ..g }
 }
 
 // Add an item to the group of `key`. The table gives the group up first:
@@ -2325,7 +2934,17 @@ fn associated_type(g: Globals, m: Int, i: ast.Impl, t: Ty) -> Result[Ty, Problem
   }
   let mut children: Array[Ty] = []
   for part in types.parts(t) { children = children.push(associated_type(g, m, i, part)?) }
-  Ok(if children.is_empty() { t } else { types.rebuild(t, children) })
+  let out = if children.is_empty() { t } else { types.rebuild(t, children) }
+  Ok(match out {
+    Ty.TyFn(params, result, row) => Ty.TyFn(params, result, own_row(g, m, i, row)),
+    _ => out,
+  })
+}
+
+// A row with the associated types that the impl gives. An associated type
+// whose target is unknown stays, and `lower` reports the target.
+fn own_row(g: Globals, m: Int, i: ast.Impl, row: Row) -> Row {
+  types.map_row(row, fn(t: Ty) { associated_type(g, m, i, t).unwrap_or(t) })
 }
 
 fn names_of(names: Array[Name]) -> Set[String] {
@@ -2334,17 +2953,299 @@ fn names_of(names: Array[Name]) -> Set[String] {
   out
 }
 
+fn conflict(name: String, reason: String) -> String { "conflicting trait implementation of " + name + ": " + reason }
+
+const BINARY: Array[String] = ["Add", "Sub", "Mul", "Div", "Rem", "BitAnd", "BitOr", "BitXor", "Shl", "Shr"]
+
+// The type arguments that an impl gives its trait. `impl Add for V` leaves out
+// the right operand, which is then `V` itself.
+fn operands(g: Globals, info: ImplInfo) -> Array[Ty] {
+  if info.arguments.is_empty() && BINARY.contains(info.interface) && traits(g, info.interface).is_empty() { [info.receiver] } else { info.arguments }
+}
+
+// An impl must not apply to a type that another impl of the trait covers. The
+// bounds of an impl do not count, and no impl takes priority (ADR 0393).
+fn overlap(g: Globals, m: Int, index: Int, known: Map[String, Array[ImplInfo]]) -> Result[Unit, Problem] {
+  let info = match describe(g, m, index) { Ok(info) => info, Err(_) => return Ok(()) }
+  let md = g.modules[m]
+  let site = at(md.file, info.source.interface.unwrap().span)
+  // A blanket impl replaced by copies still covers every other type.
+  for home in g.modules {
+    for (b, copies) in home.program.replaced {
+      let own = home.file == md.file && info.source.target.span.start >= copies
+      if !own && canonical(g, home.file, interface_name(b)) == info.interface {
+        return Err(problem("SHK-T007", site, conflict(info.interface, "already covered by a blanket impl")))
+      }
+    }
+  }
+  if info.blanket {
+    if let Some(other) = known.get(info.interface) {
+      let reason = if other.iter().any(fn(o: ImplInfo) { o.blanket }) { "already covered by a blanket impl" } else { "a blanket impl cannot overlap with another implementation" }
+      return Err(problem("SHK-T007", site, conflict(info.interface, reason)))
+    }
+    return Ok(())
+  }
+  for other in known.get(pair(types.constructor(info.receiver), info.interface)).unwrap_or([]).concat(known.get(pair(BLANKET, info.interface)).unwrap_or([])) {
+    if other.blanket {
+      return Err(problem("SHK-T007", site, conflict(info.interface, "already covered by a blanket impl")))
+    }
+    let ours = operands(g, info)
+    let theirs = operands(g, other)
+    if !types.overlapping([info.receiver].concat(ours), info.generics, [other.receiver].concat(theirs), other.generics) { continue }
+    let same = other.receiver == info.receiver && ours == theirs
+    if same || !specialized(info.source) && !specialized(other.source) {
+      return Err(problem("SHK-T007", site, "duplicate trait implementation"))
+    }
+    let shown = fn(i: ImplInfo) { (if i.generics.is_empty() { "" } else { "impl[" + i.generics.iter().map(fn(n: String) { n.replace("$", "const ") }).collect().join(", ") + "] for " }) + types.show(i.receiver) }
+    return Err(problem("SHK-T007", site, conflict(info.interface, shown(info) + " overlaps " + shown(other) + "; no implementation takes priority over another (ADR 0393)")))
+  }
+  Ok(())
+}
+
+fn overlaps(g: Globals) -> Result[Unit, Problem] {
+  let mut known: Map[String, Array[ImplInfo]] = Map.new()
+  for m in 0..<g.modules.len() {
+    for (index, i) in g.modules[m].program.impls.iter().enumerate() {
+      if i.interface == None || interface_name(i) == "Codec" { continue }
+      overlap(g, m, index, known)?
+      if let Ok(info) = describe(g, m, index) {
+        known = grouped(known, info.interface, info)
+        known = grouped(known, pair(if info.blanket { BLANKET } else { types.constructor(info.receiver) }, info.interface), info)
+      }
+    }
+  }
+  cyclic(g, known)
+}
+
+// `impl[T: B] A for T` and `impl[T: A] B for T` would prove each other.
+fn cyclic(g: Globals, known: Map[String, Array[ImplInfo]]) -> Result[Unit, Problem] {
+  let blanket = fn(name: String) { known.get(pair(BLANKET, name)).unwrap_or([]).get(0) }
+  let bounds = fn(i: ImplInfo) {
+    let mut out: Array[String] = []
+    for p in i.source.generics {
+      for b in p.bounds { out = out.push(canonical(g, i.id.home, head(b))) }
+    }
+    for b in i.source.bounds { out = out.push(canonical(g, i.id.home, head(b.bound))) }
+    out
+  }
+  for (_, group) in known.entries() {
+    for start in group {
+      if !start.blanket { continue }
+      let mut stack = bounds(start)
+      let mut seen: Set[String] = Set.new()
+      while !stack.is_empty() {
+        let name = stack[stack.len() - 1]
+        stack = stack[0..<stack.len() - 1]
+        if name == start.interface {
+          return Err(problem("SHK-T007", at(g.modules[start.id.home].file, start.source.interface.unwrap().span), "cyclic blanket trait implementation involving " + name))
+        }
+        if seen.contains(name) { continue }
+        seen = seen.insert(name)
+        if let Some(next) = blanket(name) { stack = stack.concat(bounds(next)) }
+      }
+    }
+  }
+  Ok(())
+}
+
+// Whether the module declares a type that `t` mentions.
+fn mentions_own(g: Globals, m: Int, t: Ty) -> Bool {
+  let own = match t {
+    Ty.TyNamed(q, _) => g.records.get(q).is_some_and(fn(r: Record) { r.home == m }) || g.enums.get(q).is_some_and(fn(e: EnumInfo) { e.home == m }),
+    _ => false,
+  }
+  own || types.parts(t).iter().any(fn(x: Ty) { mentions_own(g, m, x) })
+}
+
+// The orphan rule (ADR 0174). The trait or the type belongs to the module of
+// the impl. A specialized receiver also counts the types in its arguments:
+// `impl Show for Box[Local]` (ADR 0393).
+fn orphan(g: Globals, m: Int, info: ImplInfo) -> Result[Unit, Problem] {
+  let md = g.modules[m]
+  let site = at(md.file, info.source.target.span)
+  let name = info.interface.replace("::", ".")
+  let shown = types.show(info.receiver)
+  let (home, raw) = origin(g, m, interface_name(info.source))
+  let declared = !traits_in(g, home, raw).is_empty()
+  if info.blanket {
+    if home == m && declared {
+      return Ok(())
+    }
+    return Err(problem("SHK-T007", at(md.file, info.source.interface.unwrap().span), "a blanket impl requires a trait declared in this module (orphan rule): " + name + " is not declared here"))
+  }
+  // Both frontends key methods by the written type, which must be the type
+  // itself, so a specialized impl is also visible in the text.
+  if type_name(g, m, head(info.source.target)).is_some_and(fn(q: String) { g.aliases.contains_key(q) }) {
+    return Err(problem("SHK-T007", site, name + " can be implemented for a struct or enum, or for a built-in type such as Int, F64, String, Array[T], Option[T], Map[K, V] or a tuple; " + head(info.source.target) + " is an alias of " + shown + " (ADR 0174)"))
+  }
+  let nominal = match info.receiver { Ty.TyNamed(q, _) => g.records.contains_key(q) || g.enums.contains_key(q), _ => false }
+  if declared && home == m {
+    let builtin = match info.receiver {
+      Ty.TyInt | Ty.TyF64 | Ty.TyBool | Ty.TyChar | Ty.TyString | Ty.TyUnit | Ty.TyFixed(_) | Ty.TyArray(_) | Ty.TyOption(_) | Ty.TyResult(_, _) | Ty.TyMap(_, _) | Ty.TySet(_) => true,
+      Ty.TyNamed(q, args) => q == types.TUPLE && args.len() >= 2 && args.len() <= 12,
+      _ => false,
+    }
+    if nominal || builtin || !specialized(info.source) {
+      return Ok(())
+    }
+    return Err(problem("SHK-T007", site, name + " can be implemented for a struct or enum, or for a built-in type such as Int, F64, String, Array[T], Option[T], Map[K, V] or a tuple; " + shown + " is not one of them (ADR 0174)"))
+  }
+  let own = match info.receiver { Ty.TyNamed(q, _) => mentions_own(g, m, Ty.TyNamed(q, [])), _ => false }
+  if own {
+    return Ok(())
+  }
+  let local = mentions_own(g, m, info.receiver)
+  if !declared {
+    // The compiler gives the built-in types their standard traits.
+    if nominal && local || !nominal && !specialized(info.source) {
+      return Ok(())
+    }
+    if !nominal {
+      return Err(problem("SHK-T007", site, "only binary operator and conversion traits (Add, Sub, Mul, Div, Rem, From, TryFrom) can be implemented for the built-in type " + shown + ", with a type of this module as the argument; " + name + " is a standard trait, so declare a trait in this module and implement that instead (orphan rule, ADR 0174)"))
+    }
+    return Err(problem("SHK-T007", site, "impl requires the trait or the type to be declared in this module (orphan rule, ADR 0174): " + name + " is a standard trait and " + shown + " is declared in another module"))
+  }
+  if local && specialized(info.source) {
+    return Ok(())
+  }
+  Err(problem("SHK-T007", site, "impl requires the trait or the type to be declared in this module (orphan rule, ADR 0174): " + name + " is declared in another module and " + shown + " is " + (if nominal { "declared in another module" } else { "a built-in type" }) + "; declare a trait in this module and implement it instead"))
+}
+
+// The trait bounds on one type parameter with all that they imply, as names
+// with their type arguments.
+fn implied(g: Globals, m: Int, generics: Array[String], bounds: Array[ast.WhereBound], param: String) -> Result[Array[(String, Array[Ty])], Problem] {
+  let mut out: Array[(String, Array[Ty])] = []
+  for b in bounds {
+    if b.param.text != param { continue }
+    let mut args: Array[Ty] = []
+    for a in arguments(b.bound) { args = args.push(lower(g, m, generics, a)?) }
+    out = out.push((canonical(g, m, head(b.bound)), args))
+  }
+  let mut i = 0
+  while i < out.len() {
+    let (name, args) = out[i]
+    i += 1
+    let more = if ["Ord", "Hash"].contains(name) { [("Eq", [])] } else { parents(g, name, args, Ty.TyParam(param)) }
+    for parent in more { if !out.contains(parent) { out = out.push(parent) } }
+  }
+  Ok(out)
+}
+
+pub fn declared_bounds(params: Array[ast.TypeParam], extra: Array[ast.WhereBound]) -> Array[ast.WhereBound] {
+  let mut out: Array[ast.WhereBound] = []
+  for g in params {
+    for b in g.bounds { out = out.push(ast.WhereBound { param: g.name, bound: b, inherited: false }) }
+  }
+  out.concat(extra)
+}
+
+fn shown_bound(b: (String, Array[Ty])) -> String {
+  let name = b.0.replace("::", ".")
+  if b.1.is_empty() { name } else { name + "[" + b.1.iter().map(fn(t: Ty) { types.show(t) }).collect().join(", ") + "]" }
+}
+
+// A caller knows the bounds that the trait declares, so a method of an impl
+// must not need more (ADR 0393). `names` and `values` give Self and the type
+// parameters of the trait their types in the impl.
+fn method_bounds(g: Globals, m: Int, i: ast.Impl, home: Int, req: ast.Prototype, f: ast.Function, names: Array[String], values: Array[Ty]) -> Result[Unit, Problem] {
+  let outer = generic_names(i.generics)
+  let actual_names = generic_names(f.signature.generics)
+  let own = generic_names(req.generics)
+  let wanted = declared_bounds(req.generics, req.bounds)
+  let given = declared_bounds(f.signature.generics, f.signature.bounds)
+  let site = at(g.modules[m].file, f.signature.name.span)
+  let mut params = own
+  for b in given { if !params.contains(b.param.text) { params = params.push(b.param.text) } }
+  for param in params {
+    let known = if own.contains(param) { implied(g, home, names.concat(own), wanted, param)? } else { implied(g, m, outer, declared_bounds(i.generics, i.bounds), param)? }
+    let known = known.iter().map(fn(b: (String, Array[Ty])) { (b.0, b.1.iter().map(fn(t: Ty) { types.substitute(t, names, values) }).collect()) }).collect()
+    for b in implied(g, m, actual_names, given, param)? {
+      if known.contains(b) { continue }
+      let declared = known.iter().map(shown_bound).collect().join(" + ")
+      return Err(problem("SHK-T007", site, "method '" + req.name.text + "' requires " + param + ": " + shown_bound(b) + ", but the trait declares " + (if declared == "" { "no bound on " + param } else { param + ": " + declared }) + "; an implementation must not require more than the trait (ADR 0393)"))
+    }
+  }
+  for p in f.signature.generics {
+    if !own.contains(p.name.text) { continue }
+    for eq in p.equations {
+      let ty = lower(g, m, actual_names, eq.ty)?
+      let instance = lower_all(g, m, actual_names, eq.arguments)?
+      let mut found = false
+      for q in req.generics {
+        if q.name.text != p.name.text { continue }
+        for e in q.equations {
+          if e.item.text != eq.item.text || canonical(g, home, e.interface.text) != canonical(g, m, eq.interface.text) { continue }
+          let declared = lower_all(g, home, names.concat(own), e.arguments)?.iter().map(fn(t: Ty) { types.substitute(t, names, values) }).collect()
+          if declared == instance && types.substitute(lower(g, home, names.concat(own), e.ty)?, names, values) == ty { found = true }
+        }
+      }
+      if !found {
+        return Err(problem("SHK-T007", site, "method '" + req.name.text + "' requires " + p.name.text + "." + eq.item.text.replace("@", "") + " = " + types.show(ty) + ", which the trait does not declare; an implementation must not require more than the trait (ADR 0393)"))
+      }
+    }
+  }
+  Ok(())
+}
+
+// Each supertrait names one instance, and no trait implies another instance
+// of itself: that would never end. Whoever lists supertraits later relies on
+// this pass, so it runs over every module before any of them.
+fn supertrait_instances(g: Globals) -> Result[Unit, Problem] {
+  for (m, md) in g.modules.iter().enumerate() {
+    for tr in md.program.traits {
+      let names = generic_names(tr.generics)
+      for parent in tr.supers {
+        let (n, args) = ast.trait_of(parent)
+        let _ = instance_arguments(g, m, ["Self"].concat(names), n, args)?
+      }
+    }
+  }
+  let mut large: Option[Problem] = None
+  for md in g.modules {
+    for tr in md.program.traits {
+      if tr.supers.is_empty() { continue }
+      match ancestry_fault(g, md.prefix + tr.name.text, generic_names(tr.generics).iter().map(fn(n: String) { Ty.TyParam(n) }).collect()) {
+        AncestryFault.Cycle => return Err(problem("SHK-T007", at(md.file, tr.name.span), "trait '" + tr.name.text + "' is its own supertrait with other type arguments (ADR 0395)")),
+        AncestryFault.Large => if large == None { large = Some(problem("SHK-T007", at(md.file, tr.name.span), format("the supertraits of trait '{}' exceed the limit of {} instances with at most {} type names each (ADR 0395)", tr.name.text, ast.ANCESTRY, ast.WEIGHT))) },
+        AncestryFault.Fine => (),
+      }
+    }
+  }
+  match large { Some(p) => Err(p), None => Ok(()) }
+}
+
+enum AncestryFault { Fine, Cycle, Large }
+
+// Lists the supertraits of a trait for its own parameters `own` and stops at
+// the first instance that `supertrait_instances` rejects.
+fn ancestry_fault(g: Globals, name: String, own: Array[Ty]) -> AncestryFault {
+  let mut out = [(name, own)]
+  let mut i = 0
+  while i < out.len() {
+    let (current, given) = out[i]
+    i += 1
+    for parent in parents(g, current, given, Ty.TyParam("Self")) {
+      if out.contains(parent) { continue }
+      if parent.0 == name {
+        return AncestryFault.Cycle
+      }
+      if out.len() >= ast.ANCESTRY || types.weight(Ty.TyNamed(parent.0, parent.1), ast.WEIGHT) <= 0 {
+        return AncestryFault.Large
+      }
+      out = out.push(parent)
+    }
+  }
+  AncestryFault.Fine
+}
+
 fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
   let md = g.modules[m]
-  let mut seen: Set[String] = Set.new()
-  let mut blankets: Set[String] = Set.new()
   for tr in md.program.traits {
     let mut members: Set[String] = Set.new()
     for item in tr.associated { members = unique(members, item.text, at(md.file, item.span))? }
     for req in tr.methods { members = unique(members, req.name.text, at(md.file, req.name.span))? }
   }
-  let mut declared: Set[String] = Set.new()
-  for i in md.program.impls {
+  for (index, i) in md.program.impls.iter().enumerate() {
     let owner = canonical(g, m, head(i.target))
     let name = canonical(g, m, interface_name(i))
     let (home, raw) = origin(g, m, interface_name(i))
@@ -2353,24 +3254,14 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
       return Err(problem("SHK-T007", site, "Codec cannot be implemented: every type that Json, Toml and Yaml can convert implements it already (ADR 0204)"))
     }
     if i.derived { continue }
-    let blanket = generic_names(i.generics).contains(owner)
-    if blanket && declared.contains(name) {
-      return Err(problem("SHK-T007", site, "conflicting trait implementation of " + name + ": a blanket impl cannot overlap with another implementation"))
-    }
-    if blankets.contains(name) {
-      return Err(problem("SHK-T007", site, "conflicting trait implementation of " + name + ": already covered by a blanket impl"))
-    }
-    if blanket { blankets = blankets.insert(name) }
-    declared = declared.insert(name)
-    let key = owner + "@" + implementation_key(g, m, i)
-    if seen.contains(key) {
-      return Err(problem("SHK-T007", site, "duplicate trait implementation"))
-    }
-    seen = seen.insert(key)
+    let info = match describe(g, m, index) { Ok(info) => Some(info), Err(_) => None }
+    if let Some(info) = info { orphan(g, m, info)? }
     for (_, t) in traits_in(g, home, raw) {
-      for parent in t.supers {
-        if !implements(g, owner, canonical(g, home, parent.text)) {
-          return Err(problem("SHK-T007", site, "implementing " + name + " for " + owner + " requires an implementation of its supertrait " + canonical(g, home, parent.text)))
+      for (wanted, args) in parents(g, name, match info { Some(info) => info.arguments, None => [] }, match info { Some(info) => info.receiver, None => Ty.TyOther(owner) }) {
+        let found = match info { Some(info) => choices(g, info.receiver, wanted).iter().any(fn(c: Choice) { args.is_empty() || trait_arguments(c) == args }) || info.blanket && implied(g, m, info.generics, declared_bounds(i.generics, i.bounds), owner)?.contains((wanted, args)), None => implements(g, owner, wanted) }
+        if !found {
+          let shown = match info { Some(info) if specialized(i) => types.show(info.receiver), _ => owner }
+          return Err(problem("SHK-T007", site, "implementing " + name + " for " + shown + " requires an implementation of its supertrait " + types.show_instance(wanted, args)))
         }
       }
       for item in t.associated {
@@ -2411,6 +3302,7 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
           if values.len() != names.len() {
             return Err(problem("SHK-T007", site, "wrong number of trait arguments"))
           }
+          method_bounds(g, m, i, home, req, f, names, values)?
           let mut params: Array[Ty] = []
           for param in req.params {
             let ty = lower(g, home, names.concat(own), param.annotation.unwrap())?
@@ -2436,13 +3328,13 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
               return Err(problem("SHK-T016", at(md.file, arg.name.span), format("method '{0}.{1}' implements '{2}.{1}', whose parameter '{3}' is local, so it must be declared `local {3}` too", owner, member, name, arg.name.text)))
             }
           }
-          let row = row_of(g, home, req.effect_row)
-          let extra = actual.row.labels.iter().filter(fn(label: String) { !row.labels.contains(label) }).collect()
+          let row = own_row(g, m, i, types.substitute_row(row_of(g, home, names.concat(own), req.effect_row)?, names, values))
+          let extra = own_row(g, m, i, actual.row).labels.iter().filter(fn(label: String) { !row.labels.contains(label) }).collect()
           if actual.row.tail != None && row.tail == None && extra.is_empty() {
             return Err(problem("SHK-T007", actual.decl, prefix + " must keep the effects of the trait declaration" + types.show_row(row)))
           }
           if !extra.is_empty() {
-            return Err(problem("SHK-T007", actual.decl, prefix + " performs effects { " + extra.join(", ") + " } that the trait does not declare; an implementation may perform fewer effects than the trait, not more"))
+            return Err(problem("SHK-T007", actual.decl, prefix + " performs effects { " + extra.iter().map(fn(l: String) { types.show_label(l) }).collect().join(", ") + " } that the trait does not declare; an implementation may perform fewer effects than the trait, not more"))
           }
         }
         if !found {
@@ -2479,7 +3371,7 @@ pub fn library_globals(modules: Array[Module]) -> Result[Globals, Problem] {
 
 fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[Globals, Problem] {
   let (builtins, statics) = builtin_table(used)
-  let mut g = Globals { modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new() }
+  let mut g = Globals { impls: Map.new(), modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), groups: Map.new(), expansions: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new(), expanding: [] }
   g = implementation_tables(g)
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()
@@ -2509,10 +3401,15 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       g.aliases = g.aliases.insert(md.prefix + a.name.text, Alias { generics: generic_names(a.generics), target: a.target, home: m })
     }
   }
-  let mut done: Set[String] = Set.new()
+  let mut settled = Settled { g, done: Map.new() }
   for m in 0..<count {
-    for a in g.modules[m].program.aliases { done = check_alias(g, m, a, [], done)? }
+    for a in modules[m].program.aliases { settled = settle_alias(settled, m, a.name.text, [])?.0 }
   }
+  for m in 0..<count {
+    for e in modules[m].program.groups { if e.alias.is_some() { settled = settle_group(settled, m, e, [])?.0 } }
+  }
+  g = settled.g
+  for m in 0..<count { check_groups(g, m, names)? }
   for m in 0..<count {
     let md = g.modules[m]
     for c in md.program.consts { g.consts = g.consts.insert(md.prefix + c.name.text, lower(g, m, [], c.ty)?) }
@@ -2558,9 +3455,12 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       g.enums = g.enums.insert(name, EnumInfo { source: e, name, generics, tags, home: m })
     }
   }
+  supertrait_instances(g)?
+  g = impl_table(g)?
   for m in 0..<count {
     let md = g.modules[m]
     coherence(g, m)?
+    if m == 0 { overlaps(g)? }
     for i in md.program.impls {
       let outer = generic_names(i.generics)
       let owner = match i.target.kind {
@@ -2586,7 +3486,18 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
         }
         let sig = signature(g, m, owner + "." + member, outer, f)?
         let result = associated_type(g, m, i, sig.result)?
-        table = table.insert(member_key(g, m, i, member), FnSig { result, ..sig })
+        let mut params = sig.params
+        let mut row = sig.row
+        if types.has_applied_row(Ty.TyFn(params, result, row)) {
+          for k in 0..<params.len() { params[k] = associated_type(g, m, i, params[k])? }
+          row = own_row(g, m, i, row)
+          for (owner, item) in types.items(Ty.TyFn(params, result, row)) {
+            if owner == "Self" {
+              return Err(problem("SHK-N001", site, "unknown type 'Self." + item + "' in the signature of '" + member + "'"))
+            }
+          }
+        }
+        table = table.insert(member_key(g, m, i, member), FnSig { params, result, row, ..sig })
       }
       g.methods = g.methods.insert(owner, table)
     }
@@ -2598,9 +3509,13 @@ fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[
       values = unique(values, name, at(md.file, f.signature.name.span))?
       let mut seen: Set[String] = Set.new()
       if f.test || name == "main" {
-        for label in f.signature.effect_row.labels {
-          if !parser.builtin_effect(label.text) {
-            return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + label.text.replace("::", ".") + " at entry point"))
+        for i in 0..<f.signature.effect_row.labels.len() {
+          let label = f.signature.effect_row.labels[i]
+          for named in effect_labels(g, m, generic_names(f.signature.generics), label, ast.label_arguments(f.signature.effect_row, i))? {
+            if !parser.builtin_effect(named) {
+              let shown = if group_of(g, m, label.text).is_some() { types.show_label(named) } else { label.text.replace("::", ".") }
+              return Err(problem("SHK-E001", at(md.file, f.signature.name.span), "unhandled effect " + shown + " at entry point"))
+            }
           }
         }
       }
@@ -2633,4 +3548,91 @@ pub fn soa_row(g: Globals, site: Loc, row: Ty) -> Result[Unit, Problem] {
     _ => (),
   }
   Err(problem("SHK-T001", site, "Soa[T] stores one column per struct field, so T must be a struct, found " + types.show(row)))
+}
+
+@test
+fn trait_impls_have_receiver_patterns_and_do_not_overlap() {
+  let base = "trait Tag { fn tag(self: Self) -> String }\nstruct Box[T] { v: T }\nstruct Pair[A, B] { a: A, b: B }\n"
+  let body = " { fn tag(self: Self) -> String { \"\" } }\n"
+  let build = fn(source: String) { globals(load([("@", source)]).unwrap()) }
+  let g = build(base + "impl Tag for Box[Int]" + body + "impl Tag for Box[String]" + body + "impl[A] Tag for Pair[Int, A]" + body + "impl[B] Tag for Pair[String, B]" + body).unwrap()
+  let picked = fn(t: Ty) { choices(g, t, "Tag").iter().map(fn(c: Choice) { (c.info.id.index, c.values, c.open) }).collect() }
+  assert picked(Ty.TyNamed("Box", [Ty.TyInt])) == [(0, [], false)]
+  assert picked(Ty.TyNamed("Box", [Ty.TyString])) == [(1, [], false)]
+  assert picked(Ty.TyNamed("Box", [Ty.TyBool])) == []
+  assert picked(Ty.TyNamed("Box", [Ty.TyVar(0)])).len() == 2
+  assert picked(Ty.TyNamed("Pair", [Ty.TyInt, Ty.TyBool])) == [(2, [Ty.TyBool], false)]
+  assert g.methods.get("Box").unwrap().len() == 2
+  let rejected = [
+    ("impl[T] Tag for Box[T]", "impl Tag for Box[Int]", "Box[Int] overlaps impl[T] for Box[T]"),
+    ("impl Tag for Box[Int]", "impl[T] Tag for Box[T]", "impl[T] for Box[T] overlaps Box[Int]"),
+    ("impl Tag for Box[Int]", "impl Tag for Box[Int]", "duplicate trait implementation"),
+    ("impl[A] Tag for Pair[A, Int]", "impl[B] Tag for Pair[Int, B]", "overlaps"),
+    ("impl[A] Tag for Pair[A, A]", "impl Tag for Pair[Int, Int]", "overlaps"),
+    ("impl[T] Tag for T", "impl Tag for Box[Int]", "already covered by a blanket impl"),
+    ("impl Tag for Box[Int]", "impl[T] Tag for T", "a blanket impl cannot overlap"),
+  ]
+  for (left, right, message) in rejected {
+    let err = build(base + left + body + right + body).unwrap_err()
+    assert err.code == "SHK-T007" && err.message.contains(message)
+  }
+  assert build(base + "impl[A] Tag for Pair[A, A]" + body + "impl Tag for Pair[Int, String]" + body).is_ok()
+}
+
+@test
+fn an_operator_impl_without_an_operand_takes_its_own_type() {
+  let build = fn(source: String) { globals(load([("@", "struct Box[T] { v: T }\n" + source)]).unwrap()) }
+  let operator = fn(head: String, rhs: String) { "impl" + head + " { type Output = Int\n fn add(self: Self, rhs: " + rhs + ") -> Int { 1 } }\n" }
+  let own = operator(" Add for Box[Int]", "Self")
+  let same = operator(" Add[Box[Int]] for Box[Int]", "Box[Int]")
+  for (first, second) in [(own, same), (same, own), (operator("[T] Add for Box[T]", "Self"), same), (same, operator("[T] Add for Box[T]", "Self"))] {
+    assert build(first + second).unwrap_err().code == "SHK-T007"
+  }
+  assert build(own + operator(" Add[Int] for Box[Int]", "Int")).is_ok()
+  assert build(own + operator(" Add for Box[String]", "Self")).is_ok()
+}
+
+@test
+fn a_derived_impl_overlaps_a_handwritten_one() {
+  let build = fn(derived: String, name: String, target: String, member: String) {
+    let generic = if target == "S" { "" } else { "[T]" }
+    let field = if generic == "" { "Int" } else { "T" }
+    globals(load([("@", "@derive(" + derived + ")\nstruct S" + generic + " { v: " + field + " }\nimpl " + name + " for " + target + " { " + member + " }\n")]).unwrap())
+  }
+  for (derived, name, member) in [
+    ("Display", "Display", "fn to_string(self: Self) -> String { \"\" }"),
+    ("Eq", "Eq", "fn eq(self: Self, other: Self) -> Bool { true }"),
+    ("Eq, Hash", "Hash", "fn hash(self: Self) -> Int { 0 }"),
+    ("Eq, Ord", "Ord", "fn cmp(self: Self, other: Self) -> Int { 0 }"),
+  ] {
+    for target in ["S", "S[Int]"] {
+      assert build(derived, name, target, member).unwrap_err().code == "SHK-T007"
+    }
+  }
+  assert build("Eq", "Display", "S[Int]", "fn to_string(self: Self) -> String { \"\" }").is_ok()
+}
+
+@test
+fn implementations_across_modules_follow_the_orphan_rule() {
+  let geo = ("geo", "module geo\npub trait Tag { fn tag(self: Self) -> String }\npub struct Box[T] { pub v: T }\n")
+  let body = " { fn tag(self: Self) -> String { \"\" } }\n"
+  let build = fn(source: String) { globals(load([("@", "import geo.{Tag, Box}\nstruct Local { v: Int }\n" + source), geo]).unwrap()) }
+  assert build("impl Tag for Box[Local]" + body).is_ok()
+  assert build("impl Tag for Local" + body).is_ok()
+  for target in ["impl Tag for Box[Int]", "impl[T] Tag for Box[T]", "impl Tag for Int", "impl[T] Tag for T"] {
+    let err = build(target + body).unwrap_err()
+    assert err.code == "SHK-T007" && err.message.contains("orphan rule")
+  }
+}
+
+@test
+fn methods_of_an_impl_need_no_more_than_the_trait() {
+  let build = fn(declared: String, actual: String) {
+    globals(load([("@", "trait Show { fn show(self: Self) -> String }\ntrait Loud: Show { fn loud(self: Self) -> String }\ntrait Map { fn map[U" + declared + "](self: Self, x: U) -> U }\nstruct P { v: Int }\nimpl Map for P { fn map[U" + actual + "](self: Self, x: U) -> U { x } }\n")]).unwrap())
+  }
+  assert build(": Eq", ": Eq").is_ok() && build(": Eq", "").is_ok() && build(": Loud", ": Show").is_ok() && build(": Ord", ": Eq").is_ok()
+  for (declared, actual) in [("", ": Eq"), (": Show", ": Loud"), (": Eq", ": Eq + Show")] {
+    let err = build(declared, actual).unwrap_err()
+    assert err.message.contains("must not require more than the trait")
+  }
 }

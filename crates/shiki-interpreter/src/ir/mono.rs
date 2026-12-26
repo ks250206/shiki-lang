@@ -120,6 +120,7 @@ pub(super) fn specialize(
             .into_iter()
             .map(|f| f.expect("every registered instance is lowered"))
             .collect(),
+        groups: p.groups.clone(),
     })
 }
 

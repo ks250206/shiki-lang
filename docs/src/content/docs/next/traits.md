@@ -62,7 +62,7 @@ impl Area for Square {
 `impl Area for Rect` を `impl Rect` に変更すると、`r.area()` は呼び出せても `measure(r)` は `SHK-T007` になります。制約を満たすには `Area` を実装すると明示します。
 
 - メソッド名、引数と戻り値の型を宣言に合わせます。`effects` は宣言にあるものだけを使えます。`Console` を宣言したメソッドを、何も出力しない実装で `effects` なしに書くこともできます。実装の不足や重複、同じ型のフィールドとメソッドの名前の重複はエラーです。同じ名前のメソッドを宣言する 2 つのトレイトを 1 つの型に実装することもでき、`A.name(x)` のようにトレイトを指定して呼び分けます（[同名のメソッド](#同名のメソッド)）。
-- `impl` を書けるのは、トレイトか型のどちらかを宣言したモジュールです（孤児規則）。自分のモジュールのトレイトは、組み込みの型や他のモジュールの型にも実装できます（[組み込みの型に実装する](#組み込みの型に実装する)）。固有の `impl` は型を宣言したモジュールにだけ書けます。固有メソッドの公開には `pub fn` を使います。トレイトのメソッドは `trait` の公開範囲に従います。
+- `impl` を書けるのは、トレイトか型のどちらかを宣言したモジュールです（孤児規則）。`Box[Local]` のような受け手では、型引数にある型の宣言も数えます。自分のモジュールのトレイトは、組み込みの型や他のモジュールの型にも実装できます（[組み込みの型に実装する](#組み込みの型に実装する)）。固有の `impl` は型を宣言したモジュールにだけ書けます。固有メソッドの公開には `pub fn` を使います。トレイトのメソッドは `trait` の公開範囲に従います。
 - [関連型](../../guide/type-system/)で実装ごとに戻り値の型を指定できます。トレイトのメソッドに本体を書くと既定の実装になります（[既定の実装](#既定の実装)）。トレイトのメソッドは固有の型パラメータ（`fn fold[A](...)`）を持てます（[メソッドに型引数を付ける](#メソッドに型引数を付ける)）。型パラメータを持つトレイト（`trait Conv[T]`）も宣言できます（[型引数を持つトレイト](#型引数を持つトレイト)）。
 
 ## 複数の制約を使う
@@ -488,7 +488,45 @@ fn main() effects { Console } {
 (6, "123")
 ```
 
-トレイトのメソッドの型引数にはまだ制約を書けません。必要なら、トレイトの外の総称関数に制約を付けます（[ADR 0162](https://github.com/ks250206/shiki-lang/blob/main/specification/0162-trait-method-type-parameters-and-remaining-limits.md)）。
+型引数の宣言の規則は [ADR 0162](https://github.com/ks250206/shiki-lang/blob/main/specification/0162-trait-method-type-parameters-and-remaining-limits.md) にあります。
+
+## トレイトとメソッドの型引数に制約を付ける
+
+トレイトの型引数（`trait Holder[T: Eq]`）と、トレイトのメソッドの型引数（`fn map[U: Clone]`）にも制約を書けます。`+` で並べた制約や、型引数を持つトレイトの制約（`U: Conv[T]`）も使えます。既定の実装は、宣言した制約で使える操作だけを使います。
+
+```text title="trait-bounds.shiki"
+trait Clone { fn clone(self: Self) -> Self }
+impl Clone for Int { fn clone(self: Self) -> Self { self } }
+
+trait Mapper {
+  fn map[U: Clone](self: Self, x: U) -> U
+  fn both[U: Clone + Eq](self: Self, x: U) -> Bool { self.map(x) == x.clone() }
+}
+trait Holder[T: Eq] {
+  fn item(self: Self) -> T
+  fn holds(self: Self, x: T) -> Bool { self.item() == x }
+}
+
+struct Cup { v: Int }
+impl Mapper for Cup { fn map[U: Clone](self: Self, x: U) -> U { x.clone() } }
+impl Holder[Int] for Cup { fn item(self: Self) -> Int { self.v } }
+
+fn main() effects { Console } {
+  let c = Cup { v: 3 }
+  println(c.both(5).to_string())
+  println(c.holds(3).to_string())
+}
+```
+
+```text title="出力"
+true
+true
+```
+
+- メソッドを呼ぶ型が制約を満たさなければ、直接の呼び出しでも `T: Mapper` を通した呼び出しでも `SHK-T007` です。
+- `impl Holder[X] for P` と制約 `H: Holder[X]` では、`X` が `Eq` を実装していなければなりません。
+- 実装のメソッドは、トレイトより強い制約を要求できません。弱い制約や、制約のない型引数で実装することはできます。
+- この構文と次の[型引数ごとの実装](#型引数ごとにトレイトを実装する)は、配布版の Shiki CLI（Stage 2）だけが受け付けます。Stage 0 だけのビルドは `SHK-B002`、`shiki lint` や `--pipeline legacy` などの未対応の経路は `SHK-B001` で止まり、別の意味で実行することはありません（[ADR 0393](https://github.com/ks250206/shiki-lang/blob/main/specification/0393-trait-orthogonalization.md)）。
 
 ## 特定の型引数だけにメソッドを定義する
 
@@ -516,7 +554,42 @@ fn main() effects { Console } {
 3
 ```
 
-`Point { x: 1, y: 2 }.norm2()` は `SHK-T001` です。同じ型の `impl` どうしで同じ名前のメソッドは宣言できないので、`Point[F64]` と `Point[Int]` に別々の `norm2` は書けません。詳しくは [ADR 0142](https://github.com/ks250206/shiki-lang/blob/main/specification/0142-specification-examples-and-specialized-impls.md) にあります。トレイトは型のすべての具体化に対して実装するので、`impl Display for Point[F64]` は `SHK-T007` です。`impl[T] Display for Point[T]` と書くか、固有の `impl Point[F64]` にメソッドを書きます（[ADR 0162](https://github.com/ks250206/shiki-lang/blob/main/specification/0162-trait-method-type-parameters-and-remaining-limits.md)）。
+`Point { x: 1, y: 2 }.norm2()` は `SHK-T001` です。同じ型の `impl` どうしで同じ名前のメソッドは宣言できないので、`Point[F64]` と `Point[Int]` に別々の `norm2` は書けません。詳しくは [ADR 0142](https://github.com/ks250206/shiki-lang/blob/main/specification/0142-specification-examples-and-specialized-impls.md) にあります。型引数ごとに違う同じ名前のメソッドが必要なら、トレイトを使います。
+
+## 型引数ごとにトレイトを実装する
+
+`impl Tag for Box[Int]` のように、総称型の特定の型引数にだけトレイトを実装できます。`Box[Array[T]]` や `Pair[A, A]` のような形も書けます。呼び出しは値の型に合う実装を選び、既定の実装の `self` もその型です。
+
+```text title="specialized-impls.shiki"
+trait Tag {
+  fn tag(self: Self) -> String
+  fn twice(self: Self) -> String { self.tag() + self.tag() }
+}
+struct Box[T] { v: T }
+
+impl Tag for Box[Int] { fn tag(self: Self) -> String { "n" + self.v.to_string() } }
+impl Tag for Box[String] { fn tag(self: Self) -> String { self.v } }
+impl[T: Tag] Tag for Box[Box[T]] { fn tag(self: Self) -> String { "[" + self.v.v.tag() + "]" } }
+
+fn show[T: Tag](x: T) -> String { x.twice() }
+
+fn main() effects { Console } {
+  println(show(Box { v: 1 }))
+  println(show(Box { v: "ab" }))
+  println(Box { v: Box { v: Box { v: 2 } } }.tag())
+}
+```
+
+```text title="出力"
+n1n1
+abab
+[n2]
+```
+
+- 1 つの型に合う実装は 1 つだけです。`impl[T] Tag for Box[T]` と `impl Tag for Box[Int]` のように両方に合う型があれば、書いた順や制約に関係なく `SHK-T007` です。より具体的な実装を優先する規則はありません。`Pair[A, Int]` と `Pair[B, String]` のように重ならない実装は並べて書けます。
+- 合う実装のない型（上の例の `Box[Bool]`）でメソッドを呼ぶか、制約に渡すと `SHK-T007` か `SHK-N001` です。
+- 孤児規則では、受け手の型引数にある自分のモジュールの型も数えます。他のモジュールの `Tag` と `Box` に対して、`impl Tag for Box[Local]` は書けますが、`impl Tag for Box[Int]` は書けません。
+- 受け手は型そのものの名前で書きます。型の別名には実装できません（[ADR 0393](https://github.com/ks250206/shiki-lang/blob/main/specification/0393-trait-orthogonalization.md)）。
 
 ## 構造体の型引数に制約を付ける
 
@@ -683,11 +756,11 @@ fn main() effects { Console } {
 
 - どちらの `conv` を呼ぶかは、`let s: String = p.conv()` のような期待される型、制約 `X: Conv[String]`、または `Conv[Int].conv(p)` で決まります。決まらなければ `SHK-T007` です。
 - `impl` と制約には具体的な型を書きます。`impl[T] Conv[T] for Wrapper[T]` や `fn f[T, X: Conv[T]]` のように型パラメータを書くと `SHK-T007` です。
-- 型引数を持つトレイトは関数の制約にだけ書けます。構造体と `impl` の制約、親トレイト、`dyn Conv[Int]` にはまだ使えません。型引数には制約を書けません（[ADR 0161](https://github.com/ks250206/shiki-lang/blob/main/specification/0161-generic-traits.md)）。
+- 型引数を持つトレイトは、関数とトレイトのメソッドの制約に書けます。構造体と `impl` の制約にはまだ使えません。`dyn` と親トレイトでの使い方は「[型引数を持つトレイトのオブジェクト](#型引数を持つトレイトのオブジェクト)」にあります。型引数の制約は「[トレイトとメソッドの型引数に制約を付ける](#トレイトとメソッドの型引数に制約を付ける)」にあります（[ADR 0161](https://github.com/ks250206/shiki-lang/blob/main/specification/0161-generic-traits.md)）。
 
 ## 組み込みの型に実装する
 
-自分のモジュールで宣言したトレイトは、`Int`・`F64`・`Bool`・`Char`・`String`・`Unit`・固定幅整数（`U8` など）と、`Array[T]`・`Option[T]`・`Result[T, E]`・`Map[K, V]`・`Set[T]`・タプル（`(A, B)` から 12 要素まで）に実装できます。型引数を持つ型は、`impl[T: Show] Show for Array[T]` のようにすべての具体化に対して実装します。
+自分のモジュールで宣言したトレイトは、`Int`・`F64`・`Bool`・`Char`・`String`・`Unit`・固定幅整数（`U8` など）と、`Array[T]`・`Option[T]`・`Result[T, E]`・`Map[K, V]`・`Set[T]`・タプル（`(A, B)` から 12 要素まで）に実装できます。型引数を持つ型は、`impl[T: Show] Show for Array[T]` のようにすべての具体化に対して実装するか、[型引数ごとに実装](#型引数ごとにトレイトを実装する)します。
 
 ```shiki
 trait Show {
@@ -837,3 +910,50 @@ fn main() effects { Console } {
 `dyn` にできるのは、値の型を知らなくても全メソッドを呼べるトレイトだけです。関連型を宣言するトレイト、`self` 以外の引数や戻り値に `Self` を使うトレイト（`fn merge(self: Self, other: Self) -> Self` など）、`self` のない関数を宣言するトレイト、`dyn` にできない親トレイトを持つトレイトは `SHK-T007` になります。こうしたトレイトも型パラメータの制約には使えます。詳しい規則は [ADR 0080](https://github.com/ks250206/shiki-lang/blob/main/specification/0080-dyn-trait.md) を参照してください。
 
 `dyn` は型の位置でトレイト名の前に書いたときだけ特別な意味を持ちます。`dyn` という名前の変数や型を使う既存のコードはそのまま動きます。
+
+## 型引数を持つトレイトのオブジェクト
+
+`dyn Source[Int]` は、型引数を持つトレイトの 1 つの具体化のオブジェクトです。`dyn m.Source[Int]` のように別のモジュールのトレイトも使え、同じモジュールで制約としても使えます。
+
+```text title="generic-objects.shiki"
+trait Named { fn name(self: Self) -> String }
+trait Source[T: Eq] {
+  fn next(self: Self) -> T
+  fn gives(self: Self, x: T) -> Bool { self.next() == x }
+}
+trait Sensor[T]: Source[T] + Named { fn unit(self: Self) -> String }
+
+struct Thermo { celsius: Int }
+struct Label { text: String }
+impl Named for Thermo { fn name(self: Self) -> String { "thermo" } }
+impl Source[Int] for Thermo { fn next(self: Self) -> Int { self.celsius } }
+impl Sensor[Int] for Thermo { fn unit(self: Self) -> String { "C" } }
+impl Source[String] for Label { fn next(self: Self) -> String { self.text } }
+
+fn read(s: dyn Source[Int]) -> Int { s.next() }
+fn same[T: Eq, S: Source[T]](s: S, x: T) -> Bool { s.gives(x) }
+
+fn main() effects { Console } {
+  let sensors: Array[dyn Sensor[Int]] = [Thermo { celsius: 20 }, Thermo { celsius: 25 }]
+  for s in sensors { println(s.name() + " " + read(s).to_string() + s.unit()) }
+  let label: dyn Source[String] = Label { text: "ok" }
+  println(label.gives("ok"))
+  println(same(sensors[0], 21))
+}
+```
+
+```text title="実行結果"
+thermo 20C
+thermo 25C
+true
+false
+```
+
+- `dyn Source[Int]` と `dyn Source[String]` は別の型です。親トレイトへは、型引数を当てはめた形で変換できます。`dyn Sensor[Int]` は `dyn Source[Int]` や `dyn Named` になりますが、`dyn Source[String]` にはなりません（`SHK-T001`）。
+- 型引数はトレイトの制約を満たす必要があります。`Eq` を実装しない `X` では、`dyn Source[X]` は `SHK-T007` です。
+- `+ Send` と `+ Sync` はほかのオブジェクトと同じです。`dyn Source[Int] + Send` には `Send` を満たす値だけを入れられます。
+- 型引数には決まった型だけを書けます。`fn f[T]` の中では、`dyn Source[T]` の代わりに制約 `S: Source[T]` を使います。`dyn Source[S.Item]` のようなパラメータの関連型も書けません。
+- メソッド自身が型引数を持つもの、`Self` を返すもの、関連型を持つものは、型引数を持つトレイトでも `dyn` にできません（`SHK-T007`）。
+- 1 つのオブジェクトが同じ親トレイトの 2 つの具体化を持つときは、`Source[Int].next(x)` のように指定して呼びます。
+
+この書き方と、型引数を付けた親トレイトには、配布版の Shiki CLI（Stage 2）が必要です。Stage 0 だけのビルドは `SHK-B002` で停止します。詳しい規則は [ADR 0395](https://github.com/ks250206/shiki-lang/blob/main/specification/0395-structural-dyn-generic.md) を参照してください。

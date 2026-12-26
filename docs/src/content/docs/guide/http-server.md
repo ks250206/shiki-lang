@@ -151,7 +151,7 @@ async fn fetch_example() -> Result[String, String] effects { Async, Clock, Netwo
 
 - GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS を扱います。クライアントのパスは `/` から始め、フラグメントを含めません。`web.request`・`web.https`・`web.send` はリダイレクトを自動で追いません（リダイレクト追従・自動展開・Cookie・プロキシには `web.client` と `web.fetch` を使います）。
 - ステータスは 200〜599 です。204、205、304 の本文は空にします。ヘッダーは UTF-8 で 100 個まで、ヘッダー全体は 64 KiB までです。本文の上限はポリシーの `body_limit`（1 バイト〜1 MiB）で決まり、サーバーの受信と送信、クライアントの送信に使います。指定しない場合、サーバーの受信本文は `receive_limit`（既定 64 KiB）、送信本文は 64 KiB です。上限を超える要求は 413、送信できない大きさの応答は 500 になります。Host や Content-Length など、接続と転送に関わるヘッダーは処理系が設定します。
-- `listen` だけを指定した場合の待受はループバックに限ります。ほかの端末から接続するには [`http_clients` で接続元の範囲を指定](../concurrency/)します。サーバーあたり同時 32 接続、HTTP/2 は 1 接続あたり 16 ストリーム、処理中 64 件、受信キュー 32 件が上限です。
+- `listen` だけを指定した場合の待受はループバックに限ります。ほかの端末から接続するには [`http_clients` で接続元の範囲を指定](../concurrency/)します。既定の上限はサーバーあたり同時 32 接続、HTTP/2 は 1 接続あたり 16 ストリーム、並行ハンドラー 32 件、応答タイムアウト 10 秒です。これらはポリシーと `web.ServeOptions` で調整できます（下の[接続上限・タイムアウト・接続元 IP と WebSocket アップグレード](#接続上限タイムアウト接続元-ip-と-websocket-アップグレード)）。
 
 - 大きな本文や、少しずつ届くイベントには[ストリーミング](../http-streaming/)を使います。本文をメモリにまとめないので、1 MiB を超えるファイルも送受信できます。
 
@@ -217,14 +217,14 @@ async fn slow(req: http.Request) -> Result[http.Response, String] effects { Asyn
 
 async fn serve() -> Result[Unit, String] effects { Async, Network, Clock } {
   let server = await Http.listen("127.0.0.1:8080")?
-  let options = web.ServeOptions { count: 0, limit: 4 }
+  let options = web.ServeOptions { count: 0, limit: 4, .. }
   await web.serve_concurrent(server, slow, options)
 }
 ```
 
 `/slow` の処理中に `curl http://127.0.0.1:8080/fast` を送ると、すぐに `done /fast` が返ります。
 
-- `web.serve_options()` は既定値（`count` 0、`limit` 8）を返します。`limit` は 1〜32、`count` は 0 以上です。範囲外なら受信前に `Err` を返します。
+- `web.serve_options()` は既定値（`count` 0、`limit` 8、`max_connections`/`max_h2_streams`/`response_timeout_ms` は `None`）を返します。`limit` は 1〜ポリシーの `http_max_handlers`（既定 32）、`count` は 0 以上です。範囲外や上限超過は受信前に `Err` を返します。
 - 外側の `Task.join` や `Task.select` が使うワーカーも合計 32 個の上限に含まれます。外側が 2 並列なら、`limit` が 32 でもサーバー側は最大 16 並列です。ハンドラー内でさらにタスクを並行実行する場合は、その分も見込んで `limit` を小さくしてください。ワーカーの上限を超えると `serve_concurrent` は `Err` を返します。
 - 別のタスクで `Http.close(server)` を実行すると、待受中のタスクと処理中のハンドラーの両方が中止され、`serve_concurrent` は `Err("HTTP server closed")` を返します。
 - 空いたハンドラーが次の要求を受け取ります。失敗の扱いは `serve_async` と同じで、500 を返して待受を続け、件数を指定した場合は最初のエラーを返します。
@@ -251,7 +251,7 @@ async fn serve(config: Config) -> Result[Unit, String] effects { Async, Network 
     http.text(200, config.greeting + " #" + count.to_string())
   }
   let server = (await Http.listen("127.0.0.1:8080"))?
-  await web.serve_concurrent(server, handler, web.ServeOptions { count: 0, limit: 4 })
+  await web.serve_concurrent(server, handler, web.ServeOptions { count: 0, limit: 4, .. })
 }
 ```
 
@@ -320,3 +320,66 @@ list /api/notes?page=2
 `http.route_params("GET", "/items/{id}", handle, fallback)` は、第 2 引数に `Array[(String, String)]` を取る関数 `handle` にパス変数を渡します。メソッドやパスが一致しなければ `fallback`、不正なエンコードなら 400 を返します。`http.path_params(pattern, req)?` でも同じ照合ができ、一致しない場合は `None` です。従来の `http.route` は完全一致のままです。
 
 `/items/A+B?tag=a+b&tag=c%2Bd` の変数は `[("id", "A+B")]`、`http.query(req)?` の結果は `[("tag", "a b"), ("tag", "c+d")]` です。区切ってから UTF-8 を復号するので、重複や空の値も残ります。リクエスト先は 8,192 バイト、変数とクエリの組はそれぞれ最大 256 件です。
+
+## 接続上限・タイムアウト・接続元 IP と WebSocket アップグレード
+
+[ADR 0392](https://github.com/ks250206/shiki-lang/blob/main/specification/0392-http-server-extensions.md) により、インタプリタと Native Core（`--pipeline core`）の双方で次の 4 つの拡張を利用できます。
+
+### 接続元 IP アドレス（`remote_addr`）
+
+`web.accept` が返す `web.Incoming` と、`web.accept_stream` / `web.serve_stream` が渡す `web.StreamIncoming` は、`remote_addr: String`（例: `"127.0.0.1:54321"`、`"[::1]:54321"`）を持ちます。`Http.accept` を直接使う場合は `await web.remote_addr(exchange)?` でも取得できます。純粋な `http.Request` の構造体定義は変わらないため、既存の単体テストや純粋ハンドラーを壊しません。
+
+### 同一ポートでの WebSocket アップグレード
+
+`Http.listen` / `Https.listen`（および `web.listen_stream` / `web.listen_stream_tls`）で待ち受けるサーバー上で、通常の HTTP ルートと WebSocket ルートを同じポートで共存できます。
+
+```shiki
+import std.http
+import std.web
+
+async fn handle(item: web.StreamIncoming) -> Result[Unit, String] effects { Async, Network } {
+  if item.path == "/ws" && item.is_websocket_upgrade() {
+    let ws = (await web.upgrade_stream_websocket(item))?
+    while let Some(msg) = (await WebSocket.recv_text(ws))? {
+      (await WebSocket.send_text(ws, "echo:" + msg))?
+    }
+    return await WebSocket.close(ws)
+  }
+  await web.respond_whole(item, http.text(200, "peer=" + item.remote_addr)?)
+}
+```
+
+- `web.Incoming` には `web.upgrade_websocket(item)` / `web.upgrade_websocket_with_headers(item, headers)`、`web.StreamIncoming` には `web.upgrade_stream_websocket(item)` / `web.upgrade_stream_websocket_with_headers(item, headers)` を使います。
+- RFC 6455 に従い、HTTP/1.1・`GET`・本文なし・`Upgrade: websocket`・`Connection: Upgrade`・`Sec-WebSocket-Version: 13`・16 バイト Base64 の `Sec-WebSocket-Key` を検証し、`101 Switching Protocols` と `Sec-WebSocket-Accept` を返して標準の `WebSocket` ハンドルを返します。
+- HTTP/2 接続上の要求に対するアップグレードは `"WebSocket upgrade requires HTTP/1.1"` で安全に拒否され、接続自体は壊れません。`Upgrade: h2c` など WebSocket 以外のアップグレードは従来通り 405 で拒否します。
+- 検証に失敗した場合、交換（`HttpExchange`）は未応答のまま残るため、ハンドラーから 400 や 426 を返すことができます。
+
+### 同時接続数・HTTP/2 ストリーム数・並行ハンドラー数・応答タイムアウトの設定
+
+`policy.json` で上限を設定し、`web.ServeOptions`（または `web.configure_server` / `web.listen_with` / `web.listen_tls_with`）でサーバーごとの値を指定します。
+
+| ポリシーキー | 既定値 | 許容範囲 | `web.ServeOptions` フィールド |
+| --- | --- | --- | --- |
+| `http_max_connections` | `32` | `1..=1024` | `max_connections: Option[Int]`（`None` でポリシー値） |
+| `http_max_h2_streams` | `16` | `1..=256` | `max_h2_streams: Option[Int]`（`None` でポリシー値） |
+| `http_max_handlers` | `32` | `1..=256` | `limit: Int`（既定 `8`、`1..=http_max_handlers`） |
+| `http_response_timeout_ms` | `timeout_ms`（既定 `10000`） | `1..=600000` | `response_timeout_ms: Option[Int]`（`None` でポリシー値） |
+
+0 や負数、ポリシー上限を超える指定は暗黙の切り詰めを行わず `Err` で拒否（fail-closed）します。`web.listen_with` / `web.listen_tls_with` は待受開始前に設定を適用するため、最初の接続から上限が有効です。また、`response_timeout_ms` は `accept` / `accept_stream` でハンドラーへ渡された時点から `respond` までを計測します。
+
+> **移行メモ（`web.ServeOptions` 構造体リテラル）**: Shiki の既定値付き構造体リテラルは、省略するフィールドがある場合に末尾の `..` が必要です。従来の 2 フィールド表記（`web.ServeOptions { count: 0, limit: 4 }`）は `web.ServeOptions { count: 0, limit: 4, .. }`（または `web.ServeOptions { limit: 4, ..web.serve_options() }`）のように `..` を付けてください。純粋な `http.Request` 構造体は変更されていないため移行は不要です。
+
+```shiki
+import std.web
+
+async fn open() -> Result[HttpServer, String] effects { Async, Network } {
+  let options = web.ServeOptions {
+    count: 0,
+    limit: 16,
+    max_connections: Some(64),
+    max_h2_streams: Some(32),
+    response_timeout_ms: Some(30000),
+  }
+  await web.listen_with("127.0.0.1:8080", options)
+}
+```

@@ -4,6 +4,7 @@
 
 #[allow(dead_code)]
 mod lines;
+mod test_report;
 use lines::Lines;
 #[path = "backend/object/table.rs"]
 mod table;
@@ -154,10 +155,30 @@ fn emit(dir: &Path) -> Result<(), Failure> {
     emit_input(dir, input, "")
 }
 
+/// Runtime diagnostic vocabulary shared by text and structured native reports.
+pub fn runtime_code(code: &str) -> Option<&'static str> {
+    [
+        "SHK-B001", "SHK-B002", "SHK-E001", "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004",
+        "SHK-R005", "SHK-R006", "SHK-R007", "SHK-R008", "SHK-R009", "SHK-R010", "SHK-R011",
+        "SHK-R012",
+    ]
+    .into_iter()
+    .find(|x| *x == code)
+}
+
 // Called with a borrowed HostText slice, never a path to an IR file.
-fn emit_binary(dir: &Path, data: &[u8], policy: &str) -> i64 {
+fn emit_binary(dir: &Path, data: &[u8], policy: &str, tests: Option<&str>) -> i64 {
     emit_status(dir, || {
-        let input = core_bin::decode(data).map_err(|e| (1, e.to_string()))?;
+        let mut input = core_bin::decode(data).map_err(|e| (1, e.to_string()))?;
+        if let Some(selection) = tests {
+            if std::env::var("SHIKI_TEST_CORE_FAULT").as_deref() == Ok("unsupported-test-emission")
+            {
+                return Err((3, "unsupported test emission (injected)".into()));
+            }
+            compiler_host::test_runner::install(&mut input.core, selection).map_err(|e| (3, e))?;
+            // A test program has no `main` until the dispatcher is installed.
+            compiler_host::test_fault("decoded-main-result", &mut input.core);
+        }
         if dir.join("capture").is_file() {
             write(
                 dir,

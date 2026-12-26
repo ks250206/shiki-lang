@@ -105,6 +105,7 @@ fn program(rest: Vec<core::Function>) -> Program<core::Function> {
             },
         ],
         functions,
+        groups: vec![],
     }
 }
 

@@ -685,6 +685,14 @@ fn an_invalid_policy_stops_the_program() {
         json!({"stream_limit": 0}),
         json!({"stream_limit": (1 << 30) + 1}),
         json!({"idle_timeout_ms": 600_001}),
+        json!({"http_max_connections": 0}),
+        json!({"http_max_connections": 1025}),
+        json!({"http_max_h2_streams": 0}),
+        json!({"http_max_h2_streams": 257}),
+        json!({"http_max_handlers": 0}),
+        json!({"http_max_handlers": 257}),
+        json!({"http_response_timeout_ms": 0}),
+        json!({"http_response_timeout_ms": 600_001}),
     ] {
         fs::write(case.path("policy.json"), policy.to_string()).unwrap();
         let o = finish(spawn(case.native("app", 2, &["127.0.0.1:1"])));
@@ -1747,4 +1755,112 @@ fn http_client_extensions_match_the_interpreter() {
             "limits_small:host=localhost:{port_b} len=512\nlimits_post_eq:true true\nlimits_recv_eq:true true\n"
         )
     );
+}
+
+/// Issue #763 / ADR 0392: Same-port HTTP->WebSocket upgrade (plain + TLS),
+/// HTTP/2 upgrade refusal, remote_addr, configurable connection / H2 stream /
+/// handler limits, and configurable accept->respond response timeout on
+/// Interpreter and Native Core (`--pipeline core`).
+#[test]
+fn http_server_extensions_match_the_interpreter() {
+    let (plain, secure) = (address(), address());
+    let both = json!([plain, secure]);
+    let mut policy = json!({
+        "clock": true,
+        "network": both,
+        "listen": both,
+        "http_max_connections": 4,
+        "http_max_h2_streams": 4,
+        "http_max_handlers": 4,
+        "http_response_timeout_ms": 2500
+    });
+    let case = Case::new(fixture!("server_ext"), &policy);
+    certificate(&case, &mut policy, &secure, &["localhost"]);
+    fs::write(case.path("policy.json"), policy.to_string()).unwrap();
+
+    let out = case.compare(&["main", &plain, &secure], || {});
+    assert_eq!(
+        out,
+        "peer_ok ws_ok\ntls_h2_ws_ok\nlimits_timeout_ok\nlisten_with_queue_ok\n"
+    );
+
+    // Second policy run on the SAME compiled native binary:
+    // extended http_response_timeout_ms (3000) > timeout_ms (400).
+    let ext_addr = address();
+    let ext_policy = json!({
+        "clock": true,
+        "listen": [&ext_addr],
+        "timeout_ms": 400,
+        "http_response_timeout_ms": 3000
+    });
+    fs::write(case.path("policy.json"), ext_policy.to_string()).unwrap();
+    let run_extended = |run_cmd: &mut dyn FnMut() -> Output| {
+        let raw_addr = ext_addr.clone();
+        let peer = std::thread::spawn(move || {
+            let mut s = loop {
+                if let Ok(s) = TcpStream::connect(&raw_addr) {
+                    break s;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            s.write_all(b"GET /ext HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        });
+        let output = run_cmd();
+        let resp = peer.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp:?}");
+        assert!(resp.ends_with("extended-ok"), "{resp:?}");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(text(&output.stdout), "extended_ok\n");
+    };
+    run_extended(&mut || case.interpreter(&["extended", &ext_addr]));
+    run_extended(&mut || finish(spawn(case.native("app", 2, &["extended", &ext_addr]))));
+
+    // Third policy run on the SAME compiled native binary:
+    // non-power-of-two http_max_handlers=40 genuinely runs >=36 concurrent handlers (>32).
+    let hi_addr = address();
+    let hi_policy = json!({
+        "clock": true,
+        "listen": [&hi_addr],
+        "http_max_connections": 64,
+        "http_max_handlers": 40
+    });
+    fs::write(case.path("policy.json"), hi_policy.to_string()).unwrap();
+    let run_handlers40 = |run_cmd: &mut dyn FnMut() -> Output| {
+        let burst_addr = hi_addr.clone();
+        let burst = std::thread::spawn(move || {
+            loop {
+                if TcpStream::connect(&burst_addr).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let mut handles = Vec::new();
+            for i in 0..40 {
+                let target = burst_addr.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut s = TcpStream::connect(&target).unwrap();
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                    let req = format!(
+                        "GET /hold/{i} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                    );
+                    s.write_all(req.as_bytes()).unwrap();
+                    let mut resp = String::new();
+                    let _ = s.read_to_string(&mut resp);
+                    resp.starts_with("HTTP/1.1 200 OK")
+                }));
+            }
+            handles.into_iter().all(|h| h.join().unwrap())
+        });
+        let output = run_cmd();
+        assert!(burst.join().unwrap());
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(text(&output.stdout), "handlers_40_ok\n");
+    };
+    run_handlers40(&mut || case.interpreter(&["handlers40", &hi_addr]));
+    run_handlers40(&mut || finish(spawn(case.native("app", 4, &["handlers40", &hi_addr]))));
 }

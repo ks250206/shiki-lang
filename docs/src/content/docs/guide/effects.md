@@ -117,3 +117,60 @@ fn main() effects { Console } {
 ハンドラーが `return` で代替値を返しても本体は続きます。`Err` を返した場合、本体側で `?` を使うと早期終了します。ハンドラーがトラップすると本体は再開せず、ハンドラーから本体、呼び出し元へと登録の逆順に後始末します。`errdefer` はそのスコープが `Err` またはトラップで終わるときだけ実行します。
 
 中断と再開の規則は [ADR 0280](https://github.com/ks250206/shiki-lang/blob/main/specification/0280-effect-handler-suspension-cleanup-and-stack-switching.md) を参照してください。
+
+## 操作をまとめて扱う
+
+次の構文には Stage 2 を含む配布版の CLI が必要です。
+
+値の読み書きのように組で使う操作は、1 つのエフェクトにまとめられます。`Store[T]` は型引数を取るので、`Store[Int]` と `Store[String]` は別のエフェクトになります。
+
+```text title="store.shiki"
+effect Store[T] {
+  fn get() -> T
+  fn put(v: T)
+}
+
+fn add(n: Int) -> Int effects { Store[Int] } {
+  Store[Int].put(Store[Int].get() + n)
+  Store[Int].get()
+}
+
+fn with_cell[R](start: Int, body: fn() -> R effects { Store[Int] | e }) -> R effects { State | e } {
+  let cell = Cell.new(start)
+  Store[Int].handle(body, {
+    get: fn() effects { State } { cell.get() },
+    put: fn(v: Int) effects { State } { cell.set(v) },
+  })
+}
+
+fn main() effects { Console, State } {
+  println(with_cell(40, fn() effects { Store[Int] } { add(2) }))
+}
+```
+
+```text title="実行結果"
+42
+```
+
+`Store[Int].handle` には全操作の節を渡します。`put` を忘れたり、同じ名前を 2 度書いたりすると `SHK-E001` になります。変数名が操作名と同じなら `{ get, put }` と略せます。
+
+節の実行中は組全体のハンドラーが外れます。`put` の節から `Store[Int].get()` を呼ぶと、同じハンドラーの `get` ではなく外側の `Store[Int]` のハンドラーに届きます。外側にハンドラーがなければ、エフェクトが `main` まで残り、コンパイルエラーになります。
+
+グループのハンドラーは同期関数だけで使えます。操作が 1 つなら `effect Ask[T](prompt: String) -> T` と書き、`Ask[Int]("n")` と呼びます。
+
+## エフェクトの列に名前を付ける
+
+`effect group` は、よく一緒に使うエフェクトの別名です。
+
+```text
+effect group Audit = { Console, Store[Int] }
+
+fn audited(n: Int) -> Int effects { Audit } {
+  println(n)
+  add(n)
+}
+```
+
+`audited` の型に `Audit` は残らず、`Console` と `Store[Int]` を宣言したのと同じ扱いになります。`shiki.lock`、SBOM、`shiki add` も展開した名前を示すので、`Network` を含む別名を使う依存パッケージには `Network` と表示されます。
+
+設計は [ADR 0398](https://github.com/ks250206/shiki-lang/blob/main/specification/0398-generic-effects-and-effect-groups.md) にあります。

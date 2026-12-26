@@ -13,7 +13,6 @@ import ast
 import lexer
 import local as local_check
 import origin
-import origins as origin_map
 import parser
 import places
 import upcast
@@ -58,34 +57,8 @@ pub fn prepare(sources: Array[(String, String)]) -> Result[(infer.Checked, Adapt
 
 // `parsed` holds trees of `sources` by module path.
 pub fn prepare_with(sources: Array[(String, String)], parsed: Map[String, ast.Program]) -> Result[(infer.Checked, Adapted), Problem] {
-  let mut sites: Array[Array[(Int, Int, Int)]] = []
-  let mut unchanged_trees = parsed
-  let mut special_changes: Map[Int, String] = Map.new()
-  for (i, (key, text)) in sources.iter().enumerate() {
-    match parser.specialize_marked_mapped(text) {
-      Some((marked, moved)) => {
-        unchanged_trees = unchanged_trees.remove(key.split("\0")[0])
-        special_changes = special_changes.insert(i, marked)
-        sites = sites.push(moved)
-      },
-      None => { sites = sites.push([]) },
-    }
-  }
-  // Report a problem where the source as written has it.
-  let shifts = sites
-  let written = fn(p: Problem) {
-    if p.at.file < 0 || p.at.file >= shifts.len() || shifts[p.at.file].is_empty() { p } else {
-      let moved = shifts[p.at.file]
-      let limit = sources[p.at.file].1.byte_len()
-      Problem { at: Loc { file: p.at.file, start: parser.unspecialize(moved, p.at.start, limit), end: parser.unspecialize(moved, p.at.end, limit) }, ..p }
-    }
-  }
-  let special = adapt_changed(unchanged(sources), special_changes)
-  let specialized = special.files
-  let modules = resolve.load_with(specialized, unchanged_trees).map_err(written)?
-  let g = resolve.globals(origin_map.spelled(origin_map.from_adapted(special.origins), modules, specialized, sources)).map_err(written)?
-  let checked = infer.check(g).map_err(written)?
-  finish(special, checked)
+  let g = resolve.globals(resolve.load_with(sources, parsed)?)?
+  finish(unchanged(sources), infer.check(g)?)
 }
 
 // The position in the source as written of a span in the checked program.
@@ -180,35 +153,10 @@ fn binding_problem(p: Problem) -> Bool {
 pub fn hosted(files: Adapted, checked: infer.Checked) -> Adapted { adapt_changed(files, places.changed(files.files, checked)) }
 
 pub fn host_sources(sources: Array[(String, String)]) -> Adapted {
-  let mut sites: Array[Array[(Int, Int, Int)]] = []
-  let mut special_changes: Map[Int, String] = Map.new()
-  for (i, (_, text)) in sources.iter().enumerate() {
-    match parser.specialize_marked_mapped(text) {
-      Some((marked, moved)) => {
-        special_changes = special_changes.insert(i, marked)
-        sites = sites.push(moved)
-      },
-      None => { sites = sites.push([]) },
-    }
-  }
-  let special = adapt_changed(unchanged(sources), special_changes)
-  let files = special.files
-  let (c, errors) = match check_lenient(files) { Ok(pair) => pair, Err(_) => return special }
-  let mut problems: Array[Problem] = []
-  for p in errors {
-    if !binding_problem(p) { continue }
-    let i = p.at.file
-    let source = sources[i].1
-    if sites[i].is_empty() { problems = problems.push(p) } else {
-      let moved = sites[i]
-      let start = parser.unspecialize(moved, p.at.start, source.byte_len())
-      let end = parser.unspecialize(moved, p.at.end, source.byte_len())
-      problems = problems.push(Problem { at: Loc { file: i, start, end }, ..p })
-    }
-  }
-  let special = Adapted { problems, ..special }
-  let bound = adapt_changed(special, arguments.changed(files, c))
-  let checked = if bound.files == files { c } else {
+  let (c, errors) = match check_lenient(sources) { Ok(pair) => pair, Err(_) => return unchanged(sources) }
+  let special = Adapted { problems: errors.iter().filter(binding_problem).collect(), ..unchanged(sources) }
+  let bound = adapt_changed(special, arguments.changed(sources, c))
+  let checked = if bound.files == sources { c } else {
     match check_lenient(bound.files) { Ok((checked, _)) => checked, Err(_) => return bound }
   }
   let result = adapt_changed(bound, upcast.changed(checked, bound.files))
@@ -282,8 +230,60 @@ fn explicit_const_arguments_and_direct_dyn_dispatch() {
   assert check_package([("@", frame + " fn f(v: Vector[Int, 2]) -> Frame[2] { Frame[2].of(v) }")]).is_ok()
   let box = "struct Box[T] { v: T } impl[T] Box[T] { fn of(v: T) -> Box[T] { Box { v } } }"
   assert check_package([("@", box + " fn f(v: Simd[Int, 4]) -> Box[Simd[Int, 4]] { Box[Simd[Int, 4]].of(v) }")]).is_ok()
+  // The kind `Nat` of a const parameter is not a trait bound of the impl.
+  let ring = "trait Size { fn size(self: Self) -> Int }\nstruct Ring[const N: Nat] { step: Int }\nimpl[const N: Nat] Size for Ring[N] { fn size(self: Self) -> Int { N * self.step } }\n"
+  assert describe(check_package([("@", ring + "fn f[X: Size](x: X) -> Int { x.size() }\nfn g(x: dyn Size) -> Int { x.size() }\nfn h(r: Ring[3]) -> Int { f(r) + g(r) }\n")])).iter().all(fn(line: String) { !line.starts_with("!") })
+  // `Out = Int` in a bound constrains an associated type. It is no argument.
+  let swap = "trait Swap[T] { type Out\n fn swap(self: Self, x: T) -> Self.Out }\n"
+  assert check_package([("@", swap + "fn f[X: Swap[Int, Out = Int] + Swap[String, Out = String]](x: X) -> Int { Swap[Int].swap(x, 1) }")]).is_ok()
+  let user = "trait Use { fn use_it[X: Swap[Int, Out = Int]](self: Self, x: X) -> Int }\nstruct Q {}\nimpl Use for Q { fn use_it[X: Swap[Int, Out = Int]](self: Self, x: X) -> Int { x.swap(1) } }"
+  assert check_package([("@", swap + user)]).is_ok()
   let generic = "trait Id { fn id[T](self: Self, x: T) -> T }"
   assert check_package([("@", generic + " fn f(v: dyn Id) -> Int { v.id(42) }")]).is_ok()
+}
+
+// ADR 0149: an equation is about the instance that its bound names, and the
+// types of a call must satisfy it.
+@test
+fn associated_type_equations_hold_for_one_instance() {
+  let swap = "trait Swap[T] { type Out\n fn swap(self: Self, x: T) -> Self.Out }\nstruct P {}\nimpl Swap[Int] for P { type Out = Int\n fn swap(self: Self, x: Int) -> Int { x } }\nimpl Swap[String] for P { type Out = String\n fn swap(self: Self, x: String) -> String { x } }\n"
+  let failure = fn(rest: String) { match check_package([("@", swap + rest)]) { Ok(_) => "", Err(p) => p.code + " " + p.message } }
+  let bounds = ["Swap[Int, Out = Int] + Swap[String, Out = String]", "Swap[String, Out = String] + Swap[Int, Out = Int]"]
+  for b in bounds {
+    assert failure("fn f[X: " + b + "](x: X) -> String { Swap[String].swap(x, \"s\") }\nfn g[X: " + b + "](x: X) -> Int { Swap[Int].swap(x, 1) + f(x).len() }\nfn h() -> Int { g(P {}) }") == ""
+    assert failure("fn f[X: " + b + "](x: X) -> Int { Swap[String].swap(x, \"s\") }") == "SHK-T001 expected Int, found String"
+  }
+  let wrong = "SHK-T007 Swap[Int].Out of P is Int, but a bound requires Swap[Int, Out = String]"
+  let f = "fn f[X: Swap[Int, Out = String]](x: X) -> String { Swap[Int].swap(x, 1) }\n"
+  assert failure(f + "fn g() -> String { f(P {}) }") == wrong
+  assert failure(f + "fn g() -> String { let h: fn(P) -> String = f\n h(P {}) }") == wrong
+  assert failure("struct Q {}\nimpl Q { fn f[X: Swap[Int, Out = String]](self: Self, x: X) {} }\nfn g() { Q {}.f(P {}) }") == wrong
+  assert failure("trait Use { fn f[X: Swap[Int, Out = String]](self: Self, x: X) }\nfn g[U: Use](u: U) { u.f(P {}) }") == wrong
+  assert failure(f + "fn g[X: Swap[Int]](x: X) -> String { f(x) }").starts_with("SHK-T007 Swap[Int].Out of X is X.Out, but")
+  assert failure(f + "fn g[X: Swap[Int, Out = String]](x: X) -> String { f(x) }") == ""
+  assert failure("fn f[R, X: Swap[Int, Out = R]](x: X) -> R { Swap[Int].swap(x, 1) }\nfn g() -> Int { f(P {}) }") == ""
+  assert failure("fn f[X: Swap[Int, Nope = Int]](x: X) {}") == "SHK-T007 Swap[Int] has no associated type Nope"
+  assert failure("fn f[X: Swap[Int] + Swap[String]](x: X) -> X.Out { Swap[Int].swap(x, 1) }\nfn g() -> Int { f(P {}) }").starts_with("SHK-T007 ambiguous associated type 'Out' of P")
+  // While `T` is open, no single equation answers for `X`.
+  let open = "fn f[T, X: Swap[T]](x: X, t: fn() -> T) -> X.Out { Swap[T].swap(x, t()) }\n"
+  assert failure(open + "fn g[X: Swap[Int, Out = Int] + Swap[String]](x: X) -> Int { f(x, fn() { \"s\" }) }").starts_with("SHK-T001 expected Int, found X.Out")
+  assert failure(open + "fn g[X: Swap[Int, Out = Int] + Swap[String]](x: X) -> Int { f(x, fn() { 1 }) }") == ""
+  let user = "trait Use { fn f[X: Swap[Int, Out = Int] + Swap[String]](self: Self, x: X) }\nstruct Q {}\n"
+  assert failure(user + "impl Use for Q { fn f[X: Swap[Int] + Swap[String, Out = Int]](self: Self, x: X) {} }").starts_with("SHK-T007 method 'f' requires X.Out = Int")
+  // A trait that does not declare the associated type says nothing about it.
+  let named = "trait Named { fn name(self: Self) -> String }\ntrait Sub[T]: Named { type Out\n fn sub(self: Self, x: T) -> Self.Out }\n"
+  assert failure(named + "fn f[X: Sub[Int, Out = Int]](x: X) -> Int { Sub[Int].sub(x, 1) }") == ""
+  assert failure(named + "fn f[X: Display + Named + Sub[Int]](x: X) -> X.Out { x.sub(1) }\nfn g[X: Display + Sub[Int, Out = Int]](x: X) -> Int { f(x) }") == ""
+  assert failure("fn f[X: Display[Out = Int]](x: X) {}") == "SHK-T007 Display has no associated type Out"
+  let both = "trait A { type Out\n fn a(self: Self) -> Self.Out }\ntrait B: A { type Out\n fn b(self: Self) -> Self.Out }\n"
+  assert failure(both + "fn f[X: B[Out = String] + A[Out = Int]](x: X) -> (Int, String) { (x.a(), x.b()) }") == ""
+  assert failure(both + "fn f[X: B](x: X) -> X.Out { x.b() }\nfn g[X: B[Out = String] + A[Out = Int]](x: X) -> String { f(x) }").starts_with("SHK-T007 ambiguous associated type 'Out' of X")
+  // The bounds of a function with a generic effect hold like any other.
+  let mark = "trait Mark[T] { fn mark(self: Self) -> T }\nimpl Mark[String] for P { fn mark(self: Self) -> String { \"s\" } }\neffect Trace[T] { fn trace(v: T) }\n"
+  let need = mark + "fn need[X: Mark[Int]](x: X) effects { Trace[Int] } { Trace[Int].trace(x.mark()) }\nfn g() effects { Trace[Int] } { need(P {}) }\n"
+  assert failure(need) == "SHK-T007 P does not implement Mark[Int]"
+  assert failure(need + "impl Mark[Int] for P { fn mark(self: Self) -> Int { 1 } }") == ""
+  assert failure("effect Trace[T] { fn trace(v: T) }\nfn need[X: Swap[Int, Out = String]](x: X) effects { Trace[Int] } {}\nfn g() effects { Trace[Int] } { need(P {}) }") == wrong
 }
 
 @test
@@ -401,6 +401,14 @@ fn sync_handles_have_no_structural_equality() {
   let tree = "enum Tree[T] { Leaf(T), Branch(Array[Tree[T]]) }\nfn eq(t: Tree[Int]) -> Bool { t == t }"
   assert check_package([("@", tree)]).is_ok()
   assert check_package([("@", tree.replace("Tree[Int]", "Tree[Broadcast[Int]]"))]).unwrap_err().code == "SHK-T001"
+}
+
+@test
+fn an_upcast_adapter_is_not_a_copy_of_a_default_method() {
+  let source = "trait Get[T] { fn get(self: Self) -> T\n fn all(self: Self) -> Array[T] { [self.get()] } }\ntrait Two[T]: Get[T] {}\nstruct S {}\nimpl Get[Int] for S { fn get(self: Self) -> Int { 1 } }\nimpl Two[Int] for S {}\nfn up(x: dyn Two[Int]) -> dyn Get[Int] { x }\n"
+  let text = parser.instantiated(source)
+  assert text != source
+  assert prepare([("@", text)]).is_ok()
 }
 
 @test

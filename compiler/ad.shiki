@@ -1062,7 +1062,7 @@ fn tracked_op(start: Edit, op: Op, ty: Ty) -> Edited {
         Ok((Edit { cx, ..e }, Op.Call(ir.Callee.Dyn(x, copy), args.push(e.tape), row)))
       },
     },
-    Op.Handle(_, _, _) => refuse(e.at, "an effect handler in a differentiated function"),
+    Op.Handle(_, _, _) | Op.HandleGroup(_, _, _) => refuse(e.at, "an effect handler in a differentiated function"),
     Op.Perform(_, _) => plainly(e, op, ty, false),
     Op.Environment(id, xs) => {
       let (cx, copy) = request_copy(e.cx, id)

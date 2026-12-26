@@ -195,6 +195,9 @@ pub enum Op {
     /// A primitive operation of `F64`, `Char` or strings, or a structural
     /// comparison or text of a value (ADR 0288).
     Intrinsic(super::intrinsic::Intrinsic, Vec<ValueId>),
+    /// Invoke the body under one binding of a whole effect group, with one
+    /// clause for each operation in declaration order (ADR 0398).
+    HandleGroup(super::GroupId, ValueId, Vec<(EffectOpId, ValueId)>),
 }
 
 /// The scalar comparisons of [`Op::Compare`].
@@ -261,7 +264,7 @@ impl Op {
     pub fn behavior(&self) -> Behavior {
         use super::intrinsic::Intrinsic as I;
         match self {
-            Self::Handle(..) | Self::Perform(..) => Behavior::Effectful,
+            Self::Handle(..) | Self::HandleGroup(..) | Self::Perform(..) => Behavior::Effectful,
             Self::Call { effects, .. }
                 if effects.tail.is_some() || !effects.operations.is_empty() =>
             {
@@ -521,6 +524,8 @@ fn check_backend<const NATIVE: bool, const JS: bool>(
                                     .get(id.0)
                                     .is_some_and(|op| op.signature.is_some()))
                     }
+                    // Clauses have closed signatures, so JavaScript runs them.
+                    Op::HandleGroup(..) => !NATIVE && !JS,
                     _ => false,
                 };
                 if disallowed_handle

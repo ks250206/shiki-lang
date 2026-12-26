@@ -429,6 +429,7 @@ fn local_fn(
         operations: vec![],
         adts: vec![],
         functions: vec![g, f],
+        groups: vec![],
     }
 }
 
@@ -591,6 +592,7 @@ fn hand_program(adts: Vec<Adt>, functions: Vec<core::Function>) -> Program<core:
         operations: vec![],
         adts,
         functions,
+        groups: vec![],
     }
 }
 

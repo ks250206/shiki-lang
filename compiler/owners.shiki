@@ -289,7 +289,7 @@ fn drop_value(p: hir.Package, initial: State, ty: Ty, value: Int, at: ir.Span, d
       return Ok(initial)
     }
     let (jobs, index) = mono.request_instance(initial.jobs, source, [], at)?
-    let row = mono.row(p, p.functions[source], [], at)?
+    let row = mono.row_with(p, p.functions[source], [], [], at)?
     return Ok(cfg.emit(State { jobs, ..initial }, at, Ty.Unit, Op.Call(ir.Callee.Direct(index), [value], row)).0)
   }
   let groups = members(p, ty)

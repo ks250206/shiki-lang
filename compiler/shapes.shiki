@@ -4,17 +4,96 @@ import ir
 import ast
 import types
 import units
+import tensor
 import types.{Ty}
 import resolve
 import features
 import wasi_host
 
-// `language`, `native` and `host` are what the target selected (ADR 0367).
+// `traits` numbers the declared traits by name, then each closed instance of a
+// generic trait by `types.instance_key`; `instances` lists the latter in their
+// order (ADR 0395). `language`, `native` and `host` are what the target selected (ADR 0367).
 // `bootstrap` adds the services of the compiler, `wasi` replaces them with
 // those of WASI, and `library` adds the value carriers of a component.
 // `wasm` is any Wasm target. `fixed`: the target carries fixed-width integers
 // and narrow floats, as the component library and every Wasm target do.
-pub struct Table { pub library: Bool, pub fixed: Bool, pub language: features.Language, pub native: features.Native, pub host: features.Host, pub wasi: Bool, pub wasm: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+//
+// `effect_instances` holds the closed instances of the effects of ADR 0398, whose
+// operations follow all others in the order of the list.
+pub struct Table { pub effect_instances: Array[Instance], pub library: Bool, pub fixed: Bool, pub language: features.Language, pub native: features.Native, pub host: features.Host, pub wasi: Bool, pub wasm: Bool, pub bootstrap: Bool, pub operations: Map[String, Int], pub traits: Map[String, Int], pub instances: Array[types.TraitRef], pub objects: Objects, pub ids: Map[String, Int], pub items: Array[ir.Adt] }
+
+// One closed instance of an effect group, or of a generic operation if it is
+// `single`: the operations `first..first + count`.
+pub struct Instance { pub label: String, pub first: Int, pub count: Int, pub single: Bool }
+
+// The code of a problem whose message is the label of an instance that the
+// table lacks. Lowering adds it and tries again.
+pub const MISSING: String = "@effect"
+
+// The declaration of the effect that a label names.
+pub fn declared_effect(g: resolve.Globals, label: String) -> Option[(Int, ast.EffectGroup)] {
+  let name = types.label_parts(label).0
+  for (home, m) in g.modules.iter().enumerate() {
+    for e in m.program.groups {
+      if m.prefix + e.name.text == name && e.alias.is_none() {
+        return Some((home, e))
+      }
+    }
+  }
+  None
+}
+
+pub fn instance(table: Table, label: String) -> Option[Instance] { table.effect_instances.iter().find(fn(x: Instance) { x.label == label }) }
+
+// Give the instance `label` the next numbers.
+pub fn with_instance(table: Table, g: resolve.Globals, label: String) -> Table {
+  let (_, e) = match declared_effect(g, label) { Some(found) => found, None => return table }
+  if instance(table, label).is_some() {
+    return table
+  }
+  let first = table.operations.len() + 3
+  let mut operations = table.operations
+  for op in e.members { operations = operations.insert(if e.single { label } else { label + "." + op.name.text }, operations.len() + 3) }
+  Table { operations, effect_instances: table.effect_instances.push(Instance { label, first, count: e.members.len(), single: e.single }), ..table }
+}
+
+// The effects without type parameters, which have one instance, and those
+// that the fields of declared types name.
+fn known_instances(table: Table, g: resolve.Globals, order: Array[Int]) -> Table {
+  let mut table = table
+  if g.groups.is_empty() {
+    return table
+  }
+  for home in order {
+    let m = g.modules[home]
+    for e in m.program.groups { if e.alias.is_none() && e.generics.is_empty() { table = with_instance(table, g, m.prefix + e.name.text) } }
+  }
+  let mut fields: Array[Ty] = []
+  for name in g.records.keys().collect().sorted() { fields = fields.concat(g.records.get(name).unwrap().fields.iter().map(fn(f: resolve.FieldInfo) { f.ty }).collect()) }
+  for name in g.variants.keys().collect().sorted() { fields = fields.concat(g.variants.get(name).unwrap().fields) }
+  for t in fields {
+    for label in named_effects(t) { table = with_instance(table, g, label) }
+  }
+  table
+}
+
+// Whether a type argument of an effect is not a closed type, so that it tells
+// no instance.
+fn open_argument(t: Ty) -> Bool { types.has_param(t) || types.has_var(t) || !types.items(t).is_empty() }
+
+// The closed labels with type arguments in a type.
+fn named_effects(t: Ty) -> Array[String] {
+  let mut out: Array[String] = []
+  if let Ty.TyFn(_, _, row) = t {
+    for l in row.labels { if types.applied(l) && !types.label_parts(l).1.iter().any(open_argument) { out = out.push(l) } }
+  }
+  for p in types.parts(t) { out = out.concat(named_effects(p)) }
+  out
+}
+
+// What `reserve` has met beside the instances: a trait object of a default body
+// that is still open, and one whose type arguments have no end.
+pub struct Objects { pub open: Bool, pub endless: Option[types.TraitRef] }
 
 // Declared by lower.ENUM_SET_PRELUDE, which only a library build links. Any
 // other program reports the type as unsupported.
@@ -45,17 +124,115 @@ fn heap_key(table: Table, t: Ty) -> String {
   match t { Ty.TyHeap(_) if table.fixed => "<prelude>.WgOrderHeap", _ => key(t) }
 }
 
-fn reserve(table: Table, t: Ty) -> Table {
+// Give a closed instance of a generic trait its own trait number.
+fn trait_instance(table: Table, r: types.TraitRef) -> Table {
+  if types.weight(Ty.TyDyn(r), ast.WEIGHT) <= 0 {
+    return Table { objects: Objects { endless: Some(types.TraitRef { args: [], ..r }), ..table.objects }, ..table }
+  }
+  if !types.closed(Ty.TyDyn(r), []) {
+    return Table { objects: Objects { open: true, ..table.objects }, ..table }
+  }
+  let key = types.instance_key(r.name, r.args)
+  if table.traits.contains_key(key) {
+    return table
+  }
+  if table.instances.len() >= ast.INSTANCES {
+    return Table { objects: Objects { endless: Some(types.TraitRef { args: [], ..r }), ..table.objects }, ..table }
+  }
+  Table { traits: table.traits.insert(key, table.traits.len()), instances: table.instances.push(types.TraitRef { send: false, sync: false, ..r }), ..table }
+}
+
+// A default body names objects with the parameters of its trait. Each impl
+// that inherits the body closes them.
+fn inherited(table: Table, g: resolve.Globals, entries: Array[(resolve.Loc, Ty)]) -> Table {
+  let mut table = table
+  for (home, m) in g.modules.iter().enumerate() {
+    for tr in m.program.traits {
+      let names = ["Self"].concat(resolve.generic_names(tr.generics))
+      for d in tr.defaults {
+        let end = m.program.arena[d.body].span.end
+        for (at, t) in entries {
+          if at.file != m.file || at.start < d.signature.name.span.start || at.end > end || !open_object(t) { continue }
+          for i in resolve.implementing_all(g, m.prefix + tr.name.text) {
+            let closed = types.substitute(t, names, [i.receiver].concat(i.arguments))
+            if names.len() == i.arguments.len() + 1 && types.closed(closed, []) { table = reserve(table, g, closed) }
+          }
+        }
+      }
+    }
+  }
+  table
+}
+
+fn open_object(t: Ty) -> Bool {
+  match t {
+    Ty.TyDyn(r) if !r.args.is_empty() => !types.closed(t, []),
+    _ => types.parts(t).iter().any(open_object),
+  }
+}
+
+// The slots of a trait with those that its supertraits give it, nearest first:
+// each method with the instance that declares it.
+pub struct Slot { pub method: ast.Prototype, pub name: String, pub home: Int, pub arguments: Array[Ty] }
+
+pub fn slots(g: resolve.Globals, order: Array[Int], name: String, args: Array[Ty], receiver: Ty) -> Array[Slot] {
+  let mut out: Array[Slot] = []
+  for (owner, arguments) in resolve.ancestry(g, name, args, receiver) {
+    for (home, tr) in resolve.traits(g, owner) {
+      if !order.contains(home) { continue }
+      for method in tr.methods { out = out.push(Slot { method, name: owner, home, arguments }) }
+    }
+  }
+  out
+}
+
+// A type in the signature of a slot, with the type arguments of its trait.
+pub fn slot_type(g: resolve.Globals, slot: Slot, receiver: Ty, t: ast.TypeExpr) -> Result[Ty, resolve.Problem] {
+  let names = slot_names(g, slot)
+  Ok(types.substitute(resolve.lower(g, slot.home, names, t)?, names, [receiver].concat(slot.arguments)))
+}
+
+// The effects of a slot, with the type arguments of its trait.
+pub fn slot_row(g: resolve.Globals, slot: Slot, receiver: Ty) -> Result[types.Row, resolve.Problem] {
+  let names = slot_names(g, slot)
+  Ok(types.substitute_row(resolve.row_of(g, slot.home, names, slot.method.effect_row)?, names, [receiver].concat(slot.arguments)))
+}
+
+fn slot_names(g: resolve.Globals, slot: Slot) -> Array[String] {
+  ["Self"].concat(match resolve.traits(g, slot.name).get(0) { Some((_, tr)) => resolve.generic_names(tr.generics), None => [] })
+}
+
+fn reserve_slots(table: Table, g: resolve.Globals, order: Array[Int], r: types.TraitRef) -> Result[Table, resolve.Problem] {
+  let mut table = table
+  let receiver = Ty.TyDyn(r)
+  for slot in slots(g, order, r.name, r.args, receiver) {
+    for p in slot.method.params[1..<slot.method.params.len()] {
+      if let Some(t) = p.annotation { table = reserve(table, g, slot_type(g, slot, receiver, t)?) }
+    }
+    for t in slot_row(g, slot, receiver)?.labels.iter().flat_map(fn(l: String) { types.label_parts(l).1 }) { table = reserve(table, g, t) }
+    if let Some(t) = slot.method.result { table = reserve(table, g, slot_type(g, slot, receiver, t)?) }
+  }
+  Ok(table)
+}
+
+fn reserve(table: Table, g: resolve.Globals, t: Ty) -> Table {
   let mut table = table
   if let Ty.TyNamed("Tensor", _) = t {
     return table
   }
+  if tensor.is_sized(g, t) {
+    let args = types.parts(t)
+    return if args.is_empty() { table } else { reserve(table, g, args[0]) }
+  }
   if let Ty.TyFixed(w) = t {
     if table.fixed && w.ends_with("128") {
-      return reserve(table, types.tuple([Ty.TyInt, Ty.TyInt]))
+      return reserve(table, g, types.tuple([Ty.TyInt, Ty.TyInt]))
     }
   }
-  for a in types.parts(t) { table = reserve(table, a) }
+  for a in types.parts(t).concat(types.row_arguments(t)) { table = reserve(table, g, a) }
+  if let Ty.TyDyn(r) = t {
+    return if r.args.is_empty() { table } else { trait_instance(table, r) }
+  }
   let name = heap_key(table, t)
   let mut ids = table.ids
   if name != "" && name != ENUM_SET && (!name.starts_with("<prelude>.") || table.ids.contains_key("<prelude>.WgOr")) && !ids.contains_key(name) { ids = ids.insert(name, ids.len()) }
@@ -141,6 +318,7 @@ const NETWORK_OPERATIONS: Array[String] = [
   "Http.accept", "Http.respond", "Http.close", "Http.shutdown", "Http.drain", "Http.worker_limit",
   "Http.stream_send", "Http.stream_start", "Http.stream_finish", "Http.stream_listen", "Http.stream_accept",
   "Http.stream_respond", "Http.stream_end", "Http.stream_abort", "Https.stream_listen",
+  "Http.remote_addr", "Http.configure_server", "Http.listen_with", "Https.listen_with", "Http.upgrade_websocket",
   "Https.get", "Https.request", "Https.connect", "Https.listen", "WebSocket.exchange", "WebSocket.connect",
   "WebSocket.connect_tls", "WebSocket.accept", "WebSocket.accept_tls", "WebSocket.send",
   "WebSocket.send_text", "WebSocket.send_binary", "WebSocket.recv", "WebSocket.recv_text",
@@ -269,6 +447,14 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
       for i in 0..<3 { ops = ops.insert(i) }
     } else if let Some(index) = table.operations.get(label) {
       ops = ops.insert(index)
+    } else if let Some(group) = instance(table, label) {
+      for op in group.first..<group.first + group.count { ops = ops.insert(op) }
+    } else if types.applied(label) {
+      let site = resolve.Loc { file: at.file, start: at.start, end: at.end }
+      if types.label_parts(label).1.iter().any(open_argument) {
+        return Err(resolve.problem("SHK-B001", site, "unsupported Core effect " + types.show_label(label) + " with an open type argument"))
+      }
+      return Err(resolve.problem(MISSING, site, label))
     } else {
       return Err(resolve.problem("SHK-B001", resolve.Loc { file: at.file, start: at.start, end: at.end }, "unsupported Core effect " + label))
     }
@@ -281,7 +467,9 @@ pub fn row(table: Table, r: types.Row, at: ir.Span) -> Result[ir.Effects, resolv
 
 pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
   match t {
-    Ty.TyDyn(r) if table.traits.contains_key(r.name) => return Ok(ir.Ty.Dyn(table.traits.get(r.name).unwrap(), [])),
+    Ty.TyDyn(r) => if let Some(id) = table.traits.get(types.instance_key(r.name, r.args)) {
+      return Ok(ir.Ty.Dyn(id, []))
+    },
     Ty.TyInt => return Ok(ir.Ty.Int),
     // Only checked Nat arguments have static integer values. At this point
     // jobs and concrete Tensor axes already retain their distinct values.
@@ -312,6 +500,8 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
     },
     Ty.TyF64 => return Ok(ir.Ty.F64),
     Ty.TyNever if table.language.diverging => return Ok(ir.Ty.Never),
+    Ty.TyNamed("Vector", args) if args.len() == 2 && !table.ids.contains_key("Vector") => return Ok(ir.Ty.Array(lower(table, args[0], generics, at)?)),
+    Ty.TyNamed("Matrix", args) if args.len() == 3 && !table.ids.contains_key("Matrix") => return Ok(ir.Ty.Array(ir.Ty.Array(lower(table, args[0], generics, at)?))),
     Ty.TyNamed("Tensor", args) if types.shape_size(t) > 0 => {
       let mut axes: Array[Int] = []
       for a in args[1..<args.len()] {
@@ -381,7 +571,7 @@ fn generated(name: String) -> ir.Named { ir.Named { name, span: ir.synthetic() }
 
 fn field(name: String, i: Int) -> ir.Field { ir.Field { item: generated(name), ty: ir.Ty.Param(i) } }
 
-fn builtin(name: String) -> ir.Adt {
+pub fn builtin(name: String) -> ir.Adt {
   let mut params = [generated("T")]
   let mut variants: Array[ir.Variant] = []
   if name == "Option" {
@@ -510,13 +700,13 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   Err(resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, "unsupported Core type " + name))
 }
 
-pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: features.Features, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)]) -> Result[Table, resolve.Problem] {
+pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: features.Features, g: resolve.Globals, order: Array[Int], modules: Map[Int, Int], entries: Array[(resolve.Loc, Ty)], coercions: Array[Ty]) -> Result[Table, resolve.Problem] {
   let mut traits: Map[String, Int] = Map.new()
   for home in order {
     let m = g.modules[home]
     for tr in m.program.traits { traits = traits.insert(m.prefix + tr.name.text, traits.len()) }
   }
-  let mut table = Table { library, fixed: library || wasm, language: chosen.language, native: chosen.native, host: chosen.host, wasi, wasm, bootstrap, operations: Map.new(), traits, ids: Map.new(), items: [] }
+  let mut table = Table { effect_instances: [], library, fixed: library || wasm, language: chosen.language, native: chosen.native, host: chosen.host, wasi, wasm, bootstrap, operations: Map.new(), traits, instances: [], objects: Objects { open: false, endless: None }, ids: Map.new(), items: [] }
   // Function types of fields take the numbers of this map, so it must already
   // be the final table. Native counts from the services of the compiler, not
   // from its own operations, and therefore rejects a field whose function
@@ -527,41 +717,53 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
     let m = g.modules[home]
     for op in m.program.operations { operations = operations.insert(m.prefix + op.name.text, operations.len() + 3) }
   }
-  table = Table { operations, ..table }
-  if library { table = reserve(table, types.tuple([Ty.TyInt, Ty.TyInt])) }
+  table = known_instances(Table { operations, ..table }, g, order)
+  if library { table = reserve(table, g, types.tuple([Ty.TyInt, Ty.TyInt])) }
   if g.enums.contains_key("<prelude>.WgOr") {
     table = Table { ids: table.ids.insert("<prelude>.WgOr", table.ids.len()), ..table }
   }
   if g.records.contains_key(ENUM_SET) {
     table = Table { ids: table.ids.insert(ENUM_SET, table.ids.len()), ..table }
   }
-  if chosen.native.numbers && g.records.contains_key(U64) { table = reserve(table, Ty.TyNamed(U64, [])) }
+  if chosen.native.numbers && g.records.contains_key(U64) { table = reserve(table, g, Ty.TyNamed(U64, [])) }
   for home in order {
     let m = g.modules[home]
     for r in m.program.structs {
-      if !r.invariants.is_empty() { table = reserve(table, Ty.TyNamed(m.prefix + r.name.text, [])) }
+      if !r.invariants.is_empty() { table = reserve(table, g, Ty.TyNamed(m.prefix + r.name.text, [])) }
     }
   }
   for (_, t) in entries.sort_by_key(fn(x: (resolve.Loc, Ty)) { (x.0.file, x.0.start, x.0.end) }) {
-    table = reserve(table, t)
+    table = reserve(table, g, t)
   }
+  for t in coercions { if let Ty.TyDyn(r) = t { if !r.args.is_empty() { table = reserve(table, g, t) } } }
+  if table.objects.open { table = inherited(table, g, entries) }
   // Exported types and the payloads of variants that the program never builds
   // need not have an expression of their own, but `declaration` lowers every
   // field. Close over field types before assigning shapes, preserving the
   // existing order of all expression types.
+  // The slots of an instance can name further types and instances.
   let mut seen: Set[String] = Set.new()
-  while seen.len() < table.ids.len() {
+  let mut done = 0
+  while seen.len() < table.ids.len() || done < table.instances.len() {
     for name in table.ids {
       if seen.contains(name) { continue }
       seen = seen.insert(name)
       if let Some(r) = g.records.get(name) {
-        for f in r.fields { table = reserve(table, f.ty) }
+        for f in r.fields { table = reserve(table, g, f.ty) }
       } else if let Some(e) = g.enums.get(name) {
         for tag in e.tags {
-          for t in g.variants.get(name + "." + tag).unwrap().fields { table = reserve(table, t) }
+          for t in g.variants.get(name + "." + tag).unwrap().fields { table = reserve(table, g, t) }
         }
       }
     }
+    while done < table.instances.len() {
+      table = reserve_slots(table, g, order, table.instances[done])?
+      done += 1
+    }
+  }
+  if let Some(r) = table.objects.endless {
+    let at = match resolve.traits(g, r.name).get(0) { Some((home, tr)) => resolve.at(g.modules[home].file, tr.name.span), None => resolve.Loc { file: 0, start: 0, end: 0 } }
+    return Err(resolve.problem("SHK-B001", at, types.endless(r.name)))
   }
   // The component adapter calls the refinement constructors of exported
   // types, whose result may appear nowhere in the source. The new entry is
@@ -569,7 +771,7 @@ pub fn collect(bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: f
   if library && !table.ids.contains_key("Result") {
     let mut guarded = false
     for name in table.ids { guarded = guarded || g.functions.contains_key(name + "@try_from") }
-    if guarded { table = reserve(table, Ty.TyResult(Ty.TyString, Ty.TyString)) }
+    if guarded { table = reserve(table, g, Ty.TyResult(Ty.TyString, Ty.TyString)) }
   }
   let mut names: Array[(String, Int)] = []
   for pair in table.ids.iter() { names = names.push(pair) }

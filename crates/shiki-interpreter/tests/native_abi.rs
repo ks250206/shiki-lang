@@ -58,6 +58,7 @@ fn planned(functions: Vec<Function>) -> Plan {
         operations: vec![],
         adts: vec![],
         functions,
+        groups: vec![],
     };
     let plan = shiki_interpreter::native_abi::lower(&ir::verify(&p).unwrap()).unwrap();
     verify_plan(&plan).unwrap();

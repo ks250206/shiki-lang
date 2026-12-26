@@ -7,26 +7,7 @@ use std::{
 use url::Url;
 
 fn session(messages: Vec<Value>) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
-        .args(["lsp", "--stdio"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    for mut msg in messages {
-        msg["jsonrpc"] = json!("2.0");
-        let body = msg.to_string();
-        write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
-    }
-    drop(stdin);
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut answers = vec![];
-    while let Some(msg) = Message::read(&mut stdout).unwrap() {
-        answers.push(serde_json::to_value(msg).unwrap());
-    }
-    assert!(child.wait().unwrap().success());
-    answers
+    session_with_env(messages, &[])
 }
 
 /// The errors of a diagnostics notification, without lint warnings.
@@ -2015,19 +1996,73 @@ fn session_with_env(messages: Vec<Value>, envs: &[(&str, &std::path::Path)]) -> 
     for (k, v) in envs {
         cmd.env(k, v);
     }
+    // The test binary selector is distinct from the CLI selector. Replay
+    // each editor interaction to completion before sending a newer version
+    // (which intentionally cancels obsolete worker requests).
+    if let Some(binary) = std::env::var_os("SHIKI_TEST_STAGE2") {
+        cmd.env("SHIKI_STAGE2_BIN", binary)
+            .env_remove("SHIKI_FRONTEND");
+    }
     let mut child = cmd.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Some(msg) = Message::read(&mut stdout).unwrap() {
+            if tx.send(serde_json::to_value(msg).unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut answers = vec![];
+    let mut versions = std::collections::HashMap::new();
     for mut msg in messages {
         msg["jsonrpc"] = json!("2.0");
         let body = msg.to_string();
         write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        let doc = &msg["params"]["textDocument"];
+        let uri = doc["uri"].as_str().unwrap_or_default();
+        let version = doc["version"].as_i64().unwrap_or_default();
+        let report = match msg["method"].as_str().unwrap() {
+            "textDocument/didOpen" => {
+                versions.insert(uri.to_owned(), version);
+                true
+            }
+            "textDocument/didChange" if versions.get(uri).is_some_and(|v| *v < version) => {
+                versions.insert(uri.to_owned(), version);
+                true
+            }
+            "textDocument/didClose" => versions.remove(uri).is_some(),
+            "textDocument/didSave" => versions.contains_key(uri),
+            _ => false,
+        };
+        if report || msg.get("id").is_some() {
+            loop {
+                let reply = rx
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .unwrap_or_else(|error| {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("waiting for {}: {error}", msg["method"]);
+                    });
+                let done = if report {
+                    reply["params"]["uri"] == uri
+                        && (reply["params"]["version"].is_null()
+                            || versions
+                                .get(uri)
+                                .is_some_and(|v| reply["params"]["version"] == *v))
+                } else {
+                    reply["id"] == msg["id"]
+                };
+                answers.push(reply);
+                if done {
+                    break;
+                }
+            }
+        }
     }
     drop(stdin);
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut answers = vec![];
-    while let Some(msg) = Message::read(&mut stdout).unwrap() {
-        answers.push(serde_json::to_value(msg).unwrap());
-    }
+    answers.extend(rx);
     assert!(child.wait().unwrap().success());
     answers
 }
@@ -2052,6 +2087,10 @@ fn make_writable(path: &std::path::Path) {
     }
     #[cfg(not(unix))]
     {
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "non-Unix read-only attribute"
+        )]
         perms.set_readonly(false);
     }
     std::fs::set_permissions(path, perms).unwrap();

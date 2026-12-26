@@ -159,16 +159,22 @@ pub struct Span { pub start: Int, pub end: Int }
 pub struct Name { pub text: String, pub span: Span }
 pub enum Visibility { Private, Package, Public }
 pub struct Attribute { pub span: Span, pub name: Name, pub arguments: Array[Name] }
-pub struct Equation { pub interface: Name, pub item: Name, pub ty: TypeExpr }
+// `Out = Int` in the bound `Swap[Int, Out = Int]`. `arguments` tell which
+// instance of a generic trait the equation is about.
+pub struct Equation { pub interface: Name, pub arguments: Array[TypeExpr], pub item: Name, pub ty: TypeExpr }
 pub struct TypeParam { pub equations: Array[Equation], pub name: Name, pub constant: Bool, pub bounds: Array[TypeExpr] }
-pub struct WhereBound { pub param: Name, pub bound: TypeExpr }
-pub struct Effects { pub labels: Array[Name], pub tail: Option[Name] }
+// `inherited`: a supertrait of a bound that the source writes (ADR 0395).
+pub struct WhereBound { pub param: Name, pub bound: TypeExpr, pub inherited: Bool }
+// `arguments` are the type arguments of each label (ADR 0398), or empty if no
+// label has any.
+pub struct Effects { pub labels: Array[Name], pub arguments: Array[Array[TypeExpr]], pub tail: Option[Name] }
 pub struct TypeExpr { pub span: Span, pub kind: TypeKind }
 pub enum TypeKind {
   Named(Name, Array[TypeExpr]),
   Tuple(Array[TypeExpr]),
   Function(Array[TypeExpr], TypeExpr, Effects, Bool),
-  Dyn(Array[Name]),
+  // The trait of an object with its arguments, then its marker traits.
+  Dyn(Array[TypeExpr]),
   Const(Name),
   Projection(Name, Name),
 }
@@ -203,9 +209,17 @@ pub struct Field { pub name: Name, pub ty: TypeExpr, pub visibility: Visibility,
 pub struct Struct { pub invariants: Array[Int], pub affine: Bool, pub name: Name, pub generics: Array[TypeParam], pub fields: Array[Field], pub attributes: Array[Attribute], pub visibility: Visibility }
 pub struct Variant { pub name: Name, pub fields: Array[Field], pub attributes: Array[Attribute] }
 pub struct Enum { pub affine: Bool, pub name: Name, pub generics: Array[TypeParam], pub variants: Array[Variant], pub attributes: Array[Attribute], pub visibility: Visibility }
-pub struct Trait { pub name: Name, pub generics: Array[TypeParam], pub supers: Array[Name], pub associated: Array[Name], pub methods: Array[Prototype], pub defaults: Array[Function], pub visibility: Visibility }
-pub struct Impl { pub associated: Array[(Name, TypeExpr)], pub bounds: Array[WhereBound], pub generics: Array[TypeParam], pub target: TypeExpr, pub interface: Option[TypeExpr], pub methods: Array[Function], pub derived: Bool }
+pub struct Trait { pub name: Name, pub generics: Array[TypeParam], pub supers: Array[TypeExpr], pub associated: Array[Name], pub methods: Array[Prototype], pub defaults: Array[Function], pub visibility: Visibility }
+pub struct Impl {
+  pub associated: Array[(Name, TypeExpr)], pub bounds: Array[WhereBound], pub generics: Array[TypeParam], pub target: TypeExpr, pub interface: Option[TypeExpr], pub methods: Array[Function], pub derived: Bool,
+  // The methods that `parser.instantiated` copied from the trait's defaults.
+  pub inherited: Array[String],
+}
 pub struct Const { pub name: Name, pub ty: TypeExpr, pub value: Int, pub visibility: Visibility }
+// ADR 0398. `effect Store[T] { fn get() -> T }` declares `members`, `effect
+// group IO = { Console, Ask }` names the row `alias`, and a `single` group is
+// one operation with type parameters, `effect Ask[T]() -> T`.
+pub struct EffectGroup { pub name: Name, pub visibility: Visibility, pub generics: Array[TypeParam], pub members: Array[Prototype], pub alias: Option[Effects], pub single: Bool }
 pub struct Theorem { pub name: Name, pub proposition: Array[Name], pub tactics: Array[Name] }
 
 pub enum Pattern {
@@ -216,6 +230,8 @@ pub struct Arm { pub pattern: Int, pub guard: Option[Int], pub body: Int, pub im
 pub enum Statement { LetElse, Let(Name, Bool, Bool), Bind, Assign(String), Assert, Discard, Defer(Bool), Yield }
 pub struct LoopSpec { pub label: String, pub form: String, pub invariants: Int, pub measure: Bool }
 fn loop_text(kind: String, s: LoopSpec) -> String { format("{} {} [{}] {} {}", kind, s.form, s.label, s.invariants, s.measure) }
+// The record that holds the clauses of a group handler has this name.
+pub const CLAUSES: String = "@clauses"
 pub enum RecordKind { Struct, DefaultStruct, Validated, Update }
 pub enum ExprKind {
   Unit, Construct(String, Bool), Lit(lexer.Literal), Var(Name), Unary(String), Binary(String), Call(Name), Apply, Method(Name), Field(Name),
@@ -255,10 +271,15 @@ pub struct Program {
   pub traits: Array[Trait],
   pub templates: Array[Trait],
   pub impls: Array[Impl],
+  // Blanket impls that the copies of `parser.instantiated` replace, each with
+  // the byte offset at which its copies begin. Coherence still counts them.
+  pub replaced: Array[(Impl, Int)],
   pub functions: Array[Function],
   pub macros: Array[Function],
   pub operations: Array[Prototype],
-  // The visibility of each effect of `operations`.
+  // Generic effects and effect groups.
+  pub groups: Array[EffectGroup],
+  // The visibility of each effect of `operations` and `groups`.
   pub effect_visibility: Map[String, Visibility],
   pub proofs: Array[Theorem],
   pub structs: Array[Struct],
@@ -272,9 +293,57 @@ fn named(kind: String, n: Name) -> String {
   format("{} {} {} {}", kind, n.text, n.span.start, n.span.end)
 }
 
+pub fn no_effects() -> Effects { Effects { labels: [], arguments: [], tail: None } }
+
+pub fn label_arguments(row: Effects, i: Int) -> Array[TypeExpr] { row.arguments.get(i).unwrap_or([]) }
+
+// A type as a reader writes it, without the spans of `type_text`.
+pub fn type_source(t: TypeExpr) -> String {
+  let list = fn(items: Array[TypeExpr]) { items.iter().map(type_source).collect().join(", ") }
+  match t.kind {
+    TypeKind.Named(n, args) => path_source(n) + (if args.is_empty() { "" } else { "[" + list(args) + "]" }),
+    TypeKind.Tuple(args) => "(" + list(args) + ")",
+    TypeKind.Const(n) => n.text,
+    TypeKind.Projection(a, b) => a.text + "." + b.text,
+    TypeKind.Function(params, result, row, asynchronous) => {
+      let mut labels = label_texts(row)
+      if let Some(tail) = row.tail { labels = labels.push("| " + tail.text) }
+      let suffix = if labels.is_empty() { "" } else { " effects { " + labels.join(", ").replace(", |", " |") + " }" }
+      (if asynchronous { "async " } else { "" }) + "fn(" + list(params) + ") -> " + type_source(result) + suffix
+    },
+    TypeKind.Dyn(bounds) => "dyn " + bounds.iter().map(type_source).collect().join(" + "),
+  }
+}
+
+// `m.Store`: the parser keeps a qualified name as `m::Store`.
+fn path_source(n: Name) -> String { n.text.replace("::", ".") }
+
+// The type of an operation of a generic effect or an effect group.
+pub fn operation_source(e: EffectGroup, op: Prototype) -> String {
+  let mut params: Array[String] = []
+  for p in op.params { if let Some(t) = p.annotation { params = params.push(type_source(t)) } }
+  let names = e.generics.iter().map(fn(g: TypeParam) { g.name.text }).collect()
+  let result = match op.result { Some(t) => type_source(t), None => "Unit" }
+  "fn(" + params.join(", ") + ") -> " + result + " effects { " + e.name.text + (if names.is_empty() { "" } else { "[" + names.join(", ") + "]" }) + " }"
+}
+
+// The labels of a row as written, `Store[Int]`, in order and without repeats.
+pub fn label_texts(row: Effects) -> Array[String] {
+  let mut out: Array[String] = []
+  for i in 0..<row.labels.len() {
+    let args = label_arguments(row, i)
+    let text = path_source(row.labels[i]) + (if args.is_empty() { "" } else { "[" + args.iter().map(type_source).collect().join(", ") + "]" })
+    if !out.contains(text) { out = out.push(text) }
+  }
+  out.sorted()
+}
+
 fn effect_text(row: Effects) -> String {
   let mut labels: Array[String] = []
-  for label in row.labels { labels = labels.push(label.text) }
+  for i in 0..<row.labels.len() {
+    let args = label_arguments(row, i)
+    labels = labels.push(row.labels[i].text + (if args.is_empty() { "" } else { type_list(args) }))
+  }
   let tail = match row.tail { Some(n) => n.text, None => "" }
   labels.sorted().join(",") + "|" + tail
 }
@@ -283,6 +352,47 @@ fn type_list(items: Array[TypeExpr]) -> String {
   let mut out: Array[String] = []
   for t in items { out = out.push(type_text(t)) }
   "[" + out.join(",") + "]"
+}
+
+// The name and arguments of the trait in a supertrait list or `dyn` type.
+pub fn trait_of(t: TypeExpr) -> (Name, Array[TypeExpr]) {
+  match t.kind { TypeKind.Named(n, args) => (n, args), _ => (Name { text: "", span: t.span }, []) }
+}
+
+// A type without its position, to compare what two places name.
+pub fn plain_type(t: TypeExpr) -> String {
+  let list = fn(items: Array[TypeExpr]) { items.iter().map(plain_type).collect().join(",") }
+  match t.kind {
+    TypeKind.Named(n, args) => n.text + (if args.is_empty() { "" } else { "[" + list(args) + "]" }),
+    TypeKind.Tuple(args) => "(" + list(args) + ")",
+    TypeKind.Const(n) => n.text,
+    TypeKind.Projection(a, b) => a.text + "." + b.text,
+    TypeKind.Function(params, result, row, asynchronous) => (if asynchronous { "async " } else { "" }) + "fn(" + list(params) + ")->" + plain_type(result) + "!" + row.labels.iter().map(fn(n: Name) { n.text }).collect().join(",") + (match row.tail { Some(n) => "|" + n.text, None => "" }),
+    TypeKind.Dyn(bounds) => "dyn " + bounds.iter().map(plain_type).collect().join("+"),
+  }
+}
+
+// The limits of generic trait objects (ADR 0395). A trait implies at most
+// `ANCESTRY` instances of traits, and a program has at most `INSTANCES` closed
+// ones, each with type arguments of at most `WEIGHT` parts. They end recursion
+// that would give a trait ever larger arguments.
+pub const ANCESTRY: Int = 256
+pub const INSTANCES: Int = 1024
+pub const WEIGHT: Int = 256
+
+// `limit` less the names and types that `t` consists of; zero once they reach it.
+pub fn type_weight(t: TypeExpr, limit: Int) -> Int {
+  let mut left = limit - 1
+  let items = match t.kind {
+    TypeKind.Named(_, args) | TypeKind.Tuple(args) | TypeKind.Dyn(args) => args,
+    TypeKind.Function(args, result, _, _) => args.push(result),
+    TypeKind.Const(_) | TypeKind.Projection(_, _) => [],
+  }
+  for item in items {
+    if left <= 0 { break }
+    left = type_weight(item, left)
+  }
+  left
 }
 
 pub fn type_text(t: TypeExpr) -> String {
@@ -308,7 +418,9 @@ pub fn type_text(t: TypeExpr) -> String {
     TypeKind.Function(params, result, row, asynchronous) => format("fn {}{}->{}!{}", asynchronous, type_list(params), type_text(result), effect_text(row)),
     TypeKind.Dyn(bounds) => {
       let mut names: Array[String] = []
-      for n in bounds { names = names.push(named("bound", n)) }
+      for t in bounds {
+        if let TypeKind.Named(n, args) = t.kind { names = names.push(named("bound", n) + (if args.is_empty() { "" } else { type_list(args) })) }
+      }
       "dyn " + names.join("+")
     },
   }
@@ -329,7 +441,7 @@ fn bound_lines(params: Array[TypeParam], extra: Array[WhereBound]) -> Array[Stri
   let mut bounds: Array[WhereBound] = []
   for g in params {
     if !g.constant {
-      for t in g.bounds { bounds = bounds.push(WhereBound { param: g.name, bound: t }) }
+      for t in g.bounds { bounds = bounds.push(WhereBound { param: g.name, bound: t, inherited: false }) }
     }
   }
   for item in bounds.concat(extra) {
@@ -424,12 +536,19 @@ pub fn describe_program(program: Program) -> Array[String] {
   for item in program.traits {
     lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
     lines = lines.push(named("trait", item.name)).concat(generic_lines(item.generics))
-    for n in item.supers { lines = lines.push(named("super", n)) }
+    for t in item.supers {
+      if let TypeKind.Named(n, args) = t.kind { lines = lines.push(named("super", n) + (if args.is_empty() { "" } else { type_list(args) })) }
+    }
     for n in item.associated { lines = lines.push(named("associated", n)) }
     for m in item.methods { lines = lines.push(named(format("prototype {}", m.no_alloc), m.name)).concat(signature_lines(m)) }
     for m in item.defaults { lines = lines.push(named("default", m.signature.name)).concat(signature_lines(m.signature)) }
   }
   for item in program.operations { lines = lines.push(named("effect", item.name)).concat(signature_lines(item)) }
+  for item in program.groups {
+    lines = lines.push(named(if item.alias.is_some() { "effect-group" } else { "effect-generic" }, item.name)).concat(generic_lines(item.generics))
+    if let Some(row) = item.alias { lines = lines.push("row " + effect_text(row)) }
+    for m in item.members { lines = lines.push(named("effect", m.name)).concat(signature_lines(m)) }
+  }
   for item in program.consts {
     lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
     lines = lines.push(named("const " + type_text(item.ty), item.name))

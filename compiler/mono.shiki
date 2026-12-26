@@ -6,12 +6,12 @@ import ir
 import types
 import types.{Ty}
 import resolve
-import infer
 
 pub const MAX_INSTANCES: Int = 8192
 
 // `Task` is the task expression of a thunk (ADR 0352).
-pub enum Target { Lambda, Function(Int), Operation(Int), Task(Int) }
+// `Forward` is a slot of an object that another object wraps (ADR 0395).
+pub enum Target { Lambda, Function(Int), Operation(Int), Task(Int), Forward(Int, Int) }
 // `output` and `row` describe a thunk: the source type of its result and the
 // effects of the function that starts it.
 pub struct Lift { pub id: Int, pub target: Target, pub captures: Array[(Int, ir.Ty, ir.Span)], pub output: Ty, pub row: ir.Effects }
@@ -37,9 +37,15 @@ fn target_key(target: Target) -> String {
     Target.Function(i) => "F:" + i.to_string(),
     Target.Operation(i) => "O:" + i.to_string(),
     Target.Task(i) => "T:" + i.to_string(),
+    Target.Forward(tr, slot) => "D:" + tr.to_string() + ":" + slot.to_string(),
   }
 }
 
+// Specialization key invariant (ADR 0394): deduplication MUST key on source
+// `types.Ty` (via `types.key`, where `TyNat(n)` encodes injectively as
+// `"N<n>;"`), NEVER on Core `ir.Instance.types` (where `TyNat(_)` collapses to
+// `ir.Ty.Int`). This guarantees `f[3]` and `f[5]` always specialize distinctly
+// even when `N` does not appear in any runtime parameter or return type.
 fn job_key(source: Int, values: Array[Ty], rows: Array[types.Row]) -> String {
   let mut vs: Array[String] = []
   for t in values { vs = vs.push(types.key(t)) }
@@ -145,22 +151,19 @@ fn projected(p: hir.Package, t: Ty, names: Array[String], values: Array[Ty]) -> 
       if items.is_empty() {
         return t
       }
-      types.rebuild(t, items.iter().map(fn(x: Ty) { projected(p, x, names, values) }).collect())
+      types.with_row(types.rebuild(t, items.iter().map(fn(x: Ty) { projected(p, x, names, values) }).collect()), fn(x: Ty) { projected(p, x, names, values) })
     },
   }
 }
 
 fn associated(p: hir.Package, t: Ty, item: String) -> Option[Ty] {
-  let args = types.parts(t)
   let mut found: Option[Ty] = None
-  for home in 0..<p.g.modules.len() {
-    for i in p.g.modules[home].program.impls {
-      for (name, ty) in i.associated {
-        if name.text != item || resolve.canonical(p.g, home, resolve.head(i.target)) != infer.trait_owner(t) { continue }
-        let names = resolve.generic_names(i.generics)
-        if names.len() != args.len() { continue }
-        if let Ok(written) = resolve.lower(p.g, home, names, ty) {
-          let value = types.substitute(written, names, args)
+  for interface in resolve.interfaces_of(p.g, t) {
+    for c in resolve.choices(p.g, t, interface) {
+      for (name, ty) in c.info.source.associated {
+        if name.text != item { continue }
+        if let Ok(written) = resolve.lower(p.g, c.info.id.home, c.info.generics, ty) {
+          let value = types.substitute(written, c.info.generics, c.values)
           // Two impls of one trait can name different types.
           if found.is_some() && found != Some(value) {
             return None
@@ -177,6 +180,23 @@ fn associated(p: hir.Package, t: Ty, item: String) -> Option[Ty] {
   if item == "Output" && (types.is_numeric(t) || t == Ty.TyString) { Some(t) } else { None }
 }
 
+// A selection of the checker in one instance of the function that makes it:
+// the method with its leading type arguments. A bound names no impl, so the
+// closed receiver decides; coherence leaves at most one (ADR 0393).
+pub fn selected(p: hir.Package, chosen: resolve.Selection, member: String, names: Array[String], values: Array[Ty]) -> Option[(hir.Method, Array[Ty])] {
+  let closed = fn(ts: Array[Ty]) { ts.iter().map(fn(t: Ty) { instantiate(p, t, names, values) }).collect() }
+  let receiver = instantiate(p, chosen.receiver, names, values)
+  if let Some(id) = chosen.id {
+    return hir.implementation(p, id, member, closed(chosen.values), receiver)
+  }
+  let wanted = closed(chosen.arguments)
+  let found = resolve.choices(p.g, receiver, chosen.interface).iter().filter(fn(c: resolve.Choice) { wanted.is_empty() || resolve.trait_arguments(c) == wanted }).collect()
+  if found.len() != 1 {
+    return None
+  }
+  hir.implementation(p, found[0].info.id, member, found[0].values, receiver)
+}
+
 pub fn close(p: hir.Package, t: Ty, at: ir.Span) -> Result[ir.Ty, resolve.Problem] {
   shapes.lower(p.table, t, [], at)
 }
@@ -188,6 +208,16 @@ fn bind(t: Ty, actual: Ty, env: Map[String, Ty]) -> Map[String, Ty] {
   let ps = types.parts(t)
   let xs = types.parts(actual)
   let mut out = env
+  // The label of a callback can alone tell a type argument (ADR 0398).
+  if let (Ty.TyFn(_, _, limit), Ty.TyFn(_, _, row)) = (t, actual) {
+    for label in limit.labels {
+      let (name, args) = types.label_parts(label)
+      if args.is_empty() { continue }
+      let found = row.labels.iter().filter(fn(l: String) { types.applied(l) && types.label_parts(l).0 == name }).collect()
+      if found.len() != 1 { continue }
+      for (i, a) in types.label_parts(found[0]).1.iter().enumerate() { out = bind(args[i], a, out) }
+    }
+  }
   if ps.len() == xs.len() {
     for i in 0..<ps.len() { out = bind(ps[i], xs[i], out) }
   }
@@ -202,27 +232,36 @@ fn measure(t: Ty, depth: Int) -> Int {
     return 257
   }
   let mut size = 1
-  for a in types.parts(t) {
+  for a in types.parts(t).concat(types.row_arguments(t)) {
     size += measure(a, depth + 1)
     if size > 256 { break }
   }
   size
 }
 
-pub fn request(jobs: Queue, source: Int, f: resolve.FnSig, args: Array[Ty], result: Ty, at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
+// `written` are the type arguments that only the row of `f` names.
+pub fn request(jobs: Queue, source: Int, f: resolve.FnSig, args: Array[Ty], result: Ty, written: Array[(String, Ty)], at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
+  request_within(jobs, source, f, [], args, result, written, at)
+}
+
+// `outer` are the types of the leading parameters, which come from the impl.
+pub fn request_within(jobs: Queue, source: Int, f: resolve.FnSig, outer: Array[Ty], args: Array[Ty], result: Ty, written: Array[(String, Ty)], at: ir.Span) -> Result[(Queue, Int), resolve.Problem] {
   if args.len() != f.params.len() {
     return Err(hir.reject(at, "arity"))
   }
   let mut env: Map[String, Ty] = Map.new()
+  let names = parameters(f)
+  for i in 0..<outer.len().min(names.len()) { env = env.insert(names[i], outer[i]) }
   for i in 0..<args.len() { env = bind(f.params[i], args[i], env) }
   env = bind(f.result, result, env)
+  for (name, t) in written { env = env.insert(name, t) }
   let mut values: Array[Ty] = []
-  for name in parameters(f) {
+  for name in names {
     let t = match env.get(name) {
       Some(t) => t,
       // `Box.of(x)` leaves the parameter of its impl open. No value has that
       // type if the signature does not name it, so any type will do.
-      None => if f.params.concat([f.result]).iter().any(fn(t: Ty) { types.substitute(t, [name], [Ty.TyUnit]) != t }) {
+      None => if f.params.concat([f.result, Ty.TyFn([], Ty.TyUnit, f.row)]).iter().any(fn(t: Ty) { types.substitute(t, [name], [Ty.TyUnit]) != t }) {
         return Err(hir.reject(at, "open instance"))
       } else { Ty.TyUnit },
     }
@@ -281,32 +320,37 @@ fn enqueue(jobs: Queue, source: Int, values: Array[Ty], rows: Array[types.Row], 
   Ok((push(jobs, job), id))
 }
 
-pub fn row(p: hir.Package, f: resolve.FnSig, rows: Array[types.Row], at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
+pub fn row(p: hir.Package, f: resolve.FnSig, job: Job, at: ir.Span) -> Result[ir.Effects, resolve.Problem] { row_with(p, f, job.args, job.rows, at) }
+
+pub fn row_with(p: hir.Package, f: resolve.FnSig, args: Array[Ty], rows: Array[types.Row], at: ir.Span) -> Result[ir.Effects, resolve.Problem] {
   if f.asynchronous && !p.table.bootstrap && !p.table.language.coroutines && !shapes.hosted(p.table) {
     return Err(hir.reject(at, "effects"))
   }
   // An async function can await a synchronization primitive without
   // declaring Async, and its caller must allow the same operations.
   if f.row.tail.is_none() {
-    return shapes.row(p.table, if f.asynchronous { types.Row { callback: true, ..f.row } } else { f.row }, at)
+    let row = types.map_row(f.row, fn(t: Ty) { instantiate(p, t, parameters(f), args) })
+    return shapes.row(p.table, if f.asynchronous { types.Row { callback: true, ..row } } else { row }, at)
   }
   if rows.len() != f.params.len() {
     return Err(hir.reject(at, "open effect instance"))
   }
-  shapes.row(p.table, types.Row { labels: labels(f, rows), callback: f.asynchronous, ..types.pure() }, at)
+  shapes.row(p.table, types.Row { labels: labels(p, f, args, rows), callback: f.asynchronous, ..types.pure() }, at)
 }
 
 // The effects of an instance in the source language. The fixed labels on a
 // callback are discharged by the callee. Only additional labels instantiate
 // the common tail (see infer.apply).
-pub fn labels(f: resolve.FnSig, rows: Array[types.Row]) -> Array[String] {
-  let mut labels = f.row.labels
+pub fn labels(p: hir.Package, f: resolve.FnSig, args: Array[Ty], rows: Array[types.Row]) -> Array[String] {
+  let closed = fn(row: types.Row) { types.map_row(row, fn(t: Ty) { instantiate(p, t, parameters(f), args) }) }
+  let mut labels = closed(f.row).labels
   if f.row.tail.is_none() || rows.len() != f.params.len() {
     return labels
   }
   for (i, t) in f.params.iter().enumerate() {
     if let Ty.TyFn(_, _, limit) = t {
       if limit.tail == f.row.tail {
+        let limit = closed(limit)
         for label in rows[i].labels {
           if !limit.labels.contains(label) && !labels.contains(label) { labels = labels.push(label) }
         }
@@ -354,4 +398,21 @@ fn indexed_queue_preserves_deterministic_order_and_scales() {
     q = next
   }
   assert q.items.len() == start + 400
+}
+
+@test
+fn const_nat_specializations_never_collide() {
+  let at = ir.synthetic()
+  let q = empty()
+  // Distinct `TyNat` arguments for the same source function MUST produce
+  // distinct specializations even though both collapse to `ir.Ty.Int` in
+  // `ir.Instance.types` (ADR 0394).
+  let (q1, i3) = request_instance(q, 7, [Ty.TyNat(3)], at).unwrap()
+  let (q2, i5) = request_instance(q1, 7, [Ty.TyNat(5)], at).unwrap()
+  let (q3, i3_again) = request_instance(q2, 7, [Ty.TyNat(3)], at).unwrap()
+  let (q4, i_int) = request_instance(q3, 7, [Ty.TyInt], at).unwrap()
+  assert i3 == 0 && i5 == 1 && i3_again == 0 && i_int == 2
+  assert q4.items.len() == 3
+  assert q4.items[i3].args == [Ty.TyNat(3)]
+  assert q4.items[i5].args == [Ty.TyNat(5)]
 }

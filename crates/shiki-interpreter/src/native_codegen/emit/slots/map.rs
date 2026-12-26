@@ -1036,7 +1036,7 @@ impl SlotMap {
                     .into_iter()
                     .chain(result.then_some(i.result.id))
                     .collect();
-                if matches!(i.op, Op::Call { .. } | Op::Handle(..)) {
+                if matches!(i.op, Op::Call { .. } | Op::Handle(..) | Op::HandleGroup(..)) {
                     call.extend(&ids);
                 }
                 value.extend(ids);

@@ -85,6 +85,10 @@ const TAKE: usize = 1024;
 /// Release the children of a unique owner and keep its storage in the slot.
 const DETACH: usize = 259;
 
+/// The bytes of `Evidence` and `GroupEvidence` in crates/shiki-rt/c/memory.c.
+const EVIDENCE: u32 = 32;
+const GROUP_EVIDENCE: u32 = 56;
+
 /// `shiki_rt_simd`: no packed result, run the portable kernel body.
 const SIMD_FALLBACK: u32 = 0xffff_fff0;
 
@@ -799,7 +803,7 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::ArrayFlatten, _) => 260,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrBytes, _) => 46,
             Op::Intrinsic(ir::intrinsic::Intrinsic::StrFromBytes, _) => 47,
-            Op::Handle(..) => unreachable!("indirect body call"),
+            Op::Handle(..) | Op::HandleGroup(..) => unreachable!("indirect body call"),
             Op::Intrinsic(..) => {
                 return Err(crate::native_codegen::Error::Unsupported(ir::Unsupported {
                     span: i.result.span,
@@ -1251,15 +1255,17 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .blocks
         .iter()
         .flat_map(|b| &b.instructions)
-        .any(|i| match i.op {
-            Op::Handle(..) => true,
-            Op::Perform(id, _) => scoped_operation(&p.operations[id.0]),
-            _ => false,
+        .filter_map(|i| match i.op {
+            Op::Handle(..) => Some(EVIDENCE),
+            Op::HandleGroup(..) => Some(GROUP_EVIDENCE),
+            Op::Perform(id, _) => p.operations[id.0].handleable().then_some(EVIDENCE),
+            _ => None,
         })
-        .then(|| {
+        .max()
+        .map(|bytes| {
             let slot = body.b.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
-                32,
+                bytes,
                 3,
             ));
             body.b.ins().stack_addr(ptr, slot, 0)
@@ -1617,8 +1623,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 continue;
             }
             let effect = match inst.op {
-                Op::Handle(id, ..) => Some((id, false)),
-                Op::Perform(id, _) if scoped_operation(&p.operations[id.0]) => Some((id, true)),
+                Op::Handle(id, ..) => Some((id, 0)),
+                Op::HandleGroup(g, ..) => Some((p.groups[g.0].first, 3)),
+                Op::Perform(id, _) if p.operations[id.0].handleable() => Some((id, 1)),
                 _ => None,
             };
             if effect.is_some() || matches!(inst.op, Op::Call { .. }) {
@@ -1656,12 +1663,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.sync(&args);
             }
             let mut scope = None;
-            let target = if let Some((id, perform)) = effect {
+            let target = if let Some((id, action)) = effect {
                 let record = evidence.unwrap();
                 let message = format!("unhandled operation {}", p.operations[id.0].item.name);
                 let closure = s.map.slot(scratch);
                 let site = s.site(d.span, closure, id.0 as i64, &args, message.as_bytes())?;
-                let action = s.body.number(usize::from(perform));
+                let perform = action == 1;
+                let action = s.body.number(action);
                 let status = s
                     .body
                     .helper("shiki_rt_effect", &[ctx, local, site, record, action])

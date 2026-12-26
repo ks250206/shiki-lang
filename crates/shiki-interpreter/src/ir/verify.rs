@@ -4,8 +4,8 @@
 //! in blocks reachable from entry; every other check covers all blocks.
 use super::core::{self, BasicBlock, Callee, Edge, Exit, Op};
 use super::{
-    Adt, AdtId, BlockId, EffectOpId, Effects, FieldId, FnId, IrTy, Literal, ModuleId, Named,
-    Program, Shape, Span, TraitId, TypeParamId, Unsupported, ValueId, VariantId,
+    Adt, AdtId, BlockId, EffectOpId, Effects, FieldId, FnId, GroupId, IrTy, Literal, ModuleId,
+    Named, Operation, Program, Shape, Span, TraitId, TypeParamId, Unsupported, ValueId, VariantId,
 };
 use shiki_syntax::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet};
@@ -148,6 +148,7 @@ pub enum Declaration {
     Module(ModuleId),
     Trait(TraitId),
     Operation(EffectOpId),
+    Group(GroupId),
     Adt(AdtId),
 }
 
@@ -187,6 +188,16 @@ pub enum ViolationKind {
     UnknownTrait(TraitId),
     UnknownEffect(EffectOpId),
     HostOperationHandled(EffectOpId),
+    UnknownGroup(GroupId),
+    /// The group is not a range of declared user operations after the
+    /// range of the previous group (ADR 0398).
+    InvalidGroup(GroupId),
+    /// A handler of one operation of a group.
+    PartialHandler(EffectOpId),
+    /// The clause is outside the group or not in ascending order.
+    InvalidClause(EffectOpId),
+    DuplicateClause(EffectOpId),
+    MissingClause(EffectOpId),
     UnknownVariant(VariantId),
     UnknownField(FieldId),
     /// Span.file is not below Program.source_file_count.
@@ -255,7 +266,7 @@ pub fn verify(program: &Program<core::Function>) -> Result<Verified<'_>, Vec<Vio
     }
 }
 
-/// Modules, traits, operations and ADTs, in that order.
+/// Modules, traits, operations, groups and ADTs, in that order.
 fn check_declarations(program: &Program<core::Function>, out: &mut Vec<Violation>) {
     let mut report = |declaration, span, kind| {
         out.push(Violation {
@@ -292,6 +303,32 @@ fn check_declarations(program: &Program<core::Function>, out: &mut Vec<Violation
                 report(Declaration::Operation(EffectOpId(i)), e.item.span, kind);
             }
         }
+    }
+    let mut from = 0;
+    for (i, g) in program.groups.iter().enumerate() {
+        let declaration = Declaration::Group(GroupId(i));
+        if !span_ok(program, g.item.span) {
+            report(declaration, g.item.span, ViolationKind::SpanOutOfRange);
+        }
+        // Groups follow each other, so none shares an operation.
+        let end = g.first.0.checked_add(g.count);
+        let valid = g.count > 0
+            && g.first.0 >= from
+            && end
+                .and_then(|end| program.operations.get(g.first.0..end))
+                .is_some_and(|ops| ops.iter().all(Operation::handleable));
+        if !valid {
+            report(
+                declaration,
+                g.item.span,
+                ViolationKind::InvalidGroup(GroupId(i)),
+            );
+        }
+        from = if g.first.0 > program.operations.len() || g.count > program.operations.len() {
+            program.operations.len() + 1
+        } else {
+            g.first.0 + g.count
+        };
     }
     for (i, adt) in program.adts.iter().enumerate() {
         check_adt(program, Declaration::Adt(AdtId(i)), adt, &mut report);
@@ -557,9 +594,12 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             || (tails == 1
                 && f.blocks.iter().any(|b| {
                     b.unwind.is_some()
-                        || b.instructions
-                            .iter()
-                            .any(|i| matches!(i.op, Op::Call { .. } | Op::Perform(..)))
+                        || b.instructions.iter().any(|i| {
+                            matches!(
+                                i.op,
+                                Op::Call { .. } | Op::Perform(..) | Op::HandleGroup(..)
+                            )
+                        })
                 }))
         {
             self.report(None, ViolationKind::InvalidTailLoop);
@@ -903,36 +943,49 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             } => self.check_call(b, position, target, args, effects, ty, result),
             Op::Intrinsic(i, args) => self.check_intrinsic(b, position, *i, args, ty, result),
             Op::Handle(op, body, handler) => {
-                if self.effect_known(*op) && self.program.operations[op.0].signature.is_none() {
+                let known = self.effect_known(*op);
+                if known && !self.program.operations[op.0].handleable() {
                     self.report(None, ViolationKind::HostOperationHandled(*op));
                 }
-                for (v, is_body) in [(*body, true), (*handler, false)] {
-                    match self.use_value(b, position, v) {
-                        Some(IrTy::Function(params, res, row)) => {
-                            if is_body {
-                                self.arity(r, 0, params.len());
-                                self.same(r, res, ty);
-                            } else if let Some((expected, ret)) = self
-                                .program
-                                .operations
-                                .get(op.0)
-                                .and_then(|o| o.signature.as_ref())
-                            {
-                                if self.arity(Some(v), expected.len(), params.len()) {
-                                    for (a, b) in expected.iter().zip(params) {
-                                        self.same(Some(v), a, b);
-                                    }
-                                }
-                                self.same(Some(v), ret, res);
-                            }
-                            for &e in &row.operations {
-                                if !is_body || e != *op {
-                                    self.declared_by_caller(e);
-                                }
-                            }
-                        }
-                        Some(other) => self.shape(Some(v), "function", other),
-                        None => {}
+                if known && self.program.group_of(*op).is_some() {
+                    self.report(None, ViolationKind::PartialHandler(*op));
+                }
+                self.handled_body(b, position, *body, ty, r, (*op, 1));
+                self.handler_clause(b, position, *handler, Some(*op));
+            }
+            Op::HandleGroup(id, body, clauses) => {
+                let Some(group) = self.program.groups.get(id.0) else {
+                    self.report(None, ViolationKind::UnknownGroup(*id));
+                    self.use_value(b, position, *body);
+                    for (_, v) in clauses {
+                        self.use_value(b, position, *v);
+                    }
+                    return;
+                };
+                self.handled_body(b, position, *body, ty, r, (group.first, group.count));
+                let mut seen = BTreeSet::new();
+                let mut last = None;
+                for &(op, v) in clauses {
+                    let member = group.index(op).is_some();
+                    if member && seen.contains(&op) {
+                        self.report(Some(v), ViolationKind::DuplicateClause(op));
+                    } else if !member || Some(op) < last {
+                        self.report(Some(v), ViolationKind::InvalidClause(op));
+                    }
+                    seen.insert(op);
+                    last = Some(op);
+                    self.handler_clause(b, position, v, member.then_some(op));
+                }
+                // `check_declarations` reports a group that ends out of range.
+                let end = group.first.0.saturating_add(group.count);
+                let end = if end > self.program.operations.len() {
+                    group.first.0
+                } else {
+                    end
+                };
+                for op in (group.first.0..end).map(EffectOpId) {
+                    if !seen.contains(&op) {
+                        self.report(None, ViolationKind::MissingClause(op));
                     }
                 }
             }
@@ -1507,6 +1560,57 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             self.report(None, ViolationKind::UnknownEffect(op));
         }
         known
+    }
+
+    /// The body of a handler for the operations `first..first + count`. The
+    /// caller needs every other operation of its row.
+    fn handled_body(
+        &mut self,
+        b: usize,
+        position: usize,
+        v: ValueId,
+        ty: &IrTy,
+        r: Option<ValueId>,
+        (first, count): (EffectOpId, usize),
+    ) {
+        match self.use_value(b, position, v) {
+            Some(IrTy::Function(params, res, row)) => {
+                self.arity(r, 0, params.len());
+                self.same(r, res, ty);
+                for &e in &row.operations {
+                    if e < first || e.0 - first.0 >= count {
+                        self.declared_by_caller(e);
+                    }
+                }
+            }
+            Some(other) => self.shape(Some(v), "function", other),
+            None => {}
+        }
+    }
+
+    /// A clause has the signature of its operation. It runs without the
+    /// handler, so the caller needs its whole row.
+    fn handler_clause(&mut self, b: usize, position: usize, v: ValueId, op: Option<EffectOpId>) {
+        match self.use_value(b, position, v) {
+            Some(IrTy::Function(params, res, row)) => {
+                if let Some((expected, ret)) = op
+                    .and_then(|op| self.program.operations.get(op.0))
+                    .and_then(|o| o.signature.as_ref())
+                {
+                    if self.arity(Some(v), expected.len(), params.len()) {
+                        for (a, b) in expected.iter().zip(params) {
+                            self.same(Some(v), a, b);
+                        }
+                    }
+                    self.same(Some(v), ret, res);
+                }
+                for &e in &row.operations {
+                    self.declared_by_caller(e);
+                }
+            }
+            Some(other) => self.shape(Some(v), "function", other),
+            None => {}
+        }
     }
 
     fn declared_by_caller(&mut self, op: EffectOpId) {

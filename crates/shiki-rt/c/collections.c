@@ -378,9 +378,20 @@ oom:
 }
 #endif
 
+// The handler that visible evidence has for an operation, or NULL.
+static const Slot *effect_clause(const Evidence *h, U operation) {
+  if (h->busy) return NULL;
+  size_t i = (U)(operation - h->operation);
+  if (h->handler) return i ? NULL : h->handler;
+  const GroupEvidence *g = (const GroupEvidence *)h;
+  return i < g->count ? &g->slots[g->clauses[i]] : NULL;
+}
+
 // Prepare a normal indirect call. Keep unrelated operations visible while
 // forwarding, even when the selected binding is below another handler.
 // Action 2 always runs before the caller takes its success or unwind edge.
+// Action 3 installs a group: `e` is a GroupEvidence, `s->imm` is its first
+// operation, and `s->ids` has the body and then one clause for each operation.
 U shiki_rt_effect(Context *ctx, Frame *f, const Site *s, Evidence *e, U action) {
   Evidence **head = &f->chunk->effects;
   Slot *callee = &f->slots[s->dst];
@@ -399,13 +410,19 @@ U shiki_rt_effect(Context *ctx, Frame *f, const Site *s, Evidence *e, U action) 
     *e = (Evidence){*head, NULL, &f->slots[s->ids[1]], (U)s->imm, 0};
     *head = e;
     *callee = f->slots[s->ids[0]];
+  } else if (action == 3) {
+    *(GroupEvidence *)e = (GroupEvidence){
+        {*head, NULL, NULL, (U)s->imm, 0}, f->slots, s->ids + 1, s->n - 1};
+    *head = e;
+    *callee = f->slots[s->ids[0]];
   } else {
     Evidence *h = *head;
-    while (h && (h->busy || h->operation != (U)s->imm)) h = h->next;
+    const Slot *clause = NULL;
+    while (h && !(clause = effect_clause(h, (U)s->imm))) h = h->next;
     if (!h) return report(ctx, s, 11, (const char *)(s->ids + s->n));
     h->busy = 1;
     e->masked = h;
-    *callee = *h->handler;
+    *callee = *clause;
   }
   callee->borrowed = 1;
   return 0;

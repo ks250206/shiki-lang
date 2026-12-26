@@ -2788,14 +2788,17 @@ fn erased_lemma_arguments_do_not_introduce_runtime_map_bounds() {
 
 /// A directory holding only a link to `tool` from the caller's `PATH`.
 fn only_tool(tool: &str, dir: &std::path::Path) -> std::path::PathBuf {
+    let tool = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
     let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|p| p.join(tool))
+        .map(|p| p.join(&tool))
         .find(|p| p.is_file())
         .unwrap_or_else(|| panic!("{tool} not on PATH"));
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
+    #[cfg(windows)]
+    fs::copy(found, bin.join(tool)).unwrap();
     bin
 }
 

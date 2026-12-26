@@ -405,7 +405,7 @@ fn query_response_parsers_fail_closed_on_bad_schema_or_invariants() {
 
     // 10. Empty requests rejected before invoking Stage 2
     assert!(matches!(
-        stage2_query::query_module_info(&[]),
+        stage2_query::query_module_info(&[], &[]),
         Err(QueryError::Transport(_))
     ));
     assert!(matches!(
@@ -518,7 +518,7 @@ pub async fn fetch() -> Int effects { Async, Network } { 1 }
     );
 
     if let Some(bin) = &stage {
-        let direct = stage2_query::query_module_info_with_binary(bin, &refs).unwrap();
+        let direct = stage2_query::query_module_info_with_binary(bin, &refs, &[]).unwrap();
         assert_eq!(direct, resp);
     }
 
@@ -788,7 +788,7 @@ fn phase17_library_path_registry_git_lock_publish_sbom_locked_offline() {
         .unwrap()
         .trim()
         .to_owned();
-    let git_url = format!("file://{}", git_repo.display());
+    let git_url = url::Url::from_file_path(&git_repo).unwrap();
     let git_app = dir.path().join("git_app");
     write_pkg(
         &git_app,
@@ -1335,6 +1335,61 @@ pub fn run() -> Int {
         }),
         "expected Display[String] in modb (file 2) types"
     );
+}
+
+/// ADR 0398: effects are shown as written, also with a module and an alias, and
+/// each operation of a group has its signature.
+#[test]
+fn analysis_spells_qualified_effects_and_operations_of_groups() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 effect group analysis test (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let library = r#"module m
+pub struct Wrap[T] { pub v: T }
+pub effect Store[T] {
+  fn get() -> T
+  fn put(v: T)
+}
+pub effect Tell[T](v: Wrap[T]) -> Int
+"#;
+    let source = r#"import m
+import m as M
+import m.{Wrap}
+effect group Both = { m.Store[Wrap[Int]], M.Tell[String] }
+fn read(f: fn() -> Int effects { M.Store[M.Wrap[Int]] }) -> Int effects { m.Store[m.Wrap[Int]], Both } { f() }
+fn main() {}
+"#;
+    let module = |key: &str, path: &str, source: &str| AnalysisModuleInput {
+        key: key.into(),
+        path: path.into(),
+        source: source.into(),
+    };
+    let request = AnalysisRequest {
+        document_version: 3,
+        graph_generation: 4,
+        modules: vec![
+            module("@", "main.shiki", source),
+            module("m", "m.shiki", library),
+        ],
+    };
+    let answer = query_analysis_via_cli(dir.path(), &stage, &request);
+    assert!(answer.diagnostics.is_empty(), "{:?}", answer.diagnostics);
+    let symbol = |name: &str| answer.symbols.iter().find(|s| s.name == name).unwrap();
+    let signature = |name: &str| symbol(name).signature.as_deref().unwrap_or("").to_owned();
+    assert_eq!(symbol("read").effects, ["Both", "m.Store[m.Wrap[Int]]"]);
+    assert_eq!(
+        symbol("Both").effects,
+        ["M.Tell[String]", "m.Store[Wrap[Int]]"]
+    );
+    let read = signature("read");
+    assert!(read.contains("m.Store[m.Wrap[Int]]"), "{read}");
+    assert_eq!(signature("get"), "fn() -> T effects { Store[T] }");
+    assert_eq!(signature("put"), "fn(T) -> Unit effects { Store[T] }");
+    assert_eq!(signature("Tell"), "fn(Wrap[T]) -> Int effects { Tell[T] }");
+    let shown = format!("{:?} {:?}", answer.symbols, answer.types);
+    assert!(!shown.contains("::"), "{shown}");
 }
 
 #[test]

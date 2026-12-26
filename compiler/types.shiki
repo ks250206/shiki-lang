@@ -27,8 +27,9 @@ pub struct Dim {
   pub scale: TempScale,
 }
 
-// Structured trait object reference: canonical head trait name plus Send/Sync markers.
-pub struct TraitRef { pub name: String, pub send: Bool, pub sync: Bool }
+// Structured trait object reference: canonical head trait name, the type
+// arguments of a generic trait (ADR 0395) and the Send/Sync markers.
+pub struct TraitRef { pub name: String, pub args: Array[Ty], pub send: Bool, pub sync: Bool }
 
 pub enum Ty {
   TyUnit,
@@ -77,12 +78,26 @@ pub fn tuple(items: Array[Ty]) -> Ty { Ty.TyNamed(TUPLE, items) }
 
 pub fn function(params: Array[Ty], result: Ty) -> Ty { Ty.TyFn(params, result, pure()) }
 
-pub fn trait_ref(name: String, send: Bool, sync: Bool) -> TraitRef { TraitRef { name, send, sync } }
+pub fn trait_ref(name: String, send: Bool, sync: Bool) -> TraitRef { TraitRef { name, args: [], send, sync } }
 
-pub fn dyn_trait(name: String, send: Bool, sync: Bool) -> Ty { Ty.TyDyn(TraitRef { name, send, sync }) }
+pub fn dyn_trait(name: String, send: Bool, sync: Bool) -> Ty { Ty.TyDyn(trait_ref(name, send, sync)) }
+
+// The object of the instance `args` of a trait, without markers.
+pub fn dyn_of(name: String, args: Array[Ty]) -> Ty { Ty.TyDyn(TraitRef { args, ..trait_ref(name, false, false) }) }
+
+// One instance of a trait as a program writes it, `Conv[Int]`.
+pub fn show_instance(name: String, args: Array[Ty]) -> String { if args.is_empty() { name } else { name + "[" + show_list(args) + "]" } }
+
+// The table key of an instance: the name alone for a trait without type
+// parameters. No trait name contains a zero byte.
+pub fn instance_key(name: String, args: Array[Ty]) -> String {
+  let mut out = name
+  for a in args { out += "\0" + key(a) }
+  out
+}
 
 pub fn show_trait_ref(r: TraitRef) -> String {
-  r.name + (if r.send { " + Send" } else { "" }) + (if r.sync { " + Sync" } else { "" })
+  show_instance(r.name, r.args) + (if r.send { " + Send" } else { "" }) + (if r.sync { " + Sync" } else { "" })
 }
 
 pub fn trait_has_marker(r: TraitRef, marker: String) -> Bool {
@@ -116,13 +131,289 @@ pub fn parse_temp_scale(code: String) -> Option[TempScale] {
   }
 }
 
+// ADR 0398. The label of a generic effect carries its type arguments in the
+// injective form of `key` (`store.Store<i>`), so that two instances never
+// share a label and a label can hold a type parameter. No identifier has `<`.
+pub fn effect_label(name: String, args: Array[Ty]) -> String {
+  if args.is_empty() {
+    return name
+  }
+  let mut parts: Array[String] = []
+  for a in args { parts = parts.push(key(a)) }
+  name + "<" + parts.join(",") + ">"
+}
+
+pub fn applied(label: String) -> Bool { label.contains("<") }
+
+// The declared name and the type arguments of a label.
+pub fn label_parts(label: String) -> (String, Array[Ty]) {
+  let (name, rest) = match label.split_once("<") { Some(pair) => pair, None => return (label, []) }
+  let (args, _) = read_keys(rest.chars().collect(), 0, '>')
+  (name, args)
+}
+
+pub fn show_label(label: String) -> String {
+  let (name, args) = label_parts(label)
+  if args.is_empty() { name } else { name + "[" + show_list(args) + "]" }
+}
+
+pub fn applied_row(row: Row) -> Bool { row.labels.iter().any(fn(l: String) { applied(l) }) }
+
+// Sorted labels, each once: two arguments can become equal.
+pub fn label_set(labels: Array[String]) -> Array[String] {
+  let mut out: Array[String] = []
+  for l in labels.sorted() { if out.last() != Some(l) { out = out.push(l) } }
+  out
+}
+
+fn map_label(label: String, change: fn(Ty) -> Ty) -> String {
+  if !applied(label) {
+    return label
+  }
+  let (name, args) = label_parts(label)
+  effect_label(name, args.iter().map(change).collect())
+}
+
+// `row` with the type arguments of its labels replaced.
+pub fn map_row(row: Row, change: fn(Ty) -> Ty) -> Row {
+  if !applied_row(row) {
+    return row
+  }
+  Row { labels: label_set(row.labels.iter().map(fn(l: String) { map_label(l, change) }).collect()), ..row }
+}
+
+// Whether a function type in `t` performs an instance of a generic effect.
+pub fn has_applied_row(t: Ty) -> Bool {
+  let own = match t { Ty.TyFn(_, _, row) => applied_row(row), _ => false }
+  own || parts(t).iter().any(has_applied_row)
+}
+
+// Whether `t` names the type parameter, other than in an effect row.
+pub fn names_param(t: Ty, name: String) -> Bool {
+  match t {
+    Ty.TyParam(n) => n == name,
+    _ => parts(t).iter().any(fn(p: Ty) { names_param(p, name) }),
+  }
+}
+
+// The associated types, such as `S.Item`, that `t` names.
+pub fn items(t: Ty) -> Array[(String, String)] {
+  if let Ty.TyProj(owner, item) = t {
+    return [(owner, item)]
+  }
+  let mut out: Array[(String, String)] = []
+  for p in parts(t).concat(row_arguments(t)) { out = out.concat(items(p)) }
+  out
+}
+
+// The associated types that the rows in `t` name.
+pub fn row_items(t: Ty) -> Array[(String, String)] {
+  let mut out: Array[(String, String)] = []
+  for p in row_arguments(t) { out = out.concat(items(p)) }
+  for p in parts(t) { out = out.concat(row_items(p)) }
+  out
+}
+
+// `substitute`, with a value for each associated type `S.Item` in `known`.
+pub fn substitute_items(t: Ty, names: Array[String], values: Array[Ty], known: Map[String, Ty]) -> Ty {
+  match t {
+    Ty.TyProj(owner, item) => known.get(owner + "." + item).unwrap_or(t),
+    Ty.TyParam(_) | Ty.TyVar(_) => substitute(t, names, values),
+    _ => {
+      let own = parts(t)
+      if own.is_empty() {
+        return t
+      }
+      let change = fn(p: Ty) { substitute_items(p, names, values, known) }
+      with_row(rebuild(t, own.iter().map(change).collect()), change)
+    },
+  }
+}
+
+pub fn with_row(t: Ty, change: fn(Ty) -> Ty) -> Ty {
+  match t {
+    Ty.TyFn(params, result, row) if applied_row(row) => Ty.TyFn(params, result, map_row(row, change)),
+    _ => t,
+  }
+}
+
+// The type arguments of the labels of a function type.
+pub fn row_arguments(t: Ty) -> Array[Ty] {
+  let mut out: Array[Ty] = []
+  if let Ty.TyFn(_, _, row) = t {
+    for l in row.labels { if applied(l) { out = out.concat(label_parts(l).1) } }
+  }
+  out
+}
+
+// About how many bytes `substitute_row` would write for these labels.
+pub fn substituted_size(labels: Array[String], names: Array[String], values: Array[Ty]) -> Int {
+  let mut size = 0
+  for l in labels { size += l.byte_len() }
+  for i in 0..<names.len().min(values.len()) {
+    let mark = "p" + seg(names[i])
+    let mut uses = 0
+    for l in labels { uses += l.split(mark).len() - 1 }
+    if uses > 0 { size += uses * key(values[i]).byte_len() }
+  }
+  size
+}
+
+pub fn substitute_row(row: Row, names: Array[String], values: Array[Ty]) -> Row {
+  map_row(row, fn(t: Ty) { substitute(t, names, values) })
+}
+
+// Read back what `key` writes. A segment counts bytes, not characters.
+fn read_segment(chars: Array[Char], at: Int) -> (String, Int) {
+  let (size, start) = read_number(chars, at)
+  let mut out = ""
+  let mut i = start + 1
+  let mut left = size
+  while left > 0 && i < chars.len() {
+    let c = chars[i]
+    let code = c.to_int()
+    left -= if code < 128 { 1 } else if code < 2048 { 2 } else if code < 65536 { 3 } else { 4 }
+    out += c.to_string()
+    i += 1
+  }
+  (out, i)
+}
+
+fn read_number(chars: Array[Char], at: Int) -> (Int, Int) {
+  let mut i = at
+  let mut text = ""
+  while i < chars.len() && (chars[i] == '-' || chars[i] >= '0' && chars[i] <= '9') {
+    text += chars[i].to_string()
+    i += 1
+  }
+  (text.to_int().unwrap_or(0), i)
+}
+
+fn read_keys(chars: Array[Char], at: Int, close: Char) -> (Array[Ty], Int) {
+  let mut out: Array[Ty] = []
+  let mut i = at
+  while i < chars.len() && chars[i] != close {
+    let (t, next) = read_key(chars, i)
+    out = out.push(t)
+    i = if next < chars.len() && chars[next] == ',' { next + 1 } else { next }
+  }
+  (out, i + 1)
+}
+
+fn read_row(chars: Array[Char], at: Int) -> (Row, Int) {
+  let callback = chars[at] == '1'
+  let (tail, i) = if chars[at + 1] == '1' {
+    let (name, next) = read_segment(chars, at + 3)
+    (Some(name), next)
+  } else { (None, at + 2) }
+  let (count, open) = read_number(chars, i)
+  let mut labels: Array[String] = []
+  let mut j = open + 1
+  for k in 0..<count {
+    let (label, next) = read_segment(chars, if k > 0 { j + 1 } else { j })
+    labels = labels.push(label)
+    j = next
+  }
+  (Row { labels, tail, callback }, j + 1)
+}
+
+fn read_key(chars: Array[Char], at: Int) -> (Ty, Int) {
+  let i = at + 1
+  match chars[at] {
+    'u' => (Ty.TyUnit, i),
+    'n' => (Ty.TyNever, i),
+    'i' => (Ty.TyInt, i),
+    'f' => (Ty.TyF64, i),
+    'b' => (Ty.TyBool, i),
+    'c' => (Ty.TyChar, i),
+    's' => (Ty.TyString, i),
+    'v' => (Ty.TyStrView, i),
+    'x' => {
+      let (n, next) = read_number(chars, i)
+      (Ty.TyVar(n), next + 1)
+    },
+    'N' => {
+      let (n, next) = read_number(chars, i)
+      (Ty.TyNat(n), next + 1)
+    },
+    'w' | 'r' | 'p' | 'o' => {
+      let (n, next) = read_segment(chars, i)
+      (match chars[at] { 'w' => Ty.TyFixed(n), 'r' => Ty.TyNarrow(n), 'p' => Ty.TyParam(n), _ => Ty.TyOther(n) }, next)
+    },
+    'P' => {
+      let (owner, next) = read_segment(chars, i)
+      let (item, next) = read_segment(chars, next)
+      (Ty.TyProj(owner, item), next)
+    },
+    'T' => {
+      let (n, next) = read_segment(chars, i)
+      (dyn_trait(n, chars[next] == '1', chars[next + 1] == '1'), next + 2)
+    },
+    'G' => {
+      let (n, next) = read_segment(chars, i)
+      let (_, open) = read_number(chars, next)
+      let (args, end) = read_keys(chars, open + 1, ')')
+      (Ty.TyDyn(TraitRef { args, ..trait_ref(n, chars[end] == '1', chars[end + 1] == '1') }), end + 2)
+    },
+    'D' => {
+      let (name, next) = read_segment(chars, i)
+      let mut j = next
+      let mut powers: Array[Int] = []
+      for _ in 0..<7 {
+        let (n, after) = read_number(chars, j)
+        powers = powers.push(n)
+        j = after + 1
+      }
+      let scale = parse_temp_scale(chars[j].to_string()).unwrap_or(TempScale.Linear)
+      (Ty.TyDim(Dim { name, kg: powers[0], m: powers[1], s: powers[2], a: powers[3], k: powers[4], mol: powers[5], cd: powers[6], scale }), j + 1)
+    },
+    'a' => {
+      let (n, next) = read_segment(chars, i)
+      let (_, open) = read_number(chars, next)
+      let (args, end) = read_keys(chars, open + 1, ')')
+      (Ty.TyNamed(n, args), end)
+    },
+    'F' => {
+      let (count, open) = read_number(chars, i)
+      let mut params: Array[Ty] = []
+      let mut j = open + 1
+      for k in 0..<count {
+        let (t, next) = read_key(chars, if k > 0 { j + 1 } else { j })
+        params = params.push(t)
+        j = next
+      }
+      let (result, next) = read_key(chars, j + 2)
+      let (row, end) = read_row(chars, next + 1)
+      (Ty.TyFn(params, result, row), end + 1)
+    },
+    head => {
+      let (args, end) = read_keys(chars, i + 1, ')')
+      let t = match head {
+        'A' => Ty.TyArray(args[0]),
+        'S' => Ty.TySet(args[0]),
+        'Q' => Ty.TyDeque(args[0]),
+        'H' => Ty.TyHeap(args[0]),
+        'L' => Ty.TySlice(args[0]),
+        'I' => Ty.TyIter(args[0]),
+        'O' => Ty.TyOption(args[0]),
+        'E' => Ty.TyEnumSet(args[0]),
+        'C' => Ty.TyCell(args[0]),
+        'M' => Ty.TyMap(args[0], args[1]),
+        'R' => Ty.TyResult(args[0], args[1]),
+        _ => Ty.TyEnumMap(args[0], args[1]),
+      }
+      (t, end)
+    },
+  }
+}
+
 pub fn is_empty_row(row: Row) -> Bool { row.labels.is_empty() && row.tail == None }
 
 pub fn show_row(row: Row) -> String {
   if is_empty_row(row) {
     return ""
   }
-  let mut out = " effects { " + row.labels.join(", ")
+  let mut out = " effects { " + row.labels.iter().map(fn(l: String) { show_label(l) }).collect().join(", ")
   match row.tail {
     Some(name) => {
       if !row.labels.is_empty() { out += " " }
@@ -147,6 +438,12 @@ pub fn row_key(row: Row) -> String {
   cb + tail + row.labels.len().to_string() + "[" + parts.join(",") + "]"
 }
 
+fn keys(args: Array[Ty]) -> String {
+  let mut parts: Array[String] = []
+  for a in args { parts = parts.push(key(a)) }
+  args.len().to_string() + "(" + parts.join(",") + ")"
+}
+
 pub fn key(t: Ty) -> String {
   match t {
     Ty.TyUnit => "u",
@@ -161,15 +458,13 @@ pub fn key(t: Ty) -> String {
     Ty.TyNarrow(n) => "r" + seg(n),
     Ty.TyParam(n) => "p" + seg(n),
     Ty.TyVar(n) => "x" + n.to_string() + ";",
-    Ty.TyDyn(r) => "T" + seg(r.name) + (if r.send { "1" } else { "0" }) + (if r.sync { "1" } else { "0" }),
+    Ty.TyDyn(r) => (if r.args.is_empty() { "T" + seg(r.name) } else { "G" + seg(r.name) + keys(r.args) }) + (if r.send { "1" } else { "0" }) + (if r.sync { "1" } else { "0" }),
     Ty.TyNat(n) => "N" + n.to_string() + ";",
     Ty.TyDim(d) => "D" + seg(d.name) + d.kg.to_string() + "," + d.m.to_string() + "," + d.s.to_string() + "," + d.a.to_string() + "," + d.k.to_string() + "," + d.mol.to_string() + "," + d.cd.to_string() + "," + temp_scale_code(d.scale),
     Ty.TyProj(owner, item) => "P" + seg(owner) + seg(item),
     Ty.TyOther(n) => "o" + seg(n),
     Ty.TyNamed(n, args) => {
-      let mut parts: Array[String] = []
-      for a in args { parts = parts.push(key(a)) }
-      "a" + seg(n) + args.len().to_string() + "(" + parts.join(",") + ")"
+      "a" + seg(n) + keys(args)
     },
     Ty.TyArray(a) => "A(" + key(a) + ")",
     Ty.TySet(a) => "S(" + key(a) + ")",
@@ -273,6 +568,7 @@ pub fn parts(t: Ty) -> Array[Ty] {
     Ty.TyResult(a, e) => [a, e],
     Ty.TyEnumMap(k, v) => [k, v],
     Ty.TyFn(params, result, _) => params.push(result),
+    Ty.TyDyn(r) => r.args,
     _ => [],
   }
 }
@@ -294,6 +590,7 @@ pub fn rebuild(t: Ty, items: Array[Ty]) -> Ty {
     Ty.TyResult(_, _) => Ty.TyResult(items[0], items[1]),
     Ty.TyEnumMap(_, _) => Ty.TyEnumMap(items[0], items[1]),
     Ty.TyFn(_, _, row) => Ty.TyFn(items[0..<items.len() - 1], items[items.len() - 1], row),
+    Ty.TyDyn(r) => Ty.TyDyn(TraitRef { args: items, ..r }),
     _ => t,
   }
 }
@@ -301,16 +598,40 @@ pub fn rebuild(t: Ty, items: Array[Ty]) -> Ty {
 pub fn has_var(t: Ty) -> Bool {
   match t {
     Ty.TyVar(_) => true,
-    _ => parts(t).iter().any(fn(p: Ty) { has_var(p) }),
+    _ => parts(t).iter().any(fn(p: Ty) { has_var(p) }) || row_arguments(t).iter().any(fn(p: Ty) { has_var(p) }),
   }
 }
 
 pub fn has_param(t: Ty) -> Bool {
   match t {
     Ty.TyParam(_) => true,
-    _ => parts(t).iter().any(fn(p: Ty) { has_param(p) }),
+    _ => parts(t).iter().any(fn(p: Ty) { has_param(p) }) || row_arguments(t).iter().any(fn(p: Ty) { has_param(p) }),
   }
 }
+
+// Whether a type is the same wherever it is used: without an inference
+// variable, an associated type of a parameter or an open effect row, and
+// without a type parameter other than those in `known` (ADR 0395).
+pub fn closed(t: Ty, known: Array[String]) -> Bool {
+  match t {
+    Ty.TyParam(n) => known.contains(n),
+    Ty.TyVar(_) | Ty.TyProj(_, _) => false,
+    Ty.TyFn(_, _, row) if row.tail != None => false,
+    _ => parts(t).concat(row_arguments(t)).iter().all(fn(p: Ty) { closed(p, known) }),
+  }
+}
+
+// `limit` less the parts of `t`; zero once they reach it.
+pub fn weight(t: Ty, limit: Int) -> Int {
+  let mut left = limit - 1
+  for a in parts(t).concat(row_arguments(t)) {
+    if left <= 0 { break }
+    left = weight(a, left)
+  }
+  left
+}
+
+pub fn endless(name: String) -> String { "the trait objects of '" + name.replace("::", ".") + "' need instances without end (ADR 0395)" }
 
 // Replace type parameters by name.
 pub fn substitute(t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
@@ -331,7 +652,7 @@ pub fn substitute(t: Ty, names: Array[String], values: Array[Ty]) -> Ty {
       }
       let mut out: Array[Ty] = []
       for p in items { out = out.push(substitute(p, names, values)) }
-      rebuild(t, out)
+      with_row(rebuild(t, out), fn(a: Ty) { substitute(a, names, values) })
     },
   }
 }
@@ -395,16 +716,55 @@ pub fn resolve(inf: Inf, t: Ty) -> Ty {
       }
       let mut out: Array[Ty] = []
       for p in parts(t) { out = out.push(resolve(inf, p)) }
-      rebuild(t, out)
+      with_row(rebuild(t, out), fn(a: Ty) { resolve(inf, a) })
     },
   }
+}
+
+pub fn resolve_row(inf: Inf, row: Row) -> Row { map_row(row, fn(t: Ty) { resolve(inf, t) }) }
+
+// Bind the variables in the type arguments of `limit` to those of the one
+// label of `supplied` that has the same effect. Several candidates bind none.
+pub fn unify_rows(inf: Inf, limit: Row, supplied: Row) -> Inf {
+  if !applied_row(limit) || !applied_row(supplied) {
+    return inf
+  }
+  let mut out = inf
+  for label in limit.labels {
+    let label = map_label(label, fn(t: Ty) { resolve(out, t) })
+    let given = resolve_row(out, supplied)
+    if !applied(label) || given.labels.contains(label) { continue }
+    let (name, args) = label_parts(label)
+    let closed = resolve_row(out, limit)
+    let found = given.labels.iter().filter(fn(l: String) { applied(l) && label_parts(l).0 == name && !closed.labels.contains(l) }).collect()
+    if found.len() != 1 { continue }
+    if let Ok(next) = solve(out, tuple(args), tuple(label_parts(found[0]).1)) { out = next }
+  }
+  out
+}
+
+// A label of `limit` whose type arguments are open although `supplied` has
+// several instances of its effect.
+pub fn ambiguous_label(limit: Row, supplied: Row) -> Option[String] {
+  if !applied_row(limit) {
+    return None
+  }
+  for label in limit.labels {
+    if supplied.labels.contains(label) { continue }
+    let (name, args) = label_parts(label)
+    let count = supplied.labels.iter().filter(fn(l: String) { applied(l) && label_parts(l).0 == name }).count()
+    if args.iter().any(fn(t: Ty) { has_var(t) }) && count > 1 {
+      return Some(name)
+    }
+  }
+  None
 }
 
 fn occurs(inf: Inf, var: Int, t: Ty) -> Bool {
   let f = follow(inf, t)
   match f {
     Ty.TyVar(i) => i == var,
-    Ty.TyFn(params, result, _) => params.iter().any(fn(p: Ty) { occurs(inf, var, p) }) || occurs(inf, var, result),
+    Ty.TyFn(params, result, _) => params.iter().any(fn(p: Ty) { occurs(inf, var, p) }) || occurs(inf, var, result) || row_arguments(f).iter().any(fn(p: Ty) { occurs(inf, var, p) }),
     _ => parts(f).iter().any(fn(p: Ty) { occurs(inf, var, p) }),
   }
 }
@@ -416,7 +776,7 @@ fn same(inf: Inf, a: Ty, b: Ty) -> Bool {
     (Ty.TyVar(i), Ty.TyVar(j)) => i == j,
     (Ty.TyVar(_), _) => false,
     (_, Ty.TyVar(_)) => false,
-    (Ty.TyFn(px, rx, ex), Ty.TyFn(py, ry, ey)) => ex == ey && px.len() == py.len() && same_all(inf, px, py) && same(inf, rx, ry),
+    (Ty.TyFn(px, rx, ex), Ty.TyFn(py, ry, ey)) => (ex == ey || resolve_row(inf, ex) == resolve_row(inf, ey)) && px.len() == py.len() && same_all(inf, px, py) && same(inf, rx, ry),
     _ => {
       let xs = parts(x)
       if xs.is_empty() {
@@ -454,8 +814,132 @@ pub fn head(t: Ty) -> String {
     Ty.TyResult(_, _) => "Result",
     Ty.TyEnumMap(_, _) => "EnumMap",
     Ty.TyFn(_, _, _) => "fn",
+    // The arguments are components: `dyn Conv[_]` and `dyn Conv[Int]` agree.
+    Ty.TyDyn(r) => "dyn " + show_trait_ref(TraitRef { args: [], ..r }),
     _ => show(t),
   }
+}
+
+// The constructor of a type, under which the trait impls of its instances are
+// listed. It narrows a search; only `matched` decides whether an impl applies.
+pub fn constructor(t: Ty) -> String { match t { Ty.TyNamed(q, _) => q, _ => head(t) } }
+
+// Match the pattern of an impl against a type (ADR 0393). `names` are the type
+// parameters of the impl; the parameters of `actual` stand for themselves.
+// `env` gives the types they have so far. The flag is set when an inference
+// variable leaves the answer open.
+pub fn matched(pattern: Ty, names: Array[String], actual: Ty, env: Map[String, Ty]) -> Option[(Map[String, Ty], Bool)] {
+  if let Ty.TyParam(n) = pattern {
+    if names.contains(n) {
+      return match env.get(n) {
+        None => Some((env.insert(n, actual), false)),
+        Some(t) if t == actual => Some((env, false)),
+        Some(t) => if has_var(t) || has_var(actual) { Some((env, true)) } else { None },
+      }
+    }
+  }
+  if let Ty.TyVar(_) = actual {
+    return Some((env, true))
+  }
+  let ps = parts(pattern)
+  let xs = parts(actual)
+  if ps.is_empty() || ps.len() != xs.len() {
+    return if pattern == actual { Some((env, false)) } else { None }
+  }
+  // The parts of a function type also tell the type arguments of its effects.
+  let exact = !has_applied_row(pattern)
+  if exact && rebuild(pattern, xs) != actual {
+    return None
+  }
+  let mut env = env
+  let mut open = false
+  for i in 0..<ps.len() {
+    let (next, more) = matched(ps[i], names, xs[i], env)?
+    env = next
+    open = open || more
+  }
+  if !exact && !open {
+    let values = names.iter().map(fn(n: String) { env.get(n).unwrap_or(Ty.TyParam(n)) }).collect()
+    if substitute(pattern, names, values) != actual {
+      return None
+    }
+  }
+  Some((env, open))
+}
+
+// Whether some types make the two patterns equal. The parameters of one are
+// distinct from those of the other. A projection can be any type.
+pub fn overlapping(left: Array[Ty], left_names: Array[String], right: Array[Ty], right_names: Array[String]) -> Bool {
+  if left.len() != right.len() {
+    return false
+  }
+  let mut inf = new_inf()
+  let mut left_vars: Array[Ty] = []
+  for _ in left_names {
+    let (next, v) = fresh(inf)
+    inf = next
+    left_vars = left_vars.push(v)
+  }
+  let mut right_vars: Array[Ty] = []
+  for _ in right_names {
+    let (next, v) = fresh(inf)
+    inf = next
+    right_vars = right_vars.push(v)
+  }
+  for i in 0..<left.len() {
+    let (after, a) = opened(inf, substitute(left[i], left_names, left_vars))
+    let (last, b) = opened(after, substitute(right[i], right_names, right_vars))
+    let (next, same) = try_unify(last, a, b)
+    if !same {
+      return false
+    }
+    inf = next
+  }
+  true
+}
+
+fn opened(inf: Inf, t: Ty) -> (Inf, Ty) {
+  if let Ty.TyProj(_, _) = t {
+    return fresh(inf)
+  }
+  let items = parts(t)
+  if items.is_empty() {
+    return (inf, t)
+  }
+  let mut inf = inf
+  let mut out: Array[Ty] = []
+  for item in items {
+    let (next, x) = opened(inf, item)
+    inf = next
+    out = out.push(x)
+  }
+  (inf, rebuild(t, out))
+}
+
+@test
+fn impl_patterns_match_and_overlap() {
+  let boxed = fn(t: Ty) { Ty.TyNamed("Box", [t]) }
+  let pair = fn(a: Ty, b: Ty) { Ty.TyNamed("Pair", [a, b]) }
+  let t = Ty.TyParam("T")
+  let u = Ty.TyParam("U")
+  assert matched(boxed(Ty.TyInt), [], boxed(Ty.TyInt), Map.new()) == Some((Map.new(), false))
+  assert matched(boxed(Ty.TyInt), [], boxed(Ty.TyString), Map.new()) == None
+  // A parameter of the caller is no parameter of the impl.
+  assert matched(boxed(Ty.TyInt), [], boxed(t), Map.new()) == None
+  assert matched(boxed(Ty.TyInt), [], boxed(Ty.TyVar(0)), Map.new()) == Some((Map.new(), true))
+  assert matched(pair(u, t), ["T", "U"], pair(Ty.TyInt, Ty.TyArray(t)), Map.new()) == Some((Map.new().insert("U", Ty.TyInt).insert("T", Ty.TyArray(t)), false))
+  assert matched(pair(t, t), ["T"], pair(Ty.TyInt, Ty.TyBool), Map.new()) == None
+  let sends = fn(param: Ty, item: Ty) { Ty.TyFn([param], Ty.TyUnit, Row { labels: [effect_label("Send", [item])], ..pure() }) }
+  assert matched(sends(t, t), ["T"], sends(Ty.TyInt, Ty.TyInt), Map.new()) == Some((Map.new().insert("T", Ty.TyInt), false))
+  assert matched(sends(t, t), ["T"], sends(Ty.TyInt, Ty.TyBool), Map.new()) == None
+  assert !overlapping([boxed(Ty.TyInt)], [], [boxed(Ty.TyString)], [])
+  assert overlapping([boxed(t)], ["T"], [boxed(Ty.TyInt)], [])
+  assert overlapping([t], ["T"], [boxed(Ty.TyInt)], [])
+  assert overlapping([pair(t, Ty.TyInt)], ["T"], [pair(Ty.TyInt, t)], ["T"])
+  assert !overlapping([pair(t, t)], ["T"], [pair(Ty.TyInt, Ty.TyBool)], [])
+  assert !overlapping([t, boxed(t)], ["T"], [Ty.TyInt, boxed(Ty.TyBool)], [])
+  // No finite type is both `T` and `Box[T]`.
+  assert !overlapping([pair(t, t)], ["T"], [pair(u, boxed(u))], ["U"])
 }
 
 // A unification failure: its code and message.
@@ -538,7 +1022,13 @@ fn unify_resolved(inf: Inf, left: Ty, right: Ty) -> Result[Inf, Failure] {
         return Err(failure(inf, "SHK-T001", left, right))
       }
       if e != f {
-        return Err(failure(inf, "SHK-E001", left, right))
+        // The other parts of the type can bind what the labels share.
+        let next = solve(unify_all(inf, a, b, 0)?, r, s)?
+        let next = unify_rows(unify_rows(next, e, f), f, e)
+        if resolve_row(next, e) != resolve_row(next, f) {
+          return Err(failure(inf, "SHK-E001", left, right))
+        }
+        return Ok(next)
       }
       solve(unify_all(inf, a, b, 0)?, r, s)
     },
@@ -784,6 +1274,17 @@ fn structured_nat_dim_proj_and_dyn() {
   assert show(dyn_trait("Show", true, true)) == "dyn Show + Send + Sync"
   assert trait_has_marker(trait_ref("Show", true, false), "Send")
   assert !trait_has_marker(trait_ref("Show", true, false), "Sync")
+  let conv = fn(t: Ty) { Ty.TyDyn(TraitRef { args: [t], ..trait_ref("m::Conv", true, false) }) }
+  assert show(conv(Ty.TyInt)) == "dyn m::Conv[Int] + Send"
+  assert key(conv(Ty.TyInt)) != key(conv(Ty.TyString))
+  assert key(conv(Ty.TyInt)) != key(dyn_trait("m::Conv", true, false))
+  assert substitute(conv(Ty.TyParam("T")), ["T"], [Ty.TyInt]) == conv(Ty.TyInt)
+  assert has_param(conv(Ty.TyParam("T")))
+  assert instance_key("Show", []) == "Show"
+  assert instance_key("Conv", [Ty.TyInt]) != instance_key("Conv", [Ty.TyString])
+  let (inf, x) = fresh(new_inf())
+  assert resolve(unify(inf, conv(x), conv(Ty.TyInt)).unwrap(), x) == Ty.TyInt
+  assert unify(inf, conv(Ty.TyString), conv(Ty.TyInt)).is_err()
   let c = Dim { name: "Celsius", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: TempScale.Celsius }
   let k = Dim { name: "Kelvin", kg: 0, m: 0, s: 0, a: 0, k: 1, mol: 0, cd: 0, scale: TempScale.Kelvin }
   assert show(Ty.TyDim(c)) == "Kelvin"
@@ -793,4 +1294,44 @@ fn structured_nat_dim_proj_and_dyn() {
   assert key(Ty.TyProj("T", "Item")) != key(Ty.TyOther("T.Item"))
   assert shape_size(Ty.TyNamed("Tensor", [Ty.TyF64, Ty.TyNat(2), Ty.TyNat(3)])) == 6
   assert shape_size(Ty.TyNamed("Vector", [Ty.TyF64, Ty.TyNat(0)])) == 0
+}
+
+@test
+fn effect_labels_keep_their_type_arguments() {
+  let row = Row { labels: [effect_label("m.Store", [Ty.TyParam("T")])], tail: Some("e"), callback: false }
+  let dim = Ty.TyDim(Dim { name: "Volt", kg: 1, m: 2, s: -3, a: -1, k: 0, mol: 0, cd: 0, scale: TempScale.Celsius })
+  let items = [
+    Ty.TyInt, Ty.TyParam("$N"), Ty.TyVar(12), Ty.TyNat(7), Ty.TyFixed("U8"), Ty.TyNarrow("F32"), dim,
+    Ty.TyNamed("a.Bé", [Ty.TyUnit, Ty.TyNamed("b.C", [])]), dyn_trait("a.Show", true, false), Ty.TyProj("S", "Item"),
+    Ty.TyDyn(TraitRef { args: [Ty.TyInt, Ty.TyArray(Ty.TyParam("T"))], ..trait_ref("a.Conv", false, true) }),
+    Ty.TyMap(Ty.TyString, Ty.TyArray(Ty.TyOption(Ty.TyBool))), tuple([Ty.TyChar, Ty.TyF64]),
+    Ty.TyFn([Ty.TyInt, Ty.TyFn([], Ty.TyUnit, row)], Ty.TyResult(Ty.TyInt, Ty.TyString), Row { callback: true, ..row }), Ty.TyOther("x,y"),
+  ]
+  let (name, args) = label_parts(effect_label("m.Store", items))
+  assert name == "m.Store" && args == items
+  assert label_parts("Console") == ("Console", [])
+  assert show_label(effect_label("m.Store", [Ty.TyArray(Ty.TyInt)])) == "m.Store[Array[Int]]"
+  let open = Ty.TyFn([], Ty.TyUnit, row)
+  assert has_param(open) && !has_param(substitute(open, ["T"], [Ty.TyInt]))
+  assert show(substitute(open, ["T"], [Ty.TyInt])) == "fn() -> Unit effects { m.Store[Int] | e }"
+  // A label binds the variables of the same effect.
+  let (inf, v) = fresh(new_inf())
+  let asked = Ty.TyFn([], Ty.TyUnit, substitute_row(row, ["T"], [v]))
+  let next = unify(inf, asked, substitute(open, ["T"], [Ty.TyString])).unwrap()
+  assert resolve(next, v) == Ty.TyString
+  assert unify(next, asked, substitute(open, ["T"], [Ty.TyInt])).unwrap_err().code == "SHK-E001"
+}
+
+@test
+fn a_closed_type_names_nothing_from_outside() {
+  let open_row = Ty.TyFn([], Ty.TyInt, Row { labels: [], tail: Some("E"), callback: false })
+  for t in [Ty.TyParam("T"), Ty.TyVar(1), Ty.TyProj("S", "Item"), open_row] {
+    let sends = Ty.TyFn([], Ty.TyUnit, Row { labels: [effect_label("Send", [t])], ..pure() })
+    for nested in [t, sends, Ty.TyOption(t), tuple([Ty.TyInt, t]), Ty.TyDyn(TraitRef { args: [t], ..trait_ref("Get", false, false) })] {
+      assert !closed(nested, ["S", "E"])
+    }
+  }
+  assert closed(tuple([Ty.TyParam("T"), Ty.TyInt]), ["Self", "T"])
+  assert closed(Ty.TyFn([Ty.TyInt], Ty.TyInt, pure()), [])
+  assert weight(tuple([Ty.TyInt, Ty.TyInt]), 4) == 1 && weight(tuple([Ty.TyInt, Ty.TyInt]), 3) == 0
 }

@@ -1,7 +1,9 @@
 //! Long-running child processes of `std.process` (ADR 0376): the `starts`
 //! grants and the handle that owns a child. `shiki-rt/c/jobs.c` starts, stops
 //! and reaps the child here and in native programs.
-use super::{Control, Policy, Result, Value, array, text};
+#[cfg(unix)]
+use super::array;
+use super::{Control, Policy, Result, Value, text};
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
@@ -111,6 +113,7 @@ struct Fields {
     #[serde(default, deserialize_with = "present")]
     output: Option<Scope>,
     #[serde(default, deserialize_with = "present")]
+    #[cfg_attr(not(unix), allow(dead_code))]
     timeout_ms: Option<super::Bound<1, DEADLINE>>,
 }
 

@@ -189,6 +189,17 @@ fn op(s: &str) -> Op {
             let (e, vs) = args(x);
             Op::Handle(EffectOpId(idx(e)), vs[0], vs[1])
         }
+        "handle_group" => {
+            let (g, x) = x.strip_suffix(')').unwrap().split_once('(').unwrap();
+            let mut parts = x.split(", ");
+            let body = val(parts.next().unwrap());
+            let clauses = parts.map(|c| c.split_once(' ').unwrap());
+            Op::HandleGroup(
+                GroupId(idx(g)),
+                body,
+                clauses.map(|(e, v)| (EffectOpId(idx(e)), val(v))).collect(),
+            )
+        }
         "perform" => {
             let (e, vs) = args(x);
             Op::Perform(EffectOpId(idx(e)), vs)
@@ -292,6 +303,7 @@ pub fn read(text: &str) -> Program<Function> {
         adts: vec![],
         traits: vec![],
         functions: vec![],
+        groups: vec![],
     };
     for line in lines {
         let (k, x) = line.trim().split_once(' ').unwrap();
@@ -322,6 +334,19 @@ pub fn read(text: &str) -> Program<Function> {
                         span: span(at),
                     },
                     signature,
+                });
+            }
+            "group" => {
+                let (x, at) = x.split_once(' ').unwrap().1.rsplit_once(' ').unwrap();
+                let (x, count) = x.rsplit_once(' ').unwrap();
+                let (name, first) = x.rsplit_once(' ').unwrap();
+                p.groups.push(Group {
+                    item: Named {
+                        name: serde_json::from_str(name).unwrap(),
+                        span: span(at),
+                    },
+                    first: EffectOpId(idx(first)),
+                    count: count.parse().unwrap(),
                 });
             }
             "enum" | "record" => {

@@ -141,6 +141,18 @@ name = "lsp"
 path = "tests/lsp.rs"
 
 [[test]]
+name = "selfhost_lsp_stage2"
+path = "tests/selfhost_lsp_stage2.rs"
+
+[[test]]
+name = "selfhost_lsp_workspace"
+path = "tests/selfhost_lsp_workspace.rs"
+
+[[test]]
+name = "selfhost_lsp_worker"
+path = "tests/selfhost_lsp_worker.rs"
+
+[[test]]
 name = "plot"
 path = "tests/plot.rs"
 
@@ -453,9 +465,29 @@ name = "selfhost_phase17_m0"
 path = "tests/selfhost_phase17_m0.rs"
 
 [[test]]
+name = "selfhost_phase17_effects"
+path = "tests/selfhost_phase17_effects.rs"
+
+[[test]]
 name = "selfhost_phase17_query_api"
 path = "tests/selfhost_phase17_query_api.rs"
 
 [[test]]
 name = "selfhost_tests_dir_parity"
 path = "tests/selfhost_tests_dir_parity.rs"
+
+[[test]]
+name = "selfhost_phase17_test_runner"
+path = "tests/selfhost_phase17_test_runner.rs"
+
+[[test]]
+name = "selfhost_phase17_const_nat"
+path = "tests/selfhost_phase17_const_nat.rs"
+
+[[test]]
+name = "selfhost_phase17_traits"
+path = "tests/selfhost_phase17_traits.rs"
+
+[[test]]
+name = "selfhost_phase17_dyn_generic"
+path = "tests/selfhost_phase17_dyn_generic.rs"

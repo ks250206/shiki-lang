@@ -53,7 +53,7 @@ fn zero_input() {
 shiki test arithmetic.shiki
 ```
 
-宣言順にテストが実行され、成功した数が標準エラーに `2 test(s) passed` のように表示されます。テストが `println` などで出力した内容は、テストが成功すれば表示せず、失敗したときだけそのテストの診断の前に標準出力へ出します。`--no-capture` を付けると、成功したテストの出力も実行しながら表示します。`--junit` の記録には成否によらず出力が入ります。失敗したテストがあっても残りのテストを続けて実行し、失敗ごとにテスト名と診断を、最後に件数と失敗したテスト名をまとめて表示します。終了コードは `1` です。次の出力は `zero_input` の期待値を `1` に書き換えた場合です。
+宣言順にテストが実行され、成功した数が標準エラーに `2 test(s) passed` のように表示されます。テストが `println` などで出力した内容は、テストが成功すれば表示せず、失敗したときだけそのテストの診断の前に標準出力へ出します。`--no-capture` を付けると、成功したテストの出力も表示します。`--junit` の記録には成否によらず出力が入ります。失敗したテストがあっても残りのテストを続けて実行し、失敗ごとにテスト名と診断を、最後に件数と失敗したテスト名をまとめて表示します。終了コードは `1` です。次の出力は `zero_input` の期待値を `1` に書き換えた場合です。
 
 ```text
 test 'zero_input' failed
@@ -102,6 +102,16 @@ parse_test.shiki:9:4: error[SHK-R011]: the test returned Err("not a number: x")
 ```
 
 ## テストを選んで実行する
+
+Stage 2 は宣言順にケースを展開して `TestPlan`（`schemaVersion: 1`）を作ります。`--list` は実行せずに一覧を表示します。`--format json` を併用すると、選択前に割り当てた ID、名前、ソース位置、前後処理、引数、スナップショット指定、タイムアウトを確認できます。`@test(ignore)` と `@test(skip)` は一覧に残り、実行時はスキップされます。
+
+```sh
+shiki test . --list --format json
+shiki test . --filter account --timeout-ms 30000 --format json --junit results.xml
+shiki test . --failed
+```
+
+選択したケース用にディスパッチャーを 1 回だけリンクし、同じ実行ファイルをケース ID ごとに別の子プロセスで起動します。失敗しても後続のケースを実行し、実行開始後に Stage 0 で最初からやり直すことはありません。JSON は標準エラーに 1 行ずつ出力します。失敗の診断に続く最後の `summary` イベントの `tests` 配列には、宣言順の `test` イベントが入ります。実行したケースには所要時間、標準出力、標準エラーも含まれます。
 
 `--filter TEXT` は名前に `TEXT` を含むテストだけを実行し、残りはスキップとして数えます。どのテストにも一致しない場合は誤りとして終了コード `1` を返します。`--failed` は前回の `shiki test` で失敗したテストだけを実行します。失敗の記録はソースのディレクトリではなく、ユーザーのキャッシュ（`$XDG_CACHE_HOME/shiki/test-v1`、未設定なら `~/.cache/shiki/test-v1`、Windows では `%LOCALAPPDATA%\shiki\test-v1`）に、対象のファイルまたはディレクトリごとに保存します。`shiki.toml` のないディレクトリでも記録します。環境変数 `SHIKI_TEST_CACHE` を設定すると `$SHIKI_TEST_CACHE/test-v1` を使い、相対パス（たとえば `off`）を指定すると記録しません。記録がなければ何も実行しません。
 
@@ -199,7 +209,7 @@ report.shiki:10:4: error[SHK-R003]: snapshot 'inventory_report' does not match _
 
 ## 非同期テストとタイムアウト
 
-`@test async fn` は非同期のテストです。`--timeout-ms N`（1 以上）はすべてのテストと前後処理に、`@test(timeout_ms = N)` はそのテストに実行時間の上限を設けます。どちらも指定しない場合の上限は 10000 ms（10 秒）で、終わらないテストが実行全体を止めることはありません。それより長いテストには `--timeout-ms` か `@test(timeout_ms = N)` で上限を延ばします。上限を超えると協調的に中止し、`defer` と `@after_each` を実行してから `SHK-R009 test timed out after N ms` として失敗にします。`defer` の後始末が長引いて上限を過ぎてから戻った場合も、同じく失敗にします。タイムアウトの計測はネイティブの CLI でだけ使えます。
+`@test async fn` は非同期のテストです。`--timeout-ms N`（1 以上）はすべてのテストと前後処理に、`@test(timeout_ms = N)` はそのテストに実行時間の上限を設けます。どちらも指定しない場合の上限は 10000 ms（10 秒）で、終わらないテストが実行全体を止めることはありません。それより長いテストには `--timeout-ms` か `@test(timeout_ms = N)` で上限を延ばします。Stage 2 では前後処理を含む子プロセス全体が対象で、属性がコマンドライン指定に優先します。超過時はプロセスツリーを終了し、`SHK-R009` を報告します。強制終了時の後始末は保証されません。Stage 0 のインタプリタでは上限を超えると協調的に中止し、`defer` と `@after_each` を実行してから `SHK-R009 test timed out after N ms` として失敗にします。`defer` の後始末が長引いて上限を過ぎてから戻った場合も、同じく失敗にします。タイムアウトの計測はネイティブの CLI でだけ使えます。
 
 ```shiki title="timeout.shiki"
 async fn fetch(x: Int) -> Int effects { Async, Clock } {
@@ -215,10 +225,13 @@ async fn answers_in_time() effects { Async, Clock } {
 
 ## カバレッジと CI 向けの出力
 
-`--coverage-lcov FILE` は実行した行を LCOV 形式で書き出します。行ごとに最初の式を数え、関数は宣言の行、`defer` は登録した時点で実行したものとします。ディスク上のソースファイルだけを対象にします。`--junit FILE` は JUnit XML を書き出し、ソースファイルごとに `testsuite`、テストごとに `testcase` を作り、失敗の診断と標準出力も記録します。`testcase` の `classname` は宣言したモジュール（エントリーのファイルではファイル名から拡張子を除いたもの）とグループを `.` でつないだもの、`name` は関数名とケース番号（`keeps_balance[1]`）です。どちらも `--format json` と同時に使え、要約はすべてのファイルを書き終えてから出力します。
+Stage 2 はケースごとに標準出力と標準エラーをそれぞれ最大 1 MiB 記録します。上限を超えると先頭と末尾を残し、省略した箇所に印を付けます。スナップショットの値が欠けた場合は、保存済みの値を上書きせずに失敗を報告します。失敗したケースは JUnit やスナップショットの書き出しより先に記録するため、書き出しに失敗しても `--failed` で再実行できます。
+
+Stage 2 は行単位の計測に対応していないため、`--coverage`、`--lcov`、`--coverage-lcov` を指定すると実行前に `SHK-B001` で終了します。Stage 0 で扱えるソースでは、`--frontend stage0 --coverage-lcov FILE` で実行した行を LCOV 形式で書き出します。行ごとに最初の式を数え、関数は宣言の行、`defer` は登録した時点で実行したものとします。ディスク上のソースファイルだけを対象にします。`--junit FILE` は JUnit XML を書き出し、ソースファイルごとに `testsuite`、テストごとに `testcase` を作り、失敗の診断に加え、Stage 2 では標準出力と標準エラーも記録します。`testcase` の `classname` は宣言したモジュール（エントリーのファイルではファイル名から拡張子を除いたもの）とグループを `.` でつないだもの、`name` は関数名とケース番号（`keeps_balance[1]`）です。どちらも `--format json` と同時に使え、要約はすべてのファイルを書き終えてから出力します。
 
 ```sh
-shiki test --coverage-lcov coverage.info --junit junit.xml tests/
+shiki test tests/ --junit junit.xml --format json
+shiki test tests/ --frontend stage0 --coverage-lcov coverage.info
 ```
 
 設計の詳細は [ADR 0087](https://github.com/ks250206/shiki-lang/blob/main/specification/0087-test-runner.md) にあります。

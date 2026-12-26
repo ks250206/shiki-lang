@@ -28,6 +28,10 @@ fn success(output: Output) -> Output {
     output
 }
 fn session(exe: &Path) -> Vec<Value> {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = url::Url::from_file_path(dir.path().join("std-test.shiki"))
+        .unwrap()
+        .to_string();
     let mut child = Command::new(exe)
         .args(["lsp", "--stdio"])
         .stdin(Stdio::piped())
@@ -39,7 +43,7 @@ fn session(exe: &Path) -> Vec<Value> {
         json!({"method":"initialize","id":1,"params":{"capabilities":{}}}),
         json!({"method":"initialized","params":{}}),
         json!({"method":"textDocument/didOpen","params":{"textDocument":{
-            "uri":"file:///std-test.shiki","languageId":"shiki","version":1,
+            "uri":uri,"languageId":"shiki","version":1,
             "text":"import std.math\nfn main() { assert math.pi() > 3.0 }"
         }}}),
         json!({"method":"shutdown","id":2,"params":null}),
@@ -250,7 +254,9 @@ fn check_native_routes_macros_and_pipelines(parent: &Path, stage: Option<&Path>)
         event("core", "core");
         assert_eq!(
             success(Command::new(&exe).output().unwrap()).stdout,
-            include_bytes!("../../../tests/conformance/imported-macros.stdout")
+            include_str!("../../../tests/conformance/imported-macros.stdout")
+                .replace("\r\n", "\n")
+                .as_bytes()
         );
         fs::remove_file(&exe).unwrap();
     }
@@ -887,7 +893,7 @@ fn main() effects { Console } { println(pick("前置")) }"#,
     );
     parity(
         include_str!("../../../tests/conformance/scoped-variants.shiki"),
-        include_str!("../../../tests/conformance/scoped-variants.stdout"),
+        &include_str!("../../../tests/conformance/scoped-variants.stdout").replace("\r\n", "\n"),
     );
 
     for (source, code) in [
@@ -1655,11 +1661,12 @@ fn dispatch_regressions(dir: &Path, stage: &Path) {
         .args(["test", "probe.shiki"])
         .output()
         .unwrap();
-    assert!(
-        !standalone.status.success()
-            && String::from_utf8_lossy(&standalone.stderr).contains("SHK-B001 unsupported test"),
-        "{standalone:?}"
-    );
+    let standalone = success(standalone);
+    assert!(String::from_utf8_lossy(&standalone.stderr).contains("1 snapshot(s) written"));
+    let snapshot: Value =
+        serde_json::from_slice(&fs::read(dir.join("__snapshots__/probe.snap.json")).unwrap())
+            .unwrap();
+    assert_eq!(snapshot["snapshots"]["report"], json!(["sample"]));
     let test = || cli(&["test", "probe.shiki"]).output().unwrap();
     success(cli(&["test", "probe.shiki", "-u"]).output().unwrap());
     success(test());

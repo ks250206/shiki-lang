@@ -336,230 +336,13 @@ impl Server {
                     }
                 }
             }
-            // A standard namespace (`Clock.`, `Map.`) or an effect lists its
-            // members; a receiver of unknown type every method.
-            let methods: &[&str] = match shiki_interpreter::prelude::namespace_members(receiver) {
-                [] if words.windows(2).any(|p| p == ["effect", receiver]) => &["handle"],
-                members => members,
-            };
-            for method in methods {
-                add(method, 2);
-            }
-            let collection = matches!(
+            namespace(
                 receiver,
-                "Map" | "Set" | "SortedMap" | "SortedSet" | "Deque" | "BinaryHeap"
+                words.windows(2).any(|p| p == ["effect", receiver]),
+                &mut add,
             );
-            if collection {
-                add("new", 2);
-            }
-            if methods.is_empty() && !collection {
-                for name in shiki_interpreter::prelude::METHODS
-                    .iter()
-                    .chain(shiki_interpreter::prelude::VIEW_METHODS)
-                {
-                    add(name, 2);
-                }
-                for name in [
-                    "real",
-                    "rfft",
-                    "window",
-                    "imag",
-                    "abs",
-                    "conj",
-                    "arg",
-                    "is_finite",
-                    "in_milli",
-                    "in_micro",
-                    "in_kilo",
-                    "matmul",
-                    "solve",
-                    "least_squares",
-                    "inverse",
-                    "determinant",
-                    "lu",
-                    "cholesky",
-                    "eigh",
-                    "svd",
-                    "transpose",
-                    "shape",
-                    "data",
-                    "sum",
-                    "mean",
-                    "max",
-                    "row_sum",
-                    "row_mean",
-                    "row_max",
-                    "softmax",
-                    "to_csv",
-                    "value",
-                    "try_from",
-                ] {
-                    add(name, 2);
-                }
-            }
         } else {
-            for name in [
-                "fn",
-                "macro",
-                "comptime",
-                "theorem",
-                "ghost",
-                "lemma",
-                "by",
-                "symm",
-                "rfl",
-                "simp",
-                "exact",
-                "trans",
-                "apply",
-                "async",
-                "await",
-                "let",
-                "mut",
-                // Contextual: `local x: T` and `let local x` (ADR 0252).
-                "local",
-                "if",
-                "else",
-                "while",
-                "loop",
-                "break",
-                "continue",
-                "for",
-                "in",
-                "return",
-                "match",
-                "affine",
-                "struct",
-                "enum",
-                "trait",
-                "impl",
-                "import",
-                "pub",
-                "effect",
-                "effects",
-                "assert",
-                "requires",
-                "ensures",
-                "decreases",
-                "invariant",
-                "newtype",
-                "where",
-                "const",
-                "true",
-                "false",
-            ] {
-                add(name, 14);
-            }
-            for name in [
-                "Int",
-                "I8",
-                "I16",
-                "I32",
-                "I64",
-                "I128",
-                "U8",
-                "U16",
-                "U32",
-                "U64",
-                "U128",
-                "String",
-                "Bool",
-                "F64",
-                "F32",
-                "F16",
-                "BF16",
-                "Tensor",
-                "Quantity",
-                "Complex",
-                "Char",
-                "Array",
-                "Map",
-                "Set",
-                "SortedMap",
-                "SortedSet",
-                "EnumSet",
-                "EnumMap",
-                "Deque",
-                "BinaryHeap",
-                "Soa",
-                "Slice",
-                "StrView",
-                "Csv",
-                "Json",
-                "Toml",
-                "Yaml",
-                "Clock",
-                "Cli",
-                "Fs",
-                "Iterator",
-                "Option",
-                "Result",
-                "Unit",
-                "Env",
-                "Uuid",
-                "Random",
-                "Crypto",
-                "Regex",
-                "Bytes",
-                "WebFormat",
-                "Hash",
-                "Console",
-                "Http",
-                "Https",
-                "Http2",
-                "Http3",
-                "WebRtc",
-                "Tcp",
-                "Udp",
-                "UdpSocket",
-                "Io",
-                "Stdin",
-                "Stdout",
-                "Stderr",
-                "ByteBuffer",
-                "FileReader",
-                "FileWriter",
-                "Serial",
-                "SerialPort",
-                "TcpStream",
-                "TcpChunks",
-                "TcpListener",
-                "WebSocket",
-                "WebSocketMessages",
-                "HttpClient",
-                "HttpServer",
-                "HttpExchange",
-                "Rpc",
-                "EventStore",
-                "Sql",
-                "Db",
-                "DbTransaction",
-                "Process",
-                "ProcessOutput",
-                "FileMetadata",
-                "Platform",
-                "Sys",
-                "Signal",
-                "FileLines",
-                "C",
-                "Wit",
-                "Task",
-                "Channel",
-                "Mutex",
-                "Semaphore",
-                "Atomic",
-                "Cell",
-            ]
-            .into_iter()
-            .chain(shiki_syntax::ENDIAN_TYPES.iter().copied())
-            {
-                add(name, 7);
-            }
-            for name in [
-                "println", "print", "eprintln", "format", "Some", "None", "Ok", "Err",
-            ] {
-                add(name, 3);
-            }
+            vocabulary(&mut add);
             if let Ok(program) = shiki_syntax::module_info(&self.docs[path].text) {
                 for n in program.macros.iter().filter(|n| n.span.end <= prefix.len()) {
                     add(&format!("{}!", n.text), 3);
@@ -600,5 +383,234 @@ impl Server {
             }
         }
         json!(items.into_values().collect::<Vec<_>>())
+    }
+}
+
+pub(super) fn vocabulary(add: &mut impl FnMut(&str, u8)) {
+    for name in [
+        "fn",
+        "macro",
+        "comptime",
+        "theorem",
+        "ghost",
+        "lemma",
+        "by",
+        "symm",
+        "rfl",
+        "simp",
+        "exact",
+        "trans",
+        "apply",
+        "async",
+        "await",
+        "let",
+        "mut",
+        // Contextual: `local x: T` and `let local x` (ADR 0252).
+        "local",
+        "if",
+        "else",
+        "while",
+        "loop",
+        "break",
+        "continue",
+        "for",
+        "in",
+        "return",
+        "match",
+        "affine",
+        "struct",
+        "enum",
+        "trait",
+        "impl",
+        "import",
+        "pub",
+        "effect",
+        "effects",
+        "assert",
+        "requires",
+        "ensures",
+        "decreases",
+        "invariant",
+        "newtype",
+        "where",
+        "const",
+        "true",
+        "false",
+    ] {
+        add(name, 14);
+    }
+    for name in [
+        "Int",
+        "I8",
+        "I16",
+        "I32",
+        "I64",
+        "I128",
+        "U8",
+        "U16",
+        "U32",
+        "U64",
+        "U128",
+        "String",
+        "Bool",
+        "F64",
+        "F32",
+        "F16",
+        "BF16",
+        "Tensor",
+        "Quantity",
+        "Complex",
+        "Char",
+        "Array",
+        "Map",
+        "Set",
+        "SortedMap",
+        "SortedSet",
+        "EnumSet",
+        "EnumMap",
+        "Deque",
+        "BinaryHeap",
+        "Soa",
+        "Slice",
+        "StrView",
+        "Csv",
+        "Json",
+        "Toml",
+        "Yaml",
+        "Clock",
+        "Cli",
+        "Fs",
+        "Iterator",
+        "Option",
+        "Result",
+        "Unit",
+        "Env",
+        "Uuid",
+        "Random",
+        "Crypto",
+        "Regex",
+        "Bytes",
+        "WebFormat",
+        "Hash",
+        "Console",
+        "Http",
+        "Https",
+        "Http2",
+        "Http3",
+        "WebRtc",
+        "Tcp",
+        "Udp",
+        "UdpSocket",
+        "Io",
+        "Stdin",
+        "Stdout",
+        "Stderr",
+        "ByteBuffer",
+        "FileReader",
+        "FileWriter",
+        "Serial",
+        "SerialPort",
+        "TcpStream",
+        "TcpChunks",
+        "TcpListener",
+        "WebSocket",
+        "WebSocketMessages",
+        "HttpClient",
+        "HttpServer",
+        "HttpExchange",
+        "Rpc",
+        "EventStore",
+        "Sql",
+        "Db",
+        "DbTransaction",
+        "Process",
+        "ProcessOutput",
+        "FileMetadata",
+        "Platform",
+        "Sys",
+        "Signal",
+        "FileLines",
+        "C",
+        "Wit",
+        "Task",
+        "Channel",
+        "Mutex",
+        "Semaphore",
+        "Atomic",
+        "Cell",
+    ]
+    .into_iter()
+    .chain(shiki_syntax::ENDIAN_TYPES.iter().copied())
+    {
+        add(name, 7);
+    }
+    for name in [
+        "println", "print", "eprintln", "format", "Some", "None", "Ok", "Err",
+    ] {
+        add(name, 3);
+    }
+}
+
+pub(super) fn namespace(receiver: &str, effect: bool, add: &mut impl FnMut(&str, u8)) {
+    // A standard namespace (`Clock.`, `Map.`) or an effect lists its
+    // members; a receiver of unknown type every method.
+    let methods: &[&str] = match shiki_interpreter::prelude::namespace_members(receiver) {
+        [] if effect => &["handle"],
+        members => members,
+    };
+    for method in methods {
+        add(method, 2);
+    }
+    let collection = matches!(
+        receiver,
+        "Map" | "Set" | "SortedMap" | "SortedSet" | "Deque" | "BinaryHeap"
+    );
+    if collection {
+        add("new", 2);
+    }
+    if methods.is_empty() && !collection {
+        for name in shiki_interpreter::prelude::METHODS
+            .iter()
+            .chain(shiki_interpreter::prelude::VIEW_METHODS)
+        {
+            add(name, 2);
+        }
+        for name in [
+            "real",
+            "rfft",
+            "window",
+            "imag",
+            "abs",
+            "conj",
+            "arg",
+            "is_finite",
+            "in_milli",
+            "in_micro",
+            "in_kilo",
+            "matmul",
+            "solve",
+            "least_squares",
+            "inverse",
+            "determinant",
+            "lu",
+            "cholesky",
+            "eigh",
+            "svd",
+            "transpose",
+            "shape",
+            "data",
+            "sum",
+            "mean",
+            "max",
+            "row_sum",
+            "row_mean",
+            "row_max",
+            "softmax",
+            "to_csv",
+            "value",
+            "try_from",
+        ] {
+            add(name, 2);
+        }
     }
 }

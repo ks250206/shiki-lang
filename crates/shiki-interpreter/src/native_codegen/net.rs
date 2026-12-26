@@ -71,6 +71,22 @@ pub const NET_HOST: &[(&str, &str, char, &str)] = &[
     ("Http.stream_end", "Xi", 'u', "http_stream_end"),
     ("Http.stream_abort", "T", 'u', "http_stream_abort"),
     ("Https.stream_listen", "sii", 'V', "https_stream_listen"),
+    // HTTP server extensions (ADR 0392).
+    ("Http.remote_addr", "X", 's', "http_remote_addr"),
+    (
+        "Http.configure_server",
+        "Viiii",
+        'u',
+        "http_configure_server",
+    ),
+    ("Http.listen_with", "siiii", 'V', "http_listen_with"),
+    ("Https.listen_with", "siiii", 'V', "https_listen_with"),
+    (
+        "Http.upgrade_websocket",
+        "Xh",
+        'W',
+        "http_upgrade_websocket",
+    ),
     ("Https.get", "sss", 's', "https_get"),
     ("Https.request", "sssshb", 'r', "https_request"),
     ("Https.connect", "ss", 'K', "https_connect"),

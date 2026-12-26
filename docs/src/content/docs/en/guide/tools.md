@@ -3,7 +3,7 @@ title: Editor, LSP, REPL & Developer Tools
 description: Set up VS Code, shiki lsp, shiki repl, shiki notebook, shiki mcp, check --all --policy, and runtime backtraces.
 ---
 
-- **VS Code & LSP**: Install the extension from `editors/vscode` or point any LSP-capable editor to `shiki lsp` for real-time diagnostics, hover types, go-to-definition, formatting, and completion.
+- **VS Code & LSP**: Install the extension from `editors/vscode` or point any LSP-capable editor to `shiki lsp` for diagnostics, navigation, and completion. The [LSP guide](../lsp/) shows how to enable type hints and compares the Stage 2 and Stage 0 backends.
 - **Interactive REPL**: `shiki repl` evaluates expressions, shows types, and supports multi-line declarations.
 - **Multi-error & SQL Policy Checking**:
   ```sh
@@ -21,6 +21,25 @@ description: Set up VS Code, shiki lsp, shiki repl, shiki notebook, shiki mcp, c
       jump b3(v4) @2:66..67
   ```
   `[trap]` marks an instruction that may fail, and `@2:59..64` is a byte range in source file 2. The format is described in [ADR 0261](https://github.com/ks250206/shiki-lang/blob/main/specification/0261-core-ir-verifier-and-deterministic-dump.md). From the CLI, `shiki build app.shiki --target core-ir` prints the same dump for a program within the Core subset without running it ([ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)).
+
+## Run Stage 2 tests in CI
+
+The Stage 2 compiler expands `@test` declarations into a versioned `TestPlan` (`schemaVersion: 1`). List cases before running them to see IDs, names, locations, hooks, parameters, snapshot flags and timeout overrides. Listing includes `@test(ignore)` and `@test(skip)` and never runs a case.
+
+```sh
+shiki test . --list --format json
+shiki test . --filter account --timeout-ms 30000 --format json --junit results.xml
+shiki test . --failed
+shiki test . --filter receipt --update-snapshots
+```
+
+Selection matches a substring of the qualified name. `--failed` reads the previous failures for this entry and can be combined with the filter. The compiler links one dispatcher for the selected suite. Each case runs in a fresh child selected by ID. A failure leaves subsequent cases runnable and never restarts the suite on Stage 0.
+
+The default limit is 10,000 ms per child, including hooks. `@test(timeout_ms = 500)` overrides `--timeout-ms`. On timeout the runner terminates the process tree and reports `SHK-R009`. Text mode shows failed output. Use `--no-capture` to show passing output too. For each stream, the runner keeps up to 1 MiB and marks any omitted middle section. If truncation affects a snapshot value, the runner reports a failure and leaves the saved value intact. A late JUnit or snapshot write error still leaves the latest failures available to `--failed`.
+
+Read JSON lines from stderr. Failure diagnostics precede the final `summary` event. Its `tests` array contains ordered `test` events with ID, status, location and, for executed cases, duration, stdout and stderr. JUnit includes both streams. A `@test(snapshot)` function returns a String. The first run saves it beside the source in `__snapshots__/<stem>.snap.json`. Review differences before accepting them with `-u`. A filtered update keeps unrelated entries.
+
+Stage 2 rejects `--coverage`, `--lcov` and `--coverage-lcov` with `SHK-B001` before running tests. For sources supported by Stage 0, request interpreter coverage explicitly with `shiki test . --frontend stage0 --coverage-lcov coverage.info`.
 
 ## Compare a microbenchmark
 

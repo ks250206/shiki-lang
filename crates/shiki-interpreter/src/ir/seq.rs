@@ -200,6 +200,10 @@ pub(crate) fn operands(op: &Op) -> Vec<ValueId> {
             vs.extend(args);
             vs
         }
+        Op::HandleGroup(_, body, clauses) => [*body]
+            .into_iter()
+            .chain(clauses.iter().map(|c| c.1))
+            .collect(),
         Op::Perform(_, vs)
         | Op::Variant(_, vs)
         | Op::Array(vs)

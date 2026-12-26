@@ -242,6 +242,14 @@ fn declarations_scale_linearly() {
         ),
         ("tests", "@test\nfn t#() { assert add(#, 1) > # }", ""),
         (
+            "tests_grouped",
+            "@describe(\"g#\") {
+@before_each\nfn b#() -> Int { # }
+@test(cases = [(1, 2), (3, 4)])\nfn t#(n: Int, a: Int, b: Int) { assert a < b + n }
+}",
+            "",
+        ),
+        (
             "traits",
             "struct T# { a: Int }\nimpl Add for T# { fn add(self: Self, rhs: Self) -> Self { T# { a: self.a + rhs.a } } }",
             "",
@@ -330,6 +338,14 @@ impl T# for P { fn t#(self: Self) -> Int { self.a } }",
         ),
         ("traits_calls", TRAITS, "let x# = T#.t#(p) + p.t#()"),
         ("traits_operator", TRAITS, "q += p + p"),
+        (
+            "traits_bounded_calls",
+            "trait T#[A] { type Out\n fn t#(self: Self, a: A) -> Self.Out }
+impl T#[Int] for P { type Out = Int\n fn t#(self: Self, a: Int) -> Int { a } }
+fn u#[X: T#[Int, Out = Int]](x: X) -> Int { x.t#(1) }
+fn v#[X: T#[Int]](x: X) -> X.Out { x.t#(1) }",
+            "let x# = u#(p) + v#(p) + p.t#(#)",
+        ),
         (
             "traits_generic",
             "trait T#[A] { fn t#(self: Self, a: A) -> A { a } }

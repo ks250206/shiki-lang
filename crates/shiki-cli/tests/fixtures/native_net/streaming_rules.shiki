@@ -154,7 +154,7 @@ async fn handle(item: web.StreamIncoming, peers: Peers) -> Result[Unit, String] 
 async fn serving(server: HttpServer, count: Int, peers: Peers) -> Result[Unit, String] effects { Async, Clock, Network } {
   await web.serve_stream(server, async fn(item: web.StreamIncoming) -> Result[Unit, String] effects { Async, Clock, Network } {
     await handle(item, peers)
-  }, web.ServeOptions { count: count, limit: 8 })
+  }, web.ServeOptions { count: count, limit: 8, .. })
 }
 
 // What the client sees, and what the serving loop makes of the handler.

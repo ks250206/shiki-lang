@@ -687,7 +687,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
   }
   let server = (await Http.listen("ADDR"))?
   let served = await Task.join(
-    web.serve_concurrent(server, handler, web.ServeOptions { count: 4, limit: 2 }),
+    web.serve_concurrent(server, handler, web.ServeOptions { count: 4, limit: 2, .. }),
     get("/"), get("/items/7"), get("/items/%zz"), get("/other"))
   (await Http.close(server))?
   println(served)
@@ -1000,12 +1000,12 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network, Clock
   // The fast request arrives later but is answered first; a failure is a 500
   // and the other handlers keep running.
   println(await Task.join(
-    web.serve_concurrent(server, handler, web.ServeOptions { count: 3, limit: 4 }),
+    web.serve_concurrent(server, handler, web.ServeOptions { count: 3, limit: 4, .. }),
     get("/slow", 0, order), get("/fast", 150, order), get("/fail", 300, order)))
   // Six 200 ms requests with two handlers take at least three rounds.
-  println(await Task.join(web.serve_concurrent(server, handler, web.ServeOptions { count: 6, limit: 2 }), wait_all()))
+  println(await Task.join(web.serve_concurrent(server, handler, web.ServeOptions { count: 6, limit: 2, .. }), wait_all()))
   println(web.serve_options().limit)
-  println((await web.serve_concurrent(server, handler, web.ServeOptions { count: 1, limit: 33 })).is_err())
+  println((await web.serve_concurrent(server, handler, web.ServeOptions { count: 1, limit: 33, .. })).is_err())
   await Http.close(server)
 }
 "#
@@ -1150,7 +1150,7 @@ async fn close_after(server: HttpServer) -> Result[Unit, String] effects { Async
 }
 async fn main() -> Result[Unit, String] effects { Async, Network, Clock, Console } {
   let server = (await Http.listen("ADDR"))?
-  let opts = web.ServeOptions { count: 0, limit: 32 }
+  let opts = web.ServeOptions { count: 0, limit: 32, .. }
   let results = (await Task.timeout(5000, Task.join(web.serve_concurrent(server, slow, opts), client(), close_after(server))))?
   println(results)
   println(await web.serve_concurrent(server, slow, opts))
@@ -1180,7 +1180,7 @@ async fn client() -> Result[Unit, String] effects { Async, Network } {
 }
 async fn main() -> Result[Unit, String] effects { Async, Network, Clock, Console } {
   let server = (await Http.listen("ADDR"))?
-  let opts = web.ServeOptions { count: 0, limit: 32 }
+  let opts = web.ServeOptions { count: 0, limit: 32, .. }
   let results = (await Task.timeout(5000, Task.join(web.serve_concurrent(server, busy, opts), client())))?
   println(results)
   await Http.close(server)
@@ -1338,7 +1338,7 @@ async fn handle(item: web.StreamIncoming) -> Result[Unit, String] effects { Asyn
 }
 async fn main() effects { Async, Console, Network } {
   let server = (await web.listen_stream("ADDR", web.stream_options())).unwrap()
-  println(await web.serve_stream(server, handle, web.ServeOptions { count: 4, limit: 1 }))
+  println(await web.serve_stream(server, handle, web.ServeOptions { count: 4, limit: 1, .. }))
   println(await Http.close(server))
 }"#
         .replace("ADDR", &addr),
@@ -2309,4 +2309,760 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
     .replace("PORT", &port);
 
     assert_eq!(run(&src, &policy), "limits_ok\n");
+}
+
+// ---- ADR 0392: HTTP server extensions (#763) ------------------------------
+
+#[test]
+fn same_port_http_and_websocket_upgrade_plain_and_tls() {
+    use std::io::{Read, Write};
+
+    // 1. Plain HTTP + WebSocket coexistence, extra headers, invalid upgrades,
+    //    and non-websocket Upgrade rejection (405).
+    let addr = address();
+    let policy: Policy = serde_json::from_value(grants(&addr)).unwrap();
+
+    // Send raw malformed upgrade requests + a non-ws Upgrade: h2c in parallel
+    // with the Shiki client after the server binds.
+    let raw_addr = addr.clone();
+    let raw_peer = std::thread::spawn(move || {
+        // Wait for server to bind.
+        let connect_with_retry = || {
+            for _ in 0..100 {
+                if let Ok(s) = std::net::TcpStream::connect(&raw_addr) {
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    return s;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("server never bound");
+        };
+        let send_raw = |req: &str| -> String {
+            let mut s = connect_with_retry();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).unwrap_or(0);
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        };
+        // Non-websocket upgrade must still be rejected with 405 by transport.
+        let r_h2c = send_raw(
+            "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+        );
+        // Missing Sec-WebSocket-Key -> handler tries upgrade, gets Err, sends 400.
+        let r_bad_key = send_raw(
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        );
+        // Wrong Sec-WebSocket-Version: 12 -> handler tries upgrade, gets Err, sends 426.
+        let r_bad_ver = send_raw(
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 12\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        );
+        (r_h2c, r_bad_key, r_bad_ver)
+    });
+
+    let src = r#"
+import std.bytes
+import std.http
+import std.web
+
+async fn accept_one(server: HttpServer) -> Result[web.Incoming, String] effects { Async, Network } {
+  loop {
+    match await web.accept(server)? {
+      Some(item) => return Ok(item),
+      None => (),
+    }
+  }
+}
+
+async fn server_loop(server: HttpServer) -> Result[Unit, String] effects { Async, Network } {
+  // Handle 5 requests total: 2 raw invalid upgrades + 1 HTTP GET + 1 /not-ws + 1 /ws upgrade.
+  for _ in 0..<5 {
+    let item = await accept_one(server)?
+    if item.request.path == "/ws" {
+      assert item.is_websocket_upgrade()
+      // Reserved header injection must be rejected without closing the exchange.
+      assert (await web.upgrade_websocket_with_headers(item, [("sec-websocket-accept", "evil")])).is_err()
+      assert (await web.upgrade_websocket_with_headers(item, [("connection", "close")])).is_err()
+      match await web.upgrade_websocket_with_headers(item, [("x-ws-route", "echo")]) {
+        Ok(ws) => {
+          let txt = (await WebSocket.recv_text(ws))?.unwrap_or("")
+          (await WebSocket.send_text(ws, "echo:" + txt))?
+          let bin = (await WebSocket.recv_binary(ws))?.unwrap_or([])
+          (await WebSocket.send_binary(ws, bin.reverse()))?
+          (await WebSocket.close(ws))?
+        },
+        Err(msg) => {
+          let code = if msg.contains("Version") { 426 } else { 400 }
+          (await web.respond(item, http.text(code, msg)?))?
+        },
+      }
+    } else if item.request.path == "/hello" {
+      assert !item.is_websocket_upgrade()
+      // Upgrading a normal HTTP request must fail and keep exchange answerable.
+      assert (await web.upgrade_websocket(item)).is_err()
+      (await web.respond(item, http.text(200, "http-ok")?))?
+    } else {
+      (await web.respond(item, http.empty(404)))?
+    }
+  }
+  Ok(())
+}
+
+async fn client_task() -> Result[Unit, String] effects { Async, Network, Console } {
+  // Ordinary HTTP route on same port.
+  let r1 = (await web.request("ADDR", http.get("/hello")))?
+  assert r1.status == 200 && bytes.from_utf8(r1.body)? == "http-ok"
+
+  // WebSocket attempt on non-WS route gets 404 (handshake fails cleanly).
+  assert (await WebSocket.connect("ADDR", "/not-ws")).is_err()
+
+  // WebSocket upgrade on /ws succeeds with bidirectional text & binary echo.
+  let ws = (await WebSocket.connect("ADDR", "/ws"))?
+  (await WebSocket.send_text(ws, "hello-ws"))?
+  let reply_txt = (await WebSocket.recv_text(ws))?
+  assert reply_txt == Some("echo:hello-ws")
+  (await WebSocket.send_binary(ws, [1, 2, 3, 4]))?
+  let reply_bin = (await WebSocket.recv_binary(ws))?
+  assert reply_bin == Some([4, 3, 2, 1])
+  (await WebSocket.close(ws))?
+  println("plain_ok")
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
+  let server = (await Http.listen("ADDR"))?
+  defer { let _ = await Http.close(server) }
+  let res = await Task.join(server_loop(server), client_task())
+  res[0]?
+  res[1]?
+  Ok(())
+}
+"#
+    .replace("ADDR", &addr);
+    assert_eq!(run(&src, &policy), "plain_ok\n");
+    let (r_h2c, r_bad_key, r_bad_ver) = raw_peer.join().unwrap();
+    assert!(r_h2c.starts_with("HTTP/1.1 405 "), "r_h2c={r_h2c:?}");
+    assert!(
+        r_bad_key.starts_with("HTTP/1.1 400 "),
+        "r_bad_key={r_bad_key:?}"
+    );
+    assert!(
+        r_bad_ver.starts_with("HTTP/1.1 426 "),
+        "r_bad_ver={r_bad_ver:?}"
+    );
+
+    // 2. TLS Https.listen: HTTP/2 request cleanly rejects upgrade_websocket,
+    //    while wss:// (HTTP/1.1 ALPN) upgrades on the same port and serve_stream works!
+    let tls_addr = address();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    fs::write(dir.path().join("cert.der"), cert.cert.der()).unwrap();
+    fs::write(dir.path().join("key.der"), cert.signing_key.serialize_der()).unwrap();
+    let tls_policy_file = dir.path().join("policy.json");
+    fs::write(
+        &tls_policy_file,
+        json!({
+            "listen": [&tls_addr],
+            "network": [&tls_addr],
+            "tls": [{"address": &tls_addr, "name": "localhost", "ca_der": cert.cert.der().as_ref()}],
+            "tls_listen": [{"address": &tls_addr, "certificate": "cert.der", "key": "key.der"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tls_policy = Policy::load(tls_policy_file.to_str().unwrap()).unwrap();
+
+    let tls_src = r#"
+import std.bytes
+import std.http
+import std.web
+
+async fn stream_handler(item: web.StreamIncoming) -> Result[Unit, String] effects { Async, Network } {
+  if item.path == "/h2-try-ws" {
+    let err = await web.upgrade_stream_websocket(item)
+    assert err.is_err()
+    let msg = err.err().unwrap_or("")
+    assert msg.contains("HTTP/1.1")
+    return await web.respond_whole(item, http.text(426, msg)?)
+  }
+  if item.path == "/ws" && item.is_websocket_upgrade() {
+    let ws = (await web.upgrade_stream_websocket(item))?
+    let msg = (await WebSocket.recv_text(ws))?.unwrap_or("")
+    (await WebSocket.send_text(ws, "tls:" + msg))?
+    return await WebSocket.close(ws)
+  }
+  await web.respond_whole(item, http.text(200, "h2-ok")?)
+}
+
+async fn tls_client() -> Result[Unit, String] effects { Async, Network, Console } {
+  let h2 = (await Http2.connect("localhost", "ADDR"))?
+  assert (await Http.protocol(h2))? == "HTTP/2"
+  let r_try = (await web.send(h2, http.get("/h2-try-ws")))?
+  assert r_try.status == 426
+  // HTTP/2 connection stays healthy after clean upgrade refusal.
+  let r_ok = (await web.send(h2, http.get("/hello")))?
+  assert r_ok.status == 200 && bytes.from_utf8(r_ok.body)? == "h2-ok"
+  (await Http.disconnect(h2))?
+
+  // Same TLS port accepts wss:// upgrade over HTTP/1.1 ALPN!
+  let ws = (await WebSocket.connect_tls("localhost", "ADDR", "/ws"))?
+  (await WebSocket.send_text(ws, "secure"))?
+  assert (await WebSocket.recv_text(ws))? == Some("tls:secure")
+  (await WebSocket.close(ws))?
+  println("tls_ok")
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
+  let server = (await web.listen_stream_tls("ADDR", web.stream_options()))?
+  defer { let _ = await Http.close(server) }
+  let res = await Task.join(
+    web.serve_stream(server, stream_handler, web.ServeOptions { count: 3, limit: 4, .. }),
+    tls_client(),
+  )
+  res[0]?
+  res[1]?
+  Ok(())
+}
+"#
+    .replace("ADDR", &tls_addr);
+    assert_eq!(run(&tls_src, &tls_policy), "tls_ok\n");
+}
+
+#[test]
+fn remote_addr_on_incoming_and_stream_incoming_preserves_pure_request() {
+    let addr = address();
+    let policy: Policy = serde_json::from_value(grants(&addr)).unwrap();
+    let src = r#"
+import std.bytes
+import std.http
+import std.web
+
+async fn accept_one(server: HttpServer) -> Result[web.Incoming, String] effects { Async, Network } {
+  loop {
+    match await web.accept(server)? {
+      Some(item) => return Ok(item),
+      None => (),
+    }
+  }
+}
+
+async fn accept_stream_one(server: HttpServer) -> Result[web.StreamIncoming, String] effects { Async, Network } {
+  loop {
+    match await web.accept_stream(server)? {
+      Some(item) => return Ok(item),
+      None => (),
+    }
+  }
+}
+
+async fn serve_peer_once(server: HttpServer) -> Result[String, String] effects { Async, Network } {
+  let item = await accept_one(server)?
+  let via_fn = await web.remote_addr(item.exchange)?
+  assert item.remote_addr == via_fn
+  assert item.remote_addr.starts_with("127.0.0.1:")
+  (await web.respond(item, http.text(200, item.remote_addr)?))?
+  Ok(item.remote_addr)
+}
+
+async fn fetch_body(path: String) -> Result[String, String] effects { Async, Network } {
+  let r = (await web.request("ADDR", http.get(path)))?
+  bytes.from_utf8(r.body)
+}
+
+async fn serve_stream_peer_once(server: HttpServer) -> Result[String, String] effects { Async, Network } {
+  let item = await accept_stream_one(server)?
+  assert item.remote_addr.starts_with("127.0.0.1:")
+  (await web.respond_whole(item, http.text(200, item.remote_addr)?))?
+  Ok(item.remote_addr)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
+  // Pure http.Request construction remains untouched.
+  let pure = http.Request { method: "GET", path: "/pure", headers: [], body: [] }
+  assert pure.method == "GET" && pure.path == "/pure"
+
+  let server = (await Http.listen("ADDR"))?
+  defer { let _ = await Http.close(server) }
+
+  let pair1 = await Task.join(serve_peer_once(server), fetch_body("/one"))
+  let p1 = pair1[0]?
+  let b1 = pair1[1]?
+  assert p1 == b1
+
+  let pair2 = await Task.join(serve_stream_peer_once(server), fetch_body("/two"))
+  let p2 = pair2[0]?
+  let b2 = pair2[1]?
+  assert p2 == b2
+  println("remote_addr_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &addr);
+    assert_eq!(run(&src, &policy), "remote_addr_ok\n");
+}
+
+#[test]
+fn configurable_limits_policy_caps_and_boundaries() {
+    // 1. Policy fail-closed validation.
+    for bad in [
+        json!({"http_max_connections": 0}),
+        json!({"http_max_connections": 1025}),
+        json!({"http_max_h2_streams": 0}),
+        json!({"http_max_h2_streams": 257}),
+        json!({"http_max_handlers": 0}),
+        json!({"http_max_handlers": 257}),
+        json!({"http_response_timeout_ms": 0}),
+        json!({"http_response_timeout_ms": 600_001}),
+    ] {
+        assert!(
+            serde_json::from_value::<Policy>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+
+    // 2. ServeOptions fail-closed validation against policy caps + max_connections boundary.
+    let addr = address();
+    let policy: Policy = serde_json::from_value(json!({
+        "listen": [&addr],
+        "network": [&addr],
+        "clock": true,
+        "http_max_connections": 4,
+        "http_max_h2_streams": 4,
+        "http_max_handlers": 4,
+        "http_response_timeout_ms": 2000
+    }))
+    .unwrap();
+
+    let src = r#"
+import std.bytes
+import std.http
+import std.web
+
+async fn ok_handler(req: http.Request) -> Result[http.Response, String] effects { Async } {
+  http.text(200, "ok:" + req.path)
+}
+
+async fn third_client(answered: Atomic[Int]) -> Result[Int, String] effects { Async, Network } {
+  let status = (await web.request("ADDR", http.get("/3")))?.status
+  await Atomic.store(answered, 1)?
+  Ok(status)
+}
+
+// The waiting client stays connected: one that gave up could still be accepted
+// later, and its lost answer would count as a failed request.
+async fn free_a_slot(client: HttpClient, answered: Atomic[Int]) -> Result[Int, String] effects { Async, Clock, Network } {
+  (await Task.sleep(300))?
+  let early = (await Atomic.load(answered))?
+  (await Http.disconnect(client))?
+  Ok(early)
+}
+
+async fn conn_limit_client() -> Result[Unit, String] effects { Async, Clock, Network } {
+  let c1 = (await Http.connect("ADDR"))?
+  assert (await web.send(c1, http.get("/1")))?.status == 200
+  let c2 = (await Http.connect("ADDR"))?
+  assert (await web.send(c2, http.get("/2")))?.status == 200
+  // A 3rd connection is not served while c1 and c2 stay open, and is once
+  // c1 disconnects.
+  let answered = (await Atomic.new(0))?
+  let third = await Task.join(third_client(answered), free_a_slot(c1, answered))
+  assert third[0]? == 200
+  assert third[1]? == 0
+  (await Http.disconnect(c2))?
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console } {
+  let server = (await Http.listen("ADDR"))?
+  defer { let _ = await Http.close(server) }
+
+  // Zero, negative, and over-policy-cap options are rejected fail-closed.
+  assert (await web.configure_server(server, web.ServeOptions { limit: 0, .. })).is_err()
+  assert (await web.configure_server(server, web.ServeOptions { limit: 5, .. })).is_err()
+  assert (await web.configure_server(server, web.ServeOptions { limit: 2, max_connections: Some(0), .. })).is_err()
+  assert (await web.configure_server(server, web.ServeOptions { limit: 2, max_connections: Some(-1), .. })).is_err()
+  assert (await web.configure_server(server, web.ServeOptions { limit: 2, max_connections: Some(5), .. })).is_err()
+  assert (await web.configure_server(server, web.ServeOptions { limit: 2, max_h2_streams: Some(0), .. })).is_err()
+  assert (await web.configure_server(server, web.ServeOptions { limit: 2, max_h2_streams: Some(5), .. })).is_err()
+  assert (await web.configure_server(server, web.ServeOptions { limit: 2, response_timeout_ms: Some(0), .. })).is_err()
+  assert (await web.configure_server(server, web.ServeOptions { limit: 2, response_timeout_ms: Some(2001), .. })).is_err()
+
+  // Enforce max_connections = 2: 2 held keep-alive clients block a 3rd until one disconnects.
+  let opts = web.ServeOptions { count: 3, limit: 2, max_connections: Some(2), .. }
+  let res = await Task.join(web.serve_concurrent(server, ok_handler, opts), conn_limit_client())
+  res[0]?
+  res[1]?
+  println("conn_limit_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &addr);
+    assert_eq!(run(&src, &policy), "conn_limit_ok\n");
+
+    // 3. Raising http_max_handlers to non-power-of-two 40 genuinely runs > 32
+    //    concurrent handlers in parallel (verifying binary splitting keeps all 40 lanes).
+    let addr_hi = address();
+    let policy_hi: Policy = serde_json::from_value(json!({
+        "listen": [&addr_hi],
+        "clock": true,
+        "http_max_connections": 64,
+        "http_max_handlers": 40
+    }))
+    .unwrap();
+    let burst_addr = addr_hi.clone();
+    let burst_clients = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        // Wait for server to bind.
+        loop {
+            if std::net::TcpStream::connect(&burst_addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let mut handles = Vec::new();
+        for i in 0..40 {
+            let target = burst_addr.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(&target).unwrap();
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let req = format!(
+                    "GET /hold/{i} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                );
+                s.write_all(req.as_bytes()).unwrap();
+                let mut resp = String::new();
+                let _ = s.read_to_string(&mut resp);
+                resp.starts_with("HTTP/1.1 200 OK")
+            }));
+        }
+        handles.into_iter().all(|h| h.join().unwrap())
+    });
+    let src_hi = r#"
+import std.http
+import std.web
+
+async fn check_worker_limits(server: HttpServer) -> Result[(Int, Int, Int), String] effects { Async, Network } {
+  let top = (await Http.worker_limit(server))?
+  let nested = await Task.join(Http.worker_limit(server), Http.worker_limit(server))
+  Ok((top, nested[0]?, nested[1]?))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console } {
+  let active = (await Atomic.new(0))?
+  let peak = (await Atomic.new(0))?
+  let hold = async fn(req: http.Request) -> Result[http.Response, String] effects { Async, Clock } {
+    let cur = (await Atomic.fetch_add(active, 1))? + 1
+    let mut prev = (await Atomic.load(peak))?
+    while cur > prev {
+      let _ = await Atomic.compare_exchange(peak, prev, cur)?
+      prev = (await Atomic.load(peak))?
+    }
+    let mut waited = 0
+    while (await Atomic.load(peak))? < 36 && waited < 3000 {
+      (await Task.sleep(20))?
+      waited += 20
+    }
+    let _ = await Atomic.fetch_add(active, -1)?
+    http.text(200, "hi")
+  }
+  let server = (await web.listen_with("ADDR", web.ServeOptions { count: 40, limit: 40, max_connections: Some(64), .. }))?
+  defer { let _ = await Http.close(server) }
+  // Http.worker_limit inside Http.while_open must report 40 (not rounded 64)
+  // and 20 inside a nested 2-way Task.join, matching Native Core.
+  assert (await Http.worker_limit(server))? == 40
+  let (inside, left, right) = (await Http.while_open(server, check_worker_limits(server)))??
+  assert inside == 40 && left == 20 && right == 20
+  (await web.serve_concurrent(server, hold, web.ServeOptions { count: 40, limit: 40, max_connections: Some(64), .. }))?
+  let max_seen = (await Atomic.load(peak))?
+  assert max_seen >= 36
+  println("handlers_40_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &addr_hi);
+    assert_eq!(run(&src_hi, &policy_hi), "handlers_40_ok\n");
+    assert!(burst_clients.join().unwrap());
+
+    // 3b. listen_with enforces max_connections from the very first connection
+    //     without any startup race, and invalid listen_with fails before binding.
+    let addr_lw = address();
+    let policy_lw: Policy = serde_json::from_value(json!({
+        "listen": [&addr_lw],
+        "network": [&addr_lw],
+        "clock": true,
+        "http_max_connections": 4
+    }))
+    .unwrap();
+    let src_lw = r#"
+import std.http
+import std.web
+
+async fn accept_two_no_reconfig(server: HttpServer) -> Result[Unit, String] effects { Async, Network } {
+  loop {
+    match await web.accept(server)? {
+      Some(item) => {
+        let done = item.request.path == "/after-disconnect"
+        let _ = await web.respond(item, http.text(200, "ok")?)
+        if done {
+          return Ok(())
+        }
+      },
+      None => (),
+    }
+  }
+}
+
+async fn first_conn_limit_client() -> Result[Unit, String] effects { Async, Clock, Network } {
+  let c1 = (await Http.connect("ADDR"))?
+  assert (await web.send(c1, http.get("/1")))?.status == 200
+  // max_connections=1 enforced immediately on the first connection without configure_server!
+  assert (await Task.timeout(250, web.request("ADDR", http.get("/blocked")))).is_err()
+  (await Http.disconnect(c1))?
+  assert (await web.request("ADDR", http.get("/after-disconnect")))?.status == 200
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console } {
+  // Invalid options fail before binding so the address stays free.
+  assert (await web.listen_with("ADDR", web.ServeOptions { limit: 1, max_connections: Some(99), .. })).is_err()
+  let server = (await web.listen_with("ADDR", web.ServeOptions { limit: 1, max_connections: Some(1), .. }))?
+  defer { let _ = await Http.close(server) }
+  let res = await Task.join(accept_two_no_reconfig(server), first_conn_limit_client())
+  res[0]?
+  res[1]?
+  println("listen_with_no_race_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &addr_lw);
+    assert_eq!(run(&src_lw, &policy_lw), "listen_with_no_race_ok\n");
+
+    // 4. Configurable HTTP/2 max_h2_streams = 2 caps concurrent streams on one H2 connection.
+    let h2_addr = address();
+    let dir = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    fs::write(dir.path().join("cert.der"), cert.cert.der()).unwrap();
+    fs::write(dir.path().join("key.der"), cert.signing_key.serialize_der()).unwrap();
+    let h2_policy_file = dir.path().join("policy.json");
+    fs::write(
+        &h2_policy_file,
+        json!({
+            "listen": [&h2_addr],
+            "network": [&h2_addr],
+            "clock": true,
+            "http_max_h2_streams": 4,
+            "tls": [{"address": &h2_addr, "name": "localhost", "ca_der": cert.cert.der().as_ref()}],
+            "tls_listen": [{"address": &h2_addr, "certificate": "cert.der", "key": "key.der"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let h2_policy = Policy::load(h2_policy_file.to_str().unwrap()).unwrap();
+    let h2_src = r#"
+import std.http
+import std.web
+
+async fn h2_burst_client() -> Result[Unit, String] effects { Async, Network } {
+  let c = (await Http2.connect("localhost", "ADDR"))?
+  // The first answer brings the server's settings. A burst sent before them
+  // could open more streams than the server allows and have some refused.
+  assert (await web.send(c, http.get("/0")))?.status == 200
+  let all = await Task.join(
+    web.send(c, http.get("/1")),
+    web.send(c, http.get("/2")),
+    web.send(c, http.get("/3")),
+    web.send(c, http.get("/4")),
+  )
+  for r in all {
+    assert r?.status == 200
+  }
+  (await Http.disconnect(c))?
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console } {
+  let server = (await web.listen_tls_with("ADDR", web.ServeOptions { limit: 4, max_h2_streams: Some(2), .. }))?
+  defer { let _ = await Http.close(server) }
+  let active = (await Atomic.new(0))?
+  let peak = (await Atomic.new(0))?
+  let handler = async fn(req: http.Request) -> Result[http.Response, String] effects { Async, Clock } {
+    let cur = (await Atomic.fetch_add(active, 1))? + 1
+    let mut prev = (await Atomic.load(peak))?
+    while cur > prev {
+      let _ = await Atomic.compare_exchange(peak, prev, cur)?
+      prev = (await Atomic.load(peak))?
+    }
+    (await Task.sleep(150))?
+    let _ = await Atomic.fetch_add(active, -1)?
+    http.text(200, "ok")
+  }
+  let res = await Task.join(
+    web.serve_concurrent(server, handler, web.ServeOptions { count: 5, limit: 4, max_h2_streams: Some(2), .. }),
+    h2_burst_client(),
+  )
+  res[0]?
+  res[1]?
+  let max_seen = (await Atomic.load(peak))?
+  assert max_seen <= 2
+  println("h2_streams_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &h2_addr);
+    assert_eq!(run(&h2_src, &h2_policy), "h2_streams_ok\n");
+}
+
+#[test]
+fn configurable_response_timeout_short_and_extended() {
+    use std::io::{Read, Write};
+
+    // 1. Short response_timeout_ms (200 ms) triggers 504 on slow handler while fast handler succeeds.
+    let addr = address();
+    let policy: Policy = serde_json::from_value(json!({
+        "listen": [&addr],
+        "network": [&addr],
+        "clock": true
+    }))
+    .unwrap();
+    let src = r#"
+import std.bytes
+import std.http
+import std.web
+
+async fn handler(req: http.Request) -> Result[http.Response, String] effects { Async, Clock } {
+  if req.path == "/slow" {
+    (await Task.sleep(600))?
+  }
+  http.text(200, "done:" + req.path)
+}
+
+async fn short_timeout_client() -> Result[Unit, String] effects { Async, Network } {
+  let r_fast = (await web.request("ADDR", http.get("/fast")))?
+  assert r_fast.status == 200 && bytes.from_utf8(r_fast.body)? == "done:/fast"
+  let r_slow = (await web.request("ADDR", http.get("/slow")))?
+  assert r_slow.status == 504
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console } {
+  let server = (await web.listen_with("ADDR", web.ServeOptions { limit: 2, response_timeout_ms: Some(200), .. }))?
+  defer { let _ = await Http.close(server) }
+  let res = await Task.join(
+    web.serve_concurrent(server, handler, web.ServeOptions { count: 2, limit: 2, response_timeout_ms: Some(200), .. }),
+    short_timeout_client(),
+  )
+  // Slow handler failed to deliver after 504 -> serve_concurrent returns Err("HTTP exchange closed").
+  assert res[0].is_err()
+  res[1]?
+  println("short_timeout_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &addr);
+    assert_eq!(run(&src, &policy), "short_timeout_ok\n");
+
+    // 2. Extended http_response_timeout_ms (3000 ms) > timeout_ms (400 ms):
+    //    a handler sleeping 800 ms still succeeds with 200 OK!
+    let ext_addr = address();
+    let ext_policy: Policy = serde_json::from_value(json!({
+        "listen": [&ext_addr],
+        "clock": true,
+        "timeout_ms": 400,
+        "http_response_timeout_ms": 3000
+    }))
+    .unwrap();
+    let raw_addr = ext_addr.clone();
+    let raw_client = std::thread::spawn(move || {
+        let mut s = loop {
+            if let Ok(s) = std::net::TcpStream::connect(&raw_addr) {
+                break s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        s.write_all(b"GET /extended HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    });
+    let ext_src = r#"
+import std.http
+import std.web
+
+async fn slow_ok(req: http.Request) -> Result[http.Response, String] effects { Async, Clock } {
+  (await Task.sleep(800))?
+  http.text(200, "extended-ok")
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console } {
+  let server = (await Http.listen("ADDR"))?
+  defer { let _ = await Http.close(server) }
+  await web.serve_concurrent(server, slow_ok, web.ServeOptions { count: 1, limit: 1, response_timeout_ms: Some(2500), .. })?
+  println("extended_timeout_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &ext_addr);
+    assert_eq!(run(&ext_src, &ext_policy), "extended_timeout_ok\n");
+    let raw_resp = raw_client.join().unwrap();
+    assert!(raw_resp.starts_with("HTTP/1.1 200 OK"), "{raw_resp:?}");
+    assert!(raw_resp.ends_with("extended-ok"), "{raw_resp:?}");
+
+    // 3. Queue dwell time before `accept` must NOT trigger `response_timeout_ms` (504),
+    //    while delaying AFTER `accept` beyond `response_timeout_ms` MUST return 504.
+    let q_addr = address();
+    let q_policy: Policy = serde_json::from_value(json!({
+        "listen": [&q_addr],
+        "network": [&q_addr],
+        "clock": true
+    }))
+    .unwrap();
+    let q_src = r#"
+import std.bytes
+import std.http
+import std.web
+
+async fn accept_one(server: HttpServer) -> Result[web.Incoming, String] effects { Async, Network } {
+  loop {
+    match await web.accept(server)? {
+      Some(item) => return Ok(item),
+      None => (),
+    }
+  }
+}
+
+async fn queued_then_slow_server(server: HttpServer) -> Result[Unit, String] effects { Async, Clock, Network } {
+  // Wait 500ms (> 250ms response_timeout_ms) BEFORE accepting the 1st request,
+  // then respond immediately after accepting -> must succeed with 200!
+  (await Task.sleep(500))?
+  let first = await accept_one(server)?
+  (await web.respond(first, http.text(200, "after-queue")?))?
+
+  // Accept 2nd request immediately, then sleep 500ms (> 250ms) -> must time out with 504!
+  let second = await accept_one(server)?
+  (await Task.sleep(500))?
+  assert (await web.respond(second, http.text(200, "too-late")?)).is_err()
+  Ok(())
+}
+
+async fn queued_then_slow_client() -> Result[Unit, String] effects { Async, Network } {
+  let r1 = (await web.request("ADDR", http.get("/queued")))?
+  assert r1.status == 200 && bytes.from_utf8(r1.body)? == "after-queue"
+  let r2 = (await web.request("ADDR", http.get("/after-accept")))?
+  assert r2.status == 504
+  Ok(())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Network, Console } {
+  let server = (await web.listen_with("ADDR", web.ServeOptions { limit: 1, response_timeout_ms: Some(250), .. }))?
+  defer { let _ = await Http.close(server) }
+  let res = await Task.join(queued_then_slow_server(server), queued_then_slow_client())
+  res[0]?
+  res[1]?
+  println("queue_vs_accept_timeout_ok")
+  Ok(())
+}
+"#
+    .replace("ADDR", &q_addr);
+    assert_eq!(run(&q_src, &q_policy), "queue_vs_accept_timeout_ok\n");
 }
