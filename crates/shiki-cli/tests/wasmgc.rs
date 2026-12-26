@@ -1,4 +1,6 @@
 use sha2::{Digest, Sha256};
+#[path = "wasmgc/deploy.rs"]
+mod deploy;
 use std::{
     fs,
     path::Path,

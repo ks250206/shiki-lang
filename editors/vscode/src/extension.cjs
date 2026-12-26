@@ -1,5 +1,6 @@
 const vscode = require('vscode')
-const { spawn } = require('node:child_process')
+const { spawn, execFile } = require('node:child_process')
+const { registerTools } = require('./tools.cjs')
 const path = require('node:path')
 const {
   LanguageClient,
@@ -196,6 +197,18 @@ exports.activate = async function (context) {
   }
   const command = resolveExecutablePath()
   const cowCodeLens = vscode.workspace.getConfiguration('shiki').get('cowCodeLens', false)
+  registerTools(vscode, context, LSP_DOCUMENT_SELECTOR, (args, cwd) =>
+    new Promise((resolve, reject) => {
+      execFile(resolveExecutablePath(), args, { cwd, windowsHide: true, encoding: 'utf8' },
+        (error, stdout, stderr) => {
+          // ADR 0429 reports exceeded limits on stdout and exits with 1.
+          if (error && !(args[0] === 'bench' && error.code === 1 && stdout.trim())) {
+            reject(new Error(stderr.trim() || error.message))
+          } else {
+            resolve({ stdout, failed: Boolean(error), stderr })
+          }
+        })
+    }))
   context.subscriptions.push(
     vscode.commands.registerCommand('shiki.openNotebook', uri => openNotebook(resolveExecutablePath(), uri, false)),
     vscode.commands.registerCommand('shiki.openNotebookApp', uri => openNotebook(resolveExecutablePath(), uri, true)),

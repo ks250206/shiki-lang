@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Shiki WasmGC clocks</title>
+<h1>Shiki WasmGC clocks</h1>
+<p>Each guest waits five milliseconds and reports its start time and elapsed time.</p>
+<pre id="output"></pre>
+<script type="module">
+  const output = document.querySelector("#output");
+  function show(where, { wall, elapsed, error }) {
+    output.append(where + ": " + (error ?? `Unix ${wall} ms, elapsed ${elapsed} ns`) + "\n");
+  }
+  const worker = new Worker("./worker.mjs", { type: "module" });
+  worker.onmessage = ({ data }) => { show("Worker", data); worker.terminate(); };
+  worker.onerror = event => show("Worker", { error: event.message });
+  worker.postMessage("sample");
+  try {
+    const { sample } = await import("./app.mjs");
+    show("Window", await sample());
+  } catch (error) {
+    show("Window", { error: error.message });
+  }
+</script>
+</html>

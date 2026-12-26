@@ -80,12 +80,29 @@ exports.run = async () => {
     await vscode.commands.executeCommand('shiki.stopNotebooks')
     const untitled = await vscode.workspace.openTextDocument({
       language: 'shiki',
-      content: 'fn main() { let x: Bool = 42 }\n',
+      content: 'fn main() { let x: Bool = 42; assert x }\n',
     })
     assert.equal(untitled.uri.scheme, 'untitled')
     await vscode.window.showTextDocument(untitled)
     for (let i = 0; i < 60 && !vscode.languages.getDiagnostics(untitled.uri).length; i++) await wait(100)
     assert.equal(vscode.languages.getDiagnostics(untitled.uri)[0]?.code, 'SHK-T001')
+    const actions = await vscode.commands.executeCommand('vscode.executeCodeActionProvider',
+      untitled.uri, vscode.languages.getDiagnostics(untitled.uri)[0].range)
+    const guide = actions.find(action => action.command?.command === 'shiki.guide')
+    assert.ok(guide)
+    await vscode.commands.executeCommand('shiki.guide', ...guide.command.arguments)
+    const page = vscode.window.activeTextEditor.document
+    assert.equal(page.uri.scheme, 'shiki-guide')
+    assert.match(page.getText(), /^generics\s/)
+    const bench = path.join(dir, 'bench.shiki')
+    await fs.writeFile(bench, '@bench\n@budget(allocs = 0)\nfn scalar() {}\n')
+    const budget = await vscode.workspace.openTextDocument(bench)
+    const lenses = await vscode.commands.executeCommand('vscode.executeCodeLensProvider', budget.uri)
+    assert.ok(lenses.some(lens => lens.command?.command === 'shiki.checkBudget'))
+    const keys = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider',
+      budget.uri, new vscode.Position(1, 8))
+    assert.ok(keys.items.some(item => item.label === 'copy_bytes'))
+    await vscode.window.showTextDocument(untitled)
     const untitledNotebook = await vscode.commands.executeCommand('shiki.openNotebook', untitled.uri)
     assert.equal(untitledNotebook, undefined)
     console.log('Shiki extension: untitled LSP diagnostics and notebook file-only guard passed')
