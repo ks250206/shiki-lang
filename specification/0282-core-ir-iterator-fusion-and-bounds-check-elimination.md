@@ -1,5 +1,7 @@
 # 0282 — Core IR iterator fusion and bounds-check elimination
 
+> [ADR 0415](0415-native-loop-optimizations.md) extends the bounds proofs to updates, multiple arrays and UTF-8 byte reads in native code.
+
 - Proposed for [#480](https://github.com/ks250206/shiki-lang/issues/480), [#455](https://github.com/ks250206/shiki-lang/issues/455) Phase 2b, 2026-12-19
 - Builds on [sequences](0268-core-arrays-strings-and-views.md) and the [verified pass manager](0276-core-ir-pass-manager-const-fold-and-dce.md).
 

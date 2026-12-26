@@ -114,10 +114,11 @@ fn parity(src: &str) -> (Option<Diagnostic>, Modes) {
 }
 
 /// The hot CLIF difference is exactly the omitted checks, and each removes
-/// one cold block. A bounds check is the length Slot address (iconst, iadd),
-/// its load, `icmp uge` and `brif`. The dense half already has the length. An increment trades `sadd_overflow` and
-/// `brif` for `iadd`. `index` and `increments` count emitted sites, never
-/// Core proof IDs.
+/// one cold block. These fixtures emit exactly two copies per index site,
+/// one dense and one generic. Both lose `icmp uge` and `brif`, but only the
+/// k/2 generic copies compute the length Slot address (iconst, iadd) and
+/// load it. The dense copies already have the length in SSA. An increment
+/// trades `sadd_overflow` and `brif` for `iadd`. Counts are emitted sites.
 fn assert_removed(shapes: &Modes, index: usize, increments: usize) {
     let [(on, elided), (off, none)] = shapes;
     assert_eq!(*none, (0, 0), "bce disables every elision");
@@ -675,4 +676,102 @@ fn carried_proof_rejects_rebinding_and_accepts_a_shorter_bound() {
     let (err, [(_, (on, _)), _]) = parity(&rebound);
     assert_eq!(err.unwrap().code, "SHK-R007");
     assert_eq!(on, 0);
+}
+
+#[test]
+fn byte_length_of_offset_view_covers_its_bytes_until_reassignment() {
+    use ir::intrinsic::Intrinsic;
+    enum Input {
+        OwnedView,
+        OffsetString,
+        Reassigned,
+    }
+    for input in [Input::OwnedView, Input::OffsetString, Input::Reassigned] {
+        let reassign = matches!(input, Input::Reassigned);
+        let s = span();
+        let p = program("main", |f| {
+            f.signature.params.clear();
+            let entry = f.block(s, []);
+            let h = f.block(s, [(s, IrTy::Int), (s, IrTy::Int), (s, IrTy::String)]);
+            let body = f.block(s, []);
+            let done = f.block(s, []);
+            let zero = f.emit(entry, s, IrTy::Int, Op::Literal(Literal::Int(0)));
+            let one = f.emit(entry, s, IrTy::Int, Op::Literal(Literal::Int(1)));
+            let source = f.emit(entry, s, IrTy::String, Op::Text("x雪y".into()));
+            let (text, limit) = match input {
+                Input::OffsetString => {
+                    // StrBytes retains a pointer inside this small buffer.
+                    let end = f.emit(entry, s, IrTy::Int, Op::Literal(Literal::Int(4)));
+                    let part = f.emit(
+                        entry,
+                        s,
+                        IrTy::String,
+                        Op::Intrinsic(Intrinsic::StrBytes, vec![source, one, end]),
+                    );
+                    (part, part)
+                }
+                Input::OwnedView | Input::Reassigned => {
+                    let end = f.emit(entry, s, IrTy::Int, Op::Literal(Literal::Int(2)));
+                    let view = f.emit(
+                        entry,
+                        s,
+                        IrTy::StrView,
+                        Op::View {
+                            source,
+                            start: one,
+                            end,
+                        },
+                    );
+                    // Verified Core requires a String for StrByte.
+                    (f.emit(entry, s, IrTy::String, Op::Own(view)), view)
+                }
+            };
+            let len = f.emit(entry, s, IrTy::Int, Op::ByteLength(limit));
+            let empty = f.emit(entry, s, IrTy::String, Op::Text("".into()));
+            let edge = |target, args| Edge { target, args };
+            f.finish(entry, s, Exit::Jump(edge(h, vec![zero, zero, text])));
+            let (i, sum) = (f.param(h, 0), f.param(h, 1));
+            let more = f.emit(h, s, IrTy::Bool, Op::Compare(Compare::Lt, i, len));
+            f.finish(
+                h,
+                s,
+                Exit::Branch {
+                    condition: more,
+                    then_: edge(body, vec![]),
+                    else_: edge(done, vec![]),
+                },
+            );
+            let input = if reassign { f.param(h, 2) } else { text };
+            let byte = f.emit(
+                body,
+                s,
+                IrTy::Int,
+                Op::Intrinsic(Intrinsic::StrByte, vec![input, i]),
+            );
+            let total = f.emit(body, s, IrTy::Int, Op::CheckedAdd(sum, byte));
+            let next = f.emit(body, s, IrTy::Int, Op::CheckedAdd(i, one));
+            f.finish(body, s, Exit::Jump(edge(h, vec![next, total, empty])));
+            f.finish(done, s, Exit::Return(sum));
+        });
+        let f = &p.functions[0];
+        let byte = f.blocks[2].instructions[0].result.id;
+        assert_eq!(proven_in_bounds(f).contains(&byte), !reassign);
+        for mode in MODES {
+            let jit = native(&p, mode);
+            let result = jit.call(jit.function("main").unwrap(), None);
+            if reassign {
+                let err = result.unwrap_err();
+                assert_eq!((err.code, err.span), ("SHK-R007", s));
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    Literal::Int("雪".bytes().map(i64::from).sum())
+                );
+            }
+            assert_eq!(
+                jit.elided_checks().0,
+                usize::from(mode == "none" && !reassign)
+            );
+        }
+    }
 }

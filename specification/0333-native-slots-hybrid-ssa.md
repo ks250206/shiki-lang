@@ -1,5 +1,7 @@
 # ADR 0333 — Native Slots のスカラー値を SSA で渡す
 
+> [ADR 0415](0415-native-loop-optimizations.md) で配列のループ複製条件、浮動小数点の扱い、割り込み検査を改訂した。
+
 ## 決定
 
 Issue #545。Shiki 0.6.0 の Native オブジェクトと JIT に同じ変換を適用する。

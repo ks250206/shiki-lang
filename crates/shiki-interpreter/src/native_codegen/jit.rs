@@ -616,7 +616,7 @@ struct Runtime<'a> {
     ticks: u32,
 }
 
-/// How many entries and cycle edges pass between two deadline checks.
+/// Function entries between deadline checks. Loop polls have their own budget.
 const TICKS_PER_CHECK: u32 = 1024;
 
 impl Runtime<'_> {
@@ -632,7 +632,7 @@ impl Runtime<'_> {
         1
     }
 
-    fn expired(&mut self) -> bool {
+    fn expired_on_entry(&mut self) -> bool {
         let Some(at) = self.deadline else {
             return false;
         };
@@ -670,7 +670,7 @@ extern "C" fn enter(ctx: &mut RtContext, id: u32) -> u32 {
             id,
             Diagnostic::new("SHK-R005", span, "call depth limit exceeded"),
         )
-    } else if rt.expired() {
+    } else if rt.expired_on_entry() {
         rt.cancel(id)
     } else {
         0
@@ -698,7 +698,9 @@ extern "C" fn leave(ctx: &mut RtContext, previous: u32) {
 
 extern "C" fn poll(ctx: &mut RtContext) -> u32 {
     let rt = unsafe { runtime(ctx) };
-    if rt.expired() {
+    // Slots already amortizes this callback over 64 backedges. Applying
+    // the entry divider again could miss the deadline for an entire loop.
+    if rt.deadline.is_some_and(|at| Instant::now() >= at) {
         rt.cancel(ctx.frame)
     } else {
         0
