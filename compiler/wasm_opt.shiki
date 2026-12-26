@@ -14,14 +14,15 @@ pub struct Tuning {
   pub structured: Bool,
   pub facts: Bool,
   pub scalars: Bool,
+  pub data_index: Bool,
 }
 
-pub fn raw() -> Tuning { Tuning { growth: false, structured: false, facts: false, scalars: false } }
+pub fn raw() -> Tuning { Tuning { growth: false, structured: false, facts: false, scalars: false, data_index: false } }
 
 // `core_opt.optimize` has already refused an unknown name.
 pub fn tuning(disabled: String) -> Tuning {
   let skip = core_opt.disabled(disabled).unwrap_or(Set.new())
-  Tuning { growth: !skip.contains("array-growth"), structured: !skip.contains("structured-control"), facts: !skip.contains("range-facts"), scalars: !skip.contains("scalar-operands") }
+  Tuning { growth: !skip.contains("array-growth"), structured: !skip.contains("structured-control"), facts: !skip.contains("range-facts"), scalars: !skip.contains("scalar-operands"), data_index: !skip.contains("data-index") }
 }
 
 // ---- control flow ------------------------------------------------------------

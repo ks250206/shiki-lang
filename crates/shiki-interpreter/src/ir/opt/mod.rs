@@ -95,7 +95,7 @@ impl fmt::Display for UnknownOptPass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, tensor-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, reuse, slot-compression, composite-calls, heap-calls, array-growth, structured-control, range-facts, scalar-operands, refinement-elision, dce, all, or none)",
+            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, tensor-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, reuse, slot-compression, composite-calls, heap-calls, array-growth, structured-control, range-facts, scalar-operands, data-index, refinement-elision, dce, all, or none)",
             self.token
         )
     }
@@ -248,7 +248,7 @@ impl OptConfig {
     /// `bounds-check-elim`, `const-fold`, `unreachable-blocks`, `escape-analysis`,
     /// `dead-value-elim`), native `rc-elision`, `reuse` (`perceus-reuse`),
     /// `slot-compression`, `composite-calls` and `heap-calls`, the Wasm emitter's `array-growth`,
-    /// `structured-control`, `range-facts` and `scalar-operands`, the `dce` group (`unreachable-blocks` +
+    /// `structured-control`, `range-facts`, `scalar-operands` and `data-index`, the `dce` group (`unreachable-blocks` +
     /// `dead-value-elim`), `all` / `*`, and `none` / empty tokens.
     pub fn disable_token(&mut self, token: &str) -> Result<(), UnknownOptPass> {
         let trimmed = token.trim();
@@ -287,7 +287,7 @@ impl OptConfig {
             }
             // ADR 0372, ADR 0404: passes of the self-hosted compiler only.
             "array-growth" | "structured-control" | "range-facts" | "scalar-operands"
-            | "refinement-elision" => Ok(()),
+            | "data-index" | "refinement-elision" => Ok(()),
             "none" => Ok(()),
             "all" | "*" => {
                 *self = Self::none();
@@ -1194,6 +1194,7 @@ mod tests {
             "structured-control",
             "range-facts",
             "scalar-operands",
+            "data-index",
             "refinement-elision",
         ] {
             wasm.disable_token(token).unwrap();

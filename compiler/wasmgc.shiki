@@ -3357,6 +3357,215 @@ fn bulk_arrays(p: ir.Program, source: ir.Function) -> ir.Function {
   })
 }
 
+// ADR 0436. Only these two closed std.data kernels own a private string
+// index. A null result from the fast path restarts the original pure body
+// with its untouched arguments (probe limit, oversized table or join cap).
+struct DataIndex {
+  entry: Int,
+  slots: Int,
+  hash: Int,
+  probe: Int,
+}
+
+fn data_index(start: Body) -> (Body, DataIndex) {
+  let cache = start.x.named
+  if let Some(probe) = cache.get("data.probe") {
+    return (start, DataIndex { entry: cache.get("data.entry").unwrap(), slots: cache.get("data.slots").unwrap(), hash: cache.get("data.hash").unwrap(), probe })
+  }
+  let (b, equal) = string_helper(start, "value.eq")
+  let text = index_of(b.t, ir.Ty.String)
+  // FNV-1a modulo 2^32. Fold the high bits into the initial slot.
+  let h = raw_get(1)
+  let code = flat([
+    i32c(-2128831035), lset(1),
+    each(2, i32c(0), raw_get(0).concat(text_len(b.x)), flat([h, raw_get(0), raw_get(2), array_get_u(text), [0x73], i32c(16777619), I32_MUL, lset(1)])),
+    h, h, i32c(16), I32_SHR_U, [0x73], END,
+  ])
+  let (x, sig) = add_type(b.x, func_type([reference(text)], [Val.I32]))
+  let (x, hash) = add_helper(x, sig, [(2, Val.I32)], code)
+  // (key, hash, group number or first right row, number of matches).
+  let (x, entry) = add_type(x, enc_composite(mutable_record([reference(text), Val.I32, Val.I32, Val.I32])))
+  let (x, slots) = add_type(x, array_type(Val.Ref(true, entry)))
+  // Probe (table, key, hash). Triangular offsets visit every slot in a
+  // power-of-two table. Bound even a run of identical full hashes.
+  let at = raw_get(3)
+  let step = raw_get(4)
+  let item = raw_get(5)
+  let mask = flat([raw_get(0), ARRAY_LEN, i32c(1), I32_SUB, I32_AND])
+  let probe_code = flat([
+    raw_get(2), mask, lset(3), LOOP,
+    raw_get(0), at, array_get(slots), ltee(5), IS_NULL, IF, at, RETURN, END,
+    item, read(entry, 1), raw_get(2), I32_EQ, IF,
+    item, read(entry, 0), raw_get(1), call(equal), IF, at, RETURN, END, END,
+    step, i32c(1), I32_ADD, ltee(4), i32c(64), I32_GE_U, IF, i32c(-1), RETURN, END,
+    at, step, I32_ADD, mask, lset(3), br(0), END, UNREACHABLE, END,
+  ])
+  let (x, sig) = add_type(x, func_type([reference(slots), reference(text), Val.I32], [Val.I32]))
+  let (x, probe) = add_helper(x, sig, [(2, Val.I32), (1, Val.Ref(true, entry))], probe_code)
+  let named = x.named.insert("data.entry", entry).insert("data.slots", slots).insert("data.hash", hash).insert("data.probe", probe)
+  (Body { x: Extra { named, ..x }, ..b }, DataIndex { entry, slots, hash, probe })
+}
+
+// Kernel locals 0..3 are inputs (only 0 for grouping), 4 table, 5 old
+// table, 6 distinct keys, 7 input row, 8 old slot, 9 new slot, 10 hash,
+// 11 entry, 12 current key. Grow after inserting a distinct key at half
+// capacity. Moving references preserves every id, head and count.
+fn data_grow(d: DataIndex, bail: Array[Int]) -> Array[Int] {
+  let table = raw_get(4)
+  let old = raw_get(5)
+  let item = raw_get(11)
+  let move = flat([
+    old, raw_get(8), array_get(d.slots), ltee(11), IS_NULL, I32_EQZ, IF,
+    table, AS_NON_NULL, item, read(d.entry, 0), item, read(d.entry, 1), call(d.probe), ltee(9), i32c(-1), I32_EQ, IF, bail, END,
+    table, raw_get(9), item, array_set(d.slots), END,
+  ])
+  flat([
+    raw_get(6), i32c(1), I32_ADD, ltee(6), i32c(2), I32_MUL, table, ARRAY_LEN, I32_EQ, IF,
+    table, ARRAY_LEN, i32c(16777216), I32_GE_U, IF, bail, END,
+    table, ltee(5), ARRAY_LEN, i32c(2), I32_MUL, array_new_default(d.slots), lset(4),
+    each(8, i32c(0), old.concat(ARRAY_LEN), move), END,
+  ])
+}
+
+// 13 buckets, 14 first appearances, 15 trimmed keys. Reuse the immutable
+// Some from the input. A missing value neither probes nor consumes an id.
+fn data_groups(d: DataIndex, values: Int, ints: Int, tuple: Int, present: Array[Int], lookup: Array[Int], grow: Array[Int]) -> Array[Int] {
+  let n = raw_get(0).concat(ARRAY_LEN)
+  let i = raw_get(7)
+  let count = raw_get(6)
+  let row = flat([
+    present, IF, lookup,
+    raw_get(11), IS_NULL, IF,
+    raw_get(4), raw_get(9), raw_get(12), AS_NON_NULL, raw_get(10), count, i32c(0), struct_new(d.entry), array_set(d.slots),
+    raw_get(14), count, raw_get(0), i, array_get(values), array_set(values),
+    raw_get(13), i, count, I64_EXTEND_U, array_set(ints), grow,
+    ELSE, raw_get(13), i, raw_get(11), read(d.entry, 2), I64_EXTEND_U, array_set(ints), END,
+    ELSE, raw_get(13), i, i64c(-1), array_set(ints), END,
+  ])
+  flat([
+    n, array_new_default(ints), lset(13), n, array_new_default(values), lset(14),
+    each(7, i32c(0), n, row),
+    count, array_new_default(values), ltee(15), i32c(0), raw_get(14), i32c(0), count, array_copy(values),
+    i32c(3), raw_get(15), AS_NON_NULL, raw_get(13), AS_NON_NULL, struct_new(tuple), END,
+  ])
+}
+
+// 13 next right row, 14 cached matches, 15/16 output indices, 17 total
+// (i64), 18 aligned, 19 output cursor, 20 right row, 21 multiplicity.
+fn data_join(d: DataIndex, ints: Int, tuple: Int, ok: Int, right: Array[Int], left: Array[Int], lookup: Array[Int], grow: Array[Int], bail: Array[Int]) -> Array[Int] {
+  let n = raw_get(0).concat(ARRAY_LEN)
+  let m = raw_get(1).concat(ARRAY_LEN)
+  let i = raw_get(7)
+  let item = raw_get(11)
+  let total = raw_get(17)
+  let out = raw_get(19)
+  let j = raw_get(20)
+  // Prepend in reverse, so each list is in ascending right-row order.
+  let build = flat([
+    m, lset(7), BLOCK, LOOP, i, I32_EQZ, br_if(1), i, i32c(1), I32_SUB, lset(7),
+    right, IF, lookup, item, IS_NULL, IF,
+    raw_get(4), raw_get(9), raw_get(12), AS_NON_NULL, raw_get(10), i, i32c(1), struct_new(d.entry), array_set(d.slots),
+    raw_get(13), i, i64c(-1), array_set(ints), grow,
+    ELSE, raw_get(13), i, item, read(d.entry, 2), I64_EXTEND_U, array_set(ints),
+    item, i, write(d.entry, 2), item, item, read(d.entry, 3), i32c(1), I32_ADD, write(d.entry, 3),
+    END, END, br(0), END, END,
+  ])
+  // No result rows until the same prefix count as std.data fits the cap.
+  let count = flat([
+    raw_get(2), lset(21), left, IF, lookup, item, IS_NULL, I32_EQZ, IF,
+    raw_get(14), i, item, array_set(d.slots), item, read(d.entry, 3), lset(21), END, END,
+    raw_get(18), raw_get(21), i32c(1), I32_EQ, I32_AND, lset(18),
+    total, raw_get(21), I64_EXTEND_U, I64_ADD, ltee(17), raw_get(3), I64_GT_S, IF, bail, END,
+  ])
+  let emit = flat([raw_get(15), out, i, I64_EXTEND_U, array_set(ints), raw_get(16), out, j, [0xac], array_set(ints), out, i32c(1), I32_ADD, lset(19)])
+  let fill = flat([
+    raw_get(14), i, array_get(d.slots), ltee(11), IS_NULL, IF,
+    raw_get(2), IF, i32c(-1), lset(20), emit, END,
+    ELSE, item, read(d.entry, 2), lset(20), LOOP, emit,
+    raw_get(13), j, array_get(ints), I32_WRAP, ltee(20), i32c(-1), I32_NE, br_if(0), END, END,
+  ])
+  flat([
+    m, array_new_default(ints), lset(13), build,
+    n, array_new_default(d.slots), lset(14), i32c(1), lset(18), each(7, i32c(0), n, count),
+    total, i64c(4294967295), I64_GT_U, IF, bail, END,
+    total, I32_WRAP, array_new_default(ints), lset(15), total, I32_WRAP, array_new_default(ints), lset(16),
+    each(7, i32c(0), n, fill),
+    i32c(0), i32c(3), i32c(2), raw_get(15), AS_NON_NULL, raw_get(16), AS_NON_NULL, raw_get(18), struct_new(tuple), struct_new(ok), END,
+  ])
+}
+
+fn data_kernel(start: Body) -> Body {
+  let s = start.f.signature
+  let join = s.item.name == "std.data::string_join_index"
+  if !start.x.tune.data_index || !join && s.item.name != "std.data::string_groups" {
+    return start
+  }
+  if start.p.modules[s.module_id].name != "std.data" || s.row != ir.pure() || s.params.is_empty() {
+    return start
+  }
+  let keys = s.params[0].ty
+  let opt = match keys {
+    ir.Ty.Array(ir.Ty.Adt(id, [ir.Ty.String])) if start.p.adts[id].item.name == "Option" => ir.Ty.Adt(id, [ir.Ty.String]),
+    _ => return start,
+  }
+  let rows = ir.Ty.Array(ir.Ty.Int)
+  let params = s.params.iter().map(fn(p: ir.Param) { p.ty }).collect()
+  let result = if join {
+    if params != [keys, keys, ir.Ty.Bool, ir.Ty.Int] {
+      return start
+    }
+    match s.result {
+      ir.Ty.Adt(id, [out, ir.Ty.String]) if start.p.adts[id].item.name == "Result" => out,
+      _ => return start,
+    }
+  } else {
+    if params != [keys] {
+      return start
+    }
+    s.result
+  }
+  let fields = if join { [rows, rows, ir.Ty.Bool] } else { [keys, rows] }
+  match result {
+    ir.Ty.Adt(id, args) if start.p.adts[id].item.name == "@tuple" && args == fields => (),
+    _ => return start,
+  }
+  let (b, d) = data_index(start)
+  let values = index_of(b.t, keys)
+  let ints = index_of(b.t, rows)
+  let tuple = index_of(b.t, result)
+  let some = variant_index(b.t, opt, 1)
+  let bail = flat([ref_null(index_of(b.t, s.result)), RETURN])
+  let present = fn(input: Int) {
+    let value = flat([raw_get(input), raw_get(7), array_get(values)])
+    flat([value, read(index_of(b.t, opt), 0), IF_I32, value, cast(some), read(some, 2), lset(12), i32c(1), ELSE, i32c(0), END])
+  }
+  let lookup = flat([
+    raw_get(4), AS_NON_NULL, raw_get(12), AS_NON_NULL, raw_get(12), AS_NON_NULL, call(d.hash), ltee(10), call(d.probe),
+    ltee(9), i32c(-1), I32_EQ, IF, bail, END, raw_get(4), raw_get(9), array_get(d.slots), lset(11),
+  ])
+  let grow = data_grow(d, bail)
+  let table = Val.Ref(true, d.slots)
+  let indices = Val.Ref(true, ints)
+  let mut locals: Array[(Int, Val)] = []
+  if !join { locals = locals.push((3, Val.I32)) }
+  locals = locals.concat([(2, table), (5, Val.I32), (1, Val.Ref(true, d.entry)), (1, nullable(value_of(b.t, ir.Ty.String))), (1, indices)])
+  let body = if join {
+    locals = locals.concat([(1, table), (2, indices), (1, Val.I64), (4, Val.I32)])
+    data_join(d, ints, tuple, variant_index(b.t, s.result, 0), present(1), present(0), lookup, grow, bail)
+  } else {
+    locals = locals.push((2, Val.Ref(true, values)))
+    data_groups(d, values, ints, tuple, present(0), lookup, grow)
+  }
+  let args = params.iter().map(fn(ty: ir.Ty) { value_of(b.t, ty) }).collect()
+  let (x, sig) = add_type(b.x, func_type(args, [nullable(value_of(b.t, s.result))]))
+  let (x, kernel) = add_helper(x, sig, locals, flat([i32c(16), array_new_default(d.slots), lset(4), body]))
+  // br_on_null discards the sentinel. The normal frame check precedes
+  // this block and the portable path still charges its original budget.
+  let mut call_site = BLOCK
+  for i in 0..<params.len() { call_site = call_site.concat(raw_get(i)) }
+  put(Body { x, ..b }, [call_site, call(kernel), [0xd5, 0], RETURN, END])
+}
+
 // ADR 0427. The sealed prelude join sums byte lengths in i64 before
 // allocating a single result. No separator before the first or after the
 // last item. Locals: 0 parts, 1 separator, 2 total, 3 result, 4 i, 5 cursor.
@@ -4725,7 +4934,8 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   // The compute and AD runtimes call only themselves, never the program. They
   // take no frame, so a trap inside them reports the call that entered them.
   if !internal {
-    b = put(b, [i32c(-2), call(runtime_index(b.x, FRAME)), ltee(pc + 1), i32c(CALL_DEPTH_LIMIT), I32_GE_U, exhausted(b.x, frame), I32_OR, IF, stop, END, gget(left), i32c(frame), I32_SUB, if unwinds { ltee(pc + 8) } else { [] }, gset(left)])
+    b = put(b, [i32c(-2), call(runtime_index(b.x, FRAME)), ltee(pc + 1), i32c(CALL_DEPTH_LIMIT), I32_GE_U, exhausted(b.x, frame), I32_OR, IF, stop, END])
+    b = put(data_kernel(b), [gget(left), i32c(frame), I32_SUB, if unwinds { ltee(pc + 8) } else { [] }, gset(left)])
   }
   // A self tail call keeps the engine frame and counts a logical one (ADR 0281).
   let mut tails: Array[Option[Array[Int]]] = []
