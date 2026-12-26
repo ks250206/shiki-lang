@@ -280,6 +280,7 @@ intrinsics! {
     DensePush = "dense.push"(Octets,Int,Int) -> Octets, alloc;
     DenseExtend = "dense.extend"(Octets,Int,Octets) -> Octets, alloc;
     DenseUtf8 = "dense.utf8"(String) -> Octets, alloc;
+    DenseValidUtf8 = "dense.valid_utf8"(Octets) -> Bool, alloc;
     DenseText = "dense.text"(Octets) -> String, alloc;
     DenseArray = "dense.array"(Octets) -> Bytes, alloc;
     DensePack = "dense.pack"(Bytes) -> Octets, alloc;
@@ -390,6 +391,7 @@ impl Intrinsic {
                 | DensePush
                 | DenseExtend
                 | DenseUtf8
+                | DenseValidUtf8
                 | DenseText
                 | DenseArray
                 | DensePack

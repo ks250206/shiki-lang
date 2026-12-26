@@ -1140,6 +1140,14 @@ function denseBytes(op, [a, b, c], span) {
       return a;
     }
     case "dense.utf8": return new TextEncoder().encode(a);
+    case "dense.valid_utf8": {
+      try {
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(a);
+        return true;
+      } catch {
+        return false;
+      }
+    }
     case "dense.text": return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(a);
     case "dense.array": return byteArrayView(a);
     case "dense.pack": return Uint8Array.from(a, Number);

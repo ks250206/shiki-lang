@@ -1,0 +1,112 @@
+fn check_valid(xs: Array[Int], expected: String) {
+  let b = Bytes.from_array(xs).unwrap()
+  assert b.to_utf8() == Ok(expected)
+}
+
+fn check_invalid(xs: Array[Int]) {
+  let b = Bytes.from_array(xs).unwrap()
+  assert b.to_utf8() == Err("invalid UTF-8")
+}
+
+fn main() effects { Console } {
+  // 1. Valid UTF-8: empty, ASCII (short, 8-byte boundary, unaligned), embedded NUL, BOM
+  assert Bytes.empty().to_utf8() == Ok("")
+  check_valid([], "")
+  check_valid([65], "A")
+  check_valid([48, 49, 50, 51, 52, 53, 54, 55], "01234567")
+  check_valid([48, 49, 50, 51, 52, 53, 54, 55, 56], "012345678")
+  check_valid([0, 65, 0, 66, 0], "\u{0}A\u{0}B\u{0}")
+  check_valid([239, 187, 191, 65], "\u{feff}A")
+
+  // 2. Valid UTF-8: 2-byte, 3-byte, 4-byte boundary code points
+  check_valid([194, 128], "\u{80}")
+  check_valid([223, 191], "\u{7ff}")
+  check_valid([224, 160, 128], "\u{800}")
+  check_valid([237, 159, 191], "\u{d7ff}")
+  check_valid([238, 128, 128], "\u{e000}")
+  check_valid([239, 191, 191], "\u{ffff}")
+  check_valid([240, 144, 128, 128], "\u{10000}")
+  check_valid([244, 143, 191, 191], "\u{10ffff}")
+  let mixed = "ASCII café 東京 😀\u{0}end"
+  assert Bytes.from_utf8(mixed).to_utf8() == Ok(mixed)
+
+  // 3. Valid and invalid sliced Bytes
+  let wrapped = Bytes.from_array([255, 194, 162, 226, 130, 172, 240, 159, 152, 128, 128]).unwrap()
+  assert wrapped.to_utf8() == Err("invalid UTF-8")
+  assert wrapped.slice(1, 10).unwrap().to_utf8() == Ok("¢€😀")
+  assert wrapped.slice(1, 3).unwrap().to_utf8() == Ok("¢")
+  assert wrapped.slice(3, 6).unwrap().to_utf8() == Ok("€")
+  assert wrapped.slice(6, 10).unwrap().to_utf8() == Ok("😀")
+  // Splitting multi-byte characters produces invalid UTF-8
+  assert wrapped.slice(1, 2).unwrap().to_utf8() == Err("invalid UTF-8")
+  assert wrapped.slice(2, 3).unwrap().to_utf8() == Err("invalid UTF-8")
+  assert wrapped.slice(3, 5).unwrap().to_utf8() == Err("invalid UTF-8")
+  assert wrapped.slice(4, 6).unwrap().to_utf8() == Err("invalid UTF-8")
+  assert wrapped.slice(6, 9).unwrap().to_utf8() == Err("invalid UTF-8")
+  assert wrapped.slice(7, 10).unwrap().to_utf8() == Err("invalid UTF-8")
+
+  // 4. Invalid UTF-8: RFC 3629 edge cases
+  // Lone continuation bytes
+  check_invalid([128])
+  check_invalid([191])
+  // Invalid start bytes (0xC0, 0xC1, 0xF5..0xFF)
+  check_invalid([192])
+  check_invalid([193])
+  check_invalid([245, 128, 128, 128])
+  check_invalid([255])
+  // Overlong 2-byte, 3-byte, 4-byte encodings
+  check_invalid([192, 128])
+  check_invalid([192, 175])
+  check_invalid([193, 191])
+  check_invalid([224, 128, 175])
+  check_invalid([224, 159, 191])
+  check_invalid([240, 128, 128, 175])
+  check_invalid([240, 143, 191, 191])
+  // UTF-16 surrogates U+D800..U+DFFF
+  check_invalid([237, 160, 128])
+  check_invalid([237, 175, 191])
+  check_invalid([237, 176, 128])
+  check_invalid([237, 191, 191])
+  // Above U+10FFFF
+  check_invalid([244, 144, 128, 128])
+  check_invalid([244, 191, 191, 191])
+  // Truncated multi-byte sequences at EOF
+  check_invalid([194])
+  check_invalid([226, 130])
+  check_invalid([240, 159, 152])
+  // Non-continuation trailing bytes
+  check_invalid([194, 65])
+  check_invalid([226, 65, 172])
+  check_invalid([226, 130, 65])
+  check_invalid([240, 65, 152, 128])
+  check_invalid([240, 159, 65, 128])
+  check_invalid([240, 159, 152, 65])
+
+  // 5. Invalid byte at start, middle (after >8 ASCII bytes), and end of buffer
+  let pad = Bytes.filled(32, 97).unwrap()
+  let bad = Bytes.from_array([255]).unwrap()
+  assert bad.concat(pad).to_utf8() == Err("invalid UTF-8")
+  assert pad.concat(bad).concat(pad).to_utf8() == Err("invalid UTF-8")
+  assert pad.concat(bad).to_utf8() == Err("invalid UTF-8")
+  // Unaligned ASCII prefix (1..9 bytes) before invalid byte (exercises 8-byte word fast path)
+  for k in 0..<10 {
+    let prefix = Bytes.filled(k, 120).unwrap()
+    assert prefix.concat(Bytes.from_array([237, 160, 128]).unwrap()).to_utf8() == Err("invalid UTF-8")
+    assert prefix.concat(Bytes.from_utf8("東京")).to_utf8().is_ok()
+  }
+
+  // 6. Large multi-100KB buffer (valid ASCII, valid multibyte, and invalid at tail)
+  let big_ascii = Bytes.filled(131072, 65).unwrap()
+  assert big_ascii.to_utf8().unwrap().byte_len() == 131072
+  assert big_ascii.concat(bad).to_utf8() == Err("invalid UTF-8")
+  let unit = Bytes.from_utf8("abé東京😀")
+  let mut buf = ByteBuf.with_capacity(140000)
+  while buf.len() < 131072 {
+    buf = buf.extend(unit)
+  }
+  let big_utf8 = buf.to_bytes()
+  assert big_utf8.to_utf8().unwrap().byte_len() == big_utf8.len()
+  assert big_utf8.slice(0, big_utf8.len() - 1).unwrap().to_utf8() == Err("invalid UTF-8")
+
+  println("utf8_parity_ok")
+}
