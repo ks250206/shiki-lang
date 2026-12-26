@@ -1599,6 +1599,11 @@ fn expand_derivations(l: Loader, md: Module) -> Result[Module, Problem] {
     let (imports, scope) = definition_scope(Module { aliases, ..md }, if builtin { md } else { home })
     aliases = imports
     let shape = derive_shape(p, item, builtin)
+    if !builtin {
+      if let Some(d) = derive.attribute_error(shape, template, name) {
+        return Err(problem(d.code, Loc { file: md.file, start: d.start, end: d.end }, d.message))
+      }
+    }
     let out = match derive.instantiate(arena, item, template, shape, derive.Scope { standard: builtin, ..scope }, next) {
       Ok(out) => out,
       Err(d) => {

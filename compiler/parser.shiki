@@ -2707,6 +2707,7 @@ fn field_attribute_error(p: Input, attrs: Array[Attribute], variants: Bool, layo
   for attr in attrs {
     let at = index(p, attr.name.span.start)
     let text = attr.name.text
+    if text == "attr" && layout == "" { continue }
     if variants {
       if text != "serde" {
         return Some(error(p.ts[at], "expected @serde"))
@@ -2737,6 +2738,13 @@ fn read_fields(p: Input, open: Int, variants: Bool, layout: String, record: Bool
   while i < stop {
     let head = prefix(p, i, stop)
     let mut wrong = field_attribute_error(p, head.attrs, variants, layout)
+    if head.next >= stop || p.w[head.next] == "invariant" && !variants {
+      for a in head.attrs {
+        if a.name.text == "attr" {
+          wrong = Some(error(p.ts[index(p, a.name.span.start)], "@attr must precede a field or variant"))
+        }
+      }
+    }
     if wrong == None { wrong = visibility_error(p, i, head.next) }
     match wrong {
       Some(d) => return Parsed { nodes: nodes.push(Node { issue: Some(d), ..node(p, "Failure", index(p, d.start), head.next) }), pos: head.next },
@@ -3562,6 +3570,9 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
         i += 2
         if p.w[i] != "+" { break }
       }
+    }
+    if p.w[i] == "attributes" && p.w[i + 1] == "(" {
+      i = nl(p, closing(p, i + 1) + 1)
     }
     if p.w[i] != "{" {
       return invalid(p, i, "a derive target must be a type parameter")
@@ -4468,7 +4479,7 @@ fn prefix(p: Input, a: Int, b: Int) -> Prefix {
         }
         i = p.close[i] + 1
       }
-      attrs = attrs.push(Attribute { span: span(p, start, i), name: key, arguments })
+      attrs = attrs.push(Attribute { options: [], span: span(p, start, i), name: key, arguments })
     } else if p.w[i] == "pub" {
       visibility = Visibility.Public
       i += 1
@@ -4478,7 +4489,7 @@ fn prefix(p: Input, a: Int, b: Int) -> Prefix {
       }
     } else if modifier(p.w[i]) && p.w[i + 1] != ":" || handle_kind(p, i) == "linear" {
       if p.w[i] == "async" { asynchronous = true }
-      if p.w[i] == "ghost" || p.w[i] == "lemma" || p.w[i] == "generator" { attrs = attrs.push(Attribute { span: span(p, i, i + 1), name: name(p, i), arguments: [] }) }
+      if p.w[i] == "ghost" || p.w[i] == "lemma" || p.w[i] == "generator" { attrs = attrs.push(Attribute { options: [], span: span(p, i, i + 1), name: name(p, i), arguments: [] }) }
       i += 1
     } else if sep(p.w[i]) { i += 1 } else { break }
   }
@@ -5931,7 +5942,105 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
 
 struct Fields { invariants: Array[Int], items: Array[ast.Field], arena: Array[Expr] }
 
-fn fields(l: Lexed, p: Input, open: Int, previous: Array[Expr]) -> Result[Fields, Diagnostic] {
+// ADR 0424. Decode literals directly from the token tape. A schema stores
+// a typed default per (placement, key), an application stores its overrides.
+fn derive_options(p: Input, start: Int, stop: Int, owner: String) -> Result[Array[ast.DeriveOption], Diagnostic] {
+  let mut options: Array[ast.DeriveOption] = []
+  let mut seen: Set[String] = Set.new()
+  let mut i = nl(p, start)
+  if i >= stop {
+    return Err(error(p.ts[stop], "expected a derive attribute key"))
+  }
+  while i < stop {
+    let mut scope = owner
+    let mut expected = ""
+    if owner == "" {
+      scope = p.w[i]
+      if !["field", "variant"].contains(scope) {
+        return Err(error(p.ts[i], "expected field or variant in derive attributes"))
+      }
+      i += 1
+    }
+    if i >= stop || !ident(p, i) {
+      return Err(error(p.ts[i], "expected a derive attribute key"))
+    }
+    let key = name(p, i)
+    let id = scope + "." + key.text
+    if seen.contains(id) {
+      return Err(error(p.ts[i], "duplicate derive attribute key '" + key.text + "'"))
+    }
+    seen = seen.insert(id)
+    i += 1
+    if owner == "" {
+      if i + 1 >= stop || p.w[i] != ":" || !["String", "Int", "Bool"].contains(p.w[i + 1]) {
+        return Err(error(p.ts[i], "expected ': String', ': Int' or ': Bool'"))
+      }
+      expected = p.w[i + 1]
+      i += 2
+    }
+    if i >= stop || p.w[i] != "=" {
+      return Err(error(p.ts[i], "expected '=' and a literal"))
+    }
+    i += 1
+    let at = i
+    let negative = p.w[i] == "-"
+    if negative { i += 1 }
+    if i >= stop || !(p.ts[i].kind == Kind.Int || !negative && (p.ts[i].kind == Kind.String || ["true", "false"].contains(p.w[i]))) {
+      return Err(error(p.ts[i], "expected a String, Int or Bool literal"))
+    }
+    let value = lexer.decode(p.source, p.ts[i], negative)?
+    if derive.option_type(value) == "" || expected != "" && derive.option_type(value) != expected {
+      return Err(error(p.ts[i], "invalid derive attribute literal for '" + key.text + "', expected " + (if expected == "" { "String, Int or Bool" } else { expected })))
+    }
+    i += 1
+    options = options.push(ast.DeriveOption { owner: scope, key, value, span: span(p, at, i) })
+    i = nl(p, i)
+    if i < stop {
+      if p.w[i] != "," {
+        return Err(error(p.ts[i], "expected ',' between derive attributes"))
+      }
+      i = nl(p, i + 1)
+    }
+  }
+  Ok(options)
+}
+
+fn member_attributes(p: Input, attrs: Array[Attribute], target: Array[Attribute]) -> Result[Array[Attribute], Diagnostic] {
+  let mut result = attrs
+  for k in 0..<attrs.len() {
+    let attr = attrs[k]
+    if attr.name.text != "attr" { continue }
+    let open = index(p, attr.name.span.start) + 1
+    let stop = p.close[open]
+    let start = nl(p, open + 1)
+    if p.w[open] != "(" || start >= stop || !ident(p, start) {
+      return Err(error(p.ts[open], "expected @attr(Trait, key = literal)"))
+    }
+    let mut owner = p.w[start]
+    let mut i = start + 1
+    if i + 1 < stop && p.w[i] == "." && ident(p, i + 1) {
+      owner += "::" + p.w[i + 1]
+      i += 2
+    }
+    let mut active = false
+    for a in target {
+      if a.name.text == "derive" {
+        for n in a.arguments { if n.text == owner { active = true } }
+      }
+    }
+    if !active || ["Eq", "Hash", "Display", "Ord", "Default"].contains(owner) {
+      return Err(error(p.ts[start], "@attr requires a matching template in @derive"))
+    }
+    if p.w[i] != "," {
+      return Err(error(p.ts[i], "expected ',' after the derive name"))
+    }
+    let options = derive_options(p, i + 1, stop, owner)?
+    result[k] = Attribute { options, ..attr }
+  }
+  Ok(result)
+}
+
+fn fields(l: Lexed, p: Input, open: Int, previous: Array[Expr], target: Array[Attribute]) -> Result[Fields, Diagnostic] {
   let mut arena = previous
   let mut items: Array[ast.Field] = []
   let mut invariants: Array[Int] = []
@@ -5957,7 +6066,7 @@ fn fields(l: Lexed, p: Input, open: Int, previous: Array[Expr]) -> Result[Fields
       arena = lower(l, p, expr(p, eq + 1, end, 1, 0).nodes, arena)?
       default_value = Some(arena.len() - 1)
     }
-    items = items.push(ast.Field { name: key, ty: ty(p, start, eq), visibility: h.visibility, attributes: h.attrs, default_value })
+    items = items.push(ast.Field { name: key, ty: ty(p, start, eq), visibility: h.visibility, attributes: member_attributes(p, h.attrs, target)?, default_value })
     i = end + 1
   }
   Ok(Fields { items, arena, invariants })
@@ -6171,7 +6280,7 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
         let mut invariants: Array[Int] = []
         if n.kind == "Struct" {
           let open = until(p, after, b, ["{", "("])
-          let fs = fields(l, p, open, arena)?
+          let fs = fields(l, p, open, arena, h.attrs)?
           arena = fs.arena
           members = fs.items
           invariants = fs.invariants
@@ -6246,7 +6355,7 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
           let label = name(p, i)
           i += 1
           if p.w[i] == "(" || p.w[i] == "{" {
-            let fs = fields(l, p, i, arena)?
+            let fs = fields(l, p, i, arena, h.attrs)?
             arena = fs.arena
             items = fs.items
             for field in items { attributes = attributes.concat(field.attributes) }
@@ -6265,7 +6374,7 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
             i = p.close[i] + 1
           }
           let scoped = if shared.contains(label.text) { Name { text: key.text + "@" + label.text, ..label } } else { label }
-          variants = variants.push(ast.Variant { name: scoped, fields: items, attributes: v.attrs })
+          variants = variants.push(ast.Variant { name: scoped, fields: items, attributes: member_attributes(p, v.attrs, h.attrs)? })
         }
         let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, [], Some(variants), false, standard)?
         impls = generated.impls
@@ -6275,11 +6384,12 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
       "Derive" => {
         let open = until(p, a, b, ["{"])
         let mut bounds: Array[TypeExpr] = []
-        let mut j = a + 4
-        while j < open {
-          bounds = bounds.push(ty(p, j, j + 1))
+        let mut j = a + 3
+        while j < open && [":", "+"].contains(p.w[j]) {
+          bounds = bounds.push(ty(p, j + 1, j + 2))
           j += 2
         }
+        let options: Array[ast.DeriveOption] = if j < open { derive_options(p, j + 2, p.close[j + 1], "")? } else { [] }
         let mut methods: Array[Function] = []
         let mut body: Array[Expr] = []
         let mut i = open + 1
@@ -6295,7 +6405,7 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
           methods = methods.push(f)
           i = m.next
         }
-        derivations = derivations.push(ast.Derivation { name: key, parameter: name(p, a + 2), visibility, bounds, methods, arena: body })
+        derivations = derivations.push(ast.Derivation { options, name: key, parameter: name(p, a + 2), visibility, bounds, methods, arena: body })
       },
       "Trait" | "Impl" => {
         let open = until(p, a, b, ["{"])
