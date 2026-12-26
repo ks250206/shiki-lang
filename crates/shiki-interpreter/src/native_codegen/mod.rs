@@ -1310,6 +1310,7 @@ fn generate_internal<M: Module>(
             direct_result_limit(&m.isa().triple().to_string()),
             &plan.functions,
             policy.composite_calls,
+            |n| rt.adapters.contains_key(&n),
         ) {
             rt.exclusions.push(call.as_ref().err().cloned());
             rt.direct.push(call.ok());

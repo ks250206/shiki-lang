@@ -1286,6 +1286,81 @@ fn aggregate_assertions_stay_on_core() {
     assertions::compare(tmp.path(), Path::new(CLI), true);
 }
 
+fn check_ad_backends(src: &str, expected: &[u8]) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("式.shiki"), src).unwrap();
+    let check = |out: Output| {
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, expected);
+    };
+    for target in ["interpreter", "jit"] {
+        check(
+            Command::new(CLI)
+                .current_dir(dir)
+                .args(["run", "式.shiki", "--target", target])
+                .env("SHIKI_CACHE_DIR", dir.join("cache"))
+                .env("SHIKI_DATA_THREADS", "2")
+                .output()
+                .unwrap(),
+        );
+    }
+    success(build(dir, "ad.exe").output().unwrap());
+    let out = Command::new(dir.join("ad.exe"))
+        .env("SHIKI_DATA_GRAIN_NS", "0")
+        .env("SHIKI_DATA_THREADS", "2")
+        .env("SHIKI_NATIVE_COUNTS", "full")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("worker_count=0 "),
+        "{out:?}"
+    );
+    check(out);
+}
+
+#[test]
+fn ad_unique_uses_the_same_keys_across_the_tape_boundary() {
+    // A Map assertion links the full Stage 0 collection prelude, including
+    // array_unique. Exercise both insertion orders and a live tape index.
+    check_ad_backends(
+        r#"
+fn main() effects { Console } {
+  let mut cap: Array[Option[F64]] = []
+  for i in 0..<2 { cap = cap.push(Some(i.to_f64())) }
+  let m: Map[Int, Option[F64]] = Map.from([(1, cap[1])])
+  assert m.get(1) == Some(cap[1])
+  println(2.0.grad(fn(x: F64) { x * [cap[1], Some(1.0)].unique().len().to_f64() }))
+  println(1.0.grad(fn(x: F64) { x * [Some(x), m.get(1).unwrap()].unique().len().to_f64() }))
+}
+"#,
+        b"Ok(1)\nOk(1)\n",
+    );
+}
+
+#[test]
+fn ad_par_map_keeps_indirect_results_on_the_recording_thread() {
+    // Large enough to run in workers outside AD. The stored closure
+    // produces a tracked value that the parallel callback captures.
+    check_ad_backends(
+        r#"
+fn main() effects { Console } {
+  let mut src: Array[Int] = []
+  for i in 0..<4096 { src = src.push(i) }
+  let k = 3.0
+  let fs = [fn(y: F64) { y * y }, fn(y: F64) { k * y * y }]
+  println(2.0.grad(fn(x: F64) {
+    let f = fs[1]
+    let y = f(x)
+    let a = src.par_map(fn(i: Int) { y * i.to_f64() })
+    a[1] + a[4095]
+  }))
+}
+"#,
+        b"Ok(49152)\n",
+    );
+}
+
 #[test]
 fn ad_tape_limit_counts_operations_in_both_layouts() {
     let tmp = tempfile::tempdir().unwrap();

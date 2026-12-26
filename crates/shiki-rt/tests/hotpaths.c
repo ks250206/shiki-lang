@@ -227,6 +227,35 @@ static void nan_keys(Frame *f) {
   }
 }
 
+// A captured immediate and an Option built on a tape can meet in one set.
+static uint64_t option_key(Frame *f, int some, double value) {
+  Slot root = {0}, immediate, boxed, x = ad_real(value);
+  if (some) change(f, &root, number(1), x, 0);
+  assert(get_tree(f, &root, 0, number(1), 32, &immediate) == 1);
+  assert(immediate.kind == (some ? INLINE : TAG));
+  if (some) {
+    x.inner = 42;
+    if (isnan(value)) x.word = INT64_C(0x7ff8000000000042);
+    change(f, &root, number(1), x, 0);
+  }
+  assert(get_tree(f, &root, 0, number(1), 6, &boxed) == 1);
+  assert(boxed.kind == VARIANT && (!some || project(boxed, 0).inner == 42));
+  int64_t cmp;
+  assert(depth(immediate) == depth(boxed));
+  assert(value_compare(f->counts, immediate, boxed, 1, &cmp) && !cmp);
+  assert(value_compare(f->counts, boxed, immediate, 1, &cmp) && !cmp);
+  uint64_t a, b;
+  assert(hash_key(f->counts, immediate, &a) && hash_key(f->counts, boxed, &b) && a == b);
+  // Deep keys may exhaust the budget just before the payload.
+  for (size_t n = 1; n <= 2; ++n) {
+    size_t left = n, right = n;
+    assert(key_hash(immediate, &left) == key_hash(boxed, &right) && left == right);
+  }
+  release(f, &boxed);
+  release(f, &root);
+  return a;
+}
+
 static void flat_tracking(Frame *f) {
   Slot root = {0}, v;
   Slot real = {.kind = FLOAT64}, tracked = {.kind = FLOAT64, .inner = 17, .word = INT64_MIN};
@@ -1332,6 +1361,11 @@ int main(void) {
   flat_owners(root);
   flat_depths(root);
   nan_keys(root);
+  option_key(root, 0, 0.0);
+  option_key(root, 1, 1.0);
+  option_key(root, 1, NAN);
+  uint64_t zero = option_key(root, 1, 0.0);
+  assert(option_key(root, 1, -0.0) != zero);
   flat_tracking(root);
   persistent_maps(root);
   map_collisions(root);

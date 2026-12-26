@@ -447,6 +447,43 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn differentiated_options_compare_nested_values_and_sort_in_both_orders() {
+    use shiki_interpreter::ir::prelude;
+    // Option has no < or cmp method. sorted() uses the total comparator
+    // for a mixture of captured tags/immediates and newly boxed values.
+    let src = r#"
+struct Boxed { items: Array[Option[F64]] }
+fn main() effects { Console } {
+  let cap = Boxed { items: [None, Some(3.0)] }
+  println(3.0.grad(fn(x: F64) {
+    let b = Boxed { items: [None, Some(x)] }
+    let low = Some(x - 1.0)
+    let high = Some(x + 1.0)
+    let a = [high, cap.items[1], cap.items[0], low].sorted()
+    let c = [low, cap.items[0], cap.items[1], high].sorted()
+    if b == cap && cap == b && a == c && a == [None, low, Some(x), high] { x*x } else { x }
+  }))
+}
+"#;
+    let ast = shiki_syntax::load_package_with(
+        src,
+        &[prelude::MODULE.into()],
+        |_, name| (0, name.into()),
+        |_, _, _| Ok(prelude::stage0().into()),
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut expected = vec![];
+    checked.run(&mut expected).unwrap();
+    assert_eq!(expected, b"Ok(6)\n");
+    for config in [OFF, SYNC, OPS, BOTH] {
+        let seen = run(&jit::compile_with_config(&checked, config).unwrap());
+        assert!(seen.error.is_none(), "{:?}", seen.error);
+        assert_eq!(seen.output.as_bytes(), expected);
+    }
+}
+
+#[test]
 fn differentiated_handlers_and_traps_keep_their_call_paths() {
     agree(
         r#"

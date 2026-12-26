@@ -60,8 +60,10 @@ pub(super) fn convention(
     p: &Program<Function>,
     f: &Function,
     plan: &abi::Frame,
+    adapter: bool,
 ) -> Option<DirectCall> {
-    if !plan.rc_elision
+    if adapter
+        || !plan.rc_elision
         || f.lifted.is_some()
         || f.declaration.is_some()
         || f.parallel_leaf()
