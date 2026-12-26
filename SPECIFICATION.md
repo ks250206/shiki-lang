@@ -1103,6 +1103,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0411](specification/0411-dyn-trait-async-methods-core.md) | Core におけるトレイトオブジェクトの非同期メソッド |
 | [ADR 0413](specification/0413-sqlite-connection-pool-and-caches.md) | SQLite 接続と文、行スキーマの再利用 |
 | [ADR 0414](specification/0414-domain-split-provider-wasm.md) | WASI プロバイダーリアクターのサイズ最適化とドメイン分割 |
+| [ADR 0415](specification/0415-native-loop-optimizations.md) | Native ループの参照カウント、割り込み、配列の SSA 化と境界検査 |
 | [ADR 0419](specification/0419-incremental-typecheck-cache-expansion.md) | 増分型検査のモジュール別依存関係と書き換え後の表 |
 | [ADR 0421](specification/0421-shiki-show-symbol-and-impl-lookup.md) | `shiki show` による宣言と実装元の検索 |
 | [ADR 0423](specification/0423-http-serving-overhead-reduction.md) | HTTP サーバーの処理負荷の削減 |
