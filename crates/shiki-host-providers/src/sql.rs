@@ -7,7 +7,10 @@ use crate::{
     rows::Rows,
 };
 use rusqlite::types::{Value as Sql, ValueRef};
-use std::sync::OnceLock;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 static POLICY: OnceLock<SqlPolicy> = OnceLock::new();
 
@@ -18,22 +21,53 @@ fn policy() -> &'static SqlPolicy {
 /// The row type of a query as its call site declares it: a line with the
 /// record's name, then one line per field in the order the program stores
 /// them. A field is `?` when it accepts NULL, a type letter and its name.
-pub struct Schema<'a> {
-    pub name: &'a str,
-    pub fields: Vec<Field<'a>>,
+pub struct Schema {
+    pub name: String,
+    pub fields: Vec<Field>,
     /// Field indices by name: columns are checked and read in this order.
     pub order: Vec<usize>,
 }
 
-pub struct Field<'a> {
+pub struct Field {
     pub nullable: bool,
     /// `i`nt, `f`loat, `b`ool, `s`tring, `c`har, b`y`tes or `t`imestamp.
     pub kind: u8,
-    pub name: &'a str,
+    pub name: String,
 }
 
-impl<'a> Schema<'a> {
-    pub fn parse(text: &'a str) -> Result<Self> {
+#[derive(Default)]
+struct Schemas(VecDeque<(String, Arc<Schema>)>);
+
+impl Schema {
+    pub fn parse(text: &str) -> Result<Arc<Self>> {
+        static CACHE: Mutex<Schemas> = Mutex::new(Schemas(VecDeque::new()));
+        let lookup = |cache: &Schemas| {
+            cache
+                .0
+                .iter()
+                .find(|(key, _)| key == text)
+                .map(|(_, schema)| Arc::clone(schema))
+        };
+        if let Some(schema) = lookup(&CACHE.lock().unwrap()) {
+            return Ok(schema);
+        }
+        // Parse outside the lock. Oversized schemas retain the same diagnostics
+        // and never occupy a slot in the process-wide FIFO.
+        let schema = Arc::new(Self::decode(text)?);
+        if text.len() <= LIMIT {
+            let mut cache = CACHE.lock().unwrap();
+            if let Some(existing) = lookup(&cache) {
+                return Ok(existing);
+            }
+            if cache.0.len() == 64 {
+                cache.0.pop_front();
+            }
+            cache.0.push_back((text.to_owned(), schema.clone()));
+        }
+        Ok(schema)
+    }
+
+    fn decode(text: &str) -> Result<Self> {
         let mut lines = text.lines();
         let name = lines.next().unwrap_or_default();
         let fields = lines
@@ -46,15 +80,15 @@ impl<'a> Schema<'a> {
                 Some(Field {
                     nullable,
                     kind,
-                    name: &rest[1..],
+                    name: rest[1..].to_owned(),
                 })
             })
             .collect::<Option<Vec<_>>>()
             .ok_or("invalid row schema")?;
         let mut order: Vec<_> = (0..fields.len()).collect();
-        order.sort_by_key(|&i| fields[i].name);
+        order.sort_by_key(|&i| fields[i].name.as_str());
         Ok(Self {
-            name,
+            name: name.to_owned(),
             fields,
             order,
         })
@@ -90,7 +124,7 @@ pub fn character(text: &str) -> Option<Cell> {
     }
 }
 
-fn scalar(field: &Field<'_>, value: ValueRef<'_>, rows: &mut Rows) -> Result<Cell> {
+fn scalar(field: &Field, value: ValueRef<'_>, rows: &mut Rows) -> Result<Cell> {
     Ok(match (field.kind, value) {
         (_, ValueRef::Null) if field.nullable => Rows::cell(Cell::NULL, 0, 0.0),
         (b'y', ValueRef::Blob(bytes)) => rows.text(Cell::BYTES, bytes),
@@ -110,7 +144,7 @@ fn scalar(field: &Field<'_>, value: ValueRef<'_>, rows: &mut Rows) -> Result<Cel
 fn read(
     statement: &mut rusqlite::Statement<'_>,
     args: &[Sql],
-    schema: &Schema<'_>,
+    schema: &Schema,
     control: &Control,
 ) -> Result<Reply> {
     let columns = schema.columns(statement.column_names(), |what, _| {
@@ -247,5 +281,69 @@ pub unsafe extern "C" fn shiki_host_v2_sql_policy(json: Text, base: Text, error:
             policy.resolve(base)?;
             POLICY.set(policy).map_err(|_| "policy already set".into())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_owns_names_and_shares_only_exact_successes() {
+        let mut source = String::from("Result\n?svalue\niid");
+        let schema = Schema::parse(&source).unwrap();
+        source.clear();
+        assert_eq!(schema.name, "Result");
+        assert_eq!(schema.fields[0].name, "value");
+        assert!(schema.fields[0].nullable);
+        assert_eq!(schema.order, [1, 0]);
+        let other = std::thread::spawn(|| Schema::parse("Result\n?svalue\niid").unwrap())
+            .join()
+            .unwrap();
+        assert!(Arc::ptr_eq(&schema, &other));
+        assert!(!Arc::ptr_eq(
+            &schema,
+            &Schema::parse("Result\nsvalue\niid").unwrap()
+        ));
+        for bad in ["R\n?", "R\n\n", "R\nxx", "R\n?λ", "R\niok\n!bad"] {
+            for _ in 0..2 {
+                assert_eq!(
+                    Schema::parse(bad).err().unwrap().to_string(),
+                    "invalid row schema"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_query_checks_the_result_budget_on_every_call() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let admin = rusqlite::Connection::open(file.path()).unwrap();
+        admin
+            .execute_batch("CREATE TABLE t(body TEXT); INSERT INTO t VALUES ('small')")
+            .unwrap();
+        let policy: SqlPolicy = serde_json::from_value(serde_json::json!({
+            "database": {"path": file.path(), "transactions": {"read": ["SELECT body FROM t"]}}
+        }))
+        .unwrap();
+        let schema = Schema::parse("Row\nsbody").unwrap();
+        let run = || {
+            policy.run(
+                &Control::default(),
+                "read",
+                false,
+                |_| Ok(vec![vec![]]),
+                |stmt, args, control| read(stmt, args, &schema, control),
+            )
+        };
+        run().unwrap();
+        run().unwrap();
+        admin
+            .execute_batch("INSERT INTO t VALUES (printf('%040000d', 1)), (printf('%040000d', 2))")
+            .unwrap();
+        assert_eq!(
+            run().err().unwrap().to_string(),
+            "SQL result exceeds 64 KiB"
+        );
     }
 }
