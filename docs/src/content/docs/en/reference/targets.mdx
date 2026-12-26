@@ -164,6 +164,8 @@ shiki run main.shiki --target wasip2 --policy policy.json --timeout-ms 5000 -- h
 shiki bench main.shiki --target wasip2 --policy policy.json --iterations 10
 ```
 
+For sustained throughput on WASI Preview 1 and Preview 2, add `-C collector=copying` to `wasmtime run`. In [ADR 0435](https://github.com/ks250206/shiki-lang/blob/main/specification/0435-wasm-cross-target-benchmark-harness.md) (#802), steady calls were about 8× faster on `map` and 5× faster on `db` than with the default `drc` collector. For short commands, measure startup separately. The default started `tak` faster on Preview 1.
+
 An example `policy.json` grants read access to an existing directory relative to the policy file, one environment name and clocks.
 
 ```json

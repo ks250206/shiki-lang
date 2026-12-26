@@ -11,6 +11,7 @@ from unittest.mock import patch
 from candidate import reuse_stage2
 from selfhost_bootstrap import (
     bootstrap,
+    check_core_instances,
     keep_stage2_artifacts,
     keep_stage2_standalone,
     parity,
@@ -22,6 +23,23 @@ from selfhost_determinism import raise_stack_limit
 
 
 class Bootstrap(unittest.TestCase):
+    def test_stage2_core_instance_limits(self):
+        for count in (6999, 7000, 7001, 7500, 7501, 8192, 8193):
+            for reviewed in (False, True):
+                with (self.subTest(count=count, reviewed=reviewed),
+                      patch("sys.stderr", new_callable=io.StringIO) as err):
+                    if count > 8192 or (count > 7500 and not reviewed):
+                        reason = "hard limit exceeded" if count > 8192 else "only after review"
+                        with self.assertRaisesRegex(ValueError, reason):
+                            check_core_instances(count, reviewed)
+                    else:
+                        check_core_instances(count, reviewed)
+                    if count <= 7000:
+                        self.assertEqual(err.getvalue(), "")
+                    else:
+                        self.assertIn("::warning::", err.getvalue())
+                        self.assertIn(f"{count:,}", err.getvalue())
+
     @unittest.skipUnless(os.name == "posix", "POSIX stack limits")
     def test_stack_limit(self):
         import resource
@@ -273,6 +291,7 @@ class Bootstrap(unittest.TestCase):
                 (ns.directory / ns.name).write_bytes(b"native-stage-bin")
                 return {
                     "seconds": 12.34,
+                    "coreInstances": 6521,
                     "toolchain": {"profile": "compiler-bootstrap", "optimization": "default-v1"},
                 }
 
@@ -311,6 +330,7 @@ class Bootstrap(unittest.TestCase):
             ):
                 bootstrap(work, True, report, keep_stage1=None)
 
+            self.assertEqual(report["stages"]["stage2"]["coreInstances"], 6521)
             self.assertEqual(len(cargo_calls), 1)
             self.assertEqual(cargo_calls[0][0], "stage0_unified")
             self.assertEqual(cargo_calls[0][1], stage0_cargo_command(True))

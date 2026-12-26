@@ -348,6 +348,8 @@ shiki build hello.shiki --target wasm -o hello.wasm
 wasmtime run -W gc=y,function-references=y,exceptions=y hello.wasm
 ~~~
 
+WASI でスループットを重視する場合は `wasmtime run` に `-C collector=copying` を追加します。特に起動時間が重要な場合は、実際の処理で既定の `drc` と比較してください。
+
 Wasm への直接出力では JSON・CSV・TOML・YAML の型付きコーデックを生成します。`wasi:http` のハンドラーには `wasip2` を指定します。
 
 `wasm`・`wasip2`・`wasm-gc` では、Stage 2 がビルドのたびに現在のソースを読みます。依存関係を含むグラフがキャッシュに一致すると、コード生成と計算ライブラリの検査を省きます。Preview 2 のコンポーネントは毎回組み立てます。`SHIKI_CACHE_TRACE=1` で再利用の有無を確認できます。`--no-cache` を付けると、キャッシュを読み書きせずに同じバイト列を生成します。保存先は [CLI リファレンス](../../reference/cli/) を参照してください。
