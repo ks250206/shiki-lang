@@ -471,7 +471,7 @@ def classify_bottlenecks(parsed_counts: dict | None, elapsed_ms: float | None = 
                          *, rate_elapsed_ms: float | None = None) -> dict:
     """Estimate wall-time shares using heuristic ns weights, never sampled CPU time."""
     if not parsed_counts:
-        return {"source": "counter_estimate", "primary": ["unmeasured"], "shares": {},
+        return {"source": "counter_estimate", "status": "unmeasured", "primary": ["unmeasured"], "shares": {},
                 "ratesPerMs": {}, "reuseHitRate": None}
     raw = parsed_counts["raw"]
     derived = parsed_counts["derived"]
@@ -509,8 +509,10 @@ def classify_bottlenecks(parsed_counts: dict | None, elapsed_ms: float | None = 
     # on overshoot (e.g. parallel work), but never inflate them to fill idle time.
     estimated_ns = sum(scores.values())
     wall_ns = None
-    if elapsed_ms and math.isfinite(elapsed_ms) and elapsed_ms > 0:
-        wall_ns = max(1, round(elapsed_ms * 1e6))
+    if elapsed_ms and elapsed_ms > 0:
+        ns = elapsed_ms * 1e6
+        if math.isfinite(ns):
+            wall_ns = max(1, round(ns))
     shares = {}
     primary = ["unmeasured"]
     if wall_ns:
@@ -519,12 +521,16 @@ def classify_bottlenecks(parsed_counts: dict | None, elapsed_ms: float | None = 
         shares["unexplained_compute"] = max(0.0, 1.0 - estimated_ns / denominator)
         ranked = sorted(shares, key=shares.get, reverse=True)
         primary = [key for key in ranked if shares[key] >= 0.15][:3]
+    elif estimated_ns:
+        # Retain counter-only rankings (e.g. HTTP) without claiming wall shares.
+        ranked = sorted(scores, key=scores.get, reverse=True)
+        primary = [key for key in ranked if scores[key] >= 0.15 * estimated_ns][:3]
     if derived["leaked_allocs"] != 0:
         primary.append("memory_leak")
 
     rates: dict[str, float] = {}
     # Legacy LangArena throughput rates refer to the internal timed loop.
-    if rate_elapsed_ms is not None:
+    if rate_elapsed_ms is not None or not wall_ns:
         elapsed_ms = rate_elapsed_ms
     if elapsed_ms and math.isfinite(elapsed_ms) and elapsed_ms > 0:
         rates = {
@@ -546,6 +552,7 @@ def classify_bottlenecks(parsed_counts: dict | None, elapsed_ms: float | None = 
     )
     return {
         "source": "counter_estimate",
+        "status": "estimated" if wall_ns else "unmeasured",
         "wallNs": wall_ns,
         "estimatedOverheadNs": estimated_ns,
         "capped": estimated_ns > wall_ns if wall_ns else None,
@@ -2421,6 +2428,11 @@ def _fmt_bytes(val: int | None) -> str:
 
 def render_markdown(report: dict) -> str:
     """Render a clean, sanitized GitHub-Flavored Markdown report."""
+    # The original ABI v4 report predates schemaKind and also used version 2.
+    if report.get("schemaKind") == "v013-abiv4-baseline" or "beforeAbiV4" in (
+        report.get("suites", {}).get("langarena") or {}
+    ):
+        raise ValueError("Incompatible ABI v4 baseline layout. Use bench_v013.render(report).")
     report = sanitize_obj(report)
     prov = report.get("provenance", {})
     settings = report.get("settings", {})
@@ -2710,7 +2722,7 @@ def render_markdown(report: dict) -> str:
             "## Top-10 Slowest Workloads vs Go & Bottleneck Attribution",
             "",
             "Primary categories are **counter estimates**. `unexplained_compute` is the remaining wall time "
-            "(including uncounted work). Without a matching wall sample, shares are unmeasured. "
+            "(including uncounted work). Without a matching wall sample, only estimated costs are ranked. "
             "Hardware measurements are separate (`perfStat`).",
             "",
             "Counter semantics match `crates/shiki-rt/c/memory.c`: `Frame init` (`frame_init_bytes`) is frame slot `memset`, "

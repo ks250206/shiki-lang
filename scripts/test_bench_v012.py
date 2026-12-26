@@ -178,14 +178,30 @@ class TestMathAndParsers(unittest.TestCase):
         attr = bv.classify_bottlenecks(counts, 130.968)
         self.assertEqual(attr["primary"], ["unexplained_compute"])
         self.assertEqual(attr["source"], "counter_estimate")
+        self.assertEqual(attr["status"], "estimated")
         self.assertGreater(attr["shares"]["unexplained_compute"], .999)
         self.assertLess(attr["shares"]["heap_alloc"], .001)
         self.assertFalse(attr["capped"])
         zero = bv.parse_native_counts("native_counts alloc_count=0")
         self.assertEqual(bv.classify_bottlenecks(zero, 10)["shares"]["unexplained_compute"], 1)
-        for invalid in (None, 0, -1, float("nan"), float("inf")):
-            self.assertEqual(bv.classify_bottlenecks(counts, invalid)["shares"], {})
+        for invalid in (None, 0, -1, float("nan"), float("inf"), 1e305):
+            with self.subTest(elapsed_ms=invalid):
+                result = bv.classify_bottlenecks(counts, invalid)
+                self.assertEqual(result["status"], "unmeasured")
+                self.assertIsNone(result["wallNs"])
+                self.assertEqual(result["shares"], {})
+                self.assertEqual(result["ratesPerMs"], {})
         self.assertEqual(bv.classify_bottlenecks(None, 1)["primary"], ["unmeasured"])
+
+    def test_counter_only_ranking_preserves_estimated_cost_order(self):
+        counts = bv.parse_native_counts(
+            "native_counts alloc_count=100 free_count=100 release_count=1000 opcode_count=5"
+        )
+        attr = bv.classify_bottlenecks(counts)
+        self.assertEqual(attr["status"], "unmeasured")
+        self.assertEqual(attr["estimatedOverheadNs"], 10010)
+        self.assertEqual(attr["primary"], ["rc_traffic", "heap_alloc"])
+        self.assertEqual(attr["shares"], {})
 
     def test_runtime_overshoot_preserves_relative_cost(self):
         counts = bv.parse_native_counts(
@@ -240,7 +256,7 @@ class TestMathAndParsers(unittest.TestCase):
     def test_profile_timeout_uses_matched_small_input(self):
         counts = bv.parse_native_counts("native_counts alloc_count=10 free_count=10")
         with tempfile.TemporaryDirectory() as tmp, \
-             patch.object(v13, "perf_record", return_value={"status": "unavailable"}), \
+             patch.object(v13, "perf_record", return_value={"status": "unavailable"}) as perf, \
              patch.object(v13, "arena_run", side_effect=[
                  {"timedOut": True},
                  {"wallNs": 1_200_000},
@@ -250,8 +266,56 @@ class TestMathAndParsers(unittest.TestCase):
                                      Path("instrumented"), "0")
         self.assertEqual(run.call_count, 3)
         self.assertEqual(data["input"], "test.js")
+        self.assertEqual(perf.call_args.args[1].parent.name, "test.js")
+        self.assertEqual(data["perfRecord"]["input"], "test.js")
         self.assertEqual(data["counterEstimate"]["wallNs"], 1_200_000)
         self.assertNotIn("shares", data["perfRecord"])
+
+    def test_perf_skips_known_run_timeout(self):
+        counts = bv.parse_native_counts("native_counts alloc_count=1 free_count=1")
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(v13, "perf_record", return_value={"status": "measured"}) as perf, \
+             patch.object(v13, "arena_run", side_effect=[
+                 {"wallNs": 1_200_000},
+                 {"wallNs": 9_000_000, "counts": counts, "timedOut": False},
+             ]):
+            data = v13.profile_arena(Path(tmp), "Maze::Generator", {"shikiWallMedianNs": None},
+                                     Path("instrumented"), "0")
+        self.assertEqual(perf.call_count, 1)
+        self.assertEqual(perf.call_args.args[1].parent.name, "test.js")
+        self.assertEqual(data["perfRecord"]["input"], "test.js")
+
+    def test_perf_only_timeout_labels_smaller_input(self):
+        counts = bv.parse_native_counts("native_counts alloc_count=1 free_count=1")
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(v13, "perf_record", side_effect=[
+                 {"status": "unavailable", "reason": "timeout"}, {"status": "measured"},
+             ]) as perf, \
+             patch.object(v13, "arena_run", return_value={
+                 "wallNs": 90_000_000, "counts": counts, "timedOut": False,
+             }):
+            data = v13.profile_arena(Path(tmp), "CSV::Parse", {"shikiWallMedianNs": 70_000_000},
+                                     Path("instrumented"), "0")
+        self.assertEqual([c.args[1].parent.name for c in perf.call_args_list], ["run.js", "test.js"])
+        self.assertEqual(data["input"], "run.js")
+        self.assertEqual(data["perfRecord"]["input"], "test.js")
+        self.assertEqual(data["counterEstimate"]["wallNs"], 70_000_000)
+
+    def test_baseline_renderers_and_common_task_comparison(self):
+        old = v13.read(bv.ROOT / "benchmarks/v012/baseline-a.json")
+        self.assertIn("baseline-a", bv.render_markdown(old))
+        path = bv.ROOT / "benchmarks/v013/baseline-abiv4.json"
+        report = v13.read(path)
+        self.assertEqual(report["schemaKind"], v13.SCHEMA_KIND)
+        with self.assertRaisesRegex(ValueError, "bench_v013.render"):
+            bv.render_markdown(report)
+        arena = report["suites"]["langarena"]
+        comparison = v13.compare_v012(arena["inputs"]["run.js"]["tasks"])
+        for key in ("previousCommonRatio", "currentCommonRatio", "previousWallFloor"):
+            self.assertAlmostEqual(comparison[key], arena["comparisonV012"][key])
+        self.assertEqual(comparison["commonCount"], 47)
+        self.assertEqual(set(comparison["newTimeouts"]), {"Etc::NeuralNet", "Etc::CacheSimulation"})
+        self.assertEqual(v13.render(report), path.with_suffix(".md").read_text())
 
     def test_parse_perf_stat(self):
         supported = (

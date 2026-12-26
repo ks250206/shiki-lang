@@ -1,4 +1,5 @@
 {
+  "schemaKind": "v013-abiv4-baseline",
   "schemaVersion": 2,
   "label": "baseline-abiv4",
   "provenance": {
@@ -34,7 +35,11 @@
     "companionSha256": "3319ff7f830016afc33365f7d6a39b7d57c6e2254d680eaa1eb00f40f1ce22f3",
     "buildProfile": "release",
     "perfVersion": "perf version 7.0.14",
-    "perfEventParanoid": "4"
+    "perfEventParanoid": "4",
+    "measurementNotes": {
+      "matmul": "Matmul::Single, T4, T8 and T16 ran sequentially on CPUs 0\u201315 (approximately 02:42:41\u201302:43:07 JST, reconstructed from file timestamps and elapsed times). CSV::Parse counter collection occupied CPU 12 throughout. Compress::HuffDecode occupied CPU 13 until about 02:42:53, partway through Single. This left 1\u20132 of 16 CPUs busy, especially relevant to Matmul::T16.",
+      "diagnostic": "The ABI v3/v4 diagnostic runs shared CPUs 0\u20135 with active LangArena `run.js` tasks. Treat small-input differences as provisional."
+    }
   },
   "settings": {
     "timeoutSeconds": 300,
@@ -585,7 +590,8 @@
           "instrumented": false,
           "cliSha256": "60493fc2ac3240ef3f1c907faebf4306fbcf564689560c7e5498f6063d3931b8",
           "stage2Sha256": "0a1118311402fecc0fc7d586fcc6eb79beccab4c1faeef749cc44a09cf3af27d",
-          "bridgeSha256": "956c3fdf0959a62d4188364e48c88de5ac622937e45ed36e244ea8785689de59"
+          "bridgeSha256": "956c3fdf0959a62d4188364e48c88de5ac622937e45ed36e244ea8785689de59",
+          "gitSha": null
         },
         "tasks": {
           "Maze::Generator": {
@@ -680,6 +686,16 @@
             0.4,
             0.401
           ]
+        }
+      },
+      "comparisonV012": {
+        "commonCount": 47,
+        "previousCommonRatio": 14.868078328957298,
+        "currentCommonRatio": 14.229754922480035,
+        "previousWallFloor": 17.52347162574539,
+        "newTimeouts": {
+          "Etc::NeuralNet": 290.402267628,
+          "Etc::CacheSimulation": 268.062928559
         }
       }
     },
@@ -782,6 +798,7 @@
           "instrumentedWallNs": 135104358,
           "attribution": {
             "source": "counter_estimate",
+            "status": "estimated",
             "wallNs": 130967699,
             "estimatedOverheadNs": 57552.3984375,
             "capped": false,
@@ -931,6 +948,7 @@
           "instrumentedWallNs": 15346957192,
           "attribution": {
             "source": "counter_estimate",
+            "status": "estimated",
             "wallNs": 14079520596,
             "estimatedOverheadNs": 1958520333.7109375,
             "capped": false,
@@ -1053,6 +1071,7 @@
           "instrumentedWallNs": 221631959,
           "attribution": {
             "source": "counter_estimate",
+            "status": "estimated",
             "wallNs": 221574131,
             "estimatedOverheadNs": 18520867.4375,
             "capped": false,
@@ -1175,6 +1194,7 @@
           "instrumentedWallNs": 16767655,
           "attribution": {
             "source": "counter_estimate",
+            "status": "estimated",
             "wallNs": 15684457,
             "estimatedOverheadNs": 4010659.953125,
             "capped": false,
@@ -1297,6 +1317,7 @@
           "instrumentedWallNs": 1450155491,
           "attribution": {
             "source": "counter_estimate",
+            "status": "estimated",
             "wallNs": 1454503819,
             "estimatedOverheadNs": 733353292.9296875,
             "capped": false,
@@ -1420,6 +1441,7 @@
           "instrumentedWallNs": 45087204,
           "attribution": {
             "source": "counter_estimate",
+            "status": "estimated",
             "wallNs": 44534275,
             "estimatedOverheadNs": 31431200.8671875,
             "capped": false,
@@ -1544,6 +1566,7 @@
           "instrumentedWallNs": 67744275,
           "attribution": {
             "source": "counter_estimate",
+            "status": "estimated",
             "wallNs": 66430905,
             "estimatedOverheadNs": 39635725.765625,
             "capped": false,
@@ -1667,6 +1690,7 @@
           "instrumentedWallNs": 309982328,
           "attribution": {
             "source": "counter_estimate",
+            "status": "estimated",
             "wallNs": 270811009,
             "estimatedOverheadNs": 101248997.3984375,
             "capped": false,
@@ -1790,6 +1814,7 @@
           "instrumentedWallNs": 29138200,
           "attribution": {
             "source": "counter_estimate",
+            "status": "estimated",
             "wallNs": 28748236,
             "estimatedOverheadNs": 16249664.140625,
             "capped": false,
@@ -1914,6 +1939,7 @@
           "instrumentedWallNs": 1098301846,
           "attribution": {
             "source": "counter_estimate",
+            "status": "estimated",
             "wallNs": 1071075051,
             "estimatedOverheadNs": 590931258.6640625,
             "capped": false,
@@ -2039,6 +2065,7 @@
           "instrumentedWallNs": 76090893,
           "attribution": {
             "source": "counter_estimate",
+            "status": "estimated",
             "wallNs": 76239642,
             "estimatedOverheadNs": 46203278.484375,
             "capped": false,
@@ -2168,6 +2195,7 @@
         "instrumentedWallNs": 746390674,
         "attribution": {
           "source": "counter_estimate",
+          "status": "estimated",
           "wallNs": 737266113,
           "estimatedOverheadNs": 462407988.5390625,
           "capped": false,
@@ -2260,6 +2288,7 @@
       "instrumentedWallNs": 560568301,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 553097080,
         "estimatedOverheadNs": 150370562.2265625,
         "capped": false,
@@ -2290,7 +2319,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -2353,6 +2383,7 @@
       "instrumentedWallNs": 46413449,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 45720586,
         "estimatedOverheadNs": 52358436.9765625,
         "capped": true,
@@ -2383,7 +2414,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -2446,6 +2478,7 @@
       "instrumentedWallNs": 441765941,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 428199247,
         "estimatedOverheadNs": 178995512.1796875,
         "capped": false,
@@ -2477,7 +2510,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -2540,6 +2574,7 @@
       "instrumentedWallNs": 196076977739,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 184663820401,
         "estimatedOverheadNs": 43750703124.82031,
         "capped": false,
@@ -2571,7 +2606,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -2634,6 +2670,7 @@
       "instrumentedWallNs": 62580071574,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 66132015280,
         "estimatedOverheadNs": 35689195728.41406,
         "capped": false,
@@ -2666,7 +2703,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -2729,6 +2767,7 @@
       "instrumentedWallNs": 227702226214,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 223131026228,
         "estimatedOverheadNs": 144431517070.47656,
         "capped": false,
@@ -2761,7 +2800,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -2824,6 +2864,7 @@
       "instrumentedWallNs": 56875695077,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 59860226300,
         "estimatedOverheadNs": 40261559111.89844,
         "capped": false,
@@ -2856,7 +2897,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -2919,6 +2961,7 @@
       "instrumentedWallNs": 112816284439,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 108553262243,
         "estimatedOverheadNs": 96158285172.50781,
         "capped": false,
@@ -2951,7 +2994,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -3014,6 +3058,7 @@
       "instrumentedWallNs": 59983347432,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 53536302223,
         "estimatedOverheadNs": 19746616769.273438,
         "capped": false,
@@ -3045,7 +3090,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -3108,6 +3154,7 @@
       "instrumentedWallNs": 83717157403,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 97609957007,
         "estimatedOverheadNs": 15680673149.523438,
         "capped": false,
@@ -3138,7 +3185,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -3201,6 +3249,7 @@
       "instrumentedWallNs": 65389569254,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 64798429488,
         "estimatedOverheadNs": 46060727439.78906,
         "capped": false,
@@ -3232,7 +3281,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -3295,6 +3345,7 @@
       "instrumentedWallNs": 52785061538,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 51288097996,
         "estimatedOverheadNs": 34659152839.80469,
         "capped": false,
@@ -3327,7 +3378,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -3390,6 +3442,7 @@
       "instrumentedWallNs": 149588576234,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 130592707663,
         "estimatedOverheadNs": 94372207210.19531,
         "capped": false,
@@ -3422,7 +3475,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -3485,6 +3539,7 @@
       "instrumentedWallNs": 43246113674,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 41246582011,
         "estimatedOverheadNs": 28378525662.679688,
         "capped": false,
@@ -3517,7 +3572,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     },
     {
@@ -3580,6 +3636,7 @@
       "instrumentedWallNs": 49506896483,
       "counterEstimate": {
         "source": "counter_estimate",
+        "status": "estimated",
         "wallNs": 52549178415,
         "estimatedOverheadNs": 31560223237.835938,
         "capped": false,
@@ -3611,7 +3668,8 @@
         "status": "unavailable",
         "phase": "record",
         "reason": "cycles:u access denied",
-        "exitCode": 255
+        "exitCode": 255,
+        "input": "run.js"
       }
     }
   ]

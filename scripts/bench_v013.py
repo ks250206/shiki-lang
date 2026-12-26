@@ -14,6 +14,7 @@ import bench_v012 as b
 WATCH = ("Maze::Generator", "Etc::CacheSimulation", "Etc::NeuralNet",
          "Etc::TextRaytracer", "CLBG::Nbody", "Binarytrees::Arena")
 TIMEOUT = 300
+SCHEMA_KIND = "v013-abiv4-baseline"
 
 
 def configs(input_name):
@@ -182,12 +183,31 @@ def arena_summary(rows):
                 geomeanRatioVsGo=b.geometric_mean(ratios), tasks=rows)
 
 
+def compare_v012(rows):
+    """Use the same completed tasks and the same wall-time censoring rule on both hosts."""
+    previous = read(b.ROOT / "benchmarks/v012/baseline-a.json")
+    old = previous["suites"]["langarena"]["inputs"]["run.js"]["tasks"]
+    if old.keys() != rows.keys():
+        raise ValueError("LangArena task sets differ from baseline A")
+    common = [n for n in rows if not rows[n]["timedOut"] and not old[n]["timedOut"]]
+    return dict(
+        commonCount=len(common),
+        previousCommonRatio=b.geometric_mean([old[n]["ratioVsGo"] for n in common]),
+        currentCommonRatio=b.geometric_mean([rows[n]["ratioVsGo"] for n in common]),
+        previousWallFloor=arena_summary(old)["allTaskWallGeomeanFloorVsGo"],
+        newTimeouts={n: old[n]["shikiWallMedianNs"] / 1e9 for n in rows
+                     if rows[n]["timedOut"] and not old[n]["timedOut"]},
+    )
+
+
 def load_suites(work, reference):
     names = configs("run.js")
     rows = {n: read(work / "arena/run.js" / n.replace("::", "_") / "result.json") for n in names}
     baseline = {n: read(work / "v3/run.js" / n.replace("::", "_") / "result.json") for n in WATCH}
+    old_build = read(work / "v3/meta.json")
+    old_build.setdefault("gitSha", None)
     la = dict(build=read(work / "arena/meta.json"), inputs={"run.js": arena_summary(rows)},
-              beforeAbiV4=dict(build=read(work / "v3/meta.json"), tasks=baseline))
+              beforeAbiV4=dict(build=old_build, tasks=baseline), comparisonV012=compare_v012(rows))
     ext = work / "external"
     b.verify_pinned_checkout(reference, b.EXTERNAL_PINNED_SHA)
     programs = {p.name: read(ext / f"{p.slug}.json") for p in b._load_external_module(reference).BENCHMARKS}
@@ -204,7 +224,6 @@ def load_suites(work, reference):
 def profile_arena(work, name, row, instrumented, cpu):
     exe = work / "core/app"
     folder = task_dir(work, name, "run.js")
-    sample = perf_record([str(exe), "--policy", "policy.json", "--", "task.json"], folder)
     wall = row["shikiWallMedianNs"]
     run = None
     if wall:
@@ -217,6 +236,14 @@ def profile_arena(work, name, row, instrumented, cpu):
         run = arena_run(instrumented, folder, name, cpu, counts=True)
     if not wall or run["timedOut"]:
         raise RuntimeError(f"no matched attribution sample for {name}")
+    # Profile the same input as the counters, skipping known full-size timeouts.
+    cmd = [str(exe), "--policy", "policy.json", "--", "task.json"]
+    perf_folder = folder
+    sample = perf_record(cmd, perf_folder)
+    if sample.get("reason") == "timeout" and folder.parent.name == "run.js":
+        perf_folder = task_dir(work, name, "test.js")
+        sample = perf_record(cmd, perf_folder)
+    sample["input"] = perf_folder.parent.name
     return dict(input=folder.parent.name, counts=run["counts"], instrumentedWallNs=run["wallNs"],
                 counterEstimate=b.classify_bottlenecks(run["counts"], wall / 1e6), perfRecord=sample)
 
@@ -290,7 +317,8 @@ def assemble(work, cli, stage2, reference, external):
                 perfEventParanoid=b._cmd_first_line(["cat", "/proc/sys/kernel/perf_event_paranoid"]))
     settings = dict(timeoutSeconds=TIMEOUT, langarenaIterations=1, langarenaWorkers=len(WATCH),
                     externalCpus="12-15", perfEvent="cycles:u", perfChildren=False)
-    return b.sanitize_obj(dict(schemaVersion=b.SCHEMA_VERSION, label="baseline-abiv4", provenance=prov,
+    return b.sanitize_obj(dict(schemaKind=SCHEMA_KIND, schemaVersion=b.SCHEMA_VERSION,
+                               label="baseline-abiv4", provenance=prov,
                                settings=settings, suites=suites, topSlowestVsGo=profiles))
 
 
@@ -340,8 +368,13 @@ def render(report):
               "Only completed pairs enter the internal-time geometric mean.", "",
               f"Across all 50 tasks, the **process wall time** geometric mean has a lower bound of "
               f"approximately {run['allTaskWallGeomeanFloorVsGo']:.2f}× Go. This uses 300 s for each "
-              "timeout and includes warmup and startup for both languages.", "",
-              "| Task | ABI v3 s (subset) | ABI v4 s | Go s | v4 / Go | v4 peak MiB |",
+              "timeout and includes warmup and startup for both languages.", ""]
+    notes = prov.get("measurementNotes", {})
+    if "matmul" in notes:
+        lines += [notes["matmul"], ""]
+    if not la["beforeAbiV4"]["build"].get("gitSha"):
+        lines += ["The ABI v3 column uses a pre-existing compiler binary whose build commit was unrecorded.", ""]
+    lines += ["| Task | ABI v3 s (subset) | ABI v4 s | Go s | v4 / Go | v4 peak MiB |",
               "| --- | ---: | ---: | ---: | ---: | ---: |"]
 
     def seconds(row):
@@ -356,10 +389,26 @@ def render(report):
         rss = f"{peak/2**20:.1f}" if peak else "—"
         lines.append(f"| {name} | {seconds(before_row)} | {seconds(row)} | {row['goSeconds']:.3f} "
                      f"| {ratio} | {rss} |")
+    if comparison := la.get("comparisonV012"):
+        lines += ["", "### Comparison with [v0.12 baseline A](../v012/baseline-a.md)", "",
+                  f"Across the {comparison['commonCount']} tasks completed in both runs, the internal-time "
+                  f"geometric mean changed from {comparison['previousCommonRatio']:.2f}× to "
+                  f"{comparison['currentCommonRatio']:.2f}× Go. The all-50 process wall-time lower bound "
+                  f"changed from {comparison['previousWallFloor']:.2f}× to "
+                  f"{run['allTaskWallGeomeanFloorVsGo']:.2f}× Go.", ""]
+        for name, previous_wall in comparison["newTimeouts"].items():
+            previous_abi = la["beforeAbiV4"]["tasks"].get(name)
+            versions = "both ABI v3 and ABI v4" if previous_abi and previous_abi["timedOut"] else "ABI v4"
+            lines.append(f"- `{name}` completed in {previous_wall:.3f} s on the Ryzen 7 8745H in v0.12 "
+                         f"but hit the 300 s process limit under {versions} on this host.")
+        lines += ["", "Baseline A ran unpinned. This run used six workers pinned to CPU pairs on a different host. "
+                  "The comparison cannot isolate the effect of the ABI."]
     if la["timeoutTestJsSeconds"]:
         lines += ["", "### Timed-out cases on smaller inputs", "",
-                  "Diagnostic `test.js` medians of three internal times. Excluded from all ratios above.", "",
-                  "| Task | ABI v3 s | ABI v4 s |", "| --- | ---: | ---: |"]
+                  "Diagnostic `test.js` medians of three internal times. Excluded from all ratios above.", ""]
+        if "diagnostic" in notes:
+            lines += [notes["diagnostic"], ""]
+        lines += ["| Task | ABI v3 s | ABI v4 s |", "| --- | ---: | ---: |"]
         for name, samples in la["timeoutTestJsSeconds"].items():
             lines.append(f"| {name} | {statistics.median(samples['v3']):.3f} "
                          f"| {statistics.median(samples['v4']):.3f} |")
@@ -383,12 +432,12 @@ def render(report):
     if len(reasons) == 1 and None not in reasons:
         lines.append(f"All {len(profiles)} profiles unavailable ({reasons.pop()}). No hot symbols measured.")
         return "\n".join(lines) + "\n"
-    lines += ["| Workload | Top symbols (self %) or reason unavailable |", "| --- | --- |"]
+    lines += ["| Workload | Perf input | Top symbols (self %) or reason unavailable |", "| --- | --- | --- |"]
     for p in profiles:
         perf = p["perfRecord"]
         value = perf.get("reason") or ", ".join(f"{s['symbol']} ({s['selfPercent']:.2f}%)"
                                                for s in perf["symbols"])
-        lines.append(f"| {p['workload']} | {value.replace('|', '&#124;')} |")
+        lines.append(f"| {p['workload']} | {perf.get('input', p['input'])} | {value.replace('|', '&#124;')} |")
     return "\n".join(lines) + "\n"
 
 

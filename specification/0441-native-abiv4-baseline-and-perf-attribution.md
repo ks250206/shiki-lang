@@ -31,6 +31,8 @@ malloc から除き、calloc と realloc の要求量を加える。各推定値
 `推定値 / max(E, W)`、`unexplained_compute` は `max(0, 1 − E/W)`。
 E が W を超えたときだけ比例縮小し、`capped` と縮小前の E を保存する。
 カウンターが欠ける場合や W が正の有限値でない場合は比率を出さない。
+W が得られなくてもカウンターがあれば、`status` を `unmeasured` とし、
+推定 ns に基づく主な項目の順位を残す。
 残差は計算、起動、待機、計数対象外の処理、単価の誤差を含む。
 
 `wasm_micro` は実測 130.968 ms、確保 18 回。ヒープの推定は 0.043%、
@@ -53,7 +55,12 @@ E が W を超えたときだけ比例縮小し、`capped` と縮小前の E を
   各回の composite の中央値と、個別カーネルの中央値の平均は一致するとは限らない。
   計装によって反復数も変わり得るため、SciMark のカウンターは参考値とする。
 - LangArena は CPU 0–11 を 2 コアずつ 6 組に分け、各組で Shiki と Go を順に実行。
-  Matmul は最後に CPU 0–15 で 1 件ずつ実行した。組み込みの予熱後に各 1 回、
+  Matmul::Single、T4、T8、T16 は最後に CPU 0–15 で 1 件ずつ実行した。
+  結果ファイルの時刻と経過時間から復元した計測区間は 02:42:41–02:43:07 頃（JST）。
+  CPU 12 の CSV::Parse の計数は全区間、CPU 13 の Compress::HuffDecode の計数は
+  Single の途中（02:42:53 頃）まで重なった。16 コア中 1–2 コアが使用中で、
+  特に T16 の並列効率の解釈には注意を要する。以下の再現手順では計数を後に分ける。
+  組み込みの予熱後に各 1 回、
   内部時間とチェックサムを記録。プロセスの制限は予熱込みで 300 秒。
   完了分だけの内部時間比と、打ち切りを 300 秒とした両言語の全プロセス時間比の
   下限を併記する。別タスクや他のビルドも動く共有ホストであり、小差は再確認が必要。
@@ -65,6 +72,7 @@ E が W を超えたときだけ比例縮小し、`capped` と縮小前の E を
 いずれも対応するブリッジを隣に置く。CPU 番号はこのホストの配置を前提とする。
 
 ```sh
+ulimit -s 65536
 export CARGO_BUILD_JOBS=8 RAYON_NUM_THREADS=4 SHIKI_DATA_THREADS=4
 cargo build --locked --release -p shiki-cli -p shiki-providers -p shiki-host-providers
 python3 -B scripts/bench_v013.py before --work "$W" --cli "$OLD_CLI" --stage2 "$OLD_STAGE2"
@@ -90,9 +98,19 @@ TextRaytracer が 115.889 → 90.253 秒、Binarytrees::Arena が 34.935 → 12.
 最後のケースではピーク RSS も 580.4 → 53.2 MiB に減った。
 
 NeuralNet、CacheSimulation、Maze::Generator は両版とも 300 秒で打ち切った。
-別の診断として `test.js` を各 3 回実行すると、中央値は順に
+[v0.12 baseline A](../benchmarks/v012/baseline-a.md) で打ち切られたのは
+Maze::Generator のみで、NeuralNet と CacheSimulation は Ryzen 7 8745H で
+それぞれ 290.402 秒、268.063 秒（予熱込みのプロセス経過時間）で完了した。
+両計測で完了した **共通 47 件** の内部時間の対 Go 幾何平均は v0.12 の
+**14.87 倍** から今回の **14.23 倍** に、全 50 件のプロセス時間比の下限は
+**17.52 倍** から **17.45 倍** になった。旧計測は CPU 固定なしで逐次実行、
+今回は Ryzen 9 9955HX で 6 組を並行実行しており、差を ABI 変更だけに帰属できない。
+
+別の診断として `test.js` を各 3 回実行すると、NeuralNet、CacheSimulation、
+Maze::Generator の中央値は ABI 3 → 4 の順に
 0.320 → 0.401 秒、0.036 → 0.041 秒、0.443 → 0.437 秒だった。
-小入力の NeuralNet と CacheSimulation の減速は再調査する。
+この ABI 3 / 4 比較も CPU 0–5 で進行中の LangArena `run.js` と重なった。
+小入力の NeuralNet と CacheSimulation の減速は単独実行で再確認を要する。
 本入力での 3 件の改善有無は未確定である。
 
 ### 上位 15 件の裏付け
@@ -102,7 +120,9 @@ NeuralNet、CacheSimulation、Maze::Generator は両版とも 300 秒で打ち�
 `kernel.perf_event_paranoid=4` の環境で全件 `perf record -e cycles:u` が
 `Failure to open event 'cycles:u'`（終了 255）となった。設定は変更していない。
 実測シンボルは 0 件。権限がある場合は `perf report --stdio --no-children`
-で上位 5 シンボルを記録する。
+で上位 5 シンボルを記録する。今回の記録試行は全件 `run.js`。
+以降は計数に使えた入力を選び、perf 自体の時間切れでも `test.js` に切り替え、
+実際の入力を `perfRecord.input` に残す。
 
 代わりに 12 件で `run.js`、打ち切り 3 件で `test.js` のプロセス全体を計数した。
 小入力では分母も同じ小入力で取り直した。一部の長い計数は外部計測終了後に

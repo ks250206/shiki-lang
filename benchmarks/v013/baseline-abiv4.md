@@ -42,6 +42,10 @@ Reference `d16f6f6902c7`. One checksum-verified internal time per completed task
 
 Across all 50 tasks, the **process wall time** geometric mean has a lower bound of approximately 17.45× Go. This uses 300 s for each timeout and includes warmup and startup for both languages.
 
+Matmul::Single, T4, T8 and T16 ran sequentially on CPUs 0–15 (approximately 02:42:41–02:43:07 JST, reconstructed from file timestamps and elapsed times). CSV::Parse counter collection occupied CPU 12 throughout. Compress::HuffDecode occupied CPU 13 until about 02:42:53, partway through Single. This left 1–2 of 16 CPUs busy, especially relevant to Matmul::T16.
+
+The ABI v3 column uses a pre-existing compiler binary whose build commit was unrecorded.
+
 | Task | ABI v3 s (subset) | ABI v4 s | Go s | v4 / Go | v4 peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Binarytrees::Obj | — | 23.963 | 1.051 | 22.80× | 452.9 |
@@ -95,9 +99,20 @@ Across all 50 tasks, the **process wall time** geometric mean has a lower bound 
 | Distance::Jaro | — | 3.876 | 0.862 | 4.50× | 6.1 |
 | Distance::NGram | — | 5.746 | 0.451 | 12.74× | 6.3 |
 
+### Comparison with [v0.12 baseline A](../v012/baseline-a.md)
+
+Across the 47 tasks completed in both runs, the internal-time geometric mean changed from 14.87× to 14.23× Go. The all-50 process wall-time lower bound changed from 17.52× to 17.45× Go.
+
+- `Etc::NeuralNet` completed in 290.402 s on the Ryzen 7 8745H in v0.12 but hit the 300 s process limit under both ABI v3 and ABI v4 on this host.
+- `Etc::CacheSimulation` completed in 268.063 s on the Ryzen 7 8745H in v0.12 but hit the 300 s process limit under both ABI v3 and ABI v4 on this host.
+
+Baseline A ran unpinned. This run used six workers pinned to CPU pairs on a different host. The comparison cannot isolate the effect of the ABI.
+
 ### Timed-out cases on smaller inputs
 
 Diagnostic `test.js` medians of three internal times. Excluded from all ratios above.
+
+The ABI v3/v4 diagnostic runs shared CPUs 0–5 with active LangArena `run.js` tasks. Treat small-input differences as provisional.
 
 | Task | ABI v3 s | ABI v4 s |
 | --- | ---: | ---: |
