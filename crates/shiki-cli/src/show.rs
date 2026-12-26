@@ -85,10 +85,15 @@ pub fn command(args: &[String]) -> ExitCode {
 struct Scope {
     request: AnalysisRequest,
     packages: BTreeMap<String, String>,
+    transitive: BTreeMap<String, String>,
     root: String,
 }
 
 fn standard(name: &str) -> Option<String> {
+    // ADR 0363 reserves the modules below std.plot.export for its renderer.
+    if name.starts_with("std.plot.export.") {
+        return None;
+    }
     let mut text = shiki_interpreter::standard_module(name)?.to_owned();
     if let Some(extra) = shiki_interpreter::standard_extension(name) {
         text.push_str(extra);
@@ -109,11 +114,9 @@ fn private(name: &str) -> Error {
 
 fn snapshot(name: &str) -> Result<Scope> {
     let mut packages = BTreeMap::new();
+    let mut transitive = BTreeMap::new();
     let mut root = String::new();
     let modules = if name.starts_with("std.") {
-        if name.starts_with("std.plot.export.") {
-            return Err(private(name));
-        }
         let module = name
             .match_indices('.')
             .rev()
@@ -121,7 +124,7 @@ fn snapshot(name: &str) -> Result<Scope> {
             .find(|m| shiki_interpreter::standard_module(m).is_some())
             .ok_or_else(|| unresolved(name))?;
         let mut project = Project::file(module);
-        let source = standard(module).unwrap();
+        let source = standard(module).ok_or_else(|| private(name))?;
         let checked = shiki_compiler::compiler_host::native_source(module)
             .map_or_else(|| source.clone(), str::to_owned);
         project.source = Some(source);
@@ -206,7 +209,13 @@ fn snapshot(name: &str) -> Result<Scope> {
                 let path = match id.parse::<usize>().ok().and_then(|i| aliases.get(&i)) {
                     Some(alias) if local == "lib" => alias.to_string(),
                     Some(alias) => format!("{alias}.{local}"),
-                    None => format!("#{id}.{local}"),
+                    None => {
+                        // Keep distinct resolver keys even for dependencies
+                        // that use the same alias in different packages.
+                        let key = format!("#{id}.{local}");
+                        transitive.insert(key.clone(), project.user_names(&key));
+                        key
+                    }
                 };
                 m.key = format!("{path}\0{tag}");
             }
@@ -226,6 +235,7 @@ fn snapshot(name: &str) -> Result<Scope> {
             modules,
         },
         packages,
+        transitive,
         root,
     })
 }
@@ -253,18 +263,27 @@ impl Scope {
     fn package(&self, module: &str) -> Option<&str> {
         if module.starts_with("std.") {
             Some("std")
-        } else if module == "prelude" {
-            Some("prelude")
         } else {
             self.packages.get(module).map(String::as_str)
         }
     }
 
-    fn impl_location(&self, imp: &LookupImpl) -> Result<Value> {
+    fn display_name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        if let Some((module, item)) = name.rsplit_once('.')
+            && let Some(alias) = self.transitive.get(module)
+        {
+            return format!("{alias}.{item}").into();
+        }
+        name.into()
+    }
+
+    fn impl_location(&self, imp: &LookupImpl) -> Result<Option<Value>> {
         let mut at = imp.span;
         let input = self.source(at)?;
         if imp.module.starts_with("std.") {
-            let canonical = standard(&imp.module).ok_or_else(|| private(&imp.module))?;
+            let Some(canonical) = standard(&imp.module) else {
+                return Ok(None);
+            };
             if input.source != canonical {
                 // Provider imports and substitutions shift byte offsets. Match
                 // the original declaration by its target and interface.
@@ -276,53 +295,70 @@ impl Scope {
                         && i.derived == (imp.origin == "builtin-derive"))
                         .then_some(interface.span)
                 });
-                let span = spans
-                    .next()
-                    .filter(|_| spans.next().is_none())
-                    .ok_or_else(|| {
-                        Error::new(
-                            "analysis",
-                            "cannot map standard implementation to its source",
-                        )
-                    })?;
+                let Some(span) = spans.next() else {
+                    return Ok(None);
+                };
+                if spans.next().is_some() {
+                    return Err(Error::new(
+                        "analysis",
+                        "ambiguous standard implementation span",
+                    ));
+                }
                 at.start = span.start;
                 at.end = span.end;
             }
-            return location(&imp.module, &canonical, at);
+            return location(&imp.module, &canonical, at).map(Some);
         }
-        location(&input.path, &input.source, at)
+        location(&input.path, &input.source, at).map(Some)
     }
 
-    fn item_location(&self, item: &mut LookupItem) -> Result<Value> {
+    fn item_location(&self, item: &mut LookupItem) -> Result<Option<Value>> {
         let Some(mut at) = item.span else {
             if item.module == "prelude" {
-                return Ok(Value::Null);
+                return Ok(Some(Value::Null));
             }
             return Err(Error::new("analysis", "missing declaration span"));
         };
         let input = self.source(at)?;
         if item.module.starts_with("std.") {
-            let canonical = standard(&item.module).ok_or_else(|| private(&item.name))?;
+            let Some(canonical) = standard(&item.module) else {
+                return Ok(None);
+            };
             if input.source != canonical {
-                let (span, sig, doc) = development::canonical_std_item(
+                let Some((span, sig, doc)) = development::canonical_std_item(
                     &canonical,
                     &item.name,
                     item.return_type.is_some(),
-                )
-                .ok_or_else(|| private(&item.name))?;
+                ) else {
+                    return Ok(None);
+                };
                 at.start = span.start;
                 at.end = span.end;
                 item.signature = sig;
                 item.documentation = doc;
             }
-            return location(&item.module, &canonical, at);
+            return location(&item.module, &canonical, at).map(Some);
         }
-        location(&input.path, &input.source, at)
+        location(&input.path, &input.source, at).map(Some)
+    }
+}
+
+// Like doc's merge_std_bytes_octets_docs, prefer the checked structs to
+// the provider aliases. No other declaration in std.octets is public API.
+fn byte_type(name: &str) -> bool {
+    matches!(name, "Bytes" | "ByteBuf")
+}
+
+fn public_type(name: &str) -> &str {
+    match name {
+        "std.octets.Bytes" => "std.bytes.Bytes",
+        "std.octets.ByteBuf" => "std.bytes.ByteBuf",
+        _ => name,
     }
 }
 
 fn lookup(query: &str, include_impls: bool) -> Result<Value> {
-    let scope = snapshot(query)?;
+    let scope = snapshot(query.strip_prefix('<').unwrap_or(query))?;
     let wanted = query.rsplit('.').next().unwrap();
     let index = stage2_query::query_lookup(&scope.request, wanted).map_err(|e| {
         let code = match &e {
@@ -334,8 +370,18 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
     let mut matches = Vec::new();
     let mut hidden = false;
     for mut item in index.items {
+        if item.module == "std.bytes" && item.kind == "type" && byte_type(&item.name) {
+            continue;
+        }
+        if item.module == "std.octets" && byte_type(item.name.split('.').next().unwrap()) {
+            item.module = "std.bytes".into();
+        }
         let builtin = item.module == "prelude" && item.span.is_none();
         let qualified = format!("{}.{}", item.module, item.name);
+        let trait_method = item.impl_trait.as_ref().and_then(|interface| {
+            let (owner, method) = qualified.rsplit_once('.')?;
+            Some(format!("<{owner} as {interface}>.{method}"))
+        });
         let specialized = item
             .receiver
             .as_ref()
@@ -343,10 +389,12 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
         let forwarded = builtin && query == "Array.map" && item.name == "Iterator.map";
         let exported = index.reexports.iter().any(|(alias, origin)| {
             query.strip_prefix(alias).is_some_and(|rest| {
-                qualified == format!("{origin}{rest}") && (rest.is_empty() || rest.starts_with('.'))
+                qualified == format!("{}{rest}", public_type(origin))
+                    && (rest.is_empty() || rest.starts_with('.'))
             })
         });
         if query != qualified
+            && trait_method.as_deref() != Some(query)
             && query != item.name
             && query != wanted
             && !specialized
@@ -356,18 +404,21 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
         {
             continue;
         }
-        if scope.package(&item.module).is_none()
-            || item.module.starts_with("std.plot.export.")
-            || item.visibility != "public"
-                && !(item.visibility == "package"
-                    && scope.packages.contains_key(&item.module)
-                    && item.span.is_some_and(|at| {
-                        scope
-                            .request
-                            .modules
-                            .get(at.file)
-                            .is_some_and(|input| !input.key.contains('\0'))
-                    }))
+        // Discard provider helpers before either counting candidates or
+        // recording a visibility conflict with a package declaration.
+        let Some(loc) = scope.item_location(&mut item)? else {
+            hidden |= query == qualified;
+            continue;
+        };
+        let package_visible = item.visibility == "package"
+            && scope.packages.contains_key(&item.module)
+            && item.span.is_some_and(|at| {
+                scope
+                    .source(at)
+                    .is_ok_and(|input| !input.key.contains('\0'))
+            });
+        if (!builtin && scope.package(&item.module).is_none())
+            || (item.visibility != "public" && !package_visible)
         {
             hidden = true;
             continue;
@@ -379,7 +430,7 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
             )
             .into();
         }
-        matches.push((qualified, item));
+        matches.push((trait_method.unwrap_or(qualified), item, loc));
     }
     if matches.is_empty() {
         return Err(if hidden {
@@ -388,10 +439,10 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
             unresolved(query)
         });
     }
-    if matches.len() != 1 {
+    if matches.len() != 1 || hidden {
         let mut candidates: Vec<_> = matches
             .into_iter()
-            .map(|(name, item)| match item.receiver {
+            .map(|(name, item, _)| match item.receiver {
                 Some(receiver) => format!("prelude.{receiver}.{wanted}"),
                 None => name,
             })
@@ -399,43 +450,60 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
         candidates.sort();
         return Err(Error {
             code: "ambiguous".into(),
-            message: format!("'{query}' is ambiguous. Qualify the name"),
+            message: if hidden {
+                format!("'{query}' also matches an inaccessible declaration. Qualify the name")
+            } else {
+                format!("'{query}' is ambiguous. Qualify the name")
+            },
             candidates,
         });
     }
-    let (qualified, mut item) = matches.pop().unwrap();
+    let (qualified, item, loc) = matches.pop().unwrap();
     if include_impls && item.return_type.is_some() {
         return Err(Error::new(
             "invalidTarget",
             "--impls requires a type or trait",
         ));
     }
-    let loc = scope.item_location(&mut item)?;
     let mut symbol = serde_json::to_value(&item).unwrap();
-    symbol.as_object_mut().unwrap().remove("span");
+    for key in ["span", "aliasTarget", "implTrait"] {
+        symbol.as_object_mut().unwrap().remove(key);
+    }
     symbol["qualifiedName"] = json!(qualified);
-    symbol["package"] = json!(scope.package(&item.module));
+    symbol["package"] = if item.span.is_none() {
+        json!("prelude")
+    } else {
+        json!(scope.package(&item.module))
+    };
     symbol["location"] = loc;
     let mut impls = Vec::new();
     if include_impls {
-        let key = if item.span.is_none() {
-            &item.name
-        } else {
-            &qualified
+        let key = match &item.alias_target {
+            Some(target) => public_type(target),
+            None if item.span.is_none() => &item.name,
+            None => &qualified,
         };
-        for imp in index.impls {
+        for mut imp in index.impls {
+            if imp.module == "std.octets" && public_type(&imp.target) != imp.target {
+                imp.module = "std.bytes".into();
+            }
             let target = if item.kind == "trait" {
                 &imp.interface
             } else {
                 &imp.target
             };
-            if target != key || scope.package(&imp.module).is_none() {
+            if public_type(target) != key || scope.package(&imp.module).is_none() {
                 continue;
             }
+            let Some(location) = scope.impl_location(&imp)? else {
+                continue;
+            };
             let mut value = serde_json::to_value(&imp).unwrap();
+            value["trait"] = json!(scope.display_name(public_type(&imp.interface)));
+            value["target"] = json!(scope.display_name(public_type(&imp.target)));
             value.as_object_mut().unwrap().remove("span");
             value["package"] = json!(scope.package(&imp.module));
-            value["location"] = scope.impl_location(&imp)?;
+            value["location"] = location;
             impls.push(value);
         }
     }

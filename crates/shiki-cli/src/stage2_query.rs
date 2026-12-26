@@ -285,6 +285,10 @@ pub struct LookupParameter {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LookupItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impl_trait: Option<String>,
     pub module: String,
     pub name: String,
     pub kind: String,

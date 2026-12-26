@@ -274,7 +274,7 @@ fn ambiguous_private_missing_and_invalid_queries_fail_closed() {
         "Sample.hidden",
         "dep.secret",
         "dep.internal",
-        "std.plot.export.private",
+        "std.plot.export.bitmap.rasterize",
     ] {
         assert_eq!(c.json(&[name], 1)["error"]["code"], "private", "{name}");
         assert!(c.text(&[name], 1).contains("private"));
@@ -346,4 +346,206 @@ fn help_and_forced_stage_zero() {
         serde_json::from_slice::<Value>(&err.stdout).unwrap()["error"]["code"],
         "SHK-B002"
     );
+}
+
+#[test]
+fn private_matches_prevent_implicit_dependency_selection() {
+    let Some(c) = Case::new() else { return };
+    let root = c.dir.path();
+    write_pkg(root, "app", "\n[dependencies]\ndep = { path = \"dep\" }\n");
+    write_pkg(&root.join("dep"), "dep", "");
+    fs::write(root.join("dep/src/lib.shiki"), "module lib\n").unwrap();
+    for (path, access) in [("src/main.shiki", ""), ("dep/src/api.shiki", "pub ")] {
+        fs::write(root.join(path), format!(
+            "{access}fn secret() -> Int {{ 3 }}\npub struct T {{}}\nimpl T {{ {access}fn f(self) -> Int {{ 1 }} }}\n"
+        )).unwrap();
+    }
+    for short in ["secret", "T.f"] {
+        let qualified = format!("dep.api.{short}");
+        let response = c.json(&[short], 1);
+        assert_eq!(response["error"]["code"], "ambiguous");
+        assert_eq!(response["error"]["candidates"], json!([qualified]));
+        let message = c.text(&[short], 1);
+        assert!(message.contains("inaccessible") && message.contains(&qualified));
+        assert_eq!(c.json(&[&qualified], 0)["symbol"]["package"], "dep");
+    }
+}
+
+#[test]
+fn canonical_byte_types_and_provider_filtering() {
+    let Some(c) = Case::new() else { return };
+    write_pkg(c.dir.path(), "app", "");
+    fs::write(
+        c.dir.path().join("src/main.shiki"),
+        r#"import std.bytes
+import std.time
+import std.csv
+pub fn text() -> Int { 1 }
+pub fn native_record_at_bytes() -> Int { 2 }
+"#,
+    )
+    .unwrap();
+    for name in ["Bytes", "ByteBuf"] {
+        let result = c.json(&[name], 0);
+        assert_eq!(
+            result["symbol"]["qualifiedName"],
+            format!("std.bytes.{name}")
+        );
+        assert_eq!(result["symbol"]["kind"], "struct");
+        assert_eq!(result["symbol"]["location"]["path"], "std.bytes");
+        assert!(
+            c.text(&[&format!("std.bytes.{name}.len")], 0)
+                .contains("fn len(")
+        );
+    }
+    for name in ["text", "native_record_at_bytes"] {
+        assert_eq!(c.json(&[name], 0)["symbol"]["module"], "main");
+    }
+    let eq = c.json(&["Eq", "--impls"], 0);
+    for private in ["std.octets", "std.wire", "std.science"] {
+        assert!(!eq.to_string().contains(private));
+    }
+    assert!(
+        eq["impls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["target"] == "std.bytes.Bytes")
+    );
+    let bytes = c.json(&["std.bytes.Bytes", "--impls"], 0);
+    assert_eq!(bytes["symbol"]["kind"], "struct");
+    assert!(!bytes.to_string().contains("octets"));
+    for interface in ["Eq", "Ord", "Index", "IntoIterator", "Display"] {
+        assert!(
+            bytes["impls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["target"] == "std.bytes.Bytes"
+                    && r["trait"] == interface
+                    && r["location"]["path"] == "std.bytes"),
+            "{bytes}"
+        );
+    }
+    assert!(c.text(&["std.bytes.Bytes"], 0).contains("pub struct Bytes"));
+    assert_eq!(
+        c.json(&["std.csv.native_record_at_bytes"], 1)["error"]["code"],
+        "private"
+    );
+}
+
+#[test]
+fn plot_export_only_hides_implementation_modules() {
+    let Some(c) = Case::new() else { return };
+    assert!(
+        c.text(&["std.plot.export.measure_text"], 0)
+            .contains("pub fn measure_text(")
+    );
+    assert_eq!(
+        c.json(&["std.plot.export.svg.parse"], 1)["error"]["code"],
+        "private"
+    );
+}
+
+#[test]
+fn trait_method_candidates_are_distinct_and_retryable() {
+    let Some(c) = Case::new() else { return };
+    write_pkg(c.dir.path(), "app", "");
+    fs::write(
+        c.dir.path().join("src/main.shiki"),
+        r#"pub struct X { pub n: Int }
+impl From[Int] for X { fn from(n: Int) -> X { X { n } } }
+impl From[String] for X { fn from(s: String) -> X { X { n: s.len() } } }
+"#,
+    )
+    .unwrap();
+    let names = [
+        "<main.X as From[Int]>.from",
+        "<main.X as From[String]>.from",
+    ];
+    for query in ["from", "X.from", "main.X.from"] {
+        let response = c.json(&[query], 1);
+        assert_eq!(response["error"]["candidates"], json!(names));
+    }
+    for (name, ty) in names.into_iter().zip(["Int", "String"]) {
+        let hit = c.json(&[name], 0);
+        assert_eq!(hit["symbol"]["qualifiedName"], name);
+        assert_eq!(hit["symbol"]["parameters"][0]["type"], ty);
+        assert!(c.text(&[name], 0).contains(name));
+    }
+}
+
+#[test]
+fn source_parameters_headers_aliases_and_local_prelude() {
+    let Some(c) = Case::new() else { return };
+    write_pkg(c.dir.path(), "app", "");
+    fs::write(c.dir.path().join("src/main.shiki"), "import prelude\n").unwrap();
+    fs::write(
+        c.dir.path().join("src/prelude.shiki"),
+        r#"module prelude
+pub fn make[T: Default](mut n: Int, (x, y): (Int, Int)) -> T { T.default() }
+pub trait Demo { fn method(self: Self) -> Int { 42 } }
+pub fn constrained[const A: Nat, const B: Nat]() -> Int
+  where A >= 1,
+        B >= 2
+{ 55 }
+@derive(Eq)
+pub struct Real { pub x: Int }
+pub type Alias = Real
+"#,
+    )
+    .unwrap();
+    let make = c.json(&["prelude.make"], 0);
+    assert_eq!(make["symbol"]["package"], "app");
+    assert_eq!(
+        make["symbol"]["parameters"],
+        json!([{"name":"n","type":"Int"},{"name":"(x, y)","type":"(Int, Int)"}])
+    );
+    assert_eq!(make["symbol"]["bounds"], json!(["T: Default"]));
+    assert_eq!(
+        c.json(&["Demo.method"], 0)["symbol"]["signature"],
+        "fn method(self: Self) -> Int"
+    );
+    let header = c.json(&["constrained"], 0);
+    assert!(
+        header["symbol"]["signature"]
+            .as_str()
+            .unwrap()
+            .ends_with("where A >= 1,\n        B >= 2")
+    );
+    let alias = c.json(&["Alias", "--impls"], 0);
+    assert_eq!(alias["impls"][0]["target"], "prelude.Real");
+    assert_eq!(alias["impls"][0]["package"], "app");
+    assert_eq!(c.json(&["Array"], 0)["symbol"]["package"], "prelude");
+}
+
+#[test]
+fn transitive_impl_traits_use_the_dependency_alias() {
+    let Some(c) = Case::new() else { return };
+    let root = c.dir.path();
+    write_pkg(root, "app", "\n[dependencies]\ndep = { path = \"dep\" }\n");
+    write_pkg(
+        &root.join("dep"),
+        "dep",
+        "\n[dependencies]\nlabels = { path = \"labels\" }\n",
+    );
+    write_pkg(&root.join("dep/labels"), "labels", "");
+    fs::write(root.join("src/main.shiki"), "import dep\n").unwrap();
+    fs::write(
+        root.join("dep/labels/src/lib.shiki"),
+        "pub trait Label { fn label(self: Self) -> Int }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("dep/src/lib.shiki"),
+        r#"import labels.{Label}
+pub struct X {}
+impl Label for X { fn label(self: Self) -> Int { 1 } }
+"#,
+    )
+    .unwrap();
+    let result = c.json(&["dep.X", "--impls"], 0);
+    assert_eq!(result["impls"][0]["trait"], "labels.Label");
+    assert!(!result.to_string().contains('#'));
+    assert!(c.text(&["dep.X", "--impls"], 0).contains("labels.Label"));
 }
