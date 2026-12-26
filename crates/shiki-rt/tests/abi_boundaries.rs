@@ -488,6 +488,36 @@ fn reuse_tokens_under_thread_sanitizers() {
 
 #[cfg(unix)]
 #[test]
+fn bigint_result_retention_and_v1_fallback() {
+    for direct in [true, false] {
+        let exe = std::path::Path::new(env!("OUT_DIR")).join(format!("bigint-{direct}"));
+        let mut cmd = cc();
+        if direct {
+            cmd.args(["-DSHIKI_BIGINT_BINARY", "-DBIGINT_STUB"]);
+        }
+        let built = cmd
+            .args([
+                "-std=c99",
+                "-I",
+                env!("OUT_DIR"),
+                "tests/bigint.c",
+                "-lm",
+                "-o",
+            ])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+        let output = std::process::Command::new(exe)
+            .env("ASAN_OPTIONS", "detect_leaks=1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn fixed_objects_single_allocation() {
     use std::process::Command;
     let exe = std::path::Path::new(env!("OUT_DIR")).join("fixed_objects");

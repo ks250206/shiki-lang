@@ -437,6 +437,47 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn wasi_dense_exchange_high_byte_tails() {
+    if !stage2_available() || !wasmtime_available() {
+        assert!(!require_wasi(), "missing Stage 2 or Wasmtime");
+        return;
+    }
+    // The final request field and the reply independently cover lengths
+    // 0..=9. The v1 envelope adds 34 fixed request bytes. Check both
+    // directions against known encodings so two lane swaps cannot cancel.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("tails.shiki");
+    fs::write(
+        &source,
+        r#"import std.wire
+fn main() effects { Console } {
+  let data = Bytes.from_array([128, 255, 163, 254, 145, 224, 129, 195, 169]).unwrap()
+  let label = Bytes.from_utf8("base64")
+  let expected = ["", "gA==", "gP8=", "gP+j", "gP+j/g==", "gP+j/pE=", "gP+j/pHg", "gP+j/pHggQ==", "gP+j/pHggcM=", "gP+j/pHggcOp"]
+  for n in 0..=9 {
+    let part = data.slice(0, n).unwrap()
+    let encoded = Bytes.from_utf8(expected[n])
+    let a = wire.call_bytes("binary", "decode", [label, part]).unwrap()
+    let b = wire.call_bytes("binary", "encode", [label, encoded]).unwrap()
+    assert a.to_utf8().unwrap() == expected[n]
+    assert b.to_array() == part.to_array()
+  }
+  println("ok")
+}
+"#,
+    )
+    .unwrap();
+    for target in ["wasm", "wasip2"] {
+        let artifact = dir.path().join(format!("{target}.wasm"));
+        let module = inspect_bytes(&build(&source, target, &artifact));
+        assert!(module.memories >= 2, "{target} needs the linked provider");
+        let output = run_artifact(&artifact, target);
+        assert!(output.status.success(), "{target}: {output:?}");
+        assert_eq!(output.stdout, b"ok\n", "{target}");
+    }
+}
+
+#[test]
 fn packed_bigint_matches_the_interpreter() {
     if !stage2_available() {
         assert!(!require_wasi(), "missing Stage 2");

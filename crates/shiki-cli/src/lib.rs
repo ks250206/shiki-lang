@@ -384,11 +384,7 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
             .into();
     }
     if needs_archive {
-        let archive = provider_link::native();
-        if providers && archive.as_deref().is_ok_and(has_bigint_binary) {
-            prefix.push_str("#define SHIKI_BIGINT_BINARY 1\n");
-        }
-        stage_archive(dir, target, "providers", archive)?;
+        stage_providers(dir, target, providers, &mut prefix, provider_link::native())?;
     }
     if tasks || net.is_some() {
         source = source
@@ -434,6 +430,19 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
 const NET_HEADER: &str = include_str!("../../shiki-host-providers/include/shiki_host_net.h");
 const PROVIDERS_HEADER: &str = include_str!("../../shiki-providers/include/shiki_providers.h");
 const TASKS_HEADER: &str = include_str!("../../shiki-host-providers/include/shiki_host_tasks.h");
+
+fn stage_providers(
+    dir: &Path,
+    target: &str,
+    providers: bool,
+    prefix: &mut String,
+    archive: std::io::Result<Vec<u8>>,
+) -> Result<(), Failure> {
+    if providers && archive.as_deref().is_ok_and(has_bigint_binary) {
+        prefix.push_str("#define SHIKI_BIGINT_BINARY 1\n");
+    }
+    stage_archive(dir, target, "providers", archive)
+}
 
 // An older v1 archive (or one without an index) can still serve the
 // facade through dense.exchange. Never require the optional native symbol.
@@ -521,6 +530,51 @@ mod stage1;
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[cfg(unix)]
+    #[test]
+    fn bigint_v1_archive_keeps_packet_fallback() {
+        use std::process::Command;
+
+        // Build a real indexed archive. A failed parse must not be the
+        // reason the linker selects the fallback.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for direct in [false, true] {
+            let source = if direct {
+                "void shiki_bigint_binary(void) {}"
+            } else {
+                "void shiki_provider_v1_packet_exact(void) {}"
+            };
+            fs::write(dir.join("symbols.c"), source).unwrap();
+            for (tool, args) in [
+                ("cc", &["-c", "symbols.c"][..]),
+                ("ar", &["rcs", "archive.a", "symbols.o"][..]),
+            ] {
+                let output = Command::new(tool)
+                    .current_dir(dir)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+            }
+            let archive = fs::read(dir.join("archive.a")).unwrap();
+            let file = object::read::archive::ArchiveFile::parse(archive.as_slice()).unwrap();
+            assert!(file.symbols().unwrap().unwrap().next().unwrap().is_ok());
+            let mut prefix = String::from("#define SHIKI_EXACT 1\n");
+            let stage = tempfile::tempdir().unwrap();
+            stage_providers(
+                stage.path(),
+                "linux",
+                true,
+                &mut prefix,
+                Ok(archive.clone()),
+            )
+            .unwrap();
+            assert_eq!(fs::read(stage.path().join("providers.a")).unwrap(), archive);
+            assert_eq!(prefix.contains("SHIKI_BIGINT_BINARY"), direct);
+        }
+    }
 
     #[test]
     fn rejects_invalid_paths() {

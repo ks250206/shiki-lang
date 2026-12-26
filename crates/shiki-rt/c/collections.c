@@ -1016,7 +1016,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 108: {
 #if defined(SHIKI_BIGINT_BINARY) || defined(SHIKI_JIT)
     // ADR 0431. Operands can be the same slot or overlapping views. A
-    // fresh inline owner is both the provider destination and the result.
+    // fresh inline owner receives the result without mutating either input.
     extern size_t shiki_bigint_binary(const void *, size_t, const void *, size_t,
                                       const void *, size_t, void *, size_t);
     size_t left = b.u.len, right = c.u.len;
@@ -1032,8 +1032,24 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     else if (cap < 20) cap = 20;
     h = allocate_inline(f, sizeof(Header), cap, 1);
     if (!h) goto oom;
-    h->text_len = shiki_bigint_binary(a.ptr, a.u.len, b.ptr, left, c.ptr, right, h->fields, cap);
-    *out = (Slot){.kind = OCTETS, .owner = h, .ptr = h->fields, .u.len = h->text_len};
+    size_t len = shiki_bigint_binary(a.ptr, a.u.len, b.ptr, left, c.ptr, right, h->fields, cap);
+    Slot result = {.kind = OCTETS, .owner = h, .ptr = h->fields, .u.len = len};
+    // A remainder, short quotient or cancellation can be much smaller
+    // than the operands. Apply the same retention bound as text slices.
+    if (!len) {
+      release(f, &result);
+      *out = (Slot){.kind = OCTETS};
+      return 0;
+    }
+    if (text_detached(result)) {
+      Header *small = allocate_inline(f, sizeof(Header), len, 1);
+      if (small) rt_copy(f->counts, small->fields, result.ptr, len);
+      release(f, &result);
+      if (!small) goto oom;
+      h = small;
+    }
+    h->text_len = len;
+    *out = (Slot){.kind = OCTETS, .owner = h, .ptr = h->fields, .u.len = len};
 #else
     *out = (Slot){.kind = OCTETS};
 #endif
