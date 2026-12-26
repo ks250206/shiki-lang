@@ -425,6 +425,18 @@ fn parallel_input_windows_under_sanitizers() {
     c_harness("tests/tasks.c", "tasks-tsan", &tsan, &tsan_env);
 }
 
+/// Concurrent readers race to publish the order and the persistent base.
+#[cfg(unix)]
+#[test]
+fn flat_map_snapshots_with_atomic_counts() {
+    c_harness(
+        "tests/hotpaths.c",
+        "maps-parallel",
+        &["-DSHIKI_PARALLEL"],
+        &[],
+    );
+}
+
 /// Issue #617. Tokens of dead owners, with plain and atomic counts.
 #[cfg(unix)]
 #[test]

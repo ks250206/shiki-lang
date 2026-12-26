@@ -133,8 +133,9 @@ static int stream_owned(const Header *h) {
 
 static const char short_text[] = "@short_text";
 
-// The root owns one trie link. Nodes store their child links or key/value
-// pairs inline, so even deeply nested collections use iterative release.
+// The private link has room for both a flat allocation (ptr) and the
+// persistent trie (owner). A flat snapshot may cache its immutable trie.
+// Both representations feed the same iterative release chain.
 static const char hash_tree[] = "@hash_tree", hash_node[] = "@hash_node";
 typedef struct {
   Header h;
@@ -319,7 +320,7 @@ static void drop_order(Order *order) {
 static const Rank *tree_order(Slot root) {
   return root.ptr ? root.ptr : sorted_buckets((Table *)root.owner)->ranks;
 }
-static Slot *ordered_pair(Slot root, Rank rank);
+static Slot ordered_field(Slot root, Rank rank, size_t field);
 
 static Slot take(Slot *src) {
   Slot v = *src;
@@ -342,6 +343,16 @@ static void drop_index(Header *h) {
     h->pending = NULL;
   }
 }
+static Header *queue_child(Frame *f, Header *next, Header *child) {
+  if (child && f->counts) ++f->counts->release_count;
+  if (child && !dec_ref(child)) {
+    drop_index(child);
+    child->pending = next;
+    return child;
+  }
+  return next;
+}
+static Header *release_flat(Frame *f, Table *t, Header *next);
 static void release(Frame *f, Slot *v) {
   Header *h = v->borrowed ? NULL : v->owner;
   if (h && f->counts) {
@@ -354,16 +365,8 @@ static void release(Frame *f, Slot *v) {
   drop_index(h);
   while (h) {
     Header *next = h->pending;
-    for (size_t i = h->len; i; --i) {
-      Header *child = h->fields[i - 1].owner;
-      if (child && f->counts)
-        ++f->counts->release_count;
-      if (child && !dec_ref(child)) {
-        drop_index(child);
-        child->pending = next;
-        next = child;
-      }
-    }
+    for (size_t i = h->len; i; --i)
+      next = queue_child(f, next, h->fields[i - 1].owner);
     // A host resource closes independently of where its payload lives.
 #ifdef SHIKI_USER_HOST
     if ((uintptr_t)h->descriptor - (uintptr_t)handle_types < sizeof handle_types)
@@ -381,7 +384,10 @@ static void release(Frame *f, Slot *v) {
 #endif
     switch (h->layout) {
     case PAYLOAD_SEPARATE: free(h->fields); break;
-    case PAYLOAD_TABLE: drop_order(((Table *)h)->order); break;
+    case PAYLOAD_TABLE:
+      next = release_flat(f, (Table *)h, next);
+      drop_order(((Table *)h)->order);
+      break;
     default: break; // PAYLOAD_INLINE: released with h itself
     }
     free(h);
@@ -764,7 +770,7 @@ static Slot project(Slot v, size_t i) {
     }
     if (i == 1) return (Slot){.kind = INTEGER, .word = (int64_t)n};
     const Rank *order = tree_order(v);
-    if (i < 4) return ordered_pair(v, order[mid])[i - 2];
+    if (i < 4) return ordered_field(v, order[mid], i - 2);
     size_t len = i == 4 ? mid : n - mid - 1;
     return (Slot){.kind = VARIANT, .word = len != 0, .owner = v.owner,
                   .ptr = order + (i == 4 ? 0 : mid + 1), .u.len = len};
