@@ -207,25 +207,27 @@ Stage 2 の `check`、`build`、`run`、`test` と自己ホスト版 LSP は、�
 shiki check . --cache-report
 shiki test . --filter selected --cache-report=json
 shiki check . --format json --cache-report=json
+shiki run . --target native --cache-report=json
 ```
 
 1 行目は集計を標準エラーに表示します。2 行目は標準エラーに `cacheReport` オブジェクト（schemaVersion 1）を含む JSON を 1 行追加します。テスト結果や `SHIKI_CACHE_TRACE=1` の行とは分けて読み取ってください。3 行目のように `--format json` を併用すると、どちらのフラグでも診断やテストの JSON を保つため、同じ JSON を作業ディレクトリの `.shiki/cache-report.json` に書き出します。書き込みに成功するとファイルを一括で置き換えます。失敗すると前回のレポートが残ることがあります。自動処理では実行ごとに書き込み可能な新しいディレクトリを使うか、実行前に古いファイルを削除してください。レポートの出力に失敗しても標準出力や終了コードは変わりません。
 
-このフラグは Stage 2 で 1 回の検査またはテストを行う場合に使えます。Stage 0、`--watch`、`--all`、ワークスペースの一括処理（`--workspace`、`-p`、`--package` を含む）など、ホストだけで処理する場合は指定できません。
+このフラグは Stage 2 で 1 回の検査、テスト、または実行を行う場合に使えます。Stage 0、`--watch`、`--all`、ワークスペースの一括処理（`--workspace`、`-p`、`--package` を含む）など、ホストだけで処理する場合は指定できません。
 
-`import`（インポート）、`graph`（グラフ全体）、`module`（モジュール別の型検査）の順に確認します。各段階で `hit`（ヒット）、`miss`（ミス）、`not_queried`（未照会）、`restore_failed`（復元失敗）を別々に数えます。`store_skipped`（保存見送り）は書き込み時の集計なので、同じ項目がミスにも数えられます。`reasons` に結果ごとの理由と件数が入ります。
+`import`（インポート）、`graph`（グラフ全体）、`module`（モジュール別の型検査）の順に確認します。`adapted` は引数や型変換の書き換え後のモジュール照会を合算し、書き換えがない場合は 0 になります。各段階で `hit`（ヒット）、`miss`（ミス）、`not_queried`（未照会）、`restore_failed`（復元失敗）を別々に数えます。`store_skipped`（保存見送り）は書き込み時の集計なので、同じ項目がミスにも数えられます。`reasons` に結果ごとの理由と件数が入ります。
 
-- 再実行で `graph.hit = 1`、`module.reasons.not_queried.graph_hit = 60` なら、60 モジュール分の照会と関数本体の型検査を省略しています。`host_replay` の場合はホスト向けの変換を再現するため、ヒット後も検査します。テストではグラフを照会せず（`test`）、モジュールの表を照会し、選択したテストを実行します。
+- 再実行で `graph.hit = 1`、`module.reasons.not_queried.graph_hit = 60` なら、60 モジュール分の照会と関数本体の型検査を省略しています。`host_replay` の場合はホスト向けの変換を再現するため、ヒット後も検査します。テストではグラフを照会せず（`test`）、モジュールの表を照会し、選択したテストを実行します。インタープリターと JIT による実行では実行ファイルのグラフを照会せず（`in_process`）、モジュールの表を使います。
 - キーが見つからない理由は `unknown`（不明）です。関数本体の変更で 1 件、公開宣言の変更で多数のミスが出ることがありますが、現在のキーだけでは失効の原因を断定できません。従来のトレースは読み出し時点の結果なので、件数が異なる場合があります。
 - 復元失敗には、通常ファイル以外（`not_file`）、読み出し失敗（`read_failed`）、ファイルの切り詰め（`truncated`）、検査値の不一致（`checksum`）、空のデータ（`empty`）、不正な UTF-8（`invalid_utf8`）、スキーマの不一致（`schema`）があります。
-- 表を 1 件でも復号できない場合（`decode`）は全体を再検査します。`restore_failed.decode_fallback` はこれに伴って破棄した他の表の数です。`store_skipped.decode_fallback` は復号に失敗した表と、以降の保存を見送った表の数です。保存済みの表はそのまま残ります。
-- `full_check` は全体検査に切り替えた回数です。`no_cache`、`policy`、`cache_unavailable`、`no_alloc`、`local`、モジュール数やパスの不一致（`module_count`、`module_path`）、プレリュード追加後の再検査（`prelude_retry`）、`decode` などを記録します。キー生成失敗は `source_key`、`graph_key`、`interface_key`、`context_key`、`module_key` で区別し、後ろの 3 つは全体検査に切り替えます。`implicit_imports` は暗黙のインポートによる照会の省略、`not_reached` はその段階に到達しなかったことを表します。
+- 復号に失敗した表（`decode`）だけを再検査し、成功すれば置き換えます。他の有効な表は再利用します。
+- `full_check` は全体検査に切り替えた回数です。`no_cache`、`policy`、`cache_unavailable`、モジュール数やパスの不一致（`module_count`、`module_path`）、プレリュード追加後の再検査（`prelude_retry`）などを記録します。キー生成失敗は `source_key`、`graph_key`、`interface_key`、`context_key`、`module_key` で区別し、後ろの 3 つは全体検査に切り替えます。`implicit_imports` は暗黙のインポートによる照会の省略、`not_reached` はその段階に到達しなかったことを表します。
 - `store_skipped.check_failed` は型検査の失敗によって保存できなかった未キャッシュのモジュールと、検査成功時に保存する予定だったグラフを数えます。テストではグラフを保存しません。
-- 検査に成功しても保存を見送った表ごとに、`call_plans`（呼び出し計画）、`coercions`（型変換）、`pattern_types`（パターンの型）、`type_arguments`（`id[Int]` のように明示した型引数）、`instances`（インスタンス）、`reread`（メソッド本体への依存）の順で最初に該当した理由を 1 件記録します。宣言への参照を符号化できない場合は `declaration_reference`、書き込み失敗は `write_failed` です。
+- メソッド本体への依存（`reread`）や警告（`warnings`）が残るモジュールは保存しません。宣言への参照を符号化できない場合は `declaration_reference`、書き込み失敗は `write_failed` です。
+- 公開宣言が変わると推移的な依存元も再検査します。トレイト実装、マクロや derive のヘルパーなど、大域的な検索に影響する変更は全体に波及する場合があります。`@no_alloc` と `local` は復元した表と新しい表を結合して検査します。
 
 `timings_us` は実時間（マイクロ秒）です。`load` はソースの読み込みと探索、`parse` はインポートの再解析、`resolve` はモジュールの読み込みと名前解決（その内部の構文解析を含む）、`typecheck` は型推論と変換、`restore` はキャッシュの読み出しと復号、`key` はホストでのキー生成（コンパイラの識別を含む）です。`total` には保存、リンク、テスト実行なども含みます。0 は省略または 1 マイクロ秒未満を表します。
 
-リポジトリのルートで `python3 scripts/bench_incremental.py PATH_TO_STAGE2 --report-modules 60` を実行すると、ディレクトリ用に合成したルートと、既定引数を使って呼び出すモジュール 1 件を含む構成で比較できます。
+リポジトリのルートで `python3 scripts/bench_incremental.py PATH_TO_STAGE2 --report-modules 60` を実行すると、ディレクトリ用に合成したルートと、既定引数を使って呼び出すモジュール 1 件を含む構成で比較できます。`--mixed-modules 64` を使うと、総称関数、既定引数、型変換、derive を含むパッケージでネイティブ実行も計測します。
 
 ### キャッシュ管理（`shiki cache`）
 

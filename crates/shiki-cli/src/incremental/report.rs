@@ -57,6 +57,7 @@ struct Summary {
     import: Stage,
     graph: Stage,
     module: Stage,
+    adapted: Stage,
     full_check: BTreeMap<String, usize>,
     // Accumulate nanoseconds so small lookups add up before rounding at output.
     timings_us: BTreeMap<&'static str, u64>,
@@ -75,6 +76,7 @@ struct Report {
 }
 
 pub(super) fn start(args: &[String], json: bool) {
+    let args = args.split(|s| s == "--").next().unwrap_or_default();
     let sidecar = args.iter().any(|s| s == "--format=json")
         || args.windows(2).any(|w| w == ["--format", "json"]);
     let disabled = if args.iter().any(|s| s == "--policy") {
@@ -92,6 +94,7 @@ pub(super) fn start(args: &[String], json: bool) {
             import: Stage::default(),
             graph: Stage::default(),
             module: Stage::default(),
+            adapted: Stage::default(),
             full_check: BTreeMap::new(),
             timings_us: ["load", "parse", "resolve", "typecheck", "restore", "key"]
                 .map(|p| (p, 0))
@@ -113,10 +116,13 @@ pub fn enabled() -> bool {
 
 // An external compiler owns its own clock and writes the only report.
 pub fn forward(args: &mut Vec<String>) {
-    if matches!(args.first().map(String::as_str), Some("check" | "test"))
-        && let Some(report) = ACTIVE.take()
+    if matches!(
+        args.first().map(String::as_str),
+        Some("check" | "test" | "run")
+    ) && let Some(report) = ACTIVE.take()
     {
-        args.push(
+        args.insert(
+            1,
             if report.json {
                 "--cache-report=json"
             } else {
@@ -132,6 +138,7 @@ impl Report {
         match name {
             "import" => &mut self.summary.import,
             "graph" => &mut self.summary.graph,
+            "adapted" => &mut self.summary.adapted,
             _ => &mut self.summary.module,
         }
     }
@@ -161,33 +168,16 @@ impl Report {
                 let why = reason(why);
                 self.stage(stage).skip(why, n.parse().unwrap_or_default());
             }
-            ["full", why, remaining] => {
+            ["full", stage, why, remaining] => {
                 let why = reason(why);
                 *self.summary.full_check.entry(why.into()).or_default() += 1;
-                self.summary
-                    .module
+                self.stage(stage)
                     .skip(why, remaining.parse().unwrap_or_default());
                 self.phase("typecheck");
             }
             ["store_skipped", stage, why, n] => {
                 self.stage(stage)
                     .store_skipped(why, n.parse().unwrap_or_default());
-            }
-            ["decode_fallback", hits, pending] => {
-                // Only one payload was rejected. Even previously decoded
-                // tables are discarded when the whole package is rechecked.
-                let stage = &mut self.summary.module;
-                let Ok(hits) = hits.parse::<usize>() else {
-                    return;
-                };
-                if hits == 0 || hits > stage.hit {
-                    return;
-                }
-                stage.hit -= hits;
-                stage.restore_failed += hits;
-                stage.reason("restore_failed", "decode", 1);
-                stage.reason("restore_failed", "decode_fallback", hits - 1);
-                stage.store_skipped("decode_fallback", pending.parse().unwrap_or_default());
             }
             ["invalid", stage, why] => {
                 // The checksum passed but the self-hosted decoder rejected it.
@@ -235,6 +225,7 @@ impl Report {
                 ("import", &s.import),
                 ("graph", &s.graph),
                 ("module", &s.module),
+                ("adapted", &s.adapted),
             ] {
                 let _ = write!(
                     out,
@@ -319,6 +310,7 @@ pub(super) fn read(kind: &str, key: &str) -> Option<String> {
         let stage = match kind.split(' ').next().unwrap_or_default() {
             "imports" => "import",
             "graph" => "graph",
+            "adapted" => "adapted",
             _ => "module",
         };
         r.keys.insert(key.into(), stage);

@@ -459,7 +459,7 @@ fn report(log: &str) -> serde_json::Value {
     ] {
         assert!(row["timings_us"][phase].is_u64(), "{row}");
     }
-    for stage in ["import", "graph", "module"] {
+    for stage in ["import", "graph", "module", "adapted"] {
         for outcome in [
             "hit",
             "miss",
@@ -605,22 +605,26 @@ fn cache_report_preserves_diagnostics_test_json_and_exit_codes() {
 }
 
 #[test]
-fn cache_report_explains_full_checks_and_skipped_tables() {
+fn cache_report_reuses_specialized_tables_and_checks_borrows() {
     let tmp = fixture();
     let dir = tmp.path();
     let args = REPORT_COMMANDS[0];
-    for (source, why) in [
-        ("@no_alloc\nfn main() {}\n", "no_alloc"),
-        (
-            "fn n(local s: StrView) -> Int { s.len() }\nfn main() {}\n",
-            "local",
-        ),
+    for source in [
+        "@no_alloc\nfn main() {}\n",
+        "fn n(local s: StrView) -> Int { s.len() }\nfn main() {}\n",
     ] {
         fs::write(dir.join("main.shiki"), source).unwrap();
         let row = reported(dir, args);
-        assert_eq!(row["full_check"][why], 1, "{row}");
-        assert_eq!(row["module"]["reasons"]["not_queried"][why], 1);
-        assert_eq!(row["module"]["miss"], 0);
+        assert_eq!(row["full_check"], serde_json::json!({}), "{row}");
+        assert_eq!(row["module"]["miss"], 1);
+        assert_eq!(row["module"]["store_skipped"], 0);
+        fs::write(
+            dir.join("main.shiki"),
+            format!("{source}@test fn selected() {{}}\n"),
+        )
+        .unwrap();
+        reported(dir, REPORT_COMMANDS[1]);
+        assert_eq!(reported(dir, REPORT_COMMANDS[1])["module"]["hit"], 1);
     }
     fs::write(dir.join("main.shiki"), MAIN).unwrap();
     fs::write(
@@ -629,15 +633,13 @@ fn cache_report_explains_full_checks_and_skipped_tables() {
     )
     .unwrap();
     let row = reported(dir, args);
-    assert_eq!(
-        row["module"]["reasons"]["store_skipped"]["call_plans"], 1,
-        "{row}"
-    );
+    assert_eq!(row["module"]["store_skipped"], 0, "{row}");
     assert_eq!(row["module"]["miss"], 2);
     let replay = reported(dir, args);
     assert_eq!(replay["graph"]["reasons"]["hit"]["host_replay"], 1);
-    assert_eq!(replay["module"]["hit"], 1);
-    assert_eq!(replay["module"]["miss"], 1);
+    assert_eq!(replay["module"]["hit"], 2);
+    assert_eq!(replay["adapted"]["hit"], 2);
+    assert_eq!(replay["module"]["miss"], 0);
 
     for (why, source) in [
         (
@@ -667,8 +669,19 @@ fn cache_report_explains_full_checks_and_skipped_tables() {
         )
         .unwrap();
         let row = reported(dir, args);
-        assert_eq!(row["module"]["reasons"]["store_skipped"][why], 1, "{row}");
-        assert_eq!(row["module"]["store_skipped"], 1);
+        if why == "reread" {
+            assert_eq!(row["module"]["reasons"]["store_skipped"][why], 1, "{row}");
+        } else {
+            assert_eq!(row["module"]["store_skipped"], 0, "{why}: {row}");
+            fs::write(
+                dir.join("main.shiki"),
+                format!("{source}\n@test fn selected() {{}}\n"),
+            )
+            .unwrap();
+            reported(dir, REPORT_COMMANDS[1]);
+            let replay = reported(dir, REPORT_COMMANDS[1]);
+            assert_eq!(replay["module"]["hit"], 1, "{why}: {replay}");
+        }
     }
 }
 
@@ -709,8 +722,8 @@ fn cache_report_rejects_invalid_payloads_after_a_valid_checksum() {
     for (kind, data) in [
         ("graph check", "obsolete"),
         ("imports dep", "v1"),
-        ("module dep", "shk-tbl-v5\0"),
-        ("module @", "shk-tbl-v6\0bad"),
+        ("module dep", "shk-tbl-v6\0"),
+        ("module @", "shk-tbl-v7\0bad"),
     ] {
         replace_payload(&cache_entry(dir, &log, kind), data);
     }
@@ -723,7 +736,9 @@ fn cache_report_rejects_invalid_payloads_after_a_valid_checksum() {
     }
     assert_eq!(row["module"]["reasons"]["restore_failed"]["decode"], 1);
     assert_eq!(row["module"]["hit"], 0);
-    assert_eq!(row["full_check"]["decode"], 1);
+    assert_eq!(row["full_check"], serde_json::json!({}));
+    fs::remove_file(graph).unwrap();
+    assert_eq!(reported(dir, args)["module"]["hit"], 2);
 }
 
 #[test]
@@ -771,7 +786,7 @@ fn cache_report_follows_the_external_frontend_and_failing_test_exit() {
 }
 
 #[test]
-fn cache_report_counts_only_pending_stores_on_decode_fallback() {
+fn a_bad_table_is_repaired_without_discarding_valid_hits() {
     let tmp = fixture();
     let dir = tmp.path();
     fs::write(
@@ -792,21 +807,17 @@ fn cache_report_counts_only_pending_stores_on_decode_fallback() {
     for kind in ["graph check", "module a", "module d"] {
         fs::remove_file(entry(kind)).unwrap();
     }
-    replace_payload(&entry("module b"), "shk-tbl-v6\0bad");
+    replace_payload(&entry("module b"), "shk-tbl-v7\0bad");
     let row = reported(dir, args);
     let m = &row["module"];
-    assert_eq!(row["full_check"]["decode"], 1);
-    // @ decoded before b, c was never decoded. Neither result is reused.
-    assert_eq!(m["hit"], 0);
+    assert_eq!(row["full_check"], serde_json::json!({}));
+    assert_eq!(m["hit"], 2);
     assert_eq!(m["miss"], 2);
-    assert_eq!(m["restore_failed"], 3);
+    assert_eq!(m["restore_failed"], 1);
     assert_eq!(m["reasons"]["restore_failed"]["decode"], 1);
-    assert_eq!(m["reasons"]["restore_failed"]["decode_fallback"], 2);
-    // a was saved already. The broken b and the fresh d have no new table.
-    assert_eq!(m["store_skipped"], 2);
-    assert_eq!(m["reasons"]["store_skipped"]["decode_fallback"], 2);
-    assert!(entry("module a").is_file());
-    assert!(!entry("module d").exists());
+    assert_eq!(m["store_skipped"], 0);
+    fs::remove_file(entry("graph check")).unwrap();
+    assert_eq!(reported(dir, args)["module"]["hit"], 5);
 }
 
 #[test]
@@ -870,7 +881,7 @@ fn cache_report_help_and_unsupported_routes() {
             .output()
             .unwrap()
     };
-    for action in ["check", "test"] {
+    for action in ["check", "test", "run"] {
         let args = [action, "--help"];
         for out in [cli(&args), cmd(dir, &args).output().unwrap()] {
             assert!(out.status.success(), "{out:?}");
@@ -916,4 +927,316 @@ fn cache_report_help_and_unsupported_routes() {
         );
         assert!(!dir.join(".shiki/cache-report.json").exists());
     }
+}
+
+// Drop only the opt-in instrumentation. The diagnostic includes the file,
+// byte spans and related locations, all of which must survive partial reuse.
+fn parity(dir: &Path, args: &[&str], success: bool) -> (serde_json::Value, Output) {
+    let invoke = |flag: &str| {
+        cmd(dir, args)
+            .env_remove("SHIKI_CACHE_TRACE")
+            .env("SHIKI_TEST_CACHE", dir.join("tests-cache"))
+            .arg(flag)
+            .output()
+            .unwrap()
+    };
+    let cold = invoke("--no-cache");
+    let warm = invoke("--cache-report=json");
+    assert_eq!(cold.status.success(), success, "{cold:?}");
+    assert_eq!(warm.status.code(), cold.status.code(), "{warm:?}");
+    assert_eq!(warm.stdout, cold.stdout);
+    let log = String::from_utf8(warm.stderr.clone()).unwrap();
+    let diagnostics: String = log
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("{\"cacheReport\":"))
+        .collect();
+    assert_eq!(diagnostics.as_bytes(), cold.stderr, "{log}");
+    (report(&log), warm)
+}
+
+#[test]
+fn declaration_edits_only_invalidate_reverse_imports_and_relocate_references() {
+    for args in [
+        REPORT_COMMANDS[0],
+        REPORT_COMMANDS[1],
+        &["run", "main.shiki", "--target", "native"],
+    ] {
+        let tmp = fixture();
+        let dir = tmp.path();
+        fs::write(dir.join("main.shiki"), "import middle\nimport side\nfn value() -> Int { middle.f() + side.f() }\n@test fn selected() { assert value() == 10 }\nfn main() effects { Console } { println(value()) }\n").unwrap();
+        fs::write(
+            dir.join("middle.shiki"),
+            "module middle\nimport dep\npub fn f() -> Int { dep.answer() }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("side.shiki"),
+            "module side\nimport leaf\npub fn f() -> Int { leaf.f() }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("leaf.shiki"),
+            "module leaf\npub fn f() -> Int { 3 }\n",
+        )
+        .unwrap();
+        assert_eq!(reported(dir, args)["module"]["miss"], 5);
+        // This also shifts the old graph-wide ordinal of leaf.f.
+        fs::write(dir.join("dep.shiki"), format!("{DEP}pub fn extra() {{}}\n")).unwrap();
+        let (row, _) = parity(dir, args, true);
+        assert_eq!(row["module"]["hit"], 2, "{row}");
+        assert_eq!(row["module"]["miss"], 3);
+        fs::write(
+            dir.join("dep.shiki"),
+            "module dep\npub fn answer() -> String { \"bad\" }\n",
+        )
+        .unwrap();
+        let (row, _) = parity(dir, args, false);
+        assert_eq!(row["module"]["hit"], 2, "{row}");
+    }
+}
+
+#[test]
+fn transitive_allocations_and_borrow_escapes_are_revalidated_on_hits() {
+    for args in REPORT_COMMANDS {
+        let tmp = fixture();
+        let dir = tmp.path();
+        fs::write(dir.join("main.shiki"), "import mid\n@no_alloc\nfn top() -> Int { mid.answer() }\n@test fn selected() { assert top() == 7 }\n").unwrap();
+        fs::write(
+            dir.join("mid.shiki"),
+            "module mid\nimport dep\npub fn answer() -> Int { dep.answer() }\n",
+        )
+        .unwrap();
+        let source = format!(
+            "{DEP}fn keep(v: StrView) -> Int {{ v.len() }}\nfn width(local v: StrView) -> Int {{ v.len() }}\n"
+        );
+        fs::write(dir.join("dep.shiki"), &source).unwrap();
+        reported(dir, args);
+        for (body, code) in [
+            (
+                source.replace("{ 7 }", "{ let _ = 7.to_string(); 7 }"),
+                "SHK-T014",
+            ),
+            (
+                source.replace(
+                    "local v: StrView) -> Int { v.len()",
+                    "local v: StrView) -> Int { keep(v)",
+                ),
+                "SHK-T016",
+            ),
+        ] {
+            fs::write(dir.join("dep.shiki"), body).unwrap();
+            let (row, result) = parity(dir, args, false);
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(code),
+                "{result:?}"
+            );
+            assert_eq!(row["module"]["hit"], 2, "{row}");
+            assert_eq!(row["module"]["miss"], 1);
+        }
+    }
+}
+
+#[test]
+fn global_impl_changes_recheck_a_caller_that_does_not_import_the_provider() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        "import side\nimport provider\n@test fn selected() { assert side.answer() == 7 }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("model.shiki"),
+        "module model\npub struct N { pub n: Int }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("side.shiki"),
+        "module side\nimport model\npub fn answer() -> Int { let n = model.N { n: 7 }; n.tag() }\n",
+    )
+    .unwrap();
+    let args = REPORT_COMMANDS[1];
+    let provider = dir.join("provider.shiki");
+    let defs = "module provider\nimport model\npub trait Tag { fn tag(self: Self) -> Int }\n";
+    let implementation = "impl Tag for model.N { fn tag(self: Self) -> Int { self.n } }\n";
+    fs::write(&provider, format!("{defs}{implementation}")).unwrap();
+    assert_eq!(reported(dir, args)["module"]["miss"], 4);
+    assert_eq!(reported(dir, args)["module"]["hit"], 4);
+    fs::write(
+        &provider,
+        format!("{defs}{}", implementation.replace("self.n", "self.n + 1")),
+    )
+    .unwrap();
+    let (row, _) = parity(dir, args, false);
+    assert_eq!(row["module"]["miss"], 4, "{row}");
+    fs::write(&provider, defs).unwrap();
+    let (row, _) = parity(dir, args, false);
+    assert_eq!(row["module"]["miss"], 4, "{row}");
+    fs::write(&provider, format!("{defs}{implementation}{implementation}")).unwrap();
+    parity(dir, args, false);
+}
+
+#[test]
+fn template_and_private_helper_changes_invalidate_non_importers() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("side.shiki"),
+        DEP.replace("module dep", "module side"),
+    )
+    .unwrap();
+    fs::write(dir.join("main.shiki"), "import dep.{Tag, inc}\nimport side\n@derive(Tag) struct N {}\nfn main() effects { Console } { let n = N {}; println(inc!(n.tag())) }\n").unwrap();
+    let source = r#"module dep
+pub trait Tag { fn tag(self: Self) -> Int }
+fn seed() -> Int { 2 }
+pub derive Tag for T { fn tag(self: T) -> Int { seed() } }
+macro helper(x: Int) -> Int { x + 1 }
+pub macro inc(x: Int) -> Int { helper!(x) }
+"#;
+    for (text, expected) in [
+        (source.to_owned(), "3\n"),
+        (source.replace("{ 2 }", "{ 4 }"), "5\n"),
+        (source.replace("{ seed() }", "{ seed() + 2 }"), "5\n"),
+        (source.replace("x + 1", "x + 6"), "8\n"),
+        (source.replace("helper!(x)", "helper!(x) + 4"), "7\n"),
+    ] {
+        fs::write(dir.join("dep.shiki"), text).unwrap();
+        let (row, out) = parity(dir, &["run", "main.shiki", "--target", "native"], true);
+        assert_eq!(out.stdout, expected.as_bytes());
+        assert_eq!(row["module"]["miss"], 3, "{row}");
+    }
+}
+
+#[test]
+fn restored_call_plans_and_type_arguments_execute_current_bodies() {
+    let run = &["run", "main.shiki", "--target", "native"][..];
+    for args in [REPORT_COMMANDS[0], REPORT_COMMANDS[1], run] {
+        let tmp = fixture();
+        let dir = tmp.path();
+        let dep = r#"module dep
+pub fn identity[T](v: T) -> T { v }
+pub fn answer(x: Int, y: Int = 2) -> Int { x + y }
+"#;
+        let source = r#"import dep
+trait Base { fn base(self: Self) -> Int }
+trait Sub: Base { fn sub(self: Self) -> Int }
+fn up(s: dyn Sub) -> dyn Base { s }
+fn value() -> Int {
+  let f = dep.identity[Int]
+  dep.answer(x: f(3)) + dep.answer(y: 5, x: 1)
+}
+@test fn selected() { assert value() == 11 }
+@test fn other() { assert false }
+fn main() effects { Console } { println(value()) }
+"#;
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        fs::write(dir.join("dep.shiki"), dep).unwrap();
+        let cold = reported(dir, args);
+        assert_eq!(cold["module"]["store_skipped"], 0, "{cold}");
+        let (row, _) = parity(dir, args, true);
+        if args != run {
+            assert_eq!(row["module"]["hit"], 2, "{row}");
+            assert_eq!(row["adapted"]["miss"], 0, "{row}");
+        }
+        fs::write(dir.join("dep.shiki"), dep.replace("x + y", "x + y + 1")).unwrap();
+        let (row, out) = parity(dir, args, args[0] != "test");
+        assert_eq!(row["module"]["hit"], 1, "{row}");
+        assert_eq!(row["module"]["miss"], 1, "{row}");
+        assert!(row["adapted"]["hit"].as_u64().unwrap() >= 1, "{row}");
+        if args == run {
+            assert_eq!(out.stdout, b"13\n");
+        }
+        // A moving parameter changes the generated helper's name.
+        fs::write(dir.join("dep.shiki"), format!("// shift\n{dep}")).unwrap();
+        parity(dir, args, true);
+        fs::write(dir.join("dep.shiki"), dep.replace("{ v }", "{ false }")).unwrap();
+        let (row, _) = parity(dir, args, false);
+        assert_eq!(row["module"]["miss"], 2, "{row}");
+    }
+}
+
+#[test]
+fn filtered_tests_still_typecheck_unselected_modules() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        format!("import outside\n{REPORT_MAIN}"),
+    )
+    .unwrap();
+    let file = dir.join("outside.shiki");
+    fs::write(
+        &file,
+        "module outside\n@test fn skipped() { let n: Int = 1 }\n",
+    )
+    .unwrap();
+    let args = REPORT_COMMANDS[1];
+    reported(dir, args);
+    fs::write(
+        &file,
+        "module outside\n@test fn skipped() { let n: Int = false }\n",
+    )
+    .unwrap();
+    let (row, out) = parity(dir, args, false);
+    assert_eq!(row["module"]["hit"], 2, "{row}");
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        log.contains("SHK-T001") && log.contains("outside.shiki"),
+        "{log}"
+    );
+}
+
+#[test]
+fn run_report_survives_external_dispatch_and_argument_separator() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(dir)
+        .env("SHIKI_STAGE2_BIN", compiler())
+        .env("SHIKI_CACHE_DIR", dir.join("cache"))
+        .env_remove("SHIKI_NO_CACHE")
+        .env_remove("SHIKI_FRONTEND")
+        .args([
+            "run",
+            "main.shiki",
+            "--target",
+            "native",
+            "--cache-report=json",
+            "--",
+            "--format=json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"7\n", "{out:?}");
+    let row = report(&ok(out));
+    assert_eq!(row["command"], "run");
+    assert_eq!(row["module"]["miss"], 2, "{row}");
+}
+
+#[test]
+fn default_run_rechecks_modules_before_interpreter_handoff() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let run = |expected: &[u8]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .env("SHIKI_STAGE2_BIN", compiler())
+            .env("SHIKI_CACHE_DIR", dir.join("cache"))
+            .env_remove("SHIKI_NO_CACHE")
+            .env_remove("SHIKI_FRONTEND")
+            .args(["run", "main.shiki", "--cache-report=json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout, expected, "{out:?}");
+        let row = report(&ok(out));
+        assert_eq!(
+            row["graph"]["reasons"]["not_queried"]["in_process"], 1,
+            "{row}"
+        );
+        row
+    };
+    assert_eq!(run(b"7\n")["module"]["miss"], 2);
+    assert_eq!(run(b"7\n")["module"]["hit"], 2);
+    fs::write(dir.join("dep.shiki"), DEP.replace("{ 7 }", "{ 86 }")).unwrap();
+    assert_eq!(run(b"86\n")["module"]["hit"], 1);
 }

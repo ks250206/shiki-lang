@@ -71,7 +71,7 @@ pub fn options(args: &mut Vec<String>) {
         if args[i] == "--policy" {
             DISABLED.store(true, Ordering::Relaxed);
         }
-        if matches!(args[0].as_str(), "check" | "test")
+        if matches!(args[0].as_str(), "check" | "test" | "run")
             && matches!(args[i].as_str(), "--cache-report" | "--cache-report=json")
         {
             report = Some(args.remove(i) == "--cache-report=json");

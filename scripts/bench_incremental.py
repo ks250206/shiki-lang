@@ -155,7 +155,9 @@ def report_package(compiler, work, modules, command):
     corrupt = run("corrupt")
     recovered = run("recovered")
     if not (
-        cold["module"]["miss"] == public["module"]["miss"] == modules
+        cold["module"]["miss"] == modules
+        and public["module"]["miss"] == 3
+        and public["module"]["hit"] == modules - 3
         and warm["import"]["hit"] == recovered["import"]["hit"] == modules
         and body["module"]["hit"] == modules - 1
         and body["module"]["miss"] == 1
@@ -171,8 +173,8 @@ def report_package(compiler, work, modules, command):
         elif row["module"]["hit"] != modules:
             raise ValueError("expected all test modules to hit")
 
-    # Host translation needs replay even on an exact graph hit. The omitted
-    # argument keeps the caller's table out of the cache on each pass.
+    # Both the call plan and the resulting positional program are reusable,
+    # even when the check marker requires host translation replay.
     lib.write_text(
         lib.read_text().replace("m0.value()", "m0.value() + offset()")
         + "fn offset(n: Int = 1) -> Int { n }\n"
@@ -180,10 +182,152 @@ def report_package(compiler, work, modules, command):
     run("call-plan")
     replay = run("call-plan-warm")
     if (
-        replay["module"]["hit"] != modules - 1
-        or replay["module"]["reasons"]["store_skipped"]["call_plans"] != 1
+        replay["module"]["hit"] != modules
+        or replay["adapted"]["hit"] != modules
+        or replay["module"]["store_skipped"]
     ):
-        raise ValueError("expected one module with a call plan")
+        raise ValueError("expected complete call-plan replay")
+
+
+def mixed_package(compiler, work, modules, command, legacy_run=False):
+    """Fixed numerical kernels exercising the authored and rewritten programs."""
+    src = work / "src"
+    src.mkdir(parents=True)
+    (work / "shiki.toml").write_text(
+        "[package]\nname = 'kernels'\nversion = '0.1.0'\nedition = '2026'\n"
+    )
+    (src / "scalar.shiki").write_text(
+        """module scalar
+pub fn identity[T](x: T) -> T { x }
+pub fn scale(x: Int, factor: Int = 2) -> Int { x * factor }
+@no_alloc
+pub fn square(x: Int) -> Int { x * x }
+pub fn width(local s: StrView) -> Int { s.len() }
+"""
+    )
+    (src / "traits.shiki").write_text(
+        """module traits
+trait Base { fn base(self: Self) -> Int }
+trait Sub: Base { fn sub(self: Self) -> Int }
+fn up(s: dyn Sub) -> dyn Base { s }
+struct Weight { n: Int }
+impl Base for Weight { fn base(self: Self) -> Int { self.n } }
+pub trait Rank { fn rank(self: Self) -> Int }
+fn dimensions() -> Int { 2 }
+pub derive Rank for T { fn rank(self: T) -> Int { dimensions() } }
+pub macro twice(x: Int) -> Int { x + x }
+"""
+    )
+    (src / "matrix.shiki").write_text(
+        """module matrix
+import traits.{Rank, twice}
+@derive(Rank)
+struct Matrix { rows: Int }
+pub fn size() -> Int { let m = Matrix { rows: 2 }; twice!(m.rank()) }
+"""
+    )
+    leaves = [f"kernel{i}" for i in range(modules - 4)]
+    for i, name in enumerate(leaves):
+        (src / f"{name}.shiki").write_text(
+            f"""module {name}
+import scalar
+fn shift(x: Int) -> Int {{ x + {i} }}
+pub fn evaluate(x: Int) -> Int {{
+  let copy = scalar.identity[Int]
+  let y = scalar.scale(copy(shift(x)))
+  scalar.square(y)
+}}
+@test fn positive() {{ assert evaluate(2) > 0 }}
+"""
+        )
+    (src / "main.shiki").write_text(
+        "import matrix\n"
+        + "".join(f"import {name}\n" for name in leaves)
+        + """fn value() -> Int { kernel0.evaluate(2) + matrix.size() }
+fn main() effects { Console } { println(value()) }
+@test fn selected() { assert value() > 0 }
+@test fn other() { assert false }
+"""
+    )
+    args = [command, "."]
+    if command == "test":
+        args.extend(["--filter", "selected"])
+    if command == "run":
+        args.extend(["--target", "native"])
+    env = dict(
+        os.environ,
+        SHIKI_CACHE_DIR=str(work / "cache"),
+        SHIKI_TEST_CACHE=str(work / "tests-cache"),
+        SHIKI_CACHE_TRACE="1",
+    )
+    for name in ["SHIKI_NO_CACHE", "SHIKI_STAGE2_HANDOFF", "SHIKI_PIPELINE"]:
+        env.pop(name, None)
+    flags = [] if command == "run" and legacy_run else ["--cache-report=json"]
+    leaf = src / "kernel0.shiki"
+    for phase in ("cold", "unchanged", "body", "public"):
+        if phase == "body":
+            leaf.write_text(leaf.read_text().replace("x + 0", "x + 10"))
+        if phase == "public":
+            leaf.write_text(leaf.read_text() + "pub fn rank() -> Int { 1 }\n")
+        start = time.monotonic()
+        result = subprocess.run(
+            [compiler, *args, *flags], env=env, cwd=work, capture_output=True, text=True
+        )
+        seconds = time.monotonic() - start
+        log = result.stderr
+        expected = "580" if phase in ("body", "public") else "20"
+        if (
+            result.returncode
+            or command == "test" and "1 test(s) passed" not in log
+            or command == "run" and result.stdout.strip() != expected
+        ):
+            raise RuntimeError(f"{args} {phase}: {result.stdout}\n{log}")
+        reports = [
+            json.loads(line)["cacheReport"]
+            for line in log.splitlines()
+            if line.startswith('{"cacheReport":')
+        ]
+        if len(reports) != len(flags):
+            raise ValueError(log)
+        row = reports[0] if reports else None
+        total = log.count("shiki cache hit imports ") + log.count("shiki cache miss imports ")
+        print(
+            json.dumps(
+                dict(
+                    command=args,
+                    phase=phase,
+                    seconds=seconds,
+                    graphHit="shiki cache hit graph " in log,
+                    moduleHits=log.count("shiki cache hit module "),
+                    moduleMisses=log.count("shiki cache miss module "),
+                    modules=total,
+                    cacheReport=row,
+                    stdout=result.stdout.strip(),
+                )
+            ),
+            flush=True,
+        )
+        # Check and test include a directory root. Only the edited kernel,
+        # main and this root depend on a new declaration in kernel0.
+        if total != modules + int(command != "run"):
+            raise ValueError(f"unexpected module count: {total}")
+        if legacy_run:
+            continue
+        if phase == "unchanged" and command == "run":
+            if row["module"]["reasons"]["not_queried"]["graph_hit"] != total:
+                raise ValueError("expected a native graph hit")
+            continue
+        misses = dict(cold=total, unchanged=0, body=1, public=total - modules + 2)[phase]
+        for stage, passes in [("module", 1), ("adapted", 2)]:
+            counts = row[stage]
+            if (
+                counts["hit"] != passes * (total - misses)
+                or counts["miss"] != passes * misses
+                or counts["store_skipped"]
+                or counts["restore_failed"]
+            ):
+                raise ValueError(f"{command} {phase} {stage}: {counts}")
+
 
 
 def main():
@@ -194,11 +338,25 @@ def main():
         "--report-modules", type=int, metavar="N",
         help="only measure check and one filtered test in an N-module package",
     )
+    parser.add_argument(
+        "--mixed-modules", type=int, metavar="N",
+        help="measure check, filtered test and native run on N mixed modules",
+    )
+    parser.add_argument(
+        "--legacy-run", action="store_true",
+        help="measure older compilers without reuse assertions or run reports",
+    )
     args = parser.parse_args()
     compiler = args.stage2.resolve(strict=True)
     raise_stack_limit()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
+        if args.mixed_modules is not None:
+            if args.mixed_modules < 5:
+                parser.error("--mixed-modules must be at least 5")
+            for command in ("check", "test", "run"):
+                mixed_package(compiler, root / command, args.mixed_modules, command, args.legacy_run)
+            return
         if args.report_modules is not None:
             if args.report_modules < 3:
                 parser.error("--report-modules must be at least 3")

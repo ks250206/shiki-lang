@@ -959,8 +959,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                 .with(|slot| slot.borrow().clone())
                 .unwrap_or_else(|| std::env::args().skip(1).collect());
             crate::incremental::options(&mut args);
-            if matches!(args.first().map(String::as_str), Some("check" | "test"))
-                && crate::incremental::report::enabled()
+            if matches!(
+                args.first().map(String::as_str),
+                Some("check" | "test" | "run")
+            ) && crate::incremental::report::enabled()
             {
                 args.insert(1, "--cache-report".into());
             }
