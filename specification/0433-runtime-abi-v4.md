@@ -160,7 +160,7 @@ CoW の回数は変わらず、対象バイト数は減った。総コピー量�
 GCC の release ビルドでは共通ランタイム内の分岐先等のパディングを抑え、
 表示のディスパッチ部分をサイズ優先にする。データのアラインメントは変えない。
 
-## 検証と残る判定
+## 統合前の検証と残る判定
 
 - Stage 0 の固定ファイルと Cargo.lock は不変。リリース版の
   `shiki check compiler/main.shiki` と、R2 で生成した Stage 2 自身による
@@ -190,3 +190,71 @@ GCC の release ビルドでは共通ランタイム内の分岐先等のパデ�
   比較元と候補の CLI で移行を確認した。別途、両版の既定の WASI 出力には
   `shiki_abi_version` エクスポートがなく、独立した Edition レビューの
   該当検査は通らない。ビルド記録の ABI 検査とこの検査は区別する。
+
+## Wave 2 統合時の Linux 構造予算
+
+Wave 2 の `1a7d0b1f` に対し、`0c7b0743` の release 版で
+`scripts/bench_regression.py check` を実行した。Linux x86-64 の 21 入力で
+Core と auto の計 42 経路がすべて Stage 2 の Core を通り、出力と診断 2 件が
+一致した。各入力の計数を 2 回照合し、旧予算の許容幅を超えたのは 13 項目だった。
+入力ハッシュ、指標、単位、許容幅、Windows 予算を維持し、Linux の 326 項目のうち
+41 項目を引き下げ、35 項目を引き上げた。250 項目は同値。RSS はこの検査の対象外。
+
+- `native/value_adt` の論理確保は 201,946 回から 75,883 回、CoW は
+  4,085,824 B から 2,723,904 B に減った。列の構築時に取り込む payload も
+  計数するため、総コピー量は 4,811,520 B 増えた。
+- `native/direct_calls/presence` の retain と release はそれぞれ 3 回増えた。
+  タグだけを使う呼出しでは配列構築の固定費と反復中の費用を分け、Some の
+  読み出しが 63 回増えても retain の増分が 63 回以下であることを検査する。
+- `regression/json` は論理確保、参照操作、命令数と同期が増えた。
+  アロケータへの要求は 116,067 回から 112,071 回、要求量は
+  14,837,573 B から 13,615,669 B に減った。`regression/text` の要求量は
+  128,016 B 増えた。実行ファイルは全 21 件で大きくなった。
+
+引き上げた全項目を以下に示す。単位は `*_bytes` が B、その他は回数。
+
+| 入力 | 指標 | Wave 2 | 統合後 |
+| --- | --- | ---: | ---: |
+| `native/baseline/adt` | `binary_bytes` | 564,864 | 567,872 |
+| `native/baseline/arrays` | `requested_bytes` | 296,024 | 296,072 |
+| `native/baseline/arrays` | `binary_bytes` | 564,824 | 567,840 |
+| `native/baseline/parallel` | `binary_bytes` | 582,304 | 589,440 |
+| `native/baseline/slots` | `binary_bytes` | 564,864 | 567,872 |
+| `native/direct_calls/options` | `binary_bytes` | 569,024 | 576,136 |
+| `native/direct_calls/presence` | `retain_count` | 3,000,003 | 3,000,006 |
+| `native/direct_calls/presence` | `release_count` | 3,000,007 | 3,000,010 |
+| `native/direct_calls/presence` | `requested_bytes` | 262,912 | 262,944 |
+| `native/direct_calls/presence` | `binary_bytes` | 564,896 | 567,904 |
+| `native/direct_calls/scalars` | `requested_bytes` | 262,632 | 262,648 |
+| `native/direct_calls/scalars` | `binary_bytes` | 560,768 | 563,776 |
+| `native/fixed_adt/trees` | `binary_bytes` | 569,024 | 572,040 |
+| `native/reuse/ast` | `binary_bytes` | 577,216 | 580,232 |
+| `native/reuse/red_black` | `binary_bytes` | 585,448 | 588,456 |
+| `native/reuse/tree_shared` | `binary_bytes` | 564,928 | 567,944 |
+| `native/reuse/tree_unique` | `binary_bytes` | 564,928 | 567,944 |
+| `native/sroa/adt` | `binary_bytes` | 560,768 | 563,776 |
+| `native/sroa/codec` | `binary_bytes` | 564,864 | 567,872 |
+| `native/value_adt` | `copy_bytes` | 4,086,016 | 8,897,536 |
+| `native/value_adt` | `binary_bytes` | 610,088 | 621,296 |
+| `native/value_text` | `binary_bytes` | 635,208 | 642,312 |
+| `regression/containers` | `binary_bytes` | 656,120 | 663,224 |
+| `regression/iterators` | `requested_bytes` | 26,249,584 | 26,249,616 |
+| `regression/iterators` | `binary_bytes` | 602,008 | 605,016 |
+| `regression/json` | `alloc_count` | 77,342 | 81,343 |
+| `regression/json` | `retain_count` | 233,017 | 251,019 |
+| `regression/json` | `release_count` | 310,359 | 332,362 |
+| `regression/json` | `opcode_count` | 324,694 | 326,693 |
+| `regression/json` | `sync_count` | 104,355 | 106,354 |
+| `regression/json` | `binary_bytes` | 1,089,536 | 1,113,024 |
+| `regression/text` | `requested_bytes` | 7,669,052 | 7,797,068 |
+| `regression/text` | `binary_bytes` | 577,184 | 584,288 |
+| `simd/dot_scalar` | `requested_bytes` | 520,808 | 520,872 |
+| `simd/dot_scalar` | `binary_bytes` | 573,088 | 576,096 |
+
+### Stage 2 のサイズ
+
+構造予算の計測に使用した Linux の Stage 2 は Core 6,566 インスタンス
+（上限 8,192）。実行ファイルは Wave 2 の 72,066,936 B から 76,172,528 B に
+増えた（+4,105,592 B、+5.69691488%）。[ADR 0353](0353-abi-v4-evaluation.md)
+の Stage 2 サイズ目標（+1% 以内）は未達。上の個別プログラムの構造予算更新で
+この目標は変更しない。
