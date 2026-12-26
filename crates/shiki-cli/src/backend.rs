@@ -510,14 +510,37 @@ fn runtime_error_decodes_effect_and_cancellation_codes_278() {
     );
 }
 
+#[cfg(not(shiki_embedded_stage2))]
+fn is_compiled_stage2_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    magic == *b"\x7fELF"
+        || magic.starts_with(b"MZ")
+        || matches!(
+            magic,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+        )
+}
+
 // The source-tree CLI can interpret the same WASI emitter as Stage 2.
 // Pass resolved source snapshots on stdin, without granting filesystem access.
 pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
     let mut command = {
         #[cfg(not(shiki_embedded_stage2))]
-        if std::env::var("SHIKI_FRONTEND").as_deref() != Ok("stage0")
+        if !crate::frontend::stage0_selected()
             && let Some(binary) = std::env::var_os("SHIKI_STAGE2_BIN")
-            && Path::new(&binary).is_file()
+            && is_compiled_stage2_binary(Path::new(&binary))
         {
             Command::new(binary)
         } else {

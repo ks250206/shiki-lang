@@ -233,7 +233,7 @@ fn stage0_requested(args: impl Iterator<Item = String>) -> bool {
 }
 
 /// Whether the user selected Stage 0, also on a build with Stage 2.
-fn stage0_selected() -> bool {
+pub(crate) fn stage0_selected() -> bool {
     env::var("SHIKI_FRONTEND").as_deref() == Ok("stage0") || stage0_requested(env::args().skip(1))
 }
 
