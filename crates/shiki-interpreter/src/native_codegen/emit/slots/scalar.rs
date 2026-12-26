@@ -239,6 +239,9 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn load(&mut self, id: ValueId, offset: i32, ty: Type) -> Value {
+        if let Some(value) = self.heap_load(id, offset) {
+            return value;
+        }
         let addr = self.address(id);
         self.body
             .b
@@ -582,12 +585,18 @@ impl<M: Module> Slots<'_, '_, M> {
             let ok = self.cold(bad);
             // Only the error path needs the index Slot for the formatted diagnostic.
             // Do not mark it synchronized on the success path.
-            self.spill(index);
-            // The failed check never writes a result. Its scalar destination
-            // may not even have a Slot, so name the index instead.
-            let dst = self.map.get(i.result.id).unwrap_or(self.map.slot(index));
-            let site = self.site(i.result.span, dst, 0, &[source, index], &[])?;
-            self.operation(site, if bytes { 41 } else { 15 });
+            if self.heap.is_some() {
+                self.stage(&[source, index])?;
+                let site = self.body.site(i.result.span, 0, 0, &[1, 2], &[])?;
+                self.operation(site, if bytes { 41 } else { 15 });
+            } else {
+                self.spill(index);
+                // The failed check never writes a result. Its scalar destination
+                // may not even have a Slot, so name the index instead.
+                let dst = self.map.get(i.result.id).unwrap_or(self.map.slot(index));
+                let site = self.site(i.result.span, dst, 0, &[source, index], &[])?;
+                self.operation(site, if bytes { 41 } else { 15 });
+            }
             self.body.b.ins().jump(failure, &[]);
             self.body.b.switch_to_block(ok);
         }

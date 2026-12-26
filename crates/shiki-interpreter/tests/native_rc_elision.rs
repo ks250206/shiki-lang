@@ -620,3 +620,64 @@ fn escaping_and_effect_arguments_still_require_owners() {
     assert!(abi::verify_plan(&plan).is_err());
     jit_counts(src);
 }
+
+#[test]
+fn direct_pins_propagate_across_projections_calls_and_joins() {
+    let src = include_str!("../../../benchmarks/native/heap_calls/forward.shiki");
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let verified = ir::verify(&core).unwrap();
+    let mut plan = abi::lower(&verified).unwrap();
+    abi::verify_repr_plan(&verified, &plan, true).unwrap();
+    for (name, n) in [("read", 1), ("relay", 2)] {
+        let idx = core
+            .functions
+            .iter()
+            .position(|f| f.signature.item.name == name)
+            .unwrap();
+        let summary = &plan.functions[idx].escape;
+        let args = &core.functions[idx].blocks[0].params;
+        assert_eq!(
+            summary.non_escaping,
+            args[..n].iter().map(|d| d.id).collect()
+        );
+        assert!(summary.pinned.len() > n, "{name}: {summary:?}");
+    }
+    plan.functions[0].escape.pinned.clear();
+    assert_eq!(
+        abi::verify_repr_plan(&verified, &plan, true),
+        Err("direct pin contract")
+    );
+}
+
+#[test]
+fn mutations_and_escaped_aliases_reject_transitive_pins() {
+    let src = r#"
+fn modify(mut xs: Array[Int], old: Array[Int]) -> Int {
+  xs[0] = 99
+  old[0] + xs[0]
+}
+fn relay(a: Array[Int], b: Array[Int], k: Bool) -> Int {
+  let x = if k { a } else { b }
+  modify(x, x)
+}
+fn escape(xs: Array[Int]) -> Array[Int] { xs }
+fn main() {
+  let a = [3]
+  assert relay(escape(a), [5], true) == 102
+  assert a[0] == 3
+}
+"#;
+    let plan = plan_of(src);
+    assert!(
+        !plan.functions[0]
+            .escape
+            .non_escaping
+            .contains(&plan.functions[0].blocks[0].inputs[0])
+    );
+    for f in &plan.functions[1..3] {
+        assert!(f.escape.non_escaping.is_empty());
+    }
+    assert_eq!(ok_counts(src).cow_count, 1);
+}

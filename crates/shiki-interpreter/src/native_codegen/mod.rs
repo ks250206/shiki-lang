@@ -154,6 +154,7 @@ struct Policy {
     /// Issue #610: pass `Option` values of scalars between frameless
     /// functions. Off with `composite-calls`, which leaves scalars only.
     composite_calls: bool,
+    heap_calls: bool,
 }
 
 impl Policy {
@@ -164,6 +165,7 @@ impl Policy {
             bce: config.is_enabled(ir::opt::OptPass::BoundsCheckElim),
             slot_compression: config.slot_compression,
             composite_calls: config.composite_calls,
+            heap_calls: config.heap_calls,
         }
     }
 
@@ -1288,7 +1290,22 @@ fn generate_internal<M: Module>(
     if out.slots {
         emit::slots::imports(m, config.value_ops)?;
         if rt.adapters.is_empty() {
-            for call in emit::slots::direct_calls(funcs, &plan.functions, policy.composite_calls) {
+            for call in emit::slots::direct_calls(
+                program.program(),
+                config.option_repr && policy.heap_calls,
+                if m.isa()
+                    .triple()
+                    .architecture
+                    .to_string()
+                    .starts_with("aarch64")
+                {
+                    4
+                } else {
+                    1
+                },
+                &plan.functions,
+                policy.composite_calls,
+            ) {
                 rt.exclusions.push(call.as_ref().err().cloned());
                 rt.direct.push(call.ok());
             }
@@ -1306,9 +1323,10 @@ fn generate_internal<M: Module>(
         if out.slots
             && let Some(call) = rt.direct[n].as_ref().filter(|call| !call.uniform())
         {
-            // Private direct calls pass (context, result pointer, lanes...).
+            // Private calls pass context, optional parent/destination and typed lanes.
             // Zero-argument entries keep the external JIT/object signature.
-            sig.params.extend([AbiParam::new(ptr); 2]);
+            sig.params
+                .extend(std::iter::repeat_n(AbiParam::new(ptr), call.prefix()));
             sig.params.extend(call.lanes().map(AbiParam::new));
             // Only private direct calls lack a Counts argument.
             if rt.instrument {
@@ -1334,6 +1352,12 @@ fn generate_internal<M: Module>(
                 .extend(layout.args.into_iter().map(|s| param(ptr, s)));
         }
         sig.returns.push(AbiParam::new(I32));
+        if out.slots
+            && let Some(call) = &rt.direct[n]
+            && call.registers
+        {
+            sig.returns.extend(call.result.lanes().map(AbiParam::new));
+        }
         out.functions
             .push(m.declare_function(&format!("shiki_fn_{n}"), Linkage::Local, &sig)?);
         out.frames.push(Frame {

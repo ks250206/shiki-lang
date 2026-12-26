@@ -1,0 +1,642 @@
+//! Private register bundles and temporary C value-operation operands (ADR 0425).
+use super::*;
+use cranelift_frontend::Variable;
+use direct::Pass;
+use scalar::{INNER, KIND, LEN, OWNER, PTR};
+
+const MAX_OPERANDS: usize = 8;
+const MAX_ARGUMENT_WORDS: usize = 12;
+
+pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass> {
+    if let Some(pass) = Pass::of(ty, Some(repr), true) {
+        return Some(pass);
+    }
+    Some(match (ty, repr) {
+        (IrTy::Array(t) | IrTy::Slice(t), _) => Pass::View(if **t == IrTy::Int { 16 } else { 4 }),
+        (IrTy::String | IrTy::StrView, _) => Pass::View(3),
+        (IrTy::Octets, _) => Pass::View(15),
+        (IrTy::Function(..), _) => Pass::Closure,
+        (IrTy::Adt(_, args), Repr::InlineResult(_)) => {
+            let kind = |t: &IrTy| match t {
+                IrTy::Unit => 0,
+                IrTy::Int => 1,
+                IrTy::Bool => 2,
+                _ => unreachable!(),
+            };
+            Pass::Result([kind(&args[0]), kind(&args[1])])
+        }
+        (IrTy::Adt(id, _), Repr::BoxedAdt) => {
+            let adt = &p.adts[id.0];
+            // A packed complex number, a table cursor, a Cell, a provider
+            // handle and inline Option[F64] cannot be rebuilt from Header.
+            let name = &adt.item.name;
+            if (name.starts_with('@') && name != shiki_syntax::TUPLE)
+                || name.starts_with('$')
+                || name.starts_with("<prelude>")
+                || name.starts_with("std::")
+                || name.starts_with("std.")
+                || abi::is_builtin_option_adt(adt)
+                || abi::is_builtin_result_adt(adt)
+            {
+                return None;
+            }
+            let kind = match &adt.shape {
+                Shape::Record(fields)
+                    if !fields
+                        .iter()
+                        .any(|f| matches!(f.item.name.as_str(), "0" | "@inner")) =>
+                {
+                    5
+                }
+                _ => 6,
+            };
+            Pass::Boxed(kind)
+        }
+        _ => return None,
+    })
+}
+
+pub(super) fn convention(
+    p: &Program<Function>,
+    f: &Function,
+    plan: &abi::Frame,
+) -> Option<DirectCall> {
+    if !plan.rc_elision
+        || f.lifted.is_some()
+        || f.declaration.is_some()
+        || f.parallel_leaf()
+        || !plan.boundaries.is_empty()
+        || f.signature.params.is_empty()
+        || f.signature.params.iter().any(|p| p.local)
+        || f.signature.item.name.starts_with("<prelude>")
+        || crate::simd::native_kernel(&f.signature.item.name, f.signature.params.len()).is_some()
+        || plan.blocks.iter().any(|b| {
+            !b.tokens.is_empty()
+                || b.exits.iter().any(|edge| !edge.acquire.is_empty())
+                || b.steps
+                    .iter()
+                    .any(|s| s.acquire.is_some() || s.consume.is_some())
+        })
+    {
+        return None;
+    }
+    // Keep the existing versioned/SIMD array loop ABI. Its clones share
+    // owner slots, including the CoW redispatch and cold polling edges.
+    // Only scalar buffers have lane-specialized loops. An array of
+    // boxed expressions or strings can use the normal owner copy rules.
+    let scalar_buffer = f.blocks.iter().any(|b| {
+        b.params
+            .iter()
+            .chain(b.instructions.iter().map(|i| &i.result))
+            .any(|d| {
+                matches!(&d.ty, IrTy::Array(item) | IrTy::Slice(item)
+            if matches!(**item,IrTy::Int | IrTy::Bool | IrTy::F32 | IrTy::F64))
+            })
+    });
+    if scalar_buffer
+        && loop_edges(f).iter().any(|(b, _)| {
+            !matches!(
+                f.blocks[*b].terminator.as_ref().unwrap().kind,
+                Exit::TailJump(_)
+            )
+        })
+    {
+        return None;
+    }
+    let mut values = BTreeMap::new();
+    let mut scratch = 0;
+    let mut result = None;
+    for (values_index, b) in f.blocks.iter().enumerate() {
+        for d in b
+            .params
+            .iter()
+            .chain(b.instructions.iter().map(|i| &i.result))
+        {
+            values.insert(d.id, pass(p, &d.ty, plan.values[&d.id])?);
+        }
+        for (i, step) in b.instructions.iter().zip(&plan.blocks[values_index].steps) {
+            match &i.op {
+                Op::Handle(..)
+                | Op::HandleGroup(..)
+                | Op::MakeDyn { .. }
+                | Op::Call {
+                    target: Callee::Dyn { .. },
+                    ..
+                }
+                | Op::Intrinsic(ir::intrinsic::Intrinsic::ProviderCall, _) => return None,
+                Op::Perform(id, _)
+                    if !ir::CONSOLE.contains(&p.operations[id.0].item.name.as_str()) =>
+                {
+                    return None;
+                }
+                Op::Call {
+                    target: Callee::Direct(_),
+                    ..
+                } => (),
+                Op::Field(v, _) if !step.take || plan.escape.pinned.contains(v) => (),
+                Op::Variant(..)
+                    if matches!(
+                        plan.values[&i.result.id],
+                        Repr::InlineResult(_) | Repr::InlineOption(_)
+                    ) => {}
+                Op::Literal(_)
+                | Op::Not(_)
+                | Op::Compare(..)
+                | Op::CheckedAdd(..)
+                | Op::CheckedSub(..)
+                | Op::CheckedMul(..)
+                | Op::CheckedDiv(..)
+                | Op::CheckedRem(..)
+                | Op::CheckedNeg(_)
+                | Op::IsVariant(..)
+                | Op::ByteLength(_) => (),
+                _ => scratch = scratch.max(ir::seq::operands(&i.op).len() + 1),
+            }
+        }
+        match &b.terminator.as_ref()?.kind {
+            Exit::Return(v) => result = Some(*v),
+            Exit::Trap { .. } => scratch = scratch.max(3),
+            _ => (),
+        }
+    }
+    if scratch > MAX_OPERANDS + 1 {
+        return None;
+    }
+    if !values.values().any(|p| p.is_composite()) {
+        return None;
+    }
+    let params: Vec<_> = f.blocks[0].params.iter().map(|d| values[&d.id]).collect();
+    let result = result
+        .map(|v| values[&v])
+        .or_else(|| Pass::of(&f.signature.result, None, true))?;
+    if params.iter().flat_map(|p| p.lanes()).count() > MAX_ARGUMENT_WORDS {
+        return None;
+    }
+    let pins = plan.escape.pinned.clone();
+    let borrowed = f.blocks[0]
+        .params
+        .iter()
+        .map(|d| pins.contains(&d.id))
+        .collect();
+    Some(DirectCall {
+        composite: values.values().any(|p| p.is_composite()),
+        params,
+        result,
+        borrowed,
+        registers: false,
+        heap: Some(
+            Layout {
+                values,
+                pins,
+                scratch,
+            }
+            .into(),
+        ),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Layout {
+    pub values: BTreeMap<ValueId, Pass>,
+    pub pins: BTreeSet<ValueId>,
+    pub scratch: usize,
+}
+
+pub(super) struct Bundles {
+    pub values: BTreeMap<ValueId, Pass>,
+    pub vars: BTreeMap<ValueId, (Pass, Vec<Variable>)>,
+    pub pins: BTreeSet<ValueId>,
+}
+
+impl Layout {
+    pub fn declare(&self, b: &mut FunctionBuilder<'_>) -> Bundles {
+        let mut vars = BTreeMap::new();
+        for (&id, &pass) in &self.values {
+            if pass.owner() {
+                vars.insert(
+                    id,
+                    (pass, pass.lanes().map(|ty| b.declare_var(ty)).collect()),
+                );
+            }
+        }
+        Bundles {
+            values: self.values.clone(),
+            vars,
+            pins: self.pins.clone(),
+        }
+    }
+}
+
+// Specialize only closed, projection-only return sites. No reboxing, and no
+// delayed allocation that could move an allocation failure into the caller.
+pub(super) fn select_results(
+    p: &Program<Function>,
+    plans: &[abi::Frame],
+    calls: &mut [Result<DirectCall, Exclusion>],
+) {
+    let mut candidates = BTreeMap::new();
+    for (n, f) in p.functions.iter().enumerate() {
+        let Ok(call) = &calls[n] else { continue };
+        if !matches!(call.result, Pass::Boxed(_)) {
+            continue;
+        }
+        let [b] = &f.blocks[..] else { continue };
+        let Some(i) = b.instructions.last() else {
+            continue;
+        };
+        if !matches!(b.terminator.as_ref().unwrap().kind,Exit::Return(v) if v==i.result.id) {
+            continue;
+        }
+        let fields = match &i.op {
+            Op::Record(fs) => fs.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+            _ => continue,
+        };
+        if (1..=MAX_OPERANDS).contains(&fields.len())
+            && fields.iter().all(|v| {
+                matches!(
+                    plans[n].values[v],
+                    Repr::Number(Scalar::I64 | Scalar::U8 | Scalar::U32)
+                )
+            })
+        {
+            candidates.insert(n, fields.len());
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    for (n, f) in p.functions.iter().enumerate() {
+        let mut uses = BTreeMap::<ValueId, Vec<Option<usize>>>::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for (i, s) in b.instructions.iter().zip(&plans[n].blocks[bi].steps) {
+                for v in ir::seq::operands(&i.op) {
+                    let field = matches!(i.op, Op::Field(..)) && s.acquire.is_none();
+                    uses.entry(v).or_default().push(field.then_some(bi));
+                }
+            }
+            for v in ir::seq::exit_uses(&b.terminator.as_ref().unwrap().kind) {
+                uses.entry(v).or_default().push(None);
+            }
+        }
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for i in &b.instructions {
+                if let Op::Call {
+                    target: Callee::Direct(id),
+                    ..
+                } = i.op
+                    && (!uses
+                        .get(&i.result.id)
+                        .is_some_and(|u| u.iter().all(|x| *x == Some(bi)))
+                        || plans[n].blocks[bi]
+                            .exits
+                            .iter()
+                            .any(|e| e.acquire.iter().any(|t| t.slot == i.result.id)))
+                {
+                    candidates.remove(&id.0);
+                }
+            }
+        }
+    }
+    for (id, n) in candidates {
+        let call = calls[id].as_mut().unwrap();
+        call.result = Pass::Fields(n);
+        let f = &p.functions[id];
+        if f.blocks[0].instructions.iter().rev().skip(1).all(|i| {
+            matches!(
+                i.op,
+                Op::Literal(_)
+                    | Op::CheckedAdd(..)
+                    | Op::CheckedSub(..)
+                    | Op::CheckedMul(..)
+                    | Op::CheckedDiv(..)
+                    | Op::CheckedRem(..)
+                    | Op::CheckedNeg(..)
+            )
+        }) {
+            std::sync::Arc::make_mut(call.heap.as_mut().unwrap()).scratch = 0;
+        }
+    }
+}
+
+impl<M: Module> Slots<'_, '_, M> {
+    pub(super) fn retain_owner(&mut self, owner: Value) {
+        self.body.helper("shiki_rt_retain", &[self.counts, owner]);
+    }
+    pub(super) fn forget(&mut self, id: ValueId) {
+        let zero = self.body.b.ins().iconst(I64, 0);
+        if let Some(h) = &self.heap {
+            if !h.pins.contains(&id) {
+                self.body.b.def_var(h.vars[&id].1[0], zero);
+            }
+        } else {
+            let at = self.address(id);
+            self.body
+                .b
+                .ins()
+                .store(MemFlagsData::new(), zero, at, OWNER);
+        }
+    }
+    pub(super) fn drop_owner(&mut self, id: ValueId) {
+        let h = self.heap.as_ref().unwrap();
+        if h.pins.contains(&id) || self.fields.contains_key(&id) {
+            return;
+        }
+        let owner = self.body.b.use_var(h.vars[&id].1[0]);
+        self.body.helper("shiki_rt_release", &[self.counts, owner]);
+        self.forget(id);
+    }
+    pub(super) fn cleanup(&mut self, actions: &[Action]) {
+        for a in actions {
+            if let Action::Release(v) = a {
+                self.drop_owner(*v);
+            }
+        }
+    }
+    pub(super) fn bundle(&mut self, id: ValueId, pass: Pass) -> Vec<Value> {
+        if let Some(h) = &self.heap {
+            h.vars[&id]
+                .1
+                .iter()
+                .map(|&v| self.body.b.use_var(v))
+                .collect()
+        } else {
+            self.unpack_slot(id, pass)
+        }
+    }
+    pub(super) fn unpack_slot(&mut self, id: ValueId, pass: Pass) -> Vec<Value> {
+        let at = self.address(id);
+        self.unpack(at, pass)
+    }
+    fn unpack(&mut self, at: Value, pass: Pass) -> Vec<Value> {
+        let b = &mut self.body.b;
+        let mut load = |off| b.ins().load(I64, MemFlagsData::new(), at, off);
+        match pass {
+            Pass::Scalar(ty) => vec![b.ins().load(ty, MemFlagsData::new(), at, 0)],
+            Pass::Boxed(_) => vec![load(OWNER)],
+            Pass::View(_) => vec![load(OWNER), load(PTR), load(LEN)],
+            Pass::Closure => vec![load(OWNER), load(0)],
+            Pass::Option { payload: false, .. } => vec![load(0)],
+            Pass::Option { .. } | Pass::Result(_) => vec![load(0), load(LEN)],
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn heap_load(&mut self, id: ValueId, off: i32) -> Option<Value> {
+        let (pass, vars) = self.heap.as_ref()?.vars.get(&id)?;
+        let b = &mut self.body.b;
+        let owner = b.use_var(vars[0]);
+        Some(match (pass, off) {
+            (_, OWNER) => owner,
+            (Pass::View(_), PTR) | (Pass::Closure, 0) => b.use_var(vars[1]),
+            (Pass::View(_), LEN) => b.use_var(vars[2]),
+            (Pass::Boxed(_), 0) => b.ins().uload32(MemFlagsData::new(), owner, 8),
+            (Pass::Boxed(_), PTR) => b.ins().load(I64, MemFlagsData::new(), owner, 56),
+            _ => unreachable!("unexpected bundle read {pass:?} at {off}"),
+        })
+    }
+
+    /// Materialize a complete Slot only for a C operand or a framed caller.
+    pub(super) fn materialize(
+        &mut self,
+        at: Value,
+        pass: Pass,
+        lanes: &[Value],
+    ) -> Result<(), Error> {
+        let names = match pass {
+            Pass::Option { .. } => Some(self.body.option_names()?),
+            Pass::Result(_) => Some(self.body.data(b"Ok\0\0\0\0\0\0Err\0".to_vec())?),
+            _ => None,
+        };
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        let z = b.ins().iconst(I64, 0);
+        let none = b.ins().iconst(I32, 0);
+        let x = lanes[0];
+        let (word, kind, inner, owner, ptr, len) = match pass {
+            Pass::Boxed(_) | Pass::Closure => {
+                let tag = if pass == Pass::Closure {
+                    lanes[1]
+                } else {
+                    b.ins().uload32(flags, x, 8)
+                };
+                let len = b.ins().load(I64, flags, x, 16);
+                let fields = b.ins().load(I64, flags, x, 56);
+                // A static nullary constructor stores its name after Header.
+                let literal = b.ins().iadd_imm_s(x, 80);
+                let ptr = b.ins().select(fields, fields, literal);
+                let kind = b
+                    .ins()
+                    .iconst(I32, if let Pass::Boxed(k) = pass { k } else { 8 });
+                (tag, kind, none, x, ptr, len)
+            }
+            Pass::View(k) => {
+                let mut kind = b.ins().iconst(I32, k);
+                if k == 16 {
+                    let width = b.ins().load(I64, flags, x, 64);
+                    let byte = b.ins().icmp_imm_s(IntCC::Equal, width, 1);
+                    let array = b.ins().iconst(I32, 4);
+                    kind = b.ins().select(byte, kind, array);
+                }
+                (z, kind, none, x, lanes[1], lanes[2])
+            }
+            Pass::Option { .. } | Pass::Result(_) => {
+                let inline = b.ins().iconst(I32, 11);
+                let (outer, inner) = match pass {
+                    Pass::Option { kind, .. } => {
+                        let empty = b.ins().iconst(I32, 10);
+                        let some = b.ins().iconst(I32, kind);
+                        (
+                            b.ins().select(x, inline, empty),
+                            b.ins().select(x, some, none),
+                        )
+                    }
+                    Pass::Result([ok, err]) => {
+                        let ok = b.ins().iconst(I32, ok);
+                        let err = b.ins().iconst(I32, err);
+                        (inline, b.ins().select(x, err, ok))
+                    }
+                    _ => unreachable!(),
+                };
+                let offset = b.ins().ishl_imm_u(x, 3);
+                let ptr = b.ins().iadd(names.unwrap(), offset);
+                (x, outer, inner, z, ptr, lanes.get(1).copied().unwrap_or(z))
+            }
+            _ => unreachable!(),
+        };
+        for (value, off) in [
+            (word, 0),
+            (kind, KIND),
+            (none, scalar::BORROWED),
+            (inner, INNER),
+            (owner, OWNER),
+            (ptr, PTR),
+            (len, LEN),
+        ] {
+            b.ins().store(flags, value, at, off);
+        }
+        Ok(())
+    }
+
+    fn temp(&mut self, n: usize) -> Value {
+        self.body.b.ins().iadd_imm_s(self.frame, 32 + 48 * n as i64)
+    }
+    pub(super) fn stage(&mut self, ids: &[ValueId]) -> Result<(), Error> {
+        let z = self.body.b.ins().iconst(I64, 0);
+        let out = self.temp(0);
+        // A helper may leave Unit untouched. Other results must initially
+        // have no owner. No other bytes in the buffer are read before use.
+        self.body.b.ins().store(MemFlagsData::new(), z, out, 0);
+        self.body.b.ins().store(MemFlagsData::new(), z, out, OWNER);
+        for (j, &id) in ids.iter().enumerate() {
+            let at = self.temp(j + 1);
+            if let Some(r) = self.regs.get(&id).copied() {
+                let word = self.read(id);
+                let b = &mut self.body.b;
+                let kind = b.ins().iconst(I32, r.kind);
+                let flags = MemFlagsData::new();
+                for off in [8, 16, 24, 32, 40] {
+                    b.ins().store(flags, z, at, off);
+                }
+                b.ins().store(flags, kind, at, KIND);
+                b.ins().store(flags, word, at, 0);
+            } else {
+                let pass = self.heap.as_ref().unwrap().values[&id];
+                let lanes = self.lanes(id, pass);
+                self.materialize(at, pass, &lanes)?;
+                if self.heap.as_ref().unwrap().pins.contains(&id) {
+                    let one = self.body.number(1);
+                    self.body
+                        .b
+                        .ins()
+                        .store(MemFlagsData::new(), one, at, scalar::BORROWED);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_move(&mut self, id: ValueId, index: usize) {
+        let at = self.temp(index);
+        let owner = self.body.b.ins().load(I64, MemFlagsData::new(), at, OWNER);
+        self.body
+            .b
+            .def_var(self.heap.as_ref().unwrap().vars[&id].1[0], owner);
+    }
+
+    pub(super) fn staged_result(&mut self, dst: ValueId) {
+        let pass = self.heap.as_ref().unwrap().values[&dst];
+        let at = self.temp(0);
+        let values = self.unpack(at, pass);
+        self.bind(dst, pass, &values);
+    }
+
+    pub(super) fn heap_value(
+        &mut self,
+        p: &Program<Function>,
+        inst: &Instruction,
+        step: &abi::Step,
+        repr: Repr,
+        failure: Block,
+    ) -> Result<(), Error> {
+        let id = inst.result.id;
+        if let Op::Field(source, k) = inst.op
+            && (!step.take || self.heap.as_ref().unwrap().pins.contains(&source))
+        {
+            let fields = self.load(source, PTR, I64);
+            let at = self.body.b.ins().iadd_imm_s(fields, k.0 as i64 * 48);
+            let pass = self.heap.as_ref().unwrap().values[&id];
+            let values = self.unpack(at, pass);
+            if pass.owner() && !self.heap.as_ref().unwrap().pins.contains(&id) {
+                self.retain_owner(values[0]);
+            }
+            self.bind(id, pass, &values);
+            return Ok(());
+        }
+        let args = ir::seq::operands(&inst.op);
+        self.stage(&args)?;
+        let code = self.value(p, inst, step, repr, args.clone())?;
+        self.check(code, failure);
+        self.staged_result(id);
+        if step.take && matches!(inst.op, Op::View { .. }) {
+            self.refresh_move(args[0], 1);
+        }
+        // A consuming helper either took the operand (null) or left the
+        // old reference to us, e.g. on the CoW copy path.
+        for a in &step.args {
+            if let Action::Move(v) = *a {
+                let pos = args.iter().rposition(|&x| x == v).unwrap();
+                let src = self.temp(pos + 1);
+                let owner = self.body.b.ins().load(I64, MemFlagsData::new(), src, OWNER);
+                self.body.helper("shiki_rt_release", &[self.counts, owner]);
+                self.forget(v);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn heap_edge(
+        &mut self,
+        f: &Function,
+        e: &Edge,
+        selector: Option<ValueId>,
+        t: &abi::Transfer,
+    ) {
+        let params = &f.blocks[e.target.0].params;
+        let payload = params.len() - e.args.len();
+        let mut copies = vec![];
+        let mut actions = t.args.iter();
+        for (j, d) in params.iter().enumerate() {
+            let pass = self.heap.as_ref().unwrap().values[&d.id];
+            let mut retain = true;
+            let values = if j < payload {
+                let src = selector.unwrap();
+                if let Some(pair) = self.pairs.get(&src) {
+                    let b = &mut self.body.b;
+                    vec![match pair.payload {
+                        Some(v) => b.use_var(v),
+                        None => b.ins().iconst(I64, 0),
+                    }]
+                } else {
+                    let fields = self.load(src, PTR, I64);
+                    let at = self.body.b.ins().iadd_imm_s(fields, j as i64 * 48);
+                    self.unpack(at, pass)
+                }
+            } else {
+                let src = e.args[j - payload];
+                if pass.owner() {
+                    retain = actions.next() != Some(&Action::Move(src))
+                        || self.heap.as_ref().unwrap().pins.contains(&src);
+                }
+                if matches!(pass, Pass::Scalar(_)) {
+                    vec![self.edge_value(d.id, src)]
+                } else {
+                    self.lanes(src, pass)
+                }
+            };
+            if pass.owner() && retain && !self.heap.as_ref().unwrap().pins.contains(&d.id) {
+                self.retain_owner(values[0]);
+            }
+            copies.push((d.id, pass, values));
+        }
+        // A staged argument can simultaneously be an unchanged implicit
+        // live-in. The plan then retains both copies and drops the source.
+        // We retained the explicit copy above. Cancel the other retain/drop
+        // pair in place so the dominating SSA value stays live.
+        let through: BTreeSet<_> = actions
+            .filter_map(|a| match a {
+                Action::Retain(v) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        for a in &t.cleanup {
+            if let Action::Release(v) = a
+                && !through.contains(v)
+            {
+                self.drop_owner(*v);
+            }
+        }
+        for (dst, pass, values) in copies {
+            self.bind(dst, pass, &values);
+        }
+    }
+}
