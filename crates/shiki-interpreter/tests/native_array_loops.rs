@@ -1074,3 +1074,143 @@ fn main() {{
         compare(&src.replace("sum(a, 1)", "sum(a, 2)"), Some("SHK-R007"));
     }
 }
+
+// The incoming record can be live only on the header's exit edge. Exercise
+// the actual native entry points, including the frame cleanup in each.
+fn check_overwritten_record(program: &str, expected: &str) {
+    use std::{fs, process::Command};
+
+    let src = format!("struct B {{ x: Int, v: Int }}\n{program}");
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut reference = Vec::new();
+    checked.run(&mut reference).unwrap();
+    assert_eq!(reference, expected.as_bytes());
+
+    let config = NativeOptConfig::default();
+    let jit = jit::compile_with_config(&checked, config).unwrap();
+    let mut counts = jit::Counts::default();
+    let mut output = Vec::new();
+    jit.call_with_output(
+        jit.function("main").unwrap(),
+        None,
+        &mut counts,
+        Some(&mut output),
+    )
+    .unwrap();
+    assert_eq!(output, reference);
+    assert_eq!(counts.alloc_count, counts.free_count);
+    assert_eq!(
+        counts.alloc_count + counts.retain_count,
+        counts.release_count
+    );
+
+    // Successful runs only require the ABI header of the source table.
+    let object = native_codegen::object_with_config(&checked, config, |_, _| {
+        Ok([
+            shiki_interpreter::ABI_VERSION,
+            native_codegen::SLOT_VERSION,
+            0,
+            0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .collect())
+    })
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("program.o"), object).unwrap();
+    fs::write(dir.path().join("runtime.c"), shiki_rt::c_runtime_source()).unwrap();
+    let cc = std::env::var_os("CC")
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
+    let link = Command::new(cc)
+        .current_dir(dir.path())
+        .args(["-std=c99", "runtime.c", "program.o", "-o", "program.exe"])
+        .args(cfg!(unix).then_some("-lm"))
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{link:?}");
+    let aot = Command::new(dir.path().join("program.exe"))
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .output()
+        .unwrap();
+    assert!(aot.status.success(), "{aot:?}");
+    assert_eq!(aot.stdout, reference);
+    assert_eq!(
+        String::from_utf8(aot.stderr).unwrap().replace("\r\n", "\n"),
+        format!(
+            "alloc_count={} free_count={}\nretain_count={} release_count={}\n",
+            counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count
+        )
+    );
+}
+
+#[test]
+fn carried_record_overwritten_before_first_read() {
+    check_overwritten_record(
+        r#"
+fn last(a: Array[B]) -> Int {
+    let mut p = a[0]
+    for i in 0..<a.len() { p = a[i] }
+    p.x
+}
+fn main() effects { Console } { println(last([B { x: 1, v: 2 }, B { x: 3, v: 4 }])) }
+"#,
+        "3\n",
+    );
+}
+
+#[test]
+fn carried_record_read_after_overwrite() {
+    check_overwritten_record(
+        r#"
+fn sum(a: Array[B]) -> Int {
+    let mut p = a[0]
+    let mut t = 0
+    for i in 0..<a.len() { p = a[i]; t += p.x }
+    t + p.v
+}
+fn main() effects { Console } { println(sum([B { x: 1, v: 2 }, B { x: 3, v: 4 }])) }
+"#,
+        "8\n",
+    );
+}
+
+#[test]
+fn carried_record_zero_trip_keeps_initial_value() {
+    check_overwritten_record(
+        r#"
+fn last(a: Array[B]) -> Int {
+    let mut p = B { x: 7, v: 8 }
+    for i in 0..<a.len() { p = a[i] }
+    p.x
+}
+fn main() effects { Console } { println(last([])) }
+"#,
+        "7\n",
+    );
+}
+
+#[test]
+fn carried_record_overwrite_preserves_shared_initial_value() {
+    check_overwritten_record(
+        r#"
+fn last(a: Array[B], p0: B) -> B {
+    let mut p = p0
+    for i in 0..<a.len() { p = a[i] }
+    p
+}
+fn main() effects { Console } {
+    let p0 = B { x: 7, v: 8 }
+    let a = [B { x: 1, v: 2 }, B { x: 3, v: 4 }]
+    let mut p = last(a, p0)
+    p = B { x: p.x + 1, v: p.v }
+    println(p.x)
+    println(p0.x)
+    println(a[1].x)
+}
+"#,
+        "4\n7\n3\n",
+    );
+}

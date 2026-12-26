@@ -436,6 +436,22 @@ fn candidate(
             current = forwarded;
         }
     }
+    // The header edge releases dead Slots *before* dispatch. A record
+    // overwritten unconditionally may be live only on the zero-trip exit.
+    // Check every owner dispatch will load, including the parent Slot of a
+    // projected view (the view itself is defined inside the loop).
+    let inputs = &plan.blocks[l.body].inputs;
+    if arrays.carried.is_some_and(|(id, _)| !inputs.contains(&id))
+        || arrays.lanes.keys().any(|source| {
+            let owner = arrays
+                .projections
+                .get(source)
+                .map_or(source, |(parent, _)| parent);
+            !inputs.contains(owner)
+        })
+    {
+        return None;
+    }
     if arrays
         .projections
         .keys()
