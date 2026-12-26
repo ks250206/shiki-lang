@@ -3,8 +3,7 @@ module testing
 import ast
 import bench
 import core_opt
-import features
-import mono
+import origins
 import shapes
 import wasmgc
 import infer
@@ -135,16 +134,24 @@ pub fn plan(checked: infer.Checked, files: Array[(String, String)], primary: Str
 
 // The selection names source declarations, never indices into a previous
 // lowering. One queue shares all reachable instances across the suite.
-pub fn dispatcher(checked: infer.Checked, files: Array[(String, String)], trace_files: Array[(String, String)], roots: Array[String]) -> Result[String, resolve.Problem] {
-  let p = lower.selected_package(checked, features.native(), trace_files)?
-  let mut jobs = mono.empty()
-  for i in 0..<p.roots {
-    let f = p.functions[i]
-    if f.function.test && roots.contains(f.decl.file.to_string() + ":" + f.function.signature.name.span.start.to_string()) {
-      jobs = mono.push(jobs, mono.Job { rows: [], declaration: None, lifted: None, source: i, args: [] })
+// Generated imports can change file IDs and offsets. Carry qualified names
+// from the original test plan across the rewrite.
+pub fn test_names(checked: infer.Checked, roots: Array[String]) -> Array[String] {
+  let mut names: Array[String] = []
+  for m in checked.g.modules {
+    for f in m.program.functions {
+      let id = f.signature.name
+      if f.test && roots.contains(m.file.to_string() + ":" + id.span.start.to_string()) {
+        names = names.push(m.prefix + id.text)
+      }
     }
   }
-  let program = lower.instances(p, jobs)?
+  names
+}
+
+pub fn dispatcher(checked: infer.Checked, files: Array[(String, String)], trace_files: Array[(String, String)], names: Array[String], entries: Map[String, String], rewritten: origins.Origins) -> Result[String, resolve.Problem] {
+  let p = lower.codec_package(checked, origins.listing(rewritten, trace_files), entries)?
+  let program = origins.program(rewritten, lower.instances(p, lower.test_jobs(p, names))?)
   // The dispatcher consumes one private input line before the guest runs.
   let mut adts = program.adts
   for name in ["Result", "Option"] {
@@ -201,8 +208,8 @@ pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], 
   Ok(())
 }
 
-pub async fn native_bench(checked: infer.Checked, files: Array[(String, String)], pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, has_tests: Bool, trace_files: Array[(String, String)], entry: String) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
-  let p = match hir.package(checked, false) {
+pub async fn native_bench(checked: infer.Checked, files: Array[(String, String)], pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, has_tests: Bool, trace_files: Array[(String, String)], entry: String, entries: Map[String, String], codecs: Bool) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
+  let p = match if codecs { lower.codec_package(checked, trace_files, entries) } else { hir.package(checked, false) } {
     Ok(value) => value,
     Err(d) => {
       if d.code == "SHK-B001" && (await Fs.read_text("\0host-backend")).is_ok() {

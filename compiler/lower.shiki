@@ -11,6 +11,7 @@ import hir
 import features
 import shapes
 import mono
+import native_formats
 import types
 import tensor
 import units
@@ -5970,6 +5971,11 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
         return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
       }
     }
+    // During discovery the generated host wrappers and providers do not
+    // exist yet. Arguments have already been visited. Discard this body.
+    if s.jobs.codecs.is_some() && native_formats.generated_call(n.text) {
+      return emit(cx, s, at, ty, Op.Intrinsic(n.text, vs))
+    }
     let hook = match n.text {
       "Csv.records" => "std.csv.native_records",
       "Csv.record_at" => "std.csv.native_record_at",
@@ -7953,6 +7959,9 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
     vs = vs.push(v)
   }
   let ty = mono.close(cx.p, output, at)?
+  if s.jobs.codecs.is_some() && native_formats.generated_call(n.text) {
+    return emit(cx, s, at, ty, Op.Intrinsic(n.text, vs))
+  }
   if let Some(source) = callee(cx, n) {
     if cx.p.table.native.c_calls {
       let op = hir.op_id(cx.p, "$c." + cx.p.functions[source].name).ok_or(hir.reject(at, "extern C"))?
@@ -10087,14 +10096,6 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       let (s, length) = cfg.emit(s, at, Ty.Int, Op.Length(data))
       return emit(cx, s, at, t, Op.View(data, zero, length))
     },
-    ExprKind.Method(n) if async_field(cx, inferred(cx, c[0])?, n.text) => {
-      let receiver = inferred(cx, c[0])?
-      let field = mono.close(cx.p, field_type(cx, receiver, n.text).unwrap(), at)?
-      let index = field_index(cx, mono.close(cx.p, receiver, at)?, n.text, at)?
-      let (s, value) = emit(cx, s, at, field, Op.Field(vs[0], index))?
-      let row = match field { Ty.Function(_, _, r) => r, _ => return Err(hir.reject(at, "callback field")) }
-      return emit(cx, s, at, t, Op.Call(ir.Callee.Closure(value), vs[1..<vs.len()], row))
-    },
     ExprKind.Method(n) if ir.scientific("ad." + n.text).is_some() && !has_field(cx, inferred(cx, c[0])?, n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => Op.Intrinsic("ad." + n.text, vs),
     ExprKind.Method(n) if ir.scientific("tensor." + n.text).is_some() && is_tensor(mono.close(cx.p, inferred(cx, c[0])?, at)?) => Op.Intrinsic("tensor." + n.text, if n.text == "reshape" { [vs[0]] } else { vs }),
     ExprKind.Method(n) if cx.p.table.library && types.head(inferred(cx, c[0])?) == "Cell" && ["get", "set", "replace", "update"].contains(n.text) => {
@@ -10141,6 +10142,14 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
           return Ok(value)
         }
         return dispatch_in(cx, s, inferred(cx, c[0])?, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), vs, t, at)
+      },
+      _ if async_field(cx, inferred(cx, c[0])?, n.text) => {
+        let receiver = inferred(cx, c[0])?
+        let field = mono.close(cx.p, field_type(cx, receiver, n.text).unwrap(), at)?
+        let index = field_index(cx, mono.close(cx.p, receiver, at)?, n.text, at)?
+        let (s, value) = emit(cx, s, at, field, Op.Field(vs[0], index))?
+        let row = match field { Ty.Function(_, _, r) => r, _ => return Err(hir.reject(at, "callback field")) }
+        return emit(cx, s, at, t, Op.Call(ir.Callee.Closure(value), vs[1..<vs.len()], row))
       },
       "is_empty" if cx.p.table.library && ["Array", "String"].contains(types.head(inferred(cx, c[0])?)) => {
         let op = if inferred(cx, c[0])? == types.Ty.TyString { Op.ByteLength(vs[0]) } else { Op.Length(vs[0]) }
@@ -10493,12 +10502,28 @@ fn root_jobs(p: hir.Package, root: Option[String]) -> Result[mono.Queue, Problem
   Ok(jobs)
 }
 
+pub fn test_jobs(p: hir.Package, names: Array[String]) -> mono.Queue {
+  let mut jobs = mono.empty()
+  for i in 0..<p.roots {
+    let f = p.functions[i]
+    if f.function.test && names.contains(f.name) {
+      jobs = mono.push(jobs, mono.Job { rows: [], declaration: None, lifted: None, source: i, args: [] })
+    }
+  }
+  jobs
+}
+
 // Follow the same static calls, closures and trait selections as the final
 // lowering. No speculative IR is verified, serialized or executed.
-pub fn codec_requests(c: infer.Checked) -> Result[Array[(String, String, types.Ty)], Problem] {
+pub fn codec_requests(c: infer.Checked, action: String, tests: Array[String]) -> Result[Array[(String, String, types.Ty)], Problem] {
   let mut p = selected_package(c, features.native(), [])?
   let plan = async_sm.plan(p)
-  let mut jobs = mono.Queue { codecs: Some([]), ..root_jobs(p, Some("main"))? }
+  let roots = match action {
+    "test" => test_jobs(p, tests),
+    "bench" => root_jobs(p, None)?,
+    _ => root_jobs(p, Some("main"))?,
+  }
+  let mut jobs = mono.Queue { codecs: Some([]), ..roots }
   let mut i = 0
   while i < jobs.items.len() {
     match function(p, plan, jobs, i) {
@@ -10515,12 +10540,16 @@ pub fn codec_requests(c: infer.Checked) -> Result[Array[(String, String, types.T
 }
 
 pub fn native_with_codecs(c: infer.Checked, files: Array[(String, String)], entries: Map[String, String]) -> Result[ir.Program, Problem] {
+  reachable(codec_package(c, files, entries)?, "main")
+}
+
+pub fn codec_package(c: infer.Checked, files: Array[(String, String)], entries: Map[String, String]) -> Result[hir.Package, Problem] {
   let p = selected_package(c, features.native(), files)?
   let mut names = p.by_name
   for (key, name) in entries.iter() {
     if let Some(index) = p.by_name.get(name) { names = names.insert(key, index) }
   }
-  reachable(hir.Package { by_name: names, ..p }, "main")
+  Ok(hir.Package { by_name: names, ..p })
 }
 
 // A problem inside the prelude (or a bundled std module dropping a WIT
@@ -10899,4 +10928,11 @@ fn native_ops_recompute_cell_and_trace_with_extern_c() {
     }
   }
   assert saw_c && saw_dbg
+}
+
+@test
+fn codec_discovery_skips_host_wrappers_before_generation() {
+  let source = "struct Context { body: String }\nimpl Context { fn read[T: Codec](self: Self) -> Result[T, String] { Json.decode(self.body) } }\nasync fn main() effects { Async, Network, LLM } {\n  let text: Result[Int, String] = await Ai.generate(\"42\")\n  let number = await Rpc.call_int(\"example\", \"read\", [1])\n  let ctx = Context { body: \"42\" }\n  let value = ctx.read[Int]()\n}\n"
+  let checked = check.check_package([("@", source)]).unwrap()
+  assert codec_requests(checked, "run", []).unwrap() == [("@", "Json.decode", types.Ty.TyInt)]
 }

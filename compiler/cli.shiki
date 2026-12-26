@@ -894,6 +894,106 @@ pub fn error_text(args: Array[String], message: String) -> String {
   "{\"schemaVersion\":1,\"severity\":\"error\",\"code\":" + sourcemap.quote(code) + ",\"message\":" + sourcemap.quote(message) + "}"
 }
 
+struct Specialized {
+  pkg: Package,
+  checked: infer.Checked,
+  rewritten: origins.Origins,
+  entries: Map[String, String],
+  changed: Bool,
+}
+
+async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(String, String)], initial: origins.Origins, shelf: String, direct: Bool, wasi: Bool, entry: String, json: Bool, action: String, tests: Array[String]) -> Result[Specialized, String] effects { Async, FileSystem } {
+  let mut rewritten = initial
+  let mut codec_entries: Map[String, String] = Map.new()
+  let mut cur_sources = bound
+  let mut cur_checked = checked
+  let mut files = pkg.files
+  let mut traces = pkg.trace_files
+  let mut changed = false
+  // Labels show the text as written, also in copies of generic functions.
+  rewritten = origins.traced(rewritten, cur_checked.g.modules)
+  let mut requests: Array[(String, String, types.Ty)] = []
+  if direct && native_formats.has_codec_methods(cur_checked) {
+    let found = match lower.codec_requests(cur_checked, action, tests) {
+      Err(d) if needs_prelude(d) || d.code == "SHK-B001" && !cur_sources.iter().any(fn(x: (String, String)) { x.0 == "<prelude>" }) => linked(await prelude_parts()?, cur_sources, fn(sources: Array[(String, String)]) {
+        lower.codec_requests(check.check_package(sources)?, action, tests)
+      }),
+      other => other,
+    }
+    requests = found.map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, pkg.files, entry, json) })?
+  }
+  for _ in 0..<4 {
+    let (next_sources, parts, entries) = native_formats.specialize(cur_checked, cur_sources, requests)
+    if !requests.is_empty() {
+      codec_entries = entries
+      requests = []
+    }
+    let need_serde = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.serde" && (x.1.contains("import std.serde") || x.1.contains("Json.parse_value")) })
+    let need_csv = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.csv" && (x.1.contains("import std.csv") || x.1.contains("Csv.columns") || x.1.contains("Csv.records") || x.1.contains("Csv.record_at")) })
+    let mut sources = next_sources
+    if need_serde && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.serde" }) {
+      let lib = ("std.serde", native_formats.open_readers(await Fs.read_text(shelf + "std.serde")?))
+      sources = sources.push(lib)
+    }
+    if need_csv && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.csv" }) {
+      let lib = ("std.csv", await Fs.read_text(shelf + "std.csv")?)
+      sources = sources.push(lib)
+    }
+    if (need_serde || need_csv) && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.octets" }) {
+      let lib = ("std.octets", await Fs.read_text(shelf + "std.octets")?)
+      sources = sources.push(lib)
+    }
+    if (need_serde || need_csv && wasi) && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.wire" }) {
+      let lib = ("std.wire", await Fs.read_text(shelf + "std.wire")?)
+      sources = sources.push(lib)
+    }
+    // An injected import can renumber the modules. Keep the sources in the
+    // order of the file ids, and lead each id to its written file. Injected
+    // providers follow the files of the user, with their module keys as
+    // paths, including for --explain with --no-dbg.
+    let (order, trees) = resolve.order(sources)
+    let ordered = order.iter().map(fn(i: Int) { sources[i] }).collect()
+    if ordered == cur_sources { break }
+    changed = true
+    let mut homes: Array[Int] = []
+    for i in order {
+      if i < cur_sources.len() { homes = homes.push(origins.home(rewritten, i)) } else {
+        homes = homes.push(files.len())
+        files = files.push(sources[i])
+        traces = traces.push(sources[i])
+      }
+    }
+    rewritten = origins.moved(origins.after(rewritten, parts), homes)
+    let placed = rewritten
+    let listed = files
+    let (next, adapted) = check.prepare_with(ordered, trees).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(origins.problem(placed, d), listed, entry, json) })?
+    rewritten = origins.then(rewritten, origins.from_adapted(adapted.origins))
+    cur_checked = origins.checked(rewritten, next)
+    cur_sources = adapted.files
+  }
+  let pkg = if changed { Package { sources: cur_sources, files, trace_files: traces, parsed: Map.new(), ..pkg } } else { pkg }
+  Ok(Specialized { pkg, checked: cur_checked, rewritten, entries: codec_entries, changed })
+}
+
+async fn suite_codecs(pkg: Package, checked: infer.Checked, normalized: check.Adapted, entry: String, json: Bool, action: String, tests: Array[String]) -> Result[Specialized, String] effects { Async, FileSystem } {
+  if !native_formats.needs_specialize(normalized.files) {
+    return Ok(Specialized { pkg, checked, rewritten: origins.none(), entries: Map.new(), changed: false })
+  }
+  let suite = await specialize_codecs(pkg, checked, normalized.files, origins.none(), "\0native:", true, false, entry, json, action, tests)?
+  if action != "bench" || !suite.changed {
+    return Ok(suite)
+  }
+  // resolve.order follows imports only. Add the implicit prelude after
+  // reordering for the benchmark harness, which has no lowering retry.
+  let lib = ("<prelude>", await full_prelude()?)
+  let pkg = suite.pkg
+  let sources = pkg.sources.push(lib)
+  let c = check.check_package(sources).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(origins.problem(suite.rewritten, d), pkg.files, entry, json) })?
+  let rewritten = origins.moved(suite.rewritten, suite.rewritten.homes.push(pkg.files.len()))
+  let pkg = Package { sources, files: pkg.files.push(lib), trace_files: pkg.trace_files.push(lib), ..pkg }
+  Ok(Specialized { pkg, checked: origins.checked(rewritten, c), rewritten, ..suite })
+}
+
 pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Process, Environment, Unsafe } {
   let action = raw[0]
   let mut args = [action]
@@ -1089,7 +1189,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     // Include collection and Result methods used by byte APIs and parallel kernels.
     let package = if package.sources.iter().any(fn(pair: (String, String)) { pair.0 == "std.octets" || testing.uses_parallel(pair.1) }) {
       let lib = ("<prelude>", await full_prelude()?)
-      Package { sources: package.sources.push(lib), files: package.files.push(lib), ..package }
+      Package { sources: package.sources.push(lib), files: package.files.push(lib), trace_files: package.trace_files.push(lib), ..package }
     } else { package }
     let (checked, normalized) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
       Ok(c) => c,
@@ -1132,7 +1232,6 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       // Only preparation can retry with the full prelude. No result or
       // reporter error can re-enter this block after a child starts.
-      let traces = if trace { package.trace_files } else { [] }
       let dir = if selection.stdout == "" { "" } else { await Fs.create_temp_dir(".shiki")? }
       let exe = dir + "/tests.exe"
       defer {
@@ -1141,8 +1240,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         }
       }
       if selection.stdout != "" {
-        let roots = selection.stdout.split(",")
-        let lowered = match testing.dispatcher(checked, package.files, traces, roots) {
+        let names = testing.test_names(checked, selection.stdout.split(","))
+        let suite = await suite_codecs(package, checked, normalized, path, json, action, names)?
+        let package = suite.pkg
+        let traces = if trace { package.trace_files } else { [] }
+        let lowered = match testing.dispatcher(suite.checked, package.files, traces, names, suite.entries, suite.rewritten) {
           Err(d) if d.code == "SHK-B001" && d.message.contains("unsupported Core ") => {
             let lib = ("<prelude>", await full_prelude()?)
             let files = package.files.push(lib)
@@ -1150,7 +1252,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
               Ok(pair) => pair,
               Err(problem) => return Err(sourcemap.diagnostic(problem, files, path, json)),
             }
-            testing.dispatcher(c2, files, traces, roots)
+            testing.dispatcher(c2, files, traces, names, suite.entries, suite.rewritten)
           },
           other => other,
         }
@@ -1177,7 +1279,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       return Ok(())
     }
     await prepare_host(package.sources, check.hosted(normalized, checked))?
-    let ok = match await testing.native_bench(checked, package.files, pattern, json, iterations, warmup, baseline, primary, has_tests, if trace { package.trace_files } else { [] }, path) {
+    let suite = await suite_codecs(package, checked, normalized, path, json, action, [])?
+    let package = suite.pkg
+    let ok = match await testing.native_bench(suite.checked, origins.listing(suite.rewritten, package.files), pattern, json, iterations, warmup, baseline, primary, has_tests, if trace { origins.listing(suite.rewritten, package.trace_files) } else { [] }, path, suite.entries, suite.changed) {
       Ok(value) => value,
       Err(message) => {
         if package.stage2_reason == "" && message.starts_with("SHK-B001 ") && message.contains("unsupported Core ") && (await Fs.read_text("\0host-backend")).is_ok() {
@@ -1598,77 +1702,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let chosen = if direct_codecs { features.native() } else if wasi || gc { features.wasm() } else { features.none() }
   if chosen.language.codecs && checked.is_some() && native_formats.needs_specialize(bound) {
     let shelf = if backend == "interpreter" { "\0native:" } else { shelf }
-    let mut cur_sources = bound
-    let mut cur_checked = checked.unwrap()
-    let mut files = pkg.files
-    let mut traces = pkg.trace_files
-    let mut changed = false
-    // Labels show the text as written, also in copies of generic functions.
-    rewritten = origins.traced(rewritten, cur_checked.g.modules)
-    let mut requests: Array[(String, String, types.Ty)] = []
-    if direct_codecs && native_formats.has_codec_methods(cur_checked) {
-      let found = match lower.codec_requests(cur_checked) {
-        Err(d) if needs_prelude(d) => linked(await prelude_parts()?, cur_sources, fn(sources: Array[(String, String)]) {
-          lower.codec_requests(check.check_package(sources)?)
-        }),
-        other => other,
-      }
-      requests = found.map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(d, pkg.files, entry, json) })?
-    }
-    for _ in 0..<4 {
-      let (next_sources, parts, entries) = native_formats.specialize(cur_checked, cur_sources, requests)
-      if !requests.is_empty() {
-        codec_entries = entries
-        requests = []
-      }
-      let need_serde = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.serde" && (x.1.contains("import std.serde") || x.1.contains("Json.parse_value")) })
-      let need_csv = next_sources.iter().any(fn(x: (String, String)) { x.0 != "std.csv" && (x.1.contains("import std.csv") || x.1.contains("Csv.columns") || x.1.contains("Csv.records") || x.1.contains("Csv.record_at")) })
-      let mut sources = next_sources
-      if need_serde && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.serde" }) {
-        let lib = ("std.serde", native_formats.open_readers(await Fs.read_text(shelf + "std.serde")?))
-        sources = sources.push(lib)
-      }
-      if need_csv && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.csv" }) {
-        let lib = ("std.csv", await Fs.read_text(shelf + "std.csv")?)
-        sources = sources.push(lib)
-      }
-      if (need_serde || need_csv) && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.octets" }) {
-        let lib = ("std.octets", await Fs.read_text(shelf + "std.octets")?)
-        sources = sources.push(lib)
-      }
-      if (need_serde || need_csv && wasi) && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.wire" }) {
-        let lib = ("std.wire", await Fs.read_text(shelf + "std.wire")?)
-        sources = sources.push(lib)
-      }
-      // An injected import can renumber the modules. Keep the sources in the
-      // order of the file ids, and lead each id to its written file. Injected
-      // providers follow the files of the user, with their module keys as
-      // paths, including for --explain with --no-dbg.
-      let (order, trees) = resolve.order(sources)
-      let ordered = order.iter().map(fn(i: Int) { sources[i] }).collect()
-      if ordered == cur_sources { break }
-      changed = true
-      let mut homes: Array[Int] = []
-      for i in order {
-        if i < cur_sources.len() { homes = homes.push(origins.home(rewritten, i)) } else {
-          homes = homes.push(files.len())
-          files = files.push(sources[i])
-          traces = traces.push(sources[i])
-        }
-      }
-      rewritten = origins.moved(origins.after(rewritten, parts), homes)
-      let placed = rewritten
-      let listed = files
-      let (next, adapted) = check.prepare_with(ordered, trees).map_err(fn(d: resolve.Problem) { sourcemap.diagnostic(origins.problem(placed, d), listed, entry, json) })?
-      rewritten = origins.then(rewritten, origins.from_adapted(adapted.origins))
-      cur_checked = origins.checked(rewritten, next)
-      cur_sources = adapted.files
-    }
-    if changed {
-      checked = Some(cur_checked)
+    let generated = await specialize_codecs(pkg, checked.unwrap(), bound, rewritten, shelf, direct_codecs, wasi, entry, json, action, [])?
+    rewritten = generated.rewritten
+    codec_entries = generated.entries
+    if generated.changed {
+      checked = Some(generated.checked)
       before = rewritten
-      pkg = Package { sources: cur_sources, files, trace_files: traces, parsed: Map.new(), ..pkg }
-      if trace { trace_files = traces }
+      pkg = generated.pkg
+      if trace { trace_files = pkg.trace_files }
     }
   }
   // Inspect type arguments too, e.g. a direct fft().is_ok() only

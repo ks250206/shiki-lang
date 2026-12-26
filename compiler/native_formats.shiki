@@ -2973,6 +2973,11 @@ fn is_codec_bound(b: ast.TypeExpr) -> Bool {
 
 pub fn has_codec_methods(c: infer.Checked) -> Bool {
   for md in c.g.modules {
+    for tr in md.program.traits {
+      if tr.defaults.iter().any(has_codec_bound) {
+        return true
+      }
+    }
     for i in md.program.impls {
       if i.methods.iter().any(has_codec_bound) {
         return true
@@ -3073,6 +3078,10 @@ fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int],
     i += 1
   }
   Some(drafts.generate(copied(out, pos, lexed.source.chars.len()), "\n", (fend, fend)))
+}
+
+pub fn generated_call(name: String) -> Bool {
+  HOST_CALLS.contains(name) || name == "Csv.record_at" || format_ops().contains(name)
 }
 
 fn format_ops() -> Array[String] {
@@ -3400,6 +3409,25 @@ pub fn open_readers(source: String) -> String {
   source.replace("\nfn j", "\npub fn j").replace("\nstruct JsonCursor", "\npub struct JsonCursor")
 }
 
+// A DTO may be private to an application module that imports the router.
+// Prefer its defining module, including for containers of that DTO.
+fn dto_home(g: resolve.Globals, t: Ty) -> Option[Int] {
+  if let Ty.TyNamed(q, _) = t {
+    if let Some(r) = g.records.get(q) {
+      return Some(r.home)
+    }
+    if let Some(e) = g.enums.get(q) {
+      return Some(e.home)
+    }
+  }
+  for a in types.parts(t) {
+    if let Some(home) = dto_home(g, a) {
+      return Some(home)
+    }
+  }
+  None
+}
+
 // The rewritten sources, and the parts of each file that changed.
 pub fn specialize(c: infer.Checked, sources: Array[(String, String)], requests: Array[(String, String, Ty)]) -> (Array[(String, String)], Map[Int, Array[drafts.Part]], Map[String, String]) {
   let mut entries: Map[String, String] = Map.new()
@@ -3409,14 +3437,13 @@ pub fn specialize(c: infer.Checked, sources: Array[(String, String)], requests: 
   for (l, t) in c.types { table = table.insert(resolve.packed(l), t) }
   let mut defs_map: Map[Int, Int] = Map.new()
   for (site, target) in c.defs { defs_map = defs_map.insert(resolve.packed(site), resolve.packed(target)) }
-  // A router library need not import the application that defines its
-  // DTO. Generate the helper in the entry module when only it can spell
-  // the type. Keep the key of the original method in either case.
+  // Keep the method key independent of where its helper is emitted.
   let mut by_file: Map[Int, Array[(String, String, Ty)]] = Map.new()
   for (path, op, data) in requests {
     let owner = c.g.modules.iter().find(fn(m: resolve.Module) { m.path == path })
-    let home = match owner {
-      Some(m) if spelling(c.g, m, data).is_some() => m.file,
+    let home = match dto_home(c.g, data) {
+      Some(i) if spelling(c.g, c.g.modules[i], data).is_some() => i,
+      _ if owner.is_some() && spelling(c.g, owner.unwrap(), data).is_some() => owner.unwrap().file,
       _ => 0,
     }
     let local = by_file.get(home).unwrap_or([])

@@ -465,4 +465,6 @@ let app = app.patch_json[Patch]("/users", patch_user)
 
 最初の行で `create_user` の引数が `Input` か検査します。共通のアダプターは `ctx.json_body[Input]()` が成功したときだけ、復号した値をコールバックに渡します。`[T: Codec]` を持つメソッドからは JSON・TOML・YAML の変換を使えます。`Map[Int, Int]` などは呼び出し位置で制約違反になります。
 
-フィールドに `async fn(Input) -> String effects { Async }` を保持し、`await route.handle(input)` で呼び出せます。クロージャーが取り込む値には Send が必要で、効果はフィールドの型に合わせます。中断する処理はコールバックに書きます。Native Core では動的メソッド自体に中断用フレームが必要な場合はコンパイルできません。
+フィールドに `async fn(Input) -> String effects { Async }` を保持し、`await route.handle(input)` で呼び出せます。クロージャーが取り込む値には Send が必要で、効果はフィールドの型に合わせます。取り込みがなくても、非同期関数のフィールドを持つ構造体は Send・Sync の対象外です。Channel で送信したり、`dyn Handler + Send` に変換したりすることはできません。
+
+Codec 制約付きメソッドは Core VM と Native AOT で実行できます。格納したコールバックが `Task.sleep` などで中断する場合は Native AOT を使います。Core VM の `shiki run` はこの操作を拒否します。この例では中断する処理をコールバックにまとめ、動的メソッド自身が中断用フレームを必要としないようにしています。

@@ -2362,7 +2362,7 @@ fn field_attribute_error(p: Input, attrs: Array[Attribute], variants: Bool, layo
   None
 }
 
-fn read_fields(p: Input, open: Int, variants: Bool, layout: String) -> Parsed {
+fn read_fields(p: Input, open: Int, variants: Bool, layout: String, record: Bool) -> Parsed {
   let stop = closing(p, open)
   let mut i = open + 1
   let mut nodes: Array[Node] = []
@@ -2385,7 +2385,7 @@ fn read_fields(p: Input, open: Int, variants: Bool, layout: String) -> Parsed {
       if p.w[i] == "(" { nodes = nodes.concat(type_list_nodes(p, i, 0))
         i = p.close[i] + 1
       } else if p.w[i] == "{" {
-        let fields = read_fields(p, i, false, "")
+        let fields = read_fields(p, i, false, "", false)
         nodes = nodes.concat(fields.nodes)
         i = fields.pos
       }
@@ -2397,7 +2397,7 @@ fn read_fields(p: Input, open: Int, variants: Bool, layout: String) -> Parsed {
       if p.w[i] != ":" {
         return Parsed { nodes: nodes.push(failure(p, i, "expected ':'")), pos: i }
       }
-      let t = type_at(p, nl(p, i + 1), stop, 0, "Field")
+      let t = type_at(p, nl(p, i + 1), stop, 0, if record { "Field" } else { "Payload" })
       nodes = nodes.concat(t.nodes)
       i = t.pos
       if p.w[i] == "=" {
@@ -3448,7 +3448,7 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
   }
   let mut layout = ""
   for attr in h.attrs { if attr.name.text == "bitfield" || attr.name.text == "packet" { layout = attr.name.text } }
-  read_fields(p, i, kind == "Enum", layout)
+  read_fields(p, i, kind == "Enum", layout, kind == "Struct")
 }
 
 // After a testing attribute only visibility and one function modifier

@@ -3282,6 +3282,19 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
       }
       for req in t.methods {
         let member = req.name.text
+        // An inherited method takes precedence over a callable field too.
+        // A blanket receiver has no single entry in the record table.
+        if let Some(impl_info) = info {
+          let records = if impl_info.blanket { g.records.values().collect() } else { match g.records.get(owner) { Some(r) => [r], None => [] } }
+          for r in records {
+            if !r.fields.iter().any(fn(x: FieldInfo) { x.name == member }) { continue }
+            if impl_info.blanket {
+              let bounds = implied(g, m, impl_info.generics, declared_bounds(i.generics, i.bounds), owner)?
+              if bounds.iter().any(fn(b: (String, Array[Ty])) { candidates(g, r.name, b.0).is_empty() }) { continue }
+            }
+            return Err(problem("SHK-T007", site, "'" + member + "' is already a field of " + r.name.replace("::", ".")))
+          }
+        }
         let mut found = defaults.contains(member)
         for f in methods.get(member).unwrap_or([]) {
           found = true

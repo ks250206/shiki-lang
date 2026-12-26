@@ -301,5 +301,12 @@ A type such as `Map[Int, Int]` fails the bound at the call site.
 
 A field can store `async fn(Input) -> String effects { Async }`. Call it
 with `await route.handle(input)`. A closure must capture Send values, and
-its effects must match the field. Keep suspension inside the callback.
-Native Core rejects a dynamic method that needs its own suspension frame.
+its effects must match the field. A struct with an async function field
+does not qualify as Send or Sync, even when the closure captures nothing.
+You cannot send it through a Channel or convert it to `dyn Handler + Send`.
+
+Codec-bound methods run on the Core VM and Native AOT. Use Native AOT
+when a stored callback suspends on an operation such as `Task.sleep`.
+The Core VM rejects that operation in `shiki run`. The adapter in this
+example keeps suspension inside the callback so its dynamic method needs
+no suspension frame.

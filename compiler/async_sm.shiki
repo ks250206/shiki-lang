@@ -135,8 +135,8 @@ pub fn values(arena: Array[ast.Expr], id: Int) -> Array[Int] {
   out
 }
 
-// The async functions a task expression can start. A method is matched by
-// name: dispatch on a type parameter resolves only per instance.
+// Keep unresolved generic receivers conservative, but never propagate a
+// suspension from an unrelated method merely because it shares a name.
 fn callees(p: hir.Package, file: Int, arena: Array[ast.Expr], id: Int) -> Array[Int] {
   match arena[id].kind {
     Syntax.Expr(ExprKind.Call(n)) => {
@@ -147,9 +147,27 @@ fn callees(p: hir.Package, file: Int, arena: Array[ast.Expr], id: Int) -> Array[
       }
     },
     Syntax.Expr(ExprKind.Method(n)) => {
+      let chosen = p.selections.get(hir.key(hir.span(file, n.span)))
+      let base = arena[arena[id].children[0]]
+      let receiver = hir.type_at(p, file, base.span)
       let mut out: Array[Int] = []
       for m in p.methods {
-        if m.member == n.text && p.functions[m.source].asynchronous && !out.contains(m.source) {
+        if m.member != n.text || !p.functions[m.source].asynchronous { continue }
+        if let Some(sel) = chosen {
+          if m.interface != sel.interface { continue }
+          if sel.id.is_some() && m.id.is_some() && m.id != sel.id { continue }
+        }
+        match receiver {
+          Some(types.Ty.TyDyn(r)) => {
+            if !resolve.ancestry(p.g, r.name, r.args, types.Ty.TyDyn(r)).iter().any(fn(b: (String, Array[types.Ty])) { b.0 == m.interface }) { continue }
+          },
+          Some(types.Ty.TyNamed(q, _)) => {
+            if m.owner != "" && m.owner != q && !m.names.contains(m.owner) { continue }
+            if m.owner == "" && resolve.choices(p.g, receiver.unwrap(), m.interface).is_empty() { continue }
+          },
+          _ => (),
+        }
+        if !out.contains(m.source) {
           out = out.push(m.source)
         }
       }

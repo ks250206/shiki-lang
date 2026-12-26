@@ -31,7 +31,7 @@ fn exchange(input: &[u8]) -> Option<Vec<u8>> {
                 args.push(field(&mut rest)?);
             }
             let mut reply = vec![0];
-            reply.extend(formats::run(op, &args)?);
+            reply.extend(std::panic::catch_unwind(|| formats::run(op, &args)).ok()??);
             Some(reply)
         }
         _ => None,
