@@ -369,6 +369,7 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
     })?;
     let mut matches = Vec::new();
     let mut hidden = false;
+    let mut hidden_trait = false;
     for mut item in index.items {
         if item.module == "std.bytes" && item.kind == "type" && byte_type(&item.name) {
             continue;
@@ -379,8 +380,12 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
         let builtin = item.module == "prelude" && item.span.is_none();
         let qualified = format!("{}.{}", item.module, item.name);
         let trait_method = item.impl_trait.as_ref().and_then(|interface| {
-            let (owner, method) = qualified.rsplit_once('.')?;
-            Some(format!("<{owner} as {interface}>.{method}"))
+            let (owner, method) = item.name.rsplit_once('.')?;
+            let target = item.impl_target.as_deref().unwrap_or(owner);
+            Some(format!(
+                "<{}.{target} as {interface}>.{method}",
+                item.module
+            ))
         });
         let specialized = item
             .receiver
@@ -420,7 +425,14 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
         if (!builtin && scope.package(&item.module).is_none())
             || (item.visibility != "public" && !package_visible)
         {
-            hidden = true;
+            if item.module.starts_with("std.") && query == wanted {
+                continue;
+            }
+            if item.impl_trait.is_some() {
+                hidden_trait = true;
+            } else {
+                hidden = true;
+            }
             continue;
         }
         if forwarded {
@@ -431,6 +443,17 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
             .into();
         }
         matches.push((trait_method.unwrap_or(qualified), item, loc));
+    }
+    // A short Cat.name can refer to either method. On retry, main.Cat.name
+    // selects the inherent method and <main.Cat as Named>.name selects the
+    // trait method, regardless of declaration order or trait visibility.
+    if matches
+        .iter()
+        .any(|(name, item, _)| name == query && item.kind == "method" && item.impl_trait.is_none())
+    {
+        matches.retain(|(_, item, _)| item.impl_trait.is_none());
+    } else {
+        hidden |= hidden_trait;
     }
     if matches.is_empty() {
         return Err(if hidden {
@@ -466,7 +489,7 @@ fn lookup(query: &str, include_impls: bool) -> Result<Value> {
         ));
     }
     let mut symbol = serde_json::to_value(&item).unwrap();
-    for key in ["span", "aliasTarget", "implTrait"] {
+    for key in ["span", "aliasTarget", "implTrait", "implTarget"] {
         symbol.as_object_mut().unwrap().remove(key);
     }
     symbol["qualifiedName"] = json!(qualified);
