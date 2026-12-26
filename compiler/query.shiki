@@ -2366,11 +2366,20 @@ fn show_generics(params: Array[ast.TypeParam], extra: Array[ast.WhereBound], sup
 
 fn show_parameter(name: String, ty: String) -> String { "{\"name\":" + quote(name) + ",\"type\":" + quote(ty) + "}" }
 
-fn show_prototype(s: ast.Prototype) -> String {
+fn show_prototype(src: lexer.Source, md: Module, mapper: SpanMapper, s: ast.Prototype) -> String {
   let mut params: Array[String] = []
   for p in s.params {
+    // Witnesses have no source parameter. The parser keeps the pattern
+    // span on the temporary it introduces for a mutable or destructured input.
+    if p.name.text.starts_with("@") { continue }
+    let mut name = p.name.text
+    if name.starts_with("param$") {
+      let at = match map_loc(mapper, resolve.at(md.file, p.name.span)) { Some(l) => l, None => continue }
+      name = lexer.excerpt(src, at.start, at.end).trim()
+      if p.mutable { name = name.strip_prefix("mut").unwrap_or(name).trim() }
+    }
     let ty = match p.annotation { Some(t) => ast.type_source(t), None => if p.name.text == "self" { "Self" } else { "_" } }
-    params = params.push(show_parameter(p.name.text, ty))
+    params = params.push(show_parameter(name, ty))
   }
   let result = match s.result { Some(t) => ast.type_source(t), None => "Unit" }
   let tail = match s.effect_row.tail { Some(t) => quote(t.text), None => "null" }
@@ -2440,7 +2449,11 @@ fn show_index(sources: Array[(String, String)], g: resolve.Globals, mapper: Span
     for a in p.aliases {
       if a.name.text != wanted || a.name.span.start >= SYNTHETIC { continue }
       let at = match map_loc(mapper, resolve.at(md.file, a.name.span)) { Some(l) => l, None => continue }
-      items = items.push(show_header(md, at, wanted, "type", a.visibility) + show_text(declaration_with(src, lexed.tokens, at.start, at.end), doc_comment_with(src, lines, at.start)) + show_generics(a.generics, [], [], []) + "}")
+      let target = match resolve.lower(g, m, resolve.generic_names(a.generics), a.target) {
+        Ok(t) => quote(types.constructor(t)),
+        Err(_) => "null",
+      }
+      items = items.push(show_header(md, at, wanted, "type", a.visibility) + ",\"aliasTarget\":" + target + show_text(declaration_with(src, lexed.tokens, at.start, at.end), doc_comment_with(src, lines, at.start)) + show_generics(a.generics, [], [], []) + "}")
     }
     let mut seen: Set[String] = Set.new()
     for tr in p.templates.concat(p.traits) {
@@ -2453,17 +2466,27 @@ fn show_index(sources: Array[(String, String)], g: resolve.Globals, mapper: Span
       for s in tr.methods {
         if s.name.text != wanted { continue }
         let at = match map_loc(mapper, resolve.at(md.file, s.name.span)) { Some(l) => l, None => continue }
-        let sig = (if s.asynchronous { "async " } else { "" }) + "fn " + braced_with(src, lexed.tokens, at.start, at.end).trim_end()
-        items = items.push(show_header(md, at, tr.name.text + "." + wanted, "method", tr.visibility) + show_text(sig, doc_comment_with(src, lines, at.start)) + show_prototype(s) + "}")
+        // A default method has an AST body boundary. Use it even when
+        // the header spans lines or contains a comma-separated clause.
+        let mut header = braced_with(src, lexed.tokens, at.start, at.end)
+        for f in tr.defaults {
+          if f.signature.name.span == s.name.span {
+            if let Some(body) = map_loc(mapper, resolve.at(md.file, p.arena[f.body].span)) {
+              header = lexer.excerpt(src, at.start, body.start)
+            }
+          }
+        }
+        let sig = (if s.asynchronous { "async " } else { "" }) + "fn " + header.trim_end()
+        items = items.push(show_header(md, at, tr.name.text + "." + wanted, "method", tr.visibility) + show_text(sig, doc_comment_with(src, lines, at.start)) + show_prototype(src, md, mapper, s) + "}")
       }
     }
     let newtypes = collect_newtype_spans(p)
-    let mut functions: Array[(String, Visibility, Function)] = []
+    let mut functions: Array[(String, Visibility, Function, String)] = []
     for f in p.functions {
       let raw = f.signature.name.text
-      if raw == wanted { functions = functions.push((wanted, f.visibility, f)) }
+      if raw == wanted { functions = functions.push((wanted, f.visibility, f, "")) }
       if let Some((owner, member)) = raw.split_once("@") {
-        if member == wanted && md.types.contains_key(owner) { functions = functions.push((owner + "." + member, narrower(f.visibility, show_visibility(g, m, owner)), f)) }
+        if member == wanted && md.types.contains_key(owner) { functions = functions.push((owner + "." + member, narrower(f.visibility, show_visibility(g, m, owner)), f, "")) }
       }
     }
     for i in p.impls {
@@ -2488,17 +2511,18 @@ fn show_index(sources: Array[(String, String)], g: resolve.Globals, mapper: Span
       for f in i.methods {
         if f.signature.name.text == wanted && !i.inherited.contains(wanted) {
           let access = if i.interface.is_some() { vis } else { narrower(vis, f.visibility) }
-          functions = functions.push((owner.replace("::", ".") + "." + wanted, access, f))
+          let interface = match i.interface { Some(t) => ",\"implTrait\":" + quote(ast.type_source(t)), None => "" }
+          functions = functions.push((owner.replace("::", ".") + "." + wanted, access, f, interface))
         }
       }
     }
-    for (name, vis, f) in functions {
+    for (name, vis, f, interface) in functions {
       if f.test || !is_source_fn(f, p.arena, newtypes) { continue }
       let at = match map_loc(mapper, resolve.at(md.file, f.signature.name.span)) { Some(l) => l, None => continue }
       let body = match map_loc(mapper, resolve.at(md.file, p.arena[f.body].span)) { Some(l) => l, None => continue }
       if body.start < at.end { continue }
       let sig = function_header(f, lexer.excerpt(src, at.start, body.start).trim_end())
-      items = items.push(show_header(md, at, name, if name == wanted { "function" } else { "method" }, vis) + show_text(sig, doc_comment_with(src, lines, at.start)) + show_prototype(f.signature) + contracts(src, md, mapper, f) + "}")
+      items = items.push(show_header(md, at, name, if name == wanted { "function" } else { "method" }, vis) + interface + show_text(sig, doc_comment_with(src, lines, at.start)) + show_prototype(src, md, mapper, f.signature) + contracts(src, md, mapper, f) + "}")
     }
   }
   let arity = resolve.builtin_arity(wanted)

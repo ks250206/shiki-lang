@@ -59,6 +59,8 @@ The distributed CLI checks the sources through Stage 2 without running `main` or
 
 The default text includes the declaration, its location and documentation. `--impls` lists checked implementation declarations for a type or trait in the analyzed graph. A private item is inaccessible. A `pub(pkg)` item is visible within the current package. When several declarations match, retry with a qualified name from the diagnostic.
 
+If a short name also matches an inaccessible declaration, lookup fails and lists only visible candidates. For example, if both `From[Int]` and `From[String]` define `X.from`, use `shiki show '<main.X as From[Int]>.from'`. Quote the whole name so the shell passes it as one argument. Trait implementation methods use this spelling in `qualifiedName` and `error.candidates`. For a type alias, `--impls` follows the resolved target. Byte types and their implementations appear under `std.bytes`.
+
 ### JSON schema version 1
 
 `--json` writes one object to stdout. Every response has `schemaVersion: 1`, `query` (the supplied name) and `ok` (boolean).

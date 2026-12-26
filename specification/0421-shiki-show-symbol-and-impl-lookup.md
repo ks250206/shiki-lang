@@ -11,6 +11,10 @@
 
 CLI は公開範囲を確認し、宣言元の修飾名で候補と実装を照合する。モジュール内の非公開項目は公開しない。同一パッケージの `pub(pkg)` は参照できる。候補が複数ある場合は修飾名を列挙して失敗する。`Array.map` は検索用の略記で、実際の宣言は `Iterator.map`、呼び出しは `xs.iter().map(f)` である。実行、テストの起動、展開コードや Core の出力は行わない。
 
+短い名前が非公開の宣言と公開された宣言の両方に一致する場合も、参照可能な候補だけを列挙して失敗する。標準ライブラリは候補を数える前に `doc` と同じ公開 API に合わせる。`std.octets` の `Bytes` と `ByteBuf`、そのメソッドと実装は `std.bytes` に対応付け、プロバイダー内部の補助関数は除く。
+
+解析応答の `items` は型別名に解決先の `aliasTarget`、トレイト実装のメソッドに型引数を含む `implTrait` を持つ。CLI は前者を `--impls` の照合に使い、後者を使って `<main.X as From[Int]>.from` のようにメソッドの修飾名を作る。これは `qualifiedName` と `error.candidates` の両方に使い、同じ文字列を検索名として受け付ける。シェルでは `shiki show '<main.X as From[Int]>.from'` のように引用する。引数名にはソース中のパターンを使い、コンパイラが挿入した引数は表示しない。
+
 ## 出力の互換性
 
 CLI の JSON は解析 API から独立に版管理する。版 1 の共通キーは `schemaVersion`、`query`、`ok`。成功時は `symbol` と `impls`、失敗時は `error`（`code`、`message`、`candidates`）を返す。フィールドの削除や意味の変更には版を上げる。詳細は [日本語](../docs/src/content/docs/reference/cli.md) と [英語](../docs/src/content/docs/en/reference/cli.md) の CLI リファレンスに記載する。
