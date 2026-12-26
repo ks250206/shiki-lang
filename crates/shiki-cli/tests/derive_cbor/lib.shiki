@@ -95,7 +95,21 @@ impl[A: CborCodec] CborCodec for Array[A] {
 
 fn key(name: String, rename: String) -> String { if rename == "" { name } else { rename } }
 
-fn put(out: Array[Int], name: String, bytes: Array[Int]) -> Result[Array[Int], String] {
+// Keep declaration order in the byte stream. Check the effective keys,
+// including collisions between an override and an unrenamed member.
+struct Writer { data: Array[Int], keys: Set[String] }
+
+fn writer() -> Writer { Writer { data: [160], keys: Set.new() } }
+
+fn remember(keys: Set[String], name: String) -> Result[Set[String], String] {
+  if keys.contains(name) {
+    return Err("duplicate key " + name)
+  }
+  Ok(keys.insert(name))
+}
+
+fn put(out: Writer, name: String, bytes: Array[Int]) -> Result[Writer, String] {
+  let keys = remember(out.keys, name)?
   let mut text: Array[Int] = []
   for c in name.chars() {
     if c.to_int() >= 128 {
@@ -103,12 +117,12 @@ fn put(out: Array[Int], name: String, bytes: Array[Int]) -> Result[Array[Int], S
     }
     text = text.push(c.to_int())
   }
-  if text.len() >= 24 || out[0] >= 183 {
+  if text.len() >= 24 || out.data[0] >= 183 {
     return Err("map too large")
   }
-  let mut next = out
+  let mut next = out.data
   next[0] += 1
-  Ok(next.push(96 + text.len()).concat(text).concat(bytes))
+  Ok(Writer { keys, data: next.push(96 + text.len()).concat(text).concat(bytes) })
 }
 
 fn entries(data: Array[Int]) -> Result[Map[String, Array[Int]], String] {
@@ -143,26 +157,31 @@ fn read[A: CborCodec](fields: Map[String, Array[Int]], name: String) -> Result[A
   decode[A](fields.get(name).ok_or("missing field " + name)?)
 }
 
-pub derive CborCodec for T: CborCodec attributes(field rename: String = "", variant rename: String = "") {
+pub derive CborCodec for T: CborCodec
+attributes(field rename: String = "", variant rename: String = "") {
   fn to_cbor(self: T) -> Result[Array[Int], String] {
+    let mut tags: Set[String] = Set.new()
+    comptime for v in T.variants { tags = remember(tags, key(v.name, v.attr.rename))? }
     by_shape({
-      let mut out = [160]
+      let mut out = writer()
       comptime for f in T.fields {
         out = put(out, key(f.name, f.attr.rename), encode(f.get(self))?)?
       }
-      Ok(out)
+      Ok(out.data)
     }, match_variants(self, comptime for v in T.variants {
-      let mut payload = [160]
+      let mut payload = writer()
       comptime for f in v.fields {
         payload = put(payload, key(f.name, f.attr.rename), encode(f.value)?)?
       }
-      put([160], key(v.name, v.attr.rename), payload)
+      Ok(put(writer(), key(v.name, v.attr.rename), payload.data)?.data)
     }))
   }
 
   fn from_cbor(data: Array[Int]) -> Result[T, String] {
     let fields = entries(data)?
+    let mut keys: Set[String] = Set.new()
     by_shape({
+      comptime for f in T.fields { keys = remember(keys, key(f.name, f.attr.rename))? }
       Ok(construct(comptime for f in T.fields {
         read[f.Type](fields, key(f.name, f.attr.rename))?
       }))
@@ -170,10 +189,14 @@ pub derive CborCodec for T: CborCodec attributes(field rename: String = "", vari
       if fields.len() != 1 {
         return Err("expected one tag")
       }
+      // Check every tag before selecting the first matching branch.
+      comptime for v in T.variants { keys = remember(keys, key(v.name, v.attr.rename))? }
       comptime for v in T.variants {
         let tag = key(v.name, v.attr.rename)
         if fields.contains_key(tag) {
           let payload = entries(fields.get(tag).unwrap())?
+          let mut names: Set[String] = Set.new()
+          comptime for f in v.fields { names = remember(names, key(f.name, f.attr.rename))? }
           return Ok(construct(comptime for f in v.fields {
             read[f.Type](payload, key(f.name, f.attr.rename))?
           }))

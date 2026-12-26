@@ -129,6 +129,19 @@ Use `import labels as l` and `@derive(l.Label)` to distinguish traits with the s
 
 Templates can emit only pure methods for this implementation. They cannot inspect byte offsets, `T.size` or `T.align`, run host I/O, generate imports or declarations, or request another derive. The diagnostic points to the argument of `@derive` and notes the template body. A Stage 0-only CLI reports `SHK-B002`.
 
+### Typed reflection for codecs
+
+| Template expression | Meaning |
+| --- | --- |
+| `f.Type` | The declared field type in a type position, as in `read[f.Type](input)?`. Lowercase `f.type` gives the source spelling. |
+| `f.attr.rename`, `v.attr.rename` | A typed field or variant option declared in `attributes(...)`. An omitted key uses the declared literal default. |
+| `by_shape(record, enumeration)` | Expand only the expression for the target's shape. A function or local value named `by_shape` in the template's scope takes precedence. |
+| `match_variants(self, comptime for v in T.variants { ... })` | Evaluate the subject once and generate one match arm per variant. |
+| `f.value` | Read a bound payload field inside a matched variant's `v.fields` loop. |
+| `construct(comptime for f in v.fields { ... })` | Build the selected variant. Unit variants need no values. Positional and named fields use declaration order. |
+
+See [Writing a bidirectional codec in a package](../../guide/data/#writing-a-bidirectional-codec-in-a-package) for the attribute syntax, tag selection and error propagation.
+
 ## Bounds on Trait and Method Type Parameters
 
 The type parameters of a trait (`trait Holder[T: Eq]`) and of its methods (`fn map[U: Clone]`) take bounds, including several joined with `+` and generic ones such as `U: Conv[T]`. A default body may use only what the declared bounds provide.

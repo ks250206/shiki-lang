@@ -41,7 +41,14 @@ fn compare(c: Context, input: Array[Expr], fields: Array[ast.Field], payload: Bo
   Ok(arena)
 }
 
-fn variant(input: Array[Expr], s: Span, v: ast.Variant, prefix: String) -> Array[Expr] {
+// Use the same qualified spelling as an explicit Enum.Tag in source.
+// Shared labels already carry the parser's Enum@Tag disambiguator.
+fn tag(c: Context, v: ast.Variant) -> Name {
+  named(c.shape.key.text + "." + v.name.text, v.name.span)
+}
+
+fn variant(c: Context, input: Array[Expr], v: ast.Variant, prefix: String) -> Array[Expr] {
+  let s = c.site
   let mut arena = input
   let mut children: Array[Int] = []
   for i in 0..<v.fields.len() {
@@ -49,7 +56,7 @@ fn variant(input: Array[Expr], s: Span, v: ast.Variant, prefix: String) -> Array
     children = children.push(arena.len())
     arena = arena.push(Expr { span: s, kind: Syntax.Pat(k), children: [] })
   }
-  arena.push(Expr { span: s, kind: Syntax.Pat(Pattern.Variant(v.name)), children })
+  arena.push(Expr { span: s, kind: Syntax.Pat(Pattern.Variant(tag(c, v))), children })
 }
 
 fn arm(pattern: Int, body: Int) -> Arm {
@@ -98,7 +105,7 @@ fn compare_enum(c: Context, input: Array[Expr], vs: Array[ast.Variant], term: In
     arena = arena.push(variable(s, operands[side]))
     let mut arms: Array[Arm] = []
     for i in 0..<vs.len() {
-      arena = variant(arena, s, vs[i], "").push(number(s, i))
+      arena = variant(c, arena, vs[i], "").push(number(s, i))
       arms = arms.push(arm(arena.len() - 2, arena.len() - 1))
     }
     arena = arena.push(choose(s, subject, arms))
@@ -112,10 +119,10 @@ fn compare_enum(c: Context, input: Array[Expr], vs: Array[ast.Variant], term: In
   arena = arena.push(variable(s, operands[0]))
   let mut arms: Array[Arm] = []
   for v in vs {
-    arena = variant(arena, s, v, "%l")
+    arena = variant(c, arena, v, "%l")
     let left = arena.len() - 1
     arena = arena.push(variable(s, operands[1]))
-    arena = variant(arena, s, v, "%r")
+    arena = variant(c, arena, v, "%r")
     let right = arena.len() - 1
     let fields = c.shape.named_fields.get(v.name.text)
     arena = compare(Context { named_payload: fields != None, ..c }, arena, fields.unwrap_or(v.fields), true, term, depth)?
@@ -152,7 +159,7 @@ pub const SPACE: Int = 536870912
 const LIMIT: Int = 16384
 pub struct Scope {
   pub names: Map[String, String], pub aliases: Map[String, String],
-  pub source: lexer.Source, pub standard: Bool,
+  pub source: lexer.Source, pub standard: Bool, pub shape_helper: Bool,
 }
 pub struct Shape {
   pub key: Name, pub fields: Array[ast.Field], pub variants: Option[Array[ast.Variant]], pub validated: Bool, pub named_fields: Map[String, Array[ast.Field]],
@@ -430,7 +437,7 @@ fn repeat(c: Context, input: Array[Expr], e: Expr, fold: String, subject: Int, d
       if arena.len() - c.start + v.fields.len() + 1 > LIMIT {
         return Err(failure(e.span, "derive expansion budget exceeded"))
       }
-      arena = variant(arena, c.site, v, prefix)
+      arena = variant(c, arena, v, prefix)
       let pattern = arena.len() - 1
       arena = emit(Context { subjects: c.subjects.insert(name, prefix), tags: c.tags.insert(name, v), ..c }, arena, body, depth + 1)?
       arms = arms.push(arm(pattern, arena.len() - 1))
@@ -457,7 +464,7 @@ fn repeat(c: Context, input: Array[Expr], e: Expr, fold: String, subject: Int, d
         }
         let v = c.tags.get(owner).unwrap()
         if v.fields.is_empty() {
-          return Ok(arena.push(value(c.site, ExprKind.Var(v.name), [])))
+          return Ok(arena.push(value(c.site, ExprKind.Var(tag(c, v)), [])))
         }
         for i in 0..<fields.len() {
           arena = emit(field_context(ctx, owner, fields[i], i), arena, term, depth + 1)?
@@ -468,7 +475,7 @@ fn repeat(c: Context, input: Array[Expr], e: Expr, fold: String, subject: Int, d
           arena = arena.push(value(c.site, ExprKind.Record(ast.RecordKind.Struct, argument_types(c.item.target), v.fields[0].name, keys), children))
           children = [arena.len() - 1]
         }
-        return Ok(arena.push(value(c.site, ExprKind.Call(v.name), children)))
+        return Ok(arena.push(value(c.site, ExprKind.Call(tag(c, v)), children)))
       }
       if fold == "lexicographic" {
         return match c.shape.variants {
@@ -483,7 +490,7 @@ fn repeat(c: Context, input: Array[Expr], e: Expr, fold: String, subject: Int, d
         if vs.is_empty() || !vs[0].fields.is_empty() {
           return Err(failure(e.span, if vs.is_empty() { "cannot derive Default for an enum without variants" } else { "cannot derive Default: the first variant '" + vs[0].name.text + "' carries a payload; declare a unit variant first or implement Default" }))
         }
-        return Ok(arena.push(value(c.site, ExprKind.Var(vs[0].name), [])))
+        return Ok(arena.push(value(c.site, ExprKind.Var(tag(c, vs[0])), [])))
       }
       for f in fields {
         arena = emit(Context { members: ctx.members.insert(name, f), ..ctx }, arena, term, depth + 1)?
@@ -534,7 +541,7 @@ fn emit(c: Context, input: Array[Expr], id: Int, depth: Int) -> Result[Array[Exp
       if n.text.starts_with("@argument:") {
         return Err(failure(n.span, "derive helpers require explicit positional arguments; named arguments are unsupported"))
       }
-      if n.text == "by_shape" && e.children.len() == 2 {
+      if n.text == "by_shape" && e.children.len() == 2 && !c.scope.shape_helper && !c.locals.contains(n.text) {
         return emit(c, input, e.children[if c.shape.variants == None { 0 } else { 1 }], depth + 1)
       }
       if n.text == "match_variants" && e.children.len() == 2 {
@@ -681,7 +688,7 @@ pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: 
       for t in standard {
         if t.name.text != interface.text { continue }
         let shape = Shape { key, fields, variants, validated, named_fields: Map.new() }
-        let scope = Scope { names: Map.new(), aliases: Map.new(), source: lexer.source_of(""), standard: true }
+        let scope = Scope { shape_helper: false, names: Map.new(), aliases: Map.new(), source: lexer.source_of(""), standard: true }
         match instantiate(arena, item, t, shape, scope, 0) {
           Ok(out) => { item = out.item
             arena = out.arena

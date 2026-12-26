@@ -371,6 +371,14 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
                 return Some("async callback field");
             }
         }
+        if w == "attr"
+            && i > 0
+            && tokens[i - 1].text == "@"
+            && i + 1 < n
+            && tokens[i + 1].text == "("
+        {
+            return Some("typed derive template");
+        }
         if w == "derive"
             && i > 0
             && tokens[i - 1].text == "@"
@@ -2786,6 +2794,27 @@ fn collect_shiki_files(dir: &Path, out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derive_member_attributes_require_stage2_without_the_library() {
+        for source in [
+            r#"@derive(Wire) struct S { @attr(Wire, rename = "id") n: Int }"#,
+            r#"@derive(Wire) enum E { @attr(Wire, rename = "x") A }"#,
+        ] {
+            assert_eq!(
+                stage_a_requires_stage2_source(source),
+                Some("typed derive template")
+            );
+            assert_eq!(standalone_need(source), StandaloneNeed::Stage2);
+        }
+        assert_eq!(
+            stage_a_requires_stage2_source(
+                r#"// @attr(Wire)
+fn label() -> String { "@attr(Wire)" }"#
+            ),
+            None
+        );
+    }
 
     #[test]
     fn comments_and_strings_do_not_trigger_stage2_candidates() {

@@ -1114,7 +1114,9 @@ fn unknown(st: St, n: Name) -> Problem { fail(st, n.span, "SHK-N001", "unknown n
 // `value` selects the diagnostic of an expression, so its caller does not
 // have to keep `st` for one (ADR 0366).
 fn constructor(st: St, n: Name, count: Int, value: Bool) -> Result[(St, Ty, Array[Ty]), Problem] {
-  let text = n.text
+  // A template may explicitly bind a prelude constructor to keep a
+  // caller's same-named function or tag out of lookup.
+  let text = n.text.strip_prefix("#prelude::").unwrap_or(n.text)
   if text == types.TUPLE {
     let mut st = st
     let mut items: Array[Ty] = []
