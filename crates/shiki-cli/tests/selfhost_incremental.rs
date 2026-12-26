@@ -515,9 +515,11 @@ fn cache_report_distinguishes_lookups_from_skips_and_recovers() {
         if check {
             assert_eq!(warm["graph"]["hit"], 1);
             assert_eq!(warm["module"]["reasons"]["not_queried"]["graph_hit"], 2);
+            assert_eq!(warm["adapted"]["reasons"]["not_queried"]["graph_hit"], 1);
             assert_eq!(warm["timings_us"]["typecheck"], 0);
         } else {
             assert_eq!(warm["graph"]["reasons"]["not_queried"]["test"], 1);
+            assert_eq!(warm["adapted"]["not_queried"], 0);
             assert_eq!(warm["module"]["hit"], 2);
             assert!(warm_log.contains("1 test(s) passed"), "{warm_log}");
         }
@@ -639,6 +641,7 @@ fn cache_report_reuses_specialized_tables_and_checks_borrows() {
     assert_eq!(replay["graph"]["reasons"]["hit"]["host_replay"], 1);
     assert_eq!(replay["module"]["hit"], 2);
     assert_eq!(replay["adapted"]["hit"], 2);
+    assert_eq!(replay["adapted"]["not_queried"], 0);
     assert_eq!(replay["module"]["miss"], 0);
 
     for (why, source) in [
@@ -954,13 +957,122 @@ fn parity(dir: &Path, args: &[&str], success: bool) -> (serde_json::Value, Outpu
     (report(&log), warm)
 }
 
+const PARITY_COMMANDS: [&[&str]; 3] = [
+    REPORT_COMMANDS[0],
+    REPORT_COMMANDS[1],
+    &["run", "main.shiki", "--target", "native"],
+];
+
+fn strict_edit(before: &str) {
+    for args in PARITY_COMMANDS {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("main.shiki"), "import a\nimport b\n@test fn selected() { assert true }\nfn main() effects { Console } { println(a.f()) }\n").unwrap();
+        fs::write(
+            dir.join("a.shiki"),
+            "module a\npub fn f() -> Int { defer { return 2 }; 1 }\n",
+        )
+        .unwrap();
+        // Keep std.oneshot in the graph throughout. Only b mentions MustConsume.
+        let b = dir.join("b.shiki");
+        fs::write(&b, before).unwrap();
+        let cold = reported(dir, args);
+        assert_eq!(cold["module"]["store_skipped"], 0, "{cold}");
+        fs::write(&b, before.replace("Oneshot", "MustConsume")).unwrap();
+        let (row, out) = parity(dir, args, false);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("a.shiki:2:29: error[SHK-T013]"));
+        assert_eq!(row["module"]["hit"], 0, "{row}");
+    }
+}
+
+#[test]
+fn package_key_tracks_must_consume_in_signatures() {
+    strict_edit("module b\npub fn g(x: Oneshot[Int]) -> Int { x.take() }\n");
+}
+
+#[test]
+fn package_key_tracks_must_consume_in_bodies() {
+    strict_edit("module b\npub fn g() -> Int { Oneshot(1).take() }\n");
+}
+
+fn entry_edit(body: &str, before: &str, after: &str, error: &str) {
+    for args in PARITY_COMMANDS {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(
+            dir.join("a.shiki"),
+            format!("module a\npub fn f() -> Int {{ {body} }}\n"),
+        )
+        .unwrap();
+        let main = dir.join("main.shiki");
+        let source = |decls: &str| {
+            format!(
+                "import a\n{decls}@test fn selected() {{ assert a.f() == 1 }}\nfn main() effects {{ Console }} {{ println(a.f()) }}\n"
+            )
+        };
+        fs::write(&main, source(before)).unwrap();
+        let cold = reported(dir, args);
+        assert_eq!(cold["module"]["store_skipped"], 0, "{cold}");
+        fs::write(&main, source(after)).unwrap();
+        let (row, out) = parity(dir, args, false);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(log.contains("a.shiki:2:") && log.contains(error), "{log}");
+        assert_eq!(row["module"]["hit"], 0, "{row}");
+    }
+}
+
+#[test]
+fn package_key_tracks_entry_shadowing_a_builtin() {
+    entry_edit(
+        "if false { panic(\"bad\") }; 1",
+        "",
+        "fn panic(code: Int) -> Int { code }\n",
+        "SHK-T001",
+    );
+}
+
+#[test]
+fn package_key_tracks_entry_shadowing_format() {
+    entry_edit(
+        r#"format("{}", 1).len()"#,
+        "",
+        "fn format(code: Int) -> Int { code }\n",
+        "SHK-T002",
+    );
+}
+
+#[test]
+fn move_declaration_errors_skip_module_lookup() {
+    for args in PARITY_COMMANDS {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(
+            dir.join("main.shiki"),
+            "affine struct Handle { id: Int }\nstruct Box { inner: Handle }\n@test fn selected() {}\nfn main() {}\n",
+        )
+        .unwrap();
+        let (row, out) = parity(dir, args, false);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("SHK-T013"));
+        assert_eq!(row["module"]["reasons"]["not_queried"]["check_failed"], 1);
+        assert_eq!(row["module"]["miss"], 0);
+        assert_eq!(row["module"]["store_skipped"], 0);
+    }
+}
+
+#[test]
+fn package_key_tracks_entry_bare_name_and_ordinal() {
+    // Removing foo puts bar at the ordinal previously cached by a.f.
+    entry_edit(
+        "foo()",
+        "fn foo() -> Int { 1 }\nfn bar() -> Int { 2 }\n",
+        "fn bar() -> Int { 2 }\n",
+        "SHK-N001",
+    );
+}
+
 #[test]
 fn declaration_edits_only_invalidate_reverse_imports_and_relocate_references() {
-    for args in [
-        REPORT_COMMANDS[0],
-        REPORT_COMMANDS[1],
-        &["run", "main.shiki", "--target", "native"],
-    ] {
+    for args in PARITY_COMMANDS {
         let tmp = fixture();
         let dir = tmp.path();
         fs::write(dir.join("main.shiki"), "import middle\nimport side\nfn value() -> Int { middle.f() + side.f() }\n@test fn selected() { assert value() == 10 }\nfn main() effects { Console } { println(value()) }\n").unwrap();
@@ -1137,6 +1249,8 @@ fn main() effects { Console } { println(value()) }
         if args != run {
             assert_eq!(row["module"]["hit"], 2, "{row}");
             assert_eq!(row["adapted"]["miss"], 0, "{row}");
+        } else {
+            assert_eq!(row["adapted"]["reasons"]["not_queried"]["graph_hit"], 1);
         }
         fs::write(dir.join("dep.shiki"), dep.replace("x + y", "x + y + 1")).unwrap();
         let (row, out) = parity(dir, args, args[0] != "test");
