@@ -2154,7 +2154,13 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
           for k in operands {
             c = get(c, xs[k])
           }
-          put(c, [code])
+          // ADR 0420. Raw WasmGC modules also run without the compiler
+          // host. Match the Rust emitter before a NaN can be observed.
+          if !c.x.wasi && !c.x.library && ["f64.add", "f64.sub", "f64.mul", "f64.div", "f64.sqrt"].contains(name) {
+            let ops = flat([raw_get(0), double(0x7ff8000000000000), raw_get(0), raw_get(0), F64_EQ, SELECT, END])
+            let (next, id) = tensor_helper(c, "canonical_arithmetic_nan", [Val.F64], [Val.F64], [], ops)
+            put(next, [code, call(id)])
+          } else { put(c, [code]) }
         },
         None => return Err(unsupported(span, "intrinsic " + name)),
       }
