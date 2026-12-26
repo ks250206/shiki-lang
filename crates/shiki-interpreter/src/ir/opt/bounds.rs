@@ -308,7 +308,10 @@ pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
                         covered && counters.contains(k)
                     }
                     Op::Intrinsic(Intrinsic::StrByte, args) => {
-                        matches!(limit, Some(Op::ByteLength(s)) if *s == args[0])
+                        // Owning a StrView preserves its exact UTF-8 bytes. Do
+                        // not follow a loop parameter that may be rebound.
+                        matches!(limit, Some(Op::ByteLength(s)) if *s == args[0]
+                            || matches!(ops.get(&args[0]), Some(Op::Own(v)) if v == s))
                             && counters.contains(&args[1])
                     }
                     _ => false,

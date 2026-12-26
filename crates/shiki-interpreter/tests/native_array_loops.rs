@@ -716,3 +716,91 @@ fn polling_across_short_update_loops_cancels_and_frees_the_frame() {
     assert!(counts.alloc_count > 0);
     assert_eq!(counts.alloc_count, counts.free_count);
 }
+
+#[test]
+fn finite_slot_loop_observes_deadline_before_a_later_trap() {
+    // The final deadline check in invoke() masks a late success, but it
+    // cannot replace a different trap. Force CoW on each iteration.
+    let src = r#"fn main() {
+        let mut a = [1,2,3,4]
+        let mut sum = 0
+        for i in 0..<20000 {
+            let old = a
+            a[0] = i
+            sum += old[0]
+        }
+        assert sum < 0
+    }"#;
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let jit = jit::compile(&checked).unwrap();
+    let main = jit.function("main").unwrap();
+    assert_eq!(jit.call(main, None).unwrap_err().code, "SHK-R003");
+    let mut counts = jit::Counts::default();
+    let err = jit
+        .call_counted(main, Some(jit::Deadline::after(0)), &mut counts)
+        .unwrap_err();
+    assert_eq!(err.code, "SHK-R009");
+    assert!(counts.alloc_count > 0 && counts.alloc_count < 1024);
+    assert_eq!(counts.alloc_count, counts.free_count);
+}
+
+#[test]
+fn narrow_f64_updates_fall_back_on_every_iteration() {
+    let run = |first: &str, expected: &str| {
+        let src = format!(
+            r#"fn main() {{
+            let mut a = [{first},2.0,3.0,4.0]
+            for i in 0..<a.len() {{ a[i] = a[i] + 0.5 }}
+            assert a[0] == {expected}
+            assert a[1] == 2.5
+            assert a[2] == 3.5
+            assert a[3] == 4.5
+        }}"#
+        );
+        let ast = parse(&src).unwrap();
+        let checked = check(&ast).unwrap();
+        let jit = jit::compile(&checked).unwrap();
+        assert_eq!(jit.clif().matches("fadd").count(), 2);
+        let mut counts = jit::Counts::default();
+        jit.call_counted(jit.function("main").unwrap(), None, &mut counts)
+            .unwrap();
+        assert_eq!(counts.alloc_count, counts.free_count);
+        counts.opcode_count
+    };
+    // Each result remains exactly representable in four bytes. Only the
+    // wide control can skip the four runtime Update operations.
+    let narrow = run("1.0", "1.5");
+    let wide = run("0.1", "0.6");
+    assert_eq!(narrow, wide + 4);
+}
+
+#[test]
+fn two_versions_recheck_sharing_on_every_inner_loop_entry() {
+    let src = r#"fn main() {
+        let mut a = [1,2,3,4]
+        for i in 0..<a.len() { a[i] = a[i] * 2 }
+        let mut snapshots = 0
+        for j in 0..<3 {
+            let mut b = a
+            for i in 0..<a.len() { b[i] = a[i] - 1 }
+            snapshots += a[0]
+            a = b
+        }
+        assert snapshots == 3
+        assert a[0] == -1
+        assert a[3] == 5
+    }"#;
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let jit = jit::compile(&checked).unwrap();
+    // Each arithmetic site has a dense and a generic copy.
+    for op in ["smul_overflow", "ssub_overflow"] {
+        assert_eq!(jit.clif().matches(op).count(), 2, "{op}");
+    }
+    let mut counts = jit::Counts::default();
+    jit.call_counted(jit.function("main").unwrap(), None, &mut counts)
+        .unwrap();
+    assert_eq!(counts.cow_count, 3);
+    assert_eq!(counts.alloc_count, counts.free_count);
+}
