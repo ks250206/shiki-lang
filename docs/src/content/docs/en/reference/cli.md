@@ -151,6 +151,27 @@ The Stage 2 driver reuses module types and resolved references for `check`, `bui
 - Set `SHIKI_CACHE_DIR` to an absolute directory only you can write. The defaults are `SHIKI_BUILD_CACHE`, then the user cache. Keep the `stage2-v1` subdirectory private because entries can contain source text. Remove it while the compiler is idle to rebuild the cache.
 - `--save-temps` and `--policy` bypass the incremental cache. A normal user capture may still reuse the C runtime. Compilation continues if storage is unavailable. The public `--emit core` and `--emit core-json` formats are unchanged.
 
+#### Reading a cache report
+
+```sh
+shiki check . --cache-report
+shiki test . --filter selected --cache-report=json
+shiki check . --format json --cache-report=json
+```
+
+The first command prints a summary to stderr. The second adds one JSON line with a `cacheReport` object (schemaVersion 1) to stderr. Select that line separately from test results and `SHIKI_CACHE_TRACE=1` lines. With `--format json`, either report flag writes the object wrapped in `cacheReport` to `.shiki/cache-report.json` in the working directory instead. This keeps diagnostic and test JSON intact. The file is replaced on each reported run. Use a writable working directory and separate directories for concurrent runs. Reporting is best effort and leaves stdout and the exit status alone.
+
+Read `import`, `graph` and `module` in order. Each counts `hit`, `miss`, `not_queried` and `restore_failed` separately. A `store_skipped` counts a write decision and can accompany a miss. Look under `reasons` for counts by outcome and cause.
+
+- A warm check can show `graph.hit = 1` and `module.reasons.not_queried.graph_hit = 60`. All 60 module lookups and body checks were skipped. A graph hit marked `host_replay` still needs checking to reconstruct host translations. Tests skip the graph (`test`), consult module tables and execute the selection.
+- An absent key has cause `unknown`. A body edit may miss one table and a declaration edit may miss many, but the current key alone cannot explain why a previous entry is absent. A truncated file, failed checksum, schema mismatch or rejected table is a restore failure (`truncated`, `checksum`, `schema`, `decode`). The legacy trace records raw reads, so its counts can differ.
+- `full_check` counts fallbacks, including `no_cache`, `policy`, `cache_unavailable`, `no_alloc`, `local`, module count or path mismatch, key generation failures, a prelude retry and failed decoding. `not_reached` means the driver never reached that stage.
+- Each skipped table has one reason, in priority order: `call_plans`, `coercions`, `pattern_types`, `associated_types`, `instances`, `reread` (method body dependency). An unencodable declaration reference gives `declaration_reference`. A failed write gives `write_failed`.
+
+`timings_us` gives wall-clock microseconds for source loading and traversal (`load`), import discovery on reparse (`parse`), module loading and name resolution (`resolve`, including parsing inside the resolver), inference and adaptation (`typecheck`), cache reads and decoding (`restore`), and host key generation (`key`, including compiler identity). `total` includes other work such as writes, linking and running tests. A zero can mean a skipped phase or less than one microsecond.
+
+To reproduce the comparison, run `python3 scripts/bench_incremental.py PATH_TO_STAGE2 --report-modules 60` from the repository root. It includes a synthetic directory root and one module with a default argument call.
+
 ### Cache Management (`shiki cache`)
 
 Shiki separates caches into four categories so you can reclaim disk space without breaking offline builds (`--offline` / `--locked`):

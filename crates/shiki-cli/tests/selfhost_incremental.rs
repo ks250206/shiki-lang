@@ -431,3 +431,323 @@ fn main() effects { Console } {
         build(b"3\n3\n15\n18\n14\n3\n", warm);
     }
 }
+
+const REPORT_MAIN: &str = "import dep\n@test fn selected() { assert dep.answer() > 0 }\n@test fn other() { assert false }\n";
+const REPORT_COMMANDS: [&[&str]; 2] = [
+    &["check", "main.shiki"],
+    &["test", "main.shiki", "--filter", "selected"],
+];
+
+fn report(log: &str) -> serde_json::Value {
+    let mut reports = log.lines().filter_map(|line| {
+        let mut json: serde_json::Value = serde_json::from_str(line).ok()?;
+        Some(json.get_mut("cacheReport")?.take())
+    });
+    let row = reports
+        .next()
+        .unwrap_or_else(|| panic!("missing report: {log}"));
+    assert!(reports.next().is_none(), "{log}");
+    assert_eq!(row["schemaVersion"], 1);
+    for phase in [
+        "load",
+        "parse",
+        "resolve",
+        "typecheck",
+        "restore",
+        "key",
+        "total",
+    ] {
+        assert!(row["timings_us"][phase].is_u64(), "{row}");
+    }
+    for stage in ["import", "graph", "module"] {
+        for outcome in [
+            "hit",
+            "miss",
+            "not_queried",
+            "store_skipped",
+            "restore_failed",
+        ] {
+            assert!(row[stage][outcome].is_u64(), "{row}");
+        }
+    }
+    row
+}
+
+fn reported(dir: &Path, args: &[&str]) -> serde_json::Value {
+    let log = ok(cmd(dir, args).arg("--cache-report=json").output().unwrap());
+    report(&log)
+}
+
+#[test]
+fn cache_report_distinguishes_lookups_from_skips_and_recovers() {
+    for args in REPORT_COMMANDS {
+        let tmp = fixture();
+        let dir = tmp.path();
+        fs::write(dir.join("main.shiki"), REPORT_MAIN).unwrap();
+        let check = args[0] == "check";
+        let disabled = report(&ok(cmd(dir, args)
+            .args(["--cache-report=json", "--no-cache"])
+            .output()
+            .unwrap()));
+        assert_eq!(disabled["full_check"]["no_cache"], 1);
+        assert_eq!(disabled["import"]["reasons"]["not_queried"]["no_cache"], 2);
+        assert_eq!(disabled["module"]["not_queried"], 2);
+        assert_eq!(disabled["timings_us"]["restore"], 0);
+        assert!(!dir.join("cache").exists());
+
+        let cold = reported(dir, args);
+        assert_eq!(cold["command"], args[0]);
+        assert_eq!(cold["import"]["miss"], 2);
+        assert_eq!(cold["module"]["reasons"]["miss"]["unknown"], 2);
+        assert_eq!(cold["graph"]["miss"], usize::from(check));
+        let plain = trace(dir, args);
+        assert!(!plain.contains("cacheReport") && !plain.contains("cache report"));
+        let warm_log = ok(cmd(dir, args).arg("--cache-report=json").output().unwrap());
+        let traces = |log: &str| {
+            log.lines()
+                .filter(|s| s.starts_with("shiki cache "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(traces(&warm_log), traces(&plain));
+        let warm = report(&warm_log);
+        assert_eq!(warm["import"]["hit"], 2);
+        if check {
+            assert_eq!(warm["graph"]["hit"], 1);
+            assert_eq!(warm["module"]["reasons"]["not_queried"]["graph_hit"], 2);
+            assert_eq!(warm["timings_us"]["typecheck"], 0);
+        } else {
+            assert_eq!(warm["graph"]["reasons"]["not_queried"]["test"], 1);
+            assert_eq!(warm["module"]["hit"], 2);
+            assert!(warm_log.contains("1 test(s) passed"), "{warm_log}");
+        }
+        let human = ok(cmd(dir, args)
+            .env_remove("SHIKI_CACHE_TRACE")
+            .arg("--cache-report")
+            .output()
+            .unwrap());
+        assert!(
+            human.contains("shiki cache report") && human.contains("wall time"),
+            "{human}"
+        );
+
+        let body = DEP.replace("{ 7 }", "{ 123 }");
+        fs::write(dir.join("dep.shiki"), &body).unwrap();
+        let edit = reported(dir, args);
+        assert_eq!(edit["import"]["hit"], 1);
+        assert_eq!(edit["module"]["hit"], 1);
+        assert_eq!(edit["module"]["miss"], 1);
+        fs::write(dir.join("dep.shiki"), body + "pub const N: Int = 1\n").unwrap();
+        let public = reported(dir, args);
+        assert_eq!(public["module"]["miss"], 2);
+        assert_eq!(public["module"]["hit"], 0);
+
+        for entry in fs::read_dir(dir.join("cache/stage2-v1")).unwrap() {
+            fs::write(entry.unwrap().path(), b"torn").unwrap();
+        }
+        let corrupt = reported(dir, args);
+        assert_eq!(corrupt["import"]["restore_failed"], 2);
+        assert_eq!(corrupt["graph"]["restore_failed"], usize::from(check));
+        assert_eq!(
+            corrupt["module"]["reasons"]["restore_failed"]["truncated"],
+            2
+        );
+        assert_eq!(corrupt["module"]["miss"], 0);
+        let recovered = reported(dir, args);
+        assert_eq!(recovered["import"]["hit"], 2);
+        assert_eq!(recovered["module"]["hit"], if check { 0 } else { 2 });
+        assert_eq!(recovered["graph"]["hit"], usize::from(check));
+    }
+}
+
+#[test]
+fn cache_report_preserves_diagnostics_test_json_and_exit_codes() {
+    for args in REPORT_COMMANDS {
+        let tmp = fixture();
+        let dir = tmp.path();
+        let file = dir.join(".shiki/cache-report.json");
+        let run = |flags: &[&str]| {
+            cmd(dir, args)
+                .env_remove("SHIKI_CACHE_TRACE")
+                .args(["--format", "json"])
+                .args(flags)
+                .output()
+                .unwrap()
+        };
+        for source in [REPORT_MAIN, "fn broken() -> Int { false }\n"] {
+            fs::write(dir.join("main.shiki"), source).unwrap();
+            let plain = run(&[]);
+            assert!(!file.exists());
+            assert_eq!(plain.status.success(), source == REPORT_MAIN, "{plain:?}");
+            for flag in ["--cache-report", "--cache-report=json"] {
+                let out = run(&[flag]);
+                assert_eq!(out.status.code(), plain.status.code());
+                assert_eq!(out.stdout, plain.stdout);
+                if args[0] == "test" && out.status.success() {
+                    for stderr in [&out.stderr, &plain.stderr] {
+                        let json: serde_json::Value = serde_json::from_slice(stderr).unwrap();
+                        assert_eq!(json["passed"], 1);
+                        assert_eq!(json["tests"][0]["name"], "selected");
+                    }
+                } else {
+                    assert_eq!(out.stderr, plain.stderr);
+                    if !out.status.success() {
+                        let json: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+                        assert_eq!(json["code"], "SHK-T001");
+                    }
+                }
+                let row = report(&fs::read_to_string(&file).unwrap());
+                assert_eq!(row["command"], args[0]);
+                fs::remove_file(&file).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn cache_report_explains_full_checks_and_skipped_tables() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let args = REPORT_COMMANDS[0];
+    for (source, why) in [
+        ("@no_alloc\nfn main() {}\n", "no_alloc"),
+        (
+            "fn n(local s: StrView) -> Int { s.len() }\nfn main() {}\n",
+            "local",
+        ),
+    ] {
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let row = reported(dir, args);
+        assert_eq!(row["full_check"][why], 1, "{row}");
+        assert_eq!(row["module"]["reasons"]["not_queried"][why], 1);
+        assert_eq!(row["module"]["miss"], 0);
+    }
+    fs::write(dir.join("main.shiki"), MAIN).unwrap();
+    fs::write(
+        dir.join("dep.shiki"),
+        "module dep\npub fn answer(x: Int = 7) -> Int { x }\n",
+    )
+    .unwrap();
+    let row = reported(dir, args);
+    assert_eq!(
+        row["module"]["reasons"]["store_skipped"]["call_plans"], 1,
+        "{row}"
+    );
+    assert_eq!(row["module"]["miss"], 2);
+    let replay = reported(dir, args);
+    assert_eq!(replay["graph"]["reasons"]["hit"]["host_replay"], 1);
+    assert_eq!(replay["module"]["hit"], 1);
+    assert_eq!(replay["module"]["miss"], 1);
+
+    for (why, source) in [
+        (
+            "pattern_types",
+            "fn f(v: U8) -> Int { match v { 0 => 1, _ => 2 } }",
+        ),
+        (
+            "coercions",
+            "trait Base { fn base(self: Self) -> Int }\ntrait Sub: Base { fn sub(self: Self) -> Int }\nfn up(s: dyn Sub) -> dyn Base { s }",
+        ),
+        (
+            "associated_types",
+            "fn id[T](x: T) -> T { x }\nfn f() -> Int { let g = id[Int]; g(1) }",
+        ),
+        (
+            "instances",
+            "trait T[A] { fn f(self: Self) -> Int { 0 } }\nstruct M { n: Int }\nimpl T[Int] for M {}",
+        ),
+        (
+            "reread",
+            "affine struct Tok { n: Int }\naffine struct Box[T] { x: T }\nimpl[T] Box[T] { fn get(self: Self) -> T { self.x } }\nfn f(b: Box[Tok]) -> Tok { b.get() }",
+        ),
+    ] {
+        fs::write(
+            dir.join("main.shiki"),
+            format!("{source}\nfn main() {{}}\n"),
+        )
+        .unwrap();
+        let row = reported(dir, args);
+        assert_eq!(row["module"]["reasons"]["store_skipped"][why], 1, "{row}");
+        assert_eq!(row["module"]["store_skipped"], 1);
+    }
+}
+
+#[test]
+fn cache_report_rejects_invalid_payloads_after_a_valid_checksum() {
+    use sha2::{Digest, Sha256};
+    let tmp = fixture();
+    let dir = tmp.path();
+    let args = REPORT_COMMANDS[0];
+    let log = trace(dir, args);
+    for (kind, data) in [
+        ("graph check", "obsolete"),
+        ("imports dep", "v1"),
+        ("module dep", "shk-tbl-v5\0"),
+        ("module @", "shk-tbl-v6\0bad"),
+    ] {
+        let prefix = format!("shiki cache miss {kind} ");
+        let key = log.lines().find_map(|s| s.strip_prefix(&prefix)).unwrap();
+        let mut checksum = Sha256::new();
+        for field in [key, data] {
+            checksum.update((field.len() as u64).to_le_bytes());
+            checksum.update(field.as_bytes());
+        }
+        let mut bytes = checksum.finalize().to_vec();
+        bytes.extend_from_slice(data.as_bytes());
+        fs::write(dir.join("cache/stage2-v1").join(key), bytes).unwrap();
+    }
+    let row = reported(dir, args);
+    for stage in ["graph", "import", "module"] {
+        assert_eq!(
+            row[stage]["reasons"]["restore_failed"]["schema"], 1,
+            "{row}"
+        );
+    }
+    assert_eq!(row["module"]["reasons"]["restore_failed"]["decode"], 1);
+    assert_eq!(row["module"]["hit"], 0);
+    assert_eq!(row["full_check"]["decode"], 1);
+}
+
+#[test]
+fn cache_report_follows_the_external_frontend_and_failing_test_exit() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::write(dir.join("main.shiki"), REPORT_MAIN).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .env("SHIKI_STAGE2_BIN", compiler())
+            .env("SHIKI_CACHE_DIR", dir.join("cache"))
+            .env("SHIKI_TEST_CACHE", dir.join("tests-cache"))
+            .env_remove("SHIKI_NO_CACHE")
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_CACHE_TRACE")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in REPORT_COMMANDS {
+        let out = run(&[args, &["--cache-report=json"]].concat());
+        let row = report(&ok(out));
+        assert_eq!(row["command"], args[0]);
+        assert_eq!(row["module"]["miss"], 2);
+    }
+    let args = ["test", "main.shiki", "--filter", "other", "--format=json"];
+    let plain = run(&args);
+    let out = run(&[args.as_slice(), &["--cache-report=json"]].concat());
+    assert!(!plain.status.success());
+    assert_eq!(out.status.code(), plain.status.code());
+    assert_eq!(out.stdout, plain.stdout);
+    for result in [plain, out] {
+        let rows: Vec<serde_json::Value> = String::from_utf8(result.stderr)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["code"], "SHK-R003");
+        assert_eq!(rows[1]["failed"], 1);
+    }
+    let row = report(&fs::read_to_string(dir.join(".shiki/cache-report.json")).unwrap());
+    assert_eq!(row["module"]["hit"], 2);
+}
