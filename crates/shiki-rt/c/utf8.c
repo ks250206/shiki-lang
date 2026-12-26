@@ -221,6 +221,13 @@ static int text_range(Slot v, int64_t start, int64_t end, size_t *from, size_t *
 static int text_detached(Slot v) {
   return v.owner && v.owner->capacity > 4096 && v.u.len < v.owner->capacity / 64;
 }
+static int copy_text_part(Frame *f, Slot v, Slot *out) {
+  Header *h = allocate_text(f, v.u.len);
+  if (!h) return 0;
+  if (v.u.len) rt_copy(f->counts, h->fields, v.ptr, v.u.len);
+  *out = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = v.u.len};
+  return 1;
+}
 static int text_part(Frame *f, Slot a, size_t from, size_t to, Slot *out) {
   Slot v = a;
   v.ptr = (const char *)a.ptr + from;
@@ -229,9 +236,5 @@ static int text_part(Frame *f, Slot a, size_t from, size_t to, Slot *out) {
     *out = retain(f, v);
     return 1;
   }
-  Header *h = allocate_text(f, v.u.len);
-  if (!h) return 0;
-  if (v.u.len) rt_copy(f->counts, h->fields, v.ptr, v.u.len);
-  *out = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = v.u.len};
-  return 1;
+  return copy_text_part(f, v, out);
 }

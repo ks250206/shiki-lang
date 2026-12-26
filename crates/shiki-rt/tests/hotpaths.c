@@ -100,6 +100,149 @@ static void change(Frame *f, Slot *tree, Slot k, Slot v, int remove) {
   *tree = result;
 }
 
+// Exercise both WgMap[Int, Int] and WgSet[Int] (a Bool value) across
+// repeated clusters of deletes, overwrites and fresh insertions.
+static void flat_cycles(Frame *f) {
+  enum { N = 512 };
+  for (int set = 0; set <= 1; ++set) {
+    Slot root = {0}, v;
+    Header *owner = NULL;
+    for (int round = 0; round < 16; ++round) {
+      int first = round * N;
+      for (int i = 0; i < N; ++i) {
+        Slot k = number(first + (i * 211) % N);
+        Slot value = set ? (Slot){.kind = BOOLEAN, .word = 1} : number(-k.word);
+        change(f, &root, k, value, 0);
+        if (!owner) owner = root.owner;
+        assert(owner == root.owner);
+      }
+      Flat *a = flat_of((Table *)owner);
+      assert(a && a->keys.kind == INTEGER && a->values.kind == (set ? BOOLEAN : INTEGER));
+      assert(a->capacity == 1024 && !a->depths && a->used <= 896);
+      for (int i = 0; i < N; i += 2) change(f, &root, number(first + i), number(0), 1);
+      assert(tree_size(root) == N / 2 && seq_index(f->counts, root));
+      const Rank *order = tree_order(root);
+      for (int i = 0; i < N; ++i) {
+        Slot k = number(first + i);
+        assert(get_tree(f, &root, 0, k, 32, &v) == 1 && v.word == i % 2);
+        if (!(i % 2)) continue;
+        assert(project(v, 0).word == (set ? 1 : -k.word));
+        assert(ordered_field(root, order[i / 2], 0).word == k.word);
+        change(f, &root, k, set ? project(v, 0) : k, 0);
+        assert(tree_order(root) == order);
+        assert(ordered_field(root, order[i / 2], 1).word == (set ? 1 : k.word));
+      }
+      for (int i = 1; i < N; i += 2) change(f, &root, number(first + i), number(0), 1);
+      assert(!tree_size(root) && prepare_order(NULL, root) && !sorted_buckets((Table *)owner));
+    }
+    release(f, &root);
+  }
+}
+
+static void flat_owners(Frame *f) {
+  Slot root = {0}, key = text(f, "key"), value = text(f, "value");
+  change(f, &root, key, value, 0);
+  Header *owner = root.owner;
+  for (int i = 0; i < 2048; ++i) {
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d", i);
+    Slot k = text(f, buf);
+    change(f, &root, k, value, 0);
+    assert(k.owner->strong == 2);
+    release(f, &k);
+  }
+  assert(flat_of((Table *)owner)->keys.kind == TEXT && value.owner->strong == 2050);
+  Slot equal = text(f, "key");
+  change(f, &root, equal, key, 0);
+  assert(root.owner == owner && key.owner->strong == 3 && equal.owner->strong == 1);
+  assert(value.owner->strong == 2049);
+  change(f, &root, equal, key, 1);
+  assert(key.owner->strong == 1);
+  Slot snapshot = retain(f, root);
+  change(f, &root, key, value, 0);
+  Table *t = (Table *)snapshot.owner;
+  Header *base = flat_base(t);
+  assert(base && !flat_of((Table *)root.owner));
+  size_t before = f->counts->alloc_count;
+  for (int i = 0; i < 128; ++i) {
+    Slot fork;
+    assert(edit_tree(f, snapshot, 1, key, number(i), 0, &fork) == 1);
+    assert(flat_base(t) == base && tree_size(fork) == 2049 && !flat_of((Table *)fork.owner));
+    release(f, &fork);
+    change(f, &root, key, number(i), 0);
+    assert(!flat_of((Table *)root.owner));
+  }
+  assert(f->counts->alloc_count - before < 128 * 16);
+  assert(tree_size(snapshot) == 2048 && tree_size(root) == 2049);
+  release(f, &root);
+  change(f, &snapshot, key, value, 0);
+  assert(!flat_of((Table *)snapshot.owner));
+  release(f, &snapshot);
+  assert(key.owner->strong == 1 && value.owner->strong == 1);
+  release(f, &key);
+  release(f, &equal);
+  release(f, &value);
+}
+
+static void flat_depths(Frame *f) {
+  Slot root = {0}, out;
+  Header h[] = {{.strong = 1, .depth = 1}, {.strong = 1, .depth = 65},
+                {.strong = 1, .depth = 4096}, {.strong = 1, .depth = SHIKI_VALUE_DEPTH - 1},
+                {.strong = 1, .depth = SHIKI_VALUE_DEPTH}};
+  change(f, &root, number(-1), number(0), 0);
+  for (int i = 0; i < 4; ++i) {
+    Slot v = {.kind = ARRAY, .owner = &h[i]};
+    change(f, &root, number(i), v, 0);
+    change(f, &root, number(i + 4), v, 0);
+    assert(depth(root) == h[i].depth);
+  }
+  Slot limit = {.kind = ARRAY, .owner = &h[4]};
+  assert(edit_tree(f, root, 1, number(3), limit, 0, &out) == -1 && h[4].strong == 1);
+  for (int i = 3; i >= 0; --i) {
+    change(f, &root, number(i), number(0), 1);
+    assert(depth(root) == h[i].depth && h[i].strong == 2);
+    change(f, &root, number(i + 4), number(0), 0);
+    assert(depth(root) == (i ? h[i - 1].depth : 0) && h[i].strong == 1);
+  }
+  release(f, &root);
+}
+
+static void flat_tracking(Frame *f) {
+  Slot root = {0}, v;
+  Slot real = {.kind = FLOAT64}, tracked = {.kind = FLOAT64, .inner = 17, .word = INT64_MIN};
+  // Widening a mixed value column must also disable integer-only gather.
+  Site site = {.dst = 0};
+  change(f, &root, number(0), number(1), 0);
+  change(f, &root, number(1), tracked, 0);
+  assert(seq_tree(f, &site, root, 1) == 1);
+  assert(logical_field(f->slots[0], 1).inner == tracked.inner);
+  release(f, &f->slots[0]);
+  release(f, &root);
+  change(f, &root, real, real, 0);
+  assert(prepare_order(NULL, root));
+  change(f, &root, real, tracked, 0);
+  assert(project(root, 3).inner == 17);
+  change(f, &root, tracked, tracked, 0);
+  Flat *a = flat_of((Table *)root.owner);
+  assert(a->keys.kind == FLAT_SLOT && a->values.kind == FLAT_SLOT);
+  Slot nan = {.kind = FLOAT64, .word = INT64_C(0x7ff8000000000001)};
+  change(f, &root, nan, real, 0);
+  nan.word++;
+  change(f, &root, nan, tracked, 0);
+  Slot snap = retain(f, root);
+  change(f, &root, nan, tracked, 0);
+  for (int j = 0; j < 2; ++j) {
+    Slot r = j ? root : snap;
+    assert(prepare_order(NULL, r) && tree_size(r) == 3);
+    assert(project(project(r, 4), 2).inner == 17 && project(r, 2).word == 0);
+    assert(project(project(r, 5), 2).word == nan.word - 1);
+    assert(get_tree(f, &r, 0, nan, 6, &v) == 1 && project(v, 0).inner == 17);
+    release(f, &v);
+  }
+  release(f, &snap);
+  release(f, &root);
+}
+
 static void persistent_maps(Frame *f) {
   enum { N = 20000 };
   Counts before = *f->counts;
@@ -113,6 +256,7 @@ static void persistent_maps(Frame *f) {
     Slot value = {.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 1};
     change(f, &root, number(i), value, 0);
     release(f, &value);
+    assert(!!flat_of((Table *)root.owner) == (i == 0));
     assert(tree_size(snap) == (size_t)i && tree_size(root) == (size_t)i + 1);
     assert(get_tree(f, &snap, 0, number(i), 33, &v) == 1 && !v.owner);
     if (i) {
@@ -139,6 +283,8 @@ static void persistent_maps(Frame *f) {
   assert(get_tree(f, &root, 0, number(0), 32, &v) == 1 && v.word);
   change(f, &root, number(0), number(0), 1);
   assert(!tree_size(root) && !((Table *)root.owner)->trie.owner);
+  change(f, &root, number(1), number(2), 0);
+  assert(!flat_of((Table *)root.owner) && ((Table *)root.owner)->trie.owner);
   release(f, &root);
   size_t allocated = f->counts->alloc_count - before.alloc_count;
   assert(allocated == f->counts->free_count - before.free_count);
@@ -164,7 +310,12 @@ static void map_collisions(Frame *f) {
   const Rank *order = tree_order(root);
   Slot snap = retain(f, root);
   change(f, &root, keys[1], number(99), 0);
-  assert(tree_order(root) == order && project(root, 3).word == 99);
+  assert(tree_order(snap) == order && prepare_order(NULL, root));
+  assert(project(root, 3).word == 99);
+  Slot branch = retain(f, root);
+  change(f, &root, keys[1], number(99), 0);
+  assert(tree_order(branch) == tree_order(root)); // HAMT ranks survive path copies.
+  release(f, &branch);
   assert(project(snap, 3).word == 1);
   change(f, &root, keys[0], number(0), 1);
   assert(!sorted_buckets((Table *)root.owner) && tree_size(root) == 2);
@@ -191,7 +342,8 @@ static void map_views(Frame *f) {
   change(f, &root, number(6), shallow, 0);
   assert(prepare_order(NULL, root));
   assert(edit_tree(f, root, 0, number(1), number(11), 0, &copy) == 1);
-  assert(copy.owner != root.owner && tree_order(root) == tree_order(copy));
+  assert(copy.owner != root.owner && prepare_order(NULL, copy));
+  assert(project(copy, 2).word == project(root, 2).word);
   assert(depth(copy) == a.depth);
   change(f, &copy, number(4), number(0), 1);
   assert(depth(copy) == b.depth && depth(root) == a.depth);
@@ -224,7 +376,7 @@ static void *map_worker(void *arg) {
   Slot root = *(Slot *)arg;
   assert(prepare_order(NULL, root));
   for (int i = 0; i < 1024; ++i) change(&local, &root, number(i), number(-i), 0);
-  assert(project(root, 3).word == -512);
+  assert(prepare_order(NULL, root) && project(root, 3).word == -512);
   for (int i = 0; i < 512; ++i) change(&local, &root, number(i), number(0), 1);
   assert(prepare_order(NULL, root) && project(root, 3).word == -768);
   release(&local, &root);
@@ -276,6 +428,16 @@ static void maps(Frame *f) {
   assert(value_compare(NULL, m, n, 1, &cmp) && !cmp);
   uint64_t x, y;
   assert(hash_key(NULL, m, &x) && hash_key(NULL, n, &y) && x == y);
+  // The two logical maps also represent one composite key, even though
+  // one has a flat table and the other has a trie.
+  a.strong = b.strong = 1;
+  Slot outer = {0};
+  change(f, &outer, n, number(1), 0);
+  change(f, &outer, m, number(2), 0);
+  assert(tree_size(outer) == 1 && get_tree(f, &outer, 0, n, 32, &v) == 1);
+  assert(project(v, 0).word == 2);
+  release(f, &outer);
+  assert(a.strong == 1 && b.strong == 1);
   for (int i = 0; i < 2048; ++i) {
     assert(logical_field(m, 2*i).word == i);
     assert(logical_field(m, 2*i+1).word == -i);
@@ -383,7 +545,7 @@ static void dedicated_projections(Context *ctx, Frame *f) {
           assert(f->counts->opcode_count == base + 1);
         }
         assert(r[3].kind == TEXT && r[3].owner == name && !r[3].borrowed);
-        assert(!r[2].owner == last);
+        assert((!r[2].owner) == last);
         // The projected value outlives its aggregate.
         assert(name->strong == (size_t)(last && !shared ? 1 : 2));
         if (shared) release(f, &r[1]);
@@ -980,7 +1142,21 @@ static void cells(Context *ctx, Frame *f) {
   free(s);
 }
 
+static void hash_views(void) {
+  unsigned char data[33];
+  for (size_t i = 0; i < sizeof data; ++i) data[i] = (unsigned char)i;
+  for (size_t n = 0; n < sizeof data; ++n) {
+    unsigned char copy[32];
+    memcpy(copy, data + sizeof data - n, n);
+    Slot a = {.kind = TEXT, .ptr = data + sizeof data - n, .u.len = n};
+    Slot b = {.kind = OCTETS, .ptr = copy, .u.len = n};
+    uint64_t x, y;
+    assert(hash_key(NULL, a, &x) && hash_key(NULL, b, &y) && x == y);
+  }
+}
+
 int main(void) {
+  hash_views();
   // Direct Core formatting can exceed the public to_fixed limit of 18.
   char fixed[FIXED_CAP];
   double largest = -0x1.fffffffffffffp1023;
@@ -995,6 +1171,10 @@ int main(void) {
   Site params = {.imm = 4};
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
   maps(root);
+  flat_cycles(root);
+  flat_owners(root);
+  flat_depths(root);
+  flat_tracking(root);
   persistent_maps(root);
   map_collisions(root);
   map_views(root);

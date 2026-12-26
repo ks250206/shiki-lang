@@ -299,6 +299,8 @@ static U poll_call(Context *ctx, U callee) {
         task_stopped = 1;
         return interrupted(ctx, "task cancelled");
     }
+#else
+    (void)callee;
 #endif
     if (timeout_ms && !(++ticks % 1024) &&
         (double)(clock() - started) * 1000 / CLOCKS_PER_SEC >= timeout_ms) {

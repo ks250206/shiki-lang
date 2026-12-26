@@ -54,20 +54,20 @@ static void objects(void) {
   Header *child = allocate(f, 2, 8);
   f->slots[0] = (Slot){.kind = ARRAY, .owner = child, .ptr = child->fields, .u.len = 2};
   assert(c.frame_count == 1 && c.chunk_count == 1 && !c.chunk_reuse_count);
-  assert(c.frame_init_bytes == 144 && c.malloc_count == 1 && c.malloc_bytes == CHUNK_BYTES);
-  assert(c.alloc_count == 1 && c.calloc_count == 2 && c.calloc_bytes == 96);
-  assert(c.zero_init_bytes == 96 && c.payload_bytes == 16);
+  assert(c.frame_init_bytes == 144 && c.malloc_count == 2 && c.malloc_bytes == CHUNK_BYTES + sizeof(Header));
+  assert(c.alloc_count == 1 && c.calloc_count == 1 && c.calloc_bytes == 16);
+  assert(c.zero_init_bytes == 16 && c.payload_bytes == 16);
   // Two references to the same array in one variant. Its last release
   // recursively drops the two pins. The original remains in slot zero.
   Site *site = calloc(1, sizeof(Site) + 3 * sizeof(U));
   site->n = 2;
   site->dst = 2;
   assert(!shiki_rt_value(&ctx, f, site, VARIANT));
-  // The variant header and its two Slots now share one zeroed request (#606).
-  assert(c.alloc_count == 2 && c.calloc_count == 3 && c.calloc_bytes == 272);
+  // The variant header and its two Slots now share one malloc request (#606).
+  assert(c.alloc_count == 2 && c.malloc_count == 3 && c.malloc_bytes == CHUNK_BYTES + 80 + 176);
   assert(c.inline_count == 1);
   assert(c.retain_count == 2 && !c.release_count && c.payload_bytes == 112);
-  assert(c.opcode_count == 1 && c.zero_init_bytes == 272);
+  assert(c.opcode_count == 1 && c.zero_init_bytes == 16);
   // A failing child frame holds one more pin. Finish the failed frames
   // with the same UINT32_MAX sentinel as compiled unwind edges.
   Site params = {.imm = 2};
@@ -161,9 +161,9 @@ int main(void) {
   assert(c.retain_count == 3 || c.retain_count == 4);
   assert(c.release_count == c.retain_count + 2);
   assert(c.frame_count == 3 && c.frame_init_bytes == 432);
-  assert(c.malloc_count == 2 && c.malloc_bytes == 2 * CHUNK_BYTES);
+  assert(c.malloc_count == 4 && c.malloc_bytes == 2 * (CHUNK_BYTES + sizeof(Header)));
   assert(c.payload_bytes == 2 * 512 * 48 && c.copy_bytes == 512 * 48);
-  assert(c.calloc_count == 5 && c.calloc_bytes == 2 * 80 + c.payload_bytes + 2 * sizeof(Worker));
+  assert(c.calloc_count == 3 && c.calloc_bytes == c.payload_bytes + 2 * sizeof(Worker));
   assert(c.zero_init_bytes == c.calloc_bytes);
   // Input, two partition copies, joined result.
   Counts d = {0};
@@ -173,6 +173,6 @@ int main(void) {
   assert(d.retain_count == 2 && d.release_count == 6);
   assert(d.frame_count == 3 && d.frame_init_bytes == 432);
   assert(d.payload_bytes == 520 * 8 + 2 * 512 * 48 && d.copy_bytes == 2 * 512 * 48);
-  assert(d.calloc_count == 9 && d.calloc_bytes == 4 * 80 + d.payload_bytes + 2 * sizeof(Worker));
+  assert(d.calloc_count == 5 && d.calloc_bytes == d.payload_bytes + 2 * sizeof(Worker));
   assert(d.zero_init_bytes == d.calloc_bytes);
 }

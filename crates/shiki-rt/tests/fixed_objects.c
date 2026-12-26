@@ -4,12 +4,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-// Fail the runtime's calloc requests on demand. Test code below the
+// Fail the runtime's allocation requests on demand. Test code below the
 // runtime includes calls the real allocator.
-static size_t calloc_seen, fail_at = SIZE_MAX;
+static size_t requests, fail_at = SIZE_MAX;
 static void *test_calloc(size_t n, size_t size) {
-  return calloc_seen++ == fail_at ? NULL : calloc(n, size);
+  return requests++ == fail_at ? NULL : calloc(n, size);
 }
+static void *test_malloc(size_t size) {
+  return requests++ == fail_at ? NULL : malloc(size);
+}
+static void *test_realloc(void *p, size_t size) {
+  return requests++ == fail_at ? NULL : realloc(p, size);
+}
+#define realloc test_realloc
+#define malloc test_malloc
 #define calloc test_calloc
 #include "../c/shiki_rt.h"
 #include "../c/memory.c"
@@ -23,10 +31,15 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/maps.c"
 #include "../c/dense.c"
 #include "../c/collections.c"
+#include "../c/simd.c"
+#include "../c/columnar.c"
+#include "../c/sequence.c"
 // Generated programs build the runtime with NDEBUG. The checks below stay on.
 #undef NDEBUG
 #include <assert.h>
 #undef calloc
+#undef malloc
+#undef realloc
 
 static U last_trap;
 U shiki_rt_trap(Context *ctx, const Trap *t) {
@@ -83,7 +96,7 @@ static void inline_owner(const Header *h, size_t n, size_t base) {
 #define SNAP(c) before = c
 #define DELTA(c, name) ((c).name - before.name)
 
-// 0, 1 and 3 fields for each fixed kind. One zeroed request, one logical
+// 0, 1 and 3 fields for each fixed kind. One malloc request, one logical
 // owner, the same payload bytes as before, and one free.
 static void fixed_kinds(void) {
   static const U kinds[] = {RECORD, VARIANT, ENV, DYN};
@@ -105,9 +118,9 @@ static void fixed_kinds(void) {
       assert(h->depth == (kinds[k] == DYN ? 0u : 1u) && !h->text_len);
       for (U i = 0; i < n; ++i) assert(h->fields[i].word == 10 + i);
       assert(DELTA(c, alloc_count) == 1 && DELTA(c, inline_count) == 1);
-      assert(DELTA(c, calloc_count) == 1 && !DELTA(c, malloc_count));
-      assert(DELTA(c, calloc_bytes) == sizeof(Header) + n * sizeof(Slot));
-      assert(DELTA(c, zero_init_bytes) == DELTA(c, calloc_bytes));
+      assert(DELTA(c, malloc_count) == 1 && !DELTA(c, calloc_count));
+      assert(DELTA(c, malloc_bytes) == sizeof(Header) + n * sizeof(Slot));
+      assert(!DELTA(c, zero_init_bytes));
       assert(DELTA(c, payload_bytes) == n * sizeof(Slot));
       finish(f);
       assert(c.free_count == c.alloc_count);
@@ -154,8 +167,8 @@ static void complex_pairs(void) {
   assert(pair_storage(f->slots[2]) && pair->stride == sizeof(ComplexPair));
   Slot part = pair_part(f->slots[2], 1);
   assert(!memcmp(&part.word, &im, 8));
-  assert(DELTA(c, calloc_count) == 1 && DELTA(c, inline_count) == 1);
-  assert(DELTA(c, calloc_bytes) == sizeof(PairObject));
+  assert(DELTA(c, malloc_count) == 1 && DELTA(c, inline_count) == 1);
+  assert(DELTA(c, malloc_bytes) == sizeof(PairObject));
   f->slots[3] = retain(f, f->slots[2]);
   SNAP(c);
   U array_ids[] = {2, 3};
@@ -163,7 +176,7 @@ static void complex_pairs(void) {
   Header *lanes = f->slots[4].owner;
   assert(lanes->layout == PAYLOAD_SEPARATE && lanes->descriptor == complex_lanes);
   assert(lanes->stride == sizeof(ComplexPair) && !lanes->len);
-  assert(DELTA(c, calloc_count) == 2 && !DELTA(c, inline_count));
+  assert(DELTA(c, calloc_count) == 1 && DELTA(c, malloc_count) == 1 && !DELTA(c, inline_count));
   // Push in place: the separate payload may still be reallocated.
   U push[] = {4, 2};
   unsigned char moved[] = {1, 0};
@@ -197,8 +210,10 @@ static void inline_payload_is_never_grown(void) {
   assert(!DELTA(c, realloc_count) && f->slots[3].u.len == 3);
   // The copying path leaves the source in its register.
   release(f, &f->slots[1]);
-  Header *words = allocate_inline(f, offsetof(FixedObject, slots), 2, sizeof(int64_t));
+  Header *words = allocate_inline(f, offsetof(FixedObject, slots), 2, sizeof(int64_t), 0);
   words->descriptor = int_lanes;
+  write_integer(words, 0, 1);
+  write_integer(words, 1, 2);
   words->depth = 1;
   f->slots[1] = (Slot){.kind = ARRAY, .owner = words, .ptr = words->fields, .u.len = 2};
   SNAP(c);
@@ -241,9 +256,9 @@ static void deep_chain(void) {
   // One more level is rejected before any request; the operand survives.
   SNAP(c);
   assert(run(&ctx, f, node, VARIANT | 128));
-  assert(f->slots[0].owner && !DELTA(c, calloc_count));
+  assert(f->slots[0].owner && !DELTA(c, malloc_count));
   assert(c.alloc_count == SHIKI_VALUE_DEPTH && c.inline_count == SHIKI_VALUE_DEPTH);
-  assert(c.calloc_count == SHIKI_VALUE_DEPTH);
+  assert(c.malloc_count == 1 + SHIKI_VALUE_DEPTH);
   release(f, &f->slots[0]);
   assert(c.free_count == SHIKI_VALUE_DEPTH);
   finish(f);
@@ -310,16 +325,23 @@ static void failures(void) {
   U ids[] = {0, 1};
   unsigned char moved[] = {1, 1};
   SNAP(c);
-  fail_at = calloc_seen;
+  fail_at = requests;
   assert(run(&ctx, f, site(2, 2, ids, moved, "R", 0), RECORD | 128) && last_trap == 7);
   fail_at = SIZE_MAX;
   assert(f->slots[0].owner && f->slots[0].owner->strong == 1 && !f->slots[2].owner);
-  assert(DELTA(c, calloc_count) == 1 && !DELTA(c, alloc_count) && !DELTA(c, zero_init_bytes));
+  assert(DELTA(c, malloc_count) == 1 && !DELTA(c, alloc_count) && !DELTA(c, zero_init_bytes));
   SNAP(c);
   assert(!allocate_fixed(f, SIZE_MAX / sizeof(Slot) + 1));
   assert(!allocate_fixed(f, (SIZE_MAX - offsetof(FixedObject, slots)) / sizeof(Slot) + 1));
   assert((SIZE_MAX - offsetof(FixedObject, slots)) / sizeof(Slot) + 1 <= SIZE_MAX / sizeof(Slot));
-  assert(!DELTA(c, calloc_count) && !DELTA(c, alloc_count));
+  assert(!DELTA(c, malloc_count) && !DELTA(c, alloc_count));
+  // A separate owner may fail at either the header or its zeroed payload.
+  for (size_t i = 0; i < 2; ++i) {
+    fail_at = requests + i;
+    assert(!allocate(f, 2, sizeof(Slot)));
+  }
+  fail_at = SIZE_MAX;
+  assert(!DELTA(c, alloc_count) && DELTA(c, calloc_count) == 1);
   // Three fields reserved, one published. Poison the unpublished two.
   Header *h = allocate_fixed(f, 3);
   h->fields[0] = take(&f->slots[0]);
@@ -376,17 +398,310 @@ static void accounting(void) {
   Counts c = {0};
   Counts before = {0};
   Frame *f = root(&ctx, &c, 3);
+  SNAP(c);
   text(&ctx, f, 0, "a string longer than twenty-four bytes");
   U ids[] = {0, 0};
   assert(!run(&ctx, f, site(1, 2, ids, NULL, "R", 0), RECORD));
   assert(!run(&ctx, f, site(2, 2, ids, NULL, "", 0), ARRAY));
   assert(c.alloc_count == 3 && c.inline_count == 1);
-  assert(c.calloc_count == 2 * c.alloc_count - c.inline_count);
+  assert(DELTA(c, malloc_count) == c.alloc_count && c.calloc_count == c.alloc_count - c.inline_count);
   finish(f);
   assert(c.free_count == 3);
 }
 
+// Exercise the private dispatch directly, including layouts that are hard
+// to force from source and failures before any result can be published.
+static void bulk_sequences(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Frame *f = root(&ctx, &c, 5);
+  Slot *r = f->slots;
+  U ids[] = {0, 1};
+  Site *s = site(2, 2, ids, NULL, NULL, 0);
+  Header *h = simd_packed(f, 1, sizeof(float), narrow_lanes);
+  write_real(h, 0, fmBits(-0.0));
+  r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 1};
+  r[1] = retain(f, r[0]);
+  for (size_t i = 0; i < 2; ++i) {
+    fail_at = requests + i;
+    assert(sequence(&ctx, f, s, SEQ_CONCAT) && last_trap == 7);
+    assert(h->strong == 2 && !r[2].owner);
+  }
+  fail_at = SIZE_MAX;
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(r[2].owner != h && r[2].owner->descriptor == narrow_lanes);
+  assert((uint64_t)real_at(r[2], 1).word == fmBits(-0.0));
+  release(f, &r[2]);
+  release(f, &r[1]);
+  Header *wide = simd_packed(f, 1, sizeof(double), wide_lanes);
+  write_real(wide, 0, fmBits(0.1));
+  r[1] = (Slot){.kind = ARRAY, .owner = wide, .ptr = wide->fields, .u.len = 1};
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(r[2].owner->descriptor == wide_lanes);
+  assert((uint64_t)real_at(r[2], 0).word == fmBits(-0.0));
+  assert((uint64_t)real_at(r[2], 1).word == fmBits(0.1));
+  release(f, &r[2]);
+  release(f, &r[1]);
+  Header *tracked = simd_new(f, 1);
+  tracked->fields[0] = (Slot){.kind = FLOAT64, .inner = 17, .word = fmBits(0.25)};
+  r[1] = (Slot){.kind = ARRAY, .owner = tracked, .ptr = tracked->fields, .u.len = 1};
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(logical_field(r[2], 1).inner == 17);
+  release(f, &r[2]);
+  release(f, &r[1]);
+  h->descriptor = f32_lanes;
+  r[1] = retain(f, r[0]);
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(logical_field(r[2], 1).kind == FLOAT32);
+  release(f, &r[2]);
+  release(f, &r[1]);
+  release(f, &r[0]);
+
+  Header *left = simd_packed(f, 1, sizeof(int64_t), int_lanes);
+  Header *right = simd_packed(f, 1, sizeof(int64_t), int_lanes);
+  write_integer(left, 0, 3);
+  write_integer(right, 0, 7);
+  r[0] = (Slot){.kind = ARRAY, .owner = left, .ptr = left->fields, .u.len = 1};
+  r[1] = (Slot){.kind = ARRAY, .owner = right, .ptr = right->fields, .u.len = 1};
+  fail_at = requests;
+  assert(sequence(&ctx, f, s, SEQ_CONCAT) && last_trap == 7);
+  assert(r[0].owner == left && array_item(r[0], 0).word == 3);
+  fail_at = SIZE_MAX;
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(!r[0].owner && r[2].owner == left && array_item(r[2], 1).word == 7);
+  release(f, &r[2]);
+  release(f, &r[1]);
+
+  text(&ctx, f, 1, "-");
+  Header *parts = simd_new(f, 2);
+  parts->fields[0] = retain(f, r[1]);
+  parts->fields[1] = retain(f, r[1]);
+  r[0] = (Slot){.kind = ARRAY, .owner = parts, .ptr = parts->fields, .u.len = 2};
+  fail_at = requests;
+  assert(sequence(&ctx, f, s, SEQ_JOIN) && last_trap == 7);
+  fail_at = SIZE_MAX;
+  assert(!sequence(&ctx, f, s, SEQ_JOIN));
+  assert(r[2].u.len == 3 && !memcmp(r[2].ptr, "---", 3));
+  release(f, &r[2]);
+  release(f, &r[1]);
+  Header *nested = simd_new(f, 1);
+  nested->fields[0] = retain(f, r[0]);
+  nested->depth = 2;
+  r[1] = (Slot){.kind = ARRAY, .owner = nested, .ptr = nested->fields, .u.len = 1};
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(depth(r[2]) == 2 && parts->strong == 3);
+  finish(f);
+  assert(c.free_count == c.alloc_count);
+}
+
+// Runtime copy counters exclude realloc's implementation-dependent moves.
+// Bound the number of growth requests separately from the appended bytes.
+static void repeated_extend(void) {
+  Context ctx = {0};
+  Counts c = {0}, before;
+  Frame *f = root(&ctx, &c, 4);
+  Slot *r = f->slots;
+  U ids[] = {0, 1};
+  Site *s = site(2, 2, ids, NULL, NULL, 0);
+  Header *acc = simd_new(f, 1), *one = simd_new(f, 1);
+  text(&ctx, f, 3, "s");
+  acc->fields[0] = retain(f, r[3]);
+  one->fields[0] = take(&r[3]);
+  r[0] = (Slot){.kind = ARRAY, .owner = acc, .ptr = acc->fields, .u.len = 1};
+  r[1] = (Slot){.kind = ARRAY, .owner = one, .ptr = one->fields, .u.len = 1};
+  fail_at = requests;
+  assert(sequence(&ctx, f, s, SEQ_CONCAT) && last_trap == 7);
+  fail_at = SIZE_MAX;
+  assert(r[0].owner == acc && acc->len == 1 && !r[2].owner);
+  SNAP(c);
+  for (size_t i = 0; i < 1024; ++i) {
+    assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+    assert(!r[0].owner && r[2].owner == acc && acc->len == i + 2);
+    r[0] = take(&r[2]);
+  }
+  assert(DELTA(c, copy_bytes) == 1024 * sizeof(Slot) && DELTA(c, realloc_count) < 20);
+  assert(acc->fields[1024].owner == one->fields[0].owner && acc->depth == 1);
+  release(f, &r[0]);
+  release(f, &r[1]);
+
+  unsigned char bytes[] = {0, 128, 255};
+  Header *chunk = allocate(f, sizeof bytes, 1);
+  memcpy(chunk->fields, bytes, sizeof bytes);
+  r[1] = (Slot){.kind = BYTE_ARRAY, .owner = chunk, .ptr = chunk->fields, .u.len = sizeof bytes};
+  r[0] = retain(f, r[1]);
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  acc = r[2].owner;
+  assert(acc->descriptor == int_lanes && acc->stride == 8 && r[2].u.len == 6);
+  release(f, &r[0]);
+  r[0] = take(&r[2]);
+  SNAP(c);
+  for (size_t i = 0; i < 1024; ++i) {
+    assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+    assert(!r[0].owner && r[2].owner == acc);
+    r[0] = take(&r[2]);
+  }
+  assert(DELTA(c, copy_bytes) == 1024 * sizeof bytes * sizeof(int64_t));
+  assert(DELTA(c, realloc_count) < 20 && r[0].u.len == 3078);
+  for (size_t i = 0; i < r[0].u.len; ++i)
+    assert(array_item(r[0], i).word == bytes[i % sizeof bytes]);
+  finish(f);
+  assert(c.free_count == c.alloc_count);
+}
+
+static void complex_concat(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Frame *f = root(&ctx, &c, 4);
+  Slot *r = f->slots;
+  U ids[] = {0, 1};
+  Site *s = site(2, 2, ids, NULL, NULL, 0);
+  Header *pair = simd_packed(f, 1, sizeof(ComplexPair), complex_lanes);
+  pair->depth = 2;
+  ((ComplexPair *)pair->fields)[0] = (ComplexPair){11, 22};
+  r[0] = (Slot){.kind = ARRAY, .owner = pair, .ptr = pair->fields, .u.len = 1};
+  r[1] = retain(f, r[0]);
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  Header *acc = r[2].owner;
+  assert(acc != pair && pair_storage(r[2]) && acc->stride == 16 && !acc->len);
+  assert(acc->depth == 2 && pair->strong == 2);
+  release(f, &r[0]);
+  r[0] = take(&r[2]);
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(!r[0].owner && r[2].owner == acc && r[2].u.len == 3);
+  r[0] = take(&r[2]);
+  r[3] = retain(f, r[0]);
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(r[2].owner != acc && pair_storage(r[2]) && r[2].u.len == 4);
+  assert(r[3].u.len == 3 && acc->strong == 2 && pair->strong == 1);
+  for (size_t i = 0; i < 4; ++i)
+    assert(!memcmp((const ComplexPair *)r[2].ptr + i, pair->fields, sizeof(ComplexPair)));
+  finish(f);
+  assert(c.free_count == c.alloc_count);
+}
+
+static void parse_views(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Frame *f = root(&ctx, &c, 2);
+  U ids[] = {0};
+  Site *s = site(1, 1, ids, NULL, NULL, 0);
+  Slot *r = f->slots;
+  char bytes[128];
+  memset(bytes, '1', sizeof bytes);
+  r[0] = (Slot){.kind = TEXT, .ptr = bytes, .u.len = 127};
+  fail_at = requests;
+  assert(!sequence(&ctx, f, s, SEQ_PARSE_F64) && r[1].kind == INLINE);
+  r[0].u.len = sizeof bytes;
+  assert(!sequence(&ctx, f, s, SEQ_PARSE_F64) && r[1].kind == TAG);
+  fail_at = SIZE_MAX;
+  assert(!sequence(&ctx, f, s, SEQ_PARSE_F64) && r[1].kind == INLINE);
+  r[0] = (Slot){.kind = TEXT, .ptr = "-0.25more", .u.len = 5};
+  assert(!sequence(&ctx, f, s, SEQ_PARSE_F64) && r[1].kind == INLINE);
+  assert((uint64_t)r[1].u.payload == fmBits(-0.25));
+  finish(f);
+}
+
+// Fail each request in a transaction, including the last HAMT path copy
+// after building the base. Retrying must see exactly the old version.
+static void map_failures(void) {
+  Counts c = {0};
+  Frame f = {.counts = &c};
+  Slot tree = {0}, out = {0}, k = {.kind = INTEGER}, v = {.kind = INTEGER};
+  for (int i = 0; i < 128; ++i) {
+    k.word = i;
+    v.word = -i;
+    if (i == 0 || i == 7) {
+      Slot payload = {.kind = ARRAY, .owner = allocate_fixed(&f, 0)};
+      payload.owner->depth = 64;
+      for (size_t n = 0; n < (i ? 2u : 3u); ++n) {
+        fail_at = requests + n;
+        assert(!edit_tree(&f, tree, 1, k, payload, 0, &out));
+        assert(!out.owner && tree_size(tree) == (size_t)i && !depth(tree));
+        assert(payload.owner->strong == 1);
+        if (i) {
+          Flat *a = flat_of((Table *)tree.owner);
+          assert(a->capacity == 8 && !a->depths && a->values.kind == INTEGER);
+        }
+      }
+      release(&f, &payload);
+    }
+    fail_at = SIZE_MAX;
+    assert(edit_tree(&f, tree, 1, k, v, 0, &out) == 1);
+    release(&f, &tree);
+    tree = take(&out);
+  }
+  Table *t = (Table *)tree.owner;
+  for (int seq = 0; seq < 2; ++seq) {
+    for (size_t n = 0;; ++n) {
+      fail_at = requests + n;
+      if (seq ? seq_index(&c, tree) : prepare_order(&c, tree)) break;
+      assert(!sorted_buckets(t));
+    }
+    fail_at = SIZE_MAX;
+    for (size_t j = 0; j < 128; ++j)
+      assert(ordered_field(tree, tree_order(tree)[j], 1).word == -(int64_t)j);
+    if (!seq) invalidate_order(t);
+  }
+  // The promoted base will retain this child even when the final path
+  // allocation fails. Every failed attempt must give it back.
+  Slot child = {.kind = ARRAY, .owner = allocate_fixed(&f, 0)};
+  child.owner->depth = 7;
+  Slot zero = {.kind = INTEGER};
+  assert(edit_tree(&f, tree, 1, zero, child, 0, &out) == 1);
+  release(&f, &tree);
+  tree = take(&out);
+  Slot snap = retain(&f, tree);
+  const Rank *order = tree_order(tree);
+  for (size_t n = 0;; ++n) {
+    fail_at = requests + n;
+    if (edit_tree(&f, tree, 1, k, k, 0, &out)) break;
+    assert(!flat_base(t) && !out.owner && tree_order(tree) == order);
+    assert(tree_size(tree) == 128 && ordered_field(tree, order[127], 1).word == -127);
+    assert(c.alloc_count == c.free_count + 2);
+    assert(child.owner->strong == 2 && depth(tree) == 7);
+  }
+  fail_at = SIZE_MAX;
+  assert(flat_base(t) && prepare_order(&c, out) && depth(out) == 7);
+  assert(ordered_field(out, tree_order(out)[127], 1).word == 127);
+  release(&f, &out);
+  release(&f, &snap);
+  release(&f, &tree);
+  assert(unique(child.owner));
+  release(&f, &child);
+
+  Header *h = allocate_text(&f, 8192);
+  memcpy(h->fields, "a\0b", 3);
+  Slot view = {.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = 3};
+  uint64_t hash;
+  assert(hash_key(&c, view, &hash));
+  fail_at = requests;
+  assert(!upsert_text(&f, tree, 1, hash, view, v, &out) && unique(h));
+  fail_at = SIZE_MAX;
+  assert(upsert_text(&f, tree, 1, hash, view, v, &tree) == 1 && unique(h));
+  assert(prepare_order(&c, tree) && project(tree, 2).owner != h);
+  release(&f, &view);
+  char bytes[] = "a\0b";
+  Slot raw = {.kind = TEXT, .ptr = bytes, .u.len = 3, .borrowed = 1};
+  Slot found, *entry = NULL;
+  size_t before = requests;
+  assert(find_hashed(&c, &tree, hash, &raw, 0, &found, &entry) == 1 && found.word == -127);
+  assert(upsert_text(&f, tree, 1, hash, raw, k, &out) == 1 && requests == before);
+  assert(tree_size(out) == 1 && project(out, 3).word == 127);
+  release(&f, &out);
+  release(&f, &tree);
+  assert(upsert_text(&f, tree, 1, hash, raw, v, &out) == 1);
+  bytes[0] = 'z';
+  assert(prepare_order(&c, out) && !memcmp(project(out, 2).ptr, "a\0b", 3));
+  release(&f, &out);
+  assert(c.alloc_count == c.free_count && c.alloc_count + c.retain_count == c.release_count);
+}
+
 int main(void) {
+  map_failures();
+  bulk_sequences();
+  repeated_extend();
+  complex_concat();
+  parse_views();
   fixed_kinds();
   cell_payload();
   complex_pairs();

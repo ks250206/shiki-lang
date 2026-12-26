@@ -14,9 +14,23 @@ static uint64_t key_hash(Slot v, size_t *budget) {
   --*budget;
   if (v.kind == TEXT || v.kind == OCTETS) {
     const unsigned char *p = v.ptr;
-    uint64_t h = UINT64_C(14695981039346656037);
-    for (size_t i = 0; i < v.u.len; ++i)
-      h = (h ^ p[i]) * UINT64_C(1099511628211);
+    size_t n = v.u.len;
+    uint64_t h = n;
+    // Unaligned views need no padding. Include the length to distinguish
+    // tails ending in zero bytes. Iteration uses the sorted key index.
+    while (n >= sizeof(uint64_t)) {
+      uint64_t word;
+      memcpy(&word, p, sizeof word);
+      h = (h ^ word) * UINT64_C(0x9e3779b185ebca87);
+      h = (h << 27) | (h >> 37);
+      p += sizeof word;
+      n -= sizeof word;
+    }
+    if (n) {
+      uint64_t tail = 0;
+      memcpy(&tail, p, n);
+      h ^= tail;
+    }
     return mix_word(h);
   }
   if (is_real(v)) {
@@ -40,7 +54,7 @@ static uint64_t key_hash(Slot v, size_t *budget) {
   }
   return mix_word(h);
 }
-static int hash_key(Counts *counts, Slot key, uint64_t *hash) {
+static int hash_structural_key(Counts *counts, Slot key, uint64_t *hash) {
   // Prepare all nested collection indices iteratively before the key
   // can participate in sorting. Comparing stored keys cannot recurse
   // into another sort, even for very deeply nested Map keys.
@@ -52,6 +66,15 @@ static int hash_key(Counts *counts, Slot key, uint64_t *hash) {
   *hash = key_hash(key, &budget);
   if (!*hash) *hash = 1;
   return 1;
+}
+
+static int hash_key(Counts *counts, Slot key, uint64_t *hash) {
+  if (key.kind == INTEGER) {
+    uint64_t h = mix_word((uint64_t)key.word);
+    *hash = h ? h : 1;
+    return 1;
+  }
+  return hash_structural_key(counts, key, hash);
 }
 
 // Each branch consumes five low bits. A leaf holds all pairs with one
@@ -92,10 +115,293 @@ static int leaf_index(Counts *counts, Hamt *leaf, Slot key, size_t *at) {
   return 1;
 }
 
-// Ranks name a hash and an offset within its collision leaf, never a
-// physical address in a particular version. Replacements share the sort.
-static Slot *ordered_pair(Slot root, Rank rank) {
-  return hamt_leaf((Table *)root.owner, rank.key.hash)->slots + rank.offset;
+// Keep allocation and conversion code out of the probe and update loops.
+#if defined(__GNUC__) || defined(__clang__)
+#define MAP_RARE __attribute__((noinline, cold))
+#else
+#define MAP_RARE
+#endif
+
+// One H2 byte and a cached full hash per bucket.
+// Column encoding is independent of probing, ordering and HAMT promotion.
+// Only live buckets have initialized hashes and payloads.
+enum { FLAT_EMPTY = 128, FLAT_DELETED = 129, FLAT_SLOT = 256 };
+typedef struct { Header *owner; const void *ptr; size_t len; } FlatText;
+typedef struct { U kind; void *data; } FlatColumn;
+typedef struct {
+  size_t capacity;
+  uint64_t top;
+  // Counts followed by two levels of nonempty bitmaps, all in one block.
+  uint64_t counts[];
+} Depths;
+typedef struct {
+  size_t capacity, used; // used includes tombstones
+  uint64_t *hashes;
+  FlatColumn keys, values;
+  Depths *depths;
+  unsigned char *ctrl;
+} Flat;
+
+static Flat *flat_of(Table *t) { return (Flat *)t->trie.ptr; }
+
+static U flat_kind(Slot v, int key) {
+  if (key && v.kind == TEXT) return TEXT;
+  // A tracked real's inner word is its tape index. Keep the whole Slot.
+  if (v.kind == INTEGER || v.kind == BOOLEAN || v.kind == CHARACTER ||
+      (is_real(v) && !v.inner)) return v.kind;
+  return FLAT_SLOT;
+}
+static size_t flat_width(U kind) {
+  if (kind == FLAT_SLOT) return sizeof(Slot);
+  if (kind == TEXT) return sizeof(FlatText);
+  return kind == BOOLEAN ? 1 : sizeof(int64_t);
+}
+static Slot flat_read(FlatColumn c, size_t i) {
+  if (c.kind == FLAT_SLOT) return ((Slot *)c.data)[i];
+  if (c.kind == TEXT) {
+    FlatText s = ((FlatText *)c.data)[i];
+    return (Slot){.kind = TEXT, .owner = s.owner, .ptr = s.ptr, .u.len = s.len};
+  }
+  return (Slot){.kind = c.kind, .word = c.kind == BOOLEAN ?
+                ((uint8_t *)c.data)[i] : ((int64_t *)c.data)[i]};
+}
+// Transfers one owned entry, including when widening/rebuilding a column.
+static void flat_write(FlatColumn c, size_t i, Slot v) {
+  if (c.kind == FLAT_SLOT) ((Slot *)c.data)[i] = v;
+  else if (c.kind == TEXT) ((FlatText *)c.data)[i] = (FlatText){v.owner, v.ptr, v.u.len};
+  else if (c.kind == BOOLEAN) ((uint8_t *)c.data)[i] = (uint8_t)v.word;
+  else ((int64_t *)c.data)[i] = v.word;
+}
+static Header *release_flat(Frame *f, Table *t, Header *next) {
+  Flat *a = flat_of(t);
+  if (!a) return next;
+  int keys = a->keys.kind == FLAT_SLOT || a->keys.kind == TEXT;
+  int values = a->values.kind == FLAT_SLOT;
+  if (keys || values) {
+    for (size_t i = 0; i < a->capacity; ++i) {
+      if (a->ctrl[i] >= FLAT_EMPTY) continue;
+      if (values) next = queue_child(f, next, flat_read(a->values, i).owner);
+      if (keys) next = queue_child(f, next, flat_read(a->keys, i).owner);
+    }
+  }
+  free(a->depths);
+  free(a);
+  return next;
+}
+
+static Flat *flat_alloc(Counts *counts, size_t cap, U keys, U values) {
+  // Powers of two >= 8 align every column, even after a byte column.
+  size_t width = 1 + sizeof(uint64_t) + flat_width(keys) + flat_width(values);
+  if (cap > (SIZE_MAX - sizeof(Flat)) / width) return NULL;
+  size_t bytes = sizeof(Flat) + cap * width;
+  Flat *a = rt_malloc(counts, bytes);
+  if (!a) return NULL;
+  if (counts) counts->payload_bytes += bytes;
+  *a = (Flat){.capacity = cap};
+  a->ctrl = (unsigned char *)(a + 1);
+  memset(a->ctrl, FLAT_EMPTY, cap);
+  a->hashes = (uint64_t *)(a->ctrl + cap);
+  a->keys = (FlatColumn){keys, a->hashes + cap};
+  a->values = (FlatColumn){values, (char *)a->keys.data + cap * flat_width(keys)};
+  return a;
+}
+
+static unsigned char h2(uint64_t hash) { return (unsigned char)(hash >> 57); }
+
+// Stop only on an empty bucket. Reusing the first tombstone before checking
+// the rest of the cluster would insert duplicate keys.
+static int flat_find(Counts *counts, Flat *a, uint64_t hash, const Slot *key, size_t *at) {
+  size_t mask = a->capacity - 1, deleted = SIZE_MAX;
+  for (size_t i = hash & mask;; i = (i + 1) & mask) {
+    unsigned char c = a->ctrl[i];
+    if (c == FLAT_EMPTY) {
+      *at = deleted == SIZE_MAX ? i : deleted;
+      return 0;
+    }
+    if (c == FLAT_DELETED && deleted == SIZE_MAX) deleted = i;
+    if (c != h2(hash) || a->hashes[i] != hash) continue;
+    if (a->keys.kind == INTEGER && key->kind == INTEGER) {
+      if (((int64_t *)a->keys.data)[i] != key->word) continue;
+    } else {
+      int64_t cmp;
+      if (!value_compare(counts, flat_read(a->keys, i), *key, 1, &cmp)) return -1;
+      if (cmp) continue;
+    }
+    *at = i;
+    return 1;
+  }
+}
+static size_t flat_empty(Flat *a, uint64_t hash) {
+  size_t mask = a->capacity - 1, i = hash & mask;
+  while (a->ctrl[i] < FLAT_EMPTY) i = (i + 1) & mask;
+  return i;
+}
+static void flat_insert(Flat *a, size_t i, uint64_t hash, Slot key) {
+  a->used += a->ctrl[i] == FLAT_EMPTY;
+  a->ctrl[i] = h2(hash);
+  a->hashes[i] = hash;
+  flat_write(a->keys, i, key);
+}
+
+// Only positive depths need counts. 64^3 covers the entire permitted
+// range, so finding the next maximum always takes at most three bit scans.
+typedef char check_flat_depth[SHIKI_VALUE_DEPTH <= 64 * 64 * 64 ? 1 : -1];
+static uint64_t *depth_blocks(Depths *d) { return d->counts + d->capacity; }
+static uint64_t *depth_groups(Depths *d) { return depth_blocks(d) + d->capacity / 64; }
+static MAP_RARE Depths *grow_depths(Counts *counts, Depths *old, U depth) {
+  size_t cap = 64;
+  while (cap <= depth) cap *= 2;
+  size_t words = cap + cap / 64 + (cap + 4095) / 4096;
+  size_t bytes = sizeof(Depths) + words * sizeof(uint64_t);
+  Depths *d = rt_calloc(counts, 1, bytes);
+  if (!d) return NULL;
+  if (counts) counts->payload_bytes += bytes;
+  d->capacity = cap;
+  if (old) {
+    size_t n = old->capacity;
+    d->top = old->top;
+    rt_copy(counts, d->counts, old->counts, n * sizeof(uint64_t));
+    rt_copy(counts, depth_blocks(d), depth_blocks(old), n / 64 * sizeof(uint64_t));
+    rt_copy(counts, depth_groups(d), depth_groups(old), (n + 4095) / 4096 * sizeof(uint64_t));
+  }
+  return d;
+}
+static U high_bit(uint64_t bits) {
+#if defined(__GNUC__) || defined(__clang__)
+  return 63 - (U)__builtin_clzll(bits);
+#else
+  U n = 0;
+  while (bits >>= 1) ++n;
+  return n;
+#endif
+}
+static uint64_t depth_bit(U i) { return UINT64_C(1) << (i % 64); }
+static void flat_depth(Table *t, Depths *d, U prev, U next) {
+  if (prev == next) return;
+  if (next && !d->counts[next]++) {
+    depth_blocks(d)[next / 64] |= depth_bit(next);
+    depth_groups(d)[next / 4096] |= depth_bit(next / 64);
+    d->top |= depth_bit(next / 4096);
+  }
+  if (next > t->h.depth) t->h.depth = next;
+  if (!prev || --d->counts[prev]) return;
+  if (!(depth_blocks(d)[prev / 64] &= ~depth_bit(prev)) &&
+      !(depth_groups(d)[prev / 4096] &= ~depth_bit(prev / 64)))
+    d->top &= ~depth_bit(prev / 4096);
+  if (prev != t->h.depth) return;
+  if (!d->top) { t->h.depth = 0; return; }
+  U group = high_bit(d->top);
+  U block = 64 * group + high_bit(depth_groups(d)[group]);
+  t->h.depth = 64 * block + high_bit(depth_blocks(d)[block]);
+}
+
+// Rehash moves ownership. Preserve bucket numbers when only widening a
+// column, so a cached order survives a value replacement.
+static MAP_RARE Flat *flat_rebuild(Counts *counts, Flat *a, size_t cap, U keys, U values,
+                          int rehash) {
+  Flat *b = flat_alloc(counts, cap, keys, values);
+  if (!b) return NULL;
+  if (!a) return b;
+  b->depths = a->depths;
+  for (size_t i = 0; i < a->capacity; ++i) {
+    if (a->ctrl[i] >= FLAT_EMPTY) {
+      if (!rehash && a->ctrl[i] == FLAT_DELETED) {
+        b->ctrl[i] = FLAT_DELETED;
+        ++b->used;
+      }
+      continue;
+    }
+    uint64_t hash = a->hashes[i];
+    size_t j = rehash ? flat_empty(b, hash) : i;
+    flat_insert(b, j, hash, flat_read(a->keys, i));
+    flat_write(b->values, j, flat_read(a->values, i));
+    if (counts) counts->copy_bytes += flat_width(keys) + flat_width(values);
+  }
+  return b;
+}
+
+static void invalidate_order(Table *t) {
+  drop_order(t->order);
+  t->order = NULL;
+}
+
+static int flat_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
+                     int remove) {
+  Flat *a = flat_of(t);
+  size_t i = 0;
+  int found = a ? flat_find(f->counts, a, hash, &key, &i) : 0;
+  if (found < 0) return 0;
+  if (remove && !found) return 1;
+  // The common scalar overwrite changes no ownership, order or depth.
+  if (found && !remove && a->values.kind != FLAT_SLOT &&
+      a->values.kind == flat_kind(value, 0)) {
+    flat_write(a->values, i, value);
+    return 1;
+  }
+  Slot old = found ? flat_read(a->values, i) : (Slot){0};
+  if (remove) {
+    Slot stored = flat_read(a->keys, i);
+    a->ctrl[i] = FLAT_DELETED;
+    --t->count;
+    invalidate_order(t);
+    if (a->values.kind == FLAT_SLOT) flat_depth(t, a->depths, depth(old), 0);
+    release(f, &stored);
+    release(f, &old);
+    return 1;
+  }
+  U keys = flat_kind(key, 1), values = flat_kind(value, 0);
+  if (a) {
+    if (found) keys = a->keys.kind;
+    if (keys != a->keys.kind) keys = FLAT_SLOT;
+    if (values != a->values.kind) values = FLAT_SLOT;
+  }
+  U next = values == FLAT_SLOT ? depth(value) : 0;
+  Depths *d = a ? a->depths : NULL;
+  Depths *grown = NULL;
+  if (next && (!d || next >= d->capacity)) {
+    grown = grow_depths(f->counts, d, next);
+    if (!grown) return 0;
+  }
+
+  // At 7/8 occupancy, purge tombstones if <= 3/4 live, otherwise
+  // double. Both choices buy at least capacity/8 more empty buckets.
+  size_t cap = a ? a->capacity : 8;
+  int rehash = !a || (!found && a->ctrl[i] == FLAT_EMPTY && a->used >= cap - cap / 8);
+  if (rehash && t->count > cap - cap / 4) {
+    if (cap > SIZE_MAX / 2) { free(grown); return 0; }
+    cap *= 2;
+  }
+  if (rehash || keys != a->keys.kind || values != a->values.kind) {
+    Flat *b = flat_rebuild(f->counts, a, cap, keys, values, rehash);
+    if (!b) { free(grown); return 0; }
+    free(a);
+    t->trie.ptr = a = b;
+    if (rehash) i = flat_empty(a, hash);
+  }
+  if (grown) { free(d); a->depths = grown; }
+  if (!found) {
+    invalidate_order(t);
+    flat_insert(a, i, hash, retain(f, key));
+    ++t->count;
+  }
+  if (values == FLAT_SLOT) flat_depth(t, a->depths, depth(old), next);
+  flat_write(a->values, i, retain(f, value));
+  if (old.owner) release(f, &old);
+  return 1;
+}
+
+// Flat ranks are bucket indices. HAMT ranks use a hash and collision
+// offset, so replacements in path-copied versions can share the order.
+static Slot ordered_field(Slot root, Rank rank, size_t field) {
+  Table *t = (Table *)root.owner;
+  Flat *a = flat_of(t);
+  if (a) return flat_read(field ? a->values : a->keys, rank.offset);
+  return hamt_leaf(t, rank.key.hash)->slots[rank.offset + field];
+}
+static Slot rank_key(Table *t, Rank rank) {
+  Flat *a = flat_of(t);
+  if (a) return flat_read(a->keys, rank.offset);
+  return rank.key.leaf->slots[rank.offset];
 }
 static Rank *collect_ranks(Hamt *node, Rank *next) {
   if (node->bitmap) {
@@ -108,10 +414,20 @@ static Rank *collect_ranks(Hamt *node, Rank *next) {
   return next;
 }
 
-// Publish a complete permutation, with each rank naming its leaf by hash.
+static void table_ranks(Table *t, Rank *next) {
+  Flat *a = flat_of(t);
+  if (!a) {
+    collect_ranks((Hamt *)t->trie.owner, next);
+    return;
+  }
+  for (size_t i = 0; i < a->capacity; ++i)
+    if (a->ctrl[i] < FLAT_EMPTY) *next++ = (Rank){.offset = i};
+}
+
 static void publish_order(Table *t, Order *order, size_t n) {
   Rank *ranks = order->ranks;
-  for (size_t i = 0; i < n; ++i) ranks[i].key.hash = ranks[i].key.leaf->hash;
+  if (!flat_of(t))
+    for (size_t i = 0; i < n; ++i) ranks[i].key.hash = ranks[i].key.leaf->hash;
 #if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
   if (_InterlockedCompareExchangePointer((void *volatile *)&t->order, order, NULL))
     free(order);
@@ -138,7 +454,7 @@ static int prepare_order(Counts *counts, Slot root) {
   order->strong = 1;
   Rank *ranks = order->ranks, *tmp = rt_malloc(counts, n * sizeof(Rank));
   if (!tmp) { free(order); return 0; }
-  collect_ranks((Hamt *)t->trie.owner, ranks);
+  table_ranks(t, ranks);
   for (size_t step = 1; step < n; step *= 2) {
     for (size_t start = 0; start < n; start += 2 * step) {
       size_t mid = start + step < n ? start + step : n;
@@ -147,8 +463,7 @@ static int prepare_order(Counts *counts, Slot root) {
       for (size_t j = start; j < end; ++j) {
         int64_t cmp = 0;
         if (l < mid && r < end &&
-            !value_compare(counts, ranks[l].key.leaf->slots[ranks[l].offset],
-                           ranks[r].key.leaf->slots[ranks[r].offset], 1, &cmp)) {
+            !value_compare(counts, rank_key(t, ranks[l]), rank_key(t, ranks[r]), 1, &cmp)) {
           free(tmp);
           free(order);
           return 0;
@@ -376,8 +691,7 @@ static int table_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
   if (!hamt_edit(f, &t->trie, 0, &edit)) return 0;
   if (edit.delta) {
     t->count += edit.delta;
-    drop_order(t->order);
-    t->order = NULL;
+    invalidate_order(t);
   }
   t->h.depth = depth(t->trie);
   return 1;
@@ -385,7 +699,7 @@ static int table_edit(Frame *f, Table *t, uint64_t hash, Slot key, Slot value,
 
 // tree_map_values builds ordinary WgNodes. Index these and sorted range
 // views on their first edit. Full trie roots only copy the edited path.
-static int index_tree(Frame *f, Table *t, Slot root) {
+static MAP_RARE int index_tree(Frame *f, Table *t, Slot root) {
   for (size_t j = 0; j < tree_size(root); ++j) {
     Slot node = root;
     for (size_t rank = j;;) {
@@ -403,33 +717,147 @@ static int index_tree(Frame *f, Table *t, Slot root) {
   return 1;
 }
 
-static int edit_tree(Frame *f, Slot root, int consume, Slot key, Slot value,
-                     int remove, Slot *out) {
-  uint64_t hash;
-  if (!hash_key(f->counts, key, &hash)) return 0;
+// Cache the immutable base on the flat snapshot as well. Branching from
+// the same snapshot repeatedly must cost one conversion, not one per fork.
+// A pinned reader keeps both allocations alive, even if another thread
+// wins publication. No write ever converts a trie back to flat storage.
+static Header *flat_base(Table *t) {
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+  return _InterlockedCompareExchangePointer((void *volatile *)&t->trie.owner, NULL, NULL);
+#elif defined(SHIKI_PARALLEL)
+  return __atomic_load_n(&t->trie.owner, __ATOMIC_ACQUIRE);
+#else
+  return t->trie.owner;
+#endif
+}
+static void publish_base(Frame *f, Table *t, Slot base) {
+#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
+  if (_InterlockedCompareExchangePointer((void *volatile *)&t->trie.owner, base.owner, NULL))
+    release(f, &base);
+#elif defined(SHIKI_PARALLEL)
+  Header *expected = NULL;
+  if (!__atomic_compare_exchange_n(&t->trie.owner, &expected, base.owner, 0,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    release(f, &base);
+#else
+  (void)f;
+  t->trie.owner = base.owner;
+#endif
+}
+
+// Partition live bucket indices by the same five-bit chunks as hamt_edit.
+// Allocate each branch once at its exact size. Full-hash collisions are
+// already distinct keys, so building a leaf needs no pairwise comparisons.
+static Hamt *build_trie(Frame *f, Flat *a, size_t *ids, size_t *tmp, size_t n,
+                        unsigned shift) {
+  uint64_t first = a->hashes[ids[0]];
+  size_t same = 1;
+  while (same < n && a->hashes[ids[same]] == first) ++same;
+  if (same == n) {
+    Hamt *leaf = new_node(f, 2 * n);
+    if (!leaf) return NULL;
+    leaf->hash = first;
+    for (size_t j = 0; j < n; ++j) {
+      Slot key = flat_read(a->keys, ids[j]), value = flat_read(a->values, ids[j]);
+      leaf->slots[leaf->h.len++] = retain(f, key);
+      leaf->slots[leaf->h.len++] = retain(f, value);
+      U d = depth(value);
+      if (d > leaf->h.depth) leaf->h.depth = d;
+    }
+    return leaf;
+  }
+
+  size_t end[32] = {0}, total = 0, children = 0;
+  uint32_t bitmap = 0;
+  for (size_t j = 0; j < n; ++j) ++end[(a->hashes[ids[j]] >> shift) & 31];
+  for (unsigned k = 0; k < 32; ++k) {
+    size_t count = end[k];
+    if (count) { bitmap |= UINT32_C(1) << k; ++children; }
+    end[k] = total;
+    total += count;
+  }
+  for (size_t j = 0; j < n; ++j) {
+    unsigned k = (unsigned)(a->hashes[ids[j]] >> shift) & 31;
+    tmp[end[k]++] = ids[j];
+  }
+  Hamt *node = new_node(f, children);
+  if (!node) return NULL;
+  node->bitmap = bitmap;
+  size_t start = 0;
+  for (unsigned k = 0; k < 32; ++k) {
+    if (end[k] == start) continue;
+    Hamt *child = build_trie(f, a, tmp + start, ids + start, end[k] - start, shift + 5);
+    if (!child) {
+      Slot partial = {.owner = &node->h};
+      release(f, &partial);
+      return NULL;
+    }
+    node->slots[node->h.len++] = (Slot){.owner = &child->h};
+    if (child->h.depth > node->h.depth) node->h.depth = child->h.depth;
+    start = end[k];
+  }
+  return node;
+}
+static MAP_RARE int promote_flat(Frame *f, Flat *a, size_t n, Slot *base) {
+  if (!n) return 1;
+  if (n > SIZE_MAX / 2 / sizeof(size_t)) return 0;
+  size_t *ids = rt_malloc(f->counts, 2 * n * sizeof(size_t));
+  if (!ids) return 0;
+  size_t j = 0;
+  for (size_t i = 0; i < a->capacity; ++i)
+    if (a->ctrl[i] < FLAT_EMPTY) ids[j++] = i;
+  Hamt *node = build_trie(f, a, ids, ids + n, n, 0);
+  free(ids);
+  if (!node) return 0;
+  base->owner = &node->h;
+  return 1;
+}
+
+#undef MAP_RARE
+
+static int edit_hashed(Frame *f, Slot root, int consume, uint64_t hash, Slot key,
+                       Slot value, int remove, Slot *out) {
   if (remove && !tree_size(root)) { *out = retain(f, root); return 1; }
   if (!remove && depth(value) >= SHIKI_VALUE_DEPTH) return -1;
   Table *old = hashed(root) && !root.ptr ? (Table *)root.owner : NULL;
-  int reuse = old && consume && !root.borrowed && unique(root.owner);
+  Flat *a = old ? flat_of(old) : NULL;
+  int reuse = old && consume && sole(&root);
+  Header *base = a ? flat_base(old) : NULL;
+  if (base) reuse = 0;
   Table *t = reuse ? old : new_table(f);
   if (!t) return 0;
-  if (!reuse && old) {
-    t->count = old->count;
-    t->trie = retain(f, old->trie);
-    t->order = sorted_buckets(old);
-    if (t->order) inc_ref(t->order);
-  }
-  if ((!old && !index_tree(f, t, root)) ||
-      !table_edit(f, t, hash, key, value, remove)) {
-    if (!reuse) {
-      Slot tmp = table_root(t);
-      release(f, &tmp);
+  Slot built = {0};
+  if ((a && reuse) || (!hashed(root) && !root.word)) {
+    if (!flat_edit(f, t, hash, key, value, remove)) goto fail;
+  } else {
+    if (!reuse && old) {
+      t->count = old->count;
+      if (a) {
+        if (!base) {
+          if (!promote_flat(f, a, old->count, &built)) goto fail;
+          base = built.owner;
+        }
+        t->trie = retain(f, (Slot){.owner = base});
+      } else {
+        t->trie = retain(f, old->trie);
+        t->order = sorted_buckets(old);
+        if (t->order) inc_ref(t->order);
+      }
     }
-    return 0;
+    if ((!old && !index_tree(f, t, root)) ||
+        !table_edit(f, t, hash, key, value, remove)) goto fail;
+    if (built.owner) publish_base(f, old, built);
   }
   // The caller releases the consumed register after committing the edit.
   *out = reuse ? retain(f, table_root(t)) : table_root(t);
   return 1;
+fail:
+  release(f, &built);
+  if (!reuse) {
+    Slot tmp = table_root(t);
+    release(f, &tmp);
+  }
+  return 0;
 }
 
 // Whether a write of `hash` would change every node on its path in place.
@@ -444,39 +872,85 @@ static int sole_path(Table *t, uint64_t hash) {
   return 0;
 }
 
+// Return a borrowed value and, only for a proven last use, its movable
+// Slot. The caller must finish reading before the next edit. A TEXT probe
+// needs only ptr and len, so a parser can pass a byte slice without an owner
+// and reuse its hash for a subsequent edit.
+static int find_hashed(Counts *counts, const Slot *root, uint64_t hash, const Slot *key,
+                       int taken, Slot *value, Slot **entry) {
+  if (hashed(*root) && !root->ptr) {
+    Table *t = (Table *)root->owner;
+    Flat *a = flat_of(t);
+    size_t at;
+    if (a) {
+      int found = flat_find(counts, a, hash, key, &at);
+      if (found != 1) return found;
+      *value = flat_read(a->values, at);
+      if (taken && value->owner && unique(&t->h) && !flat_base(t))
+        *entry = &((Slot *)a->values.data)[at];
+    } else {
+      Hamt *leaf = hamt_leaf(t, hash);
+      if (!leaf) return 0;
+      if (!leaf_index(counts, leaf, *key, &at)) return -1;
+      if (at == leaf->h.len) return 0;
+      *value = leaf->slots[at + 1];
+      if (taken && value->owner && unique(&t->h) && sole_path(t, hash))
+        *entry = &leaf->slots[at + 1];
+    }
+    return 1;
+  }
+  Slot node = *root;
+  while (node.word) {
+    int64_t cmp;
+    if (!value_compare(counts, *key, project(node, 2), 1, &cmp)) return -1;
+    if (!cmp) { *value = project(node, 3); return 1; }
+    node = project(node, cmp < 0 ? 4 : 5);
+  }
+  return 0;
+}
+
+// A byte view into source text may pin a large buffer. Only a fresh key
+// needs text_part's retention policy. A hit keeps the original stored key.
+static int upsert_text(Frame *f, Slot root, int consume, uint64_t hash,
+                       Slot view, Slot value, Slot *out) {
+  if (depth(value) >= SHIKI_VALUE_DEPTH) return -1;
+  Slot ignored, *entry = NULL;
+  int found = find_hashed(f->counts, &root, hash, &view, 0, &ignored, &entry);
+  if (found < 0) return 0;
+  if (found) return edit_hashed(f, root, consume, hash, view, value, 0, out);
+  Slot owned;
+  if (view.owner) {
+    if (!text_part(f, view, 0, view.u.len, &owned)) return 0;
+  } else if (!copy_text_part(f, view, &owned)) return 0;
+  int ok = edit_hashed(f, root, consume, hash, owned, value, 0, out);
+  release(f, &owned);
+  return ok;
+}
+
+static int edit_tree(Frame *f, Slot root, int consume, Slot key, Slot value,
+                     int remove, Slot *out) {
+  uint64_t hash;
+  if (!hash_key(f->counts, key, &hash)) return 0;
+  if (!remove && key.kind == TEXT && (text_detached(key) || (!key.owner && key.borrowed)))
+    return upsert_text(f, root, consume, hash, key, value, out);
+  return edit_hashed(f, root, consume, hash, key, value, remove, out);
+}
+
 // `repr` + 64 reads through the record of a Map instead of its tree. With
 // `taken`, the plan writes this key back next: move the value out of the leaf
 // if the source is the only way to reach it (#659).
 static int get_tree(Frame *f, Slot *source, int taken, Slot key, int repr, Slot *out) {
   Slot value = {0}, root = *source, *entry = NULL;
-  int found = 0;
   taken = taken && sole(source);
   if (repr >= 64) {
     repr -= 64;
     taken = taken && fixed_slots(source);
-    root = project(root, 0);
+    root = source->owner->fields[0];
   }
-  if (hashed(root) && !root.ptr) {
-    Table *t = (Table *)root.owner;
-    uint64_t hash;
-    size_t at;
-    if (!hash_key(f->counts, key, &hash)) return 0;
-    Hamt *leaf = hamt_leaf(t, hash);
-    if (leaf && !leaf_index(f->counts, leaf, key, &at)) return 0;
-    found = leaf && at < leaf->h.len;
-    if (found) {
-      value = leaf->slots[at+1];
-      if (taken && value.owner && unique(&t->h) && sole_path(t, hash))
-        entry = &leaf->slots[at+1];
-    }
-  } else {
-    while (root.word) {
-      int64_t cmp;
-      if (!value_compare(f->counts, key, project(root, 2), 1, &cmp)) return 0;
-      if (!cmp) { found = 1; value = project(root, 3); break; }
-      root = project(root, cmp < 0 ? 4 : 5);
-    }
-  }
+  uint64_t hash = 0;
+  if (hashed(root) && !root.ptr && !hash_key(f->counts, key, &hash)) return 0;
+  int found = find_hashed(f->counts, &root, hash, &key, taken, &value, &entry);
+  if (found < 0) return 0;
   if (depth(value) >= SHIKI_VALUE_DEPTH) return -1;
   const char *name = found ? "Some" : "None";
   if (repr == 33) {

@@ -37,4 +37,12 @@ fn main() effects { Console } {
   println([1, 2] + [3, 4])
   println([1.0, 2.0] * 2.0)
   println(xs.top_k(2))
+  println((xs.extend(xs), xs.concat(none), none.extend(xs), xs))
+  println([true, false].extend([false, true]))
+  println([0.5, -0.0].concat([0.1, 1e100]))
+  println([0.1].extend([0.5]))
+  println(points.extend(points))
+  println([xs].concat([none, xs]))
+  let no_words: Array[String] = []
+  println((no_words.join(":"), ["", "雪", ""].join("🌱"), words.join("")))
 }

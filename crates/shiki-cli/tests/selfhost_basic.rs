@@ -28,8 +28,6 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "floats",
     "fixed",
     "iterators",
-    "arrays",
-    "collections",
     "options",
     "strings",
     "format",
@@ -51,7 +49,6 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "priorities",
     "user_traits",
     "hash_values",
-    "parse",
     "halves",
     "normalization",
     "numeric_normalization",
@@ -125,9 +122,18 @@ fn same(label: &str, native: &Output, expected: &Output) {
 
 #[test]
 fn programs_match_the_interpreter() {
+    compare_programs(PROGRAMS);
+}
+
+#[test]
+fn sequences_and_parsing_match_the_interpreter() {
+    compare_programs(fixtures!["arrays", "collections", "flat_maps", "parse"]);
+}
+
+fn compare_programs(programs: &[(&str, &str)]) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    for (name, source) in PROGRAMS {
+    for (name, source) in programs {
         fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
         let expected = interpreter(dir, name, &[]);
         assert!(expected.status.success(), "{name}: {expected:?}");
@@ -401,4 +407,33 @@ fn a_compiler_bug_in_the_prelude_retry_is_loud() {
         assert!(!found.contains("SHK-B001"), "{pipeline}: {found}");
         assert!(!trace.contains("unsupported"), "{pipeline}: {trace}");
     }
+}
+
+/// Exercise the embedded compiler's number hooks without bootstrapping Stage 2.
+#[cfg(unix)]
+#[test]
+fn compiler_host_builds_with_bootstrap_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("runtime.c"), shiki_rt::c_runtime_source()).unwrap();
+    fs::write(
+        dir.path().join("compiler_host.c"),
+        include_bytes!("../src/compiler_host.c"),
+    )
+    .unwrap();
+    let output = Command::new("cc")
+        .current_dir(dir.path())
+        .args([
+            "-std=c11",
+            "-DNDEBUG",
+            "-DSHIKI_EXPECTED_ABI=3",
+            "-DSHIKI_EMBEDDED_STAGE2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-c",
+            "compiler_host.c",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
 }

@@ -1,7 +1,8 @@
 /* Whole-array forms of the prelude's ordering and traversal functions
    (ADR 0282). `native_codegen/sequence.rs` selects them at function entry
    by name; SIMD_FALLBACK runs the verified Core body instead. */
-enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES };
+enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
+       SEQ_CONCAT, SEQ_JOIN, SEQ_PARSE_F64 };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -205,8 +206,8 @@ static int seq_index(Counts *counts, Slot root) {
   Slot *keys = rt_malloc(counts, n * sizeof(Slot));
   SeqKey *block = NULL, *sorted = NULL;
   if (order && found && keys) {
-    collect_ranks((Hamt *)t->trie.owner, found);
-    for (size_t i = 0; i < n; ++i) keys[i] = found[i].key.leaf->slots[found[i].offset];
+    table_ranks(t, found);
+    for (size_t i = 0; i < n; ++i) keys[i] = rank_key(t, found[i]);
     Header h = {.descriptor = "", .fields = keys, .len = n, .stride = sizeof(Slot)};
     sorted = seq_order(counts, (Slot){.kind = ARRAY, .owner = &h, .ptr = keys, .u.len = n}, n, &block);
   }
@@ -231,17 +232,130 @@ static int seq_tree(Frame *f, const Site *s, Slot root, size_t field) {
   const Rank *order = tree_order(root);
   size_t n = root.u.len;
   Header *h;
-  if (ordered_pair(root, order[0])[field].kind == INTEGER) {
+  if (ordered_field(root, order[0], field).kind == INTEGER) {
     int64_t *out = seq_words(f, &h, n);
     if (!out) return -1;
-    for (size_t i = 0; i < n; ++i) out[i] = ordered_pair(root, order[i])[field].word;
-    simd_array(f, s, h, n);
-    return 1;
+    size_t i = 0;
+    for (; i < n; ++i) {
+      Slot item = ordered_field(root, order[i], field);
+      if (item.kind != INTEGER) break;
+      out[i] = item.word;
+    }
+    if (i == n) {
+      simd_array(f, s, h, n);
+      return 1;
+    }
+    // A widened column can contain tracked reals or owned values.
+    Slot partial = {.owner = h};
+    release(f, &partial);
   }
   h = simd_new(f, n);
   if (!h) return -1;
-  for (size_t i = 0; i < n; ++i) h->fields[i] = retain(f, ordered_pair(root, order[i])[field]);
+  for (size_t i = 0; i < n; ++i) h->fields[i] = retain(f, ordered_field(root, order[i], field));
   simd_result(f, s, h);
+  return 1;
+}
+
+static const char *seq_layout(Slot v) {
+  if (v.kind == BYTE_ARRAY) return int_lanes;
+  return pair_storage(v) ? complex_lanes : simd_layout(v);
+}
+
+/* Append to an initialized prefix. Only the new children contribute to
+   this scan, even when the prefix contains deeply nested values. */
+static void seq_append(Frame *f, Header *h, size_t at, Slot src) {
+  size_t n = src.u.len;
+  if (!n) return;
+  if (h->stride == sizeof(Slot)) {
+    for (size_t i = 0; i < n; ++i) {
+      Slot child = retain(f, logical_field(src, i));
+      h->fields[at + i] = child;
+      U d = depth(child) + 1;
+      if (d > h->depth) h->depth = d;
+    }
+    h->len = at + n;
+  } else if (src.kind == BYTE_ARRAY) {
+    const unsigned char *bytes = src.ptr;
+    for (size_t i = 0; i < n; ++i) write_integer(h, at + i, bytes[i]);
+  } else {
+    simd_put(f->counts, h, at, src, 0, n);
+    return;
+  }
+  if (f->counts) f->counts->copy_bytes += n * h->stride;
+}
+
+/* Packed sources already prove the fits_narrow round trip. Different F64
+   widths widen once. Other mixed layouts go through logical Slots,
+   including AD values whose inner word identifies a tape entry. */
+static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
+  if ((a.kind != ARRAY && a.kind != BYTE_ARRAY) ||
+      (b.kind != ARRAY && b.kind != BYTE_ARRAY)) return 0;
+  if (!b.u.len || (!a.u.len && b.kind != BYTE_ARRAY)) {
+    f->slots[s->dst] = retain(f, b.u.len ? b : a);
+    return 1;
+  }
+  if (b.u.len > SIZE_MAX - a.u.len) return -1;
+  size_t n = a.u.len + b.u.len;
+  const char *other = seq_layout(b), *d = a.u.len ? seq_layout(a) : other;
+  if (d != other)
+    d = (d == narrow_lanes && other == wide_lanes) ||
+        (d == wide_lanes && other == narrow_lanes) ? wide_lanes : NULL;
+  size_t width = !d ? sizeof(Slot) : d == int_lanes ? sizeof(int64_t) :
+                 d == wide_lanes ? sizeof(double) : lane_width(a);
+  Header *h = a.owner;
+  /* As for push, a Slot view must cover every owned child. Never invalidate
+     a borrowed source or a self-extension by reallocating its owner. */
+  if (a.kind == ARRAY && h && h != b.owner && !a.borrowed && unique(h) &&
+      h->layout == PAYLOAD_SEPARATE && a.ptr == h->fields && h->stride == width &&
+      (d ? h->descriptor == d : !text_options(a) && a.u.len == h->len)) {
+    if (n > h->capacity) {
+      size_t cap = n + n / 2;
+      if (cap < n || cap > SIZE_MAX / width) return -1;
+      void *next = rt_realloc(f->counts, h->fields, cap * width);
+      if (!next) return -1;
+      if (f->counts) f->counts->payload_bytes += (cap - h->capacity) * width;
+      h->fields = next;
+      h->capacity = cap;
+    }
+    (void)take(&f->slots[s->ids[0]]);
+  } else {
+    h = d ? simd_packed(f, n, width, d) : simd_new(f, n);
+    if (!h) return -1;
+    if (d == complex_lanes) h->depth = 2;
+    if (a.owner && !unique(a.owner)) cow(f->counts, a.u.len * width);
+    seq_append(f, h, 0, a);
+  }
+  seq_append(f, h, a.u.len, b);
+  simd_array(f, s, h, n);
+  return 1;
+}
+
+static int seq_join(Frame *f, const Site *s, Slot xs, Slot sep) {
+  if (xs.kind != ARRAY || sep.kind != TEXT) return 0;
+  size_t n = xs.u.len, total = 0;
+  if (n > 1 && sep.u.len > SIZE_MAX / (n - 1)) return -1;
+  if (n) total = (n - 1) * sep.u.len;
+  for (size_t i = 0; i < n; ++i) {
+    Slot part = logical_field(xs, i);
+    if (part.kind != TEXT) return 0;
+    if (part.u.len > SIZE_MAX - total) return -1;
+    total += part.u.len;
+  }
+  Header *h = allocate_text(f, total);
+  if (!h) return -1;
+  char *p = (char *)h->fields;
+  for (size_t i = 0; i < n; ++i) {
+    Slot part = logical_field(xs, i);
+    if (i && sep.u.len) {
+      rt_copy(f->counts, p, sep.ptr, sep.u.len);
+      p += sep.u.len;
+    }
+    if (part.u.len) {
+      rt_copy(f->counts, p, part.ptr, part.u.len);
+      p += part.u.len;
+    }
+  }
+  f->slots[s->dst] = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = total};
   return 1;
 }
 
@@ -255,7 +369,25 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   Slot a = f->slots[s->ids[0]];
   size_t n;
   int ok = 0;
-  if (op == SEQ_RANGE) {
+  if (op == SEQ_PARSE_F64 && a.kind == TEXT) {
+#ifdef SHIKI_COMPILER_NUMBERS
+    // The bootstrap host owns numeric conversions. Use its portable hooks.
+    return SIMD_FALLBACK;
+#else
+    double v;
+    int some = parse_f64(f->counts, a.ptr, a.u.len, &v) && isfinite(v);
+    f->slots[s->dst] = some
+      ? (Slot){.kind = INLINE, .word = 1, .ptr = "Some", .inner = FLOAT64,
+               .u.payload = (int64_t)fmBits(v)}
+      : (Slot){.kind = TAG, .ptr = "None"};
+    return 0;
+#endif
+  }
+  if (op == SEQ_CONCAT || op == SEQ_JOIN) {
+    if (s->n != 2) return SIMD_FALLBACK;
+    Slot b = f->slots[s->ids[1]];
+    ok = op == SEQ_CONCAT ? seq_concat(f, s, a, b) : seq_join(f, s, a, b);
+  } else if (op == SEQ_RANGE) {
     int64_t lo = a.word, hi = s->n > 1 ? f->slots[s->ids[1]].word : lo;
     uint64_t count = lo < hi ? (uint64_t)hi - (uint64_t)lo : 0;
     if (count > (UINT64_C(1) << 32)) return SIMD_FALLBACK;

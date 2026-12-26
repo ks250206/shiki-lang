@@ -114,10 +114,10 @@ static void unique_node(void) {
   CHECK(f->slots[2].kind == SPENT && f->slots[2].owner == h && !h->len);
   CHECK(!h->fields[0].owner && !h->fields[1].owner);
   CHECK(c.retain_count == retains && f->slots[3].owner->strong == 2);
-  size_t requests = c.calloc_count;
+  size_t requests = c.calloc_count + c.malloc_count;
   CHECK(!rebuild(f, 5, 2, parts, 9, 2));
   Slot v = f->slots[5];
-  CHECK(v.owner == h && c.calloc_count == requests && !f->slots[2].owner);
+  CHECK(v.owner == h && c.calloc_count + c.malloc_count == requests && !f->slots[2].owner);
   CHECK(h->strong == 1 && h->tag == 9 && h->len == 2 && h->depth == 1);
   CHECK(h->layout == PAYLOAD_INLINE && h->capacity == 2 && h->stride == sizeof(Slot));
   CHECK(!strcmp(h->descriptor, "M") && v.ptr == h->fields && v.u.len == 2);
