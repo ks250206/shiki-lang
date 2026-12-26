@@ -24,7 +24,8 @@ fn unsupported(span: Span, feature: &'static str) -> Unsupported {
 }
 
 /// Run both lowering stages without executing or verifying the result.
-/// Roots are [`roots`]: every free function without type parameters.
+/// Libraries expose every non-generic free function. For programs with
+/// unsupported declarations only the entry points and their callees are required.
 pub fn lower_checked_to_core(checked: &Checked<'_>) -> Result<Program<core::Function>> {
     if let Some(main) = checked
         .program
@@ -58,6 +59,37 @@ pub fn lower_checked_to_core_with(
     checked: &Checked<'_>,
     extensions: Extensions,
 ) -> Result<Program<core::Function>> {
+    // A modified declaration can be injected by an otherwise synchronous
+    // import (e.g. the Fs wrappers). Keep its diagnostic on the worklist,
+    // including when reached through a lifted function or a method table.
+    let p = checked.program;
+    let modified = p
+        .functions
+        .iter()
+        .any(|f| reject_modifiers(f, extensions.tests).is_err())
+        || p.impls
+            .iter()
+            .flat_map(|i| &i.methods)
+            .chain(p.traits.iter().flat_map(|t| &t.defaults))
+            .any(|f| reject_modifiers(f, false).is_err())
+        || p.traits
+            .iter()
+            .any(|t| t.methods.iter().any(|m| m.asynchronous || m.no_alloc));
+    if modified {
+        let entries = p
+            .functions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                (matches!(f.name.text.as_str(), "main" | "@::main") || extensions.tests && f.test)
+                    .then_some(FnId(i))
+            })
+            .collect::<Vec<_>>();
+        if !entries.is_empty() {
+            let (hir, traits, deferred) = lower_hir(checked, true, extensions)?;
+            return super::mono::specialize(&hir, &traits, &entries, &deferred);
+        }
+    }
     // Hidden byte declarations share a module with Edition 2026 host
     // codecs. Only queue those helpers if a user root actually calls them.
     // Plot uses these types transitively through Image. Its publication
@@ -773,6 +805,8 @@ pub(super) fn lower_hir(
     for t in &p.traits {
         let why = if !t.generics.is_empty() || t.instance.is_some() {
             Some("generic trait")
+        } else if lazy && t.methods.iter().any(|m| m.asynchronous || m.no_alloc) {
+            Some("trait method")
         } else if !t.supertraits.is_empty() || !t.associated.is_empty() {
             Some("trait")
         } else {
@@ -2672,6 +2706,9 @@ impl<'a> Builder<'a, '_> {
                 let scrutinee = self.expr(scrutinee, scope)?;
                 // String literal arms test equality in order (ADR 0288).
                 if scrutinee.ty == IrTy::String
+                    && arms
+                        .iter()
+                        .all(|a| !matches!(a.pattern.kind, ast::PatKind::Or(_)))
                     && arms.iter().any(|a| {
                         let p = self
                             .checked
@@ -4425,6 +4462,16 @@ impl<'a> Builder<'a, '_> {
     /// A pattern against a value of `ty`; types flow down from the
     /// scrutinee. Bindings are declared in `scope`.
     fn pattern(&mut self, p: &ast::Pattern, ty: &IrTy, scope: ScopeId) -> Result<hir::Pattern> {
+        self.subpattern(p, ty, scope, &mut HashMap::new())
+    }
+
+    fn subpattern(
+        &mut self,
+        p: &ast::Pattern,
+        ty: &IrTy,
+        scope: ScopeId,
+        bindings: &mut HashMap<String, LocalId>,
+    ) -> Result<hir::Pattern> {
         use ast::PatKind as P;
         use hir::PatternKind as K;
         let p = self.checked.pattern_rewrite(p).unwrap_or(p);
@@ -4432,7 +4479,14 @@ impl<'a> Builder<'a, '_> {
         let kind = match &p.kind {
             P::Wild => K::Wildcard,
             P::Bind(n) if n.text == "_" => K::Wildcard,
-            P::Bind(n) => K::Bind(self.bind(n, ty.clone(), scope, false, false)),
+            // The checker requires identical names and types in each
+            // alternative and resolves uses to the first declaration.
+            P::Bind(n) => K::Bind(
+                *bindings
+                    .entry(n.text.clone())
+                    .or_insert_with(|| self.bind(n, ty.clone(), scope, false, false)),
+            ),
+            P::Lit(ast::Literal::String(s)) if *ty == IrTy::String => K::Text(s.to_string()),
             P::Lit(l) => {
                 let l = match (l, ty) {
                     (ast::Literal::Unit, IrTy::Unit) => Literal::Unit,
@@ -4451,7 +4505,7 @@ impl<'a> Builder<'a, '_> {
                 };
                 let mut fields = Vec::with_capacity(subs.len());
                 for (i, (sub, (_, t))) in subs.iter().zip(&types).enumerate() {
-                    fields.push((FieldId(i), self.pattern(sub, t, scope)?));
+                    fields.push((FieldId(i), self.subpattern(sub, t, scope, bindings)?));
                 }
                 K::Record(fields)
             }
@@ -4465,7 +4519,7 @@ impl<'a> Builder<'a, '_> {
                 let subs = subs
                     .iter()
                     .zip(&payload)
-                    .map(|(sub, t)| self.pattern(sub, t, scope))
+                    .map(|(sub, t)| self.subpattern(sub, t, scope, bindings))
                     .collect::<Result<_>>()?;
                 K::Variant(variant, subs)
             }
@@ -4479,11 +4533,18 @@ impl<'a> Builder<'a, '_> {
                         .iter()
                         .position(|(n, _)| *n == f.text)
                         .ok_or(unsupported(f.span, "field"))?;
-                    out.push((FieldId(i), self.pattern(sub, &types[i].1, scope)?));
+                    out.push((
+                        FieldId(i),
+                        self.subpattern(sub, &types[i].1, scope, bindings)?,
+                    ));
                 }
                 K::Record(out)
             }
-            P::Or(_) => return Err(unsupported(span, "or-pattern")),
+            P::Or(alts) => K::Or(
+                alts.iter()
+                    .map(|alt| self.subpattern(alt, ty, scope, bindings))
+                    .collect::<Result<_>>()?,
+            ),
             _ => return Err(unsupported(span, "pattern")),
         };
         Ok(hir::Pattern {
@@ -4528,6 +4589,8 @@ fn irrefutable(p: &hir::Pattern) -> bool {
     use hir::PatternKind as K;
     match &p.kind {
         K::Wildcard | K::Bind(_) | K::Literal(Literal::Unit) => true,
+        // In let/for the checker has already proved collective coverage.
+        K::Or(_) => true,
         K::Record(fields) => fields.iter().all(|(_, p)| irrefutable(p)),
         _ => false,
     }

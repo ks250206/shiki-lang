@@ -204,7 +204,15 @@ fn compile_verified_internal(
             feature: "extern C requires native AOT",
         }));
     }
-    if let Some(span) = verified.program().provider_call() {
+    if let Some(span) = verified.program().provider_call()
+        && {
+            let domains = verified.program().provider_domains();
+            domains.is_empty()
+                || domains
+                    .iter()
+                    .any(|d| !matches!(*d, "binary" | "compress" | "raster" | "science"))
+        }
+    {
         return Err(Rejection::Unsupported(Unsupported {
             span,
             feature: "provider call",
@@ -743,6 +751,39 @@ extern "C" fn trap(ctx: &mut RtContext, t: &Trap) -> u32 {
         text.drain(..9);
     }
     rt.fail(t.frame, Diagnostic::new(code, span, text))
+}
+
+#[repr(C)]
+struct ProviderBuffer {
+    data: *mut u8,
+    len: usize,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn shiki_jit_packet(data: *const u8, len: usize, out: &mut ProviderBuffer) -> u32 {
+    if data.is_null() || len > isize::MAX as usize {
+        return 1;
+    }
+    // SAFETY: the slot runtime borrows the input for this synchronous call
+    // and initializes a disjoint, empty output descriptor.
+    let input = unsafe { std::slice::from_raw_parts(data, len) };
+    let Ok(Some(bytes)) = std::panic::catch_unwind(|| crate::standard::jit_packet(input)) else {
+        return 1;
+    };
+    out.len = bytes.len();
+    out.data = Box::into_raw(bytes.into_boxed_slice()).cast();
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn shiki_jit_packet_free(out: &mut ProviderBuffer) {
+    if !out.data.is_null() {
+        let raw = std::ptr::slice_from_raw_parts_mut(out.data, out.len);
+        // SAFETY: the runtime frees each reply once, after copying its bytes.
+        drop(unsafe { Box::from_raw(raw) });
+        out.data = std::ptr::null_mut();
+        out.len = 0;
+    }
 }
 
 #[unsafe(no_mangle)]

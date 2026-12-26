@@ -3854,9 +3854,11 @@ fn execute(
         }
         return Ok(ExitCode::SUCCESS);
     }
-    // Matrix and NDArray use const-generic shapes that the frozen seed
-    // cannot specialize. Compile the resolved package with the same Shiki
-    // monomorphizer as WasmGC, then use the selected Core backend.
+    // The export codecs need the portable provider facades and the same
+    // reachable Shiki monomorphizer as const-generic Matrix and NDArray.
+    #[cfg(not(target_family = "wasm"))]
+    let export = matches!(target, Some("native" | "jit"))
+        && diagnostics.modules.iter().any(|m| m == "std.plot.export");
     #[cfg(not(target_family = "wasm"))]
     let mut numeric = if (cmd == "run"
         || (cmd == "build" && matches!(target, Some("native" | "js")) && bindings.is_none()))
@@ -3864,15 +3866,17 @@ fn execute(
         && pipeline::requested() != pipeline::Requested::Legacy
         && !(cmd == "build" && target == Some("native") && pipeline::native_runner())
         && matches!(target, Some("native" | "jit" | "js" | "interpreter") | None)
-        && has_numeric_imports()
-        && (target == Some("jit")
-            || pipeline::requested() == pipeline::Requested::Core
-            || checked.typed_spans().any(|(_, t)| {
-                matches!(
-                    t,
-                    shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Tensor(..))
-                )
-            })) {
+        && !(export && target == Some("native"))
+        && (export
+            || has_numeric_imports()
+                && (target == Some("jit")
+                    || pipeline::requested() == pipeline::Requested::Core
+                    || checked.typed_spans().any(|(_, t)| {
+                        matches!(
+                            t,
+                            shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Tensor(..))
+                        )
+                    }))) {
         match backend::numeric_core(&diagnostics.original, &diagnostics.modules) {
             Ok(package) => Some(package),
             Err(d) => return emitted(d),
@@ -4244,7 +4248,7 @@ fn execute(
                 // The WASI emitter understands the original syntax. Seed-only
                 // rewrites such as Http.post -> Http.request would change its
                 // operation names and source spans.
-                if package {
+                if package || export {
                     &diagnostics.original
                 } else {
                     core_sources

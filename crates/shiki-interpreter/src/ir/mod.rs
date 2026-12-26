@@ -148,6 +148,13 @@ impl Program<core::Function> {
             .flat_map(|b| &b.instructions)
             .filter(|i| facades.contains(&i.result.span.file))
             .filter_map(|i| match &i.op {
+                // "pattern" is also an SVG element. Only std.regex
+                // supplies this domain to the wire protocol.
+                core::Op::Text(domain) if domain == "pattern" => self
+                    .modules
+                    .iter()
+                    .any(|m| m.name == "std.regex" && m.span.file == i.result.span.file)
+                    .then_some(domain.as_str()),
                 core::Op::Text(domain) => Some(domain.as_str()),
                 _ => None,
             })

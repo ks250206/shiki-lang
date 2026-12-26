@@ -44,6 +44,8 @@ pub(crate) use common::{BYTE_LIMIT, array, bytes};
 pub(crate) use formats::convert;
 use shiki_syntax::{Fallible, Span, TUPLE};
 mod packet;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use packet::jit_packet;
 pub(crate) use packet::packet as provider_packet;
 
 /// The linked name of `std.serde.Value`, the result of `Json.parse_value`.
