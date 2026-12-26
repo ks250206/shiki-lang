@@ -71,7 +71,12 @@ Stage 1/2 time native calls in one process by default. For a standalone stage bi
 
 ### Check a Native memory budget
 
-Use the Stage 2 CLI with a synchronous, single-threaded benchmark. Save this example as `scalar.shiki`. Set either limit or both. `allocs` counts newly owned runtime objects, even when one object needs several allocator calls. `copy_bytes` counts explicit runtime buffer transfers and element copies, including copy-on-write. Internal moves by `realloc` are excluded.
+Use the Stage 2 CLI with a synchronous, single-threaded benchmark. Save this example as `scalar.shiki`. Set either limit or both.
+
+- `allocs` counts each new owning runtime header once, even when its payload needs a separate allocator call. HAMT tables and nodes each count. Growing an existing object with `realloc`, retaining a reference, allocating frames or scratch space, and building a `Map` order index or a text rank directory add zero.
+- `copy_bytes` counts explicit runtime buffer transfers, including string construction and growth, formatting and sorting buffers, and network argument packing and result copies at the runtime boundary. Array ranges, updates, appends, flattening and HAMT node copies count at the destination width. Copy-on-write counts once. `StrFromBytes` and `DensePack` count one per byte written and zero when sharing a byte array.
+- SIMD array loads and stores into packed numeric lanes count at the destination lane width. Plain Slot-to-Slot SIMD moves and scalar writes are excluded. Unchanged elements copied into a new array still count at the destination width (48 bytes per Slot).
+- Collecting `Map` keys or values and gathering or packing `std.data` columns do not count as element copies. Separate buffer transfers such as sorting the order index still count. Other exclusions include internal `realloc` moves, zeroing, bit casts, ordinary Slot assignments, computed results (including sorting and reversal), and transfers inside the host, providers or external libraries.
 
 ```shiki
 @bench

@@ -938,9 +938,11 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     unsigned char *bytes = (unsigned char *)h->fields;
     if (op == 109) memset(bytes, (unsigned char)y, len);
     if (op == 110) h->text_len = 0;
-    if (op == 119)
+    if (op == 119) {
       for (size_t i = 0; i < len; i++)
         bytes[i] = (unsigned char)array_item(a, i).word;
+      record_copy(f->counts, len);
+    }
     *out = zero;
     out->kind = OCTETS;
     out->owner = h;
@@ -1748,6 +1750,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     unsigned char *bytes = (unsigned char *)h->fields;
     for (size_t i = 0; i < len; ++i)
       bytes[i] = (unsigned char)array_item(a, i).word;
+    record_copy(f->counts, len);
     *out = zero;
     out->kind = TEXT;
     out->owner = h;

@@ -111,6 +111,43 @@ static void growth(void) {
   free(site);
 }
 
+static void byte_conversions(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Frame *f = root(&ctx, &c);
+  Header *xs = allocate(f, 3, sizeof(int64_t));
+  xs->descriptor = int_lanes;
+  for (size_t i = 0; i < 3; ++i) write_integer(xs, i, "abc"[i]);
+  f->slots[0] = (Slot){.kind = ARRAY, .owner = xs, .ptr = xs->fields, .u.len = 3};
+  Site *site = calloc(1, sizeof(Site) + sizeof(U));
+  site->n = 1;
+  // StrFromBytes and DensePack charge the destination bytes, not the Int width.
+  site->dst = 1;
+  assert(!shiki_rt_value(&ctx, f, site, 47));
+  assert(f->slots[1].kind == TEXT && f->slots[1].u.len == 3);
+  assert(!memcmp(f->slots[1].ptr, "abc", 3) && c.copy_bytes == 3);
+  site->dst = 2;
+  assert(!shiki_rt_value(&ctx, f, site, 119));
+  assert(f->slots[2].kind == OCTETS && f->slots[2].u.len == 3);
+  assert(!memcmp(f->slots[2].ptr, "abc", 3) && c.copy_bytes == 6);
+
+  // Both operations can retain a byte-backed array without copying it.
+  release(f, &f->slots[0]);
+  release(f, &f->slots[1]);
+  f->slots[2].kind = BYTE_ARRAY;
+  site->ids[0] = 2;
+  site->dst = 0;
+  assert(!shiki_rt_value(&ctx, f, site, 47));
+  assert(f->slots[0].kind == TEXT && f->slots[0].owner == f->slots[2].owner);
+  site->dst = 1;
+  assert(!shiki_rt_value(&ctx, f, site, 119));
+  assert(f->slots[1].kind == OCTETS && f->slots[1].owner == f->slots[2].owner);
+  assert(c.alloc_count == 3 && c.copy_bytes == 6 && !c.cow_bytes);
+  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  assert(c.free_count == c.alloc_count);
+  free(site);
+}
+
 static U identity(Context *ctx, Frame *f, const Site *call, int64_t *out, Counts *c) {
   (void)out;
   assert(f->counts == c && ctx->user == c);
@@ -148,6 +185,7 @@ int main(void) {
   data_grain = 1; // Split at once: one range on the caller, one on a helper.
   objects();
   growth();
+  byte_conversions();
   workers(NULL, 0);
   workers(NULL, 1);
   Counts c = {0};
