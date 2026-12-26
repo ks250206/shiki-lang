@@ -31,19 +31,26 @@ the fresh destination may be written. No pointer survives the call.
 The [slot runtime](../crates/shiki-rt/c/collections.c) bounds each operand
 at 1 MiB before computing capacity. A sum can gain one limb. A product can
 use both magnitudes. A small result needs at most 20 decimal bytes and a
-comparison at most two. The inline allocation owns the reply until normal
-reference-counted destruction. Only the returned prefix becomes visible.
-Zero bytes cannot encode an integer. That sentinel sends the operation
-through the original v1 facade, including its diagnostic lookup. The CLI
+comparison at most two. Normally the inline allocation becomes the result.
+A short quotient, remainder or cancellation can leave most of the
+allocation unused. As for text slices, when capacity exceeds 4,096 bytes
+and length is less than `floor(capacity / 64)`, the runtime copies just
+the returned bytes into an exact-size inline owner and releases the
+scratch allocation. Octets are length-delimited and need no terminator.
+A failed call releases the scratch allocation immediately. Zero bytes
+cannot encode an integer. That sentinel sends the operation through the
+original v1 facade, including its diagnostic lookup. The CLI
 checks the archive symbol index at link time so an older v1 archive can
 still serve every operation. The provider ABI, host ABI, v3 header and
 slot layouts are unchanged.
 
-The JIT selects the same facade for exact numbers. Its in-process runtime
-compiles the same Rust arithmetic and admits only the exact provider
-domain. Parsing, formatting and other packet calls use the bounded exact
-dispatcher. A successful boxed reply is returned once to the allocator
-that created it. Other provider domains retain the previous JIT refusal.
+The Stage 2 `run --target jit` path selects the same facade for exact
+numbers. Stage 0 in-process JIT and `shiki test --target jit` retain their
+existing module selection. The JIT runtime compiles the same Rust
+arithmetic and admits only the exact provider domain. Parsing, formatting
+and other packet calls use the bounded exact dispatcher. A successful
+boxed reply is returned once to the allocator that created it. Other
+provider domains retain the previous JIT refusal.
 
 The [arithmetic](../crates/shiki-providers/src/exact.rs) writes a common
 limb prefix with carry or borrow and copies the untouched tail when the
