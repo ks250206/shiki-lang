@@ -254,3 +254,36 @@ fn main() effects { Console } {
 ```text title="実行結果"
 8
 ```
+
+## 外部パッケージで双方向コーデックを作る
+
+Stage 2 を使い、ライブラリの同じモジュールに公開トレイトとテンプレートを定義します。基本型とコンテナには通常の実装を書きます。[小さな CBOR ライブラリ](https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-cli/tests/derive_cbor/lib.shiki) は `Int`、`Option[A]`、`Array[A]` に対応します。[利用側](https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-cli/tests/derive_cbor/main.shiki) はトレイトと総称関数を取り込みます。
+
+```text
+import wire.{CborCodec, encode, decode}
+
+@derive(CborCodec)
+struct User { @attr(CborCodec, rename = "id") number: Int }
+```
+
+テンプレートの先頭にキーの型と既定のリテラルを書きます。フィールドとバリアントは別に宣言するので、同名のキーにも異なる既定値を指定できます。
+
+```text
+pub derive CborCodec for T: CborCodec attributes(field rename: String = "", variant rename: String = "") {
+  // ここにトレイトの純粋なメソッドを実装します。
+}
+```
+
+符号化では `T.fields` を反復し、`f.get(self)` を総称関数に渡します。例の `key(f.name, f.attr.rename)` は指定が空ならフィールド名を使います。復号ではマップ `fields` から値を読み、宣言順に構造体を組み立てます。
+
+```text
+Ok(construct(comptime for f in T.fields {
+  read[f.Type](fields, key(f.name, f.attr.rename))?
+}))
+```
+
+`f.Type` は型引数を含む宣言型、`f.type` はそのソース表記の文字列です。`read[A: CborCodec]` はキーを探して `A` の復号関数を呼びます。キーの欠落や型の不一致は通常の `?` で呼び出し元へ返します。
+
+構造体と列挙型の両方に対応するには `by_shape(構造体用の式, 列挙型用の式)` で片方だけを展開します。列挙型の符号化には `match_variants(self, comptime for v in T.variants { ... })` を使います。各分岐で `v.fields` を反復し、`f.value` を符号化します。タグには `v.name` または `v.attr.rename` を使います。復号では `T.variants` を反復して入力タグを比較し、一致したら `Ok(construct(comptime for f in v.fields { ... }))` を返します。単位バリアントのフィールドは 0 個です。位置引数のキーは `"0"` から始まり、名前付き引数は元の名前を保ちます。一致しなければエラーを返します。
+
+属性の値は `String`、`Int`、`Bool` のリテラルです。名前付きフィールドまたはバリアントに、`@derive` と同じ表記のトレイト名で指定します。配置、型、重複はコンパイラが検査します。不変条件や絞り込み条件がある型には `try_from` を使います。このライブラリは名前の変更後にフィールドのキーやバリアントのタグが重複すると、変更しなかった名前との衝突も含めてエラーを返します。整数、ASCII キーの長さ、コンテナの要素数を 0〜23 に制限します。`None` を null にするため、入れ子の `Some(None)` と `None` は区別できません。これらはライブラリの仕様で、標準の derive や `@serde` には影響しません。

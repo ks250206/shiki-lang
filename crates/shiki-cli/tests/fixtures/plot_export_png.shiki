@@ -1,0 +1,9 @@
+import std.plot.export as out
+
+fn main() -> Result[Unit, String] {
+  let f = out.default_fonts()?
+  let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"89mm\" height=\"67mm\" viewBox=\"0 0 252 190\"><rect x=\"0\" y=\"0\" width=\"252\" height=\"190\" fill=\"#ffffff\"/></svg>"
+  let sc = out.parse_svg(svg)?
+  let _ = out.encode_with(sc, out.Png, 96, f)?
+  Ok(())
+}

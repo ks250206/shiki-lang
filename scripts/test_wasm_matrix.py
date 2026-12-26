@@ -3,6 +3,7 @@
     python3 -B scripts/test_wasm_matrix.py
 """
 
+import collections
 import contextlib
 import copy
 import io
@@ -1273,9 +1274,17 @@ class Phase15NoFallbackAndAntiShrinkage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.manifest = matrix.load(matrix.ROOT / matrix.MANIFEST)
+        cls.pin = matrix.load(matrix.ROOT / matrix.REQUIRED_PIN)
+        # The corpus can grow past the ADR minimums. Exercise single-entry
+        # shrinkage at the current pinned counts, including new fixtures.
+        cls.pinned_floors = collections.defaultdict(collections.Counter)
+        for entry_id, entry in cls.pin["entries"].items():
+            target = entry_id.rsplit("@", 1)[1]
+            cls.pinned_floors[target][entry["category"]] += 1
 
     def test_committed_manifest_meets_denominator_floors(self):
         self.assertEqual(matrix.check_denominators(self.manifest), [])
+        self.assertEqual(matrix.build_required_pin(self.manifest), self.pin)
 
     def test_denominator_shrinkage_is_detected(self):
         shrunk = copy.deepcopy(self.manifest)
@@ -1283,7 +1292,7 @@ class Phase15NoFallbackAndAntiShrinkage(unittest.TestCase):
         idx = next(i for i, item in enumerate(shrunk["inputs"])
                    if item["category"] == "required_ok" and item["mode"] == "command" and not item.get("unsupported"))
         shrunk["inputs"].pop(idx)
-        problems = matrix.check_denominators(shrunk)
+        problems = matrix.check_denominators(shrunk, floors=self.pinned_floors)
         for target in ("wasm-gc", "wasm", "wasip2:cli"):
             self.assertTrue(
                 any(f"denominator shrinkage on {target}: required_ok" in p for p in problems),
@@ -1295,7 +1304,7 @@ class Phase15NoFallbackAndAntiShrinkage(unittest.TestCase):
         item = next(i for i in shrunk["inputs"]
                     if i["category"] == "required_ok" and i["mode"] == "command" and not i.get("unsupported"))
         item["unsupported"] = {"wasm": dict(UNSUPPORTED)}
-        problems = matrix.check_denominators(shrunk)
+        problems = matrix.check_denominators(shrunk, floors=self.pinned_floors)
         self.assertTrue(
             any("denominator shrinkage on wasm: required_ok" in p for p in problems),
             problems,
@@ -1307,7 +1316,7 @@ class Phase15NoFallbackAndAntiShrinkage(unittest.TestCase):
                    if item["category"] == "required_runtime_error" and item["mode"] == "command"
                    and not item.get("unsupported"))
         shrunk["inputs"].pop(idx)
-        problems = matrix.check_denominators(shrunk)
+        problems = matrix.check_denominators(shrunk, floors=self.pinned_floors)
         self.assertTrue(
             any("denominator shrinkage on wasm: required_runtime_error" in p for p in problems),
             problems,

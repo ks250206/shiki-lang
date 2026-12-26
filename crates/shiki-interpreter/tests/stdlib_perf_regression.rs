@@ -392,3 +392,49 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn bytes_decode_native_utf8_and_default_fonts() {
+    let source = r#"
+import std.bytes
+import std.color
+import std.plot
+import std.plot.export as ex
+
+fn main() {
+  // Valid UTF-8 including empty, embedded NUL, BOM, 2/3/4-byte, sliced, and large buffers.
+  assert bytes.Bytes.empty().to_utf8() == Ok("")
+  assert bytes.Bytes.from_array([0, 65, 0]).unwrap().to_utf8() == Ok("\u{0}A\u{0}")
+  assert bytes.Bytes.from_array([239, 187, 191, 65]).unwrap().to_utf8() == Ok("\u{feff}A")
+  let wrapped = bytes.Bytes.from_array([255, 226, 130, 172, 240, 159, 152, 128, 128]).unwrap()
+  assert wrapped.to_utf8() == Err("invalid UTF-8")
+  assert wrapped.slice(1, 8).unwrap().to_utf8() == Ok("€😀")
+  assert wrapped.slice(1, 7).unwrap().to_utf8() == Err("invalid UTF-8")
+
+  let big = bytes.Bytes.filled(131072, 65).unwrap()
+  assert big.to_utf8().unwrap().byte_len() == 131072
+  assert big.concat(bytes.Bytes.from_array([255]).unwrap()).to_utf8() == Err("invalid UTF-8")
+
+  // RFC 3629 invalid UTF-8 cases.
+  for bad in [
+    [128], [192], [193], [192, 175], [224, 128, 175], [240, 128, 128, 175],
+    [237, 160, 128], [237, 191, 191], [244, 144, 128, 128],
+    [194], [226, 130], [240, 159, 152], [245, 128, 128, 128], [255],
+  ] {
+    assert bytes.Bytes.from_array(bad).unwrap().to_utf8() == Err("invalid UTF-8")
+  }
+
+  // default_fonts() and measure_text() remain accurate after native UTF-8 validation (#780).
+  let fonts = ex.default_fonts().unwrap()
+  let black = color.rgba(0.0, 0.0, 0.0, 1.0).unwrap()
+  let m = ex.measure_text([plot.Span { text: "Hello, Plate Sans! 0123456789", size: 10.0, bold: false, italic: false, rise: 0.0, ink: black }], fonts).unwrap()
+  assert m.width > 50.0 && m.ascent > 0.0 && m.descent > 0.0 && m.height() > m.ascent
+}
+"#;
+    let program = load(source, |path, _| {
+        shiki_interpreter::with_standard_module(path, Err(ErrorKind::NotFound.into()))
+    })
+    .unwrap();
+    let mut output = Vec::new();
+    check(&program).unwrap().run(&mut output).unwrap();
+}

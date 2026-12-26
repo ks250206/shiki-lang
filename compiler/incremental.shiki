@@ -4,9 +4,8 @@ module incremental
 // link adapter. The trusted compiler host supplies hashing and atomic I/O.
 import ast
 import check
-import local as local_check
-import no_alloc
 import infer
+import infer.{Tables}
 import lexer
 import resolve
 import resolve.{Loc}
@@ -51,15 +50,10 @@ pub async fn graph(sources: Array[(String, String)], files: Array[(String, Strin
 // Only elide full source blocks of ordinary functions. Retain the whole
 // input for macros or comptime evaluation that could use another body.
 async fn interface(m: resolve.Module, source: String) -> String effects { Async, Process } {
-  // Evaluation has removed the definitions from m.program. Hash the exact
-  // source of their owner, including offsets and private nested helpers.
-  // A template can reference private helpers. The ordered closure below
-  // also covers imported helpers and the complete target declaration.
+  // Built-in Ord and Default (home -1) depend only on the declaration.
+  // Keep user template definitions and their expansion sites exact.
   if !m.program.derivations.is_empty() || m.program.expansions.iter().any(fn(x: ast.Expansion) { x.home >= 0 }) {
-    return await request(["key", "derive-source-v1", source])
-  }
-  if m.defines_macros {
-    return await request(["key", "macro-source", source])
+    return await request(["key", "expansion", source])
   }
   let p = m.program
   // Leading and trailing comments cannot affect the declaration surface.
@@ -87,11 +81,13 @@ async fn interface(m: resolve.Module, source: String) -> String effects { Async,
 // References into a different file must survive a change in the length of
 // a preceding body. Refer to declarations by ordinal, never by old offset.
 // `impls` counts the impls of each module, which an `ImplId` must respect.
-struct Declarations { items: Array[Loc], indices: Map[Int, Int], impls: Array[Int] }
+struct Declarations { items: Array[Array[Loc]], paths: Array[String], indices: Map[Int, Int], impls: Array[Int] }
 
 fn declarations(g: resolve.Globals) -> Declarations {
-  let mut items: Array[Loc] = []
+  let mut modules: Array[Array[Loc]] = []
+  let mut indices: Map[Int, Int] = Map.new()
   for m in g.modules {
+    let mut items: Array[Loc] = []
     for f in m.program.functions { items = items.push(resolve.at(m.file, f.signature.name.span)) }
     for op in m.program.operations { items = items.push(resolve.at(m.file, op.name.span)) }
     for e in m.program.groups {
@@ -108,16 +104,16 @@ fn declarations(g: resolve.Globals) -> Declarations {
       for method in tr.methods { items = items.push(resolve.at(m.file, method.name.span)) }
       for f in tr.defaults { items = items.push(resolve.at(m.file, f.signature.name.span)) }
     }
+    for i in 0..<items.len() { indices = indices.insert(resolve.packed(items[i]), i) }
+    modules = modules.push(items)
   }
-  let mut indices: Map[Int, Int] = Map.new()
-  for i in 0..<items.len() { indices = indices.insert(resolve.packed(items[i]), i) }
-  Declarations { items, indices, impls: g.modules.iter().map(fn(m: resolve.Module) { m.program.impls.len() }).collect() }
+  Declarations { items: modules, paths: g.modules.iter().map(fn(m: resolve.Module) { m.path }).collect(), indices, impls: g.modules.iter().map(fn(m: resolve.Module) { m.program.impls.len() }).collect() }
 }
 
 // Bump schema version whenever the serialized type/table layout changes so
 // older cache entries are never mis-decoded.
-pub const CACHE_SCHEMA_VERSION: String = "v6"
-const TABLE_HEADER: String = "shk-tbl-v6"
+pub const CACHE_SCHEMA_VERSION: String = "v7"
+const TABLE_HEADER: String = "shk-tbl-v7"
 
 // Prefix syntax preserves TyParam vs TyNamed, structured Nat/Dim/Proj/TraitRef,
 // residual TyOther spelling, effect-row tails and callback bits that the
@@ -301,8 +297,6 @@ fn decode(xs: Array[String], at: Int) -> Option[(Ty, Int)] {
   }
 }
 
-struct Tables { defs: Array[(Loc, Loc)], selections: Array[(Loc, resolve.Selection)], types: Array[(Loc, Ty)] }
-
 fn encode_all(ts: Array[Ty]) -> Array[String] { [ts.len().to_string()].concat(ts.iter().map(encode).collect()) }
 
 fn decode_all(xs: Array[String], at: Int) -> Option[(Array[Ty], Int)] {
@@ -321,7 +315,7 @@ fn decode_all(xs: Array[String], at: Int) -> Option[(Array[Ty], Int)] {
 }
 
 // ADR 0393. An impl by its module and its place there. The key of a table
-// covers the interfaces of every module, so both stay valid.
+// covers all impl owners and the ordered module identities, so both stay valid.
 fn encode_selection(chosen: resolve.Selection) -> Array[String] {
   let id = match chosen.id { Some(id) => [id.home.to_string(), id.index.to_string()], None => ["-", "-"] }
   id.push(chosen.interface).push(encode(chosen.receiver)).concat(encode_all(chosen.arguments)).concat(encode_all(chosen.values))
@@ -343,6 +337,118 @@ fn decode_selection(xs: Array[String], at: Int, d: Declarations) -> Option[(reso
   Some((resolve.Selection { id, interface, arguments, receiver, values }, i))
 }
 
+// The bracket syntax recorded by infer.written_type is a subset of TypeExpr.
+// Preserve the name span independently of a surrounding group or application.
+fn written(t: ast.TypeExpr) -> Option[String] {
+  let (tag, n, args) = match t.kind {
+    ast.TypeKind.Named(n, args) => ("name", n, args),
+    ast.TypeKind.Tuple(args) => ("tuple", ast.Name { text: "", span: t.span }, args),
+    ast.TypeKind.Const(n) => ("const", n, []),
+    ast.TypeKind.NatArith(n, a, b) => ("op", n, [a, b]),
+    _ => return None,
+  }
+  let mut parts = [tag, t.span.start.to_string(), t.span.end.to_string(), n.text, n.span.start.to_string(), n.span.end.to_string(), args.len().to_string()]
+  for arg in args { parts = parts.push(written(arg)?) }
+  Some(parts.join("\0"))
+}
+
+fn span(xs: Array[String], at: Int) -> Option[ast.Span] {
+  let start = xs.get(at)?.to_int()?
+  let end = xs.get(at + 1)?.to_int()?
+  // Match resolve.span_key's source, sentinel and virtual ranges.
+  if end < 0 || end >= 4294967296 {
+    return None
+  }
+  if start == -1 || start >= 0 && start < 16777216 && end < 16777216 || start >= 2147483648 && start <= end && end - start < 65536 {
+    return Some(ast.Span { start, end })
+  }
+  None
+}
+
+fn count(xs: Array[String], at: Int) -> Option[Int] {
+  let n = xs.get(at)?.to_int()?
+  if n >= 0 && n <= xs.len() - at - 1 { Some(n) } else { None }
+}
+
+fn read_written(xs: Array[String], at: Int) -> Option[(ast.TypeExpr, Int)] {
+  let outer = span(xs, at + 1)?
+  let n = ast.Name { text: xs.get(at + 3)?, span: span(xs, at + 4)? }
+  let size = count(xs, at + 6)?
+  let mut i = at + 7
+  let mut args: Array[ast.TypeExpr] = []
+  for _ in 0..<size {
+    let (arg, next) = read_written(xs, i)?
+    args = args.push(arg)
+    i = next
+  }
+  let kind = match xs[at] {
+    "name" => ast.TypeKind.Named(n, args),
+    "tuple" if size >= 2 => ast.TypeKind.Tuple(args),
+    "const" if size == 0 => ast.TypeKind.Const(n),
+    "op" if size == 2 => ast.TypeKind.NatArith(n, args[0], args[1]),
+    _ => return None,
+  }
+  Some((ast.TypeExpr { span: outer, kind }, i))
+}
+
+fn encode_call(call: infer.Arguments) -> String {
+  let mut parts = ["call", call.site.start.to_string(), call.site.end.to_string(), call.home.to_string(), call.path, call.name_end.to_string(), call.local_receiver.to_string()]
+  match call.receiver {
+    Some(s) => { parts = parts.push(s.start.to_string()).push(s.end.to_string()) },
+    None => { parts = parts.push("-") },
+  }
+  parts = parts.push(call.values.len().to_string())
+  for (i, s) in call.values.iter().enumerate() {
+    parts = parts.push(s.start.to_string()).push(s.end.to_string()).push(call.local_values[i].to_string())
+  }
+  parts = parts.push(call.slots.len().to_string())
+  for (i, slot) in call.slots.iter().enumerate() { parts = parts.push(slot.to_string()).push(call.defaults[i]) }
+  parts.join("\0")
+}
+
+fn decode_call(xs: Array[String], at: Int, file: Int, d: Declarations) -> Option[(infer.Arguments, Int)] {
+  let site = resolve.at(file, span(xs, at)?)
+  let home = xs.get(at + 2)?.to_int()?
+  let path = xs.get(at + 3)?
+  if home < 0 || d.paths.get(home) != Some(path) {
+    return None
+  }
+  let name_end = xs.get(at + 4)?.to_int()?
+  let local_receiver = parse_bool(xs.get(at + 5)?)?
+  let mut i = at + 6
+  let receiver = if xs.get(i)? == "-" { None } else { Some(span(xs, i)?) }
+  i += if receiver == None { 1 } else { 2 }
+  let nargs = count(xs, i)?
+  i += 1
+  let mut values: Array[ast.Span] = []
+  let mut local_values: Array[Bool] = []
+  for _ in 0..<nargs {
+    values = values.push(span(xs, i)?)
+    local_values = local_values.push(parse_bool(xs.get(i + 2)?)?)
+    i += 3
+  }
+  let nslots = count(xs, i)?
+  i += 1
+  let mut slots: Array[Int] = []
+  let mut defaults: Array[String] = []
+  let mut used: Set[Int] = Set.new()
+  for _ in 0..<nslots {
+    let slot = xs.get(i)?.to_int()?
+    let fallback = xs.get(i + 1)?
+    if slot < -1 || slot >= nargs || used.contains(slot) || (slot == -1) != (fallback != "") {
+      return None
+    }
+    if slot >= 0 { used = used.insert(slot) }
+    slots = slots.push(slot)
+    defaults = defaults.push(fallback)
+    i += 2
+  }
+  if used.len() != nargs {
+    return None
+  }
+  Some((infer.Arguments { site, home, path, name_end, receiver, local_receiver, values, local_values, slots, defaults }, i))
+}
+
 fn pack(t: Tables, d: Declarations) -> String {
   let mut parts = [TABLE_HEADER, t.defs.len().to_string(), t.selections.len().to_string()]
   for (site, target) in t.defs {
@@ -351,174 +457,381 @@ fn pack(t: Tables, d: Declarations) -> String {
       parts = parts.push(target.start.to_string()).push(target.end.to_string())
     } else {
       let index = match d.indices.get(resolve.packed(target)) { Some(n) => n, None => return "" }
-      parts = parts.push("ref").push(index.to_string())
+      parts = parts.push("ref").push(target.file.to_string()).push(index.to_string())
     }
   }
   for (site, chosen) in t.selections {
     parts = parts.push(site.start.to_string()).push(site.end.to_string()).concat(encode_selection(chosen))
   }
   for (site, ty) in t.types {
-    parts = parts.push(site.start.to_string()).push(site.end.to_string()).push(encode(ty))
+    parts = parts.push("type").push(site.start.to_string()).push(site.end.to_string()).push(encode(ty))
   }
-  parts.join("\0")
+  for call in t.calls { parts = parts.push(encode_call(call)) }
+  for (site, a, b) in t.coercions {
+    parts = parts.push("coerce").push(site.start.to_string()).push(site.end.to_string()).push(encode(a)).push(encode(b))
+  }
+  for (key, ty) in t.patterns { parts = parts.push("pattern").push(key.to_string()).push(encode(ty)) }
+  for (key, args) in t.associated {
+    parts = parts.push("args").push(key.to_string()).push(args.len().to_string())
+    for arg in args {
+      let text = match written(arg) { Some(value) => value, None => return "" }
+      parts = parts.push(text)
+    }
+  }
+  for (key, values) in t.instances {
+    parts = parts.push("instance").push(key.to_string()).push(values.len().to_string())
+    for (name, ty) in values { parts = parts.push(name).push(encode(ty)) }
+  }
+  parts.push("end").join("\0")
 }
 
 fn unpack(file: Int, data: String, d: Declarations) -> Option[Tables] {
   let xs = data.split("\0")
-  if xs.len() < 3 || xs[0] != TABLE_HEADER {
+  if xs.len() < 4 || xs[0] != TABLE_HEADER || xs.last() != Some("end") {
     return None
   }
-  let mut defs: Array[(Loc, Loc)] = []
-  let mut types: Array[(Loc, Ty)] = []
+  let mut t = infer.empty_tables()
   let mut i = 3
-  let def_count = xs[1].to_int()?
-  let selection_count = xs[2].to_int()?
-  if def_count < 0 || def_count > (xs.len() - i) / 4 {
-    return None
-  }
+  let def_count = count(xs, 1)?
+  let selection_count = count(xs, 2)?
   for _ in 0..<def_count {
-    let start = xs[i].to_int()?
-    let end = xs[i + 1].to_int()?
-    let last = xs[i + 3].to_int()?
-    let target = if xs[i + 2] == "ref" {
-      if last < 0 || last >= d.items.len() {
+    let site = resolve.at(file, span(xs, i)?)
+    i += 2
+    let target = if xs.get(i)? == "ref" {
+      let home = xs.get(i + 1)?.to_int()?
+      let index = xs.get(i + 2)?.to_int()?
+      if home < 0 || index < 0 {
         return None
       }
-      d.items[last]
+      i += 3
+      d.items.get(home)?.get(index)?
     } else {
-      Loc { file, start: xs[i + 2].to_int()?, end: last }
+      let loc = resolve.at(file, span(xs, i)?)
+      i += 2
+      loc
     }
-    defs = defs.push((Loc { file, start, end }, target))
-    i += 4
+    t.defs = t.defs.push((site, target))
   }
-  if selection_count < 0 || selection_count > (xs.len() - i) / 8 {
-    return None
-  }
-  let mut selections: Array[(Loc, resolve.Selection)] = []
   for _ in 0..<selection_count {
-    let start = xs.get(i)?.to_int()?
-    let end = xs.get(i + 1)?.to_int()?
+    let site = resolve.at(file, span(xs, i)?)
     let (chosen, next) = decode_selection(xs, i + 2, d)?
-    selections = selections.push((Loc { file, start, end }, chosen))
+    t.selections = t.selections.push((site, chosen))
     i = next
   }
-  while i < xs.len() {
-    if i + 2 >= xs.len() {
-      return None
+  while i < xs.len() - 1 {
+    let tag = xs[i]
+    i += 1
+    match tag {
+      "type" | "coerce" => {
+        let site = resolve.at(file, span(xs, i)?)
+        let (a, next) = decode(xs, i + 2)?
+        i = next
+        if tag == "type" {
+          t.types = t.types.push((site, a))
+        } else {
+          let (b, next) = decode(xs, i)?
+          t.coercions = t.coercions.push((site, a, b))
+          i = next
+        }
+      },
+      "call" => {
+        let (call, next) = decode_call(xs, i, file, d)?
+        t.calls = t.calls.push(call)
+        i = next
+      },
+      "args" | "pattern" | "instance" => {
+        let key = xs.get(i)?.to_int()?
+        if key >> 49 != file {
+          return None
+        }
+        i += 1
+        if tag == "pattern" {
+          let (ty, next) = decode(xs, i)?
+          t.patterns = t.patterns.push((key, ty))
+          i = next
+          continue
+        }
+        let size = count(xs, i)?
+        i += 1
+        if tag == "args" {
+          let mut args: Array[ast.TypeExpr] = []
+          for _ in 0..<size {
+            let (arg, next) = read_written(xs, i)?
+            args = args.push(arg)
+            i = next
+          }
+          t.associated = t.associated.push((key, args))
+        } else {
+          let mut values: Array[(String, Ty)] = []
+          for _ in 0..<size {
+            let (ty, next) = decode(xs, i + 1)?
+            values = values.push((xs[i], ty))
+            i = next
+          }
+          t.instances = t.instances.push((key, values))
+        }
+      },
+      _ => return None,
     }
-    let start = xs[i].to_int()?
-    let end = xs[i + 1].to_int()?
-    let (t, next) = decode(xs, i + 2)?
-    types = types.push((Loc { file, start, end }, t))
-    i = next
   }
-  Some(Tables { defs, selections, types })
+  if i == xs.len() - 1 { Some(t) } else { None }
 }
 
 pub async fn prepare(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[(infer.Checked, check.Adapted), resolve.Problem] effects { Async, Process } {
-  let c = await checked(sources, parsed, scope)?
-  check.finish(check.unchanged(sources), c)
+  await prepare_reported(sources, parsed, scope, false)
 }
 
-pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[infer.Checked, resolve.Problem] effects { Async, Process } {
+// Only a reporting driver sends these events. The host owns the monotonic
+// clock and the counters, including reads that fail before decoding.
+pub async fn phase(name: String) -> Unit effects { Async, Process } {
+  let _ = await request(["report", "phase", name])
+}
+
+pub async fn skipped(stage: String, reason: String, count: Int) -> Unit effects { Async, Process } {
+  let _ = await request(["report", "skip", stage, reason, count.to_string()])
+}
+
+pub async fn invalid(stage: String, reason: String) -> Unit effects { Async, Process } {
+  let _ = await request(["report", "invalid", stage, reason])
+}
+
+pub async fn store_skipped(stage: String, reason: String, count: Int) -> Unit effects { Async, Process } {
+  let _ = await request(["report", "store_skipped", stage, reason, count.to_string()])
+}
+
+pub async fn prepare_reported(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String, report: Bool) -> Result[(infer.Checked, check.Adapted), resolve.Problem] effects { Async, Process } {
+  if report { await phase("resolve") }
   let g = resolve.globals(resolve.load_with(sources, parsed)?)?
-  if scope == "" || sources.len() != g.modules.len() || no_alloc.has_any(g) || local_check.has_any(g) {
-    return infer.check(g)
+  let mut c = await checked(g, sources, scope, "module", report)?
+  let mut adapted = check.unchanged(sources)
+  // A default call and a dyn upcast can each require a second program.
+  // Reuse their own tables, never spans from the authored program.
+  for pass in ["arguments", "upcast"] {
+    if report { await phase("typecheck") }
+    let next = check.adapt(adapted, c, pass == "arguments")
+    if next.files != adapted.files {
+      if report { await phase("resolve") }
+      let rewritten = check.rewritten(next.files, c)?
+      let stage_scope = if scope == "" || scope == "prelude_retry" { scope } else { scope + "/" + pass }
+      c = await checked(rewritten, next.files, stage_scope, "adapted", report)?
+    }
+    adapted = next
   }
-  // Global impl and method search can see modules outside the immediate
-  // imports. Hash the ordered interface closure, including module identities.
+  if report { await phase("") }
+  Ok((infer.Checked { origins: adapted.origins, ..c }, adapted))
+}
+
+async fn full(g: resolve.Globals, report: Bool, stage: String, reason: String) -> Result[infer.Checked, resolve.Problem] effects { Async, Process } {
+  if report {
+    let _ = await request(["report", "full", stage, reason, g.modules.len().to_string()])
+  }
+  infer.check(g)
+}
+
+// Follow resolved aliases, including selective imports, re-exports and
+// synthetic aliases created at macro/derive definition sites.
+fn reachable(g: resolve.Globals, paths: Map[String, Int], roots: Array[Int]) -> Set[Int] {
+  let mut seen: Set[Int] = Set.new()
+  let mut todo = roots
+  let mut i = 0
+  while i < todo.len() {
+    let file = todo[i]
+    i += 1
+    if seen.contains(file) { continue }
+    seen = seen.insert(file)
+    for (_, name) in g.modules[file].aliases.iter() {
+      if let Some(dep) = paths.get(name) { todo = todo.push(dep) }
+    }
+  }
+  seen
+}
+
+// Global method/trait lookup, prelude declarations, built-in shadowing and
+// affine rules can change a body even without an import of their owner.
+fn global(m: resolve.Module) -> Bool {
+  let p = m.program
+  m.path == "<prelude>" || m.types.contains_key("Simd") || !p.impls.is_empty() || !p.replaced.is_empty() || !p.traits.is_empty() || !p.templates.is_empty() || !p.operations.is_empty() || !p.groups.is_empty() || p.structs.iter().any(fn(r: ast.Struct) { r.affine }) || p.enums.iter().any(fn(e: ast.Enum) { e.affine }) || p.functions.iter().any(fn(f: ast.Function) { f.signature.params.iter().any(fn(x: ast.Param) { x.once }) })
+}
+
+async fn checked(g: resolve.Globals, sources: Array[(String, String)], scope: String, stage: String, report: Bool) -> Result[infer.Checked, resolve.Problem] effects { Async, Process } {
+  if report { await phase("") }
+  let fallback = if scope == "" { "disabled" } else if scope == "prelude_retry" { "prelude_retry" } else if sources.len() != g.modules.len() { "module_count" } else { "" }
+  if fallback != "" {
+    return await full(g, report, stage, fallback)
+  }
+  let mut paths: Map[String, Int] = Map.new()
+  let mut shared: Array[Int] = []
+  let mut templates: Array[Int] = []
   let mut parts = ["key", "interfaces", CACHE_SCHEMA_VERSION, scope]
   for m in g.modules {
-    let (name, source) = sources[m.file]
+    let name = sources[m.file].0
     if name.split("\0")[0] != m.path {
-      return infer.check(g)
+      return await full(g, report, stage, "module_path")
     }
-    let digest = await interface(m, source)
+    paths = paths.insert(m.path, m.file)
+    parts = parts.push(name)
+    if global(m) { shared = shared.push(m.file) }
+    // A marker template has no body that could call an imported helper.
+    if m.defines_macros || m.program.derivations.iter().any(fn(t: ast.Derivation) { !t.methods.is_empty() }) {
+      templates = templates.push(m.file)
+    }
+  }
+  // A MustConsume use in any body can change how every defer is checked.
+  if report { await phase("typecheck") }
+  let rules = infer.body_rules(g)
+  if report { await phase("") }
+  let rules = match rules {
+    Ok(r) => r,
+    Err(d) => {
+      if report { await skipped(stage, "check_failed", g.modules.len()) }
+      return Err(d)
+    },
+  }
+  parts = parts.push(rules.strict.to_string())
+  let exact = reachable(g, paths, templates)
+  // Bare names can bind to file 0 even without an import (value_name).
+  // Share its surface without making all of its imports global roots.
+  let common = reachable(g, paths, shared.concat(templates)).insert(0)
+  let mut digests: Array[String] = []
+  for m in g.modules {
+    let source = sources[m.file].1
+    let digest = if exact.contains(m.file) { await request(["key", "template-source", source]) } else { await interface(m, source) }
     if digest == "" {
-      return infer.check(g)
+      return await full(g, report, stage, "interface_key")
     }
-    parts = parts.push(name).push(digest)
-    // Also fingerprint the resolved public surface. A local alias can depend
-    // on a private or imported unit/dimension whose scale or identity changed in another file.
-    for d in m.program.dimensions {
-      if d.visibility != ast.Visibility.Private {
-        parts = parts.push("dim").push(d.name.text).push(d.id)
+    let mut surface = [m.path, digest]
+    // Generated helper names use the default parameter's byte position.
+    // A longer preceding body can move a helper without changing its type.
+    for f in m.program.functions {
+      for p in f.signature.params {
+        if p.default_value != None { surface = surface.push(infer.helper(m.file, p)) }
       }
+    }
+    for item in m.program.impls {
+      for f in item.methods {
+        for p in f.signature.params {
+          if p.default_value != None { surface = surface.push(infer.helper(m.file, p)) }
+        }
+      }
+    }
+    for d in m.program.dimensions {
+      if d.visibility != ast.Visibility.Private { surface = surface.push("dim").push(d.name.text).push(d.id) }
     }
     for u in m.program.unit_aliases {
-      if u.visibility != ast.Visibility.Private {
-        parts = parts.push("unit").push(u.name.text).push(u.dimension).push(u.scale.to_bits().to_string())
-      }
+      if u.visibility != ast.Visibility.Private { surface = surface.push("unit").push(u.name.text).push(u.dimension).push(u.scale.to_bits().to_string()) }
     }
+    let value = surface.join("\0")
+    digests = digests.push(value)
+    if common.contains(m.file) { parts = parts.push(value) }
   }
   let context = await request(parts)
   if context == "" {
-    return infer.check(g)
+    return await full(g, report, stage, "context_key")
   }
   let mut keys: Array[String] = []
-  let mut saved: Array[String] = []
-  let mut hits: Set[Int] = Set.new()
   for m in g.modules {
-    let key = await request(["key", "tables", CACHE_SCHEMA_VERSION, context, m.path, sources[m.file].1])
-    if key == "" {
-      return infer.check(g)
+    let mut inputs = ["key", "tables", CACHE_SCHEMA_VERSION, context, m.path, sources[m.file].1]
+    for dep in reachable(g, paths, [m.file]) {
+      if !common.contains(dep) { inputs = inputs.push(digests[dep]) }
     }
-    let data = await read("module " + m.path, key)
-    if data.starts_with(TABLE_HEADER + "\0") { hits = hits.insert(m.file) }
+    let key = await request(inputs)
+    if key == "" {
+      return await full(g, report, stage, "module_key")
+    }
     keys = keys.push(key)
-    saved = saved.push(data)
   }
-  let (fresh, _) = infer.check_missing(g, false, hits)?
-  // These plans carry source spans, argument expressions and coercions
-  // beyond the defs/types payload. Recompute only their owning modules.
-  let mut plans: Set[Int] = Set.new()
-  for call in fresh.calls { plans = plans.insert(call.site.file) }
-  for (_, value) in fresh.coercions.iter() { plans = plans.insert(value.0.file) }
-  for (key, _) in fresh.pattern_types.iter() { plans = plans.insert(key >> 49) }
-  for (key, _) in fresh.associated.iter() { plans = plans.insert(key >> 49) }
-  for (key, _) in fresh.instances.iter() { plans = plans.insert(key >> 49) }
-  for file in fresh.reread { plans = plans.insert(file) }
   let d = declarations(g)
-  let mut defs: Array[(Loc, Loc)] = []
-  let mut types: Array[(Loc, Ty)] = []
-  // Packed span order groups the fresh tables by file. Merge in the same
-  // order as cold inference for deterministic HIR and LSP queries.
-  let mut selections: Array[(Loc, resolve.Selection)] = []
+  let mut hits: Set[Int] = Set.new()
+  let mut tables: Array[Tables] = []
+  for m in g.modules {
+    let data = await read(stage + " " + m.path, keys[m.file])
+    if data == "" { continue }
+    if report { await phase("restore") }
+    match unpack(m.file, data, d) {
+      Some(t) => {
+        hits = hits.insert(m.file)
+        tables = tables.push(t)
+      },
+      None => if report { await invalid(stage, if data.starts_with(TABLE_HEADER + "\0") { "decode" } else { "schema" }) },
+    }
+    if report { await phase("") }
+  }
+  if report { await phase("typecheck") }
+  let checked = match infer.check_cached(g, hits, tables, rules) {
+    Ok(c) => c,
+    Err(d) => {
+      if report {
+        await phase("")
+        await store_skipped(stage, "check_failed", keys.len() - hits.len())
+      }
+      return Err(d)
+    },
+  }
+  if report { await phase("") }
+  if hits.len() != keys.len() { await store(checked, d, keys, hits, stage, report) }
+  Ok(checked)
+}
+
+async fn store(c: infer.Checked, d: Declarations, keys: Array[String], hits: Set[Int], stage: String, report: Bool) -> Unit effects { Async, Process } {
+  // Group the unsorted tables once, preserving the order within each file.
+  // Restored files already have their own complete entries.
+  let mut calls: Array[Array[infer.Arguments]] = Array.filled(keys.len(), [])
+  let mut coercions: Array[Array[(Loc, Ty, Ty)]] = Array.filled(keys.len(), [])
+  let mut patterns: Array[Array[(Int, Ty)]] = Array.filled(keys.len(), [])
+  let mut associated: Array[Array[(Int, Array[ast.TypeExpr])]] = Array.filled(keys.len(), [])
+  let mut instances: Array[Array[(Int, Array[(String, Ty)])]] = Array.filled(keys.len(), [])
+  for call in c.calls {
+    let i = call.site.file
+    if !hits.contains(i) { calls[i] = calls[i].push(call) }
+  }
+  for (_, entry) in c.coercions.iter() {
+    let i = entry.0.file
+    if !hits.contains(i) { coercions[i] = coercions[i].push(entry) }
+  }
+  for (key, ty) in c.pattern_types.iter() {
+    let i = key >> 49
+    if !hits.contains(i) { patterns[i] = patterns[i].push((key, ty)) }
+  }
+  for (key, args) in c.associated.iter() {
+    let i = key >> 49
+    if !hits.contains(i) { associated[i] = associated[i].push((key, args)) }
+  }
+  for (key, values) in c.instances.iter() {
+    let i = key >> 49
+    if !hits.contains(i) { instances[i] = instances[i].push((key, values)) }
+  }
+  let mut skip = Array.filled(keys.len(), "")
+  for w in c.warnings { skip[w.at.file] = "warnings" }
+  for i in c.reread { skip[i] = "reread" }
+  // Packed span order already groups definitions, types and selections.
   let mut a = 0
   let mut b = 0
-  let mut c = 0
-  for m in g.modules {
-    let i = m.file
-    if hits.contains(i) {
-      let restored = match unpack(i, saved[i], d) {
-        Some(t) => t,
-        None => return infer.check(g),
-      }
-      defs = defs.concat(restored.defs)
-      types = types.concat(restored.types)
-      selections = selections.concat(restored.selections)
-    } else {
-      let start_a = a
-      let start_b = b
-      let start_c = c
-      while a < fresh.defs.len() && fresh.defs[a].0.file == i { a += 1 }
-      while b < fresh.types.len() && fresh.types[b].0.file == i { b += 1 }
-      while c < fresh.selections.len() && fresh.selections[c].0.file == i { c += 1 }
-      let table = Tables { defs: fresh.defs[start_a..<a], selections: fresh.selections[start_c..<c], types: fresh.types[start_b..<b] }
-      if !plans.contains(i) {
-        let data = pack(table, d)
-        if data != "" { await write(keys[i], data) }
-      }
-      defs = defs.concat(table.defs)
-      types = types.concat(table.types)
-      selections = selections.concat(table.selections)
+  let mut k = 0
+  for i in 0..<keys.len() {
+    let start_a = a
+    let start_b = b
+    let start_k = k
+    while a < c.defs.len() && c.defs[a].0.file == i { a += 1 }
+    while b < c.types.len() && c.types[b].0.file == i { b += 1 }
+    while k < c.selections.len() && c.selections[k].0.file == i { k += 1 }
+    if hits.contains(i) { continue }
+    if skip[i] != "" {
+      if report { await store_skipped(stage, skip[i], 1) }
+      continue
+    }
+    let t = Tables {
+      defs: c.defs[start_a..<a], types: c.types[start_b..<b], selections: c.selections[start_k..<k],
+      calls: calls[i], coercions: coercions[i], patterns: patterns[i], associated: associated[i], instances: instances[i],
+    }
+    let data = pack(t, d)
+    if data != "" { await write(keys[i], data) } else if report {
+      await store_skipped(stage, "declaration_reference", 1)
     }
   }
-  Ok(infer.Checked { defs, types, selections, ..fresh })
 }
 
 @test
-fn cache_v6_roundtrips_structured_types_and_rejects_legacy() {
+fn cache_v7_roundtrips_structured_types_and_rejects_legacy() {
   let dim = ty.Dim { name: "MeterPerSecond", terms: [ty.DimTerm { id: "m", exp: 1 }, ty.DimTerm { id: "s", exp: -1 }], scale: ty.TempScale.Linear }
   let celsius = ty.Dim { name: "Celsius", terms: [ty.DimTerm { id: "K", exp: 1 }], scale: ty.TempScale.Celsius }
   let currency = ty.Dim { name: "finance::Currency", terms: [ty.DimTerm { id: "finance::Currency", exp: 1 }], scale: ty.TempScale.Linear }
@@ -547,15 +860,22 @@ fn cache_v6_roundtrips_structured_types_and_rejects_legacy() {
   }
   let loc0 = Loc { file: 0, start: 1, end: 5 }
   let loc1 = Loc { file: 0, start: 6, end: 10 }
-  let decls = Declarations { items: [], indices: Map.new(), impls: [2] }
+  let decls = Declarations { items: [], paths: ["@"], indices: Map.new(), impls: [2] }
   let selections = [
     (loc0, resolve.Selection { id: Some(resolve.ImplId { home: 0, index: 1 }), interface: "Tag", arguments: [Ty.TyInt], receiver: Ty.TyNamed("Box", [Ty.TyInt]), values: [] }),
     (loc1, resolve.Selection { id: None, interface: "Tag", arguments: [], receiver: Ty.TyParam("T"), values: [] }),
   ]
-  let packed = pack(Tables { defs: [(loc0, loc1)], selections, types: [(loc0, samples[0]), (loc1, samples[2])] }, decls)
+  let s = ast.Span { start: 1, end: 5 }
+  let param = ast.Name { text: "N", span: s }
+  let x = ast.TypeExpr { span: s, kind: ast.TypeKind.Named(param, []) }
+  let one = ast.TypeExpr { span: s, kind: ast.TypeKind.Const(ast.Name { text: "1", ..param }) }
+  let sum = ast.TypeExpr { span: s, kind: ast.TypeKind.NatArith(ast.Name { text: "+", ..param }, x, one) }
+  let call = infer.Arguments { site: loc0, home: 0, path: "@", name_end: 2, receiver: Some(s), local_receiver: true, values: [s], local_values: [false], slots: [-1, 0], defaults: ["$defaultArg0_1()", ""] }
+  let table = Tables { defs: [(loc0, loc1)], selections, types: [(loc0, samples[0]), (loc1, samples[2])], calls: [call], patterns: [(1, Ty.TyInt)], associated: [(2, [x, sum])], coercions: [(loc0, samples[1], samples[2])], instances: [(3, [("A", samples[3])])] }
+  let packed = pack(table, decls)
   assert packed.starts_with(TABLE_HEADER + "\0")
   let restored = unpack(0, packed, decls).unwrap()
-  assert restored.defs == [(loc0, loc1)]
+  assert restored == table
   assert restored.selections == selections
   // An impl that the module does not have.
   assert unpack(0, packed, Declarations { impls: [1], ..decls }).is_none()
@@ -568,7 +888,7 @@ fn cache_v6_roundtrips_structured_types_and_rejects_legacy() {
   for bad in sums {
     assert decode(bad, 0) == None
   }
-  // Older and malformed/truncated v6 cache payloads must return None without panicking.
+  // Older and malformed/truncated v7 cache payloads must return None without panicking.
   let malformed: Array[String] = [
     "0\01\05\0o\0Meter",
     [TABLE_HEADER, "1", "0"].join("\0"),
@@ -578,21 +898,27 @@ fn cache_v6_roundtrips_structured_types_and_rejects_legacy() {
     [TABLE_HEADER, "1", "0", "0", "1", "ref", "0"].join("\0"),
     [TABLE_HEADER, "1", "0", "0", "1", "ref", "-1"].join("\0"),
     [TABLE_HEADER, "1", "0", "bad", "1", "0", "1"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "N", "notanint"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "BogusTag", "i", "i"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "D", "Meter", "0", "1", "0", "0", "0", "0", "0", "9"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "D", "Meter", "0", "1"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "maybe", "false", "0"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "bogus", "0"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "true"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "true", "-1"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "T", "Show", "true", "true", "1"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "F", "maybe", "", "", "0", "i"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "a", "Pair", "-1"].join("\0"),
-    [TABLE_HEADER, "0", "0", "1", "5", "P", "T"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "N", "notanint"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "BogusTag", "i", "i"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "D", "Meter", "0", "1", "0", "0", "0", "0", "0", "9"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "D", "Meter", "0", "1"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "T", "Show", "maybe", "false", "0"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "T", "Show", "true", "bogus", "0"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "T", "Show", "true", "true"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "T", "Show", "true", "true", "-1"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "T", "Show", "true", "true", "1"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "F", "maybe", "", "", "0", "i"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "a", "Pair", "-1"].join("\0"),
+    [TABLE_HEADER, "0", "0", "type", "1", "5", "P", "T"].join("\0"),
     [TABLE_HEADER, "0", "1", "1", "5", "0", "1", "Tag", "i", "0", "1"].join("\0"),
     [TABLE_HEADER, "0", "9", "1", "5", "-", "-", "Tag", "i", "0", "0"].join("\0"),
+    [TABLE_HEADER, "0", "0", "coerce", "0", "1", "i"].join("\0"),
+    [TABLE_HEADER, "0", "0", "args", "0", "1", "op"].join("\0"),
+    [TABLE_HEADER, "0", "0", "instance", "0", "1", "T"].join("\0"),
+    [TABLE_HEADER, "0", "0", "pattern", "-1", "i"].join("\0"),
+    [TABLE_HEADER, "0", "0", "call", "1", "5", "0", "@", "2", "false", "-", "0", "1", "0", ""].join("\0"),
+    ["shk-tbl-v6", "0", "0"].join("\0"),
     ["shk-tbl-v2", "0"].join("\0"),
     ["shk-tbl-v3", "0", "0", "0"].join("\0"),
     ["shk-tbl-v5", "0", "0", "0"].join("\0"),
@@ -603,5 +929,6 @@ fn cache_v6_roundtrips_structured_types_and_rejects_legacy() {
   ]
   for bad in malformed {
     assert unpack(0, bad, decls).is_none()
+    assert unpack(0, bad + "\0end", decls).is_none()
   }
 }

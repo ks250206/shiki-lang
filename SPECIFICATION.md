@@ -1101,6 +1101,14 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0409](specification/0409-affine-linear-newtype-and-oneshot.md) | `affine`・`linear` な `newtype` と標準の `Oneshot[T]`・`MustConsume[T]` |
 | [ADR 0410](specification/0410-codec-generic-methods-and-typed-async-handlers.md) | Codec 制約付きメソッド・impl の総称制約・型付き非同期ハンドラー |
 | [ADR 0411](specification/0411-dyn-trait-async-methods-core.md) | Core におけるトレイトオブジェクトの非同期メソッド |
+| [ADR 0413](specification/0413-sqlite-connection-pool-and-caches.md) | SQLite 接続と文、行スキーマの再利用 |
+| [ADR 0414](specification/0414-domain-split-provider-wasm.md) | WASI プロバイダーリアクターのサイズ最適化とドメイン分割 |
+| [ADR 0419](specification/0419-incremental-typecheck-cache-expansion.md) | 増分型検査のモジュール別依存関係と書き換え後の表 |
+| [ADR 0421](specification/0421-shiki-show-symbol-and-impl-lookup.md) | `shiki show` による宣言と実装元の検索 |
+| [ADR 0423](specification/0423-http-serving-overhead-reduction.md) | HTTP サーバーの処理負荷の削減 |
+| [ADR 0424](specification/0424-typed-derive-bidirectional-codec.md) | 外部ライブラリの双方向コーデックに使える型付き derive |
+| [ADR 0428](specification/0428-or-pattern-and-reachable-plot-lowering.md) | or パターンとプロット出力で到達可能な関数の Core 変換 |
+| [ADR 0429](specification/0429-native-bench-budget.md) | Native `@bench` の割り当て回数とコピー量の上限 |
 
 ## 15. 保留事項
 

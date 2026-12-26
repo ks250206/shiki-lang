@@ -26,6 +26,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
 | `shiki lint [PATH] [--fix]` | Stage 2 static lint checks (`SHK-W001`–`W011`, including Phase 17 syntax, `// shiki-allow`, `[lint]` severity) and safe auto-fixes (`--fix` refuses non-exact/synthetic/transformed spans instead of corrupting source) |
 | `shiki doc [PATH] [--format json]` | Stage 2 query-backed Markdown/JSON API documentation (`pub` items, traits, effects, `invariant`/`requires`/`ensures` contracts, re-exports & associated constants) |
+| `shiki show NAME [--impls] [--json]` | Look up a type, function, method or trait and its implementations |
 | `shiki repl` / `shiki lsp` / `shiki mcp` | Interactive REPL, Language Server, and Model Context Protocol server |
 | `shiki notebook FILE [serve \| --html \| --ipynb]` | Reactive notebook execution & export |
 | `shiki prove FILE` / `shiki kernel FILE` / `shiki model JSON` | SMT verification (Z3/cvc5), equality proof kernel, finite-state model checker |
@@ -40,7 +41,71 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | Safely clean build, legacy-generation, and failed-test caches while preserving offline dependencies by default |
 | `shiki policy explain [PATH] [--json\|--format json]` | Non-executing static inspection of required capabilities, call sites, and dependency effects (reports non-literal targets explicitly as `unknown`) |
 | `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasi\|wasm\|wasip2] [--json\|--format json]` | Validate a policy file before execution using target-specific validators (Native / WASI / Interpreter), reporting missing capabilities, target rejections, `unknown` targets, and unused grants |
+| `shiki guide [list\|TOPIC] [--lang en\|ja]` | Read the built-in language guide in English or Japanese |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
+
+## Look up a declaration with `shiki show`
+
+```sh
+shiki show std.linalg.solve
+shiki show std.linalg.Matrix.transpose
+shiki show Array.map
+shiki show dep.api.Widget
+shiki show MyType.method
+shiki show MyType --impls
+shiki show MyTrait --impls --json
+```
+
+The distributed CLI checks the sources through Stage 2 without running `main` or tests. From a package, use a short name, a module path under `src/`, or a direct dependency alias. For example, `dep.Item` names a declaration exported by the dependency's `lib` module. Package lookup is read-only and uses locally available dependencies. Use `std.module.Item` to search a bundled module from any directory. `Array.map` is a lookup shortcut for `Iterator.map`. Write `xs.iter().map(f)` and append `.collect()` to get an array.
+
+The default text includes the declaration, its location and documentation. `--impls` lists checked implementation declarations for a type or trait in the analyzed graph. A private item is inaccessible. A `pub(pkg)` item is visible within the current package. When several declarations match, retry with a qualified name from the diagnostic.
+
+If a short name also matches an inaccessible package declaration, lookup fails and lists only visible candidates. Private standard-library helpers are excluded from short-name searches. For a type alias, `--impls` follows the resolved target. Byte types and their implementations appear under `std.bytes`.
+
+When `Cat.name` matches both an inherent method and a trait method, `main.Cat.name` selects the inherent method. Use `shiki show '<main.Cat as Named>.name'` for the trait method. The names in `qualifiedName` and `error.candidates` preserve type arguments on both the target and the trait, as in `<main.Box[Int] as Tag>.tag` and `<main.X as From[Int]>.from`. Quote the whole name so the shell passes it as one argument.
+
+### JSON schema version 1
+
+`--json` writes one object to stdout. Every response has `schemaVersion: 1`, `query` (the supplied name) and `ok` (boolean).
+
+| Field on success (exit 0) | Meaning |
+| --- | --- |
+| `symbol` | `name`, `qualifiedName`, `kind`, `visibility` (`public` or `package`), `module`, `package` (dependency alias for dependencies), `signature`, `documentation` and `location` |
+| `symbol.location` | `path`, half-open UTF-8 byte offsets `start` and `end`, one-based `line` and Unicode character `column`. Built-ins have a null location. |
+| Signature fields in `symbol` | `typeParameters`, `bounds`, `effects`, `requires` and `ensures` are string arrays. `parameters` contains objects with `name` and `type`. Unnamed built-in arguments have empty names. `returnType`, `receiver` (built-in receiver pattern) and `effectRow` (open row variable) are nullable strings. |
+| `impls` | Empty unless requested. Each entry has `target`, `trait`, `signature`, `typeParameters`, `bounds`, `package`, `module`, `location` and `origin` (`handwritten`, `builtin-derive` or `external-derive`). A derive points to its application. The qualified trait identifies the template's owner. |
+
+On failure, `ok` is false and `error` contains `code`, `message` and a sorted `candidates` array of qualified names (empty unless ambiguous). Lookup errors such as `private`, `unresolved`, `ambiguous`, `invalidTarget` and analysis failures exit 1. Invalid arguments exit 2.
+
+## Offline language guide
+
+`shiki guide` and `shiki guide list` list the topics in this executable. Choose
+`generics`, `traits`, `effects`, `contracts`, `testing` or `performance`. Each
+entry includes a complete example. Save it as `main.shiki` and run the command
+shown below it. No project, repository checkout or network connection is needed.
+Pipes receive plain text.
+
+```sh
+shiki guide list
+shiki guide effects --lang en
+shiki guide --lang ja testing
+```
+
+An explicit `--lang en` or `--lang ja` wins. Otherwise the first nonempty value
+of `SHIKI_LANG`, `LC_ALL`, `LC_MESSAGES`, then `LANG` decides. Locale names such
+as `ja_JP.UTF-8` and `ja-JP` select Japanese. Missing or unsupported locales
+fall back to English. An invalid flag value or unknown topic exits with
+status `2`. The CLI suggests a topic if it finds a close match.
+
+Use `shiki doc` for API documentation, `shiki explain SHK-T001` for a diagnostic
+and `shiki show Array.map` for a symbol.
+
+To update a topic, find its `shiki-guide` comment in both language trees
+under `docs/src/content/docs/` (English under `en/`). Edit the summary in the
+comment, the following paragraph and the first Shiki code block together.
+Cargo embeds these excerpts at build time. Run
+`cargo test --locked -p shiki-cli --test suite cli_guide -- --test-threads=1`
+to check the text and execute the examples in both languages.
 
 ## Function benchmarks and Stage 1 tools
 
@@ -85,6 +150,34 @@ The Stage 2 driver reuses module types and resolved references for `check`, `bui
 - Set `SHIKI_CACHE_TRACE=1` for `hit` and `miss` records on stderr. A graph hit skips individual module lookups.
 - Set `SHIKI_CACHE_DIR` to an absolute directory only you can write. The defaults are `SHIKI_BUILD_CACHE`, then the user cache. Keep the `stage2-v1` subdirectory private because entries can contain source text. Remove it while the compiler is idle to rebuild the cache.
 - `--save-temps` and `--policy` bypass the incremental cache. A normal user capture may still reuse the C runtime. Compilation continues if storage is unavailable. The public `--emit core` and `--emit core-json` formats are unchanged.
+
+#### Reading a cache report
+
+```sh
+shiki check . --cache-report
+shiki test . --filter selected --cache-report=json
+shiki check . --format json --cache-report=json
+shiki run . --target native --cache-report=json
+```
+
+The first command prints a summary to stderr. The second adds one JSON line with a `cacheReport` object (schemaVersion 1) to stderr. Select that line separately from test results and `SHIKI_CACHE_TRACE=1` lines. With `--format json`, either report flag writes the object wrapped in `cacheReport` to `.shiki/cache-report.json` in the working directory instead. This keeps diagnostic and test JSON intact. The file is replaced atomically on success. A failed write can leave a previous report in place. For automation, use a fresh writable directory for each run or remove the old file first. Reporting is best effort and leaves stdout and the exit status alone.
+
+Use the flag for one Stage 2 check, test or run. Host-only routes such as Stage 0, `--watch`, `--all` and workspace batches (including `--workspace`, `-p` and `--package`) reject it.
+
+Read `import`, `graph` and `module` in order. The additional `adapted` stage counts module lookups across passes that rewrite arguments and trait object conversions. Its counters stay at zero when checking finds no rewrite is needed. Each counts `hit`, `miss`, `not_queried` and `restore_failed` separately. A `store_skipped` counts a write decision and can accompany a miss. Look under `reasons` for counts by outcome and cause.
+
+- A warm check can show `graph.hit = 1` and `module.reasons.not_queried.graph_hit = 60`. All 60 module lookups and body checks were skipped. In this case, `adapted.reasons.not_queried.graph_hit = 1` counts one bypass of the entire rewrite stage. The graph entry does not record how many modules would have been rewritten. A graph hit marked `host_replay` still needs checking to reconstruct host translations. Tests skip the graph (`test`), consult module tables and execute the selection. Interpreter and JIT runs skip the executable graph (`in_process`) and consult module tables.
+- An absent key has cause `unknown`. A body edit may miss one table and a declaration edit may miss many, but the current key alone cannot explain why a previous entry is absent. The legacy trace records raw reads, so its counts can differ.
+- A restore can fail because the path is not a regular file (`not_file`), the read failed (`read_failed`), the entry is truncated (`truncated`), the checksum differs (`checksum`), or the payload is empty (`empty`), invalid UTF-8 (`invalid_utf8`) or incompatible (`schema`).
+- If one table fails to decode (`decode`), that module is checked again. Valid tables remain reusable. A successful check can replace the broken entry.
+- `full_check` counts fallbacks, including `no_cache`, `policy`, `cache_unavailable`, mismatched module counts or paths (`module_count`, `module_path`), and `prelude_retry`. A key generation failure identifies the key as `source_key`, `graph_key`, `interface_key`, `context_key` or `module_key`. The last three trigger a full check. `implicit_imports` bypasses import lookup. `not_reached` means the driver never reached that stage.
+- If package-wide move checking fails before module lookup, `not_queried.check_failed` counts the skipped lookups. `store_skipped.check_failed` counts uncached modules that could not be saved after type checking failed, and the graph if a check would have saved it. Tests never store a graph.
+- A module with a method body dependency (`reread`) or pending warnings (`warnings`) is checked again. An unencodable declaration reference gives `declaration_reference`. A failed write gives `write_failed`.
+- A public edit invalidates transitive importers. Changes affecting global lookup, including entry file declarations, trait implementations and macro or derive helpers, can invalidate the whole graph. A change to move checking’s `strict` flag, even from using `MustConsume` in a function body, also invalidates all modules. The compiler checks `@no_alloc` and `local` against the merged tables on every inference pass.
+
+`timings_us` gives wall-clock microseconds for source loading and traversal (`load`), import discovery on reparse (`parse`), module loading and name resolution (`resolve`, including parsing inside the resolver), inference and adaptation (`typecheck`), cache reads and decoding (`restore`), and host key generation (`key`, including compiler identity). `total` includes other work such as writes, linking and running tests. A zero can mean a skipped phase or less than one microsecond.
+
+To reproduce the comparison, run `python3 scripts/bench_incremental.py PATH_TO_STAGE2 --report-modules 60` from the repository root. It includes a synthetic directory root and one module with a default argument call. Use `--mixed-modules 64` to include native execution, generic kernels, default arguments, trait conversions and derives.
 
 ### Cache Management (`shiki cache`)
 

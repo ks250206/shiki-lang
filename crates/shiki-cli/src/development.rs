@@ -20,6 +20,7 @@ struct Options {
     steps: Option<usize>,
     iterations: Option<usize>,
     arrays: bool,
+    check_budget: bool,
     targets: Option<String>,
     warmup: Option<usize>,
     baseline: Option<String>,
@@ -49,6 +50,7 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
                     _ => return None,
                 });
             }
+            "--check-budget" if cmd == "bench" && !o.check_budget => o.check_budget = true,
             "--filter" if cmd == "bench" && o.filter.is_none() => o.filter = Some(args.next()?),
             "--target" if cmd == "bench" && o.targets.is_none() => {
                 let targets = args.next()?;
@@ -159,6 +161,20 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
             .map(PathBuf::from);
     }
     opts.pkg_opts.json = opts.json;
+    // Unannotated Native cases retain their ordinary seed timing path.
+    // Stage A routes @budget itself to the self-hosted compiler (ADR 0429).
+    if opts.check_budget && (opts.arrays || opts.targets.as_deref() != Some("native")) {
+        return report(
+            "bench",
+            "",
+            Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "--check-budget requires --target native and an @bench suite",
+            ),
+            opts.json,
+        );
+    }
     if let Some(path) = &opts.policy {
         if opts.targets.as_deref() != Some("wasip2")
             && (opts.targets.as_deref() != Some("wasm") || crate::frontend::primary() != "stage2")
@@ -2395,6 +2411,7 @@ fn verify_stage2_proofs(
 
 #[cfg(not(target_family = "wasm"))]
 struct CanonicalStdSurface {
+    spans: std::collections::HashMap<String, Span>,
     types: std::collections::HashMap<String, (&'static str, String, String)>,
     constants: std::collections::HashMap<String, (String, String)>,
     functions: std::collections::HashMap<String, (String, String)>,
@@ -2411,6 +2428,7 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
     let p = shiki_syntax::parse(src).ok()?;
     let tokens = shiki_syntax::lex(src).unwrap_or_default();
     let ranges = line_ranges(src);
+    let mut spans = std::collections::HashMap::new();
     let mut types_map = std::collections::HashMap::new();
     let mut consts_map = std::collections::HashMap::new();
     let mut funcs_map = std::collections::HashMap::new();
@@ -2459,12 +2477,14 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
             declaration_with(src, &tokens, s.name.span).to_owned()
         };
         let comments = doc_comment_with(src, &ranges, s.name.span);
+        spans.insert(s.name.text.clone(), s.name.span);
         types_map.insert(s.name.text.clone(), ("struct", sig, comments));
     }
     for e in &p.enums {
         if !e.name.public || e.name.span.is_synthetic() {
             continue;
         }
+        spans.insert(e.name.text.clone(), e.name.span);
         types_map.insert(
             e.name.text.clone(),
             (
@@ -2478,6 +2498,7 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
         if !t.name.public || t.name.span.is_synthetic() {
             continue;
         }
+        spans.insert(t.name.text.clone(), t.name.span);
         types_map.insert(
             t.name.text.clone(),
             (
@@ -2491,6 +2512,7 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
         if !a.name.public || a.name.span.is_synthetic() {
             continue;
         }
+        spans.insert(a.name.text.clone(), a.name.span);
         types_map.insert(
             a.name.text.clone(),
             (
@@ -2572,6 +2594,7 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
                 if f.asynchronous { "async " } else { "" },
                 body.trim_end()
             );
+            spans.insert(name.clone(), f.name.span);
             funcs_map.insert(name, (sig, comments));
         }
     }
@@ -2583,11 +2606,29 @@ fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
         }
     }
     Some(CanonicalStdSurface {
+        spans,
         types: types_map,
         constants: consts_map,
         functions: funcs_map,
         reexports: reexports_set,
     })
+}
+
+/// Map a checked provider declaration back to the same public surface as doc.
+pub(super) fn canonical_std_item(
+    src: &str,
+    name: &str,
+    callable: bool,
+) -> Option<(Span, String, String)> {
+    let mut api = canonical_std_surface(src)?;
+    let span = api.spans.remove(name)?;
+    let (signature, documentation) = if callable {
+        api.functions.remove(name)?
+    } else {
+        let (_, sig, doc) = api.types.remove(name)?;
+        (sig, doc)
+    };
+    Some((span, signature, documentation))
 }
 
 /// Merge `Bytes` and `ByteBuf` structs and their public methods from hidden

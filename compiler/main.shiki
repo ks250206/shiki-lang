@@ -43,6 +43,7 @@ module main
 
 import lsp
 import cli
+import incremental
 import hir
 import lexer
 import origin
@@ -100,7 +101,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     None => "lex",
   }
   if ["help", "--help", "-h"].contains(stage) || ["-h", "--help"].contains(args.get(1).unwrap_or("")) {
-    println("Usage: shiki <check|build|run|test|bench|fmt|lsp|prove> FILE_OR_PACKAGE\n  --target interpreter|native|jit|js|wasm-gc|wasm|wasip2|wit|component|browser|gpu  --webgpu  -o FILE  --locked  --no-cache  --no-dbg\n  --format json|text  --policy FILE  --timeout-ms N  --filter NAME")
+    println("Usage: shiki <check|build|run|test|bench|fmt|lsp|prove> FILE_OR_PACKAGE\n  shiki show NAME [--impls] [--json] (distribution CLI)\n  --target interpreter|native|jit|js|wasm-gc|wasm|wasip2|wit|component|browser|gpu  --webgpu  -o FILE  --locked  --no-cache  --no-dbg\n  --format json|text  --policy FILE  --timeout-ms N  --filter NAME\n  check, test and run: --cache-report[=json]")
     return Ok(())
   }
   if stage == "--version" || stage == "-V" {
@@ -139,7 +140,11 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Process
     return await lsp.serve()
   }
   if stage == "science" || stage == "prove" || stage == "test" || stage == "bench" || stage == "build" || stage == "run" || ((stage == "check" || stage == "fmt") && (args.len() > 1 || (stage == "check" && await Fs.exists("shiki.toml")?))) {
-    match await cli.command(args) {
+    let result = await cli.command(args)
+    if args.get(1) == Some("--cache-report") && (stage == "check" || stage == "test" || stage == "run") {
+      let _ = await incremental.request(["report", "finish"])
+    }
+    match result {
       Ok(()) => return Ok(()),
       Err(message) => {
         await Cli.stderr(cli.error_text(args, message) + "\n")?

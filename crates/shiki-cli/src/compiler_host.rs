@@ -959,6 +959,13 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                 .with(|slot| slot.borrow().clone())
                 .unwrap_or_else(|| std::env::args().skip(1).collect());
             crate::incremental::options(&mut args);
+            if matches!(
+                args.first().map(String::as_str),
+                Some("check" | "test" | "run")
+            ) && crate::incremental::report::enabled()
+            {
+                args.insert(1, "--cache-report".into());
+            }
             args
         }
         "Fs.read_text" if arg(0)? == "\0host-backend" && STAGE2_NO_HANDOFF.get() => {
@@ -1040,8 +1047,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         // Every target of Stage 2 takes the provider form of std.text. Its
         // checker does not know the host operations of the other form, and
         // a program that does not normalize reaches neither (ADR 0385).
-        "Fs.read_text" if arg(0)? == "\0std:std.text" => {
-            vec![provider_source("std.text").unwrap().into()]
+        // The TIFF arm of plot export similarly needs the portable
+        // SciFormat facade even when the requested format is PNG.
+        "Fs.read_text" if matches!(arg(0)?, "\0std:std.text" | "\0std:std.tiff") => {
+            vec![provider_source(&arg(0)?[5..]).unwrap().into()]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0wasm:") => {
             vec![wasm_source(&arg(0)?[6..], false).unwrap_or_default().into()]
@@ -1165,6 +1174,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             vec![]
         }
         "Cli.exit" => {
+            crate::incremental::report::finish();
             let code: i32 = arg(0)?.parse().unwrap_or(1);
             if code != 0 && code != 2 {
                 cleanup_stage2_stale_wasm();
@@ -2008,14 +2018,71 @@ pub fn user_core(request: &str) -> io::Result<Result<UserCore, shiki_syntax::Dia
     })
 }
 
+/// Send a resolved package through the same ABI checks, operation policy,
+/// verification and runtime staging as a direct Stage 2 user build.
+pub fn emit_user_package(
+    dir: &Path,
+    request: &str,
+    policy: &str,
+    sources: &[(String, String)],
+) -> shiki_syntax::Fallible<()> {
+    let input = decode_user(request).map_err(|e| package_failure(e, Default::default()))?;
+    emit_user_input(dir, input, policy, sources)
+}
+
+// Match compiler/link.shiki's failure and code_of. In particular a
+// verifier error must never be eligible for an unsupported-code retry.
+fn package_failure(
+    (status, message): crate::Failure,
+    span: shiki_syntax::Span,
+) -> shiki_syntax::Diagnostic {
+    let code = match status {
+        crate::INVALID => crate::ir::INTERNAL,
+        1 | 3 => "SHK-B001",
+        _ => "SHK-B002",
+    };
+    shiki_syntax::Diagnostic::new(code, span, message)
+}
+
+fn emit_user_input(
+    dir: &Path,
+    input: crate::Input,
+    policy: &str,
+    sources: &[(String, String)],
+) -> shiki_syntax::Fallible<()> {
+    use shiki_syntax::Span;
+    // Facade substitution and implicit imports change the Core file order.
+    let files: Vec<_> = input
+        .sources
+        .iter()
+        .map(|source| sources.iter().position(|s| s == source))
+        .collect();
+    let mut span = Span::default();
+    crate::emit_input_at(dir, input, policy, |at| {
+        if let Some(&Some(file)) = files.get(at.file) {
+            span = Span { file, ..at };
+        }
+    })
+    .map_err(|e| package_failure(e, span))
+}
+
 fn user_input(request: &str) -> io::Result<crate::Input> {
-    let input = crate::core_bin::decode(request.as_bytes()).map_err(io::Error::other)?;
+    decode_user(request).map_err(|(_, message)| io::Error::other(message))
+}
+
+fn decode_user(request: &str) -> Result<crate::Input, crate::Failure> {
+    let input = crate::core_bin::decode(request.as_bytes()).map_err(|e| (1, e.to_string()))?;
     if !shiki_rt::check_abi(input.abi)
         || input.host_abi.is_some()
         || !matches!(input.profile, crate::Profile::User)
-        || input.sources.len() != input.core.source_file_count
     {
-        return Err(io::Error::other("invalid Core request"));
+        return Err((4, "invalid Core request".into()));
+    }
+    if input.sources.len() != input.core.source_file_count {
+        return Err((
+            crate::INVALID,
+            "sources length differs from source_file_count".into(),
+        ));
     }
     Ok(input)
 }
@@ -2245,7 +2312,14 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                     }
                     return Err(io::Error::new(io::ErrorKind::InvalidData, e));
                 }
-                let linked = crate::provider_link::link(bytes, crate::provider_link::reactor)?;
+                let domain = if providers {
+                    crate::provider_link::select_domain(&bytes)?
+                } else {
+                    None
+                };
+                let linked = crate::provider_link::link(bytes, || {
+                    crate::provider_link::reactor_for(domain)
+                })?;
                 if providers {
                     route::note("provider_linked", by, serde_json::json!({}));
                 }
@@ -2543,6 +2617,40 @@ pub fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
 mod tests {
     use shiki_syntax::{EffectRow, Function, Name, Prototype, Type, TypeParam};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn package_verifier_failure_preserves_code_and_source_location() {
+        use crate::ir;
+        let source = "fn main() { () }";
+        let ast = shiki_syntax::parse(source).unwrap();
+        let checked = shiki_interpreter::check(&ast).unwrap();
+        let mut core = ir::lower_checked_to_core(&checked).unwrap();
+        core.functions[0].signature.result = ir::IrTy::Bool;
+        let expected = ir::internal(&ir::verify(&core).err().unwrap());
+        let sources = [
+            ("other.shiki".into(), String::new()),
+            ("main.shiki".into(), source.into()),
+        ];
+        let input = crate::Input {
+            abi: shiki_rt::SHIKI_RT_ABI_VERSION,
+            profile: crate::Profile::User,
+            host_abi: None,
+            _optimization: Default::default(),
+            sources: vec![sources[1].clone()],
+            core,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let error = super::emit_user_input(dir.path(), input, "", &sources).unwrap_err();
+        assert_eq!(error.code, "SHK-B006");
+        assert_eq!(
+            error.span,
+            shiki_syntax::Span {
+                file: 1,
+                ..expected.span
+            }
+        );
+        assert!(!dir.path().join("program.o").exists());
+    }
 
     /// The standard modules that Native Core replaces. A module missing here
     /// or without a provider fails the audit instead of being skipped.

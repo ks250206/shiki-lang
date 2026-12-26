@@ -34,10 +34,12 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |
 | `shiki lint file.shiki` / `--fix` | [Stage 2 の意味解析による lint 検査（`SHK-W001`〜`W011`、Phase 17 構文対応）と安全な自動修正](../../guide/development/)。マクロ展開や変換済みスパンは破損防止のため `--fix` を安全に拒否。ディレクトリではすべてのモジュールを検査 |
 | `shiki doc file.shiki` | Stage 2 問い合わせ API により `pub` な関数・型・トレイト・エフェクト・定数・再公開と契約（`requires` / `ensures` / `invariant`）を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
+| `shiki show NAME [--impls] [--json]` | 型・関数・メソッド・トレイトの宣言や実装元を表示 |
 | `shiki bench file.shiki --iterations 30` | `@bench` 関数ごとに平均・中央値・p95・秒間実行回数を計測。Rust 版では `@bench` がなければ main の実行時間を計測 |
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 5 例を計測](../../guide/profile/) |
 | `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |
 | `shiki fuzz file.shiki --seed 42` | パーサーの復帰と位置情報を検査 |
+| `shiki guide [list\|TOPIC] [--lang en\|ja]` | 内蔵の言語ガイドを日本語または英語で表示 |
 | `shiki explain SHK-T001` | 診断への対処を確認 |
 | `shiki update --registry store` | `lock` と同じ規則で依存関係を更新 |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
@@ -95,6 +97,66 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 
 `run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
 
+## `shiki show` で宣言を調べる
+
+```sh
+shiki show std.linalg.solve
+shiki show std.linalg.Matrix.transpose
+shiki show Array.map
+shiki show dep.api.Widget
+shiki show MyType.method
+shiki show MyType --impls
+shiki show MyTrait --impls --json
+```
+
+配布版 CLI は Stage 2 でソースを型検査し、対象の `main` やテストは実行しません。パッケージ内では短い名前、`src/` 以下のモジュール名、直接依存するパッケージの別名を使えます。例えば `dep.Item` は依存先の `lib` モジュールが公開する項目です。手元の依存関係を読み取り専用で参照します。標準ライブラリの `std.module.Item` はどのディレクトリからでも指定できます。`Array.map` は `Iterator.map` を検索するための略記です。コードでは `xs.iter().map(f)` と書き、配列を得るには `.collect()` を付けます。
+
+通常は宣言、位置、ドキュメントをテキストで表示します。`--impls` を付けると、解析したモジュール群にある型またはトレイトの実装宣言を一覧できます。非公開の項目にはアクセスできません。`pub(pkg)` は現在のパッケージ内で参照できます。複数の候補がある場合は診断に示された修飾名で再検索してください。
+
+短い名前がパッケージ内の非公開の宣言にも一致すると、検索は失敗し、参照できる候補だけを表示します。標準ライブラリの非公開の補助関数は短い名前での検索から除きます。型別名の `--impls` は解決先の型を検索します。バイト型とその実装は `std.bytes` に表示します。
+
+`Cat.name` が型固有のメソッドとトレイトのメソッドの両方に一致する場合、`main.Cat.name` は型固有のメソッドを選びます。トレイトのメソッドは `shiki show '<main.Cat as Named>.name'` のように名前全体を引用符で囲んで指定します。`qualifiedName` と `error.candidates` では、`<main.Box[Int] as Tag>.tag` や `<main.X as From[Int]>.from` のように対象型とトレイトの両方の型引数を保持します。
+
+### JSON スキーマ バージョン 1
+
+`--json` は標準出力にオブジェクトを 1 個出力します。共通のフィールドは `schemaVersion: 1`、`query`（指定名）、`ok`（真偽値）です。
+
+| 成功時（終了コード 0）のフィールド | 意味 |
+| --- | --- |
+| `symbol` | `name`、`qualifiedName`、`kind`、`visibility`（`public` または `package`）、`module`、`package`（依存先の場合は別名）、`signature`、`documentation`、`location` |
+| `symbol.location` | `path`、UTF-8 バイト単位の半開区間 `start`・`end`、1 始まりの行 `line` と Unicode 文字単位の列 `column`。組み込み項目の位置は null です。 |
+| `symbol` のシグネチャ情報 | `typeParameters`、`bounds`、`effects`、`requires`、`ensures` は文字列配列。`parameters` は `name` と `type` の組の配列で、無名の組み込み引数の名前は空文字列です。`returnType`、`receiver`（組み込みのレシーバーパターン）、`effectRow`（開いたエフェクト行の変数）は文字列または null です。 |
+| `impls` | `--impls` 省略時は空配列。各要素は `target`、`trait`、`signature`、`typeParameters`、`bounds`、`package`、`module`、`location`、`origin` を持ちます。`origin` は手書きの `handwritten`、組み込み導出の `builtin-derive`、外部導出の `external-derive` のいずれかです。導出時の位置は適用箇所を指し、トレイトの修飾名からテンプレートの定義元が分かります。 |
+
+失敗時は `ok` が false になり、`error` に `code`、`message`、修飾名をソートした配列 `candidates`（曖昧な場合以外は空）が入ります。`private`、`unresolved`、`ambiguous`、`invalidTarget` や解析の失敗は終了コード 1、引数の誤りは 2 です。
+
+## オフラインの言語ガイド
+
+`shiki guide` と `shiki guide list` は実行ファイルに内蔵したトピックの一覧を表示します。
+`generics`、`traits`、`effects`、`contracts`、`testing`、`performance` から選べます。
+例を `main.shiki` に保存し、その下にあるコマンドで実行できます。
+プロジェクト、リポジトリの取得、ネットワーク接続は不要です。パイプにはプレーンテキストを出力します。
+
+```sh
+shiki guide list
+shiki guide effects --lang ja
+shiki guide --lang en testing
+```
+
+`--lang ja` または `--lang en` を指定すると、その言語を優先します。
+省略時は `SHIKI_LANG`、`LC_ALL`、`LC_MESSAGES`、`LANG` の順で最初の空でない値を使います。
+`ja_JP.UTF-8` や `ja-JP` などは日本語、未設定や未対応の言語は英語になります。
+`--lang` の値が不正な場合や未知のトピックでは終了コード `2` を返し、綴りの近いトピックがあれば候補を示します。
+
+API 文書には `shiki doc`、診断の説明には `shiki explain SHK-T001` を使います。
+`shiki show Array.map` で個別のシンボルを調べられます。
+
+トピックを更新するには、`docs/src/content/docs/` 以下の日本語版と `en/` 以下の英語版で
+`shiki-guide` コメントを探し、コメント内の要約、直後の説明段落、最初の Shiki コードブロックを一緒に編集します。
+Cargo がビルド時に該当箇所を組み込みます。
+`cargo test --locked -p shiki-cli --test suite cli_guide -- --test-threads=1`
+で両言語の表示内容を照合し、例を実行できます。
+
 ## 関数の計測と Stage 1 の開発ツール
 
 引数なしで Unit を返す関数に `@bench` を付けます。`--filter TEXT` は修飾名の部分一致です。入力と結果を `bench.black_box` に通して、定数畳み込みや未使用の計算の削除を抑えます。
@@ -138,6 +200,34 @@ Stage 2 の `check`、`build`、`run`、`test` と自己ホスト版 LSP は、�
 - `SHIKI_CACHE_TRACE=1` で再利用した項目（`hit`）と再計算した項目（`miss`）を標準エラーに出します。全体が一致するとモジュール別の照会は省略します。
 - `SHIKI_CACHE_DIR` に自分だけが書き込めるディレクトリの絶対パスを指定します。未指定時は `SHIKI_BUILD_CACHE`、次に利用者のキャッシュを使います。`stage2-v1` 以下にはソース本文も含まれるため、共有・公開しないでください。コンパイラ停止中にこのサブディレクトリを削除すると再生成できます。
 - `--save-temps` と `--policy` はインクリメンタルキャッシュを使いません。通常の利用者ビルドでは保存時も C ランタイムを再利用できます。保存先を利用できない場合もコンパイルを続けます。`--emit core` と `--emit core-json` は従来の出力形式です。
+
+#### キャッシュレポートの読み方
+
+```sh
+shiki check . --cache-report
+shiki test . --filter selected --cache-report=json
+shiki check . --format json --cache-report=json
+shiki run . --target native --cache-report=json
+```
+
+1 行目は集計を標準エラーに表示します。2 行目は標準エラーに `cacheReport` オブジェクト（schemaVersion 1）を含む JSON を 1 行追加します。テスト結果や `SHIKI_CACHE_TRACE=1` の行とは分けて読み取ってください。3 行目のように `--format json` を併用すると、どちらのフラグでも診断やテストの JSON を保つため、同じ JSON を作業ディレクトリの `.shiki/cache-report.json` に書き出します。書き込みに成功するとファイルを一括で置き換えます。失敗すると前回のレポートが残ることがあります。自動処理では実行ごとに書き込み可能な新しいディレクトリを使うか、実行前に古いファイルを削除してください。レポートの出力に失敗しても標準出力や終了コードは変わりません。
+
+このフラグは Stage 2 で 1 回の検査、テスト、または実行を行う場合に使えます。Stage 0、`--watch`、`--all`、ワークスペースの一括処理（`--workspace`、`-p`、`--package` を含む）など、ホストだけで処理する場合は指定できません。
+
+`import`（インポート）、`graph`（グラフ全体）、`module`（モジュール別の型検査）の順に確認します。`adapted` は引数や型変換の書き換え後のモジュール照会を合算し、検査の結果、書き換えが不要なら各件数が 0 になります。各段階で `hit`（ヒット）、`miss`（ミス）、`not_queried`（未照会）、`restore_failed`（復元失敗）を別々に数えます。`store_skipped`（保存見送り）は書き込み時の集計なので、同じ項目がミスにも数えられます。`reasons` に結果ごとの理由と件数が入ります。
+
+- 再実行で `graph.hit = 1`、`module.reasons.not_queried.graph_hit = 60` なら、60 モジュール分の照会と関数本体の型検査を省略しています。このとき、書き換えが必要なモジュール数はグラフの記録から分からないため、書き換え処理全体の省略を `adapted.reasons.not_queried.graph_hit = 1` と数えます。`host_replay` の場合はホスト向けの変換を再現するため、ヒット後も検査します。テストではグラフを照会せず（`test`）、モジュールの表を照会し、選択したテストを実行します。インタープリターと JIT による実行では実行ファイルのグラフを照会せず（`in_process`）、モジュールの表を使います。
+- キーが見つからない理由は `unknown`（不明）です。関数本体の変更で 1 件、公開宣言の変更で多数のミスが出ることがありますが、現在のキーだけでは失効の原因を断定できません。従来のトレースは読み出し時点の結果なので、件数が異なる場合があります。
+- 復元失敗には、通常ファイル以外（`not_file`）、読み出し失敗（`read_failed`）、ファイルの切り詰め（`truncated`）、検査値の不一致（`checksum`）、空のデータ（`empty`）、不正な UTF-8（`invalid_utf8`）、スキーマの不一致（`schema`）があります。
+- 復号に失敗した表（`decode`）だけを再検査し、成功すれば置き換えます。他の有効な表は再利用します。
+- `full_check` は全体検査に切り替えた回数です。`no_cache`、`policy`、`cache_unavailable`、モジュール数やパスの不一致（`module_count`、`module_path`）、プレリュード追加後の再検査（`prelude_retry`）などを記録します。キー生成失敗は `source_key`、`graph_key`、`interface_key`、`context_key`、`module_key` で区別し、後ろの 3 つは全体検査に切り替えます。`implicit_imports` は暗黙のインポートによる照会の省略、`not_reached` はその段階に到達しなかったことを表します。
+- モジュール照会前にパッケージ全体の所有権検査が失敗すると、`not_queried.check_failed` に省略した照会の件数を記録します。`store_skipped.check_failed` は型検査の失敗によって保存できなかった未キャッシュのモジュールと、検査成功時に保存する予定だったグラフを数えます。テストではグラフを保存しません。
+- メソッド本体への依存（`reread`）や警告（`warnings`）が残るモジュールは保存しません。宣言への参照を符号化できない場合は `declaration_reference`、書き込み失敗は `write_failed` です。
+- 公開宣言が変わると推移的な依存元も再検査します。エントリーファイルの宣言、トレイト実装、マクロや derive のヘルパーなど、大域的な検索に影響する変更は全体に波及する場合があります。関数本体での `MustConsume` の使用などで所有権検査の `strict` が変わった場合も、すべてのモジュールを再検査します。`@no_alloc` と `local` は復元した表と新しい表を結合して検査します。
+
+`timings_us` は実時間（マイクロ秒）です。`load` はソースの読み込みと探索、`parse` はインポートの再解析、`resolve` はモジュールの読み込みと名前解決（その内部の構文解析を含む）、`typecheck` は型推論と変換、`restore` はキャッシュの読み出しと復号、`key` はホストでのキー生成（コンパイラの識別を含む）です。`total` には保存、リンク、テスト実行なども含みます。0 は省略または 1 マイクロ秒未満を表します。
+
+リポジトリのルートで `python3 scripts/bench_incremental.py PATH_TO_STAGE2 --report-modules 60` を実行すると、ディレクトリ用に合成したルートと、既定引数を使って呼び出すモジュール 1 件を含む構成で比較できます。`--mixed-modules 64` を使うと、総称関数、既定引数、型変換、derive を含むパッケージでネイティブ実行も計測します。
 
 ### キャッシュ管理（`shiki cache`）
 

@@ -55,14 +55,26 @@ pub async fn respond(item: Incoming, reply: http.Response) -> Result[Unit, Strin
   await Http.respond(item.exchange, reply.status, reply.headers, reply.body)
 }
 
+// These handlers receive only a Request. Keep Http.accept's queue and
+// policy checks, but leave the peer on the exchange (ADR 0423).
+async fn accept_request(server: HttpServer) -> Result[Option[(HttpExchange, http.Request)], String] effects { Async, Network } {
+  match await Http.accept(server)? {
+    None => Ok(None),
+    Some(parts) => {
+      let (exchange, method, path, headers, body) = parts
+      Ok(Some((exchange, http.Request { method: method, path: path, headers: headers, body: body })))
+    },
+  }
+}
+
 // Send a reply. If it cannot be sent as written (an invalid status, header or
 // body), answer 500 instead when the client is still waiting. Return the
 // failure so the server can report it without stopping.
-async fn deliver(item: Incoming, reply: http.Response) -> Option[String] effects { Async, Network } {
-  match await respond(item, reply) {
+async fn deliver(exchange: HttpExchange, reply: http.Response) -> Option[String] effects { Async, Network } {
+  match await Http.respond(exchange, reply.status, reply.headers, reply.body) {
     Ok(()) => None,
     Err(message) => {
-      let fallback = await respond(item, http.StatusInternalServerError.empty())
+      let fallback = await Http.respond(exchange, 500, [], [])
       Some(message)
     },
   }
@@ -79,10 +91,11 @@ pub async fn serve(server: HttpServer, handle: fn(http.Request) -> http.Response
   let mut left = count
   let mut first: Option[String] = None
   while count == 0 || left > 0 {
-    let incoming = await accept(server)?
+    let incoming = await accept_request(server)?
     match incoming {
-      Some(item) => {
-        let failure = await deliver(item, handle(item.request))
+      Some(pair) => {
+        let (exchange, req) = pair
+        let failure = await deliver(exchange, handle(req))
         if first.is_none() { first = failure }
         if left > 0 { left -= 1 }
       },
@@ -102,13 +115,14 @@ pub async fn serve_async(server: HttpServer, handle: async fn(http.Request) -> R
   let mut left = count
   let mut first: Option[String] = None
   while count == 0 || left > 0 {
-    let incoming = await accept(server)?
+    let incoming = await accept_request(server)?
     match incoming {
-      Some(item) => {
-        let failure = match await handle(item.request) {
-          Ok(reply) => await deliver(item, reply),
+      Some(pair) => {
+        let (exchange, req) = pair
+        let failure = match await handle(req) {
+          Ok(reply) => await deliver(exchange, reply),
           Err(message) => {
-            let sent = await respond(item, http.StatusInternalServerError.empty())
+            let sent = await Http.respond(exchange, 500, [], [])
             Some(message)
           },
         }
@@ -250,12 +264,13 @@ async fn lane(server: HttpServer, handle: async fn(http.Request) -> Result[http.
     }
     let mut served = false
     while !served {
-      match await accept(server) {
-        Ok(Some(item)) => {
-          let failure = match await handle(item.request) {
-            Ok(reply) => await deliver(item, reply),
+      match await accept_request(server) {
+        Ok(Some(pair)) => {
+          let (exchange, req) = pair
+          let failure = match await handle(req) {
+            Ok(reply) => await deliver(exchange, reply),
             Err(message) => {
-              let sent = await respond(item, http.StatusInternalServerError.empty())
+              let sent = await Http.respond(exchange, 500, [], [])
               Some(message)
             },
           }

@@ -223,3 +223,36 @@ copied per range. With `SHIKI_NATIVE_COUNTS=1`, each split call reports
 `parallel_workers=N` and `parallel_input=window input_allocs=0 input_bytes=0`
 (or `copy` with the copied allocations and bytes) on stderr
 ([ADR 0327](https://github.com/ks250206/shiki-lang/blob/main/specification/0327-deterministic-data-parallel-array-operations.md)).
+
+## Writing a bidirectional codec in a package
+
+Use Stage 2. Define a public trait and its template together in the library. Supply ordinary implementations for leaf and container types. The [mini-CBOR library](https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-cli/tests/derive_cbor/lib.shiki) uses `Int`, `Option[A]` and `Array[A]`. Its [consumer](https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-cli/tests/derive_cbor/main.shiki) only needs the trait and the generic entry points.
+
+```text
+import wire.{CborCodec, encode, decode}
+
+@derive(CborCodec)
+struct User { @attr(CborCodec, rename = "id") number: Int }
+```
+
+Declare each key and its literal default in the template header. Fields and variants have separate declarations, so the same key can have different defaults.
+
+```text
+pub derive CborCodec for T: CborCodec attributes(field rename: String = "", variant rename: String = "") {
+  // Implement the trait's pure methods here.
+}
+```
+
+In the encoder, iterate over `T.fields` and pass `f.get(self)` to a generic helper. The example uses `key(f.name, f.attr.rename)` to fall back to the field name when the override is empty. To decode a map called `fields`, build the record in declaration order.
+
+```text
+Ok(construct(comptime for f in T.fields {
+  read[f.Type](fields, key(f.name, f.attr.rename))?
+}))
+```
+
+`f.Type` supplies the declared type, including any type arguments. Lowercase `f.type` gives its source spelling. The helper `read[A: CborCodec]` looks up the key and calls the decoder for `A`. The ordinary `?` operator propagates missing keys and invalid payloads.
+
+For a template covering both shapes, use `by_shape(struct_expression, enum_expression)`. Only the selected expression expands. Encode an enum with `match_variants(self, comptime for v in T.variants { ... })`. Inside each arm, iterate over `v.fields` and encode `f.value`. Use `v.name` or `v.attr.rename` as the tag. To decode, loop over `T.variants`, compare the input tag and return `Ok(construct(comptime for f in v.fields { ... }))` on a match. Unit variants supply no fields. Positional keys start at `"0"`. Named payloads preserve their field names. Return an error if no tag matches.
+
+Keys accept `String`, `Int` and `Bool` literals. Attach them to named fields or variants using the same trait spelling as in `@derive`. The compiler checks placement, type and uniqueness. Keep validation in `try_from` for refined types. The example rejects duplicate field keys and variant tags after renaming, including collisions with unchanged names. It limits integers, ASCII key lengths and container sizes to 0–23. It encodes `None` as null, so nested options cannot distinguish `Some(None)` from `None`. These choices belong to the library. Standard derives and `@serde` remain independent.

@@ -1521,6 +1521,21 @@ fn destructure(cx: Context, initial: State, id: Int, ty: Ty, value: Int) -> Resu
     let s = State { locals: initial.locals.push(Binding { key, ty, value, mutable: false }), ..initial }
     return Ok(owners.adopt(cx.p, s, s.locals.len() - 1, n.text, at))
   }
+  if pat == ast.Pattern.Or && !owners.holds(cx.p, ty) {
+    // The checker proved the alternatives exhaustive. The continuation
+    // of this binding is the shared body of one unguarded decision row.
+    let arm = ast.Arm { pattern: id, guard: None, body: id, implicit: false, let_else: false }
+    let col = ir.Definition { id: value, ty, span: at }
+    let row = Row { arm: 0, tests: [(id, col)], bindings: [] }
+    let tree = Tree { ruled: Map.new(), domains: Map.new(), carried: [], arms: [arm], bodies: Map.new(), least: Map.new(), nodes: 0, at }
+    let (end, result) = decision(cx, initial, tree, [row])?
+    let block = match result.bodies.get(0) { Some(b) => b, None => return Err(hir.reject(at, "binding")) }
+    let mut locals = initial.locals
+    for d in end.blocks[block].params {
+      locals = locals.push(Binding { key: hir.key(d.span), value: d.id, mutable: false, ty: d.ty })
+    }
+    return Ok(State { current: block, locals, ..end })
+  }
   // `borrows` has refused this. A part of an owner owns nothing.
   if owners.resource(cx.p, ty) >= 0 {
     return Err(hir.reject(at, "pattern that takes a resource apart"))

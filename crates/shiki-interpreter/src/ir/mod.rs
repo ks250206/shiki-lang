@@ -23,6 +23,8 @@ mod run;
 pub mod seq;
 mod verify;
 pub use dump::{CORE_DUMP_HEADER, dump_core, ty as dump_ty};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use lower::lower_tests;
 pub use lower::{
     CONSOLE, Extensions, lower_checked_to_core, lower_checked_to_core_with, lower_to_core,
     lower_to_hir, lower_to_hir_with, lower_to_hir_with_traits,
@@ -148,6 +150,13 @@ impl Program<core::Function> {
             .flat_map(|b| &b.instructions)
             .filter(|i| facades.contains(&i.result.span.file))
             .filter_map(|i| match &i.op {
+                // "pattern" is also an SVG element. Only std.regex
+                // supplies this domain to the wire protocol.
+                core::Op::Text(domain) if domain == "pattern" => self
+                    .modules
+                    .iter()
+                    .any(|m| m.name == "std.regex" && m.span.file == i.result.span.file)
+                    .then_some(domain.as_str()),
                 core::Op::Text(domain) => Some(domain.as_str()),
                 _ => None,
             })

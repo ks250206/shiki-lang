@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 from ci_scope import ALL_JOBS, classify, docs_only, examples_changed, format_outputs
 
@@ -207,6 +208,25 @@ class Scope(unittest.TestCase):
             flags = classify("pull_request", [b"README.md", path])
             self.assertFalse(flags["docs_only"], path)
             self.assertEqual(_enabled(flags), set(ALL_JOBS), path)
+
+    def test_cli_guide_edits_require_rust_even_without_example_changes(self):
+        example = "```shiki\nfn main() {}\n```\n"
+        marker = "<!-- shiki-guide contracts: 契約 -->\n"
+        for path, old, new in [
+            (b"docs/src/content/docs/en/guide/tools.md", example, example.replace("{}", "{ () }")),
+            (b"docs/src/content/docs/guide/contracts.md", marker + example, example + marker),
+        ]:
+            self.assertFalse(examples_changed(path, old, new), path)
+            flags = classify("pull_request", [path])
+            self.assertFalse(flags["docs_only"], path)
+            self.assertTrue(flags["rust"] and flags["guide"], path)
+
+    def test_all_marked_cli_guide_pages_require_rust(self):
+        root = Path(__file__).resolve().parents[1]
+        for page in (root / "docs/src/content/docs").rglob("*.md"):
+            if b"<!-- shiki-guide " in page.read_bytes():
+                path = page.relative_to(root).as_posix().encode()
+                self.assertTrue(classify("pull_request", [path])["rust"], path)
 
     def test_changed_examples_need_stage2(self):
         page = b"docs/src/content/docs/guide/loops.md"

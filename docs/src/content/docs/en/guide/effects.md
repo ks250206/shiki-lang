@@ -20,7 +20,9 @@ Every Shiki function is **pure by default**. Any operation that touches the outs
 
 ## Polymorphic Effects
 
-Row variables (`effects { | e }`) propagate callback effects to the caller while keeping pure callbacks pure:
+<!-- shiki-guide effects: Propagate the effects of a callback -->
+
+A row variable (`effects { | e }`) gives `twice` the effects of its callback. Adding one is pure, so only `main` needs `Console` to print the result.
 
 ```shiki
 fn twice[T](f: fn(T) -> T effects { | e }, x: T) -> T effects { | e } {

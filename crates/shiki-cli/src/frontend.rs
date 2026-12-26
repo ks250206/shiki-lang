@@ -308,6 +308,8 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
             } else {
                 cmd.env_remove("SHIKI_STAGE2_REGISTRY");
             }
+            let mut args = args;
+            shiki_compiler::incremental::report::forward(&mut args);
             let status = cmd
                 .args(args)
                 .env_remove("SHIKI_STAGE2_BIN")
@@ -566,6 +568,9 @@ pub fn normalize(args: &mut Vec<String>) {
     }
     let mut i = 1;
     while i < args.len() && args[i] != "--" {
+        if args[0] == "bench" && args[i] == "--json" {
+            args[i] = "--format=json".into();
+        }
         if let Some((flag, value)) = args[i].split_once('=')
             && flag.starts_with("--")
             && takes_value(flag)
@@ -1109,6 +1114,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             ""
         };
         match flag.as_str() {
+            "--check-budget" if cmd == "bench" => (),
             "--policy" => policy = true,
             "--wit" => wit += 1,
             "--world" => world += 1,
@@ -1162,6 +1168,12 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     if wit + world > 0 && !(cmd == "build" && target == Some("component") && wit == 1 && world <= 1)
     {
         return None;
+    }
+    if cmd == "bench"
+        && flags.iter().any(|s| s == "--check-budget")
+        && target.is_some_and(|t| t != "native")
+    {
+        return Some((args.to_vec(), false));
     }
     if cmd == "bench" && matches!(target, Some("cpu" | "gpu" | "cpu,gpu" | "gpu,cpu")) && !policy {
         return Some((args.to_vec(), false));
@@ -1347,7 +1359,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             check.insert(3, "--for-host-meta".into());
             check.insert(4, format!("{cmd}:{eff_target}"));
         }
-    } else if cmd != "check" && package {
+    } else if cmd != "check" && (package || cmd == "bench") {
         let eff_target = target.unwrap_or(if cmd == "run" { "interpreter" } else { "wasm" });
         check.insert(1, "--for-host-meta".into());
         check.insert(2, format!("{cmd}:{eff_target}"));

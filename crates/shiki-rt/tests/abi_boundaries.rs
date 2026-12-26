@@ -172,6 +172,41 @@ fn native_counts_and_worker_cleanup() {
     assert!(Command::new(exe).status().unwrap().success());
 }
 
+#[cfg(unix)]
+#[test]
+fn native_budget_isolates_single_invocations() {
+    use std::process::Command;
+    let exe = std::path::Path::new(env!("OUT_DIR")).join("bench-budget");
+    let built = cc()
+        .args([
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            env!("OUT_DIR"),
+            "tests/bench_budget.c",
+            "-lm",
+            "-o",
+        ])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    for iterations in ["0", "1", "37"] {
+        let run = Command::new(&exe)
+            .env_remove("SHIKI_NATIVE_COUNTS")
+            .args(["bench", "3", iterations, "--check-budget"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let text = String::from_utf8(run.stdout).unwrap();
+        let fields: Vec<_> = text.split_whitespace().collect();
+        assert_eq!(fields.len(), 15);
+        assert_eq!(fields[11..], ["1", "3", "7", "9"]);
+    }
+}
+
 /// Builds and runs a C test, returning its standard output.
 #[cfg(unix)]
 fn run_c_test(source: &str, name: &str, flags: &[&str]) -> String {

@@ -178,6 +178,7 @@ fn opcode(p: ir.Program, inst: ir.Instruction, kinds: Map[Int, String]) -> Int {
     ir.Op.Intrinsic("dense.push", _) => 114,
     ir.Op.Intrinsic("dense.extend", _) => 115,
     ir.Op.Intrinsic("dense.utf8", _) => 116,
+    ir.Op.Intrinsic("dense.valid_utf8", _) => 108,
     ir.Op.Intrinsic("dense.text", _) => 117,
     ir.Op.Intrinsic("dense.array", _) => 118,
     ir.Op.Intrinsic("dense.pack", _) => 119,

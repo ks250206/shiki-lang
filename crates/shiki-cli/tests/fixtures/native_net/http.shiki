@@ -17,6 +17,12 @@ async fn handle(req: http.Request) -> Result[http.Response, String] effects { As
   if req.path == "/fail" {
     return Err("handler failed")
   }
+  if req.path == "/reserved" {
+    return Ok(http.with_header(http.empty(200), "Content-Length", "12"))
+  }
+  if req.path == "/repeated" {
+    return Ok(http.Response { status: 204, headers: [("X-Test", "one"), ("x-test", "two")], body: [] })
+  }
   let made = http.text(201, req.method + " " + req.path + " " + req.body.len().to_string())?
   Ok(http.with_header(made, "X-Kind", "東京".len().to_string()))
 }
@@ -36,7 +42,12 @@ async fn single(address: String, scheme: String, path: String) -> Result[String,
 async fn client(address: String, scheme: String) -> Result[Array[String], String] effects { Async, Network } {
   let mut out = [await single(address, scheme, "/one?q=1")?]
   let c = await open(address, scheme)?
-  // Three requests of one connection.
+  // A rejected response must leave the exchange available for the fallback
+  // and the same connection available for subsequent requests.
+  let (failed, _, empty) = await Http.send(c, "GET", "/reserved", [], [])?
+  assert failed == 500 && empty.is_empty()
+  let (ok, repeated, _) = await Http.send(c, "GET", "/repeated", [], [])?
+  assert ok == 204 && http.header_values(repeated, "X-Test") == ["one", "two"]
   let (status, headers, first) = await Http.send(c, "POST", "/a", [("x-a", "1")], [0, 255, 7])?
   let kind = headers.iter().find(fn(h: (String, String)) { h.0 == "x-kind" }).map(fn(h: (String, String)) { h.1 })
   out = out.push(status.to_string() + format(" {} ", kind) + bytes.from_utf8(first).unwrap_or("?"))
@@ -67,8 +78,9 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network
   let address = args[0]
   let scheme = args[1]
   let server = if scheme == "http" { await Http.listen(address)? } else { await Https.listen(address)? }
-  // The eight requests of `client`.
-  let (served, got) = await Task.zip(web.serve_async(server, handle, 8), talk(server, address, scheme))
+  // The ten requests of `client`.
+  let (served, got) = await Task.zip(web.serve_async(server, handle, 10), talk(server, address, scheme))
+  assert served == Err("reserved HTTP header")
   println(format("{}", served))
   for line in got? { println(line) }
   (await Http.close(server))?

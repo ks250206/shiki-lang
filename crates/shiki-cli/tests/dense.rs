@@ -10,6 +10,8 @@ const CODEC_OUTPUT: &str =
 
 const MIXED: &str = include_str!("dense/mixed_utf8.shiki");
 const MIXED_OUTPUT: &str = "ABC\n3\ntrue\n";
+const UTF8_PARITY: &str = include_str!("dense/utf8_parity.shiki");
+const UTF8_PARITY_OUTPUT: &str = "utf8_parity_ok\n";
 const VIEWS: &str = include_str!("dense/byte_views.shiki");
 const VIEW_OUTPUT: &str =
     "258\n[0, 250, 255]\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n505\n";
@@ -73,6 +75,27 @@ fn dense_bytes_core_parity() {
     }
     fs::write(dir.join("custom.shiki"), CUSTOM).unwrap();
     run(dir, IMPORTED, "interpreter", "core", "89\n");
+}
+
+#[test]
+fn dense_utf8_rfc3629_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    run(
+        dir,
+        UTF8_PARITY,
+        "interpreter",
+        "legacy",
+        UTF8_PARITY_OUTPUT,
+    );
+    for target in ["interpreter", "native", "jit", "js", "wasm-gc"] {
+        if matches!(target, "js" | "wasm-gc")
+            && Command::new("node").arg("--version").output().is_err()
+        {
+            continue;
+        }
+        run(dir, UTF8_PARITY, target, "core", UTF8_PARITY_OUTPUT);
+    }
 }
 
 #[test]
@@ -343,6 +366,7 @@ import std.image
     );
     for (source, expected) in [
         (DATA, EXPECTED),
+        (UTF8_PARITY, UTF8_PARITY_OUTPUT),
         (FIGURE, FIGURE_OUTPUT),
         (VIEWS, VIEW_OUTPUT),
         (MIXED, MIXED_OUTPUT),

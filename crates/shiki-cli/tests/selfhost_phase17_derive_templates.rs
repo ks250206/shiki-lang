@@ -183,6 +183,7 @@ fn stage_zero_fails_closed_even_for_a_template_in_an_import() {
         USE,
         "import labels\nfn main() {}",
         "@derive(alias.Label) struct S {}\nfn main() {}",
+        "@derive(Label) struct S { @attr(Label, k = true) x: Int }\nfn main() {}",
         "trait A {}\npub derive A for T {}\nfn main() {}",
     ] {
         fs::write(dir.path().join("main.shiki"), source).unwrap();
@@ -647,24 +648,47 @@ fn main() effects { Console } {
 #[test]
 fn builtins_in_definition_scope_survive_homonyms() {
     let Some(case) = Case::new() else { return };
+    // An explicit declaration in another template's own module still wins.
+    case.write(
+        "custom.shiki",
+        r#"module custom
+pub trait Custom { fn custom(self: Self) -> String }
+fn Err(n: Int) -> String { "custom" }
+pub derive Custom for T { fn custom(self: T) -> String { Err(42) } }
+"#,
+    );
     case.write(
         "labels.shiki",
         r#"module labels
 pub trait Label { fn label(self: Self) -> String }
 pub derive Label for T: Display {
-  fn label(self: T) -> String { format("{}!", T.name) }
+  fn label(self: T) -> String {
+    let good: Result[Option[Int], String] = Ok(Some(7))
+    let bad: Result[Int, String] = Err("bad")
+    let absent: Option[Int] = None
+    if bad.is_err() && absent.is_none() && good.unwrap().unwrap() == 7 {
+      format("{}!", T.name)
+    } else { "wrong constructor" }
+  }
 }
 "#,
     );
     case.prints(
         r#"import labels.{Label}
+import custom.{Custom}
 trait Display { fn local(self: Self) -> Int }
+enum Status { Good, Err(Int) }
+enum Other { Ok(String), Some(String), None }
 fn format(x: Int) -> Int { x }
-@derive(Label)
+@derive(Label, Custom)
 struct Box[A] { x: A }
-fn main() effects { Console } { println(Box { x: 2 }.label()) }
+fn main() effects { Console } {
+  let x = Box { x: 2 }
+  println(x.label())
+  println(x.custom())
+}
 "#,
-        "Box!\n",
+        "Box!\ncustom\n",
     );
 }
 
@@ -806,6 +830,22 @@ fn builtin_derives_keep_private_bodies_out_of_the_interface() {
         edit.contains("miss module model ") && edit.contains("hit module @ "),
         "{edit}"
     );
+
+    // A template with a body keeps its imported helpers exact (ADR 0419).
+    case.write(
+        "main.shiki",
+        r#"import model
+trait FromModel { fn number(self: Self) -> Int }
+derive FromModel for T { fn number(self: T) -> Int { model.get().x } }
+@derive(FromModel) struct Target {}
+fn main() { let x = Target {}.number() }"#,
+    );
+    let _ = check(2);
+    let edit = check(3);
+    assert!(
+        edit.contains("miss module model ") && edit.contains("miss module @ "),
+        "{edit}"
+    );
 }
 
 #[test]
@@ -902,4 +942,493 @@ fn main() effects { Console } {
         "true\ntrue\ntrue\ntrue\n",
         false,
     );
+}
+
+// ADR 0424. The package boundary is intentional. Only the library defines
+// the trait, format, template, primitive codecs and generic entry points.
+const CBOR: &str = include_str!("derive_cbor/lib.shiki");
+const CONSUMER: &str = include_str!("derive_cbor/main.shiki");
+
+fn cbor_package() -> Option<Case> {
+    let c = Case::new()?;
+    for (dir, name, deps) in [
+        ("", "demo", "[dependencies]\nwire = { path = \"wire\" }\n"),
+        ("wire/", "wire", ""),
+    ] {
+        fs::create_dir_all(c.dir.path().join(dir).join("src")).unwrap();
+        c.write(
+            &format!("{dir}shiki.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n{deps}"
+            ),
+        );
+    }
+    c.write("wire/src/lib.shiki", CBOR);
+    c.write("src/main.shiki", CONSUMER);
+    Some(c)
+}
+
+#[test]
+fn cbor_cross_package_roundtrip_native_and_wasi() {
+    let Some(c) = cbor_package() else { return };
+    // Independent vectors for {user: {id: 7}, xs: [1, null, 2]},
+    // {Idle: {}}, {p: {"0": 4, "1": {id: 7}}} and {Named: {x: 9}}.
+    let expected = concat!(
+        "{\"json_id\":7}\n",
+        "[162, 100, 117, 115, 101, 114, 161, 98, 105, 100, 7, 98, 120, 115, 131, 1, 246, 2]\n",
+        "[161, 100, 73, 100, 108, 101, 160]\n",
+        "[161, 97, 112, 162, 97, 48, 4, 97, 49, 161, 98, 105, 100, 7]\n",
+        "[161, 101, 78, 97, 109, 101, 100, 161, 97, 120, 9]\n",
+        "missing field id\nexpected integer\nunknown tag\n",
+    );
+    for (target, file) in [("native", "demo.exe"), ("wasm", "demo.wasm")] {
+        let path = c.dir.path().join(file);
+        let build = c
+            .cmd()
+            .args([
+                "build",
+                "src/main.shiki",
+                "--pipeline=core",
+                "--target",
+                target,
+                "-o",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{target}: {}", text(&build.stderr));
+        let run = if target == "native" {
+            Command::new(path).output().unwrap()
+        } else {
+            if Command::new("wasmtime").arg("--version").output().is_err() {
+                eprintln!("Skipping WASI execution because wasmtime is unavailable");
+                continue;
+            }
+            Command::new("wasmtime").arg(path).output().unwrap()
+        };
+        assert!(run.status.success(), "{target}: {}", text(&run.stderr));
+        assert_eq!(text(&run.stdout), expected, "{target}");
+    }
+}
+
+#[test]
+fn cbor_external_impl_and_incremental_template_edit() {
+    let Some(c) = cbor_package() else { return };
+    let check = |flags: &[&str]| {
+        c.cmd()
+            .env("SHIKI_CACHE_TRACE", "1")
+            .args(["check", "src/main.shiki", "--format=json"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let cold = check(&[]);
+    assert!(cold.status.success(), "{}", text(&cold.stderr));
+    let hot = check(&[]);
+    let trace = text(&hot.stderr);
+    assert!(
+        hot.status.success()
+            && (trace.contains("hit module @ ") || trace.contains("hit graph check")),
+        "{trace}"
+    );
+    let show = c
+        .cmd()
+        .args(["show", "Packet", "--impls", "--json"])
+        .output()
+        .unwrap();
+    assert!(show.status.success(), "{show:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert!(
+        doc["impls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["target"] == "main.Packet"
+                && row["trait"] == "wire.CborCodec"
+                && row["origin"] == "external-derive"),
+        "{doc}"
+    );
+    // A new literal default changes generated code without changing any signature.
+    let default_edit = CBOR.replace(
+        r#"field rename: String = """#,
+        r#"field rename: String = "z""#,
+    );
+    c.write("wire/src/lib.shiki", &default_edit);
+    let defaults = check(&[]);
+    let trace = text(&defaults.stderr);
+    assert!(
+        defaults.status.success() && trace.contains("miss module @ "),
+        "{trace}"
+    );
+    assert!(check(&["--no-cache"]).status.success());
+
+    // Edit only the template body. The previously checked consumer now
+    // has a type error. Both routes must identify the same application.
+    c.write(
+        "wire/src/lib.shiki",
+        &default_edit.replace("encode(f.get(self))?", "false"),
+    );
+    let edited = check(&[]);
+    let uncached = check(&["--no-cache"]);
+    for out in [&edited, &uncached] {
+        let log = text(&out.stderr);
+        assert!(
+            !out.status.success()
+                && log.contains("expected Array[Int]")
+                && log.contains("main.shiki"),
+            "{log}"
+        );
+    }
+    let log = text(&edited.stderr);
+    assert_eq!(log.lines().last().unwrap(), text(&uncached.stderr).trim());
+    assert!(log.contains("miss module @ "), "{}", text(&edited.stderr));
+}
+
+#[test]
+fn cbor_member_errors_point_to_the_bad_token() {
+    let Some(c) = cbor_package() else { return };
+    c.write(
+        "wire/src/lib.shiki",
+        &CBOR.replace("field rename:", "field skip: Bool = false, field rename:"),
+    );
+    for (decl, token, message) in [
+        (
+            "struct S { @attr(CborCodec, rename = 12) x: Int }",
+            "12",
+            "expected String",
+        ),
+        (
+            "struct S { @attr(CborCodec, rename = \"x\", rename = \"y\") x: Int }",
+            "rename",
+            "duplicate derive attribute key",
+        ),
+        (
+            "enum S { @attr(CborCodec, rename = \"x\") @attr(CborCodec, rename = \"y\") A }",
+            "rename",
+            "duplicate derive attribute key",
+        ),
+        (
+            "enum S { A { @attr(CborCodec, typo = true) x: Int } }",
+            "typo",
+            "unknown derive attribute key",
+        ),
+        (
+            "enum S { @attr(CborCodec, skip = true) A }",
+            "skip",
+            "not allowed on a variant",
+        ),
+        (
+            "struct S { @attr(CborCodec, rename = \"x\") invariant true }",
+            "attr",
+            "must precede a field or variant",
+        ),
+        (
+            "struct S { @attr(CborCodec, rename = \"x\") }",
+            "attr",
+            "must precede a field or variant",
+        ),
+        (
+            "struct S { @attr(Other, rename = \"x\") x: Int }",
+            "Other",
+            "matching template",
+        ),
+    ] {
+        let src =
+            format!("import wire.{{CborCodec}}\n@derive(CborCodec)\n{decl}\nfn main() {{}}\n");
+        c.write("src/main.shiki", &src);
+        let out = c
+            .cmd()
+            .args(["check", "src/main.shiki", "--format=json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{decl}");
+        let diag: serde_json::Value =
+            serde_json::from_slice(&out.stderr).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        assert!(diag.to_string().contains(message), "{diag}");
+        let start = src.rfind(token).unwrap();
+        assert_eq!(diag["span"]["startByte"], start, "{diag}");
+        assert_eq!(diag["span"]["endByte"], start + token.len(), "{diag}");
+    }
+}
+
+#[test]
+fn typed_options_are_scoped_and_defaults_are_literals() {
+    let Some(c) = Case::new() else { return };
+    c.write(
+        "score.shiki",
+        r#"module score
+pub trait Score { fn score(self: Self) -> Int }
+pub derive Score for T attributes(field weight: Int = -1, field active: Bool = true) {
+  fn score(self: T) -> Int {
+    let mut sum = 0
+    comptime for f in T.fields {
+      if f.attr.active { sum += f.get(self) * f.attr.weight }
+    }
+    sum
+  }
+}
+"#,
+    );
+    c.check_targets(
+        r#"import score as s
+trait Title { fn title(self: Self) -> String }
+derive Title for T attributes(field weight: String = "") {
+  fn title(self: T) -> String {
+    let mut text = ""
+    comptime for f in T.fields { text += f.attr.weight }
+    text
+  }
+}
+@derive(s.Score, Title)
+struct Data {
+  @attr(s.Score, weight = 3) @attr(Title, weight = "a\u{21}") x: Int,
+  @attr(s.Score, active = false) y: Int,
+  z: Int,
+}
+fn main() effects { Console } {
+  let d = Data { x: 5, y: 9, z: 2 }
+  println(d.score())
+  println(d.title())
+}
+"#,
+        "13\na!\n",
+        false,
+    );
+    for (schema, message) in [
+        ("field k: Int = true", "expected Int"),
+        (
+            "field k: Bool = false, field k: Bool = true",
+            "duplicate derive attribute key",
+        ),
+        (
+            "field k: String = make()",
+            "expected a String, Int or Bool literal",
+        ),
+        ("target k: Int = 0", "expected field or variant"),
+    ] {
+        c.rejects(
+            &format!("trait Tag {{}}\nderive Tag for T attributes({schema}) {{}}\nfn main() {{}}"),
+            &[message],
+        );
+    }
+}
+
+#[test]
+fn matched_fields_can_rebuild_generic_variants() {
+    let Some(c) = Case::new() else { return };
+    c.check_targets(
+        r#"trait CopyTag { fn copy_tag(self: Self) -> Self }
+derive CopyTag for T {
+  fn copy_tag(self: T) -> T {
+    match_variants(self, comptime for v in T.variants {
+      construct(comptime for f in v.fields { f.value })
+    })
+  }
+}
+@derive(Eq, CopyTag)
+enum Tag[A] { Done, Part(A, Int), Named { item: A } }
+fn main() effects { Console } {
+  let values: Array[Tag[String]] = [Done, Part("a", 2), Named { item: "b" }]
+  for x in values { println(x.copy_tag() == x) }
+}
+"#,
+        "true\ntrue\ntrue\n",
+        false,
+    );
+    c.rejects(
+        r#"trait Bad { fn n(self: Self) -> Int }
+derive Bad for T {
+  fn n(self: T) -> Int {
+    comptime for v in T.variants { comptime for f in v.fields { let x = f.value } }
+    0
+  }
+}
+@derive(Bad) enum Tag { Part(Int) }
+fn main() {}
+"#,
+        &[
+            "requires a field of a matched variant",
+            "in derive template",
+        ],
+    );
+}
+
+#[test]
+fn nested_variant_matches_keep_outer_bindings_and_share_the_budget() {
+    let Some(c) = Case::new() else { return };
+    let template = r#"trait Sum { fn sum(self: Self, other: Self) -> Int }
+derive Sum for T {
+  fn sum(self: T, other: T) -> Int {
+    match_variants(self, comptime for a in T.variants {
+      match_variants(other, comptime for b in T.variants {
+        let mut total = 0
+        comptime for x in a.fields { total += x.value }
+        comptime for y in b.fields { total += y.value }
+        total
+      })
+    })
+  }
+}
+"#;
+    c.check_targets(
+        &format!(
+            r#"{template}
+@derive(Sum) enum Item {{ One(Int), Named {{ n: Int }} }}
+fn main() effects {{ Console }} {{
+  println(One(2).sum(One(3)))
+  println(Named {{ n: 4 }}.sum(One(3)))
+}}
+"#
+        ),
+        "5\n7\n",
+        false,
+    );
+    let variants = (0..40)
+        .map(|i| format!("V{i}(Int)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    c.rejects(
+        &format!("{template}@derive(Sum) enum Item {{ {variants} }}\nfn main() {{}}"),
+        &["derive expansion budget exceeded", "in derive template"],
+    );
+}
+
+#[test]
+fn declared_by_shape_helper_takes_precedence() {
+    let Some(c) = Case::new() else { return };
+    c.write(
+        "math.shiki",
+        r#"module math
+pub trait Total { fn total(self: Self) -> Int }
+fn by_shape(a: Int, b: Int) -> Int { a + b }
+pub derive Total for T { fn total(self: T) -> Int { by_shape(2, 3) } }
+"#,
+    );
+    c.check_targets(
+        r#"import math.{Total}
+fn by_shape(a: Int, b: Int) -> Int { 42 }
+@derive(Total) struct S {}
+fn main() effects { Console } { println(S {}.total()) }
+"#,
+        "5\n",
+        false,
+    );
+}
+
+#[test]
+fn cbor_prelude_named_variants_in_same_and_external_modules() {
+    let Some(c) = cbor_package() else { return };
+    let body = r#"@derive(Eq, Ord, Default, CborCodec)
+enum Choice { None, Some(Int) }
+@derive(Eq, CborCodec)
+enum Status { Ok(Int), Err(Int) }
+fn main() effects { Console } {
+  let a = Choice.None
+  let b = Choice.Some(9)
+  assert Choice.default() == a
+  assert a.cmp(b) < 0
+  assert b.cmp(Choice.Some(8)) > 0
+  for x in [a, b] { assert decode[Choice](encode(x).unwrap()).unwrap() == x }
+  for y in [Status.Ok(1), Status.Err(2)] { assert decode[Status](encode(y).unwrap()).unwrap() == y }
+  println(decode[Choice]([161, 97, 63, 160]).unwrap_err())
+}
+"#;
+    for header in [
+        "import wire.{CborCodec, encode, decode}\n",
+        CBOR.trim_start_matches("module lib"),
+    ] {
+        c.write("src/main.shiki", &format!("{header}\n{body}"));
+        let out = c.cmd().args(["run", "src/main.shiki"]).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), "unknown tag\n");
+    }
+}
+
+#[test]
+fn cbor_generic_statics_shared_tags_and_qualified_attributes() {
+    let Some(c) = cbor_package() else { return };
+    c.write(
+        "src/main.shiki",
+        r#"import wire as w
+@derive(Eq, w.CborCodec)
+struct Boxed[A] { @attr(w.CborCodec, rename = "x") value: A }
+@derive(Eq, w.CborCodec)
+enum Item[A] { Empty, Part(A) }
+@derive(Eq, w.CborCodec)
+enum Other { Empty, Part(Int) }
+@derive(Eq, w.CborCodec)
+struct Blank {}
+fn main() effects { Console } {
+  let b = Boxed { value: 7 }
+  let i = Item.Part(9)
+  let o = Other.Part(2)
+  assert w.encode(b).unwrap() == [161, 97, 120, 7]
+  assert w.encode(i).unwrap() == [161, 100, 80, 97, 114, 116, 161, 97, 48, 9]
+  assert Boxed[Int].from_cbor(w.encode(b).unwrap()).unwrap() == b
+  assert Item[Int].from_cbor(w.encode(i).unwrap()).unwrap() == i
+  assert Other.from_cbor(w.encode(o).unwrap()).unwrap() == o
+  assert w.encode(Blank {}).unwrap() == [160]
+  assert Blank.from_cbor([160]).unwrap() == Blank {}
+}
+"#,
+    );
+    let out = c.cmd().args(["run", "src/main.shiki"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+#[test]
+fn cbor_rejects_ambiguous_wire_names_in_both_directions() {
+    let Some(c) = cbor_package() else { return };
+    c.write(
+        "src/main.shiki",
+        r#"import wire.{CborCodec, encode, decode}
+@derive(CborCodec)
+struct Pair { x: Int, @attr(CborCodec, rename = "x") y: Int }
+@derive(CborCodec)
+enum E { A, @attr(CborCodec, rename = "A") B }
+fn main() effects { Console } {
+  println(encode(Pair { x: 1, y: 2 }).unwrap_err())
+  println(decode[Pair]([161, 97, 120, 1]).unwrap_err())
+  println(encode(A).unwrap_err())
+  println(decode[E]([161, 97, 65, 160]).unwrap_err())
+}
+"#,
+    );
+    let out = c.cmd().args(["run", "src/main.shiki"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "duplicate key x\nduplicate key x\nduplicate key A\nduplicate key A\n"
+    );
+}
+
+#[test]
+fn cbor_rejects_attributes_outside_derived_members() {
+    let Some(c) = cbor_package() else { return };
+    for (decl, token) in [
+        ("@attr(CborCodec, rename = \"x\") struct S {}", "attr"),
+        ("@attr(CborCodec, rename = \"x\") fn bad() {}", "attr"),
+        (
+            "@derive(CborCodec) enum E { A(@attr(CborCodec, rename = \"x\") Int) }",
+            "@",
+        ),
+        (
+            "struct S { @attr(CborCodec, rename = \"x\") n: Int }",
+            "CborCodec",
+        ),
+    ] {
+        let src = format!("import wire.{{CborCodec}}\n{decl}\nfn main() {{}}\n");
+        c.write("src/main.shiki", &src);
+        let out = c
+            .cmd()
+            .args(["check", "src/main.shiki", "--format=json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{decl}");
+        let diag: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        let start = src.rfind(token).unwrap();
+        assert_eq!(diag["code"], "SHK-P001", "{diag}");
+        assert_eq!(diag["span"]["startByte"], start, "{diag}");
+        assert_eq!(diag["span"]["endByte"], start + token.len(), "{diag}");
+    }
 }

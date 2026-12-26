@@ -499,6 +499,8 @@ fn has_once(g: Globals) -> Bool {
 }
 
 // Check the declarations of the program and collect its affine types.
+// Even a body-only MustConsume use changes strict for every file. Keep
+// package-wide inputs to body checks in incremental.shiki's shared key.
 pub fn rules(g: Globals) -> Result[Rules, Problem] {
   let mut affine: Set[String] = Set.new()
   for (name, r) in g.records.iter() {

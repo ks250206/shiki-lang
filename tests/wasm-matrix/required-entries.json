@@ -5595,6 +5595,21 @@
       "grants": {},
       "mode": "command"
     },
+    "tests/plot-scene/bitmap_rasterizer_perf_parity.shiki@wasip2:cli": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/bitmap_rasterizer_perf_parity.shiki@wasm": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
+    "tests/plot-scene/bitmap_rasterizer_perf_parity.shiki@wasm-gc": {
+      "category": "required_ok",
+      "grants": {},
+      "mode": "command"
+    },
     "tests/plot-scene/clip_rgba_cmyk.shiki@wasip2:cli": {
       "category": "required_ok",
       "grants": {},

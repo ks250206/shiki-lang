@@ -89,13 +89,15 @@ fn requires_host(tree: ast.Program) -> Bool {
 // Preorder DFS, just like resolve.visit. Keep module keys separate from
 // filenames: diagnostics and runtime frames need the latter.
 pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
-  await gather(entry, docs, Map.new(), None, "", false, false, true)
+  await gather(entry, docs, Map.new(), None, "", false, false, true, false)
 }
 
 // `contract` has the generated modules of a WIT contract (ADR 0364). They
 // have no file, and nothing else can supply a module below `wit`.
-async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], contract: Option[Map[String, String]], providers: String, wasm: Bool, keep_paths: Bool, caching: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
+async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], contract: Option[Map[String, String]], providers: String, wasm: Bool, keep_paths: Bool, caching: Bool, report: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
+  if report { await incremental.phase("") }
   let cache = caching && await incremental.request(["enabled"]) == "yes"
+  if report { await incremental.phase("load") }
   let mut parsed: Map[String, ast.Program] = Map.new()
   let mut sources: Array[(String, String)] = []
   let mut files: Array[(String, String)] = []
@@ -187,8 +189,15 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     sources = sources.push((qualified, source))
     trace_files = trace_files.push((path, source))
     files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
+    if report { await incremental.phase("") }
     let digest = if cache { await incremental.source_key(qualified, source) } else { "" }
     let saved = if implicit.is_empty() { await incremental.read("imports " + canonical, digest) } else { "" }
+    if report {
+      if !cache || digest == "" || !implicit.is_empty() {
+        await incremental.skipped("import", if !cache { "disabled" } else if digest == "" { "source_key" } else { "implicit_imports" }, 1)
+      }
+      if saved != "" { await incremental.phase("restore") }
+    }
     let imports = match parse_import_cache(saved) {
       Some((host, dyn_decl, reason, cached_imports)) => {
         if host { host_syntax = true }
@@ -197,13 +206,19 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         cached_imports
       },
       None => {
+        if report {
+          if saved != "" { await incremental.invalid("import", "schema") }
+          await incremental.phase("parse")
+        }
         let lex_s2 = stage2_req.lexical_reason(source)
         if lex_s2 != "" && stage2_reason == "" { stage2_reason = lex_s2 }
         let tree = match parser.discover(source, implicit) {
           Ok(t) => t,
-          Err(_) => if docs.is_empty() {
-            break
-          } else { continue },
+          Err(_) => {
+            if report { await incremental.phase("load") }
+            if docs.is_empty() { break }
+            continue
+          },
         }
         parsed = parsed.insert(canonical, tree)
         let paths = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
@@ -214,10 +229,12 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         if s2 != "" && stage2_reason == "" { stage2_reason = s2 }
         if dyn_decl { has_dynamic = true }
         let header = "v2:" + (if host { "1" } else { "0" }) + ":" + (if dyn_decl { "1" } else { "0" }) + ":" + s2
+        if report { await incremental.phase("") }
         if cache && implicit.is_empty() { await incremental.write(digest, [header].concat(paths).join("\0")) }
         paths
       },
     }
+    if report { await incremental.phase("load") }
     // The resolver appends the hidden imports after the written ones
     // (`std.octets`, then `EVENTS`, then `ONESHOT`). Push them in reverse
     // order on the LIFO DFS stack so source and module ids stay equal.
@@ -257,6 +274,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       sources[0] = ("@\0" + edges.join(","), sources[0].1)
     }
   }
+  if report { await incremental.phase("") }
   Ok(Package { sources, files, parsed, cache, host_syntax, stage2_reason, has_dynamic, trace_files })
 }
 
@@ -890,7 +908,7 @@ pub fn error_text(args: Array[String], message: String) -> String {
   let mut json = false
   for i in 0..<args.len() {
     if args[i] == "--" { break }
-    if args[i] == "--format=json" || (args[i] == "--format" && args.get(i + 1) == Some("json")) { json = true }
+    if (args[0] == "bench" && args[i] == "--json") || args[i] == "--format=json" || (args[i] == "--format" && args.get(i + 1) == Some("json")) { json = true }
   }
   if !json {
     return message
@@ -1009,6 +1027,7 @@ async fn suite_codecs(pkg: Package, checked: infer.Checked, normalized: check.Ad
 
 pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Process, Environment, Unsafe } {
   let action = raw[0]
+  let report = (action == "check" || action == "test" || action == "run") && raw.get(1) == Some("--cache-report")
   let mut args = [action]
   let mut trace = true
   let mut policy = ""
@@ -1022,7 +1041,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut for_host = ""
   let mut for_host_meta = ""
   let mut default_interpreter = false
-  let mut k = 1
+  let mut k = if report { 2 } else { 1 }
   while k < raw.len() {
     let flag = raw[k]
     k += 1
@@ -1118,6 +1137,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if action == "test" || action == "bench" {
     let mut path = ""
     let mut targets = "native"
+    let mut check_budget = false
     let mut iterations = 0
     let mut warmup = 3
     let mut baseline: Map[String, F64] = Map.new()
@@ -1127,20 +1147,19 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     while index < args.len() {
       let arg = args[index]
       index += 1
+      if action == "bench" && arg == "--check-budget" && !check_budget {
+        check_budget = true
+        continue
+      }
+      if action == "bench" && arg == "--json" {
+        json = true
+        continue
+      }
       if arg == "--format=json" || arg == "--format=text" { json = arg == "--format=json" } else if arg == "--filter" || arg == "--format" || (["--iterations", "--warmup", "--baseline", "--target"].contains(arg) && action == "bench") {
         let value = args.get(index).ok_or("error: missing value for " + arg)?
         index += 1
         if arg == "--target" {
           targets = value
-          if !["native", "cpu", "gpu", "cpu,gpu", "gpu,cpu"].contains(value) {
-            // Multi-engine benchmark reports use the companion CLI.
-            let driver = await Fs.read_text("\0bench-driver")?
-            let result = await Process.spawn(driver, raw, "", [], "")?
-            print(result.stdout)
-            if result.stderr != "" { await Cli.stderr(result.stderr)? }
-            if result.code != 0 { await Cli.exit(result.code) }
-            return Ok(())
-          }
         } else if arg == "--warmup" {
           warmup = value.to_int().unwrap_or(-1)
           if warmup < 0 || warmup > 10000 {
@@ -1160,10 +1179,18 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err("unexpected argument " + arg)
       }
     }
-    if has_policy {
+    let companion = !["native", "cpu", "gpu", "cpu,gpu", "gpu,cpu"].contains(targets)
+    if targets != "native" && check_budget {
+      return Err("SHK-B001 --check-budget requires --target native")
+    }
+    if has_policy && !companion {
       return Err("error: unsupported --policy")
     }
     if path == "" { path = if await Fs.exists("shiki.toml")? { "." } else { "main.shiki" } }
+    if report {
+      await incremental.skipped("graph", "test", 1)
+      await incremental.phase("load")
+    }
     let meta = await Fs.metadata(path)?
     let manifest = path.replace("\\", "/").split("/").last().unwrap() == "shiki.toml"
     let mut primary = ""
@@ -1179,10 +1206,22 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       }
       let source = await testing.directory_with_tests(root, primary, tests_dir, packages.tests_mount(graph.roots))?
       let entry = root + if project { "(directory)" } else { "/(directory)" }
-      await gather(entry, Map.new().insert(entry, source), graph.roots, None, "", false, false, true)?
+      await gather(entry, Map.new().insert(entry, source), graph.roots, None, "", false, false, true, report)?
     } else {
       let graph = await packages.open(path, locked)?
-      await gather(graph.entry, Map.new(), graph.roots, None, "", false, action == "test", true)?
+      await gather(graph.entry, Map.new(), graph.roots, None, "", false, action == "test", true, report)?
+    }
+    if targets != "native" {
+      testing.reject_budgets(package.files, path, json, false)?
+    }
+    if companion {
+      // Multi-engine reports use the companion CLI, after target validation.
+      let driver = await Fs.read_text("\0bench-driver")?
+      let result = await Process.spawn(driver, raw, "", [], "")?
+      print(result.stdout)
+      if result.stderr != "" { await Cli.stderr(result.stderr)? }
+      if result.code != 0 { await Cli.exit(result.code) }
+      return Ok(())
     }
     let package = confirm_stage2(package)
     await mark_no_handoff(package)
@@ -1204,7 +1243,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       let lib = ("<prelude>", await full_prelude()?)
       Package { sources: package.sources.push(lib), files: package.files.push(lib), trace_files: package.trace_files.push(lib), ..package }
     } else { package }
-    let (checked, normalized) = match await incremental.prepare(package.sources, package.parsed, if package.cache { action } else { "" }) {
+    let (checked, normalized) = match await incremental.prepare_reported(package.sources, package.parsed, if package.cache { action } else { "" }, report) {
       Ok(c) => c,
       Err(d) => {
         let test_error = action == "test" && (d.message.starts_with("@") || d.message.starts_with("duplicate @"))
@@ -1261,7 +1300,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
           Err(d) if d.code == "SHK-B001" && d.message.contains("unsupported Core ") => {
             let lib = ("<prelude>", await full_prelude()?)
             let files = package.files.push(lib)
-            let (c2, _) = match await incremental.prepare(package.sources.push(lib), package.parsed, "") {
+            let (c2, _) = match await incremental.prepare_reported(package.sources.push(lib), package.parsed, "prelude_retry", report) {
               Ok(pair) => pair,
               Err(problem) => return Err(sourcemap.diagnostic(problem, files, path, json)),
             }
@@ -1294,7 +1333,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     await prepare_host(package.sources, check.hosted(normalized, checked))?
     let suite = await suite_codecs(package, checked, normalized, path, json, action, [])?
     let package = suite.pkg
-    let ok = match await testing.native_bench(suite.checked, origins.listing(suite.rewritten, package.files), pattern, json, iterations, warmup, baseline, primary, has_tests, if trace { origins.listing(suite.rewritten, package.trace_files) } else { [] }, path, suite.entries, suite.changed) {
+    let ok = match await testing.native_bench(suite.checked, origins.listing(suite.rewritten, package.files), pattern, json, iterations, warmup, baseline, primary, has_tests, if trace { origins.listing(suite.rewritten, package.trace_files) } else { [] }, path, suite.entries, suite.changed, check_budget) {
       Ok(value) => value,
       Err(message) => {
         if package.stage2_reason == "" && message.starts_with("SHK-B001 ") && message.contains("unsupported Core ") && (await Fs.read_text("\0host-backend")).is_ok() {
@@ -1463,6 +1502,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // Only a genuine package `check` includes the sibling `tests/` modules. The
   // host sends `--no-tests` when it checks a package for another command.
   let check_tests = project && action == "check" && !no_tests
+  if report { await incremental.phase("load") }
   let graph = await packages.open_with(entry, locked, check_tests)?
   if !library && project && (action == "build" || action == "run") && !graph.entry.ends_with("main.shiki") {
     return Err("expected src/main.shiki")
@@ -1486,8 +1526,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let tests_dir = graph.roots.get("tests:").unwrap_or("")
     let source = await testing.directory_with_tests(root, entry.replace("\\", "/").split("/").last().unwrap(), tests_dir, packages.tests_mount(graph.roots))?
     let synthetic = root + "(directory)"
-    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true)?
-  } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library)? }
+    await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true, report)?
+  } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library, report)? }
   let pkg = confirm_stage2(pkg)
   await mark_no_handoff(pkg)
   if pkg.stage2_reason != "" && for_host != "" {
@@ -1592,20 +1632,32 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       return Ok(())
     }
   }
+  if for_host_meta.starts_with("bench:") {
+    testing.reject_budgets(pkg.files, entry, json, for_host_meta == "bench:native")?
+  }
   let mut trace_files = if trace { pkg.trace_files } else { [] }
   // Only a test sets this fault. The standalone compiler never has one.
   let fault = (await Fs.read_text("\0core-fault")).unwrap_or("")
   let disabled = if !bootstrap { await Fs.read_text("\0opt-disable")? } else { "" }
   let scope = if pkg.cache { action + "/" + backend + "/" + profile + "/" + target } else { "" }
+  // In-process execution consumes Core directly and never writes an
+  // executable graph entry. Its type tables can still be reused.
+  let in_process = action == "run" && (backend == "interpreter" || backend == "jit")
   // The cache holds no notes, so `--explain` lowers the program again.
-  let key = if !explain && !device && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
+  let key = if !in_process && !explain && !device && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
     await incremental.graph(pkg.sources, pkg.files, trace_files, [scope, disabled, trace.to_string(), if backend == "js" { out } else { "" }])
   } else { "" }
+  if report && key == "" { await incremental.skipped("graph", if !pkg.cache { "disabled" } else if in_process { "in_process" } else { "graph_key" }, 1) }
   let saved = await incremental.read("graph " + action, key)
   // Host preflight runs as "check" and a WASI module may still require
   // host lowering at validation. Restore translations in each new process.
   let replay = saved.starts_with("host\0")
   let cached = if replay { saved.split_once("\0").unwrap().1 } else { saved }
+  if report && cached != "" && !replay {
+    await incremental.skipped("module", "graph_hit", pkg.sources.len())
+    // The graph does not say which rewrites would run. Count one bypass.
+    await incremental.skipped("adapted", "graph_hit", 1)
+  }
   // Core lowering types an expression by its span, so a body that several
   // types share needs a copy for each. The forms that only Stage 2 accepts
   // (ADR 0393) need the copies on every target. There a blanket impl is
@@ -1617,7 +1669,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // The way from the text that `checked` counts in to the files as written.
   let mut rewritten = origins.none()
   let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
-    match await incremental.prepare(pkg.sources, pkg.parsed, scope) {
+    match await incremental.prepare_reported(pkg.sources, pkg.parsed, scope, report) {
       Ok((checked, normalized)) => {
         if !device && !native { translated = await prepare_host(pkg.sources, check.hosted(normalized, checked))? }
         bound = normalized.files
@@ -1634,6 +1686,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Some(checked)
       },
       Err(d) => {
+        if report && key != "" && cached == "" {
+          await incremental.store_skipped("graph", "check_failed", 1)
+        }
         let (d, pkg) = if copied { authored(d, pkg) } else { (d, pkg) }
         if native && (d.code == "SHK-B001" || (await prepare_handoff(d, pkg))) {
           return await rejected(d, pkg, pipeline, out, emit, json)
@@ -1746,7 +1801,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
   } else { pkg }
   let checked = if initial.sources.len() != pkg.sources.len() && cached == "" {
-    match await incremental.prepare(initial.sources, initial.parsed, scope) {
+    match await incremental.prepare_reported(initial.sources, initial.parsed, scope, report) {
       Ok((c, adapted)) => {
         rewritten = origins.then(before, origins.from_adapted(adapted.origins))
         Some(origins.checked(before, c))

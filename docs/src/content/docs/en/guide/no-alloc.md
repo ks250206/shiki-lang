@@ -7,6 +7,10 @@ A function called from an inner numeric loop slows down when every call allocate
 
 ## Marking a Kernel
 
+<!-- shiki-guide performance: Keep heap allocations out of a loop -->
+
+Use `@no_alloc` to catch possible heap allocations during type checking. Here `dot` only reads the arrays it receives. The caller can still allocate the input arrays.
+
 ```shiki
 @no_alloc
 pub fn dot(a: Array[F64], b: Array[F64]) -> F64

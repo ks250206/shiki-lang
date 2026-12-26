@@ -71,6 +71,10 @@ fn check_scene() -> Result[Unit, String] {
   assert !escaped.contains("<script>") && escaped.split("&apos;/&gt;&lt;script&gt;&amp;&quot;").len() == 5
   assert ex.parse_svg("<svg><script/></svg>").is_err()
   let source = "<svg width='25.4mm' height='25.4mm' viewBox='0 0 72 72'><rect width='72' height='72' fill='#123456'/></svg>"
+  // Physical dimensions may round to the nearest whole point only.
+  assert ex.parse_svg(source.replace("25.4mm", "25.5mm")).is_ok()
+  assert ex.parse_svg(source.replace("25.4mm", "25.6mm")).is_err()
+  assert ex.parse_svg(source.replace("72 72", "72.1 72")).is_err()
   // The importer charges expanded output across elements, including text,
   // strokes, repeated closing points, sampled arcs and all 32 gradient rings.
   let path = source.replace("</svg>", "<path stroke='black' d='M0 0 A1 1 0 1 0 2 0 Z'/><text>A</text></svg>")
