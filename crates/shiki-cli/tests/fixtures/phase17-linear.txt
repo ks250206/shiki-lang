@@ -884,7 +884,7 @@ trait Gone { fn gone(self: Self) -> Int { 1 } }
 impl Gone for Tok {}
 fn main() { let _ = Gone.gone(make_tok(1)); () }
 
-=== n_default_twice | SHK-T013 Conv.both cannot take a linear Self, because value already moved: Self is linear
+=== n_default_twice | SHK-T013 value already moved: Tok is linear
 trait Conv[T] { fn conv(self: Self) -> T
  fn both(self: Self) -> (T, T) { (self.conv(), self.conv()) } }
 impl Conv[Int] for Tok { fn conv(self: Tok) -> Int { close(self) } }

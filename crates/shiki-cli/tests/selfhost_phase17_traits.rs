@@ -1923,7 +1923,7 @@ fn stage_2_forms_never_fall_back() {
     let Some(case) = Case::new() else { return };
     for (file, reason, source) in FORMS {
         case.write(file, source);
-        for command in ["lint", "doc"] {
+        for command in ["fmt", "lint", "doc"] {
             let out = case.run(&[command, file]);
             assert!(
                 out.status.success(),
