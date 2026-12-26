@@ -14,9 +14,23 @@ static uint64_t key_hash(Slot v, size_t *budget) {
   --*budget;
   if (v.kind == TEXT || v.kind == OCTETS) {
     const unsigned char *p = v.ptr;
-    uint64_t h = UINT64_C(14695981039346656037);
-    for (size_t i = 0; i < v.u.len; ++i)
-      h = (h ^ p[i]) * UINT64_C(1099511628211);
+    size_t n = v.u.len;
+    uint64_t h = n;
+    // Unaligned views need no padding. Include the length to distinguish
+    // tails ending in zero bytes. Iteration uses the sorted key index.
+    while (n >= sizeof(uint64_t)) {
+      uint64_t word;
+      memcpy(&word, p, sizeof word);
+      h = (h ^ word) * UINT64_C(0x9e3779b185ebca87);
+      h = (h << 27) | (h >> 37);
+      p += sizeof word;
+      n -= sizeof word;
+    }
+    if (n) {
+      uint64_t tail = 0;
+      memcpy(&tail, p, n);
+      h ^= tail;
+    }
     return mix_word(h);
   }
   if (is_real(v)) {

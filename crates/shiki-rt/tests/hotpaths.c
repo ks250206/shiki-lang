@@ -980,7 +980,21 @@ static void cells(Context *ctx, Frame *f) {
   free(s);
 }
 
+static void hash_views(void) {
+  unsigned char data[33];
+  for (size_t i = 0; i < sizeof data; ++i) data[i] = (unsigned char)i;
+  for (size_t n = 0; n < sizeof data; ++n) {
+    unsigned char copy[32];
+    memcpy(copy, data + sizeof data - n, n);
+    Slot a = {.kind = TEXT, .ptr = data + sizeof data - n, .u.len = n};
+    Slot b = {.kind = OCTETS, .ptr = copy, .u.len = n};
+    uint64_t x, y;
+    assert(hash_key(NULL, a, &x) && hash_key(NULL, b, &y) && x == y);
+  }
+}
+
 int main(void) {
+  hash_views();
   // Direct Core formatting can exceed the public to_fixed limit of 18.
   char fixed[FIXED_CAP];
   double largest = -0x1.fffffffffffffp1023;
