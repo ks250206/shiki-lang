@@ -1040,3 +1040,56 @@ fn projection_and_phi_forwarding_keep_the_callers_pin() {
     assert!(run.of("relay").frameless && run.of("read").frameless);
     assert_eq!(run.counts.retain_count, 0);
 }
+
+#[test]
+fn final_field_and_view_reads_preserve_in_place_push() {
+    let bag = r#"struct Bag { xs: Array[Int], tag: Int }
+fn add(b: Bag, i: Int) -> Array[Int] {
+  let t = b.tag
+  b.xs.push(i + t)
+}
+fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  for i in 0..<128 { xs = add(Bag { xs, tag: 1 }, i) }
+  println(xs[127])
+}
+"#;
+    let view = r#"fn add(xs: Array[Int], i: Int) -> Array[Int] {
+  let v = xs.view(0, 1)
+  let first = v[0]
+  xs.push(first + i)
+}
+fn main() effects { Console } {
+  let mut xs = [1]
+  for i in 0..<128 { xs = add(xs, i) }
+  println(xs[128])
+}
+"#;
+    for src in [bag, view] {
+        let run = heap_run(src, "inline");
+        run.result.unwrap();
+        assert_eq!(run.output, "128\n");
+        assert!(
+            run.frames
+                .iter()
+                .any(|f| f.function == "add" && f.frameless)
+        );
+        assert_eq!((run.counts.cow_count, run.counts.cow_bytes), (0, 0));
+    }
+}
+
+#[test]
+fn handler_keeps_the_parent_alive_after_the_last_normal_projection() {
+    let src = r#"struct Bag { xs: Array[Int], tag: Int }
+fn read(b: Bag, i: Int) -> Int effects { Console } {
+  errdefer { println(b.xs) }
+  let a = b.xs.push(b.tag)
+  a[i]
+}
+fn main() effects { Console } { println(read(Bag { xs: [7], tag: 8 }, 3)) }
+"#;
+    let run = heap_run(src, "inline");
+    assert!(run.of("read").frameless);
+    assert_eq!(run.output, "[7]\n");
+    assert_eq!(run.result.unwrap_err().code, "SHK-R007");
+}

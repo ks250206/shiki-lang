@@ -247,7 +247,7 @@ impl OptConfig {
     /// Supports individual pass names (`inline`, `tail-rec`, `iterator-fusion`,
     /// `bounds-check-elim`, `const-fold`, `unreachable-blocks`, `escape-analysis`,
     /// `dead-value-elim`), native `rc-elision`, `reuse` (`perceus-reuse`),
-    /// `slot-compression` `composite-calls` and `heap-calls`, the Wasm emitter's `array-growth`,
+    /// `slot-compression`, `composite-calls` and `heap-calls`, the Wasm emitter's `array-growth`,
     /// `structured-control`, `range-facts` and `scalar-operands`, the `dce` group (`unreachable-blocks` +
     /// `dead-value-elim`), `all` / `*`, and `none` / empty tokens.
     pub fn disable_token(&mut self, token: &str) -> Result<(), UnknownOptPass> {

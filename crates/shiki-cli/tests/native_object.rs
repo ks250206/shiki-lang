@@ -1351,3 +1351,50 @@ fn main() effects { Console } {
         }
     }
 }
+
+/// Each view must survive the recursive call. A deep activation must not
+/// put all those bundles on the native stack before the depth check.
+#[cfg(unix)]
+#[test]
+fn wide_recursive_views_reach_the_depth_limit_on_eight_mib() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut src = String::from("fn wide(xs: Array[Int], n: Int) -> Int {\n");
+    for i in 0..18 {
+        src.push_str(&format!("  let v{i} = xs.view({i}, 24)\n"));
+    }
+    src.push_str("  let k = wide(xs, n + 1)\n  k");
+    for i in 0..18 {
+        src.push_str(&format!(" + v{i}[0]"));
+    }
+    src.push_str(&format!(
+        "\n}}\nfn main() effects {{ Console }} {{ println(wide({:?}, 0)) }}\n",
+        (0..24).collect::<Vec<_>>()
+    ));
+    fs::write(dir.join("式.shiki"), src).unwrap();
+    let built = build(dir, "wide.exe")
+        .env("SHIKI_OPT_DISABLE", "inline")
+        .env("SHIKI_NATIVE_SLOTS", "full")
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let report = String::from_utf8(built.stderr).unwrap();
+    assert!(
+        report
+            .lines()
+            .any(|l| l.contains("function=\"wide\"") && l.contains("call=root:stack-budget")),
+        "{report}"
+    );
+    let run = Command::new("/bin/sh")
+        .current_dir(dir)
+        .args(["-c", "ulimit -s 8192 && exec ./wide.exe"])
+        .env("SHIKI_NATIVE_COUNTS", "full")
+        .output()
+        .unwrap();
+    let err = String::from_utf8(run.stderr).unwrap();
+    assert_eq!(run.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("SHK-R005") && err.contains("frame_count=10000 "),
+        "{err}"
+    );
+}

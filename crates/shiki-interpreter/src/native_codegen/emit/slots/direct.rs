@@ -345,6 +345,19 @@ pub(in crate::native_codegen) fn direct_calls(
             }
         }
     }
+    for call in out.iter_mut().flatten() {
+        call.registers = composite && !call.uniform() && call.result.lanes().count() <= max_results;
+    }
+    // Reject oversized layouts before propagating exclusions through
+    // callers, so no member of a recursive component keeps a stale ABI.
+    for (id, f) in funcs.iter().enumerate() {
+        if let Ok(call) = &out[id]
+            && let Some(layout) = &call.heap
+            && !layout.fits_stack(f, &plans[id], &out)
+        {
+            out[id] = Err(Exclusion::Root("stack-budget", None));
+        }
+    }
     let mut work: Vec<_> = (0..funcs.len()).filter(|&n| out[n].is_err()).collect();
     while let Some(id) = work.pop() {
         for &n in &callers[id] {
@@ -353,9 +366,6 @@ pub(in crate::native_codegen) fn direct_calls(
                 work.push(n);
             }
         }
-    }
-    for call in out.iter_mut().flatten() {
-        call.registers = composite && !call.uniform() && call.result.lanes().count() <= max_results;
     }
     out
 }
@@ -685,6 +695,87 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.define_pair(id, value);
             } else {
                 self.define(id, value.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn core(src: &str) -> Program<Function> {
+        let ast = shiki_syntax::parse(src).unwrap();
+        let checked = crate::check(&ast).unwrap();
+        ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap()
+    }
+
+    #[test]
+    fn status_leaves_one_integer_result_on_both_x86_64_abis() {
+        let p = core(
+            r#"
+fn one(x: Int) -> Int { x + 1 }
+fn two(x: Int) -> Option[Int] { Some(x) }
+fn four(x: Int) -> (Int,Int,Int,Int) { (x,x,x,x) }
+fn five(x: Int) -> (Int,Int,Int,Int,Int) { (x,x,x,x,x) }
+fn main() effects { Console } {
+  let (a,b,c,d) = four(3)
+  let (j,k,l,m,n) = five(4)
+  println(a + b + c + d + j + k + l + m + n)
+}
+"#,
+        );
+        let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
+        for (target, limit) in [
+            ("x86_64-unknown-linux-gnu", 1),
+            (X64_MSVC, 1),
+            ("aarch64-apple-darwin", 4),
+            ("aarch64-unknown-linux-gnu", 4),
+        ] {
+            let calls = direct_calls(&p, true, direct_result_limit(target), &plan.functions, true);
+            for (name, lanes) in [("one", 1), ("two", 2), ("four", 4), ("five", 5)] {
+                let n = p
+                    .functions
+                    .iter()
+                    .position(|f| f.signature.item.name == name)
+                    .unwrap();
+                let call = calls[n].as_ref().unwrap();
+                assert_eq!(call.result.lanes().count(), lanes);
+                assert_eq!(call.registers, lanes <= limit, "{target} {name}");
+                assert_eq!(
+                    call.prefix(),
+                    1 + usize::from(call.heap.is_some()) + usize::from(lanes > limit)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn both_prelude_spellings_keep_their_native_kernels() {
+        let mut p = core(
+            r#"
+fn offset(s: String, k: Int) -> Int { s.len() + k }
+fn join(xs: Array[String], sep: String) -> String { xs[0] + sep }
+fn main() {}
+"#,
+        );
+        let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
+        for module in ["user", "<prelude>", ir::prelude::PATH] {
+            for (f, name) in p.functions.iter_mut().zip(["char_offset", "array_join"]) {
+                f.signature.item.name = format!("{module}::{name}");
+            }
+            let calls = direct_calls(&p, true, 4, &plan.functions, true);
+            let builtin = module != "user";
+            assert_eq!(
+                prelude_kernel(&p, &p.functions[0], Repr::Number(Scalar::I64)),
+                builtin.then_some(4)
+            );
+            assert_eq!(
+                sequence::kernel(&p, &p.functions[1], true),
+                builtin.then_some(0x1108)
+            );
+            for call in &calls[..2] {
+                assert_eq!(call.is_err(), builtin, "{module} {call:?}");
             }
         }
     }

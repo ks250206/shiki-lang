@@ -53,6 +53,12 @@ pub mod jit;
 
 const X64_MSVC: &str = "x86_64-pc-windows-msvc";
 
+/// Payload words in addition to the i32 status. Cranelift's ordinary
+/// x86-64 conventions have room for only two integer results in total.
+fn direct_result_limit(target: &str) -> usize {
+    if target.starts_with("aarch64") { 4 } else { 1 }
+}
+
 /// Host object ISA. JITBuilder selects its own flags.
 pub fn object_isa() -> Result<OwnedTargetIsa, String> {
     finish_object_isa(cranelift_native::builder()?, false)
@@ -1293,16 +1299,7 @@ fn generate_internal<M: Module>(
             for call in emit::slots::direct_calls(
                 program.program(),
                 config.option_repr && policy.heap_calls,
-                if m.isa()
-                    .triple()
-                    .architecture
-                    .to_string()
-                    .starts_with("aarch64")
-                {
-                    4
-                } else {
-                    1
-                },
+                direct_result_limit(&m.isa().triple().to_string()),
                 &plan.functions,
                 policy.composite_calls,
             ) {
