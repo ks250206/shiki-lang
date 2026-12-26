@@ -513,18 +513,28 @@ fn runtime_error_decodes_effect_and_cancellation_codes_278() {
 // The source-tree CLI can interpret the same WASI emitter as Stage 2.
 // Pass resolved source snapshots on stdin, without granting filesystem access.
 pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
-    let mut command = Command::new(std::env::current_exe().map_err(io)?);
-    #[cfg(not(shiki_embedded_stage2))]
-    {
-        let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler/main.shiki");
-        if !driver.is_file() {
-            return Ok(None);
+    let mut command = {
+        #[cfg(not(shiki_embedded_stage2))]
+        if std::env::var("SHIKI_FRONTEND").as_deref() != Ok("stage0")
+            && let Some(binary) = std::env::var_os("SHIKI_STAGE2_BIN")
+            && Path::new(&binary).is_file()
+        {
+            Command::new(binary)
+        } else {
+            let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler/main.shiki");
+            if !driver.is_file() {
+                return Ok(None);
+            }
+            let mut command = Command::new(std::env::current_exe().map_err(io)?);
+            command
+                .arg("run")
+                .arg(driver)
+                .args(["--target", "interpreter", "--stdin", "--"]);
+            command
         }
-        command
-            .arg("run")
-            .arg(driver)
-            .args(["--target", "interpreter", "--stdin", "--"]);
-    }
+        #[cfg(shiki_embedded_stage2)]
+        Command::new(std::env::current_exe().map_err(io)?)
+    };
     command.arg(stage);
     // Only a test sets this fault (`refuse` in compiler/main.shiki reports it).
     if let Some(fault) = std::env::var_os("SHIKI_TEST_CORE_FAULT") {
@@ -533,6 +543,7 @@ pub fn source_emitter(stage: &str) -> Fallible<Option<Command>> {
     command
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_STAGE2_BIN")
+        .env_remove("SHIKI_STAGE2_HANDOFF")
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_PIPELINE_TRACE");
     Ok(Some(command))
