@@ -98,7 +98,7 @@ Use the Stage 2 CLI with a synchronous, single-threaded benchmark. Save this exa
 - SIMD array loads and stores into packed numeric lanes count at the destination lane width. Plain Slot-to-Slot SIMD moves and scalar writes are excluded. Unchanged elements copied into a new array still count at the destination width (48 bytes per Slot).
 - Collecting `Map` keys or values and gathering or packing `std.data` columns do not count as element copies. Separate buffer transfers such as sorting the order index still count. Other exclusions include internal `realloc` moves, zeroing, bit casts, ordinary Slot assignments, computed results (including sorting and reversal), and transfers inside the host, providers or external libraries.
 
-```shiki
+```shiki stage2
 @bench
 @budget(allocs = 0, copy_bytes = 0)
 fn scalar() { assert 6 * 7 == 42 }

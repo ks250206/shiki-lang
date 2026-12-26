@@ -594,6 +594,7 @@
 {"path": "tests/packed-numeric/standalone.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/packed-numeric/wrapped.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/plot-scene/bezier_patterns_gradients.shiki", "category": "required_ok", "mode": "command"},
+{"path": "tests/plot-scene/bitmap_rasterizer_perf_parity.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/plot-scene/clip_rgba_cmyk.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/plot-scene/fonts.shiki", "category": "required_ok", "mode": "command"},
 {"path": "tests/plot-scene/greek.shiki", "category": "required_ok", "mode": "command"},
