@@ -5482,10 +5482,7 @@ fn wasm_text(cx: Context, s: State, at: ir.Span, value: Int, source: types.Ty) -
           let (s, z) = plain_complex(cx, s, at, mono.close(cx.p, source, at)?, value)?
           let real = types.Ty.TyF64
           let close = match units.dim_of(args[0]) {
-            Some(d) => {
-              let label = units.display_dim(d)
-              if label == "One" { ")" } else { ") " + label }
-            },
+            Some(d) => ") " + units.display_dim(d),
             None => ")",
           }
           return wasm_fields(cx, s, at, z, [(0, "", real), (1, "", real)], "Complex(", close)

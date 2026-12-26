@@ -229,18 +229,6 @@
         "stderr": ""
       }
     },
-    "diagnostics/derive_ord_float.shiki": {
-      "status": "assigned_issue",
-      "issue": "#591",
-      "reason": "the Stage 2 checker accepts derive(Ord) with an F64 field",
-      "outcome": "mismatch",
-      "diagnostic": "auto: built",
-      "native": {
-        "exit": 0,
-        "stdout": "{\"abiVersion\":3,\"backend\":\"native\",\"compilerVersion\":\"0.10.0\",\"features\":[],\"schemaVersion\":1,\"sha256\":\"<sha256>\",\"target\":\"<target>\"}\n",
-        "stderr": ""
-      }
-    },
     "diagnostics/unknown_label.shiki": {
       "status": "assigned_issue",
       "issue": "#591",

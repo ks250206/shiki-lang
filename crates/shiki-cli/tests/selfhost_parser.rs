@@ -488,6 +488,16 @@ match fmt.format_source(s) {
                 ! SHK-T001 30 31 async generator fn must declare an AsyncStream[T] result\n\
                 ! SHK-T001 30 31 async generator fn must declare an AsyncStream[T] result\n"
             }
+            // ADR 0402 reserves where clauses for const Nat comparisons.
+            "fn f() where T: X {}" => {
+                "Error 0 20\nProgram 0 20\n\
+                ! SHK-P001 14 15 a `where` clause compares const Nat parameters, as in `where N >= 1`; write a trait bound in the type parameter list, as in [T: Show]\n\
+                ! SHK-P001 14 15 a `where` clause compares const Nat parameters, as in `where N >= 1`; write a trait bound in the type parameter list, as in [T: Show]\n"
+            }
+            // ADR 0406 permits F32 quantities alongside F64.
+            "fn f(x: Quantity[F32, Meter]) {}" => {
+                "Type 8 28\nBlock 30 32\nFunction 0 32\nProgram 0 32\nok\n"
+            }
             _ => &want,
         };
         if got != want {

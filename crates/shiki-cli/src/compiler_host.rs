@@ -938,6 +938,13 @@ pub fn register_source(original: String, translated: String) {
     TRANSLATIONS.with_borrow_mut(|map| map.insert(original, entry));
 }
 
+/// Stage 1 calls the host directly, bypassing the native callback trampoline.
+/// Nested queries must run in a separate compiler process in both cases.
+pub fn invoke_stage1(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
+    let _guard = CallbackDepthGuard::enter();
+    invoke(name, args)
+}
+
 /// Arguments are UTF-8 strings. Process.spawn flattens to driver, cwd, argv.
 /// Output fields follow the declaration order in compiler/shapes.shiki.
 pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
