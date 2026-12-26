@@ -67,7 +67,17 @@ SAMPLES = ("examples/hello.shiki", "examples/database/main.shiki", "examples/dat
            "examples/plot/main.shiki", "examples/plot/chart.shiki",
            "examples/plot/save.shiki", "examples/plot/notebook.shiki")
 BASELINE = "specification/edition-2026.json"
-WASI_MODULES = ("shiki_providers.wasm", "shiki.wasm")
+WASI_PROVIDER_PROFILE = "wasm-release"
+WASI_PROVIDER_DOMAINS = (
+    ("exact", "exact,wasm-builtins"),
+    ("pattern", "pattern,wasm-builtins"),
+    ("crypto", "crypto,wasm-builtins"),
+    ("compress", "compress,wasm-builtins"),
+    ("formats", "formats"),
+    ("unicode", "unicode"),
+)
+WASI_DOMAIN_MODULES = tuple(f"shiki_providers_{domain}.wasm" for domain, _ in WASI_PROVIDER_DOMAINS)
+WASI_MODULES = ("shiki_providers.wasm", *WASI_DOMAIN_MODULES, "shiki.wasm")
 WASI_PACKAGES = "wasi-packages.json"
 NATIVE_PROVIDERS = ("providers", "host_providers", "gpu")
 NATIVE_PACKAGES = "native-packages.json"
@@ -115,9 +125,10 @@ def run(*args, cwd=ROOT):
                           encoding="utf-8", timeout=180).stdout
 
 
-def cargo_artifacts(*args, env=None):
+def cargo_artifacts(*args, env=None, profile="release"):
+    profile_args = ["--release"] if profile == "release" else ["--profile", profile]
     output = subprocess.run(
-        ["cargo", "build", "--release", "--locked", "-p", *args, "--message-format=json-render-diagnostics"],
+        ["cargo", "build", *profile_args, "--locked", "-p", *args, "--message-format=json-render-diagnostics"],
         stdout=subprocess.PIPE, cwd=ROOT, env=env, check=True, timeout=1800,
     )
     return [a for a in map(json.loads, output.stdout.splitlines()) if a["reason"] == "compiler-artifact"]
@@ -128,11 +139,72 @@ def cargo_packages():
     return {p["id"]: p for p in metadata["packages"]}
 
 
-def build_wasi():
+def strip_wasm_custom_sections(data, drop=("name", "producers")):
+    """Drop non-essential custom sections from a core Wasm module without external tools."""
+    if not data.startswith(b"\0asm\x01\0\0\0"):
+        return data
+    out = bytearray(data[:8])
+    at, end = 8, len(data)
+    while at < end:
+        start, kind = at, data[at]
+        at += 1
+        size = shift = 0
+        while True:
+            byte = data[at]
+            at += 1
+            size |= (byte & 0x7f) << shift
+            if byte < 0x80:
+                break
+            shift += 7
+        section_end = at + size
+        keep = True
+        if kind == 0:
+            name_len = nshift = 0
+            nat = at
+            while True:
+                byte = data[nat]
+                nat += 1
+                name_len |= (byte & 0x7f) << nshift
+                if byte < 0x80:
+                    break
+                nshift += 7
+            name = data[nat:nat + name_len].decode("utf-8", errors="replace")
+            if name in drop:
+                keep = False
+        if keep:
+            out.extend(data[start:section_end])
+        at = section_end
+    return bytes(out)
+
+
+def stage_provider_wasm(source, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Cargo can hard-link profile outputs to its cached build artifacts.
+    destination.unlink(missing_ok=True)
+    destination.write_bytes(strip_wasm_custom_sections(source.read_bytes()))
+
+
+def build_wasi(target_dir=None):
     # Reserve enough guest stack for the evaluator before embedding the runner.
     runner_env = dict(os.environ, CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS=
                       "-C link-arg=-zstack-size=33554432 -C strip=symbols")
-    artifacts = cargo_artifacts("shiki-providers", "--target", "wasm32-wasip1")
+    if target_dir is None:
+        target_dir = ROOT / "target"
+    wasm_release = target_dir / "wasm32-wasip1" / WASI_PROVIDER_PROFILE / "shiki_providers.wasm"
+    release_dir = target_dir / "wasm32-wasip1/release"
+    artifacts = cargo_artifacts(
+        "shiki-providers", "--target", "wasm32-wasip1", profile=WASI_PROVIDER_PROFILE
+    )
+    if wasm_release.is_file():
+        stage_provider_wasm(wasm_release, release_dir / "shiki_providers.wasm")
+    for domain, features in WASI_PROVIDER_DOMAINS:
+        artifacts += cargo_artifacts(
+            "shiki-providers", "--target", "wasm32-wasip1",
+            "--no-default-features", "--features", features,
+            profile=WASI_PROVIDER_PROFILE,
+        )
+        if wasm_release.is_file():
+            stage_provider_wasm(wasm_release, release_dir / f"shiki_providers_{domain}.wasm")
     artifacts += cargo_artifacts("shiki-cli", "--bin", "shiki", "--target", "wasm32-wasip1", env=runner_env)
     return {a["package_id"] for a in artifacts}
 
@@ -150,7 +222,7 @@ def copy_wasi(source, destination):
 def export_wasi(release, directory, revision=None):
     if revision is None:
         revision = run("git", "rev-parse", "HEAD").strip()
-    ids = build_wasi()
+    ids = build_wasi(release.parents[1])
     packages = cargo_packages()
     # Workspace IDs contain absolute checkout paths. Only external crates need notices.
     records = [{key: packages[pid][key] for key in PACKAGE_FIELDS}
@@ -418,6 +490,14 @@ def smoke(work, version, target, revision=None):
         and (revision is None or version_meta["commit"] == revision),
         f"version metadata mismatch: {version_meta}",
     )
+    # Only the unpacked distribution is available here, without the guide sources.
+    listing = cli("guide", "list")
+    require("generics" in listing and "\x1b" not in listing, "invalid offline guide list")
+    for lang, label in (("en", "Example"), ("ja", "例")):
+        page = cli("guide", "generics", "--lang", lang)
+        require(f"{label} (main.shiki)" in page and "fn main()" in page
+                and "shiki run main.shiki" in page and "\x1b" not in page,
+                f"invalid offline guide for {lang}")
     doctor = json.loads(cli("doctor", "--format=json"))
     require(
         doctor["version"] == version
@@ -742,7 +822,7 @@ def main():
             if wasi_dir:
                 provider_ids = stage_wasi(Path(wasi_dir), wasi_release, packages, revision=revision)
             else:
-                provider_ids = build_wasi()
+                provider_ids = build_wasi(target_dir)
                 copy_wasi(release, wasi_release)
             native_files, native_ids, bridge = stage_prepared(
                 Path(prepared_dir), providers_root / "release", host, packages, revision=revision
@@ -752,7 +832,7 @@ def main():
             providers_dir = providers_root
         else:
             provider_ids = (stage_wasi(Path(wasi_dir), release, packages, revision=revision)
-                            if wasi_dir else build_wasi())
+                            if wasi_dir else build_wasi(target_dir))
             provider_ids.update(build_native_deps())
             for name in NATIVE_PROVIDERS:
                 archive, data = read_native_archive(target_dir / "release", name, host)

@@ -445,6 +445,11 @@ match fmt.format_source(s) {
                 literal::escape(&d.message)
             )),
         }
+        // ADR 0429 adds @budget to the self-hosted parser's suggestions.
+        let want = want.replace(
+            "valid attributes: @test, @bench,",
+            "valid attributes: @test, @bench, @budget,",
+        );
         // ADR 0319 accepts punning and pure defaults. The second colon
         // in a malformed named argument is now the offending token.
         let want = match s.as_str() {

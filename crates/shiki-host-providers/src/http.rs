@@ -77,18 +77,26 @@ pub(crate) fn headers_for_upgrade(args: &Args<'_>, i: usize) -> Result<HeaderMap
 }
 
 fn headers_with_host(args: &Args<'_>, i: usize, allow_host: bool) -> Result<HeaderMap> {
-    let items = args.items(i)?;
+    // Borrow the flat ABI list directly. HeaderMap owns the validated
+    // names and values, so no intermediate Vec of slices is needed.
+    let items = args.list(i)?;
     if items.len() > 200 {
         return Err("too many HTTP headers".into());
     }
-    let mut output = HeaderMap::with_capacity(items.len() / 2);
+    let (pairs, tail) = items.as_chunks::<2>();
+    if !tail.is_empty() {
+        return Err("missing host argument".into());
+    }
+    let mut output = HeaderMap::with_capacity(pairs.len());
     let mut size = 0;
-    for pair in items.as_chunks::<2>().0 {
-        size += pair[0].len() + pair[1].len() + 4;
+    for [key, value] in pairs {
+        let key = args.part(key).ok_or("missing host argument")?;
+        let value = args.part(value).ok_or("missing host argument")?;
+        size += key.len() + value.len() + 4;
         if size > LIMIT {
             return Err("HTTP headers exceed 64 KiB".into());
         }
-        let name = HeaderName::from_bytes(pair[0])?;
+        let name = HeaderName::from_bytes(key)?;
         if name.as_str() == "host" {
             if !allow_host {
                 return Err("reserved HTTP header".into());
@@ -96,7 +104,7 @@ fn headers_with_host(args: &Args<'_>, i: usize, allow_host: bool) -> Result<Head
             if output.contains_key(HOST) {
                 return Err("duplicate Host header".into());
             }
-            output.insert(HOST, validate_host_header(pair[1])?);
+            output.insert(HOST, validate_host_header(value)?);
             continue;
         }
         // The transport owns the destination, frame boundaries and upgrades.
@@ -114,7 +122,7 @@ fn headers_with_host(args: &Args<'_>, i: usize, allow_host: bool) -> Result<Head
         ) {
             return Err("reserved HTTP header".into());
         }
-        output.append(name, HeaderValue::from_bytes(pair[1])?);
+        output.append(name, HeaderValue::from_bytes(value)?);
     }
     Ok(output)
 }

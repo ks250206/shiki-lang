@@ -297,7 +297,12 @@ pub fn jit(
         Requested::Core if forced_legacy() => return Ok(None),
         _ => {}
     }
-    match specialized.map_or_else(|| jit::compile(checked), jit::compile_verified) {
+    let compile = if command == "test" {
+        jit::compile_tests
+    } else {
+        jit::compile
+    };
+    match specialized.map_or_else(|| compile(checked), jit::compile_verified) {
         Ok(compiled) => Ok(Some(compiled)),
         Err(Rejection::Unsupported(u)) => {
             record(command, "jit", "unsupported", Some(JIT_UNSUPPORTED));

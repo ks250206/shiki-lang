@@ -16,3 +16,12 @@ shiki-interpreter = { path = "crates/shiki-interpreter" }
 stacker = "0.1.25"
 shiki-wit = { path = "crates/shiki-wit" }
 shiki-rt = { path = "crates/shiki-rt" }
+
+# Size-optimized profile for WASI provider reactors (ADR 0414, #791).
+# Keeps native release archives fast (`release` stays opt-level 3 without LTO).
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

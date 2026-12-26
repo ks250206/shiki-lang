@@ -23,6 +23,26 @@ description: Set up VS Code, shiki lsp, shiki repl, shiki notebook, shiki mcp, c
   ```
   `[trap]` marks an instruction that may fail, and `@2:59..64` is a byte range in source file 2. The format is described in [ADR 0261](https://github.com/ks250206/shiki-lang/blob/main/specification/0261-core-ir-verifier-and-deterministic-dump.md). From the CLI, `shiki build app.shiki --target core-ir` prints the same dump for a program within the Core subset without running it ([ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)).
 
+## Write a test
+
+<!-- shiki-guide testing: Check behavior with @test and assert -->
+
+Mark a function with `@test` and use `assert` to check each expected result. Run the file with `shiki test`. No `main` function is required.
+
+```shiki
+fn square(x: Int) -> Int { x * x }
+
+@test
+fn negative_input() {
+  assert square(-3) == 9
+}
+
+@test
+fn zero_input() {
+  assert square(0) == 0
+}
+```
+
 ## Run Stage 2 tests in CI
 
 The Stage 2 compiler expands `@test` declarations into a versioned `TestPlan` (`schemaVersion: 1`). List cases before running them to see IDs, names, locations, hooks, parameters, snapshot flags and timeout overrides. Listing includes `@test(ignore)` and `@test(skip)` and never runs a case.
@@ -68,3 +88,25 @@ shiki bench benchmarks/gpu/chain.shiki --target cpu,gpu --format json
 In v0.8.0, `cpu` selects the CPU Core VM. A GPU-enabled Stage 2 CLI can measure `gpu` and `cpu,gpu` offline. Each GPU iteration waits for completion, even when the result only goes to `bench.black_box`. Use `SHIKI_OPT_DISABLE=tensor_fusion` to time separate dispatches. Comparisons require code supported by every selected target. A missing GPU adapter reports `SHK-B002`.
 
 Stage 1/2 time native calls in one process by default. For a standalone stage binary, targets outside `native`, `cpu`, `gpu` and the CPU/GPU pair require the Rust `shiki` executable beside the stage binary or its path in `SHIKI_BENCH_DRIVER`.
+
+### Check a Native memory budget
+
+Use the Stage 2 CLI with a synchronous, single-threaded benchmark. Save this example as `scalar.shiki`. Set either limit or both.
+
+- `allocs` counts each new owning runtime header once, even when its payload needs a separate allocator call. HAMT tables and nodes each count. Growing an existing object with `realloc`, retaining a reference, allocating frames or scratch space, and building a `Map` order index or a text rank directory add zero.
+- `copy_bytes` counts explicit runtime buffer transfers, including string construction and growth, formatting and sorting buffers, and network argument packing and result copies at the runtime boundary. Array ranges, updates, appends, flattening and HAMT node copies count at the destination width. Copy-on-write counts once. `StrFromBytes` and `DensePack` count one per byte written and zero when sharing a byte array.
+- SIMD array loads and stores into packed numeric lanes count at the destination lane width. Plain Slot-to-Slot SIMD moves and scalar writes are excluded. Unchanged elements copied into a new array still count at the destination width (48 bytes per Slot).
+- Collecting `Map` keys or values and gathering or packing `std.data` columns do not count as element copies. Separate buffer transfers such as sorting the order index still count. Other exclusions include internal `realloc` moves, zeroing, bit casts, ordinary Slot assignments, computed results (including sorting and reversal), and transfers inside the host, providers or external libraries.
+
+```shiki stage2
+@bench
+@budget(allocs = 0, copy_bytes = 0)
+fn scalar() { assert 6 * 7 == 42 }
+```
+
+```sh
+shiki bench scalar.shiki --target native --check-budget
+shiki bench scalar.shiki --target native --check-budget --json
+```
+
+After warmup, calibration and timing, `--check-budget` runs ten extra calls with fresh counters. Use repeatable inputs. The report shows the highest single-call value for each limit and its probe number. Equality passes. One extra allocation or byte makes the command exit with status 1. Omit the flag for timing alone. Static `@no_alloc` checks remain independent.

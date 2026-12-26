@@ -17,6 +17,7 @@ mod development;
 mod fmt;
 #[cfg(not(target_family = "wasm"))]
 mod frontend;
+mod guide;
 mod imports;
 #[cfg(not(target_family = "wasm"))]
 mod interop;
@@ -39,6 +40,8 @@ mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
 mod rewrite;
+#[cfg(not(target_family = "wasm"))]
+mod show;
 mod stage2_detect;
 #[cfg(not(target_family = "wasm"))]
 use shiki_compiler::stage2_query;
@@ -378,10 +381,13 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
        shiki doc [file.shiki|directory|std.module] [--format json]
-       shiki bench [file.shiki|directory|--suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
+       shiki show NAME [--impls] [--json]
+       shiki bench [file.shiki|directory|--suite arrays] [--json] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
                    [--target cpu|gpu|interpreter|jit|native|wasm|wasip2|wasm-gc|js] (comma-separated targets allowed)
+                   [--check-budget] (Native @bench only)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
+       shiki guide [list|TOPIC] [--lang en|ja]
        shiki explain CODE [--format json]
        shiki update [directory] [--registry DIR]
        shiki new <directory> [--lib] [--name NAME]
@@ -402,6 +408,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki policy explain [file.shiki|directory] [--json|--format json]
        shiki policy check [file.shiki|directory] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]
        Cache option for check/run/test/build/bench/lsp: --no-cache
+       shiki <check|test|run> [file.shiki|package] --cache-report[=json] (single Stage 2 invocation)
        Project options for check/run/test/build/prove/profile/sbom/policy: --locked --offline --registry DIR
        Workspace options for fmt/check/lint/test/doc/build: --workspace -p|--package NAME
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
@@ -633,6 +640,11 @@ fn command() -> ExitCode {
     if let Some(code) = help(&argv) {
         return code;
     }
+    if let [cmd, rest @ ..] = argv.as_slice()
+        && cmd == "guide"
+    {
+        return guide::command(rest);
+    }
     #[cfg(not(target_family = "wasm"))]
     if let Some(cmd) = argv.first() {
         let _ = CURRENT_COMMAND.set(cmd.clone());
@@ -646,6 +658,10 @@ fn command() -> ExitCode {
         shiki_compiler::incremental::options(&mut argv);
     }
     #[cfg(not(target_family = "wasm"))]
+    if argv.first().is_some_and(|cmd| cmd == "show") {
+        return show::command(&argv[1..]);
+    }
+    #[cfg(not(target_family = "wasm"))]
     if let Some(code) = reject_unsupported_workspace_flags(&argv) {
         return code;
     }
@@ -654,6 +670,16 @@ fn command() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     if let Some(code) = frontend::dispatch(&argv) {
         return code;
+    }
+    // The external driver takes the report on dispatch. The embedded
+    // driver finishes it before a handoff. A pending report here means
+    // there was no Stage 2 invocation (including watch and batch routes).
+    #[cfg(not(target_family = "wasm"))]
+    if shiki_compiler::incremental::report::enabled() {
+        return usage_error_maybe_json(
+            "--cache-report requires a single Stage 2 check, test or run and cannot be used with Stage 0, --watch, --all, --workspace or -p/--package",
+            argv.windows(2).any(|w| w == ["--format", "json"]),
+        );
     }
     if NO_DBG.get() == Some(&true)
         && let Some(i) = argv
@@ -2577,9 +2603,11 @@ const COMMANDS: &[&str] = &[
     "science",
     "lint",
     "doc",
+    "show",
     "bench",
     "debug",
     "fuzz",
+    "guide",
     "explain",
     "update",
     "new",
@@ -2609,6 +2637,8 @@ const COMMANDS: &[&str] = &[
 ];
 const OPTIONS: &[&str] = &[
     "--stdin",
+    "--impls",
+    "--cache-report",
     "--locked",
     "--offline",
     "--registry",
@@ -2626,6 +2656,7 @@ const OPTIONS: &[&str] = &[
     "--watch",
     "--coverage-lcov",
     "--junit",
+    "--lang",
     "--explain",
     "--release",
     "--profile",
@@ -3854,9 +3885,11 @@ fn execute(
         }
         return Ok(ExitCode::SUCCESS);
     }
-    // Matrix and NDArray use const-generic shapes that the frozen seed
-    // cannot specialize. Compile the resolved package with the same Shiki
-    // monomorphizer as WasmGC, then use the selected Core backend.
+    // The export codecs need the portable provider facades and the same
+    // reachable Shiki monomorphizer as const-generic Matrix and NDArray.
+    #[cfg(not(target_family = "wasm"))]
+    let export = matches!(target, Some("native" | "jit"))
+        && diagnostics.modules.iter().any(|m| m == "std.plot.export");
     #[cfg(not(target_family = "wasm"))]
     let mut numeric = if (cmd == "run"
         || (cmd == "build" && matches!(target, Some("native" | "js")) && bindings.is_none()))
@@ -3864,15 +3897,17 @@ fn execute(
         && pipeline::requested() != pipeline::Requested::Legacy
         && !(cmd == "build" && target == Some("native") && pipeline::native_runner())
         && matches!(target, Some("native" | "jit" | "js" | "interpreter") | None)
-        && has_numeric_imports()
-        && (target == Some("jit")
-            || pipeline::requested() == pipeline::Requested::Core
-            || checked.typed_spans().any(|(_, t)| {
-                matches!(
-                    t,
-                    shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Tensor(..))
-                )
-            })) {
+        && !(export && target == Some("native"))
+        && (export
+            || has_numeric_imports()
+                && (target == Some("jit")
+                    || pipeline::requested() == pipeline::Requested::Core
+                    || checked.typed_spans().any(|(_, t)| {
+                        matches!(
+                            t,
+                            shiki_interpreter::Ty::Numeric(shiki_syntax::Numeric::Tensor(..))
+                        )
+                    }))) {
         match backend::numeric_core(&diagnostics.original, &diagnostics.modules) {
             Ok(package) => Some(package),
             Err(d) => return emitted(d),
@@ -4244,7 +4279,7 @@ fn execute(
                 // The WASI emitter understands the original syntax. Seed-only
                 // rewrites such as Http.post -> Http.request would change its
                 // operation names and source spans.
-                if package {
+                if package || export {
                     &diagnostics.original
                 } else {
                     core_sources

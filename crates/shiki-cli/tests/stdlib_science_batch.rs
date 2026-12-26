@@ -619,3 +619,17 @@ fn plot_bezier_patterns_gradients_and_transforms_712() {
     );
     assert_eq!(interpreted, native);
 }
+
+#[test]
+fn plot_bitmap_rasterizer_strip_culling_and_hatch_parity_779() {
+    let interpreted = repo_fixture(
+        "plot-scene/bitmap_rasterizer_perf_parity.shiki",
+        INTERPRETER,
+    );
+    assert!(interpreted.ends_with("ok\n"));
+    let native = repo_fixture(
+        "plot-scene/bitmap_rasterizer_perf_parity.shiki",
+        &["--target", "native"],
+    );
+    assert_eq!(interpreted, native);
+}

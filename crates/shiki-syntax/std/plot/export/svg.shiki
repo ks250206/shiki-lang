@@ -2066,7 +2066,12 @@ pub fn parse_limited(svg: String, max_marks: Int, max_points: Int) -> Result[Sce
       h = v[3]
       for pair in [("width", w), ("height", h)] {
         let dim = el.attr(pair.0).ok_or("missing physical size")?
-        if !dim.ends_with("mm") || pair.1 <= 0.0 || pair.1 > 3402.0 || (number(dim.replace("mm", ""))? * 72.0 / 25.4 - pair.1).abs() > 0.01 {
+        if !dim.ends_with("mm") || pair.1 <= 0.0 || pair.1 > 3402.0 {
+          return Err("expected size in mm and coordinates in pt")
+        }
+        // Some exporters round the viewBox to whole points.
+        let points = number(dim.replace("mm", ""))? * 72.0 / 25.4
+        if (points - pair.1).abs() > 0.01 && points.round() != pair.1 {
           return Err("expected size in mm and coordinates in pt")
         }
       }

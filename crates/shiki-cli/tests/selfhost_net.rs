@@ -950,7 +950,7 @@ const FORTUNES: &[&str] = &[
     "Emacs is a nice operating system, but I prefer UNIX. — Tom Christaensen",
     "Any program that runs right is obsolete.",
     "A list is only as strong as its weakest link. — Donald Knuth",
-    "Feature: A bug with seniority.",
+    "Feature: A bug with seniority. &amp; {}",
     "Computers make very fast, very accurate mistakes.",
     "<script>alert(\"This should not be displayed in a browser alert box.\");</script>",
     "フレームワークのベンチマーク",
@@ -1054,6 +1054,12 @@ fn techempower_is_one_native_server() {
         table(&case.path("techempower.sqlite3"), &sql);
     };
     case.build("app", None);
+    // Both request-only paths are reachable. Neither should link the peer
+    // lookup, which remains available to public web.accept (server_ext).
+    if let Some(table) = symbols(&case.path("app")) {
+        assert!(table.contains("shiki_host_v2_http_accept"));
+        assert!(!table.contains("shiki_host_v2_http_remote_addr"));
+    }
     let mut binaries = vec!["app"];
     if let Some(cc) = sanitizer(case.dir.path()) {
         case.build("app-san", Some(&cc));
@@ -1061,6 +1067,21 @@ fn techempower_is_one_native_server() {
     }
     for exe in binaries {
         seed();
+        // A finite budget shared by two lanes, on one kept connection.
+        let concurrent = spawn(case.native(exe, 4, &["4", &at, "2"]));
+        let mut kept = Client::open(&at);
+        assert_eq!(kept.get("/missing").0, 404);
+        assert_eq!(
+            kept.get("/fortunes"),
+            (200, "text/html; charset=utf-8".into(), fortunes_page())
+        );
+        assert_eq!(kept.get("/db").0, 200);
+        assert_eq!(kept.get("/plaintext").2, "Hello, World!");
+        let result = finish(concurrent);
+        assert!(result.status.success(), "{result:?}");
+        balanced(&text(&result.stderr));
+        drop(kept);
+
         // 40 requests on kept connections, 20 beside the silent client, one
         // abandoned, three after the fault.
         let server = spawn(case.native(exe, 4, &["64", &at]));

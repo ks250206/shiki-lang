@@ -162,3 +162,64 @@ impl SqlPolicy {
         database.transact(control, plan, &params, read)
     }
 }
+
+#[cfg(all(test, feature = "sql"))]
+impl Default for Control {
+    fn default() -> Self {
+        Self {
+            task: 0,
+            flag: Flag(std::ptr::null()),
+            deadlines: vec![],
+        }
+    }
+}
+
+#[cfg(all(test, feature = "sql", unix))]
+#[test]
+fn sqlite_progress_uses_only_the_current_task_flag() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let file = tempfile::NamedTempFile::new().unwrap();
+    rusqlite::Connection::open(file.path()).unwrap().execute_batch(
+        "CREATE TABLE t(n); WITH RECURSIVE a(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM a WHERE n<2000) INSERT INTO t SELECT * FROM a"
+    ).unwrap();
+    let db: guard::Database = serde_json::from_value(serde_json::json!({
+        "path": file.path(), "transactions": {"sum": ["SELECT sum(n) FROM t"]}
+    }))
+    .unwrap();
+    let run = |flag: &AtomicU32, cancel, prior_runs| {
+        let control = Control {
+            flag: Flag(flag),
+            ..Control::default()
+        };
+        db.transact(
+            &control,
+            db.plan("sum").unwrap(),
+            &[vec![]],
+            |stmt, _, _| {
+                assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), prior_runs);
+                // Raise only after the host's pre-execution check. The VM must
+                // interrupt inside step, independently of the pre-commit check.
+                if cancel {
+                    flag.store(1, Ordering::SeqCst);
+                }
+                let value = stmt.query_row([], |row| row.get::<_, i64>(0));
+                if cancel {
+                    assert_eq!(
+                        value.unwrap_err().sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::OperationInterrupted)
+                    );
+                } else {
+                    assert_eq!(value.unwrap(), 2_001_000);
+                }
+                Ok(())
+            },
+        )
+    };
+    let first = AtomicU32::new(0);
+    assert!(run(&first, true, 0).is_err());
+    let old = AtomicU32::new(0);
+    run(&old, false, 0).unwrap();
+    old.store(1, Ordering::SeqCst);
+    run(&AtomicU32::new(0), false, 1).unwrap();
+    assert!(run(&AtomicU32::new(0), true, 2).is_err());
+}

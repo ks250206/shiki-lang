@@ -61,6 +61,162 @@ fn pattern_tile_dims(tile: s.TilePattern, scale: F64) -> (Int, Int) {
   (tw, th)
 }
 
+struct PreparedEdges {
+  edges: Array[(F64, F64, F64, F64, Int)],
+  ymin: Int,
+  ymax: Int,
+  xmin: Int,
+  xmax: Int,
+  sorted: Bool,
+}
+
+struct PrepClipPathData {
+  nl: Int,
+  nt: Int,
+  nr: Int,
+  nb: Int,
+  pe: PreparedEdges,
+}
+
+struct PrepBitmapData {
+  tile: s.RasterTile,
+  rgba: Bool,
+  bpp: Int,
+  sx: F64,
+  sy: F64,
+  x0: F64,
+  y0: F64,
+  x1: F64,
+  y1: F64,
+  fy0: Int,
+  fy1: Int,
+}
+
+struct PrepSegment {
+  x: F64,
+  y: F64,
+  u: F64,
+  v: F64,
+  dx: F64,
+  dy: F64,
+  inv: F64,
+  horizontal: Bool,
+  slope: F64,
+  half: F64,
+  xmin: Int,
+  xmax: Int,
+  ymin: Int,
+  ymax: Int,
+}
+
+struct PrepDrawStrokeData {
+  ink: color.Rgba,
+  red: F64,
+  green: F64,
+  blue: F64,
+  rr: Int,
+  gg: Int,
+  bb: Int,
+  radius: F64,
+  bound: F64,
+  segs: Array[PrepSegment],
+  ymin: Int,
+  ymax: Int,
+}
+
+struct PrepDrawFillData {
+  ink: color.Rgba,
+  red: F64,
+  green: F64,
+  blue: F64,
+  rr: Int,
+  gg: Int,
+  bb: Int,
+  pe: PreparedEdges,
+  eo: Bool,
+}
+
+struct PrepPathLinearData {
+  pe: PreparedEdges,
+  eo: Bool,
+  g: s.LinearGradient,
+  inv_opt: Option[s.Matrix],
+  dx: F64,
+  dy: F64,
+  len2: F64,
+  fallback_c: color.Rgba,
+}
+
+struct PrepPathPatternData {
+  pe: PreparedEdges,
+  eo: Bool,
+  tile: s.TilePattern,
+  tidx: Int,
+  inv: s.Matrix,
+  axis_aligned: Bool,
+}
+
+enum PrepMark {
+  ClipRect(Int, Int, Int, Int),
+  ClipPath(PrepClipPathData),
+  EndClip,
+  Bitmap(PrepBitmapData),
+  DrawStroke(PrepDrawStrokeData),
+  SolidFill(PrepDrawFillData),
+  PathLinear(PrepPathLinearData),
+  PathPattern(PrepPathPatternData),
+}
+
+fn prepare_draw_shape(shape: s.Shape, scale: F64, w: Int, h: Int) -> Result[Option[PrepMark], String] {
+  let ink = shape.ink
+  let red = 255.0 * ink.r
+  let green = 255.0 * ink.g
+  let blue = 255.0 * ink.b
+  let rr = floor(red + 0.5)
+  let gg = floor(green + 0.5)
+  let bb = floor(blue + 0.5)
+  if shape.width > 0.0 {
+    let radius = 0.5 * shape.width * scale
+    let bound = radius + 0.5
+    let raw_segs = segments(shape)?
+    if raw_segs.is_empty() {
+      return Ok(None)
+    }
+    let mut segs: Array[PrepSegment] = []
+    let mut ymin = h
+    let mut ymax = -1
+    for segment in raw_segs {
+      let x = scale * segment.a.x - 0.5
+      let y = scale * segment.a.y - 0.5
+      let u = scale * segment.b.x - 0.5
+      let v = scale * segment.b.y - 0.5
+      let dx = u - x
+      let dy = v - y
+      let inv = 1.0 / (dx * dx + dy * dy).max(1e-14)
+      let horizontal = dy.abs() <= 1e-10
+      let slope = if horizontal { 0.0 } else { dx / dy }
+      let half = bound * (1.0 + slope.abs())
+      let sxmin = floor(x.min(u) - bound)
+      let sxmax = floor(x.max(u) + bound)
+      let symin = floor(y.min(v) - bound)
+      let symax = floor(y.max(v) + bound)
+      ymin = ymin.min(symin)
+      ymax = ymax.max(symax)
+      segs = segs.push(PrepSegment { x, y, u, v, dx, dy, inv, horizontal, slope, half, xmin: sxmin, xmax: sxmax, ymin: symin, ymax: symax })
+    }
+    if ymax < 0 || ymin >= h {
+      return Ok(None)
+    }
+    Ok(Some(PrepMark.DrawStroke(PrepDrawStrokeData { ink, red, green, blue, rr, gg, bb, radius, bound, segs, ymin, ymax })))
+  } else {
+    let pe = build_edges_unit_slope(shape.contours, scale, w, h)
+    if pe.edges.is_empty() || pe.ymax < 0 || pe.ymin >= h || pe.xmax < 0 || pe.xmin >= w {
+      return Ok(None)
+    }
+    Ok(Some(PrepMark.SolidFill(PrepDrawFillData { ink, red, green, blue, rr, gg, bb, pe, eo: false })))
+  }
+}
+
 /// Distance coverage for round strokes. Polygon fills use a non-zero winding
 /// scanline with fractional end pixels and four vertical samples per row.
 pub fn rasterize(page: s.Scene, dpi: Int, faces: Array[fonts.Face]) -> Result[image.Image, String] {
@@ -71,51 +227,186 @@ pub fn rasterize(page: s.Scene, dpi: Int, faces: Array[fonts.Face]) -> Result[im
   if dpi < 72 || dpi > 2400 || w <= 0 || h <= 0 || w > 32768 || h > 32768 || h > 24000000 / w {
     return Err("expected 72–2400 dpi and at most 24 MP")
   }
-  // Expand the glyphs once and deduplicate pattern tiles within a strict memory budget.
-  let mut marks: Array[s.Mark] = []
+  // Prepare glyphs, flattened curves, expanded strokes, edges, pixel y-bboxes,
+  // and deduplicated pattern tiles ONCE before the strip loop.
+  let mut prep: Array[PrepMark] = []
   let mut tile_cache: Array[CachedTile] = []
   let mut tile_cache_ints = 0
-  let mut mark_tile_idx: Array[Int] = []
+  let mut first = true
+  let tol = (0.15 / scale).max(1e-4)
   for mark in page.marks {
-    let label = match mark { s.Label(t) => Some(t.styled()), s.Styled(t) => Some(t), _ => None }
-    match label {
-      Some(t) => {
-        for run in fonts.layout(t, faces)?.runs {
+    match mark {
+      s.Label(t) => {
+        for run in fonts.layout(t.styled(), faces)?.runs {
           for shape in fonts.outline(run) {
-            marks = marks.push(s.Draw(shape))
-            mark_tile_idx = mark_tile_idx.push(-1)
+            if first && shape.ink.r == 1.0 && shape.ink.g == 1.0 && shape.ink.b == 1.0 { continue }
+            first = false
+            if let Some(pm) = prepare_draw_shape(shape, scale, w, h)? { prep = prep.push(pm) }
           }
         }
       },
-      None => {
-        let mut idx = -1
-        if let s.DrawPath(ps) = mark {
-          if let Some(s.FillPaint.Pattern(pat)) = ps.fill {
-            let tile = match pat { s.PatternFill.Hatch(h) => s.hatch_to_tile(h), s.PatternFill.Tiled(tp) => tp }
-            let key = s.TilePattern { opacity: 1.0, ..tile }
-            let mut found = -1
-            for ci in 0..<tile_cache.len() {
-              if tile_cache[ci].key == key {
-                found = ci
-                break
+      s.Styled(t) => {
+        for run in fonts.layout(t, faces)?.runs {
+          for shape in fonts.outline(run) {
+            if first && shape.ink.r == 1.0 && shape.ink.g == 1.0 && shape.ink.b == 1.0 { continue }
+            first = false
+            if let Some(pm) = prepare_draw_shape(shape, scale, w, h)? { prep = prep.push(pm) }
+          }
+        }
+      },
+      s.Draw(shape) => {
+        if first && shape.ink.r == 1.0 && shape.ink.g == 1.0 && shape.ink.b == 1.0 { continue }
+        first = false
+        if let Some(pm) = prepare_draw_shape(shape, scale, w, h)? { prep = prep.push(pm) }
+      },
+      s.DrawPath(ps) => {
+        first = false
+        let subs = s.flatten_segments(ps.segments, tol)
+        if let Some(fill) = ps.fill {
+          let mut contours: Array[Array[s.Point]] = []
+          for sub in subs { contours = contours.push(sub.0) }
+          let pe = build_edges_prep(contours, scale, scale, w, h)
+          let eo = ps.fill_rule == s.FillRule.EvenOdd
+          match fill {
+            s.FillPaint.Solid(ink) => {
+              if !pe.edges.is_empty() && pe.ymax >= 0 && pe.ymin < h && pe.xmax >= 0 && pe.xmin < w {
+                let red = 255.0 * ink.r
+                let green = 255.0 * ink.g
+                let blue = 255.0 * ink.b
+                prep = prep.push(PrepMark.SolidFill(PrepDrawFillData {
+                  ink,
+                  red,
+                  green,
+                  blue,
+                  rr: floor(red + 0.5),
+                  gg: floor(green + 0.5),
+                  bb: floor(blue + 0.5),
+                  pe,
+                  eo,
+                }))
               }
-            }
-            if found >= 0 {
-              idx = found
-            } else {
-              let (tw, th) = pattern_tile_dims(tile, scale)
-              let needed = tw * th * 4
-              if needed <= MAX_TILE_CACHE_INTS && tile_cache_ints + needed <= MAX_TILE_CACHE_INTS {
-                let (rw, rh, rbuf) = rasterize_pattern_tile(tile, scale)?
-                tile_cache = tile_cache.push(CachedTile { key, w: rw, h: rh, buf: rbuf })
-                tile_cache_ints += rbuf.len()
-                idx = tile_cache.len() - 1
+            },
+            s.FillPaint.Linear(g) => {
+              if !pe.edges.is_empty() && pe.ymax >= 0 && pe.ymin < h && pe.xmax >= 0 && pe.xmin < w {
+                let bounds = s.path_bounds(ps.segments)
+                let inv_opt = match s.gradient_matrix(g, bounds) { Some(gm) => gm.invert(), None => None }
+                let dx = g.x2 - g.x1
+                let dy = g.y2 - g.y1
+                let len2 = dx * dx + dy * dy
+                let fallback_c = g.stops[g.stops.len() - 1].color
+                prep = prep.push(PrepMark.PathLinear(PrepPathLinearData { pe, eo, g, inv_opt, dx, dy, len2, fallback_c }))
               }
+            },
+            s.FillPaint.Pattern(pat) => {
+              let tile = match pat { s.PatternFill.Hatch(h_pat) => s.hatch_to_tile(h_pat), s.PatternFill.Tiled(tp) => tp }
+              let key = s.TilePattern { opacity: 1.0, ..tile }
+              let mut tidx = -1
+              for ci in 0..<tile_cache.len() {
+                if tile_cache[ci].key == key {
+                  tidx = ci
+                  break
+                }
+              }
+              if tidx < 0 {
+                let (tw, th) = pattern_tile_dims(tile, scale)
+                let needed = tw * th * 4
+                if needed <= MAX_TILE_CACHE_INTS && tile_cache_ints + needed <= MAX_TILE_CACHE_INTS {
+                  let (rw, rh, rbuf) = rasterize_pattern_tile(tile, scale)?
+                  tile_cache = tile_cache.push(CachedTile { key, w: rw, h: rh, buf: rbuf })
+                  tile_cache_ints += rbuf.len()
+                  tidx = tile_cache.len() - 1
+                }
+              }
+              if !pe.edges.is_empty() && pe.ymax >= 0 && pe.ymin < h && pe.xmax >= 0 && pe.xmin < w {
+                let tf = tile.transform.unwrap_or(s.translate(0.0, 0.0))
+                if let Some(inv) = tf.invert() {
+                  let axis_aligned = inv.b == 0.0 && inv.c == 0.0
+                  prep = prep.push(PrepMark.PathPattern(PrepPathPatternData { pe, eo, tile, tidx, inv, axis_aligned }))
+                }
+              }
+            },
+          }
+        }
+        if let Some(sc) = ps.stroke {
+          if ps.width > 0.0 {
+            let stroke_polys = expand_stroke(subs, ps.width, ps.dash, ps.cap, ps.join, ps.miter_limit)?
+            let pe = build_edges_prep(stroke_polys, scale, scale, w, h)
+            if !pe.edges.is_empty() && pe.ymax >= 0 && pe.ymin < h && pe.xmax >= 0 && pe.xmin < w {
+              let red = 255.0 * sc.r
+              let green = 255.0 * sc.g
+              let blue = 255.0 * sc.b
+              prep = prep.push(PrepMark.SolidFill(PrepDrawFillData {
+                ink: sc,
+                red,
+                green,
+                blue,
+                rr: floor(red + 0.5),
+                gg: floor(green + 0.5),
+                bb: floor(blue + 0.5),
+                pe,
+                eo: false,
+              }))
             }
           }
         }
-        marks = marks.push(mark)
-        mark_tile_idx = mark_tile_idx.push(idx)
+      },
+      s.Clip(r) => {
+        prep = prep.push(PrepMark.ClipRect(
+          floor(r.x * scale + 0.5),
+          floor(r.y * scale + 0.5),
+          floor((r.x + r.w) * scale + 0.5),
+          floor((r.y + r.h) * scale + 0.5),
+        ))
+      },
+      s.ClipPath(contours) => {
+        let mut min_x = 1e30
+        let mut min_y = 1e30
+        let mut max_x = -1e30
+        let mut max_y = -1e30
+        for path in contours {
+          for p in path {
+            min_x = min_x.min(p.x)
+            min_y = min_y.min(p.y)
+            max_x = max_x.max(p.x)
+            max_y = max_y.max(p.y)
+          }
+        }
+        let pe = build_edges_unit_slope(contours, scale, w, h)
+        prep = prep.push(PrepMark.ClipPath(PrepClipPathData {
+          nl: floor(min_x * scale),
+          nt: floor(min_y * scale),
+          nr: floor((max_x * scale).ceil()),
+          nb: floor((max_y * scale).ceil()),
+          pe,
+        }))
+      },
+      s.EndClip => {
+        prep = prep.push(PrepMark.EndClip)
+      },
+      s.Bitmap(t) => {
+        first = false
+        let x0 = t.x * scale
+        let y0 = t.y * scale
+        let x1 = (t.x + t.w) * scale
+        let y1 = (t.y + t.h) * scale
+        let fy0 = floor(y0)
+        let fy1 = floor(y1.ceil())
+        if fy1 > 0 && fy0 < h && floor(x1.ceil()) > 0 && floor(x0) < w {
+          let rgba = t.image.format == image.Rgba8
+          prep = prep.push(PrepMark.Bitmap(PrepBitmapData {
+            tile: t,
+            rgba,
+            bpp: if rgba { 4 } else { 3 },
+            sx: t.image.width.to_f64() / (t.w * scale),
+            sy: t.image.height.to_f64() / (t.h * scale),
+            x0,
+            y0,
+            x1,
+            y1,
+            fy0,
+            fy1,
+          }))
+        }
       },
     }
   }
@@ -124,7 +415,7 @@ pub fn rasterize(page: s.Scene, dpi: Int, faces: Array[fonts.Face]) -> Result[im
   let mut start = 0
   while start < h {
     let end = (start + rows).min(h)
-    data = data.extend(strip(marks, tile_cache, mark_tile_idx, scale, w, start, end)?)
+    data = data.extend(strip(prep, tile_cache, scale, w, start, end)?)
     start = end
   }
   image.from_bytes(w, h, image.Rgb8, data.to_bytes())?.with_dpi(dpi.to_f64(), dpi.to_f64())
@@ -394,10 +685,12 @@ fn expand_stroke(subpaths: Array[(Array[s.Point], Bool)], width: F64, dash: Arra
   Ok(out)
 }
 
-fn build_edges(contours: Array[Array[s.Point]], scale_x: F64, scale_y: F64, end: Int) -> (Array[(F64, F64, F64, F64, Int)], Int, Int) {
+fn build_edges_prep(contours: Array[Array[s.Point]], scale_x: F64, scale_y: F64, w: Int, h: Int) -> PreparedEdges {
   let mut edges: Array[(F64, F64, F64, F64, Int)] = []
-  let mut ymin = end
-  let mut ymax = 0
+  let mut ymin = h
+  let mut ymax = -1
+  let mut xmin = w
+  let mut xmax = -1
   for path in contours {
     for i in 0..<path.len() {
       let a = path[i]
@@ -406,35 +699,174 @@ fn build_edges(contours: Array[Array[s.Point]], scale_x: F64, scale_y: F64, end:
       let up = a.y < b.y
       let low = a.y.min(b.y) * scale_y
       let high = a.y.max(b.y) * scale_y
+      let ax = a.x * scale_x
+      let bx = b.x * scale_x
       ymin = ymin.min(floor(low))
       ymax = ymax.max(floor(high))
+      xmin = xmin.min(floor(ax.min(bx)))
+      xmax = xmax.max(floor(ax.max(bx)))
       let slope = ((b.x - a.x) * scale_x) / ((b.y - a.y) * scale_y)
-      edges = edges.push((low, high, (if up { a.x } else { b.x }) * scale_x, slope, if up { 1 } else { -1 }))
+      edges = edges.push((low, high, if up { ax } else { bx }, slope, if up { 1 } else { -1 }))
     }
   }
-  (edges, ymin, ymax)
+  let sorted = edges.len() > 16
+  if sorted {
+    edges = edges.sort_by_key(fn(e: (F64, F64, F64, F64, Int)) { e.0 })
+  }
+  PreparedEdges { edges, ymin, ymax, xmin, xmax, sorted }
+}
+
+fn build_edges_unit_slope(contours: Array[Array[s.Point]], scale: F64, w: Int, h: Int) -> PreparedEdges {
+  let mut edges: Array[(F64, F64, F64, F64, Int)] = []
+  let mut ymin = h
+  let mut ymax = -1
+  let mut xmin = w
+  let mut xmax = -1
+  for path in contours {
+    for i in 0..<path.len() {
+      let a = path[i]
+      let b = path[(i + 1) % path.len()]
+      if a.y == b.y { continue }
+      let up = a.y < b.y
+      let low = a.y.min(b.y) * scale
+      let high = a.y.max(b.y) * scale
+      let ax = a.x * scale
+      let bx = b.x * scale
+      ymin = ymin.min(floor(low))
+      ymax = ymax.max(floor(high))
+      xmin = xmin.min(floor(ax.min(bx)))
+      xmax = xmax.max(floor(ax.max(bx)))
+      edges = edges.push((low, high, if up { ax } else { bx }, (b.x - a.x) / (b.y - a.y), if up { 1 } else { -1 }))
+    }
+  }
+  let sorted = edges.len() > 16
+  if sorted {
+    edges = edges.sort_by_key(fn(e: (F64, F64, F64, F64, Int)) { e.0 })
+  }
+  PreparedEdges { edges, ymin, ymax, xmin, xmax, sorted }
+}
+
+fn init_active(edges: Array[(F64, F64, F64, F64, Int)], row_start: Int) -> (Array[(F64, F64, F64, F64, Int)], Int) {
+  let mut active: Array[(F64, F64, F64, F64, Int)] = []
+  let mut next = 0
+  let n = edges.len()
+  let r0 = row_start.to_f64()
+  let r1 = (row_start + 1).to_f64()
+  while next < n {
+    let e = edges[next]
+    if e.0 >= r1 { break }
+    if e.1 > r0 { active = active.push(e) }
+    next += 1
+  }
+  (active, next)
+}
+
+fn step_active(edges: Array[(F64, F64, F64, F64, Int)], active: Array[(F64, F64, F64, F64, Int)], next_in: Int, j: Int) -> (Array[(F64, F64, F64, F64, Int)], Int) {
+  let jf = j.to_f64()
+  let j1f = (j + 1).to_f64()
+  let mut any_expired = false
+  for e in active {
+    if e.1 <= jf {
+      any_expired = true
+      break
+    }
+  }
+  let mut cur = active
+  if any_expired {
+    let mut kept: Array[(F64, F64, F64, F64, Int)] = []
+    for e in active {
+      if e.1 > jf { kept = kept.push(e) }
+    }
+    cur = kept
+  }
+  let mut next = next_in
+  let n = edges.len()
+  while next < n {
+    let e = edges[next]
+    if e.0 >= j1f { break }
+    if e.1 > jf { cur = cur.push(e) }
+    next += 1
+  }
+  (cur, next)
+}
+
+fn emit_subrow_hits(hits: Array[(F64, Int)], left_f: F64, right_f: F64, even_odd: Bool, step: F64, changes_in: Array[(Int, F64)]) -> Array[(Int, F64)] {
+  let n = hits.len()
+  if n == 0 {
+    return changes_in
+  }
+  let ordered = if n == 1 {
+    hits
+  } else if n == 2 {
+    if hits[0].0 <= hits[1].0 { hits } else { [hits[1], hits[0]] }
+  } else {
+    hits.sort_by_key(fn(z: (F64, Int)) { z.0 })
+  }
+  let mut changes = changes_in
+  let mut winding = 0
+  for hit in ordered {
+    let before_in = if even_odd { (winding & 1) != 0 } else { winding != 0 }
+    winding += hit.1
+    let after_in = if even_odd { (winding & 1) != 0 } else { winding != 0 }
+    if before_in == after_in { continue }
+    let x = hit.0.max(left_f).min(right_f)
+    let ix = floor(x)
+    let delta = if after_in { step } else { -step }
+    let frac = x - ix.to_f64()
+    changes = changes.push((ix, delta * (1.0 - frac))).push((ix + 1, delta * frac))
+  }
+  changes
+}
+
+fn sort_changes_if_needed(changes: Array[(Int, F64)]) -> Array[(Int, F64)] {
+  let n = changes.len()
+  if n <= 1 {
+    return changes
+  }
+  let mut sorted = true
+  for k in 1..<n {
+    if changes[k].0 < changes[k - 1].0 {
+      sorted = false
+      break
+    }
+  }
+  if sorted { changes } else { changes.sort_by_key(fn(z: (Int, F64)) { z.0 }) }
 }
 
 fn scanline_changes(edges: Array[(F64, F64, F64, F64, Int)], j: Int, left: Int, right: Int, even_odd: Bool) -> Array[(Int, F64)] {
-  let mut changes: Array[(Int, F64)] = []
-  for sub in 0..<4 {
-    let y = j.to_f64() + (sub.to_f64() + 0.5) * 0.25
-    let mut hits: Array[(F64, Int)] = []
-    for e in edges { if y >= e.0 && y < e.1 { hits = hits.push((e.2 + (y - e.0) * e.3, e.4)) } }
-    let mut winding = 0
-    for hit in hits.sort_by_key(fn(z: (F64, Int)) { z.0 }) {
-      let before_in = if even_odd { (winding & 1) != 0 } else { winding != 0 }
-      winding += hit.1
-      let after_in = if even_odd { (winding & 1) != 0 } else { winding != 0 }
-      if before_in == after_in { continue }
-      let x = hit.0.max(left.to_f64()).min(right.to_f64())
-      let ix = floor(x)
-      let delta = if after_in { 0.25 } else { -0.25 }
-      let frac = x - ix.to_f64()
-      changes = changes.push((ix, delta * (1.0 - frac))).push((ix + 1, delta * frac))
+  if edges.is_empty() {
+    return []
+  }
+  let j0 = j.to_f64()
+  let j1 = (j + 1).to_f64()
+  let left_f = left.to_f64()
+  let right_f = right.to_f64()
+  let mut row_edges: Array[(F64, F64, F64, F64, Int)] = []
+  let mut all_full_vert = true
+  for e in edges {
+    if e.0 < j1 && e.1 > j0 {
+      row_edges = row_edges.push(e)
+      if all_full_vert && (e.0 > j0 || e.1 < j1 || e.3 != 0.0) {
+        all_full_vert = false
+      }
     }
   }
-  changes.sort_by_key(fn(z: (Int, F64)) { z.0 })
+  if row_edges.is_empty() {
+    return []
+  }
+  if all_full_vert {
+    let mut hits: Array[(F64, Int)] = []
+    for e in row_edges { hits = hits.push((e.2, e.4)) }
+    return sort_changes_if_needed(emit_subrow_hits(hits, left_f, right_f, even_odd, 1.0, []))
+  }
+  let mut changes: Array[(Int, F64)] = []
+  for sub in 0..<4 {
+    let y = j0 + (sub.to_f64() + 0.5) * 0.25
+    let mut hits: Array[(F64, Int)] = []
+    for e in row_edges { if y >= e.0 && y < e.1 { hits = hits.push((e.2 + (y - e.0) * e.3, e.4)) } }
+    changes = emit_subrow_hits(hits, left_f, right_f, even_odd, 0.25, changes)
+  }
+  sort_changes_if_needed(changes)
 }
 
 // Rasterize a TilePattern once into a premultiplied RGBA buffer (0..255).
@@ -444,71 +876,132 @@ fn rasterize_pattern_tile(tile: s.TilePattern, scale: F64) -> Result[(Int, Int, 
   let scy = target_h.to_f64() / tile.height
   let tol = (0.15 / scx.max(scy)).max(1e-4)
   let mut buf = bytes.Bytes.filled(target_w * target_h * 4, 0)?.to_array()
-  let blend_rgba = fn(arr: Array[Int], k: Int, c: color.Rgba, cov: F64) -> (Int, Int, Int, Int) {
-    let sa = clamp(c.a * cov)
-    let sr = c.r * sa
-    let sg = c.g * sa
-    let sb = c.b * sa
-    let da = arr[k + 3].to_f64() / 255.0
-    let dr = arr[k].to_f64() / 255.0
-    let dg = arr[k + 1].to_f64() / 255.0
-    let db = arr[k + 2].to_f64() / 255.0
-    let inv = 1.0 - sa
-    (
-      floor(clamp(sr + dr * inv) * 255.0 + 0.5),
-      floor(clamp(sg + dg * inv) * 255.0 + 0.5),
-      floor(clamp(sb + db * inv) * 255.0 + 0.5),
-      floor(clamp(sa + da * inv) * 255.0 + 0.5),
-    )
-  }
   for item in tile.shapes {
     let subs = s.flatten_segments(item.segments, tol)
     if let Some(fc) = item.fill {
       let mut contours: Array[Array[s.Point]] = []
       for sub in subs { contours = contours.push(sub.0) }
-      let (edges, ymin, ymax) = build_edges(contours, scx, scy, target_h)
-      let eo = item.fill_rule == s.FillRule.EvenOdd
-      for j in ymin.max(0)..=ymax.min(target_h - 1) {
-        let mut coverage = 0.0
-        let mut x = 0
-        for change in scanline_changes(edges, j, 0, target_w, eo) {
-          let cov = clamp(coverage)
-          if cov > 0.0001 {
-            for i in x..<change.0.min(target_w) {
-              let k = (j * target_w + i) * 4
-              let (nr, ng, nb, na) = blend_rgba(buf, k, fc, cov)
-              buf[k] = nr
-              buf[k + 1] = ng
-              buf[k + 2] = nb
-              buf[k + 3] = na
-            }
+      let pe = build_edges_prep(contours, scx, scy, target_w, target_h)
+      let row_start = pe.ymin.max(0)
+      let row_end = pe.ymax.min(target_h - 1)
+      if !pe.edges.is_empty() && row_start <= row_end {
+        let eo = item.fill_rule == s.FillRule.EvenOdd
+        let mut active = pe.edges
+        let mut next_e = 0
+        if pe.sorted {
+          let init = init_active(pe.edges, row_start)
+          active = init.0
+          next_e = init.1
+        }
+        for j in row_start..=row_end {
+          if pe.sorted && j > row_start {
+            let st = step_active(pe.edges, active, next_e, j)
+            active = st.0
+            next_e = st.1
           }
-          x = change.0
-          coverage += change.1
+          let mut coverage = 0.0
+          let mut x = 0
+          let row_base = j * target_w
+          for change in scanline_changes(active, j, 0, target_w, eo) {
+            let cov = clamp(coverage)
+            if cov > 0.0001 {
+              let sa = clamp(fc.a * cov)
+              let sr = fc.r * sa
+              let sg = fc.g * sa
+              let sb = fc.b * sa
+              let inv = 1.0 - sa
+              if sa >= 1.0 {
+                let nr = floor(clamp(sr) * 255.0 + 0.5)
+                let ng = floor(clamp(sg) * 255.0 + 0.5)
+                let nb = floor(clamp(sb) * 255.0 + 0.5)
+                let na = floor(clamp(sa) * 255.0 + 0.5)
+                for i in x..<change.0.min(target_w) {
+                  let k = (row_base + i) * 4
+                  buf[k] = nr
+                  buf[k + 1] = ng
+                  buf[k + 2] = nb
+                  buf[k + 3] = na
+                }
+              } else {
+                for i in x..<change.0.min(target_w) {
+                  let k = (row_base + i) * 4
+                  let da = buf[k + 3].to_f64() / 255.0
+                  let dr = buf[k].to_f64() / 255.0
+                  let dg = buf[k + 1].to_f64() / 255.0
+                  let db = buf[k + 2].to_f64() / 255.0
+                  buf[k] = floor(clamp(sr + dr * inv) * 255.0 + 0.5)
+                  buf[k + 1] = floor(clamp(sg + dg * inv) * 255.0 + 0.5)
+                  buf[k + 2] = floor(clamp(sb + db * inv) * 255.0 + 0.5)
+                  buf[k + 3] = floor(clamp(sa + da * inv) * 255.0 + 0.5)
+                }
+              }
+            }
+            x = change.0
+            coverage += change.1
+          }
         }
       }
     }
     if let Some(sc) = item.stroke {
       if item.width > 0.0 {
         let stroke_polys = expand_stroke(subs, item.width, item.dash, item.cap, item.join, item.miter_limit)?
-        let (edges, ymin, ymax) = build_edges(stroke_polys, scx, scy, target_h)
-        for j in ymin.max(0)..=ymax.min(target_h - 1) {
-          let mut coverage = 0.0
-          let mut x = 0
-          for change in scanline_changes(edges, j, 0, target_w, false) {
-            let cov = clamp(coverage)
-            if cov > 0.0001 {
-              for i in x..<change.0.min(target_w) {
-                let k = (j * target_w + i) * 4
-                let (nr, ng, nb, na) = blend_rgba(buf, k, sc, cov)
-                buf[k] = nr
-                buf[k + 1] = ng
-                buf[k + 2] = nb
-                buf[k + 3] = na
-              }
+        let pe = build_edges_prep(stroke_polys, scx, scy, target_w, target_h)
+        let row_start = pe.ymin.max(0)
+        let row_end = pe.ymax.min(target_h - 1)
+        if !pe.edges.is_empty() && row_start <= row_end {
+          let mut active = pe.edges
+          let mut next_e = 0
+          if pe.sorted {
+            let init = init_active(pe.edges, row_start)
+            active = init.0
+            next_e = init.1
+          }
+          for j in row_start..=row_end {
+            if pe.sorted && j > row_start {
+              let st = step_active(pe.edges, active, next_e, j)
+              active = st.0
+              next_e = st.1
             }
-            x = change.0
-            coverage += change.1
+            let mut coverage = 0.0
+            let mut x = 0
+            let row_base = j * target_w
+            for change in scanline_changes(active, j, 0, target_w, false) {
+              let cov = clamp(coverage)
+              if cov > 0.0001 {
+                let sa = clamp(sc.a * cov)
+                let sr = sc.r * sa
+                let sg = sc.g * sa
+                let sb = sc.b * sa
+                let inv = 1.0 - sa
+                if sa >= 1.0 {
+                  let nr = floor(clamp(sr) * 255.0 + 0.5)
+                  let ng = floor(clamp(sg) * 255.0 + 0.5)
+                  let nb = floor(clamp(sb) * 255.0 + 0.5)
+                  let na = floor(clamp(sa) * 255.0 + 0.5)
+                  for i in x..<change.0.min(target_w) {
+                    let k = (row_base + i) * 4
+                    buf[k] = nr
+                    buf[k + 1] = ng
+                    buf[k + 2] = nb
+                    buf[k + 3] = na
+                  }
+                } else {
+                  for i in x..<change.0.min(target_w) {
+                    let k = (row_base + i) * 4
+                    let da = buf[k + 3].to_f64() / 255.0
+                    let dr = buf[k].to_f64() / 255.0
+                    let dg = buf[k + 1].to_f64() / 255.0
+                    let db = buf[k + 2].to_f64() / 255.0
+                    buf[k] = floor(clamp(sr + dr * inv) * 255.0 + 0.5)
+                    buf[k + 1] = floor(clamp(sg + dg * inv) * 255.0 + 0.5)
+                    buf[k + 2] = floor(clamp(sb + db * inv) * 255.0 + 0.5)
+                    buf[k + 3] = floor(clamp(sa + da * inv) * 255.0 + 0.5)
+                  }
+                }
+              }
+              x = change.0
+              coverage += change.1
+            }
           }
         }
       }
@@ -522,51 +1015,46 @@ fn wrap_mod(v: F64, period: F64) -> F64 {
   if r < 0.0 { r + period } else if r >= period { r - period } else { r }
 }
 
-fn rasterize_mask(contours: Array[Array[s.Point]], scale: F64, w: Int, start: Int, end: Int, left: Int, top: Int, right: Int, bottom: Int, parent: Option[Array[Int]]) -> Result[Array[Int], String] {
+fn rasterize_mask(pe: PreparedEdges, w: Int, start: Int, end: Int, left: Int, top: Int, right: Int, bottom: Int, parent: Option[Array[Int]]) -> Result[Array[Int], String] {
   let mut mask = bytes.Bytes.filled(w * (end - start), 0)?.to_array()
-  let mut edges: Array[(F64, F64, F64, F64, Int)] = []
-  let mut ymin = end
-  let mut ymax = 0
-  for path in contours {
-    for i in 0..<path.len() {
-      let a = path[i]
-      let b = path[(i + 1) % path.len()]
-      if a.y == b.y { continue }
-      let up = a.y < b.y
-      let low = a.y.min(b.y) * scale
-      let high = a.y.max(b.y) * scale
-      ymin = ymin.min(floor(low))
-      ymax = ymax.max(floor(high))
-      edges = edges.push((low, high, (if up { a.x } else { b.x }) * scale, (b.x - a.x) / (b.y - a.y), if up { 1 } else { -1 }))
-    }
+  let row_start = pe.ymin.max(top)
+  let row_end = pe.ymax.min(bottom - 1)
+  if pe.edges.is_empty() || row_start > row_end || left >= right {
+    return Ok(mask)
   }
-  for j in ymin.max(top)..=ymax.min(bottom - 1) {
-    let mut changes: Array[(Int, F64)] = []
-    for sub in 0..<4 {
-      let y = j.to_f64() + (sub.to_f64() + 0.5) * 0.25
-      let mut hits: Array[(F64, Int)] = []
-      for e in edges { if y >= e.0 && y < e.1 { hits = hits.push((e.2 + (y - e.0) * e.3, e.4)) } }
-      let mut winding = 0
-      for hit in hits.sort_by_key(fn(z: (F64, Int)) { z.0 }) {
-        let before = winding
-        winding += hit.1
-        if before != 0 && winding != 0 { continue }
-        let x = hit.0.max(left.to_f64()).min(right.to_f64())
-        let ix = floor(x)
-        let delta = if winding == 0 { -0.25 } else { 0.25 }
-        let frac = x - ix.to_f64()
-        changes = changes.push((ix, delta * (1.0 - frac))).push((ix + 1, delta * frac))
-      }
+  let mut active = pe.edges
+  let mut next_e = 0
+  if pe.sorted {
+    let init = init_active(pe.edges, row_start)
+    active = init.0
+    next_e = init.1
+  }
+  for j in row_start..=row_end {
+    if pe.sorted && j > row_start {
+      let st = step_active(pe.edges, active, next_e, j)
+      active = st.0
+      next_e = st.1
     }
     let mut coverage = 0.0
     let mut x = 0
-    for change in changes.sort_by_key(fn(z: (Int, F64)) { z.0 }) {
+    let row_base = (j - start) * w
+    for change in scanline_changes(active, j, left, right, false) {
       let c = floor(clamp(coverage) * 255.0 + 0.5)
       if c > 0 {
-        for i in x..<change.0.min(right) {
-          if i < left { continue }
-          let idx = (j - start) * w + i
-          mask[idx] = match parent { Some(p) => (p[idx] * c + 127) / 255, None => c }
+        let i0 = x.max(left)
+        let i1 = change.0.min(right)
+        match parent {
+          Some(p) => {
+            for i in i0..<i1 {
+              let idx = row_base + i
+              mask[idx] = (p[idx] * c + 127) / 255
+            }
+          },
+          None => {
+            for i in i0..<i1 {
+              mask[row_base + i] = c
+            }
+          },
         }
       }
       x = change.0
@@ -576,7 +1064,7 @@ fn rasterize_mask(contours: Array[Array[s.Point]], scale: F64, w: Int, start: In
   Ok(mask)
 }
 
-fn strip(marks: Array[s.Mark], tile_cache: Array[CachedTile], mark_tile_idx: Array[Int], scale: F64, w: Int, start: Int, end: Int) -> Result[bytes.Bytes, String] {
+fn strip(prep: Array[PrepMark], tile_cache: Array[CachedTile], scale: F64, w: Int, start: Int, end: Int) -> Result[bytes.Bytes, String] {
   let mut pixels = bytes.Bytes.filled(w * (end - start) * 3, 255)?.to_array()
   let mut left = 0
   let mut right = w
@@ -584,264 +1072,29 @@ fn strip(marks: Array[s.Mark], tile_cache: Array[CachedTile], mark_tile_idx: Arr
   let mut bottom = end
   let mut mask: Option[Array[Int]] = None
   let mut clip_stack: Array[ClipState] = []
-  let mut first = true
-  for mark_idx in 0..<marks.len() {
-    let mark = marks[mark_idx]
-    let shapes = match mark {
-      s.Draw(shape) => [shape],
-      s.DrawPath(ps) => {
-        first = false
-        let tol = (0.15 / scale).max(1e-4)
-        let subs = s.flatten_segments(ps.segments, tol)
-        if let Some(fill) = ps.fill {
-          let mut contours: Array[Array[s.Point]] = []
-          for sub in subs { contours = contours.push(sub.0) }
-          let (edges, ymin, ymax) = build_edges(contours, scale, scale, end)
-          let eo = ps.fill_rule == s.FillRule.EvenOdd
-          match fill {
-            s.FillPaint.Solid(ink) => {
-              let red = 255.0 * ink.r
-              let green = 255.0 * ink.g
-              let blue = 255.0 * ink.b
-              let rr = floor(red + 0.5)
-              let gg = floor(green + 0.5)
-              let bb = floor(blue + 0.5)
-              for j in ymin.max(top)..=ymax.min(bottom - 1) {
-                let mut coverage = 0.0
-                let mut x = 0
-                for change in scanline_changes(edges, j, left, right, eo) {
-                  let base_opacity = ink.a * clamp(coverage)
-                  if base_opacity > 0.0001 {
-                    for i in x.max(left)..<change.0.min(right) {
-                      let mut opacity = base_opacity
-                      if let Some(m) = mask {
-                        let cm = m[(j - start) * w + i]
-                        if cm == 0 { continue }
-                        opacity = opacity * cm.to_f64() / 255.0
-                      }
-                      let k = ((j - start) * w + i) * 3
-                      if opacity >= 0.9999 {
-                        pixels[k] = rr
-                        pixels[k + 1] = gg
-                        pixels[k + 2] = bb
-                      } else {
-                        let inva = 1.0 - opacity
-                        pixels[k] = floor(inva * pixels[k].to_f64() + opacity * red + 0.5)
-                        pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + opacity * green + 0.5)
-                        pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + opacity * blue + 0.5)
-                      }
-                    }
-                  }
-                  x = change.0
-                  coverage += change.1
-                }
-              }
-            },
-            s.FillPaint.Linear(g) => {
-              let bounds = s.path_bounds(ps.segments)
-              let inv_opt = match s.gradient_matrix(g, bounds) { Some(gm) => gm.invert(), None => None }
-              let dx = g.x2 - g.x1
-              let dy = g.y2 - g.y1
-              let len2 = dx * dx + dy * dy
-              let fallback_c = g.stops[g.stops.len() - 1].color
-              for j in ymin.max(top)..=ymax.min(bottom - 1) {
-                let py = (j.to_f64() + 0.5) / scale
-                let mut coverage = 0.0
-                let mut x = 0
-                for change in scanline_changes(edges, j, left, right, eo) {
-                  let cov = clamp(coverage)
-                  if cov > 0.0001 {
-                    for i in x.max(left)..<change.0.min(right) {
-                      let mut eff_cov = cov
-                      if let Some(m) = mask {
-                        let cm = m[(j - start) * w + i]
-                        if cm == 0 { continue }
-                        eff_cov = eff_cov * cm.to_f64() / 255.0
-                      }
-                      let c = match inv_opt {
-                        Some(inv) => {
-                          if len2 <= 1e-18 { fallback_c } else {
-                            let gp = inv.apply((i.to_f64() + 0.5) / scale, py)
-                            let t = ((gp.x - g.x1) * dx + (gp.y - g.y1) * dy) / len2
-                            s.eval_gradient(g.stops, t)
-                          }
-                        },
-                        None => fallback_c,
-                      }
-                      let opacity = c.a * eff_cov
-                      if opacity <= 0.0001 { continue }
-                      let k = ((j - start) * w + i) * 3
-                      if opacity >= 0.9999 {
-                        pixels[k] = floor(255.0 * c.r + 0.5)
-                        pixels[k + 1] = floor(255.0 * c.g + 0.5)
-                        pixels[k + 2] = floor(255.0 * c.b + 0.5)
-                      } else {
-                        let inva = 1.0 - opacity
-                        pixels[k] = floor(inva * pixels[k].to_f64() + opacity * 255.0 * c.r + 0.5)
-                        pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + opacity * 255.0 * c.g + 0.5)
-                        pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + opacity * 255.0 * c.b + 0.5)
-                      }
-                    }
-                  }
-                  x = change.0
-                  coverage += change.1
-                }
-              }
-            },
-            s.FillPaint.Pattern(pat) => {
-              let tile = match pat { s.PatternFill.Hatch(h) => s.hatch_to_tile(h), s.PatternFill.Tiled(tp) => tp }
-              let tf = tile.transform.unwrap_or(s.translate(0.0, 0.0))
-              if let Some(inv) = tf.invert() {
-                let tidx = mark_tile_idx[mark_idx]
-                let (tw, th, tbuf) = if tidx >= 0 {
-                  let entry = tile_cache[tidx]
-                  (entry.w, entry.h, entry.buf)
-                } else {
-                  rasterize_pattern_tile(tile, scale)?
-                }
-                let sx_t = tw.to_f64() / tile.width
-                let sy_t = th.to_f64() / tile.height
-                let inv_scale = 1.0 / scale
-                for j in ymin.max(top)..=ymax.min(bottom - 1) {
-                  let mut coverage = 0.0
-                  let mut x = 0
-                  for change in scanline_changes(edges, j, left, right, eo) {
-                    let cov = clamp(coverage) * tile.opacity
-                    if cov > 0.0001 {
-                      for i in x.max(left)..<change.0.min(right) {
-                        let mut eff_cov = cov
-                        if let Some(m) = mask {
-                          let cm = m[(j - start) * w + i]
-                          if cm == 0 { continue }
-                          eff_cov = eff_cov * cm.to_f64() / 255.0
-                        }
-                        let mut pr = 0.0
-                        let mut pg = 0.0
-                        let mut pb = 0.0
-                        let mut pa = 0.0
-                        for oy in [0.25, 0.75] {
-                          let py = (j.to_f64() + oy) * inv_scale
-                          for ox in [0.25, 0.75] {
-                            let pt = inv.apply((i.to_f64() + ox) * inv_scale, py)
-                            let u = wrap_mod(pt.x, tile.width)
-                            let v = wrap_mod(pt.y, tile.height)
-                            let tx = floor(u * sx_t).max(0).min(tw - 1)
-                            let ty = floor(v * sy_t).max(0).min(th - 1)
-                            let tk = (ty * tw + tx) * 4
-                            pr += tbuf[tk].to_f64()
-                            pg += tbuf[tk + 1].to_f64()
-                            pb += tbuf[tk + 2].to_f64()
-                            pa += tbuf[tk + 3].to_f64()
-                          }
-                        }
-                        let sa = (pa * 0.25 / 255.0) * eff_cov
-                        if sa <= 0.0001 { continue }
-                        let sr = (pr * 0.25) * eff_cov
-                        let sg = (pg * 0.25) * eff_cov
-                        let sb = (pb * 0.25) * eff_cov
-                        let k = ((j - start) * w + i) * 3
-                        let inva = 1.0 - sa
-                        pixels[k] = floor((inva * pixels[k].to_f64() + sr).max(0.0).min(255.0) + 0.5)
-                        pixels[k + 1] = floor((inva * pixels[k + 1].to_f64() + sg).max(0.0).min(255.0) + 0.5)
-                        pixels[k + 2] = floor((inva * pixels[k + 2].to_f64() + sb).max(0.0).min(255.0) + 0.5)
-                      }
-                    }
-                    x = change.0
-                    coverage += change.1
-                  }
-                }
-              }
-            },
-          }
-        }
-        if let Some(sc) = ps.stroke {
-          if ps.width > 0.0 {
-            let stroke_polys = expand_stroke(subs, ps.width, ps.dash, ps.cap, ps.join, ps.miter_limit)?
-            let (edges, ymin, ymax) = build_edges(stroke_polys, scale, scale, end)
-            let red = 255.0 * sc.r
-            let green = 255.0 * sc.g
-            let blue = 255.0 * sc.b
-            let rr = floor(red + 0.5)
-            let gg = floor(green + 0.5)
-            let bb = floor(blue + 0.5)
-            for j in ymin.max(top)..=ymax.min(bottom - 1) {
-              let mut coverage = 0.0
-              let mut x = 0
-              for change in scanline_changes(edges, j, left, right, false) {
-                let base_opacity = sc.a * clamp(coverage)
-                if base_opacity > 0.0001 {
-                  for i in x.max(left)..<change.0.min(right) {
-                    let mut opacity = base_opacity
-                    if let Some(m) = mask {
-                      let cm = m[(j - start) * w + i]
-                      if cm == 0 { continue }
-                      opacity = opacity * cm.to_f64() / 255.0
-                    }
-                    let k = ((j - start) * w + i) * 3
-                    if opacity >= 0.9999 {
-                      pixels[k] = rr
-                      pixels[k + 1] = gg
-                      pixels[k + 2] = bb
-                    } else {
-                      let inva = 1.0 - opacity
-                      pixels[k] = floor(inva * pixels[k].to_f64() + opacity * red + 0.5)
-                      pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + opacity * green + 0.5)
-                      pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + opacity * blue + 0.5)
-                    }
-                  }
-                }
-                x = change.0
-                coverage += change.1
-              }
-            }
-          }
-        }
-        []
-      },
-      s.Label(_) => return Err("expected outlined glyphs"),
-      s.Styled(_) => return Err("expected outlined glyphs"),
-      s.Clip(r) => {
+  let inv_scale = 1.0 / scale
+  for pm in prep {
+    match pm {
+      PrepMark.ClipRect(rnl, rnt, rnr, rnb) => {
         clip_stack = clip_stack.push(ClipState { left, top, right, bottom, mask })
-        let nl = floor(r.x * scale + 0.5).max(left).min(right)
-        let nt = floor(r.y * scale + 0.5).max(top).min(bottom)
-        let nr = floor((r.x + r.w) * scale + 0.5).max(left).min(right)
-        let nb = floor((r.y + r.h) * scale + 0.5).max(top).min(bottom)
-        left = nl
-        top = nt
-        right = nr
-        bottom = nb
-        []
+        left = rnl.max(left).min(right)
+        top = rnt.max(top).min(bottom)
+        right = rnr.max(left).min(right)
+        bottom = rnb.max(top).min(bottom)
       },
-      s.ClipPath(contours) => {
+      PrepMark.ClipPath(cp) => {
         clip_stack = clip_stack.push(ClipState { left, top, right, bottom, mask })
-        let mut min_x = 1e30
-        let mut min_y = 1e30
-        let mut max_x = -1e30
-        let mut max_y = -1e30
-        for path in contours {
-          for p in path {
-            min_x = min_x.min(p.x)
-            min_y = min_y.min(p.y)
-            max_x = max_x.max(p.x)
-            max_y = max_y.max(p.y)
-          }
-        }
-        let nl = floor(min_x * scale).max(left).min(right)
-        let nt = floor(min_y * scale).max(top).min(bottom)
-        let nr = floor((max_x * scale).ceil()).max(left).min(right)
-        let nb = floor((max_y * scale).ceil()).max(top).min(bottom)
-        left = nl
-        top = nt
-        right = nr
-        bottom = nb
+        left = cp.nl.max(left).min(right)
+        top = cp.nt.max(top).min(bottom)
+        right = cp.nr.max(left).min(right)
+        bottom = cp.nb.max(top).min(bottom)
         if left < right && top < bottom {
-          mask = Some(rasterize_mask(contours, scale, w, start, end, left, top, right, bottom, mask)?)
+          mask = Some(rasterize_mask(cp.pe, w, start, end, left, top, right, bottom, mask)?)
         } else {
           mask = None
         }
-        []
       },
-      s.EndClip => {
+      PrepMark.EndClip => {
         let prev = clip_stack[clip_stack.len() - 1]
         clip_stack = clip_stack.slice(0, clip_stack.len() - 1).unwrap_or([])
         left = prev.left
@@ -849,25 +1102,431 @@ fn strip(marks: Array[s.Mark], tile_cache: Array[CachedTile], mark_tile_idx: Arr
         right = prev.right
         bottom = prev.bottom
         mask = prev.mask
-        []
       },
-      s.Bitmap(t) => {
-        first = false
-        let rgba = t.image.format == image.Rgba8
-        let bpp = if rgba { 4 } else { 3 }
-        let sx = t.image.width.to_f64() / (t.w * scale)
-        let sy = t.image.height.to_f64() / (t.h * scale)
-        let x0 = t.x * scale
-        let y0 = t.y * scale
-        let x1 = (t.x + t.w) * scale
-        let y1 = (t.y + t.h) * scale
+      PrepMark.SolidFill(sf) => {
+        let pe = sf.pe
+        let row_start = pe.ymin.max(top)
+        let row_end = pe.ymax.min(bottom - 1)
+        if row_start > row_end || left >= right || pe.xmax < left || pe.xmin >= right { continue }
+        let mut active = pe.edges
+        let mut next_e = 0
+        if pe.sorted {
+          let init = init_active(pe.edges, row_start)
+          active = init.0
+          next_e = init.1
+        }
+        let ink_a = sf.ink.a
+        let red = sf.red
+        let green = sf.green
+        let blue = sf.blue
+        let rr = sf.rr
+        let gg = sf.gg
+        let bb = sf.bb
+        let eo = sf.eo
+        for j in row_start..=row_end {
+          if pe.sorted && j > row_start {
+            let st = step_active(pe.edges, active, next_e, j)
+            active = st.0
+            next_e = st.1
+          }
+          let row_base = (j - start) * w
+          let mut coverage = 0.0
+          let mut x = 0
+          for change in scanline_changes(active, j, left, right, eo) {
+            let base_opacity = ink_a * clamp(coverage)
+            if base_opacity > 0.0001 {
+              let i0 = x.max(left)
+              let i1 = change.0.min(right)
+              if i0 < i1 {
+                match mask {
+                  None => {
+                    if base_opacity >= 0.9999 {
+                      let mut k = (row_base + i0) * 3
+                      for _i in i0..<i1 {
+                        pixels[k] = rr
+                        pixels[k + 1] = gg
+                        pixels[k + 2] = bb
+                        k += 3
+                      }
+                    } else {
+                      let inva = 1.0 - base_opacity
+                      let op_r = base_opacity * red
+                      let op_g = base_opacity * green
+                      let op_b = base_opacity * blue
+                      let mut k = (row_base + i0) * 3
+                      for _i in i0..<i1 {
+                        pixels[k] = (inva * pixels[k].to_f64() + op_r + 0.5).floor().to_int().unwrap_or(0)
+                        pixels[k + 1] = (inva * pixels[k + 1].to_f64() + op_g + 0.5).floor().to_int().unwrap_or(0)
+                        pixels[k + 2] = (inva * pixels[k + 2].to_f64() + op_b + 0.5).floor().to_int().unwrap_or(0)
+                        k += 3
+                      }
+                    }
+                  },
+                  Some(m) => {
+                    for i in i0..<i1 {
+                      let cm = m[row_base + i]
+                      if cm == 0 { continue }
+                      let opacity = base_opacity * cm.to_f64() / 255.0
+                      let k = (row_base + i) * 3
+                      if opacity >= 0.9999 {
+                        pixels[k] = rr
+                        pixels[k + 1] = gg
+                        pixels[k + 2] = bb
+                      } else {
+                        let inva = 1.0 - opacity
+                        pixels[k] = (inva * pixels[k].to_f64() + opacity * red + 0.5).floor().to_int().unwrap_or(0)
+                        pixels[k + 1] = (inva * pixels[k + 1].to_f64() + opacity * green + 0.5).floor().to_int().unwrap_or(0)
+                        pixels[k + 2] = (inva * pixels[k + 2].to_f64() + opacity * blue + 0.5).floor().to_int().unwrap_or(0)
+                      }
+                    }
+                  },
+                }
+              }
+            }
+            x = change.0
+            coverage += change.1
+          }
+        }
+      },
+      PrepMark.PathLinear(pl) => {
+        let pe = pl.pe
+        let row_start = pe.ymin.max(top)
+        let row_end = pe.ymax.min(bottom - 1)
+        if row_start > row_end || left >= right || pe.xmax < left || pe.xmin >= right { continue }
+        let mut active = pe.edges
+        let mut next_e = 0
+        if pe.sorted {
+          let init = init_active(pe.edges, row_start)
+          active = init.0
+          next_e = init.1
+        }
+        let g = pl.g
+        let inv_opt = pl.inv_opt
+        let dx = pl.dx
+        let dy = pl.dy
+        let len2 = pl.len2
+        let fallback_c = pl.fallback_c
+        let eo = pl.eo
+        for j in row_start..=row_end {
+          if pe.sorted && j > row_start {
+            let st = step_active(pe.edges, active, next_e, j)
+            active = st.0
+            next_e = st.1
+          }
+          let py = (j.to_f64() + 0.5) / scale
+          let row_base = (j - start) * w
+          let mut coverage = 0.0
+          let mut x = 0
+          for change in scanline_changes(active, j, left, right, eo) {
+            let cov = clamp(coverage)
+            if cov > 0.0001 {
+              let i0 = x.max(left)
+              let i1 = change.0.min(right)
+              if i0 < i1 {
+                let py_c = match inv_opt { Some(inv) => py * inv.c, None => 0.0 }
+                let py_d = match inv_opt { Some(inv) => py * inv.d, None => 0.0 }
+                for i in i0..<i1 {
+                  let mut eff_cov = cov
+                  if let Some(m) = mask {
+                    let cm = m[row_base + i]
+                    if cm == 0 { continue }
+                    eff_cov = eff_cov * cm.to_f64() / 255.0
+                  }
+                  let c = match inv_opt {
+                    Some(inv) => {
+                      if len2 <= 1e-18 { fallback_c } else {
+                        let px = (i.to_f64() + 0.5) / scale
+                        let gx = inv.x + px * inv.a + py_c
+                        let gy = inv.y + px * inv.b + py_d
+                        let t = ((gx - g.x1) * dx + (gy - g.y1) * dy) / len2
+                        s.eval_gradient(g.stops, t)
+                      }
+                    },
+                    None => fallback_c,
+                  }
+                  let opacity = c.a * eff_cov
+                  if opacity <= 0.0001 { continue }
+                  let k = (row_base + i) * 3
+                  if opacity >= 0.9999 {
+                    pixels[k] = floor(255.0 * c.r + 0.5)
+                    pixels[k + 1] = floor(255.0 * c.g + 0.5)
+                    pixels[k + 2] = floor(255.0 * c.b + 0.5)
+                  } else {
+                    let inva = 1.0 - opacity
+                    pixels[k] = floor(inva * pixels[k].to_f64() + opacity * 255.0 * c.r + 0.5)
+                    pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + opacity * 255.0 * c.g + 0.5)
+                    pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + opacity * 255.0 * c.b + 0.5)
+                  }
+                }
+              }
+            }
+            x = change.0
+            coverage += change.1
+          }
+        }
+      },
+      PrepMark.PathPattern(pp) => {
+        let pe = pp.pe
+        let row_start = pe.ymin.max(top)
+        let row_end = pe.ymax.min(bottom - 1)
+        if row_start > row_end || left >= right || pe.xmax < left || pe.xmin >= right { continue }
+        let tile = pp.tile
+        let (tw, th, tbuf) = if pp.tidx >= 0 {
+          let entry = tile_cache[pp.tidx]
+          (entry.w, entry.h, entry.buf)
+        } else {
+          rasterize_pattern_tile(tile, scale)?
+        }
+        let tile_w = tile.width
+        let tile_h = tile.height
+        let sx_t = tw.to_f64() / tile_w
+        let sy_t = th.to_f64() / tile_h
+        let tw_max = tw - 1
+        let th_max = th - 1
+        let inv = pp.inv
+        let inv_a = inv.a
+        let inv_b = inv.b
+        let inv_c = inv.c
+        let inv_d = inv.d
+        let inv_x = inv.x
+        let inv_y = inv.y
+        let tile_opacity = tile.opacity
+        let eo = pp.eo
+        let mut active = pe.edges
+        let mut next_e = 0
+        if pe.sorted {
+          let init = init_active(pe.edges, row_start)
+          active = init.0
+          next_e = init.1
+        }
+        if pp.axis_aligned {
+          // Axis-aligned tile (all HatchPattern kinds & non-rotated TilePatterns):
+          // tx0/tx1 depend only on column x, and ty0/ty1 depend only on row y.
+          let lut_lo = (pe.xmin - 1).max(left)
+          let lut_hi = (pe.xmax + 2).min(right)
+          if lut_lo >= lut_hi { continue }
+          let mut tx0_lut: Array[Int] = []
+          let mut tx1_lut: Array[Int] = []
+          let mut lfx = lut_lo.to_f64() + 0.25
+          for _li in lut_lo..<lut_hi {
+            let u0 = wrap_mod(inv_x + (lfx * inv_scale) * inv_a, tile_w)
+            let u1 = wrap_mod(inv_x + ((lfx + 0.5) * inv_scale) * inv_a, tile_w)
+            lfx += 1.0
+            tx0_lut = tx0_lut.push((u0 * sx_t).floor().to_int().unwrap_or(0).max(0).min(tw_max) * 4)
+            tx1_lut = tx1_lut.push((u1 * sx_t).floor().to_int().unwrap_or(0).max(0).min(tw_max) * 4)
+          }
+          for j in row_start..=row_end {
+            if pe.sorted && j > row_start {
+              let st = step_active(pe.edges, active, next_e, j)
+              active = st.0
+              next_e = st.1
+            }
+            let jf = j.to_f64()
+            let v0 = wrap_mod(inv_y + ((jf + 0.25) * inv_scale) * inv_d, tile_h)
+            let v1 = wrap_mod(inv_y + ((jf + 0.75) * inv_scale) * inv_d, tile_h)
+            let row0_4 = (v0 * sy_t).floor().to_int().unwrap_or(0).max(0).min(th_max) * tw * 4
+            let row1_4 = (v1 * sy_t).floor().to_int().unwrap_or(0).max(0).min(th_max) * tw * 4
+            let row_base = (j - start) * w
+            let mut coverage = 0.0
+            let mut x = 0
+            for change in scanline_changes(active, j, left, right, eo) {
+              let cov = clamp(coverage) * tile_opacity
+              if cov > 0.0001 {
+                let i0 = x.max(lut_lo)
+                let i1 = change.0.min(lut_hi)
+                if i0 < i1 {
+                  match mask {
+                    None => {
+                      let mut li = i0 - lut_lo
+                      let mut k = (row_base + i0) * 3
+                      let full_cov = cov == 1.0
+                      for _i in i0..<i1 {
+                        let tx0 = tx0_lut[li]
+                        let tx1 = tx1_lut[li]
+                        li += 1
+                        let k00 = row0_4 + tx0
+                        let k10 = row0_4 + tx1
+                        let k01 = row1_4 + tx0
+                        let k11 = row1_4 + tx1
+                        let pa = tbuf[k00 + 3] + tbuf[k10 + 3] + tbuf[k01 + 3] + tbuf[k11 + 3]
+                        if pa != 0 {
+                          if full_cov && pa == 1020 {
+                            pixels[k] = (tbuf[k00] + tbuf[k10] + tbuf[k01] + tbuf[k11] + 2) / 4
+                            pixels[k + 1] = (tbuf[k00 + 1] + tbuf[k10 + 1] + tbuf[k01 + 1] + tbuf[k11 + 1] + 2) / 4
+                            pixels[k + 2] = (tbuf[k00 + 2] + tbuf[k10 + 2] + tbuf[k01 + 2] + tbuf[k11 + 2] + 2) / 4
+                          } else {
+                            let sa = (pa.to_f64() * 0.25 / 255.0) * cov
+                            if sa > 0.0001 {
+                              let pr = tbuf[k00] + tbuf[k10] + tbuf[k01] + tbuf[k11]
+                              let pg = tbuf[k00 + 1] + tbuf[k10 + 1] + tbuf[k01 + 1] + tbuf[k11 + 1]
+                              let pb = tbuf[k00 + 2] + tbuf[k10 + 2] + tbuf[k01 + 2] + tbuf[k11 + 2]
+                              let sr = (pr.to_f64() * 0.25) * cov
+                              let sg = (pg.to_f64() * 0.25) * cov
+                              let sb = (pb.to_f64() * 0.25) * cov
+                              let inva = 1.0 - sa
+                              pixels[k] = ((inva * pixels[k].to_f64() + sr).max(0.0).min(255.0) + 0.5).floor().to_int().unwrap_or(0)
+                              pixels[k + 1] = ((inva * pixels[k + 1].to_f64() + sg).max(0.0).min(255.0) + 0.5).floor().to_int().unwrap_or(0)
+                              pixels[k + 2] = ((inva * pixels[k + 2].to_f64() + sb).max(0.0).min(255.0) + 0.5).floor().to_int().unwrap_or(0)
+                            }
+                          }
+                        }
+                        k += 3
+                      }
+                    },
+                    Some(m) => {
+                      let mut li = i0 - lut_lo
+                      for i in i0..<i1 {
+                        let tx0 = tx0_lut[li]
+                        let tx1 = tx1_lut[li]
+                        li += 1
+                        let cm = m[row_base + i]
+                        if cm == 0 { continue }
+                        let k00 = row0_4 + tx0
+                        let k10 = row0_4 + tx1
+                        let k01 = row1_4 + tx0
+                        let k11 = row1_4 + tx1
+                        let pa = tbuf[k00 + 3] + tbuf[k10 + 3] + tbuf[k01 + 3] + tbuf[k11 + 3]
+                        if pa == 0 { continue }
+                        let eff_cov = cov * cm.to_f64() / 255.0
+                        let sa = (pa.to_f64() * 0.25 / 255.0) * eff_cov
+                        if sa <= 0.0001 { continue }
+                        let pr = tbuf[k00] + tbuf[k10] + tbuf[k01] + tbuf[k11]
+                        let pg = tbuf[k00 + 1] + tbuf[k10 + 1] + tbuf[k01 + 1] + tbuf[k11 + 1]
+                        let pb = tbuf[k00 + 2] + tbuf[k10 + 2] + tbuf[k01 + 2] + tbuf[k11 + 2]
+                        let sr = (pr.to_f64() * 0.25) * eff_cov
+                        let sg = (pg.to_f64() * 0.25) * eff_cov
+                        let sb = (pb.to_f64() * 0.25) * eff_cov
+                        let k = (row_base + i) * 3
+                        let inva = 1.0 - sa
+                        pixels[k] = ((inva * pixels[k].to_f64() + sr).max(0.0).min(255.0) + 0.5).floor().to_int().unwrap_or(0)
+                        pixels[k + 1] = ((inva * pixels[k + 1].to_f64() + sg).max(0.0).min(255.0) + 0.5).floor().to_int().unwrap_or(0)
+                        pixels[k + 2] = ((inva * pixels[k + 2].to_f64() + sb).max(0.0).min(255.0) + 0.5).floor().to_int().unwrap_or(0)
+                      }
+                    },
+                  }
+                }
+              }
+              x = change.0
+              coverage += change.1
+            }
+          }
+        } else {
+          // General rotated/skewed pattern transform: unrolled 2x2 subpixel sampling
+          // with hoisted scanline y-terms and zero per-pixel array/Point allocations.
+          for j in row_start..=row_end {
+            if pe.sorted && j > row_start {
+              let st = step_active(pe.edges, active, next_e, j)
+              active = st.0
+              next_e = st.1
+            }
+            let jf = j.to_f64()
+            let py0 = (jf + 0.25) * inv_scale
+            let py1 = (jf + 0.75) * inv_scale
+            let py0_c = py0 * inv_c
+            let py0_d = py0 * inv_d
+            let py1_c = py1 * inv_c
+            let py1_d = py1 * inv_d
+            let row_base = (j - start) * w
+            let mut coverage = 0.0
+            let mut x = 0
+            for change in scanline_changes(active, j, left, right, eo) {
+              let cov = clamp(coverage) * tile_opacity
+              if cov > 0.0001 {
+                let i0 = x.max(left)
+                let i1 = change.0.min(right)
+                if i0 < i1 {
+                  let mut fx0 = i0.to_f64() + 0.25
+                  for i in i0..<i1 {
+                    let px0 = fx0 * inv_scale
+                    let px1 = (fx0 + 0.5) * inv_scale
+                    fx0 += 1.0
+                    let mut eff_cov = cov
+                    if let Some(m) = mask {
+                      let cm = m[row_base + i]
+                      if cm == 0 { continue }
+                      eff_cov = eff_cov * cm.to_f64() / 255.0
+                    }
+                    let ax0 = inv_x + px0 * inv_a
+                    let bx0 = inv_y + px0 * inv_b
+                    let ax1 = inv_x + px1 * inv_a
+                    let bx1 = inv_y + px1 * inv_b
+
+                    let qx00 = ax0 + py0_c
+                    let mut u00 = qx00 - (qx00 / tile_w).floor() * tile_w
+                    if u00 < 0.0 { u00 += tile_w } else if u00 >= tile_w { u00 -= tile_w }
+                    let qy00 = bx0 + py0_d
+                    let mut v00 = qy00 - (qy00 / tile_h).floor() * tile_h
+                    if v00 < 0.0 { v00 += tile_h } else if v00 >= tile_h { v00 -= tile_h }
+                    let k00 = ((v00 * sy_t).floor().to_int().unwrap_or(0).max(0).min(th_max) * tw + (u00 * sx_t).floor().to_int().unwrap_or(0).max(0).min(tw_max)) * 4
+
+                    let qx10 = ax1 + py0_c
+                    let mut u10 = qx10 - (qx10 / tile_w).floor() * tile_w
+                    if u10 < 0.0 { u10 += tile_w } else if u10 >= tile_w { u10 -= tile_w }
+                    let qy10 = bx1 + py0_d
+                    let mut v10 = qy10 - (qy10 / tile_h).floor() * tile_h
+                    if v10 < 0.0 { v10 += tile_h } else if v10 >= tile_h { v10 -= tile_h }
+                    let k10 = ((v10 * sy_t).floor().to_int().unwrap_or(0).max(0).min(th_max) * tw + (u10 * sx_t).floor().to_int().unwrap_or(0).max(0).min(tw_max)) * 4
+
+                    let qx01 = ax0 + py1_c
+                    let mut u01 = qx01 - (qx01 / tile_w).floor() * tile_w
+                    if u01 < 0.0 { u01 += tile_w } else if u01 >= tile_w { u01 -= tile_w }
+                    let qy01 = bx0 + py1_d
+                    let mut v01 = qy01 - (qy01 / tile_h).floor() * tile_h
+                    if v01 < 0.0 { v01 += tile_h } else if v01 >= tile_h { v01 -= tile_h }
+                    let k01 = ((v01 * sy_t).floor().to_int().unwrap_or(0).max(0).min(th_max) * tw + (u01 * sx_t).floor().to_int().unwrap_or(0).max(0).min(tw_max)) * 4
+
+                    let qx11 = ax1 + py1_c
+                    let mut u11 = qx11 - (qx11 / tile_w).floor() * tile_w
+                    if u11 < 0.0 { u11 += tile_w } else if u11 >= tile_w { u11 -= tile_w }
+                    let qy11 = bx1 + py1_d
+                    let mut v11 = qy11 - (qy11 / tile_h).floor() * tile_h
+                    if v11 < 0.0 { v11 += tile_h } else if v11 >= tile_h { v11 -= tile_h }
+                    let k11 = ((v11 * sy_t).floor().to_int().unwrap_or(0).max(0).min(th_max) * tw + (u11 * sx_t).floor().to_int().unwrap_or(0).max(0).min(tw_max)) * 4
+
+                    let pa = tbuf[k00 + 3] + tbuf[k10 + 3] + tbuf[k01 + 3] + tbuf[k11 + 3]
+                    if pa == 0 { continue }
+                    let sa = (pa.to_f64() * 0.25 / 255.0) * eff_cov
+                    if sa <= 0.0001 { continue }
+                    let pr = tbuf[k00] + tbuf[k10] + tbuf[k01] + tbuf[k11]
+                    let pg = tbuf[k00 + 1] + tbuf[k10 + 1] + tbuf[k01 + 1] + tbuf[k11 + 1]
+                    let pb = tbuf[k00 + 2] + tbuf[k10 + 2] + tbuf[k01 + 2] + tbuf[k11 + 2]
+                    let sr = (pr.to_f64() * 0.25) * eff_cov
+                    let sg = (pg.to_f64() * 0.25) * eff_cov
+                    let sb = (pb.to_f64() * 0.25) * eff_cov
+                    let k = (row_base + i) * 3
+                    let inva = 1.0 - sa
+                    pixels[k] = ((inva * pixels[k].to_f64() + sr).max(0.0).min(255.0) + 0.5).floor().to_int().unwrap_or(0)
+                    pixels[k + 1] = ((inva * pixels[k + 1].to_f64() + sg).max(0.0).min(255.0) + 0.5).floor().to_int().unwrap_or(0)
+                    pixels[k + 2] = ((inva * pixels[k + 2].to_f64() + sb).max(0.0).min(255.0) + 0.5).floor().to_int().unwrap_or(0)
+                  }
+                }
+              }
+              x = change.0
+              coverage += change.1
+            }
+          }
+        }
+      },
+      PrepMark.Bitmap(bm) => {
+        if bm.fy1 <= top || bm.fy0 >= bottom || left >= right { continue }
+        let t = bm.tile
+        let rgba = bm.rgba
+        let bpp = bm.bpp
+        let sx = bm.sx
+        let sy = bm.sy
+        let x0 = bm.x0
+        let y0 = bm.y0
+        let x1 = bm.x1
+        let y1 = bm.y1
         let first_x = floor(x0).max(left)
         let end_x = floor(x1.ceil()).min(right)
-        for y in floor(y0).max(top)..<floor(y1.ceil()).min(bottom) {
+        if first_x >= end_x { continue }
+        for y in bm.fy0.max(top)..<bm.fy1.min(bottom) {
           let dy = (y.to_f64() + 1.0).min(y1) - y.to_f64().max(y0)
-          let j = floor((y.to_f64() + 0.5 - t.y * scale) * sy).max(0).min(t.image.height - 1)
+          let j = floor((y.to_f64() + 0.5 - y0) * sy).max(0).min(t.image.height - 1)
+          let row_base = (y - start) * w
           for x in first_x..<end_x {
-            let src = (j * t.image.width + floor((x.to_f64() + 0.5 - t.x * scale) * sx).max(0).min(t.image.width - 1)) * bpp
+            let src = (j * t.image.width + floor((x.to_f64() + 0.5 - x0) * sx).max(0).min(t.image.width - 1)) * bpp
             let src_a = if rgba {
               let av = t.image.data.at(src + 3)
               if av == 0 { continue }
@@ -875,73 +1534,73 @@ fn strip(marks: Array[s.Mark], tile_cache: Array[CachedTile], mark_tile_idx: Arr
             } else { 1.0 }
             let clip_a = match mask {
               Some(m) => {
-                let cm = m[(y - start) * w + x]
+                let cm = m[row_base + x]
                 if cm == 0 { continue }
                 cm.to_f64() / 255.0
               },
               None => 1.0,
             }
-            let dst = ((y - start) * w + x) * 3
+            let dst = (row_base + x) * 3
             let edge_cov = if x > first_x && x + 1 < end_x && dy == 1.0 { 1.0 } else { dy * ((x.to_f64() + 1.0).min(x1) - x.to_f64().max(x0)) }
             let alpha = edge_cov * src_a * clip_a
             if alpha >= 1.0 {
-              for c in 0..<3 { pixels[dst + c] = t.image.data.at(src + c) }
+              pixels[dst] = t.image.data.at(src)
+              pixels[dst + 1] = t.image.data.at(src + 1)
+              pixels[dst + 2] = t.image.data.at(src + 2)
             } else if alpha > 0.0 {
-              for c in 0..<3 {
-                let old = pixels[dst + c].to_f64()
-                pixels[dst + c] = floor(old + alpha * (t.image.data.at(src + c).to_f64() - old) + 0.5)
-              }
+              let old0 = pixels[dst].to_f64()
+              let old1 = pixels[dst + 1].to_f64()
+              let old2 = pixels[dst + 2].to_f64()
+              pixels[dst] = floor(old0 + alpha * (t.image.data.at(src).to_f64() - old0) + 0.5)
+              pixels[dst + 1] = floor(old1 + alpha * (t.image.data.at(src + 1).to_f64() - old1) + 0.5)
+              pixels[dst + 2] = floor(old2 + alpha * (t.image.data.at(src + 2).to_f64() - old2) + 0.5)
             }
           }
         }
-        []
-      }
-    }
-    for shape in shapes {
-      let ink = shape.ink
-      if first && ink.r == 1.0 && ink.g == 1.0 && ink.b == 1.0 { continue }
-      first = false
-      let red = 255.0 * ink.r
-      let green = 255.0 * ink.g
-      let blue = 255.0 * ink.b
-      let rr = floor(red + 0.5)
-      let gg = floor(green + 0.5)
-      let bb = floor(blue + 0.5)
-      if shape.width > 0.0 {
-        let radius = 0.5 * shape.width * scale
-        let bound = radius + 0.5
-        let segs = segments(shape)?
-        if segs.is_empty() { continue }
+      },
+      PrepMark.DrawStroke(ds) => {
+        if ds.ymax < top || ds.ymin >= bottom || left >= right { continue }
+        let ink_a = ds.ink.a
+        let red = ds.red
+        let green = ds.green
+        let blue = ds.blue
+        let rr = ds.rr
+        let gg = ds.gg
+        let bb = ds.bb
+        let radius = ds.radius
+        let bound = ds.bound
+        let two_r = 2.0 * radius
+        let segs = ds.segs
         if segs.len() == 1 && mask.is_none() {
-          let segment = segs[0]
-          let x = scale * segment.a.x - 0.5
-          let y = scale * segment.a.y - 0.5
-          let u = scale * segment.b.x - 0.5
-          let v = scale * segment.b.y - 0.5
-          let dx = u - x
-          let dy = v - y
-          let inv = 1.0 / (dx * dx + dy * dy).max(1e-14)
-          let xmin = floor(x.min(u) - bound).max(left)
-          let xmax = floor(x.max(u) + bound).min(right - 1)
-          let ymin = floor(y.min(v) - bound).max(top)
-          let ymax = floor(y.max(v) + bound).min(bottom - 1)
-          let horizontal = dy.abs() <= 1e-10
-          let slope = if horizontal { 0.0 } else { dx / dy }
-          let half = bound * (1.0 + slope.abs())
+          let seg = segs[0]
+          let xmin = seg.xmin.max(left)
+          let xmax = seg.xmax.min(right - 1)
+          let ymin = seg.ymin.max(top)
+          let ymax = seg.ymax.min(bottom - 1)
+          if xmin > xmax || ymin > ymax { continue }
+          let x = seg.x
+          let y = seg.y
+          let dx = seg.dx
+          let dy = seg.dy
+          let inv = seg.inv
+          let horizontal = seg.horizontal
+          let slope = seg.slope
+          let half = seg.half
           for j in ymin..=ymax {
             let py = j.to_f64() - y
             let mid = x + py * slope
             let lo = if horizontal { xmin } else { xmin.max(floor(mid - half)) }
             let hi = if horizontal { xmax } else { xmax.min(floor(mid + half)) }
+            let row_base = (j - start) * w
             for i in lo..=hi {
               let px = i.to_f64() - x
               let t = clamp((px * dx + py * dy) * inv)
               let a = px - t * dx
               let b = py - t * dy
               let dist = (a * a + b * b).sqrt()
-              let opacity = ink.a * clamp(bound - dist).min(2.0 * radius)
+              let opacity = ink_a * clamp(bound - dist).min(two_r)
               if opacity <= 0.0 { continue }
-              let k = ((j - start) * w + i) * 3
+              let k = (row_base + i) * 3
               if opacity >= 1.0 {
                 pixels[k] = rr
                 pixels[k + 1] = gg
@@ -961,35 +1620,30 @@ fn strip(marks: Array[s.Mark], tile_cache: Array[CachedTile], mark_tile_idx: Arr
           let mut sxmax = left - 1
           let mut symin = bottom
           let mut symax = top - 1
-          for segment in segs {
-            let x = scale * segment.a.x - 0.5
-            let y = scale * segment.a.y - 0.5
-            let u = scale * segment.b.x - 0.5
-            let v = scale * segment.b.y - 0.5
-            sxmin = sxmin.min(floor(x.min(u) - bound).max(left))
-            sxmax = sxmax.max(floor(x.max(u) + bound).min(right - 1))
-            symin = symin.min(floor(y.min(v) - bound).max(top))
-            symax = symax.max(floor(y.max(v) + bound).min(bottom - 1))
+          for seg in segs {
+            sxmin = sxmin.min(seg.xmin.max(left))
+            sxmax = sxmax.max(seg.xmax.min(right - 1))
+            symin = symin.min(seg.ymin.max(top))
+            symax = symax.max(seg.ymax.min(bottom - 1))
           }
           if sxmin > sxmax || symin > symax { continue }
           let bw = sxmax - sxmin + 1
           let bh = symax - symin + 1
           let mut cov = bytes.Bytes.filled(bw * bh, 0)?.to_array()
-          for segment in segs {
-            let x = scale * segment.a.x - 0.5
-            let y = scale * segment.a.y - 0.5
-            let u = scale * segment.b.x - 0.5
-            let v = scale * segment.b.y - 0.5
-            let dx = u - x
-            let dy = v - y
-            let inv = 1.0 / (dx * dx + dy * dy).max(1e-14)
-            let xmin = floor(x.min(u) - bound).max(sxmin)
-            let xmax = floor(x.max(u) + bound).min(sxmax)
-            let ymin = floor(y.min(v) - bound).max(symin)
-            let ymax = floor(y.max(v) + bound).min(symax)
-            let horizontal = dy.abs() <= 1e-10
-            let slope = if horizontal { 0.0 } else { dx / dy }
-            let half = bound * (1.0 + slope.abs())
+          for seg in segs {
+            let xmin = seg.xmin.max(sxmin)
+            let xmax = seg.xmax.min(sxmax)
+            let ymin = seg.ymin.max(symin)
+            let ymax = seg.ymax.min(symax)
+            if xmin > xmax || ymin > ymax { continue }
+            let x = seg.x
+            let y = seg.y
+            let dx = seg.dx
+            let dy = seg.dy
+            let inv = seg.inv
+            let horizontal = seg.horizontal
+            let slope = seg.slope
+            let half = seg.half
             for j in ymin..=ymax {
               let py = j.to_f64() - y
               let mid = x + py * slope
@@ -1002,7 +1656,7 @@ fn strip(marks: Array[s.Mark], tile_cache: Array[CachedTile], mark_tile_idx: Arr
                 let a = px - t * dx
                 let b = py - t * dy
                 let dist = (a * a + b * b).sqrt()
-                let c = floor(clamp(bound - dist).min(2.0 * radius) * 65536.0 + 0.5)
+                let c = floor(clamp(bound - dist).min(two_r) * 65536.0 + 0.5)
                 if c > cov[row_off + (i - sxmin)] { cov[row_off + (i - sxmin)] = c }
               }
             }
@@ -1013,7 +1667,7 @@ fn strip(marks: Array[s.Mark], tile_cache: Array[CachedTile], mark_tile_idx: Arr
             for i in sxmin..=sxmax {
               let c = cov[row_off + (i - sxmin)]
               if c <= 0 { continue }
-              let mut opacity = ink.a * (c.to_f64() / 65536.0)
+              let mut opacity = ink_a * (c.to_f64() / 65536.0)
               if let Some(m) = mask {
                 let cm = m[strip_row + i]
                 if cm == 0 { continue }
@@ -1033,87 +1687,7 @@ fn strip(marks: Array[s.Mark], tile_cache: Array[CachedTile], mark_tile_idx: Arr
             }
           }
         }
-      } else {
-        let mut edges: Array[(F64, F64, F64, F64, Int)] = []
-        let mut ymin = end
-        let mut ymax = 0
-        for path in shape.contours {
-          for i in 0..<path.len() {
-            let a = path[i]
-            let b = path[(i + 1) % path.len()]
-            if a.y == b.y { continue }
-            let up = a.y < b.y
-            let low = a.y.min(b.y) * scale
-            let high = a.y.max(b.y) * scale
-            ymin = ymin.min(floor(low))
-            ymax = ymax.max(floor(high))
-            edges = edges.push((low, high, (if up { a.x } else { b.x }) * scale, (b.x - a.x) / (b.y - a.y), if up { 1 } else { -1 }))
-          }
-        }
-        for j in ymin.max(top)..=ymax.min(bottom - 1) {
-          let mut changes: Array[(Int, F64)] = []
-          for sub in 0..<4 {
-            let y = j.to_f64() + (sub.to_f64() + 0.5) * 0.25
-            let mut hits: Array[(F64, Int)] = []
-            for e in edges { if y >= e.0 && y < e.1 { hits = hits.push((e.2 + (y - e.0) * e.3, e.4)) } }
-            let mut winding = 0
-            for hit in hits.sort_by_key(fn(z: (F64, Int)) { z.0 }) {
-              let before = winding
-              winding += hit.1
-              if before != 0 && winding != 0 { continue }
-              let x = hit.0.max(left.to_f64()).min(right.to_f64())
-              let ix = floor(x)
-              let delta = if winding == 0 { -0.25 } else { 0.25 }
-              let frac = x - ix.to_f64()
-              changes = changes.push((ix, delta * (1.0 - frac))).push((ix + 1, delta * frac))
-            }
-          }
-          let mut coverage = 0.0
-          let mut x = 0
-          for change in changes.sort_by_key(fn(z: (Int, F64)) { z.0 }) {
-            let base_opacity = ink.a * clamp(coverage)
-            if base_opacity > 0.0001 {
-              match mask {
-                None => {
-                  let inva = 1.0 - base_opacity
-                  for i in x..<change.0.min(w) {
-                    let k = ((j - start) * w + i) * 3
-                    if base_opacity >= 0.9999 {
-                      pixels[k] = rr
-                      pixels[k + 1] = gg
-                      pixels[k + 2] = bb
-                    } else {
-                      pixels[k] = floor(inva * pixels[k].to_f64() + base_opacity * red + 0.5)
-                      pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + base_opacity * green + 0.5)
-                      pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + base_opacity * blue + 0.5)
-                    }
-                  }
-                },
-                Some(m) => {
-                  for i in x..<change.0.min(w) {
-                    let cm = m[(j - start) * w + i]
-                    if cm == 0 { continue }
-                    let opacity = base_opacity * cm.to_f64() / 255.0
-                    let k = ((j - start) * w + i) * 3
-                    if opacity >= 0.9999 {
-                      pixels[k] = rr
-                      pixels[k + 1] = gg
-                      pixels[k + 2] = bb
-                    } else {
-                      let inva = 1.0 - opacity
-                      pixels[k] = floor(inva * pixels[k].to_f64() + opacity * red + 0.5)
-                      pixels[k + 1] = floor(inva * pixels[k + 1].to_f64() + opacity * green + 0.5)
-                      pixels[k + 2] = floor(inva * pixels[k + 2].to_f64() + opacity * blue + 0.5)
-                    }
-                  }
-                },
-              }
-            }
-            x = change.0
-            coverage += change.1
-          }
-        }
-      }
+      },
     }
   }
   bytes.from_array(pixels)

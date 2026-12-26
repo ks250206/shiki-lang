@@ -106,6 +106,31 @@ fn function<'p>(p: &'p Program<core::Function>, name: &str) -> (FnId, &'p core::
 }
 
 #[test]
+fn exhaustive_alternatives_reorder_bindings_and_fall_through_once() {
+    let src = r#"enum Side { Left(Int, Int), Right(Int, Int) }
+fn unpack(n: Int) -> Int {
+  let s = if n > 0 { Side.Left(n, 2) } else { Side.Right(3, n) }
+  let Side.Left(x, y) | Side.Right(y, x) = s
+  x * 10 + y
+}
+fn pick(n: Int) -> Int {
+  let s = if n > 0 { Side.Left(n, 2) } else { Side.Right(3, n) }
+  match s {
+    Side.Left(x, y) | Side.Right(y, x) if x > -2 => x * 10 + y,
+    Side.Left(_, x) | Side.Right(x, _) => -x,
+  }
+}"#;
+    let exe = executable(src);
+    for (n, expected) in [(1, 12), (0, 3), (-1, -7), (-2, -3)] {
+        assert_eq!(agree(&exe, src, "pick", &[n]), expected);
+        assert_eq!(
+            agree(&exe, src, "unpack", &[n]),
+            n * 10 + if n > 0 { 2 } else { 3 }
+        );
+    }
+}
+
+#[test]
 fn character_literals_preserve_guards_and_default_arms() {
     let src = "fn classify(c: Char, x: Int) -> Int {
   match c { '式' if x > 0 => 1, '式' => 2, 'a' => 3, _ => 4 }
@@ -421,10 +446,6 @@ fn scalar_operators_short_circuit_and_trap_like_the_evaluator() {
 #[test]
 fn unsupported_patterns_are_located_before_execution() {
     for (src, s) in [
-        (
-            "fn f(o: Option[Int]) -> Int { match o { Some(1 | 2) => 0, _ => 1 } }",
-            "1 | 2",
-        ),
         (
             "fn f(n: Int) -> Int { match n { 1..=5 => 0, _ => 1 } }",
             "1..=5",

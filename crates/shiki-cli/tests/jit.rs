@@ -103,6 +103,380 @@ fn main() { let r = shadow(count(true, half(9))) }
 ";
 
 #[test]
+fn or_patterns_share_bindings_and_skip_the_arm_after_a_failed_guard() {
+    let dir = tempdir().unwrap();
+    let source = r#"enum Choice { A(Int), B(Int) }
+struct Pair { tag: Int, value: Choice }
+fn number(x: Option[Int]) -> Int {
+  match x { Some(1 | 2) | None => 1, Some(3 | 4 | 5) => 2, _ => 3 }
+}
+fn choose(input: Pair) -> Int {
+  match input {
+    Pair { tag: 1 | 2, value: Choice.A(x) | Choice.B(x) } if x > 0 => x,
+    Pair { tag: t, .. } => -t,
+  }
+}
+fn text(pair: (String, String)) -> String {
+  match pair {
+    (x, "b" | "c") | ("a", x) if x != "a" => x,
+    (x, y) => y + x,
+  }
+}
+enum Packet { Left(String), Right(String) }
+struct Envelope { payload: Packet }
+fn pick(e: Envelope) -> String {
+  match e {
+    Envelope { payload: Packet.Left(x) | Packet.Right(x) } if x == "pass" => x,
+    Envelope { payload: Packet.Left(y) | Packet.Right(y) } => y + "!",
+  }
+}
+fn unpack(e: Envelope) -> String {
+  let Envelope { payload: Packet.Left(x) | Packet.Right(x) } = e
+  x
+}
+fn main() effects { Console } {
+  let a = Packet.Left("pa" + "ss")
+  let b = Packet.Right("fa" + "il")
+  for Packet.Left(x) | Packet.Right(x) in [a, b] { println(x) }
+  println(pick(Envelope { payload: a }))
+  println(pick(Envelope { payload: b }))
+  println(unpack(Envelope { payload: b }))
+  println(number(None) + number(Some(2)) + number(Some(4)) + number(Some(8)))
+  println(choose(Pair { tag: 1, value: Choice.A(8) }))
+  println(choose(Pair { tag: 2, value: Choice.B(9) }))
+  println(choose(Pair { tag: 2, value: Choice.B(0) }))
+  println(text(("a", "b")))
+  println(text(("a", "foo")))
+  println(text(("xyz", "c")))
+  println(text(("left", "right")))
+}"#;
+    fs::write(dir.path().join("main.shiki"), source).unwrap();
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let r = shiki(dir.path(), args, env);
+        assert_eq!(r.status, 0, "{args:?}: {}", r.stderr);
+        r
+    };
+    let expected = run(&["run", "main.shiki", "--pipeline", "legacy"], &[]);
+    assert_eq!(
+        expected.stdout,
+        "pass\nfail\npass\nfail!\nfail\n7\n8\n9\n-2\nba\nfoo\nxyz\nrightleft\n"
+    );
+    let jit = run(
+        &["run", "main.shiki", "--target", "jit", "--pipeline", "core"],
+        &[
+            ("SHIKI_NATIVE_COUNTS", "full"),
+            ("SHIKI_FRONTEND", "stage0"),
+        ],
+    );
+    assert_eq!(jit.stdout, expected.stdout);
+    let balanced = |log: &str| {
+        let count = |key: &str| {
+            log.split_whitespace()
+                .find_map(|s| s.strip_prefix(key))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        assert!(count("alloc_count=") > 0);
+        assert_eq!(count("alloc_count="), count("free_count="));
+    };
+    balanced(&jit.stderr);
+    let build = [
+        "build",
+        "main.shiki",
+        "--target",
+        "native",
+        "--pipeline",
+        "core",
+        "--release",
+        "-o",
+        "case.exe",
+    ];
+    let execute = || {
+        let out = Command::new(dir.path().join("case.exe"))
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, expected.stdout.as_bytes());
+        balanced(std::str::from_utf8(&out.stderr).unwrap());
+    };
+    run(&build, &[("SHIKI_FRONTEND", "stage0")]);
+    execute();
+    if let Some(stage) = stage2_env() {
+        let env = stage.as_deref().map(|s| ("SHIKI_STAGE2_BIN", s));
+        let jit = run(
+            &["run", "main.shiki", "--target", "jit", "--pipeline", "core"],
+            env.as_slice(),
+        );
+        assert_eq!(jit.stdout, expected.stdout);
+        run(&build, env.as_slice());
+        execute();
+    }
+}
+
+#[test]
+fn unreachable_modifiers_are_skipped_but_indirect_calls_are_checked() {
+    let dir = tempdir().unwrap();
+    let header = r#"
+async fn unused() effects { Async } {}
+@no_alloc fn hidden() -> Int { 1 }
+trait Read { fn read(self: Self) -> Int }
+struct Boxed { value: Int }
+impl Read for Boxed { fn read(self: Self) -> Int { hidden() } }
+fn via(x: dyn Read) -> Int { x.read() }
+"#;
+    let check = |cmd: &str, body: &str| {
+        fs::write(dir.path().join("main.shiki"), format!("{header}{body}")).unwrap();
+        shiki(
+            dir.path(),
+            &[cmd, "main.shiki", "--target", "jit"],
+            &[("SHIKI_FRONTEND", "stage0")],
+        )
+    };
+    let r = check("run", "fn main() effects { Console } { println(42) }");
+    assert_eq!((r.status, r.stdout.as_str()), (0, "42\n"), "{}", r.stderr);
+    for (cmd, body) in [
+        (
+            "run",
+            "async fn main() effects { Async } { await unused() }",
+        ),
+        (
+            "run",
+            "fn main() effects { Console } { println(5); println(hidden()) }",
+        ),
+        (
+            "run",
+            "fn main() { let f = fn() { hidden() }; let _ = f() }",
+        ),
+        ("run", "fn main() { let f = hidden; let _ = f() }"),
+        ("run", "fn main() { let _ = Boxed { value: 1 }.read() }"),
+        ("run", "fn main() { let _ = via(Boxed { value: 1 }) }"),
+        ("test", "@test fn check_it() { assert hidden() == 1 }"),
+    ] {
+        let r = check(cmd, body);
+        assert_eq!(r.status, 1, "{body}: {}", r.stderr);
+        assert!(
+            r.stdout.is_empty() && r.stderr.contains("SHK-B001"),
+            "{body}: {}",
+            r.stderr
+        );
+    }
+}
+
+#[test]
+fn deferred_inherent_method_still_shadows_a_trait_method() {
+    assert_inherent_method_rejected(
+        r#"trait Read { fn read(self: Self) -> Int }
+struct Boxed { value: Int }
+impl Boxed { @no_alloc fn read(self: Self) -> Int { 1 } }
+impl Read for Boxed { fn read(self: Self) -> Int { 2 } }
+fn main() effects { Console } { println(Boxed { value: 0 }.read()) }
+"#,
+    );
+}
+
+#[test]
+fn generic_inherent_method_still_shadows_a_blanket_impl() {
+    assert_inherent_method_rejected(
+        r#"trait Read { fn read(self: Self) -> Int }
+struct Boxed[T] { value: T }
+impl[T] Boxed[T] { fn read(self: Self) -> Int { 1 } }
+impl[T] Read for T { fn read(self: Self) -> Int { 2 } }
+fn main() effects { Console } { println(Boxed { value: 0 }.read()) }
+@test fn unused() {}
+"#,
+    );
+}
+
+fn assert_inherent_method_rejected(source: &str) {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), source).unwrap();
+    let env = &[("SHIKI_FRONTEND", "stage0")];
+    let legacy = shiki(
+        dir.path(),
+        &["run", "main.shiki", "--pipeline", "legacy"],
+        env,
+    );
+    assert_eq!(legacy.stdout, "1\n", "{}", legacy.stderr);
+    for args in [
+        &["run", "main.shiki", "--target", "jit"][..],
+        &[
+            "build",
+            "main.shiki",
+            "--target",
+            "native",
+            "--pipeline",
+            "core",
+            "-o",
+            "bad.exe",
+        ],
+    ] {
+        let r = shiki(dir.path(), args, env);
+        assert_eq!(r.status, 1, "{args:?}: {} {}", r.stdout, r.stderr);
+        assert!(
+            r.stdout.is_empty() && r.stderr.contains("SHK-B001"),
+            "{}",
+            r.stderr
+        );
+        assert!(!dir.path().join("bad.exe").exists());
+    }
+}
+
+#[test]
+fn only_test_commands_root_tests() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    fs::write(&path, "@no_alloc fn hidden() -> Int { 1 }\n@test fn bad() { assert hidden() == 1 }\nfn main() effects { Console } { println(42) }").unwrap();
+    let env = &[("SHIKI_FRONTEND", "stage0")];
+    let run = shiki(dir.path(), &["run", "main.shiki", "--target", "jit"], env);
+    assert_eq!(
+        (run.status, run.stdout.as_str()),
+        (0, "42\n"),
+        "{}",
+        run.stderr
+    );
+    let build = shiki(
+        dir.path(),
+        &[
+            "build",
+            "main.shiki",
+            "--target",
+            "native",
+            "--pipeline",
+            "core",
+            "--release",
+            "-o",
+            "main.exe",
+        ],
+        env,
+    );
+    assert_eq!(build.status, 0, "{}", build.stderr);
+    let out = Command::new(dir.path().join("main.exe")).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"42\n");
+    let test = || shiki(dir.path(), &["test", "main.shiki", "--target", "jit"], env);
+    let r = test();
+    assert_eq!(r.status, 1, "{}", r.stderr);
+    assert!(r.stderr.contains("SHK-B001"), "{}", r.stderr);
+    fs::write(
+        &path,
+        "@no_alloc fn main() {}\n@test fn good() { assert true }",
+    )
+    .unwrap();
+    let r = test();
+    assert_eq!(r.status, 0, "{}", r.stderr);
+    assert!(r.stderr.contains("1 test(s) passed"));
+}
+
+fn stage2_env() -> Option<Option<String>> {
+    if cfg!(shiki_embedded_stage2) {
+        Some(None)
+    } else {
+        std::env::var_os("SHIKI_TEST_STAGE2")
+            .or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"))
+            .map(|p| Some(fs::canonicalize(p).unwrap().to_str().unwrap().to_owned()))
+    }
+}
+
+#[test]
+fn plot_export_png_matches_the_interpreter_on_native_and_jit() {
+    // As in selfhost_routes, exercise both standalone and embedded distributions.
+    let Some(stage) = stage2_env() else { return };
+    let env = stage.as_deref().map(|s| ("SHIKI_STAGE2_BIN", s));
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let source = include_str!("fixtures/plot_export_png.shiki");
+    let run = |args: &[&str]| {
+        let r = shiki(dir, args, env.as_slice());
+        assert_eq!(r.status, 0, "{args:?}: {}", r.stderr);
+        r
+    };
+    let native = |args: &[&str]| {
+        let r = run(&[
+            "build",
+            "main.shiki",
+            "--target",
+            "native",
+            "--release",
+            "--pipeline",
+            "core",
+            "-o",
+            "plot.exe",
+        ]);
+        assert_eq!(route(&r).2, "core");
+        let out = Command::new(dir.join("plot.exe"))
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    let jit = || {
+        let r = run(&["run", "main.shiki", "--target", "jit", "--pipeline", "core"]);
+        assert_eq!(route(&r).2, "core");
+        r.stdout
+    };
+    let write = |src: &str| fs::write(dir.join("main.shiki"), src).unwrap();
+    // The exact issue example discards its bytes. Repeat it with observable
+    // output so neither a swallowed Err nor a broken encoder can pass.
+    write(source);
+    assert!(native(&[]).is_empty());
+    assert!(jit().is_empty());
+    let observable = source
+        .replace("String] {", "String] effects { Console } {")
+        .replace("let _ =", "let png =")
+        .replace("  Ok(())", "  println(png.to_array())\n  Ok(())");
+    write(&observable);
+    let expected = run(&[
+        "run",
+        "main.shiki",
+        "--target",
+        "interpreter",
+        "--pipeline",
+        "legacy",
+    ])
+    .stdout;
+    let bytes: Vec<u8> = serde_json::from_str(&expected).unwrap();
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(native(&[]), expected.as_bytes());
+    assert_eq!(jit(), expected);
+
+    // Windows native Fs supports reading. Check the complete PNG within
+    // the async program without adding Console to its effect row.
+    let svg = source
+        .lines()
+        .find_map(|s| s.strip_prefix("  let svg = "))
+        .unwrap();
+    fs::write(
+        dir.join("input.svg"),
+        serde_json::from_str::<String>(svg).unwrap(),
+    )
+    .unwrap();
+    fs::write(dir.join("expected.png"), bytes).unwrap();
+    write(
+        &source
+            .replace("fn main()", "async fn main()")
+            .replace("String] {", "String] effects { Async, FileSystem } {")
+            .replace(svg, "await Fs.read_text(\"input.svg\")?")
+            .replace("let _ =", "let png =")
+            .replace(
+                "  Ok(())",
+                r#"  let expected = await Fs.read_bytes("expected.png")?
+  if png.to_array() != expected { return Err("PNG mismatch") }
+  Ok(())"#,
+            ),
+    );
+    fs::write(
+        dir.join("read.json"),
+        r#"{"files":{"root":".","allow":["read"]}}"#,
+    )
+    .unwrap();
+    assert!(native(&["--policy", "read.json"]).is_empty());
+}
+
+#[test]
 fn passing_programs_agree() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("pass.shiki"), PASSING).unwrap();

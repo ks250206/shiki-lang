@@ -292,6 +292,7 @@ static int bridges_c(U callee) {
 #endif
 
 static U poll_call(Context *ctx, U callee) {
+    (void)callee; // Only task-enabled programs inspect the callee.
     if (ctx->cancel && requested(ctx->cancel)) return interrupted(ctx, "cancelled");
 #ifdef SHIKI_TASKS
     if (task_cancel && !task_resuming && !failed && requested(task_cancel) &&
@@ -342,6 +343,7 @@ static int64_t bench_now(void) {
 }
 #endif
 
+#ifndef SHIKI_BENCH
 // On Linux wait4 can include the parent's pre-exec address space. Read
 // the current executable's own high-water mark after stopping the timer.
 static size_t image_peak_bytes(void) {
@@ -359,6 +361,8 @@ static size_t image_peak_bytes(void) {
     return 0;
 #endif
 }
+
+#endif
 
 #ifdef SHIKI_USER_HOST
 static int host_start(int argc, char **argv);
@@ -435,7 +439,14 @@ int main(int argc, char **argv) {
         ctx.user = &counts;
     }
 #ifdef SHIKI_BENCH
-    if (argc != 4) return 1;
+    int budget = argc == 5 && !strcmp(argv[4], "--check-budget");
+    if (argc != 4 && !budget) return 1;
+#if defined(SHIKI_PARALLEL) || defined(SHIKI_USER_C)
+    if (budget) {
+        fputs("@budget requires synchronous single-threaded Native code without C imports\n", stderr);
+        return 1;
+    }
+#endif
     int warmup = atoi(argv[2]), n = atoi(argv[3]);
     int automatic = n == 0;
     if (automatic) n = 1;
@@ -458,9 +469,24 @@ int main(int argc, char **argv) {
             }
         } else samples[i++] = ns;
     }
+    // ADR 0429. Isolate the probes from calibration, timed batches and
+    // SHIKI_NATIVE_COUNTS. Each maximum belongs to one complete invocation.
+    size_t allocs = 0, bytes = 0;
+    int alloc_probe = 1, copy_probe = 1;
+    if (budget) {
+        for (int i = 1; i <= 10 && !status; ++i) {
+            Counts probe = {0};
+            ctx.user = &probe;
+            status = shiki_program_main(&ctx, &scratch);
+            if (probe.alloc_count > allocs) { allocs = probe.alloc_count; alloc_probe = i; }
+            if (probe.copy_bytes > bytes) { bytes = probe.copy_bytes; copy_probe = i; }
+        }
+        ctx.user = mode ? &counts : NULL;
+    }
     if (!status) {
         printf("\n%d", n);
         for (int i = 0; i < 10; ++i) printf(" %lld", (long long)samples[i]);
+        if (budget) printf(" %zu %d %zu %d", allocs, alloc_probe, bytes, copy_probe);
         printf("\n");
     }
 #else

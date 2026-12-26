@@ -235,3 +235,34 @@ static int text_part(Frame *f, Slot a, size_t from, size_t to, Slot *out) {
   *out = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = v.u.len};
   return 1;
 }
+
+// Strict RFC 3629 UTF-8 validation with an 8-byte ASCII fast path (#780).
+static int valid_utf8(const unsigned char *p, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    while (n - i >= 8 && !(text_word(p + i) & (TEXT_ONES << 7))) i += 8;
+    if (i >= n) break;
+    unsigned c = p[i];
+    if (c < 128) {
+      ++i;
+    } else if (c >= 194 && c <= 223) {
+      if (n - i < 2 || (p[i + 1] & 192) != 128) return 0;
+      i += 2;
+    } else if (c >= 224 && c <= 239) {
+      if (n - i < 3) return 0;
+      unsigned b1 = p[i + 1], b2 = p[i + 2];
+      if ((b1 & 192) != 128 || (b2 & 192) != 128) return 0;
+      if ((c == 224 && b1 < 160) || (c == 237 && b1 >= 160)) return 0;
+      i += 3;
+    } else if (c >= 240 && c <= 244) {
+      if (n - i < 4) return 0;
+      unsigned b1 = p[i + 1], b2 = p[i + 2], b3 = p[i + 3];
+      if ((b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128) return 0;
+      if ((c == 240 && b1 < 144) || (c == 244 && b1 >= 144)) return 0;
+      i += 4;
+    } else {
+      return 0;
+    }
+  }
+  return 1;
+}

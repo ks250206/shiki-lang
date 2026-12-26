@@ -327,6 +327,9 @@ pub enum PatternKind {
     Wildcard,
     Bind(LocalId),
     Literal(Literal),
+    Text(String),
+    /// Alternatives share the first alternative's binding IDs.
+    Or(Vec<Pattern>),
     Variant(VariantId, Vec<Pattern>),
     /// Fields of a record ADT (a struct or a tuple), in source order;
     /// unlisted fields are not tested (#465).

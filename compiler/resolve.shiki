@@ -1528,7 +1528,7 @@ fn definition_scope(md: Module, home: Module) -> (Map[String, String], derive.Sc
     // overrides them with its own declarations and imports.
     for name in md.types.keys().chain(md.values.keys()).chain(md.selected.keys()) {
       if PRELUDE_TYPES.contains(name) { continue }
-      let identity = if name == "format" { "#format" } else if ["Display", "Eq", "Hash", "Ord", "Default", "Send", "Sync", "Parse", "Codec"].contains(name) { "#standard." + name } else { "#unbound:" + name }
+      let identity = if ["Ok", "Err", "Some", "None"].contains(name) { "#prelude::" + name } else if name == "format" { "#format" } else if ["Display", "Eq", "Hash", "Ord", "Default", "Send", "Sync", "Parse", "Codec"].contains(name) { "#standard." + name } else { "#unbound:" + name }
       names = names.insert(name, identity)
     }
     for name in home.types.keys().chain(home.values.keys()) { names = names.insert(name, prefix + "::" + name) }
@@ -1543,7 +1543,8 @@ fn definition_scope(md: Module, home: Module) -> (Map[String, String], derive.Sc
       imports = imports.insert(alias, key)
     }
   }
-  (aliases, derive.Scope { names, aliases: imports, source: md.program.cst.input.source, standard: false })
+  let shape_helper = home.values.contains_key("by_shape") || home.selected.contains_key("by_shape")
+  (aliases, derive.Scope { names, shape_helper, aliases: imports, source: md.program.cst.input.source, standard: false })
 }
 
 fn expand_derivations(l: Loader, md: Module) -> Result[Module, Problem] {
@@ -1599,6 +1600,11 @@ fn expand_derivations(l: Loader, md: Module) -> Result[Module, Problem] {
     let (imports, scope) = definition_scope(Module { aliases, ..md }, if builtin { md } else { home })
     aliases = imports
     let shape = derive_shape(p, item, builtin)
+    if !builtin {
+      if let Some(d) = derive.attribute_error(shape, template, name) {
+        return Err(problem(d.code, Loc { file: md.file, start: d.start, end: d.end }, d.message))
+      }
+    }
     let out = match derive.instantiate(arena, item, template, shape, derive.Scope { standard: builtin, ..scope }, next) {
       Ok(out) => out,
       Err(d) => {
@@ -2434,6 +2440,8 @@ pub fn type_name(g: Globals, m: Int, text: String) -> Option[String] {
 }
 
 // The checker's name of a function or constructor written in `m`.
+// The raw fallback can resolve to file 0 in any module. Consequently
+// incremental.shiki includes the entry surface in every module key.
 pub fn value_name(g: Globals, m: Int, text: String) -> String {
   let (owner, raw) = origin(g, m, text)
   let prefix = g.modules[owner].prefix
@@ -3006,6 +3014,18 @@ pub fn exact_number(name: String) -> Bool { ["std.exact::BigInt", "std.exact::Ra
 // A built-in type of a name that no module declares, after the prelude
 // and standard types of `Globals::lower_type`: each takes its exact count
 // of type arguments; an undeclared name is unknown.
+pub fn builtin_arity(text: String) -> Int {
+  if ["Option", "Array", "Iterator", "Set", "Deque", "BinaryHeap", "SortedSet", "EnumSet"].contains(text) {
+    1
+  } else if ["Map", "Result", "SortedMap", "EnumMap"].contains(text) {
+    2
+  } else if ["Unit", "Never", "Int", "I64", "F64", "Bool", "String", "Char"].contains(text) {
+    0
+  } else {
+    -1
+  }
+}
+
 fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: String, args: Array[TypeExpr]) -> Result[Ty, Problem] {
   let count = args.len()
   if count == 0 && layout.endian(text) {
@@ -3034,15 +3054,7 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
     return Ok(types.named(text, []))
   }
   let unknown = problem("SHK-N001", site, "unknown type '" + text + "'")
-  let arity = if ["Option", "Array", "Iterator", "Set", "Deque", "BinaryHeap", "SortedSet", "EnumSet"].contains(text) {
-    1
-  } else if ["Map", "Result", "SortedMap", "EnumMap"].contains(text) {
-    2
-  } else if ["Unit", "Never", "Int", "I64", "F64", "Bool", "String", "Char"].contains(text) {
-    0
-  } else {
-    -1
-  }
+  let arity = builtin_arity(text)
   if arity >= 0 {
     if arity != count {
       return Err(argument_count(site, text))

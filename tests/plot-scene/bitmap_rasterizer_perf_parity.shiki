@@ -1,0 +1,281 @@
+// Issue #779: std.plot.export.bitmap rasterizer optimization regression tests.
+// Covers multi-strip boundary-straddling marks (fill, stroke, hatch, gradient,
+// Draw, Bitmap, >16-edge curves), transformed & clipped hatch/tiled patterns,
+// empty/offscreen/initial-white marks, and exact single-strip vs multi-strip
+// pixel parity.
+import std.plot as p
+import std.plot.export as ex
+import std.bytes
+import std.color
+import std.hash
+import std.image
+
+fn pt(x: F64, y: F64) -> p.Point { p.Point { x, y } }
+fn rgba(r: F64, g: F64, b: F64, a: F64) -> color.Rgba { color.rgba(r, g, b, a).unwrap() }
+fn rect_segs(x: F64, y: F64, w: F64, h: F64) -> Array[p.PathSeg] {
+  [
+    p.PathSeg.MoveTo(pt(x, y)),
+    p.PathSeg.LineTo(pt(x + w, y)),
+    p.PathSeg.LineTo(pt(x + w, y + h)),
+    p.PathSeg.LineTo(pt(x, y + h)),
+    p.PathSeg.Close,
+  ]
+}
+fn rect_pts(x: F64, y: F64, w: F64, h: F64) -> Array[p.Point] {
+  [pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h), pt(x, y)]
+}
+fn pixel(im: image.Image, x: Int, y: Int) -> (Int, Int, Int) {
+  let k = (y * im.width + x) * 3
+  (im.data.at(k), im.data.at(k + 1), im.data.at(k + 2))
+}
+
+fn check_multistrip_vs_single_strip_parity() -> Result[String, String] {
+  // At 72 dpi (1 pt == 1 px):
+  // - 300 x 280 -> strip rows = floor(1048576 / 900) = 1165 -> 1 strip
+  // - 1440 x 280 -> strip rows = floor(1048576 / 4320) = 242 -> 2 strips (seam at y = 242)
+  // Every mark below lies inside x in [0, 300), y in [0, 280), so the left
+  // 300 x 280 region of the 2-strip render MUST match the 1-strip render pixel-for-pixel.
+  let black = rgba(0.0, 0.0, 0.0, 1.0)
+  let red = rgba(0.85, 0.15, 0.15, 0.9)
+  let blue = rgba(0.10, 0.25, 0.85, 0.85)
+  let bg = rgba(0.92, 0.96, 1.0, 1.0)
+
+  let diag_bg = p.PatternFill.Hatch(p.HatchPattern {
+    kind: p.HatchKind.Diagonal,
+    spacing: 6.0,
+    stroke_width: 1.2,
+    ink: black,
+    background: Some(bg),
+  })
+  let cross_trans = p.PatternFill.Hatch(p.HatchPattern {
+    kind: p.HatchKind.Cross,
+    spacing: 7.0,
+    stroke_width: 1.0,
+    ink: red,
+    ..,
+  })
+  let rot_tile = p.PatternFill.Tiled(p.TilePattern {
+    width: 8.0,
+    height: 8.0,
+    shapes: [
+      p.PatternShape { segments: [p.PathSeg.MoveTo(pt(0.0, 4.0)), p.PathSeg.LineTo(pt(8.0, 4.0))], stroke: Some(black), width: 1.5, .. },
+      p.PatternShape { segments: rect_segs(2.0, 2.0, 3.0, 3.0), fill: Some(red), .. },
+    ],
+    transform: Some(p.Matrix { a: 0.7071067811865476, b: 0.7071067811865476, c: -0.7071067811865476, d: 0.7071067811865476, x: 3.5, y: -2.25 }),
+    opacity: 0.85,
+  })
+  let skew_tile = p.PatternFill.Tiled(p.TilePattern {
+    width: 6.0,
+    height: 6.0,
+    shapes: [
+      p.PatternShape { segments: rect_segs(1.0, 1.0, 4.0, 2.0), fill: Some(blue), .. },
+    ],
+    transform: Some(p.Matrix { a: 1.2, b: 0.3, c: -0.4, d: 0.9, x: 5.5, y: -3.25 }),
+    opacity: 0.75,
+  })
+  let grad = p.LinearGradient {
+    x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0,
+    stops: [
+      p.GradientStop { offset: 0.0, color: red },
+      p.GradientStop { offset: 1.0, color: blue },
+    ],
+    ..,
+  }
+  let tile_im = image.from_bytes(2, 2, image.Rgba8, bytes.from_array([
+    255, 0, 0, 180,
+    0, 255, 0, 255,
+    0, 0, 255, 128,
+    255, 255, 0, 64,
+  ])?)?
+
+  // Curved path (>16 flattened edges + expanded stroke) straddling y = 242.
+  let wave_segs = [
+    p.PathSeg.MoveTo(pt(180.0, 224.0)),
+    p.PathSeg.CubicTo(pt(195.0, 212.0), pt(210.0, 272.0), pt(225.0, 242.0)),
+    p.PathSeg.CubicTo(pt(240.0, 212.0), pt(255.0, 272.0), pt(270.0, 258.0)),
+    p.PathSeg.LineTo(pt(270.0, 270.0)),
+    p.PathSeg.LineTo(pt(180.0, 270.0)),
+    p.PathSeg.Close,
+  ]
+
+  let marks: Array[p.Mark] = [
+    // Strip-0-only mark (completely above seam y = 242).
+    p.DrawPath(p.PathShape {
+      segments: rect_segs(10.0, 10.0, 40.0, 30.0),
+      fill: Some(p.FillPaint.Pattern(diag_bg)),
+      stroke: Some(black),
+      width: 1.5,
+      ..,
+    }),
+    // Straddling hatched bars (opaque-background + transparent-background) with stroke.
+    p.DrawPath(p.PathShape {
+      segments: rect_segs(8.0, 220.0, 36.0, 46.0),
+      fill: Some(p.FillPaint.Pattern(diag_bg)),
+      stroke: Some(black),
+      width: 2.0,
+      ..,
+    }),
+    p.DrawPath(p.PathShape {
+      segments: rect_segs(50.0, 220.0, 36.0, 46.0),
+      fill: Some(p.FillPaint.Pattern(cross_trans)),
+      stroke: Some(black),
+      width: 1.5,
+      dash: [5.0, 2.5],
+      ..,
+    }),
+    // Clipped rotated & skewed tiled patterns straddling y = 242.
+    p.Clip(p.Rect { x: 92.0, y: 215.0, w: 82.0, h: 56.0 }),
+    p.ClipPath([[pt(95.5, 218.5), pt(170.5, 218.5), pt(162.5, 268.5), pt(100.5, 268.5), pt(95.5, 218.5)]]),
+    p.DrawPath(p.PathShape {
+      segments: rect_segs(90.0, 215.0, 85.0, 58.0),
+      fill: Some(p.FillPaint.Pattern(rot_tile)),
+      ..,
+    }),
+    p.DrawPath(p.PathShape {
+      segments: rect_segs(125.0, 228.0, 45.0, 34.0),
+      fill: Some(p.FillPaint.Pattern(skew_tile)),
+      stroke: Some(black),
+      width: 1.5,
+      ..,
+    }),
+    p.EndClip,
+    p.EndClip,
+    // Complex >16-edge curved fill + round-cap/join stroke straddling y = 242.
+    p.DrawPath(p.PathShape {
+      segments: wave_segs,
+      fill: Some(p.FillPaint.Linear(grad)),
+      fill_rule: p.FillRule.EvenOdd,
+      stroke: Some(black),
+      width: 2.0,
+      cap: p.LineCap.Round,
+      join: p.LineJoin.Round,
+      ..,
+    }),
+    // Straddling Draw stroke (multi-segment dashed), Draw fill, and RGBA Bitmap.
+    p.Draw(p.Shape { contours: [[pt(14.0, 224.0), pt(48.0, 242.0), pt(82.0, 260.0)]], ink: blue, width: 3.0, dash: [6.0, 3.0] }),
+    p.Draw(p.Shape { contours: [rect_pts(274.0, 224.0, 20.0, 38.0)], ink: red, width: 0.0, dash: [] }),
+    p.Bitmap(p.RasterTile { x: 274.0, y: 230.0, w: 20.0, h: 26.0, image: tile_im }),
+    // Strip-1-only mark (completely below seam y = 242).
+    p.DrawPath(p.PathShape {
+      segments: rect_segs(10.0, 270.0, 30.0, 8.0),
+      fill: Some(p.FillPaint.Solid(blue)),
+      ..,
+    }),
+  ]
+
+  let single_scene = p.Scene { width_mm: 300.0 * 25.4 / 72.0, height_mm: 280.0 * 25.4 / 72.0, title: "SingleStrip", marks }
+  let multi_scene = p.Scene { width_mm: 1440.0 * 25.4 / 72.0, height_mm: 280.0 * 25.4 / 72.0, title: "MultiStrip", marks }
+
+  let im_single = ex.rasterize(single_scene, 72)?
+  let im_multi = ex.rasterize(multi_scene, 72)?
+  assert im_single.width == 300 && im_single.height == 280
+  assert im_multi.width == 1440 && im_multi.height == 280
+
+  // Compare every pixel of [0..300) x [0..280) across the 1-strip and 2-strip outputs.
+  for y in 0..<280 {
+    let s_off = y * 300 * 3
+    let m_off = y * 1440 * 3
+    assert im_single.data.slice(s_off, s_off + 900)? == im_multi.data.slice(m_off, m_off + 900)?
+  }
+  // Verify right half of multi-strip canvas (x >= 300) stayed untouched white.
+  assert pixel(im_multi, 400, 241) == (255, 255, 255)
+  assert pixel(im_multi, 400, 242) == (255, 255, 255)
+  // Verify strip-1-only mark rendered below the seam.
+  assert pixel(im_multi, 20, 274).2 > 200
+
+  hash.sha256(im_single.data.to_array())
+}
+
+fn check_empty_offscreen_and_initial_white() -> Result[String, String] {
+  let black = rgba(0.0, 0.0, 0.0, 1.0)
+  let white = rgba(1.0, 1.0, 1.0, 1.0)
+  let red = rgba(1.0, 0.0, 0.0, 1.0)
+  let green = rgba(0.0, 0.7, 0.0, 1.0)
+  let diag = p.PatternFill.Hatch(p.HatchPattern { kind: p.HatchKind.Diagonal, spacing: 6.0, stroke_width: 1.0, ink: black, .. })
+
+  // Clean baseline scene: red box with a white cutout drawn on top (must NOT be skipped!).
+  let clean_marks: Array[p.Mark] = [
+    p.Draw(p.Shape { contours: [rect_pts(10.0, 10.0, 40.0, 40.0)], ink: red, width: 0.0, dash: [] }),
+    p.Draw(p.Shape { contours: [rect_pts(20.0, 20.0, 20.0, 20.0)], ink: white, width: 0.0, dash: [] }),
+  ]
+
+  // Same scene surrounded by initial white background, offscreen marks in all 4 directions,
+  // zero-area / horizontal-only paths, and marks inside empty clip intersections.
+  let noisy_marks: Array[p.Mark] = [
+    // Initial white marks (skipped when first == true).
+    p.Draw(p.Shape { contours: [rect_pts(0.0, 0.0, 72.0, 72.0)], ink: white, width: 0.0, dash: [] }),
+    // Completely offscreen marks (above, below, left, right).
+    p.DrawPath(p.PathShape { segments: rect_segs(10.0, -40.0, 20.0, 20.0), fill: Some(p.FillPaint.Solid(green)), stroke: Some(black), width: 2.0, .. }),
+    p.DrawPath(p.PathShape { segments: rect_segs(10.0, 90.0, 20.0, 20.0), fill: Some(p.FillPaint.Pattern(diag)), .. }),
+    p.DrawPath(p.PathShape { segments: rect_segs(-50.0, 10.0, 20.0, 20.0), fill: Some(p.FillPaint.Solid(green)), .. }),
+    p.DrawPath(p.PathShape { segments: rect_segs(90.0, 10.0, 20.0, 20.0), fill: Some(p.FillPaint.Solid(green)), .. }),
+    p.Draw(p.Shape { contours: [[pt(-40.0, -40.0), pt(-20.0, -20.0)]], ink: black, width: 2.0, dash: [] }),
+    p.Draw(p.Shape { contours: [rect_pts(100.0, 100.0, 20.0, 20.0)], ink: green, width: 0.0, dash: [] }),
+    // Zero-area horizontal-only path with fill only.
+    p.DrawPath(p.PathShape { segments: [p.PathSeg.MoveTo(pt(5.0, 30.0)), p.PathSeg.LineTo(pt(65.0, 30.0))], fill: Some(p.FillPaint.Solid(green)), .. }),
+    // Empty clip intersection (disjoint nested Clip rects): drawn mark must be completely clipped.
+    p.Clip(p.Rect { x: 2.0, y: 2.0, w: 10.0, h: 10.0 }),
+    p.Clip(p.Rect { x: 40.0, y: 40.0, w: 10.0, h: 10.0 }),
+    p.DrawPath(p.PathShape { segments: rect_segs(0.0, 0.0, 72.0, 72.0), fill: Some(p.FillPaint.Pattern(diag)), stroke: Some(black), width: 4.0, .. }),
+    p.EndClip,
+    p.EndClip,
+    // Visible marks identical to clean_marks.
+    p.Draw(p.Shape { contours: [rect_pts(10.0, 10.0, 40.0, 40.0)], ink: red, width: 0.0, dash: [] }),
+    p.Draw(p.Shape { contours: [rect_pts(20.0, 20.0, 20.0, 20.0)], ink: white, width: 0.0, dash: [] }),
+  ]
+
+  let clean_im = ex.rasterize(p.Scene { width_mm: 25.4, height_mm: 25.4, title: "", marks: clean_marks }, 72)?
+  let noisy_im = ex.rasterize(p.Scene { width_mm: 25.4, height_mm: 25.4, title: "", marks: noisy_marks }, 72)?
+  assert clean_im.data == noisy_im.data
+  // Verify red ring and white inner cutout (proving second white mark was NOT skipped).
+  assert pixel(noisy_im, 15, 15) == (255, 0, 0)
+  assert pixel(noisy_im, 30, 30) == (255, 255, 255)
+  assert pixel(noisy_im, 5, 5) == (255, 255, 255)
+
+  hash.sha256(noisy_im.data.to_array())
+}
+
+fn check_high_dpi_multistrip_hatch() -> Result[String, String] {
+  // 89 x 32 mm at 300 dpi -> 1051 x 378 px; strip rows = 332 -> 2 strips (seam at row 332).
+  let black = rgba(0.0, 0.0, 0.0, 1.0)
+  let pats = [
+    p.PatternFill.Hatch(p.HatchPattern { kind: p.HatchKind.Diagonal, spacing: 6.0, stroke_width: 1.0, ink: black, background: Some(rgba(0.95, 0.97, 1.0, 1.0)) }),
+    p.PatternFill.Hatch(p.HatchPattern { kind: p.HatchKind.BackDiagonal, spacing: 6.0, stroke_width: 1.0, ink: rgba(0.1, 0.2, 0.7, 1.0), .. }),
+    p.PatternFill.Hatch(p.HatchPattern { kind: p.HatchKind.Horizontal, spacing: 5.0, stroke_width: 1.0, ink: rgba(0.7, 0.1, 0.1, 1.0), .. }),
+    p.PatternFill.Hatch(p.HatchPattern { kind: p.HatchKind.Vertical, spacing: 5.0, stroke_width: 1.0, ink: rgba(0.1, 0.5, 0.2, 1.0), .. }),
+  ]
+  let mut marks: Array[p.Mark] = []
+  for i in 0..<4 {
+    let bx = 20.0 + i.to_f64() * 55.0
+    marks = marks.push(p.DrawPath(p.PathShape {
+      segments: rect_segs(bx, 10.0, 35.0, 76.0),
+      fill: Some(p.FillPaint.Pattern(pats[i])),
+      stroke: Some(black),
+      width: 0.8,
+      ..,
+    }))
+  }
+  let scene = p.Scene { width_mm: 89.0, height_mm: 32.0, title: "HighDpiHatch", marks }
+  let im = ex.rasterize(scene, 300)?
+  assert im.width == 1051 && im.height == 378
+  // Bar 0 spans x ~ [83..229], y ~ [42..358], straddling the strip seam at y = 332.
+  let mut above_ink = 0
+  let mut below_ink = 0
+  for x in 95..<215 {
+    if pixel(im, x, 331).0 < 80 { above_ink += 1 }
+    if pixel(im, x, 332).0 < 80 { below_ink += 1 }
+  }
+  assert above_ink > 5 && below_ink > 5
+  // Gutter between bars stays white across seam.
+  assert pixel(im, 250, 331) == (255, 255, 255)
+  assert pixel(im, 250, 332) == (255, 255, 255)
+  let png = ex.encode_image(im, ex.Png)?
+  hash.sha256(png.to_array())
+}
+
+fn main() effects { Console } {
+  println(check_multistrip_vs_single_strip_parity().unwrap())
+  println(check_empty_offscreen_and_initial_white().unwrap())
+  println(check_high_dpi_multistrip_hatch().unwrap())
+  println("ok")
+}

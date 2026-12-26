@@ -108,7 +108,7 @@ fn params(args: &Args<'_>, at: usize) -> Result<Vec<Param>> {
         .collect()
 }
 
-fn decode_cell(field: &Field<'_>, cell: &Cell, rows: &mut Rows) -> Result<Wire> {
+fn decode_cell(field: &Field, cell: &Cell, rows: &mut Rows) -> Result<Wire> {
     let mismatch = || -> super::Error { "invalid SQL column type or value".into() };
     let int = |n| Rows::cell(Wire::INT, n, 0.0);
     Ok(match (field.kind, cell) {
@@ -138,7 +138,7 @@ fn decode_cell(field: &Field<'_>, cell: &Cell, rows: &mut Rows) -> Result<Wire> 
     })
 }
 
-fn decode(reply: &Reply, schema: &Schema<'_>) -> Result<Answer> {
+fn decode(reply: &Reply, schema: &Schema) -> Result<Answer> {
     let columns = schema.columns(reply.columns.iter().map(String::as_str), |what, name| {
         format!("decode: {what} column {name}")
             .trim_end()

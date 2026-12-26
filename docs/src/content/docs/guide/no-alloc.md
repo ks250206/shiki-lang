@@ -7,6 +7,10 @@ description: "@no_alloc を付けた関数が、どの実行経路でも文字�
 
 ## 計算核に付ける
 
+<!-- shiki-guide performance: ループ内のヒープ割り当てを防ぐ -->
+
+`@no_alloc` を付けると、ヒープに割り当てる可能性がある関数を型検査で検出できます。次の `dot` は受け取った配列を読み、内積を計算します。呼び出し元で配列を作る処理は検査の対象外です。
+
 ```shiki
 @no_alloc
 pub fn dot(a: Array[F64], b: Array[F64]) -> F64

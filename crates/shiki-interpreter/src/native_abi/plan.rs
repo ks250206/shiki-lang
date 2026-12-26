@@ -198,6 +198,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                         | "dense.push"
                         | "dense.extend"
                         | "dense.utf8"
+                        | "dense.valid_utf8"
                         | "dense.text"
                         | "dense.array"
                         | "dense.pack"

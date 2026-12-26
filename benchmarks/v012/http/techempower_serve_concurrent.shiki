@@ -1,0 +1,128 @@
+module main
+
+// v0.12.0 Baseline HTTP benchmark fixture: concurrent async server (`web.serve_concurrent`).
+//
+// Serves the four TechEmpower endpoints:
+//   - GET /plaintext : "Hello, World!" (text/plain)
+//   - GET /json      : {"message":"Hello, World!"} (application/json)
+//   - GET /db        : Single SQLite query returning random World row as JSON
+//   - GET /fortunes  : Fetch all Fortune rows, append extra fortune, sort by message,
+//                      render HTML-escaped table via std.html
+//
+// Identical handlers to `techempower_serve_async.shiki`; differs only in using
+// `web.serve_concurrent` so Baseline A/B record both fixtures side by side (#765, #789).
+//
+// Arguments: [max_requests (0 = unlimited), bind_addr (default 127.0.0.1:8080),
+//             limit (default 16), max_connections (default 64)]
+
+import std.html
+import std.http
+import std.web
+
+struct Message {
+  message: String,
+}
+
+struct World {
+  id: Int,
+  randomnumber: Int,
+}
+
+struct Fortune {
+  id: Int,
+  message: String,
+}
+
+fn with_server_header(resp: http.Response) -> http.Response {
+  http.with_header(resp, "Server", "Shiki")
+}
+
+async fn handle_plaintext() -> Result[http.Response, String] effects { Async } {
+  Ok(with_server_header(http.text(200, "Hello, World!")?))
+}
+
+async fn handle_json() -> Result[http.Response, String] effects { Async } {
+  let payload = Json.encode(Message { message: "Hello, World!" })?
+  Ok(with_server_header(http.json(200, payload)?))
+}
+
+async fn handle_db(req: http.Request) -> Result[http.Response, String] effects { Async, Clock, Database } {
+  let now = await Clock.monotonic_nanos()?
+  let id = (now % 10000) + 1
+  let _ = req
+  let res: Result[Array[World], String] = await Sql.transaction("single_query", [[id]])
+  let rows = res?
+  if rows.is_empty() {
+    return Ok(with_server_header(http.empty(404)))
+  }
+  let payload = Json.encode(rows[0])?
+  Ok(with_server_header(http.json(200, payload)?))
+}
+
+async fn handle_fortunes() -> Result[http.Response, String] effects { Async, Database } {
+  let no_args: Array[Array[Int]] = [[]]
+  let res: Result[Array[Fortune], String] = await Sql.transaction("fortunes", no_args)
+  let mut rows = res?
+  rows = rows.push(Fortune {
+    id: 0,
+    message: "Additional fortune added at request time.",
+  })
+  let sorted = rows.sort_by_key(fn(f: Fortune) { f.message })
+  let mut trs: Array[String] = []
+  for row in sorted {
+    let tr = html.render("<tr><td>{}</td><td>{}</td></tr>", [row.id.to_string(), row.message])?
+    trs = trs.push(tr)
+  }
+  let body = "<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>" + trs.join("") + "</table></body></html>"
+  Ok(with_server_header(http.html(200, body)?))
+}
+
+async fn route(req: http.Request) -> Result[http.Response, String] effects { Async, Clock, Database } {
+  if req.method == "GET" && req.path == "/plaintext" {
+    return await handle_plaintext()
+  }
+  if req.method == "GET" && req.path == "/json" {
+    return await handle_json()
+  }
+  if req.method == "GET" && req.path == "/db" {
+    return await handle_db(req)
+  }
+  if req.method == "GET" && req.path == "/fortunes" {
+    return await handle_fortunes()
+  }
+  Ok(with_server_header(http.empty(404)))
+}
+
+async fn handle(req: http.Request) -> Result[http.Response, String] effects { Async, Clock, Database } {
+  let result = await route(req)
+  Ok(result.unwrap_or(with_server_header(http.empty(500))))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Database, Network } {
+  let args = await Cli.args()?
+  let max_requests = match args.get(0) {
+    Some(s) => s.parse[Int]().unwrap_or(0),
+    None => 0,
+  }
+  let addr = args.get(1).unwrap_or("127.0.0.1:8080")
+  let limit = match args.get(2) {
+    Some(s) => s.parse[Int]().unwrap_or(16),
+    None => 16,
+  }
+  let max_conns = match args.get(3) {
+    Some(s) => s.parse[Int]().unwrap_or(64),
+    None => 64,
+  }
+  let options = web.ServeOptions {
+    count: max_requests,
+    limit: limit,
+    max_connections: Some(max_conns),
+    ..
+  }
+  let server = await web.listen_with(addr, options)?
+  println("Shiki serve_concurrent listening on http://" + addr)
+  defer {
+    let _ = await Http.close(server)
+  }
+  await web.serve_concurrent(server, handle, options)
+}

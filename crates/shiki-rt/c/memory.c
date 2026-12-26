@@ -220,12 +220,17 @@ static void *rt_realloc(Counts *c, void *p, size_t bytes) {
   if (c) { ++c->realloc_count; c->realloc_bytes += bytes; }
   return realloc(p, bytes);
 }
-static void rt_copy(Counts *c, void *dst, const void *src, size_t bytes) {
+// ADR 0333/0429. Count destination bytes once, including element-wise
+// clones. CoW classifies part of this total. realloc internals are opaque.
+static void record_copy(Counts *c, size_t bytes) {
   if (c) c->copy_bytes += bytes;
+}
+static void rt_copy(Counts *c, void *dst, const void *src, size_t bytes) {
+  record_copy(c, bytes);
   memcpy(dst, src, bytes);
 }
 static void rt_move(Counts *c, void *dst, const void *src, size_t bytes) {
-  if (c) c->copy_bytes += bytes;
+  record_copy(c, bytes);
   memmove(dst, src, bytes);
 }
 // CoW is a subset of copies. Includes element-wise materialization.

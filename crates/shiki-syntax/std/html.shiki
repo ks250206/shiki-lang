@@ -24,6 +24,19 @@ pub fn unescape(text: String) -> String {
   out
 }
 
+// Scan plain text once without pulling the binary runtime into std.markdown.
+fn render_value(value: String) -> Result[String, String] {
+  if value.byte_len() > 131072 {
+    return Err("template argument too large")
+  }
+  for c in value.chars() {
+    if c == '&' || c == '<' || c == '>' || c == '"' || c == '\'' {
+      return Ok(escape(value))
+    }
+  }
+  Ok(value)
+}
+
 pub fn render(template: String, values: Array[String]) -> Result[String, String] {
   if template.byte_len() > 65536 || values.len() > 256 {
     return Err("template too large")
@@ -32,13 +45,24 @@ pub fn render(template: String, values: Array[String]) -> Result[String, String]
   if parts.len() != values.len() + 1 {
     return Err("template argument count")
   }
+  // A short template needs no chunk collection. Bound the number of
+  // concatenations so longer templates still take a single join.
+  if values.len() <= 2 {
+    let mut out = parts[0]
+    for i in 0..<values.len() {
+      let esc = render_value(values[i])?
+      let suffix = parts[i + 1]
+      if out.byte_len() + esc.byte_len() + suffix.byte_len() > 524288 {
+        return Err("template output too large")
+      }
+      out = out + esc + suffix
+    }
+    return Ok(out)
+  }
   let mut chunks = Deque.new().push_back(parts[0])
   let mut total_bytes = parts[0].byte_len()
   for i in 0..<values.len() {
-    if values[i].byte_len() > 131072 {
-      return Err("template argument too large")
-    }
-    let esc = escape(values[i])
+    let esc = render_value(values[i])?
     let next_part = parts[i + 1]
     total_bytes = total_bytes + esc.byte_len() + next_part.byte_len()
     if total_bytes > 524288 {

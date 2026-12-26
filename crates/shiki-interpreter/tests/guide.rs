@@ -183,7 +183,8 @@ fn template(text: &str) -> (String, &str) {
 #[test]
 fn std_reference_examples() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src/std-examples.mjs");
-    let file = fs::read_to_string(&path).unwrap();
+    // JavaScript normalizes physical CRLF in template literals to LF.
+    let file = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
     let mut rest = file.as_str();
     let mut count = 0;
     while let Some(at) = rest.find("code: `") {

@@ -414,6 +414,16 @@ class Inventory(unittest.TestCase):
             with self.assertRaises(ValueError):
                 aot.check_std(changed, modules)
 
+    def test_native_budgets_are_stage2_only_in_both_guides(self):
+        for name in ("guide/development.md", "en/guide/tools.md"):
+            page = (nc.DOCS / name).read_text(encoding="utf-8")
+            budgets = [(line, tag) for line, tag, source in nc.fences(page) if "@budget(" in source]
+            self.assertTrue(budgets, name)
+            included = {e.location for e in nc.page_examples(page, name)}
+            for line, tag in budgets:
+                self.assertIn("stage2", tag.split(), name)
+                self.assertNotIn(f"{name}:{line}", included)
+
     def test_the_repository(self):
         """The counts that ADR 0368 states. Changing one is a decision."""
         inventory = aot.load_inventory(aot.MANIFEST)

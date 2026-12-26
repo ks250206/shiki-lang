@@ -373,6 +373,69 @@ static void threads(Context *ctx, Frame *f) {
 
 #endif
 
+static void utf8_validation(Context *ctx, Frame *f) {
+  static const struct { const unsigned char bytes[16]; size_t len; int valid; } cases[] = {
+      {{0}, 0, 1},
+      {{0x00, 0x41, 0x00}, 3, 1},
+      {{'0','1','2','3','4','5','6','7','8'}, 9, 1},
+      {{0xef, 0xbb, 0xbf, 'A'}, 4, 1},
+      {{0xc2, 0x80}, 2, 1},
+      {{0xdf, 0xbf}, 2, 1},
+      {{0xe0, 0xa0, 0x80}, 3, 1},
+      {{0xed, 0x9f, 0xbf}, 3, 1},
+      {{0xee, 0x80, 0x80}, 3, 1},
+      {{0xef, 0xbf, 0xbf}, 3, 1},
+      {{0xf0, 0x90, 0x80, 0x80}, 4, 1},
+      {{0xf4, 0x8f, 0xbf, 0xbf}, 4, 1},
+      {{0x80}, 1, 0},
+      {{0xbf}, 1, 0},
+      {{0xc0}, 1, 0},
+      {{0xc1}, 1, 0},
+      {{0xc0, 0xaf}, 2, 0},
+      {{0xc1, 0xbf}, 2, 0},
+      {{0xe0, 0x80, 0xaf}, 3, 0},
+      {{0xe0, 0x9f, 0xbf}, 3, 0},
+      {{0xf0, 0x80, 0x80, 0xaf}, 4, 0},
+      {{0xf0, 0x8f, 0xbf, 0xbf}, 4, 0},
+      {{0xed, 0xa0, 0x80}, 3, 0},
+      {{0xed, 0xbf, 0xbf}, 3, 0},
+      {{0xf4, 0x90, 0x80, 0x80}, 4, 0},
+      {{0xc2}, 1, 0},
+      {{0xe2, 0x82}, 2, 0},
+      {{0xf0, 0x9f, 0x98}, 3, 0},
+      {{0xf5, 0x80, 0x80, 0x80}, 4, 0},
+      {{0xff}, 1, 0},
+  };
+  Call c = call3();
+  c.s.n = 1;
+  Slot *r = f->slots;
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+    assert(valid_utf8(cases[i].bytes, cases[i].len) == cases[i].valid);
+    Header *h = allocate(f, cases[i].len, 1);
+    assert(h);
+    if (cases[i].len) memcpy(h->fields, cases[i].bytes, cases[i].len);
+    r[0] = (Slot){.kind = OCTETS, .owner = h, .ptr = h->fields, .u.len = cases[i].len};
+    assert(!shiki_rt_value(ctx, f, &c.s, 108));
+    assert(r[3].kind == BOOLEAN && r[3].word == cases[i].valid);
+    r[3] = (Slot){0};
+    release(f, &r[0]);
+  }
+  // Sliced OCTETS view starting inside a buffer with invalid outer bytes.
+  unsigned char wrapped[16] = {0xff, 'a','b','c','d','e','f','g','h','i', 0xe6, 0x9d, 0xb1, 0x80};
+  Header *h = allocate(f, 14, 1);
+  assert(h);
+  memcpy(h->fields, wrapped, 14);
+  r[0] = (Slot){.kind = OCTETS, .owner = h, .ptr = (const unsigned char *)h->fields + 1, .u.len = 12};
+  assert(!shiki_rt_value(ctx, f, &c.s, 108));
+  assert(r[3].kind == BOOLEAN && r[3].word == 1);
+  r[3] = (Slot){0};
+  r[0].u.len = 11; // Truncates final 3-byte char.
+  assert(!shiki_rt_value(ctx, f, &c.s, 108));
+  assert(r[3].kind == BOOLEAN && r[3].word == 0);
+  r[3] = (Slot){0};
+  release(f, &r[0]);
+}
+
 int main(void) {
   assert(sizeof(Header) == 80);
   Context ctx = {0};
@@ -380,6 +443,7 @@ int main(void) {
   Frame *f = shiki_rt_frame(&ctx, NULL, NULL, NULL, &params);
   assert(f);
   correctness(&ctx, f);
+  utf8_validation(&ctx, f);
   linear(&ctx, f);
   growth(&ctx, f);
   retention(&ctx, f);

@@ -265,6 +265,69 @@ pub struct AnalysisDocs {
     pub reexports: Vec<DocReexport>,
 }
 
+/// Checked declaration metadata returned only for an explicit lookup (ADR 0421).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Lookup {
+    pub items: Vec<LookupItem>,
+    pub impls: Vec<LookupImpl>,
+    pub reexports: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LookupParameter {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LookupItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impl_trait: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impl_target: Option<String>,
+    pub module: String,
+    pub name: String,
+    pub kind: String,
+    pub visibility: String,
+    pub span: Option<SourceLoc>,
+    pub signature: String,
+    pub documentation: String,
+    pub type_parameters: Vec<String>,
+    #[serde(default)]
+    pub bounds: Vec<String>,
+    #[serde(default)]
+    pub parameters: Vec<LookupParameter>,
+    pub receiver: Option<String>,
+    pub return_type: Option<String>,
+    #[serde(default)]
+    pub effects: Vec<String>,
+    pub effect_row: Option<String>,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub ensures: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LookupImpl {
+    pub module: String,
+    pub span: SourceLoc,
+    pub target: String,
+    #[serde(rename = "trait")]
+    pub interface: String,
+    pub signature: String,
+    pub origin: String,
+    pub type_parameters: Vec<String>,
+    pub bounds: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AnalysisResponse {
@@ -280,6 +343,8 @@ pub struct AnalysisResponse {
     pub editor: Option<EditorData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs: Option<AnalysisDocs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup: Option<Lookup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -648,6 +713,43 @@ pub fn query_analysis(request: &AnalysisRequest) -> Result<AnalysisResponse, Que
     let input = build_analysis_input(request)?;
     let raw = invoke_query("analysis", input)?;
     parse_analysis_response(&raw, request.document_version, request.graph_generation)
+}
+
+/// Request the lookup projection instead of lint and documentation extraction.
+/// The extra header field makes old backends reject the request by arity.
+pub fn query_lookup(request: &AnalysisRequest, name: &str) -> Result<Lookup, QueryError> {
+    let mut input = build_analysis_input(request)?;
+    input.insert(3, format!("\0show={name}"));
+    let raw = invoke_query("analysis", input)?;
+    let response =
+        parse_analysis_response(&raw, request.document_version, request.graph_generation)?;
+    if let Some(d) = response
+        .diagnostics
+        .into_iter()
+        .find(|d| d.severity == "error")
+    {
+        let span = d.span.unwrap_or(SourceLoc {
+            file: 0,
+            start: 0,
+            end: 0,
+        });
+        return Err(QueryError::Diagnostic {
+            path: request
+                .modules
+                .get(span.file)
+                .map(|m| m.path.clone())
+                .unwrap_or_default(),
+            code: d.code,
+            message: d.message,
+            span: ByteSpan {
+                start: span.start,
+                end: span.end,
+            },
+        });
+    }
+    response
+        .lookup
+        .ok_or_else(|| QueryError::Transport("Stage 2 analysis omitted lookup metadata".into()))
 }
 
 /// Stage 2 versioned `analysis` query against an explicit Stage 2 binary.

@@ -214,3 +214,45 @@ fn tiny_baseline_and_explicit_text_formats() {
         assert!(out.stdout.starts_with(b"target name "));
     }
 }
+
+#[test]
+fn frozen_seed_explains_budgets_and_keeps_plain_native_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("main.shiki");
+    let run = |target: &str| {
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .env("SHIKI_FRONTEND", "stage0")
+            .current_dir(dir.path())
+            .args([
+                "bench",
+                "main.shiki",
+                "--target",
+                target,
+                "--check-budget",
+                "--iterations",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    fs::write(&input, "@bench fn plain() {}").unwrap();
+    let out = run("native");
+    assert!(out.status.success(), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["benchmarks"][0]["name"], "plain");
+    assert!(doc["benchmarks"][0].get("budget").is_none());
+    let out = run("jit");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("requires --target native")
+    );
+    fs::write(&input, "@bench @budget(allocs = 0) fn plain() {}").unwrap();
+    let out = run("native");
+    assert!(!out.status.success());
+    let diagnostic: Value = serde_json::from_slice(&out.stderr).unwrap();
+    let message = diagnostic["message"].as_str().unwrap();
+    assert!(message.contains("@budget") && message.contains("Stage 2"));
+}

@@ -46,7 +46,22 @@ _SELFHOST_SENSITIVE_DOCS = {
     b"docs/src/content/docs/guide/text.md",
     b"docs/src/content/docs/en/guide/text.md",
 }
-_SENSITIVE_DOCS = _ARTIFACT_SENSITIVE_DOCS | _SELFHOST_SENSITIVE_DOCS
+# shiki-cli/build.rs embeds summaries, prose and code. Even a marker-only
+# change needs the Rust cli_guide tests in addition to the guide runner.
+_CLI_GUIDE_DOCS = {
+    b"docs/src/content/docs/en/guide/effects.md",
+    b"docs/src/content/docs/en/guide/errors.md",
+    b"docs/src/content/docs/en/guide/no-alloc.md",
+    b"docs/src/content/docs/en/guide/tools.md",
+    b"docs/src/content/docs/en/guide/values.md",
+    b"docs/src/content/docs/en/next/traits.md",
+    b"docs/src/content/docs/guide/contracts.md",
+    b"docs/src/content/docs/guide/effects.md",
+    b"docs/src/content/docs/guide/no-alloc.md",
+    b"docs/src/content/docs/next/functions.md",
+    b"docs/src/content/docs/next/traits.md",
+}
+_SENSITIVE_DOCS = _ARTIFACT_SENSITIVE_DOCS | _SELFHOST_SENSITIVE_DOCS | _CLI_GUIDE_DOCS
 _BUILD_CONFIG_BASENAMES = {b"Cargo.toml", b"Cargo.lock", b"build.rs"}
 
 

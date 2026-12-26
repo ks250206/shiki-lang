@@ -51,6 +51,11 @@ fn bootstrap_host(name: &'static str, a: Vec<V>, span: Span) -> portable::Job<'s
                 fs::write(Path::new(args[2]).join("bridge.sha256"), env!("SHIKI_BRIDGE_SHA256"))?;
             }
             let fields = shiki_compiler::compiler_host::invoke_stage1(name, &args)?;
+            // Stage 1 handles Cli.exit in its own runtime. A failed test
+            // exits before the command can return to the reporting driver.
+            if name == "Process.spawn" && arg(0) == "\0test-run" && fields[0] != "0" {
+                shiki_compiler::incremental::report::finish();
+            }
             let number = |i: usize| int(fields[i].parse().unwrap());
             let field = |i: usize| string(fields[i].clone());
             Ok(match name {

@@ -5,6 +5,8 @@ description: requires、ensures、assert と @test の実行タイミングを�
 
 ## 呼び出しの前後で条件を確認する
 
+<!-- shiki-guide contracts: 呼び出しの前後で条件を検査する -->
+
 `requires` は関数の本体を実行する前、`ensures` は正常に戻るときに検査します。各条件は真偽値を返す式で、行ごとにひとつずつ書けます。
 
 ```shiki title="contracts.shiki"
@@ -33,7 +35,9 @@ fn main() effects { Console } {
 
 ## 実行例をテストにする
 
-`assert` はその行で条件を確認します。`@test` は引数を取らず `Unit` を返す関数に付けます（`?` を使うテストは後述の `Result[Unit, E]` や `Option[Unit]` も返せます）。次のファイルには `main` は不要です。
+<!-- shiki-guide testing: @test と assert で動作を確かめる -->
+
+`assert` はその行で条件を確認します。ここでは引数を取らず `Unit` を返す関数に `@test` を付け、`shiki test` で実行します。`main` は不要です。
 
 ```shiki title="arithmetic.shiki"
 fn square(x: Int) -> Int { x * x }
@@ -52,6 +56,8 @@ fn zero_input() {
 ```sh
 shiki test arithmetic.shiki
 ```
+
+`?` を使うテストは後述の `Result[Unit, E]` や `Option[Unit]` も返せます。
 
 宣言順にテストが実行され、成功した数が標準エラーに `2 test(s) passed` のように表示されます。テストが `println` などで出力した内容は、テストが成功すれば表示せず、失敗したときだけそのテストの診断の前に標準出力へ出します。`--no-capture` を付けると、成功したテストの出力も表示します。`--junit` の記録には成否によらず出力が入ります。失敗したテストがあっても残りのテストを続けて実行し、失敗ごとにテスト名と診断を、最後に件数と失敗したテスト名をまとめて表示します。終了コードは `1` です。次の出力は `zero_input` の期待値を `1` に書き換えた場合です。
 

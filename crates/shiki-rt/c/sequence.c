@@ -108,7 +108,7 @@ static SeqKey *seq_order(Counts *counts, Slot xs, size_t n, SeqKey **block) {
     if (end - i > 1) {
       SeqKey *run = seq_merge(counts, xs, src + i, tmp + i, end - i);
       if (!run) return NULL;
-      if (run != src + i) memcpy(src + i, run, (end - i) * sizeof(SeqKey));
+      if (run != src + i) rt_copy(counts, src + i, run, (end - i) * sizeof(SeqKey));
     }
     i = end;
   }

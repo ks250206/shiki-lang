@@ -41,6 +41,7 @@ struct Row<'h> {
 }
 
 struct Tree<'h> {
+    // A destructuring let has one continuation and no explicit arm.
     arms: &'h [Arm],
     span: Span,
     /// The arm's bindings in source order, with type and span.
@@ -56,10 +57,15 @@ struct Tree<'h> {
 fn bindings(p: &hir::Pattern, out: &mut Vec<(LocalId, IrTy, Span)>) {
     match &p.kind {
         K::Bind(id) => out.push((*id, p.ty.clone(), p.span)),
+        K::Or(alts) => {
+            if let Some(first) = alts.first() {
+                bindings(first, out);
+            }
+        }
         K::Variant(_, subs) => subs.iter().for_each(|s| bindings(s, out)),
         K::Record(fields) => fields.iter().for_each(|(_, s)| bindings(s, out)),
         K::Prefix(_, s) => bindings(s, out),
-        K::Wildcard | K::Literal(_) => {}
+        K::Wildcard | K::Literal(_) | K::Text(_) => {}
     }
 }
 
@@ -158,7 +164,7 @@ impl<'a> Builder<'a> {
     /// Bind an irrefutable pattern (a destructuring `let`) to `value`.
     pub(in crate::ir) fn destructure(
         &mut self,
-        p: &hir::Pattern,
+        p: &'a hir::Pattern,
         value: Option<ValueId>,
     ) -> Result<()> {
         match &p.kind {
@@ -183,6 +189,46 @@ impl<'a> Builder<'a> {
                 }
                 Ok(())
             }
+            K::Or(_) => {
+                let (Some(value), Some(start)) = (value, self.current) else {
+                    return self.check_pattern(p);
+                };
+                // The checker proved this pattern exhaustive. Join its
+                // alternatives exactly as for a single unguarded match arm.
+                let mut locals = Vec::new();
+                bindings(p, &mut locals);
+                for (_, ty, _) in &mut locals {
+                    *ty = self.ty(ty);
+                }
+                let mut tree = Tree {
+                    arms: &[],
+                    span: p.span,
+                    locals: vec![locals],
+                    bodies: vec![None],
+                    guarded: vec![],
+                    nodes: 0,
+                };
+                let row = Row {
+                    arm: 0,
+                    patterns: vec![Some(p)],
+                    binds: vec![],
+                };
+                self.node(
+                    &mut tree,
+                    start,
+                    vec![(value, self.ty(&p.ty), p.span)],
+                    vec![row],
+                )?;
+                self.current = tree.bodies[0];
+                if let Some(block) = self.current {
+                    for (i, (id, _, _)) in tree.locals[0].iter().enumerate() {
+                        let param = self.out.param(block, i);
+                        self.bound.insert(param);
+                        self.values.insert(*id, param);
+                    }
+                }
+                Ok(())
+            }
             _ => Err(unsupported(p.span, "refutable let")),
         }
     }
@@ -197,9 +243,13 @@ impl<'a> Builder<'a> {
                 | Literal::Char(_)
                 | Literal::F64(_),
             )
+            | K::Text(_)
             | K::Wildcard
             | K::Bind(_) => Ok(()),
-            K::Variant(_, subs) => subs.iter().try_for_each(|s| self.check_pattern(s)),
+            K::Or(alts) if alts.is_empty() => Err(unsupported(p.span, "empty or-pattern")),
+            K::Or(subs) | K::Variant(_, subs) => {
+                subs.iter().try_for_each(|s| self.check_pattern(s))
+            }
             K::Record(fields) => fields.iter().try_for_each(|(_, s)| self.check_pattern(s)),
         }
     }
@@ -240,11 +290,35 @@ impl<'a> Builder<'a> {
         };
         let head = first.patterns[j].expect("tested column");
         self.check_pattern(head)?;
+        // Split only the column we are about to test. Subsequent columns
+        // may never be examined. Keep row order and the original arm ID
+        // so alternatives share one body even with reordered bindings.
+        if rows
+            .iter()
+            .any(|r| matches!(r.patterns[j].map(|p| &p.kind), Some(K::Or(_))))
+        {
+            let mut expanded = Vec::new();
+            for row in rows {
+                if let Some(K::Or(alts)) = row.patterns[j].map(|p| &p.kind) {
+                    if alts.is_empty() || expanded.len() + alts.len() > MAX_TREE_NODES {
+                        return Err(unsupported(tree.span, "match decision tree too large"));
+                    }
+                    for alt in alts {
+                        let mut alternative = row.clone();
+                        alternative.patterns[j] = Some(alt);
+                        expanded.push(alternative);
+                    }
+                } else {
+                    expanded.push(row);
+                }
+            }
+            return self.node(tree, block, columns, expanded);
+        }
         match &head.kind {
             K::Record(_) => self.split_record(tree, block, columns, rows, j),
             K::Variant(..) => self.split_enum(tree, columns, rows, j),
             K::Literal(Literal::Bool(_)) => self.split_bool(tree, columns, rows, j),
-            K::Literal(n) => self.split_literal(tree, columns, rows, j, *n, head.span),
+            K::Literal(_) | K::Text(_) => self.split_literal(tree, columns, rows, j, head),
             _ => unreachable!("normalized pattern"),
         }
     }
@@ -257,7 +331,8 @@ impl<'a> Builder<'a> {
         mut rows: Vec<Row<'a>>,
     ) -> Result<()> {
         let row = rows.remove(0);
-        let arm = &tree.arms[row.arm];
+        let arm = tree.arms.get(row.arm);
+        let span = arm.map_or(tree.span, |a| a.span);
         for &(id, value) in &row.binds {
             self.bound.insert(value);
             self.values.insert(id, value);
@@ -270,22 +345,22 @@ impl<'a> Builder<'a> {
                     .rev()
                     .find(|(b, _)| b == id)
                     .map(|(_, v)| *v)
-                    .expect("every binding of a matched row is bound")
+                    .ok_or(unsupported(span, "inconsistent pattern bindings"))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let body = match tree.bodies[row.arm] {
             Some(b) => b,
             None => {
                 let params = tree.locals[row.arm]
                     .iter()
                     .map(|(_, ty, span)| (*span, ty.clone()));
-                let b = self.out.block(arm.body.span, params);
+                let b = self.out.block(arm.map_or(span, |a| a.body.span), params);
                 tree.bodies[row.arm] = Some(b);
                 b
             }
         };
-        let Some(guard) = &arm.guard else {
-            self.finish(arm.span, Exit::Jump(edge(body, args)));
+        let Some(guard) = arm.and_then(|a| a.guard.as_ref()) else {
+            self.finish(span, Exit::Jump(edge(body, args)));
             return Ok(());
         };
         tree.guarded[row.arm] = true;
@@ -302,6 +377,8 @@ impl<'a> Builder<'a> {
                 else_: edge(next, vec![]),
             },
         );
+        // A guard belongs to the arm, not each way it can match.
+        rows.retain(|r| r.arm != row.arm);
         self.node(tree, next, columns, rows)
     }
 
@@ -511,24 +588,32 @@ impl<'a> Builder<'a> {
         columns: Vec<Column>,
         rows: Vec<Row<'a>>,
         j: usize,
-        n: Literal,
-        at: Span,
+        head: &hir::Pattern,
     ) -> Result<()> {
         let block = self.current.expect("open block");
         let (value, ref ty, _) = columns[j];
-        let literal = self.out.emit(block, at, ty.clone(), Op::Literal(n));
-        let equal = self.out.emit(
-            block,
-            at,
-            IrTy::Bool,
-            Op::Compare(Compare::Eq, value, literal),
-        );
-        let is_n = |row: &Row<'a>| match row.patterns[j].map(|p| &p.kind) {
-            // Core compares the two signs of zero as equal.
-            Some(K::Literal(Literal::F64(m))) if f64::from_bits(*m) == 0.0 => {
-                matches!(n, Literal::F64(bits) if f64::from_bits(bits) == 0.0)
+        let at = head.span;
+        let test = match &head.kind {
+            K::Literal(n) => {
+                let literal = self.out.emit(block, at, ty.clone(), Op::Literal(*n));
+                Op::Compare(Compare::Eq, value, literal)
             }
-            Some(K::Literal(m)) => *m == n,
+            K::Text(text) => {
+                let literal = self.out.emit(block, at, ty.clone(), Op::Text(text.clone()));
+                Op::Intrinsic(super::intrinsic::Intrinsic::ValueEq, vec![value, literal])
+            }
+            _ => unreachable!("literal column"),
+        };
+        let equal = self.out.emit(block, at, IrTy::Bool, test);
+        let is_n = |row: &Row<'a>| match (&head.kind, row.patterns[j].map(|p| &p.kind)) {
+            // Core compares the two signs of zero as equal.
+            (K::Literal(Literal::F64(n)), Some(K::Literal(Literal::F64(m))))
+                if f64::from_bits(*m) == 0.0 =>
+            {
+                f64::from_bits(*n) == 0.0
+            }
+            (K::Literal(n), Some(K::Literal(m))) => m == n,
+            (K::Text(n), Some(K::Text(m))) => m == n,
             _ => false,
         };
         let yes_rows: Vec<Row<'a>> = rows

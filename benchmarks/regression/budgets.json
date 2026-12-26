@@ -341,7 +341,7 @@
       "core_functions": 22,
       "requested_bytes": 18533434,
       "payload_bytes": 6016904,
-      "copy_bytes": 182216,
+      "copy_bytes": 204216,
       "cow_bytes": 18847,
       "frame_init_bytes": 12078816,
       "binary_bytes": 590848
@@ -779,7 +779,7 @@
       "core_functions": 22,
       "requested_bytes": 18533802,
       "payload_bytes": 6016904,
-      "copy_bytes": 182216,
+      "copy_bytes": 204216,
       "cow_bytes": 18847,
       "frame_init_bytes": 12078816,
       "binary_bytes": 625864

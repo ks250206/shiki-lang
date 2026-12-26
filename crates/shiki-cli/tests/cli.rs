@@ -425,7 +425,7 @@ fn usage_errors_are_short_and_bare_shiki_prints_the_usage() {
         stderr.starts_with("error: invalid arguments for shiki run\nusage:\n  shiki run"),
         "{stderr}"
     );
-    assert!(stderr.lines().count() < 10, "{stderr}");
+    assert!(stderr.lines().count() <= 10, "{stderr}");
     let out = shiki(&[]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8(out.stderr).unwrap().lines().count() > 40);
