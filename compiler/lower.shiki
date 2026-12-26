@@ -10967,7 +10967,7 @@ pub fn codec_requests(c: infer.Checked, action: String, tests: Array[String]) ->
         p = add_instance(p, d.message)?
         continue
       },
-      Err(d) => return Err(d),
+      Err(d) => return Err(resolve.derive_problem(c.g.modules, d)),
     }
     i += 1
   }
@@ -10975,7 +10975,7 @@ pub fn codec_requests(c: infer.Checked, action: String, tests: Array[String]) ->
 }
 
 pub fn native_with_codecs(c: infer.Checked, files: Array[(String, String)], entries: Map[String, String]) -> Result[ir.Program, Problem] {
-  reachable(codec_package(c, files, entries)?, "main")
+  codec_package(c, files, entries).and_then(fn(pkg: hir.Package) { reachable(pkg, "main") }).map_err(fn(d: Problem) { resolve.derive_problem(c.g.modules, d) })
 }
 
 pub fn codec_package(c: infer.Checked, files: Array[(String, String)], entries: Map[String, String]) -> Result[hir.Package, Problem] {

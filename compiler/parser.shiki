@@ -6200,7 +6200,7 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
         let is_linear = handle == "linear"
         if is_affine {
           for attr in h.attrs {
-            if attr.name.text == "derive" {
+            if attr.name.text == "derive" && (is_linear || n.kind == "Newtype" || attr.arguments.iter().any(fn(a: Name) { ["Eq", "Hash", "Ord", "Default", "Display"].contains(a.text) })) {
               let target_kind = if n.kind == "Newtype" { "newtype" } else { "struct or enum" }
               return Err(Diagnostic { code: "SHK-T007", start: attr.name.span.start, end: attr.name.span.end, message: "@derive requires a copyable " + target_kind + ", not " + (if is_linear { "a linear" } else { "an affine" }) + " one" })
             }
@@ -6229,7 +6229,7 @@ fn parse_input(source: String, implicit: Array[(String, String)], resolve_units:
         let is_linear = handle == "linear"
         if is_affine {
           for attr in h.attrs {
-            if attr.name.text == "derive" {
+            if attr.name.text == "derive" && (is_linear || n.kind == "Newtype" || attr.arguments.iter().any(fn(a: Name) { ["Eq", "Hash", "Ord", "Default", "Display"].contains(a.text) })) {
               return Err(Diagnostic { code: "SHK-T007", start: attr.name.span.start, end: attr.name.span.end, message: "@derive requires a copyable struct or enum, not " + (if is_linear { "a linear" } else { "an affine" }) + " one" })
             }
           }

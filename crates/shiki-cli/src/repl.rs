@@ -217,7 +217,7 @@ fn stage2_type_query(decls: &[String], stmts: &[String], expr: &str) -> Result<S
             ));
         }
     };
-    if let Some(d) = resp.diagnostics.first() {
+    if let Some(d) = resp.diagnostics.iter().find(|d| d.severity == "error") {
         return Err(format!("error[{}]: {}", d.code, d.message));
     }
     // Only match exact whole-expression spans (never an arbitrary sub-expression span).

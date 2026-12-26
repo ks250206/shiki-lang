@@ -3466,7 +3466,7 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
           if seen.contains(name) { continue }
           seen = seen.insert(name)
           for (home, tr) in resolve.traits(st.g, name) {
-            if let Some(req) = tr.methods.iter().find(fn(req: ast.Prototype) { req.name.text == n.text && (req.params.is_empty() || req.params[0].name.text != "self") }) {
+            if let Some(req) = tr.methods.iter().find(fn(req: ast.Prototype) { req.name.text == n.text && (req.params.is_empty() || req.params[0].name.text != "self" || !args.is_empty()) }) {
               count += 1
               if found.is_none() { found = Some((home, tr, req)) }
             }
@@ -4357,6 +4357,7 @@ fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod,
         st = define(st, loc(st, n.span), match own { Some(sig) => sig.decl, None => resolve.at(md.file, req.name.span) })
       }
       st = owed(uses_trait(st, n.span, Some(c.info), name, resolve.trait_arguments(c), t), n.span, c, t)
+      if own.is_none() { st = inherited_call(st, home, tr, n, t)? }
       if let Some(candidate) = own {
         st = implemented_by(st, candidate, t, n.span)
         if !tr.generics.is_empty() {
@@ -4371,7 +4372,6 @@ fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod,
         }
       } else if !tr.generics.is_empty() {
         let sig = resolve.signature(st.g, home, name, names, body.unwrap())?
-        st = inherited_call(st, home, tr, n, t)?
         let values = resolve.trait_arguments(c)
         if types.has_applied_row(Ty.TyFn(sig.params, sig.result, sig.row)) {
           let mut given = effect_arguments(st, n, sig, explicit)?

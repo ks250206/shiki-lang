@@ -605,7 +605,7 @@ impl Snapshot {
                     ));
                 }
             };
-            if let Some(err) = resp.diagnostics.first() {
+            if let Some(err) = resp.diagnostics.iter().find(|d| d.severity == "error") {
                 return Err(format_analysis_diag(&self.names, err));
             }
         } else {
@@ -652,8 +652,12 @@ fn extract_stage2_holes(
     sources: &BTreeMap<String, String>,
     resp: &AnalysisResponse,
 ) -> Result<Vec<HoleInfo>> {
-    // Any non-hole diagnostic rejects the snapshot (syntax, name, type, C FFI, effect, etc.).
-    if let Some(err) = resp.diagnostics.iter().find(|d| d.code != "SHK-H001") {
+    // Any non-hole error rejects the snapshot (syntax, name, type, C FFI, effect, etc.).
+    if let Some(err) = resp
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == "error" && d.code != "SHK-H001")
+    {
         return Err(format_analysis_diag(names, err));
     }
 

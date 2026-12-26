@@ -880,8 +880,9 @@ fn requires_stage2_handoff_and_registry_dependency_prove_fail_closed() {
     )
     .expect("requires_stage2 query must report reason");
     assert!(
-        s2.as_deref()
-            .is_some_and(|r| r.contains("generic trait object")),
+        s2.as_deref().is_some_and(
+            |r| r.contains("generic trait object") || r == "supertrait with type arguments"
+        ),
         "unexpected requires_stage2 reason: {s2:?}"
     );
 

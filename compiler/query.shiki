@@ -892,7 +892,22 @@ fn extract_quoted_after(message: String, marker: String) -> Option[String] {
 }
 
 fn enrich_diagnostic(p: Problem, severity: String, sources: Array[(String, String)], modules: Array[Module], diag_mapper: SpanMapper, mod_mapper: SpanMapper) -> AnalysisDiag {
-  let (exact_opt, origin_kind) = map_loc_exact(diag_mapper, p.at)
+  let (exact_opt, origin) = map_loc_exact(diag_mapper, p.at)
+  let mut origin_kind = origin
+  // One authored default can have several checked instances. A discard
+  // warning for one instance cannot authorize an edit to all of them.
+  if p.code == "SHK-W011" && origin == "exact" {
+    for md in modules {
+      if md.file != p.at.file { continue }
+      for tr in md.program.traits {
+        if tr.generics.is_empty() { continue }
+        for d in tr.defaults {
+          let body = md.program.arena[d.body].span
+          if body.start <= p.at.start && p.at.end <= body.end { origin_kind = "transformed" }
+        }
+      }
+    }
+  }
   let span_opt = match exact_opt {
     Some(l) => Some(l),
     None => map_loc_opt(diag_mapper, p.at),
@@ -3084,28 +3099,31 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
                 for p in problems {
                   diagnostics = diagnostics.push(enrich_diagnostic(p, "error", sources, checked.g.modules, mapper, mapper))
                 }
-                let mut seen_warnings: Set[String] = Set.new()
-                for w in checked.warnings {
-                  if let Some(mapped) = map_loc(mapper, w.at) {
-                    let dedup = w.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + w.message
-                    if !seen_warnings.contains(dedup) {
-                      seen_warnings = seen_warnings.insert(dedup)
-                      diagnostics = diagnostics.push(enrich_diagnostic(w, "warning", sources, checked.g.modules, mapper, mapper))
+                // The editor computes binding lints with its own suppression settings.
+                if !editor {
+                  let mut seen_warnings: Set[String] = Set.new()
+                  for w in checked.warnings {
+                    if let Some(mapped) = map_loc(mapper, w.at) {
+                      let dedup = w.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + w.message
+                      if !seen_warnings.contains(dedup) {
+                        seen_warnings = seen_warnings.insert(dedup)
+                        diagnostics = diagnostics.push(enrich_diagnostic(w, "warning", sources, checked.g.modules, mapper, mapper))
+                      }
                     }
                   }
-                }
-                if problems.is_empty() {
-                  for lw in collect_lint_warnings(sources, checked, mapper) {
-                    let dedup = match lw.span {
-                      Some(mapped) => lw.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + lw.message,
-                      None => lw.code + ":" + lw.message,
+                  if problems.is_empty() {
+                    for lw in collect_lint_warnings(sources, checked, mapper) {
+                      let dedup = match lw.span {
+                        Some(mapped) => lw.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + lw.message,
+                        None => lw.code + ":" + lw.message,
+                      }
+                      if !seen_warnings.contains(dedup) {
+                        seen_warnings = seen_warnings.insert(dedup)
+                        diagnostics = diagnostics.push(lw)
+                      }
                     }
-                    if !seen_warnings.contains(dedup) {
-                      seen_warnings = seen_warnings.insert(dedup)
-                      diagnostics = diagnostics.push(lw)
-                    }
+                    docs_opt = extract_docs_json(sources, checked, mapper)
                   }
-                  docs_opt = extract_docs_json(sources, checked, mapper)
                 }
                 // Map resolved types to original-source byte spans, deduplicated and sorted.
                 let mut seen_types: Set[Int] = Set.new()
