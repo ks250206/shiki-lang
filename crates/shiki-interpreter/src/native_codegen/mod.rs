@@ -1119,7 +1119,10 @@ pub fn parallel_execution(scheduler: bool, tasks: bool, network: bool) -> bool {
 
 struct Runtime {
     worker_flag: Option<cranelift_module::DataId>,
-    adapters: ad::Adapters,
+    adapters: BTreeMap<usize, (ir::intrinsic::Intrinsic, bool)>,
+    /// During tape emission only. Closure tags, vtables and diagnostics
+    /// always use the original Core ID, even across the adapter boundary.
+    tracked: BTreeMap<usize, FuncId>,
     /// The convention of each frameless function, for both sides (#610).
     direct: Vec<Option<emit::slots::DirectCall>>,
     /// One result area per activation. Off with `composite-calls`.
@@ -1194,9 +1197,8 @@ fn generate_internal<M: Module>(
         m.get_name("shiki_rt_task").is_some(),
         !bootstrap && net::network(program.program()),
     );
-    let mut adapters = ad::Adapters::new();
-    let lowered = ad::lower(program.program(), &mut adapters)?;
-    let mut config = config;
+    let mut scope = ad::Scope::default();
+    let lowered = ad::lower(program.program(), &mut scope)?;
     let verified;
     let program = if let Some(ref core) = lowered {
         if bootstrap {
@@ -1205,8 +1207,6 @@ fn generate_internal<M: Module>(
                 "AD requires the user numeric runtime",
             ));
         }
-        // Keep result payloads and tracked scalar projections in full slots.
-        config.option_repr = false;
         verified = ir::verify(core)
             .map_err(|errors| Error::Unsupported(Unsupported::unverified(&errors)))?;
         ir::core::check_subset::<true>(core, bootstrap).map_err(Error::Unsupported)?;
@@ -1245,7 +1245,16 @@ fn generate_internal<M: Module>(
         } else {
             None
         },
-        adapters,
+        adapters: scope
+            .adapters
+            .into_iter()
+            .map(|(n, op)| {
+                let result = &program.program().functions[n].signature.result;
+                let repr = Repr::of_with(program, result, config.option_repr);
+                (n, (op, repr == Some(Repr::UnboxedResult)))
+            })
+            .collect(),
+        tracked: BTreeMap::new(),
         direct: vec![],
         exclusions: vec![],
         share_results: policy.composite_calls,
@@ -1295,22 +1304,15 @@ fn generate_internal<M: Module>(
     });
     if out.slots {
         emit::slots::imports(m, config.value_ops)?;
-        if rt.adapters.is_empty() {
-            for call in emit::slots::direct_calls(
-                program.program(),
-                config.option_repr && policy.heap_calls,
-                direct_result_limit(&m.isa().triple().to_string()),
-                &plan.functions,
-                policy.composite_calls,
-            ) {
-                rt.exclusions.push(call.as_ref().err().cloned());
-                rt.direct.push(call.ok());
-            }
-        } else {
-            // An adapter calls its callback by the ordinary boundary.
-            let why = Exclusion::Root("differentiation", None);
-            rt.direct.resize(funcs.len(), None);
-            rt.exclusions.resize(funcs.len(), Some(why));
+        for call in emit::slots::direct_calls(
+            program.program(),
+            config.option_repr && policy.heap_calls,
+            direct_result_limit(&m.isa().triple().to_string()),
+            &plan.functions,
+            policy.composite_calls,
+        ) {
+            rt.exclusions.push(call.as_ref().err().cloned());
+            rt.direct.push(call.ok());
         }
     }
 
@@ -1365,66 +1367,101 @@ fn generate_internal<M: Module>(
     }
     let mut ctx = m.make_context();
     let mut fb = FunctionBuilderContext::new();
-    for (n, f) in funcs.iter().enumerate() {
-        let id = out.functions[n];
-        ctx.func.signature = m.declarations().get_function_decl(id).signature.clone();
-        ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, id.as_u32());
-        let b = FunctionBuilder::new(&mut ctx.func, &mut fb);
-        let simd_before = out.simd_loops;
-        if out.slots {
-            // Recompute the facts on this final verified function (after AD
-            // lowering and every pass), never reusing IDs from earlier Core.
-            let proofs = if policy.bce {
-                emit::slots::Proofs {
-                    enabled: true,
-                    in_bounds: ir::opt::bounds::proven_in_bounds(f),
-                    no_overflow: ir::opt::bounds::proven_increments(f),
-                }
+    // Emit from the same final verified Core and ownership plans twice
+    // where needed. Each pass has its own complete dispatch table and ABI
+    // decisions, including the Slot map's view of every direct call.
+    for tracking in [false, true] {
+        if tracking {
+            if rt.adapters.is_empty() {
+                break;
+            }
+            rt.direct.fill(None);
+            rt.exclusions
+                .fill(Some(Exclusion::Root("differentiation", None)));
+            rt.function_table = None;
+            let mut sig = m.make_signature();
+            sig.params.extend([AbiParam::new(ptr); 5]);
+            sig.returns.push(AbiParam::new(I32));
+            for &n in &scope.reachable {
+                let id = m.declare_function(&format!("shiki_ad_{n}"), Linkage::Local, &sig)?;
+                rt.tracked.insert(n, id);
+            }
+            // The adapter itself has only a Slot entry. Its sole call
+            // executes with the tape active.
+            for &n in rt.adapters.keys() {
+                rt.tracked.insert(n, out.functions[n]);
+            }
+        }
+        for (n, f) in funcs.iter().enumerate() {
+            let id = if tracking {
+                let Some(&id) = rt.tracked.get(&n) else {
+                    continue;
+                };
+                id
+            } else if rt.adapters.contains_key(&n) {
+                continue;
             } else {
-                emit::slots::Proofs::default()
+                out.functions[n]
             };
-            emit::slots::translate(
-                m,
-                b,
-                &mut rt,
-                &mut out,
-                n,
-                program.program(),
-                &plan.functions[n],
+            ctx.func.signature = m.declarations().get_function_decl(id).signature.clone();
+            ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, id.as_u32());
+            let b = FunctionBuilder::new(&mut ctx.func, &mut fb);
+            let simd_before = out.simd_loops;
+            if out.slots {
+                // Recompute the facts on this final verified function (after AD
+                // lowering and every pass), never reusing IDs from earlier Core.
+                let proofs = if policy.bce {
+                    emit::slots::Proofs {
+                        enabled: true,
+                        in_bounds: ir::opt::bounds::proven_in_bounds(f),
+                        no_overflow: ir::opt::bounds::proven_increments(f),
+                    }
+                } else {
+                    emit::slots::Proofs::default()
+                };
+                emit::slots::translate(
+                    m,
+                    b,
+                    &mut rt,
+                    &mut out,
+                    n,
+                    program.program(),
+                    &plan.functions[n],
+                    loop_mode,
+                    config,
+                    proofs,
+                    policy.slot_compression,
+                )?;
+            } else {
+                emit::translate(m, b, &mut rt, &mut out, n, f)?;
+            }
+            let invalid = |detail: &str| {
+                let at = f.signature.item.span;
+                Error::Unsupported(Unsupported::invalid_clif(at, detail))
+            };
+            cranelift_codegen::verify_function(&ctx.func, m.isa().flags())
+                .map_err(|e| invalid(&e.to_string()))?;
+            let fn_clif = ctx.func.display().to_string();
+            let vectorized = fn_clif.contains("i64x2") || fn_clif.contains("f64x2");
+            if !matches!(
                 loop_mode,
-                config,
-                proofs,
-                policy.slot_compression,
-            )?;
-        } else {
-            emit::translate(m, b, &mut rt, &mut out, n, f)?;
+                emit::slots::LoopMode::SimdI64x2 | emit::slots::LoopMode::DotF64x2
+            ) && vectorized
+            {
+                return Err(invalid(
+                    "unexpected vector instruction while simd pass is disabled",
+                ));
+            }
+            if out.simd_loops > simd_before && !vectorized {
+                return Err(invalid(
+                    "missing vector instruction in SIMD-lowered function",
+                ));
+            }
+            out.clif.push_str(&fn_clif);
+            m.define_function(id, &mut ctx)?;
+            out.code_bytes += ctx.compiled_code().unwrap().code_buffer().len();
+            m.clear_context(&mut ctx);
         }
-        let invalid = |detail: &str| {
-            let at = f.signature.item.span;
-            Error::Unsupported(Unsupported::invalid_clif(at, detail))
-        };
-        cranelift_codegen::verify_function(&ctx.func, m.isa().flags())
-            .map_err(|e| invalid(&e.to_string()))?;
-        let fn_clif = ctx.func.display().to_string();
-        let vectorized = fn_clif.contains("i64x2") || fn_clif.contains("f64x2");
-        if !matches!(
-            loop_mode,
-            emit::slots::LoopMode::SimdI64x2 | emit::slots::LoopMode::DotF64x2
-        ) && vectorized
-        {
-            return Err(invalid(
-                "unexpected vector instruction while simd pass is disabled",
-            ));
-        }
-        if out.simd_loops > simd_before && !vectorized {
-            return Err(invalid(
-                "missing vector instruction in SIMD-lowered function",
-            ));
-        }
-        out.clif.push_str(&fn_clif);
-        m.define_function(id, &mut ctx)?;
-        out.code_bytes += ctx.compiled_code().unwrap().code_buffer().len();
-        m.clear_context(&mut ctx);
     }
     if let Some((id, bytes)) = rt.slot_pool {
         let mut data = cranelift_module::DataDescription::new();
@@ -1682,7 +1719,6 @@ fn emit_verified_object(
     // Only native objects import the scheduler. In-process JITs execute
     // the same verified kernels with the ordinary direct call convention.
     if !bootstrap
-        && !ad::present(core)
         && core.functions.iter().any(|f| {
             f.parallel_leaf()
                 || config.option_repr

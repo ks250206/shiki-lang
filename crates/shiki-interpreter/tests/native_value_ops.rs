@@ -416,6 +416,80 @@ fn main() effects {{ Console }} {{
 }
 
 #[test]
+fn differentiated_variants_and_dynamic_methods_agree() {
+    agree(
+        r#"
+fn main() effects { Console } {
+  let g = [2.0,3.0].grad(fn(p: Array[F64]) { p[0] * p[1] })
+  let other: Result[Array[F64], String] = Ok([3.0, 2.0])
+  println((g == other, other == g))
+  println([1.0].hvp(fn(p: Array[F64]) { p[0] }, [1.0, 2.0]))
+  println(0.0.value_and_grad(fn(x: F64) { x.sqrt() }))
+  let cap = Some(3.0)
+  println(3.0.grad(fn(x: F64) { if Some(x) == cap { x * x } else { x } }))
+}
+"#,
+    );
+    agree(
+        r#"
+trait Shape { fn area(self: Self) -> F64 }
+struct Square { side: F64 }
+impl Shape for Square { fn area(self: Self) -> F64 { self.side * self.side } }
+fn area_of(x: F64) -> F64 {
+  let s: dyn Shape = Square { side: x }
+  s.area()
+}
+fn main() effects { Console } {
+  println((area_of(3.0), 3.0.grad(area_of), 3.0.hvp(area_of, 2.0)))
+}
+"#,
+    );
+}
+
+#[test]
+fn differentiated_handlers_and_traps_keep_their_call_paths() {
+    agree(
+        r#"
+effect Scale(x: F64) -> F64
+fn loss(x: F64) -> F64 {
+  Scale.handle(fn() effects { Scale } { Scale(x * x) }, fn(y: F64) { x * y })
+}
+fn main() effects { Console } {
+  println((loss(2.0), 2.0.grad(loss), 2.0.hvp(loss, 3.0)))
+}
+"#,
+    );
+    agree(
+        r#"
+fn inner(x: F64, i: Int) -> F64 { [x][i] }
+fn outer(x: F64) -> F64 { inner(x, 1) }
+fn main() effects { Console } { println(1.0.grad(outer)) }
+"#,
+    );
+}
+
+#[test]
+fn nested_differentiation_stays_outside_the_native_subset() {
+    let ast = parse(
+        r#"
+fn inner(x: F64) -> F64 {
+  match x.grad(fn(y: F64) { y * y }) { Ok(g) => g, Err(_) => 0.0 }
+}
+fn main() effects { Console } { println(2.0.grad(inner)) }
+"#,
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut output = vec![];
+    checked.run(&mut output).unwrap();
+    assert_eq!(output, b"Ok(2)\n");
+    assert!(matches!(
+        jit::compile_with_config(&checked, BOTH),
+        Err(jit::Rejection::Unsupported(reason)) if reason.feature == "nested differentiation"
+    ));
+}
+
+#[test]
 fn packed_arrays_on_a_tape_keep_the_runtime_decoder() {
     // An AD body keeps F64 values in Slots, although the constant arrays
     // they come from are packed.

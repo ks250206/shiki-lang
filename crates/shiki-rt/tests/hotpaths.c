@@ -1243,6 +1243,72 @@ static void hash_views(void) {
   }
 }
 
+// The input does not count against the operation limit. Repeated growth
+// exercises both strides, including the last valid parent on each tape.
+static void ad_tapes(Context *ctx, Frame *f) {
+  Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  assert(s && sizeof(AdNode) == 32 && sizeof(AdHvpNode) == 64);
+  Slot *r = f->slots;
+  s->dst = 3;
+  s->ids[2] = 2;
+  for (int mode = 1; mode <= 3; mode++) {
+    s->imm = mode;
+    for (int extra = 0; extra <= 1; extra++) {
+      r[0] = ad_real(2);
+      r[2] = ad_real(3);
+      assert(!ad_begin(ctx, f, s));
+      struct AdTape *t = f->chunk->tape;
+      assert(ad_stride(t) == (mode == 3 ? 64 : 32));
+      Slot y = ad_real(4);
+      assert(!ad_record(ctx, f, s, 68, r[0], r[0], &y));
+      for (int k = 1; k < 262144 + extra; k++) {
+        Slot next = ad_real(4 + k);
+        assert(!ad_record(ctx, f, s, 66, y, ad_real(1), &next));
+        y = next;
+      }
+      assert(t->n == 262145 && !!t->error == extra);
+      r[0] = y;
+      assert(!ad_end(ctx, f, s));
+      Slot payload = project(r[3], 0);
+      assert(r[3].word == extra);
+      if (extra) {
+        const char *limit = "gradient tape limit exceeded";
+        assert(payload.u.len == strlen(limit) && !memcmp(payload.ptr, limit, strlen(limit)));
+      } else if (mode == 2) {
+        assert(ad_float(project(payload, 0)) == 262147);
+        assert(ad_float(project(payload, 1)) == 4);
+      } else {
+        assert(ad_float(payload) == (mode == 3 ? 6 : 4));
+      }
+      release(f, &r[3]);
+      ad_leave(f);
+      assert(!f->chunk->tape);
+    }
+    // An unselected sqrt(0) is harmless. Multiplication by zero still
+    // reaches its infinite local derivative during the reverse pass.
+    for (int live = 0; live <= 1; live++) {
+      r[0] = ad_real(0);
+      assert(!ad_begin(ctx, f, s));
+      Slot singular = ad_real(0);
+      assert(!ad_record(ctx, f, s, 83, r[0], (Slot){0}, &singular));
+      if (live) {
+        Slot zero = ad_real(0);
+        assert(!ad_record(ctx, f, s, 68, singular, zero, &r[0]));
+      }
+      assert(!f->chunk->tape->error && !ad_end(ctx, f, s));
+      assert(r[3].word == live);
+      if (live) {
+        Slot error = project(r[3], 0);
+        const char *msg = "undefined or non-finite local derivative";
+        assert(error.u.len == strlen(msg) && !memcmp(error.ptr, msg, strlen(msg)));
+      }
+      release(f, &r[3]);
+      ad_leave(f);
+    }
+  }
+  free(s);
+}
+
 int main(void) {
   hash_views();
   // Direct Core formatting can exceed the public to_fixed limit of 18.
@@ -1258,6 +1324,7 @@ int main(void) {
   Counts counts = {0};
   Site params = {.imm = 4};
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
+  ad_tapes(&ctx, root);
   maps(root);
   bounded_probes(root);
   substring_probes(root);
