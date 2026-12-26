@@ -4,12 +4,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-// Fail the runtime's calloc requests on demand. Test code below the
+// Fail the runtime's allocation requests on demand. Test code below the
 // runtime includes calls the real allocator.
-static size_t calloc_seen, fail_at = SIZE_MAX;
+static size_t requests, fail_at = SIZE_MAX;
 static void *test_calloc(size_t n, size_t size) {
-  return calloc_seen++ == fail_at ? NULL : calloc(n, size);
+  return requests++ == fail_at ? NULL : calloc(n, size);
 }
+static void *test_malloc(size_t size) {
+  return requests++ == fail_at ? NULL : malloc(size);
+}
+static void *test_realloc(void *p, size_t size) {
+  return requests++ == fail_at ? NULL : realloc(p, size);
+}
+#define realloc test_realloc
+#define malloc test_malloc
 #define calloc test_calloc
 #include "../c/shiki_rt.h"
 #include "../c/memory.c"
@@ -27,6 +35,8 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #undef NDEBUG
 #include <assert.h>
 #undef calloc
+#undef malloc
+#undef realloc
 
 static U last_trap;
 U shiki_rt_trap(Context *ctx, const Trap *t) {
@@ -83,7 +93,7 @@ static void inline_owner(const Header *h, size_t n, size_t base) {
 #define SNAP(c) before = c
 #define DELTA(c, name) ((c).name - before.name)
 
-// 0, 1 and 3 fields for each fixed kind. One zeroed request, one logical
+// 0, 1 and 3 fields for each fixed kind. One malloc request, one logical
 // owner, the same payload bytes as before, and one free.
 static void fixed_kinds(void) {
   static const U kinds[] = {RECORD, VARIANT, ENV, DYN};
@@ -105,9 +115,9 @@ static void fixed_kinds(void) {
       assert(h->depth == (kinds[k] == DYN ? 0u : 1u) && !h->text_len);
       for (U i = 0; i < n; ++i) assert(h->fields[i].word == 10 + i);
       assert(DELTA(c, alloc_count) == 1 && DELTA(c, inline_count) == 1);
-      assert(DELTA(c, calloc_count) == 1 && !DELTA(c, malloc_count));
-      assert(DELTA(c, calloc_bytes) == sizeof(Header) + n * sizeof(Slot));
-      assert(DELTA(c, zero_init_bytes) == DELTA(c, calloc_bytes));
+      assert(DELTA(c, malloc_count) == 1 && !DELTA(c, calloc_count));
+      assert(DELTA(c, malloc_bytes) == sizeof(Header) + n * sizeof(Slot));
+      assert(!DELTA(c, zero_init_bytes));
       assert(DELTA(c, payload_bytes) == n * sizeof(Slot));
       finish(f);
       assert(c.free_count == c.alloc_count);
@@ -154,8 +164,8 @@ static void complex_pairs(void) {
   assert(pair_storage(f->slots[2]) && pair->stride == sizeof(ComplexPair));
   Slot part = pair_part(f->slots[2], 1);
   assert(!memcmp(&part.word, &im, 8));
-  assert(DELTA(c, calloc_count) == 1 && DELTA(c, inline_count) == 1);
-  assert(DELTA(c, calloc_bytes) == sizeof(PairObject));
+  assert(DELTA(c, malloc_count) == 1 && DELTA(c, inline_count) == 1);
+  assert(DELTA(c, malloc_bytes) == sizeof(PairObject));
   f->slots[3] = retain(f, f->slots[2]);
   SNAP(c);
   U array_ids[] = {2, 3};
@@ -163,7 +173,7 @@ static void complex_pairs(void) {
   Header *lanes = f->slots[4].owner;
   assert(lanes->layout == PAYLOAD_SEPARATE && lanes->descriptor == complex_lanes);
   assert(lanes->stride == sizeof(ComplexPair) && !lanes->len);
-  assert(DELTA(c, calloc_count) == 2 && !DELTA(c, inline_count));
+  assert(DELTA(c, calloc_count) == 1 && DELTA(c, malloc_count) == 1 && !DELTA(c, inline_count));
   // Push in place: the separate payload may still be reallocated.
   U push[] = {4, 2};
   unsigned char moved[] = {1, 0};
@@ -197,8 +207,10 @@ static void inline_payload_is_never_grown(void) {
   assert(!DELTA(c, realloc_count) && f->slots[3].u.len == 3);
   // The copying path leaves the source in its register.
   release(f, &f->slots[1]);
-  Header *words = allocate_inline(f, offsetof(FixedObject, slots), 2, sizeof(int64_t));
+  Header *words = allocate_inline(f, offsetof(FixedObject, slots), 2, sizeof(int64_t), 0);
   words->descriptor = int_lanes;
+  write_integer(words, 0, 1);
+  write_integer(words, 1, 2);
   words->depth = 1;
   f->slots[1] = (Slot){.kind = ARRAY, .owner = words, .ptr = words->fields, .u.len = 2};
   SNAP(c);
@@ -241,9 +253,9 @@ static void deep_chain(void) {
   // One more level is rejected before any request; the operand survives.
   SNAP(c);
   assert(run(&ctx, f, node, VARIANT | 128));
-  assert(f->slots[0].owner && !DELTA(c, calloc_count));
+  assert(f->slots[0].owner && !DELTA(c, malloc_count));
   assert(c.alloc_count == SHIKI_VALUE_DEPTH && c.inline_count == SHIKI_VALUE_DEPTH);
-  assert(c.calloc_count == SHIKI_VALUE_DEPTH);
+  assert(c.malloc_count == 1 + SHIKI_VALUE_DEPTH);
   release(f, &f->slots[0]);
   assert(c.free_count == SHIKI_VALUE_DEPTH);
   finish(f);
@@ -310,16 +322,23 @@ static void failures(void) {
   U ids[] = {0, 1};
   unsigned char moved[] = {1, 1};
   SNAP(c);
-  fail_at = calloc_seen;
+  fail_at = requests;
   assert(run(&ctx, f, site(2, 2, ids, moved, "R", 0), RECORD | 128) && last_trap == 7);
   fail_at = SIZE_MAX;
   assert(f->slots[0].owner && f->slots[0].owner->strong == 1 && !f->slots[2].owner);
-  assert(DELTA(c, calloc_count) == 1 && !DELTA(c, alloc_count) && !DELTA(c, zero_init_bytes));
+  assert(DELTA(c, malloc_count) == 1 && !DELTA(c, alloc_count) && !DELTA(c, zero_init_bytes));
   SNAP(c);
   assert(!allocate_fixed(f, SIZE_MAX / sizeof(Slot) + 1));
   assert(!allocate_fixed(f, (SIZE_MAX - offsetof(FixedObject, slots)) / sizeof(Slot) + 1));
   assert((SIZE_MAX - offsetof(FixedObject, slots)) / sizeof(Slot) + 1 <= SIZE_MAX / sizeof(Slot));
-  assert(!DELTA(c, calloc_count) && !DELTA(c, alloc_count));
+  assert(!DELTA(c, malloc_count) && !DELTA(c, alloc_count));
+  // A separate owner may fail at either the header or its zeroed payload.
+  for (size_t i = 0; i < 2; ++i) {
+    fail_at = requests + i;
+    assert(!allocate(f, 2, sizeof(Slot)));
+  }
+  fail_at = SIZE_MAX;
+  assert(!DELTA(c, alloc_count) && DELTA(c, calloc_count) == 1);
   // Three fields reserved, one published. Poison the unpublished two.
   Header *h = allocate_fixed(f, 3);
   h->fields[0] = take(&f->slots[0]);
@@ -376,12 +395,13 @@ static void accounting(void) {
   Counts c = {0};
   Counts before = {0};
   Frame *f = root(&ctx, &c, 3);
+  SNAP(c);
   text(&ctx, f, 0, "a string longer than twenty-four bytes");
   U ids[] = {0, 0};
   assert(!run(&ctx, f, site(1, 2, ids, NULL, "R", 0), RECORD));
   assert(!run(&ctx, f, site(2, 2, ids, NULL, "", 0), ARRAY));
   assert(c.alloc_count == 3 && c.inline_count == 1);
-  assert(c.calloc_count == 2 * c.alloc_count - c.inline_count);
+  assert(DELTA(c, malloc_count) == c.alloc_count && c.calloc_count == c.alloc_count - c.inline_count);
   finish(f);
   assert(c.free_count == 3);
 }
