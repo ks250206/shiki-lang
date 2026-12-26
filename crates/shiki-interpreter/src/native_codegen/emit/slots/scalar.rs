@@ -387,13 +387,9 @@ impl<M: Module> Slots<'_, '_, M> {
     ) -> Result<Value, Error> {
         let bytes = matches!(i.op, Op::Intrinsic(Intrinsic::StrByte, _));
         let at = self.read(index);
-        // Issue #607: the final Core proved 0 <= index < len for this very
-        // Index of this sequence. Omit only the comparison and its cold
-        // diagnostic edge. Never apply the fact to a StrByte.
-        if !bytes
-            && matches!(i.op, Op::Index(a, k) if a == source && k == index)
-            && self.proofs.in_bounds.contains(&i.result.id)
-        {
+        // Facts are keyed by the exact access, including the separate
+        // ByteLength proof for UTF-8 byte offsets.
+        if self.proofs.in_bounds.contains(&i.result.id) {
             self.elided.0 += 1;
         } else {
             let len = self.load(source, LEN, I64);
@@ -503,7 +499,12 @@ impl<M: Module> Slots<'_, '_, M> {
         } else {
             b.ins().load(I64, flags, owner, CAPACITY)
         };
-        let fits = b.ins().icmp(IntCC::UnsignedLessThan, at, limit);
+        let fits = if index.is_some() && self.proofs.in_bounds.contains(&i.result.id) {
+            self.elided.0 += 1;
+            None
+        } else {
+            Some(b.ins().icmp(IntCC::UnsignedLessThan, at, limit))
+        };
         let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
         let stride = b.ins().load(I64, flags, owner, LANE_WIDTH);
         let dense = b.ins().icmp_imm_s(IntCC::Equal, stride, width);
@@ -516,7 +517,7 @@ impl<M: Module> Slots<'_, '_, M> {
             b.ins().load(I64, MemFlagsData::trusted(), owner, 0)
         };
         let unique = b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
-        let ok = b.ins().band(fits, owned);
+        let ok = fits.map_or(owned, |fits| b.ins().band(fits, owned));
         let ok = b.ins().band(ok, dense);
         let ok = b.ins().band(ok, full);
         let ok = b.ins().band(ok, unique);

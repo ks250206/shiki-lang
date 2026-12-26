@@ -51,6 +51,7 @@ pub(super) fn analyze(
     }
     let preds = bounds::predecessors(f);
     for l in bounds::counted_loops(f, &preds) {
+        let Some(seq) = l.array else { continue };
         if dots.contains_key(&l.header) {
             continue;
         }
@@ -60,7 +61,7 @@ pub(super) fn analyze(
         found.insert(
             l.header,
             Loop {
-                source: l.seq,
+                source: seq,
                 first: l.body,
                 latch: *chain.last().unwrap(),
                 generic: b.create_block(),
@@ -92,7 +93,8 @@ fn candidate(
     let (cmp, rest) = h.instructions.split_last()?;
     if cmp.result.id != *condition
         || !then_.args.is_empty()
-        || !(rest.is_empty() || matches!(rest, [i] if matches!(i.op, Op::Length(a) if a == l.seq)))
+        || !(rest.is_empty()
+            || matches!(rest, [i] if matches!(i.op, Op::Length(a) if Some(a) == l.array)))
     {
         return None;
     }
@@ -146,7 +148,9 @@ fn candidate(
             match i.op {
                 Op::Literal(_) => {}
                 Op::Index(a, k)
-                    if a == l.seq && (k == l.counter || Some(k) == binding) && lane.is_none() =>
+                    if Some(a) == l.array
+                        && (k == l.counter || Some(k) == binding)
+                        && lane.is_none() =>
                 {
                     lane = Some(match i.result.ty {
                         IrTy::Int => Lane::Int,
