@@ -561,6 +561,7 @@ fn a_local_closure_may_be_called_but_not_returned_through_its_result() {
             operations: vec![],
             adts: vec![],
             functions: vec![f],
+            groups: vec![],
         }
     };
     let slice = IrTy::Slice(Box::new(IrTy::Int));
