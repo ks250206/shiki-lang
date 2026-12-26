@@ -167,7 +167,7 @@ fn deterministic_scalar_binary_and_contract_trap() {
             r#"
         const moduleBytes = require('node:fs').readFileSync(process.argv[1]);
         WebAssembly.instantiate(moduleBytes, {'shiki:host': {
-            frame() { return 0 }, print() {}, trap(id) { throw id }
+            enter() { return 0 }, print() {}, trap(id) { throw id }
         }}).then(({module,instance}) => {
             const [data] = WebAssembly.Module.customSections(module, 'shiki.sites');
             try { instance.exports.main() }
@@ -320,8 +320,8 @@ fn nested_array_index_skips_depth_scan_helpers() {
     }
     // Unused optional host imports (`math`, `take`, `wasm:js-string`,
     // `shiki:json`, `shiki:regex`, `shiki:crypto`) are omitted cleanly with
-    // no dead stub bodies (ADR 0290): only `frame`, `trap` and `print`.
+    // no dead stub bodies (ADR 0290): only `enter`, `trap` and `print`.
     assert_eq!(imports, 3);
-    // The exported entry is the one body besides the functions (ADR 0269).
-    assert_eq!(code_bodies, p.functions.len() + 1);
+    // The entry and the three site stack operations (ADR 0439).
+    assert_eq!(code_bodies, p.functions.len() + 4);
 }

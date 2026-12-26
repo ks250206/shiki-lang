@@ -195,7 +195,7 @@ export function createHost(options = {}) {
 
   let boundModule = null;
   let boundExports = null;
-  const stack = [];
+  const legacyStack = [];
   let pending = false;
   let trapReport = null;
   let computed = null;
@@ -389,24 +389,33 @@ export function createHost(options = {}) {
     },
   };
 
+  function enter(active) {
+    if (active || ((timerModule || running) && !entering)) {
+      throw new WasmGcHostError("SHK-B002", "use await host.main() for timer modules and avoid re-entry");
+    }
+    // A root timer resumes in a new Wasm entry. A sibling can still own a
+    // stored fault, so discard those only on a new invocation.
+    if (entering !== "resume") {
+      saved.length = 0;
+      faults.clear();
+    }
+    entering = null;
+    legacyStack.length = marks.length = bytes.length = 0;
+    output = "";
+    pending = false;
+    computed = trapReport = null;
+    return 0;
+  }
+
   const shikiHost = {
+    enter,
+    // Modules built before ADR 0439 imported this on every call and return.
     frame(id) {
-      // A new entry. An earlier one can have left its trap behind.
-      if (id === -0x80000000) {
-        if ((timerModule || running) && !entering) {
-          throw new WasmGcHostError("SHK-B002", "use await host.main() for timer modules and avoid re-entry");
-        }
-        entering = false;
-        stack.length = marks.length = bytes.length = 0;
-        output = "";
-        pending = false;
-        computed = trapReport = null;
-        return 0;
-      }
-      if (id >= 0) stack.push(id);
-      else if (id === -1) stack.pop();
-      else if (id <= -3) stack.length = -3 - id;
-      return stack.length;
+      if (id === -0x80000000) return enter(false);
+      if (id >= 0) legacyStack.push(id);
+      else if (id === -1) legacyStack.pop();
+      else if (id <= -3) legacyStack.length = -3 - id;
+      return legacyStack.length;
     },
     print(op, type, value) {
       if (type === 3) { bytes.push(Number(value)); return; }
@@ -487,7 +496,20 @@ export function createHost(options = {}) {
       pending = true;
       const [data] = WebAssembly.Module.customSections(boundModule, "shiki.sites");
       const sites = JSON.parse(UTF8_DEC.decode(new Uint8Array(data)));
-      const callers = stack.slice().reverse().map(i => sites[i]);
+      // Snapshot before throwing. Unwind handlers, task polls and the
+      // outer entry restore the live prefix as they leave.
+      const readSite = boundExports.__shiki_site;
+      const callers = [];
+      if (typeof readSite === "function") {
+        for (let i = 0; i < 10000; i++) {
+          const index = readSite(i);
+          if (index === -1) break;
+          callers.push(sites[index]);
+        }
+      } else {
+        for (const index of legacyStack) callers.push(sites[index]);
+      }
+      callers.reverse();
       const site = id === -1
         ? [...(callers.shift() ?? ["main", 0, 0, 0]).slice(0, 4), "SHK-R005", "call depth limit exceeded"]
         : sites[id];
@@ -507,7 +529,7 @@ export function createHost(options = {}) {
   // The driver yields between polls, outside all user frames. Only this
   // instance's private token means suspension. Traps keep their own path.
   const suspended = {};
-  let delay, running = false, entering = false, timerModule = false, promisingMain;
+  let delay, running = false, entering = null, timerModule = false, promisingMain;
   const jspi = typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
   function timerDelay(ms) {
     if (!running || ms < 0n || ms > 10000n) throw new WasmGcHostError("SHK-B002", "invalid timer request");
@@ -549,14 +571,15 @@ export function createHost(options = {}) {
       if (running) throw new WasmGcHostError("SHK-B002", "main is already running");
       running = true;
       try {
+        entering = "start";
         for (;;) {
           options.signal?.throwIfAborted();
-          entering = true;
           try { return promisingMain ? await promisingMain() : boundExports.main(); }
           catch (error) { if (error !== suspended) throw error; }
           await waitForTimer(delay, options.signal);
+          entering = "resume";
         }
-      } finally { entering = running = false; }
+      } finally { entering = null; running = false; }
     },
     polyfillImports() {
       return createJsStringPolyfill(() => boundExports);

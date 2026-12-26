@@ -797,10 +797,22 @@ const bytes = fs.readFileSync("guest.wasm");
 let out = "", runs = [];
 if (process.argv[2]) {
   const { instantiate } = await import(process.argv[2]);
-  const { instance, host } = await instantiate(bytes, { stdout: t => out += t, stderr: t => out += t });
+  const { default: assert } = await import("node:assert/strict");
+  const { instance, host, module } = await instantiate(bytes, {
+    stdout(t) {
+      if (!out) assert.throws(() => instance.exports.main(), { code: "SHK-B002" });
+      out += t;
+    },
+    stderr: t => out += t,
+  });
+  assert.ok(!WebAssembly.Module.imports(module).some(i => i.name === "frame"));
+  const site = instance.exports.__shiki_site;
+  assert.equal(site(-1), -1);
+  assert.equal(site(10000), -1);
   for (let i = 0; i < 3; ++i) {
     out = "";
     try { instance.exports.main(); } catch (e) { if (!(e instanceof WebAssembly.Exception)) throw e; }
+    assert.equal(site(0), -1);
     runs.push(out + JSON.stringify(host.trapReport));
   }
 } else {

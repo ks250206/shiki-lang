@@ -1125,6 +1125,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0436](specification/0436-wasm-std-data-hash-indexing.md) | Wasm の std.data で文字列のグループ化と結合に使うハッシュ索引 |
 | [ADR 0437](specification/0437-wasm-build-cache-and-docs-sync.md) | Wasm ビルド時の計算ライブラリの選択とキャッシュ、ガイドの更新 |
 | [ADR 0438](specification/0438-vscode-guide-budget-and-wasmgc-deploy-e2e.md) | VS Code のガイドと予算検査、WasmGC の配布とブラウザ実機テスト |
+| [ADR 0439](specification/0439-wasmgc-inmodule-depth-and-site-stack.md) | WasmGC モジュール内での呼び出し深さと呼び出し位置の管理 |
 
 ## 15. 保留事項
 
