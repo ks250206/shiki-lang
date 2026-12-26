@@ -193,12 +193,24 @@ GCC の release ビルドでは共通ランタイム内の分岐先等のパデ�
 
 ## Wave 2 統合時の Linux 構造予算
 
-Wave 2 の `1a7d0b1f` に対し、`0c7b0743` の release 版で
-`scripts/bench_regression.py check` を実行した。Linux x86-64 の 21 入力で
-Core と auto の計 42 経路がすべて Stage 2 の Core を通り、出力と診断 2 件が
-一致した。各入力の計数を 2 回照合し、旧予算の許容幅を超えたのは 13 項目だった。
-入力ハッシュ、指標、単位、許容幅、Windows 予算を維持し、Linux の 326 項目のうち
-41 項目を引き下げ、35 項目を引き上げた。250 項目は同値。RSS はこの検査の対象外。
+比較基準は Wave 2 の `fca49053f177af2b58b8fb4836ecbd76f9714f1f`。
+Linux x86-64 の 21 入力を `scripts/bench_regression.py check` で検査する。
+初回の実測（`1a7d0b1f` と統合版 `0c7b0743`）では Core と auto の計 42 経路が
+すべて Stage 2 の Core を通り、出力と診断 2 件が一致した。各入力の計数を
+2 回照合し、当時の許容幅を超えたのは 13 項目だった。
+
+Linux の予算 326 項目のうち、41 項目を引き下げ、35 項目を引き上げた。
+250 項目は同値。入力ハッシュ、指標、単位、許容幅、Windows 予算は維持した。
+計測環境のメタデータは rustc 1.100.1 から 1.101.0 に更新した。RSS は
+この構造検査の対象外。
+
+- `binary_bytes` 以外の 305 項目は実測値を使う。
+- `binary_bytes` は `ubuntu-latest`（GCC 13）で測った Wave 2 のサイズを基準にする。
+  各入力で GCC 15 による初回実測の増分（3,008〜23,488 B）を加え、増加した
+  入力に限りさらに 4 KiB の余裕を設けた。今回は全 21 件が該当する。
+  例えば `regression/json` の予算は 1,114,024 + 23,488 + 4,096 = 1,141,608 B。
+  これは CI 用の予算値で、ABI v4 の GCC 13 実測値は未確認。検査時は従来の
+  許容幅を適用する。
 
 - `native/value_adt` の論理確保は 201,946 回から 75,883 回、CoW は
   4,085,824 B から 2,723,904 B に減った。列の構築時に取り込む payload も
@@ -206,55 +218,87 @@ Core と auto の計 42 経路がすべて Stage 2 の Core を通り、出力�
 - `native/direct_calls/presence` の retain と release はそれぞれ 3 回増えた。
   タグだけを使う呼出しでは配列構築の固定費と反復中の費用を分け、Some の
   読み出しが 63 回増えても retain の増分が 63 回以下であることを検査する。
-- `regression/json` は論理確保、参照操作、命令数と同期が増えた。
-  アロケータへの要求は 116,067 回から 112,071 回、要求量は
-  14,837,573 B から 13,615,669 B に減った。`regression/text` の要求量は
-  128,016 B 増えた。実行ファイルは全 21 件で大きくなった。
+- `regression/text` の要求量は 128,016 B 増えた。
 
-引き上げた全項目を以下に示す。単位は `*_bytes` が B、その他は回数。
+### JSON の確保と参照操作
 
-| 入力 | 指標 | Wave 2 | 統合後 |
+`regression/json` は 2,000 件の生成、符号化、復号、集計を通じて、論理確保が
+4,001 回（+5.17%）、retain が 18,002 回（+7.73%）、release が 22,003 回
+（+7.09%）増えた。1 件あたり約 2、9、11 回の増加に相当する。一方、
+アロケータへの要求は 116,067 回から 112,071 回、要求量は 14,837,573 B から
+13,615,669 B に減った。
+
+原因を切り分けるため、統合版 `e0ba396c` の同一の `program.o` に対して、
+C ランタイムの `element_desc` で文字列だけを Slot 格納に戻した。出力は同じで、
+通常の v4 より論理確保が 4,001 回、retain が 20,000 回、release が 24,001 回
+減った。レコードだけ、または Option だけを戻してもこの 3 指標は変わらなかった。
+
+通常の v4 では、空の Slot 列への最初の書き込みで、元のバッファを再利用できる
+場合にも `write_compact` が文字列用バッファを 4,001 回確保した。
+また、Slot なら所有権を移せる書き込みでも、`write_element` が `pin_row`
+で参照を保持し、その後に元の Slot を解放する。この差は v4 内での比較であり、
+Wave 2 と比べた参照操作の純増には他の変更による各 1,998 回の減少も含まれる。
+
+### 予算を引き上げた全項目
+
+単位は `*_bytes` が B、その他は回数。サイズ欄は上記の CI 用予算を示す。
+
+| 入力 | 指標 | Wave 2 | ABI v4 予算 |
 | --- | --- | ---: | ---: |
-| `native/baseline/adt` | `binary_bytes` | 564,864 | 567,872 |
+| `native/baseline/adt` | `binary_bytes` | 589,344 | 596,448 |
 | `native/baseline/arrays` | `requested_bytes` | 296,024 | 296,072 |
-| `native/baseline/arrays` | `binary_bytes` | 564,824 | 567,840 |
-| `native/baseline/parallel` | `binary_bytes` | 582,304 | 589,440 |
-| `native/baseline/slots` | `binary_bytes` | 564,864 | 567,872 |
-| `native/direct_calls/options` | `binary_bytes` | 569,024 | 576,136 |
+| `native/baseline/arrays` | `binary_bytes` | 589,312 | 596,424 |
+| `native/baseline/parallel` | `binary_bytes` | 627,416 | 638,648 |
+| `native/baseline/slots` | `binary_bytes` | 597,536 | 604,640 |
+| `native/direct_calls/options` | `binary_bytes` | 597,608 | 608,816 |
 | `native/direct_calls/presence` | `retain_count` | 3,000,003 | 3,000,006 |
 | `native/direct_calls/presence` | `release_count` | 3,000,007 | 3,000,010 |
 | `native/direct_calls/presence` | `requested_bytes` | 262,912 | 262,944 |
-| `native/direct_calls/presence` | `binary_bytes` | 564,896 | 567,904 |
+| `native/direct_calls/presence` | `binary_bytes` | 597,576 | 604,680 |
 | `native/direct_calls/scalars` | `requested_bytes` | 262,632 | 262,648 |
-| `native/direct_calls/scalars` | `binary_bytes` | 560,768 | 563,776 |
-| `native/fixed_adt/trees` | `binary_bytes` | 569,024 | 572,040 |
-| `native/reuse/ast` | `binary_bytes` | 577,216 | 580,232 |
-| `native/reuse/red_black` | `binary_bytes` | 585,448 | 588,456 |
-| `native/reuse/tree_shared` | `binary_bytes` | 564,928 | 567,944 |
-| `native/reuse/tree_unique` | `binary_bytes` | 564,928 | 567,944 |
-| `native/sroa/adt` | `binary_bytes` | 560,768 | 563,776 |
-| `native/sroa/codec` | `binary_bytes` | 564,864 | 567,872 |
+| `native/direct_calls/scalars` | `binary_bytes` | 589,344 | 596,448 |
+| `native/fixed_adt/trees` | `binary_bytes` | 597,608 | 604,720 |
+| `native/reuse/ast` | `binary_bytes` | 601,704 | 608,816 |
+| `native/reuse/red_black` | `binary_bytes` | 614,032 | 621,136 |
+| `native/reuse/tree_shared` | `binary_bytes` | 597,608 | 604,720 |
+| `native/reuse/tree_unique` | `binary_bytes` | 597,608 | 604,720 |
+| `native/sroa/adt` | `binary_bytes` | 589,344 | 596,448 |
+| `native/sroa/codec` | `binary_bytes` | 589,344 | 596,448 |
 | `native/value_adt` | `copy_bytes` | 4,086,016 | 8,897,536 |
-| `native/value_adt` | `binary_bytes` | 610,088 | 621,296 |
-| `native/value_text` | `binary_bytes` | 635,208 | 642,312 |
-| `regression/containers` | `binary_bytes` | 656,120 | 663,224 |
+| `native/value_adt` | `binary_bytes` | 638,672 | 653,976 |
+| `native/value_text` | `binary_bytes` | 667,880 | 679,080 |
+| `regression/containers` | `binary_bytes` | 680,600 | 691,800 |
 | `regression/iterators` | `requested_bytes` | 26,249,584 | 26,249,616 |
-| `regression/iterators` | `binary_bytes` | 602,008 | 605,016 |
+| `regression/iterators` | `binary_bytes` | 626,488 | 633,592 |
 | `regression/json` | `alloc_count` | 77,342 | 81,343 |
 | `regression/json` | `retain_count` | 233,017 | 251,019 |
 | `regression/json` | `release_count` | 310,359 | 332,362 |
 | `regression/json` | `opcode_count` | 324,694 | 326,693 |
 | `regression/json` | `sync_count` | 104,355 | 106,354 |
-| `regression/json` | `binary_bytes` | 1,089,536 | 1,113,024 |
+| `regression/json` | `binary_bytes` | 1,114,024 | 1,141,608 |
 | `regression/text` | `requested_bytes` | 7,669,052 | 7,797,068 |
-| `regression/text` | `binary_bytes` | 577,184 | 584,288 |
+| `regression/text` | `binary_bytes` | 605,768 | 616,968 |
 | `simd/dot_scalar` | `requested_bytes` | 520,808 | 520,872 |
-| `simd/dot_scalar` | `binary_bytes` | 573,088 | 576,096 |
+| `simd/dot_scalar` | `binary_bytes` | 597,576 | 604,680 |
 
-### Stage 2 のサイズ
+### Stage 2 のサイズと自己ビルド
 
-構造予算の計測に使用した Linux の Stage 2 は Core 6,566 インスタンス
-（上限 8,192）。実行ファイルは Wave 2 の 72,066,936 B から 76,172,528 B に
-増えた（+4,105,592 B、+5.69691488%）。[ADR 0353](0353-abi-v4-evaluation.md)
-の Stage 2 サイズ目標（+1% 以内）は未達。上の個別プログラムの構造予算更新で
-この目標は変更しない。
+Wave 2（`fca49053f`）の Linux Stage 2 は 72,066,936 B、SHA-256 は
+`d2694b7122fdb35fe4505ef2d0bfe52d1c308f0305ed8d5996a15b27bbb5cc78`。
+初回統合版（`e0ba396c`）は Core 6,566 インスタンス（上限 8,192）、
+76,172,528 B（+4,105,592 B、+5.69691488%）で、
+[ADR 0353](0353-abi-v4-evaluation.md) のサイズ目標（+1% 以内）は未達。
+個別プログラムの構造予算更新でこの目標は変更しない。
+
+同じ初回統合版で、次の 2 種類の処理を Linux の release 版で各 1 回測定した。
+ピーク RSS は `wait4` の値を B に換算した。
+
+| 処理 | 経過時間 | ピーク RSS |
+| --- | ---: | ---: |
+| Stage 2 の `check compiler/main.shiki`（空のキャッシュ） | 103.207 s | 3,109,711,872 B |
+| Stage 2 から Stage 3 の生成（リンクとツールチェーン検査を含む） | 449.186 s | 3,573,129,216 B |
+
+ADR 0353 の時間・ピーク RSS の判定対象は前者。両測定とも他の検証と並行した
+単発の参考値であり、Wave 2 の同条件での測定値がないため、+2% 以内かは未判定。
+再統合後の生成時間とピーク RSS はブートストラップ報告の
+`measurements` の `stage2_to_stage3` に記録する。
