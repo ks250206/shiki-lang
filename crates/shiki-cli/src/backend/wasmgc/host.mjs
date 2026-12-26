@@ -543,6 +543,7 @@ export function createHost(options = {}) {
       timerModule = timers.length > 0;
       promisingMain = jspi && timers.some(i => i.name === "wait_nested")
         ? WebAssembly.promising(boundExports.main) : null;
+      setStackBudget(instance, options.stackSize, promisingMain !== null);
     },
     async main() {
       if (running) throw new WasmGcHostError("SHK-B002", "main is already running");
@@ -568,6 +569,9 @@ export function createHost(options = {}) {
 // Host callbacks run on the same stack, so leave them 128 KiB. The guest
 // takes 32 KiB more for the cleanups that run after a trap.
 const STACK_RESERVE = (128 + 32) * 1024;
+// WebAssembly.promising runs the entire entry on a separate stack, even
+// before its first wait. Leave headroom below V8's 984 KiB default (ADR 0432).
+const JSPI_STACK_LIMIT = 768 * 1024;
 const PROBE_LIMIT = 4 * 1024 * 1024;
 const PROBE_ARGS = new Array(256).fill(0);
 const PROBE_FRAME = PROBE_ARGS.length * 8;
@@ -590,20 +594,22 @@ function freeStack() {
 
 // The module traps with SHK-R005 before its frames exceed this budget
 // (ADR 0269). `stackSize` is the stack limit in bytes of the calling thread.
-function setStackBudget(instance, stackSize) {
+function setStackBudget(instance, stackSize, usesJSPI) {
   const budget = instance.exports.__shiki_stack;
   if (!(budget instanceof WebAssembly.Global)) return;
   const size = stackSize ?? freeStack();
   if (!Number.isSafeInteger(size) || size <= 0) {
     throw new WasmGcHostError("SHK-B002", "stackSize must be a positive number of bytes");
   }
-  budget.value = Math.min(Math.max(size - STACK_RESERVE, 0), 0x3fffffff);
+  const available = usesJSPI ? Math.min(size, JSPI_STACK_LIMIT) : size;
+  budget.value = Math.min(Math.max(available - STACK_RESERVE, 0), 0x3fffffff);
 }
 
 /** Instantiate a Shiki WasmGC `.wasm` binary with capability enforcement and
  * automatic `wasm:js-string` built-in detection / fallback. Pass `stackSize`
  * in bytes when the thread has more stack than the default, for example with
- * `node --stack-size` or `resourceLimits.stackSizeMb`. For async programs
+ * `node --stack-size` or `resourceLimits.stackSizeMb`. JSPI entries cap
+ * this estimate at 768 KiB before the 160 KiB reserve. For async programs
  * grant `permissions.async`, plus `permissions.clock` for reads, and call
  * `await loaded.host.main()`. An optional AbortSignal cancels a timer. */
 export async function instantiate(source, options = {}) {
@@ -682,7 +688,6 @@ export async function instantiate(source, options = {}) {
     throw new WasmGcHostError("SHK-B002", "failed to instantiate WasmGC module: " + e.message, e);
   }
   host.bind(module, instance);
-  setStackBudget(instance, options.stackSize);
   return {
     module,
     instance,

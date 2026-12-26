@@ -102,8 +102,16 @@ assert.match(failure.trap[0][5], /permission denied: Clock.now_millis/);
 // A lifted closure and a function value wait on live stacks. The guest
 // checks elapsed time on both sides of joins with different deadlines.
 assert.ok(WebAssembly.Module.imports(nested).some(i => i.name === "wait_nested"));
+// Only a promising entry runs on the smaller secondary stack.
+const workerStack = 255 * 1024 * 1024;
+const budget = async (source, stackSize) =>
+  (await instantiate(source, { permissions, stackSize })).instance.exports.__shiki_stack.value;
+assert.equal(await budget(module, workerStack), workerStack - 160 * 1024);
 const suspending = WebAssembly.Suspending;
 if (suspending && WebAssembly.promising) {
+  assert.equal(await budget(nested, workerStack), 608 * 1024);
+  assert.equal(await budget(nested, 512 * 1024), 352 * 1024);
+  await assert.rejects(budget(nested, Infinity), { code: "SHK-B002" });
   const task = await instantiate(nested, { permissions, stdout: s => lines.push(s) });
   const done = task.host.main();
   assert.equal(live.size, 1);
@@ -121,6 +129,7 @@ if (suspending && WebAssembly.promising) {
 }
 try {
   WebAssembly.Suspending = undefined;
+  assert.equal(await budget(nested, workerStack), workerStack - 160 * 1024);
   await assert.rejects(run(nested, { permissions }), { code: "SHK-B002" });
   assert.ok((await run(module, { permissions })).ok);
 } finally {

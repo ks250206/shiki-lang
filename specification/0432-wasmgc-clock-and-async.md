@@ -139,6 +139,16 @@ Only a root timer yield unwinds the generated driver. Re-entry reconstructs
 it before polling the saved task. JSPI preserves the live frames and budget
 for a nested wait.
 
+When the module imports `shiki:async.wait_nested` and JSPI is available,
+`WebAssembly.promising(main)` uses a secondary stack from entry, even on
+paths that never sleep. A larger worker stack does not enlarge that stack.
+V8 defaults to 984 KiB on Node.js 26.15.1. The host caps the caller's
+`stackSize` or the measured estimate at 768 KiB to leave headroom for
+engine variation. After reserving 128 KiB for host callbacks and 32 KiB
+for guest cleanup, `__shiki_stack` allows at most 608 KiB for guest frames.
+A smaller estimate still wins. Ordinary entries, including those with only
+root timer waits, keep their thread stack budget.
+
 WASI counts in-module using the word at memory offset 24. WasmGC already
 uses globals for the stack byte budget. Moving only the count into another
 global would leave the per-call site traffic and introduce a second value to
@@ -182,9 +192,9 @@ An additional CLBG pidigits build at N = 10,000 succeeded, but execution
 exceeded the 600-second limit. At N = 1,000 all digits matched Python.
 The full-size pidigits result remains unverified.
 
-All 91 targeted tests passed. These comprised 44 WasmGC tests, 17
-self-hosted async tests, five self-hosted web tests, 18 policy CLI tests,
-four browser interop tests, direct Preview 1,
+The first review run passed all 91 targeted tests. These comprised 44
+WasmGC tests, 17 self-hosted async tests, five self-hosted web tests,
+18 policy CLI tests, four browser interop tests, direct Preview 1,
 Preview 2 policy enforcement and interpreter parity for recursion traps.
 The async cases cover denied and malformed policies, unawaited reads,
 nested waits, repeat entry, cancellation, and cleanup following
@@ -212,3 +222,20 @@ covers this targeted revalidation. A full matrix rerun belongs to integration.
 The route, size and output gate passed for all seven cases on three
 targets. It verified 19 modules or components and the two expected HTTP
 refusals. The matrix report check and all 109 matrix harness tests passed.
+
+### JSPI stack regression
+
+With a 256 MiB worker and a declared stack of 255 MiB, Node.js 26.15.1
+previously raised a raw `RangeError` before guest cleanup. Both small
+frames and frames with 20 live `i64` locals reproduced this before a
+nested sleep and after resumption. With the cap, all four cases reported
+`SHK-R005` and ran the pending `defer` exactly once. Finite recursion
+with input 256 returned 257 and 6401 respectively. The host tests also
+verified a 352 KiB guest budget for a 512 KiB caller stack and the
+unchanged budget for ordinary entries.
+
+The follow-up run reused Stage 2 and passed 72 tests. These covered
+44 WasmGC cases, 18 self-hosted async cases, five self-hosted web cases,
+four browser interop cases and recursion trap parity with the interpreter.
+The four JSPI overflow cases also passed with V8's baseline compiler
+alone and with the baseline compiler disabled.
