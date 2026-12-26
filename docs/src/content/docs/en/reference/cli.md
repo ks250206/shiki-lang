@@ -26,6 +26,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
 | `shiki lint [PATH] [--fix]` | Stage 2 static lint checks (`SHK-W001`–`W011`, including Phase 17 syntax, `// shiki-allow`, `[lint]` severity) and safe auto-fixes (`--fix` refuses non-exact/synthetic/transformed spans instead of corrupting source) |
 | `shiki doc [PATH] [--format json]` | Stage 2 query-backed Markdown/JSON API documentation (`pub` items, traits, effects, `invariant`/`requires`/`ensures` contracts, re-exports & associated constants) |
+| `shiki show NAME [--impls] [--json]` | Look up a type, function, method or trait and its implementations |
 | `shiki repl` / `shiki lsp` / `shiki mcp` | Interactive REPL, Language Server, and Model Context Protocol server |
 | `shiki notebook FILE [serve \| --html \| --ipynb]` | Reactive notebook execution & export |
 | `shiki prove FILE` / `shiki kernel FILE` / `shiki model JSON` | SMT verification (Z3/cvc5), equality proof kernel, finite-state model checker |
@@ -41,6 +42,35 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki policy explain [PATH] [--json\|--format json]` | Non-executing static inspection of required capabilities, call sites, and dependency effects (reports non-literal targets explicitly as `unknown`) |
 | `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasi\|wasm\|wasip2] [--json\|--format json]` | Validate a policy file before execution using target-specific validators (Native / WASI / Interpreter), reporting missing capabilities, target rejections, `unknown` targets, and unused grants |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
+
+## Look up a declaration with `shiki show`
+
+```sh
+shiki show std.linalg.solve
+shiki show std.linalg.Matrix.transpose
+shiki show Array.map
+shiki show dep.api.Widget
+shiki show MyType.method
+shiki show MyType --impls
+shiki show MyTrait --impls --json
+```
+
+The distributed CLI checks the sources through Stage 2 without running `main` or tests. From a package, use a short name, a module path under `src/`, or a direct dependency alias. For example, `dep.Item` names a declaration exported by the dependency's `lib` module. Package lookup is read-only and uses locally available dependencies. Use `std.module.Item` to search a bundled module from any directory. `Array.map` is a lookup shortcut for `Iterator.map`. Write `xs.iter().map(f)` and append `.collect()` to get an array.
+
+The default text includes the declaration, its location and documentation. `--impls` lists checked implementation declarations for a type or trait in the analyzed graph. A private item is inaccessible. A `pub(pkg)` item is visible within the current package. When several declarations match, retry with a qualified name from the diagnostic.
+
+### JSON schema version 1
+
+`--json` writes one object to stdout. Every response has `schemaVersion: 1`, `query` (the supplied name) and `ok` (boolean).
+
+| Field on success (exit 0) | Meaning |
+| --- | --- |
+| `symbol` | `name`, `qualifiedName`, `kind`, `visibility` (`public` or `package`), `module`, `package` (dependency alias for dependencies), `signature`, `documentation` and `location` |
+| `symbol.location` | `path`, half-open UTF-8 byte offsets `start` and `end`, one-based `line` and Unicode character `column`. Built-ins have a null location. |
+| Signature fields in `symbol` | `typeParameters`, `bounds`, `effects`, `requires` and `ensures` are string arrays. `parameters` contains objects with `name` and `type`. Unnamed built-in arguments have empty names. `returnType`, `receiver` (built-in receiver pattern) and `effectRow` (open row variable) are nullable strings. |
+| `impls` | Empty unless requested. Each entry has `target`, `trait`, `signature`, `typeParameters`, `bounds`, `package`, `module`, `location` and `origin` (`handwritten`, `builtin-derive` or `external-derive`). A derive points to its application. The qualified trait identifies the template's owner. |
+
+On failure, `ok` is false and `error` contains `code`, `message` and a sorted `candidates` array of qualified names (empty unless ambiguous). Lookup errors such as `private`, `unresolved`, `ambiguous`, `invalidTarget` and analysis failures exit 1. Invalid arguments exit 2.
 
 ## Function benchmarks and Stage 1 tools
 

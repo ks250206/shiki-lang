@@ -39,6 +39,8 @@ mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
 mod rewrite;
+#[cfg(not(target_family = "wasm"))]
+mod show;
 mod stage2_detect;
 #[cfg(not(target_family = "wasm"))]
 use shiki_compiler::stage2_query;
@@ -378,6 +380,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
        shiki doc [file.shiki|directory|std.module] [--format json]
+       shiki show NAME [--impls] [--json]
        shiki bench [file.shiki|directory|--suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
                    [--target cpu|gpu|interpreter|jit|native|wasm|wasip2|wasm-gc|js] (comma-separated targets allowed)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
@@ -644,6 +647,10 @@ fn command() -> ExitCode {
         shiki_compiler::compiler_host::set_stage0_forced(frontend::primary() == "stage0");
         frontend::normalize(&mut argv);
         shiki_compiler::incremental::options(&mut argv);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if argv.first().is_some_and(|cmd| cmd == "show") {
+        return show::command(&argv[1..]);
     }
     #[cfg(not(target_family = "wasm"))]
     if let Some(code) = reject_unsupported_workspace_flags(&argv) {
@@ -2577,6 +2584,7 @@ const COMMANDS: &[&str] = &[
     "science",
     "lint",
     "doc",
+    "show",
     "bench",
     "debug",
     "fuzz",
@@ -2609,6 +2617,7 @@ const COMMANDS: &[&str] = &[
 ];
 const OPTIONS: &[&str] = &[
     "--stdin",
+    "--impls",
     "--locked",
     "--offline",
     "--registry",

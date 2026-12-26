@@ -34,6 +34,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |
 | `shiki lint file.shiki` / `--fix` | [Stage 2 の意味解析による lint 検査（`SHK-W001`〜`W011`、Phase 17 構文対応）と安全な自動修正](../../guide/development/)。マクロ展開や変換済みスパンは破損防止のため `--fix` を安全に拒否。ディレクトリではすべてのモジュールを検査 |
 | `shiki doc file.shiki` | Stage 2 問い合わせ API により `pub` な関数・型・トレイト・エフェクト・定数・再公開と契約（`requires` / `ensures` / `invariant`）を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
+| `shiki show NAME [--impls] [--json]` | 型・関数・メソッド・トレイトの宣言や実装元を表示 |
 | `shiki bench file.shiki --iterations 30` | `@bench` 関数ごとに平均・中央値・p95・秒間実行回数を計測。Rust 版では `@bench` がなければ main の実行時間を計測 |
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 5 例を計測](../../guide/profile/) |
 | `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |
@@ -94,6 +95,35 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki help COMMAND` / `shiki COMMAND --help` | そのコマンドの書式だけを表示（`-h` も同じ。`shiki run file.shiki -- --help` の `--` より後はプログラムの引数） |
 
 `run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
+
+## `shiki show` で宣言を調べる
+
+```sh
+shiki show std.linalg.solve
+shiki show std.linalg.Matrix.transpose
+shiki show Array.map
+shiki show dep.api.Widget
+shiki show MyType.method
+shiki show MyType --impls
+shiki show MyTrait --impls --json
+```
+
+配布版 CLI は Stage 2 でソースを型検査し、対象の `main` やテストは実行しません。パッケージ内では短い名前、`src/` 以下のモジュール名、直接依存するパッケージの別名を使えます。例えば `dep.Item` は依存先の `lib` モジュールが公開する項目です。手元の依存関係を読み取り専用で参照します。標準ライブラリの `std.module.Item` はどのディレクトリからでも指定できます。`Array.map` は `Iterator.map` を検索するための略記です。コードでは `xs.iter().map(f)` と書き、配列を得るには `.collect()` を付けます。
+
+通常は宣言、位置、ドキュメントをテキストで表示します。`--impls` を付けると、解析したモジュール群にある型またはトレイトの実装宣言を一覧できます。非公開の項目にはアクセスできません。`pub(pkg)` は現在のパッケージ内で参照できます。複数の候補がある場合は診断に示された修飾名で再検索してください。
+
+### JSON スキーマ バージョン 1
+
+`--json` は標準出力にオブジェクトを 1 個出力します。共通のフィールドは `schemaVersion: 1`、`query`（指定名）、`ok`（真偽値）です。
+
+| 成功時（終了コード 0）のフィールド | 意味 |
+| --- | --- |
+| `symbol` | `name`、`qualifiedName`、`kind`、`visibility`（`public` または `package`）、`module`、`package`（依存先の場合は別名）、`signature`、`documentation`、`location` |
+| `symbol.location` | `path`、UTF-8 バイト単位の半開区間 `start`・`end`、1 始まりの行 `line` と Unicode 文字単位の列 `column`。組み込み項目の位置は null です。 |
+| `symbol` のシグネチャ情報 | `typeParameters`、`bounds`、`effects`、`requires`、`ensures` は文字列配列。`parameters` は `name` と `type` の組の配列で、無名の組み込み引数の名前は空文字列です。`returnType`、`receiver`（組み込みのレシーバーパターン）、`effectRow`（開いたエフェクト行の変数）は文字列または null です。 |
+| `impls` | `--impls` 省略時は空配列。各要素は `target`、`trait`、`signature`、`typeParameters`、`bounds`、`package`、`module`、`location`、`origin` を持ちます。`origin` は手書きの `handwritten`、組み込み導出の `builtin-derive`、外部導出の `external-derive` のいずれかです。導出時の位置は適用箇所を指し、トレイトの修飾名からテンプレートの定義元が分かります。 |
+
+失敗時は `ok` が false になり、`error` に `code`、`message`、修飾名をソートした配列 `candidates`（曖昧な場合以外は空）が入ります。`private`、`unresolved`、`ambiguous`、`invalidTarget` や解析の失敗は終了コード 1、引数の誤りは 2 です。
 
 ## 関数の計測と Stage 1 の開発ツール
 
