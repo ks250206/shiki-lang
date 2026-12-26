@@ -246,56 +246,77 @@ static int seq_tree(Frame *f, const Site *s, Slot root, size_t field) {
   return 1;
 }
 
+static const char *seq_layout(Slot v) {
+  if (v.kind == BYTE_ARRAY) return int_lanes;
+  return pair_storage(v) ? complex_lanes : simd_layout(v);
+}
+
+/* Append to an initialized prefix. Only the new children contribute to
+   this scan, even when the prefix contains deeply nested values. */
+static void seq_append(Frame *f, Header *h, size_t at, Slot src) {
+  size_t n = src.u.len;
+  if (!n) return;
+  if (h->stride == sizeof(Slot)) {
+    for (size_t i = 0; i < n; ++i) {
+      Slot child = retain(f, logical_field(src, i));
+      h->fields[at + i] = child;
+      U d = depth(child) + 1;
+      if (d > h->depth) h->depth = d;
+    }
+    h->len = at + n;
+  } else if (src.kind == BYTE_ARRAY) {
+    const unsigned char *bytes = src.ptr;
+    for (size_t i = 0; i < n; ++i) write_integer(h, at + i, bytes[i]);
+  } else {
+    simd_put(f->counts, h, at, src, 0, n);
+    return;
+  }
+  if (f->counts) f->counts->copy_bytes += n * h->stride;
+}
+
 /* Packed sources already prove the fits_narrow round trip. Different F64
-   widths widen once. All other mixed layouts go through logical Slots,
+   widths widen once. Other mixed layouts go through logical Slots,
    including AD values whose inner word identifies a tape entry. */
 static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
   if ((a.kind != ARRAY && a.kind != BYTE_ARRAY) ||
       (b.kind != ARRAY && b.kind != BYTE_ARRAY)) return 0;
-  if (!a.u.len || !b.u.len) {
+  if (!b.u.len || (!a.u.len && b.kind != BYTE_ARRAY)) {
     f->slots[s->dst] = retain(f, b.u.len ? b : a);
     return 1;
   }
   if (b.u.len > SIZE_MAX - a.u.len) return -1;
   size_t n = a.u.len + b.u.len;
-  const char *d = simd_layout(a), *other = simd_layout(b);
+  const char *other = seq_layout(b), *d = a.u.len ? seq_layout(a) : other;
   if (d != other)
     d = (d == narrow_lanes && other == wide_lanes) ||
         (d == wide_lanes && other == narrow_lanes) ? wide_lanes : NULL;
-  if (d) {
-    size_t width = d == wide_lanes ? sizeof(double) : lane_width(a);
-    Header *h = a.owner;
-    /* Aliases (including borrowed views) must survive any realloc. */
-    if (h != b.owner && !a.borrowed && unique(h) && h->layout == PAYLOAD_SEPARATE &&
-        h->descriptor == d && a.ptr == h->fields) {
-      if (n > h->capacity) {
-        size_t cap = n + n / 2;
-        if (cap < n || cap > SIZE_MAX / width) return -1;
-        void *next = rt_realloc(f->counts, h->fields, cap * width);
-        if (!next) return -1;
-        if (f->counts) f->counts->payload_bytes += (cap - h->capacity) * width;
-        h->fields = next;
-        h->capacity = cap;
-      }
-      (void)take(&f->slots[s->ids[0]]);
-    } else {
-      h = simd_packed(f, n, width, d);
-      if (!h) return -1;
-      if (!unique(a.owner)) cow(f->counts, a.u.len * width);
-      simd_put(f->counts, h, 0, a, 0, a.u.len);
+  size_t width = !d ? sizeof(Slot) : d == int_lanes ? sizeof(int64_t) :
+                 d == wide_lanes ? sizeof(double) : lane_width(a);
+  Header *h = a.owner;
+  /* As for push, a Slot view must cover every owned child. Never invalidate
+     a borrowed source or a self-extension by reallocating its owner. */
+  if (a.kind == ARRAY && h && h != b.owner && !a.borrowed && unique(h) &&
+      h->layout == PAYLOAD_SEPARATE && a.ptr == h->fields && h->stride == width &&
+      (d ? h->descriptor == d : !text_options(a) && a.u.len == h->len)) {
+    if (n > h->capacity) {
+      size_t cap = n + n / 2;
+      if (cap < n || cap > SIZE_MAX / width) return -1;
+      void *next = rt_realloc(f->counts, h->fields, cap * width);
+      if (!next) return -1;
+      if (f->counts) f->counts->payload_bytes += (cap - h->capacity) * width;
+      h->fields = next;
+      h->capacity = cap;
     }
-    simd_put(f->counts, h, a.u.len, b, 0, b.u.len);
-    simd_array(f, s, h, n);
+    (void)take(&f->slots[s->ids[0]]);
   } else {
-    Header *h = simd_new(f, n);
+    h = d ? simd_packed(f, n, width, d) : simd_new(f, n);
     if (!h) return -1;
-    if (f->counts) f->counts->copy_bytes += n * sizeof(Slot);
-    if (a.owner && !unique(a.owner)) cow(f->counts, a.u.len * sizeof(Slot));
-    for (size_t i = 0; i < a.u.len; ++i) h->fields[i] = retain(f, logical_field(a, i));
-    for (size_t i = 0; i < b.u.len; ++i) h->fields[a.u.len + i] = retain(f, logical_field(b, i));
-    /* Both inputs are valid arrays. Recompute the maximum for their views. */
-    simd_result(f, s, h);
+    if (d == complex_lanes) h->depth = 2;
+    if (a.owner && !unique(a.owner)) cow(f->counts, a.u.len * width);
+    seq_append(f, h, 0, a);
   }
+  seq_append(f, h, a.u.len, b);
+  simd_array(f, s, h, n);
   return 1;
 }
 
@@ -339,6 +360,10 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   size_t n;
   int ok = 0;
   if (op == SEQ_PARSE_F64 && a.kind == TEXT) {
+#ifdef SHIKI_COMPILER_NUMBERS
+    // The bootstrap host owns numeric conversions. Use its portable hooks.
+    return SIMD_FALLBACK;
+#else
     double v;
     int some = parse_f64(f->counts, a.ptr, a.u.len, &v) && isfinite(v);
     f->slots[s->dst] = some
@@ -346,6 +371,7 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
                .u.payload = (int64_t)fmBits(v)}
       : (Slot){.kind = TAG, .ptr = "None"};
     return 0;
+#endif
   }
   if (op == SEQ_CONCAT || op == SEQ_JOIN) {
     if (s->n != 2) return SIMD_FALLBACK;
