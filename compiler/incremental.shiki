@@ -416,14 +416,45 @@ fn unpack(file: Int, data: String, d: Declarations) -> Option[Tables] {
 }
 
 pub async fn prepare(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[(infer.Checked, check.Adapted), resolve.Problem] effects { Async, Process } {
-  let c = await checked(sources, parsed, scope)?
-  check.finish(check.unchanged(sources), c)
+  await prepare_reported(sources, parsed, scope, false)
 }
 
-pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String) -> Result[infer.Checked, resolve.Problem] effects { Async, Process } {
+// Only a reporting driver sends these events. The host owns the monotonic
+// clock and the counters, including reads that fail before decoding.
+pub async fn phase(name: String) -> Unit effects { Async, Process } {
+  let _ = await request(["report", "phase", name])
+}
+
+pub async fn skipped(stage: String, reason: String, count: Int) -> Unit effects { Async, Process } {
+  let _ = await request(["report", "skip", stage, reason, count.to_string()])
+}
+
+pub async fn invalid(stage: String, reason: String) -> Unit effects { Async, Process } {
+  let _ = await request(["report", "invalid", stage, reason])
+}
+
+pub async fn prepare_reported(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String, report: Bool) -> Result[(infer.Checked, check.Adapted), resolve.Problem] effects { Async, Process } {
+  let c = await checked(sources, parsed, scope, report)?
+  if report { await phase("typecheck") }
+  let result = check.finish(check.unchanged(sources), c)
+  if report { await phase("") }
+  result
+}
+
+async fn full(g: resolve.Globals, report: Bool, reason: String, queried: Int) -> Result[infer.Checked, resolve.Problem] effects { Async, Process } {
+  if report {
+    let _ = await request(["report", "full", reason, (g.modules.len() - queried).to_string()])
+  }
+  infer.check(g)
+}
+
+async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String, report: Bool) -> Result[infer.Checked, resolve.Problem] effects { Async, Process } {
+  if report { await phase("resolve") }
   let g = resolve.globals(resolve.load_with(sources, parsed)?)?
-  if scope == "" || sources.len() != g.modules.len() || no_alloc.has_any(g) || local_check.has_any(g) {
-    return infer.check(g)
+  if report { await phase("") }
+  let fallback = if scope == "" { "disabled" } else if scope == "prelude_retry" { "prelude_retry" } else if sources.len() != g.modules.len() { "module_count" } else if no_alloc.has_any(g) { "no_alloc" } else if local_check.has_any(g) { "local" } else { "" }
+  if fallback != "" {
+    return await full(g, report, fallback, 0)
   }
   // Global impl and method search can see modules outside the immediate
   // imports. Hash the ordered interface closure, including module identities.
@@ -431,11 +462,11 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
   for m in g.modules {
     let (name, source) = sources[m.file]
     if name.split("\0")[0] != m.path {
-      return infer.check(g)
+      return await full(g, report, "module_path", 0)
     }
     let digest = await interface(m, source)
     if digest == "" {
-      return infer.check(g)
+      return await full(g, report, "interface_key", 0)
     }
     parts = parts.push(name).push(digest)
     // Also fingerprint the resolved public surface. A local alias can depend
@@ -453,7 +484,7 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
   }
   let context = await request(parts)
   if context == "" {
-    return infer.check(g)
+    return await full(g, report, "context_key", 0)
   }
   let mut keys: Array[String] = []
   let mut saved: Array[String] = []
@@ -461,23 +492,28 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
   for m in g.modules {
     let key = await request(["key", "tables", CACHE_SCHEMA_VERSION, context, m.path, sources[m.file].1])
     if key == "" {
-      return infer.check(g)
+      return await full(g, report, "module_key", keys.len())
     }
     let data = await read("module " + m.path, key)
-    if data.starts_with(TABLE_HEADER + "\0") { hits = hits.insert(m.file) }
+    if data.starts_with(TABLE_HEADER + "\0") { hits = hits.insert(m.file) } else if report && data != "" {
+      await invalid("module", "schema")
+    }
     keys = keys.push(key)
     saved = saved.push(data)
   }
+  if report { await phase("typecheck") }
   let (fresh, _) = infer.check_missing(g, false, hits)?
+  if report { await phase("") }
   // These plans carry source spans, argument expressions and coercions
   // beyond the defs/types payload. Recompute only their owning modules.
-  let mut plans: Set[Int] = Set.new()
-  for call in fresh.calls { plans = plans.insert(call.site.file) }
-  for (_, value) in fresh.coercions.iter() { plans = plans.insert(value.0.file) }
-  for (key, _) in fresh.pattern_types.iter() { plans = plans.insert(key >> 49) }
-  for (key, _) in fresh.associated.iter() { plans = plans.insert(key >> 49) }
-  for (key, _) in fresh.instances.iter() { plans = plans.insert(key >> 49) }
-  for file in fresh.reread { plans = plans.insert(file) }
+  // One reason per skipped module. Insert the highest priority last.
+  let mut plans: Map[Int, String] = Map.new()
+  for file in fresh.reread { plans = plans.insert(file, "reread") }
+  for (key, _) in fresh.instances.iter() { plans = plans.insert(key >> 49, "instances") }
+  for (key, _) in fresh.associated.iter() { plans = plans.insert(key >> 49, "associated_types") }
+  for (key, _) in fresh.pattern_types.iter() { plans = plans.insert(key >> 49, "pattern_types") }
+  for (_, value) in fresh.coercions.iter() { plans = plans.insert(value.0.file, "coercions") }
+  for call in fresh.calls { plans = plans.insert(call.site.file, "call_plans") }
   let d = declarations(g)
   let mut defs: Array[(Loc, Loc)] = []
   let mut types: Array[(Loc, Ty)] = []
@@ -490,13 +526,18 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
   for m in g.modules {
     let i = m.file
     if hits.contains(i) {
+      if report { await phase("restore") }
       let restored = match unpack(i, saved[i], d) {
         Some(t) => t,
-        None => return infer.check(g),
+        None => {
+          if report { await invalid("module", "decode") }
+          return await full(g, report, "decode", keys.len())
+        },
       }
       defs = defs.concat(restored.defs)
       types = types.concat(restored.types)
       selections = selections.concat(restored.selections)
+      if report { await phase("") }
     } else {
       let start_a = a
       let start_b = b
@@ -505,9 +546,15 @@ pub async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.P
       while b < fresh.types.len() && fresh.types[b].0.file == i { b += 1 }
       while c < fresh.selections.len() && fresh.selections[c].0.file == i { c += 1 }
       let table = Tables { defs: fresh.defs[start_a..<a], selections: fresh.selections[start_c..<c], types: fresh.types[start_b..<b] }
-      if !plans.contains(i) {
+      if let Some(reason) = plans.get(i) {
+        if report {
+          let _ = await request(["report", "store_skipped", reason])
+        }
+      } else {
         let data = pack(table, d)
-        if data != "" { await write(keys[i], data) }
+        if data != "" { await write(keys[i], data) } else if report {
+          let _ = await request(["report", "store_skipped", "declaration_reference"])
+        }
       }
       defs = defs.concat(table.defs)
       types = types.concat(table.types)

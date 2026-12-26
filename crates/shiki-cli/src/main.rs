@@ -499,6 +499,8 @@ fn main() -> ExitCode {
     // A build that decided its route but published nothing is written here.
     let command = || {
         let code = command();
+        #[cfg(not(target_family = "wasm"))]
+        shiki_compiler::incremental::report::finish();
         pipeline::route::flush();
         code
     };

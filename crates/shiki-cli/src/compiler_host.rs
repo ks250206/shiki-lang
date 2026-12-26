@@ -959,6 +959,11 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                 .with(|slot| slot.borrow().clone())
                 .unwrap_or_else(|| std::env::args().skip(1).collect());
             crate::incremental::options(&mut args);
+            if matches!(args.first().map(String::as_str), Some("check" | "test"))
+                && crate::incremental::report::enabled()
+            {
+                args.insert(1, "--cache-report".into());
+            }
             args
         }
         "Fs.read_text" if arg(0)? == "\0host-backend" && STAGE2_NO_HANDOFF.get() => {
@@ -1165,6 +1170,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             vec![]
         }
         "Cli.exit" => {
+            crate::incremental::report::finish();
             let code: i32 = arg(0)?.parse().unwrap_or(1);
             if code != 0 && code != 2 {
                 cleanup_stage2_stale_wasm();

@@ -308,6 +308,8 @@ pub(crate) fn invoke(args: Vec<String>) -> Option<ExitCode> {
             } else {
                 cmd.env_remove("SHIKI_STAGE2_REGISTRY");
             }
+            let mut args = args;
+            shiki_compiler::incremental::report::forward(&mut args);
             let status = cmd
                 .args(args)
                 .env_remove("SHIKI_STAGE2_BIN")

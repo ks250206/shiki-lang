@@ -6,6 +6,8 @@ use std::{env, ffi::OsString, fs, io::Write, path::PathBuf, sync::OnceLock};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub mod report;
+
 static DISABLED: AtomicBool = AtomicBool::new(false);
 static CAPTURE: AtomicBool = AtomicBool::new(false);
 
@@ -58,6 +60,7 @@ pub fn options(args: &mut Vec<String>) {
     ) {
         return;
     }
+    let mut report = None;
     let mut i = 1;
     while i < args.len() && args[i] != "--" {
         if args[i] == "--save-temps" {
@@ -68,12 +71,19 @@ pub fn options(args: &mut Vec<String>) {
         if args[i] == "--policy" {
             DISABLED.store(true, Ordering::Relaxed);
         }
-        if args[i] == "--no-cache" {
+        if matches!(args[0].as_str(), "check" | "test")
+            && matches!(args[i].as_str(), "--cache-report" | "--cache-report=json")
+        {
+            report = Some(args.remove(i) == "--cache-report=json");
+        } else if args[i] == "--no-cache" {
             DISABLED.store(true, Ordering::Relaxed);
             args.remove(i);
         } else {
             i += if takes_value(&args[i]) { 2 } else { 1 };
         }
+    }
+    if let Some(json) = report {
+        report::start(args, json);
     }
 }
 
@@ -228,16 +238,26 @@ fn checksum(key: &str, data: &[u8]) -> [u8; 32] {
 }
 
 pub fn read(key: &str) -> Option<String> {
-    let path = path(key)?;
-    if !fs::symlink_metadata(&path).ok()?.is_file() {
-        return None;
+    load(key).ok()
+}
+
+fn load(key: &str) -> Result<String, &'static str> {
+    let path = path(key).ok_or("cache_unavailable")?;
+    let metadata = fs::symlink_metadata(&path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => "unknown",
+        _ => "read_failed",
+    })?;
+    if !metadata.is_file() {
+        return Err("not_file");
     }
-    let bytes = fs::read(path).ok()?;
-    let (expected, data) = bytes.split_at_checked(32)?;
+    let bytes = fs::read(path).map_err(|_| "read_failed")?;
+    let (expected, data) = bytes.split_at_checked(32).ok_or("truncated")?;
     if expected != checksum(key, data) {
-        return None;
+        return Err("checksum");
     }
-    std::str::from_utf8(data).ok().map(str::to_owned)
+    std::str::from_utf8(data)
+        .map(str::to_owned)
+        .map_err(|_| "invalid_utf8")
 }
 
 pub fn save(key: &str, data: &str) -> Option<()> {
@@ -257,22 +277,26 @@ pub fn trace(kind: &str, digest: &str, hit: bool) {
 }
 
 pub(super) fn request(args: &[&str]) -> String {
+    if let ["report", fields @ ..] = args {
+        report::event(fields);
+        return String::new();
+    }
     if disabled() || CAPTURE.load(Ordering::Relaxed) {
         return String::new();
     }
     match args {
-        ["interface", source, spans @ ..] => interface(source, spans),
-        ["key", fields @ ..] => key(fields),
-        ["get", kind, digest] => {
-            let data = read(digest);
-            trace(kind, digest, data.is_some());
-            data
-        }
+        ["interface", source, spans @ ..] => report::measure_key(|| interface(source, spans)),
+        ["key", fields @ ..] => report::measure_key(|| key(fields)),
+        ["get", kind, digest] => report::read(kind, digest),
         ["put", key, data] => {
-            let _ = save(key, data);
+            if save(key, data).is_none() {
+                report::write_failed(key);
+            }
             None
         }
-        ["enabled"] => root().and_then(|_| identity()).map(|_| "yes".to_owned()),
+        ["enabled"] => {
+            report::measure_key(|| root().and_then(|_| identity()).map(|_| "yes".to_owned()))
+        }
         _ => None,
     }
     .unwrap_or_default()

@@ -84,15 +84,127 @@ def measure(compiler, work, args, output, leaf, old, new, repeats):
         raise ValueError("reverting the edit did not restore the result")
 
 
+def report_package(compiler, work, modules, command):
+    """One synthetic directory root, lib and N-2 leaf modules, in a private cache."""
+    src = work / "src"
+    src.mkdir(parents=True)
+    (work / "shiki.toml").write_text(
+        "[package]\nname = 'incremental'\nversion = '0.1.0'\nedition = '2026'\n"
+    )
+    leaves = [f"m{i}" for i in range(modules - 2)]
+    for name in leaves:
+        (src / f"{name}.shiki").write_text(
+            f"module {name}\npub fn value() -> Int {{ 1 }}\n"
+        )
+    # A second, failing test ensures the single-test filter took effect.
+    lib = src / "lib.shiki"
+    lib.write_text(
+        "module lib\n"
+        + "".join(f"import {name}\n" for name in leaves)
+        + "@test fn selected() { assert m0.value() > 0 }\n"
+        + "@test fn other() { assert false }\n"
+    )
+    args = [command, "."]
+    if command == "test":
+        args.extend(["--filter", "selected"])
+    cache = work / "cache"
+    env = dict(
+        os.environ, SHIKI_CACHE_DIR=str(cache), SHIKI_TEST_CACHE=str(work / "tests-cache")
+    )
+    for name in ["SHIKI_NO_CACHE", "SHIKI_STAGE2_HANDOFF", "SHIKI_CACHE_TRACE"]:
+        env.pop(name, None)
+
+    def run(phase, *flags):
+        start = time.monotonic()
+        result = subprocess.run(
+            [compiler, *args, "--cache-report=json", *flags],
+            env=env,
+            cwd=work,
+            capture_output=True,
+            text=True,
+        )
+        seconds = time.monotonic() - start
+        if result.returncode or (
+            command == "test" and "1 test(s) passed" not in result.stderr
+        ):
+            raise RuntimeError(result.stderr)
+        reports = [
+            json.loads(line)["cacheReport"]
+            for line in result.stderr.splitlines()
+            if line.startswith('{"cacheReport":')
+        ]
+        if len(reports) != 1:
+            raise ValueError(result.stderr)
+        row = reports[0]
+        print(
+            json.dumps(dict(command=args, phase=phase, seconds=seconds, cacheReport=row)),
+            flush=True,
+        )
+        return row
+
+    cold = run("cold")
+    warm = run("warm")
+    leaf = src / "m0.shiki"
+    leaf.write_text(leaf.read_text().replace("{ 1 }", "{ 2 }"))
+    body = run("body")
+    leaf.write_text(leaf.read_text() + "pub const ADDED: Int = 1\n")
+    public = run("public")
+    disabled = run("disabled", "--no-cache")
+    for entry in (cache / "stage2-v1").iterdir():
+        entry.write_bytes(b"torn")
+    corrupt = run("corrupt")
+    recovered = run("recovered")
+    if not (
+        cold["module"]["miss"] == public["module"]["miss"] == modules
+        and warm["import"]["hit"] == recovered["import"]["hit"] == modules
+        and body["module"]["hit"] == modules - 1
+        and body["module"]["miss"] == 1
+        and disabled["module"]["not_queried"] == modules
+        and corrupt["module"]["restore_failed"] == modules
+        and corrupt["import"]["restore_failed"] == modules
+    ):
+        raise ValueError("unexpected incremental report counts")
+    for row in (warm, recovered):
+        if command == "check":
+            if row["module"]["reasons"]["not_queried"]["graph_hit"] != modules:
+                raise ValueError("expected a graph hit to bypass module checks")
+        elif row["module"]["hit"] != modules:
+            raise ValueError("expected all test modules to hit")
+
+    # Host translation needs replay even on an exact graph hit. The omitted
+    # argument keeps the caller's table out of the cache on each pass.
+    lib.write_text(
+        lib.read_text().replace("m0.value()", "m0.value() + offset()")
+        + "fn offset(n: Int = 1) -> Int { n }\n"
+    )
+    run("call-plan")
+    replay = run("call-plan-warm")
+    if (
+        replay["module"]["hit"] != modules - 1
+        or replay["module"]["reasons"]["store_skipped"]["call_plans"] != 1
+    ):
+        raise ValueError("expected one module with a call plan")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage2", type=Path)
     parser.add_argument("--compiler-host", type=Path, help="also measure self-builds")
+    parser.add_argument(
+        "--report-modules", type=int, metavar="N",
+        help="only measure check and one filtered test in an N-module package",
+    )
     args = parser.parse_args()
     compiler = args.stage2.resolve(strict=True)
     raise_stack_limit()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
+        if args.report_modules is not None:
+            if args.report_modules < 3:
+                parser.error("--report-modules must be at least 3")
+            for command in ("check", "test"):
+                report_package(compiler, root / command, args.report_modules, command)
+            return
         shutil.copytree(ROOT / "examples/modules", root / "modules")
         for command, target, out in [
             ("check", None, None),
