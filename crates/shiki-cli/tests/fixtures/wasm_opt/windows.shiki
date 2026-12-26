@@ -1,0 +1,20 @@
+// A copy of every prefix or a scan from zero per window would visit
+// tens of billions of elements. Rotate through different source strings.
+fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  let mut words: Array[String] = []
+  for i in 0..<100000 {
+    xs = xs.extend([i, i + 1])
+    xs = xs.concat([i + 2])
+    words = words.push("AC")
+  }
+  let dna = words.join("")
+  let mixed = dna + "雪🍙"
+  let seqs = [dna, mixed, mixed.substring(0, dna.byte_len()).unwrap()]
+  let mut total = 0
+  for i in 0..<199999 {
+    let mer = seqs[i % 3].substring(i, i + 2).unwrap()
+    if mer == "AC" { total += 1 }
+  }
+  println((xs.len(), xs[299999], words.join("ー").byte_len(), total, mixed.substring(199999, 200002).unwrap()))
+}

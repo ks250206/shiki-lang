@@ -112,6 +112,29 @@ fn growth() {
     fixture("growth");
 }
 
+/// ADR 0427. Snapshot safety and Unicode boundaries with and without webs.
+#[test]
+fn bulk_copies_and_character_offsets() {
+    if available() {
+        let out = parity(&fixtures().join("bulk.shiki"), &["", "array-growth"]);
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+/// No interpreter oracle for the large sliding window. Its counts are exact.
+#[test]
+fn bulk_growth_join_and_sliding_windows_are_linear() {
+    if available() {
+        for target in TARGETS {
+            assert_eq!(
+                soon(&fixtures().join("windows.shiki"), target),
+                "(300000, 100001, 499997, 100000, \"C雪🍙\")\n",
+                "{target}"
+            );
+        }
+    }
+}
+
 #[test]
 fn control() {
     fixture("control");
