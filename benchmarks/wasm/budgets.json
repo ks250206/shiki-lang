@@ -1333,7 +1333,8 @@
           "data_count": 4,
           "code": 368502,
           "data": 69162
-        }
+        },
+        "note": "Includes the exact reactor built with Rust 1.101.0. For stable toolchain drift see the bigint refresh procedure in benchmarks/wasm/README.md (ADR 0435)."
       },
       "wasip2": {
         "inputSha256": "62371b226d050447dc0cd9ca2fb35a5ed0b2d5c19d36967a09fd22cdf9e8e6d4",
@@ -1391,7 +1392,8 @@
           "component.export": 26,
           "component.custom.component-name": 1892,
           "component.custom.producers": 49
-        }
+        },
+        "note": "Includes the exact reactor built with Rust 1.101.0. For stable toolchain drift see the bigint refresh procedure in benchmarks/wasm/README.md (ADR 0435)."
       }
     },
     "db": {

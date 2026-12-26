@@ -313,9 +313,9 @@ def main(argv=None):
     if args.rounds is None:
         args.rounds = 1 if args.external else 3
     if args.warmup is None:
-        args.warmup = 1 if args.external else 2
+        args.warmup = 1 if args.external else 10
     if args.iterations is None:
-        args.iterations = 2 if args.external else 5
+        args.iterations = 2 if args.external else 20
     if args.rounds < 1 or args.iterations < 1 or args.warmup < 0:
         parser.error("positive rounds and iterations and nonnegative warmup required")
     args.cli = args.cli.resolve()

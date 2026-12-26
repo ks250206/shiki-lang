@@ -23,11 +23,56 @@ performs the schema and type checks of `std.data`. BigInt uses `std.exact`,
 Go's `math/big` and JS BigInt. The WASI size includes the compact exact
 reactor described in [ADR 0431](0431-bigint-direct-abi-and-wasi-transfer.md).
 
-The size gate checks 31 direct publications and the two expected HTTP
-refusals. Refresh only the old `numeric` WasmGC limit alongside the new
-budgets. The pinned base already contains the arithmetic NaN helper from
-`640e6ca5`. It adds 5 type bytes, 1 function byte and 79 code bytes
-(1,092 → 1,177 total). The tolerance and direct module ceiling are unchanged.
+The references use each language's usual update operations. Go uses
+`values[key] += ...` where Shiki reads the key and rebinds the result of
+`insert`, and JS calls `get` then `set`. Go also reuses the receiver in
+`value.Mul(value, factor).Add(value, ...)`. Shiki and JS produce new
+BigInt values for the product and sum. The answers match, but the
+implementations can differ in lookups, storage reuse and allocation.
+
+## Size budgets
+
+The gate checks 31 direct publications and two expected HTTP refusals.
+The `numeric` WasmGC budget grew from 1,092 to 1,177 bytes. Disassembly of
+`work` shows two separate NaN normalization passes on the pinned base.
+
+- Commit `745a294c` added the Rust compiler host's
+  [guest rewrite](../crates/shiki-cli/src/compiler_host/wasm_nan.rs)
+  before publication on **all three targets**. Commit `bbc51c96` factored
+  that path into `decode_guest`. An extra `f64` scratch local costs 2 bytes
+  for the count and type. After each of two `f64.mul` and one `f64.sub`,
+  the rewrite inserts `local.tee 24` (2 bytes), `f64.const` for the quiet
+  NaN (9), two `local.get 24` (4), `f64.eq` (1) and `select` (1).
+  This adds **2 + 3 × 17 = 53 code bytes**.
+- Commit `640e6ca5` also emits `canonical_arithmetic_nan` for raw
+  non-library WasmGC output. Its signature adds 5 type bytes, its function
+  entry 1 byte, its length-prefixed body 20 bytes and its three calls 6
+  bytes. The published module retains both checks. This adds **32 bytes**
+  on WasmGC alone, bringing the code section from 563 to 642 bytes.
+
+The WASI budgets still fit the shared 53-byte increase. Preview 1 went
+from 6,929 to 6,982 bytes (limit 6,998, 16 spare) and Preview 2 from
+12,247 to 12,300 (limit 12,369, 69 spare). Their `code` and `main.code`
+sections both went from 3,642 to 3,695 (limit 3,706, 11 spare).
+
+### Rust reactor in the BigInt budget
+
+WASI `bigint` includes the [exact-domain reactor](0414-domain-split-provider-wasm.md).
+With Rust 1.101.0, the stripped `shiki_providers_exact.wasm` input measured
+393,248 bytes (SHA-256 `525c6a7ffd2047065480702a43c73f7e5b78796661cd06b5ec8a8318f0579299`).
+Linking merges and renumbers code and data, so subtracting the input
+length would not isolate the guest. The gate measures shipped bytes.
+It retains the 1 MiB direct ceiling and the larger of 64 bytes or 1%
+(rounded down) **independently** for totals and sections.
+
+| WASI artifact | Budget B | Total growth allowed B | Code growth allowed B | Data growth allowed B |
+| --- | ---: | ---: | ---: | ---: |
+| wasm | 448,463 | 4,484 | 3,685 | 691 |
+| wasip2 | 453,782 | 4,537 | 3,685 | 691 |
+
+CI follows stable Rust. A toolchain change can exceed a section limit
+even when the total fits. Follow the [controlled refresh procedure](../benchmarks/wasm/README.md#updating-the-budgets)
+to isolate reactor drift and review only the affected entries.
 
 ## Measurement protocol
 
@@ -38,7 +83,10 @@ budgets. The pinned base already contains the arithmetic NaN helper from
   process through exit for a single invocation. It includes the loader,
   compilation and instantiation on Wasm. Wasmtime uses `-C cache=n`.
   **First run** is the first call within a process. **Steady** pools the
-  repeated calls after the first call and warmup. Report medians in ms.
+  repeated calls after the first call and warmup. For local cases discard
+  10 warmups and measure 20 repeats per round, matching the weekly harness.
+  This gives V8 more time to optimize Wasm and JS. It does not guarantee
+  a particular JIT tier. Report medians in ms.
 - V8 uses the [portable host](../crates/shiki-cli/src/backend/wasmgc/host.mjs)
   with async and clock permission per [ADR 0432](0432-wasmgc-clock-and-async.md).
   Time `await host.main()`, including the output callback. Use the cold
@@ -70,14 +118,17 @@ Run from the repository root with the toolchain in the
 The measured host ran Linux x86-64 on an AMD Ryzen 9 9955HX (32 logical
 CPUs, shared machine), Rust 1.101.0, GCC 15.2.0, Node 26.15.1
 (V8 14.6.202.34-node.59), Wasmtime 52.0.1, Go 1.27.5 and Python 3.14.4.
-Compiler revision `f9026036`. Use a clean checkout of
+The local run used compiler revision `f9026036` and clean harness revision
+`8c3004e5` with explicit repeat counts, now the local defaults. The
+external results retain their original settings and provenance.
+Use a clean checkout of
 [benchmarks-shiki at 5c9e6c6](https://github.com/ks250206/benchmarks-shiki/tree/5c9e6c6)
 for the external run.
 
 ```sh
 export CARGO_BUILD_JOBS=8 RAYON_NUM_THREADS=4 SHIKI_DATA_THREADS=4
 python3 -B scripts/bench_wasm.py --check
-python3 -B scripts/bench_wasm_cross.py --rounds 3 --warmup 2 --iterations 5 \
+python3 -B scripts/bench_wasm_cross.py --rounds 3 --warmup 10 --iterations 20 \
   --json target/cross.json --markdown target/cross.md
 python3 -B scripts/bench_wasm_cross.py --external ../benchmarks-shiki \
   --rounds 1 --warmup 1 --iterations 2 --json target/external.json
@@ -93,26 +144,26 @@ This decision leaves shipping runtime defaults unchanged.
 
 The table gives steady median ms. The ratios divide DRC time by copying
 time on the same artifact. Above 1 favors copying. Allocation-heavy cases
-show the clearest difference. The numeric loop changes by less than 2%.
-For short commands, startup can reverse the result. For example, Preview
-1 `tak` took 5.50 ms cold with DRC and 6.84 ms with copying. In contrast,
-Preview 1 `db` also reduced peak RSS from 97.8 to 81.2 MiB with copying.
-Small differences on this shared machine need more runs before drawing
-conclusions.
+show the clearest difference. Copying reduced steady Map time by about
+8× on both WASI targets and reduced Preview 1 database peak RSS from
+98.2 to 80.8 MiB. DRC was faster on the HTTP proxy and started the
+Preview 1 `tak` command in 5.40 ms versus 7.17 ms with copying. The
+numeric loop differed by less than 3%. Small differences on a shared
+machine need more runs before drawing conclusions.
 
 | Case | wasm copying | wasm drc | Ratio | wasip2 copying | wasip2 drc | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| hello | 0.00109 | 0.00088 | 0.81× | 0.00110 | 0.00111 | 1.01× |
-| numeric | 0.78250 | 0.77975 | 1.00× | 0.78703 | 0.77629 | 0.99× |
-| strings | 0.08478 | 0.26151 | 3.08× | 0.08497 | 0.25470 | 3.00× |
-| adt | 0.20694 | 4.16797 | 20.14× | 0.20445 | 4.27782 | 20.92× |
-| tak | 0.32983 | 0.32974 | 1.00× | 0.32826 | 0.36945 | 1.13× |
-| map | 2.59042 | 20.76798 | 8.02× | 2.63263 | 21.15552 | 8.04× |
-| bigint | 0.54013 | 1.67458 | 3.10× | 0.54196 | 1.72613 | 3.18× |
-| db | 0.69488 | 3.53864 | 5.09× | 0.71166 | 3.43829 | 4.83× |
-| async_direct | 0.86174 | 0.83229 | 0.97× | 0.83178 | 0.89102 | 1.07× |
-| async_tasks | 0.00374 | 0.00452 | 1.21× | 0.00466 | 0.00546 | 1.17× |
-| http | — | — | — | 0.06261 | 0.06301 | 1.01× |
+| hello | 0.00116 | 0.00120 | 1.03× | 0.00152 | 0.00169 | 1.11× |
+| numeric | 1.14919 | 1.17350 | 1.02× | 1.14892 | 1.14655 | 1.00× |
+| strings | 0.08346 | 0.25634 | 3.07× | 0.08528 | 0.26545 | 3.11× |
+| adt | 0.22195 | 4.09748 | 18.46× | 0.21990 | 4.22162 | 19.20× |
+| tak | 0.33204 | 0.32621 | 0.98× | 0.30879 | 0.34519 | 1.12× |
+| map | 2.59867 | 20.61935 | 7.93× | 2.59741 | 21.10086 | 8.12× |
+| bigint | 0.57799 | 1.69747 | 2.94× | 0.58175 | 1.72109 | 2.96× |
+| db | 0.65317 | 3.15178 | 4.83× | 0.68512 | 3.18147 | 4.64× |
+| async_direct | 0.80750 | 0.86079 | 1.07× | 0.83910 | 0.83141 | 0.99× |
+| async_tasks | 0.00381 | 0.00441 | 1.16× | 0.00473 | 0.00521 | 1.10× |
+| http | — | — | — | 0.14018 | 0.10243 | 0.73× |
 
 ## Cross-target baseline
 
@@ -120,80 +171,80 @@ All 70 rows passed output checks. The four new cases have eight rows each,
 including both collectors for each WASI target. The remaining commands
 have no Go or JS reference. The [raw samples](../benchmarks/wasm/baseline/linux-x86_64-cross.json)
 include environment, tool and input digests, three cold and first-run
-observations per row and 15 steady observations per row.
+observations per row and 60 steady observations per row.
 
 | Case | Target | Cold ms | First run ms | Steady ms | Peak MiB | Module B | Host B |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| hello | wasm-gc | 37.7026 | 0.2125 | 0.0055 | 70.5 | 456 | 946429 |
-| hello | wasm copying | 5.4354 | 0.0359 | 0.0011 | 32.6 | 4401 | 0 |
-| hello | wasm drc | 4.4722 | 0.0305 | 0.0009 | 32.8 | 4401 | 0 |
-| hello | wasip2 copying | 6.6714 | 0.0341 | 0.0011 | 34.9 | 9719 | 0 |
-| hello | wasip2 drc | 7.2071 | 0.0356 | 0.0011 | 34.5 | 9719 | 0 |
-| hello | native | 0.5830 | 0.0236 | 0.0005 | 2.2 | 556632 | 0 |
-| numeric | wasm-gc | 42.1567 | 2.2061 | 0.7862 | 72.5 | 1177 | 946429 |
-| numeric | wasm copying | 6.8393 | 0.7923 | 0.7825 | 33.2 | 6982 | 0 |
-| numeric | wasm drc | 5.9133 | 0.7741 | 0.7797 | 33.3 | 6982 | 0 |
-| numeric | wasip2 copying | 7.1435 | 0.7962 | 0.7870 | 35.3 | 12300 | 0 |
-| numeric | wasip2 drc | 6.8142 | 0.7782 | 0.7763 | 35.5 | 12300 | 0 |
-| numeric | native | 1.3837 | 0.9400 | 0.9356 | 2.4 | 564864 | 0 |
-| strings | wasm-gc | 38.2661 | 1.5217 | 0.2831 | 72.0 | 7380 | 946429 |
-| strings | wasm copying | 8.3445 | 0.1156 | 0.0848 | 36.2 | 21441 | 0 |
-| strings | wasm drc | 7.9024 | 0.2158 | 0.2615 | 35.6 | 21441 | 0 |
-| strings | wasip2 copying | 10.2913 | 0.1158 | 0.0850 | 38.4 | 26760 | 0 |
-| strings | wasip2 drc | 9.7402 | 0.2248 | 0.2547 | 37.3 | 26760 | 0 |
-| strings | native | 0.7239 | 0.2634 | 0.2251 | 2.7 | 589752 | 0 |
-| adt | wasm-gc | 33.7233 | 1.6015 | 0.4530 | 73.8 | 9536 | 946429 |
-| adt | wasm copying | 10.5823 | 0.5269 | 0.2069 | 38.5 | 30837 | 0 |
-| adt | wasm drc | 15.2778 | 3.9884 | 4.1680 | 38.2 | 30837 | 0 |
-| adt | wasip2 copying | 10.8485 | 0.5206 | 0.2045 | 40.4 | 36156 | 0 |
-| adt | wasip2 drc | 17.0892 | 4.1887 | 4.2778 | 40.4 | 36156 | 0 |
-| adt | native | 3.0124 | 2.4583 | 2.2961 | 3.4 | 581352 | 0 |
-| tak | wasm-gc | 38.2049 | 2.6918 | 1.8459 | 72.4 | 1198 | 946429 |
-| tak | wasm copying | 6.8357 | 0.3525 | 0.3298 | 33.2 | 6991 | 0 |
-| tak | wasm drc | 5.5046 | 0.3364 | 0.3297 | 33.8 | 6991 | 0 |
-| tak | wasip2 copying | 7.0117 | 0.3300 | 0.3283 | 35.0 | 12309 | 0 |
-| tak | wasip2 drc | 6.8110 | 0.3711 | 0.3695 | 35.1 | 12309 | 0 |
-| tak | native | 0.6411 | 0.2125 | 0.2099 | 2.5 | 564896 | 0 |
-| tak | go | 1.0281 | 0.0604 | 0.0591 | 2.3 | 2607316 | 0 |
-| tak | js | 14.5887 | 0.3479 | 0.1217 | 61.1 | 1460 | 0 |
-| map | wasm-gc | 45.4502 | 7.6954 | 4.4504 | 75.4 | 10261 | 946429 |
-| map | wasm copying | 13.5715 | 2.9751 | 2.5904 | 37.0 | 28331 | 0 |
-| map | wasm drc | 37.5664 | 21.0541 | 20.7680 | 39.4 | 28331 | 0 |
-| map | wasip2 copying | 14.3933 | 2.9622 | 2.6326 | 39.4 | 33650 | 0 |
-| map | wasip2 drc | 39.7796 | 22.0198 | 21.1555 | 41.5 | 33650 | 0 |
-| map | native | 1.6382 | 1.1496 | 1.1155 | 2.4 | 593960 | 0 |
-| map | go | 0.9882 | 0.0802 | 0.0704 | 2.3 | 2607316 | 0 |
-| map | js | 13.6731 | 0.2847 | 0.0899 | 55.5 | 1460 | 0 |
-| bigint | wasm-gc | 44.9923 | 10.4655 | 6.8583 | 76.3 | 16995 | 946429 |
-| bigint | wasm copying | 75.5810 | 0.5886 | 0.5401 | 53.5 | 448463 | 0 |
-| bigint | wasm drc | 76.7074 | 1.7748 | 1.6746 | 55.6 | 448463 | 0 |
-| bigint | wasip2 copying | 74.8880 | 0.5887 | 0.5420 | 55.4 | 453782 | 0 |
-| bigint | wasip2 drc | 79.7260 | 1.8562 | 1.7261 | 58.1 | 453782 | 0 |
-| bigint | native | 0.9748 | 0.3708 | 0.3157 | 3.2 | 5749776 | 0 |
-| bigint | go | 0.9821 | 0.0261 | 0.0057 | 2.3 | 2607316 | 0 |
-| bigint | js | 12.8453 | 0.0779 | 0.0281 | 55.4 | 1460 | 0 |
-| db | wasm-gc | 43.0409 | 4.5534 | 1.4740 | 75.1 | 136653 | 946429 |
-| db | wasm copying | 137.1580 | 1.0227 | 0.6949 | 81.2 | 383299 | 0 |
-| db | wasm drc | 169.3460 | 3.3544 | 3.5386 | 97.8 | 383299 | 0 |
-| db | wasip2 copying | 120.9446 | 1.0333 | 0.7117 | 82.2 | 388618 | 0 |
-| db | wasip2 drc | 173.8002 | 3.4274 | 3.4383 | 97.2 | 388618 | 0 |
-| db | native | 1.0704 | 0.5363 | 0.4571 | 3.2 | 1034360 | 0 |
-| db | go | 0.9265 | 0.0432 | 0.0280 | 2.3 | 2607316 | 0 |
-| db | js | 16.9818 | 1.2017 | 0.3945 | 57.5 | 1460 | 0 |
-| async_direct | wasm-gc | 38.4727 | 3.7636 | 2.6203 | 71.5 | 1127 | 946429 |
-| async_direct | wasm copying | 8.0488 | 0.8647 | 0.8617 | 33.3 | 7097 | 0 |
-| async_direct | wasm drc | 6.3276 | 0.8193 | 0.8323 | 33.6 | 7097 | 0 |
-| async_direct | wasip2 copying | 7.4119 | 0.8304 | 0.8318 | 35.3 | 12415 | 0 |
-| async_direct | wasip2 drc | 7.1872 | 0.8850 | 0.8910 | 35.1 | 12415 | 0 |
-| async_direct | native | 1.0194 | 0.5738 | 0.5715 | 2.4 | 564928 | 0 |
-| async_tasks | wasm-gc | 61.3024 | 27.6499 | 25.6075 | 71.8 | 12947 | 946429 |
-| async_tasks | wasm copying | 16.3301 | 0.0435 | 0.0037 | 39.2 | 38183 | 0 |
-| async_tasks | wasm drc | 26.2559 | 0.0490 | 0.0045 | 42.7 | 38183 | 0 |
-| async_tasks | wasip2 copying | 16.3068 | 0.0480 | 0.0047 | 40.7 | 43502 | 0 |
-| async_tasks | wasip2 drc | 27.0767 | 0.0467 | 0.0055 | 44.3 | 43502 | 0 |
-| async_tasks | native | 26.3469 | 25.2047 | 25.7925 | 3.5 | 5721712 | 0 |
-| http | wasip2 copying | 14.9009 | 0.5668 | 0.0626 | 38.6 | 26716 | 0 |
-| http | wasip2 drc | 12.5094 | 0.6247 | 0.0630 | 38.1 | 26716 | 0 |
+| hello | wasm-gc | 56.1141 | 0.3201 | 0.0044 | 71.2 | 456 | 946429 |
+| hello | wasm copying | 8.3993 | 0.0597 | 0.0012 | 33.5 | 4401 | 0 |
+| hello | wasm drc | 8.0867 | 0.0637 | 0.0012 | 33.1 | 4401 | 0 |
+| hello | wasip2 copying | 11.0415 | 0.0583 | 0.0015 | 35.1 | 9719 | 0 |
+| hello | wasip2 drc | 11.4047 | 0.0614 | 0.0017 | 34.8 | 9719 | 0 |
+| hello | native | 1.1690 | 0.0401 | 0.0007 | 2.2 | 556632 | 0 |
+| numeric | wasm-gc | 66.8601 | 3.9890 | 1.1203 | 72.6 | 1177 | 946429 |
+| numeric | wasm copying | 10.4416 | 1.0575 | 1.1492 | 33.1 | 6982 | 0 |
+| numeric | wasm drc | 10.2275 | 1.1977 | 1.1735 | 33.4 | 6982 | 0 |
+| numeric | wasip2 copying | 13.3165 | 1.0817 | 1.1489 | 35.9 | 12300 | 0 |
+| numeric | wasip2 drc | 13.5135 | 1.2117 | 1.1466 | 35.4 | 12300 | 0 |
+| numeric | native | 2.3682 | 1.1025 | 1.1039 | 2.2 | 564864 | 0 |
+| strings | wasm-gc | 35.6493 | 1.3616 | 0.1929 | 72.7 | 7380 | 946429 |
+| strings | wasm copying | 9.5096 | 0.1175 | 0.0835 | 35.8 | 21441 | 0 |
+| strings | wasm drc | 8.6694 | 0.2133 | 0.2563 | 35.3 | 21441 | 0 |
+| strings | wasip2 copying | 10.0916 | 0.1162 | 0.0853 | 37.4 | 26760 | 0 |
+| strings | wasip2 drc | 9.6539 | 0.2157 | 0.2654 | 37.5 | 26760 | 0 |
+| strings | native | 0.6848 | 0.2748 | 0.2313 | 2.7 | 589752 | 0 |
+| adt | wasm-gc | 40.4952 | 1.6617 | 0.4750 | 73.5 | 9536 | 946429 |
+| adt | wasm copying | 11.0559 | 0.5332 | 0.2219 | 38.1 | 30837 | 0 |
+| adt | wasm drc | 15.0386 | 3.9962 | 4.0975 | 37.8 | 30837 | 0 |
+| adt | wasip2 copying | 12.7251 | 0.5161 | 0.2199 | 40.1 | 36156 | 0 |
+| adt | wasip2 drc | 16.0684 | 4.0334 | 4.2216 | 40.0 | 36156 | 0 |
+| adt | native | 3.2693 | 2.6098 | 2.1432 | 3.7 | 581352 | 0 |
+| tak | wasm-gc | 36.9784 | 2.5910 | 1.8469 | 72.9 | 1198 | 946429 |
+| tak | wasm copying | 7.1714 | 0.3451 | 0.3320 | 33.5 | 6991 | 0 |
+| tak | wasm drc | 5.4030 | 0.3186 | 0.3262 | 33.4 | 6991 | 0 |
+| tak | wasip2 copying | 6.7976 | 0.3225 | 0.3088 | 35.1 | 12309 | 0 |
+| tak | wasip2 drc | 6.9228 | 0.3705 | 0.3452 | 35.2 | 12309 | 0 |
+| tak | native | 0.6533 | 0.2130 | 0.2098 | 2.4 | 564896 | 0 |
+| tak | go | 0.9164 | 0.0617 | 0.0591 | 2.3 | 2607316 | 0 |
+| tak | js | 14.3491 | 0.3576 | 0.1116 | 61.0 | 1460 | 0 |
+| map | wasm-gc | 43.3449 | 7.6260 | 4.3028 | 74.9 | 10261 | 946429 |
+| map | wasm copying | 14.0191 | 2.8194 | 2.5987 | 36.6 | 28331 | 0 |
+| map | wasm drc | 37.9962 | 21.7332 | 20.6194 | 40.0 | 28331 | 0 |
+| map | wasip2 copying | 14.1032 | 2.7993 | 2.5974 | 39.5 | 33650 | 0 |
+| map | wasip2 drc | 41.4025 | 22.2221 | 21.1009 | 41.3 | 33650 | 0 |
+| map | native | 1.9421 | 1.1377 | 1.0378 | 2.5 | 593960 | 0 |
+| map | go | 1.0352 | 0.0774 | 0.0691 | 2.3 | 2607316 | 0 |
+| map | js | 14.8875 | 0.2992 | 0.0686 | 55.6 | 1460 | 0 |
+| bigint | wasm-gc | 47.8395 | 11.3558 | 6.6786 | 75.4 | 16995 | 946429 |
+| bigint | wasm copying | 75.4638 | 0.6306 | 0.5780 | 52.2 | 448463 | 0 |
+| bigint | wasm drc | 79.2487 | 1.8869 | 1.6975 | 55.9 | 448463 | 0 |
+| bigint | wasip2 copying | 76.7164 | 0.6274 | 0.5818 | 56.2 | 453782 | 0 |
+| bigint | wasip2 drc | 81.6170 | 1.9228 | 1.7211 | 58.3 | 453782 | 0 |
+| bigint | native | 1.1993 | 0.3779 | 0.3207 | 3.3 | 5749776 | 0 |
+| bigint | go | 0.8978 | 0.0229 | 0.0056 | 2.3 | 2607316 | 0 |
+| bigint | js | 12.9079 | 0.0719 | 0.0226 | 55.6 | 1460 | 0 |
+| db | wasm-gc | 42.8554 | 4.2797 | 1.1473 | 74.6 | 136653 | 946429 |
+| db | wasm copying | 132.4876 | 0.9459 | 0.6532 | 80.8 | 383299 | 0 |
+| db | wasm drc | 184.7943 | 3.1473 | 3.1518 | 98.2 | 383299 | 0 |
+| db | wasip2 copying | 124.8435 | 0.9981 | 0.6851 | 80.3 | 388618 | 0 |
+| db | wasip2 drc | 183.3788 | 3.1875 | 3.1815 | 96.7 | 388618 | 0 |
+| db | native | 1.2740 | 0.5313 | 0.4186 | 3.0 | 1034360 | 0 |
+| db | go | 1.0514 | 0.0446 | 0.0260 | 2.3 | 2607316 | 0 |
+| db | js | 15.7622 | 4.0448 | 0.2028 | 57.1 | 1460 | 0 |
+| async_direct | wasm-gc | 40.2314 | 3.9141 | 2.6347 | 71.8 | 1127 | 946429 |
+| async_direct | wasm copying | 7.4692 | 0.8624 | 0.8075 | 33.3 | 7097 | 0 |
+| async_direct | wasm drc | 5.8609 | 0.8633 | 0.8608 | 33.3 | 7097 | 0 |
+| async_direct | wasip2 copying | 7.0639 | 0.8066 | 0.8391 | 35.3 | 12415 | 0 |
+| async_direct | wasip2 drc | 7.3039 | 0.8946 | 0.8314 | 35.5 | 12415 | 0 |
+| async_direct | native | 1.0161 | 0.5774 | 0.5685 | 2.4 | 564928 | 0 |
+| async_tasks | wasm-gc | 64.7332 | 27.6265 | 25.4930 | 71.3 | 12947 | 946429 |
+| async_tasks | wasm copying | 16.2078 | 0.0415 | 0.0038 | 38.9 | 38183 | 0 |
+| async_tasks | wasm drc | 25.3284 | 0.0495 | 0.0044 | 42.0 | 38183 | 0 |
+| async_tasks | wasip2 copying | 17.6828 | 0.0519 | 0.0047 | 40.5 | 43502 | 0 |
+| async_tasks | wasip2 drc | 29.3745 | 0.0447 | 0.0052 | 44.3 | 43502 | 0 |
+| async_tasks | native | 26.2862 | 25.2579 | 25.5769 | 3.4 | 5721712 | 0 |
+| http | wasip2 copying | 20.9684 | 1.1035 | 0.1402 | 38.8 | 26716 | 0 |
+| http | wasip2 drc | 17.9416 | 0.8870 | 0.1024 | 38.6 | 26716 | 0 |
 
 ## External V8 baseline
 

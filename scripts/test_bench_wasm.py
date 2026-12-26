@@ -962,6 +962,19 @@ if args[0] == "build" and target == "wasm-gc":
 
 
 class Cross(unittest.TestCase):
+    def test_default_and_explicit_repeat_counts(self):
+        for options, runner, counts in [
+            ([], "suite", (3, 10, 20)),
+            (["--external", "checkout"], "external_suite", (1, 1, 2)),
+            (["--rounds", "2", "--warmup", "0", "--iterations", "4"], "suite", (2, 0, 4)),
+        ]:
+            with (self.subTest(options=options), patch.object(cross, runner) as run,
+                  patch.object(bench, "provenance", return_value=dict(environment={}, harnessSha256={})),
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(cross.main(options), 0)
+                args = run.call_args.args[0]
+                self.assertEqual((args.rounds, args.warmup, args.iterations), counts)
+
     def test_timing_driver(self):
         for name, info in bench.CASES.items():
             if info.get("proxy"):

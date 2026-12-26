@@ -60,7 +60,7 @@ python3 -B scripts/bench_wasm_cross.py --external ../benchmarks-shiki \
 
 The four new cases also check [Go and JS references](references/) against the interpreter. External mode checks every V8 call using the clean pinned checkout’s normalizer and expected files. It lists `1brc` (filesystem access) and `pidigits` (known timeout, #807) as skipped.
 
-The local suite defaults to three rounds with two warmups after the first call and five measured repeats. External mode defaults to one round, one warmup and two repeats. The report separates median cold, first-run and steady times, peak RSS, module bytes and host bytes. See [ADR 0435](../../specification/0435-wasm-cross-target-benchmark-harness.md) for measurement boundaries, results and collector guidance.
+The local suite defaults to three rounds with 10 warmups after the first call and 20 measured repeats. External mode defaults to one round, one warmup and two repeats. The report separates median cold, first-run and steady times, peak RSS, module bytes and host bytes. See [ADR 0435](../../specification/0435-wasm-cross-target-benchmark-harness.md) for measurement boundaries, results and collector guidance.
 
 ## The check
 
@@ -87,6 +87,14 @@ Builds use a fixed file name in a private folder, so neither the path nor the ca
 3. Review the diff of `budgets.json` and give the reason in the pull request.
 
 The command refuses a wrong output, a build that contradicts its record and a CLI without Stage 2. It also refuses a case that Stage 2 no longer generates. To accept that, edit the entry by hand and add an `issue` or a `note`. Change `tolerance` or `maxDirectBytes` only in a pull request of its own.
+
+#### WASI `bigint` after a Rust update
+
+CI follows stable Rust. A change in the linked exact reactor alone can trip a budget. The usual tolerance (1% or 64 bytes, whichever is larger) applies separately to each section and the total. [ADR 0435](../../specification/0435-wasm-cross-target-benchmark-harness.md) records the measured allowances.
+
+1. Rebuild the WASI artifacts and CLI with both Rust versions at the same revision and lockfile. Record `rustc -Vv` and the size and SHA-256 of each `shiki_providers_exact.wasm`.
+2. Run `python3 -B scripts/bench_wasm.py --case bigint --check --json report.json` with each CLI. Save separate reports and compare sections. Verify `provider_linked` and matching output on both WASI targets. Investigate a switch to the full reactor or a guest change separately.
+3. Once the toolchain delta is confirmed, run `python3 -B scripts/bench_wasm.py --case bigint --update-budgets` with the new CLI. Review only the affected WASI entries and rerun `--check`. Keep the tolerance and ceiling unchanged.
 
 ## Measurements
 
