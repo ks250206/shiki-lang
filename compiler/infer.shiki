@@ -3459,14 +3459,21 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
       }
       if st.generics.contains(owner.text) {
         let t = Ty.TyParam(owner.text)
-        // The first trait in declaration order that has the method.
         let mut found: Option[(Int, ast.Trait, ast.Prototype)] = None
+        let mut seen: Set[String] = Set.new()
+        let mut count = 0
         for name in candidates(st, t) {
+          if seen.contains(name) { continue }
+          seen = seen.insert(name)
           for (home, tr) in resolve.traits(st.g, name) {
-            let sooner = match found { Some((h, f, _)) => home < h || home == h && tr.name.span.start < f.name.span.start, None => true }
-            if !sooner { continue }
-            if let Some(req) = tr.methods.iter().find(fn(req: ast.Prototype) { req.name.text == n.text }) { found = Some((home, tr, req)) }
+            if let Some(req) = tr.methods.iter().find(fn(req: ast.Prototype) { req.name.text == n.text && (req.params.is_empty() || req.params[0].name.text != "self") }) {
+              count += 1
+              if found.is_none() { found = Some((home, tr, req)) }
+            }
           }
+        }
+        if count > 1 {
+          return Err(fail(st, n.span, "SHK-T007", "ambiguous associated function '" + n.text + "' in trait bounds"))
         }
         if let Some((home, tr, req)) = found {
           let interface = st.g.modules[home].prefix + tr.name.text

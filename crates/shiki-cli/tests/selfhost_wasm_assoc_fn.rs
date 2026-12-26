@@ -4,9 +4,11 @@
 //!
 //! Covers generic bounded calls with multiple concrete types, concrete qualified
 //! calls, zero-arg and multi-arg associated functions, default trait method
-//! bodies (both calling `self.show()` across all 6 targets and calling
-//! `Self.tag()`/`Self.label(self)` across Stage 2 targets), supertrait
-//! associated functions, generic structs, bound-vs-inherent disambiguation,
+//! bodies (calling `self.show()` across all 6 targets including Stage 0
+//! Interpreter, plus Stage 2's monomorphized `Self.tag()`/`Self.label(self)`
+//! inside default trait bodies — see ADR 0149 for the Stage 0 `SHK-T007` note),
+//! generic concrete signature unification (P1-2), ambiguous multi-bound
+//! rejection (P2-1), generic trait bound disambiguation `T: Make[Int]` (P2-2),
 //! cross-module trait + impl definitions, edition-2026 package builds
 //! (`build . --target wasip2`), and rejection of truly unsupported constructs
 //! (`extern "C"`).
@@ -34,6 +36,7 @@ enum Target {
 use Target::*;
 
 const ALL: [Target; 6] = [Interpreter, Native, WasmGc, Wasi1, Wasi2, Js];
+const ALL_WITH_FIXED_WIDTH: [Target; 5] = [Interpreter, Native, WasmGc, Wasi1, Wasi2];
 const STAGE2_COMPILED: [Target; 5] = [Native, WasmGc, Wasi1, Wasi2, Js];
 
 /// The self-built compiler. It never hands a program to Stage 0.
@@ -349,6 +352,11 @@ fn main() effects { Console } {
     assert_targets_match(&ALL, &[("main.shiki", source)], "main.shiki", expected);
 }
 
+/// Stage 2 monomorphizes `Self.tag()` / `Self.label(self)` inside a trait's
+/// default method body across all compiled targets (see ADR 0149; the frozen
+/// Stage 0 interpreter rejects `Self.<assoc>()` in default bodies with
+/// `SHK-T007`). The `#786` required tests above and below run full 6-target
+/// parity including Stage 0 Interpreter.
 #[test]
 fn trait_default_body_calling_self_associated_functions() {
     let source = r#"trait Base {
@@ -504,5 +512,215 @@ async fn main() effects { Async, Console, Unsafe } {
     assert!(
         stderr.contains("SHK-B001"),
         "expected SHK-B001 diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn generic_concrete_static_calls_unify_declared_params_and_return() {
+    // P1-2 Counterexamples 1 & 2 (fixed-width U8 vs Int/Num and String vs Int/Num):
+    // `Box.pair(Box { inner: 1 }, Box { inner: 2u8 })` must bind T = U8 from `value: Self`
+    // rather than T = Int from `count: Box[Int]`, and `Box.retag(Box { inner: "a" })`
+    // must bind T = String from `value: Self` rather than T = Int from return `Box[Int]`.
+    let fixed_width_source = r#"trait Tag {
+  fn tag() -> String
+}
+trait Pair {
+  fn pair(count: Box[Int], value: Self) -> String
+}
+trait PairNum {
+  fn pair_num(count: Box[Num], value: Self) -> String
+}
+trait Retag {
+  fn retag(value: Self) -> Box[Int]
+}
+trait RetagNum {
+  fn retag_num(value: Self) -> Box[Num]
+}
+struct Num { v: Int }
+struct Box[T] { inner: T }
+
+impl Tag for Num { fn tag() -> String { "num" } }
+impl Tag for U8 { fn tag() -> String { "u8" } }
+impl Tag for String { fn tag() -> String { "string" } }
+
+impl[T: Tag] Pair for Box[T] {
+  fn pair(count: Box[Int], value: Self) -> String {
+    T.tag() + ":" + count.inner.to_string()
+  }
+}
+
+impl[T: Tag] PairNum for Box[T] {
+  fn pair_num(count: Box[Num], value: Self) -> String {
+    T.tag() + ":" + count.inner.v.to_string()
+  }
+}
+
+impl[T: Tag] Retag for Box[T] {
+  fn retag(value: Self) -> Box[Int] {
+    Box { inner: T.tag().len() }
+  }
+}
+
+impl[T: Tag] RetagNum for Box[T] {
+  fn retag_num(value: Self) -> Box[Num] {
+    Box { inner: Num { v: T.tag().len() } }
+  }
+}
+
+fn main() effects { Console } {
+  println(Box.pair(Box { inner: 1 }, Box { inner: 2u8 }))
+  println(Box.pair(Box { inner: 3 }, Box { inner: "hi" }))
+  println(Box.pair_num(Box { inner: Num { v: 4 } }, Box { inner: 5u8 }))
+  println(Box.pair_num(Box { inner: Num { v: 6 } }, Box { inner: "ok" }))
+  println(Box.retag(Box { inner: "a" }).inner)
+  println(Box.retag(Box { inner: 9u8 }).inner)
+  println(Box.retag_num(Box { inner: "a" }).inner.v)
+  println(Box.retag_num(Box { inner: 9u8 }).inner.v)
+}
+"#;
+    assert_targets_match(
+        &ALL_WITH_FIXED_WIDTH,
+        &[("main.shiki", fixed_width_source)],
+        "main.shiki",
+        "u8:1\nstring:3\nu8:4\nstring:6\n6\n2\n6\n2\n",
+    );
+
+    // Same counterexamples without fixed-width U8 so JS Core is also verified
+    // across all 6 targets including Interpreter.
+    let portable_source = r#"trait Tag {
+  fn tag() -> String
+}
+trait Pair {
+  fn pair(count: Box[Int], value: Self) -> String
+}
+trait Retag {
+  fn retag(value: Self) -> Box[Int]
+}
+struct Box[T] { inner: T }
+
+impl Tag for Int { fn tag() -> String { "int" } }
+impl Tag for String { fn tag() -> String { "string" } }
+
+impl[T: Tag] Pair for Box[T] {
+  fn pair(count: Box[Int], value: Self) -> String {
+    T.tag() + ":" + count.inner.to_string()
+  }
+}
+
+impl[T: Tag] Retag for Box[T] {
+  fn retag(value: Self) -> Box[Int] {
+    Box { inner: T.tag().len() }
+  }
+}
+
+fn main() effects { Console } {
+  println(Box.pair(Box { inner: 1 }, Box { inner: "hi" }))
+  println(Box.retag(Box { inner: "a" }).inner)
+}
+"#;
+    assert_targets_match(
+        &ALL,
+        &[("main.shiki", portable_source)],
+        "main.shiki",
+        "string:1\n6\n",
+    );
+}
+
+#[test]
+fn ambiguous_associated_function_in_multiple_bounds_is_rejected() {
+    // P2-1: `T: B + A` where both `A` and `B` declare `fn tag()` must be rejected
+    // as ambiguous on both Stage 0 and Stage 2 (`SHK-T007`).
+    let source = r#"trait A {
+  fn tag() -> String
+}
+trait B {
+  fn tag() -> String
+}
+
+fn pick[T: B + A]() -> String {
+  T.tag()
+}
+
+fn main() {}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.shiki"), source).unwrap();
+
+    let stage0 = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(dir.path())
+        .env("SHIKI_FRONTEND", "stage0")
+        .env_remove("SHIKI_STAGE2_BIN")
+        .args(["check", "main.shiki"])
+        .output()
+        .unwrap();
+    assert!(
+        !stage0.status.success(),
+        "Stage 0 must reject ambiguous T.tag()"
+    );
+    let s0_err = String::from_utf8_lossy(&stage0.stderr);
+    assert!(
+        s0_err.contains("SHK-T007") && s0_err.contains("ambiguous associated function 'tag'"),
+        "unexpected Stage 0 error: {s0_err}"
+    );
+
+    let stage2_check = Command::new(compiler())
+        .current_dir(dir.path())
+        .args(["check", "main.shiki"])
+        .output()
+        .unwrap();
+    assert!(
+        !stage2_check.status.success(),
+        "Stage 2 check must reject ambiguous T.tag()"
+    );
+    let s2_err = String::from_utf8_lossy(&stage2_check.stderr);
+    assert!(
+        s2_err.contains("SHK-T007") && s2_err.contains("ambiguous associated function 'tag'"),
+        "unexpected Stage 2 check error: {s2_err}"
+    );
+
+    let stage2_build = build(Wasi2, dir.path(), "main.shiki");
+    assert!(
+        !stage2_build.status.success(),
+        "Stage 2 wasip2 build must reject ambiguous T.tag()"
+    );
+    let b_err = String::from_utf8_lossy(&stage2_build.stderr);
+    assert!(
+        b_err.contains("SHK-T007") && b_err.contains("ambiguous associated function 'tag'"),
+        "unexpected Stage 2 build error: {b_err}"
+    );
+}
+
+#[test]
+fn generic_trait_bound_disambiguates_static_associated_call() {
+    // P2-2: `T: Make[Int]` vs `T: Make[String]` disambiguates zero-arg static
+    // associated function `T.make()` via `Pick.bound` across all compiled Stage 2 targets.
+    let source = r#"trait Make[A] {
+  fn make() -> Self
+}
+
+struct Item { kind: String }
+
+impl Make[Int] for Item {
+  fn make() -> Self { Item { kind: "int" } }
+}
+
+impl Make[String] for Item {
+  fn make() -> Self { Item { kind: "string" } }
+}
+
+fn via_int[T: Make[Int]]() -> T { T.make() }
+fn via_str[T: Make[String]]() -> T { T.make() }
+
+fn main() effects { Console } {
+  let a: Item = via_int()
+  let b: Item = via_str()
+  println(a.kind + "," + b.kind)
+}
+"#;
+    assert_targets_match(
+        &STAGE2_COMPILED,
+        &[("main.shiki", source)],
+        "main.shiki",
+        "int,string\n",
     );
 }

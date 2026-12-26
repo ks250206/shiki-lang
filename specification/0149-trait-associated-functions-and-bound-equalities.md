@@ -58,6 +58,7 @@ Issue #215 は、総称的なコードを書くときにトレイトで表せな
 - トレイトの宣言に `self` のない関数（`fn zero() -> Self`、`fn of(n: Int) -> Self`）を書ける。実装の `impl Monoid for Sum` は同じ名前・引数・戻り値の関数を `self` なしで定義する。`self` を付けると「'zero' is an associated function of the trait; remove self」になる。
 - 呼び出しは 3 通りである。型パラメータからの `M.zero()`（`M` にその関数を宣言するトレイトの制約が要る。なければ「add the bound M: Monoid」）、具体的な型からの `Sum.zero()`、実装の中の `Self.zero()`。取り込んだモジュールの型は `geo.V.of(4)` と書く。総称的な型の実装（`impl[T: Monoid] Monoid for Pair[T]`）の中でも `T.zero()` を呼べる。
 - 関連関数には既定の本体を書けない（「an associated function of a trait cannot have a default body」）。既定の本体は `Self` の型が分からないまま一度だけ検査されるので、どの型の関数を呼ぶかを決められない。
+- `self` を受け取る既定のメソッド本体から `Self.tag()` のように関連関数を呼ぶ記述は、凍結された Stage 0 インタプリタでは `Self` の制約不足として `SHK-T007` になる。Stage 2 コンパイラ（#786）は単相化によって `Self` を具象型へ解決するため、`native`・`wasm-gc`・`wasm`・`wasip2`・`js` の各コンパイル先でそのまま動作する。Stage 0 との互換が必要なコードは `impl` 本体の中から `Self.tag()` を呼ぶ。
 - 関連関数を宣言するトレイトは `dyn` にできない。値がないので、どの型の関数を呼ぶかを実行時に決められない。
 - 値に対して `x.zero()` と書くと「'zero' is an associated function without self: call it on the type, as in Sum.zero()」になる。
 

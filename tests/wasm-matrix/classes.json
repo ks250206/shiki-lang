@@ -35,6 +35,6 @@
 {"id": "binary-layout", "owner": "#657", "title": "Bitfields and binary layouts", "pattern": "Core binary layout", "reproduction": "examples/bitfields.shiki"},
 {"id": "proof-syntax", "owner": "#657", "title": "Contracts, quantifiers and lemmas in executable code", "pattern": "Core (expression|function modifier|binding i|method is_permutation_of)$", "reproduction": "examples/science.shiki"},
 {"id": "quantity", "owner": "#657", "title": "Quantity and Complex arithmetic", "pattern": "Core (method (mul|div|abs)|quantity method @to|call Complex)$", "reproduction": "tests/wasm-matrix/gaps/quantity.shiki"},
-{"id": "collection", "owner": "#657", "title": "Deque, Soa, EnumSet and GcHeap", "pattern": "Core (type )?(Deque|Soa|EnumSet|GcHeap)|method reachable$", "reproduction": "examples/gc.shiki"},
-{"id": "core-language", "owner": "#657", "title": "Remaining methods, patterns and generic forms of the shared lowering", "pattern": "unsupported Core (lambda$|method |binding |pattern|prelude |missing type|constructor|loop exit|format (specifier|template)|Never|\\*\\*|S\\.Item)", "reproduction": "examples/fft/main.shiki"}
+{"id": "collection", "owner": "#657", "title": "Deque, Soa, EnumMap, EnumSet and GcHeap", "pattern": "Core (type )?(Deque|Soa|EnumMap|EnumSet|GcHeap)|method reachable$", "reproduction": "examples/gc.shiki"},
+{"id": "core-language", "owner": "#657", "title": "Remaining methods, patterns and generic forms of the shared lowering", "pattern": "unsupported Core (lambda$|method |binding |pattern|prelude |missing type|constructor|loop exit|format (specifier|template)|Never|\\*\\*|S\\.Item|in$|T$|call (@default|[A-Z]\\w*@default)$|choice between the implementations of method )", "reproduction": "examples/fft/main.shiki"}
 ]

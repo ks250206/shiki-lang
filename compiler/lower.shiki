@@ -4163,45 +4163,169 @@ fn bound_arguments(cx: Context, receiver: Int, member: String) -> Option[Array[t
   None
 }
 
-// The trait that declares an associated function `name` called on a type
-// parameter (`T.label(...)`) or `Self` (`Self.label(...)`), or "".
-fn static_bound_trait(cx: Context, owner: Int, name: String) -> String {
+// The trait and optional instantiated trait arguments that declare an
+// associated function `name` called on a type parameter (`T.label(...)`) or
+// `Self` (`Self.label(...)`). Rejects ambiguous multiple bounds.
+fn static_bound(cx: Context, owner: Int, name: String, at: ir.Span) -> Result[(String, Option[Array[types.Ty]]), Problem] {
   let param = match cx.arena[owner].kind {
     Syntax.Expr(ExprKind.Var(n)) => n.text,
-    _ => return "",
+    _ => return Ok(("", None)),
   }
   if !cx.names.contains(param) && param != "Self" {
-    return ""
+    return Ok(("", None))
   }
   let f = cx.p.functions[cx.source]
-  let mut bounds: Array[String] = []
+  let mut matched: Array[(String, Option[Array[types.Ty]])] = []
+  let mut keys: Set[String] = Set.new()
   for b in infer.bounds_of(f.function.signature) {
-    if b.param.text == param { bounds = bounds.push(resolve.canonical(cx.p.g, f.home, resolve.head(b.bound))) }
+    if b.param.text != param { continue }
+    let q = resolve.canonical(cx.p.g, f.home, resolve.head(b.bound))
+    let tr = match cx.p.table.traits.get(q) { Some(i) => i, None => continue }
+    for (j, slot) in cx.p.slots[tr].iter().enumerate() {
+      if slot.name.text != name || !slot.params.is_empty() && slot.params[0].name.text == "self" { continue }
+      let declaring = cx.p.owners[tr][j].0
+      let mut bound_args: Option[Array[types.Ty]] = None
+      if declaring == q {
+        let mut out: Array[types.Ty] = []
+        for a in resolve.arguments(b.bound) {
+          if let Ok(lowered) = resolve.lower(cx.p.g, f.home, f.generics, a) {
+            out = out.push(mono.instantiate(cx.p, lowered, cx.names, cx.args))
+          }
+        }
+        if !out.is_empty() { bound_args = Some(out) }
+      }
+      let mut key = declaring
+      if let Some(ts) = bound_args {
+        key += "[" + ts.iter().map(fn(t: types.Ty) { types.key(t) }).collect().join(",") + "]"
+      }
+      if !keys.contains(key) {
+        keys = keys.insert(key)
+        matched = matched.push((declaring, bound_args))
+      }
+    }
   }
   if param == "Self" && cx.source >= cx.p.roots {
     let m = cx.p.methods[cx.source - cx.p.roots]
-    if m.interface != "" { bounds = bounds.push(m.interface) }
-  }
-  for q in bounds {
-    if let Some(tr) = cx.p.table.traits.get(q) {
-      for (j, slot) in cx.p.slots[tr].iter().enumerate() {
-        if slot.name.text == name && (slot.params.is_empty() || slot.params[0].name.text != "self") {
-          return cx.p.owners[tr][j].0
+    if m.interface != "" {
+      if let Some(tr) = cx.p.table.traits.get(m.interface) {
+        for (j, slot) in cx.p.slots[tr].iter().enumerate() {
+          if slot.name.text != name || !slot.params.is_empty() && slot.params[0].name.text == "self" { continue }
+          let declaring = cx.p.owners[tr][j].0
+          if !keys.contains(declaring) {
+            keys = keys.insert(declaring)
+            matched = matched.push((declaring, None))
+          }
         }
       }
     }
   }
-  ""
+  if matched.len() > 1 {
+    return Err(hir.reject(at, "ambiguous associated function " + name))
+  }
+  if matched.len() == 1 { Ok(matched[0]) } else { Ok(("", None)) }
 }
 
-// The type that `Owner.member(...)` or `T.member(...)` names, when `member` is
-// a trait function without a receiver.
-fn static_owner(cx: Context, s: State, id: Int, c: Array[Int], member: ast.Name) -> Option[types.Ty] {
-  let owner = c[0]
-  // `Box[Int].make()` of a specialized impl.
+// Strict unification of a declared signature type against an actual call type
+// for concrete static associated calls (`Box.pair(...)`, `Box.retag(...)`).
+fn unify_static(written: types.Ty, actual: types.Ty, env: Map[String, types.Ty]) -> Option[Map[String, types.Ty]] {
+  match written {
+    types.Ty.TyParam(n) => match env.get(n) {
+      Some(prev) => if prev == actual { Some(env) } else { None },
+      None => Some(env.insert(n, actual)),
+    },
+    types.Ty.TyProj(_, _) | types.Ty.TyOther(_) => Some(env),
+    _ => {
+      let ps = types.parts(written)
+      let xs = types.parts(actual)
+      if ps.is_empty() && xs.is_empty() {
+        return if written == actual { Some(env) } else { None }
+      }
+      if ps.len() != xs.len() || types.head(written) != types.head(actual) {
+        return None
+      }
+      let mut out = env
+      for i in 0..<ps.len() {
+        out = unify_static(ps[i], xs[i], out)?
+      }
+      Some(out)
+    },
+  }
+}
+
+// Resolve a concrete static associated call (`Owner.member(...)`) by unifying
+// each candidate's declared parameter and return types against the actual call
+// arguments and expected return type.
+fn dispatch_static_concrete(cx: Context, s: State, owner_name: String, name: ast.Name, pick: Pick, vs: Array[Int], result: types.Ty, t: Ty, at: ir.Span) -> Out {
+  let mut found: Array[(hir.Method, Array[types.Ty])] = []
+  let mut saw_open = false
+  for m in cx.p.methods {
+    if m.member != name.text || m.owner != owner_name { continue }
+    let f = cx.p.functions[m.source]
+    if f.params.len() != pick.given.len() { continue }
+    let mut env: Map[String, types.Ty] = Map.new()
+    let mut ok = true
+    for i in 0..<f.params.len() {
+      match unify_static(f.params[i], pick.given[i], env) {
+        Some(next) => { env = next },
+        None => {
+          ok = false
+          break
+        },
+      }
+    }
+    if !ok { continue }
+    match unify_static(f.result, result, env) {
+      Some(next) => { env = next },
+      None => continue,
+    }
+    let names = mono.parameters(f)
+    let mut values: Array[types.Ty] = []
+    let mut open = false
+    for p in names {
+      match env.get(p) {
+        Some(v) => { values = values.push(v) },
+        None => {
+          open = true
+          break
+        },
+      }
+    }
+    if open {
+      saw_open = true
+      continue
+    }
+    let mut consistent = true
+    for i in 0..<f.params.len() {
+      if types.show(f.params[i]).contains(".") && mono.instantiate(cx.p, f.params[i], names, values) != pick.given[i] {
+        consistent = false
+        break
+      }
+    }
+    if !consistent { continue }
+    if types.show(f.result).contains(".") && mono.instantiate(cx.p, f.result, names, values) != result { continue }
+    if mono.oversized(values) {
+      return Err(hir.reject(at, "type limit"))
+    }
+    found = found.push((m, values))
+  }
+  if found.is_empty() {
+    return Err(hir.reject(at, if saw_open { "open instance" } else { "method " + name.text }))
+  }
+  let (chosen, values) = choose_method(cx, found, pick, name.text, at)?
+  let (next, index) = instance(s, chosen.source, values, at)?
+  let job = next.jobs.items[index]
+  let row = mono.row(cx.p, cx.p.functions[job.source], job, at)?
+  emit(cx, next, at, t, Op.Call(ir.Callee.Direct(index), vs, row))
+}
+
+// Whether `Owner.member(...)` or `T.member(...)` is a static trait associated
+// function call: either `Some(ty)` for a known concrete receiver (`T` or `Self`)
+// or `None` paired with `owner_name` for a concrete type name whose impl type
+// arguments are inferred from the method signature.
+fn static_target(cx: Context, s: State, owner: Int, member: ast.Name) -> Option[(Option[types.Ty], String)] {
   if let Some(chosen) = selection(cx, member) {
     if chosen.id.is_some_and(fn(it: resolve.ImplId) { static_member(cx.p, it, member.text) }) {
-      return Some(mono.instantiate(cx.p, chosen.receiver, cx.names, cx.args))
+      return Some((Some(mono.instantiate(cx.p, chosen.receiver, cx.names, cx.args)), ""))
     }
   }
   let n = match cx.arena[owner].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return None }
@@ -4210,13 +4334,13 @@ fn static_owner(cx: Context, s: State, id: Int, c: Array[Int], member: ast.Name)
   }
   for i in 0..<cx.names.len() {
     if cx.names[i] == n.text {
-      return Some(cx.args[i])
+      return Some((Some(cx.args[i]), ""))
     }
   }
   if n.text == "Self" {
     for m in cx.p.methods {
       if m.source == cx.source {
-        return Some(if m.owner == "" { cx.args[0] } else if m.id.is_some() { mono.instantiate(cx.p, m.receiver, cx.names, cx.args) } else { types.Ty.TyNamed(m.owner, cx.args) })
+        return Some((Some(if m.owner == "" { cx.args[0] } else if m.id.is_some() { mono.instantiate(cx.p, m.receiver, cx.names, cx.args) } else { types.Ty.TyNamed(m.owner, cx.args) }), ""))
       }
     }
     return None
@@ -4226,23 +4350,14 @@ fn static_owner(cx: Context, s: State, id: Int, c: Array[Int], member: ast.Name)
     None => {
       // `Int.zero()` of a trait that a built-in type implements.
       let t = types.named(n.text, [])
-      return if cx.p.methods.iter().any(fn(m: hir.Method) { m.member == member.text && m.owner == types.constructor(t) }) { Some(t) } else { None }
+      let owner_name = types.constructor(t)
+      return if cx.p.methods.iter().any(fn(m: hir.Method) { m.member == member.text && m.owner == owner_name }) { Some((None, owner_name)) } else { None }
     },
   }
   if cx.p.table.traits.contains_key(q) {
     return None
   }
-  match inferred(cx, id) {
-    Ok(types.Ty.TyNamed(r, args)) if r == q => return Some(types.Ty.TyNamed(q, args)),
-    _ => (),
-  }
-  for child in c[1..<c.len()] {
-    match inferred(cx, child) {
-      Ok(types.Ty.TyNamed(r, args)) if r == q => return Some(types.Ty.TyNamed(q, args)),
-      _ => (),
-    }
-  }
-  Some(types.Ty.TyNamed(q, []))
+  Some((None, q))
 }
 
 // Whether the impl defines `member` as a function without a receiver.
@@ -9998,9 +10113,8 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return emit(cx, s, at, cx.result, Op.Field(v, i))
     },
-    ExprKind.Method(n) if cx.p.table.language.members && static_owner(cx, initial, id, c, n).is_some() => {
-      let owner = static_owner(cx, initial, id, c, n).unwrap()
-      let wanted = static_bound_trait(cx, c[0], n.text)
+    ExprKind.Method(n) if cx.p.table.language.members && static_target(cx, initial, c[0], n).is_some() => {
+      let (known, owner_name) = static_target(cx, initial, c[0], n).unwrap()
       let local_params = if owners.any(cx.p) { direct_local_params_by_decl(cx, n) } else { [] }
       let mut s = initial
       let mut vs: Array[Int] = []
@@ -10020,7 +10134,16 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
         vs = vs.push(v)
         given = given.push(inferred(cx, child).unwrap_or(types.Ty.TyOther("?")))
       }
-      return conclude(cx, initial, dispatch_in(cx, s, owner, n.text, wanted, Pick { chosen: selection(cx, n), site: hir.key(hir.span(cx.file, n.span)), given, result: inferred(cx, id).ok(), ..any_method() }, vs, mono.close(cx.p, inferred(cx, id)?, at)?, at)?, at)
+      let result = inferred(cx, id)?
+      let t = mono.close(cx.p, result, at)?
+      let call = match known {
+        Some(owner) => {
+          let (wanted, bound) = static_bound(cx, c[0], n.text, at)?
+          dispatch_in(cx, s, owner, n.text, wanted, Pick { chosen: selection(cx, n), site: hir.key(hir.span(cx.file, n.span)), bound, given, result: Some(result) }, vs, t, at)?
+        },
+        None => dispatch_static_concrete(cx, s, owner_name, n, Pick { chosen: selection(cx, n), site: hir.key(hir.span(cx.file, n.span)), bound: None, given, result: Some(result) }, vs, result, t, at)?,
+      }
+      return conclude(cx, initial, call, at)
     },
     ExprKind.Method(_) if pushes_scalar(cx, id) && pushes_scalar(cx, c[0]) => return push_chain(cx, initial, id),
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
@@ -11402,4 +11525,29 @@ fn trait_associated_functions_in_wasm_and_js_profiles() {
       assert false
     },
   }
+
+  // P1-2: concrete generic static calls unify declared params and result rather
+  // than guessing from the return type or first matching argument.
+  let concrete_src = "trait Tag { fn tag() -> String }\ntrait Pair { fn pair(count: Box[Int], value: Self) -> String }\ntrait Retag { fn retag(value: Self) -> Box[Int] }\nstruct Box[T] { inner: T }\nimpl Tag for U8 { fn tag() -> String { \"u8\" } }\nimpl Tag for String { fn tag() -> String { \"string\" } }\nimpl[T: Tag] Pair for Box[T] { fn pair(count: Box[Int], value: Self) -> String { T.tag() } }\nimpl[T: Tag] Retag for Box[T] { fn retag(value: Self) -> Box[Int] { Box { inner: T.tag().len() } } }\nfn main() effects { Console } {\n  println(Box.pair(Box { inner: 1 }, Box { inner: 2u8 }))\n  println(Box.pair(Box { inner: 1 }, Box { inner: \"hi\" }))\n  println(Box.retag(Box { inner: \"a\" }).inner)\n}\n"
+  let concrete_checked = check.check_package([("@", concrete_src)]).unwrap()
+  let concrete_prog = core(hir.portable_wasm(concrete_checked, true, features.wasm()).unwrap()).unwrap()
+  assert !concrete_prog.functions.is_empty()
+
+  // P2-1: ambiguous associated function across multiple bounds is rejected.
+  let ambig_src = "trait A { fn tag() -> String }\ntrait B { fn tag() -> String }\nfn f[T: B + A]() -> String { T.tag() }\nfn main() {}\n"
+  match check.check_package([("@", ambig_src)]) {
+    Err(d) => {
+      assert d.code == "SHK-T007" && d.message.contains("ambiguous associated function 'tag'")
+    },
+    Ok(_) => {
+      assert false
+    },
+  }
+
+  // P2-2: generic trait bounds (`T: Make[Int]` vs `T: Make[String]`) disambiguate
+  // static associated calls via `Pick.bound`.
+  let make_src = "trait Make[A] { fn make() -> Self }\nstruct Item { kind: String }\nimpl Make[Int] for Item { fn make() -> Self { Item { kind: \"int\" } } }\nimpl Make[String] for Item { fn make() -> Self { Item { kind: \"string\" } } }\nfn via_int[T: Make[Int]]() -> T { T.make() }\nfn via_str[T: Make[String]]() -> T { T.make() }\nfn main() effects { Console } {\n  let a: Item = via_int()\n  let b: Item = via_str()\n  println(a.kind + \",\" + b.kind)\n}\n"
+  let make_checked = check.check_package([("@", make_src)]).unwrap()
+  let make_prog = core(hir.portable_wasm(make_checked, true, features.wasm()).unwrap()).unwrap()
+  assert !make_prog.functions.is_empty()
 }
