@@ -1,12 +1,12 @@
 //! ADR 0282. Whole-array forms of the prelude's sorts and traversals. Each
 //! has a portable Core body with the same result, which also runs whenever
 //! the runtime does not cover a layout.
-use super::{IrTy, ir};
+use super::{IrTy, abi, ir};
 use ir::Program;
 use ir::core::Function;
 
 /// The private operation of `shiki_rt_simd`, mirrored in `sequence.c`.
-pub(super) fn kernel(p: &Program<Function>, f: &Function) -> Option<u32> {
+pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> Option<u32> {
     let s = &f.signature;
     let (module, name) = s.item.name.rsplit_once("::")?;
     if !matches!(module, "<prelude>" | "std::wasmgc_prelude") {
@@ -34,6 +34,13 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function) -> Option<u32> {
             if **e == IrTy::String && s.result == IrTy::String =>
         {
             8
+        }
+        ("string_to_f64", [IrTy::String])
+            if option_repr
+                && matches!(&s.result, IrTy::Adt(id, args)
+                if abi::is_builtin_option_adt(&p.adts[id.0]) && args.as_slice() == [IrTy::F64]) =>
+        {
+            9
         }
         _ => return None,
     };

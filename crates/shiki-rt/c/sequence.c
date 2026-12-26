@@ -2,7 +2,7 @@
    (ADR 0282). `native_codegen/sequence.rs` selects them at function entry
    by name; SIMD_FALLBACK runs the verified Core body instead. */
 enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
-       SEQ_CONCAT, SEQ_JOIN };
+       SEQ_CONCAT, SEQ_JOIN, SEQ_PARSE_F64 };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -338,6 +338,15 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   Slot a = f->slots[s->ids[0]];
   size_t n;
   int ok = 0;
+  if (op == SEQ_PARSE_F64 && a.kind == TEXT) {
+    double v;
+    int some = parse_f64(f->counts, a.ptr, a.u.len, &v) && isfinite(v);
+    f->slots[s->dst] = some
+      ? (Slot){.kind = INLINE, .word = 1, .ptr = "Some", .inner = FLOAT64,
+               .u.payload = (int64_t)fmBits(v)}
+      : (Slot){.kind = TAG, .ptr = "None"};
+    return 0;
+  }
   if (op == SEQ_CONCAT || op == SEQ_JOIN) {
     if (s->n != 2) return SIMD_FALLBACK;
     Slot b = f->slots[s->ids[1]];

@@ -1305,7 +1305,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         option_repr
             .then(|| crate::native_codegen::columnar::kernel(p, f))
             .flatten()
-            .or_else(|| crate::native_codegen::sequence::kernel(p, f))
+            .or_else(|| crate::native_codegen::sequence::kernel(p, f, option_repr))
             .or_else(|| crate::simd::native_kernel(&f.signature.item.name, params.len()))
     };
     let extra = insert || kernel.is_some() || adapter.is_some();

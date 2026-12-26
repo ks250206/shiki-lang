@@ -1157,6 +1157,24 @@ static double canonical_nan(double v) {
   return isnan(v) ? fmWords(0x7ff80000, 0) : v;
 }
 
+/* Views need a terminator even when their owner has more bytes.
+   Keep op 74's historical zero for absent input or allocation failure.
+   Callers parsing an Option must use the separate success flag. */
+static int parse_f64(Counts *counts, const void *ptr, size_t len, double *value) {
+  char local[128], *end;
+  *value = 0;
+  if (!len || !ptr || len == SIZE_MAX) return 0;
+  char *s = len < sizeof local ? local : rt_malloc(counts, len + 1);
+  if (!s) return 0;
+  rt_copy(counts, s, ptr, len);
+  s[len] = 0;
+  double v = strtod(s, &end);
+  int ok = end == s + len && !strchr(" \t\r\n\v\f", s[0]) && !strpbrk(s, "xX(");
+  if (s != local) free(s);
+  *value = ok ? v : NAN;
+  return ok;
+}
+
 static int64_t rt_number(Counts *counts, U op, int64_t x, int64_t y, int64_t cmp,
                            const void *ptr, size_t len) {
   double a, b, v;
@@ -1179,16 +1197,8 @@ static int64_t rt_number(Counts *counts, U op, int64_t x, int64_t y, int64_t cmp
   case 72: v = fmPow(a,b); break;
   case 73: return !!isfinite(a);
   case 74: case 75: {
-    if (!len || !ptr || len == SIZE_MAX) return 0;
-    char *s = rt_malloc(counts, len+1), *end;
-    if (!s) return 0;
-    rt_copy(counts, s, ptr, len);
-    s[len] = 0;
-    v = strtod(s, &end);
-    int ok = end == s+len && !strchr(" \t\r\n\v\f", s[0]) && !strpbrk(s, "xX(");
-    free(s);
+    int ok = parse_f64(counts, ptr, len, &v);
     if (op == 75) return ok;
-    if (!ok) v = NAN;
     break;
   }
   case 76: v = (double)x; break;

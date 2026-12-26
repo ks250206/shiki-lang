@@ -494,8 +494,31 @@ static void bulk_sequences(void) {
   assert(c.free_count == c.alloc_count);
 }
 
+static void parse_views(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Frame *f = root(&ctx, &c, 2);
+  U ids[] = {0};
+  Site *s = site(1, 1, ids, NULL, NULL, 0);
+  Slot *r = f->slots;
+  char bytes[128];
+  memset(bytes, '1', sizeof bytes);
+  r[0] = (Slot){.kind = TEXT, .ptr = bytes, .u.len = 127};
+  fail_at = requests;
+  assert(!sequence(&ctx, f, s, SEQ_PARSE_F64) && r[1].kind == INLINE);
+  r[0].u.len = sizeof bytes;
+  assert(!sequence(&ctx, f, s, SEQ_PARSE_F64) && r[1].kind == TAG);
+  fail_at = SIZE_MAX;
+  assert(!sequence(&ctx, f, s, SEQ_PARSE_F64) && r[1].kind == INLINE);
+  r[0] = (Slot){.kind = TEXT, .ptr = "-0.25more", .u.len = 5};
+  assert(!sequence(&ctx, f, s, SEQ_PARSE_F64) && r[1].kind == INLINE);
+  assert((uint64_t)r[1].u.payload == fmBits(-0.25));
+  finish(f);
+}
+
 int main(void) {
   bulk_sequences();
+  parse_views();
   fixed_kinds();
   cell_payload();
   complex_pairs();
