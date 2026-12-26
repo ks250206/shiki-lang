@@ -192,6 +192,14 @@ fn deferred_arithmetic_and_raw_nan_bits() {
 fn bits(x: F64) -> Int { 0 }
 fn raw(x: Int) -> F64 { 0.0 }
 fn order(x: F64, y: F64) -> Int { 0 }
+struct Sample { raw: F64, root: F64 }
+fn roots(mut rows: Array[Sample]) -> Array[Sample] {
+  for j in 0..<rows.len() {
+    let r = rows[j]
+    rows[j] = Sample { raw: r.raw, root: r.raw.sqrt() }
+  }
+  rows
+}
 fn chain(x: F64) -> F64 { ((x + 1.0) * x - x).sqrt() / x }
 fn choose(x: F64, keep: Bool) -> F64 { if keep { x } else { x + 1.0 } }
 fn main() effects { Console } {
@@ -199,6 +207,9 @@ fn main() effects { Console } {
   for word in [9218868437227405313, 9221120237041090626, -2251799813685182] {
     let x = raw(word)
     let y = chain(x)
+    let r = Sample { raw: x, root: 0.0 }
+    let samples = roots([r,r,r])
+    assert bits(samples[2].raw) == word && bits(samples[2].root) == canon
     assert bits(x) == word && bits(choose(x, true)) == word
     assert bits(choose(x, false)) == canon && bits(y) == canon
     assert bits(x + x) == canon && bits(x - x) == canon

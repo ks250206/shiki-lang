@@ -123,6 +123,7 @@ struct Slots<'a, 'b, M> {
     option_repr: bool,
     regs: BTreeMap<ValueId, scalar::Register>,
     deferred: BTreeSet<ValueId>,
+    integers: BTreeMap<ValueId, i64>,
     /// Options kept in registers. Empty in a function with a Slot frame.
     pairs: BTreeMap<ValueId, direct::Pair>,
     heap: Option<heap::Bundles>,
@@ -1884,6 +1885,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         row_slot: None,
         stage_row: false,
         row_target: None,
+        integers: f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|i| match i.op {
+                Op::Literal(Literal::Int(n)) => Some((i.result.id, n)),
+                _ => None,
+            })
+            .collect(),
         deferred: if tracking {
             BTreeSet::new()
         } else {
@@ -1948,7 +1958,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         && !tracking
         && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
     {
-        version::analyze(f, &mut s.body.b, &s.regs, &dots, plan, &s.proofs)
+        version::analyze(
+            &s.integers,
+            p,
+            f,
+            &mut s.body.b,
+            &s.regs,
+            &dots,
+            plan,
+            &s.proofs,
+        )
     } else {
         BTreeMap::new()
     };
@@ -2073,6 +2092,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }
         for (at, (inst, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
             let d = &inst.result;
+            if active.is_some() && s.promoted_row(inst) {
+                continue;
+            }
             s.stage_row = layout.is_none() && s.rc && matches!(inst.op, Op::Record(_))
                 && block.instructions.get(at + 1).is_some_and(|next|
                     matches!(next.op, Op::Update { value, .. } | Op::Push(_, value) if value == d.id)
@@ -2704,18 +2726,29 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 .iter()
                 .map(|&(param, v)| (param, s.edge_value(param, v)))
                 .collect();
-            // The clone never moves its one owner out of the header
-            // Slot. Only scalar copies remain on its internal edges.
-            if let Some(&dest) = active
-                .filter(|v| v.arrays.write.is_some())
-                .and_then(|v| v.blocks.get(&e.target.0))
-            {
-                debug_assert!(edge.src.len() <= 1 && edge.moves.iter().all(|m| *m == 1));
-                for (id, value) in copies {
-                    s.define(id, value);
+            // Keep the owners in their original header Slots. Virtual records
+            // have no runtime owners, tokens or cleanup until the normal exit.
+            if let Some(v) = active {
+                if let Some(&dest) = v.blocks.get(&e.target.0) {
+                    if bi == v.latch
+                        && let Some((dst, src)) = v.arrays.carried
+                    {
+                        for ((to, _), (from, _)) in
+                            s.promoted.rows[&dst].iter().zip(&s.promoted.rows[&src])
+                        {
+                            let value = s.body.b.use_var(*from);
+                            s.body.b.def_var(*to, value);
+                        }
+                    }
+                    for (id, value) in copies {
+                        s.define(id, value);
+                    }
+                    s.body.b.ins().jump(dest, &[]);
+                    continue;
                 }
-                s.body.b.ins().jump(dest, &[]);
-                continue;
+                if let Some((id, ptr)) = s.promoted.writeback {
+                    s.store_row(id, ptr);
+                }
             }
             let kept = edge.keep_in_place(&s.map, transfer);
             let mut dead = s.map.dead(plan, f, bi, e.target, false);

@@ -66,8 +66,8 @@ pub(crate) fn predecessors(f: &Function) -> Vec<Vec<usize>> {
     preds
 }
 
-/// A strict upper bound and a nonnegative induction variable. Only
-/// `array` can be used to select an array lane. Byte lengths never qualify.
+/// A strict upper bound. Only `counted_loops` certifies nonnegative starts.
+/// Use `array` to select an array lane. Byte lengths never qualify.
 pub(crate) struct CountedLoop {
     pub header: usize,
     pub body: usize,
@@ -77,10 +77,21 @@ pub(crate) struct CountedLoop {
     pub array: Option<ValueId>,
     #[cfg(not(target_family = "wasm"))]
     pub byte_bound: bool,
-    increments: Vec<ValueId>,
+    pub(crate) increments: Vec<ValueId>,
+    pub(crate) dynamic_start: bool,
 }
 
 pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLoop> {
+    loop_headers(f, preds, false)
+}
+
+/// The versioner can additionally guard the actual counter on entry. It
+/// must verify that its private latch passes one of the recorded increments.
+pub(crate) fn loop_headers(
+    f: &Function,
+    preds: &[Vec<usize>],
+    guard_start: bool,
+) -> Vec<CountedLoop> {
     let ops: BTreeMap<_, _> = f
         .blocks
         .iter()
@@ -122,6 +133,7 @@ pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLo
             continue;
         }
         let mut init = false;
+        let mut dynamic_start = false;
         let mut increments = Vec::new();
         let valid = preds[h].iter().all(|&from| {
             let block = &f.blocks[from];
@@ -147,6 +159,11 @@ pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLo
                         increments.push(v);
                         true
                     }
+                    _ if guard_start => {
+                        init = true;
+                        dynamic_start = true;
+                        true
+                    }
                     _ => false,
                 }
             };
@@ -170,6 +187,7 @@ pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLo
                     _ => None,
                 },
                 increments,
+                dynamic_start,
             });
         }
     }

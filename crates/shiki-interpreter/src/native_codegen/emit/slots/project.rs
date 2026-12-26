@@ -384,6 +384,53 @@ pub(super) struct Reads {
     pub views: BTreeMap<ValueId, usize>,
 }
 
+// Follow a small direct call chain (e.g. shading a selected sphere). The
+// callee may project children or forward the row to another such callee.
+// Any escape, block argument, recursion beyond the budget, or unknown use
+// requires a detached value. The row view owns a reference throughout.
+fn projection_call(p: &Program<Function>, op: &Op, v: ValueId, budget: &mut usize) -> bool {
+    let Op::Call {
+        target: Callee::Direct(id),
+        args,
+        ..
+    } = op
+    else {
+        return false;
+    };
+    let f = &p.functions[id.0];
+    if f.declaration.is_some()
+        || f.lifted.is_some()
+        || f.blocks.is_empty()
+        || f.blocks[0].params.len() != args.len()
+        || f.prelude_item().is_some()
+    {
+        return false;
+    }
+    for (&arg, param) in args.iter().zip(&f.blocks[0].params) {
+        if v != arg {
+            continue;
+        }
+        for b in &f.blocks {
+            let Some(remaining) = budget.checked_sub(b.instructions.len() + 1) else {
+                return false;
+            };
+            *budget = remaining;
+            if ir::seq::exit_uses(&b.terminator.as_ref().unwrap().kind).contains(&param.id) {
+                return false;
+            }
+            for i in &b.instructions {
+                if !matches!(i.op, Op::Field(..))
+                    && ir::seq::operands(&i.op).contains(&param.id)
+                    && !projection_call(p, &i.op, param.id, budget)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 pub(super) fn projections(
     p: &Program<Function>,
     f: &Function,
@@ -408,6 +455,7 @@ pub(super) fn projections(
     if arrays.is_empty() {
         return reads;
     }
+    let mut call_budget = 256;
     for b in &f.blocks {
         for i in &b.instructions {
             if let Op::Field(x, k) = i.op {
@@ -422,7 +470,9 @@ pub(super) fn projections(
             }
             for v in ir::seq::operands(&i.op) {
                 reads.scalar.remove(&v);
-                arrays.remove(&v);
+                if arrays.contains_key(&v) && !projection_call(p, &i.op, v, &mut call_budget) {
+                    arrays.remove(&v);
+                }
             }
         }
         for v in ir::seq::exit_uses(&b.terminator.as_ref().unwrap().kind) {
@@ -452,6 +502,7 @@ pub(super) fn projections(
                         }
                     }
                     Op::Call { args, .. } => {
+                        live.extend(args.iter().filter(|v| arrays.contains_key(v)).copied());
                         for x in &live {
                             if arrays.get(x).is_some_and(|(array, _)| args.contains(array)) {
                                 arrays.remove(x);
@@ -508,5 +559,107 @@ impl<M: Module> Slots<'_, '_, M> {
             self.fill(out, 5, 0, zero, [h, data, len]);
             self.mark_loan(id, out);
         }
+    }
+}
+
+// Match the full physical shape. Both six and seven scalar fields use 56
+// bytes. Rows with child owners permit only borrowed scalar projections.
+impl<M: Module> Slots<'_, '_, M> {
+    pub(super) fn guard_row(
+        &mut self,
+        owner: Value,
+        row: version::Row,
+        embedded: bool,
+        fallback: Block,
+    ) {
+        use shiki_rt::layout::{DESC_ARITY, DESC_KINDS, DESC_REFS, H_DESC, ROWS, STORAGE, TYPED};
+        let flags = MemFlagsData::trusted();
+        let b = &mut self.body.b;
+        let desc = b.ins().load(I64, flags, owner, H_DESC);
+        let present = b.ins().icmp_imm_s(IntCC::NotEqual, desc, 0);
+        self.require(present, fallback);
+        let b = &mut self.body.b;
+        let width = b.ins().uload16(I64, flags, desc, 0);
+        let mut ok = b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, width, row.stride(embedded));
+        for (offset, expected) in [
+            (STORAGE, if embedded { ROWS } else { TYPED }),
+            (DESC_ARITY, row.count as i32),
+            (DESC_REFS, i32::from(row.refs)),
+        ] {
+            let byte = b.ins().uload8(I32, flags, desc, offset);
+            let matches = b.ins().icmp_imm_s(IntCC::Equal, byte, i64::from(expected));
+            ok = b.ins().band(ok, matches);
+        }
+        let kinds = b.ins().load(I64, flags, desc, DESC_KINDS);
+        let matches = b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, kinds, i64::from_ne_bytes(row.kinds));
+        let ok = b.ins().band(ok, matches);
+        self.require(ok, fallback);
+    }
+
+    pub(super) fn row_address(&mut self, buffer: version::Buffer, at: Value) -> Value {
+        let b = &mut self.body.b;
+        let offset = b.ins().imul_imm_s(at, buffer.lane.width());
+        b.ins().iadd(buffer.data, offset)
+    }
+
+    pub(super) fn load_row(&mut self, fields: &[(cranelift_frontend::Variable, Type)], ptr: Value) {
+        let b = &mut self.body.b;
+        for (k, &(var, ty)) in fields.iter().enumerate() {
+            let value = b
+                .ins()
+                .load(ty, MemFlagsData::trusted(), ptr, (k * 8) as i32);
+            b.def_var(var, value);
+        }
+    }
+
+    pub(super) fn store_row(&mut self, id: ValueId, ptr: Value) {
+        let b = &mut self.body.b;
+        for (k, &(var, _)) in self.promoted.rows[&id].iter().enumerate() {
+            let value = b.use_var(var);
+            b.ins()
+                .store(MemFlagsData::trusted(), value, ptr, (k * 8) as i32);
+        }
+    }
+
+    pub(super) fn promoted_row(&mut self, i: &Instruction) -> bool {
+        let d = i.result.id;
+        match &i.op {
+            &Op::Index(a, k) if self.promoted.rows.contains_key(&d) => {
+                if self.promoted.indirect.contains(&d) {
+                    // No stores, moves or calls precede this indirect read.
+                    // Replay the iteration with real Slots for its diagnostic.
+                    let at = self.read(k);
+                    let len = self.promoted.buffers[&a].len;
+                    let fits = self.body.b.ins().icmp(IntCC::UnsignedLessThan, at, len);
+                    self.require(fits, self.promoted.fallback.unwrap());
+                } else {
+                    self.elided.0 += 1;
+                }
+                if !self.promoted.invariants.contains(&d) {
+                    let at = self.read(k);
+                    let ptr = self.row_address(self.promoted.buffers[&a], at);
+                    let vars = self.promoted.rows[&d].clone();
+                    self.load_row(&vars, ptr);
+                }
+            }
+            Op::Field(..) if self.promoted.buffers.contains_key(&d) => {}
+            &Op::Field(x, k) if self.promoted.rows.contains_key(&x) => {
+                let value = self.body.b.use_var(self.promoted.rows[&x][k.0].0);
+                self.define(d, value);
+            }
+            Op::Record(fields) if self.promoted.rows.contains_key(&d) => {
+                for &(k, v) in fields {
+                    // A record is an observable boundary for arithmetic NaNs.
+                    let value = self.read(v);
+                    self.body.b.def_var(self.promoted.rows[&d][k.0].0, value);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 }

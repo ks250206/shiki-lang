@@ -114,6 +114,35 @@ pub(super) fn inlined(
         }
 }
 
+// The caller excludes 0 and -1. Bias negative dividends before the
+// arithmetic shift to round toward zero, including when |n| is 2^63.
+// The remainder has the dividend's sign for either sign of the divisor.
+fn constant_division(b: &mut FunctionBuilder<'_>, x: Value, n: i64, rem: bool) -> Value {
+    let magnitude = n.unsigned_abs();
+    if !magnitude.is_power_of_two() {
+        // Keep a literal operand for Cranelift's reciprocal multiply rules.
+        let y = b.ins().iconst(I64, n);
+        return if rem {
+            b.ins().srem(x, y)
+        } else {
+            b.ins().sdiv(x, y)
+        };
+    }
+    let mask = (magnitude - 1) as i64;
+    let sign = b.ins().sshr_imm_u(x, 63);
+    let bias = b.ins().band_imm_s(sign, mask);
+    let biased = b.ins().iadd(x, bias);
+    if rem {
+        let low = b.ins().band_imm_s(biased, mask);
+        b.ins().isub(low, bias)
+    } else {
+        let q = b
+            .ins()
+            .sshr_imm_u(biased, i64::from(magnitude.trailing_zeros()));
+        if n < 0 { b.ins().ineg(q) } else { q }
+    }
+}
+
 fn arithmetic(op: Intrinsic) -> bool {
     use Intrinsic::*;
     matches!(op, F64Add | F64Sub | F64Mul | F64Div | F64Sqrt)
@@ -436,52 +465,165 @@ impl<M: Module> Slots<'_, '_, M> {
         })
     }
 
-    // Enter after the non-empty guard. A shared target takes the ordinary
-    // CoW path for this iteration and retries with the resulting owner.
+    pub(super) fn require(&mut self, ok: Value, fallback: Block) {
+        let b = &mut self.body.b;
+        let next = b.create_block();
+        b.ins().brif(ok, next, &[], fallback, &[]);
+        b.switch_to_block(next);
+    }
+
+    fn argument(&mut self, arg: version::Argument) -> Value {
+        match arg {
+            version::Argument::Invariant(id) => self.read(id),
+            version::Argument::Literal(n) => self.body.b.ins().iconst(I64, n),
+        }
+    }
+
+    fn guard_offset(
+        &mut self,
+        offset: &version::Offset,
+        first: Value,
+        bound: Value,
+        len: Value,
+        fallback: Block,
+    ) {
+        if let Some(arg) = offset.constant {
+            let index = self.argument(arg);
+            let fits = self.body.b.ins().icmp(IntCC::UnsignedLessThan, index, len);
+            self.require(fits, fallback);
+            return;
+        }
+        // Affine extrema occur at the endpoints, even for negative strides.
+        // Check both ends after EACH operation, never just the final index.
+        let last = self.body.b.ins().iadd_imm_s(bound, -1);
+        for mut x in [first, last] {
+            for &(_, op, arg) in &offset.steps {
+                let y = self.argument(arg);
+                let b = &mut self.body.b;
+                let (value, overflow) = match op {
+                    version::Operation::Add => b.ins().sadd_overflow(x, y),
+                    version::Operation::Sub => b.ins().ssub_overflow(x, y),
+                    version::Operation::Mul => b.ins().smul_overflow(x, y),
+                };
+                let ok = b.ins().icmp_imm_s(IntCC::Equal, overflow, 0);
+                self.require(ok, fallback);
+                x = value;
+            }
+            let fits = self.body.b.ins().icmp(IntCC::UnsignedLessThan, x, len);
+            self.require(fits, fallback);
+        }
+    }
+
+    // Dispatch only on a taken edge. Every guard fails into the original
+    // iteration, before any speculative store or observable diagnostic.
     pub(super) fn dispatch(&mut self, l: &version::Loop) -> version::Promotion {
         let mut promotion = version::Promotion {
             guarded: l.arrays.guarded.clone(),
+            safe: l.arrays.safe.clone(),
             ..Default::default()
         };
         let fallback = self.body.b.create_block();
+        promotion.indirect = l.arrays.indirect.clone();
+        promotion.fallback = Some(fallback);
         let bound = self.read(l.bound);
+        let first = self.read(l.counter);
+        if l.dynamic_start {
+            let valid = self
+                .body
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, first, 0);
+            self.require(valid, fallback);
+        }
+        for (&id, row) in &l.arrays.rows {
+            let vars = row.kinds[..row.count]
+                .iter()
+                .map(|kind| {
+                    let ty = if matches!(kind, 79 | 122) { F64 } else { I64 };
+                    (self.body.b.declare_var(ty), ty)
+                })
+                .collect();
+            promotion.rows.insert(id, vars);
+        }
+        if let Some((id, _)) = l.arrays.carried {
+            let data = self.load(id, PTR, I64);
+            let owner = self.load(id, OWNER, I64);
+            let borrowed = self.load(id, BORROWED, I32);
+            let unique = self.unique_buffer(owner, data, borrowed);
+            self.require(unique, fallback);
+            self.guard_row(owner, l.arrays.rows[&id], false, fallback);
+            self.load_row(&promotion.rows[&id], data);
+            promotion.writeback = Some((id, data));
+        }
         for (pos, (&source, &lane)) in l.arrays.lanes.iter().enumerate() {
-            let len = self.load(source, LEN, I64);
-            // Do not touch the Header of a possibly empty second input.
+            let (owner, data, len) = if let Some(&(parent, k)) = l.arrays.projections.get(&source) {
+                let lanes = self.heap_field(parent, k, direct::Pass::View(4));
+                (lanes[0], lanes[1], lanes[2])
+            } else {
+                (
+                    self.load(source, OWNER, I64),
+                    self.load(source, PTR, I64),
+                    self.load(source, LEN, I64),
+                )
+            };
+            // With a nonnegative start, a taken edge implies bound > 0.
+            // In particular never inspect the Header of an empty input.
             if Some(source) != l.exact {
-                let b = &mut self.body.b;
-                let valid = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, len, bound);
-                let inspect = b.create_block();
-                b.ins().brif(valid, inspect, &[], fallback, &[]);
-                b.switch_to_block(inspect);
+                let valid = self
+                    .body
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, len, bound);
+                self.require(valid, fallback);
             }
-            let data = self.load(source, PTR, I64);
-            let owner = self.load(source, OWNER, I64);
+            for (_, offset) in l.arrays.offsets.iter().filter(|(a, _)| *a == source) {
+                self.guard_offset(offset, first, bound, len, fallback);
+            }
             let writable = if Some(source) == l.arrays.write {
                 let borrowed = self.load(source, BORROWED, I32);
-                Some(self.unique_buffer(owner, data, borrowed))
+                let unique = self.unique_buffer(owner, data, borrowed);
+                // Header.len counts initialized children. Packed numeric
+                // lanes have none and use the Slot's length exclusively.
+                if matches!(lane, version::Lane::Row(_)) {
+                    let b = &mut self.body.b;
+                    let total =
+                        b.ins()
+                            .load(I64, MemFlagsData::trusted(), owner, shiki_rt::layout::H_LEN);
+                    let full = b.ins().icmp(IntCC::Equal, len, total);
+                    Some(b.ins().band(unique, full))
+                } else {
+                    Some(unique)
+                }
             } else {
                 None
             };
+            if let version::Lane::Row(row) = lane {
+                self.guard_row(owner, row, true, fallback);
+            }
             let b = &mut self.body.b;
             let width = b
                 .ins()
                 .uload16(I64, MemFlagsData::trusted(), owner, LANE_WIDTH);
             let hit = b.ins().icmp_imm_s(IntCC::Equal, width, lane.width());
             let hit = writable.map_or(hit, |ok| b.ins().band(hit, ok));
-            let last = pos + 1 == l.arrays.lanes.len();
-            let next = if last {
-                l.blocks[&l.first]
+            let last = pos + 1 == l.arrays.lanes.len() && l.arrays.invariants.is_empty();
+            if last {
+                b.ins().brif(hit, l.blocks[&l.first], &[], fallback, &[]);
             } else {
-                b.create_block()
-            };
-            b.ins().brif(hit, next, &[], fallback, &[]);
-            if !last {
-                b.switch_to_block(next);
+                self.require(hit, fallback);
             }
             promotion
                 .buffers
                 .insert(source, version::Buffer { lane, data, len });
+        }
+        if !l.arrays.invariants.is_empty() {
+            for (&id, &(source, arg)) in &l.arrays.invariants {
+                let at = self.argument(arg);
+                let row = self.row_address(promotion.buffers[&source], at);
+                self.load_row(&promotion.rows[&id], row);
+                promotion.invariants.insert(id);
+            }
+            self.body.b.ins().jump(l.blocks[&l.first], &[]);
         }
         self.body.b.switch_to_block(fallback);
         promotion
@@ -524,6 +666,11 @@ impl<M: Module> Slots<'_, '_, M> {
         let version::Buffer { lane, data, .. } = self.promoted.buffers[&source];
         self.elided.0 += 1;
         let at = self.read(index);
+        if matches!(lane, version::Lane::Row(_)) {
+            let ptr = self.row_address(self.promoted.buffers[&source], at);
+            self.store_row(item, ptr);
+            return;
+        }
         let value = self.read(item);
         let b = &mut self.body.b;
         let flags = MemFlagsData::trusted();
@@ -652,6 +799,7 @@ impl<M: Module> Slots<'_, '_, M> {
             let off = b.ins().imul_imm_s(at, lane.width());
             let elem = b.ins().iadd(data, off);
             return Ok(match lane {
+                version::Lane::Row(_) => unreachable!("handled by promoted_row"),
                 version::Lane::Int | version::Lane::F64 => b.ins().load(ty, flags, elem, 0),
                 version::Lane::F32 => {
                     let v = b.ins().load(F32, flags, elem, 0);
@@ -809,11 +957,18 @@ impl<M: Module> Slots<'_, '_, M> {
                 Literal::Char(c) => self.body.b.ins().iconst(I64, i64::from(u32::from(c))),
                 Literal::F64(bits) => self.body.b.ins().f64const(Ieee64::with_bits(bits)),
             },
-            // Issue #607: an independently proven loop increment i + 1.
-            Op::CheckedAdd(x, y) if self.proofs.no_overflow.contains(&d.id) => {
+            Op::CheckedAdd(x, y) | Op::CheckedSub(x, y) | Op::CheckedMul(x, y)
+                if self.proofs.no_overflow.contains(&d.id)
+                    || self.promoted.safe.contains(&d.id) =>
+            {
                 let (x, y) = (self.read(x), self.read(y));
                 self.elided.1 += 1;
-                self.body.b.ins().iadd(x, y)
+                let b = &mut self.body.b;
+                match i.op {
+                    Op::CheckedAdd(..) => b.ins().iadd(x, y),
+                    Op::CheckedSub(..) => b.ins().isub(x, y),
+                    _ => b.ins().imul(x, y),
+                }
             }
             Op::CheckedAdd(x, y) | Op::CheckedSub(x, y) | Op::CheckedMul(x, y) => {
                 let (x, y) = (self.read(x), self.read(y));
@@ -833,19 +988,25 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.body.b.ins().ineg(x)
             }
             Op::CheckedDiv(x, y) | Op::CheckedRem(x, y) => {
-                let (x, y) = (self.read(x), self.read(y));
-                let zero = self.body.b.ins().icmp_imm_s(IntCC::Equal, y, 0);
-                self.guard(zero, DivideByZero, d.span, failure)?;
-                // Both operations trap on MIN / -1 (math.c, cases 25 and 26).
-                let b = &mut self.body.b;
-                let min = b.ins().icmp_imm_s(IntCC::Equal, x, i64::MIN);
-                let neg = b.ins().icmp_imm_s(IntCC::Equal, y, -1);
-                let bad = b.ins().band(min, neg);
-                self.guard(bad, Overflow, d.span, failure)?;
-                if matches!(i.op, Op::CheckedDiv(..)) {
-                    self.body.b.ins().sdiv(x, y)
+                let rem = matches!(i.op, Op::CheckedRem(..));
+                let x = self.read(x);
+                if let Some(&n) = self.integers.get(&y).filter(|&&n| n != 0 && n != -1) {
+                    constant_division(&mut self.body.b, x, n, rem)
                 } else {
-                    self.body.b.ins().srem(x, y)
+                    let y = self.read(y);
+                    let zero = self.body.b.ins().icmp_imm_s(IntCC::Equal, y, 0);
+                    self.guard(zero, DivideByZero, d.span, failure)?;
+                    // Both operations trap on MIN / -1 (math.c, cases 25 and 26).
+                    let b = &mut self.body.b;
+                    let min = b.ins().icmp_imm_s(IntCC::Equal, x, i64::MIN);
+                    let neg = b.ins().icmp_imm_s(IntCC::Equal, y, -1);
+                    let bad = b.ins().band(min, neg);
+                    self.guard(bad, Overflow, d.span, failure)?;
+                    if rem {
+                        self.body.b.ins().srem(x, y)
+                    } else {
+                        self.body.b.ins().sdiv(x, y)
+                    }
                 }
             }
             Op::Not(x) => {
