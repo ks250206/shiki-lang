@@ -96,7 +96,7 @@ pub struct St {
   pub methods: Array[(Span, FnSig, Array[Ty])],
   // The trait methods called through the bound of a type parameter: the
   // parameter, the trait and the method.
-  pub dispatched: Array[(String, String, Name)],
+  pub dispatched: Array[(String, String, Name, Array[Ty])],
   pub obligations: Array[moves.Obligation],
   // What reaches another task, once it is inferred: "Send" for the values of
   // channels and mutexes, "Task" for the arguments and results of a child.
@@ -3483,7 +3483,7 @@ fn method_with(st: St, e: Expr, n: Name, base: Int, args: Array[Int], hint: Opti
           }
           let given = bound_arguments(st, t, interface, None)
           let (st, sig) = method_signature(st, home, tr, req, t, None, 0, n, None)?
-          let st = bounded(inherited_call(uses_trait(st, n.span, None, interface, given, t), home, tr, n, t)?, t, interface, n)
+          let st = bounded(inherited_call(uses_trait(st, n.span, None, interface, given, t), home, tr, n, t, given)?, t, interface, n, given)
           return apply(witness(st, t, e.span.end), n, sig, args, true)
         }
       }
@@ -4207,9 +4207,9 @@ fn trait_method(st: St, n: Name, t: Ty, wanted: Option[String]) -> Result[Option
   Ok(None)
 }
 
-fn bounded(st: St, t: Ty, interface: String, member: Name) -> St {
+fn bounded(st: St, t: Ty, interface: String, member: Name, given: Array[Ty]) -> St {
   match t {
-    Ty.TyParam(param) if st.affine.active => St { dispatched: st.dispatched.push((param, interface, member)), ..st },
+    Ty.TyParam(param) if st.affine.active => St { dispatched: st.dispatched.push((param, interface, member, given)), ..st },
     _ => st,
   }
 }
@@ -4217,7 +4217,7 @@ fn bounded(st: St, t: Ty, interface: String, member: Name) -> St {
 // `t` can run the default body of the trait method `n`, which has to consume
 // a linear `self` (ADR 0405). Inside another generic body it is not known
 // whether the type has its own method, so the default has to fit too.
-fn inherited_call(st: St, home: Int, tr: ast.Trait, n: Name, t: Ty) -> Result[St, Problem] {
+fn inherited_call(st: St, home: Int, tr: ast.Trait, n: Name, t: Ty, values: Array[Ty]) -> Result[St, Problem] {
   if !st.affine.active {
     return Ok(st)
   }
@@ -4227,13 +4227,14 @@ fn inherited_call(st: St, home: Int, tr: ast.Trait, n: Name, t: Ty) -> Result[St
   }
   let names = resolve.generic_names(tr.generics)
   let sig = resolve.signature(st.g, home, tr.name.text + "." + n.text, names, body)?
-  let mut values: Array[Ty] = []
-  for instance in resolve.specializations(st.g, home, tr.name.text) {
-    if !values.is_empty() || !matches_generic(t) && resolve.head(instance.target) != types.constructor(t) { continue }
-    for a in resolve.arguments(instance.interface.unwrap()) { values = values.push(resolve.lower(st.g, home, resolve.generic_names(instance.generics), a)?) }
-  }
   if values.len() != names.len() {
     return Ok(st)
+  }
+  // Bounded defaults share one abstract body. Its outer parameters are
+  // the selected trait arguments followed by Self, before any method parameters.
+  if !names.is_empty() && bounded_default(tr, body) {
+    let callee = FnSig { outer: names.len() + 1, ..default_signature(tr, body, sig) }
+    return Ok(St { methods: st.methods.push((n.span, callee, values.push(t))), ..st })
   }
   let generics = ["Self"].concat(sig.generics.iter().filter(fn(g: String) { g != "Self" && !names.contains(g) }).collect())
   let params = sig.params.iter().map(fn(p: Ty) { types.substitute(p, names, values) }).collect()
@@ -4251,7 +4252,6 @@ fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod,
   let mut st = st
   let mut chosen = chosen
   if matches_generic(t) {
-    st = bounded(inherited_call(st, home, tr, n, t)?, t, name, n)
     if chosen == None {
       if let Some(p) = several(st, n, t, name) {
         return Err(p)
@@ -4266,6 +4266,7 @@ fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod,
         return Err(no_instance(st, e, n, t, name, a))
       }
     }
+    st = bounded(inherited_call(st, home, tr, n, t, given)?, t, name, n, given)
     st = uses_trait(st, n.span, None, name, given, t)
   } else {
     // `Conv[Int].conv(x)` names the instance. Whatever remains open of an
@@ -4357,7 +4358,7 @@ fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod,
         st = define(st, loc(st, n.span), match own { Some(sig) => sig.decl, None => resolve.at(md.file, req.name.span) })
       }
       st = owed(uses_trait(st, n.span, Some(c.info), name, resolve.trait_arguments(c), t), n.span, c, t)
-      if own.is_none() { st = inherited_call(st, home, tr, n, t)? }
+      if own.is_none() { st = inherited_call(st, home, tr, n, t, resolve.trait_arguments(c))? }
       if let Some(candidate) = own {
         st = implemented_by(st, candidate, t, n.span)
         if !tr.generics.is_empty() {
@@ -4385,9 +4386,10 @@ fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod,
         }
         let mut all = values.push(t)
         let mut actuals: Array[Ty] = []
-        for _ in req.generics {
+        for param in req.generics {
           let (next, v) = fresh(st)
           st = next
+          if st.affine.active && !param.constant { st.copied = st.copied.push((n.span, v)) }
           actuals = actuals.push(v)
         }
         all = all.concat(actuals)
@@ -4415,14 +4417,14 @@ fn implemented_by(st: St, f: FnSig, t: Ty, at: Span) -> St {
 
 // A body called the method `member` of `interface` through a bound, and the
 // bounded type parameter is `t` in this instance.
-fn dispatched_to(st: St, interface: String, member: Name, t: Ty) -> Result[St, Problem] {
+fn dispatched_to(st: St, interface: String, member: Name, t: Ty, given: Array[Ty]) -> Result[St, Problem] {
   let mut st = st
-  let table = st.g.methods.get(types.constructor(t)).unwrap_or(Map.new())
   for (home, tr) in resolve.traits(st.g, interface) {
-    for (m, i) in resolve.implementing(st.g, types.constructor(t), interface) {
-      st = match table.get(resolve.member_key(st.g, m, i, member.text)) {
+    for c in applicable(st, t, interface) {
+      if resolve.trait_arguments(c) != given { continue }
+      st = match resolve.method_of(st.g, c.info, member.text) {
         Some(f) => implemented_by(st, f, t, member.span),
-        None => inherited_call(st, home, tr, member, t)?,
+        None => inherited_call(st, home, tr, member, t, given)?,
       }
     }
   }
@@ -7924,12 +7926,15 @@ fn obligations(st: St) -> Result[Unit, Problem] {
       Ok(done) => {
         let names = o.callee.generics[0..<o.callee.outer]
         let mut next = St { methods: [], ..st }
-        for (param, interface, member) in done.dispatched {
+        for (param, interface, member, args) in done.dispatched {
           let t = match names.iter().position(fn(g: String) { g == param }) {
             Some(i) => o.values[i],
             None => continue,
           }
-          if !matches_generic(t) && moves.is_affine(st.affine, t) { next = dispatched_to(next, interface, member, t)? }
+          if !matches_generic(t) && moves.is_affine(st.affine, t) {
+            let given = args.iter().map(fn(a: Ty) { types.substitute(a, names, o.values) }).collect()
+            next = dispatched_to(next, interface, member, t, given)?
+          }
         }
         for inner in done.obligations {
           queue = queue.push(moves.Obligation { at: o.at, shown: o.shown, values: inner.values.iter().map(fn(t: Ty) { types.substitute(t, names, o.values) }).collect(), ..inner })
@@ -8257,14 +8262,23 @@ fn inherited_instance(g: Globals, m: Int, i: ast.Impl) -> Option[(String, Array[
 
 fn has_bounds(params: Array[ast.TypeParam]) -> Bool { params.iter().any(fn(p: ast.TypeParam) { !p.bounds.is_empty() || !p.equations.is_empty() }) }
 
-// Check a default body once for every type that the declared bounds allow.
-fn default_body(st: St, tr: ast.Trait, d: ast.Function, sig: FnSig) -> Result[St, Problem] {
+fn bounded_default(tr: ast.Trait, d: ast.Function) -> Bool {
+  has_bounds(tr.generics) || has_bounds(d.signature.generics[1..<d.signature.generics.len()]) || d.signature.bounds.iter().any(fn(b: ast.WhereBound) { b.param.text != "Self" })
+}
+
+// Keep the same bounds for the initial check and the ownership recheck.
+fn default_signature(tr: ast.Trait, d: ast.Function, sig: FnSig) -> FnSig {
   let written = tr.generics.iter().map(fn(p: ast.TypeParam) { TypeExpr { span: p.name.span, kind: TypeKind.Named(p.name, []) } }).collect()
   let own = d.signature.generics.iter().map(fn(p: ast.TypeParam) {
     if p.name.text == "Self" { ast.TypeParam { bounds: [TypeExpr { span: tr.name.span, kind: TypeKind.Named(tr.name, written) }], ..p } } else { p }
   }).collect()
   let signature = ast.Prototype { generics: tr.generics.concat(own), ..d.signature }
-  let next = function(St { lenient: false, ..st }, FnSig { function: ast.Function { signature, ..d }, ..sig })?
+  FnSig { function: ast.Function { signature, ..d }, ..sig }
+}
+
+// Check a default body once for every type that the declared bounds allow.
+fn default_body(st: St, tr: ast.Trait, d: ast.Function, sig: FnSig) -> Result[St, Problem] {
+  let next = function(St { lenient: false, ..st }, default_signature(tr, d, sig))?
   Ok(St { lenient: st.lenient, ..next })
 }
 
@@ -8510,7 +8524,7 @@ fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, A
         if names.is_empty() { st = function(st, sig)?
           continue
         }
-        if has_bounds(tr.generics) || has_bounds(d.signature.generics[1..<d.signature.generics.len()]) || d.signature.bounds.iter().any(fn(b: ast.WhereBound) { b.param.text != "Self" }) {
+        if bounded_default(tr, d) {
           st = default_body(st, tr, d, sig)?
           continue
         }

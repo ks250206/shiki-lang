@@ -1085,6 +1085,59 @@ fn get() -> Option[Tok] { Some(make_tok(1)) }
 fn run() -> Option[Int] { let n = get()?.end(); Some(n) }
 fn main() { let _ = run(); () }
 
+=== n_bounded_trait_linear_drop | SHK-T013 Sink.put cannot take a linear T
+trait Tag {}
+impl Tag for Tok {}
+trait Sink[T: Tag] { fn put(self: Self, x: T) -> Int { 0 } }
+struct S {}
+impl Sink[Tok] for S {}
+fn main() { let _ = S {}.put(make_tok(1)); () }
+
+=== n_bounded_trait_affine_duplicate | SHK-T013 Sink.put requires a copyable T
+affine struct Fd { id: Int }
+trait Tag {}
+impl Tag for Fd {}
+trait Sink[T: Tag] { fn put(self: Self, x: T) -> (T, T) { (x, x) } }
+struct S {}
+impl Sink[Fd] for S {}
+fn main() { let _ = S {}.put(Fd { id: 1 }); () }
+
+=== n_bounded_method_linear_drop | SHK-T013 Sink.put cannot take a linear T
+trait Sink[T] { fn put[U: Display](self: Self, x: T, u: U) -> Int { 0 } }
+struct S {}
+impl Sink[Tok] for S {}
+fn main() { let _ = S {}.put(make_tok(1), 2); () }
+
+=== n_bounded_method_affine_duplicate | SHK-T013 Sink.put requires a copyable T
+affine struct Fd { id: Int }
+trait Sink[T] { fn put[U: Display](self: Self, x: T, u: U) -> (T, T) { (x, x) } }
+struct S {}
+impl Sink[Fd] for S {}
+fn main() { let _ = S {}.put(Fd { id: 1 }, 2); () }
+
+=== n_default_method_linear_argument | SHK-T013 generic function arguments must be copyable
+impl Display for Tok { fn to_string(self: Tok) -> String { close(self).to_string() } }
+trait Sink[T] { fn put[U: Display](self: Self, x: T, u: U) -> Int { 0 } }
+struct S {}
+impl Sink[Int] for S {}
+fn main() { let _ = S {}.put(1, make_tok(2)); () }
+
+=== n_default_method_affine_argument | SHK-T013 generic function arguments must be copyable
+affine struct Fd { id: Int }
+impl Display for Fd { fn to_string(self: Fd) -> String { self.id.to_string() } }
+trait Sink[T] { fn put[U: Display](self: Self, x: T, u: U) -> Int { 0 } }
+struct S {}
+impl Sink[Int] for S {}
+fn main() { let _ = S {}.put(1, Fd { id: 2 }); () }
+
+=== p_bounded_default_returns_linear_argument | OK
+trait Tag {}
+impl Tag for Tok {}
+trait Sink[T: Tag] { fn put[U: Display](self: Self, x: T, u: U) -> T { x } }
+struct S {}
+impl Sink[Tok] for S {}
+fn main() { assert close(S {}.put(make_tok(1), 2)) == 1 }
+
 === n_trait_method_generic | SHK-T013 generic function arguments must be copyable
 struct S {}
 trait Sink { fn discard[T](self: Self, x: T) -> Int }

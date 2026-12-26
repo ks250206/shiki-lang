@@ -3099,7 +3099,8 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
                 for p in problems {
                   diagnostics = diagnostics.push(enrich_diagnostic(p, "error", sources, checked.g.modules, mapper, mapper))
                 }
-                // The editor computes binding lints with its own suppression settings.
+                // The LSP server computes binding lints separately. Editor queries skip
+                // both warning collection and documentation extraction here.
                 if !editor {
                   let mut seen_warnings: Set[String] = Set.new()
                   for w in checked.warnings {
