@@ -2,6 +2,9 @@
 //! generic emitter. These loops deliberately don't match the SIMD sum.
 #![cfg(not(target_family = "wasm"))]
 
+#[path = "support/array_clif.rs"]
+mod array_clif;
+use array_clif::stride_loads;
 use shiki_interpreter::{
     check, ir,
     native_abi::NativeOptConfig,
@@ -60,7 +63,15 @@ fn main() {
     let sum = clif.split("\n}").next().unwrap();
     assert_eq!(sum.matches("smul_overflow").count(), 2, "{sum}");
     assert!(!sum.contains("icmp uge"));
-    assert_eq!(sum.matches("icmp ult").count(), 1);
+    // The generic loop checks for a narrow lane. The function entry also
+    // compares depth with the limit, outside both loop copies.
+    let graph = blocks(sum);
+    let checks = graph
+        .iter()
+        .filter(|(id, _)| reachable(&graph, id).contains(*id))
+        .map(|(_, body)| body.matches("icmp ult").count())
+        .sum::<usize>();
+    assert_eq!(checks, 1, "{sum}");
     assert_eq!(sum.matches("sadd_overflow").count(), 2);
     check_dispatch(sum, "load.i64");
 }
@@ -205,10 +216,10 @@ fn check_dispatch(clif: &str, load: &str) {
     let reachable = |start: &str| reachable(&blocks, start);
     let dispatch = *blocks
         .iter()
-        .find(|(_, code)| code.contains("+64") && code.contains("icmp eq"))
+        .find(|(_, code)| stride_loads(code) == 1 && code.contains("icmp eq"))
         .unwrap()
         .0;
-    for off in ["+24", "+32", "+64"] {
+    for off in ["+24", "+32"] {
         assert!(blocks[dispatch].contains(off));
     }
     assert!(!reachable(dispatch).contains(dispatch));
@@ -276,9 +287,9 @@ fn main() {
     let flags = funcs.next().unwrap();
     assert_eq!(flags.matches("uload8").count(), 2, "{flags}");
     let slots = funcs.next().unwrap();
-    assert_eq!(slots.matches("+64").count(), 1, "{slots}");
+    assert_eq!(stride_loads(slots), 1, "{slots}");
     let single = funcs.next().unwrap();
-    assert_eq!(single.matches("+64").count(), 2, "{single}");
+    assert_eq!(stride_loads(single), 2, "{single}");
 }
 
 #[test]
@@ -302,7 +313,7 @@ fn main() {
 "#,
         Some("SHK-R001"),
     );
-    assert_eq!(clif.split("\n}").next().unwrap().matches("+64").count(), 1);
+    assert_eq!(stride_loads(clif.split("\n}").next().unwrap()), 1);
 }
 
 #[test]
@@ -375,9 +386,9 @@ fn main() {
 "#,
     );
     let mut funcs = clif.split("\n}");
-    assert_eq!(funcs.next().unwrap().matches("+64").count(), 1);
+    assert_eq!(stride_loads(funcs.next().unwrap()), 1);
     let pair = funcs.next().unwrap();
-    assert_eq!(pair.matches("+64").count(), 4);
+    assert_eq!(stride_loads(pair), 4);
     // The second input is checked once in dispatch and in the generic copy.
     assert_eq!(pair.matches(" uge ").count(), 2);
 }
@@ -433,7 +444,7 @@ fn entry() -> Int {
     let j = jit::compile_verified_with_config(&verified, NativeOptConfig::default()).unwrap();
     // One dispatch per entry into the inner loop, plus the generic Index.
     let inner = j.clif().split("\n}").next().unwrap();
-    assert_eq!(inner.matches("+64").count(), 2, "{inner}");
+    assert_eq!(stride_loads(inner), 2, "{inner}");
     assert_eq!(
         j.call(j.function("entry").unwrap(), None).unwrap(),
         Literal::Int(2 * (1000 + 2000 + 195 + 169))
@@ -500,7 +511,7 @@ fn rc_load_matches_worker_configuration() {
             native_codegen::generate_with_config(&mut m, &verified, NativeOptConfig::default())
                 .unwrap()
                 .clif;
-        assert!(code.contains("+64"), "{code}");
+        assert!(stride_loads(&code) > 0, "{code}");
         assert_eq!(
             m.get_name("shiki_rt_workers_started").is_some(),
             import.is_some()
@@ -545,7 +556,8 @@ fn main() {
             .collect::<String>();
         cycle.matches("store").count() == 1
             && cycle.matches("call ").count() == 1
-            && !["+24", "+32", "+40", "+64"]
+            && stride_loads(&cycle) == 0
+            && !["+24", "+32", "+40"]
                 .iter()
                 .any(|offset| cycle.contains(offset))
     });

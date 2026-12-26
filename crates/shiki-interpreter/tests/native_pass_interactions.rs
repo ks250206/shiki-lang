@@ -3,6 +3,9 @@
 //! In-place reuse (#617) takes the ADTs that stay on the heap.
 #![cfg(not(target_family = "wasm"))]
 
+#[path = "support/array_clif.rs"]
+mod array_clif;
+use array_clif::stride_loads;
 use shiki_interpreter::{
     check, ir,
     native_abi::{self as abi, CallReason},
@@ -70,12 +73,7 @@ fn compile(src: &str, error: Option<&str>) -> [Case; 2] {
 /// The runtime stride is loaded once by the dispatch and once by the
 /// generic loop.
 fn versioned(clif: &str, function: usize) -> bool {
-    clif.split("\n}")
-        .nth(function)
-        .unwrap()
-        .matches("+64")
-        .count()
-        == 2
+    stride_loads(clif.split("\n}").nth(function).unwrap()) == 2
 }
 
 const TOTAL: &str = r#"
