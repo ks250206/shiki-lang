@@ -559,3 +559,24 @@ fn native_dot_product_benchmark() {
     assert_eq!(outputs[0], b"16380625\n");
     assert!(outputs.iter().all(|o| o == &outputs[0]), "{outputs:?}");
 }
+
+#[test]
+fn guest_nan_in_simd_sqrt() {
+    let dir = tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "negative_nan.shiki",
+        r#"
+fn main() effects { Console } {
+  let n = -(0.0 / 0.0)
+  let v: Simd[F64, 4] = Simd.splat(n)
+  println(v.sqrt()[2].to_bits())
+}
+"#,
+    );
+    for target in ["interpreter", "native"] {
+        let out = run(&path, target);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(out.stdout, b"9221120237041090560\n", "{target}");
+    }
+}

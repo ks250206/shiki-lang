@@ -2512,7 +2512,7 @@ impl Value {
         Ok(Self::Lit(match (op, self) {
             ("-", Self::Array(xs, _)) => return crate::operations::negate_all(&xs, span),
             ("-", Self::Lit(Int(n))) => Int(n.checked_neg().ok_or_else(|| overflow(span))?),
-            ("-", Self::Data(d)) => return Ok(d.scale("*", -1.0)),
+            ("-", Self::Data(d)) => return Ok(d.negate()),
             ("-", Self::Tracked(x, i)) => return Ok(crate::autodiff::unary(-x, i, -1.)),
             ("-", Self::Lit(Fixed(n))) => {
                 Fixed(Box::new(n.checked_neg().ok_or_else(|| overflow(span))?))

@@ -310,14 +310,17 @@ fn main() effects { Console } {
   for i in 0..<4096 { src = src.push(i) }
   let before = "before" + src.len().to_string()
   let text = "shared"
+  let long = "LONG_LITERAL"
   let leaf = Leaf
   let a = src.par_map(fn(i) { if i % 2 == 0 { text } else { before } })
   let after = "after" + src.len().to_string()
   let b = src.par_map(fn(i) { if i % 2 == 0 { leaf } else { Tree.Leaf } })
   let c = src.par_map(fn(i) { if i % 2 == 0 { before } else { after } })
-  println((a[0], a[1], b[2], b[3], c[4], c[5]))
+  let d = src.par_map(fn(i) { long.len() + i })
+  println((a[0], a[1], b[2], b[3], c[4], c[5], d[6]))
 }
-"#,
+"#
+        .replace("LONG_LITERAL", &"雪🙂".repeat(1000)),
     )
     .unwrap();
     ok(Command::new(env!("CARGO_BIN_EXE_shiki"))
@@ -355,12 +358,12 @@ fn main() effects { Console } {
             .env("SHIKI_NATIVE_COUNTS", "1"));
         assert_eq!(
             result.stdout,
-            br#"("shared", "before4096", Leaf, Leaf, "before4096", "after4096")
+            br#"("shared", "before4096", Leaf, Leaf, "before4096", "after4096", 2006)
 "#
         );
         let trace = String::from_utf8(result.stderr).unwrap();
         if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
-            assert_eq!(trace.matches("parallel_workers=2").count(), 3, "{trace}");
+            assert_eq!(trace.matches("parallel_workers=2").count(), 4, "{trace}");
         }
         let counts = trace
             .lines()

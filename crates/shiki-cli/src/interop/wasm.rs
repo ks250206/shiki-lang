@@ -435,7 +435,7 @@ pub fn publish_library(
             .map_err(io::Error::other)?;
         String::from(printer.output).into_bytes()
     } else {
-        let (core, component) = encode(&resolved, super::decode_hex(hex)?, None)?;
+        let (core, component) = encode(&resolved, super::decode_guest(hex)?, None)?;
         if target == "component" {
             component
         } else {

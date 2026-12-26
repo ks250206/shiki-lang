@@ -469,6 +469,7 @@ static void vectors(Context *ctx, Frame *f) {
           for (U op = SIMD_ADD; op <= SIMD_RMAX; ++op) {
             size_t n = sizes[z];
             for (size_t i = 0; i < n; ++i) xs[i] = value(mode), ys[i] = value(mode), zs[i] = value(mode);
+            if (mode == SPECIAL && op == SIMD_SQRT) xs[0] = number(UINT64_C(0xfff8000000000000));
             U arity = op == SIMD_FMA ? 3 : (op >= SIMD_NEG && op <= SIMD_SQRT) || op >= SIMD_RADD ? 1 : 2;
             f->slots[0] = array(f, xs, n, left);
             f->slots[1] = array(f, ys, n, right);
@@ -498,7 +499,7 @@ static void vectors(Context *ctx, Frame *f) {
                   : op == SIMD_FMA ? canonical(t + w)
                   : op == SIMD_MIN ? (isnan(x) || y < x ? y : x)
                   : op == SIMD_MAX ? (isnan(x) || y > x ? y : x)
-                  : op == SIMD_NEG ? -x : op == SIMD_ABS ? fabs(x) : sqrt(x);
+                  : op == SIMD_NEG ? -x : op == SIMD_ABS ? fabs(x) : canonical(sqrt(x));
               expect(out, i, want, 0);
             }
             if (op >= SIMD_RADD) {

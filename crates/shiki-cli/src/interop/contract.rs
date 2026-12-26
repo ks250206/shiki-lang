@@ -740,7 +740,7 @@ impl Contract {
     /// standard output.
     pub fn publish(&self, out: &str, hex: &str, json: bool) -> Result<String, Vec<Problem>> {
         let output = |e| vec![Problem::output(&e)];
-        let core = super::super::decode_hex(hex).map_err(output)?;
+        let core = super::super::decode_guest(hex).map_err(output)?;
         let adapter = library::adapter(&core, &self.schema, &self.wasi, &self.policy)
             .map_err(|message| vec![Problem::wit(None, message)])?;
         self.write(out, core, adapter.as_deref(), json)
