@@ -185,13 +185,9 @@ fn unsupported_is_located_before_execution() {
         // contracts, cleanups and `Console` since #465/#468, `F64`, `Char`
         // and array iteration since ADR 0288, and `F32` / `Complex` since
         // ADR 0343; other types, builtin collections without the WasmGC
-        // prelude, or-patterns and shifts are not.
+        // prelude and shifts are not.
         ("fn f(x: F16) {}", "F16"),
         ("fn f(xs: Set[Int]) -> Int { xs.len() }", "Set"),
-        (
-            "fn f(x: Int) -> Int { match x { 1 | 2 => 0, _ => 1 } }",
-            "1 | 2",
-        ),
         ("fn f() -> Int { if false { 2 << 3 } else { 0 } }", "2 << 3"),
     ] {
         let p = parse(src).unwrap();

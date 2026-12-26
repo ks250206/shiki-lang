@@ -1040,8 +1040,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         // Every target of Stage 2 takes the provider form of std.text. Its
         // checker does not know the host operations of the other form, and
         // a program that does not normalize reaches neither (ADR 0385).
-        "Fs.read_text" if arg(0)? == "\0std:std.text" => {
-            vec![provider_source("std.text").unwrap().into()]
+        // The TIFF arm of plot export similarly needs the portable
+        // SciFormat facade even when the requested format is PNG.
+        "Fs.read_text" if matches!(arg(0)?, "\0std:std.text" | "\0std:std.tiff") => {
+            vec![provider_source(&arg(0)?[5..]).unwrap().into()]
         }
         "Fs.read_text" if arg(0)?.starts_with("\0wasm:") => {
             vec![wasm_source(&arg(0)?[6..], false).unwrap_or_default().into()]
@@ -2006,6 +2008,13 @@ pub fn user_core(request: &str) -> io::Result<Result<UserCore, shiki_syntax::Dia
         Ok(_) => Ok(UserCore { core, sources }),
         Err(errors) => Err(crate::ir::internal(&errors)),
     })
+}
+
+/// Send a resolved package through the same ABI checks, operation policy,
+/// verification and runtime staging as a direct Stage 2 user build.
+pub fn emit_user_package(dir: &Path, request: &str) -> Result<(), String> {
+    let input = user_input(request).map_err(|e| e.to_string())?;
+    crate::emit_input(dir, input, "").map_err(|(_, message)| message)
 }
 
 fn user_input(request: &str) -> io::Result<crate::Input> {

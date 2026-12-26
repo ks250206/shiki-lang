@@ -27,10 +27,21 @@ fn main() {
             println!("cargo:rerun-if-changed=../shiki-rt/c/{file}");
         }
         let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("values.c");
-        std::fs::write(&path, shiki_rt::jit_source()).unwrap();
+        // Use the runtime's existing packet operations with private JIT
+        // callbacks. An embedded native program may link the public names.
+        let packet = r#"
+extern U shiki_jit_packet(const unsigned char *, size_t, ProviderBuffer *);
+static U shiki_provider_v1_packet(const unsigned char *p, size_t n, ProviderBuffer *out) {
+    return shiki_jit_packet(p, n, out);
+}
+"#;
+        std::fs::write(&path, format!("{}{packet}", shiki_rt::jit_source())).unwrap();
         // ADR 0310: the embedded AOT runtime has the same public symbols,
         // but a different frame/trap context. Give JIT helpers private names.
         let mut build = cc::Build::new();
+        build
+            .define("SHIKI_PROVIDERS", "1")
+            .define("shiki_provider_v1_free", "shiki_jit_packet_free");
         for suffix in [
             "version",
             "check_abi",

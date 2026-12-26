@@ -418,25 +418,37 @@ pub fn compile(
     } else {
         output
     };
-    object::emit(
-        specialized,
-        checked,
-        sources,
-        || Ok(input.to_owned()),
-        destination,
-        json,
-        run,
-        false,
-    )?
-    .map_err(|u| {
-        u.diagnostic(|feature| {
-            if run {
-                format!("unsupported native operation: {feature}")
-            } else {
-                feature.to_owned()
-            }
-        })
-    })?;
+    if modules.iter().any(|m| m == "std.plot.export") {
+        let request = package_core(sources, modules)?;
+        object::publish(
+            object::Program::Package(&request),
+            input.to_owned(),
+            destination,
+            json,
+            run,
+            false,
+        )?;
+    } else {
+        object::emit(
+            specialized,
+            checked,
+            sources,
+            || Ok(input.to_owned()),
+            destination,
+            json,
+            run,
+            false,
+        )?
+        .map_err(|u| {
+            u.diagnostic(|feature| {
+                if run {
+                    format!("unsupported native operation: {feature}")
+                } else {
+                    feature.to_owned()
+                }
+            })
+        })?;
+    }
     if !run {
         return Ok(0);
     }
@@ -779,11 +791,15 @@ pub fn numeric_core(
     sources: &[(String, String)],
     keys: &[String],
 ) -> Fallible<shiki_compiler::compiler_host::UserCore> {
+    let request = package_core(sources, keys)?;
+    shiki_compiler::compiler_host::user_core(&request).map_err(io)?
+}
+
+fn package_core(sources: &[(String, String)], keys: &[String]) -> Fallible<String> {
     let mut command =
         source_emitter("emit-wasi")?.ok_or_else(|| err("Core emitter unavailable"))?;
     command.args(["--package", "--core"]);
-    let request = emit_package(command, &numeric_snapshot(sources, keys, None)?, sources)?;
-    shiki_compiler::compiler_host::user_core(&request).map_err(io)?
+    emit_package(command, &numeric_snapshot(sources, keys, None)?, sources)
 }
 
 fn numeric_snapshot(
@@ -845,6 +861,7 @@ fn package_snapshot(
             "std.bytes"
                 | "std.compress"
                 | "std.image"
+                | "std.tiff"
                 | "std.wire"
                 | "std.octets"
                 | "std.nn"

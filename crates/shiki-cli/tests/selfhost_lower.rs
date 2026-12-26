@@ -386,6 +386,7 @@ fn run() -> Int requires valid(0) { 1 }
         driver.push_str(&format!("  print(lower.describe([(\"@\", {source:?}), (\"math\", {dep:?})]))\n  println(\"--\")\n"));
     }
     let specialized = [
+        "enum Pick { A(Int, Int), B(Int, Int) }\nfn run() -> Int { let Pick.A(x, y) | Pick.B(y, x) = Pick.B(2, 4); x * 10 + y }",
         include_str!("selfhost/nat.shiki"),
         include_str!("selfhost/coalesce.shiki"),
         include_str!("selfhost/patterns.shiki"),
@@ -425,7 +426,7 @@ fn run() -> Int requires valid(0) { 1 }
         "{rejection}"
     );
     let (specialized, extra) = dumps[cases.len()..].split_at(specialized.len());
-    let [nat, coalesce, patterns, guards, empty] = specialized else {
+    let [binding, nat, coalesce, patterns, guards, empty] = specialized else {
         unreachable!()
     };
     let verified = |text: &str| {
@@ -434,6 +435,7 @@ fn run() -> Int requires valid(0) { 1 }
         ir::verify(&p).unwrap();
         p
     };
+    assert_eq!(run(&verified(binding), "run").1, "Ok(Int(42))");
     verified(guards);
     // An empty match still covers all values of an uninhabited product.
     let program = verified(empty);
