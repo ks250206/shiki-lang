@@ -40,6 +40,26 @@ fn main() effects { Console } {
 (42, 43, "positive")
 ```
 
+## Generic functions
+
+<!-- shiki-guide generics: Reuse a function across types -->
+
+Declare a type parameter after the function name with `[T]`. Each call to `first` infers its own type for `T`. Both arguments in that call must have the same type.
+
+```shiki
+fn first[T](a: T, b: T) -> T { a }
+
+fn main() effects { Console } {
+  println(first(1, 2))
+  println(first("spring", "summer"))
+}
+```
+
+```text title="Output"
+1
+spring
+```
+
 ## Slices, Spreads and Swaps
 
 A range in brackets copies part of an array or a string. Leave out one end to start at the beginning or to stop at the end. `..xs` in an array literal inserts the elements of `xs`. A list of places in parentheses assigns to all of them at once.

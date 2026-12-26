@@ -35,6 +35,10 @@ Unrecoverable traps (`SHK-R001` overflow, `SHK-R002` division by zero, `SHK-R003
 
 ## Design by Contract & Z3 Proofs (`shiki prove`)
 
+<!-- shiki-guide contracts: Check conditions on entry and return -->
+
+`requires` checks the inputs before the body runs. On a normal return, `ensures` checks the value named `result`. Here the caller supplies ordered bounds and `clamp` keeps the result between them.
+
 ```shiki
 fn clamp(x: Int, lo: Int, hi: Int) -> Int
   requires lo <= hi

@@ -17,6 +17,7 @@ mod development;
 mod fmt;
 #[cfg(not(target_family = "wasm"))]
 mod frontend;
+mod guide;
 mod imports;
 #[cfg(not(target_family = "wasm"))]
 mod interop;
@@ -387,6 +388,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
                    [--check-budget] (Native @bench only)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
+       shiki guide [list|TOPIC] [--lang en|ja]
        shiki explain CODE [--format json]
        shiki update [directory] [--registry DIR]
        shiki new <directory> [--lib] [--name NAME]
@@ -637,6 +639,11 @@ fn command() -> ExitCode {
     }
     if let Some(code) = help(&argv) {
         return code;
+    }
+    if let [cmd, rest @ ..] = argv.as_slice()
+        && cmd == "guide"
+    {
+        return guide::command(rest);
     }
     #[cfg(not(target_family = "wasm"))]
     if let Some(cmd) = argv.first() {
@@ -2590,6 +2597,7 @@ const COMMANDS: &[&str] = &[
     "bench",
     "debug",
     "fuzz",
+    "guide",
     "explain",
     "update",
     "new",
@@ -2637,6 +2645,7 @@ const OPTIONS: &[&str] = &[
     "--watch",
     "--coverage-lcov",
     "--junit",
+    "--lang",
     "--explain",
     "--release",
     "--profile",

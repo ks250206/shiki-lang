@@ -23,6 +23,26 @@ description: Set up VS Code, shiki lsp, shiki repl, shiki notebook, shiki mcp, c
   ```
   `[trap]` marks an instruction that may fail, and `@2:59..64` is a byte range in source file 2. The format is described in [ADR 0261](https://github.com/ks250206/shiki-lang/blob/main/specification/0261-core-ir-verifier-and-deterministic-dump.md). From the CLI, `shiki build app.shiki --target core-ir` prints the same dump for a program within the Core subset without running it ([ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)).
 
+## Write a test
+
+<!-- shiki-guide testing: Check behavior with @test and assert -->
+
+Mark a function with `@test` and use `assert` to check each expected result. Run the file with `shiki test`. No `main` function is required.
+
+```shiki
+fn square(x: Int) -> Int { x * x }
+
+@test
+fn negative_input() {
+  assert square(-3) == 9
+}
+
+@test
+fn zero_input() {
+  assert square(0) == 0
+}
+```
+
 ## Run Stage 2 tests in CI
 
 The Stage 2 compiler expands `@test` declarations into a versioned `TestPlan` (`schemaVersion: 1`). List cases before running them to see IDs, names, locations, hooks, parameters, snapshot flags and timeout overrides. Listing includes `@test(ignore)` and `@test(skip)` and never runs a case.

@@ -7,6 +7,8 @@ mod assist;
 mod cache;
 #[path = "cli.rs"]
 mod cli;
+#[path = "cli_guide.rs"]
+mod cli_guide;
 #[path = "cli_tools.rs"]
 mod cli_tools;
 #[path = "cli_usage.rs"]

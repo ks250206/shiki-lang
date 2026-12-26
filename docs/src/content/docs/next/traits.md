@@ -9,6 +9,8 @@ description: trait と impl でメソッドの仕様と実装を定義し、型�
 
 ## 面積を求める
 
+<!-- shiki-guide traits: 型に必要なメソッドを定義する -->
+
 `Area` は、引数として自分自身を受け取って `Int` を返す `area` メソッドを要求します。`Self` は実装する型、`self` はメソッドを呼び出した値です。
 
 ```shiki

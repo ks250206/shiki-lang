@@ -3,6 +3,34 @@ title: Traits, Generics, Associated Constants & Blanket Impls
 description: Define traits, associated constants, blanket implementations, From/TryFrom generic bounds, standard derives, and dyn Trait objects in Shiki.
 ---
 
+## Defining a trait
+
+<!-- shiki-guide traits: Require methods on a type -->
+
+A `trait` declares the methods a type must provide. Use `impl` to define them for a specific type. The bound `T: Area` lets `measure` call `area` on any type that implements `Area`.
+
+```shiki
+trait Area {
+  fn area(self: Self) -> Int
+}
+
+struct Rect { width: Int, height: Int }
+
+impl Area for Rect {
+  fn area(self: Self) -> Int { self.width * self.height }
+}
+
+fn measure[T: Area](shape: T) -> Int { shape.area() }
+
+fn main() effects { Console } {
+  println(measure(Rect { width: 6, height: 7 }))
+}
+```
+
+```text title="Output"
+42
+```
+
 ## Traits, Associated Constants & Blanket Impls
 
 Shiki supports user-defined traits, supertraits, associated types, **associated constants**, **blanket implementations** (`impl[T: Bound] Trait for T`), and object-safe `dyn Trait` dispatch across Interpreter, Native, WASM, and JavaScript.

@@ -1,4 +1,5 @@
 fn main() {
+    emit_guide();
     // Assemble the adapter once when building the host CLI. wit-component
     // eliminates the unused exit import along with other unused functions.
     if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() != Ok("wasm") {
@@ -84,6 +85,67 @@ fn main() {
         std::env::var("TARGET").unwrap()
     );
     emit_git_commit();
+}
+
+// Embed just the marked paragraph and runnable fence, not whole manuals.
+// The same fences are executed by shiki-interpreter's guide test.
+fn emit_guide() {
+    use std::fmt::Write;
+
+    fn page(file: &str, topic: &str) -> String {
+        let path = format!("../../docs/src/content/docs/{file}.md");
+        println!("cargo:rerun-if-changed={path}");
+        let markdown = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .replace("\r\n", "\n");
+        let marker = format!("<!-- shiki-guide {topic}: ");
+        let excerpt = markdown
+            .split_once(&marker)
+            .unwrap_or_else(|| panic!("{path}: missing {marker}"))
+            .1;
+        let (summary, rest) = excerpt.split_once(" -->\n").expect("guide summary");
+        let (intro, fence) = rest
+            .trim_start()
+            .split_once("\n\n")
+            .expect("guide paragraph");
+        let (opener, rest) = fence.split_once('\n').expect("guide example");
+        assert!(
+            opener == "```shiki" || opener.starts_with("```shiki title="),
+            "{path}: expected runnable {topic} example"
+        );
+        let code = rest
+            .split_once("\n```\n")
+            .expect("unclosed guide example")
+            .0;
+        let intro = intro.replace('`', "");
+        format!("Page {{ summary: {summary:?}, intro: {intro:?}, code: {code:?} }}")
+    }
+
+    let mut data = String::from("&[\n");
+    for (name, related, english, japanese) in [
+        ("generics", "traits", "guide/values", "next/functions"),
+        ("traits", "generics", "next/traits", "next/traits"),
+        ("effects", "testing", "guide/effects", "guide/effects"),
+        ("contracts", "testing", "guide/errors", "guide/contracts"),
+        ("testing", "contracts", "guide/tools", "guide/contracts"),
+        (
+            "performance",
+            "contracts",
+            "guide/no-alloc",
+            "guide/no-alloc",
+        ),
+    ] {
+        let en = page(&format!("en/{english}"), name);
+        let ja = page(japanese, name);
+        writeln!(
+            data,
+            "Topic {{ name: {name:?}, related: {related:?}, en: {en}, ja: {ja} }},"
+        )
+        .unwrap();
+    }
+    data.push(']');
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("guide.rs"), data).unwrap();
 }
 
 fn emit_git_commit() {

@@ -41,6 +41,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | Safely clean build, legacy-generation, and failed-test caches while preserving offline dependencies by default |
 | `shiki policy explain [PATH] [--json\|--format json]` | Non-executing static inspection of required capabilities, call sites, and dependency effects (reports non-literal targets explicitly as `unknown`) |
 | `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasi\|wasm\|wasip2] [--json\|--format json]` | Validate a policy file before execution using target-specific validators (Native / WASI / Interpreter), reporting missing capabilities, target rejections, `unknown` targets, and unused grants |
+| `shiki guide [list\|TOPIC] [--lang en\|ja]` | Read the built-in language guide in English or Japanese |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
 
 ## Look up a declaration with `shiki show`
@@ -75,6 +76,36 @@ When `Cat.name` matches both an inherent method and a trait method, `main.Cat.na
 | `impls` | Empty unless requested. Each entry has `target`, `trait`, `signature`, `typeParameters`, `bounds`, `package`, `module`, `location` and `origin` (`handwritten`, `builtin-derive` or `external-derive`). A derive points to its application. The qualified trait identifies the template's owner. |
 
 On failure, `ok` is false and `error` contains `code`, `message` and a sorted `candidates` array of qualified names (empty unless ambiguous). Lookup errors such as `private`, `unresolved`, `ambiguous`, `invalidTarget` and analysis failures exit 1. Invalid arguments exit 2.
+
+## Offline language guide
+
+`shiki guide` and `shiki guide list` list the topics in this executable. Choose
+`generics`, `traits`, `effects`, `contracts`, `testing` or `performance`. Each
+entry includes a complete example. Save it as `main.shiki` and run the command
+shown below it. No project, repository checkout or network connection is needed.
+Pipes receive plain text.
+
+```sh
+shiki guide list
+shiki guide effects --lang en
+shiki guide --lang ja testing
+```
+
+An explicit `--lang en` or `--lang ja` wins. Otherwise the first nonempty value
+of `SHIKI_LANG`, `LC_ALL`, `LC_MESSAGES`, then `LANG` decides. Locale names such
+as `ja_JP.UTF-8` and `ja-JP` select Japanese. Missing or unsupported locales
+fall back to English. An invalid flag value or unknown topic exits with
+status `2`. The CLI suggests a topic if it finds a close match.
+
+Use `shiki doc` for API documentation, `shiki explain SHK-T001` for a diagnostic
+and `shiki show Array.map` for a symbol in builds that include #794.
+
+To update a topic, find its `shiki-guide` comment in both language trees
+under `docs/src/content/docs/` (English under `en/`). Edit the summary in the
+comment, the following paragraph and the first Shiki code block together.
+Cargo embeds these excerpts at build time. Run
+`cargo test --locked -p shiki-cli --test suite cli_guide -- --test-threads=1`
+to check the text and execute the examples in both languages.
 
 ## Function benchmarks and Stage 1 tools
 

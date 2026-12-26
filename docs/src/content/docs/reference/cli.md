@@ -39,6 +39,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 5 例を計測](../../guide/profile/) |
 | `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |
 | `shiki fuzz file.shiki --seed 42` | パーサーの復帰と位置情報を検査 |
+| `shiki guide [list\|TOPIC] [--lang en\|ja]` | 内蔵の言語ガイドを日本語または英語で表示 |
 | `shiki explain SHK-T001` | 診断への対処を確認 |
 | `shiki update --registry store` | `lock` と同じ規則で依存関係を更新 |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
@@ -128,6 +129,33 @@ shiki show MyTrait --impls --json
 | `impls` | `--impls` 省略時は空配列。各要素は `target`、`trait`、`signature`、`typeParameters`、`bounds`、`package`、`module`、`location`、`origin` を持ちます。`origin` は手書きの `handwritten`、組み込み導出の `builtin-derive`、外部導出の `external-derive` のいずれかです。導出時の位置は適用箇所を指し、トレイトの修飾名からテンプレートの定義元が分かります。 |
 
 失敗時は `ok` が false になり、`error` に `code`、`message`、修飾名をソートした配列 `candidates`（曖昧な場合以外は空）が入ります。`private`、`unresolved`、`ambiguous`、`invalidTarget` や解析の失敗は終了コード 1、引数の誤りは 2 です。
+
+## オフラインの言語ガイド
+
+`shiki guide` と `shiki guide list` は実行ファイルに内蔵したトピックの一覧を表示します。
+`generics`、`traits`、`effects`、`contracts`、`testing`、`performance` から選べます。
+例を `main.shiki` に保存し、その下にあるコマンドで実行できます。
+プロジェクト、リポジトリの取得、ネットワーク接続は不要です。パイプにはプレーンテキストを出力します。
+
+```sh
+shiki guide list
+shiki guide effects --lang ja
+shiki guide --lang en testing
+```
+
+`--lang ja` または `--lang en` を指定すると、その言語を優先します。
+省略時は `SHIKI_LANG`、`LC_ALL`、`LC_MESSAGES`、`LANG` の順で最初の空でない値を使います。
+`ja_JP.UTF-8` や `ja-JP` などは日本語、未設定や未対応の言語は英語になります。
+`--lang` の値が不正な場合や未知のトピックでは終了コード `2` を返し、綴りの近いトピックがあれば候補を示します。
+
+API 文書には `shiki doc`、診断の説明には `shiki explain SHK-T001` を使います。
+#794 を含むビルドでは、`shiki show Array.map` で個別のシンボルを調べられます。
+
+トピックを更新するには、`docs/src/content/docs/` 以下の日本語版と `en/` 以下の英語版で
+`shiki-guide` コメントを探し、コメント内の要約、直後の説明段落、最初の Shiki コードブロックを一緒に編集します。
+Cargo がビルド時に該当箇所を組み込みます。
+`cargo test --locked -p shiki-cli --test suite cli_guide -- --test-threads=1`
+で両言語の表示内容を照合し、例を実行できます。
 
 ## 関数の計測と Stage 1 の開発ツール
 
