@@ -1,0 +1,46 @@
+import wire.{CborCodec, encode, decode}
+
+@derive(Eq, CborCodec)
+pub struct User {
+  @serde(rename = "json_id")
+  @attr(CborCodec, rename = "id")
+  pub number: Int,
+}
+
+@derive(Eq, CborCodec)
+pub struct Packet {
+  pub user: User,
+  pub xs: Array[Option[Int]],
+}
+
+@derive(Eq, CborCodec)
+pub enum Event {
+  Idle,
+  @attr(CborCodec, rename = "p") Pair(Int, User),
+  Named { @attr(CborCodec, rename = "x") value: Option[Int] },
+}
+
+// Neither helper should capture a definition-site reference.
+fn key() -> Int { 0 }
+fn read() -> Int { 0 }
+
+fn event(e: Event) effects { Console } {
+  let bytes = encode(e).unwrap()
+  println(bytes)
+  assert decode[Event](bytes).unwrap() == e
+}
+
+fn main() effects { Console } {
+  let user = User { number: 7 }
+  println(Json.encode(user).unwrap())
+  let packet = Packet { user, xs: [Some(1), None, Some(2)] }
+  let bytes = encode(packet).unwrap()
+  println(bytes)
+  assert decode[Packet](bytes).unwrap() == packet
+  event(Idle)
+  event(Pair(4, user))
+  event(Named { value: Some(9) })
+  println(decode[User]([160]).unwrap_err())
+  println(decode[User]([161, 98, 105, 100, 246]).unwrap_err())
+  println(decode[Event]([161, 97, 63, 160]).unwrap_err())
+}

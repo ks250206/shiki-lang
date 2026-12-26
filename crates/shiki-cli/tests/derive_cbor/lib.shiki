@@ -1,0 +1,185 @@
+module lib
+
+// Definite maps and arrays, ASCII text keys and unsigned integers below 24.
+// A nullable value is either null or its inner encoding.
+pub trait CborCodec {
+  fn to_cbor(self: Self) -> Result[Array[Int], String]
+  fn from_cbor(data: Array[Int]) -> Result[Self, String]
+}
+
+pub fn encode[T: CborCodec](value: T) -> Result[Array[Int], String] { value.to_cbor() }
+pub fn decode[T: CborCodec](data: Array[Int]) -> Result[T, String] { T.from_cbor(data) }
+
+impl CborCodec for Int {
+  fn to_cbor(self: Int) -> Result[Array[Int], String] {
+    if self < 0 || self >= 24 {
+      return Err("integer out of range")
+    }
+    Ok([self])
+  }
+  fn from_cbor(data: Array[Int]) -> Result[Int, String] {
+    if data.len() != 1 || data[0] < 0 || data[0] >= 24 {
+      return Err("expected integer")
+    }
+    Ok(data[0])
+  }
+}
+
+impl[A: CborCodec] CborCodec for Option[A] {
+  fn to_cbor(self: Option[A]) -> Result[Array[Int], String] {
+    match self { None => Ok([246]), Some(x) => encode(x) }
+  }
+  fn from_cbor(data: Array[Int]) -> Result[Option[A], String] {
+    if data == [246] {
+      return Ok(None)
+    }
+    Ok(Some(decode[A](data)?))
+  }
+}
+
+fn count(data: Array[Int], base: Int) -> Result[Int, String] {
+  if data.is_empty() || data[0] < base || data[0] >= base + 24 {
+    return Err("unexpected header")
+  }
+  Ok(data[0] - base)
+}
+
+// Return the end offset of one complete item, including nested containers.
+fn end(data: Array[Int], start: Int) -> Result[Int, String] {
+  let mut i = start
+  let mut pending = 1
+  while pending > 0 {
+    if i >= data.len() {
+      return Err("truncated item")
+    }
+    let b = data[i]
+    i += 1
+    pending -= 1
+    if b >= 96 && b < 120 { i += b - 96 }
+    else if b >= 128 && b < 152 { pending += b - 128 }
+    else if b >= 160 && b < 184 { pending += 2 * (b - 160) }
+    else if b != 246 && (b < 0 || b >= 24) {
+      return Err("unsupported item")
+    }
+  }
+  if i > data.len() {
+    return Err("truncated text")
+  }
+  Ok(i)
+}
+
+impl[A: CborCodec] CborCodec for Array[A] {
+  fn to_cbor(self: Array[A]) -> Result[Array[Int], String] {
+    if self.len() >= 24 {
+      return Err("array too long")
+    }
+    let mut out = [128 + self.len()]
+    for x in self { out = out.concat(encode(x)?) }
+    Ok(out)
+  }
+  fn from_cbor(data: Array[Int]) -> Result[Array[A], String] {
+    let n = count(data, 128)?
+    let mut out: Array[A] = []
+    let mut i = 1
+    for _ in 0..<n {
+      let j = end(data, i)?
+      out = out.push(decode[A](data[i..<j])?)
+      i = j
+    }
+    if i != data.len() {
+      return Err("trailing bytes")
+    }
+    Ok(out)
+  }
+}
+
+fn key(name: String, rename: String) -> String { if rename == "" { name } else { rename } }
+
+fn put(out: Array[Int], name: String, bytes: Array[Int]) -> Result[Array[Int], String] {
+  let mut text: Array[Int] = []
+  for c in name.chars() {
+    if c.to_int() >= 128 {
+      return Err("expected ASCII key")
+    }
+    text = text.push(c.to_int())
+  }
+  if text.len() >= 24 || out[0] >= 183 {
+    return Err("map too large")
+  }
+  let mut next = out
+  next[0] += 1
+  Ok(next.push(96 + text.len()).concat(text).concat(bytes))
+}
+
+fn entries(data: Array[Int]) -> Result[Map[String, Array[Int]], String] {
+  let n = count(data, 160)?
+  let mut i = 1
+  let mut out: Map[String, Array[Int]] = Map.new()
+  for _ in 0..<n {
+    if i >= data.len() || data[i] < 96 || data[i] >= 120 {
+      return Err("expected text key")
+    }
+    let j = end(data, i)?
+    let mut name = ""
+    for b in data[i + 1..<j] {
+      if b < 0 || b >= 128 {
+        return Err("expected ASCII key")
+      }
+      name += Char.from_int(b).unwrap().to_string()
+    }
+    if out.contains_key(name) {
+      return Err("duplicate key")
+    }
+    i = end(data, j)?
+    out = out.insert(name, data[j..<i])
+  }
+  if i != data.len() {
+    return Err("trailing bytes")
+  }
+  Ok(out)
+}
+
+fn read[A: CborCodec](fields: Map[String, Array[Int]], name: String) -> Result[A, String] {
+  decode[A](fields.get(name).ok_or("missing field " + name)?)
+}
+
+pub derive CborCodec for T: CborCodec attributes(field rename: String = "", variant rename: String = "") {
+  fn to_cbor(self: T) -> Result[Array[Int], String] {
+    by_shape({
+      let mut out = [160]
+      comptime for f in T.fields {
+        out = put(out, key(f.name, f.attr.rename), encode(f.get(self))?)?
+      }
+      Ok(out)
+    }, match_variants(self, comptime for v in T.variants {
+      let mut payload = [160]
+      comptime for f in v.fields {
+        payload = put(payload, key(f.name, f.attr.rename), encode(f.value)?)?
+      }
+      put([160], key(v.name, v.attr.rename), payload)
+    }))
+  }
+
+  fn from_cbor(data: Array[Int]) -> Result[T, String] {
+    let fields = entries(data)?
+    by_shape({
+      Ok(construct(comptime for f in T.fields {
+        read[f.Type](fields, key(f.name, f.attr.rename))?
+      }))
+    }, {
+      if fields.len() != 1 {
+        return Err("expected one tag")
+      }
+      comptime for v in T.variants {
+        let tag = key(v.name, v.attr.rename)
+        if fields.contains_key(tag) {
+          let payload = entries(fields.get(tag).unwrap())?
+          return Ok(construct(comptime for f in v.fields {
+            read[f.Type](payload, key(f.name, f.attr.rename))?
+          }))
+        }
+      }
+      Err("unknown tag")
+    })
+  }
+}

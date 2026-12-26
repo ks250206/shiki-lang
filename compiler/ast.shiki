@@ -158,7 +158,8 @@ fn body(arena: Array[Expr], root: Int) -> Array[String] {
 pub struct Span { pub start: Int, pub end: Int }
 pub struct Name { pub text: String, pub span: Span }
 pub enum Visibility { Private, Package, Public }
-pub struct Attribute { pub span: Span, pub name: Name, pub arguments: Array[Name] }
+pub struct DeriveOption { pub owner: String, pub key: Name, pub value: lexer.Literal, pub span: Span }
+pub struct Attribute { pub options: Array[DeriveOption], pub span: Span, pub name: Name, pub arguments: Array[Name] }
 // `Out = Int` in the bound `Swap[Int, Out = Int]`. `arguments` tell which
 // instance of a generic trait the equation is about.
 pub struct Equation { pub interface: Name, pub arguments: Array[TypeExpr], pub item: Name, pub ty: TypeExpr }
@@ -283,6 +284,7 @@ pub struct Bitfield { pub backing: String, pub msb0: Bool, pub slots: Array[BitS
 // Templates own a separate arena. Nothing in it participates in ordinary
 // comptime evaluation, linking of use-site expressions or code generation.
 pub struct Derivation {
+  pub options: Array[DeriveOption],
   pub name: Name, pub parameter: Name, pub visibility: Visibility,
   pub bounds: Array[TypeExpr], pub methods: Array[Function], pub arena: Array[Expr],
 }

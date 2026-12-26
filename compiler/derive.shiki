@@ -160,6 +160,7 @@ pub struct Shape {
 struct Context {
   template: ast.Derivation, item: ast.Impl, shape: Shape, scope: Scope,
   locals: Set[String], start: Int, site: Span, field: String, members: Map[String, ast.Field],
+  subjects: Map[String, String], bindings: Map[String, (String, Bool)],
   tags: Map[String, ast.Variant], payload: Int, named_payload: Bool,
 }
 
@@ -184,6 +185,15 @@ fn qualified(c: Context, text: String) -> String {
 fn specialize(c: Context, t: TypeExpr, s: Span) -> TypeExpr {
   let kind = match t.kind {
     TypeKind.Named(n, args) => {
+      // A type argument such as read[f.Type] retains the application's
+      // complete type AST, including aliases and generic parameters.
+      if args.is_empty() {
+        if let Some((owner, "Type")) = n.text.split_once("::") {
+          if let Some(f) = c.members.get(owner) {
+            return f.ty
+          }
+        }
+      }
       if n.text == c.template.parameter.text || n.text == "Self" {
         return c.item.target
       }
@@ -191,6 +201,7 @@ fn specialize(c: Context, t: TypeExpr, s: Span) -> TypeExpr {
       for arg in args { types = types.push(specialize(c, arg, s)) }
       TypeKind.Named(named(qualified(c, n.text), s), types)
     },
+    TypeKind.Projection(n, member) if member.text == "Type" && c.members.contains_key(n.text) => return c.members.get(n.text).unwrap().ty,
     TypeKind.Dyn(ns) => TypeKind.Dyn(ns.iter().map(fn(t: TypeExpr) { specialize(c, t, s) }).collect()),
     TypeKind.Tuple(ts) => TypeKind.Tuple(ts.iter().map(fn(t: TypeExpr) { specialize(c, t, s) }).collect()),
     TypeKind.Function(ts, result, row, async_call) => TypeKind.Function(ts.iter().map(fn(t: TypeExpr) { specialize(c, t, s) }).collect(), specialize(c, result, s), row, async_call),
@@ -218,6 +229,89 @@ fn default_value(c: Context, input: Array[Expr], f: ast.Field) -> Array[Expr] {
     arena = arena.push(Expr { span: c.site, kind: Syntax.Annotation(t), children: [] })
   }
   arena.push(value(c.site, ExprKind.Call(named(text, c.site)), ids))
+}
+
+pub fn option_type(v: lexer.Literal) -> String {
+  match v {
+    lexer.Literal.Text(_) => "String",
+    lexer.Literal.Int(_) => "Int",
+    lexer.Literal.Bool(_) => "Bool",
+    _ => "",
+  }
+}
+
+// Validate even unused options at the application, before expanding any
+// method. Repeating @attr must not circumvent the per-member key check.
+fn member_error(attrs: Array[ast.Attribute], t: ast.Derivation, owner: String, level: String) -> Option[lexer.Diagnostic] {
+  if attrs.is_empty() {
+    return None
+  }
+  let mut seen: Set[String] = Set.new()
+  for a in attrs {
+    for opt in a.options {
+      if opt.owner != owner { continue }
+      let key = opt.key.text
+      if seen.contains(key) {
+        return Some(failure(opt.key.span, "duplicate derive attribute key '" + key + "'"))
+      }
+      seen = seen.insert(key)
+      let mut found = false
+      let mut known = false
+      for decl in t.options {
+        if decl.key.text != key { continue }
+        known = true
+        if decl.owner != level { continue }
+        found = true
+        let expected = option_type(decl.value)
+        if expected != option_type(opt.value) {
+          return Some(failure(opt.span, "derive attribute '" + key + "' expected " + expected + ", found " + option_type(opt.value)))
+        }
+      }
+      if !found {
+        return Some(failure(opt.key.span, if known { "derive attribute '" + key + "' is not allowed on a " + level } else { "unknown derive attribute key '" + key + "'" }))
+      }
+    }
+  }
+  None
+}
+
+pub fn attribute_error(shape: Shape, t: ast.Derivation, owner: String) -> Option[lexer.Diagnostic] {
+  for f in shape.fields {
+    if let Some(d) = member_error(f.attributes, t, owner, "field") {
+      return Some(d)
+    }
+  }
+  for v in shape.variants.unwrap_or([]) {
+    if let Some(d) = member_error(v.attributes, t, owner, "variant") {
+      return Some(d)
+    }
+    for f in shape.named_fields.get(v.name.text).unwrap_or(v.fields) {
+      if let Some(d) = member_error(f.attributes, t, owner, "field") {
+        return Some(d)
+      }
+    }
+  }
+  None
+}
+
+fn option_value(c: Context, owner: String, key: Name) -> Result[lexer.Literal, lexer.Diagnostic] {
+  let field = c.members.get(owner)
+  let level = if field != None { "field" } else { "variant" }
+  let attrs = match field { Some(f) => f.attributes, None => c.tags.get(owner).unwrap().attributes }
+  let interface = match c.item.interface.unwrap().kind { TypeKind.Named(n, _) => n.text, _ => "" }
+  for a in attrs {
+    for opt in a.options {
+      if opt.owner == interface && opt.key.text == key.text {
+        return Ok(opt.value)
+      }
+    }
+  }
+  for decl in c.template.options {
+    if decl.owner == level && decl.key.text == key.text {
+      return Ok(decl.value)
+    }
+  }
+  Err(failure(key.span, "unknown " + level + " attribute '" + key.text + "'"))
 }
 
 fn metadata(c: Context, input: Array[Expr], key: Name, label: String, attrs: Array[ast.Attribute], field: Option[ast.Field]) -> Result[Array[Expr], lexer.Diagnostic] {
@@ -254,6 +348,14 @@ fn reflect(c: Context, input: Array[Expr], e: Expr, n: Name, depth: Int) -> Resu
     return metadata(c, input, n, v.name.text.split("@").last().unwrap(), v.attributes, None)
   }
   let f = c.members.get(owner).ok_or(failure(n.span, "expected a field binding"))?
+  if n.text == "value" && e.children.len() == 1 {
+    let (slot, record) = c.bindings.get(owner).ok_or(failure(n.span, "f.value requires a field of a matched variant"))?
+    let arena = input.push(variable(c.site, slot))
+    if record {
+      return Ok(arena.push(value(c.site, ExprKind.Field(f.name), [arena.len() - 1])))
+    }
+    return Ok(arena)
+  }
   if n.text == "get" && e.children.len() == 2 {
     let arena = emit(c, input, e.children[1], depth + 1)?
     return Ok(arena.push(value(c.site, ExprKind.Field(f.name), [arena.len() - 1])))
@@ -284,7 +386,18 @@ fn single(c: Context, id: Int) -> Int {
   if e.kind == Syntax.Expr(ExprKind.Block) && e.children.len() == 1 { e.children[0] } else { id }
 }
 
-fn repeat(c: Context, input: Array[Expr], e: Expr, fold: String, depth: Int) -> Result[Array[Expr], lexer.Diagnostic] {
+// A field can be read in both a statement loop and a constructor fold
+// inside the same match arm. Named payloads bind one private record.
+fn field_context(c: Context, owner: String, f: ast.Field, index: Int) -> Context {
+  let mut bindings = c.bindings
+  if let Some(prefix) = c.subjects.get(owner) {
+    let named = c.shape.named_fields.contains_key(c.tags.get(owner).unwrap().name.text)
+    bindings = bindings.insert(c.field, (prefix + (if named { "0" } else { index.to_string() }), named))
+  }
+  Context { bindings, members: c.members.insert(c.field, f), ..c }
+}
+
+fn repeat(c: Context, input: Array[Expr], e: Expr, fold: String, subject: Int, depth: Int) -> Result[Array[Expr], lexer.Diagnostic] {
   let bad = failure(e.span, "expected comptime for over T.fields, T.variants or variant.fields")
   if e.children.len() != 3 {
     return Err(bad)
@@ -301,6 +414,29 @@ fn repeat(c: Context, input: Array[Expr], e: Expr, fold: String, depth: Int) -> 
   let body = e.children[2]
   let mut arena = input
   let mut children: Array[Int] = []
+  if fold == "match_variants" {
+    if !target || what != "variants" {
+      return Err(bad)
+    }
+    let vs = c.shape.variants.ok_or(failure(e.span, "match_variants requires an enum"))?
+    if vs.is_empty() {
+      return Err(failure(e.span, "cannot match an empty enum"))
+    }
+    let mut arms: Array[Arm] = []
+    // One runtime evaluation. A nested match must not capture its outer
+    // payload, even when both variants have a field in the same position.
+    let prefix = "%variant" + subject.to_string() + "$"
+    for v in vs {
+      if arena.len() - c.start + v.fields.len() + 1 > LIMIT {
+        return Err(failure(e.span, "derive expansion budget exceeded"))
+      }
+      arena = variant(arena, c.site, v, prefix)
+      let pattern = arena.len() - 1
+      arena = emit(Context { subjects: c.subjects.insert(name, prefix), tags: c.tags.insert(name, v), ..c }, arena, body, depth + 1)?
+      arms = arms.push(arm(pattern, arena.len() - 1))
+    }
+    return Ok(arena.push(choose(c.site, subject, arms)))
+  }
   if target && what == "variants" && fold == "" {
     for v in c.shape.variants.unwrap_or([]) {
       arena = emit(Context { tags: c.tags.insert(name, v), ..c }, arena, body, depth + 1)?
@@ -314,10 +450,26 @@ fn repeat(c: Context, input: Array[Expr], e: Expr, fold: String, depth: Int) -> 
     }
     let ctx = Context { field: name, ..c }
     if fold != "" {
-      if !target {
-        return Err(bad)
-      }
       let term = single(c, body)
+      if !target {
+        if fold != "construct" {
+          return Err(bad)
+        }
+        let v = c.tags.get(owner).unwrap()
+        if v.fields.is_empty() {
+          return Ok(arena.push(value(c.site, ExprKind.Var(v.name), [])))
+        }
+        for i in 0..<fields.len() {
+          arena = emit(field_context(ctx, owner, fields[i], i), arena, term, depth + 1)?
+          children = children.push(arena.len() - 1)
+        }
+        if c.shape.named_fields.contains_key(v.name.text) {
+          let keys = fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()
+          arena = arena.push(value(c.site, ExprKind.Record(ast.RecordKind.Struct, argument_types(c.item.target), v.fields[0].name, keys), children))
+          children = [arena.len() - 1]
+        }
+        return Ok(arena.push(value(c.site, ExprKind.Call(v.name), children)))
+      }
       if fold == "lexicographic" {
         return match c.shape.variants {
           Some(vs) => compare_enum(ctx, arena, vs, term, depth + 1),
@@ -340,8 +492,8 @@ fn repeat(c: Context, input: Array[Expr], e: Expr, fold: String, depth: Int) -> 
       let kind = if c.scope.standard && c.shape.validated { ast.RecordKind.Validated } else { ast.RecordKind.Struct }
       return Ok(arena.push(value(c.site, ExprKind.Record(kind, argument_types(c.item.target), c.shape.key, fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), children)))
     }
-    for f in fields {
-      arena = emit(Context { members: ctx.members.insert(name, f), ..ctx }, arena, body, depth + 1)?
+    for i in 0..<fields.len() {
+      arena = emit(field_context(ctx, owner, fields[i], i), arena, body, depth + 1)?
       children = children.push(arena.len())
       arena = arena.push(Expr { span: c.site, kind: Syntax.Stmt(ast.Statement.Discard), children: [arena.len() - 1] })
     }
@@ -361,8 +513,18 @@ fn emit(c: Context, input: Array[Expr], id: Int, depth: Int) -> Result[Array[Exp
   let s = c.site
   let mut kind = e.kind
   match e.kind {
-    Syntax.Expr(ExprKind.For(_)) => return repeat(c, input, e, "", depth),
+    Syntax.Expr(ExprKind.For(_)) => return repeat(c, input, e, "", -1, depth),
     Syntax.Expr(ExprKind.Field(n)) | Syntax.Expr(ExprKind.Method(n)) => {
+      let base = c.template.arena[e.children[0]]
+      if let Syntax.Expr(ExprKind.Field(attr)) = base.kind {
+        let member = variable_name(c, base.children[0])
+        if attr.text == "attr" && (c.members.contains_key(member) || c.tags.contains_key(member)) {
+          if e.kind != Syntax.Expr(ExprKind.Field(n)) {
+            return Err(failure(n.span, "expected an attribute key"))
+          }
+          return Ok(input.push(value(s, ExprKind.Lit(option_value(c, member, n)?), [])))
+        }
+      }
       let owner = variable_name(c, e.children[0])
       if owner != "" && (owner == c.template.parameter.text || c.members.contains_key(owner) || c.tags.contains_key(owner)) {
         return reflect(c, input, e, n, depth)
@@ -372,10 +534,20 @@ fn emit(c: Context, input: Array[Expr], id: Int, depth: Int) -> Result[Array[Exp
       if n.text.starts_with("@argument:") {
         return Err(failure(n.span, "derive helpers require explicit positional arguments; named arguments are unsupported"))
       }
+      if n.text == "by_shape" && e.children.len() == 2 {
+        return emit(c, input, e.children[if c.shape.variants == None { 0 } else { 1 }], depth + 1)
+      }
+      if n.text == "match_variants" && e.children.len() == 2 {
+        let seq = c.template.arena[e.children[1]]
+        if let Syntax.Expr(ExprKind.For(_)) = seq.kind {
+          let arena = emit(c, input, e.children[0], depth + 1)?
+          return repeat(c, arena, seq, n.text, arena.len() - 1, depth + 1)
+        }
+      }
       if ["lexicographic", "construct"].contains(n.text) && e.children.len() == 1 {
         let seq = c.template.arena[e.children[0]]
         if let Syntax.Expr(ExprKind.For(_)) = seq.kind {
-          return repeat(c, input, seq, n.text, depth + 1)
+          return repeat(c, input, seq, n.text, -1, depth + 1)
         }
       }
       if !c.locals.contains(n.text) { kind = Syntax.Expr(ExprKind.Call(named(qualified(c, n.text), n.span))) }
@@ -398,7 +570,7 @@ fn emit(c: Context, input: Array[Expr], id: Int, depth: Int) -> Result[Array[Exp
       let ts = if own { argument_types(c.item.target) } else { args.iter().map(fn(t: TypeExpr) { specialize(c, t, s) }).collect() }
       kind = Syntax.Expr(ExprKind.Record(form, ts, if own { c.shape.key } else { named(qualified(c, key.text), s) }, keys))
     },
-    Syntax.Expr(ExprKind.Block) | Syntax.Expr(ExprKind.If) | Syntax.Expr(ExprKind.Return) | Syntax.Expr(ExprKind.Unit) | Syntax.Expr(ExprKind.Lit(_)) | Syntax.Expr(ExprKind.Binary(_)) | Syntax.Expr(ExprKind.Unary(_)) | Syntax.Expr(ExprKind.Array) | Syntax.Expr(ExprKind.Index) | Syntax.Expr(ExprKind.Tuple) | Syntax.Stmt(ast.Statement.Discard) | Syntax.Stmt(ast.Statement.Assign(_)) => (),
+    Syntax.Expr(ExprKind.Try) | Syntax.Expr(ExprKind.Block) | Syntax.Expr(ExprKind.If) | Syntax.Expr(ExprKind.Return) | Syntax.Expr(ExprKind.Unit) | Syntax.Expr(ExprKind.Lit(_)) | Syntax.Expr(ExprKind.Binary(_)) | Syntax.Expr(ExprKind.Unary(_)) | Syntax.Expr(ExprKind.Array) | Syntax.Expr(ExprKind.Index) | Syntax.Expr(ExprKind.Tuple) | Syntax.Stmt(ast.Statement.Discard) | Syntax.Stmt(ast.Statement.Assign(_)) => (),
     _ => return Err(failure(e.span, "unsupported derive expression; only pure method expressions and comptime for are allowed")),
   }
   let mut arena = input
@@ -435,7 +607,7 @@ pub struct Instance { pub item: ast.Impl, pub arena: Array[Expr], pub next: Int 
 
 pub fn instantiate(input: Array[Expr], item: ast.Impl, template: ast.Derivation, shape: Shape, scope: Scope, base: Int) -> Result[Instance, lexer.Diagnostic] {
   let site = item.interface.unwrap().span
-  let c = Context { item, template, shape, scope, site, locals: Set.new(), start: input.len(), field: "", members: Map.new(), tags: Map.new(), payload: -1, named_payload: false }
+  let c = Context { item, template, shape, scope, site, locals: Set.new(), start: input.len(), field: "", members: Map.new(), subjects: Map.new(), bindings: Map.new(), tags: Map.new(), payload: -1, named_payload: false }
   let mut arena = input
   let mut methods: Array[Function] = []
   let mut bounds = item.bounds
@@ -548,7 +720,7 @@ pub fn auto_defaults(input: Generated, structs: Array[ast.Struct], traits: Array
     }
     if !found {
       let s = Span { start: r.name.span.end, end: r.name.span.end }
-      let attr = ast.Attribute { span: s, name: named("derive", s), arguments: [named("Default", s)] }
+      let attr = ast.Attribute { options: [], span: s, name: named("derive", s), arguments: [named("Default", s)] }
       generated = expand(generated, r.name, r.generics, [attr], r.fields, None, !r.invariants.is_empty(), standard)?
     }
   }
