@@ -733,6 +733,7 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::DenseArray, _) => 118,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DensePack, _) => 119,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DenseExchange, _) => 120,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::ExactBinary, _) => 108,
             Op::Intrinsic(ir::intrinsic::Intrinsic::ProviderCall, _) => 107,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF32, _) => 62,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF16, _) => 63,

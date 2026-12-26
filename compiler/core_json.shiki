@@ -141,6 +141,7 @@ fn intrinsic(name: String) -> String {
     "dense.array" => "DenseArray",
     "dense.pack" => "DensePack",
     "dense.exchange" => "DenseExchange",
+    "exact.binary" => "ExactBinary",
     "str.upper" => "StrUpper",
     "str.lower" => "StrLower",
     "value.eq" => "ValueEq",

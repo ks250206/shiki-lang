@@ -1012,17 +1012,53 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     *out = retain(f, a);
     out->kind = BYTE_ARRAY;
     return 0;
-#ifdef SHIKI_PROVIDERS
+#if defined(SHIKI_EXACT) || defined(SHIKI_JIT)
+  case 108: {
+#if defined(SHIKI_BIGINT_BINARY) || defined(SHIKI_JIT)
+    // ADR 0431. Operands can be the same slot or overlapping views. A
+    // fresh inline owner is both the provider destination and the result.
+    extern size_t shiki_bigint_binary(const void *, size_t, const void *, size_t,
+                                      const void *, size_t, void *, size_t);
+    size_t left = b.u.len, right = c.u.len;
+    if (left > (1u << 20) || right > (1u << 20)) {
+      *out = (Slot){.kind = OCTETS};
+      return 0;
+    }
+    // A product may need both magnitudes, a sum one extra limb, and
+    // small results at most 20 decimal bytes including the minus sign.
+    size_t cap = (left > right ? left : right) + 8;
+    if (a.u.len == 3 && !memcmp(a.ptr, "mul", 3)) cap = left + right + 16;
+    if (a.u.len == 7 && !memcmp(a.ptr, "compare", 7)) cap = 2;
+    else if (cap < 20) cap = 20;
+    h = allocate_inline(f, sizeof(Header), cap, 1);
+    if (!h) goto oom;
+    h->text_len = shiki_bigint_binary(a.ptr, a.u.len, b.ptr, left, c.ptr, right, h->fields, cap);
+    *out = (Slot){.kind = OCTETS, .owner = h, .ptr = h->fields, .u.len = h->text_len};
+#else
+    *out = (Slot){.kind = OCTETS};
+#endif
+    return 0;
+  }
+#endif
+#if defined(SHIKI_PROVIDERS) || defined(SHIKI_JIT)
   case 120: {
     ProviderBuffer reply = {0};
+#ifdef SHIKI_JIT
+    U status = shiki_jit_exact(a.ptr, a.u.len, 0, &reply);
+#else
     U status = shiki_provider_v1_packet(a.ptr, a.u.len, &reply);
+#endif
     h = reply.len < SIZE_MAX ? allocate(f, reply.len + 1, 1) : NULL;
     if (h) {
       unsigned char *dst = (unsigned char *)h->fields;
       dst[0] = (unsigned char)status;
       if (reply.len) rt_copy(f->counts, dst + 1, reply.data, reply.len);
     }
+#ifdef SHIKI_JIT
+    shiki_jit_exact_free(&reply);
+#else
     shiki_provider_v1_free(&reply);
+#endif
     if (!h) goto oom;
     *out = zero;
     out->kind = OCTETS;

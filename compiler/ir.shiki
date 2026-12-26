@@ -566,6 +566,7 @@ pub fn intrinsics() -> Array[(String, Array[String], String, Bool)] {
     ("dense.array", ["Octets"], "Bytes", true),
     ("dense.pack", ["Bytes"], "Octets", true),
     ("dense.exchange", ["Octets"], "Octets", true),
+    ("exact.binary", ["String", "Octets", "Octets"], "Octets", true),
   ]
 }
 

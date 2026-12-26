@@ -64,6 +64,20 @@ pub fn ratio(numerator: Int, denominator: Int) -> Result[Rational, String] {
   rational(numerator.to_string() + "/" + denominator.to_string())
 }
 
+// Native and JIT lower this leaf to a borrowed binary call. WASI uses
+// the ordinary v1 exchange. An empty response is never a valid BigInt.
+fn binary_bytes(op: String, a: Bytes, b: Bytes) -> Bytes {
+  wire.call_bytes("exact", op, [Bytes.from_utf8("bigint-le"), a, b]).unwrap_or(Bytes.from_utf8(""))
+}
+
+fn binary(op: String, a: Bytes, b: Bytes) -> Result[Bytes, String] {
+  let reply = binary_bytes(op, a, b)
+  if !reply.is_empty() {
+    return Ok(reply)
+  }
+  exchange(op, [Bytes.from_utf8("bigint-le"), a, b])
+}
+
 impl BigInt {
   pub fn format(self: Self) -> String {
     if self.encoded.at(0) > 1 {
@@ -77,27 +91,27 @@ impl BigInt {
   }
 
   pub fn compare(self: Self, other: Self) -> Result[Int, String] {
-    Ok(call("compare", [Bytes.from_utf8("bigint-le"), self.encoded, other.encoded])?.to_int().unwrap())
+    Ok(octets.packet_text(binary("compare", self.encoded, other.encoded)?).to_int().unwrap())
   }
 
   pub fn add(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { encoded: exchange("add", [Bytes.from_utf8("bigint-le"), self.encoded, other.encoded])? })
+    Ok(Self { encoded: binary("add", self.encoded, other.encoded)? })
   }
 
   pub fn sub(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { encoded: exchange("sub", [Bytes.from_utf8("bigint-le"), self.encoded, other.encoded])? })
+    Ok(Self { encoded: binary("sub", self.encoded, other.encoded)? })
   }
 
   pub fn mul(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { encoded: exchange("mul", [Bytes.from_utf8("bigint-le"), self.encoded, other.encoded])? })
+    Ok(Self { encoded: binary("mul", self.encoded, other.encoded)? })
   }
 
   pub fn div(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { encoded: exchange("div", [Bytes.from_utf8("bigint-le"), self.encoded, other.encoded])? })
+    Ok(Self { encoded: binary("div", self.encoded, other.encoded)? })
   }
 
   pub fn rem(self: Self, other: Self) -> Result[Self, String] {
-    Ok(Self { encoded: exchange("rem", [Bytes.from_utf8("bigint-le"), self.encoded, other.encoded])? })
+    Ok(Self { encoded: binary("rem", self.encoded, other.encoded)? })
   }
 
   pub fn to_int(self: Self) -> Option[Int] {

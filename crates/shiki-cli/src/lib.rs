@@ -384,7 +384,11 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
             .into();
     }
     if needs_archive {
-        stage_archive(dir, target, "providers", provider_link::native())?;
+        let archive = provider_link::native();
+        if providers && archive.as_deref().is_ok_and(has_bigint_binary) {
+            prefix.push_str("#define SHIKI_BIGINT_BINARY 1\n");
+        }
+        stage_archive(dir, target, "providers", archive)?;
     }
     if tasks || net.is_some() {
         source = source
@@ -430,6 +434,25 @@ fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure>
 const NET_HEADER: &str = include_str!("../../shiki-host-providers/include/shiki_host_net.h");
 const PROVIDERS_HEADER: &str = include_str!("../../shiki-providers/include/shiki_providers.h");
 const TASKS_HEADER: &str = include_str!("../../shiki-host-providers/include/shiki_host_tasks.h");
+
+// An older v1 archive (or one without an index) can still serve the
+// facade through dense.exchange. Never require the optional native symbol.
+fn has_bigint_binary(archive: &[u8]) -> bool {
+    object::read::archive::ArchiveFile::parse(archive)
+        .and_then(|file| file.symbols())
+        .ok()
+        .flatten()
+        .is_some_and(|mut symbols| {
+            symbols.any(|symbol| {
+                symbol.is_ok_and(|symbol| {
+                    matches!(
+                        symbol.name(),
+                        b"shiki_bigint_binary" | b"_shiki_bigint_binary"
+                    )
+                })
+            })
+        })
+}
 
 fn stage_archive(
     dir: &Path,

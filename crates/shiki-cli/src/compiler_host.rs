@@ -499,6 +499,9 @@ pub fn wasm_source(key: &str, wasi: bool) -> Option<&'static str> {
             static SOURCE: Slot = Slot::new();
             Some(SOURCE.get_or_init(|| extended(key).unwrap()))
         }
+        // Keep BigInt intermediates packed on WASI, as on native. The
+        // JavaScript host on wasm-gc still expects the textual builtins.
+        "std.exact" if wasi => provider_source(key),
         "std.crypto" | "std.exact" | "std.hash" | "std.ident" | "std.image" | "std.netcdf"
         | "std.parquet" | "std.random" | "std.regex" | "std.tiff" | "std.time" | "std.zarr" => {
             shiki_interpreter::standard_module(key)

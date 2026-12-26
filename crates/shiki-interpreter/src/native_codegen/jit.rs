@@ -204,7 +204,9 @@ fn compile_verified_internal(
             feature: "extern C requires native AOT",
         }));
     }
-    if let Some(span) = verified.program().provider_call() {
+    if let Some(span) = verified.program().provider_call()
+        && verified.program().provider_domains() != std::collections::BTreeSet::from(["exact"])
+    {
         return Err(Rejection::Unsupported(Unsupported {
             span,
             feature: "provider call",

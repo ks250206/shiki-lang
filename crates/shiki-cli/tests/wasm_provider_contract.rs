@@ -437,6 +437,52 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn packed_bigint_matches_the_interpreter() {
+    if !stage2_available() {
+        assert!(!require_wasi(), "missing Stage 2");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    for (name, program) in [
+        ("binary", include_str!("fixtures/bigint_binary.shiki")),
+        ("pidigits", include_str!("fixtures/pidigits.shiki")),
+    ] {
+        let source = directory.path().join(format!("{name}.shiki"));
+        fs::write(&source, program).unwrap();
+        let reference = run_stage0(&source, "interpreter");
+        assert!(reference.status.success(), "{reference:?}");
+        for target in ["native", "jit", "wasm", "wasip2"] {
+            let output = if target == "jit" {
+                run(&source, target)
+            } else {
+                let exe = directory.path().join(format!("{name}-{target}.exe"));
+                if target != "native" && !wasmtime_available() {
+                    assert!(!require_wasi(), "missing Wasmtime");
+                    continue;
+                }
+                let mut command = shiki();
+                cleanup(&mut command);
+                let build = command
+                    .arg("build")
+                    .arg(&source)
+                    .args(["--target", target, "--pipeline", "core", "--no-cache", "-o"])
+                    .arg(&exe)
+                    .output()
+                    .unwrap();
+                assert!(build.status.success(), "{name} {target}: {build:?}");
+                if target == "native" {
+                    Command::new(exe).output().unwrap()
+                } else {
+                    run_artifact(&exe, target)
+                }
+            };
+            assert!(output.status.success(), "{name} {target}: {output:?}");
+            assert_eq!(output.stdout, reference.stdout, "{name} {target}");
+        }
+    }
+}
+
+#[test]
 fn wasi_provider_boundary_roundtrips_and_unused_code_is_stripped() {
     if !wasmtime_available() {
         assert!(!require_wasi(), "missing Wasmtime");
@@ -745,7 +791,7 @@ fn wasi_provider_memory_release() {
     }
     let dir = tempfile::tempdir().unwrap();
 
-    // Leaking the 4100 provider.call outputs (4100 * 8192 bytes), the 33
+    // Leaking the 4100 dense.exchange format outputs (4100 * 8192 bytes), the 33
     // dense.exchange 1 MiB inputs (33 MiB), or the 33 dense.exchange 1 MiB
     // outputs (33 MiB) exceeds the 32 MiB provider memory cap, while a
     // released run returns to the baseline between calls.

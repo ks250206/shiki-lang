@@ -6829,19 +6829,40 @@ fn provider_helper(b: Body, name: String) -> (Body, Int) {
   let t = index_of(b.t, ty)
   let ref_ty = value_of(b.t, ty)
   let (x, sig) = add_type(b.x, func_type([ref_ty], [ref_ty]))
+  // Memory 1 belongs to the reactor. Local 2 keeps its allocation or
+  // descriptor, 3 is the byte offset, 5 the reply pointer and 6 a word.
+  // GC still addresses individual bytes. Only group full words and leave
+  // Array[Int]'s truncating byte semantics on the scalar path.
+  let mut send: Array[Int] = []
+  let mut receive: Array[Int] = []
+  if dense {
+    let loop_head = flat([BLOCK, LOOP, raw_get(1), raw_get(3), I32_SUB, i32c(4), I32_LT_U, br_if(1)])
+    let advance = flat([raw_get(3), i32c(4), I32_ADD, lset(3), br(0), END, END])
+    send = flat([loop_head, raw_get(2), raw_get(3), I32_ADD, raw_get(0), raw_get(3), array_get_u(t)])
+    receive = flat([loop_head, raw_get(5), raw_get(3), I32_ADD, [0x28, 0x40, 1, 0], lset(6)])
+    for j in 0..<4 {
+      if j > 0 {
+        send = send.concat(flat([raw_get(0), raw_get(3), i32c(j), I32_ADD, array_get_u(t), i32c(8 * j), [0x74], I32_OR]))
+      }
+      receive = receive.concat(flat([raw_get(4), raw_get(3), i32c(j + 1), I32_ADD, raw_get(6), i32c(8 * j), I32_SHR_U, array_set(t)]))
+    }
+    send = flat([send, [0x36, 0x40, 1, 0], advance])
+    receive = receive.concat(advance)
+  }
   let ops = flat([
     raw_get(0), ARRAY_LEN, ltee(1), imported(x, "shiki_provider_v1_alloc"), ltee(2), I32_EQZ, IF, UNREACHABLE, END,
-    BLOCK, LOOP, raw_get(3), raw_get(1), I32_GE_U, br_if(1),
+    send, BLOCK, LOOP, raw_get(3), raw_get(1), I32_GE_U, br_if(1),
     raw_get(2), raw_get(3), I32_ADD, raw_get(0), raw_get(3), if dense { array_get_u(t) } else { read_element(b, t).concat(I32_WRAP) }, [0x3a, 0x40, 1, 0],
     raw_get(3), i32c(1), I32_ADD, lset(3), br(0), END, END,
     raw_get(2), raw_get(1), imported(x, "shiki_provider_v1_exchange"), ltee(2), [0x28, 0x42, 1, 4], ltee(1), i32c(1), I32_ADD, array_new_default(t), ltee(4),
     i32c(0), raw_get(2), [0x28, 0x42, 1, 12], if dense { [] } else { I64_EXTEND_U }, array_set(t),
-    i32c(0), lset(3), BLOCK, LOOP, raw_get(3), raw_get(1), I32_GE_U, br_if(1),
-    raw_get(4), raw_get(3), i32c(1), I32_ADD, raw_get(2), [0x28, 0x42, 1, 0], raw_get(3), I32_ADD, [0x2d, 0x40, 1, 0], if dense { [] } else { I64_EXTEND_U }, array_set(t),
+    raw_get(2), [0x28, 0x42, 1, 0], lset(5), i32c(0), lset(3),
+    receive, BLOCK, LOOP, raw_get(3), raw_get(1), I32_GE_U, br_if(1),
+    raw_get(4), raw_get(3), i32c(1), I32_ADD, raw_get(5), raw_get(3), I32_ADD, [0x2d, 0x40, 1, 0], if dense { [] } else { I64_EXTEND_U }, array_set(t),
     raw_get(3), i32c(1), I32_ADD, lset(3), br(0), END, END,
     raw_get(2), imported(x, "shiki_provider_v1_release"), raw_get(4), AS_NON_NULL, END,
   ])
-  let (next, id) = add_helper(x, sig, [(3, Val.I32), (1, nullable(reference(t)))], ops)
+  let (next, id) = add_helper(x, sig, [(3, Val.I32), (1, nullable(reference(t))), (2, Val.I32)], ops)
   (Body { x: Extra { named: next.named.insert(name, id), ..next }, ..b }, id)
 }
 

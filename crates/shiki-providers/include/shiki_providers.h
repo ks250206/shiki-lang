@@ -32,6 +32,14 @@ ShikiProviderCall shiki_provider_v1_binary;
 ShikiProviderCall shiki_provider_v1_science;
 ShikiProviderCall shiki_provider_v1_unicode;
 
+/* Optional native fast path (ADR 0431). Borrow op and two bigint-le operands.
+ * op is add, sub, mul, div, rem or compare. Inputs may alias one another.
+ * The initialized dst buffer must be disjoint from the inputs. Return the
+ * length of the canonical result in dst (ASCII -1, 0 or 1 for compare).
+ * Zero requests fallback to v1. Discard the contents of dst in that case. */
+size_t shiki_bigint_binary(const void *op, size_t op_len, const void *a, size_t a_len,
+                           const void *b, size_t b_len, void *dst, size_t capacity);
+
 /* Streams that wrap another stream (ADR 0382). A handle keeps only the state
  * of the codec or archive. Several threads may call it at the same time, but
  * all except one get the error "stream busy". */

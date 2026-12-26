@@ -292,6 +292,7 @@ static int bridges_c(U callee) {
 #endif
 
 static U poll_call(Context *ctx, U callee) {
+    (void)callee; /* Used only with SHIKI_TASKS. */
     if (ctx->cancel && requested(ctx->cancel)) return interrupted(ctx, "cancelled");
 #ifdef SHIKI_TASKS
     if (task_cancel && !task_resuming && !failed && requested(task_cancel) &&

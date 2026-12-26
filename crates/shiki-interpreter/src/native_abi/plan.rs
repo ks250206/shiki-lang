@@ -202,6 +202,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                         | "dense.array"
                         | "dense.pack"
                         | "dense.exchange"
+                        | "exact.binary"
                         | "provider.call"
                         | "f64.from_bits"
                         | "f64.to_f32"

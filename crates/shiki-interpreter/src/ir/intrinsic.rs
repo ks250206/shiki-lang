@@ -284,6 +284,7 @@ intrinsics! {
     DenseArray = "dense.array"(Octets) -> Bytes, alloc;
     DensePack = "dense.pack"(Bytes) -> Octets, alloc;
     DenseExchange = "dense.exchange"(Octets) -> Octets, alloc;
+    ExactBinary = "exact.binary"(String,Octets,Octets) -> Octets, alloc;
 }
 
 impl Intrinsic {

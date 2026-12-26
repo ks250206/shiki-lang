@@ -122,12 +122,17 @@ impl<F> Program<F> {
 impl Program<core::Function> {
     /// Where the first provider call is.
     pub fn provider_call(&self) -> Option<Span> {
-        use intrinsic::Intrinsic::{DenseExchange, ProviderCall};
+        use intrinsic::Intrinsic::{DenseExchange, ExactBinary, ProviderCall};
         self.functions
             .iter()
             .flat_map(|f| &f.blocks)
             .flat_map(|b| &b.instructions)
-            .find(|i| matches!(i.op, core::Op::Intrinsic(ProviderCall | DenseExchange, _)))
+            .find(|i| {
+                matches!(
+                    i.op,
+                    core::Op::Intrinsic(ProviderCall | DenseExchange | ExactBinary, _)
+                )
+            })
             .map(|i| i.result.span)
     }
 
@@ -148,6 +153,7 @@ impl Program<core::Function> {
             .flat_map(|b| &b.instructions)
             .filter(|i| facades.contains(&i.result.span.file))
             .filter_map(|i| match &i.op {
+                core::Op::Intrinsic(intrinsic::Intrinsic::ExactBinary, _) => Some("exact"),
                 core::Op::Text(domain) => Some(domain.as_str()),
                 _ => None,
             })

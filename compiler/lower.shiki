@@ -906,7 +906,9 @@ fn assign_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, old: Int
 
 fn negated(cx: Context, s: State, at: ir.Span, t: Ty, operand: types.Ty, value: Int) -> Out {
   if types.exact_operator(operand, "-") || operand == types.Ty.TyNamed("std.exact.BigFloat", []) {
-    if cx.p.table.fixed {
+    // Only the text facade implements negation in the portable prelude.
+    // Both synchronous and asynchronous WASI use the packed facade.
+    if cx.p.table.fixed && !has_field(cx, types.Ty.TyNamed("std.exact.BigInt", []), "encoded") {
       let (s, text) = cfg.emit(s, at, Ty.String, Op.Field(value, 0))
       let (s, v) = prelude_apply(cx, s, at, "exact_neg", [types.Ty.TyString], [text], types.Ty.TyString)?
       return emit(cx, s, at, t, Op.Record([(0, v)]))
@@ -6288,6 +6290,14 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   }
   if cx.p.g.modules[cx.file].path == "std.octets" && n.text.starts_with("dense_") {
     return emit(cx, s, at, ty, Op.Intrinsic("dense." + n.text.substring(6, n.text.len()).unwrap(), vs))
+  }
+  // ADR 0431. Only the bundled facade can request this native leaf.
+  // WASI uses the portable body with the same packed representation.
+  if !cx.p.table.fixed && cx.p.g.modules[cx.file].path == "std.exact" && n.text == "binary_bytes" {
+    let (s, a) = emit(cx, s, at, Ty.Octets, Op.Field(vs[1], 0))?
+    let (s, b) = emit(cx, s, at, Ty.Octets, Op.Field(vs[2], 0))?
+    let (s, reply) = emit(cx, s, at, Ty.Octets, Op.Intrinsic("exact.binary", [vs[0], a, b]))?
+    return emit(cx, s, at, ty, Op.Record([(0, reply)]))
   }
   if cx.p.g.modules[cx.file].path == "std.wire" {
     if n.text == "exchange_bytes" || n.text == "exchange_formats" {

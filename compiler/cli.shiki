@@ -166,7 +166,8 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
     }
     // Match the CLI's numeric snapshot, including the transitive
     // dependencies of std.signal and std.plot.export.
-    let facade = if providers != "" { providers } else if ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
+    let jit_exact = providers == "jit" && key == "std.exact"
+    let facade = if providers != "" && providers != "jit" { providers } else if jit_exact || ["std.octets", "std.bytes", "std.compress", "std.image", "std.wire", "std.time", "std.hash", "std.retry", "std.sync", "std.nn", "std.science"].contains(key) { "\0provider:" } else { "\0std:" }
     let source = if key == resolve.EVENTS { resolve.EVENTS_SOURCE } else if key == resolve.ONESHOT { resolve.ONESHOT_SOURCE } else if generated { contract.unwrap().get(key).unwrap() } else if bundled { await Fs.read_text(facade + key)? } else if entry == "-" { await Cli.stdin()? } else { match roots.get("snapshot:" + path) { Some(text) => text, None => match docs.get(path) { Some(text) => text, None => await Fs.read_text(path)?, }, } }
     if bundled && source == "" { continue }
     let canonical = if key == "@" || bundled || generated { key } else if dir == root { local } else {
@@ -1480,7 +1481,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   }
   // Where the bundled modules come from: compiled providers on Native and WASI,
   // and Shiki code above a JavaScript host on wasm-gc (ADR 0371).
-  let shelf = if backend == "native" { "\0native:" } else if wasi { "\0wasi:" } else if gc { "\0wasm:" } else { "" }
+  let shelf = if backend == "jit" { "jit" } else if backend == "native" { "\0native:" } else if wasi { "\0wasi:" } else if gc { "\0wasm:" } else { "" }
   let pkg = if check_tests {
     let root = sourcemap.parent(entry)
     let tests_dir = graph.roots.get("tests:").unwrap_or("")
