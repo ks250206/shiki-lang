@@ -387,6 +387,7 @@ function prepareHost(options) {
   const bridge = {
     get useJsStrings() { return useJsStrings; },
     capture: captured,
+    printInteger(text) { append(flush()); append(text); },
     stage(text) {
       marks.push(output.length);
       output += text;
@@ -566,7 +567,7 @@ function prepareHost(options) {
   if (permissions.regex) imports["shiki:regex"] = createRegexHost(bridge);
   if (permissions.crypto) imports["shiki:crypto"] = createCryptoHost(bridge);
   for (const name of COMPUTE_CAPABILITIES) {
-    if (permissions[name]) imports["shiki:" + name] = { ...imports["shiki:" + name], ...createComputeHost(name) };
+    if (permissions[name]) imports["shiki:" + name] = { ...imports["shiki:" + name], ...createComputeHost(name, bridge) };
   }
   if (permissions.formats) imports["shiki:formats"] = createFormatsHost();
 

@@ -1129,6 +1129,47 @@ fn success(p: ir.Program, t: ir.Ty) -> Option[ir.Ty] {
   None
 }
 
+pub fn text_bigint(p: ir.Program, t: ir.Ty) -> Bool {
+  if let ir.Ty.Adt(id, []) = t {
+    if ir.below(id, p.adts.len()) && p.adts[id].item.name == "std.exact::BigInt" {
+      if let ir.Shape.Record(fs) = p.adts[id].shape {
+        return field_types(fs) == [ir.Ty.String]
+      }
+    }
+  }
+  false
+}
+
+fn bigint_signature(p: ir.Program, name: String, args: Array[ir.Ty], t: ir.Ty) -> Bool {
+  let result = success(p, t)
+  if name == "bigint.from_int" {
+    return args == [ir.Ty.Int] && text_bigint(p, t)
+  }
+  if name == "bigint.parse" {
+    return args == [ir.Ty.String] && text_bigint(p, result.unwrap_or(ir.Ty.Never))
+  }
+  let x = args[0]
+  if !text_bigint(p, x) {
+    return false
+  }
+  match name {
+    "bigint.abs" => t == x,
+    "bigint.to_int" => {
+      if let ir.Ty.Adt(id, [ir.Ty.Int]) = t {
+        if ir.below(id, p.adts.len()) && p.adts[id].item.name == "Option" {
+          if let ir.Shape.Enum(vs) = p.adts[id].shape {
+            return vs.len() == 2 && vs[0].item.name == "None" && vs[0].fields.is_empty() && vs[1].item.name == "Some" && field_types(vs[1].fields) == [ir.Ty.Param(0)]
+          }
+        }
+      }
+      false
+    },
+    "bigint.compare" => args[1] == x && result == Some(ir.Ty.Int),
+    "bigint.pow" => args[1] == ir.Ty.Int && result == Some(x),
+    _ => (args.len() == 1 || args[1] == x) && result == Some(x),
+  }
+}
+
 fn scientific(p: ir.Program, name: String, args: Array[ir.Ty], t: ir.Ty) -> Bool {
   let result = success(p, t)
   if name.starts_with("ad.") {
@@ -1233,6 +1274,17 @@ fn check_intrinsic(c: Check, b: Int, position: Int, name: String, args: Array[In
   // Of the Wasm targets only, like the fixed integers above (ADR 0370).
   if name == "ad.stop_gradient" {
     return args_against(c, b, position, args, [ir.Ty.F64], r).concat(same(r, ir.Ty.F64, t))
+  }
+  if let Some(n) = ir.bigint_arity(name) {
+    let out = uses(c, b, position, args).concat(arity(r, n, args.len()))
+    if !out.is_empty() {
+      return out
+    }
+    let ts = args.iter().map(fn(a: Int) { peek(c, a).unwrap() }).collect()
+    if bigint_signature(c.program, name, ts, t) {
+      return []
+    }
+    return shape(r, "BigInt intrinsic signature", t)
   }
   if let Some(n) = ir.scientific(name) {
     let mut out = uses(c, b, position, args).concat(arity(r, n, args.len()))

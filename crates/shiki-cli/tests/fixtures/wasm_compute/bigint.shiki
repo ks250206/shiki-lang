@@ -1,0 +1,33 @@
+// ADR 0440. Independent parses must compare by value, including when
+// wrapped. Keep snapshots live while deriving other values.
+import std.exact
+
+struct Boxed { values: Array[exact.BigInt], saved: Option[exact.BigInt] }
+
+fn main() effects { Console } {
+  for text in ["", " ", "+", "-", " 1", "1 ", "1\n", "1.0", "1e2", "0x10", "١", "--1", "+-2", "-0", "+000"] {
+    println(exact.bigint(text))
+  }
+  for text in ["-9223372036854775809", "-9223372036854775808", "9223372036854775807", "9223372036854775808"] {
+    let x = exact.bigint(text).unwrap()
+    println((x.to_string(), x.to_int(), (-x).to_int(), x.abs()))
+  }
+  let zero = exact.bigint("-0").unwrap()
+  let a = exact.bigint("-0017").unwrap()
+  let same = exact.bigint_from_int(-17)
+  let snapshot = Boxed { values: [a, zero], saved: Some(a) }
+  println(snapshot == Boxed { values: [same, -zero], saved: Some(same) })
+  println(format("{:?} {}", snapshot, a))
+  println(exact.bigint("-17") == exact.bigint("-0017"))
+  for x in [a, -a, zero] {
+    for y in [exact.bigint_from_int(-5), exact.bigint_from_int(5), zero] {
+      println((x.div(y), x.rem(y), x.gcd(y), x.compare(y), x < y, x >= y))
+    }
+  }
+  println((a.pow(-1), a.isqrt(), zero.pow(0), a.pow(3), (-a).isqrt()))
+  let huge = exact.bigint("9".repeat(4096)).unwrap()
+  let next = huge + exact.bigint_from_int(1)
+  println((next.format().len(), next > huge, (next - huge).to_int(), huge.to_int()))
+  println((a.to_decimal(), a.to_rational(), exact.ratio(-34, 6).unwrap().numerator(), exact.ratio(-34, 6).unwrap().denominator()))
+  println(snapshot)
+}

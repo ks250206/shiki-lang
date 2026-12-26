@@ -22,7 +22,6 @@ REF = wasm.SUITE / "references"
 COLLECTORS = ("copying", "drc")
 SKIPS = {
     "1brc": "requires filesystem access and argv unavailable on the portable V8 host",
-    "pidigits": "N=10000 exceeded 600 s in ADR 0432, pending #807",
 }
 
 

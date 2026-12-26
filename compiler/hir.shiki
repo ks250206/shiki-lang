@@ -87,6 +87,7 @@ fn impl_key(id: resolve.ImplId, member: String) -> String { id.home.to_string() 
 fn default_key(interface: String, member: String) -> String { "default:" + interface + ":" + member }
 
 pub struct Package {
+  pub host_bigint: Bool,
   pub trace_files: Array[(String, String)],
   pub g: resolve.Globals,
   pub order: Array[Int],
@@ -290,6 +291,29 @@ fn open_callbacks(f: resolve.FnSig) -> resolve.FnSig {
   if found && f.row == types.pure() { resolve.FnSig { params, row: types.Row { tail: Some("e"), ..f.row }, ..f } } else { f }
 }
 
+// Only the bundled text facade guarantees canonical integer fields. A
+// generated decoder can also construct the record, with arbitrary text.
+// Rational.numerator and denominator also copy such fields into BigInt.
+// Keep that program on the original representation (ADR 0440).
+fn canonical_bigints(g: resolve.Globals, ts: Map[Int, types.Ty]) -> Bool {
+  let name = "std.exact.BigInt"
+  let record = match g.records.get(name) { Some(r) => r, None => return false }
+  if !record.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == "canonical" }) {
+    return false
+  }
+  for m in g.modules {
+    if m.path == "std.exact" { continue }
+    for e in m.program.arena {
+      if let ast.Syntax.Expr(ast.ExprKind.Record(_, _, _, _)) = e.kind {
+        if let Some(types.Ty.TyNamed(q, _)) = ts.get(key(span(m.file, e.span))) && (q == name || q == "std.exact.Rational") {
+          return false
+        }
+      }
+    }
+  }
+  true
+}
+
 fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: features.Features) -> Result[Package, resolve.Problem] {
   let c = infer.shared(c)?
   // A target can leave the member calls of ordinary programs to its other
@@ -442,7 +466,8 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
     slots = slots.push(shapes.slots(c.g, order, r.name, r.args, types.Ty.TyDyn(r)))
   }
   let ops = ops_for(table, c.g, order)
-  Ok(Package { stubs: [], resources: [], affine: Set.new(), interfaces: [], trace_files: [], coercions: c.coercions, instances: c.instances, by_decl, by_name, g: c.g, order, roots, method_module, methods, by_impl, selections, traits, slots, spans, table, ops, functions, modules, ids, arenas, types: ts, defs: ds, associated: c.associated })
+  let host_bigint = wasm && !wasi && !library && canonical_bigints(c.g, ts)
+  Ok(Package { host_bigint, stubs: [], resources: [], affine: Set.new(), interfaces: [], trace_files: [], coercions: c.coercions, instances: c.instances, by_decl, by_name, g: c.g, order, roots, method_module, methods, by_impl, selections, traits, slots, spans, table, ops, functions, modules, ids, arenas, types: ts, defs: ds, associated: c.associated })
 }
 // Resolve ghost references through declaration spans. A shadowing local
 // does not erase a runtime clause.

@@ -58,7 +58,7 @@ python3 -B scripts/bench_wasm_cross.py --external ../benchmarks-shiki \
   --rounds 1 --warmup 1 --iterations 2 --json target/external.json
 ```
 
-新しい 4 件は Go・JS の[参照実装](references/)も同じインタプリタ出力と照合します。外部ベンチは指定したリビジョンの正規化処理と期待値を使い、V8 で全呼び出しを検証します。`1brc` はファイルアクセス、`pidigits` は既知のタイムアウト（#807）のため除外します。
+新しい 4 件は Go・JS の[参照実装](references/)も同じインタプリタ出力と照合します。外部ベンチは指定したリビジョンの正規化処理と期待値を使い、V8 で全呼び出しを検証します。`pidigits` は 10,000 桁で実行します（[ADR 0440](../../specification/0440-wasmgc-exact-bigint.md)）。ファイルアクセスが必要な `1brc` は除外します。
 
 既定ではローカルのベンチを 3 ラウンド実行し、初回の後に 10 回のウォームアップと 20 回の計測を行います。外部ベンチは 1 ラウンド、ウォームアップ 1 回、計測 2 回です。起動時間・初回・定常時の中央値、ピーク RSS、モジュールとホストのサイズを分けて表示します。計測区間、実測値、GC の推奨設定は [ADR 0435](../../specification/0435-wasm-cross-target-benchmark-harness.md) を参照してください。
 

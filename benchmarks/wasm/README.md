@@ -58,7 +58,7 @@ python3 -B scripts/bench_wasm_cross.py --external ../benchmarks-shiki \
   --rounds 1 --warmup 1 --iterations 2 --json target/external.json
 ```
 
-The four new cases also check [Go and JS references](references/) against the interpreter. External mode checks every V8 call using the clean pinned checkout’s normalizer and expected files. It lists `1brc` (filesystem access) and `pidigits` (known timeout, #807) as skipped.
+The four new cases also check [Go and JS references](references/) against the interpreter. External mode checks every V8 call using the clean pinned checkout’s normalizer and expected files. It runs `pidigits` at 10,000 digits ([ADR 0440](../../specification/0440-wasmgc-exact-bigint.md)) and skips `1brc` because it needs filesystem access.
 
 The local suite defaults to three rounds with 10 warmups after the first call and 20 measured repeats. External mode defaults to one round, one warmup and two repeats. The report separates median cold, first-run and steady times, peak RSS, module bytes and host bytes. See [ADR 0435](../../specification/0435-wasm-cross-target-benchmark-harness.md) for measurement boundaries, results and collector guidance.
 

@@ -171,6 +171,9 @@ fn key(t: ir.Ty) -> String {
 // A deterministic prefix of the module type space. Reserve before
 // descending so a recursive field can refer to its enclosing type.
 pub struct Table {
+  // ADR 0440. The GC type index of a reachable JS-backed BigInt, or -1.
+  pub bigint: Int,
+  pub host_bigint: Bool,
   pub byte_views: Bool,
   pub indices: Map[String, Int],
   pub definitions: Array[SubType],
@@ -383,6 +386,10 @@ fn intern(p: ir.Program, start: Table, ty: ir.Ty, span: ir.Span) -> Result[(Tabl
       Composite.CStruct([slot(Val.I32), slot(nullable(x))])
     },
     ir.Ty.Adt(_, _) if task_handle(p, ty) => record([Val.I32, Val.AnyStruct]),
+    ir.Ty.Adt(_, _) if t.host_bigint && verify.text_bigint(p, ty) => {
+      t = Table { bigint: i, ..t }
+      record([Val.I32, reference(-17)]) // depth and (ref extern)
+    },
     ir.Ty.Adt(id, args) => {
       match p.adts[id].shape {
         ir.Shape.Record(fs) => {
@@ -427,11 +434,11 @@ fn handle_name(p: ir.Program, t: ir.Ty) -> String {
   match t { ir.Ty.Adt(id, _) => p.adts[id].item.name.strip_prefix("@host::").unwrap_or(""), _ => "" }
 }
 
-fn uses_byte_views(p: ir.Program) -> Bool {
+fn uses_intrinsic(p: ir.Program, prefix: String) -> Bool {
   for f in p.functions {
     for block in f.blocks {
       for inst in block.instructions {
-        if let ir.Op.Intrinsic("dense.array", _) = inst.op {
+        if let ir.Op.Intrinsic(name, _) = inst.op && name.starts_with(prefix) {
           return true
         }
       }
@@ -441,7 +448,8 @@ fn uses_byte_views(p: ir.Program) -> Bool {
 }
 
 pub fn build(p: ir.Program, lifts: Map[String, ir.Ty]) -> Result[Table, Unsupported] {
-  let mut t = Table { lifts, lift_types: Map.new(), byte_views: uses_byte_views(p), indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new() }
+  let host_bigint = uses_intrinsic(p, "bigint.")
+  let mut t = Table { bigint: -1, host_bigint, lifts, lift_types: Map.new(), byte_views: uses_intrinsic(p, "dense.array"), indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new() }
   for f in p.functions {
     let sig = f.signature
     for a in sig.params {
@@ -1744,6 +1752,12 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
     ir.Op.CheckedRem(x, y) => {
       b = checked_div_rem(b, x, y, false, span)
     },
+    // Rational.numerator/denominator construct BigInt from already
+    // canonical digits. User input goes through the fallible parse leaf.
+    ir.Op.Record(fs) if b.t.bigint >= 0 && index_of(b.t, ty) == b.t.bigint => {
+      b = bigint_parse(put(b, [i32c(1)]), fs[0].1, span)?
+      b = put(b, [AS_NON_NULL, struct_new(b.t.bigint)])
+    },
     ir.Op.Record(fs) if is_cell(b.p, ty) => {
       b = put(get(put(b, [i32c(1)]), fs[0].1), [struct_new(index_of(b.t, ty))])
     },
@@ -1764,7 +1778,15 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       b = aggregate(put(b, [i32c(v)]), xs, span, variant_index(b.t, ty, v), mode)
     },
     ir.Op.Field(x, k) => {
-      b = put(get(b, x), [read(idx(b, x), k + 1)])
+      if b.t.bigint >= 0 && idx(b, x) == b.t.bigint {
+        // The public formatters and conversions to other exact types
+        // still see the canonical String field declared by std.exact.
+        let (next, take) = string_helper(b, "take")
+        let capture = put(next, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
+        b = put(get(capture, x), [read(b.t.bigint, 1), imported(b.x, "bigint.print"), call(take)])
+      } else {
+        b = put(get(b, x), [read(idx(b, x), k + 1)])
+      }
     },
     ir.Op.IsVariant(x, k) => {
       b = put(get(b, x), [read(idx(b, x), 0), i32c(k), I32_EQ])
@@ -2070,6 +2092,9 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
         }
         for v in xs { b = get(b, v) }
         return Ok(put(b, [call(id)]))
+      }
+      if name.starts_with("bigint.") && b.t.bigint >= 0 {
+        return bigint_op(b, name, xs, ty, span)
       }
       if name == "array.flatten" {
         return Ok(flatten(b, xs, d))
@@ -3815,6 +3840,58 @@ fn text(x: Extra, s: String) -> Array[Int] {
   out
 }
 
+// Only explicit text boundaries go through the portable UTF-8 printer.
+fn bigint_parse(b: Body, v: Int, span: ir.Span) -> Result[Body, Unsupported] {
+  let (next, show) = printer(b, ir.Ty.String, span)?
+  let capture = put(next, [i32c(0), i32c(9), i64c(0), call(runtime_index(b.x, PRINT))])
+  Ok(put(get(capture, v), [i32c(0), call(show), imported(b.x, "bigint.parse")]))
+}
+
+// Convert a nullable host reply to a normal Result. A null stages the
+// message consumed by take, and even 0n is a non-null success.
+fn bigint_result(b: Body, ty: ir.Ty) -> Body {
+  if let Some(id) = b.x.named.get("bigint.result") {
+    return put(b, [call(id)])
+  }
+  let (ready, take) = string_helper(b, "take")
+  let (x, sig) = add_type(ready.x, func_type([Val.Ref(true, -17)], [value_of(b.t, ty)]))
+  let code = flat([
+    raw_get(0), [0xd1], IF, i32c(1), i32c(1), call(take), struct_new(variant_index(b.t, ty, 1)), RETURN, END,
+    i32c(0), i32c(2), i32c(1), raw_get(0), AS_NON_NULL, struct_new(b.t.bigint), struct_new(variant_index(b.t, ty, 0)), END,
+  ])
+  let (next, id) = add_helper(x, sig, [], code)
+  put(Body { x: Extra { named: next.named.insert("bigint.result", id), ..next }, ..b }, [call(id)])
+}
+
+fn bigint_op(start: Body, name: String, xs: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
+  let field = read(start.t.bigint, 1)
+  let op = imported(start.x, name)
+  let mut b = start
+  if name == "bigint.parse" {
+    return Ok(bigint_result(bigint_parse(b, xs[0], span)?, ty))
+  }
+  if name == "bigint.to_int" {
+    b = put(get(b, xs[0]), [field, imported(b.x, "bigint.fits"), [0x04], enc_val(value_of(b.t, ty)), i32c(1), i32c(1)])
+    b = put(get(b, xs[0]), [field, op, struct_new(variant_index(b.t, ty, 1)), ELSE, i32c(0), i32c(1), struct_new(variant_index(b.t, ty, 0)), END])
+    return Ok(b)
+  }
+  let direct = name == "bigint.from_int" || name == "bigint.abs"
+  if direct { b = put(b, [i32c(1)]) }
+  if name == "bigint.compare" { b = put(b, [i32c(0), i32c(1)]) }
+  for x in xs {
+    b = get(b, x)
+    if local_ty(b, x) != ir.Ty.Int { b = put(b, [field]) }
+  }
+  b = put(b, [op])
+  if direct {
+    return Ok(put(b, [struct_new(b.t.bigint)]))
+  }
+  if name == "bigint.compare" {
+    return Ok(put(b, [[0xac], struct_new(variant_index(b.t, ty, 0))]))
+  }
+  Ok(bigint_result(b, ty))
+}
+
 // Print a BigInt of the std.exact facade. Int-sized values are ASCII. Larger
 // ones start with a sign byte of 0 or 1 and the provider renders their digits.
 // Only the provider creates those, so a module without its imports has no
@@ -4031,6 +4108,9 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
       o = o.concat(flat([raw_get(2), i32c(1), I32_ADD, lset(2), br(0), END, END, raw_get(3), raw_get(4)]))
       o = o.concat(if eq { I32_EQ } else { flat([I32_LT_U, IF_I32, i32c(-1), ELSE, raw_get(3), raw_get(4), I32_GT_U, END]) })
     }
+  } else if b.t.bigint >= 0 && index_of(b.t, t) == b.t.bigint {
+    let field = read(b.t.bigint, 1)
+    o = flat([raw_get(0), field, raw_get(1), field, imported(b.x, "bigint.compare"), if eq { I32_EQZ } else { [] }])
   } else if is_cell(b.p, t) {
     return Err(unsupported(span, "comparison of a Cell"))
   } else if let ir.Ty.Adt(a, args) = t {
@@ -4169,6 +4249,9 @@ fn printer(start: Body, t: ir.Ty, span: ir.Span) -> Result[(Body, Int), Unsuppor
         // The fields of a host stream belong to the runtime (ADR 0358).
         ir.Shape.Record(_) if resolve.stream_handle(adt.item.name) => {
           o = text(b.x, "<" + last_segment(adt.item.name, "::") + ">")
+        },
+        ir.Shape.Record(_) if base == b.t.bigint => {
+          o = flat([raw_get(0), read(base, 1), imported(b.x, "bigint.print")])
         },
         // ADR 0086. Exact numbers print as numbers, also when nested.
         ir.Shape.Record(fs) if resolve.exact_number(adt.item.name) => {
@@ -5322,10 +5405,13 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   if proxy { syscalls = ["shiki_incoming", "shiki_respond"] }
   let mut math = false
   let mut capabilities: Array[String] = []
+  // The structural comparator and nested printer can reach a BigInt
+  // through any number of containers. Arithmetic imports are per leaf.
+  let mut integers = if t.bigint >= 0 { ["bigint.compare", "bigint.print"] } else { [] }
   let mut clocks: Array[String] = []
   let mut nested = false
   let mut shared = Val.I32
-  let mut take = consoles
+  let mut take = consoles || t.bigint >= 0
   let mut formats = false
   for f in p.functions {
     for block in f.blocks {
@@ -5354,6 +5440,17 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
             _ => [],
           }
           for syscall in required { if !syscalls.contains(syscall) { syscalls = syscalls.push(syscall) } }
+        }
+        if t.bigint >= 0 {
+          let op = match inst.op {
+            ir.Op.Intrinsic(n, _) if n.starts_with("bigint.") => n,
+            ir.Op.Record(_) if index_of(t, inst.result.ty) == t.bigint => "bigint.parse",
+            _ => "",
+          }
+          if op != "" && !integers.contains(op) {
+            integers = integers.push(op)
+            if op == "bigint.to_int" { integers = integers.push("bigint.fits") }
+          }
         }
         if let ir.Op.Intrinsic("dense.formats", _) = inst.op { formats = true }
         if let ir.Op.Intrinsic(name, _) = inst.op {
@@ -5394,7 +5491,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   if library { symbols = symbols.concat(syscalls) }
   if !wasi {
     if math { symbols = symbols.push("math") }
-    symbols = symbols.concat(capabilities).concat(clocks)
+    symbols = symbols.concat(capabilities).concat(integers).concat(clocks)
     if timers { symbols = symbols.push("async.wait") }
     if timers && nested { symbols = symbols.push("async.wait_nested") }
     if formats { symbols = symbols.push("formats") }
@@ -5431,6 +5528,25 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     let (next, ty) = add_type(x, func_type([Val.I32, Val.I32], [Val.I32]))
     x = next
     entries = entries.concat(import_entry("shiki:" + name.substring(5, name.len()).unwrap(), "call", ty))
+  }
+  for op in integers {
+    let ext = reference(-17)
+    let result = nullable(ext)
+    let sig = match op {
+      "bigint.parse" => func_type([], [result]),
+      "bigint.print" => func_type([ext], []),
+      "bigint.from_int" => func_type([Val.I64], [ext]),
+      "bigint.to_int" => func_type([ext], [Val.I64]),
+      "bigint.fits" => func_type([ext], [Val.I32]),
+      "bigint.compare" => func_type([ext, ext], [Val.I32]),
+      "bigint.pow" => func_type([ext, Val.I64], [result]),
+      "bigint.abs" => func_type([ext], [ext]),
+      "bigint.neg" | "bigint.isqrt" => func_type([ext], [result]),
+      _ => func_type([ext, ext], [result]),
+    }
+    let (next, ty) = add_type(x, sig)
+    x = next
+    entries = entries.concat(import_entry("shiki:exact", op, ty))
   }
   for op in clocks {
     let (next, ty) = add_type(x, func_type([], [Val.I64]))
@@ -5984,7 +6100,7 @@ pub fn describe_core(p: ir.Program, wasi: Bool) -> String {
 // guard. It keeps a future one from borrowing the F64 kernels in silence.
 @test fn rejects_unknown_tensor_elements_with_a_position() {
   let p = ir.Program { source_file_count: 1, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
-  let t = Table { byte_views: false, indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new(), lift_types: Map.new(), lifts: Map.new() }
+  let t = Table { bigint: -1, host_bigint: true, byte_views: false, indices: Map.new(), definitions: [], variants: Map.new(), closures: Map.new(), vtables: Map.new(), lift_types: Map.new(), lifts: Map.new() }
   let span = ir.Span { file: 0, start: 4, end: 9 }
   for dtype in TENSOR_DTYPES {
     assert intern(p, t, ir.Ty.Tensor(dtype, [2, 3]), span).is_ok()

@@ -709,6 +709,100 @@ fn imports(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// ADR 0440. The recurrence imports only direct BigInt operations.
+/// The mixed fixture also exercises the packet path of other exact types.
+#[test]
+fn bigint_direct_and_boundaries() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let artifact = tmp.path().join("bigint.wasm");
+    build_gc(&root().join("benchmarks/wasm/bigint.shiki"), &artifact);
+    let names = imports(&fs::read(&artifact).unwrap());
+    for op in ["from_int", "add", "mul", "print"] {
+        assert!(
+            names.contains(&format!("shiki:exact/bigint.{op}")),
+            "{names:?}"
+        );
+    }
+    assert!(!names.iter().any(|s| s == "shiki:exact/call"), "{names:?}");
+
+    let source = root().join("crates/shiki-cli/tests/fixtures/wasm_compute/bigint.shiki");
+    let expected = parity(&source, 0);
+    let native = run(&source, "native");
+    assert!(native.status.success(), "{}", text(&native.stderr));
+    assert_eq!(native.stdout, expected.stdout);
+}
+
+#[test]
+fn bigint_operator_traps_and_signed_limit() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("traps.shiki");
+    // The last magnitude fits in 1 MiB until negation adds a sign.
+    for (body, code) in [
+        ("println(one / zero)", "SHK-R002"),
+        ("println(one % zero)", "SHK-R002"),
+        (
+            r#"let ten = exact.bigint_from_int(10)
+  let top = ten.pow(1048575).unwrap()
+  let nines = top - one
+  println((nines * ten + exact.bigint_from_int(9)).add(one))
+  println((-nines).sub(one))
+  println(ten.pow(1048576))
+  println(-top)"#,
+            "SHK-R001",
+        ),
+    ] {
+        let source = format!(
+            "import std.exact\nfn main() effects {{ Console }} {{\n  let one = exact.bigint_from_int(1)\n  let zero = exact.bigint_from_int(0)\n  {body}\n}}\n"
+        );
+        fs::write(&path, source).unwrap();
+        let reference = run(&path, "interpreter");
+        assert!(text(&reference.stderr).contains(code));
+        let gc = run(&path, "wasm-gc");
+        assert_eq!(gc.status.code(), reference.status.code());
+        assert_eq!(gc.stderr, reference.stderr);
+        assert_eq!(gc.stdout, reference.stdout);
+    }
+}
+
+#[test]
+fn bigint_codec_keeps_the_declared_text_field() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("codec.shiki");
+    // The generated decoder can populate the private field verbatim.
+    // Even noncanonical text must survive the same round trip as before.
+    fs::write(
+        &path,
+        r#"import std.exact
+fn read(text: String) -> Result[exact.BigInt, String] { Json.decode(text) }
+fn main() effects { Console } {
+  let one = exact.bigint_from_int(1)
+  for s in ["10", "+001", "x"] {
+    let text = "{\"canonical\":\"" + s + "\"}"
+    let x = read(text).unwrap()
+    assert Json.encode(x).unwrap() == text
+    println(x.add(one))
+  }
+}
+"#,
+    )
+    .unwrap();
+    let gc = run(&path, "wasm-gc");
+    assert!(gc.status.success(), "{}", text(&gc.stderr));
+    assert_eq!(
+        text(&gc.stdout),
+        "Ok(11)\nOk(2)\nErr(\"invalid integer\")\n"
+    );
+}
+
 /// A program imports the host only for what it reaches: pure operations are
 /// part of the module, and another domain's capability stays out (ADR 0357).
 #[test]

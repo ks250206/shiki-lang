@@ -1277,20 +1277,20 @@
           ],
           "rejections": []
         },
-        "bytes": 16943,
+        "bytes": 5348,
         "sections": {
           "header": 8,
-          "type": 465,
-          "import": 96,
-          "function": 43,
+          "type": 308,
+          "import": 214,
+          "function": 24,
           "tag": 5,
           "global": 48,
           "export": 41,
           "element": 3,
           "data_count": 3,
-          "code": 7860,
-          "data": 136,
-          "custom.shiki.sites": 8235
+          "code": 3007,
+          "data": 44,
+          "custom.shiki.sites": 1679
         }
       },
       "wasm": {
