@@ -1349,6 +1349,7 @@ fn generate_internal<M: Module>(
             // lowering and every pass), never reusing IDs from earlier Core.
             let proofs = if policy.bce {
                 emit::slots::Proofs {
+                    enabled: true,
                     in_bounds: ir::opt::bounds::proven_in_bounds(f),
                     no_overflow: ir::opt::bounds::proven_increments(f),
                 }

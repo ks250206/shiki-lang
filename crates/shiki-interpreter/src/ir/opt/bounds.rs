@@ -75,6 +75,8 @@ pub(crate) struct CountedLoop {
     pub bound: ValueId,
     #[cfg(not(target_family = "wasm"))]
     pub array: Option<ValueId>,
+    #[cfg(not(target_family = "wasm"))]
+    pub byte_bound: bool,
     increments: Vec<ValueId>,
 }
 
@@ -160,6 +162,8 @@ pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLo
                 body,
                 counter: *i,
                 bound: *len,
+                #[cfg(not(target_family = "wasm"))]
+                byte_bound: matches!(ops.get(len), Some(Op::ByteLength(_))),
                 #[cfg(not(target_family = "wasm"))]
                 array: match ops.get(len) {
                     Some(Op::Length(a)) if sequences.contains(a) => Some(*a),

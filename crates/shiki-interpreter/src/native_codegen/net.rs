@@ -204,7 +204,8 @@ fn waits(name: &str) -> bool {
 }
 
 pub(super) fn network(core: &Core) -> bool {
-    super::performs(core, |name| contains(name) && waits(name))
+    // Task.until implicitly links Http.scope, just as in defines below.
+    super::performs(core, |name| name == UNTIL || contains(name) && waits(name))
 }
 
 /// The definitions that select a program's part of `host_net.c`, or None for
@@ -224,7 +225,7 @@ pub fn defines(core: &Core) -> Option<(String, bool)> {
         return None;
     }
     let any = |wanted: &dyn Fn(&str) -> bool| rows.iter().any(|row| wanted(row.0));
-    let network = any(&waits);
+    let network = network(core);
     // Each part of the policy is read by the module that enforces it. A part
     // may need one that a name of its operations does not show.
     let tls = |n: &str| {

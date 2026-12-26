@@ -328,7 +328,11 @@ impl Facts<'_> {
                 Op::Index(_, k) if !self.proofs.in_bounds.contains(&i.result.id) => {
                     (vec![*k], false)
                 }
-                Op::Intrinsic(ir::intrinsic::Intrinsic::StrByte, args) => (vec![args[1]], false),
+                Op::Intrinsic(ir::intrinsic::Intrinsic::StrByte, args)
+                    if !self.proofs.in_bounds.contains(&i.result.id) =>
+                {
+                    (vec![args[1]], false)
+                }
                 _ => (vec![], false),
             };
         }
