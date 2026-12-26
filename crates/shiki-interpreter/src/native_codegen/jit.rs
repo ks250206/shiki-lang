@@ -791,14 +791,32 @@ struct ProviderBuffer {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn shiki_jit_format_bigint(
+    data: *const u8,
+    len: usize,
+    out: &mut ProviderBuffer,
+) -> u32 {
+    provider_input(data, len, out, crate::standard::jit_format_bigint)
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn shiki_jit_packet(data: *const u8, len: usize, out: &mut ProviderBuffer) -> u32 {
+    provider_input(data, len, out, crate::standard::jit_packet)
+}
+
+fn provider_input(
+    data: *const u8,
+    len: usize,
+    out: &mut ProviderBuffer,
+    run: fn(&[u8]) -> Option<Vec<u8>>,
+) -> u32 {
     if data.is_null() || len > isize::MAX as usize {
         return 1;
     }
     // SAFETY: the slot runtime borrows the input for this synchronous call
     // and initializes a disjoint, empty output descriptor.
     let input = unsafe { std::slice::from_raw_parts(data, len) };
-    provider_reply(out, || crate::standard::jit_packet(input))
+    provider_reply(out, || run(input))
 }
 
 fn provider_reply(

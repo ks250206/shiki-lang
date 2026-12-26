@@ -494,7 +494,7 @@ static void utf8_validation(Context *ctx, Frame *f) {
     assert(h);
     if (cases[i].len) memcpy(h->fields, cases[i].bytes, cases[i].len);
     r[0] = (Slot){.kind = OCTETS, .owner = h, .ptr = h->fields, .u.len = cases[i].len};
-    assert(!shiki_rt_value(ctx, f, &c.s, 108));
+    assert(!shiki_rt_value(ctx, f, &c.s, 263));
     assert(r[3].kind == BOOLEAN && r[3].word == cases[i].valid);
     r[3] = (Slot){0};
     release(f, &r[0]);
@@ -505,11 +505,11 @@ static void utf8_validation(Context *ctx, Frame *f) {
   assert(h);
   memcpy(h->fields, wrapped, 14);
   r[0] = (Slot){.kind = OCTETS, .owner = h, .ptr = (const unsigned char *)h->fields + 1, .u.len = 12};
-  assert(!shiki_rt_value(ctx, f, &c.s, 108));
+  assert(!shiki_rt_value(ctx, f, &c.s, 263));
   assert(r[3].kind == BOOLEAN && r[3].word == 1);
   r[3] = (Slot){0};
   r[0].u.len = 11; // Truncates final 3-byte char.
-  assert(!shiki_rt_value(ctx, f, &c.s, 108));
+  assert(!shiki_rt_value(ctx, f, &c.s, 263));
   assert(r[3].kind == BOOLEAN && r[3].word == 0);
   r[3] = (Slot){0};
   release(f, &r[0]);

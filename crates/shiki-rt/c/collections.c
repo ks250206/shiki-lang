@@ -1079,7 +1079,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->u.len = total;
     return 0;
   }
-  case 108:
+  case 263:
     *out = zero;
     out->kind = BOOLEAN;
     out->word = valid_utf8((const unsigned char *)a.ptr, a.u.len);
@@ -1114,7 +1114,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     if (a.u.len == 3 && !memcmp(a.ptr, "mul", 3)) cap = left + right + 16;
     if (a.u.len == 7 && !memcmp(a.ptr, "compare", 7)) cap = 2;
     else if (cap < 20) cap = 20;
-    h = allocate_inline(f, sizeof(Header), cap, 1);
+    // The provider borrows the entire destination as an initialized Rust slice.
+    h = allocate_inline(f, sizeof(Header), cap, 1, 1);
     if (!h) goto oom;
     size_t len = shiki_bigint_binary(a.ptr, a.u.len, b.ptr, left, c.ptr, right, h->fields, cap);
     Slot result = {.kind = OCTETS, .owner = h, .ptr = h->fields, .u.len = len};
@@ -1126,7 +1127,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       return 0;
     }
     if (text_detached(result)) {
-      Header *small = allocate_inline(f, sizeof(Header), len, 1);
+      Header *small = allocate_inline(f, sizeof(Header), len, 1, 1);
       if (small) rt_copy(f->counts, small->fields, result.ptr, len);
       release(f, &result);
       if (!small) goto oom;
@@ -1140,25 +1141,17 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     return 0;
   }
 #endif
-#if defined(SHIKI_PROVIDERS) || defined(SHIKI_JIT)
+#ifdef SHIKI_PROVIDERS
   case 120: {
     ProviderBuffer reply = {0};
-#ifdef SHIKI_JIT
-    U status = shiki_jit_exact(a.ptr, a.u.len, 0, &reply);
-#else
     U status = shiki_provider_v1_packet(a.ptr, a.u.len, &reply);
-#endif
     h = reply.len < SIZE_MAX ? allocate(f, reply.len + 1, 1) : NULL;
     if (h) {
       unsigned char *dst = (unsigned char *)h->fields;
       dst[0] = (unsigned char)status;
       if (reply.len) rt_copy(f->counts, dst + 1, reply.data, reply.len);
     }
-#ifdef SHIKI_JIT
-    shiki_jit_exact_free(&reply);
-#else
     shiki_provider_v1_free(&reply);
-#endif
     if (!h) goto oom;
     *out = zero;
     out->kind = OCTETS;

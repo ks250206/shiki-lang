@@ -478,6 +478,36 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn bigint_and_compressed_utf8_share_the_jit_provider_dispatcher() {
+    if !stage2_available() {
+        assert!(!require_wasi(), "missing Stage 2");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("mixed.shiki");
+    fs::write(
+        &source,
+        r#"import std.compress
+import std.exact
+fn main() effects { Console } {
+  let n = exact.bigint("18446744073709551616").unwrap()
+  let text = "日" + (n + n).format()
+  println(compress.gunzip_text(compress.gzip_text(text).unwrap()).unwrap())
+  println(n * n)
+}
+"#,
+    )
+    .unwrap();
+    let reference = run_stage0(&source, "interpreter");
+    assert!(reference.status.success(), "{reference:?}");
+    for target in ["native", "jit"] {
+        let output = run(&source, target);
+        assert!(output.status.success(), "{target}: {output:?}");
+        assert_eq!(output.stdout, reference.stdout, "{target}");
+    }
+}
+
+#[test]
 fn packed_bigint_matches_the_interpreter() {
     if !stage2_available() {
         assert!(!require_wasi(), "missing Stage 2");

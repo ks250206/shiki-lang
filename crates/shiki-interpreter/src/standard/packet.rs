@@ -42,6 +42,7 @@ pub(crate) fn jit_packet(mut input: &[u8]) -> Option<Vec<u8>> {
     }
     match domain {
         b"binary" => binary::run(op, &args),
+        b"exact" => exact::run(op, &args),
         b"compress" => compress::run(op, &args),
         b"raster" => codec::answer(op, codec::raster_types(op)?, &args, super::raster::call),
         b"science" => {
@@ -105,73 +106,7 @@ fn malformed_or_unknown_packets_fail_closed() {
     }
 }
 
-// JIT links only the pure exact domain. Display passes the encoded field
-// directly. Other non-binary operations retain the v1 packet convention.
 #[cfg(not(target_family = "wasm"))]
-mod jit {
-    use super::{abi, field};
-    use std::{ptr, slice};
-
-    #[repr(C)]
-    struct Buffer {
-        data: *mut u8,
-        len: usize,
-    }
-
-    fn invoke(mut bytes: &[u8], display: bool) -> abi::Output {
-        if display {
-            return super::exact::run("format", &[b"bigint-le", bytes]);
-        }
-        if field(&mut bytes)? != b"exact" {
-            return None;
-        }
-        let op = abi::text(field(&mut bytes)?)?;
-        let mut args: [&[u8]; 7] = [&[]; 7];
-        let mut count = 0;
-        while !bytes.is_empty() {
-            *args.get_mut(count)? = field(&mut bytes)?;
-            count += 1;
-        }
-        super::exact::run(op, &args[..count])
-    }
-
-    // SAFETY: the JIT holds the byte slot live and supplies a fresh descriptor.
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn shiki_jit_exact(
-        data: *const u8,
-        len: usize,
-        display: i32,
-        out: &mut Buffer,
-    ) -> u32 {
-        let input = if len == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(data, len) }
-        };
-        match std::panic::catch_unwind(|| invoke(input, display != 0)) {
-            Ok(Some(bytes)) => {
-                out.len = bytes.len();
-                out.data = Box::into_raw(bytes.into_boxed_slice()).cast();
-                0
-            }
-            Ok(None) => 1,
-            Err(payload) => {
-                std::mem::forget(payload);
-                2
-            }
-        }
-    }
-
-    // SAFETY: a successful call hands one boxed slice to the JIT, which
-    // returns that descriptor exactly once. Failure leaves it zeroed.
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn shiki_jit_exact_free(out: &mut Buffer) {
-        if !out.data.is_null() {
-            unsafe {
-                drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
-                    out.data, out.len,
-                )))
-            }
-        }
-    }
+pub(crate) fn jit_format_bigint(input: &[u8]) -> Option<Vec<u8>> {
+    exact::run("format", &[b"bigint-le", input])
 }

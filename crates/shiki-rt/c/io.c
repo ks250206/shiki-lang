@@ -3,11 +3,9 @@ typedef ShikiProviderBuffer ProviderBuffer;
 #elif defined(SHIKI_PROVIDERS) || defined(SHIKI_JIT)
 typedef struct { unsigned char *data; size_t len; } ProviderBuffer;
 #ifdef SHIKI_JIT
-extern U shiki_jit_exact(const void *, size_t, int, ProviderBuffer *);
-extern void shiki_jit_exact_free(ProviderBuffer *);
-#else
-extern void shiki_provider_v1_free(ProviderBuffer *);
+extern U shiki_jit_format_bigint(const void *, size_t, ProviderBuffer *);
 #endif
+extern void shiki_provider_v1_free(ProviderBuffer *);
 #endif
 typedef struct {
   Context *ctx;
@@ -191,7 +189,7 @@ static int show_exact(Sink *file, Slot field) {
 #if defined(SHIKI_JIT) || defined(SHIKI_EXACT)
   ProviderBuffer out = {0};
 #ifdef SHIKI_JIT
-  if (shiki_jit_exact(raw.ptr, raw.u.len, 1, &out)) return 0;
+  if (shiki_jit_format_bigint(raw.ptr, raw.u.len, &out)) return 0;
 #else
 #ifdef SHIKI_STREAMS
   typedef ShikiProviderInput Input;
@@ -203,11 +201,7 @@ static int show_exact(Sink *file, Slot field) {
   if (shiki_provider_v1_exact(args, 3, &out)) return 0;
 #endif
   write_bytes(file, out.data, out.len);
-#ifdef SHIKI_JIT
-  shiki_jit_exact_free(&out);
-#else
   shiki_provider_v1_free(&out);
-#endif
   return 1;
 #else
   return 0;
