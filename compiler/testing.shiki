@@ -215,20 +215,25 @@ pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], 
   Ok(())
 }
 
-// A non-Native preflight may delegate before type checking or reuse a
+// A benchmark preflight may delegate before type checking or reuse a
 // cached graph. Match actual attribute tokens, including in imported files.
-pub fn reject_budgets(files: Array[(String, String)], entry: String, json: Bool) -> Result[Unit, String] {
+pub fn reject_budgets(files: Array[(String, String)], entry: String, json: Bool, native: Bool) -> Result[Unit, String] {
   for (file, (_, source)) in files.iter().enumerate() {
     if !source.contains("budget") { continue }
     let input = lexer.lex(source)
     let mut attribute = false
+    let mut budget: Option[resolve.Loc] = None
     for t in input.tokens {
       if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline { continue }
       let word = lexer.text(input.source, t)
-      if attribute && word == "budget" {
-        let at = resolve.Loc { file, start: t.start, end: t.end }
-        return Err(sourcemap.diagnostic(resolve.problem("SHK-B001", at, "@budget requires --target native"), files, entry, json))
+      // A pattern binding such as n @ budget has no argument list.
+      if word == "(" {
+        if let Some(at) = budget {
+          let message = if native { "@budget is unavailable in this Native benchmark mode; remove unsupported bench options such as --release" } else { "@budget requires --target native" }
+          return Err(sourcemap.diagnostic(resolve.problem("SHK-B001", at, message), files, entry, json))
+        }
       }
+      budget = if attribute && word == "budget" { Some(resolve.Loc { file, start: t.start, end: t.end }) } else { None }
       attribute = word == "@"
     }
   }

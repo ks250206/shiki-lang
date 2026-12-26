@@ -224,7 +224,12 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
     let mut idx = 0usize;
     while idx < n {
         let w = tokens[idx].text;
-        if w == "budget" && idx > 0 && tokens[idx - 1].text == "@" {
+        if w == "budget"
+            && idx > 0
+            && tokens[idx - 1].text == "@"
+            && idx + 1 < n
+            && tokens[idx + 1].text == "("
+        {
             return Some("@budget requires Native @bench");
         }
         if w == "{" {

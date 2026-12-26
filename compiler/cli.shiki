@@ -1189,7 +1189,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
       await gather(graph.entry, Map.new(), graph.roots, None, "", false, action == "test", true)?
     }
     if targets != "native" {
-      testing.reject_budgets(package.files, path, json)?
+      testing.reject_budgets(package.files, path, json, false)?
     }
     if companion {
       // Multi-engine reports use the companion CLI, after target validation.
@@ -1609,7 +1609,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
   }
   if for_host_meta.starts_with("bench:") {
-    testing.reject_budgets(pkg.files, entry, json)?
+    testing.reject_budgets(pkg.files, entry, json, for_host_meta == "bench:native")?
   }
   let mut trace_files = if trace { pkg.trace_files } else { [] }
   // Only a test sets this fault. The standalone compiler never has one.

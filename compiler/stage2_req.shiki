@@ -232,7 +232,7 @@ pub fn lexical_reason(source: String) -> String {
   let mut bracket_depth = 0
   for i in 0..<n {
     let w = words[i]
-    if w == "budget" && i > 0 && words[i - 1] == "@" {
+    if w == "budget" && i > 0 && words[i - 1] == "@" && i + 1 < n && words[i + 1] == "(" {
       return "@budget requires Native @bench"
     }
     if w == "{" { brace_depth += 1 }
@@ -1962,6 +1962,7 @@ fn affine_linear_newtype_and_oneshot_lexical_detection() {
   assert lexical_reason("import std.oneshot\nfn main() { let o = oneshot.Oneshot(1)\n let _ = o.take() }\n") == "standard one-shot wrapper"
   assert lexical_reason("// affine newtype Nonce = String\nfn main() { let _ = \"Oneshot MustConsume\" }\n") == ""
   assert lexical_reason("struct Oneshot { x: Int }\nfn main() { let o = Oneshot { x: 1 }\n let _ = o.x }\n") == ""
+  assert lexical_reason("fn f(x: Int) -> Int { match x { n @ budget => n + budget } }") == ""
   assert lexical_reason("struct MustConsume { x: Int }\nfn main() { let m = MustConsume { x: 1 }\n let _ = m.x }\n") == ""
   // P1-1: enum variants, non-std.oneshot selective imports, and import aliases shadow prelude names.
   assert lexical_reason("enum TimerMode { Oneshot, Periodic }\nfn main() { let _ = TimerMode.Oneshot\n let _ = Oneshot }\n") == ""

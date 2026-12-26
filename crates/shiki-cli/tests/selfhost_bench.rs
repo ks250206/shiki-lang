@@ -246,6 +246,12 @@ fn excess() { let _ = bench.black_box("a") }
                 .contains("@budget requires --target native")
         );
     }
+    let out = run(cli, &["--target", "native", "--release", "--json"], false);
+    let d: Value = serde_json::from_slice(&out.stderr).unwrap();
+    let message = d["message"].as_str().unwrap();
+    assert!(message.contains("--release"), "{d}");
+    assert!(!message.contains("@budget requires --target native"));
+
     // Both one-key forms work on imported cases. A failing row must not
     // suppress subsequent rows or add a limit for the unspecified metric.
     write("import helper\n");
@@ -300,7 +306,62 @@ fn workers() {
     assert!(d["message"].as_str().unwrap().contains("single-threaded"));
     assert!(d["span"]["endByte"].as_u64().unwrap() > 0);
 
-    write("@bench fn plain() {}");
+    write(
+        "@bench @budget(allocs = 1,) fn trailing() {}\n@bench @budget(copy_bytes = 9223372036854775807) fn maximum() {}",
+    );
+    let trailing = sample(&seed, "trailing", &["--iterations", "1", "--json"], true);
+    assert_eq!(trailing["budget"]["allocs"]["limit"], 1);
+    let maximum = sample(&seed, "maximum", &["--iterations", "1", "--json"], true);
+    assert_eq!(maximum["budget"]["copy_bytes"]["limit"], i64::MAX);
+
+    // DensePack and StrFromBytes each write three bytes, even though their
+    // inputs are an array of Int and a single Unicode scalar, respectively.
+    write(
+        r#"import std.bytes
+import std.bench
+@bench @budget(copy_bytes = 2)
+fn pack() { let _ = bench.black_box(bytes.from_array([65, 66, 67]).unwrap()) }
+@bench @budget(copy_bytes = 2)
+fn text() { let _ = bench.black_box('日'.to_string()) }
+"#,
+    );
+    let out = run(
+        &seed,
+        &[
+            "--target",
+            "native",
+            "--check-budget",
+            "--iterations",
+            "1",
+            "--json",
+        ],
+        false,
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = doc["benchmarks"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(
+            row["budget"]["copy_bytes"],
+            json!({"observed":3,"limit":2,"unit":"bytes","probe":1,"passed":false})
+        );
+    }
+
+    // A match binding must survive both preflight and interpreter handoff.
+    write(
+        "fn both(x: Int) -> Int { match x { n @ budget => n + budget } }\n@bench fn plain() { assert both(21) == 42 }",
+    );
+    let args = ["--target", "interpreter", "--iterations", "1", "--json"];
+    run(cli, &args, true);
+    let out = Command::new(cli)
+        .current_dir(dir.path())
+        .env("SHIKI_FRONTEND", "stage0")
+        .args(["bench", "main.shiki"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
     let out = run(
         &seed,
         &["--check-budget", "--target", "wasm", "--json"],
@@ -313,6 +374,10 @@ fn workers() {
     );
 
     for (source, message) in [
+        (
+            "@budge(allocs = 1) @bench fn f() {}",
+            "did you mean 'budget'?",
+        ),
         ("@bench @budget() fn f() {}", "at least one"),
         (
             "@bench @budget(allocs = 1, allocs = 0) fn f() {}",
