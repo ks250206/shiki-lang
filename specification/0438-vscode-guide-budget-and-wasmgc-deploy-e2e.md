@@ -98,5 +98,5 @@ window and a module Worker. The tests checked wall and monotonic readings,
 root sleep, sequential calls, rejected overlapping and raw entry, independent
 concurrent responses and cancellation. Nested sleeps and joins passed with
 JSPI. With JSPI disabled, nested sleep reported SHK-B002 and root sleep still
-worked. Runtime and Slot ABI v3, Provider ABI v1 and Host Provider ABI v2
+worked. Runtime and Slot ABI v4, Provider ABI v1 and Host Provider ABI v2
 remain unchanged.

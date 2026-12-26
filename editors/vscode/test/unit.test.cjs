@@ -254,6 +254,19 @@ test('guide preserves missing executable guidance', async () => {
   assert.deepEqual(state.errorMessages[0].items, ['Install Shiki (Releases)', 'Configure shiki.executablePath'])
 })
 
+test('guide shows CLI stderr even when a diagnostic sounds like a missing executable', async () => {
+  for (const stderr of ['cannot find the file: guide.txt', 'command not found: example']) {
+    const { ext, state } = loadExtensionWithMocks({
+      execFileImpl(_args, done) {
+        done({ code: 1, message: 'Command failed: shiki guide list\n' + stderr }, '', stderr)
+      },
+    })
+    await ext.activate({ subscriptions: [] })
+    await state.registeredCommands.get('shiki.guide')()
+    assert.deepEqual(state.errorMessages, [{ message: 'Shiki: ' + stderr, items: [] }])
+  }
+})
+
 test('manual checks are single-flight, cancellable, bounded and retain CLI diagnostics', async () => {
   const documents = []
   let calls = 0

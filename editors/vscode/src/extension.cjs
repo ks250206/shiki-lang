@@ -48,7 +48,7 @@ function isMissingCliError(error) {
 }
 
 function isCliSpawnError(error) {
-  if (!error) return false
+  if (typeof error?.code !== 'string') return false
   if (isMissingCliError(error)) return true
   if (typeof error === 'object') {
     if (typeof error.code === 'string' && NON_MISSING_SPAWN_CODES.has(error.code)) return true
