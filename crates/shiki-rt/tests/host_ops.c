@@ -779,16 +779,19 @@ static int accepts(const char *text) {
 // #601. The runtime checks the shape of the C imports beside its own grants.
 static void c_imports(void) {
     assert(accepts("{\"c_functions\":{}}"));
+    host_finish();
     assert(accepts(
         "{\"clock\":true,\"c_functions\":{"
         "\"identity\":{\"library\":\"fixture.so\",\"params\":[\"Int\"],\"result\":\"Int\"},"
         "\"total\":{\"library\":\"fixture.so\",\"params\":[\"Array[F64]\",\"F64\"],\"result\":\"F64\"}},"
         "\"system\":[\"pid\"]}"));
     assert(grants.clock_allowed && grants.facts == 4);
+    host_finish();
     // ADR 0375. The element limit is optional and bounded.
     assert(accepts(
         "{\"c_functions\":{\"f\":{\"library\":\"a.so\",\"params\":[\"Out[F64]\"],"
         "\"result\":\"CInt\",\"array_limit\":16777216}}}"));
+    host_finish();
     static const char *const invalid[] = {
         "{\"c_functions\":[]}",
         "{\"c_functions\":{\"f\":{}}}",
