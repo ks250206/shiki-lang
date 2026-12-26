@@ -139,6 +139,21 @@ fn doc_covers_public_types_constants_and_every_package_module() {
 }
 
 #[test]
+fn doc_web_exposes_only_public_accept_paths() {
+    let dir = tempdir().unwrap();
+    let doc = value(cli(dir.path(), &["doc", "std.web", "--format=json"], 0));
+    let mut names: Vec<_> = doc["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .filter(|name| name.starts_with("accept"))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["accept", "accept_stream"]);
+}
+
+#[test]
 fn doc_hides_bundled_plot_export_internals_only() {
     let dir = tempdir().unwrap();
     let path = "std.plot.export.regular";
