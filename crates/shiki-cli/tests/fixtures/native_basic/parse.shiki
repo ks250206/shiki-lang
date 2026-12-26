@@ -11,7 +11,10 @@ fn main() effects { Console } {
     println((text, text.parse[Int]()))
   }
   for text in ["NaN", "-NaN", "nan", "Inf", "-Inf", "inf", "-inf", "-0.0", "0.0", "1e308", "1.7976931348623157e308", "1.7976931348623159e308", "-1e400", "5e-324", "2e-324", "2.2250738585072014e-308", "2.225073858507201e-308", ".5", "5.", "1e", "", "-"] {
-    println((text, text.parse[F64]()))
+    println((text, text.parse[F64](), text.to_f64()))
+  }
+  for text in [" 2", "2 ", "1.2x", "0x1p2", "+3.25", "1e-400"] {
+    println(text.to_f64())
   }
   println("9223372036854775807".parse[Int]() == Ok(Int.MAX))
   println("-9223372036854775808".parse[Int]() == Ok(Int.MIN))

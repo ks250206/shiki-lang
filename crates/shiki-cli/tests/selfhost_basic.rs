@@ -28,8 +28,6 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "floats",
     "fixed",
     "iterators",
-    "arrays",
-    "collections",
     "options",
     "strings",
     "format",
@@ -51,7 +49,6 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "priorities",
     "user_traits",
     "hash_values",
-    "parse",
     "halves",
     "normalization",
     "numeric_normalization",
@@ -125,9 +122,18 @@ fn same(label: &str, native: &Output, expected: &Output) {
 
 #[test]
 fn programs_match_the_interpreter() {
+    compare_programs(PROGRAMS);
+}
+
+#[test]
+fn sequences_and_parsing_match_the_interpreter() {
+    compare_programs(fixtures!["arrays", "collections", "parse"]);
+}
+
+fn compare_programs(programs: &[(&str, &str)]) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    for (name, source) in PROGRAMS {
+    for (name, source) in programs {
         fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
         let expected = interpreter(dir, name, &[]);
         assert!(expected.status.success(), "{name}: {expected:?}");
