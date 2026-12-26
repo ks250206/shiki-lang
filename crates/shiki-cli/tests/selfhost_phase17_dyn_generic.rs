@@ -1212,7 +1212,7 @@ fn main() effects { Console } {
     let out = case.run(&["build", "main.shiki", "--emit", "core-json"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let bundle: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(bundle["abi"], 3);
+    assert_eq!(bundle["abi"], 4);
     let names: Vec<_> = bundle["core"]["traits"]
         .as_array()
         .unwrap()

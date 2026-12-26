@@ -62,7 +62,7 @@ static Slot row(Frame *f, size_t i) {
   (void)i;
   Header *h = allocate(f, 1, sizeof(int64_t));
   h->depth = 1;
-  h->descriptor = int_lanes;
+  h->desc->storage = int_lanes;
   *(int64_t *)h->fields = 1;
   return (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 1};
 }
@@ -77,7 +77,7 @@ static Slot record(Frame *f, Slot x, Slot y) {
   h->fields[1] = y;
   h->len = 2;
   h->depth = 1 + (depth(x) > depth(y) ? depth(x) : depth(y));
-  h->descriptor = "R";
+  h->desc->name = "R";
   return (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 2};
 }
 static const U zero_one[] = {0, 1}, only[] = {0};
@@ -189,7 +189,7 @@ static Slot boxed(Frame *f, Slot tree) {
   h->fields[0] = tree;
   h->len = 1;
   h->depth = depth(tree) + 1;
-  h->descriptor = "@WgMap";
+  h->desc->name = "@WgMap";
   return (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 1};
 }
 

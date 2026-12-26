@@ -126,7 +126,7 @@ pub fn command(
         "-std=c99".into(),
         "-O3".into(),
         "-DNDEBUG".into(),
-        "-DSHIKI_EXPECTED_ABI=3".into(),
+        "-DSHIKI_EXPECTED_ABI=4".into(),
         format!("{dir}/program.o"),
         format!("{dir}/runtime.c"),
         "-o".into(),

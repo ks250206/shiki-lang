@@ -7,6 +7,19 @@ fn main() {
     // Track the complete C runtime embedded by src/lib.rs, including the
     // map, numeric, AD and columnar kernels used by the C test harnesses.
     println!("cargo:rerun-if-changed=c");
+    let mut layout = String::new();
+    for line in include_str!("c/shiki_rt.h").lines() {
+        if let Some(def) = line.strip_prefix("#define SHIKI_LAYOUT_") {
+            let (name, value) = def.split_once(' ').unwrap();
+            let value: i32 = value.parse().unwrap();
+            writeln!(layout, "pub const {name}: i32 = {value};").unwrap();
+        }
+    }
+    std::fs::write(
+        std::path::Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("layout.rs"),
+        layout,
+    )
+    .unwrap();
     let mut table = String::from("static const CaseMapping case_map[] = {\n");
     for c in char::MIN..=char::MAX {
         let upper = c.to_uppercase().to_string();

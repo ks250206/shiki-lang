@@ -34,7 +34,7 @@ pub(in crate::native_codegen) enum Pass {
     /// pointer, length and inner kind do not follow from the owner, so any
     /// other use of such an option needs the Slot itself.
     Presence,
-    /// Owner alone. Header supplies the tag, fields and field count.
+    /// Variants need only the owner. Records also carry the row pointer and arity.
     Boxed(i64),
     /// Owner, interior pointer and logical length. 16 denotes an Int
     /// sequence which may be backed by an Octets allocation.
@@ -71,6 +71,7 @@ impl Pass {
         let (ty, n) = match self {
             Self::Scalar(ty) => (ty, 1),
             Self::Option { payload, .. } => (I64, 1 + usize::from(payload)),
+            Self::Boxed(5) => (I64, 3),
             Self::Presence | Self::Boxed(_) => (I64, 1),
             Self::Result(_) | Self::Closure => (I64, 2),
             Self::View(_) => (I64, 3),
@@ -428,7 +429,7 @@ impl<M: Module> Slots<'_, '_, M> {
     pub(super) fn lanes(&mut self, id: ValueId, pass: Pass) -> Vec<Value> {
         match pass {
             Pass::Scalar(_) => vec![self.read(id)],
-            // `owner != NULL`, from the Slot of a caller with a frame.
+            // `inner != 0`, from the Slot of a caller with a frame.
             Pass::Presence => vec![self.tag(id, Repr::NicheOption)],
             Pass::Option { .. } | Pass::Result(_) => {
                 if let Some(p) = self.pairs.get(&id).copied() {

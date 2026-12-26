@@ -26,7 +26,7 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include <assert.h>
 
 static void *test_calloc(size_t n, size_t size) {
-  if (fail_compact && n == 1 && size == sizeof(Header) + 1) return NULL;
+  if (fail_compact && n == 1 && size == sizeof(Buffer) + 1) return NULL;
   return calloc(n, size);
 }
 
@@ -76,8 +76,8 @@ static void check(const char *op, size_t size, const char *rhs, char digit, size
     assert(counts.alloc_count == 1 && counts.free_count == 1);
   } else if (digit) {
     Header *h = out.owner;
-    assert(h && h->capacity == retained && h->layout == PAYLOAD_INLINE);
-    assert(h->strong == 1 && h->stride == 1 && !h->len && h->text_len == 1);
+    assert(h && buffer(h)->capacity == retained && h->layout == PAYLOAD_BYTES);
+    assert(h->strong == 1 && description(h)->stride == 1 && !h->len && buffer(h)->text_len == 1);
     assert(out.ptr == h->fields && out.u.len == 1 && *(const char *)out.ptr == digit);
     // payload_bytes counts cumulative allocations, including freed scratch.
     size_t copied = retained == 1;

@@ -41,7 +41,7 @@ fn compile_runtime(
         "-std=c99",
         "-O3",
         "-DNDEBUG",
-        "-DSHIKI_EXPECTED_ABI=3",
+        "-DSHIKI_EXPECTED_ABI=4",
         "-g0",
         "-fno-ident",
     ];
@@ -402,12 +402,13 @@ typedef uint32_t U;
 typedef struct {{ U file, start, end; }} Span;
 typedef struct {{ U code; Span span; const char *message; size_t len; U frame; }} Trap;
 typedef struct {{
-    U depth;
+    U depth, limit;
     const U *cancel;
     U frame;
     Trap trap;
     const void *callbacks;
     void *user;
+    U *callers;
 }} Context;
 typedef struct {{
     int64_t imm;

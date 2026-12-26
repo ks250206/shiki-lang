@@ -111,14 +111,15 @@ static int64_t data_clock(void) {
 static int windowed(Slot xs) {
     const Header *h = xs.owner;
     if (!h) return 0;
-    if (xs.kind == BYTE_ARRAY) return h->stride == 1;
+    if (xs.kind == BYTE_ARRAY) return description(h)->stride == 1;
     if (xs.kind != ARRAY) return 0;
-    const char *d = h->descriptor;
-    if (d == int_lanes || d == wide_lanes) return h->stride == sizeof(int64_t);
-    if (d == bool_lanes) return h->stride == sizeof(uint8_t);
-    if (d == narrow_lanes || d == f32_lanes) return h->stride == sizeof(float);
-    if (d == complex_lanes) return h->stride == sizeof(ComplexPair);
-    return h->stride == sizeof(Slot) && d != opt_int && d != opt_bool && d != opt_float &&
+    Storage d = storage(h);
+    if (compact(d)) return 1;
+    if (d == int_lanes || d == wide_lanes) return description(h)->stride == sizeof(int64_t);
+    if (d == bool_lanes) return description(h)->stride == sizeof(uint8_t);
+    if (d == narrow_lanes || d == f32_lanes) return description(h)->stride == sizeof(float);
+    if (d == complex_lanes) return description(h)->stride == sizeof(ComplexPair);
+    return description(h)->stride == sizeof(Slot) && d != opt_int && d != opt_bool && d != opt_float &&
            d != opt_text && d != selected_text && d != short_text && d != hash_tree &&
            d != hash_node;
 }
@@ -192,7 +193,9 @@ static int range_step(Worker *w) {
 static void help(Worker *w) {
     // The leaf writes its own caller at depth - 1 on every thread.
     if (w->ctx.depth > 1) memcpy(callers, w->section->prefix, (w->ctx.depth - 1) * sizeof(U));
+    cache_begin();
     while (range_step(w)) {}
+    cache_end();
     w->trap = pending; // The thread ends here, and its TLS with it.
 }
 #ifdef _WIN32
@@ -212,6 +215,8 @@ static int worker_open(Context *ctx, Frame *parent, Counts *counts, Worker *w, S
     static const Site params = {3, {0, 0, 0}, 0, 0};
     w->section = s;
     w->ctx = *ctx;
+    w->ctx.limit = 0; // different TLS and possibly a cancellation request
+    w->ctx.callers = NULL;
     w->ctx.user = counts;
     w->root = shiki_rt_frame(ctx, parent, NULL, w->ctx.user, &params);
     if (!w->root) return 0;
@@ -244,11 +249,11 @@ static void worker_join(Worker *w) {
 }
 
 // Private descriptors of lanes that own no other object.
-static int dense(const char *d) {
+static int dense(Storage d) {
     return d == int_lanes || d == bool_lanes || d == wide_lanes || d == narrow_lanes ||
            d == f32_lanes || d == complex_lanes;
 }
-static int is_double(const char *d) { return d == wide_lanes || d == narrow_lanes; }
+static int is_double(Storage d) { return d == wide_lanes || d == narrow_lanes; }
 
 // Concatenate the parts in input order, `parts` of all workers together.
 // Dense lanes stay dense, as in a serial call: boxing each lane into a Slot
@@ -256,7 +261,7 @@ static int is_double(const char *d) { return d == wide_lanes || d == narrow_lane
 static int concat(Frame *f, Worker *workers, size_t width, size_t parts, Slot *out) {
     size_t cursor[DATA_THREADS] = {0}, len = 0, filled = 0;
     Slot *only = NULL;
-    const char *lanes = NULL;
+    Storage lanes = SLOT_STORAGE;
     int packed = 1;
     U d = 1;
     for (size_t i = 0; i < width; ++i) {
@@ -265,7 +270,7 @@ static int concat(Frame *f, Worker *workers, size_t width, size_t parts, Slot *o
             if (depth(*part) > d) d = depth(*part);
             if (!only || !only->u.len) only = part;
             if (!part->u.len) continue;
-            const char *desc = part->kind == ARRAY ? part->owner->descriptor : NULL;
+            Storage desc = part->kind == ARRAY ? storage(part->owner) : SLOT_STORAGE;
             if (!filled++) lanes = desc;
             else if (desc != lanes) {
                 if (is_double(desc) && is_double(lanes)) lanes = wide_lanes;
@@ -285,7 +290,7 @@ static int concat(Frame *f, Worker *workers, size_t width, size_t parts, Slot *o
     Header *h = allocate(f, len, stride);
     if (!h) return 0;
     h->depth = packed ? (lanes == complex_lanes ? 2 : 1) : d;
-    if (packed) h->descriptor = lanes;
+    if (packed) h->desc->storage = lanes;
     if (f->counts) f->counts->copy_bytes += len * stride;
     size_t at = 0;
     for (size_t k = 0; k < parts; ++k) {
@@ -299,11 +304,11 @@ static int concat(Frame *f, Worker *workers, size_t width, size_t parts, Slot *o
         size_t n = part->u.len;
         Header *owner = part->owner;
         if (!n) continue;
-        if (packed && owner->descriptor == lanes) {
+        if (packed && storage(owner) == lanes) {
             memcpy((char *)h->fields + at * stride, part->ptr, n * stride);
         } else if (packed) {
             for (size_t i = 0; i < n; ++i) write_real(h, at + i, real_at(*part, i).word);
-        } else if (part->kind == ARRAY && windowed(*part) && !dense(owner->descriptor) &&
+        } else if (part->kind == ARRAY && windowed(*part) && !compact(storage(owner)) && !dense(storage(owner)) &&
                    unique(owner) && part->ptr == owner->fields && owner->len == n) {
             // Nobody else sees this array: move its elements.
             memcpy(h->fields + at, owner->fields, n * sizeof(Slot));

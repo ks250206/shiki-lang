@@ -1,6 +1,9 @@
 //! Native ABI and C99 sources (ADR 0286). No target compiler or libc required.
 #![no_std]
-pub const SHIKI_RT_ABI_VERSION: u32 = 3;
+pub const SHIKI_RT_ABI_VERSION: u32 = 4;
+pub mod layout {
+    include!(concat!(env!("OUT_DIR"), "/layout.rs"));
+}
 pub const HEADER: &str = include_str!("../c/shiki_rt.h");
 
 pub const fn check_abi(expected: u32) -> bool {

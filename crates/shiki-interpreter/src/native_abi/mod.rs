@@ -332,9 +332,8 @@ pub enum Repr {
     Array,
     BoxedAdt,
     EnumTag,
-    /// Single-level `Option[T]` where `T` is a non-null 1-pointer heap object
-    /// (`String`, `Array`, or non-Option/Result `BoxedAdt`): `None` uses null
-    /// pointer (`0`) and `Some(x)` uses `x`'s heap pointer directly.
+    /// Single-level Option whose non-Unit payload kind doubles as a tag.
+    /// The owner can be null even for Some, e.g. a static String.
     NicheOption,
     /// Unboxed immediate `Option[T]` for scalar `T` (`Unit`, `Bool`, `Int`).
     InlineOption(Option<Scalar>),
@@ -439,7 +438,7 @@ impl Repr {
             Self::Unit => vec![],
             Self::Number(s) => vec![s],
             Self::EnumTag => vec![U32],
-            Self::NicheOption => vec![Ptr],
+            Self::NicheOption => vec![U32, I64, Ptr, Ptr, Ptr],
             Self::InlineOption(None) | Self::InlineResult(None) => vec![U8],
             Self::InlineOption(Some(s)) | Self::InlineResult(Some(s)) => vec![U8, s],
             Self::UnboxedResult => vec![U32, Ptr, I64],
@@ -506,7 +505,7 @@ impl PointerWidth {
     pub fn value(self, r: Repr) -> Layout {
         self.layout(&r.words())
     }
-    /// Strong count, tag, depth, length, capacity, descriptor.
+    /// Strong count, tag, depth, length, descriptor, fields.
     pub fn header(self) -> Layout {
         use Scalar::*;
         self.layout(&[Ptr, U32, U32, Ptr, Ptr, Ptr])
@@ -651,6 +650,16 @@ pub const SYMBOLS: &[Symbol] = &[
     },
     // Issue #611: frequent `shiki_rt_value` operations without a Site.
     Symbol {
+        name: "shiki_rt_field",
+        args: &[Ptr, Ptr, Ptr, U32],
+        result: Some(Ptr),
+    },
+    Symbol {
+        name: "shiki_rt_index",
+        args: &[Ptr, Ptr, Ptr, Ptr],
+        result: None,
+    },
+    Symbol {
         name: "shiki_rt_project",
         args: &[Ptr, Ptr, Ptr, Ptr],
         result: None,
@@ -690,16 +699,34 @@ pub struct Header {
     pub tag: u32,
     pub depth: u32,
     pub len: usize,
-    pub capacity: usize,
     pub descriptor: *const Descriptor,
+    pub fields: *mut u8,
 }
 #[repr(C)]
 pub struct Descriptor {
-    pub stride: usize,
-    pub align: usize,
-    pub retain_fields: extern "C" fn(*mut RtContext, *const u8),
-    pub release_fields: extern "C" fn(*mut RtContext, *mut u8),
+    pub stride: u16,
+    pub storage: u8,
+    pub refs: u8,
+    pub arity: u8,
+    pub static_depth: u8,
+    pub alignment: u8,
+    pub finalizer: u8,
+    pub kinds: [u8; 8],
+    pub name: *const u8,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use shiki_rt::layout::*;
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<Header>() == H_SIZE as usize);
+    assert!(size_of::<Descriptor>() == DESC_SIZE as usize);
+    assert!(offset_of!(Header, tag) == H_TAG as usize);
+    assert!(offset_of!(Header, len) == H_LEN as usize);
+    assert!(offset_of!(Header, descriptor) == H_DESC as usize);
+    assert!(offset_of!(Header, fields) == FIELDS as usize);
+    assert!(offset_of!(Descriptor, storage) == STORAGE as usize);
+};
 
 /// A C function returning u32 status. The trailing output address, when
 /// present, is write-only and becomes initialized only on success.

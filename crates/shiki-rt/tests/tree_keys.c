@@ -10,7 +10,8 @@ int main(void) {
   Slot keys[33] = {{.kind = INTEGER, .word = 1}};
   Header wrappers[32] = {0};
   for (int i = 0; i < 32; ++i) {
-    wrappers[i].descriptor = "Wrap";
+    static Desc wrap = {.name = "Wrap"};
+    wrappers[i].desc = &wrap;
     wrappers[i].fields = &keys[i];
     keys[i+1] = (Slot){.kind = VARIANT, .owner = &wrappers[i],
                        .ptr = &keys[i], .u.len = 1};
@@ -23,7 +24,8 @@ int main(void) {
   Slot tree = {.word = 1, .owner = &node};
   Header root = {.depth = 1, .fields = &tree};
   for (int map = 0; map <= 1; ++map) {
-    root.descriptor = map ? "@WgMap" : "@WgSet";
+    Desc d = {.name = map ? "@WgMap" : "@WgSet"};
+    root.desc = &d;
     Slot value = {.kind = RECORD, .owner = &root, .u.len = 1};
     Sink sink = {0};
     assert(show(&sink, value));

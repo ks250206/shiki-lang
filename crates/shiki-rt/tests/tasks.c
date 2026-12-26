@@ -161,10 +161,10 @@ static U section(Context *ctx, Frame *parent, const Site *call, int64_t *result,
     assert(f && data_load(&data_polling) == 1);
     Header *h = allocate(f, 1024, sizeof(int64_t));
     assert(h);
-    h->descriptor = int_lanes;
+    h->desc->storage = int_lanes;
     f->slots[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 1024};
     U status = shiki_rt_parallel(ctx, f, (const Site *)&site, range, counts);
-    assert(status || (f->slots[2].u.len == 1024 && f->slots[2].owner->descriptor == int_lanes));
+    assert(status || (f->slots[2].u.len == 1024 && storage(f->slots[2].owner) == int_lanes));
     assert(!data_load(&data_leased) && task_cancel);
     if (!status) parent->slots[3] = (Slot){.kind = INTEGER};
     shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
@@ -277,7 +277,7 @@ static void resumed_section(void) {
 static Slot record(Frame *f, const char *name, Slot field) {
     Header *h = allocate(f, 1, sizeof(Slot));
     assert(h);
-    h->descriptor = name;
+    h->desc->name = name;
     h->len = h->depth = 1;
     h->fields[0] = field;
     return (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 1};
@@ -301,7 +301,7 @@ static void messages(void) {
     Context ctx = {.user = &c};
     const Site params = {.imm = 3};
     Frame *f = shiki_rt_frame(&ctx, NULL, NULL, &c, &params);
-    assert(f && sizeof(Header) == 80);
+    assert(f && sizeof(Header) == 40);
     f->slots[0] = (Slot){.kind = INTEGER, .word = 1};
     assert(!perform(&ctx, f, CHANNEL_NEW, 1));
     assert(!perform(&ctx, f, TASK_HANDLE, 0));

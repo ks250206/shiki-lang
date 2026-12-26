@@ -344,6 +344,10 @@ def lsp():
     require([d['range'] for d in updates[0]]==[location('false'),location('未定義')],updates)
 
 def structural(baseline,now):
+    if baseline['abiVersion']==3 and now['abiVersion']==4:
+        source('old-abi.json',json.dumps(baseline))
+        run('compat','--against','old-abi.json','--format','json',status=1)
+        baseline = {**baseline,'abiVersion':4}  # compare the language surface separately
     for key in baseline:
         if key=='methods':
             for name,sig in baseline[key].items():
@@ -396,6 +400,12 @@ def project_migration(cli,version):
     require(record['schemaVersion']==1 and record['abiVersion']==3,record)
     require(len(record['packages'])==3,record)
     require(run('run','sample','--locked','--offline',cwd=base,cli=cli).stdout==b'12\n',version)
+    run('check','sample','--locked','--offline',cwd=base,status=1)
+    require(lock.read_bytes()==original,'rejected lock was rewritten')
+    lock.rename(project/'abi3.lock')
+    run('lock','sample','--registry','store',cwd=base)
+    original = lock.read_bytes()
+    require(json.loads(original)['abiVersion']==4,'new lock ABI')
     # Make a newer version visible after pinning. It has a different observable result.
     dep = base/'math/shiki.toml'
     source(dep,dep.read_text().replace('0.1.0','0.1.1'))
@@ -424,14 +434,14 @@ def artifact(cli, version, backend, old):
     name = 'a.wasm' if backend=='wasm' else 'a'
     p = run('build','a.shiki','--target',backend,'--format','json','-o',name,cli=cli,cwd=base)
     metadata = json.loads(p.stdout)
-    require(metadata['abiVersion']==3 and metadata['schemaVersion']==1 and metadata['compilerVersion']==version and
+    require(metadata['abiVersion']==(3 if old else 4) and metadata['schemaVersion']==1 and metadata['compilerVersion']==version and
             metadata['backend']==backend and metadata['features']==[] and metadata['target']==abi['targets'][backend] and
             metadata['sha256']==digest((base/name).read_bytes()),metadata)
     record = base/'record.json'
     record.write_bytes(p.stdout)
     run('abi',name,'--metadata','record.json',cwd=base,cli=cli)
     run('abi',name,'--metadata','record.json',cwd=base,status=1 if old else 0)
-    run('abi',name,'--metadata','record.json','--compatible',cwd=base)
+    run('abi',name,'--metadata','record.json','--compatible',cwd=base,status=1 if old else 0)
     if backend=='wasm':
         js = """
         const fs = require('node:fs');
@@ -439,10 +449,10 @@ def artifact(cli, version, backend, old):
         const wasi = new WASI({version:'preview1', returnOnExit:true});
         const mod = new WebAssembly.Module(fs.readFileSync('a.wasm'));
         const inst = new WebAssembly.Instance(mod, wasi.getImportObject());
-        if(inst.exports.shiki_abi_version() !== 3) throw new Error('ABI');
+        if(inst.exports.shiki_abi_version() !== Number(process.argv[1])) throw new Error('ABI');
         if(wasi.start(inst)!==0) throw new Error('WASI exit code');
         """
-        result = run('--no-warnings','-e',js,cli='node',cwd=base)
+        result = run('--no-warnings','-e',js,str(metadata['abiVersion']),cli='node',cwd=base)
     else:
         result = run(cli=str((base/name).resolve()),cwd=base)
     require(result.stdout=='Δ\n42\n'.encode() and not result.stderr,(result.stdout,result.stderr))
@@ -568,10 +578,10 @@ def suite():
     global abi
     version = run('--version').stdout.decode().split()[-1]
     abi = json.loads(run('abi').stdout)
-    require(abi['abiVersion']==3 and abi['schemaVersion']==1 and abi['compilerVersion']==version and
+    require(abi['abiVersion']==4 and abi['schemaVersion']==1 and abi['compilerVersion']==version and
             abi['targets']['wasm']=='wasm32-wasip1' and set(abi['wasmExports'])=={'_start','shiki_abi_version'},abi)
     now = json.loads(run('compat').stdout)
-    require(now['edition']=='2026' and now['abiVersion']==3 and now['lockSchema']==now['diagnosticSchema']==now['schemaVersion']==1,now)
+    require(now['edition']=='2026' and now['abiVersion']==4 and now['lockSchema']==now['diagnosticSchema']==now['schemaVersion']==1,now)
     details.update(version=version,abi=abi,methods=len(now['methods']),candidateSHA256=digest(candidate.read_bytes()))
     if args.baseline:
         recorded = json.loads(args.baseline.read_bytes())

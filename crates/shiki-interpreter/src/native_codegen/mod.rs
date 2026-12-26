@@ -1088,7 +1088,7 @@ fn check_with(
 /// Private slot-helper convention shared by generated code and `shiki-rt`
 /// (site move/borrow masks, entry-borrow flags, `shiki_rt_finish` arity).
 /// The AOT frame table carries it next to the ABI version (ADR 0287).
-pub const SLOT_VERSION: u32 = 3;
+pub const SLOT_VERSION: u32 = shiki_rt::layout::SLOT_VERSION as u32;
 
 /// Diagnostic code for a failed assertion.
 pub const EXPLICIT_TRAP: &str = "SHK-R003";

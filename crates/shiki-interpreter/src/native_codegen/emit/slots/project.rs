@@ -9,8 +9,6 @@
 use super::*;
 use cranelift_codegen::ir::condcodes::FloatCC;
 
-/// `sizeof(Slot)`, the lane width of an array which stores Slots.
-const SLOT: i64 = scalar::STRIDE;
 // Slot kinds of `memory.c`.
 const CLOSURE: i64 = 8;
 const TAG: i64 = 10;
@@ -166,8 +164,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 b.ins().store(flags, borrowed, out, scalar::BORROWED);
             }
             (Route::Project, &(Op::Field(x, k) | Op::Capture(x, k))) => {
-                let fields = self.load(x, scalar::PTR, I64);
-                let src = self.body.b.ins().iadd_imm_s(fields, SLOT * k.0 as i64);
+                let src = self.field_address(x, k.0);
                 // Same rule as operation 11: a dead aggregate must not keep
                 // the projected value shared.
                 let last = self.rc && step.last_projection;
@@ -176,41 +173,28 @@ impl<M: Module> Slots<'_, '_, M> {
             (Route::Index, &Op::Index(x, at)) => {
                 let index = self.read(at);
                 let b = &mut self.body.b;
-                let (wide, fast, join) = (b.create_block(), b.create_block(), b.create_block());
+                let (fast, join) = (b.create_block(), b.create_block());
                 let slow = b.create_block();
                 b.set_cold_block(slow);
                 if self.proofs.in_bounds.contains(&d) {
                     self.elided.0 += 1;
-                    self.body.b.ins().jump(wide, &[]);
+                    self.body.b.ins().jump(fast, &[]);
                 } else {
                     let len = self.load(x, scalar::LEN, I64);
                     let b = &mut self.body.b;
                     let fits = b.ins().icmp(IntCC::UnsignedLessThan, index, len);
-                    b.ins().brif(fits, wide, &[], slow, &[]);
+                    b.ins().brif(fits, fast, &[], slow, &[]);
                 }
-                // On an AD tape, elements of a packed Array[F64] also live in
-                // Slots. The runtime decodes those lanes. Read the stride after
-                // the bounds check: an empty array may have no owner.
-                self.body.b.switch_to_block(wide);
-                let owner = self.load(x, scalar::OWNER, I64);
-                let b = &mut self.body.b;
-                let flags = MemFlagsData::new();
-                let stride = b.ins().load(I64, flags, owner, scalar::LANE_WIDTH);
-                let plain = b.ins().icmp_imm_s(IntCC::Equal, stride, SLOT);
-                b.ins().brif(plain, fast, &[], slow, &[]);
-                b.switch_to_block(slow);
+                self.body.b.switch_to_block(slow);
                 self.spill(at);
                 let dst = self.map.slot(d);
                 let site = self.site(i.result.span, dst, 0, &[x, at], &[])?;
                 let status = self.operation(site, 15);
                 self.body.b.ins().brif(status, failure, &[], join, &[]);
                 self.body.b.switch_to_block(fast);
-                // A view starts inside the array. Never use owner->fields.
-                let data = self.load(x, scalar::PTR, I64);
-                let b = &mut self.body.b;
-                let offset = b.ins().imul_imm_s(index, SLOT);
-                let src = b.ins().iadd(data, offset);
-                self.project(d, src, None);
+                let (out, src) = (self.address(d), self.address(x));
+                self.body
+                    .helper("shiki_rt_index", &[self.frame, out, src, index]);
                 self.body.b.ins().jump(join, &[]);
                 self.body.b.switch_to_block(join);
             }

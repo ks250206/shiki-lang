@@ -82,7 +82,7 @@ static double dense_slot(Slot v, size_t i) {
   return x;
 }
 static int dense_wide(Slot v) {
-  return real_storage(v) && v.owner->descriptor == wide_lanes;
+  return real_storage(v) && storage(v.owner) == wide_lanes;
 }
 static void dense_widen(double *DENSE_RESTRICT out, Slot v, size_t base, size_t n) {
   if (real_storage(v) && single_lanes(v.owner)) {

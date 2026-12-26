@@ -267,8 +267,8 @@ mod tests {
 
     #[test]
     fn rejects_noncanonical_or_incomplete_input() {
-        let mut input = b"SHKC\x01\x03\0\0\0\0\0\0\0\0\0\0".to_vec();
-        assert_eq!(decode(&input).unwrap().abi, 3);
+        let mut input = b"SHKC\x01\x04\0\0\0\0\0\0\0\0\0\0".to_vec();
+        assert_eq!(decode(&input).unwrap().abi, 4);
         for i in 0..input.len() {
             assert!(decode(&input[..i]).is_err());
         }
@@ -318,7 +318,7 @@ mod tests {
         // Encode a minimal Core binary matching `compiler/core_bin.shiki`:
         //   record a0 m0 "Session" affine { id: Int }
         //   fn f0 m0 "leak"(local h: a0) -> a0 { return h }
-        let mut buf = b"SHKC\x01\x03\0\0\0\0".to_vec(); // magic, v1, abi 3, profile(0,0), target(0), 0 sources
+        let mut buf = b"SHKC\x01\x04\0\0\0\0".to_vec(); // magic, v1, abi 4, profile(0,0), target(0), 0 sources
         // Core Program:
         buf.push(1); // source_file_count = 1
         // modules: [Named("main")]

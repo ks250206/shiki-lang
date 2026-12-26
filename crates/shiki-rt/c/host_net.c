@@ -94,7 +94,7 @@ static ShikiHostV2Text net_view(NetCall *c, Slot v) {
 
 // A tuple displays no name. Every other variant here is an Option.
 static int net_tuple(Slot v) {
-    return v.kind == VARIANT && v.owner && v.owner->descriptor && !*v.owner->descriptor;
+    return v.kind == VARIANT && v.owner && display_name(v.owner) && !*display_name(v.owner);
 }
 static int net_optional(Slot v) {
     return v.kind == TAG || v.kind == INLINE || v.kind == NICHE_OPT || (v.kind == VARIANT && !net_tuple(v));
@@ -108,7 +108,7 @@ static void net_cell(NetCall *c, Slot v) {
         c->capacity = more;
     }
     ShikiHostV2Cell cell = {.kind = SHIKI_CELL_NULL};
-    if (net_optional(v) && (v.kind == NICHE_OPT ? !v.owner : !v.word)) v.kind = UNIT;
+    if (net_optional(v) && (v.kind == NICHE_OPT ? !v.inner : !v.word)) v.kind = UNIT;
     else if (net_optional(v)) v = project(v, 0);
     switch (v.kind) {
     case UNIT: break;
@@ -248,7 +248,9 @@ static int net_array(Frame *f, size_t n, U deep, Slot *v) {
 static int net_handle(Frame *f, uint64_t handle, char letter, Slot *v) {
     Header *h = allocate(f, 1, sizeof(Slot));
     if (!h) { shiki_host_v2_resource_release(handle); return 0; }
-    h->descriptor = net_types[strchr(NET_HANDLES, letter) - NET_HANDLES];
+    h->desc->name = net_types[strchr(NET_HANDLES, letter) - NET_HANDLES];
+    h->desc->finalizer = FINAL_NET;
+    h->tag = (U)(strchr(NET_HANDLES, letter) - NET_HANDLES);
     h->depth = 1;
     h->fields[0].word = (int64_t)handle; // no child slot
     *v = (Slot){.kind = RECORD, .owner = h, .ptr = h->fields};
@@ -326,7 +328,7 @@ static int net_rows(Frame *f, const ShikiHostV2Op *op, const char *schema, Slot 
     for (size_t row = 0; done && row < rows; ++row) {
         Header *r = allocate_fixed_zeroed(f, width);
         if (!r) { done = 0; break; }
-        r->descriptor = record;
+        r->desc->name = record;
         r->len = width;
         r->depth = 1;
         h->fields[row] = (Slot){.kind = RECORD, .owner = r, .ptr = r->fields, .u.len = width};
@@ -382,7 +384,7 @@ static int net_tuples(Frame *f, const ShikiHostV2Op *op, char kind, Slot *v) {
 static int net_reals(Frame *f, const uint8_t *data, size_t n, Slot *v) {
     Header *h = allocate(f, n, sizeof(double));
     if (!h) return 0;
-    h->descriptor = wide_lanes;
+    h->desc->storage = wide_lanes;
     h->depth = 1;
     if (n) rt_copy(f->counts, h->fields, data, n * sizeof(double));
     *v = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
@@ -579,7 +581,7 @@ static int net_call(Context *ctx, Frame *f, const Site *s, const char *name, con
     }
 #endif
     ShikiHostV2Reply reply;
-    ShikiHostV2Text text;
+    ShikiHostV2Text text = {0};
     uint32_t status = shiki_host_v2_op_reply(op, &reply, &text);
     if (status == SHIKI_HOST_V2_FAILED)
         *error = host_error("%.*s", (int)text.len, (const char *)text.data);

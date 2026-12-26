@@ -54,7 +54,7 @@ static void objects(void) {
   Header *child = allocate(f, 2, 8);
   f->slots[0] = (Slot){.kind = ARRAY, .owner = child, .ptr = child->fields, .u.len = 2};
   assert(c.frame_count == 1 && c.chunk_count == 1 && !c.chunk_reuse_count);
-  assert(c.frame_init_bytes == 144 && c.malloc_count == 2 && c.malloc_bytes == CHUNK_BYTES + sizeof(Header));
+  assert(c.frame_init_bytes == 144 && c.malloc_count == 2 && c.malloc_bytes == CHUNK_BYTES + sizeof(Buffer));
   assert(c.alloc_count == 1 && c.calloc_count == 1 && c.calloc_bytes == 16);
   assert(c.zero_init_bytes == 16 && c.payload_bytes == 16);
   // Two references to the same array in one variant. Its last release
@@ -64,7 +64,7 @@ static void objects(void) {
   site->dst = 2;
   assert(!shiki_rt_value(&ctx, f, site, VARIANT));
   // The variant header and its two Slots now share one malloc request (#606).
-  assert(c.alloc_count == 2 && c.malloc_count == 3 && c.malloc_bytes == CHUNK_BYTES + 80 + 176);
+  assert(c.alloc_count == 2 && c.malloc_count == 3 && c.malloc_bytes == CHUNK_BYTES + sizeof(Buffer) + sizeof(FixedObject) + 2 * sizeof(Slot));
   assert(c.inline_count == 1);
   assert(c.retain_count == 2 && !c.release_count && c.payload_bytes == 112);
   assert(c.opcode_count == 1 && c.zero_init_bytes == 16);
@@ -91,7 +91,7 @@ static void growth(void) {
   Counts c = {0};
   Frame *f = root(&ctx, &c);
   Header *h = allocate(f, 1, 8);
-  h->descriptor = int_lanes;
+  h->desc->storage = int_lanes;
   f->slots[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 1};
   f->slots[1] = (Slot){.kind = INTEGER, .word = 7};
   Site *site = calloc(1, sizeof(Site) + 3 * sizeof(U));
@@ -116,7 +116,7 @@ static void byte_conversions(void) {
   Counts c = {0};
   Frame *f = root(&ctx, &c);
   Header *xs = allocate(f, 3, sizeof(int64_t));
-  xs->descriptor = int_lanes;
+  xs->desc->storage = int_lanes;
   for (size_t i = 0; i < 3; ++i) write_integer(xs, i, "abc"[i]);
   f->slots[0] = (Slot){.kind = ARRAY, .owner = xs, .ptr = xs->fields, .u.len = 3};
   Site *site = calloc(1, sizeof(Site) + sizeof(U));
@@ -165,8 +165,8 @@ static void workers(Counts *counts, int fallback) {
   size_t n = 512, words = n / 64;
   Header *xs = fallback ? allocate(f, n + words, sizeof(int64_t)) : allocate(f, n, sizeof(Slot));
   if (fallback) {
-    xs->descriptor = opt_int;
-    xs->capacity = n;
+    xs->desc->storage = opt_int;
+    buffer(xs)->capacity = n;
   } else {
     xs->len = n;
   }
@@ -199,7 +199,7 @@ int main(void) {
   assert(c.retain_count == 3 || c.retain_count == 4);
   assert(c.release_count == c.retain_count + 2);
   assert(c.frame_count == 3 && c.frame_init_bytes == 432);
-  assert(c.malloc_count == 4 && c.malloc_bytes == 2 * (CHUNK_BYTES + sizeof(Header)));
+  assert(c.malloc_count == 4 && c.malloc_bytes == 2 * (CHUNK_BYTES + sizeof(Buffer)));
   assert(c.payload_bytes == 2 * 512 * 48 && c.copy_bytes == 512 * 48);
   assert(c.calloc_count == 3 && c.calloc_bytes == c.payload_bytes + 2 * sizeof(Worker));
   assert(c.zero_init_bytes == c.calloc_bytes);

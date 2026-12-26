@@ -944,9 +944,9 @@ fn startup_rejects_incompatible_program_before_entry() {
     fs::write(dir.join("runtime.c"), shiki_rt::c_runtime_source()).unwrap();
     let cc = c_driver();
     let expected = shiki_rt::SHIKI_RT_ABI_VERSION;
-    assert_eq!(expected, 3);
+    assert_eq!(expected, 4);
     let slots = shiki_interpreter::native_codegen::SLOT_VERSION;
-    assert_eq!(slots, 3);
+    assert_eq!(slots, 4);
     for (program_abi, frames_abi, slot_version, expected) in [
         (99, expected, slots, expected),
         (expected, 99, slots, expected),
@@ -1524,4 +1524,32 @@ fn wide_recursive_views_reach_the_depth_limit_on_eight_mib() {
         err.contains("SHK-R005") && err.contains("frame_count=10000 "),
         "{err}"
     );
+}
+
+#[test]
+fn bootstrap_process_accepts_compact_argument_views() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("runtime.c"), shiki_rt::c_runtime_source()).unwrap();
+    fs::write(
+        dir.join("compiler_host.c"),
+        include_bytes!("../src/compiler_host.c"),
+    )
+    .unwrap();
+    fs::write(dir.join("test.c"), include_bytes!("compiler_host_v4.c")).unwrap();
+    fs::write(
+        dir.join("stub.c"),
+        "const unsigned shiki_program_frames[] = {0,0,0,0};\n",
+    )
+    .unwrap();
+    success(
+        Command::new(c_driver())
+            .current_dir(dir)
+            .args(["-std=c99", "test.c", "stub.c"])
+            .args(cfg!(unix).then_some("-lm"))
+            .args(["-o", "host.exe"])
+            .output()
+            .unwrap(),
+    );
+    success(Command::new(dir.join("host.exe")).output().unwrap());
 }

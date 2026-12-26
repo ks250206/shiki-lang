@@ -5,21 +5,12 @@ use crate::ir::{core::Compare, intrinsic::Intrinsic};
 use cranelift_codegen::ir::{condcodes::FloatCC, immediates::Ieee64};
 use cranelift_frontend::Variable;
 
-// ABI 3, private slot layout 3. Checked at C compile time in memory.c.
-// Native-endian loads and stores, including the bit pattern of a double.
-const SLOTS: i64 = 32;
-pub(super) const STRIDE: i64 = 48;
-pub(super) const KIND: i32 = 8;
-pub(super) const BORROWED: i32 = 12;
-pub(super) const INNER: i32 = 16;
-const CAPACITY: i32 = 24;
-const FIELDS: i32 = 56;
-pub(super) const LANE_WIDTH: i32 = 64;
+pub(super) use shiki_rt::layout::{BORROWED, INNER, KIND, LANE_WIDTH, LEN, OWNER, PTR};
+use shiki_rt::layout::{CAPACITY, FIELDS};
+const SLOTS: i64 = shiki_rt::layout::SLOTS as i64;
+pub(super) const STRIDE: i64 = shiki_rt::layout::STRIDE as i64;
 const UNIT: i64 = 0;
 const FLOAT32: i64 = 122;
-pub(super) const OWNER: i32 = 24;
-pub(super) const PTR: i32 = 32;
-pub(super) const LEN: i32 = 40;
 
 #[derive(Clone, Copy)]
 pub(super) struct Register {
@@ -325,8 +316,8 @@ impl<M: Module> Slots<'_, '_, M> {
             return tag;
         }
         if repr == Repr::NicheOption {
-            let owner = self.load(id, OWNER, I64);
-            let some = self.body.b.ins().icmp_imm_s(IntCC::NotEqual, owner, 0);
+            let inner = self.load(id, INNER, I32);
+            let some = self.body.b.ins().icmp_imm_s(IntCC::NotEqual, inner, 0);
             let one = self.body.b.ins().iconst(I64, 1);
             let zero = self.body.b.ins().iconst(I64, 0);
             self.body.b.ins().select(some, one, zero)
@@ -475,7 +466,7 @@ impl<M: Module> Slots<'_, '_, M> {
             let b = &mut self.body.b;
             let width = b
                 .ins()
-                .load(I64, MemFlagsData::trusted(), owner, LANE_WIDTH);
+                .uload16(I64, MemFlagsData::trusted(), owner, LANE_WIDTH);
             let hit = b.ins().icmp_imm_s(IntCC::Equal, width, lane.width());
             let hit = writable.map_or(hit, |ok| b.ins().band(hit, ok));
             let last = pos + 1 == l.arrays.lanes.len();
@@ -628,7 +619,7 @@ impl<M: Module> Slots<'_, '_, M> {
         let owner = self.load(source, OWNER, I64);
         let b = &mut self.body.b;
         let flags = MemFlagsData::new();
-        let stride = b.ins().load(I64, flags, owner, LANE_WIDTH);
+        let stride = b.ins().uload16(I64, flags, owner, LANE_WIDTH);
         let off = b.ins().imul(at, stride);
         let elem = b.ins().iadd(data, off);
         let narrow = b.ins().icmp_imm_s(IntCC::UnsignedLessThan, stride, 8);
@@ -700,7 +691,7 @@ impl<M: Module> Slots<'_, '_, M> {
         } else {
             Some(b.ins().icmp(IntCC::UnsignedLessThan, at, limit))
         };
-        let stride = b.ins().load(I64, flags, owner, LANE_WIDTH);
+        let stride = b.ins().uload16(I64, flags, owner, LANE_WIDTH);
         let dense = b.ins().icmp_imm_s(IntCC::Equal, stride, width);
         let ok = fits.map_or(writable, |fits| b.ins().band(fits, writable));
         let ok = b.ins().band(ok, dense);
@@ -831,9 +822,30 @@ impl<M: Module> Slots<'_, '_, M> {
             }
             Op::ByteLength(x) => self.load(x, LEN, I64),
             Op::Field(x, k) | Op::Capture(x, k) => {
+                use shiki_rt::layout::{H_DESC, ROWS, STORAGE, TYPED};
                 let fields = self.load(x, PTR, I64);
-                let stride = if self.complex.contains(&x) { 8 } else { STRIDE };
-                let field = self.body.b.ins().iadd_imm_s(fields, stride * k.0 as i64);
+                let field = if k.0 == 0 {
+                    fields
+                } else if self.complex.contains(&x) {
+                    self.body.b.ins().iadd_imm_s(fields, 8 * k.0 as i64)
+                } else if matches!(i.op, Op::Capture(..)) {
+                    self.body.b.ins().iadd_imm_s(fields, STRIDE * k.0 as i64)
+                } else {
+                    let owner = self.load(x, OWNER, I64);
+                    let b = &mut self.body.b;
+                    let flags = MemFlagsData::new();
+                    let desc = b.ins().load(I64, flags, owner, H_DESC);
+                    let storage = b.ins().uload8(I32, flags, desc, STORAGE);
+                    let kind = b.ins().iadd_imm_s(storage, -i64::from(TYPED));
+                    let typed = b.ins().icmp_imm_s(
+                        IntCC::UnsignedLessThanOrEqual,
+                        kind,
+                        i64::from(ROWS - TYPED),
+                    );
+                    let packed = b.ins().iadd_imm_s(fields, 8 * k.0 as i64);
+                    let slots = b.ins().iadd_imm_s(fields, STRIDE * k.0 as i64);
+                    b.ins().select(typed, packed, slots)
+                };
                 self.body
                     .b
                     .ins()
@@ -885,7 +897,7 @@ impl<M: Module> Slots<'_, '_, M> {
         b.switch_to_block(check);
         let flags = MemFlagsData::new();
         let [x, y] = lanes.map(|(_, owner, _)| {
-            let width = b.ins().load(I64, flags, owner, LANE_WIDTH);
+            let width = b.ins().uload16(I64, flags, owner, LANE_WIDTH);
             b.ins().icmp_imm_s(IntCC::Equal, width, 8)
         });
         let wide = b.ins().band(x, y);

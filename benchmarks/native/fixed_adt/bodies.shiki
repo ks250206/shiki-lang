@@ -1,0 +1,18 @@
+// Repeated updates of floating-point fields in an array of bodies.
+struct Body { x: F64, y: F64, vx: F64, vy: F64 }
+
+fn main() effects { Console } {
+  let mut bodies: Array[Body] = []
+  for i in 0..<256 {
+    bodies = bodies.push(Body { x: 1.0, y: 2.0, vx: 0.0, vy: 0.0 })
+  }
+  for step in 0..<256 {
+    for i in 0..<256 {
+      bodies[i].vx += bodies[i].y * 0.001
+      bodies[i].vy -= bodies[i].x * 0.001
+      bodies[i].x += bodies[i].vx
+      bodies[i].y += bodies[i].vy
+    }
+  }
+  println(bodies[0])
+}

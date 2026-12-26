@@ -74,7 +74,7 @@ static U host_write(void *state, U failed, const HostText *fields, size_t n) {
     h->len = n;
     h->depth = 1;
     if (record) {
-      h->descriptor = op == 7 ? "FileMetadata\0000\0kind\0002\0modified_ms\0001\0size\0"
+      h->desc->name = op == 7 ? "FileMetadata\0000\0kind\0002\0modified_ms\0001\0size\0"
                               : "ProcessOutput\0000\0code\0002\0stderr\0001\0stdout\0";
     }
     value.kind = record ? RECORD : ARRAY;
@@ -129,7 +129,7 @@ U shiki_host_v1_perform(Context *ctx, Frame *f, const Site *s, U op) {
   if (!args) return report(ctx, s, 7, "compiler host allocation failed");
   char status[32];
   for (size_t i = 0; i < n; ++i) {
-    Slot v = op == 12 && i >= 2 ? ((const Slot *)flags.ptr)[i-2]
+    Slot v = op == 12 && i >= 2 ? logical_field(flags, i - 2)
                                 : r[s->ids[op == 12 && i == 1 ? 4 : i]];
     if (op == 3 && v.kind == INTEGER) {
       int len = snprintf(status, sizeof status, "%" PRId64, v.word);

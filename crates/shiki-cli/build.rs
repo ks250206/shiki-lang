@@ -81,7 +81,7 @@ fn main() {
             .cargo_metadata(false)
             .warnings(false)
             .define("NDEBUG", None)
-            .define("SHIKI_EXPECTED_ABI", "3")
+            .define("SHIKI_EXPECTED_ABI", "4")
             .define("SHIKI_EMBEDDED_STAGE2", None)
             .file(dir.join("compiler_host.c"))
             .compile("stage2");

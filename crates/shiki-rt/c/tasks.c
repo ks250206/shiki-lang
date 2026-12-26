@@ -431,7 +431,7 @@ static uint64_t handle_of(Slot v) {
 
 static int transferable(Slot v) {
     // `Cell.new` is a compiled record of this name (ADR 0148).
-    if (v.kind == RECORD && v.owner && v.owner->descriptor && !strcmp(v.owner->descriptor, "$Cell")) return 0;
+    if (v.kind == RECORD && v.owner && display_name(v.owner) && !strcmp(display_name(v.owner), "$Cell")) return 0;
     return v.kind != CLOSURE && v.kind != ENV;
 }
 
@@ -551,7 +551,9 @@ static int task_handle(Frame *f, Task *t, uint64_t handle, enum HandleType type,
     release(f, &t->payload);
     Header *h = allocate(f, 1, sizeof(Slot));
     if (!h) { shiki_host_v2_release(handle); return 0; }
-    h->descriptor = task_types[type];
+    h->desc->name = task_types[type];
+    h->desc->finalizer = FINAL_TASK;
+    h->tag = (U)(type);
     h->depth = 1;
     h->fields[0] = (Slot){.word = (int64_t)handle, .kind = kind};
     t->payload = (Slot){.kind = RECORD, .owner = h, .ptr = h->fields};

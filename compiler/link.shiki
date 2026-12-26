@@ -133,7 +133,7 @@ async fn invoke(source: String, args: Array[String], located: Bool, policy: Stri
     if await Fs.exists(dir + "/" + archive)? { archives = archives.push(archive) }
   }
   let has_providers = !archives.is_empty()
-  let mut flags = ["-std=c99", "-O3", "-DNDEBUG", "-DSHIKI_EXPECTED_ABI=3", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
+  let mut flags = ["-std=c99", "-O3", "-DNDEBUG", "-DSHIKI_EXPECTED_ABI=4", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
   let mut cwd = ""
   let mut vars = await Env.list()?
   // link_core grants one invocation, with an optional sixth input path.
@@ -142,12 +142,12 @@ async fn invoke(source: String, args: Array[String], located: Bool, policy: Stri
     cwd = dir
     flags = ["program.o", "runtime.o", "-o", "program.exe"].concat(determinism.flags(platform)?)
     vars = vars.push(("ZERO_AR_DATE", "1")).push(("SOURCE_DATE_EPOCH", "0"))
-    let mut compile = ["-std=c99", "-O3", "-DNDEBUG", "-DSHIKI_EXPECTED_ABI=3", "-g0", "-fno-ident", "-c", "runtime.c", "-o", "runtime.o"]
+    let mut compile = ["-std=c99", "-O3", "-DNDEBUG", "-DSHIKI_EXPECTED_ABI=4", "-g0", "-fno-ident", "-c", "runtime.c", "-o", "runtime.o"]
     if args.get(5) == Some("bench") {
       compile = compile.push("-DSHIKI_BENCH").push("-D_POSIX_C_SOURCE=200809L")
     }
     if args.len() == 10 {
-      compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", "-O3", "-g0", "-fno-ident", "-c", "compiler_host.c", "-o", "runtime.o"]
+      compile = ["-std=c99", "-DSHIKI_EXPECTED_ABI=4", "-O3", "-g0", "-fno-ident", "-c", "compiler_host.c", "-o", "runtime.o"]
       if platform == "linux" { flags = flags.push("-Wl,-rpath,$ORIGIN") }
     }
     if (has_providers || mode == "gpu") && platform == "msvc" { compile = compile.push("-fms-runtime-lib=dll") }

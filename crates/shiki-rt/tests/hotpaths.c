@@ -350,7 +350,8 @@ static void map_collisions(Frame *f) {
   uint64_t hashes[3];
   for (int i = 0; i < 3; ++i) {
     words[i][64] = 2-i;
-    owners[i] = (Header){.strong = 1, .depth = SHIKI_VALUE_DEPTH, .descriptor = int_lanes};
+    static Desc ints = {.storage = int_lanes, .stride = 8};
+    owners[i] = (Header){.strong = 1, .depth = SHIKI_VALUE_DEPTH, .desc = &ints};
     keys[i] = (Slot){.kind = ARRAY, .owner = &owners[i], .ptr = words[i], .u.len = 65};
     assert(hash_key(NULL, keys[i], &hashes[i]) && hashes[i] == hashes[0]);
     change(f, &root, keys[i], number(i), 0);
@@ -400,7 +401,7 @@ static void map_views(Frame *f) {
   assert(!depth(copy));
   release(f, &copy);
   Slot right = project(root, 5);
-  Header map = {.descriptor = "@WgMap", .fields = &right};
+  Header map = {.desc = &(Desc){.name = "@WgMap"}, .fields = &right};
   Slot m = {.kind = RECORD, .u.len = 1, .owner = &map};
   assert(logical_field(m, 0).word == 4 && logical_field(m, 4).word == 6);
   assert(edit_tree(f, right, 1, number(4), number(44), 0, &copy) == 1);
@@ -469,8 +470,8 @@ static void maps(Frame *f) {
     change(f, &root, number(i), number(-i), 0);
   }
   assert(root.owner == owner && prepare_order(NULL, root));
-  Header a = {.descriptor = "@WgMap", .fields = &root};
-  Header b = {.descriptor = "@WgMap", .fields = &snap};
+  Header a = {.desc = &(Desc){.name = "@WgMap"}, .fields = &root};
+  Header b = {.desc = &(Desc){.name = "@WgMap"}, .fields = &snap};
   Slot m = {.kind = RECORD, .u.len = 1, .owner = &a};
   Slot n = {.kind = RECORD, .u.len = 1, .owner = &b};
   int64_t cmp;
@@ -505,7 +506,7 @@ static void maps(Frame *f) {
 
   int64_t packed[] = {5, 7};
   Slot slots[] = {number(5), number(7)};
-  Header packed_owner = {.descriptor = int_lanes, .strong = 1};
+  Header packed_owner = {.desc = &(Desc){.storage = int_lanes, .stride = 8}, .strong = 1};
   Header plain_owner = {.strong = 1};
   Slot p = {.kind = ARRAY, .owner = &packed_owner, .ptr = packed, .u.len = 2};
   Slot q = {.kind = ARRAY, .owner = &plain_owner, .ptr = slots, .u.len = 2};
@@ -536,7 +537,7 @@ static void text_views(Context *ctx, Frame *f) {
   s->ids[2] = 2;
   Slot *r = f->slots;
   r[0] = text(f, "abc式🙂end");
-  assert(char_offset(r[0], 3) == 3 && r[0].owner->ascii_prefix == 3);
+  assert(char_offset(r[0], 3) == 3 && buffer(r[0].owner)->ascii_prefix == 3);
   assert(char_offset(r[0], 5) == 10 && char_offset(r[0], 9) == -1);
   r[1] = number(3);
   r[2] = number(10);
@@ -632,11 +633,11 @@ static void dedicated_projections(Context *ctx, Frame *f) {
       Header *h = r[2].owner, *child = r[1].owner;
       release(f, &r[0]);
       release(f, &r[1]);
-      assert(sizeof(Header) == 80 && r[2].ptr == h->fields && h->len == 2);
+      assert(sizeof(Header) == 40 && r[2].ptr == h->fields && h->len == 2);
       if (kinds[k] == ARRAY)
-        assert(h->layout == PAYLOAD_SEPARATE && h->stride == sizeof(Slot));
+        assert(h->layout == PAYLOAD_SEPARATE && description(h)->stride == sizeof(Slot));
       else
-        assert(h->layout == PAYLOAD_INLINE && (char *)h->fields == (char *)h + 80);
+        assert(h->layout == PAYLOAD_INLINE && (char *)h->fields == (char *)h + sizeof(FixedObject));
       if (view) {
         r[2].ptr = h->fields + 1;
         r[2].u.len = 1;
@@ -707,12 +708,12 @@ static void packed_simd(Context *ctx, Frame *f) {
   s->ids[2] = 2;
   // One full chunk plus one tail element, starting inside an allocation.
   for (U k = 0; k < 4; k++) {
-    const char *desc = k == 0 ? int_lanes : k == 1 ? bool_lanes :
+    Storage desc = k == 0 ? int_lanes : k == 1 ? bool_lanes :
                        k == 2 ? narrow_lanes : wide_lanes;
     size_t width = k == 1 ? 1 : k == 2 ? 4 : 8;
     Header *h = allocate(f, 66, width);
     assert(h);
-    h->descriptor = desc;
+    h->desc->storage = desc;
     h->depth = 1;
     for (size_t i = 0; i < 66; i++) {
       if (k < 2) write_integer(h, i, k ? i % 2 : i);
@@ -833,7 +834,7 @@ static void simd_depths(Context *ctx, Frame *f, Site *s, U op) {
   for (size_t i = 0; i < 302; ++i) h->fields[i] = leaf(f, i < 300 ? 1 : 7);
   r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 302};
   array_range(ctx, f, s, 0, 301);
-  assert(h->text_len == 237 && h->ascii_prefix == 1 && depth(r[0]) == 8);
+  assert(buffer(h)->text_len == 237 && buffer(h)->ascii_prefix == 1 && depth(r[0]) == 8);
   for (U next = 6; next; next -= 5) { // deeper, then back to 1
     r[2] = leaf(f, next);
     if (op == SIMD_STORE_AT) {
@@ -878,7 +879,7 @@ static void inline_children(Context *ctx, Frame *f, Site *s) {
   r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = N};
   assert(depth(r[0]) == scan(r[0]));
   array_range(ctx, f, s, 0, N - 1);
-  assert(depth(r[0]) == 6 && h->text_len && h->ascii_prefix == 2);
+  assert(depth(r[0]) == 6 && buffer(h)->text_len && buffer(h)->ascii_prefix == 2);
   r[1] = number(0);
   r[2] = retain(f, h->fields[N - 2]); // deeper, below the known prefix
   array_op(ctx, f, s, 17);
@@ -890,11 +891,11 @@ static void inline_children(Context *ctx, Frame *f, Site *s) {
   assert(r[0].owner == h && depth(r[0]) == 3 && depth(r[0]) == scan(r[0]));
   for (size_t i = 0; i < r[0].u.len; ++i) {
     Header *child = h->fields[i].owner;
-    assert(child->layout == PAYLOAD_INLINE);
+    assert(child->layout == (h->fields[i].kind == TEXT ? PAYLOAD_BYTES : PAYLOAD_INLINE));
     if (h->fields[i].kind == TEXT)
-      assert(child->text_len == 4 && length(h->fields[i]) == 2);
+      assert(buffer(child)->text_len == 4 && length(h->fields[i]) == 2);
     else
-      assert(!child->text_len && !child->ascii_prefix && child->depth == 2);
+      assert(child->depth == 2);
   }
   release(f, &r[0]);
 }
@@ -972,10 +973,10 @@ static void array_depths(Context *ctx, Frame *f) {
         array_op(ctx, f, s, 18);
         assert(depth(r[0]) == 8);
       }
-      size_t before = r[0].owner->text_len, n = r[0].u.len - 1;
+      size_t before = buffer(r[0].owner)->text_len, n = r[0].u.len - 1;
       array_range(ctx, f, s, 0, n);
       assert(depth(r[0]) == (deeper ? n : n > 0) + 1);
-      size_t known = r[0].owner->text_len;
+      size_t known = buffer(r[0].owner)->text_len;
       visits += known < before ? n : n - before;
     }
     assert(visits < (size_t)N * 2000);
@@ -1239,7 +1240,7 @@ static void substring_probes(Frame *f) {
     Slot key = project(part, 0);
     assert(key.owner == src.owner && key.u.len == (i ? 7u : 2u));
     assert(!memcmp(key.ptr, i ? "雪🙂" : "AA", key.u.len));
-    assert(src.owner->ascii_prefix <= 5);
+    assert(buffer(src.owner)->ascii_prefix <= 5);
     assert(get_probed(f, &root, 0, key, 32, &probe, &got) == 1 && !got.word);
     assert(f->counts->alloc_count == before);
     assert(edit_probed(f, root, 1, key, number(i), 0, &probe, &out) == 1);
@@ -1411,7 +1412,7 @@ int main(void) {
   s->imm = 1;
   for (int i = 0; i < 4096; i++) {
     assert(!shiki_rt_value(&ctx, root, s, 20));
-    assert(r[2].owner == h && h->capacity >= r[2].u.len);
+    assert(r[2].owner == h && buffer(h)->capacity >= r[2].u.len);
     r[0] = take(&r[2]);
   }
   assert(length(r[0]) == 4101 && offset(r[0], 6) == 15);

@@ -1539,7 +1539,7 @@ fn main() effects { Console } { println(sum([1, 2, 3, 4, 5])) }
 }
 
 #[test]
-fn niche_option_discriminant_is_owner_presence_not_a_stored_tag() {
+fn niche_option_discriminant_uses_payload_kind() {
     let src = r#"
 fn pick(flag: Bool, s: String) -> Option[String] { if flag { Some(s) } else { None } }
 fn main() effects { Console } {
@@ -1564,15 +1564,16 @@ fn main() effects { Console } {
     };
     let on = clif(true);
     let off = clif(false);
-    // Op 33 stores the payload word unchanged. The discriminant comes
-    // directly from the owner pointer at Slot + 24 (ADR 0333).
+    // Op 33 preserves the payload word. Check the Slot load, excluding
+    // the unrelated Context.frame loads at the same offset (ADR 0433).
     assert!(on.contains("iconst.i32 33"), "niche constructor op missing");
-    let owner_load = |clif: &str| {
+    let inner_load = |clif: &str| {
+        let offset = format!("+{}", shiki_rt::layout::INNER);
         clif.lines()
-            .any(|l| l.contains("load.i64") && l.ends_with("+24"))
+            .any(|l| l.contains("load.i32 notrap aligned") && l.ends_with(&offset))
     };
-    assert!(owner_load(&on), "{on}");
-    assert!(!owner_load(&off), "{off}");
+    assert!(inner_load(&on), "{on}");
+    assert!(!inner_load(&off), "{off}");
     assert!(!on.contains("iconst.i32 -2"));
 }
 

@@ -110,7 +110,7 @@ fn identity() -> Option<&'static Sha256> {
     static ID: OnceLock<Option<Sha256>> = OnceLock::new();
     ID.get_or_init(|| {
         let mut h = Sha256::new();
-        field(&mut h, b"stage2-v1/SHKC-1/rt-3/host-1");
+        field(&mut h, b"stage2-v1/SHKC-1/rt-4/host-1");
         field(&mut h, env!("CARGO_PKG_VERSION").as_bytes());
         field(&mut h, env!("SHIKI_TARGET").as_bytes());
         // Include the producer even on a development build with an

@@ -234,7 +234,7 @@ static const char *host_record(Frame *f, const char *type, Slot *fields, size_t 
     memcpy(h->fields, fields, n * sizeof(Slot));
     h->len = n;
     h->depth = 1;
-    h->descriptor = type;
+    h->desc->name = type;
     *v = (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = n};
     return NULL;
 }
@@ -243,8 +243,7 @@ static const char *host_none(Slot *v) {
     return NULL;
 }
 static int host_kind(const Header *h) {
-    uintptr_t at = (uintptr_t)h->descriptor - (uintptr_t)handle_types;
-    return at < sizeof handle_types ? (int)(at / sizeof handle_types[0]) : -1;
+    return h->desc && h->desc->finalizer == FINAL_HOST ? (int)h->tag : -1;
 }
 
 static U host_lookup(uint64_t handle, Resource **out) {
@@ -281,7 +280,9 @@ static const char *host_open(Frame *f, int kind, int fd, Slot *v, Resource **out
     resources.free = r->next_free;
     *r = (Resource){.generation = r->generation, .live = 1, .kind = kind, .fd = fd};
     ++resources.opened;
-    h->descriptor = handle_types[kind];
+    h->desc->name = handle_types[kind];
+    h->desc->finalizer = FINAL_HOST;
+    h->tag = (U)(kind);
     h->depth = 1;
     h->fields[0] = (Slot){.kind = INTEGER,
         .word = (int64_t)((uint64_t)r->generation << 32 | index)};
@@ -806,12 +807,12 @@ static const char *csv_record(Frame *f, Resource *r, const unsigned char *p, siz
     *v = (Slot){.kind = NICHE_OPT, .inner = ARRAY, .owner = h, .ptr = h->fields};
     for (;;) {
         if (h->len == 65536) return "too many columns";
-        if (h->len == h->capacity) {
-            Slot *larger = realloc(h->fields, 2*h->capacity * sizeof(Slot));
+        if (h->len == buffer(h)->capacity) {
+            Slot *larger = realloc(h->fields, 2*buffer(h)->capacity * sizeof(Slot));
             if (!larger) return "allocation failed";
-            memset(larger + h->capacity, 0, h->capacity * sizeof(Slot));
+            memset(larger + buffer(h)->capacity, 0, buffer(h)->capacity * sizeof(Slot));
             v->ptr = h->fields = larger;
-            h->capacity *= 2;
+            buffer(h)->capacity *= 2;
         }
         const char *error = csv_cell(f, r, p, n, &at, delimiter, width, &h->fields[h->len]);
         if (error) return error;

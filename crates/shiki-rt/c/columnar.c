@@ -90,15 +90,15 @@ enum { DF_ALL = 1, DF_ANY, DF_MISSING, DF_FINITE, DF_PRESENT, DF_TAKE,
 enum { DF_SUM, DF_COUNT_OP, DF_MIN, DF_MAX, DF_MEAN };
 enum { DF_WORKERS = 4, DF_GRAIN = 65536 };
 
-static int df_array(Frame *f, Slot *out, size_t n, const char *desc) {
+static int df_array(Frame *f, Slot *out, size_t n, Storage desc) {
   int packed = desc == opt_int || desc == opt_float || desc == opt_bool;
   size_t extra = packed ? n / 64 + !!(n % 64) : 0;
   size_t width = !desc ? sizeof(Slot) : desc == bool_lanes ? 1 : 8;
   if (n > SIZE_MAX / width - extra) return 0;
   Header *h = allocate(f, n + extra, width);
   if (!h) return 0;
-  h->descriptor = desc;
-  h->capacity = n;
+  h->desc->storage = desc;
+  buffer(h)->capacity = n;
   h->depth = n && (packed || !desc) ? 2 : 1;
   if (!desc) h->len = n;
   *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
@@ -113,7 +113,7 @@ static int df_tuple(Frame *f, Slot *out, Slot *a, Slot *b, int aligned) {
   if (!h) return 0;
   h->len = n;
   h->depth = 1 + (depth(*a) > depth(*b) ? depth(*a) : depth(*b));
-  h->descriptor = "";
+  h->desc->name = "";
   h->fields[0] = take(a);
   h->fields[1] = take(b);
   if (n == 3) h->fields[2] = (Slot){.kind = BOOLEAN, .word = aligned};
@@ -136,21 +136,22 @@ static int df_error(Frame *f, Slot *out, const char *message) {
   return 1;
 }
 
-static const char *df_desc(U lane) {
+static Storage df_desc(U lane) {
   return lane == DF_INT ? opt_int : lane == DF_FLOAT ? opt_float :
-         lane == DF_BOOL ? opt_bool : NULL;
+         lane == DF_BOOL ? opt_bool : SLOT_STORAGE;
 }
 
 static int df_present(Slot v, size_t i) {
   if (nullable_words(v)) return valid_word(v, i);
-  if (text_selection(v)) return array_item(v, i).owner != NULL;
-  const Slot *x = (const Slot *)v.ptr + i;
-  return text_options(v) || (x->kind == NICHE_OPT ? x->owner != NULL : x->word != 0);
+  if (text_selection(v)) return array_item(v, i).inner != 0;
+  Slot item = array_item(v, i);
+  const Slot *x = &item;
+  return text_options(v) || (x->kind == NICHE_OPT ? x->inner != 0 : x->word != 0);
 }
 
 static int64_t df_word(Slot v, size_t i) {
   if (nullable_words(v)) return ((const int64_t *)v.ptr)[i];
-  return project(((const Slot *)v.ptr)[i], 0).word;
+  return project(array_item(v, i), 0).word;
 }
 
 static void df_put(Slot out, size_t j, int64_t word) {
@@ -159,7 +160,7 @@ static void df_put(Slot out, size_t j, int64_t word) {
 }
 
 static int64_t df_index(Slot ids, size_t i) {
-  return ids.owner->descriptor == int_lanes ? ((const int64_t *)ids.ptr)[i]
+  return storage(ids.owner) == int_lanes ? ((const int64_t *)ids.ptr)[i]
                                            : array_item(ids, i).word;
 }
 
@@ -183,7 +184,8 @@ static int df_wrap_text(Frame *f, Slot *out, Slot a) {
   h->fields[0] = retain(f, a);
   h->len = 1;
   h->depth = a.u.len ? 2 : 1;
-  h->descriptor = opt_text;
+  h->desc->storage = opt_text;
+  h->desc->stride = (uint16_t)lane_width(a);
   *out = (Slot){.kind = ARRAY, .owner = h, .ptr = a.ptr, .u.len = a.u.len};
   return 1;
 }
@@ -200,8 +202,8 @@ static int df_select_text(Frame *f, Slot *out, Slot a, Slot ids, int outer) {
   h->fields[0] = retain(f, a);
   h->fields[1] = retain(f, ids);
   h->len = h->depth = 2;
-  h->stride = sizeof(int64_t);
-  h->descriptor = selected_text;
+  h->desc->stride = sizeof(int64_t);
+  h->desc->storage = selected_text;
   *out = (Slot){.kind = ARRAY, .owner = h, .ptr = ids.ptr, .u.len = ids.u.len};
   return 1;
 }
@@ -231,19 +233,20 @@ typedef struct {
 
 // Hash/compare only present keys. Required strings and niche options
 // have the same text pointer and length. Selection views use row offsets.
-static const Slot *df_key(Slot a, size_t i) {
+static Slot df_key(Slot a, size_t i) {
   if (text_selection(a)) {
     i = (size_t)((const int64_t *)a.ptr)[i];
     a = a.owner->fields[0];
   }
-  return (const Slot *)a.ptr + i;
+  return array_item(a, i);
 }
 
 static uint64_t df_hash(Slot a, size_t i, U lane, int *exact) {
   uint64_t h;
   *exact = 1;
   if (lane == DF_TEXT) {
-    const Slot *v = df_key(a, i);
+    Slot key = df_key(a, i);
+    const Slot *v = &key;
     const unsigned char *s = v->ptr;
     if (v->u.len <= 7) {
       // Encode all bytes including embedded zeroes, with a leading 1 to
@@ -267,8 +270,8 @@ static uint64_t df_hash(Slot a, size_t i, U lane, int *exact) {
 }
 
 static int df_equal_text(Slot a, size_t i, Slot b, size_t j) {
-  const Slot *x = df_key(a, i), *y = df_key(b, j);
-  return x->u.len == y->u.len && !memcmp(x->ptr, y->ptr, x->u.len);
+  Slot x = df_key(a, i), y = df_key(b, j);
+  return x.u.len == y.u.len && !memcmp(x.ptr, y.ptr, x.u.len);
 }
 
 static int df_grow(DfMap *m) {
@@ -600,8 +603,8 @@ static int df_kernel(Frame *f, Slot *out, U op, U lane, Slot a, Slot b, Slot c, 
   case DF_PRESENT: {
     for (size_t i = 0; i < n; ++i)
       if (!df_present(a, i)) { *out = (Slot){.kind = NICHE_OPT}; return 1; }
-    const char *desc = lane == DF_INT ? int_lanes : lane == DF_BOOL ? bool_lanes :
-                       lane == DF_FLOAT ? wide_lanes : NULL;
+    Storage desc = lane == DF_INT ? int_lanes : lane == DF_BOOL ? bool_lanes :
+                       lane == DF_FLOAT ? wide_lanes : SLOT_STORAGE;
     if (!df_array(f, out, n, desc)) return 0;
     out->owner->depth = 1;
     for (size_t i = 0; i < n; ++i) {
@@ -617,7 +620,7 @@ static int df_kernel(Frame *f, Slot *out, U op, U lane, Slot a, Slot b, Slot c, 
   case DF_TAKE:
   case DF_OUTER:
     if (lane == DF_TEXT && b.u.len >= 4096 && b.u.len >= n / 4 &&
-        b.owner->descriptor == int_lanes && !text_selection(a))
+        storage(b.owner) == int_lanes && !text_selection(a))
       return df_select_text(f, out, a, b, op == DF_OUTER);
     if (!df_array(f, out, b.u.len, df_desc(lane))) return 0;
     for (size_t i = 0; i < b.u.len; ++i) {
