@@ -477,7 +477,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 336,
-      "binary_bytes": 596448
+      "binary_bytes": 617000
      }
     },
     "native/baseline/arrays": {
@@ -498,7 +498,7 @@
       "copy_bytes": 8192,
       "cow_bytes": 8192,
       "frame_init_bytes": 288,
-      "binary_bytes": 596424
+      "binary_bytes": 616976
      }
     },
     "native/baseline/parallel": {
@@ -509,7 +509,7 @@
       "reload_count": 2048,
       "core_functions": 3,
       "cow_bytes": 0,
-      "binary_bytes": 638648
+      "binary_bytes": 630432
      }
     },
     "native/baseline/slots": {
@@ -530,7 +530,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 240,
-      "binary_bytes": 604640
+      "binary_bytes": 617000
      }
     },
     "native/direct_calls/options": {
@@ -551,7 +551,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 240,
-      "binary_bytes": 608816
+      "binary_bytes": 621176
      }
     },
     "native/direct_calls/presence": {
@@ -572,7 +572,7 @@
       "copy_bytes": 9,
       "cow_bytes": 6,
       "frame_init_bytes": 384,
-      "binary_bytes": 604680
+      "binary_bytes": 625240
      }
     },
     "native/direct_calls/scalars": {
@@ -593,7 +593,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 144,
-      "binary_bytes": 596448
+      "binary_bytes": 617000
      }
     },
     "native/fixed_adt/trees": {
@@ -614,7 +614,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 9437424,
-      "binary_bytes": 604720
+      "binary_bytes": 617080
      }
     },
     "native/reuse/ast": {
@@ -635,7 +635,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 75280992,
-      "binary_bytes": 608816
+      "binary_bytes": 629368
      }
     },
     "native/reuse/red_black": {
@@ -656,7 +656,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 349464576,
-      "binary_bytes": 621136
+      "binary_bytes": 637592
      }
     },
     "native/reuse/tree_shared": {
@@ -677,7 +677,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 314611392,
-      "binary_bytes": 604720
+      "binary_bytes": 617080
      }
     },
     "native/reuse/tree_unique": {
@@ -698,7 +698,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 314611392,
-      "binary_bytes": 604720
+      "binary_bytes": 617080
      }
     },
     "native/sroa/adt": {
@@ -719,7 +719,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 96,
-      "binary_bytes": 596448
+      "binary_bytes": 612904
      }
     },
     "native/sroa/codec": {
@@ -740,7 +740,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 96,
-      "binary_bytes": 596448
+      "binary_bytes": 612904
      }
     },
     "native/value_adt": {
@@ -761,7 +761,7 @@
       "copy_bytes": 8897408,
       "cow_bytes": 2723904,
       "frame_init_bytes": 384,
-      "binary_bytes": 653976
+      "binary_bytes": 662232
      }
     },
     "native/value_text": {
@@ -782,7 +782,7 @@
       "copy_bytes": 77819,
       "cow_bytes": 47,
       "frame_init_bytes": 8276448,
-      "binary_bytes": 679080
+      "binary_bytes": 687344
      }
     },
     "regression/containers": {
@@ -803,7 +803,7 @@
       "copy_bytes": 61208,
       "cow_bytes": 20000,
       "frame_init_bytes": 13865664,
-      "binary_bytes": 691800
+      "binary_bytes": 708256
      }
     },
     "regression/iterators": {
@@ -824,7 +824,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 38401632,
-      "binary_bytes": 633592
+      "binary_bytes": 650048
      }
     },
     "regression/json": {
@@ -845,7 +845,7 @@
       "copy_bytes": 892063,
       "cow_bytes": 28001,
       "frame_init_bytes": 25715136,
-      "binary_bytes": 1141608
+      "binary_bytes": 1153784
      }
     },
     "regression/text": {
@@ -866,7 +866,7 @@
       "copy_bytes": 53834,
       "cow_bytes": 3,
       "frame_init_bytes": 4395648,
-      "binary_bytes": 616968
+      "binary_bytes": 629336
      }
     },
     "simd/dot_scalar": {
@@ -887,7 +887,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 288240,
-      "binary_bytes": 604680
+      "binary_bytes": 625240
      }
     }
    },

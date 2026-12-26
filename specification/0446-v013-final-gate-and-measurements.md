@@ -56,13 +56,20 @@ manifest's `host_abi` 1 names the separate compiler bridge described in
 [ADR 0349](0349-host-provider-abi-v2.md).
 
 The [Linux budgets](../benchmarks/regression/budgets.json) now track
-six changed cases. All 21 previous binary byte ceilings remain, including
-the GCC 13 margin. Windows and the shared tolerances are unchanged.
+six cases with changed counters. All 21 Linux `binary_bytes` budgets
+start from the `shiki-native-check` artifact of PR #815, measured on
+GitHub Actions `ubuntu-latest` with `cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0`
+and glibc 2.43. Its linked ELF files are about 32–41 KB larger than local
+Wave 1 builds with the same C compiler and glibc. Each budget adds the
+size change from Wave 1 to Wave 2 measured locally, plus 4 KiB. JSON
+shrank by 3,912 bytes, so it keeps the CI size without a margin. The
+Wave 2 sizes on `ubuntu-latest` are not measured yet. Windows and the
+shared tolerances are unchanged.
 The first check found one overrun. JSON frame initialization grew from
 25,139,136 to 25,715,136 bytes (+2.29%) while frames fell from 107,344
 to 105,344. This accepts higher initialization volume per frame. The new
 check passed 21/21 outputs, 42/42 Core routes, zero fallbacks and both
-diagnostics. The JSON report gives every changed metric as `[old, new]`.
+diagnostics. The JSON report gives every changed counter as `[old, new]`.
 
 | Case | Allocations, old → new | Retains, old → new | Releases, old → new |
 | --- | ---: | ---: | ---: |
@@ -148,6 +155,31 @@ at least 14.11× here. Across all 50 the lower bound is 14.98×, compared
 with 17.45× in #801. A lower bound alone cannot establish an improvement.
 TextRaytracer took longer despite a smaller ratio. Nbody improved on
 both measures.
+
+Ratios widened on GameOfLife (72.13× → 112.52×), Maze::AStar
+(10.10× → 15.40×) and Graph::AStar (52.13× → 62.00×). A supplementary
+comparison ran the Wave 1 base `635a6dcd` and final builds together on
+the same host at the 2.50 GHz cap, then swapped cores. Up to eight
+processes ran at once, each on its own two cores.
+
+| Task | Runs per build | Wave 1 s | Final s | Change |
+| --- | ---: | ---: | ---: | ---: |
+| GameOfLife | 2 | 87.07 | 81.50 | −6.4% |
+| Maze::AStar | 2 | 67.60 | 68.53 | +1.4% |
+| Graph::AStar | 3 | 208.70 | 225.69 | +8.1% |
+
+These are mean internal times. Wave 2 does not explain the wider ratios
+on GameOfLife and Maze::AStar. They are consistent with different
+measurement conditions, including the frequency cap. #801 measured an
+earlier revision, so this does not isolate the frequency effect.
+Graph::AStar is a Wave 2 regression. Every final run was slower than
+every Wave 1 run. Its cause is not identified yet.
+
+The same comparison ran three serial samples of external programs after
+one warmup. SciMark rose from 322.76 to 375.70 MFLOPS and LU from 69.80
+to 275.93. Database time fell from 1,712.9 to 1,215.6 ms and 1BRC with
+1,000,000 rows from 1,370.1 to 1,276.7 ms. SparseMatMult fell from
+321.43 to 301.10 MFLOPS.
 
 ### Wasm
 

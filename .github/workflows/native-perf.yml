@@ -32,6 +32,8 @@ jobs:
       - name: Build both compilers
         env:
           BASELINE: ${{ inputs.baseline || 'HEAD~20' }}
+          # ADR 0446. A waiver applies only to the reviewed commit.
+          SHIKI_CORE_GROWTH_REVIEWED: ${{ vars.SHIKI_CORE_REVIEWED_SHA == github.sha && '1' || '0' }}
         run: |
           git worktree add ../baseline "$(git rev-parse --verify "$BASELINE^{commit}")"
           for tree in . ../baseline; do

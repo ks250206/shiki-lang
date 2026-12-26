@@ -458,6 +458,29 @@ class WorkflowStructureTests(unittest.TestCase):
             any("bench_stage2_native.py" in step.get("run", "") for step in self.jobs["native-baseline"]["steps"])
         )
 
+    def test_core_growth_review_is_wired_into_every_bootstrap_workflow(self):
+        # ADR 0446. CI, release and scheduled timing accept the same reviewed commit.
+        found = {}
+        for path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+            for name, job in _load_yaml(path)["jobs"].items():
+                for step in job.get("steps", []):
+                    if "selfhost_bootstrap.py --release" not in step.get("run", ""):
+                        continue
+                    found.setdefault(path.name, []).append(name)
+                    self.assertEqual(
+                        step.get("env", {}).get("SHIKI_CORE_GROWTH_REVIEWED"),
+                        "${{ vars.SHIKI_CORE_REVIEWED_SHA == github.sha && '1' || '0' }}",
+                        f"{path.name}: {name}",
+                    )
+        self.assertEqual(
+            found,
+            {
+                "ci.yml": ["selfhost-bootstrap"],
+                "native-perf.yml": ["measure"],
+                "release.yml": ["selfhost-bootstrap"],
+            },
+        )
+
     def test_nextest_archive_build_once_and_zero_compile_shards(self):
         build_runs = "\n".join(s.get("run", "") for s in self.jobs["linux-test-build"]["steps"])
         self.assertIn("nextest archive", build_runs)
