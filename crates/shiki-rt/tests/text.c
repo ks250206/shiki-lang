@@ -344,9 +344,9 @@ static void *concurrent(void *arg) {
 }
 // ADR 0420. These live in read-only storage, including the prefix and
 // rank-cache fields. Both static and dynamic parents may own static children.
-static const struct { Header h; char text[521]; } literal = {
-  {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL, .capacity = 520, .text_len = 520,
-   .stride = 1, .ascii_prefix = 1}, "a雪"
+static const struct { Header h; char text[521]; size_t marks[3]; } literal = {
+  {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL, .capacity = sizeof literal - sizeof(Header), .text_len = 520,
+   .stride = 1, .ascii_prefix = 1}, "a雪", {0, 254, 510}
 };
 static const struct { Header h; char name[5]; } leaf = {
   {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL, .depth = 1, .stride = sizeof(Slot)}, "Leaf"
@@ -383,6 +383,24 @@ static void transition(Frame *f) {
     {.kind = VARIANT, .owner = (Header *)&leaf.h, .ptr = leaf.name},
     bytes_text(f, "before", 6), {0}
   };
+  // The first ABI v3 literal format ended after the NUL.
+  static const struct { Header h; char text[521]; } old = {
+    {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL, .capacity = 520, .text_len = 520,
+     .stride = 1, .ascii_prefix = 1}, "a雪"
+  };
+  Slot unindexed = {.kind = TEXT, .owner = (Header *)&old.h, .ptr = old.text, .u.len = 520};
+  assert(length(unindexed) == 518 && offset(unindexed, 517) == 519);
+  // The remaining NULs are scalars too. Every offset query must scan
+  // at most one block, even near the end of the read-only allocation.
+  for (size_t i = 0; i < 518; ++i) {
+    scanned = 0;
+    assert(offset(shared[0], i) == (i < 2 ? i : i + 2));
+    assert(scanned <= TEXT_BLOCK);
+  }
+  Slot view;
+  assert(text_part(f, shared[0], 259, 520, &view));
+  assert(view.owner == shared[0].owner && length(view) == 261 && offset(view, 258) == 258);
+  release(f, &view);
   Slot copy = retain(f, shared[2]);
   assert(!sole(&copy));
   release(f, &copy);

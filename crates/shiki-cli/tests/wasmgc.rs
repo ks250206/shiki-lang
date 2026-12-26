@@ -1890,3 +1890,30 @@ fn persistent_tree_keys_and_mapped_depth() {
     compare_default(include_str!("wasmgc/tree_keys.shiki"), "");
     compare_default(include_str!("wasmgc/tree_map_values.shiki"), "SHK-R005");
 }
+
+#[test]
+fn guest_nan_in_numeric_wasmgc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("numeric.shiki");
+    // An F32 forces numeric_wasmgc through the Shiki source emitter.
+    fs::write(
+        &path,
+        r#"
+fn main() effects { Console } {
+  let x = 1.0f32
+  let n = -(0.0 / 0.0)
+  println((n + x.to_f64()).to_bits())
+  println(n.sqrt().to_bits())
+}
+"#,
+    )
+    .unwrap();
+    let out = invoke(
+        &path,
+        "run",
+        "wasm-gc",
+        &["--frontend", "stage0", "--pipeline", "core"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"9221120237041090560\n9221120237041090560\n");
+}

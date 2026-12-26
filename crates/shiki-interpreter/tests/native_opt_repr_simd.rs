@@ -1697,3 +1697,23 @@ fn main() effects { Console } {
 "#;
     assert_differential_all_configs(cow);
 }
+
+#[test]
+fn static_text_ranks_across_split_utf8_scalars() {
+    // Exact threshold, a scalar crossing byte 256, and several blocks.
+    let src = format!(
+        r#"
+fn main() effects {{ Console }} {{
+    println("{}雪".len())
+    println("{}雪".len())
+    println("{}".len())
+}}
+"#,
+        "a".repeat(253),
+        "a".repeat(254),
+        "雪🙂".repeat(1000)
+    );
+    for (_, c) in assert_differential_all_configs(&src) {
+        assert_eq!((c.alloc_count, c.retain_count, c.release_count), (0, 0, 0));
+    }
+}

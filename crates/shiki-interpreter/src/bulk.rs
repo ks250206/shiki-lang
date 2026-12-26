@@ -216,7 +216,7 @@ pub fn stencil2d<A: Floats + ?Sized, W: Floats + ?Sized, T>(
 }
 
 #[inline(always)]
-fn canon_nan(x: f64) -> f64 {
+pub(crate) fn canon_nan(x: f64) -> f64 {
     if x.is_nan() {
         f64::from_bits(0x7ff8_0000_0000_0000)
     } else {

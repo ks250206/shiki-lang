@@ -165,3 +165,40 @@ fn main() effects { Console } {
 "#;
     assert_eq!(run(src).unwrap(), "1.5\n[1.5, 2e10]\n8\n");
 }
+
+#[test]
+fn quantity_nan_observes_arithmetic_but_preserves_the_input_sign() {
+    let src = r#"
+fn main() effects { Console } {
+  let n = -(0.0 / 0.0)
+  let a = Quantity[F64, SquareMeter](n)
+  let b = Quantity[F64, SquareMeter](1.0)
+  println(a.value().to_bits())
+  println((-a).value().to_bits())
+  println(a.sqrt().value().to_bits())
+  println((a + b).value().to_bits())
+  println((a - b).value().to_bits())
+  println((a * b).value().to_bits())
+  println((a / b).value().to_bits())
+  println((a * 2.0).value().to_bits())
+  println((2.0 * a).value().to_bits())
+  println((a / 2.0).value().to_bits())
+  println((2.0 / a).value().to_bits())
+}
+"#;
+    assert_eq!(
+        run(src).unwrap(),
+        format!(
+            "18444492273895866368\n{}",
+            "9221120237041090560\n".repeat(10)
+        )
+    );
+
+    // The direct Rust subset does not include U64. Check that the same
+    // expressions use the scalar guard before being printed as F64.
+    let direct = src.replace(".to_bits()", "");
+    let program = load(&direct, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+    let (code, _) = check(&program).unwrap().lower_native().unwrap();
+    // The initial division, the square root and eight binary operations.
+    assert_eq!(code.matches("bulk::canon_nan(").count(), 10);
+}

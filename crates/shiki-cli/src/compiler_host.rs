@@ -2212,7 +2212,7 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
             command.arg("--").args(argv);
         }
         "wasm-gc" | "wasm" | "wasip2" => {
-            let bytes = wasm_nan::normalize(decode_hex(data)?)?;
+            let bytes = decode_guest(data)?;
             let ((args, env), network) =
                 wasi_policy::snapshot(policy, *target == "wasip2").map_err(io::Error::other)?;
             let services = wasip2::Services::inspect(&bytes)?;
@@ -2528,6 +2528,12 @@ pub(crate) fn js_runtime() -> String {
         "backend/javascript/fmath.mjs"
     )));
     s
+}
+
+/// Normalize guest arithmetic before renumbering sites or linking adapters.
+/// Other hex payloads (including host code) are not guest modules.
+pub fn decode_guest(data: &str) -> io::Result<Vec<u8>> {
+    wasm_nan::normalize(decode_hex(data)?)
 }
 
 pub fn decode_hex(data: &str) -> io::Result<Vec<u8>> {

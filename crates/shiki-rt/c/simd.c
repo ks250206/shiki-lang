@@ -179,7 +179,10 @@ static U simd_f64(Context *ctx, Frame *f, const Site *s, U op) {
     case SIMD_MAX: for (i = 0; i < k; ++i) p[i] = isnan(x[i]) || y[i] > x[i] ? y[i] : x[i]; break;
     case SIMD_NEG: for (i = 0; i < k; ++i) p[i] = -x[i]; break;
     case SIMD_ABS: for (i = 0; i < k; ++i) p[i] = fabs(x[i]); break;
-    case SIMD_SQRT: dense_sqrt(p, x, k); break;
+    case SIMD_SQRT:
+      dense_sqrt(p, x, k);
+      for (i = 0; i < k; ++i) p[i] = simd_canonical(p[i]);
+      break;
     case SIMD_EQ: for (i = 0; i < k; ++i) m[i] = x[i] == y[i]; break;
     case SIMD_NE: for (i = 0; i < k; ++i) m[i] = x[i] != y[i]; break;
     case SIMD_LT: for (i = 0; i < k; ++i) m[i] = x[i] < y[i]; break;

@@ -674,7 +674,7 @@ pub fn numeric_wasmgc(sources: &[(String, String)], keys: &[String]) -> Fallible
     command.args(["--package", "--gc"]);
     let snapshot = numeric_snapshot(sources, keys, Some(false))?;
     let hex = emit_package(command, &snapshot, sources)?;
-    let bytes = shiki_compiler::compiler_host::decode_hex(&hex).map_err(io)?;
+    let bytes = shiki_compiler::compiler_host::decode_guest(&hex).map_err(io)?;
     wasmgc::renumber_sites(&bytes, |file| source_file(&snapshot, sources, file))
 }
 

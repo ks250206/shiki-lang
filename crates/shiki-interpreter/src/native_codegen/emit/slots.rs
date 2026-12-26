@@ -1063,11 +1063,32 @@ fn literal_header(text: bool, imm: i64, bytes: &[u8], token: bool) -> Vec<u8> {
     data.extend(layout.to_ne_bytes());
     // len (children), capacity, text_len, descriptor, pending, fields,
     // stride and ascii_prefix. Payload addresses are relative to the Header.
+    const TEXT_BLOCK: usize = 256;
+    let indexed = bytes.len() > TEXT_BLOCK && prefix < len;
+    let nul_and_padding = 8 - bytes.len() % 8;
+    // Older v3 objects have capacity == text_len and no trailing index.
+    let capacity = if indexed {
+        len + nul_and_padding as u64 + 8 * (1 + len / TEXT_BLOCK as u64)
+    } else {
+        len
+    };
     let stride = if text { 1 } else { 48 };
-    for word in [0, len, len, 0, 0, 0, stride, prefix] {
+    for word in [0, capacity, len, 0, 0, 0, stride, prefix] {
         data.extend(word.to_ne_bytes());
     }
     data.extend(bytes);
+    // utf8.c uses a read-only rank directory after the NUL for long,
+    // non-ASCII literals. Align relative to the payload, not the Site prefix.
+    if indexed {
+        data.resize(data.len() + nul_and_padding, 0);
+        let mut rank = 0u64;
+        data.extend(rank.to_ne_bytes());
+        for block in bytes.as_chunks::<TEXT_BLOCK>().0 {
+            // Count starts even if the last scalar crosses a block boundary.
+            rank += block.iter().filter(|&&b| b & 0xc0 != 0x80).count() as u64;
+            data.extend(rank.to_ne_bytes());
+        }
+    }
     data
 }
 
