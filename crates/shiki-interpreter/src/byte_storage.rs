@@ -133,6 +133,7 @@ pub(crate) fn run(op: &str, args: &[V], span: Span) -> Fallible<V> {
             };
             dense(s.as_bytes().to_vec())
         }
+        "dense.valid_utf8" => V::Lit(L::Bool(std::str::from_utf8(data(0)?.bytes()).is_ok())),
         "dense.text" => V::Lit(L::String(
             std::str::from_utf8(data(0)?.bytes())
                 .map_err(|_| bad())?
@@ -194,5 +195,68 @@ mod tests {
         run("dense.push", &[buf.clone(), int(4096), int(43)], span).unwrap();
         assert_ne!(pointer, storage.lock().unwrap().as_ptr());
         assert_eq!(packed(&view).bytes(), &[42; 4096]);
+    }
+
+    #[test]
+    fn valid_utf8_rfc3629_edge_cases() {
+        let span = Span::default();
+        let check = |bytes: &[u8], expected: bool| {
+            let v = dense(bytes.to_vec());
+            let out = run("dense.valid_utf8", &[v], span).unwrap();
+            let V::Lit(L::Bool(got)) = out else {
+                panic!("expected Bool");
+            };
+            assert_eq!(got, expected, "bytes={bytes:02x?}");
+        };
+        // Valid: empty, ASCII, embedded NUL, BOM, 2/3/4-byte boundary scalars.
+        check(b"", true);
+        check(b"hello world 0123456789", true);
+        check(b"\0A\0B\0", true);
+        check(&[0xef, 0xbb, 0xbf, b'A'], true);
+        check(&[0xc2, 0x80], true);
+        check(&[0xdf, 0xbf], true);
+        check(&[0xe0, 0xa0, 0x80], true);
+        check(&[0xed, 0x9f, 0xbf], true);
+        check(&[0xee, 0x80, 0x80], true);
+        check(&[0xef, 0xbf, 0xbf], true);
+        check(&[0xf0, 0x90, 0x80, 0x80], true);
+        check(&[0xf4, 0x8f, 0xbf, 0xbf], true);
+        // Invalid: lone continuation, invalid starts, overlongs, surrogates, > U+10FFFF, truncated.
+        for bad in [
+            &[0x80][..],
+            &[0xbf],
+            &[0xc0],
+            &[0xc1],
+            &[0xc0, 0xaf],
+            &[0xc1, 0xbf],
+            &[0xe0, 0x80, 0xaf],
+            &[0xe0, 0x9f, 0xbf],
+            &[0xf0, 0x80, 0x80, 0xaf],
+            &[0xf0, 0x8f, 0xbf, 0xbf],
+            &[0xed, 0xa0, 0x80],
+            &[0xed, 0xbf, 0xbf],
+            &[0xf4, 0x90, 0x80, 0x80],
+            &[0xc2],
+            &[0xe2, 0x82],
+            &[0xf0, 0x9f, 0x98],
+            &[0xf5, 0x80, 0x80, 0x80],
+            &[0xff],
+        ] {
+            check(bad, false);
+        }
+        // Sliced Dense view with invalid bytes outside the slice.
+        let wrapped = dense(vec![
+            0xff, 0xc2, 0xa2, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80, 0x80,
+        ]);
+        let valid_slice = run("dense.slice", &[wrapped.clone(), int(1), int(10)], span).unwrap();
+        assert!(matches!(
+            run("dense.valid_utf8", &[valid_slice], span).unwrap(),
+            V::Lit(L::Bool(true))
+        ));
+        let split_slice = run("dense.slice", &[wrapped, int(1), int(9)], span).unwrap();
+        assert!(matches!(
+            run("dense.valid_utf8", &[split_slice], span).unwrap(),
+            V::Lit(L::Bool(false))
+        ));
     }
 }

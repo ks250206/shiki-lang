@@ -1177,6 +1177,33 @@ fn dense_op(start: Body, name: String, xs: Array[Int], result: ir.Ty) -> Body {
       locals = [(1, nullable(out))]
       let len = flat([raw_get(2), raw_get(1), I64_SUB, I32_WRAP])
       code = flat([len, array_new_default(t), ltee(3), i32c(0), raw_get(0), raw_get(1), I32_WRAP, len, array_copy(t), raw_get(3), AS_NON_NULL])
+    } else if name == "dense.valid_utf8" {
+      locals = [(4, Val.I32)]
+      code = flat([
+        raw_get(0), ARRAY_LEN, lset(2), BLOCK, LOOP,
+        raw_get(1), raw_get(2), I32_GE_U, br_if(1),
+        raw_get(0), raw_get(1), array_get_u(t), lset(3),
+        raw_get(1), i32c(1), I32_ADD, lset(1),
+        raw_get(3), i32c(128), I32_LT_U, br_if(0),
+        raw_get(3), i32c(194), I32_LT_U, raw_get(3), i32c(244), I32_GT_U, I32_OR, raw_get(1), raw_get(2), I32_GE_U, I32_OR, IF, i32c(0), RETURN, END,
+        raw_get(0), raw_get(1), array_get_u(t), lset(4),
+        raw_get(1), i32c(1), I32_ADD, lset(1),
+        raw_get(4), i32c(192), I32_AND, i32c(128), I32_NE, IF, i32c(0), RETURN, END,
+        raw_get(3), i32c(224), I32_LT_U, br_if(0),
+        raw_get(3), i32c(224), I32_EQ, raw_get(4), i32c(160), I32_LT_U, I32_AND,
+        raw_get(3), i32c(237), I32_EQ, raw_get(4), i32c(160), I32_GE_U, I32_AND, I32_OR,
+        raw_get(3), i32c(240), I32_EQ, raw_get(4), i32c(144), I32_LT_U, I32_AND,
+        raw_get(3), i32c(244), I32_EQ, raw_get(4), i32c(144), I32_GE_U, I32_AND, I32_OR, I32_OR,
+        IF, i32c(0), RETURN, END,
+        raw_get(1), raw_get(2), I32_GE_U, IF, i32c(0), RETURN, END,
+        raw_get(0), raw_get(1), array_get_u(t), i32c(192), I32_AND, i32c(128), I32_NE, IF, i32c(0), RETURN, END,
+        raw_get(1), i32c(1), I32_ADD, lset(1),
+        raw_get(3), i32c(240), I32_LT_U, br_if(0),
+        raw_get(1), raw_get(2), I32_GE_U, IF, i32c(0), RETURN, END,
+        raw_get(0), raw_get(1), array_get_u(t), i32c(192), I32_AND, i32c(128), I32_NE, IF, i32c(0), RETURN, END,
+        raw_get(1), i32c(1), I32_ADD, lset(1),
+        br(0), END, END, i32c(1),
+      ])
     } else if name == "dense.text" || name == "dense.utf8" {
       let dst = index_of(b.t, result)
       locals = [(1, nullable(out))]

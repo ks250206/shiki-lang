@@ -562,6 +562,7 @@ pub fn intrinsics() -> Array[(String, Array[String], String, Bool)] {
     ("dense.push", ["Octets", "Int", "Int"], "Octets", true),
     ("dense.extend", ["Octets", "Int", "Octets"], "Octets", true),
     ("dense.utf8", ["String"], "Octets", true),
+    ("dense.valid_utf8", ["Octets"], "Bool", true),
     ("dense.text", ["Octets"], "String", true),
     ("dense.array", ["Octets"], "Bytes", true),
     ("dense.pack", ["Bytes"], "Octets", true),

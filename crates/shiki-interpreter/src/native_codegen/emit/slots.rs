@@ -729,6 +729,7 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::DensePush, _) => 114,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DenseExtend, _) => 115,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DenseUtf8, _) => 116,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::DenseValidUtf8, _) => 108,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DenseText, _) => 117,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DenseArray, _) => 118,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DensePack, _) => 119,

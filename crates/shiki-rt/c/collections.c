@@ -1000,6 +1000,11 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->u.len = total;
     return 0;
   }
+  case 108:
+    *out = zero;
+    out->kind = BOOLEAN;
+    out->word = valid_utf8((const unsigned char *)a.ptr, a.u.len);
+    return 0;
   case 117:
     if (!text_part(f, a, 0, a.u.len, out)) goto oom;
     out->kind = TEXT;

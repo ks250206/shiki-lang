@@ -137,6 +137,7 @@ fn intrinsic(name: String) -> String {
     "dense.push" => "DensePush",
     "dense.extend" => "DenseExtend",
     "dense.utf8" => "DenseUtf8",
+    "dense.valid_utf8" => "DenseValidUtf8",
     "dense.text" => "DenseText",
     "dense.array" => "DenseArray",
     "dense.pack" => "DensePack",
