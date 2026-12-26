@@ -215,7 +215,27 @@ pub async fn core_bench(checked: infer.Checked, files: Array[(String, String)], 
   Ok(())
 }
 
-pub async fn native_bench(checked: infer.Checked, files: Array[(String, String)], pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, has_tests: Bool, trace_files: Array[(String, String)], entry: String, entries: Map[String, String], codecs: Bool) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
+// A non-Native preflight may delegate before type checking or reuse a
+// cached graph. Match actual attribute tokens, including in imported files.
+pub fn reject_budgets(files: Array[(String, String)], entry: String, json: Bool) -> Result[Unit, String] {
+  for (file, (_, source)) in files.iter().enumerate() {
+    if !source.contains("budget") { continue }
+    let input = lexer.lex(source)
+    let mut attribute = false
+    for t in input.tokens {
+      if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline { continue }
+      let word = lexer.text(input.source, t)
+      if attribute && word == "budget" {
+        let at = resolve.Loc { file, start: t.start, end: t.end }
+        return Err(sourcemap.diagnostic(resolve.problem("SHK-B001", at, "@budget requires --target native"), files, entry, json))
+      }
+      attribute = word == "@"
+    }
+  }
+  Ok(())
+}
+
+pub async fn native_bench(checked: infer.Checked, files: Array[(String, String)], pattern: Option[String], json: Bool, iterations: Int, warmup: Int, baseline: Map[String, F64], primary: String, has_tests: Bool, trace_files: Array[(String, String)], entry: String, entries: Map[String, String], codecs: Bool, check_budget: Bool) -> Result[Bool, String] effects { Async, Clock, Process, FileSystem, Environment, Console, Unsafe } {
   let p = match if codecs { lower.codec_package(checked, trace_files, entries) } else { hir.package(checked, false) } {
     Ok(value) => value,
     Err(d) => {
@@ -240,6 +260,7 @@ pub async fn native_bench(checked: infer.Checked, files: Array[(String, String)]
     let _ = await Fs.remove_temp(dir)
   }
   let exe = dir + "/case.exe"
+  let mut passed = true
   let mut rows: Array[String] = []
   let strip_primary = primary != "" && !has_tests
   for home in hir.module_order(checked.g, strip_primary) {
@@ -253,7 +274,21 @@ pub async fn native_bench(checked: infer.Checked, files: Array[(String, String)]
         if await link.build_or_handoff(request, ["link", exe, "cc", "host", dir + "/link", "bench", ""], rows.is_empty())? {
           return Ok(true)
         }
-        rows = rows.push(await bench.measure(exe, name, json, iterations, warmup, baseline.get("native:" + name))?)
+        let mut limits: Array[ast.Name] = []
+        let mut at = resolve.Loc { file: m.file, start: id.span.start, end: id.span.end }
+        for attr in f.attributes {
+          if check_budget && attr.name.text == "budget" {
+            limits = attr.arguments
+            at = resolve.Loc { file: m.file, start: attr.span.start, end: attr.span.end }
+          }
+        }
+        let (row, ok) = match await bench.measure(exe, name, json, iterations, warmup, baseline.get("native:" + name), limits) {
+          Ok(result) => result,
+          Err(msg) if msg.starts_with("@budget") => return Err(sourcemap.diagnostic(resolve.problem("SHK-B001", at, name + ": " + msg), files, entry, json)),
+          Err(msg) => return Err(msg),
+        }
+        rows = rows.push(row)
+        if !ok { passed = false }
       }
     }
   }
@@ -261,7 +296,7 @@ pub async fn native_bench(checked: infer.Checked, files: Array[(String, String)]
     println("target name iterations warmup samples minNs meanNs medianNs p95Ns maxNs opsPerSec delta")
     for row in rows { println(row) }
   }
-  Ok(true)
+  Ok(passed)
 }
 
 async fn collect_files(root: String) -> Result[Array[String], String] effects { Async, FileSystem } {

@@ -232,6 +232,9 @@ pub fn lexical_reason(source: String) -> String {
   let mut bracket_depth = 0
   for i in 0..<n {
     let w = words[i]
+    if w == "budget" && i > 0 && words[i - 1] == "@" {
+      return "@budget requires Native @bench"
+    }
     if w == "{" { brace_depth += 1 }
     else if w == "}" && brace_depth > 0 { brace_depth -= 1 }
     else if w == "(" { paren_depth += 1 }

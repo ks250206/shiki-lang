@@ -378,8 +378,9 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
        shiki doc [file.shiki|directory|std.module] [--format json]
-       shiki bench [file.shiki|directory|--suite arrays] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
+       shiki bench [file.shiki|directory|--suite arrays] [--json] [--no-dbg] [--filter TEXT] [--warmup N] [--iterations N] [--format json] [--baseline FILE.json]
                    [--target cpu|gpu|interpreter|jit|native|wasm|wasip2|wasm-gc|js] (comma-separated targets allowed)
+                   [--check-budget] (Native @bench only)
        shiki debug [file.shiki|directory] [--break LINE] [--steps N] [--interactive] [--format json]
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
        shiki explain CODE [--format json]

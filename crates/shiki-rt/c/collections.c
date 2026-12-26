@@ -700,7 +700,7 @@ static U tensor_opcode(const char *op) {
 // Elementwise lanes of one chunk. x and y are contiguous (scalars were
 // broadcast), so each case is one loop over independent lanes. Results keep
 // the hardware NaN of the operation. Only F32 storage canonicalizes.
-static void tensor_lanes(U kind, double *DENSE_RESTRICT out, const double *x,
+static void tensor_lanes(Counts *counts, U kind, double *DENSE_RESTRICT out, const double *x,
                          const double *y, size_t n) {
   switch (kind) {
   case TENSOR_ADD: dense_add(out, x, y, n); break;
@@ -710,7 +710,7 @@ static void tensor_lanes(U kind, double *DENSE_RESTRICT out, const double *x,
   case TENSOR_NEG: for (size_t i = 0; i < n; ++i) out[i] = -x[i]; break;
   case TENSOR_RELU: for (size_t i = 0; i < n; ++i) out[i] = x[i] <= 0 ? 0 : x[i]; break;
   case TENSOR_SQRT: dense_sqrt(out, x, n); break;
-  default: memcpy(out, x, n * sizeof *out); break;
+  default: rt_copy(counts, out, x, n * sizeof *out); break;
   }
 }
 static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
@@ -821,7 +821,7 @@ static U tensor_kernel(Context *ctx, Frame *f, const Site *s, const char *op,
       size_t n = count - base < DENSE_CHUNK ? count - base : DENSE_CHUNK;
       const double *x = dense_lanes(a, base, n, xs);
       const double *y = binary ? dense_lanes(b, base, n, ys) : NULL;
-      tensor_lanes(kind, narrow ? zs : (double *)h->fields + base, x, y, n);
+      tensor_lanes(f->counts, kind, narrow ? zs : (double *)h->fields + base, x, y, n);
       if (narrow) dense_narrow((float *)h->fields + base, zs, n);
     }
     break;
@@ -1174,7 +1174,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         U k = depth(h->fields[i]) + 1;
         if (k > d) d = k;
       }
-      if (f->counts) f->counts->copy_bytes += left * sizeof(Slot);
+      record_copy(f->counts, left * sizeof(Slot));
       h->depth = d;
       h->len = left;
       out->kind = ARRAY;
@@ -1418,14 +1418,15 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         h->depth = pair ? 2 : 1;
         size_t copied = a.u.len * width;
         if (f->counts && a.u.len && !unique(a.owner)) cow(f->counts, copied);
-        if (f->counts && h->descriptor != a.owner->descriptor)
-          f->counts->copy_bytes += copied;
         if (h->descriptor == a.owner->descriptor) {
-          rt_copy(f->counts, h->fields, a.ptr, a.u.len * width);
-        } else if (integer) {
-          for (size_t i = 0; i < a.u.len; ++i) write_integer(h, i, array_item(a, i).word);
+          rt_copy(f->counts, h->fields, a.ptr, copied);
         } else {
-          for (size_t i = 0; i < a.u.len; ++i) write_real(h, i, real_at(a, i).word);
+          record_copy(f->counts, copied);
+          if (integer) {
+            for (size_t i = 0; i < a.u.len; ++i) write_integer(h, i, array_item(a, i).word);
+          } else {
+            for (size_t i = 0; i < a.u.len; ++i) write_real(h, i, real_at(a, i).word);
+          }
         }
       }
       if (integer) write_integer(h, at, item.word);
@@ -1463,7 +1464,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       if (!h)
         goto oom;
       size_t copied = (n - 1) * sizeof(Slot);
-      if (f->counts) f->counts->copy_bytes += copied;
+      record_copy(f->counts, copied);
       if (f->counts && copied && !unique(a.owner)) cow(f->counts, copied);
       // Shared arrays of records already contain Slots. Decode only when
       // materializing a mixed array from packed lanes.
@@ -1537,7 +1538,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         else h->fields[h->len++] = retain(f, v);
       }
     }
-    if (!packed && f->counts) f->counts->copy_bytes += total * width;
+    if (!packed) record_copy(f->counts, total * width);
     *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = total};
     return 0;
   }

@@ -2528,6 +2528,9 @@ fn member_error(p: Input, a: Int, next: Int) -> Option[Diagnostic] {
   let mut i = a
   while i < next && sep(p.w[i]) { i += 1 }
   if i < next && p.w[i] == "@" {
+    if p.w[i + 1] == "budget" {
+      return Some(error(p.ts[i], "@budget applies only to a top-level @bench function"))
+    }
     if p.w[i + 1] != "no_alloc" {
       return Some(error(p.ts[i], "expected 'fn'"))
     }
@@ -2707,6 +2710,9 @@ fn field_attribute_error(p: Input, attrs: Array[Attribute], variants: Bool, layo
   for attr in attrs {
     let at = index(p, attr.name.span.start)
     let text = attr.name.text
+    if text == "budget" {
+      return Some(error(p.ts[at], "@budget applies only to a top-level @bench function"))
+    }
     if variants {
       if text != "serde" {
         return Some(error(p.ts[at], "expected @serde"))
@@ -3905,6 +3911,73 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
 
 // After a testing attribute only visibility and one function modifier
 // may precede fn. Report the token where the Rust parser stops.
+// ADR 0429. Validate punctuation before words() discards the commas.
+fn budget_error(p: Input, start: Int, h: Prefix) -> Option[Diagnostic] {
+  let mut i = start
+  let mut seen: Array[String] = []
+  while i < h.next && p.w[i] == "@" {
+    let key = p.w[i + 1]
+    if !["bench", "budget", "no_alloc"].contains(key) {
+      return Some(error(p.ts[i], "@budget applies only to an @bench function"))
+    }
+    if seen.contains(key) {
+      return Some(error(p.ts[i], "duplicate @" + key + " attribute"))
+    }
+    seen = seen.push(key)
+    i += 2
+    if key == "budget" {
+      if p.w[i] != "(" || p.close[i] <= i {
+        return Some(error(p.ts[i - 1], "expected @budget(allocs = N, copy_bytes = N)"))
+      }
+      let end = p.close[i]
+      i = nl(p, i + 1)
+      if i >= end {
+        return Some(error(p.ts[end], "@budget requires at least one limit"))
+      }
+      let mut keys: Array[String] = []
+      while i < end {
+        let metric = p.w[i]
+        if metric != "allocs" && metric != "copy_bytes" {
+          return Some(error(p.ts[i], "unknown @budget key '" + metric + "'; expected allocs or copy_bytes"))
+        }
+        if keys.contains(metric) {
+          return Some(error(p.ts[i], "duplicate @budget key '" + metric + "'"))
+        }
+        keys = keys.push(metric)
+        i = nl(p, i + 1)
+        if p.w[i] != "=" {
+          return Some(error(p.ts[i], "expected '=' after @budget key"))
+        }
+        i = nl(p, i + 1)
+        if p.ts[i].kind != Kind.Int || p.w[i].to_int().unwrap_or(-1) < 0 {
+          return Some(error(p.ts[i], "@budget " + metric + " requires a non-negative decimal integer"))
+        }
+        i = nl(p, i + 1)
+        if i == end { break }
+        if p.w[i] != "," {
+          return Some(error(p.ts[i], "expected ',' or ')' after @budget limit"))
+        }
+        i = nl(p, i + 1)
+      }
+      i = end + 1
+    } else if p.w[i] == "(" {
+      return Some(error(p.ts[i], "@" + key + " takes no arguments"))
+    }
+    i = nl(p, i)
+  }
+  if !seen.contains("bench") || !seen.contains("budget") || p.w[h.next] != "fn" {
+    return Some(error(p.ts[start], "@budget applies only to an @bench function"))
+  }
+  if p.w[i] == "pub" {
+    i += 1
+    if p.w[i] == "(" { i = p.close[i] + 1 }
+  }
+  if i != h.next || h.asynchronous || p.w.get(h.next + 2) == Some("[") {
+    return Some(error(p.ts[i], "@budget requires a synchronous, non-generic @bench function"))
+  }
+  None
+}
+
 fn test_prefix_error(p: Input, at: Int) -> Option[Diagnostic] {
   let mut i = at + 1
   if p.w[i] == "(" {
@@ -4056,13 +4129,17 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
     }
     let h = prefix(p, i, end)
     let kind = declaration(p.w[h.next])
-    let mut recovery = start
-    let mut issue = attribute_literal_error(p, h.attrs)
+    let budget = h.attrs.iter().any(fn(a: Attribute) { a.name.text == "budget" })
+    // Recover after the whole prefix. Otherwise a second attribute would
+    // be reinterpreted as a fresh declaration and mask the real diagnostic.
+    let mut recovery = if budget { h.next - 1 } else { start }
+    let mut issue = if budget { budget_error(p, start, h) } else { attribute_literal_error(p, h.attrs) }
     let valid = ["test", "bench", "before_each", "after_each", "describe", "derive", "serde", "command", "no_alloc", "bitfield", "packet"]
     let mut serde_seen = false
     let mut derive_seen = false
     let mut layout_seen = false
     for attr in h.attrs {
+      if budget { break }
       let at = index(p, attr.name.span.start)
       if attr.name.text == "derive" { derive_seen = true }
       if ["bitfield", "packet"].contains(attr.name.text) { layout_seen = true }

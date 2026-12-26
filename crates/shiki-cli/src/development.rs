@@ -20,6 +20,7 @@ struct Options {
     steps: Option<usize>,
     iterations: Option<usize>,
     arrays: bool,
+    check_budget: bool,
     targets: Option<String>,
     warmup: Option<usize>,
     baseline: Option<String>,
@@ -49,6 +50,7 @@ fn options(cmd: &str, mut args: impl Iterator<Item = String>) -> Option<Options>
                     _ => return None,
                 });
             }
+            "--check-budget" if cmd == "bench" && !o.check_budget => o.check_budget = true,
             "--filter" if cmd == "bench" && o.filter.is_none() => o.filter = Some(args.next()?),
             "--target" if cmd == "bench" && o.targets.is_none() => {
                 let targets = args.next()?;
@@ -159,6 +161,20 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
             .map(PathBuf::from);
     }
     opts.pkg_opts.json = opts.json;
+    // Unannotated Native cases retain their ordinary seed timing path.
+    // Stage A routes @budget itself to the self-hosted compiler (ADR 0429).
+    if opts.check_budget && (opts.arrays || opts.targets.as_deref() != Some("native")) {
+        return report(
+            "bench",
+            "",
+            Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "--check-budget requires --target native and an @bench suite",
+            ),
+            opts.json,
+        );
+    }
     if let Some(path) = &opts.policy {
         if opts.targets.as_deref() != Some("wasip2")
             && (opts.targets.as_deref() != Some("wasm") || crate::frontend::primary() != "stage2")

@@ -1101,6 +1101,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0409](specification/0409-affine-linear-newtype-and-oneshot.md) | `affine`・`linear` な `newtype` と標準の `Oneshot[T]`・`MustConsume[T]` |
 | [ADR 0410](specification/0410-codec-generic-methods-and-typed-async-handlers.md) | Codec 制約付きメソッド・impl の総称制約・型付き非同期ハンドラー |
 | [ADR 0411](specification/0411-dyn-trait-async-methods-core.md) | Core におけるトレイトオブジェクトの非同期メソッド |
+| [ADR 0429](specification/0429-native-bench-budget.md) | Native `@bench` の割り当て回数とコピー量の上限 |
 
 ## 15. 保留事項
 

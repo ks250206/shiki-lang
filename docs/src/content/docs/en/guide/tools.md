@@ -68,3 +68,20 @@ shiki bench benchmarks/gpu/chain.shiki --target cpu,gpu --format json
 In v0.8.0, `cpu` selects the CPU Core VM. A GPU-enabled Stage 2 CLI can measure `gpu` and `cpu,gpu` offline. Each GPU iteration waits for completion, even when the result only goes to `bench.black_box`. Use `SHIKI_OPT_DISABLE=tensor_fusion` to time separate dispatches. Comparisons require code supported by every selected target. A missing GPU adapter reports `SHK-B002`.
 
 Stage 1/2 time native calls in one process by default. For a standalone stage binary, targets outside `native`, `cpu`, `gpu` and the CPU/GPU pair require the Rust `shiki` executable beside the stage binary or its path in `SHIKI_BENCH_DRIVER`.
+
+### Check a Native memory budget
+
+Use the Stage 2 CLI with a synchronous, single-threaded benchmark. Save this example as `scalar.shiki`. Set either limit or both. `allocs` counts newly owned runtime objects, even when one object needs several allocator calls. `copy_bytes` counts explicit runtime buffer transfers and element copies, including copy-on-write. Internal moves by `realloc` are excluded.
+
+```shiki
+@bench
+@budget(allocs = 0, copy_bytes = 0)
+fn scalar() { assert 6 * 7 == 42 }
+```
+
+```sh
+shiki bench scalar.shiki --target native --check-budget
+shiki bench scalar.shiki --target native --check-budget --json
+```
+
+After warmup, calibration and timing, `--check-budget` runs ten extra calls with fresh counters. Use repeatable inputs. The report shows the highest single-call value for each limit and its probe number. Equality passes. One extra allocation or byte makes the command exit with status 1. Omit the flag for timing alone. Static `@no_alloc` checks remain independent.
