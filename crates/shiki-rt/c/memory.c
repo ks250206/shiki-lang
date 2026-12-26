@@ -106,7 +106,16 @@ static Storage storage(const Header *h) {
   const Desc *d = description(h);
   return d ? (Storage)d->storage : SLOT_STORAGE;
 }
-_Static_assert(offsetof(Desc, refs) == SHIKI_LAYOUT_DESC_REFS && offsetof(Desc, arity) == SHIKI_LAYOUT_DESC_ARITY &&
+// Keep ABI checks at compile time even in C99 and MSVC's default C mode.
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define RT_ASSERT_NAMED(cond, msg, name) _Static_assert(cond, msg)
+#else
+#define RT_ASSERT_NAMED(cond, msg, name) typedef char name[(cond) ? 1 : -1]
+#endif
+#define RT_ASSERT_NAME_(line) shiki_rt_assert_##line
+#define RT_ASSERT_NAME(line) RT_ASSERT_NAME_(line)
+#define RT_STATIC_ASSERT(cond, msg) RT_ASSERT_NAMED(cond, msg, RT_ASSERT_NAME(__LINE__))
+RT_STATIC_ASSERT(offsetof(Desc, refs) == SHIKI_LAYOUT_DESC_REFS && offsetof(Desc, arity) == SHIKI_LAYOUT_DESC_ARITY &&
                offsetof(Desc, static_depth) == SHIKI_LAYOUT_DESC_DEPTH && offsetof(Desc, alignment) == SHIKI_LAYOUT_DESC_ALIGN &&
                offsetof(Desc, kinds) == SHIKI_LAYOUT_DESC_KINDS && offsetof(Desc, name) == 16, "static Desc");
 static const char *display_name(const Header *h) {
@@ -311,7 +320,7 @@ typedef struct Frame {
 } Frame;
 // The producer parses these same macros in build.rs.
 #define CHECK_OFFSET(type, field, key) \
-  _Static_assert(offsetof(type, field) == SHIKI_LAYOUT_##key, #type "." #field)
+  RT_ASSERT_NAMED(offsetof(type, field) == SHIKI_LAYOUT_##key, #type "." #field, shiki_rt_offset_##type##_##field)
 CHECK_OFFSET(Header, tag, H_TAG);
 CHECK_OFFSET(Header, len, H_LEN);
 CHECK_OFFSET(Header, desc, H_DESC);
@@ -330,7 +339,7 @@ CHECK_OFFSET(Context, limit, LIMIT_OFFSET);
 CHECK_OFFSET(Context, frame, FRAME_OFFSET);
 CHECK_OFFSET(Context, callers, CALLERS);
 #undef CHECK_OFFSET
-_Static_assert(sizeof(Header) == SHIKI_LAYOUT_H_SIZE && sizeof(Desc) == SHIKI_LAYOUT_DESC_SIZE &&
+RT_STATIC_ASSERT(sizeof(Header) == SHIKI_LAYOUT_H_SIZE && sizeof(Desc) == SHIKI_LAYOUT_DESC_SIZE &&
                offsetof(Desc, storage) == SHIKI_LAYOUT_STORAGE &&
                TYPED == SHIKI_LAYOUT_TYPED && ROWS == SHIKI_LAYOUT_ROWS &&
                sizeof(FixedObject) == SHIKI_LAYOUT_FIXED_SIZE &&
@@ -344,10 +353,10 @@ _Static_assert(sizeof(Header) == SHIKI_LAYOUT_H_SIZE && sizeof(Desc) == SHIKI_LA
 #else
 #define RT_ALIGNOF(T) _Alignof(T)
 #endif
-_Static_assert(RT_ALIGNOF(Header) <= 16 && RT_ALIGNOF(Desc) <= 16 &&
+RT_STATIC_ASSERT(RT_ALIGNOF(Header) <= 16 && RT_ALIGNOF(Desc) <= 16 &&
                RT_ALIGNOF(Slot) <= 8 && RT_ALIGNOF(Buffer) <= 16 &&
                offsetof(FixedObject, slots) % RT_ALIGNOF(Slot) == 0, "payload alignment");
-_Static_assert(SHIKI_RT_ABI_VERSION == 4 && SHIKI_SLOT_VERSION == 4 &&
+RT_STATIC_ASSERT(SHIKI_RT_ABI_VERSION == 4 && SHIKI_SLOT_VERSION == 4 &&
                TEXT == 3 && ARRAY == 4 && RECORD == 5 && VARIANT == 6 &&
                CLOSURE == 8 && TAG == 10 && INLINE == 11 && NICHE_OPT == 12 &&
                UNIT == 0 && INTEGER == 1 && BOOLEAN == 2 &&
@@ -360,7 +369,7 @@ typedef struct {
   U dst, n;
   U ids[];
 } Site;
-_Static_assert(offsetof(Site, ids) == 28, "Site");
+RT_STATIC_ASSERT(offsetof(Site, ids) == 28, "Site");
 
 // Parallel programs share immutable payloads only. Every worker owns its
 // slots and pins shared headers. An in-place update still requires the
@@ -440,7 +449,7 @@ static Header *queue_child(Frame *f, Header *next, Header *child) {
 // An owner-only field is legal only if its tag, address and length are
 // recoverable from the header. A view always carries all three words.
 typedef struct { Header *owner; const void *ptr; size_t len; } View;
-_Static_assert(sizeof(View) == SHIKI_LAYOUT_VIEW_SIZE, "inline view");
+RT_STATIC_ASSERT(sizeof(View) == SHIKI_LAYOUT_VIEW_SIZE, "inline view");
 typedef struct { int64_t word; View view; U inner; } OptionalView;
 typedef struct { int64_t word; U kind, present; } OptionalWord;
 static size_t field_size(U kind) {
@@ -571,7 +580,11 @@ static Header *queue_row(Frame *f, Header *next, Header *h, const void *ptr, siz
 // Cache only fixed-size typed allocations. The descriptor's stride is
 // immutable until the last decrement. Its class travels with the object,
 // including when a different thread performs the last release.
-_Static_assert(sizeof(View) * sizeof(((Desc *)0)->kinds) == SHIKI_LAYOUT_MAX_ROW, "row scratch");
+RT_STATIC_ASSERT(sizeof(View) * sizeof(((Desc *)0)->kinds) == SHIKI_LAYOUT_MAX_ROW, "row scratch");
+#undef RT_STATIC_ASSERT
+#undef RT_ASSERT_NAME
+#undef RT_ASSERT_NAME_
+#undef RT_ASSERT_NAMED
 enum { CACHE_CLASSES = SHIKI_LAYOUT_MAX_ROW / 8, CACHE_BYTES = 512 * 1024 };
 #ifdef _MSC_VER
 #define RT_TLS __declspec(thread)
