@@ -73,7 +73,9 @@ fn list_help_and_language_precedence() {
     assert_eq!(en, read(dir, &["guide", "list"], &[]));
     for (vars, expected) in [
         (vec![("LANG", "ja_JP.UTF-8")], &ja),
+        (vec![("LANG", "POSIX")], &en),
         (vec![("LC_MESSAGES", "ja-JP"), ("LANG", "en")], &ja),
+        (vec![("LC_ALL", ""), ("LC_MESSAGES", "ja")], &ja),
         (vec![("LC_ALL", "C"), ("LC_MESSAGES", "ja")], &en),
         (vec![("SHIKI_LANG", "JA"), ("LC_ALL", "en_US")], &ja),
         (vec![("SHIKI_LANG", ""), ("LC_ALL", "ja")], &ja),

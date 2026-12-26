@@ -418,6 +418,14 @@ def smoke(work, version, target, revision=None):
         and (revision is None or version_meta["commit"] == revision),
         f"version metadata mismatch: {version_meta}",
     )
+    # Only the unpacked distribution is available here, without the guide sources.
+    listing = cli("guide", "list")
+    require("generics" in listing and "\x1b" not in listing, "invalid offline guide list")
+    for lang, label in (("en", "Example"), ("ja", "例")):
+        page = cli("guide", "generics", "--lang", lang)
+        require(f"{label} (main.shiki)" in page and "fn main()" in page
+                and "shiki run main.shiki" in page and "\x1b" not in page,
+                f"invalid offline guide for {lang}")
     doctor = json.loads(cli("doctor", "--format=json"))
     require(
         doctor["version"] == version
