@@ -437,12 +437,13 @@ impl CoreVm {
     /// global state, nothing executed.
     pub(crate) fn compile(verified: &Verified<'_>, bce: bool) -> Result<Self, Unsupported> {
         let p = verified.program();
-        // The VM has the operations of one provider (ADR 0385). A call names
-        // its domain at run time, so refuse the others before anything runs.
-        if let Some(span) = p.provider_call()
-            && p.provider_domains() != std::collections::BTreeSet::from(["unicode"])
-        {
-            return Err(unsupported(span, "provider call"));
+        // Only the pure domains implemented by standard::provider_packet
+        // are available. Reject unknown or mixed unsupported calls up front.
+        if let Some(span) = p.provider_call() {
+            let domains = p.provider_domains();
+            if domains.is_empty() || domains.iter().any(|d| !matches!(*d, "unicode" | "formats")) {
+                return Err(unsupported(span, "provider call"));
+            }
         }
         let mut vtables = Vec::new();
         let mut tables = Tables::default();

@@ -654,7 +654,7 @@ fn main() effects { Console } {
   let source = "enum Shape[T] { @serde(rename = \"left_\") A(T), @serde(rename = \"right\") B }\n@serde(unit = \"string\") enum Mixed { @serde(rename = \"unit_\") C, @serde(rename = \"plain\") D, @serde(rename = \"load_\") E(Int), @serde(rename = \"more\") F(Int) }\nstruct Row { @serde(rename = \"first_\") a: Int, @serde(rename = \"last\") b: Int }\nfn main() {\n  let a: Result[Array[Shape[Int]], String] = Json.decode(\"[]\")\n  let b: Result[Array[Shape[String]], String] = Json.decode(\"[]\")\n  let c: Result[Array[Mixed], String] = Json.decode(\"[]\")\n  let d: Result[Array[Row], String] = Json.decode(\"[]\")\n}\n"
   match check.check_package([("@", source)]) {
     Ok(c) => {
-      let made = native_formats.specialize(c, [("@", source)]).0[0].1
+      let made = native_formats.specialize(c, [("@", source)], []).0[0].1
       for names in ["left_right", "unit_plain", "load_more", "first_last"] {
         println(names + " " + (made.split(names).len() - 1).to_string())
       }

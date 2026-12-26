@@ -495,3 +495,7 @@ path = "tests/selfhost_phase17_dyn_generic.rs"
 [[test]]
 name = "selfhost_dyn_async"
 path = "tests/selfhost_dyn_async.rs"
+
+[[test]]
+name = "selfhost_typed_handlers"
+path = "tests/selfhost_typed_handlers.rs"

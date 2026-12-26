@@ -1,0 +1,19 @@
+struct Input { id: Int }
+struct Context {}
+trait Format {
+  fn json[T: Codec](self: Self, value: T) -> Result[T, String]
+}
+impl Format for Context {
+  fn json[T: Codec](self: Self, value: T) -> Result[T, String] { Json.decode(Json.encode(value)?) }
+}
+impl Context {
+  fn yaml[T: Codec](self: Self, value: T) -> Result[T, String] { Yaml.decode(Yaml.encode(value)?) }
+  fn toml[T: Codec](self: Self, value: T) -> Result[T, String] { Toml.decode(Toml.encode(value)?) }
+}
+fn main() effects { Console } {
+  let ctx = Context {}
+  let x = Input { id: 13 }
+  println(ctx.json[Input](x).unwrap().id)
+  println(ctx.yaml(x).unwrap().id)
+  println(ctx.toml(x).unwrap().id)
+}

@@ -2971,6 +2971,17 @@ fn is_codec_bound(b: ast.TypeExpr) -> Bool {
   }
 }
 
+pub fn has_codec_methods(c: infer.Checked) -> Bool {
+  for md in c.g.modules {
+    for i in md.program.impls {
+      if i.methods.iter().any(has_codec_bound) {
+        return true
+      }
+    }
+  }
+  false
+}
+
 fn has_codec_bound(f: ast.Function) -> Bool {
   for tp in f.signature.generics {
     if tp.bounds.iter().any(is_codec_bound) {
@@ -3162,7 +3173,8 @@ fn specialize_module(
   table: Map[Int, Ty],
   defs_map: Map[Int, Int],
   ops: Array[String],
-) -> Option[drafts.Draft] {
+  requests: Array[(String, String, Ty)],
+) -> Option[(drafts.Draft, Map[String, String])] {
   let mut codec_fns: Map[Int, (ast.Function, resolve.FnSig)] = Map.new()
   for f in md.program.functions {
     if has_codec_bound(f) {
@@ -3171,7 +3183,7 @@ fn specialize_module(
       }
     }
   }
-  if !has_codec_text(text) && codec_fns.is_empty() {
+  if requests.is_empty() && !has_codec_text(text) && codec_fns.is_empty() {
     return None
   }
   let src = lexer.source_of(text)
@@ -3204,6 +3216,13 @@ fn specialize_module(
     site: (0, 0),
     need_serde: false,
     need_csv: false,
+  }
+  let mut entries: Map[String, String] = Map.new()
+  for (path, op, data) in requests {
+    if let Some((next, name)) = ensure_entry(gen, op, data) {
+      gen = next
+      entries = entries.insert(codec.entry_key(path, op, data), md.prefix + name)
+    }
   }
   let mut edits: Array[(Int, Int, String)] = []
   let mut mono_clones: Map[String, String] = Map.new()
@@ -3339,7 +3358,7 @@ fn specialize_module(
     edits = edits.push((n.span.start, call_type_arg_end(md, src, offsets, n), entry_name))
   }
 
-  if edits.is_empty() {
+  if edits.is_empty() && entries.is_empty() {
     return None
   }
   let mut code = drafts.empty()
@@ -3372,7 +3391,7 @@ fn specialize_module(
     while text.contains(tp) || defs_text.contains(tp) || c.g.functions.contains_key(tp + "@default") { tp += "_" }
     "\nfn " + prefix + "_default[" + tp + ": Default]() -> " + tp + " { " + tp + ".default() }\n"
   } else { "" }
-  Some(drafts.append(drafts.generate(code, def_helper, gen.site), gen.defs))
+  Some((drafts.append(drafts.generate(code, def_helper, gen.site), gen.defs), entries))
 }
 
 // Let generated decoders call the JSON readers of std.serde. They are private
@@ -3382,19 +3401,35 @@ pub fn open_readers(source: String) -> String {
 }
 
 // The rewritten sources, and the parts of each file that changed.
-pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> (Array[(String, String)], Map[Int, Array[drafts.Part]]) {
+pub fn specialize(c: infer.Checked, sources: Array[(String, String)], requests: Array[(String, String, Ty)]) -> (Array[(String, String)], Map[Int, Array[drafts.Part]], Map[String, String]) {
+  let mut entries: Map[String, String] = Map.new()
   let mut out = sources
   let mut parts: Map[Int, Array[drafts.Part]] = Map.new()
   let mut table: Map[Int, Ty] = Map.new()
   for (l, t) in c.types { table = table.insert(resolve.packed(l), t) }
   let mut defs_map: Map[Int, Int] = Map.new()
   for (site, target) in c.defs { defs_map = defs_map.insert(resolve.packed(site), resolve.packed(target)) }
+  // A router library need not import the application that defines its
+  // DTO. Generate the helper in the entry module when only it can spell
+  // the type. Keep the key of the original method in either case.
+  let mut by_file: Map[Int, Array[(String, String, Ty)]] = Map.new()
+  for (path, op, data) in requests {
+    let owner = c.g.modules.iter().find(fn(m: resolve.Module) { m.path == path })
+    let home = match owner {
+      Some(m) if spelling(c.g, m, data).is_some() => m.file,
+      _ => 0,
+    }
+    let local = by_file.get(home).unwrap_or([])
+    by_file = by_file.insert(home, local.push((path, op, data)))
+  }
   let ops = format_ops()
   for md in c.g.modules {
     if md.file >= sources.len() { continue }
     let (key, text) = sources[md.file]
     if md.path == "std.serde" || md.path == "std.csv" || md.path == "std.octets" || md.path == "std.wire" { continue }
-    if let Some(updated) = specialize_module(c, md, text, table, defs_map, ops) {
+    let local = by_file.get(md.file).unwrap_or([])
+    if let Some((updated, names)) = specialize_module(c, md, text, table, defs_map, ops, local) {
+      for (key, name) in names.iter() { entries = entries.insert(key, name) }
       out[md.file] = (key, drafts.text(updated))
       parts = parts.insert(md.file, updated.parts)
     }
@@ -3402,5 +3437,5 @@ pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> (Array[
   if out != sources {
     for i in 0..<out.len() { if out[i].0 == "std.serde" { out[i] = (out[i].0, open_readers(out[i].1)) } }
   }
-  (out, parts)
+  (out, parts, entries)
 }

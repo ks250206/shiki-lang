@@ -92,6 +92,20 @@ fn trait_reason(words: Array[String], kinds: Array[lexer.Kind], at: Int) -> Stri
     params = found
     j = close + 1
   }
+  if !own {
+    for part in params {
+      if part.len() > 2 && words[part[1]] == ":" && part.iter().any(fn(k: Int) { words[k] == "[" }) {
+        return "generic impl bound"
+      }
+    }
+    for part in params {
+      for k in part {
+        if words[k] == "Codec" && [":", "+"].contains(words[k - 1]) {
+          return "Codec-bound method"
+        }
+      }
+    }
+  }
   if own && bounded(words, params) {
     return "bounded trait type parameter"
   }
@@ -127,7 +141,7 @@ fn trait_reason(words: Array[String], kinds: Array[lexer.Kind], at: Int) -> Stri
     if j < n && words[j] == "[" { j = bracketed(words, j).1 }
     j += 1
   }
-  if j >= n || !own && target < 0 {
+  if j >= n {
     return ""
   }
   let end = bracketed(words, j).1
@@ -135,7 +149,16 @@ fn trait_reason(words: Array[String], kinds: Array[lexer.Kind], at: Int) -> Stri
   for i in j..<end {
     if words[i] == "{" { depth += 1 } else if words[i] == "}" { depth -= 1 }
     if depth == 1 && words[i] == "fn" && i + 2 < end && kinds[i + 1] == lexer.Kind.Ident && words[i + 2] == "[" && bounded(words, bracketed(words, i + 2).0) {
-      return "bounded trait method type parameter"
+      if own || target >= 0 {
+        return "bounded trait method type parameter"
+      }
+      for part in bracketed(words, i + 2).0 {
+        for k in part {
+          if words[k] == "Codec" && [":", "+"].contains(words[k - 1]) {
+            return "Codec-bound method"
+          }
+        }
+      }
     }
   }
   ""
@@ -182,6 +205,18 @@ pub fn lexical_reason(source: String) -> String {
   let n = words.len()
   for i in 0..<n {
     let w = words[i]
+    if w == "struct" && i + 2 < n {
+      let open = if words[i + 2] == "[" { bracketed(words, i + 2).1 + 1 } else { i + 2 }
+      if open < n && words[open] == "{" {
+        for field in bracketed(words, open).0 {
+          for k in field {
+            if words[k] == ":" && k + 2 < n && words[k + 1] == "async" && words[k + 2] == "fn" {
+              return "async callback field"
+            }
+          }
+        }
+      }
+    }
     if w == "dyn" && applied(words, kinds, i + 1).1 {
       return GENERIC_OBJECT
     }
@@ -468,6 +503,9 @@ pub fn program_reason(p: Program) -> String {
       return "affine struct with invariant"
     }
     for f in s.fields {
+      if let TypeKind.Function(_, _, _, true) = f.ty.kind {
+        return "async callback field"
+      }
       if type_has_non_f64_quantity(f.ty) {
         return "non-F64 Quantity type"
       }
@@ -486,8 +524,19 @@ pub fn program_reason(p: Program) -> String {
     }
   }
   for i in p.impls {
+    for b in resolve.declared_bounds(i.generics, i.bounds) {
+      if !resolve.arguments(b.bound).is_empty() {
+        return "generic impl bound"
+      }
+    }
+    if resolve.declared_bounds(i.generics, i.bounds).iter().any(fn(b: ast.WhereBound) { resolve.head(b.bound) == "Codec" }) {
+      return "Codec-bound method"
+    }
     let outer = const_param_names(i.generics)
     for m in i.methods {
+      if i.interface.is_none() && resolve.declared_bounds(m.signature.generics, m.signature.bounds).iter().any(fn(b: ast.WhereBound) { resolve.head(b.bound) == "Codec" }) {
+        return "Codec-bound method"
+      }
       let found = fn_const_value_ref(p.arena, m, outer)
       if found != "" {
         return "const generic value expression (" + found + ")"
@@ -600,6 +649,11 @@ fn trait_forms_of_adr_0393_need_stage_2() {
   assert of("trait P[T: Eq] { fn p(self: Self) -> T }") == both("bounded trait type parameter")
   assert of("trait P[T] { fn p(self: Self) -> T\n fn q[U: Eq](self: Self, u: U) -> U }") == both("bounded trait method type parameter")
   assert of("trait P[T] { fn p(self: Self) -> T\n fn q[U](self: Self, u: U) -> U { u } }") == both("")
+  assert of("struct S {}\nimpl S { fn read[T: Codec](self: Self) {} }") == both("Codec-bound method")
+  assert of("struct Route { handle: async fn(Int) -> Int effects { Async } }") == both("async callback field")
+  assert of("fn use_it(f: async fn(Int) -> Int effects { Async }) {}") == both("")
+  assert of("impl[T, H: JsonHandler[T]] Handler for Adapter[T, H] {}") == both("generic impl bound")
+  assert of("fn read[T: Codec]() {}") == both("")
   assert of("struct S {}\nimpl S { fn q[U: Eq](self: Self, u: U) -> U { u } }") == both("")
   assert lexical_reason("// impl Tag for Box[Int]\nfn main() { let s = \"trait P[T: Eq]\" }") == ""
   // A macro template counts once it is expanded.

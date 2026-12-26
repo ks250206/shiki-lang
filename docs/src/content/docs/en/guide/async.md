@@ -281,3 +281,25 @@ A program with no tasks or synchronization types does not link the executor arch
 A message sent through a channel moves when its type is `affine`. Using the value after `Channel.send` is a compile-time error (`SHK-T013`).
 
 The compiler rejects these forms with `SHK-B001`: a `defer` or `errdefer` body that awaits, and a `defer` or `errdefer` that is still registered at a `yield` of a `generator fn` (the interpreter runs it when an unfinished iterator is dropped, a native frame does not). It also rejects async methods called through `dyn`, async functions with `local` parameters, and generators that return `Stream` or `AsyncStream`. [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md) describes the frames, and [ADR 0352](https://github.com/ks250206/shiki-lang/blob/main/specification/0352-native-task-executor.md) describes the executor and the ownership rules.
+
+## Registering typed JSON handlers
+
+With Stage 2, a router can accept an async function directly. In this
+[complete example](https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-cli/tests/typed_handlers/router.shiki),
+`App` defines the registration methods and stores the routes in one array.
+
+```text
+let app = app.post_json[Input]("/users", create_user)
+let app = app.put_json[Update]("/users", update_user)
+let app = app.patch_json[Patch]("/users", patch_user)
+```
+
+The first call requires `create_user` to accept `Input`. The shared adapter
+calls `ctx.json_body[Input]()` and passes the decoded value to the callback
+only on success. A method with `[T: Codec]` can use JSON, TOML and YAML.
+A type such as `Map[Int, Int]` fails the bound at the call site.
+
+A field can store `async fn(Input) -> String effects { Async }`. Call it
+with `await route.handle(input)`. A closure must capture Send values, and
+its effects must match the field. Keep suspension inside the callback.
+Native Core rejects a dynamic method that needs its own suspension frame.

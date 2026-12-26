@@ -452,3 +452,17 @@ SHIKI_ASYNC_WORKERS=4 SHIKI_NATIVE_COUNTS=1 ./main
 タスクも同期の型も使わないプログラムには、実行器のアーカイブをリンクしません。
 
 次の形はコンパイル時に `SHK-B001` で拒否します。待機を含む `defer` または `errdefer` の本体と、`generator fn` の `yield` の時点で登録済みの `defer` または `errdefer` です。最後まで回さずに捨てた列の `defer` を、インタープリターは実行しますが、Native のフレームは実行しないためです。`dyn` 越しに呼ぶ async メソッド、`local` 引数を持つ非同期関数、`Stream`・`AsyncStream` を返すジェネレータも拒否します。フレームの形は [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md)、実行器と所有権の規則は [ADR 0352](https://github.com/ks250206/shiki-lang/blob/main/specification/0352-native-task-executor.md) にまとめています。
+
+## 型付き JSON ハンドラーを登録する
+
+Stage 2 では非同期関数を直接ルーターに渡せます。[実行例](https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-cli/tests/typed_handlers/router.shiki) の `App` は登録用メソッドを定義し、すべての経路を 1 つの配列に格納します。
+
+```text
+let app = app.post_json[Input]("/users", create_user)
+let app = app.put_json[Update]("/users", update_user)
+let app = app.patch_json[Patch]("/users", patch_user)
+```
+
+最初の行で `create_user` の引数が `Input` か検査します。共通のアダプターは `ctx.json_body[Input]()` が成功したときだけ、復号した値をコールバックに渡します。`[T: Codec]` を持つメソッドからは JSON・TOML・YAML の変換を使えます。`Map[Int, Int]` などは呼び出し位置で制約違反になります。
+
+フィールドに `async fn(Input) -> String effects { Async }` を保持し、`await route.handle(input)` で呼び出せます。クロージャーが取り込む値には Send が必要で、効果はフィールドの型に合わせます。中断する処理はコールバックに書きます。Native Core では動的メソッド自体に中断用フレームが必要な場合はコンパイルできません。

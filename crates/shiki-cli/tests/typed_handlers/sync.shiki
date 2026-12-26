@@ -1,0 +1,12 @@
+trait Handler { fn handle(self: Self) -> Int }
+trait JsonHandler[T] { fn call(self: Self, input: T) -> Int }
+struct Adapter[T, H] { value: T, handler: H }
+impl[T, H: JsonHandler[T]] Handler for Adapter[T, H] {
+  fn handle(self: Self) -> Int { self.handler.call(self.value) }
+}
+struct Twice {}
+impl JsonHandler[Int] for Twice { fn call(self: Self, input: Int) -> Int { input * 2 } }
+fn main() effects { Console } {
+  let h: dyn Handler = Adapter { value: 21, handler: Twice {} }
+  println(h.handle())
+}

@@ -970,3 +970,8 @@ pub fn component_type(g: resolve.Globals, t: Ty, seen: Array[String]) -> Result[
   }
   Ok((text, known))
 }
+
+// An internal symbol, never a name that source can declare.
+pub fn entry_key(path: String, op: String, t: Ty) -> String {
+  "\0codec:" + path + "\0" + op + "\0" + types.show(t)
+}

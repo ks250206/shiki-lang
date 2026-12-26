@@ -82,6 +82,21 @@ fn trait_requires_stage2(tokens: &[TokenView<'_>], at: usize) -> Option<&'static
         params = found;
         j = close + 1;
     }
+    if !own
+        && params
+            .iter()
+            .any(|p| p.len() > 2 && p[1].text == ":" && p.iter().any(|t| t.text == "["))
+    {
+        return Some("generic impl bound");
+    }
+    if !own
+        && params.iter().any(|p| {
+            p.windows(2)
+                .any(|w| matches!(w[0].text, ":" | "+") && w[1].text == "Codec")
+        })
+    {
+        return Some("Codec-bound method");
+    }
     if own && bounded(&params) {
         return Some("bounded trait type parameter");
     }
@@ -135,7 +150,7 @@ fn trait_requires_stage2(tokens: &[TokenView<'_>], at: usize) -> Option<&'static
         }
         j += 1;
     }
-    if j >= n || (!own && !target) {
+    if j >= n {
         return None;
     }
     let end = bracketed(tokens, j).1;
@@ -149,7 +164,15 @@ fn trait_requires_stage2(tokens: &[TokenView<'_>], at: usize) -> Option<&'static
                 && text(i + 2) == "["
                 && bounded(&bracketed(tokens, i + 2).0) =>
             {
-                return Some("bounded trait method type parameter");
+                if own || target {
+                    return Some("bounded trait method type parameter");
+                }
+                if bracketed(tokens, i + 2).0.iter().any(|p| {
+                    p.windows(2)
+                        .any(|w| matches!(w[0].text, ":" | "+") && w[1].text == "Codec")
+                }) {
+                    return Some("Codec-bound method");
+                }
             }
             _ => {}
         }
@@ -169,6 +192,22 @@ fn lexical_requires_stage2_tokens(tokens: &[TokenView<'_>]) -> Option<&'static s
     let n = tokens.len();
     for i in 0..n {
         let w = tokens[i].text;
+        if w == "struct" && i + 2 < n {
+            let open = if tokens[i + 2].text == "[" {
+                bracketed(tokens, i + 2).1 + 1
+            } else {
+                i + 2
+            };
+            if tokens.get(open).is_some_and(|t| t.text == "{")
+                && bracketed(tokens, open).0.iter().any(|field| {
+                    field
+                        .windows(3)
+                        .any(|w| w[0].text == ":" && w[1].text == "async" && w[2].text == "fn")
+                })
+            {
+                return Some("async callback field");
+            }
+        }
         if w == "dyn" {
             let mut j = i + 1;
             if j < n && tokens[j].kind == Kind::Ident {
@@ -741,6 +780,9 @@ fn program_requires_stage2(program: &Program) -> Option<&'static str> {
     }
     for i in &program.impls {
         for m in &i.methods {
+            if m.bounds.iter().any(|(_, b)| b.text == "Codec") {
+                return Some("Codec-bound method");
+            }
             if fn_uses_const_var(m, &i.generics) {
                 return Some("const generic value expression");
             }
@@ -1383,7 +1425,38 @@ fn convert[T, X: Conv[T]](x: X) -> T {
         }
     }
 
-    /// Whatever Stage 0 parses keeps its routing.
+    #[test]
+    fn codec_methods_require_stage2() {
+        for (src, expected) in [
+            (
+                "struct S {}\nimpl S { fn read[T: Codec](self: Self) {} }",
+                Some("Codec-bound method"),
+            ),
+            (
+                "struct Route { handle: async fn(Int) -> Int effects { Async } }",
+                Some("async callback field"),
+            ),
+            (
+                "fn use_it(f: async fn(Int) -> Int effects { Async }) {}",
+                None,
+            ),
+            (
+                "impl[T, H: JsonHandler[T]] Handler for Adapter[T, H] {}",
+                Some("generic impl bound"),
+            ),
+            ("fn read[T: Codec]() {}", None),
+            (
+                "struct S {}\nimpl S { fn read[T: Eq](self: Self) {} }",
+                None,
+            ),
+            ("// impl S { fn read[T: Codec](self: Self) {} }", None),
+        ] {
+            assert_eq!(lexical_requires_stage2(src), expected);
+            assert_eq!(stage0_only_reason(src, Guidance::Syntax), expected);
+        }
+    }
+
+    /// Stage 0 parses Codec methods but rejects them during checking.
     #[test]
     fn no_file_that_stage_0_parses_has_a_trait_form_of_adr_0393() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1400,7 +1473,7 @@ fn convert[T, X: Conv[T]](x: X) -> T {
             let found = (0..tokens.len())
                 .filter(|i| matches!(tokens[*i].text, "trait" | "impl"))
                 .find_map(|i| trait_requires_stage2(&tokens, i));
-            if found.is_some() {
+            if found.is_some() && found != Some("Codec-bound method") {
                 assert!(
                     shiki_syntax::parse_syntax(&text).is_err(),
                     "{}: {found:?}",

@@ -1,0 +1,67 @@
+struct Context { body: String }
+impl Context {
+  fn json_body[T: Codec](self: Self) -> Result[T, String] { Json.decode(self.body) }
+}
+trait Handler {
+  async fn handle(self: Self, ctx: Context) -> String effects { Async }
+}
+trait JsonHandler[T] {
+  async fn call(self: Self, input: T) -> String effects { Async }
+}
+struct Callback[T] { run: async fn(T) -> String effects { Async } }
+impl[T] JsonHandler[T] for Callback[T] {
+  async fn call(self: Self, input: T) -> String effects { Async } {
+    await self.run(input)
+  }
+}
+struct Adapter[T, H] { handler: H, marker: Option[T] }
+impl[T: Codec, H: JsonHandler[T]] Handler for Adapter[T, H] {
+  async fn handle(self: Self, ctx: Context) -> String effects { Async } {
+    match ctx.json_body[T]() {
+      Ok(input) => await self.handler.call(input),
+      Err(_) => "bad body",
+    }
+  }
+}
+struct Route { verb: String, path: String, handler: dyn Handler }
+struct App { routes: Array[Route] }
+impl App {
+  fn add[T: Codec](self: Self, verb: String, path: String, f: async fn(T) -> String effects { Async }) -> Self {
+    let adapter: Adapter[T, Callback[T]] = Adapter { handler: Callback { run: f }, marker: None }
+    let route = Route { verb, path, handler: adapter }
+    App { routes: self.routes.push(route) }
+  }
+  fn post_json[T: Codec](self: Self, path: String, f: async fn(T) -> String effects { Async }) -> Self {
+    self.add[T]("POST", path, f)
+  }
+  fn put_json[T: Codec](self: Self, path: String, f: async fn(T) -> String effects { Async }) -> Self {
+    self.add[T]("PUT", path, f)
+  }
+  fn patch_json[T: Codec](self: Self, path: String, f: async fn(T) -> String effects { Async }) -> Self {
+    self.add[T]("PATCH", path, f)
+  }
+  async fn dispatch(self: Self, verb: String, path: String, body: String) -> String effects { Async } {
+    for route in self.routes {
+      if route.verb == verb && route.path == path {
+        return await route.handler.handle(Context { body })
+      }
+    }
+    "missing"
+  }
+}
+struct Input { name: String }
+struct Update { id: Int }
+struct Patch { enabled: Bool }
+async fn create_user(x: Input) -> String effects { Async } { x.name }
+async fn update_user(x: Update) -> String effects { Async } { x.id.to_string() }
+async fn patch_user(x: Patch) -> String effects { Async } { if x.enabled { "on" } else { "off" } }
+async fn main() effects { Async, Console } {
+  let app = App { routes: [] }
+  let app = app.post_json[Input]("/users", create_user)
+  let app = app.put_json[Update]("/users", update_user)
+  let app = app.patch_json[Patch]("/users", patch_user)
+  println(await app.dispatch("POST", "/users", "{\"name\":\"Ada\"}"))
+  println(await app.dispatch("PUT", "/users", "{\"id\":42}"))
+  println(await app.dispatch("PATCH", "/users", "{\"enabled\":true}"))
+  println(await app.dispatch("POST", "/users", "{}"))
+}

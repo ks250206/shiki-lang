@@ -765,6 +765,13 @@ fn declared(cx: Context, t: types.Ty, name: String) -> Bool {
   }
 }
 
+fn async_field(cx: Context, t: types.Ty, name: String) -> Bool {
+  match field_type(cx, t, name) {
+    Some(types.Ty.TyFn(_, _, row)) => row.callback,
+    _ => false,
+  }
+}
+
 // The type of a field of a record or of an element of a tuple.
 fn field_type(cx: Context, t: types.Ty, name: String) -> Option[types.Ty] {
   let (q, args) = match t { types.Ty.TyNamed(q, args) => (q, args), _ => return None }
@@ -5949,6 +5956,20 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
   if cx.p.table.language.codecs || cx.p.table.fixed {
+    if ["Json.encode", "Json.encode_declared", "Json.encode_pretty", "Json.decode", "Json.decode_lenient", "Toml.encode", "Toml.decode", "Yaml.encode", "Yaml.decode"].contains(n.text) {
+      let data = if n.text.contains(".decode") { types.parts(result)[0] } else { inferred(cx, async_sm.values(cx.arena, id)[0])? }
+      let path = cx.p.g.modules[cx.p.functions[cx.source].home].path
+      if let Some(requests) = s.jobs.codecs {
+        // This pass discards the entire body. Only the queue escapes it.
+        let jobs = mono.Queue { codecs: Some(requests.push((path, n.text, data))), ..s.jobs }
+        return emit(cx, State { jobs, ..s }, at, ty, Op.Intrinsic(n.text, vs))
+      }
+      if let Some(i) = cx.p.by_name.get(codec.entry_key(path, n.text, data)) {
+        let f = cx.p.functions[i]
+        let (jobs, index) = mono.request(s.jobs, i, f, f.params, result, [], at)?
+        return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
+      }
+    }
     let hook = match n.text {
       "Csv.records" => "std.csv.native_records",
       "Csv.record_at" => "std.csv.native_record_at",
@@ -10066,6 +10087,14 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       let (s, length) = cfg.emit(s, at, Ty.Int, Op.Length(data))
       return emit(cx, s, at, t, Op.View(data, zero, length))
     },
+    ExprKind.Method(n) if async_field(cx, inferred(cx, c[0])?, n.text) => {
+      let receiver = inferred(cx, c[0])?
+      let field = mono.close(cx.p, field_type(cx, receiver, n.text).unwrap(), at)?
+      let index = field_index(cx, mono.close(cx.p, receiver, at)?, n.text, at)?
+      let (s, value) = emit(cx, s, at, field, Op.Field(vs[0], index))?
+      let row = match field { Ty.Function(_, _, r) => r, _ => return Err(hir.reject(at, "callback field")) }
+      return emit(cx, s, at, t, Op.Call(ir.Callee.Closure(value), vs[1..<vs.len()], row))
+    },
     ExprKind.Method(n) if ir.scientific("ad." + n.text).is_some() && !has_field(cx, inferred(cx, c[0])?, n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => Op.Intrinsic("ad." + n.text, vs),
     ExprKind.Method(n) if ir.scientific("tensor." + n.text).is_some() && is_tensor(mono.close(cx.p, inferred(cx, c[0])?, at)?) => Op.Intrinsic("tensor." + n.text, if n.text == "reshape" { [vs[0]] } else { vs }),
     ExprKind.Method(n) if cx.p.table.library && types.head(inferred(cx, c[0])?) == "Cell" && ["get", "set", "replace", "update"].contains(n.text) => {
@@ -10426,6 +10455,10 @@ pub fn reachable(p: hir.Package, root: String) -> Result[ir.Program, Problem] {
 }
 
 fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem] {
+  instances(p, root_jobs(p, root)?)
+}
+
+fn root_jobs(p: hir.Package, root: Option[String]) -> Result[mono.Queue, Problem] {
   for m in p.g.modules {
     if !p.table.native.numbers && !m.program.bitfields.is_empty() {
       return Err(hir.reject(ir.synthetic(), "binary layout"))
@@ -10457,7 +10490,37 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
   if root.is_some() && jobs.items.is_empty() {
     return Err(hir.reject(ir.synthetic(), "missing root"))
   }
-  instances(p, jobs)
+  Ok(jobs)
+}
+
+// Follow the same static calls, closures and trait selections as the final
+// lowering. No speculative IR is verified, serialized or executed.
+pub fn codec_requests(c: infer.Checked) -> Result[Array[(String, String, types.Ty)], Problem] {
+  let mut p = selected_package(c, features.native(), [])?
+  let plan = async_sm.plan(p)
+  let mut jobs = mono.Queue { codecs: Some([]), ..root_jobs(p, Some("main"))? }
+  let mut i = 0
+  while i < jobs.items.len() {
+    match function(p, plan, jobs, i) {
+      Ok((_, next, _)) => { jobs = next },
+      Err(d) if d.code == shapes.MISSING => {
+        p = add_instance(p, d.message)?
+        continue
+      },
+      Err(d) => return Err(d),
+    }
+    i += 1
+  }
+  Ok(jobs.codecs.unwrap())
+}
+
+pub fn native_with_codecs(c: infer.Checked, files: Array[(String, String)], entries: Map[String, String]) -> Result[ir.Program, Problem] {
+  let p = selected_package(c, features.native(), files)?
+  let mut names = p.by_name
+  for (key, name) in entries.iter() {
+    if let Some(index) = p.by_name.get(name) { names = names.insert(key, index) }
+  }
+  reachable(hir.Package { by_name: names, ..p }, "main")
 }
 
 // A problem inside the prelude (or a bundled std module dropping a WIT

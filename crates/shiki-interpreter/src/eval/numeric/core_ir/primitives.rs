@@ -43,7 +43,7 @@ pub(super) fn run(
         let V::Array(crate::array::Buffer::Bytes(packet), _) = &args[0] else {
             return Err(bad());
         };
-        let reply = crate::standard::normalization_packet(packet.bytes());
+        let reply = crate::standard::provider_packet(packet.bytes());
         return Ok(crate::bytes::dense(reply));
     }
     if name.starts_with("dense.") {

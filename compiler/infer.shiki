@@ -111,6 +111,10 @@ pub struct St {
   pub masked: Array[String],
   // The body of a `Task.all` worker closure, which is the task of one item.
   pub worker: Bool,
+  // The immediate method operand of await, and the scope outside the
+  // innermost async closure, also while checking nested sync closures.
+  pub awaited: Option[Span],
+  pub async_base: Int,
   pub contract: Bool,
   pub asserting: Bool,
   pub erased_body: Bool,
@@ -471,6 +475,7 @@ fn lookup(st: St, n: Name) -> (St, Option[(Ty, Bool)]) {
       let st = if local.decl.start < 0 { st } else { define(st, loc(st, n.span), local.decl) }
       let captured = st.closures.iter().any(fn(base: Int) { level < base })
       let t = res(st, local.ty)
+      let st = if level < st.async_base { St { messages: st.messages.push((n.span, t, "Task")), ..st } } else { st }
       (st, Some((t, local.mutable && !captured)))
     },
   }
@@ -691,7 +696,7 @@ fn associated_type(st: St, t: Ty, interface: String, args: Array[Ty], item: Stri
 }
 
 // Require the types that `values` give `names` to meet the bounds and the
-// equations of `params`. Unless `all`, only the traits that a module declares
+// equations of `params`. Unless `all`, only Codec and traits declared by a module
 // count as bounds: the callers check the standard ones where the type of a
 // parameter is the bounded one.
 fn demand(st: St, at: Span, home: Int, params: Array[ast.TypeParam], bounds: Array[ast.WhereBound], names: Array[String], values: Array[Ty], all: Bool) -> St {
@@ -700,7 +705,7 @@ fn demand(st: St, at: Span, home: Int, params: Array[ast.TypeParam], bounds: Arr
   let mut st = st
   for b in bounds {
     let name = resolve.canonical(st.g, home, resolve.head(b.bound))
-    if !all && (name == "Codec" || resolve.traits(st.g, name).is_empty()) { continue }
+    if !all && name != "Codec" && resolve.traits(st.g, name).is_empty() { continue }
     let index = match names.index_of(b.param.text) { Some(i) => i, None => continue }
     let args = lowered(st, home, resolve.arguments(b.bound), names, values)
     st = St { demands: st.demands.push((at, values[index], name, args)), ..st }
@@ -3904,7 +3909,7 @@ fn method_signature(st: St, home: Int, tr: ast.Trait, req: ast.Prototype, t: Ty,
   // The receiver tells `Self` and the parameters of the trait.
   let first = tr.generics.len() + 1
   if let Some(written) = explicit {
-    if performs {
+    if performs || bounds_of(req).iter().any(fn(b: ast.WhereBound) { resolve.head(b.bound) == "Codec" }) {
       if written.len() != req.generics.len() {
         return Err(type_argument_count(st, n.span, "method '" + n.text + "'", req.generics.len(), written.len()))
       }
@@ -3923,10 +3928,10 @@ fn method_signature(st: St, home: Int, tr: ast.Trait, req: ast.Prototype, t: Ty,
   Ok((settle(next)?, signature))
 }
 
-// The written type arguments of a trait method whose effects can name them.
+// Explicit arguments of a trait method used by its effects or codecs.
 fn effect_arguments(st: St, n: Name, sig: FnSig, explicit: Option[Array[TypeExpr]]) -> Result[Array[Option[Ty]], Problem] {
   match explicit {
-    Some(written) if types.has_applied_row(Ty.TyFn(sig.params, sig.result, sig.row)) => {
+    Some(written) if types.has_applied_row(Ty.TyFn(sig.params, sig.result, sig.row)) || bounds_of(sig.function.signature).iter().any(fn(b: ast.WhereBound) { resolve.head(b.bound) == "Codec" }) => {
       let own = sig.function.signature.generics.iter().filter(fn(p: ast.TypeParam) { p.name.text != "Self" }).collect()
       let own = resolve.generic_names(own)
       let first = sig.generics.len() - written.len()
@@ -4086,6 +4091,9 @@ fn trait_method(st: St, n: Name, t: Ty, wanted: Option[String]) -> Result[Option
 
 fn trait_call(st: St, e: Expr, n: Name, t: Ty, args: Array[Int], m: TraitMethod, wanted: Option[String], chosen: Option[Array[Ty]], explicit: Option[Array[TypeExpr]], hint: Option[Ty]) -> Out {
   let TraitMethod { home, interface: tr, required: req } = m
+  if req.asynchronous && st.awaited != Some(n.span) {
+    return Err(fail(st, n.span, "SHK-E002", "async method requires await"))
+  }
   let receiver = Some(st.arena[e.children[if wanted == None { 0 } else { 1 }]].span)
   let md = st.g.modules[home]
   let name = md.prefix + tr.name.text
@@ -4621,6 +4629,9 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       match st.g.methods.get(record) {
         Some(table) => match standard_method(st, t, table, n.text) {
           Some(sig) => {
+            if sig.asynchronous && st.awaited != Some(n.span) {
+              return Err(fail(st, n.span, "SHK-E002", "async method requires await"))
+            }
             if sig.visibility == ast.Visibility.Package && st.g.modules[sig.home].package != st.g.modules[st.m].package {
               return Err(fail(st, n.span, "SHK-N004", "method '" + n.text + "' is private"))
             }
@@ -4673,6 +4684,11 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
           }
           return Err(Problem { message: "no method '" + n.text + "' on " + types.show(t) + did_you_mean(n.text, names), ..p })
         },
+      }
+      if let Ty.TyFn(ps, r, row) = field {
+        if row.callback && st.awaited == Some(n.span) {
+          return apply(st, n, Ty.TyFn(ps, r, Row { callback: false, ..row }), args, false)
+        }
       }
       return apply(st, n, field, args, false)
     },
@@ -5015,7 +5031,11 @@ fn handed(st: St, child: Int, result: Ty, from: Int) -> St {
 fn task(st: St, v: Int) -> Out {
   let e = st.arena[v]
   match kind_of(st, v) {
-    Some(ExprKind.Method(_)) => return expr(st, v),
+    Some(ExprKind.Method(n)) => {
+      let outer = st.awaited
+      let (next, result) = expr(St { awaited: Some(n.span), ..st }, v)?
+      return Ok((St { awaited: outer, ..next }, result))
+    },
     Some(ExprKind.Handle(n)) => {
       if let Some(ExprKind.Var(owner)) = kind_of(st, e.children[0]) {
         if resolve.group_of(st.g, st.m, owner.text).is_some() {
@@ -6179,9 +6199,10 @@ fn closure(st: St, e: Expr, names: Array[Name], annotations: Array[Option[TypeEx
     }
     Row { labels: labels.sorted(), ..st.allowed }
   } else { types.substitute_row(resolve.row_of(st.g, st.m, st.generics, row)?, st.instance.0, st.instance.1) }
-  let st = St { chain: false, worker: false, contract: false, allowed: row, asynchronous, result: expected, loops: [], item: None, ..st }
+  let outer_base = st.async_base
+  let st = St { async_base: if asynchronous { base } else { outer_base }, chain: false, worker: false, contract: false, allowed: row, asynchronous, result: expected, loops: [], item: None, ..st }
   let (st, _) = expect(st, body, expected)?
-  let st = leave(St { chain: outer_chain, worker: outer_worker, contract: outer_contract, allowed: outer_allowed, asynchronous: outer_async, result: outer_result, loops: outer_loops, closures: outer_closures, item: outer_item, ..st }, base)
+  let st = leave(St { async_base: outer_base, chain: outer_chain, worker: outer_worker, contract: outer_contract, allowed: outer_allowed, asynchronous: outer_async, result: outer_result, loops: outer_loops, closures: outer_closures, item: outer_item, ..st }, base)
   Ok((st, Ty.TyFn(params, res(st, expected), Row { callback: asynchronous, ..row })))
 }
 
@@ -7903,7 +7924,7 @@ pub fn check_all(g: Globals, lenient: Bool) -> Result[(Checked, Array[Problem]),
 }
 
 fn blank(g: Globals, lenient: Bool, affine: moves.Rules) -> St {
-  St { lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], equalities: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], g, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, instance: ([], []), masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
+  St { lenient, problems: [], holes: [], all_holes: [], discards: [], performed: 0, pattern_types: Map.new(), associated: Map.new(), instances: Map.new(), named: [], items: [], equalities: [], calls: [], coercions: Map.new(), uses: [], selections: Map.new(), demands: [], g, awaited: None, async_base: 0, chain: false, m: 0, file: 0, arena: [], inf: types.new_inf(), locals: [], scope: Map.new(), closures: [], keys: [], comparisons: [], conversions: [], codec_bounds: [], affine, copied: [], const_args: [], methods: [], messages: [], obligations: [], pending: [], hint: None, result: Ty.TyUnit, generics: [], loops: [], asynchronous: false, worker: false, allowed: Row { labels: [], tail: None, callback: false }, caller: "", bounds: [], parameters: [], within: None, instance: ([], []), masked: [], contract: false, asserting: false, erased_body: false, item: None, defs: Map.new(), types: Map.new(), entries: [] }
 }
 
 // Whether the type of a closed choice meets the bounds of its impl. Code that

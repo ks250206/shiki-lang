@@ -1,0 +1,8 @@
+struct Context { body: String }
+impl Context {
+  fn json_body[T: Codec](self: Self) -> Result[T, String] { Json.decode(self.body) }
+}
+fn main() effects { Console } {
+  let ctx = Context { body: "42" }
+  println(ctx.json_body[Int]())
+}

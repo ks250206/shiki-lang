@@ -1,0 +1,10 @@
+struct Route { handle: async fn(Int) -> Int effects { Async } }
+async fn plus(x: Int) -> Int effects { Async } { x + 1 }
+async fn main() effects { Async, Console } {
+  let r = Route { handle: plus }
+  println(await r.handle(41))
+  let offset = 3
+  let s = Route { handle: async fn(x: Int) -> Int effects { Async } { x + offset } }
+  let f = s.handle
+  println(await f(40))
+}

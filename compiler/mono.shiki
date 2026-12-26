@@ -20,6 +20,8 @@ pub struct Job { pub rows: Array[types.Row], pub declaration: Option[(Int, Int)]
 // Deterministic specialization queue: `items` keeps the exact append-only
 // emission order (0, 1, 2, ...), while side indices answer lookups in O(1).
 pub struct Queue {
+  // Only the discovery pass collects concrete format operations (ADR 0410).
+  pub codecs: Option[Array[(String, String, Ty)]],
   pub items: Array[Job],
   pub index: Map[String, Int],
   pub plain: Map[Int, Int],
@@ -28,7 +30,7 @@ pub struct Queue {
 }
 
 pub fn empty() -> Queue {
-  Queue { items: [], index: Map.new(), plain: Map.new(), declarations: Map.new(), lifted: Map.new() }
+  Queue { codecs: None, items: [], index: Map.new(), plain: Map.new(), declarations: Map.new(), lifted: Map.new() }
 }
 
 fn target_key(target: Target) -> String {
