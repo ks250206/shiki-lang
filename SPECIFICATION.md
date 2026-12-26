@@ -1127,6 +1127,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0438](specification/0438-vscode-guide-budget-and-wasmgc-deploy-e2e.md) | VS Code のガイドと予算検査、WasmGC の配布とブラウザ実機テスト |
 | [ADR 0439](specification/0439-wasmgc-inmodule-depth-and-site-stack.md) | WasmGC モジュール内での呼び出し深さと呼び出し位置の管理 |
 | [ADR 0440](specification/0440-wasmgc-exact-bigint.md) | WasmGC の BigInt を JavaScript の externref で保持 |
+| [ADR 0441](specification/0441-native-abiv4-baseline-and-perf-attribution.md) | Native ABI v4 の性能基準と実行時間の帰属 |
 
 ## 15. 保留事項
 

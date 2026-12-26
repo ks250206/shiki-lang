@@ -61,7 +61,7 @@ from native_measure import (  # noqa: E402
     summary as stats_summary,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 LANGARENA_PINNED_SHA = "d16f6f6"
 EXTERNAL_PINNED_SHA = "5c9e6c6"
 ARENA_DIR = ROOT / "benchmarks" / "langarena"
@@ -188,8 +188,8 @@ def _sensitive_tokens() -> list[tuple[str, str]]:
     except Exception:
         user = os.environ.get("USER") or os.environ.get("USERNAME") or ""
     if user and len(user) >= 3 and user.lower() not in ("root", "user", "admin", "runner"):
-        tokens.append((f"/home/{user}", "<HOME>"))
-        tokens.append((f"/Users/{user}", "<HOME>"))
+        for root in ("/home", "/Users"):
+            tokens.append((f"{root}/{user}", "<HOME>"))
         tokens.append((user, "<USER>"))
     # Sort longest first so full paths replace before embedded usernames.
     seen: set[str] = set()
@@ -467,10 +467,12 @@ def parse_native_counts(stderr_text: str) -> dict | None:
     return {"raw": counts, "derived": derived}
 
 
-def classify_bottlenecks(parsed_counts: dict | None, elapsed_ms: float | None = None) -> dict:
-    """Attribute dominant runtime cost categories from `shiki-rt` counters without double-counting."""
+def classify_bottlenecks(parsed_counts: dict | None, elapsed_ms: float | None = None,
+                         *, rate_elapsed_ms: float | None = None) -> dict:
+    """Estimate wall-time shares using heuristic ns weights, never sampled CPU time."""
     if not parsed_counts:
-        return {"primary": ["unmeasured"], "shares": {}, "ratesPerMs": {}, "reuseHitRate": None}
+        return {"source": "counter_estimate", "primary": ["unmeasured"], "shares": {},
+                "ratesPerMs": {}, "reuseHitRate": None}
     raw = parsed_counts["raw"]
     derived = parsed_counts["derived"]
 
@@ -503,20 +505,28 @@ def classify_bottlenecks(parsed_counts: dict | None, elapsed_ms: float | None = 
         ),
         "opcode_sync": opcode_count * 2.0 + sync_reload * 3.0,
     }
-    total_score = sum(scores.values())
-    shares = {
-        k: (round(v / total_score, 4) if total_score > 0 else 0.0)
-        for k, v in scores.items()
-    }
-    ranked = sorted(shares.items(), key=lambda kv: kv[1], reverse=True)
-    primary = [k for k, share in ranked if share >= 0.15][:3]
-    if not primary:
-        primary = [ranked[0][0]] if total_score > 0 else ["compute_bound"]
+    # The counters cover only part of execution. Scale them down proportionally
+    # on overshoot (e.g. parallel work), but never inflate them to fill idle time.
+    estimated_ns = sum(scores.values())
+    wall_ns = None
+    if elapsed_ms and math.isfinite(elapsed_ms) and elapsed_ms > 0:
+        wall_ns = max(1, round(elapsed_ms * 1e6))
+    shares = {}
+    primary = ["unmeasured"]
+    if wall_ns:
+        denominator = max(wall_ns, estimated_ns)
+        shares = {key: value / denominator for key, value in scores.items()}
+        shares["unexplained_compute"] = max(0.0, 1.0 - estimated_ns / denominator)
+        ranked = sorted(shares, key=shares.get, reverse=True)
+        primary = [key for key in ranked if shares[key] >= 0.15][:3]
     if derived["leaked_allocs"] != 0:
         primary.append("memory_leak")
 
     rates: dict[str, float] = {}
-    if elapsed_ms and elapsed_ms > 0:
+    # Legacy LangArena throughput rates refer to the internal timed loop.
+    if rate_elapsed_ms is not None:
+        elapsed_ms = rate_elapsed_ms
+    if elapsed_ms and math.isfinite(elapsed_ms) and elapsed_ms > 0:
         rates = {
             "allocsPerMs": round(alloc_count / elapsed_ms, 2),
             "rcOpsPerMs": round(rc_ops / elapsed_ms, 2),
@@ -535,6 +545,10 @@ def classify_bottlenecks(parsed_counts: dict | None, elapsed_ms: float | None = 
         else None
     )
     return {
+        "source": "counter_estimate",
+        "wallNs": wall_ns,
+        "estimatedOverheadNs": estimated_ns,
+        "capped": estimated_ns > wall_ns if wall_ns else None,
         "primary": primary,
         "shares": shares,
         "ratesPerMs": rates,
@@ -1226,6 +1240,9 @@ def measure_langarena(
                 rate_elapsed_ms = wall_ns / 1e6 if wall_ns > 0 else None
                 rate_basis = f"{chosen_input}:instrumented_wall"
 
+            # Process-wide counters include setup and warmup outside the
+            # internal timer. Only a matching per-task wall sample is valid.
+            uninst_wall = chosen_rows.get(task_name, {}).get("shikiWallMedianNs")
             attr_entry = {
                 "input": chosen_input,
                 "rankedByInput": rank_input,
@@ -1240,7 +1257,10 @@ def measure_langarena(
                 "rankedRatioVsGo": task_rows[task_name].get("ratioVsGo"),
                 "timedOut": bool(task_rows[task_name].get("timedOut")),
                 "counts": counts,
-                "attribution": classify_bottlenecks(counts, rate_elapsed_ms),
+                "attribution": classify_bottlenecks(
+                    counts if ok else None, uninst_wall / 1e6 if uninst_wall else None,
+                    rate_elapsed_ms=rate_elapsed_ms,
+                ),
             }
             if perf_stat:
                 attr_entry["perfStat"] = run_with_perf_stat(
@@ -1272,6 +1292,22 @@ def _load_external_module(external_dir: Path):
     return module
 
 
+SCIMARK_KERNELS = {
+    "FFT (1024)": "FFT", "SOR (100x100)": "SOR", "MonteCarlo": "MonteCarlo",
+    "Sparse matmult (1000)": "SparseMatMult", "LU (100x100)": "LU",
+}
+
+
+def parse_scimark_kernels(stdout: str) -> dict[str, float]:
+    scores = {}
+    for label, name in SCIMARK_KERNELS.items():
+        matches = re.findall(rf"^{re.escape(label)}:\s+([0-9.]+) MFLOPS$", stdout, re.M)
+        if len(matches) != 1 or float(matches[0]) <= 0:
+            raise ValueError(f"missing, ambiguous or invalid SciMark score for {name}")
+        scores[name] = float(matches[0])
+    return scores
+
+
 def measure_external(
     cli: Path,
     work: Path,
@@ -1285,6 +1321,7 @@ def measure_external(
     timeout: int,
     allow_unpinned: bool,
     extra_env: dict[str, str] | None,
+    onebrc_rows: int | None = None,
 ) -> dict:
     ext_sha = verify_pinned_checkout(external_dir, EXTERNAL_PINNED_SHA, allow_unpinned)
     module = _load_external_module(external_dir)
@@ -1298,9 +1335,13 @@ def measure_external(
     for bench in module.BENCHMARKS:
         if program_filter and program_filter.lower() not in bench.name.lower():
             continue
-        if bench.suite == "1brc":
-            module.ensure_onebrc_data({"PYTHON": sys.executable}, module.ONEBRC_ROWS)
         expected = (module.EXPECTED_DIR / f"{bench.slug}.txt").read_text(encoding="utf-8")
+        if bench.suite == "1brc":
+            rows = onebrc_rows or module.ONEBRC_ROWS
+            module.ensure_onebrc_data({"PYTHON": sys.executable}, rows)
+            bench.args = [module.onebrc_data(rows), "--full"]
+            if rows != module.ONEBRC_ROWS:
+                expected = None
         prog_dir = suite_dir / bench.slug
         prog_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1315,6 +1356,14 @@ def measure_external(
         if has_go:
             go_exe = _build_go(bench.go, external_dir, prog_dir / "go-bin")
             impls.append(("go", [str(go_exe), *bench.args]))
+
+        if expected is None:
+            if not has_go:
+                raise RuntimeError("non-default 1BRC input requires Go for output verification")
+            reference = subprocess.check_output([go_exe, *bench.args], cwd=cwd, text=True, timeout=timeout)
+            if f"1BRC: {rows} rows " not in reference:
+                raise RuntimeError("wrong 1BRC input size")
+            expected = module.normalise(reference)
 
         samples: dict[str, list[dict]] = {label: [] for label, _ in impls}
         for is_timed, count in ((False, warmup), (True, iterations)):
@@ -1340,6 +1389,7 @@ def measure_external(
                         m = module.SCIMARK_RE.search(stdout)
                         if m:
                             sample["mflops"] = float(m.group(1))
+                            sample["kernels"] = parse_scimark_kernels(stdout)
                     if is_timed:
                         samples[label].append(sample)
 
@@ -1382,6 +1432,18 @@ def measure_external(
             "ratioVsGo": ratio_vs_go,
         }
 
+        if bench.suite == "1brc":
+            prog_entry["rows"] = rows
+            prog_entry["dataSha256"] = file_digest(cwd / bench.args[0])
+        if bench.metric == "scimark_mflops":
+            kernels = {}
+            for key in SCIMARK_KERNELS.values():
+                shiki = statistics.median(s["kernels"][key] for s in samples["shiki"])
+                go = statistics.median(s["kernels"][key] for s in samples["go"]) if has_go else None
+                kernels[key] = dict(shikiMflops=shiki, goMflops=go,
+                                    ratioVsGo=round(go / shiki, 4) if go else None)
+            prog_entry["kernels"] = kernels
+
         if attribute:
             _, inst_exe = _build_shiki_core(
                 cli,
@@ -1398,7 +1460,7 @@ def measure_external(
             prog_entry["counts"] = counts
             prog_entry["countsVerified"] = ok
             prog_entry["instrumentedWallNs"] = inst_wall_ns
-            prog_entry["attribution"] = classify_bottlenecks(counts, shiki_med_ms)
+            prog_entry["attribution"] = classify_bottlenecks(counts if ok else None, shiki_med_ms)
             if perf_stat:
                 prog_entry["perfStat"] = run_with_perf_stat(
                     [str(shiki_exe), *shiki_args], env=_exec_env(), cwd=cwd, timeout=timeout
@@ -1504,7 +1566,9 @@ def measure_collections(
             counts = parse_native_counts(res.stderr.decode(errors="replace"))
             entry["counts"] = counts
             entry["countsVerified"] = res.returncode == 0 and out == expected
-            entry["attribution"] = classify_bottlenecks(counts, entry["fullMedianMs"])
+            entry["attribution"] = classify_bottlenecks(
+                counts if entry["countsVerified"] else None, full_wall["medianNs"] / 1e6
+            )
 
         cases_out[name] = entry
 
@@ -1574,7 +1638,9 @@ def measure_native_suite(
             counts = parse_native_counts(res.stderr.decode(errors="replace"))
             entry["counts"] = counts
             entry["countsVerified"] = res.returncode == 0 and out == expected
-            entry["attribution"] = classify_bottlenecks(counts, exec_med_ms)
+            entry["attribution"] = classify_bottlenecks(
+                counts if entry["countsVerified"] else None, row["process"]["medianNs"] / 1e6
+            )
 
         cases_out[label] = entry
 
@@ -2643,6 +2709,10 @@ def render_markdown(report: dict) -> str:
         lines += [
             "## Top-10 Slowest Workloads vs Go & Bottleneck Attribution",
             "",
+            "Primary categories are **counter estimates**. `unexplained_compute` is the remaining wall time "
+            "(including uncounted work). Without a matching wall sample, shares are unmeasured. "
+            "Hardware measurements are separate (`perfStat`).",
+            "",
             "Counter semantics match `crates/shiki-rt/c/memory.c`: `Frame init` (`frame_init_bytes`) is frame slot `memset`, "
             "`Heap zero-init` (`zero_init_bytes`) is successful `calloc` zeroing, and `Copy (CoW)` shows total `copy_bytes` "
             "with its `cow_bytes` subset in parentheses (never summed).",
@@ -2656,8 +2726,8 @@ def render_markdown(report: dict) -> str:
                 "",
             ]
         lines += [
-            "| # | Suite | Workload | Ranked Shiki (ms) | Go (ms) | Shiki / Go | Attr Input (ms) | Allocs | RC ops | Frames (Frameless %) | Frame init | Heap zero-init | Copy (CoW subset) | Primary Bottlenecks |",
-            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+            "| # | Suite | Workload | Ranked Shiki (ms) | Go (ms) | Shiki / Go | Attr Input (ms) | Allocs | RC ops | Frames (Frameless %) | Frame init | Heap zero-init | Copy (CoW subset) | Unexplained | Primary Bottlenecks |",
+            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
         ]
         for idx, item in enumerate(top10, 1):
             counts = item.get("counts") or {}
@@ -2670,6 +2740,8 @@ def render_markdown(report: dict) -> str:
                 else (_fmt_num(raw.get("frame_count"), 0))
             )
             prim = ", ".join((item.get("attribution") or {}).get("primary", [])) or "—"
+            residual = (item.get("attribution") or {}).get("shares", {}).get("unexplained_compute")
+            residual_cell = f"{residual:.2%}" if residual is not None else "—"
             if item.get("timedOut"):
                 shiki_cell = f"TIMEOUT (>{item.get('timeoutSeconds', '?')}s)"
                 ratio_cell = "TIMEOUT"
@@ -2694,7 +2766,7 @@ def render_markdown(report: dict) -> str:
                 f"{ratio_cell} | {attr_cell} | "
                 f"{_fmt_num(raw.get('alloc_count'), 0)} | {_fmt_num(der.get('rc_ops'), 0)} | "
                 f"{frames_str} | {_fmt_bytes(der.get('frame_init_bytes'))} | "
-                f"{_fmt_bytes(der.get('heap_zero_init_bytes'))} | {copy_cell} | `{prim}` |"
+                f"{_fmt_bytes(der.get('heap_zero_init_bytes'))} | {copy_cell} | {residual_cell} | `{prim}` |"
             )
         lines.append("")
 
