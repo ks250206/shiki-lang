@@ -477,7 +477,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 336,
-      "binary_bytes": 604536
+      "binary_bytes": 596448
      }
     },
     "native/baseline/arrays": {
@@ -498,7 +498,7 @@
       "copy_bytes": 8192,
       "cow_bytes": 8192,
       "frame_init_bytes": 288,
-      "binary_bytes": 604504
+      "binary_bytes": 596424
      }
     },
     "native/baseline/parallel": {
@@ -509,7 +509,7 @@
       "reload_count": 2048,
       "core_functions": 3,
       "cow_bytes": 0,
-      "binary_bytes": 622056
+      "binary_bytes": 638648
      }
     },
     "native/baseline/slots": {
@@ -517,8 +517,8 @@
      "metrics": {
       "alloc_count": 2,
       "requests": 4,
-      "retain_count": 2,
-      "release_count": 4,
+      "retain_count": 1,
+      "release_count": 3,
       "cow_count": 0,
       "frame_count": 1,
       "opcode_count": 6,
@@ -530,7 +530,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 240,
-      "binary_bytes": 604536
+      "binary_bytes": 604640
      }
     },
     "native/direct_calls/options": {
@@ -551,7 +551,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 240,
-      "binary_bytes": 608704
+      "binary_bytes": 608816
      }
     },
     "native/direct_calls/presence": {
@@ -572,7 +572,7 @@
       "copy_bytes": 9,
       "cow_bytes": 6,
       "frame_init_bytes": 384,
-      "binary_bytes": 608672
+      "binary_bytes": 604680
      }
     },
     "native/direct_calls/scalars": {
@@ -593,7 +593,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 144,
-      "binary_bytes": 604536
+      "binary_bytes": 596448
      }
     },
     "native/fixed_adt/trees": {
@@ -614,7 +614,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 9437424,
-      "binary_bytes": 608704
+      "binary_bytes": 604720
      }
     },
     "native/reuse/ast": {
@@ -635,7 +635,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 75280992,
-      "binary_bytes": 616896
+      "binary_bytes": 608816
      }
     },
     "native/reuse/red_black": {
@@ -656,7 +656,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 349464576,
-      "binary_bytes": 625120
+      "binary_bytes": 621136
      }
     },
     "native/reuse/tree_shared": {
@@ -677,7 +677,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 314611392,
-      "binary_bytes": 604608
+      "binary_bytes": 604720
      }
     },
     "native/reuse/tree_unique": {
@@ -698,7 +698,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 314611392,
-      "binary_bytes": 604608
+      "binary_bytes": 604720
      }
     },
     "native/sroa/adt": {
@@ -719,7 +719,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 96,
-      "binary_bytes": 604536
+      "binary_bytes": 596448
      }
     },
     "native/sroa/codec": {
@@ -740,70 +740,70 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 96,
-      "binary_bytes": 604536
+      "binary_bytes": 596448
      }
     },
     "native/value_adt": {
      "inputSha256": "371c50626bc9d2025dc5b81687ecfee4b05998662b5323aa03f16355c973efc2",
      "metrics": {
-      "alloc_count": 75883,
-      "requests": 95865,
-      "retain_count": 1486144,
-      "release_count": 1562027,
+      "alloc_count": 75819,
+      "requests": 95673,
+      "retain_count": 1354144,
+      "release_count": 1429963,
       "cow_count": 30744,
       "frame_count": 1,
-      "opcode_count": 1043068,
+      "opcode_count": 1043004,
       "sync_count": 256277,
       "reload_count": 130000,
       "core_functions": 7,
-      "requested_bytes": 28602848,
-      "payload_bytes": 12398224,
-      "copy_bytes": 8897536,
+      "requested_bytes": 28585824,
+      "payload_bytes": 12396688,
+      "copy_bytes": 8897408,
       "cow_bytes": 2723904,
       "frame_init_bytes": 384,
-      "binary_bytes": 657960
+      "binary_bytes": 653976
      }
     },
     "native/value_text": {
      "inputSha256": "98d270f5fbde9e1f200657e8d795a13735c4c56991d7d268e4da150fd913f0e3",
      "metrics": {
-      "alloc_count": 65625,
-      "requests": 68887,
-      "retain_count": 22045,
-      "release_count": 87670,
-      "cow_count": 4411,
-      "frame_count": 42815,
-      "opcode_count": 237670,
+      "alloc_count": 56814,
+      "requests": 60054,
+      "retain_count": 4456,
+      "release_count": 61270,
+      "cow_count": 11,
+      "frame_count": 42804,
+      "opcode_count": 233248,
       "sync_count": 122413,
-      "reload_count": 113611,
+      "reload_count": 113600,
       "core_functions": 22,
-      "requested_bytes": 13350690,
-      "payload_bytes": 3938296,
-      "copy_bytes": 101085,
-      "cow_bytes": 18847,
-      "frame_init_bytes": 8277504,
-      "binary_bytes": 678976
+      "requested_bytes": 12291720,
+      "payload_bytes": 3726832,
+      "copy_bytes": 77819,
+      "cow_bytes": 47,
+      "frame_init_bytes": 8276448,
+      "binary_bytes": 679080
      }
     },
     "regression/containers": {
      "inputSha256": "6a7cd686473aa07542ae3985b041ddcdd1d852fc33c743759efed05a3caf2092",
      "metrics": {
-      "alloc_count": 120320,
-      "requests": 141658,
-      "retain_count": 124342,
-      "release_count": 244662,
+      "alloc_count": 100320,
+      "requests": 81658,
+      "retain_count": 44377,
+      "release_count": 144697,
       "cow_count": 20000,
-      "frame_count": 84231,
-      "opcode_count": 321526,
+      "frame_count": 64231,
+      "opcode_count": 301526,
       "sync_count": 184715,
-      "reload_count": 128228,
+      "reload_count": 108228,
       "core_functions": 34,
-      "requested_bytes": 13572992,
-      "payload_bytes": 3678808,
-      "copy_bytes": 133208,
+      "requested_bytes": 8220992,
+      "payload_bytes": 3198808,
+      "copy_bytes": 61208,
       "cow_bytes": 20000,
-      "frame_init_bytes": 15785664,
-      "binary_bytes": 699888
+      "frame_init_bytes": 13865664,
+      "binary_bytes": 691800
      }
     },
     "regression/iterators": {
@@ -824,49 +824,49 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 38401632,
-      "binary_bytes": 641680
+      "binary_bytes": 633592
      }
     },
     "regression/json": {
      "inputSha256": "09973a162a3e5b1b13848ecd37ab27428da42b9d17336b2f7b134d7102a46e29",
      "metrics": {
-      "alloc_count": 81343,
-      "requests": 112071,
-      "retain_count": 251019,
-      "release_count": 332362,
+      "alloc_count": 79343,
+      "requests": 102069,
+      "retain_count": 138346,
+      "release_count": 217689,
       "cow_count": 20001,
-      "frame_count": 107344,
-      "opcode_count": 326693,
-      "sync_count": 106354,
-      "reload_count": 99674,
+      "frame_count": 105344,
+      "opcode_count": 304692,
+      "sync_count": 104354,
+      "reload_count": 97674,
       "core_functions": 126,
-      "requested_bytes": 13615669,
-      "payload_bytes": 4954457,
-      "copy_bytes": 905843,
+      "requested_bytes": 12472742,
+      "payload_bytes": 4606884,
+      "copy_bytes": 892063,
       "cow_bytes": 28001,
-      "frame_init_bytes": 25139136,
-      "binary_bytes": 1153784
+      "frame_init_bytes": 25715136,
+      "binary_bytes": 1141608
      }
     },
     "regression/text": {
      "inputSha256": "adff570597c829cf5550b9c18f5134c0b9180b94b9d291bfffba5c15e5bb07f7",
      "metrics": {
-      "alloc_count": 53785,
-      "requests": 69806,
-      "retain_count": 91564,
-      "release_count": 145349,
+      "alloc_count": 45785,
+      "requests": 45806,
+      "retain_count": 68673,
+      "release_count": 114458,
       "cow_count": 1,
       "frame_count": 22892,
-      "opcode_count": 207136,
+      "opcode_count": 195136,
       "sync_count": 53788,
       "reload_count": 45786,
       "core_functions": 3,
-      "requested_bytes": 7797068,
-      "payload_bytes": 1877256,
-      "copy_bytes": 91614,
+      "requested_bytes": 5647288,
+      "payload_bytes": 1685256,
+      "copy_bytes": 53834,
       "cow_bytes": 3,
       "frame_init_bytes": 4395648,
-      "binary_bytes": 620960
+      "binary_bytes": 616968
      }
     },
     "simd/dot_scalar": {
@@ -887,11 +887,11 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 288240,
-      "binary_bytes": 612768
+      "binary_bytes": 604680
      }
     }
    },
-   "revision": "7d0c15120072b7310dfde3ee1597bd1a0eb693d2",
+   "revision": "2f5ca9d6f2a07f4c8d9185d9b050523cb3e23235",
    "cc": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)"
   }
