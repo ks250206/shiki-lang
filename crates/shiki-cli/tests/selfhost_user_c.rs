@@ -166,6 +166,13 @@ fn static_and_dynamic_match_c_and_seed() {
         ok(app(dir).args(["--policy", "dynamic.json"]))
             .starts_with(b"Err(\"C library does not match the linked archive\")")
     );
+    // Force boxed scalar results across consecutive imports so the selector
+    // exercises both values of bit 2, regardless of the first import's ID.
+    ok(build(dir, "core").env("SHIKI_NATIVE_OPT_DISABLE", "option-repr"));
+    assert_eq!(
+        balanced(app(dir).args(["--policy", "dynamic.json"])),
+        expected
+    );
 }
 
 #[test]

@@ -52,20 +52,9 @@ static double ad_float(Slot x) {
 static Slot ad_real(double x) {
   return (Slot){.kind = FLOAT64, .word = (int64_t)fmBits(x)};
 }
-// Low two bits select the tape. On both sites the caller also specifies
-// whether Result[heap payload, String] uses the payload's owner directly.
-enum { AD_UNBOXED = 4 };
 // Consume the payload even when allocation fails.
-static U ad_result(Context *ctx, Frame *f, const Site *s, Slot payload,
-                   int err) {
-  if (s->imm & AD_UNBOXED) {
-    assert(payload.owner);
-    payload.inner = payload.kind;
-    payload.kind = err ? NICHE_ERR : NICHE_OK;
-    payload.word = err;
-    f->slots[s->dst] = payload;
-    return 0;
-  }
+static U boxed_result(Context *ctx, Frame *f, const Site *s, Slot payload,
+                      int err) {
   Header *h = allocate_fixed(f, 1);
   if (!h) {
     release(f, &payload);
@@ -78,6 +67,19 @@ static U ad_result(Context *ctx, Frame *f, const Site *s, Slot payload,
   h->tag = err;
   f->slots[s->dst] = (Slot){
       .kind = VARIANT, .owner = h, .ptr = h->fields, .u.len = 1, .word = err};
+  return 0;
+}
+// Only AD sites use the low two bits for the tape and bit 2 for the
+// owner-backed representation of Result[heap payload, String].
+enum { AD_UNBOXED = 4 };
+static U ad_result(Context *ctx, Frame *f, const Site *s, Slot payload,
+                   int err) {
+  if (!(s->imm & AD_UNBOXED)) return boxed_result(ctx, f, s, payload, err);
+  assert(payload.owner);
+  payload.inner = payload.kind;
+  payload.kind = err ? NICHE_ERR : NICHE_OK;
+  payload.word = err;
+  f->slots[s->dst] = payload;
   return 0;
 }
 static U ad_error(Context *ctx, Frame *f, const Site *s, const char *message) {
