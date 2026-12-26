@@ -1662,3 +1662,25 @@ pub fn poly_rec[T: Codec](x: T, n: Int) -> Result[String, String] {
         );
     }
 }
+
+#[test]
+fn csv_record_cells_match_the_interpreter() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = resolve_stage2(dir.path());
+    verify_source_parity(
+        dir.path(),
+        stage.as_deref(),
+        "csv_cells",
+        r#"
+import std.csv as csv
+fn main() effects { Console } {
+  let opts = csv.options().with_header(false)
+  for text in ["", "\r\n", "\n,\n\n", ",", "\"\";a", "\"\" ,a", "\"\"\r\n,,", "\"a,b\",\"a\"\"b\",\r\n\r\n雪,,\"\",", "\"a\r\nb\",c", "a\rb", "\"broken", "a\"b", "\"a\"b", "x\r\n\"broken"] {
+    println(Csv.records(text, opts))
+    println(Csv.record_at(text, 0, opts))
+  }
+  println(Csv.columns("a,b,c\r\n,\"\",\"x,y\"\r\n", ','))
+}
+"#,
+    );
+}

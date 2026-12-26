@@ -210,10 +210,10 @@ static void entries(int repr, int through, int persistent) {
   Counts c = {0};
   Frame *f = root(&c);
   Slot *r = f->slots;
-  Slot initial = map(f, 100);
+  Slot initial = map(f, 100 + persistent);
   if (persistent) {
     Slot copy;
-    CHECK(edit_tree(f, initial, 0, number(-1), number(0), 1, &copy) == 1);
+    CHECK(edit_tree(f, initial, 0, number(100), number(0), 1, &copy) == 1);
     release(f, &initial);
     initial = copy;
   }
