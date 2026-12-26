@@ -1,13 +1,4 @@
-#include "../c/shiki_rt.h"
-#include "../c/memory.c"
-#include "../c/utf8.c"
-#include "../c/math.c"
-#include "../c/numbers.c"
-#include "../c/io.c"
-typedef struct { U code; const char *upper, *lower; } CaseMapping;
-#include "case.inc"
-#include "../c/values.c"
-#include "../c/maps.c"
+#include "runtime_values.h"
 
 U shiki_rt_trap(Context *ctx, const Trap *t) {
   (void)ctx;

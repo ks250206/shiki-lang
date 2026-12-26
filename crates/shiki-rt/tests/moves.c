@@ -6,18 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../c/shiki_rt.h"
-#include "../c/memory.c"
-#include "../c/utf8.c"
-#include "../c/math.c"
-#include "../c/numbers.c"
-#include "../c/io.c"
-typedef struct { U code; const char *upper, *lower; } CaseMapping;
-#include "case.inc"
-#include "../c/values.c"
-#include "../c/maps.c"
-#include "../c/dense.c"
-#include "../c/collections.c"
+#include "runtime_values.h"
 
 #define CHECK(x) ((x) ? (void)0 : failed(#x, __LINE__))
 static void failed(const char *what, int line) {

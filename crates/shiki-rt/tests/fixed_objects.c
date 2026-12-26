@@ -268,7 +268,6 @@ static void deep_chain(void) {
 static void shared_children(void) {
   Context ctx = {0};
   Counts c = {0};
-  Counts before = {0};
   Frame *f = root(&ctx, &c, 6);
   text(&ctx, f, 0, "x");
   U one[] = {0};
@@ -295,7 +294,6 @@ static void shared_children(void) {
 static void nested(void) {
   Context ctx = {0};
   Counts c = {0};
-  Counts before = {0};
   Frame *f = root(&ctx, &c, 4);
   U ids[] = {0};
   unsigned char moved[] = {1};
@@ -356,7 +354,6 @@ static void failures(void) {
 static void trap_unwind(void) {
   Context ctx = {0};
   Counts c = {0};
-  Counts before = {0};
   Frame *f = root(&ctx, &c, 3);
   text(&ctx, f, 0, "kept");
   U ids[] = {0};
@@ -378,7 +375,6 @@ static void trap_unwind(void) {
 static void tables(void) {
   Context ctx = {0};
   Counts c = {0};
-  Counts before = {0};
   Frame *f = root(&ctx, &c, 2);
   Table *t = new_table(f);
   assert(t && t->h.layout == PAYLOAD_TABLE && t->h.fields == &t->trie);

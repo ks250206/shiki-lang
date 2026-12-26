@@ -608,8 +608,11 @@ static const char *files_exists(char *path, const char *shown, int *found) {
 #endif
 
 #ifndef _WIN32
-// Declared here because strict POSIX modes hide it.
+// Strict POSIX modes can hide realpath. Fortified glibc already defines
+// an inline wrapper with compiler-specific attributes.
+#if !defined(__GLIBC__) || !__USE_FORTIFY_LEVEL || !defined(__fortify_function)
 char *realpath(const char *restrict, char *restrict);
+#endif
 // Open the directories of `starts`. One that is missing makes the policy
 // invalid, like a missing file root.
 static int policy_scopes(const char *policy) {

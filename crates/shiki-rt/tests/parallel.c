@@ -432,7 +432,7 @@ static void representations(Frame *f) {
     Slot shared = ints(f, 3, 100);
     a = packed(f, n, site, sizeof(Slot), 2);
     for (size_t i = 0; i < n; ++i) {
-      char s[32];
+      char s[64];
       snprintf(s, sizeof s, "text-%zu-with-a-long-tail", i);
       a.owner->fields[i] = i % 2 ? retain(f, shared) : text(f, s);
     }

@@ -8,16 +8,7 @@
 #include <time.h>
 #include <poll.h>
 #include <unistd.h>
-#include "../c/shiki_rt.h"
-#include "../c/memory.c"
-#include "../c/utf8.c"
-#include "../c/math.c"
-#include "../c/numbers.c"
-#include "../c/io.c"
-typedef struct { U code; const char *upper, *lower; } CaseMapping;
-#include "case.inc"
-#include "../c/values.c"
-#include "../c/maps.c"
+#include "runtime_values.h"
 
 static int host_exit = -1;
 // As in production, a cancellation is reported once.
@@ -827,6 +818,7 @@ int main(int argc, char **argv) {
     assert(frame);
     frame->counts = &counts;
     handles();
+    c_imports();
     host_finish();
     static const char *const invalid[] = {
         "{\"files\":{\"root\":\".\"}}", "{\"files\":{\"root\":\".\",\"allow\":[]}}",
