@@ -206,6 +206,7 @@ pub struct Host {
   pub print: Int,
   pub take: Int,
   pub string: Int,
+  pub trailer: Int,
   pub types: Int,
   pub globals: Int,
   pub helpers: Int,
@@ -655,7 +656,7 @@ pub fn functions(h: Host) -> Array[Function] {
 
   // show: a finished piece of standard output.
   out = out.push(define([text], [], [(1, i)], [
-    while_(flat([b, a, ARRAY_LEN, I32_LT_U]), flat([
+    while_(flat([b, a, ARRAY_LEN, if h.trailer == 0 { [] } else { i32c(h.trailer).concat(I32_SUB) }, I32_LT_U]), flat([
       i32c(0), i32c(3), a, b, gc(0x0d), uleb(h.string), [0xad], call(h.print), plus(b, 1), lset(1),
     ])),
     i32c(0), i32c(5), i64c(0), call(h.print),
@@ -832,7 +833,7 @@ pub fn functions(h: Host) -> Array[Function] {
   // error: the text of the last failure.
   let mut texts: Array[Int] = []
   for k in 1..<TEXTS.len() {
-    texts = texts.concat(when(equal(global(h, PROBLEM), k), flat([i32c(0), i32c(TEXTS[k].byte_len()), gc(0x09), uleb(h.string), uleb(h.data + k - 1), RETURN])))
+    texts = texts.concat(when(equal(global(h, PROBLEM), k), flat([i32c(0), i32c(TEXTS[k].byte_len() + h.trailer), gc(0x09), uleb(h.string), uleb(h.data + k - 1), RETURN])))
   }
   out = out.push(define([], [text], [], [texts, UNREACHABLE]))
 
