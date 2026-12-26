@@ -1923,11 +1923,17 @@ fn stage_2_forms_never_fall_back() {
     let Some(case) = Case::new() else { return };
     for (file, reason, source) in FORMS {
         case.write(file, source);
+        for command in ["lint", "doc"] {
+            let out = case.run(&[command, file]);
+            assert!(
+                out.status.success(),
+                "{command} {file}: {}",
+                text(&out.stderr)
+            );
+        }
         for args in [
             &["run", "--pipeline", "legacy"][..],
             &["run", "--target", "native", "--pipeline", "legacy"],
-            &["lint"],
-            &["doc"],
         ] {
             let mut args = args.to_vec();
             args.push(file);
