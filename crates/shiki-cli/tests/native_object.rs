@@ -1310,6 +1310,17 @@ fn main() effects { Console } {
             "(8, 4096)\n",
             true,
         ),
+        (
+            r#"fn read(xs: Array[Int], i: Int) -> Int { xs[0] + i }
+fn main() effects { Console } {
+  let mut src: Array[Int] = []
+  for i in 0..<4096 { src = src.push(i) }
+  let a = src.par_map(fn(i) { read([1], i) })
+  println((a[0], a[4095]))
+}"#,
+            "(1, 4096)\n",
+            true,
+        ),
     ] {
         fs::write(dir.join("式.shiki"), src).unwrap();
         for disable in ["inline", "none"] {

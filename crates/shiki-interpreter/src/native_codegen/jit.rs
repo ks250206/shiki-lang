@@ -231,6 +231,10 @@ fn compile_verified_internal(
     unsafe extern "C" {
         #[link_name = "shiki_jit_rt_version"]
         fn shiki_rt_version() -> u32;
+        #[link_name = "shiki_jit_rt_retain"]
+        fn shiki_rt_retain();
+        #[link_name = "shiki_jit_rt_release"]
+        fn shiki_rt_release();
         #[link_name = "shiki_jit_rt_finish"]
         fn shiki_rt_finish();
         #[link_name = "shiki_jit_rt_word"]
@@ -261,6 +265,8 @@ fn compile_verified_internal(
         )));
     }
     for (name, ptr) in [
+        ("shiki_rt_retain", shiki_rt_retain as *const u8),
+        ("shiki_rt_release", shiki_rt_release as *const u8),
         ("shiki_rt_frame", shiki_rt_frame as *const u8),
         ("shiki_rt_finish", shiki_rt_finish as *const u8),
         ("shiki_rt_effect", shiki_rt_effect as *const u8),

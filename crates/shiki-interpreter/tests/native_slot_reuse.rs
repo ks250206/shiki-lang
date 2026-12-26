@@ -115,7 +115,9 @@ fn agree_in(src: &str, layouts: &[&str]) -> Run {
                 assert!(passes.slot_sync || run.elided == 0, "{at}");
                 if raw && passes == ON {
                     match (layout, &mut all) {
-                        ("none", all) => *all = Some(run),
+                        // Measure the Slot layout separately from the default
+                        // differential execution above. Keep #610 enabled.
+                        ("none", all) => *all = Some(native(&checked, true, "heap-calls", ON)),
                         ("composite-calls", Some(all)) => {
                             all.saved = run.counts.frame_count - all.counts.frame_count;
                         }

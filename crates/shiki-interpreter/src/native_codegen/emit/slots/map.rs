@@ -1284,11 +1284,16 @@ fn main() effects { Console } {
                 let plan =
                     crate::native_codegen::check_with(&verified, config, policy, false, false)
                         .unwrap();
-                let calls: Vec<_> =
-                    direct_calls(&verified.program().functions, &plan.functions, option_repr)
-                        .into_iter()
-                        .map(Result::ok)
-                        .collect();
+                let calls: Vec<_> = direct_calls(
+                    verified.program(),
+                    option_repr,
+                    4,
+                    &plan.functions,
+                    option_repr,
+                )
+                .into_iter()
+                .map(Result::ok)
+                .collect();
                 for (f, plan) in verified.program().functions.iter().zip(&plan.functions) {
                     let mut func = cranelift_codegen::ir::Function::new();
                     let mut ctx = cranelift_frontend::FunctionBuilderContext::new();

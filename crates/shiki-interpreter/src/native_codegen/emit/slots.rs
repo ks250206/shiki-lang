@@ -13,6 +13,7 @@ use cranelift_module::FuncOrDataId;
 mod direct;
 mod early;
 mod flow;
+mod heap;
 mod map;
 mod probes;
 mod project;
@@ -31,6 +32,8 @@ pub(in crate::native_codegen) fn imports(
 ) -> Result<(), Error> {
     for name in [
         "shiki_rt_effect",
+        "shiki_rt_retain",
+        "shiki_rt_release",
         "shiki_rt_frame",
         "shiki_rt_finish",
         "shiki_rt_word",
@@ -114,6 +117,9 @@ struct Slots<'a, 'b, M> {
     deferred: BTreeSet<ValueId>,
     /// Options kept in registers. Empty in a function with a Slot frame.
     pairs: BTreeMap<ValueId, direct::Pair>,
+    heap: Option<heap::Bundles>,
+    fields: BTreeMap<ValueId, Vec<Value>>,
+    returns: Vec<cranelift_frontend::Variable>,
     /// Size of the area that all direct calls of this body share for their
     /// results. `None` gives each call its own, as before #610.
     shared_lanes: Option<usize>,
@@ -1048,8 +1054,17 @@ impl<M: Module> Slots<'_, '_, M> {
         };
         debug_assert!(!step.take || matches!(op, 11 | 15 | 16));
         let op = if step.take { op | TAKE } else { op };
-        let dst = self.map.slot(i.result.id);
-        let site = self.site(i.result.span, dst, imm, &args, &data)?;
+        let site = if self.heap.is_some() {
+            let operands = ir::seq::operands(&i.op);
+            let words: Vec<_> = args
+                .iter()
+                .map(|v| 1 + operands.iter().rposition(|w| w == v).unwrap() as u32)
+                .collect();
+            self.body.site(i.result.span, 0, imm, &words, &data)?
+        } else {
+            let dst = self.map.slot(i.result.id);
+            self.site(i.result.span, dst, imm, &args, &data)?
+        };
         Ok(self.operation(site, op))
     }
 }
@@ -1280,16 +1295,43 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     // The caller and this body read the same plan (#610).
     let direct = rt.direct[n].clone();
     let frameless = direct.is_some();
+    let layout = direct.as_ref().and_then(|c| c.heap.as_ref());
+    let mut returns = vec![];
+    let mut zeros = vec![];
+    if let Some(c) = direct.as_ref().filter(|c| c.registers) {
+        for ty in c.result.lanes() {
+            let var = b.declare_var(ty);
+            let zero = if ty == F64 {
+                b.ins().f64const(0.0)
+            } else {
+                b.ins().iconst(ty, 0)
+            };
+            b.def_var(var, zero);
+            zeros.push(zero);
+            returns.push(var);
+        }
+    }
     let incoming = b.block_params(start).to_vec();
     let ctx = incoming[0];
     let null = b.ins().iconst(ptr, 0);
     let (parent, call, result, counts) = if direct.as_ref().is_some_and(|d| !d.uniform()) {
         let counts = if rt.instrument {
             *incoming.last().unwrap()
+        } else if layout.is_some() {
+            // Runtime RC counters can be requested independently of CLIF
+            // instrumentation, including by the JIT.
+            b.ins().load(I64, MemFlagsData::new(), incoming[1], 16)
         } else {
             null
         };
-        (null, null, incoming[1], counts)
+        let c = direct.as_ref().unwrap();
+        let parent = if layout.is_some() { incoming[1] } else { null };
+        let dst = if c.registers {
+            null
+        } else {
+            incoming[c.prefix() - 1]
+        };
+        (parent, null, dst, counts)
     } else {
         (incoming[1], incoming[2], incoming[3], incoming[4])
     };
@@ -1327,7 +1369,23 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let ok = body.b.create_block();
         body.b.ins().brif(entered, bad, &[], ok, &[]);
         body.b.switch_to_block(bad);
-        body.b.ins().return_(&[entered]);
+        // Owned arguments were transferred before the depth check.
+        if let Some(c) = &direct {
+            let mut k = c.prefix();
+            let mut owned = vec![];
+            for (&pass, &pin) in c.params.iter().zip(&c.borrowed) {
+                if pass.owner() && !pin {
+                    owned.push(incoming[k]);
+                }
+                k += pass.lanes().count();
+            }
+            for owner in owned.into_iter().rev() {
+                body.helper("shiki_rt_release", &[counts, owner]);
+            }
+        }
+        let mut failed = vec![entered];
+        failed.extend(zeros);
+        body.b.ins().return_(&failed);
         body.b.switch_to_block(ok);
     }
     // ADR 0281 contract 1 (#587). Each `tail_jump` enters one more logical
@@ -1368,11 +1426,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             body.b.ins().stack_addr(ptr, slot, 0)
         });
     let scratch = ValueId(plan.values.keys().map(|v| v.0 + 1).max().unwrap_or(1));
-    let simd_candidates = if matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::ScalarClif) {
-        simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
-    } else {
-        BTreeMap::new()
-    };
+    let simd_candidates =
+        if !frameless && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::ScalarClif) {
+            simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
+        } else {
+            BTreeMap::new()
+        };
     let mut regs = scalar::registers(&mut body.b, plan);
     if tracking {
         regs.retain(|id, _| plan.values[id] != Repr::Number(Scalar::F64));
@@ -1483,7 +1542,29 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     ));
     let size = map.size;
     let ready = body.b.create_block();
-    let (local, spec) = if frameless {
+    let (local, spec) = if let Some(layout) = layout {
+        let local = if layout.scratch == 0 {
+            parent
+        } else {
+            // Only the operands and destination of one helper are ever live.
+            // This stack buffer neither pushes the chunk nor owns references.
+            let slot = body.b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                32 + 48 * layout.scratch as u32,
+                3,
+            ));
+            let at = body.b.ins().stack_addr(I64, slot, 0);
+            let flags = MemFlagsData::new();
+            let chunk = body.b.ins().load(I64, flags, parent, 8);
+            let len = body.b.ins().iconst(I64, layout.scratch as i64);
+            for (v, off) in [(parent, 0), (chunk, 8), (counts, 16), (len, 24)] {
+                body.b.ins().store(flags, v, at, off);
+            }
+            at
+        };
+        body.b.ins().jump(ready, &[]);
+        (local, null)
+    } else if frameless {
         body.b.ins().jump(ready, &[]);
         (null, null)
     } else {
@@ -1564,6 +1645,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             scalar::deferred(f)
         },
         regs,
+        heap: layout.map(|l| l.declare(&mut body.b)),
+        fields: BTreeMap::new(),
+        returns,
         pairs,
         shared_lanes,
         result_area: None,
@@ -1586,7 +1670,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     s.body.b.switch_to_block(ready);
     if let Some(call) = &direct {
         s.count(std::mem::offset_of!(Counts, frameless_count), 1);
-        s.direct_entry(call, &params, &incoming[2..]);
+        s.direct_entry(call, &params, &incoming[call.prefix()..]);
     } else {
         for &id in &params {
             s.reload(id);
@@ -1601,14 +1685,17 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     // The Stage 2 user bridge enables dot products. Reserve those headers
     // before selecting scalar array loops in the same function.
     let mut dots = BTreeMap::new();
-    if !tracking && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2) {
+    if !frameless && !tracking && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2) {
         for bi in 0..f.blocks.len() {
             if let Some(dot) = simd::dot(f, bi) {
                 dots.insert(bi, dot);
             }
         }
     }
-    let loops = if !tracking && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2) {
+    let loops = if !frameless
+        && !tracking
+        && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
+    {
         version::analyze(f, &mut s.body.b, &s.regs, &dots, plan, &s.proofs)
     } else {
         BTreeMap::new()
@@ -1717,6 +1804,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
         let bp = &plan.blocks[bi];
+        s.fields.clear();
+        // Each failure edge sees exactly the owners acquired so far. Reset
+        // block-local owner lanes on re-entry, including loop iterations.
+        if let Some(layout) = layout {
+            for step in &bp.steps {
+                if layout.values[&step.result].owner() {
+                    s.forget(step.result);
+                }
+            }
+        }
         for (at, (inst, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
             let d = &inst.result;
             if let Op::Update {
@@ -1727,6 +1824,25 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 && active.is_some_and(|v| v.arrays.write == Some(source))
             {
                 s.promoted_update(source, index, value);
+                continue;
+            }
+            if let Op::Field(v, k) = inst.op
+                && let Some(values) = s.fields.get(&v)
+            {
+                s.define(d.id, values[k.0]);
+                continue;
+            }
+            if let Op::Record(fields) = &inst.op
+                && direct
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.result, direct::Pass::Fields(_)))
+                && matches!(block.terminator.as_ref().unwrap().kind,Exit::Return(v) if v == d.id)
+            {
+                let mut lanes = vec![null; fields.len()];
+                for (k, v) in fields {
+                    lanes[k.0] = s.read(*v);
+                }
+                s.fields.insert(d.id, lanes);
                 continue;
             }
             if s.pair_variant(inst) {
@@ -1783,14 +1899,23 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     continue;
                 }
             }
-            debug_assert!(!frameless, "frameless operation needs a slot");
-            if config.value_ops && s.dedicated(p, inst, step, plan, failure)? {
+            if layout.is_some() && !matches!(inst.op, Op::Call { .. }) {
+                s.heap_value(p, inst, step, plan.values[&d.id], failure)?;
+                continue;
+            }
+            debug_assert!(
+                !frameless || layout.is_some(),
+                "frameless operation needs a slot"
+            );
+            if !frameless && config.value_ops && s.dedicated(p, inst, step, plan, failure)? {
                 s.transfer(&[], &[], 0, unread, &[], &[])?;
                 continue;
             }
             let mut args = ir::seq::operands(&inst.op);
             let update = s.dense_update(inst, step);
-            if update.is_none() {
+            if layout.is_some() {
+                s.stage(&args)?;
+            } else if update.is_none() {
                 s.sync(&args);
             }
             let mut scope = None;
@@ -1859,19 +1984,24 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     }),
                     _ => None,
                 };
-                let spec = s.site(
-                    d.span,
-                    s.map.slot(d.id),
-                    kernel.unwrap_or(match target {
-                        Callee::Dyn { .. } => 2,
-                        // parallel.c splits a map or filter at any element,
-                        // the leaves of a reduction only every 256 (#614).
-                        Callee::Direct(id) if p.functions[id.0].parallel_elements() => 1,
-                        _ => 0,
-                    }),
-                    &args,
-                    &moves,
-                )?;
+                let spec = if layout.is_some() {
+                    let ids: Vec<_> = (1..=args.len() as u32).collect();
+                    s.body.site(d.span, 0, 0, &ids, &moves)?
+                } else {
+                    s.site(
+                        d.span,
+                        s.map.slot(d.id),
+                        kernel.unwrap_or(match target {
+                            Callee::Dyn { .. } => 2,
+                            // parallel.c splits a map or filter at any element,
+                            // the leaves of a reduction only every 256 (#614).
+                            Callee::Direct(id) if p.functions[id.0].parallel_elements() => 1,
+                            _ => 0,
+                        }),
+                        &args,
+                        &moves,
+                    )?
+                };
                 let argv = [ctx, local, spec, result, counts];
                 let code = match target {
                     Callee::Direct(_) if kernel.is_some() => {
@@ -1902,7 +2032,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         };
                         let table = s.body.function_table(&out.functions)?;
                         let b = &mut s.body.b;
-                        let signature = b.func.signature.clone();
+                        let mut signature = s.body.m.make_signature();
+                        signature.params.extend([AbiParam::new(ptr); 5]);
+                        signature.returns.push(AbiParam::new(I32));
                         let sig = b.func.import_signature(signature);
                         let mut callee = b.ins().iconst(ptr, 0);
                         for (j, &id) in out.functions.iter().enumerate() {
@@ -1947,6 +2079,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         b.inst_results(call)[0]
                     }
                 };
+                if layout.is_some() {
+                    // Entry failure leaves the staged owner with the caller.
+                    // Successful entry consumes it even if the body traps.
+                    for (j, &v) in args.iter().enumerate() {
+                        if moves[j] == 1 {
+                            s.refresh_move(v, j + 1);
+                        }
+                    }
+                }
                 if let Some((site, record)) = scope {
                     let restore = s.body.number(2);
                     s.body
@@ -1963,6 +2104,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.value(p, inst, step, plan.values[&d.id], args)?
             };
             s.check(code, failure);
+            if layout.is_some() {
+                s.staged_result(d.id);
+
+                continue;
+            }
             s.reload(d.id);
             // Calls and masked aggregates already cleared every moved slot.
             // Push and Update keep the drop: their copy fallback leaves the
@@ -2011,7 +2157,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let mut edges = vec![];
         match &t.kind {
             Exit::Return(v) if frameless => {
-                s.direct_return(direct.as_ref().unwrap(), *v, result);
+                let call = direct.as_ref().unwrap();
+                s.direct_return(call, *v, result);
+                if layout.is_some() {
+                    let t = &bp.exits[0];
+                    if call.result.owner() && t.args.contains(&Action::Retain(*v)) {
+                        let owner = s.lanes(*v, call.result)[0];
+                        s.retain_owner(owner);
+                    }
+                    s.cleanup(&t.cleanup);
+                }
                 let zero = s.body.number(0);
                 s.body
                     .b
@@ -2035,8 +2190,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 // A comparison assertion displays the two already evaluated
                 // scalar operands. A plain assertion still uses its static message.
                 if let Some((k, x, y)) = comparisons[bi] {
-                    s.sync(&[x, y]);
-                    let site = s.raw_site(t.span, 0, k as i64, &[x, y], &[])?;
+                    let site = if layout.is_some() {
+                        s.stage(&[x, y])?;
+                        s.body.site(t.span, 0, k as i64, &[1, 2], &[])?
+                    } else {
+                        s.sync(&[x, y]);
+                        s.raw_site(t.span, 0, k as i64, &[x, y], &[])?
+                    };
                     s.operation(site, 31);
                 } else {
                     let site = s.body.site(
@@ -2173,7 +2333,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.leave_inline(n, path, target_path.len());
             }
             if frameless {
-                s.direct_edge(f, e, selector);
+                if layout.is_some() {
+                    s.heap_edge(f, e, selector, transfer);
+                } else {
+                    s.direct_edge(f, e, selector);
+                }
                 s.body.b.ins().jump(blocks[e.target.0], &[]);
                 continue;
             }
@@ -2241,8 +2405,21 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         s.body.b.switch_to_block(failure);
         let keep = handlers[bi].map_or(0, |h| f.inline_path(h.0).len());
         s.leave_inline(n, path, keep);
+        if let Some(layout) = layout {
+            let keep = handlers[bi].map_or(&[][..], |h| plan.blocks[h.0].inputs.as_slice());
+            for v in bp
+                .inputs
+                .iter()
+                .copied()
+                .chain(bp.steps.iter().map(|step| step.result))
+                .rev()
+            {
+                if layout.values[&v].owner() && !keep.contains(&v) {
+                    s.drop_owner(v);
+                }
+            }
+        }
         if let Some(h) = handlers[bi] {
-            // A frameless function owns nothing, even if it inspects an option.
             let dead = if frameless {
                 vec![]
             } else {
@@ -2294,7 +2471,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
         body.b.ins().call(leave, &[ctx, previous]);
     }
-    body.b.ins().return_(&[status]);
+    let mut values = vec![status];
+    values.extend(s.returns.into_iter().map(|var| body.b.use_var(var)));
+    body.b.ins().return_(&values);
     body.b.seal_all_blocks();
     body.b.finalize(body.m.target_config());
     Ok(())

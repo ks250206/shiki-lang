@@ -1,8 +1,11 @@
+mod escape;
 use super::{PassMode, Repr, Token};
 use crate::ir::{
     core::{Callee, Exit, Op},
     *,
 };
+pub use escape::EscapeSummary;
+pub(super) use escape::summaries;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +22,7 @@ pub struct Plan {
 }
 #[derive(Debug)]
 pub struct Frame {
+    pub escape: EscapeSummary,
     pub(crate) rc_elision: bool,
     pub declaration: bool,
     pub params: Vec<PassMode>,
@@ -754,6 +758,7 @@ pub(crate) fn lower_profile(
         let result = repr(&f.signature.result, f.signature.item.span)?.mode(false);
         if f.declaration.is_some() {
             frames.push(Frame {
+                escape: EscapeSummary::default(),
                 rc_elision: false,
                 declaration: true,
                 read_only: Set::new(),
@@ -821,6 +826,7 @@ pub(crate) fn lower_profile(
             })
             .collect();
         frames.push(Frame {
+            escape: EscapeSummary::default(),
             rc_elision: false,
             declaration: false,
             read_only: read_only_params(f),
@@ -839,6 +845,10 @@ pub(crate) fn lower_profile(
         if !frame.boundaries.contains(&boundary) {
             frame.boundaries.push(boundary);
         }
+    }
+    let summaries = summaries(functions, &frames);
+    for (frame, summary) in frames.iter_mut().zip(summaries) {
+        frame.escape = summary;
     }
     Ok(Plan { functions: frames })
 }

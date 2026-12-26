@@ -170,7 +170,20 @@ fn differential_in(src: &str, reprs: &[NativeOptConfig]) -> Run {
 
 /// Layout of one function, compiled without inlining.
 fn frame(src: &str, name: &str) -> SlotStats {
-    let run = differential(src);
+    // Audit the physical allocator even for functions now eligible for
+    // direct calls. The differential run above exercises both layouts.
+    differential(src);
+    let src = format!("{src}{NUM}");
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap();
+    let run = native(
+        &checked,
+        "inline,composite-calls",
+        NativeOptConfig::all(),
+        true,
+        None,
+    )
+    .unwrap();
     let found: Vec<_> = run.frames.iter().filter(|f| f.function == name).collect();
     assert_eq!(found.len(), 1, "{name}");
     found[0].clone()

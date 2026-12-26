@@ -4,9 +4,8 @@
 //! signature, the entry and the return of the callee, and every caller derive
 //! their lanes from it. A function without one uses the ordinary Slot frame.
 //!
-//! The convention is `status(ctx, out, lanes..., [counts])`. `out` has one
-//! word per lane of the result. The callee writes it only just before it
-//! returns zero, and the caller reads it only after a zero status.
+//! ADR 0425 adds owner/view lanes and status-first register returns.
+//! Only uniform entries and wide bundles need an output pointer.
 use super::*;
 use crate::ir::{intrinsic::Intrinsic, seq};
 use cranelift_frontend::Variable;
@@ -26,16 +25,29 @@ pub(in crate::native_codegen) enum Pass {
     /// Discriminant, then the payload word unless that is `Unit`. `None` has
     /// a zero payload. `kind` is the Slot kind of the payload: `Repr::words`
     /// does not record it, but the static type does.
-    Option { kind: i64, payload: bool },
+    Option {
+        kind: i64,
+        payload: bool,
+    },
     /// A `NicheOption` argument of which the callee only asks whether it is
     /// `Some`. The caller keeps the Slot and its reference. The interior
     /// pointer, length and inner kind do not follow from the owner, so any
     /// other use of such an option needs the Slot itself.
     Presence,
+    /// Owner alone. Header supplies the tag, fields and field count.
+    Boxed(i64),
+    /// Owner, interior pointer and logical length. 16 denotes an Int
+    /// sequence which may be backed by an Octets allocation.
+    View(i64),
+    /// Closure environment owner and function index.
+    Closure,
+    Result([i64; 2]),
+    /// Terminal scalar-only constructor with projection-only callers.
+    Fields(usize),
 }
 
 impl Pass {
-    fn of(ty: &IrTy, repr: Option<Repr>, composite: bool) -> Option<Self> {
+    pub(super) fn of(ty: &IrTy, repr: Option<Repr>, composite: bool) -> Option<Self> {
         Some(match (ty, repr) {
             (IrTy::Unit | IrTy::Int | IrTy::Bool | IrTy::Char, _) => Self::Scalar(I64),
             (IrTy::F64, _) => Self::Scalar(F64),
@@ -56,15 +68,21 @@ impl Pass {
     }
 
     pub fn lanes(self) -> impl Iterator<Item = Type> {
-        let (first, second) = match self {
-            Self::Scalar(ty) => (ty, None),
-            Self::Option { payload, .. } => (I64, payload.then_some(I64)),
-            Self::Presence => (I64, None),
+        let (ty, n) = match self {
+            Self::Scalar(ty) => (ty, 1),
+            Self::Option { payload, .. } => (I64, 1 + usize::from(payload)),
+            Self::Presence | Self::Boxed(_) => (I64, 1),
+            Self::Result(_) | Self::Closure => (I64, 2),
+            Self::View(_) => (I64, 3),
+            Self::Fields(n) => (I64, n),
         };
-        std::iter::once(first).chain(second)
+        std::iter::repeat_n(ty, n)
     }
 
-    fn is_composite(self) -> bool {
+    pub(super) fn owner(self) -> bool {
+        matches!(self, Self::Boxed(_) | Self::View(_) | Self::Closure)
+    }
+    pub(super) fn is_composite(self) -> bool {
         !matches!(self, Self::Scalar(_))
     }
 }
@@ -76,11 +94,17 @@ pub(in crate::native_codegen) struct DirectCall {
     pub result: Pass,
     /// Some value in the body or the signature is not a scalar.
     pub composite: bool,
+    pub(super) borrowed: Vec<bool>,
+    pub(super) heap: Option<std::sync::Arc<heap::Layout>>,
+    pub registers: bool,
 }
 
 impl DirectCall {
     /// Zero-argument functions keep the five uniform pointers, because the
     /// JIT and the program entry may call them from outside.
+    pub fn prefix(&self) -> usize {
+        1 + usize::from(self.heap.is_some()) + usize::from(!self.registers)
+    }
     pub fn uniform(&self) -> bool {
         self.params.is_empty()
     }
@@ -252,6 +276,9 @@ fn convention(
         }
     }
     Ok(DirectCall {
+        borrowed: vec![true; params.len()],
+        heap: None,
+        registers: false,
         params,
         result,
         composite: mixed,
@@ -262,15 +289,28 @@ fn convention(
 /// Exclusions propagate to callers, so a recursive group stays or falls as a
 /// whole. Dynamic methods and closures always keep the uniform indirect ABI.
 pub(in crate::native_codegen) fn direct_calls(
-    funcs: &[Function],
+    p: &Program<Function>,
+    heap_calls: bool,
+    max_results: usize,
     plans: &[abi::Frame],
     composite: bool,
 ) -> Vec<Result<DirectCall, Exclusion>> {
+    let funcs = &p.functions;
     let mut callers = vec![vec![]; funcs.len()];
     let mut out: Vec<_> = funcs
         .iter()
         .zip(plans)
-        .map(|(f, plan)| convention(f, plan, composite).map_err(|(why, r)| Exclusion::Root(why, r)))
+        .map(|(f, plan)| {
+            convention(f, plan, composite).or_else(|(why, r)| {
+                if heap_calls
+                    && composite
+                    && let Some(call) = heap::convention(p, f, plan)
+                {
+                    return Ok(call);
+                }
+                Err(Exclusion::Root(why, r))
+            })
+        })
         .collect();
     for (n, f) in funcs.iter().enumerate() {
         for i in f.blocks.iter().flat_map(|b| &b.instructions) {
@@ -288,6 +328,23 @@ pub(in crate::native_codegen) fn direct_calls(
             }
         }
     }
+    heap::select_results(p, plans, &mut out);
+    // Carry the parent chunk through the whole component, including
+    // functions which only forward scalar and immediate arguments.
+    let mut heap_work: Vec<_> = (0..funcs.len())
+        .filter(|&id| out[id].as_ref().is_ok_and(|c| c.heap.is_some()))
+        .collect();
+    while let Some(id) = heap_work.pop() {
+        for &n in &callers[id] {
+            if out[n].as_ref().is_ok_and(|c| c.heap.is_none()) {
+                out[n] = heap::convention(p, &funcs[n], &plans[n])
+                    .ok_or_else(|| Exclusion::Callee(funcs[id].signature.item.name.clone()));
+                if out[n].is_ok() {
+                    heap_work.push(n);
+                }
+            }
+        }
+    }
     let mut work: Vec<_> = (0..funcs.len()).filter(|&n| out[n].is_err()).collect();
     while let Some(id) = work.pop() {
         for &n in &callers[id] {
@@ -297,6 +354,9 @@ pub(in crate::native_codegen) fn direct_calls(
             }
         }
     }
+    for call in out.iter_mut().flatten() {
+        call.registers = composite && !call.uniform() && call.result.lanes().count() <= max_results;
+    }
     out
 }
 
@@ -305,7 +365,7 @@ pub(in crate::native_codegen) fn direct_calls(
 #[derive(Clone, Copy)]
 pub(super) struct Pair {
     tag: Variable,
-    payload: Option<Variable>,
+    pub(super) payload: Option<Variable>,
 }
 
 pub(super) fn pairs(b: &mut FunctionBuilder<'_>, plan: &abi::Frame) -> BTreeMap<ValueId, Pair> {
@@ -314,6 +374,7 @@ pub(super) fn pairs(b: &mut FunctionBuilder<'_>, plan: &abi::Frame) -> BTreeMap<
         let lane = match repr {
             Repr::InlineOption(lane) => lane.is_some(),
             Repr::NicheOption => false,
+            Repr::InlineResult(_) => true,
             _ => continue,
         };
         let tag = b.declare_var(I64);
@@ -330,7 +391,14 @@ pub(super) fn result_lanes(f: &Function, direct: &[Option<DirectCall>]) -> usize
         Op::Call {
             target: Callee::Direct(id),
             ..
-        } => Some(direct[id.0].as_ref()?.result.lanes().count()),
+        } => Some(
+            direct[id.0]
+                .as_ref()
+                .filter(|c| !c.registers)?
+                .result
+                .lanes()
+                .count(),
+        ),
         _ => None,
     });
     lanes.max().unwrap_or(0)
@@ -340,24 +408,27 @@ pub(super) fn result_lanes(f: &Function, direct: &[Option<DirectCall>]) -> usize
 type Lanes = (Value, Option<Value>);
 
 impl<M: Module> Slots<'_, '_, M> {
-    fn lanes(&mut self, id: ValueId, pass: Pass) -> Lanes {
+    pub(super) fn lanes(&mut self, id: ValueId, pass: Pass) -> Vec<Value> {
         match pass {
-            Pass::Scalar(_) => (self.read(id), None),
+            Pass::Scalar(_) => vec![self.read(id)],
             // `owner != NULL`, from the Slot of a caller with a frame.
-            Pass::Presence => (self.tag(id, Repr::NicheOption), None),
-            Pass::Option { payload, .. } => {
+            Pass::Presence => vec![self.tag(id, Repr::NicheOption)],
+            Pass::Option { .. } | Pass::Result(_) => {
                 if let Some(p) = self.pairs.get(&id).copied() {
                     let b = &mut self.body.b;
-                    (b.use_var(p.tag), p.payload.map(|v| b.use_var(v)))
+                    let mut values = vec![b.use_var(p.tag)];
+                    values.extend(p.payload.map(|v| b.use_var(v)));
+                    values
                 } else {
-                    let tag = self.load(id, 0, I64);
-                    (tag, payload.then(|| self.load(id, PAYLOAD, I64)))
+                    self.unpack_slot(id, pass)
                 }
             }
+            Pass::Fields(_) => self.fields[&id].clone(),
+            _ => self.bundle(id, pass),
         }
     }
 
-    fn define_pair(&mut self, id: ValueId, (tag, payload): Lanes) {
+    pub(super) fn define_pair(&mut self, id: ValueId, (tag, payload): Lanes) {
         let p = self.pairs[&id];
         self.body.b.def_var(p.tag, tag);
         if let Some(var) = p.payload {
@@ -413,10 +484,6 @@ impl<M: Module> Slots<'_, '_, M> {
         Ok(())
     }
 
-    /// Call `id` with the convention of `call`. The callee never owns an
-    /// argument. An option that `step` moves into this call keeps its Slot and
-    /// its reference meanwhile, so a failure releases it with the rest of this
-    /// frame, and a success releases it here.
     pub(super) fn direct_call(
         &mut self,
         id: FuncId,
@@ -427,44 +494,73 @@ impl<M: Module> Slots<'_, '_, M> {
         wrapper: bool,
     ) -> Result<(), Error> {
         let Op::Call { args, .. } = &inst.op else {
-            unreachable!("direct call")
+            unreachable!()
         };
-        let dst = inst.result.id;
         let ctx = self.body.ctx;
-        let b = &mut self.body.b;
-        // Cranelift adds up all stack slots of a function, even those of
-        // exclusive branches, and every activation reserves them. A result is
-        // read before the next call, so one area serves all calls. Otherwise
-        // the native stack could end before the logical depth limit does.
-        // `composite-calls` turns this off too, for the exact code of #609.
-        let mut area = |lanes: usize| {
-            b.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                8 * lanes as u32,
-                3,
-            ))
-        };
-        let slot = match self.shared_lanes {
-            Some(lanes) => *self.result_area.get_or_insert_with(|| area(lanes)),
-            None => area(call.result.lanes().count()),
-        };
-        let out = b.ins().stack_addr(I64, slot, 0);
-        let argv = if call.uniform() {
-            let null = b.ins().iconst(I64, 0);
-            vec![ctx, null, null, out, self.counts]
+        let mut argv = vec![ctx];
+        if call.heap.is_some() {
+            argv.push(self.frame);
+        }
+        let area = if call.registers {
+            None
         } else {
-            let mut argv = vec![ctx, out];
-            for (&v, &pass) in args.iter().zip(&call.params) {
-                let (first, second) = self.lanes(v, pass);
-                argv.push(first);
-                argv.extend(second);
+            let b = &mut self.body.b;
+            let mut area = |lanes: usize| {
+                b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8 * lanes as u32,
+                    3,
+                ))
+            };
+            let slot = match self.shared_lanes {
+                Some(lanes) => *self.result_area.get_or_insert_with(|| area(lanes)),
+                None => area(call.result.lanes().count()),
+            };
+            if call.uniform() {
+                let null = b.ins().iconst(I64, 0);
+                argv.extend([null, null]);
             }
-            if self.body.rt.instrument {
-                argv.push(self.counts);
-            }
-            argv
+            argv.push(b.ins().stack_addr(I64, slot, 0));
+            Some(slot)
         };
-        let status = self.body.status(id, &argv);
+        // Snapshot every argument before consuming even one of them.
+        for (&v, &pass) in args.iter().zip(&call.params) {
+            argv.extend(self.lanes(v, pass));
+        }
+        if self.body.rt.instrument || call.uniform() {
+            argv.push(self.counts);
+        }
+        let mut actions = step.args.iter();
+        let mut deferred = vec![];
+        let mut at = call.prefix();
+        for ((&v, &pass), &pin) in args.iter().zip(&call.params).zip(&call.borrowed) {
+            if pass.owner() || pass == Pass::Presence {
+                let moved = actions.next() == Some(&Action::Move(v));
+                if pin {
+                    if moved {
+                        deferred.push(v);
+                    }
+                } else if moved
+                    && args
+                        .iter()
+                        .zip(&call.borrowed)
+                        .any(|(&other, &borrow)| other == v && borrow)
+                {
+                    // A sibling argument still borrows the caller's reference.
+                    // The callee can consume this copy before its final read.
+                    self.retain_owner(argv[at]);
+                    deferred.push(v);
+                } else if moved {
+                    self.forget(v);
+                } else {
+                    self.retain_owner(argv[at]);
+                }
+            }
+            at += pass.lanes().count();
+        }
+        let r = self.body.m.declare_func_in_func(id, self.body.b.func);
+        let invoke = self.body.b.ins().call(r, &argv);
+        let values = self.body.b.inst_results(invoke).to_vec();
         if !wrapper {
             self.body.b.ins().store(
                 MemFlagsData::new(),
@@ -473,53 +569,80 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.body.rt.layout.frame_offset,
             );
         }
-        // Everything below runs only after success. The failure path never
-        // sees the result area, nor a result Slot written from it.
-        self.check(status, failure);
-        let mut at = 0;
-        let mut lanes = call.result.lanes().map(|ty| {
-            let value = self.body.b.ins().stack_load(I64, ty, slot, at);
-            at += 8;
-            value
-        });
-        let result = (lanes.next().unwrap(), lanes.next());
-        drop(lanes);
+        self.check(values[0], failure);
+        let values = if let Some(slot) = area {
+            call.result
+                .lanes()
+                .enumerate()
+                .map(|(i, ty)| self.body.b.ins().stack_load(I64, ty, slot, 8 * i as i32))
+                .collect()
+        } else {
+            values[1..].to_vec()
+        };
+        let dst = inst.result.id;
         match call.result {
-            Pass::Scalar(_) => self.define(dst, result.0),
-            Pass::Option { .. } if self.pairs.contains_key(&dst) => self.define_pair(dst, result),
-            Pass::Option { kind, .. } => self.store_option(dst, kind, result)?,
-            Pass::Presence => unreachable!("a result is never only inspected"),
+            Pass::Fields(_) => {
+                self.fields.insert(dst, values);
+            }
+            Pass::Option { kind, .. } if !self.pairs.contains_key(&dst) => {
+                self.store_option(dst, kind, (values[0], values.get(1).copied()))?;
+            }
+            Pass::Result(_) | Pass::Boxed(_) | Pass::View(_) | Pass::Closure
+                if self.heap.is_none() =>
+            {
+                let at = self.address(dst);
+                self.materialize(at, call.result, &values)?;
+            }
+            _ => self.bind(dst, call.result, &values),
         }
-        let moved: Vec<_> = step
-            .args
-            .iter()
-            .filter_map(|a| match a {
-                Action::Move(v) => Some(*v),
-                _ => None,
-            })
-            .collect();
-        self.transfer(&[], &[], 0, &moved, &[], &[])
+        if self.heap.is_some() {
+            for v in deferred {
+                self.drop_owner(v);
+            }
+            Ok(())
+        } else {
+            self.transfer(&[], &[], 0, &deferred, &[], &[])
+        }
     }
 
-    /// Entry of a frameless function: `lanes` follow `ctx` and `out`.
-    pub(super) fn direct_entry(&mut self, call: &DirectCall, params: &[ValueId], lanes: &[Value]) {
-        let mut lanes = lanes.iter().copied();
-        for (&id, pass) in params.iter().zip(&call.params) {
-            let mut value = pass.lanes().map(|_| lanes.next().unwrap());
-            let value = (value.next().unwrap(), value.next());
-            match pass {
-                Pass::Scalar(_) => self.define(id, value.0),
-                Pass::Option { .. } | Pass::Presence => self.define_pair(id, value),
+    pub(super) fn bind(&mut self, id: ValueId, pass: Pass, lanes: &[Value]) {
+        match pass {
+            Pass::Scalar(_) => self.define(id, lanes[0]),
+            Pass::Option { .. } | Pass::Result(_) | Pass::Presence => {
+                self.define_pair(id, (lanes[0], lanes.get(1).copied()))
+            }
+            _ => {
+                let (_, vars) = &self.heap.as_ref().unwrap().vars[&id];
+                for (&var, &lane) in vars.iter().zip(lanes) {
+                    self.body.b.def_var(var, lane);
+                }
             }
         }
     }
 
+    pub(super) fn direct_entry(
+        &mut self,
+        call: &DirectCall,
+        params: &[ValueId],
+        mut lanes: &[Value],
+    ) {
+        for (&id, &pass) in params.iter().zip(&call.params) {
+            self.bind(id, pass, lanes);
+            lanes = &lanes[pass.lanes().count()..];
+        }
+    }
+
     pub(super) fn direct_return(&mut self, call: &DirectCall, v: ValueId, out: Value) {
-        let (first, second) = self.lanes(v, call.result);
-        let b = &mut self.body.b;
-        b.ins().store(MemFlagsData::new(), first, out, 0);
-        if let Some(value) = second {
-            b.ins().store(MemFlagsData::new(), value, out, 8);
+        let lanes = self.lanes(v, call.result);
+        for (i, lane) in lanes.into_iter().enumerate() {
+            if call.registers {
+                self.body.b.def_var(self.returns[i], lane);
+            } else {
+                self.body
+                    .b
+                    .ins()
+                    .store(MemFlagsData::new(), lane, out, 8 * i as i32);
+            }
         }
     }
 

@@ -279,10 +279,13 @@ typedef char check_payload_layout[
 typedef char check_hybrid_slots[
     SHIKI_RT_ABI_VERSION == 3 && SHIKI_SLOT_VERSION == 3 &&
     sizeof(void *) == 8 && sizeof(size_t) == 8 && sizeof(double) == 8 &&
-    ARRAY == 4 && offsetof(Header, capacity) == 24 &&
+    TEXT == 3 && ARRAY == 4 && RECORD == 5 && VARIANT == 6 &&
+    offsetof(Header, tag) == 8 && offsetof(Header, len) == 16 &&
+    offsetof(Header, capacity) == 24 &&
     offsetof(Header, strong) == 0 && offsetof(Header, fields) == 56 &&
     offsetof(Header, stride) == 64 && offsetof(Slot, borrowed) == 12 &&
-    offsetof(Frame, slots) == 32 && sizeof(Slot) == 48 &&
+    offsetof(Frame, chunk) == 8 && offsetof(Frame, counts) == 16 &&
+    offsetof(Frame, n) == 24 && offsetof(Frame, slots) == 32 && sizeof(Slot) == 48 &&
     offsetof(Slot, word) == 0 && offsetof(Slot, kind) == 8 &&
     offsetof(Slot, owner) == 24 && offsetof(Slot, ptr) == 32 &&
     offsetof(Slot, u) == 40 && offsetof(Slot, inner) == 16 &&
@@ -419,6 +422,18 @@ static void release(Frame *f, Slot *v) {
     h = next;
   }
 }
+// ADR 0425. The two pointer arguments are the optional counter block and
+// the owner. Share the exact immortal, worker and iterative-drop paths.
+void shiki_rt_retain(Counts *counts, Header *owner) {
+  Frame f = {.counts = counts};
+  (void)retain(&f, (Slot){.owner = owner});
+}
+void shiki_rt_release(Counts *counts, Header *owner) {
+  Frame f = {.counts = counts};
+  Slot v = {.owner = owner};
+  release(&f, &v);
+}
+
 static Header *allocate_fields(Frame *f, size_t n, size_t stride, int zero) {
   if (n > SIZE_MAX / stride) return NULL;
   Header *h = rt_malloc(f->counts, sizeof(*h));

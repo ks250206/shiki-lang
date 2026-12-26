@@ -405,7 +405,15 @@ pub fn verify_repr_plan(program: &Verified<'_>, plan: &Plan, option_repr: bool) 
     }
     reuse::verify_shapes(program, plan)?;
     moves::verify_moves(program, plan)?;
-    for (frame, func) in plan.functions.iter().zip(funcs) {
+    for ((frame, func), summary) in plan
+        .functions
+        .iter()
+        .zip(funcs)
+        .zip(plan::summaries(funcs, &plan.functions))
+    {
+        if frame.escape != summary {
+            return Err("direct pin contract");
+        }
         if frame.declaration {
             continue;
         }

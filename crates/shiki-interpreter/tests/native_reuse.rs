@@ -43,6 +43,10 @@ fn sites(plan: &abi::Plan) -> (usize, usize) {
 /// `SHIKI_OPT_DISABLE` is process-wide, so each variant runs in a child.
 /// Returns the counters without and with reuse.
 fn run(test: &str, src: &str, error: Option<&str>) -> [Counts; 2] {
+    measure(test, src, error, false)
+}
+
+fn measure(test: &str, src: &str, error: Option<&str>, compare_slots: bool) -> [Counts; 2] {
     const KEY: &str = "SHIKI_REUSE_CHILD";
     // The source travels in the variable: one test can run several programs.
     if let Ok(src) = std::env::var(KEY) {
@@ -120,6 +124,13 @@ fn run(test: &str, src: &str, error: Option<&str>) -> [Counts; 2] {
         assert!(on.cow_count < off.cow_count, "{on:?} {off:?}");
         assert!(built < off.alloc_count, "{on:?} {off:?}");
     }
+    // #770 can borrow an entire recursive input when reuse is off.
+    // Keep the independent reference-count comparison of #617 on Slots,
+    // after testing both default combinations (including aliasing) above.
+    if compare_slots {
+        assert_eq!(off.retain_count, 0);
+        return [row("reuse,heap-calls"), row("heap-calls")];
+    }
     [off, on]
 }
 
@@ -155,7 +166,7 @@ fn a_unique_tree_is_rebuilt_in_place() {
     let src = format!(
         "{TREE}\nfn main() {{ let t = bump(bump(build(0, 100), 1), 2)\n assert sum(t) == 5250 }}"
     );
-    let [off, on] = run("a_unique_tree_is_rebuilt_in_place", &src, None);
+    let [off, on] = measure("a_unique_tree_is_rebuilt_in_place", &src, None, true);
     // Rebuild 100 nodes twice. The 101 leaves have static storage.
     assert_eq!(off.alloc_count, 3 * 100);
     assert_eq!((on.alloc_count, on.reuse_hit_count), (100, 200));
@@ -170,7 +181,7 @@ fn a_shared_tree_is_never_changed() {
     let src = format!(
         "{TREE}\nfn main() {{ let t = build(0, 100)\n let u = bump(t, 1)\n assert sum(u) == 5050\n assert sum(t) == 4950\n assert t == build(0, 100) }}"
     );
-    let [off, on] = run("a_shared_tree_is_never_changed", &src, None);
+    let [off, on] = measure("a_shared_tree_is_never_changed", &src, None, true);
     assert_eq!((on.alloc_count, on.reuse_hit_count), (off.alloc_count, 0));
     assert_eq!(on.reuse_shared_count, 100);
     assert_eq!(on.reuse_incompatible_count, 101);

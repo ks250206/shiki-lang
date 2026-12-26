@@ -421,16 +421,10 @@ fn main() effects {{ Console }} {{ for n in 0..<20 {{ println(a(n, None)) }} }}
         "fn size(xs: Array[Int]) -> Int { xs.len() }",
         "if size([n]) == 1 { r } else { None }",
     ));
-    assert_eq!(mixed.saved(&old), 0);
-    assert_eq!(mixed.composites(), 0);
-    let why = |name: &str| mixed.of(name).exclusion.clone().unwrap();
-    assert!(
-        matches!(why("c"), Exclusion::Root("local", Some(_))),
-        "{:?}",
-        why("c")
-    );
-    assert_eq!(why("b"), Exclusion::Callee("c".into()));
-    assert_eq!(why("a"), Exclusion::Callee("b".into()));
+    assert_eq!(mixed.saved(&old), old.counts.frame_count - 1);
+    for name in ["a", "b", "c", "size"] {
+        assert!(mixed.of(name).frameless);
+    }
 
     // Scalar recursion with one call per body is the same in both modes.
     let (new, old) = differential(
@@ -442,7 +436,7 @@ fn main() effects { Console } { println([1]); println(even(31)) }
     );
     assert!(new.of("even").frameless && new.of("odd").frameless);
     assert_eq!((new.saved(&old), new.composites()), (0, 0));
-    assert_eq!(new.clif, old.clif);
+    assert!(!new.clif.contains("stack_load"));
 }
 
 #[test]
@@ -488,24 +482,46 @@ fn main() effects {{ Console }} {{
 /// reached with a zero status.
 #[test]
 fn a_failed_call_never_reads_the_result_area() {
-    let (new, _) = differential(
-        r#"
-fn half(n: Int) -> Option[Int] { if n % 2 == 0 { Some(n / 2) } else { None } }
-fn quarter(n: Int) -> Option[Int] { match half(n) { Some(x) => half(x), None => None } }
-fn main() effects { Console } { println(quarter(8)); println(half(3)) }
-"#,
-    );
+    let src = r#"struct Wide { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int }
+fn wide(k: Int) -> Wide {
+  Wide { f: k + 5, a: k, b: k + 1, c: k + 2, d: k + 3, e: k + 4 }
+}
+fn main() effects { Console } {
+  let a = wide(2)
+  let b = wide(5)
+  println(a.f + b.b)
+  let bad = wide(Int.MAX)
+  println(bad.a)
+}
+"#;
+    let new = heap_run(src, "inline");
+    assert_eq!(new.output, "13\n");
+    assert_eq!(new.result.as_ref().unwrap_err().code, "SHK-R001");
+    assert!(new.of("wide").frameless);
+    assert_eq!(new.counts.alloc_count, 0);
     let mut calls = 0;
     for function in new.clif.split("\nfunction ") {
-        let mut areas = std::collections::BTreeSet::new();
+        let mut areas = std::collections::BTreeMap::new();
         let (mut ok, mut block) = (std::collections::BTreeSet::new(), String::new());
         let mut pending: Option<String> = None;
         for line in function.lines().map(str::trim) {
             if line.starts_with("block") {
                 block = line.split(['(', ':', ' ']).next().unwrap().into();
             } else if let Some((_, area)) = line.split_once("= stack_addr.i64 ") {
-                areas.insert(area.to_owned());
-                pending = Some(area.to_owned());
+                let addr = line.split_whitespace().next().unwrap();
+                let slot = area.split('+').next().unwrap();
+                areas.insert(addr, slot.to_owned());
+            } else if line.contains("= call ") {
+                pending = line
+                    .split(['(', ')', ',', ' '])
+                    .find_map(|v| areas.get(v).cloned());
+            } else if let Some((_, addr)) = line.split_once("= load.i64 notrap ")
+                && let Some(slot) = areas.get(addr)
+            {
+                assert!(
+                    ok.contains(&(slot.clone(), block.clone())),
+                    "{line} in {block}: {ok:?}"
+                );
             } else if let Some(area) = pending.clone()
                 && line.starts_with("brif ")
             {
@@ -530,7 +546,7 @@ fn main() effects { Console } { println(quarter(8)); println(half(3)) }
             }
         }
     }
-    assert!(calls >= 4, "{calls}\n{}", new.clif);
+    assert_eq!(calls, 3, "{calls}\n{}", new.clif);
 }
 
 #[test]
@@ -636,11 +652,11 @@ fn one_result_area_serves_every_call_of_an_activation() {
         for name in ["flip", "or0", "down", "mixed"] {
             assert!(run.of(name).composite, "{name}");
         }
-        assert!(!run.of("framed").frameless);
+        assert!(run.of("framed").frameless);
     }
     let (few, many) = (stack_slots(&few), stack_slots(&many));
     assert_eq!(few, many);
-    assert!(few.iter().sum::<usize>() >= 4, "{few:?}");
+    assert!(few.iter().sum::<usize>() >= 1, "{few:?}");
 }
 
 #[test]
@@ -660,7 +676,7 @@ fn scalar_callers_share_their_result_area_too() {
     let (new, old) = differential(fib);
     assert!(new.of("fib").frameless && old.of("fib").frameless);
     let count = |r| stack_slots(r).iter().sum::<usize>();
-    assert_eq!(count(&old), count(&new) + 1);
+    assert_eq!(count(&old), count(&new) + 3);
 }
 
 /// The logical limit must stop a recursion before the 16 MiB stack ends, no
@@ -789,7 +805,8 @@ fn main() effects { Console } {
             assert!(!f.frameless, "{f:?}");
         }
     }
-    assert_eq!(new.saved(&old), 3 + 3);
+    assert!(new.of("each").frameless);
+    assert_eq!(new.saved(&old), 3 + 3 + 2);
 
     // The host reads eight bytes from the result area of an entry.
     let ast = parse("fn main() -> Option[Int] { Some(7) }").unwrap();
@@ -865,4 +882,161 @@ fn random_programs() {
     println!("{traps} of 24 programs trap, {saved} frames saved");
     assert!((1..24).contains(&traps), "{traps}");
     assert!(saved > 500, "{saved}");
+}
+
+fn heap_run(src: &str, disable: &str) -> Run {
+    let ast = parse(src).unwrap();
+    let checked = on_big_stack(|| check(&ast).unwrap());
+    let run = on_stack(16 << 20, || {
+        native(&checked, disable, NativeOptConfig::all(), true, None)
+    });
+    assert_eq!(run.counts.alloc_count, run.counts.free_count);
+    assert_eq!(
+        run.counts.alloc_count + run.counts.retain_count,
+        run.counts.release_count
+    );
+    run
+}
+
+#[test]
+fn heap_bundles_keep_windows_and_copy_on_write() {
+    let src = r#"fn array(a: Array[Int]) -> Array[Int] { a }
+fn text(s: String) -> String { s }
+fn read(a: Slice[Int]) -> Int { a[0] + a.len() }
+fn change(a: Array[Int], n: Int) -> Int {
+  let mut b = a
+  b[0] = n
+  a[0] + b[0]
+}
+fn main() effects { Console } {
+  let xs = [8, 11, 12]
+  println(change(xs, 99))
+  println(xs)
+  println(read(array(xs).view(1, 3)))
+  println(text("é" + "雪"))
+}
+"#;
+    let run = heap_run(src, "inline");
+    assert_eq!(run.output, "107\n[8, 11, 12]\n13\né雪\n");
+    run.result.as_ref().unwrap();
+    for name in ["array", "text", "read", "change"] {
+        assert!(run.of(name).frameless, "{name}");
+    }
+    assert_eq!(
+        run.counts.cow_count,
+        heap_run(src, "inline,composite-calls").counts.cow_count
+    );
+}
+
+#[test]
+fn direct_cleanup_on_early_return_and_unwind() {
+    let src = r#"fn run(xs: Array[String], n: Int) -> String effects { Console } {
+  let kept = xs[0] + "!"
+  defer { println(kept) }
+  errdefer { println("inner error") }
+  defer { println("inner") }
+  if n < 0 { return kept }
+  xs[n]
+}
+fn main() effects { Console } {
+  defer { println("outer") }
+  println(run(["a" + "b"], -1))
+  println(run(["c" + "d"], 4))
+}
+"#;
+    let run = heap_run(src, "inline");
+    let framed = heap_run(src, "inline,composite-calls");
+    assert!(run.of("run").frameless);
+    assert_eq!(
+        run.output,
+        "inner\nab!\nab!\ninner\ninner error\ncd!\nouter\n"
+    );
+    assert_eq!(failure(&run.result), failure(&framed.result));
+    assert_eq!(run.result.unwrap_err().code, "SHK-R007");
+}
+
+#[test]
+fn register_results_remove_scalar_record_and_tuple_allocations() {
+    let src = include_str!("../../../benchmarks/native/heap_calls/bundles.shiki");
+    let run = heap_run(src, "inline");
+    run.result.as_ref().unwrap();
+    assert_eq!(run.output, "81252074983\n");
+    assert_eq!(run.counts.alloc_count, 0);
+    for name in ["pair", "parts", "checked"] {
+        assert!(run.of(name).frameless, "{name}");
+    }
+    if cfg!(target_arch = "aarch64") {
+        assert_eq!(
+            run.clif
+                .lines()
+                .filter(|l| l.starts_with("function ") && l.contains("-> i32, i64, i64 "))
+                .count(),
+            3
+        );
+        assert!(!run.clif.contains("stack_load"));
+    }
+}
+
+#[test]
+fn direct_and_indirect_recursion_with_inline_frames_fit_the_native_stack() {
+    let direct = r#"
+fn small(k: Int) -> Int { k + 1 }
+fn step(xs: Array[Int], n: Int) -> Int { step(xs, small(n)) + xs[0] }
+fn main() effects { Console } { defer { println(77) }; println(step([1],0)) }
+"#;
+    let indirect = r#"fn small(k: Int) -> Int { k + 1 }
+fn apply(xs: Array[Int], n: Int, f: fn(Array[Int], Int) -> Int) -> Int {
+  f(xs, small(n)) + 1
+}
+fn step(xs: Array[Int], n: Int) -> Int { apply(xs, n, step) + xs[0] }
+fn main() effects { Console } {
+  defer { println(77) }
+  println(step([1], 0))
+}
+"#;
+    for src in [direct, indirect] {
+        let run = heap_run(src, "none");
+        let framed = heap_run(src, "composite-calls");
+        assert_eq!(run.output, "77\n");
+        assert_eq!(run.result.as_ref().unwrap_err().code, "SHK-R005");
+        assert_eq!(failure(&run.result), failure(&framed.result));
+        assert!(
+            run.frames
+                .iter()
+                .any(|f| matches!(f.function.as_str(), "apply" | "step") && f.frameless),
+            "{:?}",
+            run.frames
+        );
+    }
+}
+
+#[test]
+fn recursive_results_preserve_immortal_owners_and_variant_names() {
+    let src = r#"enum Tree { Leaf, Node(Int) }
+fn pass(t: Tree, n: Int) -> Tree {
+  if n <= 0 { t } else { pass(t, n - 1) }
+}
+fn choice(b: Bool) -> Result[Unit, Bool] { if b { Ok(()) } else { Err(false) } }
+fn main() effects { Console } {
+  println(pass(Leaf, 21))
+  println(pass(Node(8), 21))
+  println(choice(true))
+  println(choice(false))
+}
+"#;
+    let run = heap_run(src, "inline");
+    run.result.as_ref().unwrap();
+    assert_eq!(run.output, "Leaf\nNode(8)\nOk(())\nErr(false)\n");
+    assert!(run.of("pass").frameless && run.of("choice").frameless);
+    assert_eq!((run.counts.alloc_count, run.counts.retain_count), (1, 0));
+}
+
+#[test]
+fn projection_and_phi_forwarding_keep_the_callers_pin() {
+    let src = include_str!("../../../benchmarks/native/heap_calls/forward.shiki");
+    let run = heap_run(src, "inline");
+    run.result.as_ref().unwrap();
+    assert_eq!(run.output, "6450000\n");
+    assert!(run.of("relay").frameless && run.of("read").frameless);
+    assert_eq!(run.counts.retain_count, 0);
 }

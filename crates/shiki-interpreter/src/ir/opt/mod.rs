@@ -95,7 +95,7 @@ impl fmt::Display for UnknownOptPass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, tensor-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, reuse, slot-compression, composite-calls, array-growth, structured-control, range-facts, scalar-operands, refinement-elision, dce, all, or none)",
+            "unknown Core IR optimization pass {:?} (expected inline, tail-rec, tco, iterator-fusion, tensor-fusion, bounds-check-elim, const-fold, unreachable-blocks, escape-analysis, dead-value-elim, rc-elision, reuse, slot-compression, composite-calls, heap-calls, array-growth, structured-control, range-facts, scalar-operands, refinement-elision, dce, all, or none)",
             self.token
         )
     }
@@ -137,6 +137,8 @@ pub struct OptConfig {
     pub slot_compression: bool,
     /// Native calling convention, outside the Core pass list (#610).
     pub composite_calls: bool,
+    /// ADR 0425. Independently disable heap bundles for Slot ABI comparisons.
+    pub heap_calls: bool,
     /// GPU-only lowering, outside the portable pass list.
     pub tensor_fusion: bool,
     inline: bool,
@@ -164,6 +166,7 @@ impl OptConfig {
             reuse: true,
             slot_compression: true,
             composite_calls: true,
+            heap_calls: true,
             tensor_fusion: true,
             inline: true,
             tail_rec: true,
@@ -183,6 +186,7 @@ impl OptConfig {
             reuse: false,
             slot_compression: false,
             composite_calls: false,
+            heap_calls: false,
             tensor_fusion: false,
             inline: false,
             tail_rec: false,
@@ -243,7 +247,7 @@ impl OptConfig {
     /// Supports individual pass names (`inline`, `tail-rec`, `iterator-fusion`,
     /// `bounds-check-elim`, `const-fold`, `unreachable-blocks`, `escape-analysis`,
     /// `dead-value-elim`), native `rc-elision`, `reuse` (`perceus-reuse`),
-    /// `slot-compression` and `composite-calls`, the Wasm emitter's `array-growth`,
+    /// `slot-compression` `composite-calls` and `heap-calls`, the Wasm emitter's `array-growth`,
     /// `structured-control`, `range-facts` and `scalar-operands`, the `dce` group (`unreachable-blocks` +
     /// `dead-value-elim`), `all` / `*`, and `none` / empty tokens.
     pub fn disable_token(&mut self, token: &str) -> Result<(), UnknownOptPass> {
@@ -271,6 +275,10 @@ impl OptConfig {
             }
             "slot-compression" | "slot_compression" => {
                 self.slot_compression = false;
+                Ok(())
+            }
+            "heap-calls" => {
+                self.heap_calls = false;
                 Ok(())
             }
             "composite-calls" | "composite_calls" => {

@@ -1,0 +1,16 @@
+// Keep both the dynamic text and the array live across sibling reads.
+struct Input { data: Array[Int], name: String }
+fn read(input: Input, n: Int) -> Int {
+  input.data[n % input.data.len()] + input.name.len()
+}
+fn relay(a: Input, b: Input, n: Int) -> Int {
+  let chosen = if n % 2 == 0 { a } else { b }
+  read(chosen, n) + read(a, n + 1)
+}
+fn main() effects { Console } {
+  let a = Input { data: [3, 4, 5], name: "first" + "!" }
+  let b = Input { data: [6, 7, 8], name: "second" }
+  let mut total = 0
+  for n in 0..<300000 { total += relay(a, b, n) }
+  println(total)
+}

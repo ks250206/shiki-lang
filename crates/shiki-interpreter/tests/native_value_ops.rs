@@ -28,12 +28,17 @@ fn compile(src: &str, config: NativeOptConfig) -> Jit {
 
 /// Compile Core as lowered, without any Core optimization.
 fn compile_raw(src: &str, config: NativeOptConfig) -> Jit {
+    raw_with(src, config, "none")
+}
+
+fn raw_with(src: &str, config: NativeOptConfig, disable: &str) -> Jit {
     use shiki_interpreter::ir;
     let ast = parse(src).unwrap();
     let checked = check(&ast).unwrap();
     let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
     let verified = ir::verify(&core).unwrap();
-    jit::compile_verified_with_config(&verified, config).unwrap_or_else(|e| panic!("{e:?}"))
+    let opt = ir::opt::OptConfig::from_disable_list(disable).unwrap();
+    jit::compile_verified_with_opt(&verified, config, &opt).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
 struct Seen {
@@ -110,7 +115,7 @@ fn main() effects {{ Console }} {{
     );
     agree(&src);
     // Core optimizations may scalarize the records, so count without them.
-    let count = |c| compile_raw(&src, c).elided_syncs();
+    let count = |c| raw_with(&src, c, "heap-calls").elided_syncs();
     assert_eq!((count(OFF), count(OPS)), (0, 0));
     assert!(count(SYNC) >= 3, "{}", count(SYNC));
 }
@@ -213,7 +218,7 @@ fn loop_values_are_stored_again_after_redefinition() {
 fn main() effects {{ Console }} {{ println(walk(7, \"w\")) }}\n"
     );
     agree(&src);
-    assert!(compile_raw(&src, SYNC).elided_syncs() > 0);
+    assert!(raw_with(&src, SYNC, "heap-calls").elided_syncs() > 0);
 }
 
 #[test]
@@ -665,7 +670,7 @@ fn calls(bytes: &[u8], name: &str) -> usize {
 
 /// The object of the shipped Stage 2 route: relocations per runtime entry
 /// point, and Slot kind stores in the final CLIF.
-fn bridge() -> (usize, usize, usize) {
+fn bridge() -> (usize, usize, usize, usize) {
     let ast = parse(BRIDGE).unwrap();
     let checked = check(&ast).unwrap();
     let core = shiki_interpreter::ir::lower_checked_to_core_with(
@@ -706,7 +711,7 @@ fn bridge() -> (usize, usize, usize) {
         .lines()
         .filter(|l| l.contains("+8") && l.trim().starts_with("store"))
         .count();
-    (generic, dedicated, stores)
+    (generic, dedicated, stores, calls(&bytes, "shiki_rt_frame"))
 }
 
 #[test]
@@ -718,7 +723,7 @@ fn the_stage2_bridge_object_uses_both_passes() {
     }
     // The route reads its configuration from the environment. Use one
     // process per configuration instead of changing the shared environment.
-    let with = |disable: &str| {
+    let with = |disable: &str, heap: bool| {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -726,6 +731,10 @@ fn the_stage2_bridge_object_uses_both_passes() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
+            .env(
+                "SHIKI_OPT_DISABLE",
+                if heap { "none" } else { "heap-calls" },
+            )
             .env("SHIKI_NATIVE_OPT_DISABLE", disable)
             .output()
             .unwrap();
@@ -741,12 +750,16 @@ fn the_stage2_bridge_object_uses_both_passes() {
             .split(", ")
             .map(|n| n.parse().unwrap())
             .collect();
-        (n[0], n[1], n[2])
+        (n[0], n[1], n[2], n[3])
     };
-    let off = with("slot-sync,value-ops");
-    let sync = with("value-ops");
-    let ops = with("slot-sync");
-    let both = with("");
+    // Preserve the independent Slot pass audit. With #770 enabled,
+    // find() no longer has a Slot frame to synchronize.
+    let off = with("slot-sync,value-ops", false);
+    let sync = with("value-ops", false);
+    let ops = with("slot-sync", false);
+    let both = with("", false);
+    let direct = with("", true);
+    assert!(direct.3 < both.3, "{direct:?} {both:?}");
     eprintln!("{off:?} {sync:?} {ops:?} {both:?}");
     assert_eq!((off.1, sync.1), (0, 0));
     assert!(sync.0 == off.0 && sync.2 < off.2, "{off:?} {sync:?}");

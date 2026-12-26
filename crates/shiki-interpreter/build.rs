@@ -35,6 +35,8 @@ fn main() {
             "version",
             "check_abi",
             "effect",
+            "retain",
+            "release",
             "frame",
             "finish",
             "word",

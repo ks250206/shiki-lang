@@ -12,6 +12,9 @@ Run `inline`, `tail-rec`, `const-fold`, `unreachable-blocks`, then
 or `SHIKI_OPT_DISABLE=inline,tail-rec` for the previous pipeline. `tco`
 is an alias for `tail-rec`. Both passes retain all function IDs and signatures.
 
+For native multi-block expansion and logical depth checks, see
+[ADR 0422](0422-core-inliner-and-batched-depth-checks.md).
+
 ### Leaf expansion
 
 Only expand reachable direct calls from an unreferenced root. Mark direct
