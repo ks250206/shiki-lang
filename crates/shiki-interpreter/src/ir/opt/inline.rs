@@ -2,7 +2,7 @@
 //! frames retain the portable leaf-only policy of ADR 0281.
 use super::*;
 use crate::ir::{
-    FnId,
+    FnId, IrTy,
     core::{Behavior, Function, LiftedKind, TrapClass},
 };
 
@@ -150,8 +150,29 @@ const DEPTH: usize = 6;
 
 // Do not split a live reuse token across the new blocks, or replicate
 // already versionable array loops that benefit from caller-pinned inputs.
-fn cost(f: &Function) -> usize {
+fn cost(f: &Function, config: &OptConfig) -> usize {
     let signature = &f.signature;
+    // A direct call can pass the tag alone for an owned Option. Expanding
+    // this match into a Slot frame would retain even the ignored payload.
+    if config.composite_calls
+        && signature.result == IrTy::Bool
+        && signature.params.len() == 1
+        && matches!(
+            f.blocks[0].terminator.as_ref().unwrap().kind,
+            Exit::Switch { .. }
+        )
+        && f.blocks
+            .iter()
+            .skip(1)
+            .flat_map(|b| &b.params)
+            .any(|p| matches!(p.ty, IrTy::String | IrTy::Array(_) | IrTy::Adt(..)))
+        && f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .all(|i| matches!(i.op, Op::Literal(_)))
+    {
+        return usize::MAX;
+    }
     if signature.params.iter().any(|p| p.ty == signature.result)
         && f.blocks
             .iter()
@@ -169,7 +190,7 @@ fn cost(f: &Function) -> usize {
     if signature
         .params
         .iter()
-        .any(|p| matches!(p.ty, crate::ir::IrTy::Array(_) | crate::ir::IrTy::Slice(_)))
+        .any(|p| matches!(p.ty, IrTy::Array(_) | IrTy::Slice(_)))
     {
         let mut calls = 0;
         let mut indexed = false;
@@ -478,7 +499,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
             if recursive[i] || reserved(f) {
                 usize::MAX
             } else {
-                cost(f)
+                cost(f, config)
             }
         })
         .collect();
@@ -544,7 +565,7 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
             compact_function(&mut f);
         }
         if !recursive[caller] {
-            costs[caller] = cost(&f);
+            costs[caller] = cost(&f, config);
         }
         p.functions[caller] = f;
     }

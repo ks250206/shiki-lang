@@ -188,6 +188,29 @@ fn main() effects { Console } { println(work(3)) }
 }
 
 #[test]
+fn matching_only_an_option_tag_keeps_the_payload_borrowed() {
+    let src = r#"
+fn seen(x: Option[String]) -> Bool { match x { Some(_) => true, None => false } }
+fn main() effects { Console } {
+  let xs: Array[Option[String]] = [Some("n" + (1).to_string()), None]
+  let mut count = 0
+  for i in 0..<128 { if seen(xs[i % 2]) { count += 1 } }
+  println(count)
+}
+"#;
+    let run = compare(src, |_| {});
+    run.result.unwrap();
+    assert_eq!(run.output, b"64\n");
+    // Each Some read retains the indexed element once. A second retain
+    // for the unused payload would double the per-iteration cost.
+    assert!(
+        run.counts.retain_count <= 1 + 64,
+        "{:?}",
+        run.counts.retain_count
+    );
+}
+
+#[test]
 fn diamonds_have_bounded_growth() {
     let mut src = "fn f0(x: Int) -> Int { x + 1 }\n".to_owned();
     for i in 1..=120 {
