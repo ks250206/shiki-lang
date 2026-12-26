@@ -72,6 +72,9 @@ pub(super) fn convention(
         || f.signature.params.iter().any(|p| p.local)
         || f.prelude_item().is_some()
         || crate::simd::native_kernel(&f.signature.item.name, f.signature.params.len()).is_some()
+        // The Slot entry invokes the columnar kernel before its portable
+        // body. In particular, pack_nullable is an identity in Core.
+        || crate::native_codegen::columnar::kernel(p, f).is_some()
         || plan.blocks.iter().any(|b| {
             !b.tokens.is_empty()
                 || b.exits.iter().any(|edge| !edge.acquire.is_empty())
