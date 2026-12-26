@@ -16,17 +16,14 @@ mod crypto;
 mod exact;
 #[cfg(feature = "formats")]
 mod formats;
-#[cfg(any(
-    feature = "exact",
-    all(feature = "science", any(target_family = "wasm", test))
-))]
+#[cfg(feature = "exact")]
 #[path = "../../shiki-interpreter/src/standard/interval_math.rs"]
 pub(crate) mod interval_math;
 #[cfg(feature = "pattern")]
 mod pattern;
 #[cfg(feature = "raster")]
 mod raster;
-#[cfg(feature = "science")]
+#[cfg(any(feature = "science", feature = "wasm-builtins"))]
 mod science;
 #[cfg(feature = "compress")]
 mod stream;
@@ -36,11 +33,11 @@ mod stream_abi;
 mod stream_tests;
 #[cfg(feature = "unicode")]
 mod unicode;
+#[cfg(any(feature = "science", feature = "wasm-builtins"))]
+#[allow(unused_imports)]
+use science::value::{self, array, autodiff, bytes};
 #[cfg(feature = "science")]
-use science::{
-    fmath, linear,
-    value::{self, array, autodiff, bytes},
-};
+use science::{fmath, linear};
 
 pub const SHIKI_PROVIDER_ABI_VERSION: u32 = 1;
 
@@ -240,20 +237,18 @@ pub extern "C" fn shiki_provider_v1_alloc(len: usize) -> *mut u8 {
     Box::into_raw(bytes.into_boxed_slice()).cast()
 }
 
-// The packets of the nine first domains need all of them, as before the
-// `unicode` domain, which stands alone.
+// Packet dispatch works with any single domain feature (for domain-split WASI
+// reactors, ADR 0414) as well as the full provider set.
 #[cfg(any(
-    feature = "unicode",
-    all(
-        feature = "crypto",
-        feature = "pattern",
-        feature = "formats",
-        feature = "calendar",
-        feature = "compress",
-        feature = "raster",
-        feature = "exact",
-        feature = "binary",
-        feature = "science"
-    )
+    feature = "crypto",
+    feature = "pattern",
+    feature = "formats",
+    feature = "calendar",
+    feature = "compress",
+    feature = "raster",
+    feature = "exact",
+    feature = "binary",
+    feature = "science",
+    feature = "unicode"
 ))]
 mod packet;

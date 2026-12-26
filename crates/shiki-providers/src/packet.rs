@@ -80,6 +80,8 @@ fn dispatch(bytes: &[u8], out: &mut Buffer) -> Option<u32> {
             b"exact" => shiki_provider_v1_exact,
             #[cfg(feature = "science")]
             b"science" => shiki_provider_v1_science,
+            #[cfg(all(not(feature = "science"), feature = "wasm-builtins"))]
+            b"science" => science::wasm_invoke,
             #[cfg(feature = "unicode")]
             b"unicode" => shiki_provider_v1_unicode,
             _ => return None,
@@ -296,6 +298,7 @@ mod tests {
     }
 
     /// Status and output of one call through the Wasm dispatch.
+    #[cfg(all(feature = "compress", feature = "crypto"))]
     fn call(parts: &[&[u8]]) -> Option<Vec<u8>> {
         let mut out = Buffer {
             data: ptr::null_mut(),
@@ -314,6 +317,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "compress", feature = "crypto"))]
     #[test]
     fn wasm_dispatch_limits_compress_and_crypto_to_16_mib() {
         const LIMIT: usize = 16 << 20;
@@ -355,7 +359,18 @@ mod tests {
     }
 
     /// The native entry point and its 64 MiB (ADR 0313) are unchanged.
-    #[cfg(not(target_os = "wasi"))]
+    #[cfg(all(
+        not(target_os = "wasi"),
+        feature = "crypto",
+        feature = "pattern",
+        feature = "formats",
+        feature = "calendar",
+        feature = "compress",
+        feature = "raster",
+        feature = "exact",
+        feature = "binary",
+        feature = "science"
+    ))]
     #[test]
     fn native_packets_keep_their_limit() {
         let over = vec![0; (16 << 20) + 1];

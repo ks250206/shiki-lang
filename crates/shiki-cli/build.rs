@@ -15,6 +15,17 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=SHIKI_PROVIDERS_DIR");
     println!("cargo:rustc-check-cfg=cfg(shiki_providers)");
+    const WASI_DOMAINS: [(&str, &str); 6] = [
+        ("exact", "EXACT"),
+        ("pattern", "PATTERN"),
+        ("crypto", "CRYPTO"),
+        ("compress", "COMPRESS"),
+        ("formats", "FORMATS"),
+        ("unicode", "UNICODE"),
+    ];
+    for (domain, _) in WASI_DOMAINS {
+        println!("cargo:rustc-check-cfg=cfg(shiki_provider_domain_{domain})");
+    }
     if let Some(dir) = std::env::var_os("SHIKI_PROVIDERS_DIR") {
         let dir = std::path::absolute(dir).unwrap();
         let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
@@ -36,6 +47,19 @@ fn main() {
         ] {
             println!("cargo:rerun-if-changed={}", file.display());
             println!("cargo:rustc-env=SHIKI_PROVIDER_{key}={}", file.display());
+        }
+        for (domain, env_suffix) in WASI_DOMAINS {
+            let file = dir.join(format!(
+                "wasm32-wasip1/release/shiki_providers_{domain}.wasm"
+            ));
+            println!("cargo:rerun-if-changed={}", file.display());
+            if file.is_file() {
+                println!(
+                    "cargo:rustc-env=SHIKI_PROVIDER_WASI_{env_suffix}={}",
+                    file.display()
+                );
+                println!("cargo:rustc-cfg=shiki_provider_domain_{domain}");
+            }
         }
         println!("cargo:rustc-cfg=shiki_providers");
     }

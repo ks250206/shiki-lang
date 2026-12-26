@@ -6,26 +6,32 @@
 //! `f` the bits of an F64, `b` one byte, `s` and `y` text and bytes after a
 //! u64 length, `[x]` a counted list and `(x…)` a tuple. The operation fixes
 //! the types on both sides (`std.science`).
+#[cfg(feature = "science")]
 #[allow(dead_code)]
 #[path = "../../../shiki-interpreter/src/fmath.rs"]
 pub(crate) mod fmath;
+#[cfg(feature = "science")]
 #[allow(dead_code)]
 #[path = "../../../shiki-interpreter/src/linear.rs"]
 pub(crate) mod linear;
 #[allow(dead_code)]
 mod standard;
+#[allow(dead_code)]
 pub(crate) mod value;
 
 use super::abi::Output;
 use value::{Value, decode, encode};
 
 /// Rounding of the shared matrix kernels.
+#[cfg(feature = "science")]
 pub(crate) fn round(dtype: shiki_syntax::Dtype, x: f64) -> f64 {
     dtype.round(x)
 }
 
+#[cfg(feature = "science")]
 pub(crate) use linear::transpose;
 
+#[cfg(feature = "science")]
 pub(crate) fn matmul(
     _: shiki_syntax::Dtype,
     a: &[f64],
@@ -35,6 +41,7 @@ pub(crate) fn matmul(
     Ok(linear::matmul(a, b, dims))
 }
 
+#[cfg(feature = "science")]
 fn arguments(name: &str) -> Option<&'static str> {
     Some(match name {
         "SciFormat.tiff_decode" | "SciFormat.tiff_decode_raw" => "yi",
@@ -103,6 +110,11 @@ fn arguments(name: &str) -> Option<&'static str> {
     })
 }
 
+#[cfg(not(feature = "science"))]
+fn arguments(name: &str) -> Option<&'static str> {
+    builtin(name)
+}
+
 #[cfg(any(target_family = "wasm", test))]
 fn builtin(name: &str) -> Option<&'static str> {
     include_str!("builtins.txt")
@@ -113,6 +125,17 @@ fn builtin(name: &str) -> Option<&'static str> {
 #[cfg(not(any(target_family = "wasm", test)))]
 fn builtin(_: &str) -> Option<&'static str> {
     None
+}
+
+/// Internal entry point used by `packet.rs` in single-domain WASI reactors
+/// compiled with `wasm-builtins` instead of full `science` (ADR 0414).
+#[cfg(all(not(feature = "science"), feature = "wasm-builtins"))]
+pub(crate) unsafe extern "C" fn wasm_invoke(
+    inputs: *const super::Input,
+    count: usize,
+    out: *mut super::Buffer,
+) -> u32 {
+    unsafe { super::abi::invoke(inputs, count, out, run) }
 }
 
 /// The first byte tells Ok (0) from Err (1), whose payload is the message.
@@ -134,35 +157,53 @@ fn answer(
 }
 
 pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
-    let call = match op.split_once('.')?.0 {
-        "Digest" => standard::digest::call,
-        "Random" => standard::random::call,
-        "Linear" => standard::discrete::call,
-        "Eis" => standard::eis::call,
-        "Cnn" => standard::cnn::call,
-        "Safetensors" => standard::safetensors::call,
-        "SciFormat" => standard::sciformat::call,
-        #[cfg(any(target_family = "wasm", test))]
-        "Bytes" | "Hash" | "Uuid" => standard::binary::call,
-        #[cfg(any(target_family = "wasm", test))]
-        "Calendar" => standard::calendar::call,
-        #[cfg(any(target_family = "wasm", test))]
-        "Compress" => standard::compress::call,
-        #[cfg(any(target_family = "wasm", test))]
-        "Crypto" => standard::crypto::call,
-        #[cfg(any(target_family = "wasm", test))]
-        "Raster" => standard::raster::call,
-        #[cfg(any(target_family = "wasm", test))]
-        "Regex" => standard::pattern::call,
-        #[cfg(any(target_family = "wasm", test))]
-        "BigInt" | "BigFloat" | "Rational" | "Decimal" | "Interval" => standard::exact::call,
-        _ => return None,
-    };
+    let call: fn(&str, &[Value], shiki_syntax::Span) -> shiki_syntax::Fallible<Value> =
+        match op.split_once('.')?.0 {
+            #[cfg(feature = "science")]
+            "Digest" => standard::digest::call,
+            #[cfg(feature = "science")]
+            "Random" => standard::random::call,
+            #[cfg(feature = "science")]
+            "Linear" => standard::discrete::call,
+            #[cfg(feature = "science")]
+            "Eis" => standard::eis::call,
+            #[cfg(feature = "science")]
+            "Cnn" => standard::cnn::call,
+            #[cfg(feature = "science")]
+            "Safetensors" => standard::safetensors::call,
+            #[cfg(feature = "science")]
+            "SciFormat" => standard::sciformat::call,
+            #[cfg(all(
+                feature = "binary",
+                feature = "crypto",
+                any(target_family = "wasm", test)
+            ))]
+            "Bytes" | "Hash" | "Uuid" => standard::binary::call,
+            #[cfg(all(
+                feature = "crypto",
+                not(feature = "binary"),
+                any(target_family = "wasm", test)
+            ))]
+            "Hash" => standard::hash_call,
+            #[cfg(all(feature = "calendar", any(target_family = "wasm", test)))]
+            "Calendar" => standard::calendar::call,
+            #[cfg(all(feature = "compress", any(target_family = "wasm", test)))]
+            "Compress" => standard::compress::call,
+            #[cfg(all(feature = "crypto", any(target_family = "wasm", test)))]
+            "Crypto" => standard::crypto::call,
+            #[cfg(all(feature = "raster", any(target_family = "wasm", test)))]
+            "Raster" => standard::raster::call,
+            #[cfg(all(feature = "pattern", any(target_family = "wasm", test)))]
+            "Regex" => standard::pattern::call,
+            #[cfg(all(feature = "exact", any(target_family = "wasm", test)))]
+            "BigInt" | "BigFloat" | "Rational" | "Decimal" | "Interval" => standard::exact::call,
+            _ => return None,
+        };
     answer(op, arguments(op)?, args, call)
 }
 
 /// The operations of `std.time`, for the `calendar` provider.
-#[cfg(feature = "calendar")]
+#[cfg(all(feature = "calendar", feature = "science"))]
 pub(super) fn calendar(op: &str, args: &[&[u8]]) -> Output {
     let types = match op {
         "Calendar.date" | "Calendar.parse" => "s",
@@ -176,7 +217,7 @@ pub(super) fn calendar(op: &str, args: &[&[u8]]) -> Output {
 }
 
 /// The operations of `std.image`, for the `raster` provider.
-#[cfg(feature = "raster")]
+#[cfg(all(feature = "raster", feature = "science"))]
 pub(super) fn raster(op: &str, args: &[&[u8]]) -> Output {
     let types = match op {
         "Raster.decode" => "y",
@@ -189,6 +230,7 @@ pub(super) fn raster(op: &str, args: &[&[u8]]) -> Output {
     answer(op, types, args, standard::raster::call)
 }
 
+#[cfg(feature = "science")]
 #[test]
 fn packets_and_errors() {
     let n = |x: i64| x.to_le_bytes().to_vec();
@@ -241,7 +283,7 @@ fn packets_and_errors() {
     );
 }
 
-#[cfg(all(feature = "calendar", feature = "raster"))]
+#[cfg(all(feature = "calendar", feature = "raster", feature = "science"))]
 #[test]
 fn calendar_and_raster_packets() {
     let n = |x: i64| x.to_le_bytes().to_vec();

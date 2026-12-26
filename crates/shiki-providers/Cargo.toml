@@ -21,6 +21,8 @@ formats = ["dep:serde", "dep:serde_json", "dep:toml", "dep:serde-saphyr"]
 binary = ["dep:encoding_rs", "dep:base64"]
 science = ["dep:shiki-syntax", "dep:flate2", "dep:serde", "dep:serde_json"]
 unicode = ["dep:shiki-syntax"]
+# Lightweight WASI builtin packet dispatch for single-domain reactors (ADR 0414).
+wasm-builtins = ["dep:shiki-syntax"]
 
 # The first nine domains share these tests. The unicode domain has its own.
 [[test]]
