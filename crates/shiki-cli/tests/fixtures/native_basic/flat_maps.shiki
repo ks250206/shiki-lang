@@ -1,0 +1,36 @@
+@derive(Eq, Hash, Ord)
+struct Key { id: Int, label: String }
+@derive(Eq, Hash, Ord)
+enum Part { End, Item(Int) }
+
+fn objective(x: F64) -> F64 {
+  let mut m: Map[Int, F64] = Map.new()
+  m = m.insert(7, 0.0)
+  m = m.insert(7, x * x)
+  for i in 0..<80 { m = m.insert(i + 8, x) }
+  let old = m
+  m = m.insert(7, m.get(7).unwrap() * x)
+  old.get(7).unwrap() + m.get(7).unwrap() + m.get(80).unwrap()
+}
+
+fn main() effects { Console } {
+  let mut m: Map[String, Int] = Map.new()
+  for i in 0..<140 { m = m.insert("prefix00" + (139 - i).to_string(), i) }
+  for i in 0..<40 { m = m.remove("prefix00" + i.to_string()) }
+  let before = m
+  println(before.keys().collect())
+  m = m.insert("prefix0040", -1)
+  println(m.keys().collect())
+  println((m.get("prefix0040"), before.get("prefix0040")))
+  m = m.insert("prefix0040", 99)
+  println(m == before)
+  println(Set.from([true, false, true]).to_array())
+  println(Set.from(['雪', 'x', 'a', '雪']).to_array())
+  println(Set.from([(2, "b"), (1, "a"), (2, "a")]))
+  println(Map.from([(Key { id: 1, label: "b" }, 1), (Key { id: 1, label: "a" }, 2)]))
+  let parts = Set.from([Part.Item(5), Part.End, Part.Item(-1)])
+  let changed = parts.remove(Part.Item(5)).insert(Part.Item(5))
+  println((parts, changed, parts == changed))
+  println(3.0.grad(objective))
+  println(3.0.hvp(objective, 2.0))
+}

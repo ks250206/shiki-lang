@@ -206,11 +206,20 @@ static Slot boxed(Frame *f, Slot tree) {
 
 // `repr` as in get_tree: a niche option or a boxed one, directly or through
 // the record of a Map.
-static void entries(int repr, int through) {
+static void entries(int repr, int through, int persistent) {
   Counts c = {0};
   Frame *f = root(&c);
   Slot *r = f->slots;
-  r[0] = through ? boxed(f, map(f, 100)) : map(f, 100);
+  Slot initial = map(f, 100);
+  if (persistent) {
+    Slot copy;
+    CHECK(edit_tree(f, initial, 0, number(-1), number(0), 1, &copy) == 1);
+    release(f, &initial);
+    initial = copy;
+  }
+  CHECK(!!flat_of((Table *)initial.owner) != persistent);
+  r[0] = through ? boxed(f, initial) : initial;
+  size_t initial_copies = c.cow_count;
   int code = repr + (through ? 64 : 0);
   for (int64_t i = 0; i < 200; ++i) {
     Slot *tree = through ? r[0].owner->fields : &r[0];
@@ -226,12 +235,12 @@ static void entries(int repr, int through) {
     release(f, &next);
     release(f, &value);
   }
-  CHECK(!c.cow_count);
+  CHECK(c.cow_count == initial_copies);
   // Anything that shares the record, the table or one node keeps the entry.
   Slot *tree = through ? r[0].owner->fields : &r[0];
   Table *t = (Table *)tree->owner;
   Slot links[] = {r[0], *tree, t->trie};
-  for (size_t i = 0; i < 3; ++i) {
+  for (size_t i = 0; i < (persistent ? 3u : 2u); ++i) {
     r[3] = retain(f, links[i]);
     r[1] = number(7);
     CHECK(!run(f, 2, TREE | TAKEN, code, 2, zero_one, (const unsigned char[]){0, 0}));
@@ -298,10 +307,12 @@ static void ranges(void) {
 int main(void) {
   fields();
   items();
-  entries(33, 0);
-  entries(33, 1);
-  entries(6, 0);
-  entries(6, 1);
+  for (int persistent = 0; persistent <= 1; ++persistent) {
+    entries(33, 0, persistent);
+    entries(33, 1, persistent);
+    entries(6, 0, persistent);
+    entries(6, 1, persistent);
+  }
   ranges();
   return 0;
 }

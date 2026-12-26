@@ -127,7 +127,7 @@ fn programs_match_the_interpreter() {
 
 #[test]
 fn sequences_and_parsing_match_the_interpreter() {
-    compare_programs(fixtures!["arrays", "collections", "parse"]);
+    compare_programs(fixtures!["arrays", "collections", "flat_maps", "parse"]);
 }
 
 fn compare_programs(programs: &[(&str, &str)]) {

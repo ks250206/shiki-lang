@@ -601,7 +601,103 @@ static void parse_views(void) {
   finish(f);
 }
 
+// Fail each request in a transaction, including the last HAMT path copy
+// after building the base. Retrying must see exactly the old version.
+static void map_failures(void) {
+  Counts c = {0};
+  Frame f = {.counts = &c};
+  Slot tree = {0}, out = {0}, k = {.kind = INTEGER}, v = {.kind = INTEGER};
+  for (int i = 0; i < 128; ++i) {
+    k.word = i;
+    v.word = -i;
+    if (i == 0 || i == 7) {
+      Slot payload = {.kind = ARRAY, .owner = allocate_fixed(&f, 0)};
+      payload.owner->depth = 64;
+      for (size_t n = 0; n < (i ? 2u : 3u); ++n) {
+        fail_at = requests + n;
+        assert(!edit_tree(&f, tree, 1, k, payload, 0, &out));
+        assert(!out.owner && tree_size(tree) == (size_t)i && !depth(tree));
+        assert(payload.owner->strong == 1);
+        if (i) {
+          Flat *a = flat_of((Table *)tree.owner);
+          assert(a->capacity == 8 && !a->depths && a->values.kind == INTEGER);
+        }
+      }
+      release(&f, &payload);
+    }
+    fail_at = SIZE_MAX;
+    assert(edit_tree(&f, tree, 1, k, v, 0, &out) == 1);
+    release(&f, &tree);
+    tree = take(&out);
+  }
+  Table *t = (Table *)tree.owner;
+  for (int seq = 0; seq < 2; ++seq) {
+    for (size_t n = 0;; ++n) {
+      fail_at = requests + n;
+      if (seq ? seq_index(&c, tree) : prepare_order(&c, tree)) break;
+      assert(!sorted_buckets(t));
+    }
+    fail_at = SIZE_MAX;
+    for (size_t j = 0; j < 128; ++j)
+      assert(ordered_field(tree, tree_order(tree)[j], 1).word == -(int64_t)j);
+    if (!seq) invalidate_order(t);
+  }
+  // The promoted base will retain this child even when the final path
+  // allocation fails. Every failed attempt must give it back.
+  Slot child = {.kind = ARRAY, .owner = allocate_fixed(&f, 0)};
+  child.owner->depth = 7;
+  Slot zero = {.kind = INTEGER};
+  assert(edit_tree(&f, tree, 1, zero, child, 0, &out) == 1);
+  release(&f, &tree);
+  tree = take(&out);
+  Slot snap = retain(&f, tree);
+  const Rank *order = tree_order(tree);
+  for (size_t n = 0;; ++n) {
+    fail_at = requests + n;
+    if (edit_tree(&f, tree, 1, k, k, 0, &out)) break;
+    assert(!flat_base(t) && !out.owner && tree_order(tree) == order);
+    assert(tree_size(tree) == 128 && ordered_field(tree, order[127], 1).word == -127);
+    assert(c.alloc_count == c.free_count + 2);
+    assert(child.owner->strong == 2 && depth(tree) == 7);
+  }
+  fail_at = SIZE_MAX;
+  assert(flat_base(t) && prepare_order(&c, out) && depth(out) == 7);
+  assert(ordered_field(out, tree_order(out)[127], 1).word == 127);
+  release(&f, &out);
+  release(&f, &snap);
+  release(&f, &tree);
+  assert(unique(child.owner));
+  release(&f, &child);
+
+  Header *h = allocate_text(&f, 8192);
+  memcpy(h->fields, "a\0b", 3);
+  Slot view = {.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = 3};
+  uint64_t hash;
+  assert(hash_key(&c, view, &hash));
+  fail_at = requests;
+  assert(!upsert_text(&f, tree, 1, hash, view, v, &out) && unique(h));
+  fail_at = SIZE_MAX;
+  assert(upsert_text(&f, tree, 1, hash, view, v, &tree) == 1 && unique(h));
+  assert(prepare_order(&c, tree) && project(tree, 2).owner != h);
+  release(&f, &view);
+  char bytes[] = "a\0b";
+  Slot raw = {.kind = TEXT, .ptr = bytes, .u.len = 3, .borrowed = 1};
+  Slot found, *entry = NULL;
+  size_t before = requests;
+  assert(find_hashed(&c, &tree, hash, &raw, 0, &found, &entry) == 1 && found.word == -127);
+  assert(upsert_text(&f, tree, 1, hash, raw, k, &out) == 1 && requests == before);
+  assert(tree_size(out) == 1 && project(out, 3).word == 127);
+  release(&f, &out);
+  release(&f, &tree);
+  assert(upsert_text(&f, tree, 1, hash, raw, v, &out) == 1);
+  bytes[0] = 'z';
+  assert(prepare_order(&c, out) && !memcmp(project(out, 2).ptr, "a\0b", 3));
+  release(&f, &out);
+  assert(c.alloc_count == c.free_count && c.alloc_count + c.retain_count == c.release_count);
+}
+
 int main(void) {
+  map_failures();
   bulk_sequences();
   repeated_extend();
   complex_concat();

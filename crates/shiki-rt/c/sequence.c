@@ -206,8 +206,8 @@ static int seq_index(Counts *counts, Slot root) {
   Slot *keys = rt_malloc(counts, n * sizeof(Slot));
   SeqKey *block = NULL, *sorted = NULL;
   if (order && found && keys) {
-    collect_ranks((Hamt *)t->trie.owner, found);
-    for (size_t i = 0; i < n; ++i) keys[i] = found[i].key.leaf->slots[found[i].offset];
+    table_ranks(t, found);
+    for (size_t i = 0; i < n; ++i) keys[i] = rank_key(t, found[i]);
     Header h = {.descriptor = "", .fields = keys, .len = n, .stride = sizeof(Slot)};
     sorted = seq_order(counts, (Slot){.kind = ARRAY, .owner = &h, .ptr = keys, .u.len = n}, n, &block);
   }
@@ -232,16 +232,26 @@ static int seq_tree(Frame *f, const Site *s, Slot root, size_t field) {
   const Rank *order = tree_order(root);
   size_t n = root.u.len;
   Header *h;
-  if (ordered_pair(root, order[0])[field].kind == INTEGER) {
+  if (ordered_field(root, order[0], field).kind == INTEGER) {
     int64_t *out = seq_words(f, &h, n);
     if (!out) return -1;
-    for (size_t i = 0; i < n; ++i) out[i] = ordered_pair(root, order[i])[field].word;
-    simd_array(f, s, h, n);
-    return 1;
+    size_t i = 0;
+    for (; i < n; ++i) {
+      Slot item = ordered_field(root, order[i], field);
+      if (item.kind != INTEGER) break;
+      out[i] = item.word;
+    }
+    if (i == n) {
+      simd_array(f, s, h, n);
+      return 1;
+    }
+    // A widened column can contain tracked reals or owned values.
+    Slot partial = {.owner = h};
+    release(f, &partial);
   }
   h = simd_new(f, n);
   if (!h) return -1;
-  for (size_t i = 0; i < n; ++i) h->fields[i] = retain(f, ordered_pair(root, order[i])[field]);
+  for (size_t i = 0; i < n; ++i) h->fields[i] = retain(f, ordered_field(root, order[i], field));
   simd_result(f, s, h);
   return 1;
 }

@@ -6,7 +6,12 @@
 #include "../../../crates/shiki-rt/c/shiki_rt.h"
 #include "../../../crates/shiki-rt/c/memory.c"
 // Declared by memory.c, defined by sources this audit does not need.
-static Slot *ordered_pair(Slot root, Rank rank) { (void)root; (void)rank; return NULL; }
+static Slot ordered_field(Slot root, Rank rank, size_t field) {
+  (void)rank; (void)field; return root;
+}
+static Header *release_flat(Frame *f, Table *t, Header *next) {
+  (void)f; (void)t; return next;
+}
 #ifdef SHIKI_USER_HOST
 static void host_drop(uint64_t handle) { (void)handle; }
 #endif
