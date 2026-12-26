@@ -32,7 +32,9 @@ concatenation instruction. The serialized Core instruction remains string-only.
 A loop can now retain the same typed buffer through `push`, `extend`,
 `concat` and indexed writes. A fresh buffer has at least the requested
 space. An owned one doubles on exhaustion with a minimum increment of eight
-and a cap on speculative capacity of 2²⁴ elements.
+and a cap on speculative capacity of 2²⁴ elements. Above that ceiling
+each append reallocates to the exact requested length. Repeated single-item
+appends beyond 2²⁴ therefore revert to quadratic growth.
 
 The first write to a borrowed value copies. Publishing a snapshot or view
 gives it the exact used length and relinquishes exclusive ownership.
@@ -50,7 +52,7 @@ subsequent checked push does not scan spare slots. String join counts bytes
 and separators in i64, checks the output size before narrowing, then copies
 into one exact allocation. An empty input writes no separators.
 
-In optimized modules that call `char_offset`, each String has four private
+In optimized non-library modules that call `char_offset`, each String has four private
 bytes after the UTF-8 payload. The little-endian word is `ascii_prefix + 1`.
 Zero marks an unmeasured string. Literals carry the prefix at compile time.
 A computed string measures its leading ASCII bytes once, on the first
@@ -67,11 +69,23 @@ messages and WASI transfers see only the payload. Raw octets, environment
 tables and host scratch buffers retain their own lengths. No references to
 older strings are held by a global cache.
 
+Component libraries always use a zero-byte trailer. Their canonical
+lifting and lowering use the physical array length as the UTF-8 byte count.
+For asynchronous WASI networking the emitter passes the logical outgoing
+byte count to `io_attach` and stores it on the operation. Each step sends
+at most the remaining payload bytes, even across suspension. TCP can then
+reuse a String directly, while HTTP and UDP use raw byte arrays and
+operations without an outgoing stream start with a count of zero.
+
 ## Regression coverage
 
 [Bulk copies](../crates/shiki-cli/tests/fixtures/wasm_opt/bulk.shiki)
 compares snapshots and Unicode boundary cases with the interpreter, with
-growth enabled and disabled. [Sliding windows](../crates/shiki-cli/tests/fixtures/wasm_opt/windows.shiki)
+growth enabled, with growth disabled and with all optimizations disabled.
+The [Preview 2 TCP test](../crates/shiki-cli/tests/wasi_http_sockets.rs)
+checks the bytes the peer receives for literal, computed and empty strings
+in a program that calls `substring`.
+[Sliding windows](../crates/shiki-cli/tests/fixtures/wasm_opt/windows.shiki)
 alternates three long strings, appends 300,000 elements and checks both
 ASCII and non-ASCII joins. [The harness](../crates/shiki-cli/tests/wasm_opt.rs)
 checks the direct Stage 2 route for all three targets.

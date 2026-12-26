@@ -272,14 +272,14 @@ pub fn types(h: Host) -> Array[Int] {
   let i = mutable(Val.I32)
   let line = mutable(place)
   let fixed = fn(v: Val) { enc_val(v).push(0) }
-  // The words, the bytes to send and how many were sent, the received bytes
+  // The words, the outgoing buffer, payload length and bytes sent, the received bytes
   // and their number, the last code, the task, the next operation that waits
   // and whether this one is in that list.
   let pending = Val.Ref(true, operation(h))
   let io = if h.io.is_none() { [] } else {
     flat([
       [0x5e], i,
-      [0x5f, 9], fixed(Val.Ref(false, words(h))), fixed(Val.Ref(false, h.string)), i, mutable(Val.Ref(false, h.string)), i, i, fixed(live(h)), mutable(pending), i,
+      [0x5f, 10], fixed(Val.Ref(false, words(h))), fixed(Val.Ref(false, h.string)), fixed(Val.I32), i, mutable(Val.Ref(false, h.string)), i, i, fixed(live(h)), mutable(pending), i,
     ])
   }
   flat([
