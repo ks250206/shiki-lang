@@ -1104,12 +1104,21 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0413](specification/0413-sqlite-connection-pool-and-caches.md) | SQLite 接続と文、行スキーマの再利用 |
 | [ADR 0414](specification/0414-domain-split-provider-wasm.md) | WASI プロバイダーリアクターのサイズ最適化とドメイン分割 |
 | [ADR 0415](specification/0415-native-loop-optimizations.md) | Native ループの参照カウント、割り込み、配列の SSA 化と境界検査 |
+| [ADR 0416](specification/0416-single-owner-flat-map-set.md) | 単一所有時の型別フラット Map / Set |
+| [ADR 0418](specification/0418-map-set-direct-lowering-and-csv.md) | Map / Set の直接更新と CSV の行構築 |
 | [ADR 0419](specification/0419-incremental-typecheck-cache-expansion.md) | 増分型検査のモジュール別依存関係と書き換え後の表 |
+| [ADR 0420](specification/0420-f64-deferred-nan-immortal-headers-preworker-rc.md) | F64 の観測、静的 Header とワーカー起動前の参照カウント |
 | [ADR 0421](specification/0421-shiki-show-symbol-and-impl-lookup.md) | `shiki show` による宣言と実装元の検索 |
+| [ADR 0422](specification/0422-core-inliner-and-batched-depth-checks.md) | Core の複数ブロック展開と SHK-R005 の深さ検査 |
 | [ADR 0423](specification/0423-http-serving-overhead-reduction.md) | HTTP サーバーの処理負荷の削減 |
 | [ADR 0424](specification/0424-typed-derive-bidirectional-codec.md) | 外部ライブラリの双方向コーデックに使える型付き derive |
+| [ADR 0425](specification/0425-internal-direct-calling-convention-and-borrow-escape.md) | ヒープ値の内部直接呼び出しと関数間の借用・エスケープ解析 |
+| [ADR 0427](specification/0427-wasm-linear-array-growth-and-char-offset.md) | 線形 Wasm の配列拡張、結合と ASCII 文字位置の計算 |
 | [ADR 0428](specification/0428-or-pattern-and-reachable-plot-lowering.md) | or パターンとプロット出力で到達可能な関数の Core 変換 |
 | [ADR 0429](specification/0429-native-bench-budget.md) | Native `@bench` の割り当て回数とコピー量の上限 |
+| [ADR 0430](specification/0430-ad-tracking-scope-and-first-order-tape.md) | 自動微分コールバックの到達範囲と 1 階微分用テープ |
+| [ADR 0431](specification/0431-bigint-direct-abi-and-wasi-transfer.md) | BigInt の Native 直接演算と WASI の一括転送 |
+| [ADR 0432](specification/0432-wasmgc-clock-and-async.md) | WasmGC の時計と非同期実行 |
 
 ## 15. 保留事項
 
