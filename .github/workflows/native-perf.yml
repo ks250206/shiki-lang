@@ -32,14 +32,18 @@ jobs:
       - name: Build both compilers
         env:
           BASELINE: ${{ inputs.baseline || 'HEAD~20' }}
-          # ADR 0446. A waiver applies only to the reviewed commit.
-          SHIKI_CORE_GROWTH_REVIEWED: ${{ vars.SHIKI_CORE_REVIEWED_SHA == github.sha && '1' || '0' }}
+          REVIEWED_SHA: ${{ vars.SHIKI_CORE_REVIEWED_SHA }}
         run: |
           git worktree add ../baseline "$(git rev-parse --verify "$BASELINE^{commit}")"
           for tree in . ../baseline; do
+            # ADR 0446. A waiver applies only to the reviewed commit, so compare each tree on its own.
+            head=$(git -C "$tree" rev-parse HEAD)
+            reviewed=0
+            if [ "$head" = "$REVIEWED_SHA" ]; then reviewed=1; fi
             # LangArena and the web server link the provider archives next to their compiler.
             (cd "$tree" && cargo build --release --locked -p shiki-providers -p shiki-host-providers &&
-              python3 scripts/selfhost_bootstrap.py --release --report target/bootstrap.json \
+              SHIKI_CORE_GROWTH_REVIEWED=$reviewed \
+                python3 scripts/selfhost_bootstrap.py --release --report target/bootstrap.json \
                 --keep-stage2-standalone target/selfhost-bootstrap/standalone)
           done
       - name: Measure
