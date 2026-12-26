@@ -433,6 +433,10 @@ pub async fn invalid(stage: String, reason: String) -> Unit effects { Async, Pro
   let _ = await request(["report", "invalid", stage, reason])
 }
 
+pub async fn store_skipped(stage: String, reason: String, count: Int) -> Unit effects { Async, Process } {
+  let _ = await request(["report", "store_skipped", stage, reason, count.to_string()])
+}
+
 pub async fn prepare_reported(sources: Array[(String, String)], parsed: Map[String, ast.Program], scope: String, report: Bool) -> Result[(infer.Checked, check.Adapted), resolve.Problem] effects { Async, Process } {
   let c = await checked(sources, parsed, scope, report)?
   if report { await phase("typecheck") }
@@ -502,7 +506,16 @@ async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Progr
     saved = saved.push(data)
   }
   if report { await phase("typecheck") }
-  let (fresh, _) = infer.check_missing(g, false, hits)?
+  let (fresh, _) = match infer.check_missing(g, false, hits) {
+    Ok(pair) => pair,
+    Err(d) => {
+      if report {
+        await phase("")
+        await store_skipped("module", "check_failed", keys.len() - hits.len())
+      }
+      return Err(d)
+    },
+  }
   if report { await phase("") }
   // These plans carry source spans, argument expressions and coercions
   // beyond the defs/types payload. Recompute only their owning modules.
@@ -510,7 +523,7 @@ async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Progr
   let mut plans: Map[Int, String] = Map.new()
   for file in fresh.reread { plans = plans.insert(file, "reread") }
   for (key, _) in fresh.instances.iter() { plans = plans.insert(key >> 49, "instances") }
-  for (key, _) in fresh.associated.iter() { plans = plans.insert(key >> 49, "associated_types") }
+  for (key, _) in fresh.associated.iter() { plans = plans.insert(key >> 49, "type_arguments") }
   for (key, _) in fresh.pattern_types.iter() { plans = plans.insert(key >> 49, "pattern_types") }
   for (_, value) in fresh.coercions.iter() { plans = plans.insert(value.0.file, "coercions") }
   for call in fresh.calls { plans = plans.insert(call.site.file, "call_plans") }
@@ -530,7 +543,16 @@ async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Progr
       let restored = match unpack(i, saved[i], d) {
         Some(t) => t,
         None => {
-          if report { await invalid("module", "decode") }
+          if report {
+            // The full check discards the entire merge. Earlier fresh
+            // tables already had a store decision. Count the broken table
+            // and the fresh tables we will no longer reach.
+            let mut pending = 1
+            for j in (i + 1)..<keys.len() {
+              if !hits.contains(j) { pending += 1 }
+            }
+            let _ = await request(["report", "decode_fallback", hits.len().to_string(), pending.to_string()])
+          }
           return await full(g, report, "decode", keys.len())
         },
       }
@@ -548,12 +570,12 @@ async fn checked(sources: Array[(String, String)], parsed: Map[String, ast.Progr
       let table = Tables { defs: fresh.defs[start_a..<a], selections: fresh.selections[start_c..<c], types: fresh.types[start_b..<b] }
       if let Some(reason) = plans.get(i) {
         if report {
-          let _ = await request(["report", "store_skipped", reason])
+          await store_skipped("module", reason, 1)
         }
       } else {
         let data = pack(table, d)
         if data != "" { await write(keys[i], data) } else if report {
-          let _ = await request(["report", "store_skipped", "declaration_reference"])
+          await store_skipped("module", "declaration_reference", 1)
         }
       }
       defs = defs.concat(table.defs)

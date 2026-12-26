@@ -214,9 +214,11 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
         if lex_s2 != "" && stage2_reason == "" { stage2_reason = lex_s2 }
         let tree = match parser.discover(source, implicit) {
           Ok(t) => t,
-          Err(_) => if docs.is_empty() {
-            break
-          } else { continue },
+          Err(_) => {
+            if report { await incremental.phase("load") }
+            if docs.is_empty() { break }
+            continue
+          },
         }
         parsed = parsed.insert(canonical, tree)
         let paths = tree.imports.iter().map(fn(imp: ast.Import) { imp.path }).collect()
@@ -1660,6 +1662,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         Some(checked)
       },
       Err(d) => {
+        if report && key != "" && cached == "" {
+          await incremental.store_skipped("graph", "check_failed", 1)
+        }
         let (d, pkg) = if copied { authored(d, pkg) } else { (d, pkg) }
         if native && (d.code == "SHK-B001" || (await prepare_handoff(d, pkg))) {
           return await rejected(d, pkg, pipeline, out, emit, json)

@@ -402,6 +402,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki policy explain [file.shiki|directory] [--json|--format json]
        shiki policy check [file.shiki|directory] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]
        Cache option for check/run/test/build/bench/lsp: --no-cache
+       shiki <check|test> [file.shiki|package] --cache-report[=json] (single Stage 2 invocation)
        Project options for check/run/test/build/prove/profile/sbom/policy: --locked --offline --registry DIR
        Workspace options for fmt/check/lint/test/doc/build: --workspace -p|--package NAME
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
@@ -499,8 +500,6 @@ fn main() -> ExitCode {
     // A build that decided its route but published nothing is written here.
     let command = || {
         let code = command();
-        #[cfg(not(target_family = "wasm"))]
-        shiki_compiler::incremental::report::finish();
         pipeline::route::flush();
         code
     };
@@ -656,6 +655,16 @@ fn command() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     if let Some(code) = frontend::dispatch(&argv) {
         return code;
+    }
+    // The external driver takes the report on dispatch. The embedded
+    // driver finishes it before a handoff. A pending report here means
+    // there was no Stage 2 invocation (including watch and batch routes).
+    #[cfg(not(target_family = "wasm"))]
+    if shiki_compiler::incremental::report::enabled() {
+        return usage_error_maybe_json(
+            "--cache-report requires a single Stage 2 check or test and cannot be used with Stage 0, --watch, --all, --workspace or -p/--package",
+            argv.windows(2).any(|w| w == ["--format", "json"]),
+        );
     }
     if NO_DBG.get() == Some(&true)
         && let Some(i) = argv
@@ -2611,6 +2620,7 @@ const COMMANDS: &[&str] = &[
 ];
 const OPTIONS: &[&str] = &[
     "--stdin",
+    "--cache-report",
     "--locked",
     "--offline",
     "--registry",

@@ -649,7 +649,7 @@ fn cache_report_explains_full_checks_and_skipped_tables() {
             "trait Base { fn base(self: Self) -> Int }\ntrait Sub: Base { fn sub(self: Self) -> Int }\nfn up(s: dyn Sub) -> dyn Base { s }",
         ),
         (
-            "associated_types",
+            "type_arguments",
             "fn id[T](x: T) -> T { x }\nfn f() -> Int { let g = id[Int]; g(1) }",
         ),
         (
@@ -672,29 +672,47 @@ fn cache_report_explains_full_checks_and_skipped_tables() {
     }
 }
 
+fn cache_entry(dir: &Path, trace: &str, kind: &str) -> PathBuf {
+    let prefix = format!("shiki cache miss {kind} ");
+    let key = trace.lines().find_map(|s| s.strip_prefix(&prefix)).unwrap();
+    dir.join("cache/stage2-v1").join(key)
+}
+
+fn replace_payload(path: &Path, data: &str) {
+    use sha2::{Digest, Sha256};
+    let key = path.file_name().unwrap().to_str().unwrap();
+    let mut checksum = Sha256::new();
+    for field in [key, data] {
+        checksum.update((field.len() as u64).to_le_bytes());
+        checksum.update(field.as_bytes());
+    }
+    let mut bytes = checksum.finalize().to_vec();
+    bytes.extend_from_slice(data.as_bytes());
+    fs::write(path, bytes).unwrap();
+}
+
 #[test]
 fn cache_report_rejects_invalid_payloads_after_a_valid_checksum() {
-    use sha2::{Digest, Sha256};
     let tmp = fixture();
     let dir = tmp.path();
     let args = REPORT_COMMANDS[0];
     let log = trace(dir, args);
+    let graph = cache_entry(dir, &log, "graph check");
+    replace_payload(&graph, "obsolete");
+    // Validation must also run without a report, after the raw read trace.
+    let plain = trace(dir, args);
+    assert!(
+        plain.contains("hit graph check") && plain.contains("hit module @ "),
+        "{plain}"
+    );
+    assert_eq!(&fs::read(&graph).unwrap()[32..], b"ok");
     for (kind, data) in [
         ("graph check", "obsolete"),
         ("imports dep", "v1"),
         ("module dep", "shk-tbl-v5\0"),
         ("module @", "shk-tbl-v6\0bad"),
     ] {
-        let prefix = format!("shiki cache miss {kind} ");
-        let key = log.lines().find_map(|s| s.strip_prefix(&prefix)).unwrap();
-        let mut checksum = Sha256::new();
-        for field in [key, data] {
-            checksum.update((field.len() as u64).to_le_bytes());
-            checksum.update(field.as_bytes());
-        }
-        let mut bytes = checksum.finalize().to_vec();
-        bytes.extend_from_slice(data.as_bytes());
-        fs::write(dir.join("cache/stage2-v1").join(key), bytes).unwrap();
+        replace_payload(&cache_entry(dir, &log, kind), data);
     }
     let row = reported(dir, args);
     for stage in ["graph", "import", "module"] {
@@ -750,4 +768,152 @@ fn cache_report_follows_the_external_frontend_and_failing_test_exit() {
     }
     let row = report(&fs::read_to_string(dir.join(".shiki/cache-report.json")).unwrap());
     assert_eq!(row["module"]["hit"], 2);
+}
+
+#[test]
+fn cache_report_counts_only_pending_stores_on_decode_fallback() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        "import a\nimport b\nimport c\nimport d\nfn main() {}\n",
+    )
+    .unwrap();
+    for name in ["a", "b", "c", "d"] {
+        fs::write(
+            dir.join(format!("{name}.shiki")),
+            format!("module {name}\npub fn f() -> Int {{ 1 }}\n"),
+        )
+        .unwrap();
+    }
+    let args = REPORT_COMMANDS[0];
+    let log = trace(dir, args);
+    let entry = |kind| cache_entry(dir, &log, kind);
+    for kind in ["graph check", "module a", "module d"] {
+        fs::remove_file(entry(kind)).unwrap();
+    }
+    replace_payload(&entry("module b"), "shk-tbl-v6\0bad");
+    let row = reported(dir, args);
+    let m = &row["module"];
+    assert_eq!(row["full_check"]["decode"], 1);
+    // @ decoded before b, c was never decoded. Neither result is reused.
+    assert_eq!(m["hit"], 0);
+    assert_eq!(m["miss"], 2);
+    assert_eq!(m["restore_failed"], 3);
+    assert_eq!(m["reasons"]["restore_failed"]["decode"], 1);
+    assert_eq!(m["reasons"]["restore_failed"]["decode_fallback"], 2);
+    // a was saved already. The broken b and the fresh d have no new table.
+    assert_eq!(m["store_skipped"], 2);
+    assert_eq!(m["reasons"]["store_skipped"]["decode_fallback"], 2);
+    assert!(entry("module a").is_file());
+    assert!(!entry("module d").exists());
+}
+
+#[test]
+fn cache_report_explains_repeated_type_errors_and_partial_misses() {
+    for args in [&["check", "."][..], &["test", ".", "--filter", "selected"]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(
+            dir.join("shiki.toml"),
+            "[package]\nname = 'broken'\nversion = '0.1.0'\nedition = '2026'\n",
+        )
+        .unwrap();
+        fs::create_dir(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/lib.shiki"),
+            format!("module lib\n{REPORT_MAIN}"),
+        )
+        .unwrap();
+        let dep = dir.join("src/dep.shiki");
+        // Include the synthetic directory root alongside lib and dep.
+        let fail = |misses: usize| {
+            let out = cmd(dir, args).arg("--cache-report=json").output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(stderr.contains("SHK-T001"), "{stderr}");
+            let row = report(&stderr);
+            assert_eq!(row["module"]["miss"], misses);
+            assert_eq!(row["module"]["hit"], 3 - misses);
+            assert_eq!(row["module"]["store_skipped"], misses);
+            assert_eq!(
+                row["module"]["reasons"]["store_skipped"]["check_failed"],
+                misses
+            );
+            if args[0] == "check" {
+                assert_eq!(row["graph"]["miss"], 1);
+                assert_eq!(row["graph"]["reasons"]["store_skipped"]["check_failed"], 1);
+            } else {
+                assert_eq!(row["graph"]["store_skipped"], 0);
+            }
+        };
+        fs::write(&dep, DEP.replace("{ 7 }", "{ false }")).unwrap();
+        fail(3);
+        fail(3);
+        fs::write(&dep, DEP).unwrap();
+        trace(dir, args);
+        fs::write(&dep, DEP.replace("{ 7 }", "{ false }")).unwrap();
+        fail(1);
+    }
+}
+
+#[test]
+fn cache_report_help_and_unsupported_routes() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir)
+            .env("SHIKI_STAGE2_BIN", compiler())
+            .env_remove("SHIKI_FRONTEND")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for action in ["check", "test"] {
+        let args = [action, "--help"];
+        for out in [cli(&args), cmd(dir, &args).output().unwrap()] {
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("--cache-report"));
+        }
+    }
+    for args in [
+        ["check", "main.shiki", "--cache-report=foo"],
+        ["build", "main.shiki", "--cache-report"],
+    ] {
+        for out in [cli(&args), cmd(dir, &args).output().unwrap()] {
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("--cache-report"),
+                "{out:?}"
+            );
+        }
+    }
+    for flags in [
+        &["--watch"][..],
+        &["--all"],
+        &["--workspace"],
+        &["-p", "app"],
+        &["--package=app"],
+        &["--frontend", "stage0"],
+    ] {
+        let args = [
+            &[
+                "check",
+                "main.shiki",
+                "--cache-report=json",
+                "--format=json",
+            ][..],
+            flags,
+        ]
+        .concat();
+        let out = cli(&args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(
+            err["message"].as_str().unwrap().contains("--cache-report"),
+            "{err}"
+        );
+        assert!(!dir.join(".shiki/cache-report.json").exists());
+    }
 }
