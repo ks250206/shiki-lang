@@ -173,6 +173,21 @@ if (suspending && WebAssembly.promising) {
   empty(task);
   assert.deepEqual(lines.splice(0), ["5\n", "3\n", "[Ok(5), Ok(8)]\n", "[Ok(8), Ok(5)]\n"]);
   assert.equal(live.size, 0);
+  // An engine stack overflow in a callback after a nested sleep bypasses
+  // the guest's catch_all_ref. Release the JSPI entry on rejection.
+  function overflow() { overflow(); }
+  let interrupt = true;
+  const retryNested = await instantiate(nested, { permissions, stdout(text) {
+    if (interrupt) overflow();
+    lines.push(text);
+  } });
+  await assert.rejects(retryNested.host.main(), RangeError);
+  empty(retryNested);
+  interrupt = false;
+  await retryNested.host.main();
+  empty(retryNested);
+  assert.deepEqual(lines.splice(0), ["5\n", "3\n", "[Ok(5), Ok(8)]\n", "[Ok(8), Ok(5)]\n"]);
+  assert.equal(live.size, 0);
   const stop = new AbortController();
   const abortable = await instantiate(nested, { permissions, signal: stop.signal });
   const pending = abortable.host.main();

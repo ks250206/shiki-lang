@@ -184,6 +184,10 @@ function waitForTimer(ms, signal) {
 }
 
 export function createHost(options = {}) {
+  return prepareHost(options).host;
+}
+
+function prepareHost(options) {
   const writeOut = options.stdout ?? (() => {});
   const writeErr = options.stderr ?? (() => {});
   const permissions = {
@@ -389,8 +393,20 @@ export function createHost(options = {}) {
     },
   };
 
-  function enter(active) {
-    if (active || ((timerModule || running) && !entering)) {
+  // Engine traps and stack overflows can bypass catch_all_ref, leaving
+  // ACTIVE set. A synchronous guest can only be re-entered from an import.
+  // The managed driver also owns the instance across JSPI suspension.
+  let importDepth = 0, admitting = false;
+  function track(fn) {
+    return (...args) => {
+      importDepth++;
+      try { return fn(...args); }
+      finally { importDepth--; }
+    };
+  }
+
+  function enter() {
+    if (importDepth || ((timerModule || running) && !entering)) {
       throw new WasmGcHostError("SHK-B002", "use await host.main() for timer modules and avoid re-entry");
     }
     // A root timer resumes in a new Wasm entry. A sibling can still own a
@@ -411,7 +427,7 @@ export function createHost(options = {}) {
     enter,
     // Modules built before ADR 0439 imported this on every call and return.
     frame(id) {
-      if (id === -0x80000000) return enter(false);
+      if (id === -0x80000000) return enter();
       if (id >= 0) legacyStack.push(id);
       else if (id === -1) legacyStack.pop();
       else if (id <= -3) legacyStack.length = -3 - id;
@@ -554,13 +570,29 @@ export function createHost(options = {}) {
   }
   if (permissions.formats) imports["shiki:formats"] = createFormatsHost();
 
-  return {
+  // Leave the admission hooks outside the callback they guard. JSPI
+  // Suspending objects are linked directly and protected by running.
+  for (const namespace of Object.values(imports)) {
+    for (const [name, fn] of Object.entries(namespace)) {
+      if (typeof fn === "function" && fn !== enter && fn !== shikiHost.frame) namespace[name] = track(fn);
+    }
+  }
+
+  const host = {
     imports,
     permissions,
     setUseJsStrings(v) { useJsStrings = v; },
     bind(module, instance) {
       boundModule = module;
       boundExports = instance.exports;
+      // Native exports are frozen. Keep the original Wasm functions for
+      // trap capture and JSPI, but expose only live sites to inspectors.
+      const site = boundExports.__shiki_site;
+      if (typeof site === "function") {
+        const exports = Object.assign(Object.create(null), boundExports);
+        exports.__shiki_site = i => !admitting && (importDepth || running) ? site(i) : -1;
+        Object.defineProperty(instance, "exports", { value: Object.freeze(exports), configurable: true });
+      }
       const timers = WebAssembly.Module.imports(module).filter(i => i.module === "shiki:async");
       timerModule = timers.length > 0;
       promisingMain = jspi && timers.some(i => i.name === "wait_nested")
@@ -568,16 +600,17 @@ export function createHost(options = {}) {
       setStackBudget(instance, options.stackSize, promisingMain !== null);
     },
     async main() {
-      if (running) throw new WasmGcHostError("SHK-B002", "main is already running");
+      if (running || importDepth) throw new WasmGcHostError("SHK-B002", "main is already running");
       running = true;
       try {
-        entering = "start";
+        let next = "start";
         for (;;) {
           options.signal?.throwIfAborted();
+          entering = next;
           try { return promisingMain ? await promisingMain() : boundExports.main(); }
           catch (error) { if (error !== suspended) throw error; }
           await waitForTimer(delay, options.signal);
-          entering = "resume";
+          next = "resume";
         }
       } finally { entering = null; running = false; }
     },
@@ -587,6 +620,31 @@ export function createHost(options = {}) {
     get pending() { return pending; },
     get trapReport() { return trapReport; },
   };
+
+  // Preserve namespace replacement and inherited methods without modifying
+  // caller-owned objects. Even a custom enter must pass admission before
+  // calling user code. The guest resets its old sites just after it returns.
+  function linkImports(required, custom = {}) {
+    const linked = { ...imports };
+    for (const key of Object.keys(custom)) linked[key] = Object.create(null);
+    for (const { module, name } of required) {
+      if (!Object.hasOwn(custom, module)) continue;
+      const fn = custom[module][name];
+      const callback = typeof fn === "function" ? track(fn) : fn;
+      if (module === "shiki:host" && name === "enter" && typeof fn === "function") {
+        linked[module][name] = active => {
+          enter();
+          admitting = true;
+          try { return callback(active); }
+          finally { admitting = false; }
+        };
+      } else {
+        linked[module][name] = callback;
+      }
+    }
+    return linked;
+  }
+  return { host, linkImports };
 }
 
 // Host callbacks run on the same stack, so leave them 128 KiB. The guest
@@ -674,7 +732,7 @@ export async function instantiate(source, options = {}) {
     throw new WasmGcHostError("SHK-B002", "host runtime does not support wasm:js-string builtins");
   }
 
-  const host = createHost({ ...options, useJsStrings: capabilities.jsStringBuiltins });
+  const { host, linkImports } = prepareHost({ ...options, useJsStrings: capabilities.jsStringBuiltins });
 
   // Enforce explicit host capability permissions before linking.
   for (const cap of ["json", ...COMPUTE_CAPABILITIES, "formats", "clock", "async"]) {
@@ -689,8 +747,7 @@ export async function instantiate(source, options = {}) {
   // a pre-compiled `WebAssembly.Module`, or a runtime that silently ignored
   // `{ builtins: ["js-string"] }`), automatically supply the portable JS
   // polyfill unless the caller supplied a custom `imports["wasm:js-string"]`.
-  const customImports = options.imports ?? {};
-  const importObj = { ...host.imports, ...customImports };
+  const importObj = linkImports(moduleImports, options.imports ?? {});
   if (needsJsStringImport && !importObj["wasm:js-string"]) {
     if (!allowPolyfill) {
       throw new WasmGcHostError("SHK-B002", "WasmGC module requires wasm:js-string builtins (fallback polyfill disabled)");

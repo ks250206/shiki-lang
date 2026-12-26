@@ -42,8 +42,8 @@ implements `shiki:host.enter(active)` once per exported entry. It rejects
 re-entry and raw timer calls before the guest changes any state. The guest
 resets depth and byte budgets on admission. Old binaries can still import
 `shiki:host.frame` and use the original JavaScript stack. Custom hosts
-linking new modules must provide `enter(i32) -> i32`, reject a nonzero
-active flag and return zero on admission.
+linking new modules must provide `enter(i32) -> i32`, prevent live
+re-entry and return zero on admission.
 
 On the first failure the trap import calls `__shiki_site(i)` until it
 returns −1 or the maximum depth is reached. The accessor returns −1 for
@@ -51,9 +51,25 @@ any index outside the live prefix. The host resolves the IDs against
 `shiki.sites`, reverses them and applies the existing diagnostic formatting
 before any cleanup can overwrite the sites. A cleanup restores its saved
 depth and byte budget. A later failure cannot replace the original report.
-The outer `catch_all_ref` clears depth and the active flag and rethrows
-the original exception with `throw_ref`. This also handles JS exceptions,
-including cancellation, for raw and managed entry alike.
+For catchable exceptions, including cancellation, the outer
+`catch_all_ref` clears depth and the active flag before `throw_ref`
+rethrows the original exception.
+
+An engine trap such as a foreign Wasm `unreachable` or a V8 stack
+overflow can bypass that handler. The guest's active flag can therefore
+outlive an invocation. Synchronous re-entry is possible only inside a
+host callback. The portable host counts nested import calls, including
+caller-supplied functions, and decrements the count in `finally`.
+The managed driver keeps `running` set across JSPI waits and admits
+only its own start or resume. A live callback or a competing driver
+causes `SHK-B002` before any guest state changes.
+
+Once both have unwound, a set active flag is stale. The host accepts a
+fresh entry and the module clears its depth and restores the byte budgets
+before executing the program. Until that reset, the bound instance's
+`__shiki_site` view returns −1 while idle and during custom admission.
+The underlying Wasm globals remain private. The host keeps the original
+exports for trap capture and JSPI.
 
 The [executor](../compiler/wasm_tasks.shiki) restores the caller's depth
 after each poll, including a failed or cancelled poll. A failed task keeps
@@ -68,12 +84,12 @@ the logical limit on either stack.
 
 ## Measurements
 
-
 On Linux x86-64 with Node 26.15.1 (V8 14.6.202.34-node.59), one
 instrumented `tak` invocation produced `7` on both builds. Before the
 change it made 206,735 calls to `frame`, including the entry reset.
 Afterwards it made one call to `enter` and no calls to `frame`. Both
-versions made two calls to `print`. The timings below exclude instrumentation.
+versions made two calls to `print`. The timings below exclude instrumentation
+and predate the host-side recovery guard for engine traps.
 
 We used the [#802 harness](../scripts/bench_wasm_cross.py) for V8 only.
 The unmodified Stage 1 compiler from `3a440009` produced the before
@@ -112,7 +128,10 @@ external samples, should be treated as noise until replicated.
 SciMark adjusts its workload to elapsed time. Its table row compares
 durations only. The two composite scores per version fell from 675.90
 and 529.25 to 608.18 and 458.70 MFLOPS (median 602.58 to 533.44, or
-0.89×). The shorter run therefore does not establish a throughput gain.
+0.89×). The reviewer's four alternating runs on an idle machine measured
+996.9 and 1,002.6 MFLOPS respectively. The drop under shared load did
+not reproduce. These samples support neither a sustained throughput
+loss nor a gain.
 
 All 15 output digests matched. Local stdout matched the interpreter
 byte for byte on every call. The external suite used the pinned
@@ -130,15 +149,18 @@ export have a fixed cost. Shorter depth reads, pops and restores offset
 it as more calls are emitted. Across the ten local direct WasmGC modules
 the total fell from 197,730 to 197,190 bytes. The smallest module grew
 from 456 to 597 bytes. The largest, `db`, shrank by 1,216 bytes. The
-portable host with dependencies grew from 946,429 to 947,228 bytes
-(+799), including support for older modules.
+portable host with dependencies grew from 946,429 to 949,599 bytes
+(+3,170), including legacy support and recovery from engine traps.
 
 The [size gate](../benchmarks/wasm/budgets.json) checks module totals
 and sections. Host bytes are reported separately. We refreshed the
 measured WasmGC sizes and sections, retaining the existing 64-byte or
-1% tolerance, 1 MiB ceiling, routes, refusals and WASI budgets. The
-live `bench_wasm.py --check` verified all 31 direct outputs and the
-two expected HTTP refusals.
+1% tolerance, 1 MiB ceiling, routes, refusals and WASI budgets. The old
+`strings` budget was 7,446 bytes, 66 above the measured 7,380. The table
+uses the measured size for its delta.
+
+The live `bench_wasm.py --check` verified all 31 direct outputs and
+the two expected HTTP refusals.
 A separate before/after build of every supported local WASI case gave
 byte-identical artifacts for all ten Preview 1 and eleven Preview 2
 modules, including the HTTP component.

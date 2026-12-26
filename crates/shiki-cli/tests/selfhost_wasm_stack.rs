@@ -785,6 +785,31 @@ fn tail_loops_keep_their_backtrace() {
     });
 }
 
+#[test]
+fn wasmgc_retries_after_uncatchable_engine_traps() {
+    if !tools() {
+        return;
+    }
+    let engine = Engine::new(
+        r#"fn count(n: Int) -> Int effects { Console } {
+  if n == 0 { println(42); 0 } else { 1 + count(n - 1) }
+}
+fn main() effects { Console } { let _ = count(1000) }
+"#,
+    );
+    let foreign = wat::parse_str(r#"(module (func (export "crash") unreachable))"#).unwrap();
+    fs::write(engine.dir.path().join("foreign.wasm"), foreign).unwrap();
+    for seed in stages() {
+        engine.build(seed, "wasm-gc");
+        let out = Command::new("node")
+            .current_dir(&engine.dir)
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wasmgc/recovery.mjs"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stage0={seed}: {out:?}");
+    }
+}
+
 /// A host that calls the entry again after a trap gets a complete run.
 #[test]
 fn an_instance_can_run_again_after_a_trap() {
