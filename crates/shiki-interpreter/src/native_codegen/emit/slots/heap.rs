@@ -655,6 +655,67 @@ impl<M: Module> Slots<'_, '_, M> {
         self.bind(dst, pass, &values);
     }
 
+    // A typed variant field is exactly one owner lane. Records and
+    // views add two lanes in the tail. Read those directly, without
+    // expanding a temporary Slot at every match edge.
+    pub(super) fn heap_field(&mut self, source: ValueId, k: usize, pass: Pass) -> Vec<Value> {
+        use shiki_rt::layout::{DESC_ARITY, DESC_KINDS, H_DESC, ROWS, STORAGE, TYPED};
+        let ptr = self.load(source, PTR, I64);
+        let flags = MemFlagsData::new();
+        if k >= 8 || !matches!(pass, Pass::Boxed(_) | Pass::View(_) | Pass::Scalar(_)) {
+            let addr = self.body.b.ins().iadd_imm_s(ptr, scalar::STRIDE * k as i64);
+            return self.unpack(addr, pass);
+        }
+        let owner = self.load(source, OWNER, I64);
+        let b = &mut self.body.b;
+        let desc = b.ins().load(I64, flags, owner, H_DESC);
+        let storage = b.ins().uload8(I32, flags, desc, STORAGE);
+        let diff = b.ins().iadd_imm_s(storage, -i64::from(TYPED));
+        let typed = b.ins().icmp_imm_s(
+            IntCC::UnsignedLessThanOrEqual,
+            diff,
+            i64::from(ROWS - TYPED),
+        );
+        let first = (k * 8) as i32;
+        let slot = k as i32 * STRIDE;
+        if !matches!(pass, Pass::Boxed(5) | Pass::View(_)) {
+            let (ty, off) = if let Pass::Scalar(ty) = pass {
+                (ty, 0)
+            } else {
+                (I64, OWNER)
+            };
+            let wide = b.ins().iadd_imm_s(ptr, i64::from(slot + off));
+            let narrow = b.ins().iadd_imm_s(ptr, i64::from(first));
+            let addr = b.ins().select(typed, narrow, wide);
+            return vec![b.ins().load(ty, flags, addr, 0)];
+        }
+        let mut offset = b.ins().uload8(I64, flags, desc, DESC_ARITY);
+        for j in 0..k {
+            let kind = b.ins().uload8(I64, flags, desc, DESC_KINDS + j as i32);
+            let diff = b.ins().iadd_imm_s(kind, -3);
+            let view = b.ins().icmp_imm_s(IntCC::UnsignedLessThanOrEqual, diff, 2);
+            let octets = b.ins().icmp_imm_s(IntCC::Equal, kind, 15);
+            let bytes = b.ins().icmp_imm_s(IntCC::Equal, kind, 16);
+            let other = b.ins().bor(octets, bytes);
+            let view = b.ins().bor(view, other);
+            let count = b.ins().uextend(I64, view);
+            let extra = b.ins().ishl_imm_u(count, 1);
+            offset = b.ins().iadd(offset, extra);
+        }
+        let tail = b.ins().ishl_imm_u(offset, 3);
+        let tail = b.ins().iadd(ptr, tail);
+        let wide = b.ins().iadd_imm_s(ptr, i64::from(slot + OWNER));
+        let narrow = b.ins().iadd_imm_s(ptr, i64::from(first));
+        let addr = b.ins().select(typed, narrow, wide);
+        let wide_tail = b.ins().iadd_imm_s(ptr, i64::from(slot + PTR));
+        let tail = b.ins().select(typed, tail, wide_tail);
+        vec![
+            b.ins().load(I64, flags, addr, 0),
+            b.ins().load(I64, flags, tail, 0),
+            b.ins().load(I64, flags, tail, 8),
+        ]
+    }
+
     pub(super) fn heap_value(
         &mut self,
         p: &Program<Function>,
@@ -667,9 +728,8 @@ impl<M: Module> Slots<'_, '_, M> {
         if let Op::Field(source, k) = inst.op
             && (!step.take || self.heap.as_ref().unwrap().pins.contains(&source))
         {
-            let at = self.field_address(source, k.0);
             let pass = self.heap.as_ref().unwrap().values[&id];
-            let values = self.unpack(at, pass);
+            let values = self.heap_field(source, k.0, pass);
             if pass.owner() && !self.heap.as_ref().unwrap().pins.contains(&id) {
                 self.retain_owner(values[0]);
             }
@@ -721,8 +781,7 @@ impl<M: Module> Slots<'_, '_, M> {
                         None => b.ins().iconst(I64, 0),
                     }]
                 } else {
-                    let at = self.field_address(src, j);
-                    self.unpack(at, pass)
+                    self.heap_field(src, j, pass)
                 }
             } else {
                 let src = e.args[j - payload];

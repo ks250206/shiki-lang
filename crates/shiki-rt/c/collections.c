@@ -920,6 +920,7 @@ static int element_desc(Slot item, Desc *d) {
   if (item.kind == RECORD && item.owner &&
       (storage(item.owner) == TYPED || storage(item.owner) == ROWS)) {
     *d = *item.owner->desc;
+    d->name = display_name(item.owner);
     // Dynamic rows cache their exact depth after the payload.
     if (!d->static_depth && d->storage == TYPED) d->stride += 8;
     d->storage = ROWS;
@@ -944,6 +945,15 @@ static int element_desc(Slot item, Desc *d) {
   return 0;
 }
 static int element_matches(const Desc *d, Slot item) {
+  if (d->storage == ROWS && item.kind == RECORD && item.owner &&
+      storage(item.owner) == TYPED && !item.owner->desc->name &&
+      d->name == (const char *)(item.owner->desc + 1)) {
+    // Dynamic fallbacks (e.g. byte views) may share the display name.
+    uint64_t a, b;
+    memcpy(&a, d->kinds, 8);
+    memcpy(&b, item.owner->desc->kinds, 8);
+    return a == b && d->arity == item.owner->desc->arity;
+  }
   Desc other;
   return element_desc(item, &other) && d->storage == other.storage &&
          d->stride == other.stride && (d->storage != ROWS ||
@@ -968,7 +978,23 @@ static void pin_row(Frame *f, const Desc *d, const void *p) {
     return;
   }
   for (size_t j = 0; j < d->arity; ++j)
-    if (d->refs & (1u << j)) (void)retain(f, unpack_field(d, p, j));
+    if (d->refs & (1u << j)) shiki_rt_retain(f->counts, row_owner(p, j));
+}
+// A row returned by Index may outlive, or be written back into, its source.
+// Copy the payload only, excluding stride padding and cached dynamic depth.
+static int detach_row(Frame *f, Slot *out, Slot row) {
+  Desc d = *row.owner->desc;
+  d.storage = TYPED;
+  d.stride = 0;
+  for (size_t j = 0; j < d.arity; ++j) d.stride += (uint16_t)field_size(d.kinds[j]);
+  Header *h = allocate_typed(f, d, NULL);
+  if (!h) return 0;
+  h->depth = depth(row);
+  h->len = d.arity;
+  rt_copy(f->counts, h->fields, row.ptr, d.stride);
+  pin_row(f, row.owner->desc, row.ptr);
+  *out = (Slot){.kind = RECORD, .ptr = h->fields, .owner = h, .u.len = h->len};
+  return 1;
 }
 static void drop_row(Frame *f, Header *h, size_t i) {
   const Desc *d = h->desc;
@@ -981,8 +1007,7 @@ static void drop_row(Frame *f, Header *h, size_t i) {
   }
   for (size_t j = 0; j < d->arity; ++j) {
     if (!(d->refs & (1u << j))) continue;
-    Slot x = unpack_field(d, p, j);
-    release(f, &x);
+    shiki_rt_release(f->counts, row_owner(p, j));
   }
 }
 static void write_element(Frame *f, Header *h, size_t i, Slot v) {
@@ -990,7 +1015,7 @@ static void write_element(Frame *f, Header *h, size_t i, Slot v) {
   void *p = element_at(h, i);
   if (d->storage == ROWS) {
     size_t bytes = v.owner->desc->stride;
-    rt_copy(f->counts, p, v.ptr, bytes);
+    if (p != v.ptr) rt_copy(f->counts, p, v.ptr, bytes);
     if (bytes != d->stride) {
       uint64_t padding = 0;
       for (size_t j = bytes; j < d->stride; j += 8)
@@ -1064,8 +1089,11 @@ static int write_compact(Frame *f, const Site *s, Slot *out, Slot a, Slot item,
       h->fields = p;
     }
     if (!push) {
-      rescan = (d.storage == OPTIONS || d.storage == ROWS) && !d.static_depth &&
-               depth(item) < depth(unpack_item(&d, h, element_at(h, at)));
+      if (!d.static_depth && d.storage != STRINGS) {
+        U next = depth(item);
+        rescan = next + 1 < h->depth && child_depth(h, at) + 1 == h->depth;
+        replace_child_depth(h, at, next);
+      }
       drop_row(f, h, at);
     }
     if (moves && moves[0]) (void)take(&f->slots[s->ids[0]]);
@@ -1077,9 +1105,25 @@ static int write_compact(Frame *f, const Site *s, Slot *out, Slot a, Slot item,
   }
   write_element(f, h, at, item);
   h->len = n;
-  if (rescan) compact_depth(h);
+  if (rescan && inplace) update_array_depth(h);
+  else if (rescan) compact_depth(h);
   if (moves && moves[s->n - 1]) release(f, &f->slots[s->ids[s->n - 1]]);
   *out = array_view(h);
+  return 1;
+}
+
+// Only runtime-polymorphic representations need a fallback. In particular,
+// never discard an AD index, an inline option, or an interior variant view.
+static int matches_shape(const Desc *d, const Slot *r, const U *ids) {
+  for (size_t i = 0; i < d->arity; ++i) {
+    const Slot *v = &r[ids[i]];
+    if (v->kind != d->kinds[i] || (v->kind == FLOAT64 && v->inner)) return 0;
+    if (v->kind == VARIANT) {
+      if (!v->owner || hashed(*v) || v->word != v->owner->tag ||
+          v->u.len != v->owner->len || (!immortal(v->owner) && v->ptr != v->owner->fields))
+        return 0;
+    } else if ((d->refs & (1u << i)) && v->word) return 0;
+  }
   return 1;
 }
 
@@ -1097,7 +1141,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   const U *token = NULL;
   int tagged = (op & REUSE_VALUE) != 0, taken = (op & TAKE_VALUE) != 0;
   int typed = (op & TYPED_VALUE) != 0, staged = (op & STAGE_ROW) != 0;
-  op &= ~(REUSE_VALUE | TAKE_VALUE | TYPED_VALUE | STAGE_ROW);
+  int direct = (op & SHIKI_LAYOUT_DIRECT_ROW) != 0;
+  int known = (op & SHIKI_LAYOUT_STATIC_DESC) != 0;
+  op &= ~(REUSE_VALUE | TAKE_VALUE | TYPED_VALUE | STAGE_ROW |
+          SHIKI_LAYOUT_STATIC_DESC | SHIKI_LAYOUT_DIRECT_ROW);
   if (op & 128) {
     op &= ~128u;
     moves = (const unsigned char *)data;
@@ -1107,6 +1154,14 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   if (tagged) {
     token = (const U *)data;
     data += sizeof(U);
+  }
+  const Desc *shape = NULL;
+  if (known) {
+    int64_t offset;
+    memcpy(&offset, data, sizeof offset);
+    shape = (const Desc *)((const char *)s + offset);
+    data = (const char *)(shape + 1);
+    if (f->chunk->tape || !matches_shape(shape, r, s->ids)) shape = NULL;
   }
   // ADR 0420. A zero-argument Site ends at byte 28. A token or padding
   // completes the aligned prefix. No absolute relocations in the JIT pool.
@@ -1146,7 +1201,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       const Desc *d = array->owner->desc;
       const char *p = (const char *)array->ptr + at * d->stride;
       Slot child = unpack_item(d, array->owner, p);
-      if (taken && d->storage == STRINGS && child.owner && sole(array) &&
+      if (d->storage == ROWS) {
+        if (!detach_row(f, out, child)) goto oom;
+      } else if (taken && d->storage == STRINGS && child.owner && sole(array) &&
           array->ptr == array->owner->fields && array->u.len == array->owner->len) {
         // The consuming update fills this hole. A trap drops an empty view.
         ((View *)array->ptr)[at] = (View){0};
@@ -1375,7 +1432,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     case 3: *out = (Slot){.kind = INTEGER, .word = (int64_t)tree_size(a)}; break;
     case 4: *out = (Slot){.kind = INTEGER, .word = char_offset(a, y)}; break;
     case 5: case 7: case 8: case 9:
-      ok = edit_collection(f, a, transfer[0] == 1, b, c, kernel, probe, out);
+      ok = edit_collection(f, &r[s->ids[0]], transfer[0] == 1, b, c, kernel, probe, out);
       break;
     case 10: // Non-escaping substring key. Retain the source until the last probe.
       *out = substring_key(f, a, y, c.word);
@@ -1477,15 +1534,6 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       *out = retain(f, a);
       return 0;
     }
-    if (op == 21 && a.kind == ARRAY && compact(storage(a.owner))) {
-      h = new_elements(f, *a.owner->desc, left);
-      if (!h) goto oom;
-      clone_elements(f, h, a, left, 0);
-      h->len = left;
-      compact_depth(h);
-      *out = array_view(h);
-      return 0;
-    }
     // The last reference to a range keeps its buffer: drop what lies outside
     // and close the gap. A small range of a large buffer is copied instead, so
     // the unused memory goes back and repeated pops stay linear. That copy, or
@@ -1496,27 +1544,37 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       h = a.owner;
       size_t width = lane_width(a),
              lo = (size_t)((const char *)a.ptr - (const char *)h->fields) / width;
-      U dropped = 0;
-      if (width == sizeof(Slot)) {
+      int packed = compact(storage(h));
+      if (packed || width == sizeof(Slot)) {
+        U dropped = 0;
         for (size_t i = 0; i < h->len; i++) {
           if (i == lo) i += left;
           if (i >= h->len) break;
-          U k = depth(h->fields[i]) + 1;
+          U k = child_depth(h, i) + 1;
           if (k > dropped) dropped = k;
-          release(f, &h->fields[i]);
+          if (packed) drop_row(f, h, i);
+          else release(f, &h->fields[i]);
         }
         h->len = left;
-      }
-      if (lo && left) rt_move(f->counts, h->fields, a.ptr, left * width);
-      if (width == sizeof(Slot)) {
         if (lo || buffer(h)->text_len > left) buffer(h)->text_len = buffer(h)->ascii_prefix = 0;
-        if (dropped >= h->depth) update_array_depth(h);
-      }
+        if (lo && left) rt_move(f->counts, h->fields, a.ptr, left * width);
+        if (!left) h->depth = 1;
+        else if (dropped >= h->depth && !(packed && h->desc->static_depth)) update_array_depth(h);
+      } else if (lo && left) rt_move(f->counts, h->fields, a.ptr, left * width);
       (void)take(&r[s->ids[0]]);
       out->kind = ARRAY;
       out->owner = h;
       out->ptr = h->fields;
       out->u.len = left;
+      return 0;
+    }
+    if (op == 21 && a.kind == ARRAY && compact(storage(a.owner))) {
+      h = new_elements(f, *a.owner->desc, left);
+      if (!h) goto oom;
+      clone_elements(f, h, a, left, 0);
+      h->len = left;
+      compact_depth(h);
+      *out = array_view(h);
       return 0;
     }
     if (op == 21 && a.kind == ARRAY && lane_width(a) != sizeof(Slot)) {
@@ -1617,7 +1675,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
                     (v.kind != VARIANT || pair_storage(v));
     }
     if (homogeneous && integer_lanes(a.kind)) {
-      h = allocate(f, n, integer_width(a.kind));
+      // Small literal arrays are common as Map values. All lanes are
+      // initialized here. One allocation suffices until the first growth.
+      h = typed && n <= 8 ? allocate_inline(f, sizeof(Buffer), n, integer_width(a.kind), 0)
+                          : allocate(f, n, integer_width(a.kind));
       if (!h) goto oom;
       h->desc->storage = integer_lanes(a.kind);
       h->depth = 1;
@@ -1653,17 +1714,18 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     // WgTree caches only the maximum payload depth. WgMap adds
     // the collection level once, and prelude results are transparent.
     // So are the records of Deque and BinaryHeap around their array.
-    int tree = op == VARIANT && !strcmp(data, "@tree");
+    int tree = !shape && op == VARIANT && !strcmp(data, "@tree");
     U d = 0;
-    for (size_t i = tree ? 3 : 0; i < n; i++) {
+    for (size_t i = tree ? 3 : 0; i < n && !(shape && shape->static_depth); i++) {
       U k = depth(r[s->ids[i]]);
       if (k > d)
         d = k;
     }
     // ADR 0148. A cell is an opaque shared handle: count it as one level,
     // never its payload, which can change after construction.
-    int cell = op == RECORD && !strcmp(data, "$Cell");
-    if (cell || (op == RECORD && !strcmp(data, "@WgSet")))
+    int cell = !shape && op == RECORD && !strcmp(data, "$Cell");
+    if (shape) ++d;
+    else if (cell || (op == RECORD && !strcmp(data, "@WgSet")))
       d = 1;
     else if (op != DYN && !tree && !(op == VARIANT && !strcmp(data, "@result")) &&
              !(op == RECORD && queue_name(data)))
@@ -1688,22 +1750,35 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       }
     }
     if (typed && !f->chunk->tape && (op == RECORD || op == VARIANT) &&
-        typed_desc(&desc, data, r, s->ids, n)) {
+        (shape || typed_desc(&desc, data, r, s->ids, n))) {
+      const Desc *layout = shape ? shape : &desc;
       Header *tmp = staged && op == RECORD ? (Header *)out->ptr : NULL;
       Slot *spent = token ? &r[*token] : NULL;
       if (spent && spent->kind == SPENT && spent->owner &&
-          storage(spent->owner) == TYPED && spent->owner->desc->stride == desc.stride &&
+          storage(spent->owner) == TYPED && spent->owner->desc->stride == layout->stride &&
           spent->owner->tag == n && !spent->owner->len && unique(spent->owner)) {
         h = take(spent).owner;
-        *h->desc = desc;
+        set_shape(h, layout);
         if (f->counts) ++f->counts->reuse_hit_count;
       } else {
-        h = allocate_typed(f, desc, tmp);
+        h = allocate_shape(f, layout, tmp);
         if (!h) goto oom;
         if (spent && spent->kind == SPENT) release(f, spent);
       }
       h->depth = d;
       h->tag = (U)s->imm;
+      if (direct && tmp == h && shape && !shape->refs) {
+        // The next instruction consumes this array and this temporary.
+        // No mutation before checking the view, bounds, shape and RC.
+        const Slot *array = (const Slot *)(intptr_t)out->word;
+        Header *dst = array->owner;
+        if (out->u.len < array->u.len && array->kind == ARRAY && !array->borrowed &&
+            dst && dst->layout == PAYLOAD_SEPARATE && dst->fields == array->ptr &&
+            array->u.len == dst->len && storage(dst) == ROWS &&
+            dst->desc->name == data && dst->desc->arity == shape->arity &&
+            !dst->desc->refs && unique(dst))
+          h->fields = element_at(dst, out->u.len);
+      }
       pack_fields(f, h, r, s->ids, moves);
       *out = (Slot){.kind = op, .word = s->imm, .owner = h, .ptr = h->fields, .u.len = n};
       return 0;
@@ -1788,7 +1863,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     }
     // A staged record must become an ordinary owner on the Slot fallback.
     if (item.owner && item.owner->layout == PAYLOAD_TEMP) {
-      Header *box = allocate_typed(f, *item.owner->desc, NULL);
+      Header *box = allocate_shape(f, item.owner->desc, NULL);
       if (!box) goto oom;
       box->len = item.u.len;
       box->depth = item.owner->depth;
@@ -1814,13 +1889,20 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
           narrow ? f32_lanes : wide_lanes;
       size_t width = integer ? integer_width(item.kind) : pair ? sizeof(ComplexPair) :
           narrow ? sizeof(float) : sizeof(double);
-      if (s->imm && !a.borrowed && storage(h) == desc && h->layout == PAYLOAD_SEPARATE &&
+      if (s->imm && !a.borrowed && storage(h) == desc &&
+          (h->layout == PAYLOAD_SEPARATE || h->layout == PAYLOAD_BYTES) &&
           unique(h) && a.ptr == h->fields) {
         if (n > buffer(h)->capacity) {
           size_t cap = n + n / 2;
           if (cap < n || cap > SIZE_MAX / width) goto oom;
-          void *next = rt_realloc(f->counts, h->fields, cap * width);
+          int small = h->layout == PAYLOAD_BYTES;
+          void *next = small ? rt_malloc(f->counts, cap * width)
+                             : rt_realloc(f->counts, h->fields, cap * width);
           if (!next) goto oom;
+          if (small) {
+            rt_copy(f->counts, next, h->fields, a.u.len * width);
+            h->layout = PAYLOAD_SEPARATE;
+          }
           h->fields = next;
           if (f->counts) f->counts->payload_bytes += (cap - buffer(h)->capacity) * width;
           buffer(h)->capacity = cap;

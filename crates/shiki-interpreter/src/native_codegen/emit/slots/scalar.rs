@@ -550,15 +550,14 @@ impl<M: Module> Slots<'_, '_, M> {
         }
     }
 
-    fn indexed(
+    pub(super) fn checked_index(
         &mut self,
         i: &Instruction,
         source: ValueId,
         index: ValueId,
-        ty: Type,
+        bytes: bool,
         failure: Block,
     ) -> Result<Value, Error> {
-        let bytes = matches!(i.op, Op::Intrinsic(Intrinsic::StrByte, _));
         let at = self.read(index);
         // Facts are keyed by the exact access, including the separate
         // ByteLength proof for UTF-8 byte offsets.
@@ -592,6 +591,61 @@ impl<M: Module> Slots<'_, '_, M> {
             self.body.b.switch_to_block(ok);
         }
 
+        Ok(at)
+    }
+
+    // The array may have widened to Slots. In that case the child itself
+    // may be typed or Slot-backed. Resolve both strides once per index.
+    pub(super) fn row_fields(&mut self, source: ValueId, at: Value, fields: &[(ValueId, usize)]) {
+        use shiki_rt::layout::{H_DESC, ROWS, STORAGE, TYPED};
+        let owner = self.load(source, OWNER, I64);
+        let base = self.load(source, PTR, I64);
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        let width = b.ins().uload16(I64, flags, owner, LANE_WIDTH);
+        let offset = b.ins().imul(width, at);
+        let row = b.ins().iadd(base, offset);
+        let boxed = b.ins().icmp_imm_s(IntCC::Equal, width, STRIDE);
+        let fallback = b.create_block();
+        let join = b.create_block();
+        let data = b.append_block_param(join, I64);
+        let stride = b.append_block_param(join, I64);
+        let eight = b.ins().iconst(I64, 8);
+        b.ins()
+            .brif(boxed, fallback, &[], join, &[row.into(), eight.into()]);
+        b.switch_to_block(fallback);
+        let child = b.ins().load(I64, flags, row, OWNER);
+        let ptr = b.ins().load(I64, flags, row, PTR);
+        let desc = b.ins().load(I64, flags, child, H_DESC);
+        let kind = b.ins().uload8(I32, flags, desc, STORAGE);
+        let diff = b.ins().iadd_imm_s(kind, -i64::from(TYPED));
+        let packed = b.ins().icmp_imm_s(
+            IntCC::UnsignedLessThanOrEqual,
+            diff,
+            i64::from(ROWS - TYPED),
+        );
+        let full = b.ins().iconst(I64, STRIDE);
+        let step = b.ins().select(packed, eight, full);
+        b.ins().jump(join, &[ptr.into(), step.into()]);
+        b.switch_to_block(join);
+        for &(dst, k) in fields {
+            let off = b.ins().imul_imm_s(stride, k as i64);
+            let addr = b.ins().iadd(data, off);
+            let value = b.ins().load(self.regs[&dst].ty, flags, addr, 0);
+            b.def_var(self.regs[&dst].var, value);
+        }
+    }
+
+    fn indexed(
+        &mut self,
+        i: &Instruction,
+        source: ValueId,
+        index: ValueId,
+        ty: Type,
+        failure: Block,
+    ) -> Result<Value, Error> {
+        let bytes = matches!(i.op, Op::Intrinsic(Intrinsic::StrByte, _));
+        let at = self.checked_index(i, source, index, bytes, failure)?;
         if let Some(&version::Buffer { lane, data, .. }) = self.promoted.buffers.get(&source) {
             let b = &mut self.body.b;
             let flags = MemFlagsData::trusted();

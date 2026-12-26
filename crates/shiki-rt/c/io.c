@@ -210,6 +210,11 @@ static int show_exact(Sink *file, Slot field) {
 }
 
 // Iterative traversal also handles a value near the depth limit.
+// Keep the formatting dispatcher compact when linking the full runtime.
+// Otherwise GCC duplicates conversion and traversal code at each arm.
+#if defined(__GNUC__) && !defined(__clang__) && defined(NDEBUG)
+__attribute__((optimize("Os")))
+#endif
 static int show(Sink *file, Slot root) {
   typedef struct {
     Slot v;

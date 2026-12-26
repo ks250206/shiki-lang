@@ -106,7 +106,12 @@ static Storage storage(const Header *h) {
   const Desc *d = description(h);
   return d ? (Storage)d->storage : SLOT_STORAGE;
 }
+_Static_assert(offsetof(Desc, refs) == SHIKI_LAYOUT_DESC_REFS && offsetof(Desc, arity) == SHIKI_LAYOUT_DESC_ARITY &&
+               offsetof(Desc, static_depth) == SHIKI_LAYOUT_DESC_DEPTH && offsetof(Desc, alignment) == SHIKI_LAYOUT_DESC_ALIGN &&
+               offsetof(Desc, kinds) == SHIKI_LAYOUT_DESC_KINDS && offsetof(Desc, name) == 16, "static Desc");
 static const char *display_name(const Header *h) {
+  if (h->desc && h->desc->storage == TYPED && !h->desc->name)
+    return (const char *)(h->desc + 1);
   if (storage(h) == complex_lanes) return "Complex";
   return h->layout == PAYLOAD_IMMORTAL ? (const char *)(buffer(h) + 1) :
          h->desc ? h->desc->name : NULL;
@@ -435,6 +440,7 @@ static Header *queue_child(Frame *f, Header *next, Header *child) {
 // An owner-only field is legal only if its tag, address and length are
 // recoverable from the header. A view always carries all three words.
 typedef struct { Header *owner; const void *ptr; size_t len; } View;
+_Static_assert(sizeof(View) == SHIKI_LAYOUT_VIEW_SIZE, "inline view");
 typedef struct { int64_t word; View view; U inner; } OptionalView;
 typedef struct { int64_t word; U kind, present; } OptionalWord;
 static size_t field_size(U kind) {
@@ -459,6 +465,7 @@ static Slot unpack_field(const Desc *d, const void *ptr, size_t i) {
     memcpy(&v.u.len, tail + 8, sizeof v.u.len);
   } else if (v.kind == VARIANT) {
     memcpy(&v.owner, p, sizeof v.owner);
+    if (!v.owner) return (Slot){0}; // taken field
     v.word = v.owner->tag;
     v.ptr = immortal(v.owner) ? (const void *)(buffer(v.owner) + 1) : v.owner->fields;
     v.u.len = v.owner->len;
@@ -542,6 +549,12 @@ static Slot unpack_item(const Desc *d, Header *h, const void *p) {
   return (Slot){.kind = NICHE_OPT, .inner = x->inner, .owner = x->view.owner,
                 .word = x->word, .ptr = x->view.ptr, .u.len = x->view.len};
 }
+// All references occupy the leading word of their field, including views.
+static Header *row_owner(const void *ptr, size_t i) {
+  Header *child;
+  memcpy(&child, (const char *)ptr + 8 * i, sizeof child);
+  return child;
+}
 static Header *queue_row(Frame *f, Header *next, Header *h, const void *ptr, size_t n) {
   const Desc *d = h->desc;
   if (!d->refs) return next;
@@ -550,7 +563,7 @@ static Header *queue_row(Frame *f, Header *next, Header *h, const void *ptr, siz
   while (n) {
     --n;
     if (d->refs & (1u << n))
-      next = queue_child(f, next, unpack_field(d, ptr, n).owner);
+      next = queue_child(f, next, row_owner(ptr, n));
   }
   return next;
 }
@@ -559,7 +572,7 @@ static Header *queue_row(Frame *f, Header *next, Header *h, const void *ptr, siz
 // immutable until the last decrement. Its class travels with the object,
 // including when a different thread performs the last release.
 _Static_assert(sizeof(View) * sizeof(((Desc *)0)->kinds) == SHIKI_LAYOUT_MAX_ROW, "row scratch");
-enum { CACHE_CLASSES = SHIKI_LAYOUT_MAX_ROW / 8, CACHE_LIMIT = 64 };
+enum { CACHE_CLASSES = SHIKI_LAYOUT_MAX_ROW / 8, CACHE_BYTES = 512 * 1024 };
 #ifdef _MSC_VER
 #define RT_TLS __declspec(thread)
 #else
@@ -568,7 +581,7 @@ enum { CACHE_CLASSES = SHIKI_LAYOUT_MAX_ROW / 8, CACHE_LIMIT = 64 };
 static RT_TLS struct {
   unsigned roots;
   Header *head[CACHE_CLASSES];
-  unsigned char count[CACHE_CLASSES];
+  unsigned count[CACHE_CLASSES];
 } recycle;
 static void cache_begin(void) { ++recycle.roots; }
 static void cache_end(void) {
@@ -588,14 +601,24 @@ static void cache_end(void) {
 static void recycle_typed(Header *h) {
   size_t bin = h->desc->stride / 8 - 1;
   assert(bin < CACHE_CLASSES);
-  if (recycle.roots && recycle.count[bin] < CACHE_LIMIT) {
+  if (recycle.roots && recycle.count[bin] < CACHE_BYTES / (sizeof(FixedObject) + h->desc->stride)) {
     h->pending = recycle.head[bin];
     recycle.head[bin] = h;
     ++recycle.count[bin];
   } else free(h);
 }
-static Header *allocate_typed(Frame *f, Desc d, Header *scratch) {
-  size_t bin = d.stride / 8 - 1;
+static void set_shape(Header *h, const Desc *d) {
+  if (d->name) {
+    FixedObject *o = (FixedObject *)h;
+    o->desc = *d;
+    h->desc = &o->desc;
+  } else {
+    // Immutable descriptor in the generated Site pool.
+    h->desc = (Desc *)(void *)d;
+  }
+}
+static Header *allocate_shape(Frame *f, const Desc *d, Header *scratch) {
+  size_t bin = d->stride / 8 - 1;
   assert(bin < CACHE_CLASSES);
   Header *h = scratch;
   if (!h) {
@@ -604,41 +627,49 @@ static Header *allocate_typed(Frame *f, Desc d, Header *scratch) {
       recycle.head[bin] = h->pending;
       --recycle.count[bin];
     } else {
-      h = rt_malloc(f->counts, sizeof(FixedObject) + d.stride);
+      h = rt_malloc(f->counts, sizeof(FixedObject) + d->stride);
       if (!h) return NULL;
     }
     if (f->counts) {
       ++f->counts->alloc_count;
       ++f->counts->inline_count;
-      f->counts->payload_bytes += d.stride;
+      f->counts->payload_bytes += d->stride;
     }
   }
   FixedObject *o = (FixedObject *)h;
-  o->desc = d;
   o->h = (Header){.strong = 1, .layout = scratch ? PAYLOAD_TEMP : PAYLOAD_INLINE,
-                  .fields = o->slots, .desc = &o->desc};
+                  .fields = o->slots};
+  set_shape(h, d);
   return h;
+}
+
+static Header *allocate_typed(Frame *f, Desc d, Header *scratch) {
+  assert(d.name);
+  return allocate_shape(f, &d, scratch);
 }
 
 static Header *release_flat(Frame *f, Table *t, Header *next);
 static void release(Frame *f, Slot *v) {
   Header *h = v->borrowed ? NULL : v->owner;
-  if (h && immortal(h)) h = NULL;
-  if (h && h->layout == PAYLOAD_TEMP) {
+  if (!h || immortal(h)) {
+    memset(v, 0, sizeof(*v));
+    return;
+  }
+  if (h->layout == PAYLOAD_TEMP) {
     assert(h->strong == 1);
     if (!h->desc->refs) { memset(v, 0, sizeof(*v)); return; }
-  } else if (h && f->counts) {
+  } else if (f->counts) {
     ++f->counts->release_count;
     if (v->kind == SPENT) ++f->counts->reuse_abandoned_count;
   }
   memset(v, 0, sizeof(*v));
-  if (!h || dec_ref(h))
+  if (dec_ref(h))
     return;
   drop_index(h);
   h->pending = NULL;
   while (h) {
     Header *next = h->pending;
-    Storage k = storage(h);
+    Storage k = h->desc ? (Storage)h->desc->storage : SLOT_STORAGE;
     if (k == TYPED) {
       next = queue_row(f, next, h, h->fields, h->len);
     } else if (compact(k)) {
@@ -886,8 +917,8 @@ static Slot array_item(Slot a, size_t i) {
   if (text_selection(a)) {
     int64_t row = ((const int64_t *)a.ptr)[i];
     if (row < 0) return (Slot){.kind = NICHE_OPT};
-    a = a.owner->fields[0];
-    i = (size_t)row;
+    // The selected source can itself be a compact nullable column.
+    return array_item(a.owner->fields[0], (size_t)row);
   }
   if (text_options(a)) {
     // Required columns can borrow either a Slot lane or a compact View.
@@ -990,7 +1021,12 @@ static Slot pair_at(Slot v, size_t i) {
   return (Slot){.kind = VARIANT, .owner = v.owner,
                 .ptr = (const ComplexPair *)v.ptr + i, .u.len = 2};
 }
-static U depth(Slot v) {
+static U composite_depth(Slot v);
+static inline U depth(Slot v) {
+  if (v.kind <= ARRAY || v.kind == OCTETS) return v.owner ? v.owner->depth : 0;
+  return composite_depth(v);
+}
+static U composite_depth(Slot v) {
   if (v.kind == RECORD && v.owner && storage(v.owner) == ROWS) {
     const Desc *d = v.owner->desc;
     if (d->static_depth) return d->static_depth;
@@ -1013,7 +1049,16 @@ static U depth(Slot v) {
   if (v.kind == VACANT) return (U)v.word;
   return v.kind == TAG || v.kind == INLINE;
 }
-// Exact depth of an array of Slots after an element that reached h->depth was
+// Rows have a cached depth. Read it without expanding a temporary Slot.
+static U child_depth(const Header *h, size_t i) {
+  const Desc *d = h->desc;
+  if (!compact(d->storage)) return depth(h->fields[i]);
+  if (d->static_depth) return d->static_depth;
+  if (d->storage == STRINGS) return 0;
+  const char *p = (const char *)h->fields + i * d->stride;
+  return depth(unpack_item(d, (Header *)h, p));
+}
+// Exact depth of an array after an element that reached h->depth was
 // dropped or replaced. h->depth is still an upper bound, so reaching it ends
 // the search. The first text_len elements are known to be at most ascii_prefix
 // deep. That prefix ends about sqrt(len) elements before the end: repeated
@@ -1029,13 +1074,13 @@ static void update_array_depth(Header *h) {
   }
   if (n - i > 2 * step)
     for (; i < n - step && d < limit; ++i) {
-      U k = depth(h->fields[i]) + 1;
+      U k = child_depth(h, i) + 1;
       if (k > d) d = k;
     }
   buffer(h)->text_len = i;
   buffer(h)->ascii_prefix = d - 1;
   for (; i < n && d < limit; ++i) {
-    U k = depth(h->fields[i]) + 1;
+    U k = child_depth(h, i) + 1;
     if (k > d) d = k;
   }
   h->depth = d;
@@ -1045,7 +1090,7 @@ static void update_array_depth(Header *h) {
 static void replace_child_depth(Header *h, size_t at, U next) {
   if (at >= buffer(h)->text_len) return;
   if (next >= buffer(h)->ascii_prefix) buffer(h)->ascii_prefix = next;
-  else if (depth(h->fields[at]) == buffer(h)->ascii_prefix)
+  else if (child_depth(h, at) == buffer(h)->ascii_prefix)
     buffer(h)->text_len = buffer(h)->ascii_prefix = 0;
 }
 static Slot project(Slot v, size_t i) {
@@ -1114,7 +1159,8 @@ static Slot take_field(Frame *f, Slot *src, size_t i) {
   if (src->owner && storage(src->owner) == TYPED && i < src->owner->len &&
       (src->owner->desc->refs & (1u << i)) && sole(src)) {
     Slot child = project(*src, i);
-    src->owner->desc->refs &= (uint8_t)~(1u << i);
+    Header *empty = NULL;
+    memcpy((char *)src->owner->fields + i * 8, &empty, sizeof empty);
     return child;
   }
   if (fixed_slots(src) && i < src->owner->len && src->owner->fields[i].owner &&

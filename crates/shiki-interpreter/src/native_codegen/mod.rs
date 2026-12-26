@@ -1132,6 +1132,7 @@ struct Runtime {
     instrument: bool,
     // COFF creates a .refptr section per PIC data symbol. Share one across
     // all slot sites so large programs fit within the section count limit.
+    shapes: BTreeMap<Vec<u8>, i64>,
     slot_pool: Option<(cranelift_module::DataId, Vec<u8>)>,
     /// Offset of the variant names of `Option` in `slot_pool`.
     option_names: Option<i64>,
@@ -1259,6 +1260,7 @@ fn generate_internal<M: Module>(
         exclusions: vec![],
         share_results: policy.composite_calls,
         instrument: !bootstrap && std::env::var("SHIKI_NATIVE_INSTRUMENT").as_deref() == Ok("1"),
+        shapes: BTreeMap::new(),
         slot_pool: None,
         option_names: None,
         function_table: None,

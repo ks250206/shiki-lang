@@ -65,6 +65,13 @@ pub mod io {
         () => {
             concat!(
                 include_str!("../c/shiki_rt.h"),
+                // Every native executable includes these dispatchers. GCC
+                // -O3 otherwise inserts several KiB of branch padding. This
+                // changes code placement only, never object alignment.
+                "#if defined(__GNUC__) && !defined(__clang__) && defined(NDEBUG)\n",
+                "#pragma GCC push_options\n",
+                "#pragma GCC optimize (\"no-align-functions\", \"no-align-jumps\", \"no-align-loops\", \"no-align-labels\")\n",
+                "#endif\n",
                 include_str!("../c/memory.c"),
                 include_str!("../c/utf8.c"),
                 include_str!("../c/math.c"),
@@ -78,7 +85,10 @@ pub mod io {
                 include_str!("../c/collections.c"),
                 include_str!("../c/simd.c"),
                 include_str!("../c/columnar.c"),
-                include_str!("../c/sequence.c")
+                include_str!("../c/sequence.c"),
+                "#if defined(__GNUC__) && !defined(__clang__) && defined(NDEBUG)\n",
+                "#pragma GCC pop_options\n",
+                "#endif\n"
             )
         };
     }

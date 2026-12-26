@@ -1039,22 +1039,47 @@ static int get_tree(Frame *f, Slot *source, int taken, Slot key, int repr, Slot 
 
 // WgMap and WgSet have a single root field. Reuse the record only when
 // the caller transferred its last reference. The table can still be shared.
-static int edit_collection(Frame *f, Slot map, int consume, Slot key, Slot value,
+static int edit_collection(Frame *f, Slot *source, int consume, Slot key, Slot value,
                            int op, const Slot *probe, Slot *out) {
+  Slot map = *source;
   int reuse = consume && sole(&map) && fixed_slots(&map);
   Slot root;
   if (op == 9) value = (Slot){.kind = BOOLEAN, .word = 1};
-  int ok = edit_probed(f, map.owner->fields[0], reuse, key, value, op == 8, probe, &root);
+  Slot *previous = &map.owner->fields[0];
+  Header *h = map.owner;
+  // On the single-owner flat path the table and its wrapper never
+  // change hands. Avoid a retain/release round trip for each of them.
+  // Text keys still go through the substring retention policy.
+  if (reuse && key.kind == INTEGER && !previous->ptr && hashed(*previous) && sole(previous)) {
+    Table *t = (Table *)previous->owner;
+    if (flat_of(t) && !flat_base(t)) {
+      if (op != 8 && depth(value) >= SHIKI_VALUE_DEPTH) return -1;
+      uint64_t hash = probe ? (uint64_t)probe->word : mix_word((uint64_t)key.word);
+      int ok = flat_edit(f, t, hash ? hash : 1, key, value, op == 8, probe);
+      if (!ok) return 0;
+      if (ok > 0) {
+        *previous = table_root(t);
+        h->depth = t->h.depth + 1;
+        goto commit;
+      }
+      // A displacement limit leaves the table untouched for promotion.
+    }
+  }
+  int ok = edit_probed(f, *previous, reuse, key, value, op == 8, probe, &root);
   if (ok != 1) return ok;
-  Header *h = reuse ? map.owner : allocate_fixed(f, 1);
-  if (!h) { release(f, &root); return 0; }
-  if (reuse) release(f, &h->fields[0]);
-  h->desc->name = display_name(map.owner);
-  h->tag = map.owner->tag;
+  if (reuse) {
+    release(f, previous);
+  } else {
+    h = allocate_fixed(f, 1);
+    if (!h) { release(f, &root); return 0; }
+    h->desc->name = display_name(map.owner);
+    h->tag = map.owner->tag;
+    h->len = 1;
+  }
   h->depth = depth(root) + 1;
-  h->len = 1;
   h->fields[0] = root;
-  *out = reuse ? retain(f, map) :
+commit:
+  *out = reuse ? take(source) :
       (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .word = map.word, .u.len = 1};
   if (op == 7) {
     // WgOk(map) projects the existing record via the result niche.

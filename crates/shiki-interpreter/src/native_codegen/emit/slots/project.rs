@@ -76,7 +76,11 @@ impl Route {
             {
                 Self::Project
             }
-            Op::Index(..) if !regs.contains_key(&d) && slots(p, &i.result.ty) => Self::Index,
+            Op::Index(..)
+                if !regs.contains_key(&d) && slots(p, &i.result.ty) && !record(p, &i.result.ty) =>
+            {
+                Self::Index
+            }
             Op::Intrinsic(ValueEq, args) if all(args, Repr::String) => Self::TextEq,
             Op::Intrinsic(ValueEq, args) if all(args, Repr::EnumTag) => Self::TagEq,
             Op::Intrinsic(ValueCmp, args) if args.iter().all(|v| regs.contains_key(v)) => {
@@ -164,6 +168,22 @@ impl<M: Module> Slots<'_, '_, M> {
                 b.ins().store(flags, borrowed, out, scalar::BORROWED);
             }
             (Route::Project, &(Op::Field(x, k) | Op::Capture(x, k))) => {
+                if !step.last_projection
+                    && matches!(i.op, Op::Field(..))
+                    && let Some(pass @ (direct::Pass::View(3 | 15) | direct::Pass::Boxed(5))) =
+                        heap::pass(p, &i.result.ty, plan.values[&d])
+                {
+                    let lanes = self.heap_field(x, k.0, pass);
+                    self.retain_owner(lanes[0]);
+                    let out = self.address(d);
+                    let zero = self.body.b.ins().iconst(I64, 0);
+                    let kind = match pass {
+                        direct::Pass::View(k) => k,
+                        _ => 5,
+                    };
+                    self.fill(out, kind, 0, zero, [lanes[0], lanes[1], lanes[2]]);
+                    return Ok(true);
+                }
                 let src = self.field_address(x, k.0);
                 // Same rule as operation 11: a dead aggregate must not keep
                 // the projected value shared.
@@ -323,4 +343,144 @@ impl<M: Module> Slots<'_, '_, M> {
 fn slots(p: &Program<Function>, ty: &IrTy) -> bool {
     !matches!(ty, IrTy::Adt(id, _)
         if p.adts[id.0].item.name == "@Complex" || abi::is_builtin_option_adt(&p.adts[id.0]))
+}
+
+fn record(p: &Program<Function>, ty: &IrTy) -> bool {
+    matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].shape, Shape::Record(_))
+        && p.adts[id.0].item.name != "@Complex")
+}
+
+// Snapshot scalar fields at Index, even when a later branch chooses
+// which one to read. Projection-only reads of other fields may retain a
+// view unless a write or a call passing the array can see it live.
+// All escaping or mutable cases use the detaching runtime path.
+#[derive(Default)]
+pub(super) struct Reads {
+    pub scalar: BTreeMap<ValueId, Vec<(ValueId, usize)>>,
+    pub loaded: BTreeSet<ValueId>,
+    pub views: BTreeMap<ValueId, usize>,
+}
+
+pub(super) fn projections(
+    p: &Program<Function>,
+    f: &Function,
+    regs: &BTreeMap<ValueId, scalar::Register>,
+) -> Reads {
+    let mut reads = Reads::default();
+    let mut arrays = BTreeMap::new();
+    for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+        if let Op::Index(source, index) = i.op
+            && regs.contains_key(&index)
+            && record(p, &i.result.ty)
+            && let IrTy::Adt(id, _) = i.result.ty
+            && let Shape::Record(fields) = &p.adts[id.0].shape
+            && !fields
+                .iter()
+                .any(|f| matches!(f.item.name.as_str(), "0" | "@inner"))
+        {
+            reads.scalar.insert(i.result.id, Vec::new());
+            arrays.insert(i.result.id, (source, fields.len()));
+        }
+    }
+    if arrays.is_empty() {
+        return reads;
+    }
+    for b in &f.blocks {
+        for i in &b.instructions {
+            if let Op::Field(x, k) = i.op {
+                if regs.contains_key(&i.result.id) {
+                    if let Some(fields) = reads.scalar.get_mut(&x) {
+                        fields.push((i.result.id, k.0));
+                    }
+                } else {
+                    reads.scalar.remove(&x);
+                }
+                continue;
+            }
+            for v in ir::seq::operands(&i.op) {
+                reads.scalar.remove(&v);
+                arrays.remove(&v);
+            }
+        }
+        for v in ir::seq::exit_uses(&b.terminator.as_ref().unwrap().kind) {
+            reads.scalar.remove(&v);
+            arrays.remove(&v);
+        }
+    }
+    arrays.retain(|v, _| !reads.scalar.contains_key(v));
+    if !arrays.is_empty() {
+        // A write on another branch (e.g. pushing a fresh environment
+        // instead of looking up a name) does not require a detached row.
+        let input = ir::seq::live_in(f, |v| arrays.contains_key(&v));
+        for block in &f.blocks {
+            let mut live: BTreeSet<_> = ir::successors(block)
+                .into_iter()
+                .flat_map(|t| input[t.0].iter().copied())
+                .collect();
+            for i in block.instructions.iter().rev() {
+                live.remove(&i.result.id);
+                match &i.op {
+                    Op::Field(x, _) if arrays.contains_key(x) => {
+                        live.insert(*x);
+                    }
+                    Op::Push(..) | Op::Update { .. } | Op::Own(_) => {
+                        for x in &live {
+                            arrays.remove(x);
+                        }
+                    }
+                    Op::Call { args, .. } => {
+                        for x in &live {
+                            if arrays.get(x).is_some_and(|(array, _)| args.contains(array)) {
+                                arrays.remove(x);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        reads
+            .views
+            .extend(arrays.into_iter().map(|(v, (_, n))| (v, n)));
+    }
+    reads
+        .loaded
+        .extend(reads.scalar.values().flatten().map(|f| f.0));
+    reads
+}
+
+impl<M: Module> Slots<'_, '_, M> {
+    /// Projection-only records have three lanes in both calling conventions.
+    /// The owner of an embedded row is the array, even for a nonzero slice.
+    pub(super) fn row_view(&mut self, id: ValueId, source: ValueId, at: Value, n: usize) {
+        use scalar::{LANE_WIDTH, OWNER, PTR, STRIDE};
+        let owner = self.load(source, OWNER, I64);
+        let ptr = self.load(source, PTR, I64);
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        let width = b.ins().uload16(I64, flags, owner, LANE_WIDTH);
+        let off = b.ins().imul(width, at);
+        let row = b.ins().iadd(ptr, off);
+        let boxed = b.ins().icmp_imm_s(IntCC::Equal, width, STRIDE);
+        let fallback = b.create_block();
+        let join = b.create_block();
+        let h = b.append_block_param(join, I64);
+        let data = b.append_block_param(join, I64);
+        b.ins()
+            .brif(boxed, fallback, &[], join, &[owner.into(), row.into()]);
+        b.switch_to_block(fallback);
+        let child = b.ins().load(I64, flags, row, OWNER);
+        let fields = b.ins().load(I64, flags, row, PTR);
+        b.ins().jump(join, &[child.into(), fields.into()]);
+        b.switch_to_block(join);
+        let len = b.ins().iconst(I64, n as i64);
+        self.retain_owner(h);
+        if self.heap.is_some() {
+            self.bind(id, direct::Pass::Boxed(5), &[h, data, len]);
+        } else {
+            let out = self.address(id);
+            let zero = self.body.b.ins().iconst(I64, 0);
+            self.fill(out, 5, 0, zero, [h, data, len]);
+        }
+    }
 }

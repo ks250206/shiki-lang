@@ -122,7 +122,7 @@ static void net_cell(NetCall *c, Slot v) {
     case TEXT: cell.kind = SHIKI_CELL_TEXT; cell.text = net_view(c, v); break;
     case RECORD: // std.time.Timestamp
         cell.kind = SHIKI_CELL_TIME;
-        cell.number = v.owner->fields[0].word;
+        cell.number = project(v, 0).word;
         break;
     default: cell.kind = SHIKI_CELL_BYTES; cell.text = net_view(c, v); break;
     }

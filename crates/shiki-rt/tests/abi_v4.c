@@ -89,6 +89,21 @@ static void arrays(Frame *f, Slot x, Slot y, Storage expected) {
   s->n = 1;
   assert(!shiki_rt_value(&ctx, f, s, 21));
   assert(r[6].owner != h && storage(r[6].owner) == expected);
+  s->dst = 7;
+  assert(seq_reverse(f, s, r[2], 2) == 1);
+  assert(storage(r[7].owner) == expected && value_compare(NULL, logical_field(r[7], 0), y, 0, &cmp) && !cmp);
+  release(f, &r[7]);
+  int64_t keys[] = {2, 1};
+  Desc words = describe(8);
+  words.storage = int_lanes;
+  Header kh = {.desc = &words};
+  Slot order = {.kind = ARRAY, .owner = &kh, .ptr = keys, .u.len = 2};
+  assert(seq_sort(f, s, r[2], order) == 1);
+  assert(storage(r[7].owner) == expected && value_compare(NULL, logical_field(r[7], 1), x, 0, &cmp) && !cmp);
+  release(f, &r[7]);
+  assert(seq_concat(f, s, r[5], r[2]) == 1);
+  assert(storage(r[7].owner) == expected && value_compare(NULL, logical_field(r[7], 1), x, 0, &cmp) && !cmp);
+  release(f, &r[7]);
   // A live view requires CoW, including its embedded references.
   s->imm = 1;
   s->n = 3;
@@ -129,12 +144,109 @@ static void *worker(void *arg) {
   return NULL;
 }
 
+static void scaling(Frame *f) {
+  enum { N = 20000 };
+  Slot *r = f->slots;
+  Context ctx = {0};
+  Site *s = calloc(1, sizeof(Site) + 32);
+  assert(s);
+  s->dst = 1;
+  s->n = 1;
+  ((unsigned char *)&s->ids[1])[0] = 1;
+  Desc d;
+  assert(element_desc(text(3), &d));
+  Header *h = new_elements(f, d, N);
+  assert(h);
+  for (size_t i = 0; i < N; ++i) {
+    write_element(f, h, i, text(i % 4));
+    ++h->len;
+  }
+  size_t copies = f->counts->copy_bytes, cow = f->counts->cow_count;
+  r[0] = array_view(h);
+  for (size_t i = N; i; --i) {
+    --r[0].u.len;
+    assert(!shiki_rt_value(&ctx, f, s, 21 | 128));
+    release(f, &r[0]); // CoW leaves the moved source for frame cleanup.
+    r[0] = take(&r[1]);
+    assert(r[0].u.len == i - 1 && r[0].owner->len == i - 1);
+  }
+  assert(f->counts->copy_bytes - copies <= N * sizeof(View));
+  release(f, &r[0]);
+
+  // A deeper sentinel makes every replacement except the last irrelevant
+  // to the maximum. Shorten the deepest element too, then verify the cache.
+  Slot shallow = make_row(f, 1, text(3));
+  Slot mid = make_row(f, 2, shallow);
+  Slot deep = make_row(f, 3, mid);
+  Slot a = make_row(f, 4, shallow), b = make_row(f, 5, mid), c = make_row(f, 6, deep);
+  assert(element_desc(a, &d));
+  h = new_elements(f, d, N);
+  assert(h);
+  for (size_t i = 0; i < N; ++i) {
+    write_element(f, h, i, i == N - 1 ? c : b);
+    ++h->len;
+  }
+  s->n = 3;
+  s->imm = 1;
+  r[0] = array_view(h);
+  for (size_t i = 0; i < N; ++i) {
+    Slot out = {0};
+    assert(write_compact(f, s, &out, r[0], a, i, 0, NULL) == 1);
+    assert(out.owner == h && h->depth == (i + 1 == N ? 3 : 5));
+    release(f, &out);
+  }
+  assert(buffer(h)->text_len > N / 2 && f->counts->cow_count == cow);
+  release(f, &r[0]);
+  release(f, &a);
+  release(f, &b);
+  release(f, &c);
+  release(f, &deep);
+  release(f, &mid);
+  release(f, &shallow);
+  free(s);
+}
+
+static void selected_options(Frame *f) {
+  enum { N = 4096 };
+  Slot some = text(3), none = {.kind = NICHE_OPT};
+  some.kind = NICHE_OPT;
+  some.inner = TEXT;
+  Desc d;
+  assert(element_desc(some, &d));
+  Header *data = new_elements(f, d, N + 1);
+  Header *ids = allocate_lanes(f, N, sizeof(int64_t));
+  assert(data && ids);
+  ids->desc->storage = int_lanes;
+  ids->len = 0;
+  for (size_t i = 0; i <= N; ++i) {
+    write_element(f, data, i, i % 3 ? some : none);
+    ++data->len;
+    if (i < N) ((int64_t *)ids->fields)[i] = N - 1 - i;
+  }
+  Slot source = array_view(data), order = array_view(ids), out = {0};
+  source.ptr = element_at(data, 1);
+  source.u.len = order.u.len = N;
+  assert(df_kernel(f, &out, DF_TAKE, DF_TEXT, source, order, none, none) == 1);
+  assert(text_selection(out));
+  release(f, &source);
+  release(f, &order);
+  for (size_t i = 0; i < N; ++i) {
+    Slot value = retain(f, array_item(out, i));
+    assert(value.kind == NICHE_OPT && niche_some(value) == ((N - i) % 3 != 0));
+    if (value.inner) assert(value.u.len == 3 && !memcmp(value.ptr, "abc", 3));
+    release(f, &value);
+  }
+  release(f, &out);
+}
+
 int main(void) {
   Counts counts = {0};
   Context ctx = {0};
   Site params = {.imm = 8};
   Frame *f = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
   chain(f);
+  selected_options(f);
+  scaling(f);
   Slot none = {.kind = NICHE_OPT};
   for (size_t n = 0; n <= 3; n += 3) {
     Slot some = text(n);
