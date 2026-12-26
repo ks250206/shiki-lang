@@ -402,7 +402,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki policy explain [file.shiki|directory] [--json|--format json]
        shiki policy check [file.shiki|directory] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]
        Cache option for check/run/test/build/bench/lsp: --no-cache
-       shiki <check|test> [file.shiki|package] --cache-report[=json] (single Stage 2 invocation)
+       shiki <check|test|run> [file.shiki|package] --cache-report[=json] (single Stage 2 invocation)
        Project options for check/run/test/build/prove/profile/sbom/policy: --locked --offline --registry DIR
        Workspace options for fmt/check/lint/test/doc/build: --workspace -p|--package NAME
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
@@ -662,7 +662,7 @@ fn command() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     if shiki_compiler::incremental::report::enabled() {
         return usage_error_maybe_json(
-            "--cache-report requires a single Stage 2 check or test and cannot be used with Stage 0, --watch, --all, --workspace or -p/--package",
+            "--cache-report requires a single Stage 2 check, test or run and cannot be used with Stage 0, --watch, --all, --workspace or -p/--package",
             argv.windows(2).any(|w| w == ["--format", "json"]),
         );
     }

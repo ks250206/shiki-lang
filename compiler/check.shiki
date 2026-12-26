@@ -80,13 +80,17 @@ pub fn placed(passes: Array[Array[origin.Piece]], at: Loc) -> Loc {
 
 pub fn written(c: infer.Checked, p: Problem) -> Problem { Problem { at: written_at(c, p.at), related: p.related.map(fn(at: Loc) { written_at(c, at) }), ..p } }
 
+pub fn adapt(before: Adapted, c: infer.Checked, bind: Bool) -> Adapted {
+  adapt_changed(before, if bind { arguments.changed(before.files, c) } else { upcast.changed(c, before.files) })
+}
+
 pub fn finish(special: Adapted, checked: infer.Checked) -> Result[(infer.Checked, Adapted), Problem] {
   // Each pass must consume the exact text used for its byte spans. Bind names
   // before projecting dyn arguments, then check the generated positional calls.
-  let normalized = adapt_changed(special, arguments.changed(special.files, checked))
-  let bound = if normalized.files == special.files { checked } else { recheck(normalized.files, checked)? }
-  let result = adapt_changed(normalized, upcast.changed(bound, normalized.files))
-  let c = if result.files == normalized.files { bound } else { recheck(result.files, bound)? }
+  let normalized = adapt(special, checked, true)
+  let bound = if normalized.files == special.files { checked } else { infer.check(rewritten(normalized.files, checked)?)? }
+  let result = adapt(normalized, bound, false)
+  let c = if result.files == normalized.files { bound } else { infer.check(rewritten(result.files, bound)?)? }
   Ok((infer.Checked { origins: result.origins, ..c }, result))
 }
 
@@ -120,7 +124,7 @@ fn traces(program: ast.Program) -> Array[(Int, ast.Name)] {
   })
 }
 
-fn recheck(sources: Array[(String, String)], original: infer.Checked) -> Result[infer.Checked, Problem] {
+pub fn rewritten(sources: Array[(String, String)], original: infer.Checked) -> Result[resolve.Globals, Problem] {
   let mut modules = resolve.load(sources)?
   // The rewritten AST supplies executable expressions and spans. Keep
   // diagnostic labels from the source, including nested and multi-value calls.
@@ -136,7 +140,7 @@ fn recheck(sources: Array[(String, String)], original: infer.Checked) -> Result[
     }
     modules[i] = resolve.Module { program: ast.Program { arena, ..md.program }, ..md }
   }
-  infer.check(resolve.globals(modules)?)
+  resolve.globals(modules)
 }
 
 // Only forward errors that positional seed syntax can no longer express.

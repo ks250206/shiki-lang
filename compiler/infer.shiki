@@ -8483,10 +8483,32 @@ fn declares_nat(p: ast.Program) -> Bool {
 // Globals and package-wide checks always see the current graph. Only
 // complete, previously successful module tables can skip body inference.
 pub fn check_missing(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
-  check_bodies(g, lenient, hits).map_err(fn(d: Problem) { resolve.derive_problem(g.modules, d) })
+  check_bodies(g, lenient, hits, []).map_err(fn(d: Problem) { resolve.derive_problem(g.modules, d) })
 }
 
-fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, Array[Problem]), Problem] {
+// Successful body inference for one file. Restore these at the boundary
+// between inference and whole-program validation, before reporting holes.
+pub struct Tables {
+  pub defs: Array[(Loc, Loc)],
+  pub types: Array[(Loc, Ty)],
+  pub selections: Array[(Loc, resolve.Selection)],
+  pub calls: Array[Arguments],
+  pub coercions: Array[(Loc, Ty, Ty)],
+  pub patterns: Array[(Int, Ty)],
+  pub associated: Array[(Int, Array[TypeExpr])],
+  pub instances: Array[(Int, Array[(String, Ty)])],
+}
+
+pub fn empty_tables() -> Tables {
+  Tables { defs: [], types: [], selections: [], calls: [], coercions: [], patterns: [], associated: [], instances: [] }
+}
+
+pub fn check_cached(g: Globals, hits: Set[Int], tables: Array[Tables]) -> Result[Checked, Problem] {
+  let (checked, _) = check_bodies(g, false, hits, tables).map_err(fn(d: Problem) { resolve.derive_problem(g.modules, d) })?
+  Ok(checked)
+}
+
+fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int], tables: Array[Tables]) -> Result[(Checked, Array[Problem]), Problem] {
   let mut problems: Array[Problem] = []
   let g = Globals { nats: Some([]), ..g }
   let mut st = blank(g, lenient, moves.rules(g)?)
@@ -8631,7 +8653,19 @@ fn check_bodies(g: Globals, lenient: Bool, hits: Set[Int]) -> Result[(Checked, A
     }
     problems = problems.push(p)
   }
-  if hits.is_empty() {
+  for t in tables {
+    for entry in t.defs { st.defs = st.defs.insert(resolve.packed(entry.0), entry) }
+    for entry in t.types { st.types = st.types.insert(resolve.packed(entry.0), entry) }
+    for entry in t.selections { st.selections = st.selections.insert(resolve.packed(entry.0), entry) }
+    for entry in t.coercions { st.coercions = st.coercions.insert(resolve.packed(entry.0), entry) }
+    for (key, ty) in t.patterns { st.pattern_types = st.pattern_types.insert(key, ty) }
+    for (key, args) in t.associated { st.associated = st.associated.insert(key, args) }
+    for (key, values) in t.instances { st.instances = st.instances.insert(key, values) }
+    st.calls = st.calls.concat(t.calls)
+  }
+  // The lenient editor may merge later. Strict incremental checks always
+  // have complete maps, including transitive callees in unchanged modules.
+  if hits.len() == tables.len() {
     if let Err(p) = no_alloc.check(g, st.types, st.defs, st.coercions) {
       if !lenient {
         return Err(p)

@@ -1027,7 +1027,7 @@ async fn suite_codecs(pkg: Package, checked: infer.Checked, normalized: check.Ad
 
 pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, Process, Environment, Unsafe } {
   let action = raw[0]
-  let report = (action == "check" || action == "test") && raw.get(1) == Some("--cache-report")
+  let report = (action == "check" || action == "test" || action == "run") && raw.get(1) == Some("--cache-report")
   let mut args = [action]
   let mut trace = true
   let mut policy = ""
@@ -1621,11 +1621,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let fault = (await Fs.read_text("\0core-fault")).unwrap_or("")
   let disabled = if !bootstrap { await Fs.read_text("\0opt-disable")? } else { "" }
   let scope = if pkg.cache { action + "/" + backend + "/" + profile + "/" + target } else { "" }
+  // In-process execution consumes Core directly and never writes an
+  // executable graph entry. Its type tables can still be reused.
+  let in_process = action == "run" && (backend == "interpreter" || backend == "jit")
   // The cache holds no notes, so `--explain` lowers the program again.
-  let key = if !explain && !device && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
+  let key = if !in_process && !explain && !device && pkg.cache && sample.is_empty() && emit == "exe" && action != "prove" {
     await incremental.graph(pkg.sources, pkg.files, trace_files, [scope, disabled, trace.to_string(), if backend == "js" { out } else { "" }])
   } else { "" }
-  if report && key == "" { await incremental.skipped("graph", if pkg.cache { "graph_key" } else { "disabled" }, 1) }
+  if report && key == "" { await incremental.skipped("graph", if !pkg.cache { "disabled" } else if in_process { "in_process" } else { "graph_key" }, 1) }
   let saved = await incremental.read("graph " + action, key)
   // Host preflight runs as "check" and a WASI module may still require
   // host lowering at validation. Restore translations in each new process.
@@ -1777,7 +1780,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     Package { sources: pkg.sources.push(lib), files: pkg.files.push(lib), ..pkg }
   } else { pkg }
   let checked = if initial.sources.len() != pkg.sources.len() && cached == "" {
-    match await incremental.prepare(initial.sources, initial.parsed, scope) {
+    match await incremental.prepare_reported(initial.sources, initial.parsed, scope, report) {
       Ok((c, adapted)) => {
         rewritten = origins.then(before, origins.from_adapted(adapted.origins))
         Some(origins.checked(before, c))
