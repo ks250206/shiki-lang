@@ -233,7 +233,7 @@ fn compile_verified_internal(
             domains.is_empty()
                 || domains
                     .iter()
-                    .any(|d| !matches!(*d, "binary" | "compress" | "raster" | "science"))
+                    .any(|d| !matches!(*d, "binary" | "compress" | "exact" | "raster" | "science"))
         }
     {
         return Err(Rejection::Unsupported(Unsupported {

@@ -1,7 +1,7 @@
 //! Text and packed BigInt ABI for std.exact. Keep rounding in sync with standard/exact.rs.
 //! All arithmetic before the final rounding step is exact.
 use super::abi::{Output, text};
-use crate::interval_math;
+use super::interval_math;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_rational::BigRational as Ratio;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -132,122 +132,38 @@ fn compare(a: &[Word], b: &[Word]) -> Ordering {
     })
 }
 
+// v1 supplies a Vec. Native slots supply fresh, disjoint storage. Neither
+// representation exposes partially initialized or non-canonical replies.
+trait Destination {
+    fn reserve_bytes(&mut self, len: usize) -> Option<&mut [u8]>;
+
+    fn copy(&mut self, bytes: &[u8]) -> Option<usize> {
+        self.reserve_bytes(bytes.len())?.copy_from_slice(bytes);
+        Some(bytes.len())
+    }
+}
+impl Destination for Vec<u8> {
+    fn reserve_bytes(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.resize(len, 0);
+        Some(self)
+    }
+}
+impl Destination for &mut [u8] {
+    fn reserve_bytes(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.get_mut(..len)
+    }
+}
+
 /// Fill the reply from the low word up. The last word may be zero.
-fn reply(negative: bool, len: usize, mut word: impl FnMut(usize) -> u64) -> Vec<u8> {
-    let mut bytes = vec![0; 1 + 8 * len];
+fn reply(
+    dst: &mut impl Destination,
+    negative: bool,
+    len: usize,
+    fill: impl FnOnce(&mut [Word]),
+) -> Option<usize> {
+    let bytes = dst.reserve_bytes(1 + 8 * len)?;
     bytes[0] = u8::from(negative);
-    for (i, dst) in bytes[1..].as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        *dst = word(i).to_le_bytes();
-    }
-    bytes
-}
-
-fn add(a: &[Word], b: &[Word], negative: bool) -> Vec<u8> {
-    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
-    // Reserve a carry word only if the leading words can overflow.
-    let top = |s: &[Word]| {
-        let word = if s.len() == a.len() { s.last() } else { None };
-        word.map_or(0, |w| u64::from_le_bytes(*w))
-    };
-    let spill = top(a).checked_add(top(b)).is_none_or(|sum| sum == u64::MAX);
-    let mut carry = false;
-    reply(negative, a.len() + usize::from(spill), |i| {
-        let x = a.get(i).map_or(0, |w| u64::from_le_bytes(*w));
-        let y = b.get(i).map_or(0, |w| u64::from_le_bytes(*w));
-        let (sum, c) = x.overflowing_add(y);
-        let (sum, d) = sum.overflowing_add(u64::from(carry));
-        carry = c | d;
-        sum
-    })
-}
-
-/// Requires a >= b.
-fn subtract(a: &[Word], b: &[Word], negative: bool) -> Vec<u8> {
-    let mut borrow = false;
-    reply(negative, a.len(), |i| {
-        let y = b.get(i).map_or(0, |w| u64::from_le_bytes(*w));
-        let (rest, c) = u64::from_le_bytes(a[i]).overflowing_sub(y);
-        let (rest, d) = rest.overflowing_sub(u64::from(borrow));
-        borrow = c | d;
-        rest
-    })
-}
-
-fn scale_words(a: &[Word], n: u64, negative: bool) -> Vec<u8> {
-    // The product has either this many bits or one fewer.
-    let bits = bit_len(a) + u64::from(64 - n.leading_zeros());
-    let mut carry = 0;
-    reply(negative, bits.div_ceil(64) as usize, |i| {
-        let x = a.get(i).map_or(0, |w| u64::from_le_bytes(*w));
-        let product = u128::from(x) * u128::from(n) + u128::from(carry);
-        carry = (product >> 64) as u64;
-        product as u64
-    })
-}
-
-/// Truncated quotient below 2^61. Dividing the leading 64 bits of the divisor
-/// into the matching bits of the dividend overestimates it by at most one.
-fn short_quotient(a: &[Word], b: &[Word]) -> Option<u64> {
-    let (n, d) = (bit_len(a), bit_len(b));
-    if d <= 128 || n > d + 60 {
-        return None;
-    }
-    let shift = (d - 64) as usize;
-    let word = |s: &[Word], i: usize| s.get(i).map_or(0, |w| u64::from_le_bytes(*w));
-    let window = |s: &[Word], i: usize| {
-        let (at, bits) = (shift / 64 + i, shift % 64);
-        let pair = u128::from(word(s, at)) | (u128::from(word(s, at + 1)) << 64);
-        (pair >> bits) as u64
-    };
-    let top = u128::from(window(a, 0)) | (u128::from(window(a, 1)) << 64);
-    let q = (top / u128::from(window(b, 0))) as u64;
-    // Subtract b * q from a. A final borrow means that q is one too large.
-    let (mut carry, mut borrow) = (0, false);
-    for i in 0..a.len().max(b.len() + 1) {
-        let product = u128::from(word(b, i)) * u128::from(q) + u128::from(carry);
-        carry = (product >> 64) as u64;
-        let (rest, c) = word(a, i).overflowing_sub(product as u64);
-        borrow = c | rest.overflowing_sub(u64::from(borrow)).1;
-    }
-    Some(q - u64::from(borrow))
-}
-
-fn packed_binary(op: &str, x: &[u8], y: &[u8]) -> Option<Vec<u8>> {
-    let (x, y) = (Packed::new(x)?, Packed::new(y)?);
-    let (a, b) = (x.words(), y.words());
-    let mut bytes = match op {
-        "cmp" => {
-            let order = match (x.negative, y.negative) {
-                (false, true) => Ordering::Greater,
-                (true, false) => Ordering::Less,
-                (false, false) => compare(a, b),
-                (true, true) => compare(b, a),
-            };
-            return Some((order as i8).to_string().into_bytes());
-        }
-        "add" | "sub" => {
-            let flipped = y.negative != (op == "sub");
-            if x.negative == flipped {
-                add(a, b, x.negative)
-            } else if compare(a, b).is_ge() {
-                subtract(a, b, x.negative)
-            } else {
-                subtract(b, a, flipped)
-            }
-        }
-        "mul" => {
-            let negative = x.negative != y.negative;
-            match (a, b) {
-                ([n], other) | (other, [n]) => scale_words(other, u64::from_le_bytes(*n), negative),
-                _ => return None,
-            }
-        }
-        "div" => reply(x.negative != y.negative, 1, {
-            let q = short_quotient(a, b)?;
-            move |_| q
-        }),
-        _ => return None,
-    };
+    fill(bytes[1..].as_chunks_mut::<8>().0);
     // Restore the canonical form: no zero words, and text within i64.
     let words = bytes[1..].as_chunks::<8>().0;
     let len = words
@@ -266,11 +182,170 @@ fn packed_binary(op: &str, x: &[u8], y: &[u8]) -> Option<Vec<u8>> {
             i128::from(n)
         };
         if let Ok(n) = i64::try_from(n) {
-            return Some(n.to_string().into_bytes());
+            return dst.copy(n.to_string().as_bytes());
         }
     }
-    bytes.truncate(1 + 8 * len);
-    Some(bytes)
+    Some(1 + 8 * len)
+}
+
+fn add(dst: &mut impl Destination, a: &[Word], b: &[Word], negative: bool) -> Option<usize> {
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    // Reserve a carry word only if the leading words can overflow.
+    let top = |s: &[Word]| {
+        let word = if s.len() == a.len() { s.last() } else { None };
+        word.map_or(0, |w| u64::from_le_bytes(*w))
+    };
+    let spill = top(a).checked_add(top(b)).is_none_or(|sum| sum == u64::MAX);
+    reply(dst, negative, a.len() + usize::from(spill), |out| {
+        combine(out, a, b, u64::carrying_add);
+    })
+}
+
+/// Requires a >= b.
+fn subtract(dst: &mut impl Destination, a: &[Word], b: &[Word], negative: bool) -> Option<usize> {
+    reply(dst, negative, a.len(), |out| {
+        combine(out, a, b, u64::borrowing_sub);
+    })
+}
+
+// Split at the end of the shorter magnitude so the carry chain needs no
+// per-word tests. Once it clears, the rest of the longer operand is unchanged.
+fn combine(out: &mut [Word], a: &[Word], b: &[Word], step: impl Fn(u64, u64, bool) -> (u64, bool)) {
+    let (common, tail) = out.split_at_mut(b.len());
+    let mut carry = false;
+    for ((dst, x), y) in common.iter_mut().zip(a).zip(b) {
+        let (word, next) = step(u64::from_le_bytes(*x), u64::from_le_bytes(*y), carry);
+        *dst = word.to_le_bytes();
+        carry = next;
+    }
+    let rest = &a[b.len()..];
+    for (i, x) in rest.iter().enumerate() {
+        if !carry {
+            tail[i..rest.len()].copy_from_slice(&rest[i..]);
+            break;
+        }
+        let (word, next) = step(u64::from_le_bytes(*x), 0, carry);
+        tail[i] = word.to_le_bytes();
+        carry = next;
+    }
+    if let Some(last) = tail.get_mut(rest.len()) {
+        *last = u64::from(carry).to_le_bytes();
+    }
+}
+
+fn scale_words(dst: &mut impl Destination, a: &[Word], n: u64, negative: bool) -> Option<usize> {
+    // The product has either this many bits or one fewer.
+    let bits = bit_len(a) + u64::from(64 - n.leading_zeros());
+    reply(dst, negative, bits.div_ceil(64) as usize, |out| {
+        let mut carry = 0;
+        for (dst, x) in out.iter_mut().zip(a) {
+            let (word, next) = u64::from_le_bytes(*x).carrying_mul(n, carry);
+            *dst = word.to_le_bytes();
+            carry = next;
+        }
+        if let Some(last) = out.get_mut(a.len()) {
+            *last = carry.to_le_bytes();
+        }
+    })
+}
+
+/// Truncated quotient below 2^61. Dividing the leading 64 bits of the divisor
+/// into the matching bits of the dividend overestimates it by at most one.
+fn short_quotient(a: &[Word], b: &[Word]) -> Option<u64> {
+    let (n, d) = (bit_len(a), bit_len(b));
+    if d <= 128 || n > d + 60 {
+        return None;
+    }
+    let shift = (d - 64) as usize;
+    let word = |s: &[Word], i: usize| s.get(i).map_or(0, |w| u64::from_le_bytes(*w));
+    let window = |s: &[Word], i: usize| {
+        let (at, bits) = (shift / 64 + i, shift % 64);
+        let pair = u128::from(word(s, at)) | (u128::from(word(s, at + 1)) << 64);
+        (pair >> bits) as u64
+    };
+    let top = u128::from(window(a, 0)) | (u128::from(window(a, 1)) << 64);
+    let divisor = u128::from(window(b, 0));
+    let q = (top / divisor) as u64;
+    // Each discarded suffix is below 2^shift. If the leading remainder
+    // covers q units of that size, even q maximal suffixes cannot borrow.
+    if top % divisor >= u128::from(q) {
+        return Some(q);
+    }
+    // Subtract b * q from a. A final borrow means that q is one too large.
+    let (mut carry, mut borrow) = (0, false);
+    for i in 0..a.len().max(b.len() + 1) {
+        let product = u128::from(word(b, i)) * u128::from(q) + u128::from(carry);
+        carry = (product >> 64) as u64;
+        let (rest, c) = word(a, i).overflowing_sub(product as u64);
+        borrow = c | rest.overflowing_sub(u64::from(borrow)).1;
+    }
+    Some(q - u64::from(borrow))
+}
+
+fn packed_binary(op: &str, x: &[u8], y: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let len = packed_into(op, x, y, &mut out)?;
+    out.truncate(len);
+    Some(out)
+}
+
+fn packed_into(op: &str, x: &[u8], y: &[u8], dst: &mut impl Destination) -> Option<usize> {
+    let (x, y) = (Packed::new(x)?, Packed::new(y)?);
+    let (a, b) = (x.words(), y.words());
+    match op {
+        "cmp" => {
+            let order = match (x.negative, y.negative) {
+                (false, true) => Ordering::Greater,
+                (true, false) => Ordering::Less,
+                (false, false) => compare(a, b),
+                (true, true) => compare(b, a),
+            };
+            dst.copy(match order {
+                Ordering::Less => b"-1",
+                Ordering::Equal => b"0",
+                Ordering::Greater => b"1",
+            })
+        }
+        "add" | "sub" => {
+            let flipped = y.negative != (op == "sub");
+            if x.negative == flipped {
+                add(dst, a, b, x.negative)
+            } else if compare(a, b).is_ge() {
+                subtract(dst, a, b, x.negative)
+            } else {
+                subtract(dst, b, a, flipped)
+            }
+        }
+        "mul" => {
+            let negative = x.negative != y.negative;
+            match (a, b) {
+                ([n], other) | (other, [n]) => {
+                    scale_words(dst, other, u64::from_le_bytes(*n), negative)
+                }
+                _ => None,
+            }
+        }
+        "div" => reply(dst, x.negative != y.negative, 1, {
+            let q = short_quotient(a, b)?;
+            move |words| words[0] = q.to_le_bytes()
+        }),
+        _ => None,
+    }
+}
+
+// The full path also handles single-word binary operands, division with a
+// large quotient, remainders, two large factors and the decimal limit.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn binary(op: &str, a: &[u8], b: &[u8], mut dst: &mut [u8]) -> Option<usize> {
+    if a.len() > LIMIT || b.len() > LIMIT {
+        return None;
+    }
+    let op = match op {
+        "compare" => "cmp",
+        "add" | "sub" | "mul" | "div" | "rem" => op,
+        _ => return None,
+    };
+    packed_into(op, a, b, &mut dst).or_else(|| dst.copy(&bigint_full(op, true, a, &[b]).ok()?))
 }
 
 fn bigint(op: &str, packed: bool, bytes: &[u8], args: &[&[u8]]) -> Exact<Vec<u8>> {
@@ -280,6 +355,10 @@ fn bigint(op: &str, packed: bool, bytes: &[u8], args: &[&[u8]]) -> Exact<Vec<u8>
     {
         return Ok(result);
     }
+    bigint_full(op, packed, bytes, args)
+}
+
+fn bigint_full(op: &str, packed: bool, bytes: &[u8], args: &[&[u8]]) -> Exact<Vec<u8>> {
     let parse = |s| {
         if packed {
             unpack(s)
@@ -704,9 +783,95 @@ pub(super) fn run(op: &str, args: &[&[u8]]) -> Output {
     execute(op, args).ok()
 }
 
+/// Borrow the two bigint-le operands and return the canonical byte count.
+/// Zero requests normal v1 error handling. Never publish a partial reply.
+///
+/// # Safety
+/// Each nonempty input is readable for its length. The output is a disjoint
+/// initialized byte buffer writable for capacity bytes until return.
+#[cfg(not(target_family = "wasm"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shiki_bigint_binary(
+    op: *const u8,
+    op_len: usize,
+    a: *const u8,
+    a_len: usize,
+    b: *const u8,
+    b_len: usize,
+    dst: *mut u8,
+    capacity: usize,
+) -> usize {
+    if op.is_null()
+        || a.is_null()
+        || b.is_null()
+        || dst.is_null()
+        || op_len > 7
+        || a_len > LIMIT
+        || b_len > LIMIT
+        || capacity > isize::MAX as usize
+    {
+        return 0;
+    }
+    match std::panic::catch_unwind(|| {
+        // SAFETY: the caller keeps these ranges live and disjoint from dst.
+        unsafe {
+            binary(
+                text(std::slice::from_raw_parts(op, op_len))?,
+                std::slice::from_raw_parts(a, a_len),
+                std::slice::from_raw_parts(b, b_len),
+                std::slice::from_raw_parts_mut(dst, capacity),
+            )
+        }
+    }) {
+        Ok(len) => len.unwrap_or(0),
+        Err(payload) => {
+            std::mem::forget(payload);
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn native_destination_is_bounded_and_borrowed() {
+        let call = |op: &str, a: &[u8], b: &[u8], out: &mut [u8]| unsafe {
+            shiki_bigint_binary(
+                op.as_ptr(),
+                op.len(),
+                a.as_ptr(),
+                a.len(),
+                b.as_ptr(),
+                b.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        let mut buf = [0xa5; 40];
+        let x = pack((BigInt::one() << 128usize) - 1u8);
+        assert_eq!(call("add", &x, &x, &mut buf[..1]), 0);
+        assert_eq!(buf, [0xa5; 40]);
+        let original = x.clone();
+        let len = call("add", &x, &x, &mut buf[..25]);
+        assert_eq!(&buf[..len], pack(unpack(&x).unwrap() * 2u8));
+        assert_eq!(x, original);
+        assert_eq!(buf[25..], [0xa5; 15]);
+        for bad in [&b""[..], &[0; 9], &[1, 0], &[2, 3], b"9223372036854775808"] {
+            assert_eq!(call("add", bad, &x, &mut buf), 0);
+            assert_eq!(call("mul", &x, bad, &mut buf), 0);
+        }
+        for op in ["div", "rem"] {
+            assert_eq!(call(op, &x, b"-0", &mut buf), 0);
+            check("error", &[op, "bigint-le", "1", "-0"], ZERO_DIVISOR);
+        }
+        assert_eq!(call("pow", b"1", b"2", &mut buf), 0);
+        assert_eq!(call("add", b"-0", b"0", &mut buf), 1);
+        assert_eq!(buf[0], b'0');
+    }
+
     fn check(op: &str, args: &[&str], want: &str) {
         let bytes = args.iter().map(|s| s.as_bytes()).collect::<Vec<_>>();
         assert_eq!(
@@ -784,7 +949,7 @@ mod tests {
         // Boundaries of the text form, carries and borrows across words, and
         // mixed operand lengths. Every pair runs in both orders and signs.
         let mut values = vec![BigInt::zero(), BigInt::one(), BigInt::from(10)];
-        for bits in [63usize, 64, 65, 128, 129, 192, 4096, 4160] {
+        for bits in [31usize, 32, 33, 63, 64, 65, 128, 129, 192, 4096, 4160] {
             let power = BigInt::one() << bits;
             values.extend([&power - 1, power.clone(), power + 1]);
         }
@@ -805,15 +970,23 @@ mod tests {
         for x in &signed {
             for y in &signed {
                 let (a, b) = (pack(x.clone()), pack(y.clone()));
-                for op in ["add", "sub", "mul", "div", "cmp"] {
+                for op in ["add", "sub", "mul", "div", "rem", "cmp"] {
                     let want = match op {
                         "add" => x + y,
                         "sub" => x - y,
                         "mul" => x * y,
-                        "div" if y.is_zero() => continue,
+                        "div" | "rem" if y.is_zero() => continue,
+                        "rem" => x % y,
                         "div" => x / y,
                         _ => BigInt::from(x.cmp(y) as i8),
                     };
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        let mut out = vec![0; a.len() + b.len() + 20];
+                        let name = if op == "cmp" { "compare" } else { op };
+                        let n = binary(name, &a, &b, &mut out).unwrap();
+                        assert_eq!(&out[..n], pack(want.clone()), "{op} {x} {y}");
+                    }
                     direct += usize::from(packed_binary(op, &a, &b).is_some());
                     assert_eq!(
                         run(op, &[b"bigint-le", &a, &b]),
