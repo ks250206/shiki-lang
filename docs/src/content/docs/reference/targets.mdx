@@ -137,7 +137,7 @@ WebGPU を提供する Node.js 24.2 以降では `shiki run examples/tensor_grad
 
 最適化したプログラムの `char_offset` は、先頭から ASCII が続く長さを文字列ごとに記録します。リテラルではコンパイル時、計算で作った文字列では最初に範囲内の位置を調べるときに求めます。以後、この区間の末尾までは O(1) でバイト位置が分かります。その先は最初の非 ASCII 文字から UTF-8 を走査します。コンポーネントライブラリにはこの情報を付けません（[ADR 0427](https://github.com/ks250206/shiki-lang/blob/main/specification/0427-wasm-linear-array-growth-and-char-offset.md)）。
 
-両 WASI ターゲットは `std.exact.BigInt` をバイト列に詰めて exact provider に渡します。符号付き 64 ビットに収まる値は 10 進 ASCII、それより大きい値は符号とリトルエンディアンの 64 ビット語列で表します。`wasm-gc` の JavaScript ホストは引き続き文字列で受け渡します（[ADR 0431](https://github.com/ks250206/shiki-lang/blob/main/specification/0431-bigint-direct-abi-and-wasi-transfer.md)）。
+両 WASI ターゲットは `std.exact.BigInt` をバイト列に詰めて exact provider に渡します。符号付き 64 ビットに収まる値は 10 進 ASCII、それより大きい値は符号とリトルエンディアンの 64 ビット語列で表します。`wasm-gc` の算術演算では JavaScript の `bigint` を `externref` 経由で参照します（[ADR 0440](https://github.com/ks250206/shiki-lang/blob/main/specification/0440-wasmgc-exact-bigint.md)）。
 
 演算ごとの実装場所は [ADR 0357](https://github.com/ks250206/shiki-lang/blob/main/specification/0357-wasm-compute-provider-policy.md) にあります。
 

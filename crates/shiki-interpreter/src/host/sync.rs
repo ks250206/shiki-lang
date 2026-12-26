@@ -234,6 +234,11 @@ impl Control {
                 // Both the permit and the notification may be ready after
                 // the owner unwinds. Neither supersedes a committed deadlock.
                 if blocked.as_ref().is_some_and(super::Blocked::deadlocked) {
+                    // A just-acquired permit has no Permit guard to signal its release.
+                    if matches!(result, Some(Ok(_))) {
+                        drop(result);
+                        self.waits.progress();
+                    }
                     return Err(super::DEADLOCK.into());
                 }
                 if let Some(result) = result {
