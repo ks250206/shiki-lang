@@ -1,0 +1,8 @@
+struct Pair { a: Int, b: Int }
+fn pair(x: Int) -> Pair { Pair { a: x + 1, b: x % 23 } }
+fn score(x: Int) -> Int { let p = pair(x); p.a - p.b }
+fn main() effects { Console } {
+  let mut sum = 0
+  for i in 0..<500000 { sum += score(i) }
+  println(sum)
+}

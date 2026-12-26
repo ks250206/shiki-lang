@@ -563,7 +563,15 @@ fn rc_elision_matches_legacy_on_both_backends() {
             "{expected:?}"
         );
         let mut baseline = None;
-        for disable in ["rc-elision", "none"] {
+        // These calls have no retain left after expansion. Also check
+        // strict RC improvements with the physical calls intact.
+        let eliminated = matches!(name, "rc/pinned" | "rc/unwind_pin" | "native_cases/dyn");
+        let variants: &[&str] = if eliminated {
+            &["inline,rc-elision", "inline", "rc-elision", "none"]
+        } else {
+            &["rc-elision", "none"]
+        };
+        for &disable in variants {
             success(
                 build(dir, "rc.exe")
                     .env("SHIKI_OPT_DISABLE", disable)
@@ -603,8 +611,11 @@ fn rc_elision_matches_legacy_on_both_backends() {
                 assert_eq!(counts[0], counts[1]);
                 assert_eq!(counts[0] + counts[2], counts[3]);
                 assert_eq!(jit_counts.get_or_insert_with(|| counts.clone()), &counts);
-                if disable == "rc-elision" {
+                if disable.ends_with("rc-elision") {
                     baseline = Some((counts[2], counts[3]));
+                } else if eliminated && disable == "none" {
+                    assert_eq!(baseline, Some((0, counts[3])), "{name}");
+                    assert_eq!(counts[2], 0, "{name}");
                 } else {
                     let (r, d) = baseline.unwrap();
                     assert!(
@@ -1020,7 +1031,13 @@ fn frame_allocation_failure_reports_shk_b002_and_unwinds() {
         "fn fail_frame() -> Array[Int] { [1, 2] }\nfn main() { let keep = [99]\n let ys = fail_frame() }\n",
     )
     .unwrap();
-    success(build(dir, "app.o").output().unwrap());
+    // Fault injection patches the callee's physical Frame allocation.
+    success(
+        build(dir, "app.o")
+            .env("SHIKI_OPT_DISABLE", "inline")
+            .output()
+            .unwrap(),
+    );
     let mut bytes = fs::read(dir.join("app.o")).unwrap();
     let mut needle = Vec::with_capacity(20);
     for word in [0u32, 3, 13, 0, 0] {
@@ -1267,4 +1284,59 @@ mod assertions;
 fn aggregate_assertions_stay_on_core() {
     let tmp = tempfile::tempdir().unwrap();
     assertions::compare(tmp.path(), Path::new(CLI), true);
+}
+
+#[test]
+fn inlined_helpers_preserve_ad_and_parallel_callbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (src, expected, workers) in [
+        (
+            r#"fn square(x: F64) -> F64 { x * x }
+fn main() effects { Console } {
+  println(3.0.grad(fn(x: F64) { square(x) + x }))
+}"#,
+            "Ok(7)\n",
+            false,
+        ),
+        (
+            r#"fn bump(x: Int) -> Int { if x == 0 { 8 } else { x + 1 } }
+fn main() effects { Console } {
+  let mut src: Array[Int] = []
+  for i in 0..<4096 { src = src.push(i) }
+  let a = src.par_map(fn(i) { bump(i) })
+  println((a[0], a[4095]))
+}"#,
+            "(8, 4096)\n",
+            true,
+        ),
+    ] {
+        fs::write(dir.join("式.shiki"), src).unwrap();
+        for disable in ["inline", "none"] {
+            success(
+                build(dir, "callback.exe")
+                    .env("SHIKI_OPT_DISABLE", disable)
+                    .output()
+                    .unwrap(),
+            );
+            let out = Command::new(dir.join("callback.exe"))
+                .env("SHIKI_NATIVE_COUNTS", "full")
+                .env("SHIKI_DATA_GRAIN_NS", "0")
+                .env("SHIKI_DATA_THREADS", "2")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(out.stdout, expected.as_bytes());
+            let counts = String::from_utf8(out.stderr).unwrap();
+            let row = counts
+                .lines()
+                .find_map(|l| l.strip_prefix("alloc_count="))
+                .unwrap();
+            let (alloc, free) = row.split_once(" free_count=").unwrap();
+            assert_eq!(alloc, free);
+            if workers && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+                assert!(counts.contains("parallel_workers=2"), "{counts}");
+            }
+        }
+    }
 }

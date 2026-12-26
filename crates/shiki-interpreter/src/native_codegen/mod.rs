@@ -33,7 +33,9 @@ fn optimize_native(
         span: Span::default(),
         feature: "invalid SHIKI_OPT_DISABLE",
     })?;
-    ir::opt::verify_native(core, &config).map_err(|e| Unsupported::unverified(&e))
+    ir::opt::verify_with_inline_frames(core, &config)
+        .map(|(v, _)| v)
+        .map_err(|e| Unsupported::unverified(&e))
 }
 
 pub use emit::slots::{Exclusion, SlotStats, record_descriptor};
@@ -1255,7 +1257,7 @@ fn generate_internal<M: Module>(
     let funcs = &program.program().functions;
     // Keep the unboxed fast path of ADR 0273 for scalar-only modules.
     out.slots = funcs.iter().any(|f| {
-        if f.declaration.is_some() || f.lifted.is_some() {
+        if f.declaration.is_some() || f.lifted.is_some() || !f.inline_paths.is_empty() {
             return true;
         }
         f.blocks.iter().any(|b| {

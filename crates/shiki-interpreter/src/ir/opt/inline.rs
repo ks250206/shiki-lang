@@ -1,7 +1,10 @@
-//! Straight-line leaf expansion. No call instruction can be in a leaf,
-//! which excludes every recursive SCC without building a call graph.
+//! Native CFG expansion (ADR 0422). Backends without logical inline
+//! frames retain the portable leaf-only policy of ADR 0281.
 use super::*;
-use crate::ir::core::{Behavior, Function, TrapClass};
+use crate::ir::{
+    FnId,
+    core::{Behavior, Function, LiftedKind, TrapClass},
+};
 
 fn leaf(f: &Function, physical: bool) -> Option<BasicBlock> {
     // Backends attach the optimization barrier to the identity function itself.
@@ -136,4 +139,414 @@ pub(super) fn run(p: &mut Program<Function>, physical: bool) -> bool {
         changed = true;
     }
     changed
+}
+
+// Charge the expanded body, including its edges and continuation. Both the
+// cumulative debit and the maximum depth apply even to previously cloned code.
+const SITE: usize = 160;
+const CALLER: usize = 320;
+const MODULE: usize = 8192;
+const DEPTH: usize = 6;
+
+// Do not split a live reuse token across the new blocks, or replicate
+// already versionable array loops that benefit from caller-pinned inputs.
+fn cost(f: &Function) -> usize {
+    let signature = &f.signature;
+    if signature.params.iter().any(|p| p.ty == signature.result)
+        && f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| {
+                matches!(&i.op, Op::Variant(_, args) if args.len() > 1)
+                    && i.result.ty == signature.result
+            })
+            .take(2)
+            .count()
+            > 1
+    {
+        return usize::MAX;
+    }
+    if signature
+        .params
+        .iter()
+        .any(|p| matches!(p.ty, crate::ir::IrTy::Array(_) | crate::ir::IrTy::Slice(_)))
+    {
+        let mut calls = 0;
+        let mut indexed = false;
+        for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+            match i.op {
+                Op::Call { .. } => calls += 1,
+                Op::Index(..) => indexed = true,
+                Op::Update { .. } => return usize::MAX,
+                _ => {}
+            }
+        }
+        if calls > 1 || (indexed && !bounds::counted_loops(f, &bounds::predecessors(f)).is_empty())
+        {
+            return usize::MAX;
+        }
+    }
+    let mut size = 2;
+    for b in &f.blocks {
+        size += 2 + b.params.len() + b.instructions.len();
+        if size > SITE {
+            break;
+        }
+        for i in &b.instructions {
+            visit_op_values(&i.op, |_| size += 1);
+            match &i.op {
+                Op::Text(t) => size += t.len() / 16,
+                Op::MakeDyn { methods, .. } => size += methods.len(),
+                _ => {}
+            }
+        }
+        let exit = &b.terminator.as_ref().unwrap().kind;
+        visit_exit_values(exit, |_| size += 1);
+        match exit {
+            Exit::Switch { cases, .. } => size += cases.len(),
+            Exit::Trap { code, message } => size += (code.len() + message.len()) / 64,
+            _ => {}
+        }
+    }
+    size
+}
+
+// Iterative Kosaraju. Include address-taken targets conservatively, even
+// though only statically identified closures will ever be substituted.
+fn order(p: &Program<Function>) -> (Vec<usize>, Vec<bool>) {
+    let n = p.functions.len();
+    let mut edges = vec![Vec::new(); n];
+    let mut reverse = vec![Vec::new(); n];
+    for (i, f) in p.functions.iter().enumerate() {
+        for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
+            let targets = match &inst.op {
+                Op::Call {
+                    target: Callee::Direct(id),
+                    ..
+                }
+                | Op::Closure(id, _) => std::slice::from_ref(id),
+                Op::MakeDyn { methods, .. } => methods,
+                _ => continue,
+            };
+            for id in targets {
+                edges[i].push(id.0);
+                reverse[id.0].push(i);
+            }
+        }
+    }
+    let mut done = vec![false; n];
+    let mut post = Vec::with_capacity(n);
+    for root in 0..n {
+        let mut work = vec![(root, false)];
+        while let Some((i, finish)) = work.pop() {
+            if finish {
+                post.push(i);
+            } else if !std::mem::replace(&mut done[i], true) {
+                work.push((i, true));
+                work.extend(edges[i].iter().map(|&j| (j, false)));
+            }
+        }
+    }
+    let mut recursive = vec![false; n];
+    for &root in post.iter().rev() {
+        if !done[root] {
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut work = vec![root];
+        while let Some(i) = work.pop() {
+            if std::mem::take(&mut done[i]) {
+                members.push(i);
+                work.extend(&reverse[i]);
+            }
+        }
+        if members.len() > 1 || edges[root].contains(&root) {
+            for i in members {
+                recursive[i] = true;
+            }
+        }
+    }
+    (post, recursive)
+}
+
+// The native emitter recognizes these by identity (including parallel leaves,
+// sequence kernels, map probes, AD/FFI bridges and the optimization barrier).
+fn reserved(f: &Function) -> bool {
+    let name = &f.signature.item.name;
+    f.blocks.is_empty()
+        || f.lifted == Some(LiftedKind::FunctionItem)
+        || f.signature.params.iter().any(|p| p.local)
+        || name.starts_with("<prelude>::")
+        || name.starts_with("std::")
+        || name.starts_with("std.")
+        || f.blocks
+            .iter()
+            .any(|b| matches!(b.terminator.as_ref().unwrap().kind, Exit::TailJump(_)))
+}
+
+#[derive(Default)]
+struct Known {
+    closures: BTreeMap<ValueId, (FnId, ValueId)>,
+    fields: BTreeMap<ValueId, Vec<ValueId>>,
+}
+
+impl Known {
+    fn record(&mut self, blocks: &[BasicBlock]) {
+        for i in blocks.iter().flat_map(|b| &b.instructions) {
+            match &i.op {
+                Op::Closure(id, env) => {
+                    self.closures.insert(i.result.id, (*id, *env));
+                }
+                Op::Environment(_, fields) => {
+                    self.fields.insert(i.result.id, fields.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve(&self, p: &Program<Function>, op: &Op) -> Option<(FnId, Option<ValueId>)> {
+        match op {
+            Op::Call {
+                target: Callee::Direct(id),
+                ..
+            } => Some((*id, None)),
+            Op::Call {
+                target: Callee::Closure(v),
+                ..
+            } => {
+                let &(id, env) = self.closures.get(v)?;
+                let f = &p.functions[id.0];
+                // A named item adapter contributes no logical frame.
+                match f.lifted {
+                    Some(LiftedKind::FunctionItem) => Some((f.item_target()?, None)),
+                    Some(LiftedKind::Lambda) => Some((id, Some(env))),
+                    None => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+// Keep the original SSA definition as the continuation parameter. Entry has
+// no predecessors in verified Core, so substituting actuals is simultaneous,
+// including repeated operands and closures passed through higher-order calls.
+fn splice(
+    f: &mut Function,
+    bi: usize,
+    at: usize,
+    id: FnId,
+    body: &Function,
+    env: Option<ValueId>,
+    next: &mut usize,
+) {
+    let base = f.blocks.len();
+    if f.inline_paths.is_empty() {
+        f.inline_paths.resize(base, Vec::new());
+    }
+    let path = f.inline_paths[bi].clone();
+    let b = &mut f.blocks[bi];
+    let rest = b.instructions.split_off(at + 1);
+    let call = b.instructions.pop().unwrap();
+    let Op::Call { args, .. } = call.op else {
+        unreachable!()
+    };
+    let span = call.result.span;
+    let unwind = b.unwind;
+    let continuation = BasicBlock {
+        span,
+        params: vec![call.result],
+        instructions: rest,
+        terminator: b.terminator.replace(Terminator {
+            span,
+            kind: Exit::Jump(Edge {
+                target: BlockId(base),
+                args: vec![],
+            }),
+        }),
+        unwind,
+    };
+    let mut values: BTreeMap<_, _> = body.blocks[0]
+        .params
+        .iter()
+        .zip(env.into_iter().chain(args))
+        .map(|(p, v)| (p.id, v))
+        .collect();
+    let mut copies: Vec<_> = body.blocks.iter().map(clone_block).collect();
+    copies[0].params.clear();
+    // Assign every definition first. Block storage order is not dominance order.
+    for block in &mut copies {
+        for d in block
+            .params
+            .iter_mut()
+            .chain(block.instructions.iter_mut().map(|i| &mut i.result))
+        {
+            let fresh = ValueId(*next);
+            *next += 1;
+            values.insert(d.id, fresh);
+            d.id = fresh;
+        }
+    }
+    let targets: Vec<_> = (base..base + copies.len())
+        .map(|k| Some(BlockId(k)))
+        .collect();
+    let rename = |v: &mut ValueId| *v = values[v];
+    for (i, mut block) in copies.into_iter().enumerate() {
+        for inst in &mut block.instructions {
+            visit_op_values_mut(&mut inst.op, rename);
+        }
+        let exit = &mut block.terminator.as_mut().unwrap().kind;
+        visit_exit_values_mut(exit, rename);
+        if let Exit::Return(v) = *exit {
+            *exit = Exit::Jump(Edge {
+                target: BlockId(base + targets.len()),
+                args: vec![v],
+            });
+        } else {
+            dce::remap_exit_targets(exit, &targets);
+        }
+        // A Resume whose own chain is exhausted propagates the pending trap
+        // to exactly the same handler as a failed, unexpanded call.
+        block.unwind = block.unwind.and_then(|h| targets[h.0]).or(unwind);
+        let mut inner = path.clone();
+        inner.push(id);
+        inner.extend(body.inline_path(i));
+        f.inline_paths.push(inner);
+        f.blocks.push(block);
+    }
+    f.inline_paths.push(path);
+    f.blocks.push(continuation);
+}
+
+// After devirtualization, project known environments directly. Keep the
+// original value-depth check for captures of unbounded depth.
+fn simplify_closures(f: &mut Function, known: &Known, p: &Program<Function>) {
+    if known.closures.is_empty() {
+        return;
+    }
+    let mut aliases = BTreeMap::new();
+    let live = dce::reachable_blocks(f);
+    for (b, reachable) in f.blocks.iter_mut().zip(live) {
+        if !reachable {
+            continue;
+        }
+        b.instructions.retain(|i| {
+            if let Op::Capture(env, k) = i.op
+                && let Some(fields) = known.fields.get(&env)
+            {
+                aliases.insert(i.result.id, fields[k.0]);
+                return false;
+            }
+            true
+        });
+    }
+    let resolve = |v: &mut ValueId| {
+        while let Some(&a) = aliases.get(v) {
+            *v = a;
+        }
+    };
+    for b in &mut f.blocks {
+        for i in &mut b.instructions {
+            visit_op_values_mut(&mut i.op, resolve);
+        }
+        visit_exit_values_mut(&mut b.terminator.as_mut().unwrap().kind, resolve);
+    }
+    for closure in [true, false] {
+        let uses = dce::compute_use_counts(&f.blocks);
+        for b in &mut f.blocks {
+            b.instructions.retain(|i| {
+                let id = match i.op {
+                    Op::Closure(id, _) if closure => id,
+                    Op::Environment(id, _) if !closure => id,
+                    _ => return true,
+                };
+                uses[i.result.id.0] != 0 || !p.functions[id.0].captures.iter().all(sroa::shallow)
+            });
+        }
+    }
+}
+
+pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
+    let (post, recursive) = order(p);
+    let mut remaining = MODULE;
+    let mut costs: Vec<_> = p
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            if recursive[i] || reserved(f) {
+                usize::MAX
+            } else {
+                cost(f)
+            }
+        })
+        .collect();
+    for caller in post {
+        let original = &p.functions[caller];
+        if remaining == 0
+            || reserved(original)
+            || !original.blocks.iter().any(|b| {
+                b.instructions
+                    .iter()
+                    .any(|i| matches!(i.op, Op::Call { .. }))
+            })
+        {
+            continue;
+        }
+        let mut known = Known::default();
+        known.record(&original.blocks);
+        let mut f = clone_function(original);
+        let mut live = dce::reachable_blocks(&f);
+        let mut next = f
+            .blocks
+            .iter()
+            .map(|b| b.params.len() + b.instructions.len())
+            .sum();
+        let mut budget = if recursive[caller] { 64 } else { CALLER };
+        let mut bi = 0;
+        while bi < f.blocks.len() && budget > 0 {
+            if live[bi] {
+                for (at, i) in f.blocks[bi].instructions.iter().enumerate() {
+                    let Some((id, env)) = known.resolve(p, &i.op) else {
+                        continue;
+                    };
+                    let price = costs[id.0];
+                    if id.0 == caller || price > SITE || price > remaining.min(budget) {
+                        continue;
+                    }
+                    let body = &p.functions[id.0];
+                    let depth = f.inline_path(bi).len() + 1;
+                    if depth > DEPTH || body.inline_paths.iter().any(|v| depth + v.len() > DEPTH) {
+                        continue;
+                    }
+                    let base = f.blocks.len();
+                    splice(&mut f, bi, at, id, body, env, &mut next);
+                    known.record(&f.blocks[base..base + body.blocks.len()]);
+                    live.extend(dce::reachable_blocks(body));
+                    live.push(true);
+                    budget -= price;
+                    remaining -= price;
+                    break;
+                }
+            }
+            bi += 1;
+        }
+        if f.blocks.len() == original.blocks.len() {
+            continue;
+        }
+        if config.escape_analysis {
+            simplify_closures(&mut f, &known, p);
+        }
+        // A callee with no return can strand the continuation's Resume
+        // outside any reachable handler, even when ordinary DCE is off.
+        if !dce::eliminate_function_unreachable_blocks(&mut f) {
+            compact_function(&mut f);
+        }
+        if !recursive[caller] {
+            costs[caller] = cost(&f);
+        }
+        p.functions[caller] = f;
+    }
+    remaining != MODULE
 }

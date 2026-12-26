@@ -1,0 +1,8 @@
+fn lookup(a: Array[Int], k: Int) -> Int { a[k % a.len()] }
+fn main() effects { Console } {
+  let mut a: Array[Int] = []
+  for i in 0..<997 { a = a.push(i) }
+  let mut sum = 0
+  for i in 0..<1000000 { sum += lookup(a, i) }
+  println(sum)
+}

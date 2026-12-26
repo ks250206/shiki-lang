@@ -636,6 +636,20 @@ impl<M: Module> Slots<'_, '_, M> {
         self.body.b.switch_to_block(normal_header);
         Ok(())
     }
+    /// Leaving a clone (including propagation past several cleanup scopes)
+    /// must pop the runtime caller list, even when no physical Frame exists.
+    fn leave_inline(&mut self, root: usize, path: &[ir::FnId], keep: usize) {
+        for depth in (keep..path.len()).rev() {
+            let parent = path[..depth].last().map_or(root, |id| id.0);
+            let frame = self.body.number(parent);
+            let leave = self
+                .body
+                .m
+                .declare_func_in_func(self.body.rt.leave, self.body.b.func);
+            self.body.b.ins().call(leave, &[self.body.ctx, frame]);
+        }
+    }
+
     fn check(&mut self, status: Value, fail: Block) {
         let b = &mut self.body.b;
         let ok = b.create_block();
@@ -1630,6 +1644,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
         s.body.b.switch_to_block(emitted);
+        let path = f.inline_path(bi);
+        let logical = path.last().map_or(n, |id| id.0);
+        s.body.frame = if logical == n {
+            frame
+        } else {
+            s.body.number(logical)
+        };
         let active = version.map(|(v, promotion): (&version::Loop, version::Promotion)| {
             s.promoted = promotion;
             v
@@ -1742,8 +1763,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 if !wrapper {
                     let caller = s.body.number(out.frames.len());
                     out.frames.push(Frame {
-                        function: ir::FnId(n),
-                        name: out.frames[n].name.clone(),
+                        function: ir::FnId(logical),
+                        name: out.frames[logical].name.clone(),
                         span: d.span,
                     });
                     s.body
@@ -1935,7 +1956,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     s.body
                         .b
                         .ins()
-                        .store(MemFlagsData::new(), frame, ctx, offset);
+                        .store(MemFlagsData::new(), s.body.frame, ctx, offset);
                 }
                 code
             } else {
@@ -2131,6 +2152,26 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.body.b.ins().jump(resume, &[]);
                 s.body.b.switch_to_block(resume);
             }
+            let target_path = f.inline_path(e.target.0);
+            if target_path.len() > path.len() {
+                // Check only on a taken call, after argument evaluation and
+                // before transferring ownership. Failed entry has no pop.
+                let caller = s.body.number(out.frames.len());
+                out.frames.push(Frame {
+                    function: ir::FnId(logical),
+                    name: out.frames[logical].name.clone(),
+                    span: t.span,
+                });
+                s.body
+                    .b
+                    .ins()
+                    .store(MemFlagsData::new(), caller, ctx, offset);
+                let callee = s.body.number(target_path[path.len()].0);
+                let code = s.body.status(s.body.rt.enter, &[ctx, callee]);
+                s.check(code, failure);
+            } else {
+                s.leave_inline(n, path, target_path.len());
+            }
             if frameless {
                 s.direct_edge(f, e, selector);
                 s.body.b.ins().jump(blocks[e.target.0], &[]);
@@ -2198,6 +2239,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.body.b.ins().jump(dest, &[]);
         }
         s.body.b.switch_to_block(failure);
+        let keep = handlers[bi].map_or(0, |h| f.inline_path(h.0).len());
+        s.leave_inline(n, path, keep);
         if let Some(h) = handlers[bi] {
             // A frameless function owns nothing, even if it inspects an option.
             let dead = if frameless {

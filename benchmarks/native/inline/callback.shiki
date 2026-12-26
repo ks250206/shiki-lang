@@ -1,0 +1,7 @@
+fn step(x: Int) -> Int { if x % 2 == 0 { x / 2 } else { x * 3 + 1 } }
+fn apply(x: Int, f: fn(Int) -> Int) -> Int { f(x) + step(x) }
+fn main() effects { Console } {
+  let mut sum = 0
+  for i in 0..<500000 { sum += apply(i, fn(x: Int) { x % 11 }) }
+  println(sum)
+}

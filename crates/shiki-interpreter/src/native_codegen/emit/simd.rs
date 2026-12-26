@@ -405,7 +405,8 @@ fn finalize_candidate(
     // All internal blocks must preserve exact same live heap ownership set as `header`.
     let header_inputs = &plan.blocks[header].inputs;
     for &b in &loop_blocks {
-        if &plan.blocks[b].inputs != header_inputs {
+        // The vector fast path skips body edges, including logical calls.
+        if f.inline_path(b) != f.inline_path(header) || &plan.blocks[b].inputs != header_inputs {
             return None;
         }
         for inst in &f.blocks[b].instructions {
@@ -770,6 +771,9 @@ pub(super) fn dot(f: &Function, header: usize) -> Option<Dot> {
         || back.target.0 != header
         || back.args != [inc.result.id, total.id]
         || [h, enter, body, latch].iter().any(|b| b.unwind.is_some())
+        || [start.target, next.target]
+            .iter()
+            .any(|b| f.inline_path(b.0) != f.inline_path(header))
     {
         return None;
     }
