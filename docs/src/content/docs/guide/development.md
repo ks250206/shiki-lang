@@ -119,6 +119,23 @@ v0.8.0 の `cpu` は CPU 上の Core VM を指定します。GPU 対応の Stage
 
 Stage 1/2 は既定で native を同一プロセス内で反復します。単体の Stage では native、cpu、gpu、cpu と gpu の比較以外に Rust 版 `shiki` を隣に置くか、`SHIKI_BENCH_DRIVER` にそのパスを設定します。
 
+### Native の割り当て回数とコピー量を検査する
+
+Stage 2 版の CLI で、同期・単一スレッドの関数を検査できます。次の例を `scalar.shiki` に保存します。上限は片方だけでも指定できます。`allocs` は新しく作った所有オブジェクトの数です。1 個の作成にアロケータを複数回呼んでも 1 回と数えます。`copy_bytes` は共有解除を含むランタイムの明示的なバッファ転送と要素の複製のバイト数です。`realloc` 内部の移動は含めません。
+
+```shiki
+@bench
+@budget(allocs = 0, copy_bytes = 0)
+fn scalar() { assert 6 * 7 == 42 }
+```
+
+```sh
+shiki bench scalar.shiki --target native --check-budget
+shiki bench scalar.shiki --target native --check-budget --json
+```
+
+`--check-budget` はウォームアップ、自動反復数の決定、時間計測の後に、カウンターを毎回リセットして関数をさらに 10 回呼びます。繰り返し使える固定入力を用意してください。各指標について 1 回分の最大値と、その値を記録した回を表示します。上限と同じなら合格し、1 回でも 1 バイトでも超えると終了コード 1 を返します。フラグを省くと時間だけを測ります。`@no_alloc` の静的検査は独立して行います。
+
 ## 使用中のコンパイラを確認する
 
 配布版の `shiki` は単一の実行ファイルに Stage 2 を組み込みます。`shiki doctor --format=json` または `shiki abi` の `primaryPipeline` で確認できます。通常の Cargo ビルドでは Stage 0 を使います。復旧時は `shiki --frontend stage0 check app.shiki` または `SHIKI_FRONTEND=stage0` を指定します。開発時は `SHIKI_STAGE2_BIN` で信頼できる外部 Stage 2 を選べます。

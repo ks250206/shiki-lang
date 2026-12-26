@@ -1,5 +1,6 @@
 module bench
 
+import ast
 import core_json
 import wire_json as serde
 import wire_json.{Value}
@@ -28,20 +29,56 @@ pub fn read_baseline(text: String) -> Result[Map[String, F64], String] {
   Ok(base)
 }
 
-// The native driver returns the batch size followed by ten elapsed times.
-pub async fn measure(exe: String, name: String, json: Bool, fixed: Int, warmup: Int, previous: Option[F64]) -> Result[String, String] effects { Async, Process } {
-  let args = [if json { "--format=json" } else { "--format=text" }, warmup.to_string(), fixed.to_string()]
+// The legacy protocol ends after the ten times. Only checked cases ask
+// for the two (maximum, one-based probe number) pairs from startup.c.
+pub async fn measure(exe: String, name: String, json: Bool, fixed: Int, warmup: Int, previous: Option[F64], limits: Array[ast.Name]) -> Result[(String, Bool), String] effects { Async, Process } {
+  let mut args = [if json { "--format=json" } else { "--format=text" }, warmup.to_string(), fixed.to_string()]
+  if !limits.is_empty() { args = args.push("--check-budget") }
   let output = await Process.spawn(exe, args, "", [], "")?
   if output.code != 0 {
     return Err(output.stderr.trim())
   }
-  summarize(output.stdout, "native", name, json, warmup, previous)
+  let fields = output.stdout.trim().split("\n").last().unwrap_or("").split(" ")
+  if limits.is_empty() {
+    return Ok((summary(fields, "native", name, json, warmup, previous, "")?, true))
+  }
+  let invalid = "invalid Native @budget samples"
+  if fields.len() != 15 {
+    return Err(invalid)
+  }
+  let mut results: Array[String] = []
+  let mut passed = true
+  // parser.budget_error validates each key, equals sign and decimal limit.
+  for i in 0..<(limits.len() / 3) {
+    let key = limits[i * 3].text
+    let limit = limits[i * 3 + 2].text.to_int().ok_or(invalid)?
+    let at = if key == "allocs" { 11 } else { 13 }
+    let unit = if key == "allocs" { "allocations" } else { "bytes" }
+    let value = fields[at].to_int().ok_or(invalid)?
+    let probe = fields[at + 1].to_int().ok_or(invalid)?
+    if value < 0 || probe < 1 || probe > 10 {
+      return Err(invalid)
+    }
+    let ok = value <= limit
+    if !ok { passed = false }
+    if json {
+      results = results.push(core_json.quote(key) + ":{\"observed\":" + value.to_string() + ",\"limit\":" + limit.to_string() + ",\"unit\":" + core_json.quote(unit) + ",\"probe\":" + probe.to_string() + ",\"passed\":" + ok.to_string() + "}")
+    } else {
+      results = results.push(format("{} {} observed={} limit={} unit={} probe={}", key, if ok { "pass" } else { "EXCEEDED" }, value, limit, unit, probe))
+    }
+  }
+  let suffix = if json { ",\"budget\":{" + results.join(",") + "}" } else { " " + results.join(" ") }
+  Ok((summary(fields, "native", name, json, warmup, previous, suffix)?, passed))
 }
 
 pub fn summarize(stdout: String, target: String, name: String, json: Bool, warmup: Int, previous: Option[F64]) -> Result[String, String] {
-  let fields = stdout.trim().split("\n").last().unwrap_or("").split(" ")
+  summary(stdout.trim().split("\n").last().unwrap_or("").split(" "), target, name, json, warmup, previous, "")
+}
+
+fn summary(fields: Array[String], target: String, name: String, json: Bool, warmup: Int, previous: Option[F64], suffix: String) -> Result[String, String] {
   let invalid = "invalid benchmark samples"
-  if fields.len() != 11 {
+  let expected = if suffix == "" { 11 } else { 15 }
+  if fields.len() != expected {
     return Err(invalid)
   }
   let n = fields[0].to_int().ok_or(invalid)?
@@ -71,7 +108,7 @@ pub fn summarize(stdout: String, target: String, name: String, json: Bool, warmu
     change = ",\"baselineMedianNs\":" + old.to_string() + ",\"deltaPercent\":" + percent + ",\"regression\":" + if median > old { "true" } else { "false" }
   }
   if !json {
-    return Ok(format("{} {} {} {} 10 {} {} {} {} {} {} {}", target, name, n, warmup, lo, mean, median, hi, hi, rate, label))
+    return Ok(format("{} {} {} {} 10 {} {} {} {} {} {} {}", target, name, n, warmup, lo, mean, median, hi, hi, rate, label) + suffix)
   }
-  Ok("{\"name\":" + core_json.quote(name) + ",\"target\":" + core_json.quote(target) + ",\"iterations\":" + n.to_string() + ",\"warmup\":" + warmup.to_string() + ",\"samples\":10,\"minNs\":" + lo.to_string() + ",\"meanNs\":" + mean.to_string() + ",\"medianNs\":" + median.to_string() + ",\"p95Ns\":" + hi.to_string() + ",\"maxNs\":" + hi.to_string() + ",\"opsPerSec\":" + rate.to_string() + change + "}")
+  Ok("{\"name\":" + core_json.quote(name) + ",\"target\":" + core_json.quote(target) + ",\"iterations\":" + n.to_string() + ",\"warmup\":" + warmup.to_string() + ",\"samples\":10,\"minNs\":" + lo.to_string() + ",\"meanNs\":" + mean.to_string() + ",\"medianNs\":" + median.to_string() + ",\"p95Ns\":" + hi.to_string() + ",\"maxNs\":" + hi.to_string() + ",\"opsPerSec\":" + rate.to_string() + change + suffix + "}")
 }

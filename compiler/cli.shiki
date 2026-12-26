@@ -890,7 +890,7 @@ pub fn error_text(args: Array[String], message: String) -> String {
   let mut json = false
   for i in 0..<args.len() {
     if args[i] == "--" { break }
-    if args[i] == "--format=json" || (args[i] == "--format" && args.get(i + 1) == Some("json")) { json = true }
+    if (args[0] == "bench" && args[i] == "--json") || args[i] == "--format=json" || (args[i] == "--format" && args.get(i + 1) == Some("json")) { json = true }
   }
   if !json {
     return message
@@ -1118,6 +1118,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if action == "test" || action == "bench" {
     let mut path = ""
     let mut targets = "native"
+    let mut check_budget = false
     let mut iterations = 0
     let mut warmup = 3
     let mut baseline: Map[String, F64] = Map.new()
@@ -1127,20 +1128,19 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     while index < args.len() {
       let arg = args[index]
       index += 1
+      if action == "bench" && arg == "--check-budget" && !check_budget {
+        check_budget = true
+        continue
+      }
+      if action == "bench" && arg == "--json" {
+        json = true
+        continue
+      }
       if arg == "--format=json" || arg == "--format=text" { json = arg == "--format=json" } else if arg == "--filter" || arg == "--format" || (["--iterations", "--warmup", "--baseline", "--target"].contains(arg) && action == "bench") {
         let value = args.get(index).ok_or("error: missing value for " + arg)?
         index += 1
         if arg == "--target" {
           targets = value
-          if !["native", "cpu", "gpu", "cpu,gpu", "gpu,cpu"].contains(value) {
-            // Multi-engine benchmark reports use the companion CLI.
-            let driver = await Fs.read_text("\0bench-driver")?
-            let result = await Process.spawn(driver, raw, "", [], "")?
-            print(result.stdout)
-            if result.stderr != "" { await Cli.stderr(result.stderr)? }
-            if result.code != 0 { await Cli.exit(result.code) }
-            return Ok(())
-          }
         } else if arg == "--warmup" {
           warmup = value.to_int().unwrap_or(-1)
           if warmup < 0 || warmup > 10000 {
@@ -1160,7 +1160,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         return Err("unexpected argument " + arg)
       }
     }
-    if has_policy {
+    let companion = !["native", "cpu", "gpu", "cpu,gpu", "gpu,cpu"].contains(targets)
+    if targets != "native" && check_budget {
+      return Err("SHK-B001 --check-budget requires --target native")
+    }
+    if has_policy && !companion {
       return Err("error: unsupported --policy")
     }
     if path == "" { path = if await Fs.exists("shiki.toml")? { "." } else { "main.shiki" } }
@@ -1183,6 +1187,18 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     } else {
       let graph = await packages.open(path, locked)?
       await gather(graph.entry, Map.new(), graph.roots, None, "", false, action == "test", true)?
+    }
+    if targets != "native" {
+      testing.reject_budgets(package.files, path, json)?
+    }
+    if companion {
+      // Multi-engine reports use the companion CLI, after target validation.
+      let driver = await Fs.read_text("\0bench-driver")?
+      let result = await Process.spawn(driver, raw, "", [], "")?
+      print(result.stdout)
+      if result.stderr != "" { await Cli.stderr(result.stderr)? }
+      if result.code != 0 { await Cli.exit(result.code) }
+      return Ok(())
     }
     let package = confirm_stage2(package)
     await mark_no_handoff(package)
@@ -1294,7 +1310,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     await prepare_host(package.sources, check.hosted(normalized, checked))?
     let suite = await suite_codecs(package, checked, normalized, path, json, action, [])?
     let package = suite.pkg
-    let ok = match await testing.native_bench(suite.checked, origins.listing(suite.rewritten, package.files), pattern, json, iterations, warmup, baseline, primary, has_tests, if trace { origins.listing(suite.rewritten, package.trace_files) } else { [] }, path, suite.entries, suite.changed) {
+    let ok = match await testing.native_bench(suite.checked, origins.listing(suite.rewritten, package.files), pattern, json, iterations, warmup, baseline, primary, has_tests, if trace { origins.listing(suite.rewritten, package.trace_files) } else { [] }, path, suite.entries, suite.changed, check_budget) {
       Ok(value) => value,
       Err(message) => {
         if package.stage2_reason == "" && message.starts_with("SHK-B001 ") && message.contains("unsupported Core ") && (await Fs.read_text("\0host-backend")).is_ok() {
@@ -1591,6 +1607,9 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if await extended_host(pkg, wasi || backend == "wasm-gc", false) {
       return Ok(())
     }
+  }
+  if for_host_meta.starts_with("bench:") {
+    testing.reject_budgets(pkg.files, entry, json)?
   }
   let mut trace_files = if trace { pkg.trace_files } else { [] }
   // Only a test sets this fault. The standalone compiler never has one.

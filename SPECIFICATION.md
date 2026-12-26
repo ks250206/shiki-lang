@@ -1102,6 +1102,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0410](specification/0410-codec-generic-methods-and-typed-async-handlers.md) | Codec 制約付きメソッド・impl の総称制約・型付き非同期ハンドラー |
 | [ADR 0411](specification/0411-dyn-trait-async-methods-core.md) | Core におけるトレイトオブジェクトの非同期メソッド |
 | [ADR 0421](specification/0421-shiki-show-symbol-and-impl-lookup.md) | `shiki show` による宣言と実装元の検索 |
+| [ADR 0429](specification/0429-native-bench-budget.md) | Native `@bench` の割り当て回数とコピー量の上限 |
 
 ## 15. 保留事項
 

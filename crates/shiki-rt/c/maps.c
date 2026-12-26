@@ -219,7 +219,7 @@ static Hamt *writable_node(Frame *f, Slot *link, size_t extra) {
     old->h.len = 0;
   } else {
     cow(f->counts, n * sizeof(Slot));
-    if (f->counts) f->counts->copy_bytes += n * sizeof(Slot);
+    record_copy(f->counts, n * sizeof(Slot));
     for (size_t i = 0; i < n; ++i) node->slots[i] = retain(f, old->slots[i]);
   }
   release(f, link);
