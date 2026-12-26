@@ -463,6 +463,74 @@ async fn main() -> Result[Unit, String] effects {{ Async, Clock, Console }} {{
     }
 }
 
+/// A nested sleep puts the whole entry on the engine's secondary stack.
+/// The CLI worker's 256 MiB stack must not mask its much smaller limit.
+#[test]
+fn wasmgc_jspi_depth_traps_before_and_after_nested_sleep() {
+    let jspi = Command::new("node")
+        .args(["-p", "!!(WebAssembly.promising && WebAssembly.Suspending)"])
+        .output()
+        .unwrap();
+    assert!(jspi.status.success(), "{jspi:?}");
+    if text(&jspi.stdout).trim() == "false" {
+        eprintln!("JSPI unavailable");
+        return;
+    }
+    for locals in [0, 20] {
+        // The values are used after the call to keep them live across it.
+        let lets: String = (0..locals)
+            .map(|i| format!("  let v{i} = n * {} + {i}\n", i + 3))
+            .collect();
+        let uses: String = (0..locals).map(|i| format!(" ^ v{i}")).collect();
+        for after in [false, true] {
+            // Both modules import wait_nested. Only a finite first call
+            // reaches the sleep before negative input exhausts the stack.
+            let (before, resumed) = if after { (256, -1) } else { (-1, 256) };
+            let dir = project(&format!(
+                r#"fn recurse(n: Int) -> Int {{
+{lets}  let r = if n == 0 {{ 1 }} else {{ 1 + recurse(n - 1) }}
+  r{uses}
+}}
+async fn main() -> Result[Unit, String] effects {{ Async, Clock, Console }} {{
+  let nap = async fn(ms: Int) -> Result[Unit, String] effects {{ Async, Clock }} {{
+    await Task.sleep(ms)?
+    Ok(())
+  }}
+  defer {{ println("cleanup") }}
+  println(recurse({before}))
+  await nap(1)?
+  println("resumed")
+  println(recurse({resumed}))
+  Ok(())
+}}
+"#
+            ));
+            let module = build(dir.path(), "wasm-gc");
+            let bytes = fs::read(&module).unwrap();
+            assert!(wasmparser::Parser::new(0).parse_all(&bytes).any(|part| {
+                let wasmparser::Payload::ImportSection(section) = part.unwrap() else {
+                    return false;
+                };
+                section.into_imports().any(|item| {
+                    let import = item.unwrap();
+                    import.module == "shiki:async" && import.name == "wait_nested"
+                })
+            }));
+            let out = execute(dir.path(), "wasm-gc", &module);
+            let expected = match (after, locals) {
+                (false, _) => "cleanup\n",
+                (true, 0) => "257\nresumed\ncleanup\n",
+                _ => "6401\nresumed\ncleanup\n",
+            };
+            assert_eq!(out.stdout, expected, "locals={locals}, after={after}");
+            assert!(
+                out.failure.as_deref().unwrap().contains("error[SHK-R005]"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn wasmgc_preserves_clock_effect_checks() {
     for (source, code) in [
