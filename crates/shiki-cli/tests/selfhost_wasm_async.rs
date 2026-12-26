@@ -379,3 +379,120 @@ fn wasm_generation_never_imports_async_legacy() {
     assert!(seen.contains("lower") && seen.contains("async_sm"));
     assert!(!seen.contains("async_legacy"), "{seen:?}");
 }
+
+#[test]
+fn wasmgc_clocks_suspend_without_replaying_user_code() {
+    let dir = project(include_str!("wasmgc/clock.shiki"));
+    let module = build(dir.path(), "wasm-gc");
+    let immediate = project(
+        "async fn value() -> Int effects { Async } { 42 }\nasync fn main() effects { Async, Console } { println(await value()) }\n",
+    );
+    let sync = project("fn main() effects { Console } { println(42) }\n");
+    let out = Command::new("node")
+        .arg(root().join("crates/shiki-cli/tests/wasmgc/clock.mjs"))
+        .arg(module)
+        .arg(build(immediate.path(), "wasm-gc"))
+        .arg(build(sync.path(), "wasm-gc"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let run = |policy: &str| {
+        fs::write(dir.path().join("policy.json"), policy).unwrap();
+        stage2(
+            dir.path(),
+            &[
+                "run",
+                "main.shiki",
+                "--target",
+                "wasm-gc",
+                "--policy",
+                "policy.json",
+            ],
+        )
+    };
+    let allowed = run(r#"{"clock":true}"#);
+    assert!(allowed.status.success(), "{allowed:?}");
+    assert_eq!(allowed.stdout, b"start\n328351\n");
+    for policy in ["{}", r#"{"clock":false}"#] {
+        let denied = run(policy);
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "{denied:?}"
+        );
+        assert!(
+            text(&denied.stderr).contains("permission denied: Clock.now_millis"),
+            "{denied:?}"
+        );
+    }
+    for policy in [r#"{"clock":"yes"}"#, r#"{"async":true}"#, "[true]"] {
+        let invalid = run(policy);
+        assert!(
+            !invalid.status.success() && invalid.stdout.is_empty(),
+            "{invalid:?}"
+        );
+        assert!(text(&invalid.stderr).contains("SHK-I005"), "{invalid:?}");
+    }
+}
+
+#[test]
+fn wasmgc_clock_errors_and_traps_after_a_timer() {
+    for (expr, code) in [
+        ("Err(\"after timer\")", "SHK-R011"),
+        ("Ok(1 / 0)", "SHK-R002"),
+        ("Ok(recurse(1))", "SHK-R005"),
+    ] {
+        let dir = project(&format!(
+            r#"fn recurse(n: Int) -> Int {{ recurse(n + 1) }}
+async fn child() -> Result[Int, String] effects {{ Async, Clock, Console }} {{
+  defer {{ println("cleanup") }}
+  await Task.sleep(1)?
+  {expr}
+}}
+async fn main() -> Result[Unit, String] effects {{ Async, Clock, Console }} {{
+  println(await child()?)
+  Ok(())
+}}
+"#
+        ));
+        let target = "wasm-gc";
+        let out = execute(dir.path(), target, &build(dir.path(), target));
+        assert_eq!(out.stdout, "cleanup\n");
+        assert!(out.failure.as_deref().unwrap().contains(code), "{out:?}");
+    }
+}
+
+#[test]
+fn wasmgc_preserves_clock_effect_checks() {
+    for (source, code) in [
+        (
+            "async fn main() effects { Async } { let _ = await Clock.monotonic_nanos() }",
+            "SHK-E001",
+        ),
+        (
+            "fn main() effects { Clock } { let _ = Clock.now_millis() }",
+            "SHK-E002",
+        ),
+    ] {
+        let dir = project(source);
+        // Standalone diagnostics. The packaged frontend can ask the seed
+        // to recheck SHK-E002 before reporting it.
+        let out = Command::new(compiler())
+            .current_dir(dir.path())
+            .env_remove("SHIKI_STAGE2_HANDOFF")
+            .args([
+                "build",
+                "main.shiki",
+                "--target",
+                "wasm-gc",
+                "-o",
+                "bad.wasm",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success() && text(&out.stderr).contains(code),
+            "{out:?}"
+        );
+        assert!(!dir.path().join("bad.wasm").exists());
+    }
+}

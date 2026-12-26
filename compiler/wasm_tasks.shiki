@@ -95,6 +95,8 @@ const BATCH: Int = 3
 const GUARD: Int = 4
 // `lower.HOSTED`: the child is one operation of the host.
 const HOSTED: Int = 5
+// The synthetic entry of lower.driver, the only re-entrant group (ADR 0432).
+const DRIVER: Int = 6
 
 // The nanoseconds of a unit of `NOW`, and the most units of one wait.
 pub const MILLISECOND: Int = 1000000
@@ -199,6 +201,8 @@ pub struct Host {
   pub wasi: Bool,
   // The host operations that can wait, for a module that performs one.
   pub io: Option[Io],
+  // WasmGC timer import, or -1 for a purely logical clock.
+  pub timer: Int,
   // Whether the module performs an operation of `Channel` or `std.sync`.
   pub sync: Bool,
   pub frame: Int,
@@ -471,6 +475,8 @@ pub fn functions(h: Host) -> Array[Function] {
   let grown = flat([field(h, d, COUNT), i32c(2), I32_MUL, i32c(4), I32_ADD, array_new_default(kids(h)), lset(5)])
   out = out.push(define([Val.AnyStruct, Val.AnyStruct, Val.Ref(true, step(h))], [], [(2, some), (1, Val.Ref(true, kids(h)))], [
     me, lset(3),
+    // Resuming the driver keeps its original child and saved poll frame.
+    if h.timer < 0 { [] } else { when(equal(field(h, d, STATUS), BLOCKED), RETURN) },
     when(field(h, d, SETTLED), on(h, "clear", d)),
     when(empty(field(h, d, KIDS)), flat([grown, set(h, d, KIDS, raw_get(5))])),
     when(flat([field(h, d, COUNT), field(h, d, KIDS), ARRAY_LEN, I32_EQ]), flat([
@@ -738,9 +744,23 @@ pub fn functions(h: Host) -> Array[Function] {
       io("io_tick", []), call(index(h, "fire")), when(empty(global(h, QUEUE)), run(h, "io_wait", [limit]).concat(io("io_tick", []))), RETURN,
     ]))
   }
+  // Return to JS only between polls of the synthetic driver. The queued
+  // tasks, faults and timers stay in Wasm. A timeout with no sleeper can
+  // still jump straight to its deadline, even at the end of logical time.
+  let pause = if h.timer < 0 { [] } else {
+    when(flat([equal(field(h, me, KIND), DRIVER), empty(field(h, me, PARENT)), I32_AND]), flat([
+      timer, lset(0),
+      while_(zero(empty(a)), flat([
+        when(flat([field(h, a, UNTIL), i64c(0), I64_LT_S, I32_EQZ]), flat([
+          left, assign(h, NOW, field(h, timer, AT)), call(h.timer), UNREACHABLE,
+        ])),
+        field(h, a, LATER), lset(0),
+      ])),
+    ]))
+  }
   out = out.push(define([], [], [(1, some)], [
     hosted,
-    when(zero(empty(timer)), flat([assign(h, NOW, field(h, timer, AT)), call(index(h, "fire")), RETURN])),
+    when(zero(empty(timer)), flat([pause, assign(h, NOW, field(h, timer, AT)), call(index(h, "fire")), RETURN])),
     // Without a timer no waiting task can continue: a deadlock.
     me, lset(0),
     while_(zero(empty(field(h, a, PARENT))), field(h, a, PARENT).concat(lset(0))),
@@ -804,8 +824,10 @@ pub fn functions(h: Host) -> Array[Function] {
     me, lset(2), field(h, c, CANCELLED), a, i64c(HOSTED), [0x51], I32_AND, lset(3),
     when(field(h, c, SETTLED), on(h, "clear", c)),
     when(zero(size(h, c)), i64c(0).concat(RETURN)),
+    if h.timer < 0 { [] } else { flat([equal(field(h, c, STATUS), BLOCKED), I32_EQZ, IF]) },
     configure, mark(h, c, STATUS, BLOCKED),
     choose(stops, on(h, "stop", c), on(h, "start", c)),
+    if h.timer < 0 { [] } else { END },
     while_(zero(ended(c)), call(index(h, "turn"))),
     mark(h, c, STATUS, RUNNING),
     on(h, "outcome", c), lset(0),

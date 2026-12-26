@@ -1,0 +1,30 @@
+// A synchronous kernel between awaited reads. Only the initiating task
+// prints the result, even when the nested call suspends twice.
+fn checksum(n: Int) -> Int {
+  let mut total = 0
+  for i in 0..<n { total += i * i }
+  total
+}
+
+async fn timed(n: Int) -> Result[Int, String] effects { Async, Clock } {
+  let before = await Clock.monotonic_nanos()?
+  let sum = checksum(n)
+  await Task.sleep(3)?
+  await Task.sleep(2)?
+  let after = await Clock.monotonic_nanos()?
+  assert after - before >= 5000000
+  assert await Clock.monotonic_nanos()? >= after
+  Ok(sum)
+}
+
+async fn outer() -> Result[Int, String] effects { Async, Clock } {
+  let value = await timed(100)?
+  Ok(value + 1)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  assert await Clock.now_millis()? > 0
+  println("start")
+  println(await outer()?)
+  Ok(())
+}

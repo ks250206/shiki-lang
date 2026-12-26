@@ -1345,6 +1345,24 @@ fn async_trace(src: &str, expected: &str) {
 }
 
 #[test]
+fn immediate_async_entry_requires_permission_even_without_host_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    let wasm = dir.path().join("main.wasm");
+    fs::write(&path, "async fn main() effects { Async } { () }").unwrap();
+    let out = invoke(&path, "build", "wasm-gc", &["-o", wasm.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let bytes = fs::read(wasm).unwrap();
+    let markers = wasmparser::Parser::new(0)
+        .parse_all(&bytes)
+        .filter(|part| matches!(part, Ok(wasmparser::Payload::CustomSection(s)) if s.name() == "shiki.async"))
+        .count();
+    assert_eq!(markers, 1);
+    let out = invoke(&path, "run", "wasm-gc", &["--policy", ""]);
+    assert!(!out.status.success(), "{out:?}");
+}
+
+#[test]
 fn async_join_direct_handoff_and_close() {
     async_trace(
         include_str!("../../../examples/concurrency.shiki"),
