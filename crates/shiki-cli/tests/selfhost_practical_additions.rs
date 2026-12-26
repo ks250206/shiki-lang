@@ -136,6 +136,21 @@ fn text(out: Output) -> String {
 }
 
 #[test]
+fn named_key_edits_and_lookups_use_the_same_order() {
+    // The order of names differs from the declaration order. Build through
+    // map_put, then exercise the checked insert and both remove wrappers.
+    Cli::new().agree(
+        "@derive(Eq, Hash)\nenum Key { Z, A }\n",
+        r#"  let old = Map.from([(Z, 1), (A, 2)])
+  let edited = old.insert(A, 3).remove(Z).insert(Z, 4)
+  println((old, edited, edited.get(A)))
+  let keys = Set.from([Z, A]).remove(Z).insert(Z)
+  println((keys, keys.contains(A), keys.intersection(Set.from([A]))))"#,
+        "(Map{A: 2, Z: 1}, Map{A: 3, Z: 4}, Some(3))\n(Set{A, Z}, true, Set{A})\n",
+    );
+}
+
+#[test]
 fn maps_and_groups() {
     let cli = Cli::new();
     cli.agree(

@@ -1228,6 +1228,23 @@ fn is_map(p: &Program<Function>, ty: &IrTy) -> bool {
         "<prelude>::WgMap" | "std::wasmgc_prelude::WgMap"))
 }
 
+// Stage 2 selects tree_*_named for keys whose canonical order differs
+// from the native table's order (including unsigned keys). Only replace
+// a wrapper when its actual specialization calls the ordinary primitive.
+fn prelude_call<'a>(p: &'a Program<Function>, f: &Function, name: &str) -> Option<&'a Function> {
+    f.blocks.iter().flat_map(|b| &b.instructions).find_map(|i| {
+        let Op::Call {
+            target: Callee::Direct(id),
+            ..
+        } = &i.op
+        else {
+            return None;
+        };
+        let target = &p.functions[id.0];
+        (target.prelude_item()?.1 == name).then_some(target)
+    })
+}
+
 fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Option<i64> {
     let sig = &callee.signature;
     let (_, name) = callee.prelude_item()?;
@@ -1242,18 +1259,21 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
         Repr::BoxedAdt => Some(6),
         _ => None,
     };
+    let primitive = |f: &Function, op| prelude_call(p, f, op).is_some();
     if is_map(p, root) {
         return Some(match (name, args.len()) {
-            ("map_get", 2) => get()? + THROUGH_MAP,
-            ("map_put", 3) if *root == sig.result => 5,
+            ("map_get", 2) if primitive(callee, "tree_get") => get()? + THROUGH_MAP,
+            ("map_put", 3) if *root == sig.result && primitive(callee, "tree_put") => 5,
             ("map_insert", 3)
                 if matches!(&sig.result, IrTy::Adt(id, args)
                 if matches!(p.adts[id.0].item.name.as_str(), "<prelude>::WgOr" | "std::wasmgc_prelude::WgOr")
                     && matches!(args.as_slice(), [ty] if ty == root)) =>
             {
+                let put = prelude_call(p, callee, "map_put")?;
+                prelude_call(p, put, "tree_put")?;
                 7
             }
-            ("map_remove", 2) if *root == sig.result => 8,
+            ("map_remove", 2) if *root == sig.result && primitive(callee, "tree_remove") => 8,
             _ => return None,
         });
     }
@@ -1263,8 +1283,8 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
         && args.len() == 2
     {
         return match name {
-            "set_insert" => Some(9),
-            "set_remove" => Some(8),
+            "set_insert" if primitive(callee, "tree_put") => Some(9),
+            "set_remove" if primitive(callee, "tree_remove") => Some(8),
             _ => None,
         };
     }
