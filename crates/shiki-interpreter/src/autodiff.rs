@@ -215,7 +215,11 @@ pub(super) fn function(op: &str, v: &V) -> V {
         _ => unreachable!("checked F64 method"),
     };
     let V::Tracked(_, index) = v else {
-        return float(y);
+        return float(if op == "sqrt" && y.is_nan() {
+            f64::from_bits(0x7ff8_0000_0000_0000)
+        } else {
+            y
+        });
     };
     let partial = match op {
         "sin" => crate::fmath::cos(x),

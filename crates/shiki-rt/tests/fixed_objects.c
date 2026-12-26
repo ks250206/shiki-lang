@@ -418,6 +418,16 @@ static void bulk_sequences(void) {
   Slot *r = f->slots;
   U ids[] = {0, 1};
   Site *s = site(2, 2, ids, NULL, NULL, 0);
+  // Exact f32 values must not opt an ordinary F64 array into compression.
+  for (int single = 0; single <= 1; ++single) {
+    Counts before = c;
+    r[0] = r[1] = (Slot){.kind = single ? FLOAT32 : FLOAT64, .word = fmBits(0.5)};
+    assert(!run(&ctx, f, s, ARRAY));
+    assert(r[2].owner->descriptor == (single ? f32_lanes : wide_lanes));
+    assert(DELTA(c, payload_bytes) == 2 * (single ? sizeof(float) : sizeof(double)));
+    assert(real_at(r[2], 1).word == r[1].word);
+    release(f, &r[2]);
+  }
   Header *h = simd_packed(f, 1, sizeof(float), narrow_lanes);
   write_real(h, 0, fmBits(-0.0));
   r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 1};

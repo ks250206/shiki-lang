@@ -861,6 +861,16 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     token = (const U *)data;
     data += sizeof(U);
   }
+  // ADR 0420. A zero-argument Site ends at byte 28. A token or padding
+  // completes the aligned prefix. No absolute relocations in the JIT pool.
+  if (op == 261 || op == 262) {
+    Header *literal = (Header *)(void *)(s->ids + 1);
+    assert(!s->n && immortal(literal) && literal->strong == SIZE_MAX);
+    if (token) release(f, &r[*token]);
+    *out = (Slot){.kind = op == 261 ? TEXT : VARIANT, .owner = literal,
+                  .word = literal->tag, .ptr = literal + 1, .u.len = literal->text_len};
+    return 0;
+  }
   // Field reads and indexing arrays of records need no other operands.
   if (op == 11) {
     Slot *source = &r[s->ids[0]];
@@ -914,6 +924,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         op == 29 || op == 65 || op == 73 || op == 75 || op == 78 ? BOOLEAN : FLOAT64;
     out->word = rt_number(f->counts, op, x, y, s->imm, a.ptr, a.u.len);
 #ifndef SHIKI_COMPILER_NUMBERS
+    // The fallback materializes a Slot immediately. Preserve the original
+    // sqrt result on tape, including its sign and payload.
+    if (op == 83 && !a.inner) out->word = (int64_t)fmBits(canonical_nan(ad_float(*out)));
     if (f->chunk->tape) return ad_record(ctx, f, s, op, a, b, out);
 #endif
     return 0;
@@ -1288,12 +1301,10 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       return 0;
     }
     if (homogeneous && is_real(a) && !f->chunk->tape) {
-      int narrow = 1;
-      for (size_t i = 0; i < n; ++i)
-        if (!fits_narrow(r[s->ids[i]].word)) { narrow = 0; break; }
+      int narrow = a.kind == FLOAT32;
       h = allocate(f, n, narrow ? sizeof(float) : sizeof(double));
       if (!h) goto oom;
-      h->descriptor = a.kind == FLOAT32 ? f32_lanes : narrow ? narrow_lanes : wide_lanes;
+      h->descriptor = narrow ? f32_lanes : wide_lanes;
       h->depth = 1;
       for (size_t i = 0; i < n; ++i) write_real(h, i, r[s->ids[i]].word);
       *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
@@ -1419,9 +1430,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
                   (h->descriptor == f32_lanes) == (item.kind == FLOAT32))))) {
       ComplexPair value = {0};
       if (pair) value = *(const ComplexPair *)item.ptr;
-      int narrow = real && (!a.u.len || single_lanes(h)) && fits_narrow(item.word);
+      int narrow = item.kind == FLOAT32;
       const char *desc = integer ? integer : pair ? complex_lanes :
-          item.kind == FLOAT32 ? f32_lanes : narrow ? narrow_lanes : wide_lanes;
+          narrow ? f32_lanes : wide_lanes;
       size_t width = integer ? integer_width(item.kind) : pair ? sizeof(ComplexPair) :
           narrow ? sizeof(float) : sizeof(double);
       if (s->imm && !a.borrowed && h->descriptor == desc && h->layout == PAYLOAD_SEPARATE &&

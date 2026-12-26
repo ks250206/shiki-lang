@@ -133,6 +133,58 @@ fn execute(dir: &Path, file: &str, target: &str) -> Seen {
     seen(&Command::new(&exe).current_dir(dir).output().unwrap())
 }
 
+/// Raw signaling bits survive a round trip. Arithmetic is deterministic
+/// even when the consumer is a generated JSON codec (ADR 0420).
+#[test]
+fn arithmetic_nan_bits_and_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let file = "nan.shiki";
+    fs::write(
+        dir.join(file),
+        r#"fn main() effects { Console } {
+  let raw = F64.from_bits(9218868437227405313)
+  let calc = ((raw + 1.0) * raw - raw).sqrt() / raw
+  println(raw.to_bits())
+  println((raw + 1.0).to_bits())
+  println(calc.to_bits())
+  println((-1.0).sqrt().to_bits())
+  println(calc.to_string())
+  println(Json.encode([calc]))
+}
+"#,
+    )
+    .unwrap();
+    let expected = reference(dir, file, 0);
+    assert_eq!(expected.1.matches("9221120237041090560\n").count(), 3);
+    assert!(expected.1.contains("expected finite number or boolean"));
+    // The CLI's JIT frontend leaves Json.encode as an unsupported dynamic
+    // intrinsic. Run the same statically expanded codec as the native object.
+    let request = shiki(
+        compiler(),
+        dir,
+        &["build", file, "--target", "native", "--emit", "core-json"],
+    );
+    assert!(request.status.success(), "{request:?}");
+    let mut input: serde_json::Value = serde_json::from_slice(&request.stdout).unwrap();
+    let mut core = serde_json::from_value(input["core"].take()).unwrap();
+    let verified =
+        shiki_interpreter::ir::opt::verify_native(&mut core, &Default::default()).unwrap();
+    let jit = shiki_interpreter::native_codegen::jit::compile_verified(&verified).unwrap();
+    let main = jit
+        .function("main")
+        .or_else(|| jit.function("@::main"))
+        .unwrap();
+    let mut out = vec![];
+    jit.call_uncounted(main, None, Some(&mut out)).unwrap();
+    assert_eq!(out, expected.1.as_bytes());
+    for target in ["native", "wasm", "wasm-gc"] {
+        if !target.starts_with("wasm") || runs(target) {
+            assert_eq!(execute(dir, file, target), expected, "{target}");
+        }
+    }
+}
+
 /// Each target must behave as the interpreter does, diagnostics included. The
 /// edits replace what the target lacks outside the codecs.
 fn compare(name: &str, target: &str, code: i32, edits: &[(&str, &str)]) {

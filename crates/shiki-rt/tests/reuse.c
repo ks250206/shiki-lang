@@ -362,6 +362,7 @@ static void contended(void) {
     }
     release(f, &f->slots[2]);
 #ifdef THREADED
+    start_workers();
     for (int i = 0; i < THREADS; ++i)
       CHECK(!pthread_create(&jobs[i].id, NULL, drop_and_rebuild, &jobs[i]));
     for (int i = 0; i < THREADS; ++i) pthread_join(jobs[i].id, NULL);

@@ -3362,7 +3362,8 @@ impl Lower<'_> {
                     && !self.checked.globals.identities.contains_key(&n.span) =>
             {
                 let f = match n.text.as_str() {
-                    "sqrt" | "abs" | "floor" | "ceil" | "round" | "trunc" | "signum" => {
+                    "sqrt" => "(|x:f64| {let r=x.sqrt();if r.is_nan(){f64::from_bits(0x7ff8_0000_0000_0000)}else{r}})".into(),
+                    "abs" | "floor" | "ceil" | "round" | "trunc" | "signum" => {
                         format!("f64::{}", n.text)
                     }
                     "exp" | "sin" | "cos" | "tanh" | "cbrt" | "exp2" => {

@@ -220,6 +220,7 @@ static int worker_open(Context *ctx, Frame *parent, Counts *counts, Worker *w, S
 }
 
 static int worker_start(Worker *w) {
+    start_workers();
 #ifdef _WIN32
     w->thread = (HANDLE)_beginthreadex(NULL, 16 << 20, array_thread, w,
                                        STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);

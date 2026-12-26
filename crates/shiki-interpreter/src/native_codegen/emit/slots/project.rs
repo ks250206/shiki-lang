@@ -88,7 +88,7 @@ impl Route {
             Op::Variant(_, args) => {
                 let repr = plan.values[&d];
                 let built = match args.as_slice() {
-                    // A boxed enum allocates a header even without a payload.
+                    // Boxed empty variants use static Headers in the Site pool.
                     [] => repr == Repr::EnumTag || repr.is_unboxed_option_or_result(),
                     [x] => {
                         repr.is_unboxed_option_or_result()

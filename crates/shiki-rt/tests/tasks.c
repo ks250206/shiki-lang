@@ -475,6 +475,7 @@ static void sharing(void) {
     assert(host_bytes(f, &text, TEXT, "xyz", 3));
     cell = record(f, "$Cell", text);
     pthread_t threads[SHARERS];
+    start_workers();
     for (int i = 0; i < SHARERS; ++i) assert(!pthread_create(&threads[i], NULL, share, &part[i]));
     for (int i = 0; i < SHARERS; ++i) {
         assert(!pthread_join(threads[i], NULL));

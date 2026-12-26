@@ -64,7 +64,8 @@ enum {
 enum {
   PAYLOAD_SEPARATE = 0, // `fields` is its own heap block: freed, may be realloc'd
   PAYLOAD_INLINE = 1,   // `fields` lies inside the header's block: never freed alone
-  PAYLOAD_TABLE = 2     // hash_tree Table: inline trie link plus a shared Order
+  PAYLOAD_TABLE = 2,    // hash_tree Table: inline trie link plus a shared Order
+  PAYLOAD_IMMORTAL = 3  // read-only Header followed by literal bytes (ADR 0420)
 };
 struct Header {
   size_t strong;
@@ -296,18 +297,38 @@ typedef struct {
   U dst, n;
   U ids[];
 } Site;
+typedef char check_literal_site[offsetof(Site, ids) == 28 && offsetof(Header, tag) == 8 &&
+                                offsetof(Header, text_len) == 32 ? 1 : -1];
 
 // Parallel programs share immutable payloads only. Every worker owns its
 // slots and pins shared headers. An in-place update still requires the
 // unique owner, including when a callback returns an input or a capture.
-#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
-#define inc_ref(h) _InterlockedIncrement64((volatile __int64 *)&(h)->strong)
-#define dec_ref(h) _InterlockedDecrement64((volatile __int64 *)&(h)->strong)
-#define unique(h) (_InterlockedCompareExchange64((volatile __int64 *)&(h)->strong, 0, 0) == 1)
-#elif defined(SHIKI_PARALLEL)
-#define inc_ref(h) __atomic_add_fetch(&(h)->strong, 1, __ATOMIC_RELAXED)
-#define dec_ref(h) __atomic_sub_fetch(&(h)->strong, 1, __ATOMIC_ACQ_REL)
-#define unique(h) (__atomic_load_n(&(h)->strong, __ATOMIC_ACQUIRE) == 1)
+// A static owner has strong == SIZE_MAX. Test its immutable layout, never
+// race a mutable count or issue even a compare-exchange against read-only data.
+static int immortal(const Header *h) { return h->layout == PAYLOAD_IMMORTAL; }
+
+#ifdef SHIKI_PARALLEL
+// Also imported by CLIF. Only the initial thread can see zero: publish the
+// transition before creating *any* worker, even on a failed launch. Threads
+// created by embedders must follow the same rule before sharing Slots.
+U shiki_rt_workers_started;
+#ifdef _MSC_VER
+#define workers_started() _InterlockedCompareExchange((volatile long *)&shiki_rt_workers_started, 0, 0)
+#define publish_workers() _InterlockedExchange((volatile long *)&shiki_rt_workers_started, 1)
+#define atomic_inc(h) _InterlockedIncrement64((volatile __int64 *)&(h)->strong)
+#define atomic_dec(h) _InterlockedDecrement64((volatile __int64 *)&(h)->strong)
+#define atomic_unique(h) (_InterlockedCompareExchange64((volatile __int64 *)&(h)->strong, 0, 0) == 1)
+#else
+#define workers_started() __atomic_load_n(&shiki_rt_workers_started, __ATOMIC_ACQUIRE)
+#define publish_workers() __atomic_store_n(&shiki_rt_workers_started, 1, __ATOMIC_SEQ_CST)
+#define atomic_inc(h) __atomic_add_fetch(&(h)->strong, 1, __ATOMIC_RELAXED)
+#define atomic_dec(h) __atomic_sub_fetch(&(h)->strong, 1, __ATOMIC_ACQ_REL)
+#define atomic_unique(h) (__atomic_load_n(&(h)->strong, __ATOMIC_ACQUIRE) == 1)
+#endif
+#define start_workers() do { if (!workers_started()) publish_workers(); } while (0)
+#define inc_ref(h) (workers_started() ? atomic_inc(h) : ++(h)->strong)
+#define dec_ref(h) (workers_started() ? atomic_dec(h) : --(h)->strong)
+#define unique(h) (!immortal(h) && (workers_started() ? atomic_unique(h) : (h)->strong == 1))
 #else
 #define inc_ref(h) (++(h)->strong)
 #define dec_ref(h) (--(h)->strong)
@@ -329,7 +350,7 @@ static Slot take(Slot *src) {
 }
 static Slot retain(Frame *f, Slot v) {
   v.borrowed = 0;
-  if (v.owner) {
+  if (v.owner && !immortal(v.owner)) {
     inc_ref(v.owner);
     if (f->counts)
       ++f->counts->retain_count;
@@ -344,6 +365,7 @@ static void drop_index(Header *h) {
   }
 }
 static Header *queue_child(Frame *f, Header *next, Header *child) {
+  if (child && immortal(child)) return next;
   if (child && f->counts) ++f->counts->release_count;
   if (child && !dec_ref(child)) {
     drop_index(child);
@@ -355,6 +377,7 @@ static Header *queue_child(Frame *f, Header *next, Header *child) {
 static Header *release_flat(Frame *f, Table *t, Header *next);
 static void release(Frame *f, Slot *v) {
   Header *h = v->borrowed ? NULL : v->owner;
+  if (h && immortal(h)) h = NULL;
   if (h && f->counts) {
     ++f->counts->release_count;
     if (v->kind == SPENT) ++f->counts->reuse_abandoned_count;
@@ -609,9 +632,8 @@ typedef struct { Header h; ComplexPair pair; } PairObject;
 static Header *allocate_pair(Frame *f) {
   return allocate_inline(f, offsetof(PairObject, pair), 1, sizeof(ComplexPair), 0);
 }
-// Core promotes binary32 scalars to binary64. Use four-byte storage
-// whenever the narrowing and widening round trip preserves every bit.
-// A later F64 update may widen the entire allocation exactly once.
+// Only explicitly binary32 tensors promote their lanes to F64 on read.
+// Array[F32] keeps its own kind. Ordinary Array[F64] always uses wide_lanes.
 static const char narrow_lanes[] = "@compressed_f64";
 static const char f32_lanes[] = "@f32";
 static int is_real(Slot v) { return v.kind == FLOAT64 || v.kind == FLOAT32; }
@@ -622,14 +644,6 @@ static const char wide_lanes[] = "@f64";
 static int real_storage(Slot v) {
   return (v.kind == ARRAY || v.kind == TENSOR) && v.owner &&
          (single_lanes(v.owner) || v.owner->descriptor == wide_lanes);
-}
-static int fits_narrow(int64_t bits) {
-  double x, y;
-  memcpy(&x, &bits, sizeof(x));
-  if (x > 3.4028234663852886e38 || x < -3.4028234663852886e38)
-    return (uint64_t)bits << 1 == UINT64_C(0xffe0000000000000);
-  y = (double)(float)x;
-  return !memcmp(&x, &y, sizeof(x));
 }
 static size_t lane_width(Slot v) {
   return v.owner->stride;

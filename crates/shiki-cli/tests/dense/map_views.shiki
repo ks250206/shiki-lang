@@ -45,6 +45,12 @@ fn main() effects { Console } {
     let k = s.substring(i % 2, i % 2 + 1).unwrap()
     counts = counts.insert(k, counts.get(k).unwrap_or(0) + 1)
   }
+  let mut names: Set[String] = Set.new()
+  names = names.insert("式").insert("")
+  let part = "A式B".substring(1, 2).unwrap()
+  assert names.contains(part) && names.contains("".substring(0, 0).unwrap())
+  assert counts.get("式").unwrap() == 128
+  assert part + "!" == "式!" && names.contains("式")
   println(counts)
   println(s.substring(0, 0))
   println(s.substring(1, 2))

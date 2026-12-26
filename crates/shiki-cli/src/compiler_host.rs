@@ -7,6 +7,7 @@ pub mod native;
 pub mod route;
 mod test_process;
 pub(crate) mod test_runner;
+mod wasm_nan;
 use route::By;
 
 /// Tests break the result type of `main` with SHIKI_TEST_CORE_FAULT, to check
@@ -2211,7 +2212,7 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
             command.arg("--").args(argv);
         }
         "wasm-gc" | "wasm" | "wasip2" => {
-            let bytes = decode_hex(data)?;
+            let bytes = wasm_nan::normalize(decode_hex(data)?)?;
             let ((args, env), network) =
                 wasi_policy::snapshot(policy, *target == "wasip2").map_err(io::Error::other)?;
             let services = wasip2::Services::inspect(&bytes)?;

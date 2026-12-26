@@ -553,7 +553,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 let b = &mut self.body.b;
                 (b.use_var(p.tag), p.payload.map(|x| b.use_var(x)))
             } else {
-                (self.read(v), None)
+                (self.edge_value(d.id, v), None)
             };
             copies.push((d.id, value));
         }

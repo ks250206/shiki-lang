@@ -1108,7 +1108,7 @@ pub fn parallel_execution(scheduler: bool, tasks: bool, network: bool) -> bool {
 }
 
 struct Runtime {
-    parallel: bool,
+    worker_flag: Option<cranelift_module::DataId>,
     adapters: ad::Adapters,
     /// The convention of each frameless function, for both sides (#610).
     direct: Vec<Option<emit::slots::DirectCall>>,
@@ -1230,7 +1230,11 @@ fn generate_internal<M: Module>(
         PointerWidth::Bits32
     };
     let mut rt = Runtime {
-        parallel,
+        worker_flag: if parallel {
+            Some(m.declare_data("shiki_rt_workers_started", Linkage::Import, true, false)?)
+        } else {
+            None
+        },
         adapters,
         direct: vec![],
         exclusions: vec![],

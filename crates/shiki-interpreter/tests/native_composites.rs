@@ -47,7 +47,7 @@ fn deep_release_is_iterative() {
             None,
             Some("SHK-R005")
         ),
-        shiki_interpreter::VALUE_DEPTH_LIMIT
+        shiki_interpreter::VALUE_DEPTH_LIMIT - 1 // Nil has depth one and a static owner.
     );
 }
 

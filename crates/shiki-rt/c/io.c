@@ -360,7 +360,7 @@ static int show(Sink *file, Slot root) {
         break;
       case VARIANT:
       case RECORD:
-        c->name = v.owner->descriptor;
+        c->name = immortal(v.owner) ? (const char *)(v.owner + 1) : v.owner->descriptor;
         if (v.kind == RECORD && v.u.len == 1 &&
             (!strncmp(c->name, "quantity:", 9) || !strncmp(c->name, "@quantity:", 10) ||
              !strncmp(c->name, "quantity_f32:", 13) || !strncmp(c->name, "@quantity_f32:", 14))) {

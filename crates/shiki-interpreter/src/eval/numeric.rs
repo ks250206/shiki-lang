@@ -1202,7 +1202,15 @@ fn execute_ops_from(
             NeF64(d, x, y) => w[d] = u64::from(f(w[x]) != f(w[y])),
             NegF64(d, x) => w[d] = w[x] ^ (1u64 << 63),
             AbsF64(d, x) => w[d] = f(w[x]).abs().to_bits(),
-            SqrtF64(d, x) => w[d] = f(w[x]).sqrt().to_bits(),
+            SqrtF64(d, x) => {
+                let result = f(w[x]).sqrt();
+                w[d] = if result.is_nan() {
+                    f64::from_bits(0x7ff8_0000_0000_0000)
+                } else {
+                    result
+                }
+                .to_bits();
+            }
             SinF64(d, x) => w[d] = crate::fmath::sin(f(w[x])).to_bits(),
             CosF64(d, x) => w[d] = crate::fmath::cos(f(w[x])).to_bits(),
             ExpF64(d, x) => w[d] = crate::fmath::exp(f(w[x])).to_bits(),

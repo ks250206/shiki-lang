@@ -111,6 +111,7 @@ struct Slots<'a, 'b, M> {
     rc: bool,
     option_repr: bool,
     regs: BTreeMap<ValueId, scalar::Register>,
+    deferred: BTreeSet<ValueId>,
     /// Options kept in registers. Empty in a function with a Slot frame.
     pairs: BTreeMap<ValueId, direct::Pair>,
     /// Size of the area that all direct calls of this body share for their
@@ -979,6 +980,15 @@ impl<M: Module> Slots<'_, '_, M> {
             | Op::Compare(..) => unreachable!("inline scalar"),
             Op::Call { .. } => unreachable!(),
         };
+        // Only boxed, payload-less variants need an owner. The immediate
+        // and null-niche representations above keep their existing tags.
+        let op = if op == 3 || (op == 6 && args.is_empty() && matches!(i.op, Op::Variant(..))) {
+            let text = op == 3;
+            data = literal_header(text, imm, &data, step.consume.is_some());
+            if text { 261 } else { 262 }
+        } else {
+            op
+        };
         // Move flags precede descriptor bytes. Pad for the Dyn method table.
         // Use physical field order (record fields can be reordered).
         let op = if self.rc
@@ -1028,6 +1038,37 @@ impl<M: Module> Slots<'_, '_, M> {
         let site = self.site(i.result.span, dst, imm, &args, &data)?;
         Ok(self.operation(site, op))
     }
+}
+
+/// ADR 0420. The aligned read-only Site pool is owned by the object or
+/// JITModule. No relocations: literal bytes follow the 80-byte Header.
+/// A reuse token, if any, will occupy the four bytes of alignment padding.
+fn literal_header(text: bool, imm: i64, bytes: &[u8], token: bool) -> Vec<u8> {
+    let mut data = vec![0; if token { 0 } else { 4 }];
+    let tag = if text { 0 } else { imm as u32 };
+    let depth = u32::from(!text && !matches!(bytes, b"@tree" | b"@result"));
+    let layout = if cfg!(target_endian = "little") {
+        (3 << 24) | depth
+    } else {
+        (depth << 8) | 3
+    };
+    let len = if text { bytes.len() as u64 } else { 0 };
+    let prefix = if text {
+        bytes.iter().take_while(|b| b.is_ascii()).count() as u64
+    } else {
+        0
+    };
+    data.extend(u64::MAX.to_ne_bytes());
+    data.extend(tag.to_ne_bytes());
+    data.extend(layout.to_ne_bytes());
+    // len (children), capacity, text_len, descriptor, pending, fields,
+    // stride and ascii_prefix. Payload addresses are relative to the Header.
+    let stride = if text { 1 } else { 48 };
+    for word in [0, len, len, 0, 0, 0, stride, prefix] {
+        data.extend(word.to_ne_bytes());
+    }
+    data.extend(bytes);
+    data
 }
 
 /// The display name of a variant, or a marker for a representation which the
@@ -1482,6 +1523,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .then(|| direct::result_lanes(f, &body.rt.direct));
     let flow = (config.slot_sync && !frameless).then(|| flow::Flow::new(f, &map, &handlers));
     let mut s = Slots {
+        deferred: if tracking {
+            BTreeSet::new()
+        } else {
+            scalar::deferred(f)
+        },
         regs,
         pairs,
         shared_lanes,
@@ -2073,7 +2119,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let copies: Vec<_> = edge
                 .regs
                 .iter()
-                .map(|&(param, v)| (param, s.read(v)))
+                .map(|&(param, v)| (param, s.edge_value(param, v)))
                 .collect();
             // The clone never moves its one owner out of the header
             // Slot. Only scalar copies remain on its internal edges.

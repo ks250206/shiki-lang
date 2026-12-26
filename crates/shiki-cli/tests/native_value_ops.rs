@@ -179,3 +179,194 @@ fn agree(flags: &[&str]) {
         assert!(fewer < generic && *direct > 0, "{fewer} {generic} {direct}");
     }
 }
+
+/// The seed cannot lower the public U64 wrappers. Substitute their private
+/// Core primitives so all engines execute the very same bit observations.
+#[test]
+fn deferred_arithmetic_and_raw_nan_bits() {
+    use ir::core::{Callee, Op};
+    use ir::intrinsic::Intrinsic;
+    use shiki_interpreter::native_codegen::jit;
+
+    let src = r#"
+fn bits(x: F64) -> Int { 0 }
+fn raw(x: Int) -> F64 { 0.0 }
+fn order(x: F64, y: F64) -> Int { 0 }
+fn chain(x: F64) -> F64 { ((x + 1.0) * x - x).sqrt() / x }
+fn choose(x: F64, keep: Bool) -> F64 { if keep { x } else { x + 1.0 } }
+fn main() effects { Console } {
+  let canon = 9221120237041090560
+  for word in [9218868437227405313, 9221120237041090626, -2251799813685182] {
+    let x = raw(word)
+    let y = chain(x)
+    assert bits(x) == word && bits(choose(x, true)) == word
+    assert bits(choose(x, false)) == canon && bits(y) == canon
+    assert bits(x + x) == canon && bits(x - x) == canon
+    assert bits(x * x) == canon && bits(x / x) == canon && bits(x.sqrt()) == canon
+    assert bits(-(x + x)) == -2251799813685248
+    assert x != y && !(x == y) && !(x < y) && !(x <= y) && !(x > y) && !(x >= y)
+    assert order(x, y) == 0 && order(y, 1.0) == 1
+    let mut a = [x, y, x]
+    for i in 1..<a.len() { a[i] = a[i] + 1.0 }
+    assert bits(a[0]) == word && bits(a[1]) == canon && bits(a[2]) == canon
+    println(bits(x))
+    println(bits(y))
+    println(y)
+  }
+  assert bits((-1.0).sqrt()) == canon
+  assert bits(-0.0 / 1.0) == Int.MIN
+}
+"#;
+    let ast = shiki_syntax::parse(src).unwrap();
+    let mut core =
+        ir::lower_checked_to_core_with(&check(&ast).unwrap(), ir::Extensions::NATIVE).unwrap();
+    let names: Vec<_> = core
+        .functions
+        .iter()
+        .map(|f| f.signature.item.name.clone())
+        .collect();
+    for i in core
+        .functions
+        .iter_mut()
+        .flat_map(|f| &mut f.blocks)
+        .flat_map(|b| &mut b.instructions)
+    {
+        if let Op::Call {
+            target: Callee::Direct(id),
+            args,
+            ..
+        } = &i.op
+        {
+            let op = match names[id.0].as_str() {
+                "bits" => Intrinsic::F64Bits,
+                "raw" => Intrinsic::F64FromBits,
+                "order" => Intrinsic::ValueCmp,
+                _ => continue,
+            };
+            i.op = Op::Intrinsic(op, args.clone());
+        }
+    }
+    let verified = ir::verify(&core).unwrap();
+    let vm = ir::compile(&verified).unwrap();
+    let mut expected = String::new();
+    vm.call_with(vm.function("main").unwrap(), &[], &mut |_, text| {
+        expected.push_str(text);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(expected.matches("9221120237041090560\nNaN\n").count(), 3);
+    let compiled = jit::compile_verified(&verified).unwrap();
+    let mut out = vec![];
+    compiled
+        .call_uncounted(compiled.function("main").unwrap(), None, Some(&mut out))
+        .unwrap();
+    drop(compiled);
+    assert_eq!(out, expected.as_bytes());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("nan");
+    let sources = vec![("main.shiki", src); core.source_file_count];
+    let input = serde_json::json!({ "abi": 3, "sources": sources, "core": core }).to_string();
+    emit(&dir, &input, "");
+    ok(Command::new("cc").current_dir(&dir).args([
+        "-std=c99",
+        "-O2",
+        "program.o",
+        "runtime.c",
+        "-lm",
+        "-o",
+        "app",
+    ]));
+    assert_eq!(ok(&mut Command::new(dir.join("app"))).stdout, out);
+    let wasm = shiki_interpreter::wasmgc::emit(&verified).unwrap();
+    if Command::new("node")
+        .args([
+            "-e",
+            "process.exit(Number(process.versions.node.split('.')[0]) >= 22 ? 0 : 1)",
+        ])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        fs::write(dir.join("nan.wasm"), wasm).unwrap();
+        let host = r#"
+const bytes = require('fs').readFileSync('nan.wasm');
+const host = {frame:()=>0, print:()=>{}, trap:()=>{throw Error('trap')},
+              math:()=>{throw Error('math')}, take:()=>{throw Error('take')}};
+const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {'shiki:host':host});
+instance.exports.main();"#;
+        ok(Command::new("node").current_dir(&dir).args(["-e", host]));
+    }
+}
+
+#[test]
+#[ignore = "requires ThreadSanitizer, AddressSanitizer and UBSan"]
+fn static_and_dynamic_owners_across_worker_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("workers.shiki"),
+        r#"enum Tree { Leaf, Node(Int) }
+fn main() effects { Console } {
+  let mut src: Array[Int] = []
+  for i in 0..<4096 { src = src.push(i) }
+  let before = "before" + src.len().to_string()
+  let text = "shared"
+  let leaf = Leaf
+  let a = src.par_map(fn(i) { if i % 2 == 0 { text } else { before } })
+  let after = "after" + src.len().to_string()
+  let b = src.par_map(fn(i) { if i % 2 == 0 { leaf } else { Tree.Leaf } })
+  let c = src.par_map(fn(i) { if i % 2 == 0 { before } else { after } })
+  println((a[0], a[1], b[2], b[3], c[4], c[5]))
+}
+"#,
+    )
+    .unwrap();
+    ok(Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .current_dir(dir)
+        .env("SHIKI_FRONTEND", "stage0")
+        .args([
+            "build",
+            "workers.shiki",
+            "--target",
+            "native",
+            "-o",
+            "program.o",
+        ]));
+    fs::write(dir.join("runtime.c"), shiki_rt::c_runtime_source()).unwrap();
+    for flags in ["-fsanitize=thread", "-fsanitize=address,undefined"] {
+        ok(Command::new("cc").current_dir(dir).args([
+            "-std=c99",
+            "-O1",
+            "-g",
+            "-DSHIKI_EXPECTED_ABI=3",
+            "-DSHIKI_PARALLEL",
+            flags,
+            "-fno-sanitize-recover=all",
+            "program.o",
+            "runtime.c",
+            "-pthread",
+            "-lm",
+            "-o",
+            "workers",
+        ]));
+        let result = ok(Command::new(dir.join("workers"))
+            .env("SHIKI_DATA_THREADS", "2")
+            .env("SHIKI_DATA_GRAIN_NS", "0")
+            .env("TSAN_OPTIONS", "halt_on_error=1")
+            .env("SHIKI_NATIVE_COUNTS", "1"));
+        assert_eq!(
+            result.stdout,
+            br#"("shared", "before4096", Leaf, Leaf, "before4096", "after4096")
+"#
+        );
+        let trace = String::from_utf8(result.stderr).unwrap();
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+            assert_eq!(trace.matches("parallel_workers=2").count(), 3, "{trace}");
+        }
+        let counts = trace
+            .lines()
+            .find_map(|l| l.strip_prefix("alloc_count="))
+            .unwrap();
+        let (alloc, free) = counts.split_once(" free_count=").unwrap();
+        assert_eq!(alloc, free);
+    }
+}
