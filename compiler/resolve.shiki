@@ -1528,7 +1528,7 @@ fn definition_scope(md: Module, home: Module) -> (Map[String, String], derive.Sc
     // overrides them with its own declarations and imports.
     for name in md.types.keys().chain(md.values.keys()).chain(md.selected.keys()) {
       if PRELUDE_TYPES.contains(name) { continue }
-      let identity = if name == "format" { "#format" } else if ["Display", "Eq", "Hash", "Ord", "Default", "Send", "Sync", "Parse", "Codec"].contains(name) { "#standard." + name } else { "#unbound:" + name }
+      let identity = if ["Ok", "Err", "Some", "None"].contains(name) { "#prelude::" + name } else if name == "format" { "#format" } else if ["Display", "Eq", "Hash", "Ord", "Default", "Send", "Sync", "Parse", "Codec"].contains(name) { "#standard." + name } else { "#unbound:" + name }
       names = names.insert(name, identity)
     }
     for name in home.types.keys().chain(home.values.keys()) { names = names.insert(name, prefix + "::" + name) }
@@ -1543,7 +1543,8 @@ fn definition_scope(md: Module, home: Module) -> (Map[String, String], derive.Sc
       imports = imports.insert(alias, key)
     }
   }
-  (aliases, derive.Scope { names, aliases: imports, source: md.program.cst.input.source, standard: false })
+  let shape_helper = home.values.contains_key("by_shape") || home.selected.contains_key("by_shape")
+  (aliases, derive.Scope { names, shape_helper, aliases: imports, source: md.program.cst.input.source, standard: false })
 }
 
 fn expand_derivations(l: Loader, md: Module) -> Result[Module, Problem] {

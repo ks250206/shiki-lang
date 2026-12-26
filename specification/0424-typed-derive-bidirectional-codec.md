@@ -80,7 +80,7 @@ enum Event {
 ## 式の展開
 
 `by_shape(構造体用の式, 列挙型用の式)` は宣言の種類で選んだ一方だけを展開する。
-普通の `if` は両方を型検査する。例えば構造体の復号では次の式を使う。
+定義側に `by_shape` という関数やローカル変数があれば通常の呼び出しを優先する。普通の `if` は両方を型検査する。例えば構造体の復号では次の式を使う。
 
 ```text
 Ok(construct(comptime for f in T.fields {
@@ -95,17 +95,19 @@ Ok(construct(comptime for f in T.fields {
 
 ```text
 match_variants(self, comptime for v in T.variants {
-  let mut payload = [160]
+  let mut payload = writer()
   comptime for f in v.fields {
     payload = put(payload, key(f.name, f.attr.rename), encode(f.value)?)?
   }
-  put([160], key(v.name, v.attr.rename), payload)
+  Ok(put(writer(), key(v.name, v.attr.rename), payload.data)?.data)
 })
 ```
 
 列挙型の `match_variants` は対象を一度評価し、各バリアントにつき一つの分岐を持つ通常の
 `match` を生成する。空の列挙型は診断する。束縛名にはソースから書けない接頭辞と対象式の
 アリーナ位置を使う。該当分岐の `v.fields` 内でのみ `f.value` が束縛済みの値を読む。
+パターンと構築式のタグは対象の列挙型名で修飾する。例えば `Choice.None` は導出先の値であり、
+外部テンプレートが使う `None`、`Some`、`Ok`、`Err` は定義側の宣言またはプレリュードに従う。
 単位バリアントは 0 要素、位置引数は `"0"` からの連番、名前付き引数は内部レコードの各フィールドになる。
 
 ```text
@@ -135,7 +137,8 @@ Err("unknown tag")
 [外部ライブラリ](../crates/shiki-cli/tests/derive_cbor/lib.shiki) と
 [利用側](../crates/shiki-cli/tests/derive_cbor/main.shiki) で確定長の CBOR の一部を検証する。
 整数、ASCII キーのバイト数、配列とマップの要素数は 0〜23。列挙型はタグからペイロードのマップへの
-1 項目のマップ。`None` は null のため入れ子の `Some(None)` と区別できない。完全な CBOR 実装は対象外。
+1 項目のマップ。ライブラリは符号化と復号の両方で、改名後のフィールド名とタグの重複を拒否する。
+タグは分岐を選ぶ前に全件検査する。`None` は null のため入れ子の `Some(None)` と区別できない。完全な CBOR 実装は対象外。
 [統合テスト](../crates/shiki-cli/tests/selfhost_phase17_derive_templates.rs) は Native と WASI で
 既知のバイト列、往復、欠落・型違い・未知タグ、JSON の別名を検査する。さらに外部総称関数、
 `show --impls` の由来、テンプレート本体編集後のキャッシュ有無による診断の一致も確認する。
