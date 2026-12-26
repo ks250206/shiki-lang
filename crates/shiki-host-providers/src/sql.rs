@@ -346,4 +346,58 @@ mod tests {
             "SQL result exceeds 64 KiB"
         );
     }
+
+    fn check_external_ddl(populated: bool) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let admin = rusqlite::Connection::open(file.path()).unwrap();
+        admin
+            .execute_batch("CREATE TABLE u(id INTEGER, email TEXT)")
+            .unwrap();
+        if populated {
+            admin
+                .execute_batch("INSERT INTO u VALUES (1, 'mail')")
+                .unwrap();
+        }
+        let policy: SqlPolicy = serde_json::from_value(serde_json::json!({
+            "database": {"path": file.path(), "transactions": {"read": ["SELECT * FROM u"]}}
+        }))
+        .unwrap();
+        let schema = Schema::parse("User\niid\nsemail").unwrap();
+        let run = || {
+            policy.run(
+                &Control::default(),
+                "read",
+                false,
+                |_| Ok(vec![vec![]]),
+                |stmt, args, control| read(stmt, args, &schema, control),
+            )
+        };
+        run().unwrap();
+        run().unwrap();
+        admin
+            .execute_batch(
+                "BEGIN;
+            ALTER TABLE u RENAME TO old_u;
+            CREATE TABLE u(id INTEGER, hash TEXT, email TEXT);
+            INSERT INTO u SELECT id, 'private', email FROM old_u;
+            DROP TABLE old_u;
+            COMMIT",
+            )
+            .unwrap();
+        // The first call must validate names before decoding any new rows.
+        assert_eq!(
+            run().err().map(|e| e.to_string()).as_deref(),
+            Some("unknown SQL column")
+        );
+    }
+
+    #[test]
+    fn external_ddl_cannot_return_hash_as_email() {
+        check_external_ddl(true);
+    }
+
+    #[test]
+    fn external_ddl_revalidates_even_empty_results() {
+        check_external_ddl(false);
+    }
 }

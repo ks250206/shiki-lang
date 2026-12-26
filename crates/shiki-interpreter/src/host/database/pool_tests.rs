@@ -129,7 +129,7 @@ fn simultaneous_checkouts_are_exclusive_and_idle_count_is_bounded() {
             let (db, barrier) = (&db, &barrier);
             scope.spawn(move || {
                 let control = Control::default();
-                let mut lease = pool::checkout(db, true, &control).unwrap();
+                let lease = pool::checkout(db, true, &control).unwrap();
                 barrier.wait();
                 lease
                     .run(
@@ -148,7 +148,22 @@ fn simultaneous_checkouts_are_exclusive_and_idle_count_is_bounded() {
             });
         }
     });
-    assert_eq!(db.idle.lock().unwrap().len(), 8);
+    assert_eq!(db.idle.lock().unwrap().len(), 4);
+    // A full reader partition still leaves space for a reusable writer.
+    for runs in 1..=2 {
+        db.transact(
+            &Control::default(),
+            &["UPDATE t SET n=n+1".into(), SELECT.into()],
+            &[vec![], vec![]],
+            |stmt, _, _| {
+                let _: i64 = stmt.query_row([], |row| row.get(0))?;
+                assert_eq!(stmt.get_status(StatementStatus::Run), runs);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(db.idle.lock().unwrap().len(), 5);
 }
 
 #[test]

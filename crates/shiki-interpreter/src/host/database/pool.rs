@@ -1,7 +1,7 @@
 //! Exclusive SQLite sessions for one immutable policy (ADR 0413).
 use super::*;
 
-const IDLE_LIMIT: usize = 8;
+const IDLE_PER_MODE: usize = 4;
 
 #[derive(PartialEq)]
 struct File {
@@ -112,24 +112,37 @@ pub(super) fn checkout<'a>(
     control: &Control,
 ) -> Result<Lease<'a>> {
     let file = identify(&owner.path);
+    let mut stale = Vec::new();
     let cached = {
         let mut idle = owner.idle.lock().unwrap();
-        idle.retain(|s| Some(&s.file) == file.as_ref().ok());
+        stale.extend(idle.extract_if(.., |s| Some(&s.file) != file.as_ref().ok()));
         idle.iter()
             .position(|s| s.read_only == read_only)
             .map(|i| idle.swap_remove(i))
     };
+    // Closing an old connection may perform checkpoint I/O.
+    drop(stale);
     let file = file?;
-    let session = match cached {
-        Some(s) if s.descriptor_matches() => s,
-        _ => {
-            let s = Session::new(file, read_only)?;
-            if identify(&owner.path)? != s.file || !s.descriptor_matches() {
-                return Err("database changed during open".into());
-            }
-            s
-        }
-    };
+    match cached {
+        Some(s) if s.descriptor_matches() => bind(owner, s, control),
+        _ => fresh(owner, file, read_only, control),
+    }
+}
+
+fn fresh<'a>(
+    owner: &'a Database,
+    file: File,
+    read_only: bool,
+    control: &Control,
+) -> Result<Lease<'a>> {
+    let session = Session::new(file, read_only)?;
+    if identify(&owner.path)? != session.file || !session.descriptor_matches() {
+        return Err("database changed during open".into());
+    }
+    bind(owner, session, control)
+}
+
+fn bind<'a>(owner: &'a Database, session: Session, control: &Control) -> Result<Lease<'a>> {
     let mut lease = Lease {
         owner,
         session: Some(session),
@@ -140,14 +153,8 @@ pub(super) fn checkout<'a>(
 }
 
 impl Lease<'_> {
-    pub(super) fn run<T>(
-        &mut self,
-        plan: &[String],
-        params: &[Vec<Sql>],
-        control: &Control,
-        read: impl FnOnce(&mut Statement<'_>, &[Sql], &Control) -> Result<T>,
-    ) -> Result<T> {
-        let s = self.session.as_mut().unwrap();
+    fn begin(&self) -> Result<i64> {
+        let s = self.session.as_ref().unwrap();
         let begin = if s.read_only {
             "BEGIN DEFERRED"
         } else {
@@ -157,16 +164,35 @@ impl Lease<'_> {
             .db()
             .execute_batch(begin)
             .map_err(|_| "cannot start SQLite transaction")?;
-        // Pin the schema snapshot before validating column names, even for
-        // a cached SELECT * that SQLite would recompile on the first step.
-        let version = s
-            .cache
+        // Read the schema cookie inside the transaction's snapshot.
+        Ok(s.cache
             .db()
-            .query_row("PRAGMA main.schema_version", [], |row| row.get(0))?;
-        if s.version != Some(version) {
-            s.cache.clear();
-            s.version = Some(version);
+            .query_row("PRAGMA main.schema_version", [], |row| row.get(0))?)
+    }
+
+    pub(super) fn run<T>(
+        mut self,
+        plan: &[String],
+        params: &[Vec<Sql>],
+        control: &Control,
+        read: impl FnOnce(&mut Statement<'_>, &[Sql], &Control) -> Result<T>,
+    ) -> Result<T> {
+        let mut version = self.begin()?;
+        let s = self.session.as_ref().unwrap();
+        if s.version.is_some_and(|old| old != version) {
+            // Clearing prepared statements alone leaves SQLite's in-memory
+            // column layout stale until the first step. Roll back and close
+            // before reopening, while no guest statement has yet executed.
+            let owner = self.owner;
+            let read_only = s.read_only;
+            drop(self);
+            self = identify(&owner.path)
+                .and_then(|file| fresh(owner, file, read_only, control))
+                .map_err(|_| "cannot open approved SQLite database")?;
+            version = self.begin()?;
         }
+        let s = self.session.as_mut().unwrap();
+        s.version = Some(version);
         s.host.store(false, Ordering::Relaxed);
         let rows = s.cache.execute(plan, params, control, read)?;
         s.host.store(true, Ordering::Relaxed);
@@ -208,7 +234,11 @@ impl Drop for Lease<'_> {
             && identify(&self.owner.path).ok().as_ref() == Some(&s.file)
             && s.descriptor_matches()
             && let Ok(mut idle) = self.owner.idle.lock()
-            && idle.len() < IDLE_LIMIT
+            && idle
+                .iter()
+                .filter(|entry| entry.read_only == s.read_only)
+                .count()
+                < IDLE_PER_MODE
         {
             idle.push(s);
         }
