@@ -1,0 +1,26 @@
+@derive(Eq, Hash, Ord)
+struct Row { id: Int, label: String }
+
+fn main() effects { Console } {
+  let label = "key!"
+  let mut rows = Array.filled(128, Row { id: -1, label: label })
+  let mut a: Map[Row, Int] = Map.new()
+  let mut b: Map[Row, Int] = Map.new()
+  let mut set: Set[Row] = Set.new()
+  for i in 0..<128 {
+    rows[i] = Row { id: i, label: label }
+    a = a.insert(rows[i], i)
+    rows[i] = Row { id: i + 128, label: label }
+    b[rows[i]] = i
+    rows[i] = Row { id: i + 256, label: label }
+    set = set.insert(rows[i])
+    rows[i] = Row { id: -1, label: "changed" }
+  }
+  for i in 0..<128 {
+    assert a.get(Row { id: i, label: label }) == Some(i)
+    assert b.get(Row { id: i + 128, label: label }) == Some(i)
+    assert set.contains(Row { id: i + 256, label: label })
+    assert rows[i].id == -1
+  }
+  println((a.len(), b.len(), set.len()))
+}

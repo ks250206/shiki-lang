@@ -963,9 +963,12 @@ static int find_hashed(Counts *counts, const Slot *root, uint64_t hash, const Sl
   return 0;
 }
 
-// A byte view into source text may pin a large buffer. Only a fresh key
-// needs text_part's retention policy. A hit keeps the original stored key.
-static int upsert_text(Frame *f, Slot root, int consume, uint64_t hash,
+static int detach_row(Frame *f, Slot *out, Slot row); // collections.c
+
+// A hit keeps the original stored key. On a miss, detach before editing
+// either table representation so allocation failure leaves the source intact.
+// Retaining a ROWS view directly would pin the entire array on every update.
+static int upsert_view(Frame *f, Slot root, int consume, uint64_t hash,
                        Slot view, Slot value, const Slot *probe, Slot *out) {
   if (depth(value) >= SHIKI_VALUE_DEPTH) return -1;
   Slot ignored, *entry = NULL;
@@ -978,7 +981,9 @@ static int upsert_text(Frame *f, Slot root, int consume, uint64_t hash,
   }
   if (probe->inner) return edit_hashed(f, root, consume, hash, view, value, 0, probe, out);
   Slot owned;
-  if (view.owner) {
+  if (view.kind == RECORD) {
+    if (!detach_row(f, &owned, view)) return 0;
+  } else if (view.owner) {
     if (!text_part(f, view, 0, view.u.len, &owned)) return 0;
   } else if (!copy_text_part(f, view, &owned)) return 0;
   int ok = edit_hashed(f, root, consume, hash, owned, value, 0, probe, out);
@@ -991,8 +996,9 @@ static int edit_probed(Frame *f, Slot root, int consume, Slot key, Slot value,
   uint64_t hash;
   if (probe) hash = (uint64_t)probe->word;
   else if (!hash_key(f->counts, key, &hash)) return 0;
-  if (!remove && key.kind == TEXT && (key.owner || key.borrowed))
-    return upsert_text(f, root, consume, hash, key, value, probe, out);
+  if (!remove && ((key.kind == TEXT && (key.owner || key.borrowed)) ||
+                  (key.kind == RECORD && storage(key.owner) == ROWS)))
+    return upsert_view(f, root, consume, hash, key, value, probe, out);
   return edit_hashed(f, root, consume, hash, key, value, remove, probe, out);
 }
 
@@ -1069,9 +1075,8 @@ static int edit_collection(Frame *f, Slot *source, int consume, Slot key, Slot v
   Header *h = map.owner;
   // On the single-owner flat path the table and its wrapper never
   // change hands. Avoid a retain/release round trip for each of them.
-  // Text keys still go through the substring retention policy.
-  // A proven hit keeps the stored key, even for a transient view. Misses
-  // still go through upsert_text and its large-buffer detachment rule.
+  // A proven hit keeps the stored key. New text and row keys must
+  // go through upsert_view before publication.
   if (reuse && (key.kind == INTEGER || (probe && probe->inner)) && !previous->ptr && hashed(*previous) && sole(previous)) {
     Table *t = (Table *)previous->owner;
     if (flat_of(t) && !flat_base(t)) {

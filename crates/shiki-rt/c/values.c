@@ -2,8 +2,10 @@
 // Traverse aggregates iteratively, including the optimized Option/Result slots.
 static int value_compare(Counts *counts, Slot a, Slot b, int ordering, int64_t *answer) {
   typedef struct { Slot a, b; size_t at, count; } Pair;
-  size_t top = 0, cap = 0;
-  Pair *stack = NULL;
+  // Comparing (or preparing the hash of) a flat row key needs just one
+  // cursor. Keep it local so a borrowed probe makes no allocator request.
+  size_t top = 0, cap = 1;
+  Pair first, *stack = &first, *heap = NULL;
   int cmp = 0;
   for (;;) {
     // Some(tracked F64) needs a child Slot. A captured constant of
@@ -39,12 +41,13 @@ static int value_compare(Counts *counts, Slot a, Slot b, int ordering, int64_t *
       continue;
     }
     if (a.kind == TENSOR || a.kind == ARRAY || a.kind == BYTE_ARRAY || a.kind == RECORD || a.kind == VARIANT) {
-      if (!prepare_collection(counts, a) || !prepare_collection(counts, b)) { free(stack); return 0; }
+      if (!prepare_collection(counts, a) || !prepare_collection(counts, b)) { free(heap); return 0; }
       if (top == cap) {
-        cap = cap ? 2 * cap : 8;
-        Pair *next = rt_realloc(counts, stack, cap * sizeof(Pair));
-        if (!next) { free(stack); return 0; }
-        stack = next;
+        cap = top == 1 ? 8 : 2 * cap;
+        Pair *next = rt_realloc(counts, heap, cap * sizeof(Pair));
+        if (!next) { free(heap); return 0; }
+        if (top == 1) next[0] = first;
+        heap = stack = next;
       }
       stack[top++] = (Pair){a, b, 0, logical_len(a) < logical_len(b) ? logical_len(a) : logical_len(b)};
     }
@@ -58,7 +61,7 @@ static int value_compare(Counts *counts, Slot a, Slot b, int ordering, int64_t *
     a = logical_field(p->a, p->at);
     b = logical_field(p->b, p->at++);
   }
-  free(stack);
+  free(heap);
   *answer = (cmp > 0) - (cmp < 0);
   return 1;
 }

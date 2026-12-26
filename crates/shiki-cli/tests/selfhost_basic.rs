@@ -153,6 +153,35 @@ fn map_probes_preserve_effects_snapshots_and_derivatives() {
     );
 }
 
+fn native_count(stderr: &str, field: &str) -> u64 {
+    stderr
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix(field))
+        .unwrap_or_else(|| panic!("missing {field} in {stderr}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn compact_map_and_set_keys_do_not_pin_the_source_array() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = include_str!("fixtures/native_basic/row_keys.shiki");
+    fs::write(dir.join("row_keys.shiki"), source).unwrap();
+    let exe = build(dir, "row_keys");
+    let o = run(Command::new(exe).env("SHIKI_NATIVE_COUNTS", "full"));
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(text(&o.stdout).trim(), "(128, 128, 128)");
+    let stderr = text(&o.stderr);
+    let count = |field| native_count(&stderr, field);
+    assert_eq!(count("cow_count="), 0, "{stderr}");
+    assert_eq!(count("alloc_count="), count("free_count="));
+    assert_eq!(
+        count("alloc_count=") + count("retain_count="),
+        count("release_count=")
+    );
+}
+
 #[test]
 fn existing_map_updates_allocate_no_frames_or_objects() {
     let tmp = tempfile::tempdir().unwrap();
@@ -164,14 +193,7 @@ fn existing_map_updates_allocate_no_frames_or_objects() {
         let o = run(Command::new(exe).env("SHIKI_NATIVE_COUNTS", "full"));
         assert!(o.status.success(), "{o:?}");
         let stderr = text(&o.stderr);
-        let count = |field: &str| {
-            stderr
-                .split_whitespace()
-                .find_map(|word| word.strip_prefix(field))
-                .unwrap_or_else(|| panic!("missing {field} in {stderr}"))
-                .parse::<u64>()
-                .unwrap()
-        };
+        let count = |field| native_count(&stderr, field);
         assert_eq!(count("alloc_count="), count("free_count="));
         (
             text(&o.stdout),

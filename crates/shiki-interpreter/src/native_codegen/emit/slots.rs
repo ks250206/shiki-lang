@@ -1734,7 +1734,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         |d| matches!(kernels.get(&d).copied(), Some(10 | 12 | 13 | MAP_GET_NICHE)),
         |d, k| match kernels.get(&d).copied() {
             Some(10 | 11) => k == 0,
-            Some(5 | 7 | 8) => k == 1,
+            // Map and Set edits detach compact row keys on insertion.
+            Some(5 | 7 | 8 | 9) => k == 1,
             // Boxed / inline / niche get, contains_key and get_or. A
             // default or an inserted value must retain its own reference.
             Some(70 | 96 | MAP_GET_NICHE | MAP_CONTAINS | MAP_GET_OR) => k < 2,
