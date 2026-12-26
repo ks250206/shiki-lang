@@ -38,6 +38,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 5 例を計測](../../guide/profile/) |
 | `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |
 | `shiki fuzz file.shiki --seed 42` | パーサーの復帰と位置情報を検査 |
+| `shiki guide [list\|TOPIC] [--lang en\|ja]` | 内蔵の言語ガイドを日本語または英語で表示 |
 | `shiki explain SHK-T001` | 診断への対処を確認 |
 | `shiki update --registry store` | `lock` と同じ規則で依存関係を更新 |
 | `shiki prove file.shiki` | [契約から検証条件を生成して Z3 で検査](../../guide/proof/) |
@@ -94,6 +95,33 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki help COMMAND` / `shiki COMMAND --help` | そのコマンドの書式だけを表示（`-h` も同じ。`shiki run file.shiki -- --help` の `--` より後はプログラムの引数） |
 
 `run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
+
+## オフラインの言語ガイド
+
+`shiki guide` と `shiki guide list` は実行ファイルに内蔵したトピックの一覧を表示します。
+`generics`、`traits`、`effects`、`contracts`、`testing`、`performance` から選べます。
+例を `main.shiki` に保存し、その下にあるコマンドで実行できます。
+プロジェクト、リポジトリの取得、ネットワーク接続は不要です。パイプにはプレーンテキストを出力します。
+
+```sh
+shiki guide list
+shiki guide effects --lang ja
+shiki guide --lang en testing
+```
+
+`--lang ja` または `--lang en` を指定すると、その言語を優先します。
+省略時は `SHIKI_LANG`、`LC_ALL`、`LC_MESSAGES`、`LANG` の順で最初の空でない値を使います。
+`ja_JP.UTF-8` や `ja-JP` などは日本語、未設定や未対応の言語は英語になります。
+`--lang` の値が不正な場合や未知のトピックでは終了コード `2` を返し、綴りの近いトピックがあれば候補を示します。
+
+API 文書には `shiki doc`、診断の説明には `shiki explain SHK-T001` を使います。
+#794 を含むビルドでは、`shiki show Array.map` で個別のシンボルを調べられます。
+
+トピックを更新するには、`docs/src/content/docs/` 以下の日本語版と `en/` 以下の英語版で
+`shiki-guide` コメントを探し、コメント内の要約、直後の説明段落、最初の Shiki コードブロックを一緒に編集します。
+Cargo がビルド時に該当箇所を組み込みます。
+`cargo test --locked -p shiki-cli --test suite cli_guide -- --test-threads=1`
+で両言語の表示内容を照合し、例を実行できます。
 
 ## 関数の計測と Stage 1 の開発ツール
 
