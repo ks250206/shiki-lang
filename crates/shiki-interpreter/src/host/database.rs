@@ -132,7 +132,7 @@ mod tests {
             Box::default(),
         )));
         let rows = guard::execute(
-            &db,
+            db,
             &plan,
             &params,
             &Control::default(),
@@ -141,6 +141,35 @@ mod tests {
         .unwrap();
         assert_eq!(rows.to_string(), "[Row { n: 7 }]");
         assert_eq!(prepares.load(Ordering::Relaxed), 1);
-        db.close().unwrap();
+    }
+
+    #[test]
+    fn idle_database_releases_every_task_hook() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        Connection::open(file.path())
+            .unwrap()
+            .execute_batch("CREATE TABLE t(n)")
+            .unwrap();
+        let db: Database = serde_json::from_value(serde_json::json!({
+            "path": file.path(), "transactions": {"read": ["SELECT 1"]}
+        }))
+        .unwrap();
+        for fail in [false, false, true] {
+            let control = Control::default();
+            let count = Arc::strong_count(&control.ready);
+            let result = db.transact(
+                &control,
+                db.plan("read").unwrap(),
+                &[vec![]],
+                |stmt, _, _| {
+                    if fail {
+                        return Err("decode failed".into());
+                    }
+                    Ok(stmt.query_row([], |r| r.get::<_, i64>(0))?)
+                },
+            );
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(Arc::strong_count(&control.ready), count);
+        }
     }
 }

@@ -2,8 +2,9 @@
 //! (ADR 0055). The native host provider compiles this file too (ADR 0349).
 use crate::host::{Control, Deadline, LIMIT, Result};
 use rusqlite::{
-    Connection, OpenFlags, PrepFlags, Statement, TransactionBehavior,
+    Connection, OpenFlags, PrepFlags, Statement,
     config::DbConfig,
+    ffi,
     hooks::{AuthAction, AuthContext, Authorization},
     limits::Limit,
     params_from_iter,
@@ -14,16 +15,38 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
+#[path = "pool.rs"]
+mod pool;
+#[path = "statements.rs"]
+mod statements;
+use statements::Statements;
+
+#[cfg(test)]
+pub(super) fn execute<T>(
+    db: Connection,
+    plan: &[String],
+    params: &[Vec<Sql>],
+    control: &Control,
+    read: impl FnOnce(&mut Statement<'_>, &[Sql], &Control) -> Result<T>,
+) -> Result<T> {
+    let mut cache = Statements::new(db);
+    let result = cache.execute(plan, params, control, read);
+    cache.close();
+    result
+}
+
 /// One policy-owned SQLite file and its approved transactions.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::host) struct Database {
+    #[serde(skip)]
+    idle: Mutex<Vec<pool::Session>>,
     path: PathBuf,
     transactions: BTreeMap<String, Vec<String>>,
 }
@@ -52,47 +75,18 @@ impl Database {
         let limit = Instant::now() + Duration::from_secs(10);
         bounded.deadlines.push(Deadline::new(limit));
         let read_only = plan.len() == 1;
-        let mut db = open(&self.path, read_only, &bounded)
+        let mut lease = pool::checkout(self, read_only, &bounded)
             .map_err(|_| "cannot open approved SQLite database")?;
-
-        // Only rusqlite may issue BEGIN/COMMIT/ROLLBACK. Restore that permission
-        // before propagating any error, so Transaction::drop can roll back.
-        let host = Arc::new(AtomicBool::new(true));
-        let guard = host.clone();
-        db.authorizer(Some(move |ctx: AuthContext<'_>| {
-            if matches!(ctx.action, AuthAction::Transaction { .. }) {
-                if guard.load(Ordering::Relaxed) {
-                    return Authorization::Allow;
-                }
-                return Authorization::Deny;
-            }
-            authorize(ctx, read_only)
-        }))?;
-        let behavior = if read_only {
-            TransactionBehavior::Deferred
-        } else {
-            TransactionBehavior::Immediate
-        };
-        let tx = db
-            .transaction_with_behavior(behavior)
-            .map_err(|_| "cannot start SQLite transaction")?;
-        host.store(false, Ordering::Relaxed);
-        let result = execute(&tx, plan, params, &bounded, read);
-        host.store(true, Ordering::Relaxed);
+        let result = lease.run(plan, params, &bounded, read);
         // SQLite diagnostics can contain schema text. Preserve our typed
         // validation errors without returning the driver's SQL details.
-        let rows = result.map_err(|e| {
+        result.map_err(|e| {
             if e.is::<rusqlite::Error>() {
                 "SQLite transaction statement failed".into()
             } else {
                 e
             }
-        })?;
-        if bounded.cancelled() {
-            return Err("SQL transaction cancelled".into());
-        }
-        tx.commit().map_err(|_| "SQLite commit failed")?;
-        Ok(rows)
+        })
     }
 }
 
@@ -101,52 +95,6 @@ pub(in crate::host) fn valid(plan: &[String], statements: usize) -> bool {
     (1..=32).contains(&plan.len())
         && plan.iter().map(String::len).sum::<usize>() <= LIMIT
         && statements == plan.len()
-}
-
-pub(super) fn execute<T>(
-    db: &Connection,
-    plan: &[String],
-    params: &[Vec<Sql>],
-    control: &Control,
-    read: impl FnOnce(&mut Statement<'_>, &[Sql], &Control) -> Result<T>,
-) -> Result<T> {
-    // ADR 0055 requires a fresh connection per call. Reuse the statement
-    // for consecutive identical writes within this transaction only.
-    // rusqlite's prepare_cached cannot retain SQLITE_PREPARE_NO_VTAB.
-    let mut previous = None;
-    for (index, (sql, args)) in plan.iter().zip(params).enumerate() {
-        if control.cancelled() {
-            return Err("SQL transaction cancelled".into());
-        }
-        let mut stmt = match previous.take() {
-            Some((last, stmt)) if last == sql => stmt,
-            _ => db
-                .prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_NO_VTAB)
-                .map_err(|_| "invalid or disallowed transaction statement")?,
-        };
-        if stmt.is_explain() != 0
-            || stmt.parameter_count() != args.len()
-            || (1..=args.len()).any(|i| stmt.parameter_name(i).is_some_and(|s| !s.starts_with('?')))
-        {
-            return Err("expected positional SQL parameters matching the statement".into());
-        }
-        if index + 1 == plan.len() {
-            if !stmt.readonly() || stmt.column_count() == 0 {
-                return Err("expected a final read-only query".into());
-            }
-            // Check names, nullability, scalar types and the aggregate 64 KiB
-            // budget before committing, even after an otherwise valid write.
-            return read(&mut stmt, args, control);
-        }
-        if stmt.readonly() || stmt.column_count() != 0 {
-            return Err("expected a modifying statement without RETURNING".into());
-        }
-        if stmt.execute(params_from_iter(args))? != 1 {
-            return Err("expected each statement to change exactly one row".into());
-        }
-        previous = Some((sql, stmt));
-    }
-    unreachable!("validated nonempty plan")
 }
 
 /// The private in-memory database of `Sql.query`: pure expressions only.
@@ -198,6 +146,12 @@ pub(crate) fn readable<'a>(db: &'a Connection, sql: &str) -> Result<Statement<'a
 /// Open an existing regular SQLite file without URI parsing, creation or
 /// following a final symlink, in SQLite's defensive mode (ADR 0055).
 pub(in crate::host) fn open(path: &Path, read_only: bool, control: &Control) -> Result<Connection> {
+    let mut db = configured(path, read_only)?;
+    interruptible(&mut db, control)?;
+    Ok(db)
+}
+
+fn configured(path: &Path, read_only: bool) -> Result<Connection> {
     if !path.is_absolute() || !path.symlink_metadata()?.is_file() {
         return Err("expected an existing regular SQLite database".into());
     }
@@ -215,8 +169,7 @@ pub(in crate::host) fn open(path: &Path, read_only: bool, control: &Control) -> 
     // leaving the final component for SQLite's no-follow check.
     let parent = path.parent().ok_or("missing database directory")?;
     let file = path.file_name().ok_or("missing database filename")?;
-    let mut db = Connection::open_with_flags(parent.canonicalize()?.join(file), flags)?;
-    interruptible(&mut db, control)?;
+    let db = Connection::open_with_flags(parent.canonicalize()?.join(file), flags)?;
     if read_only {
         db.pragma_update(None, "query_only", true)?;
     }
@@ -271,3 +224,7 @@ pub(in crate::host) fn authorize(ctx: AuthContext<'_>, read_only: bool) -> Autho
         _ => Authorization::Deny,
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "pool_tests.rs"]
+mod pool_tests;
