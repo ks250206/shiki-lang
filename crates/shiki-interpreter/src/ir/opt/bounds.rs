@@ -3,6 +3,7 @@ use super::*;
 use crate::ir::{
     IrTy, Literal,
     core::{Compare, Function},
+    intrinsic::Intrinsic,
 };
 use std::collections::BTreeSet;
 
@@ -65,39 +66,37 @@ pub(crate) fn predecessors(f: &Function) -> Vec<Vec<usize>> {
     preds
 }
 
-/// A canonical counted loop over one array or slice (ADR 0282).
-///
-/// `header` branches on `counter < Length(seq)` (strict, identical SSA
-/// sequence) to `body`, its unique successor through the true edge. Every
-/// incoming edge of `header`, exceptional predecessors included, passes a
-/// nonnegative literal or `CheckedAdd(counter, 1)` as the counter, with at
-/// least one literal. `increments` lists those additions.
+/// A strict upper bound and a nonnegative induction variable. Only
+/// `array` can be used to select an array lane. Byte lengths never qualify.
 pub(crate) struct CountedLoop {
-    #[cfg(not(target_family = "wasm"))]
     pub header: usize,
     pub body: usize,
     pub counter: ValueId,
-    pub seq: ValueId,
+    pub bound: ValueId,
+    #[cfg(not(target_family = "wasm"))]
+    pub array: Option<ValueId>,
     increments: Vec<ValueId>,
 }
 
 pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLoop> {
-    let mut ops = BTreeMap::new();
-    let mut sequences = BTreeSet::new();
-    for b in &f.blocks {
-        for i in &b.instructions {
-            ops.insert(i.result.id, &i.op);
-        }
-        for d in b
-            .params
-            .iter()
-            .chain(b.instructions.iter().map(|i| &i.result))
-        {
-            if matches!(d.ty, IrTy::Array(_) | IrTy::Slice(_)) {
-                sequences.insert(d.id);
-            }
-        }
-    }
+    let ops: BTreeMap<_, _> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .map(|i| (i.result.id, &i.op))
+        .collect();
+    #[cfg(not(target_family = "wasm"))]
+    let sequences: BTreeSet<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        })
+        .filter(|d| matches!(d.ty, IrTy::Array(_) | IrTy::Slice(_)))
+        .map(|d| d.id)
+        .collect();
     let mut loops = Vec::new();
     for (h, b) in f.blocks.iter().enumerate().skip(1) {
         let Some(Exit::Branch {
@@ -109,15 +108,15 @@ pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLo
         let Some(Op::Compare(Compare::Lt, i, len)) = ops.get(condition) else {
             continue;
         };
-        let Some(Op::Length(seq)) = ops.get(len) else {
+        let Some(position) = b
+            .params
+            .iter()
+            .position(|d| d.id == *i && d.ty == IrTy::Int)
+        else {
             continue;
         };
         let body = then_.target.0;
-        if body == 0
-            || preds[body] != [h]
-            || !sequences.contains(seq)
-            || b.params.first().map(|d| d.id) != Some(*i)
-        {
+        if body == 0 || preds[body] != [h] {
             continue;
         }
         let mut init = false;
@@ -133,7 +132,7 @@ pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLo
                 }
                 match edge
                     .args
-                    .first()
+                    .get(position)
                     .and_then(|v| ops.get(v).map(|op| (*v, op)))
                 {
                     Some((_, Op::Literal(Literal::Int(n)))) if *n >= 0 => {
@@ -157,11 +156,15 @@ pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLo
         });
         if valid && init {
             loops.push(CountedLoop {
-                #[cfg(not(target_family = "wasm"))]
                 header: h,
                 body,
                 counter: *i,
-                seq: *seq,
+                bound: *len,
+                #[cfg(not(target_family = "wasm"))]
+                array: match ops.get(len) {
+                    Some(Op::Length(a)) if sequences.contains(a) => Some(*a),
+                    _ => None,
+                },
                 increments,
             });
         }
@@ -169,40 +172,163 @@ pub(crate) fn counted_loops(f: &Function, preds: &[Vec<usize>]) -> Vec<CountedLo
     loops
 }
 
-/// Follow the true edge and its unique binding jump. Every incoming counter is
-/// nonnegative or the checked successor of this very parameter. Overflow
-/// cannot yield a negative value: a checked addition either traps before
-/// transfer or, when [`proven_increments`] certifies it, cannot overflow.
+/// Check a loop-carried length inductively. Follow only single-entry
+/// forwarding jumps and length-preserving updates. Every initial argument
+/// must meet the same bound, and a backedge can also return the parameter.
+fn carried_length(
+    f: &Function,
+    preds: &[Vec<usize>],
+    l: &CountedLoop,
+    pos: usize,
+    ops: &BTreeMap<ValueId, &Op>,
+    covers: impl Fn(ValueId) -> bool,
+) -> bool {
+    let param = f.blocks[l.header].params[pos].id;
+    let mut initialized = false;
+    for &from in &preds[l.header] {
+        let mut block = from;
+        let mut arg = pos;
+        loop {
+            let Some(Exit::Jump(edge)) = f.blocks[block].terminator.as_ref().map(|t| &t.kind)
+            else {
+                return false;
+            };
+            let Some(mut v) = edge.args.get(arg).copied() else {
+                return false;
+            };
+
+            while let Some(Op::Update { source, .. }) = ops.get(&v) {
+                v = *source;
+            }
+            if v == param {
+                // No intervening join or re-evaluation of the external bound.
+                while block != l.header {
+                    if preds[block].len() != 1 || preds[block][0] >= block {
+                        return false;
+                    }
+                    block = preds[block][0];
+                }
+                break;
+            }
+            if covers(v) {
+                initialized = true;
+                break;
+            }
+            let Some(next) = f.blocks[block].params.iter().position(|p| p.id == v) else {
+                return false;
+            };
+            if block == 0
+                || block == l.header
+                || preds[block].len() != 1
+                || preds[block][0] >= block
+            {
+                return false;
+            }
+            arg = next;
+            block = preds[block][0];
+        }
+    }
+    initialized
+}
+
+/// Follow the true edge through unique-entry jumps (including for-bindings).
+/// A sequence is covered only by its own length, a smaller verified bound,
+/// or a loop-carried proof with an invariant bound.
 pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
     let mut facts = BTreeSet::new();
-    if !f
+    let ops: BTreeMap<_, _> = f
         .blocks
         .iter()
         .flat_map(|b| &b.instructions)
-        .any(|i| matches!(i.op, Op::Index(..)))
-    {
+        .map(|i| (i.result.id, &i.op))
+        .collect();
+    if !ops.values().any(|op| {
+        matches!(
+            op,
+            Op::Index(..) | Op::Update { .. } | Op::Intrinsic(Intrinsic::StrByte, _)
+        )
+    }) {
         return facts;
     }
     let preds = predecessors(f);
     for l in counted_loops(f, &preds) {
-        let mut record = |block: &BasicBlock, counter: ValueId| {
+        let bound = match ops.get(&l.bound) {
+            Some(Op::CheckedSub(n, k))
+                if matches!(ops.get(k), Some(Op::Literal(Literal::Int(0..)))) =>
+            {
+                *n
+            }
+            _ => l.bound,
+        };
+        let limit = ops.get(&bound);
+        let size = match limit {
+            Some(Op::Literal(Literal::Int(n))) => usize::try_from(*n).ok(),
+            Some(Op::Length(a)) => match ops.get(a) {
+                Some(Op::Array(xs)) => Some(xs.len()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let covers = |v| {
+            matches!(limit, Some(Op::Length(a)) if *a == v)
+                || matches!(ops.get(&v), Some(Op::Array(xs)) if size.is_some_and(|n| n <= xs.len()))
+        };
+        let mut arrays = BTreeSet::new();
+        let h = &f.blocks[l.header];
+        // A length defined in the header can change on every iteration.
+        if size.is_some() || !h.instructions.iter().any(|i| i.result.id == bound) {
+            for (pos, p) in h.params.iter().enumerate() {
+                if matches!(p.ty, IrTy::Array(_))
+                    && carried_length(f, &preds, &l, pos, &ops, covers)
+                {
+                    arrays.insert(p.id);
+                }
+            }
+        }
+        let mut counters = BTreeSet::from([l.counter]);
+        let mut bi = l.body;
+        loop {
+            let block = &f.blocks[bi];
             for inst in &block.instructions {
-                if matches!(inst.op, Op::Index(a, k) if a == l.seq && k == counter) {
+                let proven = match &inst.op {
+                    Op::Index(a, k)
+                    | Op::Update {
+                        source: a,
+                        index: k,
+                        ..
+                    } => {
+                        let covered = covers(*a) || arrays.contains(a);
+                        if covered && matches!(inst.op, Op::Update { .. }) {
+                            arrays.insert(inst.result.id);
+                        }
+                        covered && counters.contains(k)
+                    }
+                    Op::Intrinsic(Intrinsic::StrByte, args) => {
+                        matches!(limit, Some(Op::ByteLength(s)) if *s == args[0])
+                            && counters.contains(&args[1])
+                    }
+                    _ => false,
+                };
+                if proven {
                     facts.insert(inst.result.id);
                 }
             }
-        };
-        let run = &f.blocks[l.body];
-        record(run, l.counter);
-        // cfg::define gives a named for-binding its own block parameter.
-        // Require a sole predecessor, including exceptional edges.
-        if let Some(Exit::Jump(edge)) = run.terminator.as_ref().map(|t| &t.kind)
-            && edge.target.0 != 0
-            && preds[edge.target.0] == [l.body]
-            && edge.args == [l.counter]
-        {
-            let binding = &f.blocks[edge.target.0];
-            record(binding, binding.params[0].id);
+            let Some(Exit::Jump(edge)) = block.terminator.as_ref().map(|t| &t.kind) else {
+                break;
+            };
+            let next = edge.target.0;
+            if next <= bi || next == l.header || preds[next] != [bi] {
+                break;
+            }
+            for (&arg, p) in edge.args.iter().zip(&f.blocks[next].params) {
+                if counters.contains(&arg) {
+                    counters.insert(p.id);
+                }
+                if arrays.contains(&arg) || covers(arg) {
+                    arrays.insert(p.id);
+                }
+            }
+            bi = next;
         }
     }
     facts
@@ -214,10 +340,10 @@ pub fn proven_in_bounds(f: &Function) -> BTreeSet<ValueId> {
 /// or any other addition traps, and it never consults [`proven_in_bounds`].
 /// The increment must be a counter argument of the header's back edge in a
 /// [`counted_loops`] shape, and the true successor `body` of the guard
-/// `i < Length(seq)` must dominate the block defining it. Dominance uses
+/// `i < bound` must dominate the block defining it. Dominance uses
 /// every edge, unwind handlers included. Every path from entry to that block
 /// therefore passes through `body` after the latest evaluation of the guard
-/// for this SSA value of `i`, so `i < len <= Int.MAX` and `i + 1 <= Int.MAX`.
+/// for this SSA value of `i`, so `i < bound <= Int.MAX` and `i + 1 <= Int.MAX`.
 /// Additions in the header, before the guard, on other edges or by other
 /// constants stay checked.
 pub fn proven_increments(f: &Function) -> BTreeSet<ValueId> {

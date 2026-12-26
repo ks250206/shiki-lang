@@ -345,10 +345,10 @@ fn main() {
 }
 "#,
     );
-    for f in clif.split("\n}").take(3) {
+    for (f, expected) in clif.split("\n}").zip([2, 2, 1]) {
         assert_eq!(
             f.matches("sadd_overflow").count() + f.matches("fadd").count(),
-            2,
+            expected,
             "{f}"
         );
     }

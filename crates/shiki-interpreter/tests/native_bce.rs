@@ -228,9 +228,12 @@ fn counterexamples_keep_r007_and_spans() {
             "{src}"
         );
         let [(on, (index, _)), (off, _)] = &shapes;
-        // No Index of these loops is proven; increments may still be.
-        assert_eq!(*index, 0, "{src}");
-        assert_eq!(on.ops.get("icmp uge"), off.ops.get("icmp uge"), "{src}");
+        // Only a[i] in the assignment is covered. Its shorter destination
+        // must still fail at the same source location.
+        let covered = usize::from(at == "i] = a");
+        assert_eq!(*index, covered, "{src}");
+        let checks = |s: &Shape| s.ops.get("icmp uge").copied().unwrap_or_default();
+        assert_eq!(checks(off) - checks(on), covered as i64, "{src}");
     }
 }
 
@@ -605,4 +608,47 @@ fn string_bytes_keep_their_check_beside_a_proven_index() {
         assert_eq!(shapes[0].ops["icmp uge"], 1);
         assert_eq!(shapes[1].ops["icmp uge"], 2);
     }
+}
+
+#[test]
+fn byte_length_covers_utf8_bytes_only() {
+    for text in ["", "é", "雪"] {
+        let mut p = bytes_fixture(text);
+        let f = &mut p.functions[0];
+        let t = f.param(BlockId(0), 1);
+        f.blocks[0].instructions.last_mut().unwrap().op = Op::ByteLength(t);
+        let byte = f.blocks[2].instructions[1].result.id;
+        assert_eq!(proven_in_bounds(f), [byte].into());
+        for mode in MODES {
+            let jit = native(&p, mode);
+            assert_eq!(
+                jit.call(jit.function("main").unwrap(), None).unwrap(),
+                Literal::Int(text.len() as i64)
+            );
+            assert_eq!(
+                shape(jit.clif()).ops["icmp uge"],
+                if mode == "none" { 1 } else { 2 }
+            );
+        }
+    }
+}
+
+#[test]
+fn while_multi_array_and_carried_updates() {
+    let src = "fn main() {
+        let a = [1,2,3]
+        let mut b = [4,5,6,7]
+        let mut i = 0
+        while i < 3 {
+            b[i] = a[i] + b[i]
+            i += 1
+        }
+        assert b[2] == 9
+    }";
+    let (err, [(_, (on, _)), (_, off)]) = parity(src);
+    assert!(err.is_none());
+    assert!(on >= 3, "{on}");
+    assert_eq!(off, (0, 0));
+    let (err, _) = parity(&src.replace("[4,5,6,7]", "[4,5]"));
+    assert_eq!(err.unwrap().code, "SHK-R007");
 }
