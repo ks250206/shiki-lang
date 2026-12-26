@@ -1891,7 +1891,19 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
       if shapes.TASK_OPERATIONS.contains(b.p.operations[id].item.name) {
         return task_op(b, b.p.operations[id].item.name, args, d)
       }
-      if (b.x.wasi || b.x.hosted) && console_kind(b.p.operations[id].item.name).is_none() {
+      let name = b.p.operations[id].item.name
+      if !b.x.wasi && !b.x.library && (name == "Clock.monotonic_nanos" || name == "Clock.now_millis") {
+        if let Some(id) = b.x.named.get(name) {
+          return Ok(put(b, [call(id)]))
+        }
+        // Keep denied reads in the ordinary Result path, including `?`.
+        let (ready, denied) = wasi_error(b, ty, "permission denied: " + name)
+        let (x, sig) = add_type(ready.x, func_type([], [value_of(b.t, ty)]))
+        let code = flat([imported(x, name), ltee(0), i64c(0), I64_LT_S, IF, denied, END, i32c(0), i32c(2), raw_get(0), struct_new(variant_index(b.t, ty, 0)), END])
+        let (x, read_time) = add_helper(x, sig, [(1, Val.I64)], code)
+        return Ok(put(named(b, name, x, read_time).0, [call(read_time)]))
+      }
+      if (b.x.wasi || b.x.hosted) && console_kind(name).is_none() {
         return wasi_effect(b, b.p.operations[id].item.name, args, ty, span)
       }
       if args.len() != 1 {
@@ -5034,6 +5046,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   if proxy { syscalls = ["shiki_incoming", "shiki_respond"] }
   let mut math = false
   let mut capabilities: Array[String] = []
+  let mut clocks: Array[String] = []
   let mut shared = Val.I32
   let mut take = consoles
   let mut formats = false
@@ -5046,6 +5059,10 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
             return Err(unsupported(inst.result.span, "HTTP proxy operation " + op))
           }
           if op == "$wasi.load" { shared = value_of(t, inst.result.ty) }
+          if !wasi && !library && (op == "Clock.monotonic_nanos" || op == "Clock.now_millis") {
+            if !clocks.contains(op) { clocks = clocks.push(op) }
+            continue
+          }
           let required = match op {
             "Http.request" | "Http.get" | "Http.post" | "Tcp.exchange" | "Dns.resolve" | "Udp.bind" | "Udp.send_to" | "Udp.recv_from" | "Udp.close" => ["shiki_" + op],
             "Cli.args" => ["args_sizes_get", "args_get"],
@@ -5085,6 +5102,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   if waits { syscalls = syscalls.concat(["shiki_io_step", "shiki_io_finish", "shiki_io_release", "shiki_io_cancel", "shiki_io_wait", "shiki_io_now"]) }
   let tasks = !library && (waits || shapes.uses_tasks(p))
   if tasks { take = true }
+  let timers = !wasi && tasks && shapes.performs(p, fn(name: String) { name == "Task.sleep" })
   let closing = !library && uses_iterators(p)
   if library && (math || take) {
     return Err(unsupported(entry.item.span, "host text or math import"))
@@ -5098,7 +5116,8 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   if library { symbols = symbols.concat(syscalls) }
   if !wasi {
     if math { symbols = symbols.push("math") }
-    symbols = symbols.concat(capabilities)
+    symbols = symbols.concat(capabilities).concat(clocks)
+    if timers { symbols = symbols.push("async.wait") }
     if formats { symbols = symbols.push("formats") }
     if take { symbols = symbols.push("take") }
   }
@@ -5133,6 +5152,16 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     let (next, ty) = add_type(x, func_type([Val.I32, Val.I32], [Val.I32]))
     x = next
     entries = entries.concat(import_entry("shiki:" + name.substring(5, name.len()).unwrap(), "call", ty))
+  }
+  for op in clocks {
+    let (next, ty) = add_type(x, func_type([], [Val.I64]))
+    x = next
+    entries = entries.concat(import_entry("shiki:clock", op.split_once(".").unwrap().1, ty))
+  }
+  if timers {
+    let (next, ty) = add_type(x, func_type([Val.I64], []))
+    x = next
+    entries = entries.concat(import_entry("shiki:async", "wait", ty))
   }
   if formats {
     let (next, ty) = add_type(x, func_type([Val.I32, Val.I32], [Val.I32]))
@@ -5245,6 +5274,7 @@ fn task_runtime(p: ir.Program, t: Table, start: Extra) -> Extra {
     Some(wasm_tasks.Io { step: at("step"), finish: at("finish"), release: at("release"), cancel: at("cancel"), wait: at("wait"), now: at("now"), reserve: runtime_index(b.x, 9) })
   } else { None }
   let h = wasm_tasks.Host {
+    timer: syscall_index(x, "async.wait"),
     wasi: x.wasi, io, sync: shapes.performs(p, fn(name: String) { name == "Task.guard" || !name.starts_with("Task.") }), frame: runtime_index(x, FRAME), trap: runtime_index(x, TRAP), print: runtime_index(x, PRINT), take,
     trailer: x.trailer, string: index_of(t, ir.Ty.String), types: x.next, globals: after_handlers(x), helpers: x.first + x.helpers.len(), data: x.data.len(),
   }
@@ -5623,6 +5653,8 @@ pub fn generate_checked(checked: infer.Checked, wasi: Bool, written: Written, di
     }
   }
   match module_bytes(core_opt.optimize(p, disabled)?, wasi, files, [], disabled) {
+    // Even a non-suspending async main has an explicit host permission.
+    Ok(bs) if !wasi && asynchronous => Ok(bs.concat(section(0, name("shiki.async")))),
     Ok(bs) => Ok(bs),
     Err(u) if wasi => Err(resolve.problem("SHK-B001", resolve.Loc { file: u.span.file, start: u.span.start, end: u.span.end }, "unsupported WASI " + u.feature)),
     Err(u) => Err(reject(u)),

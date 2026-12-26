@@ -399,6 +399,9 @@ pub fn provided(table: Table) -> Array[(String, String)] {
       "State" => table.language.cells,
       "$console" => table.language.console_handlers,
       "Async" => table.language.tasks,
+      // Only the two read operations. WASI supplies its own and a component
+      // library takes its clocks from its world (ADR 0432).
+      "Clock" => table.host.services || table.wasm && !table.wasi && !table.library && table.language.coroutines,
       "Stream" => table.host.streams,
       _ => table.host.services,
     }

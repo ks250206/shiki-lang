@@ -1886,11 +1886,34 @@ pub mod wasi_policy;
 #[path = "backend/wasip2.rs"]
 mod wasip2;
 
+/// Like the interpreter, allow reads without a policy. With one, require
+/// an explicit clock grant. WasmGC has no other configurable host services.
+pub fn wasmgc_clock(path: &str) -> Result<bool, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Grants {
+        #[serde(default)]
+        clock: bool,
+    }
+    if path.is_empty() {
+        return Ok(true);
+    }
+    let bytes = fs::read(path).map_err(|e| format!("cannot read policy: {e}"))?;
+    // Serde can also decode a struct from a sequence such as [true].
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err("invalid policy: expected an object".into());
+    }
+    serde_json::from_slice::<Grants>(&bytes)
+        .map(|g| g.clock)
+        .map_err(|e| format!("invalid policy: {e}"))
+}
+
 /// Validate a policy file against the exact target-specific runtime validator.
 /// Shared by Stage 2 `\0policy` checks and `shiki policy check`.
 pub fn validate_policy_for_target(target: &str, path: &str) -> Result<(), String> {
     match target {
         "native" => policy::native_policy(path, "native-core"),
+        "wasm-gc" => wasmgc_clock(path).map(drop),
         "wasm" | "wasi" => wasi_policy::snapshot(path, false).map(drop),
         "wasip2" => wasi_policy::snapshot(path, true).map(drop),
         _ => shiki_interpreter::Policy::load(path)
@@ -2212,8 +2235,11 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
         }
         "wasm-gc" | "wasm" | "wasip2" => {
             let bytes = decode_hex(data)?;
-            let ((args, env), network) =
-                wasi_policy::snapshot(policy, *target == "wasip2").map_err(io::Error::other)?;
+            let ((args, env), network) = wasi_policy::snapshot(
+                if *target == "wasm-gc" { "" } else { policy },
+                *target == "wasip2",
+            )
+            .map_err(io::Error::other)?;
             let services = wasip2::Services::inspect(&bytes)?;
             if *target == "wasm" && services.required() {
                 // Preview 1 shares the direct emitter. Preserve the specific
@@ -2313,7 +2339,12 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                     .arg(runner)
                     .arg(&output)
                     .arg(root.join("trap.json"))
-                    .arg(std::env::var("SHIKI_WASMGC_JS_STRING").unwrap_or_default());
+                    .arg(std::env::var("SHIKI_WASMGC_JS_STRING").unwrap_or_default())
+                    .arg(if wasmgc_clock(policy).map_err(io::Error::other)? {
+                        "allow"
+                    } else {
+                        "deny"
+                    });
             }
             publish(&output, &bytes)
                 .map_err(|e| io::Error::other(format!("cannot write {}: {e}", output.display())))?;

@@ -188,7 +188,26 @@ fn trap_sites_follow_the_callers_files() {
     assert_eq!(position(&sites[2]), None);
 }
 
-pub fn run(bytes: &[u8]) -> Fallible<()> {
+/// The seed can lower immediate awaits without emitting any host import.
+pub fn mark_async(bytes: &mut Vec<u8>) {
+    use wasm_encoder::Section;
+    const NAME: &str = "shiki.async";
+    // The direct Shiki emitter already includes the marker (ADR 0432).
+    if !wasmparser::Parser::new(0)
+        .parse_all(bytes)
+        .any(|part| matches!(part, Ok(wasmparser::Payload::CustomSection(s)) if s.name() == NAME))
+    {
+        wasm_encoder::CustomSection {
+            name: NAME.into(),
+            data: (&[][..]).into(),
+        }
+        .append_to(bytes);
+    }
+}
+
+pub fn run(bytes: &[u8], policy: Option<&str>) -> Fallible<()> {
+    let clock = shiki_compiler::compiler_host::wasmgc_clock(policy.unwrap_or_default())
+        .map_err(|message| Diagnostic::new("SHK-I005", Span::default(), message))?;
     let io = |e: std::io::Error| err(format!("wasm-gc host: {e}"));
     let dir = tempfile::tempdir().map_err(io)?;
     let path = dir.path().join("program.wasm");
@@ -204,6 +223,7 @@ pub fn run(bytes: &[u8]) -> Fallible<()> {
         .arg(&path)
         .arg(&report)
         .arg(&js_string_mode)
+        .arg(if clock { "allow" } else { "deny" })
         .status()
         .map_err(io)?;
     if !status.success() {

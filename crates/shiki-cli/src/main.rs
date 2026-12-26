@@ -1101,7 +1101,11 @@ fn command() -> ExitCode {
     let first = positional.first().map(String::as_str);
     // shiki check takes it to check the Db calls (ADR 0210).
     // A component library embeds it (ADR 0364).
+    if target.as_deref() == Some("wasm-gc") && policy_file.as_deref() == Some("") {
+        return usage_error("expected --policy FILE");
+    }
     if policy_file.is_some()
+        && !(first == Some("run") && target.as_deref() == Some("wasm-gc") && !webgpu)
         && !(first == Some("build") && target.as_deref() == Some("component") && wit.is_some())
         && !matches!(
             (first, target.as_deref()),
@@ -1112,7 +1116,7 @@ fn command() -> ExitCode {
         )
     {
         return usage_error(
-            "--policy is only supported by shiki check, by shiki run and shiki profile on the interpreter and js targets, by shiki run --target native or wasm, by shiki run or build --target wasip2, and by shiki build --target component with --wit",
+            "--policy is only supported by shiki check, by shiki run and shiki profile on the interpreter and js targets, by shiki run --target native, wasm or wasm-gc, by shiki run or build --target wasip2, and by shiki build --target component with --wit",
         );
     }
     #[cfg(not(target_family = "wasm"))]
@@ -3783,9 +3787,17 @@ fn execute(
             });
         let numeric =
             has_numeric_imports() || packed_lanes || backend::differentiates(&diagnostics.original);
+        // Clock also covers Task.sleep. Preserve the seed's existing
+        // scheduler when it can handle the program, and use the direct
+        // Shiki emitter for clock reads that it cannot lower.
+        let async_main = program
+            .functions
+            .iter()
+            .find(|f| f.asynchronous && matches!(f.name.text.as_str(), "main" | "@::main"));
+        let clock = async_main.is_some_and(|f| f.effects.labels.contains("Clock"));
         // Another emitter would only hide a compiler bug in this one.
         let bug = |d: &Diagnostic| d.code == shiki_interpreter::ir::INTERNAL;
-        let bytes = if packed_lanes
+        let mut bytes = if packed_lanes
             && bindings.is_none()
             && pipeline::requested() != pipeline::Requested::Legacy
         {
@@ -3809,7 +3821,7 @@ fn execute(
                     }
                 },
             }
-        } else if numeric
+        } else if (numeric || clock)
             && bindings.is_none()
             && pipeline::requested() != pipeline::Requested::Legacy
         {
@@ -3835,8 +3847,11 @@ fn execute(
         } else {
             pipeline::wasmgc(cmd, &checked, bindings.is_some()).map_err(located)?
         };
+        if async_main.is_some() {
+            backend::wasmgc::mark_async(&mut bytes);
+        }
         if cmd == "run" {
-            backend::wasmgc::run(&bytes).map_err(located)?;
+            backend::wasmgc::run(&bytes, policy_file).map_err(located)?;
         } else {
             let dest = frontend::wasm_build_destination(
                 Some(&project.entry),

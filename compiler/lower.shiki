@@ -9047,6 +9047,8 @@ const TIMEOUT: Int = 2
 pub const BATCH: Int = 3
 // `Task.run` for an operation of the host, which a cleanup can reach too.
 const HOSTED: Int = 5
+// Re-entrant WasmGC root group (ADR 0432).
+const WASMGC_DRIVER: Int = 6
 
 fn wait(cx: Context, co: Coro, s: State, at: ir.Span, kind: Int, x: Int) -> Out {
   let (s, k) = int_value(s, at, kind)
@@ -9616,7 +9618,10 @@ fn driver(cx: Context, jobs: mono.Queue, index: Int, signature: ir.Signature, in
   let c = Child { entry, row: signature.row, frame, start, ty: cx.result }
   let s = spawn(cx, s, at, c)?
   let (s, zero) = int_value(s, at, 0)
-  let (s, _) = perform(cx, s, at, "Task.run", [zero, zero], Ty.Int)?
+  // Only this synthetic driver can be re-entered at a host timer. A
+  // synchronous Task.run inside user code must keep its own stack.
+  let (s, kind) = if cx.p.table.wasm && !cx.p.table.wasi { int_value(s, at, WASMGC_DRIVER) } else { (s, zero) }
+  let (s, _) = perform(cx, s, at, "Task.run", [kind, zero], Ty.Int)?
   let (s, v) = take(cx, s, at, c, zero)?
   let s = cfg.finish(s, at, Exit.Return(v))
   Ok((ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
