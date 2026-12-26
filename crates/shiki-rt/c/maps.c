@@ -41,16 +41,21 @@ static uint64_t key_hash(Slot v, size_t *budget) {
   if (v.kind == NICHE_OPT)
     return v.owner ? mix_word(1 + key_hash(project(v, 0), budget)) : 0;
   uint64_t h = v.kind == TENSOR ? 0 : (uint64_t)v.word;
-  if (is_niche(v.kind) || v.kind == INLINE)
+  if (is_niche(v.kind))
     h ^= mix_word(key_hash(project(v, 0), budget));
+  // A Some captured outside AD can be INLINE while the same key on
+  // the tape is boxed. Hash the same tag, arity and projected child,
+  // including when the traversal budget ends before that child.
   if (v.kind == ARRAY || v.kind == BYTE_ARRAY || v.kind == RECORD ||
-      v.kind == VARIANT || v.kind == TENSOR) {
-    size_t n = logical_len(v);
+      v.kind == VARIANT || v.kind == INLINE || v.kind == TENSOR) {
+    size_t n = v.kind == INLINE ? 1 : logical_len(v);
     h ^= mix_word(n);
     // The order of a nested collection was prepared when the key was
     // checked, independently of insertion order and physical storage.
-    for (size_t i = 0; i < n && *budget; ++i)
-      h = mix_word(h ^ key_hash(logical_field(v, i), budget));
+    for (size_t i = 0; i < n && *budget; ++i) {
+      Slot child = v.kind == INLINE ? project(v, 0) : logical_field(v, i);
+      h = mix_word(h ^ key_hash(child, budget));
+    }
   }
   return mix_word(h);
 }

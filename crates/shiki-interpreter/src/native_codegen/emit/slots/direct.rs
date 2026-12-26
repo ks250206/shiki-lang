@@ -163,10 +163,14 @@ fn convention(
     f: &Function,
     plan: &abi::Frame,
     composite: bool,
+    adapter: bool,
 ) -> Result<DirectCall, (&'static str, Option<Repr>)> {
     use Intrinsic::*;
     let repr = |v: &ValueId| plan.values.get(v).copied();
     let mut mixed = false;
+    if adapter {
+        return Err(("ad-adapter", None));
+    }
     if f.declaration.is_some() {
         return Err(("declaration", None));
     }
@@ -294,17 +298,20 @@ pub(in crate::native_codegen) fn direct_calls(
     max_results: usize,
     plans: &[abi::Frame],
     composite: bool,
+    is_adapter: impl Fn(usize) -> bool,
 ) -> Vec<Result<DirectCall, Exclusion>> {
     let funcs = &p.functions;
     let mut callers = vec![vec![]; funcs.len()];
     let mut out: Vec<_> = funcs
         .iter()
         .zip(plans)
-        .map(|(f, plan)| {
-            convention(f, plan, composite).or_else(|(why, r)| {
+        .enumerate()
+        .map(|(n, (f, plan))| {
+            let adapter = is_adapter(n);
+            convention(f, plan, composite, adapter).or_else(|(why, r)| {
                 if heap_calls
                     && composite
-                    && let Some(call) = heap::convention(p, f, plan)
+                    && let Some(call) = heap::convention(p, f, plan, adapter)
                 {
                     return Ok(call);
                 }
@@ -337,7 +344,7 @@ pub(in crate::native_codegen) fn direct_calls(
     while let Some(id) = heap_work.pop() {
         for &n in &callers[id] {
             if out[n].as_ref().is_ok_and(|c| c.heap.is_none()) {
-                out[n] = heap::convention(p, &funcs[n], &plans[n])
+                out[n] = heap::convention(p, &funcs[n], &plans[n], is_adapter(n))
                     .ok_or_else(|| Exclusion::Callee(funcs[id].signature.item.name.clone()));
                 if out[n].is_ok() {
                     heap_work.push(n);
@@ -732,7 +739,14 @@ fn main() effects { Console } {
             ("aarch64-apple-darwin", 4),
             ("aarch64-unknown-linux-gnu", 4),
         ] {
-            let calls = direct_calls(&p, true, direct_result_limit(target), &plan.functions, true);
+            let calls = direct_calls(
+                &p,
+                true,
+                direct_result_limit(target),
+                &plan.functions,
+                true,
+                |_| false,
+            );
             for (name, lanes) in [("one", 1), ("two", 2), ("four", 4), ("five", 5)] {
                 let n = p
                     .functions
@@ -751,6 +765,25 @@ fn main() effects { Console } {
     }
 
     #[test]
+    fn adapter_ids_require_frames_even_with_direct_eligible_bodies() {
+        let p = core(
+            r#"
+fn square(x: F64) -> F64 { x * x }
+fn head(xs: Array[Int]) -> Int { xs[0] }
+fn main() {}
+"#,
+        );
+        let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
+        let calls = direct_calls(&p, true, 4, &plan.functions, true, |_| false);
+        assert!(calls[0].as_ref().unwrap().heap.is_none());
+        assert!(calls[1].as_ref().unwrap().heap.is_some());
+        let adapters = direct_calls(&p, true, 4, &plan.functions, true, |n| n < 2);
+        for call in &adapters[..2] {
+            assert!(matches!(call, Err(Exclusion::Root("ad-adapter", None))));
+        }
+    }
+
+    #[test]
     fn both_prelude_spellings_keep_their_native_kernels() {
         let mut p = core(
             r#"
@@ -764,7 +797,7 @@ fn main() {}
             for (f, name) in p.functions.iter_mut().zip(["char_offset", "array_join"]) {
                 f.signature.item.name = format!("{module}::{name}");
             }
-            let calls = direct_calls(&p, true, 4, &plan.functions, true);
+            let calls = direct_calls(&p, true, 4, &plan.functions, true, |_| false);
             let builtin = module != "user";
             assert_eq!(
                 prelude_kernel(&p, &p.functions[0], Repr::Number(Scalar::I64)),

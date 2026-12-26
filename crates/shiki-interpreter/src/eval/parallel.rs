@@ -30,7 +30,9 @@ impl Vm<'_> {
         job.run(
             // Keep ordinary callbacks above reserve_stack's growth threshold.
             2 * crate::STACK_RESERVE + (16 << 20),
-            self.fuel.is_none() && self.handlers.is_empty(),
+            // Tracked values index the recording thread's tape. Keep all
+            // canonical leaves here, even when only a capture is tracked.
+            self.fuel.is_none() && self.handlers.is_empty() && !crate::autodiff::active(),
             |range| {
                 let mut out = std::io::sink();
                 let mut vm = Vm {

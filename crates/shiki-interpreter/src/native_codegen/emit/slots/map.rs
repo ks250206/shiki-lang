@@ -1290,6 +1290,7 @@ fn main() effects { Console } {
                     4,
                     &plan.functions,
                     option_repr,
+                    |_| false,
                 )
                 .into_iter()
                 .map(Result::ok)
