@@ -1101,7 +1101,14 @@ fn param(ptr: Type, s: Scalar) -> AbiParam {
     })
 }
 
+/// Mirror the object imports and the network executor when selecting
+/// SHIKI_PARALLEL. Database-only host calls need no worker.
+pub fn parallel_execution(scheduler: bool, tasks: bool, network: bool) -> bool {
+    scheduler || tasks || network
+}
+
 struct Runtime {
+    parallel: bool,
     adapters: ad::Adapters,
     /// The convention of each frameless function, for both sides (#610).
     direct: Vec<Option<emit::slots::DirectCall>>,
@@ -1172,6 +1179,11 @@ fn generate_internal<M: Module>(
     bootstrap: bool,
     loop_mode: emit::slots::LoopMode,
 ) -> Result<Generated, Error> {
+    let parallel = parallel_execution(
+        m.get_name("shiki_rt_parallel").is_some(),
+        m.get_name("shiki_rt_task").is_some(),
+        !bootstrap && net::network(program.program()),
+    );
     let mut adapters = ad::Adapters::new();
     let lowered = ad::lower(program.program(), &mut adapters)?;
     let mut config = config;
@@ -1218,6 +1230,7 @@ fn generate_internal<M: Module>(
         PointerWidth::Bits32
     };
     let mut rt = Runtime {
+        parallel,
         adapters,
         direct: vec![],
         exclusions: vec![],

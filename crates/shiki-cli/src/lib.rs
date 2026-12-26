@@ -377,7 +377,8 @@ fn emit_input_at(
         .is_none()
         .then(|| native_codegen::net::defines(&input.core))
         .flatten();
-    let tasks = imports.tasks || net.as_ref().is_some_and(|(_, network)| *network);
+    let network = net.as_ref().is_some_and(|(_, network)| *network);
+    let tasks = imports.tasks || network;
     if tasks {
         // ADR 0352. A task may run on any thread, so counters are atomic.
         prefix.push_str("#define SHIKI_TASKS 1\n");
@@ -415,7 +416,7 @@ fn emit_input_at(
     {
         prefix.push_str(&format!("#define SHIKI_FOLDED_CHECKS {folded}\n"));
     }
-    if imports.parallel || tasks {
+    if native_codegen::parallel_execution(imports.parallel, imports.tasks, network) {
         prefix.push_str("#define SHIKI_PARALLEL 1\n");
         write(dir, "parallel", b"")?;
     }

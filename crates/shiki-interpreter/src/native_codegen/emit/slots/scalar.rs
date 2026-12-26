@@ -162,7 +162,7 @@ impl<M: Module> Slots<'_, '_, M> {
         self.body
             .b
             .ins()
-            .load(ty, MemFlagsData::new(), addr, offset)
+            .load(ty, MemFlagsData::trusted(), addr, offset)
     }
 
     // Entry arguments, switch projections and successful runtime results
@@ -497,7 +497,7 @@ impl<M: Module> Slots<'_, '_, M> {
         let owner = self.load(source, OWNER, I64);
         let borrowed = self.load(source, BORROWED, I32);
         let b = &mut self.body.b;
-        let flags = MemFlagsData::new();
+        let flags = MemFlagsData::trusted();
         let limit = if index.is_some() {
             len
         } else {
@@ -510,7 +510,11 @@ impl<M: Module> Slots<'_, '_, M> {
         let base = b.ins().load(I64, flags, owner, FIELDS);
         let full = b.ins().icmp(IntCC::Equal, data, base);
         // Header.strong is atomic in programs using parallel workers.
-        let strong = b.ins().atomic_load(I64, flags, owner);
+        let strong = if self.body.rt.parallel {
+            b.ins().atomic_load(I64, MemFlagsData::trusted(), owner)
+        } else {
+            b.ins().load(I64, MemFlagsData::trusted(), owner, 0)
+        };
         let unique = b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
         let ok = b.ins().band(fits, owned);
         let ok = b.ins().band(ok, dense);
@@ -541,7 +545,8 @@ impl<M: Module> Slots<'_, '_, M> {
             // A dead result without an owner leaves its word, inner kind and
             // borrow mark behind. Every other writer replaces a whole Slot.
             b.ins().store(flags, zero, dst, 0);
-            b.ins().store(flags, zero, dst, BORROWED);
+            // BORROWED is only 4-byte aligned.
+            b.ins().store(MemFlagsData::new(), zero, dst, BORROWED);
         }
         b.ins().store(flags, array, dst, KIND);
         b.ins().store(flags, owner, dst, OWNER);
