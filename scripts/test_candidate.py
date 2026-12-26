@@ -10,8 +10,10 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 from candidate import (CLI_BIN_ARGS, CLI_GPU_BRIDGE_PACKAGES, EXE, NATIVE_PROVIDER_PACKAGES, ROOT,
-                       SAMPLES, build, main, notices, pack, prepare_stage2, reuse_stage2, smoke,
-                       stage_prepared, stage_wasi, target_dependencies, unpack)
+                       SAMPLES, WASI_DOMAIN_MODULES, WASI_PROVIDER_DOMAINS, WASI_PROVIDER_PROFILE,
+                       build, main, notices, pack, prepare_stage2, reuse_stage2, smoke,
+                       stage_prepared, stage_wasi, strip_wasm_custom_sections, target_dependencies,
+                       unpack)
 
 
 class CandidateTest(unittest.TestCase):
@@ -325,7 +327,11 @@ class WasiTest(unittest.TestCase):
         self.target = self.root / "custom-target"
         self.release = self.target / "wasm32-wasip1/release"
         self.bundle = self.root / "wasi"
-        self.modules = {"shiki.wasm": b"runner", "shiki_providers.wasm": b"providers"}
+        self.modules = {
+            "shiki.wasm": b"runner",
+            "shiki_providers.wasm": b"providers",
+            **{name: f"domain:{name}".encode() for name in WASI_DOMAIN_MODULES},
+        }
         self.record = dict(name="guest", version="1", source="registry")
         self.cache = self.root / "registry/guest"
         self.package = dict(self.record, license="MIT", repository=None,
@@ -353,13 +359,30 @@ class WasiTest(unittest.TestCase):
                                                     dict(self.record, id="linux-guest"),
                                                     dict(runner, id="linux-runner"),
                                                     dict(self.record, id="dev", name="dev")]})]
-        artifacts.side_effect = [[{"package_id": "linux-guest"}],
-                                 [{"package_id": workspace}, {"package_id": "linux-guest"},
-                                  {"package_id": "linux-runner"}]]
+        artifacts.side_effect = [
+            [{"package_id": "linux-guest"}],
+            *([[{"package_id": "linux-guest"}]] * len(WASI_PROVIDER_DOMAINS)),
+            [{"package_id": workspace}, {"package_id": "linux-guest"},
+             {"package_id": "linux-runner"}],
+        ]
         with patch("sys.argv", ["candidate.py", "--export-wasi-dir", str(self.bundle)]):
             main()
-        provider_call, runner_call = artifacts.call_args_list
-        self.assertEqual(provider_call, call("shiki-providers", "--target", "wasm32-wasip1"))
+        provider_call = artifacts.call_args_list[0]
+        domain_calls = artifacts.call_args_list[1:-1]
+        runner_call = artifacts.call_args_list[-1]
+        self.assertEqual(
+            provider_call,
+            call("shiki-providers", "--target", "wasm32-wasip1", profile=WASI_PROVIDER_PROFILE),
+        )
+        self.assertEqual(
+            domain_calls,
+            [
+                call("shiki-providers", "--target", "wasm32-wasip1",
+                     "--no-default-features", "--features", features,
+                     profile=WASI_PROVIDER_PROFILE)
+                for _, features in WASI_PROVIDER_DOMAINS
+            ],
+        )
         self.assertEqual(runner_call.args, ("shiki-cli", "--bin", "shiki", "--target", "wasm32-wasip1"))
         self.assertEqual(runner_call.kwargs["env"]["CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS"],
                          "-C link-arg=-zstack-size=33554432 -C strip=symbols")
@@ -367,6 +390,19 @@ class WasiTest(unittest.TestCase):
         for name, data in self.modules.items():
             self.assertEqual((self.bundle / name).read_bytes(), data)
         self.assertEqual((self.bundle / "revision").read_text(encoding="utf-8"), "revision")
+
+    def test_strip_wasm_custom_sections_drops_name_and_producers_only(self):
+        def custom(name, payload):
+            raw_name = name.encode()
+            body = bytes([len(raw_name)]) + raw_name + payload
+            return bytes([0, len(body)]) + body
+
+        header = b"\0asm\x01\0\0\0"
+        type_section = b"\x01\x01\x00"
+        keep_custom = custom("shiki.meta", b"ok")
+        wasm = header + type_section + custom("name", b"syms") + custom("producers", b"rustc") + keep_custom
+        self.assertEqual(strip_wasm_custom_sections(wasm), header + type_section + keep_custom)
+        self.assertEqual(strip_wasm_custom_sections(b"not-wasm"), b"not-wasm")
 
     def prepare_checkout(self):
         (self.target / "release").mkdir(parents=True)
@@ -450,13 +486,15 @@ class WasiTest(unittest.TestCase):
         packages = [dict(self.package, id="guest"), {"id": "cli", "source": None}]
         metadata = json.dumps({"target_directory": str(self.target), "packages": packages})
         run.side_effect = ["revision", metadata, "host: host", metadata, str(self.root), "rustc 1"]
-        artifacts.side_effect = [[], [], [], [{"package_id": "guest"}],
+        artifacts.side_effect = [[], *([[]] * len(WASI_PROVIDER_DOMAINS)), [], [], [{"package_id": "guest"}],
                                  [{"package_id": "cli", "executable": str(self.root / EXE)}]]
         with patch("sys.argv", ["candidate.py", "--target", "host", "--output", str(self.root)]):
             main()
         self.prepare.assert_called_once()
         self.assertEqual([c.args for c in artifacts.call_args_list if "--target" in c.args], [
             ("shiki-providers", "--target", "wasm32-wasip1"),
+            *[("shiki-providers", "--target", "wasm32-wasip1", "--no-default-features", "--features", features)
+              for _, features in WASI_PROVIDER_DOMAINS],
             ("shiki-cli", "--bin", "shiki", "--target", "wasm32-wasip1"),
         ])
         self.assertEqual([c.args for c in artifacts.call_args_list if "--target" not in c.args], [

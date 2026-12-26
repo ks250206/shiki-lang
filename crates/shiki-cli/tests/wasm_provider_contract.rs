@@ -543,7 +543,8 @@ true
     // A program importing provider-facade standard modules but using only
     // their pure operations must stay at the provider-free baseline ceiling.
     // A provider-using positive control proves the ceilings distinguish a
-    // linked reactor (two memories, >1 MiB data, megabytes of code).
+    // linked reactor (two memories, substantial reactor data and code — even
+    // with the compact single-domain crypto reactor of ADR 0414).
     let pure = dir.path().join("pure-wasi.shiki");
     fs::write(
         &pure,
@@ -616,12 +617,13 @@ fn main() effects { Console } {
             control_artifact.memories
         );
         assert!(
-            control_artifact.data_bytes > 1_000_000,
-            "{target} control: expected reactor data, got {}",
-            control_artifact.data_bytes
+            control_artifact.data_bytes > artifact.data_bytes + 32 * 1024,
+            "{target} control: expected reactor data, got {} (pure {})",
+            control_artifact.data_bytes,
+            artifact.data_bytes
         );
         assert!(
-            control_bytes.len() > 2_000_000 && control_bytes.len() > bytes.len() * 20,
+            control_bytes.len() > ceiling * 2 && control_bytes.len() > bytes.len() * 4,
             "{target} control: linked reactor not reflected in size (control {}, pure {})",
             control_bytes.len(),
             bytes.len()
@@ -846,5 +848,92 @@ fn unicode_normalization_is_linked_only_when_used() {
         assert_no_provider_imports(target, &artifact);
         assert_eq!(artifact.memories, 1, "{target}");
         assert!(bytes.len() < 128 * 1024, "{target}: {}", bytes.len());
+    }
+}
+
+/// ADR 0414. Single-domain `std.exact` and `std.regex` programs select compact
+/// domain reactors when built and stay far below the full reactor size while
+/// producing exact interpreter output on WASI Preview 1 and WASI 0.2.
+#[test]
+fn domain_split_reactors_shrink_exact_and_regex_wasi_outputs() {
+    if !wasmtime_available() {
+        assert!(!require_wasi(), "missing Wasmtime");
+        eprintln!("skipping domain-split WASI test: Wasmtime unavailable");
+        return;
+    }
+    let stage2 = stage2_available();
+    if require_wasi() && !stage2 {
+        panic!("SHIKI_REQUIRE_WASI requires embedded or external Stage 2");
+    }
+    let modes = wasi_modes(stage2, stage0_wasip2_available());
+    if modes.is_empty() {
+        eprintln!("skipping domain-split WASI test: no Stage 2 or Stage 0 source compiler");
+        return;
+    }
+    let has_domain_reactors = cfg!(all(
+        shiki_provider_domain_exact,
+        shiki_provider_domain_pattern
+    )) || (Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/wasm32-wasip1/release/shiki_providers_exact.wasm")
+        .is_file()
+        && Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/wasm32-wasip1/release/shiki_providers_pattern.wasm")
+            .is_file());
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "exact",
+            r#"import std.exact
+fn main() effects { Console } {
+  let a = exact.bigint("123456789012345678901234567890").unwrap()
+  let b = exact.bigint("987654321098765432109876543210").unwrap()
+  println(a.mul(b).unwrap().format())
+}
+"#,
+            "121932631137021795226185032733622923332237463801111263526900\n",
+            1_000_000usize,
+        ),
+        (
+            "regex",
+            r##"import std.regex
+fn main() effects { Console } {
+  println(regex.find_all("a[bc]+", "ab acc a abb").unwrap().len())
+  println(regex.replace_all("[0-9]+", "v12-34", "#").unwrap())
+}
+"##,
+            "3\nv#-#\n",
+            1_800_000usize,
+        ),
+    ];
+    for (name, src, expected, compact_ceiling) in cases {
+        let source = dir.path().join(format!("{name}.shiki"));
+        fs::write(&source, src).unwrap();
+        for &(target, force_stage0) in &modes {
+            let out = dir
+                .path()
+                .join(format!("{name}-{target}-{force_stage0}.wasm"));
+            let bytes = build_on(&source, target, &out, force_stage0);
+            let artifact = inspect_bytes(&bytes);
+            assert_no_provider_imports(target, &artifact);
+            assert!(
+                artifact.memories >= 2,
+                "{name}/{target}: expected guest+provider memories, got {}",
+                artifact.memories
+            );
+            if has_domain_reactors {
+                assert!(
+                    bytes.len() < compact_ceiling,
+                    "{name}/{target}: expected compact domain reactor (< {compact_ceiling}), got {}",
+                    bytes.len()
+                );
+            }
+            let output = run_artifact(&out, target);
+            assert!(
+                output.status.success(),
+                "{name}/{target}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        }
     }
 }

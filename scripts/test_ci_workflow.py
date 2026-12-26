@@ -598,8 +598,31 @@ class WorkflowStructureTests(unittest.TestCase):
             ),
             "platform-native must download shiki-wasi-artifacts",
         )
-        for step in steps:
-            self.assertNotIn("wasm32-wasip1", step.get("run", ""))
+        self.assertNotIn("wasm32-wasip1", "\n".join(s.get("run", "") for s in steps))
+
+    def test_wasi_artifacts_exports_full_and_domain_reactors(self):
+        import candidate
+
+        self.assertIn("shiki_providers.wasm", candidate.WASI_MODULES)
+        for domain in ("exact", "pattern", "crypto", "compress", "formats", "unicode"):
+            self.assertIn(f"shiki_providers_{domain}.wasm", candidate.WASI_MODULES)
+
+        for wf_name, artifact_name in (
+            ("ci.yml", "shiki-wasi-artifacts"),
+            ("release.yml", "release-wasi-artifacts"),
+        ):
+            wf = _load_yaml(WORKFLOWS_DIR / wf_name)
+            steps = wf["jobs"]["wasi-artifacts"]["steps"]
+            runs = "\n".join(s.get("run", "") for s in steps)
+            self.assertIn("scripts/candidate.py --export-wasi-dir dist/wasi", runs, wf_name)
+            self.assertTrue(
+                any(
+                    s.get("with", {}).get("name") == artifact_name
+                    and s.get("with", {}).get("path") == "dist/wasi/*"
+                    for s in steps
+                ),
+                f"{wf_name}: wasi-artifacts must upload dist/wasi/* as {artifact_name}",
+            )
 
     def test_wasmtime_consolidated_into_sha256_composite_action(self):
         action_text = (ACTIONS_DIR / "install-wasmtime" / "action.yml").read_text(encoding="utf-8")

@@ -1,11 +1,123 @@
 //! Link a Preview 1 guest and the ADR 0313 reactor in memory. The guest
 //! owns memory zero. Provider buffers live in private memory one.
-use std::{collections::BTreeMap, convert::Infallible, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    io,
+};
 use wasm_encoder::{
     self as enc,
     reencode::{Error, Reencode},
 };
 use wasmparser::{Parser, Payload, TypeRef};
+
+/// Compact single-domain WASI provider reactors (ADR 0414).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Domain {
+    Exact,
+    Pattern,
+    Crypto,
+    Compress,
+    Formats,
+    Unicode,
+}
+
+impl Domain {
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::Exact => "shiki_providers_exact.wasm",
+            Self::Pattern => "shiki_providers_pattern.wasm",
+            Self::Crypto => "shiki_providers_crypto.wasm",
+            Self::Compress => "shiki_providers_compress.wasm",
+            Self::Formats => "shiki_providers_formats.wasm",
+            Self::Unicode => "shiki_providers_unicode.wasm",
+        }
+    }
+}
+
+/// Inspect a compiled WASI guest module's data segments to decide whether a
+/// single compact domain reactor suffices (ADR 0414).
+///
+/// Every Shiki provider call encodes its domain name (and, for `compute_std`
+/// calls through `"science"`, its `"Owner.op"` builtin name) from a static
+/// `Op.Text` data segment. This scanner is therefore a conservative
+/// over-approximation: it returns `Some(domain)` only when every reachable
+/// domain maps to that single compact reactor, and `None` (full reactor
+/// fallback) whenever multiple domains, an unsplit domain, or an unrecognized
+/// `science` invocation may be present.
+pub fn select_domain(bytes: &[u8]) -> io::Result<Option<Domain>> {
+    let mut domains = BTreeSet::new();
+    let mut saw_science = false;
+    let mut saw_unsplit = false;
+    let mut science_ops = 0usize;
+    for part in Parser::new(0).parse_all(bytes) {
+        if let Payload::DataSection(section) = part.map_err(io::Error::other)? {
+            for data in section {
+                let data = data.map_err(io::Error::other)?;
+                match data.data {
+                    b"exact" => {
+                        domains.insert(Domain::Exact);
+                    }
+                    b"pattern" => {
+                        domains.insert(Domain::Pattern);
+                    }
+                    b"crypto" => {
+                        domains.insert(Domain::Crypto);
+                    }
+                    b"compress" => {
+                        domains.insert(Domain::Compress);
+                    }
+                    b"formats" => {
+                        domains.insert(Domain::Formats);
+                    }
+                    b"unicode" => {
+                        domains.insert(Domain::Unicode);
+                    }
+                    b"calendar" | b"raster" | b"binary" => {
+                        saw_unsplit = true;
+                    }
+                    b"science" => {
+                        saw_science = true;
+                    }
+                    other => {
+                        if let Ok(text) = std::str::from_utf8(other)
+                            && let Some((owner, _)) = text.split_once('.')
+                        {
+                            match owner {
+                                "BigInt" | "BigFloat" | "Rational" | "Decimal" | "Interval" => {
+                                    domains.insert(Domain::Exact);
+                                    science_ops += 1;
+                                }
+                                "Regex" => {
+                                    domains.insert(Domain::Pattern);
+                                    science_ops += 1;
+                                }
+                                "Crypto" | "Hash" => {
+                                    domains.insert(Domain::Crypto);
+                                    science_ops += 1;
+                                }
+                                "Compress" => {
+                                    domains.insert(Domain::Compress);
+                                    science_ops += 1;
+                                }
+                                "Calendar" | "Raster" | "Bytes" | "Uuid" | "Digest" | "Random"
+                                | "Linear" | "Eis" | "Cnn" | "Safetensors" | "SciFormat" => {
+                                    saw_unsplit = true;
+                                    science_ops += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if saw_unsplit || (saw_science && science_ops == 0) || domains.len() != 1 {
+        return Ok(None);
+    }
+    Ok(domains.into_iter().next())
+}
 
 #[derive(Default)]
 struct Layout {
@@ -272,6 +384,69 @@ pub fn reactor() -> io::Result<Vec<u8>> {
     ))
     .map_err(|e| io::Error::other(format!("cannot read shiki_providers.wasm: {e}")))
 }
+
+#[cfg(not(shiki_providers))]
+fn read_reactor_in_dir(
+    dir: &std::path::Path,
+    domain: Option<Domain>,
+    fallback: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<u8>> {
+    if let Some(domain) = domain {
+        let path = dir.join(domain.file_name());
+        match std::fs::read(&path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "cannot read {}: {e}",
+                    domain.file_name()
+                )));
+            }
+        }
+    }
+    fallback()
+}
+
+/// Select the compact single-domain reactor when available, falling back
+/// seamlessly to full `shiki_providers.wasm` when absent or multi-domain.
+pub fn reactor_for(domain: Option<Domain>) -> io::Result<Vec<u8>> {
+    #[cfg(shiki_providers)]
+    {
+        if let Some(domain) = domain
+            && let Some(bytes) = domain_reactor(domain)
+        {
+            return Ok(bytes);
+        }
+        reactor()
+    }
+    #[cfg(not(shiki_providers))]
+    {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/wasm32-wasip1/release");
+        read_reactor_in_dir(&dir, domain, reactor)
+    }
+}
+
+#[cfg(shiki_providers)]
+fn domain_reactor(domain: Domain) -> Option<Vec<u8>> {
+    let embedded: Option<&'static [u8]> = match domain {
+        #[cfg(shiki_provider_domain_exact)]
+        Domain::Exact => Some(include_bytes!(env!("SHIKI_PROVIDER_WASI_EXACT"))),
+        #[cfg(shiki_provider_domain_pattern)]
+        Domain::Pattern => Some(include_bytes!(env!("SHIKI_PROVIDER_WASI_PATTERN"))),
+        #[cfg(shiki_provider_domain_crypto)]
+        Domain::Crypto => Some(include_bytes!(env!("SHIKI_PROVIDER_WASI_CRYPTO"))),
+        #[cfg(shiki_provider_domain_compress)]
+        Domain::Compress => Some(include_bytes!(env!("SHIKI_PROVIDER_WASI_COMPRESS"))),
+        #[cfg(shiki_provider_domain_formats)]
+        Domain::Formats => Some(include_bytes!(env!("SHIKI_PROVIDER_WASI_FORMATS"))),
+        #[cfg(shiki_provider_domain_unicode)]
+        Domain::Unicode => Some(include_bytes!(env!("SHIKI_PROVIDER_WASI_UNICODE"))),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    };
+    embedded.map(|bytes| bytes.to_vec())
+}
 pub fn native() -> io::Result<Vec<u8>> {
     #[cfg(shiki_providers)]
     return Ok(include_bytes!(env!("SHIKI_PROVIDER_NATIVE")).to_vec());
@@ -390,4 +565,109 @@ fn provider_name_in_custom_section_is_not_an_import() {
     imports.import("shiki:providers", "exchange", enc::EntityType::Function(0));
     module.section(&imports);
     assert!(imports_providers(module.as_slice()).unwrap());
+}
+
+#[cfg(test)]
+fn module_with_data(segments: &[&[u8]]) -> Vec<u8> {
+    let mut module = enc::Module::new();
+    let mut data = enc::DataSection::new();
+    for seg in segments {
+        data.passive(seg.iter().copied());
+    }
+    module.section(&data);
+    module.finish()
+}
+
+#[test]
+fn select_domain_picks_single_supported_domain_and_falls_back_conservatively() {
+    assert_eq!(
+        select_domain(&module_with_data(&[
+            b"science",
+            b"BigInt.parse",
+            b"BigInt.mul"
+        ]))
+        .unwrap(),
+        Some(Domain::Exact)
+    );
+    assert_eq!(
+        select_domain(&module_with_data(&[b"science", b"Regex.find_all"])).unwrap(),
+        Some(Domain::Pattern)
+    );
+    assert_eq!(
+        select_domain(&module_with_data(&[b"science", b"Crypto.hmac_sha256"])).unwrap(),
+        Some(Domain::Crypto)
+    );
+    assert_eq!(
+        select_domain(&module_with_data(&[b"science", b"Hash.sha256"])).unwrap(),
+        Some(Domain::Crypto)
+    );
+    assert_eq!(
+        select_domain(&module_with_data(&[b"science", b"Compress.gzip_compress"])).unwrap(),
+        Some(Domain::Compress)
+    );
+    assert_eq!(
+        select_domain(&module_with_data(&[b"formats", b"decode_toml"])).unwrap(),
+        Some(Domain::Formats)
+    );
+    assert_eq!(
+        select_domain(&module_with_data(&[b"unicode", b"normalize"])).unwrap(),
+        Some(Domain::Unicode)
+    );
+    // Multi-domain falls back to full reactor.
+    assert_eq!(
+        select_domain(&module_with_data(&[
+            b"science",
+            b"BigInt.pow",
+            b"Compress.gzip_compress",
+        ]))
+        .unwrap(),
+        None
+    );
+    // Unsplit domain falls back to full reactor.
+    assert_eq!(
+        select_domain(&module_with_data(&[b"science", b"Calendar.parse"])).unwrap(),
+        None
+    );
+    assert_eq!(
+        select_domain(&module_with_data(&[b"science", b"Digest.hash"])).unwrap(),
+        None
+    );
+    // Unrecognized science call without known op falls back to full reactor.
+    assert_eq!(
+        select_domain(&module_with_data(&[b"science"])).unwrap(),
+        None
+    );
+    // Empty data falls back to full reactor.
+    assert_eq!(select_domain(&module_with_data(&[])).unwrap(), None);
+}
+
+#[cfg(not(shiki_providers))]
+#[test]
+fn reactor_selection_uses_domain_when_present_and_falls_back_when_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let fallback = || Ok(b"full-reactor".to_vec());
+    // Missing domain reactor falls back seamlessly to full reactor.
+    assert_eq!(
+        read_reactor_in_dir(dir.path(), Some(Domain::Exact), fallback).unwrap(),
+        b"full-reactor"
+    );
+    // Present domain reactor is selected for matching single-domain guest.
+    std::fs::write(
+        dir.path().join("shiki_providers_exact.wasm"),
+        b"exact-reactor",
+    )
+    .unwrap();
+    assert_eq!(
+        read_reactor_in_dir(dir.path(), Some(Domain::Exact), fallback).unwrap(),
+        b"exact-reactor"
+    );
+    // Multi-domain (None) or another missing domain still uses full reactor.
+    assert_eq!(
+        read_reactor_in_dir(dir.path(), None, fallback).unwrap(),
+        b"full-reactor"
+    );
+    assert_eq!(
+        read_reactor_in_dir(dir.path(), Some(Domain::Pattern), fallback).unwrap(),
+        b"full-reactor"
+    );
 }

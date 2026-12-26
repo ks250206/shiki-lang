@@ -2312,7 +2312,14 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                     }
                     return Err(io::Error::new(io::ErrorKind::InvalidData, e));
                 }
-                let linked = crate::provider_link::link(bytes, crate::provider_link::reactor)?;
+                let domain = if providers {
+                    crate::provider_link::select_domain(&bytes)?
+                } else {
+                    None
+                };
+                let linked = crate::provider_link::link(bytes, || {
+                    crate::provider_link::reactor_for(domain)
+                })?;
                 if providers {
                     route::note("provider_linked", by, serde_json::json!({}));
                 }
