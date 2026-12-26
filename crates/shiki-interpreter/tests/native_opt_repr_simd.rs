@@ -1591,7 +1591,8 @@ fn work(d: Data, n: Int) -> F64 {
     let tmp = x
     x = y
     y = tmp
-    let k = ((x * 3 - y) / 2) % 7
+    // i += 1 is proven safe by i < n. Exercise checked addition separately.
+    let k = ((x * 3 - y + 1) / 2) % 7
     value = (value + k.to_f64() * d.scale) / 2.0
     flip = !flip
     i += 1

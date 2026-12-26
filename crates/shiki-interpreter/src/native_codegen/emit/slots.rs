@@ -96,7 +96,8 @@ const SIMD_FALLBACK: u32 = 0xffff_fff0;
 /// Empty when `SHIKI_OPT_DISABLE` includes `bce`.
 #[derive(Default)]
 pub(in crate::native_codegen) struct Proofs {
-    /// `Index` results whose offset is below the length of the same sequence.
+    pub enabled: bool,
+    /// Access results whose offset is below the length of the same sequence.
     pub in_bounds: BTreeSet<ValueId>,
     /// `CheckedAdd(i, 1)` loop increments that cannot overflow.
     pub no_overflow: BTreeSet<ValueId>,
@@ -130,7 +131,7 @@ struct Slots<'a, 'b, M> {
     elided_syncs: usize,
     complex: BTreeSet<ValueId>,
     proofs: Proofs,
-    lane: Option<(version::Lane, Value)>,
+    promoted: version::Promotion,
     /// Emitted (bounds, overflow) checks actually omitted.
     elided: (usize, usize),
 }
@@ -1477,7 +1478,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         rc: plan.rc_elision,
         option_repr,
         proofs,
-        lane: None,
+        promoted: Default::default(),
         elided: (0, 0),
     };
     s.body.b.switch_to_block(ready);
@@ -1506,7 +1507,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }
     }
     let loops = if !tracking && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2) {
-        version::analyze(f, &mut s.body.b, &s.regs, &dots)
+        version::analyze(f, &mut s.body.b, &s.regs, &dots, plan, &s.proofs)
     } else {
         BTreeMap::new()
     };
@@ -1514,9 +1515,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .values()
         .flat_map(|l| l.blocks.keys().copied())
         .collect();
-    // The original header is the non-empty entry guard. Backedges go
-    // directly to a per-version header, including the generic fallback.
-    // Every copy polls on the same Core edges.
+    // All copies share the same poll budget. A generic write retries
+    // dispatch at the original header after CoW. Read-only fallbacks
+    // stay generic because their layout cannot change.
     let polled = loop_edges(f);
     let mut clones = Vec::new();
     let mut originals = blocks
@@ -1541,7 +1542,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
         s.body.b.switch_to_block(emitted);
-        s.lane = version.map(|(v, ptr): (&version::Loop, Value)| (v.lane, ptr));
+        let active = version.map(|(v, promotion): (&version::Loop, version::Promotion)| {
+            s.promoted = promotion;
+            v
+        });
+        if active.is_none() {
+            s.promoted = Default::default();
+        }
         if insert {
             let code = s
                 .body
@@ -1603,6 +1610,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let bp = &plan.blocks[bi];
         for (at, (inst, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
             let d = &inst.result;
+            if let Op::Update {
+                source,
+                index,
+                value,
+            } = inst.op
+                && active.is_some_and(|v| v.arrays.write == Some(source))
+            {
+                s.promoted_update(source, index, value);
+                continue;
+            }
             if s.pair_variant(inst) {
                 continue;
             }
@@ -2027,6 +2044,19 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 .iter()
                 .map(|&(param, v)| (param, s.read(v)))
                 .collect();
+            // The clone never moves its one owner out of the header
+            // Slot. Only scalar copies remain on its internal edges.
+            if let Some(&dest) = active
+                .filter(|v| v.arrays.write.is_some())
+                .and_then(|v| v.blocks.get(&e.target.0))
+            {
+                debug_assert!(edge.src.len() <= 1 && edge.moves.iter().all(|m| *m == 1));
+                for (id, value) in copies {
+                    s.define(id, value);
+                }
+                s.body.b.ins().jump(dest, &[]);
+                continue;
+            }
             let kept = edge.keep_in_place(&s.map, transfer);
             let mut dead = s.map.dead(plan, f, bi, e.target, false);
             dead.retain(|v| !kept.contains(v));
@@ -2046,18 +2076,24 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.define(id, value);
             }
             let target = e.target.0;
-            let dest = if let Some((v, _)) = version {
+            let dest = if let Some(v) = active {
                 v.blocks.get(&target).copied().unwrap_or(blocks[target])
             } else if let Some(l) = loops.get(&target).filter(|l| l.latch == bi) {
-                l.generic
+                l.generic.unwrap_or(blocks[target])
             } else {
                 if let Some(l) = loops
                     .get(&bi)
                     .filter(|l| emitted == blocks[bi] && target == l.first)
                 {
-                    let ptr = s.dispatch(l);
-                    clones.push((bi, l.generic, None));
-                    clones.extend(l.blocks.iter().map(|(&i, &dest)| (i, dest, Some((l, ptr)))));
+                    let promotion = s.dispatch(l);
+                    if let Some(generic) = l.generic {
+                        clones.push((bi, generic, None));
+                    }
+                    clones.extend(
+                        l.blocks
+                            .iter()
+                            .map(|(&i, &dest)| (i, dest, Some((l, promotion.clone())))),
+                    );
                 }
                 blocks[target]
             };

@@ -272,13 +272,13 @@ fn main() {
     let mut funcs = clif.split("\n}");
     let real = funcs.next().unwrap();
     assert_eq!(real.matches("fpromote").count(), 1, "{real}");
-    assert_eq!(real.matches("fadd").count(), 1);
+    assert_eq!(real.matches("fadd").count(), 2);
     let flags = funcs.next().unwrap();
     assert_eq!(flags.matches("uload8").count(), 2, "{flags}");
     let slots = funcs.next().unwrap();
     assert_eq!(slots.matches("+64").count(), 1, "{slots}");
     let single = funcs.next().unwrap();
-    assert_eq!(single.matches("+64").count(), 1, "{single}");
+    assert_eq!(single.matches("+64").count(), 2, "{single}");
 }
 
 #[test]
@@ -306,7 +306,7 @@ fn main() {
 }
 
 #[test]
-fn writes_and_aliases_keep_generic_loops() {
+fn widening_and_aliases_preserve_value_semantics() {
     let clif = parity(
         r#"
 fn widen(a: Array[F64]) -> F64 {
@@ -345,7 +345,7 @@ fn main() {
 }
 "#,
     );
-    for (f, expected) in clif.split("\n}").zip([2, 2, 1]) {
+    for (f, expected) in clif.split("\n}").zip([3, 2, 1]) {
         assert_eq!(
             f.matches("sadd_overflow").count() + f.matches("fadd").count(),
             expected,
@@ -355,7 +355,7 @@ fn main() {
 }
 
 #[test]
-fn unknown_call_and_other_array_exclude_versioning() {
+fn unknown_calls_exclude_versioning_and_paired_inputs_are_guarded() {
     let clif = parity(
         r#"
 fn apply(a: Array[Int], f: fn(Int) -> Int) -> Int {
@@ -376,7 +376,10 @@ fn main() {
     );
     let mut funcs = clif.split("\n}");
     assert_eq!(funcs.next().unwrap().matches("+64").count(), 1);
-    assert_eq!(funcs.next().unwrap().matches("+64").count(), 2);
+    let pair = funcs.next().unwrap();
+    assert_eq!(pair.matches("+64").count(), 4);
+    // The second input is checked once in dispatch and in the generic copy.
+    assert_eq!(pair.matches(" uge ").count(), 2);
 }
 
 #[test]
@@ -502,4 +505,214 @@ fn rc_load_matches_worker_configuration() {
     }
     assert!(native_codegen::parallel_execution(false, false, true));
     assert!(native_codegen::TASK_HOST.contains(&"Channel.new"));
+}
+
+#[test]
+fn update_clone_pins_one_owner_and_preserves_shared_input() {
+    let src = r#"
+fn stencil(a: Array[Int]) -> Int {
+    let mut b = a
+    for i in 1..<a.len() - 1 {
+        b[i] = a[i-1] + a[i+1]
+    }
+    a[2] * 100 + b[2]
+}
+fn main() {
+    let a = [1,2,3,4,5]
+    assert stencil(a) == 306
+    assert a[2] == 3
+}
+"#;
+    let clif = parity(src);
+    let text = clif.split("\n}").next().unwrap();
+    let graph = blocks(text);
+    // A specialized cycle has direct lane stores and no Slot writes, owner
+    // checks, Slot reloads or calls other than the cold poll.
+    let fast = graph.iter().any(|(id, body)| {
+        if !body.contains("store") || !reachable(&graph, id).contains(*id) {
+            return false;
+        }
+        let cycle = reachable(&graph, id)
+            .into_iter()
+            .filter(|v| reachable(&graph, v).contains(*id))
+            .map(|v| graph[v].as_str())
+            .collect::<String>();
+        cycle.matches("store").count() == 1
+            && cycle.matches("call ").count() == 1
+            && !["+24", "+32", "+40", "+64"]
+                .iter()
+                .any(|offset| cycle.contains(offset))
+    });
+    assert!(fast, "{text}");
+}
+
+#[test]
+fn update_trap_releases_the_pinned_slot() {
+    let src = r#"fn main() {
+        let mut a = [0, 1, Int.MAX, 4]
+        for i in 0..<a.len() { a[i] = a[i] + 1 }
+    }"#;
+    compare(src, Some("SHK-R001"));
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let jit = jit::compile(&checked).unwrap();
+    let mut counts = jit::Counts::default();
+    let err = jit
+        .call_counted(jit.function("main").unwrap(), None, &mut counts)
+        .unwrap_err();
+    assert_eq!(err.code, "SHK-R001");
+    assert!(counts.alloc_count > 0);
+    assert_eq!(counts.alloc_count, counts.free_count);
+}
+
+#[test]
+fn host_only_worker_objects_use_atomic_rc() {
+    use ir::core::Op;
+    // Replace a well-typed placeholder with the corresponding host operation.
+    // The bridge declares imports itself. None of these programs has a
+    // parallel kernel, and Http.listen does not import shiki_rt_task either.
+    for name in ["Task.sleep", "Channel.new", "Http.listen"] {
+        let http = name == "Http.listen";
+        let src = if http {
+            r#"struct Server { handle: Int }
+            fn main() -> Result[Server, String] effects { Console } {
+                let mut a = [1,2]
+                a[0] = 5
+                let addr = "127.0.0.1:0"
+                Ok(Server { handle: a[0] })
+            }"#
+        } else {
+            "fn main() -> Result[Int,String] effects { Console } { let mut a = [1,2]\n a[0] = 5\n Ok(a[0] + 1) }"
+        };
+        let ast = parse(src).unwrap();
+        let mut core =
+            ir::lower_checked_to_core_with(&check(&ast).unwrap(), ir::Extensions::NATIVE).unwrap();
+        core.operations[0].item.name = name.into();
+        let block = &mut core.functions[0].blocks[0];
+        let op = ir::EffectOpId(0);
+        if http {
+            core.adts
+                .iter_mut()
+                .find(|a| a.item.name == "Server")
+                .unwrap()
+                .item
+                .name = "@host::HttpServer".into();
+            let addr = block
+                .instructions
+                .iter()
+                .find(|i| matches!(i.op, Op::Text(_)))
+                .unwrap()
+                .result
+                .id;
+            block
+                .instructions
+                .iter_mut()
+                .find(|i| matches!(i.op, Op::Variant(..)))
+                .unwrap()
+                .op = Op::Perform(op, vec![addr]);
+            assert!(native_codegen::net::defines(&core).unwrap().1);
+        } else {
+            let site = block
+                .instructions
+                .iter_mut()
+                .find(|i| matches!(i.op, Op::CheckedAdd(..)))
+                .unwrap();
+            let Op::CheckedAdd(x, _) = site.op else {
+                panic!()
+            };
+            site.op = Op::Perform(op, vec![x]);
+        }
+        let verified = ir::verify(&core).unwrap();
+        let mut clif = String::new();
+        native_codegen::bridge_object(
+            &verified,
+            |_, _| Ok(vec![0; 16]),
+            Some(&mut clif),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(clif.contains("atomic_load"), "{name}: {clif}");
+    }
+}
+
+#[test]
+fn promoted_real_updates_and_runtime_length_fallback() {
+    let clif = parity(
+        r#"
+fn fill(value: F32) -> F32 {
+    let mut a = [1.0.to_f32(),2.0.to_f32()]
+    for i in 0..<a.len() { a[i] = value }
+    a[1]
+}
+fn main() {
+    assert fill(3.5.to_f32()) == 3.5.to_f32()
+    let mut a = [0.1,0.2,0.3]
+    let mut i = 0
+    while i < a.len() { a[i] = a[i] + 0.5; i += 1 }
+    assert a[2] == 0.8
+}
+"#,
+    );
+    assert!(clif.contains("fdemote"), "{clif}");
+    compare(
+        r#"
+fn pair(a: Array[Int], b: Array[Int]) -> Int {
+    let mut s = 0
+    for i in 0..<a.len() { s += a[i] + b[i] }
+    s
+}
+fn main() {
+    let empty: Array[Int] = []
+    assert pair(empty, empty) == 0
+    let _ = pair([1],empty)
+}
+"#,
+        Some("SHK-R007"),
+    );
+}
+
+#[test]
+fn publishing_a_snapshot_keeps_the_generic_update() {
+    parity(
+        r#"
+fn main() {
+    let mut a = [1,2,3]
+    let mut old = a
+    for i in 0..<a.len() {
+        old = a
+        a[i] = 10
+    }
+    assert old[2] == 3
+    assert old[1] == 10
+    assert a[2] == 10
+}
+"#,
+    );
+}
+
+#[test]
+fn polling_across_short_update_loops_cancels_and_frees_the_frame() {
+    let src = "fn main() {
+        let mut a = [0,1,2,3]
+        loop {
+            for i in 0..<a.len() { a[i] += 1 }
+        }
+    }";
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let jit = jit::compile(&checked).unwrap();
+    let mut counts = jit::Counts::default();
+    let start = std::time::Instant::now();
+    let err = jit
+        .call_counted(
+            jit.function("main").unwrap(),
+            Some(jit::Deadline::after(10)),
+            &mut counts,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "SHK-R009");
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert!(counts.alloc_count > 0);
+    assert_eq!(counts.alloc_count, counts.free_count);
 }

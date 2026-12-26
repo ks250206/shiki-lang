@@ -115,7 +115,7 @@ fn parity(src: &str) -> (Option<Diagnostic>, Modes) {
 
 /// The hot CLIF difference is exactly the omitted checks, and each removes
 /// one cold block. A bounds check is the length Slot address (iconst, iadd),
-/// its load, `icmp uge` and `brif`. An increment trades `sadd_overflow` and
+/// its load, `icmp uge` and `brif`. The dense half already has the length. An increment trades `sadd_overflow` and
 /// `brif` for `iadd`. `index` and `increments` count emitted sites, never
 /// Core proof IDs.
 fn assert_removed(shapes: &Modes, index: usize, increments: usize) {
@@ -124,9 +124,9 @@ fn assert_removed(shapes: &Modes, index: usize, increments: usize) {
     assert_eq!(*elided, (index, increments));
     let (k, m) = (index as i64, increments as i64);
     let mut expected: BTreeMap<String, i64> = [
-        ("iconst", k),
-        ("iadd", k - m),
-        ("load", k),
+        ("iconst", k / 2),
+        ("iadd", k / 2 - m),
+        ("load", k / 2),
         ("icmp uge", k),
         ("brif", k + m),
         ("sadd_overflow", m),
@@ -228,12 +228,15 @@ fn counterexamples_keep_r007_and_spans() {
             "{src}"
         );
         let [(on, (index, _)), (off, _)] = &shapes;
-        // Only a[i] in the assignment is covered. Its shorter destination
-        // must still fail at the same source location.
-        let covered = usize::from(at == "i] = a");
-        assert_eq!(*index, covered, "{src}");
+        // Dynamic guards can remove the check in the dense clone even
+        // for a shorter input. The generic failing site must survive.
         let checks = |s: &Shape| s.ops.get("icmp uge").copied().unwrap_or_default();
-        assert_eq!(checks(off) - checks(on), covered as i64, "{src}");
+        if src.contains("b[i]") {
+            assert!(*index > 0 && checks(on) > 0, "{src}");
+        } else {
+            assert_eq!(*index, 0, "{src}");
+            assert_eq!(checks(off), checks(on), "{src}");
+        }
     }
 }
 
@@ -587,7 +590,11 @@ fn bytes_fixture(text: &str) -> Program<core::Function> {
 
 #[test]
 fn string_bytes_keep_their_check_beside_a_proven_index() {
-    for (text, expect) in [("abc", Ok(3)), ("ab", Err("SHK-R007"))] {
+    for (text, expect) in [
+        ("abc", Ok(3)),
+        ("ab", Err("SHK-R007")),
+        ("é", Err("SHK-R007")),
+    ] {
         let p = bytes_fixture(text);
         let mut shapes: Vec<Shape> = vec![];
         for disable in MODES {
@@ -651,4 +658,21 @@ fn while_multi_array_and_carried_updates() {
     assert_eq!(off, (0, 0));
     let (err, _) = parity(&src.replace("[4,5,6,7]", "[4,5]"));
     assert_eq!(err.unwrap().code, "SHK-R007");
+}
+
+#[test]
+fn carried_proof_rejects_rebinding_and_accepts_a_shorter_bound() {
+    let src = "fn main() {
+        let mut a = [1,2,3,4]
+        for i in 0..<a.len() - 1 { a[i] = a[i] + 2 }
+        assert a[2] == 5
+    }";
+    let (err, [(_, (on, _)), (_, off)]) = parity(src);
+    assert!(err.is_none());
+    assert!(on >= 2);
+    assert_eq!(off, (0, 0));
+    let rebound = src.replace("a[i] = a[i] + 2", "a[i] = a[i] + 2; a = [0]");
+    let (err, [(_, (on, _)), _]) = parity(&rebound);
+    assert_eq!(err.unwrap().code, "SHK-R007");
+    assert_eq!(on, 0);
 }

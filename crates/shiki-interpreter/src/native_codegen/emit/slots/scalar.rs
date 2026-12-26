@@ -363,18 +363,101 @@ impl<M: Module> Slots<'_, '_, M> {
         })
     }
 
-    // Called only on the first taken edge, after the original guard and
-    // edge transfers. The same view pointer dominates every specialized load.
-    pub(super) fn dispatch(&mut self, l: &version::Loop) -> Value {
-        let data = self.load(l.source, PTR, I64);
-        let owner = self.load(l.source, OWNER, I64);
+    // Enter after the non-empty guard. A shared target takes the ordinary
+    // CoW path for this iteration and retries with the resulting owner.
+    pub(super) fn dispatch(&mut self, l: &version::Loop) -> version::Promotion {
+        let mut promotion = version::Promotion {
+            guarded: l.arrays.guarded.clone(),
+            ..Default::default()
+        };
+        let fallback = self.body.b.create_block();
+        let bound = self.read(l.bound);
+        for (pos, (&source, &lane)) in l.arrays.lanes.iter().enumerate() {
+            let len = self.load(source, LEN, I64);
+            // Do not touch the Header of a possibly empty second input.
+            if Some(source) != l.exact {
+                let b = &mut self.body.b;
+                let valid = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, len, bound);
+                let inspect = b.create_block();
+                b.ins().brif(valid, inspect, &[], fallback, &[]);
+                b.switch_to_block(inspect);
+            }
+            let data = self.load(source, PTR, I64);
+            let owner = self.load(source, OWNER, I64);
+            let writable = if Some(source) == l.arrays.write {
+                let borrowed = self.load(source, BORROWED, I32);
+                Some(self.unique_buffer(owner, data, borrowed))
+            } else {
+                None
+            };
+            let b = &mut self.body.b;
+            let width = b
+                .ins()
+                .load(I64, MemFlagsData::trusted(), owner, LANE_WIDTH);
+            let hit = b.ins().icmp_imm_s(IntCC::Equal, width, lane.width());
+            let hit = writable.map_or(hit, |ok| b.ins().band(hit, ok));
+            let last = pos + 1 == l.arrays.lanes.len();
+            let next = if last {
+                l.blocks[&l.first]
+            } else {
+                b.create_block()
+            };
+            b.ins().brif(hit, next, &[], fallback, &[]);
+            if !last {
+                b.switch_to_block(next);
+            }
+            promotion
+                .buffers
+                .insert(source, version::Buffer { lane, data, len });
+        }
+        self.body.b.switch_to_block(fallback);
+        promotion
+    }
+
+    fn unique_buffer(&mut self, owner: Value, data: Value, borrowed: Value) -> Value {
         let b = &mut self.body.b;
-        let width = b.ins().load(I64, MemFlagsData::new(), owner, LANE_WIDTH);
-        let hit = b.ins().icmp_imm_s(IntCC::Equal, width, l.lane.width());
-        let fallback = b.create_block();
-        b.ins().brif(hit, l.blocks[&l.first], &[], fallback, &[]);
-        b.switch_to_block(fallback);
-        data
+        let flags = MemFlagsData::trusted();
+        let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
+        let base = b.ins().load(I64, flags, owner, FIELDS);
+        let full = b.ins().icmp(IntCC::Equal, data, base);
+        let strong = if self.body.rt.parallel {
+            b.ins().atomic_load(I64, flags, owner)
+        } else {
+            b.ins().load(I64, flags, owner, 0)
+        };
+        let unique = b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
+        let ok = b.ins().band(owned, full);
+        b.ins().band(ok, unique)
+    }
+
+    pub(super) fn promoted_update(&mut self, source: ValueId, index: ValueId, item: ValueId) {
+        let version::Buffer { lane, data, .. } = self.promoted.buffers[&source];
+        self.elided.0 += 1;
+        let at = self.read(index);
+        let value = self.read(item);
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::trusted();
+        let off = b.ins().imul_imm_s(at, lane.width());
+        let elem = b.ins().iadd(data, off);
+        match lane {
+            version::Lane::Bool => {
+                b.ins().istore8(flags, value, elem, 0);
+            }
+            version::Lane::F32 => {
+                let single = b.ins().fdemote(F32, value);
+                b.ins().store(flags, single, elem, 0);
+            }
+            _ => {
+                b.ins().store(flags, value, elem, 0);
+            }
+        }
+    }
+
+    fn sequence_len(&mut self, source: ValueId) -> Value {
+        match self.promoted.buffers.get(&source) {
+            Some(buffer) => buffer.len,
+            None => self.load(source, LEN, I64),
+        }
     }
 
     fn indexed(
@@ -389,10 +472,12 @@ impl<M: Module> Slots<'_, '_, M> {
         let at = self.read(index);
         // Facts are keyed by the exact access, including the separate
         // ByteLength proof for UTF-8 byte offsets.
-        if self.proofs.in_bounds.contains(&i.result.id) {
+        if self.proofs.in_bounds.contains(&i.result.id)
+            || self.promoted.guarded.contains(&i.result.id)
+        {
             self.elided.0 += 1;
         } else {
-            let len = self.load(source, LEN, I64);
+            let len = self.sequence_len(source);
             let bad = self
                 .body
                 .b
@@ -411,13 +496,17 @@ impl<M: Module> Slots<'_, '_, M> {
             self.body.b.switch_to_block(ok);
         }
 
-        if let Some((lane, data)) = self.lane {
+        if let Some(&version::Buffer { lane, data, .. }) = self.promoted.buffers.get(&source) {
             let b = &mut self.body.b;
-            let flags = MemFlagsData::new();
+            let flags = MemFlagsData::trusted();
             let off = b.ins().imul_imm_s(at, lane.width());
             let elem = b.ins().iadd(data, off);
             return Ok(match lane {
-                version::Lane::Int => b.ins().load(I64, flags, elem, 0),
+                version::Lane::Int | version::Lane::F64 => b.ins().load(ty, flags, elem, 0),
+                version::Lane::F32 => {
+                    let v = b.ins().load(F32, flags, elem, 0);
+                    b.ins().fpromote(F64, v)
+                }
                 version::Lane::Bool => b.ins().uload8(I64, flags, elem, 0),
             });
         }
@@ -492,6 +581,7 @@ impl<M: Module> Slots<'_, '_, M> {
         let data = self.load(source, PTR, I64);
         let owner = self.load(source, OWNER, I64);
         let borrowed = self.load(source, BORROWED, I32);
+        let writable = self.unique_buffer(owner, data, borrowed);
         let b = &mut self.body.b;
         let flags = MemFlagsData::trusted();
         let limit = if index.is_some() {
@@ -505,22 +595,10 @@ impl<M: Module> Slots<'_, '_, M> {
         } else {
             Some(b.ins().icmp(IntCC::UnsignedLessThan, at, limit))
         };
-        let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
         let stride = b.ins().load(I64, flags, owner, LANE_WIDTH);
         let dense = b.ins().icmp_imm_s(IntCC::Equal, stride, width);
-        let base = b.ins().load(I64, flags, owner, FIELDS);
-        let full = b.ins().icmp(IntCC::Equal, data, base);
-        // Header.strong is atomic in programs using parallel workers.
-        let strong = if self.body.rt.parallel {
-            b.ins().atomic_load(I64, MemFlagsData::trusted(), owner)
-        } else {
-            b.ins().load(I64, MemFlagsData::trusted(), owner, 0)
-        };
-        let unique = b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
-        let ok = fits.map_or(owned, |fits| b.ins().band(fits, owned));
+        let ok = fits.map_or(writable, |fits| b.ins().band(fits, writable));
         let ok = b.ins().band(ok, dense);
-        let ok = b.ins().band(ok, full);
-        let ok = b.ins().band(ok, unique);
         let fast = b.create_block();
         let slow = b.create_block();
         let join = b.create_block();
@@ -644,7 +722,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.body.b.ins().uextend(I64, bit)
             }
             Op::Length(x) if matches!(plan.values[&x], Repr::Array | Repr::Slice) => {
-                self.load(x, LEN, I64)
+                self.sequence_len(x)
             }
             Op::ByteLength(x) => self.load(x, LEN, I64),
             Op::Field(x, k) | Op::Capture(x, k) => {
