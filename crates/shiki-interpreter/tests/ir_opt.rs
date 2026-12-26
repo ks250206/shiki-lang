@@ -1001,7 +1001,7 @@ fn pass_disable_list_parsing_and_unverified_rejection() {
     );
     assert_eq!(
         OptConfig::from_disable_list(
-            "inline, tail-rec, const-fold, dce, fusion, bce, escape, rc-elision, reuse, slot-compression, composite-calls"
+            "inline, tail-rec, const-fold, dce, fusion, bce, escape, rc-elision, reuse, slot-compression, composite-calls, heap-calls"
         )
         .unwrap(),
         OptConfig::none()

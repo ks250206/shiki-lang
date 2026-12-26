@@ -1,7 +1,18 @@
 //! ADR 0422. Execute precisely the verified AOT graph in the native JIT.
-use super::*;
-use ir::opt::{OptPass, verify_aot_counted};
-use shiki_interpreter::native_abi;
+#![cfg(not(target_family = "wasm"))]
+use shiki_interpreter::{
+    CALL_DEPTH_LIMIT, check,
+    ir::{
+        self,
+        core::{Function, Op},
+        opt::{OptConfig, OptPass, verify_aot, verify_aot_counted},
+    },
+    native_abi,
+};
+use shiki_syntax::parse;
+#[path = "support/native_frames.rs"]
+mod native_frames;
+use native_frames::{Run, calls, jit_run, on_big_stack, same};
 
 fn compare(src: &str, inspect: impl Fn(&ir::Program<Function>) + Sync) -> Run {
     on_big_stack(|| {
