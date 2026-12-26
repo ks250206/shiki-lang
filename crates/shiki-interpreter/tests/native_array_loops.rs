@@ -150,7 +150,7 @@ fn reachable<'a>(blocks: &'a Blocks<'_>, start: &str) -> BTreeSet<&'a str> {
 }
 
 /// The latches of all copies ask for a cancellation (ADR 0352). These loops
-/// make no other call, so without the calling blocks no cycle may remain.
+/// share a countdown. The cold poll can be bypassed, the decrement cannot.
 #[test]
 fn every_copy_polls_on_its_back_edge() {
     let clif = parity(&format!(
@@ -184,6 +184,14 @@ fn main() {
         assert_eq!(cyclic(&all).iter().sum::<usize>(), polls, "{text}");
         let mut quiet = all.clone();
         for code in quiet.values_mut().filter(|c| c.contains("call ")) {
+            code.clear();
+        }
+        assert!(!cyclic(&quiet).is_empty(), "{text}");
+        assert!(text.contains("iconst.i32 64"), "{text}");
+        for code in quiet
+            .values_mut()
+            .filter(|c| c.contains("iconst.i32 -1") && c.contains("iadd"))
+        {
             code.clear();
         }
         assert!(cyclic(&quiet).is_empty(), "{text}");
@@ -462,4 +470,36 @@ fn main() {
     for (body, copies) in clif.split("\n}").zip([5, 2, 1]) {
         assert_eq!(body.matches("smul_overflow").count(), copies, "{body}");
     }
+}
+
+#[test]
+fn rc_load_matches_worker_configuration() {
+    use cranelift_module::{Linkage, Module, default_libcall_names};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+    let ast = parse("fn main() { let mut a = [1,2]\n a[0] = 3\n assert a[0] == 3 }").unwrap();
+    let checked = check(&ast).unwrap();
+    let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let verified = ir::opt::verify_native(&mut core, &Default::default()).unwrap();
+    for import in [None, Some("shiki_rt_task"), Some("shiki_rt_parallel")] {
+        let mut m = ObjectModule::new(
+            ObjectBuilder::new(
+                native_codegen::object_isa().unwrap(),
+                "rc",
+                default_libcall_names(),
+            )
+            .unwrap(),
+        );
+        if let Some(name) = import {
+            m.declare_function(name, Linkage::Import, &m.make_signature())
+                .unwrap();
+        }
+        let code =
+            native_codegen::generate_with_config(&mut m, &verified, NativeOptConfig::default())
+                .unwrap()
+                .clif;
+        assert!(code.contains("+64"), "{code}");
+        assert_eq!(code.contains("atomic_load"), import.is_some(), "{code}");
+    }
+    assert!(native_codegen::parallel_execution(false, false, true));
+    assert!(native_codegen::TASK_HOST.contains(&"Channel.new"));
 }

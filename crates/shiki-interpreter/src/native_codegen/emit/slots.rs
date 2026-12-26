@@ -1489,6 +1489,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.reload(id);
         }
     }
+    // One budget per activation, shared across nested loops and versions.
+    let budget = s.body.b.declare_var(I32);
+    const POLL_INTERVAL: i64 = 64;
+    let interval = s.body.b.ins().iconst(I32, POLL_INTERVAL);
+    s.body.b.def_var(budget, interval);
     s.body.b.ins().jump(blocks[0], &[]);
     // The Stage 2 user bridge enables dot products. Reserve those headers
     // before selecting scalar array loops in the same function.
@@ -2001,7 +2006,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 let code = s.body.status(s.body.rt.enter, &[ctx, frame]);
                 s.check(code, failure);
             } else if polled.contains(&(bi, e.target.0)) {
+                let remaining = s.body.b.use_var(budget);
+                let remaining = s.body.b.ins().iadd_imm_s(remaining, -1);
+                s.body.b.def_var(budget, remaining);
+                let due = s.body.b.ins().icmp_imm_s(IntCC::Equal, remaining, 0);
+                let resume = s.cold(due);
                 s.poll(failure)?;
+                s.body.b.def_var(budget, interval);
+                s.body.b.ins().jump(resume, &[]);
+                s.body.b.switch_to_block(resume);
             }
             if frameless {
                 s.direct_edge(f, e, selector);
