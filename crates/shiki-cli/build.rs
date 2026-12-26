@@ -103,6 +103,10 @@ fn emit_guide() {
             .split_once(&marker)
             .unwrap_or_else(|| panic!("{path}: missing {marker}"))
             .1;
+        assert!(
+            !excerpt.contains(&marker),
+            "{path}: duplicate shiki-guide marker for {topic}"
+        );
         let (summary, rest) = excerpt.split_once(" -->\n").expect("guide summary");
         let (intro, fence) = rest
             .trim_start()

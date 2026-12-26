@@ -110,6 +110,11 @@ class CandidateTest(unittest.TestCase):
         completed = threading.Event()
 
         def probe(exe, command, *args, cwd):
+            if command == "guide":
+                if args == ("list",):
+                    return "generics\n"
+                label = {"en": "Example", "ja": "例"}[args[-1]]
+                return f"{label} (main.shiki)\n\nfn main() {{}}\n\nshiki run main.shiki\n"
             if command == "check" and args[0] in {"examples/text.shiki", "examples/eis/nonlinear.shiki"}:
                 self.assertTrue((cwd / "probe.shiki").exists())
                 self.assertFalse((cwd / "reports").exists())
@@ -136,6 +141,11 @@ class CandidateTest(unittest.TestCase):
         run.side_effect = probe
         with self.assertRaisesRegex(ValueError, "parallel check failed"):
             smoke(self.work, "1", "host")
+        run.assert_has_calls([
+            call(self.work / EXE, "guide", "list", cwd=self.work),
+            call(self.work / EXE, "guide", "generics", "--lang", "en", cwd=self.work),
+            call(self.work / EXE, "guide", "generics", "--lang", "ja", cwd=self.work),
+        ])
         pool.assert_called_once_with(max_workers=8)
         self.assertTrue(completed.is_set())
         self.assertFalse((self.work / "reports").exists())
