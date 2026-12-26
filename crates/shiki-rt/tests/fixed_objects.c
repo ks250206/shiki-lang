@@ -31,6 +31,9 @@ typedef struct { U code; const char *upper, *lower; } CaseMapping;
 #include "../c/maps.c"
 #include "../c/dense.c"
 #include "../c/collections.c"
+#include "../c/simd.c"
+#include "../c/columnar.c"
+#include "../c/sequence.c"
 // Generated programs build the runtime with NDEBUG. The checks below stay on.
 #undef NDEBUG
 #include <assert.h>
@@ -406,7 +409,93 @@ static void accounting(void) {
   assert(c.free_count == 3);
 }
 
+// Exercise the private dispatch directly, including layouts that are hard
+// to force from source and failures before any result can be published.
+static void bulk_sequences(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Frame *f = root(&ctx, &c, 5);
+  Slot *r = f->slots;
+  U ids[] = {0, 1};
+  Site *s = site(2, 2, ids, NULL, NULL, 0);
+  Header *h = simd_packed(f, 1, sizeof(float), narrow_lanes);
+  write_real(h, 0, fmBits(-0.0));
+  r[0] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = 1};
+  r[1] = retain(f, r[0]);
+  for (size_t i = 0; i < 2; ++i) {
+    fail_at = requests + i;
+    assert(sequence(&ctx, f, s, SEQ_CONCAT) && last_trap == 7);
+    assert(h->strong == 2 && !r[2].owner);
+  }
+  fail_at = SIZE_MAX;
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(r[2].owner != h && r[2].owner->descriptor == narrow_lanes);
+  assert((uint64_t)real_at(r[2], 1).word == fmBits(-0.0));
+  release(f, &r[2]);
+  release(f, &r[1]);
+  Header *wide = simd_packed(f, 1, sizeof(double), wide_lanes);
+  write_real(wide, 0, fmBits(0.1));
+  r[1] = (Slot){.kind = ARRAY, .owner = wide, .ptr = wide->fields, .u.len = 1};
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(r[2].owner->descriptor == wide_lanes);
+  assert((uint64_t)real_at(r[2], 0).word == fmBits(-0.0));
+  assert((uint64_t)real_at(r[2], 1).word == fmBits(0.1));
+  release(f, &r[2]);
+  release(f, &r[1]);
+  Header *tracked = simd_new(f, 1);
+  tracked->fields[0] = (Slot){.kind = FLOAT64, .inner = 17, .word = fmBits(0.25)};
+  r[1] = (Slot){.kind = ARRAY, .owner = tracked, .ptr = tracked->fields, .u.len = 1};
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(logical_field(r[2], 1).inner == 17);
+  release(f, &r[2]);
+  release(f, &r[1]);
+  h->descriptor = f32_lanes;
+  r[1] = retain(f, r[0]);
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(logical_field(r[2], 1).kind == FLOAT32);
+  release(f, &r[2]);
+  release(f, &r[1]);
+  release(f, &r[0]);
+
+  Header *left = simd_packed(f, 1, sizeof(int64_t), int_lanes);
+  Header *right = simd_packed(f, 1, sizeof(int64_t), int_lanes);
+  write_integer(left, 0, 3);
+  write_integer(right, 0, 7);
+  r[0] = (Slot){.kind = ARRAY, .owner = left, .ptr = left->fields, .u.len = 1};
+  r[1] = (Slot){.kind = ARRAY, .owner = right, .ptr = right->fields, .u.len = 1};
+  fail_at = requests;
+  assert(sequence(&ctx, f, s, SEQ_CONCAT) && last_trap == 7);
+  assert(r[0].owner == left && array_item(r[0], 0).word == 3);
+  fail_at = SIZE_MAX;
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(!r[0].owner && r[2].owner == left && array_item(r[2], 1).word == 7);
+  release(f, &r[2]);
+  release(f, &r[1]);
+
+  text(&ctx, f, 1, "-");
+  Header *parts = simd_new(f, 2);
+  parts->fields[0] = retain(f, r[1]);
+  parts->fields[1] = retain(f, r[1]);
+  r[0] = (Slot){.kind = ARRAY, .owner = parts, .ptr = parts->fields, .u.len = 2};
+  fail_at = requests;
+  assert(sequence(&ctx, f, s, SEQ_JOIN) && last_trap == 7);
+  fail_at = SIZE_MAX;
+  assert(!sequence(&ctx, f, s, SEQ_JOIN));
+  assert(r[2].u.len == 3 && !memcmp(r[2].ptr, "---", 3));
+  release(f, &r[2]);
+  release(f, &r[1]);
+  Header *nested = simd_new(f, 1);
+  nested->fields[0] = retain(f, r[0]);
+  nested->depth = 2;
+  r[1] = (Slot){.kind = ARRAY, .owner = nested, .ptr = nested->fields, .u.len = 1};
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(depth(r[2]) == 2 && parts->strong == 3);
+  finish(f);
+  assert(c.free_count == c.alloc_count);
+}
+
 int main(void) {
+  bulk_sequences();
   fixed_kinds();
   cell_payload();
   complex_pairs();

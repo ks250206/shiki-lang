@@ -1,7 +1,8 @@
 /* Whole-array forms of the prelude's ordering and traversal functions
    (ADR 0282). `native_codegen/sequence.rs` selects them at function entry
    by name; SIMD_FALLBACK runs the verified Core body instead. */
-enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES };
+enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
+       SEQ_CONCAT, SEQ_JOIN };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -245,6 +246,88 @@ static int seq_tree(Frame *f, const Site *s, Slot root, size_t field) {
   return 1;
 }
 
+/* Packed sources already prove the fits_narrow round trip. Different F64
+   widths widen once. All other mixed layouts go through logical Slots,
+   including AD values whose inner word identifies a tape entry. */
+static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
+  if ((a.kind != ARRAY && a.kind != BYTE_ARRAY) ||
+      (b.kind != ARRAY && b.kind != BYTE_ARRAY)) return 0;
+  if (!a.u.len || !b.u.len) {
+    f->slots[s->dst] = retain(f, b.u.len ? b : a);
+    return 1;
+  }
+  if (b.u.len > SIZE_MAX - a.u.len) return -1;
+  size_t n = a.u.len + b.u.len;
+  const char *d = simd_layout(a), *other = simd_layout(b);
+  if (d != other)
+    d = (d == narrow_lanes && other == wide_lanes) ||
+        (d == wide_lanes && other == narrow_lanes) ? wide_lanes : NULL;
+  if (d) {
+    size_t width = d == wide_lanes ? sizeof(double) : lane_width(a);
+    Header *h = a.owner;
+    /* Aliases (including borrowed views) must survive any realloc. */
+    if (h != b.owner && !a.borrowed && unique(h) && h->layout == PAYLOAD_SEPARATE &&
+        h->descriptor == d && a.ptr == h->fields) {
+      if (n > h->capacity) {
+        size_t cap = n + n / 2;
+        if (cap < n || cap > SIZE_MAX / width) return -1;
+        void *next = rt_realloc(f->counts, h->fields, cap * width);
+        if (!next) return -1;
+        if (f->counts) f->counts->payload_bytes += (cap - h->capacity) * width;
+        h->fields = next;
+        h->capacity = cap;
+      }
+      (void)take(&f->slots[s->ids[0]]);
+    } else {
+      h = simd_packed(f, n, width, d);
+      if (!h) return -1;
+      if (!unique(a.owner)) cow(f->counts, a.u.len * width);
+      simd_put(f->counts, h, 0, a, 0, a.u.len);
+    }
+    simd_put(f->counts, h, a.u.len, b, 0, b.u.len);
+    simd_array(f, s, h, n);
+  } else {
+    Header *h = simd_new(f, n);
+    if (!h) return -1;
+    if (f->counts) f->counts->copy_bytes += n * sizeof(Slot);
+    if (a.owner && !unique(a.owner)) cow(f->counts, a.u.len * sizeof(Slot));
+    for (size_t i = 0; i < a.u.len; ++i) h->fields[i] = retain(f, logical_field(a, i));
+    for (size_t i = 0; i < b.u.len; ++i) h->fields[a.u.len + i] = retain(f, logical_field(b, i));
+    /* Both inputs are valid arrays. Recompute the maximum for their views. */
+    simd_result(f, s, h);
+  }
+  return 1;
+}
+
+static int seq_join(Frame *f, const Site *s, Slot xs, Slot sep) {
+  if (xs.kind != ARRAY || sep.kind != TEXT) return 0;
+  size_t n = xs.u.len, total = 0;
+  if (n > 1 && sep.u.len > SIZE_MAX / (n - 1)) return -1;
+  if (n) total = (n - 1) * sep.u.len;
+  for (size_t i = 0; i < n; ++i) {
+    Slot part = logical_field(xs, i);
+    if (part.kind != TEXT) return 0;
+    if (part.u.len > SIZE_MAX - total) return -1;
+    total += part.u.len;
+  }
+  Header *h = allocate_text(f, total);
+  if (!h) return -1;
+  char *p = (char *)h->fields;
+  for (size_t i = 0; i < n; ++i) {
+    Slot part = logical_field(xs, i);
+    if (i && sep.u.len) {
+      rt_copy(f->counts, p, sep.ptr, sep.u.len);
+      p += sep.u.len;
+    }
+    if (part.u.len) {
+      rt_copy(f->counts, p, part.ptr, part.u.len);
+      p += part.u.len;
+    }
+  }
+  f->slots[s->dst] = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = total};
+  return 1;
+}
+
 /* Packed complex and binary32 lanes keep their own storage rules. */
 static int seq_covers(Slot v) {
   return v.kind == ARRAY && v.owner && !pair_storage(v) && v.owner->descriptor != f32_lanes;
@@ -255,7 +338,11 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   Slot a = f->slots[s->ids[0]];
   size_t n;
   int ok = 0;
-  if (op == SEQ_RANGE) {
+  if (op == SEQ_CONCAT || op == SEQ_JOIN) {
+    if (s->n != 2) return SIMD_FALLBACK;
+    Slot b = f->slots[s->ids[1]];
+    ok = op == SEQ_CONCAT ? seq_concat(f, s, a, b) : seq_join(f, s, a, b);
+  } else if (op == SEQ_RANGE) {
     int64_t lo = a.word, hi = s->n > 1 ? f->slots[s->ids[1]].word : lo;
     uint64_t count = lo < hi ? (uint64_t)hi - (uint64_t)lo : 0;
     if (count > (UINT64_C(1) << 32)) return SIMD_FALLBACK;

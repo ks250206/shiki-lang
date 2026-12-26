@@ -25,6 +25,16 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function) -> Option<u32> {
         ("window_items", [IrTy::Int, IrTy::Int]) if ints => 4,
         ("sorted_keys", [t]) if tree(t, 0) => 5,
         ("sorted_values", [t]) if tree(t, 1) => 6,
+        ("array_concat" | "array_extend", [IrTy::Array(_), _])
+            if params[0] == params[1] && *params[0] == s.result =>
+        {
+            7
+        }
+        ("array_join", [IrTy::Array(e), IrTy::String])
+            if **e == IrTy::String && s.result == IrTy::String =>
+        {
+            8
+        }
         _ => return None,
     };
     Some(0x1100 + op)
