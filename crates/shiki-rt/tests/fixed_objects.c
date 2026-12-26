@@ -494,6 +494,91 @@ static void bulk_sequences(void) {
   assert(c.free_count == c.alloc_count);
 }
 
+// Runtime copy counters exclude realloc's implementation-dependent moves.
+// Bound the number of growth requests separately from the appended bytes.
+static void repeated_extend(void) {
+  Context ctx = {0};
+  Counts c = {0}, before;
+  Frame *f = root(&ctx, &c, 4);
+  Slot *r = f->slots;
+  U ids[] = {0, 1};
+  Site *s = site(2, 2, ids, NULL, NULL, 0);
+  Header *acc = simd_new(f, 1), *one = simd_new(f, 1);
+  text(&ctx, f, 3, "s");
+  acc->fields[0] = retain(f, r[3]);
+  one->fields[0] = take(&r[3]);
+  r[0] = (Slot){.kind = ARRAY, .owner = acc, .ptr = acc->fields, .u.len = 1};
+  r[1] = (Slot){.kind = ARRAY, .owner = one, .ptr = one->fields, .u.len = 1};
+  fail_at = requests;
+  assert(sequence(&ctx, f, s, SEQ_CONCAT) && last_trap == 7);
+  fail_at = SIZE_MAX;
+  assert(r[0].owner == acc && acc->len == 1 && !r[2].owner);
+  SNAP(c);
+  for (size_t i = 0; i < 1024; ++i) {
+    assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+    assert(!r[0].owner && r[2].owner == acc && acc->len == i + 2);
+    r[0] = take(&r[2]);
+  }
+  assert(DELTA(c, copy_bytes) == 1024 * sizeof(Slot) && DELTA(c, realloc_count) < 20);
+  assert(acc->fields[1024].owner == one->fields[0].owner && acc->depth == 1);
+  release(f, &r[0]);
+  release(f, &r[1]);
+
+  unsigned char bytes[] = {0, 128, 255};
+  Header *chunk = allocate(f, sizeof bytes, 1);
+  memcpy(chunk->fields, bytes, sizeof bytes);
+  r[1] = (Slot){.kind = BYTE_ARRAY, .owner = chunk, .ptr = chunk->fields, .u.len = sizeof bytes};
+  r[0] = retain(f, r[1]);
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  acc = r[2].owner;
+  assert(acc->descriptor == int_lanes && acc->stride == 8 && r[2].u.len == 6);
+  release(f, &r[0]);
+  r[0] = take(&r[2]);
+  SNAP(c);
+  for (size_t i = 0; i < 1024; ++i) {
+    assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+    assert(!r[0].owner && r[2].owner == acc);
+    r[0] = take(&r[2]);
+  }
+  assert(DELTA(c, copy_bytes) == 1024 * sizeof bytes * sizeof(int64_t));
+  assert(DELTA(c, realloc_count) < 20 && r[0].u.len == 3078);
+  for (size_t i = 0; i < r[0].u.len; ++i)
+    assert(array_item(r[0], i).word == bytes[i % sizeof bytes]);
+  finish(f);
+  assert(c.free_count == c.alloc_count);
+}
+
+static void complex_concat(void) {
+  Context ctx = {0};
+  Counts c = {0};
+  Frame *f = root(&ctx, &c, 4);
+  Slot *r = f->slots;
+  U ids[] = {0, 1};
+  Site *s = site(2, 2, ids, NULL, NULL, 0);
+  Header *pair = simd_packed(f, 1, sizeof(ComplexPair), complex_lanes);
+  pair->depth = 2;
+  ((ComplexPair *)pair->fields)[0] = (ComplexPair){11, 22};
+  r[0] = (Slot){.kind = ARRAY, .owner = pair, .ptr = pair->fields, .u.len = 1};
+  r[1] = retain(f, r[0]);
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  Header *acc = r[2].owner;
+  assert(acc != pair && pair_storage(r[2]) && acc->stride == 16 && !acc->len);
+  assert(acc->depth == 2 && pair->strong == 2);
+  release(f, &r[0]);
+  r[0] = take(&r[2]);
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(!r[0].owner && r[2].owner == acc && r[2].u.len == 3);
+  r[0] = take(&r[2]);
+  r[3] = retain(f, r[0]);
+  assert(!sequence(&ctx, f, s, SEQ_CONCAT));
+  assert(r[2].owner != acc && pair_storage(r[2]) && r[2].u.len == 4);
+  assert(r[3].u.len == 3 && acc->strong == 2 && pair->strong == 1);
+  for (size_t i = 0; i < 4; ++i)
+    assert(!memcmp((const ComplexPair *)r[2].ptr + i, pair->fields, sizeof(ComplexPair)));
+  finish(f);
+  assert(c.free_count == c.alloc_count);
+}
+
 static void parse_views(void) {
   Context ctx = {0};
   Counts c = {0};
@@ -518,6 +603,8 @@ static void parse_views(void) {
 
 int main(void) {
   bulk_sequences();
+  repeated_extend();
+  complex_concat();
   parse_views();
   fixed_kinds();
   cell_payload();
