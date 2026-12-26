@@ -203,6 +203,8 @@ pub struct Host {
   pub io: Option[Io],
   // WasmGC timer import, or -1 for a purely logical clock.
   pub timer: Int,
+  // A wait on a live stack needs WebAssembly Promise Integration.
+  pub nested_timer: Int,
   // Whether the module performs an operation of `Channel` or `std.sync`.
   pub sync: Bool,
   pub frame: Int,
@@ -744,19 +746,22 @@ pub fn functions(h: Host) -> Array[Function] {
       io("io_tick", []), call(index(h, "fire")), when(empty(global(h, QUEUE)), run(h, "io_wait", [limit]).concat(io("io_tick", []))), RETURN,
     ]))
   }
-  // Return to JS only between polls of the synthetic driver. The queued
-  // tasks, faults and timers stay in Wasm. A timeout with no sleeper can
-  // still jump straight to its deadline, even at the end of logical time.
+  // Only the root can unwind and re-enter. A nested Task.run must keep
+  // its live stack while waiting, including for a sibling's earlier timer.
+  // Timeout-only groups can still skip ahead to the end of logical time.
   let pause = if h.timer < 0 { [] } else {
-    when(flat([equal(field(h, me, KIND), DRIVER), empty(field(h, me, PARENT)), I32_AND]), flat([
+    let driver = flat([equal(field(h, me, KIND), DRIVER), empty(field(h, me, PARENT)), I32_AND])
+    let nested = if h.nested_timer < 0 { UNREACHABLE } else { flat([left, call(h.nested_timer), assign(h, NOW, field(h, timer, AT)), call(index(h, "fire")), RETURN]) }
+    flat([
       timer, lset(0),
       while_(zero(empty(a)), flat([
         when(flat([field(h, a, UNTIL), i64c(0), I64_LT_S, I32_EQZ]), flat([
-          left, assign(h, NOW, field(h, timer, AT)), call(h.timer), UNREACHABLE,
+          when(driver, flat([left, assign(h, NOW, field(h, timer, AT)), call(h.timer), UNREACHABLE])),
+          nested,
         ])),
         field(h, a, LATER), lset(0),
       ])),
-    ]))
+    ])
   }
   out = out.push(define([], [], [(1, some)], [
     hosted,

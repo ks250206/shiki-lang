@@ -241,7 +241,7 @@ JIT と開発用オブジェクト出力は、Core IR に変換できる範囲�
 | `Atomic` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ✅ | ✅ (`shiki:formats`) | ✅ | ✅ | ❌ (`formats`) |
-| `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ⚠️（暦計算） | ✅ | ✅ | ❌ (`calendar`) |
+| `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ✅（時計の読み取りには許可が必要） | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo 機能) |
 | Unicode 正規化 (`text.nfc` など) | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (実行環境の Unicode の版) | ✅ | ❌ |
 | `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️（`Random.bytes` 以外） | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
@@ -270,8 +270,27 @@ Windows の Native Core はファイルの読み取りにだけ対応します�
 - `Channel.new(0)` は、送信側と受信側が揃ったときに値を渡すチャネルを作ります。インタプリタ・ネイティブ・JavaScript では `Err("expected a capacity of 1..1024")` です。
 - `Broadcast.send` は、それまでに `Broadcast.subscribe` が成功した回数を返します。受信側を捨てても数は減りません。
 - 待機を含まない計算は途中で止まりません。`while true {}` を `Task.timeout` で打ち切ることはできません。
-- `Task.sleep` と期限は論理時計で進み、実時間は待ちません。`wasip2` では、HTTP やソケットの操作の途中だけ時計がホストの時刻に従います。その間も他のタスクは進み、`Task.timeout`・`Task.select`・兄弟の失敗は操作をその場で打ち切ります。
+- `wasm` と `wasip2` では、スリープと期限は論理時計で進みます。`wasip2` では HTTP やソケットの操作中はホストの時計に従います。WasmGC はスリープ中のタスクがあるとホストのタイマーを待ちます。期限だけなら論理時計をすぐに進められます。
 - トレイトオブジェクト（`dyn`）を値として送ると `SHK-B001` になります。`wasm-gc` では、`String` をキーに持つ `Map` と `Set`、`affine` なレコードも送れません。
+
+## WasmGC の時計と非同期処理
+
+Unix 時刻をミリ秒で読むには `await Clock.now_millis()?`、経過時間を測るには `await Clock.monotonic_nanos()?` を使い、`Async` と `Clock` を宣言します。CLI は既定で時計の読み取りを許可します。`--policy FILE` を指定する場合は `{"clock":true}` が必要です。`shiki policy check main.shiki --target wasm-gc --policy FILE` で事前に検証できます。
+
+Node.js やブラウザーでは `host.mjs` から `instantiate` を読み込み、非同期のエントリには `async`、時計の読み取りには `clock` を許可します。次の例では任意の `AbortController` を `controller` としています。
+
+```js
+const loaded = await instantiate(bytes, {
+  permissions: { async: true, clock: true },
+  signal: controller.signal,
+  stdout: text => console.log(text),
+});
+await loaded.host.main();
+```
+
+実行には `await loaded.host.main()` または `await run(bytes, options)` を使います。タイマーを使うモジュールでの `instance.exports.main()` の直接呼び出しや、実行中の再呼び出しは `SHK-B002` になります。中止するとタイマーを解除し、ゲストの後始末を実行せずにインスタンスを破棄します。
+
+非同期クロージャーや関数値を通した呼び出しでスタックを保持してタイマーを待つには、WebAssembly Promise Integration（JSPI）が必要です。JSPI がない環境でこの待機が発生すると `SHK-B002` になります。名前付きの非同期関数を直接呼び出せば JSPI なしでもスリープできます。詳しくは [ADR 0432](https://github.com/ks250206/shiki-lang/blob/main/specification/0432-wasmgc-clock-and-async.md) を参照してください。
 
 ## JWT の検証
 

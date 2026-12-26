@@ -46,20 +46,24 @@ const result = await run(source, {
 ```
 
 For a retained instance use `await loaded.host.main()` after `instantiate`.
-Raw `instance.exports.main()` remains a synchronous entry for modules that
-never park on a host timer. The host rejects concurrent executions on one
-instance. Separate instances have separate clock origins and pending timers.
+Raw `instance.exports.main()` is available only for modules without a
+timer import. A timer module calls the host's entry check before resetting
+the Wasm stack budget. It rejects raw entry, even while idle, with
+`SHK-B002`. The host also rejects a second call during execution. A new
+call after a guest trap starts with a clean trap report. Separate instances
+have separate clock origins and pending timers.
 
 | Import | Wasm signature | Semantics |
 | --- | --- | --- |
 | `shiki:clock.monotonic_nanos` | `() -> i64` | Non-decreasing nanoseconds since the first read on this host |
 | `shiki:clock.now_millis` | `() -> i64` | Unix epoch milliseconds, subject to wall clock adjustments |
 | `shiki:async.wait` | `(i64) -> ()` | Yield the root driver for the next deadline, in milliseconds. The import exits the current call through a private JS token. |
+| `shiki:async.wait_nested` | `(i64) -> ()` | Wait the specified milliseconds with a live Wasm stack using WebAssembly Promise Integration (JSPI). |
 
 The i64 values cross as BigInt. `Date.now()` supplies safe integer
 milliseconds. `performance.now()` supplies fractional milliseconds. Subtract
 the origin, convert whole milliseconds to BigInt before multiplying by
-1,000,000, truncate the fractional part to nanoseconds and retain the
+1,000,000, round the fractional part to the nearest nanosecond and retain the
 greatest sample. Equal samples are legal. Browser precision limits still
 apply. Invalid readings and signed overflow are host errors. A denied CLI
 read returns `-1n` without sampling time. Wasm turns this into
@@ -77,10 +81,12 @@ remain discoverable.
 
 The CLI authorizes the checked task executor, as it already does for
 channels and joins. The policy schema has no Async field. As on the
-interpreter, running without a policy allows clock reads. An explicit `run --policy FILE`
-accepts a JSON object with only an optional boolean `clock`. The empty object
-and `false` deny reads. Malformed or unsupported grants fail with
-`SHK-I005`. The worker receives the decision separately from the module.
+interpreter, running without a policy allows clock reads. Both
+`run --policy FILE` and `policy check --target wasm-gc --policy FILE`
+accept a JSON object with only an optional boolean `clock`. The empty
+object and `false` deny reads. Malformed or unsupported grants produce
+`SHK-I005` on execution and `target_policy_invalid` during policy checking.
+The worker receives the decision separately from the module.
 Building a module embeds no grant. Sleep retains its existing duration
 checks and is independent of the grant to read timestamps.
 
@@ -93,18 +99,27 @@ JS round trip. A suspending entry runs as the only child of the generated
 root driver. Group kind 6 marks this driver only on WasmGC.
 
 When the ready queue is empty and a sleeper is armed, the root records the
-earliest logical deadline and yields between polls. Only the host's private
-token starts a timer. The host waits on one Promise and rechecks the
+earliest logical deadline and yields between polls. The host catches its own private
+suspension token and starts a timer. The host waits on one Promise and rechecks the
 monotonic deadline after `setTimeout` in case of an early wakeup. The delay
 fits in 0 through 10,000 milliseconds by the executor's sleep limit. A
 Promise continuation re-enters the synthetic driver, which sees its blocked
 root, skips spawning and configuring the group again, and fires due timers.
-No user expression runs twice. This needs neither JS Promise Integration
-nor a blocking wait on the browser thread.
+No user expression runs twice. This path needs no JSPI.
+
+An async closure or a function value can enter a nested `Task.run` on a
+live Wasm stack. When such a group reaches an idle wait with a sleeper
+armed, it must preserve the caller and the shared deadline queue. For
+timer modules that can make this call the host wraps `main` with
+`WebAssembly.promising` and `wait_nested` with `WebAssembly.Suspending`.
+The import uses the same cancellable timer. Only after it resolves does
+Wasm advance the shared clock and fire due timers, including a sibling's
+earlier deadline. Without JSPI an actual nested wait fails with `SHK-B002`.
+Use a direct call to a named async function on these hosts. No path blocks
+the browser thread or skips time for a sleeping sibling.
 
 The executor retains ordered ties, disarms losing tasks and runs their
 cleanups. A timeout with no sleeper still advances logical time directly.
-A nested blocking call on a live synchronous stack also keeps logical time.
 The source-tree CLI retains its original Core scheduler for programs it
 already lowers, including sleep-only programs. It can invoke the direct
 emitter for clock reads. Host cancellation via AbortSignal clears the
@@ -120,8 +135,9 @@ protocol. The JS stack stores source site IDs as well as counting calls.
 It pushes a nonnegative site, pops on -1, reports depth on -2 and truncates
 to the saved depth on -3 minus that depth. Entry resets the stack. Poll
 boundaries save and restore depth around both normal and exceptional exits.
-The only stack unwound at a timer yield belongs to the generated driver.
-Re-entry reconstructs it before polling the saved task.
+Only a root timer yield unwinds the generated driver. Re-entry reconstructs
+it before polling the saved task. JSPI preserves the live frames and budget
+for a nested wait.
 
 WASI counts in-module using the word at memory offset 24. WasmGC already
 uses globals for the stack byte budget. Moving only the count into another
@@ -166,8 +182,9 @@ An additional CLBG pidigits build at N = 10,000 succeeded, but execution
 exceeded the 600-second limit. At N = 1,000 all digits matched Python.
 The full-size pidigits result remains unverified.
 
-All 68 targeted tests passed. These comprised 44 WasmGC tests, 17
-self-hosted async tests, four browser interop tests, direct Preview 1,
+All 91 targeted tests passed. These comprised 44 WasmGC tests, 17
+self-hosted async tests, five self-hosted web tests, 18 policy CLI tests,
+four browser interop tests, direct Preview 1,
 Preview 2 policy enforcement and interpreter parity for recursion traps.
 The async cases cover denied and malformed policies, unawaited reads,
 nested waits, repeat entry, cancellation, and cleanup following
@@ -175,3 +192,23 @@ nested waits, repeat entry, cancellation, and cleanup following
 emitters both mark immediate async entry points. Rust and Shiki formatting,
 targeted Clippy with warnings denied, the Stage 0 freeze, specification
 links and whitespace checks passed.
+
+The host tests check the elapsed time of a closure and a function value,
+both orders of sibling deadlines, cancellation, raw re-entry, recovery
+after a guest trap and the no-JSPI path. The Node benchmark harness
+matched the interpreter on repeated calls. The WasmGC size budgets
+record 1,127 bytes for `async_direct` and 12,947 for `async_tasks`, with
+the original tolerances.
+
+The matrix runner grants the executor permission and passes the clock
+decision separately. Targeted measurement with an external Stage 2
+matched the interpreter on all 22 previously passing WasmGC commands
+with async entries and both clock policy variants, including the denial
+diagnostic and its source span. The historical report keeps its original
+measurements and records the original runner digest under
+`harnessRevalidation.measurementHarnessSha256`. The current harness pin
+covers this targeted revalidation. A full matrix rerun belongs to integration.
+
+The route, size and output gate passed for all seven cases on three
+targets. It verified 19 modules or components and the two expected HTTP
+refusals. The matrix report check and all 109 matrix harness tests passed.

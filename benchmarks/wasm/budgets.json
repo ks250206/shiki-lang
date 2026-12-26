@@ -565,7 +565,7 @@
           ],
           "rejections": []
         },
-        "bytes": 1113,
+        "bytes": 1127,
         "sections": {
           "header": 8,
           "type": 47,
@@ -578,7 +578,8 @@
           "data_count": 3,
           "code": 507,
           "data": 3,
-          "custom.shiki.sites": 416
+          "custom.shiki.sites": 416,
+          "custom.shiki.async": 14
         }
       },
       "wasm": {
@@ -699,22 +700,22 @@
           ],
           "rejections": []
         },
-        "bytes": 12802,
+        "bytes": 12947,
         "sections": {
           "header": 8,
-          "type": 761,
-          "import": 77,
+          "type": 765,
+          "import": 96,
           "function": 64,
           "tag": 5,
           "global": 112,
           "export": 26,
           "element": 16,
           "data_count": 3,
-          "code": 8562,
+          "code": 8670,
           "data": 700,
-          "custom.shiki.sites": 2468
-        },
-        "note": "The host compiler's module prints the output of joined tasks in completion order. The interpreter keeps argument order."
+          "custom.shiki.sites": 2468,
+          "custom.shiki.async": 14
+        }
       },
       "wasm": {
         "inputSha256": "196e589ddc3d7b0fee90584551ae5954574a918edb1d0ae1c1aff9bd2884756d",
