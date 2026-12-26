@@ -4,11 +4,6 @@ use super::*;
 use crate::ir::{opt::cse::pure, seq};
 use std::collections::HashMap;
 
-fn prelude(f: &Function) -> Option<&str> {
-    let (module, name) = f.signature.item.name.rsplit_once("::")?;
-    matches!(module, "<prelude>" | "std::wasmgc_prelude").then_some(name)
-}
-
 fn call<'a>(p: &'a Program<Function>, op: &'a Op) -> Option<(&'a str, &'a [ValueId])> {
     let Op::Call {
         target: Callee::Direct(id),
@@ -18,7 +13,7 @@ fn call<'a>(p: &'a Program<Function>, op: &'a Op) -> Option<(&'a str, &'a [Value
     else {
         return None;
     };
-    Some((prelude(&p.functions[id.0])?, args))
+    Some((p.functions[id.0].prelude_item()?.1, args))
 }
 
 #[derive(Default)]
@@ -48,7 +43,7 @@ impl Probes {
         // of the match, including the callback. A nested call has its own
         // frame. No user function can opt in by using the same short name.
         let update = matches!(
-            prelude(f),
+            f.prelude_item().map(|(_, name)| name),
             Some("map_update" | "map_upsert" | "map_update_or")
         );
         // Carry the last probe over single-predecessor forward edges only.

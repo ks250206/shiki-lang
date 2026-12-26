@@ -8,10 +8,7 @@ use ir::core::Function;
 /// The private operation of `shiki_rt_simd`, mirrored in `sequence.c`.
 pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> Option<u32> {
     let s = &f.signature;
-    let (module, name) = s.item.name.rsplit_once("::")?;
-    if !matches!(module, "<prelude>" | "std::wasmgc_prelude") {
-        return None;
-    }
+    let (module, name) = f.prelude_item()?;
     let params = s.params.iter().map(|v| &v.ty).collect::<Vec<_>>();
     let ints = matches!(&s.result, IrTy::Array(e) if **e == IrTy::Int);
     let tree = |t: &IrTy, i: usize| {

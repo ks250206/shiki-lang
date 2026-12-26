@@ -1215,10 +1215,7 @@ fn is_map(p: &Program<Function>, ty: &IrTy) -> bool {
 
 fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Option<i64> {
     let sig = &callee.signature;
-    let (module, name) = sig.item.name.rsplit_once("::")?;
-    if !matches!(module, "<prelude>" | "std::wasmgc_prelude") {
-        return None;
-    }
+    let (_, name) = callee.prelude_item()?;
     let args = sig.params.as_slice();
     if name == "char_offset" {
         return matches!(args, [s, k] if s.ty == IrTy::String && k.ty == IrTy::Int && sig.result == IrTy::Int).then_some(4);
@@ -1550,7 +1547,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             // This stack buffer neither pushes the chunk nor owns references.
             let slot = body.b.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
-                32 + 48 * layout.scratch as u32,
+                layout.scratch_bytes() as u32,
                 3,
             ));
             let at = body.b.ins().stack_addr(I64, slot, 0);
@@ -1866,7 +1863,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     let site = s.raw_site(d.span, 0, t.fields as i64, &[t.slot], &[])?;
                     s.operation(site, DETACH);
                 }
-                s.transfer(&[], &[], 0, unread, &[], &[])?;
+                if layout.is_some() {
+                    s.release_last(inst, step);
+                } else {
+                    s.transfer(&[], &[], 0, unread, &[], &[])?;
+                }
                 continue;
             }
             let effect = match inst.op {
@@ -1896,11 +1897,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 {
                     let callee = out.functions[id.0];
                     s.direct_call(callee, &call, inst, step, failure, wrapper)?;
+                    if layout.is_some() {
+                        s.release_last(inst, step);
+                    }
                     continue;
                 }
             }
             if layout.is_some() && !matches!(inst.op, Op::Call { .. }) {
                 s.heap_value(p, inst, step, plan.values[&d.id], failure)?;
+                s.release_last(inst, step);
                 continue;
             }
             debug_assert!(
@@ -2106,7 +2111,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.check(code, failure);
             if layout.is_some() {
                 s.staged_result(d.id);
-
+                s.release_last(inst, step);
                 continue;
             }
             s.reload(d.id);

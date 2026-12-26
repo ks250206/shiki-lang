@@ -68,7 +68,7 @@ pub(super) fn convention(
         || !plan.boundaries.is_empty()
         || f.signature.params.is_empty()
         || f.signature.params.iter().any(|p| p.local)
-        || f.signature.item.name.starts_with("<prelude>")
+        || f.prelude_item().is_some()
         || crate::simd::native_kernel(&f.signature.item.name, f.signature.params.len()).is_some()
         || plan.blocks.iter().any(|b| {
             !b.tokens.is_empty()
@@ -209,6 +209,97 @@ pub(super) struct Bundles {
 }
 
 impl Layout {
+    pub(super) fn scratch_bytes(&self) -> usize {
+        if self.scratch == 0 {
+            0
+        } else {
+            32 + 48 * self.scratch
+        }
+    }
+
+    /// Finish selection after projection-only returns and shared result
+    /// areas are known. Charge a spill for every simultaneously live lane,
+    /// including owners kept for cleanup and inputs of unwind edges.
+    pub(super) fn fits_stack(
+        &self,
+        f: &Function,
+        plan: &abi::Frame,
+        calls: &[Result<DirectCall, Exclusion>],
+    ) -> bool {
+        // ADR 0425: 10,000 activations on an 8 MiB native stack. Reserve
+        // 320 B for saves, alignment, helper temporaries and outgoing args.
+        const BUDGET: usize = 768;
+        const OVERHEAD: usize = 320;
+        let mut area = 0;
+        let mut widths = BTreeMap::new();
+        for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+            if let Op::Call {
+                target: Callee::Direct(id),
+                ..
+            } = i.op
+                && let Ok(call) = &calls[id.0]
+            {
+                // A legacy scalar callee may have more arguments than
+                // the heap convention permits in its outgoing area.
+                if call.lanes().count() > MAX_ARGUMENT_WORDS {
+                    return false;
+                }
+                let words = call.result.lanes().count();
+                widths.insert(i.result.id, words);
+                if !call.registers {
+                    area = area.max(words * 8);
+                }
+            }
+        }
+        let fixed = OVERHEAD + self.scratch_bytes() + area;
+        let width = |id: &ValueId| {
+            widths
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| self.values[id].lanes().count())
+        };
+        if fixed + 8 * self.values.keys().map(width).sum::<usize>() <= BUDGET {
+            return true;
+        }
+        let live_in = ir::seq::live_in(f, |_| true);
+        for (block, bp) in f.blocks.iter().zip(&plan.blocks) {
+            let mut live: BTreeSet<_> = ir::successors(block)
+                .into_iter()
+                .flat_map(|id| live_in[id.0].iter().copied())
+                .collect();
+            live.extend(ir::seq::exit_uses(&block.terminator.as_ref().unwrap().kind));
+            // Even a dead value may still own a reference at the exit.
+            live.extend(bp.inputs.iter().copied());
+            live.extend(
+                bp.steps
+                    .iter()
+                    .map(|s| s.result)
+                    .filter(|v| self.values[v].owner()),
+            );
+            let mut bytes = fixed + 8 * live.iter().map(width).sum::<usize>();
+            if bytes > BUDGET {
+                return false;
+            }
+            for inst in block.instructions.iter().rev() {
+                for v in ir::seq::operands(&inst.op) {
+                    if live.insert(v) {
+                        bytes += 8 * width(&v);
+                    }
+                }
+                // Count inputs and output together, even for a dead result.
+                let d = inst.result.id;
+                let size = 8 * width(&d);
+                if live.remove(&d) {
+                    bytes -= size;
+                }
+                if bytes + size > BUDGET {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn declare(&self, b: &mut FunctionBuilder<'_>) -> Bundles {
         let mut vars = BTreeMap::new();
         for (&id, &pass) in &self.values {
@@ -345,6 +436,21 @@ impl<M: Module> Slots<'_, '_, M> {
         self.body.helper("shiki_rt_release", &[self.counts, owner]);
         self.forget(id);
     }
+    /// Only after a successful read, with the child already retained or
+    /// copied. The ownership plan includes unwind inputs in last-use
+    /// analysis. Caller pins are never dropped, and drop_owner clears
+    /// the lane so neither normal nor exceptional cleanup drops it twice.
+    pub(super) fn release_last(&mut self, inst: &Instruction, step: &abi::Step) {
+        if step.last_projection
+            && let Op::Field(source, _) = inst.op
+        {
+            self.drop_owner(source);
+        }
+        for &id in &step.last_borrows {
+            self.drop_owner(id);
+        }
+    }
+
     pub(super) fn cleanup(&mut self, actions: &[Action]) {
         for a in actions {
             if let Action::Release(v) = a {
