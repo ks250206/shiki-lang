@@ -4515,7 +4515,7 @@ fn specialize_module(
   let src = lexer.source_of(text)
   let mut offsets: Map[Int, Int] = Map.new()
   for (i, b) in src.offsets.iter().enumerate() { offsets = offsets.insert(b, i) }
-  let mut prefix = "shikiNativeCodec"
+  let mut prefix = codec.GENERATED_PREFIX
   while text.contains(prefix) { prefix += "_" }
   let mut dom = prefix + "Serde"
   let mut csv_mod = prefix + "Csv"

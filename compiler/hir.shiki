@@ -2,6 +2,7 @@ module hir
 
 // The checked expression arena is shared. Index the type and resolution
 // side tables once, before specializing any function.
+import codec
 import features
 import shapes
 import wasi_host
@@ -302,7 +303,16 @@ fn canonical_bigints(g: resolve.Globals, ts: Map[Int, types.Ty]) -> Bool {
     return false
   }
   for m in g.modules {
-    if m.path == "std.exact" { continue }
+    if m.path == "std.exact" {
+      // native_formats.dto_home can place a generic Codec helper in the
+      // defining module. Only trust the unextended standard facade.
+      for f in m.program.functions {
+        if f.signature.name.text.starts_with(codec.GENERATED_PREFIX) {
+          return false
+        }
+      }
+      continue
+    }
     for e in m.program.arena {
       if let ast.Syntax.Expr(ast.ExprKind.Record(_, _, _, _)) = e.kind {
         if let Some(types.Ty.TyNamed(q, _)) = ts.get(key(span(m.file, e.span))) && (q == name || q == "std.exact.Rational") {
@@ -480,6 +490,16 @@ pub fn erased(p: Package, file: Int, id: Int) -> Bool {
       None => false,
     }
   })
+}
+
+@test
+fn generated_codec_in_exact_disables_host_bigints() {
+  let src = "pub struct BigInt { canonical: String }\n"
+  let decoder = "fn " + codec.GENERATED_PREFIX + "__0(s: String) -> BigInt { BigInt { canonical: s } }\n"
+  for extra in ["", decoder] {
+    let g = resolve.globals(resolve.load([("@", "import std.exact\n"), ("std.exact", src + extra)]).unwrap()).unwrap()
+    assert canonical_bigints(g, Map.new()) == extra.is_empty()
+  }
 }
 
 @test

@@ -291,6 +291,8 @@ function bigintImports(bridge) {
     "bigint.fits": x => x >= -9223372036854775808n && x <= 9223372036854775807n,
     "bigint.to_int": x => x,
     "bigint.compare": (x, y) => x < y ? -1 : x > y ? 1 : 0,
+    // The canonical alphabet is ASCII, so JS and UTF-8 string order agree.
+    "bigint.compare_text": (x, y) => x === y ? 0 : String(x) < String(y) ? -1 : 1,
     "bigint.add": (x, y) => bounded(x + y),
     "bigint.sub": (x, y) => bounded(x - y),
     "bigint.mul": (x, y) => bounded(x * y),

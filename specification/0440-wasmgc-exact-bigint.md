@@ -60,8 +60,13 @@ unexpected implementation failures.
 * Arrays, struct fields, captures, `Option` and `Result` keep their typed
   record references. Equality compares the numeric payload, also through
   nested values. Relational operators and `compare` use signed numeric
-  order. The checker rejects BigInt keys in `Map` and `Set` (SHK-T008,
-  missing Hash) and generic `sorted()` (SHK-T007, missing Ord).
+  order. The checker rejects direct BigInt keys and tuple keys containing
+  BigInt in `Map` and `Set` (SHK-T008, missing Hash) and generic `sorted()`
+  on BigInt (SHK-T007, missing Ord). Stage 2 accepts a struct deriving
+  `Eq, Hash` with a BigInt field. For such keys the structural comparator
+  compares the field's canonical text, preserving the order on native and
+  WASI. For example, both collections visit −1, −10, 10, 2, 9 in that order.
+  Only structural ordering needs the host's `bigint.compare_text` operation.
 * Display and Debug print unquoted digits, including inside aggregates.
   `format`, `to_string`, encoding the declared field and conversion to
   Rational or Decimal materialize canonical text. Those two types keep
@@ -72,7 +77,10 @@ unexpected implementation failures.
   construction changes round trips and can move an error to an earlier
   call. [Package selection](../compiler/hir.shiki) conservatively keeps the
   text implementation throughout a program that constructs a BigInt or
-  Rational record outside the facade. Ordinary encoding needs no fallback.
+  Rational record outside the facade. A [generic codec](../compiler/native_formats.shiki)
+  can also emit helpers in a type's defining module. If `std.exact` contains
+  a function with the [generator prefix](../compiler/codec.shiki), the same
+  fallback applies. An encoder in the caller needs no fallback.
 * Component libraries do not select JS leaves. Synchronous WASI also uses
   portable lowering, so selection additionally checks the facade field.
   WASI Preview 1 and Preview 2 keep the packed Bytes provider. The native,
@@ -83,7 +91,9 @@ unexpected implementation failures.
 The [differential fixture](../crates/shiki-cli/tests/fixtures/wasm_compute/bigint.shiki)
 covers signed division, integer boundaries, invalid text, equality, nested
 display and conversions. [Host tests](../crates/shiki-cli/tests/wasm_compute.rs)
-check the import list, zero-divisor traps and codec round trips. The
+check the import list, zero-divisor traps, cross-target key order and
+separately compiled JSON, TOML and YAML decoders, including Rational
+components, nested containers and enum payloads. The
 [exact conformance program](../tests/conformance/exact-numbers.shiki)
 also checks the 1 MiB boundary.
 

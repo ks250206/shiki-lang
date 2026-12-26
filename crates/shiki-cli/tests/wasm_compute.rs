@@ -770,6 +770,49 @@ fn bigint_operator_traps_and_signed_limit() {
     }
 }
 
+// Stage 2 accepts derived Hash for this wrapper even though BigInt itself
+// cannot be a key. Pin the field order independently of the Stage 0 checker.
+#[test]
+fn bigint_structural_key_order() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("keys.shiki");
+    fs::write(
+        &path,
+        r#"import std.exact
+
+@derive(Eq, Hash)
+struct K { n: exact.BigInt }
+
+fn main() effects { Console } {
+  let mut map: Map[K, Int] = Map.new()
+  let mut set: Set[K] = Set.new()
+  for n in [10, 9, 2, -1, -10] {
+    let k = K { n: exact.bigint_from_int(n) }
+    map = map.insert(k, n)
+    set = set.insert(k)
+  }
+  for k in map { println(k.n) }
+  for k in set { println(k.n) }
+  let ten = K { n: exact.bigint("+010").unwrap() }
+  println((map.get(ten), set.contains(ten), ten.n > exact.bigint_from_int(2)))
+}
+"#,
+    )
+    .unwrap();
+    for target in ["wasm-gc", "wasm", "native"] {
+        let out = run(&path, target);
+        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+        assert_eq!(
+            text(&out.stdout),
+            "-1\n-10\n10\n2\n9\n-1\n-10\n10\n2\n9\n(Some(10), true, true)\n",
+            "{target}"
+        );
+    }
+}
+
 #[test]
 fn bigint_codec_keeps_the_declared_text_field() {
     if !available() {
@@ -801,6 +844,67 @@ fn main() effects { Console } {
         text(&gc.stdout),
         "Ok(11)\nOk(2)\nErr(\"invalid integer\")\n"
     );
+}
+
+// Compile each decoder separately. A direct BigInt decoder in the same
+// package would mask a missed fallback for any of the other shapes.
+#[test]
+fn bigint_nested_and_rational_decoders_preserve_text() {
+    if !available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, source, expected) in [
+        (
+            "rational",
+            r#"import std.exact
+fn main() effects { Console } {
+  let r: Result[exact.Rational, String] = Yaml.decode("canonical: '+001/x'\n")
+  let n = r.unwrap().numerator()
+  let d = r.unwrap().denominator()
+  println((n.format(), d.format()))
+  println(n.add(exact.bigint_from_int(1)))
+  println(d.add(n))
+}
+"#,
+            "(\"+001\", \"x\")\nOk(2)\nErr(\"invalid integer\")\n",
+        ),
+        (
+            "nested",
+            r#"import std.exact
+struct Data { items: Array[Option[exact.BigInt]] }
+fn main() effects { Console } {
+  let data: Result[Data, String] = Toml.decode("items = [{ canonical = '+001' }, { canonical = 'x' }]\n")
+  for item in data.unwrap().items {
+    let n = item.unwrap()
+    println((n.format(), n.add(exact.bigint_from_int(1))))
+  }
+}
+"#,
+            "(\"+001\", Ok(2))\n(\"x\", Err(\"invalid integer\"))\n",
+        ),
+        (
+            "enum",
+            r#"import std.exact
+enum Payload { Empty, Number(exact.BigInt) }
+fn main() effects { Console } {
+  let text = "{\"Number\":[{\"canonical\":\"+001\"}]}"
+  let item: Result[Payload, String] = Json.decode(text)
+  assert Json.encode(item.unwrap()).unwrap() == text
+  if let Payload.Number(n) = item.unwrap() {
+    println((n.format(), n.add(exact.bigint_from_int(1))))
+  }
+}
+"#,
+            "(\"+001\", Ok(2))\n",
+        ),
+    ] {
+        let path = tmp.path().join(format!("{name}.shiki"));
+        fs::write(&path, source).unwrap();
+        let gc = run(&path, "wasm-gc");
+        assert!(gc.status.success(), "{name}: {}", text(&gc.stderr));
+        assert_eq!(text(&gc.stdout), expected, "{name}");
+    }
 }
 
 /// A program imports the host only for what it reaches: pure operations are

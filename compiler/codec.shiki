@@ -11,6 +11,9 @@ import derive
 import types
 import types.{Ty}
 
+// native_formats appends a unique suffix for each generated helper.
+pub const GENERATED_PREFIX: String = "shikiNativeCodec"
+
 fn has_inner_field(fields: Array[resolve.FieldInfo]) -> Bool {
   for f in fields { if f.name == "@inner" {
     return true

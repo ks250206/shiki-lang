@@ -4110,7 +4110,11 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
     }
   } else if b.t.bigint >= 0 && index_of(b.t, t) == b.t.bigint {
     let field = read(b.t.bigint, 1)
-    o = flat([raw_get(0), field, raw_get(1), field, imported(b.x, "bigint.compare"), if eq { I32_EQZ } else { [] }])
+    // Derived Map/Set keys compare the declared String field structurally.
+    // Equality can compare canonical integers directly. BigInt.compare
+    // and relational operators go through bigint_op, outside this path.
+    let op = if eq { "bigint.compare" } else { "bigint.compare_text" }
+    o = flat([raw_get(0), field, raw_get(1), field, imported(b.x, op), if eq { I32_EQZ } else { [] }])
   } else if is_cell(b.p, t) {
     return Err(unsupported(span, "comparison of a Cell"))
   } else if let ir.Ty.Adt(a, args) = t {
@@ -5444,6 +5448,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
         if t.bigint >= 0 {
           let op = match inst.op {
             ir.Op.Intrinsic(n, _) if n.starts_with("bigint.") => n,
+            ir.Op.Intrinsic("value.cmp", _) => "bigint.compare_text",
             ir.Op.Record(_) if index_of(t, inst.result.ty) == t.bigint => "bigint.parse",
             _ => "",
           }
@@ -5538,7 +5543,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
       "bigint.from_int" => func_type([Val.I64], [ext]),
       "bigint.to_int" => func_type([ext], [Val.I64]),
       "bigint.fits" => func_type([ext], [Val.I32]),
-      "bigint.compare" => func_type([ext, ext], [Val.I32]),
+      "bigint.compare" | "bigint.compare_text" => func_type([ext, ext], [Val.I32]),
       "bigint.pow" => func_type([ext, Val.I64], [result]),
       "bigint.abs" => func_type([ext], [ext]),
       "bigint.neg" | "bigint.isqrt" => func_type([ext], [result]),
