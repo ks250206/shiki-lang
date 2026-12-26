@@ -1120,6 +1120,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0431](specification/0431-bigint-direct-abi-and-wasi-transfer.md) | BigInt の Native 直接演算と WASI の一括転送 |
 | [ADR 0432](specification/0432-wasmgc-clock-and-async.md) | WasmGC の時計と非同期実行 |
 | [ADR 0433](specification/0433-runtime-abi-v4.md) | Runtime ABI v4 と Slot ABI v4 |
+| [ADR 0434](specification/0434-lsp-multi-doc-latency-and-codelens.md) | LSP の複数文書の応答時間と実装元、コピー理由の表示 |
 
 ## 15. 保留事項
 

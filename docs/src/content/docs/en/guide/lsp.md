@@ -17,8 +17,18 @@ Install the [VS Code extension](../tools/) or configure your editor to run `shik
 | Completion | Scoped names, members, exports, keywords, and client-enabled snippets | Names, members, exports, and keywords |
 | Inlay hints | Inferred locals, closure parameters, and argument names | Inferred locals and closure parameters |
 | Semantic tokens | Full document, including expressions in f-strings | Full document |
+| Document highlights and folding | Reads and writes of one binding, blocks, imports and comments | Same |
+| Go to Implementation | Trait, trait method or type, including workspace callers and derive sites | Implementations in the loaded program |
 
 With no Stage 2 compiler, or with `shiki lsp --stdio --frontend stage0`, the server uses the synchronous Rust backend. A failed Stage 2 request stays on Stage 2. The server reads unsaved buffers and resolves packages without updating `shiki.lock`.
+
+## Inspect implementations and copies
+
+Use Go to Implementation on a trait or type to list its implementations. On a trait method, the command opens the matching method bodies. For a generated implementation it opens the corresponding argument of `@derive`. Stage 2 uses the same lookup data as `shiki show` for implementation signatures and origins in hover. It reads open buffers, so you can inspect an edit before saving it.
+
+Type `@` for attributes such as `@no_alloc`, `@bench` and `@budget`. In `@derive(`, completion offers built-in and visible user templates. In `@attr(Label, `, it offers keys declared by the template. Go to Definition on the template name in either attribute opens the user’s `derive Label for T` declaration. Check the underlined argument, key or value for errors.
+
+To display copy-on-write reasons, pass `{"cowCodeLens": true}` as the LSP client's `initializationOptions`. This option is off by default. On a CodeLens request the Rust checker examines the open program and annotates updates that copy a value. For example, a lens can explain that `xs.push(2)` copies `xs` because a later line still reads it. Select the lens to display the full SHK-B005 explanation. No extra diagnostics are published. A program the Rust checker cannot analyze returns no lenses.
 
 ## Try the Stage 2 features
 

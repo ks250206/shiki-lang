@@ -31,7 +31,15 @@ pub(super) struct Packet {
 }
 
 impl Packet {
-    pub fn new(id: i64, mut request: AnalysisRequest) -> Result<Self, String> {
+    pub fn new(id: i64, request: AnalysisRequest) -> Result<Self, String> {
+        Self::encode(id, request, None)
+    }
+
+    pub fn encode(
+        id: i64,
+        mut request: AnalysisRequest,
+        lookup: Option<&str>,
+    ) -> Result<Self, String> {
         // The host frame reader caps the encoded payload, including JSON
         // escapes. Reject it locally before starting or touching a child.
         let prefixes = super::scoped_imports::qualify(&mut request.modules);
@@ -42,12 +50,15 @@ impl Packet {
                 return Err(format!("ambiguous module key: {name}"));
             }
         }
-        let body = serde_json::to_vec(&json!({
+        let mut payload = json!({
             "schemaVersion":stage2_query::QUERY_SCHEMA_VERSION, "requestId":id,
             "documentVersion":request.document_version, "graphGeneration":request.graph_generation,
             "modules":request.modules, "editor":true,
-        }))
-        .map_err(|e| e.to_string())?;
+        });
+        if let Some(name) = lookup {
+            payload["lookup"] = json!(name);
+        }
+        let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
         if body.len() > 16 << 20 {
             return Err("analysis snapshot exceeds 16 MiB".into());
         }
@@ -66,13 +77,17 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub fn start(events: mpsc::Sender<Event>) -> io::Result<Self> {
+    pub fn start(events: mpsc::Sender<Event>, lookup: bool) -> io::Result<Self> {
         let binary = match env::var_os("SHIKI_STAGE2_BIN") {
             Some(path) => PathBuf::from(path),
             None => env::current_exe()?,
         };
-        let child = Command::new(binary)
-            .args(["analysis", "--worker"])
+        let mut cmd = Command::new(binary);
+        cmd.arg("analysis");
+        if !lookup {
+            cmd.arg("--worker");
+        }
+        let child = cmd
             .env_remove("SHIKI_STAGE2_BIN")
             .env_remove("SHIKI_STAGE2_HANDOFF")
             .env("SHIKI_STAGE2_OFFLINE", "1")
@@ -91,6 +106,29 @@ impl Worker {
         let mut output = BufReader::new(worker.child.stdout.take().unwrap());
         worker.pipes = Some(thread::Builder::new().name("shiki-analysis".into()).spawn(
             move || {
+                // ADR 0421 is a single JSON request over stdin. Never use
+                // the command-line host handoff (it writes the inputs to disk).
+                if lookup {
+                    if let Ok((id, packet)) = rx.recv() {
+                        let result = (|| {
+                            input.write_all(&packet.body)?;
+                            drop(input);
+                            let mut bytes = Vec::new();
+                            use std::io::Read;
+                            output.take((128 << 20) + 1).read_to_end(&mut bytes)?;
+                            if bytes.len() > 128 << 20 {
+                                return Err(io::Error::other("oversized lookup reply"));
+                            }
+                            checked(
+                                packet.request,
+                                packet.prefixes,
+                                serde_json::from_slice(&bytes)?,
+                            )
+                        })();
+                        let _ = events.send(Event::Reply(id, result));
+                    }
+                    return;
+                }
                 for (id, request) in rx {
                     let result = exchange(id, request, &mut input, &mut output);
                     let failed = result.is_err();
@@ -168,7 +206,7 @@ fn exchange(
 fn exchange_once(
     id: i64,
     Packet {
-        mut request,
+        request,
         body,
         prefixes,
     }: Packet,
@@ -190,8 +228,16 @@ fn exchange_once(
     if envelope.request_id != id {
         return Err(io::Error::other("analysis requestId mismatch"));
     }
+    checked(request, prefixes, envelope.result)
+}
+
+fn checked(
+    mut request: AnalysisRequest,
+    prefixes: scoped_imports::Prefixes,
+    response: AnalysisResponse,
+) -> io::Result<Box<Analysis>> {
     let mut response = stage2_query::validate_analysis_response(
-        envelope.result,
+        response,
         request.document_version,
         request.graph_generation,
     )

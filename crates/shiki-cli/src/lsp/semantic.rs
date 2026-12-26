@@ -634,6 +634,7 @@ impl Analysis {
             if !contracts.is_empty() {
                 docs.push(contracts.join("\n"));
             }
+            docs.extend(self.implementation_info(decl, None));
             (site, label, docs)
         } else {
             let t = self
@@ -642,7 +643,11 @@ impl Analysis {
                 .iter()
                 .filter(|t| t.span.file == 0 && (t.span.start..t.span.end).contains(&at))
                 .min_by_key(|t| t.span.end - t.span.start)?;
-            (t.span, t.ty.clone(), vec![])
+            let docs = self
+                .derived_call(at)
+                .map(|(owner, site)| self.implementation_info(owner, Some(site)))
+                .unwrap_or_default();
+            (t.span, t.ty.clone(), docs)
         };
         let (_, range) = self.location(&site)?;
         let mut value = if markdown {
@@ -785,7 +790,35 @@ impl Analysis {
     ) -> Option<Value> {
         let p = &req.params;
         let at = || offset(&self.request.modules[0].source, &p["position"]);
+        if let Some(at) = at()
+            && let Some(value) = attributes::request(&self.request.modules, at, &req.method)
+        {
+            return Some(value);
+        }
         match req.method.as_str() {
+            "textDocument/documentHighlight" => {
+                let (_, decl) = self.resolve(at()?)?;
+                let sites = self
+                    .index
+                    .targets
+                    .iter()
+                    .filter(|(_, d)| **d == decl)
+                    .map(|(s, _)| {
+                        (
+                            Span {
+                                file: s.file,
+                                start: s.start,
+                                end: s.end,
+                            },
+                            *s == decl,
+                        )
+                    });
+                Some(structure::highlights(
+                    &self.request.modules[0].source,
+                    sites,
+                ))
+            }
+            "textDocument/implementation" => self.implementations(p, roots),
             "textDocument/inlayHint" => self.inlay(&p["range"]),
             "textDocument/semanticTokens/full" => Some(self.semantic_tokens()),
             "textDocument/completion" => {
@@ -811,6 +844,9 @@ impl Analysis {
         }
         let text = &self.request.modules[0].source;
         let at = offset(text, &params["position"])?;
+        if attributes::request(&self.request.modules, at, "textDocument/completion").is_some() {
+            return None;
+        }
         let mut source = text.clone();
         let prefix = text[..at].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
         if let Some(left) = prefix.strip_suffix('.').filter(|s| !s.ends_with('.')) {

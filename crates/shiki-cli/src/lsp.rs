@@ -13,14 +13,17 @@ use std::{
 use url::Url;
 mod actions;
 mod analysis;
+mod attributes;
 mod complete;
 mod editor;
 mod fixes;
+mod implementations;
 mod navigate;
 mod rename;
 mod scoped_imports;
 mod seed;
 mod semantic;
+mod structure;
 mod symbols;
 mod transport;
 mod worker;
@@ -38,6 +41,7 @@ struct Server {
     /// The client renders Markdown hovers.
     markdown: bool,
     snippets: bool,
+    cow_lenses: bool,
     /// The workspace folders, for workspace/symbol.
     roots: Vec<PathBuf>,
     folders: BTreeMap<PathBuf, PathBuf>,
@@ -156,7 +160,10 @@ fn capabilities() -> Value {
         "inlayHintProvider":true,
         "experimental":{"shikiProof":true},
         "referencesProvider":true,"hoverProvider":true,"definitionProvider":true,
-        "completionProvider":{"triggerCharacters":["."]},
+        "documentHighlightProvider":true,"foldingRangeProvider":true,"implementationProvider":true,
+        "codeLensProvider":{"resolveProvider":false},
+        "executeCommandProvider":{"commands":["shiki.explainCopy"]},
+        "completionProvider":{"triggerCharacters":[".","@","(",","]},
         "documentFormattingProvider":true,"documentRangeFormattingProvider":true,
         "codeActionProvider":{"codeActionKinds":["quickfix"]},
         "documentSymbolProvider":true,"workspaceSymbolProvider":true,
@@ -212,6 +219,7 @@ impl Server {
     /// Read the client capabilities and workspace folders of `initialize`.
     fn configure(&mut self, params: &Value) {
         let capabilities = &params["capabilities"];
+        self.cow_lenses = params["initializationOptions"]["cowCodeLens"] == true;
         self.versioned_edits =
             capabilities["workspace"]["workspaceEdit"]["documentChanges"] == true;
         self.snippets =
@@ -249,6 +257,10 @@ impl Server {
                     Err(message) => Response::new_err(id, -32803, message),
                 };
             }
+            "textDocument/foldingRange" => file(params)
+                .and_then(|path| self.docs.get(&path))
+                .map_or_else(|| json!([]), |d| structure::folds(&d.text)),
+            "textDocument/codeLens" => self.copy_lenses(params).unwrap_or(json!([])),
             "textDocument/codeAction" => self.seed_actions(params),
             "textDocument/documentSymbol" => self.document_symbols(params).unwrap_or(Value::Null),
             "workspace/symbol" => self.workspace_symbols(params),
@@ -258,6 +270,8 @@ impl Server {
             "textDocument/rangeFormatting" => self.range_formatting(params).unwrap_or(json!([])),
             "shiki/source"
             | "shiki/proof"
+            | "textDocument/documentHighlight"
+            | "textDocument/implementation"
             | "textDocument/inlayHint"
             | "textDocument/signatureHelp"
             | "textDocument/hover"
@@ -284,6 +298,21 @@ impl Server {
             .max_by_key(|(r, _)| r.components().count())
         {
             return uri(&folder.join(p.strip_prefix(root).unwrap()));
+        }
+        // Without workspaceFolders, keep the client's spelling of the
+        // containing directory for unopened siblings as well. A symlink
+        // to a single file must never redirect a sibling's location.
+        for (open, url) in &self.open_uris {
+            if open.parent() == p.parent()
+                && let Some(name) = p.file_name()
+                && let Some(path) = Url::parse(url).ok().and_then(|u| u.to_file_path().ok())
+                && path.parent() != open.parent()
+            {
+                let sibling = path.with_file_name(name);
+                if workspace::identity(&sibling) == p {
+                    return uri(&sibling);
+                }
+            }
         }
         uri(&p)
     }
@@ -549,7 +578,7 @@ impl Server {
             let from = if file == 0 {
                 0
             } else {
-                let path = Url::parse(&files.get(file)?.0).ok()?.to_file_path().ok()?;
+                let path = workspace::path(&files.get(file)?.0)?;
                 project
                     .packages
                     .iter()
@@ -608,6 +637,12 @@ impl Server {
         if method == "textDocument/signatureHelp" {
             return self.signature_help(&path, text, cursor);
         }
+        if text[..cursor].contains('@')
+            && let Ok(snapshot) = self.snapshot(&path, 0)
+            && let Some(result) = attributes::request(&snapshot.modules, cursor, method)
+        {
+            return Some(result);
+        }
         if method == "textDocument/completion" {
             return Some(self.complete(&path, text, cursor));
         }
@@ -643,6 +678,19 @@ impl Server {
         let resolved = index.resolve(0, cursor);
         match method {
             "textDocument/definition" => location(resolved?.1),
+            "textDocument/documentHighlight" => {
+                let (_, decl) = resolved?;
+                let sites = std::iter::once(decl)
+                    .chain(index.uses(decl))
+                    .filter_map(|s| Some((loaded.written(s)?, s == decl)));
+                Some(structure::highlights(text, sites))
+            }
+            "textDocument/implementation" => Some(Value::Array(
+                structure::seed_implementations(&index, resolved?.1)
+                    .into_iter()
+                    .filter_map(location)
+                    .collect(),
+            )),
             "textDocument/references" => {
                 let (_, decl) = resolved?;
                 let mut sites = index.uses(decl);
@@ -879,6 +927,7 @@ fn protocol() -> io::Result<()> {
                         method,
                         "textDocument/prepareRename"
                             | "textDocument/rename"
+                            | "textDocument/implementation"
                             | "workspace/symbol"
                             | "textDocument/references"
                     )
@@ -912,6 +961,16 @@ fn protocol() -> io::Result<()> {
                         Response::new_ok(req.id, Value::Null)
                     }
                     _ if shutdown => Response::new_err(req.id, -32600, "server shut down".into()),
+                    "workspace/executeCommand" if req.params["command"] == "shiki.explainCopy" => {
+                        if let Some(message) = req.params["arguments"][0].as_str() {
+                            Message::Notification(Notification::new(
+                                "window/showMessage".into(),
+                                json!({"type":3,"message":message}),
+                            ))
+                            .write(&mut output)?;
+                        }
+                        Response::new_ok(req.id, Value::Null)
+                    }
                     "shiki/source"
                         if let Some(q) = &queue
                             && let Some(source) = q.source(&req.params) =>
@@ -925,6 +984,8 @@ fn protocol() -> io::Result<()> {
                     | "textDocument/prepareRename"
                     | "textDocument/codeAction"
                     | "textDocument/references"
+                    | "textDocument/documentHighlight"
+                    | "textDocument/implementation"
                     | "textDocument/inlayHint"
                     | "textDocument/semanticTokens/full"
                         if let Some(q) = &mut queue

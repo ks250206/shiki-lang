@@ -916,3 +916,333 @@ fn main() effects { Console } {
     );
     c.finish();
 }
+
+/// A package with a shared transitive dependency and a second consumer.
+/// Include publication for *every* open URI and the six ADR 0397 requests.
+#[test]
+#[ignore = "release latency gate, requires Stage 2"]
+fn package_latency() {
+    const N: usize = 20;
+    let binary = stage2().expect("set SHIKI_TEST_STAGE2");
+    let mut c = Client::defaults(&binary);
+    locked_project(c.dir.path());
+    let files = [
+        (
+            "sensor",
+            "import std.math\npub fn read() -> F64 { math.pi() }\n",
+        ),
+        (
+            "filter",
+            "import sensor\npub fn sample() -> F64 { sensor.read() * 2.0 }\n",
+        ),
+        (
+            "dashboard",
+            "import sensor\npub fn reading() -> F64 { sensor.read() }\n",
+        ),
+    ];
+    for (name, text) in files {
+        fs::write(c.dir.path().join(format!("src/{name}.shiki")), text).unwrap();
+    }
+    let main = c.uri.clone();
+    let source =
+        format!("import filter\n{PHASE17}\npub fn result() -> F64 {{ filter.sample() + 1.0 }}\n");
+    c.open(&source);
+    assert_eq!(c.report(1)["diagnostics"], json!([]));
+    let mut uris = std::collections::BTreeSet::from([main.clone()]);
+    let mut version = 1;
+    let mut measurements = vec![];
+    for documents in [1, 4] {
+        if documents == 4 {
+            for (name, text) in files {
+                c.uri = main.replace("main.shiki", &format!("{name}.shiki"));
+                uris.insert(c.uri.clone());
+                c.open(text);
+                for _ in &uris {
+                    assert_eq!(c.next()["params"]["diagnostics"], json!([]));
+                }
+            }
+            c.uri = main.clone();
+        }
+        for edit in [false, true] {
+            let mut times = vec![];
+            for _ in 0..N {
+                let start = Instant::now();
+                if edit {
+                    version += 1;
+                    c.change(version, &source.replace("1.0", &format!("{version}.0")));
+                } else {
+                    c.save();
+                }
+                let mut pending = uris.clone();
+                for _ in &uris {
+                    let msg = c.next();
+                    let p = &msg["params"];
+                    assert_eq!(msg["method"], "textDocument/publishDiagnostics", "{msg}");
+                    assert!(pending.remove(p["uri"].as_str().unwrap()), "{msg}");
+                    assert_eq!(p["version"], if p["uri"] == main { version } else { 1 });
+                    assert_eq!(p["diagnostics"], json!([]), "{msg}");
+                }
+                c.check_features(&source, "value}");
+                times.push(start.elapsed());
+            }
+            times.sort_unstable();
+            let ms = |i: usize| times[i - 1].as_secs_f64() * 1000.0;
+            println!(
+                "documents={documents} edit={edit} n={N} p50={:.2}ms p95={:.2}ms",
+                ms(10),
+                ms(19)
+            );
+            measurements.push((documents, edit, ms(19)));
+        }
+    }
+    c.finish();
+    for (documents, edit, p95) in measurements {
+        let budget = if edit { 250.0 } else { 150.0 };
+        assert!(
+            p95 <= budget,
+            "documents={documents} edit={edit} p95={p95:.2}ms exceeds {budget}ms"
+        );
+    }
+}
+
+#[test]
+fn scoped_highlights_folds_and_concrete_implementations() {
+    let Some(binary) = stage2() else { return };
+    let source = r#"// line one
+// line two
+/* a {
+   } */
+trait Read {
+ fn get(self: Self) -> Int
+}
+struct P {
+ x: Int
+}
+impl Read for P {
+ fn get(self: Self) -> Int { self.x }
+}
+fn main() {
+ let mut value = 1
+ if true {
+   let value = 2
+   assert value == 2
+ }
+ value = value + 1
+ assert value == 2
+}"#;
+    for seed in [true, false] {
+        let mut c = Client::configured(Some(&binary), None, seed);
+        c.open(source);
+        assert_eq!(c.report(1)["diagnostics"], json!([]));
+        let highlights = c.query("documentHighlight", source, "value = 1");
+        let sites: Vec<_> = highlights
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                (
+                    h["range"]["start"]["line"].as_u64().unwrap(),
+                    h["kind"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(sites, [(14, 3), (19, 3), (19, 2), (20, 2)], "{highlights}");
+        let folds = c.query("foldingRange", source, "");
+        for (start, end, kind) in [
+            (0, 1, "comment"),
+            (2, 3, "comment"),
+            (4, 6, "region"),
+            (7, 9, "region"),
+            (10, 12, "region"),
+            (13, 21, "region"),
+            (15, 18, "region"),
+        ] {
+            assert!(
+                folds
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({"startLine":start,"endLine":end,"kind":kind})),
+                "{folds}"
+            );
+        }
+        for (site, target) in [
+            ("Read {", "Read for"),
+            ("P {\n x", "Read for"),
+            ("get(self: Self) -> Int\n", "get(self: Self) -> Int {"),
+        ] {
+            let hits = c.query("implementation", source, site);
+            assert_eq!(
+                hits[0]["range"]["start"],
+                pos(source, target),
+                "{seed} {site} {hits}"
+            );
+            assert_eq!(hits.as_array().unwrap().len(), 1);
+        }
+        c.finish();
+    }
+}
+
+#[test]
+fn unsaved_templates_and_implementation_origins_follow_the_overlay() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    locked_project(c.dir.path());
+    let main = c.uri.clone();
+    let lib = main.replace("main.shiki", "labels.shiki");
+    fs::write(c.dir.path().join("src/labels.shiki"), "pub trait Old {}").unwrap();
+    let template = r#"pub trait Label { fn label(self: Self) -> Int }
+pub derive Label for T attributes(field rename: String = "") { fn label(self: T) -> Int { 1 } }"#;
+    c.uri = lib.clone();
+    c.open(template);
+    assert_eq!(c.report(1)["diagnostics"], json!([]));
+    c.uri = main.clone();
+    let source = r#"import labels as l
+@derive(Eq, l.Label)
+pub struct A { @attr(l.Label, rename = "id") x: Int }
+pub struct B { x: Int }
+impl l.Label for B { fn label(self: Self) -> Int { self.x } }
+fn main() { let a = A { x: 1 }; assert a.label() == 1 }"#;
+    c.open(source);
+    for _ in 0..2 {
+        assert_eq!(c.report(1)["diagnostics"], json!([]));
+    }
+    for needle in ["Label)", "Label, rename", "rename ="] {
+        let hit = c.query("definition", source, needle);
+        assert_eq!(hit["uri"], lib, "{needle} {hit}");
+        assert_eq!(hit["range"]["start"], pos(template, "Label for"), "{hit}");
+    }
+    for (needle, label) in [
+        ("derive(", "no_alloc"),
+        ("derive(", "bench"),
+        ("derive(", "budget"),
+        ("Eq,", "Default"),
+        ("Label)", "Label"),
+        ("rename =", "rename"),
+    ] {
+        let options = completion(&mut c, source, needle);
+        assert!(
+            options.iter().any(|item| item == label),
+            "{needle} {options:?}"
+        );
+    }
+    let hover = c.query("hover", source, "A {");
+    let info = hover["contents"]["value"].as_str().unwrap();
+    assert!(
+        info.contains("impl Eq for A (builtin-derive)")
+            && info.contains("impl l.Label for A (external-derive)"),
+        "{hover}"
+    );
+    for (site, expected) in [
+        ("B {", "impl l.Label for B (handwritten)"),
+        ("label()", "impl l.Label for A (external-derive)"),
+        ("Eq,", "builtin-derive"),
+    ] {
+        let hover = c.query("hover", source, site);
+        assert!(
+            hover["contents"]["value"]
+                .as_str()
+                .is_some_and(|s| s.contains(expected)),
+            "{site} {hover}"
+        );
+    }
+    let hits = c.query("implementation", source, "A {");
+    assert_eq!(hits.as_array().unwrap().len(), 2, "{hits}");
+    c.uri = lib.clone();
+    for (needle, site) in [
+        ("Label {", "l.Label for"),
+        ("label(self", "label(self: Self)"),
+    ] {
+        let hits = c.query("implementation", template, needle);
+        assert_eq!(hits.as_array().unwrap().len(), 2, "{hits}");
+        assert_eq!(hits[0]["uri"], main);
+        assert_eq!(hits[0]["range"]["start"], pos(source, "l.Label)"));
+        assert_eq!(hits[1]["range"]["start"], pos(source, site), "{hits}");
+    }
+    c.uri = main.clone();
+    let changed = source.replace(
+        "impl l.Label for B { fn label(self: Self) -> Int { self.x } }",
+        "",
+    );
+    c.change(2, &changed);
+    for _ in 0..2 {
+        assert_eq!(c.next()["params"]["diagnostics"], json!([]));
+    }
+    let hover = c.query("hover", &changed, "B {");
+    assert!(
+        !hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("handwritten"),
+        "{hover}"
+    );
+    c.uri = lib;
+    let hits = c.query("implementation", template, "Label {");
+    assert_eq!(hits.as_array().unwrap().len(), 1, "{hits}");
+    assert_eq!(hits[0]["range"]["start"], pos(&changed, "l.Label)"));
+    c.uri = main;
+    for (version, bad, needle) in [
+        (3, source.replace("rename", "unknown"), "unknown"),
+        (
+            4,
+            source
+                .replace("l.Label)", "Missing)")
+                .replace("@attr(l.Label, rename = \"id\") ", ""),
+            "Missing",
+        ),
+    ] {
+        c.change(version, &bad);
+        let mut found = false;
+        for _ in 0..2 {
+            let msg = c.next();
+            if msg["params"]["uri"] == c.uri {
+                let error = &msg["params"]["diagnostics"][0];
+                assert_eq!(error["range"]["start"], pos(&bad, needle), "{msg}");
+                found = true;
+            }
+        }
+        assert!(found);
+    }
+    c.finish();
+}
+
+#[test]
+fn copy_lenses_are_opt_in_and_point_to_the_actual_update() {
+    let Some(binary) = stage2() else { return };
+    let source =
+        "fn main() {\n let xs = [1]\n let ys = xs.push(2)\n assert xs.len() + ys.len() == 3\n}";
+    for enabled in [false, true] {
+        let mut c = Client::initialize(
+            Some(&binary),
+            None,
+            false,
+            |_| json!({"initializationOptions":{"cowCodeLens":enabled}}),
+        );
+        c.open(source);
+        assert_eq!(c.report(1)["diagnostics"], json!([]));
+        let lenses = c.query("codeLens", source, "");
+        assert_eq!(
+            lenses.as_array().unwrap().len(),
+            usize::from(enabled),
+            "{lenses}"
+        );
+        if enabled {
+            assert_eq!(lenses[0]["range"]["start"]["line"], 2);
+            assert_eq!(lenses[0]["data"]["reason"], "used-later");
+            let title = lenses[0]["command"]["title"].as_str().unwrap();
+            assert!(
+                title.contains("SHK-B005") && title.contains("line 4"),
+                "{title}"
+            );
+            c.send(
+                json!({"id":43,"method":"workspace/executeCommand","params":lenses[0]["command"]}),
+            );
+            assert_eq!(c.next()["params"]["message"], title);
+            assert_eq!(c.next()["id"], 43);
+            let moved = source.replace("xs.len() + ys.len() == 3", "ys.len() == 2");
+            c.change(2, &moved);
+            assert_eq!(c.report(2)["diagnostics"], json!([]));
+            assert_eq!(c.query("codeLens", &moved, ""), json!([]));
+        }
+        c.finish();
+    }
+}

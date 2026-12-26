@@ -477,3 +477,76 @@ fn lsp_latency() {
         );
     }
 }
+
+#[test]
+fn four_roots_dispatch_only_the_changed_graph() {
+    let mut c = Client::new(None, 0, 500);
+    let main = c.uri.clone();
+    for n in 0..4 {
+        c.uri = main.replace("main.shiki", &format!("root{n}.shiki"));
+        c.open("fn main() {}");
+        for _ in 0..=n {
+            c.report(1);
+        }
+    }
+    c.requests(4);
+    c.change(2, "fn main() { assert true }");
+    for _ in 0..4 {
+        assert_eq!(c.next()["method"], "textDocument/publishDiagnostics");
+    }
+    c.save();
+    for _ in 0..4 {
+        assert_eq!(c.next()["method"], "textDocument/publishDiagnostics");
+    }
+    assert_eq!(c.requests(5)[4][2], 2);
+    c.finish();
+}
+
+#[test]
+fn transitive_overlay_close_and_unopened_disk_change_invalidate_importers() {
+    let Some(binary) = stage2() else { return };
+    let mut c = Client::defaults(&binary);
+    locked_project(c.dir.path());
+    let main = c.uri.clone();
+    let leaf = c.dir.path().join("src/leaf.shiki");
+    let valid = "pub fn value() -> Int { 42 }";
+    let invalid = "pub fn value() -> Bool { true }";
+    fs::write(&leaf, valid).unwrap();
+    fs::write(
+        c.dir.path().join("src/mid.shiki"),
+        "import leaf\npub fn value() -> Int { leaf.value() }",
+    )
+    .unwrap();
+    c.open("import mid\nfn main() { assert mid.value() == 42 }");
+    assert_eq!(c.report(1)["diagnostics"], json!([]));
+    c.uri = main.replace("main.shiki", "leaf.shiki");
+    let mid = main.replace("main.shiki", "mid.shiki");
+    let reports = |client: &Client, n, expected| {
+        let mut found = false;
+        for _ in 0..n {
+            let msg = client.next();
+            assert_eq!(msg["method"], "textDocument/publishDiagnostics", "{msg}");
+            if msg["params"]["uri"] == mid {
+                found = true;
+                assert_eq!(
+                    msg["params"]["diagnostics"].as_array().unwrap().len(),
+                    expected,
+                    "{msg}"
+                );
+            }
+        }
+        assert!(found);
+    };
+    c.open(invalid);
+    reports(&c, 3, 1);
+    c.send(json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":c.uri}}}));
+    reports(&c, 3, 0);
+    c.uri = main;
+    fs::write(&leaf, invalid).unwrap();
+    c.save();
+    reports(&c, 2, 1);
+    fs::write(&leaf, valid).unwrap();
+    c.send(json!({"method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":Url::from_file_path(&leaf).unwrap().as_str(),"type":2}]}}));
+    reports(&c, 2, 0);
+    c.finish();
+}
