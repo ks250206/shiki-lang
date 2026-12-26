@@ -88,6 +88,8 @@ const REUSE_EDGE: usize = 1 << 31;
 const REUSE: usize = 512;
 /// Move the child out of its container (`TAKE_VALUE` in memory.c, #659).
 const TAKE: usize = 1024;
+/// Read a result under a proven parent pin (BORROW_VALUE in memory.c).
+const BORROW: usize = 32768;
 /// Release the children of a unique owner and keep its storage in the slot.
 const DETACH: usize = 259;
 
@@ -124,6 +126,7 @@ struct Slots<'a, 'b, M> {
     /// Options kept in registers. Empty in a function with a Slot frame.
     pairs: BTreeMap<ValueId, direct::Pair>,
     heap: Option<heap::Bundles>,
+    loans: BTreeSet<ValueId>,
     fields: BTreeMap<ValueId, Vec<Value>>,
     returns: Vec<cranelift_frontend::Variable>,
     /// Size of the area that all direct calls of this body share for their
@@ -1190,6 +1193,9 @@ impl<M: Module> Slots<'_, '_, M> {
             self.site(i.result.span, dst, imm, &args, &data)?
         };
         let mut code = op;
+        if self.loans.contains(&i.result.id) {
+            code |= BORROW;
+        }
         if shape.is_some() {
             code |= shiki_rt::layout::STATIC_DESC as usize;
         }
@@ -1369,6 +1375,9 @@ fn is_tree(p: &Program<Function>, ty: &IrTy) -> bool {
 
 /// Reads the tree through the record of a `Map`, see `get_tree` in maps.c.
 const THROUGH_MAP: i64 = 64;
+const MAP_GET_NICHE: i64 = 33 + THROUGH_MAP;
+const MAP_CONTAINS: i64 = 35 + THROUGH_MAP;
+const MAP_GET_OR: i64 = 36 + THROUGH_MAP;
 
 fn is_map(p: &Program<Function>, ty: &IrTy) -> bool {
     matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
@@ -1408,9 +1417,14 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
     };
     let primitive = |f: &Function, op| prelude_call(p, f, op).is_some();
     if is_map(p, root) {
+        let ordinary_get = || {
+            prelude_call(p, callee, "map_get").is_some_and(|get| primitive(get, "tree_get"))
+        };
         return Some(match (name, args.len()) {
             ("map_get", 2) if primitive(callee, "tree_get") => get()? + THROUGH_MAP,
             ("map_put", 3) if *root == sig.result && primitive(callee, "tree_put") => 5,
+            ("map_contains_key", 2) if sig.result == IrTy::Bool && ordinary_get() => MAP_CONTAINS,
+            ("map_get_or", 3) if args[2].ty == sig.result && ordinary_get() => MAP_GET_OR,
             ("map_insert", 3)
                 if matches!(&sig.result, IrTy::Adt(id, args)
                 if matches!(p.adts[id.0].item.name.as_str(), "<prelude>::WgOr" | "std::wasmgc_prelude::WgOr")
@@ -1691,6 +1705,45 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         early::plan(f, plan)
     };
     let probes = probes::Probes::analyze(p, f, plan, evidence.is_none());
+    // Use exactly the kernels selected for this call site. A user method
+    // with the same name, or a call using the direct ABI, cannot opt in.
+    let mut kernels = BTreeMap::new();
+    if !frameless {
+        for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+            if let Op::Call {
+                target: Callee::Direct(id),
+                ..
+            } = i.op
+                && body.rt.direct[id.0].is_none()
+            {
+                let dst = i.result.id;
+                if let Some(kernel) = probes
+                    .slices
+                    .get(&dst)
+                    .copied()
+                    .or_else(|| prelude_kernel(p, &p.functions[id.0], plan.values[&dst]))
+                {
+                    kernels.insert(dst, kernel);
+                }
+            }
+        }
+    }
+    let mut loans = plan.local_borrows(
+        f,
+        &probes.chains,
+        |d| matches!(kernels.get(&d).copied(), Some(10 | 12 | 13 | MAP_GET_NICHE)),
+        |d, k| match kernels.get(&d).copied() {
+            Some(10 | 11) => k == 0,
+            Some(5 | 7 | 8) => k == 1,
+            // Boxed / inline / niche get, contains_key and get_or. A
+            // default or an inserted value must retain its own reference.
+            Some(70 | 96 | MAP_GET_NICHE | MAP_CONTAINS | MAP_GET_OR) => k < 2,
+            _ => false,
+        },
+    );
+    if let Some(layout) = layout {
+        loans.extend(layout.pins.iter().copied());
+    }
     let facts = Facts {
         f,
         plan,
@@ -1836,7 +1889,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             scalar::deferred(f)
         },
         regs,
-        heap: layout.map(|l| l.declare(&mut body.b)),
+        loans: loans.clone(),
+        heap: layout.map(|l| {
+            let mut h = l.declare(&mut body.b);
+            h.pins.extend(loans);
+            h
+        }),
         fields: BTreeMap::new(),
         returns,
         pairs,
@@ -2235,20 +2293,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         })
                         .collect()
                 };
-                let kernel = match target {
-                    Callee::Direct(id) => probes.slices.get(&d.id).copied().or_else(|| {
-                        prelude_kernel(p, &p.functions[id.0], plan.values[&d.id]).map(|op| {
-                            // Low byte is the kernel. Above it, a one-based
-                            // scratch index for a statically paired get/edit.
-                            if probes.paired.contains(&d.id) {
-                                op | ((i64::from(s.map.slot(scratch).0) + 1) << 8)
-                            } else {
-                                op
-                            }
-                        })
-                    }),
-                    _ => None,
-                };
+                let kernel = kernels.get(&d.id).map(|&op| {
+                    // Low byte is the kernel. Above it, a one-based
+                    // scratch index for a statically paired get/edit.
+                    if probes.paired.contains(&d.id) {
+                        op | ((i64::from(s.map.slot(scratch).0) + 1) << 8)
+                    } else {
+                        op
+                    }
+                });
                 let spec = if layout.is_some() {
                     let ids: Vec<_> = (1..=args.len() as u32).collect();
                     s.body.site(d.span, 0, 0, &ids, &moves)?
@@ -2269,8 +2322,36 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 };
                 let argv = [ctx, local, spec, result, counts];
                 let code = match target {
-                    Callee::Direct(_) if kernel.is_some() => {
-                        s.operation(spec, if step.take { 124 | TAKE } else { 124 })
+                    Callee::Direct(id) if kernel.is_some() => {
+                        let flag = if s.loans.contains(&d.id) {
+                            BORROW
+                        } else if step.take {
+                            TAKE
+                        } else {
+                            0
+                        };
+                        let status = s.operation(spec, 124 | flag);
+                        if matches!(kernel, Some(12 | 13)) {
+                            // The byte probe returns nonzero without touching
+                            // any Slot when the ordinary decoder is needed.
+                            let b = &mut s.body.b;
+                            let slow = b.create_block();
+                            let done = b.create_block();
+                            let result = b.append_block_param(done, I32);
+                            b.ins().brif(status, slow, &[], done, &[status.into()]);
+                            b.switch_to_block(slow);
+                            let callee = s
+                                .body
+                                .rt
+                                .target(id.0, out.functions[id.0])
+                                .ok_or_else(|| reject(d.span, "missing UTF-8 decoder"))?;
+                            let status = s.body.status(callee, &argv);
+                            s.body.b.ins().jump(done, &[status.into()]);
+                            s.body.b.switch_to_block(done);
+                            result
+                        } else {
+                            status
+                        }
                     }
                     Callee::Direct(id)
                         if !tracking
@@ -2638,6 +2719,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let kept = edge.keep_in_place(&s.map, transfer);
             let mut dead = s.map.dead(plan, f, bi, e.target, false);
             dead.retain(|v| !kept.contains(v));
+            // A dying niche wrapper owns exactly the payload reference.
+            // Transfer it only if no other input needs this selector.
+            if plan.rc_elision
+                && edge.payload == 1
+                && transfer.acquire.is_empty()
+                && dead.contains(&edge.src[0])
+                && !edge.src[1..].contains(&edge.src[0])
+            {
+                edge.moves[0] = if s.loans.contains(&edge.dst[0]) { 3 } else { 2 };
+            }
             s.transfer(
                 &edge.src,
                 &edge.dst,

@@ -109,12 +109,23 @@ static Hamt *hamt_leaf(Table *t, uint64_t hash) {
   }
   return node->hash == hash ? node : NULL;
 }
+// TEXT and OCTETS use their current byte ranges, including interior
+// offsets. Keep structural, numeric and mixed representations on the
+// canonical comparator (including INLINE/VARIANT and NaN parity).
+static int equal_key(Counts *counts, Slot a, Slot b, int64_t *cmp) {
+  if (a.kind == b.kind && (a.kind == TEXT || a.kind == OCTETS)) {
+    *cmp = a.u.len != b.u.len || (a.u.len && memcmp(a.ptr, b.ptr, a.u.len));
+    return 1;
+  }
+  return value_compare(counts, a, b, 1, cmp);
+}
+
 static int leaf_index(Counts *counts, Hamt *leaf, Slot key, size_t *at) {
   for (*at = 0; *at < leaf->h.len; *at += 2) {
     // Integer counters need only the same word comparison as value_compare.
     if (key.kind == INTEGER && leaf->slots[*at].word == key.word) break;
     int64_t cmp;
-    if (!value_compare(counts, leaf->slots[*at], key, 1, &cmp)) return 0;
+    if (!equal_key(counts, leaf->slots[*at], key, &cmp)) return 0;
     if (!cmp) break;
   }
   return 1;
@@ -234,7 +245,7 @@ static int flat_find(Counts *counts, Flat *a, uint64_t hash, const Slot *key, si
       if (((int64_t *)a->keys.data)[i] != key->word) continue;
     } else {
       int64_t cmp;
-      if (!value_compare(counts, flat_read(a->keys, i), *key, 1, &cmp)) return -1;
+      if (!equal_key(counts, flat_read(a->keys, i), *key, &cmp)) return -1;
       if (cmp) continue;
     }
     *at = i;
@@ -1011,9 +1022,18 @@ static int get_probed(Frame *f, Slot *source, int taken, Slot key, int repr, Slo
   }
   if (found < 0) return 0;
   if (depth(value) >= SHIKI_VALUE_DEPTH) return -1;
+  if (repr == 36) {
+    // The caller supplies the default only on a miss.
+    *out = found ? retain(f, value) : (Slot){0};
+    return found ? 1 : 2;
+  }
+  if (repr == 35) {
+    *out = (Slot){.kind = BOOLEAN, .word = found};
+    return 1;
+  }
   const char *name = found ? "Some" : "None";
-  if (repr == 33) {
-    *out = entry ? vacate(entry) : retain(f, value);
+  if (repr == 33 || repr == 34) {
+    *out = repr == 34 ? borrow_slot(value) : entry ? vacate(entry) : retain(f, value);
     out->inner = value.kind;
     out->kind = NICHE_OPT;
   } else if (repr == 32) {
@@ -1050,7 +1070,9 @@ static int edit_collection(Frame *f, Slot *source, int consume, Slot key, Slot v
   // On the single-owner flat path the table and its wrapper never
   // change hands. Avoid a retain/release round trip for each of them.
   // Text keys still go through the substring retention policy.
-  if (reuse && key.kind == INTEGER && !previous->ptr && hashed(*previous) && sole(previous)) {
+  // A proven hit keeps the stored key, even for a transient view. Misses
+  // still go through upsert_text and its large-buffer detachment rule.
+  if (reuse && (key.kind == INTEGER || (probe && probe->inner)) && !previous->ptr && hashed(*previous) && sole(previous)) {
     Table *t = (Table *)previous->owner;
     if (flat_of(t) && !flat_base(t)) {
       if (op != 8 && depth(value) >= SHIKI_VALUE_DEPTH) return -1;

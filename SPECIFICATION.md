@@ -1130,6 +1130,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0441](specification/0441-native-abiv4-baseline-and-perf-attribution.md) | Native ABI v4 の性能基準と実行時間の帰属 |
 | [ADR 0442](specification/0442-string-concat-fusion-and-once-determinism.md) | Native の文字列連結と数値表示の融合、Once 待機時のデッドロック判定 |
 | [ADR 0443](specification/0443-scimark-take-and-cow-elimination.md) | SciMark の行の移動と入れ子の配列の CoW 削減 |
+| [ADR 0444](specification/0444-static-borrow-rc-elimination-and-map-views.md) | 配列・ビュー・Map 読取の静的借用とキーの直接参照 |
 
 ## 15. 保留事項
 

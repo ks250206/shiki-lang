@@ -419,6 +419,12 @@ static Slot take(Slot *src) {
   memset(src, 0, sizeof(*src));
   return v;
 }
+// ADR 0444. Only a proven live parent may back this Slot. All ordinary
+// publication paths call retain, which also clears the borrow marker.
+static Slot borrow_slot(Slot v) {
+  v.borrowed = 1;
+  return v;
+}
 static Slot retain(Frame *f, Slot v) {
   v.borrowed = 0;
   if (v.owner && !immortal(v.owner)) {
@@ -1155,6 +1161,7 @@ static Slot project(Slot v, size_t i) {
 // the only reference to its owner, or another value could see the hole. Every
 // other case, and every layout without child Slots, retains the child.
 #define TAKE_VALUE 1024u
+#define BORROW_VALUE 32768u
 static int sole(const Slot *v) {
   return v->owner && !v->borrowed && unique(v->owner);
 }

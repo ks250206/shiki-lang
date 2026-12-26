@@ -174,7 +174,9 @@ impl<M: Module> Slots<'_, '_, M> {
                         heap::pass(p, &i.result.ty, plan.values[&d])
                 {
                     let lanes = self.heap_field(x, k.0, pass);
-                    self.retain_owner(lanes[0]);
+                    if !self.loans.contains(&d) {
+                        self.retain_owner(lanes[0]);
+                    }
                     let out = self.address(d);
                     let zero = self.body.b.ins().iconst(I64, 0);
                     let kind = match pass {
@@ -182,6 +184,7 @@ impl<M: Module> Slots<'_, '_, M> {
                         _ => 5,
                     };
                     self.fill(out, kind, 0, zero, [lanes[0], lanes[1], lanes[2]]);
+                    self.mark_loan(d, out);
                     return Ok(true);
                 }
                 let src = self.field_address(x, k.0);
@@ -213,8 +216,9 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.body.b.ins().brif(status, failure, &[], join, &[]);
                 self.body.b.switch_to_block(fast);
                 let (out, src) = (self.address(d), self.address(x));
+                let frame = self.projection_frame(d);
                 self.body
-                    .helper("shiki_rt_index", &[self.frame, out, src, index]);
+                    .helper("shiki_rt_index", &[frame, out, src, index]);
                 self.body.b.ins().jump(join, &[]);
                 self.body.b.switch_to_block(join);
             }
@@ -327,14 +331,33 @@ impl<M: Module> Slots<'_, '_, M> {
         }
     }
 
+    fn mark_loan(&mut self, id: ValueId, out: Value) {
+        if self.loans.contains(&id) {
+            let one = self.body.number(1);
+            self.body
+                .b
+                .ins()
+                .store(MemFlagsData::new(), one, out, scalar::BORROWED);
+        }
+    }
+
+    fn projection_frame(&mut self, id: ValueId) -> Value {
+        if self.loans.contains(&id) {
+            self.body.b.ins().iconst(self.body.ptr, 0)
+        } else {
+            self.frame
+        }
+    }
+
     fn project(&mut self, dst: ValueId, src: Value, last: Option<ValueId>) {
         let out = self.address(dst);
         let source = match last {
             Some(x) => self.address(x),
             None => self.body.b.ins().iconst(self.body.ptr, 0),
         };
+        let frame = self.projection_frame(dst);
         self.body
-            .helper("shiki_rt_project", &[self.frame, out, src, source]);
+            .helper("shiki_rt_project", &[frame, out, src, source]);
     }
 }
 
@@ -474,13 +497,16 @@ impl<M: Module> Slots<'_, '_, M> {
         b.ins().jump(join, &[child.into(), fields.into()]);
         b.switch_to_block(join);
         let len = b.ins().iconst(I64, n as i64);
-        self.retain_owner(h);
+        if !self.loans.contains(&id) {
+            self.retain_owner(h);
+        }
         if self.heap.is_some() {
             self.bind(id, direct::Pass::Boxed(5), &[h, data, len]);
         } else {
             let out = self.address(id);
             let zero = self.body.b.ins().iconst(I64, 0);
             self.fill(out, 5, 0, zero, [h, data, len]);
+            self.mark_loan(id, out);
         }
     }
 }

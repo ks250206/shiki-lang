@@ -246,7 +246,10 @@ pub fn verify_plan(plan: &Plan) -> Check {
             for s in &b.steps {
                 let owns = heap(&types, s.result)?;
                 if s.operands.iter().any(|v| frame.read_only.contains(v))
-                    && (owns || !matches!(s.kind, Kind::Read | Kind::Project { checked: true }))
+                    // Checked projections either retain their own result or
+                    // have a separate local proof covering every use.
+                    && !matches!(s.kind, Kind::Project { checked: true })
+                    && (owns || s.kind != Kind::Read)
                 {
                     return Err("escaping read-only parameter");
                 }

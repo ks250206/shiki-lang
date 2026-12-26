@@ -293,7 +293,7 @@ static int valid_utf8(const unsigned char *p, size_t n) {
 static Slot substring_key(Frame *f, Slot text, int64_t start, int64_t end) {
   size_t lo, hi, count;
   if (!text_range(text, start, end, &lo, &hi, &count)) return (Slot){.kind = NICHE_OPT};
-  Slot v = retain(f, text);
+  Slot v = f ? retain(f, text) : borrow_slot(text);
   v.kind = NICHE_OPT;
   v.inner = TEXT;
   v.ptr = (const char *)text.ptr + lo;

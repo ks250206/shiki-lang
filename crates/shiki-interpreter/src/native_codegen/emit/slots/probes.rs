@@ -16,10 +16,50 @@ fn call<'a>(p: &'a Program<Function>, op: &'a Op) -> Option<(&'a str, &'a [Value
     Some((p.functions[id.0].prelude_item()?.1, args))
 }
 
+// Only the library's pure UTF-8 decoders can supply a text key. Check
+// both the argument layout and the exact niche Result before projecting
+// the Bytes record. Invalid UTF-8 and unpacked Int lanes call the original
+// function with unchanged arguments.
+fn byte_key(p: &Program<Function>, op: &Op, repr: Repr) -> Option<i64> {
+    let Op::Call {
+        target: Callee::Direct(id),
+        ..
+    } = op
+    else {
+        return None;
+    };
+    let sig = &p.functions[id.0].signature;
+    let [arg] = sig.params.as_slice() else {
+        return None;
+    };
+    if repr != Repr::UnboxedResult
+        || sig.effects != ir::Effects::default()
+        || !matches!(&sig.result, IrTy::Adt(id, args)
+            if abi::is_builtin_result_adt(&p.adts[id.0]) && args == &[IrTy::String, IrTy::String])
+    {
+        return None;
+    }
+    match (sig.item.name.as_str(), &arg.ty) {
+        ("std.bytes::from_utf8" | "std.octets::array_text", IrTy::Array(t)) if **t == IrTy::Int => {
+            Some(12)
+        }
+        ("std.octets::Bytes.to_utf8" | "std.octets::decode", IrTy::Adt(id, _))
+            if p.adts[id.0].item.name == "std.octets::Bytes"
+                && matches!(&p.adts[id.0].shape, Shape::Record(fields)
+                    if matches!(fields.as_slice(), [field] if field.ty == IrTy::Octets)) =>
+        {
+            Some(13)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Probes {
     pub paired: BTreeSet<ValueId>,
     pub slices: BTreeMap<ValueId, i64>,
+    /// Entire substring-to-key chains, excluding joins and back edges.
+    pub chains: BTreeMap<ValueId, BTreeSet<ValueId>>,
 }
 
 impl Probes {
@@ -30,12 +70,20 @@ impl Probes {
         scratch_free: bool,
     ) -> Self {
         let mut out = Self::default();
-        if !f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.instructions)
-            .any(|inst| matches!(call(p, &inst.op), Some(("map_get" | "string_substring", _))))
-        {
+        if !f.blocks.iter().flat_map(|b| &b.instructions).any(|inst| {
+            matches!(
+                call(p, &inst.op),
+                Some((
+                    "map_get"
+                        | "map_get_or"
+                        | "map_contains_key"
+                        | "map_insert"
+                        | "map_put"
+                        | "string_substring",
+                    _
+                ))
+            )
+        }) {
             return out;
         }
         let mut substrings = Vec::new();
@@ -73,7 +121,10 @@ impl Probes {
                     Some(("string_substring", [_, _, _]))
                         if plan.values[&id] == Repr::NicheOption =>
                     {
-                        substrings.push(id);
+                        substrings.push((id, 10));
+                    }
+                    None if let Some(kernel) = byte_key(p, &inst.op, plan.values[&id]) => {
+                        substrings.push((id, kernel));
                     }
                     Some(("map_get", &[m, k])) if scratch_free => {
                         read = Some((m, k, id));
@@ -124,7 +175,7 @@ impl Probes {
             }
         }
         if !substrings.is_empty() {
-            out.slice_keys(p, f, plan, substrings);
+            out.slice_keys(p, f, plan, substrings, &blocked);
         }
         out
     }
@@ -137,7 +188,8 @@ impl Probes {
         p: &Program<Function>,
         f: &Function,
         plan: &abi::Frame,
-        substrings: Vec<ValueId>,
+        substrings: Vec<(ValueId, i64)>,
+        blocked: &BTreeSet<usize>,
     ) {
         #[derive(Clone, Copy)]
         enum Use {
@@ -147,16 +199,22 @@ impl Probes {
             Escape,
         }
         let mut uses: HashMap<ValueId, Vec<Use>> = HashMap::new();
+        let joins: BTreeSet<_> = blocked
+            .iter()
+            .flat_map(|&n| f.blocks[n].params.iter().map(|p| p.id))
+            .collect();
         for block in &f.blocks {
             for inst in &block.instructions {
                 let callee = call(p, &inst.op);
                 for (i, v) in seq::operands(&inst.op).into_iter().enumerate() {
                     let kind = match (callee, i) {
                         (Some(("option_unwrap", [_])), 0) => Use::Unwrap(inst.result.id),
+                        (Some(("result_unwrap", [_])), 0) => Use::Forward(inst.result.id),
                         (
                             Some((
-                                "map_get" | "map_insert" | "map_update" | "map_upsert"
-                                | "map_update_or" | "map_remove",
+                                "map_get" | "map_get_or" | "map_contains_key" | "map_insert"
+                                | "map_put" | "map_update" | "map_upsert" | "map_update_or"
+                                | "map_remove",
                                 _,
                             )),
                             1,
@@ -196,7 +254,7 @@ impl Probes {
                 }
             }
         }
-        'source: for id in substrings {
+        'source: for (id, kernel) in substrings {
             let mut todo = vec![id];
             let mut seen = BTreeSet::new();
             let mut unwraps = vec![];
@@ -218,7 +276,10 @@ impl Probes {
                 }
             }
             if key {
-                self.slices.insert(id, 10);
+                if seen.is_disjoint(&joins) {
+                    self.chains.insert(id, seen);
+                }
+                self.slices.insert(id, kernel);
                 self.slices.extend(unwraps.into_iter().map(|w| (w, 11)));
             }
         }

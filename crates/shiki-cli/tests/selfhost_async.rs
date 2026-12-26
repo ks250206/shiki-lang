@@ -25,6 +25,7 @@ macro_rules! fixtures {
 const FIXTURES: &[(&str, &str)] = fixtures![
     "values",
     "temps",
+    "borrowed",
     "traits",
     "recursive",
     "errors",

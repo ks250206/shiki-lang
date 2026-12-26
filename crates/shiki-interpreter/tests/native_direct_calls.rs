@@ -1120,3 +1120,167 @@ fn main() effects { Console } { println(read(Bag { xs: [7], tag: 8 }, 3)) }
     assert_eq!(run.output, "[7]\n");
     assert_eq!(run.result.unwrap_err().code, "SHK-R007");
 }
+
+#[test]
+fn borrowed_index_and_views_under_direct_and_slot_calls() {
+    let src = r#"fn width(xs: Array[String], n: Int) -> Int {
+  let v = xs.view(0, n)
+  let word = v[0]
+  word.byte_len() + v.len() + xs.len()
+}
+fn main() effects { Console } {
+  let a = ["é" + "雪", "last"]
+  let mut total = 0
+  for _ in 0..<128 { total += width(a, 1) }
+  println(total)
+}
+"#;
+    for flags in ["inline", "inline,heap-calls"] {
+        let run = heap_run(src, flags);
+        run.result.unwrap();
+        assert_eq!(run.output, "1024\n");
+        // A view or index retain per iteration would add at least 128.
+        assert!(run.counts.retain_count < 128, "{flags}: {:?}", run.counts);
+    }
+}
+
+#[test]
+fn borrowed_reads_end_before_mutation_or_escape() {
+    let src = r#"struct Row { name: String, n: Int }
+fn choose(xs: Array[String], yes: Bool) -> String {
+  let x = xs[0]
+  if yes { x } else { "other" + "!" }
+}
+fn main() effects { Console } {
+  let mut a = ["old" + "!", "next" + "!"]
+  let old = a[0]
+  let view = a.view(0, 2)
+  let keep = fn() { a[0] }
+  let copy = fn() { old }
+  let saved = [old, choose(a, true), choose(a, false)]
+  a[0] = "new"
+  a = a.push("added")
+  println([view[0], keep(), copy(), a[0]])
+  println(saved)
+  let mut s = "a" + "b"
+  let mut before = "start"
+  for i in 0..<3 {
+    println(before)
+    before = s
+    s = a[i]
+  }
+  println(before)
+  let mut rows = [Row { name: "old" + " row", n: 1 }]
+  let name = rows[0].name
+  rows[0] = Row { name: "new", n: 2 }
+  println([name, rows[0].name])
+  let mut opts: Array[Option[String]] = [Some("payload" + "!")]
+  let pick = match opts[0] { Some(x) => x, None => "none" + "!" }
+  opts[0] = None
+  println(pick)
+}
+"#;
+    for flags in ["inline", "inline,heap-calls"] {
+        let run = heap_run(src, flags);
+        run.result.unwrap();
+        assert_eq!(
+            run.output,
+            "[\"old!\", \"old!\", \"old!\", \"new\"]\n[\"old!\", \"old!\", \"other!\"]\nstart\nab\nnew\nnext!\n[\"old row\", \"new\"]\npayload!\n"
+        );
+    }
+}
+
+#[test]
+fn borrowed_read_early_return_and_trap_cleanup() {
+    for n in [0, 2] {
+        let src = format!(
+            r#"fn read(xs: Array[String], n: Int) -> Int effects {{ Console }} {{
+  let v = xs.view(0, 1)
+  let x = v[0]
+  defer {{ println(xs.len()) }}
+  if n == 0 {{ return x.byte_len() }}
+  x.byte_len() + v[n].byte_len()
+}}
+fn main() effects {{ Console }} {{ println(read(["a" + "b"], {n})) }}
+"#
+        );
+        for flags in ["inline", "inline,heap-calls"] {
+            let run = heap_run(&src, flags);
+            assert_eq!(run.result.is_err(), n != 0);
+            assert_eq!(run.output, if n == 0 { "1\n2\n" } else { "1\n" });
+        }
+    }
+}
+
+#[test]
+fn borrowed_compact_rows_end_before_swaps() {
+    let src = r#"struct Row { n: Int, name: String }
+fn main() effects { Console } {
+  let mut rows = [Row { n: 1, name: "one" }, Row { n: 2, name: "two" }]
+  let mut total = 0
+  for i in 0..<128 {
+    let row = rows[0]
+    total += row.name.byte_len()
+    rows[0] = Row { n: i, name: "one" }
+    let old = rows[0]
+    rows[0] = rows[1]
+    rows[1] = old
+  }
+  println(total)
+  println(rows[1].n)
+}
+"#;
+    let run = heap_run(src, "inline");
+    run.result.unwrap();
+    assert_eq!(run.output, "384\n127\n");
+    assert_eq!(run.counts.cow_count, 0);
+}
+
+#[test]
+fn borrowed_loop_snapshots_do_not_follow_the_back_edge() {
+    let src = r#"fn main() effects { Console } {
+  let mut s = ["first" + "!"]
+  let mut before = s.view(0, 1)
+  for i in 0..<3 {
+    let x = s[0]
+    s = ["second" + "!"]
+    println(before[0])
+    println(x)
+    before = s.view(0, 1)
+    s[0] = "last"
+  }
+}
+"#;
+    let run = heap_run(src, "inline");
+    run.result.unwrap();
+    assert_eq!(run.output, "first!\nfirst!\nsecond!\nlast\nsecond!\nlast\n");
+}
+
+#[test]
+fn only_reading_lengths_still_requires_a_snapshot_across_mutation() {
+    // No publication or capture forces ownership here. The old owner dies
+    // before the final length read, including on the loop back edge.
+    let src = r#"fn main() effects { Console } {
+  let mut a = ["abc" + "def"]
+  let first = a[0]
+  a[0] = "x"
+  let window = a.view(0, 1)
+  a = a.push("y")
+  a[0] = "new" + " value"
+  println(first.byte_len() + window[0].byte_len())
+  let mut prev = a[0]
+  let mut total = 0
+  for i in 0..<3 {
+    total += prev.byte_len()
+    prev = a[0]
+    a[0] = if i == 0 { "x" } else { "x" + "x" }
+  }
+  println(total + prev.byte_len())
+}
+"#;
+    for flags in ["inline", "inline,heap-calls"] {
+        let run = heap_run(src, flags);
+        run.result.unwrap();
+        assert_eq!(run.output, "7\n21\n");
+    }
+}

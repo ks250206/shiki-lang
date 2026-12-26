@@ -1,0 +1,22 @@
+// Task.join lowers to Task.spawn. The task, channel and parallel closure
+// each outlive the array element from which their argument was read.
+async fn publish(queue: Channel, value: String) -> Result[Unit, String] effects { Async } {
+  await Channel.send(queue, value)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let queue = await Channel.new(2)?
+  let mut a = ["old" + "!", "other" + "!"]
+  let old = a[0]
+  let jobs = await Task.join(publish(queue, old), publish(queue, a[1]))
+  jobs[0]?
+  jobs[1]?
+  a[0] = "new"
+  let first = await Channel.recv(queue)?
+  let second = await Channel.recv(queue)?
+  assert (first == Some("old!") && second == Some("other!")) || (first == Some("other!") && second == Some("old!"))
+  let values = Array.filled(1024, 1).par_map(fn(i) { old + i.to_string() })
+  assert values[1023] == "old!1" && a[0] == "new"
+  println(values[0])
+  await Channel.close(queue)
+}
