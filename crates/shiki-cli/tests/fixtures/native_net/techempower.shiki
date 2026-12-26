@@ -8,7 +8,7 @@ module main
 //                      render HTML-escaped table via std.html
 //
 // The server of benchmarks-shiki/techempower with its address as an argument.
-// Arguments: requests to serve (0 for no limit), address.
+// Arguments: requests to serve (0 for no limit), address, optional handler limit.
 
 import std.html
 import std.http
@@ -105,6 +105,10 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Databas
   println("Shiki TechEmpower server listening on http://" + addr)
   defer {
     let _ = await Http.close(server)
+  }
+  if let Some(limit) = args.get(2) {
+    let opts = web.ServeOptions { count: max_requests, limit: limit.parse[Int]().unwrap_or(0), .. }
+    return await web.serve_concurrent(server, handle, opts)
   }
   await web.serve_async(server, handle, max_requests)
 }

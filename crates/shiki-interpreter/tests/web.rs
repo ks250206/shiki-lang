@@ -1259,6 +1259,31 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
 }
 
 #[test]
+fn html_render_preserves_escaping_and_byte_limits_across_template_sizes() {
+    // run_with exercises the Shiki implementation without the bundled
+    // interpreter shortcut. The short and chunked paths must agree.
+    run(
+        r#"import std.html
+fn main() {
+  let special = "式{}<&>\"'&amp;"
+  let escaped = "式{}&lt;&amp;&gt;&quot;&#39;&amp;amp;"
+  assert html.render("<b>literal &</b>", []) == Ok("<b>literal &</b>")
+  assert html.render("{}{}", ["雪", special]) == Ok("雪" + escaped)
+  assert html.render("{}{}{}", ["雪", special, ""]) == Ok("雪" + escaped)
+  let large = "é".repeat(65537)
+  assert html.render("{}", [large, ""]) == Err("template argument count")
+  assert html.render("{}{}", ["", large]) == Err("template argument too large")
+  assert html.render("{}{}{}", ["", "", large]) == Err("template argument too large")
+  let full = "<".repeat(131072)
+  assert html.render("{}", [full]).unwrap().byte_len() == 524288
+  assert html.render("{}!{}", [full, large]) == Err("template output too large")
+  assert html.render("{}!{}{}", [full, large, ""]) == Err("template output too large")
+}"#,
+        &Policy::default(),
+    );
+}
+
+#[test]
 fn local_html_module_owns_render_even_with_the_standard_signature() {
     for (declaration, call, expected) in [
         (
@@ -2526,6 +2551,57 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
 "#
     .replace("ADDR", &tls_addr);
     assert_eq!(run(&tls_src, &tls_policy), "tls_ok\n");
+}
+
+#[test]
+fn public_accept_reports_the_tcp_peer_even_after_request_only_serving() {
+    use std::io::{Read, Write};
+    let addr = address();
+    let policy = serde_json::from_value(grants(&addr)).unwrap();
+    let src = r#"
+import std.http
+import std.web
+
+async fn handler(req: http.Request) -> Result[http.Response, String] effects { Async } {
+  if req.path == "/fail" { return Err("failed") }
+  assert req.path == "/next"
+  assert http.header_values(req.headers, "X-Test") == ["one", "two"]
+  Ok(http.empty(204))
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
+  let server = await Http.listen("ADDR")?
+  assert (await web.serve_async(server, handler, 1)) == Err("failed")
+  await web.serve_concurrent(server, handler, web.ServeOptions { count: 1, .. })?
+  let item = (await web.accept(server)?).ok_or("no peer")?
+  assert item.request.path == "/peer"
+  println(item.remote_addr)
+  await web.respond(item, http.empty(204))?
+  await Http.close(server)
+}"#
+    .replace("ADDR", &addr);
+    let client = std::thread::spawn(move || {
+        let mut socket = connect_when_ready(&addr);
+        let peer = socket.local_addr().unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        socket.write_all(
+            b"GET /fail HTTP/1.1\r\nHost: test\r\n\r\n\
+              GET /next HTTP/1.1\r\nHost: test\r\nX-Test: one\r\nX-Test: two\r\n\r\n\
+              GET /peer HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.1\r\nConnection: close\r\n\r\n",
+        ).unwrap();
+        let mut replies = String::new();
+        socket.read_to_string(&mut replies).unwrap();
+        let statuses: Vec<_> = replies
+            .lines()
+            .filter_map(|s| s.strip_prefix("HTTP/1.1 "))
+            .map(|s| &s[..3])
+            .collect();
+        assert_eq!(statuses, ["500", "204", "204"]);
+        peer
+    });
+    let output = run(&src, &policy);
+    assert_eq!(output, format!("{}\n", client.join().unwrap()));
 }
 
 #[test]
