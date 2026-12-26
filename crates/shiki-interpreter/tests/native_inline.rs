@@ -1,0 +1,262 @@
+//! ADR 0422. Execute precisely the verified AOT graph in the native JIT.
+use super::*;
+use ir::opt::{OptPass, verify_aot_counted};
+use shiki_interpreter::native_abi;
+
+fn compare(src: &str, inspect: impl Fn(&ir::Program<Function>) + Sync) -> Run {
+    on_big_stack(|| {
+        let ast = parse(src).unwrap();
+        let checked = check(&ast).unwrap();
+        let runs = [false, true].map(|inline| {
+            let config = OptConfig::all().set(OptPass::Inline, inline);
+            let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+            let (v, _) = verify_aot_counted(&mut p, &config).unwrap();
+            if inline {
+                inspect(v.program());
+            }
+            let plan = native_abi::lower(&v).unwrap();
+            native_abi::verify_plan(&plan).unwrap();
+            let run = jit_run(&v, None);
+            assert_eq!(run.counts.alloc_count, run.counts.free_count);
+            assert_eq!(
+                run.counts.alloc_count + run.counts.retain_count,
+                run.counts.release_count
+            );
+            run
+        });
+        let [before, after] = &runs;
+        assert_eq!(before.output, after.output);
+        match (&before.result, &after.result) {
+            (Err(a), Err(b)) => same(a, b),
+            (Ok(()), Ok(())) => {}
+            other => panic!("{other:?}"),
+        }
+        let [_, after] = runs;
+        after
+    })
+}
+
+fn named<'a>(p: &'a ir::Program<Function>, name: &str) -> &'a Function {
+    p.functions
+        .iter()
+        .find(|f| f.signature.item.name == name)
+        .unwrap()
+}
+
+#[test]
+fn nested_unwind_early_return_switch_and_first_trap() {
+    let src = r#"
+fn inner(n: Int) -> Int effects { Console } {
+  let xs = [6, 7]
+  defer { println(6) }
+  if n < 0 { return xs[1] }
+  let mut s = 0
+  for i in 0..<n { s += xs[i] }
+  s / n
+}
+fn outer(n: Option[Int]) -> Int effects { Console } {
+  defer { println(5) }
+  errdefer { println(4); assert false }
+  match n { Some(k) => inner(k), None => 9 }
+}
+fn main() effects { Console } {
+  defer { println(3) }
+  errdefer { println(2) }
+  println(outer(Some(-1)))
+  println(outer(Some(0)))
+}
+"#;
+    let run = compare(src, |p| {
+        assert_eq!(calls(named(p, "outer")), 0);
+        assert_eq!(calls(named(p, "main")), 0);
+    });
+    assert_eq!(run.output, b"6\n5\n7\n6\n4\n5\n2\n3\n");
+    let diagnostic = run.result.unwrap_err();
+    assert_eq!(diagnostic.code, "SHK-R002");
+    assert_eq!(diagnostic.span.start, src.find("s / n").unwrap());
+    let trace = diagnostic.backtrace.unwrap();
+    assert_eq!(
+        trace
+            .frames
+            .iter()
+            .map(|f| f.function.as_str())
+            .collect::<Vec<_>>(),
+        ["inner", "outer", "main"]
+    );
+}
+
+#[test]
+fn question_mark_returns_through_the_correct_cleanup() {
+    let src = r#"
+fn read(x: Result[Int, Int]) -> Result[Int, Int] effects { Console } {
+  defer { println(1) }
+  errdefer { println(2) }
+  let n = x?
+  Ok(n + 1)
+}
+fn main() effects { Console } {
+  defer { println(3) }
+  println(read(Ok(8)))
+  println(read(Err(7)))
+}
+"#;
+    let run = compare(src, |p| assert_eq!(calls(named(p, "main")), 0));
+    run.result.unwrap();
+    assert_eq!(run.output, b"1\nOk(9)\n2\n1\nErr(7)\n3\n");
+}
+
+#[test]
+fn direct_and_mutual_depth_with_taken_and_untaken_helper() {
+    for mutual in [false, true] {
+        for (depth, take, ok) in [
+            (3, true, true),
+            (2, true, false),
+            (2, false, true),
+            (1, false, false),
+        ] {
+            let next = if mutual { "other" } else { "down" };
+            let src = format!(
+                r#"
+fn helper(x: Int) -> Int {{ x + 7 }}
+fn down(n: Int, take: Bool) -> Int {{
+  if n == 0 {{ if take {{ helper(n) }} else {{ 5 }} }} else {{ {next}(n - 1, take) }}
+}}
+fn other(n: Int, take: Bool) -> Int {{
+  if n == 0 {{ if take {{ helper(n) }} else {{ 5 }} }} else {{ down(n - 1, take) }}
+}}
+fn main() effects {{ Console }} {{ defer {{ println(42) }}; println(down({}, {take})) }}
+"#,
+                CALL_DEPTH_LIMIT - depth
+            );
+            let run = compare(&src, |p| {
+                let down = named(p, "down");
+                assert_eq!(calls(down), usize::from(mutual));
+                if mutual {
+                    assert_eq!(calls(named(p, "other")), 1);
+                }
+            });
+            assert_eq!(run.result.is_ok(), ok);
+            if !ok {
+                let d = run.result.unwrap_err();
+                assert_eq!(d.code, "SHK-R005");
+                if take {
+                    assert_eq!(d.backtrace.unwrap().frames[0].function, "helper");
+                }
+                assert_eq!(run.output, b"42\n");
+            }
+        }
+    }
+}
+
+#[test]
+fn callback_and_aggregate_returns_need_no_heap_or_callee_frames() {
+    let src = r#"
+struct P { a: Int, b: Int }
+fn pair(x: Int) -> P { P { a: x, b: x + 1 } }
+fn tuple(x: Int) -> (Int, Int) { (x, x * 2) }
+fn maybe(x: Int) -> Option[Int] { Some(x) }
+fn result_of(x: Int) -> Result[Int, Int] { Ok(x) }
+fn apply(x: Int, f: fn(Int) -> Int) -> Int { f(x) }
+fn twice(x: Int) -> Int { x * 2 }
+fn work(x: Int) -> Int {
+  let p = pair(x)
+  let t = tuple(p.a + p.b)
+  let a = match maybe(t.1) { Some(v) => v, None => 0 }
+  let b = match result_of(a) { Ok(v) => v, Err(_) => 0 }
+  apply(b, fn(v: Int) { v + x }) + apply(x, twice)
+}
+fn main() effects { Console } { println(work(3)) }
+"#;
+    let run = compare(src, |p| {
+        let work = named(p, "work");
+        assert_eq!(calls(work), 0);
+        for i in work.blocks.iter().flat_map(|b| &b.instructions) {
+            assert!(
+                !matches!(
+                    i.op,
+                    Op::Closure(..) | Op::Environment(..) | Op::Record(_) | Op::Variant(..)
+                ),
+                "{:?}",
+                i.op
+            );
+        }
+    });
+    run.result.unwrap();
+    assert_eq!(run.output, b"23\n");
+    assert_eq!(run.counts.alloc_count, 0);
+    assert_eq!(run.counts.frame_count, 1);
+}
+
+#[test]
+fn diamonds_have_bounded_growth() {
+    let mut src = "fn f0(x: Int) -> Int { x + 1 }\n".to_owned();
+    for i in 1..=120 {
+        src.push_str(&format!(
+            "fn f{i}(x: Int) -> Int {{ f{0}(x) + f{0}(x) }}\n",
+            i - 1
+        ));
+    }
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut p = ir::lower_checked_to_core(&checked).unwrap();
+    let size = |f: &Function| {
+        f.blocks
+            .iter()
+            .map(|b| 1 + b.params.len() + b.instructions.len())
+            .sum::<usize>()
+    };
+    let before: Vec<_> = p.functions.iter().map(size).collect();
+    verify_aot(&mut p, &OptConfig::none().enable(OptPass::Inline)).unwrap();
+    let mut total = 0;
+    for (f, n) in p.functions.iter().zip(before) {
+        let growth = size(f) - n;
+        assert!(growth <= 320);
+        total += growth;
+    }
+    assert!((1..=8192).contains(&total));
+    assert_eq!(calls(named(&p, "f1")), 0);
+}
+
+#[test]
+fn helper_index_is_covered_by_the_callers_loop_bound() {
+    let src = r#"
+fn read(xs: Array[Int], i: Int) -> Int { xs[i] }
+fn sum(xs: Array[Int]) -> Int {
+  let mut i = 0
+  let mut s = 0
+  while i < xs.len() {
+    s += read(xs, i)
+    i += 1
+  }
+  s
+}
+fn main() effects { Console } { println(sum([2, 3, 4])) }
+"#;
+    let run = compare(src, |p| {
+        let sum = named(p, "sum");
+        assert_eq!(calls(sum), 0);
+        assert_eq!(ir::opt::bounds::proven_in_bounds(sum).len(), 1);
+        assert_eq!(ir::opt::bounds::proven_increments(sum).len(), 1);
+    });
+    run.result.unwrap();
+    assert_eq!(run.output, b"9\n");
+}
+
+#[test]
+fn failing_callback_during_cleanup_preserves_the_first_diagnostic() {
+    let src = r#"
+fn apply(f: fn(Int) -> Int) -> Int { f(0) }
+fn main() effects { Console } {
+  let a = [17, 18]
+  defer { println(a) }
+  errdefer { println(apply(fn(x: Int) { a[x] / x })) }
+  assert false
+}
+"#;
+    let run = compare(src, |p| assert_eq!(calls(named(p, "main")), 0));
+    assert_eq!(run.output, b"[17, 18]\n");
+    assert_eq!(
+        run.result.unwrap_err().span.start,
+        src.find("false").unwrap()
+    );
+}

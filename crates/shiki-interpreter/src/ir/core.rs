@@ -26,6 +26,10 @@ pub struct Function {
     pub instance: Option<Instance>,
     /// Field types of this lifted function’s environment, in capture order.
     pub captures: Vec<IrTy>,
+    /// Native emitters only (ADR 0422). Logical callees, outermost first, by
+    /// block. Empty for unexpanded functions. Never accepted from a bridge.
+    #[serde(skip)]
+    pub(crate) inline_paths: Vec<Vec<FnId>>,
     next_value: usize,
 }
 
@@ -382,10 +386,15 @@ impl Function {
             instance: None,
             declaration: None,
             next_value: 0,
+            inline_paths: Vec::new(),
             direct_lambda: false,
             lifted: None,
             captures: vec![],
         }
+    }
+
+    pub(crate) fn inline_path(&self, block: usize) -> &[FnId] {
+        self.inline_paths.get(block).map_or(&[], Vec::as_slice)
     }
 
     fn define(&mut self, span: Span, ty: IrTy) -> Definition {

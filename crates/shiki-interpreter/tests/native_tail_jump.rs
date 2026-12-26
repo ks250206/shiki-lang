@@ -449,3 +449,6 @@ fn verifier_rejects_invalid_tail_loops_before_codegen() {
         rejected(&p);
     })
 }
+
+#[path = "native_inline.rs"]
+mod inline;

@@ -29,7 +29,8 @@ fn returns(f: &Function, b: &BasicBlock, v: ValueId) -> bool {
 }
 
 fn candidate(f: &Function, id: FnId) -> Option<usize> {
-    if f.lifted.is_some()
+    if !f.inline_paths.is_empty()
+        || f.lifted.is_some()
         || f.signature.effects.tail.is_some()
         || !f.signature.effects.operations.is_empty()
         || f.signature.params.iter().any(|p| p.local)
@@ -158,6 +159,9 @@ fn convert(f: &mut Function, site: usize, physical: bool) {
         unwind: None,
     });
     f.blocks.rotate_right(1);
+    if !f.inline_paths.is_empty() {
+        f.inline_paths.insert(0, Vec::new());
+    }
     compact_function(f);
 }
 

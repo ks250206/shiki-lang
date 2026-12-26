@@ -120,6 +120,10 @@ pub(super) fn retain_blocks(function: &mut core::Function, keep: &[bool]) -> boo
         }
         new_blocks.push(block);
     }
+    if !function.inline_paths.is_empty() {
+        let mut live = keep.iter();
+        function.inline_paths.retain(|_| *live.next().unwrap());
+    }
     function.blocks = new_blocks;
     super::compact_function(function);
     true

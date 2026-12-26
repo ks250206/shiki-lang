@@ -430,26 +430,7 @@ pub fn verify_native_counted<'p>(
     let mut folded = 0;
     for pass in config.enabled_passes() {
         verify(program)?;
-        match pass {
-            OptPass::Inline => {
-                inline::run(program, true);
-            }
-            OptPass::TailRec => tco::run_bounded(program),
-            OptPass::BoundsCheckElim => folded += bounds::run(program),
-            OptPass::ConstFold => {
-                for f in &mut program.functions {
-                    const_fold::fold(f, true);
-                }
-            }
-            OptPass::DeadValueElim => {
-                for f in &mut program.functions {
-                    dce::eliminate(f, true);
-                }
-            }
-            _ => {
-                run_single_pass(pass, program);
-            }
-        }
+        folded += native_pass(pass, program);
     }
     // Serves the ownership passes of the native plan, so it shares their switch.
     if config.rc_elision {
@@ -459,11 +440,36 @@ pub fn verify_native_counted<'p>(
     verify(program).map(|verified| (verified, folded))
 }
 
+fn native_pass(pass: OptPass, program: &mut Program<core::Function>) -> usize {
+    match pass {
+        OptPass::Inline => {
+            inline::run(program, true);
+        }
+        OptPass::TailRec => tco::run_bounded(program),
+        OptPass::BoundsCheckElim => return bounds::run(program),
+        OptPass::ConstFold => {
+            for f in &mut program.functions {
+                const_fold::fold(f, true);
+            }
+        }
+        OptPass::DeadValueElim => {
+            for f in &mut program.functions {
+                dce::eliminate(f, true);
+            }
+        }
+        _ => {
+            run_single_pass(pass, program);
+        }
+    }
+    0
+}
+
 /// [`verify_native`] for a user AOT object (#587). Shallow countdowns have
 /// already become ordinary `jump` loops. Every remaining verified self tail
 /// call becomes `tail_jump`, which the native code generator lowers to a
-/// frame-reusing loop that still counts logical frames (ADR 0281). The VM,
-/// the JIT and the bootstrap compiler keep [`verify_native`].
+/// frame-reusing loop that still counts logical frames (ADR 0281). The VM
+/// and bootstrap compiler keep [`verify_native`]. The JIT shares inline
+/// frames, but keeps real recursive calls.
 /// `SHIKI_OPT_DISABLE=tail-rec` keeps real calls.
 pub fn verify_aot<'p>(
     program: &'p mut Program<core::Function>,
@@ -478,11 +484,48 @@ pub fn verify_aot_counted<'p>(
     program: &'p mut Program<core::Function>,
     config: &OptConfig,
 ) -> Result<(Verified<'p>, usize), Vec<Violation>> {
-    let (_, folded) = verify_native_counted(program, config)?;
+    let (_, folded) = verify_with_inline_frames(program, config)?;
     if config.is_enabled(OptPass::TailRec) {
         tco::run_self_tail(program);
     }
     verify(program).map(|verified| (verified, folded))
+}
+
+/// Only native emitters that implement logical inline edges may use this.
+pub(crate) fn verify_with_inline_frames<'p>(
+    program: &'p mut Program<core::Function>,
+    config: &OptConfig,
+) -> Result<(Verified<'p>, usize), Vec<Violation>> {
+    let mut remaining = *config;
+    if config.is_enabled(OptPass::Inline) {
+        verify(program)?;
+        // Fuse eager iterator pairs before expanding their closure calls.
+        if config.iterator_fusion && fusion::run(program) {
+            verify(program)?;
+        }
+        if inline::expand(program, config) {
+            verify(program)?;
+            // Run SROA before CSE forwards the continuation parameters.
+            // The normal pipeline repeats these passes after BCE and folding.
+            for pass in [
+                OptPass::ConstFold,
+                OptPass::UnreachableBlocks,
+                OptPass::EscapeAnalysis,
+                OptPass::DeadValueElim,
+            ] {
+                if config.is_enabled(pass) {
+                    native_pass(pass, program);
+                    verify(program)?;
+                }
+            }
+            if config.rc_elision {
+                cse::run(program);
+                verify(program)?;
+            }
+        }
+        remaining.inline = false;
+    }
+    verify_native_counted(program, &remaining)
 }
 
 /// Only the GPU VM and its standalone image consume fused intrinsics.
@@ -858,6 +901,7 @@ pub(crate) fn visit_exit_values_mut(exit: &mut Exit, mut f: impl FnMut(&mut Valu
 pub(crate) struct FunctionMeta {
     pub signature: crate::ir::Signature,
     direct_lambda: bool,
+    inline_paths: Vec<Vec<crate::ir::FnId>>,
     pub lifted: Option<core::LiftedKind>,
     pub declaration: Option<(crate::ir::TraitId, usize)>,
     pub instance: Option<core::Instance>,
@@ -869,6 +913,7 @@ impl FunctionMeta {
         Self {
             signature: function.signature.clone(),
             direct_lambda: function.direct_lambda,
+            inline_paths: function.inline_paths.clone(),
             lifted: function.lifted,
             declaration: function.declaration,
             instance: function.instance.clone(),
@@ -880,6 +925,7 @@ impl FunctionMeta {
 pub(crate) fn rebuild_function(meta: FunctionMeta, blocks: Vec<BasicBlock>) -> core::Function {
     let mut out = core::Function::new(meta.signature);
     out.direct_lambda = meta.direct_lambda;
+    out.inline_paths = meta.inline_paths;
     out.lifted = meta.lifted;
     out.declaration = meta.declaration;
     out.instance = meta.instance;
