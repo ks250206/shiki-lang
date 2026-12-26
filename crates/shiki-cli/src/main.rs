@@ -400,7 +400,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki cache info [--format json]
        shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]
        shiki policy explain [file.shiki|directory] [--json|--format json]
-       shiki policy check [file.shiki|directory] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]
+       shiki policy check [file.shiki|directory] --policy FILE [--target interpreter|native|wasi|wasm|wasm-gc|wasip2] [--json|--format json]
        Cache option for check/run/test/build/bench/lsp: --no-cache
        Project options for check/run/test/build/prove/profile/sbom/policy: --locked --offline --registry DIR
        Workspace options for fmt/check/lint/test/doc/build: --workspace -p|--package NAME
@@ -1104,8 +1104,12 @@ fn command() -> ExitCode {
     if target.as_deref() == Some("wasm-gc") && policy_file.as_deref() == Some("") {
         return usage_error("expected --policy FILE");
     }
+    #[cfg(not(target_family = "wasm"))]
+    let wasmgc_policy = first == Some("run") && target.as_deref() == Some("wasm-gc") && !webgpu;
+    #[cfg(target_family = "wasm")]
+    let wasmgc_policy = false;
     if policy_file.is_some()
-        && !(first == Some("run") && target.as_deref() == Some("wasm-gc") && !webgpu)
+        && !wasmgc_policy
         && !(first == Some("build") && target.as_deref() == Some("component") && wit.is_some())
         && !matches!(
             (first, target.as_deref()),

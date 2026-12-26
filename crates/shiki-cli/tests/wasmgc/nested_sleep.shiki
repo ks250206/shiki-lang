@@ -1,0 +1,21 @@
+async fn named(ms: Int) -> Result[Int, String] effects { Async, Clock } {
+  let start = await Clock.monotonic_nanos()?
+  await Task.sleep(ms)?
+  assert await Clock.monotonic_nanos()? - start >= ms * 1000000
+  Ok(ms)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let nap = async fn(ms: Int) -> Result[Int, String] effects { Async, Clock } {
+    let start = await Clock.monotonic_nanos()?
+    await Task.sleep(ms)?
+    assert await Clock.monotonic_nanos()? - start >= ms * 1000000
+    Ok(ms)
+  }
+  println(await nap(5)?)
+  let indirect = named
+  println(await indirect(3)?)
+  println(await Task.join(named(5), nap(8)))
+  println(await Task.join(named(8), nap(5)))
+  Ok(())
+}

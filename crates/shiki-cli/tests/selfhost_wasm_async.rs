@@ -388,11 +388,13 @@ fn wasmgc_clocks_suspend_without_replaying_user_code() {
         "async fn value() -> Int effects { Async } { 42 }\nasync fn main() effects { Async, Console } { println(await value()) }\n",
     );
     let sync = project("fn main() effects { Console } { println(42) }\n");
+    let nested = project(include_str!("wasmgc/nested_sleep.shiki"));
     let out = Command::new("node")
         .arg(root().join("crates/shiki-cli/tests/wasmgc/clock.mjs"))
         .arg(module)
         .arg(build(immediate.path(), "wasm-gc"))
         .arg(build(sync.path(), "wasm-gc"))
+        .arg(build(nested.path(), "wasm-gc"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");

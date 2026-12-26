@@ -15,15 +15,15 @@ This suite records what Stage 2 generates for `wasm-gc`, `wasm` (WASI Preview 1)
 | `numeric` | `F64` and checked `Int` loop | direct | direct | direct |
 | `strings` | build, split and scan text | direct | direct | direct |
 | `adt` | recursive enums and matching | direct | direct | direct |
-| `async_direct` | `await` without suspension | refused, [#638](https://github.com/ks250206/shiki-lang/issues/638) | direct | direct |
-| `async_tasks` | `Task.join`, `sleep`, `timeout`, `defer` | host compiler, #638 | refused, #638 | refused, #638 |
+| `async_direct` | `await` without suspension | direct | direct | direct |
+| `async_tasks` | `Task.join`, `sleep`, `timeout`, `defer` | direct | direct | direct |
 | `http` | request handler | refused | refused by design | direct |
 
-"Direct" means that Stage 2 itself published the module. `async_tasks` on `wasm-gc` is handed to the host compiler. Its module runs, but prints the output of joined tasks in completion order, and the interpreter keeps argument order. Under `auto`, `async_tasks` on `wasm` still becomes a bundled interpreter of 21.8 MB.
+“Direct” means Stage 2 published the module. On `wasm-gc` the Node harness grants `async` and awaits `host.main()` for each sample. The sleep and timeout in `async_tasks` use host timers. Its output must match the interpreter in argument order.
 
 `http` on `wasip2` is a `wasi:http` proxy component. [#649](https://github.com/ks250206/shiki-lang/issues/649) will let other tasks, deadlines and cancellation progress while it waits. Preview 1 has no network, and the `wasm-gc` JavaScript host has no request handler.
 
-A gap is part of the expectation. `budgets.json` pins the exit code, diagnostic code, artifact and events of `core` and `auto`, and every rejection of Stage 2 and the host with its code, phase, reason and position. If any of them changes, or the gap closes, the check fails until the file records the new state. The wrong output of `async_tasks` on `wasm-gc` is pinned byte for byte as `knownOutput`: any other output fails, including the right one. The bundled interpreter of `async_tasks` on `wasm` has to run and print the interpreter's output.
+A gap is part of the expectation. `budgets.json` pins the exit code, diagnostic code, artifact and events of `core` and `auto`, and every rejection of Stage 2 and the host with its code, phase, reason and position. If any of them changes, or the gap closes, the check fails until the file records the new state.
 
 ## Running
 

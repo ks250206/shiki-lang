@@ -685,7 +685,9 @@ pub fn fresh(x: Extra) -> Array[Int] {
   let g = budget(x)
   let state = if x.wasi || x.library { assign_word(24, 0) } else { flat([i32c(NEW_ENTRY), call(FRAME), DROP]) }
   let captures = if x.captures { flat([i32c(CAPTURE_COUNT), gset(g + 4), i32c(CAPTURE_SLOTS), gset(g + 5)]) } else { [] }
-  flat([gget(g + 3), gset(g), i32c(-1), gset(g + 1), i32c(0), gset(g + 2), captures, state])
+  let reset = flat([gget(g + 3), gset(g), i32c(-1), gset(g + 1), i32c(0), gset(g + 2), captures])
+  // The host must reject a raw re-entry before changing a suspended stack.
+  if x.imports.contains("async.wait") { state.concat(reset) } else { reset.concat(state) }
 }
 
 // Whether the budget cannot pay `bytes` more.
@@ -5047,6 +5049,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   let mut math = false
   let mut capabilities: Array[String] = []
   let mut clocks: Array[String] = []
+  let mut nested = false
   let mut shared = Val.I32
   let mut take = consoles
   let mut formats = false
@@ -5059,6 +5062,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
             return Err(unsupported(inst.result.span, "HTTP proxy operation " + op))
           }
           if op == "$wasi.load" { shared = value_of(t, inst.result.ty) }
+          if op == "Task.run" && f.signature.item.name != entry.item.name { nested = true }
           if !wasi && !library && (op == "Clock.monotonic_nanos" || op == "Clock.now_millis") {
             if !clocks.contains(op) { clocks = clocks.push(op) }
             continue
@@ -5118,6 +5122,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     if math { symbols = symbols.push("math") }
     symbols = symbols.concat(capabilities).concat(clocks)
     if timers { symbols = symbols.push("async.wait") }
+    if timers && nested { symbols = symbols.push("async.wait_nested") }
     if formats { symbols = symbols.push("formats") }
     if take { symbols = symbols.push("take") }
   }
@@ -5162,6 +5167,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     let (next, ty) = add_type(x, func_type([Val.I64], []))
     x = next
     entries = entries.concat(import_entry("shiki:async", "wait", ty))
+    if nested { entries = entries.concat(import_entry("shiki:async", "wait_nested", ty)) }
   }
   if formats {
     let (next, ty) = add_type(x, func_type([Val.I32, Val.I32], [Val.I32]))
@@ -5274,7 +5280,7 @@ fn task_runtime(p: ir.Program, t: Table, start: Extra) -> Extra {
     Some(wasm_tasks.Io { step: at("step"), finish: at("finish"), release: at("release"), cancel: at("cancel"), wait: at("wait"), now: at("now"), reserve: runtime_index(b.x, 9) })
   } else { None }
   let h = wasm_tasks.Host {
-    timer: syscall_index(x, "async.wait"),
+    timer: syscall_index(x, "async.wait"), nested_timer: syscall_index(x, "async.wait_nested"),
     wasi: x.wasi, io, sync: shapes.performs(p, fn(name: String) { name == "Task.guard" || !name.starts_with("Task.") }), frame: runtime_index(x, FRAME), trap: runtime_index(x, TRAP), print: runtime_index(x, PRINT), take,
     trailer: x.trailer, string: index_of(t, ir.Ty.String), types: x.next, globals: after_handlers(x), helpers: x.first + x.helpers.len(), data: x.data.len(),
   }

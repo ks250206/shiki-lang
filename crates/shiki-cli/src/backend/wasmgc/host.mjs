@@ -145,7 +145,7 @@ function clockImports(denied) {
       origin ??= ms;
       const elapsed = ms - origin;
       const whole = Math.floor(elapsed);
-      const ns = BigInt(whole) * 1000000n + BigInt(Math.floor((elapsed - whole) * 1e6));
+      const ns = BigInt(whole) * 1000000n + BigInt(Math.round((elapsed - whole) * 1e6));
       if (ns > 0x7fffffffffffffffn) throw new WasmGcHostError("SHK-B002", "monotonic clock overflow");
       if (ns > last) last = ns;
       return last;
@@ -393,6 +393,10 @@ export function createHost(options = {}) {
     frame(id) {
       // A new entry. An earlier one can have left its trap behind.
       if (id === -0x80000000) {
+        if ((timerModule || running) && !entering) {
+          throw new WasmGcHostError("SHK-B002", "use await host.main() for timer modules and avoid re-entry");
+        }
+        entering = false;
         stack.length = marks.length = bytes.length = 0;
         output = "";
         pending = false;
@@ -503,13 +507,22 @@ export function createHost(options = {}) {
   // The driver yields between polls, outside all user frames. Only this
   // instance's private token means suspension. Traps keep their own path.
   const suspended = {};
-  let delay, running = false;
+  let delay, running = false, entering = false, timerModule = false, promisingMain;
+  const jspi = typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
+  function timerDelay(ms) {
+    if (!running || ms < 0n || ms > 10000n) throw new WasmGcHostError("SHK-B002", "invalid timer request");
+    return Number(ms);
+  }
   if (permissions.async === true) imports["shiki:async"] = {
     wait(ms) {
-      if (!running || ms < 0n || ms > 10000n) throw new WasmGcHostError("SHK-B002", "invalid timer request");
-      delay = Number(ms);
+      delay = timerDelay(ms);
       throw suspended;
     },
+    // A nested Task.run cannot unwind its caller. Never advance the
+    // executor's shared time until this wait actually completes.
+    wait_nested: jspi
+      ? new WebAssembly.Suspending(ms => waitForTimer(timerDelay(ms), options.signal))
+      : () => { throw new WasmGcHostError("SHK-B002", "nested Task.sleep requires WebAssembly Promise Integration"); },
   };
   if (permissions.json) imports["shiki:json"] = createJsonHost(bridge);
   if (permissions.regex) imports["shiki:regex"] = createRegexHost(bridge);
@@ -526,6 +539,10 @@ export function createHost(options = {}) {
     bind(module, instance) {
       boundModule = module;
       boundExports = instance.exports;
+      const timers = WebAssembly.Module.imports(module).filter(i => i.module === "shiki:async");
+      timerModule = timers.length > 0;
+      promisingMain = jspi && timers.some(i => i.name === "wait_nested")
+        ? WebAssembly.promising(boundExports.main) : null;
     },
     async main() {
       if (running) throw new WasmGcHostError("SHK-B002", "main is already running");
@@ -533,11 +550,12 @@ export function createHost(options = {}) {
       try {
         for (;;) {
           options.signal?.throwIfAborted();
-          try { return boundExports.main(); }
+          entering = true;
+          try { return promisingMain ? await promisingMain() : boundExports.main(); }
           catch (error) { if (error !== suspended) throw error; }
           await waitForTimer(delay, options.signal);
         }
-      } finally { running = false; }
+      } finally { entering = running = false; }
     },
     polyfillImports() {
       return createJsStringPolyfill(() => boundExports);

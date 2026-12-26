@@ -24,9 +24,16 @@
    "gc=y,function-references=y,exceptions=y,max-wasm-stack=8388608"
   ]
  },
+ "harnessRevalidation": {
+  "measurementHarnessSha256": {
+   "scripts/wasm_matrix.py": "fee08660b3b74126d0918860b2c8863889a35602ec95ab8acf967685fb46420e",
+   "scripts/wasm_matrix_run.py": "73d55e117ac762127fde12f9e1880d83fa19edf8d873ba0bc2b19b35d180b5d4"
+  },
+  "scope": "ADR 0432. Rechecked 22 passing WasmGC async entries and both clock variants with the current runner. Historical measurements below are unchanged."
+ },
  "harnessSha256": {
   "scripts/wasm_matrix.py": "fee08660b3b74126d0918860b2c8863889a35602ec95ab8acf967685fb46420e",
-  "scripts/wasm_matrix_run.py": "73d55e117ac762127fde12f9e1880d83fa19edf8d873ba0bc2b19b35d180b5d4"
+  "scripts/wasm_matrix_run.py": "d7cb85819adf9690cc801404699812174ae4fd6f80a3e8642f6475a908f89a5f"
  },
  "limitsSeconds": {
   "build": 180,

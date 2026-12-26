@@ -7,7 +7,7 @@
 //!   reported explicitly as `unknown`, never guessed or synthesized into allow
 //!   rules.
 //! - Target-specific validation reuses `compiler_host::validate_policy_for_target`
-//!   (Native / WASI / WASI Preview 2 / Interpreter) with zero divergence.
+//!   (Native / WASI / WASI Preview 2 / WasmGC / Interpreter) with zero divergence.
 use crate::{Project, lines::Lines, package};
 use serde_json::{Map, Value, json};
 use shiki_compiler::{compiler_host, stage2_detect, stage2_query};
@@ -22,7 +22,7 @@ use std::{
 };
 
 const POLICY_SCHEMA: u32 = 1;
-const VALID_TARGETS: &[&str] = &["interpreter", "native", "wasi", "wasm", "wasip2"];
+const VALID_TARGETS: &[&str] = &["interpreter", "native", "wasi", "wasm", "wasm-gc", "wasip2"];
 
 type PolicyError = (Option<String>, String);
 type ModuleEffects = (Option<String>, Vec<String>);
@@ -33,6 +33,7 @@ enum TargetKind {
     Native,
     Wasi,
     Wasm,
+    WasmGc,
     Wasip2,
 }
 
@@ -43,6 +44,7 @@ impl TargetKind {
             "native" => Some(Self::Native),
             "wasi" => Some(Self::Wasi),
             "wasm" => Some(Self::Wasm),
+            "wasm-gc" => Some(Self::WasmGc),
             "wasip2" => Some(Self::Wasip2),
             _ => None,
         }
@@ -54,6 +56,7 @@ impl TargetKind {
             Self::Native => "native",
             Self::Wasi => "wasi",
             Self::Wasm => "wasm",
+            Self::WasmGc => "wasm-gc",
             Self::Wasip2 => "wasip2",
         }
     }
@@ -73,6 +76,7 @@ impl TargetKind {
     fn supports_capability(self, cap: &str) -> bool {
         match self {
             Self::Interpreter => true,
+            Self::WasmGc => matches!(cap, "console" | "clock" | "clock.sleep" | "effect.Clock"),
             Self::Native => !matches!(cap, "unsafe.c_abs" | "unsafe.wit" | "unsafe.wit_apply"),
             Self::Wasi | Self::Wasm => matches!(
                 cap,

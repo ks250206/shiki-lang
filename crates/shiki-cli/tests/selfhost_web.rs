@@ -314,12 +314,12 @@ pub fn f() -> Int { call_b(5) }",
         expect: "SHK-R003",
     },
     Case {
-        name: "unsupported",
+        name: "sleep_loop",
         files: &[(
             "main.shiki",
             "async fn main() effects { Async, Clock } { let mut i = 0; while i < 2 { i += 1; let r = await Task.sleep(1) } }",
         )],
-        expect: "SHK-B001",
+        expect: "",
     },
     Case {
         name: "values",
@@ -733,15 +733,6 @@ fn wasm(case: &Case, dir: &Path, runner: &Path, ours: &str) -> &'static str {
     let shiki_dir = dir.join("shiki");
     fs::write(shiki_dir.join("out.wasm"), &bytes).unwrap();
     let runner = runner.to_str().unwrap();
-    if case.name == "unsupported" {
-        // The Core state machine suspends in a loop (#638). The source-level
-        // one of the Rust backend, which JS still uses, does not.
-        assert!(!built.status.success(), "{built:?}");
-        let out = run_node(&shiki_dir, &[runner, "out.wasm"]);
-        assert!(out.status.success(), "{out:?}");
-        assert_eq!(text(&out.stderr).lines().next(), Some("valid true"));
-        return "accepted";
-    }
     assert!(built.status.success(), "{}/wasm-gc: {built:?}", case.name);
     // An async program is another state machine on another executor, so only
     // its behavior is compared.
@@ -763,6 +754,9 @@ fn wasm(case: &Case, dir: &Path, runner: &Path, ours: &str) -> &'static str {
         case.name
     );
     expected(case, &b, &stderr, "wasm-gc");
+    if case.name == "sleep_loop" {
+        assert_eq!(stderr, "valid true\n");
+    }
     if case.name == "assertion" {
         assert!(
             stderr.contains("assertion failed: left < right; left: 5, right: 2"),
@@ -834,7 +828,7 @@ if (isMainThread) {{
   const {{ run }} = await import(pathToFileURL({host:?}).href);
   const bytes = fs.readFileSync(workerData);
   writeAll(2, "valid " + WebAssembly.validate(bytes) + "\n");
-  const r = await run(bytes, {{ jsStringBuiltins: "off", stackSize: 255 << 20, stdout: t => writeAll(1, t), stderr: t => writeAll(2, t) }});
+  const r = await run(bytes, {{ permissions: {{ async: true }}, jsStringBuiltins: "off", stackSize: 255 << 20, stdout: t => writeAll(1, t), stderr: t => writeAll(2, t) }});
   if (!r.ok) writeAll(2, "TRAP " + JSON.stringify(r.trap) + "\n");
 }}
 "#,
@@ -892,6 +886,10 @@ fn differential() {
         }
         let js = js(case, &root, &js_out);
         let wasm = wasm(case, &root, &runner, &wasm_out);
+        if case.name == "sleep_loop" {
+            assert_eq!(js, "rejected");
+            assert_eq!(wasm, "identical");
+        }
         if case.name == "chain_dyn" {
             assert_eq!(js, "identical");
         }

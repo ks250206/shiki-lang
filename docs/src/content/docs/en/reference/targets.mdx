@@ -241,7 +241,7 @@ The experimental `wasm-gc` target runs on the `core` route under both `--pipelin
 | `Atomic` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ✅ | ✅ (`shiki:formats`) | ✅ | ✅ | ❌ (`formats`) |
-| `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ⚠️ (calendar) | ✅ | ✅ | ❌ (`calendar`) |
+| `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ⚠️ (`--policy`) | ✅ (clock reads require permission) | ✅ | ✅ | ❌ (`calendar`) |
 | `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (Cargo features) |
 | Unicode normalization (`text.nfc` and others) | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ (Unicode version of the runtime) | ✅ | ❌ |
 | `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ✅ | ✅ | ⚠️ (without `Random.bytes`) | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
@@ -270,8 +270,27 @@ On `wasm-gc`, `wasm` and `wasip2`, one thread runs the children of `Task` combin
 - `Channel.new(0)` creates a channel that hands a value over when a sender and a receiver meet. The interpreter, Native and JavaScript return `Err("expected a capacity of 1..1024")`.
 - `Broadcast.send` returns how many times `Broadcast.subscribe` has succeeded so far. The number does not go down when a receiver is dropped.
 - A computation that never waits is not interrupted, so `Task.timeout` cannot stop `while true {}`.
-- `Task.sleep` and time limits follow a logical clock and do not take real time. On `wasip2` the clock follows the host while an HTTP or socket operation is in flight. Other tasks keep running meanwhile, and `Task.timeout`, `Task.select` or a failed sibling ends the operation at once.
+- On `wasm` and `wasip2` sleep and time limits use logical time. On `wasip2` the clock follows the host while HTTP or socket operations are in flight. WasmGC waits for a host timer when a sleeper is pending. A timeout alone can advance logical time immediately.
 - Sending a trait object (`dyn`) is refused with `SHK-B001`. On `wasm-gc` so are a `Map` or `Set` with `String` keys and an `affine` record.
+
+## WasmGC clocks and async programs
+
+In Shiki, use `await Clock.now_millis()?` for Unix milliseconds and `await Clock.monotonic_nanos()?` for elapsed time. Declare both `Async` and `Clock`. The CLI allows reads by default. With `--policy FILE`, reads require `{"clock":true}`. Check a policy with `shiki policy check main.shiki --target wasm-gc --policy FILE`.
+
+In Node.js or a browser, import `instantiate` from `host.mjs`. Grant `async` for an async entry and `clock` for clock reads. With an optional `AbortController` named `controller`, run the module as follows.
+
+```js
+const loaded = await instantiate(bytes, {
+  permissions: { async: true, clock: true },
+  signal: controller.signal,
+  stdout: text => console.log(text),
+});
+await loaded.host.main();
+```
+
+Use `await loaded.host.main()` or `await run(bytes, options)`. Raw `instance.exports.main()` on timer modules and overlapping calls fail with `SHK-B002`. Aborting the signal clears the timer and abandons the instance without running guest cleanups.
+
+An async closure or a function value can wait with its caller still on the stack. Such a wait needs WebAssembly Promise Integration (JSPI) to preserve that stack while other timers are pending. Without JSPI it fails with `SHK-B002`. Call a named async function directly for portable sleep. See [ADR 0432](https://github.com/ks250206/shiki-lang/blob/main/specification/0432-wasmgc-clock-and-async.md).
 
 ## Verifying JWTs
 
