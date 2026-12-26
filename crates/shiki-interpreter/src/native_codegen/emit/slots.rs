@@ -1136,7 +1136,7 @@ impl<M: Module> Slots<'_, '_, M> {
         // Move flags precede descriptor bytes. Pad for the Dyn method table.
         // Use physical field order (record fields can be reordered).
         let op = if self.rc
-            && matches!(op, 4..=9 | 17 | 18 | 21)
+            && matches!(op, 4..=9 | 17 | 18 | 20 | 21)
             && step.args.iter().any(|a| matches!(a, Action::Move(_)))
         {
             let mut flags: Vec<_> = args

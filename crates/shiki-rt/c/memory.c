@@ -878,7 +878,8 @@ static Header *reuse_fixed(Frame *f, Slot *token, size_t n) {
 // slot-relative pointer this stays valid across moves and niche wrapping.
 // Growth copies the bytes out and switches to PAYLOAD_SEPARATE.
 static Header *allocate_text(Frame *f, size_t n) {
-  if (n > 24) return allocate(f, n, 1);
+  // As for inline text, callers fill the complete byte range.
+  if (n > 24) return allocate_lanes(f, n, 1);
   Header *h = allocate_inline(f, sizeof(Buffer), 24, 1, 0);
   if (!h) return NULL;
   h->desc->storage = short_text;

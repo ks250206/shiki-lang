@@ -60,6 +60,24 @@ pub(super) fn plan(f: &Function, plan: &abi::Frame) -> Vec<Vec<Early>> {
             })
             .map(|(at, i)| (at, &i.result.ty))
             .collect();
+        // A lookup such as cache.nodes[n].value may precede a call
+        // consuming cache in this block. Release the dead field projection
+        // before the call, even without a syntactic Update in the caller.
+        let mut projections = BTreeMap::new();
+        let mut passed = BTreeMap::new();
+        for (at, i) in block.instructions.iter().enumerate() {
+            match &i.op {
+                Op::Field(parent, _) if matches!(i.result.ty, IrTy::Array(_)) => {
+                    projections.insert(i.result.id, *parent);
+                }
+                Op::Call { args, .. } => {
+                    for &v in args {
+                        passed.insert(v, at);
+                    }
+                }
+                _ => {}
+            }
+        }
         let steps = bp.steps.iter().enumerate();
         steps
             .map(|(at, step)| Early {
@@ -73,9 +91,13 @@ pub(super) fn plan(f: &Function, plan: &abi::Frame) -> Vec<Vec<Early>> {
                     .copied()
                     .filter(|v| {
                         plan.values[v].mode(false) == abi::PassMode::Own
-                            && writes
+                            && (writes
                                 .iter()
                                 .any(|w| w.0 > at && Some(w.1) == types.get(v).copied())
+                                || projections
+                                    .get(v)
+                                    .and_then(|parent| passed.get(parent))
+                                    .is_some_and(|&call| call > at))
                     })
                     .collect(),
             })

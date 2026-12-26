@@ -202,6 +202,7 @@ fn merge(f: &mut Function) {
             _ => None,
         })
         .collect();
+    let counts = dce::compute_use_counts(&f.blocks);
     let mut known: Vec<Option<Table>> = f.blocks.iter().map(|_| None).collect();
     let mut gone: HashSet<ValueId> = HashSet::new();
     let mut same: HashMap<ValueId, ValueId> = HashMap::new();
@@ -223,13 +224,39 @@ fn merge(f: &mut Function) {
         }
         for &b in chain.iter().rev() {
             let mut table = Table::new();
-            for i in &f.blocks[b].instructions {
+            let instructions = &f.blocks[b].instructions;
+            let updated: HashSet<_> = instructions
+                .iter()
+                .filter_map(|i| match i.op {
+                    Op::Update { source, .. } => Some(source),
+                    _ => None,
+                })
+                .collect();
+            for (pos, i) in instructions.iter().enumerate() {
+                // Lowering checks the assignment target by reading it. At a
+                // row write-back after a loop this can be in a different
+                // block from the original read. Update performs exactly the
+                // same check first, with the same diagnostic and handler.
+                if let Op::Index(a, k) = i.op
+                    && heap(&i.result.ty)
+                    && counts[i.result.id.0] == 0
+                    && let Some(next) = instructions.get(pos + 1)
+                    && matches!(next.op, Op::Update { source, index, .. } if (source, index) == (a, k))
+                    && next.result.span == i.result.span
+                {
+                    gone.insert(i.result.id);
+                    continue;
+                }
                 let Some(name) = pure(&i.op) else { continue };
                 let mut key = (name, vec![]);
                 visit_op_values(&i.op, |v| {
                     key.1.push(same.get(&v).copied().unwrap_or(v));
                 });
-                let mut from = Some(b);
+                // Keep the projection on the updating arm. A guard that
+                // reads the field cannot take it when the other arm keeps
+                // the record intact. Merging here pins the old buffer.
+                let local = matches!(i.op, Op::Field(..)) && updated.contains(&i.result.id);
+                let mut from = (!local).then_some(b);
                 let mut found = table.get(&key).copied();
                 while let (None, Some(a)) = (found, from) {
                     from = parent[a];

@@ -1415,7 +1415,8 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     } else {
       size_t cap = used < 8 ? 16 : used * 2;
       if (cap < total) cap = total;
-      h = allocate(f, cap, 1);
+      // Only [0, total) is published, after writing both parts.
+      h = allocate_lanes(f, cap, 1);
       if (!h) goto oom;
       buffer(h)->text_len = total;
       if (f->counts && a.owner && !unique(a.owner)) cow(f->counts, used);
@@ -1716,6 +1717,18 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
                  alias ? (char *)h->fields + off : b.ptr, right);
         buffer(h)->text_len = total;
         memset(&r[s->ids[0]], 0, sizeof(Slot));
+      } else if (op == 20 && moves && moves[1] && h && immortal(h) &&
+                 sole(&b) && b.owner->layout == PAYLOAD_BYTES &&
+                 storage(b.owner) == short_text && b.ptr == b.owner->fields &&
+                 right == buffer(b.owner)->text_len && total <= buffer(b.owner)->capacity) {
+        // A literal prefix plus a fresh short string (e.g. a cache key).
+        // Prepend in the moved suffix's inline space. The immortal prefix
+        // cannot alias it. No allocation or other failure can follow.
+        h = take(&r[s->ids[1]]).owner;
+        if (right) rt_move(f->counts, (char *)h->fields + left, h->fields, right);
+        if (left) rt_copy(f->counts, h->fields, a.ptr, left);
+        buffer(h)->ascii_prefix = 0;
+        buffer(h)->text_len = total;
       } else {
         h = allocate_text(f, total);
         if (!h)
@@ -1993,7 +2006,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         if (moves && moves[0]) (void)take(&r[s->ids[0]]);
         else (void)retain(f, a);
       } else {
-        h = allocate(f, n, width);
+        // Copy or convert every old lane, then write the replacement or
+        // appended lane before publishing. No spare capacity is exposed.
+        h = allocate_lanes(f, n, width);
         if (!h) goto oom;
         h->desc->storage = desc;
         h->depth = pair ? 2 : 1;
@@ -2041,7 +2056,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       else
         (void)retain(f, a);
     } else {
-      h = allocate(f, n, sizeof(Slot));
+      // All fallible work precedes the first retain. len stays zero
+      // until the skipped Slot is installed below. Never scan capacity.
+      h = allocate_fields(f, n, sizeof(Slot), 0);
       if (!h)
         goto oom;
       size_t copied = (n - 1) * sizeof(Slot);

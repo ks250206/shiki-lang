@@ -41,6 +41,11 @@ fn child() {
 }
 
 fn run(test: &str, src: &str) -> (Copies, Option<String>) {
+    let (on, _, error) = compare(test, src);
+    (on, error)
+}
+
+fn compare(test: &str, src: &str) -> (Copies, Copies, Option<String>) {
     let ast = parse(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
     let checked = check(&ast).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
     let mut printed = vec![];
@@ -89,7 +94,7 @@ fn run(test: &str, src: &str) -> (Copies, Option<String>) {
     }
     // Reuse of dead objects must not decide which buffers are unique.
     assert_eq!(copies[0], copies[1], "{src}");
-    (copies[0], expected)
+    (copies[0], copies[2], expected)
 }
 
 /// Runs `body`, which updates a container `n` times, at two lengths.
@@ -411,6 +416,157 @@ fn compact_replacements_do_not_pin_the_array() {
             let (copies, trap) = run("compact_replacements_do_not_pin_the_array", &src);
             assert_eq!(trap, None);
             assert_eq!(copies, Copies { count: 0, bytes: 0 }, "{src}");
+        }
+    }
+}
+
+// #803. The baseline retains all child reads. Use independent rows so
+// preserving an input snapshot does not require a first-write copy.
+#[test]
+fn row_and_guarded_field_updates_remove_repeated_copies() {
+    child();
+    let matrix = r#"
+fn main() {
+    let mut g = [[1.0, 2.0, 3.0], [2.0, 3.0, 4.0], [3.0, 4.0, 5.0], [4.0, 5.0, 6.0]]
+    for _ in 0..<128 {
+        for i in 1..<3 {
+            let mut row = g[i]
+            let left = g[i - 1]
+            let right = g[i + 1]
+            for j in 1..<2 { row[j] = (left[j] + right[j] + row[j - 1] + row[j + 1]) * 0.25 }
+            g[i] = row
+        }
+    }
+    assert g[1][1] == 3.0
+}"#;
+    let lu = r#"
+fn main() {
+    let mut a = [[1.0, 2.0, 3.0], [2.0, 3.0, 4.0], [3.0, 4.0, 5.0]]
+    for _ in 0..<128 {
+        let pivot = a[0]
+        for i in 1..<3 {
+            let mut row = a[i]
+            let factor = row[0]
+            for j in 1..<3 { row[j] = row[j] - factor * pivot[j] }
+            a[i] = row
+        }
+    }
+    assert a[1][1] == -509.0
+}"#;
+    let maze = r#"
+enum Kind { Wall, Space }
+struct Maze { kinds: Array[Kind], neighbors: Array[Array[Int]] }
+fn main() {
+    let mut m = Maze { kinds: [Space, Wall], neighbors: [[1], [0]] }
+    for i in 0..<256 {
+        let k = i % 2
+        if m.kinds[k] == Space {
+            let mut kinds = m.kinds
+            kinds[k] = Wall
+            m = Maze { kinds, neighbors: m.neighbors }
+        }
+        let mut kinds = m.kinds
+        kinds[m.neighbors[k][0]] = Space
+        m = Maze { kinds, neighbors: m.neighbors }
+    }
+    assert m.kinds == [Space, Wall]
+}"#;
+    let cache = r#"
+struct Node { key: String, value: String, prev: Int, next: Int }
+struct Cache { nodes: Array[Node], head: Int }
+fn relink(mut c: Cache, n: Int) -> Cache {
+    let prev = c.nodes[n].prev
+    let next = c.nodes[n].next
+    if prev != -1 {
+        let mut nodes = c.nodes
+        let old = nodes[prev]
+        nodes[prev] = Node { key: old.key, value: old.value, prev: old.prev, next }
+        c = Cache { nodes, head: c.head }
+    }
+    c
+}
+fn main() {
+    let mut c = Cache { nodes: [Node { key: "a", value: "b", prev: -1, next: 1 },
+        Node { key: "c", value: "d", prev: 0, next: -1 }], head: 0 }
+    for i in 0..<128 {
+        let value = c.nodes[1].value
+        c = relink(c, 1)
+        assert value == "d"
+        let mut nodes = c.nodes
+        let old = nodes[0]
+        nodes[0] = Node { key: "item_" + i.to_string(), value: old.value, prev: old.prev, next: old.next }
+        c = Cache { nodes, head: c.head }
+    }
+    assert c.nodes[0].next == -1 && c.nodes[0].key == "item_127"
+}"#;
+    for src in [matrix, lu, maze, cache] {
+        let (on, off, trap) = compare("row_and_guarded_field_updates_remove_repeated_copies", src);
+        assert_eq!(trap, None);
+        assert!(off.count >= 100, "{off:?}\n{src}");
+        assert!(
+            on.count * 100 <= off.count && on.bytes * 100 <= off.bytes,
+            "{on:?} vs {off:?}\n{src}"
+        );
+    }
+}
+
+#[test]
+fn neighbor_reads_preserve_snapshots_and_unwind() {
+    child();
+    let test = "neighbor_reads_preserve_snapshots_and_unwind";
+    let alias = r#"
+fn edit(mut g: Array[Array[Int]], i: Int) -> Array[Array[Int]] {
+  let mut r = g[i]
+  r[0] += g[i - 1][0] + g[i + 1][0]
+  g[i] = r
+  g
+}
+fn alias(mut g: Array[Array[Int]], i: Int, j: Int) -> Array[Array[Int]] {
+  let mut r = g[i]
+  r[0] += g[i - 1][0]
+  r[0] += g[j][0]
+  g[i] = r
+  g
+}
+fn main() {
+  let g = [[1], [2], [3]]
+  let snap = g
+  let row = g[1]
+  let changed = edit(g, 1)
+  assert snap == [[1], [2], [3]] && row == [2] && changed[1] == [6]
+  assert alias([[1], [2], [3]], 1, 1)[1] == [5]
+  let other = [[1], [2], [3]]
+  let keep = other[1]
+  assert edit(other, 1)[1] == [6] && keep == [2]
+  let shared = [7]
+  assert edit([shared, shared, shared], 1) == [[7], [21], [7]]
+}
+"#;
+    assert_eq!(run(test, alias).1, None);
+    for handler in ["", "defer { println(g) }", "defer { println(r) }"] {
+        for expr in [
+            "g[i + 1][0]",
+            "g[i - 1][9]",
+            "1 / (i - 1)",
+            "g[i + 9223372036854775807][0]",
+        ] {
+            let src = format!(
+                r#"
+fn fail(mut g: Array[Array[Int]], i: Int) effects {{ Console }} {{
+    let mut r = g[i]
+    {handler}
+    r[0] += g[i - 1][0]
+    r[0] += {expr}
+    g[i] = r
+    println(g)
+}}
+fn main() effects {{ Console }} {{ fail([[1], [2]], 1) }}"#
+            );
+            let (copies, trap) = run(test, &src);
+            assert!(trap.is_some(), "{src}");
+            if handler.is_empty() {
+                assert_eq!(copies.count, 0, "{src}");
+            }
         }
     }
 }
