@@ -150,10 +150,14 @@ fn native_budget() {
     let fixture = r#"import std.bench
 @bench @budget(allocs = 0, copy_bytes = 0) @no_alloc
 fn scalar() { assert 6 * 7 == 42 }
-@budget(copy_bytes = 1, allocs = 1)
-@bench fn exact() { let _ = bench.black_box("a") }
+// ADR 0420. Literals have static owners. Concatenating at run time
+// creates a fresh string and copies its single byte.
 @bench @budget(allocs = 0, copy_bytes = 0)
-fn excess() { let _ = bench.black_box("a") }
+fn literal() { let _ = bench.black_box("a") }
+@budget(copy_bytes = 1, allocs = 1)
+@bench fn exact() { let _ = bench.black_box(bench.black_box("") + "a") }
+@bench @budget(allocs = 0, copy_bytes = 0)
+fn excess() { let _ = bench.black_box(bench.black_box("") + "a") }
 @bench fn ordinary() {}
 "#;
     write(fixture);
@@ -172,6 +176,7 @@ fn excess() { let _ = bench.black_box("a") }
         row.clone()
     };
     let scalar = sample(cli, "scalar", &["--json"], true);
+    let literal = sample(&seed, "literal", &["--iterations", "1", "--json"], true);
     let exact = sample(
         &seed,
         "exact",
@@ -180,6 +185,7 @@ fn excess() { let _ = bench.black_box("a") }
     );
     for (key, unit) in [("allocs", "allocations"), ("copy_bytes", "bytes")] {
         assert_eq!(scalar["budget"][key]["observed"], 0);
+        assert_eq!(literal["budget"][key]["observed"], 0);
         assert_eq!(
             exact["budget"][key],
             json!({"observed":1,"limit":1,"unit":unit,"probe":1,"passed":true})
@@ -268,9 +274,9 @@ fn excess() { let _ = bench.black_box("a") }
         r#"module helper
 import std.bench
 @bench @budget(allocs = 0)
-fn alloc() { let _ = bench.black_box("a") }
+fn alloc() { let _ = bench.black_box(bench.black_box("") + "a") }
 @bench @budget(copy_bytes = 1)
-fn copy() { let _ = bench.black_box("a") }
+fn copy() { let _ = bench.black_box(bench.black_box("") + "a") }
 "#,
     )
     .unwrap();
