@@ -75,7 +75,7 @@ impl Database {
         let limit = Instant::now() + Duration::from_secs(10);
         bounded.deadlines.push(Deadline::new(limit));
         let read_only = plan.len() == 1;
-        let mut lease = pool::checkout(self, read_only, &bounded)
+        let lease = pool::checkout(self, read_only, &bounded)
             .map_err(|_| "cannot open approved SQLite database")?;
         let result = lease.run(plan, params, &bounded, read);
         // SQLite diagnostics can contain schema text. Preserve our typed

@@ -28,10 +28,6 @@ impl Statements {
         &self.db
     }
 
-    pub(super) fn clear(&mut self) {
-        self.statements.clear();
-    }
-
     #[cfg(test)]
     pub(super) fn close(self) {
         drop(self.statements);
