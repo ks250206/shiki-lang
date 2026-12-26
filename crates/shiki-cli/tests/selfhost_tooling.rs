@@ -16,8 +16,19 @@ const MAIN: &str = "import helper\nfn main() { assert helper.x() == 1 }\n@test f
 const LIB: &str =
     "module helper\npub fn x() -> Int { 1 }\n@test fn other() {}\n@bench fn second() {}\n";
 
-fn report(exe: &Path, dir: &Path, action: &str, filter: Option<&str>) -> Vec<Value> {
+// Keep the Rust reference independent even when the outer gate supplies
+// a standalone Stage 2 or tests a distribution with an embedded compiler.
+fn differential_command(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
+    if exe == Path::new(RUST) {
+        cmd.env("SHIKI_FRONTEND", "stage0")
+            .env_remove("SHIKI_STAGE2_BIN");
+    }
+    cmd
+}
+
+fn report(exe: &Path, dir: &Path, action: &str, filter: Option<&str>) -> Vec<Value> {
+    let mut cmd = differential_command(exe);
     cmd.current_dir(dir)
         .args([action, "main.shiki", "--format", "json"]);
     if let Some(pattern) = filter {
@@ -167,7 +178,7 @@ fn session(exe: &Path, dir: &Path) -> Vec<Value> {
         json!({"id":8,"method":"shutdown","params":{}}),
         json!({"method":"exit","params":{}}),
     ];
-    let mut child = Command::new(exe)
+    let mut child = differential_command(exe)
         .current_dir(dir)
         .arg("lsp")
         .stdin(Stdio::piped())
