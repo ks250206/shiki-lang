@@ -324,7 +324,7 @@ static int net_rows(Frame *f, const ShikiHostV2Op *op, const char *schema, Slot 
     Header *h = out->owner;
     int done = 1;
     for (size_t row = 0; done && row < rows; ++row) {
-        Header *r = allocate_fixed(f, width);
+        Header *r = allocate_fixed_zeroed(f, width);
         if (!r) { done = 0; break; }
         r->descriptor = record;
         r->len = width;

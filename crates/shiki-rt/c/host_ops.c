@@ -419,7 +419,7 @@ static const char *op_env_list(HostCall *c) {
         if (!value) continue;
         if (k + n > left) return "environment list exceeds 64 KiB";
         left -= k + n;
-        Header *pair = allocate_fixed(c->f, 2);
+        Header *pair = allocate_fixed_zeroed(c->f, 2);
         if (!pair) return "allocation failed";
         pair->len = 2;
         pair->depth = 1;
