@@ -41,10 +41,13 @@ fn compare(c: Context, input: Array[Expr], fields: Array[ast.Field], payload: Bo
   Ok(arena)
 }
 
-// Use the same qualified spelling as an explicit Enum.Tag in source.
-// Shared labels already carry the parser's Enum@Tag disambiguator.
+// Qualify only prelude collisions. Preserve Stage 0's spelling for all
+// other tags, including shared labels already disambiguated as Enum@Tag.
 fn tag(c: Context, v: ast.Variant) -> Name {
-  named(c.shape.key.text + "." + v.name.text, v.name.span)
+  if ["Ok", "Err", "Some", "None"].contains(v.name.text) {
+    return named(c.shape.key.text + "." + v.name.text, v.name.span)
+  }
+  v.name
 }
 
 fn variant(c: Context, input: Array[Expr], v: ast.Variant, prefix: String) -> Array[Expr] {
