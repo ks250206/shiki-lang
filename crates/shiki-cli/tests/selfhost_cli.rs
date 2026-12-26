@@ -1896,7 +1896,12 @@ fn unified_cli() {
     fs::write(dir.join("env.json"), r#"{"environment":["HOME"]}"#).unwrap();
     // No native program loads WIT components.
     fs::write(dir.join("wit.json"), r#"{"wit_modules":{}}"#).unwrap();
-    for (target, path) in [("native", "wit.json"), ("wasm", "net.json")] {
+    // WasmGC accepts a clock policy, so network is a policy error (ADR 0432).
+    for (target, path) in [
+        ("native", "wit.json"),
+        ("wasm", "net.json"),
+        ("wasm-gc", "net.json"),
+    ] {
         let (a, b) = pair(
             &[
                 "run",
@@ -1928,14 +1933,6 @@ fn unified_cli() {
             "main.shiki",
             "--target",
             "jit",
-            "--policy",
-            "net.json",
-        ],
-        &[
-            "run",
-            "main.shiki",
-            "--target",
-            "wasm-gc",
             "--policy",
             "net.json",
         ],
