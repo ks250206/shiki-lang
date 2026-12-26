@@ -263,6 +263,20 @@ def git_head_sha(folder: Path) -> str | None:
         return None
 
 
+def git_is_dirty(folder: Path) -> bool | None:
+    """Return True if tracked files have uncommitted changes, False if clean, None if not git."""
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(folder), "status", "--porcelain", "--untracked-files=no"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        ).strip()
+        return bool(out)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def verify_pinned_checkout(folder: Path, expected_prefix: str, allow_unpinned: bool = False) -> str:
     head = git_head_sha(folder)
     if not head:
@@ -287,6 +301,7 @@ def collect_provenance(
 ) -> dict:
     """Collect fixed machine and toolchain provenance without hostnames or home paths."""
     sha = git_head_sha(ROOT)
+    dirty = git_is_dirty(ROOT)
     glibc_ver, glibc_banner = parse_glibc_version()
     os_name = platform.system()
     kernel = platform.release()
@@ -311,6 +326,8 @@ def collect_provenance(
     provenance = {
         "gitSha": sha,
         "gitShortSha": sha[:8] if sha else None,
+        "gitDirty": dirty,
+        "harnessSha256": file_digest(Path(__file__).resolve()),
         "rustcVersion": _cmd_first_line(["rustc", "--version"]),
         "goVersion": _cmd_first_line(["go", "version"]),
         "ccVersion": _cmd_first_line([os.environ.get("CC", "cc"), "--version"]),
@@ -368,8 +385,21 @@ def parse_image_peak_bytes(stderr_text: str, wait_rss: int | None) -> int | None
     return None
 
 
+# Frame chunk minimum allocation size in crates/shiki-rt/c/collections.c:
+# `sizeof(Chunk) + max(bytes, 256 * 1024)` where sizeof(Chunk) == 40 on 64-bit.
+FRAME_CHUNK_MIN_BYTES = 256 * 1024 + 40
+
+
 def parse_native_counts(stderr_text: str) -> dict | None:
-    """Parse `SHIKI_NATIVE_COUNTS=full` or `SHIKI_NATIVE_COUNTS=1` stderr output."""
+    """Parse `SHIKI_NATIVE_COUNTS=full` or `SHIKI_NATIVE_COUNTS=1` stderr output.
+
+    Counter relationships follow `crates/shiki-rt/c/memory.c` & `collections.c`:
+      - `cow_bytes` is a subset of `copy_bytes` (never summed with `copy_bytes`).
+      - `zero_init_bytes` tracks successful `calloc` bytes (heap zero-init),
+        distinct from `frame_init_bytes` (`memset` of frame slots).
+      - Frame chunks (`chunk_count`) are allocated via `rt_malloc`, so estimated
+        frame-chunk bytes are separated from non-frame heap `malloc_bytes`.
+    """
     counts: dict[str, int] = {}
     full_lines = [
         line for line in stderr_text.splitlines() if line.startswith("native_counts ")
@@ -405,47 +435,72 @@ def parse_native_counts(stderr_text: str) -> dict | None:
     workers = counts.get("worker_count", 0)
     frameless = counts.get("frameless_count", 0)
     total_calls = max(frames - workers, 0) + frameless
+
+    malloc_bytes = counts.get("malloc_bytes", 0)
+    calloc_bytes = counts.get("calloc_bytes", 0)
+    realloc_bytes = counts.get("realloc_bytes", 0)
+    chunk_count = counts.get("chunk_count", 0)
+    frame_chunk_bytes_est = min(malloc_bytes, chunk_count * FRAME_CHUNK_MIN_BYTES)
+    non_frame_malloc_bytes_est = max(malloc_bytes - frame_chunk_bytes_est, 0)
+
+    copy_bytes = counts.get("copy_bytes", 0)
+    cow_bytes = counts.get("cow_bytes", 0)
+    non_cow_copy_bytes = max(copy_bytes - cow_bytes, 0)
+    frame_init_bytes = counts.get("frame_init_bytes", 0)
+    heap_zero_init_bytes = counts.get("zero_init_bytes", 0)
+
     derived = {
         "leaked_allocs": alloc - free,
         "rc_ops": retain + release,
         "total_calls": total_calls,
         "frameless_rate": (frameless / total_calls) if total_calls > 0 else None,
-        "total_alloc_bytes": (
-            counts.get("malloc_bytes", 0)
-            + counts.get("calloc_bytes", 0)
-            + counts.get("realloc_bytes", 0)
-        ),
-        "total_copy_bytes": counts.get("copy_bytes", 0) + counts.get("cow_bytes", 0),
-        "total_zero_bytes": counts.get("frame_init_bytes", 0) + counts.get("zero_init_bytes", 0),
+        "total_allocator_bytes": malloc_bytes + calloc_bytes + realloc_bytes,
+        "frame_chunk_bytes_est": frame_chunk_bytes_est,
+        "non_frame_malloc_bytes_est": non_frame_malloc_bytes_est,
+        "heap_alloc_bytes": non_frame_malloc_bytes_est + calloc_bytes + realloc_bytes,
+        "frame_init_bytes": frame_init_bytes,
+        "heap_zero_init_bytes": heap_zero_init_bytes,
+        "copy_bytes": copy_bytes,
+        "cow_bytes": cow_bytes,
+        "non_cow_copy_bytes": non_cow_copy_bytes,
     }
     return {"raw": counts, "derived": derived}
 
 
 def classify_bottlenecks(parsed_counts: dict | None, elapsed_ms: float | None = None) -> dict:
-    """Attribute dominant runtime cost categories from `shiki-rt` counters."""
+    """Attribute dominant runtime cost categories from `shiki-rt` counters without double-counting."""
     if not parsed_counts:
-        return {"primary": ["unmeasured"], "scores": {}, "ratesPerMs": {}}
+        return {"primary": ["unmeasured"], "shares": {}, "ratesPerMs": {}, "reuseHitRate": None}
     raw = parsed_counts["raw"]
     derived = parsed_counts["derived"]
 
-    frame_bytes = derived["total_zero_bytes"]
-    cow_copy_bytes = derived["total_copy_bytes"]
+    frame_init_bytes = derived["frame_init_bytes"]
+    heap_zero_bytes = derived["heap_zero_init_bytes"]
+    copy_bytes = derived["copy_bytes"]
+    cow_bytes = derived["cow_bytes"]
     rc_ops = derived["rc_ops"]
     alloc_count = raw.get("alloc_count", 0)
-    alloc_bytes = derived["total_alloc_bytes"]
+    heap_alloc_bytes = derived["heap_alloc_bytes"]
     opcode_count = raw.get("opcode_count", 0)
     sync_reload = raw.get("sync_count", 0) + raw.get("reload_count", 0)
     frame_count = raw.get("frame_count", 0)
     cow_count = raw.get("cow_count", 0)
 
-    # Heuristic cost-weighted attribution scores (normalized to comparable abstract units):
-    # - 1 heap alloc ~ 40 units, 1 frame ~ 12 units, 64B zero-init/copy ~ 4 units,
-    # - 1 RC op ~ 6 units, 1 CoW copy ~ 50 units, 1 opcode/sync ~ 2 units.
+    # Heuristic cost-weighted attribution scores (disjoint, non-double-counted categories):
+    # - frame_init: frame creation + frame slot memset (`frame_init_bytes` only)
+    # - cow_copy:   `copy_bytes` total (already includes `cow_bytes` subset) + CoW overhead per event
+    # - rc_traffic: retain + release ops
+    # - heap_alloc: non-frame heap allocations + `calloc` zero-init (`zero_init_bytes` only here)
+    # - opcode_sync: runtime opcodes + slot sync/reload traffic
     scores = {
-        "frame_zero_init": frame_count * 12.0 + (frame_bytes / 64.0) * 4.0,
-        "cow_copy": cow_count * 50.0 + (cow_copy_bytes / 64.0) * 4.0,
+        "frame_init": frame_count * 12.0 + (frame_init_bytes / 64.0) * 4.0,
+        "cow_copy": cow_count * 50.0 + (copy_bytes / 64.0) * 4.0,
         "rc_traffic": rc_ops * 6.0,
-        "heap_alloc": alloc_count * 40.0 + (alloc_bytes / 256.0) * 2.0,
+        "heap_alloc": (
+            alloc_count * 40.0
+            + (heap_alloc_bytes / 256.0) * 2.0
+            + (heap_zero_bytes / 64.0) * 1.0
+        ),
         "opcode_sync": opcode_count * 2.0 + sync_reload * 3.0,
     }
     total_score = sum(scores.values())
@@ -466,8 +521,10 @@ def classify_bottlenecks(parsed_counts: dict | None, elapsed_ms: float | None = 
             "allocsPerMs": round(alloc_count / elapsed_ms, 2),
             "rcOpsPerMs": round(rc_ops / elapsed_ms, 2),
             "framesPerMs": round(frame_count / elapsed_ms, 2),
-            "zeroInitKiBPerMs": round((frame_bytes / 1024.0) / elapsed_ms, 3),
-            "cowCopyKiBPerMs": round((cow_copy_bytes / 1024.0) / elapsed_ms, 3),
+            "frameInitKiBPerMs": round((frame_init_bytes / 1024.0) / elapsed_ms, 3),
+            "heapZeroInitKiBPerMs": round((heap_zero_bytes / 1024.0) / elapsed_ms, 3),
+            "copyKiBPerMs": round((copy_bytes / 1024.0) / elapsed_ms, 3),
+            "cowKiBPerMs": round((cow_bytes / 1024.0) / elapsed_ms, 3),
             "opcodesPerMs": round(opcode_count / elapsed_ms, 2),
         }
 
@@ -593,6 +650,75 @@ def _exec_env(stage2_unset: bool = True, extra: dict[str, str] | None = None) ->
 
 # --- Suite 1: LangArena 50 items ------------------------------------------------------------------
 
+def validate_checkpoint_row(row: dict, *, timeout: int, require_go: bool) -> bool:
+    """Validate a checkpointed `run.js` row; reject derived or missing-RSS rows."""
+    if not isinstance(row, dict):
+        return False
+    timed_out = row.get("timedOut")
+    if not isinstance(timed_out, bool):
+        return False
+    if timed_out:
+        if row.get("status") != "timeout" or row.get("timeoutSeconds") != timeout:
+            return False
+        if row.get("shikiSeconds") is not None:
+            return False
+    else:
+        if row.get("status") != "ok":
+            return False
+        shiki_s = row.get("shikiSeconds")
+        wall_ns = row.get("shikiWallMedianNs")
+        rss = row.get("shikiPeakRssBytes")
+        if not isinstance(shiki_s, (int, float)) or shiki_s < 0:
+            return False
+        if not isinstance(wall_ns, int) or wall_ns <= 0:
+            return False
+        # Wall clock (monotonic_ns) must be >= measured internal time (allow 2 ms rounding slack
+        # because LangArena formats seconds to 3 decimal places).
+        if wall_ns < int(shiki_s * 1e9) - 2_000_000:
+            return False
+        if sys.platform == "linux" and (not isinstance(rss, int) or rss <= 0):
+            return False
+    if require_go:
+        go_s = row.get("goSeconds")
+        go_wall = row.get("goWallMedianNs")
+        if not isinstance(go_s, (int, float)) or go_s < 0:
+            return False
+        if not isinstance(go_wall, int) or go_wall <= 0:
+            return False
+    return True
+
+
+def build_checkpoint_key(
+    provenance: dict,
+    *,
+    shiki_exe_sha: str | None,
+    go_exe_sha: str | None,
+    run_iterations: int,
+    timeout: int,
+) -> dict:
+    """Build a strict provenance key so stale or cross-machine checkpoints cannot be reused."""
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "gitSha": provenance.get("gitSha"),
+        "gitDirty": provenance.get("gitDirty"),
+        "harnessSha256": provenance.get("harnessSha256"),
+        "cliSha256": provenance.get("cliSha256"),
+        "stage2Sha256": provenance.get("stage2Sha256"),
+        "bridgeSha256": provenance.get("bridgeSha256"),
+        "shikiExeSha256": shiki_exe_sha,
+        "goExeSha256": go_exe_sha,
+        "langarenaSha": provenance.get("langarenaSha"),
+        "rustcVersion": provenance.get("rustcVersion"),
+        "goVersion": provenance.get("goVersion"),
+        "ccVersion": provenance.get("ccVersion"),
+        "glibcVersion": provenance.get("glibcVersion"),
+        "cpu": provenance.get("cpu"),
+        "env": provenance.get("env"),
+        "runIterations": run_iterations,
+        "timeout": timeout,
+    }
+
+
 def measure_langarena(
     cli: Path,
     work: Path,
@@ -610,7 +736,7 @@ def measure_langarena(
     timeout: int,
     continue_on_timeout: bool,
     checkpoint_path: Path | None,
-    checkpoint_key: dict | None,
+    provenance: dict | None,
     allow_unpinned: bool,
     extra_env: dict[str, str] | None,
 ) -> dict:
@@ -622,10 +748,24 @@ def measure_langarena(
 
     go_exe: Path | None = None
     go_sha: str | None = None
+    go_exe_sha: str | None = None
     if langarena_dir:
         go_sha = verify_pinned_checkout(langarena_dir, LANGARENA_PINNED_SHA, allow_unpinned)
         if shutil.which("go"):
             go_exe = _build_go(".", langarena_dir / "golang", suite_dir / "go-arena")
+            go_exe_sha = file_digest(go_exe)
+
+    checkpoint_key = (
+        build_checkpoint_key(
+            provenance or {},
+            shiki_exe_sha=shiki_build.get("binarySha256"),
+            go_exe_sha=go_exe_sha,
+            run_iterations=run_iterations,
+            timeout=timeout,
+        )
+        if checkpoint_path
+        else None
+    )
 
     input_files = ["test.js", "run.js"] if input_mode == "both" else [input_mode]
     inputs_report: dict[str, dict] = {}
@@ -660,7 +800,10 @@ def measure_langarena(
 
         per_task: dict[str, dict] = {}
         ratios_vs_go: list[float] = []
+        lower_bound_ratios_vs_go: list[float] = []
         timed_out_tasks: list[str] = []
+        resumed_count = 0
+        require_go = go_exe is not None and langarena_dir is not None
 
         if input_name == "run.js":
             # Execute `run.js` task-by-task so every task gets its own timeout,
@@ -671,9 +814,21 @@ def measure_langarena(
                 try:
                     loaded = json.loads(checkpoint_path.read_text(encoding="utf-8"))
                     if loaded.get("key") == checkpoint_key and isinstance(loaded.get("tasks"), dict):
-                        ckpt_tasks = loaded["tasks"]
+                        valid_rows = {
+                            k: v
+                            for k, v in loaded["tasks"].items()
+                            if validate_checkpoint_row(v, timeout=timeout, require_go=require_go)
+                        }
+                        rejected = len(loaded["tasks"]) - len(valid_rows)
+                        ckpt_tasks = valid_rows
                         print(
-                            f"[bench_v012] Resuming run.js checkpoint ({len(ckpt_tasks)} tasks cached)",
+                            f"[bench_v012] Resuming run.js checkpoint ({len(ckpt_tasks)} valid, {rejected} rejected)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            "[bench_v012] Ignoring run.js checkpoint (provenance key mismatch)",
                             file=sys.stderr,
                             flush=True,
                         )
@@ -693,24 +848,31 @@ def measure_langarena(
 
             shiki_wall_total_ns = 0
             go_wall_total_ns = 0
+            go_matched_wall_total_ns = 0
             shiki_peak_rss = 0
             go_peak_rss = 0
             for idx, cfg in enumerate(configs, 1):
                 task_name = cfg["name"]
                 if task_name in ckpt_tasks:
-                    cached = ckpt_tasks[task_name]
+                    cached = dict(ckpt_tasks[task_name], resumed=True)
                     per_task[task_name] = cached
+                    resumed_count += 1
+                    go_wall_total_ns += int(cached.get("goWallMedianNs") or 0)
                     if cached.get("timedOut"):
                         timed_out_tasks.append(task_name)
+                        go_s = cached.get("goSeconds")
+                        if go_s and go_s > 0:
+                            lower_bound_ratios_vs_go.append(float(cached["timeoutSeconds"]) / float(go_s))
                     else:
                         shiki_wall_total_ns += int(cached.get("shikiWallMedianNs") or 0)
+                        go_matched_wall_total_ns += int(cached.get("goWallMedianNs") or 0)
                         if cached.get("shikiPeakRssBytes"):
                             shiki_peak_rss = max(shiki_peak_rss, cached["shikiPeakRssBytes"])
                         if cached.get("ratioVsGo") is not None:
                             ratios_vs_go.append(float(cached["ratioVsGo"]))
-                    go_wall_total_ns += int(cached.get("goWallMedianNs") or 0)
+                            lower_bound_ratios_vs_go.append(float(cached["ratioVsGo"]))
                     print(
-                        f"[bench_v012] run.js [{idx}/{len(configs)}] {task_name}: (cached)",
+                        f"[bench_v012] run.js [{idx}/{len(configs)}] {task_name}: (resumed)",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -725,7 +887,7 @@ def measure_langarena(
                 t_impls: list[tuple[str, list[str], Path]] = [
                     ("shiki", [str(shiki_exe), "--policy", "policy.json", "--", "task.json"], tdir),
                 ]
-                if go_exe is not None and langarena_dir is not None:
+                if require_go:
                     t_impls.append(("go", [str(go_exe), str(task_cfg)], langarena_dir / "golang"))
 
                 t_samples: dict[str, list[dict]] = {name: [] for name, _, _ in t_impls}
@@ -772,6 +934,7 @@ def measure_langarena(
                     entry = {
                         "status": "timeout",
                         "timedOut": True,
+                        "resumed": False,
                         "timeoutSeconds": timeout,
                         "shikiSeconds": None,
                         "shikiSamplesSeconds": [],
@@ -788,6 +951,10 @@ def measure_langarena(
                         entry["goSamplesSeconds"] = go_vals
                         entry["goWallMedianNs"] = go_wall_med
                         entry["ratioVsGo"] = None
+                        if go_med > 0.0:
+                            floor_ratio = timeout / go_med
+                            entry["lowerBoundRatioVsGo"] = round(floor_ratio, 4)
+                            lower_bound_ratios_vs_go.append(floor_ratio)
                         ratio_str += f" vs Go {go_med:.3f}s"
                     per_task[task_name] = entry
                     ckpt_tasks[task_name] = entry
@@ -809,6 +976,7 @@ def measure_langarena(
                 entry = {
                     "status": "ok",
                     "timedOut": False,
+                    "resumed": False,
                     "shikiSeconds": round(shiki_med, 6),
                     "shikiSamplesSeconds": shiki_vals,
                     "shikiPeakRssBytes": task_rss,
@@ -820,6 +988,7 @@ def measure_langarena(
                     go_med = statistics.median(go_vals)
                     go_wall_med = int(statistics.median(s["wallNs"] for s in t_samples["go"]))
                     go_wall_total_ns += go_wall_med
+                    go_matched_wall_total_ns += go_wall_med
                     g_rss = max((s["peakRssBytes"] or 0) for s in t_samples["go"]) or None
                     if g_rss:
                         go_peak_rss = max(go_peak_rss, g_rss)
@@ -830,6 +999,7 @@ def measure_langarena(
                         ratio = shiki_med / go_med
                         entry["ratioVsGo"] = round(ratio, 4)
                         ratios_vs_go.append(ratio)
+                        lower_bound_ratios_vs_go.append(ratio)
                         ratio_str = f" vs Go {go_med:.3f}s ({ratio:.2f}x)"
                     else:
                         entry["ratioVsGo"] = None
@@ -843,22 +1013,31 @@ def measure_langarena(
                 )
 
             shiki_total_med = sum(
-                v["shikiSeconds"] for v in per_task.values() if v.get("shikiSeconds") is not None
+                v["shikiSeconds"] for v in per_task.values()
+                if not v.get("timedOut") and v.get("shikiSeconds") is not None
             )
-            go_total_med = (
+            go_matched_total_med = (
+                sum(
+                    v["goSeconds"] for v in per_task.values()
+                    if not v.get("timedOut") and v.get("goSeconds") is not None
+                )
+                if require_go
+                else None
+            )
+            go_all_total_med = (
                 sum(v["goSeconds"] for v in per_task.values() if v.get("goSeconds") is not None)
-                if go_exe is not None and langarena_dir is not None
+                if require_go
                 else None
             )
             shiki_wall_summary = stats_summary([shiki_wall_total_ns])
-            go_wall_summary = stats_summary([go_wall_total_ns]) if go_total_med is not None else None
+            go_wall_summary = stats_summary([go_matched_wall_total_ns]) if require_go else None
             shiki_rss_out = shiki_peak_rss or None
             go_rss_out = go_peak_rss or None
         else:
             impls: list[tuple[str, list[str], Path]] = [
                 ("shiki", [str(shiki_exe), *shiki_args], shiki_cwd),
             ]
-            if go_exe is not None and langarena_dir is not None:
+            if require_go:
                 impls.append(("go", [str(go_exe), str(go_input_path)], langarena_dir / "golang"))
 
             samples: dict[str, list[dict]] = {name: [] for name, _, _ in impls}
@@ -899,6 +1078,9 @@ def measure_langarena(
                 shiki_vals = [s["tasks"][task_name] for s in samples["shiki"]]
                 shiki_med = statistics.median(shiki_vals)
                 entry = {
+                    "status": "ok",
+                    "timedOut": False,
+                    "resumed": False,
                     "shikiSeconds": round(shiki_med, 6),
                     "shikiSamplesSeconds": shiki_vals,
                 }
@@ -911,16 +1093,18 @@ def measure_langarena(
                         ratio = shiki_med / go_med
                         entry["ratioVsGo"] = round(ratio, 4)
                         ratios_vs_go.append(ratio)
+                        lower_bound_ratios_vs_go.append(ratio)
                     else:
                         entry["ratioVsGo"] = None
                 per_task[task_name] = entry
 
             shiki_total_med = statistics.median(s["internalSeconds"] for s in samples["shiki"])
-            go_total_med = (
+            go_matched_total_med = (
                 statistics.median(s["internalSeconds"] for s in samples["go"])
                 if "go" in samples and samples["go"]
                 else None
             )
+            go_all_total_med = go_matched_total_med
             shiki_wall_summary = stats_summary([s["wallNs"] for s in samples["shiki"]])
             go_wall_summary = (
                 stats_summary([s["wallNs"] for s in samples["go"]]) if "go" in samples else None
@@ -933,11 +1117,14 @@ def measure_langarena(
             )
 
         total_ratio = (
-            round(shiki_total_med / go_total_med, 4)
-            if go_total_med and go_total_med > 0
+            round(shiki_total_med / go_matched_total_med, 4)
+            if go_matched_total_med and go_matched_total_med > 0
             else None
         )
         geomean_vs_go = geometric_mean(ratios_vs_go)
+        geomean_lb_vs_go = (
+            geometric_mean(lower_bound_ratios_vs_go) if timed_out_tasks else geomean_vs_go
+        )
         within_3x = [
             name for name, row in per_task.items()
             if row.get("ratioVsGo") is not None and row["ratioVsGo"] <= 3.0
@@ -947,17 +1134,23 @@ def measure_langarena(
             "taskCount": len(expected_names),
             "completedTaskCount": len(expected_names) - len(timed_out_tasks),
             "timedOutTasks": timed_out_tasks,
+            "resumedTaskCount": resumed_count,
             "warmup": warm,
             "iterations": rounds,
             "shikiInternalSeconds": round(shiki_total_med, 6),
             "shikiWall": shiki_wall_summary,
             "shikiPeakRssBytes": shiki_rss_out,
-            "goInternalSeconds": round(go_total_med, 6) if go_total_med is not None else None,
+            "goInternalSeconds": round(go_matched_total_med, 6) if go_matched_total_med is not None else None,
+            "goAllTasksSeconds": round(go_all_total_med, 6) if go_all_total_med is not None else None,
             "goWall": go_wall_summary,
             "goPeakRssBytes": go_rss_out,
             "totalRatioVsGo": total_ratio,
             "geomeanRatioVsGo": round(geomean_vs_go, 4) if geomean_vs_go is not None else None,
+            "geomeanLowerBoundRatioVsGo": (
+                round(geomean_lb_vs_go, 4) if geomean_lb_vs_go is not None else None
+            ),
             "geomeanTaskCount": len(ratios_vs_go),
+            "geomeanLowerBoundTaskCount": len(lower_bound_ratios_vs_go),
             "within3xGoCount": len(within_3x),
             "within3xGoTasks": within_3x,
             "tasks": per_task,
@@ -973,6 +1166,7 @@ def measure_langarena(
             c["name"]: c for c in json.loads((ARENA_DIR / chosen_input).read_text(encoding="utf-8"))
         }
         task_rows = inputs_report[rank_input]["tasks"]
+        chosen_rows = inputs_report.get(chosen_input, {}).get("tasks", {})
 
         def _sort_key(item: tuple[str, dict]) -> tuple[int, float]:
             _, row = item
@@ -1014,19 +1208,39 @@ def measure_langarena(
                 parse_langarena_output(text, [task_name]) if result.returncode == 0 else (False, {}, None)
             )
             counts = parse_native_counts(result.stderr.decode(errors="replace"))
-            raw_shiki_s = task_rows[task_name].get("shikiSeconds")
-            shiki_ms = (raw_shiki_s * 1000.0) if raw_shiki_s is not None else None
+            # P1-1: Compute ratesPerMs strictly against the SAME input (`chosen_input`) that
+            # produced `counts` — never divide `test.js` counts by `run.js` wall time.
+            attr_uninst_s = (
+                chosen_rows.get(task_name, {}).get("shikiSeconds")
+                if chosen_input in inputs_report
+                else None
+            )
+            inst_s = task_secs.get(task_name)
+            if attr_uninst_s is not None and attr_uninst_s > 0:
+                rate_elapsed_ms: float | None = attr_uninst_s * 1000.0
+                rate_basis = f"{chosen_input}:uninstrumented"
+            elif inst_s is not None and inst_s > 0:
+                rate_elapsed_ms = inst_s * 1000.0
+                rate_basis = f"{chosen_input}:instrumented"
+            else:
+                rate_elapsed_ms = wall_ns / 1e6 if wall_ns > 0 else None
+                rate_basis = f"{chosen_input}:instrumented_wall"
+
             attr_entry = {
                 "input": chosen_input,
+                "rankedByInput": rank_input,
                 "verified": ok,
-                "shikiSeconds": raw_shiki_s,
-                "goSeconds": task_rows[task_name].get("goSeconds"),
-                "ratioVsGo": task_rows[task_name].get("ratioVsGo"),
-                "timedOut": bool(task_rows[task_name].get("timedOut")),
-                "instrumentedSeconds": task_secs.get(task_name),
+                "attrInputShikiSeconds": attr_uninst_s,
+                "instrumentedSeconds": inst_s,
                 "instrumentedWallNs": wall_ns,
+                "rateElapsedMs": round(rate_elapsed_ms, 3) if rate_elapsed_ms is not None else None,
+                "rateBasis": rate_basis,
+                "rankedShikiSeconds": task_rows[task_name].get("shikiSeconds"),
+                "rankedGoSeconds": task_rows[task_name].get("goSeconds"),
+                "rankedRatioVsGo": task_rows[task_name].get("ratioVsGo"),
+                "timedOut": bool(task_rows[task_name].get("timedOut")),
                 "counts": counts,
-                "attribution": classify_bottlenecks(counts, shiki_ms if shiki_ms and shiki_ms > 0 else None),
+                "attribution": classify_bottlenecks(counts, rate_elapsed_ms),
             }
             if perf_stat:
                 attr_entry["perfStat"] = run_with_perf_stat(
@@ -1392,8 +1606,32 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _verify_http_endpoints(port: int, endpoints: list[str]) -> str | None:
+def expected_fortunes_html() -> str:
+    """Return canonical sorted & HTML-escaped /fortunes response body shared by Shiki and Go."""
+    rows = list(FORTUNES_SEED) + [(0, "Additional fortune added at request time.")]
+    rows.sort(key=lambda item: item[1])
+
+    def _esc(text: str) -> str:
+        return (
+            text.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+            .replace("'", "&#39;")
+        )
+
+    trs = "".join(f"<tr><td>{fid}</td><td>{_esc(msg)}</td></tr>" for fid, msg in rows)
+    return (
+        "<!DOCTYPE html><html><head><title>Fortunes</title></head>"
+        f"<body><table><tr><th>id</th><th>message</th></tr>{trs}</table></body></html>"
+    )
+
+
+def _verify_http_endpoints(
+    port: int, endpoints: list[str], *, expected_server: str | None = None
+) -> str | None:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    canonical_fortunes = expected_fortunes_html() if "/fortunes" in endpoints else None
     try:
         for path in endpoints:
             spec = HTTP_ENDPOINTS[path]
@@ -1402,6 +1640,9 @@ def _verify_http_endpoints(port: int, endpoints: list[str]) -> str | None:
                 resp = conn.getresponse()
                 body = resp.read().decode("utf-8", errors="replace")
                 ct = (resp.getheader("content-type") or "").split(";")[0].strip().lower()
+                srv_hdr = (resp.getheader("server") or "").strip().lower()
+                if expected_server and srv_hdr != expected_server.lower():
+                    return f"{path}: unexpected Server header {srv_hdr!r}, expected {expected_server!r}"
                 if resp.status != 200 or ct != spec["content_type"]:
                     return f"{path}: status={resp.status} ct={ct!r}"
                 if spec["exact_body"] is not None and body != spec["exact_body"]:
@@ -1412,6 +1653,8 @@ def _verify_http_endpoints(port: int, endpoints: list[str]) -> str | None:
                     obj = json.loads(body)
                     if not (1 <= obj.get("id", 0) <= 10000 and 1 <= obj.get("randomnumber", 0) <= 10000):
                         return f"/db: invalid row {obj!r}"
+                if path == "/fortunes" and body != canonical_fortunes:
+                    return f"/fortunes: HTML body mismatch (len={len(body)} vs expected {len(canonical_fortunes)})"
         conn.request("GET", "/missing")
         resp = conn.getresponse()
         resp.read()
@@ -1525,6 +1768,7 @@ def _go_load_http(
 def _with_http_server(
     cmd: list[str], cwd: Path, port: int, visit, env: dict[str, str] | None = None
 ):
+    """Start server, wait until TCP connects while child is alive, then run `visit(port)`."""
     with tempfile.TemporaryFile() as err_f:
         proc = subprocess.Popen(
             cmd,
@@ -1536,15 +1780,26 @@ def _with_http_server(
         try:
             deadline = time.monotonic() + 30.0
             while True:
+                if proc.poll() is not None:
+                    err_f.seek(0)
+                    msg = sanitize_text(err_f.read().decode(errors="replace")[-1000:])
+                    raise RuntimeError(f"HTTP server exited early ({proc.returncode}): {msg}")
                 try:
                     socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-                    return visit(port)
+                    break
                 except OSError:
-                    if proc.poll() is not None or time.monotonic() > deadline:
+                    if time.monotonic() > deadline:
                         err_f.seek(0)
                         msg = sanitize_text(err_f.read().decode(errors="replace")[-1000:])
-                        raise RuntimeError(f"HTTP server failed to start: {msg}")
+                        raise RuntimeError(f"HTTP server failed to start within 30s: {msg}")
                     time.sleep(0.05)
+            # Keep `visit(port)` outside the readiness try/except so measurement OSErrors
+            # propagate immediately rather than being silently retried as startup races.
+            if proc.poll() is not None:
+                err_f.seek(0)
+                msg = sanitize_text(err_f.read().decode(errors="replace")[-1000:])
+                raise RuntimeError(f"HTTP server died before measurement ({proc.returncode}): {msg}")
+            return visit(port)
         finally:
             kill_proc(proc)
             proc.wait()
@@ -1562,6 +1817,7 @@ def measure_http(
     duration_s: float,
     rounds: int,
     attribute: bool,
+    allow_go_fallback: bool,
     timeout: int,
     extra_env: dict[str, str] | None,
 ) -> dict:
@@ -1586,6 +1842,7 @@ def measure_http(
 
     go_server_exe: Path | None = None
     go_server_mode: str | None = None
+    go_reference_fallback = False
     go_endpoints: list[str] = []
     if has_go:
         if external_dir and (external_dir / "techempower" / "go" / "go.mod").is_file():
@@ -1595,8 +1852,13 @@ def measure_http(
                 )
                 go_server_mode = "benchmarks-shiki/techempower/go"
                 go_endpoints = list(endpoints)
-            except RuntimeError:
+            except RuntimeError as exc:
+                if not allow_go_fallback:
+                    raise RuntimeError(
+                        f"failed to build external Go TechEmpower server (pass --allow-http-go-fallback to use go_server.go): {exc}"
+                    ) from exc
                 go_server_exe = None
+                go_reference_fallback = True
         if go_server_exe is None:
             go_server_exe = _build_go(
                 str(V012_HTTP_DIR / "go_server.go"), V012_HTTP_DIR, suite_dir / "go-stdlib"
@@ -1656,8 +1918,10 @@ def measure_http(
         else:
             cmd = [str(go_server_exe), "-addr", addr]
 
+        expected_srv = "Go" if name == "go" else "Shiki"
+
         def _visit(bound_port: int) -> dict[str, dict]:
-            err = _verify_http_endpoints(bound_port, server_endpoints)
+            err = _verify_http_endpoints(bound_port, server_endpoints, expected_server=expected_srv)
             if err:
                 raise RuntimeError(f"HTTP verify failed for {name}: {err}")
             per_ep: dict[str, dict] = {}
@@ -1763,12 +2027,15 @@ def measure_http(
             per_req = {}
             if counts:
                 raw = counts["raw"]
+                der = counts["derived"]
                 per_req = {
                     "allocsPerReq": round(raw.get("alloc_count", 0) / req_count, 2),
-                    "rcOpsPerReq": round(counts["derived"]["rc_ops"] / req_count, 2),
+                    "rcOpsPerReq": round(der["rc_ops"] / req_count, 2),
                     "framesPerReq": round(raw.get("frame_count", 0) / req_count, 2),
-                    "zeroInitBytesPerReq": round(counts["derived"]["total_zero_bytes"] / req_count, 1),
-                    "cowBytesPerReq": round(raw.get("cow_bytes", 0) / req_count, 1),
+                    "frameInitBytesPerReq": round(der["frame_init_bytes"] / req_count, 1),
+                    "heapZeroInitBytesPerReq": round(der["heap_zero_init_bytes"] / req_count, 1),
+                    "copyBytesPerReq": round(der["copy_bytes"] / req_count, 1),
+                    "cowBytesPerReq": round(der["cow_bytes"] / req_count, 1),
                 }
             http_attribution[label] = {
                 "requests": req_count,
@@ -1785,6 +2052,7 @@ def measure_http(
         "durationSeconds": duration_s,
         "rounds": rounds,
         "goReference": go_server_mode,
+        "goReferenceFallback": go_reference_fallback,
         "builds": {
             "shiki_serve_async": async_build,
             "shiki_serve_concurrent": conc_build,
@@ -1794,7 +2062,7 @@ def measure_http(
     }
 
 
-# --- Ranking, comparison & Markdown rendering -----------------------------------------------------
+# --- Ranking, comparability, comparison & Markdown rendering --------------------------------------
 
 def rank_slowest_vs_go(report: dict, top_n: int = 10) -> list[dict]:
     """Return Top-N slowest workloads vs Go across LangArena (preferring run.js) and external."""
@@ -1819,6 +2087,7 @@ def rank_slowest_vs_go(report: dict, top_n: int = 10) -> list[dict]:
                     "goMs": round(info["goSeconds"] * 1000.0, 3) if info.get("goSeconds") is not None else None,
                     "ratioVsGo": ratio,
                     "attributionInput": attr.get("input") if attr else None,
+                    "attributionElapsedMs": attr.get("rateElapsedMs") if attr else None,
                     "counts": attr.get("counts") if attr else None,
                     "attribution": attr.get("attribution") if attr else None,
                 }
@@ -1835,6 +2104,8 @@ def rank_slowest_vs_go(report: dict, top_n: int = 10) -> list[dict]:
                     "shikiMs": info.get("shikiWallMs"),
                     "goMs": info.get("goWallMs"),
                     "ratioVsGo": info.get("ratioVsGo"),
+                    "attributionInput": "external",
+                    "attributionElapsedMs": info.get("shikiWallMs"),
                     "counts": info.get("counts"),
                     "attribution": info.get("attribution"),
                 }
@@ -1851,13 +2122,63 @@ def rank_slowest_vs_go(report: dict, top_n: int = 10) -> list[dict]:
     return rows[:top_n] if top_n > 0 else rows
 
 
-def compare_reports(baseline: dict, current: dict) -> dict:
-    """Compute structured diffs between a baseline report (e.g. Baseline A) and current."""
+def check_comparability(baseline: dict, current: dict) -> list[str]:
+    """Return comparability mismatches between two reports (machine, toolchain, settings, refs)."""
+    issues: list[str] = []
+    bp = baseline.get("provenance") or {}
+    cp = current.get("provenance") or {}
+
+    for field in ("cpu", "os", "arch", "glibcVersion", "goVersion", "langarenaSha", "externalSha"):
+        bv_val, cv_val = bp.get(field), cp.get(field)
+        if bv_val is not None and cv_val is not None and bv_val != cv_val:
+            issues.append(f"provenance.{field}: baseline={bv_val!r} vs current={cv_val!r}")
+
+    b_env = bp.get("env") or {}
+    c_env = cp.get("env") or {}
+    for key in ENV_PROVENANCE_KEYS:
+        if b_env.get(key) != c_env.get(key):
+            issues.append(f"provenance.env.{key}: baseline={b_env.get(key)!r} vs current={c_env.get(key)!r}")
+
+    bs = baseline.get("settings") or {}
+    cs = current.get("settings") or {}
+    for field in (
+        "warmup",
+        "iterations",
+        "langarenaRunIterations",
+        "httpConnections",
+        "httpLimit",
+        "httpWarmupSeconds",
+        "httpDurationSeconds",
+        "httpRounds",
+        "httpEndpoints",
+    ):
+        bv_val, cv_val = bs.get(field), cs.get(field)
+        if bv_val is not None and cv_val is not None and bv_val != cv_val:
+            issues.append(f"settings.{field}: baseline={bv_val!r} vs current={cv_val!r}")
+
+    b_http = (baseline.get("suites") or {}).get("http") or {}
+    c_http = (current.get("suites") or {}).get("http") or {}
+    if b_http and c_http:
+        if b_http.get("goReference") != c_http.get("goReference"):
+            issues.append(
+                f"http.goReference: baseline={b_http.get('goReference')!r} vs current={c_http.get('goReference')!r}"
+            )
+        if b_http.get("generator") != c_http.get("generator"):
+            issues.append(
+                f"http.generator: baseline={b_http.get('generator')!r} vs current={c_http.get('generator')!r}"
+            )
+
+    return issues
+
+
+def compare_reports(baseline: dict, current: dict, *, comparability_issues: list[str] | None = None) -> dict:
+    """Compute structured diffs over common completed workloads + explicit timeout transitions."""
     diff: dict = {
         "baselineLabel": baseline.get("label"),
         "baselineGitSha": (baseline.get("provenance") or {}).get("gitShortSha"),
         "currentLabel": current.get("label"),
         "currentGitSha": (current.get("provenance") or {}).get("gitShortSha"),
+        "comparabilityIssues": list(comparability_issues or []),
         "langarena": {},
         "external": {},
         "collections": {},
@@ -1868,31 +2189,79 @@ def compare_reports(baseline: dict, current: dict) -> dict:
     b_suites = baseline.get("suites", {})
     c_suites = current.get("suites", {})
 
-    # LangArena
+    # LangArena — compare strictly over the intersection of common completed tasks,
+    # and report timeout transitions explicitly.
     if "langarena" in b_suites and "langarena" in c_suites:
         b_inputs = b_suites["langarena"].get("inputs", {})
         c_inputs = c_suites["langarena"].get("inputs", {})
         for inp in sorted(set(b_inputs) & set(c_inputs)):
             b_in, c_in = b_inputs[inp], c_inputs[inp]
-            b_gm, c_gm = b_in.get("geomeanRatioVsGo"), c_in.get("geomeanRatioVsGo")
+            b_tasks, c_tasks = b_in.get("tasks", {}), c_in.get("tasks", {})
             task_deltas = {}
-            for name in sorted(set(b_in.get("tasks", {})) & set(c_in.get("tasks", {}))):
-                bt = b_in["tasks"][name].get("shikiSeconds")
-                ct = c_in["tasks"][name].get("shikiSeconds")
-                speedup = round(bt / ct, 4) if bt and ct and ct > 0 else None
+            common_b_ratios: list[float] = []
+            common_c_ratios: list[float] = []
+            common_b_shiki = 0.0
+            common_c_shiki = 0.0
+            common_completed = 0
+            resolved_timeouts: list[str] = []
+            new_timeouts: list[str] = []
+            still_timed_out: list[str] = []
+
+            for name in sorted(set(b_tasks) & set(c_tasks)):
+                brow, crow = b_tasks[name], c_tasks[name]
+                b_to = bool(brow.get("timedOut"))
+                c_to = bool(crow.get("timedOut"))
+                if b_to and not c_to:
+                    resolved_timeouts.append(name)
+                elif not b_to and c_to:
+                    new_timeouts.append(name)
+                elif b_to and c_to:
+                    still_timed_out.append(name)
+                else:
+                    common_completed += 1
+                    bt = brow.get("shikiSeconds")
+                    ct = crow.get("shikiSeconds")
+                    if bt is not None and ct is not None:
+                        common_b_shiki += float(bt)
+                        common_c_shiki += float(ct)
+                    br = brow.get("ratioVsGo")
+                    cr = crow.get("ratioVsGo")
+                    if br and cr:
+                        common_b_ratios.append(float(br))
+                        common_c_ratios.append(float(cr))
+
+                bt = brow.get("shikiSeconds")
+                ct = crow.get("shikiSeconds")
+                speedup = round(bt / ct, 4) if (not b_to and not c_to and bt and ct and ct > 0) else None
                 task_deltas[name] = {
+                    "baselineTimedOut": b_to,
+                    "currentTimedOut": c_to,
                     "baselineShikiSeconds": bt,
                     "currentShikiSeconds": ct,
                     "speedup": speedup,
-                    "baselineRatioVsGo": b_in["tasks"][name].get("ratioVsGo"),
-                    "currentRatioVsGo": c_in["tasks"][name].get("ratioVsGo"),
+                    "baselineRatioVsGo": brow.get("ratioVsGo"),
+                    "currentRatioVsGo": crow.get("ratioVsGo"),
                 }
+
+            common_b_gm = geometric_mean(common_b_ratios)
+            common_c_gm = geometric_mean(common_c_ratios)
             diff["langarena"][inp] = {
-                "baselineGeomeanVsGo": b_gm,
-                "currentGeomeanVsGo": c_gm,
-                "geomeanSpeedup": round(b_gm / c_gm, 4) if b_gm and c_gm and c_gm > 0 else None,
-                "baselineTotalSeconds": b_in.get("shikiInternalSeconds"),
-                "currentTotalSeconds": c_in.get("shikiInternalSeconds"),
+                "commonCompletedTaskCount": common_completed,
+                "commonRatioTaskCount": len(common_b_ratios),
+                "baselineGeomeanVsGo": round(common_b_gm, 4) if common_b_gm is not None else None,
+                "currentGeomeanVsGo": round(common_c_gm, 4) if common_c_gm is not None else None,
+                "geomeanSpeedup": (
+                    round(common_b_gm / common_c_gm, 4)
+                    if common_b_gm and common_c_gm and common_c_gm > 0
+                    else None
+                ),
+                "commonBaselineTotalSeconds": round(common_b_shiki, 6),
+                "commonCurrentTotalSeconds": round(common_c_shiki, 6),
+                "timeoutTransitions": {
+                    "resolvedTimeouts": resolved_timeouts,
+                    "newTimeouts": new_timeouts,
+                    "stillTimedOut": still_timed_out,
+                },
                 "tasks": task_deltas,
             }
 
@@ -1988,8 +2357,15 @@ def render_markdown(report: dict) -> str:
     """Render a clean, sanitized GitHub-Flavored Markdown report."""
     report = sanitize_obj(report)
     prov = report.get("provenance", {})
+    settings = report.get("settings", {})
     suites = report.get("suites", {})
     label = report.get("label", "baseline")
+
+    dirty_str = (
+        "dirty (tracked edits)"
+        if prov.get("gitDirty") is True
+        else ("clean" if prov.get("gitDirty") is False else "unknown")
+    )
 
     lines: list[str] = [
         f"# v0.12.0 Performance Report — {label}",
@@ -2000,15 +2376,17 @@ def render_markdown(report: dict) -> str:
         "",
         "| Item | Value |",
         "| --- | --- |",
-        f"| Commit | `{prov.get('gitSha') or 'unknown'}` (`{prov.get('gitShortSha') or '—'}`) |",
+        f"| Commit | `{prov.get('gitSha') or 'unknown'}` (`{prov.get('gitShortSha') or '—'}`, working tree: {dirty_str}) |",
         f"| OS / Kernel | {prov.get('osSummary') or '—'} |",
-        f"| CPU | {prov.get('cpu') or '—'} ({prov.get('cores') or '—'} logical cores) |",
+        f"| CPU | {prov.get('cpu') or '—'} ({prov.get('cores') or '—'} logical cores, unpinned) |",
         f"| glibc | `{prov.get('glibcBanner') or prov.get('glibcVersion') or '—'}` |",
         f"| Rust | `{prov.get('rustcVersion') or '—'}` |",
         f"| Go | `{prov.get('goVersion') or '—'}` |",
         f"| C Compiler | `{prov.get('ccVersion') or '—'}` |",
         f"| CLI SHA-256 | `{(prov.get('cliSha256') or '—')[:16]}` |",
         f"| Stage 2 SHA-256 | `{(prov.get('stage2Sha256') or '—')[:16]}` |",
+        f"| Bridge SHA-256 | `{(prov.get('bridgeSha256') or '—')[:16]}` |",
+        f"| Harness SHA-256 | `{(prov.get('harnessSha256') or '—')[:16]}` |",
     ]
     if prov.get("langarenaSha"):
         lines.append(f"| LangArena Ref | `{prov['langarenaSha'][:12]}` |")
@@ -2023,25 +2401,46 @@ def render_markdown(report: dict) -> str:
     if "langarena" in suites:
         for inp, data in suites["langarena"].get("inputs", {}).items():
             gm = _fmt_num(data.get("geomeanRatioVsGo"), 2, "x")
+            gm_lb = _fmt_num(data.get("geomeanLowerBoundRatioVsGo"), 2, "x")
             tot_r = _fmt_num(data.get("totalRatioVsGo"), 2, "x")
             t_out = data.get("timedOutTasks") or []
-            t_note = f"; **timed out ({len(t_out)}): {', '.join(t_out)}**" if t_out else ""
-            lines.append(
-                f"- **LangArena (`{inp}`, {data.get('completedTaskCount', data['taskCount'])}/{data['taskCount']} completed)**: "
-                f"Shiki total `{data['shikiInternalSeconds']:.3f}s`"
-                + (
-                    f" vs Go `{data['goInternalSeconds']:.3f}s` (total `{tot_r}`, "
-                    f"**geomean vs Go: `{gm}`** across {data['geomeanTaskCount']} non-zero Go tasks; "
-                    f"{data['within3xGoCount']}/{data['geomeanTaskCount']} within 3x Go)"
-                    if data.get("goInternalSeconds") is not None
+            resumed_n = data.get("resumedTaskCount", 0)
+            resumed_note = f", {resumed_n} resumed from checkpoint" if resumed_n else ""
+            if inp == "test.js":
+                lines.append(
+                    f"- **LangArena (`test.js`, {data.get('completedTaskCount', data['taskCount'])}/{data['taskCount']} completed)**: "
+                    f"Shiki total `{data['shikiInternalSeconds']:.3f}s`"
+                    + (
+                        f" vs Go `{data['goInternalSeconds']:.3f}s` (total `{tot_r}`; "
+                        f"1 ms output quantization limits Go non-zero tasks to {data['geomeanTaskCount']}/{data['taskCount']} — "
+                        f"use `run.js` for authoritative Shiki/Go ratios)"
+                        if data.get("goInternalSeconds") is not None
+                        else ""
+                    )
+                )
+            else:
+                t_note = (
+                    f"; **timed out ({len(t_out)}): {', '.join(t_out)}** "
+                    f"(all-{data['taskCount']} lower-bound geomean using timeout floor: **`>={gm_lb}`**)"
+                    if t_out
                     else ""
                 )
-                + t_note
-            )
+                lines.append(
+                    f"- **LangArena (`{inp}`, {data.get('completedTaskCount', data['taskCount'])}/{data['taskCount']} completed{resumed_note})**: "
+                    f"matched completed total Shiki `{data['shikiInternalSeconds']:.3f}s`"
+                    + (
+                        f" vs Go `{data['goInternalSeconds']:.3f}s` (matched total `{tot_r}`, "
+                        f"**completed geomean vs Go: `{gm}`** across {data['geomeanTaskCount']} completed tasks; "
+                        f"{data['within3xGoCount']}/{data['geomeanTaskCount']} within 3x Go)"
+                        if data.get("goInternalSeconds") is not None
+                        else ""
+                    )
+                    + t_note
+                )
     if "external" in suites:
         ext = suites["external"]
         lines.append(
-            f"- **ADR 0368 External Programs ({ext['programCount']} programs)**: "
+            f"- **ADR 0368 External Programs ({ext['programCount']} programs, 1BRC=100,000 rows)**: "
             f"**geomean vs Go: `{_fmt_num(ext.get('geomeanRatioVsGo'), 2, 'x')}`**"
         )
     if "http" in suites:
@@ -2060,35 +2459,62 @@ def render_markdown(report: dict) -> str:
 
     # LangArena tables
     if "langarena" in suites:
-        lines += ["## LangArena 50 Items (Shiki Native AOT vs Go)", ""]
+        lines += [
+            "## LangArena 50 Items (Shiki Native AOT vs Go)",
+            "",
+            "> Note: On Linux, Shiki Peak RSS is measured in-image via `/proc/self/status` (`VmHWM`). "
+            "Go Peak RSS is left blank (`—`) on Linux because `wait4` inherits the parent Python process RSS floor.",
+            "",
+        ]
         for inp, data in suites["langarena"].get("inputs", {}).items():
+            t_out = data.get("timedOutTasks") or []
             lines += [
                 f"### LangArena `{inp}`",
                 "",
-                f"Warmup: {data['warmup']}, Iterations: {data['iterations']}. "
+                f"Warmup: {data['warmup']}, Iterations: {data['iterations']}, "
+                f"Completed: {data.get('completedTaskCount', data['taskCount'])}/{data['taskCount']} "
+                f"(Resumed: {data.get('resumedTaskCount', 0)}). "
                 f"Shiki Peak RSS: {_fmt_bytes(data.get('shikiPeakRssBytes'))}, "
                 f"Go Peak RSS: {_fmt_bytes(data.get('goPeakRssBytes'))}.",
                 "",
-                "| Task | Shiki (s) | Go (s) | Shiki / Go |",
-                "| --- | ---: | ---: | ---: |",
+            ]
+            if inp == "test.js":
+                lines += [
+                    "Note: `test.js` runs sub-millisecond in Go on most tasks (1 ms output resolution); "
+                    "treat per-item ratios here as coarse smoke checks and use `run.js` for Shiki/Go comparisons.",
+                    "",
+                ]
+            lines += [
+                "| Task | Shiki (s) | Go (s) | Shiki / Go | Shiki RSS |",
+                "| --- | ---: | ---: | ---: | ---: |",
             ]
             for name, row in data.get("tasks", {}).items():
                 if row.get("timedOut"):
                     shiki_cell = f"TIMEOUT (>{row.get('timeoutSeconds', '?')}s)"
-                    ratio_cell = "TIMEOUT"
+                    lb_r = row.get("lowerBoundRatioVsGo")
+                    ratio_cell = f"TIMEOUT (>={lb_r:.1f}x)" if lb_r is not None else "TIMEOUT"
                 else:
                     shiki_cell = f"{row['shikiSeconds']:.3f}"
                     ratio_cell = _fmt_num(row.get("ratioVsGo"), 2, "x")
                 lines.append(
                     f"| {name} | {shiki_cell} | "
                     f"{_fmt_num(row.get('goSeconds'), 3)} | "
-                    f"{ratio_cell} |"
+                    f"{ratio_cell} | {_fmt_bytes(row.get('shikiPeakRssBytes'))} |"
                 )
+            gm_cell = f"**geomean {_fmt_num(data.get('geomeanRatioVsGo'), 2, 'x')}**"
+            if t_out and data.get("geomeanLowerBoundRatioVsGo") is not None:
+                gm_cell += f" (all-{data['taskCount']} >= {data['geomeanLowerBoundRatioVsGo']:.2f}x)"
             lines.append(
-                f"| **Total / Geomean** | **{data['shikiInternalSeconds']:.3f}** | "
+                f"| **Matched Completed Total / Geomean ({data.get('completedTaskCount', data['taskCount'])}/{data['taskCount']})** | "
+                f"**{data['shikiInternalSeconds']:.3f}** | "
                 f"**{_fmt_num(data.get('goInternalSeconds'), 3)}** | "
-                f"**geomean {_fmt_num(data.get('geomeanRatioVsGo'), 2, 'x')}** |"
+                f"{gm_cell} | **{_fmt_bytes(data.get('shikiPeakRssBytes'))}** |"
             )
+            if t_out and data.get("goAllTasksSeconds") is not None:
+                lines.append(
+                    f"| *Go All-Tasks Total (incl. {len(t_out)} timed-out Shiki task(s))* | — | "
+                    f"*{data['goAllTasksSeconds']:.3f}* | *timed out: {', '.join(t_out)}* | — |"
+                )
             lines.append("")
 
     # External ADR 0368 programs
@@ -2096,6 +2522,9 @@ def render_markdown(report: dict) -> str:
         ext = suites["external"]
         lines += [
             "## ADR 0368 External Programs (`benchmarks-shiki`)",
+            "",
+            "Notes: `1brc/onebrc` runs on the pinned `benchmarks-shiki` `5c9e6c6` dataset (100,000 rows). "
+            "Go RSS is omitted (`—`) on Linux because `wait4` reflects the parent Python process floor.",
             "",
             "| Program | Shiki (ms) | Go (ms) | Shiki / Go | Extra | Shiki RSS | Go RSS |",
             "| --- | ---: | ---: | ---: | --- | ---: | ---: |",
@@ -2154,7 +2583,11 @@ def render_markdown(report: dict) -> str:
             "",
             f"Load generator: `{http_s['generator']}`, {http_s['connections']} connections, "
             f"`serve_concurrent` limit={http_s['concurrentLimit']}, "
-            f"{http_s['warmupSeconds']}s warmup + {http_s['durationSeconds']}s load x {http_s['rounds']} rounds.",
+            f"{http_s['warmupSeconds']}s warmup + {http_s['durationSeconds']}s load x {http_s['rounds']} rounds. "
+            f"Go reference: `{http_s.get('goReference') or 'none'}`. "
+            "Note: all servers run on unpinned logical cores on loopback; on `/db` and `/fortunes`, "
+            "the Go reference uses `database/sql` prepared statements over a connection pool (`modernc.org/sqlite`), "
+            "whereas Shiki executes policy-backed `Sql.transaction` calls.",
             "",
             "| Endpoint | Server | req/s median (min-max) | p50 (ms) | p99 (ms) | Ratios |",
             "| --- | --- | ---: | ---: | ---: | --- |",
@@ -2183,16 +2616,22 @@ def render_markdown(report: dict) -> str:
             lines += [
                 "### HTTP Per-Request Runtime Attribution (200 mixed `/plaintext` + `/json` requests)",
                 "",
-                "| Server | Allocs/req | RC ops/req | Frames/req | Zero-init B/req | CoW B/req | Primary |",
-                "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+                "| Server | Allocs/req | RC ops/req | Frames/req | Frame-init B/req | Heap zero-init B/req | Copy (CoW) B/req | Primary |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
             ]
             for sname, arow in http_s["attribution"].items():
                 pr = arow.get("perRequest", {})
                 prim = ", ".join((arow.get("attribution") or {}).get("primary", []))
+                copy_cow = (
+                    f"{_fmt_num(pr.get('copyBytesPerReq'), 1)} ({_fmt_num(pr.get('cowBytesPerReq'), 1)} CoW)"
+                    if pr
+                    else "—"
+                )
                 lines.append(
                     f"| `{sname}` | {_fmt_num(pr.get('allocsPerReq'), 1)} | "
                     f"{_fmt_num(pr.get('rcOpsPerReq'), 1)} | {_fmt_num(pr.get('framesPerReq'), 1)} | "
-                    f"{_fmt_num(pr.get('zeroInitBytesPerReq'), 1)} | {_fmt_num(pr.get('cowBytesPerReq'), 1)} | "
+                    f"{_fmt_num(pr.get('frameInitBytesPerReq'), 1)} | "
+                    f"{_fmt_num(pr.get('heapZeroInitBytesPerReq'), 1)} | {copy_cow} | "
                     f"`{prim or '—'}` |"
                 )
             lines.append("")
@@ -2204,16 +2643,21 @@ def render_markdown(report: dict) -> str:
         lines += [
             "## Top-10 Slowest Workloads vs Go & Bottleneck Attribution",
             "",
+            "Counter semantics match `crates/shiki-rt/c/memory.c`: `Frame init` (`frame_init_bytes`) is frame slot `memset`, "
+            "`Heap zero-init` (`zero_init_bytes`) is successful `calloc` zeroing, and `Copy (CoW)` shows total `copy_bytes` "
+            "with its `cow_bytes` subset in parentheses (never summed).",
+            "",
         ]
         if attr_inputs:
             lines += [
-                f"LangArena per-task `SHIKI_NATIVE_COUNTS=full` counters measured on: `{', '.join(attr_inputs)}` "
+                f"Ranking is ordered by full-scale Shiki/Go ratio (`run.js` / `external`). "
+                f"Per-task `SHIKI_NATIVE_COUNTS=full` counters and `Attr Time` below come from: `{', '.join(attr_inputs)}` "
                 "(pass `--attribute-input run.js` for full-scale Baseline B attribution).",
                 "",
             ]
         lines += [
-            "| # | Suite | Workload | Shiki (ms) | Go (ms) | Shiki / Go | Allocs | RC ops | Frames (Frameless %) | Zero-init | CoW + Copy | Primary Bottlenecks |",
-            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+            "| # | Suite | Workload | Ranked Shiki (ms) | Go (ms) | Shiki / Go | Attr Input (ms) | Allocs | RC ops | Frames (Frameless %) | Frame init | Heap zero-init | Copy (CoW subset) | Primary Bottlenecks |",
+            "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
         ]
         for idx, item in enumerate(top10, 1):
             counts = item.get("counts") or {}
@@ -2232,13 +2676,25 @@ def render_markdown(report: dict) -> str:
             else:
                 shiki_cell = _fmt_num(item.get("shikiMs"), 1)
                 ratio_cell = _fmt_num(item.get("ratioVsGo"), 2, "x")
+            attr_in = item.get("attributionInput")
+            attr_ms = item.get("attributionElapsedMs")
+            attr_cell = (
+                f"`{attr_in}` ({_fmt_num(attr_ms, 1)})"
+                if attr_in and attr_ms is not None
+                else (f"`{attr_in}`" if attr_in else "—")
+            )
+            copy_cell = (
+                f"{_fmt_bytes(der.get('copy_bytes'))} ({_fmt_bytes(der.get('cow_bytes'))})"
+                if "copy_bytes" in der
+                else "—"
+            )
             lines.append(
                 f"| {idx} | `{item['suite']}` | {item['workload']} | "
                 f"{shiki_cell} | {_fmt_num(item.get('goMs'), 1)} | "
-                f"{ratio_cell} | "
+                f"{ratio_cell} | {attr_cell} | "
                 f"{_fmt_num(raw.get('alloc_count'), 0)} | {_fmt_num(der.get('rc_ops'), 0)} | "
-                f"{frames_str} | {_fmt_bytes(der.get('total_zero_bytes'))} | "
-                f"{_fmt_bytes(der.get('total_copy_bytes'))} | `{prim}` |"
+                f"{frames_str} | {_fmt_bytes(der.get('frame_init_bytes'))} | "
+                f"{_fmt_bytes(der.get('heap_zero_init_bytes'))} | {copy_cell} | `{prim}` |"
             )
         lines.append("")
 
@@ -2249,12 +2705,26 @@ def render_markdown(report: dict) -> str:
             f"## Comparison vs `{comp.get('baselineLabel')}` (`{comp.get('baselineGitSha') or '—'}`)",
             "",
         ]
+        if comp.get("comparabilityIssues"):
+            lines.append("> **Warning**: `--allow-incomparable` was used despite mismatches:")
+            for issue in comp["comparabilityIssues"]:
+                lines.append(f"> - {issue}")
+            lines.append("")
         for inp, ldiff in comp.get("langarena", {}).items():
+            tr = ldiff.get("timeoutTransitions") or {}
+            t_bits = []
+            if tr.get("resolvedTimeouts"):
+                t_bits.append(f"resolved timeouts: {', '.join(tr['resolvedTimeouts'])}")
+            if tr.get("newTimeouts"):
+                t_bits.append(f"NEW timeouts: {', '.join(tr['newTimeouts'])}")
+            if tr.get("stillTimedOut"):
+                t_bits.append(f"still timed out: {', '.join(tr['stillTimedOut'])}")
+            t_suffix = f" ({'; '.join(t_bits)})" if t_bits else ""
             lines.append(
-                f"- **LangArena `{inp}` geomean vs Go**: "
+                f"- **LangArena `{inp}` common-completed geomean vs Go ({ldiff.get('commonCompletedTaskCount', 0)} common tasks)**: "
                 f"`{_fmt_num(ldiff.get('baselineGeomeanVsGo'), 2, 'x')}` -> "
                 f"`{_fmt_num(ldiff.get('currentGeomeanVsGo'), 2, 'x')}` "
-                f"(speedup `{_fmt_num(ldiff.get('geomeanSpeedup'), 2, 'x')}`)"
+                f"(speedup `{_fmt_num(ldiff.get('geomeanSpeedup'), 2, 'x')}`){t_suffix}"
             )
         ext_d = comp.get("external") or {}
         if ext_d.get("programs"):
@@ -2267,22 +2737,65 @@ def render_markdown(report: dict) -> str:
         lines.append("")
 
     # Reproduce & Baseline B instructions
+    suites_str = ",".join(settings.get("suites") or ["langarena", "external", "collections", "native", "http"])
+    timeout_val = settings.get("timeout", 300)
+    cot_flag = " --continue-on-timeout" if settings.get("continueOnTimeout", True) else ""
+    attr_in_flag = (
+        f" --attribute-input {settings['attributeInput']}"
+        if settings.get("attributeInput")
+        else ""
+    )
+    env_exports = [
+        f"export {k}={v}"
+        for k, v in (prov.get("env") or {}).items()
+        if v is not None
+    ]
+    if not any(e.startswith("export SHIKI_DATA_THREADS=") for e in env_exports):
+        env_exports.append("export SHIKI_DATA_THREADS=2")
+
     lines += [
-        "## Reproducing & Running Baseline B",
-        "",
-        "After landing Track 0 PRs (`#787`, `#789`, `#767`), re-run under identical machine/glibc/Go conditions and diff against Baseline A:",
+        f"## Reproducing `{label}`",
         "",
         "```sh",
         "export SHIKI_STAGE2_BIN=/path/to/standalone/stage2",
-        "export SHIKI_DATA_THREADS=2",
+        "export LD_LIBRARY_PATH=/path/to/standalone",
+        *env_exports,
+        "python3 -B scripts/bench_v012.py \\",
+        f"  --label {label} \\",
+        "  --cli target/release/shiki \\",
+        "  --stage2 \"$SHIKI_STAGE2_BIN\" \\",
+        "  --langarena /path/to/LangArena \\",
+        f"  --langarena-input {settings.get('langarenaInput', 'both')} \\",
+        "  --external /path/to/benchmarks-shiki \\",
+        f"  --suites {suites_str} \\",
+        f"  --warmup {settings.get('warmup', 1)} --iterations {settings.get('iterations', 3)} --langarena-run-iterations {settings.get('langarenaRunIterations', 1)} \\",
+        f"  --http-connections {settings.get('httpConnections', 32)} --http-limit {settings.get('httpLimit', 16)} --http-warmup {settings.get('httpWarmupSeconds', 1.0)} --http-duration {settings.get('httpDurationSeconds', 2.0)} --http-rounds {settings.get('httpRounds', 3)} \\",
+        f"  --attribute --attribute-top {settings.get('attributeTop', 10)}{attr_in_flag} \\",
+        f"  --timeout {timeout_val}{cot_flag} \\",
+        f"  --json benchmarks/v012/{label}.json \\",
+        f"  --markdown benchmarks/v012/{label}.md",
+        "```",
+        "",
+        "## Running Baseline B (After `#787`, `#789`, `#767`)",
+        "",
+        "After landing Track 0 PRs (`#787`, `#789`, `#767`), re-run under identical machine/glibc/Go/env conditions and diff against Baseline A (pass `--attribute-input run.js` for full-scale Top-10 deep attribution):",
+        "",
+        "```sh",
+        "export SHIKI_STAGE2_BIN=/path/to/standalone/stage2",
+        "export LD_LIBRARY_PATH=/path/to/standalone",
+        *env_exports,
         "python3 -B scripts/bench_v012.py \\",
         "  --label baseline-b \\",
         "  --cli target/release/shiki \\",
+        "  --stage2 \"$SHIKI_STAGE2_BIN\" \\",
         "  --langarena /path/to/LangArena \\",
         "  --langarena-input both \\",
         "  --external /path/to/benchmarks-shiki \\",
         "  --suites langarena,external,collections,native,http \\",
-        "  --attribute --attribute-top 10 \\",
+        f"  --warmup {settings.get('warmup', 1)} --iterations {settings.get('iterations', 3)} --langarena-run-iterations {settings.get('langarenaRunIterations', 1)} \\",
+        f"  --http-connections {settings.get('httpConnections', 32)} --http-limit {settings.get('httpLimit', 16)} --http-warmup {settings.get('httpWarmupSeconds', 1.0)} --http-duration {settings.get('httpDurationSeconds', 2.0)} --http-rounds {settings.get('httpRounds', 3)} \\",
+        "  --attribute --attribute-top 10 --attribute-input run.js \\",
+        f"  --timeout {timeout_val} --continue-on-timeout \\",
         "  --compare benchmarks/v012/baseline-a.json \\",
         "  --json benchmarks/v012/baseline-b.json \\",
         "  --markdown benchmarks/v012/baseline-b.md",
@@ -2303,8 +2816,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--stage2", type=Path, help="standalone stage2 binary (sets SHIKI_STAGE2_BIN)")
     parser.add_argument(
         "--suites",
-        default="langarena,collections,native,http",
-        help="comma-separated subset of: langarena,external,collections,native,http",
+        default=None,
+        help="comma-separated subset of: langarena,external,collections,native,http "
+        "(default: langarena,collections,native,http plus external when --external is set)",
     )
     parser.add_argument("--langarena", type=Path, help="pinned kostya/LangArena checkout (d16f6f6)")
     parser.add_argument(
@@ -2355,6 +2869,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--allow-unpinned", action="store_true", help="skip pinned SHA checks on external repos")
     parser.add_argument(
+        "--allow-incomparable",
+        action="store_true",
+        help="allow --compare even when machine, toolchain, env, or suite settings differ",
+    )
+    parser.add_argument(
+        "--allow-http-go-fallback",
+        action="store_true",
+        help="allow falling back to benchmarks/v012/http/go_server.go if external Go TechEmpower build fails",
+    )
+    parser.add_argument(
         "--continue-on-timeout",
         action="store_true",
         help="record timed-out LangArena run.js tasks as TIMEOUT and continue remaining tasks",
@@ -2387,9 +2911,12 @@ def main(argv: list[str] | None = None) -> int:
         extra_env["SHIKI_STAGE2_BIN"] = str(stage2_env)
         os.environ["SHIKI_STAGE2_BIN"] = str(stage2_env)
 
-    selected = [s.strip() for s in args.suites.split(",") if s.strip()]
-    if args.external and "external" not in selected:
-        selected.append("external")
+    if args.suites is None:
+        selected = ["langarena", "collections", "native", "http"]
+        if args.external:
+            selected.insert(1, "external")
+    else:
+        selected = [s.strip() for s in args.suites.split(",") if s.strip()]
     valid_suites = {"langarena", "external", "collections", "native", "http"}
     unknown = set(selected) - valid_suites
     if unknown:
@@ -2415,14 +2942,6 @@ def main(argv: list[str] | None = None) -> int:
         work = Path(tmp)
         if "langarena" in selected:
             print("[bench_v012] Running LangArena...", file=sys.stderr, flush=True)
-            ckpt_key = {
-                "gitSha": provenance.get("gitSha"),
-                "cliSha256": provenance.get("cliSha256"),
-                "stage2Sha256": provenance.get("stage2Sha256"),
-                "langarenaSha": provenance.get("langarenaSha"),
-                "runIterations": args.langarena_run_iterations,
-                "timeout": args.timeout,
-            }
             suites_report["langarena"] = measure_langarena(
                 cli,
                 work,
@@ -2439,7 +2958,7 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=args.timeout,
                 continue_on_timeout=args.continue_on_timeout,
                 checkpoint_path=args.checkpoint.resolve() if args.checkpoint else None,
-                checkpoint_key=ckpt_key,
+                provenance=provenance,
                 allow_unpinned=args.allow_unpinned,
                 extra_env=extra_env or None,
             )
@@ -2495,6 +3014,7 @@ def main(argv: list[str] | None = None) -> int:
                 duration_s=args.http_duration,
                 rounds=args.http_rounds,
                 attribute=args.attribute,
+                allow_go_fallback=args.allow_http_go_fallback,
                 timeout=args.timeout,
                 extra_env=extra_env or None,
             )
@@ -2511,13 +3031,20 @@ def main(argv: list[str] | None = None) -> int:
             "langarenaRunIterations": args.langarena_run_iterations,
             "attribute": args.attribute,
             "attributeTop": args.attribute_top,
+            "attributeInput": args.attribute_input,
             "perfStat": args.perf_stat,
+            "timeout": args.timeout,
+            "continueOnTimeout": args.continue_on_timeout,
+            "checkpointUsed": args.checkpoint is not None,
+            "allowIncomparable": args.allow_incomparable,
+            "allowHttpGoFallback": args.allow_http_go_fallback,
             "httpConnections": args.http_connections,
             "httpLimit": args.http_limit,
             "httpWarmupSeconds": args.http_warmup,
             "httpDurationSeconds": args.http_duration,
             "httpRounds": args.http_rounds,
             "httpEndpoints": endpoints,
+            "env": provenance.get("env"),
         },
         "suites": suites_report,
     }
@@ -2525,7 +3052,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.compare:
         baseline = json.loads(args.compare.read_text(encoding="utf-8"))
-        report["comparison"] = compare_reports(baseline, report)
+        issues = check_comparability(baseline, report)
+        if issues and not args.allow_incomparable:
+            raise SystemExit(
+                "incomparable baseline report (pass --allow-incomparable to override):\n  - "
+                + "\n  - ".join(issues)
+            )
+        report["comparison"] = compare_reports(baseline, report, comparability_issues=issues)
 
     report = sanitize_obj(report)
     md_text = render_markdown(report)
