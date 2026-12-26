@@ -116,7 +116,7 @@ fn growth() {
 #[test]
 fn bulk_copies_and_character_offsets() {
     if available() {
-        let out = parity(&fixtures().join("bulk.shiki"), &["", "array-growth"]);
+        let out = parity(&fixtures().join("bulk.shiki"), &["", "array-growth", "all"]);
         assert!(out.status.success(), "{out:?}");
     }
 }

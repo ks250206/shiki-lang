@@ -400,6 +400,51 @@ pub async fn handle(req: http.Request) -> Result[http.Response, String] effects 
 }
 
 #[test]
+fn tcp_exchange_sends_only_string_payload() {
+    for g in guests() {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = tcp.local_addr().unwrap();
+        g.file(
+            "grants.json",
+            &serde_json::json!({"network": [remote]}).to_string(),
+        );
+        // A reachable substring enables the private ASCII prefix in optimized
+        // guests. The second payload is computed from the peer's response.
+        g.source(&format!(
+            r#"async fn main() -> Result[Unit, String] effects {{ Async, Network }} {{
+  let reply = await Tcp.exchange("{remote}", "ping")?
+  let text = reply.substring(1, 5).unwrap() + "雪"
+  let _ = await Tcp.exchange("{remote}", text)?
+  let _ = await Tcp.exchange("{remote}", "")?
+  Ok(())
+}}"#
+        ));
+        g.component(true, false);
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for connection in tcp.incoming().take(3) {
+                let mut stream = connection.unwrap();
+                stream.set_read_timeout(Some(LIMIT)).unwrap();
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).unwrap();
+                requests.push(bytes);
+                stream.write_all(b"!pong").unwrap();
+            }
+            requests
+        });
+        success(
+            g.standalone(&["-W", "timeout=10000ms", "-S", "inherit-network"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            [b"ping".as_slice(), "pong雪".as_bytes(), b""]
+        );
+    }
+}
+
+#[test]
 fn numeric_tcp_filtered_dns_and_scoped_udp() {
     for g in guests() {
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();

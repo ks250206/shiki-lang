@@ -5104,7 +5104,9 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   }
   let runtime_count = if hosted { HOSTED_OPEN + 1 } else if library { PRINT + 1 } else if wasi { DECIMAL + 1 } else { 0 }
   let fn_base = symbols.len() + runtime_count
-  let trailer = if tune != wasm_opt.raw() && p.functions.iter().any(fn(f: ir.Function) { f.signature.item.name == "<prelude>::char_offset" }) { 4 } else { 0 }
+  // Component lifting and lowering use the physical array length as the
+  // UTF-8 byte count, even if library tuning changes (ADR 0427).
+  let trailer = if !library && tune != wasm_opt.raw() && p.functions.iter().any(fn(f: ir.Function) { f.signature.item.name == "<prelude>::char_offset" }) { 4 } else { 0 }
   let mut x = Extra { tune, trailer, library, wasi, hosted, imports: symbols, runtime: if library || wasi { symbols.len() } else { 0 }, diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
   // Host types: frame, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
@@ -7227,6 +7229,9 @@ fn network_task(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int],
   let cache = "network:start:" + name
   if b.x.named.get(cache).is_none() {
     let out = args.len()
+    // Zero for operations without an outgoing stream. Preserve the exact
+    // byte count across the adapter call, which can reuse the argument slots.
+    let length = out + 1
     let mut code = flat([
       run("current"), read(wasm_tasks.task(h), wasm_tasks.OPERATION), wasm_tasks.IS_NULL, I32_EQZ, IF, RETURN, END,
       i32c(wasm_io.DATA), call(runtime_index(b.x, 9)), assign_word(12, 0), assign_word(16, wasm_io.DATA),
@@ -7237,19 +7242,17 @@ fn network_task(start: Body, h: wasm_tasks.Host, name: String, args: Array[Int],
       if streamed && i + 1 == args.len() {
         let (next, pack) = network_bytes(b, local_ty(b, arg))
         b = next
-        code = code.concat(flat([raw_get(i), pack, lset(out), i32c(slot), raw_get(out), if local_ty(b, arg) == ir.Ty.String { text_len(b.x) } else { ARRAY_LEN }, [0x36, 2, 4]]))
+        code = code.concat(flat([raw_get(i), pack, lset(out), i32c(slot), raw_get(out), if local_ty(b, arg) == ir.Ty.String { text_len(b.x) } else { ARRAY_LEN }, ltee(length), [0x36, 2, 4]]))
       } else {
         let (next, codec) = network_codec(b, local_ty(b, arg), false, span)?
         b = next
         code = code.concat(flat([i32c(slot), raw_get(i), call(codec)]))
       }
     }
-    code = code.concat(flat([
-      assign_word(16, 128), raw_get(out), AS_NON_NULL, word(12), IF_I32, i32c(0), ELSE,
-      i32c(wasm_io.ARGUMENTS), i32c(wasm_io.RECORD), syscall(b.x, "shiki_" + name), END, assign_word(12, 0), run("io_attach"), END,
-    ]))
+    let status = flat([word(12), IF_I32, i32c(0), ELSE, i32c(wasm_io.ARGUMENTS), i32c(wasm_io.RECORD), syscall(b.x, "shiki_" + name), END, assign_word(12, 0)])
+    code = code.concat(flat([assign_word(16, 128), wasm_io.begin(h, raw_get(out).concat(AS_NON_NULL), raw_get(length), status), END]))
     let (x, sig) = add_type(b.x, func_type(params, []))
-    let (next, id) = add_helper(x, sig, [(1, Val.Ref(true, string))], code)
+    let (next, id) = add_helper(x, sig, [(1, Val.Ref(true, string)), (1, Val.I32)], code)
     b = Body { x: Extra { named: next.named.insert(cache, id), ..next }, ..b }
   }
   let begin = call(b.x.named.get(cache).unwrap())

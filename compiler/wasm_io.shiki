@@ -30,14 +30,17 @@ import wasm_tasks.{Host, Io, Function, define, field, set, global, assign, nil, 
 // The fields of an operation.
 const WORDS: Int = 0
 const OUT: Int = 1
+// Logical payload bytes. OUT may be a String with a private trailer, raw
+// octets, or an empty buffer for an operation without a stream.
+const PAYLOAD: Int = 2
 // How many bytes of `OUT` the host has taken.
-const SENT: Int = 2
-const IN: Int = 3
-const LENGTH: Int = 4
-const CODE: Int = 5
-const TASK: Int = 6
-const NEXT: Int = 7
-const LISTED: Int = 8
+const SENT: Int = 3
+const IN: Int = 4
+const LENGTH: Int = 5
+const CODE: Int = 6
+const TASK: Int = 7
+const NEXT: Int = 8
+const LISTED: Int = 9
 
 // What a start or a step returns, and `CODE`. The first two are outcomes.
 pub const DENIED: Int = 1
@@ -81,9 +84,8 @@ fn ask(f: Int) -> Array[Int] { flat([i32c(RECORD), i32c(0), call(f)]) }
 fn token(h: Host, o: Array[Int]) -> Array[Int] { flat([part(h, o, WORDS), i32c(0), array_get(wasm_tasks.words(h))]) }
 fn step_by(k: Int) -> Array[Int] { flat([plus(raw_get(k), 1), lset(k)]) }
 
-// begin(out, code): the operation that the adapter has just started, whose
-// words are in place. `out` holds the bytes to send.
-pub fn begin(h: Host, out: Array[Int], code: Array[Int]) -> Array[Int] { run(h, "io_attach", [out, code]) }
+// Keep the operation whose words the adapter has just put in place.
+pub fn begin(h: Host, out: Array[Int], length: Array[Int], code: Array[Int]) -> Array[Int] { run(h, "io_attach", [out, length, code]) }
 
 pub fn functions(h: Host, io: Io) -> Array[Function] {
   let a = raw_get(0)
@@ -117,7 +119,7 @@ pub fn functions(h: Host, io: Io) -> Array[Function] {
   ]))
 
   // io_step(op) -> code: one exchange with the adapter.
-  let rest = flat([part(h, a, OUT), ARRAY_LEN, part(h, a, SENT), I32_SUB])
+  let rest = flat([part(h, a, PAYLOAD), part(h, a, SENT), I32_SUB])
   let mut save: Array[Int] = []
   for k in 0..<COUNT { save = save.concat(flat([part(h, a, WORDS), i32c(k), word(RECORD + k * 4), array_set(wasm_tasks.words(h))])) }
   let grown = raw_get(4)
@@ -144,16 +146,17 @@ pub fn functions(h: Host, io: Io) -> Array[Function] {
     c,
   ]))
 
-  // io_attach(out, code): give the started operation to the current task. The
+  // io_attach(out, length, code): give the operation to the current task. The
   // clock of the host starts to count with the first one in flight.
-  out = out.push(define([Val.Ref(false, h.string), i], [], [(1, op), (1, i)], [
-    i32c(COUNT), array_new_default(wasm_tasks.words(h)), a, i32c(0), i32c(0), array_new_default(h.string), i32c(0), b,
-    me, nil(wasm_tasks.operation(h)), i32c(0), struct_new(wasm_tasks.operation(h)), lset(2),
-    while_(flat([d, i32c(COUNT), I32_LT_U]), flat([
-      part(h, c, WORDS), d, d, SHL2, i32c(RECORD), I32_ADD, LOAD, array_set(wasm_tasks.words(h)), step_by(3),
+  let index = raw_get(4)
+  out = out.push(define([Val.Ref(false, h.string), i, i], [], [(1, op), (1, i)], [
+    i32c(COUNT), array_new_default(wasm_tasks.words(h)), a, b, i32c(0), i32c(0), array_new_default(h.string), i32c(0), c,
+    me, nil(wasm_tasks.operation(h)), i32c(0), struct_new(wasm_tasks.operation(h)), lset(3),
+    while_(flat([index, i32c(COUNT), I32_LT_U]), flat([
+      part(h, d, WORDS), index, index, SHL2, i32c(RECORD), I32_ADD, LOAD, array_set(wasm_tasks.words(h)), step_by(4),
     ])),
     when(zero(flying), flat([assign(h, wasm_tasks.STARTED_AT, global(h, wasm_tasks.NOW)), assign(h, wasm_tasks.STARTED_REAL, call(io.now))])),
-    assign(h, wasm_tasks.INFLIGHT, plus(flying, 1)), set(h, me, wasm_tasks.OPERATION, c),
+    assign(h, wasm_tasks.INFLIGHT, plus(flying, 1)), set(h, me, wasm_tasks.OPERATION, d),
   ]))
 
   // io_poll() -> status: continue the operation of the current task. -2 says
