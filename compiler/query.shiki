@@ -3,7 +3,7 @@ module query
 // Versioned Stage 2 query API (ADR 0390, #732):
 //   - `module-info` (schemaVersion 1): non-executing static extraction of
 //     public symbols and declared effects for `Bundle::effects` and tooling.
-//   - `analysis` (schemaVersion 1): structured diagnostics (with `related`
+//   - `analysis` (schemaVersion 1, optional `lookup` projection, ADR 0421): structured diagnostics (with `related`
 //     spans and `suggestedFixes`), symbols, types, and references mapped back
 //     to original-source UTF-8 byte ranges with `documentVersion` and
 //     `graphGeneration`.
@@ -2230,6 +2230,9 @@ fn braced_with(orig_src: lexer.Source, tokens: Array[lexer.Token], name_start: I
     }
     if tok.kind == lexer.Kind.Symbol {
       let w = lexer.text(orig_src, tok)
+      if w == "}" && depth == 0 {
+        return lexer.excerpt(orig_src, name_start, tok.start).trim_end()
+      }
       if w == "{" || w == "(" || w == "[" {
         depth += 1
       } else if w == "}" || w == ")" || w == "]" {
@@ -2341,6 +2344,192 @@ fn extract_theorems_json(proofs: Array[ast.Theorem]) -> Array[String] {
     out = out.push("{\"name\":" + quote(th.name.text) + ",\"file\":0,\"axioms\":" + list(ax_list.iter().map(quote).collect()) + ",\"status\":" + quote(status) + "}")
   }
   out
+}
+
+// ADR 0421. An opt-in projection of a successful analysis. Identity comes
+// from the resolver, never from a suffix match against source text.
+fn show_generics(params: Array[ast.TypeParam], extra: Array[ast.WhereBound], supers: Array[ast.TypeExpr], nats: Array[ast.NatBound]) -> String {
+  let mut generics: Array[String] = []
+  let mut bounds: Array[String] = []
+  for g in params {
+    generics = generics.push(quote((if g.constant { "const " } else { "" }) + g.name.text))
+    for t in g.bounds { bounds = bounds.push(quote(g.name.text + ": " + ast.type_source(t))) }
+    for eq in g.equations { bounds = bounds.push(quote(g.name.text + "." + eq.item.text + " = " + ast.type_source(eq.ty))) }
+  }
+  for b in extra {
+    if !b.inherited { bounds = bounds.push(quote(b.param.text + ": " + ast.type_source(b.bound))) }
+  }
+  for n in nats { bounds = bounds.push(quote(ast.type_source(n.left) + " " + n.op.text + " " + ast.type_source(n.right))) }
+  for t in supers { bounds = bounds.push(quote("Self: " + ast.type_source(t))) }
+  ",\"typeParameters\":" + list(generics) + ",\"bounds\":" + list(bounds)
+}
+
+fn show_parameter(name: String, ty: String) -> String { "{\"name\":" + quote(name) + ",\"type\":" + quote(ty) + "}" }
+
+fn show_prototype(s: ast.Prototype) -> String {
+  let mut params: Array[String] = []
+  for p in s.params {
+    let ty = match p.annotation { Some(t) => ast.type_source(t), None => if p.name.text == "self" { "Self" } else { "_" } }
+    params = params.push(show_parameter(p.name.text, ty))
+  }
+  let result = match s.result { Some(t) => ast.type_source(t), None => "Unit" }
+  let tail = match s.effect_row.tail { Some(t) => quote(t.text), None => "null" }
+  show_generics(s.generics, s.bounds, [], s.nats) + ",\"parameters\":" + list(params) + ",\"returnType\":" + quote(result) + ",\"effects\":" + list(ast.label_texts(s.effect_row).iter().map(quote).collect()) + ",\"effectRow\":" + tail
+}
+
+fn show_header(md: Module, loc: Loc, name: String, kind: String, vis: Visibility) -> String {
+  "{\"module\":" + quote(md.path) + ",\"name\":" + quote(name) + ",\"kind\":" + quote(kind) + ",\"visibility\":" + quote(visibility_name(vis)) + ",\"span\":" + loc_json(loc.file, loc.start, loc.end)
+}
+
+fn show_text(sig: String, doc: String) -> String { ",\"signature\":" + quote(sig) + ",\"documentation\":" + quote(doc) }
+
+fn contracts(src: lexer.Source, md: Module, mapper: SpanMapper, f: Function) -> String {
+  let mut reqs: Array[String] = []
+  for id in f.preconditions {
+    if let Some(t) = slice_expr_orig(src, md.program.arena, md.file, mapper, id) { reqs = reqs.push(quote(t)) }
+  }
+  let mut enss: Array[String] = []
+  for id in f.postconditions {
+    if let Some(t) = slice_expr_orig(src, md.program.arena, md.file, mapper, id) { enss = enss.push(quote(t)) }
+  }
+  ",\"requires\":" + list(reqs) + ",\"ensures\":" + list(enss)
+}
+
+fn function_header(f: Function, body_hdr: String) -> String {
+  let is_ghost = f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" })
+  (if f.no_alloc { "@no_alloc " } else { "" }) + (if is_public(f.visibility) { "pub " } else { "" }) + (if f.is_lemma { "lemma " } else if is_ghost { "ghost " } else { "" }) + (if f.signature.asynchronous { "async " } else { "" }) + "fn " + body_hdr
+}
+
+fn show_visibility(g: resolve.Globals, m: Int, name: String) -> Visibility {
+  let (home, raw) = resolve.origin(g, m, name)
+  g.modules[home].types.get(raw).unwrap_or(Visibility.Public)
+}
+
+fn narrower(a: Visibility, b: Visibility) -> Visibility {
+  if a == Visibility.Private || b == Visibility.Private { Visibility.Private } else if a == Visibility.Package || b == Visibility.Package { Visibility.Package } else { Visibility.Public }
+}
+
+fn show_index(sources: Array[(String, String)], g: resolve.Globals, mapper: SpanMapper, wanted: String) -> String {
+  let mut items: Array[String] = []
+  let mut impls: Array[String] = []
+  let mut exports: Array[String] = []
+  for (m, md) in g.modules.iter().enumerate() {
+    let file = map_file(mapper, md.file)
+    if file < 0 || file >= sources.len() { continue }
+    let p = md.program
+    for (name, home) in md.reexports.iter() {
+      exports = exports.push(list([quote(md.path + "." + name), quote(home + "." + name)]))
+    }
+    let lexed = lexer.lex(sources[file].1)
+    let src = lexed.source
+    let lines = line_ranges_of(src)
+    for s in p.structs {
+      if s.name.text != wanted || s.name.span.start >= SYNTHETIC { continue }
+      let at = match map_loc(mapper, resolve.at(md.file, s.name.span)) { Some(l) => l, None => continue }
+      let nt = is_newtype_struct(s)
+      let sig = if !nt && s.fields.iter().any(fn(f: ast.Field) { !is_public(f.visibility) }) {
+        public_fields_with(src, lexed.tokens, at.start, at.end, s.fields, md.file, mapper)
+      } else { declaration_with(src, lexed.tokens, at.start, at.end) }
+      items = items.push(show_header(md, at, wanted, if nt { "newtype" } else { "struct" }, s.visibility) + show_text(sig, doc_comment_with(src, lines, at.start)) + show_generics(s.generics, [], [], []) + "}")
+    }
+    for e in p.enums {
+      if e.name.text != wanted || e.name.span.start >= SYNTHETIC { continue }
+      let at = match map_loc(mapper, resolve.at(md.file, e.name.span)) { Some(l) => l, None => continue }
+      items = items.push(show_header(md, at, wanted, "enum", e.visibility) + show_text(declaration_with(src, lexed.tokens, at.start, at.end), doc_comment_with(src, lines, at.start)) + show_generics(e.generics, [], [], []) + "}")
+    }
+    for a in p.aliases {
+      if a.name.text != wanted || a.name.span.start >= SYNTHETIC { continue }
+      let at = match map_loc(mapper, resolve.at(md.file, a.name.span)) { Some(l) => l, None => continue }
+      items = items.push(show_header(md, at, wanted, "type", a.visibility) + show_text(declaration_with(src, lexed.tokens, at.start, at.end), doc_comment_with(src, lines, at.start)) + show_generics(a.generics, [], [], []) + "}")
+    }
+    let mut seen: Set[String] = Set.new()
+    for tr in p.templates.concat(p.traits) {
+      if tr.name.text.starts_with("ShikiObjectInstance") || seen.contains(tr.name.text) || tr.name.span.start >= SYNTHETIC { continue }
+      seen = seen.insert(tr.name.text)
+      if tr.name.text == wanted {
+        let at = match map_loc(mapper, resolve.at(md.file, tr.name.span)) { Some(l) => l, None => continue }
+        items = items.push(show_header(md, at, wanted, "trait", tr.visibility) + show_text(declaration_with(src, lexed.tokens, at.start, at.end), doc_comment_with(src, lines, at.start)) + show_generics(tr.generics, [], tr.supers, []) + "}")
+      }
+      for s in tr.methods {
+        if s.name.text != wanted { continue }
+        let at = match map_loc(mapper, resolve.at(md.file, s.name.span)) { Some(l) => l, None => continue }
+        let sig = (if s.asynchronous { "async " } else { "" }) + "fn " + braced_with(src, lexed.tokens, at.start, at.end).trim_end()
+        items = items.push(show_header(md, at, tr.name.text + "." + wanted, "method", tr.visibility) + show_text(sig, doc_comment_with(src, lines, at.start)) + show_prototype(s) + "}")
+      }
+    }
+    let newtypes = collect_newtype_spans(p)
+    let mut functions: Array[(String, Visibility, Function)] = []
+    for f in p.functions {
+      let raw = f.signature.name.text
+      if raw == wanted { functions = functions.push((wanted, f.visibility, f)) }
+      if let Some((owner, member)) = raw.split_once("@") {
+        if member == wanted && md.types.contains_key(owner) { functions = functions.push((owner + "." + member, narrower(f.visibility, show_visibility(g, m, owner)), f)) }
+      }
+    }
+    for i in p.impls {
+      let owner = resolve.head(i.target)
+      if owner.contains("@") { continue }
+      let mut vis = show_visibility(g, m, owner)
+      if let Some(t) = i.interface {
+        let raw = resolve.interface_name(i)
+        vis = narrower(vis, show_visibility(g, m, raw))
+        // The resolver stamps an external template's target with the
+        // argument span, including templates with no methods. Its methods
+        // participate in ordinary checking, so 'derived' alone is insufficient.
+        let external = !i.derived && i.target.span == t.span
+        let origin = if i.derived { "builtin-derive" } else if external { "external-derive" } else { "handwritten" }
+        if resolve.hidden_name(md, vis, "").is_none() {
+          if let Some(at) = map_loc(mapper, resolve.at(md.file, t.span)) {
+            impls = impls.push("{\"target\":" + quote(resolve.canonical(g, m, owner)) + ",\"trait\":" + quote(resolve.canonical(g, m, raw)) + ",\"signature\":" + quote("impl " + ast.type_source(t) + " for " + ast.type_source(i.target)) + ",\"origin\":" + quote(origin) + ",\"module\":" + quote(md.path) + ",\"span\":" + loc_json(at.file, at.start, at.end) + show_generics(i.generics, i.bounds, [], []) + "}")
+          }
+        }
+        if external || i.derived { continue }
+      }
+      for f in i.methods {
+        if f.signature.name.text == wanted && !i.inherited.contains(wanted) {
+          let access = if i.interface.is_some() { vis } else { narrower(vis, f.visibility) }
+          functions = functions.push((owner.replace("::", ".") + "." + wanted, access, f))
+        }
+      }
+    }
+    for (name, vis, f) in functions {
+      if f.test || !is_source_fn(f, p.arena, newtypes) { continue }
+      let at = match map_loc(mapper, resolve.at(md.file, f.signature.name.span)) { Some(l) => l, None => continue }
+      let body = match map_loc(mapper, resolve.at(md.file, p.arena[f.body].span)) { Some(l) => l, None => continue }
+      if body.start < at.end { continue }
+      let sig = function_header(f, lexer.excerpt(src, at.start, body.start).trim_end())
+      items = items.push(show_header(md, at, name, if name == wanted { "function" } else { "method" }, vis) + show_text(sig, doc_comment_with(src, lines, at.start)) + show_prototype(f.signature) + contracts(src, md, mapper, f) + "}")
+    }
+  }
+  let arity = resolve.builtin_arity(wanted)
+  let trait_name = ["Eq", "Hash", "Ord", "Default", "Display", "Clone", "Codec"].contains(wanted)
+  if arity >= 0 || trait_name || ["Slice", "Cell", "StrView", "I8", "I16", "I32", "I128", "U8", "U16", "U32", "U64", "U128", "F16", "BF16", "F32"].contains(wanted) {
+    let params = if arity == 1 || wanted == "Slice" || wanted == "Cell" { ["T"] } else if wanted == "Result" { ["T", "E"] } else if arity == 2 { ["K", "V"] } else { [] }
+    let kind = if trait_name { "trait" } else { "type" }
+    let sig = kind + " " + wanted + (if params.is_empty() { "" } else { "[" + params.join(", ") + "]" })
+    items = items.push("{\"module\":\"prelude\",\"name\":" + quote(wanted) + ",\"kind\":" + quote(kind) + ",\"visibility\":\"public\"" + show_text(sig, "") + ",\"typeParameters\":" + list(params.iter().map(quote).collect()) + "}")
+  }
+  for (name, ty) in g.statics.iter() {
+    if !name.ends_with("." + wanted) { continue }
+    if let types.Ty.TyFn(ps, result, row) = ty {
+      let mut params: Array[String] = []
+      for t in ps { params = params.push(show_parameter("", types.show(t))) }
+      let tail = match row.tail { Some(t) => quote(t), None => "null" }
+      items = items.push("{\"module\":\"prelude\",\"name\":" + quote(name) + ",\"kind\":\"function\",\"visibility\":\"public\"" + show_text(name + ": " + types.show(ty), "") + ",\"typeParameters\":" + list(infer.params_of(ty).iter().map(quote).collect()) + ",\"parameters\":" + list(params) + ",\"returnType\":" + quote(types.show(result)) + ",\"effects\":" + list(row.labels.iter().map(quote).collect()) + ",\"effectRow\":" + tail + "}")
+    }
+  }
+  for b in g.builtins.get(wanted).unwrap_or([]) {
+    if let types.Ty.TyFn(ps, result, row) = b.signature {
+      let receiver = types.show(b.receiver)
+      let mut params = [show_parameter("self", receiver)]
+      for ty in ps { params = params.push(show_parameter("", types.show(ty))) }
+      let generics = infer.params_of(types.function([b.receiver], b.signature))
+      let sig = receiver + "." + wanted + ": " + types.show(b.signature)
+      let tail = match row.tail { Some(t) => quote(t), None => "null" }
+      items = items.push("{\"module\":\"prelude\",\"name\":" + quote(types.constructor(b.receiver) + "." + wanted) + ",\"kind\":\"method\",\"visibility\":\"public\",\"receiver\":" + quote(receiver) + show_text(sig, "") + ",\"typeParameters\":" + list(generics.iter().map(quote).collect()) + ",\"parameters\":" + list(params) + ",\"returnType\":" + quote(types.show(result)) + ",\"effects\":" + list(row.labels.iter().map(quote).collect()) + ",\"effectRow\":" + tail + "}")
+    }
+  }
+  "{\"items\":" + list(items) + ",\"impls\":" + list(impls) + ",\"reexports\":" + list(exports) + "}"
 }
 
 fn extract_docs_json(
@@ -2545,9 +2734,7 @@ fn extract_docs_json(
       consts_out = consts_out.push("{\"name\":" + quote(display_name) + ",\"signature\":" + quote(sig) + ",\"documentation\":" + quote(comments) + ",\"visibility\":\"public\"}")
       continue
     }
-    let is_ghost = f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" })
-    let body_hdr = lexer.excerpt(orig_src, orig_name_loc.start, orig_body_loc.start).trim_end()
-    let sig = (if f.no_alloc { "@no_alloc " } else { "" }) + (if is_public(f.visibility) { "pub " } else { "" }) + (if f.is_lemma { "lemma " } else if is_ghost { "ghost " } else { "" }) + (if f.signature.asynchronous { "async " } else { "" }) + "fn " + body_hdr
+    let sig = function_header(f, lexer.excerpt(orig_src, orig_name_loc.start, orig_body_loc.start).trim_end())
     let ty_json = match type_by_loc.get(resolve.packed(resolve.at(md.file, f.signature.name.span))) {
       Some(t) => quote(t),
       None => "null",
@@ -2558,19 +2745,11 @@ fn extract_docs_json(
       Some(t) => quote(t.text),
       None => "null",
     }
-    let mut reqs: Array[String] = []
-    for cid in f.preconditions {
-      if let Some(t) = slice_expr_orig(orig_src, arena, md.file, mapper, cid) { reqs = reqs.push(quote(t)) }
-    }
-    let mut enss: Array[String] = []
-    for cid in f.postconditions {
-      if let Some(t) = slice_expr_orig(orig_src, arena, md.file, mapper, cid) { enss = enss.push(quote(t)) }
-    }
     let dec = match f.measure {
       Some(mid) => match slice_expr_orig(orig_src, arena, md.file, mapper, mid) { Some(t) => quote(t), None => "null" },
       None => "null",
     }
-    funcs_out = funcs_out.push("{\"name\":" + quote(display_name) + ",\"signature\":" + quote(sig) + ",\"type\":" + ty_json + ",\"effects\":" + list(effs) + ",\"effectRow\":" + eff_tail + ",\"documentation\":" + quote(comments) + ",\"requires\":" + list(reqs) + ",\"ensures\":" + list(enss) + ",\"decreases\":" + dec + ",\"status\":\"typed\",\"visibility\":\"public\"}")
+    funcs_out = funcs_out.push("{\"name\":" + quote(display_name) + ",\"signature\":" + quote(sig) + ",\"type\":" + ty_json + ",\"effects\":" + list(effs) + ",\"effectRow\":" + eff_tail + ",\"documentation\":" + quote(comments) + contracts(orig_src, md, mapper, f) + ",\"decreases\":" + dec + ",\"status\":\"typed\",\"visibility\":\"public\"}")
   }
 
   // ---- Theorems -----------------------------------------------------------
@@ -2923,7 +3102,7 @@ fn editor_facts(modules: Array[Module], mapper: SpanMapper, trees: Map[String, P
 
 // Stage 2: versioned full semantic analysis over an in-memory module snapshot.
 pub fn analysis(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)]) -> (Bool, String) {
-  let (ok, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false)
+  let (ok, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false, "")
   (ok, rendered)
 }
 
@@ -3003,7 +3182,7 @@ fn restore(fresh: infer.Checked, old: Snapshot, hits: Set[Int]) -> infer.Checked
   infer.Checked { defs, types: inferred, selections, reread, ..fresh }
 }
 
-fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)], old: Snapshot, editor: Bool) -> (Bool, String, Snapshot) {
+fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, String)], old: Snapshot, editor: Bool, lookup: String) -> (Bool, String, Snapshot) {
   let mut saved = cold()
   if entries.is_empty() {
     return (false, analysis_error_json(doc_version, graph_gen, "analysis request requires at least one module"), saved)
@@ -3044,6 +3223,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
   let mut type_entries: Array[(Loc, String)] = []
   let mut ref_groups: Array[(Loc, Array[Loc])] = []
   let mut docs_opt: Option[String] = None
+  let mut index_json = ""
 
   let mut facts = "[]"
   let mut defaults = "[]"
@@ -3101,7 +3281,9 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
                 }
                 // The LSP server computes binding lints separately. Editor queries skip
                 // both warning collection and documentation extraction here.
-                if !editor {
+                if lookup != "" && problems.is_empty() {
+                  index_json = ",\"lookup\":" + show_index(sources, checked.g, mapper, lookup)
+                } else if !editor {
                   let mut seen_warnings: Set[String] = Set.new()
                   for w in checked.warnings {
                     if let Some(mapped) = map_loc(mapper, w.at) {
@@ -3200,13 +3382,15 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
   if let Some(djson) = docs_opt {
     result_json = result_json + ",\"docs\":" + djson
   }
-  (true, result_json + extra + "}", saved)
+  (true, result_json + extra + index_json + "}", saved)
 }
 
 pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console, FileSystem } {
   let input = await Fs.list("\0host-input")?
   if !input.is_empty() {
-    if input.len() < 3 || input[0] != SCHEMA_VERSION.to_string() || (input.len() - 3) % 3 != 0 {
+    let lookup = input.get(3).unwrap_or("").strip_prefix("\0show=").unwrap_or("")
+    let first = if lookup == "" { 3 } else { 4 }
+    if input.len() < first || input[0] != SCHEMA_VERSION.to_string() || (input.len() - first) % 3 != 0 {
       return await Fs.write_text("\0host-diagnostics", analysis_error_json(0, 0, "unsupported analysis request schemaVersion or arity"))
     }
     let doc_version = match input[1].to_int() {
@@ -3218,10 +3402,10 @@ pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console
       _ => return await Fs.write_text("\0host-diagnostics", analysis_error_json(doc_version, 0, "invalid 'graphGeneration': expected non-negative 64-bit integer")),
     }
     let mut entries: Array[(String, String, String)] = []
-    for i in 0..<((input.len() - 3) / 3) {
-      entries = entries.push((input[3 + 3 * i], input[4 + 3 * i], input[5 + 3 * i]))
+    for i in 0..<((input.len() - first) / 3) {
+      entries = entries.push((input[first + 3 * i], input[first + 1 + 3 * i], input[first + 2 + 3 * i]))
     }
-    let (_, rendered) = analysis(doc_version, graph_gen, entries)
+    let (_, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false, lookup)
     return await Fs.write_text("\0host-diagnostics", rendered)
   }
   let body = await Cli.stdin()?
@@ -3262,7 +3446,7 @@ pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console
       return Ok(())
     },
   }
-  let (ok, rendered) = analysis(doc_version, graph_gen, entries)
+  let (ok, rendered, _) = analyze(doc_version, graph_gen, entries, cold(), false, field(req, "lookup").as_string().unwrap_or(""))
   print(rendered)
   if !ok {
     await Cli.exit(1)
@@ -3299,7 +3483,7 @@ fn worker_analysis(version: Int, generation: Int, entries: Array[(String, String
     }
     paths = paths.insert(path)
   }
-  analyze(version, generation, entries, old, editor)
+  analyze(version, generation, entries, old, editor, "")
 }
 
 // Only the parent reads files and resolves packages. Invalid host frames

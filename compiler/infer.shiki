@@ -2924,7 +2924,7 @@ fn instantiate_builtin(st: St, t: Ty, bound: Array[(String, Ty)]) -> (St, Ty) {
   (st, types.substitute(t, names, values))
 }
 
-fn params_of(t: Ty) -> Array[String] {
+pub fn params_of(t: Ty) -> Array[String] {
   match t {
     Ty.TyParam(n) => [n],
     _ => {
