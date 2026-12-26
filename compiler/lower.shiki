@@ -4186,7 +4186,16 @@ fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: S
         return Err(hir.reject(at, "dynamic method with a local parameter"))
       }
       let (next, first) = declarations(cx, s, tr, at)?
-      return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], shapes.row(cx.p.table, shapes.slot_row(cx.p.g, slot, types.Ty.TyUnit)?, at)?))
+      let row = shapes.row(cx.p.table, shapes.slot_row(cx.p.g, slot, types.Ty.TyUnit)?, at)?
+      let call = Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], row)
+      if let Some(k) = async_sm.slot_index(cx.plan.dynamic, slot) {
+        let co = match cx.co { Some(co) if co.gen.is_none() => co, _ => return Err(coro_reject(at, "await outside a coroutine")) }
+        let frame = slot_frame(cx.p, k)
+        let (s, start) = emit(cx, next, at, frame, call)?
+        let (jobs, callee) = helper_job(s.jobs, SLOT_POLL, first + j, at)?
+        return await_frame(cx, co, State { jobs, ..s }, at, Task { callee, row, frame, start, ty: t })
+      }
+      return emit(cx, next, at, t, call)
     }
     return Err(hir.reject(at, "dynamic method"))
   }
@@ -4230,8 +4239,12 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
       let mut methods: Array[Int] = []
       for slot in cx.p.slots[tr] {
         let (state, i) = implementation(cx, next, receiver, slot, at)?
-        next = state
-        methods = methods.push(i)
+        let (jobs, target) = match async_sm.slot_index(cx.plan.dynamic, slot) {
+          Some(k) => helper_job(state.jobs, SLOT_START - k, i, at)?,
+          None => (state.jobs, i),
+        }
+        next = State { jobs, ..state }
+        methods = methods.push(target)
       }
       return emit(cx, next, at, ty, Op.MakeDyn(v, methods))
     }
@@ -4272,8 +4285,8 @@ fn project(cx: Context, s: State, id: Int, v: Int, from: Int, tr: Int) -> Out {
 }
 
 // The method of `project` that calls a slot of the object it holds.
-fn forwarder(p: hir.Package, jobs: mono.Queue, tr: Int, slot: Int) -> Result[(ir.Function, mono.Queue), Problem] {
-  let like = declaration(p, tr, slot)?
+fn forwarder(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, tr: Int, slot: Int) -> Result[(ir.Function, mono.Queue), Problem] {
+  let like = declaration(p, plan, tr, slot)?
   let at = like.signature.item.span
   // Core borrows nothing across a dynamic call (ADR 0268).
   if like.signature.params.iter().any(fn(a: ir.Param) { a.is_local }) {
@@ -4298,7 +4311,7 @@ fn forwarder(p: hir.Package, jobs: mono.Queue, tr: Int, slot: Int) -> Result[(ir
   Ok((ir.Function { signature: ir.Signature { params, ..like.signature }, declaration: None, blocks: end.blocks, ..like }, end.jobs))
 }
 
-fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Problem] {
+fn declaration(p: hir.Package, plan: async_sm.Plan, tr: Int, slot: Int) -> Result[ir.Function, Problem] {
   let owner = p.slots[tr][slot]
   let proto = owner.method
   let home = owner.home
@@ -4306,7 +4319,7 @@ fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Proble
   let at = hir.span(file, proto.name.span)
   let item = ir.Named { name: proto.name.text, span: at }
   let row = shapes.slot_row(p.g, owner, types.Ty.TyUnit)?
-  if !p.table.language.effect_rows && !row.labels.is_empty() || row.tail != None || proto.asynchronous {
+  if !p.table.language.effect_rows && !row.labels.is_empty() || row.tail != None || proto.asynchronous && !p.table.language.coroutines {
     return Err(hir.reject(at, "method effects"))
   }
   let mut params: Array[ir.Param] = []
@@ -4316,6 +4329,7 @@ fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Proble
     params = params.push(ir.Param { item: param, ty, is_local: a.borrowed })
   }
   let result = match proto.result { Some(r) => mono.close(p, shapes.slot_type(p.g, owner, types.Ty.TyUnit, r)?, at)?, None => Ty.Unit }
+  let result = match async_sm.slot_index(plan.dynamic, owner) { Some(k) => slot_frame(p, k), None => result }
   let signature = ir.Signature { module_id: p.method_module, item, params, result, row: shapes.row(p.table, row, at)? }
   Ok(ir.Function { kind: ir.FunctionKind.Plain, captures: [], signature, blocks: [], declaration: Some((tr, slot)), instance: None })
 }
@@ -7434,7 +7448,71 @@ fn frame_ty(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, owner: Int) -
   for i in 0..<owner {
     if owns_frame(plan, jobs.items[i]) { rank += 1 }
   }
-  Ty.Adt(p.table.items.len() + rank, [])
+  Ty.Adt(p.table.items.len() + plan.dynamic.len() + rank, [])
+}
+
+// ADR 0411. A suspended slot has one closed sum, shared by inherited
+// copies. Each start adapter injects its own concrete frame. Adapter order
+// is append-only, so later discoveries never renumber an earlier tag.
+const SLOT_POLL: Int = -8
+const SLOT_START: Int = -9
+
+fn slot_frame(p: hir.Package, k: Int) -> Ty { Ty.Adt(p.table.items.len() + k, []) }
+
+fn slot_owners(plan: async_sm.Plan, jobs: mono.Queue, k: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for job in jobs.items {
+    if let Some(info) = job.lifted {
+      if info.id == SLOT_START - k && owns_frame(plan, jobs.items[owner_of(info)]) {
+        out = out.push(owner_of(info))
+      }
+    }
+  }
+  out
+}
+
+fn slot_machine(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, functions: Array[ir.Function], slot: shapes.Slot, k: Int) -> Result[(ir.Adt, ir.Function), Problem] {
+  let at = hir.span(p.g.modules[slot.home].file, slot.method.name.span)
+  let item = ir.Named { name: "$slot" + k.to_string(), span: at }
+  let result = match slot.method.result { Some(r) => mono.close(p, shapes.slot_type(p.g, slot, types.Ty.TyUnit, r)?, at)?, None => Ty.Unit }
+  let row = shapes.row(p.table, shapes.slot_row(p.g, slot, types.Ty.TyUnit)?, at)?
+  let frame = slot_frame(p, k)
+  let params = poll_params(at, None, frame)
+  let signature = ir.Signature { module_id: p.method_module, item, params, result: frame, row }
+  let mut variants = [
+    ir.Variant { item: ir.Named { name: "Done", span: at }, fields: [ir.Field { item, ty: result }] },
+    ir.Variant { item: ir.Named { name: "Gone", span: at }, fields: [] },
+  ]
+  let mut s = cfg.block(fresh_state(jobs, false), at, param_defs(params))
+  // An immediate implementation already returned Done from its adapter.
+  s = cfg.finish(State { current: 1, ..cfg.block(s, at, []) }, at, Exit.Return(0))
+  let mut cases: Array[ir.SwitchCase] = []
+  for owner in slot_owners(plan, jobs, k) {
+    let child = frame_ty(p, plan, jobs, owner)
+    let tag = variants.len()
+    variants = variants.push(ir.Variant { item: ir.Named { name: "Child" + tag.to_string(), span: at }, fields: [ir.Field { item, ty: child }] })
+    let block = s.blocks.len()
+    cases = cases.push(ir.SwitchCase { variant: tag, edge: cfg.plain(block) })
+    let arg = s.next
+    let x = cfg.block(s, at, [ir.Definition { id: arg, ty: child, span: at }])
+    let (x, polled) = cfg.emit(State { current: block, ..x }, at, child, Op.Call(ir.Callee.Direct(owner), [arg, 1], functions[owner].signature.row))
+    let done = x.blocks.len()
+    let x = cfg.finish(x, at, Exit.Switch(polled, [
+      ir.SwitchCase { variant: async_sm.DONE, edge: cfg.plain(done) },
+      ir.SwitchCase { variant: async_sm.GONE, edge: cfg.plain(done + 1) },
+    ], Some(cfg.plain(done + 2))))
+    let value = x.next
+    let x = cfg.block(x, at, [ir.Definition { id: value, ty: result, span: at }])
+    let (x, v) = cfg.emit(State { current: done, ..x }, at, frame, Op.Variant(async_sm.DONE, [value]))
+    let x = cfg.finish(x, at, Exit.Return(v))
+    let (x, v) = cfg.emit(State { current: done + 1, ..cfg.block(x, at, []) }, at, frame, Op.Variant(async_sm.GONE, []))
+    let x = cfg.finish(x, at, Exit.Return(v))
+    let (x, v) = cfg.emit(State { current: done + 2, ..cfg.block(x, at, []) }, at, frame, Op.Variant(tag, [polled]))
+    s = cfg.finish(x, at, Exit.Return(v))
+  }
+  let end = cfg.finish(State { current: 0, ..s }, at, Exit.Switch(0, cases, Some(cfg.plain(1))))
+  let adt = ir.Adt { module_id: p.method_module, item, params: [], shape: ir.Shape.Enum(variants) }
+  Ok((adt, ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks: end.blocks }))
 }
 
 // Native code raises SHK-R012 only with a recorded message.
@@ -7623,7 +7701,7 @@ fn instance_call(cx: Context, s: State, at: ir.Span, n: ast.Name, source: Int, v
 }
 
 // Evaluate the arguments of a call of an async function or method once.
-fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) -> Result[(State, Call), Problem] {
+fn task_arguments(cx: Context, initial: State, id: Int, at: ir.Span) -> Result[(State, Array[Int], Array[types.Ty]), Problem] {
   let mut s = initial
   let mut vs: Array[Int] = []
   let mut ts: Array[types.Ty] = []
@@ -7643,6 +7721,11 @@ fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span
     }
   }
   for i in held { s = owners.consume(s, i, at) }
+  Ok((s, vs, ts))
+}
+
+fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) -> Result[(State, Call), Problem] {
+  let (s, vs, ts) = task_arguments(cx, initial, id, at)?
   match cx.arena[id].kind {
     Syntax.Expr(ExprKind.Call(n)) => match callee(cx, n) {
       Some(source) => instance_call(cx, s, at, n, source, vs, ts, output),
@@ -7807,7 +7890,9 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
       if let Ty.Dyn(tr, _) = mono.close(cx.p, receiver, at)? {
         for slot in cx.p.slots[tr] {
           if slot.method.name.text == n.text && slot.method.asynchronous {
-            return Err(coro_reject(at, "dynamic async method"))
+            let args = async_sm.values(cx.arena, id)
+            let (s, vs, _) = task_arguments(cx, initial, id, at)?
+            return dispatch_in(cx, s, receiver, n.text, bound_trait(cx, args[0], n.text), call_pick(cx, id, n, args), vs, mono.close(cx.p, output, at)?, at)
           }
         }
       }
@@ -10176,8 +10261,14 @@ fn body_instance(p: hir.Package, names: Array[String], args: Array[types.Ty], at
 
 fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -> Lowered {
   let job = jobs.items[index]
-  if let Some((tr, slot)) = job.declaration {
-    return Ok((declaration(p, tr, slot)?, jobs, None))
+  // A slot can acquire more implementations later in the queue. Reserve
+  // its poller with the slot declaration until discovery has finished.
+  let declaration_of = match job.lifted {
+    Some(info) if info.id == SLOT_POLL => jobs.items[owner_of(info)].declaration,
+    _ => job.declaration,
+  }
+  if let Some((tr, slot)) = declaration_of {
+    return Ok((declaration(p, plan, tr, slot)?, jobs, None))
   }
   let f = p.functions[job.source]
   let file = f.decl.file
@@ -10196,7 +10287,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   let mut owner = index
   if let Some(info) = job.lifted {
     if let mono.Target.Forward(tr, slot) = info.target {
-      let (lowered, next) = forwarder(p, jobs, tr, slot)?
+      let (lowered, next) = forwarder(p, plan, jobs, tr, slot)?
       return Ok((lowered, next, None))
     }
     if info.id == ENTRY {
@@ -10205,7 +10296,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     if is_thunk(info.id) {
       return thunk_function(cx, jobs, index, info)
     }
-    if info.id != POLL && info.id != NEXT {
+    if info.id > SLOT_START && info.id != POLL && info.id != NEXT {
       let (lowered, next) = lifted(cx, jobs, index, info)?
       return Ok((lowered, next, None))
     }
@@ -10260,6 +10351,24 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     })
   }
   let generic = if tys.is_empty() { None } else { Some(ir.Instance { source: job.source, types: tys }) }
+  if marker <= SLOT_START {
+    let k = SLOT_START - marker
+    let frame = slot_frame(p, k)
+    let s = cfg.block(fresh_state(jobs, false), at, defs)
+    let mut values: Array[Int] = []
+    for d in defs { values = values.push(d.id) }
+    let (s, v) = if owns_frame(plan, jobs.items[owner]) {
+      let (s, child) = cfg.emit(s, at, frame_ty(p, plan, jobs, owner), Op.Variant(async_sm.START, values))
+      let tag = slot_owners(plan, jobs, k).index_of(owner).unwrap() + async_sm.START
+      cfg.emit(s, at, frame, Op.Variant(tag, [child]))
+    } else {
+      let (s, done) = cfg.emit(s, at, result, Op.Call(ir.Callee.Direct(owner), values, signature.row))
+      cfg.emit(s, at, frame, Op.Variant(async_sm.DONE, [done]))
+    }
+    let end = cfg.finish(s, at, Exit.Return(v))
+    let sig = ir.Signature { item: ir.Named { name: name + "$start", span: at }, result: frame, ..signature }
+    return Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature: sig, blocks: end.blocks }, jobs, None))
+  }
   if marker == NEXT {
     let g = Gen { job: index, ..generator_types(cx, result, at)? }
     let (row, extra) = match g.next { Ty.Function(ps, _, e) => (e, ps), _ => (ir.pure(), []) }
@@ -10563,6 +10672,15 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
     operations = operations.push(ir.Operation { item: ir.Named { name: "$dbg", span: ir.synthetic() }, signature: None })
   }
   let mut adts = p.table.items
+  for (k, slot) in plan.dynamic.iter().enumerate() {
+    let (adt, poll) = slot_machine(p, plan, jobs, functions, slot, k)?
+    adts = adts.push(adt)
+    for (i, job) in jobs.items.iter().enumerate() {
+      if let Some(info) = job.lifted {
+        if info.id == SLOT_POLL && functions[i].signature.result == slot_frame(p, k) { functions[i] = poll }
+      }
+    }
+  }
   if !frames.is_empty() {
     for i in 0..<jobs.items.len() {
       if !owns_frame(plan, jobs.items[i]) { continue }

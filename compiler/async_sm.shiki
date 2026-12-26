@@ -34,6 +34,7 @@ import ast
 import ast.{Syntax, ExprKind, Statement}
 import ir
 import hir
+import shapes
 import resolve
 import types
 import verify
@@ -88,13 +89,15 @@ pub fn suspends(p: hir.Package, name: String) -> Bool {
 // `frames` use the frame protocol because they can suspend.
 pub struct Plan {
   pub frames: Set[Int],
+  // Closed slots that need a common frame across implementations (ADR 0411).
+  pub dynamic: Array[shapes.Slot],
   pub generators: Set[Int],
   // Some generator has a cleanup, so every traversal closes its frames.
   pub closing: Bool,
 }
 
 pub fn empty() -> Plan {
-  Plan { frames: Set.new(), generators: Set.new(), closing: false }
+  Plan { dynamic: [], frames: Set.new(), generators: Set.new(), closing: false }
 }
 
 pub fn is_coroutine(plan: Plan, source: Int) -> Bool {
@@ -176,6 +179,15 @@ fn is_cleanup(kind: Syntax) -> Bool {
   }
 }
 
+pub fn slot_index(slots: Array[shapes.Slot], slot: shapes.Slot) -> Option[Int] {
+  for (k, have) in slots.iter().enumerate() {
+    if have.name == slot.name && have.method.name.text == slot.method.name.text && have.arguments == slot.arguments {
+      return Some(k)
+    }
+  }
+  None
+}
+
 pub fn plan(p: hir.Package) -> Plan {
   let mut awaits: Array[(Int, Array[Int])] = []
   let mut frames: Set[Int] = Set.new()
@@ -225,7 +237,17 @@ pub fn plan(p: hir.Package) -> Plan {
       }
     }
   }
-  Plan { frames, generators, closing }
+  let mut dynamic: Array[shapes.Slot] = []
+  for slots in p.slots {
+    for slot in slots {
+      if !slot.method.asynchronous || !slot.arguments.iter().all(fn(a: types.Ty) { types.closed(a, []) }) { continue }
+      if slot_index(dynamic, slot).is_some() { continue }
+      if p.methods.iter().any(fn(m: hir.Method) { m.interface == slot.name && m.member == slot.method.name.text && frames.contains(m.source) }) {
+        dynamic = dynamic.push(slot)
+      }
+    }
+  }
+  Plan { dynamic, frames, generators, closing }
 }
 
 // Binding names for the saved-state report, by binding key.

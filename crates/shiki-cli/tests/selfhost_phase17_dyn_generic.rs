@@ -1081,15 +1081,7 @@ async fn main() effects {{ Console, Async }} {{
         );
         let out = case.run(&["check", "main.shiki"]);
         assert!(out.status.success(), "{name}: {}", text(&out.stderr));
-        for args in NOT_JS {
-            let out = case.run(&[args, &["main.shiki"]].concat());
-            let stderr = text(&out.stderr);
-            assert!(!out.status.success(), "{name} {args:?}: accepted");
-            assert!(
-                stderr.contains("SHK-B001") && !stderr.contains("SHK-T007"),
-                "{name} {args:?}: {stderr}"
-            );
-        }
+        case.prints_on(name, "main.shiki", "4\n", &NOT_JS);
     }
     // Stage 0 runs async methods of objects that are not generic.
     case.write(

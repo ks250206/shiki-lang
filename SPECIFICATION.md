@@ -1086,6 +1086,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0397](specification/0397-lsp-stage2-semantic-switch.md) | LSP の意味解析の Stage 2 への切り替え |
 | [ADR 0398](specification/0398-generic-effects-and-effect-groups.md) | ジェネリックエフェクトとエフェクトグループ（静的別名・単相化 ID・同期グループハンドラー） |
 | [ADR 0399](specification/0399-unified-test-plan-and-runner.md) | Stage 2 のテスト計画と結果形式、単一実行ファイルによるケースごとの隔離実行 |
+| [ADR 0411](specification/0411-dyn-trait-async-methods-core.md) | Core におけるトレイトオブジェクトの非同期メソッド |
 
 ## 15. 保留事項
 
