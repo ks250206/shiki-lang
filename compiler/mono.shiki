@@ -48,6 +48,8 @@ pub fn guarded(jobs: Queue, p: hir.Package) -> Queue {
 }
 
 // The requests that follow come from the body of instance `current`.
+pub fn discovering(jobs: Queue, requests: Array[(String, String, Ty)]) -> Queue { Queue { codecs: Some(requests), ..jobs } }
+
 pub fn lowering(jobs: Queue, current: Int) -> Queue { Queue { current, ..jobs } }
 
 fn linked(jobs: Queue, to: Int, at: ir.Span) -> Queue {

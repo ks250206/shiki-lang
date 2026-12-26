@@ -98,7 +98,6 @@ pub fn erased(arena: Array[ast.Expr], id: Int, proof: fn(ast.Name) -> Bool) -> B
   named || arena[id].children.iter().any(fn(child: Int) { erased(arena, child, proof) })
 }
 
-
 pub struct Module {
   pub file: Int,
   // The dotted import path, `@` for the entry.
@@ -3222,7 +3221,7 @@ fn settle_type(s: Settled, m: Int, t: TypeExpr, active: Array[String]) -> Result
       for b in bounds { args = args.concat(arguments(b)) }
       settle_types(s, m, args, active)
     },
-    TypeKind.Const(_) | TypeKind.Projection(_, _) => Ok((s, 0)),
+    TypeKind.Const(_) | TypeKind.NatArith(_, _, _) | TypeKind.Projection(_, _) => Ok((s, 0)),
   }
 }
 

@@ -1129,7 +1129,7 @@ fn query_declared_effects(modules: &[ModuleSource]) -> Result<Vec<ModuleEffects>
         .map(|m| (m.path.as_str(), m.source.as_str()))
         .collect();
 
-    match stage2_query::query_module_info(&query_inputs) {
+    match stage2_query::query_module_info(&query_inputs, &[]) {
         Ok(resp) => {
             let mut by_path: BTreeMap<&str, (Option<String>, Vec<String>)> = BTreeMap::new();
             for entry in resp.modules {

@@ -195,7 +195,6 @@ pub struct EditorFact {
     pub detail: String,
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DocFunction {
@@ -277,7 +276,6 @@ pub struct AnalysisResponse {
     pub symbols: Vec<AnalysisSymbol>,
     pub types: Vec<AnalysisType>,
     pub references: Vec<AnalysisReferenceGroup>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<EditorData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -444,6 +444,8 @@ impl Analysis {
             let supplied: BTreeSet<_> = literal.supplied.iter().collect();
             if let Some(name) = literal.required.iter().find(|key| !supplied.contains(*key)) {
                 errors.push(shiki_compiler::stage2_query::AnalysisDiagnostic {
+                    anchor: None,
+                    span_origin: None,
                     severity: "error".into(),
                     code: "SHK-T002".into(),
                     message: format!(
@@ -529,6 +531,7 @@ impl Analysis {
                 _ => continue,
             };
             found.push(Finding {
+                fix_refused: None,
                 anchor: span(anchor),
                 span: span(decl),
                 code,

@@ -1094,9 +1094,11 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0402](specification/0402-const-nat-linear-arithmetic.md) | `const N: Nat` の限定線形算術（`N + M`、`where` 付き `N - 1`）と正規化（Phase 17.2b / A2） |
 | [ADR 0403](specification/0403-units-si-aliases-and-scalar-replacement.md) | SI 単位の別名と倍率、未知次元の診断、局所的なスカラー置換の評価 |
 | [ADR 0404](specification/0404-deterministic-refinement-elision.md) | 決定的な予算付き線形判定による篩型・不変条件の実行時検査の省略と `--explain` の `SHK-B008`（Phase 17.4b / D1） |
+| [ADR 0405](specification/0405-linear-types-and-non-escaping-use-borrow.md) | 線形型と `defer`・`errdefer`、非脱出コールバック内の借用 |
 | [ADR 0406](specification/0406-sparse-dimensions-and-quantity-f32.md) | 疎な次元表によるユーザー定義基本次元と `Quantity[F32, U]` |
 | [ADR 0407](specification/0407-lint-and-doc-stage2.md) | `shiki lint`・`shiki doc` の Stage 2 移行と非厳密スパンに対する `--fix` 安全ガード |
 | [ADR 0408](specification/0408-phase17-remaining-subcommands-stage2.md) | `mcp` / `inspect` / `patch` の Stage 2 移行と `prove` / `repl` / `notebook` / `playground` / `debug` / `profile` / `fuzz` の段階移行設計 |
+| [ADR 0409](specification/0409-affine-linear-newtype-and-oneshot.md) | `affine`・`linear` な `newtype` と標準の `Oneshot[T]`・`MustConsume[T]` |
 | [ADR 0410](specification/0410-codec-generic-methods-and-typed-async-handlers.md) | Codec 制約付きメソッド・impl の総称制約・型付き非同期ハンドラー |
 | [ADR 0411](specification/0411-dyn-trait-async-methods-core.md) | Core におけるトレイトオブジェクトの非同期メソッド |
 

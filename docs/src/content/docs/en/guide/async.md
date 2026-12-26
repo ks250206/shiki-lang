@@ -284,6 +284,8 @@ On Native AOT and WASI 0.2, you can call `await h.handle(req)` through a trait o
 
 The compiler reports `SHK-B001` if a `defer` or `errdefer` body can suspend or if a cleanup remains registered at a `yield` in a `generator fn`. When an unfinished iterator is dropped, only the interpreter runs that cleanup. The compiler also rejects async functions with `local` parameters and generators that return `Stream` or `AsyncStream`. [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md) describes the frames, and [ADR 0352](https://github.com/ks250206/shiki-lang/blob/main/specification/0352-native-task-executor.md) describes the executor and the ownership rules.
 
+<span id="型付き-json-ハンドラーを登録する"></span>
+
 ## Registering typed JSON handlers
 
 With Stage 2, a router can accept an async function directly. In this

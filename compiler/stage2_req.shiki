@@ -352,7 +352,9 @@ pub fn lexical_reason(source: String) -> String {
       return "non-F64 Quantity type"
     }
   }
-  if resolve.uses_oneshot(source) { return "standard one-shot wrapper" }
+  if resolve.uses_oneshot(source) {
+    return "standard one-shot wrapper"
+  }
   nat_syntax(NatScan { words, kinds, starts, ends })
 }
 
@@ -1085,7 +1087,7 @@ fn program_has_local_affine(env: TypeEnv, md_idx: Int, p: Program) -> Bool {
 pub fn program_reason(p: Program) -> String {
   if !p.derivations.is_empty() {
     return "typed derive template"
-}
+  }
   let env = build_type_env_single(p)
   if program_has_local_affine(env, 0, p) {
     return "local affine borrow"
@@ -1141,7 +1143,7 @@ pub fn program_reason(p: Program) -> String {
     for m in i.methods {
       if i.interface.is_none() && resolve.declared_bounds(m.signature.generics, m.signature.bounds).iter().any(fn(b: ast.WhereBound) { resolve.head(b.bound) == "Codec" }) {
         return "Codec-bound method"
-}
+      }
       let nats = signature_reason(m.signature)
       if nats != "" {
         return nats
@@ -1843,7 +1845,7 @@ fn malformed_type_parameters_have_no_reason() {
   for source in ["impl[,T] Tag for Box[T] {}", "impl[T,,U] Tag for Box[T] {}", "impl[,] Tag for Box[T] {}", "impl[] Tag for Box[T] {}", "impl[: Eq] Tag for Box[T] {}", "trait P[,T] {}", "trait P[,] {}", "trait P { fn p[,U](self: Self) }"] {
     let _ = lexical_reason(head + source)
     assert parser.parse_with(head + source, []).is_err()
-}
+  }
 }
 
 // The same tables as `crates/shiki-cli/src/stage2_detect.rs`.

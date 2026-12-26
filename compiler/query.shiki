@@ -213,7 +213,7 @@ fn expand_types(meta: Metadata, m: Int, items: Array[ast.TypeExpr], active: Arra
         (next, joined(inner, performed))
       },
       ast.TypeKind.Dyn(bounds) => expand_types(meta, m, bounds.iter().flat_map(resolve.arguments).collect(), active),
-      ast.TypeKind.Const(_) | ast.TypeKind.Projection(_, _) => (meta, unexplained()),
+      ast.TypeKind.Const(_) | ast.TypeKind.NatArith(_, _, _) | ast.TypeKind.Projection(_, _) => (meta, unexplained()),
     }
     meta = next
     out = joined(out, part)
@@ -536,7 +536,6 @@ struct SpanMapper {
   // Maps resolved file index -> original request file index (-1 for virtual/stdlib modules).
   file_map: Array[Int],
 }
-
 
 fn identity_file_map(count: Int) -> Array[Int] {
   let mut out: Array[Int] = []

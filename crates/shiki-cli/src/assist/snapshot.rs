@@ -728,6 +728,8 @@ mod tests {
         let call_start = src.find("mk_hole").unwrap();
         let call_end = call_start + "mk_hole!()".len();
         let resp = AnalysisResponse {
+            docs: None,
+            editor: None,
             schema_version: 1,
             document_version: 1,
             graph_generation: 1,
@@ -737,6 +739,8 @@ mod tests {
                 path: ENTRY.into(),
             }],
             diagnostics: vec![AnalysisDiagnostic {
+                anchor: None,
+                span_origin: Some("synthetic".into()),
                 code: "SHK-H001".into(),
                 severity: "error".into(),
                 message: "unfilled hole ?from_macro expects Int".into(),

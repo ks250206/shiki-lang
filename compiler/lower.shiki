@@ -4181,9 +4181,9 @@ fn static_bound(cx: Context, owner: Int, name: String, at: ir.Span) -> Result[(S
     if b.param.text != param { continue }
     let q = resolve.canonical(cx.p.g, f.home, resolve.head(b.bound))
     let tr = match cx.p.table.traits.get(q) { Some(i) => i, None => continue }
-    for (j, slot) in cx.p.slots[tr].iter().enumerate() {
-      if slot.name.text != name || !slot.params.is_empty() && slot.params[0].name.text == "self" { continue }
-      let declaring = cx.p.owners[tr][j].0
+    for slot in cx.p.slots[tr] {
+      if slot.method.name.text != name || !slot.method.params.is_empty() && slot.method.params[0].name.text == "self" { continue }
+      let declaring = slot.name
       let mut bound_args: Option[Array[types.Ty]] = None
       if declaring == q {
         let mut out: Array[types.Ty] = []
@@ -4208,9 +4208,9 @@ fn static_bound(cx: Context, owner: Int, name: String, at: ir.Span) -> Result[(S
     let m = cx.p.methods[cx.source - cx.p.roots]
     if m.interface != "" {
       if let Some(tr) = cx.p.table.traits.get(m.interface) {
-        for (j, slot) in cx.p.slots[tr].iter().enumerate() {
-          if slot.name.text != name || !slot.params.is_empty() && slot.params[0].name.text == "self" { continue }
-          let declaring = cx.p.owners[tr][j].0
+        for slot in cx.p.slots[tr] {
+          if slot.method.name.text != name || !slot.method.params.is_empty() && slot.method.params[0].name.text == "self" { continue }
+          let declaring = slot.name
           if !keys.contains(declaring) {
             keys = keys.insert(declaring)
             matched = matched.push((declaring, None))
@@ -6227,7 +6227,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       let path = cx.p.g.modules[cx.p.functions[cx.source].home].path
       if let Some(requests) = s.jobs.codecs {
         // This pass discards the entire body. Only the queue escapes it.
-        let jobs = mono.Queue { codecs: Some(requests.push((path, n.text, data))), ..s.jobs }
+        let jobs = mono.discovering(s.jobs, requests.push((path, n.text, data)))
         return emit(cx, State { jobs, ..s }, at, ty, Op.Intrinsic(n.text, vs))
       }
       if let Some(i) = cx.p.by_name.get(codec.entry_key(path, n.text, data)) {
@@ -7893,8 +7893,8 @@ fn slot_machine(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, functions
     s = cfg.finish(x, at, Exit.Return(v))
   }
   let end = cfg.finish(State { current: 0, ..s }, at, Exit.Switch(0, cases, Some(cfg.plain(1))))
-  let adt = ir.Adt { module_id: p.method_module, item, params: [], shape: ir.Shape.Enum(variants) }
-  Ok((adt, ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks: end.blocks }))
+  let adt = ir.Adt { affine: false, module_id: p.method_module, item, params: [], shape: ir.Shape.Enum(variants) }
+  Ok((adt, ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks: end.blocks }))
 }
 
 // Native code raises SHK-R012 only with a recorded message.
@@ -10836,7 +10836,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     }
     let end = cfg.finish(s, at, Exit.Return(v))
     let sig = ir.Signature { item: ir.Named { name: name + "$start", span: at }, result: frame, ..signature }
-    return Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature: sig, blocks: end.blocks }, jobs, None))
+    return Ok((ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature: sig, blocks: end.blocks }, jobs, None))
   }
   if marker == NEXT {
     let g = Gen { job: index, ..generator_types(cx, result, at)? }
@@ -10958,7 +10958,7 @@ pub fn codec_requests(c: infer.Checked, action: String, tests: Array[String]) ->
     "bench" => root_jobs(p, None)?,
     _ => root_jobs(p, Some("main"))?,
   }
-  let mut jobs = mono.Queue { codecs: Some([]), ..roots }
+  let mut jobs = mono.discovering(roots, [])
   let mut i = 0
   while i < jobs.items.len() {
     match function(p, plan, jobs, i) {
@@ -11215,7 +11215,7 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
   for (k, slot) in plan.dynamic.iter().enumerate() {
     if !used.contains(k) {
       let item = ir.Named { name: "$unused_slot" + k.to_string(), span: ir.synthetic() }
-      adts = adts.push(ir.Adt { module_id: p.method_module, item, params: [], shape: ir.Shape.Record([]) })
+      adts = adts.push(ir.Adt { affine: false, module_id: p.method_module, item, params: [], shape: ir.Shape.Record([]) })
       continue
     }
     let (adt, poll) = slot_machine(p, plan, jobs, functions, slot, k)?

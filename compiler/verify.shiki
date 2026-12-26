@@ -2834,6 +2834,7 @@ fn local_affine_record_cannot_escape_core_verifier() {
   let session_ty = ir.Ty.Adt(0, [])
   let cell_ty = ir.Ty.Adt(1, [session_ty])
   let cell_prog = ir.Program {
+    groups: [],
     source_file_count: 1,
     modules: [nm("main")],
     traits: [],
@@ -2844,6 +2845,7 @@ fn local_affine_record_cannot_escape_core_verifier() {
     ],
     functions: [
       ir.Function {
+        constructor: false,
         kind: ir.FunctionKind.Plain,
         instance: None,
         declaration: None,

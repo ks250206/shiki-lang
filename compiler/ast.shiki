@@ -335,6 +335,7 @@ pub fn label_arguments(row: Effects, i: Int) -> Array[TypeExpr] { row.arguments.
 pub fn type_source(t: TypeExpr) -> String {
   let list = fn(items: Array[TypeExpr]) { items.iter().map(type_source).collect().join(", ") }
   match t.kind {
+    TypeKind.NatArith(op, a, b) => "(" + type_source(a) + " " + op.text + " " + type_source(b) + ")",
     TypeKind.Named(n, args) => path_source(n) + (if args.is_empty() { "" } else { "[" + list(args) + "]" }),
     TypeKind.Tuple(args) => "(" + list(args) + ")",
     TypeKind.Const(n) => n.text,
@@ -397,6 +398,7 @@ pub fn trait_of(t: TypeExpr) -> (Name, Array[TypeExpr]) {
 pub fn plain_type(t: TypeExpr) -> String {
   let list = fn(items: Array[TypeExpr]) { items.iter().map(plain_type).collect().join(",") }
   match t.kind {
+    TypeKind.NatArith(op, a, b) => "(" + plain_type(a) + op.text + plain_type(b) + ")",
     TypeKind.Named(n, args) => n.text + (if args.is_empty() { "" } else { "[" + list(args) + "]" }),
     TypeKind.Tuple(args) => "(" + list(args) + ")",
     TypeKind.Const(n) => n.text,
@@ -418,6 +420,7 @@ pub const WEIGHT: Int = 256
 pub fn type_weight(t: TypeExpr, limit: Int) -> Int {
   let mut left = limit - 1
   let items = match t.kind {
+    TypeKind.NatArith(_, a, b) => [a, b],
     TypeKind.Named(_, args) | TypeKind.Tuple(args) | TypeKind.Dyn(args) => args,
     TypeKind.Function(args, result, _, _) => args.push(result),
     TypeKind.Const(_) | TypeKind.Projection(_, _) => [],

@@ -568,7 +568,7 @@ fn cache_v6_roundtrips_structured_types_and_rejects_legacy() {
   for bad in sums {
     assert decode(bad, 0) == None
   }
-  // Older and malformed/truncated v3 cache payloads must return None without panicking.
+  // Older and malformed/truncated v6 cache payloads must return None without panicking.
   let malformed: Array[String] = [
     "0\01\05\0o\0Meter",
     [TABLE_HEADER, "1", "0"].join("\0"),

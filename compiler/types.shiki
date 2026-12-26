@@ -645,17 +645,35 @@ fn read_key(chars: Array[Char], at: Int) -> (Ty, Int) {
       let (args, end) = read_keys(chars, open + 1, ')')
       (Ty.TyDyn(TraitRef { args, ..trait_ref(n, chars[end] == '1', chars[end + 1] == '1') }), end + 2)
     },
-    'D' => {
-      let (name, next) = read_segment(chars, i)
-      let mut j = next
-      let mut powers: Array[Int] = []
-      for _ in 0..<7 {
-        let (n, after) = read_number(chars, j)
-        powers = powers.push(n)
+    'Z' => {
+      let (constant, next) = read_number(chars, i)
+      let (count, open) = read_number(chars, next + 1)
+      let mut j = open + 1
+      let mut atoms: Array[Ty] = []
+      let mut coefficients: Array[Int] = []
+      for _ in 0..<count {
+        let (coefficient, star) = read_number(chars, j)
+        let (atom, after) = read_key(chars, star + 1)
+        coefficients = coefficients.push(coefficient)
+        atoms = atoms.push(atom)
         j = after + 1
       }
+      (nat_linear(constant, atoms, coefficients), j)
+    },
+    'D' => {
+      let (name, next) = read_segment(chars, i)
+      let (count, open) = read_number(chars, next)
+      let mut j = open + 1
+      let mut terms: Array[DimTerm] = []
+      for _ in 0..<count {
+        let (id, end) = read_segment(chars, j)
+        let (exp, after) = read_number(chars, end)
+        terms = terms.push(DimTerm { id, exp })
+        j = after + 1
+      }
+      if count == 0 { j += 1 }
       let scale = parse_temp_scale(chars[j].to_string()).unwrap_or(TempScale.Linear)
-      (Ty.TyDim(Dim { name, kg: powers[0], m: powers[1], s: powers[2], a: powers[3], k: powers[4], mol: powers[5], cd: powers[6], scale }), j + 1)
+      (Ty.TyDim(Dim { name, terms, scale }), j + 1)
     },
     'a' => {
       let (n, next) = read_segment(chars, i)
@@ -753,7 +771,7 @@ pub fn key(t: Ty) -> String {
     Ty.TyNatLin(c, atoms, coefficients) => {
       let mut parts: Array[String] = []
       for i in 0..<atoms.len() { parts = parts.push(coefficients[i].to_string() + "*" + key(atoms[i])) }
-      "G" + c.to_string() + ";" + atoms.len().to_string() + "(" + parts.join(",") + ")"
+      "Z" + c.to_string() + ";" + atoms.len().to_string() + "(" + parts.join(",") + ")"
     },
     Ty.TyDim(d) => {
       let mut parts: Array[String] = []
@@ -1710,7 +1728,7 @@ fn structured_nat_dim_proj_and_dyn() {
 @test
 fn effect_labels_keep_their_type_arguments() {
   let row = Row { labels: [effect_label("m.Store", [Ty.TyParam("T")])], tail: Some("e"), callback: false }
-  let dim = Ty.TyDim(Dim { name: "Volt", kg: 1, m: 2, s: -3, a: -1, k: 0, mol: 0, cd: 0, scale: TempScale.Celsius })
+  let dim = Ty.TyDim(Dim { name: "Volt", terms: [DimTerm { id: "kg", exp: 1 }, DimTerm { id: "m", exp: 2 }, DimTerm { id: "s", exp: -3 }, DimTerm { id: "a", exp: -1 }], scale: TempScale.Celsius })
   let items = [
     Ty.TyInt, Ty.TyParam("$N"), Ty.TyVar(12), Ty.TyNat(7), Ty.TyFixed("U8"), Ty.TyNarrow("F32"), dim,
     Ty.TyNamed("a.Bé", [Ty.TyUnit, Ty.TyNamed("b.C", [])]), dyn_trait("a.Show", true, false), Ty.TyProj("S", "Item"),

@@ -3729,6 +3729,9 @@ fn clone_walk_row(st_in: CloneState, row: ast.Effects) -> Option[CloneState] {
   for label in row.labels {
     st = clone_rewrite_name(st, label, "effect", Set.new())?
   }
+  for args in row.arguments {
+    for arg in args { st = clone_walk_type(st, arg)? }
+  }
   Some(st)
 }
 
@@ -3750,9 +3753,10 @@ fn clone_walk_type(st_in: CloneState, t: ast.TypeExpr) -> Option[CloneState] {
       clone_walk_type(st, result)
     },
     ast.TypeKind.Dyn(bounds) => {
-      for n in bounds { st = clone_rewrite_name(st, n, "bound", Set.new())? }
+      for bound in bounds { st = clone_walk_type(st, bound)? }
       Some(st)
     },
+    ast.TypeKind.NatArith(_, a, b) => clone_walk_type(clone_walk_type(st, a)?, b),
     ast.TypeKind.Const(n) => clone_rewrite_name(st, n, "const", Set.new()),
     ast.TypeKind.Projection(a, _) => clone_rewrite_name(st, a, "type", Set.new()),
   }

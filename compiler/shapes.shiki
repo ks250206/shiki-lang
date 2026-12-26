@@ -489,8 +489,9 @@ pub fn lower(table: Table, t: Ty, generics: Array[String], at: ir.Span) -> Resul
   match t {
     Ty.TyDyn(r) => if let Some(id) = table.traits.get(types.instance_key(r.name, r.args)) {
       return Ok(ir.Ty.Dyn(id, []))
+    } else if r.name == "Display" && table.traits.contains_key(QUANTITY_DISPLAY) {
+      return Ok(ir.Ty.Dyn(table.traits.get(QUANTITY_DISPLAY).unwrap(), []))
     },
-    Ty.TyDyn(r) if r.name == "Display" && table.traits.contains_key(QUANTITY_DISPLAY) => return Ok(ir.Ty.Dyn(table.traits.get(QUANTITY_DISPLAY).unwrap(), [])),
     Ty.TyInt => return Ok(ir.Ty.Int),
     // Only checked Nat arguments have static integer values. At this point
     // jobs and concrete Tensor axes already retain their distinct values.
@@ -678,7 +679,7 @@ fn declaration(table: Table, g: resolve.Globals, modules: Map[Int, Int], name: S
   // Retain the unit in the shape of imported scientific records. Complex
   // quantities have record fields and cannot use packed F64 pair storage.
   if name.starts_with("@quantity_f32:") {
-    return Ok(ir.Adt { module_id: 0, item: generated(name), params: [], shape: ir.Shape.Record([ir.Field { item: generated("value"), ty: ir.Ty.F32 }]) })
+    return Ok(ir.Adt { affine: false, module_id: 0, item: generated(name), params: [], shape: ir.Shape.Record([ir.Field { item: generated("value"), ty: ir.Ty.F32 }]) })
   }
   if name.starts_with("@quantity:") {
     return Ok(ir.Adt { module_id: 0, item: generated(name), params: [], shape: ir.Shape.Record([ir.Field { item: generated("value"), ty: ir.Ty.F64 }]), affine: false })

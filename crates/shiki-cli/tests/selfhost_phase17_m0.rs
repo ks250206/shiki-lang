@@ -6,9 +6,9 @@
 //! - Routing `requires_stage2` `shiki run` through Core and tests through the native dispatcher
 //! - Fail-closed conflict & routing guarantees (`requires_stage2 && requires_host`,
 //!   `--pipeline legacy`, `--policy`, trace, `--timeout-ms`, host-only `test`
-//!   options before running any test, unmigrated subcommands `lint`/`doc`/
+//!   options before running any test, unmigrated subcommands
 //!   `debug`/`profile`/`fuzz`, Stage 0-only build).
-//!   (`inspect`/`patch`/`mcp` transitioned to Stage 2 `analysis` API in ADR 0408 / #735;
+//!   (`lint`/`doc` migrated in ADR 0407, and `inspect`/`patch`/`mcp` transitioned to Stage 2 `analysis` API in ADR 0408 / #735;
 //!   covered in `tests/selfhost_phase17_subcommands.rs`).
 #![cfg(not(target_family = "wasm"))]
 
@@ -16,8 +16,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 fn stage2_bin() -> Option<Option<PathBuf>> {
@@ -1425,6 +1426,18 @@ fn assist_json_guard_and_post_patch_recheck_and_comptime_derive() {
         "expected SHK-B002 from Stage 0 post-patch recheck, got: {stderr}"
     );
 
+    let patched = run_stage2(
+        dir.path(),
+        &stage,
+        &["patch", "hole_const.shiki", "patch_const.json"],
+    );
+    assert!(
+        patched.status.success(),
+        "Stage 2 patch recheck failed: {}",
+        String::from_utf8_lossy(&patched.stderr)
+    );
+    assert!(String::from_utf8_lossy(&patched.stdout).contains("{ (N) }"));
+
     // 3. `comptime` and `@derive`-generated declarations triggering `requires_stage2`.
     fs::write(
         dir.path().join("comptime_s2.shiki"),
@@ -1599,4 +1612,39 @@ fn ordinary_run_and_build_ignore_sibling_tests_stage2_and_keep_src_tests_module(
         "Stage 0-only `shiki check .` must detect sibling tests/ Stage 2: {}",
         String::from_utf8_lossy(&s0_check.stderr)
     );
+}
+
+#[test]
+fn wave4_stage_a_and_b_agree_on_routing() {
+    use shiki_compiler::{stage2_detect, stage2_query};
+    let Some(stage) = stage2_bin() else { return };
+    let cases = [
+        "trait Tag {}\nderive Tag for T {}",
+        "fn f[const N: Nat](a: Vector[Int, N + 1]) {}",
+        "fn f[const N: Nat](a: Vector[Int, N]) where N >= 1 {}",
+        "affine struct Handle { id: Int, invariant id > 0 }",
+        "affine struct Handle { id: Int }\nfn read(local h: Handle) -> Int { h.id }",
+        "linear struct Token { id: Int }",
+        "affine newtype Nonce = Int",
+        "linear newtype Token[T] = T",
+        "fn f() -> Int { Oneshot(1).take() }",
+        "fn f() -> Int { MustConsume(1).take() }",
+        "fn f(local once cb: fn() -> Int) -> Int { cb() }",
+        "dimension Currency",
+        "unit km = 1000 * Meter",
+        "fn f(x: Quantity[F32, Meter]) {}",
+        "struct S {}\nimpl S { fn save[T: Codec](self: Self, x: T) {} }",
+        "struct Route { handle: async fn(Int) -> String effects { Async } }",
+    ];
+    for source in cases {
+        let files = [("@".to_owned(), format!("{source}\nfn main() {{}}\n"))];
+        let a = stage2_detect::stage_a_requires_stage2_source(&files[0].1);
+        let b = match &stage {
+            Some(bin) => stage2_query::query_requires_stage2_with_binary(bin, &files),
+            None => stage2_query::query_requires_stage2(&files),
+        }
+        .unwrap_or_else(|e| panic!("{source}: {e:?}"));
+        assert!(a.is_some(), "Stage A missed {source}");
+        assert_eq!(a, b.as_deref(), "{source}");
+    }
 }

@@ -164,7 +164,7 @@ pub fn dispatcher(checked: infer.Checked, files: Array[(String, String)], trace_
 fn unit_imports_do_not_break_test_scanners() {
   let src = "import measures as u\nunit lane = 2 * u.km\n@test\nfn ok() {\n  let d: Quantity[F64, u.km] = Quantity[F64, lane](1.0)\n  assert d.value() > 0.0\n}\n"
   assert !uses_parallel(src)
-  assert host_attribute(src) == ""
+  assert parser.parse_syntax(src).unwrap().functions[0].test
 }
 
 pub fn wasi_bench(checked: infer.Checked, files: Array[(String, String)], name: String, warmup: Int, iterations: Int, disabled: String, fault: String) -> Result[Array[Int], resolve.Problem] {

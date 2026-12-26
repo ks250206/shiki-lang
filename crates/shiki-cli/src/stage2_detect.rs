@@ -1517,6 +1517,7 @@ pub fn needs_host_preparation(source: &str) -> bool {
     direct_program(source).is_none()
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn direct_program(source: &str) -> Option<Program> {
     let tokens = lex_code(source);
     if lexical_requires_stage2_tokens(&tokens).is_some()
@@ -1532,6 +1533,7 @@ fn direct_program(source: &str) -> Option<Program> {
 
 /// Only use the Edition 2026 quick-fix linter for graphs which require
 /// neither Stage 2 semantics nor translation to the seed grammar.
+#[cfg(not(target_family = "wasm"))]
 pub fn seed_lint_compatible(source: &str) -> bool {
     direct_program(source)
         .is_some_and(|p| !has_any_const_generic(&p) && program_requires_stage2(&p).is_none())
@@ -2562,7 +2564,7 @@ pub fn stage_a_package_candidate(sources: &[(String, String)]) -> bool {
 #[cfg(not(target_family = "wasm"))]
 pub fn stage_a_package_candidate_for_path(entry: &Path, include_tests: bool) -> bool {
     let mut found = false;
-    walk_package_files(entry, include_tests, |_, text| {
+    let cross_module = walk_package_files(entry, include_tests, |_, text| {
         let tokens = lex_code(text);
         if lexical_requires_stage2_tokens(&tokens).is_some() || has_dynamic_decl_tokens(&tokens) {
             found = true;
@@ -2583,7 +2585,7 @@ pub fn stage_a_package_candidate_for_path(entry: &Path, include_tests: bool) -> 
             }
         }
     });
-    found
+    found || cross_module.is_some()
 }
 
 /// Best-effort Stage A package-wide scan starting from a filesystem entry path
@@ -2598,7 +2600,7 @@ pub fn stage0_only_reason_for_path(
     guidance: Guidance,
 ) -> Option<(PathBuf, &'static str)> {
     let mut hit = None;
-    walk_package_files(entry, include_tests, |path, text| {
+    let cross_module = walk_package_files(entry, include_tests, |path, text| {
         if let Some(reason) = stage0_only_reason(text, guidance) {
             hit = Some((path.to_path_buf(), reason));
             false
@@ -2606,7 +2608,7 @@ pub fn stage0_only_reason_for_path(
             true
         }
     });
-    hit
+    hit.or(cross_module)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -2614,7 +2616,7 @@ fn walk_package_files(
     entry: &Path,
     include_tests: bool,
     mut visit: impl FnMut(&Path, &str) -> bool,
-) {
+) -> Option<(PathBuf, &'static str)> {
     let mut visited = BTreeSet::new();
     let mut visited_pkgs = BTreeSet::new();
     let mut queue = Vec::new();
@@ -2649,7 +2651,7 @@ fn walk_package_files(
             collect_manifest_deps(pkg_root, &mut visited_pkgs, &mut queue);
         }
     } else {
-        return;
+        return None;
     }
 
     let mut visited_files: Vec<(PathBuf, String)> = Vec::new();
@@ -2662,7 +2664,7 @@ fn walk_package_files(
             continue;
         };
         if !visit(&path, &text) {
-            return;
+            return None;
         }
         if let Ok(imports) = crate::imports::parse_imports(&text) {
             let owner_dir = path
@@ -3037,7 +3039,7 @@ fn main() {
                 "{src}"
             );
             assert_eq!(
-                stage0_only_reason(src),
+                stage0_only_reason(src, Guidance::FeaturesOnly),
                 Some("const Nat arithmetic"),
                 "{src}"
             );

@@ -4229,7 +4229,7 @@ fn inherited_call(st: St, home: Int, tr: ast.Trait, n: Name, t: Ty) -> Result[St
   let sig = resolve.signature(st.g, home, tr.name.text + "." + n.text, names, body)?
   let mut values: Array[Ty] = []
   for instance in resolve.specializations(st.g, home, tr.name.text) {
-    if !values.is_empty() || !matches_generic(t) && resolve.head(instance.target) != trait_owner(t) { continue }
+    if !values.is_empty() || !matches_generic(t) && resolve.head(instance.target) != types.constructor(t) { continue }
     for a in resolve.arguments(instance.interface.unwrap()) { values = values.push(resolve.lower(st.g, home, resolve.generic_names(instance.generics), a)?) }
   }
   if values.len() != names.len() {
@@ -4417,9 +4417,9 @@ fn implemented_by(st: St, f: FnSig, t: Ty, at: Span) -> St {
 // bounded type parameter is `t` in this instance.
 fn dispatched_to(st: St, interface: String, member: Name, t: Ty) -> Result[St, Problem] {
   let mut st = st
-  let table = st.g.methods.get(trait_owner(t)).unwrap_or(Map.new())
+  let table = st.g.methods.get(types.constructor(t)).unwrap_or(Map.new())
   for (home, tr) in resolve.traits(st.g, interface) {
-    for (m, i) in resolve.implementing(st.g, trait_owner(t), interface) {
+    for (m, i) in resolve.implementing(st.g, types.constructor(t), interface) {
       st = match table.get(resolve.member_key(st.g, m, i, member.text)) {
         Some(f) => implemented_by(st, f, t, member.span),
         None => inherited_call(st, home, tr, member, t)?,
@@ -8095,7 +8095,7 @@ fn objects(st: St, t: TypeExpr) -> Result[Unit, Problem] {
       }
       object_bounds(st, object, bounds[0].span)?
     },
-    TypeKind.Const(_) | TypeKind.Projection(_, _) => (),
+    TypeKind.Const(_) | TypeKind.NatArith(_, _, _) | TypeKind.Projection(_, _) => (),
   }
   Ok(())
 }

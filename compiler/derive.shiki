@@ -191,7 +191,7 @@ fn specialize(c: Context, t: TypeExpr, s: Span) -> TypeExpr {
       for arg in args { types = types.push(specialize(c, arg, s)) }
       TypeKind.Named(named(qualified(c, n.text), s), types)
     },
-    TypeKind.Dyn(ns) => TypeKind.Dyn(ns.iter().map(fn(n: Name) { named(qualified(c, n.text), s) }).collect()),
+    TypeKind.Dyn(ns) => TypeKind.Dyn(ns.iter().map(fn(t: TypeExpr) { specialize(c, t, s) }).collect()),
     TypeKind.Tuple(ts) => TypeKind.Tuple(ts.iter().map(fn(t: TypeExpr) { specialize(c, t, s) }).collect()),
     TypeKind.Function(ts, result, row, async_call) => TypeKind.Function(ts.iter().map(fn(t: TypeExpr) { specialize(c, t, s) }).collect(), specialize(c, result, s), row, async_call),
     _ => t.kind,
@@ -449,7 +449,7 @@ pub fn instantiate(input: Array[Expr], item: ast.Impl, template: ast.Derivation,
     for g in item.generics {
       if g.constant { continue }
       for t in template.bounds {
-        bounds = bounds.push(ast.WhereBound { param: g.name, bound: specialize(c, t, site) })
+        bounds = bounds.push(ast.WhereBound { inherited: false, param: g.name, bound: specialize(c, t, site) })
       }
     }
   }
