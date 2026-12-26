@@ -191,12 +191,20 @@ fn emit_binary(dir: &Path, data: &[u8], policy: &str, tests: Option<&str>) -> i6
     })
 }
 
-fn emit_input(dir: &Path, mut input: Input, policy: &str) -> Result<(), Failure> {
+fn emit_input(dir: &Path, input: Input, policy: &str) -> Result<(), Failure> {
     // The self-hosted linker resolves this against its original package.
-    let location = |span: shiki_syntax::Span| {
+    emit_input_at(dir, input, policy, |span| {
         let detail = format!("{} {} {}", span.file, span.start, span.end);
         let _ = write(dir, "error.span", detail.as_bytes());
-    };
+    })
+}
+
+fn emit_input_at(
+    dir: &Path,
+    mut input: Input,
+    policy: &str,
+    mut location: impl FnMut(shiki_syntax::Span),
+) -> Result<(), Failure> {
     if !shiki_rt::check_abi(input.abi) {
         return Err((
             4,

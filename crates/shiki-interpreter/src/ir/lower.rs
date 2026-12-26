@@ -54,6 +54,21 @@ impl Extensions {
     pub const NATIVE: Self = Self { tests: true };
 }
 
+/// The test runner selects its own roots. Native language extensions (for
+/// example, assertions) do not make test declarations executable entries.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn lower_tests(checked: &Checked<'_>) -> Result<Program<core::Function>> {
+    let entries = checked
+        .program
+        .functions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.test.then_some(FnId(i)))
+        .collect::<Vec<_>>();
+    let (hir, traits, deferred) = lower_hir(checked, true, Extensions::NATIVE)?;
+    super::mono::specialize(&hir, &traits, &entries, &deferred)
+}
+
 /// [`lower_checked_to_core`] with [`Extensions`].
 pub fn lower_checked_to_core_with(
     checked: &Checked<'_>,
@@ -66,7 +81,7 @@ pub fn lower_checked_to_core_with(
     let modified = p
         .functions
         .iter()
-        .any(|f| reject_modifiers(f, extensions.tests).is_err())
+        .any(|f| f.test || reject_modifiers(f, extensions.tests).is_err())
         || p.impls
             .iter()
             .flat_map(|i| &i.methods)
@@ -75,20 +90,14 @@ pub fn lower_checked_to_core_with(
         || p.traits
             .iter()
             .any(|t| t.methods.iter().any(|m| m.asynchronous || m.no_alloc));
-    if modified {
-        let entries = p
+    if modified
+        && let Some(i) = p
             .functions
             .iter()
-            .enumerate()
-            .filter_map(|(i, f)| {
-                (matches!(f.name.text.as_str(), "main" | "@::main") || extensions.tests && f.test)
-                    .then_some(FnId(i))
-            })
-            .collect::<Vec<_>>();
-        if !entries.is_empty() {
-            let (hir, traits, deferred) = lower_hir(checked, true, extensions)?;
-            return super::mono::specialize(&hir, &traits, &entries, &deferred);
-        }
+            .position(|f| !f.test && matches!(f.name.text.as_str(), "main" | "@::main"))
+    {
+        let (hir, traits, deferred) = lower_hir(checked, true, extensions)?;
+        return super::mono::specialize(&hir, &traits, &[FnId(i)], &deferred);
     }
     // Hidden byte declarations share a module with Edition 2026 host
     // codecs. Only queue those helpers if a user root actually calls them.
@@ -989,6 +998,9 @@ pub(super) fn lower_hir(
             }
         };
     }
+    // A rejected header may lose its parameter types. Keep the impl owner
+    // for receiver lookup so a deferred method still shadows trait methods.
+    let mut receivers = HashMap::new();
     for imp in kept_impls.iter().map(|&i| &p.impls[i]) {
         let tps: Vec<Named> = imp.generics.iter().map(|g| named(&g.name)).collect();
         let scope = Scope {
@@ -1004,9 +1016,13 @@ pub(super) fn lower_hir(
             if !tps.is_empty() {
                 skip!(Err(unsupported(imp.target.span, "generic inherent impl")));
             }
-            traits
-                .inherent
-                .extend(imp.methods.iter().map(|m| ids[&m.name.span]));
+            for m in &imp.methods {
+                let id = ids[&m.name.span];
+                traits.inherent.push(id);
+                if m.params.first().is_some_and(|(n, _)| n.text == "self") {
+                    receivers.insert(id, target.clone());
+                }
+            }
             continue;
         };
         let trait_id = *skip!(
@@ -1152,7 +1168,7 @@ pub(super) fn lower_hir(
                 name: f.name.text.clone(),
                 type_params: vec![],
                 obligations: vec![],
-                params: vec![],
+                params: receivers.remove(&ids[&f.name.span]).into_iter().collect(),
                 result: IrTy::Unit,
                 effects: Effects::default(),
                 error: Some(e),
@@ -1836,7 +1852,11 @@ impl<'a> Builder<'a, '_> {
                         && named_trait.is_none()
                 });
                 if let Some(f) = inherent.copied() {
-                    let params = self.headers[f.0].params[1..].to_vec();
+                    let callee = &self.headers[f.0];
+                    if let Some(error) = &callee.error {
+                        return Err(error.clone());
+                    }
+                    let params = callee.params[1..].to_vec();
                     if args.len() != params.len() {
                         return Err(unsupported(span, "method arity"));
                     }
