@@ -34,9 +34,9 @@ impl Stage {
         self.reason("not_queried", reason, count);
     }
 
-    fn store_skipped(&mut self, reason: &str) {
-        self.store_skipped += 1;
-        self.reason("store_skipped", reason, 1);
+    fn store_skipped(&mut self, reason: &str, count: usize) {
+        self.store_skipped += count;
+        self.reason("store_skipped", reason, count);
     }
 
     fn failed(&mut self, reason: &str) {
@@ -107,7 +107,7 @@ pub(super) fn start(args: &[String], json: bool) {
     }));
 }
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     ACTIVE.with_borrow(Option::is_some)
 }
 
@@ -169,7 +169,26 @@ impl Report {
                     .skip(why, remaining.parse().unwrap_or_default());
                 self.phase("typecheck");
             }
-            ["store_skipped", why] => self.summary.module.store_skipped(why),
+            ["store_skipped", stage, why, n] => {
+                self.stage(stage)
+                    .store_skipped(why, n.parse().unwrap_or_default());
+            }
+            ["decode_fallback", hits, pending] => {
+                // Only one payload was rejected. Even previously decoded
+                // tables are discarded when the whole package is rechecked.
+                let stage = &mut self.summary.module;
+                let Ok(hits) = hits.parse::<usize>() else {
+                    return;
+                };
+                if hits == 0 || hits > stage.hit {
+                    return;
+                }
+                stage.hit -= hits;
+                stage.restore_failed += hits;
+                stage.reason("restore_failed", "decode", 1);
+                stage.reason("restore_failed", "decode_fallback", hits - 1);
+                stage.store_skipped("decode_fallback", pending.parse().unwrap_or_default());
+            }
             ["invalid", stage, why] => {
                 // The checksum passed but the self-hosted decoder rejected it.
                 let stage = self.stage(stage);
@@ -278,11 +297,24 @@ pub(super) fn measure_key<T>(make: impl FnOnce() -> T) -> T {
 }
 
 pub(super) fn read(kind: &str, key: &str) -> Option<String> {
+    let start = enabled().then(Instant::now);
+    let data = super::load(key);
+    let elapsed = start.map(|t| t.elapsed());
+    // The legacy trace describes the raw read. Validate the check marker
+    // for every consumer, independently of whether a report is requested.
+    super::trace(kind, key, data.is_ok());
+    let data = data.and_then(|data| {
+        if data.is_empty() {
+            Err("empty")
+        } else if kind == "graph check" && !matches!(data.as_str(), "ok" | "host\0ok") {
+            Err("schema")
+        } else {
+            Ok(data)
+        }
+    });
     ACTIVE.with_borrow_mut(|slot| {
-        let Some(r) = slot else {
-            let data = super::read(key);
-            super::trace(kind, key, data.is_some());
-            return data;
+        let (Some(r), Some(elapsed)) = (slot, elapsed) else {
+            return data.ok();
         };
         let stage = match kind.split(' ').next().unwrap_or_default() {
             "imports" => "import",
@@ -290,26 +322,15 @@ pub(super) fn read(kind: &str, key: &str) -> Option<String> {
             _ => "module",
         };
         r.keys.insert(key.into(), stage);
-        let start = Instant::now();
-        let data = super::load(key);
-        *r.summary.timings_us.get_mut("restore").unwrap() += start.elapsed().as_nanos() as u64;
-        super::trace(kind, key, data.is_ok());
+        *r.summary.timings_us.get_mut("restore").unwrap() += elapsed.as_nanos() as u64;
         let stage = r.stage(stage);
         match data {
-            Ok(data) if kind == "graph check" && !matches!(data.as_str(), "ok" | "host\0ok") => {
-                stage.failed("schema");
-                None
-            }
-            Ok(data) if !data.is_empty() => {
+            Ok(data) => {
                 stage.hit += 1;
                 if kind == "graph check" && data == "host\0ok" {
                     stage.reason("hit", "host_replay", 1);
                 }
                 Some(data)
-            }
-            Ok(_) => {
-                stage.failed("empty");
-                None
             }
             Err("unknown") => {
                 stage.miss += 1;
@@ -329,7 +350,7 @@ pub(super) fn write_failed(key: &str) {
         if let Some(r) = slot
             && let Some(&stage) = r.keys.get(key)
         {
-            r.stage(stage).store_skipped("write_failed");
+            r.stage(stage).store_skipped("write_failed", 1);
         }
     });
 }
