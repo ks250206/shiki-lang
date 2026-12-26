@@ -56,7 +56,7 @@ fn phase17_plan_filters_fixtures_and_snapshots() {
     let dir = temp.path();
     let Some(mut list) = cli(dir) else { return };
     let source = r#"linear struct Ticket { id: Int }
-fn number[const N: Nat](v: Ticket) -> Int { v.id }
+fn number[const N: Nat](v: Ticket) -> Int { let Ticket { id } = v; id }
 @before_each fn setup() -> Int { 40 }
 @after_each fn cleanup(n: Int) { assert n == 40 }
 @describe("math") {
