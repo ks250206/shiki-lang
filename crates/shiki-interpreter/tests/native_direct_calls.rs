@@ -713,24 +713,51 @@ fn deep_recursion_fits_the_native_stack() {
 }
 
 #[test]
-fn differentiation_is_a_reason_of_its_own() {
+fn differentiation_specializes_only_callback_targets() {
     let src = r#"
-fn half(n: Int) -> Option[Int] { if n % 2 == 0 { Some(n / 2) } else { None } }
-fn twice(n: Int) -> Int { n + n }
+fn square(x: F64) -> F64 { x * x }
+fn apply(f: fn(F64) -> F64, x: F64) -> F64 { f(x) }
+fn cube(x: F64) -> F64 {
+  let saved = Some(square(x))
+  let multiply = fn(y: F64) { x * y }
+  match saved { Some(v) => apply(multiply, v), None => 0.0 }
+}
+fn both(f: fn(F64) -> F64) effects { Console } {
+  println((apply(f, 2.0), 2.0.grad(f), 2.0.value_and_grad(f), 2.0.hvp(f, 3.0)))
+}
 fn main() effects { Console } {
-  println(half(twice(4)))
-  println(4.0.grad(fn(x: F64) { x * x }))
+  println(square(3.0))
+  both(cube)
+  both(fn(x: F64) { apply(square, x) })
 }
 "#;
     let ast = parse(src).unwrap();
     let checked = check(&ast).unwrap();
+    let mut expected = vec![];
+    checked.run(&mut expected).unwrap();
     let run = native(&checked, "inline", NativeOptConfig::all(), false, None);
     assert!(run.result.is_ok());
+    assert_eq!(run.output.as_bytes(), expected);
+    assert_eq!(
+        run.output,
+        "9\n(8, Ok(12), Ok((8, 12)), Ok(36))\n(4, Ok(4), Ok((4, 4)), Ok(6))\n"
+    );
     partition(src, &run.frames);
-    for f in &run.frames {
-        let why = Exclusion::Root("differentiation", None);
-        assert_eq!(f.exclusion, Some(why), "{f:?}");
-    }
+    let square: Vec<_> = run
+        .frames
+        .iter()
+        .filter(|f| f.function == "square")
+        .collect();
+    assert_eq!(square.len(), 2);
+    assert!(square[0].frameless && square[0].physical == 0);
+    assert!(run.clif.contains("fmul"));
+    assert_eq!(
+        square[1].exclusion,
+        Some(Exclusion::Root("differentiation", None))
+    );
+    assert!(!square[1].frameless && square[1].physical > 0);
+    assert_ne!(run.of("both").exclusion, square[1].exclusion);
+    assert_eq!(run.counts.alloc_count, run.counts.free_count);
 }
 
 #[test]

@@ -6,14 +6,19 @@ static U shiki_provider_v1_packet(const unsigned char *, size_t, ProviderBuffer 
 // The active tape belongs to the adapter frame and follows its chunk chain,
 // including calls whose frames spill into another chunk. No TLS or ABI change.
 typedef struct {
-  U parent[2];
-  double slope[2], change[2];
-  double tangent, adjoint, second;
-  int reachable;
+  // At most 65536 inputs + 262144 operations. Reachability is distinct
+  // from a nonzero adjoint: even a zero-weight path can be singular.
+  U first : 31, reachable : 1;
+  U other;
+  double slope[2], adjoint;
 } AdNode;
+typedef struct {
+  AdNode node;
+  double change[2], tangent, second;
+} AdHvpNode;
 struct AdTape {
   Frame *owner;
-  AdNode *nodes;
+  void *nodes;
   size_t n, inputs, capacity;
   int array, mode;
   const char *error;
@@ -32,6 +37,13 @@ static void ad_leave(Frame *f) {
 }
 
 #ifndef SHIKI_COMPILER_NUMBERS
+static size_t ad_stride(const struct AdTape *t) {
+  return t->mode == 3 ? sizeof(AdHvpNode) : sizeof(AdNode);
+}
+static AdNode *ad_node(struct AdTape *t, size_t k) {
+  return t->mode == 3 ? &((AdHvpNode *)t->nodes)[k].node
+                      : &((AdNode *)t->nodes)[k];
+}
 static double ad_float(Slot x) {
   double y;
   memcpy(&y, &x.word, 8);
@@ -40,9 +52,20 @@ static double ad_float(Slot x) {
 static Slot ad_real(double x) {
   return (Slot){.kind = FLOAT64, .word = (int64_t)fmBits(x)};
 }
+// Low two bits select the tape. On both sites the caller also specifies
+// whether Result[heap payload, String] uses the payload's owner directly.
+enum { AD_UNBOXED = 4 };
 // Consume the payload even when allocation fails.
 static U ad_result(Context *ctx, Frame *f, const Site *s, Slot payload,
                    int err) {
+  if (s->imm & AD_UNBOXED) {
+    assert(payload.owner);
+    payload.inner = payload.kind;
+    payload.kind = err ? NICHE_ERR : NICHE_OK;
+    payload.word = err;
+    f->slots[s->dst] = payload;
+    return 0;
+  }
   Header *h = allocate_fixed(f, 1);
   if (!h) {
     release(f, &payload);
@@ -69,6 +92,7 @@ static U ad_error(Context *ctx, Frame *f, const Site *s, const char *message) {
 }
 static U ad_begin(Context *ctx, Frame *f, const Site *s) {
   Slot *base = &f->slots[s->ids[0]];
+  int mode = (int)s->imm & 3;
   int array = base->kind == ARRAY;
   size_t n = array ? base->u.len : 1;
   struct AdTape *t = f->chunk->tape;
@@ -83,7 +107,7 @@ static U ad_begin(Context *ctx, Frame *f, const Site *s) {
     if (!isfinite(ad_float(array ? logical_field(*base, i) : *base)))
       bad = ad_nonfinite;
   Slot dir = {0};
-  if (!bad && s->imm == 3) {
+  if (!bad && mode == 3) {
     dir = f->slots[s->ids[2]];
     if (array && dir.u.len != n)
       bad = "direction length mismatch";
@@ -99,10 +123,10 @@ static U ad_begin(Context *ctx, Frame *f, const Site *s) {
   f->chunk->tape = t;
   t->owner = f;
   t->inputs = t->n = n;
-  t->mode = (int)s->imm;
+  t->mode = mode;
   t->array = array;
   t->capacity = n + 16;
-  t->nodes = rt_calloc(f->counts, t->capacity, sizeof(AdNode));
+  t->nodes = rt_calloc(f->counts, t->capacity, ad_stride(t));
   if (!t->nodes)
     goto oom;
   Header *h = array ? allocate(f, n, sizeof(Slot)) : NULL;
@@ -116,7 +140,8 @@ static U ad_begin(Context *ctx, Frame *f, const Site *s) {
     else
       *base = v;
     if (t->mode == 3)
-      t->nodes[i + 1].tangent = ad_float(array ? logical_field(dir, i) : dir);
+      ((AdHvpNode *)t->nodes)[i + 1].tangent =
+          ad_float(array ? logical_field(dir, i) : dir);
   }
   if (array) {
     h->len = n;
@@ -138,7 +163,13 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
   if (!t || t->error || (!i && !j))
     return 0;
   double x = ad_float(a), z = ad_float(b), y = ad_float(*out);
-  double u = t->nodes[i].tangent, v = t->nodes[j].tangent;
+  const int hvp = t->mode == 3;
+  double u = 0, v = 0;
+  if (hvp) {
+    const AdHvpNode *nodes = t->nodes;
+    u = nodes[i].tangent;
+    v = nodes[j].tangent;
+  }
   double p = 0, q = 0, dp = 0, dq = 0;
   switch (op) {
   // Predicates select a branch without creating a differentiable value.
@@ -157,17 +188,21 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
   case 68:
     p = z;
     q = x;
-    dp = v;
-    dq = u;
+    if (hvp) {
+      dp = v;
+      dq = u;
+    }
     break;
   case 69: {
     p = 1 / z;
     q = -y / z;
-    double dy = (i ? p : 0) * u + (j ? q : 0) * v;
-    if (i && j)
-      dp = -(v / z) / z;
-    if (j)
-      dq = -(dy + q * v) / z;
+    if (hvp) {
+      double dy = (i ? p : 0) * u + (j ? q : 0) * v;
+      if (i && j)
+        dp = -(v / z) / z;
+      if (j)
+        dq = -(dy + q * v) / z;
+    }
     break;
   }
   case 71:
@@ -183,11 +218,13 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     double l = j ? fmLog(x) : 0;
     p = i ? z * fmPow(x, z - 1) : 0;
     q = y * l;
-    double mixed = i && j ? fmPow(x, z - 1) * (1 + z * l) : 0;
-    if (i)
-      dp = z * (z - 1) * fmPow(x, z - 2) * u + mixed * v;
-    if (j)
-      dq = mixed * u + y * l * l * v;
+    if (hvp) {
+      double mixed = i && j ? fmPow(x, z - 1) * (1 + z * l) : 0;
+      if (i)
+        dp = z * (z - 1) * fmPow(x, z - 2) * u + mixed * v;
+      if (j)
+        dq = mixed * u + y * l * l * v;
+    }
     break;
   }
   case 82:
@@ -195,7 +232,8 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     break;
   case 83:
     p = 0.5 / y;
-    dp = -p * ((p * u) / y);
+    if (hvp)
+      dp = -p * ((p * u) / y);
     break;
   case 84:
   case 85:
@@ -213,12 +251,14 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     double n = (double)k;
     if (k < 0) {
       p = n * y / x;
-      dp = (n - 1) * p / x * u;
+      if (hvp)
+        dp = (n - 1) * p / x * u;
     } else if (k == 1)
       p = 1;
     else {
       p = n * fmPowi(x, k - 1);
-      dp = n * (n - 1) * fmPowi(x, k - 2) * u;
+      if (hvp)
+        dp = n * (n - 1) * fmPowi(x, k - 2) * u;
     }
     break;
   }
@@ -227,65 +267,80 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     double r = x / scale, w = z / scale, d = r * r + w * w;
     p = w / d / scale;
     q = -r / d / scale;
-    double mixed = i && j ? (r * r - w * w) / (d * d) / scale / scale : 0;
-    dp = 2 * p * q * u + mixed * v;
-    dq = mixed * u - 2 * p * q * v;
+    if (hvp) {
+      double mixed = i && j ? (r * r - w * w) / (d * d) / scale / scale : 0;
+      dp = 2 * p * q * u + mixed * v;
+      dq = mixed * u - 2 * p * q * v;
+    }
     break;
   }
   case 92: {
     p = x / y;
     q = z / y;
-    double mixed = i && j ? -p * q / y : 0;
-    dp = q * q / y * u + mixed * v;
-    dq = mixed * u + p * p / y * v;
+    if (hvp) {
+      double mixed = i && j ? -p * q / y : 0;
+      dp = q * q / y * u + mixed * v;
+      dq = mixed * u + p * p / y * v;
+    }
     break;
   }
   case 93:
     p = fmCos(x);
-    dp = -y * u;
+    if (hvp)
+      dp = -y * u;
     break;
   case 94:
     p = -fmSin(x);
-    dp = -y * u;
+    if (hvp)
+      dp = -y * u;
     break;
   case 95:
     p = 1 + y * y;
-    dp = 2 * y * (p * u);
+    if (hvp)
+      dp = 2 * y * (p * u);
     break;
   case 96:
   case 97:
     p = (op == 96 ? 1 : -1) / sqrt(1 - x * x);
-    dp = x * p * p * p * u;
+    if (hvp)
+      dp = x * p * p * p * u;
     break;
   case 98:
     p = 1 / (1 + x * x);
-    dp = -2 * x * p * p * u;
+    if (hvp)
+      dp = -2 * x * p * p * u;
     break;
   case 99:
     p = y;
-    dp = p * u;
+    if (hvp)
+      dp = p * u;
     break;
   case 100:
     p = 1 / x;
-    dp = -(p * u) / x;
+    if (hvp)
+      dp = -(p * u) / x;
     break;
   case 101:
   case 102:
     p = 1 / (x * (op == 101 ? 2.302585092994046 : 0.6931471805599453));
-    dp = -p * u / x;
+    if (hvp)
+      dp = -p * u / x;
     break;
   case 103:
     p = fmCosh(x);
-    dp = y * u;
+    if (hvp)
+      dp = y * u;
     break;
   case 104:
     p = fmSinh(x);
-    dp = y * u;
+    if (hvp)
+      dp = y * u;
     break;
   case 105: {
     double e = fmExp(-2 * fabs(x));
     p = 4 * e / ((1 + e) * (1 + e));
-    dp = -2 * y * (p * u);
+    if (hvp)
+      dp = -2 * y * (p * u);
     break;
   }
   default:
@@ -301,17 +356,22 @@ static U ad_record(Context *ctx, Frame *f, const Site *s, U op, Slot a, Slot b,
     return 0;
   }
   if (t->n + 1 == t->capacity) {
-    AdNode *next = rt_realloc(f->counts, t->nodes, 2 * t->capacity * sizeof(AdNode));
+    void *next = rt_realloc(f->counts, t->nodes, 2 * t->capacity * ad_stride(t));
     if (!next)
       return report(ctx, s, 7, "allocation failed");
     t->capacity *= 2;
     t->nodes = next;
   }
   out->inner = (U)++t->n;
-  t->nodes[t->n] = (AdNode){.parent = {i, j},
-                            .slope = {p, q},
-                            .change = {dp, dq},
-                            .tangent = (i ? p : 0) * u + (j ? q : 0) * v};
+  AdNode node = {.first = i, .other = j, .slope = {p, q}};
+  if (hvp) {
+    AdHvpNode *nodes = t->nodes;
+    nodes[t->n] = (AdHvpNode){.node = node,
+                              .change = {dp, dq},
+                              .tangent = (i ? p : 0) * u + (j ? q : 0) * v};
+  } else {
+    ((AdNode *)t->nodes)[t->n] = node;
+  }
   return 0;
 }
 static U ad_end(Context *ctx, Frame *f, const Site *s) {
@@ -321,23 +381,27 @@ static U ad_end(Context *ctx, Frame *f, const Site *s) {
     return ad_error(ctx, f, s, ad_nonfinite);
   if (t->error)
     return ad_error(ctx, f, s, t->error);
-  t->nodes[root.inner].reachable = 1;
-  t->nodes[root.inner].adjoint = 1;
+  AdHvpNode *hvp = t->mode == 3 ? t->nodes : NULL;
+  AdNode *seed = ad_node(t, root.inner);
+  seed->reachable = 1;
+  seed->adjoint = 1;
   for (size_t k = t->n; k > t->inputs; k--) {
-    AdNode *n = &t->nodes[k];
+    AdNode *n = ad_node(t, k);
     if (!n->reachable)
       continue;
     for (int e = 0; e < 2; e++) {
-      if (!n->parent[e])
+      U parent = e ? n->other : n->first;
+      if (!parent)
         continue;
-      AdNode *a = &t->nodes[n->parent[e]];
+      AdNode *a = ad_node(t, parent);
       if (!isfinite(n->slope[e]))
         return ad_error(ctx, f, s, "undefined or non-finite local derivative");
       a->reachable = 1;
-      if (t->mode == 3)
-        a->second += n->second * n->slope[e] + n->adjoint * n->change[e];
+      if (hvp)
+        hvp[parent].second +=
+            hvp[k].second * n->slope[e] + n->adjoint * hvp[k].change[e];
       a->adjoint += n->adjoint * n->slope[e];
-      if (!isfinite(a->adjoint) || !isfinite(a->second))
+      if (!isfinite(a->adjoint) || (hvp && !isfinite(hvp[parent].second)))
         return ad_error(ctx, f, s, ad_nonfinite);
     }
   }
@@ -352,7 +416,7 @@ static U ad_end(Context *ctx, Frame *f, const Site *s) {
         (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = t->inputs};
   }
   for (size_t k = 1; k <= t->inputs; k++) {
-    Slot v = ad_real(t->mode == 3 ? t->nodes[k].second : t->nodes[k].adjoint);
+    Slot v = ad_real(hvp ? hvp[k].second : ad_node(t, k)->adjoint);
     if (t->array)
       write_real(grad.owner, k - 1, v.word);
     else

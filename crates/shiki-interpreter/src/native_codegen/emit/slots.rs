@@ -143,6 +143,16 @@ struct Slots<'a, 'b, M> {
     /// Emitted (bounds, overflow) checks actually omitted.
     elided: (usize, usize),
 }
+impl Runtime {
+    /// A missing tracked target is never a license to call the primal.
+    fn target(&self, n: usize, ordinary: FuncId) -> Option<FuncId> {
+        if self.tracked.is_empty() {
+            Some(ordinary)
+        } else {
+            self.tracked.get(&n).copied()
+        }
+    }
+}
 impl<M: Module> Body<'_, '_, M> {
     fn helper(&mut self, name: &str, args: &[Value]) -> Option<Value> {
         let Some(FuncOrDataId::Func(id)) = self.m.get_name(name) else {
@@ -212,7 +222,10 @@ impl<M: Module> Body<'_, '_, M> {
                 let mut data = DataDescription::new();
                 data.define(vec![0; size].into_boxed_slice());
                 data.set_align(8);
-                for (j, &function) in functions.iter().enumerate() {
+                for (j, &ordinary) in functions.iter().enumerate() {
+                    let Some(function) = self.rt.target(j, ordinary) else {
+                        continue;
+                    };
                     let r = self.m.declare_func_in_data(function, &mut data);
                     data.write_function_addr((j * 8) as u32, r);
                 }
@@ -1340,7 +1353,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         return Ok(());
     }
     let adapter = rt.adapters.get(&n).copied();
-    let tracking = !rt.adapters.is_empty();
+    // Both the early domain error and normal return must use the
+    // caller's Result layout. Bit 2 is AD_UNBOXED in collections.c.
+    let result_flag = if matches!(adapter, Some((_, true))) {
+        4
+    } else {
+        0
+    };
+    let tracking = !rt.tracked.is_empty();
     let wrapper = f.lifted == Some(LiftedKind::FunctionItem) || adapter.is_some();
     let previous = b.ins().load(I32, MemFlagsData::new(), ctx, offset);
     let frame = b.ins().iconst(I32, n as i64);
@@ -1423,12 +1443,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             body.b.ins().stack_addr(ptr, slot, 0)
         });
     let scratch = ValueId(plan.values.keys().map(|v| v.0 + 1).max().unwrap_or(1));
-    let simd_candidates =
-        if !frameless && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::ScalarClif) {
-            simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
-        } else {
-            BTreeMap::new()
-        };
+    let simd_candidates = if !frameless
+        && !tracking
+        && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::ScalarClif)
+    {
+        simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
+    } else {
+        BTreeMap::new()
+    };
     let mut regs = scalar::registers(&mut body.b, plan);
     if tracking {
         regs.retain(|id, _| plan.values[id] != Repr::Number(Scalar::F64));
@@ -1659,7 +1681,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         frame: local,
         counts,
         rc: plan.rc_elision,
-        option_repr,
+        // Option[F64] normally steals Slot.inner for the payload kind.
+        // Tracked constructors need it for the tape index instead.
+        option_repr: option_repr && !tracking,
         proofs,
         promoted: Default::default(),
         elided: (0, 0),
@@ -1759,7 +1783,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             continue;
         }
         let failure = s.body.b.create_block();
-        if let Some(op) = adapter {
+        if let Some((op, _)) = adapter {
             use ir::intrinsic::Intrinsic::*;
             let mode = match op {
                 AdGrad => 1,
@@ -1767,7 +1791,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 AdHvp => 3,
                 _ => unreachable!(),
             };
-            let start = s.raw_site(block.span, size, mode, &params, &[])?;
+            let start = s.raw_site(block.span, size, mode | result_flag, &params, &[])?;
             let status = s.operation(start, 126);
             // Domain errors return Err and skip the callback.
             let early = s.body.b.ins().icmp_imm_s(IntCC::Equal, status, 2);
@@ -2026,7 +2050,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                             .helper("shiki_rt_parallel", &[ctx, local, spec, address, counts])
                             .unwrap()
                     }
-                    Callee::Direct(id) => s.body.status(out.functions[id.0], &argv),
+                    Callee::Direct(id) => {
+                        let callee = s
+                            .body
+                            .rt
+                            .target(id.0, out.functions[id.0])
+                            .ok_or_else(|| reject(d.span, "missing AD call target"))?;
+                        s.body.status(callee, &argv)
+                    }
                     _ => {
                         let index = match target {
                             Callee::Dyn { method, .. } => {
@@ -2042,7 +2073,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         signature.returns.push(AbiParam::new(I32));
                         let sig = b.func.import_signature(signature);
                         let mut callee = b.ins().iconst(ptr, 0);
-                        for (j, &id) in out.functions.iter().enumerate() {
+                        for (j, &ordinary) in out.functions.iter().enumerate() {
+                            let Some(id) = s.body.rt.target(j, ordinary) else {
+                                continue;
+                            };
                             let candidate = &p.functions[j];
                             if s.body.rt.direct[j].is_some()
                                 || candidate.declaration.is_some()
@@ -2221,7 +2255,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             Exit::Unreachable if adapter.is_some() => {
                 let root = block.instructions[0].result.id;
-                let end = s.raw_site(block.span, size, 0, &[root], &[])?;
+                let end = s.raw_site(block.span, size, result_flag, &[root], &[])?;
                 s.poll(failure)?;
                 let status = s.operation(end, 127);
                 s.check(status, failure);

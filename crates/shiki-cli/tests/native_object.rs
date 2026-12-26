@@ -1287,6 +1287,35 @@ fn aggregate_assertions_stay_on_core() {
 }
 
 #[test]
+fn ad_tape_limit_counts_operations_in_both_layouts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("式.shiki"),
+        r#"fn chain(x: F64) -> F64 {
+  let mut y = x
+  for i in 0..<262144 { y += 1.0 }
+  y
+}
+fn over(x: F64) -> F64 { chain(x) + 1.0 }
+fn main() effects { Console } {
+  println((1.0.grad(chain), 1.0.value_and_grad(chain), 1.0.hvp(chain, 2.0)))
+  println((1.0.grad(over), 1.0.hvp(over, 2.0)))
+}
+"#,
+    )
+    .unwrap();
+    success(build(dir, "limit.exe").output().unwrap());
+    let out = Command::new(dir.join("limit.exe")).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        out.stdout,
+        b"(Ok(1), Ok((262145, 1)), Ok(0))\n\
+          (Err(\"gradient tape limit exceeded\"), Err(\"gradient tape limit exceeded\"))\n"
+    );
+}
+
+#[test]
 fn inlined_helpers_preserve_ad_and_parallel_callbacks() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -1298,6 +1327,29 @@ fn main() effects { Console } {
 }"#,
             "Ok(7)\n",
             false,
+        ),
+        (
+            r#"fn down(x: F64, n: Int) -> F64 {
+  if n == 0 { x } else { down(x * 2.0, n - 1) }
+}
+fn main() effects { Console } {
+  println((down(2.0, 10), 2.0.grad(fn(x: F64) { down(x, 10) })))
+}"#,
+            "(2048, Ok(1024))\n",
+            false,
+        ),
+        (
+            r#"fn slope(x: Int) -> F64 {
+  match x.to_f64().grad(fn(y: F64) { y * y }) { Ok(g) => g, Err(_) => -1.0 }
+}
+fn main() effects { Console } {
+  let mut src: Array[Int] = []
+  for i in 0..<4096 { src = src.push(i) }
+  let a = src.par_map(fn(i) { slope(i) })
+  println((a[1], a[4095]))
+}"#,
+            "(2, 8190)\n",
+            true,
         ),
         (
             r#"fn bump(x: Int) -> Int { if x == 0 { 8 } else { x + 1 } }

@@ -4,7 +4,11 @@
 use super::*;
 use ir::{Effects, FnId, Named, Param, Program, ValueId, core::Function, intrinsic::Intrinsic};
 
-pub(super) type Adapters = BTreeMap<usize, Intrinsic>;
+#[derive(Default)]
+pub(super) struct Scope {
+    pub adapters: BTreeMap<usize, Intrinsic>,
+    pub reachable: std::collections::BTreeSet<usize>,
+}
 
 fn supported(op: Intrinsic) -> bool {
     matches!(
@@ -25,7 +29,7 @@ pub(super) fn present(p: &Program<Function>) -> bool {
 /// Known closures have a single target. For parameters, captures, block
 /// arguments and projections, consider every matching constructor in this
 /// closed program. A closure uses slot zero, a trait object its method slot.
-fn check_callbacks(p: &Program<Function>) -> Result<(), Error> {
+fn callbacks(p: &Program<Function>, scope: &mut Scope) -> Result<(), Error> {
     let mut types = BTreeMap::new();
     let mut known = BTreeMap::new();
     let mut possible = BTreeMap::<(&IrTy, usize), Vec<FnId>>::new();
@@ -74,9 +78,8 @@ fn check_callbacks(p: &Program<Function>) -> Result<(), Error> {
     for key in roots {
         enqueue(&mut pending, key, 0);
     }
-    let mut visited = vec![false; p.functions.len()];
     while let Some(FnId(n)) = pending.pop() {
-        if std::mem::replace(&mut visited[n], true) {
+        if !scope.reachable.insert(n) {
             continue;
         }
         for inst in p.functions[n].blocks.iter().flat_map(|b| &b.instructions) {
@@ -86,6 +89,19 @@ fn check_callbacks(p: &Program<Function>) -> Result<(), Error> {
                 }
                 Op::Intrinsic(op, _) if op.name().starts_with("tensor.") => {
                     return Err(reject(inst.result.span, "tensor operation in AD callback"));
+                }
+                // Evidence dispatch calls a closure through a scratch Slot.
+                // Callbacks are pure, so any performed, handled operation
+                // must be bound within this same dynamic extent.
+                Op::Handle(_, body, handler) => {
+                    enqueue(&mut pending, (n, *body), 0);
+                    enqueue(&mut pending, (n, *handler), 0);
+                }
+                Op::HandleGroup(_, body, clauses) => {
+                    enqueue(&mut pending, (n, *body), 0);
+                    for (_, handler) in clauses {
+                        enqueue(&mut pending, (n, *handler), 0);
+                    }
                 }
                 Op::Call { target, .. } => match target {
                     Callee::Direct(id) => pending.push(*id),
@@ -104,12 +120,12 @@ fn check_callbacks(p: &Program<Function>) -> Result<(), Error> {
 
 pub(super) fn lower(
     p: &Program<Function>,
-    adapters: &mut Adapters,
+    scope: &mut Scope,
 ) -> Result<Option<Program<Function>>, Error> {
     if !present(p) {
         return Ok(None);
     }
-    check_callbacks(p)?;
+    callbacks(p, scope)?;
     let mut core = ir::opt::clone_program(p);
     let mut extra = Vec::new();
     for f in &mut core.functions {
@@ -175,7 +191,7 @@ pub(super) fn lower(
             );
             // The tape epilogue returns the Result. No portable continuation.
             adapter.finish(entry, span, Exit::Unreachable);
-            adapters.insert(id, *op);
+            scope.adapters.insert(id, *op);
             extra.push(adapter);
             inst.op = Op::Call {
                 target: Callee::Direct(ir::FnId(id)),
