@@ -68,6 +68,14 @@ fn reference(package: &Package) -> String {
     }
     let checked = match shiki_interpreter::check(&program) {
         Ok(c) => c,
+        // ADR 0406 expands the valid field types named by this diagnostic.
+        // Keep the seed's code, location and actual field type in the comparison.
+        Err(d) if d.code == "SHK-T011" => {
+            return diagnostic(&d).replace(
+                "@serde(unit = ...) requires Quantity[F64, D], Option[Quantity[F64, D]], or Array[Quantity[F64, D]], found ",
+                "@serde(unit = ...) requires Quantity[F64, D], Quantity[F32, D], Option[Quantity[T, D]], or Array[Quantity[T, D]], found ",
+            );
+        }
         Err(d) => return diagnostic(&d),
     };
     // ADR 0400 gives generated methods synthetic spans. The seed reuses
