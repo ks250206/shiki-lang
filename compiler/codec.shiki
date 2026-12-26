@@ -579,7 +579,7 @@ fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Boo
       let item = match t { Ty.TyArray(x) | Ty.TyOption(x) => x, _ => t }
       let expected = units.canonical_name(units.dim(item))
       if expected == "" {
-        return Err(bad(file, s, "@serde(unit = ...) requires Quantity[F64, D], Option[Quantity[F64, D]], or Array[Quantity[F64, D]], found " + types.show(t)))
+        return Err(bad(file, s, "@serde(unit = ...) requires Quantity[F64, D], Quantity[F32, D], Option[Quantity[T, D]], or Array[Quantity[T, D]], found " + types.show(t)))
       }
       if let Some(n) = value(attrs, "serde", "unit") {
         let site = resolve.at(file, s)
@@ -588,7 +588,7 @@ fn record_wire(g: resolve.Globals, r: resolve.Record, has_default: fn(Ty) -> Boo
           Err(msg) => return Err(resolve.problem("SHK-T010", site, "invalid unit " + n.text + ": " + msg)),
         }
         if actual != expected {
-          return Err(resolve.problem("SHK-T010", site, "unit " + n.text + " has dimension " + actual + ", expected " + expected))
+          return Err(resolve.problem("SHK-T010", site, "unit " + n.text + " has dimension " + actual + ", expected " + units.display_name(expected)))
         }
       }
     }
@@ -969,4 +969,9 @@ pub fn component_type(g: resolve.Globals, t: Ty, seen: Array[String]) -> Result[
     }
   }
   Ok((text, known))
+}
+
+// An internal symbol, never a name that source can declare.
+pub fn entry_key(path: String, op: String, t: Ty) -> String {
+  "\0codec:" + path + "\0" + op + "\0" + types.show(t)
 }

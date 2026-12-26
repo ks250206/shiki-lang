@@ -23,12 +23,55 @@ pub(crate) fn modules(msg: &Value) -> Result<Modules> {
         .map(Option::unwrap_or_default)
 }
 
+pub(crate) fn guard_sources(source: &str, modules: &Modules) -> Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut inputs = Vec::with_capacity(1 + modules.len());
+        inputs.push(("@".to_owned(), source.to_owned()));
+        for (name, text) in modules {
+            inputs.push((name.clone(), text.clone()));
+        }
+        crate::frontend::guard_unmigrated_sources("notebook", &inputs, &[]).map_err(diagnostic)?;
+        if crate::frontend::primary() == "stage2"
+            && let Some(reason) = inputs.iter().find_map(|(_, text)| {
+                crate::stage2_detect::stage0_only_reason(
+                    text,
+                    crate::stage2_detect::Guidance::Syntax,
+                )
+            })
+        {
+            return Err(format!(
+                "SHK-B001 at byte 0: `shiki notebook` does not support Stage 2 syntax ({reason}) yet"
+            ));
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        if let Some(reason) = std::iter::once(source)
+            .chain(modules.values().map(String::as_str))
+            .find_map(|text| {
+                crate::stage2_detect::stage0_only_reason(
+                    text,
+                    crate::stage2_detect::Guidance::Syntax,
+                )
+            })
+        {
+            return Err(format!(
+                "SHK-B002 at byte 0: {}",
+                crate::stage2_detect::playground_stage2_unsupported_message(reason)
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn cells(
     book: &mut Notebook,
     source: &str,
     modules: Modules,
     approved: BTreeSet<String>,
 ) -> Result<Value> {
+    guard_sources(source, &modules)?;
     let cells = book
         .update_with_modules(source, modules, &approved)
         .map_err(diagnostic)?

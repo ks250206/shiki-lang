@@ -18,7 +18,7 @@ mod pattern;
 pub mod prelude;
 pub(crate) mod scientific;
 
-pub use crate::value::QUANTITY;
+pub use crate::value::{QUANTITY, QUANTITY_F32};
 mod run;
 pub mod seq;
 mod verify;
@@ -198,6 +198,8 @@ pub struct Adt {
     pub item: Named,
     pub params: Vec<Named>,
     pub shape: Shape,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub affine: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]

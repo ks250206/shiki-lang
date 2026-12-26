@@ -125,7 +125,7 @@ fn definitions(f: Function) -> Ops {
 
 // Rebuild dense value ids after deleting instructions, and remap cleanup
 // targets along with ordinary edges after deleting blocks.
-fn compact(f: Function, aliases: Ids, targets: Ids) -> Function {
+pub fn compact(f: Function, aliases: Ids, targets: Ids) -> Function {
   let mut ids: Ids = Map.new()
   for b in f.blocks {
     for p in b.params { ids = ids.insert(p.id, ids.len()) }
@@ -152,7 +152,7 @@ fn compact(f: Function, aliases: Ids, targets: Ids) -> Function {
   Function { blocks, ..f }
 }
 
-fn unreachable_blocks(f: Function) -> Function {
+pub fn unreachable_blocks(f: Function) -> Function {
   let keep = verify.reach(f.blocks, [0], true)
   let mut targets: Ids = Map.new()
   let mut blocks: Array[Block] = []
@@ -900,6 +900,10 @@ fn fusion(p: Program, f: Function) -> Function {
 const PASSES: Array[String] = ["inline", "tail-rec", "iterator-fusion", "bounds-check-elim", "const-fold", "unreachable-blocks", "escape-analysis", "dead-value-elim"]
 // Decisions of the WasmGC emitter (ADR 0372). Other backends ignore them.
 const WASM_PASSES: Array[String] = ["array-growth", "structured-control", "range-facts", "scalar-operands"]
+// `refine.elide` (ADR 0404) runs before the passes, for native code, the Core
+// VM and Core JS. A Wasm function compares its frame with the stack that is
+// left, so Wasm keeps every call.
+pub const REFINEMENT: String = "refinement-elision"
 
 fn invalid(message: String) -> resolve.Problem {
   resolve.problem("SHK-B001", resolve.Loc { file: 0, start: 0, end: 0 }, message)
@@ -930,10 +934,10 @@ pub fn disabled(spec: String) -> Result[Set[String], resolve.Problem] {
       s => s,
     }
     if name == "all" || name == "*" {
-      for pass in PASSES.concat(WASM_PASSES) { skip = skip.insert(pass) }
+      for pass in PASSES.concat(WASM_PASSES).push(REFINEMENT) { skip = skip.insert(pass) }
     } else if name == "dce" {
       skip = skip.insert("unreachable-blocks").insert("dead-value-elim")
-    } else if PASSES.contains(name) || WASM_PASSES.contains(name) { skip = skip.insert(name) } else if name != "" {
+    } else if PASSES.contains(name) || WASM_PASSES.contains(name) || name == REFINEMENT { skip = skip.insert(name) } else if name != "" {
       return Err(invalid("unknown Core IR optimization pass " + name))
     }
   }
@@ -977,7 +981,7 @@ pub fn faulty(r: Result[Program, resolve.Problem], broken: Bool) -> Result[Progr
   }
 }
 
-fn certify(p: Program) -> Result[Unit, resolve.Problem] {
+pub fn certify(p: Program) -> Result[Unit, resolve.Problem] {
   let errors = verify.verify(p)
   if errors.is_empty() { Ok(()) } else { Err(broken(p, errors[0])) }
 }
@@ -1032,7 +1036,7 @@ pub fn optimize_with_exports(input: Program, spec: String, exports: Set[String])
     assert !deletable(Op.Intrinsic(name, [0]))
   }
   assert !deletable(Op.Index(0, 1))
-  assert disabled("all").unwrap().len() == PASSES.len() + WASM_PASSES.len()
+  assert disabled("all").unwrap().len() == PASSES.len() + WASM_PASSES.len() + 1
   assert disabled("inline,tco,fusion,bce,const_fold,dce,escape").unwrap().len() == 8
   assert disabled("not-a-pass").is_err()
 }

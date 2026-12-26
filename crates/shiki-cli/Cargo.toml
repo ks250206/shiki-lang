@@ -389,6 +389,10 @@ name = "selfhost_wasm_cells"
 path = "tests/selfhost_wasm_cells.rs"
 
 [[test]]
+name = "selfhost_wasm_assoc_fn"
+path = "tests/selfhost_wasm_assoc_fn.rs"
+
+[[test]]
 name = "selfhost_wasm_async"
 path = "tests/selfhost_wasm_async.rs"
 
@@ -461,6 +465,18 @@ name = "selfhost_user_c"
 path = "tests/selfhost_user_c.rs"
 
 [[test]]
+name = "selfhost_phase17_derive_templates"
+path = "tests/selfhost_phase17_derive_templates.rs"
+
+[[test]]
+name = "selfhost_phase17_units"
+path = "tests/selfhost_phase17_units.rs"
+
+[[test]]
+name = "selfhost_phase17_units_b2_b3"
+path = "tests/selfhost_phase17_units_b2_b3.rs"
+
+[[test]]
 name = "selfhost_phase17_m0"
 path = "tests/selfhost_phase17_m0.rs"
 
@@ -471,6 +487,26 @@ path = "tests/selfhost_phase17_effects.rs"
 [[test]]
 name = "selfhost_phase17_query_api"
 path = "tests/selfhost_phase17_query_api.rs"
+
+[[test]]
+name = "selfhost_phase17_affine_borrow"
+path = "tests/selfhost_phase17_affine_borrow.rs"
+
+[[test]]
+name = "selfhost_phase17_linear"
+path = "tests/selfhost_phase17_linear.rs"
+
+[[test]]
+name = "selfhost_phase17_newtype_oneshot"
+path = "tests/selfhost_phase17_newtype_oneshot.rs"
+
+[[test]]
+name = "selfhost_phase17_lint_doc"
+path = "tests/selfhost_phase17_lint_doc.rs"
+
+[[test]]
+name = "selfhost_phase17_subcommands"
+path = "tests/selfhost_phase17_subcommands.rs"
 
 [[test]]
 name = "selfhost_tests_dir_parity"
@@ -491,3 +527,23 @@ path = "tests/selfhost_phase17_traits.rs"
 [[test]]
 name = "selfhost_phase17_dyn_generic"
 path = "tests/selfhost_phase17_dyn_generic.rs"
+
+[[test]]
+name = "selfhost_dyn_async"
+path = "tests/selfhost_dyn_async.rs"
+
+[[test]]
+name = "selfhost_typed_handlers"
+path = "tests/selfhost_typed_handlers.rs"
+
+[[test]]
+name = "selfhost_phase17_const_nat_arith"
+path = "tests/selfhost_phase17_const_nat_arith.rs"
+
+[[test]]
+name = "selfhost_phase17_refinement_elision"
+path = "tests/selfhost_phase17_refinement_elision.rs"
+
+[[test]]
+name = "policy_cli"
+path = "tests/policy_cli.rs"

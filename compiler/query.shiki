@@ -213,7 +213,7 @@ fn expand_types(meta: Metadata, m: Int, items: Array[ast.TypeExpr], active: Arra
         (next, joined(inner, performed))
       },
       ast.TypeKind.Dyn(bounds) => expand_types(meta, m, bounds.iter().flat_map(resolve.arguments).collect(), active),
-      ast.TypeKind.Const(_) | ast.TypeKind.Projection(_, _) => (meta, unexplained()),
+      ast.TypeKind.Const(_) | ast.TypeKind.NatArith(_, _, _) | ast.TypeKind.Projection(_, _) => (meta, unexplained()),
     }
     meta = next
     out = joined(out, part)
@@ -567,22 +567,38 @@ fn resolve_synthetic(entries: Array[(Span, Span)], start: Int, end: Int) -> (Int
   (s, e)
 }
 
-fn map_loc(m: SpanMapper, loc: Loc) -> Option[Loc] {
+// Map a resolved `Loc` back to original source byte offsets and
+// classify whether the span maps 1-to-1 to verbatim authored text (`"exact"`),
+// came from a synthetic/macro expansion (`"synthetic"`), or crossed a source
+// rewrite (`"transformed"`).
+fn map_loc_exact(m: SpanMapper, loc: Loc) -> (Option[Loc], String) {
   let req_file = map_file(m, loc.file)
   if req_file < 0 || req_file >= m.limits.len() {
-    return None
+    return (None, "synthetic")
   }
   let (mut s, mut e) = (loc.start, loc.end)
-  if s >= SYNTHETIC && req_file < m.synthetics.len() {
-    let resolved = resolve_synthetic(m.synthetics[req_file], s, e)
-    s = resolved.0
-    e = resolved.1
+  let mut kind = "exact"
+  if s >= SYNTHETIC || e >= SYNTHETIC {
+    kind = "synthetic"
+    if req_file < m.synthetics.len() {
+      let resolved = resolve_synthetic(m.synthetics[req_file], s, e)
+      s = resolved.0
+      e = resolved.1
+    }
   }
   if s < 0 || s >= SYNTHETIC || e < 0 || e >= SYNTHETIC {
-    return None
+    return (None, "synthetic")
   }
-  let (cs, ce) = clamp_range(s, e, m.limits[req_file])
-  Some(Loc { file: req_file, start: cs, end: ce })
+  let limit = m.limits[req_file]
+  if s < 0 || e < s || e > limit {
+    if kind == "exact" { kind = "transformed" }
+  }
+  let (cs, ce) = clamp_range(s, e, limit)
+  (Some(Loc { file: req_file, start: cs, end: ce }), kind)
+}
+
+fn map_loc(m: SpanMapper, loc: Loc) -> Option[Loc] {
+  map_loc_exact(m, loc).0
 }
 
 fn map_loc_opt(m: SpanMapper, loc: Loc) -> Option[Loc] {
@@ -619,6 +635,8 @@ struct AnalysisDiag {
   severity: String,
   message: String,
   span: Option[Loc],
+  anchor: Option[Loc],
+  span_origin: String,
   related: Array[RelatedSpan],
   fixes: Array[SuggestedFix],
 }
@@ -873,8 +891,27 @@ fn extract_quoted_after(message: String, marker: String) -> Option[String] {
   if name.is_empty() { None } else { Some(name) }
 }
 
-fn enrich_diagnostic(p: Problem, sources: Array[(String, String)], modules: Array[Module], diag_mapper: SpanMapper, mod_mapper: SpanMapper) -> AnalysisDiag {
-  let span_opt = map_loc_opt(diag_mapper, p.at)
+fn enrich_diagnostic(p: Problem, severity: String, sources: Array[(String, String)], modules: Array[Module], diag_mapper: SpanMapper, mod_mapper: SpanMapper) -> AnalysisDiag {
+  let (exact_opt, origin) = map_loc_exact(diag_mapper, p.at)
+  let mut origin_kind = origin
+  // One authored default can have several checked instances. A discard
+  // warning for one instance cannot authorize an edit to all of them.
+  if p.code == "SHK-W011" && origin == "exact" {
+    for md in modules {
+      if md.file != p.at.file { continue }
+      for tr in md.program.traits {
+        if tr.generics.is_empty() { continue }
+        for d in tr.defaults {
+          let body = md.program.arena[d.body].span
+          if body.start <= p.at.start && p.at.end <= body.end { origin_kind = "transformed" }
+        }
+      }
+    }
+  }
+  let span_opt = match exact_opt {
+    Some(l) => Some(l),
+    None => map_loc_opt(diag_mapper, p.at),
+  }
   let owner_file = match span_opt { Some(l) => l.file, None => -1 }
   let message = p.message
   let mut related: Array[RelatedSpan] = []
@@ -929,9 +966,12 @@ fn enrich_diagnostic(p: Problem, sources: Array[(String, String)], modules: Arra
       }
     }
 
-    // 4. SHK-T015 discarded pure value -> suggested `let _ = ` binding fix
-    if p.code == "SHK-T015" {
+    // 4. SHK-T015 discarded pure value / SHK-W011 discarded Result -> suggested `let _ = ` binding fix
+    if p.code == "SHK-T015" && origin_kind == "exact" {
       fixes = fixes.push(SuggestedFix { title: "Bind discarded value with 'let _ = ...'", edits: [TextEdit { span: Loc { file: span.file, start: span.start, end: span.start }, replacement: "let _ = " }] })
+    }
+    if p.code == "SHK-W011" && origin_kind == "exact" {
+      fixes = fixes.push(SuggestedFix { title: "Bind discarded Result with 'let _ = ...'", edits: [TextEdit { span: Loc { file: span.file, start: span.start, end: span.start }, replacement: "let _ = " }] })
     }
 
     // 5. SHK-E001 missing effect -> related enclosing function + suggested `effects { ... }` fix
@@ -958,20 +998,30 @@ fn enrich_diagnostic(p: Problem, sources: Array[(String, String)], modules: Arra
     }
   }
 
-  AnalysisDiag { code: p.code, severity: "error", message, span: span_opt, related, fixes }
+  AnalysisDiag { code: p.code, severity, message, span: span_opt, anchor: None, span_origin: origin_kind, related, fixes }
 }
 
 fn diag_json(d: AnalysisDiag) -> String {
-  let rels = list(d.related.iter().map(fn(r: RelatedSpan) {
-    "{\"message\":" + quote(r.message) + ",\"span\":" + loc_json(r.span.file, r.span.start, r.span.end) + "}"
-  }).collect())
-  let fixes = list(d.fixes.iter().map(fn(f: SuggestedFix) {
-    let edits = list(f.edits.iter().map(fn(e: TextEdit) {
-      "{\"span\":" + loc_json(e.span.file, e.span.start, e.span.end) + ",\"replacement\":" + quote(e.replacement) + "}"
-    }).collect())
-    "{\"title\":" + quote(f.title) + ",\"edits\":" + edits + "}"
-  }).collect())
-  "{\"code\":" + quote(d.code) + ",\"severity\":" + quote(d.severity) + ",\"message\":" + quote(d.message) + ",\"span\":" + opt_loc_json(d.span) + ",\"related\":" + rels + ",\"suggestedFixes\":" + fixes + "}"
+  let mut rel_items: Array[String] = []
+  for r in d.related {
+    rel_items = rel_items.push("{\"message\":" + quote(r.message) + ",\"span\":" + loc_json(r.span.file, r.span.start, r.span.end) + "}")
+  }
+  let mut fix_items: Array[String] = []
+  for f in d.fixes {
+    let mut edit_items: Array[String] = []
+    for e in f.edits {
+      edit_items = edit_items.push("{\"span\":" + loc_json(e.span.file, e.span.start, e.span.end) + ",\"replacement\":" + quote(e.replacement) + "}")
+    }
+    fix_items = fix_items.push("{\"title\":" + quote(f.title) + ",\"edits\":" + list(edit_items) + "}")
+  }
+  let mut out = "{\"code\":" + quote(d.code) + ",\"severity\":" + quote(d.severity) + ",\"message\":" + quote(d.message) + ",\"span\":" + opt_loc_json(d.span) + ",\"related\":" + list(rel_items) + ",\"suggestedFixes\":" + list(fix_items)
+  if let Some(a) = d.anchor {
+    out = out + ",\"anchor\":" + loc_json(a.file, a.start, a.end)
+  }
+  if d.span_origin == "synthetic" || d.span_origin == "transformed" {
+    out = out + ",\"spanOrigin\":" + quote(d.span_origin)
+  }
+  out + "}"
 }
 
 fn symbol_json(s: AnalysisSymbol) -> String {
@@ -1013,8 +1063,1632 @@ fn build_resolved_file_map(sources: Array[(String, String)], modules: Array[Modu
   (fmap, loaded_req)
 }
 
+// ---- Stage 2 lint semantic analysis & doc extraction (ADR 0407, #733) ------
+
+fn is_word_char(c: Char) -> Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn contains_word(text: String, needle: String) -> Bool {
+  if needle.is_empty() || !text.contains(needle) {
+    return false
+  }
+  let src = lexer.source_of(text)
+  let pat = lexer.source_of(needle)
+  let n = src.chars.len()
+  let m = pat.chars.len()
+  if m > n {
+    return false
+  }
+  let mut i = 0
+  while i + m <= n {
+    let mut ok = true
+    let mut j = 0
+    while j < m {
+      if src.chars[i + j] != pat.chars[j] {
+        ok = false
+        break
+      }
+      j += 1
+    }
+    if ok {
+      let left_ok = i == 0 || !is_word_char(src.chars[i - 1])
+      let right_ok = i + m == n || !is_word_char(src.chars[i + m])
+      if left_ok && right_ok {
+        return true
+      }
+    }
+    i += 1
+  }
+  false
+}
+
+fn line_ranges_of(src: lexer.Source) -> Array[(Int, Int)] {
+  let mut out: Array[(Int, Int)] = []
+  let n = src.chars.len()
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    let c = src.chars[i]
+    if c == '\r' {
+      out = out.push((start, src.offsets[i]))
+      if i + 1 < n && src.chars[i + 1] == '\n' {
+        i += 2
+      } else {
+        i += 1
+      }
+      start = src.offsets[i]
+    } else if c == '\n' {
+      out = out.push((start, src.offsets[i]))
+      i += 1
+      start = src.offsets[i]
+    } else {
+      i += 1
+    }
+  }
+  out = out.push((start, src.offsets[n]))
+  out
+}
+
+fn line_index_at(ranges: Array[(Int, Int)], byte_pos: Int) -> Int {
+  let mut lo = 0
+  let mut hi = ranges.len()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if ranges[mid].0 <= byte_pos { lo = mid + 1 } else { hi = mid }
+  }
+  if lo > 0 { lo - 1 } else { 0 }
+}
+
+fn doc_comment_with(src: lexer.Source, ranges: Array[(Int, Int)], byte_pos: Int) -> String {
+  let line_idx = line_index_at(ranges, byte_pos)
+  let mut comments: Array[String] = []
+  let mut skipping_attrs = true
+  let mut k = line_idx
+  while k > 0 {
+    k -= 1
+    let trimmed = lexer.excerpt(src, ranges[k].0, ranges[k].1).trim()
+    if skipping_attrs && trimmed.starts_with("@") {
+      continue
+    }
+    skipping_attrs = false
+    match trimmed.strip_prefix("///") {
+      Some(rest) => { comments = comments.push(rest.trim()) },
+      None => break,
+    }
+  }
+  let mut rev: Array[String] = []
+  let mut i = comments.len()
+  while i > 0 {
+    i -= 1
+    rev = rev.push(comments[i])
+  }
+  rev.join("\n")
+}
+
+fn code_tokens_of(lexed: lexer.Lexed) -> Array[lexer.Token] {
+  let mut out: Array[lexer.Token] = []
+  for t in lexed.tokens {
+    if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline || t.kind == lexer.Kind.Eof {
+      continue
+    }
+    out = out.push(t)
+  }
+  out
+}
+
+fn is_source_fn(f: Function, arena: Array[Expr], newtype_spans: Set[(Int, Int)]) -> Bool {
+  if f.signature.name.text.contains("@default$") {
+    return false
+  }
+  if f.extern_c {
+    return false
+  }
+  let ns = f.signature.name.span
+  if ns.start < 0 || ns.start >= SYNTHETIC || ns.start >= ns.end {
+    return false
+  }
+  if newtype_spans.contains((ns.start, ns.end)) {
+    return false
+  }
+  if f.body < 0 || f.body >= arena.len() {
+    return false
+  }
+  arena[f.body].span.start >= ns.end
+}
+
+fn collect_newtype_spans(p: Program) -> Set[(Int, Int)] {
+  let mut out: Set[(Int, Int)] = Set.new()
+  for s in p.structs {
+    if is_newtype_struct(s) {
+      out = out.insert((s.name.span.start, s.name.span.end))
+    }
+  }
+  out
+}
+
+fn collect_pattern_bindings(arena: Array[Expr], id: Int, out: Array[ast.Name]) -> Array[ast.Name] {
+  let mut acc = out
+  let mut stack = [id]
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let cur = stack[last]
+    stack = stack[0..<last]
+    let e = arena[cur]
+    match e.kind {
+      Syntax.Pat(ast.Pattern.Bind(n)) => { acc = acc.push(n) },
+      Syntax.Pat(ast.Pattern.At(n)) => {
+        acc = acc.push(n)
+        let mut j = e.children.len()
+        while j > 0 {
+          j -= 1
+          stack = stack.push(e.children[j])
+        }
+      },
+      Syntax.Pat(ast.Pattern.Or) => {
+        if !e.children.is_empty() {
+          stack = stack.push(e.children[0])
+        }
+      },
+      Syntax.Pat(ast.Pattern.Slice(before, rest, after)) => {
+        let mut j = after.len()
+        while j > 0 {
+          j -= 1
+          stack = stack.push(after[j])
+        }
+        if let Some(r) = rest {
+          stack = stack.push(r)
+        }
+        let mut k = before.len()
+        while k > 0 {
+          k -= 1
+          stack = stack.push(before[k])
+        }
+      },
+      Syntax.Pat(_) => {
+        let mut j = e.children.len()
+        while j > 0 {
+          j -= 1
+          stack = stack.push(e.children[j])
+        }
+      },
+      _ => (),
+    }
+  }
+  acc
+}
+
+fn collect_or_twins(arena: Array[Expr], id: Int, out: Array[(Span, Array[ast.Name])]) -> Array[(Span, Array[ast.Name])] {
+  let mut acc = out
+  let mut stack = [id]
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let cur = stack[last]
+    stack = stack[0..<last]
+    let e = arena[cur]
+    match e.kind {
+      Syntax.Pat(ast.Pattern.Or) => {
+        if e.children.len() >= 2 {
+          let first_names = collect_pattern_bindings(arena, e.children[0], [])
+          let mut rest_names: Array[ast.Name] = []
+          for alt in e.children[1..<e.children.len()] {
+            rest_names = collect_pattern_bindings(arena, alt, rest_names)
+          }
+          for n in first_names {
+            let mut same: Array[ast.Name] = []
+            for m in rest_names {
+              if m.text == n.text {
+                same = same.push(m)
+              }
+            }
+            if !same.is_empty() {
+              acc = acc.push((n.span, same))
+            }
+          }
+        }
+        let mut j = e.children.len()
+        while j > 0 {
+          j -= 1
+          stack = stack.push(e.children[j])
+        }
+      },
+      Syntax.Pat(ast.Pattern.Slice(before, rest, after)) => {
+        for p in before { stack = stack.push(p) }
+        if let Some(r) = rest { stack = stack.push(r) }
+        for p in after { stack = stack.push(p) }
+      },
+      Syntax.Pat(_) => {
+        for ch in e.children { stack = stack.push(ch) }
+      },
+      _ => (),
+    }
+  }
+  acc
+}
+
+fn collect_shorthand_spans(arena: Array[Expr], id: Int, out: Set[(Int, Int)]) -> Set[(Int, Int)] {
+  let mut acc = out
+  let mut stack = [id]
+  while !stack.is_empty() {
+    let last = stack.len() - 1
+    let cur = stack[last]
+    stack = stack[0..<last]
+    let e = arena[cur]
+    match e.kind {
+      Syntax.Pat(ast.Pattern.Record(_, _, keys)) => {
+        let mut i = 0
+        while i < e.children.len() && i < keys.len() {
+          let ch = arena[e.children[i]]
+          match ch.kind {
+            Syntax.Pat(ast.Pattern.Bind(n)) if n.text == keys[i] => {
+              acc = acc.insert((n.span.start, n.span.end))
+            },
+            _ => (),
+          }
+          stack = stack.push(e.children[i])
+          i += 1
+        }
+      },
+      Syntax.Pat(ast.Pattern.Slice(before, rest, after)) => {
+        for p in before { stack = stack.push(p) }
+        if let Some(r) = rest { stack = stack.push(r) }
+        for p in after { stack = stack.push(p) }
+      },
+      Syntax.Pat(_) => {
+        for ch in e.children { stack = stack.push(ch) }
+      },
+      _ => (),
+    }
+  }
+  acc
+}
+
+fn stmt_span_of(arena: Array[Expr], id: Int) -> Span {
+  let e = arena[id]
+  match e.kind {
+    Syntax.Stmt(Statement.Let(n, _, _)) => {
+      let val = e.children[e.children.len() - 1]
+      Span { start: n.span.start, end: arena[val].span.end }
+    },
+    Syntax.Stmt(Statement.Bind) => {
+      let pat = e.children[0]
+      let val = e.children[e.children.len() - 1]
+      Span { start: arena[pat].span.start, end: arena[val].span.end }
+    },
+    Syntax.Stmt(Statement.Assign(_)) => {
+      let lhs = e.children[0]
+      let rhs = e.children[e.children.len() - 1]
+      Span { start: arena[lhs].span.start, end: arena[rhs].span.end }
+    },
+    Syntax.Stmt(Statement.Assert) | Syntax.Stmt(Statement.Discard) => arena[e.children[0]].span,
+    _ => e.span,
+  }
+}
+
+fn is_diverging_expr(arena: Array[Expr], md_file: Int, id: Int, type_by_packed: Map[Int, types.Ty]) -> Bool {
+  let e = arena[id]
+  match e.kind {
+    Syntax.Expr(ExprKind.Return) | Syntax.Expr(ExprKind.Break) | Syntax.Expr(ExprKind.Continue) | Syntax.Expr(ExprKind.LabeledExit(_, _)) => true,
+    _ => match type_by_packed.get(resolve.packed(resolve.at(md_file, e.span))) {
+      Some(types.Ty.TyNever) => true,
+      _ => false,
+    },
+  }
+}
+
+fn root_assign_var(arena: Array[Expr], id: Int) -> Option[ast.Name] {
+  let mut cur = id
+  loop {
+    let e = arena[cur]
+    match e.kind {
+      Syntax.PlaceField(_) | Syntax.PlaceIndex => {
+        if e.children.is_empty() {
+          return None
+        }
+        cur = e.children[0]
+      },
+      Syntax.Expr(ExprKind.Var(n)) => return Some(n),
+      _ => return None,
+    }
+  }
+}
+
+fn is_shorthand_in_source(orig_src: lexer.Source, code_tokens: Array[lexer.Token], start: Int) -> Bool {
+  let mut prev_idx = -1
+  let mut i = 0
+  while i < code_tokens.len() && code_tokens[i].end <= start {
+    prev_idx = i
+    i += 1
+  }
+  if prev_idx < 0 {
+    return false
+  }
+  let mut w = lexer.text(orig_src, code_tokens[prev_idx])
+  if w == "mut" && prev_idx > 0 {
+    w = lexer.text(orig_src, code_tokens[prev_idx - 1])
+  }
+  w != ":"
+}
+
+fn rename_pattern_edits(orig_src: lexer.Source, code_tokens: Array[lexer.Token], loc: Loc, name_text: String, is_short_cand: Bool) -> Array[TextEdit] {
+  if !is_short_cand || !is_shorthand_in_source(orig_src, code_tokens, loc.start) {
+    return [TextEdit { span: Loc { file: 0, start: loc.start, end: loc.start }, replacement: "_" }]
+  }
+  let mut prev_idx = -1
+  let mut i = 0
+  while i < code_tokens.len() && code_tokens[i].end <= loc.start {
+    prev_idx = i
+    i += 1
+  }
+  if prev_idx >= 0 && lexer.text(orig_src, code_tokens[prev_idx]) == "mut" {
+    let mt = code_tokens[prev_idx]
+    return [
+      TextEdit { span: Loc { file: 0, start: mt.start, end: mt.start }, replacement: name_text + ": " },
+      TextEdit { span: Loc { file: 0, start: loc.start, end: loc.start }, replacement: "_" },
+    ]
+  }
+  [TextEdit { span: Loc { file: 0, start: loc.end, end: loc.end }, replacement: ": _" + name_text }]
+}
+
+fn captures_in_ranges(orig_src: lexer.Source, fn_ranges: Array[(Int, Int)], byte_pos: Int, name_text: String) -> Bool {
+  let renamed = "_" + name_text
+  for (rs, re) in fn_ranges {
+    if rs <= byte_pos && byte_pos < re {
+      let body_text = lexer.excerpt(orig_src, rs, re)
+      if contains_word(body_text, renamed) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn import_line_edits(orig_src: lexer.Source, ranges: Array[(Int, Int)], span: Loc) -> Array[TextEdit] {
+  let idx = line_index_at(ranges, span.start)
+  let ls = ranges[idx].0
+  let mut le = ranges[idx].1
+  let total = orig_src.offsets[orig_src.chars.len()]
+  if idx + 1 < ranges.len() {
+    le = ranges[idx + 1].0
+  } else {
+    le = total
+  }
+  let line = lexer.excerpt(orig_src, ls, le)
+  let whole = line.trim_start().starts_with("import ") && !line.contains(";") && (line.contains("{") == line.contains("}"))
+  if whole {
+    [TextEdit { span: Loc { file: 0, start: ls, end: le }, replacement: "" }]
+  } else {
+    []
+  }
+}
+
+fn trailing_horiz_ws(orig_src: lexer.Source, byte_pos: Int) -> Int {
+  let n = orig_src.chars.len()
+  let mut i = 0
+  while i < n && orig_src.offsets[i] < byte_pos { i += 1 }
+  while i < n && (orig_src.chars[i] == ' ' || orig_src.chars[i] == '\t') { i += 1 }
+  orig_src.offsets[i]
+}
+
+fn only_chars_in(s: String, allow_nl: Bool) -> Bool {
+  for c in s.chars() {
+    if c == ' ' || c == '\t' { continue }
+    if allow_nl && (c == '\n' || c == '\r') { continue }
+    return false
+  }
+  true
+}
+
+fn selected_import_edits(orig_src: lexer.Source, code_tokens: Array[lexer.Token], span: Loc) -> Array[TextEdit] {
+  let mut after_idx = -1
+  let mut i = 0
+  while i < code_tokens.len() {
+    if code_tokens[i].start >= span.end {
+      after_idx = i
+      break
+    }
+    i += 1
+  }
+  if after_idx >= 0 && lexer.text(orig_src, code_tokens[after_idx]) == "," {
+    let comma = code_tokens[after_idx]
+    let end = trailing_horiz_ws(orig_src, comma.end)
+    let between = lexer.excerpt(orig_src, span.end, comma.start)
+    if only_chars_in(between, false) {
+      return [TextEdit { span: Loc { file: 0, start: span.start, end }, replacement: "" }]
+    }
+    return [
+      TextEdit { span, replacement: "" },
+      TextEdit { span: Loc { file: 0, start: comma.start, end }, replacement: "" },
+    ]
+  }
+  let mut before_idx = -1
+  let mut j = code_tokens.len()
+  while j > 0 {
+    j -= 1
+    if code_tokens[j].end <= span.start {
+      before_idx = j
+      break
+    }
+  }
+  if before_idx >= 0 && lexer.text(orig_src, code_tokens[before_idx]) == "," {
+    let comma = code_tokens[before_idx]
+    let between = lexer.excerpt(orig_src, comma.end, span.start)
+    if only_chars_in(between, true) {
+      return [TextEdit { span: Loc { file: 0, start: comma.start, end: span.end }, replacement: "" }]
+    }
+    return [
+      TextEdit { span: Loc { file: 0, start: comma.start, end: trailing_horiz_ws(orig_src, comma.end) }, replacement: "" },
+      TextEdit { span, replacement: "" },
+    ]
+  }
+  [TextEdit { span, replacement: "" }]
+}
+
+// ---- SHK-W009: exhaustive integer ranges / literals -----------------------
+
+fn int_domain(ty: types.Ty) -> Option[(Int, Int)] {
+  match ty {
+    types.Ty.TyInt => Some((-9223372036854775807 - 1, 9223372036854775807)),
+    types.Ty.TyFixed(w) => match w {
+      "I8" => Some((-128, 127)),
+      "I16" => Some((-32768, 32767)),
+      "I32" => Some((-2147483648, 2147483647)),
+      "I64" => Some((-9223372036854775807 - 1, 9223372036854775807)),
+      "U8" => Some((0, 255)),
+      "U16" => Some((0, 65535)),
+      "U32" => Some((0, 4294967295)),
+      _ => None,
+    },
+    _ => None,
+  }
+}
+
+fn pat_int_value(arena: Array[Expr], id: Int) -> Option[Int] {
+  match arena[id].kind {
+    Syntax.Pat(ast.Pattern.Lit(lexer.Literal.Int(n))) => Some(n),
+    Syntax.Pat(ast.Pattern.Lit(lexer.Literal.Fixed(_, dec))) => dec.to_int(),
+    _ => None,
+  }
+}
+
+fn pat_int_intervals(arena: Array[Expr], id: Int, out: Array[(Int, Int)]) -> Array[(Int, Int)] {
+  let e = arena[id]
+  match e.kind {
+    Syntax.Pat(ast.Pattern.At(_)) => if e.children.is_empty() { out } else { pat_int_intervals(arena, e.children[0], out) },
+    Syntax.Pat(ast.Pattern.Or) => {
+      let mut acc = out
+      for ch in e.children { acc = pat_int_intervals(arena, ch, acc) }
+      acc
+    },
+    Syntax.Pat(ast.Pattern.Lit(_)) => match pat_int_value(arena, id) {
+      Some(n) => out.push((n, n)),
+      None => out,
+    },
+    Syntax.Pat(ast.Pattern.Range(inclusive)) => {
+      if e.children.len() == 2 {
+        match (pat_int_value(arena, e.children[0]), pat_int_value(arena, e.children[1])) {
+          (Some(a), Some(b)) => {
+            if inclusive {
+              if a <= b { out.push((a, b)) } else { out }
+            } else if a < b {
+              out.push((a, b - 1))
+            } else {
+              out
+            }
+          },
+          _ => out,
+        }
+      } else {
+        out
+      }
+    },
+    _ => out,
+  }
+}
+
+fn intervals_cover_all(intervals: Array[(Int, Int)], lo_min: Int, hi_max: Int) -> Bool {
+  if intervals.is_empty() {
+    return false
+  }
+  let sorted = intervals.sort_by_key(fn(iv: (Int, Int)) { (iv.0, iv.1) })
+  let mut have = false
+  let mut cur_hi = lo_min
+  for (a, b) in sorted {
+    if b < lo_min || a > hi_max { continue }
+    let cl_a = if a < lo_min { lo_min } else { a }
+    let cl_b = if b > hi_max { hi_max } else { b }
+    if !have {
+      if cl_a > lo_min {
+        return false
+      }
+      have = true
+      cur_hi = cl_b
+    } else {
+      if cl_a > cur_hi + 1 {
+        return false
+      }
+      if cl_b > cur_hi { cur_hi = cl_b }
+    }
+    if cur_hi >= hi_max {
+      return true
+    }
+  }
+  have && cur_hi >= hi_max
+}
+
+// ---- SHK-W010: lost groups (`group_by_key` -> Map without sort) -----------
+
+fn is_seq_ty(ty: Option[types.Ty]) -> Bool {
+  match ty {
+    Some(types.Ty.TyArray(_)) | Some(types.Ty.TyIter(_)) => true,
+    _ => false,
+  }
+}
+
+fn find_unsorted_group_by_key(arena: Array[Expr], md_file: Int, start_id: Int, type_by_packed: Map[Int, types.Ty]) -> Option[ast.Name] {
+  let mut cur = start_id
+  loop {
+    let e = arena[cur]
+    match e.kind {
+      Syntax.Expr(ExprKind.Method(name)) if !e.children.is_empty() => {
+        let base = e.children[0]
+        if !is_seq_ty(type_by_packed.get(resolve.packed(resolve.at(md_file, arena[base].span)))) {
+          return None
+        }
+        if name.text == "iter" {
+          cur = base
+          continue
+        }
+        if name.text == "group_by_key" {
+          let mut src = base
+          loop {
+            let se = arena[src]
+            match se.kind {
+              Syntax.Expr(ExprKind.Method(prev)) if !se.children.is_empty() => {
+                if prev.text.starts_with("sort") {
+                  return None
+                }
+                src = se.children[0]
+              },
+              _ => return Some(name),
+            }
+          }
+        }
+        return None
+      },
+      _ => return None,
+    }
+  }
+}
+
+fn collect_lint_warnings(
+  sources: Array[(String, String)],
+  checked: infer.Checked,
+  mapper: SpanMapper,
+) -> Array[AnalysisDiag] {
+  let mut entry_opt: Option[Module] = None
+  for md in checked.g.modules {
+    if map_file(mapper, md.file) == 0 {
+      entry_opt = Some(md)
+      break
+    }
+  }
+  let md = match entry_opt {
+    Some(m) => m,
+    None => return [],
+  }
+  let orig_text = sources[0].1
+  let orig_lexed = lexer.lex(orig_text)
+  let orig_src = orig_lexed.source
+  let orig_code_tokens = code_tokens_of(orig_lexed)
+  let orig_ranges = line_ranges_of(orig_src)
+  let p = md.program
+  let arena = p.arena
+  let newtype_spans = collect_newtype_spans(p)
+
+  // Build full reference map (including synthetic usage sites so macro uses count!)
+  // and track file-0 local spans + cross-file reference targets.
+  let mut all_refs: Map[Int, Array[Loc]] = Map.new()
+  let mut local_file0_spans: Set[(Int, Int)] = Set.new()
+  let mut cross_file_targets: Set[Int] = Set.new()
+  let mut cross_file_target_locs: Set[Int] = Set.new()
+  for (site, target) in checked.defs {
+    if site != target {
+      let tk = resolve.packed(target)
+      let prev = all_refs.get(tk).unwrap_or([])
+      all_refs = all_refs.insert(tk, prev.push(site))
+    }
+    let sf = map_file(mapper, site.file)
+    let tf = map_file(mapper, target.file)
+    if sf == 0 && tf == 0 && site.start >= 0 && site.start < SYNTHETIC && target.start >= 0 && target.start < SYNTHETIC {
+      if let Some(ms) = map_loc(mapper, site) {
+        local_file0_spans = local_file0_spans.insert((ms.start, ms.end))
+      }
+      if let Some(mt) = map_loc(mapper, target) {
+        local_file0_spans = local_file0_spans.insert((mt.start, mt.end))
+      }
+    }
+    if sf == 0 && target.file != md.file {
+      cross_file_targets = cross_file_targets.insert(target.file)
+      cross_file_target_locs = cross_file_target_locs.insert(resolve.packed(target))
+    }
+  }
+
+  let mut type_by_packed: Map[Int, types.Ty] = Map.new()
+  for (at, ty) in checked.types {
+    if at.file == md.file {
+      type_by_packed = type_by_packed.insert(resolve.packed(at), ty)
+    }
+  }
+
+  // Collect source functions and their original byte ranges (for `captures` check).
+  let mut source_fns: Array[Function] = []
+  let mut fn_ranges: Array[(Int, Int)] = []
+  for f in p.functions {
+    if is_source_fn(f, arena, newtype_spans) {
+      source_fns = source_fns.push(f)
+      if let Some(ns) = map_loc(mapper, resolve.at(md.file, f.signature.name.span)) {
+        if let Some(bs) = map_loc(mapper, resolve.at(md.file, arena[f.body].span)) {
+          fn_ranges = fn_ranges.push((ns.start, bs.end))
+        }
+      }
+    }
+  }
+  for imp in p.impls {
+    if imp.derived { continue }
+    for m in imp.methods {
+      if is_source_fn(m, arena, newtype_spans) {
+        source_fns = source_fns.push(m)
+        if let Some(ns) = map_loc(mapper, resolve.at(md.file, m.signature.name.span)) {
+          if let Some(bs) = map_loc(mapper, resolve.at(md.file, arena[m.body].span)) {
+            fn_ranges = fn_ranges.push((ns.start, bs.end))
+          }
+        }
+      }
+    }
+  }
+
+  let mut out: Array[AnalysisDiag] = []
+
+  // ---- SHK-W001: unused parameters ----------------------------------------
+  for f in source_fns {
+    let fn_anchor = map_loc(mapper, resolve.at(md.file, f.signature.name.span))
+    for param in f.signature.params {
+      let n = param.name
+      if n.text.starts_with("_") || n.text == "self" || n.text.starts_with("param$") || n.text.starts_with("@") || n.span.start < 0 || n.span.start >= SYNTHETIC || n.span.start >= n.span.end {
+        continue
+      }
+      let pk = resolve.packed(resolve.at(md.file, n.span))
+      if !all_refs.get(pk).unwrap_or([]).is_empty() {
+        continue
+      }
+      let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, n.span))
+      let span = match span_opt { Some(l) => l, None => continue }
+      let mut fixes: Array[SuggestedFix] = []
+      if origin_kind == "exact" && !captures_in_ranges(orig_src, fn_ranges, span.start, n.text) {
+        fixes = fixes.push(SuggestedFix { title: "Prefix unused parameter with '_'", edits: [TextEdit { span: Loc { file: 0, start: span.start, end: span.start }, replacement: "_" }] })
+      }
+      out = out.push(AnalysisDiag { code: "SHK-W001", severity: "warning", message: "unused parameter " + n.text, span: Some(span), anchor: fn_anchor, span_origin: origin_kind, related: [], fixes })
+    }
+  }
+
+  // ---- SHK-W003, SHK-W004, SHK-W007, SHK-W009, SHK-W010 -------------------
+  let mut lets: Array[(Bool, ast.Name)] = []
+  let mut bound: Array[ast.Name] = []
+  let mut shorthands: Set[(Int, Int)] = Set.new()
+  let mut or_twins: Array[(Span, Array[ast.Name])] = []
+  let mut assigned_sites: Set[Int] = Set.new()
+  let mut unreachable_spans: Array[Span] = []
+
+  for f in source_fns {
+    let mut stack = [f.body]
+    let mut visited: Set[Int] = Set.new()
+    while !stack.is_empty() {
+      let last = stack.len() - 1
+      let cur = stack[last]
+      stack = stack[0..<last]
+      if cur < 0 || cur >= arena.len() || visited.contains(cur) { continue }
+      visited = visited.insert(cur)
+      let e = arena[cur]
+      match e.kind {
+        Syntax.Stmt(Statement.Let(n, _, mutable)) => {
+          lets = lets.push((mutable, n))
+        },
+        Syntax.Stmt(Statement.Bind) => {
+          if !e.children.is_empty() {
+            let pid = e.children[0]
+            shorthands = collect_shorthand_spans(arena, pid, shorthands)
+            or_twins = collect_or_twins(arena, pid, or_twins)
+            bound = collect_pattern_bindings(arena, pid, bound)
+          }
+        },
+        Syntax.Stmt(Statement.Assign(_)) => {
+          if !e.children.is_empty() {
+            if let Some(v) = root_assign_var(arena, e.children[0]) {
+              assigned_sites = assigned_sites.insert(resolve.packed(resolve.at(md.file, v.span)))
+            }
+          }
+        },
+        Syntax.Expr(ExprKind.Block) => {
+          let mut idx = 0
+          while idx < e.children.len() {
+            let sid = e.children[idx]
+            match arena[sid].kind {
+              Syntax.Stmt(Statement.Discard) if !arena[sid].children.is_empty() => {
+                let vid = arena[sid].children[0]
+                if is_diverging_expr(arena, md.file, vid, type_by_packed) && idx + 1 < e.children.len() {
+                  unreachable_spans = unreachable_spans.push(stmt_span_of(arena, e.children[idx + 1]))
+                  break
+                }
+              },
+              _ => (),
+            }
+            idx += 1
+          }
+        },
+        Syntax.Expr(ExprKind.Match(arms)) => {
+          let scrut_ty = if !e.children.is_empty() { type_by_packed.get(resolve.packed(resolve.at(md.file, arena[e.children[0]].span))) } else { None }
+          let dom = match scrut_ty { Some(t) => int_domain(t), None => None }
+          let mut covered: Array[(Int, Int)] = []
+          for arm in arms {
+            if !arm.implicit {
+              shorthands = collect_shorthand_spans(arena, arm.pattern, shorthands)
+              or_twins = collect_or_twins(arena, arm.pattern, or_twins)
+              bound = collect_pattern_bindings(arena, arm.pattern, bound)
+              if let Some((dmin, dmax)) = dom {
+                if intervals_cover_all(covered, dmin, dmax) {
+                  let pspan = arena[arm.pattern].span
+                  if pspan.start >= 0 && pspan.start < SYNTHETIC {
+                    let (loc_opt, okind) = map_loc_exact(mapper, resolve.at(md.file, pspan))
+                    if let Some(l) = loc_opt {
+                      out = out.push(AnalysisDiag { code: "SHK-W009", severity: "warning", message: "unreachable match arm: earlier integer ranges and literals match every value", span: Some(l), anchor: None, span_origin: okind, related: [], fixes: [] })
+                    }
+                  }
+                }
+              }
+            }
+            if dom.is_some() && arm.guard.is_none() {
+              covered = pat_int_intervals(arena, arm.pattern, covered)
+            }
+            if let Some(g) = arm.guard { stack = stack.push(g) }
+            stack = stack.push(arm.body)
+          }
+        },
+        Syntax.Expr(ExprKind.For(_)) => {
+          if !e.children.is_empty() {
+            let pid = e.children[0]
+            shorthands = collect_shorthand_spans(arena, pid, shorthands)
+            or_twins = collect_or_twins(arena, pid, or_twins)
+            bound = collect_pattern_bindings(arena, pid, bound)
+          }
+        },
+        Syntax.Expr(ExprKind.Method(mname)) if (mname.text == "to_map" || mname.text == "to_sorted_map") && !e.children.is_empty() => {
+          let base = e.children[0]
+          match type_by_packed.get(resolve.packed(resolve.at(md.file, arena[base].span))) {
+            Some(types.Ty.TyIter(_)) => {
+              if let Some(gbk) = find_unsorted_group_by_key(arena, md.file, base, type_by_packed) {
+                let (loc_opt, okind) = map_loc_exact(mapper, resolve.at(md.file, gbk.span))
+                if let Some(l) = loc_opt {
+                  out = out.push(AnalysisDiag { code: "SHK-W010", severity: "warning", message: "group_by_key groups only adjacent elements, so this map keeps the last group of each key; use group_by(f) to group all elements", span: Some(l), anchor: None, span_origin: okind, related: [], fixes: [] })
+                }
+              }
+            },
+            _ => (),
+          }
+        },
+        Syntax.Expr(ExprKind.Call(cname)) if (cname.text == "Map.from" || cname.text == "SortedMap.from") && !e.children.is_empty() => {
+          if let Some(gbk) = find_unsorted_group_by_key(arena, md.file, e.children[0], type_by_packed) {
+            let (loc_opt, okind) = map_loc_exact(mapper, resolve.at(md.file, gbk.span))
+            if let Some(l) = loc_opt {
+              out = out.push(AnalysisDiag { code: "SHK-W010", severity: "warning", message: "group_by_key groups only adjacent elements, so this map keeps the last group of each key; use group_by(f) to group all elements", span: Some(l), anchor: None, span_origin: okind, related: [], fixes: [] })
+            }
+          }
+        },
+        _ => (),
+      }
+      for ch in e.children { stack = stack.push(ch) }
+    }
+  }
+
+  let mut bound_spans: Set[(Int, Int)] = Set.new()
+  let mut dedup_bound: Array[ast.Name] = []
+  for bn in bound.sort_by_key(fn(n: ast.Name) { (n.span.start, n.span.end) }) {
+    let key = (bn.span.start, bn.span.end)
+    if !bound_spans.contains(key) {
+      bound_spans = bound_spans.insert(key)
+      dedup_bound = dedup_bound.push(bn)
+    }
+  }
+
+  for (mutable, n) in lets {
+    if n.text.starts_with("_") || n.text.starts_with("$") || n.text.starts_with("@") || n.text == "self" || n.span.start < 0 || n.span.start >= SYNTHETIC || n.span.start >= n.span.end {
+      continue
+    }
+    let uses = all_refs.get(resolve.packed(resolve.at(md.file, n.span))).unwrap_or([])
+    if uses.is_empty() {
+      if bound_spans.contains((n.span.start, n.span.end)) { continue }
+      let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, n.span))
+      let span = match span_opt { Some(l) => l, None => continue }
+      let mut fixes: Array[SuggestedFix] = []
+      if origin_kind == "exact" && !captures_in_ranges(orig_src, fn_ranges, span.start, n.text) {
+        fixes = fixes.push(SuggestedFix { title: "Prefix unused variable with '_'", edits: [TextEdit { span: Loc { file: 0, start: span.start, end: span.start }, replacement: "_" }] })
+      }
+      out = out.push(AnalysisDiag { code: "SHK-W003", severity: "warning", message: "unused variable " + n.text, span: Some(span), anchor: None, span_origin: origin_kind, related: [], fixes })
+    } else if mutable {
+      let mut was_assigned = false
+      for u in uses {
+        if assigned_sites.contains(resolve.packed(u)) {
+          was_assigned = true
+          break
+        }
+      }
+      if !was_assigned {
+        let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, n.span))
+        let span = match span_opt { Some(l) => l, None => continue }
+        let mut fixes: Array[SuggestedFix] = []
+        if origin_kind == "exact" {
+          let mut j = orig_code_tokens.len()
+          while j > 0 {
+            j -= 1
+            let tk = orig_code_tokens[j]
+            if tk.end <= span.start && lexer.text(orig_src, tk) == "mut" {
+              fixes = fixes.push(SuggestedFix { title: "Remove unnecessary 'mut'", edits: [TextEdit { span: Loc { file: 0, start: tk.start, end: span.start }, replacement: "" }] })
+              break
+            }
+          }
+        }
+        out = out.push(AnalysisDiag { code: "SHK-W004", severity: "warning", message: "variable " + n.text + " is never reassigned; remove mut", span: Some(span), anchor: None, span_origin: origin_kind, related: [], fixes })
+      }
+    }
+  }
+
+  for n in dedup_bound {
+    if n.text.starts_with("_") || n.text.starts_with("$") || n.text.starts_with("@") || n.text == "self" || n.span.start < 0 || n.span.start >= SYNTHETIC || n.span.start >= n.span.end {
+      continue
+    }
+    let uses = all_refs.get(resolve.packed(resolve.at(md.file, n.span))).unwrap_or([])
+    if !uses.is_empty() { continue }
+    let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, n.span))
+    let span = match span_opt { Some(l) => l, None => continue }
+    let mut fixes: Array[SuggestedFix] = []
+    if origin_kind == "exact" && !captures_in_ranges(orig_src, fn_ranges, span.start, n.text) {
+      let mut edits = rename_pattern_edits(orig_src, orig_code_tokens, span, n.text, shorthands.contains((n.span.start, n.span.end)))
+      let mut all_exact = true
+      for (first_sp, twins) in or_twins {
+        if first_sp == n.span {
+          for tw in twins {
+            let (t_opt, t_kind) = map_loc_exact(mapper, resolve.at(md.file, tw.span))
+            match t_opt {
+              Some(tl) if t_kind == "exact" => {
+                edits = edits.concat(rename_pattern_edits(orig_src, orig_code_tokens, tl, tw.text, shorthands.contains((tw.span.start, tw.span.end))))
+              },
+              _ => { all_exact = false },
+            }
+          }
+        }
+      }
+      if all_exact && !edits.is_empty() {
+        fixes = fixes.push(SuggestedFix { title: "Prefix unused variable with '_'", edits })
+      }
+    }
+    out = out.push(AnalysisDiag { code: "SHK-W003", severity: "warning", message: "unused variable " + n.text, span: Some(span), anchor: None, span_origin: origin_kind, related: [], fixes })
+  }
+
+  for us in unreachable_spans {
+    if us.start < 0 || us.start >= SYNTHETIC { continue }
+    let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, us))
+    if let Some(span) = span_opt {
+      out = out.push(AnalysisDiag { code: "SHK-W007", severity: "warning", message: "unreachable code", span: Some(span), anchor: None, span_origin: origin_kind, related: [], fixes: [] })
+    }
+  }
+
+  // ---- SHK-W005: unused imports -------------------------------------------
+  if !p.imports.is_empty() {
+    let mut after = 0
+    for imp in p.imports {
+      if imp.alias.text.starts_with("#") { continue }
+      if let Some(al) = map_loc(mapper, resolve.at(md.file, imp.alias.span)) {
+        if al.end > after { after = al.end }
+      }
+      for nm in imp.names {
+        if let Some(nl) = map_loc(mapper, resolve.at(md.file, nm.span)) {
+          if nl.end > after { after = nl.end }
+        }
+      }
+    }
+    // Add all declaration name spans in file 0 to `local_file0_spans` (#407).
+    let mut decl_spans = local_file0_spans
+    for s in p.structs {
+      if let Some(l) = map_loc(mapper, resolve.at(md.file, s.name.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
+      for fld in s.fields {
+        if let Some(l) = map_loc(mapper, resolve.at(md.file, fld.name.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
+      }
+    }
+    for en in p.enums {
+      if let Some(l) = map_loc(mapper, resolve.at(md.file, en.name.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
+      for v in en.variants {
+        if let Some(l) = map_loc(mapper, resolve.at(md.file, v.name.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
+      }
+    }
+    for tr in p.traits.concat(p.templates) {
+      if let Some(l) = map_loc(mapper, resolve.at(md.file, tr.name.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
+    }
+    for al in p.aliases {
+      if let Some(l) = map_loc(mapper, resolve.at(md.file, al.name.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
+    }
+    for c in p.consts {
+      if let Some(l) = map_loc(mapper, resolve.at(md.file, c.name.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
+    }
+    for f in source_fns {
+      if let Some(l) = map_loc(mapper, resolve.at(md.file, f.signature.name.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
+      for pr in f.signature.params {
+        if let Some(l) = map_loc(mapper, resolve.at(md.file, pr.name.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
+      }
+    }
+    for (_, ln) in lets {
+      if let Some(l) = map_loc(mapper, resolve.at(md.file, ln.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
+    }
+    for bn in dedup_bound {
+      if let Some(l) = map_loc(mapper, resolve.at(md.file, bn.span)) { decl_spans = decl_spans.insert((l.start, l.end)) }
+    }
+
+    let mut mod_file_by_path: Map[String, Int] = Map.new()
+    for om in checked.g.modules {
+      mod_file_by_path = mod_file_by_path.insert(om.path, om.file)
+    }
+
+    let is_token_used = fn(name_text: String) -> Bool {
+      let mut idx = 0
+      while idx < orig_code_tokens.len() {
+        let tk = orig_code_tokens[idx]
+        if tk.start >= after && tk.kind == lexer.Kind.Ident && lexer.text(orig_src, tk) == name_text && !decl_spans.contains((tk.start, tk.end)) {
+          let dot_before = idx > 0 && lexer.text(orig_src, orig_code_tokens[idx - 1]) == "."
+          if !dot_before {
+            return true
+          }
+        }
+        idx += 1
+      }
+      false
+    }
+
+    for imp in p.imports {
+      // Hidden prelude imports (`#octets`, `#events`) are synthesized by the
+      // resolver and are never user-written imports.
+      if imp.alias.text.starts_with("#") {
+        continue
+      }
+      if imp.names.is_empty() {
+        let used = is_token_used(imp.alias.text)
+        if !used {
+          let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, imp.alias.span))
+          if let Some(span) = span_opt {
+            let mut fixes: Array[SuggestedFix] = []
+            if origin_kind == "exact" {
+              let edits = import_line_edits(orig_src, orig_ranges, span)
+              if !edits.is_empty() {
+                fixes = fixes.push(SuggestedFix { title: "Remove unused import", edits })
+              }
+            }
+            out = out.push(AnalysisDiag { code: "SHK-W005", severity: "warning", message: "unused import " + imp.path, span: Some(span), anchor: None, span_origin: origin_kind, related: [], fixes })
+          }
+        }
+        continue
+      }
+      if imp.visibility == Visibility.Public {
+        continue
+      }
+      let mut unused_names: Array[ast.Name] = []
+      for nm in imp.names {
+        let mut used = is_token_used(nm.text)
+        if !used {
+          let target_path = md.selected.get(nm.text).unwrap_or(imp.path)
+          for om in checked.g.modules {
+            if om.path == target_path {
+              for of in om.program.functions {
+                if of.signature.name.text == nm.text && cross_file_target_locs.contains(resolve.packed(resolve.at(om.file, of.signature.name.span))) {
+                  used = true
+                }
+              }
+              for oc in om.program.consts {
+                if oc.name.text == nm.text && cross_file_target_locs.contains(resolve.packed(resolve.at(om.file, oc.name.span))) {
+                  used = true
+                }
+              }
+            }
+          }
+        }
+        if !used {
+          unused_names = unused_names.push(nm)
+        }
+      }
+      if unused_names.len() == imp.names.len() && !unused_names.is_empty() {
+        let (first_opt, first_kind) = map_loc_exact(mapper, resolve.at(md.file, unused_names[0].span))
+        let whole_edits = match first_opt {
+          Some(fl) if first_kind == "exact" => import_line_edits(orig_src, orig_ranges, fl),
+          _ => [],
+        }
+        for nm in unused_names {
+          let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, nm.span))
+          if let Some(span) = span_opt {
+            let mut fixes: Array[SuggestedFix] = []
+            if origin_kind == "exact" && !whole_edits.is_empty() {
+              fixes = fixes.push(SuggestedFix { title: "Remove unused import", edits: whole_edits })
+            }
+            out = out.push(AnalysisDiag { code: "SHK-W005", severity: "warning", message: "unused import " + imp.path + "." + nm.text, span: Some(span), anchor: None, span_origin: origin_kind, related: [], fixes })
+          }
+        }
+      } else {
+        for nm in unused_names {
+          let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, nm.span))
+          if let Some(span) = span_opt {
+            let mut fixes: Array[SuggestedFix] = []
+            if origin_kind == "exact" {
+              let edits = selected_import_edits(orig_src, orig_code_tokens, span)
+              if !edits.is_empty() {
+                fixes = fixes.push(SuggestedFix { title: "Remove unused import", edits })
+              }
+            }
+            out = out.push(AnalysisDiag { code: "SHK-W005", severity: "warning", message: "unused import " + imp.path + "." + nm.text, span: Some(span), anchor: None, span_origin: origin_kind, related: [], fixes })
+          }
+        }
+      }
+    }
+  }
+
+  // ---- SHK-W006: dead private functions -----------------------------------
+  let mut has_entry_or_test = false
+  for f in p.functions {
+    if f.signature.name.span.start < 0 || f.signature.name.span.start >= SYNTHETIC { continue }
+    if f.test || f.signature.name.text == "main" {
+      has_entry_or_test = true
+      break
+    }
+  }
+  if has_entry_or_test {
+    for f in p.functions {
+      let n = f.signature.name
+      let is_ghost = f.is_lemma || f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" || a.name.text == "lemma" })
+      if is_public(f.visibility) || f.test || is_ghost || f.extern_c || n.span.start < 0 || n.span.start >= SYNTHETIC || n.span.start >= n.span.end || n.text == "main" || n.text.starts_with("_") || n.text.contains("@") || n.text.contains("$") {
+        continue
+      }
+      if f.body < 0 || f.body >= arena.len() || arena[f.body].span.start < n.span.end {
+        continue
+      }
+      let bspan = arena[f.body].span
+      let uses = all_refs.get(resolve.packed(resolve.at(md.file, n.span))).unwrap_or([])
+      let mut called_outside = false
+      for u in uses {
+        if u.file != md.file || u.start < bspan.start || u.start >= bspan.end {
+          called_outside = true
+          break
+        }
+      }
+      if !called_outside {
+        let (span_opt, origin_kind) = map_loc_exact(mapper, resolve.at(md.file, n.span))
+        if let Some(span) = span_opt {
+          out = out.push(AnalysisDiag { code: "SHK-W006", severity: "warning", message: "function " + n.text + " is never used", span: Some(span), anchor: None, span_origin: origin_kind, related: [], fixes: [] })
+        }
+      }
+    }
+  }
+
+  out.sort_by_key(fn(d: AnalysisDiag) {
+    match d.span { Some(l) => (l.file, l.start, l.end, d.code), None => (-1, 0, 0, d.code) }
+  })
+}
+
+// ---- Stage 2 `shiki doc` extraction (ADR 0407, #733) ----------------------
+
+fn declaration_with(orig_src: lexer.Source, tokens: Array[lexer.Token], name_start: Int, name_end: Int) -> String {
+  let ranges = line_ranges_of(orig_src)
+  let line_start = ranges[line_index_at(ranges, name_start)].0
+  let total = orig_src.offsets[orig_src.chars.len()]
+  let mut depth = 0
+  let mut end = total
+  let mut i = 0
+  while i < tokens.len() && tokens[i].start < name_end { i += 1 }
+  while i < tokens.len() {
+    let tok = tokens[i]
+    i += 1
+    if tok.kind == lexer.Kind.Newline && depth == 0 {
+      end = tok.start
+      break
+    }
+    if tok.kind == lexer.Kind.Eof {
+      end = tok.start
+      break
+    }
+    if tok.kind == lexer.Kind.Symbol {
+      let w = lexer.text(orig_src, tok)
+      if w == "{" || w == "(" || w == "[" {
+        depth += 1
+      } else if w == "}" || w == ")" || w == "]" {
+        if depth > 0 { depth -= 1 }
+        if depth == 0 && w == "}" {
+          end = tok.end
+          break
+        }
+      }
+    }
+  }
+  lexer.excerpt(orig_src, line_start, end).trim()
+}
+
+fn braced_with(orig_src: lexer.Source, tokens: Array[lexer.Token], name_start: Int, name_end: Int) -> String {
+  let mut depth = 0
+  let mut i = 0
+  while i < tokens.len() && tokens[i].start < name_start { i += 1 }
+  while i < tokens.len() {
+    let tok = tokens[i]
+    i += 1
+    if tok.kind == lexer.Kind.Newline && depth == 0 {
+      return lexer.excerpt(orig_src, name_start, tok.start).trim_end()
+    }
+    if tok.kind == lexer.Kind.Eof {
+      break
+    }
+    if tok.kind == lexer.Kind.Symbol {
+      let w = lexer.text(orig_src, tok)
+      if w == "{" || w == "(" || w == "[" {
+        depth += 1
+      } else if w == "}" || w == ")" || w == "]" {
+        if depth > 0 { depth -= 1 }
+        if depth == 0 && w == "}" {
+          return lexer.excerpt(orig_src, name_start, tok.end)
+        }
+      } else if w == "," && depth == 0 {
+        return lexer.excerpt(orig_src, name_start, tok.start).trim_end()
+      }
+    }
+  }
+  lexer.excerpt(orig_src, name_start, name_end)
+}
+
+fn public_fields_with(orig_src: lexer.Source, tokens: Array[lexer.Token], name_start: Int, name_end: Int, fields: Array[ast.Field], md_file: Int, mapper: SpanMapper) -> String {
+  let ranges = line_ranges_of(orig_src)
+  let line_start = ranges[line_index_at(ranges, name_start)].0
+  let total = orig_src.offsets[orig_src.chars.len()]
+  let mut depth = 0
+  let mut open = total
+  let mut i = 0
+  while i < tokens.len() && tokens[i].start < name_end { i += 1 }
+  while i < tokens.len() {
+    let tok = tokens[i]
+    i += 1
+    if tok.kind == lexer.Kind.Symbol {
+      let w = lexer.text(orig_src, tok)
+      if w == "(" || w == "[" { depth += 1 }
+      else if w == ")" || w == "]" { if depth > 0 { depth -= 1 } }
+      else if w == "{" && depth == 0 {
+        open = tok.start
+        break
+      }
+    }
+  }
+  let header = lexer.excerpt(orig_src, line_start, open).trim_end()
+  let decl = declaration_with(orig_src, tokens, name_start, name_end)
+  let multiline = decl.contains("\n") || decl.contains("\r")
+  let mut items: Array[String] = []
+  for fld in fields {
+    if !is_public(fld.visibility) { continue }
+    let f_loc = match map_loc(mapper, resolve.at(md_file, fld.name.span)) { Some(l) => l, None => continue }
+    let mut fdepth = 0
+    let mut fend = total
+    let mut j = 0
+    while j < tokens.len() && tokens[j].start < f_loc.end { j += 1 }
+    while j < tokens.len() {
+      let tok = tokens[j]
+      j += 1
+      if tok.kind == lexer.Kind.Newline && fdepth == 0 {
+        fend = tok.start
+        break
+      }
+      if tok.kind == lexer.Kind.Eof {
+        fend = tok.start
+        break
+      }
+      if tok.kind == lexer.Kind.Symbol {
+        let w = lexer.text(orig_src, tok)
+        if w == "{" || w == "(" || w == "[" {
+          fdepth += 1
+        } else if w == "}" && fdepth == 0 {
+          fend = tok.start
+          break
+        } else if w == "}" || w == ")" || w == "]" {
+          if fdepth > 0 { fdepth -= 1 }
+        } else if w == "," && fdepth == 0 {
+          fend = tok.start
+          break
+        }
+      }
+    }
+    items = items.push("pub " + lexer.excerpt(orig_src, f_loc.start, fend).trim_end())
+  }
+  items = items.push("/* private fields */")
+  if multiline {
+    let mut body = ""
+    for item in items {
+      if item.starts_with("/*") {
+        body = body + "  " + item + "\n"
+      } else {
+        body = body + "  " + item + ",\n"
+      }
+    }
+    header + " {\n" + body + "}"
+  } else {
+    header + " { " + items.join(", ") + " }"
+  }
+}
+
+fn slice_expr_orig(orig_src: lexer.Source, arena: Array[Expr], md_file: Int, mapper: SpanMapper, id: Int) -> Option[String] {
+  if id < 0 || id >= arena.len() {
+    return None
+  }
+  let l = map_loc(mapper, resolve.at(md_file, arena[id].span))?
+  Some(lexer.excerpt(orig_src, l.start, l.end))
+}
+
+fn extract_theorems_json(proofs: Array[ast.Theorem]) -> Array[String] {
+  // Stage 2 does not replay proof terms through the host proof kernel; never
+  // claim `kernel_checked` here. Axioms report `assumed` and theorems report
+  // `unchecked` until the CLI replays them through `shiki_interpreter::kernel`.
+  let mut out: Array[String] = []
+  for th in proofs {
+    let is_axiom = th.tactics.is_empty()
+    let ax_list = if is_axiom { [th.name.text] } else { [] }
+    let status = if is_axiom { "assumed" } else { "unchecked" }
+    out = out.push("{\"name\":" + quote(th.name.text) + ",\"file\":0,\"axioms\":" + list(ax_list.iter().map(quote).collect()) + ",\"status\":" + quote(status) + "}")
+  }
+  out
+}
+
+fn extract_docs_json(
+  sources: Array[(String, String)],
+  checked: infer.Checked,
+  mapper: SpanMapper,
+) -> Option[String] {
+  let mut entry_opt: Option[Module] = None
+  for md in checked.g.modules {
+    if map_file(mapper, md.file) == 0 {
+      entry_opt = Some(md)
+      break
+    }
+  }
+  let md = match entry_opt {
+    Some(m) => m,
+    None => return None,
+  }
+  let orig_text = sources[0].1
+  let orig_lexed = lexer.lex(orig_text)
+  let orig_src = orig_lexed.source
+  let orig_tokens = orig_lexed.tokens
+  let orig_ranges = line_ranges_of(orig_src)
+  let p = md.program
+  let arena = p.arena
+  let newtype_spans = collect_newtype_spans(p)
+
+  let mut type_by_loc: Map[Int, String] = Map.new()
+  for (at, ty) in checked.types {
+    if at.file == md.file && at.start >= 0 && at.start < SYNTHETIC && at.end < SYNTHETIC {
+      type_by_loc = type_by_loc.insert(resolve.packed(at), types.show(ty))
+    }
+  }
+
+  // Public struct & enum names in file 0 (for variant/method/associated fn visibility).
+  let mut public_types: Set[String] = Set.new()
+  for s in p.structs {
+    if !s.name.text.contains("@") && is_public(s.visibility) && s.name.span.start < SYNTHETIC {
+      public_types = public_types.insert(s.name.text)
+    }
+  }
+  for en in p.enums {
+    if is_public(en.visibility) && en.name.span.start < SYNTHETIC {
+      public_types = public_types.insert(en.name.text)
+    }
+  }
+
+  // ---- Types (sorted by original source start) ----------------------------
+  // Each entry is `(orig_start, json_str)`.
+  let mut type_items: Array[(Int, String)] = []
+  let mut seen_traits: Set[String] = Set.new()
+
+  for s in p.structs {
+    if s.name.span.start < 0 || s.name.span.start >= SYNTHETIC || s.name.span.start >= s.name.span.end { continue }
+    let orig_loc = match map_loc(mapper, resolve.at(md.file, s.name.span)) { Some(l) => l, None => continue }
+    if let Some((owner, tag)) = s.name.text.split_once("@") {
+      if !public_types.contains(owner) { continue }
+      let sig = braced_with(orig_src, orig_tokens, orig_loc.start, orig_loc.end)
+      let lidx = line_index_at(orig_ranges, orig_loc.start)
+      let own_line = lexer.excerpt(orig_src, orig_ranges[lidx].0, orig_loc.start).trim().is_empty()
+      let comments = if own_line { doc_comment_with(orig_src, orig_ranges, orig_loc.start) } else { "" }
+      let item = "{\"name\":" + quote(owner + "." + tag) + ",\"kind\":\"variant\",\"signature\":" + quote(sig) + ",\"documentation\":" + quote(comments) + ",\"visibility\":\"public\"}"
+      type_items = type_items.push((orig_loc.start, item))
+      continue
+    }
+    if !is_public(s.visibility) { continue }
+    let mut has_private_field = false
+    for fld in s.fields {
+      if !is_public(fld.visibility) {
+        has_private_field = true
+        break
+      }
+    }
+    let is_nt = is_newtype_struct(s)
+    let sig = if !is_nt && has_private_field {
+      public_fields_with(orig_src, orig_tokens, orig_loc.start, orig_loc.end, s.fields, md.file, mapper)
+    } else {
+      declaration_with(orig_src, orig_tokens, orig_loc.start, orig_loc.end)
+    }
+    let comments = doc_comment_with(orig_src, orig_ranges, orig_loc.start)
+    let mut inv_texts: Array[String] = []
+    for inv_id in s.invariants {
+      if let Some(t) = slice_expr_orig(orig_src, arena, md.file, mapper, inv_id) {
+        inv_texts = inv_texts.push(t)
+      }
+    }
+    let mut item = "{\"name\":" + quote(s.name.text) + ",\"kind\":\"struct\",\"signature\":" + quote(sig) + ",\"documentation\":" + quote(comments) + ",\"visibility\":\"public\""
+    if !inv_texts.is_empty() {
+      item = item + ",\"invariants\":" + list(inv_texts.iter().map(quote).collect())
+    }
+    item = item + "}"
+    type_items = type_items.push((orig_loc.start, item))
+  }
+
+  for en in p.enums {
+    if !is_public(en.visibility) || en.name.span.start < 0 || en.name.span.start >= SYNTHETIC || en.name.span.start >= en.name.span.end { continue }
+    let orig_loc = match map_loc(mapper, resolve.at(md.file, en.name.span)) { Some(l) => l, None => continue }
+    let sig = declaration_with(orig_src, orig_tokens, orig_loc.start, orig_loc.end)
+    let comments = doc_comment_with(orig_src, orig_ranges, orig_loc.start)
+    let item = "{\"name\":" + quote(en.name.text) + ",\"kind\":\"enum\",\"signature\":" + quote(sig) + ",\"documentation\":" + quote(comments) + ",\"visibility\":\"public\"}"
+    type_items = type_items.push((orig_loc.start, item))
+  }
+
+  for tr in p.traits.concat(p.templates) {
+    if tr.name.text.starts_with("ShikiObjectInstance") || seen_traits.contains(tr.name.text) { continue }
+    seen_traits = seen_traits.insert(tr.name.text)
+    if !is_public(tr.visibility) || tr.name.span.start < 0 || tr.name.span.start >= SYNTHETIC || tr.name.span.start >= tr.name.span.end { continue }
+    let orig_loc = match map_loc(mapper, resolve.at(md.file, tr.name.span)) { Some(l) => l, None => continue }
+    let sig = declaration_with(orig_src, orig_tokens, orig_loc.start, orig_loc.end)
+    let comments = doc_comment_with(orig_src, orig_ranges, orig_loc.start)
+    let item = "{\"name\":" + quote(tr.name.text) + ",\"kind\":\"trait\",\"signature\":" + quote(sig) + ",\"documentation\":" + quote(comments) + ",\"visibility\":\"public\"}"
+    type_items = type_items.push((orig_loc.start, item))
+  }
+
+  for al in p.aliases {
+    if !is_public(al.visibility) || al.name.span.start < 0 || al.name.span.start >= SYNTHETIC || al.name.span.start >= al.name.span.end { continue }
+    let orig_loc = match map_loc(mapper, resolve.at(md.file, al.name.span)) { Some(l) => l, None => continue }
+    let sig = declaration_with(orig_src, orig_tokens, orig_loc.start, orig_loc.end)
+    let comments = doc_comment_with(orig_src, orig_ranges, orig_loc.start)
+    let item = "{\"name\":" + quote(al.name.text) + ",\"kind\":\"type\",\"signature\":" + quote(sig) + ",\"documentation\":" + quote(comments) + ",\"visibility\":\"public\"}"
+    type_items = type_items.push((orig_loc.start, item))
+  }
+
+  for op in p.operations {
+    let vis = p.effect_visibility.get(op.name.text).unwrap_or(Visibility.Private)
+    if !is_public(vis) || op.name.span.start < 0 || op.name.span.start >= SYNTHETIC || op.name.span.start >= op.name.span.end { continue }
+    let orig_loc = match map_loc(mapper, resolve.at(md.file, op.name.span)) { Some(l) => l, None => continue }
+    let sig = declaration_with(orig_src, orig_tokens, orig_loc.start, orig_loc.end)
+    let comments = doc_comment_with(orig_src, orig_ranges, orig_loc.start)
+    let item = "{\"name\":" + quote(op.name.text) + ",\"kind\":\"effect\",\"signature\":" + quote(sig) + ",\"documentation\":" + quote(comments) + ",\"visibility\":\"public\"}"
+    type_items = type_items.push((orig_loc.start, item))
+  }
+
+  let mut types_out: Array[String] = []
+  for (_, js) in type_items.sort_by_key(fn(x: (Int, String)) { x.0 }) {
+    types_out = types_out.push(js)
+  }
+
+  // ---- Constants ----------------------------------------------------------
+  let mut consts_out: Array[String] = []
+  for c in p.consts {
+    if !is_public(c.visibility) || c.name.text.contains("%") || c.name.span.start < 0 || c.name.span.start >= SYNTHETIC { continue }
+    let orig_loc = match map_loc(mapper, resolve.at(md.file, c.name.span)) { Some(l) => l, None => continue }
+    let sig = declaration_with(orig_src, orig_tokens, orig_loc.start, orig_loc.end)
+    let comments = doc_comment_with(orig_src, orig_ranges, orig_loc.start)
+    consts_out = consts_out.push("{\"name\":" + quote(c.name.text) + ",\"signature\":" + quote(sig) + ",\"documentation\":" + quote(comments) + ",\"visibility\":\"public\"}")
+  }
+
+  // ---- Functions & Methods ------------------------------------------------
+  let mut funcs_out: Array[String] = []
+  let mut all_doc_fns: Array[(Option[String], Bool, Function)] = []
+  for f in p.functions {
+    if !f.test && is_source_fn(f, arena, newtype_spans) {
+      all_doc_fns = all_doc_fns.push((None, false, f))
+    }
+  }
+  for imp in p.impls {
+    if imp.derived { continue }
+    let owner_name = match imp.target.kind {
+      ast.TypeKind.Named(tn, _) => tn.text,
+      _ => "",
+    }
+    let is_trait_impl = imp.interface.is_some()
+    for m in imp.methods {
+      if !m.test && is_source_fn(m, arena, newtype_spans) {
+        all_doc_fns = all_doc_fns.push((if owner_name == "" { None } else { Some(owner_name) }, is_trait_impl, m))
+      }
+    }
+  }
+
+  for (owner_opt, is_trait_impl, f) in all_doc_fns {
+    let raw_name = f.signature.name.text
+    if raw_name.contains("$") { continue }
+    let assoc_owner = match raw_name.split_once("@") {
+      Some((o, _)) if !raw_name.starts_with("@const#") => Some(o),
+      _ => None,
+    }
+    let is_pub_item = match owner_opt {
+      None => match assoc_owner {
+        Some(o) => is_public(f.visibility) && public_types.contains(o),
+        None => is_public(f.visibility),
+      },
+      Some(target) => public_types.contains(target) && (is_public(f.visibility) || is_trait_impl),
+    }
+    if !is_pub_item { continue }
+    let orig_name_loc = match map_loc(mapper, resolve.at(md.file, f.signature.name.span)) { Some(l) => l, None => continue }
+    let orig_body_loc = match map_loc(mapper, resolve.at(md.file, arena[f.body].span)) { Some(l) => l, None => continue }
+    if orig_body_loc.start < orig_name_loc.start { continue }
+    let short_name = lexer.excerpt(orig_src, orig_name_loc.start, orig_name_loc.end)
+    let display_name = match owner_opt {
+      Some(target) => target + "." + short_name,
+      None => match assoc_owner {
+        Some(o) => o + "." + short_name,
+        None => short_name,
+      },
+    }
+    let comments = doc_comment_with(orig_src, orig_ranges, orig_name_loc.start)
+    if raw_name.starts_with("@const#") || raw_name.contains("@@const#") {
+      let raw_hdr = lexer.excerpt(orig_src, orig_name_loc.start, orig_body_loc.start).trim_end()
+      let hdr = match raw_hdr.strip_suffix("=") { Some(h) => h.trim_end(), None => raw_hdr }
+      let sig = (if is_public(f.visibility) { "pub " } else { "" }) + "const " + hdr
+      consts_out = consts_out.push("{\"name\":" + quote(display_name) + ",\"signature\":" + quote(sig) + ",\"documentation\":" + quote(comments) + ",\"visibility\":\"public\"}")
+      continue
+    }
+    let is_ghost = f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" })
+    let body_hdr = lexer.excerpt(orig_src, orig_name_loc.start, orig_body_loc.start).trim_end()
+    let sig = (if f.no_alloc { "@no_alloc " } else { "" }) + (if is_public(f.visibility) { "pub " } else { "" }) + (if f.is_lemma { "lemma " } else if is_ghost { "ghost " } else { "" }) + (if f.signature.asynchronous { "async " } else { "" }) + "fn " + body_hdr
+    let ty_json = match type_by_loc.get(resolve.packed(resolve.at(md.file, f.signature.name.span))) {
+      Some(t) => quote(t),
+      None => "null",
+    }
+    let mut effs: Array[String] = []
+    for lbl in f.signature.effect_row.labels { effs = effs.push(quote(lbl.text)) }
+    let eff_tail = match f.signature.effect_row.tail {
+      Some(t) => quote(t.text),
+      None => "null",
+    }
+    let mut reqs: Array[String] = []
+    for cid in f.preconditions {
+      if let Some(t) = slice_expr_orig(orig_src, arena, md.file, mapper, cid) { reqs = reqs.push(quote(t)) }
+    }
+    let mut enss: Array[String] = []
+    for cid in f.postconditions {
+      if let Some(t) = slice_expr_orig(orig_src, arena, md.file, mapper, cid) { enss = enss.push(quote(t)) }
+    }
+    let dec = match f.measure {
+      Some(mid) => match slice_expr_orig(orig_src, arena, md.file, mapper, mid) { Some(t) => quote(t), None => "null" },
+      None => "null",
+    }
+    funcs_out = funcs_out.push("{\"name\":" + quote(display_name) + ",\"signature\":" + quote(sig) + ",\"type\":" + ty_json + ",\"effects\":" + list(effs) + ",\"effectRow\":" + eff_tail + ",\"documentation\":" + quote(comments) + ",\"requires\":" + list(reqs) + ",\"ensures\":" + list(enss) + ",\"decreases\":" + dec + ",\"status\":\"typed\",\"visibility\":\"public\"}")
+  }
+
+  // ---- Theorems -----------------------------------------------------------
+  let theorems_out = extract_theorems_json(p.proofs)
+
+  // ---- Re-exports (`pub import`) ------------------------------------------
+  let mut reexports_out: Array[String] = []
+  for imp in p.imports {
+    if !is_public(imp.visibility) { continue }
+    for nm in imp.names {
+      let declared_in = md.reexports.get(nm.text).unwrap_or(imp.path)
+      let mut target_md_opt: Option[Module] = None
+      for om in checked.g.modules {
+        if om.path == declared_in {
+          target_md_opt = Some(om)
+          break
+        }
+      }
+      let tmd = match target_md_opt { Some(m) => m, None => continue }
+      let treq = map_file(mapper, tmd.file)
+      if treq < 0 || treq >= sources.len() { continue }
+      let t_text = sources[treq].1
+      let t_lexed = lexer.lex(t_text)
+      let t_src = t_lexed.source
+      let t_tokens = t_lexed.tokens
+      let t_ranges = line_ranges_of(t_src)
+      let tp = tmd.program
+      let mut found: Option[(Int, String)] = None
+      for tf in tp.functions {
+        if tf.signature.name.text == nm.text && tf.signature.name.span.start < SYNTHETIC {
+          if let Some(nl) = map_loc(mapper, resolve.at(tmd.file, tf.signature.name.span)) {
+            if let Some(bl) = map_loc(mapper, resolve.at(tmd.file, tp.arena[tf.body].span)) {
+              let ls = t_ranges[line_index_at(t_ranges, nl.start)].0
+              found = Some((nl.start, lexer.excerpt(t_src, ls, bl.start).trim()))
+              break
+            }
+          }
+        }
+      }
+      if found.is_none() {
+        for ts in tp.structs {
+          if ts.name.text == nm.text && ts.name.span.start < SYNTHETIC {
+            if let Some(nl) = map_loc(mapper, resolve.at(tmd.file, ts.name.span)) {
+              let mut has_priv = false
+              for fld in ts.fields { if !is_public(fld.visibility) { has_priv = true } }
+              let sig = if !is_newtype_struct(ts) && has_priv {
+                public_fields_with(t_src, t_tokens, nl.start, nl.end, ts.fields, tmd.file, mapper)
+              } else {
+                declaration_with(t_src, t_tokens, nl.start, nl.end)
+              }
+              found = Some((nl.start, sig))
+              break
+            }
+          }
+        }
+      }
+      if found.is_none() {
+        for ten in tp.enums {
+          if ten.name.text == nm.text && ten.name.span.start < SYNTHETIC {
+            if let Some(nl) = map_loc(mapper, resolve.at(tmd.file, ten.name.span)) {
+              found = Some((nl.start, declaration_with(t_src, t_tokens, nl.start, nl.end)))
+              break
+            }
+          }
+        }
+      }
+      if found.is_none() {
+        for ttr in tp.traits.concat(tp.templates) {
+          if ttr.name.text == nm.text && ttr.name.span.start < SYNTHETIC {
+            if let Some(nl) = map_loc(mapper, resolve.at(tmd.file, ttr.name.span)) {
+              found = Some((nl.start, declaration_with(t_src, t_tokens, nl.start, nl.end)))
+              break
+            }
+          }
+        }
+      }
+      if found.is_none() {
+        for tal in tp.aliases {
+          if tal.name.text == nm.text && tal.name.span.start < SYNTHETIC {
+            if let Some(nl) = map_loc(mapper, resolve.at(tmd.file, tal.name.span)) {
+              found = Some((nl.start, declaration_with(t_src, t_tokens, nl.start, nl.end)))
+              break
+            }
+          }
+        }
+      }
+      if found.is_none() {
+        for tc in tp.consts {
+          if tc.name.text == nm.text && tc.name.span.start < SYNTHETIC {
+            if let Some(nl) = map_loc(mapper, resolve.at(tmd.file, tc.name.span)) {
+              found = Some((nl.start, declaration_with(t_src, t_tokens, nl.start, nl.end)))
+              break
+            }
+          }
+        }
+      }
+      if found.is_none() {
+        for top in tp.operations {
+          if top.name.text == nm.text && top.name.span.start < SYNTHETIC {
+            if let Some(nl) = map_loc(mapper, resolve.at(tmd.file, top.name.span)) {
+              found = Some((nl.start, declaration_with(t_src, t_tokens, nl.start, nl.end)))
+              break
+            }
+          }
+        }
+      }
+      if let Some((start_pos, sig)) = found {
+        let comments = doc_comment_with(t_src, t_ranges, start_pos)
+        reexports_out = reexports_out.push("{\"name\":" + quote(nm.text) + ",\"from\":" + quote(imp.path) + ",\"declaredIn\":" + quote(declared_in) + ",\"signature\":" + quote(sig) + ",\"documentation\":" + quote(comments) + "}")
+      }
+    }
+  }
+
+  Some("{\"functions\":" + list(funcs_out) + ",\"types\":" + list(types_out) + ",\"constants\":" + list(consts_out) + ",\"theorems\":" + list(theorems_out) + ",\"reexports\":" + list(reexports_out) + "}")
+}
+
 fn analysis_error_json(doc_version: Int, graph_gen: Int, message: String) -> String {
-  let diag = AnalysisDiag { code: "SHK-B001", severity: "error", message, span: None, related: [], fixes: [] }
+  let diag = AnalysisDiag { code: "SHK-B001", severity: "error", message, span: None, anchor: None, span_origin: "exact", related: [], fixes: [] }
   "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":[],\"diagnostics\":[" + diag_json(diag) + "],\"symbols\":[],\"types\":[],\"references\":[]}"
 }
 
@@ -1362,13 +3036,14 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
     for d in tree.input.diagnostics.concat(tree.diagnostics) {
       syntax_broken = true
       let loc = map_loc_opt(req_mapper, Loc { file: i, start: d.start, end: d.end })
-      diagnostics = diagnostics.push(AnalysisDiag { code: d.code, severity: "error", message: d.message, span: loc, related: [], fixes: [] })
+      diagnostics = diagnostics.push(AnalysisDiag { code: d.code, severity: "error", message: d.message, span: loc, anchor: None, span_origin: "exact", related: [], fixes: [] })
     }
   }
 
   let mut symbols: Array[AnalysisSymbol] = []
   let mut type_entries: Array[(Loc, String)] = []
   let mut ref_groups: Array[(Loc, Array[Loc])] = []
+  let mut docs_opt: Option[String] = None
 
   let mut facts = "[]"
   let mut defaults = "[]"
@@ -1386,7 +3061,7 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
         symbols = extract_symbols(sources, fallback_mods, req_mapper, None)
         // Primary diagnostic uses `order_mapper` (DFS -> request), while `fallback_mods`
         // declaration lookups (`related` / `suggestedFixes`) use `req_mapper` (request order).
-        diagnostics = diagnostics.push(enrich_diagnostic(p, sources, fallback_mods, order_mapper, req_mapper))
+        diagnostics = diagnostics.push(enrich_diagnostic(p, "error", sources, fallback_mods, order_mapper, req_mapper))
       },
       Ok(modules) => {
         let (fmap, loaded_req) = build_resolved_file_map(sources, modules)
@@ -1405,14 +3080,14 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
         match resolve.globals(modules) {
           Err(p) => {
             symbols = extract_symbols(sources, modules, mapper, None).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
-            diagnostics = diagnostics.push(enrich_diagnostic(p, sources, modules, mapper, mapper))
+            diagnostics = diagnostics.push(enrich_diagnostic(p, "error", sources, modules, mapper, mapper))
           },
           Ok(g) => {
             let hits = reusable(old, sources, g)
             match infer.check_missing(g, true, hits) {
               Err(p) => {
                 symbols = extract_symbols(sources, g.modules, mapper, None).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
-                diagnostics = diagnostics.push(enrich_diagnostic(p, sources, g.modules, mapper, mapper))
+                diagnostics = diagnostics.push(enrich_diagnostic(p, "error", sources, g.modules, mapper, mapper))
               },
               Ok((fresh, problems)) => {
                 let checked = restore(fresh, old, hits)
@@ -1422,7 +3097,34 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
                 }
                 symbols = extract_symbols(sources, checked.g.modules, mapper, Some(checked)).concat(unused_syms).sort_by_key(fn(s: AnalysisSymbol) { (s.file, s.selection.start, s.selection.end, s.name) })
                 for p in problems {
-                  diagnostics = diagnostics.push(enrich_diagnostic(p, sources, checked.g.modules, mapper, mapper))
+                  diagnostics = diagnostics.push(enrich_diagnostic(p, "error", sources, checked.g.modules, mapper, mapper))
+                }
+                // The LSP server computes binding lints separately. Editor queries skip
+                // both warning collection and documentation extraction here.
+                if !editor {
+                  let mut seen_warnings: Set[String] = Set.new()
+                  for w in checked.warnings {
+                    if let Some(mapped) = map_loc(mapper, w.at) {
+                      let dedup = w.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + w.message
+                      if !seen_warnings.contains(dedup) {
+                        seen_warnings = seen_warnings.insert(dedup)
+                        diagnostics = diagnostics.push(enrich_diagnostic(w, "warning", sources, checked.g.modules, mapper, mapper))
+                      }
+                    }
+                  }
+                  if problems.is_empty() {
+                    for lw in collect_lint_warnings(sources, checked, mapper) {
+                      let dedup = match lw.span {
+                        Some(mapped) => lw.code + ":" + mapped.file.to_string() + ":" + mapped.start.to_string() + ":" + mapped.end.to_string() + ":" + lw.message,
+                        None => lw.code + ":" + lw.message,
+                      }
+                      if !seen_warnings.contains(dedup) {
+                        seen_warnings = seen_warnings.insert(dedup)
+                        diagnostics = diagnostics.push(lw)
+                      }
+                    }
+                    docs_opt = extract_docs_json(sources, checked, mapper)
+                  }
                 }
                 // Map resolved types to original-source byte spans, deduplicated and sorted.
                 let mut seen_types: Set[Int] = Set.new()
@@ -1494,7 +3196,11 @@ fn analyze(doc_version: Int, graph_gen: Int, entries: Array[(String, String, Str
     for i in 1..<sources.len() { dependencies = dependencies.push(editor_tokens(sources[i].1)) }
     ",\"editor\":{\"tokens\":" + editor_tokens(sources[0].1) + ",\"dependencies\":" + list(dependencies) + ",\"facts\":" + facts + ",\"defaultStructs\":" + defaults + "}"
   } else { "" }
-  (true, "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json + extra + "}", saved)
+  let mut result_json = "{\"schemaVersion\":" + SCHEMA_VERSION.to_string() + ",\"documentVersion\":" + doc_version.to_string() + ",\"graphGeneration\":" + graph_gen.to_string() + ",\"files\":" + list(files_json) + ",\"diagnostics\":" + diags_json + ",\"symbols\":" + syms_json + ",\"types\":" + types_json + ",\"references\":" + refs_json
+  if let Some(djson) = docs_opt {
+    result_json = result_json + ",\"docs\":" + djson
+  }
+  (true, result_json + extra + "}", saved)
 }
 
 pub async fn analysis_request() -> Result[Unit, String] effects { Async, Console, FileSystem } {
@@ -1765,4 +3471,70 @@ fn module_info_lists_ordinary_effects_and_trait_defaults() {
   assert listed_in(modules[0], "ordinaryEffects") == ["Ask", "Say", "Store"]
   assert listed_in(modules[0], "declaredEffects") == ["Clock"]
   assert listed_in(modules[0], "effectGroups").is_empty()
+}
+
+@test
+fn analysis_emits_stage2_lint_warnings_and_marks_non_exact_spans() {
+  let dep = "module dep\npub fn one() -> Int { 1 }\n"
+  let src = "import dep\n\nfn unused_helper() -> Int { 1 }\n\npub fn demo(x: Int, unused_p: Int) -> Int {\n  let unused_v = 1\n  let mut never_mut = 2\n  let _ = never_mut\n  return x\n  let dead = 3\n  dead\n}\n\nfn check_u8(v: U8) -> Int {\n  match v {\n    0..=255 => 1,\n    _ => 2,\n  }\n}\n\nfn fallible() -> Result[Int, String] { Ok(1) }\n\ntrait Base[T] {\n  fn base(self: Self, v: T) -> T\n}\n\ntrait Show[T]: Base[T] {\n  fn show(self: Self, v: T) -> T {\n    fallible()\n    v\n  }\n}\n\nstruct Boxed {}\n\nimpl Base[Int] for Boxed {\n  fn base(self: Self, v: Int) -> Int { v }\n}\n\nimpl Show[Int] for Boxed {}\n\nfn main() {\n  let _ = check_u8(1)\n  let d: dyn Show[Int] = Boxed {}\n  let _ = d.show(7)\n}\n"
+  let (ok, json) = analysis(1, 1, [("@", "main.shiki", src), ("dep", "dep.shiki", dep)])
+  assert ok
+  assert json.contains("\"SHK-W001\"")
+  assert json.contains("\"SHK-W003\"")
+  assert json.contains("\"SHK-W004\"")
+  assert json.contains("\"SHK-W005\"")
+  assert json.contains("\"SHK-W006\"")
+  assert json.contains("\"SHK-W007\"")
+  assert json.contains("\"SHK-W009\"")
+  assert json.contains("\"SHK-W011\"")
+  assert json.contains("\"spanOrigin\":\"transformed\"")
+  assert json.contains("\"anchor\":")
+
+  // P2-3: whole-module `import dep` paired with used selective `import dep.{one}`
+  // still reports `SHK-W005` on `import dep`.
+  let paired_src = "import dep\nimport dep.{one}\n\npub fn main() -> Int {\n  one()\n}\n"
+  let (ok_paired, json_paired) = analysis(1, 1, [("@", "main.shiki", paired_src), ("dep", "dep.shiki", dep)])
+  assert ok_paired
+  assert json_paired.contains("\"SHK-W005\"")
+  assert json_paired.contains("unused import dep")
+  assert !json_paired.contains("unused import dep.one")
+
+  // Verify `map_loc_exact` marks synthetic spans (`>= SYNTHETIC`) as `"synthetic"`.
+  let synth_mapper = SpanMapper {
+    limits: [100],
+    synthetics: [[(Span { start: SYNTHETIC, end: SYNTHETIC + 10 }, Span { start: 10, end: 20 })]],
+    file_map: [0],
+  }
+  let (mapped, origin_kind) = map_loc_exact(synth_mapper, Loc { file: 0, start: SYNTHETIC + 2, end: SYNTHETIC + 5 })
+  assert mapped == Some(Loc { file: 0, start: 10, end: 20 })
+  assert origin_kind == "synthetic"
+}
+
+@test
+fn analysis_extracts_stage2_docs_for_phase17_and_reexports() {
+  let core_src = "module core\n/// A guarded session.\npub affine struct Session {\n  pub tag: Int,\n  secret: Int,\n  invariant tag > 0,\n}\n/// Peek at a session.\npub fn peek(local s: Session) -> Int\n  ensures result > 0\n{\n  s.tag\n}\n/// Generic display trait.\npub trait Show[T] {\n  fn show(self: Self) -> T\n}\n/// Audit effect.\npub effect Audit(msg: String) -> Unit\ntheorem trivial(x: Nat): x == x by { rfl }\n"
+  let lib_src = "module lib\npub import core.{Session, Show, Audit}\n/// Identity vector.\npub fn vec_id[const N: Nat](v: Vector[Int, N]) -> Vector[Int, N] {\n  v\n}\n"
+  let (ok_core, json_core) = analysis(1, 1, [("@", "core.shiki", core_src)])
+  assert ok_core
+  assert json_core.contains("\"docs\":{")
+  assert json_core.contains("\"Session\"")
+  assert json_core.contains("/* private fields */")
+  assert json_core.contains("\"invariants\":[\"tag > 0\"]")
+  assert json_core.contains("\"peek\"")
+  assert json_core.contains("\"ensures\":[\"result > 0\"]")
+  assert json_core.contains("\"Show\"")
+  assert json_core.contains("\"Audit\"")
+  // Stage 2 query API must never claim `kernel_checked` before host kernel replay.
+  assert json_core.contains("\"status\":\"unchecked\"")
+  assert !json_core.contains("\"kernel_checked\"")
+
+  let (ok_lib, json_lib) = analysis(1, 1, [("@", "lib.shiki", lib_src), ("core", "core.shiki", core_src)])
+  assert ok_lib
+  assert json_lib.contains("\"vec_id\"")
+  assert json_lib.contains("\"reexports\":[")
+  assert json_lib.contains("\"declaredIn\":\"core\"")
+  assert json_lib.contains("A guarded session.")
+  assert json_lib.contains("Generic display trait.")
+  assert json_lib.contains("Audit effect.")
+  assert json_lib.contains("\"name\":\"Audit\"")
 }

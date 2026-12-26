@@ -241,6 +241,43 @@ fn main() effects { Console } {
 
 同じ名前のトレイト（`Display` など）を自分で宣言したプログラムでは、その宣言が優先します。
 
+## 宣言からトレイトの実装を作る
+
+Stage 2 の CLI では、トレイトと同じモジュールに導出用のテンプレートを書けます。次の例では 2 回とも `Pair/left=A/right=Int` と表示します。`Pair[A]` の宣言に対して 1 回だけ展開するため、フィールドの型名には宣言に書いた `A` が残ります。
+
+```text title="labels.shiki"
+pub trait Label { fn label(self: Self) -> String }
+
+pub derive Label for T {
+  fn label(self: T) -> String {
+    let mut result = T.name
+    comptime for f in T.fields {
+      result += "/" + f.name + "=" + f.type
+    }
+    result
+  }
+}
+
+@derive(Label)
+struct Pair[A] { left: A, right: Int }
+
+fn main() effects { Console } {
+  println(Pair { left: "abc", right: 1 }.label())
+  println(Pair { left: 42, right: 2 }.label())
+}
+```
+
+公開した 2 つの宣言を `labels` モジュールに移すと、別のモジュールで `import labels.{Label}` と書いてトレイトとテンプレートを一緒に使えます。利用する型の後にテンプレートを定義しても構いません。ヘルパー関数はテンプレートの定義元で、受け手の型、フィールドの型、既定値は導出先で解決します。
+
+同名のトレイトは `import labels as l` と `@derive(l.Label)` で区別できます。ヘルパー呼び出しは引数をすべて位置順に指定します。名前付き引数と既定引数の省略は使えません。不変条件を持つ構造体や `where` 付きの newtype を作るには `try_from` を使います。
+
+- `T.name` は型名です。`comptime for f in T.fields` は構造体のフィールドを宣言順にたどります。`f.name`、`f.type`、`f.attributes` は文字列です。`f.get(self)` でフィールドの値を元の型のまま取り出せます。
+- `f.has_default` は既定値の宣言があるかを返します。`f.default` は宣言した式を使い、省略時にはフィールドの型の `Default` を使います。通常の `if` は両方の分岐が型検査を受けます。
+- `comptime for v in T.variants` は列挙型の各バリアントをたどります。`v.name`、`v.attributes`、入れ子の反復用の `v.fields` が使えます。該当しない一覧は空です。
+- `derive Label for T: Display + Eq` と書くと導出先の各型パラメータに両方の制約が付きます。生成したメソッドは元のトレイトの宣言に従います。
+
+生成できるのはこの実装の純粋なメソッドだけです。バイトオフセット、`T.size`、`T.align` の参照、ホスト入出力、インポートや大域宣言の生成、別の導出の要求はできません。展開時の診断は `@derive` の引数とテンプレート本体を示します。Stage 0 だけの CLI では `SHK-B002` になります。
+
 ## 演算子を定義する
 
 演算子のトレイトは、右辺の型を型引数で、結果の型を `type Output` で指定します。`impl Mul[Vec2] for F64` のように、組み込みの型を左辺にした実装も書けます。

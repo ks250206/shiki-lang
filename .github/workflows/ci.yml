@@ -958,6 +958,7 @@ jobs:
         env:
           SHIKI_BIN: ${{ github.workspace }}/target/release/shiki
           SHIKI_TEST_STAGE1: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
+          SHIKI_STAGE2_BIN: ${{ github.workspace }}/target/selfhost-bootstrap/standalone/stage2
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/selfhost-bootstrap/standalone
 
   # Rust and Shiki components in both directions (#678). The three checks have

@@ -654,7 +654,7 @@ fn main() effects { Console } {
   let source = "enum Shape[T] { @serde(rename = \"left_\") A(T), @serde(rename = \"right\") B }\n@serde(unit = \"string\") enum Mixed { @serde(rename = \"unit_\") C, @serde(rename = \"plain\") D, @serde(rename = \"load_\") E(Int), @serde(rename = \"more\") F(Int) }\nstruct Row { @serde(rename = \"first_\") a: Int, @serde(rename = \"last\") b: Int }\nfn main() {\n  let a: Result[Array[Shape[Int]], String] = Json.decode(\"[]\")\n  let b: Result[Array[Shape[String]], String] = Json.decode(\"[]\")\n  let c: Result[Array[Mixed], String] = Json.decode(\"[]\")\n  let d: Result[Array[Row], String] = Json.decode(\"[]\")\n}\n"
   match check.check_package([("@", source)]) {
     Ok(c) => {
-      let made = native_formats.specialize(c, [("@", source)]).0[0].1
+      let made = native_formats.specialize(c, [("@", source)], []).0[0].1
       for names in ["left_right", "unit_plain", "load_more", "first_last"] {
         println(names + " " + (made.split(names).len() - 1).to_string())
       }
@@ -734,6 +734,931 @@ fn json_decode_allocations(dir: &Path, stage: Option<&Path>) {
         assert!(
             more <= most * 1000,
             "{shape}: 1,000 more records cost {more}"
+        );
+    }
+}
+
+/// Issue #785: Calling a `[T: Codec]` function defined in another module (or
+/// dependency package) that invokes `Json.encode`/`Json.decode` (or other
+/// static codecs) must monomorphize and lower cleanly under Stage 2 Native AOT
+/// (and WASI/JS parity where tools exist), without falling back to
+/// `SHK-B001: native intrinsic Json.encode`.
+#[test]
+fn cross_module_generic_codec_native_aot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage_buf = resolve_stage2(dir);
+    let stage = stage_buf.as_deref();
+    let compiler = stage.unwrap_or_else(|| Path::new(RUST));
+
+    // 1. Exact Issue #785 minimal package reproduction (`edition = "2026"`).
+    {
+        let pkg = dir.join("issue785_repro");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(
+            pkg.join("shiki.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("src/wire.shiki"),
+            r#"module wire
+
+pub fn encode[T: Codec](value: T) -> Result[String, String] {
+  Json.encode(value)
+}
+"#,
+        )
+        .unwrap();
+        let main_path = pkg.join("src/main.shiki");
+        fs::write(
+            &main_path,
+            r#"import wire
+
+pub struct User { pub name: String }
+
+fn main() effects { Console } {
+  let user = User { name: "Alice" }
+  println(wire.encode(user).unwrap())
+}
+"#,
+        )
+        .unwrap();
+        // Project-mode Native AOT build (`shiki build --target native -o demo`) + parity.
+        let exe = pkg.join(format!("demo_785{}", std::env::consts::EXE_SUFFIX));
+        let trace = pkg.join("demo_785.trace.jsonl");
+        let mut build_cmd = Command::new(RUST);
+        build_cmd
+            .current_dir(&pkg)
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env("SHIKI_CACHE_DIR", pkg.join("cache"))
+            .env("SHIKI_PIPELINE", "core")
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args([
+                "build",
+                "--target=native",
+                "--pipeline=core",
+                "--explain",
+                "-o",
+            ])
+            .arg(&exe);
+        if let Some(s) = stage {
+            build_cmd.env("SHIKI_STAGE2_BIN", s);
+        }
+        success(build_cmd.output().unwrap());
+        let rows: Vec<Value> = fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1, "expected 1 trace event, got {rows:?}");
+        assert_eq!(rows[0]["frontend"], "stage2", "{}", rows[0]);
+        assert_eq!(rows[0]["actualRoute"], "core", "{}", rows[0]);
+
+        let expected = success(
+            Command::new(RUST)
+                .current_dir(&pkg)
+                .args(["run", "--frontend", "stage0", "--target", "interpreter"])
+                .output()
+                .unwrap(),
+        );
+        let out = success(Command::new(&exe).current_dir(&pkg).output().unwrap());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&expected.stdout)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "{\"name\":\"Alice\"}\n"
+        );
+
+        // Also check JS parity if node is installed, and WASI parity if wasmtime is installed.
+        if Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let js_out = pkg.join("demo_785.mjs");
+            let mut cmd = Command::new(RUST);
+            cmd.current_dir(&pkg)
+                .env_remove("SHIKI_FRONTEND")
+                .env_remove("SHIKI_STAGE2_BIN")
+                .env("SHIKI_CACHE_DIR", pkg.join("cache_js"))
+                .args(["build", "src/main.shiki", "--target=js", "-o"])
+                .arg(&js_out);
+            if let Some(s) = stage {
+                cmd.env("SHIKI_STAGE2_BIN", s);
+            }
+            success(cmd.output().unwrap());
+            let run_js = success(Command::new("node").arg(&js_out).output().unwrap());
+            assert_eq!(
+                String::from_utf8_lossy(&run_js.stdout),
+                "{\"name\":\"Alice\"}\n"
+            );
+            let mut wg_cmd = Command::new(RUST);
+            wg_cmd
+                .current_dir(&pkg)
+                .env_remove("SHIKI_FRONTEND")
+                .env_remove("SHIKI_STAGE2_BIN")
+                .env("SHIKI_CACHE_DIR", pkg.join("cache_wasmgc"))
+                .args(["run", "src/main.shiki", "--target=wasm-gc"]);
+            if let Some(s) = stage {
+                wg_cmd.env("SHIKI_STAGE2_BIN", s);
+            }
+            let run_wg = success(wg_cmd.output().unwrap());
+            assert_eq!(
+                String::from_utf8_lossy(&run_wg.stdout),
+                "{\"name\":\"Alice\"}\n"
+            );
+        }
+        if Command::new("wasmtime")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let wasm_out = pkg.join("demo_785.wasm");
+            let mut cmd = Command::new(RUST);
+            cmd.current_dir(&pkg)
+                .env_remove("SHIKI_FRONTEND")
+                .env_remove("SHIKI_STAGE2_BIN")
+                .env("SHIKI_CACHE_DIR", pkg.join("cache_wasi"))
+                .args(["build", "src/main.shiki", "--target=wasm", "-o"])
+                .arg(&wasm_out);
+            if let Some(s) = stage {
+                cmd.env("SHIKI_STAGE2_BIN", s);
+            }
+            success(cmd.output().unwrap());
+            let run_wasi = success(Command::new("wasmtime").arg(&wasm_out).output().unwrap());
+            assert_eq!(
+                String::from_utf8_lossy(&run_wasi.stdout),
+                "{\"name\":\"Alice\"}\n"
+            );
+        }
+    }
+
+    // 2. Comprehensive multi-module matrix:
+    //    - Json.encode + Json.decode (inferred & explicit type args)
+    //    - Nested structs, enums, generic structs, private structs, `where T: Codec`
+    //    - Multiple distinct app-defined types passed to the same cross-module fn
+    //    - Two modules exposing same-named `encode[T: Codec]` (cache key isolation)
+    //    - Private helpers, private generic codec helpers, private structs/fields in callee module
+    //    - Parameter shadowing module alias (`wire: T` inside `wire.shiki`)
+    //    - Selective imports (`import models.{Profile}`), aliases (`import wire_b as wb`), `pub import`
+    //    - 4-hop cross-module generic chain (`main -> hop1 -> hop2 -> hop3 -> wire -> Json.*`)
+    //    - Higher-order function value (`apply(wire.encode)`)
+    {
+        let multi = dir.join("issue785_multi");
+        fs::create_dir_all(&multi).unwrap();
+        fs::write(
+            multi.join("wire.shiki"),
+            r#"module wire
+
+const PREFIX: String = "v1:"
+
+struct Envelope[T] {
+  tag: String,
+  payload: T,
+}
+
+fn priv_tag() -> String { PREFIX + "ok" }
+
+fn priv_encode[U: Codec](v: U) -> Result[String, String] {
+  Json.encode(v)
+}
+
+pub fn encode[T: Codec](value: T) -> Result[String, String] {
+  priv_encode(value)
+}
+
+pub fn decode[T: Codec](text: String) -> Result[T, String] {
+  Json.decode(text)
+}
+
+pub fn wrap_encode[T: Codec](wire: T) -> Result[String, String] {
+  let env = Envelope { tag: priv_tag(), payload: wire }
+  Json.encode(env)
+}
+
+pub fn encode_pair[T: Codec, U: Codec](a: T, b: U) -> Result[String, String] {
+  Json.encode((a, b))
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            multi.join("wire_b.shiki"),
+            r#"module wire_b
+
+pub fn encode[T: Codec](value: T) -> Result[String, String] {
+  let s = Json.encode(value)?
+  Ok("B:" + s)
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            multi.join("reexport.shiki"),
+            r#"module reexport
+
+pub import wire.{encode}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            multi.join("hop3.shiki"),
+            r#"module hop3
+
+import wire
+
+pub fn enc3[T: Codec](v: T) -> Result[String, String] { wire.encode(v) }
+pub fn dec3[T: Codec](s: String) -> Result[T, String] { wire.decode(s) }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            multi.join("hop2.shiki"),
+            r#"module hop2
+
+import hop3 as h3
+
+pub fn enc2[T: Codec](v: T) -> Result[String, String] { h3.enc3(v) }
+pub fn dec2[T: Codec](s: String) -> Result[T, String] { h3.dec3(s) }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            multi.join("hop1.shiki"),
+            r#"module hop1
+
+import hop2
+
+pub fn roundtrip[T: Codec](v: T) -> Result[T, String] {
+  let raw = hop2.enc2(v)?
+  hop2.dec2(raw)
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            multi.join("models.shiki"),
+            r#"module models
+
+pub struct Profile {
+  pub nick: String,
+  pub score: Int,
+}
+
+pub fn make_profile(nick: String, score: Int) -> Profile {
+  Profile { nick, score }
+}
+"#,
+        )
+        .unwrap();
+        let main_path = multi.join("main.shiki");
+        fs::write(
+            &main_path,
+            r#"import wire
+import wire_b as wb
+import reexport
+import hop1
+import models.{Profile, make_profile}
+
+pub struct User { pub name: String }
+struct PrivateItem { pub id: Int, pub tags: Array[String] }
+pub enum Event { Created(User), Deleted(Int), Ping }
+pub struct Order { pub buyer: User, pub event: Event, pub profile: Profile }
+
+fn apply_enc(f: fn(User) -> Result[String, String], u: User) -> Result[String, String] {
+  f(u)
+}
+
+fn main() effects { Console } {
+  let u = User { name: "Alice" }
+  let item = PrivateItem { id: 7, tags: ["a", "b"] }
+  let ord = Order {
+    buyer: User { name: "Bob" },
+    event: Event.Created(User { name: "Cara" }),
+    profile: make_profile("neo", 42),
+  }
+
+  let ju = wire.encode(u).unwrap()
+  let ji = wire.encode(item).unwrap()
+  let jo = wire.encode(ord).unwrap()
+  println(ju)
+  println(ji)
+  println(jo)
+
+  // Decode (inferred and explicit type argument)
+  let u_dec: User = wire.decode(ju).unwrap()
+  let item_dec = wire.decode[PrivateItem](ji).unwrap()
+  let ord_dec: Order = wire.decode(jo).unwrap()
+  println((u_dec.name, item_dec.id, item_dec.tags, ord_dec.buyer.name, ord_dec.profile.nick))
+
+  // Same-named encode in another module (wire_b) + pub import re-export + private helper/struct/shadowing
+  println(wb.encode(u).unwrap())
+  println(reexport.encode(u).unwrap())
+  println(wire.wrap_encode(u).unwrap())
+
+  // 4-hop cross-module generic chain (main -> hop1 -> hop2 -> hop3 -> wire -> Json)
+  let rt_u = hop1.roundtrip(u).unwrap()
+  let rt_o = hop1.roundtrip(ord).unwrap()
+  let rt_e = hop1.roundtrip(Event.Ping).unwrap()
+  println((rt_u, rt_o.event, rt_e))
+
+  // Higher-order function value and multi-parameter generic Codec function
+  println(apply_enc(wire.encode, u).unwrap())
+  println(wire.encode_pair(u, item).unwrap())
+}
+"#,
+        )
+        .unwrap();
+        verify_file_parity(&multi, stage, "multi_785", &main_path);
+    }
+
+    // 3. Cross-package dependency: app package `app` depends on path package `wirepkg`
+    //    which internally calls a submodule `wirepkg.inner` to invoke `Json.encode`/`Json.decode`
+    //    on an `Account` struct defined in `app`.
+    {
+        let ws = dir.join("issue785_cross_pkg");
+        let dep = ws.join("wirepkg");
+        let app = ws.join("app");
+        fs::create_dir_all(dep.join("src")).unwrap();
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::write(
+            dep.join("shiki.toml"),
+            "[package]\nname = \"wirepkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dep.join("src/inner.shiki"),
+            r#"module inner
+
+pub(pkg) fn raw_encode[T: Codec](v: T) -> Result[String, String] {
+  Json.encode(v)
+}
+
+pub(pkg) fn raw_decode[T: Codec](s: String) -> Result[T, String] {
+  Json.decode(s)
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dep.join("src/lib.shiki"),
+            r#"module lib
+
+import inner
+
+pub fn roundtrip[T: Codec](v: T) -> Result[T, String] {
+  let text = inner.raw_encode(v)?
+  inner.raw_decode(text)
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            app.join("shiki.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nwirepkg = { path = \"../wirepkg\" }\n",
+        )
+        .unwrap();
+        let app_main = app.join("src/main.shiki");
+        fs::write(
+            &app_main,
+            r#"import wirepkg
+
+pub struct Account { pub id: Int, pub owner: String }
+
+fn main() effects { Console } {
+  let acc = Account { id: 99, owner: "Ada" }
+  let rt = wirepkg.roundtrip(acc).unwrap()
+  println((rt.id, rt.owner))
+}
+"#,
+        )
+        .unwrap();
+        let exe = app.join(format!("cross_pkg_785{}", std::env::consts::EXE_SUFFIX));
+        let trace = app.join("cross_pkg_785.trace.jsonl");
+        let mut build_cmd = Command::new(RUST);
+        build_cmd
+            .current_dir(&app)
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env("SHIKI_CACHE_DIR", app.join("cache"))
+            .env("SHIKI_PIPELINE", "core")
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args([
+                "build",
+                "--target=native",
+                "--pipeline=core",
+                "--explain",
+                "-o",
+            ])
+            .arg(&exe);
+        if let Some(s) = stage {
+            build_cmd.env("SHIKI_STAGE2_BIN", s);
+        }
+        success(build_cmd.output().unwrap());
+        let rows: Vec<Value> = fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1, "expected 1 trace event, got {rows:?}");
+        assert_eq!(rows[0]["frontend"], "stage2", "{}", rows[0]);
+        assert_eq!(rows[0]["actualRoute"], "core", "{}", rows[0]);
+
+        let expected = success(
+            Command::new(RUST)
+                .current_dir(&app)
+                .args(["run", "--frontend", "stage0", "--target", "interpreter"])
+                .output()
+                .unwrap(),
+        );
+        let actual = success(Command::new(&exe).current_dir(&app).output().unwrap());
+        assert_eq!(
+            String::from_utf8_lossy(&actual.stdout),
+            String::from_utf8_lossy(&expected.stdout)
+        );
+        assert_eq!(String::from_utf8_lossy(&actual.stdout), "(99, \"Ada\")\n");
+    }
+
+    // 4. Negative check: non-Codec type argument passed to cross-module `T: Codec`
+    //    must still be rejected with SHK-T007 (`does not implement Codec`).
+    {
+        let neg = dir.join("issue785_neg");
+        fs::create_dir_all(&neg).unwrap();
+        fs::write(
+            neg.join("wire.shiki"),
+            "module wire\npub fn encode[T: Codec](value: T) -> Result[String, String] { Json.encode(value) }\n",
+        )
+        .unwrap();
+        let bad_main = neg.join("main.shiki");
+        fs::write(
+            &bad_main,
+            "import wire\nfn main() effects { Console } {\n  let s: Set[Int] = Set.new()\n  println(wire.encode(s))\n}\n",
+        )
+        .unwrap();
+        let bad_exe = neg.join("bad_785.exe");
+        let build = Command::new(compiler)
+            .current_dir(&neg)
+            .args([
+                "build",
+                "--target",
+                "native",
+                "--pipeline",
+                "core",
+                "-o",
+                bad_exe.to_str().unwrap(),
+                bad_main.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !build.status.success(),
+            "expected non-Codec type argument to fail compilation"
+        );
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        assert!(
+            stderr.contains("SHK-T007") && stderr.contains("does not implement Codec"),
+            "unexpected diagnostic for non-Codec arg: {stderr}"
+        );
+    }
+
+    // 5. Round 1 review regression suite (P0-1, P1-2, P1-3, P1-4, P1-5, P2-1, P2-2, TOML/YAML):
+    //    - P0-1: conflicting `const PREFIX` in wire vs main, pattern const `SPECIAL`,
+    //      imported `cfg.LIMIT`, and non-codec `[T: Codec]` passthrough fn
+    //    - P1-2: `T.default()` inside `[T: Codec + Default]`
+    //    - P1-3: direct recursion (`encode_all`) and mutual recursion (`enc_even`/`enc_odd`)
+    //    - P1-4 & P2-2: private associated fn `Envelope.make`, private instance method,
+    //      and private field mutation (`env.rev = ...`)
+    //    - P1-5: nested `fn helper(...)` + nested local `const` inside `wire` callee
+    //    - P2-4: cross-module Toml/Yaml encode & decode (when providers archive built)
+    {
+        let r1 = dir.join("issue785_review_r1");
+        fs::create_dir_all(&r1).unwrap();
+        let providers = has_providers_archive();
+        fs::write(
+            r1.join("cfg.shiki"),
+            r#"module cfg
+
+pub const LIMIT: Int = 10
+"#,
+        )
+        .unwrap();
+        let wire_body = if providers {
+            r##"module wire
+
+import cfg
+
+const PREFIX: String = "wire:"
+const SPECIAL: Int = 7
+
+struct Envelope[T] {
+  tag: String,
+  rev: Int,
+  payload: T,
+}
+
+impl[T] Envelope[T] {
+  fn make(tag: String, payload: T) -> Envelope[T] {
+    Envelope { tag, rev: 1, payload }
+  }
+
+  fn bump_and_label(self: Self) -> String {
+    self.tag + "#" + self.rev.to_string()
+  }
+}
+
+pub fn passthrough[T: Codec](v: T) -> T { v }
+
+pub fn const_and_match[T: Codec](v: T, n: Int) -> Result[String, String] {
+  let k = match n {
+    SPECIAL => "special:",
+    cfg.LIMIT => "limit:",
+    _ => "other:",
+  }
+  Ok(PREFIX + k + Json.encode(v)?)
+}
+
+pub fn load_or_default[T: Codec + Default](s: String) -> T {
+  Json.decode(s).unwrap_or(T.default())
+}
+
+pub fn encode_all[T: Codec](xs: Array[T], i: Int) -> Result[String, String] {
+  if i >= xs.len() { return Ok("") }
+  let head = Json.encode(xs[i])?
+  let tail = encode_all(xs, i + 1)?
+  Ok(if tail == "" { head } else { head + "|" + tail })
+}
+
+pub fn enc_even[T: Codec](v: T, n: Int) -> Result[String, String] {
+  if n <= 0 {
+    let s = Json.encode(v)?
+    Ok("E:" + s)
+  } else {
+    enc_odd(v, n - 1)
+  }
+}
+
+pub fn enc_odd[T: Codec](v: T, n: Int) -> Result[String, String] {
+  if n <= 0 {
+    let s = Json.encode(v)?
+    Ok("O:" + s)
+  } else {
+    enc_even(v, n - 1)
+  }
+}
+
+pub fn with_assoc_and_field[T: Codec](v: T) -> Result[String, String] {
+  let mut env = Envelope.make(PREFIX + "env", v)
+  env.rev = 2
+  let lbl = env.bump_and_label()
+  let raw = Json.encode(env)?
+  Ok(lbl + "=>" + raw)
+}
+
+pub fn with_nested[T: Codec](v: T) -> Result[String, String] {
+  const LOCAL_MARK: String = "::"
+  fn helper(s: String) -> String {
+    PREFIX + LOCAL_MARK + s
+  }
+  let raw = Json.encode(v)?
+  Ok(helper(raw))
+}
+
+pub fn toml_roundtrip[T: Codec](v: T) -> Result[T, String] {
+  let s = Toml.encode(v)?
+  Toml.decode(s)
+}
+
+pub fn yaml_roundtrip[T: Codec](v: T) -> Result[T, String] {
+  let s = Yaml.encode(v)?
+  Yaml.decode(s)
+}
+"##
+        } else {
+            r##"module wire
+
+import cfg
+
+const PREFIX: String = "wire:"
+const SPECIAL: Int = 7
+
+struct Envelope[T] {
+  tag: String,
+  rev: Int,
+  payload: T,
+}
+
+impl[T] Envelope[T] {
+  fn make(tag: String, payload: T) -> Envelope[T] {
+    Envelope { tag, rev: 1, payload }
+  }
+
+  fn bump_and_label(self: Self) -> String {
+    self.tag + "#" + self.rev.to_string()
+  }
+}
+
+pub fn passthrough[T: Codec](v: T) -> T { v }
+
+pub fn const_and_match[T: Codec](v: T, n: Int) -> Result[String, String] {
+  let k = match n {
+    SPECIAL => "special:",
+    cfg.LIMIT => "limit:",
+    _ => "other:",
+  }
+  Ok(PREFIX + k + Json.encode(v)?)
+}
+
+pub fn load_or_default[T: Codec + Default](s: String) -> T {
+  Json.decode(s).unwrap_or(T.default())
+}
+
+pub fn encode_all[T: Codec](xs: Array[T], i: Int) -> Result[String, String] {
+  if i >= xs.len() { return Ok("") }
+  let head = Json.encode(xs[i])?
+  let tail = encode_all(xs, i + 1)?
+  Ok(if tail == "" { head } else { head + "|" + tail })
+}
+
+pub fn enc_even[T: Codec](v: T, n: Int) -> Result[String, String] {
+  if n <= 0 {
+    let s = Json.encode(v)?
+    Ok("E:" + s)
+  } else {
+    enc_odd(v, n - 1)
+  }
+}
+
+pub fn enc_odd[T: Codec](v: T, n: Int) -> Result[String, String] {
+  if n <= 0 {
+    let s = Json.encode(v)?
+    Ok("O:" + s)
+  } else {
+    enc_even(v, n - 1)
+  }
+}
+
+pub fn with_assoc_and_field[T: Codec](v: T) -> Result[String, String] {
+  let mut env = Envelope.make(PREFIX + "env", v)
+  env.rev = 2
+  let lbl = env.bump_and_label()
+  let raw = Json.encode(env)?
+  Ok(lbl + "=>" + raw)
+}
+
+pub fn with_nested[T: Codec](v: T) -> Result[String, String] {
+  const LOCAL_MARK: String = "::"
+  fn helper(s: String) -> String {
+    PREFIX + LOCAL_MARK + s
+  }
+  let raw = Json.encode(v)?
+  Ok(helper(raw))
+}
+"##
+        };
+        fs::write(r1.join("wire.shiki"), wire_body).unwrap();
+        let main_body = if providers {
+            r#"import wire
+
+// Conflicting constants with `wire.shiki` (P0-1: must NOT be captured by cloned fns)
+const PREFIX: String = "app:"
+const SPECIAL: Int = 999
+
+pub struct User { pub name: String }
+
+impl Default for User {
+  fn default() -> Self { User { name: "anon" } }
+}
+
+fn main() effects { Console } {
+  let u = wire.passthrough(User { name: "Alice" })
+  println(PREFIX + SPECIAL.to_string())
+  println(wire.const_and_match(u, 7).unwrap())
+  println(wire.const_and_match(u, 10).unwrap())
+  println(wire.const_and_match(u, 999).unwrap())
+
+  // P1-2: T.default()
+  let ok_u: User = wire.load_or_default("{\"name\":\"Bob\"}")
+  let fb_u: User = wire.load_or_default("{invalid")
+  println((ok_u.name, fb_u.name))
+
+  // P1-3: direct + mutual recursion
+  println(wire.encode_all([User { name: "A" }, User { name: "B" }], 0).unwrap())
+  println(wire.enc_even(u, 4).unwrap())
+  println(wire.enc_even(u, 3).unwrap())
+
+  // P1-4 & P2-2: private associated fn, private instance method, private field mutation
+  println(wire.with_assoc_and_field(u).unwrap())
+
+  // P1-5: nested fn + nested local const
+  println(wire.with_nested(u).unwrap())
+
+  // Cross-module TOML & YAML
+  println(wire.toml_roundtrip(u).unwrap().name)
+  println(wire.yaml_roundtrip(u).unwrap().name)
+}
+"#
+        } else {
+            r#"import wire
+
+const PREFIX: String = "app:"
+const SPECIAL: Int = 999
+
+pub struct User { pub name: String }
+
+impl Default for User {
+  fn default() -> Self { User { name: "anon" } }
+}
+
+fn main() effects { Console } {
+  let u = wire.passthrough(User { name: "Alice" })
+  println(PREFIX + SPECIAL.to_string())
+  println(wire.const_and_match(u, 7).unwrap())
+  println(wire.const_and_match(u, 10).unwrap())
+  println(wire.const_and_match(u, 999).unwrap())
+
+  let ok_u: User = wire.load_or_default("{\"name\":\"Bob\"}")
+  let fb_u: User = wire.load_or_default("{invalid")
+  println((ok_u.name, fb_u.name))
+
+  println(wire.encode_all([User { name: "A" }, User { name: "B" }], 0).unwrap())
+  println(wire.enc_even(u, 4).unwrap())
+  println(wire.enc_even(u, 3).unwrap())
+
+  println(wire.with_assoc_and_field(u).unwrap())
+  println(wire.with_nested(u).unwrap())
+}
+"#
+        };
+        let r1_main = r1.join("main.shiki");
+        fs::write(&r1_main, main_body).unwrap();
+        verify_file_parity(&r1, stage, "review_r1_785", &r1_main);
+    }
+
+    // 6. P1-1: Transitive synthetic package edge uniqueness across two modules
+    //    (`app/a -> midx -> xpkg` and `app/b -> midy -> ypkg`).
+    {
+        let ws = dir.join("issue785_p1_1_edges");
+        let xpkg = ws.join("xpkg");
+        let ypkg = ws.join("ypkg");
+        let midx = ws.join("midx");
+        let midy = ws.join("midy");
+        let app = ws.join("app");
+        for p in [&xpkg, &ypkg, &midx, &midy, &app] {
+            fs::create_dir_all(p.join("src")).unwrap();
+        }
+        fs::write(
+            xpkg.join("shiki.toml"),
+            "[package]\nname = \"xpkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            xpkg.join("src/lib.shiki"),
+            "module lib\npub fn enc[T: Codec](v: T) -> Result[String, String] { Ok(\"X:\" + Json.encode(v)?) }\n",
+        )
+        .unwrap();
+        fs::write(
+            ypkg.join("shiki.toml"),
+            "[package]\nname = \"ypkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ypkg.join("src/lib.shiki"),
+            "module lib\npub fn enc[T: Codec](v: T) -> Result[String, String] { Ok(\"Y:\" + Json.encode(v)?) }\n",
+        )
+        .unwrap();
+        fs::write(
+            midx.join("shiki.toml"),
+            "[package]\nname = \"midx\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nxpkg = { path = \"../xpkg\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            midx.join("src/lib.shiki"),
+            "module lib\nimport xpkg\npub fn send[T: Codec](v: T) -> Result[String, String] { xpkg.enc(v) }\n",
+        )
+        .unwrap();
+        fs::write(
+            midy.join("shiki.toml"),
+            "[package]\nname = \"midy\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nypkg = { path = \"../ypkg\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            midy.join("src/lib.shiki"),
+            "module lib\nimport ypkg\npub fn send[T: Codec](v: T) -> Result[String, String] { ypkg.enc(v) }\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("shiki.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nmidx = { path = \"../midx\" }\nmidy = { path = \"../midy\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("src/a.shiki"),
+            "module a\nimport midx\npub struct ItemA { pub x: Int }\npub fn run_a() -> String { midx.send(ItemA { x: 1 }).unwrap() }\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("src/b.shiki"),
+            "module b\nimport midy\npub struct ItemB { pub y: Int }\npub fn run_b() -> String { midy.send(ItemB { y: 2 }).unwrap() }\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("src/main.shiki"),
+            "import a\nimport b\nfn main() effects { Console } {\n  println(a.run_a())\n  println(b.run_b())\n}\n",
+        )
+        .unwrap();
+
+        let exe = app.join(format!("edges_785{}", std::env::consts::EXE_SUFFIX));
+        let trace = app.join("edges_785.trace.jsonl");
+        let mut build_cmd = Command::new(RUST);
+        build_cmd
+            .current_dir(&app)
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env("SHIKI_CACHE_DIR", app.join("cache"))
+            .env("SHIKI_PIPELINE", "core")
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args([
+                "build",
+                "--target=native",
+                "--pipeline=core",
+                "--explain",
+                "-o",
+            ])
+            .arg(&exe);
+        if let Some(s) = stage {
+            build_cmd.env("SHIKI_STAGE2_BIN", s);
+        }
+        success(build_cmd.output().unwrap());
+        let expected = success(
+            Command::new(RUST)
+                .current_dir(&app)
+                .args(["run", "--frontend", "stage0", "--target", "interpreter"])
+                .output()
+                .unwrap(),
+        );
+        let actual = success(Command::new(&exe).current_dir(&app).output().unwrap());
+        assert_eq!(
+            String::from_utf8_lossy(&actual.stdout),
+            String::from_utf8_lossy(&expected.stdout)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&actual.stdout),
+            "X:{\"x\":1}\nY:{\"y\":2}\n"
+        );
+    }
+
+    // 7. P2-3: Polymorphic recursion in a cross-module `[T: Codec]` function
+    //    must terminate cleanly with a clear SHK-B001 convergence diagnostic.
+    {
+        let poly = dir.join("issue785_poly_rec");
+        fs::create_dir_all(&poly).unwrap();
+        fs::write(
+            poly.join("wire.shiki"),
+            r#"module wire
+pub fn poly_rec[T: Codec](x: T, n: Int) -> Result[String, String] {
+  if n <= 0 { Json.encode(x) } else { poly_rec([x], n - 1) }
+}
+"#,
+        )
+        .unwrap();
+        let poly_main = poly.join("main.shiki");
+        fs::write(
+            &poly_main,
+            "import wire\nfn main() effects { Console } { println(wire.poly_rec(1, 2).unwrap()) }\n",
+        )
+        .unwrap();
+        let poly_exe = poly.join("poly_rec.exe");
+        let build = Command::new(compiler)
+            .current_dir(&poly)
+            .args([
+                "build",
+                "--target",
+                "native",
+                "--pipeline",
+                "core",
+                "-o",
+                poly_exe.to_str().unwrap(),
+                poly_main.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !build.status.success(),
+            "expected polymorphic recursion to fail cleanly"
+        );
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        assert!(
+            stderr.contains("SHK-B001") && stderr.contains("did not converge"),
+            "unexpected diagnostic for polymorphic recursion: {stderr}"
         );
     }
 }

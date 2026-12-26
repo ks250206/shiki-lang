@@ -165,6 +165,7 @@ fn export(file: &str, flags: &[&str]) -> Result<()> {
         }
     }
     let source = fs::read_to_string(file).map_err(|e| e.to_string())?;
+    crate::notebook::guard_sources(&source, &settings.modules)?;
     let mut options = settings.options(settings.approved.clone());
     // The JSON and HTML reports keep failing on the first runtime error.
     options.isolate_errors = jupyter;

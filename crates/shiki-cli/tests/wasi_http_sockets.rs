@@ -201,6 +201,45 @@ pub async fn handle(req: http.Request) -> http.Response effects { Async, Network
 }
 
 #[test]
+fn proxy_awaits_dynamic_middleware_and_handler() {
+    for g in guests().filter(|g| !g.seed) {
+        g.source(
+            r#"import std.http
+trait Handler {
+  async fn respond(self: Self, path: String) -> String effects { Async, Clock }
+}
+struct Echo {}
+struct Prefix { next: dyn Handler + Send + Sync }
+struct Router { endpoint: dyn Handler + Send + Sync }
+impl Handler for Echo {
+  async fn respond(self: Self, path: String) -> String effects { Async, Clock } {
+    let _ = await Task.sleep(1)
+    path
+  }
+}
+impl Handler for Prefix {
+  async fn respond(self: Self, path: String) -> String effects { Async, Clock } {
+    "route " + await self.next.respond(path)
+  }
+}
+pub async fn handle(req: http.Request) -> http.Response effects { Async, Clock } {
+  let router = Router { endpoint: Prefix { next: Echo {} } }
+  let body = await router.endpoint.respond(req.path)
+  http.text(200, body).unwrap_or(http.empty(500))
+}
+"#,
+        );
+        let server = g.serve(false);
+        for path in ["/one", "/two"] {
+            assert_eq!(
+                server.request("GET", path, &[], 200).1,
+                format!("route {path}").as_bytes()
+            );
+        }
+    }
+}
+
+#[test]
 fn proxy_clock_and_random_follow_the_embedded_policy() {
     for g in guests() {
         g.source(r#"import std.http

@@ -132,7 +132,7 @@ impl<'a> Borrows<'a> {
                     .map(|f| &f.ty)
                     .collect(),
             };
-            let mut direct = false;
+            let mut direct = adt.affine;
             for t in fields {
                 direct |= leaves(adts, t, &mut names);
             }
@@ -232,12 +232,14 @@ pub(crate) fn operands(op: &Op) -> Vec<ValueId> {
 /// Every place where a value that may borrow from a `local` parameter of
 /// `f` leaves the call: returned, passed to a parameter that is not
 /// `local`, to a function value or dynamic method, or to an operation.
+/// Calling a `local` function value is not an escape of that value.
 ///
 /// A value borrows from a `local` parameter if it is one, or if its type
 /// can hold a borrow and it is computed from or passed a borrowing value.
-/// Results of calls never borrow: a function cannot return a `local`
-/// argument. The analysis is flow-insensitive and conservative, like the
-/// source check; well-formed lowered programs never trip it.
+/// Results of calls never borrow, because a function cannot return a
+/// `local` argument, except that a `local` closure can return a capture.
+/// The analysis is flow-insensitive and conservative, like the source check;
+/// well-formed lowered programs never trip it.
 pub(super) fn local_escapes(
     program: &Program<core::Function>,
     summary: &Borrows<'_>,
@@ -260,9 +262,16 @@ pub(super) fn local_escapes(
         let before = set.len();
         for block in &f.blocks {
             for i in &block.instructions {
-                let derived = !matches!(i.op, Op::Call { .. })
-                    && borrows(&i.result.ty)
-                    && operands(&i.op).iter().any(|v| set.contains(v));
+                // A closure can return what it captured (ADR 0405).
+                let sources = match &i.op {
+                    Op::Call {
+                        target: Callee::Closure(v),
+                        ..
+                    } => vec![*v],
+                    Op::Call { .. } => vec![],
+                    op => operands(op),
+                };
+                let derived = borrows(&i.result.ty) && sources.iter().any(|v| set.contains(v));
                 if derived {
                     set.insert(i.result.id);
                 }
@@ -343,9 +352,21 @@ pub(super) fn local_escapes(
                         }
                     }
                 }
+                // Calling a `local` function value only reads it.
+                Op::Call {
+                    target: Callee::Closure(_),
+                    args,
+                    ..
+                } => args.iter().copied().for_each(leave),
                 // Handle borrows both closures synchronously. A borrowed result
                 // inherits their origins in the fixed point above.
                 Op::Call { .. } | Op::Perform(..) => operands(&i.op).into_iter().for_each(leave),
+                // Storing a borrowed value into a mutable Cell escapes the local scope.
+                Op::Intrinsic(name, args) if name.name() == "component.cell.set" => {
+                    for &arg in args.iter().skip(1) {
+                        leave(arg);
+                    }
+                }
                 _ => {}
             }
         }

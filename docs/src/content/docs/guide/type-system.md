@@ -121,4 +121,73 @@ fn main() effects { Console } {
 - 対象は自由関数、`impl[const N: Nat]` ブロック、および固有 `impl` メソッドです（`trait` 宣言・`trait` メソッドの `const N: Nat` は引き続き `SHK-P001` で未対応です）。
 - 同名のモジュール `const N` がある関数内では `const N: Nat` パラメータが優先され、関数内のローカル `let N = ...` は通常どおり `const N: Nat` を隠蔽します。
 
+### 長さを足し引きする（Stage 2）
+
+Stage 2 フロントエンドでは、`const` 引数の位置に `N + M`、`2 * N`、`N - 1` のような 1 次式を書けます（[ADR 0402](https://github.com/ks250206/shiki-lang/blob/main/specification/0402-const-nat-linear-arithmetic.md)）。引き算には、結果が負にならないことを示す `where` 節が必要です。
+
+```text title="Stage 2 example"
+fn size[const N: Nat]() -> Int {
+  N
+}
+
+fn join[const N: Nat, const M: Nat](
+  a: Vector[Int, N],
+  b: Vector[Int, M],
+  out: Vector[Int, N + M]
+) -> Vector[Int, M + N] {
+  let len = N + M
+  let mut joined = out
+  for i in 0..<len {
+    joined[i] = if i < N { a[i] } else { b[i - N] }
+  }
+  joined
+}
+
+fn tail[const N: Nat](v: Vector[Int, N], out: Vector[Int, N - 1]) -> Vector[Int, N - 1]
+  where N >= 1
+{
+  let mut rest = out
+  for i in 0..<N - 1 {
+    rest[i] = v[i + 1]
+  }
+  rest
+}
+
+fn main() effects { Console } {
+  let a: Vector[Int, 2] = [1, 2]
+  let b: Vector[Int, 3] = [3, 4, 5]
+  println(join(a, b, [0, 0, 0, 0, 0]))
+  println(tail(b, a))
+  println(size[2 * 3 + 1]())
+}
+```
+
+```text title="実行結果"
+[1, 2, 3, 4, 5]
+[4, 5]
+7
+```
+
+式は `定数 + 係数 * パラメータ + …` の形に整理してから比べます。`N + M` と `M + N`、`N + N` と `2 * N`、`(N + 1) - 1` と `N` は同じ型です。
+
+`where` には `>=`、`>`、`<=`、`<`、`==` の比較を `,` か `&&` でつないで書きます。書けるのは本体を持つ関数と固有 `impl` のメソッドです。呼び出す側は条件を満たさなければなりません。
+
+| 呼び出し | 結果 |
+| --- | --- |
+| `tail[3](b, a)` | 受理 |
+| `tail[0](…)` | `N >= 1` を満たさないため `SHK-T009` |
+| `tail[1](…)` | `N >= 1` は満たすが、戻り値が `Vector[Int, 0]` になるため `SHK-T009` |
+| `where K >= 2` を持つ関数からの `tail[K](…)` | 受理 |
+| `where` を持たない関数からの `tail[K](…)` | `SHK-T009`。診断が必要な条件を示す |
+
+値が決まるたびに範囲も調べます。`Nat` は 0 から 4294967295、`Vector`・`Matrix`・`Tensor` の各次元は 1 以上、要素数は 1,048,576 以下です。`N = 1000000`、`M = 100000` の `Vector[Int, N + M]` は `SHK-T009` になります。
+
+次の書き方はできません。
+
+- `N * M` のようなパラメータどうしの積と、`/`、`%`（`SHK-T002`）。
+- 和から項を逆算する推論。`Vector[Int, N + 1]` に長さ 5 の値を渡しても `N` は決まりません（`SHK-T003`）。`f[4](v)` のように明示します。
+- 次元が決まっていないテンソルの `.item()` と `.reshape(…)`。`Tensor[F64, N + 1]` では `SHK-T009` になります。
+- コンストラクタの次元の計算。`Tensor[F64, 2 + 1].zeros()` は `Tensor[F64, 3].zeros()` と書きます。
+- 再帰のたびに `const` 引数を変えること。`f[N]` から `f[N - 1]` や `f[N + 1]` へ戻る呼び出しは、間に別の関数を挟んでも `SHK-T002` です。トレイト境界を経由する場合は `shiki check` ではなく `run` と `build` で報告します。`f[N]` から `f[N]` への再帰はできます。変わる値は `Int` の引数で渡します。
+
 [3 つの機能を合わせたサンプル](https://github.com/ks250206/shiki-lang/blob/main/examples/type_system.shiki)も参照してください。

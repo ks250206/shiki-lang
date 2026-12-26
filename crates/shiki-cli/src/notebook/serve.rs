@@ -230,6 +230,10 @@ impl Session {
     fn execute(&mut self, force: bool) {
         self.generation += 1;
         let source = self.source();
+        if let Err(err) = super::guard_sources(&source, &self.settings.modules) {
+            self.error = Some(err);
+            return;
+        }
         let names = self
             .segments()
             .into_iter()

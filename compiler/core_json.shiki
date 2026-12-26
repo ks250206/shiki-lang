@@ -288,7 +288,7 @@ fn write_shape(x: ir.Shape) -> String {
   }
 }
 fn write_adt(x: ir.Adt) -> String {
-  "{" + "\"module\":" + (x.module_id.to_string()) + "," + "\"item\":" + (named(x.item)) + "," + "\"params\":" + (names(x.params)) + "," + "\"shape\":" + (write_shape(x.shape)) + "}"
+  "{" + "\"module\":" + (x.module_id.to_string()) + "," + "\"item\":" + (named(x.item)) + "," + "\"params\":" + (names(x.params)) + "," + "\"shape\":" + (write_shape(x.shape)) + (if x.affine { ",\"affine\":true" } else { "" }) + "}"
 }
 fn write_param(x: ir.Param) -> String {
   "{" + "\"item\":" + (named(x.item)) + "," + "\"ty\":" + (write_ty(x.ty)) + "," + "\"local\":" + (x.is_local.to_string()) + "}"

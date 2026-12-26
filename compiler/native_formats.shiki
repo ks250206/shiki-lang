@@ -13,6 +13,7 @@ import derive
 import drafts
 import infer
 import lexer
+import parser
 import resolve
 import types
 import types.{Ty}
@@ -21,6 +22,13 @@ import units
 struct Gen {
   g: resolve.Globals,
   md: resolve.Module,
+  sources: Array[(String, String)],
+  edges: Map[String, String],
+  path_to_file: Map[String, Int],
+  defs_map: Map[Int, Int],
+  decl_to_method: Map[Int, (Int, String, String)],
+  decl_to_record_field: Map[Int, (Int, String)],
+  parsed_cache: Map[Int, ast.Program],
   dom: String,
   csv_mod: String,
   prefix: String,
@@ -30,6 +38,10 @@ struct Gen {
   site: (Int, Int),
   need_serde: Bool,
   need_csv: Bool,
+  extra_imports: Map[Int, String],
+  extra_import_list: Array[(String, String)],
+  extra_edges: Array[String],
+  promote_pub: Map[Int, Set[String]],
 }
 
 fn quote_lit(s: String) -> String {
@@ -52,21 +64,107 @@ fn f64_lit(x: F64) -> String {
   if s.contains(".") || s.contains("e") || s.contains("E") { s } else { s + ".0" }
 }
 
-fn unit_expr(dim: String) -> String {
-  if !dim.contains("^") {
-    return dim
+fn member_visible(vis: ast.Visibility, same_pkg: Bool) -> Bool {
+  match vis {
+    ast.Visibility.Public => true,
+    ast.Visibility.Package => same_pkg,
+    ast.Visibility.Private => false,
+  }
+}
+
+fn imported_member_expr(md: resolve.Module, owner_path: String, member: String) -> Option[String] {
+  if md.selected.get(member) == Some(owner_path) {
+    return Some(member)
+  }
+  for (alias, path) in md.aliases.iter() {
+    if path == owner_path && alias.get(0).unwrap().is_lowercase() {
+      return Some(alias + "." + member)
+    }
+  }
+  None
+}
+
+fn dim_axis_expr(g: resolve.Globals, md: resolve.Module, b: String) -> Option[String] {
+  match b {
+    "kg" => return Some("Kilogram"),
+    "m" => return Some("Meter"),
+    "s" => return Some("Second"),
+    "A" => return Some("Ampere"),
+    "K" => return Some("DeltaKelvin"),
+    "mol" => return Some("Mole"),
+    "cd" => return Some("Candela"),
+    _ => (),
+  }
+  if let Some((owner, uname)) = b.split_once("::") {
+    if owner == md.path {
+      return Some(uname)
+    }
+    for m in g.modules {
+      if m.path != owner { continue }
+      let same_pkg = m.package == md.package
+      for d in m.program.dimensions {
+        if d.name.text == uname && member_visible(d.visibility, same_pkg) {
+          if let Some(expr) = imported_member_expr(md, owner, uname) {
+            return Some(expr)
+          }
+        }
+      }
+      for u in m.program.unit_aliases {
+        if u.dimension == b && u.scale == 1.0 && member_visible(u.visibility, same_pkg) {
+          if let Some(expr) = imported_member_expr(md, owner, u.name.text) {
+            return Some(expr)
+          }
+        }
+      }
+      break
+    }
+    for u in md.program.unit_aliases {
+      if u.dimension == b && u.scale == 1.0 {
+        return Some(u.name.text)
+      }
+    }
+    for m in g.modules {
+      if m.path == md.path || m.path == owner { continue }
+      let same_pkg = m.package == md.package
+      for u in m.program.unit_aliases {
+        if u.dimension == b && u.scale == 1.0 && member_visible(u.visibility, same_pkg) {
+          if let Some(expr) = imported_member_expr(md, m.path, u.name.text) {
+            return Some(expr)
+          }
+        }
+      }
+    }
+    return None
+  }
+  Some(b)
+}
+
+fn unit_expr(g: resolve.Globals, md: resolve.Module, dim: String) -> Option[String] {
+  if !dim.contains("^") && !dim.contains(" ") {
+    return dim_axis_expr(g, md, dim)
   }
   let mut parts: Array[String] = []
   for part in dim.split(" ") {
     if let Some((b, n)) = part.split_once("^") {
-      let name = match b {
-        "kg" => "Kilogram", "m" => "Meter", "s" => "Second", "A" => "Ampere",
-        "K" => "DeltaKelvin", "mol" => "Mole", "cd" => "Candela", _ => b,
-      }
+      let name = dim_axis_expr(g, md, b)?
       if n == "1" { parts = parts.push(name) } else { parts = parts.push(name + "^" + n) }
+    } else {
+      parts = parts.push(dim_axis_expr(g, md, part)?)
     }
   }
-  parts.join(" * ")
+  Some(parts.join(" * "))
+}
+
+fn quantity_ctor(g: resolve.Globals, md: resolve.Module, t: Ty, dim: String) -> Option[String] {
+  let scalar = if units.scalar(t) == Ty.TyNarrow("F32") { "F32" } else { "F64" }
+  Some("Quantity[" + scalar + ", " + unit_expr(g, md, dim)? + "]")
+}
+
+fn quantity_is_f32(t: Ty) -> Bool {
+  match t {
+    Ty.TyOption(x) | Ty.TyArray(x) => quantity_is_f32(x),
+    _ => units.dim(t) != "" && units.scalar(t) == Ty.TyNarrow("F32"),
+  }
 }
 
 fn module_qual(g: resolve.Globals, md: resolve.Module, home: Int, name: String) -> Option[String] {
@@ -74,6 +172,9 @@ fn module_qual(g: resolve.Globals, md: resolve.Module, home: Int, name: String) 
     return Some(name)
   }
   let target = g.modules[home].path
+  if md.selected.get(name) == Some(target) {
+    return Some(name)
+  }
   for (alias, path) in md.aliases.iter() {
     if path == target && alias.get(0).unwrap().is_lowercase() {
       return Some(alias + "." + name)
@@ -94,12 +195,15 @@ fn enum_head(g: resolve.Globals, md: resolve.Module, q: String) -> Option[String
 
 fn spelling(g: resolve.Globals, md: resolve.Module, t: Ty) -> Option[String] {
   if units.dim(t) != "" {
-    return Some("Quantity[F64, " + unit_expr(units.canonical_name(units.dim(t))) + "]")
+    return quantity_ctor(g, md, t, units.canonical_name(units.dim(t)))
   }
   match t {
+    Ty.TyUnit => Some("Unit"),
     Ty.TyString | Ty.TyInt | Ty.TyF64 | Ty.TyBool | Ty.TyChar => Some(types.show(t)),
-    Ty.TyOption(x) | Ty.TyArray(x) => Some(types.head(t) + "[" + spelling(g, md, x)? + "]"),
-    Ty.TyMap(Ty.TyString, x) => Some("Map[String, " + spelling(g, md, x)? + "]"),
+    Ty.TyOption(x) | Ty.TyArray(x) | Ty.TySet(x) => Some(types.head(t) + "[" + spelling(g, md, x)? + "]"),
+    Ty.TyResult(a, b) => Some("Result[" + spelling(g, md, a)? + ", " + spelling(g, md, b)? + "]"),
+    Ty.TyMap(k, v) => Some("Map[" + spelling(g, md, k)? + ", " + spelling(g, md, v)? + "]"),
+    Ty.TyEnumMap(k, v) => Some("EnumMap[" + spelling(g, md, k)? + ", " + spelling(g, md, v)? + "]"),
     Ty.TyNamed(q, args) if q == types.TUPLE => {
       let mut parts: Array[String] = []
       for a in args { parts = parts.push(spelling(g, md, a)?) }
@@ -362,8 +466,12 @@ fn in_spans(spans: Array[(Int, Int)], pos: Int) -> Bool {
   false
 }
 
-fn enc_unit_conv(dom: String, sc: String, off: String, e: String) -> String {
-  "{ let __si = (" + e + ").value(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __qv = (__si - " + off + ") / " + sc + "; if !__qv.is_finite() { return Err(\"expected finite quantity value\") }; " + dom + ".native_float(__qv)? }"
+fn enc_unit_conv(dom: String, sc: String, off: String, e: String, is_f32: Bool) -> String {
+  if is_f32 {
+    "{ let __si = (" + e + ").value().to_f64(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __qv32 = ((__si - " + off + ") / " + sc + ").to_f32(); if !__qv32.is_finite() { return Err(\"expected finite quantity value\") }; let __qv = __qv32.to_string().to_f64().unwrap_or(__qv32.to_f64()); " + dom + ".native_float(__qv)? }"
+  } else {
+    "{ let __si = (" + e + ").value(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __qv = (__si - " + off + ") / " + sc + "; if !__qv.is_finite() { return Err(\"expected finite quantity value\") }; " + dom + ".native_float(__qv)? }"
+  }
 }
 
 // =====================================================================
@@ -384,10 +492,11 @@ fn enc_field_expr(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete: T
   if let Some((_, scale, offset)) = codec.unit_spec(attrs) {
     let sc = f64_lit(scale)
     let off = f64_lit(offset)
+    let is_f32 = quantity_is_f32(concrete)
     match concrete {
-      Ty.TyOption(_) => return Some((gen, "match " + val_expr + " { None => \"null\", Some(__qx) => " + enc_unit_conv(dom, sc, off, "__qx") + " }")),
-      Ty.TyArray(_) => return Some((gen, "{ let mut __qa: Array[String] = []; for __qx in " + val_expr + " { __qa = __qa.push(" + enc_unit_conv(dom, sc, off, "__qx") + ") }; \"[\" + __qa.join(\",\") + \"]\" }")),
-      _ => return Some((gen, enc_unit_conv(dom, sc, off, val_expr))),
+      Ty.TyOption(_) => return Some((gen, "match " + val_expr + " { None => \"null\", Some(__qx) => " + enc_unit_conv(dom, sc, off, "__qx", is_f32) + " }")),
+      Ty.TyArray(_) => return Some((gen, "{ let mut __qa: Array[String] = []; for __qx in " + val_expr + " { __qa = __qa.push(" + enc_unit_conv(dom, sc, off, "__qx", is_f32) + ") }; \"[\" + __qa.join(\",\") + \"]\" }")),
+      _ => return Some((gen, enc_unit_conv(dom, sc, off, val_expr, is_f32))),
     }
   }
   let (gen, helper) = ensure_encode(gen, mode, concrete)?
@@ -487,9 +596,16 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   let full = "{ return Err(\"output exceeds " + (if mode == "se" { "4 MiB" } else { "16 MiB" }) + "\") }"
   let mut body = ""
   if units.dim(t) != "" {
-    let sym = quote_lit(units.unit_name(units.canonical_name(units.dim(t))).2)
-    let sym_expr = if units.canonical_name(units.dim(t)).contains("^") { dom + ".native_dim_symbol(" + quote_lit(units.canonical_name(units.dim(t))) + ")" } else { sym }
-    body = "let __si = __v.value()\nif !__si.is_finite() { return Err(\"expected finite quantity value\") }\nlet __n = " + dom + ".native_float(__si)?\n" + (if declared { "Ok(\"{\\\"value\\\":\" + __n + \",\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \"}\")" } else { "Ok(\"{\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \",\\\"value\\\":\" + __n + \"}\")" })
+    let d = units.dim_of(t).unwrap()
+    let dim_name = units.canonical_name(d.name)
+    let sym = quote_lit(units.unit_name(dim_name).2)
+    let sym_expr = if units.is_si_only(d) && dim_name.contains("^") { dom + ".native_dim_symbol(" + quote_lit(dim_name) + ")" } else { sym }
+    let load_si = if units.scalar(t) == Ty.TyNarrow("F32") {
+      "let __si32 = __v.value()\nif !__si32.is_finite() { return Err(\"expected finite quantity value\") }\nlet __si = __si32.to_string().to_f64().unwrap_or(__si32.to_f64())\n"
+    } else {
+      "let __si = __v.value()\nif !__si.is_finite() { return Err(\"expected finite quantity value\") }\n"
+    }
+    body = load_si + "let __n = " + dom + ".native_float(__si)?\n" + (if declared { "Ok(\"{\\\"value\\\":\" + __n + \",\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \"}\")" } else { "Ok(\"{\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \",\\\"value\\\":\" + __n + \"}\")" })
   } else {
     match t {
       Ty.TyString => { body = "if __v.byte_len() > 16777216 " + full + "\nlet __q = " + dom + ".native_quote(__v)\nif __q.byte_len() > 16777216 " + full + "\nOk(__q)" },
@@ -838,10 +954,16 @@ fn jdec_field_helper(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete
       return Some((gen, name))
     }
     let fty = spelling(gen.g, gen.md, concrete)?
-    let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
+    let item_ty = match concrete { Ty.TyOption(x) | Ty.TyArray(x) => x, _ => concrete }
+    let is_f32 = units.scalar(item_ty) == Ty.TyNarrow("F32")
+    let qctor = quantity_ctor(gen.g, gen.md, item_ty, dim_name)?
     let (g2, raw) = json_read(gen, mode, Ty.TyF64, "__raw", "__d", "__e")?
     gen = g2
-    let si = "let __si = __raw * " + f64_lit(scale) + " + " + f64_lit(offset) + "\nif !__si.is_finite() { return Err(" + dom + ".j_fault(__st, \"expected finite quantity value\")) }"
+    let si = if is_f32 {
+      "let __si64 = __raw * " + f64_lit(scale) + " + " + f64_lit(offset) + "\nlet __si = __si64.to_f32()\nif !__si.is_finite() { return Err(" + dom + ".j_fault(__st, \"expected finite quantity value\")) }"
+    } else {
+      "let __si = __raw * " + f64_lit(scale) + " + " + f64_lit(offset) + "\nif !__si.is_finite() { return Err(" + dom + ".j_fault(__st, \"expected finite quantity value\")) }"
+    }
     let body = match concrete {
       Ty.TyOption(_) => "let mut __st = " + dom + ".js_null(__t, __st0)\nif __st < 0 { return Err(" + dom + ".j_fault(__st0, \"too many values\")) }\nif __st >= " + JSON_CLOSED + " { return Ok((__st - " + JSON_CLOSED + ", None)) }\n" + raw + "\n" + si + "\nOk((__st, Some(" + qctor + "(__si))))",
       Ty.TyArray(_) => json_array_body(dom, fty, raw + "\n" + si, "__out = __out.push(" + qctor + "(__si))"),
@@ -1445,9 +1567,19 @@ fn ensure_json_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   let caller_lenient = mode == "jd_l"
   let mut body = ""
   if units.dim(t) != "" {
-    let dim_name = units.canonical_name(units.dim(t))
-    let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
-    body = "let (__s2, __si) = " + dom + ".jx_quantity(__c, __st0, " + quote_lit(dim_name) + ")?\nOk((__s2, " + qctor + "(__si)))"
+    let d = units.dim_of(t).unwrap()
+    let dim_name = units.canonical_name(d.name)
+    let qctor = quantity_ctor(gen.g, gen.md, t, dim_name)?
+    let call = if units.is_si_only(d) {
+      dom + ".jx_quantity(__c, __st0, " + quote_lit(dim_name) + ")?"
+    } else {
+      dom + ".jx_domain_quantity(__c, __st0, " + quote_lit(units.display_dim(d)) + ")?"
+    }
+    if units.scalar(t) == Ty.TyNarrow("F32") {
+      body = "let (__s2, __si64) = " + call + "\nlet __si = __si64.to_f32()\nif !__si.is_finite() { return Err(" + dom + ".j_fault(__s2, \"expected finite quantity value\")) }\nOk((__s2, " + qctor + "(__si)))"
+    } else {
+      body = "let (__s2, __si) = " + call + "\nOk((__s2, " + qctor + "(__si)))"
+    }
   } else {
     match t {
       Ty.TyString | Ty.TyChar | Ty.TyBool | Ty.TyInt | Ty.TyF64 | Ty.TyOption(_) => {
@@ -1672,21 +1804,28 @@ fn vdec_field_helper(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete
     let sc = f64_lit(scale)
     let off = f64_lit(offset)
     let fty = spelling(gen.g, gen.md, concrete)?
-    let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
+    let item_ty = match concrete { Ty.TyOption(x) | Ty.TyArray(x) => x, _ => concrete }
+    let is_f32 = units.scalar(item_ty) == Ty.TyNarrow("F32")
+    let qctor = quantity_ctor(gen.g, gen.md, item_ty, dim_name)?
+    let make_si = if is_f32 {
+      "let __si = (__raw * " + sc + " + " + off + ").to_f32()\n"
+    } else {
+      "let __si = __raw * " + sc + " + " + off + "\n"
+    }
     let mut body = ""
     match concrete {
       Ty.TyOption(_) => {
         if mode == "td" {
-          body = "let __r1 = " + dom + ".v_count(" + dom + ".v_count(__rem)?)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\nlet __si = __raw * " + sc + " + " + off + "\nif !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, Some(" + qctor + "(__si))))"
+          body = "let __r1 = " + dom + ".v_count(" + dom + ".v_count(__rem)?)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\n" + make_si + "if !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, Some(" + qctor + "(__si))))"
         } else {
-          body = "let __r0 = " + dom + ".v_count(__rem)?\nif __v.is_null() { return Ok((__r0, None)) }\nlet __r1 = " + dom + ".v_count(__r0)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\nlet __si = __raw * " + sc + " + " + off + "\nif !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, Some(" + qctor + "(__si))))"
+          body = "let __r0 = " + dom + ".v_count(__rem)?\nif __v.is_null() { return Ok((__r0, None)) }\nlet __r1 = " + dom + ".v_count(__r0)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\n" + make_si + "if !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, Some(" + qctor + "(__si))))"
         }
       },
       Ty.TyArray(_) => {
-        body = "let mut __r1 = " + dom + ".v_count(__rem)?\nlet __xs = match __v.as_array() { Some(__a) => __a, None => return Err((__r1, \"expected '['\")) }\nlet mut __out: " + fty + " = []\nfor __item in __xs {\n  __r1 = " + dom + ".v_count(__r1)?\n  let __raw = match __item { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\n  let __si = __raw * " + sc + " + " + off + "\n  if !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\n  __out = __out.push(" + qctor + "(__si))\n}\nOk((__r1, __out))"
+        body = "let mut __r1 = " + dom + ".v_count(__rem)?\nlet __xs = match __v.as_array() { Some(__a) => __a, None => return Err((__r1, \"expected '['\")) }\nlet mut __out: " + fty + " = []\nfor __item in __xs {\n  __r1 = " + dom + ".v_count(__r1)?\n  let __raw = match __item { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\n  " + make_si + "  if !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\n  __out = __out.push(" + qctor + "(__si))\n}\nOk((__r1, __out))"
       },
       _ => {
-        body = "let __r1 = " + dom + ".v_count(__rem)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\nlet __si = __raw * " + sc + " + " + off + "\nif !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, " + qctor + "(__si)))"
+        body = "let __r1 = " + dom + ".v_count(__rem)?\nlet __raw = match __v { " + dom + ".Value.Float(__x) if __x.is_finite() => __x, " + dom + ".Value.Int(__n) => __n.to_f64(), _ => return Err((__r1, \"expected numeric quantity\")) }\n" + make_si + "if !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, " + qctor + "(__si)))"
       },
     }
     let def = "\nfn " + name + "(__v: " + dom + ".Value, __rem: Int, __d: Int) -> Result[(Int, " + fty + "), (Int, String)] {\n" + body + "\n}\n"
@@ -2087,9 +2226,19 @@ fn ensure_val_decode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   let tflag = if is_toml { "true" } else { "false" }
   let mut body = ""
   if units.dim(t) != "" {
-    let dim_name = units.canonical_name(units.dim(t))
-    let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
-    body = "let __r1 = " + dom + ".v_count(__rem)?\nlet __si = " + dom + ".v_quantity(__v, __r1, " + quote_lit(dim_name) + ", " + tflag + ")?\nOk((__r1, " + qctor + "(__si)))"
+    let d = units.dim_of(t).unwrap()
+    let dim_name = units.canonical_name(d.name)
+    let qctor = quantity_ctor(gen.g, gen.md, t, dim_name)?
+    let call = if units.is_si_only(d) {
+      dom + ".v_quantity(__v, __r1, " + quote_lit(dim_name) + ", " + tflag + ")?"
+    } else {
+      dom + ".v_domain_quantity(__v, __r1, " + quote_lit(units.display_dim(d)) + ", " + tflag + ")?"
+    }
+    if units.scalar(t) == Ty.TyNarrow("F32") {
+      body = "let __r1 = " + dom + ".v_count(__rem)?\nlet __si64 = " + call + "\nlet __si = __si64.to_f32()\nif !__si.is_finite() { return Err((__r1, \"expected finite quantity value\")) }\nOk((__r1, " + qctor + "(__si)))"
+    } else {
+      body = "let __r1 = " + dom + ".v_count(__rem)?\nlet __si = " + call + "\nOk((__r1, " + qctor + "(__si)))"
+    }
   } else {
     match t {
       Ty.TyString => {
@@ -2234,15 +2383,23 @@ fn csv_encode_scalar(gen: Gen, t: Ty, val_expr: String, unit_opt: Option[(String
     _ => (),
   }
   if units.dim(t) != "" {
+    let is_f32 = units.scalar(t) == Ty.TyNarrow("F32")
     if let Some((_, scale, offset)) = unit_opt {
       let sc = f64_lit(scale)
       let off = f64_lit(offset)
+      if is_f32 {
+        return Some((gen, "{ let __si = (" + val_expr + ").value().to_f64(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __qv32 = ((__si - " + off + ") / " + sc + ").to_f32(); if !__qv32.is_finite() { return Err(\"expected finite quantity value\") }; let __qv = __qv32.to_string().to_f64().unwrap_or(__qv32.to_f64()); " + csv + ".csv_format_f64(__qv, __opts.decimal, __opts.delimiter, __opts.quote)? }"))
+      }
       return Some((gen, "{ let __si = (" + val_expr + ").value(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __qv = (__si - " + off + ") / " + sc + "; if !__qv.is_finite() { return Err(\"expected finite quantity value\") }; " + csv + ".csv_format_f64(__qv, __opts.decimal, __opts.delimiter, __opts.quote)? }"))
     }
     let gen = Gen { need_serde: true, ..gen }
-    let dim_name = units.canonical_name(units.dim(t))
+    let d = units.dim_of(t).unwrap()
+    let dim_name = units.canonical_name(d.name)
     let sym = quote_lit(units.unit_name(dim_name).2)
-    let sym_expr = if dim_name.contains("^") { dom + ".native_dim_symbol(" + quote_lit(dim_name) + ")" } else { sym }
+    let sym_expr = if units.is_si_only(d) && dim_name.contains("^") { dom + ".native_dim_symbol(" + quote_lit(dim_name) + ")" } else { sym }
+    if is_f32 {
+      return Some((gen, "{ let __si32 = (" + val_expr + ").value(); if !__si32.is_finite() { return Err(\"expected finite quantity value\") }; let __si = __si32.to_string().to_f64().unwrap_or(__si32.to_f64()); let __ns = " + dom + ".native_float(__si)?; let __nf = if __opts.decimal == ',' { __ns.replace(\".\", \",\") } else { __ns }; " + csv + ".csv_quote_cell(__nf + \" \" + " + sym_expr + ", __opts.delimiter, __opts.quote)? }"))
+    }
     return Some((gen, "{ let __si = (" + val_expr + ").value(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; let __ns = " + dom + ".native_float(__si)?; let __nf = if __opts.decimal == ',' { __ns.replace(\".\", \",\") } else { __ns }; " + csv + ".csv_quote_cell(__nf + \" \" + " + sym_expr + ", __opts.delimiter, __opts.quote)? }"))
   }
   match t {
@@ -2337,15 +2494,28 @@ fn csv_decode_scalar(gen: Gen, t: Ty, text_expr: String, quoted_expr: String, un
     _ => (),
   }
   if units.dim(t) != "" {
-    let dim_name = units.canonical_name(units.dim(t))
-    let qctor = "Quantity[F64, " + unit_expr(dim_name) + "]"
+    let d = units.dim_of(t).unwrap()
+    let dim_name = units.canonical_name(d.name)
+    let is_f32 = units.scalar(t) == Ty.TyNarrow("F32")
+    let qctor = quantity_ctor(gen.g, gen.md, t, dim_name)?
     if let Some((_, scale, offset)) = unit_opt {
       let sc = f64_lit(scale)
       let off = f64_lit(offset)
+      if is_f32 {
+        return Some((gen, "{ let __raw = " + csv + ".csv_parse_f64(" + text_expr + ", __opts.decimal)?; let __si = (__raw * " + sc + " + " + off + ").to_f32(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; " + qctor + "(__si) }"))
+      }
       return Some((gen, "{ let __raw = " + csv + ".csv_parse_f64(" + text_expr + ", __opts.decimal)?; let __si = __raw * " + sc + " + " + off + "; if !__si.is_finite() { return Err(\"expected finite quantity value\") }; " + qctor + "(__si) }"))
     }
     let gen = Gen { need_serde: true, ..gen }
-    return Some((gen, qctor + "(" + dom + ".native_parse_quantity(" + text_expr + ", " + quote_lit(dim_name) + ", __opts.decimal)?)"))
+    let parse = if units.is_si_only(d) {
+      dom + ".native_parse_quantity(" + text_expr + ", " + quote_lit(dim_name) + ", __opts.decimal)?"
+    } else {
+      dom + ".native_parse_domain_quantity(" + text_expr + ", " + quote_lit(units.display_dim(d)) + ", __opts.decimal)?"
+    }
+    if is_f32 {
+      return Some((gen, "{ let __si = (" + parse + ").to_f32(); if !__si.is_finite() { return Err(\"expected finite quantity value\") }; " + qctor + "(__si) }"))
+    }
+    return Some((gen, qctor + "(" + parse + ")"))
   }
   match t {
     Ty.TyString => Some((gen, text_expr)),
@@ -2971,6 +3141,22 @@ fn is_codec_bound(b: ast.TypeExpr) -> Bool {
   }
 }
 
+pub fn has_codec_methods(c: infer.Checked) -> Bool {
+  for md in c.g.modules {
+    for tr in md.program.traits {
+      if tr.defaults.iter().any(has_codec_bound) {
+        return true
+      }
+    }
+    for i in md.program.impls {
+      if i.methods.iter().any(has_codec_bound) {
+        return true
+      }
+    }
+  }
+  false
+}
+
 fn has_codec_bound(f: ast.Function) -> Bool {
   for tp in f.signature.generics {
     if tp.bounds.iter().any(is_codec_bound) {
@@ -3005,7 +3191,800 @@ fn fn_span(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], f: ast
   Some((fstart, body_end))
 }
 
-fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], f: ast.Function, new_name: String, subs: Map[String, String]) -> Option[drafts.Draft] {
+fn is_ident_char(c: Char) -> Bool { c.is_ascii_alphanumeric() || c == '_' }
+
+fn parse_edges(key: String) -> Map[String, String] {
+  let mut edges: Map[String, String] = Map.new()
+  if let Some((_, rest)) = key.split_once("\0") {
+    for item in rest.split(",") {
+      if let Some((lhs, rhs)) = item.split_once("=") {
+        edges = edges.insert(lhs, rhs)
+      }
+    }
+  }
+  edges
+}
+
+fn module_local_name(key: String) -> String {
+  let parts = key.split("\0")
+  let path = parts[0]
+  for i in 1..<parts.len() {
+    let part = parts[i]
+    if !part.starts_with("alias=") {
+      if let Some((local, _)) = part.split_once("#") {
+        return local
+      }
+    }
+  }
+  path
+}
+
+fn is_internal_std(path: String) -> Bool {
+  path == "std.serde" || path == "std.csv" || path == "std.octets" || path == "std.wire" || path == "<prelude>" || path == resolve.EVENTS
+}
+
+fn import_path_for(gen: Gen, target_file: Int) -> Option[(Gen, String)] {
+  if target_file <= 0 || target_file >= gen.g.modules.len() || target_file >= gen.sources.len() {
+    return None
+  }
+  let target_md = gen.g.modules[target_file]
+  let path = target_md.path
+  if path == "@" || path == "std.octets" || path == resolve.EVENTS || path == "<prelude>" {
+    return None
+  }
+  if path.starts_with("std.") || path.starts_with("wit.") {
+    return Some((gen, path))
+  }
+  if gen.edges.is_empty() {
+    return Some((gen, path))
+  }
+  let target_local = module_local_name(gen.sources[target_file].0)
+  if target_md.package == gen.md.package {
+    return Some((gen, target_local))
+  }
+  let edge_prefix = gen.md.package + ":"
+  for (lhs, rhs) in gen.edges.iter() {
+    if rhs == target_md.package && lhs.starts_with(edge_prefix) {
+      let dep_alias = lhs[edge_prefix.len()..<lhs.len()]
+      let imp = if target_local == "lib" { dep_alias } else { dep_alias + "." + target_local }
+      return Some((gen, imp))
+    }
+  }
+  // Transitive dependency package not directly referenced in `gen.md`'s package:
+  // synthesize a globally unique package dependency edge across modules and rounds.
+  let mut idx = 0
+  let mut dep_alias = gen.prefix + "_pkg" + idx.to_string()
+  while gen.edges.contains_key(edge_prefix + dep_alias) {
+    idx += 1
+    dep_alias = gen.prefix + "_pkg" + idx.to_string()
+  }
+  let lhs = edge_prefix + dep_alias
+  let next_edges = gen.edges.insert(lhs, target_md.package)
+  let next_extra = gen.extra_edges.push(lhs + "=" + target_md.package)
+  let imp = if target_local == "lib" { dep_alias } else { dep_alias + "." + target_local }
+  Some((Gen { edges: next_edges, extra_edges: next_extra, ..gen }, imp))
+}
+
+fn ensure_module_alias(gen: Gen, target_file: Int, forbidden: Set[String]) -> Option[(Gen, String)] {
+  if target_file == gen.md.file {
+    return Some((gen, ""))
+  }
+  if target_file < 0 || target_file >= gen.g.modules.len() {
+    return None
+  }
+  let target_path = gen.g.modules[target_file].path
+  for (alias, path) in gen.md.aliases.iter() {
+    if path == target_path && alias.get(0).unwrap().is_lowercase() && !forbidden.contains(alias) {
+      return Some((gen, alias))
+    }
+  }
+  if let Some(existing) = gen.extra_imports.get(target_file) {
+    if !forbidden.contains(existing) {
+      return Some((gen, existing))
+    }
+  }
+  let (g2, imp_path) = import_path_for(gen, target_file)?
+  let mut n = g2.extra_import_list.len()
+  let mut alias = g2.prefix + "_imp" + n.to_string()
+  while forbidden.contains(alias) || g2.md.aliases.contains_key(alias) {
+    n += 1
+    alias = g2.prefix + "_imp" + n.to_string()
+  }
+  let next_aliases = g2.md.aliases.insert(alias, target_path)
+  let next_map = if g2.extra_imports.contains_key(target_file) { g2.extra_imports } else { g2.extra_imports.insert(target_file, alias) }
+  let next_list = g2.extra_import_list.push((alias, imp_path))
+  let need_serde = g2.need_serde || target_path == "std.serde"
+  let need_csv = g2.need_csv || target_path == "std.csv"
+  let next_gen = Gen {
+    md: resolve.Module { aliases: next_aliases, ..g2.md },
+    extra_imports: next_map,
+    extra_import_list: next_list,
+    need_serde,
+    need_csv,
+    ..g2
+  }
+  Some((next_gen, alias))
+}
+
+fn mark_promote(gen: Gen, target_file: Int, name: String) -> Gen {
+  if target_file == gen.md.file || target_file <= 0 || target_file >= gen.g.modules.len() {
+    return gen
+  }
+  if is_internal_std(gen.g.modules[target_file].path) {
+    return gen
+  }
+  let cur = gen.promote_pub.get(target_file).unwrap_or(Set.new())
+  if cur.contains(name) {
+    return gen
+  }
+  Gen { promote_pub: gen.promote_pub.insert(target_file, cur.insert(name)), ..gen }
+}
+
+fn ensure_helper_fn_import(gen: Gen, home: Int, raw_name: String) -> Gen {
+  let cleaned = codec.attr_unquote(raw_name).replace("::", ".")
+  if let Some((prefix, member)) = cleaned.split_once(".") {
+    if let Some(dep) = resolve.alias_module(gen.g, home, prefix) {
+      let mut g = match ensure_module_alias(gen, dep, Set.new()) { Some((g2, _)) => g2, None => gen }
+      if dep != g.md.file {
+        if let Some(vis) = g.g.modules[dep].values.get(member) {
+          if vis != ast.Visibility.Public { g = mark_promote(g, dep, member) }
+        }
+      }
+      return g
+    }
+    return gen
+  }
+  if home != gen.md.file {
+    if let Some(vis) = gen.g.modules[home].values.get(cleaned) {
+      let mut g = match ensure_module_alias(gen, home, Set.new()) { Some((g2, _)) => g2, None => gen }
+      if vis != ast.Visibility.Public { g = mark_promote(g, home, cleaned) }
+      return g
+    }
+  }
+  gen
+}
+
+fn ensure_type_imports(gen_in: Gen, t: Ty, visited_in: Set[String]) -> (Gen, Set[String]) {
+  let mut gen = gen_in
+  let mut visited = visited_in
+  match t {
+    Ty.TyOption(x) | Ty.TyArray(x) | Ty.TySet(x) => ensure_type_imports(gen, x, visited),
+    Ty.TyMap(k, v) | Ty.TyEnumMap(k, v) | Ty.TyResult(k, v) => {
+      let (g1, v1) = ensure_type_imports(gen, k, visited)
+      ensure_type_imports(g1, v, v1)
+    },
+    Ty.TyNamed(q, args) if q == types.TUPLE => {
+      for a in args {
+        let (g1, v1) = ensure_type_imports(gen, a, visited)
+        gen = g1
+        visited = v1
+      }
+      (gen, visited)
+    },
+    Ty.TyNamed(q, args) if gen.g.records.contains_key(q) => {
+      for a in args {
+        let (g1, v1) = ensure_type_imports(gen, a, visited)
+        gen = g1
+        visited = v1
+      }
+      let key = types.show(t)
+      if visited.contains(key) {
+        return (gen, visited)
+      }
+      visited = visited.insert(key)
+      let r = gen.g.records.get(q).unwrap()
+      if r.home != gen.md.file {
+        if let Some((g1, _)) = ensure_module_alias(gen, r.home, Set.new()) { gen = g1 }
+        if r.source.visibility != ast.Visibility.Public || !can_access_record(gen.g, gen.md, q) {
+          gen = mark_promote(gen, r.home, r.source.name.text)
+        }
+      }
+      for i in 0..<r.fields.len() {
+        let concrete = types.substitute(r.fields[i].ty, r.generics, args)
+        let (g1, v1) = ensure_type_imports(gen, concrete, visited)
+        gen = g1
+        visited = v1
+        if let Some(ci) = codec.custom_info(gen.g, r, i) {
+          gen = ensure_helper_fn_import(gen, r.home, ci.enc_name)
+          gen = ensure_helper_fn_import(gen, r.home, ci.dec_name)
+        }
+        let attrs = r.source.fields[i].attributes
+        if let Some(n) = codec.attr_value(attrs, "serde", "default") {
+          gen = ensure_helper_fn_import(gen, r.home, n.text)
+        }
+      }
+      (gen, visited)
+    },
+    Ty.TyNamed(q, args) if gen.g.enums.contains_key(q) => {
+      for a in args {
+        let (g1, v1) = ensure_type_imports(gen, a, visited)
+        gen = g1
+        visited = v1
+      }
+      let key = types.show(t)
+      if visited.contains(key) {
+        return (gen, visited)
+      }
+      visited = visited.insert(key)
+      let e = gen.g.enums.get(q).unwrap()
+      if e.home != gen.md.file {
+        if let Some((g1, _)) = ensure_module_alias(gen, e.home, Set.new()) { gen = g1 }
+        if e.source.visibility != ast.Visibility.Public {
+          gen = mark_promote(gen, e.home, e.source.name.text)
+        }
+      }
+      for tag in e.tags {
+        if let Some(v) = gen.g.variants.get(q + "." + tag) {
+          for ft in v.fields {
+            let (g1, v1) = ensure_type_imports(gen, types.substitute(ft, e.generics, args), visited)
+            gen = g1
+            visited = v1
+          }
+        }
+      }
+      (gen, visited)
+    },
+    _ => (gen, visited),
+  }
+}
+
+fn find_where_span(src: lexer.Source, offsets: Map[Int, Int], f: ast.Function, gen_end: Int) -> Option[(Int, Int)] {
+  if f.signature.bounds.is_empty() {
+    return None
+  }
+  let first_param = f.signature.bounds[0].param.span.start
+  let mut last_end = first_param
+  for wb in f.signature.bounds {
+    if wb.bound.span.end > last_end { last_end = wb.bound.span.end }
+  }
+  // Scan backwards from the first where-bound parameter to locate `where`.
+  let mut idx = offsets.get(first_param)?
+  let min_idx = offsets.get(gen_end).unwrap_or(0)
+  while idx >= min_idx + 5 {
+    idx -= 1
+    if src.chars[idx] == 'w' && idx + 5 <= src.chars.len() && lexer.slice(src.chars, idx, idx + 5) == "where" {
+      let left_ok = idx == 0 || !is_ident_char(src.chars[idx - 1])
+      let right_ok = idx + 5 >= src.chars.len() || !is_ident_char(src.chars[idx + 5])
+      if left_ok && right_ok {
+        let mut end_idx = offsets.get(last_end)?
+        while end_idx < src.chars.len() && (src.chars[end_idx] == ',' || src.chars[end_idx] == ' ' || src.chars[end_idx] == '\t') {
+          let is_comma = src.chars[end_idx] == ','
+          end_idx += 1
+          if is_comma { break }
+        }
+        return Some((src.offsets[idx], src.offsets[end_idx]))
+      }
+    }
+  }
+  None
+}
+
+fn owner_of(text: String) -> String {
+  let owner = match text.split_once(".") { Some((h, _)) => h, None => text }
+  match owner.split_once("@") { Some((h, _)) => h, None => owner }
+}
+
+fn pat_bindings(arena: Array[ast.Expr], id: Int) -> Array[String] {
+  let e = arena[id]
+  let mut out: Array[String] = []
+  match e.kind {
+    ast.Syntax.Expr(_) | ast.Syntax.Annotation(_) => return [],
+    ast.Syntax.Stmt(ast.Statement.Let(n, _, _)) => return [n.text],
+    ast.Syntax.Stmt(ast.Statement.Bind) | ast.Syntax.Stmt(ast.Statement.LetElse) => {
+      return if e.children.is_empty() { [] } else { pat_bindings(arena, e.children[0]) }
+    },
+    ast.Syntax.Pat(ast.Pattern.Bind(n)) | ast.Syntax.Pat(ast.Pattern.At(n)) => { out = [n.text] },
+    _ => (),
+  }
+  for child in e.children { out = out.concat(pat_bindings(arena, child)) }
+  out
+}
+
+fn expr_scoped(arena: Array[ast.Expr], root: Int, locals: Set[String]) -> Array[(Int, Set[String])] {
+  let e = arena[root]
+  let c = e.children
+  let mut out: Array[(Int, Set[String])] = []
+  let mut order = c
+  let mut inner = locals
+  match e.kind {
+    ast.Syntax.Stmt(ast.Statement.Bind) => if !c.is_empty() { order = c[1..<c.len()].push(c[0]) },
+    ast.Syntax.Stmt(ast.Statement.LetElse) => if c.len() >= 3 { order = [c[1], c[2], c[0]] },
+    ast.Syntax.Pat(ast.Pattern.At(n)) => { inner = inner.insert(n.text) },
+    ast.Syntax.Expr(ast.ExprKind.Closure(names, _, _, _, _, _)) => for n in names { inner = inner.insert(n.text) },
+    ast.Syntax.Expr(ast.ExprKind.Quantifier(_, n, _)) => { inner = inner.insert(n.text) },
+    ast.Syntax.Expr(ast.ExprKind.For(_)) => if c.len() >= 2 { order = [c[1], c[0]].concat(c[2..<c.len()]) },
+    ast.Syntax.Expr(ast.ExprKind.Match(arms)) => {
+      let mut parts: Set[Int] = Set.new()
+      for arm in arms {
+        parts = parts.insert(arm.pattern).insert(arm.body)
+        if let Some(g) = arm.guard { parts = parts.insert(g) }
+      }
+      for id in c { if !parts.contains(id) { out = out.push((id, locals)) } }
+      for arm in arms {
+        let mut arm_inner = locals
+        for name in pat_bindings(arena, arm.pattern) { arm_inner = arm_inner.insert(name) }
+        out = out.push((arm.pattern, locals))
+        if let Some(g) = arm.guard { out = out.push((g, arm_inner)) }
+        out = out.push((arm.body, arm_inner))
+      }
+      return out
+    },
+    _ => (),
+  }
+  for id in order {
+    out = out.push((id, inner))
+    for name in pat_bindings(arena, id) { inner = inner.insert(name) }
+  }
+  out
+}
+
+fn fn_scopes(f: ast.Function) -> Array[(Int, Set[String])] {
+  let mut params: Set[String] = Set.new()
+  for p in f.signature.params { params = params.insert(p.name.text) }
+  let mut out: Array[(Int, Set[String])] = []
+  for id in f.preconditions { out = out.push((id, params)) }
+  if let Some(id) = f.measure { out = out.push((id, params)) }
+  for id in f.postconditions { out = out.push((id, params.insert("result"))) }
+  out.push((f.body, params))
+}
+
+fn collect_all_locals(arena: Array[ast.Expr], root: Int, acc_in: Set[String]) -> Set[String] {
+  let mut acc = acc_in
+  let e = arena[root]
+  match e.kind {
+    ast.Syntax.Stmt(ast.Statement.Let(n, _, _)) => { acc = acc.insert(n.text) },
+    ast.Syntax.Pat(ast.Pattern.Bind(n)) | ast.Syntax.Pat(ast.Pattern.At(n)) => { acc = acc.insert(n.text) },
+    ast.Syntax.Expr(ast.ExprKind.Closure(names, _, _, _, _, _)) => for n in names { acc = acc.insert(n.text) },
+    ast.Syntax.Expr(ast.ExprKind.Quantifier(_, n, _)) => { acc = acc.insert(n.text) },
+    _ => (),
+  }
+  for child in e.children { acc = collect_all_locals(arena, child, acc) }
+  acc
+}
+
+fn needs_pub_promote(g: resolve.Globals, dst_md: resolve.Module, home_md: resolve.Module, head: String) -> Bool {
+  if home_md.file == dst_md.file {
+    return false
+  }
+  if let Some(v) = home_md.types.get(head) {
+    if v != ast.Visibility.Public {
+      return true
+    }
+  }
+  if let Some(v) = home_md.values.get(head) {
+    if v != ast.Visibility.Public {
+      return true
+    }
+  }
+  if let Some(v) = home_md.program.effect_visibility.get(head) {
+    if v != ast.Visibility.Public {
+      return true
+    }
+  }
+  for mc in home_md.program.macros {
+    if mc.signature.name.text == head && mc.visibility != ast.Visibility.Public {
+      return true
+    }
+  }
+  if let Some(r) = g.records.get(home_md.prefix + head) {
+    for fld in r.source.fields {
+      if fld.visibility != ast.Visibility.Public {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn needs_method_promote(home_md: resolve.Module, owner: String, method: String) -> Bool {
+  let key = owner + "@" + method
+  for f in home_md.program.functions {
+    if f.signature.name.text == key && f.visibility != ast.Visibility.Public {
+      return true
+    }
+  }
+  for imp in home_md.program.impls {
+    if imp.interface.is_some() { continue }
+    if resolve.head(imp.target) != owner { continue }
+    for m in imp.methods {
+      if m.signature.name.text == method && m.visibility != ast.Visibility.Public {
+        return true
+      }
+    }
+  }
+  false
+}
+
+struct CloneState {
+  gen: Gen,
+  src_md: resolve.Module,
+  parsed: ast.Program,
+  src: lexer.Source,
+  offsets: Map[Int, Int],
+  fstart: Int,
+  fend: Int,
+  gen_end: Int,
+  subs: Map[String, String],
+  forbidden: Set[String],
+  nested_fns: Set[String],
+  nested_consts: Set[String],
+  edits: Array[(Int, Int, String)],
+}
+
+fn clone_rewrite_name(st_in: CloneState, n: ast.Name, kind: String, locals: Set[String]) -> Option[CloneState] {
+  let mut st = st_in
+  if n.span.start < st.gen_end || n.span.start < st.fstart || n.span.end > st.fend {
+    return Some(st)
+  }
+  if n.text.starts_with(".") || n.text.starts_with("@") || n.text.starts_with("$") {
+    return Some(st)
+  }
+  // Lifted nested functions (`owner$helper`) and function-local consts (`NAME%0`)
+  // stay local inside the cloned function body.
+  if n.text.contains("$") || n.text.contains("%") || st.nested_fns.contains(n.text) || st.nested_consts.contains(n.text) {
+    return Some(st)
+  }
+  if let Some(rep) = st.subs.get(n.text) {
+    if kind == "type" || kind == "const" || !locals.contains(n.text) {
+      return Some(CloneState { edits: st.edits.push((n.span.start, n.span.end, rep)), ..st })
+    }
+  }
+  // Associated calls on a generic type parameter, e.g. `T.default()`, `T.parse(...)`,
+  // `T.from(...)`, `T.try_from(...)` parse as `T@method`.
+  if let Some((head, _)) = n.text.split_once("@") {
+    if !head.contains("::") && !head.contains(".") {
+      if let Some(rep) = st.subs.get(head) {
+        if kind == "type" || !locals.contains(head) {
+          return Some(CloneState { edits: st.edits.push((n.span.start, n.span.start + head.byte_len(), rep)), ..st })
+        }
+      }
+    }
+  }
+  if let Some((alias, raw)) = n.text.split_once("::") {
+    if kind == "value" && locals.contains(alias) {
+      return Some(st)
+    }
+    let dep_path = match st.src_md.aliases.get(alias) { Some(p) => p, None => return Some(st) }
+    let dep_file = st.gen.path_to_file.get(dep_path)?
+    let owner = owner_of(raw)
+    let dep_md = st.gen.g.modules[dep_file]
+    let home_path = dep_md.reexports.get(owner).unwrap_or(dep_path)
+    let home_file = st.gen.path_to_file.get(home_path).unwrap_or(dep_file)
+    let home_md = st.gen.g.modules[home_file]
+    if needs_pub_promote(st.gen.g, st.gen.md, home_md, owner) {
+      st = CloneState { gen: mark_promote(st.gen, home_file, owner), ..st }
+    }
+    if let Some((m_owner, m_name)) = raw.split_once("@") {
+      if home_file != st.gen.md.file && needs_method_promote(home_md, m_owner, m_name) {
+        st = CloneState { gen: mark_promote(st.gen, home_file, m_owner + "@" + m_name), ..st }
+      }
+    }
+    let (g2, new_alias) = ensure_module_alias(st.gen, home_file, st.forbidden)?
+    st = CloneState { gen: g2, ..st }
+    let s_idx = st.offsets.get(n.span.start)?
+    let e_idx = st.offsets.get(n.span.end)?
+    let written = lexer.slice(st.src.chars, s_idx, e_idx)
+    if written.starts_with(alias) {
+      let after_alias = n.span.start + alias.byte_len()
+      if new_alias == "" {
+        let mut dot_i = st.offsets.get(after_alias)?
+        while dot_i < e_idx && st.src.chars[dot_i] != '.' { dot_i += 1 }
+        if dot_i < e_idx && st.src.chars[dot_i] == '.' {
+          dot_i += 1
+          while dot_i < e_idx && st.src.chars[dot_i].is_whitespace() { dot_i += 1 }
+          st = CloneState { edits: st.edits.push((n.span.start, st.src.offsets[dot_i], "")), ..st }
+        }
+      } else if new_alias != alias {
+        st = CloneState { edits: st.edits.push((n.span.start, after_alias, new_alias)), ..st }
+      }
+    } else if new_alias != "" {
+      st = CloneState { edits: st.edits.push((n.span.start, n.span.start, new_alias + ".")), ..st }
+    }
+    return Some(st)
+  }
+  let head = owner_of(n.text)
+  if (kind == "value" || kind == "macro") && locals.contains(head) {
+    return Some(st)
+  }
+  let mut in_src = false
+  if kind == "type" || kind == "bound" {
+    in_src = st.src_md.types.contains_key(head)
+  } else if kind == "effect" {
+    in_src = st.src_md.program.effect_visibility.contains_key(head)
+  } else if kind == "const" {
+    in_src = st.src_md.values.contains_key(head)
+  } else if kind == "macro" {
+    for mc in st.src_md.program.macros {
+      if mc.signature.name.text == head { in_src = true }
+    }
+  } else {
+    in_src = st.src_md.values.contains_key(head) || st.src_md.types.contains_key(head)
+  }
+  let target_file_opt = if in_src {
+    Some(st.src_md.file)
+  } else if let Some(dep_path) = st.src_md.selected.get(head) {
+    st.gen.path_to_file.get(dep_path)
+  } else { None }
+  if let Some(home_file) = target_file_opt {
+    let home_md = st.gen.g.modules[home_file]
+    if needs_pub_promote(st.gen.g, st.gen.md, home_md, head) {
+      st = CloneState { gen: mark_promote(st.gen, home_file, head), ..st }
+    }
+    if let Some((m_owner, m_name)) = n.text.split_once("@") {
+      if home_file != st.gen.md.file && needs_method_promote(home_md, m_owner, m_name) {
+        st = CloneState { gen: mark_promote(st.gen, home_file, m_owner + "@" + m_name), ..st }
+      }
+    }
+    let (g2, new_alias) = ensure_module_alias(st.gen, home_file, st.forbidden)?
+    st = CloneState { gen: g2, ..st }
+    if new_alias != "" {
+      st = CloneState { edits: st.edits.push((n.span.start, n.span.start, new_alias + ".")), ..st }
+    }
+  }
+  Some(st)
+}
+
+fn clone_walk_row(st_in: CloneState, row: ast.Effects) -> Option[CloneState] {
+  let mut st = st_in
+  for label in row.labels {
+    st = clone_rewrite_name(st, label, "effect", Set.new())?
+  }
+  for args in row.arguments {
+    for arg in args { st = clone_walk_type(st, arg)? }
+  }
+  Some(st)
+}
+
+fn clone_walk_type(st_in: CloneState, t: ast.TypeExpr) -> Option[CloneState] {
+  let mut st = st_in
+  match t.kind {
+    ast.TypeKind.Named(n, args) => {
+      st = clone_rewrite_name(st, n, "type", Set.new())?
+      for a in args { st = clone_walk_type(st, a)? }
+      Some(st)
+    },
+    ast.TypeKind.Tuple(items) => {
+      for a in items { st = clone_walk_type(st, a)? }
+      Some(st)
+    },
+    ast.TypeKind.Function(params, result, row, _) => {
+      for a in params { st = clone_walk_type(st, a)? }
+      st = clone_walk_row(st, row)?
+      clone_walk_type(st, result)
+    },
+    ast.TypeKind.Dyn(bounds) => {
+      for bound in bounds { st = clone_walk_type(st, bound)? }
+      Some(st)
+    },
+    ast.TypeKind.NatArith(_, a, b) => clone_walk_type(clone_walk_type(st, a)?, b),
+    ast.TypeKind.Const(n) => clone_rewrite_name(st, n, "const", Set.new()),
+    ast.TypeKind.Projection(a, _) => clone_rewrite_name(st, a, "type", Set.new()),
+  }
+}
+
+fn clone_check_method_promote(st: CloneState, span: ast.Span) -> CloneState {
+  if let Some(target) = st.gen.defs_map.get(resolve.packed(resolve.at(st.src_md.file, span))) {
+    if let Some((home_file, owner, method)) = st.gen.decl_to_method.get(target) {
+      if home_file != st.gen.md.file {
+        return CloneState { gen: mark_promote(st.gen, home_file, owner + "@" + method), ..st }
+      }
+    }
+  }
+  st
+}
+
+fn clone_check_field_promote(st: CloneState, span: ast.Span) -> CloneState {
+  if let Some(target) = st.gen.defs_map.get(resolve.packed(resolve.at(st.src_md.file, span))) {
+    if let Some((home_file, record_name)) = st.gen.decl_to_record_field.get(target) {
+      if home_file != st.gen.md.file {
+        return CloneState { gen: mark_promote(st.gen, home_file, record_name), ..st }
+      }
+    }
+  }
+  st
+}
+
+fn clone_walk_expr(st_in: CloneState, root: Int, locals: Set[String]) -> Option[CloneState] {
+  let mut st = st_in
+  let arena = st.parsed.arena
+  let e = arena[root]
+  match e.kind {
+    ast.Syntax.Expr(ast.ExprKind.Var(n)) => { st = clone_rewrite_name(st, n, "value", locals)? },
+    ast.Syntax.Expr(ast.ExprKind.Call(n)) => {
+      st = clone_rewrite_name(st, n, "value", locals)?
+      st = clone_check_method_promote(st, n.span)
+    },
+    ast.Syntax.Expr(ast.ExprKind.Method(n)) => {
+      st = clone_check_method_promote(st, n.span)
+    },
+    ast.Syntax.Expr(ast.ExprKind.Field(n)) => {
+      st = clone_check_field_promote(st, n.span)
+    },
+    ast.Syntax.PlaceField(n) => {
+      st = clone_check_field_promote(st, n.span)
+    },
+    ast.Syntax.Expr(ast.ExprKind.MacroCall(n)) => { st = clone_rewrite_name(st, n, "macro", locals)? },
+    ast.Syntax.Expr(ast.ExprKind.Perform(n)) => { st = clone_rewrite_name(st, n, "value", locals)? },
+    ast.Syntax.Expr(ast.ExprKind.Record(_, args, n, _)) => {
+      st = clone_rewrite_name(st, n, "type", locals)?
+      for a in args { st = clone_walk_type(st, a)? }
+    },
+    ast.Syntax.Expr(ast.ExprKind.Closure(_, annotations, result, row, _, _)) => {
+      st = clone_walk_row(st, row)?
+      for a in annotations {
+        if let Some(ty) = a { st = clone_walk_type(st, ty)? }
+      }
+      if let Some(ty) = result { st = clone_walk_type(st, ty)? }
+    },
+    ast.Syntax.Expr(ast.ExprKind.Quantifier(_, _, ty)) => { st = clone_walk_type(st, ty)? },
+    ast.Syntax.Pat(ast.Pattern.Variant(n)) => { st = clone_rewrite_name(st, n, "value", locals)? },
+    ast.Syntax.Pat(ast.Pattern.Constant(n)) => { st = clone_rewrite_name(st, n, "value", locals)? },
+    ast.Syntax.Pat(ast.Pattern.Record(n, _, _)) => { st = clone_rewrite_name(st, n, "type", locals)? },
+    ast.Syntax.Annotation(ty) => { st = clone_walk_type(st, ty)? },
+    _ => (),
+  }
+  for (id, inner) in expr_scoped(arena, root, locals) {
+    st = clone_walk_expr(st, id, inner)?
+  }
+  Some(st)
+}
+
+fn find_generic_bracket_end(src: lexer.Source, offsets: Map[Int, Int], name_end: Int, fend: Int) -> Option[Int] {
+  let start_idx = offsets.get(name_end)?
+  let end_idx = offsets.get(fend)?
+  let mut i = start_idx
+  while i < end_idx && src.chars[i].is_whitespace() { i += 1 }
+  if i >= end_idx || src.chars[i] != '[' {
+    return None
+  }
+  let mut depth = 1
+  i += 1
+  while i < end_idx && depth > 0 {
+    if src.chars[i] == '[' { depth += 1 }
+    else if src.chars[i] == ']' { depth -= 1 }
+    i += 1
+  }
+  if depth == 0 && i < src.offsets.len() { Some(src.offsets[i]) } else { None }
+}
+
+fn get_parsed_module(gen: Gen, src_file: Int) -> Option[(Gen, ast.Program)] {
+  if let Some(p) = gen.parsed_cache.get(src_file) {
+    return Some((gen, p))
+  }
+  let src_text = gen.sources[src_file].1
+  let p = match parser.parse_with(src_text, resolve.implicit_imports(src_text)) {
+    Ok(prog) => prog,
+    Err(_) => return None,
+  }
+  Some((Gen { parsed_cache: gen.parsed_cache.insert(src_file, p), ..gen }, p))
+}
+
+fn clone_cross_module_fn(
+  gen_in: Gen,
+  src_file: Int,
+  f: ast.Function,
+  new_name: String,
+  mkey: String,
+  subs: Map[String, String],
+) -> Option[(Gen, drafts.Draft)] {
+  if src_file < 0 || src_file >= gen_in.g.modules.len() || src_file >= gen_in.sources.len() {
+    return None
+  }
+  let (gen0, parsed) = get_parsed_module(gen_in, src_file)?
+  let src_md = gen0.g.modules[src_file]
+  let mut pf_opt: Option[ast.Function] = None
+  for cand in parsed.functions {
+    if cand.signature.name.span.start == f.signature.name.span.start && cand.signature.name.text == f.signature.name.text {
+      pf_opt = Some(cand)
+      break
+    }
+  }
+  let pf = pf_opt?
+  let src = lexer.source_of(gen0.sources[src_file].1)
+  let mut offsets: Map[Int, Int] = Map.new()
+  for (i, b) in src.offsets.iter().enumerate() { offsets = offsets.insert(b, i) }
+  let (fstart, fend) = fn_span(resolve.Module { program: parsed, ..src_md }, src, offsets, pf)?
+  let gen_end = find_generic_bracket_end(src, offsets, pf.signature.name.span.end, fend)?
+  let mut nested_list: Array[ast.Function] = []
+  let mut nested_fns: Set[String] = Set.new()
+  for nf in parsed.functions {
+    let ns = nf.signature.name.span
+    if ns.start >= fstart && ns.end <= fend && ns.start != pf.signature.name.span.start {
+      nested_list = nested_list.push(nf)
+      nested_fns = nested_fns.insert(nf.signature.name.text)
+    }
+  }
+  let mut nested_const_list: Array[ast.Const] = []
+  let mut nested_consts: Set[String] = Set.new()
+  for nc in parsed.consts {
+    if nc.name.span.start >= fstart && nc.name.span.end <= fend {
+      nested_const_list = nested_const_list.push(nc)
+      nested_consts = nested_consts.insert(nc.name.text)
+      if let Some((base, _)) = nc.name.text.split_once("%") {
+        nested_consts = nested_consts.insert(base)
+      }
+    }
+  }
+  let mut forbidden: Set[String] = Set.new()
+  for p in pf.signature.params { forbidden = forbidden.insert(p.name.text) }
+  for (id, _) in fn_scopes(pf) { forbidden = collect_all_locals(parsed.arena, id, forbidden) }
+  for nf in nested_list {
+    if let Some((_, short)) = nf.signature.name.text.rsplit_once("$") {
+      forbidden = forbidden.insert(short)
+    }
+    for p in nf.signature.params { forbidden = forbidden.insert(p.name.text) }
+    for (id, _) in fn_scopes(nf) { forbidden = collect_all_locals(parsed.arena, id, forbidden) }
+  }
+  for nc in nested_const_list {
+    if let Some((base, _)) = nc.name.text.split_once("%") {
+      forbidden = forbidden.insert(base)
+    }
+  }
+  let mut init_edits: Array[(Int, Int, String)] = [(pf.signature.name.span.start, gen_end, new_name)]
+  if let Some((ws, we)) = find_where_span(src, offsets, pf, gen_end) {
+    init_edits = init_edits.push((ws, we, ""))
+  }
+  let mut st = CloneState {
+    gen: gen0,
+    src_md,
+    parsed,
+    src,
+    offsets,
+    fstart,
+    fend,
+    gen_end,
+    subs,
+    forbidden,
+    nested_fns,
+    nested_consts,
+    edits: init_edits,
+  }
+  for p in pf.signature.params {
+    if let Some(ty) = p.annotation { st = clone_walk_type(st, ty)? }
+    if let Some(def_id) = p.default_value { st = clone_walk_expr(st, def_id, Set.new())? }
+  }
+  if let Some(ty) = pf.signature.result { st = clone_walk_type(st, ty)? }
+  st = clone_walk_row(st, pf.signature.effect_row)?
+  for (id, scope) in fn_scopes(pf) {
+    st = clone_walk_expr(st, id, scope)?
+  }
+  for nf in nested_list {
+    for p in nf.signature.params {
+      if let Some(ty) = p.annotation { st = clone_walk_type(st, ty)? }
+      if let Some(def_id) = p.default_value { st = clone_walk_expr(st, def_id, Set.new())? }
+    }
+    if let Some(ty) = nf.signature.result { st = clone_walk_type(st, ty)? }
+    st = clone_walk_row(st, nf.signature.effect_row)?
+    for (id, scope) in fn_scopes(nf) {
+      st = clone_walk_expr(st, id, scope)?
+    }
+  }
+  for nc in nested_const_list {
+    st = clone_walk_type(st, nc.ty)?
+    st = clone_walk_expr(st, nc.value, Set.new())?
+  }
+  let sorted = st.edits.sort_by_key(fn(ed: (Int, Int, String)) { (ed.0, ed.1) })
+  let start_idx = offsets.get(fstart)?
+  let end_idx = offsets.get(fend)?
+  let mut pieces: Array[String] = ["\n// @shiki_codec_mono " + new_name + " " + mkey + "\n"]
+  let mut last_idx = start_idx
+  let mut prev_insert = -1
+  for (es, ee, rep) in sorted {
+    let si = offsets.get(es)?
+    let ei = offsets.get(ee)?
+    if si < last_idx || ei > end_idx { continue }
+    if si == ei && si == prev_insert { continue }
+    if si > last_idx { pieces = pieces.push(lexer.slice(src.chars, last_idx, si)) }
+    pieces = pieces.push(rep)
+    if si == ei { prev_insert = si }
+    last_idx = ei
+  }
+  if last_idx < end_idx { pieces = pieces.push(lexer.slice(src.chars, last_idx, end_idx)) }
+  pieces = pieces.push("\n")
+  Some((st.gen, drafts.generate(drafts.empty(), pieces.join(""), st.gen.site)))
+}
+
+fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], f: ast.Function, new_name: String, mkey: String, subs: Map[String, String]) -> Option[drafts.Draft] {
   let (fstart, fend) = fn_span(md, src, offsets, f)?
   let fn_text = lexer.slice(src.chars, offsets.get(fstart)?, offsets.get(fend)?)
   let lexed = lexer.lex(fn_text)
@@ -3040,9 +4019,14 @@ fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int],
   if gen_start < 0 || gen_end < 0 {
     return None
   }
-  let mut out = drafts.generate(drafts.empty(), "\n", (fstart, fstart))
+  let where_rel = match find_where_span(src, offsets, f, fstart + gen_end) {
+    Some((ws, we)) => (ws - fstart, we - fstart),
+    None => (-1, -1),
+  }
+  let mut out = drafts.generate(drafts.empty(), "\n// @shiki_codec_mono " + new_name + " " + mkey + "\n", (fstart, fstart))
   let mut pos = 0
   let mut i = 0
+  let mut prev_word = ""
   let copied = fn(out: drafts.Draft, from: Int, to: Int) { drafts.copy(out, lexer.slice(lexed.source.chars, from, to), fstart + lexed.source.offsets[from]) }
   while i < lexed.tokens.len() {
     let tok = lexed.tokens[i]
@@ -3050,18 +4034,339 @@ fn clone_codec_fn(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int],
       out = drafts.generate(copied(out, pos, foff.get(tok.start)?), new_name, (fstart + tok.start, fstart + tok.end))
       pos = foff.get(gen_end)?
       while i < lexed.tokens.len() && lexed.tokens[i].end <= gen_end { i += 1 }
+      prev_word = ""
       continue
     }
-    if tok.start >= gen_end && tok.kind == lexer.Kind.Ident {
+    if where_rel.0 >= 0 && tok.start == where_rel.0 {
+      out = drafts.generate(copied(out, pos, foff.get(where_rel.0)?), "", (fstart + where_rel.0, fstart + where_rel.1))
+      pos = foff.get(where_rel.1)?
+      while i < lexed.tokens.len() && lexed.tokens[i].start < where_rel.1 { i += 1 }
+      prev_word = ""
+      continue
+    }
+    if tok.start >= gen_end && tok.kind == lexer.Kind.Ident && prev_word != "." {
       let w = lexer.text(lexed.source, tok)
       if let Some(rep) = subs.get(w) {
         out = drafts.generate(copied(out, pos, foff.get(tok.start)?), rep, (fstart + tok.start, fstart + tok.end))
         pos = foff.get(tok.end)?
       }
     }
+    if tok.kind != lexer.Kind.Trivia && tok.kind != lexer.Kind.Newline {
+      prev_word = lexer.text(lexed.source, tok)
+    }
     i += 1
   }
   Some(drafts.generate(copied(out, pos, lexed.source.chars.len()), "\n", (fend, fend)))
+}
+
+pub fn generated_call(name: String) -> Bool {
+  HOST_CALLS.contains(name) || name == "Csv.record_at" || format_ops().contains(name)
+}
+fn find_kw_before(src: lexer.Source, offsets: Map[Int, Int], byte_pos: Int, kw: String) -> Option[Int] {
+  let klen = kw.len()
+  let mut idx = offsets.get(byte_pos)?
+  while idx >= klen {
+    idx -= 1
+    if idx + klen <= src.chars.len() && lexer.slice(src.chars, idx, idx + klen) == kw {
+      let left_ok = idx == 0 || !is_ident_char(src.chars[idx - 1])
+      let right_ok = idx + klen >= src.chars.len() || !is_ident_char(src.chars[idx + klen])
+      if left_ok && right_ok {
+        return Some(src.offsets[idx])
+      }
+    }
+  }
+  None
+}
+
+fn promote_vis_edit(src: lexer.Source, offsets: Map[Int, Int], kw_byte: Int, vis: ast.Visibility) -> Option[(Int, Int, String)] {
+  match vis {
+    ast.Visibility.Public => None,
+    ast.Visibility.Private => Some((kw_byte, kw_byte, "pub ")),
+    ast.Visibility.Package => {
+      let mut idx = offsets.get(kw_byte)?
+      while idx > 0 && src.chars[idx - 1].is_whitespace() { idx -= 1 }
+      if idx >= 8 && lexer.slice(src.chars, idx - 8, idx) == "pub(pkg)" {
+        return Some((src.offsets[idx - 8], src.offsets[idx], "pub"))
+      }
+      // Fallback: handle whitespace inside `pub ( pkg )`
+      let end_idx = idx
+      while idx > 0 && src.chars[idx - 1] != '(' { idx -= 1 }
+      if idx > 0 {
+        idx -= 1
+        while idx > 0 && src.chars[idx - 1].is_whitespace() { idx -= 1 }
+        if idx >= 3 && lexer.slice(src.chars, idx - 3, idx) == "pub" {
+          return Some((src.offsets[idx - 3], src.offsets[end_idx], "pub"))
+        }
+      }
+      None
+    },
+  }
+}
+
+fn is_named_struct(src: lexer.Source, offsets: Map[Int, Int], name_end: Int) -> Bool {
+  let mut i = match offsets.get(name_end) { Some(v) => v, None => return false }
+  while i < src.chars.len() && src.chars[i].is_whitespace() { i += 1 }
+  if i < src.chars.len() && src.chars[i] == '[' {
+    let mut depth = 1
+    i += 1
+    while i < src.chars.len() && depth > 0 {
+      if src.chars[i] == '[' { depth += 1 }
+      else if src.chars[i] == ']' { depth -= 1 }
+      i += 1
+    }
+    while i < src.chars.len() && src.chars[i].is_whitespace() { i += 1 }
+  }
+  i < src.chars.len() && src.chars[i] == '{'
+}
+
+fn back_up_affine(src: lexer.Source, offsets: Map[Int, Int], kw_byte: Int) -> Int {
+  let idx = match offsets.get(kw_byte) { Some(v) => v, None => return kw_byte }
+  let mut before = idx
+  while before > 0 && src.chars[before - 1].is_whitespace() { before -= 1 }
+  if before < idx && before >= 6 && lexer.slice(src.chars, before - 6, before) == "affine" {
+    let left_ok = before - 6 == 0 || !is_ident_char(src.chars[before - 7])
+    if left_ok {
+      return src.offsets[before - 6]
+    }
+  }
+  kw_byte
+}
+
+fn promote_pub_edits(md: resolve.Module, src: lexer.Source, offsets: Map[Int, Int], names: Set[String]) -> Array[(Int, Int, String)] {
+  if names.is_empty() || is_internal_std(md.path) {
+    return []
+  }
+  let mut edits: Array[(Int, Int, String)] = []
+  for f in md.program.functions {
+    if names.contains(f.signature.name.text) && f.visibility != ast.Visibility.Public {
+      if let Some((fstart, _)) = fn_span(md, src, offsets, f) {
+        if let Some(ed) = promote_vis_edit(src, offsets, fstart, f.visibility) {
+          edits = edits.push(ed)
+        }
+      }
+    }
+  }
+  for s in md.program.structs {
+    if names.contains(s.name.text) {
+      if s.visibility != ast.Visibility.Public {
+        let kw_pos = match find_kw_before(src, offsets, s.name.span.start, "struct") {
+          Some(p) => Some(back_up_affine(src, offsets, p)),
+          None => find_kw_before(src, offsets, s.name.span.start, "newtype"),
+        }
+        if let Some(p) = kw_pos {
+          if let Some(ed) = promote_vis_edit(src, offsets, p, s.visibility) {
+            edits = edits.push(ed)
+          }
+        }
+      }
+      if is_named_struct(src, offsets, s.name.span.end) {
+        for fld in s.fields {
+          if fld.visibility != ast.Visibility.Public {
+            if let Some(ed) = promote_vis_edit(src, offsets, fld.name.span.start, fld.visibility) {
+              edits = edits.push(ed)
+            }
+          }
+        }
+      }
+    }
+  }
+  for en in md.program.enums {
+    let mut matched = names.contains(en.name.text)
+    if !matched {
+      for v in en.variants {
+        if names.contains(v.name.text) { matched = true }
+      }
+    }
+    if matched && en.visibility != ast.Visibility.Public {
+      if let Some(p) = find_kw_before(src, offsets, en.name.span.start, "enum") {
+        let kw_pos = back_up_affine(src, offsets, p)
+        if let Some(ed) = promote_vis_edit(src, offsets, kw_pos, en.visibility) {
+          edits = edits.push(ed)
+        }
+      }
+    }
+  }
+  for c in md.program.consts {
+    if names.contains(c.name.text) && c.visibility != ast.Visibility.Public {
+      if let Some(p) = find_kw_before(src, offsets, c.name.span.start, "const") {
+        if let Some(ed) = promote_vis_edit(src, offsets, p, c.visibility) {
+          edits = edits.push(ed)
+        }
+      }
+    }
+  }
+  for a in md.program.aliases {
+    if names.contains(a.name.text) && a.visibility != ast.Visibility.Public {
+      if let Some(p) = find_kw_before(src, offsets, a.name.span.start, "type") {
+        if let Some(ed) = promote_vis_edit(src, offsets, p, a.visibility) {
+          edits = edits.push(ed)
+        }
+      }
+    }
+  }
+  for t in md.program.traits {
+    if names.contains(t.name.text) && t.visibility != ast.Visibility.Public {
+      if let Some(p) = find_kw_before(src, offsets, t.name.span.start, "trait") {
+        if let Some(ed) = promote_vis_edit(src, offsets, p, t.visibility) {
+          edits = edits.push(ed)
+        }
+      }
+    }
+  }
+  for imp in md.program.impls {
+    if imp.interface.is_some() { continue }
+    let owner = resolve.head(imp.target)
+    for m in imp.methods {
+      if m.visibility != ast.Visibility.Public && names.contains(owner + "@" + m.signature.name.text) {
+        if let Some((fstart, _)) = fn_span(md, src, offsets, m) {
+          if let Some(ed) = promote_vis_edit(src, offsets, fstart, m.visibility) {
+            edits = edits.push(ed)
+          }
+        }
+      }
+    }
+  }
+  for op in md.program.operations {
+    if names.contains(op.name.text) {
+      if let Some(vis) = md.program.effect_visibility.get(op.name.text) {
+        if vis != ast.Visibility.Public {
+          if let Some(p) = find_kw_before(src, offsets, op.name.span.start, "effect") {
+            if let Some(ed) = promote_vis_edit(src, offsets, p, vis) {
+              edits = edits.push(ed)
+            }
+          }
+        }
+      }
+    }
+  }
+  for mc in md.program.macros {
+    if names.contains(mc.signature.name.text) && mc.visibility != ast.Visibility.Public {
+      if let Some(p) = find_kw_before(src, offsets, mc.signature.name.span.start, "macro") {
+        if let Some(ed) = promote_vis_edit(src, offsets, p, mc.visibility) {
+          edits = edits.push(ed)
+        }
+      }
+    }
+  }
+  edits
+}
+
+const MAX_CODEC_CLONES: Int = 256
+
+fn ty_measure(t: Ty, depth: Int) -> Int {
+  if depth > 32 {
+    return 257
+  }
+  let mut size = 1
+  for a in types.parts(t) {
+    size += ty_measure(a, depth + 1)
+    if size > 256 { break }
+  }
+  size
+}
+
+fn load_existing_clones(md: resolve.Module, text: String) -> Map[String, String] {
+  let mut out: Map[String, String] = Map.new()
+  for line in text.split("\n") {
+    if let Some(rest) = line.strip_prefix("// @shiki_codec_mono ") {
+      if let Some((cname, mkey)) = rest.split_once(" ") {
+        if md.values.contains_key(cname) {
+          out = out.insert(mkey, cname)
+        }
+      }
+    }
+  }
+  out
+}
+
+fn active_codec_fns(
+  c: infer.Checked,
+  sources: Array[(String, String)],
+  defs_map: Map[Int, Int],
+  ops: Array[String],
+) -> (Map[Int, (Int, ast.Function, resolve.FnSig)], Array[String]) {
+  let mut all: Map[Int, (Int, ast.Function, resolve.FnSig)] = Map.new()
+  let mut spans: Map[Int, (Int, Int, Int)] = Map.new()
+  for md in c.g.modules {
+    if md.file >= sources.len() || is_internal_std(md.path) { continue }
+    let mut has_any = false
+    for f in md.program.functions {
+      if has_codec_bound(f) {
+        has_any = true
+        break
+      }
+    }
+    if !has_any { continue }
+    let src = lexer.source_of(sources[md.file].1)
+    let mut offsets: Map[Int, Int] = Map.new()
+    for (i, b) in src.offsets.iter().enumerate() { offsets = offsets.insert(b, i) }
+    for f in md.program.functions {
+      if has_codec_bound(f) {
+        if let Some(sig) = c.g.functions.get(md.prefix + f.signature.name.text) {
+          let dk = resolve.packed(sig.decl)
+          all = all.insert(dk, (md.file, f, sig))
+          if let Some((fs, fe)) = fn_span(md, src, offsets, f) {
+            spans = spans.insert(dk, (md.file, fs, fe))
+          }
+        }
+      }
+    }
+  }
+  if all.is_empty() {
+    return (Map.new(), [])
+  }
+  // Collect per-generic-fn direct intrinsic usage and edges to other codec fns.
+  let mut active: Set[Int] = Set.new()
+  let mut callees: Map[Int, Array[Int]] = Map.new()
+  for (dk, (file, fs, fe)) in spans.iter() {
+    let md = c.g.modules[file]
+    let mut edges: Array[Int] = []
+    let mut direct = false
+    for e in md.program.arena {
+      if e.span.start < fs || e.span.end > fe { continue }
+      match e.kind {
+        ast.Syntax.Expr(ast.ExprKind.Call(n)) => {
+          if ops.contains(n.text) || HOST_CALLS.contains(n.text) {
+            direct = true
+          } else if let Some(tk) = defs_map.get(resolve.packed(resolve.at(file, n.span))) {
+            if all.contains_key(tk) && !edges.contains(tk) { edges = edges.push(tk) }
+          }
+        },
+        ast.Syntax.Expr(ast.ExprKind.Var(n)) => {
+          if let Some(tk) = defs_map.get(resolve.packed(resolve.at(file, n.span))) {
+            if all.contains_key(tk) && !edges.contains(tk) { edges = edges.push(tk) }
+          }
+        },
+        _ => (),
+      }
+    }
+    if direct { active = active.insert(dk) }
+    callees = callees.insert(dk, edges)
+  }
+  let mut progress = true
+  while progress {
+    progress = false
+    for (dk, edges) in callees.iter() {
+      if active.contains(dk) { continue }
+      for tk in edges {
+        if active.contains(tk) {
+          active = active.insert(dk)
+          progress = true
+          break
+        }
+      }
+    }
+  }
+  let mut filtered: Map[Int, (Int, ast.Function, resolve.FnSig)] = Map.new()
+  let mut names: Array[String] = []
+  for (dk, entry) in all.iter() {
+    if active.contains(dk) {
+      filtered = filtered.insert(dk, entry)
+      let short = entry.1.signature.name.text
+      if !names.contains(short) { names = names.push(short) }
+    }
+  }
+  (filtered, names)
 }
 
 fn format_ops() -> Array[String] {
@@ -3108,7 +4413,7 @@ pub fn needs_specialize(sources: Array[(String, String)]) -> Bool {
 }
 
 fn mono_codec_instance(
-  g: resolve.Globals,
+  src_file: Int,
   md: resolve.Module,
   src: lexer.Source,
   offsets: Map[Int, Int],
@@ -3117,61 +4422,94 @@ fn mono_codec_instance(
   env: Map[String, Ty],
   prefix: String,
   mono_clones: Map[String, String],
-  gen: Gen,
+  gen_in: Gen,
 ) -> (Gen, Map[String, String], String) {
+  let mut gen = gen_in
   let mut subs: Map[String, String] = Map.new()
-  let mut key_parts: Array[String] = [f.signature.name.text]
+  let mut key_parts: Array[String] = [sig.name]
   for gname in sig.generics {
     match env.get(gname) {
       Some(ct) if !types.has_param(ct) => {
-        match spelling(g, md, ct) {
+        if ty_measure(ct, 1) > 256 {
+          return (gen_in, mono_clones, "")
+        }
+        let (g1, _) = ensure_type_imports(gen, ct, Set.new())
+        gen = g1
+        match spelling(gen.g, gen.md, ct) {
           Some(sp) => {
             subs = subs.insert(gname, sp)
             key_parts = key_parts.push(types.show(ct))
           },
-          None => return (gen, mono_clones, ""),
+          None => return (gen_in, mono_clones, ""),
         }
       },
-      _ => return (gen, mono_clones, ""),
+      _ => return (gen_in, mono_clones, ""),
     }
   }
-  let mkey = key_parts.join("\0")
+  let mkey = key_parts.join(";")
   if let Some(existing) = mono_clones.get(mkey) {
     return (gen, mono_clones, existing)
   }
+  if mono_clones.len() >= MAX_CODEC_CLONES {
+    return (gen_in, mono_clones, "")
+  }
   let fresh_name = prefix + "_m" + mono_clones.len().to_string()
-  match clone_codec_fn(md, src, offsets, f, fresh_name, subs) {
-    Some(cloned) => (Gen { defs: drafts.append(gen.defs, cloned), ..gen }, mono_clones.insert(mkey, fresh_name), fresh_name),
-    None => (gen, mono_clones, ""),
+  if src_file == md.file {
+    match clone_codec_fn(md, src, offsets, f, fresh_name, mkey, subs) {
+      Some(cloned) => (Gen { defs: drafts.append(gen.defs, cloned), ..gen }, mono_clones.insert(mkey, fresh_name), fresh_name),
+      None => (gen_in, mono_clones, ""),
+    }
+  } else {
+    match clone_cross_module_fn(gen, src_file, f, fresh_name, mkey, subs) {
+      Some((g2, cloned)) => (Gen { defs: drafts.append(g2.defs, cloned), ..g2 }, mono_clones.insert(mkey, fresh_name), fresh_name),
+      None => (gen_in, mono_clones, ""),
+    }
   }
 }
 
-fn find_sig_by_decl(g: resolve.Globals, target: Int) -> Option[resolve.FnSig] {
-  for (_, s) in g.functions.iter() {
-    if resolve.packed(s.decl) == target {
-      return Some(s)
+struct ModPlan {
+  entries: Map[String, String],
+  md: resolve.Module,
+  text: String,
+  src: lexer.Source,
+  offsets: Map[Int, Int],
+  prefix: String,
+  dom: String,
+  csv_mod: String,
+  has_serde_alias: Bool,
+  has_csv_alias: Bool,
+  edits: Array[(Int, Int, String)],
+  gen: Gen,
+}
+
+fn may_call_codec_fn(text: String, names: Array[String]) -> Bool {
+  for n in names {
+    if text.contains(n) {
+      return true
     }
   }
-  None
+  false
 }
 
 fn specialize_module(
   c: infer.Checked,
   md: resolve.Module,
   text: String,
+  sources: Array[(String, String)],
+  edges: Map[String, String],
+  path_to_file: Map[String, Int],
+  codec_fns: Map[Int, (Int, ast.Function, resolve.FnSig)],
+  codec_fn_names: Array[String],
+  sig_by_decl: Map[Int, resolve.FnSig],
+  decl_to_method: Map[Int, (Int, String, String)],
+  decl_to_record_field: Map[Int, (Int, String)],
+  parsed_cache: Map[Int, ast.Program],
   table: Map[Int, Ty],
   defs_map: Map[Int, Int],
   ops: Array[String],
-) -> Option[drafts.Draft] {
-  let mut codec_fns: Map[Int, (ast.Function, resolve.FnSig)] = Map.new()
-  for f in md.program.functions {
-    if has_codec_bound(f) {
-      if let Some(sig) = c.g.functions.get(md.prefix + f.signature.name.text) {
-        codec_fns = codec_fns.insert(resolve.packed(sig.decl), (f, sig))
-      }
-    }
-  }
-  if !has_codec_text(text) && codec_fns.is_empty() {
+  requests: Array[(String, String, Ty)],
+) -> Option[ModPlan] {
+  if requests.is_empty() && !has_codec_text(text) && !may_call_codec_fn(text, codec_fn_names) {
     return None
   }
   let src = lexer.source_of(text)
@@ -3196,6 +4534,13 @@ fn specialize_module(
   let mut gen = Gen {
     g: c.g,
     md,
+    sources,
+    edges,
+    path_to_file,
+    defs_map,
+    decl_to_method,
+    decl_to_record_field,
+    parsed_cache,
     dom,
     csv_mod,
     prefix,
@@ -3204,9 +4549,20 @@ fn specialize_module(
     site: (0, 0),
     need_serde: false,
     need_csv: false,
+    extra_imports: Map.new(),
+    extra_import_list: [],
+    extra_edges: [],
+    promote_pub: Map.new(),
+  }
+  let mut entries: Map[String, String] = Map.new()
+  for (path, op, data) in requests {
+    if let Some((next, name)) = ensure_entry(gen, op, data) {
+      gen = next
+      entries = entries.insert(codec.entry_key(path, op, data), md.prefix + name)
+    }
   }
   let mut edits: Array[(Int, Int, String)] = []
-  let mut mono_clones: Map[String, String] = Map.new()
+  let mut mono_clones = load_existing_clones(md, text)
   let mut generic_spans: Array[(Int, Int)] = []
   for f in md.program.functions {
     if has_codec_bound(f) {
@@ -3220,20 +4576,21 @@ fn specialize_module(
       ast.Syntax.Expr(ast.ExprKind.Call(n)) if !codec_fns.is_empty() => {
         let site_key = resolve.packed(resolve.at(md.file, n.span))
         if let Some(callee_target) = defs_map.get(site_key) {
-          if let Some(callee_sig) = find_sig_by_decl(c.g, callee_target) {
+          if let Some(callee_sig) = sig_by_decl.get(callee_target) {
             let mut arg_i = 0
             for child in e.children {
               match md.program.arena[child].kind {
                 ast.Syntax.Annotation(_) => continue,
                 ast.Syntax.Expr(ast.ExprKind.Var(vn)) => {
                   if let Some(vtarget) = defs_map.get(resolve.packed(resolve.at(md.file, vn.span))) {
-                    if let Some((f, sig)) = codec_fns.get(vtarget) {
+                    if let Some((src_file, f, sig)) = codec_fns.get(vtarget) {
                       if arg_i < callee_sig.params.len() {
                         if let Ty.TyFn(ps, res_ty, _) = callee_sig.params[arg_i] {
                           let mut env: Map[String, Ty] = Map.new()
                           for i in 0..<ps.len().min(sig.params.len()) { env = bind_params(sig.params[i], ps[i], env) }
                           env = bind_params(sig.result, res_ty, env)
-                          let (g2, mc2, mname) = mono_codec_instance(c.g, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
+                          gen = Gen { site: (vn.span.start, vn.span.end), ..gen }
+                          let (g2, mc2, mname) = mono_codec_instance(src_file, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
                           gen = g2
                           mono_clones = mc2
                           if mname != "" { edits = edits.push((vn.span.start, vn.span.end, mname)) }
@@ -3249,7 +4606,7 @@ fn specialize_module(
           }
         }
         if let Some(target_key) = defs_map.get(site_key) {
-          if let Some((f, sig)) = codec_fns.get(target_key) {
+          if let Some((src_file, f, sig)) = codec_fns.get(target_key) {
             if let Some(res_ty) = table.get(resolve.packed(resolve.at(md.file, e.span))) {
               let mut env: Map[String, Ty] = Map.new()
               let mut arg_i = 0
@@ -3265,7 +4622,8 @@ fn specialize_module(
                 }
               }
               env = bind_params(sig.result, res_ty, env)
-              let (g2, mc2, mname) = mono_codec_instance(c.g, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
+              gen = Gen { site: (e.span.start, e.span.end), ..gen }
+              let (g2, mc2, mname) = mono_codec_instance(src_file, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
               gen = g2
               mono_clones = mc2
               if mname != "" {
@@ -3278,12 +4636,13 @@ fn specialize_module(
       },
       ast.Syntax.Expr(ast.ExprKind.Var(n)) if !codec_fns.is_empty() => {
         if let Some(target_key) = defs_map.get(resolve.packed(resolve.at(md.file, n.span))) {
-          if let Some((f, sig)) = codec_fns.get(target_key) {
+          if let Some((src_file, f, sig)) = codec_fns.get(target_key) {
             if let Some(Ty.TyFn(ps, res_ty, _)) = table.get(resolve.packed(resolve.at(md.file, e.span))) {
               let mut env: Map[String, Ty] = Map.new()
               for i in 0..<ps.len().min(sig.params.len()) { env = bind_params(sig.params[i], ps[i], env) }
               env = bind_params(sig.result, res_ty, env)
-              let (g2, mc2, mname) = mono_codec_instance(c.g, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
+              gen = Gen { site: (e.span.start, e.span.end), ..gen }
+              let (g2, mc2, mname) = mono_codec_instance(src_file, md, src, offsets, f, sig, env, prefix, mono_clones, gen)
               gen = g2
               mono_clones = mc2
               if mname != "" {
@@ -3307,6 +4666,9 @@ fn specialize_module(
         match table.get(resolve.packed(resolve.at(md.file, md.program.arena[e.children[e.children.len() - 1]].span))) { Some(x) => x, None => continue }
       } else { ints }
       if types.has_param(t) || types.has_param(input) { continue }
+      let (g0, vis0) = ensure_type_imports(gen, t, Set.new())
+      let (g1, _) = ensure_type_imports(g0, input, vis0)
+      gen = Gen { site: (e.span.start, e.span.end), ..g1 }
       if let Some((g2, wrapper)) = ensure_host_call(gen, n.text, t, input) {
         gen = g2
         edits = edits.push((n.span.start, call_type_arg_end(md, src, offsets, n), wrapper))
@@ -3330,7 +4692,8 @@ fn specialize_module(
       _ => continue,
     }
     if types.has_param(t) { continue }
-    gen = Gen { site: (e.span.start, e.span.end), ..gen }
+    let (g0, _) = ensure_type_imports(gen, t, Set.new())
+    gen = Gen { site: (e.span.start, e.span.end), ..g0 }
     let (g2, entry_name) = match ensure_entry(gen, n.text, t) {
       Some(pair) => pair,
       None => continue,
@@ -3339,40 +4702,84 @@ fn specialize_module(
     edits = edits.push((n.span.start, call_type_arg_end(md, src, offsets, n), entry_name))
   }
 
-  if edits.is_empty() {
+  if edits.is_empty() && entries.is_empty() && gen.promote_pub.is_empty() {
+    return None
+  }
+  Some(ModPlan { entries, md, text, src, offsets, prefix, dom, csv_mod, has_serde_alias, has_csv_alias, edits, gen })
+}
+
+fn finish_module_draft(
+  g: resolve.Globals,
+  plan: Option[ModPlan],
+  md: resolve.Module,
+  text: String,
+  promote_names: Set[String],
+) -> Option[drafts.Draft] {
+  let has_edits = match plan { Some(p) => !p.edits.is_empty() || !p.entries.is_empty(), None => false }
+  if !has_edits && promote_names.is_empty() {
+    return None
+  }
+  let (src, offsets) = match plan {
+    Some(p) => (p.src, p.offsets),
+    None => {
+      let s = lexer.source_of(text)
+      let mut off: Map[Int, Int] = Map.new()
+      for (i, b) in s.offsets.iter().enumerate() { off = off.insert(b, i) }
+      (s, off)
+    },
+  }
+  let prom_edits = promote_pub_edits(md, src, offsets, promote_names)
+  let base_edits = match plan { Some(p) => p.edits, None => [] }
+  let all_edits = base_edits.concat(prom_edits)
+  if all_edits.is_empty() && !has_edits {
     return None
   }
   let mut code = drafts.empty()
   let mut pos = 0
   let mut imports_add = ""
-  if gen.need_serde && !has_serde_alias {
-    imports_add += "\nimport std.serde as " + dom + "\n"
-  }
-  if gen.need_csv && !has_csv_alias {
-    imports_add += "\nimport std.csv as " + csv_mod + "\n"
+  if let Some(p) = plan {
+    if !p.edits.is_empty() || !p.entries.is_empty() {
+      if p.gen.need_serde && !p.has_serde_alias {
+        imports_add += "\nimport std.serde as " + p.dom + "\n"
+      }
+      if p.gen.need_csv && !p.has_csv_alias {
+        imports_add += "\nimport std.csv as " + p.csv_mod + "\n"
+      }
+      for (alias, imp_path) in p.gen.extra_import_list {
+        imports_add += "\nimport " + imp_path + " as " + alias + "\n"
+      }
+    }
   }
   if imports_add != "" {
     let insert = resolve.import_site(md.program, md.program.cst.input)
     pos = offsets.get(insert).unwrap()
     code = drafts.generate(drafts.copy(code, lexer.slice(src.chars, 0, pos), 0), imports_add, (insert, insert))
   }
-  let sorted_edits = edits.sort_by_key(fn(e: (Int, Int, String)) { e.0 })
+  let sorted_edits = all_edits.sort_by_key(fn(e: (Int, Int, String)) { (e.0, e.1) })
   let mut last_end = pos
+  let mut prev_insert = -1
   for (start, end, name) in sorted_edits {
     let s_idx = offsets.get(start).unwrap()
     let e_idx = offsets.get(end).unwrap()
     if s_idx < last_end { continue }
+    if s_idx == e_idx && s_idx == prev_insert { continue }
     code = drafts.generate(drafts.copy(code, lexer.slice(src.chars, last_end, s_idx), src.offsets[last_end]), name, (start, end))
+    if s_idx == e_idx { prev_insert = s_idx }
     last_end = e_idx
   }
   code = drafts.copy(code, lexer.slice(src.chars, last_end, src.chars.len()), src.offsets[last_end])
-  let defs_text = drafts.text(gen.defs)
-  let def_helper = if defs_text.contains(prefix + "_default[") {
-    let mut tp = "SkDefault"
-    while text.contains(tp) || defs_text.contains(tp) || c.g.functions.contains_key(tp + "@default") { tp += "_" }
-    "\nfn " + prefix + "_default[" + tp + ": Default]() -> " + tp + " { " + tp + ".default() }\n"
-  } else { "" }
-  Some(drafts.append(drafts.generate(code, def_helper, gen.site), gen.defs))
+  if let Some(p) = plan {
+    if !p.edits.is_empty() || !p.entries.is_empty() {
+      let defs_text = drafts.text(p.gen.defs)
+      let def_helper = if defs_text.contains(p.prefix + "_default[") {
+        let mut tp = "SkDefault"
+        while text.contains(tp) || defs_text.contains(tp) || g.functions.contains_key(tp + "@default") { tp += "_" }
+        "\nfn " + p.prefix + "_default[" + tp + ": Default]() -> " + tp + " { " + tp + ".default() }\n"
+      } else { "" }
+      return Some(drafts.append(drafts.generate(code, def_helper, p.gen.site), p.gen.defs))
+    }
+  }
+  Some(code)
 }
 
 // Let generated decoders call the JSON readers of std.serde. They are private
@@ -3381,26 +4788,127 @@ pub fn open_readers(source: String) -> String {
   source.replace("\nfn j", "\npub fn j").replace("\nstruct JsonCursor", "\npub struct JsonCursor")
 }
 
+// A DTO may be private to an application module that imports the router.
+// Prefer its defining module, including for containers of that DTO.
+fn dto_home(g: resolve.Globals, t: Ty) -> Option[Int] {
+  if let Ty.TyNamed(q, _) = t {
+    if let Some(r) = g.records.get(q) {
+      return Some(r.home)
+    }
+    if let Some(e) = g.enums.get(q) {
+      return Some(e.home)
+    }
+  }
+  for a in types.parts(t) {
+    if let Some(home) = dto_home(g, a) {
+      return Some(home)
+    }
+  }
+  None
+}
+
 // The rewritten sources, and the parts of each file that changed.
-pub fn specialize(c: infer.Checked, sources: Array[(String, String)]) -> (Array[(String, String)], Map[Int, Array[drafts.Part]]) {
+pub fn specialize(c: infer.Checked, sources: Array[(String, String)], requests: Array[(String, String, Ty)]) -> (Array[(String, String)], Map[Int, Array[drafts.Part]], Map[String, String]) {
+  let mut entries: Map[String, String] = Map.new()
   let mut out = sources
   let mut parts: Map[Int, Array[drafts.Part]] = Map.new()
   let mut table: Map[Int, Ty] = Map.new()
   for (l, t) in c.types { table = table.insert(resolve.packed(l), t) }
   let mut defs_map: Map[Int, Int] = Map.new()
   for (site, target) in c.defs { defs_map = defs_map.insert(resolve.packed(site), resolve.packed(target)) }
+  // Keep the method key independent of where its helper is emitted.
+  let mut by_file: Map[Int, Array[(String, String, Ty)]] = Map.new()
+  for (path, op, data) in requests {
+    let owner = c.g.modules.iter().find(fn(m: resolve.Module) { m.path == path })
+    let home = match dto_home(c.g, data) {
+      Some(i) if spelling(c.g, c.g.modules[i], data).is_some() => i,
+      _ if owner.is_some() && spelling(c.g, owner.unwrap(), data).is_some() => owner.unwrap().file,
+      _ => 0,
+    }
+    let local = by_file.get(home).unwrap_or([])
+    by_file = by_file.insert(home, local.push((path, op, data)))
+  }
   let ops = format_ops()
+  let mut path_to_file: Map[String, Int] = Map.new()
+  for md in c.g.modules {
+    path_to_file = path_to_file.insert(md.path, md.file)
+  }
+  let (codec_fns, codec_fn_names) = active_codec_fns(c, sources, defs_map, ops)
+  let mut sig_by_decl: Map[Int, resolve.FnSig] = Map.new()
+  for (_, s) in c.g.functions.iter() {
+    sig_by_decl = sig_by_decl.insert(resolve.packed(s.decl), s)
+  }
+  let mut decl_to_method: Map[Int, (Int, String, String)] = Map.new()
+  for md in c.g.modules {
+    if is_internal_std(md.path) { continue }
+    for f in md.program.functions {
+      if f.visibility != ast.Visibility.Public {
+        if let Some((owner, method)) = f.signature.name.text.split_once("@") {
+          decl_to_method = decl_to_method.insert(resolve.packed(resolve.at(md.file, f.signature.name.span)), (md.file, owner, method))
+        }
+      }
+    }
+    for imp in md.program.impls {
+      if imp.interface.is_some() { continue }
+      let owner = resolve.head(imp.target)
+      for m in imp.methods {
+        if m.visibility != ast.Visibility.Public {
+          decl_to_method = decl_to_method.insert(resolve.packed(resolve.at(md.file, m.signature.name.span)), (md.file, owner, m.signature.name.text))
+        }
+      }
+    }
+  }
+  let mut decl_to_record_field: Map[Int, (Int, String)] = Map.new()
+  for (_, r) in c.g.records.iter() {
+    if r.home < 0 || r.home >= c.g.modules.len() || is_internal_std(c.g.modules[r.home].path) { continue }
+    for fld in r.fields {
+      if fld.visibility != ast.Visibility.Public {
+        decl_to_record_field = decl_to_record_field.insert(resolve.packed(fld.decl), (r.home, r.source.name.text))
+      }
+    }
+  }
+  let mut edges = if sources.is_empty() { Map.new() } else { parse_edges(sources[0].0) }
+  let mut parsed_cache: Map[Int, ast.Program] = Map.new()
+  let mut plans: Map[Int, ModPlan] = Map.new()
+  let mut promote_all: Map[Int, Set[String]] = Map.new()
+  let mut all_extra_edges: Array[String] = []
+  for md in c.g.modules {
+    if md.file >= sources.len() { continue }
+    let (_, text) = sources[md.file]
+    if md.path == "std.serde" || md.path == "std.csv" || md.path == "std.octets" || md.path == "std.wire" { continue }
+    if let Some(plan) = specialize_module(c, md, text, sources, edges, path_to_file, codec_fns, codec_fn_names, sig_by_decl, decl_to_method, decl_to_record_field, parsed_cache, table, defs_map, ops, by_file.get(md.file).unwrap_or([])) {
+      parsed_cache = plan.gen.parsed_cache
+      for (key, name) in plan.entries.iter() { entries = entries.insert(key, name) }
+      if !plan.edits.is_empty() || !plan.entries.is_empty() {
+        edges = plan.gen.edges
+        for ee in plan.gen.extra_edges {
+          if !all_extra_edges.contains(ee) { all_extra_edges = all_extra_edges.push(ee) }
+        }
+      }
+      for (file, names) in plan.gen.promote_pub.iter() {
+        let mut merged = promote_all.get(file).unwrap_or(Set.new())
+        for name in names { merged = merged.insert(name) }
+        promote_all = promote_all.insert(file, merged)
+      }
+      plans = plans.insert(md.file, plan)
+    }
+  }
   for md in c.g.modules {
     if md.file >= sources.len() { continue }
     let (key, text) = sources[md.file]
     if md.path == "std.serde" || md.path == "std.csv" || md.path == "std.octets" || md.path == "std.wire" { continue }
-    if let Some(updated) = specialize_module(c, md, text, table, defs_map, ops) {
+    let prom = promote_all.get(md.file).unwrap_or(Set.new())
+    if let Some(updated) = finish_module_draft(c.g, plans.get(md.file), md, text, prom) {
       out[md.file] = (key, drafts.text(updated))
       parts = parts.insert(md.file, updated.parts)
     }
   }
+  if !all_extra_edges.is_empty() && !out.is_empty() {
+    let sep = if out[0].0.contains("\0") { "," } else { "\0" }
+    out[0] = (out[0].0 + sep + all_extra_edges.join(","), out[0].1)
+  }
   if out != sources {
     for i in 0..<out.len() { if out[i].0 == "std.serde" { out[i] = (out[i].0, open_readers(out[i].1)) } }
   }
-  (out, parts)
+  (out, parts, entries)
 }

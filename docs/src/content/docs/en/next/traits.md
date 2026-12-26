@@ -92,6 +92,43 @@ Ok(24)
 - Built-in conversion & operator traits: `From[T]`, `TryFrom[T]`, `Parse`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index[Idx]`, `Iterator`, `Codec` (structural for `Json`/`Toml`/`Yaml`), `Send`, `Sync`.
 - Local source traits can also be implemented directly for built-in types (`impl Show for Int`, `impl[T: Show] Show for Array[T]`, tuples, `Option`, `Result`, `Map`, `Set`).
 
+## Deriving a trait from a declaration
+
+With the Stage 2 CLI you can define a template alongside a trait. Here both calls print `Pair/left=A/right=Int`. The compiler expands the template once for the declaration of `Pair[A]`, so the field type keeps its written name `A`.
+
+```text title="labels.shiki"
+pub trait Label { fn label(self: Self) -> String }
+
+pub derive Label for T {
+  fn label(self: T) -> String {
+    let mut result = T.name
+    comptime for f in T.fields {
+      result += "/" + f.name + "=" + f.type
+    }
+    result
+  }
+}
+
+@derive(Label)
+struct Pair[A] { left: A, right: Int }
+
+fn main() effects { Console } {
+  println(Pair { left: "abc", right: 1 }.label())
+  println(Pair { left: 42, right: 2 }.label())
+}
+```
+
+Put both public declarations in a module named `labels` and use `import labels.{Label}` to bring the trait and its template into another module. You can also write the template below the type that uses it. Helpers come from the template's module. The receiver, field types and defaults come from the annotated type.
+
+Use `import labels as l` and `@derive(l.Label)` to distinguish traits with the same name. Pass every helper argument explicitly in positional order. Templates reject named arguments and omitted defaults. Use `try_from` for structs with invariants and newtypes with a `where` refinement.
+
+- `T.name` gives the type name. `comptime for f in T.fields` visits struct fields in declaration order. Read `f.name`, `f.type` and `f.attributes` as strings. Use `f.get(self)` for the typed value.
+- `f.has_default` tells you whether the field declares a default. `f.default` uses that expression or falls back to the field type's `Default`. Both branches of an ordinary `if` undergo type checking.
+- `comptime for v in T.variants` visits enum variants. Each has `v.name`, `v.attributes` and a nested `v.fields` list. An inapplicable list is empty.
+- Write `derive Label for T: Display + Eq` to require both traits on each type parameter of the target. The generated methods must satisfy the original trait.
+
+Templates can emit only pure methods for this implementation. They cannot inspect byte offsets, `T.size` or `T.align`, run host I/O, generate imports or declarations, or request another derive. The diagnostic points to the argument of `@derive` and notes the template body. A Stage 0-only CLI reports `SHK-B002`.
+
 ## Bounds on Trait and Method Type Parameters
 
 The type parameters of a trait (`trait Holder[T: Eq]`) and of its methods (`fn map[U: Clone]`) take bounds, including several joined with `+` and generic ones such as `U: Conv[T]`. A default body may use only what the declared bounds provide.

@@ -1,0 +1,424 @@
+//! ADR 0410. Exercise the default interpreter and Core without host fallback.
+#![cfg(not(target_family = "wasm"))]
+
+use std::{fs, path::Path, process::Command};
+
+const BODY: &str = include_str!("typed_handlers/simple.shiki");
+const FIELD: &str = include_str!("typed_handlers/field.shiki");
+const ROUTER: &str = include_str!("typed_handlers/router.shiki");
+const SYNC: &str = include_str!("typed_handlers/sync.shiki");
+
+fn command(dir: &Path, seed: bool) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    cmd.current_dir(dir)
+        .env("SHIKI_CACHE_DIR", dir.join("cache"));
+    for name in [
+        "SHIKI_FRONTEND",
+        "SHIKI_STAGE2_BIN",
+        "SHIKI_PIPELINE",
+        "SHIKI_STAGE2_HANDOFF",
+        "SHIKI_TEST_FORCE_LEGACY_FALLBACK",
+    ] {
+        cmd.env_remove(name);
+    }
+    if seed {
+        cmd.env("SHIKI_FRONTEND", "stage0");
+    } else if let Some(bin) = stage() {
+        cmd.env("SHIKI_STAGE2_BIN", bin);
+    }
+    cmd
+}
+
+fn stage() -> Option<std::path::PathBuf> {
+    std::env::var_os("SHIKI_TEST_STAGE2")
+        .or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"))
+        .map(|path| fs::canonicalize(path).unwrap())
+}
+
+#[test]
+fn seed_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    for (src, reason) in [
+        (BODY, "Codec-bound method"),
+        (FIELD, "async callback field"),
+        (SYNC, "generic impl bound"),
+    ] {
+        fs::write(dir.path().join("main.shiki"), src).unwrap();
+        for action in ["check", "run"] {
+            let out = command(dir.path(), true)
+                .args([action, "main.shiki"])
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success()
+                    && out.stdout.is_empty()
+                    && err.contains("SHK-B002")
+                    && err.contains(reason),
+                "{action} {reason}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn typed_handlers() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        eprintln!("skipping (no Stage 2 binary)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("context.shiki"),
+        r#"module context
+pub struct Context { pub body: String }
+impl Context {
+  pub fn json_body[T: Codec](self: Self) -> Result[T, String] { Json.decode(self.body) }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("users.shiki"),
+        r#"module users
+import context
+struct Input { value: Int }
+pub fn read() -> Int {
+  let ctx = context.Context { body: "{\"value\":42}" }
+  ctx.json_body[Input]().unwrap().value
+}
+"#,
+    )
+    .unwrap();
+    let unrelated = format!(
+        "{ROUTER}{}",
+        r#"struct Other {}
+impl Other {
+  async fn run(self: Self) -> Int effects { Async, Clock } { let _ = await Task.sleep(1); 0 }
+  async fn call(self: Self) -> Int effects { Async, Clock } { let _ = await Task.sleep(1); 0 }
+  async fn handle(self: Self) -> Int effects { Async, Clock } { let _ = await Task.sleep(1); 0 }
+}
+"#
+    );
+    let csv = BODY
+        .replace("fn main", "struct Row { value: Int }\nfn main")
+        .replace(
+            "println(ctx.json_body[Int]())",
+            r#"println(ctx.json_body[Int]())
+  let rows: Result[Array[Row], String] = Csv.decode("value\n17\n")
+  println(rows.unwrap()[0].value)"#,
+        );
+    let prelude = BODY.replace(
+        "println(ctx.json_body[Int]())",
+        "println(ctx.json_body[Int]())\n  println(Char.from_int(65))",
+    );
+    for (name, src, expected) in [
+        (
+            "private DTO",
+            r#"import users
+fn main() effects { Console } { println(users.read()) }
+"#,
+            "42\n",
+        ),
+        (
+            "trait default",
+            r#"trait Enc {
+  fn enc[T: Codec](self: Self, v: T) -> Result[String, String] { Json.encode(v) }
+}
+struct X {}
+impl Enc for X {}
+fn main() effects { Console } {
+  let x = X {}
+  println(x.enc[Int](42).unwrap())
+}
+"#,
+            "42\n",
+        ),
+        ("csv", csv.as_str(), "Ok(42)\n17\n"),
+        ("prelude", prelude.as_str(), "Ok(42)\nSome('A')\n"),
+        ("unrelated", unrelated.as_str(), "Ada\n42\non\nbad body\n"),
+        (
+            "library",
+            r#"import context
+struct Input { value: Int }
+fn main() effects { Console } {
+  let ctx = context.Context { body: "{\"value\":42}" }
+  println(ctx.json_body[Input]().unwrap().value)
+}
+"#,
+            "42\n",
+        ),
+        ("body", BODY, "Ok(42)\n"),
+        (
+            "formats",
+            include_str!("typed_handlers/formats.shiki"),
+            "13\n13\n13\n",
+        ),
+        ("stored", FIELD, "42\n43\n"),
+        ("sync", SYNC, "42\n"),
+        ("router", ROUTER, "Ada\n42\non\nbad body\n"),
+    ] {
+        fs::write(dir.path().join("main.shiki"), src).unwrap();
+        for args in [
+            &["check", "main.shiki"][..],
+            &["run", "--pipeline", "auto", "main.shiki"],
+            &[
+                "build",
+                "--target",
+                "native",
+                "--pipeline",
+                "core",
+                "main.shiki",
+                "-o",
+                "app",
+            ],
+        ] {
+            let trace = dir.path().join(format!("{name}-{}.jsonl", args[0]));
+            let out = command(dir.path(), false)
+                .env("SHIKI_PIPELINE_TRACE", &trace)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if args[0] != "check" {
+                let row: serde_json::Value =
+                    serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+                assert_eq!(row["frontend"], "stage2", "{name}: {row}");
+                assert_eq!(row["actualRoute"], "core", "{name}: {row}");
+            }
+            if args[0] == "run" {
+                assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{name}");
+            }
+        }
+        let out = Command::new(dir.path().join("app")).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            expected,
+            "{name} native"
+        );
+    }
+}
+
+#[test]
+fn rejected_before_execution() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (src, code, detail) in [
+        (
+            r#"trait Named { fn handle(self: Self, x: Int) -> Int { x * 100 } }
+struct Route { handle: async fn(Int) -> Int effects { Async } }
+impl Named for Route {}
+fn main() {}
+"#
+            .into(),
+            "SHK-T007",
+            "field",
+        ),
+        (
+            r#"trait Named { fn handle(self: Self, x: Int) -> Int { x * 100 } }
+struct Route { handle: async fn(Int) -> Int effects { Async } }
+impl[T] Named for T {}
+fn main() {}
+"#
+            .into(),
+            "SHK-T007",
+            "field",
+        ),
+        (
+            r#"enum E { V { handle: async fn(Int) -> Int effects { Async } } }
+"#
+            .into(),
+            "SHK-P001",
+            "expected",
+        ),
+        (
+            BODY.replace("json_body[Int]", "json_body[Map[Int, Int]]"),
+            "SHK-T007",
+            "Codec",
+        ),
+        (
+            SYNC.replace("value: 21", "value: true"),
+            "SHK-T007",
+            "Handler",
+        ),
+        (
+            ROUTER.replace("post_json[Input]", "post_json[Update]"),
+            "SHK-T001",
+            "Update",
+        ),
+        (
+            FIELD.replace(
+                "plus(x: Int) -> Int effects { Async }",
+                "plus(x: Int) -> Int effects { Async, Console }",
+            ),
+            "SHK-E001",
+            "Console",
+        ),
+        (
+            FIELD.replace("await r.handle", "r.handle"),
+            "SHK-E002",
+            "await",
+        ),
+        (
+            FIELD
+                .replace("let offset = 3", "let offset = fn(n: Int) { n }")
+                .replace("x + offset", "offset(x)"),
+            "SHK-T007",
+            "Send",
+        ),
+        (
+            SYNC.replace("dyn Handler", "dyn Handler + Sync")
+                .replace("struct Twice {}", "struct Twice { f: fn(Int) -> Int }")
+                .replace("Twice {}", "Twice { f: fn(x: Int) { x } }"),
+            "SHK-T007",
+            "Sync",
+        ),
+    ] {
+        fs::write(dir.path().join("main.shiki"), &src).unwrap();
+        let out = command(dir.path(), false)
+            .args(["check", "main.shiki"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(code) && err.contains(detail),
+            "expected {code} {detail}: {err}"
+        );
+    }
+}
+
+#[test]
+fn codec_suite_without_main() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"struct Context { body: String }
+impl Context {
+  fn json_body[T: Codec](self: Self) -> Result[T, String] { Json.decode(self.body) }
+}
+@test fn first() { assert false }
+@test fn decode() {
+  let ctx = Context { body: "42" }
+  assert ctx.json_body[Int]() == Ok(42)
+}
+@bench fn measure() {
+  let ctx = Context { body: "42" }
+  assert ctx.json_body[Int]() == Ok(42)
+}
+"#,
+    )
+    .unwrap();
+    for (args, name) in [
+        (
+            &["test", "main.shiki", "--filter", "decode", "--format=json"][..],
+            "decode",
+        ),
+        (
+            &["bench", "main.shiki", "--iterations", "1", "--warmup", "0"],
+            "measure",
+        ),
+    ] {
+        let out = command(dir.path(), false).args(args).output().unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && report.contains(name),
+            "{args:?}: {report}"
+        );
+        if args[0] == "test" {
+            let summary: serde_json::Value = serde_json::from_str(&report).unwrap();
+            assert_eq!(summary["passed"], 1);
+            assert_eq!(summary["skipped"], 1);
+        }
+    }
+}
+
+#[test]
+fn stored_suspension_and_backend_limits() {
+    if !cfg!(shiki_embedded_stage2) && stage().is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    fs::write(&path, BODY).unwrap();
+    for (target, output) in [("wasm", "a.wasm"), ("js", "a.js"), ("wasm-gc", "gc.wasm")] {
+        let out = command(dir.path(), false)
+            .args(["build", "--target", target, "main.shiki", "-o", output])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("SHK-B001") && !dir.path().join(output).exists(),
+            "{target}: {err}"
+        );
+    }
+    fs::write(
+        &path,
+        r#"struct Route { handle: async fn(Int) -> Int effects { Async, Clock } }
+async fn plus(x: Int) -> Int effects { Async, Clock } { let _ = await Task.sleep(1); x + 1 }
+async fn main() effects { Async, Clock, Console } {
+  let r = Route { handle: plus }
+  println(await r.handle(41))
+  let offset = 3
+  let s = Route { handle: async fn(x: Int) -> Int effects { Async, Clock } { x + offset } }
+  let f = s.handle
+  println(await f(40))
+}
+"#,
+    )
+    .unwrap();
+    let out = command(dir.path(), false)
+        .args(["run", "main.shiki"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && String::from_utf8_lossy(&out.stderr).contains("SHK-B001")
+    );
+    for args in [
+        &["fmt", "main.shiki"][..],
+        &["fmt", "--check", "main.shiki"],
+        &[
+            "build",
+            "--target",
+            "native",
+            "--pipeline",
+            "core",
+            "main.shiki",
+            "-o",
+            "app",
+        ],
+    ] {
+        let out = command(dir.path(), false).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = Command::new(dir.path().join("app")).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"42\n43\n");
+}

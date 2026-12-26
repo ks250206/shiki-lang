@@ -292,7 +292,7 @@ class Classification(unittest.TestCase):
     def test_the_reviewed_number_of_gaps(self):
         """ADR 0368 lists them. Another number is a decision."""
         outcomes = Counter(e["outcome"] for e in nc.load_manifest(nc.MANIFEST)["examples"].values())
-        self.assertEqual(outcomes, {"rejected": 57})
+        self.assertEqual(outcomes, {"rejected": 55})
 
     def test_records_are_complete_and_unique(self):
         chosen = [example(HELLO, "a.md"), example(HELLO, "b.md")]
@@ -387,6 +387,10 @@ shiki run
         self.assertEqual(sorted(found[2].modules), ["geometry", "tools"])
         self.assertIn("async fn main() effects { Async, Clock } {\n  let _ = works()\n  let _ = await waits()\n}", found[2].source)
 
+    def test_stage2_examples_have_no_interpreter_result(self):
+        page = "```shiki stage2\nlinear struct T { n: Int }\n```\n```shiki\nfn main() {}\n```\n"
+        self.assertEqual([e.location for e in nc.page_examples(page, "p.md")], ["p.md:4"])
+
     def test_an_unclosed_fence_is_an_error(self):
         with self.assertRaises(ValueError):
             list(nc.fences("```shiki\nfn main() {}\n"))
@@ -395,8 +399,9 @@ shiki run
         found = nc.examples()
         self.assertEqual(len({e.id for e in found}), len(found))
         text = sum(
-            len(list(nc.fences(p.read_text(encoding="utf-8"))))
+            "stage2" not in opener.split()
             for folder in nc.PAGES for p in (nc.DOCS / folder).iterdir() if p.suffix in (".md", ".mdx")
+            for _, opener, _ in nc.fences(p.read_text(encoding="utf-8"))
         )
         self.assertEqual(len(found), text + len(list((nc.ROOT / "tests/conformance").glob("*.shiki"))))
 

@@ -280,4 +280,37 @@ A program with no tasks or synchronization types does not link the executor arch
 
 A message sent through a channel moves when its type is `affine`. Using the value after `Channel.send` is a compile-time error (`SHK-T013`).
 
-The compiler rejects these forms with `SHK-B001`: a `defer` or `errdefer` body that awaits, and a `defer` or `errdefer` that is still registered at a `yield` of a `generator fn` (the interpreter runs it when an unfinished iterator is dropped, a native frame does not). It also rejects async methods called through `dyn`, async functions with `local` parameters, and generators that return `Stream` or `AsyncStream`. [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md) describes the frames, and [ADR 0352](https://github.com/ks250206/shiki-lang/blob/main/specification/0352-native-task-executor.md) describes the executor and the ownership rules.
+On Native AOT and WASI 0.2, you can call `await h.handle(req)` through a trait object such as `dyn Handler + Send + Sync`. If the method suspends, it resumes with the selected implementation’s frame ([ADR 0411](https://github.com/ks250206/shiki-lang/blob/main/specification/0411-dyn-trait-async-methods-core.md)).
+
+The compiler reports `SHK-B001` if a `defer` or `errdefer` body can suspend or if a cleanup remains registered at a `yield` in a `generator fn`. When an unfinished iterator is dropped, only the interpreter runs that cleanup. The compiler also rejects async functions with `local` parameters and generators that return `Stream` or `AsyncStream`. [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md) describes the frames, and [ADR 0352](https://github.com/ks250206/shiki-lang/blob/main/specification/0352-native-task-executor.md) describes the executor and the ownership rules.
+
+<span id="型付き-json-ハンドラーを登録する"></span>
+
+## Registering typed JSON handlers
+
+With Stage 2, a router can accept an async function directly. In this
+[complete example](https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-cli/tests/typed_handlers/router.shiki),
+`App` defines the registration methods and stores the routes in one array.
+
+```text
+let app = app.post_json[Input]("/users", create_user)
+let app = app.put_json[Update]("/users", update_user)
+let app = app.patch_json[Patch]("/users", patch_user)
+```
+
+The first call requires `create_user` to accept `Input`. The shared adapter
+calls `ctx.json_body[Input]()` and passes the decoded value to the callback
+only on success. A method with `[T: Codec]` can use JSON, TOML and YAML.
+A type such as `Map[Int, Int]` fails the bound at the call site.
+
+A field can store `async fn(Input) -> String effects { Async }`. Call it
+with `await route.handle(input)`. A closure must capture Send values, and
+its effects must match the field. A struct with an async function field
+does not qualify as Send or Sync, even when the closure captures nothing.
+You cannot send it through a Channel or convert it to `dyn Handler + Send`.
+
+Codec-bound methods run on the Core VM and Native AOT. Use Native AOT
+when a stored callback suspends on an operation such as `Task.sleep`.
+The Core VM rejects that operation in `shiki run`. The adapter in this
+example keeps suspension inside the callback so its dynamic method needs
+no suspension frame.

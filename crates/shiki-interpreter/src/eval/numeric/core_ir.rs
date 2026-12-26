@@ -65,6 +65,8 @@ use std::sync::Arc;
 /// A whole verified Core program as Phase 0 VM code.
 pub(crate) struct CoreVm {
     functions: Vec<CoreFn>,
+    // Structural value.cmp follows the declaration, not the storage order.
+    shapes: Vec<Shape>,
     operation_names: Vec<String>,
     /// Interned `make_dyn` method tables: Core function indices per slot.
     vtables: Vec<Vec<usize>>,
@@ -437,12 +439,13 @@ impl CoreVm {
     /// global state, nothing executed.
     pub(crate) fn compile(verified: &Verified<'_>, bce: bool) -> Result<Self, Unsupported> {
         let p = verified.program();
-        // The VM has the operations of one provider (ADR 0385). A call names
-        // its domain at run time, so refuse the others before anything runs.
-        if let Some(span) = p.provider_call()
-            && p.provider_domains() != std::collections::BTreeSet::from(["unicode"])
-        {
-            return Err(unsupported(span, "provider call"));
+        // Only the pure domains implemented by standard::provider_packet
+        // are available. Reject unknown or mixed unsupported calls up front.
+        if let Some(span) = p.provider_call() {
+            let domains = p.provider_domains();
+            if domains.is_empty() || domains.iter().any(|d| !matches!(*d, "unicode" | "formats")) {
+                return Err(unsupported(span, "provider call"));
+            }
         }
         let mut vtables = Vec::new();
         let mut tables = Tables::default();
@@ -453,6 +456,7 @@ impl CoreVm {
             .map(|f| compile_fn(p, f, bce, &mut vtables, &mut tables, &mut layouts))
             .collect::<Result<_, _>>()?;
         Ok(Self {
+            shapes: p.adts.iter().map(|adt| adt.shape.clone()).collect(),
             functions,
             operation_names: p.operations.iter().map(|o| o.item.name.clone()).collect(),
             vtables,
@@ -671,6 +675,7 @@ impl CoreVm {
                             *op,
                             &values,
                             ty,
+                            &self.shapes,
                             codec.as_deref(),
                             *span,
                             |key, point| {
@@ -1080,7 +1085,12 @@ fn compile_fn(
                         op: *op,
                         args: args.iter().map(|v| slot(ty(*v), *v)).collect(),
                         dst: slot(rty, i.result.id),
-                        ty: rty.clone(),
+                        ty: if *op == Intrinsic::ValueCmp {
+                            ty(args[0])
+                        } else {
+                            rty
+                        }
+                        .clone(),
                         codec,
                         span: at,
                     });

@@ -33,11 +33,12 @@ mod playground;
 #[cfg(not(target_family = "wasm"))]
 mod plot_export;
 #[cfg(not(target_family = "wasm"))]
+mod policy_cli;
+#[cfg(not(target_family = "wasm"))]
 mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
 mod rewrite;
-#[cfg(not(target_family = "wasm"))]
 mod stage2_detect;
 #[cfg(not(target_family = "wasm"))]
 use shiki_compiler::stage2_query;
@@ -125,7 +126,7 @@ impl Project {
             message: message.to_owned(),
             mandatory: false,
         };
-        if !matches!(cmd, "check" | "test" | "bench" | "prove") {
+        if !matches!(cmd, "check" | "test" | "bench" | "prove" | "policy") {
             return Err(error(dir, "directory has no shiki.toml; pass a file"));
         }
         let mut source = String::new();
@@ -398,8 +399,10 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--no-dbg] [--policy FILE] [--
        shiki compat [--against FILE] [--format json]
        shiki cache info [--format json]
        shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]
+       shiki policy explain [file.shiki|directory] [--json|--format json]
+       shiki policy check [file.shiki|directory] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]
        Cache option for check/run/test/build/bench/lsp: --no-cache
-       Project options for check/run/test/build/prove/profile/sbom: --locked --offline --registry DIR
+       Project options for check/run/test/build/prove/profile/sbom/policy: --locked --offline --registry DIR
        Workspace options for fmt/check/lint/test/doc/build: --workspace -p|--package NAME
        shiki fmt [--check|--stdout] [file.shiki|directory|-]
        shiki kernel FILE [--emit-certificate | --certificate JSON]
@@ -594,6 +597,12 @@ fn reject_unsupported_workspace_flags(argv: &[String]) -> Option<ExitCode> {
             if cmd == "cache" {
                 return Some(cache::usage_error(msg, cache::wants_json(before_sep)));
             }
+            if cmd == "policy" {
+                return Some(policy_cli::usage_error(
+                    msg,
+                    policy_cli::wants_json(before_sep),
+                ));
+            }
             return Some(usage_error_maybe_json(msg, json));
         }
         if shiki_compiler::incremental::takes_value(arg) && !arg.contains('=') {
@@ -662,6 +671,10 @@ fn command() -> ExitCode {
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "cache") {
         return cache::command(&args.skip(1).collect::<Vec<_>>());
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if args.peek().is_some_and(|arg| arg == "policy") {
+        return policy_cli::command(&args.skip(1).collect::<Vec<_>>());
     }
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "wit-bindings") {
@@ -2249,6 +2262,10 @@ fn guard_watch_project(cmd: &str, project: &Project, json: bool) -> Option<ExitC
         else {
             break;
         };
+        if module == "std.oneshot" {
+            modules.insert((id, module), 0);
+            continue;
+        }
         let path = project.module_file(id, &module);
         let content = project.read_module(id, &module, || fs::read_to_string(&path));
         let Ok(content) = content else { break };
@@ -2577,6 +2594,7 @@ const COMMANDS: &[&str] = &[
     "abi",
     "compat",
     "cache",
+    "policy",
     "fmt",
     "kernel",
     "model",
@@ -2981,6 +2999,160 @@ impl LoadReport {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn uses_octets_stage2(source: &str) -> bool {
+    if !source.contains("Bytes") && !source.contains("ByteBuf") {
+        return false;
+    }
+    shiki_syntax::lex_recovering(source).0.into_iter().any(|t| {
+        t.kind == shiki_syntax::Kind::Ident && matches!(t.text(source), "Bytes" | "ByteBuf")
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn uses_events_stage2(source: &str) -> bool {
+    if !source.contains("Broadcast") {
+        return false;
+    }
+    let mut prev = "";
+    let mut found = false;
+    for t in shiki_syntax::lex_recovering(source).0 {
+        if matches!(
+            t.kind,
+            shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
+        ) {
+            continue;
+        }
+        let word = t.text(source);
+        if t.kind == shiki_syntax::Kind::Ident
+            && matches!(word, "Broadcast" | "BroadcastReceiver" | "BroadcastRecv")
+        {
+            if matches!(prev, "struct" | "enum" | "type") {
+                return false;
+            }
+            found = true;
+        }
+        prev = word;
+    }
+    found
+}
+
+#[cfg(not(target_family = "wasm"))]
+const STAGE2_SYNC_EVENTS_SOURCE: &str =
+    "module std.sync_events\n\npub enum BroadcastRecv[T] { Item(T), Lagged(Int), Closed }\n";
+
+#[cfg(not(target_family = "wasm"))]
+fn gather_analysis_modules(
+    project: &Project,
+    entry_path: &str,
+    entry_source: String,
+) -> Vec<stage2_query::AnalysisModuleInput> {
+    let entry_key = if project.source.is_some() && entry_path.starts_with("std.") {
+        entry_path.to_owned()
+    } else {
+        "@".to_owned()
+    };
+    let mut inputs = vec![(entry_key.clone(), entry_path.to_owned(), entry_source)];
+    let mut modules = BTreeMap::new();
+    if entry_key != "@" {
+        modules.insert((0usize, entry_key), 0usize);
+    }
+    let mut pending: Vec<_> = project
+        .extra
+        .iter()
+        .rev()
+        .map(|name| (0, name.clone()))
+        .collect();
+    let mut scan_idx = 0usize;
+    let mut packages = vec![0usize];
+    loop {
+        while scan_idx < inputs.len() {
+            let pkg = packages[scan_idx];
+            let cur_key = inputs[scan_idx].0.split('\0').next().unwrap_or("");
+            // Push hidden prelude modules first on the LIFO stack so written
+            // imports load before hidden modules (matching `resolve.order` and
+            // `compiler/cli.shiki`).
+            if cur_key != "std.sync_events" && uses_events_stage2(&inputs[scan_idx].2) {
+                pending.push((0, "std.sync_events".to_owned()));
+            }
+            if cur_key != "std.octets" && uses_octets_stage2(&inputs[scan_idx].2) {
+                pending.push((0, "std.octets".to_owned()));
+            }
+            if let Ok(imports) = crate::imports::parse_imports(&inputs[scan_idx].2) {
+                pending.extend(imports.into_iter().rev().map(|i| (pkg, i.path)));
+            }
+            scan_idx += 1;
+        }
+        let Some((id, name, module)) =
+            std::iter::from_fn(|| pending.pop()).find_map(|(from, name)| {
+                if name == "std.sync_events" || name == "std.octets" {
+                    return (!modules.contains_key(&(0, name.clone()))).then_some((
+                        0,
+                        name.clone(),
+                        name,
+                    ));
+                }
+                let (id, module) = project.resolve(from, &name);
+                if project
+                    .generated(id, &module)
+                    .is_some_and(|generated| !generated.contains_key(&module))
+                {
+                    return None;
+                }
+                (!modules.contains_key(&(id, module.clone()))).then_some((id, name, module))
+            })
+        else {
+            break;
+        };
+        if module == "std.oneshot" {
+            modules.insert((id, module), 0);
+            continue;
+        }
+        let (path_display, content) = if module == "std.sync_events" {
+            (
+                "<std.sync_events>".to_owned(),
+                Ok(STAGE2_SYNC_EVENTS_SOURCE.to_owned()),
+            )
+        } else {
+            let path = project.module_file(id, &module);
+            let display = if module.starts_with("std.") && !path.is_file() {
+                format!("<{module}>")
+            } else {
+                path.display().to_string()
+            };
+            let content = if module.starts_with("std.") && !path.is_file() {
+                if let Some(patched) = shiki_compiler::compiler_host::provider_source(&module) {
+                    Ok(patched.to_owned())
+                } else if let Some(base) = shiki_interpreter::standard_module(&module) {
+                    let mut text = base.to_owned();
+                    if let Some(ext) = shiki_interpreter::standard_extension(&module) {
+                        text.push_str(ext);
+                    }
+                    Ok(text)
+                } else {
+                    project.read_module(id, &module, || fs::read_to_string(&path))
+                }
+            } else {
+                project.read_module(id, &module, || fs::read_to_string(&path))
+            };
+            (display, content)
+        };
+        let Ok(content) = content else { continue };
+        let key = if id == 0 || name.starts_with("std.") {
+            name
+        } else {
+            format!("{name}\0{module}#{id}")
+        };
+        modules.insert((id, module), inputs.len());
+        inputs.push((key, path_display, content));
+        packages.push(id);
+    }
+    inputs
+        .into_iter()
+        .map(|(key, path, source)| stage2_query::AnalysisModuleInput { key, path, source })
+        .collect()
+}
+
 fn load_source(
     project: &Project,
     sources: &mut Vec<(String, String)>,
@@ -3073,7 +3245,9 @@ fn load_snapshot(
     // for the frozen parser only, using the same lexer as Stage 2.
     #[cfg(not(target_family = "wasm"))]
     if frontend::primary() == "stage0" {
-        for (file, (_, text)) in inputs.iter().enumerate() {
+        let mut projected_inputs: Vec<(String, String)> = Vec::with_capacity(inputs.len());
+        let mut any_projected = false;
+        for (file, (key, text)) in inputs.iter().enumerate() {
             if stage2_detect::has_f_string(text)
                 && shiki_syntax::parse_syntax(text).is_err()
                 && let Some(cmd) = backend::source_emitter("emit-library-source")?
@@ -3093,9 +3267,32 @@ fn load_snapshot(
                 if let Some(reason) = stage2_detect::stage_a_requires_stage2_source(plain) {
                     return Err(frontend::needs_distributed_cli(reason));
                 }
+                projected_inputs.push((key.clone(), plain.to_owned()));
+                any_projected = true;
                 shiki_compiler::compiler_host::register_source(text.clone(), translated);
+            } else {
+                projected_inputs.push((key.clone(), text.clone()));
             }
         }
+        if any_projected
+            && let Some(reason) = stage2_detect::stage0_only_reason_for_sources(
+                &projected_inputs,
+                frontend::guidance(),
+            )
+        {
+            return Err(frontend::needs_distributed_cli(reason));
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    if let Some(reason) = inputs
+        .iter()
+        .find_map(|(_, s)| stage2_detect::stage0_only_reason(s, stage2_detect::Guidance::Syntax))
+    {
+        return Err(Diagnostic::new(
+            "SHK-B002",
+            Span::default(),
+            stage2_detect::playground_stage2_unsupported_message(reason),
+        ));
     }
     #[cfg(target_family = "wasm")]
     let mut bindings = Vec::<Diagnostic>::new();

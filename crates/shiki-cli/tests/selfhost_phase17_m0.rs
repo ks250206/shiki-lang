@@ -6,8 +6,10 @@
 //! - Routing `requires_stage2` `shiki run` through Core and tests through the native dispatcher
 //! - Fail-closed conflict & routing guarantees (`requires_stage2 && requires_host`,
 //!   `--pipeline legacy`, `--policy`, trace, `--timeout-ms`, host-only `test`
-//!   options before running any test, unmigrated subcommands `lint`/`doc`/
-//!   `debug`/`profile`/`fuzz`/`mcp`/`inspect`/`patch`, Stage 0-only build).
+//!   options before running any test, unmigrated subcommands
+//!   `debug`/`profile`/`fuzz`, Stage 0-only build).
+//!   (`lint`/`doc` migrated in ADR 0407, and `inspect`/`patch`/`mcp` transitioned to Stage 2 `analysis` API in ADR 0408 / #735;
+//!   covered in `tests/selfhost_phase17_subcommands.rs`).
 #![cfg(not(target_family = "wasm"))]
 
 use serde_json::Value;
@@ -564,20 +566,12 @@ fn requires_stage2_unmigrated_subcommands_fail_closed() {
         "import dynlib\nfn main() effects { Console } { println(dynlib.compute(35)) }\n",
     )
     .unwrap();
-    fs::write(
-        dir.path().join("patch.json"),
-        r#"{"schemaVersion":1,"revision":"sha256:0","hole":"x","replacement":"1"}"#,
-    )
-    .unwrap();
-
+    // `inspect`, `patch`, and `mcp` migrated to Stage 2 `analysis` API in ADR 0408 (#735);
+    // remaining unmigrated subcommands (`debug`, `profile`, `fuzz`) stay fail-closed.
     for (cmd_name, args) in [
-        ("lint", &["lint", "main.shiki"][..]),
-        ("doc", &["doc", "main.shiki"][..]),
         ("debug", &["debug", "main.shiki"][..]),
         ("profile", &["profile", "main.shiki"][..]),
         ("fuzz", &["fuzz", "main.shiki"][..]),
-        ("inspect", &["inspect", "main.shiki"][..]),
-        ("patch", &["patch", "main.shiki", "patch.json"][..]),
     ] {
         let out = run_stage2(dir.path(), &stage, args);
         assert!(
@@ -590,6 +584,27 @@ fn requires_stage2_unmigrated_subcommands_fail_closed() {
             "{cmd_name}: expected SHK-B001 Stage 2 unsupported diagnostic, got: {stderr}"
         );
     }
+
+    // #733 (ADR 0407): `shiki lint` and `shiki doc` are migrated to Stage 2 and
+    // succeed cleanly on `requires_stage2` packages (no SHK-B001 rejection).
+    let lint_out = run_stage2(dir.path(), &stage, &["lint", "main.shiki"]);
+    assert!(
+        lint_out.status.success(),
+        "migrated `shiki lint` failed on requires_stage2 package:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lint_out.stdout),
+        String::from_utf8_lossy(&lint_out.stderr)
+    );
+    let doc_out = run_stage2(
+        dir.path(),
+        &stage,
+        &["doc", "--format=json", "dynlib.shiki"],
+    );
+    assert!(
+        doc_out.status.success(),
+        "migrated `shiki doc` failed on requires_stage2 package:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&doc_out.stdout),
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
 
     // `mcp` over JSON-RPC stdio (`shiki_inspect` and `shiki_patch`)
     let mut child = shiki_cmd(dir.path(), stage.as_deref())
@@ -625,12 +640,9 @@ fn requires_stage2_unmigrated_subcommands_fail_closed() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let reply_line = stdout.lines().nth(1).unwrap_or("");
     let reply: Value = serde_json::from_str(reply_line).unwrap();
-    assert_eq!(reply["result"]["isError"], true, "{reply}");
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(
-        text.contains("SHK-B001") && text.contains("Stage 2"),
-        "mcp shiki_inspect should refuse requires_stage2: {text}"
-    );
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert!(reply["result"]["content"].is_array(), "{reply}");
 }
 
 #[test]
@@ -826,7 +838,8 @@ fn generic_trait_bounds_alignment_and_operator_bound_exclusion() {
     assert_eq!(String::from_utf8_lossy(&ok.stdout), "42\n");
 
     // Non-operator generic trait bound `X: Conv[T]` MUST be detected by BOTH
-    // Stage A and Stage B (refused by `--pipeline legacy`, `lint`, and Stage 0-only).
+    // Stage A and Stage B (refused by `--pipeline legacy`, unmigrated `debug`,
+    // and Stage 0-only; migrated `lint` runs cleanly in Stage 2 without SHK-B001).
     fs::write(
         dir.path().join("gen_bound.shiki"),
         "trait Conv[T] { fn conv(self: Self) -> T }\nfn convert[T, X: Conv[T]](x: X) -> T { x.conv() }\nfn main() {}\n",
@@ -834,7 +847,7 @@ fn generic_trait_bounds_alignment_and_operator_bound_exclusion() {
     .unwrap();
     for args in [
         &["run", "--pipeline", "legacy", "gen_bound.shiki"][..],
-        &["lint", "gen_bound.shiki"][..],
+        &["debug", "gen_bound.shiki"][..],
     ] {
         let out = run_stage2(dir.path(), &stage, args);
         assert!(!out.status.success(), "{args:?} must fail on X: Conv[T]");
@@ -844,6 +857,12 @@ fn generic_trait_bounds_alignment_and_operator_bound_exclusion() {
             "{args:?}: expected SHK-B001 generic trait bound, got: {stderr}"
         );
     }
+    let lint_gen = run_stage2(dir.path(), &stage, &["lint", "gen_bound.shiki"]);
+    let lint_err = String::from_utf8_lossy(&lint_gen.stderr);
+    assert!(
+        !lint_err.contains("SHK-B001") && lint_err.contains("SHK-W006"),
+        "migrated `shiki lint` should analyze X: Conv[T] in Stage 2 without SHK-B001, got: {lint_err}"
+    );
     let s0 = run_stage0(dir.path(), &["check", "gen_bound.shiki"]);
     assert!(!s0.status.success());
     let stderr = String::from_utf8_lossy(&s0.stderr);
@@ -1004,11 +1023,12 @@ fn sibling_tests_dir_and_transitive_path_deps_trigger_requires_stage2() {
         String::from_utf8_lossy(&legacy_dep.stderr)
     );
 
+    // #733 (ADR 0407): `shiki lint` succeeds on transitive Stage 2 path deps.
     let lint_dep = run_stage2(&root, &stage, &["lint", "."]);
-    assert!(!lint_dep.status.success());
     assert!(
-        String::from_utf8_lossy(&lint_dep.stderr).contains("SHK-B001"),
-        "{}",
+        lint_dep.status.success(),
+        "expected Stage 2 `shiki lint` to succeed on transitive path dep:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lint_dep.stdout),
         String::from_utf8_lossy(&lint_dep.stderr)
     );
 
@@ -1337,26 +1357,46 @@ fn assist_json_guard_and_post_patch_recheck_and_comptime_derive() {
     )
     .unwrap();
 
-    // 1. `inspect --format=json` emits structured JSON error on `requires_stage2`.
+    // 1. `inspect --format=json` is migrated to Stage 2 `analysis` API (ADR 0408 / #735):
+    //    valid `requires_stage2` packages succeed, while type errors emit structured JSON.
     let insp = run_stage2(
         dir.path(),
         &stage,
         &["inspect", "--format=json", "dyn_main.shiki"],
     );
-    assert!(!insp.status.success());
-    let j = parse_first_json(&String::from_utf8_lossy(&insp.stderr));
+    assert!(
+        insp.status.success(),
+        "Stage 2 inspect should succeed on valid requires_stage2 package: {}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(ok_json["schemaVersion"], 2, "{ok_json}");
+    assert_eq!(ok_json["holes"].as_array().unwrap().len(), 0, "{ok_json}");
+
+    fs::write(
+        dir.path().join("dyn_bad.shiki"),
+        "import dynlib\nfn bad() -> Bool { dynlib.compute(1) }\n",
+    )
+    .unwrap();
+    let bad_insp = run_stage2(
+        dir.path(),
+        &stage,
+        &["inspect", "--format=json", "dyn_bad.shiki"],
+    );
+    assert!(!bad_insp.status.success());
+    let j = parse_first_json(&String::from_utf8_lossy(&bad_insp.stderr));
     assert_eq!(j["schemaVersion"], 1, "{j}");
     assert_eq!(j["severity"], "error", "{j}");
-    assert_eq!(j["code"], "SHK-B001", "{j}");
+    assert_eq!(j["code"], "SHK-T001", "{j}");
 
-    // 2. `patch` on an initially ordinary file that introduces `const N` in body
-    // MUST be rejected by post-patch `guard_unmigrated_sources`!
+    // 2. `patch` on a Stage 0-only build introducing `const N` in body still fails
+    //    closed with `SHK-B002`, while Stage 2 validates patches via `analysis` API.
     fs::write(
         dir.path().join("hole_const.shiki"),
         "fn len[const N: Nat](v: Vector[Int, N]) -> Int { ?body }\nfn main() {}\n",
     )
     .unwrap();
-    let inspected = run_stage2(dir.path(), &stage, &["inspect", "hole_const.shiki"]);
+    let inspected = run_stage0(dir.path(), &["inspect", "hole_const.shiki"]);
     assert!(
         inspected.status.success(),
         "initial inspect of ordinary hole file should succeed: {}",
@@ -1372,20 +1412,31 @@ fn assist_json_guard_and_post_patch_recheck_and_comptime_derive() {
         "replacement": "N"
     });
     fs::write(dir.path().join("patch_const.json"), patch_const.to_string()).unwrap();
+    let patched_s0 = run_stage0(
+        dir.path(),
+        &["patch", "hole_const.shiki", "patch_const.json"],
+    );
+    assert!(
+        !patched_s0.status.success(),
+        "Stage 0 patch introducing const N value expression must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&patched_s0.stderr);
+    assert!(
+        stderr.contains("SHK-B002") && stderr.contains("const generic value expression"),
+        "expected SHK-B002 from Stage 0 post-patch recheck, got: {stderr}"
+    );
+
     let patched = run_stage2(
         dir.path(),
         &stage,
         &["patch", "hole_const.shiki", "patch_const.json"],
     );
     assert!(
-        !patched.status.success(),
-        "patch introducing const N value expression must fail closed"
+        patched.status.success(),
+        "Stage 2 patch recheck failed: {}",
+        String::from_utf8_lossy(&patched.stderr)
     );
-    let stderr = String::from_utf8_lossy(&patched.stderr);
-    assert!(
-        stderr.contains("SHK-B001") && stderr.contains("const generic value expression"),
-        "expected SHK-B001 from post-patch recheck, got: {stderr}"
-    );
+    assert!(String::from_utf8_lossy(&patched.stdout).contains("{ (N) }"));
 
     // 3. `comptime` and `@derive`-generated declarations triggering `requires_stage2`.
     fs::write(
@@ -1561,4 +1612,39 @@ fn ordinary_run_and_build_ignore_sibling_tests_stage2_and_keep_src_tests_module(
         "Stage 0-only `shiki check .` must detect sibling tests/ Stage 2: {}",
         String::from_utf8_lossy(&s0_check.stderr)
     );
+}
+
+#[test]
+fn wave4_stage_a_and_b_agree_on_routing() {
+    use shiki_compiler::{stage2_detect, stage2_query};
+    let Some(stage) = stage2_bin() else { return };
+    let cases = [
+        "trait Tag {}\nderive Tag for T {}",
+        "fn f[const N: Nat](a: Vector[Int, N + 1]) {}",
+        "fn f[const N: Nat](a: Vector[Int, N]) where N >= 1 {}",
+        "affine struct Handle { id: Int, invariant id > 0 }",
+        "affine struct Handle { id: Int }\nfn read(local h: Handle) -> Int { h.id }",
+        "linear struct Token { id: Int }",
+        "affine newtype Nonce = Int",
+        "linear newtype Token[T] = T",
+        "fn f() -> Int { Oneshot(1).take() }",
+        "fn f() -> Int { MustConsume(1).take() }",
+        "fn f(local once cb: fn() -> Int) -> Int { cb() }",
+        "dimension Currency",
+        "unit km = 1000 * Meter",
+        "fn f(x: Quantity[F32, Meter]) {}",
+        "struct S {}\nimpl S { fn save[T: Codec](self: Self, x: T) {} }",
+        "struct Route { handle: async fn(Int) -> String effects { Async } }",
+    ];
+    for source in cases {
+        let files = [("@".to_owned(), format!("{source}\nfn main() {{}}\n"))];
+        let a = stage2_detect::stage_a_requires_stage2_source(&files[0].1);
+        let b = match &stage {
+            Some(bin) => stage2_query::query_requires_stage2_with_binary(bin, &files),
+            None => stage2_query::query_requires_stage2(&files),
+        }
+        .unwrap_or_else(|e| panic!("{source}: {e:?}"));
+        assert!(a.is_some(), "Stage A missed {source}");
+        assert_eq!(a, b.as_deref(), "{source}");
+    }
 }

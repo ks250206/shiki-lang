@@ -34,8 +34,9 @@ Stage 0 の凍結ファイルは変更しない。
 | 構成 | 使う経路 | 内容 |
 | --- | --- | --- |
 | `features.native()` | `--target native --pipeline core` | `closing` と `console_handlers` を除く全部 |
-| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `coroutines`、`closing`、`tasks`（#638）、`cells`（#640）、`effect_rows` と `console_handlers`（#639）、`codecs`（[ADR 0371](0371-wasm-static-codecs.md)） |
-| `features.none()` | JS、`component`、ブラウザ、コンパイラ自身（`compiler-bootstrap`） | なし |
+| `features.wasm()` | `wasm-gc`、`wasm`（wasip1）、`wasip2` | `coroutines`、`closing`、`tasks`（#638）、`cells`（#640）、`effect_rows` と `console_handlers`（#639）、`members`（#786）、`codecs`（[ADR 0371](0371-wasm-static-codecs.md)） |
+| `features.js()` | `--target js --pipeline core` | `effect_rows`（#734）、`members`（#786） |
+| `features.none()` | `component`、ブラウザ、コンパイラ自身（`compiler-bootstrap`） | なし |
 | `features.portable(language)` | 上の `wasm()` と検証用の段 | `Language` だけ。`Native` と `Host` は常に偽 |
 
 後続の Issue は `features.wasm()` で自分のフィールドを真にする。`portable` は `Language` しか
@@ -61,7 +62,7 @@ Core には参照カウント、`Header`、`Slot`、`Descriptor` がない。Nat
 | `console_handlers` | `Console.capture` と `Console.handle` を抽象操作 `$console.capture`・`$console.handle` へ変換（[ADR 0280](0280-effect-handler-suspension-cleanup-and-stack-switching.md)）。Native の後段は未対応で、選ばない | #639 で追加（旧参照なし） | #639 |
 | `cells` | `Cell` と `$cell.get`・`$cell.set`・`$cell.take` | `lower.invoke` 2801、`raw_expr` 5729、操作の登録（下記） | [#640](https://github.com/ks250206/shiki-lang/issues/640) |
 | `operators` | 宣言した型の演算子、配列の要素ごとの演算、`**`、`Ord` による順序 | `lower.array_binary` 271、`mixed_binary` 503、`binary_expr` 523、`scalar_binary` 618・623、`typed_binary` 858、`updated` 880、`raw_expr` 5585 | #643 |
-| `members` | 関連関数、trait 名で修飾した呼び出し、型引数を持つ関数値、`a?.b` | `lower.trait_receiver` 1988、`optional_access` 5118、`generic_function` 5205、`explicit_method` 5240、`raw_expr` 5440・5754・5799 | #643 |
+| `members` | 関連関数、trait 名で修飾した呼び出し、型引数を持つ関数値、`a?.b` | `lower.trait_receiver` 1988、`optional_access` 5118、`generic_function` 5205、`explicit_method` 5240、`raw_expr` 5440・5754・5799 | #643（#786 で `wasm()`・`js()` を有効化） |
 | `conversions` | `parse`、`from`、`try_from`、`into` | `lower.invoke` 2856・2932、`raw_expr` 5548 | #643 |
 | `formatting` | `Display` とすべての書式指定 | `lower.displayed` 2644、`formatted` 2695・2701・2714 | #643 |
 | `collections` | 要素の型で選ぶプレリュードのメソッド、範囲の値、`in` | `lower.stepped` 1540、`basic_method` 2296、`invoke` 2965、`raw_expr` 5457・5576 | #643 |

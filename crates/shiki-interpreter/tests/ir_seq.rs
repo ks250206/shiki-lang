@@ -507,6 +507,74 @@ fn the_verifier_rejects_core_that_lets_a_local_view_escape() {
     verify(&p).unwrap();
 }
 
+/// Calling a `local` closure does not let it escape, but what it returns can
+/// still be borrowed (ADR 0405).
+#[test]
+fn a_local_closure_may_be_called_but_not_returned_through_its_result() {
+    let program = |result: IrTy, param: IrTy| {
+        let span = Span {
+            file: 0,
+            start: 0,
+            end: 1,
+        };
+        let named = |name: &str| Named {
+            name: name.into(),
+            span,
+        };
+        let function = IrTy::Function(
+            vec![param.clone()],
+            Box::new(result.clone()),
+            Effects::default(),
+        );
+        let params = [("f", function.clone()), ("xs", param.clone())];
+        let mut f = core::Function::new(Signature {
+            module: ModuleId(0),
+            item: named("f"),
+            params: params
+                .iter()
+                .map(|(name, ty)| Param {
+                    item: named(name),
+                    ty: ty.clone(),
+                    local: true,
+                })
+                .collect(),
+            result: result.clone(),
+            effects: Effects::default(),
+        });
+        let entry = f.block(span, [(span, function), (span, param)]);
+        let (callee, xs) = (f.param(entry, 0), f.param(entry, 1));
+        let r = f.emit(
+            entry,
+            span,
+            result,
+            Op::Call {
+                target: core::Callee::Closure(callee),
+                args: vec![xs],
+                effects: Effects::default(),
+            },
+        );
+        f.finish(entry, span, Exit::Return(r));
+        Program {
+            source_file_count: 1,
+            modules: vec![named("main")],
+            traits: vec![],
+            operations: vec![],
+            adts: vec![],
+            functions: vec![f],
+            groups: vec![],
+        }
+    };
+    let slice = IrTy::Slice(Box::new(IrTy::Int));
+    // f(n): Int
+    verify(&program(IrTy::Int, IrTy::Int)).unwrap();
+    // f(n) returns a capture that may be a view.
+    let returned = escapes(&program(slice.clone(), IrTy::Int));
+    assert_eq!(returned.len(), 1, "{returned:?}");
+    // f(xs) gives a borrowed view to code that is not checked here.
+    let passed = escapes(&program(IrTy::Int, slice));
+    assert_eq!(passed, vec![(Some(0), ValueId(1))]);
+}
+
 #[test]
 fn new_sequence_ops_are_type_checked_by_the_verifier() {
     let p = local_fn(IrTy::Int, |f, b, xs, span| {
@@ -610,6 +678,7 @@ fn record(name: &str, fields: Vec<(&str, IrTy)>) -> Adt {
                 })
                 .collect(),
         ),
+        affine: false,
     }
 }
 
@@ -644,6 +713,74 @@ fn borrow_summaries_are_linear_on_a_dag_of_records() {
     assert_eq!(escapes(&p), vec![(Some(0), ValueId(0))]);
     let elapsed = start.elapsed();
     assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+}
+
+#[test]
+fn verifier_rejects_local_affine_return_and_nonlocal_forward_across_json_roundtrip() {
+    let span = hand_span();
+    let session_adt = Adt {
+        module: ModuleId(0),
+        item: hand_named("Session"),
+        params: vec![],
+        shape: Shape::Record(vec![Field {
+            item: hand_named("id"),
+            ty: IrTy::Int,
+        }]),
+        affine: true,
+    };
+    let session_ty = IrTy::Adt(AdtId(0), vec![]);
+
+    // 1. Direct return of a local affine record must fail Rust verifier even after JSON round-trip.
+    let mut leak = core::Function::new(hand_sig(
+        "leak",
+        &[("h", session_ty.clone(), true)],
+        session_ty.clone(),
+    ));
+    let b = leak.block(span, [(span, session_ty.clone())]);
+    leak.finish(b, span, Exit::Return(leak.param(b, 0)));
+    let prog = hand_program(vec![session_adt.clone()], vec![leak]);
+    assert_eq!(escapes(&prog), vec![(Some(0), ValueId(0))]);
+    let json = serde_json::to_string(&prog).unwrap();
+    assert!(json.contains("\"affine\":true"), "{json}");
+    let roundtripped: Program<core::Function> = serde_json::from_str(&json).unwrap();
+    assert!(roundtripped.adts[0].affine);
+    assert_eq!(escapes(&roundtripped), vec![(Some(0), ValueId(0))]);
+
+    // 2. Forwarding a local affine record to an owning (non-local) parameter must fail Rust verifier.
+    let mut take = core::Function::new(hand_sig(
+        "take",
+        &[("h", session_ty.clone(), false)],
+        IrTy::Int,
+    ));
+    let tb = take.block(span, [(span, session_ty.clone())]);
+    let tid = take.emit(
+        tb,
+        span,
+        IrTy::Int,
+        Op::Field(take.param(tb, 0), FieldId(0)),
+    );
+    take.finish(tb, span, Exit::Return(tid));
+
+    let mut bad = core::Function::new(hand_sig(
+        "bad",
+        &[("h", session_ty.clone(), true)],
+        IrTy::Int,
+    ));
+    let bb = bad.block(span, [(span, session_ty)]);
+    let bh = bad.param(bb, 0);
+    let res = bad.emit(
+        bb,
+        span,
+        IrTy::Int,
+        Op::Call {
+            target: core::Callee::Direct(FnId(0)),
+            args: vec![bh],
+            effects: Effects::default(),
+        },
+    );
+    bad.finish(bb, span, Exit::Return(res));
+    let fwd_prog = hand_program(vec![session_adt], vec![take, bad]);
+    assert_eq!(escapes(&fwd_prog), vec![(Some(0), ValueId(0))]);
 }
 
 /// `f(local xs: Slice[Int]) -> result` whose body builds an aggregate of
@@ -694,6 +831,7 @@ fn the_verifier_rejects_a_local_view_escaping_inside_aggregates_and_closures() {
             ),
             (hand_named("None"), vec![]),
         ]),
+        affine: false,
     };
     let held = IrTy::Adt(AdtId(0), vec![]);
     let p = local_aggregate(

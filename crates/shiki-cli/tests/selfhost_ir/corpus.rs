@@ -79,6 +79,7 @@ fn program(rest: Vec<core::Function>) -> Program<core::Function> {
                 .map(|(n, fs)| (named(n, at(0, 1)), fs))
                 .collect(),
         ),
+        affine: false,
     };
     let mut functions = vec![id()];
     functions.extend(rest);
@@ -109,6 +110,7 @@ fn program(rest: Vec<core::Function>) -> Program<core::Function> {
                 item: named("Point", at(0, 1)),
                 params: vec![],
                 shape: Shape::Record(vec![field("x", Int), field("y", Bool)]),
+                affine: false,
             },
         ],
         functions,
@@ -492,6 +494,7 @@ fn record(name: &str, fields: Vec<Field>) -> Adt {
         item: named(name, at(0, 1)),
         params: vec![],
         shape: Shape::Record(fields),
+        affine: false,
     }
 }
 
@@ -541,6 +544,7 @@ fn escaping_aggregates() -> Program<core::Function> {
             (named("Some", at(0, 1)), vec![field("0", slice.clone())]),
             (named("None", at(0, 1)), vec![]),
         ]),
+        affine: false,
     });
     let first = p.functions.len();
     let lambda = FnId(first + 3);
@@ -1651,6 +1655,7 @@ pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
         item: named("Unit", at(0, 1)),
         params: vec![],
         shape: Shape::Record(vec![]),
+        affine: false,
     });
     add("empty_array_record_and_payloadless_variants", p);
     add(

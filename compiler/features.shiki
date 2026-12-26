@@ -105,12 +105,13 @@ pub fn none() -> Features { portable(language(false)) }
 
 // wasm-gc, wasip1 and wasip2. The follow-up issues above turn fields on here.
 pub fn wasm() -> Features {
-  portable(Language { coroutines: true, closing: true, tasks: true, cells: true, effect_rows: true, console_handlers: true, codecs: true, ..language(false) })
+  portable(Language { coroutines: true, closing: true, tasks: true, cells: true, effect_rows: true, console_handlers: true, members: true, codecs: true, ..language(false) })
 }
 
-// Synchronous JS Core: user effect handlers and effect-polymorphic callbacks.
+// Synchronous JS Core: user effect handlers, effect-polymorphic callbacks,
+// and trait/generic member calls.
 pub fn js() -> Features {
-  portable(Language { effect_rows: true, ..language(false) })
+  portable(Language { effect_rows: true, members: true, ..language(false) })
 }
 
 // The fields of `Language` by name, for the stages `lower` and `emit-wasmgc`

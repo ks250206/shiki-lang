@@ -362,7 +362,7 @@ wasmtime run -W gc=y,function-references=y,exceptions=y hello.wasm
 
 配列や文字列の一部を読むだけなら、`substring` や `slice` で複写する代わりに、元の記憶域を共有するビュー `Slice[T]`・`StrView` を使えます。`local` を付けた引数や束縛は外へ出ないことを型検査器が確かめ、ネイティブと WASI では局所変数のビューのメソッドと添字を参照カウントを増減せずに実行します（[ゼロコピーのビューと local](../local-views/)）。ビューが生きている間に元の配列を更新すると、その記憶域は共有されているのでコピーになります。
 
-`--explain` は、更新がコピーになる箇所と理由を `SHK-B005` の注記で示します。
+`--explain` は、更新がコピーになる箇所と理由を `SHK-B005` の注記で示します。篩型の検査を省いた箇所は [`SHK-B008`](../checked-records/#実行時の検査が省かれる場所を確かめる) で示します。
 
 ```shiki
 fn main() effects { Console } {

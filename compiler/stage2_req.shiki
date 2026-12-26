@@ -92,6 +92,20 @@ fn trait_reason(words: Array[String], kinds: Array[lexer.Kind], at: Int) -> Stri
     params = found
     j = close + 1
   }
+  if !own {
+    for part in params {
+      if part.len() > 2 && words[part[1]] == ":" && part.iter().any(fn(k: Int) { words[k] == "[" }) {
+        return "generic impl bound"
+      }
+    }
+    for part in params {
+      for k in part {
+        if words[k] == "Codec" && [":", "+"].contains(words[k - 1]) {
+          return "Codec-bound method"
+        }
+      }
+    }
+  }
   if own && bounded(words, params) {
     return "bounded trait type parameter"
   }
@@ -127,7 +141,7 @@ fn trait_reason(words: Array[String], kinds: Array[lexer.Kind], at: Int) -> Stri
     if j < n && words[j] == "[" { j = bracketed(words, j).1 }
     j += 1
   }
-  if j >= n || !own && target < 0 {
+  if j >= n {
     return ""
   }
   let end = bracketed(words, j).1
@@ -135,7 +149,16 @@ fn trait_reason(words: Array[String], kinds: Array[lexer.Kind], at: Int) -> Stri
   for i in j..<end {
     if words[i] == "{" { depth += 1 } else if words[i] == "}" { depth -= 1 }
     if depth == 1 && words[i] == "fn" && i + 2 < end && kinds[i + 1] == lexer.Kind.Ident && words[i + 2] == "[" && bounded(words, bracketed(words, i + 2).0) {
-      return "bounded trait method type parameter"
+      if own || target >= 0 {
+        return "bounded trait method type parameter"
+      }
+      for part in bracketed(words, i + 2).0 {
+        for k in part {
+          if words[k] == "Codec" && [":", "+"].contains(words[k - 1]) {
+            return "Codec-bound method"
+          }
+        }
+      }
     }
   }
   ""
@@ -166,22 +189,79 @@ pub fn generic_object(source: String) -> Bool {
   words.iter().enumerate().any(fn(e: (Int, String)) { e.1 == "dyn" && applied(words, kinds, e.0 + 1).1 })
 }
 
-// Scan non-trivia tokens for lexical/syntactic constructs that require Stage 2
+// NatScan non-trivia tokens for lexical/syntactic constructs that require Stage 2
 // even before full parsing succeeds (e.g. Phase 17 syntax rejected by Stage 0).
 pub fn lexical_reason(source: String) -> String {
   let lexed = lexer.lex(source)
   let mut words: Array[String] = []
   let mut kinds: Array[lexer.Kind] = []
+  let mut starts: Array[Int] = []
+  let mut ends: Array[Int] = []
+  let mut lines: Array[Int] = []
+  let mut end_lines: Array[Int] = []
+  let mut line = 0
   for tok in lexed.tokens {
-    if tok.kind == lexer.Kind.Trivia || tok.kind == lexer.Kind.Newline || tok.kind == lexer.Kind.Eof {
+    if tok.kind == lexer.Kind.Eof {
       continue
     }
-    words = words.push(lexer.text(lexed.source, tok))
+    let text = lexer.text(lexed.source, tok)
+    if tok.kind == lexer.Kind.Newline {
+      line += 1
+      continue
+    }
+    if tok.kind == lexer.Kind.Trivia {
+      for c in text.chars() {
+        if c == '\n' { line += 1 }
+      }
+      continue
+    }
+    let start_line = line
+    for c in text.chars() {
+      if c == '\n' { line += 1 }
+    }
+    words = words.push(text)
     kinds = kinds.push(tok.kind)
+    starts = starts.push(tok.start)
+    ends = ends.push(tok.end)
+    lines = lines.push(start_line)
+    end_lines = end_lines.push(line)
   }
   let n = words.len()
+  let mut brace_depth = 0
+  let mut paren_depth = 0
+  let mut bracket_depth = 0
   for i in 0..<n {
     let w = words[i]
+    if w == "{" { brace_depth += 1 }
+    else if w == "}" && brace_depth > 0 { brace_depth -= 1 }
+    else if w == "(" { paren_depth += 1 }
+    else if w == ")" && paren_depth > 0 { paren_depth -= 1 }
+    else if w == "[" { bracket_depth += 1 }
+    else if w == "]" && bracket_depth > 0 { bracket_depth -= 1 }
+    if w == "derive" && i > 0 && words[i - 1] == "@" && i + 1 < n && words[i + 1] == "(" {
+      let mut j = i + 2
+      while j < n && words[j] != ")" {
+        if words[j] == "." {
+          return "typed derive template"
+        }
+        j += 1
+      }
+    }
+    if w == "derive" && i + 2 < n && kinds[i + 1] == lexer.Kind.Ident && words[i + 2] == "for" {
+      return "typed derive template"
+    }
+    if w == "struct" && i + 2 < n {
+      let open = if words[i + 2] == "[" { bracketed(words, i + 2).1 + 1 } else { i + 2 }
+      if open < n && words[open] == "{" {
+        for field in bracketed(words, open).0 {
+          for k in field {
+            if words[k] == ":" && k + 2 < n && words[k + 1] == "async" && words[k + 2] == "fn" {
+              return "async callback field"
+            }
+          }
+        }
+      }
+    }
     if w == "dyn" && applied(words, kinds, i + 1).1 {
       return GENERIC_OBJECT
     }
@@ -193,6 +273,15 @@ pub fn lexical_reason(source: String) -> String {
     }
     if w == "linear" && i + 1 < n && ["struct", "enum", "type", "newtype", "fn"].contains(words[i + 1]) {
       return "linear type declaration"
+    }
+    if w == "affine" && i + 1 < n && words[i + 1] == "newtype" {
+      return "affine newtype declaration"
+    }
+    if w == "std" && i + 2 < n && words[i + 1] == "." && words[i + 2] == "oneshot" {
+      return "standard one-shot wrapper"
+    }
+    if w == "local" && i + 3 < n && words[i + 1] == "once" && kinds[i + 2] == lexer.Kind.Ident && words[i + 3] == ":" {
+      return "local once callback"
     }
     if w == "effect" && i + 1 < n {
       let next = words.get(i + 2).unwrap_or("")
@@ -219,14 +308,319 @@ pub fn lexical_reason(source: String) -> String {
     if w == "handle" && group_handler(words, kinds, i) {
       return "effect group handler"
     }
-    if w == "dimension" && i + 1 < n && kinds[i + 1] == lexer.Kind.Ident {
-      let prev = if i > 0 { words[i - 1] } else { "" }
-      if prev == "" || prev == "pub" || prev == "}" || prev == ";" {
+    if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && w == "unit" && i + 2 < n && kinds[i + 1] == lexer.Kind.Ident && (words[i + 2] == "=" || words[i + 2] == ":") && lines[i] == lines[i + 1] && lines[i + 1] == lines[i + 2] {
+      let head = if i >= 4 && words[i - 4] == "pub" && words[i - 3] == "(" && words[i - 2] == "pkg" && words[i - 1] == ")" {
+        i - 4
+      } else if i >= 1 && words[i - 1] == "pub" {
+        i - 1
+      } else {
+        i
+      }
+      if head == 0 || lines[head] > end_lines[head - 1] || words[head - 1] == ";" || words[head - 1] == "}" {
+        return "user-defined SI unit"
+      }
+    }
+    if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && w == "dimension" && i + 1 < n && kinds[i + 1] == lexer.Kind.Ident && lines[i] == lines[i + 1] {
+      let head = if i >= 4 && words[i - 4] == "pub" && words[i - 3] == "(" && words[i - 2] == "pkg" && words[i - 1] == ")" {
+        i - 4
+      } else if i >= 1 && words[i - 1] == "pub" {
+        i - 1
+      } else {
+        i
+      }
+      if head == 0 || lines[head] > end_lines[head - 1] || words[head - 1] == ";" || words[head - 1] == "}" {
         return "user-defined unit dimension"
+      }
+    }
+    if w == "affine" && i + 1 < n && words[i + 1] == "struct" {
+      let mut j = i + 2
+      while j < n && words[j] != "{" && words[j] != ";" { j += 1 }
+      if j < n && words[j] == "{" {
+        let mut depth = 0
+        for k in j..<n {
+          if words[k] == "{" { depth += 1 }
+          else if words[k] == "}" {
+            depth -= 1
+            if depth <= 0 { break }
+          } else if words[k] == "invariant" && depth == 1 {
+            return "affine struct with invariant"
+          }
+        }
       }
     }
     if w == "Quantity" && i + 2 < n && words[i + 1] == "[" && ["F32", "F16", "BF16"].contains(words[i + 2]) {
       return "non-F64 Quantity type"
+    }
+  }
+  if resolve.uses_oneshot(source) {
+    return "standard one-shot wrapper"
+  }
+  nat_syntax(NatScan { words, kinds, starts, ends })
+}
+
+// The tokens of a source without trivia and newlines.
+struct NatScan { words: Array[String], kinds: Array[lexer.Kind], starts: Array[Int], ends: Array[Int] }
+
+// The names one source declares, as far as `nat_syntax` needs them.
+struct NatNames {
+  // `const N: Nat` parameters.
+  params: Set[String],
+  // Functions, methods and types with a const parameter, and which of them are
+  // functions or methods.
+  generic: Set[String],
+  functions: Set[String],
+  imported: Set[String],
+  // Module constants.
+  constants: Set[String],
+  // Locals, function parameters and module constants.
+  values: Set[String],
+  fields: Set[String],
+}
+
+// Reserved words after which a `[` opens an array, not type arguments.
+const ARRAY_HEADS: Array[String] = ["assert", "await", "break", "decreases", "else", "ensures", "if", "in", "invariant", "match", "requires", "return", "while"]
+
+// The index after the `]` that closes the `[` at `open`.
+fn after_brackets(words: Array[String], open: Int) -> Int {
+  let mut depth = 0
+  for k in open..<words.len() {
+    if words[k] == "[" {
+      depth += 1
+    } else if words[k] == "]" {
+      depth -= 1
+      if depth == 0 {
+        return k + 1
+      }
+    }
+  }
+  words.len()
+}
+
+fn nat_names(s: NatScan) -> NatNames {
+  let words = s.words
+  let kinds = s.kinds
+  let n = words.len()
+  let mut params: Set[String] = Set.new()
+  let mut generic: Set[String] = Set.new()
+  let mut functions: Set[String] = Set.new()
+  let mut imported: Set[String] = Set.new()
+  let mut constants: Set[String] = Set.new()
+  let mut values: Set[String] = Set.new()
+  let mut fields: Set[String] = Set.new()
+  let mut delimiters: Array[String] = []
+  for i in 0..<n {
+    let w = words[i]
+    let next = if i + 1 < n { words[i + 1] } else { "" }
+    let prev = if i > 0 { words[i - 1] } else { "" }
+    if w == "[" || w == "{" || w == "(" {
+      delimiters = delimiters.push(w)
+    } else if (w == "]" || w == "}" || w == ")") && !delimiters.is_empty() {
+      delimiters = delimiters.take(delimiters.len() - 1)
+    } else if w == "import" {
+      let mut j = i + 1
+      while j < n && (kinds[j] == lexer.Kind.Ident || words[j] == ".") {
+        // Two names in a row are two items: the import has ended.
+        if kinds[j] == lexer.Kind.Ident {
+          if j > i + 1 && words[j - 1] != "." && words[j - 1] != "as" {
+            if words[j] != "as" {
+              break
+            }
+          } else {
+            imported = imported.insert(words[j])
+          }
+        }
+        j += 1
+      }
+      if j < n && words[j] == "{" && words[j - 1] == "." {
+        while j < n && words[j] != "}" {
+          if kinds[j] == lexer.Kind.Ident { imported = imported.insert(words[j]) }
+          j += 1
+        }
+      }
+    }
+    if kinds[i] != lexer.Kind.Ident {
+      continue
+    }
+    // The parameters of a closure need no annotation.
+    if w == "fn" && next == "(" {
+      let mut j = i + 2
+      while j < n && words[j] != ")" {
+        if kinds[j] == lexer.Kind.Ident && (words[j - 1] == "(" || words[j - 1] == ",") { values = values.insert(words[j]) }
+        j += 1
+      }
+    }
+    if prev == "const" && next == ":" && i >= 2 && (words[i - 2] == "[" || words[i - 2] == ",") {
+      params = params.insert(w)
+    } else if ["let", "mut", "for", "const"].contains(prev) {
+      values = values.insert(w)
+      if prev == "const" { constants = constants.insert(w) }
+    } else if next == ":" {
+      if !delimiters.is_empty() && delimiters[delimiters.len() - 1] == "(" {
+        values = values.insert(w)
+      } else {
+        fields = fields.insert(w)
+      }
+    }
+    if next == "[" && ["fn", "struct", "enum", "type", "newtype"].contains(prev) {
+      let mut constant = false
+      for k in (i + 1)..<after_brackets(words, i + 1) {
+        if words[k] == "const" {
+          constant = true
+        }
+      }
+      if constant {
+        generic = generic.insert(w)
+        if prev == "fn" { functions = functions.insert(w) }
+      }
+    }
+  }
+  NatNames { params, generic, functions, imported, constants, values, fields }
+}
+
+// Whether the brackets at `open` hold Nat arithmetic, and whether they hold
+// more than one argument, which no index does. Every operand must be a
+// decimal, a const parameter, a module constant or an imported name: `i + 1`
+// is an index and `m * s` a unit.
+fn nat_argument(s: NatScan, open: Int, close: Int, names: NatNames) -> (Bool, Bool) {
+  let words = s.words
+  let kinds = s.kinds
+  let mut found = false
+  let mut several = false
+  let mut brackets = 0
+  let mut parens = 0
+  let mut operator = false
+  let mut other = false
+  for k in (open + 1)..<close {
+    let w = words[k]
+    if w == "[" || w == "{" {
+      brackets += 1
+      other = true
+    } else if brackets > 0 {
+      if w == "]" || w == "}" {
+        brackets -= 1
+      }
+    } else if w == "(" {
+      parens += 1
+    } else if w == ")" {
+      if parens > 0 {
+        parens -= 1
+      }
+    } else if w == "," && parens == 0 {
+      found = found || operator && !other
+      several = several || k + 2 < close
+      operator = false
+      other = false
+    } else if ["+", "-", "*", "/", "%"].contains(w) {
+      if kinds[k - 1] == lexer.Kind.Ident || kinds[k - 1] == lexer.Kind.Int || words[k - 1] == ")" {
+        operator = true
+      } else {
+        other = true
+      }
+    } else if w != "." && kinds[k] != lexer.Kind.Int {
+      let known = words[k - 1] == "." || names.params.contains(w) || names.constants.contains(w) || names.imported.contains(w)
+      if kinds[k] != lexer.Kind.Ident || !known {
+        other = true
+      }
+    }
+  }
+  (found || operator && !other, several)
+}
+
+// Whether the function header whose name is at `name` has a `where` clause that
+// compares Nats. A `where` in a `newtype` declares a refinement instead.
+fn has_nat_where(s: NatScan, name: Int) -> Bool {
+  let words = s.words
+  let n = words.len()
+  let mut depth = 0
+  let mut clause = false
+  let mut k = name + 1
+  while k < n {
+    let w = words[k]
+    if w == "effects" && k + 1 < n && words[k + 1] == "{" {
+      while k < n && words[k] != "}" { k += 1 }
+    } else if w == "(" || w == "[" {
+      depth += 1
+    } else if w == ")" || w == "]" {
+      if depth > 0 {
+        depth -= 1
+      }
+    } else if ["{", "}", "newtype", "requires", "ensures", "decreases"].contains(w) {
+      return false
+    } else if w == "fn" && k + 1 < n && s.kinds[k + 1] == lexer.Kind.Ident {
+      return false
+    } else if w == "where" && depth == 0 {
+      clause = true
+    } else if clause && w == ":" {
+      return false
+    } else if clause && [">=", ">", "<=", "<", "==", "!="].contains(w) {
+      return true
+    }
+    k += 1
+  }
+  false
+}
+
+// Whether a name has an ASCII letter of the case; `first` looks at the first
+// character alone.
+fn has_letter(name: String, first: Bool, lower: Bool) -> Bool {
+  for c in name.chars() {
+    if (lower && c >= 'a' && c <= 'z') || (!lower && c >= 'A' && c <= 'Z') {
+      return true
+    }
+    if first {
+      return false
+    }
+  }
+  false
+}
+
+// Linear arithmetic on `const N: Nat` and its `where` clause (ADR 0402).
+//
+// Stage 0 reads `xs[i + 1]` as an index, so arithmetic counts only where no
+// index can be: in a list of several arguments, or after the name of a type or
+// of a function with a const parameter. `stage2_detect.rs` has the same rules.
+fn nat_syntax(s: NatScan) -> String {
+  let words = s.words
+  let kinds = s.kinds
+  let n = words.len()
+  for i in 0..<n {
+    if words[i] == "fn" && i + 1 < n && kinds[i + 1] == lexer.Kind.Ident && has_nat_where(s, i + 1) {
+      return "const Nat where clause"
+    }
+  }
+  let names = nat_names(s)
+  for i in 1..<n {
+    if words[i] != "[" || kinds[i - 1] != lexer.Kind.Ident || s.ends[i - 1] != s.starts[i] {
+      continue
+    }
+    let name = words[i - 1]
+    if name == "Quantity" || ARRAY_HEADS.contains(name) {
+      continue
+    }
+    let after = after_brackets(words, i)
+    let (found, several) = nat_argument(s, i, after - 1, names)
+    if !found {
+      continue
+    }
+    let called = after < n && words[after] == "("
+    let member = i >= 2 && words[i - 2] == "."
+    let owner = if i >= 3 && member { words[i - 3] } else { "" }
+    let upper = has_letter(name, true, false)
+    let certain = if several {
+      true
+    } else if member && !upper {
+      let method = names.functions.contains(name) && !names.fields.contains(name)
+      called && (method || (names.imported.contains(owner) && !names.values.contains(owner)))
+    } else if names.values.contains(name) {
+      false
+    } else if upper {
+      names.generic.contains(name) || has_letter(name, false, true)
+    } else {
+      // A constant has an uppercase name, so this import is a function.
+      names.functions.contains(name) || names.imported.contains(name)
+    }
+    if certain {
+      return "const Nat arithmetic"
     }
   }
   ""
@@ -417,6 +811,35 @@ fn type_has_non_f64_quantity(t: TypeExpr) -> Bool {
   }
 }
 
+fn type_has_nat_arithmetic(t: TypeExpr) -> Bool {
+  match t.kind {
+    TypeKind.NatArith(_, _, _) => true,
+    TypeKind.Named(_, args) => args.iter().any(type_has_nat_arithmetic),
+    TypeKind.Tuple(args) => args.iter().any(type_has_nat_arithmetic),
+    TypeKind.Function(ps, r, _, _) => ps.iter().any(type_has_nat_arithmetic) || type_has_nat_arithmetic(r),
+    _ => false,
+  }
+}
+
+// The Nat syntax of a signature that macro or comptime expansion generated;
+// `nat_syntax` has already read what the source spells.
+fn signature_reason(p: ast.Prototype) -> String {
+  if !p.nats.is_empty() {
+    return "const Nat where clause"
+  }
+  for param in p.params {
+    if let Some(t) = param.annotation {
+      if type_has_nat_arithmetic(t) {
+        return "const Nat arithmetic"
+      }
+    }
+  }
+  match p.result {
+    Some(t) if type_has_nat_arithmetic(t) => "const Nat arithmetic",
+    _ => "",
+  }
+}
+
 const OPERATOR_TRAITS: Array[String] = ["Add", "Sub", "Mul", "Div", "Rem"]
 
 fn type_mentions_param(t: TypeExpr, names: Set[String]) -> Bool {
@@ -460,16 +883,234 @@ fn has_bounds(params: Array[TypeParam]) -> Bool { params.iter().any(fn(g: TypePa
 fn own_bounds(params: Array[TypeParam], outer: Array[String]) -> Bool {
   has_bounds(params.iter().filter(fn(g: TypeParam) { !outer.contains(g.name.text) }).collect())
 }
+struct TypeEnv {
+  prefixes: Array[String],
+  by_path: Map[String, Int],
+  mod_aliases: Array[Map[String, String]],
+  mod_selected: Array[Map[String, String]],
+  mod_reexports: Array[Map[String, String]],
+  imports: Array[Array[ast.Import]],
+  affines: Set[String],
+  aliases: Map[String, (Int, TypeExpr)],
+}
+
+fn import_prefix(path: String) -> String {
+  path.replace("::", ".") + "."
+}
+
+fn prefix_for_path(env: TypeEnv, path: String) -> String {
+  if let Some(i) = env.by_path.get(path) {
+    return env.prefixes[i]
+  }
+  if path == "@" { "" } else { import_prefix(path) }
+}
+
+fn resolve_candidates(env: TypeEnv, md_idx: Int, raw: String) -> Array[String] {
+  let norm = raw.replace("::", ".")
+  let mut out: Array[String] = []
+  let prefix = env.prefixes[md_idx]
+  if let Some((head, rest)) = norm.split_once(".") {
+    if let Some(target_path) = env.mod_aliases[md_idx].get(head) {
+      if let Some(dep_idx) = env.by_path.get(target_path) {
+        if let Some(decl_path) = env.mod_reexports[dep_idx].get(rest) {
+          out = out.push(prefix_for_path(env, decl_path) + rest)
+        }
+      }
+      out = out.push(prefix_for_path(env, target_path) + rest)
+    }
+    for imp in env.imports[md_idx] {
+      let imp_alias = if imp.alias.text != "" { imp.alias.text } else { imp.path.split(".").last().unwrap_or(imp.path) }
+      if imp_alias == head || imp.path == head {
+        out = out.push(import_prefix(imp.path) + rest)
+      }
+    }
+    out = out.push(norm)
+    return out
+  }
+  if let Some(decl_path) = env.mod_selected[md_idx].get(norm) {
+    out = out.push(prefix_for_path(env, decl_path) + norm)
+  }
+  out = out.push(prefix + norm)
+  for imp in env.imports[md_idx] {
+    let pref = import_prefix(imp.path)
+    if imp.names.is_empty() {
+      if imp.alias.text == "*" {
+        out = out.push(pref + norm)
+      }
+    } else {
+      for nm in imp.names {
+        if nm.text == norm || nm.text == "*" {
+          out = out.push(pref + norm)
+        }
+      }
+    }
+  }
+  out
+}
+
+fn type_mentions_affine(env: TypeEnv, md_idx: Int, t: TypeExpr, visiting: Set[String]) -> Bool {
+  match t.kind {
+    TypeKind.Named(n, args) => {
+      for cand in resolve_candidates(env, md_idx, n.text) {
+        if env.affines.contains(cand) {
+          return true
+        }
+        if !visiting.contains(cand) {
+          if let Some((alias_md, alias_ty)) = env.aliases.get(cand) {
+            if type_mentions_affine(env, alias_md, alias_ty, visiting.insert(cand)) {
+              return true
+            }
+          }
+        }
+      }
+      args.iter().any(fn(a: TypeExpr) { type_mentions_affine(env, md_idx, a, visiting) })
+    },
+    TypeKind.Tuple(args) => args.iter().any(fn(a: TypeExpr) { type_mentions_affine(env, md_idx, a, visiting) }),
+    TypeKind.Function(ps, r, _, _) => ps.iter().any(fn(a: TypeExpr) { type_mentions_affine(env, md_idx, a, visiting) }) || type_mentions_affine(env, md_idx, r, visiting),
+    _ => false,
+  }
+}
+
+fn build_type_env_single(p: Program) -> TypeEnv {
+  let mut affines: Set[String] = Set.new()
+  let mut aliases: Map[String, (Int, TypeExpr)] = Map.new()
+  for s in p.structs {
+    if s.affine { affines = affines.insert(s.name.text) }
+  }
+  for e in p.enums {
+    if e.affine { affines = affines.insert(e.name.text) }
+  }
+  for a in p.aliases {
+    aliases = aliases.insert(a.name.text, (0, a.target))
+  }
+  TypeEnv {
+    prefixes: [""],
+    by_path: Map.new().insert("@", 0),
+    mod_aliases: [Map.new()],
+    mod_selected: [Map.new()],
+    mod_reexports: [Map.new()],
+    imports: [p.imports],
+    affines,
+    aliases,
+  }
+}
+
+fn build_type_env_modules(modules: Array[resolve.Module]) -> TypeEnv {
+  let mut prefixes: Array[String] = []
+  let mut by_path: Map[String, Int] = Map.new()
+  let mut mod_aliases: Array[Map[String, String]] = []
+  let mut mod_selected: Array[Map[String, String]] = []
+  let mut mod_reexports: Array[Map[String, String]] = []
+  let mut imports: Array[Array[ast.Import]] = []
+  let mut affines: Set[String] = Set.new()
+  let mut aliases: Map[String, (Int, TypeExpr)] = Map.new()
+  for idx in 0..<modules.len() {
+    let md = modules[idx]
+    let prefix = md.prefix.replace("::", ".")
+    prefixes = prefixes.push(prefix)
+    by_path = by_path.insert(md.path, idx)
+    mod_aliases = mod_aliases.push(md.aliases)
+    mod_selected = mod_selected.push(md.selected)
+    mod_reexports = mod_reexports.push(md.reexports)
+    imports = imports.push(md.program.imports)
+    for s in md.program.structs {
+      if s.affine { affines = affines.insert(prefix + s.name.text) }
+    }
+    for e in md.program.enums {
+      if e.affine { affines = affines.insert(prefix + e.name.text) }
+    }
+    for a in md.program.aliases {
+      aliases = aliases.insert(prefix + a.name.text, (idx, a.target))
+    }
+  }
+  TypeEnv { prefixes, by_path, mod_aliases, mod_selected, mod_reexports, imports, affines, aliases }
+}
+
+fn proto_has_local_affine(env: TypeEnv, md_idx: Int, sig: ast.Prototype, self_affine: Bool) -> Bool {
+  if env.affines.is_empty() && !self_affine {
+    return false
+  }
+  for param in sig.params {
+    if !param.borrowed { continue }
+    if self_affine && param.name.text == "self" {
+      return true
+    }
+    if let Some(t) = param.annotation {
+      if self_affine {
+        if let TypeKind.Named(n, _) = t.kind {
+          if n.text == "Self" {
+            return true
+          }
+        }
+      }
+      if type_mentions_affine(env, md_idx, t, Set.new()) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn program_has_local_affine(env: TypeEnv, md_idx: Int, p: Program) -> Bool {
+  if env.affines.is_empty() {
+    return false
+  }
+  for f in p.functions {
+    if proto_has_local_affine(env, md_idx, f.signature, false) {
+      return true
+    }
+  }
+  for i in p.impls {
+    let target_affine = type_mentions_affine(env, md_idx, i.target, Set.new())
+    for m in i.methods {
+      if proto_has_local_affine(env, md_idx, m.signature, target_affine) {
+        return true
+      }
+    }
+  }
+  for tr in p.traits {
+    for m in tr.methods {
+      if proto_has_local_affine(env, md_idx, m, false) {
+        return true
+      }
+    }
+    for d in tr.defaults {
+      if proto_has_local_affine(env, md_idx, d.signature, false) {
+        return true
+      }
+    }
+  }
+  false
+}
 
 // Inspect a parsed or macro-expanded AST for constructs requiring Stage 2.
 pub fn program_reason(p: Program) -> String {
+  if !p.derivations.is_empty() {
+    return "typed derive template"
+  }
+  let env = build_type_env_single(p)
+  if program_has_local_affine(env, 0, p) {
+    return "local affine borrow"
+  }
+  if !p.dimensions.is_empty() {
+    return "user-defined unit dimension"
+  }
+  if !p.unit_aliases.is_empty() {
+    return "user-defined SI unit"
+  }
   for s in p.structs {
     if s.affine && !s.invariants.is_empty() {
       return "affine struct with invariant"
     }
     for f in s.fields {
+      if let TypeKind.Function(_, _, _, true) = f.ty.kind {
+        return "async callback field"
+      }
       if type_has_non_f64_quantity(f.ty) {
         return "non-F64 Quantity type"
+      }
+      if type_has_nat_arithmetic(f.ty) {
+        return "const Nat arithmetic"
       }
     }
   }
@@ -477,6 +1118,10 @@ pub fn program_reason(p: Program) -> String {
     return if e.alias.is_some() { "effect group declaration" } else if e.generics.is_empty() { "effect with several operations" } else { "generic effect declaration" }
   }
   for f in p.functions {
+    let nats = signature_reason(f.signature)
+    if nats != "" {
+      return nats
+    }
     let found = fn_const_value_ref(p.arena, f, Set.new())
     if found != "" {
       return "const generic value expression (" + found + ")"
@@ -486,8 +1131,23 @@ pub fn program_reason(p: Program) -> String {
     }
   }
   for i in p.impls {
+    for b in resolve.declared_bounds(i.generics, i.bounds) {
+      if !resolve.arguments(b.bound).is_empty() {
+        return "generic impl bound"
+      }
+    }
+    if resolve.declared_bounds(i.generics, i.bounds).iter().any(fn(b: ast.WhereBound) { resolve.head(b.bound) == "Codec" }) {
+      return "Codec-bound method"
+    }
     let outer = const_param_names(i.generics)
     for m in i.methods {
+      if i.interface.is_none() && resolve.declared_bounds(m.signature.generics, m.signature.bounds).iter().any(fn(b: ast.WhereBound) { resolve.head(b.bound) == "Codec" }) {
+        return "Codec-bound method"
+      }
+      let nats = signature_reason(m.signature)
+      if nats != "" {
+        return nats
+      }
       let found = fn_const_value_ref(p.arena, m, outer)
       if found != "" {
         return "const generic value expression (" + found + ")"
@@ -531,7 +1191,7 @@ pub fn program_reason(p: Program) -> String {
 // Whether a module contains macros, comptime blocks or `@derive` declarations
 // whose expansion could introduce `requires_stage2` constructs.
 pub fn has_dynamic_decls(p: Program) -> Bool {
-  if !p.macros.is_empty() {
+  if !p.macros.is_empty() || !p.derivations.is_empty() {
     return true
   }
   for s in p.structs {
@@ -559,10 +1219,543 @@ pub fn module_reason(source: String, tree: Option[Program]) -> String {
   if lex != "" {
     return lex
   }
-  match tree {
+  let found = match tree {
     Some(p) => program_reason(p),
     None => "",
   }
+  if found != "" { found } else { callback_reason([source]) }
+}
+
+// ---- callbacks that borrow a handle ----------------------------------------
+//
+// Stage 0 rejects every closure that uses an affine value, so a call that
+// gives one to a `local` callback needs Stage 2 (ADR 0405). The scan reads
+// tokens, like `tokens_borrow_in_callback` in
+// crates/shiki-cli/src/stage2_detect.rs, and must agree with it.
+
+struct Word { text: String, ident: Bool, inside: Array[String], first: Bool }
+
+// The tokens of `source`. `inside` holds the names in an interpolated string,
+// and `first` is whether the token is the first of its line.
+fn words_of(source: String) -> Array[Word] {
+  let lexed = lexer.lex(source)
+  let mut out: Array[Word] = []
+  let mut end = -1
+  let mut first = true
+  for tok in lexed.tokens {
+    let text = lexer.text(lexed.source, tok)
+    if tok.kind == lexer.Kind.Trivia || tok.kind == lexer.Kind.Newline || tok.kind == lexer.Kind.Eof {
+      first = first || text.contains("\n")
+      continue
+    }
+    let quoted = tok.kind == lexer.Kind.String && (text.starts_with("f") || tok.start == end && !out.is_empty() && out[out.len() - 1].text == "f")
+    out = out.push(Word { text, ident: tok.kind == lexer.Kind.Ident, inside: if quoted { interpolated(text) } else { [] }, first })
+    first = false
+    end = tok.end
+  }
+  out
+}
+
+fn interpolated(text: String) -> Array[String] {
+  let mut out: Array[String] = []
+  let mut depth = 0
+  let mut word = ""
+  let mut after = ' '
+  for c in text.chars() {
+    if c.is_alphanumeric() || c == '_' {
+      word += c.to_string()
+      continue
+    }
+    if word != "" && depth > 0 && after != '.' { out = out.push(word) }
+    word = ""
+    after = c
+    if c == '{' { depth += 1 }
+    if c == '}' && depth > 0 { depth -= 1 }
+  }
+  out
+}
+
+// The index after the delimiter that closes the one at `open`, up to `end`.
+fn closing(ws: Array[Word], open: Int, end: Int) -> Int {
+  let mut depth = 0
+  for i in open..<end {
+    match ws[i].text {
+      "(" | "[" | "{" => { depth += 1 },
+      ")" | "]" | "}" => {
+        depth -= 1
+        if depth <= 0 {
+          return i + 1
+        }
+      },
+      _ => (),
+    }
+  }
+  end
+}
+
+fn names_any(ws: Array[Word], start: Int, end: Int, names: Set[String]) -> Bool {
+  for i in start..<end {
+    if ws[i].ident && names.contains(ws[i].text) {
+      return true
+    }
+  }
+  false
+}
+
+// Whether the token `i` uses a value named in `handles`.
+fn mentions(ws: Array[Word], i: Int, handles: Set[String]) -> Bool {
+  if ws[i].inside.iter().any(fn(n: String) { handles.contains(n) }) {
+    return true
+  }
+  let field = i > 0 && ws[i - 1].text == "." || word(ws, i + 1) == ":"
+  ws[i].ident && !field && handles.contains(ws[i].text)
+}
+
+fn word(ws: Array[Word], i: Int) -> String { if i >= 0 && i < ws.len() { ws[i].text } else { "" } }
+
+// The type names `affine` and `linear` declare, and the aliases of them.
+fn handle_types(files: Array[Array[Word]]) -> Set[String] {
+  let mut out: Set[String] = Set.new()
+  let mut aliases: Array[(String, Set[String])] = []
+  for ws in files {
+    let mut depth = 0
+    for i in 0..<ws.len() {
+      let w = ws[i].text
+      if w == "{" { depth += 1 }
+      if w == "}" { depth -= 1 }
+      if (w == "affine" || w == "linear") && i + 2 < ws.len() && ["struct", "enum", "newtype"].contains(ws[i + 1].text) { out = out.insert(ws[i + 2].text) }
+      if w == "type" && depth == 0 && i + 2 < ws.len() && ws[i + 1].ident {
+        let mut j = if ws[i + 2].text == "[" { closing(ws, i + 2, ws.len()) } else { i + 2 }
+        if j >= ws.len() || ws[j].text != "=" { continue }
+        j += 1
+        let mut used: Set[String] = Set.new()
+        while j < ws.len() && !["fn", "pub", "struct", "enum", "trait", "impl", "type", "import", "module", "affine", "linear", "const", "effect", "macro", "{", "}", ";", "async"].contains(ws[j].text) {
+          let next = if ["(", "["].contains(ws[j].text) { closing(ws, j, ws.len()) } else { j + 1 }
+          for k in j..<next { used = used.insert(ws[k].text) }
+          j = next
+        }
+        aliases = aliases.push((ws[i + 1].text, used))
+      }
+    }
+  }
+  let mut changed = true
+  while changed {
+    changed = false
+    for (name, used) in aliases {
+      if !out.contains(name) && out.iter().any(fn(t: String) { used.contains(t) }) {
+        out = out.insert(name)
+        changed = true
+      }
+    }
+  }
+  out
+}
+
+struct Item { name: String, params: Int, body: Int, end: Int, owner: Bool }
+
+// The functions and methods of a file. `owner` is whether the `impl` around
+// it is for a handle.
+fn items_of(ws: Array[Word], types: Set[String]) -> Array[Item] {
+  let mut out: Array[Item] = []
+  let mut owned = -1
+  let mut i = 0
+  while i + 2 < ws.len() {
+    if i >= owned { owned = -1 }
+    if ws[i].text == "impl" {
+      let mut j = i + 1
+      while j < ws.len() && ws[j].text != "{" { j += 1 }
+      owned = if names_any(ws, i, j, types) { closing(ws, j, ws.len()) } else { -1 }
+      i = j + 1
+      continue
+    }
+    if ws[i].text != "fn" || !ws[i + 1].ident {
+      i += 1
+      continue
+    }
+    let params = if ws[i + 2].text == "[" { closing(ws, i + 2, ws.len()) } else { i + 2 }
+    if params >= ws.len() || ws[params].text != "(" {
+      i += 1
+      continue
+    }
+    let mut body = closing(ws, params, ws.len())
+    while body < ws.len() && !["{", "}", "fn", ";"].contains(ws[body].text) {
+      if ws[body].text == "effects" && body + 1 < ws.len() && ws[body + 1].text == "{" { body = closing(ws, body + 1, ws.len()) } else { body += 1 }
+    }
+    let end = if body < ws.len() && ws[body].text == "{" { closing(ws, body, ws.len()) } else { body }
+    out = out.push(Item { name: ws[i + 1].text, params, body, end, owner: owned >= 0 })
+    i = if end > i { end } else { i + 1 }
+  }
+  out
+}
+
+// The parameters between `open` and its closer: the first token and the end.
+fn parameters(ws: Array[Word], open: Int) -> Array[(Int, Int)] {
+  let end = closing(ws, open, ws.len()) - 1
+  let mut out: Array[(Int, Int)] = []
+  let mut start = open + 1
+  let mut i = start
+  while i < end {
+    if ["(", "[", "{"].contains(ws[i].text) {
+      i = closing(ws, i, end)
+      continue
+    }
+    if ws[i].text == "," {
+      out = out.push((start, i))
+      start = i + 1
+    }
+    i += 1
+  }
+  if start < end { out = out.push((start, end)) }
+  out
+}
+
+// The names of the function types that `type` declares, given those known.
+fn callback_aliases(ws: Array[Word], known: Set[String]) -> Set[String] {
+  let mut out = known
+  let mut depth = 0
+  for i in 0..<ws.len() {
+    if ws[i].text == "{" { depth += 1 }
+    if ws[i].text == "}" { depth -= 1 }
+    if ws[i].text != "type" || depth != 0 || i + 2 >= ws.len() || !ws[i + 1].ident { continue }
+    let eq = if ws[i + 2].text == "[" { closing(ws, i + 2, ws.len()) } else { i + 2 }
+    if word(ws, eq) == "=" && is_callback(ws, eq + 1, ws.len(), out) { out = out.insert(ws[i + 1].text) }
+  }
+  out
+}
+
+// Whether the type at `start` is a function type or names one of `aliases`.
+fn is_callback(ws: Array[Word], start: Int, end: Int, aliases: Set[String]) -> Bool {
+  let mut k = start
+  while k < end && ws[k].text == "(" { k += 1 }
+  while k + 2 < end && [".", "::"].contains(ws[k + 1].text) { k += 2 }
+  k < end && (ws[k].text == "fn" || aliases.contains(ws[k].text))
+}
+
+pub fn callback_reason(sources: Array[String]) -> String {
+  let files = sources.iter().map(words_of).collect()
+  let types = handle_types(files)
+  if types.is_empty() {
+    return ""
+  }
+  let mut functions: Set[String] = Set.new()
+  loop {
+    let before = functions.len()
+    for ws in files { functions = callback_aliases(ws, functions) }
+    if functions.len() == before { break }
+  }
+  let mut makers = types
+  let mut callbacks: Set[String] = Set.new()
+  for ws in files {
+    for f in items_of(ws, types) {
+      if names_any(ws, closing(ws, f.params, ws.len()), f.body, types) || f.owner && names_any(ws, closing(ws, f.params, ws.len()), f.body, Set.new().insert("Self")) { makers = makers.insert(f.name) }
+      for (start, end) in parameters(ws, f.params) {
+        let mut colon = start
+        while colon < end && ws[colon].text != ":" { colon += 1 }
+        if ws[start].text == "local" && is_callback(ws, colon + 1, end, functions) { callbacks = callbacks.insert(f.name) }
+      }
+    }
+  }
+  if callbacks.is_empty() {
+    return ""
+  }
+  for ws in files {
+    let scan = Scan { ws, types, makers, callbacks }
+    for f in items_of(ws, types) {
+      if scan_item(scan, f) {
+        return "non-escaping callback borrow"
+      }
+    }
+  }
+  ""
+}
+
+// A walk over the scopes of a function body. `Scan` in stage2_detect.rs is
+// the same walk, function by function. A set of `handles` holds the names of
+// the handles in the current scope.
+struct Scan { ws: Array[Word], types: Set[String], makers: Set[String], callbacks: Set[String] }
+
+// The parts of a match arm: its pattern, its guard and its body.
+struct ArmWords { pattern: (Int, Int), guard: (Int, Int), body: (Int, Int) }
+
+fn later(a: Int, b: Int) -> Int { if a > b { a } else { b } }
+
+fn opens(ws: Array[Word], i: Int) -> Bool { ["(", "[", "{"].contains(word(ws, i)) }
+
+// The first token of `start..<end` outside brackets that is `text`.
+fn find(ws: Array[Word], start: Int, end: Int, text: String) -> Int {
+  let mut k = start
+  while k < end {
+    if ws[k].text == text {
+      return k
+    }
+    k = if opens(ws, k) { closing(ws, k, end) } else { k + 1 }
+  }
+  end
+}
+
+// The end of the statement or arm body at `start`.
+fn statement_end(ws: Array[Word], start: Int, end: Int) -> Int {
+  let mut k = start
+  while k < end {
+    if [";", ",", "}", ")", "]"].contains(ws[k].text) {
+      return k
+    }
+    if k > start && ws[k].first && breaks(ws, k) {
+      return k
+    }
+    k = if opens(ws, k) { closing(ws, k, end) } else { k + 1 }
+  }
+  end
+}
+
+// Whether the token `k`, the first of its line, starts a statement.
+fn breaks(ws: Array[Word], k: Int) -> Bool {
+  let last = ws[k - 1].text
+  let ends = ws[k - 1].ident || [")", "]", "}", "?"].contains(last) || last.ends_with("\"") || last.chars().first().is_some_and(fn(c: Char) { c.is_alphanumeric() })
+  ends && ![".", "??", "?", "+", "*", "/", "%", "&&", "||", "==", "!=", "<=", ">=", "<", ">", "|>", "else", "="].contains(ws[k].text)
+}
+
+fn scan_item(x: Scan, f: Item) -> Bool {
+  let ws = x.ws
+  let mut handles: Set[String] = Set.new()
+  for (start, end) in parameters(ws, f.params) {
+    let mut k = start
+    while k < end && ws[k].text != ":" { k += 1 }
+    let name = ws[k - 1].text
+    if k == end && name == "self" && f.owner || k + 1 < end && ws[k + 1].text != "fn" && (names_any(ws, k, end, x.types) || f.owner && ws[k + 1].text == "Self") { handles = handles.insert(name) }
+  }
+  f.body < f.end && scan_block(x, f.body + 1, f.end - 1, handles, false)
+}
+
+// Bind the names of the pattern `start..<end`. They hide outer ones, and hold
+// a handle when `made`, except that the fields of a struct pattern are taken
+// as copyable. Inside a callback only outer names count.
+fn bind_names(x: Scan, start: Int, end: Int, made: Bool, handles: Set[String]) -> Set[String] {
+  let ws = x.ws
+  let mut out = handles
+  let mut braces = 0
+  for k in start..<end {
+    let w = ws[k].text
+    if w == "{" { braces += 1 }
+    if w == "}" { braces -= 1 }
+    let variant = w.chars().first().is_some_and(fn(c: Char) { c.is_uppercase() }) || ["(", ".", "{"].contains(word(ws, k + 1)) || k > start && ws[k - 1].text == "."
+    if !ws[k].ident || variant || w == "mut" || w == "local" || braces > 0 && word(ws, k + 1) == ":" { continue }
+    out = if made && braces == 0 { out.insert(w) } else { out.remove(w) }
+  }
+  out
+}
+
+// The bindings after `let` at `k`, whose statement or condition ends at
+// `stop`.
+fn bind_let(x: Scan, k: Int, stop: Int, watch: Bool, handles: Set[String]) -> Set[String] {
+  let eq = find(x.ws, k, stop, "=")
+  let typed = find(x.ws, k, eq, ":")
+  let made = !watch && (names_any(x.ws, typed, eq, x.types) || makes(x, eq + 1, stop, handles))
+  bind_names(x, k + 1, typed, made, handles)
+}
+
+// Whether the block `start..<end` calls a callback function with a closure
+// that uses one of `handles` or, when `watch`, uses one itself.
+fn scan_block(x: Scan, start: Int, end: Int, outer: Set[String], watch: Bool) -> Bool {
+  let ws = x.ws
+  let mut handles = outer
+  let mut k = start
+  while k < end {
+    let stop = later(statement_end(ws, k, end), k + 1)
+    match ws[k].text {
+      "let" => {
+        if scan_expr(x, find(ws, k, stop, "="), stop, handles, watch) {
+          return true
+        }
+        handles = bind_let(x, k, stop, watch, handles)
+      },
+      "use" => {
+        let arrow = find(ws, k, stop, "<")
+        if scan_expr(x, arrow, stop, handles, watch) {
+          return true
+        }
+        handles = bind_names(x, k + 1, arrow, false, handles)
+        // The rest of the block is the callback of the call.
+        if !watch && x.callbacks.contains(word(ws, find(ws, arrow, stop, "(") - 1)) && scan_block(x, stop, end, handles, true) {
+          return true
+        }
+      },
+      _ => if scan_expr(x, k, stop, handles, watch) {
+        return true
+      },
+    }
+    k = stop
+  }
+  false
+}
+
+// `scan_block` for an expression.
+fn scan_expr(x: Scan, start: Int, end: Int, handles: Set[String], watch: Bool) -> Bool {
+  let ws = x.ws
+  let mut i = start
+  while i < end {
+    if watch && mentions(ws, i, handles) {
+      return true
+    }
+    let w = ws[i].text
+    if w == "fn" {
+      let open = find(ws, i, end, "(")
+      // A named function has none of the locals around it.
+      let mut inner: Set[String] = if open == i + 1 { handles } else { Set.new() }
+      for (a, b) in parameters(ws, open) {
+        let colon = find(ws, a, b, ":")
+        let made = !watch && word(ws, colon + 1) != "fn" && names_any(ws, colon, b, x.types)
+        inner = bind_names(x, a, colon, made, inner)
+      }
+      let mut body = closing(ws, open, end)
+      while body < end && ws[body].text != "{" { body = if ws[body].text == "effects" && word(ws, body + 1) == "{" { closing(ws, body + 1, end) } else { body + 1 } }
+      let after = closing(ws, body, end)
+      if body < end && scan_block(x, body + 1, after - 1, inner, watch) {
+        return true
+      }
+      i = after
+    } else if w == "if" || w == "while" || w == "for" {
+      let open = find(ws, i, end, "{")
+      let after = closing(ws, open, end)
+      let (found, inner) = scan_head(x, i, open, watch, handles)
+      if found || open < end && scan_block(x, open + 1, after - 1, inner, watch) {
+        return true
+      }
+      i = after
+    } else if w == "match" {
+      let open = find(ws, i, end, "{")
+      let after = closing(ws, open, end)
+      if scan_expr(x, i + 1, open, handles, watch) {
+        return true
+      }
+      let made = !watch && makes(x, i + 1, open, handles)
+      for arm in arms_of(ws, open, after) {
+        let inner = bind_names(x, arm.pattern.0, arm.pattern.1, made, handles)
+        if scan_expr(x, arm.guard.0, arm.guard.1, inner, watch) || scan_expr(x, arm.body.0, arm.body.1, inner, watch) {
+          return true
+        }
+      }
+      i = after
+    } else if w == "{" {
+      let after = closing(ws, i, end)
+      if scan_block(x, i + 1, after - 1, handles, watch) {
+        return true
+      }
+      i = after
+    } else {
+      if !watch && x.callbacks.contains(w) && word(ws, i + 1) == "(" {
+        for (a, b) in parameters(ws, i + 1) {
+          let f = find(ws, a, b, "fn")
+          if word(ws, f + 1) == "(" && scan_expr(x, f, b, handles, true) {
+            return true
+          }
+        }
+      }
+      i += 1
+    }
+  }
+  false
+}
+
+// What `if let`, `while let` or `for` at `start` binds in its block, with the
+// result of `scan_expr` for the condition.
+fn scan_head(x: Scan, start: Int, open: Int, watch: Bool, outer: Set[String]) -> (Bool, Set[String]) {
+  let ws = x.ws
+  if ws[start].text == "for" {
+    let within = find(ws, start, open, "in")
+    return (scan_expr(x, within, open, outer, watch), bind_names(x, start + 1, within, false, outer))
+  }
+  let mut handles = outer
+  let mut k = start + 1
+  while k < open {
+    let stop = find(ws, k, open, "&&")
+    let chained = ws[k].text == "let"
+    if scan_expr(x, if chained { find(ws, k, stop, "=") } else { k }, stop, handles, watch) {
+      return (true, handles)
+    }
+    if chained { handles = bind_let(x, k, stop, watch, handles) }
+    k = stop + 1
+  }
+  (false, handles)
+}
+
+// The arms of the match whose braces are `open..<after`.
+fn arms_of(ws: Array[Word], open: Int, after: Int) -> Array[ArmWords] {
+  let mut out: Array[ArmWords] = []
+  let end = after - 1
+  let mut k = open + 1
+  while k < end {
+    let arrow = find(ws, k, end, "=>")
+    if arrow == end { break }
+    let guard = find(ws, k, arrow, "if")
+    let stop = if word(ws, arrow + 1) == "{" { closing(ws, arrow + 1, end) } else { statement_end(ws, arrow + 1, end) }
+    out = out.push(ArmWords { pattern: (k, guard), guard: (guard, arrow), body: (arrow + 1, stop) })
+    k = later(if word(ws, stop) == "," { stop + 1 } else { stop }, arrow + 1)
+  }
+  out
+}
+
+// Whether the value of the expression `start..<end` is a handle.
+fn makes(x: Scan, start: Int, end: Int, handles: Set[String]) -> Bool {
+  let ws = x.ws
+  let mut k = start
+  while k < end && ["await", "("].contains(ws[k].text) { k += 1 }
+  if k >= end {
+    return false
+  }
+  match ws[k].text {
+    "if" => {
+      let open = find(ws, k, end, "{")
+      let after = closing(ws, open, end)
+      let (_, inner) = scan_head(x, k, open, false, handles)
+      open < end && (block_makes(x, open + 1, after - 1, inner) || after < end && ws[after].text == "else" && makes(x, after + 1, end, handles))
+    },
+    "match" => {
+      let open = find(ws, k, end, "{")
+      let made = makes(x, k + 1, open, handles)
+      arms_of(ws, open, closing(ws, open, end)).iter().any(fn(arm: ArmWords) { makes(x, arm.body.0, arm.body.1, bind_names(x, arm.pattern.0, arm.pattern.1, made, handles)) })
+    },
+    "{" => block_makes(x, k + 1, closing(ws, k, end) - 1, handles),
+    _ => path_makes(x, k, end, handles),
+  }
+}
+
+fn block_makes(x: Scan, start: Int, end: Int, outer: Set[String]) -> Bool {
+  let ws = x.ws
+  let mut handles = outer
+  let mut last = end
+  let mut k = start
+  while k < end {
+    let stop = later(statement_end(ws, k, end), k + 1)
+    if ws[k].text == "let" { handles = bind_let(x, k, stop, false, handles) }
+    if ws[k].text != ";" { last = k }
+    k = stop
+  }
+  makes(x, last, end, handles)
+}
+
+// `makes` for a chain of names, fields and calls, such as `m.open(1)?`.
+fn path_makes(x: Scan, start: Int, end: Int, handles: Set[String]) -> Bool {
+  let ws = x.ws
+  let mut k = start
+  let mut made = false
+  while k < end && ws[k].ident {
+    let name = ws[k].text
+    let open = k + 1
+    k = open
+    if k < end && ["(", "{"].contains(ws[k].text) {
+      k = closing(ws, k, end)
+      made = match name {
+        "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" => made,
+        "Some" | "Ok" | "Err" => makes(x, open + 1, k - 1, handles),
+        _ => x.makers.contains(name),
+      }
+    } else { made = handles.contains(name) }
+    while k < end && ws[k].text == "?" { k += 1 }
+    if k >= end || ws[k].text != "." { break }
+    k += 1
+  }
+  made && (k >= end || [")", ",", ";", "else"].contains(ws[k].text))
 }
 
 // Authoritative Stage B check over the full expanded package (including
@@ -574,13 +1767,30 @@ pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.M
       return lex
     }
   }
-  for md in modules {
+  let env = build_type_env_modules(modules)
+  for idx in 0..<modules.len() {
+    let md = modules[idx]
     let ast_reason = program_reason(md.program)
     if ast_reason != "" {
       return ast_reason
     }
+    if program_has_local_affine(env, idx, md.program) {
+      return "local affine borrow"
+    }
   }
-  ""
+  callback_reason(sources.iter().map(fn(s: (String, String)) { s.1 }).collect())
+}
+
+@test
+fn callback_borrows_agree_with_the_host() {
+  let handles = "affine struct Fd { id: Int }\nfn open(n: Int) -> Fd { Fd { id: n } }\nfn shut(f: Fd) -> Int { f.id }\nfn with(n: Int, local f: fn(Int) -> Int) -> Int { f(n) }\n"
+  let reason = fn(body: String) { callback_reason([handles, "fn main() { let fd = open(1)\n" + body + "\n}\n"]) }
+  for body in ["with(2, fn(x) { x + fd.id })", "use x <- with(2)\n x + fd.id", "let other = fd\n with(2, fn(x) { other.id })"] {
+    assert reason(body) == "non-escaping callback borrow"
+  }
+  for body in ["with(shut(fd), fn(x) { x })", "with(2, fn(fd) { fd })", "use fd <- with(2)\n fd", "with(2, fn(x) { \"fd.id\".len() })"] {
+    assert reason(body) == ""
+  }
 }
 
 @test
@@ -600,6 +1810,11 @@ fn trait_forms_of_adr_0393_need_stage_2() {
   assert of("trait P[T: Eq] { fn p(self: Self) -> T }") == both("bounded trait type parameter")
   assert of("trait P[T] { fn p(self: Self) -> T\n fn q[U: Eq](self: Self, u: U) -> U }") == both("bounded trait method type parameter")
   assert of("trait P[T] { fn p(self: Self) -> T\n fn q[U](self: Self, u: U) -> U { u } }") == both("")
+  assert of("struct S {}\nimpl S { fn read[T: Codec](self: Self) {} }") == both("Codec-bound method")
+  assert of("struct Route { handle: async fn(Int) -> Int effects { Async } }") == both("async callback field")
+  assert of("fn use_it(f: async fn(Int) -> Int effects { Async }) {}") == both("")
+  assert of("impl[T, H: JsonHandler[T]] Handler for Adapter[T, H] {}") == both("generic impl bound")
+  assert of("fn read[T: Codec]() {}") == both("")
   assert of("struct S {}\nimpl S { fn q[U: Eq](self: Self, u: U) -> U { u } }") == both("")
   assert lexical_reason("// impl Tag for Box[Int]\nfn main() { let s = \"trait P[T: Eq]\" }") == ""
   // A macro template counts once it is expanded.
@@ -630,5 +1845,159 @@ fn malformed_type_parameters_have_no_reason() {
   for source in ["impl[,T] Tag for Box[T] {}", "impl[T,,U] Tag for Box[T] {}", "impl[,] Tag for Box[T] {}", "impl[] Tag for Box[T] {}", "impl[: Eq] Tag for Box[T] {}", "trait P[,T] {}", "trait P[,] {}", "trait P { fn p[,U](self: Self) }"] {
     let _ = lexical_reason(head + source)
     assert parser.parse_with(head + source, []).is_err()
+  }
+}
+
+// The same tables as `crates/shiki-cli/src/stage2_detect.rs`.
+@test
+fn nat_arithmetic_and_where_clauses_need_stage2() {
+  for source in [
+    "fn f[const N: Nat, const M: Nat](v: Vector[Int, N + M]) -> Int { 1 }",
+    "fn f[const N: Nat](v: Matrix[Int, 3, 2 * N]) -> Int { 1 }",
+    "fn f(v: Vector[Int, 2 + 1]) -> Int { 1 }",
+    "type Pair[const N: Nat] = Vector[Int, (N + 1) * 2]",
+    "struct Buf[const N: Nat] { xs: Vector[Int, N] }\nfn f[const N: Nat](b: Buf[N - 1]) -> Int { 1 }",
+    "import a.{Buf}\nfn f(b: Buf[3 + 1]) -> Int { 1 }",
+    "fn sz[const N: Nat]() -> Int { 1 }\nfn main() { let a = sz[1 + 2]() }",
+    "import a.{sz}\nfn main() { let a = sz[1 + 2]() }",
+    "import a.m\nfn main() { let a = m.sz[1 + 2]() }",
+    "impl B { fn go[const N: Nat](self) -> Int { 1 } }\nfn main() { let a = b.go[1 + 2]() }",
+    "fn f[const N: Nat](v: Vector[Int, N * N]) -> Int { 1 }",
+    "const A: Int = 2\nconst B: Int = 3\nfn accept(v: Vector[Int, A + B]) {}",
+    "import lib\nfn accept(v: Vector[Int, lib.A + lib.B]) {}",
+    "import lib.{A}\nfn accept(v: Buf[A * A]) {}",
+    "import lib.{pick}\nfn main() { let g = pick[1 + 2] }",
+    "fn main() { print(f\"a\") }\nfn f[const N: Nat](v: Vector[Int, N + 1]) -> Int { 1 }",
+  ] {
+    assert lexical_reason(source) == "const Nat arithmetic"
+  }
+  for source in [
+    "fn f[const N: Nat]() -> Int where N >= 1 { 1 }",
+    "fn f[const N: Nat]() -> Int effects { Console, Clock } where N > 1 { 1 }",
+    "fn f[const N: Nat, const M: Nat]() -> Int\n  where 1 <= N, N >= M\n{ print(f\"a\") }",
+  ] {
+    assert lexical_reason(source) == "const Nat where clause"
+  }
+  for source in [
+    "fn main() { let a = xs[i + 1] }",
+    "fn main() { let a = hs[i + 1](4) }",
+    "import lib.{row}\nfn f(i: Int) { let a = row[i + 1] }",
+    "import lib.{row}\nfn f(row: Array[Int]) { let a = row[0 + 1] }",
+    "import lib.{row}\nfn f() { let g = fn(row) { row[0 + 1] } }",
+    "struct B { hs: Array[fn(Int) -> Int] }\nfn main() { let a = b.hs[i + 1](4) }",
+    "const Table: Array[Int] = [1, 2]\nfn f() -> Int { Table[0 + 1] }",
+    "const TABLE: Array[Int] = [1, 2]\nfn f() -> Int { TABLE[0 + 1] }",
+    "fn f(a: Int) -> Array[Int] { return[a + 1, 3] }",
+    "fn f(a: Int) { let b = a\n [a + 1, 3] }",
+    "fn f(v: Quantity[F64, m / s]) -> Quantity[F64, kg * m ^ 2] { v }",
+    "newtype Age = Int where self >= 0",
+    "fn f() -> Int { 1 }\nnewtype Age = Int where self >= 0",
+    "trait T { fn f(self) -> Int }\nnewtype Age = Int where self >= 0",
+    "fn f[T](x: T) -> Int where T: Show { 1 }",
+    "// Vector[Int, N + 1]\nfn main() { let s = \"Vector[Int, 1 + 1] where N >= 1\" }",
+  ] {
+    assert lexical_reason(source) == ""
+  }
+}
+
+// The same bodies as `callback_borrows_follow_aliases_branches_and_scopes` in
+// stage2_detect.rs.
+@test
+fn callback_borrows_follow_aliases_branches_and_scopes() {
+  let handles = "affine struct Fd { id: Int }\ntype Callback = fn() -> Int\ntype Again = Callback\ntype Count = Int\nfn open(n: Int) -> Fd { Fd { id: n } }\nfn shut(f: Fd) -> Int { f.id }\nfn with(n: Int, local f: fn(Int) -> Int) -> Int { f(n) }\nfn run(local f: Again) -> Int { f() }\nfn plain(local n: Count, f: fn(Int) -> Int) -> Int { f(n) }\n"
+  let main = fn(body: String) { "fn main() { let c = true\n let fd = open(1)\n" + body + "\n}\n" }
+  let borrowing = [
+    "let h = if c { open(1) } else { open(2) }\n with(2, fn(x) { x + h.id })",
+    "let h = if c { fd } else if c { let o = open(2)\n o } else { panic(\"x\") }\n with(2, fn(x) { x + h.id })",
+    "let h = match c { true => open(1), false => { open(2) } }\n with(2, fn(x) { x + h.id })",
+    "let h = { let o = open(2)\n o }\n with(2, fn(x) { x + h.id })",
+    "{ let fd = 42\n with(fd, fn(x) { x }) }\n with(2, fn(x) { x + fd.id })",
+    "match Some(open(2)) { Some(h) => with(2, fn(x) { x + h.id }), None => 0 }",
+    "if let Some(h) = Some(fd) { with(2, fn(x) { x + h.id }) } else { 0 }",
+    "with(2, fn(x) { let y = x\n let fd = y + fd.id\n fd })",
+    "let fd = with(2, fn(x) { x + fd.id })",
+    "with(2, fn(x) { f\"{fd.id}\".len() })",
+    "with(1, fn(y) { with(2, fn(x) { x + fd.id }) })",
+    "run(fn() { fd.id })",
+    "use <- run()\n fd.id",
+  ]
+  let plain = [
+    "let fd = 42\n with(2, fn(x) { x + fd })",
+    "let fd: Int = shut(fd)\n use x <- with(2)\n x + fd",
+    "with(2, fn(x) { let fd = x\n fd })",
+    "let n = if c { shut(open(1)) } else { 0 }\n with(2, fn(x) { x + n })",
+    "let n = match c { true => shut(open(1)), false => 0 }\n with(2, fn(x) { x + n })",
+    "let Fd { id } = fd\n with(2, fn(x) { x + id })",
+    "for fd in 0..<2 { let _ = with(2, fn(x) { x + fd })\n () }",
+    "match 3 { fd => with(2, fn(x) { x + fd }) }",
+    "with(2, fn(x) { match x { fd => fd } })",
+    "let n = fd.id\n run(fn() { n })",
+    "plain(2, fn(x) { x })",
+  ]
+  for body in borrowing {
+    assert (body, callback_reason([handles, main(body)])) == (body, "non-escaping callback borrow")
+  }
+  for body in plain {
+    assert (body, callback_reason([handles, main(body)])) == (body, "")
+  }
+  // The alias can come from another module.
+  let types = "pub type Callback = fn() -> Int\npub affine struct Fd { id: Int }\npub fn open(n: Int) -> Fd { Fd { id: n } }\n"
+  let user = fn(result: String) { "import types\nfn run(local f: types.Callback) -> Int { f() }\nfn main() { let fd = types.open(1)\n let _ = run(fn() { " + result + " })\n}\n" }
+  assert callback_reason([types, user("fd.id")]) == "non-escaping callback borrow"
+  assert callback_reason([types, user("1")]) == ""
+}
+
+@test
+fn affine_linear_newtype_and_oneshot_lexical_detection() {
+  assert lexical_reason("pub affine newtype Nonce = String where self.len() > 0\nfn main() {}\n") == "affine newtype declaration"
+  assert lexical_reason("pub linear newtype Token[T] = T\nfn main() {}\n") == "linear type declaration"
+  assert lexical_reason("fn main() { let o = Oneshot(42)\n let _ = o.take() }\n") == "standard one-shot wrapper"
+  assert lexical_reason("fn main() { let m = MustConsume(42)\n let _ = m.take() }\n") == "standard one-shot wrapper"
+  assert lexical_reason("import std.oneshot\nfn main() { let o = oneshot.Oneshot(1)\n let _ = o.take() }\n") == "standard one-shot wrapper"
+  assert lexical_reason("// affine newtype Nonce = String\nfn main() { let _ = \"Oneshot MustConsume\" }\n") == ""
+  assert lexical_reason("struct Oneshot { x: Int }\nfn main() { let o = Oneshot { x: 1 }\n let _ = o.x }\n") == ""
+  assert lexical_reason("struct MustConsume { x: Int }\nfn main() { let m = MustConsume { x: 1 }\n let _ = m.x }\n") == ""
+  // P1-1: enum variants, non-std.oneshot selective imports, and import aliases shadow prelude names.
+  assert lexical_reason("enum TimerMode { Oneshot, Periodic }\nfn main() { let _ = TimerMode.Oneshot\n let _ = Oneshot }\n") == ""
+  assert lexical_reason("import chan.{Oneshot}\nfn main() { let _ = Oneshot }\n") == ""
+  assert lexical_reason("import foo as Oneshot\nfn main() { let _ = Oneshot.make() }\n") == ""
+  assert lexical_reason("import foo.MustConsume\nfn main() { let _ = MustConsume.make() }\n") == ""
+  // Enum variant payload mentioning prelude Oneshot still requires Stage 2.
+  assert lexical_reason("enum Holder { Wrap(Oneshot[Int]) }\nfn main() {}\n") == "standard one-shot wrapper"
+  assert lexical_reason("import std.oneshot.{Oneshot}\nfn main() { let o = Oneshot(1)\n let _ = o.take() }\n") == "standard one-shot wrapper"
+}
+
+@test
+fn unit_lexical_detection_requires_top_level_single_line_declaration() {
+  for valid in [
+    "unit km = 1000 * Meter",
+    "pub unit km = 1000 * Meter",
+    "pub(pkg) unit km = 1000 * Meter",
+    "pub unit USD: Currency",
+    "pub(pkg) unit JPY: Currency = 0.0067 * USD",
+    "import measures\nunit lane = 2 * measures.km",
+    "unit a = Meter; unit b = Second",
+  ] {
+    assert lexical_reason(valid) == "user-defined SI unit"
+  }
+  for dim in [
+    "dimension Currency",
+    "pub dimension Currency",
+    "pub(pkg) dimension Angle",
+    "import a\ndimension Pixel",
+    "dimension A; dimension B",
+  ] {
+    assert lexical_reason(dim) == "user-defined unit dimension"
+  }
+  for ignored in [
+    "x = unit\ny = 1",
+    "x = s.unit\ny = 1",
+    "fn f() {\n  let unit = 1\n  let mut x = 0\n  let mut y = 0\n  x = unit\n  y = 1\n}",
+    "struct S { unit: Int, dimension: Int }\nfn f(s: S) {\n  let mut x = 0\n  let mut y = 0\n  x = s.unit\n  y = 1\n}",
+    "fn f() { unit x = 1 }",
+    "fn f() { dimension Pixel }",
+    "fn f() {\n  let dimension = 1\n  let x = dimension\n}",
+  ] {
+    assert lexical_reason(ignored) == ""
   }
 }

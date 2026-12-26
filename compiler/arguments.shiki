@@ -259,24 +259,40 @@ fn reordered(call: infer.Arguments) -> Bool {
   false
 }
 
-fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, start: Int, awaited: Int, prefix: String) -> Input {
+// A closure literal does nothing until it is called, so it can stay where a
+// `local` parameter sees it and can lend it handles (ADR 0405).
+fn is_closure(ts: Array[lexer.Token], source: lexer.Source, at: Span) -> Bool {
+  let idx = token_at(ts, at.start)
+  idx < ts.len() && ts[idx].start == at.start && lexer.text(source, ts[idx]) == "fn"
+}
+
+fn is_simple_ident(ts: Array[lexer.Token], at: Span) -> Bool {
+  let idx = token_at(ts, at.start)
+  idx < ts.len() && ts[idx].kind == lexer.Kind.Ident && ts[idx].start == at.start && ts[idx].end == at.end
+}
+
+fn expand(input: Input, ts: Array[lexer.Token], call: infer.Arguments, open: Int, close: Int, start: Int, awaited: Int, prefix: String) -> Input {
   let reorder = reordered(call)
+  let pinned = reorder && (call.values.iter().any(fn(v: Span) { assigns(ts, input.source, v) }) || match call.receiver { Some(base) => assigns(ts, input.source, base), None => false })
   let mut before = ""
   let mut callee = render(input, start, open)
   let mut at = start
   let mut end = close
   let mut args: Array[String] = []
   if reorder {
-    // Parenthesize so an interpolation never starts with escaped "{{".
-    before = "({ "
     if awaited >= 0 {
       at = awaited
       end = call.site.end
     }
     if let Some(base) = call.receiver {
-      before += "let " + prefix + "receiver = " + render(input, base.start, base.end) + "; "
-      if base.start > open { args = args.push(prefix + "receiver") }
-      else { callee = prefix + "receiver" + render(input, base.end, open) }
+      let base_text = render(input, base.start, base.end)
+      if call.local_receiver && !pinned && is_simple_ident(ts, base) {
+        if base.start > open { args = args.push(base_text) }
+      } else {
+        before += "let " + prefix + "receiver = " + base_text + "; "
+        if base.start > open { args = args.push(prefix + "receiver") }
+        else { callee = prefix + "receiver" + render(input, base.end, open) }
+      }
     }
     if awaited >= 0 { callee = "await " + callee }
   } else if let Some(base) = call.receiver {
@@ -284,9 +300,11 @@ fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, start: Int
     if base.start > open { args = args.push(render(input, base.start, base.end)) }
   }
   let mut values: Array[String] = []
-  for v in call.values {
+  for i in 0..<call.values.len() {
+    let v = call.values[i]
     let value = render(input, v.start, v.end)
-    if reorder {
+    let borrow_inline = i < call.local_values.len() && call.local_values[i] && !pinned && (is_simple_ident(ts, v) || is_closure(ts, input.source, v))
+    if reorder && !borrow_inline {
       let name = prefix + values.len().to_string()
       before += "let " + name + " = " + value + "; "
       values = values.push(name)
@@ -296,7 +314,9 @@ fn expand(input: Input, call: infer.Arguments, open: Int, close: Int, start: Int
     let slot = call.slots[i]
     args = args.push(if slot < 0 { call.defaults[i].replace("$", prefix) } else { values[slot] })
   }
-  let result = before + callee + "(" + args.join(", ") + ")" + if reorder { " })" } else { "" }
+  let wrapped = before != ""
+  // Parenthesize so an interpolation never starts with escaped "{{".
+  let result = (if wrapped { "({ " + before } else { "" }) + callee + "(" + args.join(", ") + ")" + if wrapped { " })" } else { "" }
   replace(input, Span { start: at, end }, result)
 }
 
@@ -393,7 +413,7 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
     }
     input = match statements.get(start) {
       Some(at) if reordered(call) => reassign(input, l.tokens, call, open, close, start, at, prefix),
-      _ => expand(input, call, open, close, start, awaited, prefix),
+      _ => expand(input, l.tokens, call, open, close, start, awaited, prefix),
     }
     if !imported.contains(call.home) && call.defaults.iter().any(fn(v: String) { v.starts_with("$Mod") }) {
       imports += "import " + call.path + " as " + prefix + "Mod" + call.home.to_string() + "\n"
@@ -444,7 +464,13 @@ fn translate(text: String, md: resolve.Module, calls: Array[infer.Arguments], pr
           names = names.push(label + if bounds.is_empty() { "" } else { ": " + bounds.join(" + ") })
         }
         let params = if names.is_empty() { "" } else { "[" + names.join(", ") + "]" }
-        helpers += "\n" + if md.file == 0 { "fn " } else { "pub fn " } + prefix + infer.helper(md.file, p) + params + "() -> " + annotation + " { " + render(body, value.start, value.end) + " }\n"
+        // The value may need what the function's `where` clause promises.
+        let mut nats: Array[String] = []
+        for n in f.signature.nats {
+          nats = nats.push("(" + render(input, n.left.span.start, n.left.span.end) + ") " + n.op.text + " (" + render(input, n.right.span.start, n.right.span.end) + ")")
+        }
+        let promised = if nats.is_empty() { "" } else { " where " + nats.join(", ") }
+        helpers += "\n" + if md.file == 0 { "fn " } else { "pub fn " } + prefix + infer.helper(md.file, p) + params + "() -> " + annotation + promised + " { " + render(body, value.start, value.end) + " }\n"
         parameters = parameters.push(Edit { at: Span { start: ty.end, end: value.end }, text: "" })
       }
     }

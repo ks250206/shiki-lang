@@ -1,0 +1,52 @@
+5
+finish 1 tx-1
+9
+6
+finish 2 tx-2
+-1
+7
+finish 3 tx-3
+-1
+commit 4
+41
+rollback 5
+-1
+rollback 6
+-1
+commit 2
+finish 3 tx-3
+finish 1 tx-1
+21
+finish 3 tx-3
+rollback 2
+finish 1 tx-1
+-1
+commit 1
+rollback 2
+commit 3
+finish 4 tx-4
+finish 11 tx-11
+finish 12 tx-12
+40
+commit 9
+full 90
+memo
+empty
+finish 20 tx-20
+263
+commit 30
+348
+finish 40 tx-40
+commit 50
+507
+Tx invariant failed
+commit 60
+600
+rollback 61
+-100
+rollback 62
+-101
+commit 70
+701
+rollback 71
+-1

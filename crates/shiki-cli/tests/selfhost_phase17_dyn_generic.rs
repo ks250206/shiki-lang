@@ -1044,8 +1044,7 @@ fn main() effects {{ Console }} {{
     }
 }
 
-/// Core has no async method of an object (ADR 0352), so a conversion must not
-/// turn one into a synchronous method.
+/// Both source and instance upcasts preserve async dispatch (ADR 0411).
 #[test]
 fn a_conversion_keeps_async_methods() {
     let Some(case) = Case::new() else { return };
@@ -1081,15 +1080,7 @@ async fn main() effects {{ Console, Async }} {{
         );
         let out = case.run(&["check", "main.shiki"]);
         assert!(out.status.success(), "{name}: {}", text(&out.stderr));
-        for args in NOT_JS {
-            let out = case.run(&[args, &["main.shiki"]].concat());
-            let stderr = text(&out.stderr);
-            assert!(!out.status.success(), "{name} {args:?}: accepted");
-            assert!(
-                stderr.contains("SHK-B001") && !stderr.contains("SHK-T007"),
-                "{name} {args:?}: {stderr}"
-            );
-        }
+        case.prints_on(name, "main.shiki", "4\n", &NOT_JS);
     }
     // Stage 0 runs async methods of objects that are not generic.
     case.write(
@@ -1336,11 +1327,17 @@ fn stage_2_forms_never_fall_back() {
     let Some(case) = imported() else { return };
     for (file, reason, source) in FORMS {
         case.write(file, source);
+        for command in ["fmt", "lint", "doc"] {
+            let out = case.run(&[command, file]);
+            assert!(
+                out.status.success(),
+                "{command} {file}: {}",
+                text(&out.stderr)
+            );
+        }
         for args in [
             &["run", "--pipeline", "legacy"][..],
             &["run", "--target", "native", "--pipeline", "legacy"],
-            &["lint"],
-            &["doc"],
         ] {
             let mut args = args.to_vec();
             args.push(file);

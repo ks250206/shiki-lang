@@ -1375,7 +1375,14 @@ fn main() {}
         ],
     };
     let answer = query_analysis_via_cli(dir.path(), &stage, &request);
-    assert!(answer.diagnostics.is_empty(), "{:?}", answer.diagnostics);
+    assert!(
+        answer
+            .diagnostics
+            .iter()
+            .all(|d| d.severity == "warning" && d.code == "SHK-W006"),
+        "{:?}",
+        answer.diagnostics
+    );
     let symbol = |name: &str| answer.symbols.iter().find(|s| s.name == name).unwrap();
     let signature = |name: &str| symbol(name).signature.as_deref().unwrap_or("").to_owned();
     assert_eq!(symbol("read").effects, ["Both", "m.Store[m.Wrap[Int]]"]);
@@ -1579,7 +1586,7 @@ pub fn missing_eff() {
 
     // 3. Original-source UTF-8 byte spans & P2 Finding 5 (no leaked synthetic symbols/types, full Method range)!
     let transform_src = r#"// 日本語コメントでマルチバイト UTF-8 を検証
-@derive(Display, Ord, Default)
+@derive(Eq, Display, Ord, Default)
 pub struct Point {
   pub x: Int,
   pub y: Int,

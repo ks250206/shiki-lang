@@ -362,12 +362,15 @@ static int show(Sink *file, Slot root) {
       case RECORD:
         c->name = v.owner->descriptor;
         if (v.kind == RECORD && v.u.len == 1 &&
-            (!strncmp(c->name, "quantity:", 9) || !strncmp(c->name, "@quantity:", 10))) {
+            (!strncmp(c->name, "quantity:", 9) || !strncmp(c->name, "@quantity:", 10) ||
+             !strncmp(c->name, "quantity_f32:", 13) || !strncmp(c->name, "@quantity_f32:", 14))) {
 #ifdef SHIKI_BOOTSTRAP_TEXT
-          const char *qdim = c->name[0] == '@' ? c->name + 10 : c->name + 9;
+          const char *qdim = !strncmp(c->name, "@quantity_f32:", 14) ? c->name + 14
+                             : !strncmp(c->name, "quantity_f32:", 13) ? c->name + 13
+                             : c->name[0] == '@' ? c->name + 10 : c->name + 9;
           Slot mag = v.owner->fields[0];
           unsigned char text[384];
-          size_t n = decimal_text(mag.word, text, sizeof text, 0, 2);
+          size_t n = decimal_text(mag.word, text, sizeof text, mag.kind == FLOAT32, 2);
           write_bytes(file, text, n);
           if (qdim[0]) {
             put_byte(' ', file);
@@ -393,8 +396,12 @@ static int show(Sink *file, Slot root) {
                         decimal_text(logical_field(logical_field(v, i), 0).word,
                                      text, sizeof text, 0, 0));
           }
-          put_string(") ", file);
-          put_string(strchr(part.owner->descriptor, ':') + 1, file);
+          const char *qdim = strchr(part.owner->descriptor, ':') + 1;
+          put_byte(')', file);
+          if (qdim[0]) {
+            put_byte(' ', file);
+            put_string(qdim, file);
+          }
           if (!top) {
             free(stack);
             return 1;

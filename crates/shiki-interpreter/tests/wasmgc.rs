@@ -39,12 +39,14 @@ fn typed_prefix_including_recursive_variants() {
                 vec![field(Adt(AdtId(p.adts.len()), vec![param]))],
             ),
         ]),
+        affine: false,
     });
     p.adts.push(shiki_interpreter::ir::Adt {
         module,
         item: name("Node"),
         params: vec![],
         shape: Shape::Record(vec![field(tree.clone())]),
+        affine: false,
     });
     p.traits.push(name("Display"));
     let mut method = core::Function::new(Signature {

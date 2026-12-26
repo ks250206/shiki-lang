@@ -159,6 +159,17 @@ pub const LINT_RULES: &[LintRule] = &[
         name: "lost_groups",
         aliases: &["lost-groups", "group_by_key_map", "group-by-key-map"],
     },
+    LintRule {
+        code: "SHK-W011",
+        name: "unused_result",
+        aliases: &[
+            "unused-result",
+            "discarded_result",
+            "discarded-result",
+            "must_use",
+            "must-use",
+        ],
+    },
 ];
 
 pub fn resolve_lint_rule(key: &str) -> Option<&'static LintRule> {

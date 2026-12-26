@@ -13,6 +13,7 @@ import ir
 import compute_std
 import lexer
 import layout
+import derive
 import ast
 import ast.{Name, Span, TypeExpr, TypeKind, Program, Visibility, Syntax, ExprKind, Pattern}
 import parser
@@ -27,7 +28,7 @@ import suggest
 pub struct Loc { pub file: Int, pub start: Int, pub end: Int }
 
 // A diagnostic of a file.
-pub struct Problem { pub code: String, pub at: Loc, pub message: String }
+pub struct Problem { pub related: Option[Loc], pub code: String, pub at: Loc, pub message: String }
 
 pub fn at(file: Int, s: Span) -> Loc { Loc { file, start: s.start, end: s.end } }
 
@@ -44,6 +45,15 @@ pub fn span_key(file: Int, start: Int, end: Int) -> Int {
     return base | (start << 24) | end
   }
   let generated = base | (1 << 48)
+  // ADR 0400 reserves the last eighth of the virtual position space.
+  // Each method and each node gets its own start, independent of the
+  // target span or the number of concrete uses of a generic type.
+  if start >= derive.BASE && start < derive.BASE + derive.SPACE {
+    assert end >= start && end - start < 65536
+    // Reserve payload tag 111 for derive (layout/comptime use 10,
+    // parser uses 110). Retain ordering by expansion and then by node.
+    return generated | (7 << 45) | ((start - derive.BASE) << 16) | (end - start)
+  }
   if start == -1 {
     assert end >= 0 && end < 4294967296
     return generated | end
@@ -57,13 +67,36 @@ fn packed_spans_keep_generated_positions_distinct() {
   assert span_key(0, 16777215, 16777215) < span_key(0, -1, 0)
   assert span_key(0, -1, 4294967295) < span_key(0, 2147483648, 2147483648)
   assert span_key(0, 2147483648, 2147483649) < span_key(0, 3221225472, 3221225472)
-  assert span_key(0, 3221225472, 3221225472) < span_key(1, 0, 0)
+  assert span_key(0, 3221225472, 3221225472) < span_key(0, derive.BASE, derive.BASE + 1)
+  assert span_key(0, derive.BASE, derive.BASE + 1) < span_key(1, 0, 0)
   assert span_key(16383, 4294967295, 4294967295) > 0
 }
 
 pub fn packed(l: Loc) -> Int { span_key(l.file, l.start, l.end) }
 
-pub fn problem(code: String, at: Loc, message: String) -> Problem { Problem { code, at, message } }
+pub fn problem(code: String, at: Loc, message: String) -> Problem { Problem { code, at, message, related: None } }
+// The variant of these names whose value runs `errdefer` when a block or
+// function ends with it. ADR 0269 counts every enum that has an `Err`, not
+// only `Result`. `lower` and `moves` both ask here.
+pub fn failure(variants: Array[String]) -> Option[Int] {
+  variants.iter().position(fn(name: String) { name.replace("::", ".").replace("@", ".").split(".").last() == Some("Err") })
+}
+
+pub fn is_ghost(f: ast.Function) -> Bool {
+  f.is_lemma || f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "ghost" || a.name.text == "lemma" })
+}
+
+// Whether the clause `id` states a proof that is not run: it has a quantifier
+// or names a function that `proof` accepts. `lower` leaves it out, so `moves`
+// lets it consume nothing.
+pub fn erased(arena: Array[ast.Expr], id: Int, proof: fn(ast.Name) -> Bool) -> Bool {
+  let named = match arena[id].kind {
+    ast.Syntax.Expr(ast.ExprKind.Quantifier(_, _, _)) => return true,
+    ast.Syntax.Expr(ast.ExprKind.Call(n)) | ast.Syntax.Expr(ast.ExprKind.Var(n)) => proof(n),
+    _ => false,
+  }
+  named || arena[id].children.iter().any(fn(child: Int) { erased(arena, child, proof) })
+}
 
 pub struct Module {
   pub file: Int,
@@ -97,6 +130,8 @@ pub struct FnSig {
   pub params: Array[Ty],
   pub result: Ty,
   pub row: Row,
+  // The `where` clause: linear Nats that are each at least zero (ADR 0402).
+  pub nats: Array[Ty],
   pub asynchronous: Bool,
   pub visibility: Visibility,
   pub function: ast.Function,
@@ -190,6 +225,10 @@ pub struct Globals {
   pub parameters: Map[String, Array[String]],
   // The aliases whose targets `lower` is inside.
   pub expanding: Array[String],
+  // What the declaration being checked knows about its Nats: `axis` proves
+  // from it that no written subtraction is negative (ADR 0402). `None` once
+  // the program is checked, when lowering reads the same types again.
+  pub nats: Option[Array[Ty]],
 }
 
 // ------------------------------------------------------------- loading
@@ -276,7 +315,7 @@ fn source_of(l: Loader, path: String) -> Option[String] {
   None
 }
 
-fn located(file: Int, d: lexer.Diagnostic) -> Problem { Problem { code: d.code, at: Loc { file, start: d.start, end: d.end }, message: d.message } }
+fn located(file: Int, d: lexer.Diagnostic) -> Problem { Problem { related: None, code: d.code, at: Loc { file, start: d.start, end: d.end }, message: d.message } }
 
 fn visibility_of(v: Visibility) -> Visibility { v }
 
@@ -435,6 +474,170 @@ fn with_events(program: Program) -> Program {
   }
   let imp = ast.Import { path: EVENTS, alias: Name { text: "#events", span: zero }, names, visibility: Visibility.Private }
   Program { imports: program.imports.push(imp), ..program }
+}
+
+// ADR 0409. Standard one-shot wrappers `Oneshot[T]` (affine) and
+// `MustConsume[T]` (linear), available both in the Stage 2 prelude and via
+// `import std.oneshot`.
+pub const ONESHOT: String = "std.oneshot"
+pub const ONESHOT_SOURCE: String = "module std.oneshot\n\npub affine newtype Oneshot[T] = T\n\nimpl[T] Oneshot[T] {\n  pub fn take(self) -> T { self.value() }\n  pub fn into_inner(self) -> T { self.value() }\n  pub fn map[U](self, f: fn(T) -> U) -> Oneshot[U] { Oneshot(f(self.value())) }\n}\n\npub linear newtype MustConsume[T] = T\n\nimpl[T] MustConsume[T] {\n  pub fn take(self) -> T { self.value() }\n  pub fn into_inner(self) -> T { self.value() }\n  pub fn map[U](self, f: fn(T) -> U) -> MustConsume[U] { MustConsume(f(self.value())) }\n}\n"
+
+// Whether `source` imports `std.oneshot` explicitly (ignoring comments/strings).
+pub fn imports_oneshot(source: String) -> Bool {
+  if !source.contains("std") || !source.contains("oneshot") {
+    return false
+  }
+  let input = lexer.lex(source)
+  let mut words: Array[String] = []
+  for t in input.tokens {
+    if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline || t.kind == lexer.Kind.Eof { continue }
+    words = words.push(lexer.text(input.source, t))
+  }
+  let n = words.len()
+  for i in 0..<n {
+    if words[i] == "std" && i + 2 < n && words[i + 1] == "." && words[i + 2] == "oneshot" {
+      return true
+    }
+  }
+  false
+}
+
+pub fn uses_oneshot(source: String) -> Bool {
+  if !source.contains("Oneshot") && !source.contains("MustConsume") {
+    return false
+  }
+  let input = lexer.lex(source)
+  let mut words: Array[String] = []
+  let mut idents: Array[Bool] = []
+  for t in input.tokens {
+    if t.kind == lexer.Kind.Trivia || t.kind == lexer.Kind.Newline || t.kind == lexer.Kind.Eof { continue }
+    words = words.push(lexer.text(input.source, t))
+    idents = idents.push(t.kind == lexer.Kind.Ident)
+  }
+  let mut shadowed_oneshot = false
+  let mut shadowed_must_consume = false
+  let n = words.len()
+  let mut depth = 0
+  let mut i = 0
+  while i < n {
+    let w = words[i]
+    if w == "{" { depth += 1;
+      i += 1;
+      continue
+    }
+    if w == "}" { if depth > 0 { depth -= 1 };
+      i += 1;
+      continue
+    }
+    if ["struct", "enum", "type", "newtype", "trait", "fn", "const", "effect"].contains(w) && i + 1 < n {
+      if words[i + 1] == "Oneshot" { shadowed_oneshot = true }
+      if words[i + 1] == "MustConsume" { shadowed_must_consume = true }
+      // Scan enum body at brace depth 1 for variant declarations that shadow
+      // `Oneshot` / `MustConsume` (e.g. `enum TimerMode { Oneshot, Periodic }`),
+      // while ignoring payload types inside `(...)` or `{ ... }`.
+      if w == "enum" {
+        let mut j = i + 2
+        if j < n && words[j] == "[" {
+          let mut bd = 0
+          while j < n {
+            if words[j] == "[" { bd += 1 }
+            else if words[j] == "]" {
+              bd -= 1
+              if bd <= 0 { j += 1;
+                break
+              }
+            }
+            j += 1
+          }
+        }
+        if j < n && words[j] == "{" {
+          let mut b = 0
+          let mut p = 0
+          let mut k = 0
+          while j < n {
+            let tw = words[j]
+            if tw == "{" { b += 1 }
+            else if tw == "}" {
+              b -= 1
+              if b <= 0 { break }
+            } else if tw == "(" { p += 1 }
+            else if tw == ")" { if p > 0 { p -= 1 } }
+            else if tw == "[" { k += 1 }
+            else if tw == "]" { if k > 0 { k -= 1 } }
+            else if b == 1 && p == 0 && k == 0 && idents[j] && (j == 0 || words[j - 1] != "@") {
+              if tw == "Oneshot" { shadowed_oneshot = true }
+              if tw == "MustConsume" { shadowed_must_consume = true }
+            }
+            j += 1
+          }
+        }
+      }
+    } else if depth == 0 && w == "import" && i + 1 < n && idents[i + 1] {
+      let mut j = i + 1
+      let mut parts: Array[String] = [words[j]]
+      j += 1
+      while j + 1 < n && words[j] == "." && idents[j + 1] {
+        parts = parts.push(words[j + 1])
+        j += 2
+      }
+      if j + 1 < n && words[j] == "." && words[j + 1] == "{" {
+        let is_std_oneshot = parts.len() == 2 && parts[0] == "std" && parts[1] == "oneshot"
+        let mut m = j + 2
+        while m < n && words[m] != "}" {
+          if !is_std_oneshot && idents[m] {
+            if words[m] == "Oneshot" { shadowed_oneshot = true }
+            if words[m] == "MustConsume" { shadowed_must_consume = true }
+          }
+          m += 1
+        }
+        i = if m < n { m + 1 } else { m }
+        continue
+      } else if j + 1 < n && words[j] == "as" && idents[j + 1] {
+        if words[j + 1] == "Oneshot" { shadowed_oneshot = true }
+        if words[j + 1] == "MustConsume" { shadowed_must_consume = true }
+        i = j + 2
+        continue
+      } else if !parts.is_empty() {
+        let last = parts[parts.len() - 1]
+        if last == "Oneshot" { shadowed_oneshot = true }
+        if last == "MustConsume" { shadowed_must_consume = true }
+        i = j
+        continue
+      }
+    }
+    i += 1
+  }
+  for k in 0..<n {
+    let w = words[k]
+    if idents[k] && (w == "Oneshot" && !shadowed_oneshot || w == "MustConsume" && !shadowed_must_consume) && (k == 0 || words[k - 1] != ".") {
+      return true
+    }
+  }
+  false
+}
+
+fn with_oneshot(program: Program) -> Program {
+  let (kinds, values) = declared(program)
+  let zero = Span { start: 0, end: 0 }
+  let mut names: Array[Name] = []
+  for text in ["Oneshot", "MustConsume"] {
+    let mut taken = kinds.contains_key(text) || values.contains_key(text)
+    for i in program.imports {
+      taken = taken || i.alias.text == text
+      for n in i.names { taken = taken || n.text == text }
+    }
+    if !taken { names = names.push(Name { text, span: zero }) }
+  }
+  let imp = ast.Import { path: ONESHOT, alias: Name { text: "#oneshot", span: zero }, names, visibility: Visibility.Private }
+  Program { imports: program.imports.push(imp), ..program }
+}
+
+pub fn with_builtin_sources(sources: Array[(String, String)]) -> Array[(String, String)] {
+  let has_oneshot = sources.iter().any(fn(item: (String, String)) { item.0 == ONESHOT })
+  if !has_oneshot && sources.iter().any(fn(item: (String, String)) { uses_oneshot(item.1) || imports_oneshot(item.1) }) {
+    return sources.push((ONESHOT, ONESHOT_SOURCE))
+  }
+  sources
 }
 
 fn rgb_fields(node: ast.Expr, fields: Name, keys: Array[String]) -> ast.Expr {
@@ -658,6 +861,7 @@ fn witness_param(g: ast.TypeParam) -> ast.Param {
     name: Name { text: "@" + g.name.text, span: s },
     annotation: Some(TypeExpr { span: s, kind: TypeKind.Named(Name { text: "String", span: s }, []) }),
     borrowed: false,
+    once: false,
     mutable: false,
     default_value: None,
   }
@@ -754,6 +958,22 @@ fn imported_positional(l: Loader, aliases: Map[String, String], selected: Map[St
   None
 }
 
+fn imported_newtype(l: Loader, aliases: Map[String, String], selected: Map[String, String], text: String) -> Bool {
+  let (home, raw) = match imported(l, aliases, selected, text) {
+    Some(found) => found,
+    None => return false,
+  }
+  if raw.contains(".") {
+    return false
+  }
+  for s in home.program.structs {
+    if s.name.text == raw && s.fields.len() == 1 && s.fields[0].name.text == "@inner" {
+      return true
+    }
+  }
+  false
+}
+
 // Where a rewrite adds imports: after the written ones, or after the header.
 pub fn import_site(program: Program, input: lexer.Lexed) -> Int {
   let mut at = 0
@@ -783,6 +1003,7 @@ pub fn order(sources: Array[(String, String)]) -> (Array[Int], Map[String, Progr
 }
 
 pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]) -> (Array[Int], Map[String, Program]) {
+  let sources = with_builtin_sources(sources)
   let mut trees: Map[String, Program] = Map.new()
   let mut index: Map[String, Int] = Map.new()
   let edges = if sources.is_empty() { Map.new() } else { parse_edges(sources[0].0) }
@@ -804,7 +1025,7 @@ pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]
     let from_pkg = packages.get(path).unwrap_or("")
     let mut next: Array[String] = []
     // A module that does not parse is where `load` stops.
-    let parsed = match cached.get(path) { Some(tree) => Ok(tree), None => parser.parse_syntax(source) }
+    let parsed = match cached.get(path) { Some(tree) => Ok(tree), None => parser.discover(source, []) }
     if let Ok(tree) = parsed {
       trees = trees.insert(path, tree)
       for imp in tree.imports {
@@ -815,6 +1036,7 @@ pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]
     }
     if key != "std.octets" && uses_octets(source) { next = next.push("std.octets") }
     if key != EVENTS && uses_events(source) { next = next.push(EVENTS) }
+    if key != ONESHOT && uses_oneshot(source) { next = next.push(ONESHOT) }
     for target in next.iter().rev() {
       if let Some(n) = index.get(target) { pending = pending.push(n) }
     }
@@ -829,138 +1051,9 @@ fn modules_are_ordered_like_the_loader_numbers_them() {
   assert load(sources).unwrap().iter().map(fn(m: Module) { m.path }).collect() == ["@", "a", "c", "b"]
 }
 
-fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(String, Loc)]) -> Result[Loader, Problem] {
-  if file >= 16384 || source.byte_len() >= 16777216 {
-    return Err(problem("SHK-B001", Loc { file, start: 0, end: 0 }, "source exceeds span key limits (16384 files, 16777215 bytes per file)"))
-  }
-  let parsed = match l.parsed.get(path) {
-    Some(tree) => tree,
-    None => match parser.parse_syntax(source) {
-      Ok(p) => p,
-      Err(d) => return Err(located(file, d)),
-    },
-  }
-  let program = if path != "std.octets" && uses_octets(source) && source_of(l, "std.octets").is_some() { with_octets(parsed) } else { parsed }
-  let program = if path != EVENTS && uses_events(source) && source_of(l, EVENTS).is_some() { with_events(program) } else { program }
-  let mut l = l
-  let ancestors = l.active
-  match expected {
-    Some((local, site)) => match program.module_name {
-      Some(name) => if name != local {
-        return Err(problem("SHK-I002", site, "module name does not match '" + local + "'"))
-      },
-      None => (),
-    },
-    None => match program.module_name {
-      Some(name) => { l = Loader { active: l.active.insert(name), ..l } },
-      None => (),
-    },
-  }
-  // `parser::imports`: `import geo.{A}` and `import geo.{B}` share one
-  // hidden alias; any other alias is written once.
-  let mut written: Set[String] = Set.new()
-  let mut hidden: Set[String] = Set.new()
-  for imp in program.imports {
-    if !imp.names.is_empty() && hidden.contains(imp.alias.text) { continue }
-    if written.contains(imp.alias.text) {
-      return Err(problem("SHK-N002", at(file, imp.alias.span), "duplicate import alias"))
-    }
-    written = written.insert(imp.alias.text)
-    if !imp.names.is_empty() { hidden = hidden.insert(imp.alias.text) }
-  }
-  let mut aliases: Map[String, String] = Map.new()
-  let mut selected: Map[String, String] = Map.new()
-  let mut reexports: Map[String, String] = Map.new()
-  let package = l.packages.get(path).unwrap_or("")
-  for imp in program.imports {
-    let site = at(file, imp.alias.span)
-    // Its packet functions trust the bundled modules to pass valid UTF-8.
-    // Other code only gets the Bytes and ByteBuf that with_octets adds.
-    if imp.path == "std.octets" && imp.alias.text != "#octets" && !path.starts_with("std.") {
-      return Err(problem("SHK-I002", site, "cannot import 'std.octets': not found"))
-    }
-    let target = match resolve_target(l.edges, l.by_pkg, package, imp.path) {
-      Some(t) => t,
-      None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
-    }
-    if l.active.contains(target) {
-      return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
-    }
-    if !l.ids.contains_key(target) {
-      if l.active.len() >= 64 {
-        return Err(problem("SHK-I003", site, "import depth limit exceeded"))
-      }
-      // A dependency submodule has a package-local header and a qualified
-      // import path. Keep both in the loader key, preserving source bytes.
-      let mut local = target
-      let mut dep_source = source_of(l, target)
-      if dep_source == None {
-        for (key, text) in l.sources {
-          if key.starts_with(target + "\0") {
-            // A root module can carry only `alias=` tags after its path.
-            let parts = key.split("\0")
-            if !parts[1].starts_with("alias=") { local = parts[1].split("#")[0] }
-            dep_source = Some(text)
-            break
-          }
-        }
-      }
-      let dep = match dep_source {
-        Some(s) => s,
-        None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
-      }
-      let id = l.modules.len()
-      l = Loader { modules: l.modules.push(None), active: l.active.insert(target), ids: l.ids.insert(target, id), ..l }
-      l = visit(l, dep, id, target, Some((local, site)))?
-      l = Loader { active: l.active.remove(target), ..l }
-    }
-    aliases = aliases.insert(imp.alias.text, target)
-    for n in imp.names {
-      // The portable std.bytes aliases name the same records and statics.
-      let home = if target == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { declaring_path(module_at(l, l.ids.get(target).unwrap()), n.text) }
-      selected = selected.insert(n.text, home)
-      if imp.visibility == Visibility.Public { reexports = reexports.insert(n.text, home) }
-    }
-  }
-  // Evaluate after visiting imports, retaining the original DFS file ids.
-  // A module exports only its own constants and explicit public re-exports.
-  let mut imports: Map[String, Option[comptime.Constant]] = Map.new()
-  let mut exports: Map[String, comptime.Constant] = Map.new()
-  let mut libraries: Map[String, comptime.Library] = Map.new()
-  let mut external: Set[String] = Set.new()
-  let mut internal: Set[String] = Set.new()
-  for imp in program.imports {
-    let target = resolve_target(l.edges, l.by_pkg, package, imp.path).unwrap()
-    let dep = module_at(l, l.ids.get(target).unwrap())
-    libraries = libraries.insert(imp.alias.text, l.libraries.get(target).unwrap())
-    if dep.package != package { external = external.insert(imp.alias.text) }
-    let constants = l.constants.get(target).unwrap()
-    for (name, value) in constants.iter() {
-      let visibility = dep.values.get(name)
-      let foreign = visibility == Some(Visibility.Package) && dep.package != package
-      let visible = if foreign || visibility == Some(Visibility.Private) { None } else { Some(value) }
-      let known = if imp.names.is_empty() { imp.alias.text + "::" + name } else { name }
-      if imp.names.is_empty() {
-        imports = imports.insert(known, visible)
-        if foreign { internal = internal.insert(known) }
-      } else if imp.names.iter().any(fn(n: Name) { n.text == name }) {
-        imports = imports.insert(known, visible)
-        if foreign { internal = internal.insert(known) }
-        if imp.visibility == Visibility.Public && visibility == Some(Visibility.Public) {
-          exports = exports.insert(name, value)
-        }
-      }
-    }
-  }
-  let evaluated = match comptime.evaluate_loaded(program, file, comptime.MacroImports { libraries, external, internal }, imports) {
-    Ok(e) => e,
-    Err(d) => {
-      let (owner, issue) = comptime.diagnostic_location(file, d)
-      return Err(located(owner, issue))
-    },
-  }
-  let defines_macros = !program.macros.is_empty()
-  let program = evaluated.program
+// Use the same two passes for the module and each isolated template arena.
+fn normalize_imports(l: Loader, file: Int, package: String, program: Program, imports: Map[String, String], selected: Map[String, String]) -> Result[(Array[ast.Expr], Map[String, String]), Problem] {
+  let mut aliases = imports
   // ADR 0119. Imported associated functions can look like methods or
   // built-in calls (e.g. a selected Watch.new). Only a method has a
   // receiver child. Keep the written owner for origin() to qualify.
@@ -1108,9 +1201,250 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
           arena[index] = ast.Expr { kind: Syntax.Expr(ExprKind.Record(ast.RecordKind.Struct, [], n, [])), children: [], ..node }
         }
       },
+      Syntax.Pat(Pattern.Variant(n)) => {
+        if imported_newtype(l, aliases, selected, n.text) {
+          let mut keys: Array[String] = []
+          if !node.children.is_empty() {
+            keys = keys.push("@inner")
+            for k in 1..<node.children.len() { keys = keys.push(k.to_string()) }
+          }
+          arena[index] = ast.Expr { kind: Syntax.Pat(Pattern.Record(n, false, keys)), ..node }
+        }
+      },
       _ => (),
     }
   }
+  Ok((arena, aliases))
+}
+
+@test
+fn oneshot_shadowing_and_file_order_alignment() {
+  // P1-1: enum variants, non-std.oneshot selective imports, and aliases shadow prelude names.
+  assert !uses_oneshot("enum TimerMode { Oneshot, Periodic }\nfn f() -> TimerMode { Oneshot }\n")
+  assert !uses_oneshot("import chan.{Oneshot}\nfn f() { let _ = Oneshot }\n")
+  assert !uses_oneshot("import foo as Oneshot\nfn f() { let _ = Oneshot.x }\n")
+  assert !uses_oneshot("import foo.MustConsume\nfn f() { let _ = MustConsume.x }\n")
+  assert uses_oneshot("enum Holder { Wrap(Oneshot[Int]) }\n")
+  assert uses_oneshot("import std.oneshot\nfn f() -> Int { Oneshot(1).take() }\n")
+  assert imports_oneshot("import std.oneshot\nfn f() -> Int { oneshot.Oneshot(1).take() }\n")
+
+  // P2-4 & P2-5: order() and load() agree on module numbering when Broadcast
+  // (EVENTS) and Oneshot (ONESHOT) coexist or when an imported module uses Oneshot.
+  let both_sources = [("@", "fn f(r: BroadcastRecv[Int]) -> Int { let o = Oneshot(1)\n match r { Item(x) => x + o.take(), _ => o.take() } }\n"), (EVENTS, EVENTS_SOURCE), (ONESHOT, ONESHOT_SOURCE)]
+  let (ord, _) = order(both_sources)
+  assert ord == [0, 1, 2]
+  assert load(both_sources).unwrap().iter().map(fn(m: Module) { m.path }).collect() == ["@", EVENTS, ONESHOT]
+
+  let multi = [("@", "import a\nimport b\nfn f() -> Int { a.get() + b.get() }\n"), ("a", "module a\npub fn get() -> Int { Oneshot(1).take() }\n"), ("b", "module b\npub fn get() -> Int { 2 }\n")]
+  let (mord, _) = order(multi)
+  // `with_builtin_sources` appends ONESHOT at index 3; DFS visits @(0), a(1), ONESHOT(3), b(2).
+  assert mord == [0, 1, 3, 2]
+  assert load(multi).unwrap().iter().map(fn(m: Module) { m.path }).collect() == ["@", "a", ONESHOT, "b"]
+}
+
+fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(String, Loc)]) -> Result[Loader, Problem] {
+  if file >= 16384 || source.byte_len() >= 16777216 {
+    return Err(problem("SHK-B001", Loc { file, start: 0, end: 0 }, "source exceeds span key limits (16384 files, 16777215 bytes per file)"))
+  }
+  let parsed = match l.parsed.get(path) {
+    Some(tree) => tree,
+    None => match parser.discover(source, []) {
+      Ok(p) => p,
+      Err(d) => return Err(located(file, d)),
+    },
+  }
+  let program = if path != "std.octets" && uses_octets(source) && source_of(l, "std.octets").is_some() { with_octets(parsed) } else { parsed }
+  let program = if path != EVENTS && uses_events(source) && source_of(l, EVENTS).is_some() { with_events(program) } else { program }
+  let program = if path != ONESHOT && uses_oneshot(source) && source_of(l, ONESHOT).is_some() { with_oneshot(program) } else { program }
+  let mut l = l
+  let ancestors = l.active
+  match expected {
+    Some((local, site)) => match program.module_name {
+      Some(name) => if name != local {
+        return Err(problem("SHK-I002", site, "module name does not match '" + local + "'"))
+      },
+      None => (),
+    },
+    None => match program.module_name {
+      Some(name) => { l = Loader { active: l.active.insert(name), ..l } },
+      None => (),
+    },
+  }
+  // `parser::imports`: `import geo.{A}` and `import geo.{B}` share one
+  // hidden alias; any other alias is written once.
+  let mut written: Set[String] = Set.new()
+  let mut hidden: Set[String] = Set.new()
+  for imp in program.imports {
+    if !imp.names.is_empty() && hidden.contains(imp.alias.text) { continue }
+    if written.contains(imp.alias.text) {
+      return Err(problem("SHK-N002", at(file, imp.alias.span), "duplicate import alias"))
+    }
+    written = written.insert(imp.alias.text)
+    if !imp.names.is_empty() { hidden = hidden.insert(imp.alias.text) }
+  }
+  let mut aliases: Map[String, String] = Map.new()
+  let mut selected: Map[String, String] = Map.new()
+  let mut reexports: Map[String, String] = Map.new()
+  let package = l.packages.get(path).unwrap_or("")
+  for imp in program.imports {
+    let site = at(file, imp.alias.span)
+    // Its packet functions trust the bundled modules to pass valid UTF-8.
+    // Other code only gets the Bytes and ByteBuf that with_octets adds.
+    if imp.path == "std.octets" && imp.alias.text != "#octets" && !path.starts_with("std.") {
+      return Err(problem("SHK-I002", site, "cannot import 'std.octets': not found"))
+    }
+    let target = match resolve_target(l.edges, l.by_pkg, package, imp.path) {
+      Some(t) => t,
+      None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
+    }
+    if l.active.contains(target) {
+      return Err(problem("SHK-I003", site, "cyclic import of '" + imp.path + "'"))
+    }
+    if !l.ids.contains_key(target) {
+      if l.active.len() >= 64 {
+        return Err(problem("SHK-I003", site, "import depth limit exceeded"))
+      }
+      // A dependency submodule has a package-local header and a qualified
+      // import path. Keep both in the loader key, preserving source bytes.
+      let mut local = target
+      let mut dep_source = source_of(l, target)
+      if dep_source == None {
+        for (key, text) in l.sources {
+          if key.starts_with(target + "\0") {
+            // A root module can carry only `alias=` tags after its path.
+            let parts = key.split("\0")
+            if !parts[1].starts_with("alias=") { local = parts[1].split("#")[0] }
+            dep_source = Some(text)
+            break
+          }
+        }
+      }
+      let dep = match dep_source {
+        Some(s) => s,
+        None => return Err(problem("SHK-I002", site, "cannot import '" + imp.path + "': not found")),
+      }
+      let id = l.modules.len()
+      l = Loader { modules: l.modules.push(None), active: l.active.insert(target), ids: l.ids.insert(target, id), ..l }
+      l = visit(l, dep, id, target, Some((local, site)))?
+      l = Loader { active: l.active.remove(target), ..l }
+    }
+    aliases = aliases.insert(imp.alias.text, target)
+    for n in imp.names {
+      // The portable std.bytes aliases name the same records and statics.
+      let home = if target == "std.bytes" && signatures.octet_types().contains(n.text) && l.ids.contains_key("std.octets") { "std.octets" } else { declaring_path(module_at(l, l.ids.get(target).unwrap()), n.text) }
+      selected = selected.insert(n.text, home)
+      if imp.visibility == Visibility.Public { reexports = reexports.insert(n.text, home) }
+    }
+  }
+  // Unit scales and user dimensions are needed when lowering the syntax of
+  // constructors and conversion methods, including methods whose argument parsed as a value.
+  let mut measures: Map[String, ast.UnitAlias] = Map.new()
+  for imp in program.imports {
+    let dep = module_at(l, l.ids.get(aliases.get(imp.alias.text).unwrap()).unwrap())
+    let mut available = dep.program.unit_aliases
+    for d in dep.program.dimensions {
+      available = available.push(ast.UnitAlias { name: d.name, dimension: d.id, scale: 1.0, visibility: d.visibility })
+    }
+    for (key, owner) in dep.reexports.iter() {
+      let home = module_at(l, l.ids.get(owner).unwrap())
+      for u in home.program.unit_aliases { if u.name.text == key { available = available.push(u) } }
+      for d in home.program.dimensions {
+        if d.name.text == key {
+          available = available.push(ast.UnitAlias { name: d.name, dimension: d.id, scale: 1.0, visibility: d.visibility })
+        }
+      }
+    }
+    for u in available {
+      let key = u.name.text
+      let qualified = imp.names.is_empty()
+      if !qualified && !imp.names.iter().any(fn(n: Name) { n.text == key }) { continue }
+      if let Some(reason) = hidden_name(dep, u.visibility, package) {
+        if qualified { continue }
+        return Err(problem("SHK-N004", at(file, imp.alias.span), "'" + imp.path + "." + key + "' is " + reason))
+      }
+      if !qualified && measures.contains_key(key) {
+        return Err(problem("SHK-N002", at(file, imp.alias.span), "'" + key + "' is imported or declared twice"))
+      }
+      measures = measures.insert(if qualified { imp.alias.text + "." + key } else { key }, u)
+    }
+  }
+  let program = if program.deferred_units || !measures.is_empty() {
+    let mut implicit: Array[(String, String)] = []
+    for imp in parsed.imports {
+      if imp.alias.span.end == 0 { implicit = implicit.push((imp.alias.text, imp.path)) }
+    }
+    let full = match parser.parse_units(source, implicit, path, measures) { Ok(tree) => tree, Err(d) => return Err(located(file, d)) }
+    Program { imports: program.imports, ..full }
+  } else { program }
+  if !program.dimensions.is_empty() || !program.unit_aliases.is_empty() || !measures.is_empty() {
+    let mut taken = written
+    for n in declared_names(program) {
+      taken = taken.insert(n.text)
+      if measures.contains_key(n.text) {
+        return Err(problem("SHK-N002", at(file, n.span), "declaration conflicts with imported SI unit '" + n.text + "'"))
+      }
+    }
+    for d in program.dimensions {
+      if taken.contains(d.name.text) || PRELUDE_TYPES.contains(d.name.text) || program.macros.iter().any(fn(f: ast.Function) { f.signature.name.text == d.name.text }) {
+        return Err(problem("SHK-N002", at(file, d.name.span), "conflicting dimension declaration '" + d.name.text + "'"))
+      }
+    }
+    for u in program.unit_aliases {
+      if taken.contains(u.name.text) || PRELUDE_TYPES.contains(u.name.text) || program.macros.iter().any(fn(f: ast.Function) { f.signature.name.text == u.name.text }) {
+        return Err(problem("SHK-N002", at(file, u.name.span), "conflicting SI unit declaration '" + u.name.text + "'"))
+      }
+    }
+  }
+  // Evaluate after visiting imports, retaining the original DFS file ids.
+  // A module exports only its own constants and explicit public re-exports.
+  let mut imports: Map[String, Option[comptime.Constant]] = Map.new()
+  let mut exports: Map[String, comptime.Constant] = Map.new()
+  let mut libraries: Map[String, comptime.Library] = Map.new()
+  let mut external: Set[String] = Set.new()
+  let mut internal: Set[String] = Set.new()
+  for imp in program.imports {
+    let target = resolve_target(l.edges, l.by_pkg, package, imp.path).unwrap()
+    let dep = module_at(l, l.ids.get(target).unwrap())
+    libraries = libraries.insert(imp.alias.text, l.libraries.get(target).unwrap())
+    if dep.package != package { external = external.insert(imp.alias.text) }
+    let constants = l.constants.get(target).unwrap()
+    for (name, value) in constants.iter() {
+      let visibility = dep.values.get(name)
+      let foreign = visibility == Some(Visibility.Package) && dep.package != package
+      let visible = if foreign || visibility == Some(Visibility.Private) { None } else { Some(value) }
+      let known = if imp.names.is_empty() { imp.alias.text + "::" + name } else { name }
+      if imp.names.is_empty() {
+        imports = imports.insert(known, visible)
+        if foreign { internal = internal.insert(known) }
+      } else if imp.names.iter().any(fn(n: Name) { n.text == name }) {
+        imports = imports.insert(known, visible)
+        if foreign { internal = internal.insert(known) }
+        if imp.visibility == Visibility.Public && visibility == Some(Visibility.Public) {
+          exports = exports.insert(name, value)
+        }
+      }
+    }
+  }
+  let evaluated = match comptime.evaluate_loaded(program, file, comptime.MacroImports { libraries, external, internal }, imports) {
+    Ok(e) => e,
+    Err(d) => {
+      let (owner, issue) = comptime.diagnostic_location(file, d)
+      return Err(located(owner, issue))
+    },
+  }
+  let defines_macros = !program.macros.is_empty()
+  let program = evaluated.program
+  let (arena, next_aliases) = normalize_imports(l, file, package, program, aliases, selected)?
+  aliases = next_aliases
+  let mut derivations = program.derivations
+  for i in 0..<derivations.len() {
+    let t = derivations[i]
+    let body = Program { functions: t.methods, impls: [], traits: [], consts: [], arena: t.arena, ..program }
+    let (nodes, updated) = normalize_imports(l, file, package, body, aliases, selected)?
+    aliases = updated
+    derivations[i] = ast.Derivation { arena: nodes, ..t }
+  }
+  let program = Program { derivations, ..program }
   let program = add_imported_witnesses(l, Program { arena, ..program }, aliases, selected)
   let (kinds, values) = declared(program)
   let prefix = if file == 0 { "" } else { path + "." }
@@ -1129,7 +1463,179 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   l.libraries = l.libraries.insert(path, evaluated.library)
   l.constants = l.constants.insert(path, exports)
   link(l, file)?
+  let linked = module_at(l, file)
+  if !linked.program.derivations.is_empty() || linked.program.impls.iter().any(fn(item: ast.Impl) { item.derived }) {
+    let expanded = expand_derivations(l, linked)?
+    l.modules[file] = Some(expanded)
+  }
   Ok(Loader { active: ancestors, ..l })
+}
+
+// The normal checker reports errors at generated names and expressions.
+// Recover the argument and the defining method even across module boundaries.
+pub fn derive_problem(modules: Array[Module], d: Problem) -> Problem {
+  if d.at.file < 0 || d.at.file >= modules.len() || d.related != None {
+    return d
+  }
+  for x in modules[d.at.file].program.expansions {
+    if d.at.start >= x.range.start && d.at.start < x.range.end || d.at.start == x.argument.start && d.at.end == x.argument.end {
+      let related = if x.home < 0 { None } else { Some(at(x.home, x.body)) }
+      return Problem { at: at(d.at.file, x.argument), related, ..d }
+    }
+  }
+  d
+}
+
+fn derive_shape(p: Program, item: ast.Impl, builtin: Bool) -> derive.Shape {
+  let raw = head(item.target)
+  for r in p.structs {
+    if r.name.text == raw {
+      let refined = !builtin && r.fields.len() == 1 && r.fields[0].name.text == "@inner" && p.functions.iter().any(fn(f: ast.Function) { f.signature.name.text == raw + "@try_from" && f.signature.name.span == r.name.span })
+      return derive.Shape { key: r.name, fields: r.fields, variants: None, validated: refined || !r.invariants.is_empty(), named_fields: Map.new() }
+    }
+  }
+  for e in p.enums {
+    if e.name.text != raw { continue }
+    let variants = e.variants
+    let mut named_fields: Map[String, Array[ast.Field]] = Map.new()
+    // A named payload has a private record in the executable AST. Reflect
+    // its written fields, preserving the record for structural folds.
+    if !builtin {
+      for j in 0..<variants.len() {
+        let v = variants[j]
+        if v.fields.len() != 1 || !v.fields[0].name.text.contains("@") { continue }
+        for r in p.structs {
+          if r.name.text == v.fields[0].name.text { named_fields = named_fields.insert(v.name.text, r.fields) }
+        }
+      }
+    }
+    return derive.Shape { key: e.name, fields: [], variants: Some(variants), validated: false, named_fields }
+  }
+  panic("missing derive target")
+}
+
+// A definition's imports are already resolved. Rebind only the identifiers
+// from the template, using aliases that cannot be written in source.
+fn definition_scope(md: Module, home: Module) -> (Map[String, String], derive.Scope) {
+  let mut names: Map[String, String] = Map.new()
+  let mut aliases = md.aliases
+  let mut imports: Map[String, String] = Map.new()
+  if md.file != home.file {
+    let prefix = "#derive" + home.file.to_string()
+    aliases = aliases.insert(prefix, home.path)
+    // Unbound names must not start resolving just because the caller has
+    // a homonym. Keep built-ins distinct until the defining scope below
+    // overrides them with its own declarations and imports.
+    for name in md.types.keys().chain(md.values.keys()).chain(md.selected.keys()) {
+      if PRELUDE_TYPES.contains(name) { continue }
+      let identity = if name == "format" { "#format" } else if ["Display", "Eq", "Hash", "Ord", "Default", "Send", "Sync", "Parse", "Codec"].contains(name) { "#standard." + name } else { "#unbound:" + name }
+      names = names.insert(name, identity)
+    }
+    for name in home.types.keys().chain(home.values.keys()) { names = names.insert(name, prefix + "::" + name) }
+    for (name, path) in home.selected.iter() {
+      let key = prefix + ":" + name
+      aliases = aliases.insert(key, path)
+      names = names.insert(name, key + "::" + name)
+    }
+    for (alias, path) in home.aliases.iter() {
+      let key = prefix + ":" + alias
+      aliases = aliases.insert(key, path)
+      imports = imports.insert(alias, key)
+    }
+  }
+  (aliases, derive.Scope { names, aliases: imports, source: md.program.cst.input.source, standard: false })
+}
+
+fn expand_derivations(l: Loader, md: Module) -> Result[Module, Problem] {
+  let p = md.program
+  let mut seen: Set[String] = Set.new()
+  for t in p.derivations {
+    let name = t.name.text
+    let site = at(md.file, t.name.span)
+    if ["Eq", "Hash", "Ord", "Default", "Display"].contains(name) {
+      return Err(problem("SHK-T007", site, "cannot redefine a standard derive template"))
+    }
+    seen = unique(seen, name, site)?
+    if md.types.contains_key(t.parameter.text) || md.selected.contains_key(t.parameter.text) || PRELUDE_TYPES.contains(t.parameter.text) {
+      return Err(problem("SHK-T007", at(md.file, t.parameter.span), "a derive target must be a fresh type parameter"))
+    }
+    if !p.traits.iter().any(fn(tr: ast.Trait) { tr.name.text == name }) {
+      return Err(problem("SHK-T007", site, "derive requires an existing trait of this module: " + name))
+    }
+  }
+  // Layout and comptime allocate from 2^31 upwards. Their generated
+  // regions must end before the parser's band even for hostile input.
+  for (range, _) in p.synthetic {
+    if range.end >= 3221225472 {
+      return Err(problem("SHK-T007", Loc { file: md.file, start: 0, end: 0 }, "generated span budget exceeded"))
+    }
+  }
+  let mut standard: Array[ast.Derivation] = []
+  let mut next = derive.BASE
+  let mut user_slots = 0
+  let mut arena = p.arena
+  let mut impls = p.impls
+  let mut expansions = p.expansions
+  let mut aliases = md.aliases
+  for index in 0..<impls.len() {
+    let item = impls[index]
+    if !item.derived || !item.methods.is_empty() { continue }
+    let name = interface_name(item)
+    if ["Eq", "Hash", "Display"].contains(name) { continue }
+    let argument = item.interface.unwrap().span
+    let site = at(md.file, argument)
+    let builtin = name == "Ord" || name == "Default"
+    if builtin && standard.is_empty() {
+      standard = parser.parse_with(derive.STANDARD, []).unwrap().derivations
+    }
+    let (home, raw) = if builtin { (md, name) } else { imported(l, md.aliases, md.selected, name).unwrap_or((md, name)) }
+    let templates = if builtin { standard } else { home.program.derivations }
+    let template = templates.iter().find(fn(t: ast.Derivation) { t.name.text == raw }).ok_or(problem("SHK-T007", site, "cannot derive '" + name + "'; no visible derive template"))?
+    if home.file != md.file && !builtin {
+      if let Some(reason) = hidden_name(home, template.visibility, md.package) {
+        return Err(problem("SHK-N004", site, "derive template '" + name + "' is " + reason))
+      }
+    }
+    let (imports, scope) = definition_scope(Module { aliases, ..md }, if builtin { md } else { home })
+    aliases = imports
+    let shape = derive_shape(p, item, builtin)
+    let out = match derive.instantiate(arena, item, template, shape, derive.Scope { standard: builtin, ..scope }, next) {
+      Ok(out) => out,
+      Err(d) => {
+        let related = if builtin { None } else { Some(Loc { file: home.file, start: d.start, end: d.end }) }
+        return Err(Problem { code: d.code, at: site, related, message: d.message })
+      },
+    }
+    if !builtin { user_slots += out.next - next }
+    if user_slots > 65536 || out.next - derive.BASE > derive.SPACE {
+      return Err(problem("SHK-T007", site, "derive module expansion budget exceeded"))
+    }
+    let mut methods = out.item.methods
+    let mut first = next
+    for j in 0..<methods.len() {
+      let f = methods[j]
+      let sig = f.signature
+      let last = sig.name.span.end + sig.params.len()
+      let body = template.arena[template.methods[j].body].span
+      expansions = expansions.push(ast.Expansion { range: Span { start: first, end: last }, argument, home: if builtin { -1 } else { home.file }, body })
+      first = last
+      if sig.params.is_empty() || sig.params[0].name.text != "self" {
+        let mut params = sig.params
+        for g in item.generics { if !g.constant { params = params.push(witness_param(g)) } }
+        methods[j] = ast.Function { signature: ast.Prototype { params, ..sig }, ..f }
+      }
+    }
+    arena = out.arena
+    let target = if builtin { item.target } else {
+      match item.target.kind {
+        TypeKind.Named(n, args) => TypeExpr { span: argument, kind: TypeKind.Named(Name { span: argument, ..n }, args) },
+        _ => item.target,
+      }
+    }
+    impls[index] = ast.Impl { methods, target, ..out.item }
+    next = out.next
+  }
+  Ok(Module { aliases, program: Program { arena, impls, expansions, ..p }, ..md })
 }
 
 // ------------------------------------------------------------- linking
@@ -1247,6 +1753,20 @@ fn linked_type(l: Loader, file: Int, t: TypeExpr) -> Result[Unit, Problem] {
       for b in bounds { linked_type(l, file, b)? }
       Ok(())
     },
+    TypeKind.NatArith(_, a, b) => {
+      linked_nat(l, file, a)?
+      linked_nat(l, file, b)
+    },
+    _ => Ok(()),
+  }
+}
+
+// A name inside Nat arithmetic is a const parameter or a constant, never a
+// type. `axis` diagnoses any other; only a module must be linked here.
+fn linked_nat(l: Loader, file: Int, t: TypeExpr) -> Result[Unit, Problem] {
+  match t.kind {
+    TypeKind.Named(n, _) if n.text.contains("::") => linked(l, file, n, "value"),
+    TypeKind.NatArith(_, _, _) => linked_type(l, file, t),
     _ => Ok(()),
   }
 }
@@ -1259,6 +1779,10 @@ fn linked_prototype(l: Loader, file: Int, f: ast.Prototype) -> Result[Unit, Prob
     }
   }
   linked_row(l, file, f.effect_row)?
+  for n in f.nats {
+    linked_nat(l, file, n.left)?
+    linked_nat(l, file, n.right)?
+  }
   match f.result {
     Some(t) => linked_type(l, file, t),
     None => Ok(()),
@@ -1535,6 +2059,9 @@ fn link(l: Loader, file: Int) -> Result[Unit, Problem] {
     for req in t.methods { linked_prototype(l, file, req)? }
     for d in t.defaults { linked_function(l, file, p.arena, d)? }
   }
+  for t in p.derivations {
+    for f in t.methods { linked_function(l, file, t.arena, f)? }
+  }
   for f in p.functions { linked_function(l, file, p.arena, f)? }
   for i in p.impls {
     linked_type(l, file, i.target)?
@@ -1561,7 +2088,13 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
       }
       seen = seen.insert(n.text)
       let home = module_at(l, l.ids.get(declaring_path(dep, n.text)).unwrap())
-      let visible = [home.types.get(n.text), home.values.get(n.text)]
+      let mut visible = [home.types.get(n.text), home.values.get(n.text)]
+      for d in home.program.dimensions {
+        if d.name.text == n.text { visible = visible.push(Some(d.visibility)) }
+      }
+      for u in home.program.unit_aliases {
+        if u.name.text == n.text { visible = visible.push(Some(u.visibility)) }
+      }
       let vis = comptime.macro_visibility(l.libraries.get(target).unwrap(), n.text)
       if vis.is_some() && imp.visibility == Visibility.Public && visible[0] == None && visible[1] == None {
         return Err(problem("SHK-P001", site, "`pub import` cannot re-export the macro '" + n.text + "'; importers import it from " + imp.path + " itself"))
@@ -1573,7 +2106,7 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
       if vis == Some(Visibility.Private) {
         return Err(problem("SHK-N004", site, "'" + imp.path + "." + n.text + "' is private"))
       }
-      if visible[0] == None && visible[1] == None {
+      if visible.len() == 2 && visible[0] == None && visible[1] == None {
         return Err(problem("SHK-N001", site, "unknown name '" + imp.path + "." + n.text + "'"))
       }
       let mut reason: Option[String] = None
@@ -1610,11 +2143,15 @@ pub fn load(sources: Array[(String, String)]) -> Result[Array[Module], Problem] 
 // name one package differently, so `path` does not identify it. Every
 // `\0alias=local#id` after it is another name of the same physical file.
 pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program]) -> Result[Array[Module], Problem] {
+  let sources = with_builtin_sources(sources)
   let (root_key, entry) = sources[0]
   let edges = parse_edges(root_key)
   let (packages, by_pkg) = build_package_tables(sources)
-  let l = Loader { parsed, sources, packages, edges, by_pkg, libraries: Map.new(), constants: Map.new(), modules: [None], active: Set.new(), ids: Map.new() }
-  let mut l = visit(l, entry, 0, "@", None)?
+  let root_path = if root_key.starts_with("std.") { root_key.split("\0")[0] } else { "@" }
+  let init_ids = if root_path == "@" { Map.new() } else { Map.new().insert(root_path, 0) }
+  let init_active = if root_path == "@" { Set.new() } else { Set.new().insert(root_path) }
+  let l = Loader { parsed, sources, packages, edges, by_pkg, libraries: Map.new(), constants: Map.new(), modules: [None], active: init_active, ids: init_ids }
+  let mut l = visit(l, entry, 0, root_path, None)?
   if let Some(prelude) = source_of(l, "<prelude>") {
     let id = l.modules.len()
     l = visit(Loader { modules: l.modules.push(None), ..l }, prelude, id, "<prelude>", None)?
@@ -2267,6 +2804,7 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
       Ok(Ty.TyDyn(types.TraitRef { args, ..types.trait_ref(q, markers.contains("Send"), markers.contains("Sync")) }))
     },
     TypeKind.Const(n) => Err(problem("SHK-T002", at(file, n.span), "expected a type, found Nat")),
+    TypeKind.NatArith(_, _, _) => Err(problem("SHK-T002", at(file, t.span), "expected a type, found Nat arithmetic; only a const Nat argument takes it")),
     TypeKind.Projection(a, b) => Ok(Ty.TyProj(a.text, b.text)),
     TypeKind.Named(n, args) => {
       let text = n.text
@@ -2304,7 +2842,9 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
               if g.expanding.len() >= 64 || g.expanding.contains(q) {
                 return Err(problem("SHK-T002", at(file, n.span), "cyclic or deeply nested type alias"))
               }
-              let target = lower(Globals { expanding: g.expanding.push(q), ..g }, alias.home, alias.generics, alias.target)?
+              // The target knows nothing about the caller's parameters.
+              let scoped = if g.nats == None || !has_nat(alias.generics) { g } else { Globals { nats: Some([]), ..g } }
+              let target = lower(Globals { expanding: g.expanding.push(q), ..scoped }, alias.home, alias.generics, alias.target)?
               return checked_shape(types.substitute(target, alias.generics, lowered), at(file, n.span))
             },
             None => (),
@@ -2326,6 +2866,9 @@ pub fn lower(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result
 fn argument_count(site: Loc, text: String) -> Problem { problem("SHK-T002", site, "wrong number of type arguments for " + text.replace("::", ".")) }
 
 fn checked_shape(t: Ty, site: Loc) -> Result[Ty, Problem] {
+  if let Some(message) = types.nat_range_error(t) {
+    return Err(problem("SHK-T009", site, message))
+  }
   if let Ty.TyNamed(key, _) = t {
     if ["Tensor", "Vector", "Matrix"].contains(key) && types.shape_size(t) == 0 {
       return Err(problem("SHK-T009", site, "expected " + (if key == "Tensor" { "1–8 " } else { "" }) + "positive dimensions and at most 1048576 elements"))
@@ -2338,9 +2881,82 @@ fn decimal_nat_text(w: String) -> Bool {
   !w.is_empty() && w.chars().all(fn(c: Char) { c >= '0' && c <= '9' })
 }
 
+fn has_nat(generics: Array[String]) -> Bool { generics.iter().any(fn(n: String) { n.starts_with("$") }) }
+
+// Combine two Nats into the normal form of ADR 0402. The type system decides
+// equality of linear expressions only, so nothing else has a form.
+fn nat_operation(g: Globals, site: Loc, op: String, a: Ty, b: Ty) -> Result[Ty, Problem] {
+  let written = fn() {
+    let side = fn(t: Ty) { if types.is_nat_sum(t) { "(" + types.show(t) + ")" } else { types.show(t) } }
+    side(a) + " " + op + " " + side(b)
+  }
+  let value = match op {
+    "+" => types.nat_add(a, b),
+    "-" => {
+      let difference = types.nat_sub(a, b)
+      if let Some(facts) = g.nats {
+        if !types.nat_proves(facts, difference) {
+          let hint = if types.nat_value(difference) == None { "; it needs `where " + types.show_fact(difference) + "`, which a function or method declares" } else { "" }
+          return Err(problem("SHK-T009", site, "const Nat subtraction '" + written() + "' can be negative" + hint))
+        }
+      }
+      difference
+    },
+    "*" => match (types.nat_value(a), types.nat_value(b)) {
+      (Some(k), _) => types.nat_scale(k, b),
+      (_, Some(k)) => types.nat_scale(k, a),
+      _ => return Err(problem("SHK-T002", site, "const Nat product '" + written() + "' is not linear: one factor must be a constant")),
+    },
+    _ => return Err(problem("SHK-T002", site, "const Nat arithmetic has no '" + op + "': only `+`, `-` and multiplication by a constant are linear")),
+  }
+  // A `where` clause compares integers, so only its written terms are Nats.
+  if types.nat_value(value) == Some(types.NAT_OVERFLOW) || g.nats != None && types.nat_out_of_range(value) != None {
+    return Err(problem("SHK-T002", site, "const Nat expression '" + written() + "' is out of range (expected 0..=4294967295)"))
+  }
+  Ok(value)
+}
+
+// The facts of a `where` clause, each a linear Nat that is at least zero.
+fn nat_facts(g: Globals, m: Int, generics: Array[String], bounds: Array[ast.NatBound]) -> Result[Array[Ty], Problem] {
+  let mut out: Array[Ty] = []
+  if !bounds.is_empty() && !has_nat(generics) {
+    return Err(problem("SHK-T002", at(g.modules[m].file, bounds[0].op.span), "a `where` clause compares const Nat parameters, and this function has none"))
+  }
+  // The clause is what proves a subtraction, so it needs no proof itself.
+  let free = Globals { nats: None, ..g }
+  for b in bounds {
+    let left = axis(free, m, generics, b.left)?
+    let right = axis(free, m, generics, b.right)?
+    let one = Ty.TyNat(1)
+    let facts = match b.op.text {
+      ">=" => [types.nat_sub(left, right)],
+      ">" => [types.nat_sub(types.nat_sub(left, right), one)],
+      "<=" => [types.nat_sub(right, left)],
+      "<" => [types.nat_sub(types.nat_sub(right, left), one)],
+      _ => [types.nat_sub(left, right), types.nat_sub(right, left)],
+    }
+    for f in facts {
+      if f == Ty.TyNat(types.NAT_OVERFLOW) {
+        return Err(problem("SHK-T002", at(g.modules[m].file, b.op.span), "const Nat arithmetic overflows (expected 0..=4294967295)"))
+      }
+      out = out.push(f)
+    }
+  }
+  Ok(out)
+}
+
 pub fn axis(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
+  // `f[N + 1](x)` parses as an index, whose length the parser does not limit.
+  if ast.nat_operators(t) > ast.NAT_OPERATORS {
+    return Err(problem("SHK-P001", at(g.modules[m].file, t.span), ast.NAT_TOO_LONG))
+  }
+  nat_term(g, m, generics, t)
+}
+
+fn nat_term(g: Globals, m: Int, generics: Array[String], t: TypeExpr) -> Result[Ty, Problem] {
   let site = at(g.modules[m].file, t.span)
   match t.kind {
+    TypeKind.NatArith(op, a, b) => return nat_operation(g, site, op.text, nat_term(g, m, generics, a)?, nat_term(g, m, generics, b)?),
     TypeKind.Const(n) => {
       if !decimal_nat_text(n.text) {
         return Err(problem("SHK-T002", site, format("const Nat argument '{}' must be an unsigned decimal literal (0..=4294967295)", n.text)))
@@ -2446,7 +3062,11 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
     return if count == 0 { Ok(Ty.TyStrView) } else { Err(problem("SHK-T002", site, "StrView takes no type arguments")) }
   }
   if text == "Quantity" && count == 2 {
-    return Ok(units.quantity(head(args[1])))
+    let scalar = lower(g, m, generics, args[0])?
+    if !units.valid_scalar(scalar) {
+      return Err(problem("SHK-T010", site, "quantities require F32 or F64"))
+    }
+    return units.quantity_of(scalar, head(args[1])).map_err(fn(msg) { problem("SHK-T010", site, msg) })
   }
   if text == "Vector" && count != 2 {
     return Err(problem("SHK-T002", site, "Vector expects an element type and a length: Vector[T, N]"))
@@ -2459,7 +3079,7 @@ fn builtin_type(g: Globals, m: Int, generics: Array[String], site: Loc, text: St
       return Err(problem("SHK-T002", site, "Complex expects one component type"))
     }
     let item = lower(g, m, generics, args[0])?
-    if item != Ty.TyF64 && units.dim(item) == "" {
+    if item != Ty.TyF64 && !(units.dim(item) != "" && units.scalar(item) == Ty.TyF64) {
       return Err(problem("SHK-T010", site, "Complex requires F64 or a quantity with F64 components"))
     }
     return Ok(units.complex(item))
@@ -2504,6 +3124,8 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
   let s = f.signature
   // Inherent methods already carry the impl parameters on the prototype.
   let generics = outer.concat(generic_names(s.generics).iter().filter(fn(key: String) { !outer.contains(key) }).collect())
+  let nats = nat_facts(g, m, generics, s.nats)?
+  let g = if has_nat(generics) { Globals { nats: Some(nats), ..g } } else { g }
   let mut params: Array[Ty] = []
   let mut seen: Set[String] = Set.new()
   for p in s.params {
@@ -2518,7 +3140,7 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
     Some(t) => lower(g, m, generics, t)?,
     None => Ty.TyUnit,
   }
-  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(g, m, generics, s.effect_row)?, asynchronous: s.asynchronous, visibility: f.visibility, function: f })
+  Ok(FnSig { name, decl: at(g.modules[m].file, s.name.span), home: m, generics, outer: outer.len(), params, result, row: row_of(g, m, generics, s.effect_row)?, nats, asynchronous: s.asynchronous, visibility: f.visibility, function: f })
 }
 
 // The built-in method table, by method name, and the static functions.
@@ -2599,7 +3221,7 @@ fn settle_type(s: Settled, m: Int, t: TypeExpr, active: Array[String]) -> Result
       for b in bounds { args = args.concat(arguments(b)) }
       settle_types(s, m, args, active)
     },
-    TypeKind.Const(_) | TypeKind.Projection(_, _) => Ok((s, 0)),
+    TypeKind.Const(_) | TypeKind.NatArith(_, _, _) | TypeKind.Projection(_, _) => Ok((s, 0)),
   }
 }
 
@@ -3243,7 +3865,12 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
   for tr in md.program.traits {
     let mut members: Set[String] = Set.new()
     for item in tr.associated { members = unique(members, item.text, at(md.file, item.span))? }
-    for req in tr.methods { members = unique(members, req.name.text, at(md.file, req.name.span))? }
+    for req in tr.methods {
+      members = unique(members, req.name.text, at(md.file, req.name.span))?
+      if !req.nats.is_empty() {
+        return Err(problem("SHK-T007", at(md.file, req.nats[0].op.span), "method '" + req.name.text + "' of a trait cannot declare a `where` clause"))
+      }
+    }
   }
   for (index, i) in md.program.impls.iter().enumerate() {
     let owner = canonical(g, m, head(i.target))
@@ -3276,12 +3903,28 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
       let mut methods: Map[String, Array[ast.Function]] = Map.new()
       for f in i.methods {
         methods = grouped(methods, f.signature.name.text, f)
+        if !f.signature.nats.is_empty() {
+          return Err(problem("SHK-T007", at(md.file, f.signature.nats[0].op.span), "method '" + f.signature.name.text + "' implements trait " + name + ", so it cannot declare a `where` clause: the trait's callers would not see it"))
+        }
         if !required.contains(f.signature.name.text) {
           return Err(problem("SHK-T007", at(md.file, f.signature.name.span), "method '" + f.signature.name.text + "' is not declared in trait " + name))
         }
       }
       for req in t.methods {
         let member = req.name.text
+        // An inherited method takes precedence over a callable field too.
+        // A blanket receiver has no single entry in the record table.
+        if let Some(impl_info) = info {
+          let records = if impl_info.blanket { g.records.values().collect() } else { match g.records.get(owner) { Some(r) => [r], None => [] } }
+          for r in records {
+            if !r.fields.iter().any(fn(x: FieldInfo) { x.name == member }) { continue }
+            if impl_info.blanket {
+              let bounds = implied(g, m, impl_info.generics, declared_bounds(i.generics, i.bounds), owner)?
+              if bounds.iter().any(fn(b: (String, Array[Ty])) { candidates(g, r.name, b.0).is_empty() }) { continue }
+            }
+            return Err(problem("SHK-T007", site, "'" + member + "' is already a field of " + r.name.replace("::", ".")))
+          }
+        }
         let mut found = defaults.contains(member)
         for f in methods.get(member).unwrap_or([]) {
           found = true
@@ -3327,6 +3970,10 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
             if req.params[k].borrowed && !arg.borrowed {
               return Err(problem("SHK-T016", at(md.file, arg.name.span), format("method '{0}.{1}' implements '{2}.{1}', whose parameter '{3}' is local, so it must be declared `local {3}` too", owner, member, name, arg.name.text)))
             }
+            if req.params[k].once != arg.once {
+              let wanted = if req.params[k].once { "a `local once`" } else { "not a `once`" }
+              return Err(problem("SHK-T016", at(md.file, arg.name.span), format("method '{0}.{1}' implements '{2}.{1}', which declares parameter '{3}' as {4} callback; the declarations must agree", owner, member, name, arg.name.text, wanted)))
+            }
           }
           let row = own_row(g, m, i, types.substitute_row(row_of(g, home, names.concat(own), req.effect_row)?, names, values))
           let extra = own_row(g, m, i, actual.row).labels.iter().filter(fn(label: String) { !row.labels.contains(label) }).collect()
@@ -3350,7 +3997,7 @@ fn coherence(g: Globals, m: Int) -> Result[Unit, Problem] {
 // every module, then of the aliases, the type parameters, the alias
 // targets, the struct fields, the variants, the impls and the functions.
 pub fn globals(modules: Array[Module]) -> Result[Globals, Problem] {
-  collect_globals(modules, None)
+  collect_globals(modules, None).map_err(fn(d: Problem) { derive_problem(modules, d) })
 }
 
 // A library has no implicit entry point. Look up all overloads of each
@@ -3366,12 +4013,12 @@ pub fn library_globals(modules: Array[Module]) -> Result[Globals, Problem] {
       }
     }
   }
-  collect_globals(modules, Some(names))
+  collect_globals(modules, Some(names)).map_err(fn(d: Problem) { derive_problem(modules, d) })
 }
 
 fn collect_globals(modules: Array[Module], used: Option[Set[String]]) -> Result[Globals, Problem] {
   let (builtins, statics) = builtin_table(used)
-  let mut g = Globals { impls: Map.new(), modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), groups: Map.new(), expansions: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new(), expanding: [] }
+  let mut g = Globals { nats: Some([]), impls: Map.new(), modules, has_traits: modules.iter().any(fn(md: Module) { !md.program.traits.is_empty() }), has_impls: modules.iter().any(fn(md: Module) { !md.program.impls.is_empty() }), implementations: Map.new(), interfaces: Map.new(), implementing: Map.new(), providers: Map.new(), declaring: Map.new(), traits: Map.new(), instances: Map.new(), operations: Map.new(), groups: Map.new(), expansions: Map.new(), functions: Map.new(), records: Map.new(), enums: Map.new(), variants: Map.new(), methods: Map.new(), aliases: Map.new(), builtins, statics, consts: Map.new(), parameters: Map.new(), expanding: [] }
   g = implementation_tables(g)
   let count = g.modules.len()
   let mut names: Set[String] = Set.new()

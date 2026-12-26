@@ -287,14 +287,31 @@ pub fn shown(file: Int, name: String, entry: String) -> String {
 // Every command names the place of an error as the host does:
 // `file:line:column: error[code]: message`, or the same in JSON.
 pub fn diagnostic(d: resolve.Problem, files: Array[(String, String)], entry: String, json: Bool) -> String {
+  report("error", d, files, entry, json)
+}
+
+pub fn note(d: resolve.Problem, files: Array[(String, String)], entry: String, json: Bool) -> String {
+  report("note", d, files, entry, json)
+}
+
+fn report(severity: String, d: resolve.Problem, files: Array[(String, String)], entry: String, json: Bool) -> String {
   let (name, source) = files.get(d.at.file).unwrap_or((entry, ""))
   let path = shown(d.at.file, name, entry)
   let (line, col) = line_column(source, d.at.start)
+  let mut note = ""
+  let mut related = ""
+  if let Some(at) = d.related {
+    let (file, text) = files.get(at.file).unwrap_or((entry, ""))
+    let location = shown(at.file, file, entry)
+    let (row, column) = line_column(text, at.start)
+    note = "\n" + location + ":" + row.to_string() + ":" + column.to_string() + ": note: in derive template"
+    related = ",\"related\":[{\"file\":" + quote(location) + ",\"startByte\":" + at.start.to_string() + ",\"endByte\":" + at.end.to_string() + "}]"
+  }
   if !json {
-    return path + ":" + line.to_string() + ":" + col.to_string() + ": error[" + d.code + "]: " + d.message
+    return path + ":" + line.to_string() + ":" + col.to_string() + ": " + severity + "[" + d.code + "]: " + d.message + note
   }
   let (end, last) = line_column(source, d.at.end)
-  "{\"code\":" + quote(d.code) + ",\"column\":" + col.to_string() + ",\"endColumn\":" + last.to_string() + ",\"endLine\":" + end.to_string() + ",\"line\":" + line.to_string() + ",\"message\":" + quote(d.message) + ",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":" + d.at.end.to_string() + ",\"file\":" + quote(path) + ",\"startByte\":" + d.at.start.to_string() + "},\"suggestedFixes\":[]}"
+  "{\"code\":" + quote(d.code) + ",\"column\":" + col.to_string() + ",\"endColumn\":" + last.to_string() + ",\"endLine\":" + end.to_string() + ",\"line\":" + line.to_string() + ",\"message\":" + quote(d.message) + ",\"schemaVersion\":1,\"severity\":" + quote(severity) + ",\"span\":{\"endByte\":" + d.at.end.to_string() + ",\"file\":" + quote(path) + ",\"startByte\":" + d.at.start.to_string() + "},\"suggestedFixes\":[]" + related + "}"
 }
 
 // A syntax error of file `file`, before any module graph exists.

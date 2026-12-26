@@ -16,6 +16,7 @@ struct Input {
   // Concrete mode records grammar productions. Lowering also needs the
   // intermediate operands of desugared operators (pipes and let chains).
   concrete: Bool,
+  deriving: Bool,
   source: lexer.Source,
   ts: Array[Token],
   w: Array[String],
@@ -26,6 +27,7 @@ struct Input {
   errors: Array[Diagnostic],
   payloads: Map[String, String],
   positional: Set[String],
+  newtypes: Set[String],
   statics: Set[String],
   declared: Set[String],
   aliases: Set[String],
@@ -38,6 +40,8 @@ struct Input {
   imported: Set[String],
   const_names: Set[String],
   units: Set[String],
+  measures: Map[String, ast.UnitAlias],
+  resolve_units: Bool,
   owner: String,
   owner_args: Array[TypeExpr],
   breaks: Map[Int, Int],
@@ -53,7 +57,34 @@ fn closer(w: String) -> String {
   match w { "<field>" => "</field>", "(" => ")", "[" => "]", "{" => "}", _ => "" }
 }
 
-fn prepare(l: Lexed) -> Input {
+fn prepare(l: Lexed) -> Input { prepare_structural(l).0 }
+
+fn at_top_level_item_start(w: Array[String], i: Int) -> Bool {
+  let mut prev = i
+  while prev > 0 && w[prev - 1] == "\n" { prev -= 1 }
+  let head = if prev >= 4 && w[prev - 4] == "pub" && w[prev - 3] == "(" && w[prev - 2] == "pkg" && w[prev - 1] == ")" {
+    prev - 4
+  } else if prev >= 1 && w[prev - 1] == "pub" {
+    prev - 1
+  } else {
+    i
+  }
+  head == 0 || w[head - 1] == "\n" || w[head - 1] == ";" || w[head - 1] == "}"
+}
+
+fn prepare_units(l: Lexed, module_path: String, measures: Map[String, ast.UnitAlias]) -> Input {
+  let (base, dim_declarations, declarations) = prepare_structural(l)
+  let p = Input { measures, resolve_units: true, ..base }
+  if dim_declarations.is_empty() && declarations.is_empty() || !p.errors.is_empty() {
+    return p
+  }
+  match define_dimensions_and_units(p, module_path, dim_declarations, declarations) {
+    Ok(table) => Input { measures: table, ..p },
+    Err(d) => Input { errors: p.errors.push(d), ..p },
+  }
+}
+
+fn prepare_structural(l: Lexed) -> (Input, Array[Int], Array[Int]) {
   let mut ts: Array[Token] = []
   let mut w: Array[String] = []
   let reserved = lexer.reserved()
@@ -121,6 +152,7 @@ fn prepare(l: Lexed) -> Input {
   let mut payloads: Map[String, String] = Map.new()
   let mut units: Set[String] = Set.new()
   let mut positional: Set[String] = Set.new()
+  let mut newtypes: Set[String] = Set.new()
   let mut statics: Set[String] = Set.new()
   let mut declared: Set[String] = Set.new()
   let mut aliases: Set[String] = Set.new()
@@ -128,10 +160,19 @@ fn prepare(l: Lexed) -> Input {
   let mut operation_names: Set[String] = Set.new()
   let mut imported: Set[String] = Set.new()
   let mut const_names: Set[String] = Set.new()
+  let mut dim_declarations: Array[Int] = []
+  let mut declarations: Array[Int] = []
   let mut level = 0
   for i in 0..<w.len() - 1 {
     let word = w[i]
-    if level == 0 && (word == "struct" || word == "enum" || word == "type") { declared = declared.insert(w[i + 1]) }
+    if level == 0 && (word == "struct" || word == "enum" || word == "type" || word == "newtype") { declared = declared.insert(w[i + 1]) }
+    if level == 0 && word == "newtype" { newtypes = newtypes.insert(w[i + 1]) }
+    if level == 0 && word == "dimension" && names[i + 1] && at_top_level_item_start(w, i) {
+      dim_declarations = dim_declarations.push(i + 1)
+    }
+    if level == 0 && word == "unit" && names[i + 1] && i + 2 < w.len() && (w[i + 2] == "=" || w[i + 2] == ":") && at_top_level_item_start(w, i) {
+      declarations = declarations.push(i + 1)
+    }
     if level == 0 && word == "enum" && i + 2 < w.len() {
       let open = if w[i + 2] == "[" { close[i + 2] + 1 } else { i + 2 }
       if open < w.len() && w[open] == "{" {
@@ -190,7 +231,8 @@ fn prepare(l: Lexed) -> Input {
     if opening(word) || ts[i].kind == Kind.FStart { level += 1 }
     else if level > 0 && (ts[i].kind == Kind.FEnd || word == "}" || word == ")" || word == "]") { level -= 1 }
   }
-  Input { concrete: true, source: l.source, ts, w, names, close, open, errors, payloads, positional, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
+  let p = Input { measures: Map.new(), resolve_units: false, concrete: true, deriving: false, source: l.source, ts, w, names, close, open, errors, payloads, positional, newtypes, statics, declared, aliases, selected: Map.new(), locals: Set.new(), shared: Set.new(), contextual_records, operation_names, imported, const_names, units, owner: "", owner_args: [], breaks }
+  (p, dim_declarations, declarations)
 }
 
 // `effect group IO = { ... }`, with `effect` at `i`. `group` is no keyword.
@@ -710,7 +752,14 @@ fn declaration_start(p: Input, i: Int) -> Bool {
   }
   let keyword = ["@", "pub", "const", "ghost", "lemma", "async", "theorem", "axiom", "type", "newtype", "struct", "enum", "trait", "impl", "import"].contains(text)
   let effect = text == "effect" && next != "" && (next.get(0).unwrap().is_uppercase() || group_alias(p.ts, p.w, i))
-  keyword || text == "fn" && next != "(" || effect || text == "macro" && p.ts[i + 1].kind == Kind.Ident || text == "generator" && next == "fn" || text == "affine" && (next == "struct" || next == "enum") || text == "linear" && next == "struct"
+  keyword || text == "fn" && next != "(" || effect || text == "macro" && p.ts[i + 1].kind == Kind.Ident || text == "generator" && next == "fn" || handle_kind(p, i) != ""
+}
+
+// `affine` or `linear` before `struct`, `enum` or `newtype`. Both stay plain
+// names anywhere else.
+fn handle_kind(p: Input, i: Int) -> String {
+  let word = p.w[i]
+  if (word == "affine" || word == "linear") && (p.w[i + 1] == "struct" || p.w[i + 1] == "enum" || p.w[i + 1] == "newtype") { word } else { "" }
 }
 
 fn decimal_nat(w: String) -> Bool {
@@ -725,6 +774,162 @@ fn decimal_nat(w: String) -> Bool {
   digits.len() < 10 || digits.len() == 10 && digits <= "4294967295"
 }
 
+// Whether the tokens of one type argument are Nat arithmetic (ADR 0402):
+// names, decimals and parentheses joined by at least one operator. A leading
+// sign keeps its ordinary diagnostic.
+fn nat_arithmetic(p: Input, a: Int, b: Int) -> Bool {
+  let mut operators = 0
+  let first = nl(p, a)
+  for i in first..<b {
+    match p.w[i] {
+      "+" | "-" | "*" | "/" | "%" => {
+        if i == first {
+          return false
+        }
+        operators += 1
+      },
+      "(" | ")" | "." | "\n" => (),
+      "dyn" | "fn" => return false,
+      _ => if p.ts[i].kind != Kind.Int && !ident(p, i) {
+        return false
+      },
+    }
+  }
+  operators > 0
+}
+
+// One operand of Nat arithmetic: a decimal, a name or a group.
+fn read_nat_operand(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
+  let i = nl(p, a)
+  if i >= b || depth >= 96 {
+    return invalid(p, i, "expected a decimal Nat or a const parameter")
+  }
+  if p.w[i] == "(" && p.close[i] > i {
+    let inner = read_nat_sum(p, i + 1, p.close[i], depth + 1)
+    if has_failure(inner.nodes) {
+      return inner
+    }
+    if nl(p, inner.pos) != p.close[i] {
+      return invalid(p, nl(p, inner.pos), "expected ')'")
+    }
+    return Parsed { nodes: [], pos: p.close[i] + 1 }
+  }
+  if p.ts[i].kind == Kind.Int {
+    if !decimal_nat(p.w[i]) {
+      let d = Diagnostic { code: "SHK-T002", ..error(p.ts[i], "expected a decimal Nat up to 4294967295") }
+      return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", i, i + 1) }], pos: i }
+    }
+    return Parsed { nodes: [], pos: i + 1 }
+  }
+  if !ident(p, i) {
+    return invalid(p, i, "expected a decimal Nat or a const parameter")
+  }
+  Parsed { nodes: [], pos: if i + 2 < b && p.w[i + 1] == "." && ident(p, i + 2) { i + 3 } else { i + 1 } }
+}
+
+// A complete Nat expression. The limit counts the operators of its groups too.
+fn read_nat(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
+  let whole = read_nat_sum(p, a, b, depth)
+  if has_failure(whole.nodes) {
+    return whole
+  }
+  let mut operators = 0
+  for i in a..<whole.pos {
+    if ["+", "-", "*", "/", "%"].contains(p.w[i]) {
+      operators += 1
+      if operators > ast.NAT_OPERATORS {
+        return invalid(p, i, ast.NAT_TOO_LONG)
+      }
+    }
+  }
+  whole
+}
+
+// Operands joined by `+ - * / %`. `nat_type` gives them their precedence.
+fn read_nat_sum(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
+  let start = nl(p, a)
+  let mut operand = read_nat_operand(p, start, b, depth)
+  while !has_failure(operand.nodes) && operand.pos < b && ["+", "-", "*", "/", "%"].contains(p.w[operand.pos]) {
+    operand = read_nat_operand(p, operand.pos + 1, b, depth)
+  }
+  if has_failure(operand.nodes) {
+    return operand
+  }
+  Parsed { nodes: [node(p, "NatExpression", start, operand.pos)], pos: operand.pos }
+}
+
+// Read one argument of a type argument list, which may be Nat arithmetic.
+fn read_argument(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
+  let end = until(p, a, b, [","])
+  if nat_arithmetic(p, a, end) { read_nat(p, a, end, depth) } else { read_type(p, a, b, depth) }
+}
+
+// The tree of an expression that `read_nat` accepts: it splits at the last
+// operator that binds loosest, so equal operators associate to the left.
+fn nat_type(p: Input, a: Int, b: Int) -> TypeExpr {
+  let start = nl(p, a)
+  let mut end = b
+  while end > start + 1 && p.w[end - 1] == "\n" { end -= 1 }
+  let mut split = -1
+  let mut loose = false
+  let mut i = start
+  while i < end {
+    match p.w[i] {
+      "+" | "-" => {
+        split = i
+        loose = true
+      },
+      "*" | "/" | "%" => if !loose { split = i },
+      _ => (),
+    }
+    i = p.close[i] + 1
+  }
+  if split >= 0 {
+    return TypeExpr { span: span(p, start, end), kind: TypeKind.NatArith(name(p, split), nat_type(p, start, split), nat_type(p, split + 1, end)) }
+  }
+  if p.w[start] == "(" { nat_type(p, start + 1, p.close[start]) } else { ty(p, start, end) }
+}
+
+const NAT_COMPARISONS: Array[String] = [">=", ">", "<=", "<", "=="]
+
+// The `where` clause of a function (ADR 0402): comparisons of linear Nat
+// expressions, joined by `,` or `&&`.
+fn where_clause(p: Input, a: Int, b: Int) -> (Array[ast.NatBound], Parsed) {
+  let mut out: Array[ast.NatBound] = []
+  let mut i = nl(p, a + 1)
+  loop {
+    if ident(p, i) && p.w[i + 1] == ":" {
+      return (out, invalid(p, i + 1, "a `where` clause compares const Nat parameters, as in `where N >= 1`; write a trait bound in the type parameter list, as in [T: Show]"))
+    }
+    let left = read_nat(p, i, b, 0)
+    if has_failure(left.nodes) {
+      return (out, left)
+    }
+    let op = nl(p, left.pos)
+    if op >= b || !NAT_COMPARISONS.contains(p.w[op]) {
+      return (out, invalid(p, op, "expected `>=`, `>`, `<=`, `<` or `==` between const Nat expressions"))
+    }
+    let right = read_nat(p, op + 1, b, 0)
+    if has_failure(right.nodes) {
+      return (out, right)
+    }
+    out = out.push(ast.NatBound { left: nat_type(p, i, left.pos), op: name(p, op), right: nat_type(p, op + 1, right.pos) })
+    i = right.pos
+    if i < b && (p.w[i] == "," || p.w[i] == "&&") {
+      i = nl(p, i + 1)
+      // The last comparison can end with a comma.
+      if p.w[i - 1] != "&&" && ["{", "effects", "requires", "ensures", "decreases"].contains(p.w[i]) {
+        return (out, Parsed { nodes: [], pos: i })
+      }
+      continue
+    }
+    if i < b && (p.w[i] == "||" || NAT_COMPARISONS.contains(p.w[i])) {
+      return (out, invalid(p, i, "join the comparisons of a `where` clause with `,`: all of them must hold"))
+    }
+    return (out, Parsed { nodes: [], pos: i })
+  }
+}
+
 fn type_list_nodes(p: Input, open: Int, depth: Int) -> Array[Node] {
   let stop = closing(p, open)
   let mut i = open + 1
@@ -733,7 +938,7 @@ fn type_list_nodes(p: Input, open: Int, depth: Int) -> Array[Node] {
     return [failure(p, i, "expected type argument")]
   }
   while !(i == stop && p.w[i] == closer(p.w[open])) {
-    let t = read_type(p, i, stop, depth + 1)
+    let t = read_argument(p, i, stop, depth + 1)
     nodes = nodes.concat(t.nodes)
     if has_failure(t.nodes) {
       return nodes
@@ -835,6 +1040,131 @@ fn bind_pattern(p: Input, nodes: Array[Node]) -> Input {
   Input { locals, ..p }
 }
 
+fn measure_key(p: Input, i: Int) -> String {
+  if i + 2 < p.w.len() && p.w[i + 1] == "." && ident(p, i + 2) { p.w[i] + "." + p.w[i + 2] } else { p.w[i] }
+}
+
+fn unit_error(p: Input, i: Int, message: String) -> Diagnostic {
+  Diagnostic { code: "SHK-T010", ..error(p.ts[i], message) }
+}
+
+fn reserved_unit_name(p: Input, key: String) -> Bool {
+  ["inf", "infinity", "nan"].contains(key.to_lower()) || si.known(key) || si.reserved_symbol(key) || si.prefix(key.to_lower()) != None || p.imported.contains(key) || p.aliases.contains(key) || p.measures.contains_key(key)
+}
+
+fn define_dimensions_and_units(p: Input, module_path: String, dim_declarations: Array[Int], declarations: Array[Int]) -> Result[Map[String, ast.UnitAlias], Diagnostic] {
+  let mut table = p.measures
+  let mut dim_sites: Set[String] = Set.new()
+  for i in dim_declarations {
+    let key = p.w[i]
+    if dim_sites.contains(key) || reserved_unit_name(p, key) {
+      return Err(unit_error(p, i, "duplicate or shadowed dimension '" + key + "'"))
+    }
+    if i + 1 < p.ts.len() - 1 && p.w[i + 1] != "\n" && p.w[i + 1] != ";" {
+      return Err(unit_error(p, i + 1, "expected newline or ';' after dimension declaration"))
+    }
+    dim_sites = dim_sites.insert(key)
+    let id = module_path + "::" + key
+    table = table.insert(key, ast.UnitAlias { name: name(p, i), dimension: id, scale: 1.0, visibility: Visibility.Private })
+  }
+  let p = Input { measures: table, ..p }
+  let mut sites: Map[String, Int] = Map.new()
+  for i in declarations {
+    let key = p.w[i]
+    if sites.contains_key(key) || reserved_unit_name(p, key) {
+      return Err(unit_error(p, i, "duplicate or shadowed SI unit '" + key + "'"))
+    }
+    sites = sites.insert(key, i)
+  }
+  for i in declarations { table = define_unit(Input { measures: table, ..p }, sites, i, [])? }
+  Ok(table)
+}
+
+fn resolve_unit_expr(p: Input, sites: Map[String, Int], key: String, owner: Int, active: Array[String], start: Int, end: Int, allow_factor: Bool) -> Result[(Map[String, ast.UnitAlias], String, F64), Diagnostic] {
+  let mut start = start
+  let mut factor = 1.0
+  let bad = "unit scale must be a positive finite number followed by '*'"
+  if allow_factor {
+    if [Kind.Int, Kind.Float].contains(p.ts[start].kind) {
+      factor = match lexer.decode(p.source, p.ts[start], false) {
+        Ok(lexer.Literal.Int(n)) => n.to_f64(),
+        Ok(lexer.Literal.Float(x)) => x,
+        _ => return Err(unit_error(p, start, bad)),
+      }
+      if !factor.is_finite() || factor <= 0.0 || p.w[start + 1] != "*" {
+        return Err(unit_error(p, start, bad))
+      }
+      start += 2
+    } else if ["-", "+", "nan", "inf", "infinity"].contains(p.w[start].to_lower()) {
+      return Err(unit_error(p, start, bad))
+    }
+  }
+  if start >= end {
+    return Err(unit_error(p, start, "expected SI unit expression"))
+  }
+  let mut table = p.measures
+  for j in start..<end {
+    if p.w[j] == "+" || p.w[j] == "-" && p.w[j - 1] != "^" {
+      return Err(unit_error(p, j, "unit offsets are unsupported"))
+    }
+    if p.w[j - 1] == "." || p.w[j + 1] == "." || p.w[j + 1] == "[" { continue }
+    if let Some(dep) = sites.get(p.w[j]) {
+      table = define_unit(Input { measures: table, ..p }, sites, dep, active.push(key))?
+    }
+  }
+  let p = Input { measures: table, ..p }
+  let parsed = unit_syntax(p, start, 0)
+  for n in parsed.nodes { if let Some(d) = n.issue {
+    return Err(d)
+  }
+  }
+  if parsed.pos != end {
+    return Err(unit_error(p, parsed.pos, "expected a linear SI unit expression"))
+  }
+  let u = unit(p, start, end)
+  if u.offset != 0.0 {
+    return Err(unit_error(p, start, "unit offsets are unsupported"))
+  }
+  let scale = factor * u.scale
+  if !scale.is_finite() || scale <= 0.0 {
+    return Err(unit_error(p, owner, "unit scale outside F64 range"))
+  }
+  Ok((table, u.dimension, scale))
+}
+
+// Resolve forward references once, checking even unused declarations. Unit
+// expressions have no values or calls, so only bare atoms are local edges.
+fn define_unit(p: Input, sites: Map[String, Int], i: Int, active: Array[String]) -> Result[Map[String, ast.UnitAlias], Diagnostic] {
+  let key = p.w[i]
+  if p.measures.contains_key(key) {
+    return Ok(p.measures)
+  }
+  if active.contains(key) {
+    return Err(unit_error(p, i, "cyclic unit alias '" + key + "'"))
+  }
+  if active.len() >= 96 {
+    return Err(unit_error(p, i, "unit alias depth limit exceeded"))
+  }
+  let line_end = until(p, i + 2, p.ts.len() - 1, ["\n", ";"])
+  if p.w[i + 1] == ":" {
+    let eq = until(p, i + 2, line_end, ["="])
+    let (table, dim_expected, dim_scale) = resolve_unit_expr(p, sites, key, i, active, i + 2, eq, false)?
+    if dim_scale != 1.0 {
+      return Err(unit_error(p, i + 2, "expected a dimension without scale factor, or use '=' to define a scaled unit"))
+    }
+    if eq == line_end {
+      return Ok(table.insert(key, ast.UnitAlias { name: name(p, i), dimension: dim_expected, scale: 1.0, visibility: Visibility.Private }))
+    }
+    let (table, rhs_dim, rhs_scale) = resolve_unit_expr(Input { measures: table, ..p }, sites, key, i, active, eq + 1, line_end, true)?
+    if si.canonical_name(rhs_dim) != si.canonical_name(dim_expected) {
+      return Err(unit_error(p, i, "unit '" + key + "' has dimension " + si.display_name(rhs_dim) + ", expected " + si.display_name(dim_expected)))
+    }
+    return Ok(table.insert(key, ast.UnitAlias { name: name(p, i), dimension: rhs_dim, scale: rhs_scale, visibility: Visibility.Private }))
+  }
+  let (table, dim, scale) = resolve_unit_expr(p, sites, key, i, active, i + 2, line_end, true)?
+  Ok(table.insert(key, ast.UnitAlias { name: name(p, i), dimension: dim, scale, visibility: Visibility.Private }))
+}
+
 fn starts_unit(p: Input, start: Int) -> Bool {
   let mut i = start
   while i < p.w.len() && p.w[i] == "(" { i += 1 }
@@ -846,7 +1176,10 @@ fn starts_unit(p: Input, start: Int) -> Bool {
   if p.locals.contains(key) {
     return false
   }
-  if next == "[" { si.prefix(key.to_lower()) != None } else { [")", "*", "/", "^", ","].contains(next) && si.known(key) }
+  if next == "." && i + 3 < p.w.len() {
+    return [")", "*", "/", "^", ","].contains(p.w[i + 3]) && p.measures.contains_key(key + "." + p.w[i + 2])
+  }
+  if next == "[" { si.prefix(key.to_lower()) != None } else { [")", "*", "/", "^", ","].contains(next) && (si.known(key) || p.measures.contains_key(key)) }
 }
 
 fn debug_quote(s: String) -> String {
@@ -929,7 +1262,7 @@ pub fn wire_unit_spec(raw: String) -> Result[(String, F64, F64), String] {
     } else { token += mark }
     index += 1
   }
-  let p = prepare(lexer.lex(words.join(" ")))
+  let p = Input { resolve_units: true, ..prepare(lexer.lex(words.join(" "))) }
   if !p.errors.is_empty() {
     return Err("expected ')' in unit expression")
   }
@@ -978,12 +1311,19 @@ fn unit_syntax(p: Input, a: Int, depth: Int) -> Parsed {
       if !ident(p, i) {
         return invalid(p, i, "expected identifier")
       }
-      let valid = if p.w[i + 1] == "[" { si.prefix(p.w[i].to_lower()) != None } else { si.known(p.w[i]) }
+      let key = measure_key(p, i)
+      let valid = if p.w[i + 1] == "[" {
+        si.prefix(key.to_lower()) != None
+      } else if p.resolve_units {
+        si.known(key) || p.measures.contains_key(key)
+      } else {
+        true
+      }
       if !valid {
         let d = Diagnostic { code: "SHK-T010", ..error(p.ts[i], "unknown SI unit or prefix") }
         return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", i, i + 1) }], pos: i }
       }
-      i += 1
+      i += if key == p.w[i] { 1 } else { 3 }
       if p.w[i] == "[" {
         let inner = unit_syntax(p, i + 1, depth + 1)
         if has_failure(inner.nodes) {
@@ -1008,9 +1348,11 @@ fn unit_syntax(p: Input, a: Int, depth: Int) -> Parsed {
     if p.w[i] != "*" && p.w[i] != "/" { break }
     i += 1
   }
-  let u = unit(p, a, i)
-  if u.issue != "" {
-    return unit_failure(p, u.at, u.issue)
+  if p.resolve_units {
+    let u = unit(p, a, i)
+    if u.issue != "" {
+      return unit_failure(p, u.at, u.issue)
+    }
   }
   Parsed { nodes: [], pos: i }
 }
@@ -1080,8 +1422,8 @@ fn type_at(p: Input, a: Int, b: Int, depth: Int, position: String) -> Parsed {
     }
     i += 1
     if quantity {
-      if scalar != "F64" {
-        return invalid(p, i, "quantities require F64")
+      if !["F32", "F64"].contains(scalar) {
+        return invalid(p, i, "quantities require F32 or F64")
       }
       let u = unit_syntax(p, i, depth + 1)
       if has_failure(u.nodes) {
@@ -1090,7 +1432,7 @@ fn type_at(p: Input, a: Int, b: Int, depth: Int, position: String) -> Parsed {
       i = u.pos
     } else {
       loop {
-        let t = read_type(p, i, stop, depth + 1)
+        let t = read_argument(p, i, stop, depth + 1)
         nodes = nodes.concat(t.nodes)
         if has_failure(t.nodes) {
           return Parsed { nodes, pos: t.pos }
@@ -1104,7 +1446,7 @@ fn type_at(p: Input, a: Int, b: Int, depth: Int, position: String) -> Parsed {
       return Parsed { nodes: nodes.push(failure(p, i, "expected ']'")), pos: i }
     }
     i += 1
-  } else if p.w[i] == "fn" || position == "Callback" && p.w[i] == "async" {
+  } else if p.w[i] == "fn" || (position == "Callback" || position == "Field") && p.w[i] == "async" {
     kind = "FunctionType"
     let asynchronous = p.w[i] == "async"
     if asynchronous { i += 1 }
@@ -1211,9 +1553,12 @@ fn complete_type_args(p: Input, open: Int, depth: Int) -> Option[Array[Node]] {
   }
   let mut out: Array[Node] = []
   let mut k = nl(p, open + 1)
+  // `fs[i + 1](x)` may call an element, so inference tells what a single sum
+  // is. No value that takes several indices holds a function.
+  let several = until(p, k, stop, [","]) < stop
   while k < stop {
     let end = until(p, k, stop, [","])
-    let t = read_type(p, k, end, depth + 1)
+    let t = if several { read_argument(p, k, end, depth + 1) } else { read_type(p, k, end, depth + 1) }
     if has_failure(t.nodes) || nl(p, t.pos) != end {
       return None
     }
@@ -1276,6 +1621,9 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   let mut nodes: Array[Node] = []
   if a >= b || depth >= 96 {
     return Parsed { nodes: [failure(p, a, "expected expression")], pos: b }
+  }
+  if p.deriving && p.w[a] == "comptime" && a + 1 < b && p.w[a + 1] == "for" {
+    return pratt(p, a + 1, b, min, depth + 1, records)
   }
   if p.ts[a].kind == Kind.Label && a + 2 < b && p.w[a + 1] == ":" {
     let nested = pratt(p, a + 2, b, min, depth + 1, records)
@@ -1344,21 +1692,26 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
   } else if (w == "Quantity" || w == "Tensor") && i < b && p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && (p.w[p.close[i] + 1] == "(" || p.w[p.close[i] + 1] == "." && p.close[i] + 3 < b && ident(p, p.close[i] + 2) && p.w[p.close[i] + 3] == "(") {
     let end = p.close[i]
     if w == "Quantity" && i + 3 < end {
-      if p.w[i + 1] != "F64" {
-        return invalid(p, i + 3, "quantities require F64")
+      if !["F32", "F64"].contains(p.w[i + 1]) {
+        return invalid(p, i + 3, "quantities require F32 or F64")
       }
       let u = unit_syntax(p, i + 3, depth + 1)
       if has_failure(u.nodes) {
         return u
       }
+      if u.pos != end {
+        return invalid(p, u.pos, "expected ']'")
+      }
       if p.w[end + 1] == "." && p.w[end + 2] != "from_csv" {
         let method = p.w[end + 2]
-        let value = unit(p, i + 3, end)
         let prefix = if method.starts_with("from_") { si.prefix(method.substring(5, method.len()).unwrap()) } else { None }
         if let Some((factor, _)) = prefix {
-          let scale = factor * value.scale
-          if value.offset != 0.0 || !scale.is_finite() || scale <= 0.0 {
-            return unit_failure(p, end + 2, "invalid SI input prefix")
+          if p.resolve_units {
+            let value = unit(p, i + 3, end)
+            let scale = factor * value.scale
+            if value.offset != 0.0 || !scale.is_finite() || scale <= 0.0 {
+              return unit_failure(p, end + 2, "invalid SI input prefix")
+            }
           }
         } else {
           let d = Diagnostic { code: "SHK-T010", ..error(p.ts[end + 2], "unknown SI input prefix") }
@@ -1382,6 +1735,9 @@ fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parse
           return Parsed { nodes: [Node { issue: Some(d), ..node(p, "Failure", a, i) }], pos: a }
         }
         count *= n
+        if ["+", "-", "*", "/", "%"].contains(p.w[j + 1]) {
+          return invalid(p, j + 1, "a tensor constructor takes decimal dimensions; write the result, as in Tensor[F64, 3]")
+        }
         j += 2
       }
     }
@@ -2035,8 +2391,11 @@ fn declaration(w: String) -> String {
     "enum" => "Enum",
     "struct" => "Struct",
     "impl" => "Impl",
+    "derive" => "Derive",
     "trait" => "Trait",
     "const" => "Const",
+    "unit" => "UnitAlias",
+    "dimension" => "DimensionDecl",
     "type" => "TypeAlias",
     "newtype" => "Newtype",
     "effect" => "Effect",
@@ -2056,9 +2415,18 @@ fn modifier(w: String) -> Bool {
   }
 }
 
+fn unit_declaration(p: Input, i: Int) -> Bool {
+  p.w[i] == "unit" && i + 2 < p.w.len() && p.names[i + 1] && (p.w[i + 2] == "=" || p.w[i + 2] == ":") && !p.breaks.contains_key(i + 1) && !p.breaks.contains_key(i + 2)
+}
+
+fn dimension_declaration(p: Input, i: Int) -> Bool {
+  p.w[i] == "dimension" && i + 1 < p.w.len() && p.names[i + 1] && !p.breaks.contains_key(i + 1)
+}
+
 fn synchronize(p: Input, start: Int) -> Int {
   let mut i = start + 1
-  while i < p.ts.len() - 1 && declaration(p.w[i]) == "" && !modifier(p.w[i]) && p.w[i] != "@" { i += 1 }
+  // Recovery must not mistake an attribute for a template declaration.
+  while i < p.ts.len() - 1 && (p.w[i] == "unit" && !unit_declaration(p, i) || p.w[i] == "dimension" && !dimension_declaration(p, i) || declaration(p.w[i]) == "" || p.w[i] == "derive" && p.w[i - 1] == "@") && !modifier(p.w[i]) && handle_kind(p, i) == "" && p.w[i] != "@" { i += 1 }
   i
 }
 
@@ -2362,7 +2730,7 @@ fn field_attribute_error(p: Input, attrs: Array[Attribute], variants: Bool, layo
   None
 }
 
-fn read_fields(p: Input, open: Int, variants: Bool, layout: String) -> Parsed {
+fn read_fields(p: Input, open: Int, variants: Bool, layout: String, record: Bool) -> Parsed {
   let stop = closing(p, open)
   let mut i = open + 1
   let mut nodes: Array[Node] = []
@@ -2385,7 +2753,7 @@ fn read_fields(p: Input, open: Int, variants: Bool, layout: String) -> Parsed {
       if p.w[i] == "(" { nodes = nodes.concat(type_list_nodes(p, i, 0))
         i = p.close[i] + 1
       } else if p.w[i] == "{" {
-        let fields = read_fields(p, i, false, "")
+        let fields = read_fields(p, i, false, "", false)
         nodes = nodes.concat(fields.nodes)
         i = fields.pos
       }
@@ -2397,7 +2765,7 @@ fn read_fields(p: Input, open: Int, variants: Bool, layout: String) -> Parsed {
       if p.w[i] != ":" {
         return Parsed { nodes: nodes.push(failure(p, i, "expected ':'")), pos: i }
       }
-      let t = read_type(p, nl(p, i + 1), stop, 0)
+      let t = type_at(p, nl(p, i + 1), stop, 0, if record { "Field" } else { "Payload" })
       nodes = nodes.concat(t.nodes)
       i = t.pos
       if p.w[i] == "=" {
@@ -2420,7 +2788,7 @@ fn read_fields(p: Input, open: Int, variants: Bool, layout: String) -> Parsed {
 // types. Only function bounds may include associated-type equations.
 fn read_generics(p: Input, open: Int, kind: String) -> Parsed {
   let stop = p.close[open]
-  let bounded = ["Struct", "Impl", "Function", "Trait"].contains(kind)
+  let bounded = ["Struct", "Newtype", "Impl", "Function", "Trait"].contains(kind)
   let mut nodes: Array[Node] = []
   let mut i = open + 1
   if i == stop {
@@ -2450,13 +2818,18 @@ fn read_generics(p: Input, open: Int, kind: String) -> Parsed {
         i += 1
         while i + 1 < stop && p.w[i] == "." && ident(p, i + 1) { i += 2 }
         if p.w[i] == "[" {
-          if kind != "Function" && kind != "Trait" {
+          if kind != "Function" && kind != "Trait" && kind != "Impl" {
             return invalid(p, i, format("a bound with type arguments ('{}[...]') is supported on functions only (ADR 0149)", p.w[i - 1]))
           }
           let end = p.close[i]
           i += 1
           while i < end {
-            if p.w[i + 1] == "=" { i += 2 }
+            if p.w[i + 1] == "=" {
+              if kind == "Impl" {
+                return invalid(p, i, "associated-type equations are not supported in impl bounds")
+              }
+              i += 2
+            }
             let arg = read_type(p, i, end, 0)
             nodes = nodes.concat(arg.nodes)
             i = arg.pos
@@ -2483,6 +2856,20 @@ fn read_generics(p: Input, open: Int, kind: String) -> Parsed {
 fn late(p: Input, code: String, at: Int, end: Int, message: String) -> Node {
   let d = Diagnostic { code, ..error(p.ts[at], message) }
   Node { issue: Some(d), ..node(p, "Failure", at, if end > at { end } else { at + 1 }) }
+}
+
+// The `where` clause of a declaration, when one follows. Only a function or
+// method with a body takes one: its calls are checked against it.
+fn read_where(p: Input, h: Prefix, a: Int, b: Int, prototype: Bool) -> Parsed {
+  let at = nl(p, a)
+  if at >= b || p.w[at] != "where" {
+    return Parsed { nodes: [], pos: a }
+  }
+  if prototype || p.w[h.next] != "fn" {
+    return invalid(p, at, "only a function or method with a body can declare a `where` clause")
+  }
+  let (_, clause) = where_clause(p, at, b)
+  clause
 }
 
 fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, member: Bool, interface: Bool) -> Parsed {
@@ -2523,7 +2910,7 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
       continue
     }
     let start = i
-    if p.w[i] == "local" && p.w[i + 1] != ":" { i += 1 }
+    if p.w[i] == "local" && p.w[i + 1] != ":" { i += if once_at(p, i + 1, stop) { 2 } else { 1 } }
     if foreign && !ident(p, i) {
       return invalid(p, i, "expected identifier")
     }
@@ -2592,7 +2979,7 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
     }
   }
   if p.w[i] == "->" {
-    let t = type_at(p, nl(p, i + 1), until(p, i + 1, b, ["effects", "requires", "ensures", "decreases", "{", ";"]), 0, "Result")
+    let t = type_at(p, nl(p, i + 1), until(p, i + 1, b, ["effects", "requires", "ensures", "decreases", "where", "{", ";"]), 0, "Result")
     nodes = nodes.concat(t.nodes)
     i = t.pos
     for n in nodes { if n.kind == "Failure" {
@@ -2600,6 +2987,12 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
     }
     }
   }
+  let leading = read_where(p, h, i, b, prototype)
+  if has_failure(leading.nodes) {
+    return Parsed { nodes: nodes.concat(leading.nodes), pos: leading.pos }
+  }
+  let constrained = leading.pos > i
+  i = leading.pos
   let mut asynchronous = false
   let declared_row = p.w[nl(p, i)] == "effects"
   if declared_row {
@@ -2624,6 +3017,14 @@ fn read_function(p: Input, h: Prefix, b: Int, prototype: Bool, depth: Int, membe
   if !declared_row && !callbacks.is_empty() {
     return Parsed { nodes: nodes.push(late(p, "SHK-E001", callbacks[0], i, "callback row '| " + tails[0] + "' must match the function effect row")), pos: i }
   }
+  if constrained && p.w[nl(p, i)] == "where" {
+    return invalid(p, nl(p, i), "duplicate `where` clause")
+  }
+  let trailing = read_where(p, h, i, b, prototype)
+  if has_failure(trailing.nodes) {
+    return Parsed { nodes: nodes.concat(trailing.nodes), pos: trailing.pos }
+  }
+  i = trailing.pos
   while ["requires", "ensures", "decreases"].contains(p.w[nl(p, i)]) {
     let start = nl(p, nl(p, i) + 1)
     if start >= b {
@@ -3145,13 +3546,51 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
     }
     return parsed
   }
+  if kind == "Derive" {
+    if !h.attrs.is_empty() {
+      return invalid(p, h.next, "recursive derive and attributes on templates are forbidden")
+    }
+    if i + 3 >= b || !ident(p, i) || p.w[i + 1] != "for" || !ident(p, i + 2) {
+      return invalid(p, i, "expected derive Trait for T { ... }")
+    }
+    i += 3
+    if p.w[i] == ":" {
+      while i + 1 < b {
+        if !ident(p, i + 1) {
+          return invalid(p, i + 1, "expected a trait bound")
+        }
+        i += 2
+        if p.w[i] != "+" { break }
+      }
+    }
+    if p.w[i] != "{" {
+      return invalid(p, i, "a derive target must be a type parameter")
+    }
+    for j in i + 1..<p.close[i] {
+      let w = p.w[j]
+      if w == "derive" && p.w[j - 1] != "." {
+        return invalid(p, j, "recursive derive is forbidden")
+      }
+      if ["impl", "import", "trait", "struct", "enum", "const", "macro", "extern", "effect", "type"].contains(w) && p.w[j - 1] != "." {
+        return invalid(p, j, "derive can only generate methods of its own impl; forbidden " + w)
+      }
+      if w == "comptime" && p.w[j + 1] != "for" {
+        return invalid(p, j, "derive permits only comptime for; host I/O is forbidden")
+      }
+      if w == "for" && p.w[j - 1] != "comptime" {
+        return invalid(p, j, "expected comptime for in derive")
+      }
+    }
+    return read_members(Input { deriving: true, ..p }, i, false, [], true)
+  }
   if kind == "Impl" {
     let mut params: Array[TypeParam] = []
     if p.w[i] == "[" {
       let declared = read_generics(p, i, kind)
-      if !declared.nodes.is_empty() {
+      if has_failure(declared.nodes) {
         return declared
       }
+      nodes = nodes.concat(declared.nodes)
       params = generics(p, i)
       i = declared.pos
     }
@@ -3166,7 +3605,7 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
       if p.w[i + 1] == "]" {
         return Parsed { nodes: nodes.push(failure(p, i + 1, "expected receiver argument")), pos: i + 1 }
       }
-      nodes = type_list_nodes(p, i, 0)
+      nodes = nodes.concat(type_list_nodes(p, i, 0))
       if has_failure(nodes) {
         return Parsed { nodes, pos: i }
       }
@@ -3294,6 +3733,25 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
   }
   let key = i
   i += 1
+  if kind == "DimensionDecl" {
+    if !h.attrs.is_empty() || h.asynchronous {
+      return invalid(p, i, "expected dimension Name")
+    }
+    if i < b && p.w[i] != "\n" && p.w[i] != ";" {
+      return invalid(p, i, "expected newline or ';' after dimension declaration")
+    }
+    return Parsed { nodes, pos: i }
+  }
+  if kind == "UnitAlias" {
+    if p.w[i] != "=" && p.w[i] != ":" || !h.attrs.is_empty() || h.asynchronous {
+      return invalid(p, i, "expected unit Name = [factor *] expression or unit Name: Dimension [= [factor *] expression]")
+    }
+    let stop = until(p, i + 1, b, ["\n", ";"])
+    if i + 1 >= stop {
+      return invalid(p, i + 1, "expected SI unit expression")
+    }
+    return Parsed { nodes, pos: stop }
+  }
   if kind == "Module" || kind == "Import" {
     // `header` in crates/shiki-syntax/src/parser.rs.
     let public = kind == "Import" && h.visibility == Visibility.Public
@@ -3442,7 +3900,7 @@ fn read_item(p: Input, h: Prefix, b: Int, depth: Int) -> Parsed {
   }
   let mut layout = ""
   for attr in h.attrs { if attr.name.text == "bitfield" || attr.name.text == "packet" { layout = attr.name.text } }
-  read_fields(p, i, kind == "Enum", layout)
+  read_fields(p, i, kind == "Enum", layout, kind == "Struct")
 }
 
 // After a testing attribute only visibility and one function modifier
@@ -3768,7 +4226,7 @@ fn types(p: Input, open: Int) -> Array[TypeExpr] {
   let mut i = open + 1
   while i < p.close[open] {
     let end = until(p, i, p.close[open], [","])
-    if i < end { out = out.push(ty(p, i, end)) }
+    if i < end { out = out.push(if nat_arithmetic(p, i, end) { nat_type(p, i, end) } else { ty(p, i, end) }) }
     i = end + 1
   }
   out
@@ -3786,8 +4244,12 @@ fn unit(p: Input, a: Int, b: Int) -> UnitExpr {
     let op = if i == a { "" } else { p.w[i] }
     if i != a { i += 1 }
     if i >= b { break }
-    let w = p.w[i]
-    let (base, factor, label) = si.unit_name(w)
+    let w = measure_key(p, i)
+    if w != p.w[i] { i += 2 }
+    let (base, factor, label) = match p.measures.get(w) {
+      Some(u) => (u.dimension, u.scale, u.name.text),
+      None => si.unit_name(w),
+    }
     let mut dim = base
     let mut scale = factor
     let mut symbol = label
@@ -3820,7 +4282,7 @@ fn unit(p: Input, a: Int, b: Int) -> UnitExpr {
       if offset != 0.0 {
         return UnitExpr { issue: COMPOUND, at: i + 1, ..left }
       }
-      dim = si.power(dim, n)
+      dim = match si.power(dim, n) { Ok(d) => d, Err(msg) => return UnitExpr { issue: msg, at: i, ..left } }
       if dim == "" {
         return UnitExpr { issue: "expected a signed 16-bit exponent", at: i + 1, ..left }
       }
@@ -3836,7 +4298,7 @@ fn unit(p: Input, a: Int, b: Int) -> UnitExpr {
       if offset != 0.0 || left.offset != 0.0 {
         return UnitExpr { issue: COMPOUND, at: operator, ..left }
       }
-      dim = si.combine(left.dimension, op, dim)
+      dim = match si.combine(left.dimension, op, dim) { Ok(d) => d, Err(msg) => return UnitExpr { issue: msg, at: operator, ..left } }
       if dim == "" {
         return UnitExpr { issue: "dimension exponent overflow", at: operator, ..left }
       }
@@ -3981,7 +4443,21 @@ fn prefix(p: Input, a: Int, b: Int) -> Prefix {
       i += 2
       let mut arguments: Array[Name] = []
       if i < b && p.w[i] == "(" {
-        arguments = words(p, i + 1, p.close[i])
+        if key.text == "derive" {
+          let mut j = i + 1
+          while j < p.close[i] {
+            if p.w[j] == "," || p.w[j] == "\n" { j += 1
+              continue
+            }
+            if j + 2 < p.close[i] && p.w[j + 1] == "." && ident(p, j) && ident(p, j + 2) {
+              arguments = arguments.push(Name { text: p.w[j] + "::" + p.w[j + 2], span: span(p, j, j + 3) })
+              j += 3
+            } else {
+              arguments = arguments.push(name(p, j))
+              j += 1
+            }
+          }
+        } else { arguments = words(p, i + 1, p.close[i]) }
         if key.text == "bits" {
           for j in 0..<arguments.len() {
             let token = p.ts[index(p, arguments[j].span.start)]
@@ -4000,7 +4476,7 @@ fn prefix(p: Input, a: Int, b: Int) -> Prefix {
         visibility = Visibility.Package
         i = p.close[i] + 1
       }
-    } else if (modifier(p.w[i]) && p.w[i + 1] != ":") || (p.w[i] == "linear" && p.w[i + 1] == "struct") {
+    } else if modifier(p.w[i]) && p.w[i + 1] != ":" || handle_kind(p, i) == "linear" {
       if p.w[i] == "async" { asynchronous = true }
       if p.w[i] == "ghost" || p.w[i] == "lemma" || p.w[i] == "generator" { attrs = attrs.push(Attribute { span: span(p, i, i + 1), name: name(p, i), arguments: [] }) }
       i += 1
@@ -4086,7 +4562,7 @@ fn qualified(p: Input, a: Int, b: Int) -> Name {
       return Name { text: "Deque.from", span: span(p, a, i + 2) }
     }
     let static_call = ["default", "parse", "from", "try_from", "from_bytes", "from_bits", "byte_len"].contains(member) && !["Set", "Map", "SortedMap", "SortedSet"].contains(owner) && !(owner == "F64" && member == "from_bits")
-    if !static_call && !builtin && !member.get(0).unwrap().is_uppercase() && (owner != "Self" || p.concrete) && !(unqualified && p.statics.contains(scoped)) {
+    if !static_call && !builtin && !member.get(0).unwrap().is_uppercase() && !(unqualified && p.statics.contains(scoped)) {
       return n
     }
     let delim = if static_call { "@" } else if member.get(0).unwrap().is_uppercase() || builtin { "." } else { "@" }
@@ -4131,6 +4607,15 @@ fn loop_spec(p: Input, a: Int, b: Int) -> ast.LoopSpec {
   ast.LoopSpec { label, form, invariants, measure }
 }
 
+fn newtype_pattern_keys(count: Int) -> Array[String] {
+  if count <= 0 {
+    return []
+  }
+  let mut out = ["@inner"]
+  for k in 1..<count { out = out.push(k.to_string()) }
+  out
+}
+
 fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int, children: Array[Int]) -> Result[Syntax, Diagnostic] {
   let w = p.w[a]
   if n.kind == "Statement" {
@@ -4162,6 +4647,7 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int, children: Array[Int]) -> 
     else if w == "_" || w == ".." { Pattern.Wild }
     else if w == "mut" && a + 1 < b { Pattern.Bind(name(p, a + 1)) }
     else if p.units.contains(w) { Pattern.Record(name(p, a), false, []) }
+    else if p.newtypes.contains(w) && a + 1 < b && p.w[a + 1] == "(" { Pattern.Record(name(p, a), false, newtype_pattern_keys(children.len())) }
     else if p.positional.contains(qualified(p, a, b).text) && p.w[a + 1] == "(" { Pattern.Record(qualified(p, a, b), false, field_keys(p, a, b)) }
     else if w == "(" { Pattern.Tuple }
     else if w == "[" {
@@ -4184,6 +4670,9 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int, children: Array[Int]) -> 
   }
   if ["Type", "TupleType", "FunctionType", "Projection", "NatArgument"].contains(n.kind) {
     return Ok(Syntax.Annotation(ty(p, a, b)))
+  }
+  if n.kind == "NatExpression" {
+    return Ok(Syntax.Annotation(nat_type(p, a, b)))
   }
   let tag = n.tag
   let k = match tag {
@@ -4366,7 +4855,10 @@ fn format_names(text: String, count: Int, token: Token, source: lexer.Source) ->
 
 // Reduce the postorder stream without walking an expression recursively.
 // The stack contains the roots of disjoint, completed subtrees.
-fn generated_span(id: Int) -> Span { Span { start: 3221225472 + id, end: 3221225472 + id } }
+fn generated_span(id: Int) -> Span {
+  assert id >= 0 && 3221225472 + id < derive.BASE
+  Span { start: 3221225472 + id, end: 3221225472 + id }
+}
 
 struct Link { pat: Int, value: Int, guard: Option[Int] }
 
@@ -4971,13 +5463,14 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
       let mut offset = 0.0
       let mut args: Array[String] = []
       if p.w[a] == "Quantity" && a + 4 < end {
+        let scalar = p.w[a + 2]
         let u = unit(p, a + 4, end)
         scale = u.scale
         offset = u.offset
         if method.starts_with("from_") {
           if let Some((factor, _)) = si.prefix(method.substring(5, method.len()).unwrap()) { scale *= factor }
         }
-        args = ["F64", u.dimension]
+        args = [scalar, u.dimension]
       } else {
         for part in words(p, a + 2, end) { args = args.push(part.text) }
       }
@@ -5200,7 +5693,6 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         let item = arena[children[j]]
         let start = index(p, item.span.start)
         if p.w[start] == "use" && item.children.len() == 1 && p.w[until(p, start + 1, b, ["<", "\n", ";"])] == "<" {
-          let callee = arena[item.children[0]]
           let rest = Span { start: item.span.end, end: n.span_end }
           let extent = Span { start: item.span.start, end: n.span_end }
           arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: children[j + 1..<children.len()] })
@@ -5210,17 +5702,9 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
           if !head.binds.is_empty() { arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: head.binds.push(tail) }) }
           let closure = arena.len()
           arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Closure(head.names, head.annotations, None, ast.no_effects(), false, true)), children: [if head.binds.is_empty() { tail } else { closure - 1 }] })
-          let mut args = callee.children
-          let mut found = false
-          for k in 0..<args.len() {
-            if match arena[args[k]].kind { Syntax.Expr(ExprKind.Var(key)) => key.text == "_", _ => false } {
-              args[k] = closure
-              found = true
-            }
-          }
-          if !found { args = args.push(closure) }
-          children = children[0..<j].push(arena.len())
-          arena = arena.push(Expr { span: extent, kind: callee.kind, children: args })
+          let bound = bind_continuation(arena, item.children[0], extent, closure)?
+          arena = bound.1
+          children = children[0..<j].push(bound.0)
           continue
         }
         if item.kind != Syntax.Stmt(Statement.LetElse) { continue }
@@ -5244,6 +5728,44 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
     arena = arena.push(Expr { kind, children, span: Span { start: n.start, end: n.span_end } })
   }
   Ok(arena)
+}
+
+// The call `callee` of `use p <- callee` takes `closure` as its last
+// argument, or in place of `_`. An outer `await` or `?` applies to the call.
+fn bind_continuation(arena: Array[Expr], callee: Int, extent: Span, closure: Int) -> Result[(Int, Array[Expr]), Diagnostic] {
+  let mut arena = arena
+  let node = arena[callee]
+  match node.kind {
+    Syntax.Expr(ExprKind.Try) | Syntax.Expr(ExprKind.Unary("await")) => {
+      // Types are keyed by span, so the inner call keeps its own.
+      let inner = bind_continuation(arena, node.children[0], arena[node.children[0]].span, closure)?
+      arena = inner.1
+      arena = arena.push(Expr { span: extent, kind: node.kind, children: [inner.0] })
+      return Ok((arena.len() - 1, arena))
+    },
+    _ => (),
+  }
+  let kind = match node.kind {
+    Syntax.Expr(ExprKind.Var(key)) => Syntax.Expr(ExprKind.Call(key)),
+    Syntax.Expr(ExprKind.Field(_)) => Syntax.Expr(ExprKind.Apply),
+    _ => node.kind,
+  }
+  let mut args = match node.kind {
+    Syntax.Expr(ExprKind.Field(_)) => [callee],
+    _ => node.children,
+  }
+  let mut slot = args.len()
+  for k in 0..<args.len() {
+    let hole = arena[args[k]]
+    if hole.kind != Syntax.Expr(ExprKind.Var(Name { text: "_", span: hole.span })) { continue }
+    if slot < args.len() {
+      return Err(Diagnostic { code: "SHK-P001", start: hole.span.start, end: hole.span.end, message: "use expression supports at most one '_' placeholder in the callee arguments" })
+    }
+    slot = k
+  }
+  if slot < args.len() { args[slot] = closure } else { args = args.push(closure) }
+  arena = arena.push(Expr { span: extent, kind, children: args })
+  Ok((arena.len() - 1, arena))
 }
 
 struct Method { signature: Prototype, implementation: Option[Function], next: Int, arena: Array[Expr] }
@@ -5276,6 +5798,7 @@ fn specialize(t: TypeExpr, target: TypeExpr) -> TypeExpr {
       for a in args { items = items.push(specialize(a, target)) }
       TypeExpr { kind: TypeKind.Dyn(items), ..t }
     },
+    TypeKind.NatArith(op, a, b) => TypeExpr { kind: TypeKind.NatArith(op, specialize(a, target), specialize(b, target)), ..t },
     _ => t,
   }
 }
@@ -5294,6 +5817,10 @@ fn specialize_type(t: Option[TypeExpr], target: TypeExpr) -> Option[TypeExpr] {
   match t { Some(v) => Some(specialize(v, target)), None => None }
 }
 
+// `local once f: fn() -> R`: the callee calls `f` exactly once. `once` stays
+// a plain name when it is the parameter itself.
+fn once_at(p: Input, i: Int, end: Int) -> Bool { p.w[i] == "once" && i + 1 < end && ident(p, i + 1) }
+
 fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Result[Method, Diagnostic] {
   let mut arena = previous
   let key = head.next + 1
@@ -5306,7 +5833,8 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
     let end = until(p, i, p.close[params_start], [","])
     let borrowed = p.w[i] == "local" && i + 1 < end && p.w[i + 1] != ":"
     let mutable = p.w[i] == "mut"
-    if borrowed || mutable { i += 1 }
+    let once = borrowed && once_at(p, i + 1, end)
+    if borrowed || mutable { i += if once { 2 } else { 1 } }
     let colon = until(p, i, end, [":"])
     let eq = until(p, i, end, ["="])
     let annotation = if colon < eq { Some(ty(p, colon + 1, eq)) } else if p.w[i] == "self" {
@@ -5343,7 +5871,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
           arena = arena.push(Expr { span: n.span, kind: Syntax.Stmt(Statement.Let(n, false, true)), children: [arena.len() - 1] })
         }
       }
-      params = params.push(Param { name: key, borrowed, mutable, annotation, default_value })
+      params = params.push(Param { name: key, borrowed, once, mutable, annotation, default_value })
     }
     i = end + 1
   }
@@ -5353,6 +5881,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
   let mut postconditions: Array[Int] = []
   let mut measure: Option[Int] = None
   let mut bounds: Array[ast.WhereBound] = []
+  let mut nats: Array[ast.NatBound] = []
   let mut effect_row = ast.no_effects()
   while i < b && p.w[i] != "{" {
     let w = p.w[i]
@@ -5371,6 +5900,10 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
       else if w == "ensures" { postconditions = postconditions.push(arena.len() - 1) }
       else { measure = Some(arena.len() - 1) }
       i = clause.pos
+    } else if w == "where" {
+      let (constraints, clause) = where_clause(p, i, b)
+      nats = nats.concat(constraints)
+      i = if clause.pos > i { clause.pos } else { i + 1 }
     } else if i + 2 < b && p.w[i + 1] == ":" {
       let stop = until(p, i + 2, b, [",", "{", "\n"])
       bounds = bounds.push(ast.WhereBound { param: name(p, i), bound: ty(p, i + 2, stop), inherited: false })
@@ -5378,7 +5911,7 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
     } else if w == "fn" || w == "type" || w == "@" || w == "pub" || w == "async" { break }
     else { i = p.close[i] + 1 }
   }
-  let signature = Prototype { attributes: head.attrs, no_alloc: head.attrs.iter().any(fn(attr: Attribute) { attr.name.text == "no_alloc" }), name: name(p, key), generics: generics(p, key + 1), params, result, effect_row, bounds, asynchronous: head.asynchronous }
+  let signature = Prototype { attributes: head.attrs, no_alloc: head.attrs.iter().any(fn(attr: Attribute) { attr.name.text == "no_alloc" }), name: name(p, key), generics: generics(p, key + 1), params, result, effect_row, bounds, nats, asynchronous: head.asynchronous }
   let mut implementation: Option[Function] = None
   if i < b && p.w[i] == "{" {
     let mut aliases = p.aliases
@@ -5474,14 +6007,34 @@ fn shared_tags(p: Input, nodes: Array[Node]) -> Set[String] {
   shared
 }
 
-pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_with(source, []) }
+// The standalone syntax API exposes the traditional built-in impl trees.
+// Package loading defers all method generation until imports are linked.
+pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] { parse_input(source, [], false, "@", Map.new(), true) }
 
 // `implicit` lists imports that the text does not write: (alias, path).
+// Context-free syntax parsing accepts well-formed unit paths structurally;
+// `resolve` validates and lowers unit expressions via `parse_units`.
 pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] {
+  parse_input(source, implicit, false, "@", Map.new(), false)
+}
+
+pub fn discover(source: String, implicit: Array[(String, String)]) -> Result[Program, Diagnostic] {
+  parse_with(source, implicit)
+}
+
+pub fn parse_units(source: String, implicit: Array[(String, String)], module_path: String, measures: Map[String, ast.UnitAlias]) -> Result[Program, Diagnostic] {
+  parse_input(source, implicit, true, module_path, measures, false)
+}
+
+fn parse_input(source: String, implicit: Array[(String, String)], resolve_units: Bool, module_path: String, measures: Map[String, ast.UnitAlias], standalone: Bool) -> Result[Program, Diagnostic] {
   let l = lexer.lex(source)
-  let mut initial = prepare(l)
+  let mut initial = if resolve_units { prepare_units(l, module_path, measures) } else { prepare(l) }
+  if !initial.errors.is_empty() && initial.errors[0].code == "SHK-T010" {
+    return Err(initial.errors[0])
+  }
   for (alias, _) in implicit { initial = Input { aliases: initial.aliases.insert(alias), ..initial } }
   let tree = checked(inspect_input(l, initial))?
+  let standard: Array[ast.Derivation] = if standalone && (initial.w.contains("derive") || initial.w.contains("struct") && initial.w.contains("=")) { parse_with(derive.STANDARD, [])?.derivations } else { [] }
   let shared = shared_tags(initial, tree.nodes)
   let mut p = Input { concrete: false, shared, ..initial }
   let mut module_name: Option[String] = None
@@ -5492,6 +6045,8 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
   }
   let mut imports: Array[ast.Import] = []
   let mut aliases: Array[ast.TypeAlias] = []
+  let mut dimensions: Array[ast.DimensionDecl] = []
+  let mut unit_aliases: Array[ast.UnitAlias] = []
   let mut functions: Array[Function] = []
   let mut operations: Array[Prototype] = []
   let mut groups: Array[ast.EffectGroup] = []
@@ -5499,6 +6054,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
   let mut structs: Array[ast.Struct] = []
   let mut enums: Array[ast.Enum] = []
   let mut traits: Array[ast.Trait] = []
+  let mut derivations: Array[ast.Derivation] = []
   let mut impls: Array[ast.Impl] = []
   let mut macros: Array[Function] = []
   let mut attributes: Array[Attribute] = []
@@ -5508,7 +6064,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
   for n in tree.nodes {
     if n.tag == "CST" { continue }
     match n.kind {
-      "CImport" | "Function" | "Import" | "Macro" | "Effect" | "TypeAlias" | "Struct" | "Enum" | "Newtype" | "Const" | "Trait" | "Impl" | "Theorem" => (),
+      "DimensionDecl" | "UnitAlias" | "CImport" | "Function" | "Import" | "Macro" | "Effect" | "TypeAlias" | "Struct" | "Enum" | "Newtype" | "Const" | "Trait" | "Impl" | "Derive" | "Theorem" => (),
       _ => continue,
     }
     let b = index(p, n.end)
@@ -5528,6 +6084,22 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
           p.selected = p.selected.insert(member.text, item.alias.text + "::" + member.text)
         }
         imports = imports.push(item)
+      },
+      "DimensionDecl" => {
+        let id = if p.resolve_units {
+          p.measures.get(key.text).ok_or(error(p.ts[a], "invalid dimension declaration"))?.dimension
+        } else {
+          ""
+        }
+        dimensions = dimensions.push(ast.DimensionDecl { name: key, id, visibility })
+      },
+      "UnitAlias" => {
+        let u = if p.resolve_units {
+          p.measures.get(key.text).ok_or(error(p.ts[a], "invalid unit declaration"))?
+        } else {
+          ast.UnitAlias { name: key, dimension: "", scale: 1.0, visibility }
+        }
+        unit_aliases = unit_aliases.push(ast.UnitAlias { visibility, ..u })
       },
       "TypeAlias" if after + 1 < b => {
         aliases = aliases.push(ast.TypeAlias { name: key, generics: params, target: ty(p, after + 1, b), visibility })
@@ -5595,13 +6167,18 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
         }
       },
       "Struct" | "Newtype" => {
-        let open = until(p, after, b, ["{", "("])
-        let fs = fields(l, p, open, arena)?
-        arena = fs.arena
-        let mut members = fs.items
-        for field in members { attributes = attributes.concat(field.attributes) }
-        if p.w[open] == "(" {
-          for k in 0..<members.len() { members[k] = ast.Field { visibility, ..members[k] } }
+        let mut members: Array[ast.Field] = []
+        let mut invariants: Array[Int] = []
+        if n.kind == "Struct" {
+          let open = until(p, after, b, ["{", "("])
+          let fs = fields(l, p, open, arena)?
+          arena = fs.arena
+          members = fs.items
+          invariants = fs.invariants
+          for field in members { attributes = attributes.concat(field.attributes) }
+          if p.w[open] == "(" {
+            for k in 0..<members.len() { members[k] = ast.Field { visibility, ..members[k] } }
+          }
         }
         let mut getter: Option[ast.Impl] = None
         if n.kind == "Newtype" && after + 1 < b {
@@ -5612,17 +6189,28 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
             arena = lower(l, p, expr(p, split + 1, b, 1, 0).nodes, arena)?
             predicate = Some(arena.len() - 1)
           }
-          let generated = derive.wrapper(arena, key, base, predicate, visibility)
+          let generated = derive.wrapper(arena, key, params, base, predicate, visibility)
           arena = generated.arena
           functions = functions.push(generated.constructor)
           getter = Some(generated.getter)
           members = [ast.Field { name: Name { text: "@inner", span: key.span }, ty: base, visibility: Visibility.Private, attributes: [], default_value: None }]
         }
-        let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, members, None, !fs.invariants.is_empty())?
+        let handle = if h.next > 0 { handle_kind(p, h.next - 1) } else { "" }
+        let is_affine = handle != ""
+        let is_linear = handle == "linear"
+        if is_affine {
+          for attr in h.attrs {
+            if attr.name.text == "derive" && (is_linear || n.kind == "Newtype" || attr.arguments.iter().any(fn(a: Name) { ["Eq", "Hash", "Ord", "Default", "Display"].contains(a.text) })) {
+              let target_kind = if n.kind == "Newtype" { "newtype" } else { "struct or enum" }
+              return Err(Diagnostic { code: "SHK-T007", start: attr.name.span.start, end: attr.name.span.end, message: "@derive requires a copyable " + target_kind + ", not " + (if is_linear { "a linear" } else { "an affine" }) + " one" })
+            }
+          }
+        }
+        let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, members, None, !invariants.is_empty(), standard)?
         impls = generated.impls
         arena = generated.arena
         match getter { Some(g) => { impls = impls.push(g) }, None => () }
-        for predicate in fs.invariants {
+        for predicate in invariants {
           let checked = derive.checked_record(arena, key, params, members, predicate, visibility)
           functions = functions.push(checked.constructor)
           arena = checked.arena
@@ -5633,9 +6221,19 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
             None => (),
           }
         }
-        structs = structs.push(ast.Struct { invariants: fs.invariants, affine: h.next > 0 && ["affine", "linear"].contains(p.w[h.next - 1]), name: key, generics: params, fields: members, attributes: h.attrs, visibility })
+        structs = structs.push(ast.Struct { invariants, affine: is_affine, linear: is_linear, name: key, generics: params, fields: members, attributes: h.attrs, visibility })
       },
       "Enum" => {
+        let handle = if h.next > 0 { handle_kind(p, h.next - 1) } else { "" }
+        let is_affine = handle != ""
+        let is_linear = handle == "linear"
+        if is_affine {
+          for attr in h.attrs {
+            if attr.name.text == "derive" && (is_linear || n.kind == "Newtype" || attr.arguments.iter().any(fn(a: Name) { ["Eq", "Hash", "Ord", "Default", "Display"].contains(a.text) })) {
+              return Err(Diagnostic { code: "SHK-T007", start: attr.name.span.start, end: attr.name.span.end, message: "@derive requires a copyable struct or enum, not " + (if is_linear { "a linear" } else { "an affine" }) + " one" })
+            }
+          }
+        }
         let mut variants: Array[ast.Variant] = []
         let open = until(p, after, b, ["{"])
         let mut i = open + 1
@@ -5655,10 +6253,10 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
             if p.w[i] == "{" {
               for k in 0..<items.len() { items[k] = ast.Field { visibility, ..items[k] } }
               let payload = Name { text: key.text + "@" + label.text, span: label.span }
-              let generated = derive.expand(derive.Generated { impls, arena }, payload, params, h.attrs, items, None, false)?
+              let generated = derive.expand(derive.Generated { impls, arena }, payload, params, h.attrs, items, None, false, standard)?
               impls = generated.impls
               arena = generated.arena
-              structs = structs.push(ast.Struct { name: payload, generics: params, fields: items, attributes: [], visibility, affine: h.next > 0 && p.w[h.next - 1] == "affine", invariants: [] })
+              structs = structs.push(ast.Struct { name: payload, generics: params, fields: items, attributes: [], visibility, affine: is_affine, linear: is_linear, invariants: [] })
               let mut args: Array[TypeExpr] = []
               for g in params { args = args.push(TypeExpr { span: g.name.span, kind: TypeKind.Named(g.name, []) }) }
               let payload_ty = TypeExpr { span: payload.span, kind: TypeKind.Named(payload, args) }
@@ -5669,10 +6267,35 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
           let scoped = if shared.contains(label.text) { Name { text: key.text + "@" + label.text, ..label } } else { label }
           variants = variants.push(ast.Variant { name: scoped, fields: items, attributes: v.attrs })
         }
-        let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, [], Some(variants), false)?
+        let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, [], Some(variants), false, standard)?
         impls = generated.impls
         arena = generated.arena
-        enums = enums.push(ast.Enum { affine: h.next > 0 && p.w[h.next - 1] == "affine", name: key, generics: params, variants, attributes: h.attrs, visibility })
+        enums = enums.push(ast.Enum { affine: is_affine, linear: is_linear, name: key, generics: params, variants, attributes: h.attrs, visibility })
+      },
+      "Derive" => {
+        let open = until(p, a, b, ["{"])
+        let mut bounds: Array[TypeExpr] = []
+        let mut j = a + 4
+        while j < open {
+          bounds = bounds.push(ty(p, j, j + 1))
+          j += 2
+        }
+        let mut methods: Array[Function] = []
+        let mut body: Array[Expr] = []
+        let mut i = open + 1
+        while i < p.close[open] {
+          let member = prefix(p, i, p.close[open])
+          if member.next >= p.close[open] { break }
+          let m = method(l, Input { deriving: true, ..p }, member, p.close[open], body)?
+          let f = m.implementation.unwrap()
+          if !f.signature.effect_row.labels.is_empty() || f.signature.asynchronous || f.signature.effect_row.tail != None || !f.preconditions.is_empty() || !f.postconditions.is_empty() || f.measure != None || !f.signature.generics.is_empty() || !f.signature.bounds.is_empty() || f.signature.params.iter().any(fn(arg: Param) { arg.default_value != None }) {
+            return Err(error(p.ts[member.next], "derive requires pure, non-generic methods without contracts or parameter defaults"))
+          }
+          body = m.arena
+          methods = methods.push(f)
+          i = m.next
+        }
+        derivations = derivations.push(ast.Derivation { name: key, parameter: name(p, a + 2), visibility, bounds, methods, arena: body })
       },
       "Trait" | "Impl" => {
         let open = until(p, a, b, ["{"])
@@ -5689,7 +6312,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
           if p.w[i] == "const" {
             let key = Name { text: "@const#" + p.w[i + 1], ..name(p, i + 1) }
             let t = read_type(p, i + 3, p.close[open], 0)
-            let signature = Prototype { name: key, attributes: [], no_alloc: false, generics: [], params: [], result: Some(ty(p, i + 3, t.pos)), effect_row: ast.no_effects(), bounds: [], asynchronous: false }
+            let signature = Prototype { name: key, attributes: [], no_alloc: false, generics: [], params: [], result: Some(ty(p, i + 3, t.pos)), effect_row: ast.no_effects(), bounds: [], nats: [], asynchronous: false }
             methods = methods.push(signature)
             i = t.pos
             if p.w[i] == "=" {
@@ -5806,7 +6429,7 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
       _ => (),
     }
   }
-  let generated = derive.auto_defaults(derive.Generated { arena, impls }, structs, traits)?
+  let generated = derive.auto_defaults(derive.Generated { arena, impls }, structs, traits, standard)?
   arena = generated.arena
   let (kept_impls, replaced) = extended(source, generated.impls)
   impls = kept_impls
@@ -5876,7 +6499,8 @@ pub fn parse_with(source: String, implicit: Array[(String, String)]) -> Result[P
   for i in 0..<p.ts.len() {
     if p.ts[i].kind == Kind.Int && p.w[i].ends_with("i64") { suffixed = suffixed.push(name(p, i).span) }
   }
-  Ok(Program { suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, replaced, functions, macros, operations, groups, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
+  let deferred = !resolve_units && (!dimensions.is_empty() || !unit_aliases.is_empty() || p.w.iter().any(fn(w: String) { w == "Quantity" || w == "to" || w == "format_unit" }))
+  Ok(Program { dimensions, unit_aliases, deferred_units: deferred, derivations, expansions: [], suffixed, attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, replaced, functions, macros, operations, groups, effect_visibility, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
 }
 
 // Default expressions are evaluated at construction time. A private function
@@ -5886,7 +6510,7 @@ fn default_helper(record: Name, params: Array[TypeParam], field: ast.Field, body
   let key = Name { text: record.text + "@default$" + field.name.text, span: Span { start: at, end: at } }
   let signature = Prototype { attributes: [], no_alloc: false,
     name: key, generics: params, params: [], result: Some(field.ty),
-    effect_row: ast.no_effects(), bounds: [], asynchronous: false,
+    effect_row: ast.no_effects(), bounds: [], nats: [], asynchronous: false,
   }
   Function {
     no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility: Visibility.Private, attributes: [], preconditions: [],
@@ -6070,7 +6694,7 @@ fn witness(g: TypeParam) -> Param {
   let key = Name { text: "@" + g.name.text, span: s }
   let text = Name { text: "String", span: s }
   let ty = TypeExpr { span: s, kind: TypeKind.Named(text, []) }
-  Param { name: key, annotation: Some(ty), borrowed: false, mutable: false, default_value: None }
+  Param { name: key, annotation: Some(ty), borrowed: false, once: false, mutable: false, default_value: None }
 }
 
 fn witnesses(fs: Array[Function], traits: Array[ast.Trait], inherent: Bool) -> Array[Function] {
@@ -6782,6 +7406,11 @@ fn default_bodies_and_blanket_impls_have_a_copy_for_each_instance() {
   let object = source.replace("impl Get[S", "fn a(x: dyn Get[Int], y: dyn Get[Int]) {}\ntrait Set[T] { fn set(self: Self) -> T }\nimpl Get[S") + "impl Set[Int] for P { fn set(self: Self) -> Int { 1 } }\n"
   let program = parse_syntax(instantiated(object)).unwrap()
   assert program.impls.iter().map(fn(i: ast.Impl) { (i.methods.len(), i.inherited) }).collect() == [(2, ["all"]), (2, ["all"]), (1, [])]
+  let imported_units = "import measures.{km}\nunit lane = 2 * km\ntrait Show[T] {\n  fn show(self: Self, x: T) -> String\n  fn tag(self: Self, x: T) -> String { self.show(x) }\n}\ntrait Wrap { fn wrap(self: Self) -> String }\nstruct Boxed { d: Quantity[F64, lane] }\nimpl Show[Int] for Boxed { fn show(self: Self, x: Int) -> String { f\"{x}\" } }\nimpl[T: Show[Int]] Wrap for T { fn wrap(self: Self) -> String { self.tag(1) } }\nfn render(v: dyn Show[Int]) -> String { v.tag(2) }\n"
+  let inst = instantiated(imported_units)
+  assert inst.contains("impl Wrap for Boxed") && inst.contains("fn tag(self: Self, x: Int)")
+  let recovered = parse_recovering("struct Bad {\n  a: ,\n  unit: Int\n}\nfn ok() {}\n")
+  assert recovered.diagnostics.len() == 1
 }
 
 // The names q0, q1, ... stand in the default bodies and blanket impls. Each

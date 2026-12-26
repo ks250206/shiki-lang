@@ -29,6 +29,92 @@ fn main() effects { Console } {
 true
 ```
 
+### Declaring a unit in Stage 2
+
+A unit declaration gives a name to a linear conversion. For example, put the following in `measures.shiki`.
+
+```text
+module measures
+pub unit km = 1000 * Meter
+pub unit ms = Milli[Second]
+pub unit kWh = Kilo[Watt] * Hour
+```
+
+Import a module under a short name or select individual units. The declaration name supplies the symbol for `format_unit`.
+
+```text
+import measures as u
+import measures.{ms}
+unit route = u.km
+
+fn main() effects { Console } {
+  let d = Quantity[F64, route](2.5)
+  println(d)
+  println(d.format_unit(u.km, 3))
+  println(d / Quantity[F64, ms](500.0))
+}
+```
+
+The three lines are `2500 Meter`, `2.50 km` and `5000 MeterPerSecond`. Construction multiplies by the scale once. An annotation checks the dimension. Use `d.value()` for the SI magnitude and `d.to(u.km)` for the number of kilometres. Both return an `F64`.
+
+Use a finite, positive literal for the optional multiplier. Built-ins such as `eV`, `Angstrom` and `bar` are already available. Duplicate names, cycles, custom offsets and aliases of Celsius or Fahrenheit are errors. Use `DeltaKelvin` for temperature differences. Unknown dimensions fail at compile time (`SHK-T010`), even before raising them to power zero. Use `One` for a dimensionless quantity. A Stage 0-only CLI reports `SHK-B002` for declarations, including imported ones.
+
+### User-defined base dimensions (sparse dimension table)
+
+In Stage 2, dimensions are stored as a canonical sorted sparse table of `(qualified dimension ID, non-zero i16 exponent)` terms alongside the temperature scale attribute. You can declare domain-specific base dimensions such as currency, pixels, or angles, define units over them, and compose them freely with SI dimensions:
+
+```text
+module finance
+pub dimension Currency
+pub unit USD: Currency
+pub unit Cent: Currency = 0.01 * USD
+```
+
+```text
+import finance as fin
+import finance.{USD}
+dimension Pixel
+unit px: Pixel
+unit rem: Pixel = 16 * px
+unit rate = USD / Hour
+
+fn main() effects { Console } {
+  let a: Quantity[F64, fin.Currency] = Quantity[F64, USD](12.0)
+  let b = Quantity[F64, fin.USD](3.0)
+  let total = a + b
+  println(total)
+  println(total.format_unit(fin.Cent, 4))
+  println(Quantity[F64, rem](2.0).to(px))
+  println((Quantity[F64, rate](3600.0) * Quantity[F64, Hour](1.0)).to(USD))
+}
+```
+
+User-defined base dimensions are strictly nominal by declaring module: two different modules that each declare `pub dimension Token` have distinct fully-qualified dimension IDs (`a::Token` vs `b::Token`) and never unify, preventing accidental mixing of domain values. Importing the same dimension under different aliases (`fin.USD` and `USD`) unifies cleanly. Visibility follows normal `pub`, `pub(pkg)`, and private rules, and interface hashing invalidates incremental caches whenever an exported dimension or unit scale changes.
+
+### Single-precision quantities (`Quantity[F32, U]`)
+
+`Quantity[T, U]` accepts the closed scalar set `{F32, F64}` (other scalar types such as `Int` or `String`, as well as mixing `Quantity[F32, U]` with `Quantity[F64, U]`, are rejected at compile time).
+
+```text
+fn main() effects { Console } {
+  let d = Quantity[F32, Meter](1250.0f32)
+  let t = Quantity[F32, Second](25.0f32)
+  let v = d / t
+  println(v)
+  println(d.to(Kilo[Meter]))
+  println(d.format_unit(Kilo[Meter], 3))
+}
+```
+
+To guarantee bit-exact and formatting-exact parity across Core VM, Native Core, WasmGC, and JS Core, `Quantity[F32, U]` defines explicit IEEE 754 binary32 (`round_f32`) rounding points:
+
+- **Construction** `Quantity[F32, U](x)` (`x: F32`): stores `x` directly when `scale == 1.0` and `offset == 0.0`; otherwise widens `x` to `F64`, computes `x_f64 * scale_f64 + offset_f64`, and applies `round_f32` once.
+- **Arithmetic** (`+`, `-`, `*`, `/`, scalar scaling, `abs`, `sqrt`, `min`, `max`, `pow`/`powi`): evaluates in `F64` from the exact widened `F32` operand(s) and applies `round_f32` once; unary `-` flips the sign bit without rounding; comparisons (`==`, `<`, etc.) compare the stored `F32` values directly.
+- **Extraction & conversion**: `.value()` returns the stored `F32` directly; `.to(U)` and `.in_<prefix>()` widen to `F64`, compute `(x_f64 - offset_f64) / scale_f64`, and apply `round_f32` once to return `F32`; `.format_unit(U, digits)` formats that rounded `F32` value.
+- **Display & JSON/CSV**: uses the shortest binary32 decimal representation (with scientific notation below `1e-6` or at/above `1e9` for `Display`), and static JSON/CSV codecs (available on `native`, `wasi`, and `wasm-gc`) apply `round_f32` with finiteness checking on decode (and use canonical display labels for user-defined dimensions). Existing `Quantity[F64, U]` behavior in Edition 2026 is unchanged.
+
+In the Native Core experiment, 100,000 loop iterations used 400,000 temporary boxes with escape analysis disabled and zero with it enabled. Both runs printed `1250087500`. The compiler keeps the existing representation when a quantity escapes, for example through `Option`, a closure or `dyn Display`.
+
 ## Reverse-Mode Automatic Differentiation
 
 Compute exact gradients, value-and-gradient pairs, second derivatives, and Hessian-vector products on `F64`, `Array[F64]`, and `Tensor`:

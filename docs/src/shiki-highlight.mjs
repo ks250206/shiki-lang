@@ -6,7 +6,7 @@ const KEYWORDS = new Set([
   'struct', 'enum', 'trait', 'impl', 'type', 'macro', 'module', 'import', 'as',
   'let', 'mut', 'if', 'else', 'match', 'for', 'in', 'while', 'loop', 'break',
   'continue', 'return', 'assert', 'requires', 'ensures', 'invariant', 'decreases',
-  'forall', 'exists', 'effects', 'effect', 'handle', 'comptime', 'affine',
+  'forall', 'exists', 'effects', 'effect', 'handle', 'comptime', 'affine', 'linear',
   'true', 'false', 'self', 'Self', 'where',
 ])
 

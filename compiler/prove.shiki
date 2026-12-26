@@ -16,3 +16,10 @@ pub fn request(sources: Array[(String, String)], files: Array[(String, String)],
   }
   Ok([timeout.to_string(), json.to_string(), pattern, vc].concat(snapshot))
 }
+
+@test
+fn request_accepts_imported_and_derived_units() {
+  let src = "import measures as u\nunit lane = 2 * u.km\nfn f(x: Quantity[F64, u.km]) { assert x.value() >= 0.0 }\n"
+  let req = request([("@", src)], [("main.shiki", src)], "main.shiki", 1000, false, "").unwrap()
+  assert req[3].contains("assert")
+}

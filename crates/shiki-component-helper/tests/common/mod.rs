@@ -194,6 +194,9 @@ fn run_build(dir: &Path, source: &str, target: &str, wit: Option<&str>) -> (Outp
     let (input, output) = (part("in.shiki"), part("out"));
     std::fs::write(&input, source).unwrap();
     let mut command = Command::new(shiki());
+    if std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+        command.env("SHIKI_STAGE2_BIN", stage1());
+    }
     command.arg("build").arg(&input);
     command.args(["--target", target, "-o"]).arg(&output);
     if let Some(text) = wit {

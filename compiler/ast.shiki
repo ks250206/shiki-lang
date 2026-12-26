@@ -168,6 +168,9 @@ pub struct WhereBound { pub param: Name, pub bound: TypeExpr, pub inherited: Boo
 // `arguments` are the type arguments of each label (ADR 0398), or empty if no
 // label has any.
 pub struct Effects { pub labels: Array[Name], pub arguments: Array[Array[TypeExpr]], pub tail: Option[Name] }
+// One comparison of a `where` clause (ADR 0402): `op` is `>=`, `>`, `<=`, `<`
+// or `==`, between two linear Nat expressions.
+pub struct NatBound { pub left: TypeExpr, pub op: Name, pub right: TypeExpr }
 pub struct TypeExpr { pub span: Span, pub kind: TypeKind }
 pub enum TypeKind {
   Named(Name, Array[TypeExpr]),
@@ -177,8 +180,23 @@ pub enum TypeKind {
   Dyn(Array[TypeExpr]),
   Const(Name),
   Projection(Name, Name),
+  // Arithmetic on Nats in a const argument (ADR 0402): `N + 1`. The operator
+  // is any of `+ - * / %`; `resolve.axis` rejects what is not linear.
+  NatArith(Name, TypeExpr, TypeExpr),
 }
-pub struct Param { pub name: Name, pub borrowed: Bool, pub mutable: Bool, pub annotation: Option[TypeExpr], pub default_value: Option[Int] }
+
+// The operators of one complete Nat expression, inside groups as well.
+pub fn nat_operators(t: TypeExpr) -> Int {
+  match t.kind {
+    TypeKind.NatArith(_, a, b) => 1 + nat_operators(a) + nat_operators(b),
+    _ => 0,
+  }
+}
+
+pub const NAT_OPERATORS: Int = 64
+pub const NAT_TOO_LONG: String = "a const Nat expression has at most 64 operators"
+
+pub struct Param { pub name: Name, pub borrowed: Bool, pub once: Bool, pub mutable: Bool, pub annotation: Option[TypeExpr], pub default_value: Option[Int] }
 pub struct Prototype {
   pub attributes: Array[Attribute],
   pub no_alloc: Bool,
@@ -188,6 +206,7 @@ pub struct Prototype {
   pub result: Option[TypeExpr],
   pub effect_row: Effects,
   pub bounds: Array[WhereBound],
+  pub nats: Array[NatBound],
   pub asynchronous: Bool,
 }
 pub struct Function {
@@ -206,9 +225,10 @@ pub struct Function {
 pub struct Import { pub path: String, pub alias: Name, pub names: Array[Name], pub visibility: Visibility }
 pub struct TypeAlias { pub name: Name, pub generics: Array[TypeParam], pub target: TypeExpr, pub visibility: Visibility }
 pub struct Field { pub name: Name, pub ty: TypeExpr, pub visibility: Visibility, pub attributes: Array[Attribute], pub default_value: Option[Int] }
-pub struct Struct { pub invariants: Array[Int], pub affine: Bool, pub name: Name, pub generics: Array[TypeParam], pub fields: Array[Field], pub attributes: Array[Attribute], pub visibility: Visibility }
+// A `linear` type is `affine` as well: the later stages see one kind of handle.
+pub struct Struct { pub invariants: Array[Int], pub affine: Bool, pub linear: Bool, pub name: Name, pub generics: Array[TypeParam], pub fields: Array[Field], pub attributes: Array[Attribute], pub visibility: Visibility }
 pub struct Variant { pub name: Name, pub fields: Array[Field], pub attributes: Array[Attribute] }
-pub struct Enum { pub affine: Bool, pub name: Name, pub generics: Array[TypeParam], pub variants: Array[Variant], pub attributes: Array[Attribute], pub visibility: Visibility }
+pub struct Enum { pub affine: Bool, pub linear: Bool, pub name: Name, pub generics: Array[TypeParam], pub variants: Array[Variant], pub attributes: Array[Attribute], pub visibility: Visibility }
 pub struct Trait { pub name: Name, pub generics: Array[TypeParam], pub supers: Array[TypeExpr], pub associated: Array[Name], pub methods: Array[Prototype], pub defaults: Array[Function], pub visibility: Visibility }
 pub struct Impl {
   pub associated: Array[(Name, TypeExpr)], pub bounds: Array[WhereBound], pub generics: Array[TypeParam], pub target: TypeExpr, pub interface: Option[TypeExpr], pub methods: Array[Function], pub derived: Bool,
@@ -260,7 +280,21 @@ pub enum Syntax { PlaceField(Name), PlaceIndex, Expr(ExprKind), Stmt(Statement),
 pub struct Expr { pub span: Span, pub kind: Syntax, pub children: Array[Int] }
 pub struct BitSlot { pub name: String, pub width: Int, pub shift: Int }
 pub struct Bitfield { pub backing: String, pub msb0: Bool, pub slots: Array[BitSlot] }
+// Templates own a separate arena. Nothing in it participates in ordinary
+// comptime evaluation, linking of use-site expressions or code generation.
+pub struct Derivation {
+  pub name: Name, pub parameter: Name, pub visibility: Visibility,
+  pub bounds: Array[TypeExpr], pub methods: Array[Function], pub arena: Array[Expr],
+}
+pub struct Expansion { pub range: Span, pub argument: Span, pub home: Int, pub body: Span }
+pub struct DimensionDecl { pub name: Name, pub id: String, pub visibility: Visibility }
+pub struct UnitAlias { pub name: Name, pub dimension: String, pub scale: F64, pub visibility: Visibility }
 pub struct Program {
+  pub derivations: Array[Derivation],
+  pub expansions: Array[Expansion],
+  pub dimensions: Array[DimensionDecl],
+  pub unit_aliases: Array[UnitAlias],
+  pub deferred_units: Bool,
   pub suffixed: Array[Span],
   pub attributes: Array[Attribute],
   pub bitfields: Map[String, Bitfield],
@@ -301,6 +335,7 @@ pub fn label_arguments(row: Effects, i: Int) -> Array[TypeExpr] { row.arguments.
 pub fn type_source(t: TypeExpr) -> String {
   let list = fn(items: Array[TypeExpr]) { items.iter().map(type_source).collect().join(", ") }
   match t.kind {
+    TypeKind.NatArith(op, a, b) => "(" + type_source(a) + " " + op.text + " " + type_source(b) + ")",
     TypeKind.Named(n, args) => path_source(n) + (if args.is_empty() { "" } else { "[" + list(args) + "]" }),
     TypeKind.Tuple(args) => "(" + list(args) + ")",
     TypeKind.Const(n) => n.text,
@@ -363,6 +398,7 @@ pub fn trait_of(t: TypeExpr) -> (Name, Array[TypeExpr]) {
 pub fn plain_type(t: TypeExpr) -> String {
   let list = fn(items: Array[TypeExpr]) { items.iter().map(plain_type).collect().join(",") }
   match t.kind {
+    TypeKind.NatArith(op, a, b) => "(" + plain_type(a) + op.text + plain_type(b) + ")",
     TypeKind.Named(n, args) => n.text + (if args.is_empty() { "" } else { "[" + list(args) + "]" }),
     TypeKind.Tuple(args) => "(" + list(args) + ")",
     TypeKind.Const(n) => n.text,
@@ -384,6 +420,7 @@ pub const WEIGHT: Int = 256
 pub fn type_weight(t: TypeExpr, limit: Int) -> Int {
   let mut left = limit - 1
   let items = match t.kind {
+    TypeKind.NatArith(_, a, b) => [a, b],
     TypeKind.Named(_, args) | TypeKind.Tuple(args) | TypeKind.Dyn(args) => args,
     TypeKind.Function(args, result, _, _) => args.push(result),
     TypeKind.Const(_) | TypeKind.Projection(_, _) => [],
@@ -399,8 +436,9 @@ pub fn type_text(t: TypeExpr) -> String {
   match t.kind {
     TypeKind.Named(n, args) => {
       if n.text == "Quantity" && args.len() == 2 {
+        let scalar = match args[0].kind { TypeKind.Named(s, _) => s.text, _ => "F64" }
         match args[1].kind {
-          TypeKind.Named(unit, _) => return "Quantity[F64, " + (if unit.text == "Hz" { "Hertz" } else { units.canonical_name(unit.text) }) + "]",
+          TypeKind.Named(unit, _) => return "Quantity[" + scalar + ", " + (if unit.text == "Hz" { "Hertz" } else { units.display_name(unit.text) }) + "]",
           _ => (),
         }
       }
@@ -414,6 +452,7 @@ pub fn type_text(t: TypeExpr) -> String {
     },
     TypeKind.Tuple(args) => named("type", Name { text: "@tuple", span: t.span }) + type_list(args),
     TypeKind.Const(n) => named("nat", n),
+    TypeKind.NatArith(op, a, b) => named("nat-op", op) + type_list([a, b]),
     TypeKind.Projection(a, b) => named("projection", Name { text: a.text + "." + b.text, span: t.span }),
     TypeKind.Function(params, result, row, asynchronous) => format("fn {}{}->{}!{}", asynchronous, type_list(params), type_text(result), effect_text(row)),
     TypeKind.Dyn(bounds) => {
@@ -459,8 +498,10 @@ fn signature_lines(s: Prototype) -> Array[String] {
   for p in s.params {
     lines = lines.push(named("param", p.name) + " " + optional_type(p.annotation))
     if p.borrowed { lines = lines.push(format("local {}", i)) }
+    if p.once { lines = lines.push(format("once {}", i)) }
     i += 1
   }
+  for n in s.nats { lines = lines.push(named("nat-bound", n.op) + type_list([n.left, n.right])) }
   lines = lines.push(format("params {} async {} -> {} !{}", i, s.asynchronous, optional_type(s.result), effect_text(s.effect_row)))
   lines
 }
@@ -514,6 +555,7 @@ pub fn describe_program(program: Program) -> Array[String] {
     lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
     lines = lines.push(named("struct", item.name)).concat(generic_lines(item.generics))
     lines = lines.push(format("struct-flags {} {}", item.visibility == Visibility.Public, item.affine)).concat(bound_lines(item.generics, []))
+    if item.linear { lines = lines.push("linear") }
     match program.bitfields.get(item.name.text) {
       Some(layout) => {
         lines = lines.push(format("bitfield {} {}", layout.backing, layout.msb0))
@@ -527,6 +569,7 @@ pub fn describe_program(program: Program) -> Array[String] {
     lines = lines.push(format("visibility {} {}", item.visibility == Visibility.Public, item.visibility == Visibility.Package))
     lines = lines.push(named("enum", item.name)).concat(generic_lines(item.generics))
     lines = lines.push(format("enum-public {}", item.visibility == Visibility.Public))
+    if item.linear { lines = lines.push("linear") }
     for v in item.variants {
       let mut args: Array[TypeExpr] = []
       for f in v.fields { args = args.push(f.ty) }

@@ -253,16 +253,21 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
                 );
             }
             let mut project = Project::file(path);
-            project.source = Some(source.to_owned());
+            let mut canonical = source.to_owned();
+            if let Some(ext) = shiki_interpreter::standard_extension(path) {
+                canonical.push_str(ext);
+            }
+            project.source = Some(canonical);
             vec![project]
         }
         Some(path) if !Path::new(path).is_dir() => {
-            if cmd == "lint"
+            if matches!(cmd.as_str(), "lint" | "doc")
                 && let Some(root) = frontend::owning_package_dir(Path::new(path))
             {
-                match package::resolve_file(&root, Path::new(path), &opts.pkg_opts, "lint") {
+                match package::resolve_file(&root, Path::new(path), &opts.pkg_opts, &cmd) {
                     Ok(project) => vec![project],
-                    Err(e) => return package_error(e, opts.json),
+                    Err(e) if cmd == "lint" || e.mandatory => return package_error(e, opts.json),
+                    Err(_) => vec![Project::file(path)],
                 }
             } else {
                 vec![Project::file(path)]
@@ -292,13 +297,42 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
     for project in &projects {
         let mut sources = vec![(project.entry.display().to_string(), String::new())];
         let result = read_entry(project).and_then(|original| {
-            let program = load_entry(project, &mut sources, false, original.clone(), None)?;
+            #[cfg(not(target_family = "wasm"))]
+            if matches!(cmd.as_str(), "lint" | "doc") && crate::frontend::primary() == "stage2" {
+                sources[0].1 = original.clone();
+                return match cmd.as_str() {
+                    "lint" => lint_stage2(
+                        project,
+                        &original,
+                        &opts,
+                        lint_json_dir.then_some(&mut lint_reports),
+                        &mut sources,
+                    ),
+                    "doc" => doc_stage2(
+                        project,
+                        &original,
+                        several.then(|| module_name(project)),
+                        &mut docs,
+                        &mut sources,
+                    ),
+                    _ => unreachable!(),
+                };
+            }
+            let mut load_report = LoadReport::default();
+            let program = load_entry(
+                project,
+                &mut sources,
+                false,
+                original.clone(),
+                (cmd == "lint").then_some(&mut load_report),
+            )?;
             let checked = shiki_interpreter::check(&program)?;
             let src = &sources[0].1;
             match cmd.as_str() {
                 "lint" => lint(
                     project,
                     (src, &original),
+                    &load_report,
                     &program,
                     &checked,
                     &opts,
@@ -439,13 +473,42 @@ fn run_workspace_dev(cmd: &str, opts: &Options, explicit_ws: bool) -> ExitCode {
         for project in &projects {
             let mut sources = vec![(project.entry.display().to_string(), String::new())];
             let result = read_entry(project).and_then(|original| {
-                let program = load_entry(project, &mut sources, false, original.clone(), None)?;
+                #[cfg(not(target_family = "wasm"))]
+                if matches!(cmd, "lint" | "doc") && crate::frontend::primary() == "stage2" {
+                    sources[0].1 = original.clone();
+                    return match cmd {
+                        "lint" => lint_stage2(
+                            project,
+                            &original,
+                            opts,
+                            opts.json.then_some(&mut member_lint_reports),
+                            &mut sources,
+                        ),
+                        "doc" => doc_stage2(
+                            project,
+                            &original,
+                            several.then(|| module_name(project)),
+                            &mut member_docs,
+                            &mut sources,
+                        ),
+                        _ => unreachable!(),
+                    };
+                }
+                let mut load_report = LoadReport::default();
+                let program = load_entry(
+                    project,
+                    &mut sources,
+                    false,
+                    original.clone(),
+                    (cmd == "lint").then_some(&mut load_report),
+                )?;
                 let checked = shiki_interpreter::check(&program)?;
                 let src = &sources[0].1;
                 match cmd {
                     "lint" => lint(
                         project,
                         (src, &original),
+                        &load_report,
                         &program,
                         &checked,
                         opts,
@@ -692,7 +755,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-T009" | "SHK-T010" => "Check tensor shape, precision and physical dimensions.",
         "SHK-T011" => "Check the field types accepted by this codec.",
         "SHK-T012" => "Use the checked constructor to enforce the record invariant.",
-        "SHK-T013" => "An affine value can only be moved once.",
+        "SHK-T013" => {
+            "An affine value can only be moved once. A linear value must be consumed exactly once on every path: pass it to its owner, destructure it, or schedule it with `defer`."
+        }
         "SHK-T014" => {
             "A @no_alloc function or one of its callees may allocate. Read the noted operation or call chain."
         }
@@ -748,6 +813,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-B007" => {
             "Drop --pipeline legacy or SHIKI_PIPELINE=legacy. Native and WASI (`--target wasm`) builds then compile directly, and report SHK-B001 at what they cannot compile. shiki run uses the interpreter."
         }
+        "SHK-B008" => {
+            "The note tells whether the compiler removed the runtime check of a refined type. A retained check runs as written. Test the condition before the constructor call to let the compiler prove it."
+        }
         "SHK-B003" => "Check the compatibility baseline and reported differences.",
         "SHK-W001" => "Remove unused parameters or prefix intentionally unused names with _.",
         "SHK-W002" => "Run shiki fmt or shiki lint --fix and review the formatting.",
@@ -757,10 +825,13 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-W006" => "Remove the private function that nothing calls, or prefix its name with _.",
         "SHK-W007" => "Remove the code after return, break, continue or panic; it never runs.",
         "SHK-W008" => {
-            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007, SHK-W009 or SHK-W010) and a reason on the line before the warning."
+            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007, SHK-W009 to SHK-W011) and a reason on the line before the warning."
         }
         "SHK-W010" => {
             "Use group_by(f) for a map of all elements by key, or sort by the key before group_by_key."
+        }
+        "SHK-W011" => {
+            "A Result return value was discarded. Handle it with `?` or `match`, bind it, or discard it explicitly with `let _ = ...`."
         }
         "SHK-W009" => {
             "Earlier integer ranges and literals already match every value; remove the arm, or merge it into them."
@@ -809,7 +880,7 @@ fn warning(lines: &super::Lines<'_>, span: Span, code: &str, message: String) ->
 /// The lint codes a `// shiki-allow` comment may name.
 pub(crate) const LINT_CODES: &[&str] = &[
     "SHK-W001", "SHK-W002", "SHK-W003", "SHK-W004", "SHK-W005", "SHK-W006", "SHK-W007", "SHK-W009",
-    "SHK-W010",
+    "SHK-W010", "SHK-W011",
 ];
 
 /// A `// shiki-allow` comment alone on its line: where it is, and the
@@ -1202,6 +1273,7 @@ fn selected_name_edits(
 
 /// One lint warning with the span to suppress it at and the edits that
 /// fix it (byte ranges of the linted file and their replacements).
+#[derive(Clone)]
 pub(crate) struct Finding {
     pub anchor: Span,
     pub span: Span,
@@ -1210,6 +1282,38 @@ pub(crate) struct Finding {
     pub fix: Vec<(Span, String)>,
     /// The reason of a `// shiki-allow` comment that suppresses it.
     pub suppressed: Option<String>,
+    /// When set, `--fix` MUST refuse to apply edits for this finding and report
+    /// this reason instead of corrupting transformed/synthetic source spans.
+    pub fix_refused: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct SkippedFix {
+    code: &'static str,
+    line: usize,
+    column: usize,
+    end_line: usize,
+    end_column: usize,
+    start_byte: usize,
+    end_byte: usize,
+    reason: String,
+}
+
+impl SkippedFix {
+    fn from_span(lines: &super::Lines<'_>, code: &'static str, span: Span, reason: String) -> Self {
+        let (line, column) = lines.line_column(span.start);
+        let (end_line, end_column) = lines.line_column(span.end);
+        Self {
+            code,
+            line,
+            column,
+            end_line,
+            end_column,
+            start_byte: span.start,
+            end_byte: span.end,
+            reason,
+        }
+    }
 }
 
 /// The span of the source text from `start` to the end of its statement:
@@ -1363,6 +1467,7 @@ fn locals(p: &Program, checked: &Checked<'_>, src: &str) -> Vec<Finding> {
         message,
         fix,
         suppressed: None,
+        fix_refused: None,
     };
     // `self` is a method's receiver, also as `mut self`, which the parser
     // rebinds: renaming it would turn the method into an associated function.
@@ -1538,6 +1643,7 @@ fn dead_functions(p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
             message: format!("function {name} is never used"),
             fix: vec![],
             suppressed: None,
+            fix_refused: None,
         });
     }
     out
@@ -1601,6 +1707,7 @@ fn lost_groups(p: &Program, checked: &Checked<'_>) -> Vec<Finding> {
                     message: "group_by_key groups only adjacent elements, so this map keeps the last group of each key; use group_by(f) to group all elements".into(),
                     fix: vec![],
                     suppressed: None,
+                    fix_refused: None,
                 });
             }
             false
@@ -1644,6 +1751,7 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
                 message: format!("unused parameter {}", name.text),
                 fix,
                 suppressed: None,
+                fix_refused: None,
             });
         }
     }
@@ -1655,6 +1763,7 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
             message,
             fix,
             suppressed: None,
+            fix_refused: None,
         });
     }
     found.extend(locals(p, checked, src));
@@ -1671,6 +1780,7 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
                         .into(),
                 fix: vec![],
                 suppressed: None,
+                fix_refused: None,
             });
         }
     }
@@ -1695,34 +1805,64 @@ pub(crate) fn apply_suppressions(src: &str, mut found: Vec<Finding>) -> Vec<Find
             message,
             fix: vec![],
             suppressed: None,
+            fix_refused: None,
         });
     }
     found.sort_by_key(|f| f.span.start);
     found
 }
 
+fn valid_edit_span(src: &str, s: Span) -> bool {
+    s.file == 0
+        && !s.is_synthetic()
+        && s.start <= s.end
+        && s.end <= src.len()
+        && src.is_char_boundary(s.start)
+        && src.is_char_boundary(s.end)
+}
+
 /// Apply non-overlapping `Finding.fix` edits from unsuppressed findings (#405).
+/// Each finding's edit group is validated atomically (including UTF-8 char
+/// boundaries) and applied all-or-nothing so multi-edit fixes never apply
+/// partially or panic on multibyte UTF-8 text.
 fn apply_lint_fixes(src: &str, list: &[Finding]) -> String {
-    let mut edits: Vec<(Span, &str)> = list
-        .iter()
-        .filter(|f| f.suppressed.is_none())
-        .flat_map(|f| f.fix.iter().map(|(s, rep)| (*s, rep.as_str())))
-        .filter(|(s, _)| s.file == 0 && !s.is_synthetic() && s.start <= s.end && s.end <= src.len())
-        .collect();
-    if edits.is_empty() {
-        return src.to_owned();
-    }
-    edits.sort_by_key(|(s, rep)| (s.start, s.end, *rep));
-    edits.dedup();
-    let mut chosen: Vec<(Span, &str)> = Vec::new();
-    let mut cursor = 0usize;
-    for (s, rep) in edits {
-        if s.start < cursor {
+    let mut groups: Vec<Vec<(Span, &str)>> = Vec::new();
+    for f in list.iter().filter(|f| f.suppressed.is_none()) {
+        if f.fix.is_empty() || !f.fix.iter().all(|(s, _)| valid_edit_span(src, *s)) {
             continue;
         }
-        cursor = s.end;
-        chosen.push((s, rep));
+        let mut group: Vec<(Span, &str)> =
+            f.fix.iter().map(|(s, rep)| (*s, rep.as_str())).collect();
+        group.sort_by_key(|(s, rep)| (s.start, s.end, *rep));
+        group.dedup();
+        if group.windows(2).any(|w| w[1].0.start < w[0].0.end) {
+            continue;
+        }
+        groups.push(group);
     }
+    if groups.is_empty() {
+        return src.to_owned();
+    }
+    groups.sort_by_key(|g| (g[0].0.start, g[0].0.end));
+    let mut chosen: Vec<(Span, &str)> = Vec::new();
+    for group in groups {
+        let overlaps = group.iter().any(|(s, _)| {
+            chosen.iter().any(|(c, _)| {
+                if s.start == s.end && c.start == c.end {
+                    s.start == c.start
+                } else {
+                    s.start < c.end && c.start < s.end
+                }
+            })
+        });
+        if !overlaps {
+            chosen.extend(group);
+        }
+    }
+    if chosen.is_empty() {
+        return src.to_owned();
+    }
+    chosen.sort_by_key(|(s, rep)| (s.start, s.end, *rep));
     let mut out = String::with_capacity(src.len());
     let mut prev = 0usize;
     for (s, rep) in chosen {
@@ -1742,29 +1882,1351 @@ fn apply_lint_config(found: &mut [Finding], config: &package::LintConfig) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn static_error_code(code: &str) -> &'static str {
+    match code {
+        "SHK-L001" => "SHK-L001",
+        "SHK-L002" => "SHK-L002",
+        "SHK-F001" => "SHK-F001",
+        "SHK-P001" => "SHK-P001",
+        "SHK-C001" => "SHK-C001",
+        "SHK-C002" => "SHK-C002",
+        "SHK-C003" => "SHK-C003",
+        "SHK-C004" => "SHK-C004",
+        "SHK-N001" => "SHK-N001",
+        "SHK-N002" => "SHK-N002",
+        "SHK-N003" => "SHK-N003",
+        "SHK-N004" => "SHK-N004",
+        "SHK-N005" => "SHK-N005",
+        "SHK-I001" => "SHK-I001",
+        "SHK-I002" => "SHK-I002",
+        "SHK-I003" => "SHK-I003",
+        "SHK-I004" => "SHK-I004",
+        "SHK-I005" => "SHK-I005",
+        "SHK-I006" => "SHK-I006",
+        "SHK-T001" => "SHK-T001",
+        "SHK-T002" => "SHK-T002",
+        "SHK-T003" => "SHK-T003",
+        "SHK-T004" => "SHK-T004",
+        "SHK-T005" => "SHK-T005",
+        "SHK-T006" => "SHK-T006",
+        "SHK-T007" => "SHK-T007",
+        "SHK-T008" => "SHK-T008",
+        "SHK-T009" => "SHK-T009",
+        "SHK-T010" => "SHK-T010",
+        "SHK-T011" => "SHK-T011",
+        "SHK-T012" => "SHK-T012",
+        "SHK-T013" => "SHK-T013",
+        "SHK-T014" => "SHK-T014",
+        "SHK-T015" => "SHK-T015",
+        "SHK-T016" => "SHK-T016",
+        "SHK-M001" => "SHK-M001",
+        "SHK-M002" => "SHK-M002",
+        "SHK-M003" => "SHK-M003",
+        "SHK-M004" => "SHK-M004",
+        "SHK-M005" => "SHK-M005",
+        "SHK-K001" => "SHK-K001",
+        "SHK-K002" => "SHK-K002",
+        "SHK-H001" => "SHK-H001",
+        "SHK-H002" => "SHK-H002",
+        "SHK-E001" => "SHK-E001",
+        "SHK-E002" => "SHK-E002",
+        "SHK-B001" => "SHK-B001",
+        "SHK-B002" => "SHK-B002",
+        _ => "SHK-T007",
+    }
+}
+
+/// Lint rules that have automatic `--fix` rewrites. Non-fixable rules
+/// (`SHK-W006`, `SHK-W007`, `SHK-W009`, `SHK-W010`) never emit `skippedFixes`
+/// refusals just because their span is non-exact.
+#[cfg(not(target_family = "wasm"))]
+fn lint_code_supports_fix(code: &str) -> bool {
+    matches!(
+        code,
+        "SHK-W001" | "SHK-W003" | "SHK-W004" | "SHK-W005" | "SHK-W011"
+    )
+}
+
+/// Validate Stage 2 `suggestedFixes` edits against exact authored source bytes
+/// before `--fix` is allowed to touch the file (ADR 0407, #733).
+/// Refuses synthetic/macro-expanded/transformed spans, out-of-bounds or
+/// non-UTF-8 char-boundary edits, overlapping edits, and contextual source
+/// offset mismatches so `--fix` can never corrupt user source.
+#[cfg(not(target_family = "wasm"))]
+fn validate_stage2_fix_edits(
+    original: &str,
+    code: &str,
+    span_origin: Option<&str>,
+    fixes: Vec<crate::stage2_query::SuggestedFix>,
+) -> (Vec<(Span, String)>, Option<String>) {
+    if !lint_code_supports_fix(code) && fixes.is_empty() {
+        return (vec![], None);
+    }
+    match span_origin {
+        Some("synthetic") => {
+            return (
+                vec![],
+                Some(
+                    "refusing to apply --fix on non-exact synthetic/macro-expanded span; original source positions cannot be preserved accurately"
+                        .to_owned(),
+                ),
+            );
+        }
+        Some("transformed") => {
+            return (
+                vec![],
+                Some(
+                    "refusing to apply --fix on non-exact transformed/desugared span; original source positions cannot be preserved accurately"
+                        .to_owned(),
+                ),
+            );
+        }
+        Some(other) if other != "exact" => {
+            return (
+                vec![],
+                Some(format!(
+                    "refusing to apply --fix on non-exact '{other}' span"
+                )),
+            );
+        }
+        _ => {}
+    }
+    let Some(first) = fixes.into_iter().next() else {
+        return (vec![], None);
+    };
+    if first.edits.is_empty() {
+        return (vec![], None);
+    }
+    let mut edits = Vec::with_capacity(first.edits.len());
+    for e in first.edits {
+        let s = Span {
+            file: e.span.file,
+            start: e.span.start,
+            end: e.span.end,
+        };
+        if !valid_edit_span(original, s) {
+            return (
+                vec![],
+                Some(
+                    "refusing to apply --fix: edit span is out of bounds, synthetic, or not on UTF-8 char boundaries"
+                        .to_owned(),
+                ),
+            );
+        }
+        // Contextual offset verification against verbatim original bytes.
+        if code == "SHK-W004" && e.replacement.is_empty() {
+            let slice = &original[s.start..s.end];
+            if !slice.starts_with("mut") || !slice[3..].starts_with(|c: char| c.is_whitespace()) {
+                return (
+                    vec![],
+                    Some(
+                        "refusing to apply --fix: source bytes at span do not match 'mut ' (offset mismatch)"
+                            .to_owned(),
+                    ),
+                );
+            }
+        }
+        if code == "SHK-W011" && e.replacement == "let _ = " {
+            if s.start != s.end {
+                return (
+                    vec![],
+                    Some(
+                        "refusing to apply --fix: SHK-W011 fix must be a zero-width insertion"
+                            .to_owned(),
+                    ),
+                );
+            }
+            let line_start = original[..s.start].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+            let before = original[line_start..s.start].trim();
+            if !before.is_empty() && !before.ends_with('{') && !before.ends_with(';') {
+                return (
+                    vec![],
+                    Some(
+                        "refusing to apply --fix: SHK-W011 span is not at statement start (cannot safely insert 'let _ = ')"
+                            .to_owned(),
+                    ),
+                );
+            }
+        }
+        if matches!(code, "SHK-W001" | "SHK-W003") && e.replacement == "_" && s.start == s.end {
+            let next_ch = original[s.start..].chars().next();
+            if !next_ch.is_some_and(|c| c.is_alphabetic() || c == '_') {
+                return (
+                    vec![],
+                    Some(
+                        "refusing to apply --fix: span does not point to an identifier start (offset mismatch)"
+                            .to_owned(),
+                    ),
+                );
+            }
+        }
+        edits.push((s, e.replacement));
+    }
+    let mut sorted = edits.clone();
+    sorted.sort_by_key(|(s, _)| (s.start, s.end));
+    if sorted.windows(2).any(|w| w[1].0.start < w[0].0.end) {
+        return (
+            vec![],
+            Some("refusing to apply --fix: suggested fix contains overlapping edits".to_owned()),
+        );
+    }
+    (edits, None)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn first_stage2_error(
+    diagnostics: &[crate::stage2_query::AnalysisDiagnostic],
+    sources: &[(String, String)],
+) -> Option<Diagnostic> {
+    for diag in diagnostics {
+        if diag.severity != "error" {
+            continue;
+        }
+        let span = diag
+            .span
+            .as_ref()
+            .filter(|loc| {
+                sources.get(loc.file).is_some_and(|(_, text)| {
+                    loc.start <= loc.end
+                        && loc.end <= text.len()
+                        && text.is_char_boundary(loc.start)
+                        && text.is_char_boundary(loc.end)
+                })
+            })
+            .map(|loc| Span {
+                file: loc.file,
+                start: loc.start,
+                end: loc.end,
+            })
+            .unwrap_or_default();
+        let code = static_error_code(&diag.code);
+        let message = if code == diag.code {
+            diag.message.clone()
+        } else {
+            format!("{}: {}", diag.code, diag.message)
+        };
+        return Some(Diagnostic::new(code, span, message));
+    }
+    None
+}
+
+/// Collect lint warnings emitted directly by Stage 2 (`analysis` query API).
+/// Rust handles only `// shiki-allow` suppression, `[lint]` severity config,
+/// atomic UTF-8 fix span validation & refusal, and display — never lint rule
+/// detection logic (ADR 0401, ADR 0407, #727 / #733).
+#[cfg(not(target_family = "wasm"))]
+fn stage2_warnings_from_modules(
+    modules: Vec<crate::stage2_query::AnalysisModuleInput>,
+    original: &str,
+    sources: &mut Vec<(String, String)>,
+) -> Fallible<(Vec<Finding>, Option<Diagnostic>)> {
+    if modules.is_empty() {
+        return Ok((vec![], None));
+    }
+    sources.clear();
+    for m in &modules {
+        sources.push((m.path.clone(), m.source.clone()));
+    }
+    let req = crate::stage2_query::AnalysisRequest {
+        document_version: 0,
+        graph_generation: 0,
+        modules,
+    };
+    let resp = crate::stage2_query::query_analysis(&req).map_err(|err| {
+        Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            format!("Stage 2 analysis query failed during `shiki lint`: {err}"),
+        )
+    })?;
+    let first_error = first_stage2_error(&resp.diagnostics, sources);
+    let ranges = line_ranges(original);
+    let list = suppressions(original);
+    let mut out = Vec::new();
+    for diag in resp.diagnostics {
+        if diag.severity != "warning" {
+            continue;
+        }
+        let Some(&code) = LINT_CODES.iter().find(|&&c| c == diag.code) else {
+            continue;
+        };
+        let Some(loc) = diag.span else {
+            continue;
+        };
+        if loc.file != 0
+            || loc.start > loc.end
+            || loc.end > original.len()
+            || !original.is_char_boundary(loc.start)
+            || !original.is_char_boundary(loc.end)
+        {
+            continue;
+        }
+        let span = Span {
+            file: 0,
+            start: loc.start,
+            end: loc.end,
+        };
+        let anchor = diag
+            .anchor
+            .filter(|a| {
+                a.file == 0
+                    && a.start <= a.end
+                    && a.end <= original.len()
+                    && original.is_char_boundary(a.start)
+                    && original.is_char_boundary(a.end)
+            })
+            .map(|a| Span {
+                file: 0,
+                start: a.start,
+                end: a.end,
+            })
+            .unwrap_or(span);
+        let (fix, fix_refused) = validate_stage2_fix_edits(
+            original,
+            code,
+            diag.span_origin.as_deref(),
+            diag.suggested_fixes,
+        );
+        let suppressed = allowed(original, &ranges, &list, anchor, code).map(str::to_owned);
+        out.push(Finding {
+            anchor,
+            span,
+            code,
+            message: diag.message,
+            fix,
+            suppressed,
+            fix_refused,
+        });
+    }
+    Ok((out, first_error))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn format_stage2_source(src: &str) -> Option<String> {
+    if src.is_empty() {
+        return Some(String::new());
+    }
+    crate::frontend::format_host(src).or_else(|| format_host(src).ok())
+}
+
+fn skipped_fix_json(sf: &SkippedFix) -> serde_json::Value {
+    json!({
+        "code": sf.code,
+        "line": sf.line,
+        "column": sf.column,
+        "endLine": sf.end_line,
+        "endColumn": sf.end_column,
+        "span": { "startByte": sf.start_byte, "endByte": sf.end_byte },
+        "reason": sf.reason,
+    })
+}
+
+fn emit_skipped_fixes_text(path: &Path, skipped: &[SkippedFix]) {
+    for sf in skipped {
+        eprintln!(
+            "{}:{}:{}: note[lint-fix-skipped]: {}: {}",
+            path.display(),
+            sf.line,
+            sf.column,
+            sf.code,
+            sf.reason
+        );
+    }
+}
+
+/// Extract a byte-offset-preserving masked copy of `src` containing only
+/// top-level `axiom` and `theorem` declarations, or `None` if `src` has no
+/// logical declarations. This allows the host proof kernel (`kernel::verify`)
+/// to replay proofs even in files that also use Phase 17 syntax that the
+/// frozen Stage 0 parser does not recognize.
+#[cfg(not(target_family = "wasm"))]
+fn extract_top_level_proofs_masked(src: &str) -> Option<String> {
+    use shiki_syntax::Kind;
+    let tokens = shiki_syntax::lex_recovering(src).0;
+    let code: Vec<_> = tokens
+        .iter()
+        .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof))
+        .copied()
+        .collect();
+    let is_top_level_starter = |word: &str| {
+        matches!(
+            word,
+            "pub"
+                | "pkg"
+                | "fn"
+                | "async"
+                | "generator"
+                | "ghost"
+                | "lemma"
+                | "affine"
+                | "linear"
+                | "struct"
+                | "enum"
+                | "trait"
+                | "impl"
+                | "type"
+                | "newtype"
+                | "const"
+                | "effect"
+                | "import"
+                | "module"
+                | "macro"
+                | "extern"
+                | "axiom"
+                | "theorem"
+                | "@"
+        )
+    };
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < code.len() {
+        let word = code[i].text(src);
+        if depth == 0 && matches!(word, "axiom" | "theorem") {
+            let is_theorem = word == "theorem";
+            let start = code[i].span.start;
+            let mut j = i + 1;
+            let mut d = 0usize;
+            let mut saw_colon = false;
+            let mut saw_by_brace = false;
+            let mut end = src.len();
+            while j < code.len() {
+                let w = code[j].text(src);
+                if d == 0 && is_theorem && saw_by_brace {
+                    end = code[j - 1].span.end;
+                    break;
+                }
+                if d == 0 && !is_theorem && saw_colon && is_top_level_starter(w) {
+                    end = code[j - 1].span.end;
+                    break;
+                }
+                match w {
+                    "(" | "[" | "{" => {
+                        if is_theorem && w == "{" && d == 0 {
+                            saw_by_brace = true;
+                        }
+                        d += 1;
+                    }
+                    ")" | "]" | "}" => {
+                        d = d.saturating_sub(1);
+                        if is_theorem && w == "}" && d == 0 && saw_by_brace {
+                            end = code[j].span.end;
+                            j += 1;
+                            break;
+                        }
+                    }
+                    ":" if d == 0 => {
+                        saw_colon = true;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if j >= code.len() && end == src.len() {
+                end = code.last().map_or(start, |t| t.span.end);
+            }
+            ranges.push((start, end.min(src.len())));
+            i = j;
+            continue;
+        }
+        match word {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut masked: Vec<u8> = src
+        .as_bytes()
+        .iter()
+        .map(|&b| if b == b'\n' || b == b'\r' { b } else { b' ' })
+        .collect();
+    for (s, e) in ranges {
+        if s <= e && e <= masked.len() {
+            masked[s..e].copy_from_slice(&src.as_bytes()[s..e]);
+        }
+    }
+    String::from_utf8(masked).ok()
+}
+
+/// Replay all `axiom` and `theorem` declarations across loaded Stage 2 modules
+/// through the host proof kernel (`shiki_interpreter::kernel::verify`).
+/// Fails closed with `SHK-K001` on invalid, circular, or forward-referencing
+/// proofs so Stage 2 `shiki lint` and `shiki doc` never accept unchecked
+/// theorems (P0-1, ADR 0407).
+#[cfg(not(target_family = "wasm"))]
+fn verify_stage2_proofs(
+    sources: &[(String, String)],
+) -> Fallible<Vec<shiki_interpreter::kernel::Judgment>> {
+    let mut judgments = Vec::new();
+    for (file_id, (_, src)) in sources.iter().enumerate() {
+        if !src.contains("theorem") && !src.contains("axiom") {
+            continue;
+        }
+        let Some(masked) = extract_top_level_proofs_masked(src) else {
+            continue;
+        };
+        let program = match shiki_syntax::parse(src) {
+            Ok(p) => p,
+            Err(_) => shiki_syntax::parse(&masked).map_err(|mut d| {
+                d.span.file = file_id;
+                Diagnostic::new("SHK-K001", d.span, d.message)
+            })?,
+        };
+        if program.proofs.is_empty() {
+            continue;
+        }
+        let file_judgments =
+            shiki_interpreter::kernel::verify(&program, None).map_err(|mut d| {
+                d.span.file = file_id;
+                d
+            })?;
+        for mut j in file_judgments {
+            j.file = file_id;
+            judgments.push(j);
+        }
+    }
+    Ok(judgments)
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct CanonicalStdSurface {
+    types: std::collections::HashMap<String, (&'static str, String, String)>,
+    constants: std::collections::HashMap<String, (String, String)>,
+    functions: std::collections::HashMap<String, (String, String)>,
+    reexports: std::collections::HashSet<String>,
+}
+
+/// Extract the canonical public API surface (kinds, signatures, and doc
+/// comments) of a bundled `std.*` module so Stage 2 `shiki doc std.*` can
+/// type-check against `provider_source`/`native_source` without leaking
+/// internal provider helpers (`native_*`, `csv_*`, etc.) or dropping canonical
+/// public items.
+#[cfg(not(target_family = "wasm"))]
+fn canonical_std_surface(src: &str) -> Option<CanonicalStdSurface> {
+    let p = shiki_syntax::parse(src).ok()?;
+    let tokens = shiki_syntax::lex(src).unwrap_or_default();
+    let ranges = line_ranges(src);
+    let mut types_map = std::collections::HashMap::new();
+    let mut consts_map = std::collections::HashMap::new();
+    let mut funcs_map = std::collections::HashMap::new();
+    let mut reexports_set = std::collections::HashSet::new();
+
+    let public_types: std::collections::HashSet<&str> = p
+        .structs
+        .iter()
+        .filter(|s| s.name.public && !s.name.text.contains('@'))
+        .map(|s| s.name.text.as_str())
+        .chain(
+            p.enums
+                .iter()
+                .filter(|e| e.name.public)
+                .map(|e| e.name.text.as_str()),
+        )
+        .collect();
+
+    for s in &p.structs {
+        if s.name.span.is_synthetic() {
+            continue;
+        }
+        if let Some((owner, tag)) = s.name.text.split_once('@') {
+            if !public_types.contains(owner) {
+                continue;
+            }
+            let sig = braced_with(src, &tokens, s.name.span).to_owned();
+            let own_line = src[..s.name.span.start]
+                .rsplit(['\n', '\r'])
+                .next()
+                .is_some_and(|l| l.trim().is_empty());
+            let comments = if own_line {
+                doc_comment_with(src, &ranges, s.name.span)
+            } else {
+                String::new()
+            };
+            types_map.insert(format!("{owner}.{tag}"), ("variant", sig, comments));
+            continue;
+        }
+        if !s.name.public {
+            continue;
+        }
+        let sig = if s.fields.iter().any(|(f, _)| !f.public) {
+            public_fields_with(src, &tokens, s.name.span, &s.fields)
+        } else {
+            declaration_with(src, &tokens, s.name.span).to_owned()
+        };
+        let comments = doc_comment_with(src, &ranges, s.name.span);
+        types_map.insert(s.name.text.clone(), ("struct", sig, comments));
+    }
+    for e in &p.enums {
+        if !e.name.public || e.name.span.is_synthetic() {
+            continue;
+        }
+        types_map.insert(
+            e.name.text.clone(),
+            (
+                "enum",
+                declaration_with(src, &tokens, e.name.span).to_owned(),
+                doc_comment_with(src, &ranges, e.name.span),
+            ),
+        );
+    }
+    for t in p.declared_traits() {
+        if !t.name.public || t.name.span.is_synthetic() {
+            continue;
+        }
+        types_map.insert(
+            t.name.text.clone(),
+            (
+                "trait",
+                declaration_with(src, &tokens, t.name.span).to_owned(),
+                doc_comment_with(src, &ranges, t.name.span),
+            ),
+        );
+    }
+    for a in &p.aliases {
+        if !a.name.public || a.name.span.is_synthetic() {
+            continue;
+        }
+        types_map.insert(
+            a.name.text.clone(),
+            (
+                "type",
+                declaration_with(src, &tokens, a.name.span).to_owned(),
+                doc_comment_with(src, &ranges, a.name.span),
+            ),
+        );
+    }
+    for op in &p.operations {
+        if !op.name.public || op.name.span.is_synthetic() {
+            continue;
+        }
+        types_map.insert(
+            op.name.text.clone(),
+            (
+                "effect",
+                declaration_with(src, &tokens, op.name.span).to_owned(),
+                doc_comment_with(src, &ranges, op.name.span),
+            ),
+        );
+    }
+    for c in &p.consts {
+        if !c.name.public || c.name.span.is_synthetic() {
+            continue;
+        }
+        consts_map.insert(
+            c.name.text.clone(),
+            (
+                declaration_with(src, &tokens, c.name.span).to_owned(),
+                doc_comment_with(src, &ranges, c.name.span),
+            ),
+        );
+    }
+    for (owner, f) in source_functions(&p).filter(|(_, f)| !f.test) {
+        let assoc_owner = unqualified(&f.name.text).split_once('@').map(|(o, _)| o);
+        let is_pub = match owner {
+            None if assoc_owner.is_some() => {
+                f.name.public && assoc_owner.is_some_and(|o| public_types.contains(o))
+            }
+            None => f.name.public,
+            Some(target) => {
+                public_types.contains(&src[target.start..target.end])
+                    && (f.name.public
+                        || p.impls.iter().any(|i| {
+                            i.interface.is_some()
+                                && i.methods.iter().any(|m| m.name.span == f.name.span)
+                        }))
+            }
+        };
+        if !is_pub {
+            continue;
+        }
+        let short = &src[f.name.span.start..f.name.span.end];
+        let name = match (owner, assoc_owner) {
+            (Some(target), _) => format!("{}.{short}", &src[target.start..target.end]),
+            (None, Some(o)) => format!("{o}.{short}"),
+            (None, None) => short.to_owned(),
+        };
+        let comments = doc_comment_with(src, &ranges, f.name.span);
+        if f.name.text.starts_with("@const#") || f.name.text.contains("@@const#") {
+            let hdr = src[f.name.span.start..f.body.span.start].trim_end();
+            let hdr = hdr.strip_suffix('=').unwrap_or(hdr).trim_end();
+            let sig = format!("{}const {hdr}", if f.name.public { "pub " } else { "" });
+            consts_map.insert(name, (sig, comments));
+        } else {
+            let body = &src[f.name.span.start..f.body.span.start];
+            let sig = format!(
+                "{}{}{}{}fn {}",
+                if f.no_alloc { "@no_alloc " } else { "" },
+                if f.name.public { "pub " } else { "" },
+                if f.lemma {
+                    "lemma "
+                } else if f.ghost {
+                    "ghost "
+                } else {
+                    ""
+                },
+                if f.asynchronous { "async " } else { "" },
+                body.trim_end()
+            );
+            funcs_map.insert(name, (sig, comments));
+        }
+    }
+    for imp in &p.imports {
+        for n in &imp.names {
+            if n.public {
+                reexports_set.insert(n.text.clone());
+            }
+        }
+    }
+    Some(CanonicalStdSurface {
+        types: types_map,
+        constants: consts_map,
+        functions: funcs_map,
+        reexports: reexports_set,
+    })
+}
+
+/// Merge `Bytes` and `ByteBuf` structs and their public methods from hidden
+/// `std.octets` into `std.bytes` docs before canonical alignment (P1-1:
+/// `providers/bytes.shiki` aliases `Bytes`/`ByteBuf` to `std.octets` and cuts
+/// off the shared byte prelude).
+#[cfg(not(target_family = "wasm"))]
+fn merge_std_bytes_octets_docs(
+    stage2_docs: &mut crate::stage2_query::AnalysisDocs,
+) -> Fallible<()> {
+    let octets_src =
+        shiki_compiler::compiler_host::provider_source("std.octets").ok_or_else(|| {
+            Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "missing bundled `std.octets` provider source during `shiki doc std.bytes`",
+            )
+        })?;
+    let req = crate::stage2_query::AnalysisRequest {
+        document_version: 0,
+        graph_generation: 0,
+        modules: vec![crate::stage2_query::AnalysisModuleInput {
+            key: "std.octets".to_owned(),
+            path: "<std.octets>".to_owned(),
+            source: octets_src.to_owned(),
+        }],
+    };
+    let resp = crate::stage2_query::query_analysis(&req).map_err(|err| {
+        Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            format!(
+                "Stage 2 analysis query failed for `std.octets` during `shiki doc std.bytes`: {err}"
+            ),
+        )
+    })?;
+    let octets_sources = vec![("<std.octets>".to_owned(), octets_src.to_owned())];
+    if let Some(err) = first_stage2_error(&resp.diagnostics, &octets_sources) {
+        return Err(err);
+    }
+    let octets_docs = resp.docs.ok_or_else(|| {
+        Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            "Stage 2 analysis response omitted `docs` payload for `std.octets`",
+        )
+    })?;
+    // Replace the `pub type Bytes/ByteBuf = octets.*` alias entries with the
+    // real `struct` entries from `std.octets`.
+    stage2_docs
+        .types
+        .retain(|t| t.name != "Bytes" && t.name != "ByteBuf");
+    for ty in octets_docs.types {
+        if ty.name == "Bytes" || ty.name == "ByteBuf" {
+            stage2_docs.types.push(ty);
+        }
+    }
+    let existing_fns: std::collections::HashSet<String> = stage2_docs
+        .functions
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    for mut f in octets_docs.functions {
+        if !(f.name.starts_with("Bytes.") || f.name.starts_with("ByteBuf.")) {
+            continue;
+        }
+        // `std.octets` adds `Bytes.from_utf8` as an extra spelling not in
+        // canonical `std/bytes.shiki`.
+        if f.name == "Bytes.from_utf8" || existing_fns.contains(&f.name) {
+            continue;
+        }
+        if let Some(ty) = &mut f.ty {
+            *ty = ty
+                .replace("std.octets.Bytes", "Bytes")
+                .replace("std.octets.ByteBuf", "ByteBuf");
+        }
+        stage2_docs.functions.push(f);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn align_std_docs_with_canonical(
+    module_name: &str,
+    stage2_docs: &mut crate::stage2_query::AnalysisDocs,
+    canonical_src: &str,
+) -> Fallible<()> {
+    let surface = canonical_std_surface(canonical_src).ok_or_else(|| {
+        Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            format!("failed to parse canonical surface for `{module_name}` during `shiki doc`"),
+        )
+    })?;
+    stage2_docs.types.retain_mut(|t| {
+        if let Some((kind, sig, doc)) = surface.types.get(&t.name) {
+            t.kind = (*kind).to_owned();
+            t.signature = sig.clone();
+            t.documentation = doc.clone();
+            true
+        } else {
+            false
+        }
+    });
+    stage2_docs.constants.retain_mut(|c| {
+        if let Some((sig, doc)) = surface.constants.get(&c.name) {
+            c.signature = sig.clone();
+            c.documentation = doc.clone();
+            true
+        } else {
+            false
+        }
+    });
+    stage2_docs.functions.retain_mut(|f| {
+        if let Some((sig, doc)) = surface.functions.get(&f.name) {
+            f.signature = sig.clone();
+            f.documentation = doc.clone();
+            true
+        } else {
+            false
+        }
+    });
+    stage2_docs
+        .reexports
+        .retain(|r| surface.reexports.contains(&r.name));
+
+    // Fail closed if any canonical public item/method is missing after alignment.
+    let mut missing = Vec::new();
+    let got_types: std::collections::HashMap<&str, &str> = stage2_docs
+        .types
+        .iter()
+        .map(|t| (t.name.as_str(), t.kind.as_str()))
+        .collect();
+    for (name, (kind, _, _)) in &surface.types {
+        if got_types.get(name.as_str()) != Some(kind) {
+            missing.push(format!("type {name} ({kind})"));
+        }
+    }
+    let got_consts: std::collections::HashSet<&str> = stage2_docs
+        .constants
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    for name in surface.constants.keys() {
+        if !got_consts.contains(name.as_str()) {
+            missing.push(format!("const {name}"));
+        }
+    }
+    let got_fns: std::collections::HashSet<&str> = stage2_docs
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    for name in surface.functions.keys() {
+        if !got_fns.contains(name.as_str()) {
+            missing.push(format!("fn {name}"));
+        }
+    }
+    let got_reexports: std::collections::HashSet<&str> = stage2_docs
+        .reexports
+        .iter()
+        .map(|r| r.name.as_str())
+        .collect();
+    for name in &surface.reexports {
+        if !got_reexports.contains(name.as_str()) {
+            missing.push(format!("reexport {name}"));
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        return Err(Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            format!(
+                "Stage 2 `shiki doc {module_name}` omitted canonical public item(s): {}",
+                missing.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn apply_single_finding_edits(src: &str, edits: &[(Span, String)]) -> String {
+    if edits.is_empty() {
+        return src.to_owned();
+    }
+    let mut sorted = edits.to_vec();
+    sorted.sort_by_key(|(s, _)| (s.start, s.end));
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0usize;
+    for (s, rep) in sorted {
+        if s.start < at
+            || s.end > src.len()
+            || !src.is_char_boundary(s.start)
+            || !src.is_char_boundary(s.end)
+        {
+            return src.to_owned();
+        }
+        out.push_str(&src[at..s.start]);
+        out.push_str(&rep);
+        at = s.end;
+    }
+    out.push_str(&src[at..]);
+    out
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn recheck_stage2_candidate(
+    project: &Project,
+    entry_path: &str,
+    candidate: &str,
+) -> Fallible<Result<Vec<Finding>, Diagnostic>> {
+    let step_modules = super::gather_analysis_modules(project, entry_path, candidate.to_owned());
+    let mut step_sources = Vec::new();
+    let (mut next_found, step_err) =
+        stage2_warnings_from_modules(step_modules, candidate, &mut step_sources)?;
+    if let Some(err) = step_err {
+        return Ok(Err(err));
+    }
+    if let Err(proof_err) = verify_stage2_proofs(&step_sources) {
+        return Ok(Err(proof_err));
+    }
+    next_found.sort_by_key(|f| f.span.start);
+    apply_lint_config(&mut next_found, &project.lint);
+    Ok(Ok(next_found))
+}
+
+/// Stage 2 analysis-backed lint route for all files and packages when Stage 2
+/// is the active frontend. Semantic lint analysis lives strictly in Stage 2
+/// (`compiler/query.shiki` / `compiler/infer.shiki`); Rust owns only
+/// `// shiki-allow` suppression, `[lint]` severity config, host proof kernel
+/// verification, safe `--fix` validation/application, formatting check, and
+/// output (ADR 0407, #733).
+#[cfg(not(target_family = "wasm"))]
+fn lint_stage2(
+    project: &Project,
+    original: &str,
+    o: &Options,
+    collect: Option<&mut Vec<serde_json::Value>>,
+    sources: &mut Vec<(String, String)>,
+) -> Fallible<bool> {
+    let path = &project.entry;
+    let entry_path = path.display().to_string();
+    let modules = super::gather_analysis_modules(project, &entry_path, original.to_owned());
+    let (mut found, first_err) = stage2_warnings_from_modules(modules, original, sources)?;
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    verify_stage2_proofs(sources)?;
+    found.sort_by_key(|f| f.span.start);
+    apply_lint_config(&mut found, &project.lint);
+
+    let format_allowed = project.lint.get("SHK-W002") == Some(package::LintSeverity::Allow);
+    let mut current = original.to_owned();
+    let mut cur_found = found;
+    let mut recheck_skipped: Vec<SkippedFix> = Vec::new();
+
+    if o.fix {
+        let initial_formatted = format_stage2_source(&current).unwrap_or_else(|| current.clone());
+        if !format_allowed
+            && initial_formatted != current
+            && let Ok(next_found) =
+                recheck_stage2_candidate(project, &entry_path, &initial_formatted)?
+        {
+            current = initial_formatted;
+            cur_found = next_found;
+        }
+        for _ in 0..8 {
+            let patched = apply_lint_fixes(&current, &cur_found);
+            if patched == current {
+                break;
+            }
+            let candidate = if format_allowed {
+                patched
+            } else {
+                format_stage2_source(&patched).unwrap_or(patched)
+            };
+            match recheck_stage2_candidate(project, &entry_path, &candidate)? {
+                Ok(next_found) => {
+                    current = candidate;
+                    cur_found = next_found;
+                    recheck_skipped.clear();
+                }
+                Err(_) => {
+                    // P2-2: Batch re-analysis failed. Retry each candidate fix
+                    // individually so safe exact fixes still apply while any
+                    // fix that breaks re-analysis is recorded in `skippedFixes`.
+                    let cur_lines = super::Lines::new(&current);
+                    let mut seen_edits: Vec<Vec<(Span, String)>> = Vec::new();
+                    let mut safe_findings: Vec<Finding> = Vec::new();
+                    let mut failed_entries: Vec<SkippedFix> = Vec::new();
+                    for f in cur_found
+                        .iter()
+                        .filter(|f| f.suppressed.is_none() && !f.fix.is_empty())
+                    {
+                        if seen_edits.iter().any(|e| e == &f.fix) {
+                            continue;
+                        }
+                        seen_edits.push(f.fix.clone());
+                        let single_patched = apply_single_finding_edits(&current, &f.fix);
+                        if single_patched == current {
+                            continue;
+                        }
+                        let single_candidate = if format_allowed {
+                            single_patched
+                        } else {
+                            format_stage2_source(&single_patched).unwrap_or(single_patched)
+                        };
+                        match recheck_stage2_candidate(project, &entry_path, &single_candidate)? {
+                            Ok(_) => safe_findings.push(f.clone()),
+                            Err(err) => failed_entries.push(SkippedFix::from_span(
+                                &cur_lines,
+                                f.code,
+                                f.span,
+                                format!(
+                                    "refusing to apply --fix: post-fix Stage 2 re-analysis failed ({}: {})",
+                                    err.code, err.message
+                                ),
+                            )),
+                        }
+                    }
+                    if safe_findings.is_empty() {
+                        recheck_skipped = failed_entries;
+                        break;
+                    }
+                    let subset_patched = apply_lint_fixes(&current, &safe_findings);
+                    let subset_candidate = if format_allowed {
+                        subset_patched
+                    } else {
+                        format_stage2_source(&subset_patched).unwrap_or(subset_patched)
+                    };
+                    match recheck_stage2_candidate(project, &entry_path, &subset_candidate)? {
+                        Ok(next_found) => {
+                            current = subset_candidate;
+                            cur_found = next_found;
+                            recheck_skipped.clear();
+                        }
+                        Err(_) => {
+                            // Two individually-safe fixes interacted; apply the first safe one
+                            // and let the next pass re-evaluate the rest.
+                            let first_patched =
+                                apply_single_finding_edits(&current, &safe_findings[0].fix);
+                            let first_candidate = if format_allowed {
+                                first_patched
+                            } else {
+                                format_stage2_source(&first_patched).unwrap_or(first_patched)
+                            };
+                            match recheck_stage2_candidate(project, &entry_path, &first_candidate)?
+                            {
+                                Ok(next_found) => {
+                                    current = first_candidate;
+                                    cur_found = next_found;
+                                    recheck_skipped.clear();
+                                }
+                                Err(_) => {
+                                    recheck_skipped = failed_entries;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if current != original {
+            if path.is_symlink() || fs::read_to_string(path).as_deref().ok() != Some(original) {
+                return Err(Diagnostic::new(
+                    "SHK-I001",
+                    Span::default(),
+                    "refusing to edit a symlink or changed file",
+                ));
+            }
+            fs::write(path, &current)
+                .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
+            if let Some(first) = sources.first_mut() {
+                first.1 = current.clone();
+            }
+        }
+    }
+
+    for (span, message) in suppressions(&current)
+        .into_iter()
+        .filter_map(|s| Some((s.span, s.parsed.err()?)))
+    {
+        cur_found.push(Finding {
+            anchor: span,
+            span,
+            code: "SHK-W008",
+            message,
+            fix: vec![],
+            suppressed: None,
+            fix_refused: None,
+        });
+    }
+    cur_found.sort_by_key(|f| f.span.start);
+    apply_lint_config(&mut cur_found, &project.lint);
+
+    let lines = super::Lines::new(&current);
+    let formatted = format_stage2_source(&current).unwrap_or_else(|| current.clone());
+    let mut skipped_fixes: Vec<SkippedFix> = Vec::new();
+    if o.fix {
+        for f in cur_found.iter().filter(|f| f.suppressed.is_none()) {
+            if let Some(reason) = &f.fix_refused {
+                skipped_fixes.push(SkippedFix::from_span(
+                    &lines,
+                    f.code,
+                    f.span,
+                    reason.clone(),
+                ));
+            }
+        }
+        for sf in recheck_skipped {
+            if !skipped_fixes.iter().any(|existing| {
+                existing.code == sf.code
+                    && existing.start_byte == sf.start_byte
+                    && existing.end_byte == sf.end_byte
+            }) {
+                skipped_fixes.push(sf);
+            }
+        }
+    }
+
+    let mut warnings = vec![];
+    let mut suppressed = vec![];
+    let mut has_failure = false;
+    for f in &cur_found {
+        let span = f.span;
+        let mut record = warning(&lines, span, f.code, f.message.clone());
+        if let Some(why) = &f.suppressed {
+            record["reason"] = json!(why);
+            suppressed.push(record);
+        } else {
+            match project.lint.get(f.code) {
+                Some(package::LintSeverity::Allow) => {
+                    record["reason"] = json!("allowed by [lint] in shiki.toml");
+                    suppressed.push(record);
+                }
+                Some(package::LintSeverity::Warn) => {
+                    record["severity"] = json!("warning");
+                    warnings.push(record);
+                }
+                Some(package::LintSeverity::Deny) => {
+                    record["severity"] = json!("error");
+                    warnings.push(record);
+                    has_failure = true;
+                }
+                None => {
+                    warnings.push(record);
+                    has_failure = true;
+                }
+            }
+        }
+    }
+    if formatted != current {
+        let all = Span {
+            file: 0,
+            start: 0,
+            end: 0,
+        };
+        let mut record = warning(&lines, all, "SHK-W002", "formatting differs".into());
+        match project.lint.get("SHK-W002") {
+            Some(package::LintSeverity::Allow) => {
+                record["reason"] = json!("allowed by [lint] in shiki.toml");
+                suppressed.push(record);
+            }
+            Some(package::LintSeverity::Warn) => {
+                record["severity"] = json!("warning");
+                warnings.push(record);
+            }
+            Some(package::LintSeverity::Deny) => {
+                record["severity"] = json!("error");
+                warnings.push(record);
+                has_failure = true;
+            }
+            None => {
+                warnings.push(record);
+                has_failure = true;
+            }
+        }
+    }
+    if o.json {
+        let mut report = json!({"path":path,"diagnostics":warnings,"suppressed":suppressed});
+        if !skipped_fixes.is_empty() {
+            report["skippedFixes"] = json!(
+                skipped_fixes
+                    .iter()
+                    .map(skipped_fix_json)
+                    .collect::<Vec<_>>()
+            );
+        }
+        if let Some(reports) = collect {
+            reports.push(report);
+        } else {
+            println!("{report}");
+        }
+    } else {
+        for w in &warnings {
+            let code = w["code"].as_str().unwrap();
+            let severity = w["severity"].as_str().unwrap_or("warning");
+            let span = Span {
+                file: 0,
+                start: w["span"]["startByte"].as_u64().unwrap_or(0) as usize,
+                end: w["span"]["endByte"].as_u64().unwrap_or(0) as usize,
+            };
+            let excerpt = if code == "SHK-W002" {
+                String::new()
+            } else {
+                super::excerpt_in(&lines, span)
+            };
+            eprint!(
+                "{}:{}:{}: {severity}[{code}]: {}\n{excerpt}",
+                path.display(),
+                w["line"],
+                w["column"],
+                w["message"].as_str().unwrap()
+            );
+        }
+        emit_skipped_fixes_text(path, &skipped_fixes);
+    }
+    Ok(!has_failure)
+}
+
+/// Stage 2 query API-backed documentation extraction for `shiki doc`
+/// (Markdown & JSON, ADR 0407, #733). Never falls back to legacy
+/// `shiki_interpreter::check`.
+#[cfg(not(target_family = "wasm"))]
+fn doc_stage2(
+    project: &Project,
+    original: &str,
+    module: Option<String>,
+    docs: &mut Docs,
+    sources: &mut Vec<(String, String)>,
+) -> Fallible<bool> {
+    let entry_path = project.entry.display().to_string();
+    let is_bundled_std = project.source.is_some() && entry_path.starts_with("std.");
+    let analysis_source = if is_bundled_std {
+        shiki_compiler::compiler_host::native_source(&entry_path)
+            .map(str::to_owned)
+            .unwrap_or_else(|| original.to_owned())
+    } else {
+        original.to_owned()
+    };
+    let patched_std = is_bundled_std && analysis_source != original;
+    let modules = super::gather_analysis_modules(project, &entry_path, analysis_source);
+    sources.clear();
+    for m in &modules {
+        sources.push((m.path.clone(), m.source.clone()));
+    }
+    let req = crate::stage2_query::AnalysisRequest {
+        document_version: 0,
+        graph_generation: 0,
+        modules,
+    };
+    let resp = crate::stage2_query::query_analysis(&req).map_err(|err| {
+        Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            format!("Stage 2 analysis query failed during `shiki doc`: {err}"),
+        )
+    })?;
+    if let Some(err) = first_stage2_error(&resp.diagnostics, sources) {
+        return Err(err);
+    }
+    let judgments = verify_stage2_proofs(sources)?;
+    let mut stage2_docs = resp.docs.ok_or_else(|| {
+        Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            "Stage 2 analysis response omitted `docs` payload during `shiki doc`",
+        )
+    })?;
+    stage2_docs.theorems = judgments
+        .into_iter()
+        .map(|j| crate::stage2_query::DocTheorem {
+            name: j.name,
+            file: j.file,
+            axioms: j.assumptions.iter().cloned().collect(),
+            status: if j.assumptions.is_empty() {
+                "kernel_checked".to_owned()
+            } else {
+                "assumed".to_owned()
+            },
+        })
+        .collect();
+    if patched_std {
+        if entry_path == "std.bytes" {
+            merge_std_bytes_octets_docs(&mut stage2_docs)?;
+        }
+        align_std_docs_with_canonical(&entry_path, &mut stage2_docs, original)?;
+    }
+    docs.add_stage2(stage2_docs, module);
+    Ok(true)
+}
+
 fn lint(
     project: &Project,
     (src, original): (&str, &str),
+    load_report: &LoadReport,
     p: &Program,
     checked: &Checked<'_>,
     o: &Options,
     collect: Option<&mut Vec<serde_json::Value>>,
 ) -> Fallible<bool> {
+    let _ = load_report;
     let path = &project.entry;
     let mut warnings = vec![];
     let mut suppressed = vec![];
+    let mut skipped_fixes = vec![];
     let mut has_failure = false;
     // Line starts found once for every warning (ADR 0213).
     let lines = super::Lines::new(original);
     let mut found = findings(src, p, checked);
+    if original != src {
+        for f in &mut found {
+            f.span = host_source::original_span(src, original, f.span);
+            if !f.fix.is_empty() {
+                f.fix.clear();
+                f.fix_refused = Some(
+                    "refusing to apply --fix on transformed/rewritten source; original source positions cannot be preserved accurately"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    found.sort_by_key(|f| f.span.start);
     apply_lint_config(&mut found, &project.lint);
     for f in &found {
-        let span = host_source::original_span(src, original, f.span);
+        let span = f.span;
         let mut record = warning(&lines, span, f.code, f.message.clone());
         if let Some(why) = &f.suppressed {
             record["reason"] = json!(why);
             suppressed.push(record)
         } else {
+            if o.fix
+                && let Some(reason) = &f.fix_refused
+            {
+                skipped_fixes.push(SkippedFix::from_span(&lines, f.code, span, reason.clone()));
+            }
             match project.lint.get(f.code) {
                 Some(package::LintSeverity::Allow) => {
                     record["reason"] = json!("allowed by [lint] in shiki.toml");
@@ -1813,9 +3275,14 @@ fn lint(
                 step
             };
             let mut check_files = vec![(path.display().to_string(), String::new())];
-            let Ok(fresh) =
-                super::load_source(project, &mut check_files, formatted_step, false, None)
-            else {
+            let mut step_report = LoadReport::default();
+            let Ok(fresh) = super::load_source(
+                project,
+                &mut check_files,
+                formatted_step,
+                false,
+                Some(&mut step_report),
+            ) else {
                 break;
             };
             let Ok(rechecked) = shiki_interpreter::check(&fresh) else {
@@ -1823,6 +3290,7 @@ fn lint(
             };
             current = check_files[0].1.clone();
             cur_found = findings(&current, &fresh, &rechecked);
+            cur_found.sort_by_key(|f| f.span.start);
             apply_lint_config(&mut cur_found, &project.lint);
         }
         let next = if current != src {
@@ -1835,7 +3303,9 @@ fn lint(
         if next != src {
             // Check the complete replacement with the same package graph before writing.
             let mut again = vec![(path.display().to_string(), String::new())];
-            let fresh = super::load_source(project, &mut again, next, false, None)?;
+            let mut again_report = LoadReport::default();
+            let fresh =
+                super::load_source(project, &mut again, next, false, Some(&mut again_report))?;
             let rechecked = shiki_interpreter::check(&fresh)?;
             if path.is_symlink() || fs::read_to_string(path).as_deref().ok() != Some(src) {
                 return Err(Diagnostic::new(
@@ -1854,12 +3324,24 @@ fn lint(
             return lint(
                 project,
                 (&again[0].1, &again[0].1),
+                &again_report,
                 &fresh,
                 &rechecked,
                 &opts,
                 collect,
             );
         }
+    } else if o.fix && original != src && skipped_fixes.is_empty() {
+        skipped_fixes.push(SkippedFix::from_span(
+            &lines,
+            "SHK-W002",
+            Span {
+                file: 0,
+                start: 0,
+                end: 0,
+            },
+            "refusing to apply --fix on transformed/rewritten source; original source positions cannot be preserved accurately".to_owned(),
+        ));
     } else if formatted != src {
         let all = Span {
             file: 0,
@@ -1888,7 +3370,15 @@ fn lint(
         }
     }
     if o.json {
-        let report = json!({"path":path,"diagnostics":warnings,"suppressed":suppressed});
+        let mut report = json!({"path":path,"diagnostics":warnings,"suppressed":suppressed});
+        if !skipped_fixes.is_empty() {
+            report["skippedFixes"] = json!(
+                skipped_fixes
+                    .iter()
+                    .map(skipped_fix_json)
+                    .collect::<Vec<_>>()
+            );
+        }
         if let Some(reports) = collect {
             reports.push(report);
         } else {
@@ -1918,6 +3408,7 @@ fn lint(
                 w["message"].as_str().unwrap()
             );
         }
+        emit_skipped_fixes_text(path, &skipped_fixes);
     }
     Ok(!has_failure)
 }
@@ -2345,6 +3836,99 @@ impl Docs {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn add_stage2(&mut self, data: crate::stage2_query::AnalysisDocs, module: Option<String>) {
+        if let Some(module) = &module {
+            self.markdown.push(format!("# Module `{module}`\n"));
+        }
+        let qualify = |name: &str| match &module {
+            Some(m) => format!("{m}.{name}"),
+            None => name.to_owned(),
+        };
+        for t in data.types {
+            let name = qualify(&t.name);
+            let mut md = section(&name, &t.documentation, &t.signature);
+            for inv in &t.invariants {
+                md.push_str(&format!("Invariant  `{inv}`\n"));
+            }
+            self.markdown.push(md);
+            let mut obj = json!({
+                "name": name,
+                "kind": t.kind,
+                "signature": t.signature,
+                "documentation": t.documentation,
+            });
+            if !t.invariants.is_empty() {
+                obj["invariants"] = json!(t.invariants);
+            }
+            self.types.push(obj);
+        }
+        for c in data.constants {
+            let name = qualify(&c.name);
+            self.markdown
+                .push(section(&name, &c.documentation, &c.signature));
+            self.constants.push(json!({
+                "name": name,
+                "signature": c.signature,
+                "documentation": c.documentation,
+            }));
+        }
+        for f in data.functions {
+            let name = qualify(&f.name);
+            self.markdown.push(format!(
+                "{}Status  `{}`\n",
+                section(&name, &f.documentation, &f.signature),
+                f.status
+            ));
+            self.functions.push(json!({
+                "name": name,
+                "signature": f.signature,
+                "type": f.ty,
+                "effects": f.effects,
+                "effectRow": f.effect_row,
+                "documentation": f.documentation,
+                "requires": f.requires,
+                "ensures": f.ensures,
+                "decreases": f.decreases,
+                "status": f.status,
+            }));
+        }
+        for th in data.theorems {
+            self.markdown
+                .push(format!("- `{}`  {}", th.name, th.status));
+            self.theorems.push(json!({
+                "name": th.name,
+                "file": th.file,
+                "axioms": th.axioms,
+                "status": th.status,
+            }));
+        }
+        for r in data.reexports {
+            let name = qualify(&r.name);
+            let note = if r.declared_in == r.from {
+                format!("Re-exported from `{}`.", r.from)
+            } else {
+                format!(
+                    "Re-exported from `{}`; declared in `{}`.",
+                    r.from, r.declared_in
+                )
+            };
+            let text = if r.documentation.is_empty() {
+                note
+            } else {
+                format!("{note}\n\n{}", r.documentation)
+            };
+            self.markdown.push(section(&name, &text, &r.signature));
+            self.reexports.push(json!({
+                "name": name,
+                "from": r.from,
+                "declaredIn": r.declared_in,
+                "signature": r.signature,
+                "documentation": r.documentation,
+            }));
+        }
+    }
+
     fn print(&self, as_json: bool) {
         if as_json {
             println!(
@@ -2613,4 +4197,112 @@ fn debug(sources: &[(String, String)], checked: &Checked<'_>, o: &Options) -> Fa
         result?;
     }
     Ok(true)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::stage2_query::{SourceLoc, SuggestedFix, TextEdit};
+
+    fn single_fix(start: usize, end: usize, replacement: &str) -> Vec<SuggestedFix> {
+        vec![SuggestedFix {
+            title: "test fix".into(),
+            edits: vec![TextEdit {
+                span: SourceLoc {
+                    file: 0,
+                    start,
+                    end,
+                },
+                replacement: replacement.into(),
+            }],
+        }]
+    }
+
+    #[test]
+    fn lint_fix_guard_refuses_synthetic_transformed_oob_non_utf8_and_mismatched_spans() {
+        let src = "// 日本語\nfn main() {\n  let x = work()\n  let mut y = 1\n  let _ = y\n}\n";
+        let work_at = src.find("work()").unwrap();
+        let mut_at = src.find("mut ").unwrap();
+
+        // 1. Synthetic (macro-expanded) span -> refused
+        let (edits, refused) = validate_stage2_fix_edits(
+            src,
+            "SHK-W011",
+            Some("synthetic"),
+            single_fix(work_at, work_at, "let _ = "),
+        );
+        assert!(edits.is_empty());
+        assert!(refused.as_deref().unwrap().contains("synthetic"));
+
+        // 2. Transformed (rewrite/desugaring) span -> refused
+        let (edits, refused) = validate_stage2_fix_edits(
+            src,
+            "SHK-W004",
+            Some("transformed"),
+            single_fix(mut_at, mut_at + 4, ""),
+        );
+        assert!(edits.is_empty());
+        assert!(refused.as_deref().unwrap().contains("transformed"));
+
+        // 3. Out-of-bounds byte offset -> refused
+        let (edits, refused) = validate_stage2_fix_edits(
+            src,
+            "SHK-W003",
+            Some("exact"),
+            single_fix(src.len() + 10, src.len() + 10, "_"),
+        );
+        assert!(edits.is_empty());
+        assert!(refused.as_deref().unwrap().contains("out of bounds"));
+
+        // 4. Non-UTF-8 char boundary (inside '日' at byte 4) -> refused
+        let (edits, refused) =
+            validate_stage2_fix_edits(src, "SHK-W003", Some("exact"), single_fix(4, 4, "_"));
+        assert!(edits.is_empty());
+        assert!(refused.as_deref().unwrap().contains("UTF-8"));
+
+        // 5. SHK-W011 mid-expression (`let x = work()`) -> refused!
+        let (edits, refused) = validate_stage2_fix_edits(
+            src,
+            "SHK-W011",
+            Some("exact"),
+            single_fix(work_at, work_at, "let _ = "),
+        );
+        assert!(edits.is_empty());
+        assert!(refused.as_deref().unwrap().contains("statement start"));
+
+        // 6. SHK-W004 offset mismatch (not pointing at `mut `) -> refused!
+        let (edits, refused) = validate_stage2_fix_edits(
+            src,
+            "SHK-W004",
+            Some("exact"),
+            single_fix(work_at, work_at + 4, ""),
+        );
+        assert!(edits.is_empty());
+        assert!(refused.as_deref().unwrap().contains("mut"));
+
+        // 7. Exact authored `mut ` span -> accepted!
+        let (edits, refused) = validate_stage2_fix_edits(
+            src,
+            "SHK-W004",
+            Some("exact"),
+            single_fix(mut_at, mut_at + 4, ""),
+        );
+        assert!(refused.is_none());
+        assert_eq!(edits.len(), 1);
+        assert_eq!(&src[edits[0].0.start..edits[0].0.end], "mut ");
+
+        // 8. Non-fixable lint codes (`SHK-W006`, `SHK-W007`, `SHK-W009`,
+        // `SHK-W010`) never emit bogus `skippedFixes` entries just because
+        // their span is non-exact.
+        for code in ["SHK-W006", "SHK-W007", "SHK-W009", "SHK-W010"] {
+            for origin in ["synthetic", "transformed"] {
+                let (edits, refused) = validate_stage2_fix_edits(src, code, Some(origin), vec![]);
+                assert!(edits.is_empty());
+                assert!(
+                    refused.is_none(),
+                    "{code} with {origin} span must not emit skippedFixes: {refused:?}"
+                );
+            }
+        }
+    }
 }

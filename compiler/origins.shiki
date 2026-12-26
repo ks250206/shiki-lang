@@ -79,15 +79,21 @@ fn written(o: Origins, file: Int, start: Int, end: Int) -> (Int, Int) {
 fn unchanged(o: Origins) -> Bool { o.homes.is_empty() && o.rewrites.is_empty() }
 
 pub fn problem(o: Origins, d: resolve.Problem) -> resolve.Problem {
-  if unchanged(o) || d.at.file < 0 {
+  if unchanged(o) {
     return d
   }
-  let file = home(o, d.at.file)
-  if d.at.start < 0 || d.at.start >= ir.SYNTHETIC {
-    return resolve.Problem { at: resolve.Loc { file, ..d.at }, ..d }
+  let relocate = fn(at: resolve.Loc) {
+    if at.file < 0 {
+      return at
+    }
+    let file = home(o, at.file)
+    if at.start < 0 || at.start >= ir.SYNTHETIC {
+      return resolve.Loc { file, ..at }
+    }
+    let (start, end) = written(o, file, at.start, at.end)
+    resolve.Loc { file, start, end }
   }
-  let (start, end) = written(o, file, d.at.start, d.at.end)
-  resolve.Problem { at: resolve.Loc { file, start, end }, ..d }
+  resolve.Problem { at: relocate(d.at), related: d.related.map(relocate), ..d }
 }
 
 fn span(o: Origins, at: ir.Span) -> ir.Span {

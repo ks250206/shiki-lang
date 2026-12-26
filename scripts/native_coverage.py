@@ -120,6 +120,9 @@ def page_examples(page, name):
     modules = {}
     found = []
     for line, opener, source in fences(page):
+        # The Stage 0 interpreter has no result to compare these with.
+        if "stage2" in opener.split():
+            continue
         text, kind = runnable(source)
         found.append(Example(f"{name}#{digest(source)}", f"{name}:{line}", text, kind, dict(modules)))
         declared = MODULE.search(source)

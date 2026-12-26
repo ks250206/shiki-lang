@@ -24,8 +24,8 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki test [PATH] [--list] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--junit FILE] [--no-capture]` | [List and run Stage 2 tests with snapshots and JUnit XML](../../guide/tools/#run-stage-2-tests-in-ci). LCOV requires `--frontend stage0 --coverage-lcov FILE` |
 | `shiki run PATH --target jit` / `shiki test [PATH] --target jit` | [Compile in-process with Cranelift and run](#cranelift-jit); the whole program is checked first, and anything unsupported exits with `SHK-B001` before it runs |
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
-| `shiki lint [PATH] [--fix]` | Static lint checks (`SHK-W001`–`W010`) and auto-formatting |
-| `shiki doc [PATH] [--format json]` | Generate Markdown/JSON API documentation (`pub` items & associated constants) |
+| `shiki lint [PATH] [--fix]` | Stage 2 static lint checks (`SHK-W001`–`W011`, including Phase 17 syntax, `// shiki-allow`, `[lint]` severity) and safe auto-fixes (`--fix` refuses non-exact/synthetic/transformed spans instead of corrupting source) |
+| `shiki doc [PATH] [--format json]` | Stage 2 query-backed Markdown/JSON API documentation (`pub` items, traits, effects, `invariant`/`requires`/`ensures` contracts, re-exports & associated constants) |
 | `shiki repl` / `shiki lsp` / `shiki mcp` | Interactive REPL, Language Server, and Model Context Protocol server |
 | `shiki notebook FILE [serve \| --html \| --ipynb]` | Reactive notebook execution & export |
 | `shiki prove FILE` / `shiki kernel FILE` / `shiki model JSON` | SMT verification (Z3/cvc5), equality proof kernel, finite-state model checker |
@@ -38,6 +38,8 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki compat [--against FILE]` / `shiki abi` | Edition 2026 compatibility & ABI verification |
 | `shiki cache info [--format json]` | Inspect build, legacy-generation, dependency (global & workspace), and failed-test cache paths, entry counts, and byte sizes |
 | `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | Safely clean build, legacy-generation, and failed-test caches while preserving offline dependencies by default |
+| `shiki policy explain [PATH] [--json\|--format json]` | Non-executing static inspection of required capabilities, call sites, and dependency effects (reports non-literal targets explicitly as `unknown`) |
+| `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasi\|wasm\|wasip2] [--json\|--format json]` | Validate a policy file before execution using target-specific validators (Native / WASI / Interpreter), reporting missing capabilities, target rejections, `unknown` targets, and unused grants |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
 
 ## Function benchmarks and Stage 1 tools
@@ -106,6 +108,22 @@ shiki cache clean --all           # removes all four cache categories
 ```
 
 `shiki cache info` never creates missing directories. Both `info` and `clean` check `symlink_metadata` and never follow symlinks outside the cache.
+
+### Policy Diagnostics (`shiki policy explain` / `shiki policy check`)
+
+Shiki provides fail-closed static policy inspection and pre-execution verification without auto-generating permissive allowlists (there is intentionally no `policy init` command):
+
+- **`shiki policy explain [PATH] [--json|--format json]`**: Uses the strictly non-executing Stage 2 `module-info` query and static host-call analysis across the target source/package and all resolved dependencies to list every required capability kind, declaring module, and call site. Any target value (URL/address, filesystem path, environment variable name, SQL statement, command arguments) that cannot be statically determined is explicitly reported as `unknown` rather than guessed.
+- **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]`**: Reuses the target-specific policy validators in `compiler_host.rs` (`native`, `wasi`/`wasm`/`wasip2`, and `interpreter`) to validate `FILE` before execution, diagnosing target-specific incompatibilities, unsupported target operations, missing capabilities or denied concrete targets (non-zero exit), statically `unknown` dynamic targets (fail-closed warning), and overly broad/unused grants in `FILE`.
+- **JSON streams & conservative handler analysis**: With `--json` / `--format json`, policy reports (including failing `policy check` diagnostics with exit code `1`) are written to `stdout`, while CLI usage errors (exit code `2`) and source-loading/parse errors emit structured JSON on `stderr`. Host-handler scoping is conservative and intraprocedural: direct handled task calls (such as `Fs.handle_read(Fs.read_text(...), cb)` or `Db.handle(Db.begin(...), cb)`) are discharged, whereas eagerly evaluated argument expressions inside handled calls are never discharged and helper functions invoked under `Clock.handle(tick(), ...)` / `Db.handle(txn(), cb)` remain conservatively reported.
+
+```sh
+shiki policy explain app.shiki
+shiki policy explain . --json
+shiki policy check app.shiki --policy policy.json --target native
+shiki policy check app.shiki --policy policy.json --target wasi --json
+shiki policy check . --policy policy.json --target interpreter --locked --offline
+```
 
 ### Stage 2 Unified CLI (ADR 0309)
 
@@ -319,7 +337,8 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 | `SHK-B001`–`B005` | Backend unsupported ops, toolchain errors, compat diffs, `--explain` direct-path (`B004`) and copy-elision (`B005`) notes |
 | `SHK-B006` | Internal compiler error: the Core verifier rejected generated code. The message names the function, value and rule. Never handed to another pipeline, also under `--pipeline auto` |
 | `SHK-B007` | Warning: a native or WASI Preview 1 (`--target wasm`, including omitted `--target`) build with the deprecated `--pipeline legacy` (or `SHIKI_PIPELINE=legacy`), which bundles the interpreter and source. See [Build](../../guide/build/#bundling-the-interpreter-is-deprecated) |
-| `SHK-W001`–`W010` | `shiki lint` warnings |
+| `SHK-B008` | `--explain` note: whether the runtime check of a `newtype` or `invariant` was removed, and why. See [Checks the compiler removes](../../guide/data/#checks-the-compiler-removes) |
+| `SHK-W001`–`W011` | `shiki lint` warnings (including Stage 2 discarded `Result` lint `SHK-W011` / `unused_result`) |
 
 ## Exit Codes & Environment Variables
 
@@ -337,6 +356,6 @@ With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spen
 
 The distributed `shiki` embeds Stage 2 in one executable. Check `commit`, `stage2Embedded`, and `primaryPipeline` with `shiki --version --verbose`, `shiki --version --json`, `shiki doctor --format=json`, or `shiki abi`. A plain Cargo build starts with Stage 0 and `shiki doctor` warns that it differs from the official distributed CLI. For recovery use `shiki --frontend stage0 check app.shiki` or set `SHIKI_FRONTEND=stage0`. Developers can select a trusted external Stage 2 with `SHIKI_STAGE2_BIN`.
 
-Stage 2 checks source before the Rust Host Bridge handles the default interpreter, explicit pipelines and tracing, policy, watch, strict proofs, bindings and extended runtime operations. These paths can repeat checking in Rust. Package editing, notebooks and environment commands run on the host. Standalone Stage 2 defaults to native execution.
+Stage 2 checks source before the Rust Host Bridge handles the default interpreter, explicit pipelines and tracing, policy, watch, strict proofs, bindings and extended runtime operations. These paths can repeat checking in Rust. `mcp` (`shiki_inspect` / `shiki_patch`), `inspect`, `patch`, and `repl` `:type` queries run through the Stage 2 `analysis` Query API so Phase 17 syntax works without falling back to Stage 0. `prove` VC generation, `repl` evaluation, `notebook`, `playground` (Stage 0 Wasm), `debug`, `profile`, and `fuzz` are migrated in stages: unmigrated `requires_stage2` paths never silently fall back to the frozen Stage 0 checker and instead fail closed (`SHK-B001` when Stage 2 is active, `SHK-B002` on Stage 0-only builds and the Stage 0 Wasm Playground). Package editing and environment commands run on the host. Standalone Stage 2 defaults to native execution.
 
-[ADR 0310](https://github.com/ks250206/shiki-lang/blob/main/specification/0310-stage2-primary-pipeline-and-frozen-stage0-seed.md)
+[ADR 0310](https://github.com/ks250206/shiki-lang/blob/main/specification/0310-stage2-primary-pipeline-and-frozen-stage0-seed.md) / [ADR 0389](https://github.com/ks250206/shiki-lang/blob/main/specification/0389-requires-stage2-routing-and-diagnostics.md) / [ADR 0390](https://github.com/ks250206/shiki-lang/blob/main/specification/0390-stage2-versioned-query-api-and-bundle-effects.md) / [ADR 0408](https://github.com/ks250206/shiki-lang/blob/main/specification/0408-phase17-remaining-subcommands-stage2.md)

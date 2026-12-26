@@ -72,6 +72,7 @@ fn program(rest: Vec<core::Function>) -> Program<core::Function> {
                 .map(|(n, fs)| (named(n, at(0, 1)), fs))
                 .collect(),
         ),
+        affine: false,
     };
     let mut functions = vec![id()];
     functions.extend(rest);
@@ -102,6 +103,7 @@ fn program(rest: Vec<core::Function>) -> Program<core::Function> {
                 item: named("Point", at(0, 1)),
                 params: vec![],
                 shape: Shape::Record(vec![field("x", Int), field("y", Bool)]),
+                affine: false,
             },
         ],
         functions,

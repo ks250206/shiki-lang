@@ -78,7 +78,7 @@ pub fn placed(passes: Array[Array[origin.Piece]], at: Loc) -> Loc {
   Loc { file: at.file, start, end }
 }
 
-pub fn written(c: infer.Checked, p: Problem) -> Problem { Problem { at: written_at(c, p.at), ..p } }
+pub fn written(c: infer.Checked, p: Problem) -> Problem { Problem { at: written_at(c, p.at), related: p.related.map(fn(at: Loc) { written_at(c, at) }), ..p } }
 
 pub fn finish(special: Adapted, checked: infer.Checked) -> Result[(infer.Checked, Adapted), Problem] {
   // Each pass must consume the exact text used for its byte spans. Bind names
@@ -461,5 +461,259 @@ fn shared_handles_of_a_local_record_escape() {
   }
   for ty in ["Mutex", "fn() -> Int"] {
     assert check_package([("@", field(ty))]).unwrap_err().code == "SHK-T016"
+  }
+}
+
+@test
+fn affine_invariant_rules() {
+  // Valid affine + invariant (copyable field predicate) and local non-moving borrow.
+  let ok_src = "affine struct Session { id: Int, invariant id > 0 }\nfn inspect(local s: Session) -> Int { s.id }\nfn forward(local s: Session) -> Int { inspect(s) }\nfn consume(s: Session) -> Int { s.id }\nfn f() -> Int {\n  let s = Session { id: 7 }\n  let a = inspect(s)\n  let b = forward(s)\n  let c = consume(s)\n  a + b + c\n}\n"
+  assert check_package([("@", ok_src)]).is_ok()
+
+  // Reject non-copy (affine) field access inside affine struct invariant.
+  let bad_inv_move = "affine struct Tok { n: Int }\nfn eat(t: Tok) -> Bool { t.n > 0 }\naffine struct Bad { t: Tok, invariant eat(t) }\n"
+  assert check_package([("@", bad_inv_move)]).unwrap_err().code == "SHK-T013"
+  let bad_inv_field = "affine struct Tok { n: Int }\naffine struct Bad { t: Tok, invariant t.n > 0 }\n"
+  assert check_package([("@", bad_inv_field)]).unwrap_err().code == "SHK-T013"
+  let bad_inv_eff = "affine struct Bad { id: Int, invariant { println(id); id > 0 } }\n"
+  assert check_package([("@", bad_inv_eff)]).unwrap_err().code == "SHK-E001"
+}
+
+@test
+fn local_affine_borrow_rejections() {
+  // Reject moving, extracting owned field, reassigning, forwarding to owner, or returning borrowed local.
+  let base = "affine struct Tok { n: Int }\naffine struct Box { tok: Tok, id: Int }\nfn eat(b: Box) -> Int { b.id }\n"
+  for bad in [
+    "fn f(local b: Box) -> Int { let x = b\n eat(x) }\n",
+    "fn f(local b: Box) -> Tok { b.tok }\n",
+    "fn f(local b: Box) -> Box { b }\n",
+    "fn f(local b: Box) -> Int { eat(b) }\n",
+    "fn f(local b: Box, other: Box) -> Int { b = other\n b.id }\n",
+  ] {
+    assert check_package([("@", base + bad)]).is_err()
+  }
+}
+
+@test
+fn local_affine_borrow_aliasing_and_scope() {
+  // Reject same-call borrow/consume aliasing conflicts in both argument orders.
+  let alias_base = "affine struct S { id: Int }\nfn consume(s: S) -> Int { s.id }\nfn two_a(local s: S, n: Int) -> Int { s.id + n }\nfn two_b(n: Int, local s: S) -> Int { s.id + n }\n"
+  assert check_package([("@", alias_base + "fn f() -> Int { let s = S { id: 1 }\n two_a(s, consume(s)) }\n")]).unwrap_err().code == "SHK-T013"
+  assert check_package([("@", alias_base + "fn f() -> Int { let s = S { id: 1 }\n two_b(consume(s), s) }\n")]).unwrap_err().code == "SHK-T013"
+
+  // Reject dyn and async local affine borrows.
+  let bad_dyn = "affine struct S { id: Int }\ntrait View { fn peek(self: Self, local s: S) -> Int }\nstruct Impl {}\nimpl View for Impl { fn peek(self: Impl, local s: S) -> Int { s.id } }\nfn f(v: dyn View) -> Int { let s = S { id: 1 }\n v.peek(s) }\n"
+  assert check_package([("@", bad_dyn)]).is_err()
+  let bad_async = "affine struct S { id: Int }\nasync fn f(local s: S) -> Int effects { Async } { s.id }\n"
+  assert check_package([("@", bad_async)]).unwrap_err().code == "SHK-T016"
+}
+
+// The linear rules of ADR 0405; tests/fixtures/phase17-linear.txt has them all.
+fn linear_verdict(body: String) -> String {
+  let base = "linear struct Tok { id: Int }\nfn close(t: Tok) -> Int { let Tok { id } = t; id }\nfn step(n: Int) -> Result[Int, String] { if n > 0 { Ok(n) } else { Err(\"bad\") } }\nfn any(local f: fn() -> Int) -> Int { f() }\nfn one(local once f: fn() -> Int) -> Int { f() }\nfn keep(f: fn() -> Int) -> Int { f() }\n"
+  match check_package([("@", base + "fn run(c: Bool) -> Result[Int, String] {\n  let t = Tok { id: 1 }\n" + body + "\n}\nfn main() {}\n")]) {
+    Ok(_) => "",
+    Err(p) => p.message,
+  }
+}
+
+@test
+fn linear_values_are_consumed_once_on_every_exit() {
+  for body in [
+    "Ok(close(t))",
+    "defer { let _ = close(t) }\n let a = step(1)?\n Ok(a + t.id)",
+    "errdefer { let _ = close(t) }\n let a = step(1)?\n Ok(close(t) + a)",
+    "if c { return Ok(close(t)) }\n let n = close(t)\n step(n)",
+    "for i in 0..<3 { let u = Tok { id: i }\n defer { let _ = close(u) }\n if c { break } }\n Ok(close(t))",
+  ] {
+    assert linear_verdict(body) == ""
+  }
+  for (body, expected) in [
+    ("Ok(1)", "'t' is not consumed when its scope ends"),
+    ("let _ = t\n Ok(1)", "`_` would drop"),
+    ("Tok { id: 2 }\n Ok(close(t))", "this statement drops"),
+    ("let a = step(1)?\n Ok(close(t) + a)", "not consumed before `?`"),
+    ("if c { return Ok(1) }\n Ok(close(t))", "not consumed before `return`"),
+    ("if c { let _ = close(t) }\n Ok(1)", "on only some of the paths through this `if`"),
+    ("errdefer { let _ = close(t) }\n Ok(1)", "`errdefer` runs only for an `Err`"),
+    ("defer { if c { let _ = close(t) } }\n Ok(1)", "on only some of the paths"),
+    ("defer { let _ = close(t) }\n Ok(close(t))", "consumed twice"),
+    ("defer { let _ = close(t) }\n errdefer { let _ = close(t) }\n Ok(1)", "consumed twice"),
+    ("errdefer { let _ = close(t) }\n let n = close(t)\n step(n)", "the value here can be an `Err`"),
+  ] {
+    assert linear_verdict(body).contains(expected)
+  }
+}
+
+@test
+fn callbacks_borrow_or_consume_outer_handles_by_contract() {
+  for body in [
+    "let n = any(fn() { t.id })\n Ok(close(t) + n)",
+    "let n = { use <- any()\n t.id }\n Ok(close(t) + n)",
+    "Ok(one(fn() { close(t) }))",
+    "let n = { use <- one()\n close(t) }\n Ok(n)",
+  ] {
+    assert linear_verdict(body) == ""
+  }
+  for (body, expected) in [
+    ("Ok(any(fn() { close(t) }))", "can run more than once or never"),
+    ("Ok(keep(fn() { close(t) }))", "closures cannot capture handles"),
+    ("let n = one(fn() { close(t) })\n Ok(close(t) + n)", "already moved"),
+    ("let n = one(fn() { t.id })\n Ok(n)", "'t' is not consumed"),
+  ] {
+    assert linear_verdict(body).contains(expected)
+  }
+  for (body, expected) in [
+    ("f() + f()", "it was already called"),
+    ("0", "it is not called"),
+    ("let g = f\n g()", "used as a value"),
+  ] {
+    let source = "fn one(local once f: fn() -> Int) -> Int { " + body + " }\nfn main() {}\n"
+    let problem = check_package([("@", source)]).unwrap_err()
+    assert problem.code == "SHK-T016"
+    assert problem.message.contains(expected)
+  }
+}
+
+@test
+fn consumption_counts_only_what_runs() {
+  let extra = "\n}\nenum Status { Good, Err(Int) }\nfn late(local once f: fn() -> Int, n: Int) -> Int { f() + n }\nlemma fn note(n: Int) ensures true {}\n@ghost fn positive(n: Int) -> Bool { n > 0 }\n"
+  for (body, expected) in [
+    // A callback runs after the later arguments.
+    ("Ok(late(fn() { close(t) }, step(0)?))", "not consumed before `?`"),
+    ("errdefer { let _ = close(t) }\n Ok(late(fn() { close(t) }, step(0)?))", ""),
+    ("Ok(late(fn() { close(t) }, close(t)))", "by another argument of the same call"),
+    // Proofs are erased.
+    ("note(close(t))\n Ok(1)", "is erased"),
+    ("assert positive(close(t))\n Ok(1)", "is erased"),
+    ("note({ return Ok(1) })\n Ok(1)", "not consumed when its scope ends"),
+    ("note(t.id)\n Ok(close(t))", ""),
+    // An exit from a cleanup replaces the one that runs it.
+    ("errdefer { let _ = close(t) }\n defer { let _ = step(0)? }\n Ok(close(t))", "cannot leave a `defer`"),
+    ("defer { let _ = close(t) }\n errdefer { return Ok(1) }\n step(0)", "cannot leave a `defer`"),
+    // `?.` skips the call for None.
+    ("let _ = Some(t)?.end()\n Ok(close(t))", "`?.` skips the access"),
+  ] {
+    let found = linear_verdict(body + extra + "impl Tok { fn end(self: Tok) -> Int { close(self) } }\nfn other() -> Int {\n 0")
+    assert if expected == "" { found == "" } else { found.contains(expected) }
+  }
+  // ADR 0269: `errdefer` runs for every enum value named `Err`.
+  for (result, expected) in [("return s", "already consumed"), ("s", "can be an `Err`"), ("Status.Err(1)", "can be an `Err`"), ("Status.Good", "")] {
+    let found = linear_verdict("Ok(close(t))" + extra + "fn settle(s: Status) -> Status {\n let t = Tok { id: 1 }\n errdefer { let _ = close(t) }\n let _ = close(t)\n " + result)
+    assert if expected == "" { found == "" } else { found.contains(expected) }
+  }
+}
+
+@test
+fn trait_calls_recheck_the_implementation_for_linear_arguments() {
+  let extra = "\n}\nstruct S {}\naffine struct W[T] { v: T }\naffine struct X[T] { w: T }\ntrait Sink { fn discard[T](self: Self, x: T) -> Int }\nimpl Sink for S { fn discard[T](self: S, x: T) -> Int { 0 } }\ntrait Gone { fn gone(self: Self) -> Int }\nimpl[T] Gone for W[T] { fn gone(self: W[T]) -> Int { 0 } }\nimpl[T: Gone] Gone for X[T] { fn gone(self: X[T]) -> Int { let X { w } = self\n w.gone() } }\nimpl Gone for Tok { fn gone(self: Tok) -> Int { close(self)"
+  for body in ["S {}.discard(t)", "Sink.discard(S {}, t)"] {
+    assert linear_verdict("Ok(" + body + ")" + extra + " } }\nfn other() -> Int {\n 0") == "generic function arguments must be copyable: Tok is linear"
+  }
+  for body in ["W { v: t }.gone()", "Gone.gone(W { v: t })", "X { w: W { v: t } }.gone()"] {
+    assert linear_verdict("Ok(" + body + ")" + extra + " } }\nfn other() -> Int {\n 0").starts_with("W.gone cannot take a linear T")
+  }
+  assert linear_verdict("Ok(X { w: t }.gone())" + extra + " } }\nfn other() -> Int {\n 0") == ""
+}
+
+@test
+fn a_closure_that_calls_a_local_callback_cannot_escape() {
+  let verdict = fn(result: String, body: String) {
+    match check_package([("@", "fn keep(f: fn() -> Int) -> Int { f() }\nfn borrow(local f: fn() -> Int) -> Int { f() }\nfn leak(local f: fn() -> Int) -> " + result + " { " + body + " }\nfn main() {}\n")]) {
+      Ok(_) => "",
+      Err(p) => p.code,
+    }
+  }
+  for (result, body) in [("fn() -> Int", "fn() { f() }"), ("Int", "keep(fn() { f() })"), ("fn() -> Int", "fn() { let g = fn() { f() }\n g() }"), ("fn() -> Int", "fn() { borrow(fn() { f() }) }")] {
+    assert verdict(result, body) == "SHK-T016"
+  }
+  for body in ["borrow(fn() { f() })", "let g = fn() { f() }\n g()"] {
+    assert verdict("Int", body) == ""
+  }
+}
+
+@test
+fn stage2_emits_result_discard_warning() {
+  let src = "fn pure_res(x: Int) -> Result[Int, String] { Ok(x) }\nfn eff_res(x: Int) -> Result[Unit, String] effects { Console } { println(x); Ok(()) }\nfn f() effects { Console } {\n  pure_res(1)\n  eff_res(2)\n  let _ = pure_res(3)\n  let _ = eff_res(4)\n}\n"
+  let checked = check_package([("@", src)]).unwrap()
+  assert checked.warnings.len() == 2
+  assert checked.warnings[0].code == "SHK-W011"
+  assert checked.warnings[1].code == "SHK-W011"
+}
+
+@test
+fn affine_and_linear_newtype_rules() {
+  let ok_src = "pub affine newtype Nonce = String where self.len() > 0\npub linear newtype Token[T] = T\nfn peek(local n: Nonce) -> Int { 1 }\nfn forward(local n: Nonce) -> Int { peek(n) }\nfn run() -> Result[String, String] {\n  let n = Nonce.try_from(\"abc\")?\n  let a = peek(n)\n  let b = forward(n)\n  let s = n.value()\n  let t = Token(a + b)\n  let Token(v) = t\n  Ok(s + v.to_string())\n}\n"
+  assert check_package([("@", ok_src)]).is_ok()
+
+  // Double use of affine newtype (.value() twice or destructure then .value()).
+  let double_use = "affine newtype Nonce = String\nfn f() -> String { let n = Nonce(\"x\")\n let a = n.value()\n a + n.value() }\n"
+  assert check_package([("@", double_use)]).unwrap_err().code == "SHK-T013"
+
+  // Linear newtype unconsumed drop fails.
+  let linear_drop = "linear newtype Tok = Int\nfn f() -> Int { let t = Tok(1)\n 0 }\n"
+  assert check_package([("@", linear_drop)]).unwrap_err().code == "SHK-T013"
+
+  // Nominal separation between distinct affine/linear newtypes over same base.
+  let nominal = "affine newtype A = String\naffine newtype B = String\nfn take_b(b: B) -> String { b.value() }\nfn f() -> String { take_b(A(\"x\")) }\n"
+  assert check_package([("@", nominal)]).unwrap_err().code == "SHK-T001"
+
+  // Direct construction bypass of refined affine newtype is rejected.
+  let bypass = "affine newtype Nonce = String where self.len() > 0\nfn f() -> Nonce { Nonce(\"x\") }\n"
+  assert check_package([("@", bypass)]).unwrap_err().code == "SHK-N001"
+
+  // Moving out of borrowed `local` affine newtype via `.value()` fails.
+  let bad_borrow = "affine newtype Nonce = String\nfn f(local n: Nonce) -> String { n.value() }\n"
+  assert check_package([("@", bad_borrow)]).unwrap_err().code == "SHK-T013"
+
+  // `@derive` on affine/linear newtype fails with SHK-T007.
+  assert check_package([("@", "@derive(Eq)\naffine newtype A = Int\n")]).unwrap_err().code == "SHK-T007"
+  assert check_package([("@", "@derive(Eq)\nlinear newtype L = Int\n")]).unwrap_err().code == "SHK-T007"
+}
+
+@test
+fn oneshot_and_must_consume_prelude_rules() {
+  let ok_src = "fn f() -> (Int, String) {\n  let o = Oneshot(20).map(fn(x: Int) -> Int { x + 1 })\n  let a = o.take()\n  let o2 = Oneshot(1)\n  let Oneshot(b) = o2\n  let m = MustConsume(\"ok\").map(fn(s: String) -> String { s + \"!\" })\n  let c = m.into_inner()\n  (a + b, c)\n}\n"
+  assert check_package([("@", ok_src)]).is_ok()
+
+  // Second use of Oneshot fails with SHK-T013.
+  let double_oneshot = "fn f() -> Int { let o = Oneshot(1)\n o.take() + o.take() }\n"
+  assert check_package([("@", double_oneshot)]).unwrap_err().code == "SHK-T013"
+
+  // Unconsumed MustConsume fails with SHK-T013.
+  let dropped_must = "fn f() -> Int { let m = MustConsume(1)\n 0 }\n"
+  assert check_package([("@", dropped_must)]).unwrap_err().code == "SHK-T013"
+
+  // Wrapping a linear handle in Oneshot propagates linearity.
+  let wrap_linear = "linear newtype Handle = Int\nfn f() -> Int { let o = Oneshot(Handle(1))\n 0 }\n"
+  assert check_package([("@", wrap_linear)]).unwrap_err().code == "SHK-T013"
+  let wrap_linear_ok = "linear newtype Handle = Int\nfn f() -> Int { let o = Oneshot(Handle(1))\n o.take().value() }\n"
+  assert check_package([("@", wrap_linear_ok)]).is_ok()
+
+  // P2-1: using only Oneshot must NOT activate linear-only `strict` defer restrictions.
+  let oneshot_defer = "fn f() -> Int {\n  let o = Oneshot(1)\n  defer { return 2 }\n  o.take()\n}\n"
+  assert check_package([("@", oneshot_defer)]).is_ok()
+  let must_defer = "fn f() -> Int {\n  let m = MustConsume(1)\n  defer { return 2 }\n  m.take()\n}\n"
+  assert check_package([("@", must_defer)]).unwrap_err().code == "SHK-T013"
+
+  // P2-2: `try_from` as a first-class function value cannot drop a linear parameter.
+  let try_from_fn_val = "linear struct Tx { id: Int }\nconst OPEN: Bool = false\nlinear newtype Gate = Tx where OPEN\nfn f(tx: Tx) -> Option[Result[Gate, String]] { Some(tx).map(Gate.try_from) }\n"
+  assert check_package([("@", try_from_fn_val)]).unwrap_err().code == "SHK-T013"
+
+  // P2-3: explicit `import std.oneshot` keeps unqualified prelude names usable too.
+  let explicit_and_unqualified = "import std.oneshot\nfn f() -> Int {\n  let a = Oneshot(1).take()\n  let b = oneshot.Oneshot(2).take()\n  let c = MustConsume(3).take()\n  let d = oneshot.MustConsume(4).take()\n  a + b + c + d\n}\n"
+  assert check_package([("@", explicit_and_unqualified)]).is_ok()
+}
+
+@test
+fn unit_aliases_are_resolved_before_checking() {
+  let lib = ("measures", "module measures\npub unit km = 1000 * Meter\nunit secret = km\n")
+  let facade = ("facade", "module facade\npub import measures.{km}\npub unit lane = 2 * km\n")
+  let app = ("@", "import facade as f\nimport measures.{km}\nunit long = 2 * short\nunit short = f.lane / Second\nfn main() { let x: Quantity[F64, MeterPerSecond] = Quantity[F64, long](1.0)\n  assert x.to(km / Second) == 4.0\n  assert x.to(f.km / Second) == 4.0 }")
+  let checked = check_package([app, lib, facade]).unwrap()
+  assert checked.g.modules[0].program.unit_aliases[0].scale == 4000.0
+  assert check_package([("@", "import measures.{secret}\nfn main() {}"), lib]).unwrap_err().code == "SHK-N004"
+  for text in ["unit X = 2 * Y; unit Y = 2 * X", "unit km = 0 * Meter", "unit deg = Celsius", "unit x = Foo ^ 0", "unit bar = Pascal"] {
+    assert check_package([("@", text + "\nfn main() {}")]).unwrap_err().code == "SHK-T010"
   }
 }

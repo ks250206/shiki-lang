@@ -516,6 +516,22 @@ fn extended(key: &str) -> Option<String> {
     ))
 }
 
+/// Bundled standard module source for Stage 2 semantic queries (`analysis`),
+/// matching `compiler/cli.shiki`'s `gather` (`\0provider:` / `\0std:` + hidden
+/// `std.sync_events`).
+pub fn stage2_standard_module(key: &str) -> Option<String> {
+    if key == "std.sync_events" {
+        return Some(
+            "module std.sync_events\n\npub enum BroadcastRecv[T] { Item(T), Lagged(Int), Closed }\n"
+                .to_owned(),
+        );
+    }
+    native_source(key)
+        .or_else(|| provider_source(key))
+        .map(str::to_owned)
+        .or_else(|| extended(key))
+}
+
 macro_rules! patched {
     ($key:expr, $($argument:expr),* $(,)?) => {{
         static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -922,6 +938,13 @@ pub fn register_source(original: String, translated: String) {
     TRANSLATIONS.with_borrow_mut(|map| map.insert(original, entry));
 }
 
+/// Stage 1 calls the host directly, bypassing the native callback trampoline.
+/// Nested queries must run in a separate compiler process in both cases.
+pub fn invoke_stage1(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
+    let _guard = CallbackDepthGuard::enter();
+    invoke(name, args)
+}
+
 /// Arguments are UTF-8 strings. Process.spawn flattens to driver, cwd, argv.
 /// Output fields follow the declaration order in compiler/shapes.shiki.
 pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
@@ -1040,22 +1063,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Process.spawn" if arg(0)? == "\0policy" => {
             let (target, path, json) = (arg(2)?, arg(3)?, arg(4)?);
-            let check = match target {
-                "native" => policy::native_policy(path, "native-core"),
-                "wasm" | "wasip2" => wasi_policy::snapshot(path, target == "wasip2").map(drop),
-                _ => shiki_interpreter::Policy::load(path)
-                    .map(|_| ())
-                    .map_err(|e| {
-                        format!(
-                            "{}: {e}",
-                            if Path::new(path).is_file() {
-                                "invalid policy"
-                            } else {
-                                "cannot read policy"
-                            }
-                        )
-                    }),
-            };
+            let check = validate_policy_for_target(target, path);
             let mut result = status(check.is_ok());
             if let Err(e) = check {
                 result[2] = if json == "true" {
@@ -1066,7 +1074,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             }
             result
         }
-        "Process.spawn" if arg(0)? == "\0prove" => status(verify(&args[2..])?),
+        "Process.spawn" if arg(0)? == "\0prove" => verify(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0component-layout" => {
             let mut result = status(true);
             result[1] = component::layout(arg(2)?).inspect_err(|e| {
@@ -1640,7 +1648,43 @@ mod builtin_args;
 #[allow(dead_code)]
 mod rewrite;
 
-fn verify(args: &[&str]) -> io::Result<bool> {
+fn prove_requires_stage2_reason(keyed: &[(String, String)]) -> Result<Option<String>, String> {
+    if let Some(reason) = keyed
+        .iter()
+        .find_map(|(_, s)| crate::stage2_detect::stage_a_requires_stage2_source(s))
+    {
+        return Ok(Some(reason.to_owned()));
+    }
+    if crate::stage2_detect::stage_a_package_candidate(keyed) {
+        match crate::stage2_query::query_requires_stage2(keyed) {
+            Ok(reason) => return Ok(reason),
+            Err(crate::stage2_query::QueryError::Unavailable)
+                if !in_stage2_callback()
+                    && !has_embedded_stage2()
+                    && std::env::var_os("SHIKI_STAGE2_BIN").is_none() =>
+            {
+                if let Some(reason) = keyed.iter().find_map(|(_, s)| {
+                    crate::stage2_detect::stage0_only_reason(
+                        s,
+                        crate::stage2_detect::Guidance::Syntax,
+                    )
+                }) {
+                    return Err(format!(
+                        "`shiki prove` VC generation requires Stage 2 ({reason}) and cannot fall back to Stage 0"
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "`shiki prove` Stage 2 requires-stage2 check failed ({err}); refusing to fall back to Stage 0"
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn verify(args: &[&str]) -> io::Result<Vec<String>> {
     let [ms, json, filter, vc, rest @ ..] = args else {
         return Err(io::Error::other("invalid proof request"));
     };
@@ -1674,9 +1718,33 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     }
     // vc1 is an index, never executable SMT. Regenerate queries from the
     // supplied snapshot, with no filesystem reload between check and solve.
-    // Validate vc1 against the original offsets above, then reparse the
-    // same Stage 2 translations as the interpreter, including imports.
+    // Validate vc1 against the original offsets above, then fail closed if the
+    // snapshot requires Stage 2 (never silently falling back to the frozen
+    // Stage 0 checker for VC generation, ADR 0408).
     let written = sources.clone();
+    let keyed_written: Vec<(String, String)> = keys
+        .iter()
+        .zip(&written)
+        .map(|(k, (_, src))| ((*k).to_owned(), src.clone()))
+        .collect();
+    match prove_requires_stage2_reason(&keyed_written) {
+        Ok(Some(reason)) => {
+            let d = shiki_syntax::Diagnostic::new(
+                "SHK-B001",
+                shiki_syntax::Span::default(),
+                format!(
+                    "`shiki prove` VC generation does not support packages requiring Stage 2 ({reason}) yet"
+                ),
+            );
+            return Ok(failed(&d, &written, *json == "true"));
+        }
+        Err(message) => {
+            let d =
+                shiki_syntax::Diagnostic::new("SHK-B001", shiki_syntax::Span::default(), message);
+            return Ok(failed(&d, &written, *json == "true"));
+        }
+        Ok(None) => {}
+    }
     let open = |(), module: &str| {
         let id = keys
             .iter()
@@ -1798,7 +1866,7 @@ fn verify(args: &[&str]) -> io::Result<bool> {
     let program = shiki_interpreter::prepare_host(program);
     let checked = shiki_interpreter::check(&program).map_err(|d| io::Error::other(d.message))?;
     let ms = ms.parse().map_err(io::Error::other)?;
-    Ok(crate::prove::run(
+    Ok(status(crate::prove::run(
         &program,
         &checked,
         ms,
@@ -1806,7 +1874,7 @@ fn verify(args: &[&str]) -> io::Result<bool> {
         &Default::default(),
         &ordered,
         Some(filter),
-    ))
+    )))
 }
 
 #[path = "interop/wasm.rs"]
@@ -1817,6 +1885,28 @@ mod policy;
 pub mod wasi_policy;
 #[path = "backend/wasip2.rs"]
 mod wasip2;
+
+/// Validate a policy file against the exact target-specific runtime validator.
+/// Shared by Stage 2 `\0policy` checks and `shiki policy check`.
+pub fn validate_policy_for_target(target: &str, path: &str) -> Result<(), String> {
+    match target {
+        "native" => policy::native_policy(path, "native-core"),
+        "wasm" | "wasi" => wasi_policy::snapshot(path, false).map(drop),
+        "wasip2" => wasi_policy::snapshot(path, true).map(drop),
+        _ => shiki_interpreter::Policy::load(path)
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    if Path::new(path).is_file() {
+                        "invalid policy"
+                    } else {
+                        "cannot read policy"
+                    }
+                )
+            }),
+    }
+}
 
 fn diagnostic(
     code: &str,
@@ -2378,8 +2468,20 @@ fn verify_resolves_bundled_stdlib_imported_by_dependency() {
         "std/math.shiki",
         std_math,
     ];
-    let ok = verify(&args).expect("verify should resolve std.math imported by dependency");
-    assert!(ok);
+    let out = verify(&args).expect("verify should resolve std.math imported by dependency");
+    assert_eq!(out[0], "0", "verify failed: {out:?}");
+}
+
+#[test]
+fn verify_fails_closed_on_requires_stage2_without_stage0_fallback() {
+    let entry = "fn vec_len[const N: Nat](v: Vector[Int, N]) -> Int\n  requires true\n{\n  let _ = v\n  N\n}\n";
+    let args = ["1000", "true", "", "", "@", "src/main.shiki", entry];
+    let out = verify(&args).expect("verify should return structured fail-closed response");
+    assert_eq!(out[0], "1", "expected non-zero status: {out:?}");
+    assert!(
+        out[2].contains("SHK-B001") && out[2].contains("Stage 2"),
+        "expected SHK-B001 Stage 2 refusal, got: {out:?}"
+    );
 }
 fn digit(b: u8) -> io::Result<u32> {
     (b as char)

@@ -59,6 +59,63 @@ fn main() effects { Console } {
 
 大文字から始まる通常の構造体に、フィールドを 1 つ以上と、最後に 1 つの純粋な `Bool` 式を書けます。条件は `&&` で組み合わせます。式の評価中に起きた整数オーバーフローはトラップになるので、先に範囲を確かめます。
 
+## 実行時の検査が省かれる場所を確かめる
+
+直前の分岐などから条件が必ず成り立つと分かる検査は、コンパイラが実行ファイルから省きます。書き方も結果も変わりません。
+
+```shiki
+newtype Percent = Int where self >= 0 && self <= 100
+
+fn next(x: Int) -> Result[Percent, String] {
+  if 0 <= x && x < 100 {
+    Percent.try_from(x + 1)
+  } else {
+    Percent.try_from(x)
+  }
+}
+
+fn main() effects { Console } {
+  println(next(41).is_ok())
+  println(next(-1).is_ok())
+}
+```
+
+```text title="実行結果"
+true
+false
+```
+
+`shiki build percent.shiki --target native --explain -o percent` は、検査ごとに `SHK-B008` の注記を出します。
+
+```text
+percent.shiki:5:5: note[SHK-B008]: check of 'Percent' elided: proven by contextual linear facts (trap-free)
+percent.shiki:7:5: note[SHK-B008]: check of 'Percent' retained: unproven
+```
+
+5 行目では `0 <= x && x < 100` から `x + 1` が 1 以上 100 以下と分かるので、検査は残りません。7 行目の `x` は範囲外の値なので、検査が残って `Err` を返します。
+
+判定には、分岐の条件とその否定、`requires`、`assert`、ほかの篩型の値や `invariant` のあるフィールド、整数リテラル、`const N: Nat` の値、`x + 1` のような計算を使います。足し算、引き算、定数倍と、除数の符号が分かる割り算を扱います。
+
+条件が成り立つだけでは省きません。条件の計算がトラップしないことも必要です。`newtype Next = Int where self + 1 > 0` は、`x > 0` を確かめた後でも `x` が `Int` の最大値なら `self + 1` がオーバーフローします。検査は残り、`SHK-R001` で停止します。`x < 9223372036854775807` も確かめれば省けます。
+
+検査が残るときの理由は次のとおりです。
+
+| `retained:` の後の表示 | 対処 |
+| --- | --- |
+| `unproven` | 呼び出しの前に条件を確かめる。確かめる必要がなければそのままでよい |
+| `potential Int overflow in predicate` | 値の範囲を先に絞る |
+| `potential division by zero or overflow in predicate` | 除数が正であることを先に確かめる |
+| `non-linear / unsupported expression` | 変数どうしの積や文字列の条件は対象外 |
+| `function call in predicate` | 条件を式で直接書く |
+| `solver budget exceeded` | 条件が長すぎる。検査は通常どおり働く |
+| `in recursion, …` | 再帰の中では呼び出しの深さを保つために残す |
+| `a field can hold a value of any depth, …` | 再帰する型や関数をフィールドに持つ型では、値の深さを保つために残す |
+| `the failure branch uses …` | 失敗側の分岐を拒否するターゲットがあるために残す |
+
+`unreachable: no path runs this code` は、省いた検査の失敗側だけから届く検査を示します。表示はネイティブコードについてのものです。Core JS と `--target interpreter` も同じ規則に従います。Wasm のターゲットでは、各関数が残りのスタックも調べるため、すべての検査が残ります。
+
+判定は Z3 も `shiki prove` の結果も使わず、同じソースからは同じ結果になります。比較のために `SHIKI_OPT_DISABLE=refinement-elision` ですべての検査を残せます。規則の詳細は [ADR 0404](https://github.com/ks250206/shiki-lang/blob/main/specification/0404-deterministic-refinement-elision.md) にあります。
+
 ## 要素の型によらず条件を満たす
 
 `Batch[T]` の要素が整数でも文字列でも、少なくとも 1 件のデータを要求します。自動生成される `Batch.try_from[T]` の戻り型は `Result[Batch[T], String]` です。

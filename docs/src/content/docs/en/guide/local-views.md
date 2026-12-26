@@ -128,3 +128,84 @@ Methods that return an `Option` or an array (`get`, `find`, `split`, ...) still 
 ## Views on the Core Pipeline
 
 `shiki run --pipeline core` lowers arrays, strings and views of programs without output to Core IR, verifies them and then runs them. An escaping `local` view is stopped by the type checker (`SHK-T016`) first, so every pipeline reports the same diagnostic. The Core verifier also rejects IR that returns a value borrowed from a `local` parameter, or passes one to a parameter that is not `local`. Out of range, `view(lo, hi)` stops with `SHK-R007` "view lo..<hi out of bounds for length n" at the whole call. Positions count chars, so `"🍎式ABC".view(1, 3)` is `"式A"` (4 bytes). An element assignment `a[i] = v` defines an updated copy, so an alias or a view taken earlier keeps the old elements. Storage is copied only when it is shared. See [ADR 0268](https://github.com/ks250206/shiki-lang/blob/main/specification/0268-core-arrays-strings-and-views.md).
+
+## `affine + invariant` and Direct Synchronous `local` Borrows (Stage 2)
+
+With the Stage 2 compiler, `affine struct` declarations may include `invariant` clauses whose predicates purely observe copyable fields (consuming or referencing non-copy affine fields or performing effects inside an `invariant` is rejected with `SHK-T013` / `SHK-E001`). Calling `T.try_from(...)` always moves ownership of its affine arguments: on `Ok(v)` ownership transfers to `v`, and on `Err(msg)` the moved inputs are dropped and cannot be reused by the caller.
+
+Direct synchronous functions and methods may also take `affine` values by read-only non-moving `local` borrow (`local s: Session` or `local self: Self`), allowing multiple inspections before a final move/consume:
+
+```shiki stage2
+affine struct Session {
+  id: Int,
+  invariant id > 0,
+}
+
+fn inspect(local s: Session) -> Int { s.id }
+fn consume(s: Session) -> Int { s.id * 10 }
+
+fn main() effects { Console } {
+  let s = Session { id: 7 }
+  let a = inspect(s)
+  let b = inspect(s)
+  let c = consume(s)
+  println(a + b + c)
+}
+```
+```text title="Output"
+84
+```
+
+Borrow safety is enforced across the move checker (`SHK-T013`), local escape checker (`SHK-T016`), and Core IR verifier (`LocalEscape`):
+- Inside a callee, a borrowed `local` affine parameter may only have copyable fields read or be forwarded to another direct synchronous `local` parameter. Moving out of it, extracting owned (affine) fields, reassigning it, passing it to a non-`local` parameter, or returning/escaping it are all rejected.
+- Same-call borrow/consume aliasing conflicts such as `inspect(h, consume(h))` and `pair(consume(h), h)` are rejected.
+- Dynamic dispatch (`dyn`), `extern "C"` FFI functions, `@generator`, and `async` functions are excluded from non-moving affine borrows.
+- Stage 0-only builds fail closed with `SHK-B002` on `affine struct ... invariant` and `local` affine borrows. See [ADR 0401](https://github.com/ks250206/shiki-lang/blob/main/specification/0401-affine-invariant-local-borrow-result-lint.md).
+
+## Borrowing Outer Handles in Callbacks and `use <-` (Stage 2)
+
+How a parameter is declared promises how its callback is used, and that decides what a closure passed to it may do with `affine` and `linear` values from outside:
+
+| Parameter | What the closure may do |
+| --- | --- |
+| `f: fn(Int) -> Int` | It cannot use outer handles. |
+| `local f: fn(Int) -> Int` | Read-only borrows. The callback does not escape and runs synchronously, any number of times. |
+| `local once f: fn() -> Int` | Borrows, and one consumption: the callback runs exactly once. |
+
+The rest of a block after `use x <- f(...)` is such a closure:
+
+```shiki stage2
+affine struct Session { id: Int }
+
+fn inspect(local s: Session) -> Int { s.id }
+fn close(s: Session) -> Int { s.id * 10 }
+
+fn each(n: Int, local f: fn(Int) -> Int) -> Int { f(n) + f(n + 1) }
+fn run(local once f: fn() -> Int) -> Int { f() }
+
+fn main() effects { Console } {
+  let s = Session { id: 7 }
+  let sum = {
+    use x <- each(1)
+    inspect(s) + x
+  }
+  println(sum)
+  let last = {
+    use <- run()
+    close(s)
+  }
+  println(last)
+}
+```
+```text title="Output"
+17
+70
+```
+
+- The caller keeps ownership of a borrowed handle and can use it after the block. A handle consumed in a `local once` callback is moved once the call returns.
+- A `local` parameter cannot be returned, stored or handed to a task, so nothing can call it after the function returns (`SHK-T016`).
+- A function with a `local once` parameter must call it exactly once on every path, including `?` and `return`, or pass it directly to another `local once` parameter. Anything else is `SHK-T016`. The parameter needs a name: `local once _` is rejected.
+- The callback runs after every argument is evaluated. If the `?` in `run(fn() { close(s) }, step()?)` leaves, `s` is not consumed, so a `linear` `s` is rejected there.
+- A closure cannot capture a value with a WIT resource yet (`SHK-B001`). Pass it as an argument.
+- Only a closure literal or `use` in a direct call to a synchronous function qualifies. Closures stored in variables, `async` functions, `dyn` methods, `extern "C"` functions and built-in operations such as `Console.capture` or `map` still reject captured handles with `SHK-T013`.
+- Stage 0-only builds stop with `SHK-B002`. See [ADR 0405](https://github.com/ks250206/shiki-lang/blob/main/specification/0405-linear-types-and-non-escaping-use-borrow.md).

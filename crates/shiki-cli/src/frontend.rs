@@ -233,7 +233,7 @@ fn stage0_requested(args: impl Iterator<Item = String>) -> bool {
 }
 
 /// Whether the user selected Stage 0, also on a build with Stage 2.
-fn stage0_selected() -> bool {
+pub(crate) fn stage0_selected() -> bool {
     env::var("SHIKI_FRONTEND").as_deref() == Ok("stage0") || stage0_requested(env::args().skip(1))
 }
 
@@ -445,7 +445,7 @@ fn ordinary_standalone(source: &str) -> bool {
 
 /// The Stage 0-only guidance of this run. A source tree or an embedded
 /// Stage 2 can rewrite `f"..."` before the frozen parser reads it (`load`).
-fn guidance() -> crate::stage2_detect::Guidance {
+pub(crate) fn guidance() -> crate::stage2_detect::Guidance {
     use crate::stage2_detect::Guidance;
     if stage0_selected() {
         Guidance::FeaturesOnly
@@ -471,7 +471,7 @@ pub fn needs_distributed_cli(reason: &str) -> shiki_syntax::Diagnostic {
 }
 
 /// Guard unmigrated or host-only commands (`lint`, `doc`, `debug`, `profile`,
-/// `fuzz`, `mcp`, `inspect`, `patch`, `--watch`, `--all`, etc.) so a
+/// `fuzz`, `notebook`, `repl` evaluation, `--watch`, `--all`, etc.) so a
 /// `requires_stage2` package never falls through to the legacy Stage 0 checker.
 pub fn guard_unmigrated_sources(
     cmd: &str,
@@ -487,9 +487,8 @@ pub fn guard_unmigrated_sources(
                 format!("`shiki {cmd}` does not support packages requiring Stage 2 ({reason}) yet"),
             ));
         }
-    } else if let Some(reason) = files
-        .iter()
-        .find_map(|(_, s)| crate::stage2_detect::stage0_only_reason(s, guidance()))
+    } else if let Some(reason) =
+        crate::stage2_detect::stage0_only_reason_for_sources(files, guidance())
     {
         return Err(needs_distributed_cli(reason));
     }
@@ -779,15 +778,22 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
                 | "fuzz"
                 | "inspect"
                 | "patch"
+                | "notebook"
         ) {
+            let cmd = args.first()?.as_str();
             let mut iter = flags.iter().skip(1);
             let mut entry: Option<&str> = None;
             while let Some(arg) = iter.next() {
                 if takes_value(arg) {
                     iter.next();
+                } else if cmd == "notebook" && entry.is_none() && arg == "serve" {
+                    continue;
                 } else if !arg.starts_with('-') && entry.is_none() {
                     entry = Some(arg.as_str());
                 }
+            }
+            if cmd == "notebook" && entry.is_none() {
+                return None;
             }
             let entry = entry.unwrap_or_else(|| {
                 if Path::new("shiki.toml").exists() {
@@ -798,7 +804,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
             });
             if let Some((file, reason)) = crate::stage2_detect::stage0_only_reason_for_path(
                 Path::new(entry),
-                matches!(args.first()?.as_str(), "check" | "test"),
+                matches!(cmd, "check" | "test"),
                 guidance(),
             ) {
                 return Some(crate::report(
@@ -813,7 +819,7 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("module-info" | "analysis")
+        Some("module-info" | "analysis" | "requires-stage2")
     ) {
         #[cfg(shiki_embedded_stage2)]
         if let Some(marker) = env::var_os("SHIKI_STAGE2_HANDOFF")
@@ -837,8 +843,9 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
             shiki_compiler::compiler_host::begin_preparation(input);
             let status = embedded(args.to_vec()).unwrap_or(1);
             let out = shiki_compiler::compiler_host::finish_preparation();
+            let allow_empty = args.first().map(String::as_str) == Some("requires-stage2");
             if status == 0
-                && !out.is_empty()
+                && (!out.is_empty() || allow_empty)
                 && let Err(e) = std::fs::write(marker.with_extension("diagnostics"), out)
             {
                 eprintln!("cannot write Stage 2 query diagnostics: {e}");
@@ -983,6 +990,57 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
         .windows(2)
         .find(|a| a[0] == "--registry")
         .map(|a| std::path::PathBuf::from(&a[1]));
+    // For direct Stage 2 `prove` on packages with Stage 2 / dynamic candidates,
+    // run authoritative Stage 2 check preflight first so Stage 2 type errors and
+    // `requires_stage2` (`SHK-B001`) are reported cleanly before `prove.request`
+    // re-parses unspecialized sources or invokes Stage 0 VC generation (ADR 0408).
+    if args[0] == "prove" && !preflight {
+        let mut iter = request.iter().skip(1);
+        let mut entry: Option<&str> = None;
+        while let Some(arg) = iter.next() {
+            if takes_value(arg) {
+                iter.next();
+            } else if !arg.starts_with('-') && entry.is_none() {
+                entry = Some(arg.as_str());
+            }
+        }
+        if let Some(path) = entry
+            && crate::stage2_detect::stage_a_package_candidate_for_path(Path::new(path), false)
+        {
+            let mut check = vec![
+                "check".into(),
+                "--for-host".into(),
+                "`shiki prove` VC generation".into(),
+                "--for-host-meta".into(),
+                "prove:wasm".into(),
+                path.to_owned(),
+            ];
+            let is_pkg = !Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext == "shiki");
+            if is_pkg {
+                check.push("--no-tests".into());
+            }
+            if flags.windows(2).any(|a| a == ["--format", "json"])
+                || flags.iter().any(|a| a == "--format=json")
+            {
+                check.push("--format=json".into());
+            }
+            if flags.iter().any(|s| s == "--locked") {
+                check.push("--locked".into());
+            }
+            shiki_compiler::compiler_host::set_stage2_graph_options(
+                graph_offline,
+                graph_registry.clone(),
+            );
+            let check_res = invoke(check);
+            shiki_compiler::compiler_host::set_stage2_graph_options(false, None);
+            if let Some(code) = check_res.filter(|c| *c != ExitCode::SUCCESS) {
+                return Some(code);
+            }
+            crate::pipeline::route::discard();
+        }
+    }
     shiki_compiler::compiler_host::set_stage2_graph_options(graph_offline, graph_registry);
     shiki_compiler::compiler_host::set_stage2_stale_wasm(
         stale_wasm_build_target(args, !preflight).map(|(dest, _)| dest),

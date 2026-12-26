@@ -70,7 +70,7 @@ fn adt(x: ir.Adt) -> String {
     ir.Shape.Record(fs) => "\0" + fields(fs),
     ir.Shape.Enum(vs) => byte(1) + num(vs.len()) + vs.iter().map(fn(v: ir.Variant) { named(v.item) + fields(v.fields) }).collect().join(""),
   }
-  num(x.module_id) + named(x.item) + names(x.params) + body
+  num(x.module_id) + named(x.item) + names(x.params) + body + flag(x.affine)
 }
 fn signature(s: ir.Signature) -> String {
   let params = s.params.iter().map(fn(p: ir.Param) { named(p.item) + ty(p.ty) + flag(p.is_local) }).collect().join("")

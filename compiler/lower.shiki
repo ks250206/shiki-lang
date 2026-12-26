@@ -1,6 +1,7 @@
 module lower
 
 import ast
+import derive
 import ast.{Syntax, ExprKind, Statement}
 import ir
 import ir.{Op, Ty, Exit, Literal}
@@ -11,6 +12,7 @@ import hir
 import features
 import shapes
 import mono
+import native_formats
 import types
 import tensor
 import units
@@ -137,13 +139,11 @@ fn inferred(cx: Context, id: Int) -> Result[types.Ty, Problem] {
   }
   // Refinement constructors assign one synthetic span to the parameter,
   // checked record and Result arms. Use the signature for the outer nodes.
-  if cx.p.table.library || cx.p.table.language.records || cx.p.table.wasm {
-    let f = cx.p.functions[cx.source]
-    if f.name.ends_with("@try_from") && at.start == f.decl.start && at.end == f.decl.end {
-      match cx.arena[id].kind {
-        Syntax.Expr(ExprKind.If) | Syntax.Expr(ExprKind.Call(_)) => return Ok(mono.instantiate(cx.p, f.result, cx.names, cx.args)),
-        _ => {},
-      }
+  let f = cx.p.functions[cx.source]
+  if f.name.ends_with("@try_from") && at.start == f.decl.start && at.end == f.decl.end {
+    match cx.arena[id].kind {
+      Syntax.Expr(ExprKind.If) | Syntax.Expr(ExprKind.Call(_)) => return Ok(mono.instantiate(cx.p, f.result, cx.names, cx.args)),
+      _ => {},
     }
   }
   match cx.p.types.get(hir.key(at)) {
@@ -177,7 +177,7 @@ fn lookup(cx: Context, s: State, n: ast.Name) -> Result[Int, Problem] {
   let at = hir.span(cx.file, n.span)
   // The code generated for a binary layout has one position for each type,
   // so two parameters of one type differ in their names only.
-  if n.span.start >= ir.SYNTHETIC {
+  if n.span.start >= ir.SYNTHETIC && n.span.start < derive.BASE {
     let ps = cx.p.functions[cx.source].function.signature.params
     let twins = ps.iter().filter(fn(p: ast.Param) { p.name.span == n.span }).count()
     for (i, p) in ps.iter().enumerate() {
@@ -455,9 +455,16 @@ fn unit_kind(cx: Context, t: Ty) -> String {
   match t {
     Ty.Adt(i, _) => {
       let name = cx.p.table.items[i].item.name
-      if name.starts_with("@quantity:") { "quantity" } else if name == "@Complex" || name == "@ComplexQuantity" { "complex" } else { "" }
+      if name.starts_with("@quantity:") || name.starts_with("@quantity_f32:") { "quantity" } else if name == "@Complex" || name == "@ComplexQuantity" { "complex" } else { "" }
     },
     _ => "",
+  }
+}
+
+fn quantity_scalar(cx: Context, t: Ty) -> Ty {
+  match t {
+    Ty.Adt(i, _) if cx.p.table.items[i].item.name.starts_with("@quantity_f32:") => Ty.F32,
+    _ => Ty.F64,
   }
 }
 
@@ -466,7 +473,7 @@ fn unit_part(cx: Context, t: Ty) -> Ty {
 }
 
 fn magnitude(cx: Context, s: State, at: ir.Span, t: Ty, value: Int) -> Out {
-  if unit_kind(cx, t) == "quantity" { emit(cx, s, at, Ty.F64, Op.Field(value, 0)) } else { Ok((s, value)) }
+  if unit_kind(cx, t) == "quantity" { emit(cx, s, at, quantity_scalar(cx, t), Op.Field(value, 0)) } else { Ok((s, value)) }
 }
 
 fn with_unit(cx: Context, s: State, at: ir.Span, t: Ty, value: Int) -> Out {
@@ -518,6 +525,17 @@ fn unit_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, left: Ty, 
     if ["==", "!=", "<", "<=", ">", ">="].contains(op) {
       return Ok(Some(binary(cx, s, at, t, op, x, y)?))
     }
+    let scalar = if unit_kind(cx, t) == "quantity" { quantity_scalar(cx, t) } else if left == Ty.F32 || right == Ty.F32 || quantity_scalar(cx, left) == Ty.F32 || quantity_scalar(cx, right) == Ty.F32 { Ty.F32 } else { Ty.F64 }
+    if scalar == Ty.F32 {
+      let (s, wide) = if op == "**" {
+        let (s, wx) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [x]))?
+        emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.powi", [wx, y]))?
+      } else {
+        binary(cx, s, at, Ty.F64, op, x, y)?
+      }
+      let (s, value) = emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide]))?
+      return Ok(Some(with_unit(cx, s, at, t, value)?))
+    }
     let (s, value) = if op == "**" { emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.powi", [x, y]))? } else { binary(cx, s, at, Ty.F64, op, x, y)? }
     return Ok(Some(with_unit(cx, s, at, t, value)?))
   }
@@ -543,8 +561,9 @@ fn unit_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, left: Ty, 
 
 fn unit_negate(cx: Context, s: State, at: ir.Span, t: Ty, value: Int) -> Out {
   if unit_kind(cx, t) == "quantity" {
+    let scalar = quantity_scalar(cx, t)
     let (s, x) = magnitude(cx, s, at, t, value)?
-    let (s, x) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.neg", [x]))?
+    let (s, x) = emit(cx, s, at, scalar, Op.Intrinsic("f64.neg", [x]))?
     return with_unit(cx, s, at, t, x)
   }
   let complex = units.complex(types.Ty.TyF64)
@@ -557,6 +576,7 @@ fn quantity_method(cx: Context, s: State, at: ir.Span, t: Ty, name: String, sour
   if name == "to_string" {
     return Ok(Some(emit(cx, s, at, t, Op.Intrinsic("value.text", vs))?))
   }
+  let scalar = quantity_scalar(cx, source)
   let (s, x) = magnitude(cx, s, at, source, vs[0])?
   if name == "value" {
     return Ok(Some((s, x)))
@@ -567,19 +587,43 @@ fn quantity_method(cx: Context, s: State, at: ir.Span, t: Ty, name: String, sour
   if name.starts_with("in_") {
     if let Some((factor, _)) = units.prefix(name.substring(3, name.len()).unwrap()) {
       let (s, k) = cfg.emit(s, at, Ty.F64, Op.Literal(Literal.F64(ir.unsigned(factor.to_bits().to_string()).unwrap())))
+      if scalar == Ty.F32 {
+        let (s, wx) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [x]))?
+        let (s, wide) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.div", [wx, k]))?
+        return Ok(Some(emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide]))?))
+      }
       return Ok(Some(emit(cx, s, at, t, Op.Intrinsic("f64.div", [x, k]))?))
     }
   }
   if (name == "min" || name == "max") && vs.len() == 2 {
-    let (s, y) = emit(cx, s, at, Ty.F64, Op.Field(vs[1], 0))?
+    let (s, y) = magnitude(cx, s, at, source, vs[1])?
+    if scalar == Ty.F32 {
+      let (s, wx) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [x]))?
+      let (s, wy) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [y]))?
+      let (s, wide) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64." + name, [wx, wy]))?
+      let (s, value) = emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide]))?
+      return Ok(Some(with_unit(cx, s, at, t, value)?))
+    }
     let (s, value) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64." + name, [x, y]))?
     return Ok(Some(with_unit(cx, s, at, t, value)?))
   }
   if name == "abs" || name == "sqrt" {
+    if scalar == Ty.F32 {
+      let (s, wx) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [x]))?
+      let (s, wide) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64." + name, [wx]))?
+      let (s, value) = emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide]))?
+      return Ok(Some(with_unit(cx, s, at, t, value)?))
+    }
     let (s, value) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64." + name, [x]))?
     return Ok(Some(with_unit(cx, s, at, t, value)?))
   }
   if (name == "pow" || name == "powi") && vs.len() == 2 {
+    if scalar == Ty.F32 {
+      let (s, wx) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [x]))?
+      let (s, wide) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.powi", [wx, vs[1]]))?
+      let (s, value) = emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide]))?
+      return Ok(Some(with_unit(cx, s, at, t, value)?))
+    }
     let (s, value) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.powi", [x, vs[1]]))?
     return Ok(Some(with_unit(cx, s, at, t, value)?))
   }
@@ -595,20 +639,35 @@ fn converted(cx: Context, initial: State, id: Int, c: Array[Int], format: Bool) 
   if s.current < 0 {
     return Ok((s, -1))
   }
-  let (s, x) = emit(cx, s, at, Ty.F64, Op.Field(q, 0))?
+  let is_f32 = units.scalar(inferred(cx, c[0])?) == types.Ty.TyNarrow("F32")
+  let (s, x) = if is_f32 {
+    let (s, raw) = emit(cx, s, at, Ty.F32, Op.Field(q, 0))?
+    emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [raw]))?
+  } else {
+    emit(cx, s, at, Ty.F64, Op.Field(q, 0))?
+  }
   let (s, scale) = literal(s, at, constant(cx.arena[c[1]].children[0])?)?
   let (s, offset) = literal(s, at, constant(c[2])?)?
   let (s, shifted) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.sub", [x, offset]))?
   let (s, value) = emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.div", [shifted, scale]))?
   if !format {
+    if is_f32 {
+      return emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [value]))
+    }
     return Ok((s, value))
+  }
+  let (s, formatted_val) = if is_f32 {
+    let (s, rounded) = emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [value]))?
+    emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [rounded]))?
+  } else {
+    (s, value)
   }
   let (s, symbol) = literal(s, at, constant(c[3])?)?
   let (s, digits) = expr(cx, s, c[4])?
   if s.current < 0 {
     return Ok((s, -1))
   }
-  prelude_apply(cx, s, at, "quantity_format", [types.Ty.TyF64, types.Ty.TyString, types.Ty.TyInt], [value, symbol, digits], types.Ty.TyString)
+  prelude_apply(cx, s, at, "quantity_format", [types.Ty.TyF64, types.Ty.TyString, types.Ty.TyInt], [formatted_val, symbol, digits], types.Ty.TyString)
 }
 
 // The evaluator's method `abs` is hypot, which rounds differently from
@@ -765,6 +824,13 @@ fn declared(cx: Context, t: types.Ty, name: String) -> Bool {
   }
 }
 
+fn async_field(cx: Context, t: types.Ty, name: String) -> Bool {
+  match field_type(cx, t, name) {
+    Some(types.Ty.TyFn(_, _, row)) => row.callback,
+    _ => false,
+  }
+}
+
 // The type of a field of a record or of an element of a tuple.
 fn field_type(cx: Context, t: types.Ty, name: String) -> Option[types.Ty] {
   let (q, args) = match t { types.Ty.TyNamed(q, args) => (q, args), _ => return None }
@@ -806,9 +872,12 @@ fn place_type(cx: Context, t: Ty, operand: types.Ty, at: ir.Span) -> Result[type
     Ty.Array(e) => types.Ty.TyArray(place_type(cx, e, match array_shape(cx, operand) { types.Ty.TyArray(x) => x, _ => operand }, at)?),
     Ty.Adt(k, args) => {
       let name = cx.p.table.items[k].item.name
-      if name == "@Complex" { units.complex(types.Ty.TyF64) } else if name.starts_with("@quantity:") {
+      if name == "@Complex" { units.complex(types.Ty.TyF64) } else if name.starts_with("@quantity_f32:") {
+        let dim = name[14..<name.len()]
+        units.quantity_of(types.Ty.TyNarrow("F32"), units.from_display_dim(dim)).map_err(fn(msg) { hir.reject(at, msg) })?
+      } else if name.starts_with("@quantity:") {
         let dim = name[10..<name.len()]
-        units.quantity(if dim == "" { "One" } else { dim })
+        units.quantity(units.from_display_dim(dim)).map_err(fn(msg) { hir.reject(at, msg) })?
       } else {
         let mut found = types.Ty.TyNever
         for (q, i) in cx.p.table.ids.entries() {
@@ -1090,8 +1159,19 @@ fn check_clauses(cx: Context, initial: State, k: Clauses) -> Result[State, Probl
   Ok(State { current: again + 1, locals: s.locals, ..end })
 }
 
+// The variant of `ty` for which `errdefer` runs.
+fn failure(cx: Context, ty: Ty) -> Option[Int] {
+  match ty {
+    Ty.Adt(index, _) => match cx.p.table.items[index].shape {
+      ir.Shape.Enum(vs) => resolve.failure(vs.iter().map(fn(v: ir.Variant) { v.item.name }).collect()),
+      _ => None,
+    },
+    _ => None,
+  }
+}
+
 fn normal_exit(cx: Context, initial: State, depth: Int, at: ir.Span, scope: ir.Span, value: Int, ty: Ty) -> Result[State, Problem] {
-  let tag = variant(cx, ty, "Err")
+  let tag = failure(cx, ty)
   if tag.is_none() || !initial.cleanups[depth..<initial.cleanups.len()].iter().any(fn(c: (Int, Bool, Int)) { c.1 }) {
     return unwind(cx, initial, depth, false, scope)
   }
@@ -1831,7 +1911,7 @@ fn suspends_in(cx: Context, s: State, root: Int) -> Bool {
   for n in async_sm.nodes(cx.arena, root) {
     if let Syntax.Expr(ExprKind.Unary(op)) = cx.arena[n].kind {
       let child = cx.arena[n].children[0]
-      if op == "await" && (async_sm.SUSPENDING.contains(task_name(cx, child)) || framed(cx, s, child, site(cx, child))) {
+      if op == "await" && (async_sm.SUSPENDING.contains(task_name(cx, child)) || framed(cx, s, child, site(cx, child)) || dynamic_frame(cx, child)) {
         return true
       }
     }
@@ -2375,13 +2455,15 @@ fn callback(cx: Context, initial: State, id: Int) -> Result[(State, Callback), P
     return Ok((initial, Callback { id, whole, held, ..base }))
   }
   if let Syntax.Expr(ExprKind.Var(n)) = cx.arena[id].kind {
-    let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
-    if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
-      let f = cx.p.functions[i]
-      let plain = target == Some(resolve.packed(f.decl)) && i < cx.p.roots && f.generics.is_empty() && f.row.tail.is_none()
-      if plain && !f.asynchronous && !f.function.extern_c && !hir.is_ghost(f.function) && !coerced(cx, id) {
-        let (jobs, job) = mono.request(initial.jobs, i, f, f.params, f.result, [], at)?
-        return Ok((State { jobs, ..initial }, Callback { job, row: mono.row(cx.p, f, jobs.items[job], at)?, ..base }))
+    if n.text != "self" {
+      let target = cx.p.defs.get(hir.key(hir.span(cx.file, n.span)))
+      if let Some(i) = cx.p.by_decl.get(target.unwrap_or(-1)) {
+        let f = cx.p.functions[i]
+        let plain = target == Some(resolve.packed(f.decl)) && i < cx.p.roots && f.generics.is_empty() && f.row.tail.is_none()
+        if plain && !f.asynchronous && !f.function.extern_c && !hir.is_ghost(f.function) && !coerced(cx, id) {
+          let (jobs, job) = mono.request(initial.jobs, i, f, f.params, f.result, [], at)?
+          return Ok((State { jobs, ..initial }, Callback { job, row: mono.row(cx.p, f, jobs.items[job], at)?, ..base }))
+        }
       }
     }
   }
@@ -4081,13 +4163,169 @@ fn bound_arguments(cx: Context, receiver: Int, member: String) -> Option[Array[t
   None
 }
 
-// The type that `Owner.member(...)` or `T.member(...)` names, when `member` is
-// a trait function without a receiver.
-fn static_owner(cx: Context, s: State, id: Int, owner: Int, member: ast.Name) -> Option[types.Ty] {
-  // `Box[Int].make()` of a specialized impl.
+// The trait and optional instantiated trait arguments that declare an
+// associated function `name` called on a type parameter (`T.label(...)`) or
+// `Self` (`Self.label(...)`). Rejects ambiguous multiple bounds.
+fn static_bound(cx: Context, owner: Int, name: String, at: ir.Span) -> Result[(String, Option[Array[types.Ty]]), Problem] {
+  let param = match cx.arena[owner].kind {
+    Syntax.Expr(ExprKind.Var(n)) => n.text,
+    _ => return Ok(("", None)),
+  }
+  if !cx.names.contains(param) && param != "Self" {
+    return Ok(("", None))
+  }
+  let f = cx.p.functions[cx.source]
+  let mut matched: Array[(String, Option[Array[types.Ty]])] = []
+  let mut keys: Set[String] = Set.new()
+  for b in infer.bounds_of(f.function.signature) {
+    if b.param.text != param { continue }
+    let q = resolve.canonical(cx.p.g, f.home, resolve.head(b.bound))
+    let tr = match cx.p.table.traits.get(q) { Some(i) => i, None => continue }
+    for slot in cx.p.slots[tr] {
+      if slot.method.name.text != name || !slot.method.params.is_empty() && slot.method.params[0].name.text == "self" { continue }
+      let declaring = slot.name
+      let mut bound_args: Option[Array[types.Ty]] = None
+      if declaring == q {
+        let mut out: Array[types.Ty] = []
+        for a in resolve.arguments(b.bound) {
+          if let Ok(lowered) = resolve.lower(cx.p.g, f.home, f.generics, a) {
+            out = out.push(mono.instantiate(cx.p, lowered, cx.names, cx.args))
+          }
+        }
+        if !out.is_empty() { bound_args = Some(out) }
+      }
+      let mut key = declaring
+      if let Some(ts) = bound_args {
+        key += "[" + ts.iter().map(fn(t: types.Ty) { types.key(t) }).collect().join(",") + "]"
+      }
+      if !keys.contains(key) {
+        keys = keys.insert(key)
+        matched = matched.push((declaring, bound_args))
+      }
+    }
+  }
+  if param == "Self" && cx.source >= cx.p.roots {
+    let m = cx.p.methods[cx.source - cx.p.roots]
+    if m.interface != "" {
+      if let Some(tr) = cx.p.table.traits.get(m.interface) {
+        for slot in cx.p.slots[tr] {
+          if slot.method.name.text != name || !slot.method.params.is_empty() && slot.method.params[0].name.text == "self" { continue }
+          let declaring = slot.name
+          if !keys.contains(declaring) {
+            keys = keys.insert(declaring)
+            matched = matched.push((declaring, None))
+          }
+        }
+      }
+    }
+  }
+  if matched.len() > 1 {
+    return Err(hir.reject(at, "ambiguous associated function " + name))
+  }
+  if matched.len() == 1 { Ok(matched[0]) } else { Ok(("", None)) }
+}
+
+// Strict unification of a declared signature type against an actual call type
+// for concrete static associated calls (`Box.pair(...)`, `Box.retag(...)`).
+fn unify_static(written: types.Ty, actual: types.Ty, env: Map[String, types.Ty]) -> Option[Map[String, types.Ty]] {
+  match written {
+    types.Ty.TyParam(n) => match env.get(n) {
+      Some(prev) => if prev == actual { Some(env) } else { None },
+      None => Some(env.insert(n, actual)),
+    },
+    types.Ty.TyProj(_, _) | types.Ty.TyOther(_) => Some(env),
+    _ => {
+      let ps = types.parts(written)
+      let xs = types.parts(actual)
+      if ps.is_empty() && xs.is_empty() {
+        return if written == actual { Some(env) } else { None }
+      }
+      if ps.len() != xs.len() || types.head(written) != types.head(actual) {
+        return None
+      }
+      let mut out = env
+      for i in 0..<ps.len() {
+        out = unify_static(ps[i], xs[i], out)?
+      }
+      Some(out)
+    },
+  }
+}
+
+// Resolve a concrete static associated call (`Owner.member(...)`) by unifying
+// each candidate's declared parameter and return types against the actual call
+// arguments and expected return type.
+fn dispatch_static_concrete(cx: Context, s: State, owner_name: String, name: ast.Name, pick: Pick, vs: Array[Int], result: types.Ty, t: Ty, at: ir.Span) -> Out {
+  let mut found: Array[(hir.Method, Array[types.Ty])] = []
+  let mut saw_open = false
+  for m in cx.p.methods {
+    if m.member != name.text || m.owner != owner_name { continue }
+    let f = cx.p.functions[m.source]
+    if f.params.len() != pick.given.len() { continue }
+    let mut env: Map[String, types.Ty] = Map.new()
+    let mut ok = true
+    for i in 0..<f.params.len() {
+      match unify_static(f.params[i], pick.given[i], env) {
+        Some(next) => { env = next },
+        None => {
+          ok = false
+          break
+        },
+      }
+    }
+    if !ok { continue }
+    match unify_static(f.result, result, env) {
+      Some(next) => { env = next },
+      None => continue,
+    }
+    let names = mono.parameters(f)
+    let mut values: Array[types.Ty] = []
+    let mut open = false
+    for p in names {
+      match env.get(p) {
+        Some(v) => { values = values.push(v) },
+        None => {
+          open = true
+          break
+        },
+      }
+    }
+    if open {
+      saw_open = true
+      continue
+    }
+    let mut consistent = true
+    for i in 0..<f.params.len() {
+      if types.show(f.params[i]).contains(".") && mono.instantiate(cx.p, f.params[i], names, values) != pick.given[i] {
+        consistent = false
+        break
+      }
+    }
+    if !consistent { continue }
+    if types.show(f.result).contains(".") && mono.instantiate(cx.p, f.result, names, values) != result { continue }
+    if mono.oversized(values) {
+      return Err(hir.reject(at, "type limit"))
+    }
+    found = found.push((m, values))
+  }
+  if found.is_empty() {
+    return Err(hir.reject(at, if saw_open { "open instance" } else { "method " + name.text }))
+  }
+  let (chosen, values) = choose_method(cx, found, pick, name.text, at)?
+  let (next, index) = instance(s, chosen.source, values, at)?
+  let job = next.jobs.items[index]
+  let row = mono.row(cx.p, cx.p.functions[job.source], job, at)?
+  emit(cx, next, at, t, Op.Call(ir.Callee.Direct(index), vs, row))
+}
+
+// Whether `Owner.member(...)` or `T.member(...)` is a static trait associated
+// function call: either `Some(ty)` for a known concrete receiver (`T` or `Self`)
+// or `None` paired with `owner_name` for a concrete type name whose impl type
+// arguments are inferred from the method signature.
+fn static_target(cx: Context, s: State, owner: Int, member: ast.Name) -> Option[(Option[types.Ty], String)] {
   if let Some(chosen) = selection(cx, member) {
     if chosen.id.is_some_and(fn(it: resolve.ImplId) { static_member(cx.p, it, member.text) }) {
-      return Some(mono.instantiate(cx.p, chosen.receiver, cx.names, cx.args))
+      return Some((Some(mono.instantiate(cx.p, chosen.receiver, cx.names, cx.args)), ""))
     }
   }
   let n = match cx.arena[owner].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return None }
@@ -4096,13 +4334,13 @@ fn static_owner(cx: Context, s: State, id: Int, owner: Int, member: ast.Name) ->
   }
   for i in 0..<cx.names.len() {
     if cx.names[i] == n.text {
-      return Some(cx.args[i])
+      return Some((Some(cx.args[i]), ""))
     }
   }
   if n.text == "Self" {
     for m in cx.p.methods {
       if m.source == cx.source {
-        return Some(if m.owner == "" { cx.args[0] } else if m.id.is_some() { mono.instantiate(cx.p, m.receiver, cx.names, cx.args) } else { types.Ty.TyNamed(m.owner, cx.args) })
+        return Some((Some(if m.owner == "" { cx.args[0] } else if m.id.is_some() { mono.instantiate(cx.p, m.receiver, cx.names, cx.args) } else { types.Ty.TyNamed(m.owner, cx.args) }), ""))
       }
     }
     return None
@@ -4112,16 +4350,14 @@ fn static_owner(cx: Context, s: State, id: Int, owner: Int, member: ast.Name) ->
     None => {
       // `Int.zero()` of a trait that a built-in type implements.
       let t = types.named(n.text, [])
-      return if cx.p.methods.iter().any(fn(m: hir.Method) { m.member == member.text && m.owner == types.constructor(t) }) { Some(t) } else { None }
+      let owner_name = types.constructor(t)
+      return if cx.p.methods.iter().any(fn(m: hir.Method) { m.member == member.text && m.owner == owner_name }) { Some((None, owner_name)) } else { None }
     },
   }
   if cx.p.table.traits.contains_key(q) {
     return None
   }
-  match inferred(cx, id) {
-    Ok(types.Ty.TyNamed(r, args)) if r == q => Some(types.Ty.TyNamed(q, args)),
-    _ => Some(types.Ty.TyNamed(q, [])),
-  }
+  Some((None, q))
 }
 
 // Whether the impl defines `member` as a function without a receiver.
@@ -4171,22 +4407,39 @@ fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name,
   Ok(Some(emit(cx, State { jobs, ..s }, at, t, Op.Call(ir.Callee.Direct(index), vs, row))?))
 }
 
+fn selected_slot(cx: Context, tr: Int, name: String, owner: String, pick: Pick) -> Option[Int] {
+  // An object can have two instances of one supertrait (ADR 0395).
+  let instance = match pick.chosen {
+    Some(found) if !found.arguments.is_empty() => Some((found.interface, found.arguments.iter().map(fn(a: types.Ty) { mono.instantiate(cx.p, a, cx.names, cx.args) }).collect())),
+    _ => None,
+  }
+  for (j, slot) in cx.p.slots[tr].iter().enumerate() {
+    if slot.method.name.text != name || owner != "" && slot.name != owner { continue }
+    if instance.is_some_and(fn(want: (String, Array[types.Ty])) { want != (slot.name, slot.arguments) }) { continue }
+    return Some(j)
+  }
+  None
+}
+
 fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: String, pick: Pick, vs: Array[Int], t: Ty, at: ir.Span) -> Out {
   if let Ty.Dyn(tr, _) = mono.close(cx.p, receiver, at)? {
-    // An object can have two instances of one supertrait (ADR 0395).
-    let instance = match pick.chosen {
-      Some(found) if !found.arguments.is_empty() => Some((found.interface, found.arguments.iter().map(fn(a: types.Ty) { mono.instantiate(cx.p, a, cx.names, cx.args) }).collect())),
-      _ => None,
-    }
-    for (j, slot) in cx.p.slots[tr].iter().enumerate() {
-      if slot.method.name.text != name || owner != "" && slot.name != owner { continue }
-      if instance.is_some_and(fn(want: (String, Array[types.Ty])) { want != (slot.name, slot.arguments) }) { continue }
+    if let Some(j) = selected_slot(cx, tr, name, owner, pick) {
+      let slot = cx.p.slots[tr][j]
       // Core borrows nothing across a dynamic call (ADR 0268).
       if slot.method.params.iter().any(fn(a: ast.Param) { a.borrowed }) {
         return Err(hir.reject(at, "dynamic method with a local parameter"))
       }
       let (next, first) = declarations(cx, s, tr, at)?
-      return emit(cx, next, at, t, Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], shapes.row(cx.p.table, shapes.slot_row(cx.p.g, slot, types.Ty.TyUnit)?, at)?))
+      let row = shapes.row(cx.p.table, shapes.slot_row(cx.p.g, slot, types.Ty.TyUnit)?, at)?
+      let call = Op.Call(ir.Callee.Dyn(vs[0], first + j), vs[1..<vs.len()], row)
+      if let Some(k) = async_sm.slot_index(cx.plan.dynamic, slot) {
+        let co = match cx.co { Some(co) if co.gen.is_none() => co, _ => return Err(coro_reject(at, "await outside a coroutine")) }
+        let frame = slot_frame(cx.p, k)
+        let (s, start) = emit(cx, next, at, frame, call)?
+        let (jobs, callee) = helper_job(s.jobs, SLOT_POLL, first + j, at)?
+        return await_frame(cx, co, State { jobs, ..s }, at, Task { callee, row, frame, start, ty: t })
+      }
+      return emit(cx, next, at, t, call)
     }
     return Err(hir.reject(at, "dynamic method"))
   }
@@ -4226,12 +4479,23 @@ fn coerce(cx: Context, s: State, id: Int, v: Int, ty: Ty) -> Out {
     for (_, index) in cx.p.table.traits.entries() {
       if index != tr { continue }
       let (start, _) = declarations(cx, s, tr, at)?
+      // A built-in Display has no source impl. Specialize its slot for the
+      // original record so MakeDyn retains the same concrete receiver.
+      if cx.p.table.traits.get(shapes.QUANTITY_DISPLAY) == Some(tr) && units.dim(receiver) != "" {
+        let source = cx.p.by_name.get("<prelude>.quantity_display").ok_or(hir.reject(at, "prelude quantity display"))?
+        let (next, i) = instance(start, source, [receiver], at)?
+        return emit(cx, next, at, ty, Op.MakeDyn(v, [i]))
+      }
       let mut next = start
       let mut methods: Array[Int] = []
       for slot in cx.p.slots[tr] {
         let (state, i) = implementation(cx, next, receiver, slot, at)?
-        next = state
-        methods = methods.push(i)
+        let (jobs, target) = match async_sm.slot_index(cx.plan.dynamic, slot) {
+          Some(k) => helper_job(state.jobs, SLOT_START - k, i, at)?,
+          None => (state.jobs, i),
+        }
+        next = State { jobs, ..state }
+        methods = methods.push(target)
       }
       return emit(cx, next, at, ty, Op.MakeDyn(v, methods))
     }
@@ -4272,8 +4536,8 @@ fn project(cx: Context, s: State, id: Int, v: Int, from: Int, tr: Int) -> Out {
 }
 
 // The method of `project` that calls a slot of the object it holds.
-fn forwarder(p: hir.Package, jobs: mono.Queue, tr: Int, slot: Int) -> Result[(ir.Function, mono.Queue), Problem] {
-  let like = declaration(p, tr, slot)?
+fn forwarder(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, tr: Int, slot: Int) -> Result[(ir.Function, mono.Queue), Problem] {
+  let like = declaration(p, plan, tr, slot)?
   let at = like.signature.item.span
   // Core borrows nothing across a dynamic call (ADR 0268).
   if like.signature.params.iter().any(fn(a: ir.Param) { a.is_local }) {
@@ -4298,7 +4562,7 @@ fn forwarder(p: hir.Package, jobs: mono.Queue, tr: Int, slot: Int) -> Result[(ir
   Ok((ir.Function { signature: ir.Signature { params, ..like.signature }, declaration: None, blocks: end.blocks, ..like }, end.jobs))
 }
 
-fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Problem] {
+fn declaration(p: hir.Package, plan: async_sm.Plan, tr: Int, slot: Int) -> Result[ir.Function, Problem] {
   let owner = p.slots[tr][slot]
   let proto = owner.method
   let home = owner.home
@@ -4306,7 +4570,7 @@ fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Proble
   let at = hir.span(file, proto.name.span)
   let item = ir.Named { name: proto.name.text, span: at }
   let row = shapes.slot_row(p.g, owner, types.Ty.TyUnit)?
-  if !p.table.language.effect_rows && !row.labels.is_empty() || row.tail != None || proto.asynchronous {
+  if !p.table.language.effect_rows && !row.labels.is_empty() || row.tail != None || proto.asynchronous && !p.table.language.coroutines {
     return Err(hir.reject(at, "method effects"))
   }
   let mut params: Array[ir.Param] = []
@@ -4316,8 +4580,9 @@ fn declaration(p: hir.Package, tr: Int, slot: Int) -> Result[ir.Function, Proble
     params = params.push(ir.Param { item: param, ty, is_local: a.borrowed })
   }
   let result = match proto.result { Some(r) => mono.close(p, shapes.slot_type(p.g, owner, types.Ty.TyUnit, r)?, at)?, None => Ty.Unit }
+  let result = match async_sm.slot_index(plan.dynamic, owner) { Some(k) => slot_frame(p, k), None => result }
   let signature = ir.Signature { module_id: p.method_module, item, params, result, row: shapes.row(p.table, row, at)? }
-  Ok(ir.Function { kind: ir.FunctionKind.Plain, captures: [], signature, blocks: [], declaration: Some((tr, slot)), instance: None })
+  Ok(ir.Function { constructor: false, kind: ir.FunctionKind.Plain, captures: [], signature, blocks: [], declaration: Some((tr, slot)), instance: None })
 }
 
 // Resolve builtins only in the compiler-supplied module. User declarations
@@ -4522,8 +4787,7 @@ fn value_order(cx: Context, s: State, at: ir.Span, t: types.Ty, vs: Array[Int]) 
       let (next, index) = method(cx, s, t, "cmp", "Ord", any_method(), at)?
       emit(cx, next, at, Ty.Int, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
     },
-    // The nodes of a derived `cmp` share one span and thus one type, so
-    // compare the fields here instead of lowering that body.
+    // Collection operations retain the structural prelude fast path.
     _ => prelude_apply(cx, s, at, "derived_order", [t, t], vs, types.Ty.TyInt),
   }
 }
@@ -5075,6 +5339,13 @@ pub fn closing_rev[T](it: WgIter[T]) -> WgIter[T] {
   }
   """
 
+// A single Display slot for boxed SI values. The implementation uses the
+// target's usual renderer after dynamic dispatch, including on WasmGC.
+pub const QUANTITY_PRELUDE: String = r"""
+  pub trait WgQuantityDisplay { fn to_string(self: Self) -> String }
+  pub fn quantity_display[T](x: T) -> String { intrinsic_value_text(x) }
+  """
+
 // ADR 0364. An EnumSet is the ordered tree of a Set. Variants compare in
 // declaration order. Linked only after a library needs it, so the output of
 // every other program stays the same.
@@ -5198,15 +5469,23 @@ fn wasm_text(cx: Context, s: State, at: ir.Span, value: Int, source: types.Ty) -
           return wasm_fields(cx, s, at, value, fields, "(", ")")
         },
         types.Ty.TyNamed("Quantity", _) => {
-          let (s, x) = cfg.emit(s, at, Ty.F64, Op.Field(value, 0))
-          let unit = units.dim(source)
+          let unit = units.display_dim(units.dim_of(source).unwrap())
           let (s, u) = cfg.emit(s, at, Ty.String, Op.Text(if unit == "One" { "" } else { " " + unit }))
+          if units.scalar(source) == types.Ty.TyNarrow("F32") {
+            let (s, x) = cfg.emit(s, at, Ty.F32, Op.Field(value, 0))
+            return prelude_apply(cx, s, at, "quantity_f32_text", [types.Ty.TyNarrow("F32"), types.Ty.TyString], [x, u], types.Ty.TyString)
+          }
+          let (s, x) = cfg.emit(s, at, Ty.F64, Op.Field(value, 0))
           return prelude_apply(cx, s, at, "quantity_text", [types.Ty.TyF64, types.Ty.TyString], [x, u], types.Ty.TyString)
         },
         types.Ty.TyNamed("Complex", args) => {
           let (s, z) = plain_complex(cx, s, at, mono.close(cx.p, source, at)?, value)?
           let real = types.Ty.TyF64
-          return wasm_fields(cx, s, at, z, [(0, "", real), (1, "", real)], "Complex(", ") " + units.dim(args[0]))
+          let close = match units.dim_of(args[0]) {
+            Some(d) => ") " + units.display_dim(d),
+            None => ")",
+          }
+          return wasm_fields(cx, s, at, z, [(0, "", real), (1, "", real)], "Complex(", close)
         },
         // One instance of this function for every type ends the recursion of
         // a type that holds itself.
@@ -5744,6 +6023,11 @@ fn default_value(cx: Context, s: State, at: ir.Span, result: types.Ty) -> Result
 // The text of a value whose own type implements Display, or renders itself.
 // Only the outermost value uses its `to_string` (ADR 0104).
 fn displayed(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Result[Option[(State, Int)], Problem] {
+  if let types.Ty.TyDyn(r) = t {
+    if r.name == "Display" && !cx.p.table.traits.contains_key(r.name) {
+      return Ok(Some(dispatch_in(cx, s, t, "to_string", shapes.QUANTITY_DISPLAY, any_method(), [value], Ty.String, at)?))
+    }
+  }
   if t == types.Ty.TyNamed("std.octets.Bytes", []) {
     return Ok(Some(dispatch(cx, s, t, "render", [value], Ty.String, at)?))
   }
@@ -5935,6 +6219,25 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   let result = inferred(cx, id)?
   let ty = mono.close(cx.p, result, at)?
   if cx.p.table.language.codecs || cx.p.table.fixed {
+    if ["Json.encode", "Json.encode_declared", "Json.encode_pretty", "Json.decode", "Json.decode_lenient", "Toml.encode", "Toml.decode", "Yaml.encode", "Yaml.decode"].contains(n.text) {
+      let data = if n.text.contains(".decode") { types.parts(result)[0] } else { inferred(cx, async_sm.values(cx.arena, id)[0])? }
+      let path = cx.p.g.modules[cx.p.functions[cx.source].home].path
+      if let Some(requests) = s.jobs.codecs {
+        // This pass discards the entire body. Only the queue escapes it.
+        let jobs = mono.discovering(s.jobs, requests.push((path, n.text, data)))
+        return emit(cx, State { jobs, ..s }, at, ty, Op.Intrinsic(n.text, vs))
+      }
+      if let Some(i) = cx.p.by_name.get(codec.entry_key(path, n.text, data)) {
+        let f = cx.p.functions[i]
+        let (jobs, index) = mono.request(s.jobs, i, f, f.params, result, [], at)?
+        return emit(cx, State { jobs, ..s }, at, ty, Op.Call(ir.Callee.Direct(index), vs, ir.pure()))
+      }
+    }
+    // During discovery the generated host wrappers and providers do not
+    // exist yet. Arguments have already been visited. Discard this body.
+    if s.jobs.codecs.is_some() && native_formats.generated_call(n.text) {
+      return emit(cx, s, at, ty, Op.Intrinsic(n.text, vs))
+    }
     let hook = match n.text {
       "Csv.records" => "std.csv.native_records",
       "Csv.record_at" => "std.csv.native_record_at",
@@ -6236,7 +6539,7 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
       return out
     }
   }
-  if target.is_none() && (n.text == "format" || n.text == "@interpolate") && !vs.is_empty() {
+  if target.is_none() && (n.text == "format" || n.text == "#format" || n.text == "@interpolate") && !vs.is_empty() {
     return formatted(cx, s, id, vs)
   }
   if target.is_none() && (n.text == "Console.capture" || n.text == "Console.handle") {
@@ -7138,6 +7441,73 @@ fn owned_field(cx: Context, initial: State, base: Int, name: String, t: Ty, at: 
   Ok((owners.discard(cx.p, s, ty, v, "", at)?, part))
 }
 
+fn proto_local_flags(params: Array[ast.Param]) -> Array[Bool] {
+  let mut flags: Array[Bool] = []
+  for p in params {
+    if p.name.text.starts_with("@") { continue }
+    flags = flags.push(p.borrowed && !p.mutable)
+  }
+  flags
+}
+
+fn direct_local_params_by_decl(cx: Context, n: ast.Name) -> Array[Bool] {
+  let target = match cx.p.defs.get(hir.key(hir.span(cx.file, n.span))) {
+    Some(k) => k,
+    None => return [],
+  }
+  if let Some(i) = cx.p.by_decl.get(target) {
+    let f = cx.p.functions[i]
+    let is_gen = f.function.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" })
+    if f.asynchronous || f.function.extern_c || is_gen {
+      return []
+    }
+    return proto_local_flags(f.function.signature.params)
+  }
+  for md in cx.p.g.modules {
+    for tr in md.program.traits {
+      for m in tr.methods {
+        if hir.key(hir.span(md.file, m.name.span)) == target {
+          return if m.asynchronous { [] } else { proto_local_flags(m.params) }
+        }
+      }
+    }
+  }
+  []
+}
+
+fn direct_local_call_params(cx: Context, k: ExprKind, c: Array[Int], at: ir.Span) -> Array[Bool] {
+  if !owners.any(cx.p) {
+    return []
+  }
+  match k {
+    ExprKind.Call(n) if n.text != "@default" && !n.text.contains("@default$") => direct_local_params_by_decl(cx, n),
+    ExprKind.Method(n) => {
+      if !c.is_empty() && dynamic(cx, c[0], n.text, at).unwrap_or(false) {
+        return []
+      }
+      direct_local_params_by_decl(cx, n)
+    },
+    _ => [],
+  }
+}
+
+// Lower a call argument at a direct synchronous `local` parameter position
+// without consuming a local variable's ownership flag. Only bypass `expr` when
+// the local owns a resource and carries no recorded coercion (so coercions
+// such as `Point -> dyn Display` still run). Returns `(state, value, borrowed_var)`.
+fn lower_local_arg(cx: Context, s: State, child: Int) -> Result[(State, Int, Bool), Problem] {
+  if let Syntax.Expr(ExprKind.Var(vn)) = cx.arena[child].kind {
+    if !cx.p.coercions.contains_key(hir.key(site(cx, child))) {
+      if let Ok(idx) = lookup(cx, s, vn) {
+        if owners.holds(cx.p, s.locals[idx].ty) {
+          return Ok((s, s.locals[idx].value, true))
+        }
+      }
+    }
+  }
+  let (next, v) = expr(cx, s, child)?
+  Ok((next, v, false))
+}
 // The end of a call or another operation: its operands moved into it, and the
 // temporary values that they borrowed from end here.
 fn conclude(cx: Context, initial: State, done: (State, Int), at: ir.Span) -> Out {
@@ -7226,6 +7596,11 @@ fn lift(cx: Context, s: State, id: Int, target: mono.Target) -> Out {
     for i in free(cx, s, id, []) {
       let l = s.locals[i]
       let span = match cx.p.spans.get(l.key) { Some(span) => span, None => return Err(hir.reject(at, "capture")) }
+      // The environment would share the value with its owner, and both would
+      // drop it when the closure passes it on (ADR 0405).
+      if owners.holds(cx.p, l.ty) {
+        return Err(hir.reject(at, "closure that captures a value with a WIT resource; pass the value as an argument"))
+      }
       captures = captures.push((l.key, l.ty, span))
       values = values.push(l.value)
     }
@@ -7278,9 +7653,24 @@ fn lifted(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) -> Result[
   }
   let output = match raw_fn { types.Ty.TyFn(_, r, _) => r, _ => cx.output }
   let child = Context { result, output, posts: [], co: None, row, ..cx }
-  // The wrapper of a function item only passes its arguments on.
+  // A lambda adopts all its parameters. A `<function item>` wrapper passes
+  // non-local parameters on to the callee, but must adopt any argument bound
+  // to an `is_local` callee parameter (since indirect calls move the resource
+  // out of the caller while the callee does not adopt `is_local` parameters).
   if lambda && owners.any(cx.p) {
     for i in 0..<inputs.len() { s = owners.adopt(cx.p, s, i, params[i + 1].item.name, params[i + 1].item.span) }
+  } else if !lambda && owners.any(cx.p) {
+    if let mono.Target.Function(f) = info.target {
+      let job = s.jobs.items[f]
+      if job.source >= 0 && job.lifted.is_none() {
+        let flags = proto_local_flags(cx.p.functions[job.source].function.signature.params)
+        for i in 0..<inputs.len() {
+          if i < flags.len() && flags[i] {
+            s = owners.adopt(cx.p, s, i, params[i + 1].item.name, params[i + 1].item.span)
+          }
+        }
+      }
+    }
   }
   let (next, v) = match info.target {
     mono.Target.Operation(op) => emit(child, s, at, result, Op.Perform(op, args))?,
@@ -7307,20 +7697,23 @@ fn lifted(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) -> Result[
   let name = if lambda { "<closure>" } else { "<function item>" }
   let signature = ir.Signature { module_id: cx.p.ids.get(cx.file).unwrap(), item: ir.Named { name, span: at }, params, result, row }
   let kind = if lambda { ir.FunctionKind.Lambda } else { ir.FunctionKind.FunctionItem }
-  Ok((ir.Function { kind, captures, signature, blocks: end.blocks, declaration: None, instance: None }, end.jobs))
+  Ok((ir.Function { constructor: false, kind, captures, signature, blocks: end.blocks, declaration: None, instance: None }, end.jobs))
 }
 
 // The generated constructor shares its declaration span with several
 // synthetic expressions. Recover their types from the result signature.
-// Every way to build a record with an invariant checks it.
+// Every way to build a record with an invariant checks it, failing closed if
+// the constructor cannot be resolved (ADR 0401).
 fn construct(cx: Context, s: State, at: ir.Span, owner: types.Ty, t: Ty, fields: Array[(Int, Int)]) -> Out {
-  if let (types.Ty.TyNamed(q, args), true) = (owner, guarded(cx, owner)) {
-    if let Some(i) = cx.p.by_name.get(q + "@try_from") {
-      if let Ty.Adt(item, _) = t {
+  if guarded(cx, owner) {
+    if let (types.Ty.TyNamed(q, args), Ty.Adt(item, _)) = (owner, t) {
+      if let Some(i) = cx.p.by_name.get(q + "@try_from") {
         let (jobs, index) = mono.request_call(s.jobs, i, cx.p.functions[i], cx.p.functions[i].params, args, at)?
         return validate(cx, State { jobs, ..s }, at, t, fields, index, cx.p.table.items[item].item.name)
       }
+      return Err(hir.reject(at, "missing invariant constructor for " + q))
     }
+    return Err(hir.reject(at, "missing invariant constructor"))
   }
   emit(cx, s, at, t, Op.Record(fields))
 }
@@ -7434,7 +7827,71 @@ fn frame_ty(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, owner: Int) -
   for i in 0..<owner {
     if owns_frame(plan, jobs.items[i]) { rank += 1 }
   }
-  Ty.Adt(p.table.items.len() + rank, [])
+  Ty.Adt(p.table.items.len() + plan.dynamic.len() + rank, [])
+}
+
+// ADR 0411. A suspended slot has one closed sum, shared by inherited
+// copies. Each start adapter injects its own concrete frame. Adapter order
+// is append-only, so later discoveries never renumber an earlier tag.
+const SLOT_POLL: Int = -8
+const SLOT_START: Int = -9
+
+fn slot_frame(p: hir.Package, k: Int) -> Ty { Ty.Adt(p.table.items.len() + k, []) }
+
+fn slot_owners(plan: async_sm.Plan, jobs: mono.Queue, k: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for job in jobs.items {
+    if let Some(info) = job.lifted {
+      if info.id == SLOT_START - k && owns_frame(plan, jobs.items[owner_of(info)]) {
+        out = out.push(owner_of(info))
+      }
+    }
+  }
+  out
+}
+
+fn slot_machine(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, functions: Array[ir.Function], slot: shapes.Slot, k: Int) -> Result[(ir.Adt, ir.Function), Problem] {
+  let at = hir.span(p.g.modules[slot.home].file, slot.method.name.span)
+  let item = ir.Named { name: "$slot" + k.to_string(), span: at }
+  let result = match slot.method.result { Some(r) => mono.close(p, shapes.slot_type(p.g, slot, types.Ty.TyUnit, r)?, at)?, None => Ty.Unit }
+  let row = shapes.row(p.table, shapes.slot_row(p.g, slot, types.Ty.TyUnit)?, at)?
+  let frame = slot_frame(p, k)
+  let params = poll_params(at, None, frame)
+  let signature = ir.Signature { module_id: p.method_module, item, params, result: frame, row }
+  let mut variants = [
+    ir.Variant { item: ir.Named { name: "Done", span: at }, fields: [ir.Field { item, ty: result }] },
+    ir.Variant { item: ir.Named { name: "Gone", span: at }, fields: [] },
+  ]
+  let mut s = cfg.block(fresh_state(jobs, false), at, param_defs(params))
+  // An immediate implementation already returned Done from its adapter.
+  s = cfg.finish(State { current: 1, ..cfg.block(s, at, []) }, at, Exit.Return(0))
+  let mut cases: Array[ir.SwitchCase] = []
+  for owner in slot_owners(plan, jobs, k) {
+    let child = frame_ty(p, plan, jobs, owner)
+    let tag = variants.len()
+    variants = variants.push(ir.Variant { item: ir.Named { name: "Child" + tag.to_string(), span: at }, fields: [ir.Field { item, ty: child }] })
+    let block = s.blocks.len()
+    cases = cases.push(ir.SwitchCase { variant: tag, edge: cfg.plain(block) })
+    let arg = s.next
+    let x = cfg.block(s, at, [ir.Definition { id: arg, ty: child, span: at }])
+    let (x, polled) = cfg.emit(State { current: block, ..x }, at, child, Op.Call(ir.Callee.Direct(owner), [arg, 1], functions[owner].signature.row))
+    let done = x.blocks.len()
+    let x = cfg.finish(x, at, Exit.Switch(polled, [
+      ir.SwitchCase { variant: async_sm.DONE, edge: cfg.plain(done) },
+      ir.SwitchCase { variant: async_sm.GONE, edge: cfg.plain(done + 1) },
+    ], Some(cfg.plain(done + 2))))
+    let value = x.next
+    let x = cfg.block(x, at, [ir.Definition { id: value, ty: result, span: at }])
+    let (x, v) = cfg.emit(State { current: done, ..x }, at, frame, Op.Variant(async_sm.DONE, [value]))
+    let x = cfg.finish(x, at, Exit.Return(v))
+    let (x, v) = cfg.emit(State { current: done + 1, ..cfg.block(x, at, []) }, at, frame, Op.Variant(async_sm.GONE, []))
+    let x = cfg.finish(x, at, Exit.Return(v))
+    let (x, v) = cfg.emit(State { current: done + 2, ..cfg.block(x, at, []) }, at, frame, Op.Variant(tag, [polled]))
+    s = cfg.finish(x, at, Exit.Return(v))
+  }
+  let end = cfg.finish(State { current: 0, ..s }, at, Exit.Switch(0, cases, Some(cfg.plain(1))))
+  let adt = ir.Adt { affine: false, module_id: p.method_module, item, params: [], shape: ir.Shape.Enum(variants) }
+  Ok((adt, ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks: end.blocks }))
 }
 
 // Native code raises SHK-R012 only with a recorded message.
@@ -7623,7 +8080,7 @@ fn instance_call(cx: Context, s: State, at: ir.Span, n: ast.Name, source: Int, v
 }
 
 // Evaluate the arguments of a call of an async function or method once.
-fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) -> Result[(State, Call), Problem] {
+fn task_arguments(cx: Context, initial: State, id: Int, at: ir.Span) -> Result[(State, Array[Int], Array[types.Ty]), Problem] {
   let mut s = initial
   let mut vs: Array[Int] = []
   let mut ts: Array[types.Ty] = []
@@ -7643,6 +8100,11 @@ fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span
     }
   }
   for i in held { s = owners.consume(s, i, at) }
+  Ok((s, vs, ts))
+}
+
+fn task_call(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) -> Result[(State, Call), Problem] {
+  let (s, vs, ts) = task_arguments(cx, initial, id, at)?
   match cx.arena[id].kind {
     Syntax.Expr(ExprKind.Call(n)) => match callee(cx, n) {
       Some(source) => instance_call(cx, s, at, n, source, vs, ts, output),
@@ -7751,6 +8213,23 @@ fn framed(cx: Context, s: State, id: Int, at: ir.Span) -> Bool {
   }
 }
 
+// Dynamic calls use a thunk when the caller cannot poll a child itself.
+// Keep them out of framed(), which selects the direct task calling convention.
+fn dynamic_frame(cx: Context, id: Int) -> Bool {
+  if cx.plan.dynamic.is_empty() {
+    return false
+  }
+  let n = match cx.arena[id].kind { Syntax.Expr(ExprKind.Method(n)) => n, _ => return false }
+  let args = async_sm.values(cx.arena, id)
+  let receiver = match inferred(cx, args[0]) { Ok(t) => t, Err(_) => return false }
+  if let Ok(Ty.Dyn(tr, _)) = mono.close(cx.p, receiver, site(cx, id)) {
+    if let Some(j) = selected_slot(cx, tr, n.text, bound_trait(cx, args[0], n.text), call_pick(cx, id, n, args)) {
+      return async_sm.slot_index(cx.plan.dynamic, cx.p.slots[tr][j]).is_some()
+    }
+  }
+  false
+}
+
 fn method_index(cx: Context, s: State, id: Int, n: ast.Name, at: ir.Span) -> Option[(State, Int)] {
   let c = async_sm.values(cx.arena, id)
   let receiver = match inferred(cx, c[0]) { Ok(t) => t, Err(_) => return None }
@@ -7771,7 +8250,8 @@ fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Spa
     return wasi_network(cx, initial, id, name, output, at)
   }
   let nested = cx.p.table.language.coroutines && name == "" && framed(cx, initial, id, at)
-  if !nested && !hosted && !async_sm.SUSPENDING.contains(name) {
+  let run_dynamic = !suspendable && dynamic_frame(cx, id)
+  if !nested && !run_dynamic && !hosted && !async_sm.SUSPENDING.contains(name) {
     return await_direct(cx, initial, id, name, output, at)
   }
   let co = match cx.co {
@@ -7807,7 +8287,9 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
       if let Ty.Dyn(tr, _) = mono.close(cx.p, receiver, at)? {
         for slot in cx.p.slots[tr] {
           if slot.method.name.text == n.text && slot.method.asynchronous {
-            return Err(coro_reject(at, "dynamic async method"))
+            let args = async_sm.values(cx.arena, id)
+            let (s, vs, _) = task_arguments(cx, initial, id, at)?
+            return dispatch_in(cx, s, receiver, n.text, bound_trait(cx, args[0], n.text), call_pick(cx, id, n, args), vs, mono.close(cx.p, output, at)?, at)
           }
         }
       }
@@ -7847,6 +8329,9 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
     vs = vs.push(v)
   }
   let ty = mono.close(cx.p, output, at)?
+  if s.jobs.codecs.is_some() && native_formats.generated_call(n.text) {
+    return emit(cx, s, at, ty, Op.Intrinsic(n.text, vs))
+  }
   if let Some(source) = callee(cx, n) {
     if cx.p.table.native.c_calls {
       let op = hir.op_id(cx.p, "$c." + cx.p.functions[source].name).ok_or(hir.reject(at, "extern C"))?
@@ -8934,7 +9419,7 @@ fn generator_call(cx: Context, jobs: mono.Queue, index: Int, signature: ir.Signa
   let (s, packed) = emit(cx, s, at, frame, Op.Variant(async_sm.START, args))?
   let (s, it) = mk_iter(cx, g, s, at, packed)?
   let s = cfg.finish(s, at, Exit.Return(it))
-  Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
+  Ok((ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
 }
 
 // ---- coroutine bodies ------------------------------------------------------
@@ -8971,7 +9456,7 @@ fn entry_function(cx: Context, jobs: mono.Queue, index: Int, info: mono.Lift) ->
   let (s, v) = cfg.emit(s, at, frame, Op.Call(ir.Callee.Direct(target), [1, 2], row))
   let s = cfg.finish(s, at, Exit.Return(v))
   let signature = ir.Signature { module_id: cx.p.ids.get(cx.file).unwrap(), item: ir.Named { name: "<task>", span: at }, params, result: frame, row }
-  Ok((ir.Function { kind: ir.FunctionKind.FunctionItem, captures: [], signature, blocks: s.blocks, declaration: None, instance: None }, s.jobs, None))
+  Ok((ir.Function { constructor: false, kind: ir.FunctionKind.FunctionItem, captures: [], signature, blocks: s.blocks, declaration: None, instance: None }, s.jobs, None))
 }
 
 fn thunk_function(cx0: Context, jobs: mono.Queue, index: Int, info: mono.Lift) -> Lowered {
@@ -9070,7 +9555,7 @@ fn coroutine(cx0: Context, jobs: mono.Queue, index: Int, owner: Int, signature: 
   blocks[0] = ir.Block { terminator: Some(ir.Terminator { span: at, kind: Exit.Switch(fr, cases, None) }), ..blocks[0] }
   let kind = if asynchronous && info.is_none() { ir.FunctionKind.Plain } else { ir.FunctionKind.Lambda }
   let captures = if asynchronous { [] } else { [frame] }
-  let draft = ir.Function { kind, instance, declaration: None, captures, signature, blocks }
+  let draft = ir.Function { constructor: false, kind, instance, declaration: None, captures, signature, blocks }
   let (repaired, counts) = match async_sm.repair(draft, frame, resumes, payloads) {
     Ok(x) => x,
     Err(message) => return Err(coro_reject(at, message)),
@@ -9096,7 +9581,7 @@ fn coroutine(cx0: Context, jobs: mono.Queue, index: Int, owner: Int, signature: 
     }
     variants = variants.push(ir.Variant { item: ir.Named { name: "S" + k.to_string(), span: point.span }, fields })
   }
-  let adt = ir.Adt { module_id: signature.module_id, item: ir.Named { name: name + "$frame", span: at }, params: [], shape: ir.Shape.Enum(variants) }
+  let adt = ir.Adt { module_id: signature.module_id, item: ir.Named { name: name + "$frame", span: at }, params: [], shape: ir.Shape.Enum(variants), affine: false }
   Ok((async_sm.renumber(pruned), end.jobs, Some((owner, adt))))
 }
 
@@ -9134,7 +9619,7 @@ fn driver(cx: Context, jobs: mono.Queue, index: Int, signature: ir.Signature, in
   let (s, _) = perform(cx, s, at, "Task.run", [zero, zero], Ty.Int)?
   let (s, v) = take(cx, s, at, c, zero)?
   let s = cfg.finish(s, at, Exit.Return(v))
-  Ok((ir.Function { kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
+  Ok((ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance, declaration: None, captures: [], signature, blocks: s.blocks }, s.jobs, None))
 }
 
 fn slice_value(cx: Context, s: State, at: ir.Span, t: Ty, vs: Array[Int]) -> Out {
@@ -9284,16 +9769,37 @@ fn generic_function(cx: Context, id: Int) -> Int {
     return -1
   }
   let n = match cx.arena[id].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return -1 }
+  if n.text == "self" {
+    return -1
+  }
   let source = cx.p.by_decl.get(cx.p.defs.get(hir.key(hir.span(cx.file, n.span))).unwrap_or(-1)).unwrap_or(-1)
   if source < 0 || cx.p.functions[source].generics.is_empty() || cx.p.functions[source].asynchronous { -1 } else { source }
 }
 
-fn si_magnitude(cx: Context, initial: State, id: Int, outer: ir.Span) -> Out {
+fn si_magnitude(cx: Context, initial: State, id: Int, outer: ir.Span, is_f32: Bool) -> Out {
   let at = site(cx, id)
   let c = cx.arena[id].children
   if let Syntax.Expr(ExprKind.Binary(op)) = cx.arena[id].kind {
     if at == outer && (op == "*" || op == "+") {
-      let (s, x) = si_magnitude(cx, initial, c[0], outer)?
+      let (s, x) = si_magnitude_wide(cx, initial, c[0], outer, is_f32)?
+      if s.current < 0 {
+        return Ok((s, -1))
+      }
+      let factor = match cx.arena[c[1]].kind { Syntax.Expr(ExprKind.Lit(l)) => l, _ => return Err(hir.reject(at, "unit scale")) }
+      let (s, k) = literal(s, at, factor)?
+      let (s, wide) = binary(cx, s, at, Ty.F64, op, x, k)?
+      return if is_f32 { emit(cx, s, at, Ty.F32, Op.Intrinsic("f64.to_f32", [wide])) } else { Ok((s, wide)) }
+    }
+  }
+  expr(cx, initial, id)
+}
+
+fn si_magnitude_wide(cx: Context, initial: State, id: Int, outer: ir.Span, is_f32: Bool) -> Out {
+  let at = site(cx, id)
+  let c = cx.arena[id].children
+  if let Syntax.Expr(ExprKind.Binary(op)) = cx.arena[id].kind {
+    if at == outer && (op == "*" || op == "+") {
+      let (s, x) = si_magnitude_wide(cx, initial, c[0], outer, is_f32)?
       if s.current < 0 {
         return Ok((s, -1))
       }
@@ -9302,7 +9808,11 @@ fn si_magnitude(cx: Context, initial: State, id: Int, outer: ir.Span) -> Out {
       return binary(cx, s, at, Ty.F64, op, x, k)
     }
   }
-  expr(cx, initial, id)
+  let (s, v) = expr(cx, initial, id)?
+  if s.current < 0 || !is_f32 {
+    return Ok((s, v))
+  }
+  emit(cx, s, at, Ty.F64, Op.Intrinsic("f64.to_f32", [v]))
 }
 
 fn instance_value(cx: Context, s: State, id: Int, source: Int) -> Out {
@@ -9333,7 +9843,7 @@ fn instance_value(cx: Context, s: State, id: Int, source: Int) -> Out {
 // used the written types.
 fn explicit_method(cx: Context, c: Array[Int]) -> Option[(ast.Name, Array[Int])] {
   let f = cx.arena[c[0]]
-  if f.kind != Syntax.Expr(ExprKind.Index) || cx.p.types.contains_key(hir.key(site(cx, c[0]))) {
+  if !(cx.p.table.language.members || cx.p.table.wasm || cx.p.table.language.effect_rows) || f.kind != Syntax.Expr(ExprKind.Index) || cx.p.types.contains_key(hir.key(site(cx, c[0]))) {
     return None
   }
   match cx.arena[f.children[0]].kind {
@@ -9411,8 +9921,10 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     // `Quantity[F64, Kilo[Meter]](x)` is `x * 1000.0` in SI units. The parser
     // gives both the same span, so only the outer type is known by position.
     ExprKind.Construct(text, false) if text.starts_with("Quantity[") => {
-      let (s, value) = si_magnitude(cx, initial, c[0], at)?
-      return if s.current < 0 { Ok((s, -1)) } else { emit(cx, s, at, mono.close(cx.p, inferred(cx, id)?, at)?, Op.Record([(0, value)])) }
+      let q_ty = inferred(cx, id)?
+      let is_f32 = units.scalar(q_ty) == types.Ty.TyNarrow("F32")
+      let (s, value) = si_magnitude(cx, initial, c[0], at, is_f32)?
+      return if s.current < 0 { Ok((s, -1)) } else { emit(cx, s, at, mono.close(cx.p, q_ty, at)?, Op.Record([(0, value)])) }
     },
     ExprKind.Index if generic_function(cx, c[0]) >= 0 => return instance_value(cx, initial, c[0], generic_function(cx, c[0])),
     ExprKind.Var(_) if generic_function(cx, id) >= 0 => return instance_value(cx, initial, id, generic_function(cx, id)),
@@ -9425,9 +9937,9 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
           return lift(cx, initial, id, mono.Target.Operation(op.id.index))
         }
       }
-      // The synthetic self parameter of a refinement has the same
+      // The synthetic self parameter of a refinement or newtype has the same
       // declaration span as its constructor. Prefer the lexical binding.
-      if (cx.p.table.library || cx.p.table.language.records || cx.p.table.wasm) && n.text == "self" {
+      if n.text == "self" {
         if let Ok(i) = lookup(cx, initial, n) {
           return Ok((owners.consume(initial, i, at), initial.locals[i].value))
         }
@@ -9560,17 +10072,24 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Method(n) if trait_receiver(cx, c) != "" => {
       let owner = trait_receiver(cx, c)
       let t = mono.close(cx.p, inferred(cx, id)?, at)?
+      let local_params = if owners.any(cx.p) { direct_local_params_by_decl(cx, n) } else { [] }
       let mut s = initial
       let mut vs: Array[Int] = []
       for child in c[1..<c.len()] {
-        let (next, v) = expr(cx, s, child)?
+        let is_local_arg = vs.len() < local_params.len() && local_params[vs.len()]
+        let (next, v, borrowed_var) = if is_local_arg { lower_local_arg(cx, s, child)? } else {
+          let (n2, v2) = expr(cx, s, child)?
+          (n2, v2, false)
+        }
         if next.current < 0 {
           return Ok((next, -1))
         }
-        if owners.strict(cx.p) && next.cleanups.len() > initial.cleanups.len() {
+        if !is_local_arg && owners.strict(cx.p) && next.cleanups.len() > initial.cleanups.len() {
           return Err(hir.reject(site(cx, child), "borrow of a temporary resource in this call; bind the owner first"))
         }
-        s = next
+        s = if is_local_arg && !borrowed_var {
+          owners.hold(cx.p, next, mono.close(cx.p, inferred(cx, child)?, at)?, v, "", site(cx, child))
+        } else { next }
         vs = vs.push(v)
       }
       if let Some(value) = generic_method(cx, s, id, c[1..<c.len()], n, owner, vs, t)? {
@@ -9581,7 +10100,7 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     // A lemma call is a proof step. Nothing of it runs (ADR 0089).
     ExprKind.Call(n) if cx.p.functions.get(callee(cx, n).unwrap_or(-1)).is_some_and(fn(f: resolve.FnSig) { f.function.is_lemma }) => return unit_value(initial, at),
     ExprKind.Call(n) if cx.p.table.language.diverging && ["panic", "todo", "unreachable"].contains(n.text) && !cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) => return stop(cx, initial, at, n.text, c),
-    ExprKind.Field(n) if n.text == "@inner" && cx.p.table.language.records => {
+    ExprKind.Field(n) if n.text == "@inner" && cx.p.table.language.records && at.start < derive.BASE => {
       // The getter's nodes share one span: take the types from its signature.
       let owner = mono.close(cx.p, parameter(cx, 0), at)?
       let i = field_index(cx, owner, n.text, at)?
@@ -9591,19 +10110,37 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
       }
       return emit(cx, s, at, cx.result, Op.Field(v, i))
     },
-    ExprKind.Method(n) if cx.p.table.language.members && static_owner(cx, initial, id, c[0], n).is_some() => {
-      let owner = static_owner(cx, initial, id, c[0], n).unwrap()
+    ExprKind.Method(n) if cx.p.table.language.members && static_target(cx, initial, c[0], n).is_some() => {
+      let (known, owner_name) = static_target(cx, initial, c[0], n).unwrap()
+      let local_params = if owners.any(cx.p) { direct_local_params_by_decl(cx, n) } else { [] }
       let mut s = initial
       let mut vs: Array[Int] = []
+      let mut given: Array[types.Ty] = []
       for child in c[1..<c.len()] {
-        let (next, v) = expr(cx, s, child)?
+        let is_local_arg = vs.len() < local_params.len() && local_params[vs.len()]
+        let (next, v, borrowed_var) = if is_local_arg { lower_local_arg(cx, s, child)? } else {
+          let (n2, v2) = expr(cx, s, child)?
+          (n2, v2, false)
+        }
         if next.current < 0 {
           return Ok((next, -1))
         }
-        s = next
+        s = if is_local_arg && !borrowed_var {
+          owners.hold(cx.p, next, mono.close(cx.p, inferred(cx, child)?, at)?, v, "", site(cx, child))
+        } else { next }
         vs = vs.push(v)
+        given = given.push(inferred(cx, child).unwrap_or(types.Ty.TyOther("?")))
       }
-      return conclude(cx, initial, dispatch_in(cx, s, owner, n.text, "", Pick { chosen: selection(cx, n), site: hir.key(hir.span(cx.file, n.span)), result: inferred(cx, id).ok(), ..any_method() }, vs, mono.close(cx.p, inferred(cx, id)?, at)?, at)?, at)
+      let result = inferred(cx, id)?
+      let t = mono.close(cx.p, result, at)?
+      let call = match known {
+        Some(owner) => {
+          let (wanted, bound) = static_bound(cx, c[0], n.text, at)?
+          dispatch_in(cx, s, owner, n.text, wanted, Pick { chosen: selection(cx, n), site: hir.key(hir.span(cx.file, n.span)), bound, given, result: Some(result) }, vs, t, at)?
+        },
+        None => dispatch_static_concrete(cx, s, owner_name, n, Pick { chosen: selection(cx, n), site: hir.key(hir.span(cx.file, n.span)), bound: None, given, result: Some(result) }, vs, result, t, at)?,
+      }
+      return conclude(cx, initial, call, at)
     },
     ExprKind.Method(_) if pushes_scalar(cx, id) && pushes_scalar(cx, c[0]) => return push_chain(cx, initial, id),
     ExprKind.Match(arms) => return choose(cx, initial, id, c[0], arms),
@@ -9686,9 +10223,14 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     ExprKind.Record(ast.RecordKind.Struct, _, _, _) => guarded(cx, inferred(cx, id)?),
     _ => false,
   }
+  let local_params = direct_local_call_params(cx, k, c, at)
   for (place, child) in c.iter().enumerate() {
     if let Syntax.Annotation(_) = cx.arena[child].kind { continue }
-    let (next, v) = expr(cx, s, child)?
+    let is_local_arg = vs.len() < local_params.len() && local_params[vs.len()]
+    let (next, v, borrowed_var) = if is_local_arg { lower_local_arg(cx, s, child)? } else {
+      let (n2, v2) = expr(cx, s, child)?
+      (n2, v2, false)
+    }
     if next.current < 0 {
       return Ok((next, -1))
     }
@@ -9701,8 +10243,14 @@ fn raw_expr(cx: Context, initial: State, id: Int) -> Out {
     let (state, value) = if cx.p.coercions.contains_key(hir.key(site(cx, child))) { (next, v) } else { coerce(cx, next, child, v, target)? }
     s = state
     vs = vs.push(value)
-    // An operand waits for the later ones, and one of them can leave.
-    if owners.any(cx.p) && c[place + 1..<c.len()].iter().any(fn(later: Int) { exits(cx, later) }) {
+    if is_local_arg {
+      // A temporary resource borrowed by a `local` parameter is not adopted
+      // by the callee, so the caller drops it in `conclude` after the call.
+      if !borrowed_var {
+        s = owners.hold(cx.p, s, mono.close(cx.p, inferred(cx, child)?, at)?, value, "", site(cx, child))
+      }
+    } else if owners.any(cx.p) && c[place + 1..<c.len()].iter().any(fn(later: Int) { exits(cx, later) }) {
+      // An operand waits for the later ones, and one of them can leave.
       held = held.push(s.locals.len())
       s = owners.hold(cx.p, s, mono.close(cx.p, inferred(cx, child)?, at)?, value, "", site(cx, child))
     }
@@ -9885,8 +10433,11 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       return construct(cx, state, at, owner, t, fields)
     },
     ExprKind.Record(ast.RecordKind.Validated, _, _, names) => {
-      // Without a predicate the constructor of a newtype cannot fail.
-      let ty = match cx.result { Ty.Adt(i, args) if Some(i) == cx.p.table.ids.get("Result") => args[0], t => t }
+      // Derive expressions have their own inferred types. The legacy
+      // try_from constructor shares one span with its predicate and Ok.
+      let ty = if at.start >= derive.BASE { t } else {
+        match cx.result { Ty.Adt(i, args) if Some(i) == cx.p.table.ids.get("Result") => args[0], result => result }
+      }
       let mut fields: Array[(Int, Int)] = []
       for i in 0..<vs.len() { fields = fields.push((field_index(cx, ty, names[i], at)?, vs[i])) }
       return emit(cx, s, at, ty, Op.Record(fields))
@@ -9899,36 +10450,8 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
         let (s, value) = emit(cx, s, at, record, Op.Record(fields))?
         return emit(cx, s, at, t, Op.Variant(tag, [value]))
       }
-      if cx.p.table.language.records || cx.p.table.wasm {
+      if cx.p.table.language.records || cx.p.table.wasm || guarded(cx, inferred(cx, id)?) {
         return construct(cx, s, at, inferred(cx, id)?, t, fields)
-      }
-      if let (Ty.Adt(index, _), true) = (t, guarded(cx, inferred(cx, id)?)) {
-        let name = cx.p.table.items[index].item.name
-        // The generated constructor sits at the type's own name. A `try_from`
-        // that the module wrote has another place and other parameters.
-        let item = cx.p.table.items[index].item.span
-        let constructor = fn(f: resolve.FnSig) { f.decl.file == item.file && f.decl.start == item.start && f.function.signature.name.text == name.split("::").last().unwrap() + "@try_from" }
-        for i in 0..<cx.p.roots {
-          if constructor(cx.p.functions[i]) {
-            if let Some(j) = mono.find_plain(s.jobs, i) {
-              return validate(cx, s, at, t, fields, j, name)
-            }
-          }
-        }
-        for i in 0..<s.jobs.items.len() {
-          let job = s.jobs.items[i]
-          if job.source >= 0 && job.lifted.is_none() && constructor(cx.p.functions[job.source]) {
-            return validate(cx, s, at, t, fields, i, name)
-          }
-        }
-        // Reach-order lowering (`reachable`) requests the constructor here.
-        for i in 0..<cx.p.roots {
-          if constructor(cx.p.functions[i]) && cx.p.functions[i].generics.is_empty() {
-            let job = mono.Job { rows: [], declaration: None, lifted: None, source: i, args: [] }
-            let idx = s.jobs.items.len()
-            return validate(cx, State { jobs: mono.push(s.jobs, job), ..s }, at, t, fields, idx, name)
-          }
-        }
       }
       return emit(cx, s, at, t, Op.Record(fields))
     },
@@ -9951,8 +10474,10 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     // A bound or a trait object decides before any builtin or intrinsic
     // method that has the same name.
     ExprKind.Method(n) if bound_trait(cx, c[0], n.text) != "" || dynamic(cx, c[0], n.text, at)? => {
-      if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
-        return Ok(value)
+      if cx.p.table.language.members || cx.p.table.wasm || cx.p.table.language.effect_rows {
+        if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
+          return Ok(value)
+        }
       }
       return dispatch_in(cx, s, inferred(cx, c[0])?, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), vs, t, at)
     },
@@ -10020,13 +10545,24 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
     },
     ExprKind.Method(n) => match n.text {
       "to_string" if vs.len() == 1 && displayed(cx, s, at, inferred(cx, c[0])?, vs[0])?.is_some() => return Ok(displayed(cx, s, at, inferred(cx, c[0])?, vs[0])?.unwrap()),
-      // The body of a derived `cmp` cannot be lowered (see value_order).
-      "cmp" if vs.len() == 2 && derived_impl(cx.p, inferred(cx, c[0])?) == Some(true) => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
+      // ADR 0400. Direct cmp calls dispatch to the checked template body.
+      // Only its field comparison intrinsic needs structural ordering.
+      "@cmp" if vs.len() == 2 => return value_order(cx, s, at, inferred(cx, c[0])?, vs),
       _ if cx.p.defs.contains_key(hir.key(hir.span(cx.file, n.span))) || declared(cx, inferred(cx, c[0])?, n.text) => {
-        if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
-          return Ok(value)
+        if cx.p.table.language.members || cx.p.table.wasm || cx.p.table.language.effect_rows {
+          if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
+            return Ok(value)
+          }
         }
         return dispatch_in(cx, s, inferred(cx, c[0])?, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), vs, t, at)
+      },
+      _ if async_field(cx, inferred(cx, c[0])?, n.text) => {
+        let receiver = inferred(cx, c[0])?
+        let field = mono.close(cx.p, field_type(cx, receiver, n.text).unwrap(), at)?
+        let index = field_index(cx, mono.close(cx.p, receiver, at)?, n.text, at)?
+        let (s, value) = emit(cx, s, at, field, Op.Field(vs[0], index))?
+        let row = match field { Ty.Function(_, _, r) => r, _ => return Err(hir.reject(at, "callback field")) }
+        return emit(cx, s, at, t, Op.Call(ir.Callee.Closure(value), vs[1..<vs.len()], row))
       },
       "is_empty" if cx.p.table.library && ["Array", "String"].contains(types.head(inferred(cx, c[0])?)) => {
         let op = if inferred(cx, c[0])? == types.Ty.TyString { Op.ByteLength(vs[0]) } else { Op.Length(vs[0]) }
@@ -10084,8 +10620,10 @@ fn operate(cx: Context, s: State, id: Int, k: ExprKind, c: Array[Int], vs: Array
       "to_string" if inferred(cx, c[0])? == types.Ty.TyStrView => Op.Own(vs[0]),
       "to_string" => return value_text(cx, s, at, inferred(cx, c[0])?, vs[0]),
       _ => {
-        if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
-          return Ok(value)
+        if cx.p.table.language.members || cx.p.table.wasm || cx.p.table.language.effect_rows {
+          if let Some(value) = generic_method(cx, s, id, c, n, "", vs, t)? {
+            return Ok(value)
+          }
         }
         return dispatch_in(cx, s, inferred(cx, c[0])?, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), vs, t, at)
       },
@@ -10174,10 +10712,29 @@ fn body_instance(p: hir.Package, names: Array[String], args: Array[types.Ty], at
   Ok((bound, bound.iter().map(fn(n: String) { env.get(n).unwrap() }).collect()))
 }
 
+// Whether `f` is the constructor that the compiler made for a refined type. It
+// sits at the name in the declaration of the type, where no written function
+// can be. A type without a predicate can have its own `try_from` elsewhere.
+fn generated(p: hir.Package, f: resolve.FnSig, result: Ty) -> Bool {
+  match result {
+    Ty.Adt(r, [Ty.Adt(t, _), Ty.String]) if Some(r) == p.table.ids.get("Result") && f.name.ends_with("@try_from") => {
+      let item = p.table.items[t].item.span
+      f.decl.file == item.file && f.decl.start == item.start && f.decl.end == item.end
+    },
+    _ => false,
+  }
+}
+
 fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -> Lowered {
   let job = jobs.items[index]
-  if let Some((tr, slot)) = job.declaration {
-    return Ok((declaration(p, tr, slot)?, jobs, None))
+  // A slot can acquire more implementations later in the queue. Reserve
+  // its poller with the slot declaration until discovery has finished.
+  let declaration_of = match job.lifted {
+    Some(info) if info.id == SLOT_POLL => jobs.items[owner_of(info)].declaration,
+    _ => job.declaration,
+  }
+  if let Some((tr, slot)) = declaration_of {
+    return Ok((declaration(p, plan, tr, slot)?, jobs, None))
   }
   let f = p.functions[job.source]
   let file = f.decl.file
@@ -10196,7 +10753,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   let mut owner = index
   if let Some(info) = job.lifted {
     if let mono.Target.Forward(tr, slot) = info.target {
-      let (lowered, next) = forwarder(p, jobs, tr, slot)?
+      let (lowered, next) = forwarder(p, plan, jobs, tr, slot)?
       return Ok((lowered, next, None))
     }
     if info.id == ENTRY {
@@ -10205,7 +10762,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     if is_thunk(info.id) {
       return thunk_function(cx, jobs, index, info)
     }
-    if info.id != POLL && info.id != NEXT {
+    if info.id > SLOT_START && info.id != POLL && info.id != NEXT {
       let (lowered, next) = lifted(cx, jobs, index, info)?
       return Ok((lowered, next, None))
     }
@@ -10260,6 +10817,24 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     })
   }
   let generic = if tys.is_empty() { None } else { Some(ir.Instance { source: job.source, types: tys }) }
+  if marker <= SLOT_START {
+    let k = SLOT_START - marker
+    let frame = slot_frame(p, k)
+    let s = cfg.block(fresh_state(jobs, false), at, defs)
+    let mut values: Array[Int] = []
+    for d in defs { values = values.push(d.id) }
+    let (s, v) = if owns_frame(plan, jobs.items[owner]) {
+      let (s, child) = cfg.emit(s, at, frame_ty(p, plan, jobs, owner), Op.Variant(async_sm.START, values))
+      let tag = slot_owners(plan, jobs, k).index_of(owner).unwrap() + async_sm.START
+      cfg.emit(s, at, frame, Op.Variant(tag, [child]))
+    } else {
+      let (s, done) = cfg.emit(s, at, result, Op.Call(ir.Callee.Direct(owner), values, signature.row))
+      cfg.emit(s, at, frame, Op.Variant(async_sm.DONE, [done]))
+    }
+    let end = cfg.finish(s, at, Exit.Return(v))
+    let sig = ir.Signature { item: ir.Named { name: name + "$start", span: at }, result: frame, ..signature }
+    return Ok((ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature: sig, blocks: end.blocks }, jobs, None))
+  }
   if marker == NEXT {
     let g = Gen { job: index, ..generator_types(cx, result, at)? }
     let (row, extra) = match g.next { Ty.Function(ps, _, e) => (e, ps), _ => (ir.pure(), []) }
@@ -10285,11 +10860,15 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
   let mut entry = cfg.block(start, extent, defs)
   if p.stubs.contains(f.name) {
     let blocks = cfg.finish(entry, extent, Exit.Unreachable).blocks
-    return Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks }, jobs, None))
+    return Ok((ir.Function { constructor: false, kind: ir.FunctionKind.Plain, instance: None, declaration: None, captures: [], signature, blocks }, jobs, None))
   }
   for id in src.preconditions { if !hir.erased(p, file, id) { entry = contract(cx, entry, id, "precondition failed")? } }
   if owners.any(p) && !p.resources.iter().any(fn(r: hir.Resource) { r.drop == job.source }) {
-    for i in 0..<params.len() { entry = owners.adopt(p, entry, i, params[i].item.name, params[i].item.span) }
+    for i in 0..<params.len() {
+      if !params[i].is_local {
+        entry = owners.adopt(p, entry, i, params[i].item.name, params[i].item.span)
+      }
+    }
   }
   let (s, value) = expr(cx, entry, src.body)?
   let s = if owners.any(p) { unwind(cx, s, 0, false, closing(extent))? } else { s }
@@ -10303,7 +10882,7 @@ fn function(p: hir.Package, plan: async_sm.Plan, jobs: mono.Queue, index: Int) -
     end = cfg.finish(end, b.span, Exit.Return(v))
   }
   if owners.any(p) { owners.audit(p, end, "'" + src.signature.name.text + "'", mono.labels(p, f, job.args, job.rows))? }
-  Ok((ir.Function { kind: ir.FunctionKind.Plain, instance: generic, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs, None))
+  Ok((ir.Function { constructor: generated(p, f, signature.result), kind: ir.FunctionKind.Plain, instance: generic, declaration: None, captures: [], signature, blocks: end.blocks }, end.jobs, None))
 }
 
 pub fn core(p: hir.Package) -> Result[ir.Program, Problem] {
@@ -10317,6 +10896,10 @@ pub fn reachable(p: hir.Package, root: String) -> Result[ir.Program, Problem] {
 }
 
 fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem] {
+  instances(p, root_jobs(p, root)?)
+}
+
+fn root_jobs(p: hir.Package, root: Option[String]) -> Result[mono.Queue, Problem] {
   for m in p.g.modules {
     if !p.table.native.numbers && !m.program.bitfields.is_empty() {
       return Err(hir.reject(ir.synthetic(), "binary layout"))
@@ -10348,7 +10931,57 @@ fn core_from(p: hir.Package, root: Option[String]) -> Result[ir.Program, Problem
   if root.is_some() && jobs.items.is_empty() {
     return Err(hir.reject(ir.synthetic(), "missing root"))
   }
-  instances(p, jobs)
+  Ok(jobs)
+}
+
+pub fn test_jobs(p: hir.Package, names: Array[String]) -> mono.Queue {
+  let mut jobs = mono.empty()
+  for i in 0..<p.roots {
+    let f = p.functions[i]
+    if f.function.test && names.contains(f.name) {
+      jobs = mono.push(jobs, mono.Job { rows: [], declaration: None, lifted: None, source: i, args: [] })
+    }
+  }
+  jobs
+}
+
+// Follow the same static calls, closures and trait selections as the final
+// lowering. No speculative IR is verified, serialized or executed.
+pub fn codec_requests(c: infer.Checked, action: String, tests: Array[String]) -> Result[Array[(String, String, types.Ty)], Problem] {
+  let mut p = selected_package(c, features.native(), [])?
+  let plan = async_sm.plan(p)
+  let roots = match action {
+    "test" => test_jobs(p, tests),
+    "bench" => root_jobs(p, None)?,
+    _ => root_jobs(p, Some("main"))?,
+  }
+  let mut jobs = mono.discovering(roots, [])
+  let mut i = 0
+  while i < jobs.items.len() {
+    match function(p, plan, jobs, i) {
+      Ok((_, next, _)) => { jobs = next },
+      Err(d) if d.code == shapes.MISSING => {
+        p = add_instance(p, d.message)?
+        continue
+      },
+      Err(d) => return Err(resolve.derive_problem(c.g.modules, d)),
+    }
+    i += 1
+  }
+  Ok(jobs.codecs.unwrap())
+}
+
+pub fn native_with_codecs(c: infer.Checked, files: Array[(String, String)], entries: Map[String, String]) -> Result[ir.Program, Problem] {
+  codec_package(c, files, entries).and_then(fn(pkg: hir.Package) { reachable(pkg, "main") }).map_err(fn(d: Problem) { resolve.derive_problem(c.g.modules, d) })
+}
+
+pub fn codec_package(c: infer.Checked, files: Array[(String, String)], entries: Map[String, String]) -> Result[hir.Package, Problem] {
+  let p = selected_package(c, features.native(), files)?
+  let mut names = p.by_name
+  for (key, name) in entries.iter() {
+    if let Some(index) = p.by_name.get(name) { names = names.insert(key, index) }
+  }
+  Ok(hir.Package { by_name: names, ..p })
 }
 
 // A problem inside the prelude (or a bundled std module dropping a WIT
@@ -10445,7 +11078,7 @@ fn add_instance(p: hir.Package, label: String) -> Result[hir.Package, Problem] {
 
 pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, Problem] {
   let mut p = package
-  let mut jobs = roots
+  let mut jobs = mono.guarded(roots, p)
   if jobs.items.len() > mono.MAX_INSTANCES {
     return Err(hir.reject(ir.synthetic(), "instance limit"))
   }
@@ -10501,6 +11134,7 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
   let mut framed: Array[Int] = []
   let mut frames: Array[ir.Adt] = []
   while index < jobs.items.len() {
+    jobs = mono.lowering(jobs, index)
     match function(p, plan, jobs, index) {
       Ok((f, next, frame)) => {
         functions = functions.push(f)
@@ -10544,6 +11178,9 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
     }
     return Err(Problem { message, ..errors[0] })
   }
+  if let Some((caller, d)) = mono.varying_cycle(jobs) {
+    return Err(requested(p, jobs, functions, caller, d))
+  }
   let known = p.table.effect_instances.len()
   let (next, listed, groups) = effect_operations(p, operations)?
   if next.table.effect_instances.len() != known && !p.trace_files.is_empty() {
@@ -10563,6 +11200,29 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
     operations = operations.push(ir.Operation { item: ir.Named { name: "$dbg", span: ir.synthetic() }, signature: None })
   }
   let mut adts = p.table.items
+  // The plan reserves stable IDs before reachability is known. Only a
+  // queued declaration (also requested by every adapter) requires closing
+  // the signature. A static-only trait can have open types or effects.
+  let mut used: Set[Int] = Set.new()
+  for job in jobs.items {
+    if let Some((tr, j)) = job.declaration {
+      if let Some(k) = async_sm.slot_index(plan.dynamic, p.slots[tr][j]) { used = used.insert(k) }
+    }
+  }
+  for (k, slot) in plan.dynamic.iter().enumerate() {
+    if !used.contains(k) {
+      let item = ir.Named { name: "$unused_slot" + k.to_string(), span: ir.synthetic() }
+      adts = adts.push(ir.Adt { affine: false, module_id: p.method_module, item, params: [], shape: ir.Shape.Record([]) })
+      continue
+    }
+    let (adt, poll) = slot_machine(p, plan, jobs, functions, slot, k)?
+    adts = adts.push(adt)
+    for (i, job) in jobs.items.iter().enumerate() {
+      if let Some(info) = job.lifted {
+        if info.id == SLOT_POLL && functions[i].signature.result == slot_frame(p, k) { functions[i] = poll }
+      }
+    }
+  }
   if !frames.is_empty() {
     for i in 0..<jobs.items.len() {
       if !owns_frame(plan, jobs.items[i]) { continue }
@@ -10606,7 +11266,7 @@ pub fn native_checked(c: infer.Checked, trace_files: Array[(String, String)]) ->
 // What `main` reaches, lowered with `chosen` and without compiler services.
 // The operation table holds only what `chosen` registers (ADR 0367).
 pub fn selected(c: infer.Checked, chosen: features.Features, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
-  reachable(selected_package(c, chosen, trace_files)?, "main")
+  selected_package(c, chosen, trace_files).and_then(fn(pkg: hir.Package) { reachable(pkg, "main") }).map_err(fn(d: Problem) { resolve.derive_problem(c.g.modules, d) })
 }
 
 pub fn selected_package(c: infer.Checked, chosen: features.Features, trace_files: Array[(String, String)]) -> Result[hir.Package, Problem] {
@@ -10654,6 +11314,103 @@ fn uses_trace(functions: Array[ir.Function], trace: Int) -> Bool {
   false
 }
 
+@test
+fn local_borrow_of_resource_owner_preserves_single_drop() {
+  let src = "struct ResRef { id: Int }\naffine struct Res { handle: ResRef }\nstruct Point { x: Int }\ntrait Showable { fn label(self: Self) -> Int }\nimpl Showable for Point { fn label(self: Point) -> Int { self.x } }\nfn show(local v: dyn Showable) -> Int { let _ = v\n 1 }\nfn drop_res(r: Res) {}\nfn inspect(local r: Res) -> Int { r.handle.id }\nfn forward(local r: Res) -> Int { inspect(r) + inspect(r) }\nfn run(flag: Bool) -> Int {\n  let p = Point { x: 3 }\n  let s = show(p)\n  let r = Res { handle: ResRef { id: 7 } }\n  let a = inspect(r)\n  let b = forward(r)\n  if flag { return a + s }\n  let c = inspect(Res { handle: ResRef { id: 9 } })\n  let f = inspect\n  let d = f(Res { handle: ResRef { id: 11 } })\n  a + b + c + d + s\n}\nfn main() { let _ = run(false) }\n"
+  let checked = check.check_package([("@", src)]).unwrap()
+  let base = hir.selected(checked, features.native()).unwrap()
+  let drop_idx = base.by_name.get("drop_res").unwrap()
+  let owned = hir.own(base, [hir.Resource { defined: false, module_name: "@", name: "res", owner: "Res", reference: "ResRef", drop: drop_idx }])
+  let prog = core(owned).unwrap()
+  assert verify.verify(prog).is_empty()
+  let mut drop_id = -1
+  for (idx, f) in prog.functions.iter().enumerate() {
+    if f.signature.item.name == "drop_res" { drop_id = idx }
+  }
+  assert drop_id >= 0
+  let count_drops = fn(f: ir.Function) -> Int {
+    let mut n = 0
+    for b in f.blocks {
+      for i in b.instructions {
+        if let Op.Call(ir.Callee.Direct(callee), _, _) = i.op {
+          if callee == drop_id { n += 1 }
+        }
+      }
+    }
+    n
+  }
+  let mut saw_inspect = false
+  let mut saw_forward = false
+  let mut saw_run = false
+  let mut saw_fn_item = false
+  let mut saw_make_dyn = false
+  for f in prog.functions {
+    if f.signature.item.name == "inspect" {
+      saw_inspect = true
+      assert count_drops(f) == 0
+    } else if f.signature.item.name == "forward" {
+      saw_forward = true
+      assert count_drops(f) == 0
+    } else if f.signature.item.name == "<function item>" {
+      saw_fn_item = true
+      // `<function item>` wrapper adopts the moved resource passed to `inspect`'s
+      // `is_local` parameter and drops it exactly once after the call returns.
+      assert count_drops(f) == 1
+    } else if f.signature.item.name == "run" {
+      saw_run = true
+      for b in f.blocks {
+        for i in b.instructions {
+          if let Op.MakeDyn(_, _) = i.op { saw_make_dyn = true }
+        }
+      }
+      // 1 drop for the early-return path of `r`, 1 drop for the temporary `Res{9}`,
+      // and 1 drop for the normal-exit path of `r` (zero drops inside `inspect`/`forward`;
+      // `Res{11}` is moved into `<function item>` and dropped there).
+      assert count_drops(f) == 3
+    }
+  }
+  assert saw_inspect && saw_forward && saw_run && saw_fn_item && saw_make_dyn
+}
+
+// A closure cannot share an owner with its environment, whether it consumes
+// the value or borrows it. Passing the value keeps one drop on every path.
+@test
+fn captured_resource_owner_is_refused_and_a_passed_one_drops_once() {
+  let declarations = "struct ResRef { id: Int }\naffine struct Res { handle: ResRef }\nfn drop_res(r: Res) {}\nfn take(r: Res) -> Int { r.handle.id }\nfn inspect(local r: Res) -> Int { r.handle.id }\nfn once(local once f: fn() -> Int) -> Int { f() }\nfn many(local f: fn() -> Int) -> Int { f() }\nfn give(r: Res, local f: fn(Res) -> Int) -> Int { f(r) }\n"
+  let lowered = fn(body: String) {
+    let checked = check.check_package([("@", declarations + "fn run() -> Int {\n  let r = Res { handle: ResRef { id: 7 } }\n  " + body + "\n}\nfn main() { let _ = run() }\n")]).unwrap()
+    let base = hir.selected(checked, features.native()).unwrap()
+    let drop_idx = base.by_name.get("drop_res").unwrap()
+    core(hir.own(base, [hir.Resource { defined: false, module_name: "@", name: "res", owner: "Res", reference: "ResRef", drop: drop_idx }]))
+  }
+  for body in ["once(fn() { take(r) })", "{ use <- once()\n take(r) }", "many(fn() { inspect(r) })", "once(fn() { once(fn() { take(r) }) })"] {
+    match lowered(body) {
+      Ok(_) => panic("captured: " + body),
+      Err(d) => {
+        assert d.code == "SHK-B001"
+        assert d.message.contains("closure that captures a value with a WIT resource")
+      },
+    }
+  }
+  let prog = lowered("give(r, fn(x) { take(x) })").unwrap()
+  assert verify.verify(prog).is_empty()
+  let drop_id = prog.functions.iter().position(fn(f: ir.Function) { f.signature.item.name == "drop_res" }).unwrap()
+  let mut drops: Array[(String, Int)] = []
+  for f in prog.functions {
+    let mut n = 0
+    for b in f.blocks {
+      for i in b.instructions {
+        if let Op.Call(ir.Callee.Direct(callee), _, _) = i.op {
+          if callee == drop_id { n += 1 }
+        }
+      }
+    }
+    if n > 0 { drops = drops.push((f.signature.item.name, n)) }
+  }
+  // Only `take`, the last owner, drops the value.
+  assert drops == [("take", 1)]
+}
+
 pub fn package(sources: Array[(String, String)]) -> Result[ir.Program, Problem] {
   package_with(sources, false)
 }
@@ -10672,6 +11429,10 @@ pub fn configured(sources: Array[(String, String)], bootstrap: Bool, trace_files
 }
 
 pub fn from_checked(c: infer.Checked, bootstrap: Bool, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
+  from_checked_inner(c, bootstrap, trace_files).map_err(fn(d: Problem) { resolve.derive_problem(c.g.modules, d) })
+}
+
+fn from_checked_inner(c: infer.Checked, bootstrap: Bool, trace_files: Array[(String, String)]) -> Result[ir.Program, Problem] {
   let p = hir.package(c, bootstrap)?
   core(hir.Package { trace_files, ..p })
 }
@@ -10718,4 +11479,72 @@ fn native_ops_recompute_cell_and_trace_with_extern_c() {
     }
   }
   assert saw_c && saw_dbg
+}
+
+@test
+fn codec_discovery_skips_host_wrappers_before_generation() {
+  let source = "struct Context { body: String }\nimpl Context { fn read[T: Codec](self: Self) -> Result[T, String] { Json.decode(self.body) } }\nasync fn main() effects { Async, Network, LLM } {\n  let text: Result[Int, String] = await Ai.generate(\"42\")\n  let number = await Rpc.call_int(\"example\", \"read\", [1])\n  let ctx = Context { body: \"42\" }\n  let value = ctx.read[Int]()\n}\n"
+  let checked = check.check_package([("@", source)]).unwrap()
+  assert codec_requests(checked, "run", []).unwrap() == [("@", "Json.decode", types.Ty.TyInt)]
+}
+
+@test
+fn generic_affine_linear_newtype_and_oneshot_lower_to_core() {
+  let src = "pub affine newtype Nonce = String where self.len() > 0\npub linear newtype Token[T] = T\nfn main() effects { Console } {\n  match Nonce.try_from(\"abc\") { Ok(n) => println(n.value()), Err(e) => println(e) }\n  let t = Token(42)\n  let Token(v) = t\n  let o = Oneshot(v).map(fn(x: Int) -> Int { x + 1 })\n  let m = MustConsume(o.take()).map(fn(x: Int) -> Int { x * 2 })\n  println(m.take())\n}\n"
+  assert !native_user([("@", src)], []).unwrap().functions.is_empty()
+  assert !selected_sources([("@", src)], features.wasm()).unwrap().functions.is_empty()
+  assert !selected_sources([("@", src)], features.js()).unwrap().functions.is_empty()
+}
+
+@test
+fn quantity_display_retains_the_receiver() {
+  let lib = "pub fn intrinsic_value_text[T](x: T) -> String { \"\" }\n" + QUANTITY_PRELUDE
+  let src = "unit km = 1000 * Meter\nfn show(x: dyn Display) effects { Console } { println(x) }\nfn main() effects { Console } { show(Quantity[F64, km](1.0)) }"
+  let program = native_user([("@", src), ("<prelude>", lib)], []).unwrap()
+  assert program.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@quantity:Meter" })
+  assert program.functions.iter().any(fn(f: ir.Function) { f.declaration != None })
+}
+
+@test
+fn trait_associated_functions_in_wasm_and_js_profiles() {
+  let src = "trait Label {\n  fn tag() -> String\n  fn label(value: Self) -> String\n  fn summary(self: Self) -> String { Self.tag() + \":\" + Self.label(self) }\n}\nstruct User { name: String }\nstruct Box[T] { inner: T }\nimpl User {\n  fn label(self: Self) -> String { \"inherent:\" + self.name }\n}\nimpl Label for User {\n  fn tag() -> String { \"user\" }\n  fn label(value: Self) -> String { value.name }\n}\nimpl[T: Label] Label for Box[T] {\n  fn tag() -> String { \"box<\" + T.tag() + \">\" }\n  fn label(value: Self) -> String { T.label(value.inner) }\n}\nfn render[T: Label](value: T) -> String { T.tag() + \"=\" + T.label(value) }\nfn main() effects { Console } {\n  let u = User { name: \"Alice\" }\n  println(render(u))\n  println(User.label(u))\n  println(u.summary())\n  println(Box.label(Box { inner: u }))\n}\n"
+  let checked = check.check_package([("@", src)]).unwrap()
+  let wasm_prog = core(hir.portable_wasm(checked, true, features.wasm()).unwrap()).unwrap()
+  assert !wasm_prog.functions.is_empty()
+  let js_prog = core(hir.selected(checked, features.js()).unwrap()).unwrap()
+  assert !js_prog.functions.is_empty()
+  // Bootstrap / `features.none()` stays strict and rejects `members` constructs.
+  match core(hir.selected(checked, features.none()).unwrap()) {
+    Err(d) => {
+      assert d.code == "SHK-B001" && d.message.contains("unsupported Core binding")
+    },
+    Ok(_) => {
+      assert false
+    },
+  }
+
+  // P1-2: concrete generic static calls unify declared params and result rather
+  // than guessing from the return type or first matching argument.
+  let concrete_src = "trait Tag { fn tag() -> String }\ntrait Pair { fn pair(count: Box[Int], value: Self) -> String }\ntrait Retag { fn retag(value: Self) -> Box[Int] }\nstruct Box[T] { inner: T }\nimpl Tag for U8 { fn tag() -> String { \"u8\" } }\nimpl Tag for String { fn tag() -> String { \"string\" } }\nimpl[T: Tag] Pair for Box[T] { fn pair(count: Box[Int], value: Self) -> String { T.tag() } }\nimpl[T: Tag] Retag for Box[T] { fn retag(value: Self) -> Box[Int] { Box { inner: T.tag().len() } } }\nfn main() effects { Console } {\n  println(Box.pair(Box { inner: 1 }, Box { inner: 2u8 }))\n  println(Box.pair(Box { inner: 1 }, Box { inner: \"hi\" }))\n  println(Box.retag(Box { inner: \"a\" }).inner)\n}\n"
+  let concrete_checked = check.check_package([("@", concrete_src)]).unwrap()
+  let concrete_prog = core(hir.portable_wasm(concrete_checked, true, features.wasm()).unwrap()).unwrap()
+  assert !concrete_prog.functions.is_empty()
+
+  // P2-1: ambiguous associated function across multiple bounds is rejected.
+  let ambig_src = "trait A { fn tag() -> String }\ntrait B { fn tag() -> String }\nfn f[T: B + A]() -> String { T.tag() }\nfn main() {}\n"
+  match check.check_package([("@", ambig_src)]) {
+    Err(d) => {
+      assert d.code == "SHK-T007" && d.message.contains("ambiguous associated function 'tag'")
+    },
+    Ok(_) => {
+      assert false
+    },
+  }
+
+  // P2-2: generic trait bounds (`T: Make[Int]` vs `T: Make[String]`) disambiguate
+  // static associated calls via `Pick.bound`.
+  let make_src = "trait Make[A] { fn make() -> Self }\nstruct Item { kind: String }\nimpl Make[Int] for Item { fn make() -> Self { Item { kind: \"int\" } } }\nimpl Make[String] for Item { fn make() -> Self { Item { kind: \"string\" } } }\nfn via_int[T: Make[Int]]() -> T { T.make() }\nfn via_str[T: Make[String]]() -> T { T.make() }\nfn main() effects { Console } {\n  let a: Item = via_int()\n  let b: Item = via_str()\n  println(a.kind + \",\" + b.kind)\n}\n"
+  let make_checked = check.check_package([("@", make_src)]).unwrap()
+  let make_prog = core(hir.portable_wasm(make_checked, true, features.wasm()).unwrap()).unwrap()
+  assert !make_prog.functions.is_empty()
 }

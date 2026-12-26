@@ -1727,18 +1727,30 @@ function showValue(out, value, shape) {
   if (value.complex) {
     return out.push("Complex(" + numberText(value.re) + ", " + numberText(value.im) + ")" + (value.unit !== undefined ? " " + value.unit : ""));
   }
-  if (value.unit !== undefined) {
-    const x = value.value;
+  if (value.name === "@ComplexQuantity") {
+    const p0 = value.fields["0"], p1 = value.fields["1"];
+    if (p0?.name?.startsWith("@quantity:") && p1?.name?.startsWith("@quantity:")) {
+      const unit = p0.name.slice(10);
+      return out.push("Complex(" + numberText(p0.fields.value) + ", " + numberText(p1.fields.value) + ")" + (unit ? " " + unit : ""));
+    }
+  }
+  // A Core quantity retains its single-field record and canonical SI/domain name.
+  const coreQuantityF32 = value.name?.startsWith("@quantity_f32:");
+  const coreQuantity = coreQuantityF32 || value.name?.startsWith("@quantity:");
+  if (coreQuantity || value.unit !== undefined) {
+    let x = coreQuantity ? value.fields.value : value.value;
+    if (coreQuantityF32) x = dtypeShortest("F32", x);
+    const unit = coreQuantityF32 ? (value.name.slice(14) || "One") : coreQuantity ? (value.name.slice(10) || "One") : value.unit;
     const exponential = x !== 0 && Number.isFinite(x) && (Math.abs(x) < 1e-6 || Math.abs(x) >= 1e9);
     // A ratio of like quantities (unit One) is a plain number.
-    return out.push((exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + (value.unit === "One" ? "" : " " + value.unit));
+    return out.push((exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + (unit === "One" ? "" : " " + unit));
   }
   if (value.dtype) return out.push(displayTensor(value));
   if (value.tag) {
     // A struct-like variant shows its hidden payload struct `E@V` as `V { .. }` (ADR 0120).
     const key = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1), name = variantName(key);
     const fields = shape?.v?.[key || "@tuple"];
-    if (value.fields.length === 1 && value.fields[0]?.name?.split("::").at(-1).includes("@")) return showValue(out, value.fields[0], fields?.[0]);
+    if (value.fields.length === 1 && !value.fields[0]?.name?.startsWith("@quantity:") && !value.fields[0]?.name?.startsWith("@quantity_f32:") && value.fields[0]?.name?.split("::").at(-1).includes("@")) return showValue(out, value.fields[0], fields?.[0]);
     out.push(name);
     if (!value.fields.length) return;
     out.push("(");

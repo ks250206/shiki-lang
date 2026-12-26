@@ -156,6 +156,17 @@ pub fn quantity_text(x: F64, unit: String) -> String {
   (if x != 0.0 && x.is_finite() && (size < 0.000001 || size >= 1000000000.0) { intrinsic_f64_exp_text(x) } else { intrinsic_value_text(x) }) + unit
 }
 
+pub fn quantity_f32_text(x: F32, unit: String) -> String {
+  let wide = x.to_f64()
+  if wide == 0.0 || !wide.is_finite() {
+    return intrinsic_value_text(x) + unit
+  }
+  let short_text = intrinsic_value_text(x)
+  let y = intrinsic_f64_parse(short_text)
+  let size = y.abs()
+  (if size < 0.000001 || size >= 1000000000.0 { intrinsic_f64_exp_text(y) } else { short_text }) + unit
+}
+
 // The shortest decimal that rounds back to the narrow value.
 fn narrow_text(x: F64, round: fn(F64) -> F64) -> String {
   if x == 0.0 || !x.is_finite() { return intrinsic_value_text(x) }

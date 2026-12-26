@@ -32,8 +32,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |
-| `shiki lint file.shiki` / `--fix` | [未使用の引数・ローカル変数・`import`、再代入されない `let mut`、整形を検査し、指定時に整形](../../guide/development/)。ディレクトリではすべてのモジュールを検査 |
-| `shiki doc file.shiki` | `pub` の関数・型・トレイト・定数の API と契約を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
+| `shiki lint file.shiki` / `--fix` | [Stage 2 の意味解析による lint 検査（`SHK-W001`〜`W011`、Phase 17 構文対応）と安全な自動修正](../../guide/development/)。マクロ展開や変換済みスパンは破損防止のため `--fix` を安全に拒否。ディレクトリではすべてのモジュールを検査 |
+| `shiki doc file.shiki` | Stage 2 問い合わせ API により `pub` な関数・型・トレイト・エフェクト・定数・再公開と契約（`requires` / `ensures` / `invariant`）を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
 | `shiki bench file.shiki --iterations 30` | `@bench` 関数ごとに平均・中央値・p95・秒間実行回数を計測。Rust 版では `@bench` がなければ main の実行時間を計測 |
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 5 例を計測](../../guide/profile/) |
 | `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |
@@ -49,7 +49,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki build lib.shiki --target browser` | ブラウザ向けライブラリを生成 |
 | `shiki build lib.shiki --bindings python` / `--bindings rust` | 検査済み関数と CPU テンソルのライブラリを生成 |
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
-| `shiki build file.shiki --target native --explain` | [使用するバックエンドと更新がコピーになる箇所を表示](../../guide/build/) |
+| `shiki build file.shiki --target native --explain` | [使用するバックエンド、更新がコピーになる箇所、省いた検査を表示](../../guide/build/) |
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
 | `shiki run file.shiki --target jit` / `shiki test file.shiki --target jit` | [Cranelift でプロセス内にコンパイルして実行](#cranelift-jit)。全体を実行前に判定し、範囲外なら何も実行せずに `SHK-B001` |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行。テストが 1 つも無ければ `no tests found` と表示（終了コード 0） |
@@ -78,6 +78,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki compat --against edition.json` | 保存した基準との互換性を確認 |
 | `shiki cache info [--format json]` | ビルド・旧世代・依存（グローバルとワークスペース）・失敗テスト記録の各キャッシュのパス・件数・サイズを表示 |
 | `shiki cache clean [--build] [--legacy] [--deps] [--failed-tests] [--all] [--dry-run] [--format json]` | 既定では依存キャッシュを保持したまま、ビルド・旧世代・失敗テスト記録のキャッシュを安全に削除 |
+| `shiki policy explain [PATH] [--json\|--format json]` | 対象ソースおよび依存パッケージの宣言エフェクト・ホスト呼び出しを非実行で静的解析し、必要な権限種別と呼び出し位置を一覧表示（静的に確定できない具体値は `unknown` と明示） |
+| `shiki policy check [PATH] --policy FILE [--target interpreter\|native\|wasi\|wasm\|wasip2] [--json\|--format json]` | ターゲット別の実行ポリシー検証器（Native / WASI / Interpreter）を再利用し、不足権限・拒否対象・ターゲット非互換・`unknown` 対象・未使用の過剰許可を実行前に診断 |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
 | `shiki <fmt\|check\|lint\|test\|doc\|build> [--workspace \| -p NAME]` | `[workspace]` のメンバーを依存順の決定的な順序で一括実行（各メンバーの `shiki.lock` を独立解決し、外部依存のバージョンずれを警告） |
 | `shiki test tests/` / `shiki check tests/` | `shiki.toml` のないディレクトリでは、その下のすべての `.shiki` ファイルを相対パスのモジュール（`account/deposit.shiki` は `account.deposit`）として検査・テスト。`run` はファイルの指定が必要 |
@@ -159,6 +161,22 @@ shiki cache clean --all           # 4 種類すべてのキャッシュを削除
 ```
 
 `shiki cache info` は未作成のディレクトリを作りません。`info`・`clean` ともにシンボリックリンク先を辿らず、キャッシュ外のファイルを誤って削除しないよう検査します。
+
+### ポリシー診断（`shiki policy explain` / `shiki policy check`）
+
+Capability ベースの `--policy` を実行前に安全に把握・検証するため、フェイルクローズの静的診断コマンドを提供します。接続先アドレス・ファイルパス・環境変数名・SQL 文などの具体値を静的解析から自動生成すると過剰許可につながるため、`policy init` は提供しません。
+
+- **`shiki policy explain [PATH] [--json|--format json]`**: Stage 2 の非実行 `module-info` クエリと静的ホスト呼び出し検査により、対象ソース・パッケージおよび解決済み依存パッケージの宣言エフェクトと必要な権限種別・呼び出し位置を一覧表示します。変数・文字列補間など静的に具体値を判定できない対象は推測せず、明示的に `unknown` として報告します。
+- **`shiki policy check [PATH] --policy FILE [--target interpreter|native|wasi|wasm|wasip2] [--json|--format json]`**: `compiler_host.rs` が提供するターゲット別ポリシー検証器（`native` / `wasi`・`wasm`・`wasip2` / `interpreter`）をそのまま再利用してポリシーファイルを検証したうえで、不足権限・未許可の具体値・ターゲット未対応操作（非ゼロ終了）・静的に確定できない `unknown` 対象（警告）・プログラムが使用しない過剰／未使用の許可（警告）を実行前に診断します。
+- **JSON 出力先とハンドラ解析**: `--json` / `--format json` の診断レポート（`policy check` の検証失敗による終了コード 1 を含む）は標準出力に出力されます。CLI の引数エラー（終了コード 2）やソース読み込み・構文解析エラーの JSON は標準エラーに出力されます。ホストハンドラ解析は安全側（関数内解析）で行われ、ハンドラに渡す直接のタスク呼び出し（例: `Fs.handle_read(Fs.read_text(...), cb)` や `Db.handle(Db.begin(...), cb)`）のみを差し替え済みとみなし、先に評価される引数式や `Clock.handle(tick(), ...)` / `Db.handle(txn(), cb)` 内の別関数本体は保守的に要求権限として報告します。
+
+```sh
+shiki policy explain app.shiki
+shiki policy explain . --json
+shiki policy check app.shiki --policy policy.json --target native
+shiki policy check app.shiki --policy policy.json --target wasi --json
+shiki policy check . --policy policy.json --target interpreter --locked --offline
+```
 
 ### Stage 2 Unified CLI (ADR 0309)
 
@@ -359,7 +377,7 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 | --- | --- |
 | `SHK-L001` / `SHK-L002` | 閉じ忘れ、エスケープ、数値の範囲 |
 | `SHK-F001` | 整形でトークンが変化するため処理を停止。元のコードを確認 |
-| `SHK-W001`〜`SHK-W010` | `shiki lint` の警告: 未使用の引数・ローカル変数（`W003`）・`import`（`W005`、`import a.{X, Y}` は選んだ名前ごと）、整形の差（`W002`）、再代入されない `let mut`（`W004`）、使われない非公開の関数（`W006`）、到達しないコード（`W007`）、無効な `// shiki-allow`（`W008`）、前の整数の範囲とリテラルがすべての値を覆うため到達しない `match` の腕（`W009`）、`Map` にすると同じキーの組を失う `group_by_key`（`W010`） |
+| `SHK-W001`〜`SHK-W011` | `shiki lint` の警告: 未使用の引数・ローカル変数（`W003`）・`import`（`W005`、`import a.{X, Y}` は選んだ名前ごと）、整形の差（`W002`）、再代入されない `let mut`（`W004`）、使われない非公開の関数（`W006`）、到達しないコード（`W007`）、無効な `// shiki-allow`（`W008`）、前の整数の範囲とリテラルがすべての値を覆うため到達しない `match` の腕（`W009`）、`Map` にすると同じキーの組を失う `group_by_key`（`W010`）、Stage 2 が検出する `Result` 戻り値の無言破棄（`W011` / `unused_result`） |
 | `SHK-D001` / `SHK-D002` | `shiki debug` のステップ上限、ファイルの範囲外の `--break` |
 | `SHK-P001` | 括弧、区切り、対応している構文 |
 | `SHK-N001` / `SHK-N002` | 未定義の名前、同名の宣言 |
@@ -419,6 +437,8 @@ Native は Cranelift と C99 ランタイムを使用します。拡張標準ラ
 
 `SHK-B007` は警告で、ネイティブまたは WASI Preview 1（`--target wasm`、`--target` 省略時を含む）のビルドに非推奨の `--pipeline legacy`（または `SHIKI_PIPELINE=legacy`）を指定したことを示します。ビルドは成功しますが、生成物は直接出力ではなくインタプリタとソース本文を同梱したものです。移行の手順は [ビルド](../../guide/build/#インタプリタを同梱する方式は非推奨) を参照してください。
 
+`SHK-B008` も `--explain` の注記で、`newtype` の条件や `invariant` の実行時検査を省いたか残したかと、その理由を示します。エラーではありません。[実行時の検査が省かれる場所を確かめる](../../guide/checked-records/#実行時の検査が省かれる場所を確かめる) を参照してください。
+
 ## JSON と終了コード
 
 ```sh
@@ -445,6 +465,6 @@ shiki doctor --format json
 
 配布版の `shiki` は単一の実行ファイルに Stage 2 を組み込みます。`shiki --version --verbose`、`shiki --version --json`、`shiki doctor --format=json`、または `shiki abi` の `stage2Embedded` / `primaryPipeline` で確認できます。通常の Cargo ビルドでは Stage 0 を使い、`shiki doctor` が配布版との違いを警告します。復旧時は `shiki --frontend stage0 check app.shiki` または `SHIKI_FRONTEND=stage0` を指定します。開発時は `SHIKI_STAGE2_BIN` で信頼できる外部 Stage 2 を選べます。
 
-Stage 2 がソースを検査した後、既定のインタープリター実行、パイプライン指定と記録、ポリシー、監視、厳密な証明、言語バインディング、拡張ランタイムは Rust の Host Bridge が担当します。この経路では Rust 側でも再検査することがあります。パッケージ編集、ノートブック、環境確認はホストが直接処理します。単体の Stage 2 は既定でネイティブ実行します。
+Stage 2 がソースを検査した後、既定のインタープリター実行、パイプライン指定と記録、ポリシー、監視、厳密な証明、言語バインディング、拡張ランタイムは Rust の Host Bridge が担当します。この経路では Rust 側でも再検査することがあります。`mcp`（`shiki_inspect` / `shiki_patch`）・`inspect`・`patch`、および `repl` の `:type` 問い合わせは Stage 2 の `analysis` Query API を経由して Phase 17 構文を扱います。`prove` の VC 生成・`repl` の評価・`notebook`・`playground`（Stage 0 Wasm）・`debug`・`profile`・`fuzz` は段階移行中で、未移行の `requires_stage2` 構文を旧 Stage 0 検査器へ黙ってフォールバックせず、明示的な診断（Stage 2 有効時は `SHK-B001`、Stage 0 のみビルドおよび Stage 0 Wasm Playground では `SHK-B002`）で停止します。パッケージ編集・環境確認はホストが直接処理します。単体の Stage 2 は既定でネイティブ実行します。
 
-[ADR 0310](https://github.com/ks250206/shiki-lang/blob/main/specification/0310-stage2-primary-pipeline-and-frozen-stage0-seed.md)
+[ADR 0310](https://github.com/ks250206/shiki-lang/blob/main/specification/0310-stage2-primary-pipeline-and-frozen-stage0-seed.md) / [ADR 0389](https://github.com/ks250206/shiki-lang/blob/main/specification/0389-requires-stage2-routing-and-diagnostics.md) / [ADR 0390](https://github.com/ks250206/shiki-lang/blob/main/specification/0390-stage2-versioned-query-api-and-bundle-effects.md) / [ADR 0408](https://github.com/ks250206/shiki-lang/blob/main/specification/0408-phase17-remaining-subcommands-stage2.md)

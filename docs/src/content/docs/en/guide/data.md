@@ -120,6 +120,76 @@ true
 true
 ```
 
+### Checks the compiler removes
+
+When the surrounding code already proves the condition, the compiler leaves the
+check out of the generated code. You write the same code and get the same result.
+
+```shiki
+newtype Percent = Int where self >= 0 && self <= 100
+
+fn next(x: Int) -> Result[Percent, String] {
+  if 0 <= x && x < 100 {
+    Percent.try_from(x + 1)
+  } else {
+    Percent.try_from(x)
+  }
+}
+
+fn main() effects { Console } {
+  println(next(41).is_ok())
+  println(next(-1).is_ok())
+}
+```
+
+```text title="Output"
+true
+false
+```
+
+`shiki build percent.shiki --target native --explain -o percent` prints one
+`SHK-B008` note for each check:
+
+```text
+percent.shiki:5:5: note[SHK-B008]: check of 'Percent' elided: proven by contextual linear facts (trap-free)
+percent.shiki:7:5: note[SHK-B008]: check of 'Percent' retained: unproven
+```
+
+On line 5, `0 <= x && x < 100` puts `x + 1` between 1 and 100, so no check
+remains. On line 7, `x` is out of range. The check stays and returns `Err`.
+
+The compiler uses branch conditions and their negations, `requires`, `assert`,
+values of other checked types, fields of structs with an `invariant`, integer
+literals, `const N: Nat` values and sums such as `x + 1`. It handles addition,
+subtraction, multiplication by a constant, and division when the sign of the
+divisor is known.
+
+A true condition is not enough: evaluating it must not trap either. With
+`newtype Next = Int where self + 1 > 0`, the check stays after `x > 0`, because
+`self + 1` overflows for the largest `Int`. The program then stops with
+`SHK-R001`, as written. Test `x < 9223372036854775807` as well to remove it.
+
+| After `retained:` | What to do |
+| --- | --- |
+| `unproven` | Test the condition before the call, or keep the check if you need it |
+| `potential Int overflow in predicate` | Bound the value first |
+| `potential division by zero or overflow in predicate` | Test that the divisor is positive |
+| `non-linear / unsupported expression` | Products of variables and text conditions are never removed |
+| `function call in predicate` | Write the condition as an expression |
+| `solver budget exceeded` | The condition is too long to prove. The check works as usual |
+| `in recursion, …` | Recursive code keeps its checks, so that the call depth does not change |
+| `a field can hold a value of any depth, …` | A type with a recursive or function field keeps its checks, so that the value depth does not change |
+| `the failure branch uses …` | The check stays because some targets reject that branch |
+
+`unreachable: no path runs this code` marks a check that only the failure of a
+removed check could reach. The notes describe native code. Core JS and
+`--target interpreter` follow the same rules. The Wasm targets keep every check,
+because each function there also tests how much stack is left.
+
+The decision uses neither Z3 nor results of `shiki prove`, and the same source
+always gives the same decision. Set `SHIKI_OPT_DISABLE=refinement-elision` to
+keep every check. [ADR 0404](https://github.com/ks250206/shiki-lang/blob/main/specification/0404-deterministic-refinement-elision.md) has the full rules.
+
 ## Parallel array operations
 
 `par_map` preserves input positions and `par_filter` preserves the order of

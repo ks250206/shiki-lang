@@ -129,7 +129,7 @@ pub fn method(t: Ty, name: String) -> Option[Ty] {
     "data" => Ty.TyArray(Ty.TyF64),
     "shape" => Ty.TyArray(Ty.TyInt),
     "sum" | "mean" | "max" => Ty.TyF64,
-    "item" if types.shape_size(t) == 1 => Ty.TyF64,
+    "item" if types.exact_size(t) == Some(1) => Ty.TyF64,
     "log" => t,
     "exp" | "sqrt" | "softmax" | "relu" | "tanh" | "stop_gradient" => t,
     "map" => return Some(types.function([types.function([Ty.TyF64], Ty.TyF64)], t)),
