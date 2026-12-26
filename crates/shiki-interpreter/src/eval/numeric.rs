@@ -1203,13 +1203,14 @@ fn execute_ops_from(
             NegF64(d, x) => w[d] = w[x] ^ (1u64 << 63),
             AbsF64(d, x) => w[d] = f(w[x]).abs().to_bits(),
             SqrtF64(d, x) => {
-                let result = f(w[x]).sqrt();
-                w[d] = if result.is_nan() {
-                    f64::from_bits(0x7ff8_0000_0000_0000)
+                // Select the observable bits, as for the binary operations.
+                // Optimized floating-point selection can retain a NaN's sign.
+                let bits = f(w[x]).sqrt().to_bits();
+                w[d] = if bits & i64::MAX as u64 > f64::INFINITY.to_bits() {
+                    0x7ff8_0000_0000_0000
                 } else {
-                    result
-                }
-                .to_bits();
+                    bits
+                };
             }
             SinF64(d, x) => w[d] = crate::fmath::sin(f(w[x])).to_bits(),
             CosF64(d, x) => w[d] = crate::fmath::cos(f(w[x])).to_bits(),
@@ -6960,6 +6961,28 @@ fn main() -> Result[Unit, String] {
             assert_eq!(TEMPLATES.with(Cell::get), templates, "{src}");
             assert_eq!(String::from_utf8(out).unwrap(), expected, "{src}");
         }
+    }
+
+    #[test]
+    fn packed_sqrt_canonicalizes_only_nan_results() {
+        check_one_loop(
+            r#"
+fn main() effects { Console } {
+  let inputs = [-(0.0 / 0.0), -4.0, -0.0, 1.0 / 0.0, 4.0]
+  let mut roots: Array[F64] = []
+  for i in 0..<inputs.len() {
+    // evaluator
+    roots = roots.push(inputs[i].sqrt())
+  }
+  println(roots[0].to_bits())
+  println(roots[1].to_bits())
+  println(roots[2].to_bits())
+  println(roots[3].to_bits())
+  assert roots[4] == 2.0
+}
+"#,
+            "9221120237041090560\n9221120237041090560\n9223372036854775808\n9218868437227405312\n",
+        );
     }
 
     #[test]
