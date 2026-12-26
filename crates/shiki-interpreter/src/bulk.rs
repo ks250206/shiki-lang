@@ -215,13 +215,16 @@ pub fn stencil2d<A: Floats + ?Sized, W: Floats + ?Sized, T>(
     Ok(result)
 }
 
+/// Select the observable integer bits. An optimized floating-point select
+/// can preserve the hardware NaN sign and payload after a square root.
 #[inline(always)]
-fn canon_nan(x: f64) -> f64 {
-    if x.is_nan() {
-        f64::from_bits(0x7ff8_0000_0000_0000)
+pub fn canon_nan(x: f64) -> f64 {
+    let bits = x.to_bits();
+    f64::from_bits(if (bits & i64::MAX as u64) > f64::INFINITY.to_bits() {
+        0x7ff8_0000_0000_0000
     } else {
-        x
-    }
+        bits
+    })
 }
 
 /// The IEEE operation of an elementwise operator `+ - * /` (ADR 0107).

@@ -437,6 +437,123 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn wasi_dense_exchange_high_byte_tails() {
+    if !stage2_available() || !wasmtime_available() {
+        assert!(!require_wasi(), "missing Stage 2 or Wasmtime");
+        return;
+    }
+    // The final request field and the reply independently cover lengths
+    // 0..=9. The v1 envelope adds 34 fixed request bytes. Check both
+    // directions against known encodings so two lane swaps cannot cancel.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("tails.shiki");
+    fs::write(
+        &source,
+        r#"import std.wire
+fn main() effects { Console } {
+  let data = Bytes.from_array([128, 255, 163, 254, 145, 224, 129, 195, 169]).unwrap()
+  let label = Bytes.from_utf8("base64")
+  let expected = ["", "gA==", "gP8=", "gP+j", "gP+j/g==", "gP+j/pE=", "gP+j/pHg", "gP+j/pHggQ==", "gP+j/pHggcM=", "gP+j/pHggcOp"]
+  for n in 0..=9 {
+    let part = data.slice(0, n).unwrap()
+    let encoded = Bytes.from_utf8(expected[n])
+    let a = wire.call_bytes("binary", "decode", [label, part]).unwrap()
+    let b = wire.call_bytes("binary", "encode", [label, encoded]).unwrap()
+    assert a.to_utf8().unwrap() == expected[n]
+    assert b.to_array() == part.to_array()
+  }
+  println("ok")
+}
+"#,
+    )
+    .unwrap();
+    for target in ["wasm", "wasip2"] {
+        let artifact = dir.path().join(format!("{target}.wasm"));
+        let module = inspect_bytes(&build(&source, target, &artifact));
+        assert!(module.memories >= 2, "{target} needs the linked provider");
+        let output = run_artifact(&artifact, target);
+        assert!(output.status.success(), "{target}: {output:?}");
+        assert_eq!(output.stdout, b"ok\n", "{target}");
+    }
+}
+
+#[test]
+fn bigint_and_compressed_utf8_share_the_jit_provider_dispatcher() {
+    if !stage2_available() {
+        assert!(!require_wasi(), "missing Stage 2");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("mixed.shiki");
+    fs::write(
+        &source,
+        r#"import std.compress
+import std.exact
+fn main() effects { Console } {
+  let n = exact.bigint("18446744073709551616").unwrap()
+  let text = "日" + (n + n).format()
+  println(compress.gunzip_text(compress.gzip_text(text).unwrap()).unwrap())
+  println(n * n)
+}
+"#,
+    )
+    .unwrap();
+    let reference = run_stage0(&source, "interpreter");
+    assert!(reference.status.success(), "{reference:?}");
+    for target in ["native", "jit"] {
+        let output = run(&source, target);
+        assert!(output.status.success(), "{target}: {output:?}");
+        assert_eq!(output.stdout, reference.stdout, "{target}");
+    }
+}
+
+#[test]
+fn packed_bigint_matches_the_interpreter() {
+    if !stage2_available() {
+        assert!(!require_wasi(), "missing Stage 2");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    for (name, program) in [
+        ("binary", include_str!("fixtures/bigint_binary.shiki")),
+        ("pidigits", include_str!("fixtures/pidigits.shiki")),
+    ] {
+        let source = directory.path().join(format!("{name}.shiki"));
+        fs::write(&source, program).unwrap();
+        let reference = run_stage0(&source, "interpreter");
+        assert!(reference.status.success(), "{reference:?}");
+        for target in ["native", "jit", "wasm", "wasip2"] {
+            let output = if target == "jit" {
+                run(&source, target)
+            } else {
+                let exe = directory.path().join(format!("{name}-{target}.exe"));
+                if target != "native" && !wasmtime_available() {
+                    assert!(!require_wasi(), "missing Wasmtime");
+                    continue;
+                }
+                let mut command = shiki();
+                cleanup(&mut command);
+                let build = command
+                    .arg("build")
+                    .arg(&source)
+                    .args(["--target", target, "--pipeline", "core", "--no-cache", "-o"])
+                    .arg(&exe)
+                    .output()
+                    .unwrap();
+                assert!(build.status.success(), "{name} {target}: {build:?}");
+                if target == "native" {
+                    Command::new(exe).output().unwrap()
+                } else {
+                    run_artifact(&exe, target)
+                }
+            };
+            assert!(output.status.success(), "{name} {target}: {output:?}");
+            assert_eq!(output.stdout, reference.stdout, "{name} {target}");
+        }
+    }
+}
+
+#[test]
 fn wasi_provider_boundary_roundtrips_and_unused_code_is_stripped() {
     if !wasmtime_available() {
         assert!(!require_wasi(), "missing Wasmtime");
@@ -747,7 +864,7 @@ fn wasi_provider_memory_release() {
     }
     let dir = tempfile::tempdir().unwrap();
 
-    // Leaking the 4100 provider.call outputs (4100 * 8192 bytes), the 33
+    // Leaking the 4100 dense.exchange format outputs (4100 * 8192 bytes), the 33
     // dense.exchange 1 MiB inputs (33 MiB), or the 33 dense.exchange 1 MiB
     // outputs (33 MiB) exceeds the 32 MiB provider memory cap, while a
     // released run returns to the baseline between calls.

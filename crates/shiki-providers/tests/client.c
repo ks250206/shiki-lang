@@ -47,6 +47,17 @@ static void crypto(void) {
     shiki_provider_v1_free(&sealed);
 }
 
+static void bigint_binary(void) {
+    const char min[] = "-9223372036854775808";
+    uint8_t out[32] = {0};
+    size_t len = shiki_bigint_binary("add", 3, min, 20, min, 20, out, sizeof out);
+    assert(len == 17 && out[0] == 1 && out[9] == 1);
+    expect(CALL(exact, S("format"), S("bigint-le"), ((Input){out, len})), S("-18446744073709551616"));
+    assert(!shiki_bigint_binary("add", 3, min, 20, min, 20, out, 16));
+    assert(!shiki_bigint_binary("div", 3, min, 20, "0", 1, out, sizeof out));
+    assert(!shiki_bigint_binary("rem", 3, NULL, 0, min, 20, out, sizeof out));
+}
+
 static void compression(Input encode, Input decode) {
     Buffer compressed=CALL(compress,encode,S("abc"));
     ERROR(compress,decode,B(compressed),S("2"));
@@ -116,6 +127,7 @@ int main(void) {
     ERROR(binary,S("decode"),S("utf-8"),((Input){NULL,1}));
     Input too_many[SHIKI_PROVIDER_MAX_INPUTS+1] = {{0}};
     error(shiki_provider_v1_exact,too_many,SHIKI_PROVIDER_MAX_INPUTS+1);
+    bigint_binary();
     crypto();
     Input named=S("{{(?P<key>[a-z]+)}}");
     expect(CALL(pattern,S("capture_names"),named),S("[null,\"key\"]"));

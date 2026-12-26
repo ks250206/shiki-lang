@@ -914,17 +914,21 @@ class Live(unittest.TestCase):
         self.assertEqual(self.probe(self.SOURCE.replace("COUNT", "10"),
                                     arm=Silent("x", self.arm.cli, self.arm.stage2, None))[1], {"route_missing"})
 
-    def test_real_fallback(self):
-        # Native Core has no `Simd` type (#652), so the host route compiles this program and it runs correctly.
+    def test_real_native_refusal(self):
+        # ADR 0368. Unsupported native builds must leave no executable on either route.
         source = """fn main() effects { Console } {
   let v: Simd[Int, 4] = Simd.splat(2)
   println(v.reduce_add() == 8)
 }
 """
         row, kinds = self.probe(source)
-        self.assertEqual(row["routes"]["auto"]["actualRoute"], "legacy_fallback")
-        self.assertEqual(row["routes"]["core"]["actualRoute"], "unsupported")
-        self.assertEqual(kinds, {"fallback", "route_refused"})
+        for requested in ("auto", "core"):
+            route = row["routes"][requested]
+            self.assertEqual(route["actualRoute"], "unsupported")
+            self.assertEqual(route["frontend"], "stage2")
+            self.assertIsNone(route["binarySha256"])
+        self.assertEqual(kinds, {"route_refused"})
+        self.assertEqual(len(row["failures"]), 2)
 
 
 if __name__ == "__main__":

@@ -23,12 +23,13 @@ const result = { compileNs, node: process.versions.node, v8: process.versions.v8
 if (mode === "run") {
   let text = "";
   const [loaded, instantiateNs] = await timed(() => instantiate(module, {
+    permissions: { async: true },
     stdout: s => { text += s; },
     stderr: s => writeSync(2, s),
   }));
   const call = async () => {
     text = "";
-    const [, ns] = await timed(() => loaded.instance.exports.main());
+    const [, ns] = await timed(() => loaded.host.main());
     return [text, ns];
   };
   const [first, firstNs] = await call();

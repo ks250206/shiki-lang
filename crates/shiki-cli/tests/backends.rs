@@ -2516,6 +2516,59 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
+fn native_parallel_workers_preserve_the_shared_update_input() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("shared.shiki");
+    let app = dir.path().join("shared.exe");
+    fs::write(
+        &source,
+        r#"fn main() effects { Console } {
+  let seed = [1,2,3,4]
+  let mut xs: Array[Int] = []
+  for i in 0..<4096 { xs = xs.push(i) }
+  let ys = xs.par_map(fn(i) {
+    let mut out = seed
+    for j in 0..<seed.len() { out[j] = seed[j] + i }
+    out[0] + out[3]
+  })
+  let mut total = 0
+  for k in 0..<ys.len() { total += ys[k] }
+  println(total)
+  println(seed[3])
+}
+"#,
+    )
+    .unwrap();
+    let build = shiki_command()
+        .arg("build")
+        .arg(&source)
+        .args(["--target", "native", "--pipeline", "core", "-o"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let out = Command::new(app)
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .env("SHIKI_DATA_THREADS", "2")
+        .env("SHIKI_DATA_GRAIN_NS", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    // Sum (2*i + 5) over 4096 elements. The captured seed must survive.
+    assert_eq!(out.stdout, b"16793600\n4\n");
+    let stats = String::from_utf8(out.stderr).unwrap();
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+        assert!(stats.contains("parallel_workers=2 "), "{stats}");
+    }
+    let (alloc, free) = stats
+        .lines()
+        .find_map(|l| l.strip_prefix("alloc_count="))
+        .and_then(|l| l.split_once(" free_count="))
+        .unwrap();
+    assert_eq!(alloc, free, "{stats}");
+}
+
+#[test]
 fn native_copy_structs_parallel_tasks_and_sort_by_match_interpreter() {
     let dir = tempdir().unwrap();
 

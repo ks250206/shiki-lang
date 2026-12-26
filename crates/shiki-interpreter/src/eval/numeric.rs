@@ -1202,7 +1202,7 @@ fn execute_ops_from(
             NeF64(d, x, y) => w[d] = u64::from(f(w[x]) != f(w[y])),
             NegF64(d, x) => w[d] = w[x] ^ (1u64 << 63),
             AbsF64(d, x) => w[d] = f(w[x]).abs().to_bits(),
-            SqrtF64(d, x) => w[d] = f(w[x]).sqrt().to_bits(),
+            SqrtF64(d, x) => w[d] = crate::bulk::canon_nan(f(w[x]).sqrt()).to_bits(),
             SinF64(d, x) => w[d] = crate::fmath::sin(f(w[x])).to_bits(),
             CosF64(d, x) => w[d] = crate::fmath::cos(f(w[x])).to_bits(),
             ExpF64(d, x) => w[d] = crate::fmath::exp(f(w[x])).to_bits(),
@@ -6952,6 +6952,28 @@ fn main() -> Result[Unit, String] {
             assert_eq!(TEMPLATES.with(Cell::get), templates, "{src}");
             assert_eq!(String::from_utf8(out).unwrap(), expected, "{src}");
         }
+    }
+
+    #[test]
+    fn packed_sqrt_canonicalizes_only_nan_results() {
+        check_one_loop(
+            r#"
+fn main() effects { Console } {
+  let inputs = [-(0.0 / 0.0), -4.0, -0.0, 1.0 / 0.0, 4.0]
+  let mut roots: Array[F64] = []
+  for i in 0..<inputs.len() {
+    // evaluator
+    roots = roots.push(inputs[i].sqrt())
+  }
+  println(roots[0].to_bits())
+  println(roots[1].to_bits())
+  println(roots[2].to_bits())
+  println(roots[3].to_bits())
+  assert roots[4] == 2.0
+}
+"#,
+            "9221120237041090560\n9221120237041090560\n9223372036854775808\n9218868437227405312\n",
+        );
     }
 
     #[test]

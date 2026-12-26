@@ -123,9 +123,90 @@ pub(super) fn inlined(
         }
 }
 
+fn arithmetic(op: Intrinsic) -> bool {
+    use Intrinsic::*;
+    matches!(op, F64Add | F64Sub | F64Mul | F64Div | F64Sqrt)
+}
+
+/// NaNs in these registers can only be arithmetic NaNs. Carry them through
+/// loops initialized with numeric constants. At a merge with an arbitrary
+/// input (including from_bits or a projected payload), clean only the
+/// arithmetic predecessor. This keeps the raw input bit-exact even on a
+/// zero-trip loop. Never mark the entry parameters of a tail-recursive call.
+pub(super) fn deferred(f: &Function) -> BTreeSet<ValueId> {
+    let mut pending = BTreeSet::new();
+    let mut finite = BTreeSet::new();
+    for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+        match i.op {
+            Op::Intrinsic(op, _) if arithmetic(op) => {
+                pending.insert(i.result.id);
+            }
+            Op::Literal(Literal::F64(bits)) if !f64::from_bits(bits).is_nan() => {
+                finite.insert(i.result.id);
+            }
+            _ => {}
+        }
+    }
+    if pending.is_empty() {
+        return pending;
+    }
+    let mut users = BTreeMap::<_, Vec<_>>::new();
+    let mut reject = vec![];
+    for block in f.blocks.iter().skip(1) {
+        for d in &block.params {
+            if d.ty == IrTy::F64 {
+                pending.insert(d.id);
+            }
+        }
+    }
+    for block in &f.blocks {
+        for edge in ir::opt::cse::edges(&block.terminator.as_ref().unwrap().kind) {
+            let params = &f.blocks[edge.target.0].params;
+            let (payload, args) = params.split_at(params.len() - edge.args.len());
+            reject.extend(payload.iter().map(|d| d.id));
+            for (d, &v) in args.iter().zip(&edge.args) {
+                if pending.contains(&d.id) && !finite.contains(&v) {
+                    if pending.contains(&v) {
+                        users.entry(v).or_default().push(d.id);
+                    } else {
+                        reject.push(d.id);
+                    }
+                }
+            }
+        }
+    }
+    while let Some(id) = reject.pop() {
+        if pending.remove(&id)
+            && let Some(next) = users.remove(&id)
+        {
+            reject.extend(next);
+        }
+    }
+    pending
+}
+
 impl<M: Module> Slots<'_, '_, M> {
-    pub(super) fn read(&mut self, id: ValueId) -> Value {
+    fn raw(&mut self, id: ValueId) -> Value {
         self.body.b.use_var(self.regs[&id].var)
+    }
+
+    // All reads except further arithmetic and proven SSA transfers observe
+    // canonical bits. This includes spills, dense stores and direct calls.
+    pub(super) fn read(&mut self, id: ValueId) -> Value {
+        let value = self.raw(id);
+        if self.deferred.contains(&id) {
+            canonical_nan(&mut self.body.b, value)
+        } else {
+            value
+        }
+    }
+
+    pub(super) fn edge_value(&mut self, dst: ValueId, src: ValueId) -> Value {
+        if self.deferred.contains(&dst) {
+            self.raw(src)
+        } else {
+            self.read(src)
+        }
     }
 
     pub(super) fn define(&mut self, id: ValueId, value: Value) {
@@ -158,11 +239,14 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn load(&mut self, id: ValueId, offset: i32, ty: Type) -> Value {
+        if let Some(value) = self.heap_load(id, offset) {
+            return value;
+        }
         let addr = self.address(id);
         self.body
             .b
             .ins()
-            .load(ty, MemFlagsData::new(), addr, offset)
+            .load(ty, MemFlagsData::trusted(), addr, offset)
     }
 
     // Entry arguments, switch projections and successful runtime results
@@ -322,7 +406,11 @@ impl<M: Module> Slots<'_, '_, M> {
         if !self.regs.contains_key(&first) {
             return None;
         }
-        let x = self.read(first);
+        let x = if arithmetic(op) {
+            self.raw(first)
+        } else {
+            self.read(first)
+        };
         let b = &mut self.body.b;
         Some(match op {
             CharCode => x,
@@ -347,34 +435,128 @@ impl<M: Module> Slots<'_, '_, M> {
                     IntBitAnd => b.ins().band(x, y),
                     IntBitOr => b.ins().bor(x, y),
                     IntBitXor => b.ins().bxor(x, y),
-                    F64Add | F64Sub | F64Mul | F64Div => {
-                        let r = match op {
-                            F64Add => b.ins().fadd(x, y),
-                            F64Sub => b.ins().fsub(x, y),
-                            F64Mul => b.ins().fmul(x, y),
-                            F64Div => b.ins().fdiv(x, y),
-                            _ => unreachable!(),
-                        };
-                        canonical_nan(b, r)
-                    }
+                    F64Add => b.ins().fadd(x, y),
+                    F64Sub => b.ins().fsub(x, y),
+                    F64Mul => b.ins().fmul(x, y),
+                    F64Div => b.ins().fdiv(x, y),
                     _ => return None,
                 }
             }
         })
     }
 
-    // Called only on the first taken edge, after the original guard and
-    // edge transfers. The same view pointer dominates every specialized load.
-    pub(super) fn dispatch(&mut self, l: &version::Loop) -> Value {
-        let data = self.load(l.source, PTR, I64);
-        let owner = self.load(l.source, OWNER, I64);
+    // Enter after the non-empty guard. A shared target takes the ordinary
+    // CoW path for this iteration and retries with the resulting owner.
+    pub(super) fn dispatch(&mut self, l: &version::Loop) -> version::Promotion {
+        let mut promotion = version::Promotion {
+            guarded: l.arrays.guarded.clone(),
+            ..Default::default()
+        };
+        let fallback = self.body.b.create_block();
+        let bound = self.read(l.bound);
+        for (pos, (&source, &lane)) in l.arrays.lanes.iter().enumerate() {
+            let len = self.load(source, LEN, I64);
+            // Do not touch the Header of a possibly empty second input.
+            if Some(source) != l.exact {
+                let b = &mut self.body.b;
+                let valid = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, len, bound);
+                let inspect = b.create_block();
+                b.ins().brif(valid, inspect, &[], fallback, &[]);
+                b.switch_to_block(inspect);
+            }
+            let data = self.load(source, PTR, I64);
+            let owner = self.load(source, OWNER, I64);
+            let writable = if Some(source) == l.arrays.write {
+                let borrowed = self.load(source, BORROWED, I32);
+                Some(self.unique_buffer(owner, data, borrowed))
+            } else {
+                None
+            };
+            let b = &mut self.body.b;
+            let width = b
+                .ins()
+                .load(I64, MemFlagsData::trusted(), owner, LANE_WIDTH);
+            let hit = b.ins().icmp_imm_s(IntCC::Equal, width, lane.width());
+            let hit = writable.map_or(hit, |ok| b.ins().band(hit, ok));
+            let last = pos + 1 == l.arrays.lanes.len();
+            let next = if last {
+                l.blocks[&l.first]
+            } else {
+                b.create_block()
+            };
+            b.ins().brif(hit, next, &[], fallback, &[]);
+            if !last {
+                b.switch_to_block(next);
+            }
+            promotion
+                .buffers
+                .insert(source, version::Buffer { lane, data, len });
+        }
+        self.body.b.switch_to_block(fallback);
+        promotion
+    }
+
+    fn unique_buffer(&mut self, owner: Value, data: Value, borrowed: Value) -> Value {
         let b = &mut self.body.b;
-        let width = b.ins().load(I64, MemFlagsData::new(), owner, LANE_WIDTH);
-        let hit = b.ins().icmp_imm_s(IntCC::Equal, width, l.lane.width());
-        let fallback = b.create_block();
-        b.ins().brif(hit, l.blocks[&l.first], &[], fallback, &[]);
-        b.switch_to_block(fallback);
-        data
+        let flags = MemFlagsData::trusted();
+        let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
+        let base = b.ins().load(I64, flags, owner, FIELDS);
+        let full = b.ins().icmp(IntCC::Equal, data, base);
+        let strong = if let Some(flag) = self.body.rt.worker_flag {
+            // Same one-way publication as memory.c. No flag import at all
+            // for programs which cannot start workers (#767).
+            let global = self.body.m.declare_data_in_func(flag, b.func);
+            let addr = b.ins().symbol_value(I64, global);
+            let started = b.ins().atomic_load(I32, flags, addr);
+            let serial = b.create_block();
+            let shared = b.create_block();
+            let join = b.create_block();
+            let count = b.append_block_param(join, I64);
+            b.ins().brif(started, shared, &[], serial, &[]);
+            b.switch_to_block(serial);
+            let plain = b.ins().load(I64, flags, owner, 0);
+            b.ins().jump(join, &[plain.into()]);
+            b.switch_to_block(shared);
+            let atomic = b.ins().atomic_load(I64, flags, owner);
+            b.ins().jump(join, &[atomic.into()]);
+            b.switch_to_block(join);
+            count
+        } else {
+            b.ins().load(I64, flags, owner, 0)
+        };
+        let unique = b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
+        let ok = b.ins().band(owned, full);
+        b.ins().band(ok, unique)
+    }
+
+    pub(super) fn promoted_update(&mut self, source: ValueId, index: ValueId, item: ValueId) {
+        let version::Buffer { lane, data, .. } = self.promoted.buffers[&source];
+        self.elided.0 += 1;
+        let at = self.read(index);
+        let value = self.read(item);
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::trusted();
+        let off = b.ins().imul_imm_s(at, lane.width());
+        let elem = b.ins().iadd(data, off);
+        match lane {
+            version::Lane::Bool => {
+                b.ins().istore8(flags, value, elem, 0);
+            }
+            version::Lane::F32 => {
+                let single = b.ins().fdemote(F32, value);
+                b.ins().store(flags, single, elem, 0);
+            }
+            _ => {
+                b.ins().store(flags, value, elem, 0);
+            }
+        }
+    }
+
+    fn sequence_len(&mut self, source: ValueId) -> Value {
+        match self.promoted.buffers.get(&source) {
+            Some(buffer) => buffer.len,
+            None => self.load(source, LEN, I64),
+        }
     }
 
     fn indexed(
@@ -387,16 +569,14 @@ impl<M: Module> Slots<'_, '_, M> {
     ) -> Result<Value, Error> {
         let bytes = matches!(i.op, Op::Intrinsic(Intrinsic::StrByte, _));
         let at = self.read(index);
-        // Issue #607: the final Core proved 0 <= index < len for this very
-        // Index of this sequence. Omit only the comparison and its cold
-        // diagnostic edge. Never apply the fact to a StrByte.
-        if !bytes
-            && matches!(i.op, Op::Index(a, k) if a == source && k == index)
-            && self.proofs.in_bounds.contains(&i.result.id)
+        // Facts are keyed by the exact access, including the separate
+        // ByteLength proof for UTF-8 byte offsets.
+        if self.proofs.in_bounds.contains(&i.result.id)
+            || self.promoted.guarded.contains(&i.result.id)
         {
             self.elided.0 += 1;
         } else {
-            let len = self.load(source, LEN, I64);
+            let len = self.sequence_len(source);
             let bad = self
                 .body
                 .b
@@ -405,23 +585,33 @@ impl<M: Module> Slots<'_, '_, M> {
             let ok = self.cold(bad);
             // Only the error path needs the index Slot for the formatted diagnostic.
             // Do not mark it synchronized on the success path.
-            self.spill(index);
-            // The failed check never writes a result. Its scalar destination
-            // may not even have a Slot, so name the index instead.
-            let dst = self.map.get(i.result.id).unwrap_or(self.map.slot(index));
-            let site = self.site(i.result.span, dst, 0, &[source, index], &[])?;
-            self.operation(site, if bytes { 41 } else { 15 });
+            if self.heap.is_some() {
+                self.stage(&[source, index])?;
+                let site = self.body.site(i.result.span, 0, 0, &[1, 2], &[])?;
+                self.operation(site, if bytes { 41 } else { 15 });
+            } else {
+                self.spill(index);
+                // The failed check never writes a result. Its scalar destination
+                // may not even have a Slot, so name the index instead.
+                let dst = self.map.get(i.result.id).unwrap_or(self.map.slot(index));
+                let site = self.site(i.result.span, dst, 0, &[source, index], &[])?;
+                self.operation(site, if bytes { 41 } else { 15 });
+            }
             self.body.b.ins().jump(failure, &[]);
             self.body.b.switch_to_block(ok);
         }
 
-        if let Some((lane, data)) = self.lane {
+        if let Some(&version::Buffer { lane, data, .. }) = self.promoted.buffers.get(&source) {
             let b = &mut self.body.b;
-            let flags = MemFlagsData::new();
+            let flags = MemFlagsData::trusted();
             let off = b.ins().imul_imm_s(at, lane.width());
             let elem = b.ins().iadd(data, off);
             return Ok(match lane {
-                version::Lane::Int => b.ins().load(I64, flags, elem, 0),
+                version::Lane::Int | version::Lane::F64 => b.ins().load(ty, flags, elem, 0),
+                version::Lane::F32 => {
+                    let v = b.ins().load(F32, flags, elem, 0);
+                    b.ins().fpromote(F64, v)
+                }
                 version::Lane::Bool => b.ins().uload8(I64, flags, elem, 0),
             });
         }
@@ -496,26 +686,24 @@ impl<M: Module> Slots<'_, '_, M> {
         let data = self.load(source, PTR, I64);
         let owner = self.load(source, OWNER, I64);
         let borrowed = self.load(source, BORROWED, I32);
+        let writable = self.unique_buffer(owner, data, borrowed);
         let b = &mut self.body.b;
-        let flags = MemFlagsData::new();
+        let flags = MemFlagsData::trusted();
         let limit = if index.is_some() {
             len
         } else {
             b.ins().load(I64, flags, owner, CAPACITY)
         };
-        let fits = b.ins().icmp(IntCC::UnsignedLessThan, at, limit);
-        let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
+        let fits = if index.is_some() && self.proofs.in_bounds.contains(&i.result.id) {
+            self.elided.0 += 1;
+            None
+        } else {
+            Some(b.ins().icmp(IntCC::UnsignedLessThan, at, limit))
+        };
         let stride = b.ins().load(I64, flags, owner, LANE_WIDTH);
         let dense = b.ins().icmp_imm_s(IntCC::Equal, stride, width);
-        let base = b.ins().load(I64, flags, owner, FIELDS);
-        let full = b.ins().icmp(IntCC::Equal, data, base);
-        // Header.strong is atomic in programs using parallel workers.
-        let strong = b.ins().atomic_load(I64, flags, owner);
-        let unique = b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
-        let ok = b.ins().band(fits, owned);
+        let ok = fits.map_or(writable, |fits| b.ins().band(fits, writable));
         let ok = b.ins().band(ok, dense);
-        let ok = b.ins().band(ok, full);
-        let ok = b.ins().band(ok, unique);
         let fast = b.create_block();
         let slow = b.create_block();
         let join = b.create_block();
@@ -541,7 +729,8 @@ impl<M: Module> Slots<'_, '_, M> {
             // A dead result without an owner leaves its word, inner kind and
             // borrow mark behind. Every other writer replaces a whole Slot.
             b.ins().store(flags, zero, dst, 0);
-            b.ins().store(flags, zero, dst, BORROWED);
+            // BORROWED is only 4-byte aligned.
+            b.ins().store(MemFlagsData::new(), zero, dst, BORROWED);
         }
         b.ins().store(flags, array, dst, KIND);
         b.ins().store(flags, owner, dst, OWNER);
@@ -638,7 +827,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.body.b.ins().uextend(I64, bit)
             }
             Op::Length(x) if matches!(plan.values[&x], Repr::Array | Repr::Slice) => {
-                self.load(x, LEN, I64)
+                self.sequence_len(x)
             }
             Op::ByteLength(x) => self.load(x, LEN, I64),
             Op::Field(x, k) | Op::Capture(x, k) => {

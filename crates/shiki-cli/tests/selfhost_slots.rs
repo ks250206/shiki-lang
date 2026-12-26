@@ -338,10 +338,18 @@ fn coroutines_share_slots_on_the_shipped_route() {
     check(&COROUTINES, false);
 }
 
+#[derive(Clone, Copy)]
+enum Boundary {
+    Composite,
+    Scalar,
+    Slot,
+}
+
 /// Issue #610: options of scalars in frameless calls, then traps, the call
-/// depth limit and owners that stay live in the caller. The last program has
-/// no such option, so the switch must not change a byte of it.
-const DIRECT: [(&str, &str, bool); 5] = [
+/// depth limit and owners that stay live in the caller. ADR 0425 also
+/// changes how private scalar calls return results. The effectful control
+/// keeps the Slot ABI in both builds and must stay byte-identical.
+const DIRECT: [(&str, &str, Boundary); 6] = [
     (
         "options",
         r#"fn half(n: Int) -> Option[Int] { if n % 2 == 0 { Some(n / 2) } else { None } }
@@ -375,42 +383,52 @@ fn main() effects { Console } {
   println(xs)
 }
 "#,
-        true,
+        Boundary::Composite,
     ),
+    // Keep both trapping divisions behind a real Option call. A recursive
+    // relay cannot be inlined, even at the depth-zero call from seen.
     (
         "option_trap",
-        r#"fn div(n: Int, d: Option[Int]) -> Option[Int] { match d { Some(x) => Some(n / x), None => None } }
-fn relay(n: Int, d: Option[Int]) -> Option[Int] { let r = div(n, d); match r { Some(x) => Some(x + 1), None => r } }
-fn seen(o: Option[Array[String]], n: Int) -> Int { match o { Some(_) => 6 / n, None => 0 } }
+        r#"fn relay(n: Int, d: Option[Int], depth: Int) -> Option[Int] {
+  if depth == 0 { return match d { Some(x) => Some(n / x), None => None } }
+  let r = relay(n, d, depth - 1)
+  match r { Some(x) => Some(x + 1), None => r }
+}
+fn seen(o: Option[Array[String]], n: Int) -> Int {
+  match o { Some(_) => relay(6, Some(n), 0).unwrap_or(0), None => 0 }
+}
 fn work(tag: String, d: Int) -> Option[Int] effects { Console } {
   let kept = [f"{tag}!", "kept"]
   let mut last: Option[Int] = Some(5)
   defer { println(kept) }
   defer { println(last) }
-  last = relay(9, Some(3))
+  last = relay(9, Some(3), 1)
   println(seen(Some(kept[0..<1]), d + 1))
   println(seen(Some([f"moved {d}"]), d))
-  last = relay(9, Some(d))
+  last = relay(9, Some(d), 1)
   last
 }
 fn main() effects { Console } { println(work("a", 2)); println(work("b", 0)) }
 "#,
-        true,
+        Boundary::Composite,
     ),
     (
         "option_relay_trap",
-        r#"fn div(n: Int, d: Option[Int]) -> Option[Int] { match d { Some(x) => Some(n / x), None => None } }
-fn relay(n: Int, d: Option[Int]) -> Option[Int] { let r = div(n, d); match r { Some(x) => Some(x + 1), None => r } }
+        r#"fn relay(n: Int, d: Option[Int], depth: Int) -> Option[Int] {
+  if depth == 0 { return match d { Some(x) => Some(n / x), None => None } }
+  let r = relay(n, d, depth - 1)
+  match r { Some(x) => Some(x + 1), None => r }
+}
 fn main() effects { Console } {
   let kept = [f"owner{1}"]
   let mut last: Option[Int] = Some(5)
   defer { println(kept) }
   defer { println(last) }
-  last = relay(9, Some(3))
-  last = relay(9, Some(0))
+  last = relay(9, Some(3), 1)
+  last = relay(9, Some(0), 1)
 }
 "#,
-        true,
+        Boundary::Composite,
     ),
     (
         "option_depth",
@@ -424,7 +442,7 @@ fn main() effects { Console } {
   println(down(0, None))
 }
 "#,
-        true,
+        Boundary::Composite,
     ),
     (
         "scalars",
@@ -432,7 +450,16 @@ fn main() effects { Console } {
 fn odd(n: Int) -> Bool { if n == 0 { false } else { even(n - 1) } }
 fn main() effects { Console } { println([1]); println(even(31)) }
 "#,
-        false,
+        Boundary::Scalar,
+    ),
+    (
+        "slot_only",
+        r#"fn emit(n: Int) effects { Console } {
+  if n == 0 { println(n) } else { emit(n - 1) }
+}
+fn main() effects { Console } { emit(31) }
+"#,
+        Boundary::Slot,
     ),
 ];
 
@@ -463,8 +490,9 @@ fn direct_options_match_the_slot_boundary_on_the_shipped_route() {
     stage1::build(&stage);
     let san = sanitizer(dir);
     let wide = WIDE.replace("CALLS", &"    x = flip(x)\n".repeat(128));
-    let wide = ("option_wide", wide.as_str(), true);
-    for (name, source, composite) in DIRECT.into_iter().chain([wide]) {
+    let wide = ("option_wide", wide.as_str(), Boundary::Composite);
+    for (name, source, boundary) in DIRECT.into_iter().chain([wide]) {
+        let composite = matches!(boundary, Boundary::Composite);
         fs::write(dir.join(format!("{name}.shiki")), source).unwrap();
         // The same output name: an object may record its own path.
         let make = |disable: &str, keep: &str, instrument| {
@@ -487,7 +515,18 @@ fn direct_options_match_the_slot_boundary_on_the_shipped_route() {
             "{name}"
         );
         let bytes = |exe: &str| fs::read(dir.join(exe)).unwrap();
-        assert_eq!(bytes("new.exe") == bytes("old.exe"), !composite, "{name}");
+        if !composite {
+            assert_eq!(
+                on["scalar"] > 0,
+                matches!(boundary, Boundary::Scalar),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            bytes("new.exe") == bytes("old.exe"),
+            matches!(boundary, Boundary::Slot),
+            "{name}"
+        );
         let (new, old) = (run(dir, "new.exe", false), run(dir, "old.exe", false));
         same(name, &new, &old);
         let reference = command(Path::new(env!("CARGO_BIN_EXE_shiki")), dir)

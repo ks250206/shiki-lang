@@ -1,6 +1,6 @@
-// Portable browser & edge WasmGC host runtime (ADR 0283, ADR 0288, ADR 0290).
+// Portable browser & edge WasmGC host runtime (ADR 0283, 0288, 0290, 0432).
 // Zero Node-only APIs: uses only Web Standard `TextEncoder`, `TextDecoder`,
-// `DataView`, `Uint8Array`, `WebAssembly`, and optional `globalThis.crypto`.
+// `DataView`, `Uint8Array`, `WebAssembly`, optional clocks, timers and crypto.
 // Works identically in browsers, Cloudflare Workers, Deno, Bun, and Node.js 24+.
 
 import {
@@ -67,6 +67,9 @@ export function requiredCapabilities(module) {
     imports,
     capabilities: {
       json: modules.has("shiki:json"),
+      ...(modules.has("shiki:clock") ? { clock: true } : {}),
+      ...(modules.has("shiki:async") || modules.has("shiki:clock")
+        || WebAssembly.Module.customSections(module, "shiki.async").length ? { async: true } : {}),
       regex: modules.has("shiki:regex"),
       crypto: modules.has("shiki:crypto"),
       // The other compute domains (ADR 0357) appear only when they are needed.
@@ -117,6 +120,67 @@ function xid(code, bit) {
     else hi = mid;
   }
   return (xidRanges[lo] & bit) !== 0;
+}
+
+function monotonicMillis() {
+  const ms = globalThis.performance?.now?.();
+  if (!Number.isFinite(ms) || ms < 0) throw new WasmGcHostError("SHK-B002", "invalid monotonic clock");
+  return ms;
+}
+
+// ADR 0432. Split the conversion at whole milliseconds so a long-lived
+// host never rounds a large integral nanosecond count through Number.
+function clockImports(denied) {
+  let origin, last = 0n;
+  return {
+    now_millis() {
+      if (denied) return -1n;
+      const ms = Date.now();
+      if (!Number.isSafeInteger(ms) || ms < 0) throw new WasmGcHostError("SHK-B002", "invalid wall clock");
+      return BigInt(ms);
+    },
+    monotonic_nanos() {
+      if (denied) return -1n;
+      const ms = monotonicMillis();
+      origin ??= ms;
+      const elapsed = ms - origin;
+      const whole = Math.floor(elapsed);
+      const ns = BigInt(whole) * 1000000n + BigInt(Math.round((elapsed - whole) * 1e6));
+      if (ns > 0x7fffffffffffffffn) throw new WasmGcHostError("SHK-B002", "monotonic clock overflow");
+      if (ns > last) last = ns;
+      return last;
+    },
+  };
+}
+
+// There is at most one live timer, for the next deadline of the entire
+// executor. A host can wake early, so check again before resuming Wasm.
+function waitForTimer(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (typeof setTimeout !== "function" || typeof clearTimeout !== "function") {
+      throw new WasmGcHostError("SHK-B002", "host timers unavailable");
+    }
+    const end = monotonicMillis() + ms;
+    let timer;
+    function finish(error) {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      if (error !== undefined) reject(error);
+      else resolve();
+    }
+    function abort() { finish(signal.reason); }
+    function wake() {
+      try {
+        clearTimeout(timer);
+        const left = end - monotonicMillis();
+        if (left > 0) timer = setTimeout(wake, Math.ceil(left));
+        else finish();
+      } catch (error) { finish(error); }
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    else wake();
+  });
 }
 
 export function createHost(options = {}) {
@@ -329,6 +393,10 @@ export function createHost(options = {}) {
     frame(id) {
       // A new entry. An earlier one can have left its trap behind.
       if (id === -0x80000000) {
+        if ((timerModule || running) && !entering) {
+          throw new WasmGcHostError("SHK-B002", "use await host.main() for timer modules and avoid re-entry");
+        }
+        entering = false;
         stack.length = marks.length = bytes.length = 0;
         output = "";
         pending = false;
@@ -435,6 +503,27 @@ export function createHost(options = {}) {
   };
 
   const imports = { "shiki:host": shikiHost };
+  if (permissions.clock === true) imports["shiki:clock"] = clockImports(options.denyClockReads);
+  // The driver yields between polls, outside all user frames. Only this
+  // instance's private token means suspension. Traps keep their own path.
+  const suspended = {};
+  let delay, running = false, entering = false, timerModule = false, promisingMain;
+  const jspi = typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
+  function timerDelay(ms) {
+    if (!running || ms < 0n || ms > 10000n) throw new WasmGcHostError("SHK-B002", "invalid timer request");
+    return Number(ms);
+  }
+  if (permissions.async === true) imports["shiki:async"] = {
+    wait(ms) {
+      delay = timerDelay(ms);
+      throw suspended;
+    },
+    // A nested Task.run cannot unwind its caller. Never advance the
+    // executor's shared time until this wait actually completes.
+    wait_nested: jspi
+      ? new WebAssembly.Suspending(ms => waitForTimer(timerDelay(ms), options.signal))
+      : () => { throw new WasmGcHostError("SHK-B002", "nested Task.sleep requires WebAssembly Promise Integration"); },
+  };
   if (permissions.json) imports["shiki:json"] = createJsonHost(bridge);
   if (permissions.regex) imports["shiki:regex"] = createRegexHost(bridge);
   if (permissions.crypto) imports["shiki:crypto"] = createCryptoHost(bridge);
@@ -450,6 +539,24 @@ export function createHost(options = {}) {
     bind(module, instance) {
       boundModule = module;
       boundExports = instance.exports;
+      const timers = WebAssembly.Module.imports(module).filter(i => i.module === "shiki:async");
+      timerModule = timers.length > 0;
+      promisingMain = jspi && timers.some(i => i.name === "wait_nested")
+        ? WebAssembly.promising(boundExports.main) : null;
+      setStackBudget(instance, options.stackSize, promisingMain !== null);
+    },
+    async main() {
+      if (running) throw new WasmGcHostError("SHK-B002", "main is already running");
+      running = true;
+      try {
+        for (;;) {
+          options.signal?.throwIfAborted();
+          entering = true;
+          try { return promisingMain ? await promisingMain() : boundExports.main(); }
+          catch (error) { if (error !== suspended) throw error; }
+          await waitForTimer(delay, options.signal);
+        }
+      } finally { entering = running = false; }
     },
     polyfillImports() {
       return createJsStringPolyfill(() => boundExports);
@@ -462,6 +569,9 @@ export function createHost(options = {}) {
 // Host callbacks run on the same stack, so leave them 128 KiB. The guest
 // takes 32 KiB more for the cleanups that run after a trap.
 const STACK_RESERVE = (128 + 32) * 1024;
+// WebAssembly.promising runs the entire entry on a separate stack, even
+// before its first wait. Leave headroom below V8's 984 KiB default (ADR 0432).
+const JSPI_STACK_LIMIT = 768 * 1024;
 const PROBE_LIMIT = 4 * 1024 * 1024;
 const PROBE_ARGS = new Array(256).fill(0);
 const PROBE_FRAME = PROBE_ARGS.length * 8;
@@ -484,20 +594,24 @@ function freeStack() {
 
 // The module traps with SHK-R005 before its frames exceed this budget
 // (ADR 0269). `stackSize` is the stack limit in bytes of the calling thread.
-function setStackBudget(instance, stackSize) {
+function setStackBudget(instance, stackSize, usesJSPI) {
   const budget = instance.exports.__shiki_stack;
   if (!(budget instanceof WebAssembly.Global)) return;
   const size = stackSize ?? freeStack();
   if (!Number.isSafeInteger(size) || size <= 0) {
     throw new WasmGcHostError("SHK-B002", "stackSize must be a positive number of bytes");
   }
-  budget.value = Math.min(Math.max(size - STACK_RESERVE, 0), 0x3fffffff);
+  const available = usesJSPI ? Math.min(size, JSPI_STACK_LIMIT) : size;
+  budget.value = Math.min(Math.max(available - STACK_RESERVE, 0), 0x3fffffff);
 }
 
 /** Instantiate a Shiki WasmGC `.wasm` binary with capability enforcement and
  * automatic `wasm:js-string` built-in detection / fallback. Pass `stackSize`
  * in bytes when the thread has more stack than the default, for example with
- * `node --stack-size` or `resourceLimits.stackSizeMb`. */
+ * `node --stack-size` or `resourceLimits.stackSizeMb`. JSPI entries cap
+ * this estimate at 768 KiB before the 160 KiB reserve. For async programs
+ * grant `permissions.async`, plus `permissions.clock` for reads, and call
+ * `await loaded.host.main()`. An optional AbortSignal cancels a timer. */
 export async function instantiate(source, options = {}) {
   const mode = options.jsStringBuiltins ?? "auto";
   const allowPolyfill = options.allowJsStringPolyfill ?? true;
@@ -540,8 +654,9 @@ export async function instantiate(source, options = {}) {
   const host = createHost({ ...options, useJsStrings: capabilities.jsStringBuiltins });
 
   // Enforce explicit host capability permissions before linking.
-  for (const cap of ["json", ...COMPUTE_CAPABILITIES, "formats"]) {
-    if (capabilities[cap] && !host.permissions[cap]) {
+  for (const cap of ["json", ...COMPUTE_CAPABILITIES, "formats", "clock", "async"]) {
+    const grant = host.permissions[cap];
+    if (capabilities[cap] && (cap === "clock" || cap === "async" ? grant !== true : !grant)) {
       throw new WasmGcHostError("SHK-B002", `WasmGC module requires denied host capability 'shiki:${cap}'`);
     }
   }
@@ -573,7 +688,6 @@ export async function instantiate(source, options = {}) {
     throw new WasmGcHostError("SHK-B002", "failed to instantiate WasmGC module: " + e.message, e);
   }
   host.bind(module, instance);
-  setStackBudget(instance, options.stackSize);
   return {
     module,
     instance,
@@ -589,7 +703,7 @@ export async function instantiate(source, options = {}) {
 export async function run(source, options = {}) {
   const loaded = await instantiate(source, options);
   try {
-    loaded.instance.exports.main();
+    await loaded.host.main();
     return {
       ok: true,
       trap: null,

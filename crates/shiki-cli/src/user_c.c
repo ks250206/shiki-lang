@@ -96,7 +96,8 @@ static U user_c_result(Context *ctx, Frame *f, const Site *s, Slot payload,
     memcpy(h->fields, error, len);
     payload = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = len};
   }
-  if (!(s->imm & 1)) return ad_result(ctx, f, s, payload, error != NULL);
+  // Only bit 0 selects the Result representation. Higher bits identify the import.
+  if (!(s->imm & 1)) return boxed_result(ctx, f, s, payload, error != NULL);
   if (payload.owner) {
     payload.inner = payload.kind;
     payload.kind = error ? NICHE_ERR : NICHE_OK;

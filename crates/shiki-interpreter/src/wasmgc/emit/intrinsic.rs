@@ -289,6 +289,8 @@ impl Body<'_> {
             s.put([arg(s, 0), arg(s, 1), op]);
         };
         match i {
+            N::F64Bits => self.put([arg(self, 0), I64ReinterpretF64]),
+            N::F64FromBits => self.put([arg(self, 0), F64ReinterpretI64]),
             N::F64Add => binary(self, F64Add),
             N::F64Sub => binary(self, F64Sub),
             N::F64Mul => binary(self, F64Mul),
@@ -646,6 +648,33 @@ impl Body<'_> {
                     return Err(unsupported(span, "intrinsic"));
                 }
             }
+        }
+        // Wasm engines may choose any arithmetic NaN. Preserve raw
+        // reinterpretations, including signaling NaNs, through storage.
+        if matches!(
+            i,
+            N::F64Add | N::F64Sub | N::F64Mul | N::F64Div | N::F64Rem | N::F64Sqrt
+        ) {
+            let name = "canonical_arithmetic_nan";
+            let helper = if let Some(&f) = self.extra.named.get(name) {
+                f
+            } else {
+                let (f, slot) = self.reserve_helper(vec![F64], vec![F64], vec![]);
+                self.extra.named.insert(name, f);
+                self.fill(
+                    slot,
+                    vec![
+                        LocalGet(0),
+                        F64Const(Ieee64::new(0x7ff8_0000_0000_0000)),
+                        LocalGet(0),
+                        LocalGet(0),
+                        F64Eq,
+                        Select,
+                    ],
+                );
+                f
+            };
+            self.put([Call(helper)]);
         }
         Ok(())
     }

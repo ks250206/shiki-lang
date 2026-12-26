@@ -28,12 +28,17 @@ fn compile(src: &str, config: NativeOptConfig) -> Jit {
 
 /// Compile Core as lowered, without any Core optimization.
 fn compile_raw(src: &str, config: NativeOptConfig) -> Jit {
+    raw_with(src, config, "none")
+}
+
+fn raw_with(src: &str, config: NativeOptConfig, disable: &str) -> Jit {
     use shiki_interpreter::ir;
     let ast = parse(src).unwrap();
     let checked = check(&ast).unwrap();
     let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
     let verified = ir::verify(&core).unwrap();
-    jit::compile_verified_with_config(&verified, config).unwrap_or_else(|e| panic!("{e:?}"))
+    let opt = ir::opt::OptConfig::from_disable_list(disable).unwrap();
+    jit::compile_verified_with_opt(&verified, config, &opt).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
 struct Seen {
@@ -110,7 +115,7 @@ fn main() effects {{ Console }} {{
     );
     agree(&src);
     // Core optimizations may scalarize the records, so count without them.
-    let count = |c| compile_raw(&src, c).elided_syncs();
+    let count = |c| raw_with(&src, c, "heap-calls").elided_syncs();
     assert_eq!((count(OFF), count(OPS)), (0, 0));
     assert!(count(SYNC) >= 3, "{}", count(SYNC));
 }
@@ -213,7 +218,7 @@ fn loop_values_are_stored_again_after_redefinition() {
 fn main() effects {{ Console }} {{ println(walk(7, \"w\")) }}\n"
     );
     agree(&src);
-    assert!(compile_raw(&src, SYNC).elided_syncs() > 0);
+    assert!(raw_with(&src, SYNC, "heap-calls").elided_syncs() > 0);
 }
 
 #[test]
@@ -408,6 +413,117 @@ fn main() effects {{ Console }} {{
             "Span { at: 2, file: 22, name: \"ok\" }\n22\nSpan { at: 3, file: 33, name: \"bad\" }\n"
         );
     }
+}
+
+#[test]
+fn differentiated_variants_and_dynamic_methods_agree() {
+    agree(
+        r#"
+fn main() effects { Console } {
+  let g = [2.0,3.0].grad(fn(p: Array[F64]) { p[0] * p[1] })
+  let other: Result[Array[F64], String] = Ok([3.0, 2.0])
+  println((g == other, other == g))
+  println([1.0].hvp(fn(p: Array[F64]) { p[0] }, [1.0, 2.0]))
+  println(0.0.value_and_grad(fn(x: F64) { x.sqrt() }))
+  let cap = Some(3.0)
+  println(3.0.grad(fn(x: F64) { if Some(x) == cap { x * x } else { x } }))
+}
+"#,
+    );
+    agree(
+        r#"
+trait Shape { fn area(self: Self) -> F64 }
+struct Square { side: F64 }
+impl Shape for Square { fn area(self: Self) -> F64 { self.side * self.side } }
+fn area_of(x: F64) -> F64 {
+  let s: dyn Shape = Square { side: x }
+  s.area()
+}
+fn main() effects { Console } {
+  println((area_of(3.0), 3.0.grad(area_of), 3.0.hvp(area_of, 2.0)))
+}
+"#,
+    );
+}
+
+#[test]
+fn differentiated_options_compare_nested_values_and_sort_in_both_orders() {
+    use shiki_interpreter::ir::prelude;
+    // Option has no < or cmp method. sorted() uses the total comparator
+    // for a mixture of captured tags/immediates and newly boxed values.
+    let src = r#"
+struct Boxed { items: Array[Option[F64]] }
+fn main() effects { Console } {
+  let cap = Boxed { items: [None, Some(3.0)] }
+  println(3.0.grad(fn(x: F64) {
+    let b = Boxed { items: [None, Some(x)] }
+    let low = Some(x - 1.0)
+    let high = Some(x + 1.0)
+    let a = [high, cap.items[1], cap.items[0], low].sorted()
+    let c = [low, cap.items[0], cap.items[1], high].sorted()
+    if b == cap && cap == b && a == c && a == [None, low, Some(x), high] { x*x } else { x }
+  }))
+}
+"#;
+    let ast = shiki_syntax::load_package_with(
+        src,
+        &[prelude::MODULE.into()],
+        |_, name| (0, name.into()),
+        |_, _, _| Ok(prelude::stage0().into()),
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut expected = vec![];
+    checked.run(&mut expected).unwrap();
+    assert_eq!(expected, b"Ok(6)\n");
+    for config in [OFF, SYNC, OPS, BOTH] {
+        let seen = run(&jit::compile_with_config(&checked, config).unwrap());
+        assert!(seen.error.is_none(), "{:?}", seen.error);
+        assert_eq!(seen.output.as_bytes(), expected);
+    }
+}
+
+#[test]
+fn differentiated_handlers_and_traps_keep_their_call_paths() {
+    agree(
+        r#"
+effect Scale(x: F64) -> F64
+fn loss(x: F64) -> F64 {
+  Scale.handle(fn() effects { Scale } { Scale(x * x) }, fn(y: F64) { x * y })
+}
+fn main() effects { Console } {
+  println((loss(2.0), 2.0.grad(loss), 2.0.hvp(loss, 3.0)))
+}
+"#,
+    );
+    agree(
+        r#"
+fn inner(x: F64, i: Int) -> F64 { [x][i] }
+fn outer(x: F64) -> F64 { inner(x, 1) }
+fn main() effects { Console } { println(1.0.grad(outer)) }
+"#,
+    );
+}
+
+#[test]
+fn nested_differentiation_stays_outside_the_native_subset() {
+    let ast = parse(
+        r#"
+fn inner(x: F64) -> F64 {
+  match x.grad(fn(y: F64) { y * y }) { Ok(g) => g, Err(_) => 0.0 }
+}
+fn main() effects { Console } { println(2.0.grad(inner)) }
+"#,
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut output = vec![];
+    checked.run(&mut output).unwrap();
+    assert_eq!(output, b"Ok(2)\n");
+    assert!(matches!(
+        jit::compile_with_config(&checked, BOTH),
+        Err(jit::Rejection::Unsupported(reason)) if reason.feature == "nested differentiation"
+    ));
 }
 
 #[test]
@@ -665,7 +781,7 @@ fn calls(bytes: &[u8], name: &str) -> usize {
 
 /// The object of the shipped Stage 2 route: relocations per runtime entry
 /// point, and Slot kind stores in the final CLIF.
-fn bridge() -> (usize, usize, usize) {
+fn bridge() -> (usize, usize, usize, usize) {
     let ast = parse(BRIDGE).unwrap();
     let checked = check(&ast).unwrap();
     let core = shiki_interpreter::ir::lower_checked_to_core_with(
@@ -706,7 +822,7 @@ fn bridge() -> (usize, usize, usize) {
         .lines()
         .filter(|l| l.contains("+8") && l.trim().starts_with("store"))
         .count();
-    (generic, dedicated, stores)
+    (generic, dedicated, stores, calls(&bytes, "shiki_rt_frame"))
 }
 
 #[test]
@@ -718,7 +834,7 @@ fn the_stage2_bridge_object_uses_both_passes() {
     }
     // The route reads its configuration from the environment. Use one
     // process per configuration instead of changing the shared environment.
-    let with = |disable: &str| {
+    let with = |disable: &str, heap: bool| {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -726,6 +842,10 @@ fn the_stage2_bridge_object_uses_both_passes() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
+            .env(
+                "SHIKI_OPT_DISABLE",
+                if heap { "none" } else { "heap-calls" },
+            )
             .env("SHIKI_NATIVE_OPT_DISABLE", disable)
             .output()
             .unwrap();
@@ -741,12 +861,16 @@ fn the_stage2_bridge_object_uses_both_passes() {
             .split(", ")
             .map(|n| n.parse().unwrap())
             .collect();
-        (n[0], n[1], n[2])
+        (n[0], n[1], n[2], n[3])
     };
-    let off = with("slot-sync,value-ops");
-    let sync = with("value-ops");
-    let ops = with("slot-sync");
-    let both = with("");
+    // Preserve the independent Slot pass audit. With #770 enabled,
+    // find() no longer has a Slot frame to synchronize.
+    let off = with("slot-sync,value-ops", false);
+    let sync = with("value-ops", false);
+    let ops = with("slot-sync", false);
+    let both = with("", false);
+    let direct = with("", true);
+    assert!(direct.3 < both.3, "{direct:?} {both:?}");
     eprintln!("{off:?} {sync:?} {ops:?} {both:?}");
     assert_eq!((off.1, sync.1), (0, 0));
     assert!(sync.0 == off.0 && sync.2 < off.2, "{off:?} {sync:?}");

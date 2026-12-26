@@ -233,7 +233,7 @@ fn compile_verified_internal(
             domains.is_empty()
                 || domains
                     .iter()
-                    .any(|d| !matches!(*d, "binary" | "compress" | "raster" | "science"))
+                    .any(|d| !matches!(*d, "binary" | "compress" | "exact" | "raster" | "science"))
         }
     {
         return Err(Rejection::Unsupported(Unsupported {
@@ -262,6 +262,10 @@ fn compile_verified_internal(
     unsafe extern "C" {
         #[link_name = "shiki_jit_rt_version"]
         fn shiki_rt_version() -> u32;
+        #[link_name = "shiki_jit_rt_retain"]
+        fn shiki_rt_retain();
+        #[link_name = "shiki_jit_rt_release"]
+        fn shiki_rt_release();
         #[link_name = "shiki_jit_rt_finish"]
         fn shiki_rt_finish();
         #[link_name = "shiki_jit_rt_word"]
@@ -292,6 +296,8 @@ fn compile_verified_internal(
         )));
     }
     for (name, ptr) in [
+        ("shiki_rt_retain", shiki_rt_retain as *const u8),
+        ("shiki_rt_release", shiki_rt_release as *const u8),
         ("shiki_rt_frame", shiki_rt_frame as *const u8),
         ("shiki_rt_finish", shiki_rt_finish as *const u8),
         ("shiki_rt_effect", shiki_rt_effect as *const u8),
@@ -647,7 +653,7 @@ struct Runtime<'a> {
     ticks: u32,
 }
 
-/// How many entries and cycle edges pass between two deadline checks.
+/// Function entries between deadline checks. Loop polls have their own budget.
 const TICKS_PER_CHECK: u32 = 1024;
 
 impl Runtime<'_> {
@@ -663,7 +669,7 @@ impl Runtime<'_> {
         1
     }
 
-    fn expired(&mut self) -> bool {
+    fn expired_on_entry(&mut self) -> bool {
         let Some(at) = self.deadline else {
             return false;
         };
@@ -701,7 +707,7 @@ extern "C" fn enter(ctx: &mut RtContext, id: u32) -> u32 {
             id,
             Diagnostic::new("SHK-R005", span, "call depth limit exceeded"),
         )
-    } else if rt.expired() {
+    } else if rt.expired_on_entry() {
         rt.cancel(id)
     } else {
         0
@@ -729,7 +735,9 @@ extern "C" fn leave(ctx: &mut RtContext, previous: u32) {
 
 extern "C" fn poll(ctx: &mut RtContext) -> u32 {
     let rt = unsafe { runtime(ctx) };
-    if rt.expired() {
+    // Slots already amortizes this callback over 64 backedges. Applying
+    // the entry divider again could miss the deadline for an entire loop.
+    if rt.deadline.is_some_and(|at| Instant::now() >= at) {
         rt.cancel(ctx.frame)
     } else {
         0
@@ -783,14 +791,32 @@ struct ProviderBuffer {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn shiki_jit_format_bigint(
+    data: *const u8,
+    len: usize,
+    out: &mut ProviderBuffer,
+) -> u32 {
+    provider_input(data, len, out, crate::standard::jit_format_bigint)
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn shiki_jit_packet(data: *const u8, len: usize, out: &mut ProviderBuffer) -> u32 {
+    provider_input(data, len, out, crate::standard::jit_packet)
+}
+
+fn provider_input(
+    data: *const u8,
+    len: usize,
+    out: &mut ProviderBuffer,
+    run: fn(&[u8]) -> Option<Vec<u8>>,
+) -> u32 {
     if data.is_null() || len > isize::MAX as usize {
         return 1;
     }
     // SAFETY: the slot runtime borrows the input for this synchronous call
     // and initializes a disjoint, empty output descriptor.
     let input = unsafe { std::slice::from_raw_parts(data, len) };
-    provider_reply(out, || crate::standard::jit_packet(input))
+    provider_reply(out, || run(input))
 }
 
 fn provider_reply(

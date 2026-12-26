@@ -26,6 +26,10 @@ pub struct Function {
     pub instance: Option<Instance>,
     /// Field types of this lifted function’s environment, in capture order.
     pub captures: Vec<IrTy>,
+    /// Native emitters only (ADR 0422). Logical callees, outermost first, by
+    /// block. Empty for unexpanded functions. Never accepted from a bridge.
+    #[serde(skip)]
+    pub(crate) inline_paths: Vec<Vec<FnId>>,
     next_value: usize,
 }
 
@@ -311,21 +315,26 @@ impl Op {
 }
 
 impl Function {
+    /// Native lowering sees both the bridge and Rust frontend spellings.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn prelude_item(&self) -> Option<(&str, &str)> {
+        let (module, item) = self.signature.item.name.rsplit_once("::")?;
+        matches!(module, "<prelude>" | super::prelude::PATH).then_some((module, item))
+    }
+
     /// The compiler-owned leaf kernels of ADR 0327 have the same slot
     /// convention: (Array, pure closure) -> Array. The upper reduction tree
     /// is an ordinary caller and must never be partitioned.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn parallel_leaf(&self) -> bool {
         let s = &self.signature;
-        let Some((module, name)) = s.item.name.rsplit_once("::") else {
+        let Some((_, name)) = self.prelude_item() else {
             return false;
         };
-        matches!(module, "<prelude>" | super::prelude::PATH)
-            && matches!(
-                name,
-                "array_par_map" | "array_par_filter" | "array_par_partials"
-            )
-            && self.instance.is_some()
+        matches!(
+            name,
+            "array_par_map" | "array_par_filter" | "array_par_partials"
+        ) && self.instance.is_some()
             && s.effects == Effects::default()
             && matches!(s.params.as_slice(), [xs, f]
                 if matches!(xs.ty, IrTy::Array(_))
@@ -382,10 +391,15 @@ impl Function {
             instance: None,
             declaration: None,
             next_value: 0,
+            inline_paths: Vec::new(),
             direct_lambda: false,
             lifted: None,
             captures: vec![],
         }
+    }
+
+    pub(crate) fn inline_path(&self, block: usize) -> &[FnId] {
+        self.inline_paths.get(block).map_or(&[], Vec::as_slice)
     }
 
     fn define(&mut self, span: Span, ty: IrTy) -> Definition {

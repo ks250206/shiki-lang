@@ -160,6 +160,8 @@ pub enum ViolationKind {
     EdgeToEntry,
     /// A logical tail loop needs one site, no nested calls or effects and no unwind.
     InvalidTailLoop,
+    /// A native edge crossed logical call frames inconsistently.
+    InvalidInlinePath,
     MissingTerminator,
     /// A use names a value no block parameter or instruction defines.
     UndefinedValue,
@@ -603,6 +605,38 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                 }))
         {
             self.report(None, ViolationKind::InvalidTailLoop);
+        }
+        if !f.inline_paths.is_empty() {
+            if f.inline_paths.len() != f.blocks.len() || !f.inline_path(0).is_empty() {
+                self.report(None, ViolationKind::InvalidInlinePath);
+            }
+            for (bi, block) in f.blocks.iter().enumerate() {
+                let path = f.inline_path(bi);
+                let jump = matches!(
+                    block.terminator.as_ref().map(|t| &t.kind),
+                    Some(Exit::Jump(_))
+                );
+                let invalid = path.iter().any(|id| id.0 >= self.program.functions.len())
+                    || block
+                        .unwind
+                        .is_some_and(|h| !path.starts_with(f.inline_path(h.0)))
+                    || ordinary(block).iter().any(|e| {
+                        let target = f.inline_path(e.0);
+                        path != target
+                            && !(jump
+                                && path.len().abs_diff(target.len()) == 1
+                                && (path.starts_with(target) || target.starts_with(path)))
+                    })
+                    || (!path.is_empty()
+                        && matches!(
+                            block.terminator.as_ref().map(|t| &t.kind),
+                            Some(Exit::Return(_) | Exit::TailJump(_))
+                        ));
+                if invalid {
+                    self.at(Some(bi), None, block.span);
+                    self.report(None, ViolationKind::InvalidInlinePath);
+                }
+            }
         }
         self.register_definitions();
         self.idom = split_dominators(&f.blocks);

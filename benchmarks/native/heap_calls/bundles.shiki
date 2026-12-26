@@ -1,0 +1,14 @@
+struct Pair { x: Int, y: Int }
+fn pair(n: Int) -> Pair { Pair { x: n, y: n % 7 } }
+fn parts(n: Int) -> (Int, Int) { (n, n % 11) }
+fn checked(n: Int) -> Result[Int, Int] { if n % 5 == 0 { Err(n) } else { Ok(n + 1) } }
+fn main() effects { Console } {
+  let mut total = 0
+  for n in 0..<250000 {
+    let p = pair(n)
+    let (x, y) = parts(n)
+    total += p.x + p.y + x + y
+    total += match checked(n) { Ok(k) => k, Err(e) => 0 - e }
+  }
+  println(total)
+}

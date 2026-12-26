@@ -342,6 +342,85 @@ static void *concurrent(void *arg) {
   }
   return NULL;
 }
+// ADR 0420. These live in read-only storage, including the prefix and
+// rank-cache fields. Both static and dynamic parents may own static children.
+static const struct { Header h; char text[521]; size_t marks[3]; } literal = {
+  {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL, .capacity = sizeof literal - sizeof(Header), .text_len = 520,
+   .stride = 1, .ascii_prefix = 1}, "a雪", {0, 254, 510}
+};
+static const struct { Header h; char name[5]; } leaf = {
+  {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL, .depth = 1, .stride = sizeof(Slot)}, "Leaf"
+};
+
+static void *share_literals(void *arg) {
+  Slot *shared = arg;
+  Counts counts = {0};
+  Frame f = {.counts = &counts};
+  assert(workers_started());
+  for (int i = 0; i < 5000; ++i) {
+    Slot text = retain(&f, shared[0]), tree = retain(&f, shared[1]);
+    assert(!sole(&text) && !sole(&tree));
+    assert(length(text) == 518 && offset(text, 2) == 4);
+    assert(!text.owner->pending && depth(tree) == 1);
+    Slot part;
+    assert(text_part(&f, text, 1, 4, &part) && length(part) == 1);
+    release(&f, &part);
+    release(&f, &text);
+    release(&f, &tree);
+    Slot x = retain(&f, shared[2]), y = retain(&f, shared[3]);
+    release(&f, &x);
+    release(&f, &y);
+  }
+  assert(!counts.alloc_count && !counts.free_count);
+  assert(counts.retain_count == 10000 && counts.release_count == 10000);
+  return NULL;
+}
+
+static void transition(Frame *f) {
+  assert(!workers_started());
+  Slot shared[] = {
+    {.kind = TEXT, .owner = (Header *)&literal.h, .ptr = literal.text, .u.len = 520},
+    {.kind = VARIANT, .owner = (Header *)&leaf.h, .ptr = leaf.name},
+    bytes_text(f, "before", 6), {0}
+  };
+  // The first ABI v3 literal format ended after the NUL.
+  static const struct { Header h; char text[521]; } old = {
+    {.strong = SIZE_MAX, .layout = PAYLOAD_IMMORTAL, .capacity = 520, .text_len = 520,
+     .stride = 1, .ascii_prefix = 1}, "a雪"
+  };
+  Slot unindexed = {.kind = TEXT, .owner = (Header *)&old.h, .ptr = old.text, .u.len = 520};
+  assert(length(unindexed) == 518 && offset(unindexed, 517) == 519);
+  // The remaining NULs are scalars too. Every offset query must scan
+  // at most one block, even near the end of the read-only allocation.
+  for (size_t i = 0; i < 518; ++i) {
+    scanned = 0;
+    assert(offset(shared[0], i) == (i < 2 ? i : i + 2));
+    assert(scanned <= TEXT_BLOCK);
+  }
+  Slot view;
+  assert(text_part(f, shared[0], 259, 520, &view));
+  assert(view.owner == shared[0].owner && length(view) == 261 && offset(view, 258) == 258);
+  release(f, &view);
+  Slot copy = retain(f, shared[2]);
+  assert(!sole(&copy));
+  release(f, &copy);
+  assert(sole(&shared[2]) && !workers_started());
+  start_workers();
+  shared[3] = bytes_text(f, "after", 5);
+  pthread_t jobs[4];
+  for (int i = 0; i < 4; ++i) assert(!pthread_create(&jobs[i], NULL, share_literals, shared));
+  for (int i = 0; i < 4; ++i) assert(!pthread_join(jobs[i], NULL));
+  start_workers();
+  assert(workers_started() && sole(&shared[2]) && sole(&shared[3]));
+  Header *container = allocate_fixed(f, 2);
+  assert(container);
+  container->len = 2;
+  container->fields[0] = shared[0];
+  container->fields[1] = shared[1];
+  release(f, &(Slot){.owner = container});
+  for (int i = 0; i < 4; ++i) release(f, &shared[i]);
+}
+
 static void threads(Context *ctx, Frame *f) {
   enum { WIDTH = 6 };
   for (int round = 0; round < 40; ++round) {
@@ -415,7 +494,7 @@ static void utf8_validation(Context *ctx, Frame *f) {
     assert(h);
     if (cases[i].len) memcpy(h->fields, cases[i].bytes, cases[i].len);
     r[0] = (Slot){.kind = OCTETS, .owner = h, .ptr = h->fields, .u.len = cases[i].len};
-    assert(!shiki_rt_value(ctx, f, &c.s, 108));
+    assert(!shiki_rt_value(ctx, f, &c.s, 263));
     assert(r[3].kind == BOOLEAN && r[3].word == cases[i].valid);
     r[3] = (Slot){0};
     release(f, &r[0]);
@@ -426,11 +505,11 @@ static void utf8_validation(Context *ctx, Frame *f) {
   assert(h);
   memcpy(h->fields, wrapped, 14);
   r[0] = (Slot){.kind = OCTETS, .owner = h, .ptr = (const unsigned char *)h->fields + 1, .u.len = 12};
-  assert(!shiki_rt_value(ctx, f, &c.s, 108));
+  assert(!shiki_rt_value(ctx, f, &c.s, 263));
   assert(r[3].kind == BOOLEAN && r[3].word == 1);
   r[3] = (Slot){0};
   r[0].u.len = 11; // Truncates final 3-byte char.
-  assert(!shiki_rt_value(ctx, f, &c.s, 108));
+  assert(!shiki_rt_value(ctx, f, &c.s, 263));
   assert(r[3].kind == BOOLEAN && r[3].word == 0);
   r[3] = (Slot){0};
   release(f, &r[0]);
@@ -448,6 +527,7 @@ int main(void) {
   growth(&ctx, f);
   retention(&ctx, f);
 #ifndef TEXT_SERIAL
+  transition(f);
   threads(&ctx, f);
 #endif
   shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);

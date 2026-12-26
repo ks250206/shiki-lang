@@ -1699,3 +1699,35 @@ fn check_fails_closed_on_unresolved_import_and_preserves_unknowns_for_db_in_and_
         "{v}"
     );
 }
+
+#[test]
+fn wasmgc_checks_clock_grants_with_the_runtime_validator() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("clock.shiki"),
+        "async fn main() effects { Async, Clock } { let _ = await Clock.now_millis() }",
+    )
+    .unwrap();
+    for (policy, status) in [
+        (r#"{"clock":true}"#, 0),
+        ("{}", 1),
+        (r#"{"clock":false}"#, 1),
+        (r#"{"clock":true,"random":true}"#, 1),
+    ] {
+        fs::write(d.join("policy.json"), policy).unwrap();
+        let out = run_with_stage2_if_configured(
+            d,
+            &[
+                "policy",
+                "check",
+                "clock.shiki",
+                "--policy",
+                "policy.json",
+                "--target",
+                "wasm-gc",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(status), "{policy}: {out:?}");
+    }
+}

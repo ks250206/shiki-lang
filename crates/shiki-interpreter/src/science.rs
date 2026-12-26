@@ -438,11 +438,24 @@ impl Data {
         Ok(tracked(spec, v, nodes))
     }
 
+    pub fn negate(&self) -> V {
+        if matches!(self.spec, Numeric::Quantity(_)) && self.nodes.is_none() {
+            return data(self.spec.clone(), vec![-self.values[0]]);
+        }
+        self.scale("*", -1.0)
+    }
+
     pub fn scale(&self, op: &str, k: f64) -> V {
         if self.nodes.is_some() {
             return elements(
                 self.spec.clone(),
                 (0..self.values.len()).map(|i| ad::binary(op, &self.element(i), &float(k))),
+            );
+        }
+        if matches!(self.spec, Numeric::Quantity(_)) {
+            return data(
+                self.spec.clone(),
+                vec![crate::bulk::arithmetic(op)(self.values[0], k)],
             );
         }
         data(
@@ -540,7 +553,7 @@ impl Data {
                     .ok_or_else(|| error(span, "incompatible units"))?;
                 Ok(data(
                     Numeric::Quantity(unit),
-                    vec![operation(op, self.values[0], b.values[0])],
+                    vec![crate::bulk::arithmetic(op)(self.values[0], b.values[0])],
                 ))
             }
             (Numeric::Tensor(..), Numeric::Tensor(..)) if self.spec == b.spec => {
@@ -596,7 +609,10 @@ impl Data {
             return Ok(match op {
                 "value" => float(x),
                 "abs" => data(self.spec.clone(), vec![x.abs()]),
-                "sqrt" => data(Numeric::Quantity(dim.sqrt().unwrap()), vec![x.sqrt()]),
+                "sqrt" => data(
+                    Numeric::Quantity(dim.sqrt().unwrap()),
+                    vec![crate::bulk::canon_nan(x.sqrt())],
+                ),
                 "pow" | "powi" => {
                     let n = args[0].integer();
                     let unit = dim.pow(n as i16).expect("checked quantity power");

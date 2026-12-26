@@ -7,6 +7,11 @@ mod abi {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+use super::interval_math;
+#[cfg(not(target_family = "wasm"))]
+#[path = "../../../shiki-providers/src/exact.rs"]
+mod exact;
 #[path = "../../../shiki-providers/src/formats.rs"]
 mod formats;
 
@@ -37,6 +42,7 @@ pub(crate) fn jit_packet(mut input: &[u8]) -> Option<Vec<u8>> {
     }
     match domain {
         b"binary" => binary::run(op, &args),
+        b"exact" => exact::run(op, &args),
         b"compress" => compress::run(op, &args),
         b"raster" => codec::answer(op, codec::raster_types(op)?, &args, super::raster::call),
         b"science" => {
@@ -98,4 +104,9 @@ fn malformed_or_unknown_packets_fail_closed() {
     ] {
         assert_eq!(packet(invalid), [1]);
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn jit_format_bigint(input: &[u8]) -> Option<Vec<u8>> {
+    exact::run("format", &[b"bigint-le", input])
 }

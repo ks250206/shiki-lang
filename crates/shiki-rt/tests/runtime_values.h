@@ -1,0 +1,16 @@
+// Keep the complete value runtime in the same order as src/lib.rs.
+#include "../c/shiki_rt.h"
+#include "../c/memory.c"
+#include "../c/utf8.c"
+#include "../c/math.c"
+#include "../c/numbers.c"
+#include "../c/io.c"
+typedef struct { U code; const char *upper, *lower; } CaseMapping;
+#include "case.inc"
+#include "../c/values.c"
+#include "../c/maps.c"
+#include "../c/dense.c"
+#include "../c/collections.c"
+#include "../c/simd.c"
+#include "../c/columnar.c"
+#include "../c/sequence.c"

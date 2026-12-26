@@ -1,0 +1,35 @@
+// Both aliases and earlier results must survive every operation.
+import std.exact
+
+fn main() effects { Console } {
+  let one = exact.bigint_from_int(1)
+  let zero = exact.bigint("-0").unwrap()
+  let min = exact.bigint_from_int(Int.MIN)
+  println([zero, -zero, -min, min / -one, min % -one])
+  println(min.to_int())
+  for t in ["4294967295", "18446744073709551615", "340282366920938463463374607431768211455", "9".repeat(3000)] {
+    let x = exact.bigint(t).unwrap()
+    let snapshot = [x, x]
+    let y = x + one
+    assert y - one == x
+    assert x + x == x * exact.bigint_from_int(2)
+    assert x * x / x == x
+    assert (x * x + one) % x == one
+    assert snapshot[0].format() == t && snapshot[1].format() == t
+    println([x, y, -x, x - x])
+    println(x.compare(y))
+    println((-x).compare(-y))
+  }
+  for a in [-17, 17] {
+    let x = exact.bigint_from_int(a)
+    for b in [-5, 5] {
+      let y = exact.bigint_from_int(b)
+      println([x / y, x % y])
+    }
+    println(x.div(zero))
+    println(x.rem(zero))
+  }
+  println(exact.rational("-14/21").unwrap() + exact.ratio(2, 3).unwrap())
+  println(-exact.decimal("12.30").unwrap())
+  println("日abc".substring(1, 3))
+}

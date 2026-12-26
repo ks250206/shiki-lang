@@ -1,7 +1,10 @@
 #ifdef SHIKI_STREAMS
 typedef ShikiProviderBuffer ProviderBuffer;
-#elif defined(SHIKI_PROVIDERS)
+#elif defined(SHIKI_PROVIDERS) || defined(SHIKI_JIT)
 typedef struct { unsigned char *data; size_t len; } ProviderBuffer;
+#ifdef SHIKI_JIT
+extern U shiki_jit_format_bigint(const void *, size_t, ProviderBuffer *);
+#endif
 extern void shiki_provider_v1_free(ProviderBuffer *);
 #endif
 typedef struct {
@@ -160,7 +163,7 @@ static Slot logical_field(Slot v, size_t i) {
   Slot t = v.owner->fields[0];
   size_t rank = i / width;
   for (;;) {
-    if (hashed(t)) return ordered_pair(t, tree_order(t)[rank])[i % width];
+    if (hashed(t)) return ordered_field(t, tree_order(t)[rank], i % width);
     Slot *fields = t.owner->fields;
     size_t left = tree_size(fields[4]);
     if (rank == left) return fields[2 + i % width];
@@ -183,7 +186,11 @@ static int show_exact(Sink *file, Slot field) {
     write_bytes(file, raw.ptr, raw.u.len);
     return 1;
   }
-#ifdef SHIKI_EXACT
+#if defined(SHIKI_JIT) || defined(SHIKI_EXACT)
+  ProviderBuffer out = {0};
+#ifdef SHIKI_JIT
+  if (shiki_jit_format_bigint(raw.ptr, raw.u.len, &out)) return 0;
+#else
 #ifdef SHIKI_STREAMS
   typedef ShikiProviderInput Input;
 #else
@@ -191,8 +198,8 @@ static int show_exact(Sink *file, Slot field) {
 #endif
   extern U shiki_provider_v1_exact(const Input *, size_t, ProviderBuffer *);
   Input args[] = {{(const void *)"format", 6}, {(const void *)"bigint-le", 9}, {raw.ptr, raw.u.len}};
-  ProviderBuffer out = {0};
   if (shiki_provider_v1_exact(args, 3, &out)) return 0;
+#endif
   write_bytes(file, out.data, out.len);
   shiki_provider_v1_free(&out);
   return 1;
@@ -360,7 +367,7 @@ static int show(Sink *file, Slot root) {
         break;
       case VARIANT:
       case RECORD:
-        c->name = v.owner->descriptor;
+        c->name = immortal(v.owner) ? (const char *)(v.owner + 1) : v.owner->descriptor;
         if (v.kind == RECORD && v.u.len == 1 &&
             (!strncmp(c->name, "quantity:", 9) || !strncmp(c->name, "@quantity:", 10) ||
              !strncmp(c->name, "quantity_f32:", 13) || !strncmp(c->name, "@quantity_f32:", 14))) {

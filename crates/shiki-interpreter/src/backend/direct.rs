@@ -1319,14 +1319,10 @@ impl Direct<'_> {
                 unit(ty)?;
                 self.expr(x)?
             }
-            // As the runtime scales a quantity by -1.
-            Unary(op, x) if op == "-" && unit(ty).is_some() => {
-                format!("(({}) * -1.0)", self.expr(x)?)
-            }
             Unary(op, x) if op == "-" && ty == &Ty::Int => {
                 format!("integer(({}).checked_neg(), {at})", self.expr(x)?)
             }
-            Unary(op, x) if op == "-" && ty == &Ty::F64 => {
+            Unary(op, x) if op == "-" && (ty == &Ty::F64 || unit(ty).is_some()) => {
                 format!("f64::from_bits(({}).to_bits()^(1u64<<63))", self.expr(x)?)
             }
             Unary(op, x) if matches!(op.as_str(), "-" | "!") => {
@@ -1488,12 +1484,14 @@ impl Direct<'_> {
                     }
                     ("ln", Ty::F64) => format!("fmath::log({})", self.expr(a)?),
                     ("value", q) if unit(q).is_some() => self.expr(a)?,
-                    ("abs" | "sqrt" | "is_finite", q) if unit(q).is_some() => {
+                    ("sqrt", q) if q == &Ty::F64 || unit(q).is_some() => {
+                        format!("bulk::canon_nan(({}).sqrt())", self.expr(a)?)
+                    }
+                    ("abs" | "is_finite", q) if unit(q).is_some() => {
                         format!("({}).{}()", self.expr(a)?, name.text)
                     }
                     (
-                        "abs" | "sqrt" | "round" | "floor" | "ceil" | "trunc" | "signum"
-                        | "is_finite",
+                        "abs" | "round" | "floor" | "ceil" | "trunc" | "signum" | "is_finite",
                         Ty::F64,
                     ) => {
                         format!("({}).{}()", self.expr(a)?, name.text)
@@ -3112,20 +3110,15 @@ fn binary(ty: &Ty, op: &str, a: &str, b: &str, span: Span) -> Option<String> {
             "{{let a={a};let b={b};{zero}integer(a.{checked}(b),{at})}}"
         ));
     }
-    if unit(ty).is_some() && matches!(op, "+" | "-" | "*" | "/") {
-        // The checker admits `+` and `-` only between quantities, and the
-        // runtime multiplies and divides a quantity and an F64 in operand
-        // order (science.rs).
-        return Some(format!("(({a}) {op} ({b}))"));
-    }
     match (ty, op) {
         (Ty::String, "+") => Some(format!("(({a}) + &({b}))")),
         (Ty::Bool, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") => {
             Some(format!("(({a}) {op} ({b}))"))
         }
-        (Ty::F64, "+" | "-" | "*" | "/" | "%") => Some(format!(
-            "({{let r=({a}) {op} ({b});if r.is_nan(){{f64::from_bits(0x7ff8_0000_0000_0000)}}else{{r}}}})"
-        )),
+        (Ty::F64, "%") => Some(format!("bulk::canon_nan(({a}) % ({b}))")),
+        (q, "+" | "-" | "*" | "/") if q == &Ty::F64 || unit(q).is_some() => {
+            Some(format!("bulk::canon_nan(({a}) {op} ({b}))"))
+        }
         _ => None,
     }
 }

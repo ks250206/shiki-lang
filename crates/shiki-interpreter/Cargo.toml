@@ -181,6 +181,10 @@ name = "native_jit"
 path = "tests/native_jit.rs"
 
 [[test]]
+name = "native_inline"
+path = "tests/native_inline.rs"
+
+[[test]]
 name = "native_tail_jump"
 path = "tests/native_tail_jump.rs"
 

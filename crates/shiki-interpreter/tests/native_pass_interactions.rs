@@ -304,9 +304,9 @@ fn main() {{
     assert read(advance(kept)) == 18 && read(kept) == 15 && xs[1] == 2";
     for case in compile(&src("k + 1", shared), None) {
         assert!(versioned(&case.clif, 0));
-        assert!(case.counts.reuse_hit_count > 20, "{:?}", case.counts);
-        // `kept` and its `Done`.
-        assert_eq!(case.counts.reuse_shared_count, 2);
+        assert_eq!(case.counts.reuse_hit_count, 20); // two steps per iteration
+        // Only kept is shared. Done has a static owner.
+        assert_eq!(case.counts.reuse_shared_count, 1);
         assert_eq!(case.counts.cow_count, 0);
     }
     // The outer node holds `n == 6`, the inner one divides by zero.

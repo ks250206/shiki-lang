@@ -1,0 +1,54 @@
+// ADR 0427. Exercise exact copies and growing webs with the same inputs.
+import std.bytes
+
+fn versions[T](base: Array[T], item: T) -> Array[Array[T]] {
+  let empty: Array[T] = []
+  let mut xs = base
+  let mut snapshots = [base, empty.concat(base), base.extend(empty)]
+  for i in 0..<6 {
+    xs = xs.push(item)
+    xs = xs.extend(base)
+    if i == 2 { snapshots = snapshots.push(xs) }
+    xs = xs.concat([item])
+    if i == 3 { xs = xs.extend(xs) }
+    if i == 4 { xs[0] = item }
+  }
+  snapshots.push(xs).push(base)
+}
+
+fn main() effects { Console } {
+  println(versions([1, 3], -5))
+  println(versions([1.5f32, 3.75f32], -2.25f32))
+  println(versions([1.5, 3.75], -2.25))
+  println(versions([Complex(1.0, -2.0)], Complex(3.0, 4.0)))
+  println(versions(["a", "雨"], "🦀"))
+  println(versions([[1], []], [2, 3]))
+  println(versions([], 9))
+  let octets = bytes.utf8("aλ").unwrap()
+  println(versions(octets, 65537))
+  println(octets.extend(octets).concat([999]).extend(octets))
+  let empty: Array[String] = []
+  println([empty.join("-"), ["one"].join("-"), ["", "一", "", "二", ""].join("☃")])
+  let joined = ["abc", "é", "雪🦀"].join("")
+  let sliced = joined.substring(1, 6).unwrap()
+  println((joined.to_upper(), 1.125.to_fixed(3), joined[1..<5]))
+  let combined = "a" + sliced
+  let mut grown = "a"
+  for tail in ["bc", "é", "雪", "🦀"] {
+    let old = grown
+    println(old.substring(0, 1))
+    grown += tail
+    println((old, grown.substring(1, grown.len())))
+  }
+  let mut keys: Map[String, Int] = Map.new()
+  keys = keys.insert(joined, 7)
+  for s in ["", "ascii", "雪🍙語", "abcé雪🦀", joined, sliced, combined, "a\u{0}b"] {
+    let n = s.len()
+    println((s, n, s.byte_len(), keys.get(s), bytes.utf8(s)))
+    for i in -1..=(n + 1) {
+      for j in -1..=(n + 1) { println(s.substring(i, j)) }
+    }
+    println(s.substring(0, Int.MAX))
+    println((s == joined, keys.get(s), bytes.from_utf8(bytes.utf8(s).unwrap())))
+  }
+}

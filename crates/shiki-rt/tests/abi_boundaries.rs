@@ -460,6 +460,18 @@ fn parallel_input_windows_under_sanitizers() {
     c_harness("tests/tasks.c", "tasks-tsan", &tsan, &tsan_env);
 }
 
+/// Concurrent readers race to publish the order and the persistent base.
+#[cfg(unix)]
+#[test]
+fn flat_map_snapshots_with_atomic_counts() {
+    c_harness(
+        "tests/hotpaths.c",
+        "maps-parallel",
+        &["-DSHIKI_PARALLEL"],
+        &[],
+    );
+}
+
 /// Issue #617. Tokens of dead owners, with plain and atomic counts.
 #[cfg(unix)]
 #[test]
@@ -512,6 +524,13 @@ fn reuse_tokens_under_thread_sanitizers() {
         &tsan,
         &[("TSAN_OPTIONS", "halt_on_error=1")],
     );
+    c_harness("tests/hotpaths.c", "maps-parallel-asan", &asan, &[]);
+    c_harness(
+        "tests/hotpaths.c",
+        "maps-parallel-tsan",
+        &tsan,
+        &[("TSAN_OPTIONS", "halt_on_error=1")],
+    );
     c_harness("tests/moves.c", "moves-parallel-asan", &asan, &[]);
     c_harness(
         "tests/moves.c",
@@ -519,6 +538,36 @@ fn reuse_tokens_under_thread_sanitizers() {
         &tsan,
         &[("TSAN_OPTIONS", "halt_on_error=1")],
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn bigint_result_retention_and_v1_fallback() {
+    for direct in [true, false] {
+        let exe = std::path::Path::new(env!("OUT_DIR")).join(format!("bigint-{direct}"));
+        let mut cmd = cc();
+        if direct {
+            cmd.args(["-DSHIKI_BIGINT_BINARY", "-DBIGINT_STUB"]);
+        }
+        let built = cmd
+            .args([
+                "-std=c99",
+                "-I",
+                env!("OUT_DIR"),
+                "tests/bigint.c",
+                "-lm",
+                "-o",
+            ])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+        let output = std::process::Command::new(exe)
+            .env("ASAN_OPTIONS", "detect_leaks=1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
 }
 
 #[cfg(unix)]

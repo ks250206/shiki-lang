@@ -9,6 +9,7 @@ pub(super) fn supported(op: N) -> bool {
     !matches!(
         op,
         ProviderCall
+            | ExactBinary
             | CryptoExec
             | CryptoBytes
             | CryptoError

@@ -43,9 +43,10 @@ if (isMainThread) {
     .on("exit", code => { process.exitCode ||= code; });
 } else {
   const fs = await import("node:fs");
-  const [host, path, report] = workerData;
+  const [host, path, report, clock] = workerData;
   const { run } = await import(host);
   const result = await run(fs.readFileSync(path), {
+    permissions: { async: true, clock: true }, denyClockReads: clock !== "allow",
     jsStringBuiltins: "auto", allowJsStringPolyfill: true,
     stdout: text => fs.writeSync(1, text), stderr: text => fs.writeSync(2, text),
   });
@@ -411,12 +412,18 @@ def build(item, target, stage, cli):
 def run_wasmgc(item, stage, artifact):
     runner, report = stage.dir / "run.mjs", stage.dir / "trap.json"
     runner.write_text(NODE_RUNNER % NODE_STACK, encoding="utf-8")
-    row = execute(["node", runner, WASMGC_HOST.as_uri(), artifact, report], cwd=stage.dir, limit=RUN_LIMIT,
-                  stdin=stage.stdin)
+    # Match the CLI default only when no policy was supplied.
+    clock = stage.policy is None or item["grants"].get("clock") is True
+    row = execute(["node", runner, WASMGC_HOST.as_uri(), artifact, report, "allow" if clock else "deny"],
+                  cwd=stage.dir, limit=RUN_LIMIT, stdin=stage.stdin)
     out = kept(row, stage)
     if report.exists() and (sites := json.loads(report.read_text("utf-8"))):
         # Files are numbered in the order the compiler read them. The program is the first.
         _, file, start, end, code, message = sites[0]
+        # Standalone modules report the guest error. Render the same policy
+        # hint as the CLI does for both the interpreter and WasmGC (main.rs).
+        if message.startswith("permission denied: Clock."):
+            message += "; grant it with --policy FILE"
         out["diagnostic"] = located(code, message, stage.source.name if file == 0 else f"file {file}", start, end, stage)
     return out
 

@@ -1,0 +1,10 @@
+fn add(m: Map[Int, Int], k: Int, v: Int) -> Map[Int, Int] {
+  let old = match m.get(k) { Some(n) => n, None => 0 }
+  m.insert(k, old + v)
+}
+fn main() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<400000 { m = add(m, i % 997, i) }
+  assert m.len() == 997
+  println(m.get(1))
+}

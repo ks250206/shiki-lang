@@ -64,7 +64,8 @@ enum {
 enum {
   PAYLOAD_SEPARATE = 0, // `fields` is its own heap block: freed, may be realloc'd
   PAYLOAD_INLINE = 1,   // `fields` lies inside the header's block: never freed alone
-  PAYLOAD_TABLE = 2     // hash_tree Table: inline trie link plus a shared Order
+  PAYLOAD_TABLE = 2,    // hash_tree Table: inline trie link plus a shared Order
+  PAYLOAD_IMMORTAL = 3  // read-only Header followed by literal bytes (ADR 0420)
 };
 struct Header {
   size_t strong;
@@ -133,8 +134,9 @@ static int stream_owned(const Header *h) {
 
 static const char short_text[] = "@short_text";
 
-// The root owns one trie link. Nodes store their child links or key/value
-// pairs inline, so even deeply nested collections use iterative release.
+// The private link has room for both a flat allocation (ptr) and the
+// persistent trie (owner). A flat snapshot may cache its immutable trie.
+// Both representations feed the same iterative release chain.
 static const char hash_tree[] = "@hash_tree", hash_node[] = "@hash_node";
 typedef struct {
   Header h;
@@ -282,10 +284,13 @@ typedef char check_payload_layout[
 typedef char check_hybrid_slots[
     SHIKI_RT_ABI_VERSION == 3 && SHIKI_SLOT_VERSION == 3 &&
     sizeof(void *) == 8 && sizeof(size_t) == 8 && sizeof(double) == 8 &&
-    ARRAY == 4 && offsetof(Header, capacity) == 24 &&
+    TEXT == 3 && ARRAY == 4 && RECORD == 5 && VARIANT == 6 &&
+    offsetof(Header, tag) == 8 && offsetof(Header, len) == 16 &&
+    offsetof(Header, capacity) == 24 &&
     offsetof(Header, strong) == 0 && offsetof(Header, fields) == 56 &&
     offsetof(Header, stride) == 64 && offsetof(Slot, borrowed) == 12 &&
-    offsetof(Frame, slots) == 32 && sizeof(Slot) == 48 &&
+    offsetof(Frame, chunk) == 8 && offsetof(Frame, counts) == 16 &&
+    offsetof(Frame, n) == 24 && offsetof(Frame, slots) == 32 && sizeof(Slot) == 48 &&
     offsetof(Slot, word) == 0 && offsetof(Slot, kind) == 8 &&
     offsetof(Slot, owner) == 24 && offsetof(Slot, ptr) == 32 &&
     offsetof(Slot, u) == 40 && offsetof(Slot, inner) == 16 &&
@@ -300,18 +305,38 @@ typedef struct {
   U dst, n;
   U ids[];
 } Site;
+typedef char check_literal_site[offsetof(Site, ids) == 28 && offsetof(Header, tag) == 8 &&
+                                offsetof(Header, text_len) == 32 ? 1 : -1];
 
 // Parallel programs share immutable payloads only. Every worker owns its
 // slots and pins shared headers. An in-place update still requires the
 // unique owner, including when a callback returns an input or a capture.
-#if defined(SHIKI_PARALLEL) && defined(_MSC_VER)
-#define inc_ref(h) _InterlockedIncrement64((volatile __int64 *)&(h)->strong)
-#define dec_ref(h) _InterlockedDecrement64((volatile __int64 *)&(h)->strong)
-#define unique(h) (_InterlockedCompareExchange64((volatile __int64 *)&(h)->strong, 0, 0) == 1)
-#elif defined(SHIKI_PARALLEL)
-#define inc_ref(h) __atomic_add_fetch(&(h)->strong, 1, __ATOMIC_RELAXED)
-#define dec_ref(h) __atomic_sub_fetch(&(h)->strong, 1, __ATOMIC_ACQ_REL)
-#define unique(h) (__atomic_load_n(&(h)->strong, __ATOMIC_ACQUIRE) == 1)
+// A static owner has strong == SIZE_MAX. Test its immutable layout, never
+// race a mutable count or issue even a compare-exchange against read-only data.
+static int immortal(const Header *h) { return h->layout == PAYLOAD_IMMORTAL; }
+
+#ifdef SHIKI_PARALLEL
+// Also imported by CLIF. Only the initial thread can see zero: publish the
+// transition before creating *any* worker, even on a failed launch. Threads
+// created by embedders must follow the same rule before sharing Slots.
+U shiki_rt_workers_started;
+#ifdef _MSC_VER
+#define workers_started() _InterlockedCompareExchange((volatile long *)&shiki_rt_workers_started, 0, 0)
+#define publish_workers() _InterlockedExchange((volatile long *)&shiki_rt_workers_started, 1)
+#define atomic_inc(h) _InterlockedIncrement64((volatile __int64 *)&(h)->strong)
+#define atomic_dec(h) _InterlockedDecrement64((volatile __int64 *)&(h)->strong)
+#define atomic_unique(h) (_InterlockedCompareExchange64((volatile __int64 *)&(h)->strong, 0, 0) == 1)
+#else
+#define workers_started() __atomic_load_n(&shiki_rt_workers_started, __ATOMIC_ACQUIRE)
+#define publish_workers() __atomic_store_n(&shiki_rt_workers_started, 1, __ATOMIC_SEQ_CST)
+#define atomic_inc(h) __atomic_add_fetch(&(h)->strong, 1, __ATOMIC_RELAXED)
+#define atomic_dec(h) __atomic_sub_fetch(&(h)->strong, 1, __ATOMIC_ACQ_REL)
+#define atomic_unique(h) (__atomic_load_n(&(h)->strong, __ATOMIC_ACQUIRE) == 1)
+#endif
+#define start_workers() do { if (!workers_started()) publish_workers(); } while (0)
+#define inc_ref(h) (workers_started() ? atomic_inc(h) : ++(h)->strong)
+#define dec_ref(h) (workers_started() ? atomic_dec(h) : --(h)->strong)
+#define unique(h) (!immortal(h) && (workers_started() ? atomic_unique(h) : (h)->strong == 1))
 #else
 #define inc_ref(h) (++(h)->strong)
 #define dec_ref(h) (--(h)->strong)
@@ -324,7 +349,7 @@ static void drop_order(Order *order) {
 static const Rank *tree_order(Slot root) {
   return root.ptr ? root.ptr : sorted_buckets((Table *)root.owner)->ranks;
 }
-static Slot *ordered_pair(Slot root, Rank rank);
+static Slot ordered_field(Slot root, Rank rank, size_t field);
 
 static Slot take(Slot *src) {
   Slot v = *src;
@@ -333,7 +358,7 @@ static Slot take(Slot *src) {
 }
 static Slot retain(Frame *f, Slot v) {
   v.borrowed = 0;
-  if (v.owner) {
+  if (v.owner && !immortal(v.owner)) {
     inc_ref(v.owner);
     if (f->counts)
       ++f->counts->retain_count;
@@ -347,8 +372,20 @@ static void drop_index(Header *h) {
     h->pending = NULL;
   }
 }
+static Header *queue_child(Frame *f, Header *next, Header *child) {
+  if (child && immortal(child)) return next;
+  if (child && f->counts) ++f->counts->release_count;
+  if (child && !dec_ref(child)) {
+    drop_index(child);
+    child->pending = next;
+    return child;
+  }
+  return next;
+}
+static Header *release_flat(Frame *f, Table *t, Header *next);
 static void release(Frame *f, Slot *v) {
   Header *h = v->borrowed ? NULL : v->owner;
+  if (h && immortal(h)) h = NULL;
   if (h && f->counts) {
     ++f->counts->release_count;
     if (v->kind == SPENT) ++f->counts->reuse_abandoned_count;
@@ -359,16 +396,8 @@ static void release(Frame *f, Slot *v) {
   drop_index(h);
   while (h) {
     Header *next = h->pending;
-    for (size_t i = h->len; i; --i) {
-      Header *child = h->fields[i - 1].owner;
-      if (child && f->counts)
-        ++f->counts->release_count;
-      if (child && !dec_ref(child)) {
-        drop_index(child);
-        child->pending = next;
-        next = child;
-      }
-    }
+    for (size_t i = h->len; i; --i)
+      next = queue_child(f, next, h->fields[i - 1].owner);
     // A host resource closes independently of where its payload lives.
 #ifdef SHIKI_USER_HOST
     if ((uintptr_t)h->descriptor - (uintptr_t)handle_types < sizeof handle_types)
@@ -386,7 +415,10 @@ static void release(Frame *f, Slot *v) {
 #endif
     switch (h->layout) {
     case PAYLOAD_SEPARATE: free(h->fields); break;
-    case PAYLOAD_TABLE: drop_order(((Table *)h)->order); break;
+    case PAYLOAD_TABLE:
+      next = release_flat(f, (Table *)h, next);
+      drop_order(((Table *)h)->order);
+      break;
     default: break; // PAYLOAD_INLINE: released with h itself
     }
     free(h);
@@ -395,11 +427,25 @@ static void release(Frame *f, Slot *v) {
     h = next;
   }
 }
+// ADR 0425. The two pointer arguments are the optional counter block and
+// the owner. Share the exact immortal, worker and iterative-drop paths.
+void shiki_rt_retain(Counts *counts, Header *owner) {
+  Frame f = {.counts = counts};
+  (void)retain(&f, (Slot){.owner = owner});
+}
+void shiki_rt_release(Counts *counts, Header *owner) {
+  Frame f = {.counts = counts};
+  Slot v = {.owner = owner};
+  release(&f, &v);
+}
+
 static Header *allocate_fields(Frame *f, size_t n, size_t stride, int zero) {
   if (n > SIZE_MAX / stride) return NULL;
-  Header *h = rt_calloc(f->counts, 1, sizeof(*h));
+  Header *h = rt_malloc(f->counts, sizeof(*h));
   if (!h)
     return NULL;
+  *h = (Header){.strong = 1, .layout = PAYLOAD_SEPARATE, .capacity = n,
+                .stride = stride, .text_len = stride == 1 ? n : 0};
   h->fields = zero ? rt_calloc(f->counts, n ? n : 1, stride)
                    : rt_malloc(f->counts, (n ? n : 1) * stride);
   if (!h->fields) {
@@ -410,10 +456,6 @@ static Header *allocate_fields(Frame *f, size_t n, size_t stride, int zero) {
     ++f->counts->alloc_count;
     f->counts->payload_bytes += n * stride;
   }
-  h->strong = 1;
-  h->capacity = n;
-  h->stride = stride;
-  h->text_len = stride == 1 ? n : 0;
   return h;
 }
 static Header *allocate(Frame *f, size_t n, size_t stride) {
@@ -424,32 +466,36 @@ static Header *allocate(Frame *f, size_t n, size_t stride) {
 static Header *allocate_lanes(Frame *f, size_t n, size_t stride) {
   return allocate_fields(f, n, stride, 0);
 }
-// One zeroed block: the header, then `n` units of `stride` bytes at the
+// One block: the header, then `n` units of `stride` bytes at the
 // aligned offset `base`. Both the product and the sum are checked. The
-// caller publishes `len` only for children it has fully initialized.
-static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride) {
+// caller either initializes every published child or requests zeroed storage.
+static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride, int zero) {
   if (stride && n > SIZE_MAX / stride) return NULL;
   size_t payload = n * stride;
   if (payload > SIZE_MAX - base) return NULL;
-  Header *h = rt_calloc(f->counts, 1, base + payload);
+  Header *h = zero ? rt_calloc(f->counts, 1, base + payload)
+                   : rt_malloc(f->counts, base + payload);
   if (!h) return NULL;
   if (f->counts) {
     ++f->counts->alloc_count;
     ++f->counts->inline_count;
     f->counts->payload_bytes += payload;
   }
-  h->strong = 1;
-  h->layout = PAYLOAD_INLINE;
-  h->capacity = n;
-  h->stride = stride;
-  h->fields = (Slot *)((char *)h + base);
+  *h = (Header){.strong = 1, .layout = PAYLOAD_INLINE, .capacity = n,
+                .stride = stride, .fields = (Slot *)((char *)h + base)};
   return h;
 }
 // Fixed-arity RECORD, VARIANT, ENV and DYN owners. Never grown in place.
 typedef struct { Header h; Slot slots[]; } FixedObject;
 static Header *allocate_fixed(Frame *f, size_t n) {
-  return allocate_inline(f, offsetof(FixedObject, slots), n, sizeof(Slot));
+  return allocate_inline(f, offsetof(FixedObject, slots), n, sizeof(Slot), 0);
 }
+#if defined(SHIKI_USER_HOST) || defined(SHIKI_NET)
+// SQL rows and environment pairs publish their length before fallible writes.
+static Header *allocate_fixed_zeroed(Frame *f, size_t n) {
+  return allocate_inline(f, offsetof(FixedObject, slots), n, sizeof(Slot), 1);
+}
+#endif
 // ADR 0348, #617. Encodings shared with native_codegen/emit/slots.rs: an edge
 // that keeps the storage of dying owners, and a value operation with a token.
 #define REUSE_EDGE 0x80000000u
@@ -521,7 +567,7 @@ static Header *reuse_fixed(Frame *f, Slot *token, size_t n) {
 // Growth copies the bytes out and switches to PAYLOAD_SEPARATE.
 static Header *allocate_text(Frame *f, size_t n) {
   if (n > 24) return allocate(f, n, 1);
-  Header *h = allocate_inline(f, sizeof(Header), 24, 1);
+  Header *h = allocate_inline(f, sizeof(Header), 24, 1, 0);
   if (!h) return NULL;
   h->descriptor = short_text;
   h->text_len = n;
@@ -604,11 +650,10 @@ static int pair_storage(Slot v) {
 // (several lanes, growable) keep the separate allocation of `allocate`.
 typedef struct { Header h; ComplexPair pair; } PairObject;
 static Header *allocate_pair(Frame *f) {
-  return allocate_inline(f, offsetof(PairObject, pair), 1, sizeof(ComplexPair));
+  return allocate_inline(f, offsetof(PairObject, pair), 1, sizeof(ComplexPair), 0);
 }
-// Core promotes binary32 scalars to binary64. Use four-byte storage
-// whenever the narrowing and widening round trip preserves every bit.
-// A later F64 update may widen the entire allocation exactly once.
+// Only explicitly binary32 tensors promote their lanes to F64 on read.
+// Array[F32] keeps its own kind. Ordinary Array[F64] always uses wide_lanes.
 static const char narrow_lanes[] = "@compressed_f64";
 static const char f32_lanes[] = "@f32";
 static int is_real(Slot v) { return v.kind == FLOAT64 || v.kind == FLOAT32; }
@@ -619,14 +664,6 @@ static const char wide_lanes[] = "@f64";
 static int real_storage(Slot v) {
   return (v.kind == ARRAY || v.kind == TENSOR) && v.owner &&
          (single_lanes(v.owner) || v.owner->descriptor == wide_lanes);
-}
-static int fits_narrow(int64_t bits) {
-  double x, y;
-  memcpy(&x, &bits, sizeof(x));
-  if (x > 3.4028234663852886e38 || x < -3.4028234663852886e38)
-    return (uint64_t)bits << 1 == UINT64_C(0xffe0000000000000);
-  y = (double)(float)x;
-  return !memcmp(&x, &y, sizeof(x));
 }
 static size_t lane_width(Slot v) {
   return v.owner->stride;
@@ -767,7 +804,7 @@ static Slot project(Slot v, size_t i) {
     }
     if (i == 1) return (Slot){.kind = INTEGER, .word = (int64_t)n};
     const Rank *order = tree_order(v);
-    if (i < 4) return ordered_pair(v, order[mid])[i - 2];
+    if (i < 4) return ordered_field(v, order[mid], i - 2);
     size_t len = i == 4 ? mid : n - mid - 1;
     return (Slot){.kind = VARIANT, .word = len != 0, .owner = v.owner,
                   .ptr = order + (i == 4 ? 0 : mid + 1), .u.len = len};

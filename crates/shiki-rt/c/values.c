@@ -6,7 +6,10 @@ static int value_compare(Counts *counts, Slot a, Slot b, int ordering, int64_t *
   Pair *stack = NULL;
   int cmp = 0;
   for (;;) {
-    int wrapped = a.kind == INLINE || is_niche(a.kind) || a.kind == NICHE_OPT;
+    // Some(tracked F64) needs a child Slot. A captured constant of
+    // the same type can be inline on either side of the comparison.
+    int wrapped = a.kind == INLINE || b.kind == INLINE ||
+                  is_niche(a.kind) || a.kind == NICHE_OPT;
     if (a.kind == NICHE_OPT || b.kind == NICHE_OPT) {
       cmp = (a.owner != NULL) - (b.owner != NULL);
     } else if (is_real(a) && is_real(b)) {

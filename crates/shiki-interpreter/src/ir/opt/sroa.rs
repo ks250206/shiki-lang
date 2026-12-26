@@ -17,7 +17,7 @@ struct Parts {
 
 // Flat buffers and their views may share an owner, but its elements cannot
 // carry arbitrary depth. Never infer depth from the fields actually read.
-fn shallow(ty: &IrTy) -> bool {
+pub(super) fn shallow(ty: &IrTy) -> bool {
     let leaf = |t: &IrTy| {
         matches!(
             t,

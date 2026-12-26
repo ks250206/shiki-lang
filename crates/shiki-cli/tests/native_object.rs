@@ -311,7 +311,12 @@ fn phase_1c_diagnostics_and_release_counts() {
             }
             assert_eq!(counts.len(), 2, "{path:?}");
             assert_eq!(counts[0], counts[1], "{path:?}");
-            assert!(counts[0] > 0);
+            if path.ends_with("bounds.shiki") {
+                // A literal and its borrowed view need no heap owner.
+                assert_eq!(counts[0], 0);
+            } else {
+                assert!(counts[0] > 0, "{path:?}");
+            }
             assert_eq!(stderrs[0], stderrs[1], "{path:?} json={json}");
         }
     }
@@ -558,7 +563,15 @@ fn rc_elision_matches_legacy_on_both_backends() {
             "{expected:?}"
         );
         let mut baseline = None;
-        for disable in ["rc-elision", "none"] {
+        // These calls have no retain left after expansion. Also check
+        // strict RC improvements with the physical calls intact.
+        let eliminated = matches!(name, "rc/pinned" | "rc/unwind_pin" | "native_cases/dyn");
+        let variants: &[&str] = if eliminated {
+            &["inline,rc-elision", "inline", "rc-elision", "none"]
+        } else {
+            &["rc-elision", "none"]
+        };
+        for &disable in variants {
             success(
                 build(dir, "rc.exe")
                     .env("SHIKI_OPT_DISABLE", disable)
@@ -598,8 +611,11 @@ fn rc_elision_matches_legacy_on_both_backends() {
                 assert_eq!(counts[0], counts[1]);
                 assert_eq!(counts[0] + counts[2], counts[3]);
                 assert_eq!(jit_counts.get_or_insert_with(|| counts.clone()), &counts);
-                if disable == "rc-elision" {
+                if disable.ends_with("rc-elision") {
                     baseline = Some((counts[2], counts[3]));
+                } else if eliminated && disable == "none" {
+                    assert_eq!(baseline, Some((0, counts[3])), "{name}");
+                    assert_eq!(counts[2], 0, "{name}");
                 } else {
                     let (r, d) = baseline.unwrap();
                     assert!(
@@ -1015,7 +1031,13 @@ fn frame_allocation_failure_reports_shk_b002_and_unwinds() {
         "fn fail_frame() -> Array[Int] { [1, 2] }\nfn main() { let keep = [99]\n let ys = fail_frame() }\n",
     )
     .unwrap();
-    success(build(dir, "app.o").output().unwrap());
+    // Fault injection patches the callee's physical Frame allocation.
+    success(
+        build(dir, "app.o")
+            .env("SHIKI_OPT_DISABLE", "inline")
+            .output()
+            .unwrap(),
+    );
     let mut bytes = fs::read(dir.join("app.o")).unwrap();
     let mut needle = Vec::with_capacity(20);
     for word in [0u32, 3, 13, 0, 0] {
@@ -1262,4 +1284,244 @@ mod assertions;
 fn aggregate_assertions_stay_on_core() {
     let tmp = tempfile::tempdir().unwrap();
     assertions::compare(tmp.path(), Path::new(CLI), true);
+}
+
+fn check_ad_backends(src: &str, expected: &[u8]) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("式.shiki"), src).unwrap();
+    let check = |out: Output| {
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, expected);
+    };
+    for target in ["interpreter", "jit"] {
+        check(
+            Command::new(CLI)
+                .current_dir(dir)
+                .args(["run", "式.shiki", "--target", target])
+                .env("SHIKI_CACHE_DIR", dir.join("cache"))
+                .env("SHIKI_DATA_THREADS", "2")
+                .output()
+                .unwrap(),
+        );
+    }
+    success(build(dir, "ad.exe").output().unwrap());
+    let out = Command::new(dir.join("ad.exe"))
+        .env("SHIKI_DATA_GRAIN_NS", "0")
+        .env("SHIKI_DATA_THREADS", "2")
+        .env("SHIKI_NATIVE_COUNTS", "full")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("worker_count=0 "),
+        "{out:?}"
+    );
+    check(out);
+}
+
+#[test]
+fn ad_unique_uses_the_same_keys_across_the_tape_boundary() {
+    // A Map assertion links the full Stage 0 collection prelude, including
+    // array_unique. Exercise both insertion orders and a live tape index.
+    check_ad_backends(
+        r#"
+fn main() effects { Console } {
+  let mut cap: Array[Option[F64]] = []
+  for i in 0..<2 { cap = cap.push(Some(i.to_f64())) }
+  let m: Map[Int, Option[F64]] = Map.from([(1, cap[1])])
+  assert m.get(1) == Some(cap[1])
+  println(2.0.grad(fn(x: F64) { x * [cap[1], Some(1.0)].unique().len().to_f64() }))
+  println(1.0.grad(fn(x: F64) { x * [Some(x), m.get(1).unwrap()].unique().len().to_f64() }))
+}
+"#,
+        b"Ok(1)\nOk(1)\n",
+    );
+}
+
+#[test]
+fn ad_par_map_keeps_indirect_results_on_the_recording_thread() {
+    // Large enough to run in workers outside AD. The stored closure
+    // produces a tracked value that the parallel callback captures.
+    check_ad_backends(
+        r#"
+fn main() effects { Console } {
+  let mut src: Array[Int] = []
+  for i in 0..<4096 { src = src.push(i) }
+  let k = 3.0
+  let fs = [fn(y: F64) { y * y }, fn(y: F64) { k * y * y }]
+  println(2.0.grad(fn(x: F64) {
+    let f = fs[1]
+    let y = f(x)
+    let a = src.par_map(fn(i: Int) { y * i.to_f64() })
+    a[1] + a[4095]
+  }))
+}
+"#,
+        b"Ok(49152)\n",
+    );
+}
+
+#[test]
+fn ad_tape_limit_counts_operations_in_both_layouts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("式.shiki"),
+        r#"fn chain(x: F64) -> F64 {
+  let mut y = x
+  for i in 0..<262144 { y += 1.0 }
+  y
+}
+fn over(x: F64) -> F64 { chain(x) + 1.0 }
+fn main() effects { Console } {
+  println((1.0.grad(chain), 1.0.value_and_grad(chain), 1.0.hvp(chain, 2.0)))
+  println((1.0.grad(over), 1.0.hvp(over, 2.0)))
+}
+"#,
+    )
+    .unwrap();
+    success(build(dir, "limit.exe").output().unwrap());
+    let out = Command::new(dir.join("limit.exe")).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        out.stdout,
+        b"(Ok(1), Ok((262145, 1)), Ok(0))\n\
+          (Err(\"gradient tape limit exceeded\"), Err(\"gradient tape limit exceeded\"))\n"
+    );
+}
+
+#[test]
+fn inlined_helpers_preserve_ad_and_parallel_callbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (src, expected, workers) in [
+        (
+            r#"fn square(x: F64) -> F64 { x * x }
+fn main() effects { Console } {
+  println(3.0.grad(fn(x: F64) { square(x) + x }))
+}"#,
+            "Ok(7)\n",
+            false,
+        ),
+        (
+            r#"fn down(x: F64, n: Int) -> F64 {
+  if n == 0 { x } else { down(x * 2.0, n - 1) }
+}
+fn main() effects { Console } {
+  println((down(2.0, 10), 2.0.grad(fn(x: F64) { down(x, 10) })))
+}"#,
+            "(2048, Ok(1024))\n",
+            false,
+        ),
+        (
+            r#"fn slope(x: Int) -> F64 {
+  match x.to_f64().grad(fn(y: F64) { y * y }) { Ok(g) => g, Err(_) => -1.0 }
+}
+fn main() effects { Console } {
+  let mut src: Array[Int] = []
+  for i in 0..<4096 { src = src.push(i) }
+  let a = src.par_map(fn(i) { slope(i) })
+  println((a[1], a[4095]))
+}"#,
+            "(2, 8190)\n",
+            true,
+        ),
+        (
+            r#"fn bump(x: Int) -> Int { if x == 0 { 8 } else { x + 1 } }
+fn main() effects { Console } {
+  let mut src: Array[Int] = []
+  for i in 0..<4096 { src = src.push(i) }
+  let a = src.par_map(fn(i) { bump(i) })
+  println((a[0], a[4095]))
+}"#,
+            "(8, 4096)\n",
+            true,
+        ),
+        (
+            r#"fn read(xs: Array[Int], i: Int) -> Int { xs[0] + i }
+fn main() effects { Console } {
+  let mut src: Array[Int] = []
+  for i in 0..<4096 { src = src.push(i) }
+  let a = src.par_map(fn(i) { read([1], i) })
+  println((a[0], a[4095]))
+}"#,
+            "(1, 4096)\n",
+            true,
+        ),
+    ] {
+        fs::write(dir.join("式.shiki"), src).unwrap();
+        for disable in ["inline", "none"] {
+            success(
+                build(dir, "callback.exe")
+                    .env("SHIKI_OPT_DISABLE", disable)
+                    .output()
+                    .unwrap(),
+            );
+            let out = Command::new(dir.join("callback.exe"))
+                .env("SHIKI_NATIVE_COUNTS", "full")
+                .env("SHIKI_DATA_GRAIN_NS", "0")
+                .env("SHIKI_DATA_THREADS", "2")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(out.stdout, expected.as_bytes());
+            let counts = String::from_utf8(out.stderr).unwrap();
+            let row = counts
+                .lines()
+                .find_map(|l| l.strip_prefix("alloc_count="))
+                .unwrap();
+            let (alloc, free) = row.split_once(" free_count=").unwrap();
+            assert_eq!(alloc, free);
+            if workers && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2) {
+                assert!(counts.contains("parallel_workers=2"), "{counts}");
+            }
+        }
+    }
+}
+
+/// Each view must survive the recursive call. A deep activation must not
+/// put all those bundles on the native stack before the depth check.
+#[cfg(unix)]
+#[test]
+fn wide_recursive_views_reach_the_depth_limit_on_eight_mib() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut src = String::from("fn wide(xs: Array[Int], n: Int) -> Int {\n");
+    for i in 0..18 {
+        src.push_str(&format!("  let v{i} = xs.view({i}, 24)\n"));
+    }
+    src.push_str("  let k = wide(xs, n + 1)\n  k");
+    for i in 0..18 {
+        src.push_str(&format!(" + v{i}[0]"));
+    }
+    src.push_str(&format!(
+        "\n}}\nfn main() effects {{ Console }} {{ println(wide({:?}, 0)) }}\n",
+        (0..24).collect::<Vec<_>>()
+    ));
+    fs::write(dir.join("式.shiki"), src).unwrap();
+    let built = build(dir, "wide.exe")
+        .env("SHIKI_OPT_DISABLE", "inline")
+        .env("SHIKI_NATIVE_SLOTS", "full")
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let report = String::from_utf8(built.stderr).unwrap();
+    assert!(
+        report
+            .lines()
+            .any(|l| l.contains("function=\"wide\"") && l.contains("call=root:stack-budget")),
+        "{report}"
+    );
+    let run = Command::new("/bin/sh")
+        .current_dir(dir)
+        .args(["-c", "ulimit -s 8192 && exec ./wide.exe"])
+        .env("SHIKI_NATIVE_COUNTS", "full")
+        .output()
+        .unwrap();
+    let err = String::from_utf8(run.stderr).unwrap();
+    assert_eq!(run.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("SHK-R005") && err.contains("frame_count=10000 "),
+        "{err}"
+    );
 }

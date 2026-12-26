@@ -13,7 +13,9 @@ use cranelift_module::FuncOrDataId;
 mod direct;
 mod early;
 mod flow;
+mod heap;
 mod map;
+mod probes;
 mod project;
 mod scalar;
 mod version;
@@ -30,6 +32,8 @@ pub(in crate::native_codegen) fn imports(
 ) -> Result<(), Error> {
     for name in [
         "shiki_rt_effect",
+        "shiki_rt_retain",
+        "shiki_rt_release",
         "shiki_rt_frame",
         "shiki_rt_finish",
         "shiki_rt_word",
@@ -96,7 +100,8 @@ const SIMD_FALLBACK: u32 = 0xffff_fff0;
 /// Empty when `SHIKI_OPT_DISABLE` includes `bce`.
 #[derive(Default)]
 pub(in crate::native_codegen) struct Proofs {
-    /// `Index` results whose offset is below the length of the same sequence.
+    pub enabled: bool,
+    /// Access results whose offset is below the length of the same sequence.
     pub in_bounds: BTreeSet<ValueId>,
     /// `CheckedAdd(i, 1)` loop increments that cannot overflow.
     pub no_overflow: BTreeSet<ValueId>,
@@ -109,8 +114,12 @@ struct Slots<'a, 'b, M> {
     rc: bool,
     option_repr: bool,
     regs: BTreeMap<ValueId, scalar::Register>,
+    deferred: BTreeSet<ValueId>,
     /// Options kept in registers. Empty in a function with a Slot frame.
     pairs: BTreeMap<ValueId, direct::Pair>,
+    heap: Option<heap::Bundles>,
+    fields: BTreeMap<ValueId, Vec<Value>>,
+    returns: Vec<cranelift_frontend::Variable>,
     /// Size of the area that all direct calls of this body share for their
     /// results. `None` gives each call its own, as before #610.
     shared_lanes: Option<usize>,
@@ -130,9 +139,19 @@ struct Slots<'a, 'b, M> {
     elided_syncs: usize,
     complex: BTreeSet<ValueId>,
     proofs: Proofs,
-    lane: Option<(version::Lane, Value)>,
+    promoted: version::Promotion,
     /// Emitted (bounds, overflow) checks actually omitted.
     elided: (usize, usize),
+}
+impl Runtime {
+    /// A missing tracked target is never a license to call the primal.
+    fn target(&self, n: usize, ordinary: FuncId) -> Option<FuncId> {
+        if self.tracked.is_empty() {
+            Some(ordinary)
+        } else {
+            self.tracked.get(&n).copied()
+        }
+    }
 }
 impl<M: Module> Body<'_, '_, M> {
     fn helper(&mut self, name: &str, args: &[Value]) -> Option<Value> {
@@ -203,7 +222,10 @@ impl<M: Module> Body<'_, '_, M> {
                 let mut data = DataDescription::new();
                 data.define(vec![0; size].into_boxed_slice());
                 data.set_align(8);
-                for (j, &function) in functions.iter().enumerate() {
+                for (j, &ordinary) in functions.iter().enumerate() {
+                    let Some(function) = self.rt.target(j, ordinary) else {
+                        continue;
+                    };
                     let r = self.m.declare_func_in_data(function, &mut data);
                     data.write_function_addr((j * 8) as u32, r);
                 }
@@ -633,6 +655,20 @@ impl<M: Module> Slots<'_, '_, M> {
         self.body.b.switch_to_block(normal_header);
         Ok(())
     }
+    /// Leaving a clone (including propagation past several cleanup scopes)
+    /// must pop the runtime caller list, even when no physical Frame exists.
+    fn leave_inline(&mut self, root: usize, path: &[ir::FnId], keep: usize) {
+        for depth in (keep..path.len()).rev() {
+            let parent = path[..depth].last().map_or(root, |id| id.0);
+            let frame = self.body.number(parent);
+            let leave = self
+                .body
+                .m
+                .declare_func_in_func(self.body.rt.leave, self.body.b.func);
+            self.body.b.ins().call(leave, &[self.body.ctx, frame]);
+        }
+    }
+
     fn check(&mut self, status: Value, fail: Block) {
         let b = &mut self.body.b;
         let ok = b.create_block();
@@ -729,11 +765,12 @@ impl<M: Module> Slots<'_, '_, M> {
             Op::Intrinsic(ir::intrinsic::Intrinsic::DensePush, _) => 114,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DenseExtend, _) => 115,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DenseUtf8, _) => 116,
-            Op::Intrinsic(ir::intrinsic::Intrinsic::DenseValidUtf8, _) => 108,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::DenseValidUtf8, _) => 263,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DenseText, _) => 117,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DenseArray, _) => 118,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DensePack, _) => 119,
             Op::Intrinsic(ir::intrinsic::Intrinsic::DenseExchange, _) => 120,
+            Op::Intrinsic(ir::intrinsic::Intrinsic::ExactBinary, _) => 108,
             Op::Intrinsic(ir::intrinsic::Intrinsic::ProviderCall, _) => 107,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF32, _) => 62,
             Op::Intrinsic(ir::intrinsic::Intrinsic::F64ToF16, _) => 63,
@@ -978,6 +1015,15 @@ impl<M: Module> Slots<'_, '_, M> {
             | Op::Compare(..) => unreachable!("inline scalar"),
             Op::Call { .. } => unreachable!(),
         };
+        // Only boxed, payload-less variants need an owner. The immediate
+        // and null-niche representations above keep their existing tags.
+        let op = if op == 3 || (op == 6 && args.is_empty() && matches!(i.op, Op::Variant(..))) {
+            let text = op == 3;
+            data = literal_header(text, imm, &data, step.consume.is_some());
+            if text { 261 } else { 262 }
+        } else {
+            op
+        };
         // Move flags precede descriptor bytes. Pad for the Dyn method table.
         // Use physical field order (record fields can be reordered).
         let op = if self.rc
@@ -1023,10 +1069,71 @@ impl<M: Module> Slots<'_, '_, M> {
         };
         debug_assert!(!step.take || matches!(op, 11 | 15 | 16));
         let op = if step.take { op | TAKE } else { op };
-        let dst = self.map.slot(i.result.id);
-        let site = self.site(i.result.span, dst, imm, &args, &data)?;
+        let site = if self.heap.is_some() {
+            let operands = ir::seq::operands(&i.op);
+            let words: Vec<_> = args
+                .iter()
+                .map(|v| 1 + operands.iter().rposition(|w| w == v).unwrap() as u32)
+                .collect();
+            self.body.site(i.result.span, 0, imm, &words, &data)?
+        } else {
+            let dst = self.map.slot(i.result.id);
+            self.site(i.result.span, dst, imm, &args, &data)?
+        };
         Ok(self.operation(site, op))
     }
+}
+
+/// ADR 0420. The aligned read-only Site pool is owned by the object or
+/// JITModule. No relocations: literal bytes follow the 80-byte Header.
+/// A reuse token, if any, will occupy the four bytes of alignment padding.
+fn literal_header(text: bool, imm: i64, bytes: &[u8], token: bool) -> Vec<u8> {
+    let mut data = vec![0; if token { 0 } else { 4 }];
+    let tag = if text { 0 } else { imm as u32 };
+    let depth = u32::from(!text && !matches!(bytes, b"@tree" | b"@result"));
+    let layout = if cfg!(target_endian = "little") {
+        (3 << 24) | depth
+    } else {
+        (depth << 8) | 3
+    };
+    let len = if text { bytes.len() as u64 } else { 0 };
+    let prefix = if text {
+        bytes.iter().take_while(|b| b.is_ascii()).count() as u64
+    } else {
+        0
+    };
+    data.extend(u64::MAX.to_ne_bytes());
+    data.extend(tag.to_ne_bytes());
+    data.extend(layout.to_ne_bytes());
+    // len (children), capacity, text_len, descriptor, pending, fields,
+    // stride and ascii_prefix. Payload addresses are relative to the Header.
+    const TEXT_BLOCK: usize = 256;
+    let indexed = bytes.len() > TEXT_BLOCK && prefix < len;
+    let nul_and_padding = 8 - bytes.len() % 8;
+    // Older v3 objects have capacity == text_len and no trailing index.
+    let capacity = if indexed {
+        len + nul_and_padding as u64 + 8 * (1 + len / TEXT_BLOCK as u64)
+    } else {
+        len
+    };
+    let stride = if text { 1 } else { 48 };
+    for word in [0, capacity, len, 0, 0, 0, stride, prefix] {
+        data.extend(word.to_ne_bytes());
+    }
+    data.extend(bytes);
+    // utf8.c uses a read-only rank directory after the NUL for long,
+    // non-ASCII literals. Align relative to the payload, not the Site prefix.
+    if indexed {
+        data.resize(data.len() + nul_and_padding, 0);
+        let mut rank = 0u64;
+        data.extend(rank.to_ne_bytes());
+        for block in bytes.as_chunks::<TEXT_BLOCK>().0 {
+            // Count starts even if the last scalar crosses a block boundary.
+            rank += block.iter().filter(|&&b| b & 0xc0 != 0x80).count() as u64;
+            data.extend(rank.to_ne_bytes());
+        }
+    }
+    data
 }
 
 /// The display name of a variant, or a marker for a representation which the
@@ -1121,12 +1228,26 @@ fn is_map(p: &Program<Function>, ty: &IrTy) -> bool {
         "<prelude>::WgMap" | "std::wasmgc_prelude::WgMap"))
 }
 
+// Stage 2 selects tree_*_named for keys whose canonical order differs
+// from the native table's order (including unsigned keys). Only replace
+// a wrapper when its actual specialization calls the ordinary primitive.
+fn prelude_call<'a>(p: &'a Program<Function>, f: &Function, name: &str) -> Option<&'a Function> {
+    f.blocks.iter().flat_map(|b| &b.instructions).find_map(|i| {
+        let Op::Call {
+            target: Callee::Direct(id),
+            ..
+        } = &i.op
+        else {
+            return None;
+        };
+        let target = &p.functions[id.0];
+        (target.prelude_item()?.1 == name).then_some(target)
+    })
+}
+
 fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Option<i64> {
     let sig = &callee.signature;
-    let (module, name) = sig.item.name.rsplit_once("::")?;
-    if !matches!(module, "<prelude>" | "std::wasmgc_prelude") {
-        return None;
-    }
+    let (_, name) = callee.prelude_item()?;
     let args = sig.params.as_slice();
     if name == "char_offset" {
         return matches!(args, [s, k] if s.ty == IrTy::String && k.ty == IrTy::Int && sig.result == IrTy::Int).then_some(4);
@@ -1138,12 +1259,34 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
         Repr::BoxedAdt => Some(6),
         _ => None,
     };
+    let primitive = |f: &Function, op| prelude_call(p, f, op).is_some();
     if is_map(p, root) {
-        // A call would hand the record to a frame of its own, and only the
-        // caller's slot shows whether the entry can move out.
-        return ((name, args.len()) == ("map_get", 2))
-            .then(get)?
-            .map(|k| k + THROUGH_MAP);
+        return Some(match (name, args.len()) {
+            ("map_get", 2) if primitive(callee, "tree_get") => get()? + THROUGH_MAP,
+            ("map_put", 3) if *root == sig.result && primitive(callee, "tree_put") => 5,
+            ("map_insert", 3)
+                if matches!(&sig.result, IrTy::Adt(id, args)
+                if matches!(p.adts[id.0].item.name.as_str(), "<prelude>::WgOr" | "std::wasmgc_prelude::WgOr")
+                    && matches!(args.as_slice(), [ty] if ty == root)) =>
+            {
+                let put = prelude_call(p, callee, "map_put")?;
+                prelude_call(p, put, "tree_put")?;
+                7
+            }
+            ("map_remove", 2) if *root == sig.result && primitive(callee, "tree_remove") => 8,
+            _ => return None,
+        });
+    }
+    if matches!(root, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
+        "<prelude>::WgSet" | "std::wasmgc_prelude::WgSet"))
+        && *root == sig.result
+        && args.len() == 2
+    {
+        return match name {
+            "set_insert" if primitive(callee, "tree_put") => Some(9),
+            "set_remove" if primitive(callee, "tree_remove") => Some(8),
+            _ => None,
+        };
     }
     if !is_tree(p, root) {
         return None;
@@ -1184,16 +1327,43 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     // The caller and this body read the same plan (#610).
     let direct = rt.direct[n].clone();
     let frameless = direct.is_some();
+    let layout = direct.as_ref().and_then(|c| c.heap.as_ref());
+    let mut returns = vec![];
+    let mut zeros = vec![];
+    if let Some(c) = direct.as_ref().filter(|c| c.registers) {
+        for ty in c.result.lanes() {
+            let var = b.declare_var(ty);
+            let zero = if ty == F64 {
+                b.ins().f64const(0.0)
+            } else {
+                b.ins().iconst(ty, 0)
+            };
+            b.def_var(var, zero);
+            zeros.push(zero);
+            returns.push(var);
+        }
+    }
     let incoming = b.block_params(start).to_vec();
     let ctx = incoming[0];
     let null = b.ins().iconst(ptr, 0);
     let (parent, call, result, counts) = if direct.as_ref().is_some_and(|d| !d.uniform()) {
         let counts = if rt.instrument {
             *incoming.last().unwrap()
+        } else if layout.is_some() {
+            // Runtime RC counters can be requested independently of CLIF
+            // instrumentation, including by the JIT.
+            b.ins().load(I64, MemFlagsData::new(), incoming[1], 16)
         } else {
             null
         };
-        (null, null, incoming[1], counts)
+        let c = direct.as_ref().unwrap();
+        let parent = if layout.is_some() { incoming[1] } else { null };
+        let dst = if c.registers {
+            null
+        } else {
+            incoming[c.prefix() - 1]
+        };
+        (parent, null, dst, counts)
     } else {
         (incoming[1], incoming[2], incoming[3], incoming[4])
     };
@@ -1205,7 +1375,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         return Ok(());
     }
     let adapter = rt.adapters.get(&n).copied();
-    let tracking = !rt.adapters.is_empty();
+    // Both the early domain error and normal return must use the
+    // caller's Result layout. Bit 2 is AD_UNBOXED in collections.c.
+    let result_flag = if matches!(adapter, Some((_, true))) {
+        4
+    } else {
+        0
+    };
+    let tracking = !rt.tracked.is_empty();
     let wrapper = f.lifted == Some(LiftedKind::FunctionItem) || adapter.is_some();
     let previous = b.ins().load(I32, MemFlagsData::new(), ctx, offset);
     let frame = b.ins().iconst(I32, n as i64);
@@ -1231,7 +1408,23 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let ok = body.b.create_block();
         body.b.ins().brif(entered, bad, &[], ok, &[]);
         body.b.switch_to_block(bad);
-        body.b.ins().return_(&[entered]);
+        // Owned arguments were transferred before the depth check.
+        if let Some(c) = &direct {
+            let mut k = c.prefix();
+            let mut owned = vec![];
+            for (&pass, &pin) in c.params.iter().zip(&c.borrowed) {
+                if pass.owner() && !pin {
+                    owned.push(incoming[k]);
+                }
+                k += pass.lanes().count();
+            }
+            for owner in owned.into_iter().rev() {
+                body.helper("shiki_rt_release", &[counts, owner]);
+            }
+        }
+        let mut failed = vec![entered];
+        failed.extend(zeros);
+        body.b.ins().return_(&failed);
         body.b.switch_to_block(ok);
     }
     // ADR 0281 contract 1 (#587). Each `tail_jump` enters one more logical
@@ -1272,7 +1465,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             body.b.ins().stack_addr(ptr, slot, 0)
         });
     let scratch = ValueId(plan.values.keys().map(|v| v.0 + 1).max().unwrap_or(1));
-    let simd_candidates = if matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::ScalarClif) {
+    let simd_candidates = if !frameless
+        && !tracking
+        && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::ScalarClif)
+    {
         simd::analyze_and_verify(f, plan).map_err(Error::Plan)?
     } else {
         BTreeMap::new()
@@ -1305,7 +1501,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         option_repr
             .then(|| crate::native_codegen::columnar::kernel(p, f))
             .flatten()
-            .or_else(|| crate::native_codegen::sequence::kernel(p, f))
+            .or_else(|| crate::native_codegen::sequence::kernel(p, f, option_repr))
             .or_else(|| crate::simd::native_kernel(&f.signature.item.name, params.len()))
     };
     let extra = insert || kernel.is_some() || adapter.is_some();
@@ -1347,6 +1543,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         early::plan(f, plan)
     };
+    let probes = probes::Probes::analyze(p, f, plan, evidence.is_none());
     let facts = Facts {
         f,
         plan,
@@ -1357,7 +1554,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         comparisons: &comparisons,
         routes: &routes,
         handlers: &handlers,
-        scratch: evidence.is_some().then_some(scratch),
+        scratch: (evidence.is_some() || !probes.paired.is_empty()).then_some(scratch),
     };
     // The differentiation adapters and the fused compiler insertion access
     // their parameter Slots outside the Core instructions. They are tiny.
@@ -1386,7 +1583,29 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     ));
     let size = map.size;
     let ready = body.b.create_block();
-    let (local, spec) = if frameless {
+    let (local, spec) = if let Some(layout) = layout {
+        let local = if layout.scratch == 0 {
+            parent
+        } else {
+            // Only the operands and destination of one helper are ever live.
+            // This stack buffer neither pushes the chunk nor owns references.
+            let slot = body.b.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                layout.scratch_bytes() as u32,
+                3,
+            ));
+            let at = body.b.ins().stack_addr(I64, slot, 0);
+            let flags = MemFlagsData::new();
+            let chunk = body.b.ins().load(I64, flags, parent, 8);
+            let len = body.b.ins().iconst(I64, layout.scratch as i64);
+            for (v, off) in [(parent, 0), (chunk, 8), (counts, 16), (len, 24)] {
+                body.b.ins().store(flags, v, at, off);
+            }
+            at
+        };
+        body.b.ins().jump(ready, &[]);
+        (local, null)
+    } else if frameless {
         body.b.ins().jump(ready, &[]);
         (null, null)
     } else {
@@ -1461,7 +1680,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .then(|| direct::result_lanes(f, &body.rt.direct));
     let flow = (config.slot_sync && !frameless).then(|| flow::Flow::new(f, &map, &handlers));
     let mut s = Slots {
+        deferred: if tracking {
+            BTreeSet::new()
+        } else {
+            scalar::deferred(f)
+        },
         regs,
+        heap: layout.map(|l| l.declare(&mut body.b)),
+        fields: BTreeMap::new(),
+        returns,
         pairs,
         shared_lanes,
         result_area: None,
@@ -1476,33 +1703,43 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         frame: local,
         counts,
         rc: plan.rc_elision,
-        option_repr,
+        // Option[F64] normally steals Slot.inner for the payload kind.
+        // Tracked constructors need it for the tape index instead.
+        option_repr: option_repr && !tracking,
         proofs,
-        lane: None,
+        promoted: Default::default(),
         elided: (0, 0),
     };
     s.body.b.switch_to_block(ready);
     if let Some(call) = &direct {
         s.count(std::mem::offset_of!(Counts, frameless_count), 1);
-        s.direct_entry(call, &params, &incoming[2..]);
+        s.direct_entry(call, &params, &incoming[call.prefix()..]);
     } else {
         for &id in &params {
             s.reload(id);
         }
     }
+    // One budget per activation, shared across nested loops and versions.
+    let budget = s.body.b.declare_var(I32);
+    const POLL_INTERVAL: i64 = 64;
+    let interval = s.body.b.ins().iconst(I32, POLL_INTERVAL);
+    s.body.b.def_var(budget, interval);
     s.body.b.ins().jump(blocks[0], &[]);
     // The Stage 2 user bridge enables dot products. Reserve those headers
     // before selecting scalar array loops in the same function.
     let mut dots = BTreeMap::new();
-    if !tracking && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2) {
+    if !frameless && !tracking && matches!(loop_mode, LoopMode::SimdI64x2 | LoopMode::DotF64x2) {
         for bi in 0..f.blocks.len() {
             if let Some(dot) = simd::dot(f, bi) {
                 dots.insert(bi, dot);
             }
         }
     }
-    let loops = if !tracking && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2) {
-        version::analyze(f, &mut s.body.b, &s.regs, &dots)
+    let loops = if !frameless
+        && !tracking
+        && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
+    {
+        version::analyze(f, &mut s.body.b, &s.regs, &dots, plan, &s.proofs)
     } else {
         BTreeMap::new()
     };
@@ -1510,9 +1747,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .values()
         .flat_map(|l| l.blocks.keys().copied())
         .collect();
-    // The original header is the non-empty entry guard. Backedges go
-    // directly to a per-version header, including the generic fallback.
-    // Every copy polls on the same Core edges.
+    // All copies share the same poll budget. A generic write retries
+    // dispatch at the original header after CoW. Read-only fallbacks
+    // stay generic because their layout cannot change.
     let polled = loop_edges(f);
     let mut clones = Vec::new();
     let mut originals = blocks
@@ -1537,7 +1774,20 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
         s.body.b.switch_to_block(emitted);
-        s.lane = version.map(|(v, ptr): (&version::Loop, Value)| (v.lane, ptr));
+        let path = f.inline_path(bi);
+        let logical = path.last().map_or(n, |id| id.0);
+        s.body.frame = if logical == n {
+            frame
+        } else {
+            s.body.number(logical)
+        };
+        let active = version.map(|(v, promotion): (&version::Loop, version::Promotion)| {
+            s.promoted = promotion;
+            v
+        });
+        if active.is_none() {
+            s.promoted = Default::default();
+        }
         if insert {
             let code = s
                 .body
@@ -1555,7 +1805,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             continue;
         }
         let failure = s.body.b.create_block();
-        if let Some(op) = adapter {
+        if let Some((op, _)) = adapter {
             use ir::intrinsic::Intrinsic::*;
             let mode = match op {
                 AdGrad => 1,
@@ -1563,7 +1813,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 AdHvp => 3,
                 _ => unreachable!(),
             };
-            let start = s.raw_site(block.span, size, mode, &params, &[])?;
+            let start = s.raw_site(block.span, size, mode | result_flag, &params, &[])?;
             let status = s.operation(start, 126);
             // Domain errors return Err and skip the callback.
             let early = s.body.b.ins().icmp_imm_s(IntCC::Equal, status, 2);
@@ -1597,8 +1847,47 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
         let bp = &plan.blocks[bi];
+        s.fields.clear();
+        // Each failure edge sees exactly the owners acquired so far. Reset
+        // block-local owner lanes on re-entry, including loop iterations.
+        if let Some(layout) = layout {
+            for step in &bp.steps {
+                if layout.values[&step.result].owner() {
+                    s.forget(step.result);
+                }
+            }
+        }
         for (at, (inst, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
             let d = &inst.result;
+            if let Op::Update {
+                source,
+                index,
+                value,
+            } = inst.op
+                && active.is_some_and(|v| v.arrays.write == Some(source))
+            {
+                s.promoted_update(source, index, value);
+                continue;
+            }
+            if let Op::Field(v, k) = inst.op
+                && let Some(values) = s.fields.get(&v)
+            {
+                s.define(d.id, values[k.0]);
+                continue;
+            }
+            if let Op::Record(fields) = &inst.op
+                && direct
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.result, direct::Pass::Fields(_)))
+                && matches!(block.terminator.as_ref().unwrap().kind,Exit::Return(v) if v == d.id)
+            {
+                let mut lanes = vec![null; fields.len()];
+                for (k, v) in fields {
+                    lanes[k.0] = s.read(*v);
+                }
+                s.fields.insert(d.id, lanes);
+                continue;
+            }
             if s.pair_variant(inst) {
                 continue;
             }
@@ -1620,7 +1909,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     let site = s.raw_site(d.span, 0, t.fields as i64, &[t.slot], &[])?;
                     s.operation(site, DETACH);
                 }
-                s.transfer(&[], &[], 0, unread, &[], &[])?;
+                if layout.is_some() {
+                    s.release_last(inst, step);
+                } else {
+                    s.transfer(&[], &[], 0, unread, &[], &[])?;
+                }
                 continue;
             }
             let effect = match inst.op {
@@ -1633,8 +1926,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 if !wrapper {
                     let caller = s.body.number(out.frames.len());
                     out.frames.push(Frame {
-                        function: ir::FnId(n),
-                        name: out.frames[n].name.clone(),
+                        function: ir::FnId(logical),
+                        name: out.frames[logical].name.clone(),
                         span: d.span,
                     });
                     s.body
@@ -1650,17 +1943,30 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 {
                     let callee = out.functions[id.0];
                     s.direct_call(callee, &call, inst, step, failure, wrapper)?;
+                    if layout.is_some() {
+                        s.release_last(inst, step);
+                    }
                     continue;
                 }
             }
-            debug_assert!(!frameless, "frameless operation needs a slot");
-            if config.value_ops && s.dedicated(p, inst, step, plan, failure)? {
+            if layout.is_some() && !matches!(inst.op, Op::Call { .. }) {
+                s.heap_value(p, inst, step, plan.values[&d.id], failure)?;
+                s.release_last(inst, step);
+                continue;
+            }
+            debug_assert!(
+                !frameless || layout.is_some(),
+                "frameless operation needs a slot"
+            );
+            if !frameless && config.value_ops && s.dedicated(p, inst, step, plan, failure)? {
                 s.transfer(&[], &[], 0, unread, &[], &[])?;
                 continue;
             }
             let mut args = ir::seq::operands(&inst.op);
             let update = s.dense_update(inst, step);
-            if update.is_none() {
+            if layout.is_some() {
+                s.stage(&args)?;
+            } else if update.is_none() {
                 s.sync(&args);
             }
             let mut scope = None;
@@ -1716,22 +2022,37 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         .collect()
                 };
                 let kernel = match target {
-                    Callee::Direct(id) => prelude_kernel(p, &p.functions[id.0], plan.values[&d.id]),
+                    Callee::Direct(id) => probes.slices.get(&d.id).copied().or_else(|| {
+                        prelude_kernel(p, &p.functions[id.0], plan.values[&d.id]).map(|op| {
+                            // Low byte is the kernel. Above it, a one-based
+                            // scratch index for a statically paired get/edit.
+                            if probes.paired.contains(&d.id) {
+                                op | ((i64::from(s.map.slot(scratch).0) + 1) << 8)
+                            } else {
+                                op
+                            }
+                        })
+                    }),
                     _ => None,
                 };
-                let spec = s.site(
-                    d.span,
-                    s.map.slot(d.id),
-                    kernel.unwrap_or(match target {
-                        Callee::Dyn { .. } => 2,
-                        // parallel.c splits a map or filter at any element,
-                        // the leaves of a reduction only every 256 (#614).
-                        Callee::Direct(id) if p.functions[id.0].parallel_elements() => 1,
-                        _ => 0,
-                    }),
-                    &args,
-                    &moves,
-                )?;
+                let spec = if layout.is_some() {
+                    let ids: Vec<_> = (1..=args.len() as u32).collect();
+                    s.body.site(d.span, 0, 0, &ids, &moves)?
+                } else {
+                    s.site(
+                        d.span,
+                        s.map.slot(d.id),
+                        kernel.unwrap_or(match target {
+                            Callee::Dyn { .. } => 2,
+                            // parallel.c splits a map or filter at any element,
+                            // the leaves of a reduction only every 256 (#614).
+                            Callee::Direct(id) if p.functions[id.0].parallel_elements() => 1,
+                            _ => 0,
+                        }),
+                        &args,
+                        &moves,
+                    )?
+                };
                 let argv = [ctx, local, spec, result, counts];
                 let code = match target {
                     Callee::Direct(_) if kernel.is_some() => {
@@ -1751,7 +2072,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                             .helper("shiki_rt_parallel", &[ctx, local, spec, address, counts])
                             .unwrap()
                     }
-                    Callee::Direct(id) => s.body.status(out.functions[id.0], &argv),
+                    Callee::Direct(id) => {
+                        let callee = s
+                            .body
+                            .rt
+                            .target(id.0, out.functions[id.0])
+                            .ok_or_else(|| reject(d.span, "missing AD call target"))?;
+                        s.body.status(callee, &argv)
+                    }
                     _ => {
                         let index = match target {
                             Callee::Dyn { method, .. } => {
@@ -1762,10 +2090,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         };
                         let table = s.body.function_table(&out.functions)?;
                         let b = &mut s.body.b;
-                        let signature = b.func.signature.clone();
+                        let mut signature = s.body.m.make_signature();
+                        signature.params.extend([AbiParam::new(ptr); 5]);
+                        signature.returns.push(AbiParam::new(I32));
                         let sig = b.func.import_signature(signature);
                         let mut callee = b.ins().iconst(ptr, 0);
-                        for (j, &id) in out.functions.iter().enumerate() {
+                        for (j, &ordinary) in out.functions.iter().enumerate() {
+                            let Some(id) = s.body.rt.target(j, ordinary) else {
+                                continue;
+                            };
                             let candidate = &p.functions[j];
                             if s.body.rt.direct[j].is_some()
                                 || candidate.declaration.is_some()
@@ -1807,6 +2140,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         b.inst_results(call)[0]
                     }
                 };
+                if layout.is_some() {
+                    // Entry failure leaves the staged owner with the caller.
+                    // Successful entry consumes it even if the body traps.
+                    for (j, &v) in args.iter().enumerate() {
+                        if moves[j] == 1 {
+                            s.refresh_move(v, j + 1);
+                        }
+                    }
+                }
                 if let Some((site, record)) = scope {
                     let restore = s.body.number(2);
                     s.body
@@ -1816,13 +2158,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     s.body
                         .b
                         .ins()
-                        .store(MemFlagsData::new(), frame, ctx, offset);
+                        .store(MemFlagsData::new(), s.body.frame, ctx, offset);
                 }
                 code
             } else {
                 s.value(p, inst, step, plan.values[&d.id], args)?
             };
             s.check(code, failure);
+            if layout.is_some() {
+                s.staged_result(d.id);
+                s.release_last(inst, step);
+                continue;
+            }
             s.reload(d.id);
             // Calls and masked aggregates already cleared every moved slot.
             // Push and Update keep the drop: their copy fallback leaves the
@@ -1871,7 +2218,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let mut edges = vec![];
         match &t.kind {
             Exit::Return(v) if frameless => {
-                s.direct_return(direct.as_ref().unwrap(), *v, result);
+                let call = direct.as_ref().unwrap();
+                s.direct_return(call, *v, result);
+                if layout.is_some() {
+                    let t = &bp.exits[0];
+                    if call.result.owner() && t.args.contains(&Action::Retain(*v)) {
+                        let owner = s.lanes(*v, call.result)[0];
+                        s.retain_owner(owner);
+                    }
+                    s.cleanup(&t.cleanup);
+                }
                 let zero = s.body.number(0);
                 s.body
                     .b
@@ -1895,8 +2251,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 // A comparison assertion displays the two already evaluated
                 // scalar operands. A plain assertion still uses its static message.
                 if let Some((k, x, y)) = comparisons[bi] {
-                    s.sync(&[x, y]);
-                    let site = s.raw_site(t.span, 0, k as i64, &[x, y], &[])?;
+                    let site = if layout.is_some() {
+                        s.stage(&[x, y])?;
+                        s.body.site(t.span, 0, k as i64, &[1, 2], &[])?
+                    } else {
+                        s.sync(&[x, y]);
+                        s.raw_site(t.span, 0, k as i64, &[x, y], &[])?
+                    };
                     s.operation(site, 31);
                 } else {
                     let site = s.body.site(
@@ -1916,7 +2277,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             Exit::Unreachable if adapter.is_some() => {
                 let root = block.instructions[0].result.id;
-                let end = s.raw_site(block.span, size, 0, &[root], &[])?;
+                let end = s.raw_site(block.span, size, result_flag, &[root], &[])?;
                 s.poll(failure)?;
                 let status = s.operation(end, 127);
                 s.check(status, failure);
@@ -2002,10 +2363,42 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 let code = s.body.status(s.body.rt.enter, &[ctx, frame]);
                 s.check(code, failure);
             } else if polled.contains(&(bi, e.target.0)) {
+                let remaining = s.body.b.use_var(budget);
+                let remaining = s.body.b.ins().iadd_imm_s(remaining, -1);
+                s.body.b.def_var(budget, remaining);
+                let due = s.body.b.ins().icmp_imm_s(IntCC::Equal, remaining, 0);
+                let resume = s.cold(due);
                 s.poll(failure)?;
+                s.body.b.def_var(budget, interval);
+                s.body.b.ins().jump(resume, &[]);
+                s.body.b.switch_to_block(resume);
+            }
+            let target_path = f.inline_path(e.target.0);
+            if target_path.len() > path.len() {
+                // Check only on a taken call, after argument evaluation and
+                // before transferring ownership. Failed entry has no pop.
+                let caller = s.body.number(out.frames.len());
+                out.frames.push(Frame {
+                    function: ir::FnId(logical),
+                    name: out.frames[logical].name.clone(),
+                    span: t.span,
+                });
+                s.body
+                    .b
+                    .ins()
+                    .store(MemFlagsData::new(), caller, ctx, offset);
+                let callee = s.body.number(target_path[path.len()].0);
+                let code = s.body.status(s.body.rt.enter, &[ctx, callee]);
+                s.check(code, failure);
+            } else {
+                s.leave_inline(n, path, target_path.len());
             }
             if frameless {
-                s.direct_edge(f, e, selector);
+                if layout.is_some() {
+                    s.heap_edge(f, e, selector, transfer);
+                } else {
+                    s.direct_edge(f, e, selector);
+                }
                 s.body.b.ins().jump(blocks[e.target.0], &[]);
                 continue;
             }
@@ -2013,8 +2406,21 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let copies: Vec<_> = edge
                 .regs
                 .iter()
-                .map(|&(param, v)| (param, s.read(v)))
+                .map(|&(param, v)| (param, s.edge_value(param, v)))
                 .collect();
+            // The clone never moves its one owner out of the header
+            // Slot. Only scalar copies remain on its internal edges.
+            if let Some(&dest) = active
+                .filter(|v| v.arrays.write.is_some())
+                .and_then(|v| v.blocks.get(&e.target.0))
+            {
+                debug_assert!(edge.src.len() <= 1 && edge.moves.iter().all(|m| *m == 1));
+                for (id, value) in copies {
+                    s.define(id, value);
+                }
+                s.body.b.ins().jump(dest, &[]);
+                continue;
+            }
             let kept = edge.keep_in_place(&s.map, transfer);
             let mut dead = s.map.dead(plan, f, bi, e.target, false);
             dead.retain(|v| !kept.contains(v));
@@ -2034,26 +2440,47 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.define(id, value);
             }
             let target = e.target.0;
-            let dest = if let Some((v, _)) = version {
+            let dest = if let Some(v) = active {
                 v.blocks.get(&target).copied().unwrap_or(blocks[target])
             } else if let Some(l) = loops.get(&target).filter(|l| l.latch == bi) {
-                l.generic
+                l.generic.unwrap_or(blocks[target])
             } else {
                 if let Some(l) = loops
                     .get(&bi)
                     .filter(|l| emitted == blocks[bi] && target == l.first)
                 {
-                    let ptr = s.dispatch(l);
-                    clones.push((bi, l.generic, None));
-                    clones.extend(l.blocks.iter().map(|(&i, &dest)| (i, dest, Some((l, ptr)))));
+                    let promotion = s.dispatch(l);
+                    if let Some(generic) = l.generic {
+                        clones.push((bi, generic, None));
+                    }
+                    clones.extend(
+                        l.blocks
+                            .iter()
+                            .map(|(&i, &dest)| (i, dest, Some((l, promotion.clone())))),
+                    );
                 }
                 blocks[target]
             };
             s.body.b.ins().jump(dest, &[]);
         }
         s.body.b.switch_to_block(failure);
+        let keep = handlers[bi].map_or(0, |h| f.inline_path(h.0).len());
+        s.leave_inline(n, path, keep);
+        if let Some(layout) = layout {
+            let keep = handlers[bi].map_or(&[][..], |h| plan.blocks[h.0].inputs.as_slice());
+            for v in bp
+                .inputs
+                .iter()
+                .copied()
+                .chain(bp.steps.iter().map(|step| step.result))
+                .rev()
+            {
+                if layout.values[&v].owner() && !keep.contains(&v) {
+                    s.drop_owner(v);
+                }
+            }
+        }
         if let Some(h) = handlers[bi] {
-            // A frameless function owns nothing, even if it inspects an option.
             let dead = if frameless {
                 vec![]
             } else {
@@ -2105,7 +2532,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
         body.b.ins().call(leave, &[ctx, previous]);
     }
-    body.b.ins().return_(&[status]);
+    let mut values = vec![status];
+    values.extend(s.returns.into_iter().map(|var| body.b.use_var(var)));
+    body.b.ins().return_(&values);
     body.b.seal_all_blocks();
     body.b.finalize(body.m.target_config());
     Ok(())

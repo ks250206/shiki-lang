@@ -35,6 +35,19 @@ impl Domain {
     }
 }
 
+// ADR 0427. Optimized guests that index strings append the leading ASCII
+// byte count plus one to literals. Provider identifiers are entirely ASCII.
+// Leave raw segments alone unless the complete trailer matches the payload.
+fn provider_literal(data: &[u8]) -> &[u8] {
+    if let Some((payload, trailer)) = data.split_last_chunk::<4>()
+        && u32::from_le_bytes(*trailer) as usize == payload.len() + 1
+        && payload.is_ascii()
+    {
+        return payload;
+    }
+    data
+}
+
 /// Inspect a compiled WASI guest module's data segments to decide whether a
 /// single compact domain reactor suffices (ADR 0414).
 ///
@@ -54,7 +67,7 @@ pub fn select_domain(bytes: &[u8]) -> io::Result<Option<Domain>> {
         if let Payload::DataSection(section) = part.map_err(io::Error::other)? {
             for data in section {
                 let data = data.map_err(io::Error::other)?;
-                match data.data {
+                match provider_literal(data.data) {
                     b"exact" => {
                         domains.insert(Domain::Exact);
                     }
@@ -576,6 +589,25 @@ fn module_with_data(segments: &[&[u8]]) -> Vec<u8> {
     }
     module.section(&data);
     module.finish()
+}
+
+#[test]
+fn provider_selection_understands_indexed_string_literals() {
+    let exact = b"exact\x06\0\0\0";
+    assert_eq!(
+        select_domain(&module_with_data(&[exact])).unwrap(),
+        Some(Domain::Exact)
+    );
+    for other in [b"pattern\x08\0\0\0".as_slice(), b"binary\x07\0\0\0"] {
+        assert_eq!(
+            select_domain(&module_with_data(&[exact, other])).unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        select_domain(&module_with_data(&[b"exact\x05\0\0\0"])).unwrap(),
+        None
+    );
 }
 
 #[test]

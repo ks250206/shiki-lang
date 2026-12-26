@@ -368,6 +368,7 @@ static int df_execute(DfTask *tasks, size_t width, size_t n) {
     tasks[k].end = (k + 1) * n / width;
 #if defined(SHIKI_PARALLEL) && !defined(_WIN32)
     if (k + 1 < width && data_lease(helpers)) {
+      start_workers();
       started[k] = !pthread_create(&threads[k], NULL, df_run, &tasks[k]);
       if (started[k]) { ++helpers; continue; }
       data_return(1);

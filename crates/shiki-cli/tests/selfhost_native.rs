@@ -393,7 +393,8 @@ fn main() effects { Console } {
     let verified = ir::verify(&core).unwrap();
     let plan = native_abi::lower_staged(&verified).unwrap();
     let text = String::from_utf8(invoke(&["build", "main.shiki", "--emit", "clif"])).unwrap();
-    let verified = ir::opt::verify_native(&mut core, &ir::opt::OptConfig::default()).unwrap();
+    // User objects take the AOT path in the bridge, including logical inline frames.
+    let verified = ir::opt::verify_aot(&mut core, &ir::opt::OptConfig::default()).unwrap();
     let mut clif = String::new();
     native_codegen::verified_object_with_clif(&verified, |_, _| Ok(vec![0]), Some(&mut clif))
         .unwrap();

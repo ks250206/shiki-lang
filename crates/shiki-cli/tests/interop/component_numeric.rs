@@ -117,3 +117,76 @@ for (const name of ["text", "gc"]) {
         run(dir, "node", &["raw.mjs"]);
     }
 }
+
+#[test]
+#[ignore = "requires Wasmtime and Node.js with WasmGC"]
+fn guest_nan_in_wit_component_and_browser_library() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("app.shiki"),
+        r#"
+pub fn probe(x: F64) -> U64 {
+  let n = -(0.0 / 0.0)
+  (n + x).sqrt().to_bits()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("app.wit"),
+        "package shiki:sample;\nworld sample { export probe: func(x: f64) -> u64; }",
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &[
+            "app.shiki",
+            "--frontend",
+            "stage0",
+            "--target",
+            "component",
+            "--wit",
+            "app.wit",
+            "-o",
+            "app.wasm",
+        ],
+    ));
+    let out = success(
+        Command::new("wasmtime")
+            .current_dir(dir)
+            .args(["run", "--invoke", "probe(1.0)", "app.wasm"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        String::from_utf8(out).unwrap().trim(),
+        "9221120237041090560"
+    );
+    success(cli(
+        dir,
+        &[
+            "app.shiki",
+            "--frontend",
+            "stage0",
+            "--target",
+            "browser",
+            "-o",
+            "app.mjs",
+        ],
+    ));
+    run(
+        dir,
+        "node",
+        &[
+            "--input-type=module",
+            "-e",
+            r#"
+import { instantiate, url } from "./app.mjs";
+import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+assert.equal(instantiate(readFileSync(url)).probe(1.0), 0x7ff8000000000000n);
+"#,
+        ],
+    );
+}

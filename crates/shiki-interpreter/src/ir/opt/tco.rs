@@ -29,7 +29,8 @@ fn returns(f: &Function, b: &BasicBlock, v: ValueId) -> bool {
 }
 
 fn candidate(f: &Function, id: FnId) -> Option<usize> {
-    if f.lifted.is_some()
+    if !f.inline_paths.is_empty()
+        || f.lifted.is_some()
         || f.signature.effects.tail.is_some()
         || !f.signature.effects.operations.is_empty()
         || f.signature.params.iter().any(|p| p.local)
@@ -158,6 +159,9 @@ fn convert(f: &mut Function, site: usize, physical: bool) {
         unwind: None,
     });
     f.blocks.rotate_right(1);
+    if !f.inline_paths.is_empty() {
+        f.inline_paths.insert(0, Vec::new());
+    }
     compact_function(f);
 }
 
@@ -323,27 +327,9 @@ fn self_tail(f: &Function, id: FnId) -> Option<usize> {
 /// the logical frame: each tail edge polls, checks the call-depth limit and
 /// records the call span exactly like a direct call, but reuses the physical
 /// frame. The VM and the bootstrap compiler never see this output.
-/// Programs that use AD adapters keep their calls: adapter tracking replays
-/// callbacks through dedicated frames.
+/// A self edge remains in the same specialization, so even a tracked
+/// callback keeps its full Slots and the adapter's tape across the jump.
 pub(super) fn run_self_tail(p: &mut Program<Function>) {
-    use crate::ir::intrinsic::Intrinsic;
-    let ad = p
-        .functions
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.instructions)
-        .any(|i| {
-            matches!(
-                i.op,
-                Op::Intrinsic(
-                    Intrinsic::AdGrad | Intrinsic::AdValueAndGrad | Intrinsic::AdHvp,
-                    _
-                )
-            )
-        });
-    if ad {
-        return;
-    }
     for (idx, f) in p.functions.iter_mut().enumerate() {
         if let Some(site) = self_tail(f, FnId(idx)) {
             convert(f, site, false);
