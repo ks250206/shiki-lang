@@ -1183,6 +1183,11 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     if targets != "native" && check_budget {
       return Err("SHK-B001 --check-budget requires --target native")
     }
+    // The companion rejects these flags. Its usage error must precede
+    // opening a package (and checking or updating its lock) for @budget.
+    if companion && (locked || pipeline != "") {
+      return Err("unexpected argument " + if locked { "--locked" } else { "--pipeline" })
+    }
     if has_policy && !companion {
       return Err("error: unsupported --policy")
     }
@@ -1503,6 +1508,10 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // host sends `--no-tests` when it checks a package for another command.
   let check_tests = project && action == "check" && !no_tests
   if report { await incremental.phase("load") }
+  // The distributed CLI sends the companion benchmark preflight as a check.
+  if locked && for_host_meta.starts_with("bench:") {
+    return Err("unexpected argument --locked")
+  }
   let graph = await packages.open_with(entry, locked, check_tests)?
   if !library && project && (action == "build" || action == "run") && !graph.entry.ends_with("main.shiki") {
     return Err("expected src/main.shiki")

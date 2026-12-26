@@ -235,7 +235,15 @@ fn excess() { let _ = bench.black_box("a") }
     );
     let doc: Value = serde_json::from_slice(&unchecked.stdout).unwrap();
     assert!(doc["benchmarks"][0].get("budget").is_none());
-    for target in ["cpu", "interpreter", "native,js"] {
+    // A companion usage error must win even when a budget would reject JS.
+    for program in [cli, seed.as_path()] {
+        let out = run(program, &["--target", "js", "--locked"], false);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--locked"));
+    }
+    let out = run(&seed, &["--target", "js", "--pipeline", "auto"], false);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    for target in ["cpu", "interpreter", "js", "native,js"] {
         let out = run(cli, &["--target", target, "--json"], false);
         let d: Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(d["code"], "SHK-B001");

@@ -1,7 +1,5 @@
 module std.html
 
-import std.bytes
-
 pub fn escape(text: String) -> String {
   let mut out = text
   if out.contains("&") { out = out.replace("&", "&amp;") }
@@ -26,15 +24,13 @@ pub fn unescape(text: String) -> String {
   out
 }
 
-// Template arguments are bounded below the UTF-8 conversion limit. Scan
-// plain text once instead of searching separately for all five delimiters.
-// Non-ASCII bytes cannot match any of them.
+// Scan plain text once without pulling the binary runtime into std.markdown.
 fn render_value(value: String) -> Result[String, String] {
   if value.byte_len() > 131072 {
     return Err("template argument too large")
   }
-  for b in bytes.utf8(value)? {
-    if b <= 62 && (b == 38 || b == 60 || b == 62 || b == 34 || b == 39) {
+  for c in value.chars() {
+    if c == '&' || c == '<' || c == '>' || c == '"' || c == '\'' {
       return Ok(escape(value))
     }
   }
