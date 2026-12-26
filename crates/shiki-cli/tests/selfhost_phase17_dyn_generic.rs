@@ -1044,8 +1044,7 @@ fn main() effects {{ Console }} {{
     }
 }
 
-/// Core has no async method of an object (ADR 0352), so a conversion must not
-/// turn one into a synchronous method.
+/// Both source and instance upcasts preserve async dispatch (ADR 0411).
 #[test]
 fn a_conversion_keeps_async_methods() {
     let Some(case) = Case::new() else { return };

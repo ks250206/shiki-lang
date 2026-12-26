@@ -1839,7 +1839,7 @@ fn suspends_in(cx: Context, s: State, root: Int) -> Bool {
   for n in async_sm.nodes(cx.arena, root) {
     if let Syntax.Expr(ExprKind.Unary(op)) = cx.arena[n].kind {
       let child = cx.arena[n].children[0]
-      if op == "await" && (async_sm.SUSPENDING.contains(task_name(cx, child)) || framed(cx, s, child, site(cx, child))) {
+      if op == "await" && (async_sm.SUSPENDING.contains(task_name(cx, child)) || framed(cx, s, child, site(cx, child)) || dynamic_frame(cx, child)) {
         return true
       }
     }
@@ -4179,16 +4179,24 @@ fn generic_method(cx: Context, s: State, id: Int, c: Array[Int], name: ast.Name,
   Ok(Some(emit(cx, State { jobs, ..s }, at, t, Op.Call(ir.Callee.Direct(index), vs, row))?))
 }
 
+fn selected_slot(cx: Context, tr: Int, name: String, owner: String, pick: Pick) -> Option[Int] {
+  // An object can have two instances of one supertrait (ADR 0395).
+  let instance = match pick.chosen {
+    Some(found) if !found.arguments.is_empty() => Some((found.interface, found.arguments.iter().map(fn(a: types.Ty) { mono.instantiate(cx.p, a, cx.names, cx.args) }).collect())),
+    _ => None,
+  }
+  for (j, slot) in cx.p.slots[tr].iter().enumerate() {
+    if slot.method.name.text != name || owner != "" && slot.name != owner { continue }
+    if instance.is_some_and(fn(want: (String, Array[types.Ty])) { want != (slot.name, slot.arguments) }) { continue }
+    return Some(j)
+  }
+  None
+}
+
 fn dispatch_in(cx: Context, s: State, receiver: types.Ty, name: String, owner: String, pick: Pick, vs: Array[Int], t: Ty, at: ir.Span) -> Out {
   if let Ty.Dyn(tr, _) = mono.close(cx.p, receiver, at)? {
-    // An object can have two instances of one supertrait (ADR 0395).
-    let instance = match pick.chosen {
-      Some(found) if !found.arguments.is_empty() => Some((found.interface, found.arguments.iter().map(fn(a: types.Ty) { mono.instantiate(cx.p, a, cx.names, cx.args) }).collect())),
-      _ => None,
-    }
-    for (j, slot) in cx.p.slots[tr].iter().enumerate() {
-      if slot.method.name.text != name || owner != "" && slot.name != owner { continue }
-      if instance.is_some_and(fn(want: (String, Array[types.Ty])) { want != (slot.name, slot.arguments) }) { continue }
+    if let Some(j) = selected_slot(cx, tr, name, owner, pick) {
+      let slot = cx.p.slots[tr][j]
       // Core borrows nothing across a dynamic call (ADR 0268).
       if slot.method.params.iter().any(fn(a: ast.Param) { a.borrowed }) {
         return Err(hir.reject(at, "dynamic method with a local parameter"))
@@ -7861,6 +7869,23 @@ fn framed(cx: Context, s: State, id: Int, at: ir.Span) -> Bool {
   }
 }
 
+// Dynamic calls use a thunk when the caller cannot poll a child itself.
+// Keep them out of framed(), which selects the direct task calling convention.
+fn dynamic_frame(cx: Context, id: Int) -> Bool {
+  if cx.plan.dynamic.is_empty() {
+    return false
+  }
+  let n = match cx.arena[id].kind { Syntax.Expr(ExprKind.Method(n)) => n, _ => return false }
+  let args = async_sm.values(cx.arena, id)
+  let receiver = match inferred(cx, args[0]) { Ok(t) => t, Err(_) => return false }
+  if let Ok(Ty.Dyn(tr, _)) = mono.close(cx.p, receiver, site(cx, id)) {
+    if let Some(j) = selected_slot(cx, tr, n.text, bound_trait(cx, args[0], n.text), call_pick(cx, id, n, args)) {
+      return async_sm.slot_index(cx.plan.dynamic, cx.p.slots[tr][j]).is_some()
+    }
+  }
+  false
+}
+
 fn method_index(cx: Context, s: State, id: Int, n: ast.Name, at: ir.Span) -> Option[(State, Int)] {
   let c = async_sm.values(cx.arena, id)
   let receiver = match inferred(cx, c[0]) { Ok(t) => t, Err(_) => return None }
@@ -7881,7 +7906,8 @@ fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Spa
     return wasi_network(cx, initial, id, name, output, at)
   }
   let nested = cx.p.table.language.coroutines && name == "" && framed(cx, initial, id, at)
-  if !nested && !hosted && !async_sm.SUSPENDING.contains(name) {
+  let run_dynamic = !suspendable && dynamic_frame(cx, id)
+  if !nested && !run_dynamic && !hosted && !async_sm.SUSPENDING.contains(name) {
     return await_direct(cx, initial, id, name, output, at)
   }
   let co = match cx.co {
@@ -10764,7 +10790,21 @@ pub fn instances(package: hir.Package, roots: mono.Queue) -> Result[ir.Program, 
     operations = operations.push(ir.Operation { item: ir.Named { name: "$dbg", span: ir.synthetic() }, signature: None })
   }
   let mut adts = p.table.items
+  // The plan reserves stable IDs before reachability is known. Only a
+  // queued declaration (also requested by every adapter) requires closing
+  // the signature. A static-only trait can have open types or effects.
+  let mut used: Set[Int] = Set.new()
+  for job in jobs.items {
+    if let Some((tr, j)) = job.declaration {
+      if let Some(k) = async_sm.slot_index(plan.dynamic, p.slots[tr][j]) { used = used.insert(k) }
+    }
+  }
   for (k, slot) in plan.dynamic.iter().enumerate() {
+    if !used.contains(k) {
+      let item = ir.Named { name: "$unused_slot" + k.to_string(), span: ir.synthetic() }
+      adts = adts.push(ir.Adt { module_id: p.method_module, item, params: [], shape: ir.Shape.Record([]) })
+      continue
+    }
     let (adt, poll) = slot_machine(p, plan, jobs, functions, slot, k)?
     adts = adts.push(adt)
     for (i, job) in jobs.items.iter().enumerate() {

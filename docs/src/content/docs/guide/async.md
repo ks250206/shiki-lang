@@ -451,7 +451,9 @@ SHIKI_ASYNC_WORKERS=4 SHIKI_NATIVE_COUNTS=1 ./main
 
 タスクも同期の型も使わないプログラムには、実行器のアーカイブをリンクしません。
 
-次の形はコンパイル時に `SHK-B001` で拒否します。待機を含む `defer` または `errdefer` の本体と、`generator fn` の `yield` の時点で登録済みの `defer` または `errdefer` です。最後まで回さずに捨てた列の `defer` を、インタープリターは実行しますが、Native のフレームは実行しないためです。`dyn` 越しに呼ぶ async メソッド、`local` 引数を持つ非同期関数、`Stream`・`AsyncStream` を返すジェネレータも拒否します。フレームの形は [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md)、実行器と所有権の規則は [ADR 0352](https://github.com/ks250206/shiki-lang/blob/main/specification/0352-native-task-executor.md) にまとめています。
+Native AOT と WASI 0.2 では、`dyn Handler + Send + Sync` などのトレイトオブジェクトを通じて `await h.handle(req)` と呼び出せます。実装が中断すると、再開時にはその実装のフレームから処理を続けます（[ADR 0411](https://github.com/ks250206/shiki-lang/blob/main/specification/0411-dyn-trait-async-methods-core.md)）。
+
+次の形はコンパイル時に `SHK-B001` で拒否します。待機を含む `defer` または `errdefer` の本体と、`generator fn` の `yield` の時点で登録済みの `defer` または `errdefer` です。最後まで回さずに捨てた列の `defer` を、インタープリターは実行しますが、Native のフレームは実行しないためです。`local` 引数を持つ非同期関数、`Stream`・`AsyncStream` を返すジェネレータも拒否します。フレームの形は [ADR 0351](https://github.com/ks250206/shiki-lang/blob/main/specification/0351-native-core-coroutines.md)、実行器と所有権の規則は [ADR 0352](https://github.com/ks250206/shiki-lang/blob/main/specification/0352-native-task-executor.md) にまとめています。
 
 ## 型付き JSON ハンドラーを登録する
 

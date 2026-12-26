@@ -314,10 +314,12 @@ Native Core の事前の拒否は 2 つになる。どちらも Core の型が�
 - `Stream[T]` か `AsyncStream[T]` を返す generator。`Iterator[T]` を返すものは状態機械になる。
 
 次は個別に SHK-B001 と理由を返す。`defer`・`errdefer` の中で待つ await、`yield` を
-またぐ `defer`、`dyn` 越しの async メソッド、`local` 引数を持つ中断する関数、`Clock.handle`・
+またぐ `defer`、`local` 引数を持つ中断する関数、`Clock.handle`・
 `Console.capture` などの効果の差し替え、引数の型より狭い効果の関数値をそのまま渡す呼び出し
 （同期の関数値と同じ、Core の関数型の不一致）。`--target js`・WASI・
 WasmGC と JIT・GPU の経路は変えない。
+
+`dyn` 越しの async メソッドの中断・再開とキャンセルは [ADR 0411](0411-dyn-trait-async-methods-core.md) に従う。
 
 ## 参照インタプリタとの差
 
