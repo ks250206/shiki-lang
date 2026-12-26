@@ -92,11 +92,11 @@ pub fn command(args: &[String]) -> ExitCode {
     println!("\n{related}\n  shiki guide {}", t.related);
     if ja {
         println!(
-            "  shiki doc std.math       API 文書\n  shiki explain SHK-T001   診断の説明\n  shiki show Array.map     シンボル検索（#794 対応版）"
+            "  shiki doc std.math       API 文書\n  shiki explain SHK-T001   診断の説明\n  shiki show Array.map     シンボル検索"
         );
     } else {
         println!(
-            "  shiki doc std.math       API documentation\n  shiki explain SHK-T001   Diagnostic details\n  shiki show Array.map     Symbol lookup (builds with #794)"
+            "  shiki doc std.math       API documentation\n  shiki explain SHK-T001   Diagnostic details\n  shiki show Array.map     Symbol lookup"
         );
     }
     ExitCode::SUCCESS

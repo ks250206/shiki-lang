@@ -1869,6 +1869,18 @@ impl<'a> Builder<'a, '_> {
                         effects: self.headers[f.0].effects.clone(),
                     });
                 }
+                // Lazy lowering skips generic inherent impls. If the checker
+                // selected one, a same-named blanket impl must not take over.
+                if named_trait.is_none()
+                    && let Some(decl) = self.checked.definition(name.span)
+                    && let Some(imp) = self.checked.program.impls.iter().find(|imp| {
+                        imp.interface.is_none()
+                            && !imp.generics.is_empty()
+                            && imp.methods.iter().any(|m| m.name.span == decl)
+                    })
+                {
+                    return Err(unsupported(imp.target.span, "generic inherent impl"));
+                }
                 let mut found: Vec<(TraitId, usize)> = self
                     .traits
                     .impls

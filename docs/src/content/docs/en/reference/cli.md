@@ -98,7 +98,7 @@ fall back to English. An invalid flag value or unknown topic exits with
 status `2`. The CLI suggests a topic if it finds a close match.
 
 Use `shiki doc` for API documentation, `shiki explain SHK-T001` for a diagnostic
-and `shiki show Array.map` for a symbol in builds that include #794.
+and `shiki show Array.map` for a symbol.
 
 To update a topic, find its `shiki-guide` comment in both language trees
 under `docs/src/content/docs/` (English under `en/`). Edit the summary in the

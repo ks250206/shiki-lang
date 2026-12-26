@@ -266,13 +266,31 @@ fn via(x: dyn Read) -> Int { x.read() }
 
 #[test]
 fn deferred_inherent_method_still_shadows_a_trait_method() {
-    let dir = tempdir().unwrap();
-    let source = r#"trait Read { fn read(self: Self) -> Int }
+    assert_inherent_method_rejected(
+        r#"trait Read { fn read(self: Self) -> Int }
 struct Boxed { value: Int }
 impl Boxed { @no_alloc fn read(self: Self) -> Int { 1 } }
 impl Read for Boxed { fn read(self: Self) -> Int { 2 } }
 fn main() effects { Console } { println(Boxed { value: 0 }.read()) }
-"#;
+"#,
+    );
+}
+
+#[test]
+fn generic_inherent_method_still_shadows_a_blanket_impl() {
+    assert_inherent_method_rejected(
+        r#"trait Read { fn read(self: Self) -> Int }
+struct Boxed[T] { value: T }
+impl[T] Boxed[T] { fn read(self: Self) -> Int { 1 } }
+impl[T] Read for T { fn read(self: Self) -> Int { 2 } }
+fn main() effects { Console } { println(Boxed { value: 0 }.read()) }
+@test fn unused() {}
+"#,
+    );
+}
+
+fn assert_inherent_method_rejected(source: &str) {
+    let dir = tempdir().unwrap();
     fs::write(dir.path().join("main.shiki"), source).unwrap();
     let env = &[("SHIKI_FRONTEND", "stage0")];
     let legacy = shiki(

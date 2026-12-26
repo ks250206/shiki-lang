@@ -50,8 +50,9 @@ pub async fn graph(sources: Array[(String, String)], files: Array[(String, Strin
 // Only elide full source blocks of ordinary functions. Retain the whole
 // input for macros or comptime evaluation that could use another body.
 async fn interface(m: resolve.Module, source: String) -> String effects { Async, Process } {
-  // Exact template sources and their helpers are handled by checked.
-  if !m.program.expansions.is_empty() {
+  // Built-in Ord and Default (home -1) depend only on the declaration.
+  // Keep user template definitions and their expansion sites exact.
+  if !m.program.derivations.is_empty() || m.program.expansions.iter().any(fn(x: ast.Expansion) { x.home >= 0 }) {
     return await request(["key", "expansion", source])
   }
   let p = m.program
@@ -670,7 +671,8 @@ async fn checked(g: resolve.Globals, sources: Array[(String, String)], scope: St
     paths = paths.insert(m.path, m.file)
     parts = parts.push(name)
     if global(m) { shared = shared.push(m.file) }
-    if m.defines_macros || !m.program.derivations.is_empty() {
+    // A marker template has no body that could call an imported helper.
+    if m.defines_macros || m.program.derivations.iter().any(fn(t: ast.Derivation) { !t.methods.is_empty() }) {
       templates = templates.push(m.file)
     }
   }

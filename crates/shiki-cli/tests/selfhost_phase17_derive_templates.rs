@@ -830,6 +830,22 @@ fn builtin_derives_keep_private_bodies_out_of_the_interface() {
         edit.contains("miss module model ") && edit.contains("hit module @ "),
         "{edit}"
     );
+
+    // A template with a body keeps its imported helpers exact (ADR 0419).
+    case.write(
+        "main.shiki",
+        r#"import model
+trait FromModel { fn number(self: Self) -> Int }
+derive FromModel for T { fn number(self: T) -> Int { model.get().x } }
+@derive(FromModel) struct Target {}
+fn main() { let x = Target {}.number() }"#,
+    );
+    let _ = check(2);
+    let edit = check(3);
+    assert!(
+        edit.contains("miss module model ") && edit.contains("miss module @ "),
+        "{edit}"
+    );
 }
 
 #[test]

@@ -149,7 +149,7 @@ shiki guide --lang en testing
 `--lang` の値が不正な場合や未知のトピックでは終了コード `2` を返し、綴りの近いトピックがあれば候補を示します。
 
 API 文書には `shiki doc`、診断の説明には `shiki explain SHK-T001` を使います。
-#794 を含むビルドでは、`shiki show Array.map` で個別のシンボルを調べられます。
+`shiki show Array.map` で個別のシンボルを調べられます。
 
 トピックを更新するには、`docs/src/content/docs/` 以下の日本語版と `en/` 以下の英語版で
 `shiki-guide` コメントを探し、コメント内の要約、直後の説明段落、最初の Shiki コードブロックを一緒に編集します。
