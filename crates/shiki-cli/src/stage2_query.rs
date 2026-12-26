@@ -289,6 +289,8 @@ pub struct LookupItem {
     pub alias_target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub impl_trait: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impl_target: Option<String>,
     pub module: String,
     pub name: String,
     pub kind: String,

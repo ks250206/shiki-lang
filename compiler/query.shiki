@@ -2511,7 +2511,12 @@ fn show_index(sources: Array[(String, String)], g: resolve.Globals, mapper: Span
       for f in i.methods {
         if f.signature.name.text == wanted && !i.inherited.contains(wanted) {
           let access = if i.interface.is_some() { vis } else { narrower(vis, f.visibility) }
-          let interface = match i.interface { Some(t) => ",\"implTrait\":" + quote(ast.type_source(t)), None => "" }
+          // The nominal owner supports short lookups (Box.tag), but the
+          // full target distinguishes impls for Box[Int] and Box[String].
+          let interface = match i.interface {
+            Some(t) => ",\"implTrait\":" + quote(ast.type_source(t)) + ",\"implTarget\":" + quote(ast.type_source(i.target)),
+            None => "",
+          }
           functions = functions.push((owner.replace("::", ".") + "." + wanted, access, f, interface))
         }
       }

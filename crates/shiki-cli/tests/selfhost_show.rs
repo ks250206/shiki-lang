@@ -68,6 +68,19 @@ impl Case {
         String::from_utf8(if code == 0 { out.stdout } else { out.stderr }).unwrap()
     }
 
+    fn retry_methods(&self, query: &str, expected: &[(&str, u64)]) {
+        let response = self.json(&[query], 1);
+        assert_eq!(response["error"]["code"], "ambiguous");
+        let candidates = response["error"]["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), expected.len(), "{response}");
+        for (candidate, &(name, line)) in candidates.iter().zip(expected) {
+            assert_eq!(candidate, name);
+            let hit = self.json(&[candidate.as_str().unwrap()], 0);
+            assert_eq!(hit["symbol"]["qualifiedName"], name);
+            assert_eq!(hit["symbol"]["location"]["line"], line);
+        }
+    }
+
     fn package(&self) {
         let root = self.dir.path();
         write_pkg(root, "app", "\n[dependencies]\ndep = { path = \"dep\" }\n");
@@ -473,6 +486,65 @@ impl From[String] for X { fn from(s: String) -> X { X { n: s.len() } } }
         assert_eq!(hit["symbol"]["parameters"][0]["type"], ty);
         assert!(c.text(&[name], 0).contains(name));
     }
+}
+
+#[test]
+fn inherent_method_retries_ignore_public_and_private_trait_methods() {
+    let Some(c) = Case::new() else { return };
+    write_pkg(c.dir.path(), "app", "");
+    let source = r#"pub struct Cat {}
+pub trait Named { fn name(self: Self) -> String }
+impl Named for Cat { fn name(self: Self) -> String { "trait" } }
+impl Cat { pub fn name(self) -> String { "inherent" } }
+"#;
+    let main = c.dir.path().join("src/main.shiki");
+    fs::write(&main, source).unwrap();
+    let inherent = ("main.Cat.name", 4);
+    let trait_method = ("<main.Cat as Named>.name", 3);
+    c.retry_methods("Cat.name", &[trait_method, inherent]);
+    fs::write(&main, source.replace("pub trait", "trait")).unwrap();
+    c.retry_methods("Cat.name", &[inherent]);
+    assert_eq!(c.json(&[trait_method.0], 1)["error"]["code"], "private");
+}
+
+#[test]
+fn concrete_impl_targets_are_distinct_and_retryable() {
+    let Some(c) = Case::new() else { return };
+    write_pkg(c.dir.path(), "app", "");
+    fs::write(
+        c.dir.path().join("src/main.shiki"),
+        r#"pub struct Box[T] { pub val: T }
+pub trait Tag { fn tag(self: Self) -> Int }
+impl Tag for Box[Int] { fn tag(self: Self) -> Int { 1 } }
+impl Tag for Box[String] { fn tag(self: Self) -> Int { 2 } }
+"#,
+    )
+    .unwrap();
+    for query in ["Box.tag", "main.Box.tag"] {
+        c.retry_methods(
+            query,
+            &[
+                ("<main.Box[Int] as Tag>.tag", 3),
+                ("<main.Box[String] as Tag>.tag", 4),
+            ],
+        );
+    }
+}
+
+#[test]
+fn private_standard_helpers_do_not_shadow_package_functions() {
+    let Some(c) = Case::new() else { return };
+    write_pkg(c.dir.path(), "app", "");
+    fs::write(
+        c.dir.path().join("src/main.shiki"),
+        "import std.stats\npub fn finite() -> Int { 1 }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        c.json(&["finite"], 0)["symbol"]["qualifiedName"],
+        "main.finite"
+    );
+    assert_eq!(c.json(&["std.stats.finite"], 1)["error"]["code"], "private");
 }
 
 #[test]
