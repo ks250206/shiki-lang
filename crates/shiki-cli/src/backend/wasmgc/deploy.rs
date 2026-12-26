@@ -70,13 +70,18 @@ fn manifest(bytes: &[u8]) -> Result<serde_json::Value, Box<dyn std::error::Error
                             permissions.insert("async");
                             jspi |= import.name == "wait_nested";
                         }
-                        module => {
-                            permissions.insert(
-                                module
-                                    .strip_prefix("shiki:")
-                                    .ok_or("unsupported host import")?,
-                            );
-                        }
+                        // The other gates in host.mjs are JSON, formats and
+                        // the explicit COMPUTE_CAPABILITIES in compute.mjs.
+                        module => match module.strip_prefix("shiki:") {
+                            Some(
+                                cap @ ("json" | "formats" | "calendar" | "compress" | "crypto"
+                                | "digest" | "encoding" | "exact" | "random" | "raster"
+                                | "regex" | "science"),
+                            ) => {
+                                permissions.insert(cap);
+                            }
+                            _ => return Err(format!("unsupported host import {module}").into()),
+                        },
                     }
                 }
             }

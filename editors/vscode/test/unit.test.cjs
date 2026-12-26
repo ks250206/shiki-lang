@@ -63,6 +63,7 @@ function loadExtensionWithMocks(options = {}) {
 
   const mockVscode = {
     Uri: MockUri,
+    ProgressLocation: { Notification: 15 },
     CodeActionKind: { QuickFix: 'quickfix' },
     CodeAction: class {},
     Range: class {},
@@ -98,6 +99,18 @@ function loadExtensionWithMocks(options = {}) {
       },
     },
     window: {
+      withProgress(options, task) {
+        assert.equal(options.location, 15)
+        assert.equal(options.cancellable, true)
+        const token = {
+          isCancellationRequested: false,
+          onCancellationRequested(listener) {
+            state.cancel = () => { token.isCancellationRequested = true; listener() }
+            return { dispose() { state.cancel = undefined } }
+          },
+        }
+        return task({}, token)
+      },
       createOutputChannel() {
         return { show() {}, appendLine(text) { state.output.push(text) }, dispose() {} }
       },
@@ -178,7 +191,7 @@ function loadExtensionWithMocks(options = {}) {
   const mockChildProcess = {
     execFile(cmd, args, opts, callback) {
       state.runs.push({ cmd, args, opts })
-      execFileImpl(args, callback)
+      return execFileImpl(args, callback)
     },
     spawn(cmd, args, opts) {
       state.spawnCalls.push({ cmd, args, opts })
@@ -223,6 +236,59 @@ test('guide lists localized CLI topics and follows SHK quick fixes', async () =>
   assert.deepEqual(actions.map(a => a.command.arguments[0]), ['performance', 'traits'])
   assert.equal(actions[0].command.command, 'shiki.guide')
   assert.equal(await guide(...actions[0].command.arguments), 'performance')
+  for (const code of ['SHK-T001', 'SHK-T002', 'SHK-T004']) {
+    const [browse] = state.actions.provideCodeActions({}, {}, { diagnostics: [{ code }] })
+    assert.match(browse.command.title, /Browse topics/)
+    assert.equal(await guide(...browse.command.arguments), 'effects')
+    assert.equal(state.runs.at(-2).args[1], 'list')
+  }
+})
+
+test('guide preserves missing executable guidance', async () => {
+  const { ext, state } = loadExtensionWithMocks({
+    execFileImpl(_args, done) { done({ code: 'ENOENT', message: 'missing' }, '', '') },
+  })
+  await ext.activate({ subscriptions: [] })
+  await state.registeredCommands.get('shiki.guide')()
+  assert.match(state.errorMessages[0].message, /Install Shiki/)
+  assert.deepEqual(state.errorMessages[0].items, ['Install Shiki (Releases)', 'Configure shiki.executablePath'])
+})
+
+test('manual checks are single-flight, cancellable, bounded and retain CLI diagnostics', async () => {
+  const documents = []
+  let calls = 0
+  let killed = false
+  const { ext, state, MockUri } = loadExtensionWithMocks({
+    textDocuments: documents,
+    execFileImpl(_args, done) {
+      calls++
+      if (calls === 1) return {
+        kill() { killed = true; done({ killed: true, code: null }, '', '') },
+      }
+      if (calls === 2) done({ killed: true, code: null }, '', '')
+      else done({ code: 1 }, 'building...', 'Native toolchain unavailable')
+    },
+  })
+  await ext.activate({ subscriptions: [] })
+  const doc = { uri: MockUri.file('bench.shiki'), version: 1, languageId: 'shiki',
+    getText: () => '@bench fn sum() {}', positionAt: i => i }
+  documents.push(doc)
+  const [lens] = state.lenses.provideCodeLenses(doc)
+  const click = () => state.registeredCommands.get(lens.command.command)(...lens.command.arguments)
+  const pending = click()
+  await click()
+  assert.equal(calls, 1)
+  assert.equal(state.runs[0].opts.timeout, 120_000)
+  state.cancel()
+  await pending
+  assert.ok(killed)
+  assert.equal(state.cancel, undefined)
+  assert.match(state.output.at(-1), /cancelled/)
+  assert.equal(state.errorMessages.length, 0)
+  await click()
+  assert.match(state.errorMessages.at(-1).message, /timed out/)
+  await click()
+  assert.equal(state.errorMessages.at(-1).message, 'Shiki: Native toolchain unavailable')
 })
 
 test('budget snippets respect both keys, order and multiline attributes', () => {

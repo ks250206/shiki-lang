@@ -90,15 +90,18 @@ exports.run = async () => {
       untitled.uri, vscode.languages.getDiagnostics(untitled.uri)[0].range)
     const guide = actions.find(action => action.command?.command === 'shiki.guide')
     assert.ok(guide)
-    await vscode.commands.executeCommand('shiki.guide', ...guide.command.arguments)
+    assert.match(guide.title, /Browse topics/)
+    assert.ok(!guide.command.arguments?.[0])
+    // The picker is interactive. Open one of its topics directly.
+    await vscode.commands.executeCommand('shiki.guide', 'effects')
     const page = vscode.window.activeTextEditor.document
     assert.equal(page.uri.scheme, 'shiki-guide')
-    assert.match(page.getText(), /^generics\s/)
+    assert.match(page.getText(), /^effects\s/)
     const bench = path.join(dir, 'bench.shiki')
     await fs.writeFile(bench, '@bench\n@budget(allocs = 0)\nfn scalar() {}\n')
     const budget = await vscode.workspace.openTextDocument(bench)
-    const lenses = await vscode.commands.executeCommand('vscode.executeCodeLensProvider', budget.uri)
-    assert.ok(lenses.some(lens => lens.command?.command === 'shiki.checkBudget'))
+    const budgetLenses = await vscode.commands.executeCommand('vscode.executeCodeLensProvider', budget.uri)
+    assert.ok(budgetLenses.some(lens => lens.command?.command === 'shiki.checkBudget'))
     const keys = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider',
       budget.uri, new vscode.Position(1, 8))
     assert.ok(keys.items.some(item => item.label === 'copy_bytes'))

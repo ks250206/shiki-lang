@@ -5,7 +5,6 @@ function guideTopic(code, message) {
   if (code === 'SHK-T007') return 'traits'
   if (/^SHK-(T012|R004|K)/.test(code)) return 'contracts'
   if (/^SHK-(T014|B00[45])/.test(code) || /@budget|@no_alloc/.test(message)) return 'performance'
-  if (/^SHK-T/.test(code)) return 'generics'
   if (code === 'SHK-R003' || /@test|@bench/.test(message)) return 'testing'
   // Other diagnostics open the searchable list.
   return undefined
@@ -39,8 +38,13 @@ function benchmarks(text) {
 
 function budgetReport({ stdout, failed, stderr }) {
   // Preserve 64-bit decimal counters on hosts without JSON.parse context.source.
-  const doc = JSON.parse(stdout.replace(/("(?:observed|limit)"\s*:\s*)(\d+)/g, '$1"$2"'))
-  if (doc.schemaVersion !== 1 || !Array.isArray(doc.benchmarks) || !doc.benchmarks.length) {
+  let doc
+  try {
+    doc = JSON.parse(stdout.replace(/("(?:observed|limit)"\s*:\s*)(\d+)/g, '$1"$2"'))
+  } catch {
+    throw new Error(stderr.trim() || 'Expected JSON output from shiki bench --check-budget.')
+  }
+  if (doc?.schemaVersion !== 1 || !Array.isArray(doc.benchmarks) || !doc.benchmarks.length) {
     throw new Error(stderr || 'No matching benchmarks in schemaVersion 1 output')
   }
   let exceeded = false
@@ -65,17 +69,19 @@ function budgetReport({ stdout, failed, stderr }) {
  * @param {typeof import('vscode')} vscode
  * @param {import('vscode').ExtensionContext} context
  * @param {import('vscode').DocumentSelector} selector
- * @param {(args: string[], cwd?: string) => Promise<{stdout: string, failed: boolean, stderr: string}>} cli
+ * @param {(args: string[], cwd?: string, token?: import('vscode').CancellationToken) => Promise<{stdout: string, failed: boolean, stderr: string}>} cli
+ * @param {(error: Error) => void} reportError
  */
-function registerTools(vscode, context, selector, cli) {
+function registerTools(vscode, context, selector, cli, reportError) {
   const { commands, languages, window, workspace } = vscode
   const output = window.createOutputChannel('Shiki Budgets')
+  let checkingBudget = false
   const quickFix = vscode.CodeActionKind.QuickFix
   const guarded = handler => async (...args) => {
     try {
       if (workspace.isTrusted) return await handler(...args)
     } catch (error) {
-      window.showErrorMessage('Shiki: ' + error.message)
+      reportError(error)
     }
   }
 
@@ -138,16 +144,36 @@ function registerTools(vscode, context, selector, cli) {
       },
     }),
     commands.registerCommand('shiki.checkBudget', guarded(async (uri, version, name) => {
+      if (checkingBudget) {
+        output.show(true)
+        return
+      }
       const doc = workspace.textDocuments.find(d => d.uri.toString() === uri.toString())
       if (!doc || uri.scheme !== 'file' || doc.languageId !== 'shiki' || doc.isDirty ||
           version !== doc.version || !benchmarks(doc.getText()).some(b => b.name === name)) {
         throw new Error('Save the local Shiki document and click its current budget lens.')
       }
-      output.show(true)
-      output.appendLine('Checking ' + path.basename(uri.fsPath) + ' · filter ' + name)
-      const result = await cli(['bench', uri.fsPath, '--target', 'native', '--filter', name,
-        '--check-budget', '--json'], path.dirname(uri.fsPath))
-      output.appendLine(budgetReport(result))
+      checkingBudget = true
+      try {
+        output.show(true)
+        output.appendLine('Checking ' + path.basename(uri.fsPath) + ' · filter ' + name)
+        await window.withProgress({
+          location: vscode.ProgressLocation.Notification,
+          title: 'Shiki: Checking budget for ' + name, cancellable: true,
+        }, async (_progress, token) => {
+          if (token.isCancellationRequested) return
+          try {
+            const result = await cli(['bench', uri.fsPath, '--target', 'native', '--filter', name,
+              '--check-budget', '--json'], path.dirname(uri.fsPath), token)
+            if (!token.isCancellationRequested) output.appendLine(budgetReport(result))
+          } catch (error) {
+            if (!token.isCancellationRequested) throw error
+          }
+          if (token.isCancellationRequested) output.appendLine('Budget check cancelled.')
+        })
+      } finally {
+        checkingBudget = false
+      }
     })),
   )
 }

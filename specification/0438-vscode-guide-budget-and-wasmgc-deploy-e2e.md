@@ -14,7 +14,8 @@ Japanese and all other UIs select English. Explicit `en` and `ja` override it.
 Quick Fix uses the LSP diagnostic code in saved and untitled Shiki documents.
 For example, SHK-E002 opens effects, SHK-T007 traits, SHK-T014 performance,
 SHK-R004 contracts and SHK-R003 testing. Diagnostics without a topic open
-the picker. The CLI remains the source of both translations.
+the picker. In particular, SHK-T001, SHK-T002 and SHK-T004 alone do not
+identify a generics problem. The CLI remains the source of both translations.
 
 [ADR 0429](0429-native-bench-budget.md) defines the two completion keys,
 `allocs` and `copy_bytes`. A CodeLens above the attribute group of a benchmark
@@ -22,6 +23,10 @@ offers a manual budget check. Only a click on a current, saved local document
 runs `shiki bench FILE --target native --filter NAME --check-budget --json`.
 Opening, editing, saving, listing completions and requesting lenses never run it.
 The Native toolchain and a CLI with Stage 2 are required for measurement.
+One check runs at a time per extension host. Another click reveals the active
+output. The progress notification offers cancellation and the extension stops
+the CLI after 120 seconds. A missing executable prompts installation or path
+configuration. If a failed run emits invalid JSON, the extension shows stderr.
 
 The filter matches substrings. The Shiki Budgets channel lists every matching
 row and each named metric's pass/fail, observed value and limit. An unbudgeted
@@ -30,7 +35,7 @@ failure. Execution errors and unusable output surface as errors.
 
 ## Packaging a command
 
-Run the [browser and Worker example](../examples/wasm-gc/README.md) or use
+Run the [browser and Worker template](../templates/wasm-gc/README.md) or use
 the following two steps on a Shiki command.
 
 ```sh
@@ -57,6 +62,7 @@ output and their existing JSON schema.
 import sets `requiresJSPI`. This flags an engine requirement for that operation.
 The manifest does not authorize anything. The embedder reviews it, selects
 grants independently, and the host checks the actual module at link time.
+Packaging rejects unknown host namespaces, including unknown `shiki:*` names.
 
 ## Fetch prototype
 
@@ -64,7 +70,10 @@ grants independently, and the host checks the actual module at link time.
 `fetch(request)`. Each GET / creates a fresh instance and output buffer,
 passes the request signal to the host, and returns stdout as UTF-8 text with
 caching disabled. Other paths return 404 and other methods return 405 with
-Allow GET. Guest traps return a generic 500 without partial output. Permission,
+Allow GET. Guest traps return a generic 500 without partial output. The optional
+third argument `{ onError }` receives a callback that observes `{ trap, stderr }`
+on a guest trap or stderr output. These details stay with the embedder even
+if the callback fails. Permission,
 link and cancellation failures reject the promise for the embedder to handle.
 The prototype buffers small responses and passes no headers, URL or body to
 the guest. It introduces no HTTP imports or provider dependencies.
@@ -78,7 +87,9 @@ indirect async calls. There is no compiler bootstrap. The Node harness uses a
 loopback HTTP server with an explicit file list, a temporary browser profile
 and a bounded wait for the page's result. Set `SHIKI_BROWSER` to an executable
 to require a specific browser. Otherwise the harness looks for Chrome, Edge
-or Chromium and reports a skip if absent. Browser launch and assertion failures
+or Chromium and reports a skip if absent. CI can set `SHIKI_REQUIRE_BROWSER=1`
+to fail when no browser is found. On Linux, Chrome takes precedence over
+Chromium across PATH directories. Browser launch and assertion failures
 fail the test.
 
 On Windows, Node 24.24.0 verified Fetch routing, permission denial,

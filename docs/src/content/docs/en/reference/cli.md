@@ -16,6 +16,7 @@ Once the ZIP and local dependencies are in place, you can build and run Shiki pr
 | `shiki build model.shiki --target gpu` | Link a standalone executable with the packaged GPU provider |
 | `shiki build model.shiki --target js --webgpu` | Generate a WebGPU program for JS or use `--target wasm-gc --webgpu` for WasmGC |
 | `shiki build file.shiki --target wasm-gc -o app.wasm` | Emit and validate Core with ADTs, arrays, strings, views, closures and `dyn` calls as WebAssembly |
+| `shiki wasm-gc-bundle app.wasm -o bundle` | Package the emitted command in a new directory with `main.wasm`, portable `host.mjs`, `fetch.mjs` and `manifest.json`. Review required permissions and JSPI support before deployment. See the [browser and Worker template](https://github.com/ks250206/shiki-lang/tree/main/templates/wasm-gc). |
 | `shiki run file.shiki --target wasm-gc` | Run in Node.js 24+ with `auto` or `core`. Unsupported programs and `legacy` produce `SHK-B001` |
 | `shiki run [PATH] [--target interpreter\|jit\|native\|wasm\|wasip2\|wasm-gc\|js\|gpu] [--policy FILE] [--watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution) |
 | `shiki build PATH --target TARGET [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, WasmGC, JS/TS, Browser, Component, WIT, Core IR, or Python/Rust/C# FFI |

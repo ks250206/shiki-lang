@@ -191,24 +191,43 @@ async function openNotebook(command, uri, app) {
   }
 }
 
+async function runTool(args, cwd, token) {
+  const budget = args[0] === 'bench'
+  /** @type {import('vscode').Disposable | undefined} */
+  let cancellation
+  try {
+    return await new Promise((resolve, reject) => {
+      const child = execFile(resolveExecutablePath(), args, {
+        cwd, windowsHide: true, encoding: 'utf8',
+        timeout: budget ? 120_000 : 0, killSignal: 'SIGKILL',
+      }, (error, stdout, stderr) => {
+        if (error?.killed && !error.code) {
+          reject(new Error('Budget check timed out after 120 seconds.'))
+        } else if (error && !(budget && error.code === 1 && stdout.trim())) {
+          // Keep spawn error codes for the install/configuration prompt.
+          reject(isCliSpawnError(error) ? error : new Error(stderr.trim() || error.message))
+        } else {
+          // ADR 0429 reports exceeded limits on stdout and exits with 1.
+          resolve({ stdout, failed: Boolean(error), stderr })
+        }
+      })
+      cancellation = token?.onCancellationRequested(() => child.kill('SIGKILL'))
+    })
+  } finally {
+    cancellation?.dispose()
+  }
+}
+
 exports.activate = async function (context) {
   if (vscode.workspace.isTrusted === false) {
     return
   }
   const command = resolveExecutablePath()
   const cowCodeLens = vscode.workspace.getConfiguration('shiki').get('cowCodeLens', false)
-  registerTools(vscode, context, LSP_DOCUMENT_SELECTOR, (args, cwd) =>
-    new Promise((resolve, reject) => {
-      execFile(resolveExecutablePath(), args, { cwd, windowsHide: true, encoding: 'utf8' },
-        (error, stdout, stderr) => {
-          // ADR 0429 reports exceeded limits on stdout and exits with 1.
-          if (error && !(args[0] === 'bench' && error.code === 1 && stdout.trim())) {
-            reject(new Error(stderr.trim() || error.message))
-          } else {
-            resolve({ stdout, failed: Boolean(error), stderr })
-          }
-        })
-    }))
+  registerTools(vscode, context, LSP_DOCUMENT_SELECTOR, runTool, error => {
+    if (isCliSpawnError(error)) showCliErrorPrompt(resolveExecutablePath(), error)
+    else vscode.window.showErrorMessage('Shiki: ' + errorText(error))
+  })
   context.subscriptions.push(
     vscode.commands.registerCommand('shiki.openNotebook', uri => openNotebook(resolveExecutablePath(), uri, false)),
     vscode.commands.registerCommand('shiki.openNotebookApp', uri => openNotebook(resolveExecutablePath(), uri, true)),

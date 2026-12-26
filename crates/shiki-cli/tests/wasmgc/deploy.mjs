@@ -30,11 +30,25 @@ const controller = new AbortController();
 const pending = handle(new Request(request, { signal: controller.signal }));
 controller.abort();
 await assert.rejects(pending, { name: "AbortError" });
+const failed = await WebAssembly.compile(readFileSync(join(dir, "fail.wasm")));
+const errors = [];
+const report = createFetchHandler(failed, {}, { onError: error => errors.push(error) });
+const response = await report(request);
+assert.equal(response.status, 500);
+assert.equal(await response.text(), "Guest failed\n");
+assert.equal(errors.length, 1);
+assert.equal(errors[0].stderr, "private\n");
+assert.equal(errors[0].trap[0][4], "SHK-R003");
 console.log("Node", process.version, "fetch passed");
 
 function browserPath() {
   if (process.env.SHIKI_BROWSER) return process.env.SHIKI_BROWSER;
   const programs = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA];
+  const paths = process.env.PATH.split(process.platform === "win32" ? ";" : ":");
+  // Prefer the installed Chrome package across PATH directories. Ubuntu's
+  // chromium wrapper may be unable to start a sandbox under AppArmor.
+  const names = ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser",
+    "msedge", "microsoft-edge", "chrome.exe", "msedge.exe"];
   const candidates = [
     ...programs.filter(Boolean).flatMap(root => [
       join(root, "Google/Chrome/Application/chrome.exe"),
@@ -42,16 +56,16 @@ function browserPath() {
     ]),
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    ...process.env.PATH.split(process.platform === "win32" ? ";" : ":").flatMap(root =>
-      ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "microsoft-edge", "chrome.exe", "msedge.exe"]
-        .map(name => join(root, name))),
+    ...names.flatMap(name => paths.map(root => join(root, name))),
   ];
   return candidates.find(existsSync);
 }
 
 const browser = browserPath();
 if (!browser) {
-  console.warn("SKIP WasmGC browser E2E: no Chromium, Chrome or Edge. Set SHIKI_BROWSER to an executable.");
+  const message = "No Chrome, Chromium or Edge. Set SHIKI_BROWSER to an executable.";
+  if (process.env.SHIKI_REQUIRE_BROWSER === "1") throw new Error(message);
+  console.warn("SKIP WasmGC browser E2E: " + message + " Use SHIKI_REQUIRE_BROWSER=1 to require a browser.");
 } else {
   await browserTest(browser);
 }
@@ -59,7 +73,7 @@ if (!browser) {
 async function browserTest(executable) {
   const files = new Map();
   for (const file of ["index.html", "app.mjs", "worker.mjs"]) {
-    files.set("/" + file, new URL("../../../../examples/wasm-gc/" + file, import.meta.url));
+    files.set("/" + file, new URL("../../../../templates/wasm-gc/" + file, import.meta.url));
   }
   files.set("/browser.mjs", new URL("./browser.mjs", import.meta.url));
   for (const folder of ["bundle", "nested"]) {

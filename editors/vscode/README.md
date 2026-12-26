@@ -17,6 +17,7 @@ Official Visual Studio Code extension for [Shiki (式)](https://ks250206.github.
 
 - **Shiki: Open Language Guide** searches topic names and summaries from the configured CLI. Use Quick Fix on a `SHK-*` diagnostic to open a related read-only page or browse the list.
 - **Native benchmark budgets**. Type `@` to insert a budget snippet or complete `allocs` and `copy_bytes` inside `@budget(...)`. Save a local benchmark and click **Check budget** above its declaration. The **Shiki Budgets** output shows pass/fail, observed counts and limits for each matching name. The CLI filter is a substring. Editing, saving and displaying a lens never start a benchmark. Budget checks require a distribution with Stage 2 and a working Native toolchain.
+  - Only one check runs at a time. Cancel from the progress notification or let the check stop after 120 seconds.
 
 - **Language Server (`shiki lsp`)**: Real-time diagnostics, hover types, go-to-definition (including verified registry dependencies via `shiki-source:` read-only tabs), references, completion, inlay hints, rename, and format-on-save.
   - Supports both saved local `.shiki` files (`scheme: "file"`) and unsaved `untitled:` buffers set to the `shiki` language mode (`untitled:` buffers resolve standard modules only and never read arbitrary files from disk).

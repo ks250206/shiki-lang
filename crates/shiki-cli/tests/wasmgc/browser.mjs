@@ -54,6 +54,9 @@ async function test() {
     const pending = loaded.host.main();
     controller.abort();
     await rejects(() => pending, "AbortError");
+    // Both fixtures sleep for 5 ms before their first print. Catch a
+    // cancelled continuation that still resumes at the original deadline.
+    await new Promise(resolve => setTimeout(resolve, 20));
     check(lines.length === 0, "cancelled output");
   }
   await cancel(module);

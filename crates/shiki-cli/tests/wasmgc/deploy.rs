@@ -32,6 +32,16 @@ fn permissions_and_safe_output() {
     };
     refused();
     assert!(!dir.join("bundle").exists());
+    fs::write(
+        &guest,
+        wat::parse_str(
+            r#"(module (import "shiki:whatever" "call" (func)) (func (export "main")))"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    refused();
+    assert!(!dir.join("bundle").exists());
     for (name, source, expected) in [
         ("bundle", "", "[]"),
         ("marker", r#"(@custom "shiki.async" "")"#, r#"["async"]"#),
@@ -67,15 +77,22 @@ fn portable_fetch_and_browser() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new(CLI)
-        .current_dir(dir)
-        .env_remove("SHIKI_PIPELINE")
-        .arg("build")
-        .arg(root.join("../../examples/wasm-gc/main.shiki"))
-        .args(["--target", "wasm-gc", "-o", "app.wasm"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    let build = |source: &Path, dest: &str| {
+        let output = Command::new(CLI)
+            .current_dir(dir)
+            .env_remove("SHIKI_PIPELINE")
+            .arg("build")
+            .arg(source)
+            .args(["--target", "wasm-gc", "-o", dest])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    fs::write(dir.join("fail.shiki"),
+        r#"fn main() effects { Console } { println("partial"); eprintln("private"); assert false }"#,
+    ).unwrap();
+    build(Path::new("fail.shiki"), "fail.wasm");
+    build(&root.join("../../templates/wasm-gc/main.shiki"), "app.wasm");
     bundle(dir, "app.wasm", "bundle");
 
     // Stage 0 rejects indirect async calls before lowering. Interpret the direct
