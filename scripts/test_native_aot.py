@@ -424,7 +424,7 @@ class Inventory(unittest.TestCase):
             self.assertEqual(len(keys), len(set(keys)), suite)
             count[suite] = len(keys)
         self.assertEqual(count["std"], len(aot.std_modules()))
-        self.assertEqual(count, {"std": 124, "docs": 474, "conformance": 145, "traps": 147, "diagnostics": 86,
+        self.assertEqual(count, {"std": 124, "docs": 475, "conformance": 145, "traps": 147, "diagnostics": 86,
                                  "proof": 3, "langarena": 50, "techempower": 4})
 
     def test_the_shards_of_ci_are_the_whole_inventory(self):
@@ -440,10 +440,10 @@ class Inventory(unittest.TestCase):
         whole = [k for u in every for k in u.ids]
         parts = [[k for u in nc.select(every, part, None, lambda u: u.ids) for k in u.ids] for part in shards]
         self.assertEqual(sorted(k for p in parts for k in p), sorted(whole))
-        self.assertEqual(len(set(whole)), 1033)
-        # Every known gap is one of these inputs: 57 programs and 3 diagnostics.
+        self.assertEqual(len(set(whole)), 1034)
+        # Every known gap is one of these inputs: 55 programs and 3 diagnostics.
         gaps = [*nc.load_manifest(nc.MANIFEST)["examples"], *nc.load_manifest(aot.MANIFEST, "gaps")["examples"]]
-        self.assertEqual((len(gaps), len(set(gaps)), set(gaps) - set(whole)), (60, 60, set()))
+        self.assertEqual((len(gaps), len(set(gaps)), set(gaps) - set(whole)), (58, 58, set()))
 
     def test_a_section_with_two_equal_keys_is_an_error(self):
         text = aot.MANIFEST.read_text(encoding="utf-8")
