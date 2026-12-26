@@ -78,7 +78,7 @@ def before(work, exe):
         return {n: job.result() for n, job in zip(WATCH, jobs)}
 
 
-def measure_arena(work, cli, reference):
+def measure_arena(work, cli, reference, *, serial=False):
     b.verify_pinned_checkout(reference, b.LANGARENA_PINNED_SHA)
     if (reference / "run.js").read_bytes() != (b.ARENA_DIR / "run.js").read_bytes():
         raise ValueError("LangArena inputs differ")
@@ -88,6 +88,11 @@ def measure_arena(work, cli, reference):
     (work / "meta.json").write_text(json.dumps(meta))
     names = list(configs("run.js"))
     matrix = [n for n in names if n.startswith("Matmul::")]
+    if serial:
+        # ADR 0446. Include process startup and warmup in the same 300 s limit.
+        for name in names:
+            measure_task(work, name, "0-15" if name in matrix else pair(0), exe, go)
+        return
     # Start long tasks first. Keep each Shiki/Go pair on the same cores.
     history = json.loads((b.ROOT / "benchmarks/v012/baseline-a.json").read_text())
     prior = history["suites"]["langarena"]["inputs"]["run.js"]["tasks"]
@@ -443,7 +448,7 @@ def render(report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("before", "arena", "external", "profile", "report"))
+    parser.add_argument("phase", choices=("before", "arena", "arena-serial", "external", "profile", "report"))
     parser.add_argument("--cli", type=Path, default=Path("target/release/shiki"))
     parser.add_argument("--stage2", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True, help="fresh scratch directory shared by all phases")
@@ -461,8 +466,8 @@ def main():
                     bridgeSha256=b.file_digest(stage2.with_name("libshiki_compiler.so")))
         (folder / "meta.json").write_text(json.dumps(meta))
         before(folder, exe)
-    elif args.phase == "arena":
-        measure_arena(work / "arena", cli, reference)
+    elif args.phase in ("arena", "arena-serial"):
+        measure_arena(work / "arena", cli, reference, serial=args.phase == "arena-serial")
     elif args.phase == "external":
         measure_external(work / "external", cli, external)
     elif args.phase == "profile":

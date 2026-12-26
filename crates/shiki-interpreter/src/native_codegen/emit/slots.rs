@@ -1418,9 +1418,8 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
     };
     let primitive = |f: &Function, op| prelude_call(p, f, op).is_some();
     if is_map(p, root) {
-        let ordinary_get = || {
-            prelude_call(p, callee, "map_get").is_some_and(|get| primitive(get, "tree_get"))
-        };
+        let ordinary_get =
+            || prelude_call(p, callee, "map_get").is_some_and(|get| primitive(get, "tree_get"));
         return Some(match (name, args.len()) {
             ("map_get", 2) if primitive(callee, "tree_get") => get()? + THROUGH_MAP,
             ("map_put", 3) if *root == sig.result && primitive(callee, "tree_put") => 5,

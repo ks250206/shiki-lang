@@ -348,6 +348,21 @@ class TestMathAndParsers(unittest.TestCase):
 
 
 class TestCheckpointAndAttributionMatching(unittest.TestCase):
+    def test_serial_arena_measures_every_pair_once(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(bv, "verify_pinned_checkout"),
+              patch.object(bv, "_build_go", return_value="go"),
+              patch.object(bv, "_build_shiki_core", return_value=({}, "app")),
+              patch.object(bv, "file_digest", return_value="sha"),
+              patch.object(v13, "measure_task") as measure,
+              patch.object(v13.concurrent.futures, "ThreadPoolExecutor", side_effect=AssertionError)):
+            work = Path(tmp)
+            v13.measure_arena(work, "cli", bv.ARENA_DIR, serial=True)
+            expected = [(work, name, "0-15" if name.startswith("Matmul::") else "0,1", "app", "go")
+                        for name in v13.configs("run.js")]
+            self.assertEqual([call.args for call in measure.call_args_list], expected)
+
+
     def test_checkpoint_key_and_row_validation(self):
         prov = {
             "gitSha": "abc123",
