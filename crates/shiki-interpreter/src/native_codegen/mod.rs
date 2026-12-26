@@ -47,6 +47,7 @@ mod emit;
 mod gpu;
 pub mod net;
 mod sequence;
+mod text;
 #[cfg(feature = "gpu")]
 pub use gpu::gpu_object;
 pub mod jit;
@@ -945,7 +946,10 @@ fn check_with(
             }
             for i in &b.instructions {
                 match &i.op {
-                    Op::Call { .. } | Op::Handle(..) | Op::HandleGroup(..) => count += 1,
+                    Op::Call { .. }
+                    | Op::NativeCallCheck(_)
+                    | Op::Handle(..)
+                    | Op::HandleGroup(..) => count += 1,
                     Op::Perform(op, _) if program.program().operations[op.0].handleable() => {
                         count += 1
                     }
@@ -1212,6 +1216,21 @@ fn generate_internal<M: Module>(
             .map_err(|errors| Error::Unsupported(Unsupported::unverified(&errors)))?;
         ir::core::check_subset::<true>(core, bootstrap).map_err(Error::Unsupported)?;
         &verified
+    } else {
+        program
+    };
+    // Fuse before liveness, move planning and Slot coloring. AD needs the
+    // original scalar display sites to diagnose unsupported tape operations.
+    let fused = if !bootstrap && lowered.is_none() {
+        text::lower(program.program())
+    } else {
+        None
+    };
+    let fused_verified;
+    let program = if let Some(ref core) = fused {
+        fused_verified = ir::verify(core)
+            .map_err(|errors| Error::Unsupported(Unsupported::unverified(&errors)))?;
+        &fused_verified
     } else {
         program
     };

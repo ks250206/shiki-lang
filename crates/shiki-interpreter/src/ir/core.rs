@@ -202,6 +202,12 @@ pub enum Op {
     /// Invoke the body under one binding of a whole effect group, with one
     /// clause for each operation in declaration order (ADR 0398).
     HandleGroup(super::GroupId, ValueId, Vec<(EffectOpId, ValueId)>),
+    /// Private to native lowering after Core import (ADR 0442).
+    #[serde(skip)]
+    NativeText(Vec<ValueId>),
+    /// Keep a fused prelude call's depth and cancellation checks in place.
+    #[serde(skip)]
+    NativeCallCheck(FnId),
 }
 
 /// The scalar comparisons of [`Op::Compare`].
@@ -275,6 +281,7 @@ impl Op {
                 Behavior::Effectful
             }
             Self::Call { .. }
+            | Self::NativeCallCheck(_)
             | Self::CheckedAdd(..)
             | Self::CheckedDiv(..)
             | Self::CheckedSub(..)
@@ -289,6 +296,7 @@ impl Op {
             | Self::Array(_)
             | Self::Push(..)
             | Self::Concat(..)
+            | Self::NativeText(_)
             | Self::Own(_)
             | Self::Environment(..)
             | Self::Closure(..)
@@ -543,6 +551,7 @@ fn check_backend<const NATIVE: bool, const JS: bool>(
                     _ => false,
                 };
                 if disallowed_handle
+                    || (!NATIVE && matches!(i.op, Op::NativeText(_) | Op::NativeCallCheck(_)))
                     || matches!(i.op,Op::Intrinsic(op,_) if op.scientific() && !(NATIVE && op.name().starts_with("tensor.")))
                     || (!NATIVE
                         && matches!(i.op, Op::Intrinsic(op, _) if op.xid_bit().is_none() && !(JS && op.js_byte_helper())))

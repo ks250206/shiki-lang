@@ -904,3 +904,40 @@ fn main() effects { Console } {
 "#,
     );
 }
+
+#[test]
+fn fused_text_allocates_one_result_and_copies_each_byte_once() {
+    for (expr, expected) in [
+        (r#""id" + (0 - 1).to_string()"#, "id-1"),
+        (r#"Int.MIN.to_string() + "雪""#, "-9223372036854775808雪"),
+        (r#""" + ("" + "")"#, ""),
+        (r#""ab" + ("中" + "🐇") + "e""#, "ab中🐇e"),
+        (
+            r#"Int.MAX.to_string() + ":" + 0.to_string() + ":" + 0.25.to_string()"#,
+            "9223372036854775807:0:0.25",
+        ),
+    ] {
+        let src = format!("fn main() effects {{ Console }} {{ println({expr}) }}");
+        for seen in agree(&src) {
+            assert_eq!(seen.output, format!("{expected}\n"));
+            assert_eq!(seen.counts.alloc_count, 1, "{expr}");
+            assert_eq!(seen.counts.copy_bytes, expected.len(), "{expr}");
+        }
+    }
+}
+
+#[test]
+fn fused_text_preserves_aliases_effects_and_traps() {
+    let src = r#"fn mark(n: Int) -> Int effects { Console } { println(n); n }
+fn main() effects { Console } {
+  let shared = "雪" + mark(1).to_string()
+  let snapshot = shared + ":" + shared
+  println(shared + mark(2).to_string() + (snapshot + mark(3).to_string()))
+  println(shared)
+  println("a" + mark(4).to_string() + (1 / mark(0)).to_string() + mark(5).to_string())
+}"#;
+    for seen in agree(src) {
+        assert!(seen.error.is_some());
+        assert_eq!(seen.output, "1\n2\n3\n雪12雪1:雪13\n雪1\n4\n0\n");
+    }
+}

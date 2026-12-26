@@ -181,7 +181,7 @@ pub(super) struct Escape {
 /// The operands of an instruction in operand order.
 pub(crate) fn operands(op: &Op) -> Vec<ValueId> {
     match op {
-        Op::Literal(_) | Op::Text(_) => vec![],
+        Op::Literal(_) | Op::Text(_) | Op::NativeCallCheck(_) => vec![],
         Op::CheckedAdd(x, y)
         | Op::CheckedDiv(x, y)
         | Op::CheckedSub(x, y)
@@ -206,6 +206,7 @@ pub(crate) fn operands(op: &Op) -> Vec<ValueId> {
             .collect(),
         Op::Perform(_, vs)
         | Op::Variant(_, vs)
+        | Op::NativeText(vs)
         | Op::Array(vs)
         | Op::Environment(_, vs)
         | Op::Intrinsic(_, vs) => vs.clone(),

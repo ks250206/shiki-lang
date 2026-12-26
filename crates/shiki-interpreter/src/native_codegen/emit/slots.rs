@@ -1071,6 +1071,11 @@ impl<M: Module> Slots<'_, '_, M> {
                     .unwrap() as i64;
                 19
             }
+            Op::NativeCallCheck(_) => unreachable!("inline depth check"),
+            Op::NativeText(parts) => {
+                imm = i64::from(step.args.contains(&Action::Move(parts[0])));
+                264
+            }
             Op::Concat(left, _) => {
                 // A duplicate operand moves on its last occurrence.
                 imm = i64::from(step.args.contains(&Action::Move(*left)));
@@ -2117,7 +2122,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 Op::Perform(id, _) if p.operations[id.0].handleable() => Some((id, 1)),
                 _ => None,
             };
-            if effect.is_some() || matches!(inst.op, Op::Call { .. }) {
+            if effect.is_some() || matches!(inst.op, Op::Call { .. } | Op::NativeCallCheck(_)) {
                 if !wrapper {
                     let caller = s.body.number(out.frames.len());
                     out.frames.push(Frame {
@@ -2129,6 +2134,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         .b
                         .ins()
                         .store(MemFlagsData::new(), caller, ctx, offset);
+                }
+                if let Op::NativeCallCheck(id) = inst.op {
+                    // ADR 0422. Even when the text is produced later, a
+                    // failed entry still belongs to this exact call span.
+                    let callee = s.body.number(id.0);
+                    let code = s.body.enter_frame(callee);
+                    s.check(code, failure);
+                    s.body.leave_frame(s.body.frame);
+                    let unit = s.body.b.ins().iconst(I64, 0);
+                    s.define(d.id, unit);
+                    s.transfer(&[], &[], 0, unread, &[], &[])?;
+                    continue;
                 }
                 if let Op::Call {
                     target: Callee::Direct(id),

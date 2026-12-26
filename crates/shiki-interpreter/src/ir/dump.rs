@@ -304,6 +304,8 @@ fn op(op: &Op) -> String {
             value,
         } => format!("update v{}, v{}, v{}", source.0, index.0, value.0),
         Op::Push(a, x) => format!("push v{}, v{}", a.0, x.0),
+        Op::NativeCallCheck(f) => format!("native.call_check f{}", f.0),
+        Op::NativeText(parts) => format!("native.text {}", values(parts)),
         Op::Concat(a, b) => format!("concat v{}, v{}", a.0, b.0),
         Op::Own(v) => format!("own v{}", v.0),
         Op::Environment(f, vs) => format!("environment f{}({})", f.0, values(vs)),

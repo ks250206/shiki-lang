@@ -302,7 +302,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                 (Kind::Project { checked: true }, vec![*v])
             }
             Op::Not(..) | Op::Compare(..) => (Kind::Total, vec![]),
-            Op::CheckedNeg(..) => (Kind::Checked, vec![]),
+            Op::CheckedNeg(..) | Op::NativeCallCheck(_) => (Kind::Checked, vec![]),
             Op::IsVariant(..) | Op::Length(..) | Op::ByteLength(..) | Op::Perform(..) => {
                 (Kind::Read, seq::operands(&i.op))
             }
@@ -314,6 +314,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
             | Op::Closure(..)
             | Op::Own(..)
             | Op::Concat(..)
+            | Op::NativeText(_)
             | Op::Push(..)
             | Op::Update { .. } => (Kind::Allocate, seq::operands(&i.op)),
         };

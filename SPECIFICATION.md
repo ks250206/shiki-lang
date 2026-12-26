@@ -1128,6 +1128,7 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0439](specification/0439-wasmgc-inmodule-depth-and-site-stack.md) | WasmGC モジュール内での呼び出し深さと呼び出し位置の管理 |
 | [ADR 0440](specification/0440-wasmgc-exact-bigint.md) | WasmGC の BigInt を JavaScript の externref で保持 |
 | [ADR 0441](specification/0441-native-abiv4-baseline-and-perf-attribution.md) | Native ABI v4 の性能基準と実行時間の帰属 |
+| [ADR 0442](specification/0442-string-concat-fusion-and-once-determinism.md) | Native の文字列連結と数値表示の融合、Once 待機時のデッドロック判定 |
 
 ## 15. 保留事項
 

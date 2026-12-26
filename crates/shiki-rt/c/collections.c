@@ -1127,6 +1127,104 @@ static int matches_shape(const Desc *d, const Slot *r, const U *ids) {
   return 1;
 }
 
+static int grow_text(Frame *f, Header *h, size_t left, size_t total) {
+  if (total > buffer(h)->capacity) {
+    size_t cap = buffer(h)->capacity <= SIZE_MAX / 2 ? 2 * buffer(h)->capacity : total;
+    if (cap < total)
+      cap = total;
+    // Inline short text moves its bytes to a separate block once.
+    int small = h->layout == PAYLOAD_BYTES;
+    void *p = small ? rt_malloc(f->counts, cap) : rt_realloc(f->counts, h->fields, cap);
+    if (!p)
+      return 0;
+    if (small) {
+      rt_copy(f->counts, p, h->fields, left);
+      h->desc->storage = SLOT_STORAGE;
+      h->layout = PAYLOAD_SEPARATE;
+    }
+    h->fields = p;
+    drop_index(h); // Sized for the old capacity.
+    if (f->counts) f->counts->payload_bytes += cap - buffer(h)->capacity;
+    buffer(h)->capacity = cap;
+  }
+  return 1;
+}
+
+// ADR 0442. One bounded scratch area irrespective of the number of parts.
+// Write decimal digits backwards using unsigned magnitude even for INT64_MIN.
+static Slot display_part(Slot v, unsigned char *scratch) {
+  if (v.kind == TEXT) return v;
+  if (v.kind == INTEGER) {
+    unsigned char *end = scratch + 20, *p = end;
+    uint64_t mag = v.word < 0 ? 0 - (uint64_t)v.word : (uint64_t)v.word;
+    do {
+      *--p = (unsigned char)('0' + mag % 10);
+      mag /= 10;
+    } while (mag);
+    if (v.word < 0) *--p = '-';
+    v.ptr = p;
+    v.u.len = (size_t)(end - p);
+  } else {
+    assert(v.kind == FLOAT64 || v.kind == FLOAT32);
+    v.ptr = scratch;
+    v.u.len = decimal_text(v.word, scratch, 384, v.kind == FLOAT32, 0);
+  }
+  return v;
+}
+
+static int build_text(Frame *f, const Site *s, Slot *out) {
+  Slot *r = f->slots;
+  Slot first = r[s->ids[0]];
+  Header *h = first.owner;
+  int append = first.kind == TEXT && s->imm && !first.borrowed && h &&
+               unique(h) && first.ptr == h->fields && first.u.len == buffer(h)->text_len;
+  unsigned char scratch[384];
+  size_t total = 0, cached = SIZE_MAX;
+  Slot part = {0};
+  for (size_t i = 0; i < s->n; ++i) {
+    Slot v = r[s->ids[i]];
+    if (i && v.owner == h) append = 0; // Self-append or an interior view.
+    size_t len = v.u.len;
+    if (v.kind != TEXT) {
+      part = display_part(v, scratch);
+      cached = i;
+      len = part.u.len;
+    }
+    if (len > SIZE_MAX - total) return 0;
+    total += len;
+  }
+  size_t at = 0;
+  if (append) {
+    at = first.u.len;
+    if (!grow_text(f, h, at, total)) return 0;
+    buffer(h)->text_len = total;
+    (void)take(&r[s->ids[0]]);
+  } else {
+    h = allocate_inline(f, sizeof(Buffer), total < 24 ? 24 : total, 1, 0);
+    if (!h) return 0;
+    h->desc->storage = short_text;
+    buffer(h)->text_len = total;
+    if (f->counts && first.kind == TEXT && first.owner && !unique(first.owner))
+      cow(f->counts, first.u.len);
+  }
+  for (size_t i = append ? 1 : 0; i < s->n; ++i) {
+    Slot v = r[s->ids[i]];
+    if (v.kind != TEXT) {
+      // The common single-number case formats only once.
+      if (i == cached) v = part;
+      else {
+        v = display_part(v, scratch);
+        cached = SIZE_MAX;
+      }
+    }
+    if (v.u.len) rt_copy(f->counts, (char *)h->fields + at, v.ptr, v.u.len);
+    at += v.u.len;
+  }
+  assert(at == total);
+  *out = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = total};
+  return 1;
+}
+
 U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   // Static traps have no operands or result and also serve frameless calls.
   if (op == 30) return report(ctx, s, (U)s->imm, (const char *)(s->ids + s->n));
@@ -1333,6 +1431,9 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
     out->u.len = total;
     return 0;
   }
+  case 264:
+    if (!build_text(f, s, out)) goto oom;
+    return 0;
   case 263:
     *out = zero;
     out->kind = BOOLEAN;
@@ -1609,25 +1710,7 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
         // Save a self/view offset before realloc invalidates either pointer.
         int alias = right && b.owner == h;
         size_t off = alias ? (size_t)((const char *)b.ptr - (char *)h->fields) : 0;
-        if (total > buffer(h)->capacity) {
-          size_t cap = buffer(h)->capacity <= SIZE_MAX / 2 ? 2 * buffer(h)->capacity : total;
-          if (cap < total)
-            cap = total;
-          // Inline short text moves its bytes to a separate block once.
-          int small = h->layout == PAYLOAD_BYTES;
-          void *p = small ? rt_malloc(f->counts, cap) : rt_realloc(f->counts, h->fields, cap);
-          if (!p)
-            goto oom;
-          if (small) {
-            rt_copy(f->counts, p, h->fields, left);
-            h->desc->storage = SLOT_STORAGE;
-            h->layout = PAYLOAD_SEPARATE;
-          }
-          h->fields = p;
-          drop_index(h); // Sized for the old capacity.
-          if (f->counts) f->counts->payload_bytes += cap - buffer(h)->capacity;
-          buffer(h)->capacity = cap;
-        }
+        if (!grow_text(f, h, left, total)) goto oom;
         if (right)
           rt_copy(f->counts, (char *)h->fields + left,
                  alias ? (char *)h->fields + off : b.ptr, right);

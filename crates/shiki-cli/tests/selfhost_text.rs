@@ -389,3 +389,22 @@ fn main() effects { Console } {
     );
     assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
 }
+
+#[test]
+fn fused_interpolation_has_one_owner_and_no_temporary_copies() {
+    let cli = Cli::new();
+    let source = r#"fn show(i: Int, x: F64, tail: String) -> String {
+  "雪" + i.to_string() + (f"|{x}|" + tail)
+}
+fn main() effects { Console } {
+  println(show(Int.MIN, 0.25, "🐇"))
+}
+"#;
+    let expected = "雪-9223372036854775808|0.25|🐇\n";
+    cli.everywhere(source, expected);
+    let (out, counts) = counted(&cli.native(source));
+    assert_eq!(out, expected);
+    assert_eq!(counts["alloc_count"], 1);
+    assert_eq!(counts["free_count"], 1);
+    assert_eq!(counts["copy_bytes"], (expected.len() - 1) as u64);
+}
