@@ -10,6 +10,11 @@ for (const permissions of [{}, { random: true }, { entropy: false }, { entropy: 
   assert.ok(imports["shiki:random"]);
   assert.equal(imports["shiki:entropy"], undefined);
 }
+const denied = createHost({ permissions: { entropy: true }, denyEntropyReads: true }).imports["shiki:entropy"];
+for (const n of [-1, 0, 4, 65537]) assert.equal(denied.bytes(n), 2);
+assert.equal(denied.v4(), 2);
+assert.throws(() => denied.byte(0), RangeError);
+assert.deepEqual(calls, []);
 const { imports } = createHost({ permissions: { entropy: true, random: false } });
 const entropy = imports["shiki:entropy"];
 assert.equal(imports["shiki:random"], undefined);

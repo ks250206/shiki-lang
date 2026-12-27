@@ -271,7 +271,7 @@ Ok("38fcaf6d-63bc-5c9f-8a4f-de8cf4e651ed\n08f75c0b-3f8d-424d-be10-225578c90742\n
 | 単調増加する ULID | `ulid.monotonic()` の `next(millis, random)` は、同じミリ秒または時計が戻った場合に前回の時刻を保ったまま乱数部に 1 を足します。2^80 個を超えると `Err` を返し、値は巻き戻りません。`await ulid.next_monotonic(generator)` は時計と乱数を取得します。 |
 | nanoid | `nanoid.from_random(alphabet, size, random)` は参照実装の `customRandom` と同じ手順で、バイトを 2^k − 1 で切り詰め、文字数を超えた値を捨てます。剰余による偏りはありません。文字は 2〜256 個で重複不可、長さは 1〜1,024 です。乱数が足りなければ `Ok(None)` です。`await nanoid.new()` は URL で使える 64 文字から 21 文字を作ります。 |
 
-OS の乱数を使う `uuid.v4()`、`ulid.new()`、`ulid.next_monotonic`、`nanoid.new()`、`nanoid.generate` は CLI のインタプリタで実行し、`{"random": true}` の許可が必要です。テストでは `Random.handle` と `Clock.handle` で乱数と時刻を差し替えられます。
+OS の乱数を使う `uuid.v4()`、`ulid.new()`、`ulid.next_monotonic`、`nanoid.new()`、`nanoid.generate` は、CLI のインタプリタ、Native、WASI、Wasm-GC で実行できます。ポリシーファイルで `{"random": true}` を許可してください。`ulid.new()` と `ulid.next_monotonic` には `"clock": true` も必要です。テストでは `Random.handle` と `Clock.handle` で乱数と時刻を差し替えられます。
 
 ## 用途に合わせて関数を選ぶ
 

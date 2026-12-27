@@ -15,10 +15,19 @@
 | CLI | `shiki run examples/crypto.shiki --target wasm-gc --policy policy.json`、内容は `{"random":true}` |
 | Node.js、ブラウザー、Fetch | `permissions: { async: true, entropy: true }` |
 
-ホストはリンク前に権限を検査する。許可を省略した場合、`false` の場合、埋め込み先が
-`random: true` だけを渡した場合は `SHK-B002` で停止し、ゲストを実行しない。
-独自の import を渡しても検査は省略しない。CLI のポリシーは真偽値の `random` と
-`clock` だけを受け付ける。ファイルを指定しない場合は従来どおり時計だけを許可する。
+埋め込み先ではリンク前に権限を検査する。`permissions.entropy` を省略した場合、
+`false` の場合、`random: true` だけを渡した場合は `SHK-B002` で停止し、ゲストを実行しない。
+独自の import を渡しても検査は省略しない。
+
+CLI のポリシーは真偽値の `random` と `clock` だけを受け付ける。ファイルを指定しない場合は
+従来どおり時計だけを許可する。[ADR 0432](0432-wasmgc-clock-and-async.md) の時計と同様に、
+CLI は常にインターフェースをリンクし、乱数の許可がない場合は `denyEntropyReads` を設定する。
+このとき `bytes` と `v4` は Web Crypto に触れずに 2 を返す（成功は 0、乱数源の失敗は 1）。
+ゲストは `Err("permission denied: Random.bytes")` または `Err("permission denied: Uuid.v4")`
+を返すので、呼び出し側が `match` で処理できる。`?` で `main` から返すと、先行する出力を残して
+`SHK-R011` になる。[ADR 0188](0188-aot-random-bytes-and-uuid.md) に従い、ゲストは
+`bytes(0)` で権限を確認してから個数を検査する。`Random.bytes(-1)` でも拒否が優先される。
+
 `std.nanoid` は乱数を、`ulid.new()` は時計と乱数の両方を使う。
 
 - `Random.bytes(n)` は符号付き 64 ビットの引数を 32 ビットに縮める前に検査する。
@@ -49,19 +58,34 @@ JavaScript と共通の `normalization.mjs` が変換の入力と結果をそれ
 ## 測定と統合
 
 [ADR 0446](0446-v013-final-gate-and-measurements.md) の v0.13.0 基準は 6,584 件。
-`4035eef4` を基点とし、macOS arm64 で Stage 1 から Stage 2 を 1 回生成した。
+`4035eef4` を基点とし、macOS arm64 で初回実装と権限拒否の修正後にそれぞれ 1 回、
+Stage 1 から Stage 2 を生成した。修正前後で件数は変わらず、
 `scripts/selfhost_determinism.py capture` の `coreInstances` と保存した
 `core.json` の `core.functions` はともに **6,585 件（+1）**。Stage 3 は今回の測定範囲外。
 単体の Stage 2 から暗号サンプル、識別子、正規化を Wasm-GC に直接出力して実行した。
+Stage 0 と Stage 2 で、乱数の拒否を `match` で処理できることと、
+`tests/wasm-matrix/capability/random.shiki` が拒否時に `before` を出力してから
+`SHK-R011` を報告することを確認した。
 
 `scripts/wasm_matrix.py check --report` は測定器のハッシュを検証する。
-Wave 2 の統合時に `scripts/wasm_matrix_run.py` の次の 2 行を差し替えてから、
+Wave 2 の統合時に `scripts/wasm_matrix_run.py` を以下のように更新してから、
 Wave 1 を含む基準値を一度だけ再測定する。最初の 4 引数と時計の既定値を保ち、
-5 番目の引数に明示的な乱数の許可だけを渡す。
+5 番目の引数に明示的な乱数の許可だけを渡す。拒否を伝える診断には CLI と同じヒントを付ける。
 
 ```diff
+-  const [host, path, report, clock] = workerData;
++  const [host, path, report, clock, entropy] = workerData;
 -    permissions: { async: true, clock: true }, denyClockReads: clock !== "allow",
-+    permissions: { async: true, clock: true, entropy: workerData[4] === "allow" }, denyClockReads: clock !== "allow",
++    permissions: { async: true, clock: true, entropy: true },
++    denyClockReads: clock !== "allow", denyEntropyReads: entropy !== "allow",
 -    row = execute(["node", runner, WASMGC_HOST.as_uri(), artifact, report, "allow" if clock else "deny"],
-+    row = execute(["node", runner, WASMGC_HOST.as_uri(), artifact, report, "allow" if clock else "deny", "allow" if item.get("grants", {}).get("random") is True else "deny"],
++    entropy = item.get("grants", {}).get("random") is True
++    row = execute(["node", runner, WASMGC_HOST.as_uri(), artifact, report, "allow" if clock else "deny",
++                   "allow" if entropy else "deny"],
+-        if message.startswith("permission denied: Clock."):
++        if message.startswith(("permission denied: Clock.", "permission denied: Random.", "permission denied: Uuid.")):
 ```
+
+同じ統合時に `docs/src/target-support.mjs` の `std.text` の `wasm_gc` 欄（基点の 225 行目）を
+`partial` から `full` に変更する。日英ともに正規化の `SHK-B001` という記述を削除し、
+JavaScript と同じく実行環境の Unicode 版に従うことを明記する。

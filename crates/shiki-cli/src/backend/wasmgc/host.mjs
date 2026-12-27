@@ -188,19 +188,22 @@ function waitForTimer(ms, signal) {
 
 // One request fits Web Crypto's 65,536-byte quota. Consume each byte once,
 // in order, and clear the temporary buffer even if a later request fails.
-function entropyImports(bridge) {
-  let data = new Uint8Array(0), at = 0;
+function entropyImports(bridge, denied) {
+  const empty = new Uint8Array(0);
+  let data = empty, at = 0;
   function bytes(n) {
+    // ADR 0453: 2 is policy denial, distinct from 1 (OS entropy unavailable).
+    if (denied) return 2;
     data.fill(0);
     at = 0;
     if (!Number.isInteger(n) || n < 0 || n > 65536) throw new RangeError("invalid entropy length");
-    data = new Uint8Array(n);
+    data = n === 0 ? empty : new Uint8Array(n);
     try {
       if (n) globalThis.crypto.getRandomValues(data);
       return 0;
     } catch {
       data.fill(0);
-      data = new Uint8Array(0);
+      data = empty;
       return 1;
     }
   }
@@ -213,7 +216,8 @@ function entropyImports(bridge) {
       return value;
     },
     v4() {
-      if (bytes(16)) return 1;
+      const status = bytes(16);
+      if (status) return status;
       data[6] = (data[6] & 15) | 64;
       data[8] = (data[8] & 63) | 128;
       const hex = Array.from(data, b => b.toString(16).padStart(2, "0")).join("");
@@ -584,7 +588,7 @@ function prepareHost(options) {
   };
 
   const imports = { "shiki:host": shikiHost };
-  if (permissions.entropy === true) imports["shiki:entropy"] = entropyImports(bridge);
+  if (permissions.entropy === true) imports["shiki:entropy"] = entropyImports(bridge, options.denyEntropyReads);
   if (permissions.clock === true) imports["shiki:clock"] = clockImports(options.denyClockReads);
   // The driver yields between polls, outside all user frames. Only this
   // instance's private token means suspension. Traps keep their own path.

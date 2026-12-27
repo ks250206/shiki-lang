@@ -286,7 +286,7 @@ The following differences apply on Wasm.
 
 ## WasmGC clocks and async programs
 
-`Random.bytes` and `Uuid.v4` require the `shiki:entropy` import. The CLI grants it only with `{"random":true}` in a policy file. For a browser or Fetch handler, pass `{ async: true, entropy: true }` as permissions. Missing or false grants stop instantiation with `SHK-B002`. The default `shiki:random` capability provides only deterministic draws. Normalization uses the runtime's Unicode version through `shiki:unicode` (enabled by default).
+`Random.bytes` and `Uuid.v4` require the `shiki:entropy` import. The CLI allows OS randomness only with `{"random":true}` in a policy file. If the grant is missing or false, the call returns `Err("permission denied: Random.bytes")` or `Err("permission denied: Uuid.v4")`. `Random.bytes` checks permission before validating the count. For a browser or Fetch handler, pass `{ async: true, entropy: true }` as permissions. If the embedder omits or denies `entropy`, instantiation fails with `SHK-B002`. The default `shiki:random` capability provides only deterministic draws. Normalization uses the runtime's Unicode version through `shiki:unicode` (enabled by default).
 
 In Shiki, use `await Clock.now_millis()?` for Unix milliseconds and `await Clock.monotonic_nanos()?` for elapsed time. Declare both `Async` and `Clock`. The CLI allows reads by default. With `--policy FILE`, reads require `{"clock":true}`. Check a policy with `shiki policy check main.shiki --target wasm-gc --policy FILE`.
 

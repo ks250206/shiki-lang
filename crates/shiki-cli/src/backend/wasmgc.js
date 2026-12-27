@@ -35,10 +35,10 @@ if (isMainThread) {
     }
   };
   const result = await run(fs.readFileSync(path), {
-    // As on the interpreter, an explicit policy must grant clock reads.
-    // Task scheduling is intrinsic and requires the checked Async effect.
-    permissions: { async: true, clock: true, entropy: entropy === "allow" },
+    // Link both interfaces so a denied read is a guest Result, as on the interpreter.
+    permissions: { async: true, clock: true, entropy: true },
     denyClockReads: clock !== "allow",
+    denyEntropyReads: entropy !== "allow",
     jsStringBuiltins: mode,
     allowJsStringPolyfill: allowPolyfill,
     // Node keeps a part of the worker's stack for itself.

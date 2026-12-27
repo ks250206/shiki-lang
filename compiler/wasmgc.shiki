@@ -7425,13 +7425,17 @@ fn entropy_helper(b: Body, name: String, ty: ir.Ty) -> (Body, Int) {
   if let Some(id) = b.x.named.get(name) {
     return (b, id)
   }
-  let (ready, failed) = wasi_error(b, ty, "OS entropy unavailable")
+  let (ready, denied) = wasi_error(b, ty, "permission denied: " + name)
+  let (ready, failed) = wasi_error(ready, ty, "OS entropy unavailable")
   let ok = struct_new(variant_index(b.t, ty, 0))
   if name == "Uuid.v4" {
     let (ready, take) = string_helper(ready, "take")
     let (x, sig) = add_type(ready.x, func_type([], [value_of(b.t, ty)]))
-    let code = flat([imported(x, name), IF, failed, END, i32c(0), i32c(2), call(take), ok, END])
-    let (next, id) = add_helper(x, sig, [], code)
+    let code = flat([
+      imported(x, name), ltee(0), i32c(2), I32_EQ, IF, denied, END,
+      raw_get(0), IF, failed, END, i32c(0), i32c(2), call(take), ok, END,
+    ])
+    let (next, id) = add_helper(x, sig, [(1, Val.I32)], code)
     return named(ready, name, next, id)
   }
   let (ready, invalid) = wasi_error(ready, ty, "expected a random byte count of 0..65536")
@@ -7441,6 +7445,9 @@ fn entropy_helper(b: Body, name: String, ty: ir.Ty) -> (Body, Int) {
   let j = raw_get(2)
   let a = raw_get(3)
   let code = flat([
+    // A zero-byte request checks policy without drawing entropy. Denial
+    // takes precedence even when the original i64 count is out of range.
+    i32c(0), imported(x, name), i32c(2), I32_EQ, IF, denied, END,
     raw_get(0), i64c(65536), I64_GT_U, IF, invalid, END,
     raw_get(0), I32_WRAP, ltee(1), imported(x, name), IF, failed, END,
     len, array_new_default(array), lset(3),

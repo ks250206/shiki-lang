@@ -1,0 +1,9 @@
+async fn main() effects { Async, Random, Console } {
+  match await Random.bytes(4) {
+    Ok(_) => println("unexpected success"),
+    Err(e) => println("fallback: " + e),
+  }
+  println(await Random.bytes(-1))
+  println(await Random.bytes(0))
+  println(await Uuid.v4())
+}

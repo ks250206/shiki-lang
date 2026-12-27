@@ -1975,6 +1975,9 @@ fn entropy_policy_and_identifiers() {
     let args = ["--policy", policy.to_str().unwrap()];
     let example = root.join("../../examples/crypto.shiki");
     let fixture = root.join("tests/wasmgc/entropy.shiki");
+    let denied = invoke(&example, "run", "wasm-gc", &[]);
+    assert!(denied.status.success(), "{denied:?}");
+    assert_eq!(denied.stdout, b"Err(\"permission denied: Random.bytes\")\n");
     fs::write(&policy, r#"{"random":true}"#).unwrap();
     let crypto = invoke(&example, "run", "wasm-gc", &args);
     assert!(crypto.status.success(), "{crypto:?}");
@@ -1992,30 +1995,59 @@ fn entropy_policy_and_identifiers() {
     }
     assert_eq!(ids[2].len(), 21);
     assert_eq!(ids[3].len(), 26);
-    for (path, grant) in [
-        (&example, None),
-        (&example, Some("{}")),
-        (&fixture, Some(r#"{"clock":true,"random":false}"#)),
-    ] {
+}
+
+#[test]
+fn denied_entropy_is_a_guest_result_before_length_validation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = root.join("tests/wasmgc/entropy_denied.shiki");
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.json");
+    let args = ["--policy", policy.to_str().unwrap()];
+    for grant in [None, Some(r#"{"random":false}"#), Some("{}")] {
         if let Some(grant) = grant {
             fs::write(&policy, grant).unwrap();
         }
         let denied = invoke(
-            path,
+            &fixture,
             "run",
             "wasm-gc",
             if grant.is_some() { &args } else { &[] },
         );
-        let message = String::from_utf8_lossy(&denied.stderr);
-        assert!(
-            !denied.status.success() && denied.stdout.is_empty(),
-            "{denied:?}"
-        );
-        assert!(
-            message.contains("SHK-B002") && message.contains("shiki:entropy"),
-            "{message}"
+        assert!(denied.status.success(), "{denied:?}");
+        assert_eq!(
+            denied.stdout,
+            concat!(
+                "fallback: permission denied: Random.bytes\n",
+                "Err(\"permission denied: Random.bytes\")\n",
+                "Err(\"permission denied: Random.bytes\")\n",
+                "Err(\"permission denied: Uuid.v4\")\n",
+            )
+            .as_bytes()
         );
     }
+}
+
+#[test]
+fn unhandled_entropy_denial_preserves_prior_output() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = root.join("../../tests/wasm-matrix/capability/random.shiki");
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.json");
+    fs::write(&policy, "{}").unwrap();
+    let denied = invoke(
+        &fixture,
+        "run",
+        "wasm-gc",
+        &["--policy", policy.to_str().unwrap()],
+    );
+    assert!(!denied.status.success(), "{denied:?}");
+    assert_eq!(denied.stdout, b"before\n");
+    let message = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        message.contains("SHK-R011") && message.contains("permission denied: Random.bytes"),
+        "{message}"
+    );
 }
 
 #[test]
