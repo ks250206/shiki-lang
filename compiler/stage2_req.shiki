@@ -1849,6 +1849,20 @@ fn forwards_static(env: TypeEnv, idx: Int, md: resolve.Module, statics: Set[Stri
   false
 }
 
+// Backend preflight only. The interpreter already owns the intrinsic, so
+// this must never set the package-wide no-handoff reason (ADR 0457).
+pub fn typed_cli(sources: Array[(String,String)]) -> Bool {
+  for (key,source) in sources {
+    if key.starts_with("std.") || !source.contains("parse") { continue }
+    if !source.contains("Cli") && !source.contains("cli") && !source.contains("import") { continue }
+    let lexed = lexer.lex(source)
+    for t in lexed.tokens {
+      if t.kind == lexer.Kind.Ident && lexer.text(lexed.source,t) == "parse" { return true }
+    }
+  }
+  false
+}
+
 // Authoritative Stage B check over the full expanded package (including
 // imports, dependencies, macro expansions and generated declarations).
 pub fn package_reason(sources: Array[(String, String)], modules: Array[resolve.Module]) -> String {

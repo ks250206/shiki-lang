@@ -1,0 +1,429 @@
+// Private std.cli implementation. Stage 2 instantiates this fragment in
+// the caller's module alongside the concrete record projectors (ADR 0457).
+struct ShikiCliSchema { w: Array[Int], t: Array[String] }
+struct ShikiCliSlot {
+  raw: Array[String], ints: Array[Int], floats: Array[F64], bools: Array[Bool],
+}
+struct ShikiCliState {
+  slots: Array[ShikiCliSlot], selected: Array[Int], active: Array[Int],
+  display: String, error: String,
+}
+
+fn shikiCliField(s: ShikiCliSchema, i: Int) -> Int { 5 + 9 * s.w[1] + 11 * i }
+fn shikiCliEdge(s: ShikiCliSchema, i: Int) -> Int { shikiCliField(s, s.w[2]) + 2 * i }
+fn shikiCliChoices(s: ShikiCliSchema, f: Int) -> Array[String] {
+  let first = s.w[f + 10]
+  let mut names: Array[String] = []
+  if first < 0 { return names }
+  let mut last = s.w[4]
+  let mut p = f + 11
+  while p < shikiCliEdge(s, 0) {
+    if s.w[p + 10] >= 0 { last = s.w[p + 10]
+      break
+    }
+    p += 11
+  }
+  for i in first..<last { names = names.push(s.t[s.w[shikiCliEdge(s, s.w[3] + i)]]) }
+  names
+}
+fn shikiCliRequired(s: ShikiCliSchema, f: Int) -> Bool {
+  s.w[f+5] == 0 && s.w[f+6] <= 1 && s.w[f+7] < 0 && s.w[f+8] < 0
+}
+fn shikiCliLabel(s: ShikiCliSchema, f: Int) -> String {
+  if s.w[f+3] >= 0 { "--" + s.t[s.w[f+3]] }
+  else if s.w[f+2] >= 0 { "-" + s.t[s.w[f+2]] }
+  else { s.t[s.w[f+1]].to_upper() }
+}
+fn shikiCliMeta(s: ShikiCliSchema, f: Int) -> String {
+  let name = s.t[s.w[f+1]].to_upper()
+  if s.w[f+6] != 0 || shikiCliRequired(s, f) { "<" + name + ">" }
+  else { "[" + name + "]" + if s.w[f+5] == 2 { "..." } else { "" } }
+}
+fn shikiCliUsage(s: ShikiCliSchema, c: Int, path: String, full: Bool, extra: String) -> String {
+  let mut named = extra
+  let mut pos = ""
+  let mut options = c == 5
+  for i in s.w[c+3]..<(s.w[c+3] + s.w[c+4]) {
+    let f = shikiCliField(s, i)
+    if s.w[f+6] == 0 {
+      if full || shikiCliRequired(s, f) { pos += " " + shikiCliMeta(s, f) }
+    } else if shikiCliRequired(s, f) {
+      named += " " + shikiCliLabel(s, f) + " " + shikiCliMeta(s, f)
+    } else { options = true }
+  }
+  if s.w[c+6] > 0 { pos += if s.w[c+8] == 1 { " [COMMAND]" } else { " <COMMAND>" } }
+  "Usage: " + path + (if full && options { " [OPTIONS]" } else { "" }) + named + pos
+}
+fn shikiCliHelp(s: ShikiCliSchema, c: Int, path: String) -> String {
+  let about = s.t[s.w[c+2]]
+  let mut out = (if about == "" { "" } else { about + "\n\n" }) + shikiCliUsage(s,c,path,true,"")
+  if s.w[c+6] > 0 {
+    out += "\n\nCommands:"
+    for i in s.w[c+5]..<(s.w[c+5]+s.w[c+6]) {
+      let child = 5 + 9 * s.w[shikiCliEdge(s,i)+1]
+      out += "\n  " + s.t[s.w[child]] + "  " + s.t[s.w[child+2]]
+    }
+  }
+  let mut pos = ""
+  let mut flags = ""
+  for i in s.w[c+3]..<(s.w[c+3]+s.w[c+4]) {
+    let f = shikiCliField(s,i)
+    let mut desc = "  " + s.t[s.w[f+9]]
+    if s.w[f+8] >= 0 { desc += " [env: " + s.t[s.w[f+8]] + "]" }
+    if s.w[f+7] >= 0 { desc += " [default: " + s.t[s.w[f+7]] + "]" }
+    if s.w[f+4] == 4 { desc += " [possible values: " + shikiCliChoices(s,f).join(", ") + "]" }
+    if s.w[f+6] == 0 {
+      pos += "\n  " + shikiCliMeta(s,f) + desc
+    } else {
+      flags += "\n  "
+      if s.w[f+2] >= 0 && s.w[f+3] >= 0 { flags += "-" + s.t[s.w[f+2]] + ", " }
+      flags += shikiCliLabel(s,f)
+      if s.w[f+6] == 1 { flags += " " + shikiCliMeta(s,f) }
+      if s.w[f+6] >= 3 { flags += "..." }
+      flags += desc
+    }
+  }
+  if pos != "" { out += "\n\nArguments:" + pos }
+  out += "\n\nOptions:" + flags
+  if c == 5 { out += "\n  --completions <SHELL>  Generate shell completions [possible values: bash, zsh, fish]" }
+  out += "\n  -h, --help  Print help"
+  if s.w[c+1] >= 0 { out += "\n  -V, --version  Print version" }
+  out + "\n"
+}
+
+// Only schema names that passed the compiler's safe-name check reach shells.
+fn shikiCliCompletion(s: ShikiCliSchema, shell: String) -> String {
+  let name = s.t[s.w[5]]
+  let mut words = ["--help", "--version", "--completions"]
+  for i in 1..<s.w[1] { words = words.push(s.t[s.w[5 + i*9]]) }
+  for i in 0..<s.w[2] {
+    let f = shikiCliField(s,i)
+    if s.w[f+2] >= 0 { words = words.push("-" + s.t[s.w[f+2]]) }
+    if s.w[f+3] >= 0 { words = words.push("--" + s.t[s.w[f+3]]) }
+    words = words.concat(shikiCliChoices(s,f))
+  }
+  let list = words.join(" ")
+  if shell == "bash" {
+    "_" + name + "() {\n  COMPREPLY=( $(compgen -W '" + list + "' -- \"\u{24}{COMP_WORDS[COMP_CWORD]}\") )\n}\ncomplete -F _" + name + " " + name + "\n"
+  } else if shell == "zsh" {
+    "#compdef " + name + "\n_arguments '*:argument:(" + list + ")'\n"
+  } else { "complete -c " + name + " -f -a '" + list + "'\n" }
+}
+
+fn shikiCliError(msg: String, usage: String) -> String {
+  "error: " + msg + "\n\n" + usage + "\n\nFor more information, try '--help'."
+}
+fn shikiCliPending(s: ShikiCliSchema, slots: Array[ShikiCliSlot], id: Int, shell: String) -> String {
+  if id == -2 {
+    if !["bash","zsh","fish"].contains(shell) { return "expected --completions bash, zsh or fish" }
+  }
+  if id < 0 { return "" }
+  let f = shikiCliField(s,id)
+  let raw = slots[id].raw
+  if raw.len() > 1 && s.w[f+5] != 2 && s.w[f+6] != 3 {
+    return "the argument '" + shikiCliLabel(s,f) + "' cannot be used multiple times"
+  }
+  if s.w[f+4] == 4 {
+    let names = shikiCliChoices(s,f)
+    if !names.contains(raw[raw.len()-1]) {
+      return "invalid value for '" + shikiCliLabel(s,f) + "' [possible values: " + names.join(", ") + "]"
+    }
+  }
+  ""
+}
+fn shikiCliNegative(a: String) -> Bool {
+  let mut dot = false
+  let mut exp = false
+  let mut i = 0
+  for ch in a.chars() {
+    if i > 0 {
+      if ch == '.' && i > 1 && !dot && !exp { dot = true }
+      else if (ch == 'e' || ch == 'E') && i > 1 && !exp && i+1 < a.len() { exp = true }
+      else if ch < '0' || ch > '9' { return false }
+    }
+    i += 1
+  }
+  i > 1 && a.starts_with("-")
+}
+fn shikiCliSimilar(a: String, b: String) -> Bool {
+  let mut i = 0
+  let mut j = 0
+  let mut edits = 0
+  let x: Array[Char] = a.chars().collect()
+  let y: Array[Char] = b.chars().collect()
+  while i < x.len() && j < y.len() {
+    if x[i] == y[j] { i += 1
+      j += 1
+    } else {
+      edits += 1
+      if x.len() >= y.len() { i += 1 }
+      if x.len() <= y.len() { j += 1 }
+    }
+  }
+  edits + (x.len()-i) + (y.len()-j) == 1
+}
+
+fn shikiCliScan(s: ShikiCliSchema, argv: Array[String]) -> ShikiCliState {
+  let mut slots: Array[ShikiCliSlot] = []
+  let mut selected: Array[Int] = []
+  for i in 0..<s.w[2] { slots = slots.push(ShikiCliSlot { raw: [], ints: [], floats: [], bools: [] }) }
+  for i in 0..<s.w[1] { selected = selected.push(-1) }
+  let mut active = [0]
+  let mut path = s.t[s.w[5]]
+  let mut c = 5
+  let mut pos = 0
+  let mut sep = false
+  let mut pending = [-1]
+  let mut shell = ""
+  let mut completed = false
+  let mut explicit = false
+  let mut display = ""
+  let mut error = ""
+  let mut i = 0
+  let mut bundle = ""
+  if argv.len() == 2 && argv[0] == "--completions" || argv.len() == 1 && argv[0].starts_with("--completions=") {
+    shell = if argv.len() == 2 { argv[1] } else { argv[0].strip_prefix("--completions=").unwrap() }
+    if ["bash","zsh","fish"].contains(shell) { display = shikiCliCompletion(s,shell) }
+    else { error = "error: expected --completions bash, zsh or fish" }
+  }
+  while (i < argv.len() || bundle != "") && error == "" && display == "" {
+    let arg = if bundle != "" { "-" + bundle } else { argv[i] }
+    if bundle == "" { i += 1 }
+    bundle = ""
+    if !sep && arg == "--" { sep = true
+      continue
+    }
+    let depth = active.len()-1
+    let usage = shikiCliUsage(s,c,path,true,"")
+    let mut positional = -1
+    let mut j = pos
+    while j < s.w[c+4] {
+      let k = s.w[c+3]+j
+      if s.w[shikiCliField(s,k)+6] == 0 { positional = k
+        break
+      }
+      j += 1
+    }
+    let number = positional >= 0 && [1,2].contains(s.w[shikiCliField(s,positional)+4]) && shikiCliNegative(arg)
+    let named = !sep && arg.starts_with("-") && arg != "-" && !number
+    if !named && !sep && (positional < 0 || slots[positional].raw.is_empty()) {
+      let mut child = -1
+      for e in s.w[c+5]..<(s.w[c+5]+s.w[c+6]) {
+        let edge = shikiCliEdge(s,e)
+        let id = s.w[edge+1]
+        if s.t[s.w[5+9*id]] == arg { child = id }
+      }
+      if child >= 0 {
+        // Keep the parent's pending value suspended until normal child return.
+        selected[active[depth]] = child
+        active = active.push(child)
+        pending = pending.push(-1)
+        path += " " + arg
+        c = 5 + 9 * child
+        pos = 0
+        continue
+      }
+    }
+    let previous = shikiCliPending(s,slots,pending[depth],shell)
+    pending[depth] = -1
+    if previous != "" { error = shikiCliError(previous,usage)
+      break
+    }
+    let mut id = positional
+    let mut value = arg
+    let mut attached = false
+    if named {
+      let long = arg.starts_with("--")
+      let mut key = if long { arg } else { arg.substring(0,2).unwrap() }
+      let mut rest = if long { "" } else { arg.substring(2,arg.len()).unwrap() }
+      if long {
+        if let Some(eq) = arg.find("=") {
+          key = arg.substring(0,eq).unwrap()
+          rest = arg.substring(eq,arg.len()).unwrap()
+        }
+      }
+      if ["--help","-h"].contains(key) || s.w[c+1] >= 0 && ["--version","-V"].contains(key) {
+        if long && rest != "" { error = shikiCliError("unexpected value for " + key,usage) }
+        else if key == "--help" || key == "-h" { display = shikiCliHelp(s,c,path) }
+        else { display = path.replace(" ","-") + " " + s.t[s.w[c+1]] + "\n" }
+        break
+      }
+      id = -1
+      let mut tip = ""
+      let mut extra = ""
+      for k in s.w[c+3]..<(s.w[c+3]+s.w[c+4]) {
+        let f = shikiCliField(s,k)
+        if long && s.w[f+3] >= 0 {
+          let candidate = "--" + s.t[s.w[f+3]]
+          if candidate == key { id = k }
+          else if shikiCliSimilar(key,candidate) {
+            tip = "\n\n  tip: a similar argument exists: '" + candidate + "'"
+            extra = " " + candidate + if s.w[f+6] == 1 { " " + shikiCliMeta(s,f) } else { "" }
+          }
+        }
+        if !long && s.w[f+2] >= 0 && "-" + s.t[s.w[f+2]] == key { id = k }
+      }
+      if key == "--completions" && c == 5 { id = -2 }
+      if id == -1 {
+        error = shikiCliError("unexpected argument '" + key + "' found" + tip,shikiCliUsage(s,c,path,false,extra))
+        break
+      }
+      if id == -2 || s.w[shikiCliField(s,id)+6] == 1 {
+        if rest != "" { value = rest.strip_prefix("=").unwrap_or(rest)
+          attached = true
+        } else {
+          let numeric = id >= 0 && [1,2].contains(s.w[shikiCliField(s,id)+4])
+          if i >= argv.len() || argv[i].starts_with("-") && argv[i] != "-" && !(numeric && shikiCliNegative(argv[i])) {
+            error = shikiCliError("a value is required for '" + key + "'",usage)
+            break
+          }
+          value = argv[i]
+          i += 1
+        }
+      } else {
+        if long && rest != "" || rest.starts_with("=") { error = shikiCliError("unexpected value for " + key,usage)
+          break
+        }
+        bundle = rest
+        value = "true"
+        attached = true
+      }
+    } else if id < 0 {
+      let mut names: Array[String] = []
+      for e in s.w[c+5]..<(s.w[c+5]+s.w[c+6]) { names = names.push(s.t[s.w[5+9*s.w[shikiCliEdge(s,e)+1]]]) }
+      error = shikiCliError("unexpected argument '" + arg + "' found" + (if names.is_empty() { "" } else { "\n  commands: " + names.join(", ") }),usage)
+      break
+    } else {
+      pos = if s.w[shikiCliField(s,id)+5] == 2 { j } else { j+1 }
+    }
+    if id == -2 {
+      if completed { error = shikiCliError("duplicate --completions",usage) }
+      completed = true
+      shell = value
+    } else {
+      if c == 5 { explicit = true }
+      let old = slots[id]
+      if s.w[shikiCliField(s,id)+6] < 3 || old.raw.len() < 255 {
+        slots[id] = ShikiCliSlot { raw: old.raw.push(value), ..old }
+      }
+    }
+    if attached {
+      let problem = shikiCliPending(s,slots,id,shell)
+      if problem != "" { error = shikiCliError(problem,usage) }
+    } else { pending[depth] = id }
+  }
+  let mut depth = active.len()
+  while depth > 0 && display == "" && error == "" {
+    depth -= 1
+    let cmd = active[depth]
+    c = 5 + 9*cmd
+    let usage = shikiCliUsage(s,c,path,true,"")
+    let problem = shikiCliPending(s,slots,pending[depth],shell)
+    if problem != "" { error = shikiCliError(problem,usage) }
+    else if cmd == 0 && completed && explicit { error = shikiCliError("--completions cannot be used with other arguments",usage) }
+    else if s.w[c+6] > 0 && selected[cmd] < 0 && s.w[c+8] == 0 {
+      let mut names: Array[String] = []
+      for e in s.w[c+5]..<(s.w[c+5]+s.w[c+6]) { names = names.push(s.t[s.w[5+9*s.w[shikiCliEdge(s,e)+1]]]) }
+      error = shikiCliError("requires a subcommand: " + names.join(", "),usage)
+    } else {
+      let mut missing = ""
+      for k in s.w[c+3]..<(s.w[c+3]+s.w[c+4]) {
+        let f = shikiCliField(s,k)
+        if shikiCliRequired(s,f) && slots[k].raw.is_empty() {
+          missing += "\n  " + (if s.w[f+6] == 0 { "" } else { shikiCliLabel(s,f) + " " }) + shikiCliMeta(s,f)
+        }
+      }
+      if missing != "" { error = shikiCliError("the following required arguments were not provided:" + missing,shikiCliUsage(s,c,path,false,"")) }
+    }
+    if depth > 0 { path = path.substring(0,path.len()-s.t[s.w[c]].len()-1).unwrap() }
+  }
+  ShikiCliState { slots, selected, active, display, error }
+}
+
+fn shikiCliConvert(s: ShikiCliSchema, f: Int, input: ShikiCliSlot, fallback: Option[String]) -> Result[ShikiCliSlot,String] {
+  let mut slot = input
+  let mut values = input.raw
+  if s.w[f+6] == 3 { return Ok(ShikiCliSlot { ints: [values.len()], ..input }) }
+  if values.is_empty() {
+    if let Some(v) = fallback { values = [v] }
+    else if s.w[f+7] >= 0 { values = [s.t[s.w[f+7]]] }
+    else if s.w[f+5] == 0 {
+      if s.w[f+6] == 2 { values = ["false"] }
+      else { return Err("missing required argument '" + shikiCliLabel(s,f) + "'") }
+    }
+  }
+  let prefix = "invalid value for '" + shikiCliLabel(s,f) + "': "
+  for v in values {
+    let kind = s.w[f+4]
+    if kind == 1 {
+      let n = v.to_int().ok_or(prefix + "expected Int")?
+      slot.ints = slot.ints.push(n)
+    } else if kind == 2 {
+      let x = v.to_f64().ok_or(prefix + "expected finite F64")?
+      if !x.is_finite() { return Err(prefix + "expected finite F64") }
+      slot.floats = slot.floats.push(x)
+    } else if kind == 3 {
+      if v != "true" && v != "false" { return Err(prefix + "expected true or false") }
+      slot.bools = slot.bools.push(v == "true")
+    } else if kind == 4 {
+      let names = shikiCliChoices(s,f)
+      if !names.contains(v) { return Err(prefix + "expected one of " + names.join(", ")) }
+      for j in 0..<names.len() {
+        if names[j] == v { slot.ints = slot.ints.push(j) }
+      }
+    }
+  }
+  Ok(ShikiCliSlot { raw: values, ..slot })
+}
+
+fn shikiCliEscape(text: String) -> String {
+  let mut out = ""
+  for ch in text.chars() {
+    if ch == '"' { out += "\\\"" }
+    else if ch == '\\' { out += "\\\\" }
+    else if ch == '\n' { out += "\\n" }
+    else if ch == '\r' { out += "\\r" }
+    else if ch == '\t' { out += "\\t" }
+    else if ch.to_int() < 32 { out += "?" }
+    else { out += ch.to_string() }
+  }
+  out
+}
+
+// The compiler specializes only the Environment effect and lookup below.
+// The driver never observes an environment value for an explicit argument.
+async fn shikiCliRun(s: ShikiCliSchema, location: String) -> Result[ShikiCliState,String] effects { Async, Console, Environment } {
+  let mut state = shikiCliScan(s, (await Cli.args())?)
+  if state.display != "" {
+    print(state.display)
+    await Cli.exit(0)
+  }
+  let usage = shikiCliUsage(s,5,s.t[s.w[5]],true,"")
+  for cmd in state.active {
+    let c = 5 + 9*cmd
+    for i in s.w[c+3]..<(s.w[c+3]+s.w[c+4]) {
+      if state.error != "" { break }
+      let f = shikiCliField(s,i)
+      let mut fallback: Option[String] = None
+      if s.w[f+8] >= 0 && state.slots[i].raw.is_empty() {
+        match await Env.get(s.t[s.w[f+8]]) {
+          Ok(v) => { fallback = v },
+          Err(e) => { state.error = shikiCliError(e,usage)
+            break
+          },
+        }
+      }
+      match shikiCliConvert(s,f,state.slots[i],fallback) {
+        Ok(slot) => { state.slots[i] = slot },
+        Err(e) => { state.error = shikiCliError(e,usage) },
+      }
+    }
+  }
+  if state.error != "" {
+    let json = (await Cli.is_terminal("shiki:cli:diagnostic-json"))?
+    let msg = if json { location + "\"message\":\"" + shikiCliEscape(state.error + "\n") + "\"}" } else { state.error }
+    (await Cli.stderr(msg))?
+    await Cli.exit(2)
+  }
+  Ok(state)
+}

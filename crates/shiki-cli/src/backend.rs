@@ -195,17 +195,17 @@ pub fn abi(args: &[&str]) -> Fallible<()> {
 // terminal trap diagnostic. Forward ordinary lines as they arrive. Keep
 // the last possible diagnostic and its continuation lines (a returned Err
 // may contain embedded newlines). Successful exits lose no guest output.
-fn run_child(command: &mut Command, target: &str) -> Fallible<()> {
-    run_program(command, target, false).map(|_| ())
-}
-
 // With `own_status`, a failing exit without a trap diagnostic is the
 // program's own status, as `Cli.exit` sets it (ADR 0209).
 fn run_program(command: &mut Command, target: &str, own_status: bool) -> Fallible<u8> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if own_status {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped())
         .spawn()

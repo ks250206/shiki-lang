@@ -1575,6 +1575,7 @@ fn terminal(fd: Int) -> Bool effects { Async } {
 }
 
 pub fn cli_is_terminal(name: String) -> Result[Bool, String] effects { Async } {
+  if name == "shiki:cli:diagnostic-json" { return Ok(load32(28) != 0) }
   if name == "stdout" { Ok(terminal(1)) } else if name == "stderr" { Ok(terminal(2)) } else { Err("expected stdout or stderr") }
 }
 

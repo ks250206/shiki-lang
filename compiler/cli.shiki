@@ -16,6 +16,7 @@ import incremental
 import infer
 import ir
 import check
+import cli_schema
 import async_legacy
 import core_json
 import core_bin
@@ -1548,7 +1549,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if !library && !wasi && !["native", "jit", "interpreter", "js", "wasm-gc", "gpu"].contains(backend) || (backend != "native" && (bootstrap || emit != "exe" || save != "")) || timeout < 0 || timeout > 4294967295 {
     return Err("error: invalid target, timeout or output options")
   }
-  if !default_interpreter && !wasi && !["native", "js"].contains(backend) && !argv.is_empty() {
+  if !default_interpreter && !wasi && !["native", "js", "wasm-gc"].contains(backend) && !argv.is_empty() {
     return Err("error: target does not accept arguments")
   }
   if has_policy {
@@ -1596,6 +1597,28 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     let synthetic = root + "(directory)"
     await gather(synthetic, Map.new().insert(synthetic, source), graph.roots, None, "", false, false, true, report)?
   } else { await gather(entry, Map.new(), graph.roots, contract, if action == "check" || bootstrap { "" } else { shelf }, (wasi || gc) && action != "check" && !bootstrap, action == "run" || backend == "gpu", !library, report)? }
+  // Typed CLI calls are a backend requirement only. Keep the original source
+  // for the interpreter (including host preflight for --policy).
+  let cli_target = if webgpu { "webgpu" } else if action == "check" { for_host_meta.split(":").last().unwrap_or("") } else { backend }
+  let typed = if !bootstrap && !default_interpreter && cli_target != "interpreter" && stage2_req.typed_cli(pkg.sources) {
+    match cli_schema.expand(pkg.sources,pkg.files,await Fs.read_text("\0version")?,await Fs.read_text("\0cli-parser")?,entry,cli_target,pipeline == "legacy" || for_host.contains("--pipeline legacy")) {
+      Ok(x) => x,
+      Err(d) => return Err(await refused(d,pkg,entry,json)),
+    }
+  } else { None }
+  if gc && !argv.is_empty() { return Err("error: target does not accept arguments") }
+  let pkg = if let Some(expanded) = typed {
+    if cli_target == "js" {
+      if pipeline == "core" || pkg.stage2_reason != "" { return Err("SHK-B001 typed CLI requires the async JS emitter with --pipeline auto") }
+      if let Err(d) = check.check_package(expanded.files) {
+        return Err(await refused(origins.problem(origins.from_adapted(expanded.origins),d),pkg,entry,json))
+      }
+      let _ = await prepare_host(pkg.sources,expanded)?
+      if action == "check" || (await Fs.read_text("\0host-backend")).is_ok() { return Ok(()) }
+      return Err("SHK-B001 typed CLI requires the Node.js command driver")
+    }
+    Package { sources: expanded.files, parsed: Map.new(), stage2_reason: "typed CLI", ..pkg }
+  } else { pkg }
   // A bundled module can contain dynamic declarations (e.g. std.octets).
   // Confirm them against the entire graph once, including user shadowing.
   let native_run = action == "run" && backend == "native"
@@ -1743,13 +1766,14 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   let mut translated = false
   let mut bound = pkg.sources
   // The way from the text that `checked` counts in to the files as written.
-  let mut rewritten = origins.none()
+  let cli_origins = match typed { Some(adapted) => origins.from_adapted(adapted.origins), None => origins.none() }
+  let mut rewritten = cli_origins
   let checked: Option[infer.Checked] = if !bootstrap && (cached == "" || replay) {
     match await incremental.prepare_reported(pkg.sources, pkg.parsed, scope, report) {
       Ok((checked, normalized)) => {
         if !device && !native { translated = await prepare_host(pkg.sources, check.hosted(normalized, checked))? }
         bound = normalized.files
-        rewritten = origins.from_adapted(normalized.origins)
+        rewritten = origins.then(cli_origins, origins.from_adapted(normalized.origins))
         if backend == "jit" && action == "run" {
           if let Some(main) = async_legacy.async_main(checked) {
             match async_legacy.specialize(checked, main, fault) {
@@ -1765,6 +1789,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if report && key != "" && cached == "" {
           await incremental.store_skipped("graph", "check_failed", 1)
         }
+        let d = origins.problem(cli_origins,d)
         let (d, pkg) = if copied { authored(d, pkg) } else { (d, pkg) }
         if native && (d.code == "SHK-B001" || (await prepare_handoff(d, pkg))) {
           return await rejected(d, pkg, pipeline, out, emit, json)
@@ -1841,7 +1866,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // The package without generated codecs, which another front end compiles.
   let original_pkg = pkg
   // The way from the text of `pkg.sources`, which later passes check again.
-  let mut before = origins.none()
+  let mut before = cli_origins
   let mut codec_entries: Map[String, String] = Map.new()
   let direct_codecs = !bootstrap && (backend == "native" || backend == "interpreter")
   let chosen = if direct_codecs { features.native() } else if wasi || gc { features.wasm() } else { features.none() }
@@ -1951,6 +1976,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         },
       }
       data = wasm_code.hex(bytes)
+      if typed.is_some() && backend == "wasip2" { map = "cli-exit-0.2.12" }
     }
     if key != "" && cached == "" && !data.contains("\0") {
       let marker = if wasi && translated { "host\0" } else { "" }

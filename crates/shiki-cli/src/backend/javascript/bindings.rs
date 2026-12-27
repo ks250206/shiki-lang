@@ -405,6 +405,7 @@ pub(super) fn export(
     f: &Function,
     id: &str,
     name: &str,
+    typed: bool,
 ) -> Fallible<()> {
     let span = f.name.span;
     if name == "then" {
@@ -485,8 +486,13 @@ pub(super) fn export(
     let asynchronous = f.asynchronous;
     let names: Vec<&str> = f.params.iter().map(|(n, _)| n.text.as_str()).collect();
     let mut parameters = params(&args, &names, true, asynchronous);
-    let host = has_host(f);
-    if host {
+    let host = typed || has_host(f);
+    if typed {
+        if !parameters.is_empty() {
+            parameters.push_str(", ");
+        }
+        parameters.push_str("host: { args: ReadonlyArray<string>, stdout: (text: string) => void, stderr: (text: string) => void, exit: (code: number) => void }");
+    } else if host {
         if !parameters.is_empty() {
             parameters.push_str(", ");
         }
@@ -500,7 +506,10 @@ pub(super) fn export(
     let alias = quote(name);
     module.line(
         span,
-        format!("const {api} = expose({id}, {signature}, {asynchronous}, {host});"),
+        format!(
+            "const {api} = expose({id}, {signature}, {asynchronous}, {host}{});",
+            if typed { ", true" } else { "" }
+        ),
     );
     module.line(span, format!("export {{ {api} as {alias} }};"));
     writeln!(

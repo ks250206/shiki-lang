@@ -435,6 +435,9 @@ pub fn requires_stage2_query(files: &[(String, String)], extra: &[String]) -> Op
 #[cfg(any(shiki_embedded_stage2, test))]
 fn ordinary_standalone(source: &str) -> bool {
     use crate::stage2_detect::StandaloneNeed;
+    if source.contains("parse") && (source.contains("std.cli") || source.contains("Cli.parse")) {
+        return false;
+    }
     match crate::stage2_detect::standalone_need(source) {
         StandaloneNeed::Nothing => true,
         StandaloneNeed::Stage2 => false,
@@ -506,6 +509,16 @@ pub fn prepare_host(
 ) -> shiki_syntax::Fallible<Vec<shiki_syntax::Diagnostic>> {
     use shiki_compiler::compiler_host;
     use shiki_syntax::{Diagnostic, Span};
+    // The command driver already prepared this exact snapshot. Starting a
+    // second preparation would discard its typed CLI projection.
+    if files.iter().any(|(_, text)| {
+        text.contains("parse")
+            && compiler_host::host_origin(text)
+                .0
+                .contains("fn shikiCliScan(")
+    }) {
+        return Ok(Vec::new());
+    }
     let needed = primary() == "stage2"
         && files
             .iter()
@@ -1359,7 +1372,7 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             check.insert(3, "--for-host-meta".into());
             check.insert(4, format!("{cmd}:{eff_target}"));
         }
-    } else if cmd != "check" && (package || cmd == "bench") {
+    } else if cmd != "check" && (package || cmd == "bench" || target == Some("js")) {
         let eff_target = target.unwrap_or(if cmd == "run" { "interpreter" } else { "wasm" });
         check.insert(1, "--for-host-meta".into());
         check.insert(2, format!("{cmd}:{eff_target}"));

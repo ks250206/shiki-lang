@@ -377,7 +377,13 @@ console.log("ok");
 "#,
     ]
     .concat();
-    assert_eq!(node(temp.path(), &source), "ok\n");
+    // The combined runtime and fixture exceed Windows' command-line limit.
+    let script = temp.path().join("rendezvous.mjs");
+    fs::write(&script, source).unwrap();
+    assert_eq!(
+        success(Command::new("node").arg(script).output().unwrap()),
+        "ok\n"
+    );
 }
 
 /// A module built with `shiki build` and run by plain `node` forgets the

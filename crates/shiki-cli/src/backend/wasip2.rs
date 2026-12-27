@@ -6,6 +6,8 @@ use wasmparser::{Parser, Payload};
 use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
 use wit_parser::Resolve;
 
+#[path = "wasip2/exit.rs"]
+mod exit;
 #[path = "wasip2/library.rs"]
 pub mod library;
 
@@ -135,7 +137,7 @@ impl Services {
                 "#,
             );
         } else if run {
-            source = source.replace("(func $exit-status))", "(func $exit-code))");
+            source = exit::numeric(&source);
         }
         source.push_str(include_str!("wasip2/network.wat"));
         // The adapter is shared with commands. Only shiki_incoming references
@@ -382,8 +384,13 @@ pub(super) fn encode(
     network: &Network,
 ) -> io::Result<Vec<u8>> {
     let mut resolve = Resolve::default();
+    let mut wit = include_str!("wasip2/command.wit").to_owned();
+    if run && !services.proxy {
+        resolve.push_str("exit.wit", "package wasi:cli@0.2.12;\ninterface exit { exit-with-code: func(status-code: u8); }").map_err(io::Error::other)?;
+        wit = wit.replace("import exit;", "import wasi:cli/exit@0.2.12;");
+    }
     let package = resolve
-        .push_str("command.wit", include_str!("wasip2/command.wit"))
+        .push_str("command.wit", &wit)
         .map_err(io::Error::other)?;
     let world = resolve
         .select_world(&[package], Some(services.world()))

@@ -154,13 +154,6 @@
    "outcome": "rejected",
    "diagnostic": "SHK-B001 unsupported Core method stop_gradient"
   },
-  "guide/cli-tools.md#8c2c06a68b": {
-   "status": "assigned_issue",
-   "issue": "#591",
-   "reason": "std.cli.parse builds a parser from a derived type",
-   "outcome": "rejected",
-   "diagnostic": "SHK-B001 unknown value 'std.cli.parse'; did you mean 'std.cli.parse_flags'?"
-  },
   "guide/concurrency.md#9fc4ae7765": {
    "status": "assigned_issue",
    "issue": "#590",

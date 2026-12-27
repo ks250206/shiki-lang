@@ -4210,7 +4210,7 @@ fn execute(
                 json,
                 name.as_deref(),
             )
-            .map(|_| ExitCode::SUCCESS)
+            .map(ExitCode::from)
             .map_err(|d| standard_caller(&program, sources, located(d)));
         }
         #[cfg(not(target_family = "wasm"))]

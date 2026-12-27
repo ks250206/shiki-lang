@@ -1080,6 +1080,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Fs.list" if arg(0)?.starts_with("\0locked:") => graph(&arg(0)?[8..], true, false)?,
         "Fs.list" if arg(0)?.starts_with("\0graph-tests:") => graph(&arg(0)?[13..], false, true)?,
         "Fs.list" if arg(0)?.starts_with("\0locked-tests:") => graph(&arg(0)?[14..], true, true)?,
+        "Fs.read_text" if arg(0)? == "\0cli-parser" => {
+            vec![include_str!("../../shiki-syntax/std/cli/parse.shiki.in").into()]
+        }
         "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
@@ -2437,7 +2440,8 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                     route::note("provider_linked", by, serde_json::json!({}));
                 }
                 if *target == "wasip2" {
-                    let component = wasip2::encode(&linked, run, &services, &network)?;
+                    let numeric_exit = run || *map == "cli-exit-0.2.12";
+                    let component = wasip2::encode(&linked, numeric_exit, &services, &network)?;
                     route::note(
                         "adapter_attached",
                         by,

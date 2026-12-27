@@ -193,7 +193,7 @@ fn enum_head(g: resolve.Globals, md: resolve.Module, q: String) -> Option[String
   module_qual(g, md, e.home, e.source.name.text)
 }
 
-fn spelling(g: resolve.Globals, md: resolve.Module, t: Ty) -> Option[String] {
+pub fn spelling(g: resolve.Globals, md: resolve.Module, t: Ty) -> Option[String] {
   if units.dim(t) != "" {
     return quantity_ctor(g, md, t, units.canonical_name(units.dim(t)))
   }

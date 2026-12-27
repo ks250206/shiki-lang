@@ -212,7 +212,7 @@ pub(super) fn emit(
                     && g.lifted.is_none()
             })
             .ok_or_else(|| unsupported.clone())?;
-        if let Err(d) = bindings::export(&mut m, checked, f, &format!("$f{id}"), name) {
+        if let Err(d) = bindings::export(&mut m, checked, f, &format!("$f{id}"), name, false) {
             if d.code == "SHK-B001" {
                 return Err(unsupported);
             }

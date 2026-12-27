@@ -5266,6 +5266,14 @@ fn task(st: St, v: Int) -> Out {
     },
     Some(ExprKind.Call(n)) => {
       let (written, args) = split_type_arguments(st, e.children)
+      if resolve.cli_parse(st.g, st.m, n.text) {
+        let st = require_label(st, "Console", n.span)?
+        arity(st, n, 0, args.len())?
+        if written.len() > 1 { return Err(type_argument_count(st, n.span, n.text, 1, written.len())) }
+        let (st, data) = if written.is_empty() { fresh(st) } else { (st, written_lowered(st, n.text, written)?[0]) }
+        let result = Ty.TyResult(data, Ty.TyString)
+        return Ok((note(st, loc(st, e.span), result), result))
+      }
       if n.text == "Task.timeout" {
         arity(st, n, 2, args.len())?
         let (st, _) = expect(st, args[0], Ty.TyInt)?

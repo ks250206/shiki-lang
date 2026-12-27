@@ -5,7 +5,7 @@ mod core_js;
 mod lower;
 mod tzdata;
 
-use super::{err, io, run_child};
+use super::{err, io, run_program};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use shiki_interpreter::Checked;
@@ -216,7 +216,7 @@ worker.on("error", e => { writeFileSync(2, String(e?.stack ?? e) + "\n"); proces
 worker.on("exit", code => { process.exitCode ||= code; });
 "#;
 
-fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
+fn run(module: &Module, policy: Option<&str>, args: &[String], json: bool) -> Fallible<u8> {
     let main = module
         .main
         .as_deref()
@@ -242,7 +242,7 @@ fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
 import {{ writeFileSync }} from "node:fs";
 writeOutput = text => writeFileSync(1, text);
 writeError = text => writeFileSync(2, text);
-try {{ {validate}{main} }} catch (e) {{ if(e?.frames) writeFileSync(new URL("./frames.json",import.meta.url),JSON.stringify(e.frames)); writeError((overflow(e)?.message ?? String(e)) + "\n"); process.exitCode = 1; }}
+try {{ {validate}{main} }} catch (e) {{ if (!cliExited(e)) {{ if(e?.frames) writeFileSync(new URL("./frames.json",import.meta.url),JSON.stringify(e.frames)); writeError((overflow(e)?.message ?? String(e)) + "\n"); process.exitCode = 1; }} }}
 "#,
         module.code
     );
@@ -250,11 +250,14 @@ try {{ {validate}{main} }} catch (e) {{ if(e?.frames) writeFileSync(new URL("./f
     let runner = dir.path().join("run.mjs");
     fs::write(&runner, RUNNER).map_err(io)?;
     let mut node = Command::new("node");
+    if json {
+        node.env("SHIKI_DIAGNOSTIC_FORMAT", "json");
+    }
     node.arg(runner);
     if let Some(path) = policy {
         node.args(["--policy", path]);
     }
-    run_child(node.arg("--").args(args), "js").map_err(|mut diagnostic| {
+    run_program(node.arg("--").args(args), "js", true).map_err(|mut diagnostic| {
         // Keep the trap channel independent of user-written stderr.
         if let Ok(bytes) = fs::read(dir.path().join("frames.json"))
             && let Ok(frames) = serde_json::from_slice::<Vec<(String, [usize; 3])>>(&bytes)
@@ -332,7 +335,7 @@ pub fn compile(
     mode: Mode<'_>,
     json: bool,
     package_name_hint: Option<&str>,
-) -> Fallible<()> {
+) -> Fallible<u8> {
     let command = if matches!(mode, Mode::Run(..)) {
         "run"
     } else {
@@ -370,7 +373,7 @@ pub fn compile(
                 .replacen(&head, &format!("/**\n{body} */\n{head}"), 1);
     }
     if let Mode::Run(policy, args) = mode {
-        return run(&module, policy, args);
+        return run(&module, policy, args, json);
     }
     if module.exports.is_empty() {
         return Err(unsupported(
@@ -459,7 +462,7 @@ pub fn compile(
     } else {
         println!("{}", path.display());
     }
-    Ok(())
+    Ok(0)
 }
 
 pub(super) fn benchmark(program: &Program, checked: &Checked) -> Fallible<String> {

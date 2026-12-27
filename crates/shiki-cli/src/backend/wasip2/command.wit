@@ -53,8 +53,6 @@ world proxy {
 interface run { run: func() -> result; }
 interface exit {
     exit: func(status: result);
-    // Only used for temporary commands with Wasmtime's cli-exit-with-code.
-    exit-with-code: func(status-code: u8);
 }
 interface environment {
     get-environment: func() -> list<tuple<string, string>>;

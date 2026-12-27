@@ -2,6 +2,7 @@
 // Only user objects that perform a sequential host operation import this
 // helper. The bootstrap bridge and JIT do not share its state or symbols.
 static int host_argc;
+static int host_cli_json;
 static char **host_argv;
 
 #ifdef SHIKI_WIT
@@ -144,7 +145,9 @@ static int host_start(int argc, char **argv) {
     }
 #endif
     int i = 1;
-    if (i < argc && !strcmp(argv[i], "--format=json")) ++i;
+    const char *diagnostics = getenv("SHIKI_DIAGNOSTIC_FORMAT");
+    host_cli_json = diagnostics && !strcmp(diagnostics, "json");
+    if (i < argc && !strcmp(argv[i], "--format=json")) { host_cli_json = 1; ++i; }
     if (i < argc && !strcmp(argv[i], "--policy")) {
         if (++i == argc || !policy_argument(argv, i++)) {
             host_finish();
@@ -277,6 +280,10 @@ static int console_terminal(int fd) {
 }
 
 static const char *op_is_terminal(HostCall *c) {
+    if (same_name(c->a[0], "shiki:cli:diagnostic-json")) {
+        c->out = (Slot){.kind = BOOLEAN, .word = host_cli_json};
+        return NULL;
+    }
     int fd = same_name(c->a[0], "stdout") ? 1 : same_name(c->a[0], "stderr") ? 2 : 0;
     if (!fd) return "expected stdout or stderr";
     c->out = (Slot){.kind = BOOLEAN, .word = console_terminal(fd)};

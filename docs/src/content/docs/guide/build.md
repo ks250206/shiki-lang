@@ -252,7 +252,9 @@ Ok(())
 ハンドル（`FileReader`・`FileWriter`・`FileLines` など）の複製は 1 つの読み書き位置を共有し、どれか 1 つを閉じるとすべて閉じます。閉じ忘れたハンドルと一時ファイルは、`Err`、トラップ、`Cli.exit` のどれで終わっても解放されます。ハンドル同士は比較できません。
 
 - Windows の Native Core では、`Env.get`、`Env.list`、`Random.bytes`、`Uuid.v4`、`Sys.*` に加え、`fs.write_at`、一時ファイル・ディレクトリ、ストリーム圧縮・アーカイブのファイル出力を含む `Fs` 操作を利用できます。権限は `--policy` で指定します。読み取り専用のルートにはローカルの NTFS または ReFS、作成・変更・一時領域にはローカルの NTFS が必要です。`Process.*` と `Signal.*` は引き続き Core ビルドとオブジェクト出力で `SHK-B001` になります。
-- `Cli.stdin`、`Cli.read_frame`、`cli.parse`、文字コードを指定する `Fs.lines`、`std.sys.with_temp_dir`、テスト用のハンドラは未対応です。`--pipeline core` では `SHK-B001` になります。
+- Native、WASI Preview 1 / 2 のコマンド、Node.js では `std.cli.parse` が静的スキーマを生成します。ヘルプとバージョンの表示は終了コード 0、引数エラーは標準エラー出力と終了コード 2 です。型付き CLI の Preview 2 コマンドには `wasi:cli/exit@0.2.12` が必要です。Wasm-GC と HTTP プロキシでは `SHK-B001` になります。
+- `shiki run --target js` と `node tool.mjs -- ARGS` は標準入力とプログラムの終了コードを引き継ぎます。モジュールをインポートしただけではコマンドは実行されません。型付きコマンドを組み込むときは `args`、`stdout`、`stderr`、`exit` を明示します。
+- `Cli.stdin`、`Cli.read_frame`、文字コードを指定する `Fs.lines`、`std.sys.with_temp_dir`、テスト用のハンドラは未対応です。`--pipeline core` では `SHK-B001` になります。
 - ネイティブのファイル操作はシンボリックリンクをたどりません。`cpu_count` は cgroup の割り当てではなく、使用できる CPU の数を返します。Windows では全プロセッサグループのアクティブな論理プロセッサを数えます。
 - `std.parquet`・`std.netcdf`・`std.tiff`・`std.zarr`・`std.random` の計算は計算系プロバイダーを使います。`std.hdf5` の `inspect` と `decode` も同じです。`std.columnar` と `std.hdf5` の `Bridge` は従来どおり Python スクリプトを子プロセスで呼び出します。
 

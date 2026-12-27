@@ -2611,7 +2611,7 @@ fn option_error(p: Input, at: Int, level: String) -> Option[Diagnostic] {
     }
     return None
   }
-  if !["bits", "bitfield", "serde", "json"].contains(kind) {
+  if !["bits", "bitfield", "serde", "json", "arg", "command"].contains(kind) {
     return None
   }
   if p.w[i] != "(" {
@@ -2619,6 +2619,26 @@ fn option_error(p: Input, at: Int, level: String) -> Option[Diagnostic] {
   }
   let end = p.close[i]
   i += 1
+  if kind == "arg" || kind == "command" {
+    let mut seen: Array[String] = []
+    i = nl(p, i)
+    while i < end {
+      let key = p.w[i]
+      if seen.contains(key) { return Some(error(p.ts[i], "duplicate attribute")) }
+      seen = seen.push(key)
+      let value = if kind == "arg" { ["short","long","default","env"] } else { ["name","version"] }
+      if value.contains(key) {
+        if p.w[i+1] != "=" || p.ts[i+2].kind != Kind.String { return Some(error(p.ts[i], "expected a string assignment")) }
+        i += 3
+      } else if kind == "arg" && ["count","positional","subcommand"].contains(key) { i += 1 }
+      else { return Some(error(p.ts[i], "unknown @" + kind + " attribute '" + key + "'")) }
+      i = nl(p,i)
+      if i == end { break }
+      if p.w[i] != "," { return Some(error(p.ts[i], "expected ','")) }
+      i = nl(p,i+1)
+    }
+    return None
+  }
   if kind == "bitfield" {
     if !ident(p, i) {
       return Some(error(p.ts[i], "expected identifier"))
@@ -4148,12 +4168,20 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
     let mut issue = if budget { budget_error(p, start, h) } else { attribute_literal_error(p, h.attrs) }
     let valid = ["test", "bench", "budget", "before_each", "after_each", "describe", "derive", "serde", "command", "no_alloc", "bitfield", "packet"]
     let mut serde_seen = false
+    let mut command_seen = false
     let mut derive_seen = false
     let mut layout_seen = false
     for attr in h.attrs {
       if budget { break }
       let at = index(p, attr.name.span.start)
       if attr.name.text == "derive" { derive_seen = true }
+      if attr.name.text == "command" {
+        if command_seen || kind != "Struct" {
+          issue = Some(error(p.ts[at], if command_seen { "duplicate @command attribute" } else { "@command expects a struct" }))
+          break
+        }
+        command_seen = true
+      }
       if ["bitfield", "packet"].contains(attr.name.text) { layout_seen = true }
       if derive_seen && layout_seen {
         issue = Some(error(p.ts[at - 1], "@derive cannot be combined with @bitfield or @packet"))

@@ -187,6 +187,13 @@ fn generate_mode(
         coop_sync: HashSet::new(),
     };
     lower.coop_sync = compute_coop_sync_js(program, checked, &lower.functions);
+    let command = program.functions.iter().any(|f| {
+        f.name
+            .text
+            .rsplit("::")
+            .next()
+            .is_some_and(|n| n == "shikiCliScan")
+    });
     // Imported modules often provide other APIs requiring unrelated host
     // effects. Only lower imported functions referenced by emitted code.
     // The program's own functions start from its entry and exports.
@@ -200,7 +207,9 @@ fn generate_mode(
         lower.function(f, &id)?;
         let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
         if name == "main" || f.name.public && !name.contains('@') {
-            bindings::export(&mut lower.module, checked, f, &id, name)?;
+            let typed =
+                command && f.asynchronous && f.effects.labels.iter().any(|s| s == "Console");
+            bindings::export(&mut lower.module, checked, f, &id, name, typed)?;
         }
     }
     for (path, span) in std::mem::take(&mut lower.module.binding_ctors) {
@@ -2658,6 +2667,10 @@ impl Lower<'_> {
             | "Env.list"
             | "Random.bytes"
             | "Cli.args"
+            | "Cli.stderr"
+            | "Cli.exit"
+            | "Cli.read_line"
+            | "Cli.is_terminal"
             | "Task.sleep"
             | "Clock.now_millis"
             | "Clock.monotonic_nanos" => {
