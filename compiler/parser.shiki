@@ -2624,18 +2624,26 @@ fn option_error(p: Input, at: Int, level: String) -> Option[Diagnostic] {
     i = nl(p, i)
     while i < end {
       let key = p.w[i]
-      if seen.contains(key) { return Some(error(p.ts[i], "duplicate attribute")) }
+      if seen.contains(key) {
+        return Some(error(p.ts[i], "duplicate attribute"))
+      }
       seen = seen.push(key)
-      let value = if kind == "arg" { ["short","long","default","env"] } else { ["name","version"] }
+      let value = if kind == "arg" { ["short", "long", "default", "env"] } else { ["name", "version"] }
       if value.contains(key) {
-        if p.w[i+1] != "=" || p.ts[i+2].kind != Kind.String { return Some(error(p.ts[i], "expected a string assignment")) }
+        if p.w[i + 1] != "=" || p.ts[i + 2].kind != Kind.String {
+          return Some(error(p.ts[i], "expected a string assignment"))
+        }
         i += 3
-      } else if kind == "arg" && ["count","positional","subcommand"].contains(key) { i += 1 }
-      else { return Some(error(p.ts[i], "unknown @" + kind + " attribute '" + key + "'")) }
-      i = nl(p,i)
+      } else if kind == "arg" && ["count", "positional", "subcommand"].contains(key) { i += 1 }
+      else {
+        return Some(error(p.ts[i], "unknown @" + kind + " attribute '" + key + "'"))
+      }
+      i = nl(p, i)
       if i == end { break }
-      if p.w[i] != "," { return Some(error(p.ts[i], "expected ','")) }
-      i = nl(p,i+1)
+      if p.w[i] != "," {
+        return Some(error(p.ts[i], "expected ','"))
+      }
+      i = nl(p, i + 1)
     }
     return None
   }

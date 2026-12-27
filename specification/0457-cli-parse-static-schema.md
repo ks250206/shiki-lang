@@ -1,8 +1,8 @@
 # ADR 0457 — Static schemas for typed std.cli.parse on Native, WASI and JavaScript
 
-**Proposed · v0.14.0 · [#829](https://github.com/ks250206/shiki-lang/issues/829) · [#818, decision 3](https://github.com/ks250206/shiki-lang/issues/818)**
+**Accepted · v0.14.0 · [#829](https://github.com/ks250206/shiki-lang/issues/829) · [#818, decision 3](https://github.com/ks250206/shiki-lang/issues/818)**
 
-Phase 1 records a design against `4035eef4`. Implementation waits for approval.
+Phase 1 recorded the design against `4035eef4`. Phase 2 implements the accepted decision.
 The [interpreter tests](../crates/shiki-cli/tests/cli_tools.rs) define the reference
 behavior. Native AOT, WASI Preview 1, WASI 0.2 commands and Node must produce
 the same typed values, exit status and choice of output stream. Help layout
@@ -45,6 +45,9 @@ in a Console or Environment requirement.
   the resolved value identity, including the host spelling `Cli.parse`.
   A lookalike module, a user function called `parse`, `String.parse[T]` and
   a `Parse` implementation receive no special treatment.
+  The frozen linker exposes the intrinsic through qualified lookup only.
+  A selective import such as `import std.cli.{parse}` fails with `SHK-N001`. Use
+  `import std.cli as cli` and `cli.parse()` instead.
 * Use zero value arguments and zero or one type argument. Both
   `let a: Args = (await cli.parse())?` and `await cli.parse[Args]()?`
   await a task producing `Result[Args, String]`. Preserve postfix `?`,
@@ -263,7 +266,8 @@ host failure path, outside the syntax-error contract.
 3. Match exact long names, `--key=value` (split once) and `--key value`.
    Accept `-k value`, `-kvalue` and `-k=value`. A bundle `-abc` applies
    zero-arity actions left to right until an option takes the remainder
-   or the next token. `-avv` sets auto and counts twice. Reject attached
+   or the next token. A bundle suffix stays in short-option lookup, even
+   when it starts with a dash or a digit. `-avv` sets auto and counts twice. Reject attached
    values on valueless flags, including `--auto=false`. A following
    `false` is a separate token. Set and SetTrue reject repeats even across
    aliases. Count accumulates and Append preserves order, one value per
@@ -287,7 +291,8 @@ host failure path, outside the syntax-error contract.
    `--unit=bad` resolve immediately. Int, F64 and positional Bool conversion
    still belongs to record construction after matching.
 6. When no token or variadic positional is being consumed, an exact child
-   name takes precedence over starting a positional. Suspend the parent
+   name takes precedence over starting a positional. An intervening option
+   ends a variadic run while preserving its values. Suspend the parent
    **without resolving its pending occurrence**. Scan the child with its
    own state. A child display or error exits immediately. If the child
    returns normally, finish the parent's scan, resolve its pending occurrence
@@ -307,6 +312,13 @@ host failure path, outside the syntax-error contract.
    fail without echoing the contents. Never enumerate process variables.
    For WASI preserve [ADR 0312](0312-direct-wasi-policy-and-conformance.md)
    and [ADR 0358](0358-wasi-host-operations.md) grant encoding.
+   Node limits this guarantee to the decoded value. On Linux, Node's
+   `process.env` replaces malformed UTF-8 with U+FFFD before the worker
+   can inspect it. A String field can therefore receive replacement
+   characters. The host measures the decoded string in UTF-8. The parser
+   checks the requested scalar type. It cannot distinguish a genuine
+   U+FFFD from a decoding error. Reading `/proc/self/environ` would expose unrelated keys and
+   violate the per-key grant contract.
 
 ## Observable command behavior
 
@@ -387,7 +399,9 @@ arbitrary user stderr or an explicit `exit(2)` as parser usage.
 | `file --jobs 3.5` | `error: invalid value for '--jobs': expected Int\n\nUsage: measure [OPTIONS] <INPUT>` |
 
 For other misspellings suggest a close known long name or command when
-available (`conver` suggests `convert`). Unknown enum input lists the
+available (`conver` suggests `convert`). Compiled commands rank long names
+of up to 128 characters by Jaro similarity above 0.7, excluding the leading
+dashes. Both `--outptu` and `--out` suggest `--output`. Unknown enum input lists the
 written choices. Beyond the specified strings compare category, labels,
 choices, path and channel. Never interpolate a fallback value into a
 diagnostic, tip, help page, script, source map or compiler cache.
@@ -601,7 +615,7 @@ inferred from lines of source. Individual issue work uses focused tests
 and static checks. Wave integration verifies the count and Stage 0→3
 fixed point once. Phase 1 adds no compiler code and claims no measurement.
 
-## Acceptance gates after approval
+## Acceptance gates
 
 **A. Frontend.** Pair the existing parser fixtures and `cli_tools.rs`
 sources with Stage 2 check cases. Exercise inferred and explicit types,
@@ -612,8 +626,7 @@ unknown/duplicate keys. Test CRLF, BOM, Unicode, blank lines, inline
 comments, stacked attributes, unannotated fields and a docs-only change
 under warm cache. Check depth 16/17, total 1,024/1,025 including repeated
 children, cycles, every illegal combination above, positional ordering
-and invalid defaults before help. Assert original spans. No compiler work
-may start before ADR approval.
+and invalid defaults before help. Assert original spans.
 
 **B. Runtime differential.** Use the same source bytes, inner argv, stdin
 and grants. Capture stdout, stderr and status separately. Run `I` via
@@ -727,8 +740,10 @@ typed parsing through a helper. Require `SHK-B001` at the authored parse
 call before substitution, no generated helper span and no artifact.
 Keep independent interpreter regression tests intact.
 
-**D. Wave 3 coverage and documentation handoff.** The implementation
-must update these records alongside the verified behavior.
+**D. Wave 3 coverage and documentation handoff.** Wave 3 Super-Batch
+integration updates `docs/src/target-support.mjs` and regenerates the Wasm
+matrix baseline for `cli-tool.shiki@wasm-gc` after Wave 2's matrix changes
+land on `main`. Coordinate the following records with that integration.
 
 * Run Native coverage on `guide/cli-tools.md#8c2c06a68b` and remove its
   promoted rejection from [native_coverage.json](../scripts/native_coverage.json)

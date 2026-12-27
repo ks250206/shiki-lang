@@ -145,22 +145,37 @@ fn shikiCliNegative(a: String) -> Bool {
   }
   i > 1 && a.starts_with("-")
 }
-fn shikiCliSimilar(a: String, b: String) -> Bool {
-  let mut i = 0
-  let mut j = 0
-  let mut edits = 0
+// clap ranks bare long names by Jaro similarity. Bound the work on
+// untrusted input and keep the closest match, even with shared prefixes.
+fn shikiCliSimilarity(a: String, b: String) -> F64 {
+  if a.is_empty() || b.is_empty() || a.len() > 128 || b.len() > 128 { return 0.0 }
   let x: Array[Char] = a.chars().collect()
   let y: Array[Char] = b.chars().collect()
-  while i < x.len() && j < y.len() {
-    if x[i] == y[j] { i += 1
+  let radius = (x.len().max(y.len()) / 2 - 1).max(0)
+  let mut used = Array.filled(y.len(), false)
+  let mut matched: Array[Char] = []
+  for i in 0..<x.len() {
+    let mut j = (i - radius).max(0)
+    while j < y.len() && j <= i + radius {
+      if !used[j] && x[i] == y[j] {
+        used[j] = true
+        matched = matched.push(x[i])
+        break
+      }
       j += 1
-    } else {
-      edits += 1
-      if x.len() >= y.len() { i += 1 }
-      if x.len() <= y.len() { j += 1 }
     }
   }
-  edits + (x.len()-i) + (y.len()-j) == 1
+  if matched.is_empty() { return 0.0 }
+  let mut different = 0
+  let mut k = 0
+  for j in 0..<y.len() {
+    if used[j] {
+      if matched[k] != y[j] { different += 1 }
+      k += 1
+    }
+  }
+  let m = matched.len().to_f64()
+  (m / x.len().to_f64() + m / y.len().to_f64() + (m - (different / 2).to_f64()) / m) / 3.0
 }
 
 fn shikiCliScan(s: ShikiCliSchema, argv: Array[String]) -> ShikiCliState {
@@ -172,6 +187,7 @@ fn shikiCliScan(s: ShikiCliSchema, argv: Array[String]) -> ShikiCliState {
   let mut path = s.t[s.w[5]]
   let mut c = 5
   let mut pos = 0
+  let mut consuming_variadic = false
   let mut sep = false
   let mut pending = [-1]
   let mut shell = ""
@@ -187,10 +203,12 @@ fn shikiCliScan(s: ShikiCliSchema, argv: Array[String]) -> ShikiCliState {
     else { error = "error: expected --completions bash, zsh or fish" }
   }
   while (i < argv.len() || bundle != "") && error == "" && display == "" {
-    let arg = if bundle != "" { "-" + bundle } else { argv[i] }
-    if bundle == "" { i += 1 }
+    // The remainder of a bundle is always short options, never a new token.
+    let in_bundle = bundle != ""
+    let arg = if in_bundle { "-" + bundle } else { argv[i] }
+    if !in_bundle { i += 1 }
     bundle = ""
-    if !sep && arg == "--" { sep = true
+    if !in_bundle && !sep && arg == "--" { sep = true
       continue
     }
     let depth = active.len()-1
@@ -204,9 +222,9 @@ fn shikiCliScan(s: ShikiCliSchema, argv: Array[String]) -> ShikiCliState {
       }
       j += 1
     }
-    let number = positional >= 0 && [1,2].contains(s.w[shikiCliField(s,positional)+4]) && shikiCliNegative(arg)
+    let number = !in_bundle && positional >= 0 && [1,2].contains(s.w[shikiCliField(s,positional)+4]) && shikiCliNegative(arg)
     let named = !sep && arg.starts_with("-") && arg != "-" && !number
-    if !named && !sep && (positional < 0 || slots[positional].raw.is_empty()) {
+    if !named && !sep && !consuming_variadic {
       let mut child = -1
       for e in s.w[c+5]..<(s.w[c+5]+s.w[c+6]) {
         let edge = shikiCliEdge(s,e)
@@ -233,7 +251,8 @@ fn shikiCliScan(s: ShikiCliSchema, argv: Array[String]) -> ShikiCliState {
     let mut value = arg
     let mut attached = false
     if named {
-      let long = arg.starts_with("--")
+      consuming_variadic = false
+      let long = !in_bundle && arg.starts_with("--")
       let mut key = if long { arg } else { arg.substring(0,2).unwrap() }
       let mut rest = if long { "" } else { arg.substring(2,arg.len()).unwrap() }
       if long {
@@ -249,14 +268,19 @@ fn shikiCliScan(s: ShikiCliSchema, argv: Array[String]) -> ShikiCliState {
         break
       }
       id = -1
+      let mut best = 0.7
       let mut tip = ""
       let mut extra = ""
       for k in s.w[c+3]..<(s.w[c+3]+s.w[c+4]) {
         let f = shikiCliField(s,k)
         if long && s.w[f+3] >= 0 {
           let candidate = "--" + s.t[s.w[f+3]]
-          if candidate == key { id = k }
-          else if shikiCliSimilar(key,candidate) {
+          if candidate == key { id = k
+            break
+          }
+          let score = shikiCliSimilarity(key.strip_prefix("--").unwrap(),s.t[s.w[f+3]])
+          if score > best {
+            best = score
             tip = "\n\n  tip: a similar argument exists: '" + candidate + "'"
             extra = " " + candidate + if s.w[f+6] == 1 { " " + shikiCliMeta(s,f) } else { "" }
           }
@@ -294,7 +318,8 @@ fn shikiCliScan(s: ShikiCliSchema, argv: Array[String]) -> ShikiCliState {
       error = shikiCliError("unexpected argument '" + arg + "' found" + (if names.is_empty() { "" } else { "\n  commands: " + names.join(", ") }),usage)
       break
     } else {
-      pos = if s.w[shikiCliField(s,id)+5] == 2 { j } else { j+1 }
+      consuming_variadic = s.w[shikiCliField(s,id)+5] == 2
+      pos = if consuming_variadic { j } else { j+1 }
     }
     if id == -2 {
       if completed { error = shikiCliError("duplicate --completions",usage) }

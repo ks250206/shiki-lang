@@ -19,11 +19,15 @@ struct Plan {
   text: Array[String], records: Array[String], definitions: String, env: Bool, budget: Int,
 }
 
-fn invalid(at: Loc, message: String) -> Problem { resolve.problem("SHK-T011",at,message) }
+fn invalid(at: Loc, message: String) -> Problem { resolve.problem("SHK-T011", at, message) }
 fn safe(name: String) -> Bool {
-  if name == "" || name.starts_with("-") { return false }
+  if name == "" || name.starts_with("-") {
+    return false
+  }
   for ch in name.chars() {
-    if !(ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_') { return false }
+    if !(ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_') {
+      return false
+    }
   }
   true
 }
@@ -47,7 +51,7 @@ fn docs(l: lexer.Lexed, start: Int) -> String {
   while i > 0 {
     i -= 1
     let t = l.tokens[i]
-    let v = lexer.text(l.source,t)
+    let v = lexer.text(l.source, t)
     if t.kind == lexer.Kind.Trivia && v.trim() == "" { continue }
     if !newline && (v == "pub" || v == "struct") { continue }
     if t.kind == lexer.Kind.Newline {
@@ -63,32 +67,40 @@ fn docs(l: lexer.Lexed, start: Int) -> String {
   match line { Some(value) => value + if out == "" { "" } else { " " + out }, None => out }
 }
 
-fn attributes(l: lexer.Lexed, attrs: Array[ast.Attribute], name: ast.Name, file: Int, kind: String) -> Result[Map[String,String],Problem] {
-  let mut a: Map[String,String] = Map.new()
+fn attributes(l: lexer.Lexed, attrs: Array[ast.Attribute], name: ast.Name, file: Int, kind: String) -> Result[Map[String, String], Problem] {
+  let mut a: Map[String, String] = Map.new()
   let start = if attrs.is_empty() { name.span.start } else { attrs[0].span.start }
-  a = a.insert("help",docs(l,start))
+  a = a.insert("help", docs(l, start))
   let mut found = false
   for attr in attrs {
     if attr.name.text != kind { continue }
-    let bad = resolve.problem("SHK-P001",resolve.at(file,attr.span),"invalid or duplicate @" + kind + " attribute")
-    if found { return Err(bad) }
+    let bad = resolve.problem("SHK-P001", resolve.at(file, attr.span), "invalid or duplicate @" + kind + " attribute")
+    if found {
+      return Err(bad)
+    }
     found = true
     let mut i = 0
     while i < attr.arguments.len() {
       let key = attr.arguments[i].text
       i += 1
-      if a.contains_key(key) { return Err(bad) }
-      if kind == "arg" && ["count","subcommand","positional"].contains(key) { a = a.insert(key,"")
+      if a.contains_key(key) {
+        return Err(bad)
+      }
+      if kind == "arg" && ["count", "subcommand", "positional"].contains(key) { a = a.insert(key, "")
         continue
       }
-      let allowed = if kind == "arg" { ["short","long","default","env"] } else { ["name","version"] }
-      if !allowed.contains(key) || i+1 >= attr.arguments.len() || attr.arguments[i].text != "=" { return Err(bad) }
-      let at = attr.arguments[i+1].span.start
+      let allowed = if kind == "arg" { ["short", "long", "default", "env"] } else { ["name", "version"] }
+      if !allowed.contains(key) || i + 1 >= attr.arguments.len() || attr.arguments[i].text != "=" {
+        return Err(bad)
+      }
+      let at = attr.arguments[i + 1].span.start
       let mut k = 0
       while k < l.tokens.len() && l.tokens[k].start < at { k += 1 }
-      if k == l.tokens.len() { return Err(bad) }
-      match lexer.decode(l.source,l.tokens[k],false) {
-        Ok(lexer.Literal.Text(value)) => { a = a.insert(key,value) },
+      if k == l.tokens.len() {
+        return Err(bad)
+      }
+      match lexer.decode(l.source, l.tokens[k], false) {
+        Ok(lexer.Literal.Text(value)) => { a = a.insert(key, value) },
         _ => return Err(bad),
       }
       i += 2
@@ -97,55 +109,66 @@ fn attributes(l: lexer.Lexed, attrs: Array[ast.Attribute], name: ast.Name, file:
   Ok(a)
 }
 
-fn cli_enum(g: resolve.Globals, ty: Ty, at: Loc) -> Result[resolve.EnumInfo,Problem] {
-  let bad = invalid(at,"expected a nonempty CLI enum with ASCII variants")
+fn cli_enum(g: resolve.Globals, ty: Ty, at: Loc) -> Result[resolve.EnumInfo, Problem] {
+  let bad = invalid(at, "expected a nonempty CLI enum with ASCII variants")
   let e = g.enums.get(types.constructor(ty)).ok_or(bad)?
-  if !e.generics.is_empty() || e.source.affine || e.source.linear || e.tags.is_empty() { return Err(bad) }
-  for tag in e.tags { if !safe(tag.split("@").last().unwrap()) { return Err(bad) } }
+  if !e.generics.is_empty() || e.source.affine || e.source.linear || e.tags.is_empty() {
+    return Err(bad)
+  }
+  for tag in e.tags { if !safe(tag.split("@").last().unwrap()) {
+    return Err(bad)
+  }
+  }
   Ok(e)
 }
 
-fn field(p: Plan, g: resolve.Globals, md: resolve.Module, field: resolve.FieldInfo, ty: Ty, a: Map[String,String], wrap: Int, ord: Int, index: Int) -> Result[(Plan,String,String),Problem] {
+fn field(p: Plan, g: resolve.Globals, md: resolve.Module, field: resolve.FieldInfo, ty: Ty, a: Map[String, String], wrap: Int, ord: Int, index: Int) -> Result[(Plan, String, String), Problem] {
   let mut p = p
   let at = field.decl
   let scalar = match ty { Ty.TyString => 0, Ty.TyInt => 1, Ty.TyF64 => 2, Ty.TyBool => 3, _ => 4 }
   let action = if a.contains_key("positional") { 0 } else if a.contains_key("count") { 3 } else if scalar != 3 { 1 } else if wrap == 2 { 4 } else { 2 }
-  if action == 3 && (wrap != 0 || scalar != 1 || a.contains_key("env") || a.contains_key("default")) { return Err(invalid(at,"count expects a plain Int flag")) }
+  if action == 3 && (wrap != 0 || scalar != 1 || a.contains_key("env") || a.contains_key("default")) {
+    return Err(invalid(at, "count expects a plain Int flag"))
+  }
   if let Some(key) = a.get("env") {
-    if !safe(key) { return Err(invalid(at,"invalid CLI environment key")) }
+    if !safe(key) {
+      return Err(invalid(at, "invalid CLI environment key"))
+    }
     p.env = true
   }
-  let mut row = [ord,p.text.len()]
+  let mut row = [ord, p.text.len()]
   p.text = p.text.push(field.name)
-  for key in ["short","long"] {
+  for key in ["short", "long"] {
     if let Some(v) = a.get(key) { row = row.push(p.text.len())
       p.text = p.text.push(v)
     } else { row = row.push(-1) }
   }
   row = row.push(scalar).push(wrap).push(action)
-  for key in ["default","env","help"] {
+  for key in ["default", "env", "help"] {
     if let Some(v) = a.get(key) { row = row.push(p.text.len())
       p.text = p.text.push(v)
     } else { row = row.push(-1) }
   }
   let mut names: Array[String] = []
   let slot = "state.slots[base+" + index.to_string() + "]"
-  let mut expr = slot + "." + ["raw","ints","floats","bools","ints"][scalar]
+  let mut expr = slot + "." + ["raw", "ints", "floats", "bools", "ints"][scalar]
   let mut lines = ""
-  row = row.push(if scalar == 4 { p.choices.len()/2 } else { -1 })
+  row = row.push(if scalar == 4 { p.choices.len() / 2 } else { -1 })
   if scalar == 4 {
-    let e = cli_enum(g,ty,at)?
-    let head = native_formats.spelling(g,md,ty).ok_or(invalid(at,"inaccessible CLI enum"))?
+    let e = cli_enum(g, ty, at)?
+    let head = native_formats.spelling(g, md, ty).ok_or(invalid(at, "inaccessible CLI enum"))?
     let local = "values" + ord.to_string()
     lines = "  let mut " + local + ": Array[" + head + "] = []\n  for id in " + expr + " {\n    let item = match id {\n"
     for j in 0..<e.tags.len() {
       let tag = e.tags[j]
-      if !g.variants.get(e.name + "." + tag).unwrap().fields.is_empty() { return Err(invalid(at,"CLI value enums may not have payloads")) }
+      if !g.variants.get(e.name + "." + tag).unwrap().fields.is_empty() {
+        return Err(invalid(at, "CLI value enums may not have payloads"))
+      }
       let written = tag.split("@").last().unwrap()
       names = names.push(written)
       p.choices = p.choices.push(p.text.len()).push(j)
       p.text = p.text.push(written)
-      lines += "      " + (if j+1 == e.tags.len() { "_" } else { j.to_string() }) + " => " + head + "." + written + ",\n"
+      lines += "      " + (if j + 1 == e.tags.len() { "_" } else { j.to_string() }) + " => " + head + "." + written + ",\n"
     }
     lines += "    }\n    " + local + " = " + local + ".push(item)\n  }\n"
     expr = local
@@ -158,40 +181,53 @@ fn field(p: Plan, g: resolve.Globals, md: resolve.Module, field: resolve.FieldIn
       4 => names.contains(v),
       _ => true,
     }
-    if !valid { return Err(invalid(at,"invalid CLI default for field type")) }
+    if !valid {
+      return Err(invalid(at, "invalid CLI default for field type"))
+    }
   }
   p.fields = p.fields.concat(row)
   expr = if wrap == 2 { expr } else if wrap == 1 { expr + ".get(0)" } else { expr + "[0]" }
-  Ok((p,lines,expr))
+  Ok((p, lines, expr))
 }
 
-fn derive(p: Plan, g: resolve.Globals, md: resolve.Module, ty: Ty, at: Loc, depth: Int, child: String) -> Result[Plan,Problem] {
+fn derive(p: Plan, g: resolve.Globals, md: resolve.Module, ty: Ty, at: Loc, depth: Int, child: String) -> Result[Plan, Problem] {
   let q = types.constructor(ty)
-  let bad = invalid(at,"Cli.parse expects a plain non-generic struct")
+  let bad = invalid(at, "Cli.parse expects a plain non-generic struct")
   let r = g.records.get(q).ok_or(bad)?
-  if !r.generics.is_empty() || r.source.affine || r.source.linear || !r.source.invariants.is_empty() { return Err(bad) }
-  let head = native_formats.spelling(g,md,ty).ok_or(bad)?
-  let limit = invalid(at,"CLI commands must be finite, at most 16 levels and 1024 fields")
-  if depth > 16 || p.budget <= 0 || p.budget < r.fields.len() { return Err(limit) }
+  if !r.generics.is_empty() || r.source.affine || r.source.linear || !r.source.invariants.is_empty() {
+    return Err(bad)
+  }
+  let head = native_formats.spelling(g, md, ty).ok_or(bad)?
+  let limit = invalid(at, "CLI commands must be finite, at most 16 levels and 1024 fields")
+  if depth > 16 || p.budget <= 0 || p.budget < r.fields.len() {
+    return Err(limit)
+  }
   let mut p = p
   p.budget -= r.fields.len()
   let home = g.modules[r.home]
   let input = home.program.cst.input
-  let a = attributes(input,r.source.attributes,r.source.name,r.home,"command")?
+  let a = attributes(input, r.source.attributes, r.source.name, r.home, "command")?
   let name = a.get("name").unwrap_or(kebab(r.source.name.text))
-  if !safe(name) { return Err(invalid(at,"invalid CLI command name")) }
+  if !safe(name) {
+    return Err(invalid(at, "invalid CLI command name"))
+  }
   let mut row = [p.text.len()]
   p.text = p.text.push(if child == "" { name } else { child })
   if let Some(v) = a.get("version") {
-    if v == "" { return Err(invalid(at,"invalid CLI version")) }
-    for ch in v.chars() { if ch.to_int() < 32 || ch.to_int() >= 127 && ch.to_int() <= 159 { return Err(invalid(at,"invalid CLI version")) } }
+    if v == "" {
+      return Err(invalid(at, "invalid CLI version"))
+    }
+    for ch in v.chars() { if ch.to_int() < 32 || ch.to_int() >= 127 && ch.to_int() <= 159 {
+      return Err(invalid(at, "invalid CLI version"))
+    }
+    }
     row = row.push(p.text.len())
     p.text = p.text.push(v)
   } else { row = row.push(if depth == 0 { 0 } else { -1 }) }
-  row = row.push(p.text.len()).push(p.fields.len()/11)
+  row = row.push(p.text.len()).push(p.fields.len() / 11)
   p.text = p.text.push(a.get("help").unwrap())
-  let mut longs = ["help","version","completions"]
-  let mut shorts = ["h","V"]
+  let mut longs = ["help", "version", "completions"]
+  let mut shorts = ["h", "V"]
   let mut selector = -1
   let mut optional = false
   let mut trailing = false
@@ -201,32 +237,46 @@ fn derive(p: Plan, g: resolve.Globals, md: resolve.Module, ty: Ty, at: Loc, dept
   for i in 0..<r.fields.len() {
     let item = r.fields[i]
     let site = item.decl
-    if !safe(item.name) { return Err(invalid(site,"CLI fields require ASCII identifiers")) }
-    if r.home != md.file && (item.visibility == ast.Visibility.Private || item.visibility == ast.Visibility.Package && home.package != md.package) { return Err(resolve.problem("SHK-N004",at,"private CLI field " + item.name)) }
+    if !safe(item.name) {
+      return Err(invalid(site, "CLI fields require ASCII identifiers"))
+    }
+    if r.home != md.file && (item.visibility == ast.Visibility.Private || item.visibility == ast.Visibility.Package && home.package != md.package) {
+      return Err(resolve.problem("SHK-N004", at, "private CLI field " + item.name))
+    }
     let src = r.source.fields[i]
-    let mut opts = attributes(input,src.attributes,src.name,r.home,"arg")?
-    let (t,wrap) = match item.ty { Ty.TyOption(x) => (x,1), Ty.TyArray(x) => (x,2), _ => (item.ty,0) }
+    let mut opts = attributes(input, src.attributes, src.name, r.home, "arg")?
+    let (t, wrap) = match item.ty { Ty.TyOption(x) => (x, 1), Ty.TyArray(x) => (x, 2), _ => (item.ty, 0) }
     if opts.contains_key("subcommand") {
-      if selector >= 0 || wrap == 2 || opts.len() != 2 { return Err(invalid(site,"expected a single @arg(subcommand) enum field without other options")) }
+      if selector >= 0 || wrap == 2 || opts.len() != 2 {
+        return Err(invalid(site, "expected a single @arg(subcommand) enum field without other options"))
+      }
       selector = i
       continue
     }
     if opts.contains_key("positional") {
-      if opts.contains_key("short") || opts.contains_key("long") || opts.contains_key("count") { return Err(invalid(site,"a positional argument cannot have flags or count")) }
+      if opts.contains_key("short") || opts.contains_key("long") || opts.contains_key("count") {
+        return Err(invalid(site, "a positional argument cannot have flags or count"))
+      }
       let opt = wrap != 0 || opts.contains_key("default") || opts.contains_key("env")
-      if trailing || optional && !opt { return Err(invalid(site,"required positionals precede optional ones, and Array must be last")) }
+      if trailing || optional && !opt {
+        return Err(invalid(site, "required positionals precede optional ones, and Array must be last"))
+      }
       optional = opt
       trailing = wrap == 2
-    } else if !opts.contains_key("long") && !opts.contains_key("short") { opts = opts.insert("long",kebab(item.name)) }
+    } else if !opts.contains_key("long") && !opts.contains_key("short") { opts = opts.insert("long", kebab(item.name)) }
     if let Some(key) = opts.get("long") {
-      if !safe(key) || longs.contains(key) { return Err(invalid(site,"invalid, duplicate or reserved CLI flag")) }
+      if !safe(key) || longs.contains(key) {
+        return Err(invalid(site, "invalid, duplicate or reserved CLI flag"))
+      }
       longs = longs.push(key)
     }
     if let Some(key) = opts.get("short") {
-      if key.len() != 1 || !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(key) || shorts.contains(key) { return Err(invalid(site,"invalid, duplicate or reserved CLI flag")) }
+      if key.len() != 1 || !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(key) || shorts.contains(key) {
+        return Err(invalid(site, "invalid, duplicate or reserved CLI flag"))
+      }
       shorts = shorts.push(key)
     }
-    let (next,body,expr) = field(p,g,md,item,t,opts,wrap,i,position)?
+    let (next, body, expr) = field(p, g, md, item, t, opts, wrap, i, position)?
     p = next
     position += 1
     lines += body
@@ -235,40 +285,46 @@ fn derive(p: Plan, g: resolve.Globals, md: resolve.Module, ty: Ty, at: Loc, dept
   let generate = !p.records.contains(q)
   let function = "shikiCliProject" + p.records.len().to_string()
   if generate { p.records = p.records.push(q) }
-  row = row.push(position).push(p.edges.len()/2)
-  if selector < 0 { p.commands = p.commands.concat(row).concat([0,-1,0]) }
+  row = row.push(position).push(p.edges.len() / 2)
+  if selector < 0 { p.commands = p.commands.concat(row).concat([0, -1, 0]) }
   else {
     let item = r.fields[selector]
-    let (t,opt) = match item.ty { Ty.TyOption(x) => (x,true), _ => (item.ty,false) }
-    let e = cli_enum(g,t,item.decl)?
-    let owner = native_formats.spelling(g,md,t).ok_or(bad)?
-    p.commands = p.commands.concat(row).concat([e.tags.len(),selector,if opt { 1 } else { 0 }])
+    let (t, opt) = match item.ty { Ty.TyOption(x) => (x, true), _ => (item.ty, false) }
+    let e = cli_enum(g, t, item.decl)?
+    let owner = native_formats.spelling(g, md, t).ok_or(bad)?
+    p.commands = p.commands.concat(row).concat([e.tags.len(), selector, if opt { 1 } else { 0 }])
     let base = p.edges.len()
     for i in 0..<e.tags.len() { p.edges = p.edges.push(i).push(-1) }
     let mut names: Array[String] = []
     lines += "  let child = state.selected[cmd]\n  let mode = "
     for j in 0..<e.tags.len() {
       p.budget -= 1
-      if p.budget < 0 { return Err(limit) }
+      if p.budget < 0 {
+        return Err(limit)
+      }
       let tag = e.tags[j]
       let local = tag.split("@").last().unwrap()
       let key = kebab(local)
-      if !safe(key) || names.contains(key) { return Err(invalid(item.decl,"invalid or duplicate CLI subcommand name")) }
+      if !safe(key) || names.contains(key) {
+        return Err(invalid(item.decl, "invalid or duplicate CLI subcommand name"))
+      }
       names = names.push(key)
       let payload = g.variants.get(e.name + "." + tag).unwrap().fields
-      p.edges[base+2*j+1] = p.commands.len()/9
+      p.edges[base + 2 * j + 1] = p.commands.len() / 9
       let mut expr = owner + "." + local
       if payload.is_empty() {
-        p.commands = p.commands.concat([p.text.len(),-1,p.text.len()+1,p.fields.len()/11,0,p.edges.len()/2,0,-1,0])
+        p.commands = p.commands.concat([p.text.len(), -1, p.text.len() + 1, p.fields.len() / 11, 0, p.edges.len() / 2, 0, -1, 0])
         p.text = p.text.push(key).push("")
       } else if payload.len() == 1 {
-        p = derive(p,g,md,payload[0],at,depth+1,key)?
+        p = derive(p, g, md, payload[0], at, depth + 1, key)?
         for k in 0..<p.records.len() {
           if p.records[k] == types.constructor(payload[0]) { expr += "(shikiCliProject" + k.to_string() + "(s,state,child))" }
         }
-      } else { return Err(invalid(item.decl,"a subcommand takes zero or one record")) }
+      } else {
+        return Err(invalid(item.decl, "a subcommand takes zero or one record"))
+      }
       if opt { expr = "Some(" + expr + ")" }
-      if j+1 == e.tags.len() && !opt { lines += if j == 0 { expr } else { "{ " + expr + " }" } }
+      if j + 1 == e.tags.len() && !opt { lines += if j == 0 { expr } else { "{ " + expr + " }" } }
       else { lines += "if child == s.w[shikiCliEdge(s,s.w[5+cmd*9+5]+" + j.to_string() + ")+1] { " + expr + " } else " }
     }
     if opt { lines += "{ None }" }
@@ -282,22 +338,27 @@ fn derive(p: Plan, g: resolve.Globals, md: resolve.Module, ty: Ty, at: Loc, dept
   Ok(p)
 }
 
-fn adapter(g: resolve.Globals, md: resolve.Module, ty: Ty, at: Loc, version: String, id: String) -> Result[(String,Bool),Problem] {
-  let p = derive(Plan { commands: [], fields: [], edges: [], choices: [], text: [version], records: [], definitions: "", env: false, budget: 1024 },g,md,ty,at,0,"")?
-  let words = [1,p.commands.len()/9,p.fields.len()/11,p.edges.len()/2,p.choices.len()/2].concat(p.commands).concat(p.fields).concat(p.edges).concat(p.choices)
+fn adapter(g: resolve.Globals, md: resolve.Module, ty: Ty, at: Loc, version: String, id: String) -> Result[(String, Bool), Problem] {
+  let p = derive(Plan { commands: [], fields: [], edges: [], choices: [], text: [version], records: [], definitions: "", env: false, budget: 1024 }, g, md, ty, at, 0, "")?
+  let words = [1, p.commands.len() / 9, p.fields.len() / 11, p.edges.len() / 2, p.choices.len() / 2].concat(p.commands).concat(p.fields).concat(p.edges).concat(p.choices)
   let mut numbers: Array[String] = []
   for x in words { numbers = numbers.push(x.to_string()) }
   let mut strings: Array[String] = []
   for value in p.text { strings = strings.push(dump.quote(value)) }
-  let head = native_formats.spelling(g,md,ty).unwrap()
+  let head = native_formats.spelling(g, md, ty).unwrap()
   let driver = if p.env { "shikiCliRunEnv" } else { "shikiCliRun" }
   let project = "shikiCliProject" + id + "x"
-  let code = p.definitions.replace("shikiCliProject",project) + "\nasync fn shikiCliCall" + id + "(location: String) -> Result[" + head + ", String] effects { Async, Console" + (if p.env { ", Environment" } else { "" }) + " } {\n  let s = ShikiCliSchema { w: [" + numbers.join(",") + "], t: [" + strings.join(",") + "] }\n  let state = (await " + driver + "(s,location))?\n  Ok(" + project + "0(s,state,0))\n}\n"
-  Ok((code,p.env))
+  let code = p.definitions.replace("shikiCliProject", project) + "\nasync fn shikiCliCall" + id + "(location: String) -> Result[" + head + ", String] effects { Async, Console" + (if p.env { ", Environment" } else { "" }) + " } {\n  let s = ShikiCliSchema { w: [" + numbers.join(",") + "], t: [" + strings.join(",") + "] }\n  let state = (await " + driver + "(s,location))?\n  Ok(" + project + "0(s,state,0))\n}\n"
+  Ok((code, p.env))
 }
 
-pub fn expand(sources: Array[(String,String)], files: Array[(String,String)], version: String, runtime: String, entry: String, target: String, legacy: Bool) -> Result[Option[check.Adapted],Problem] {
-  let checked = check.check_package(sources)?
+pub fn expand(sources: Array[(String, String)], files: Array[(String, String)], version: String, runtime: String, entry: String, target: String, legacy: Bool, core_only: Bool) -> Result[Option[check.Adapted], Problem] {
+  // This is speculative. The normal driver owns diagnostics, prelude retries
+  // and handoff when the package cannot be checked here.
+  let checked = match check.check_package(sources) {
+    Ok(c) => c,
+    Err(_) => return Ok(None),
+  }
   let mut result = check.unchanged(sources)
   let mut changed = false
   for md in checked.g.modules {
@@ -312,13 +373,13 @@ pub fn expand(sources: Array[(String,String)], files: Array[(String,String)], ve
     let mut reject: Option[Problem] = None
     for e in md.program.arena {
       let n = match e.kind { ast.Syntax.Expr(ast.ExprKind.Call(n)) => n, _ => continue }
-      if !resolve.cli_parse(checked.g,md.file,n.text) { continue }
-      let site = resolve.at(md.file,e.span)
-      let at = check.written_at(checked,site)
+      if !resolve.cli_parse(checked.g, md.file, n.text) { continue }
+      let site = resolve.at(md.file, e.span)
+      let at = check.written_at(checked, site)
       let mut data = Ty.TyUnit
-      for (loc,t) in checked.types {
+      for (loc, t) in checked.types {
         if loc == site {
-          if let Ty.TyResult(x,_) = t { data = x }
+          if let Ty.TyResult(x, _) = t { data = x }
         }
       }
       let q = types.constructor(data)
@@ -326,38 +387,41 @@ pub fn expand(sources: Array[(String,String)], files: Array[(String,String)], ve
       while k < roots.len() && roots[k] != q { k += 1 }
       let id = k.to_string()
       if k == roots.len() {
-        let (text,env) = adapter(checked.g,md,data,at,version,id)?
+        let (text, env) = adapter(checked.g, md, data, at, version, id)?
         generated += text
         roots = roots.push(q)
         needs_env = needs_env || env
       }
       if target == "wasm-gc" || target == "browser" || target == "webgpu" {
-        reject = Some(resolve.problem("SHK-B001",at,"std.cli.parse requires Cli.args, unavailable on " + target + ". Use wasm, wasip2, native or Node.js."))
+        reject = Some(resolve.problem("SHK-B001", at, "std.cli.parse requires Cli.args, unavailable on " + target + ". Use wasm, wasip2, native or Node.js."))
       }
       if target == "wasip2" && !checked.g.functions.contains_key("main") {
-        reject = Some(resolve.problem("SHK-B001",at,"std.cli.parse requires Cli.args, unavailable in a wasi:http proxy"))
+        reject = Some(resolve.problem("SHK-B001", at, "std.cli.parse requires Cli.args, unavailable in a wasi:http proxy"))
       }
-      if legacy { reject = Some(resolve.problem("SHK-B001",at,"std.cli.parse requires Stage 2. Use --pipeline core for Native or auto for Node.js.")) }
-      let json = sourcemap.diagnostic(resolve.problem("SHK-R011",at,""),files,entry,true)
-      let location = json.strip_suffix("}").unwrap().replace("\"message\":\"\",","") + ","
+      if target == "js" && core_only {
+        reject = Some(resolve.problem("SHK-B001", at, "typed CLI requires the async JS emitter with --pipeline auto"))
+      }
+      if legacy { reject = Some(resolve.problem("SHK-B001", at, "std.cli.parse requires Stage 2. Use --pipeline core for Native or auto for Node.js.")) }
+      let json = sourcemap.diagnostic(resolve.problem("SHK-R011", at, ""), files, entry, true)
+      let location = json.strip_suffix("}").unwrap().replace("\"message\":\"\",", "") + ","
       let replacement = "shikiCliCall" + id + "(" + dump.quote(location) + ")"
-      out += origin.copied(marks,start,lexer.excerpt(input,start,at.start)) + origin.replaced(marks,at.start,at.end,replacement)
+      out += origin.copied(marks, start, lexer.excerpt(input, start, at.start)) + origin.replaced(marks, at.start, at.end, replacement)
       start = at.end
     }
     if roots.is_empty() { continue }
     changed = true
-    let (shared,body) = runtime.split_once("async fn shikiCliRun(").unwrap()
+    let (shared, body) = runtime.split_once("async fn shikiCliRun(").unwrap()
     let driver = "async fn shikiCliRun(" + body
-    let plain = driver.replace(", Environment }"," }").replace("await Env.get(s.t[s.w[f+8]])","Ok(None)")
-    let helpers = shared + plain + (if needs_env { driver.replace("fn shikiCliRun(","fn shikiCliRunEnv(") } else { "" })
-    out += origin.copied(marks,start,lexer.excerpt(input,start,input.offsets.last().unwrap()))
-    let (text,pieces) = origin.collect(source,out + "\n" + helpers + "\n" + generated)
-    result.files[md.file] = (sources[md.file].0,text)
+    let plain = driver.replace(", Environment }", " }").replace("await Env.get(s.t[s.w[f+8]])", "Ok(None)")
+    let helpers = shared + plain + (if needs_env { driver.replace("fn shikiCliRun(", "fn shikiCliRunEnv(") } else { "" })
+    out += origin.copied(marks, start, lexer.excerpt(input, start, input.offsets.last().unwrap()))
+    let (text, pieces) = origin.collect(source, out + "\n" + helpers + "\n" + generated)
+    result.files[md.file] = (sources[md.file].0, text)
     result.origins[md.file] = pieces
     if let Some(d) = reject {
       if needs_env {
         if let Err(e) = check.check_package(result.files) {
-          return Err(Problem { at: check.placed(origin.passes(pieces),e.at), ..e })
+          return Err(Problem { at: check.placed(origin.passes(pieces), e.at), ..e })
         }
       }
       return Err(d)

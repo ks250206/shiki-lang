@@ -1839,7 +1839,14 @@ fn verify(args: &[&str]) -> io::Result<Vec<String>> {
             .position(|k| k.split('\0').next() == Some(module))?;
         Some(((), written[id].1.as_str()))
     };
-    for (path, source) in &mut sources {
+    for (&key, (path, source)) in keys.iter().zip(&mut sources) {
+        // Stage 2 checks std.text through its octets/wire provider (also
+        // imported by std.cli). VC generation uses the interpreter's Bytes
+        // intrinsics. Only substitute the exact bundled provider snapshot,
+        // after validating the original vc1 offsets and Stage 2 requirements.
+        if key == "std.text" && provider_source(key) == Some(source.as_str()) {
+            *source = shiki_interpreter::standard_module(key).unwrap().to_owned();
+        }
         *source = host_source(std::mem::take(source));
         let mut rewrite = rewrite::Rewrite::default();
         bindings::adapt(source, &mut rewrite, |module, name| {

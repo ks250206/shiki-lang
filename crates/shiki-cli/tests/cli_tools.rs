@@ -441,6 +441,22 @@ mod static_schema {
     use super::*;
     use std::path::{Path, PathBuf};
 
+    const VARIADIC: &str = r#"import std.cli as cli
+enum Command { Convert }
+struct Args {
+  @arg(short = "a") auto: Bool,
+  verbose: Bool,
+  opt: Option[String],
+  @arg(positional) rest: Array[String],
+  @arg(subcommand) c: Option[Command],
+}
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let args: Args = (await cli.parse())?
+  println(args.c)
+  println(args.rest)
+  Ok(())
+}
+"#;
     const PENDING: &str = r#"
 import std.cli as cli
 enum Scale { V, MilliV }
@@ -636,6 +652,36 @@ pub async fn handle(req: http.Request) -> http.Response effects { Async, Console
         pending(|argv| run(PENDING, argv));
     }
 
+    fn short_bundles(mut call: impl FnMut(&[&str]) -> Output) {
+        for token in ["-a-", "-a-verbose", "-a-help", "-a5"] {
+            usage_error(call(&[token]), "unexpected argument");
+        }
+        assert_eq!(success(call(&["-a", "-5"])), "None\n[-5]\n");
+    }
+
+    fn variadic_dispatch(mut call: impl FnMut(&[&str]) -> Output) {
+        for args in [&["a", "-a", "convert"][..], &["a", "--opt", "x", "convert"]] {
+            assert_eq!(success(call(args)), "Some(Convert)\n[\"a\"]\n");
+        }
+        for args in [&["a", "convert"][..], &["a", "--", "convert"]] {
+            assert_eq!(success(call(args)), "None\n[\"a\", \"convert\"]\n");
+        }
+    }
+
+    fn suggestions(mut call: impl FnMut(&[&str]) -> Output) {
+        for typo in ["--outptu", "--out"] {
+            usage_error(call(&[typo]), "a similar argument exists: '--output'");
+        }
+    }
+
+    #[test]
+    fn interpreter_scanner_boundaries() {
+        let numeric = VARIADIC.replace("Array[String]", "Array[Int]");
+        short_bundles(|args| run(&numeric, args));
+        variadic_dispatch(|args| run(VARIADIC, args));
+        suggestions(|args| run(FLAGS, args));
+    }
+
     fn check_json(out: Output) {
         usage_error(out.clone(), "--output");
         let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
@@ -651,7 +697,12 @@ pub async fn handle(req: http.Request) -> http.Response effects { Async, Console
         if !stage2() {
             return;
         }
+        let numeric = Artifact::build(target, &VARIADIC.replace("Array[String]", "Array[Int]"));
+        short_bundles(|args| numeric.run(args));
+        let variadic = Artifact::build(target, VARIADIC);
+        variadic_dispatch(|args| variadic.run(args));
         let flags = Artifact::build(target, FLAGS);
+        suggestions(|args| flags.run(args));
         assert_eq!(
             success(flags.run(&[
                 "-avv",
@@ -917,12 +968,28 @@ pub async fn handle(req: http.Request) -> http.Response effects { Async, Console
                 .replace("cli.parse()", "opts.parse[Args]()"),
             None,
         );
-        check(
-            &FLAGS
-                .replace("std.cli as cli", "std.cli.{parse}")
-                .replace("cli.parse()", "parse()"),
-            None,
+        let selected = FLAGS
+            .replace("std.cli as cli", "std.cli.{parse}")
+            .replace("cli.parse()", "parse()");
+        check(&selected, Some("SHK-N001"));
+        let out = run(&selected, &[]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("SHK-N001"),
+            "{out:?}"
         );
+        for target in ["native", "wasm", "wasip2", "js"] {
+            reject(target, &selected, "SHK-N001");
+        }
+        for target in ["interpreter", "native", "wasm", "wasip2", "js"] {
+            let out = driver(dir.path(), "run", target)
+                .arg("--format=json")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{target} {out:?}");
+            let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(d["code"], "SHK-N001", "{target} {d}");
+        }
         for bad in [
             FLAGS.replace("short =", "unknown ="),
             FLAGS.replace("\"o\", long", "\"o\" long"),
@@ -957,6 +1024,169 @@ pub async fn handle(req: http.Request) -> http.Response effects { Async, Console
                 (size > 1024).then_some("SHK-T011"),
             );
         }
+    }
+
+    #[test]
+    fn unrelated_parse_keeps_normal_handoff() {
+        if !stage2() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.shiki");
+        let check = || {
+            let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .current_dir(dir.path())
+                .args(["check", "main.shiki"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        for imports in [
+            "import std.nanoid as m",
+            "import std.hdf5 as m",
+            "import std.pde as m",
+            // Even a real std.cli import only makes this a candidate.
+            "import std.nanoid as m\nimport std.cli",
+        ] {
+            let source = format!(
+                "{imports}\nfn parse() -> Int {{ 1 }}\nfn main() effects {{ Console }} {{ println(parse()) }}"
+            );
+            fs::write(&main, source).unwrap();
+            check();
+        }
+        fs::write(&main, include_str!("../../../examples/hdf5.shiki")).unwrap();
+        check();
+        fs::write(
+            &main,
+            include_str!("../../../tests/conformance/standard-traits.shiki"),
+        )
+        .unwrap();
+        check();
+        let build = driver(dir.path(), "build", "js")
+            .args(["-o", "traits.mjs"])
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{build:?}");
+        assert!(dir.path().join("traits.mjs").is_file());
+        success(driver(dir.path(), "run", "js").output().unwrap());
+    }
+
+    #[test]
+    fn proof_and_benchmark_use_authored_functions() {
+        if !stage2() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.shiki");
+        fs::write(&path, EXIT).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["prove", "main.shiki", "--format=json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+        let rows = report["functions"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r["function"] == "@::main" && r["status"] == "typed"),
+            "{report}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r["function"].as_str().unwrap().contains("shikiCli"))
+        );
+        fs::write(
+            path,
+            format!("{EXIT}\n@bench fn add() {{ assert 1 + 1 == 2 }}\n"),
+        )
+        .unwrap();
+        let out = driver(dir.path(), "bench", "wasm-gc")
+            .args(["--iterations", "1", "--warmup", "0", "--format=json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["benchmarks"][0]["name"], "add");
+    }
+
+    #[test]
+    fn js_core_refusal_points_to_the_call() {
+        if !stage2() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.shiki"), EXIT).unwrap();
+        for format in ["text", "json"] {
+            let out = driver(dir.path(), "build", "js")
+                .args(["--pipeline", "core", "--format", format, "-o", "tool.mjs"])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(!dir.path().join("tool.mjs").exists());
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                err.contains("SHK-B001") && err.contains("--pipeline auto"),
+                "{err}"
+            );
+            if format == "json" {
+                let d: serde_json::Value = serde_json::from_str(&err).unwrap();
+                let start = EXIT.find("cli.parse()").unwrap();
+                assert_eq!(d["span"]["startByte"], start, "{d}");
+                assert_eq!(d["span"]["endByte"], start + "cli.parse()".len(), "{d}");
+            } else {
+                assert!(err.contains("main.shiki:4:"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn js_preserves_a_literal_replacement_character_in_env() {
+        if !stage2() {
+            return;
+        }
+        let source = EXIT
+            .replace("verbose: Bool", r#"@arg(env = "SHIKI_COUNT") text: String"#)
+            .replace("Async, Console", "Async, Console, Environment")
+            .replace("await cli.exit(37)", "println(args.text)");
+        let artifact = Artifact::build("js", &source);
+        let out = artifact.command(false, Some("\u{fffd}")).output().unwrap();
+        assert_eq!(success(out), "\u{fffd}\n");
+    }
+
+    #[test]
+    fn js_only_command_exports_require_a_host() {
+        if !stage2() {
+            return;
+        }
+        let source = EXIT.replace("fn main()", "fn parse_args()")
+            + r#"
+async fn main() -> Result[Unit, String] effects { Async, Console } { await parse_args() }
+pub async fn command() -> Result[Unit, String] effects { Async, Console } {
+  println("must not run without a host")
+  await parse_args()
+}
+pub async fn greet() effects { Async, Console } { println("hello") }
+"#;
+        let artifact = Artifact::build("js", &source);
+        let out = Command::new("node")
+            .current_dir(artifact.dir.path())
+            .args([
+                "--input-type=module",
+                "-e",
+                r#"
+import {main, command, greet} from './tool.mjs';
+await greet();
+for (const entry of [main, command]) {
+  try { await entry() } catch (e) { console.log(e.code) }
+}
+"#,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(success(out), "hello\nSHK-B001\nSHK-B001\n");
     }
 
     #[test]

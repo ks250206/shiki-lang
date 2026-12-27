@@ -1600,21 +1600,29 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   // Typed CLI calls are a backend requirement only. Keep the original source
   // for the interpreter (including host preflight for --policy).
   let cli_target = if webgpu { "webgpu" } else if action == "check" { for_host_meta.split(":").last().unwrap_or("") } else { backend }
-  let typed = if !bootstrap && !default_interpreter && cli_target != "interpreter" && stage2_req.typed_cli(pkg.sources) {
-    match cli_schema.expand(pkg.sources,pkg.files,await Fs.read_text("\0version")?,await Fs.read_text("\0cli-parser")?,entry,cli_target,pipeline == "legacy" || for_host.contains("--pipeline legacy")) {
+  // Proofs consume authored functions. Companion benchmarks select their own
+  // roots, so main's command requirements do not apply to their preflight.
+  let cli_action = action != "prove" && !for_host_meta.starts_with("prove:") && !for_host_meta.starts_with("bench:")
+  let typed = if cli_action && !bootstrap && !default_interpreter && cli_target != "interpreter" && stage2_req.typed_cli(pkg.sources) {
+    let legacy = pipeline == "legacy" || for_host.contains("--pipeline legacy")
+    let core_only = pipeline == "core" || pkg.stage2_reason != ""
+    match cli_schema.expand(pkg.sources, pkg.files, await Fs.read_text("\0version")?, await Fs.read_text("\0cli-parser")?, entry, cli_target, legacy, core_only) {
       Ok(x) => x,
-      Err(d) => return Err(await refused(d,pkg,entry,json)),
+      Err(d) => return Err(await refused(d, pkg, entry, json)),
     }
   } else { None }
-  if gc && !argv.is_empty() { return Err("error: target does not accept arguments") }
+  if gc && !argv.is_empty() {
+    return Err("error: target does not accept arguments")
+  }
   let pkg = if let Some(expanded) = typed {
     if cli_target == "js" {
-      if pipeline == "core" || pkg.stage2_reason != "" { return Err("SHK-B001 typed CLI requires the async JS emitter with --pipeline auto") }
       if let Err(d) = check.check_package(expanded.files) {
-        return Err(await refused(origins.problem(origins.from_adapted(expanded.origins),d),pkg,entry,json))
+        return Err(await refused(origins.problem(origins.from_adapted(expanded.origins), d), pkg, entry, json))
       }
-      let _ = await prepare_host(pkg.sources,expanded)?
-      if action == "check" || (await Fs.read_text("\0host-backend")).is_ok() { return Ok(()) }
+      let _ = await prepare_host(pkg.sources, expanded)?
+      if action == "check" || (await Fs.read_text("\0host-backend")).is_ok() {
+        return Ok(())
+      }
       return Err("SHK-B001 typed CLI requires the Node.js command driver")
     }
     Package { sources: expanded.files, parsed: Map.new(), stage2_reason: "typed CLI", ..pkg }
@@ -1789,7 +1797,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
         if report && key != "" && cached == "" {
           await incremental.store_skipped("graph", "check_failed", 1)
         }
-        let d = origins.problem(cli_origins,d)
+        let d = origins.problem(cli_origins, d)
         let (d, pkg) = if copied { authored(d, pkg) } else { (d, pkg) }
         if native && (d.code == "SHK-B001" || (await prepare_handoff(d, pkg))) {
           return await rejected(d, pkg, pipeline, out, emit, json)

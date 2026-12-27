@@ -1851,13 +1851,21 @@ fn forwards_static(env: TypeEnv, idx: Int, md: resolve.Module, statics: Set[Stri
 
 // Backend preflight only. The interpreter already owns the intrinsic, so
 // this must never set the package-wide no-handoff reason (ADR 0457).
-pub fn typed_cli(sources: Array[(String,String)]) -> Bool {
-  for (key,source) in sources {
+pub fn typed_cli(sources: Array[(String, String)]) -> Bool {
+  let mut bundled = false
+  for (key, _) in sources {
+    if key == "std.cli" { bundled = true
+      break
+    }
+  }
+  for (key, source) in sources {
     if key.starts_with("std.") || !source.contains("parse") { continue }
-    if !source.contains("Cli") && !source.contains("cli") && !source.contains("import") { continue }
+    if !bundled && !source.contains("Cli") { continue }
     let lexed = lexer.lex(source)
     for t in lexed.tokens {
-      if t.kind == lexer.Kind.Ident && lexer.text(lexed.source,t) == "parse" { return true }
+      if t.kind == lexer.Kind.Ident && lexer.text(lexed.source, t) == "parse" {
+        return true
+      }
     }
   }
   false

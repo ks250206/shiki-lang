@@ -1674,7 +1674,9 @@ pub fn hidden_name(dep: Module, v: Visibility, package: String) -> Option[String
 
 pub fn check_member(dep: Module, package: String, file: Int, n: Name, raw: String, kind: String) -> Result[Unit, Problem] {
   let path = dep.path
-  if path == "std.cli" && raw == "parse" && kind == "value" && !dep.values.contains_key(raw) { return Ok(()) }
+  if path == "std.cli" && raw == "parse" && kind == "value" && !dep.values.contains_key(raw) {
+    return Ok(())
+  }
   let table = if kind == "type" { dep.types } else if kind == "effect" { dep.program.effect_visibility } else { dep.values }
   match table.get(raw) {
     Some(v) => match hidden_name(dep, v, package) {
@@ -2098,7 +2100,6 @@ fn check_selected(l: Loader, file: Int) -> Result[Unit, Problem] {
       seen = seen.insert(n.text)
       let home = module_at(l, l.ids.get(declaring_path(dep, n.text)).unwrap())
       let mut visible = [home.types.get(n.text), home.values.get(n.text)]
-      if home.path == "std.cli" && n.text == "parse" && visible[1].is_none() { visible[1] = Some(Visibility.Public) }
       for d in home.program.dimensions {
         if d.name.text == n.text { visible = visible.push(Some(d.visibility)) }
       }
@@ -2448,8 +2449,12 @@ pub fn type_name(g: Globals, m: Int, text: String) -> Option[String] {
 // incremental.shiki includes the entry surface in every module key.
 // The bundled module exports parse intrinsically (the seed's link.rs).
 pub fn cli_parse(g: Globals, m: Int, text: String) -> Bool {
-  if text == "Cli.parse" || text == "Cli@parse" && type_name(g,m,"Cli").is_none() { return true }
-  if !text.ends_with("parse") { return false }
+  if text == "Cli.parse" || text == "Cli@parse" && type_name(g, m, "Cli").is_none() {
+    return true
+  }
+  if !text.ends_with("parse") {
+    return false
+  }
   let (home, raw) = origin(g, m, text)
   raw == "parse" && g.modules[home].path == "std.cli" && !g.modules[home].values.contains_key(raw)
 }
