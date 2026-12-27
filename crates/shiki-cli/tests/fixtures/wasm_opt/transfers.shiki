@@ -56,7 +56,46 @@ fn snapshots() -> Array[Array[Int]] {
   seen.push(acc.out)
 }
 
+fn bump(mut a: Array[Int]) -> Array[Int] {
+  a[0] += 1
+  a
+}
+
+fn apply(f: fn(Array[Int], Int) -> Array[Int]) -> Array[Int] {
+  f([4, 5], 6)
+}
+
+fn last(value: Int, mut a: Array[Int]) -> Array[Int] {
+  a[1] = value
+  a
+}
+
+impl Acc {
+  fn write(self: Self, mut a: Array[Int]) -> Array[Int] {
+    a[0] = self.count
+    a
+  }
+}
+
+fn whole(n: Int) -> Acc {
+  let mut acc = Acc { out: [], count: 0 }
+  for i in 0..<n {
+    acc = Acc { out: acc.out.push(i), count: acc.count + 1 }
+  }
+  acc
+}
+
 fn main() effects { Console } {
+  let g = set_first
+  println(g([1, 2], 1))
+  println(apply(set_first))
+  println([[7], [9]].iter().map(bump).collect())
+  let record = whole(5)
+  println((whole(0), record))
+  println(record.write(last(9, [1, 2])))
+  let shared = [2, 3]
+  let updated = last(8, shared)
+  println((shared, updated))
   let a = [5, 3, 8, 5, 2, 1]
   let b = qsort_rec(a, 0, 5)
   println((a, b))

@@ -552,7 +552,7 @@ pub struct Extra {
   pub type_count: Int,
   pub next: Int,
   pub fn_base: Int,
-  pub transfer: Set[Int],
+  pub transfer: Map[Int, Int],
   pub reserve: Set[Int],
   pub first: Int,
   pub helpers: Array[Helper],
@@ -1896,13 +1896,14 @@ fn op(start: Body, o: ir.Op, d: ir.Definition) -> Result[Body, Unsupported] {
           let callee = b.p.functions[id].signature.item.name
           let fill = args.len() == 2 && callee == "<prelude>::array_filled" && [ir.Ty.F32, ir.Ty.F64].contains(local_ty(b, args[1]))
           if fill { b = put(get(b, args[0]), [i64c(16777216), I64_GT_U, IF]) }
-          let transfer = b.x.transfer.contains(id)
+          let moved = b.x.transfer.get(id).unwrap_or(-1)
+          let transfer = moved >= 0
           let web = b.notes.webs.get(d.id)
           // Only coalesced, last-use arguments may transfer ownership. The
           // other operands of a call interfere, including a duplicate array.
-          let moving = transfer && !b.handler && web.is_some() && web == b.notes.webs.get(args[0])
+          let moving = transfer && !b.handler && web.is_some() && web == b.notes.webs.get(args[moved])
           for (k, a) in args.iter().enumerate() {
-            b = if moving && k == 0 { exact_buffer(b, a, web.unwrap()) } else { get(b, a) }
+            b = if moving && k == moved { exact_buffer(b, a, web.unwrap()) } else { get(b, a) }
           }
           if transfer { b = put(b, [if moving { raw_get(web.unwrap() + 2) } else { i32c(0) }]) }
           let mut entry = b.x.fn_base + id
@@ -5049,7 +5050,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
     return Ok((x, char_offset(t, x)))
   }
   let f = if x.tune == wasm_opt.raw() { source } else { bulk_arrays(p, source) }
-  let transfer = x.transfer.contains(me)
+  let transfer = x.transfer.contains_key(me)
   let arity = f.signature.params.len() + if transfer { 1 } else { 0 }
   let c = color(f, t, transfer)
   let pc = c.types.len()
@@ -5124,7 +5125,7 @@ fn compile(p: ir.Program, me: Int, t: Table, x: Extra, sig: Int, sink: Int) -> R
   for (k, param) in f.blocks[0].params.iter().enumerate() {
     if let Some(w) = b.notes.webs.get(param.id) {
       b = adopt(lget(b, k), w, param.ty)
-      if transfer && k == 0 { b = put(b, [raw_get(arity - 1), lset(w + 2)]) }
+      if x.transfer.get(me) == Some(k) { b = put(b, [raw_get(arity - 1), lset(w + 2)]) }
     }
   }
   // A self tail call keeps the engine frame and counts a logical one (ADR 0281).
@@ -5604,9 +5605,11 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
   // Component lifting and lowering use the physical array length as the
   // UTF-8 byte count, even if library tuning changes (ADR 0427).
   let trailer = if !library && tune != wasm_opt.raw() && p.functions.iter().any(fn(f: ir.Function) { f.signature.item.name == "<prelude>::char_offset" }) { 4 } else { 0 }
-  let transfer = if tune.growth && !library { wasm_opt.transfers(p) } else { Set.new() }
+  let mut transfer = if tune.growth && !library { wasm_opt.transfers(p) } else { Map.new() }
   let mut reserve: Set[Int] = Set.new()
   for (i, f) in p.functions.iter().enumerate() {
+    // An indirect adapter can tail-call the item without its wrapper.
+    if let Some(target) = core_js.item_target(f) { transfer = transfer.remove(target) }
     if f.signature.item.name == "<prelude>::collect_buffer" { reserve = reserve.insert(i) }
   }
   let mut x = Extra { transfer, reserve, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], captures: false, floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
@@ -5741,7 +5744,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
       params = params.push(value_of(t, a.ty))
     }
     let mut results = [value_of(t, sig.result)]
-    if transfer.contains(me) {
+    if transfer.contains_key(me) {
       params = params.push(Val.I32)
       results = results.push(Val.I32)
     }

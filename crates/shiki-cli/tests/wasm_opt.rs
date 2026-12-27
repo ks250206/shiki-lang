@@ -530,13 +530,22 @@ fn exact_collect_reserves_native_lanes() {
     let app = tmp.path().join("lanes.exe");
     fs::write(
         &source,
-        r#"fn main() effects { Console } {
+        r#"fn mapped(xs: Array[Int]) -> Array[Int] {
+  xs.iter().map(fn(i: Int) { i * 3 }).map(fn(i: Int) { i + 1 }).collect()
+}
+fn main() effects { Console } {
   let xs = (0..<8000).map(fn(i: Int) { i + 1 }).collect()
-  let ints = xs.iter().map(fn(i: Int) { i * 3 }).map(fn(i: Int) { i + 1 }).collect()
   let fs = xs.iter().map(fn(i: Int) { i.to_f64() }).collect()
-  let floats = fs.iter().map(fn(x: F64) { x * 3.0 }).map(fn(x: F64) { x + 1.0 }).collect()
-  println(ints[7999])
-  println(floats[7999])
+  let mut a = 0
+  let mut b = 0.0
+  for _ in 0..<20 {
+    let ints = mapped(xs)
+    let floats = fs.iter().map(fn(x: F64) { x * 3.0 }).map(fn(x: F64) { x + 1.0 }).collect()
+    a += ints[7999]
+    b = b + floats[7999]
+  }
+  println(a)
+  println(b)
 }"#,
     )
     .unwrap();
@@ -553,11 +562,151 @@ fn exact_collect_reserves_native_lanes() {
         .output()
         .unwrap();
     assert!(run.status.success(), "{run:?}");
-    assert_eq!(run.stdout, b"24001\n24001\n");
+    assert_eq!(run.stdout, b"480020\n480020\n");
+    // The two bounds must not spill into Slots on each of the 40 collects.
+    let log = text(&run.stderr);
+    let syncs = log
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("sync_count="))
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(syncs < 20, "{log}");
     assert!(
         text(&run.stderr)
             .split_whitespace()
             .any(|s| s == "realloc_count=0"),
         "{run:?}"
     );
+}
+
+#[test]
+fn array_transfer_parameters_and_modules() {
+    use wasmparser::{CompositeInnerType, Parser, Payload, ValType};
+    if !available() {
+        return;
+    }
+    let input = fixtures().join("transfer_params.shiki");
+    let out = parity(&input, &["", "array-growth"]);
+    assert_eq!(out.stdout, b"[4, 3]\n");
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("transfer.wasm");
+    let out = direct(
+        command(&input, "build", "wasm-gc", "").arg("-o").arg(&path),
+        "transfer parameters",
+    );
+    assert!(out.status.success(), "{out:?}");
+    let bytes = fs::read(path).unwrap();
+    let mut signatures = 0;
+    for payload in Parser::new(0).parse_all(&bytes) {
+        if let Payload::TypeSection(section) = payload.unwrap() {
+            for group in section {
+                for ty in group.unwrap().into_types() {
+                    if let CompositeInnerType::Func(sig) = ty.composite_type.inner
+                        && matches!(sig.params(), [_, ValType::Ref(_), ValType::I32])
+                        && matches!(sig.results(), [ValType::Ref(_), ValType::I32])
+                    {
+                        signatures += 1;
+                    }
+                }
+            }
+        }
+    }
+    // A module function, local function and method all take the array last.
+    assert_eq!(signatures, 3);
+}
+
+#[test]
+fn exact_collect_in_source_and_package_entry_points() {
+    use std::io::Write;
+    let path = fixtures().join("collect_exact.shiki");
+    for args in [&[][..], &["--target", "js"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .env("SHIKI_STAGE2_BIN", stage2())
+            .env_remove("SHIKI_FRONTEND")
+            .arg("run")
+            .arg(&path)
+            .args(["--no-cache", "--pipeline", "core"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"[2, 4, 6]\n");
+    }
+    let source = fs::read_to_string(path).unwrap();
+    let prelude = include_str!("../../shiki-interpreter/src/ir/prelude.shiki");
+    let mut child = Command::new(stage2())
+        .args(["emit-wasi", "--package", "--core"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(
+        child.stdin.take().unwrap(),
+        "@\0\0main.shiki\0{source}\0<prelude>\0\0<prelude>\0{prelude}"
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(out.stdout.starts_with(b"SHKC\x01"));
+}
+
+#[test]
+fn collect_reserves_only_compatible_lanes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("collect.exe");
+    for (name, limit) in [
+        ("collect_layouts", 400000),
+        ("collect_bool", 400000),
+        ("collect_fallback", 96000),
+    ] {
+        let source = fixtures().join(format!("{name}.shiki"));
+        let out = command(&source, "build", "native", "")
+            .env("SHIKI_NATIVE_INSTRUMENT", "1")
+            .arg("--release")
+            .arg("-o")
+            .arg(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        // Linux RLIMIT_AS makes the speculative 128 MB Int allocation
+        // fail while leaving room to run the first callback.
+        let mut run = if cfg!(target_os = "linux") {
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                r#"ulimit -v "$1" && exec "$2""#,
+                "collect",
+                &limit.to_string(),
+            ])
+            .arg(&app);
+            c
+        } else {
+            Command::new(&app)
+        };
+        let out = run.env("SHIKI_NATIVE_COUNTS", "full").output().unwrap();
+        let log = text(&out.stderr);
+        if name == "collect_fallback" {
+            assert!(!out.status.success() && log.contains("SHK-R002"), "{log}");
+            continue;
+        }
+        assert!(out.status.success(), "{log}");
+        let zeroed = log
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("zero_init_bytes="))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(zeroed < 4096, "{log}");
+        if name == "collect_bool" {
+            assert_eq!(out.stdout, b"(16000000, true, false)\n");
+            assert!(
+                log.split_whitespace().any(|x| x == "realloc_count=0"),
+                "{log}"
+            );
+        } else {
+            assert_eq!(out.stdout, b"(false, Some(199999), 200000, \"b\")\n");
+        }
+    }
 }

@@ -1449,7 +1449,8 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
             IrTy::Int => 14,
             IrTy::F64 => 15,
             IrTy::F32 => 16,
-            _ => 17,
+            IrTy::Bool => 17,
+            _ => return None,
         });
     }
     if name == "char_offset" {
@@ -2356,6 +2357,37 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 continue;
             }
             let mut args = ir::seq::operands(&inst.op);
+            // Fused collect already has scalar bounds. Encode the bounded
+            // capacity directly in the value operation so neither bound
+            // needs a Slot store. Non-scalar plans use the normal kernel.
+            if layout.is_none()
+                && let Some(&kernel @ 14..=17) = kernels.get(&d.id)
+                && let [lo, hi] = args.as_slice()
+                && s.regs.contains_key(lo)
+                && s.regs.contains_key(hi)
+            {
+                let lo = s.read(*lo);
+                let hi = s.read(*hi);
+                let site = s.site(d.span, s.map.slot(d.id), kernel, &[], &[])?;
+                let b = &mut s.body.b;
+                let count = b.ins().isub(hi, lo);
+                let valid = b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, count, 1 << 24);
+                let forward = b.ins().icmp(IntCC::SignedGreaterThan, hi, lo);
+                let valid = b.ins().band(valid, forward);
+                let size = b.ins().ireduce(I32, count);
+                let zero = b.ins().iconst(I32, 0);
+                let cap = b.ins().select(valid, size, zero);
+                let code = b.ins().iadd_imm_s(cap, i64::from(i32::MIN));
+                let status = s
+                    .body
+                    .helper("shiki_rt_value", &[ctx, local, site, code])
+                    .unwrap();
+                s.check(status, failure);
+                s.transfer(&[], &[], 0, unread, &[], &[])?;
+                continue;
+            }
             let update = s.dense_update(inst, step);
             if layout.is_some() {
                 s.stage(&args)?;
@@ -2878,6 +2910,38 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             {
                 edge.moves[0] = if s.loans.contains(&edge.dst[0]) { 3 } else { 2 };
             }
+            // A collect loop usually carries just one moved owner besides
+            // its scalar registers. Keep those registers live across the
+            // backedge. An occupied destination still needs the runtime's
+            // drop ordering, as do parallel moves and reuse tokens.
+            let mut joined = None;
+            if polled.contains(&(bi, e.target.0))
+                && edge.payload == 0
+                && edge.moves == [1]
+                && transfer.acquire.is_empty()
+                && dead.iter().all(|&v| v == edge.src[0])
+                && s.map.slot(edge.src[0]) != s.map.slot(edge.dst[0])
+            {
+                let src = s.address(edge.src[0]);
+                let dst = s.address(edge.dst[0]);
+                let b = &mut s.body.b;
+                let flags = MemFlagsData::trusted();
+                let owner = b.ins().load(I64, flags, dst, scalar::OWNER);
+                let fast = b.create_block();
+                let slow = b.create_block();
+                let done = b.create_block();
+                b.ins().brif(owner, slow, &[], fast, &[]);
+                b.switch_to_block(fast);
+                let zero = b.ins().iconst(I64, 0);
+                for offset in (0..scalar::STRIDE as i32).step_by(8) {
+                    let word = b.ins().load(I64, flags, src, offset);
+                    b.ins().store(flags, word, dst, offset);
+                    b.ins().store(flags, zero, src, offset);
+                }
+                b.ins().jump(done, &[]);
+                b.switch_to_block(slow);
+                joined = Some(done);
+            }
             s.transfer(
                 &edge.src,
                 &edge.dst,
@@ -2886,6 +2950,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 &edge.moves,
                 &transfer.acquire,
             )?;
+            if let Some(done) = joined {
+                s.body.b.ins().jump(done, &[]);
+                s.body.b.switch_to_block(done);
+            }
             s.region = map::edge_region(f, e.target.0);
             for &id in &edge.dst[..edge.payload] {
                 s.reload(id);

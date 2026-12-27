@@ -1,0 +1,4 @@
+fn main() effects { Console } {
+  let ys = [1, 2, 3].iter().map(fn(x: Int) { x * 2 }).collect()
+  println(ys)
+}

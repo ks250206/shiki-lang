@@ -1,0 +1,5 @@
+module updates
+pub fn replace(x: Int, mut a: Array[Int]) -> Array[Int] {
+  a[0] = x
+  a
+}

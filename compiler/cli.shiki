@@ -711,7 +711,7 @@ pub fn needs_enum_sets(d: resolve.Problem) -> Bool {
 }
 
 async fn prelude_parts() -> Result[(String, String), String] effects { Async, FileSystem } {
-  Ok((await Fs.read_text("\0prelude")? + "\n" + lower.COLLECT_PRELUDE + "\n" + lower.FORMAT_PRELUDE + "\n" + await Fs.read_text("\0complex-prelude")? + "\n" + lower.QUANTITY_PRELUDE + "\n", await Fs.read_text("\0basic-prelude")?))
+  Ok((await Fs.read_text("\0prelude")? + "\n" + lower.FORMAT_PRELUDE + "\n" + await Fs.read_text("\0complex-prelude")? + "\n" + lower.QUANTITY_PRELUDE + "\n", await Fs.read_text("\0basic-prelude")?))
 }
 
 // Wasm lowers more builtin methods through its own prelude (#643).

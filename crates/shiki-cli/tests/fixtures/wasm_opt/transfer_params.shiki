@@ -1,0 +1,18 @@
+import updates
+struct Writer { value: Int }
+impl Writer {
+  fn set(self: Self, mut xs: Array[Int]) -> Array[Int] {
+    xs[0] = self.value
+    xs
+  }
+}
+fn last(x: Int, mut ys: Array[Int]) -> Array[Int] {
+  ys[1] = x
+  ys
+}
+fn main() effects { Console } {
+  let x = updates.replace(2, [0, 0])
+  let y = last(3, x)
+  let w = Writer { value: 4 }
+  println(w.set(y))
+}

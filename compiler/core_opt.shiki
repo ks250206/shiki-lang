@@ -507,8 +507,8 @@ fn scalar_exit(t: Exit, split: Parts, forwarded: Parts) -> Exit {
 }
 
 // A loop can carry a record through several joins (header, continue and
-// exit). Split the whole connected set at once. Only projections and
-// ordinary edges can observe the record. The projected arrays are still
+// exit). Split the whole connected set at once. Rebuild an escaping value
+// only in a terminal block. The projected arrays are still
 // ordinary SSA values, with all their uses visible to CoW analysis.
 fn loop_records(f: Function) -> Function {
   let mut carried: Set[Int] = Set.new()
@@ -541,8 +541,10 @@ fn loop_records(f: Function) -> Function {
     let mut template: Array[Int] = []
     let mut ok = true
     // Conservatively require the whole type to be local to this function.
-    // Reject switch payloads, return, captures and calls with the aggregate.
+    // A conditional reconstruction (including ..s) must consist solely
+    // of local constructors and ordinary edges, never switch payloads.
     for (n, b) in f.blocks.iter().enumerate() {
+      let terminal = match b.terminator.unwrap().kind { Exit.Return(_) => true, _ => false }
       if n == 0 {
         for p in b.params { if p.ty == ty { ok = false } }
       }
@@ -550,6 +552,7 @@ fn loop_records(f: Function) -> Function {
         if i.result.ty == ty {
           if let Some((_, xs)) = records.get(i.result.id) { template = xs } else { ok = false }
         }
+        if terminal { continue }
         if let Op.Field(_, _) = i.op { continue }
         for v in verify.operands(i.op) { if ts.get(v) == Some(ty) { ok = false } }
       }
@@ -561,7 +564,6 @@ fn loop_records(f: Function) -> Function {
             for p in f.blocks[e.target].params { if p.ty == ty { ok = false } }
           }
         },
-        Exit.Return(v) => { if ts.get(v) == Some(ty) { ok = false } },
         _ => {},
       }
     }
@@ -591,7 +593,38 @@ fn loop_records(f: Function) -> Function {
       blocks[n] = Block { params, ..b }
     }
   }
-  if split.is_empty() { f } else { replace_parts(f, blocks, split, split) }
+  if split.is_empty() {
+    return f
+  }
+  for (n, b) in blocks.iter().enumerate() {
+    let t = b.terminator.unwrap()
+    let returned = match t.kind { Exit.Return(v) => v, _ => continue, }
+    let mut ids: Ids = Map.new()
+    let mut instructions: Array[Instruction] = []
+    // Reconstruct on first whole-value use, after the fields are defined.
+    for k in 0..<(b.instructions.len() + 1) {
+      let last = k == b.instructions.len()
+      let vs = if last { [returned] } else { match b.instructions[k].op { Op.Field(_, _) => [], op => verify.operands(op) } }
+      for v in vs {
+        if ids.contains_key(v) { continue }
+        if let Some((_, xs)) = split.get(v) {
+          let mut fields: Array[(Int, Int)] = []
+          for (j, x) in xs.iter().enumerate() { fields = fields.push((j, x)) }
+          let result = Definition { id: next, ty: ts.get(v).unwrap(), span: t.span }
+          instructions = instructions.push(Instruction { result, op: Op.Record(fields) })
+          ids = ids.insert(v, next)
+          next += 1
+        }
+      }
+      if !last {
+        let i = b.instructions[k]
+        instructions = instructions.push(Instruction { op: operands(ids, i.op), ..i })
+      }
+    }
+    let terminator = Some(ir.Terminator { kind: Exit.Return(value(ids, returned)), ..t })
+    blocks[n] = Block { instructions, terminator, ..b }
+  }
+  replace_parts(f, blocks, split, split)
 }
 
 fn scalarize(f: Function) -> Function {

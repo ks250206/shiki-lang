@@ -8,6 +8,7 @@ import ir.{Op, Literal, Exit, Callee, Function, Instruction}
 import async_sm
 import core_opt
 import verify
+import wasi_host
 
 pub struct Tuning {
   pub growth: Bool,
@@ -299,17 +300,18 @@ fn clash(values: Array[Value], live: Live, operands: Array[Array[Int]], a: Int, 
 }
 
 pub fn growth(f: Function, flow: Flow) -> Growth {
-  growth_with_calls(f, flow, Set.new(), Set.new())
+  growth_with_calls(f, flow, Map.new(), Set.new())
 }
 
 // Only private direct functions can change their Wasm signature. A function
 // in a vtable or closure must still implement the ordinary indirect ABI.
-pub fn transfers(p: ir.Program) -> Set[Int] {
+pub fn transfers(p: ir.Program) -> Map[Int, Int] {
   let mut indirect: Set[Int] = Set.new()
-  let mut candidates: Set[Int] = Set.new()
+  let mut candidates: Map[Int, Int] = Map.new()
   for (id, f) in p.functions.iter().enumerate() {
     let mut update = false
-    let mut safe = f.kind == ir.FunctionKind.Plain && f.signature.row == ir.pure() && (!f.signature.item.name.contains("::") || f.signature.item.name.starts_with("@::")) && !f.signature.params.is_empty() && f.signature.params[0].ty == f.signature.result
+    let name = f.signature.item.name
+    let mut safe = f.kind == ir.FunctionKind.Plain && f.signature.row == ir.pure() && !name.starts_with("<prelude>::") && !name.starts_with(wasi_host.PATH + "::")
     for b in f.blocks {
       if b.unwind.is_some() { safe = false }
       for i in b.instructions {
@@ -321,13 +323,23 @@ pub fn transfers(p: ir.Program) -> Set[Int] {
         }
       }
     }
-    if safe && update { candidates = candidates.insert(id) }
+    if safe && update {
+      // Transfer one matching argument. Additional arrays remain borrowed.
+      for (k, param) in f.signature.params.iter().enumerate() {
+        if param.ty == f.signature.result {
+          candidates = candidates.insert(id, k)
+          break
+        }
+      }
+    }
   }
-  for g in indirect { candidates = candidates.remove(g) }
+  for g in indirect {
+    candidates = candidates.remove(g)
+  }
   candidates
 }
 
-pub fn growth_with_calls(f: Function, flow: Flow, transfer: Set[Int], reserve: Set[Int]) -> Growth {
+pub fn growth_with_calls(f: Function, flow: Flow, transfer: Map[Int, Int], reserve: Set[Int]) -> Growth {
   let none = Growth { webs: Map.new(), types: [] }
   let mut tys: Map[Int, ir.Ty] = Map.new()
   let mut grows = false
@@ -336,7 +348,7 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Set[Int], reserve: S
     for i in b.instructions {
       tys = tys.insert(i.result.id, i.result.ty)
       if growing(i.op).is_some() { grows = true }
-      if let Op.Call(Callee.Direct(g), _, _) = i.op { if transfer.contains(g) { grows = true } }
+      if let Op.Call(Callee.Direct(g), _, _) = i.op { if transfer.contains_key(g) { grows = true } }
     }
   }
   if !grows {
@@ -359,7 +371,7 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Set[Int], reserve: S
     for (at, i) in b.instructions.iter().enumerate() {
       let source = match i.op {
         Op.Array(_) => Some(-1),
-        Op.Call(Callee.Direct(g), xs, _) if transfer.contains(g) => Some(xs[0]),
+        Op.Call(Callee.Direct(g), xs, _) if transfer.contains_key(g) => Some(xs[transfer.get(g).unwrap()]),
         Op.Call(Callee.Direct(g), _, _) if reserve.contains(g) => Some(-1),
         _ => growing(i.op),
       }
@@ -369,7 +381,10 @@ pub fn growth_with_calls(f: Function, flow: Flow, transfer: Set[Int], reserve: S
           values = values.push(Value { id: i.result.id, ty: i.result.ty, block: n, at })
           sources = sources.push(x)
           let vs = verify.operands(i.op)
-          others = others.push(if x < 0 { vs } else { vs[1..<vs.len()] })
+          // Only the moved operand is exempt. A duplicate at any other
+          // position must still interfere, even when its SSA id is equal.
+          let k = match i.op { Op.Call(Callee.Direct(g), _, _) => transfer.get(g).unwrap_or(0), _ => 0 }
+          others = others.push(if x < 0 { vs } else if k == 0 { vs[1..<vs.len()] } else { vs[0..<k].concat(vs[k + 1..<vs.len()]) })
         }
       }
     }
