@@ -201,6 +201,23 @@ pub async fn handle(req: http.Request) -> http.Response effects { Async, Network
 }
 
 #[test]
+fn proxy_entry_is_distinct_from_dynamic_handle() {
+    for g in guests().filter(|g| !g.seed) {
+        g.source(r#"import std.http
+trait Handler { async fn handle(self: Self, ctx: String) -> String effects { Async } }
+struct Hello {}
+impl Handler for Hello { async fn handle(self: Self, ctx: String) -> String effects { Async } { ctx } }
+pub async fn handle(_req: http.Request, _scheme: String, _authority: String) -> Result[http.Response, String] effects { Async } {
+  let h: dyn Handler = Hello {}
+  http.text(200, await h.handle("hello"))
+}
+"#);
+        let server = g.serve(false);
+        assert_eq!(server.request("GET", "/", &[], 200).1, b"hello");
+    }
+}
+
+#[test]
 fn proxy_awaits_dynamic_middleware_and_handler() {
     for g in guests().filter(|g| !g.seed) {
         g.source(

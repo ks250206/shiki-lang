@@ -5401,12 +5401,10 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
       main = i
     }
   }
-  let proxy = wasi && main < 0
-  if proxy {
-    for (i, f) in source.functions.iter().enumerate() {
-      if ["handle", "@::handle"].contains(f.signature.item.name) { main = i }
-    }
-  }
+  // generate_checked validates the public HTTP function and reachable
+  // queues it as root zero. Later slots can be trait methods named handle.
+  let proxy = wasi && !library && !source.functions.is_empty() && ["handle", "@::handle"].contains(source.functions[0].signature.item.name)
+  if proxy { main = 0 }
   if main < 0 {
     return Err(unsupported(ir.Span { file: 0, start: 0, end: 0 }, "missing main"))
   }
